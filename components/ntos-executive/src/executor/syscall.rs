@@ -665,7 +665,9 @@ pub(super) unsafe fn syscall(
                                 lp.msg.m0, reason,
                             );
                         };
-                        callback_wait_retention::contain_reserved_callback_wait(wait, wait_record_reservation);
+                        callback_wait_retention::contain_reserved_callback_wait(
+                            wait, wait_record_reservation,
+                        );
                         reply_park.commit();
                         procs[pi].faults = lp.exit.faults;
                         procs[pi].first = lp.exit.first;

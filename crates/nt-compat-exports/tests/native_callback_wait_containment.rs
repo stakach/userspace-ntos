@@ -69,7 +69,8 @@ fn an_unpublished_callback_wait_is_contained_with_its_continuation() {
     let park = branch.find("let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {")
         .expect("the caller's Reply is parked");
     let contain = branch
-        .find("callback_wait_retention::contain_reserved_callback_wait(wait, wait_record_reservation);")
+        .find("callback_wait_retention::contain_reserved_callback_wait(\n                            \
+            wait, wait_record_reservation,\n                        );")
         .expect("the wait is recorded in its quarantined owner");
     let commit = branch.find("reply_park.commit();").expect("the park commits");
     let receipt = branch.find("receive_after_contained_caller(").expect("receipt, then receive");
