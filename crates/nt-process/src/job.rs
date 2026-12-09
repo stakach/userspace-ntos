@@ -352,6 +352,8 @@ struct Job {
     set_next: Option<JobId>,
     set_pin_references: u32,
     members: Vec<JobMember>,
+    /// The descriptor `ObInsertObject` assigned; `None` until it is inserted.
+    security: Option<Vec<u8>>,
 }
 
 impl Job {
@@ -398,6 +400,18 @@ impl JobStore {
 
     fn get_mut(&mut self, id: JobId) -> Option<&mut Job> {
         self.jobs.get_mut(Self::slot(id)?)?.as_mut()
+    }
+
+    /// Install the job's assigned descriptor before any handle or name publishes it.
+    pub fn insert_security(&mut self, id: JobId, descriptor: Vec<u8>) -> Result<(), u32> {
+        let job = self.get_mut(id).ok_or(crate::STATUS_INVALID_HANDLE)?;
+        job.security = Some(descriptor);
+        Ok(())
+    }
+
+    /// The job's assigned descriptor, for the access check of an open or widened duplicate.
+    pub fn security(&self, id: JobId) -> Option<&[u8]> {
+        self.get(id)?.security.as_deref()
     }
 
     pub fn contains(&self, id: JobId) -> bool {
@@ -571,6 +585,7 @@ impl JobStore {
             set_next: None,
             set_pin_references: 0,
             members: Vec::new(),
+            security: None,
         });
         Ok(id)
     }
