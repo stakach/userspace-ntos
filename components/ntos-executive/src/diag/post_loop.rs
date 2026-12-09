@@ -275,12 +275,15 @@ pub(super) unsafe fn report(
     // The 3 HOSTED EPROCESSes are left untouched — terminate runs on a THROWAWAY process. ===
     {
         // NtOpenProcess: smss (pi 0) opens csrss by pid → a real Process(csrss_pid) handle in smss's
-        // EPROCESS table.
+        // EPROCESS table. The caller is smss's main thread in user mode, so the open is checked
+        // against csrss's descriptor with smss's SYSTEM subject (SeDebugPrivilege enabled).
         nt_handler.pi = 0;
         let mut open_ok = 0u64;
         if let (Some(smss_pid), Some(csrss_pid)) =
             (nt_handler.pm_pid_for_pi(0), nt_handler.pm_pid_for_pi(1))
         {
+            let saved_tid = nt_handler.current_tid;
+            nt_handler.current_tid = nt_handler.pm.main_thread(smss_pid).unwrap_or(0) as u64;
             let object_attributes = nt_ntdll_layout::ObjectAttributes::default();
             let client_id = nt_ntdll_layout::ClientId {
                 unique_process: csrss_pid as u64,
@@ -290,10 +293,12 @@ pub(super) unsafe fn report(
                 object_attributes,
                 Some(client_id),
                 0x0400, // PROCESS_QUERY_INFORMATION
+                nt_syscall::ProcessorMode::UserMode,
             ) {
                 let _ = owner;
                 open_ok |= 1;
             }
+            nt_handler.current_tid = saved_tid;
             if nt_handler
                 .pm
                 .close_handle_by_object(smss_pid, nt_process::HandleObject::Process(csrss_pid))
