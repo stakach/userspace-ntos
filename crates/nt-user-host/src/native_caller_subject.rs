@@ -25,6 +25,25 @@ impl NativeCallerSubject {
         tokens: &mut TokenStore,
         caller: NativeHandleCaller,
     ) -> Result<Self, u32> {
+        Self::capture_with(pm, tokens, caller, true)
+    }
+
+    /// The caller's subject with its impersonation disabled (`PsDisableImpersonation`), as
+    /// `NtOpenThreadTokenEx` with `OpenAsSelf` captures it: the primary token alone.
+    pub fn capture_as_self(
+        pm: &ProcessManager,
+        tokens: &mut TokenStore,
+        caller: NativeHandleCaller,
+    ) -> Result<Self, u32> {
+        Self::capture_with(pm, tokens, caller, false)
+    }
+
+    fn capture_with(
+        pm: &ProcessManager,
+        tokens: &mut TokenStore,
+        caller: NativeHandleCaller,
+        impersonating: bool,
+    ) -> Result<Self, u32> {
         pm.validate_native_handle_caller(caller)?;
         // Security follows the original actor, not a handle-table attachment. PM currently admits
         // only unattached callers; keeping the distinction here avoids changing subject policy
@@ -33,12 +52,13 @@ impl NativeCallerSubject {
         let primary = pm
             .process_primary_token(actor.process_id())
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let client =
-            pm.thread_impersonation(actor.thread_id())
-                .map(|context| SubjectClientIdentity {
-                    token: context.token,
-                    level: context.level,
-                });
+        let client = impersonating
+            .then(|| pm.thread_impersonation(actor.thread_id()))
+            .flatten()
+            .map(|context| SubjectClientIdentity {
+                token: context.token,
+                level: context.level,
+            });
         let subject = CapturedSubjectContext::capture(
             tokens,
             primary,

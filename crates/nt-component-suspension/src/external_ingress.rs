@@ -79,20 +79,37 @@ impl ExternalAdmissionKey {
     }
 }
 
-/// Positive send acknowledgement followed by checked Free reconciliation of the original Call.
-/// Only the owning receiver can issue this receipt; it cannot be cloned or reconstructed.
+/// How a retained Call definitely ended. Each needs its own sealed native ACK (Reply, context
+/// restart or stop) followed by a checked Free reconciliation of the original Call.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExternalSettlementOutcome {
+    /// The Call was answered.
+    Acknowledged,
+    /// An atomic context restart consumed the Call (for example, exception delivery).
+    Restarted,
+    /// A sealed stop and checked cancellation ended the Call (thread rundown).
+    Cancelled,
+}
+
+/// A definite end of the original Call: a sealed native ACK followed by checked Free
+/// reconciliation. Only the owning receiver can issue this receipt; it cannot be cloned or
+/// reconstructed. Dependent work may proceed on any outcome; the outcome names which.
 #[must_use = "retain the settlement until its dependent work is released"]
 #[derive(Debug)]
 pub struct ExternalSettlement {
     admission: ExternalAdmissionKey,
+    outcome: ExternalSettlementOutcome,
 }
 
 impl ExternalSettlement {
     pub const fn admission_key(&self) -> ExternalAdmissionKey {
         self.admission
     }
-    pub(crate) fn new(admission: ExternalAdmissionKey) -> Self {
-        Self { admission }
+    pub const fn outcome(&self) -> ExternalSettlementOutcome {
+        self.outcome
+    }
+    pub(crate) fn new(admission: ExternalAdmissionKey, outcome: ExternalSettlementOutcome) -> Self {
+        Self { admission, outcome }
     }
 }
 

@@ -302,8 +302,13 @@ pub(crate) mod image_section_create;
 #[path = "exec_image_process_create.rs"]
 pub(crate) mod image_process_create;
 
+#[path = "exec_duplicate_object.rs"]
+mod duplicate_object;
+pub(crate) use duplicate_object::print_duplicate_widened_census;
 #[path = "exec_ps_object_security.rs"]
 mod ps_object_security;
+#[path = "exec_token_object_security.rs"]
+mod token_object_security;
 
 #[path = "exec_native_image_view.rs"]
 pub(crate) mod native_image_view;
@@ -630,7 +635,6 @@ static NAMED_PIPE_IO_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static SETUP_SCM_PIPE_TRACE_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SETUP_SCM_PIPE_LAST_TERMINAL_IRP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static NT_QUERY_INFORMATION_FILE_NPFS_TRACE_N: AtomicU64 = AtomicU64::new(0);
-static CSR_DUPLICATE_CLIENT_SOURCE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static SCM_WORKER_READ_IO_TRACE_N: [AtomicU64; TP_WORKER_SLOT_COUNT] =
     [const { AtomicU64::new(0) }; TP_WORKER_SLOT_COUNT];
 static SCM_WORKER_FLUSH_IO_TRACE_N: [AtomicU64; TP_WORKER_SLOT_COUNT] =
@@ -4395,7 +4399,6 @@ impl ExecNtHandler {
         write_field!(current_service_number, 0);
         write_field!(current_native_call_transport, false);
         write_field!(current_user_memory, SyscallUserMemory::CurrentProcess);
-        write_field!(current_server_client_pid, 0);
         write_field!(active_synchronous_file_retry, None);
         write_field!(routed_input_pagein, None);
         write_field!(current_file_transfer_parameters, None);
@@ -9340,7 +9343,6 @@ impl ExecNtHandler {
         let _ = self
             .thread_runtime
             .set_lpc_server_context(self.current_badge, port, process);
-        self.current_server_client_pid = process;
     }
 
     pub(crate) fn hosted_thread_teb_for_badge(&self, badge: u64) -> Option<u64> {
@@ -10171,6 +10173,10 @@ impl ExecNtHandler {
                 false,
             )?
         };
+        if let Err(status) = self.insert_sub_process_token_security(token) {
+            let _ = self.token_store.release(token);
+            return Err(status);
+        }
         if let Err(status) = self.publish_registered_hosted_process_metadata(image) {
             let _ = self.token_store.release(token);
             return Err(status);
@@ -16708,20 +16714,6 @@ impl ExecNtHandler {
         }
     }
 
-    fn csr_client_source_pid_for_handle(
-        &self,
-        handle: nt_process::Handle,
-    ) -> Option<nt_process::ProcessId> {
-        let client_pid = self.current_server_client_pid;
-        if client_pid == 0 {
-            return None;
-        }
-        self.pm
-            .lookup_handle(client_pid, handle)
-            .is_some()
-            .then_some(client_pid)
-    }
-
     fn is_process_security_handle(&self, caller: nt_process::ProcessId, handle: u64) -> bool {
         if handle == u64::MAX {
             return true;
@@ -22331,101 +22323,6 @@ impl ExecNtHandler {
         pending > retired_count
     }
 
-    pub(crate) fn duplicate_process_handle_with_access(
-        &mut self,
-        source_pid: nt_process::ProcessId,
-        source_handle: nt_process::Handle,
-        target_pid: nt_process::ProcessId,
-        desired_access: Option<u32>,
-    ) -> Result<nt_process::Handle, u32> {
-        let object = self
-            .pm
-            .lookup_handle(source_pid, source_handle)
-            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let source_access = self
-            .pm
-            .handle_access(source_pid, source_handle)
-            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let source_flags = self
-            .pm
-            .handle_flags(source_pid, source_handle)
-            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let desired_access = desired_access.map(|access| match object {
-            nt_process::HandleObject::TokenObject(_) | nt_process::HandleObject::Token(_) => {
-                nt_security::map_token_access(access)
-            }
-            nt_process::HandleObject::Job(_) => nt_process::job::map_job_access(access),
-            _ => access,
-        });
-        self.retain_external_handle_reference(object)?;
-        let handle = match self.insert_process_handle(
-            target_pid,
-            object,
-            desired_access.unwrap_or(source_access),
-        ) {
-            Ok(handle) => handle,
-            Err(status) => {
-                self.release_external_handle_reference(object);
-                return Err(status);
-            }
-        };
-        if let Err(status) = self.pm.set_handle_flags(target_pid, handle, source_flags) {
-            if let Ok(object) = self.pm.take_handle(target_pid, handle) {
-                self.release_handle_object(object);
-            }
-            return Err(status);
-        }
-        // ★ Record the logon token crossing into winlogon: `LsapLogonUser`'s closing
-        // `NtDuplicateObject(NtCurrentProcess(), TokenHandle, ClientProcessHandle, &Reply.Token, …)`
-        // (authpackage.c:1712). Only the token the `NtCreateToken` service minted counts.
-        if let nt_process::HandleObject::TokenObject(token) = object {
-            if token.raw() as u64 == SE_CREATE_TOKEN_ID.load(Ordering::Relaxed)
-                && SE_CREATE_TOKEN_ID.load(Ordering::Relaxed) != 0
-                && self.pi_for_pid(target_pid) == Some(2)
-            {
-                WINLOGON_LOGON_TOKEN_HANDLE.store(handle as u64, Ordering::Relaxed);
-                WINLOGON_LOGON_TOKEN_DUPLICATES.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        Ok(handle)
-    }
-
-    fn duplicate_process_handle_with_request_source(
-        &mut self,
-        source_pid: Option<nt_process::ProcessId>,
-        source_handle: nt_process::Handle,
-        target_pid: nt_process::ProcessId,
-        desired_access: Option<u32>,
-    ) -> Result<(nt_process::Handle, nt_process::ProcessId, bool), u32> {
-        let mut invalid_status = STATUS_INVALID_HANDLE;
-        if let Some(pid) = source_pid {
-            match self.duplicate_process_handle_with_access(
-                pid,
-                source_handle,
-                target_pid,
-                desired_access,
-            ) {
-                Ok(handle) => return Ok((handle, pid, false)),
-                Err(status) if status != STATUS_INVALID_HANDLE => return Err(status),
-                Err(status) => invalid_status = status,
-            }
-        }
-
-        let Some(client_pid) = self.csr_client_source_pid_for_handle(source_handle) else {
-            return Err(invalid_status);
-        };
-        if Some(client_pid) == source_pid {
-            return Err(invalid_status);
-        }
-        self.duplicate_process_handle_with_access(
-            client_pid,
-            source_handle,
-            target_pid,
-            desired_access,
-        )
-        .map(|handle| (handle, client_pid, true))
-    }
-
     /// Transfer one existing token reference into a new caller-local handle. Every failure path
     /// releases that reference; success leaves the handle as its sole owner.
     unsafe fn insert_owned_token_handle(
@@ -22489,7 +22386,11 @@ impl ExecNtHandler {
         self.insert_owned_token_handle(caller_pid, token, desired_access, out)
     }
 
-    unsafe fn nt_duplicate_token(&mut self, args: &[u64]) -> u32 {
+    unsafe fn nt_duplicate_token(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
         const TOKEN_DUPLICATE: u32 = 0x0002;
@@ -22505,6 +22406,7 @@ impl ExecNtHandler {
         }
 
         let mut level = nt_security::SecurityImpersonationLevel::Anonymous;
+        let mut captured_oa = None;
         if args[2] != 0 {
             let oa: [u8; 48] = match self.capture_user(args[2]) {
                 Ok(oa) => oa,
@@ -22513,6 +22415,7 @@ impl ExecNtHandler {
             if u32::from_le_bytes(oa[0..4].try_into().unwrap()) != 48 {
                 return STATUS_INVALID_PARAMETER;
             }
+            captured_oa = Some(oa);
             let qos = u64::from_le_bytes(oa[40..48].try_into().unwrap());
             if qos != 0 {
                 let captured: [u8; 12] = match self.capture_user(qos) {
@@ -22551,6 +22454,14 @@ impl ExecNtHandler {
         } else {
             desired_access_arg
         };
+        // SepDuplicateToken's ObCreateObject captures the explicit descriptor before the copy.
+        let creator = match captured_oa {
+            Some(oa) => match self.capture_token_creator_security(&oa) {
+                Ok(creator) => creator,
+                Err(status) => return status,
+            },
+            None => None,
+        };
         let duplicate =
             match self
                 .token_store
@@ -22559,6 +22470,14 @@ impl ExecNtHandler {
                 Ok(token) => token,
                 Err(status) => return status,
             };
+        if let Err(status) = self.insert_service_token_security(
+            duplicate,
+            previous_mode,
+            false,
+            creator.as_deref(),
+        ) {
+            return status;
+        }
         self.insert_owned_token_handle(caller_pid, duplicate, desired_access, out)
     }
 
@@ -22578,7 +22497,11 @@ impl ExecNtHandler {
     /// policy around it: probe the output handle, check the token type, enforce
     /// `SeCreateTokenPrivilege`, capture the QoS impersonation level out of `ObjectAttributes`, and
     /// insert the resulting token object + a handle to it in the caller's own handle table.
-    unsafe fn nt_create_token(&mut self, args: &[u64]) -> u32 {
+    unsafe fn nt_create_token(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
         const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xC000_0061;
@@ -22626,6 +22549,7 @@ impl ExecNtHandler {
         // `ObjectAttributes->SecurityQualityOfService->ImpersonationLevel`, captured exactly as
         // `nt_duplicate_token` does. An absent OA / QoS leaves the level Anonymous.
         let mut level = nt_security::SecurityImpersonationLevel::Anonymous;
+        let mut captured_oa = None;
         if object_attributes != 0 {
             let oa: [u8; 48] = match self.capture_user(object_attributes) {
                 Ok(oa) => oa,
@@ -22639,6 +22563,7 @@ impl ExecNtHandler {
                     .store(STATUS_INVALID_PARAMETER as u64, Ordering::Relaxed);
                 return STATUS_INVALID_PARAMETER;
             }
+            captured_oa = Some(oa);
             let qos = u64::from_le_bytes(oa[40..48].try_into().unwrap());
             if qos != 0 {
                 let captured: [u8; 12] = match self.capture_user(qos) {
@@ -22710,11 +22635,28 @@ impl ExecNtHandler {
         let token_type = captured.token.token_type;
         let source_name = u64::from_le_bytes(captured.source.name);
 
+        // SepCreateToken's ObCreateObject captures the explicit descriptor before the token.
+        let creator = match captured_oa {
+            Some(oa) => match self.capture_token_creator_security(&oa) {
+                Ok(creator) => creator,
+                Err(status) => {
+                    SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                    return status;
+                }
+            },
+            None => None,
+        };
         let token = self.token_store.insert_created(
             captured.token,
             captured.expiration_time,
             captured.source,
         );
+        if let Err(status) =
+            self.insert_service_token_security(token, previous_mode, false, creator.as_deref())
+        {
+            SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+            return status;
+        }
         let status = self.insert_owned_token_handle(caller_pid, token, desired_access, out);
         SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
         if status != 0 {
@@ -22793,7 +22735,12 @@ impl ExecNtHandler {
         0
     }
 
-    unsafe fn nt_open_thread_token(&mut self, args: &[u64], extended: bool) -> u32 {
+    unsafe fn nt_open_thread_token(
+        &mut self,
+        args: &[u64],
+        extended: bool,
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_CANT_OPEN_ANONYMOUS: u32 = 0xC000_00A6;
         const STATUS_NO_TOKEN: u32 = 0xC000_007C;
@@ -22824,10 +22771,34 @@ impl ExecNtHandler {
             return STATUS_CANT_OPEN_ANONYMOUS;
         }
 
-        // OpenAsSelf affects the object access check identity. The current token model has no token
-        // DACL yet, so both identities grant the requested mask without changing which token opens.
+        // OpenAsSelf disables the caller's impersonation (`PsDisableImpersonation`) for the open.
+        // It selects the subject that inserts a copied token; the open itself does not yet check
+        // the token's descriptor (#753).
+        let open_as_self = nt_boolean_arg(args[2]);
         let owned = if context.copy_on_open {
-            match self.token_store.duplicate(
+            // SepOpenThreadToken: the copy's explicit DACL names the impersonation token and the
+            // target thread's process primary token (`SepCreateImpersonationTokenDacl`).
+            let target_pid = match self.pm.thread(tid) {
+                Some(thread) => thread.process_id,
+                None => return nt_process::STATUS_INVALID_HANDLE,
+            };
+            let creator = match (
+                self.token_store.get(context.token),
+                self.pm
+                    .process_primary_token(target_pid)
+                    .and_then(|primary| self.token_store.get(primary)),
+            ) {
+                (Some(impersonation), Some(primary)) => {
+                    nt_security::impersonation_token_descriptor(impersonation, primary)
+                }
+                (None, _) => Err(nt_process::STATUS_INVALID_HANDLE),
+                (_, None) => Err(STATUS_NO_TOKEN),
+            };
+            let creator = match creator {
+                Ok(creator) => creator,
+                Err(status) => return status,
+            };
+            let token = match self.token_store.duplicate(
                 context.token,
                 nt_security::TokenType::Impersonation,
                 context.level,
@@ -22835,7 +22806,16 @@ impl ExecNtHandler {
             ) {
                 Ok(token) => token,
                 Err(status) => return status,
+            };
+            if let Err(status) = self.insert_service_token_security(
+                token,
+                previous_mode,
+                open_as_self,
+                Some(&creator),
+            ) {
+                return status;
             }
+            token
         } else {
             if let Err(status) = self.token_store.retain(context.token) {
                 return status;
@@ -23429,7 +23409,11 @@ impl ExecNtHandler {
         })
     }
 
-    unsafe fn nt_filter_token(&mut self, args: &[u64]) -> u32 {
+    unsafe fn nt_filter_token(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         const TOKEN_DUPLICATE: u32 = 0x0002;
 
         let flags = nt_ulong_arg(args[1]);
@@ -23495,6 +23479,11 @@ impl ExecNtHandler {
             Ok(token) => token,
             Err(status) => return status,
         };
+        if let Err(status) =
+            self.insert_service_token_security(filtered, previous_mode, false, None)
+        {
+            return status;
+        }
         self.insert_owned_token_handle(caller_pid, filtered, granted_access, out)
     }
 
@@ -26685,6 +26674,13 @@ impl ExecNtHandler {
                 Err(status) => return status,
             }
         };
+        if let Some(replacement) = replacement_token {
+            // NT5 `PspAddProcessToJob`: SeSubProcessToken inserts the job's ONLY_TOKEN copy.
+            if let Err(status) = self.insert_sub_process_token_security(replacement) {
+                let _ = self.token_store.release(replacement);
+                return status;
+            }
+        }
         let mut win32_member_prepared = false;
         if assignment.status() == 0 && ui_restrictions != 0 {
             if let Some(w32process) = self.pm.process_win32(pid) {
@@ -33454,109 +33450,7 @@ impl ExecNtHandler {
                 self.nt_set_information_job_object(args)
             },
             NativeService::NtTerminateJobObject => self.nt_terminate_job_object(args),
-            // NtDuplicateObject(SourceProcess, SourceHandle, TargetProcess, *TargetHandle,
-            // DesiredAccess, HandleAttributes, Options). Resolve process handles in the caller's
-            // table and duplicate the typed object into the target EPROCESS table. When a real CSR
-            // API worker is executing a delivered client request, ReactOS BaseSrv can name the
-            // client's handle table as the source process; recover that table from the in-flight LPC
-            // message context instead of fabricating a scalar handle result.
-            NativeService::NtDuplicateObject => {
-                const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-                const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
-                const DUPLICATE_CLOSE_SOURCE: u32 = 0x1;
-                const DUPLICATE_SAME_ACCESS: u32 = 0x2;
-
-                let source_handle = args[1] as nt_process::Handle;
-                let source_pid = self.resolve_process_handle(args[0]);
-                let options = nt_ulong_arg(args[6]);
-                let mut target_pid_for_peak = None;
-                let mut close_source_pid = source_pid;
-                let mut recovered_source_from_csr_client = false;
-                let result = if args[2] == 0 {
-                    if args[3] == 0 && options & DUPLICATE_CLOSE_SOURCE != 0 {
-                        Ok(None)
-                    } else {
-                        Err(STATUS_INVALID_HANDLE)
-                    }
-                } else {
-                    let Some(target_pid) = self.resolve_process_handle(args[2]) else {
-                        return STATUS_INVALID_HANDLE;
-                    };
-                    target_pid_for_peak = Some(target_pid);
-                    let desired_access =
-                        (options & DUPLICATE_SAME_ACCESS == 0).then_some(nt_ulong_arg(args[4]));
-                    match self.duplicate_process_handle_with_request_source(
-                        source_pid,
-                        source_handle,
-                        target_pid,
-                        desired_access,
-                    ) {
-                        Ok((handle, owner_pid, recovered)) => {
-                            close_source_pid = Some(owner_pid);
-                            recovered_source_from_csr_client = recovered;
-                            Ok(Some(handle as u64))
-                        }
-                        Err(status) => Err(status),
-                    }
-                };
-
-                if options & DUPLICATE_CLOSE_SOURCE != 0 {
-                    if close_source_pid.is_none() {
-                        close_source_pid = self.csr_client_source_pid_for_handle(source_handle);
-                    }
-                    if let Some(pid) = close_source_pid {
-                        let _ = self.close_process_handle(pid, args[1]);
-                    }
-                }
-                if self.current_badge == 12 {
-                    print_str(b"[duplicate-object] source=0x");
-                    print_hex_u64(args[1]);
-                    print_str(b" target-out=0x");
-                    print_hex_u64(args[3]);
-                    print_str(b" options=0x");
-                    print_hex(options);
-                    match result {
-                        Ok(Some(handle)) => {
-                            print_str(b" native=0x");
-                            print_hex_u64(handle);
-                            print_str(b"\n");
-                        }
-                        Ok(None) => print_str(b" close-only\n"),
-                        Err(status) => {
-                            print_str(b" status=0x");
-                            print_hex(status);
-                            print_str(b"\n");
-                        }
-                    }
-                }
-                if recovered_source_from_csr_client {
-                    let trace = CSR_DUPLICATE_CLIENT_SOURCE_TRACE_N.fetch_add(1, Ordering::Relaxed);
-                    if trace < 32 {
-                        print_str(b"[csr-duplicate] worker_badge=");
-                        print_u64(self.current_badge);
-                        print_str(b" source_handle=0x");
-                        print_hex_u64(args[1]);
-                        print_str(b" source_process=0x");
-                        print_hex_u64(args[0]);
-                        print_str(b" recovered_client_pid=");
-                        print_u64(close_source_pid.unwrap_or(0) as u64);
-                        print_str(b" target_pid=");
-                        print_u64(target_pid_for_peak.unwrap_or(0) as u64);
-                        print_str(b"\n");
-                    }
-                }
-                match result {
-                    Ok(Some(handle)) => {
-                        if !unsafe { self.xas_write_u64(args[3], handle) } {
-                            let _ = self.close_process_handle(target_pid_for_peak.unwrap(), handle);
-                            return STATUS_ACCESS_VIOLATION;
-                        }
-                        0
-                    }
-                    Ok(None) => 0,
-                    Err(status) => status,
-                }
-            }
+            NativeService::NtDuplicateObject => self.nt_duplicate_object(args, ctx.previous_mode),
             // One executive-lifetime table is shared across every hosted process. Add increments a
             // duplicate's reference count, Find does not, and Delete decrements/frees at zero.
             NativeService::NtAddAtom | NativeService::NtFindAtom => unsafe {
@@ -34966,8 +34860,12 @@ impl ExecNtHandler {
                     }
                 }
             },
-            NativeService::NtOpenThreadToken => unsafe { self.nt_open_thread_token(args, false) },
-            NativeService::NtOpenThreadTokenEx => unsafe { self.nt_open_thread_token(args, true) },
+            NativeService::NtOpenThreadToken => unsafe {
+                self.nt_open_thread_token(args, false, ctx.previous_mode)
+            },
+            NativeService::NtOpenThreadTokenEx => unsafe {
+                self.nt_open_thread_token(args, true, ctx.previous_mode)
+            },
             NativeService::NtContinue => unsafe { self.nt_continue(args) },
             NativeService::NtRaiseException => unsafe { self.nt_raise_exception(args) },
             // An active callback is consumed by the continuation path in `service_sec_image`
@@ -37118,10 +37016,12 @@ impl ExecNtHandler {
             NativeService::NtOpenProcessTokenEx => unsafe {
                 self.nt_open_process_token(args[0], nt_ulong_arg(args[1]), args[3])
             },
-            NativeService::NtDuplicateToken => unsafe { self.nt_duplicate_token(args) },
-            NativeService::NtFilterToken => unsafe { self.nt_filter_token(args) },
+            NativeService::NtDuplicateToken => unsafe {
+                self.nt_duplicate_token(args, ctx.previous_mode)
+            },
+            NativeService::NtFilterToken => unsafe { self.nt_filter_token(args, ctx.previous_mode) },
             // NtCreateToken — 13 args (4 register + 9 stack). See `nt_create_token`.
-            NativeService::NtCreateToken => unsafe { self.nt_create_token(args) },
+            NativeService::NtCreateToken => unsafe { self.nt_create_token(args, ctx.previous_mode) },
             NativeService::NtAccessCheck => unsafe { self.nt_access_check(ctx, args) },
             NativeService::NtAccessCheckByType => unsafe {
                 self.nt_access_check_by_type(ctx, args, false)

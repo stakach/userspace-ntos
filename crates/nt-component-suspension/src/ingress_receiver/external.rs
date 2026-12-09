@@ -68,7 +68,7 @@ impl<M> IngressReceiver<M> {
         Ok((
             external.ingress,
             external.completed.take().expect("acknowledged payload"),
-            crate::ExternalSettlement::new(admission),
+            crate::ExternalSettlement::new(admission, crate::ExternalSettlementOutcome::Acknowledged),
         ))
     }
 
@@ -80,6 +80,16 @@ impl<M> IngressReceiver<M> {
         pending: &mut Option<ExternalIngress<M>>,
         query: impl FnOnce(u64, u64) -> Result<ReplyBindingObservation, E>,
     ) -> Result<(ComponentIngress<M>, M), ExternalIngressError<E>> {
+        self.finish_cancelled_external_with_settlement(pending, query)
+            .map(|(owner, message, _settlement)| (owner, message))
+    }
+
+    /// `finish_cancelled_external`, issuing the Cancelled settlement for dependent work.
+    pub fn finish_cancelled_external_with_settlement<E>(
+        &mut self,
+        pending: &mut Option<ExternalIngress<M>>,
+        query: impl FnOnce(u64, u64) -> Result<ReplyBindingObservation, E>,
+    ) -> Result<(ComponentIngress<M>, M, crate::ExternalSettlement), ExternalIngressError<E>> {
         let external = pending.as_ref().ok_or(ExternalIngressError::Empty)?;
         if self.endpoint() != external.ingress.endpoint()
             || !self.store.owns_external(&external.reservation)
@@ -94,6 +104,7 @@ impl<M> IngressReceiver<M> {
         {
             return Err(ExternalIngressError::NotFree);
         }
+        let admission = external.admission_key();
         let mut external = pending
             .take()
             .expect("preflight external stop cancellation");
@@ -104,7 +115,8 @@ impl<M> IngressReceiver<M> {
             .take()
             .or(held)
             .expect("owned canceled payload");
-        Ok((ingress, message))
+        Ok((ingress, message,
+            crate::ExternalSettlement::new(admission, crate::ExternalSettlementOutcome::Cancelled)))
     }
 
     /// An atomic context restart consumes the Call without a Reply or Stop. Require its own
@@ -114,6 +126,16 @@ impl<M> IngressReceiver<M> {
         pending: &mut Option<ExternalIngress<M>>,
         query: impl FnOnce(u64, u64) -> Result<ReplyBindingObservation, E>,
     ) -> Result<(ComponentIngress<M>, M), ExternalIngressError<E>> {
+        self.finish_restarted_external_with_settlement(pending, query)
+            .map(|(owner, message, _settlement)| (owner, message))
+    }
+
+    /// `finish_restarted_external`, issuing the Restarted settlement for dependent work.
+    pub fn finish_restarted_external_with_settlement<E>(
+        &mut self,
+        pending: &mut Option<ExternalIngress<M>>,
+        query: impl FnOnce(u64, u64) -> Result<ReplyBindingObservation, E>,
+    ) -> Result<(ComponentIngress<M>, M, crate::ExternalSettlement), ExternalIngressError<E>> {
         let external = pending.as_ref().ok_or(ExternalIngressError::Empty)?;
         if self.endpoint() != external.ingress.endpoint()
             || !self.store.owns_external(&external.reservation)
@@ -131,12 +153,14 @@ impl<M> IngressReceiver<M> {
         {
             return Err(ExternalIngressError::NotFree);
         }
+        let admission = external.admission_key();
         let mut external = pending
             .take()
             .expect("preflight external restart completion");
         self.store.release_external(&mut external.reservation);
         let (ingress, message) = external.ingress.into_unbound_parts();
-        Ok((ingress, message.expect("owned restarted payload")))
+        Ok((ingress, message.expect("owned restarted payload"),
+            crate::ExternalSettlement::new(admission, crate::ExternalSettlementOutcome::Restarted)))
     }
 }
 
