@@ -2260,16 +2260,20 @@ pub(crate) unsafe fn restart_hosted(
         }
     }
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
-    let (ready, _message) = owner()
+    let (ready, _message, settlement) = owner()
         .receiver
         .as_mut()
         .expect("ready receiver")
-        .finish_restarted_external(&mut row.call, |tcb, reply| {
+        .finish_restarted_external_with_settlement(&mut row.call, |tcb, reply| {
             crate::spawn_hosts::query_component_reply_binding(tcb, reply)
         })
         .map_err(|_| Error::Reply)?;
     row.recycled = Some(ready);
     row.completion = Some(Completion::Restarted);
+    // A delivered exception definitely ended a Receive child's Call (#727 F1): settle its held
+    // parent's barrier. The restart itself is done; a refused settlement stays in the row as
+    // `rejected`, and the parent's outer boundary names that stop.
+    let _rejected = settle_receive(row, settlement).is_err();
     Ok(Ok(()))
 }
 
@@ -2701,8 +2705,9 @@ pub(crate) unsafe fn receive_child_pending() -> bool {
     })
 }
 
-/// The selected child whose acknowledged syscall is blocked by the shared page. A different
-/// pending Receive cannot authorize holder-only ingress while this parent remains parked.
+/// The selected child whose Call definitely ended (ACK, delivered exception or rundown) but
+/// whose parent's restore is blocked by the shared page. A different pending Receive cannot
+/// authorize holder-only ingress while this parent remains parked.
 pub(crate) unsafe fn receive_child_pending_exact(
     key: nt_user_host::receive_page_progress::ReceivePageProgressKey,
 ) -> bool {
@@ -2710,7 +2715,7 @@ pub(crate) unsafe fn receive_child_pending_exact(
         row.delivered
             && row.admission == key.child
             && row.recycled.as_ref().is_some_and(|call| call.reply() == key.child.reply())
-            && row.completion == Some(Completion::Acknowledged)
+            && row.completion.is_some()
             && row.receive_settlement.as_ref().is_some_and(|receive| {
                 !receive.transferred
                     && receive.rejected.is_none()
@@ -2845,7 +2850,7 @@ pub(crate) unsafe fn outer_boundary_ready() -> bool {
     !crate::win32k_shared_page_authority::is_held()
         && (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| row.receive_settlement.as_ref()
         .is_some_and(|receive| !receive.transferred)
-        && row.completion == Some(Completion::Acknowledged))
+        && row.completion.is_some())
 }
 
 pub(crate) unsafe fn take_outer_boundary()
@@ -2858,7 +2863,9 @@ pub(crate) unsafe fn take_outer_boundary()
         let Some(receive) = row.receive_settlement.as_mut() else {
             continue;
         };
-        if receive.transferred || row.completion != Some(Completion::Acknowledged) {
+        // Any definite end of the child's Call settles its barrier (#727 F1): a Reply ACK, a
+        // delivered exception (Restarted) or rundown (Cancelled).
+        if receive.transferred || row.completion.is_none() {
             continue;
         }
         if receive.rejected.is_some() {
@@ -3116,11 +3123,11 @@ unsafe fn cancel_hosted_inner(
         let _durable = crate::allocator::enter_durable();
         cancellations.try_reserve(1).map_err(|_| Error::Capacity)?;
     }
-    let (ready, _cancelled) = owner
+    let (ready, _cancelled, settlement) = owner
         .receiver
         .as_mut()
         .expect("ready receiver")
-        .finish_cancelled_external(&mut row.call, |tcb, reply| {
+        .finish_cancelled_external_with_settlement(&mut row.call, |tcb, reply| {
             crate::spawn_hosts::query_component_reply_binding(tcb, reply)
         })
         .map_err(|_| Error::Retirement)?;
@@ -3130,6 +3137,10 @@ unsafe fn cancel_hosted_inner(
     });
     row.recycled = Some(ready);
     row.completion = Some(Completion::Cancelled);
+    // Rundown definitely ended a Receive child's Call (#727 F1): settle its held parent's
+    // barrier. A refused settlement stays in the row as `rejected`, and the parent's outer
+    // boundary names that stop.
+    let _rejected = settle_receive(row, settlement).is_err();
     // Queued Calls were never handed to a legacy semantic owner.
     match permitted {
         PermittedDeferred::Processor(ticket) => {
