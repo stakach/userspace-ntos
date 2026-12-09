@@ -80,7 +80,7 @@ fn held_page_wait_acquires_a_call_without_releasing_the_selected_child() {
         "the native receive must follow the exact holder proof and finite permit");
 
     let exact_child = body(HOSTED, "pub(crate) unsafe fn receive_child_pending_exact(");
-    for proof in ["receive.barrier.admission_key()", "parent.identity()", "Completion::Acknowledged", "!receive.transferred", "row.recycled.as_ref()"] {
+    for proof in ["receive.barrier.admission_key()", "parent.identity()", "Completion::Acknowledged", "selected(row)", "!receive.state.is_rejected()", "row.recycled.as_ref()"] {
         assert!(exact_child.contains(proof), "the selected child proof lacks {proof}");
     }
 

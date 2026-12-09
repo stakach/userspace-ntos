@@ -41,7 +41,7 @@ fn a_definite_cancellation_settles_the_receive_child() {
 #[test]
 fn the_outer_boundary_accepts_every_definite_child_completion() {
     let boundary = body(HOSTED, "pub(crate) unsafe fn take_outer_boundary()");
-    assert!(boundary.contains("if receive.transferred || row.completion.is_none() {"),
+    assert!(boundary.contains("if !receive.state.is_selected() || row.completion.is_none() {"),
         "an unsettled child is skipped; an acknowledged, restarted or cancelled one is not");
     assert!(!boundary.contains("Some(Completion::Acknowledged)"),
         "the boundary does not require a Reply ACK");
