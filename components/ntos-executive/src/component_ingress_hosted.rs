@@ -2705,9 +2705,10 @@ pub(crate) unsafe fn receive_child_pending() -> bool {
     })
 }
 
-/// The selected child whose Call definitely ended (ACK, delivered exception or rundown) but
-/// whose parent's restore is blocked by the shared page. A different pending Receive cannot
-/// authorize holder-only ingress while this parent remains parked.
+/// The selected child whose acknowledged syscall is blocked by the shared page. A different
+/// pending Receive cannot authorize holder-only ingress while this parent remains parked.
+/// A restarted or cancelled child does not authorize holder ingress (#727 F1): its parent's
+/// page wait stays the named page-boundary stop.
 pub(crate) unsafe fn receive_child_pending_exact(
     key: nt_user_host::receive_page_progress::ReceivePageProgressKey,
 ) -> bool {
@@ -2715,7 +2716,7 @@ pub(crate) unsafe fn receive_child_pending_exact(
         row.delivered
             && row.admission == key.child
             && row.recycled.as_ref().is_some_and(|call| call.reply() == key.child.reply())
-            && row.completion.is_some()
+            && row.completion == Some(Completion::Acknowledged)
             && row.receive_settlement.as_ref().is_some_and(|receive| {
                 !receive.transferred
                     && receive.rejected.is_none()

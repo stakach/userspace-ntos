@@ -47,14 +47,14 @@ fn the_outer_boundary_accepts_every_definite_child_completion() {
         "the boundary does not require a Reply ACK");
 }
 
-/// The scheduling hint and the page-holder authority agree with the boundary itself.
+/// The scheduling hint agrees with the boundary. Page-holder ingress stays authorized only by
+/// an acknowledged child: a restarted or cancelled child blocked by the page keeps the named
+/// page-boundary stop.
 #[test]
-fn the_boundary_hint_and_page_holder_authority_accept_the_same_completions() {
+fn the_boundary_hint_accepts_the_same_completions_and_holder_ingress_does_not() {
     let ready = body(HOSTED, "pub(crate) unsafe fn outer_boundary_ready()");
     assert!(ready.contains("&& row.completion.is_some())"), "{ready}");
+    assert!(!ready.contains("Completion::Acknowledged"), "the hint still requires a Reply ACK");
     let exact = body(HOSTED, "pub(crate) unsafe fn receive_child_pending_exact(");
-    assert!(exact.contains("&& row.completion.is_some()"), "{exact}");
-    for (name, source) in [("ready", ready), ("exact", exact)] {
-        assert!(!source.contains("Completion::Acknowledged"), "{name} still requires a Reply ACK");
-    }
+    assert!(exact.contains("&& row.completion == Some(Completion::Acknowledged)"), "{exact}");
 }
