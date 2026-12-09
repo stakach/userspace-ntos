@@ -347,6 +347,14 @@ pub fn access_check_by_type(
     if use_result_list {
         return Ok(per_object);
     }
+    // The privilege policy check precedes every per-object evaluation, so its refusal is the
+    // aggregate status rather than an access denial.
+    if let Some(index) = per_object
+        .iter()
+        .position(|result| result.status == STATUS_PRIVILEGE_NOT_HELD)
+    {
+        return Ok(vec![per_object.swap_remove(index)]);
+    }
 
     let granted = per_object
         .iter()
@@ -397,12 +405,17 @@ fn access_check_internal(
         return denied();
     }
 
-    // User-mode ACCESS_SYSTEM_SECURITY requires SeSecurityPrivilege (spec §9.7).
+    // User-mode ACCESS_SYSTEM_SECURITY requires SeSecurityPrivilege (spec §9.7). ReactOS
+    // SePrivilegePolicyCheck refuses it with STATUS_PRIVILEGE_NOT_HELD, not an access denial.
     if want & ACCESS_SYSTEM_SECURITY != 0 {
         if token.has_privilege(SE_SECURITY) {
             privileges_used.push(SE_SECURITY);
         } else {
-            return denied();
+            return AccessCheckResult {
+                status: STATUS_PRIVILEGE_NOT_HELD,
+                granted_access: 0,
+                privileges_used: Vec::new(),
+            };
         }
     }
 

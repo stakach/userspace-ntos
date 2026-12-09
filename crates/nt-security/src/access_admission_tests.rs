@@ -117,8 +117,54 @@ fn kernel_zero_access_and_security_rights_bypass_user_checks_without_privilege_u
                 ProcessorMode::UserMode
             )
             .status,
-            STATUS_ACCESS_DENIED
+            if request == 0 {
+                STATUS_ACCESS_DENIED
+            } else {
+                STATUS_PRIVILEGE_NOT_HELD
+            }
         );
+    }
+}
+
+#[test]
+fn user_by_type_security_rights_without_privilege_report_privilege_not_held() {
+    // ReactOS SeAccessCheckByType propagates SePrivilegePolicyCheck's status to every result
+    // entry, or to the single aggregate status, with nothing granted.
+    let types = [
+        ObjectTypeEntry {
+            level: 0,
+            object_type: [3; 16],
+        },
+        ObjectTypeEntry {
+            level: 1,
+            object_type: [4; 16],
+        },
+    ];
+    for result_list in [true, false] {
+        for request in [
+            ACCESS_SYSTEM_SECURITY,
+            MAXIMUM_ALLOWED | ACCESS_SYSTEM_SECURITY,
+        ] {
+            let results = access_check_by_type(
+                &read_only(),
+                &AccessToken::user(123),
+                None,
+                request,
+                &types,
+                &mapping(),
+                ProcessorMode::UserMode,
+                result_list,
+            )
+            .unwrap();
+            assert_eq!(results.len(), if result_list { 2 } else { 1 });
+            for result in results {
+                assert_eq!(
+                    (result.status, result.granted_access),
+                    (STATUS_PRIVILEGE_NOT_HELD, 0)
+                );
+                assert!(result.privileges_used.is_empty());
+            }
+        }
     }
 }
 
