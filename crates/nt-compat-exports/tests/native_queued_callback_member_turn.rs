@@ -122,8 +122,9 @@ fn a_waiting_step_is_woken_by_a_members_release_not_a_re_pass() {
         &[
             "self.table.accept_turn_terminal(run, terminal)",
             "Ok((token, _)) => {",
-            "MEMBER_RELEASES.fetch_add(1, Ordering::Release)",
+            "local().member_releases.fetch_add(1, Ordering::Release)",
         ],
     );
-    assert_eq!(TURN.matches("MEMBER_RELEASES.fetch_add(").count(), 1);
+    assert_eq!(TURN.matches("member_releases.fetch_add(").count(), 1);
+    assert!(TURN.contains("local().member_releases.load(Ordering::Acquire)"));
 }

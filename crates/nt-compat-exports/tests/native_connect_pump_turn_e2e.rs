@@ -759,10 +759,14 @@ use crate::nt_component_suspension::{
 
 pub struct Local {
     pub turn_park: AtomicPtr<()>,
+    pub member_releases: std::sync::atomic::AtomicU64,
 }
 thread_local! {
     static LOCAL: &'static Local =
-        Box::leak(Box::new(Local { turn_park: AtomicPtr::new(std::ptr::null_mut()) }));
+        Box::leak(Box::new(Local {
+            turn_park: AtomicPtr::new(std::ptr::null_mut()),
+            member_releases: std::sync::atomic::AtomicU64::new(0),
+        }));
 }
 pub(crate) fn local() -> &'static Local {
     LOCAL.with(|local| *local)

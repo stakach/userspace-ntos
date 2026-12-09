@@ -89,13 +89,10 @@ impl PumpTurnError {
     }
 }
 
-/// Pool members released back to idle by an exact terminal (#382 T3). A turn waiting for an
-/// admissible member compares it in its wake record.
-static MEMBER_RELEASES: AtomicU64 = AtomicU64::new(0);
-
-/// The member-release epoch a parked turn's wake record compares.
+/// The member-release epoch a parked turn's wake record compares: root's count of members an
+/// exact terminal released back to idle (#382 T3).
 pub(crate) fn member_release_epoch() -> u64 {
-    MEMBER_RELEASES.load(Ordering::Acquire)
+    local().member_releases.load(Ordering::Acquire)
 }
 
 /// The turn's name in receipts.
@@ -652,7 +649,7 @@ impl NativeWorkerProbe {
             Ok((token, _)) => {
                 self.root = Some(token);
                 // The member is idle again: a turn waiting for one may now be admitted.
-                MEMBER_RELEASES.fetch_add(1, Ordering::Release);
+                local().member_releases.fetch_add(1, Ordering::Release);
             }
             Err((_, run, _terminal)) =>
                 return self.retain_turn_run(run, ProbeFailure::at(b"turn-terminal", info)),
