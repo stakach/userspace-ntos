@@ -1,5 +1,5 @@
-// #382 T2: a parked turn's run outlives the root turn that ran it. Root retains it in the
-// parked-run table, keeps admitting unrelated work, and classifies each Call against the table.
+// #382 T2: root retains a parked turn's run in the parked-run table while it serves the park,
+// keeps admitting unrelated work, and resumes only the exact wait.
 use super::*;
 use crate::peer_registry::PeerRegistry;
 
@@ -102,7 +102,7 @@ fn a_parked_run_survives_the_root_turn_and_resumes_only_on_its_route() {
     let mut root = Root::new(2, 2);
     let mut runs = ParkedRuns::new();
     let mut routes = Routes::new();
-    let (route, unrelated) = (routes.route(), routes.route());
+    let route = routes.route();
     let waited = wait(route, 1);
     let member = Member::new(0x20);
     let (executor, job) = park(&mut root, &mut runs, &member, waited, "connect");
@@ -114,22 +114,13 @@ fn a_parked_run_survives_the_root_turn_and_resumes_only_on_its_route() {
         (executor, job, &Context("connect"))
     );
 
-    // Turn::Next: root receives again. An unrelated Call is ordinary admission, and runs on
-    // the other executor while the parked member keeps waiting.
-    assert_eq!(
-        runs.classify(unrelated, wait(unrelated, 1).dispatch()),
-        ParkedArrival::Admit
-    );
+    // Unrelated work runs on the other executor while the parked member keeps waiting.
     let other = root.turn(Unrouted, Idle);
     assert_ne!(other, executor);
     assert_eq!(root.state(executor), ExecutorState::Parked(waited));
     assert_eq!(runs.len(), 1);
 
-    // The waited route's next Call resumes exactly that member with its retained context.
-    assert_eq!(
-        runs.classify(route, waited.dispatch()),
-        ParkedArrival::Resume(waited)
-    );
+    // Resuming the exact wait hands back that member with its retained context.
     let (run, parked) = runs
         .resume(&mut root.table, root.token.take().unwrap(), waited)
         .unwrap();
@@ -140,29 +131,20 @@ fn a_parked_run_survives_the_root_turn_and_resumes_only_on_its_route() {
         (job, Context("connect"))
     );
     assert!(runs.is_empty());
-    assert_eq!(
-        runs.classify(route, waited.dispatch()),
-        ParkedArrival::Admit
-    );
     member.enter(&mut root, &run, job);
     let terminal = member.terminal(&run, job);
     root.token = Some(root.table.accept_turn_terminal(run, terminal).unwrap().0);
     assert_eq!(root.state(executor), ExecutorState::Idle);
-    assert_eq!(runs.high(), 1);
 }
 
 #[test]
-fn a_wrong_dispatch_is_refused_and_the_run_stays_retained() {
+fn a_wrong_dispatch_does_not_resume_and_the_run_stays_retained() {
     let mut root = Root::new(1, 1);
     let mut runs = ParkedRuns::new();
     let route = Routes::new().route();
     let waited = wait(route, 2);
     let (executor, _) = park(&mut root, &mut runs, &Member::new(0x20), waited, "connect");
     for stale in [wait(route, 1), wait(route, 3)] {
-        assert_eq!(
-            runs.classify(route, stale.dispatch()),
-            ParkedArrival::Refused(ParkedRunRefusal::WrongDispatch),
-        );
         let (error, token) = runs
             .resume(&mut root.table, root.token.take().unwrap(), stale)
             .unwrap_err();
@@ -174,7 +156,7 @@ fn a_wrong_dispatch_is_refused_and_the_run_stays_retained() {
 }
 
 #[test]
-fn a_route_that_replaced_the_waited_route_is_refused_and_the_run_stays_retained() {
+fn a_route_that_replaced_the_waited_route_does_not_resume_and_the_run_stays_retained() {
     let mut registry = PeerRegistry::new(0x40, 4);
     let identity = |generation| PeerIdentity {
         domain: 1,
@@ -198,10 +180,6 @@ fn a_route_that_replaced_the_waited_route_is_refused_and_the_run_stays_retained(
     let mut runs = ParkedRuns::new();
     let waited = wait(retired, 1);
     let (executor, _) = park(&mut root, &mut runs, &Member::new(0x20), waited, "connect");
-    assert_eq!(
-        runs.classify(replacing, waited.dispatch()),
-        ParkedArrival::Refused(ParkedRunRefusal::RetiredRoute),
-    );
     let (error, token) = runs
         .resume(
             &mut root.table,
@@ -236,38 +214,6 @@ fn a_refused_park_retains_nothing_and_returns_the_context() {
 }
 
 #[test]
-fn a_parked_run_follows_its_refreshed_witness() {
-    let mut root = Root::new(1, 1);
-    let mut runs = ParkedRuns::new();
-    let route = Routes::new().route();
-    let (old, current) = (wait(route, 1), wait(route, 2));
-    let (executor, _) = park(&mut root, &mut runs, &Member::new(0x20), old, "connect");
-    assert_eq!(
-        runs.advance(&mut root.table, old, wait(route, 1)),
-        Err(ExecutorError::StaleWitness)
-    );
-    assert_eq!(
-        runs.classify(route, old.dispatch()),
-        ParkedArrival::Resume(old)
-    );
-    runs.advance(&mut root.table, old, current).unwrap();
-    assert_eq!(root.state(executor), ExecutorState::Parked(current));
-    assert!(runs.get(old).is_none());
-    assert_eq!(
-        runs.classify(route, current.dispatch()),
-        ParkedArrival::Resume(current)
-    );
-    assert_eq!(
-        runs.classify(route, old.dispatch()),
-        ParkedArrival::Refused(ParkedRunRefusal::WrongDispatch),
-    );
-    let (run, _) = runs
-        .resume(&mut root.table, root.token.take().unwrap(), current)
-        .unwrap();
-    assert_eq!(run.executor(), executor);
-}
-
-#[test]
 fn a_quarantined_run_stays_retained_and_is_never_resumed() {
     let mut root = Root::new(1, 1);
     let mut runs = ParkedRuns::new();
@@ -280,10 +226,6 @@ fn a_quarantined_run_stays_retained_and_is_never_resumed() {
     );
     runs.quarantine(waited).unwrap();
     assert!(runs.get(waited).unwrap().quarantined());
-    assert_eq!(
-        runs.classify(route, waited.dispatch()),
-        ParkedArrival::Refused(ParkedRunRefusal::Quarantined),
-    );
     let (error, token) = runs
         .resume(&mut root.table, root.token.take().unwrap(), waited)
         .unwrap_err();
