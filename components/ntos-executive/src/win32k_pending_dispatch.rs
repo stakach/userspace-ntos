@@ -14,23 +14,6 @@ pub(crate) struct ReceiveYield {
     pub shared_resume: SharedResumeSnapshot,
 }
 
-/// A selected ordinary root Call has not entered its handler. The physical parent remains in
-/// PARENTS; this copyable ticket is only a selector, never a replacement for its held Reply.
-#[derive(Clone, Copy)]
-pub(crate) enum RootIngressYield {
-    ParkedUnbound {
-        ticket: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
-        child: nt_component_suspension::ExternalAdmissionKey,
-        owner: nt_component_suspension::SuspensionOwner,
-        shared_resume: SharedResumeSnapshot,
-    },
-    /// A native park or cancellation was uncertain. CALLS and PARENTS retain their owners;
-    /// the outer handoff quarantines this admission until an exact reconciliation path exists.
-    Retained {
-        child: nt_component_suspension::ExternalAdmissionKey,
-    },
-}
-
 /// A dispatch worker's exact retained service wait while the win32k syscall pump yields its
 /// receive half to the root. This does not represent a nested parent or a provider completion.
 #[derive(Clone, Copy)]
@@ -84,6 +67,16 @@ pub(crate) struct PendingServiceWaitDispatch {
 
 pub(super) static mut SERVICE_WAIT_PENDING_DISPATCH: Option<PendingServiceWaitDispatch> = None;
 
+/// Advances whenever a pending wait slot or GUI copyout row is published or settled. A
+/// suspended initial callout whose own dispatch is absent waits on it, never spinning.
+static PENDING_OWNER_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn pending_owner_epoch() -> u64 { PENDING_OWNER_EPOCH.load(Ordering::Relaxed) }
+
+pub(crate) fn advance_pending_owner_epoch() {
+    PENDING_OWNER_EPOCH.fetch_add(1, Ordering::Relaxed);
+}
+
 pub(crate) unsafe fn take_pending_service_wait_dispatch() -> Option<PendingServiceWaitDispatch> {
     core::ptr::replace(core::ptr::addr_of_mut!(SERVICE_WAIT_PENDING_DISPATCH), None)
 }
@@ -94,6 +87,7 @@ pub(crate) unsafe fn restore_pending_service_wait_dispatch(
     let slot = &mut *core::ptr::addr_of_mut!(SERVICE_WAIT_PENDING_DISPATCH);
     if slot.is_some() { return false; }
     *slot = Some(pending);
+    advance_pending_owner_epoch();
     true
 }
 
@@ -162,96 +156,6 @@ pub(crate) unsafe fn restore_pending_root_maintenance_dispatch(
 pub(crate) struct PendingReceiveDispatch {
     pub yielded: ReceiveYield,
     pub snapshot: SuspendedPumpSnapshot,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct PendingRootIngressDispatch {
-    pub yielded: RootIngressYield,
-    pub snapshot: SuspendedPumpSnapshot,
-}
-
-pub(super) static mut ROOT_INGRESS_PENDING_DISPATCH: Option<PendingRootIngressDispatch> = None;
-
-pub(crate) unsafe fn pending_root_ingress_dispatch_is_some() -> bool {
-    (&*core::ptr::addr_of!(ROOT_INGRESS_PENDING_DISPATCH)).is_some()
-}
-
-pub(crate) unsafe fn pending_root_ingress_dispatch_identity() -> Option<(
-    Win32kClientContext, nt_user_callback::DispatchContext,
-)> {
-    let pending = (&*core::ptr::addr_of!(ROOT_INGRESS_PENDING_DISPATCH)).as_ref()?;
-    Some((pending.snapshot.client, pending.snapshot.dispatch))
-}
-
-/// Observe a selectable root child without moving its saved pump or physical parent. Retained
-/// and uncertain yields do not expose a selector; the later take rechecks both identities.
-pub(crate) unsafe fn pending_root_ingress_selector() -> Option<(
-    crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
-    nt_component_suspension::ExternalAdmissionKey,
-)> {
-    let pending = (&*core::ptr::addr_of!(ROOT_INGRESS_PENDING_DISPATCH)).as_ref()?;
-    let RootIngressYield::ParkedUnbound { ticket, child, .. } = pending.yielded else {
-        return None;
-    };
-    if !crate::spawn_hosts::shared_ingress::owner::runtime
-        ::prepared_root_ingress_child_is_current(child)
-        || crate::spawn_hosts::shared_ingress::owner::runtime::nested
-            ::parked_unbound_root_parent(ticket, child).is_none()
-    {
-        return None;
-    }
-    Some((ticket, child))
-}
-
-/// The slot and the physical parent travel together across the serialized outer handoff.
-/// This bundle is intentionally move-only even though the saved pump snapshot is copyable.
-pub(crate) struct TakenRootIngressDispatch {
-    pub(crate) pending: PendingRootIngressDispatch,
-    pub(crate) parent: crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
-}
-
-/// Claim only the exact prepared child and parked physical parent. A retained/uncertain yield
-/// never grants a parent handle, and any failed check leaves the pending slot untouched.
-pub(crate) unsafe fn take_pending_root_ingress_dispatch(
-    ticket: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
-    child: nt_component_suspension::ExternalAdmissionKey,
-) -> Option<TakenRootIngressDispatch> {
-    let slot = &mut *core::ptr::addr_of_mut!(ROOT_INGRESS_PENDING_DISPATCH);
-    let pending = slot.as_ref()?;
-    let RootIngressYield::ParkedUnbound {
-        ticket: pending_ticket, child: pending_child, ..
-    } = pending.yielded else { return None };
-    if pending_ticket != ticket || pending_child != child
-        || !crate::spawn_hosts::shared_ingress::owner::runtime
-            ::prepared_root_ingress_child_is_current(child)
-    {
-        return None;
-    }
-    let parent = crate::spawn_hosts::shared_ingress::owner::runtime::nested
-        ::parked_unbound_root_parent(ticket, child)?;
-    let pending = core::ptr::replace(slot, None)?;
-    Some(TakenRootIngressDispatch { pending, parent })
-}
-
-/// A pre-effect refusal must return both the saved pump and its move-only parent selector.
-/// If identity or the destination slot changed, the caller retains the complete bundle.
-pub(crate) unsafe fn restore_pending_root_ingress_dispatch(
-    taken: TakenRootIngressDispatch,
-) -> Result<(), TakenRootIngressDispatch> {
-    let RootIngressYield::ParkedUnbound { ticket, child, .. } = taken.pending.yielded
-    else { return Err(taken) };
-    if taken.parent.ticket() != ticket
-        || !crate::spawn_hosts::shared_ingress::owner::runtime
-            ::prepared_root_ingress_child_is_current(child)
-        || crate::spawn_hosts::shared_ingress::owner::runtime::nested
-            ::parked_unbound_root_parent(ticket, child).is_none()
-    {
-        return Err(taken);
-    }
-    let slot = &mut *core::ptr::addr_of_mut!(ROOT_INGRESS_PENDING_DISPATCH);
-    if slot.is_some() { return Err(taken) }
-    *slot = Some(taken.pending);
-    Ok(())
 }
 
 pub(super) static mut RECEIVE_PENDING_DISPATCH: Option<PendingReceiveDispatch> = None;
@@ -1110,6 +1014,7 @@ pub(crate) unsafe fn restore_pending_receive_dispatch(pending: PendingReceiveDis
     let slot = &mut *core::ptr::addr_of_mut!(RECEIVE_PENDING_DISPATCH);
     if slot.is_some() { return false; }
     *slot = Some(pending);
+    advance_pending_owner_epoch();
     true
 }
 
@@ -1186,14 +1091,23 @@ pub(crate) enum ProviderWaitPumpCompletion {
     Failed(i32),
 }
 
-/// What a provider-wait resume returns. A pause whose owner is not implemented yet (#676,
-/// #628) is not a provider completion: the caller retains it raw with its prior owner.
+/// What a provider-wait resume returns. A pause whose owner is not implemented yet (#628)
+/// is not a provider completion: the caller retains it raw with its prior owner.
 pub(crate) enum ProviderWaitResume {
     Pump(ProviderWaitPumpCompletion),
     /// An ordinary GUI copyout with its page still active, for the GUI copyout owner.
     GuiCopyoutPending(crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
     PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel),
+}
+
+/// #671: an ordinary GUI copyout's returned pump, classified once and cached in its row.
+#[derive(Clone, Copy)]
+pub(crate) enum GuiCopyoutResult {
+    Pump(ProviderWaitPumpCompletion),
+    /// A pause with no wait owner here. The GUI row keeps the raw pump: a Root row is
+    /// quarantined, a Resumed frame retains it in its terminal. Never a status.
+    PauseRetained(nt_user_host::pump_pause::PumpPause),
 }
 
 impl From<ProviderWaitPumpCompletion> for ProviderWaitResume {
@@ -1246,6 +1160,26 @@ pub(crate) unsafe fn pending_yield_observation(
     observation
 }
 
+/// The client a pending wait slot holds, without taking it. Provider and LPC slots count only
+/// while their pump's suspension marker is set, exactly as their take functions do.
+pub(crate) unsafe fn peek_pending_yield_client(
+    kind: nt_user_host::yield_handoff::YieldKind,
+) -> Option<Win32kClientContext> {
+    use nt_user_host::yield_handoff::YieldKind;
+    match kind {
+        YieldKind::Receive => (*core::ptr::addr_of!(RECEIVE_PENDING_DISPATCH))
+            .as_ref().map(|pending| pending.snapshot.client),
+        YieldKind::ServiceWait => (*core::ptr::addr_of!(SERVICE_WAIT_PENDING_DISPATCH))
+            .as_ref().map(|pending| pending.snapshot.client),
+        YieldKind::ProviderWait => (PROVIDER_WAIT_LAST_PUMP_SUSPENDED.load(Ordering::Acquire) != 0)
+            .then(|| (*core::ptr::addr_of!(PROVIDER_WAIT_PENDING_DISPATCH))
+                .as_ref().map(|pending| pending.client)).flatten(),
+        YieldKind::LpcWait => (LPC_WAIT_LAST_PUMP_SUSPENDED.load(Ordering::Acquire) != 0)
+            .then(|| (*core::ptr::addr_of!(LPC_WAIT_PENDING_DISPATCH))
+                .as_ref().map(|pending| pending.client)).flatten(),
+    }
+}
+
 /// Take a record out of the pending set without admitting it, naming the client it carried.
 /// Its lane keeps the Call and Reply it yielded with; nothing here resumes or answers them.
 pub(crate) unsafe fn fence_pending_yield(
@@ -1279,6 +1213,7 @@ pub(crate) unsafe fn restore_pending_provider_wait_dispatch(
     if slot.is_some() { return false; }
     *slot = Some(pending);
     PROVIDER_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+    advance_pending_owner_epoch();
     true
 }
 
@@ -1294,6 +1229,7 @@ pub(crate) unsafe fn restore_pending_lpc_wait_dispatch(pending: PendingLpcWaitDi
     if slot.is_some() { return false; }
     *slot = Some(pending);
     LPC_WAIT_LAST_PUMP_SUSPENDED.store(1, Ordering::Release);
+    advance_pending_owner_epoch();
     true
 }
 

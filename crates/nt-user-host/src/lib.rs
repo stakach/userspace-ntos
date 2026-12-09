@@ -37,7 +37,6 @@ pub mod receive_page_claim_owner;
 mod receive_page_progress_tests;
 pub mod pending_receive_child;
 pub mod receive_child_pagein;
-pub mod root_ingress_pass;
 pub mod retained_owner_table;
 pub mod durable_context_lease;
 #[cfg(test)]
@@ -51,7 +50,6 @@ mod win32k_dispatch_outcome_tests;
 mod returned_pump_owner_tests;
 #[cfg(test)]
 mod retained_owner_table_tests;
-pub mod root_ingress_handoff;
 pub mod root_handoff_readmission;
 pub mod hosted_reply_owner_classification;
 #[cfg(test)]
@@ -61,8 +59,6 @@ pub mod root_executor_turn;
 #[cfg(test)]
 #[path = "root_executor_turn_tests.rs"]
 mod root_executor_turn_tests;
-pub mod root_ingress_result;
-pub mod root_ingress_read_request;
 
 mod mechanism;
 mod ntdll;
@@ -103,11 +99,13 @@ pub mod provider_kernel_yield;
 pub mod provider_local_event_request;
 pub mod component_pump;
 pub mod pump_pause;
+pub mod terminal_delivery;
 pub mod yield_handoff;
 #[cfg(test)]
 #[path = "yield_handoff_tests.rs"]
 mod yield_handoff_tests;
 pub mod native_caller_subject;
+pub mod ps_object_security;
 pub mod win32k_subject_lease;
 pub mod win32k_object_security;
 pub mod user_object_handles;

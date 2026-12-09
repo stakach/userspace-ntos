@@ -2,6 +2,9 @@
 
 use super::*;
 use nt_user_host::bootstrap_store::BootstrapStore;
+use nt_user_host::ps_object_security::{
+    assign_process_object_security, assign_thread_object_security,
+};
 
 pub(crate) struct PsBootstrapSeed {
     pub ps: nt_user_host::ps_bootstrap::PsBootstrapState,
@@ -236,7 +239,10 @@ fn seed_processes(entry: u64, parameter: u64) -> Result<PsBootstrapSeed, u32> {
         } else {
             pids[0]
         };
+        // The kernel seeds these on behalf of the initial System thread (PspCreateProcess).
+        let security = assign_process_object_security(pm, tokens, system.thread_id(), Some(parent))?;
         let pid = pm.create_process(image.process_name, Some(parent), None);
+        pm.insert_process_security(pid, security)?;
         let token = tokens.insert(nt_security::AccessToken::system());
         assert_eq!(pm.replace_process_primary_token(pid, Some(token)), Ok(None));
         pids[pi] = pid;
@@ -246,7 +252,10 @@ fn seed_processes(entry: u64, parameter: u64) -> Result<PsBootstrapSeed, u32> {
         assert!(pm.set_peb_base(pid, SMSS_PEB_VA));
     }
     for (pi, &pid) in pids.iter().enumerate() {
+        // PspCreateThread's subject is the creating (System) process.
+        let security = assign_thread_object_security(pm, tokens, system.process_id())?;
         main_tids[pi] = pm.create_thread(pid, 0, 0, false)?;
+        pm.insert_thread_security(main_tids[pi], security)?;
     }
     for &pid in &pids {
         pm.reserve_handles(pid, PM_HANDLE_RESERVE);

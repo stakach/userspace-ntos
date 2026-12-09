@@ -115,9 +115,12 @@ pub(crate) enum ReceivePumpCompletion {
     ServiceReparked(PendingServiceWaitDispatch),
     CaptureRefused(PendingReceiveDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel,
         crate::service_sec_image::GuiCallbackTransfer),
-    /// A pause whose owner is not implemented yet (#676, #628), retained raw.
+    /// A pause whose owner is not implemented yet (#628), retained raw.
     PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel, crate::service_sec_image::GuiCallbackTransfer),
+    /// #671: an ordinary GUI copyout whose page is still unsettled; the GUI owner captures it.
+    GuiCopyoutPending(crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel,
+        crate::service_sec_image::GuiCallbackTransfer),
     Deferred(runtime::ReceiveSettlementBoundary),
     /// Physical parent or page restoration has an uncertain effect; exact owners remain fenced.
     Fenced,
@@ -130,7 +133,7 @@ pub(crate) enum ServiceWaitPumpCompletion {
     ServiceReparked(PendingServiceWaitDispatch),
     ReceiveReparked(PendingReceiveDispatch),
     CaptureRefused(PendingServiceWaitDispatch, crate::spawn_hosts::PumpResult, crate::spawn_hosts::PumpChannel),
-    /// A pause whose owner is not implemented yet (#676, #628), retained raw.
+    /// A pause whose owner is not implemented yet (#628), retained raw.
     PauseRetained(nt_user_host::pump_pause::ResumePumpPause, crate::spawn_hosts::PumpResult,
         crate::spawn_hosts::PumpChannel),
     /// The continuation's authority was refused before anything reached the provider.
@@ -167,14 +170,6 @@ pub(crate) enum RootMaintenancePumpCompletion {
 pub(crate) struct RootMaintenancePumpReturn {
     pub(crate) completion: RootMaintenancePumpCompletion,
     pub(crate) reply_cap: u64,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum RootIngressUnwindPumpCompletion {
-    Restored(ProviderWaitPumpCompletion),
-    ReceiveReparked(PendingReceiveDispatch),
-    ServiceReparked(PendingServiceWaitDispatch),
-    MaintenanceReparked(PendingRootMaintenanceDispatch),
 }
 
 #[derive(Clone, Copy)]
@@ -553,7 +548,6 @@ unsafe fn trace_receive_failure(
             print_str(b" top=");
             print_u64(match frame.key.kind {
                 nt_component_suspension::SuspensionKind::Receive => 1,
-                nt_component_suspension::SuspensionKind::RootIngress => 7,
                 nt_component_suspension::SuspensionKind::ServiceWait => 2,
                 nt_component_suspension::SuspensionKind::ProviderWait => 3,
                 nt_component_suspension::SuspensionKind::LpcRequest => 4,
@@ -965,80 +959,6 @@ pub(crate) unsafe fn prepare_receive_yield(
     }))
 }
 
-/// Prepare one ordinary root Call without entering the borrowed executive handler. The parent
-/// is parked but deliberately left unbound: the serialized root owner must authenticate the
-/// child's File route before it may bind/deliver it, or perform an undelivered parent unwind.
-/// This entry is dormant until both outer outcomes have exact native checkpoints and an
-/// initial-dispatch provenance gate excludes resumed provider/callback receive halves.
-pub(crate) unsafe fn prepare_root_ingress_yield(
-    channel: &crate::spawn_hosts::PumpChannel,
-) -> Result<Option<RootIngressYield>, runtime::Error> {
-    if !channel.caps.hosted_receive_yield
-        || channel.kernel_caller.is_some()
-        || channel.caps.kind != crate::spawn_hosts::ReqKind::Syscall
-        || crate::writable_fs::volume_owner::owns_volume()
-    {
-        return Ok(None);
-    }
-    let Some(provenance) = channel.initial_root_dispatch else { return Ok(None); };
-    let Some(caller) = channel.logical_caller else { return Ok(None); };
-    let nt_user_host::process_identity::ProcessGeneration::Hosted(generation) =
-        caller.process().generation
-    else { return Ok(None); };
-    let snapshot = runtime::hold_snapshot();
-    let (Some(child), Some(running)) = (snapshot.oldest, snapshot.running) else {
-        return Ok(None);
-    };
-    if child.info >> 12 != nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL {
-        return Ok(None);
-    }
-    let Some(parent_route) = validate_nested_yield_parent_route(
-        channel, running, caller, generation,
-    )? else { return Ok(None); };
-    if parent_route.route != provenance.route()
-        || parent_route.dispatch != provenance.dispatch()
-        || parent_route.binding.executor_id != provenance.tcb()
-        || parent_route.binding.reply_object != provenance.reply()
-    {
-        return Err(runtime::Error::PhysicalIdentity);
-    }
-    let Some(child_root) = crate::service_sec_image::receive_vspace::peek_root(child.binding)
-    else { return Ok(None); };
-    if !crate::service_sec_image::receive_vspace::validate_pair(
-        child.binding.tcb, child_root, channel.tcb, channel.pml4,
-    ) {
-        return Ok(None);
-    }
-    let parent = finish_nested_yield_parent(channel, parent_route, caller, generation)?;
-    {
-        let _durable = crate::allocator::enter_durable();
-        let lanes = &mut *core::ptr::addr_of_mut!(crate::service_sec_image::COMPONENT_SUSPENSIONS);
-        lanes.reserve_root_ingress_capacity(
-            running.lane, parent.binding.reply_object, parent.owner,
-        ).map_err(|_| runtime::Error::Capacity)?;
-    }
-    let admission = runtime::prepare_root_ingress_pass(child)?;
-    match runtime::nested::park_current_for_root(admission) {
-        runtime::nested::RootParkOutcome::NoRunningLane(proof)
-        | runtime::nested::RootParkOutcome::RefusedNoEffect(_, proof) => {
-            if runtime::cancel_unbound_root_ingress_pass(child, admission, proof).is_ok() {
-                Ok(None)
-            } else {
-                Ok(Some(RootIngressYield::Retained { child: admission }))
-            }
-        }
-        runtime::nested::RootParkOutcome::Retained(_) => {
-            Ok(Some(RootIngressYield::Retained { child: admission }))
-        }
-        runtime::nested::RootParkOutcome::Parked(handle) => {
-            Ok(Some(RootIngressYield::ParkedUnbound {
-                ticket: handle.ticket(), child: admission, owner: parent.owner,
-                shared_resume: parent.shared_resume,
-            }))
-        }
-    }
-}
-
 pub(crate) unsafe fn receive_continuation_is_current(
     channel: &crate::spawn_hosts::PumpChannel,
     yielded: ReceiveYield,
@@ -1219,50 +1139,6 @@ pub(crate) unsafe fn root_maintenance_continuation_is_current(
             && matches!(frame.phase,
                 nt_component_suspension::SuspensionPhase::MaintenanceResuming { .. })
     }))
-}
-
-/// A route-refusal unwind restored the original physical parent and cancelled the undelivered
-/// child. Only that original Win32k receive half may run; no RootIngress frame was admitted.
-pub(crate) unsafe fn root_ingress_unwind_continuation_is_current(
-    channel: &crate::spawn_hosts::PumpChannel,
-    yielded: RootIngressYield,
-    parent: nt_component_suspension::NestedExecutionIdentity,
-    reply: u64,
-    expected_dispatch_id: u64,
-) -> bool {
-    let RootIngressYield::ParkedUnbound { ticket, child, owner, .. } = yielded else {
-        return false;
-    };
-    let route = parent.route();
-    let dispatch = parent.dispatch();
-    let lane = dispatch.lane();
-    if channel.caps.kind != crate::spawn_hosts::ReqKind::Syscall
-        || !channel.caps.hosted_receive_yield
-        || channel.kernel_caller.is_some()
-        || ticket.identity() != parent
-        || child.reply() == reply
-        || expected_dispatch_id == 0 || owner.dispatch_id != expected_dispatch_id
-        || !channel.initial_root_dispatch.is_some_and(|initial| {
-            initial.route() == route && initial.dispatch() == dispatch
-                && initial.tcb() == channel.tcb && initial.reply() == reply
-        })
-        || runtime::channel_route(channel).ok().flatten() != Some(route)
-        || runtime::dispatch(route).ok() != Some(dispatch)
-        || runtime::current_reply(route).ok() != Some(reply)
-        || !runtime::physical_source(route).is_ok_and(|source| {
-            source.tcb == channel.tcb && source.pml4 == channel.pml4
-        })
-    {
-        return false;
-    }
-    let lanes = &*core::ptr::addr_of!(crate::service_sec_image::COMPONENT_SUSPENSIONS);
-    lanes.running() == Some(lane)
-        && lanes.active_dispatch_identity(lane).ok().flatten() == Some(dispatch)
-        && lanes.binding(lane).is_ok_and(|binding| {
-            binding.executor_id == channel.tcb
-                && binding.receive_endpoint == channel.fault_ep
-                && binding.reply_object == reply
-        })
 }
 
 /// Preserve an entered, unsupported return verbatim. The root owner fences this snapshot with
@@ -1464,7 +1340,7 @@ pub(crate) unsafe fn classify_root_maintenance_returned_pump(
             }
         },
         // Retained verbatim with both Replies; never reduced to a status.
-        unowned @ (PumpPause::RootIngress | PumpPause::NestedRestoreQuarantined
+        unowned @ (PumpPause::NestedRestoreQuarantined
             | PumpPause::NestedChildReady | PumpPause::NestedChildQuarantined
             | PumpPause::Scheduler | PumpPause::ServiceDeferred | PumpPause::Wall) => {
             trace_unowned_pump_pause(b"root-maintenance", unowned, pending.snapshot.dispatch,
@@ -1524,94 +1400,6 @@ unsafe fn classify_returned_win32k_pump(
         _ => return Err((pump.status as u32, pump)),
     };
     Ok(completion)
-}
-
-/// Classify an entered root-unwind receive exactly once. Unsupported nested/root/scheduler
-/// yields remain in the caller's raw owner for quarantine, never a fabricated Failed result.
-pub(crate) unsafe fn classify_root_ingress_unwind_result(
-    snapshot: SuspendedPumpSnapshot,
-    pump: crate::spawn_hosts::PumpResult,
-) -> Result<RootIngressUnwindPumpCompletion, u32> {
-    use nt_user_host::pump_pause::PumpPause;
-    match pump.pause() {
-        PumpPause::CaptureRefused | PumpPause::RootIngress | PumpPause::NestedRestore
-            | PumpPause::NestedRestoreQuarantined | PumpPause::Scheduler => {
-            Err(nt_process::STATUS_INVALID_PARAMETER)
-        }
-        PumpPause::RootMaintenance => {
-            let yielded = pump.maintenance_yield.expect("classified root maintenance");
-            Ok(RootIngressUnwindPumpCompletion::MaintenanceReparked(PendingRootMaintenanceDispatch {
-                yielded,
-                snapshot: SuspendedPumpSnapshot {
-                    pump, callback_token: None,
-                    shared_resume: capture_shared_resume_snapshot(snapshot.dispatch, snapshot.client),
-                    ..snapshot
-                },
-            }))
-        }
-        PumpPause::Receive => {
-            let yielded = pump.receive_yield().expect("classified Receive");
-            Ok(RootIngressUnwindPumpCompletion::ReceiveReparked(PendingReceiveDispatch {
-                yielded,
-                snapshot: SuspendedPumpSnapshot {
-                    pump, callback_token: None, shared_resume: yielded.shared_resume, ..snapshot
-                },
-            }))
-        }
-        PumpPause::ServiceWait => {
-            let yielded = pump.service_wait_yield.expect("classified service wait");
-            Ok(RootIngressUnwindPumpCompletion::ServiceReparked(PendingServiceWaitDispatch {
-                direct_page_restore: DirectSourcePageRestore::None,
-                yielded,
-                snapshot: SuspendedPumpSnapshot {
-                    pump, callback_token: None,
-                    shared_resume: capture_shared_resume_snapshot(snapshot.dispatch, snapshot.client),
-                    ..snapshot
-                },
-            }))
-        }
-        PumpPause::Completed | PumpPause::Callback | PumpPause::ProviderWait
-            | PumpPause::ServiceDeferred | PumpPause::LpcWait | PumpPause::NestedChildReady
-            | PumpPause::NestedChildQuarantined | PumpPause::GuiCopyoutReply
-            | PumpPause::GuiCopyoutPending | PumpPause::Wall => {
-            classify_returned_win32k_pump(snapshot, pump)
-                .map(RootIngressUnwindPumpCompletion::Restored)
-                .map_err(|(status, _raw)| status)
-        }
-    }
-}
-
-/// The parent has been physically restored and its undelivered child cancelled. Restore the
-/// saved client window, then enter only the existing receive half; the owner records Entering
-/// before calling this function and retains every returned outcome.
-pub(crate) unsafe fn resume_root_ingress_after_unwind_receive(
-    pending: PendingRootIngressDispatch,
-    parent: nt_component_suspension::NestedExecutionIdentity,
-) -> Result<crate::spawn_hosts::PumpResult, u32> {
-    if !root_ingress_unwind_continuation_is_current(
-        &pending.snapshot.channel, pending.yielded, parent, pending.snapshot.pump.reply_cap,
-        pending.snapshot.dispatch.dispatch_id,
-    ) {
-        return Err(nt_process::STATUS_INVALID_PARAMETER);
-    }
-    if !select_and_restore_shared_resume_snapshot(
-        pending.snapshot.shared_resume, pending.snapshot.dispatch, pending.snapshot.client,
-    ).1
-    {
-        return Err(nt_process::STATUS_INVALID_PARAMETER);
-    }
-    let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
-    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), pending.snapshot.dispatch);
-    let result = crate::spawn_hosts::component_pump_continue_root_ingress_after_unwind(
-        &pending.snapshot.channel, &pending.snapshot.pump, parent,
-        pending.snapshot.dispatch.dispatch_id,
-    );
-    core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
-    if let Ok(pump) = &result {
-        settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, pump,
-            b"root-unwind-resume");
-    }
-    result
 }
 
 /// Restore the physical parent first, then borrow its exact page claim for one page effect.
@@ -1725,10 +1513,18 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             ), callback_transfer)
         }
     };
-    settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
-        b"receive-resume");
     use nt_user_host::pump_pause::ResumePumpPause;
     let pause = pump.pause().resumed();
+    // #671: the receive parent row was taken before this pump, so the frame is a plain
+    // Resuming frame. Its GUI copyout keeps the exact page until the GUI owner captures it.
+    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending;
+    if !gui_owned {
+        settle_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
+            b"receive-resume");
+    }
+    if gui_owned {
+        return ReceivePumpCompletion::GuiCopyoutPending(pump, channel, callback_transfer);
+    }
     match pause {
         ResumePumpPause::CaptureRefused => {
             return ReceivePumpCompletion::CaptureRefused(*pending, pump, channel, callback_transfer);
@@ -1801,24 +1597,23 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             pending.snapshot.arg_snapshot,
             pump,
         ),
-        // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        // A GUI copyout reaching here is nested or from a receive: not owned yet (#671).
-        retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
+        // #628 owns these; until then the raw pump and its Reply stay retained.
+        retained @ (ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
-            | ResumePumpPause::NestedRestoreQuarantined
-            | ResumePumpPause::GuiCopyoutPending) => {
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return ReceivePumpCompletion::PauseRetained(retained, pump, channel, callback_transfer);
         }
-        // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
-        // pump and Reply stay retained for good. This is the wall's owner.
         // A deferred service has no labelled request to repark; its raw pump and Reply stay
         // retained for good.
         deferred @ ResumePumpPause::ServiceDeferred => {
             return ReceivePumpCompletion::PauseRetained(deferred, pump, channel, callback_transfer);
         }
         // Returned above, before the dispatch return was captured.
-        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive =>
+        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive
+            | ResumePumpPause::GuiCopyoutPending =>
             unreachable!("an early resumed pause reached the classified match"),
+        // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
+        // pump and Reply stay retained for good. This is the wall's owner.
         wall @ ResumePumpPause::Wall => {
             return ReceivePumpCompletion::PauseRetained(wall, pump, channel, callback_transfer);
         }
@@ -1963,10 +1758,10 @@ unsafe fn classify_resumed_service_wait(
 ) -> ServiceWaitPumpCompletion {
     use nt_user_host::pump_pause::ResumePumpPause;
     let pause = pump.pause().resumed();
-    // #671: an ordinary GUI copyout keeps its exact page until the GUI copyout owner has
-    // captured it, as the initial dispatch does; the owner then parks the page.
-    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending
-        && pending.snapshot.callback_token.is_none();
+    // #671: a GUI copyout keeps its exact page until the GUI copyout owner has captured it,
+    // as the initial dispatch does; the owner then parks the page. A nested frame keeps its
+    // callback context through the owner's resumed origin.
+    let gui_owned = pause == ResumePumpPause::GuiCopyoutPending;
     if !gui_owned {
         settle_service_wait_pump_page(pending.snapshot.dispatch, pending.snapshot.client, &pump,
             b"service-wait-resume");
@@ -2056,12 +1851,10 @@ unsafe fn classify_resumed_service_wait(
             pending.snapshot.arg_snapshot,
             pump,
         ),
-        // #676 and #628 own these; until then the raw pump and its Reply stay retained.
-        // A GUI copyout reaching here is nested or from a receive: not owned yet (#671).
-        retained @ (ResumePumpPause::RootIngress | ResumePumpPause::NestedRestore
+        // #628 owns these; until then the raw pump and its Reply stay retained.
+        retained @ (ResumePumpPause::NestedRestore
             | ResumePumpPause::NestedChildReady | ResumePumpPause::NestedChildQuarantined
-            | ResumePumpPause::NestedRestoreQuarantined
-            | ResumePumpPause::GuiCopyoutPending) => {
+            | ResumePumpPause::NestedRestoreQuarantined) => {
             return ServiceWaitPumpCompletion::PauseRetained(retained, pump, channel);
         }
         // The pump hit a wall: whether its Reply was delivered is unknown, so the raw
@@ -2072,7 +1865,8 @@ unsafe fn classify_resumed_service_wait(
             return ServiceWaitPumpCompletion::PauseRetained(deferred, pump, channel);
         }
         // Returned above, before the dispatch return was captured.
-        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive =>
+        ResumePumpPause::CaptureRefused | ResumePumpPause::ServiceWait | ResumePumpPause::Receive
+            | ResumePumpPause::GuiCopyoutPending =>
             unreachable!("an early resumed pause reached the classified match"),
         wall @ ResumePumpPause::Wall => {
             return ServiceWaitPumpCompletion::PauseRetained(wall, pump, channel);

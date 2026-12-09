@@ -105,25 +105,6 @@ struct ReceiveSettlement {
     rejected: Option<nt_component_suspension::ExternalSettlement>,
 }
 
-/// Prepared before the physical hold, then bound to its exact retained parent after parking.
-/// This owner has no delivery or restore authority until the event checkpoint is installed.
-struct RootIngressOwner {
-    pass: nt_user_host::root_ingress_pass::RootIngressPass<crate::HostedThreadRole>,
-    /// A certified no-effect receipt that failed an independent exact identity check.
-    /// Retain it beside the sealed pass; it cannot authorize an implicit retry.
-    import_no_effect: Option<nt_user_host::root_ingress_pass::RootReplyImportNoEffect<crate::HostedThreadRole>>,
-    parent: Option<super::nested::ParkedParentHandle>,
-    /// The exact unbound physical parent, retained through pre-effect refusal and cancellation.
-    undelivered_parent: Option<nt_component_suspension::NestedExecutionIdentity>,
-    /// Sealed before parent unwind; moves into PARENTS before any restore effect.
-    undelivered: Option<nt_user_host::root_ingress_pass::UndeliveredRootIngress<crate::HostedThreadRole>>,
-    /// Only a positive physical restore receipt clears the provider-selection exclusion.
-    restored: Option<nt_user_host::root_ingress_pass::RootIngressRestored<crate::HostedThreadRole>>,
-    /// A positive Free receipt that could not be consumed by the pre-restore pass. The later
-    /// result owner may take it only under the same physical child and admission.
-    unconsumed_settlement: Option<nt_component_suspension::ExternalSettlement>,
-}
-
 /// Why `take_outer_boundary` could not hand over an acknowledged child's boundary. Every
 /// refusal keeps the child, parent, page and Reply with their owners.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -196,7 +177,6 @@ struct HostedCall {
     completion: Option<Completion>,
     released: bool,
     receive_settlement: Option<ReceiveSettlement>,
-    root_ingress: Option<RootIngressOwner>,
     /// Seal of a refused, never-delivered handoff. The row keeps its Call and Reply for its
     /// owner's later settlement; no selector may deliver it again.
     handoff_quarantine: Option<HandoffQuarantine<crate::HostedThreadRole>>,
@@ -217,7 +197,7 @@ fn trace_query_value_row(stage: &[u8], row: &HostedCall, detail: u64) {
     { return }
     let count = QUERY_VALUE_CALL_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     if count > 64 && !count.is_power_of_two() { return }
-    print_str(b"[query-value-call] stage/count/pi/pid/tid/badge/tcb/seq/reply/delivered/ack/completion/receive/root/deferred/detail=");
+    print_str(b"[query-value-call] stage/count/pi/pid/tid/badge/tcb/seq/reply/delivered/ack/completion/receive/deferred/detail=");
     print_str(stage);
     for value in [
         count, row.binding.pi as u64, u64::from(row.binding.process.pid),
@@ -225,7 +205,6 @@ fn trace_query_value_row(stage: &[u8], row: &HostedCall, detail: u64) {
         call.admission_sequence(), call.reply(), u64::from(row.delivered),
         u64::from(call.is_acknowledged()), u64::from(row.completion.is_some()),
         u64::from(row.receive_settlement.is_some()),
-        u64::from(row.root_ingress.is_some()),
         u64::from(row.deferred_processor.is_some()), detail,
     ] {
         print_str(b"/");
@@ -375,7 +354,7 @@ unsafe fn exact_delivered_win32k_preentry(
     let call = row.call.as_ref().ok_or(Error::Admission)?;
     let info = call.message().info();
     if !row.delivered || row.completion.is_some() || row.released
-        || row.receive_settlement.is_some() || row.root_ingress.is_some()
+        || row.receive_settlement.is_some()
         || !call.can_park() || call.executor() != row.binding.tcb
         || call.message().badge() != badge
         || call.message().word(0) != Some(service_number)
@@ -451,7 +430,7 @@ pub(crate) unsafe fn trace_win32k_preentry_refusal(
     print_str(b"\n");
     if let Some(row) = row_sample {
         let call = row.call.as_ref();
-        print_str(b"[win32k-preentry-row] sample/pi/pid/pgen/tid/tcb/canonical/seq/reply/info/ssn/delivered/ack/completion/released/receive/root/quarantine/can-park=");
+        print_str(b"[win32k-preentry-row] sample/pi/pid/pgen/tid/tcb/canonical/seq/reply/info/ssn/delivered/ack/completion/released/receive/quarantine/can-park=");
         for value in [
             sample, row.binding.pi as u64, u64::from(row.binding.process.pid),
             match row.binding.process.generation {
@@ -466,7 +445,6 @@ pub(crate) unsafe fn trace_win32k_preentry_refusal(
             u64::from(row.delivered), call.is_some_and(|call| call.is_acknowledged()) as u64,
             u64::from(row.completion.is_some()), u64::from(row.released),
             u64::from(row.receive_settlement.is_some()),
-            u64::from(row.root_ingress.is_some()),
             u64::from(row.handoff_quarantine.is_some()),
             u64::from(call.is_some_and(|call| call.can_park())),
         ] {
@@ -553,19 +531,6 @@ pub(crate) struct PendingSnapshot {
     pub registers: [u64; 4],
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct SelectedRootReadRequest {
-    pub binding: Binding,
-    pub handle: u64,
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum SelectedRootReadRequestOutcome {
-    Accepted(SelectedRootReadRequest),
-    Unsupported,
-    Changed,
-}
-
 /// Native's observed effect of importing the selected child Reply into the root pool.
 /// Only the exact rollback path may report a no-effect refusal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -573,16 +538,6 @@ pub(crate) enum RootReplyImportOutcome {
     Imported,
     RefusedNoEffect,
     Retained,
-}
-
-#[derive(Debug)]
-pub(crate) enum SelectedRootImportFailure {
-    RefusedNoEffect,
-    Retained(Error),
-}
-
-impl From<Error> for SelectedRootImportFailure {
-    fn from(error: Error) -> Self { Self::Retained(error) }
 }
 
 pub(super) unsafe fn oldest_pending_snapshot() -> Option<PendingSnapshot> {
@@ -745,15 +700,6 @@ pub(crate) fn hosted_cancellation_census() -> (usize, usize) {
     (cancellations.len(), cancellations.capacity() * core::mem::size_of::<Cancellation>())
 }
 
-pub(crate) unsafe fn hosted_cancellation_proven(badge: u64, reply: u64) -> bool {
-    let Some(binding) = crate::service_sec_image::hosted_ingress_binding(badge) else {
-        return false;
-    };
-    (&*core::ptr::addr_of!(CANCELLATIONS))
-        .iter()
-        .any(|cancelled| cancelled.binding == binding && cancelled.reply == reply)
-}
-
 pub(crate) unsafe fn hosted_can_resume(tcb: u64) -> bool {
     let stopped_call = (&*core::ptr::addr_of!(CALLS))
         .iter()
@@ -817,7 +763,6 @@ pub(super) unsafe fn retain(
         completion: None,
         released: false,
         receive_settlement: None,
-        root_ingress: None,
         handoff_quarantine: None,
         deferred_processor: None,
         deferred_timer: None,
@@ -855,7 +800,7 @@ pub(crate) unsafe fn take_hosted_with(
                 if row.delivered || row.released || row.completion.is_some() {
                     return None;
                 }
-                if row.root_ingress.is_some() || row.handoff_quarantine.is_some() {
+                if row.handoff_quarantine.is_some() {
                     return None;
                 }
                 let call = row.call.as_ref().filter(|call| call.can_park())?;
@@ -946,7 +891,7 @@ pub(crate) unsafe fn quarantine_refused_handoff(
     let state = HeldRowState {
         delivered: row.delivered,
         settled: row.released || row.completion.is_some() || row.recycled.is_some(),
-        dependent: row.receive_settlement.is_some() || row.root_ingress.is_some(),
+        dependent: row.receive_settlement.is_some(),
         sealed: row.handoff_quarantine.is_some(),
     };
     match refused.seal(row.binding, call, state, pool) {
@@ -974,7 +919,7 @@ pub(crate) unsafe fn fail_quarantined_native_call(
     let Some(call) = row.call.as_ref() else { return Ok(false) };
     if row.binding != key.binding() || call.admission_key() != key.admission()
         || row.delivered || row.completion.is_some() || row.released
-        || row.receive_settlement.is_some() || row.root_ingress.is_some()
+        || row.receive_settlement.is_some()
         || !call.can_park() || call.executor() != row.binding.tcb
         || (call.message().info() >> 12) != nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL
         || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
@@ -1004,279 +949,6 @@ pub(crate) unsafe fn fail_quarantined_native_call(
     row.delivered = true;
     finish_acknowledged(row)?;
     Ok(true)
-}
-
-/// Import only the selected ordinary root child after its dependent route is authenticated.
-/// The callback may affect the root Reply pool, so this one attempt is sealed in the move-only
-/// pass before entry. A false or uncertain callback retains CALLS and the physical parent.
-/// The callback must not reenter CALLS or invoke a provider while this row is borrowed.
-pub(crate) unsafe fn take_selected_root_hosted_with(
-    snapshot: PendingSnapshot,
-    admission: ExternalAdmissionKey,
-    parent_identity: nt_component_suspension::NestedExecutionIdentity,
-    import: impl FnOnce(u64, &ReceivedMessage) -> RootReplyImportOutcome,
-) -> Result<(u64, ReceivedMessage), SelectedRootImportFailure> {
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        .find(|row| row.binding == snapshot.binding
-            && row.call.as_ref().is_some_and(|call| {
-                call.reply() == snapshot.reply
-                    && call.admission_sequence() == snapshot.admission_sequence
-            }))
-        .ok_or(Error::Admission)?;
-    let call = row.call.as_ref().ok_or(Error::Admission)?;
-    let root = row.root_ingress.as_mut().ok_or(Error::Admission)?;
-    let parent = root.parent.as_ref().ok_or(Error::Admission)?;
-    if row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some() || root.restored.is_some()
-        || root.undelivered_parent.is_some() || root.undelivered.is_some()
-        || root.import_no_effect.is_some()
-        || row.binding.tcb != snapshot.executor
-        || call.admission_key() != admission
-        || call.reply() != admission.reply()
-        || call.executor() != admission.executor()
-        || call.message().badge() != row.binding.badge
-        || call.message().info() != snapshot.info
-        || call.message().registers() != snapshot.registers
-        || call.message().message_len().is_none()
-        || !call.can_park()
-        || root.pass.child() != row.binding
-        || root.pass.admission_key() != admission
-        || parent.identity() != parent_identity
-        || !super::nested::root_ingress_parent_is_held(parent, admission)
-        || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
-    {
-        return Err(Error::Admission.into());
-    }
-    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
-    if crate::spawn_hosts::query_component_reply_binding(row.binding.tcb, call.reply())
-        != Ok(ReplyBindingObservation::BoundToTarget)
-    {
-        return Err(Error::Reply.into());
-    }
-    let message = call.message().clone();
-    let reply = call.reply();
-    let attempt = root.pass.begin_import(row.binding, call).map_err(|_| Error::Admission)?;
-    match import(reply, &message) {
-        RootReplyImportOutcome::Imported => {}
-        RootReplyImportOutcome::Retained => return Err(Error::Retain.into()),
-        RootReplyImportOutcome::RefusedNoEffect => {
-            let no_effect = attempt.after_no_effect_native_refusal();
-            // The native importer certified no pool/main effect. Recheck the independent
-            // Call, physical Reply and parent before consuming that one-shot receipt.
-            if row.delivered || row.released || row.completion.is_some()
-                || row.receive_settlement.is_some() || root.restored.is_some()
-                || root.undelivered.is_some() || root.undelivered_parent.is_some()
-                || row.binding != snapshot.binding || call.admission_key() != admission
-                || call.reply() != reply || root.pass.admission_key() != admission
-                || parent.identity() != parent_identity
-                || !super::nested::root_ingress_parent_is_held(parent, admission)
-                || crate::service_sec_image::hosted_ingress_binding(row.binding.badge)
-                    != Some(row.binding)
-                || crate::spawn_hosts::query_component_reply_binding(row.binding.tcb, reply)
-                    != Ok(ReplyBindingObservation::BoundToTarget)
-            {
-                root.import_no_effect = Some(no_effect);
-                return Err(Error::Retain.into());
-            }
-            if let Err((_, no_effect)) = root.pass.abort_import_before_effect(
-                row.binding, call, parent_identity, no_effect,
-            ) {
-                root.import_no_effect = Some(no_effect);
-                return Err(Error::Retain.into());
-            }
-            return Err(SelectedRootImportFailure::RefusedNoEffect);
-        }
-    }
-    root.pass.deliver(row.binding, call).map_err(|_| Error::Admission)?;
-    row.delivered = true;
-    Ok((reply, message))
-}
-
-/// Retry only the pure rollback after native already certified a no-effect import but the
-/// immediate identity check could not consume its receipt. This never enters the Reply pool.
-pub(crate) unsafe fn reconcile_root_ingress_import_no_effect(
-    snapshot: PendingSnapshot,
-    admission: ExternalAdmissionKey,
-    parent_identity: nt_component_suspension::NestedExecutionIdentity,
-) -> Result<(), Error> {
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        .find(|row| row.binding == snapshot.binding
-            && row.call.as_ref().is_some_and(|call| {
-                call.reply() == snapshot.reply
-                    && call.admission_sequence() == snapshot.admission_sequence
-            }))
-        .ok_or(Error::Admission)?;
-    let call = row.call.as_ref().ok_or(Error::Admission)?;
-    let root = row.root_ingress.as_mut().ok_or(Error::Admission)?;
-    let parent = root.parent.as_ref().ok_or(Error::Admission)?;
-    if row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some() || root.restored.is_some()
-        || root.undelivered.is_some() || root.undelivered_parent.is_some()
-        || call.admission_key() != admission || call.reply() != snapshot.reply
-        || call.executor() != snapshot.executor
-        || call.message().badge() != row.binding.badge
-        || call.message().info() != snapshot.info
-        || call.message().registers() != snapshot.registers
-        || !call.can_park() || root.pass.child() != row.binding
-        || root.pass.admission_key() != admission
-        || parent.identity() != parent_identity
-        || !super::nested::root_ingress_parent_is_held(parent, admission)
-        || crate::service_sec_image::hosted_ingress_binding(row.binding.badge)
-            != Some(row.binding)
-        || crate::spawn_hosts::query_component_reply_binding(row.binding.tcb, call.reply())
-            != Ok(ReplyBindingObservation::BoundToTarget)
-    {
-        return Err(Error::Admission);
-    }
-    let no_effect = root.import_no_effect.take().ok_or(Error::Admission)?;
-    if let Err((_, no_effect)) = root.pass.abort_import_before_effect(
-        row.binding, call, parent_identity, no_effect,
-    ) {
-        root.import_no_effect = Some(no_effect);
-        return Err(Error::Retain);
-    }
-    Ok(())
-}
-
-/// Seal one selected child's park attempt before the caller enters RootReplyPark::try_commit.
-/// A refusal after this point retains the exact Call and pass. Only its certified no-effect
-/// receipt may reopen the pass for a fresh attempt.
-pub(crate) unsafe fn begin_root_ingress_reply_park(
-    snapshot: PendingSnapshot,
-    admission: ExternalAdmissionKey,
-    parent_identity: nt_component_suspension::NestedExecutionIdentity,
-) -> Result<nt_user_host::root_ingress_pass::RootIngressParkAttempt<crate::HostedThreadRole>, Error> {
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        .find(|row| row.binding == snapshot.binding
-            && row.call.as_ref().is_some_and(|call| {
-                call.reply() == snapshot.reply
-                    && call.admission_sequence() == snapshot.admission_sequence
-            }))
-        .ok_or(Error::Admission)?;
-    let call = row.call.as_ref().ok_or(Error::Admission)?;
-    let root = row.root_ingress.as_mut().ok_or(Error::Admission)?;
-    let parent = root.parent.as_ref().ok_or(Error::Admission)?;
-    if !row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some() || root.restored.is_some()
-        || root.unconsumed_settlement.is_some()
-        || root.undelivered.is_some() || root.undelivered_parent.is_some()
-        || row.binding.tcb != snapshot.executor
-        || call.admission_key() != admission
-        || call.message().badge() != row.binding.badge
-        || call.message().info() != snapshot.info
-        || call.message().registers() != snapshot.registers
-        || root.pass.child() != row.binding
-        || root.pass.admission_key() != admission
-        || parent.identity() != parent_identity
-        || !super::nested::root_ingress_parent_is_held(parent, admission)
-        || !call.can_park()
-        || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != call.reply()
-        || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
-    {
-        return Err(Error::Admission);
-    }
-    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
-    if crate::spawn_hosts::query_component_reply_binding(row.binding.tcb, call.reply())
-        != Ok(ReplyBindingObservation::BoundToTarget)
-    {
-        return Err(Error::Reply);
-    }
-    root.pass.begin_park(row.binding, call).map_err(|_| Error::Admission)
-}
-
-/// Record only a positive physical RootReplyPark::try_commit result for the sealed child.
-///
-/// # Safety
-/// The caller must have just observed `Ok(())` from the one native park attempt for this
-/// exact child. The retained Reply remains in CALLS; this receipt does not settle it.
-pub(crate) unsafe fn acknowledge_root_ingress_reply_park(
-    snapshot: PendingSnapshot,
-    admission: ExternalAdmissionKey,
-    parent_identity: nt_component_suspension::NestedExecutionIdentity,
-    committed: nt_user_host::root_ingress_pass::RootReplyParkCommitted<crate::HostedThreadRole>,
-) -> Result<(), (Error, nt_user_host::root_ingress_pass::RootReplyParkCommitted<crate::HostedThreadRole>)> {
-    macro_rules! refuse { ($error:expr) => { return Err(($error, committed)) }; }
-    let Some(row) = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        .find(|row| row.binding == snapshot.binding
-            && row.call.as_ref().is_some_and(|call| {
-                call.reply() == snapshot.reply
-                    && call.admission_sequence() == snapshot.admission_sequence
-            })) else { refuse!(Error::Admission) };
-    let Some(call) = row.call.as_ref() else { refuse!(Error::Admission) };
-    let Some(root) = row.root_ingress.as_mut() else { refuse!(Error::Admission) };
-    let Some(parent) = root.parent.as_ref() else { refuse!(Error::Admission) };
-    if !row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some() || root.restored.is_some()
-        || root.unconsumed_settlement.is_some()
-        || row.binding.tcb != snapshot.executor
-        || call.admission_key() != admission
-        || call.message().badge() != row.binding.badge
-        || call.message().info() != snapshot.info
-        || call.message().registers() != snapshot.registers
-        || root.pass.child() != row.binding
-        || root.pass.admission_key() != admission
-        || parent.identity() != parent_identity
-        || !super::nested::root_ingress_parent_is_held(parent, admission)
-        || !call.can_park()
-        || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != 0
-        || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
-    {
-        refuse!(Error::Admission);
-    }
-    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
-    if crate::spawn_hosts::query_component_reply_binding(row.binding.tcb, call.reply())
-        != Ok(ReplyBindingObservation::BoundToTarget)
-    {
-        refuse!(Error::Reply);
-    }
-    root.pass.acknowledge_park(row.binding, call, committed)
-        .map_err(|(_, committed)| (Error::Admission, committed))
-}
-
-/// Consume only the native pre-effect refusal for this exact selected child. A failed physical
-/// identity check returns the receipt unchanged and leaves the pass sealed.
-pub(crate) unsafe fn abort_root_ingress_reply_park(
-    snapshot: PendingSnapshot,
-    admission: ExternalAdmissionKey,
-    parent_identity: nt_component_suspension::NestedExecutionIdentity,
-    no_effect: nt_user_host::root_ingress_pass::RootReplyParkNoEffect<crate::HostedThreadRole>,
-) -> Result<(), (Error, nt_user_host::root_ingress_pass::RootReplyParkNoEffect<crate::HostedThreadRole>)> {
-    macro_rules! refuse { ($error:expr) => { return Err(($error, no_effect)) }; }
-    let Some(row) = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        .find(|row| row.binding == snapshot.binding
-            && row.call.as_ref().is_some_and(|call| {
-                call.reply() == snapshot.reply
-                    && call.admission_sequence() == snapshot.admission_sequence
-            })) else { refuse!(Error::Admission) };
-    let Some(call) = row.call.as_ref() else { refuse!(Error::Admission) };
-    let Some(root) = row.root_ingress.as_mut() else { refuse!(Error::Admission) };
-    let Some(parent) = root.parent.as_ref() else { refuse!(Error::Admission) };
-    if !row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some() || root.restored.is_some()
-        || root.unconsumed_settlement.is_some()
-        || row.binding.tcb != snapshot.executor
-        || call.admission_key() != admission
-        || call.message().badge() != row.binding.badge
-        || call.message().info() != snapshot.info
-        || call.message().registers() != snapshot.registers
-        || root.pass.child() != row.binding
-        || root.pass.admission_key() != admission
-        || parent.identity() != parent_identity
-        || !super::nested::root_ingress_parent_is_held(parent, admission)
-        || !call.can_park()
-        || crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != call.reply()
-        || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
-    {
-        refuse!(Error::Admission);
-    }
-    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
-    if crate::spawn_hosts::query_component_reply_binding(row.binding.tcb, call.reply())
-        != Ok(ReplyBindingObservation::BoundToTarget)
-    {
-        refuse!(Error::Reply);
-    }
-    root.pass.abort_park_before_effect(row.binding, call, no_effect)
-        .map_err(|(_, no_effect)| (Error::Admission, no_effect))
 }
 
 /// Return an unexecuted root delivery to its existing physical ingress owner. No syscall has
@@ -1357,6 +1029,28 @@ pub(crate) unsafe fn current_unexecuted_hosted_delivery(
     result
 }
 
+/// Read the exact Call root's Reply holds for `badge`, as its ingress row retains it (#731):
+/// one delivered, unreleased, uncompleted row whose Call owns `reply` in root's slot. Any other
+/// observation is `None`; nothing here changes the row.
+pub(crate) unsafe fn with_delivered_call_message<R>(
+    reply: u64,
+    badge: u64,
+    read: impl FnOnce(&ReceivedMessage) -> R,
+) -> Option<R> {
+    if crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) != reply {
+        return None;
+    }
+    let mut rows = (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| {
+        row.binding.badge == badge && row.delivered && !row.released && row.completion.is_none()
+    });
+    let row = rows.next()?;
+    if rows.next().is_some() {
+        return None;
+    }
+    let call = row.call.as_ref().filter(|call| call.reply() == reply)?;
+    Some(read(call.message()))
+}
+
 /// A queued callback may hold an exact physical provider parent while a different, unexecuted
 /// root Call arrives. The permit is issued and checked against the newest retained queue row.
 pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
@@ -1406,7 +1100,6 @@ unsafe fn defer_hosted_delivery_inner(
                             call.reply() == reply && call.can_park()
                                 && win32k.as_ref().is_none_or(|handback| {
                                     row.receive_settlement.is_none()
-                                        && row.root_ingress.is_none()
                                         && HandoffKey::new(row.binding, call.admission_key())
                                         .is_some_and(|key| handback.ticket.matches(
                                             handback.current_info,
@@ -1451,12 +1144,11 @@ unsafe fn defer_hosted_delivery_inner(
     {
         let row = (&*core::ptr::addr_of!(CALLS))[index].as_ref().unwrap();
         let call = row.call.as_ref().unwrap();
-        print_str(b"[hosted-defer-row-refusal] info/m0/reply/seq/delivered/ack/receive/root/page-held=");
+        print_str(b"[hosted-defer-row-refusal] info/m0/reply/seq/delivered/ack/receive/page-held=");
         for value in [
             call.message().info(), call.message().word(0).unwrap_or(u64::MAX),
             call.reply(), call.admission_sequence(), u64::from(row.delivered),
             u64::from(call.is_acknowledged()), u64::from(row.receive_settlement.is_some()),
-            u64::from(row.root_ingress.is_some()),
             u64::from(crate::service_sec_image::component_shared_publication_is_busy()),
         ] {
             print_u64(value);
@@ -1629,7 +1321,7 @@ pub(crate) unsafe fn park_timer_call(
         let call = row.call.as_ref()
             .ok_or(TimerParkFailure::Retained(Error::Admission))?;
         if row.deferred_timer.is_some() || row.deferred_processor.is_some()
-            || row.root_ingress.is_some() || row.receive_settlement.is_some()
+            || row.receive_settlement.is_some()
             || row.handoff_quarantine.is_some() || !call.can_park()
             || call.executor() != caller.tcb || call.message().badge() != caller.badge
             || crate::service_sec_image::hosted_ingress_binding(caller.badge) != Some(caller)
@@ -1941,7 +1633,6 @@ pub(crate) unsafe fn reply_deferred_timer(id: TimerId, job: LiveJobId) -> Result
     let index = timer_row_index(id)?;
     let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut().ok_or(Error::Admission)?;
     if !timer_id_matches_call(row, id)
-        || row.root_ingress.is_some()
         || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
         || crate::wait_reply_pool_ref().state(id.reply()) != Ok(RootReplySlotState::Used)
     { return Err(Error::Admission); }
@@ -2184,7 +1875,7 @@ pub(crate) unsafe fn delivered_call_left_untouched(witness: &DeliveredCallWitnes
                 completed: row.completion.is_some(), reply_cap: call.reply(),
                 admission_sequence: call.admission_sequence(),
                 owner_attached: row.deferred_processor.is_some() || row.deferred_timer.is_some()
-                    || row.root_ingress.is_some() || row.receive_settlement.is_some()
+                    || row.receive_settlement.is_some()
                     || row.handoff_quarantine.is_some(),
             })
         }),
@@ -2212,7 +1903,6 @@ pub(crate) unsafe fn park_processor_query(
             caller, placement, reply, admission_sequence: call.admission_sequence(),
         };
         if row.deferred_processor.is_some() || row.deferred_timer.is_some()
-            || row.root_ingress.is_some()
             || row.receive_settlement.is_some() || row.handoff_quarantine.is_some()
             || !call.can_park() || !processor_ticket_matches_call(row, ticket)
         { return Err(Error::Admission); }
@@ -2516,22 +2206,6 @@ pub(crate) unsafe fn has_deferred_processor_process(pi: usize, preserve_tid: Opt
     })
 }
 
-/// Identify the one delivered hosted Call that owns an original root Reply. This is only a
-/// memory-local observation; the caller must also query the physical Reply binding and pool
-/// generation before using it as a park authority.
-pub(crate) unsafe fn parkable_hosted_reply_binding(
-    reply: u64,
-) -> Option<nt_user_host::thread_binding::ThreadBinding<crate::HostedThreadRole>> {
-    let mut matching = (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| {
-        row.delivered && !row.released && row.completion.is_none()
-            && row.call.as_ref().is_some_and(|call| call.reply() == reply && call.can_park())
-            && crate::service_sec_image::hosted_ingress_binding(row.binding.badge)
-                == Some(row.binding)
-    });
-    let binding = matching.next()?.binding;
-    matching.next().is_none().then_some(binding)
-}
-
 /// The delivered hosted Call bound to `reply` whose executor is exactly `tcb`.
 unsafe fn restartable_row(reply: u64, tcb: u64) -> Result<&'static mut HostedCall, Error> {
     let row = (&mut *core::ptr::addr_of_mut!(CALLS))
@@ -2597,44 +2271,6 @@ pub(crate) unsafe fn restart_hosted(
     row.recycled = Some(ready);
     row.completion = Some(Completion::Restarted);
     Ok(Ok(()))
-}
-
-/// Reject a wrong selected child before Reply send or checked Free can consume its physical
-/// authority. Ordinary hosted Calls have no RootIngress owner and keep their existing path.
-unsafe fn preflight_root_ingress_settlement(row: &HostedCall) -> Result<(), Error> {
-    let Some(root) = row.root_ingress.as_ref() else { return Ok(()) };
-    let call = row.call.as_ref().ok_or(Error::Admission)?;
-    let admission = call.admission_key();
-    if !row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some() || root.unconsumed_settlement.is_some()
-        || call.reply() != admission.reply() || call.executor() != row.binding.tcb
-        || call.message().badge() != row.binding.badge
-        || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
-    {
-        return Err(Error::Admission);
-    }
-    let (parent_identity, disposition) = root.pass
-        .settlement_disposition(row.binding, admission)
-        .map_err(|_| Error::Admission)?;
-    if let Some(restored) = root.restored.as_ref() {
-        if root.parent.is_some()
-            || disposition != nt_user_host::root_ingress_pass::RootIngressSettlementDisposition::RetainForResult
-            || !restored.parked_child()
-            || restored.child() != row.binding
-            || restored.admission_key() != admission
-            || restored.parent() != parent_identity
-        {
-            return Err(Error::Admission);
-        }
-    } else {
-        let parent = root.parent.as_ref().ok_or(Error::Admission)?;
-        if parent.identity() != parent_identity
-            || !super::nested::root_ingress_parent_is_held(parent, admission)
-        {
-            return Err(Error::Admission);
-        }
-    }
-    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2810,9 +2446,6 @@ unsafe fn reply_hosted_inner(
                     if *held == ticket && *active == job)
                 || !processor_ticket_matches_owner(row, ticket)
                 || !processor_ticket_matches_active_call(row, ticket, job, route)
-                // A processor query was parked only without a nested root-ingress owner.
-                // Keep that invariant before the generic root settlement preflight below.
-                || row.root_ingress.is_some()
                 || crate::wait_reply_pool_ref().state(ticket.reply) != Ok(RootReplySlotState::Used)
             { return Err(Error::Admission); }
         }
@@ -2822,11 +2455,6 @@ unsafe fn reply_hosted_inner(
     if let Some(completion) = row.completion {
         if completion != Completion::Acknowledged {
             return Err(Error::Reply);
-        }
-        if row.root_ingress.as_ref().is_some_and(|root| {
-            root.parent.is_some() && root.unconsumed_settlement.is_some()
-        }) {
-            return Err(Error::Retain);
         }
         return Ok(HostedReplyTimingReceipt::AlreadyAcknowledged);
     }
@@ -2839,7 +2467,6 @@ unsafe fn reply_hosted_inner(
     {
         return Err(Error::PhysicalIdentity);
     }
-    preflight_root_ingress_settlement(row)?;
     let key = if observe {
         row.call.as_ref().and_then(|call| HandoffKey::new(row.binding, call.admission_key()))
     } else {
@@ -2926,11 +2553,6 @@ unsafe fn finish_acknowledged_hosted_reply_inner(
         None => {}
     }
     if row.completion == Some(Completion::Acknowledged) {
-        if row.root_ingress.as_ref().is_some_and(|root| {
-            root.parent.is_some() && root.unconsumed_settlement.is_some()
-        }) {
-            return Ok(false);
-        }
         return Ok(true);
     }
     if row.completion.is_some() {
@@ -2967,7 +2589,6 @@ pub(crate) unsafe fn finish_deferred_processor_query(
 }
 
 unsafe fn finish_acknowledged(row: &mut HostedCall) -> Result<(), Error> {
-    preflight_root_ingress_settlement(row)?;
     let original = row.call.as_ref().map(|call| (call.admission_sequence(), call.reply()));
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let owner = owner();
@@ -2981,11 +2602,7 @@ unsafe fn finish_acknowledged(row: &mut HostedCall) -> Result<(), Error> {
         .map_err(|_| Error::Reply)?;
     row.recycled = Some(ready);
     row.completion = Some(Completion::Acknowledged);
-    if row.root_ingress.is_some() {
-        settle_root_ingress(row, settlement)?;
-    } else {
-        settle_receive(row, settlement)?;
-    }
+    settle_receive(row, settlement)?;
     if let Some((sequence, reply)) = original {
         trace_ifeo_settled(row.binding, sequence, reply);
     }
@@ -3023,110 +2640,6 @@ fn settle_receive(
     }
 }
 
-fn settle_root_ingress(
-    row: &mut HostedCall,
-    settlement: nt_component_suspension::ExternalSettlement,
-) -> Result<(), Error> {
-    let root = row.root_ingress.as_mut().ok_or(Error::Admission)?;
-    // finish_acknowledged excludes a second receipt before the irreversible Free. This
-    // private helper has no other caller, so the slot remains available for this receipt.
-    if settlement.admission_key() != root.pass.admission_key()
-        || root.pass.child() != row.binding
-    {
-        root.unconsumed_settlement = Some(settlement);
-        return Err(Error::Admission);
-    }
-    match root.pass.settlement_disposition(row.binding, settlement.admission_key()) {
-        Ok((_, nt_user_host::root_ingress_pass::RootIngressSettlementDisposition::Checkpoint)) => {
-            match root.pass.acknowledge_settlement(row.binding, settlement) {
-                Ok(()) => Ok(()),
-                Err((_, settlement)) => {
-                    root.unconsumed_settlement = Some(settlement);
-                    Err(Error::Admission)
-                }
-            }
-        }
-        Ok((_, nt_user_host::root_ingress_pass::RootIngressSettlementDisposition::RetainForResult)) => {
-            root.unconsumed_settlement = Some(settlement);
-            Ok(())
-        }
-        Err(_) => {
-            root.unconsumed_settlement = Some(settlement);
-            Err(Error::Admission)
-        }
-    }
-}
-
-/// After checked Free, retry only the pure pre-restore checkpoint transition. The exact
-/// retained receipt stays in CALLS on every refusal; this never sends or frees a Reply again.
-pub(crate) unsafe fn reconcile_root_ingress_settlement_before_restore(
-    binding: Binding,
-    admission: ExternalAdmissionKey,
-    parent_identity: nt_component_suspension::NestedExecutionIdentity,
-) -> Result<(), Error> {
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        .find(|row| row.binding == binding
-            && row.root_ingress.as_ref().is_some_and(|root| {
-                root.pass.admission_key() == admission
-            }))
-        .ok_or(Error::Admission)?;
-    let root = row.root_ingress.as_mut().ok_or(Error::Admission)?;
-    let parent = root.parent.as_ref().ok_or(Error::Admission)?;
-    if row.completion != Some(Completion::Acknowledged)
-        || row.receive_settlement.is_some() || root.restored.is_some()
-        || root.pass.child() != binding
-        || row.recycled.as_ref().is_none_or(|ready| ready.reply() != admission.reply())
-        || root.unconsumed_settlement.as_ref().is_none_or(|settlement| {
-            settlement.admission_key() != admission
-        })
-        || parent.identity() != parent_identity
-        || !super::nested::root_ingress_parent_is_held(parent, admission)
-        || root.pass.settlement_disposition(binding, admission).ok() != Some((
-            parent_identity,
-            nt_user_host::root_ingress_pass::RootIngressSettlementDisposition::Checkpoint,
-        ))
-    {
-        return Err(Error::Admission);
-    }
-    let settlement = root.unconsumed_settlement.take().ok_or(Error::Admission)?;
-    if let Err((_, settlement)) = root.pass.acknowledge_settlement(binding, settlement) {
-        root.unconsumed_settlement = Some(settlement);
-        return Err(Error::Admission);
-    }
-    Ok(())
-}
-
-/// Transfer a post-restoration Free receipt to the exact later result owner. This does not
-/// recreate the parent checkpoint or authorize another Reply send.
-pub(crate) unsafe fn take_root_ingress_settlement(
-    binding: Binding,
-    admission: ExternalAdmissionKey,
-) -> Option<nt_component_suspension::ExternalSettlement> {
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        .find(|row| row.binding == binding
-            && row.root_ingress.as_ref().is_some_and(|root| {
-                root.pass.admission_key() == admission
-            }))?;
-    let root = row.root_ingress.as_mut()?;
-    let restored = root.restored.as_ref()?;
-    if root.parent.is_some()
-        || restored.child() != binding || restored.admission_key() != admission
-        || !restored.parked_child()
-        || root.pass.settlement_disposition(binding, admission).ok() != Some((
-            restored.parent(),
-            nt_user_host::root_ingress_pass::RootIngressSettlementDisposition::RetainForResult,
-        ))
-        || row.completion != Some(Completion::Acknowledged)
-        || row.recycled.as_ref().is_none_or(|ready| ready.reply() != admission.reply())
-        || root.unconsumed_settlement.as_ref().is_none_or(|settlement| {
-            settlement.admission_key() != admission
-        })
-    {
-        return None;
-    }
-    root.unconsumed_settlement.take()
-}
-
 fn receive_settlement_consumed(row: &HostedCall) -> bool {
     row.receive_settlement.as_ref().is_none_or(|receive| {
         receive.transferred && receive.parent.is_none() && receive.rejected.is_none()
@@ -3140,9 +2653,6 @@ pub(crate) unsafe fn prepare_receive_settlement(
     provider_pml4: u64,
     trace_owner: nt_component_suspension::SuspensionOwner,
 ) -> Result<nt_component_suspension::ExternalAdmissionKey, Error> {
-    if root_ingress_pending() {
-        return Err(Error::Admission);
-    }
     let oldest = oldest_pending_snapshot().ok_or(Error::Admission)?;
     if oldest.binding != snapshot.binding
         || oldest.reply != snapshot.reply
@@ -3161,8 +2671,7 @@ pub(crate) unsafe fn prepare_receive_settlement(
                 })
         })
         .ok_or(Error::Admission)?;
-    if row.receive_settlement.is_some() || row.root_ingress.is_some()
-        || row.delivered || row.released {
+    if row.receive_settlement.is_some() || row.delivered || row.released {
         return Err(Error::Admission);
     }
     let barrier = nt_user_host::receive_child_barrier::ReceiveChildBarrier::prepare(
@@ -3182,388 +2691,6 @@ pub(crate) unsafe fn prepare_receive_settlement(
         rejected: None,
     });
     Ok(admission)
-}
-
-/// Prepare the oldest exact hosted Call for one ordinary root event. This is memory-only and
-/// precedes the parent's physical park; the child Reply remains in its original CALLS row.
-pub(crate) unsafe fn prepare_root_ingress_pass(
-    snapshot: PendingSnapshot,
-) -> Result<nt_component_suspension::ExternalAdmissionKey, Error> {
-    if receive_child_pending() || root_ingress_pending() {
-        return Err(Error::Admission);
-    }
-    let oldest = oldest_pending_snapshot().ok_or(Error::Admission)?;
-    if oldest.binding != snapshot.binding
-        || oldest.reply != snapshot.reply
-        || oldest.admission_sequence != snapshot.admission_sequence
-        || oldest.info != snapshot.info
-        || oldest.registers != snapshot.registers
-        || (snapshot.info >> 12) != nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL
-    {
-        return Err(Error::Admission);
-    }
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS))
-        .iter_mut()
-        .flatten()
-        .find(|row| {
-            row.binding == snapshot.binding
-                && row.call.as_ref().is_some_and(|call| {
-                    call.reply() == snapshot.reply
-                        && call.admission_sequence() == snapshot.admission_sequence
-                })
-        })
-        .ok_or(Error::Admission)?;
-    if row.receive_settlement.is_some() || row.root_ingress.is_some()
-        || row.delivered || row.released || row.completion.is_some()
-    {
-        return Err(Error::Admission);
-    }
-    let call = row.call.as_ref().ok_or(Error::Admission)?;
-    if call.message().info() != snapshot.info
-        || call.message().registers() != snapshot.registers
-    {
-        return Err(Error::Admission);
-    }
-    let pass = nt_user_host::root_ingress_pass::RootIngressPass::prepare(call, row.binding)
-        .map_err(|_| Error::Admission)?;
-    let admission = pass.admission_key();
-    row.root_ingress = Some(RootIngressOwner {
-        pass, import_no_effect: None, parent: None, undelivered_parent: None,
-        undelivered: None, restored: None,
-        unconsumed_settlement: None,
-    });
-    Ok(admission)
-}
-
-/// Discard only an unbound root preparation after nested ownership proves that its park attempt
-/// made no physical change (or fully acknowledged the abort). A wrong snapshot returns the
-/// move-only proof to its caller; an uncertain attempt cannot create this proof.
-pub(crate) unsafe fn cancel_unbound_root_ingress_pass(
-    snapshot: PendingSnapshot,
-    admission: nt_component_suspension::ExternalAdmissionKey,
-    proof: super::nested::NoEffectParkProof,
-) -> Result<(), (Error, super::nested::NoEffectParkProof)> {
-    if proof.admission_key() != admission {
-        return Err((Error::Admission, proof));
-    }
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS))
-        .iter_mut()
-        .flatten()
-        .find(|row| {
-            row.binding == snapshot.binding
-                && row.call.as_ref().is_some_and(|call| {
-                    call.reply() == snapshot.reply
-                        && call.admission_sequence() == snapshot.admission_sequence
-                })
-        });
-    let Some(row) = row else { return Err((Error::Admission, proof)); };
-    let exact = row.call.as_ref().is_some_and(|call| {
-        call.admission_key() == admission
-            && call.message().info() == snapshot.info
-            && call.message().registers() == snapshot.registers
-            && call.can_park()
-    });
-    if !exact || row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some()
-        || row.root_ingress.as_ref().is_none_or(|root| {
-            root.parent.is_some() || root.undelivered_parent.is_some()
-                || root.undelivered.is_some() || root.restored.is_some()
-                || root.pass.admission_key() != admission
-        })
-    {
-        return Err((Error::Admission, proof));
-    }
-    row.root_ingress = None;
-    Ok(())
-}
-
-/// Seal the exact untouched child Call and transfer its one-shot unwind owner into the physical
-/// parent row. A pre-effect parent refusal retains the token in CALLS for this same retry.
-pub(crate) unsafe fn begin_undelivered_root_unwind(
-    snapshot: PendingSnapshot,
-    parent: &super::nested::ParkedParentHandle,
-) -> Result<(), Error> {
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        .find(|row| row.binding == snapshot.binding
-            && row.call.as_ref().is_some_and(|call| {
-                call.reply() == snapshot.reply
-                    && call.admission_sequence() == snapshot.admission_sequence
-            }))
-        .ok_or(Error::Admission)?;
-    let call = row.call.as_ref().ok_or(Error::Admission)?;
-    if row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some()
-        || call.executor() != snapshot.executor
-        || call.message().info() != snapshot.info
-        || call.message().registers() != snapshot.registers
-        || !call.can_park()
-    {
-        return Err(Error::Admission);
-    }
-    let root = row.root_ingress.as_mut().ok_or(Error::Admission)?;
-    if root.parent.is_some() || root.restored.is_some()
-        || root.pass.admission_key() != call.admission_key()
-        || root.pass.child() != row.binding
-        || root.undelivered_parent.is_some_and(|identity| identity != parent.identity())
-        || !super::nested::undelivered_root_parent_candidate(parent, call.admission_key())
-    {
-        return Err(Error::Admission);
-    }
-    root.undelivered_parent = Some(parent.identity());
-    if root.undelivered.is_none() {
-        root.undelivered = Some(root.pass.begin_undelivered_unwind(row.binding, call)
-            .map_err(|_| Error::Admission)?);
-    }
-    if !root.pass.is_undelivered_unwind(root.undelivered.as_ref().ok_or(Error::Admission)?) {
-        return Err(Error::Admission);
-    }
-    super::nested::begin_undelivered_root_unwind(parent, &mut root.undelivered)
-}
-
-/// Cancel only after a positive physical parent restore produced this move-only receipt.
-/// Every refusal returns the receipt to its caller; the original Call remains retained.
-pub(crate) unsafe fn cancel_restored_undelivered_root_pass(
-    snapshot: PendingSnapshot,
-    proof: super::nested::RestoredBeforeChildProof,
-) -> Result<(), (Error, super::nested::RestoredBeforeChildProof)> {
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        .find(|row| row.binding == snapshot.binding
-            && row.call.as_ref().is_some_and(|call| {
-                call.reply() == snapshot.reply
-                    && call.admission_sequence() == snapshot.admission_sequence
-            }));
-    let Some(row) = row else { return Err((Error::Admission, proof)) };
-    let exact = row.call.as_ref().is_some_and(|call| {
-        call.admission_key() == proof.admission_key()
-            && call.executor() == snapshot.executor
-            && call.message().info() == snapshot.info
-            && call.message().registers() == snapshot.registers
-            && call.can_park()
-    });
-    if !exact || proof.child() != snapshot.binding || row.delivered || row.released
-        || row.completion.is_some() || row.receive_settlement.is_some()
-        || row.root_ingress.as_ref().is_none_or(|root| {
-            root.parent.is_some() || root.restored.is_some()
-                || root.undelivered_parent != Some(proof.parent())
-                || root.undelivered.is_some()
-                || root.pass.child() != row.binding
-                || !root.pass.is_undelivered_unwind(proof.token())
-        })
-    {
-        return Err((Error::Admission, proof));
-    }
-    row.root_ingress = None;
-    Ok(())
-}
-
-/// Transfer the exact physical parent handle to the prepared child row after park acknowledges.
-/// On refusal, return the handle to the caller; the PARENTS row retains its physical hold.
-pub(crate) unsafe fn bind_root_ingress_pass(
-    snapshot: PendingSnapshot,
-    parent: super::nested::ParkedParentHandle,
-    dispatch: nt_component_suspension::LaneDispatchIdentity,
-) -> Result<(), (Error, super::nested::ParkedParentHandle)> {
-    let Some(row) = (&mut *core::ptr::addr_of_mut!(CALLS))
-        .iter_mut().flatten()
-        .find(|row| row.binding == snapshot.binding
-            && row.call.as_ref().is_some_and(|call| {
-                call.reply() == snapshot.reply
-                    && call.admission_sequence() == snapshot.admission_sequence
-            }))
-    else { return Err((Error::Admission, parent)) };
-    if row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some()
-    {
-        return Err((Error::Admission, parent));
-    }
-    let Some(root) = row.root_ingress.as_mut() else {
-        return Err((Error::Admission, parent));
-    };
-    let Some(call) = row.call.as_ref() else {
-        return Err((Error::Admission, parent));
-    };
-    if root.parent.is_some() || root.undelivered_parent.is_some()
-        || root.undelivered.is_some() || root.restored.is_some()
-        || root.pass.admission_key() != call.admission_key()
-        || call.message().info() != snapshot.info
-        || call.message().registers() != snapshot.registers
-    {
-        return Err((Error::Admission, parent));
-    }
-    if let Err(error) = super::nested::bind_root_ingress_child(&parent, &mut root.pass, dispatch) {
-        return Err((error, parent));
-    }
-    root.parent = Some(parent);
-    Ok(())
-}
-
-unsafe fn root_ingress_pending() -> bool {
-    (&*core::ptr::addr_of!(CALLS)).iter().flatten()
-        .any(|row| row.root_ingress.is_some())
-}
-
-/// Memory-only admission check for a pending outer RootIngress handoff. A numeric Reply or
-/// admission sequence alone cannot select a different CALLS row after slot reuse.
-pub(crate) unsafe fn prepared_root_ingress_child_is_current(
-    admission: ExternalAdmissionKey,
-) -> bool {
-    (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
-        let Some(root) = row.root_ingress.as_ref() else { return false };
-        let Some(call) = row.call.as_ref() else { return false };
-        !row.delivered && !row.released && row.completion.is_none()
-            && row.receive_settlement.is_none()
-            && root.parent.is_none() && root.undelivered_parent.is_none()
-            && root.undelivered.is_none() && root.restored.is_none()
-            && root.pass.child() == row.binding
-            && root.pass.admission_key() == admission
-            && call.admission_key() == admission
-            && call.reply() == admission.reply()
-            && call.executor() == admission.executor()
-            && call.can_park()
-            && crate::service_sec_image::hosted_ingress_binding(row.binding.badge)
-                == Some(row.binding)
-    })
-}
-
-/// The prepared child must still be the exact oldest ordinary Call selected before parking.
-/// This is memory-only and does not deliver or borrow its physical Reply.
-pub(crate) unsafe fn prepared_root_ingress_snapshot(
-    admission: ExternalAdmissionKey,
-) -> Option<PendingSnapshot> {
-    let snapshot = oldest_pending_snapshot()?;
-    (snapshot.reply == admission.reply()
-        && snapshot.executor == admission.executor()
-        && snapshot.admission_sequence == admission.admission_sequence()
-        && prepared_root_ingress_child_is_current(admission)).then_some(snapshot)
-}
-
-/// Decode the undelivered child from its retained CALLS message, not the mutable root IPC
-/// buffer. A changed owner is distinct from a well-owned Call with an unsupported service.
-pub(crate) unsafe fn selected_root_read_request(
-    admission: ExternalAdmissionKey,
-    table: &nt_syscall::NativeServiceTable,
-) -> SelectedRootReadRequestOutcome {
-    let Some(snapshot) = prepared_root_ingress_snapshot(admission) else {
-        return SelectedRootReadRequestOutcome::Changed;
-    };
-    let mut matching = (&*core::ptr::addr_of!(CALLS)).iter().flatten()
-        .filter(|row| row.binding == snapshot.binding
-            && row.call.as_ref().is_some_and(|call| call.admission_key() == admission));
-    let Some(row) = matching.next() else { return SelectedRootReadRequestOutcome::Changed };
-    if matching.next().is_some() { return SelectedRootReadRequestOutcome::Changed; }
-    let Some(call) = row.call.as_ref() else { return SelectedRootReadRequestOutcome::Changed };
-    let message = call.message();
-    if row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some()
-        || row.binding.tcb != snapshot.executor
-        || message.badge() != row.binding.badge
-        || message.info() != snapshot.info
-        || message.registers() != snapshot.registers
-        || call.reply() != snapshot.reply
-        || call.admission_sequence() != snapshot.admission_sequence
-    {
-        return SelectedRootReadRequestOutcome::Changed;
-    }
-    match nt_user_host::root_ingress_read_request::SelectedRootReadRequest::parse(message, table) {
-        Some(request) => SelectedRootReadRequestOutcome::Accepted(SelectedRootReadRequest {
-            binding: row.binding, handle: request.handle(),
-        }),
-        None => SelectedRootReadRequestOutcome::Unsupported,
-    }
-}
-
-/// Borrow the physical scope only after CALLS owns this exact bound parent. The closure is
-/// memory-only; it must not enter IPC or retain the borrowed scope past this call.
-pub(crate) unsafe fn with_bound_root_ingress_scope<T>(
-    admission: ExternalAdmissionKey,
-    parent_identity: nt_component_suspension::NestedExecutionIdentity,
-    use_scope: impl FnOnce(&nt_component_suspension::NestedExecutionScope) -> Result<T, Error>,
-) -> Result<T, Error> {
-    let mut matches = (&*core::ptr::addr_of!(CALLS)).iter().flatten()
-        .filter(|row| row.call.as_ref().is_some_and(|call| call.admission_key() == admission));
-    let row = matches.next().ok_or(Error::Admission)?;
-    if matches.next().is_some() { return Err(Error::Admission); }
-    let call = row.call.as_ref().ok_or(Error::Admission)?;
-    let root = row.root_ingress.as_ref().ok_or(Error::Admission)?;
-    let parent = root.parent.as_ref().ok_or(Error::Admission)?;
-    if row.delivered || row.released || row.completion.is_some()
-        || row.receive_settlement.is_some()
-        || call.executor() != row.binding.tcb
-        || call.reply() != admission.reply()
-        || crate::service_sec_image::hosted_ingress_binding(row.binding.badge) != Some(row.binding)
-        || root.pass.admission_key() != admission
-        || root.pass.child() != row.binding
-        || parent.identity() != parent_identity
-        || !super::nested::root_ingress_parent_is_held(parent, admission)
-    {
-        return Err(Error::Admission);
-    }
-    super::nested::with_receive_scope(parent, use_scope)
-}
-
-fn root_child_admission_current(row: &HostedCall, admission: ExternalAdmissionKey) -> bool {
-    match row.call.as_ref() {
-        Some(call) => call.admission_key() == admission,
-        None => row.completion.is_some() && row.recycled.as_ref().is_some_and(|ready| {
-            ready.reply() == admission.reply()
-        }),
-    }
-}
-
-/// Consume only the exact positive native parent-restoration receipt. An async child result may
-/// remain in this CALLS row, but it no longer excludes unrelated provider progress afterward.
-pub(crate) unsafe fn accept_root_ingress_parent_restored(
-    restored: nt_user_host::root_ingress_pass::RootIngressRestored<crate::HostedThreadRole>,
-) -> Result<(), (Error, nt_user_host::root_ingress_pass::RootIngressRestored<crate::HostedThreadRole>)> {
-    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        .find(|row| row.binding == restored.child()
-            && row.root_ingress.as_ref().is_some_and(|root| {
-                root.pass.admission_key() == restored.admission_key()
-            }));
-    let Some(row) = row else { return Err((Error::Admission, restored)) };
-    let child_current = root_child_admission_current(row, restored.admission_key());
-    let Some(root) = row.root_ingress.as_mut() else {
-        return Err((Error::Admission, restored));
-    };
-    if root.restored.is_some()
-        || root.pass.child() != row.binding
-        || root.pass.admission_key() != restored.admission_key()
-        || !child_current
-        || root.parent.as_ref().is_none_or(|parent| parent.identity() != restored.parent())
-    {
-        return Err((Error::Admission, restored));
-    }
-    root.restored = Some(restored);
-    root.parent = None;
-    Ok(())
-}
-
-/// A prepared or bound root child excludes all unrelated provider selection until its exact
-/// physical parent is restored. Inconsistent retained ownership also excludes selection.
-pub(crate) unsafe fn root_ingress_parent_blocks_provider_resume() -> bool {
-    for row in (&*core::ptr::addr_of!(CALLS)).iter().flatten() {
-        let Some(root) = row.root_ingress.as_ref() else { continue };
-        if root.pass.child() != row.binding
-            || !root_child_admission_current(row, root.pass.admission_key())
-        {
-            return true;
-        }
-        if let Some(restored) = root.restored.as_ref() {
-            if root.parent.is_some()
-                || restored.child() != row.binding
-                || restored.admission_key() != root.pass.admission_key()
-            {
-                return true;
-            }
-            continue;
-        }
-        let Some(parent) = root.parent.as_ref() else { return true };
-        if !super::nested::root_ingress_parent_is_held(parent, root.pass.admission_key()) {
-            return true;
-        }
-        return true;
-    }
-    false
 }
 
 pub(crate) unsafe fn receive_child_pending() -> bool {
@@ -4082,7 +3209,7 @@ pub(super) unsafe fn recycle_completed() -> Result<(), Error> {
             continue;
         };
         if !row.released || row.deferred_processor.is_some() || row.deferred_timer.is_some()
-            || !receive_settlement_consumed(row) || row.root_ingress.is_some() {
+            || !receive_settlement_consumed(row) {
             continue;
         }
         let Some(ready) = row.recycled.as_ref() else {

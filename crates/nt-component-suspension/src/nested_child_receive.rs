@@ -11,7 +11,6 @@ pub struct NestedChildReceiveFlags {
     pub lpc_wait_suspended: bool,
     pub scheduler_yielded: bool,
     pub receive_yielded: bool,
-    pub root_ingress_yielded: bool,
     pub service_wait_yielded: bool,
     pub maintenance_yielded: bool,
     pub nested_restore_yielded: bool,
@@ -55,7 +54,7 @@ pub fn nested_child_receive_refusal_bits<T: Eq, R: Eq, D: Eq>(
         observed.current_reply != Some(observed.previous_reply),
         flags.completed, flags.callback_suspended, flags.provider_wait_suspended,
         flags.lpc_wait_suspended, flags.scheduler_yielded, flags.receive_yielded,
-        flags.root_ingress_yielded, flags.service_wait_yielded, flags.maintenance_yielded,
+        flags.service_wait_yielded, flags.maintenance_yielded,
         flags.nested_restore_yielded, flags.nested_restore_quarantined,
     ];
     refused.into_iter().enumerate().fold(0u64, |bits, (bit, refusal)| {

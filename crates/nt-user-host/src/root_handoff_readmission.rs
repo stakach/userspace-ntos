@@ -54,7 +54,7 @@ pub struct HeldRowState {
     pub delivered: bool,
     /// A completion, release, or returned pool owner is recorded for the row.
     pub settled: bool,
-    /// The row is a Receive child or RootIngress pass with a held parent.
+    /// The row is a Receive child with a held parent.
     pub dependent: bool,
     /// The row already carries a quarantine seal.
     pub sealed: bool,

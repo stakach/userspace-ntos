@@ -91,9 +91,14 @@ pub(super) unsafe fn begin(
 }
 
 pub(super) unsafe fn initialize_actor(id: usize, entry: u64, argument: u64) -> Result<(), u32> {
-    let lifetime = crate::service_sec_image::with_provider_process_manager(|pm| {
+    let lifetime = crate::service_sec_image::with_provider_security_managers(|pm, tokens| {
         let system = pm.initial_system_identity().ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        // PsCreateSystemThread: PspCreateThread's subject is the target System process.
+        let security = nt_user_host::ps_object_security::assign_thread_object_security(
+            pm, tokens, system.process_id(),
+        )?;
         let tid = pm.create_thread(system.process_id(), entry, argument, true)?;
+        pm.insert_thread_security(tid, security)?;
         pm.thread_lifetime(tid).ok_or(nt_process::STATUS_INVALID_HANDLE)
     })?;
     // Construction retains the new identity before body allocation can enter native effects.

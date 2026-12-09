@@ -134,10 +134,11 @@ pub(crate) unsafe fn take_retry_transferred(caller: Binding) -> bool {
 /// settle in the root loop; spinning here would prevent the very event that clears its fence.
 pub(crate) unsafe fn redrive_retry_no_effect(handler: &mut ExecNtHandler) {
     let shared_page_busy = crate::service_sec_image::component_shared_publication_is_busy();
+    let owner_epoch = crate::win32k_glue::pending_owner_epoch();
     let mut row = {
         let rows = &mut *core::ptr::addr_of_mut!(INITIAL_CREATE_RETRIES);
         let Some(index) = rows.iter().position(|row| row.can_redrive_while(
-            row.origin().source(), row.origin().target(), shared_page_busy,
+            row.origin().source(), row.origin().target(), shared_page_busy, owner_epoch,
         )) else { return; };
         rows.swap_remove(index)
     };
@@ -210,7 +211,7 @@ pub(crate) unsafe fn redrive_retry_no_effect(handler: &mut ExecNtHandler) {
                     RetryPhase::ReplyUncertain,
             }
         }
-        RetryPhase::SuspendedTransfer => {
+        RetryPhase::SuspendedTransfer | RetryPhase::AwaitingOwnDispatch(_) => {
             match crate::service_sec_image::admit_retained_initial_win32k_dispatch(
                 handler, row.origin(), row.reply_cap(),
             ) {
@@ -220,6 +221,8 @@ pub(crate) unsafe fn redrive_retry_no_effect(handler: &mut ExecNtHandler) {
                 }
                 crate::service_sec_image::RetainedInitialCalloutHandoff::RetryNoEffect =>
                     RetryPhase::SuspendedTransfer,
+                crate::service_sec_image::RetainedInitialCalloutHandoff::AwaitOwnDispatch(epoch) =>
+                    RetryPhase::AwaitingOwnDispatch(epoch),
                 crate::service_sec_image::RetainedInitialCalloutHandoff::Retained =>
                     RetryPhase::ReplyUncertain,
             }
@@ -235,7 +238,8 @@ pub(crate) unsafe fn redrive_retry_no_effect(handler: &mut ExecNtHandler) {
             RetryPhase::ReplyUncertain,
     };
     assert!(row.transition(next), "initial Reply phase transition must retain exact ownership");
-    if row.phase() == previous { break; }
+    // A row waiting for its own dispatch re-evaluates only after the next publish or settle.
+    if row.phase() == previous || matches!(row.phase(), RetryPhase::AwaitingOwnDispatch(_)) { break; }
     }
     (&mut *core::ptr::addr_of_mut!(INITIAL_CREATE_RETRIES)).push(row);
 }
@@ -1102,7 +1106,8 @@ impl ExecNtHandler {
             .initial_creation.borrow().as_ref().unwrap().bound;
         if !bound {
             if let Err(status) = self.pm.bind_reserved_handle(
-                handle_reservation, nt_process::HandleObject::Thread(tid), origin.desired_access,
+                handle_reservation, nt_process::HandleObject::Thread(tid),
+                nt_process::map_thread_access(origin.desired_access),
             ) { return cancel_creation(self, binding, status); }
             runtime(self, binding).expect("initial creation runtime retained")
                 .initial_creation.borrow_mut().as_mut().unwrap().bound = true;

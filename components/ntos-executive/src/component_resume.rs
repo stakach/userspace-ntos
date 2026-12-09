@@ -45,10 +45,22 @@ static RESUME_GATE_TRACES: AtomicU64 = AtomicU64::new(0);
 static RESUME_ELIGIBILITY_TRACES: AtomicU64 = AtomicU64::new(0);
 static RESUME_SELECTION_TRACES: AtomicU64 = AtomicU64::new(0);
 static RESUME_PRECLAIM_TRACES: AtomicU64 = AtomicU64::new(0);
+/// Sampled separately for refused (0) and progressed (1) retries.
+static GUI_COPYOUT_RETRY_TRACES: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
 fn resume_trace_sample(counter: &AtomicU64) -> bool {
     let count = counter.fetch_add(1, Ordering::Relaxed) + 1;
     count <= 16 || count.is_power_of_two()
+}
+
+/// #671: KVM evidence that a retained GUI copyout retry reached its frame or root Reply.
+fn trace_gui_copyout_retry(origin: &'static [u8], generation: u64, progressed: bool) {
+    if !resume_trace_sample(&GUI_COPYOUT_RETRY_TRACES[progressed as usize]) { return; }
+    print_str(b"[gui-copyout-retry] origin=");
+    print_str(origin);
+    print_str(b" generation="); print_hex_u64(generation);
+    print_str(b" progressed="); print_hex_u64(progressed as u64);
+    print_str(b"\n");
 }
 
 fn trace_resume_frame(
@@ -100,7 +112,6 @@ pub(crate) unsafe fn trace_source_selected_resume_snapshot(
             (kind, reply, client, reply && client && kind != 5 && kind != 6 && kind != 9)
         }
         ComponentNativeContinuation::Kernel(_) => (7, false, false, false),
-        ComponentNativeContinuation::RootIngress(_) => (8, false, false, false),
     };
     let oldest = lanes.next_resumable_if(|_| true);
     let target = lanes.next_resumable_if(|candidate|
@@ -113,8 +124,7 @@ pub(crate) unsafe fn trace_source_selected_resume_snapshot(
         | (u64::from(super::parked_turn_snapshot().add_device_exclusive) << 2)
         | (u64::from(super::parked_turn_snapshot().queued_callback_exclusive) << 3)
         | (u64::from(crate::driver_launch::unsettled_queued_callback()) << 4)
-        | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()) << 5)
-        | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()) << 6);
+        | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()) << 5);
     print_str(b"[source-selected-resume] lane/gen/key/owner/kind/reply/client/eligible/busy/oldest-lane/oldest-key/exact-candidate/gates/now/deadline=");
     for value in [lane.index as u64, lane.generation, key.id, owner.dispatch_id,
         pending_kind, u64::from(reply_ready), u64::from(client_ready), u64::from(eligible),
@@ -260,7 +270,6 @@ unsafe fn eligible(
         ComponentNativeContinuation::Kernel(capture) => {
             kernel_provider_activation::wait_resume_is_eligible(pm, capture)
         }
-        ComponentNativeContinuation::RootIngress(_) => false,
     }
 }
 
@@ -358,7 +367,6 @@ unsafe fn select_ready_service_waits() {
 pub(super) unsafe fn drain_hosted_ready(handler: *mut ExecNtHandler) -> u64 {
     if is_running()
         || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-        || crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()
     {
         trace_selected_resume_gate(b"hosted-drain-gated", 0);
         return 0;
@@ -375,17 +383,13 @@ pub(super) unsafe fn drain_hosted_ready(handler: *mut ExecNtHandler) -> u64 {
     let mut pass = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).resume_pass();
     let mut drained = 0;
     loop {
-        if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            || crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()
-        {
+        if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
             break;
         }
         let t = begin();
         drained += end(Step::HostedReadyTerminals, t,
             component_terminal::drain(&mut *handler, &mut *ctx.procs, &mut *ctx.pfilled));
-        if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            || crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()
-        {
+        if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
             break;
         }
         if let Some(ticket) = root_maintenance_owner::next_returned_ticket()
@@ -408,8 +412,7 @@ pub(super) unsafe fn drain_hosted_ready(handler: *mut ExecNtHandler) -> u64 {
             trace_selected_resume_gate(b"hosted-no-candidate", 0);
             break;
         };
-        if matches!(candidate.continuation,
-            ComponentNativeContinuation::Kernel(_) | ComponentNativeContinuation::RootIngress(_)) {
+        if matches!(candidate.continuation, ComponentNativeContinuation::Kernel(_)) {
             break;
         }
         let t = begin();
@@ -420,7 +423,6 @@ pub(super) unsafe fn drain_hosted_ready(handler: *mut ExecNtHandler) -> u64 {
         }
     }
     if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-        && !crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()
         && (*handler).lpc_endpoint_progress
     {
         let _ = lpc_endpoint_redrive_all(&mut *handler);
@@ -880,7 +882,6 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
         || super::parked_turn_snapshot().queued_callback_exclusive
         || crate::driver_launch::unsettled_queued_callback()
         || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-        || crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()
     {
         trace_selected_resume_gate(b"outer-entry-gated",
             u64::from(!runtime_ready(handler))
@@ -888,17 +889,12 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
                 | (u64::from(super::parked_turn_snapshot().add_device_exclusive) << 2)
                 | (u64::from(super::parked_turn_snapshot().queued_callback_exclusive) << 3)
                 | (u64::from(crate::driver_launch::unsettled_queued_callback()) << 4)
-                | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()) << 5)
-                | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()) << 6));
+                | (u64::from(crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()) << 5));
         return;
     }
     // A hosted terminal may own the shared execution fence while awaiting the separately
     // retained final Call. Settle that exact return before the ordinary busy-lane gate.
     let _ = component_terminal::drain_shared_returns();
-    if crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume() {
-        trace_selected_resume_gate(b"root-parent-after-return", 0);
-        return;
-    }
     // A selected wait whose scheduler service kept the lane held continues its receive (#333).
     if kernel_provider_activation::yield_retry::redrive_waits() {
         kernel_provider_activation::publish_runtime_waits(&mut *handler);
@@ -925,18 +921,23 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
         let _durable = allocator::enter_durable();
         win32k_glue::ordinary_gui_copyout_owner::defer_retry(ticket);
         // A resumed frame's row finishes that frame; an initial dispatch's row its root.
-        let progressed = if win32k_glue::ordinary_gui_copyout_owner::resumed_origin(ticket).is_some() {
+        let resumed = win32k_glue::ordinary_gui_copyout_owner::resumed_origin(ticket).is_some();
+        // Read before the run: a settled row no longer names its destination.
+        let origin: &'static [u8] = match win32k_glue::ordinary_gui_copyout_owner::return_target(ticket) {
+            _ if resumed => b"resumed",
+            Some((_, crate::service_sec_image::HostedContinuationDestination::InitialThread(_))) =>
+                b"root-initial",
+            _ => b"root-win32k",
+        };
+        let progressed = if resumed {
             execute::resume_gui_copyout(handler, ticket).is_some()
         } else {
             super::run_ordinary_gui_copyout(ticket, handler)
         };
+        trace_gui_copyout_retry(origin, ticket.generation(), progressed);
         if progressed {
             let _ = drain_terminals(handler);
         }
-    }
-    if crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume() {
-        trace_selected_resume_gate(b"root-parent-after-nested", 0);
-        return;
     }
     if let Some(ticket) = root_maintenance_owner::next_returned_ticket() {
         let _message = crate::ipc_message::SavedMessageBuffer::capture();
@@ -948,10 +949,6 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
             RootMaintenanceResumeOutcome::RetainedFailure =>
                 report_retained(nt_process::STATUS_UNSUCCESSFUL),
         }
-    }
-    if crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume() {
-        trace_selected_resume_gate(b"root-parent-after-maintenance", 0);
-        return;
     }
     if component_execution_is_busy()
         && !kernel_provider_activation::has_stopped_wait_work(&(*handler).pm)
@@ -979,9 +976,7 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
     let mut pass = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).resume_pass();
     let mut progressed = drain_terminals(handler);
     loop {
-        if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            || crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()
-        {
+        if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
             break;
         }
         if let Some(ticket) = root_maintenance_owner::next_ready_ticket() {
@@ -1025,17 +1020,13 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
                 // only after real lease acquisition. Refusal retains both original captures.
                 kernel_provider_activation::publish_runtime_waits(&mut *handler);
             }
-            ComponentNativeContinuation::RootIngress(_) => {}
         }
-        if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-            || crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()
-        {
+        if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
             break;
         }
         progressed |= drain_terminals(handler);
     }
     if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-        && !crate::spawn_hosts::shared_ingress::owner::runtime::root_ingress_parent_blocks_provider_resume()
         && (*handler).lpc_endpoint_progress
     {
         // Component-originated LPC work bypasses the ordinary syscall post-action.

@@ -155,7 +155,6 @@ mod user_hive_image;
 
 #[path = "exec_file_capture.rs"]
 mod file_capture;
-pub(crate) use file_capture::RootIngressReadPreflight;
 
 #[path = "exec_file_create.rs"]
 mod file_create;
@@ -176,6 +175,8 @@ mod named_sections;
 mod named_directories;
 #[path = "exec_named_symbolic_links.rs"]
 mod named_symbolic_links;
+#[path = "exec_named_object_refusal.rs"]
+pub(crate) mod named_object_refusal;
 #[path = "exec_named_events.rs"]
 mod named_events;
 #[path = "exec_event_terminal_receipt.rs"]
@@ -300,6 +301,9 @@ pub(crate) mod image_section_create;
 
 #[path = "exec_image_process_create.rs"]
 pub(crate) mod image_process_create;
+
+#[path = "exec_ps_object_security.rs"]
+mod ps_object_security;
 
 #[path = "exec_native_image_view.rs"]
 pub(crate) mod native_image_view;
@@ -10137,6 +10141,8 @@ impl ExecNtHandler {
             }
             return Err(nt_process::STATUS_INVALID_PARAMETER);
         }
+        let (process_security, thread_security) =
+            self.assign_created_process_security(parent)?;
         let parent_token = self
             .pm
             .process_primary_token(parent)
@@ -10184,6 +10190,9 @@ impl ExecNtHandler {
                 return Err(status);
             }
         };
+        self.pm
+            .insert_process_security(pid, process_security)
+            .expect("a newly created process accepts its assigned descriptor");
         if let Err(status) = self.pm.admit_validated_process_image(pid, validated_pe) {
             let _ = self.token_store.release(token);
             self.rollback_hosted_process_creation(child_pi, pid);
@@ -10219,6 +10228,9 @@ impl ExecNtHandler {
                 return Err(status);
             }
         };
+        self.pm
+            .insert_thread_security(main_tid, thread_security)
+            .expect("a newly created thread accepts its assigned descriptor");
         if let Err(status) =
             self.register_hosted_process_identity(
                 child_pi,
@@ -14658,6 +14670,7 @@ impl ExecNtHandler {
         client_id_out: u64,
         kind: HostedThreadPublicationKind,
     ) -> Result<PreparedHostedThreadPublication, u32> {
+        let security = self.assign_created_thread_security()?;
         let pool_slot = match self.claim_pool_usage_slot(owner_pi) {
             Some(slot) => slot,
             None => {
@@ -14702,6 +14715,8 @@ impl ExecNtHandler {
                 return Err(status);
             }
         };
+        self.pm.insert_thread_security(tid, security)
+            .expect("a prepared fresh thread accepts its assigned descriptor");
         if let Err(status) = self.register_hosted_pool_thread_identity(owner_pi, pool_slot, tid) {
             self.pm.cancel_fresh_hosted_thread(&fresh)
                 .expect("failed lease publication retains exact unborn identity");
@@ -14729,7 +14744,7 @@ impl ExecNtHandler {
         if let Err(status) = self.pm.bind_reserved_handle(
             handle,
             nt_process::HandleObject::Thread(activation.thread_id()),
-            desired_access,
+            nt_process::map_thread_access(desired_access),
         ) {
             let _ = self.pm.cancel_reserved_handle(handle);
             self.pm.cancel_fresh_hosted_thread(&fresh)
@@ -24812,12 +24827,14 @@ impl ExecNtHandler {
         const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
 
         if oa_va == 0 {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(named_object_refusal::named_object_capture_refused(
+                named_object_refusal::Refusal::new(b"oa-null", STATUS_INVALID_PARAMETER, self.pi)));
         }
         let mut oa = [0u8; 0x30];
         self.process_memory_read_status(self.pi, oa_va, &mut oa)?;
         if u32::from_le_bytes(oa[0..4].try_into().unwrap()) < 0x30 {
-            return Err(STATUS_INVALID_PARAMETER);
+            return Err(named_object_refusal::named_object_capture_refused(
+                named_object_refusal::Refusal::new(b"oa-length", STATUS_INVALID_PARAMETER, self.pi)));
         }
         let root = u64::from_le_bytes(oa[8..16].try_into().unwrap());
         let object_name = u64::from_le_bytes(oa[16..24].try_into().unwrap());
@@ -24845,7 +24862,12 @@ impl ExecNtHandler {
             || length > NAMED_OBJECT_PATH_CAP * 2
             || buffer == 0
         {
-            return Err(STATUS_OBJECT_NAME_INVALID);
+            return Err(named_object_refusal::named_object_capture_refused(
+                named_object_refusal::Refusal {
+                    root, name_length: length as u64, name_maximum: maximum as u64,
+                    name_buffer: buffer,
+                    ..named_object_refusal::Refusal::new(b"name-shape", STATUS_OBJECT_NAME_INVALID, self.pi)
+                }));
         }
         let mut bytes = [0u8; NAMED_OBJECT_PATH_CAP * 2];
         self.process_memory_read_status(self.pi, buffer, &mut bytes[..length])?;
@@ -24855,7 +24877,12 @@ impl ExecNtHandler {
         for (index, word) in bytes[..length].chunks_exact(2).enumerate() {
             let unit = u16::from_le_bytes([word[0], word[1]]);
             if unit > 0x7f {
-                return Err(STATUS_OBJECT_NAME_INVALID);
+                return Err(named_object_refusal::named_object_capture_refused(
+                    named_object_refusal::Refusal {
+                        root, name_length: length as u64, name_maximum: maximum as u64,
+                        name_buffer: buffer, bad_unit: u64::from(unit) | (index as u64) << 16,
+                        ..named_object_refusal::Refusal::new(b"name-unit", STATUS_OBJECT_NAME_INVALID, self.pi)
+                    }));
             }
             original_path[index] = unit as u8;
             path[index] = (unit as u8).to_ascii_lowercase();
@@ -24865,7 +24892,12 @@ impl ExecNtHandler {
             components.next();
         }
         if components.any(|component| component.is_empty() || component.len() > OBJ_NAME_CAP) {
-            return Err(STATUS_OBJECT_NAME_INVALID);
+            return Err(named_object_refusal::named_object_capture_refused(
+                named_object_refusal::Refusal {
+                    root, name_length: length as u64, name_maximum: maximum as u64,
+                    name_buffer: buffer,
+                    ..named_object_refusal::Refusal::new(b"name-component", STATUS_OBJECT_NAME_INVALID, self.pi)
+                }));
         }
         Ok(CapturedNamedObjectAttributes {
             root,
@@ -29027,7 +29059,7 @@ impl ExecNtHandler {
     }
 
     /// Shared process-local File route lookup. The caller supplies the authenticated PID;
-    /// selected root ingress must never borrow this handler's ambient `self.pi`.
+    /// a selected caller must never borrow this handler's ambient `self.pi`.
     fn hosted_file_route_for_pid(
         &self,
         pid: nt_process::ProcessId,

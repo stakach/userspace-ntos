@@ -45,6 +45,7 @@ mod native_thread_priority;
 pub use native_priority_by_class::{ProcessPriorityByClassPlan, ProcessPriorityQuantumPolicy, ProcessSchedulingState, ThreadSchedulingState};
 pub use native_thread_priority::KernelThreadPriorityPlan;
 mod process_session;
+mod ps_object_security;
 mod native_wow64_state;
 #[cfg(test)]
 mod native_font_mitigation_tests;
@@ -115,19 +116,13 @@ pub const SEM_FAILCRITICALERRORS: u32 = 0x0001;
 /// heap, so registration consumes this kernel-owned reserve instead of reallocating during a call.
 pub const THREAD_TERMINATION_PORT_RESERVE: usize = 4;
 
-pub const PROCESS_GENERIC_READ: u32 = 0x0002_0410;
-pub const PROCESS_GENERIC_WRITE: u32 = 0x0002_0BEB;
-pub const PROCESS_GENERIC_EXECUTE: u32 = 0x0012_0000;
-pub const PROCESS_ALL_ACCESS: u32 = 0x001F_FFFF;
+pub const PROCESS_ALL_ACCESS: u32 = nt_security::PROCESS_GENERIC_MAPPING.generic_all;
 pub const PROCESS_TERMINATE: u32 = 0x0001;
 pub const PROCESS_CREATE_PROCESS: u32 = 0x0080;
 pub const PROCESS_SET_QUOTA: u32 = 0x0100;
 pub const PROCESS_SET_INFORMATION: u32 = 0x0200;
 pub const PROCESS_QUERY_INFORMATION: u32 = 0x0400;
-pub const THREAD_GENERIC_READ: u32 = 0x0002_0048;
-pub const THREAD_GENERIC_WRITE: u32 = 0x0002_0037;
-pub const THREAD_GENERIC_EXECUTE: u32 = 0x0012_0000;
-pub const THREAD_ALL_ACCESS: u32 = 0x001F_FFFF;
+pub const THREAD_ALL_ACCESS: u32 = nt_security::THREAD_GENERIC_MAPPING.generic_all;
 pub const THREAD_GET_CONTEXT: u32 = 0x0008;
 pub const THREAD_SET_CONTEXT: u32 = 0x0010;
 pub const PROCESS_PRIORITY_CLASS_INVALID: u8 = 0;
@@ -220,56 +215,25 @@ pub fn decode_process_create_input(
     })
 }
 
-/// Expand generic process access bits using the NT process-object generic mapping. Until process
-/// security descriptors are modelled, `MAXIMUM_ALLOWED` grants the full process mask.
+/// Expand generic process access bits through PspProcessMapping. Until process handle opens are
+/// checked against the object's descriptor, `MAXIMUM_ALLOWED` grants the full process mask.
 pub fn map_process_access(desired: u32) -> u32 {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const GENERIC_EXECUTE: u32 = 0x2000_0000;
-    const GENERIC_ALL: u32 = 0x1000_0000;
-    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
-
-    let mut mapped =
-        desired & !(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL | MAXIMUM_ALLOWED);
-    if desired & GENERIC_READ != 0 {
-        mapped |= PROCESS_GENERIC_READ;
-    }
-    if desired & GENERIC_WRITE != 0 {
-        mapped |= PROCESS_GENERIC_WRITE;
-    }
-    if desired & GENERIC_EXECUTE != 0 {
-        mapped |= PROCESS_GENERIC_EXECUTE;
-    }
-    if desired & (GENERIC_ALL | MAXIMUM_ALLOWED) != 0 {
-        mapped |= PROCESS_ALL_ACCESS;
-    }
-    mapped
+    map_ps_access(desired, &nt_security::PROCESS_GENERIC_MAPPING)
 }
 
-/// Expand generic thread access bits using the NT thread-object generic mapping. Until thread
-/// security descriptors are modelled, `MAXIMUM_ALLOWED` grants the full thread mask.
+/// Expand generic thread access bits through PspThreadMapping. Until thread handle opens are
+/// checked against the object's descriptor, `MAXIMUM_ALLOWED` grants the full thread mask.
 pub fn map_thread_access(desired: u32) -> u32 {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const GENERIC_EXECUTE: u32 = 0x2000_0000;
-    const GENERIC_ALL: u32 = 0x1000_0000;
-    const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+    map_ps_access(desired, &nt_security::THREAD_GENERIC_MAPPING)
+}
 
-    let mut mapped =
-        desired & !(GENERIC_READ | GENERIC_WRITE | GENERIC_EXECUTE | GENERIC_ALL | MAXIMUM_ALLOWED);
-    if desired & GENERIC_READ != 0 {
-        mapped |= THREAD_GENERIC_READ;
+fn map_ps_access(desired: u32, mapping: &nt_security::GenericMapping) -> u32 {
+    let mapped = mapping.map(desired & !nt_security::MAXIMUM_ALLOWED);
+    if desired & nt_security::MAXIMUM_ALLOWED != 0 {
+        mapped | mapping.generic_all
+    } else {
+        mapped
     }
-    if desired & GENERIC_WRITE != 0 {
-        mapped |= THREAD_GENERIC_WRITE;
-    }
-    if desired & GENERIC_EXECUTE != 0 {
-        mapped |= THREAD_GENERIC_EXECUTE;
-    }
-    if desired & (GENERIC_ALL | MAXIMUM_ALLOWED) != 0 {
-        mapped |= THREAD_ALL_ACCESS;
-    }
-    mapped
 }
 
 pub type ProcessId = u32;
@@ -3531,11 +3495,6 @@ impl ProcessManager {
         if !reusable {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        if thread.security_descriptor.capacity()
-            < nt_security::DEFAULT_KEY_SECURITY_DESCRIPTOR.len()
-        {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
         thread
             .activation_generation
             .checked_add(1)
@@ -3651,14 +3610,12 @@ impl ProcessManager {
             .activation_generation
             .checked_add(1)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        let default_security = &nt_security::DEFAULT_KEY_SECURITY_DESCRIPTOR[..];
+        // The new activation is a new NT thread object. Its creator-assigned descriptor was
+        // inserted after prepare (ObInsertObject) and is preserved, never reset to a default.
         let thread = self
             .threads
             .get_mut(&plan.tid)
             .ok_or(STATUS_INVALID_HANDLE)?;
-        if thread.security_descriptor.capacity() < default_security.len() {
-            return Err(STATUS_INSUFFICIENT_RESOURCES);
-        }
         thread.start_address = plan.start_address;
         thread.win32_start_address = plan.start_address;
         thread.parameter = plan.parameter;
@@ -3692,10 +3649,6 @@ impl ProcessManager {
         thread.priority_decrement = 0;
         thread.saturation = 0;
         thread.ideal_processor = 0;
-        thread.security_descriptor.clear();
-        thread
-            .security_descriptor
-            .extend_from_slice(default_security);
         thread.break_on_termination = false;
         thread.disable_boost = false;
         thread.hide_from_debugger = plan.hide_from_debugger;
@@ -5737,6 +5690,8 @@ mod kernel_object_publication_tests;
 mod idle_process_tests;
 #[cfg(test)]
 mod kernel_job_body_tests;
+#[cfg(test)]
+mod ps_object_security_tests;
 
 #[cfg(test)]
 mod initial_thread_runtime_tests;

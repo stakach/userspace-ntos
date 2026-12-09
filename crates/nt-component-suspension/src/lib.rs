@@ -156,8 +156,6 @@ pub use ingress::{
 };
 mod resume_pass;
 mod receive_suspension;
-mod root_ingress;
-pub use root_ingress::RootIngressCheckpoint;
 mod root_maintenance;
 pub use root_maintenance::RootMaintenanceNestedResult;
 mod nested_restore_frame;
@@ -227,8 +225,6 @@ pub enum SuspensionKind {
     LpcRequest,
     ServiceWait,
     Receive,
-    /// One ordinary hosted root Call runs while its exact component parent is held.
-    RootIngress,
     /// A root service-loop pass, without a provider completion or user Reply.
     RootMaintenance,
     /// A restored nested parent whose receive half produced a real terminal result.
@@ -246,9 +242,6 @@ pub struct SuspensionKey {
 impl SuspensionKey {
     pub const fn receive(id: u64) -> Self {
         Self { kind: SuspensionKind::Receive, id }
-    }
-    pub const fn root_ingress(id: u64) -> Self {
-        Self { kind: SuspensionKind::RootIngress, id }
     }
     pub const fn provider_wait(id: u64) -> Self {
         Self {
@@ -287,6 +280,8 @@ impl SuspensionKey {
 
 mod owner;
 mod gui_copyout_reply_gate;
+mod running_transition;
+pub use running_transition::{RunningOp, RunningTransition, RunningTransitions};
 pub use gui_copyout_reply_gate::GuiCopyoutReplyGate;
 pub use owner::{SuspensionCaller, SuspensionHostedClient, SuspensionOwner, SuspensionScope};
 
@@ -518,6 +513,8 @@ pub struct ComponentSuspensionLanes<C, R, T = ()> {
     max_lanes: usize,
     max_depth_per_lane: usize,
     running: Option<LaneHandle>,
+    /// #732: read-only evidence of the last changes to `running`.
+    running_transitions: RunningTransitions,
     /// Advanced each time a lane becomes admissible (Idle), so work queued for a lane is
     /// retried on exactly that event (#427).
     idle_epoch: u64,
@@ -560,7 +557,7 @@ impl<C, R> ComponentSuspensionStack<C, R> {
 
     pub fn get_mut(&mut self, key: SuspensionKey) -> Option<&mut SuspensionFrame<C, R>> {
         self.get_mut_internal(key).filter(|frame| {
-            !matches!(frame.key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout)
+            !matches!(frame.key.kind, SuspensionKind::Receive | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout)
                 && frame.nested_child.is_none()
         })
     }
@@ -579,7 +576,7 @@ impl<C, R> ComponentSuspensionStack<C, R> {
         }
         self.frames.iter().find_map(|frame| {
             (scope.matches(frame.owner)
-                && !matches!(frame.key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress)
+                && !matches!(frame.key.kind, SuspensionKind::Receive)
                 && frame.nested_child.is_none()
                 && matches!(
                     frame.phase,
@@ -610,7 +607,7 @@ impl<C, R> ComponentSuspensionStack<C, R> {
         owner: SuspensionOwner,
         continuation: C,
     ) -> Result<(), (SuspensionError, C)> {
-        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::RootMaintenance
+        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootMaintenance
             | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err((SuspensionError::InvalidPhase, continuation));
         }
@@ -654,7 +651,7 @@ impl<C, R> ComponentSuspensionStack<C, R> {
     }
 
     pub fn rollback_admission(&mut self, key: SuspensionKey) -> Result<C, SuspensionError> {
-        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
+        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err(SuspensionError::InvalidPhase);
         }
         if self.get(key).is_some_and(|frame| frame.nested_child.is_some()) { return Err(SuspensionError::InvalidPhase); }
@@ -670,7 +667,7 @@ impl<C, R> ComponentSuspensionStack<C, R> {
     }
 
     pub fn select(&mut self, key: SuspensionKey, completion: R) -> Result<(), SuspensionError> {
-        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::RootMaintenance
+        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootMaintenance
             | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err(SuspensionError::InvalidPhase);
         }
@@ -688,7 +685,7 @@ impl<C, R> ComponentSuspensionStack<C, R> {
     }
 
     pub fn cancel(&mut self, key: SuspensionKey, completion: R) -> Result<(), SuspensionError> {
-        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
+        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err(SuspensionError::InvalidPhase);
         }
         if self.get(key).is_some_and(|frame| frame.nested_child.is_some()) { return Err(SuspensionError::InvalidPhase); }
@@ -739,7 +736,7 @@ impl<C, R: Clone> ComponentSuspensionStack<C, R> {
         &mut self,
         key: SuspensionKey,
     ) -> Result<SuspensionResume<R>, SuspensionError> {
-        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
+        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err(SuspensionError::InvalidPhase);
         }
         if self.get(key).is_some_and(|frame| frame.nested_child.is_some()) { return Err(SuspensionError::InvalidPhase); }
@@ -795,7 +792,7 @@ impl<C, R: Clone> ComponentSuspensionStack<C, R> {
         owner: SuspensionOwner,
         continuation: C,
     ) -> Result<C, (SuspensionError, C)> {
-        if matches!(next_key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::RootMaintenance
+        if matches!(next_key.kind, SuspensionKind::Receive | SuspensionKind::RootMaintenance
             | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err((SuspensionError::InvalidPhase, continuation));
         }
@@ -865,6 +862,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             max_lanes,
             max_depth_per_lane,
             running: None,
+            running_transitions: RunningTransitions::new(),
             idle_epoch: 0,
             domain_idle_epochs: Vec::new(),
         }
@@ -880,6 +878,21 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
 
     pub const fn running(&self) -> Option<LaneHandle> {
         self.running
+    }
+
+    /// #732: the operations that last started and stopped a running lane.
+    pub const fn running_transitions(&self) -> RunningTransitions {
+        self.running_transitions
+    }
+
+    /// The only writer of `running`; records which operation changed it.
+    fn set_running(&mut self, next: Option<LaneHandle>, op: RunningOp) {
+        let with_epoch = |handle: LaneHandle| {
+            (handle, self.lane(handle).ok().and_then(|lane| lane.dispatch).map(|d| d.epoch()))
+        };
+        let (previous, next_record) = (self.running.map(with_epoch), next.map(with_epoch));
+        self.running = next;
+        self.running_transitions.record(op, previous, next_record);
     }
 
     pub fn next_idle(&self) -> Option<(LaneHandle, LaneBinding)> {
@@ -1123,7 +1136,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
         let frame = lane.suspensions.get_mut_internal(key);
         if frame.as_ref().is_some_and(|frame| {
-            matches!(frame.key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress) || frame.nested_child.is_some()
+            matches!(frame.key.kind, SuspensionKind::Receive) || frame.nested_child.is_some()
         }) {
             return Err(LaneError::InvalidPhase);
         }
@@ -1200,7 +1213,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             epoch,
         });
         lane.phase = LanePhase::Running;
-        self.running = Some(handle);
+        self.set_running(Some(handle), RunningOp::BeginDispatch);
         Ok(())
     }
 
@@ -1216,7 +1229,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
         lane.phase = LanePhase::Idle;
         lane.dispatch = None;
-        self.running = None;
+        self.set_running(None, RunningOp::FinishDispatch);
         self.lane_became_idle(handle);
         Ok(())
     }
@@ -1267,7 +1280,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             .map_err(|_| LaneError::NoCapacity)?;
         lane.external_tokens.push(token);
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::Suspend);
         Ok(())
     }
 
@@ -1408,7 +1421,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         })) {
             return Err((LaneError::Suspension(SuspensionError::DuplicateIdentity), continuation));
         }
-        if matches!(completed_key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress) {
+        if matches!(completed_key.kind, SuspensionKind::Receive) {
             let lane = self.lane(handle).expect("validated service wait lane");
             let restored_on_route = lane.suspensions.top()
                 .filter(|frame| frame.key == completed_key)
@@ -1466,7 +1479,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             return Err(LaneError::InvalidPhase);
         }
         lane.phase = LanePhase::Running;
-        self.running = Some(handle);
+        self.set_running(Some(handle), RunningOp::ResumeExternal);
         Ok(())
     }
 
@@ -1495,7 +1508,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             return Err(LaneError::InvalidPhase);
         }
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::ReparkExternal);
         Ok(())
     }
 
@@ -1519,7 +1532,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         if lane.phase == LanePhase::Idle {
             lane.dispatch = None;
         }
-        self.running = None;
+        self.set_running(None, RunningOp::CompleteExternal);
         Ok(())
     }
 
@@ -1577,7 +1590,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
         lane.external_tokens.pop();
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::RetireServiceWaitExternal);
         Ok(())
     }
 
@@ -1598,7 +1611,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
         *lane.external_tokens.last_mut().unwrap() = next_token;
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::ReplaceExternal);
         Ok(())
     }
 
@@ -1640,7 +1653,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         owner: SuspensionOwner,
         continuation: C,
     ) -> Result<(), (LaneError, C)> {
-        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::ServiceWait
+        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::ServiceWait
             | SuspensionKind::RootMaintenance | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err((LaneError::InvalidPhase, continuation));
         }
@@ -1678,7 +1691,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             .map_err(|(error, continuation)| (LaneError::Suspension(error), continuation))?;
         lane.external_tokens.pop();
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::TransferExternalToSuspension);
         Ok(())
     }
 
@@ -1726,7 +1739,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         continuation: C,
         root_maintenance: bool,
     ) -> Result<(), (LaneError, C)> {
-        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::ServiceWait
+        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::ServiceWait
             | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout)
             || (key.kind == SuspensionKind::RootMaintenance && !root_maintenance)
         {
@@ -1761,7 +1774,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             })
             .map_err(|(error, continuation)| (LaneError::Suspension(error), continuation))?;
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::AdmitRunning);
         Ok(())
     }
 
@@ -1784,12 +1797,12 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             .rollback_admission(key)
             .map_err(LaneError::Suspension)?;
         lane.phase = LanePhase::Running;
-        self.running = Some(handle);
+        self.set_running(Some(handle), RunningOp::RollbackAdmission);
         Ok(continuation)
     }
 
     pub fn select(&mut self, key: SuspensionKey, completion: R) -> Result<(), LaneError> {
-        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
+        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err(LaneError::InvalidPhase);
         }
         let handle = self
@@ -1805,7 +1818,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
     }
 
     pub fn cancel(&mut self, key: SuspensionKey, completion: R) -> Result<(), LaneError> {
-        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
+        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err(LaneError::InvalidPhase);
         }
         let handle = self
@@ -1933,7 +1946,7 @@ impl<C, R: Clone, T> ComponentSuspensionLanes<C, R, T> {
         key: SuspensionKey,
         reserve: impl FnOnce(&mut Vec<u64>) -> Result<(), LaneError>,
     ) -> Result<SuspensionResume<R>, LaneError> {
-        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
+        if matches!(key.kind, SuspensionKind::Receive | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err(LaneError::InvalidPhase);
         }
         if self.execution_busy() {
@@ -1969,7 +1982,7 @@ impl<C, R: Clone, T> ComponentSuspensionLanes<C, R, T> {
             .map_err(LaneError::Suspension)?;
         lane.resume_epoch = resume_epoch;
         lane.phase = LanePhase::Running;
-        self.running = Some(handle);
+        self.set_running(Some(handle), RunningOp::BeginResume);
         Ok(resume)
     }
 
@@ -2007,7 +2020,7 @@ impl<C, R: Clone, T> ComponentSuspensionLanes<C, R, T> {
         owner: SuspensionOwner,
         continuation: C,
     ) -> Result<C, (LaneError, C)> {
-        if matches!(next_key.kind, SuspensionKind::Receive | SuspensionKind::RootIngress | SuspensionKind::ServiceWait
+        if matches!(next_key.kind, SuspensionKind::Receive | SuspensionKind::ServiceWait
             | SuspensionKind::RootMaintenance | SuspensionKind::NestedRestore | SuspensionKind::GuiCopyout) {
             return Err((LaneError::InvalidPhase, continuation));
         }
@@ -2041,7 +2054,7 @@ impl<C, R: Clone, T> ComponentSuspensionLanes<C, R, T> {
             )
             .map_err(|(error, continuation)| (LaneError::Suspension(error), continuation))?;
         lane.phase = LanePhase::Suspended;
-        self.running = None;
+        self.set_running(None, RunningOp::Rearm);
         Ok(previous)
     }
 
@@ -2076,6 +2089,9 @@ impl<C, R: Clone> ComponentSuspensionLanes<C, R> {
 
 #[cfg(test)]
 mod dispatch_identity_tests;
+
+#[cfg(test)]
+mod running_transition_tests;
 
 #[cfg(test)]
 mod kernel_owner_tests;

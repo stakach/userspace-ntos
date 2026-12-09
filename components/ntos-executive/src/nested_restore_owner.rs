@@ -456,7 +456,7 @@ pub(crate) unsafe fn trace_running_lane_owner(
             Some(win32k_glue::NestedRestorePumpCompletion::RetainedFailure(status)) =>
                 (5, 0, status as u64),
         };
-        print_str(b"[running-lane-nested-owner] sample/row/gen/phase/root-parked/result-entered/result-kind/result-subtype/result-status/parent-reply/root-reply/pump-reply/pump-status/completed/scheduler/receive/root-ingress/service-wait/maintenance/nested/child/quarantined/gui-copyout/callback-failure/terminal=");
+        print_str(b"[running-lane-nested-owner] sample/row/gen/phase/root-parked/result-entered/result-kind/result-subtype/result-status/parent-reply/root-reply/pump-reply/pump-status/completed/scheduler/receive/service-wait/maintenance/nested/child/quarantined/gui-copyout/callback-failure/terminal=");
         for value in [sample, index as u64, row.generation, row.frame.phase() as u64,
             u64::from(row.root_parked), u64::from(row.result_entered),
             result_kind, result_subtype, result_status, key.parent_reply(), key.root_reply(),
@@ -465,7 +465,6 @@ pub(crate) unsafe fn trace_running_lane_owner(
             pump.map_or(0, |pump| u64::from(pump.completed)),
             pump.map_or(0, |pump| u64::from(pump.scheduler_yielded)),
             pump.map_or(0, |pump| u64::from(pump.receive_yield().is_some())),
-            pump.map_or(0, |pump| u64::from(pump.root_ingress_yield().is_some())),
             pump.map_or(0, |pump| u64::from(pump.service_wait_yield.is_some())),
             pump.map_or(0, |pump| u64::from(pump.maintenance_yield.is_some())),
             pump.map_or(0, |pump| u64::from(pump.nested_restore_yield.is_some())),

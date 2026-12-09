@@ -74,7 +74,6 @@ impl Hold {
 struct Parent {
     route: PeerRoute, dispatch: u64, reply: u64, phase: ParentPhase,
     child_work_retained: bool, physical: Hold, scope: Option<Scope>,
-    root_admission: Option<u64>,
 }
 struct Receiver {
     reply: u64, route: PeerRoute,
@@ -139,7 +138,6 @@ fn reset() {
             phase: ParentPhase::RestorePending, child_work_retained: true,
             physical: Hold { held: true, canonical_pending: true },
             scope: Some(Scope { route: ROUTE, dispatch: CURRENT_DISPATCH, consumed: false }),
-            root_admission: None,
         })];
     }
 }
@@ -199,9 +197,6 @@ fn stale_parent_identity_or_scope_cannot_divert() {
         parent().scope.as_mut().unwrap().consumed = false;
         parent().scope.as_mut().unwrap().route.id += 1;
         assert!(!retained_child_work_divertible(ROUTE));
-        parent().scope.as_mut().unwrap().route = ROUTE;
-        parent().root_admission = Some(5);
-        assert!(!retained_child_work_divertible(ROUTE));
     }
 }
 
@@ -237,7 +232,6 @@ fn duplicate_exact_parent_rows_do_not_authorize_selection() {
             phase: ParentPhase::RestorePending, child_work_retained: true,
             physical: Hold { held: true, canonical_pending: true },
             scope: Some(Scope { route: ROUTE, dispatch: CURRENT_DISPATCH, consumed: false }),
-            root_admission: None,
         }));
         assert!(!retained_child_work_divertible(ROUTE));
     }
