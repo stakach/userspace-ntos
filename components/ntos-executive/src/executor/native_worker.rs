@@ -270,13 +270,16 @@ pub(crate) struct NativeWorkerProbe {
     /// Bounded `[executor-turn] slot/turn=connect/...` receipts printed so far.
     #[cfg(feature = "executor-processor-number-route")]
     turn_receipts: u64,
-    /// Members parked on a pump turn root could not resume, each with its pump, private
-    /// Reply and the arrival root consumed for it (#382 S3c).
     /// Bounded `[executor-turn-quarantine]` receipts printed so far.
     #[cfg(feature = "executor-processor-number-route")]
     turn_quarantine_receipts: u64,
+    /// Members parked on a pump turn root could not resume, each with its pump, private
+    /// Reply and the arrival root consumed for it (#382 S3c).
     #[cfg(feature = "executor-processor-number-route")]
     quarantined_turn_members: alloc::vec::Vec<pump_turn::QuarantinedTurnMember>,
+    /// Turns parked on a pool member, each with the member root retains for it (#382 T2).
+    #[cfg(feature = "executor-processor-number-route")]
+    parked_turn_runs: nt_component_suspension::ParkedRuns<pump_turn::TurnMember>,
     #[cfg(feature = "executor-fault-supervisor-probe")]
     fault_probe_attempted: bool,
     #[cfg(feature = "executor-fault-supervisor-probe")]
@@ -332,6 +335,8 @@ impl NativeWorkerProbe {
                 turn_quarantine_receipts: 0,
                 #[cfg(feature = "executor-processor-number-route")]
                 quarantined_turn_members: alloc::vec::Vec::new(),
+                #[cfg(feature = "executor-processor-number-route")]
+                parked_turn_runs: nt_component_suspension::ParkedRuns::new(),
                 #[cfg(feature = "executor-fault-supervisor-probe")]
                 fault_probe_attempted: false,
                 #[cfg(feature = "executor-fault-supervisor-probe")]
