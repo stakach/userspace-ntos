@@ -821,15 +821,19 @@ pub(super) unsafe fn maintain(
             lp.exit.record(b"add-device-reservation-changed");
             return ControlFlow::Break(Turn::Exit);
         }
-        if let Some((step, witness)) = refused_prerequisite {
+        if let Some(refusal) = refused_prerequisite {
             let turn = lp.ingress.parked_turns.add_device().expect("parked AddDevice turn");
-            if resume_add_device_start_prerequisite(
-                turn, nt_handler as *const _, reservation, step, witness,
+            match resume_add_device_start_prerequisite(
+                turn, nt_handler as *const _, reservation, refusal,
                 &mut lp.ingress.root_start_prerequisite,
             ) {
                 // Only the matching START ticket was resumed. The AddDevice batch still
                 // waits on its original lane epoch; take a new root selection shot.
-                continue 'queued_callback_settlement;
+                Ok(true) => continue 'queued_callback_settlement,
+                Ok(false) => {}
+                // Nothing selectable yet: the batch keeps the refusal for its next drive.
+                Err(refusal) => retain_root_add_device_refusal(
+                    nt_handler as *mut _, reservation, refusal),
             }
         }
         let mut awaiting_connect_child = false;

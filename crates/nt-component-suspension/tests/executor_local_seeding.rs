@@ -268,7 +268,7 @@ fn root_only_work_stops_any_other_executor_before_its_effect() {
     assert_eq!(
         files_naming("require_root("),
         [
-            "executor/native_connect_turn.rs",
+            "executor/native_pump_turn.rs",
             "executor/parked_turns.rs",
             "hosted_pnp_start.rs",
             "service_sec_image.rs"

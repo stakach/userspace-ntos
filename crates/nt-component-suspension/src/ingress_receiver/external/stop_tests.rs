@@ -124,3 +124,27 @@ fn foreign_receiver_and_failed_free_query_preserve_stop_ack_and_payload() {
         .finish_cancelled_external(&mut pending, free)
         .unwrap();
 }
+
+/// #727 F1: a sealed stop and checked cancellation settle the Call's dependent work as
+/// Cancelled, so thread rundown can restore a held Receive parent.
+#[test]
+fn a_cancelled_call_issues_a_cancelled_settlement_for_its_exact_admission() {
+    let (lanes, mut receiver, mut pool) = fixture(true);
+    let mut pending = Some(
+        pool.retain_external(&mut receiver, &lanes, 10, spare_free, bound)
+            .unwrap(),
+    );
+    let admission = pending.as_ref().unwrap().admission_key();
+    pending
+        .as_mut()
+        .unwrap()
+        .stop_owned(|_| Ok::<_, u8>(()))
+        .unwrap();
+    let (ready, message, settlement) = receiver
+        .finish_cancelled_external_with_settlement(&mut pending, free)
+        .unwrap();
+    assert!(ready.is_ready());
+    assert_eq!(message.word(4), Some(55));
+    assert_eq!(settlement.admission_key(), admission);
+    assert_eq!(settlement.outcome(), crate::ExternalSettlementOutcome::Cancelled);
+}

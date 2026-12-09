@@ -18,7 +18,7 @@ mod external_stop;
 mod external_ingress;
 pub use external_ingress::{
     ExternalAdmissionKey, ExternalIngress, ExternalIngressError, ExternalRestartObservation,
-    ExternalSettlement,
+    ExternalSettlement, ExternalSettlementOutcome,
 };
 mod external_selection;
 mod pending_lane_selection;

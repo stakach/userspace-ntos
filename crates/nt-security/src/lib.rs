@@ -26,6 +26,7 @@ mod directory_security;
 mod file_object_security;
 mod port;
 mod ps_security;
+mod duplicate_access;
 pub mod raw_rtl;
 mod section_security;
 pub mod se_exports;
@@ -81,6 +82,7 @@ pub use native_sd::{
     set_security_descriptor_bytes_ex,
     assign_registry_root_security, assign_object_directory_root_security, assign_security_directory_security,
     assign_dos_devices_directory_security, mounted_hive_root_security, KEY_GENERIC_MAPPING,
+    assign_token_security, impersonation_token_descriptor, TOKEN_GENERIC_MAPPING,
     assign_object_security, assign_object_security_with_audit, capture_object_type_list,
     capture_security_descriptor_bytes, capture_security_descriptor_for_access,
     security_descriptor_bytes_for_access,
@@ -101,6 +103,10 @@ pub use native_sd::{
 pub use port::{
     authorize_port_connect, validate_secure_port_connect, SecurePortConnectSecurity,
     PORT_CONNECT, PORT_GENERIC_MAPPING, STATUS_SERVER_SID_MISMATCH,
+};
+pub use duplicate_access::{
+    authorize_duplicate_widening, duplicate_access, duplicate_widening_without_subject,
+    DuplicateAccess, DuplicateSecurity, FILE_GENERIC_MAPPING,
 };
 pub use ps_security::{
     assign_process_security, assign_thread_security, authorize_process_open, authorize_thread_open,

@@ -299,6 +299,33 @@ struct PendingHostedFilterAdmission {
     resource_plan: PreparedHostedResourcePlan,
 }
 
+/// A no-entry refusal of the parked AddDevice's child, kept with its observation while the
+/// batch waits on that lane-idle epoch, so the root offers it on every drive (#758).
+pub(crate) type RetainedAddDeviceRefusal =
+    nt_driver_start::RetainedRefusal<crate::service_sec_image::NestedChildStep>;
+
+/// Durable storage for the one refusal a pending AddDevice can keep, reserved before
+/// AddDevice is entered (#758). Keeping a refusal later only writes into it, so it cannot
+/// fail. Boxed: the batch moves through large root frames by value.
+struct AddDeviceRefusalSlot(alloc::boxed::Box<Option<RetainedAddDeviceRefusal>>);
+
+impl AddDeviceRefusalSlot {
+    fn reserve() -> Result<Self, nt_status::NtStatus> {
+        let _durable = crate::allocator::enter_durable();
+        let layout = core::alloc::Layout::new::<Option<RetainedAddDeviceRefusal>>();
+        // Stable Rust has no fallible Box constructor: allocate, initialize, then hand to Box.
+        let pointer = unsafe { alloc::alloc::alloc(layout) }
+            .cast::<Option<RetainedAddDeviceRefusal>>();
+        if pointer.is_null() {
+            return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
+        }
+        unsafe {
+            pointer.write(None);
+            Ok(Self(alloc::boxed::Box::from_raw(pointer)))
+        }
+    }
+}
+
 /// The batch retains the move-only resource lease and native AddDevice transaction while the
 /// root runs one child outside every provider stack. The Ready cursor is not advanced yet.
 struct PendingHostedAddDevice {
@@ -309,6 +336,7 @@ struct PendingHostedAddDevice {
     blocked: bool,
     quarantined_child_step: Option<crate::service_sec_image::NestedChildStep>,
     child_wait: nt_driver_start::AddDeviceChildWait,
+    refusal: AddDeviceRefusalSlot,
 }
 
 /// The function FDO has returned, but its ordered class filter still owns an entered
@@ -323,6 +351,7 @@ struct PendingHostedUpperFilter {
     blocked: bool,
     quarantined_child_step: Option<crate::service_sec_image::NestedChildStep>,
     child_wait: nt_driver_start::AddDeviceChildWait,
+    refusal: AddDeviceRefusalSlot,
 }
 
 /// Held, never released or resumed: the parent's AddDevice may still be running.
@@ -659,12 +688,44 @@ impl OwnedHostedPnpStartBatch {
     /// The parked AddDevice's child step sampled `epoch` and no lane admitted it. Nothing
     /// entered, so the parent stays parked unchanged and the child reruns once a lane goes idle.
     pub(crate) fn observe_add_device_child_refused(&mut self, epoch: u64) {
-        let wait = match (self.pending_upper_filter.as_mut(), self.pending_add_device.as_mut()) {
-            (Some(pending), _) => &mut pending.child_wait,
-            (None, Some(pending)) => &mut pending.child_wait,
-            (None, None) => return,
-        };
+        let (wait, refusal) =
+            match (self.pending_upper_filter.as_mut(), self.pending_add_device.as_mut()) {
+                (Some(pending), _) => (&mut pending.child_wait, &mut pending.refusal),
+                (None, Some(pending)) => (&mut pending.child_wait, &mut pending.refusal),
+                (None, None) => return,
+            };
         wait.observe(true, epoch);
+        // An earlier epoch's refusal certifies nothing once its child has rerun.
+        *refusal.0 = None;
+    }
+
+    /// Keep this epoch's no-entry refusal while the child waits for its lane (#758). A refusal
+    /// from another epoch, or with one already kept, is handed back: it certifies nothing here.
+    pub(crate) fn retain_add_device_refusal(
+        &mut self, refused: RetainedAddDeviceRefusal,
+    ) -> Result<(), RetainedAddDeviceRefusal> {
+        let (wait, refusal) =
+            match (self.pending_upper_filter.as_mut(), self.pending_add_device.as_mut()) {
+                (Some(pending), _) => (&pending.child_wait, &mut pending.refusal),
+                (None, Some(pending)) => (&pending.child_wait, &mut pending.refusal),
+                (None, None) => return Err(refused),
+            };
+        if refusal.0.is_some()
+            || wait.action(refused.epoch()) != nt_driver_start::AddDeviceChildAction::AwaitLaneIdle
+        {
+            return Err(refused);
+        }
+        *refusal.0 = Some(refused);
+        Ok(())
+    }
+
+    /// The kept refusal, for the root to offer to the current START candidates (#758).
+    pub(crate) fn take_add_device_refusal(&mut self) -> Option<RetainedAddDeviceRefusal> {
+        match (self.pending_upper_filter.as_mut(), self.pending_add_device.as_mut()) {
+            (Some(pending), _) => pending.refusal.0.take(),
+            (None, Some(pending)) => pending.refusal.0.take(),
+            (None, None) => None,
+        }
     }
 
     /// The parked AddDevice waits on a CONNECT that will never return (#382 S4f). Record the
@@ -879,7 +940,7 @@ impl OwnedHostedPnpStartBatch {
     ) -> Option<OwnedHostedPnpStartProgress> {
         match progress {
             HostedPnpDevnodeProgress::AddDevicePending {
-                resource_plan, continuation, blocked,
+                resource_plan, continuation, blocked, refusal,
             } => {
                 assert!(self.pending_add_device.is_none());
                 assert!(self.pending_upper_filter.is_none());
@@ -888,11 +949,12 @@ impl OwnedHostedPnpStartBatch {
                     child_step_recorded: false, blocked,
                     quarantined_child_step: None,
                     child_wait: nt_driver_start::AddDeviceChildWait::new(),
+                    refusal,
                 });
                 return Some(OwnedHostedPnpStartProgress::AwaitingCompletion);
             }
             HostedPnpDevnodeProgress::UpperFilterPending {
-                device_id, resource_plan, continuation, blocked,
+                device_id, resource_plan, continuation, blocked, refusal,
             } => {
                 assert!(self.pending_add_device.is_none());
                 assert!(self.pending_upper_filter.is_none());
@@ -901,6 +963,7 @@ impl OwnedHostedPnpStartBatch {
                     child_step_recorded: false, blocked,
                     quarantined_child_step: None,
                     child_wait: nt_driver_start::AddDeviceChildWait::new(),
+                    refusal,
                 });
                 return Some(OwnedHostedPnpStartProgress::AwaitingCompletion);
             }
@@ -1112,13 +1175,13 @@ impl OwnedHostedPnpStartBatch {
                     driver_launch::HostedAddDeviceProgress::ChildWorkYield(continuation) =>
                         HostedPnpDevnodeProgress::AddDevicePending {
                             resource_plan: pending.resource_plan,
-                            continuation, blocked: false,
+                            continuation, blocked: false, refusal: pending.refusal,
                         },
                     driver_launch::HostedAddDeviceProgress::RetainedRefusal(continuation) => {
                         let blocked = !continuation.retry_without_new_child();
                         HostedPnpDevnodeProgress::AddDevicePending {
                             resource_plan: pending.resource_plan,
-                            continuation, blocked,
+                            continuation, blocked, refusal: pending.refusal,
                         }
                     }
                 };
@@ -1147,7 +1210,7 @@ impl OwnedHostedPnpStartBatch {
                 assert_eq!(self.coordinator.next_devnode(), devnode_index);
                 let progress = finish_upper_filter_progress(
                     pending.continuation.resume(), pending.device_id,
-                    pending.resource_plan, &self.spec.service_name,
+                    pending.resource_plan, pending.refusal, &self.spec.service_name,
                     &self.spec.devnodes[devnode_index].instance_id,
                     self.options, &mut self.report,
                 );
@@ -1648,6 +1711,18 @@ impl OwnedHostedPnpRebalance {
 
     pub(crate) fn observe_add_device_child_refused(&mut self, epoch: u64) {
         if self.add_device_wait_stage() { self.restart.observe_add_device_child_refused(epoch) }
+    }
+
+    pub(crate) fn retain_add_device_refusal(
+        &mut self, refused: RetainedAddDeviceRefusal,
+    ) -> Result<(), RetainedAddDeviceRefusal> {
+        if !self.add_device_wait_stage() { return Err(refused) }
+        self.restart.retain_add_device_refusal(refused)
+    }
+
+    pub(crate) fn take_add_device_refusal(&mut self) -> Option<RetainedAddDeviceRefusal> {
+        if !self.add_device_wait_stage() { return None }
+        self.restart.take_add_device_refusal()
     }
 
     fn fail_terminal(&mut self, failure: HostedPnpStartBatchFailure) {
@@ -2675,12 +2750,14 @@ enum HostedPnpDevnodeProgress {
         resource_plan: PreparedHostedResourcePlan,
         continuation: driver_launch::HostedAddDeviceContinuation,
         blocked: bool,
+        refusal: AddDeviceRefusalSlot,
     },
     UpperFilterPending {
         device_id: u64,
         resource_plan: PreparedHostedResourcePlan,
         continuation: driver_launch::UpperFilterAttachContinuation,
         blocked: bool,
+        refusal: AddDeviceRefusalSlot,
     },
     BusRelationPending { require_accepted_bus_pdo: bool },
     ResourceAdmissionPending,
@@ -2999,6 +3076,19 @@ where
             }
         }
     }
+    // Reserve the storage a pending AddDevice keeps its child's refusal in, before entering it.
+    let refusal = match AddDeviceRefusalSlot::reserve() {
+        Ok(refusal) => refusal,
+        Err(status) => {
+            let status = resource_plan.release_context_lease().err().unwrap_or(status);
+            report.attempted += 1;
+            record_terminal_start_failure(report, status);
+            print_resource_preparation_failure(
+                options.trace, service_name, devnode.instance_id, status,
+            );
+            return HostedPnpDevnodeProgress::Terminal { device_id: 0, status, receipt: None };
+        }
+    };
     report.attempted += 1;
     let reused_stack = options.reuse_existing_stack || existing_stack.is_some();
     let add_device = if options.reuse_existing_stack {
@@ -3038,12 +3128,12 @@ where
                 service_name, devnode.instance_id, options, report),
         driver_launch::HostedAddDeviceProgress::ChildWorkYield(continuation) =>
             HostedPnpDevnodeProgress::AddDevicePending {
-                resource_plan, continuation, blocked: false,
+                resource_plan, continuation, blocked: false, refusal,
             },
         driver_launch::HostedAddDeviceProgress::RetainedRefusal(continuation) => {
             let blocked = !continuation.retry_without_new_child();
             HostedPnpDevnodeProgress::AddDevicePending {
-                resource_plan, continuation, blocked,
+                resource_plan, continuation, blocked, refusal,
             }
         }
     }
@@ -3091,13 +3181,20 @@ unsafe fn finish_add_device_for_devnode(
                     );
                 }
             };
+            // Reserve the filter AddDevice's refusal storage before entering it (#758).
+            let refusal = match AddDeviceRefusalSlot::reserve() {
+                Ok(refusal) => refusal,
+                Err(status) => return finish_filter_failure(
+                    device_id, resource_plan, service_name, instance_id, options, status, report,
+                ),
+            };
             let upper_filter = driver_launch::attach_hosted_class_upper_filters_progress(
                 instance_id,
                 device_id,
                 filter_generation,
                 &upper_filter_driver_ids,
             );
-            finish_upper_filter_progress(upper_filter, device_id, resource_plan,
+            finish_upper_filter_progress(upper_filter, device_id, resource_plan, refusal,
                 service_name, instance_id, options, report)
         }
         Err(status) => {
@@ -3122,6 +3219,7 @@ unsafe fn finish_upper_filter_progress(
     progress: driver_launch::UpperFilterAttachProgress,
     device_id: u64,
     resource_plan: PreparedHostedResourcePlan,
+    refusal: AddDeviceRefusalSlot,
     service_name: &str,
     instance_id: &str,
     options: HostedPnpStartOptions,
@@ -3142,12 +3240,12 @@ unsafe fn finish_upper_filter_progress(
         }
         driver_launch::UpperFilterAttachProgress::ChildWorkYield(continuation) =>
             HostedPnpDevnodeProgress::UpperFilterPending {
-                device_id, resource_plan, continuation, blocked: false,
+                device_id, resource_plan, continuation, blocked: false, refusal,
             },
         driver_launch::UpperFilterAttachProgress::RetainedRefusal(continuation) => {
             let blocked = !continuation.retry_without_new_child();
             HostedPnpDevnodeProgress::UpperFilterPending {
-                device_id, resource_plan, continuation, blocked,
+                device_id, resource_plan, continuation, blocked, refusal,
             }
         }
     }
