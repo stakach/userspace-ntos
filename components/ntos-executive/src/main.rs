@@ -24189,6 +24189,7 @@ const OBJ_KIND_TIMER: u8 = 6;
 const OBJ_KIND_IO_COMPLETION: u8 = 7;
 const OBJ_KIND_JOB: u8 = 8;
 const OBJ_KIND_SECTION: u8 = 9;
+const OBJ_KIND_DEBUG_OBJECT: u8 = 10;
 const OBJ_KIND_DELETED: u8 = 0xff;
 const OBJ_NAME_CAP: usize = 128;
 const OBJ_PARENT_ROOT: usize = usize::MAX;

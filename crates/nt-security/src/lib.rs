@@ -29,6 +29,7 @@ mod ps_security;
 mod duplicate_access;
 pub mod raw_rtl;
 mod section_security;
+mod debug_object_security;
 pub mod se_exports;
 mod sid;
 pub mod subject_context;
@@ -111,6 +112,9 @@ pub use duplicate_access::{
 pub use ps_security::{
     assign_process_security, assign_thread_security, authorize_process_open, authorize_thread_open,
     PROCESS_GENERIC_MAPPING, THREAD_GENERIC_MAPPING,
+};
+pub use debug_object_security::{
+    assign_debug_object_security, authorize_debug_object_open, DEBUG_OBJECT_GENERIC_MAPPING,
 };
 pub use section_security::{
     assign_section_security, authorize_section_open, SECTION_GENERIC_MAPPING,

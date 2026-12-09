@@ -16358,6 +16358,7 @@ impl ExecNtHandler {
         handle: u64,
         information_class: u32,
         information_length: usize,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<([u8; 0x60], usize, Option<nt_process::Handle>), u32> {
         let caller_pid = self
             .pm_pid_for_pi(self.pi)
@@ -16556,10 +16557,15 @@ impl ExecNtHandler {
                 let Some(object) = self.pm.process_debug_port(pid) else {
                     return Err(nt_process::dbgk::STATUS_PORT_NOT_SET);
                 };
+                // DbgkOpenProcessDebugPort: ObOpenObjectByPointer(MAXIMUM_ALLOWED) at
+                // PreviousMode, so the port's descriptor decides the handle's access.
+                const MAXIMUM_ALLOWED: u32 = 0x0200_0000;
+                let granted =
+                    self.authorize_debug_object_open(object, MAXIMUM_ALLOWED, previous_mode, &[])?;
                 let debug_handle = self.insert_process_handle(
                     caller_pid,
                     nt_process::HandleObject::DebugObject(object),
-                    nt_process::dbgk::DEBUG_OBJECT_ALL_ACCESS,
+                    granted,
                 )?;
                 published_handle = Some(debug_handle);
                 put_u64(&mut output, 0, debug_handle as u64);
@@ -16649,6 +16655,7 @@ impl ExecNtHandler {
         information: u64,
         information_length: u32,
         return_length: u64,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
         if information_class == 27 || information_class == 43 {
             return self.nt_query_process_image_name(
@@ -16679,7 +16686,12 @@ impl ExecNtHandler {
         }
 
         let mut status =
-            match self.query_process_information_captured(handle, information_class, expected) {
+            match self.query_process_information_captured(
+                handle,
+                information_class,
+                expected,
+                previous_mode,
+            ) {
                 Ok((output, length, published_handle)) => {
                     if self.xas_try_write_buf(information, &output[..length]) {
                         0
@@ -17470,6 +17482,9 @@ impl ExecNtHandler {
         }
         if let nt_process::HandleObject::Job(id) = object {
             return self.job_namespace_index(id);
+        }
+        if let nt_process::HandleObject::DebugObject(object) = object {
+            return self.debug_object_namespace_index(object);
         }
         if let nt_process::HandleObject::Section(section) = object {
             // A named Section's directory entry carries the Section's identity.
@@ -21321,7 +21336,7 @@ impl ExecNtHandler {
                     // `DbgkpMarkProcessPeb(Process, FALSE)` for every debuggee this object still
                     // holds — done BEFORE the detach, while the attachment is still resolvable.
                     unsafe { self.dbgk_clear_peb_marks_for_object(object) };
-                    self.pm.destroy_debug_object(object);
+                    self.close_last_debug_object_handle(object);
                 }
             }
             nt_process::HandleObject::Job(object) => {
@@ -34815,6 +34830,7 @@ impl ExecNtHandler {
                     args[2],
                     nt_ulong_arg(args[3]),
                     args[4],
+                    ctx.previous_mode,
                 )
             },
             // NtProtectVirtualMemory(Process, *Base, *Size, NewProtect, *OldProtect[arg5]=args[4]).
@@ -42600,7 +42616,9 @@ impl ExecNtHandler {
             // NtWaitForDebugEvent parks and wakes through the SAME machinery as every other wait.
 
             // NtCreateDebugObject(*DebugHandle[R10]=args[0], DesiredAccess, *OA[R8]=args[2], Flags).
-            NativeService::NtCreateDebugObject => unsafe { self.nt_create_debug_object(args) },
+            NativeService::NtCreateDebugObject => unsafe {
+                self.nt_create_debug_object(args, ctx.previous_mode)
+            },
 
             // NtDebugActiveProcess(ProcessHandle[R10]=args[0], DebugHandle=args[1]).
             NativeService::NtDebugActiveProcess => {
