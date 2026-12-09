@@ -20,24 +20,30 @@ fn body<'a>(source: &'a str, signature: &str) -> &'a str {
     start.split_once("\n    }\n").unwrap().0
 }
 
+/// Source text without whitespace, so pins survive rustfmt line breaks.
+fn squash(source: &str) -> String {
+    source.split_whitespace().collect()
+}
+
 #[test]
 fn both_process_handles_need_dup_handle_and_the_source_is_resolved_first() {
     assert!(HANDLER.contains(
         "NativeService::NtDuplicateObject => self.nt_duplicate_object(args, ctx.previous_mode)"
     ));
-    let nt = body(DUPLICATE, "pub(super) fn nt_duplicate_object(");
+    let nt = squash(body(DUPLICATE, "pub(super) fn nt_duplicate_object("));
     let source = nt
-        .find("self.pm.resolve_process_handle(caller, args[0], dup_access)")
+        .find("self.pm.resolve_process_handle(caller,args[0],dup_access)")
         .expect("the source process handle is referenced with PROCESS_DUP_HANDLE");
     let target = nt
-        .find("self.pm.resolve_process_handle(caller, args[2], dup_access)")
+        .find(&squash("match args[2] { 0 => None, handle => self.pm.resolve_process_handle(caller, handle, dup_access).ok(), }"))
         .expect("the target process handle is referenced with PROCESS_DUP_HANDLE");
-    let close_only = nt.find("args[2] == 0").unwrap();
-    assert!(source < close_only && source < target);
-    assert!(nt.contains("Err(status) => return status,"));
+    let no_target = nt.find(&squash("None if options & DUPLICATE_CLOSE_SOURCE != 0")).unwrap();
+    assert!(source < target && target < no_target);
+    let early = nt.matches(&squash("Err(status) => return status,")).count();
+    assert_eq!(early, 1, "only the source fails early");
     assert!(DUPLICATE.contains("const PROCESS_DUP_HANDLE: u32 = 0x0040;"));
     // ObReferenceObjectByHandle skips the access check for a kernel caller.
-    assert!(nt.contains("nt_syscall::ProcessorMode::KernelMode => 0,"));
+    assert!(nt.contains(&squash("nt_syscall::ProcessorMode::KernelMode => 0,")));
 }
 
 #[test]
@@ -106,4 +112,24 @@ fn widened_duplicates_are_traced_and_counted_per_boot() {
     assert!(trace.contains("< WIDENED_TRACE_CAP"));
     assert!(DUPLICATE.contains("[census] duplicate-widened"));
     assert!(MAIN.contains("exec_handler::print_duplicate_widened_census();"));
+}
+
+#[test]
+fn a_missing_or_unresolved_target_is_reactos_no_target_handling() {
+    let nt = squash(body(DUPLICATE, "pub(super) fn nt_duplicate_object("));
+    // NtDuplicateObject (:3467-3478) stores NULL in *TargetHandle before referencing anything.
+    let cleared = nt
+        .find(&squash("if args[3] != 0 && !unsafe { self.xas_write_u64(args[3], 0) }"))
+        .expect("TargetHandle is cleared first");
+    assert!(cleared < nt.find("self.pm.resolve_process_handle(caller,args[0]").unwrap());
+    // ObDuplicateObject with no target (:2297-2318): the source handle is referenced, then
+    // DUPLICATE_CLOSE_SOURCE closes it and succeeds; otherwise STATUS_INVALID_PARAMETER.
+    assert!(nt.contains(&squash(
+        "None if options & DUPLICATE_CLOSE_SOURCE != 0 => self .pm \
+         .lookup_handle(source_pid, source_handle) .map(|_| None) .ok_or(STATUS_INVALID_HANDLE),"
+    )));
+    assert!(nt.contains(&squash("None => Err(STATUS_INVALID_PARAMETER),")));
+    assert!(!nt.contains("args[2]==0"), "TargetProcessHandle 0 is not a separate path");
+    // TargetHandle is optional; a write fault closes the new handle.
+    assert!(nt.contains(&squash("Ok(Some(handle)) if args[3] != 0 =>")));
 }
