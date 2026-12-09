@@ -367,6 +367,12 @@ pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     pub fn lane_idle_epoch() -> u64 { LANE_IDLE.load(Ordering::Relaxed) }
 }}}}
 use spawn_hosts::shared_ingress::owner::runtime::LANE_IDLE;
+pub mod executor {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    /// Pool members released back to idle (#382 T3).
+    pub static MEMBER_RELEASES: AtomicU64 = AtomicU64::new(0);
+    pub fn member_release_epoch() -> u64 { MEMBER_RELEASES.load(Ordering::Relaxed) }
+}
 
 fn print_str(bytes: &[u8]) { log(format!("print:{}", std::str::from_utf8(bytes).unwrap())); }
 fn print_u64(value: u64) { log(format!("print:{value}")); }

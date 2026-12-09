@@ -123,7 +123,7 @@ fn root_drives_the_turn_through_exact_parks_and_one_exact_terminal() {
         &[
             "require_root(b\"connect-pump-turn\")",
             "self.run_pump_turn(PumpTurnSelector::ConnectPump(selector))",
-            "PumpTurnProgress::ConnectPump(progress) => Ok(progress)",
+            "Ok(PumpTurnProgress::ConnectPump(progress)) => Ok(progress)",
         ],
     );
     let turn = body_of(TURN, "    pub(crate) unsafe fn run_pump_turn(");

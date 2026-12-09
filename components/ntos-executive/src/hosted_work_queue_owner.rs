@@ -236,6 +236,9 @@ pub(crate) enum QueuedCallbackProgress {
     AwaitingLocalChild,
     RecordedStep,
     InnerFilePending,
+    /// No driver-turn member was admissible: the unrun step is back in its row, and a
+    /// member's release wakes the turn (#382 T3).
+    AwaitingMember,
     /// The resumed child's effect is uncertain, or the returned callback's terminal was
     /// refused. The row keeps its claim, pump, Reply and parents for good, leaves root
     /// selection and fences only its own lane and older rows.
@@ -1064,6 +1067,30 @@ unsafe fn refuse_terminal(
         QuarantineCause::Terminal(refusal))
 }
 
+/// Put a step that did not run back into its exact resuming row, with its recorded child step,
+/// and report `progress`. A row that no longer takes it is an orphan, a named stop.
+unsafe fn restore_unrun_step(
+    selector: QueuedCallbackSelector,
+    unrun: component_scheduler::QueuedCallbackStep,
+    progress: QueuedCallbackProgress,
+) -> QueuedCallbackProgress {
+    let component_scheduler::QueuedCallbackStep { mut pump, step } = unrun;
+    if let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
+        .get_mut(selector.claim.index).and_then(Option::as_mut)
+    {
+        if selector.claim.owns(row) && row.child_step.is_none() {
+            match row.continuation.settle_resume(pump) {
+                Ok(()) => {
+                    row.child_step = step;
+                    return progress;
+                }
+                Err(returned) => pump = returned,
+            }
+        }
+    }
+    QueuedCallbackProgress::Fault(orphaned(selector.claim, OrphanStage::ResumeStep, (pump, step)))
+}
+
 /// Run only the already-sealed child receipt, or retry one certified no-effects restore.
 /// The root must have settled every generic File owner newer than this queue claim first.
 pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
@@ -1098,30 +1125,29 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
         };
         (pump, row.child_step.take())
     };
-    let next = if retry {
-        component_scheduler::retry_child_work(pump)
+    // The provider step runs on a driver-turn member, never on root's stack (#382 T3).
+    let step = if retry {
+        None
     } else {
         let Some(step) = step else { return retain_result(selector, pump); };
-        match component_scheduler::resume_child_work(pump, step) {
-            Ok(next) => next,
-            Err((mut pump, step)) => {
-                if let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
-                    .get_mut(index).and_then(Option::as_mut)
-                {
-                    if selector.claim.owns(row) && row.child_step.is_none() {
-                        match row.continuation.settle_resume(pump) {
-                            Ok(()) => {
-                                row.child_step = Some(step);
-                                return QueuedCallbackProgress::Blocked;
-                            }
-                            Err(returned) => pump = returned,
-                        }
-                    }
-                }
-                return QueuedCallbackProgress::Fault(
-                    orphaned(selector.claim, OrphanStage::ResumeStep, (pump, step)));
-            }
+        Some(step)
+    };
+    use crate::service_sec_image::QueuedCallbackStepTurn as StepTurn;
+    let next = match crate::service_sec_image::run_queued_callback_step_turn(
+        component_scheduler::QueuedCallbackStep { pump, step },
+    ) {
+        StepTurn::Ran(Ok(next)) => next,
+        StepTurn::Ran(Err((pump, step))) => {
+            return restore_unrun_step(selector,
+                component_scheduler::QueuedCallbackStep { pump, step: Some(step) },
+                QueuedCallbackProgress::Blocked);
         }
+        StepTurn::NoMember(unrun) =>
+            return restore_unrun_step(selector, unrun, QueuedCallbackProgress::AwaitingMember),
+        StepTurn::Refused(unrun) =>
+            return restore_unrun_step(selector, unrun, QueuedCallbackProgress::Blocked),
+        // The member keeps the pump with its kept run: the row stays resuming.
+        StepTurn::Lost => return QueuedCallbackProgress::Blocked,
     };
     match next {
         component_scheduler::HostedPumpRestore::Restored(pr) =>

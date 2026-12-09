@@ -25,7 +25,9 @@ use nt_component_suspension::{
 };
 use nt_component_suspension::peer_registry::PeerRoute;
 
-use crate::driver_launch::{PortConnectPumpProgress, PortConnectPumpSelector};
+use crate::driver_launch::{
+    PortConnectPumpProgress, PortConnectPumpSelector, QueuedCallbackStep, QueuedCallbackStepResult,
+};
 use crate::executor::local;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 
@@ -41,12 +43,15 @@ pub(super) const PUMP_TURN_DONE_INFO: u64 = 8;
 pub(crate) enum PumpTurnSelector {
     /// The recorded CONNECT pump step (#382 step 2c).
     ConnectPump(PortConnectPumpSelector),
+    /// One queued callback's provider step, with the pump it owns (#382 T3).
+    QueuedCallback(QueuedCallbackStep),
 }
 
 impl PumpTurnSelector {
     pub(crate) fn turn(&self) -> RootTurn {
         match self {
             Self::ConnectPump(_) => RootTurn::ConnectPump,
+            Self::QueuedCallback(_) => RootTurn::QueuedCallback,
         }
     }
 }
@@ -54,20 +59,50 @@ impl PumpTurnSelector {
 /// The result of the pump step a turn ran, of the selector's own kind.
 pub(crate) enum PumpTurnProgress {
     ConnectPump(PortConnectPumpProgress),
+    QueuedCallback(QueuedCallbackStepResult),
 }
 
 impl PumpTurnProgress {
     pub(crate) fn turn(&self) -> RootTurn {
         match self {
             Self::ConnectPump(_) => RootTurn::ConnectPump,
+            Self::QueuedCallback(_) => RootTurn::QueuedCallback,
         }
     }
+}
+
+/// Why a pump turn ended without its step's result.
+pub(crate) enum PumpTurnError {
+    /// The member was never Called: the step did not run and its selector comes back whole.
+    /// `no_member` names the one refusal a member's release can lift: no admissible member.
+    Unrun { selector: PumpTurnSelector, failure: ProbeFailure, no_member: bool },
+    /// The step was handed to the member. What it owns stays with the member or in its cell,
+    /// and the run is kept; nothing is replayed.
+    Lost(ProbeFailure),
+}
+
+impl PumpTurnError {
+    pub(crate) fn failure(&self) -> ProbeFailure {
+        match self {
+            Self::Unrun { failure, .. } | Self::Lost(failure) => *failure,
+        }
+    }
+}
+
+/// Pool members released back to idle by an exact terminal (#382 T3). A turn waiting for an
+/// admissible member compares it in its wake record.
+static MEMBER_RELEASES: AtomicU64 = AtomicU64::new(0);
+
+/// The member-release epoch a parked turn's wake record compares.
+pub(crate) fn member_release_epoch() -> u64 {
+    MEMBER_RELEASES.load(Ordering::Acquire)
 }
 
 /// The turn's name in receipts.
 fn turn_name(turn: RootTurn) -> &'static [u8] {
     match turn {
         RootTurn::ConnectPump => b"connect",
+        RootTurn::QueuedCallback => b"queued-callback",
         RootTurn::StateCensus => b"census",
     }
 }
@@ -118,15 +153,19 @@ impl PumpTurnCell {
     }
 
     /// Root, before its request Call: the step this turn runs. Refused while another turn's
-    /// selector or result is still held.
-    unsafe fn post_selector(&self, nonce: u64, selector: PumpTurnSelector) -> bool {
+    /// selector or result is still held; a refusal hands the selector back.
+    unsafe fn post_selector(
+        &self,
+        nonce: u64,
+        selector: PumpTurnSelector,
+    ) -> Result<(), PumpTurnSelector> {
         let (held, done) = unsafe { (&mut *self.selector.get(), &*self.progress.get()) };
         if held.is_some() || done.is_some() {
-            return false;
+            return Err(selector);
         }
         *held = Some(selector);
         self.nonce.store(nonce, Ordering::Relaxed);
-        true
+        Ok(())
     }
 
     /// The member, on the request: the selector of exactly this turn.
@@ -199,6 +238,9 @@ pub(super) unsafe fn run_member_pump_turn(args: &WorkerEntryArgs, nonce: u64) {
     let progress = match selector {
         PumpTurnSelector::ConnectPump(selector) => PumpTurnProgress::ConnectPump(unsafe {
             crate::driver_launch::redrive_recorded_connect_pump(selector)
+        }),
+        PumpTurnSelector::QueuedCallback(step) => PumpTurnProgress::QueuedCallback(unsafe {
+            crate::driver_launch::run_queued_callback_step(step)
         }),
     };
     local().turn_park.store(core::ptr::null_mut(), Ordering::Release);
@@ -308,62 +350,107 @@ impl NativeWorkerProbe {
         selector: PortConnectPumpSelector,
     ) -> Result<PortConnectPumpProgress, ProbeFailure> {
         let _root = crate::service_sec_image::require_root(b"connect-pump-turn");
-        match unsafe { self.run_pump_turn(PumpTurnSelector::ConnectPump(selector)) }? {
-            PumpTurnProgress::ConnectPump(progress) => Ok(progress),
+        // The CONNECT selector only names its recorded row: an unrun one owns nothing.
+        match unsafe { self.run_pump_turn(PumpTurnSelector::ConnectPump(selector)) } {
+            Ok(PumpTurnProgress::ConnectPump(progress)) => Ok(progress),
+            Ok(_) => Err(ProbeFailure::at(b"turn-progress-kind", 0)),
+            Err(error) => Err(error.failure()),
+        }
+    }
+
+    /// Run one queued callback's provider step as a root turn on an admitted pool member
+    /// (#382 T3). An unrun step comes back whole in the error, with the pump it owns.
+    ///
+    /// # Safety
+    /// Root is the sole accessor of this published owner and holds the run token.
+    pub(crate) unsafe fn run_queued_callback_turn(
+        &mut self,
+        step: QueuedCallbackStep,
+    ) -> Result<QueuedCallbackStepResult, PumpTurnError> {
+        let _root = crate::service_sec_image::require_root(b"queued-callback-turn");
+        match unsafe { self.run_pump_turn(PumpTurnSelector::QueuedCallback(step)) }? {
+            PumpTurnProgress::QueuedCallback(result) => Ok(result),
+            // `settle_pump_terminal` checked the kind against the posted selector.
+            PumpTurnProgress::ConnectPump(_) =>
+                Err(PumpTurnError::Lost(ProbeFailure::at(b"turn-progress-kind", 0))),
         }
     }
 
     /// Run one pump step as a root turn on an admitted pool member, serving each of its parks
-    /// until its exact terminal. A refusal before the request leaves the step unrun; any later
-    /// inexact or uncertain answer keeps the run with the member, never yielded or retried.
+    /// until its exact terminal. A refusal before the request leaves the step unrun and hands its
+    /// selector back; any later inexact or uncertain answer keeps the run with the member, never
+    /// yielded or retried.
     ///
     /// # Safety
     /// Root is the sole accessor of this published owner and holds the run token.
     pub(crate) unsafe fn run_pump_turn(
         &mut self,
         selector: PumpTurnSelector,
-    ) -> Result<PumpTurnProgress, ProbeFailure> {
+    ) -> Result<PumpTurnProgress, PumpTurnError> {
         let _root = crate::service_sec_image::require_root(b"pump-turn");
         let turn = selector.turn();
-        let token = self.take_turn_root_token()?;
+        let unrun = |selector, failure, no_member| PumpTurnError::Unrun { selector, failure, no_member };
+        let token = match self.take_turn_root_token() {
+            Ok(token) => token,
+            Err(failure) => return Err(unrun(selector, failure, false)),
+        };
         let run = match self.driver_turn_pool.admit(&mut self.table, token, TurnNesting::TopLevel) {
             Ok(run) => run,
-            Err((_, token)) => {
+            Err((error, token)) => {
                 self.root = Some(token);
-                return Err(ProbeFailure::at(b"turn-admit", 0));
+                let no_member = error == nt_component_suspension::ExecutorError::NoIdleExecutor;
+                return Err(unrun(selector, ProbeFailure::at(b"turn-admit", 0), no_member));
             }
         };
         // Until the private Call is entered the step has not run: each refusal unwinds the
-        // run exactly and the run token returns to root (#382 S3c).
+        // run exactly, the run token returns to root, and the selector comes back (#382 S3c).
         let member = match self.turn_member(&run) {
             Ok(member) => member,
-            Err(failure) => return self.unwind_turn_run(run, failure),
+            Err(failure) => {
+                self.unwind_turn_run(run);
+                return Err(unrun(selector, failure, false));
+            }
         };
         let at = |stage| ProbeFailure::at(stage, member.index as u64);
         let binding = match self.turn_fault_binding(&run, &member) {
             Ok(binding) => binding,
-            Err(failure) => return self.unwind_turn_run(run, failure),
+            Err(failure) => {
+                self.unwind_turn_run(run);
+                return Err(unrun(selector, failure, false));
+            }
         };
         if self.table.bind_fault(&run, binding).is_err() {
-            return self.unwind_turn_run(run, at(b"turn-bind-fault"));
+            self.unwind_turn_run(run);
+            return Err(unrun(selector, at(b"turn-bind-fault"), false));
         }
         let Some(endpoint_claim) = self.driver_turns[member.index].ingress_claim.as_ref() else {
-            return self.unwind_turn_fault(run, &member, at(b"turn-endpoint-claim"));
+            self.unwind_turn_fault(run, &member);
+            return Err(unrun(selector, at(b"turn-endpoint-claim"), false));
         };
         let job = match self.table.bind_turn_job(&run, endpoint_claim, turn) {
             Ok(job) => job,
-            Err(_) => return self.unwind_turn_fault(run, &member, at(b"turn-bind-turn")),
+            Err(_) => {
+                self.unwind_turn_fault(run, &member);
+                return Err(unrun(selector, at(b"turn-bind-turn"), false));
+            }
         };
         let cell = match self.turn_cell(member.index) {
             Ok(cell) => cell,
-            Err(failure) => return self.unwind_turn_job(run, &member, job, None, failure),
+            Err(failure) => {
+                self.unwind_turn_job(run, &member, job, None);
+                return Err(unrun(selector, failure, false));
+            }
         };
-        if !unsafe { (*cell).post_selector(job.nonce(), selector) } {
-            return self.unwind_turn_job(run, &member, job, None, at(b"turn-selector"));
+        if let Err(selector) = unsafe { (*cell).post_selector(job.nonce(), selector) } {
+            self.unwind_turn_job(run, &member, job, None);
+            return Err(unrun(selector, at(b"turn-selector"), false));
         }
         if self.table.mark_turn_call_entered(&run, job, endpoint_claim).is_err() {
-            return self.unwind_turn_job(
-                run, &member, job, Some(cell), at(b"turn-call-entry"));
+            return Err(match self.unwind_turn_job(run, &member, job, Some(cell)) {
+                Some(selector) => unrun(selector, at(b"turn-call-entry"), false),
+                // The posted selector stays in the member's cell with the kept run.
+                None => PumpTurnError::Lost(at(b"turn-call-entry")),
+            });
         }
         let mut returned = private_transport::call_turn(
             member.endpoint, member.reply, PUMP_TURN_REQUEST_INFO, job.nonce(), [0, 0],
@@ -373,13 +460,15 @@ impl NativeWorkerProbe {
             let (info, result, echoed) = returned;
             if info == PUMP_TURN_PARKED_INFO {
                 (run, member, returned) = unsafe {
-                    self.settle_pump_park(run, member, job, turn, (info, result, echoed))?
-                };
+                    self.settle_pump_park(run, member, job, turn, (info, result, echoed))
+                }
+                .map_err(PumpTurnError::Lost)?;
                 continue;
             }
             return unsafe {
                 self.settle_pump_terminal(run, &member, job, turn, (info, result, echoed))
-            };
+            }
+            .map_err(PumpTurnError::Lost);
         }
     }
 
@@ -560,7 +649,11 @@ impl NativeWorkerProbe {
             return self.retain_turn_run(run, ProbeFailure::at(b"turn-terminal", info));
         };
         match self.table.accept_turn_terminal(run, terminal) {
-            Ok((token, _)) => self.root = Some(token),
+            Ok((token, _)) => {
+                self.root = Some(token);
+                // The member is idle again: a turn waiting for one may now be admitted.
+                MEMBER_RELEASES.fetch_add(1, Ordering::Release);
+            }
             Err((_, run, _terminal)) =>
                 return self.retain_turn_run(run, ProbeFailure::at(b"turn-terminal", info)),
         }
@@ -604,63 +697,57 @@ impl NativeWorkerProbe {
 
     /// Unwind an admitted run with nothing bound: the member goes back Idle and root takes the
     /// run token. A refused unwind keeps the run with the member.
-    fn unwind_turn_run<T>(&mut self, run: ExecutorRun, failure: ProbeFailure) -> Result<T, ProbeFailure> {
+    fn unwind_turn_run(&mut self, run: ExecutorRun) {
         match self.table.accept_yield(run, ExecutorYield::Idle) {
-            Ok(token) => {
-                self.root = Some(token);
-                Err(failure)
-            }
-            Err((_, run)) => self.retain_turn_run(run, failure),
+            Ok(token) => self.root = Some(token),
+            Err((_, run)) => self.keep_turn_run(run),
         }
     }
 
     /// Unwind a run whose fault binding is recorded but whose turn is not, before any Call.
-    fn unwind_turn_fault<T>(
-        &mut self,
-        run: ExecutorRun,
-        member: &TurnMember,
-        failure: ProbeFailure,
-    ) -> Result<T, ProbeFailure> {
+    fn unwind_turn_fault(&mut self, run: ExecutorRun, member: &TurnMember) {
         let Ok(binding) = self.turn_fault_binding(&run, member) else {
-            return self.retain_turn_run(run, failure);
+            return self.keep_turn_run(run);
         };
         // SAFETY: no private Call was invoked for this run.
         match unsafe { self.table.abort_fault_binding_before_native(run, binding) } {
-            Ok(token) => {
-                self.root = Some(token);
-                Err(failure)
-            }
-            Err((_, run, _)) => self.retain_turn_run(run, failure),
+            Ok(token) => self.root = Some(token),
+            Err((_, run, _)) => self.keep_turn_run(run),
         }
     }
 
     /// Unwind a bound turn before its private Call entered the kernel. A selector already
-    /// posted is taken back first, so the next turn's post finds the cell free.
-    fn unwind_turn_job<T>(
+    /// posted is taken back first and returned, so the next turn's post finds the cell free and
+    /// the unrun step is never dropped. `None` only when it could not be taken back: it then
+    /// stays in the cell with the kept run.
+    fn unwind_turn_job(
         &mut self,
         run: ExecutorRun,
         member: &TurnMember,
         job: TurnJobId,
         posted: Option<*const PumpTurnCell>,
-        failure: ProbeFailure,
-    ) -> Result<T, ProbeFailure> {
-        if let Some(cell) = posted {
+    ) -> Option<PumpTurnSelector> {
+        let taken = match posted {
             // SAFETY: the member has not been Called for this turn, so root alone holds the cell.
-            if unsafe { (*cell).take_selector(job.nonce()) }.is_none() {
-                return self.retain_turn_run(run, failure);
-            }
-        }
+            Some(cell) => match unsafe { (*cell).take_selector(job.nonce()) } {
+                Some(selector) => Some(selector),
+                None => {
+                    self.keep_turn_run(run);
+                    return None;
+                }
+            },
+            None => None,
+        };
         let Some(endpoint_claim) = self.driver_turns[member.index].ingress_claim.as_ref() else {
-            return self.retain_turn_run(run, failure);
+            self.keep_turn_run(run);
+            return taken;
         };
         // SAFETY: mark_turn_call_entered refused or was never reached: no Call was invoked.
         match unsafe { self.table.abort_turn_job_before_native(run, job, endpoint_claim) } {
-            Ok(token) => {
-                self.root = Some(token);
-                Err(failure)
-            }
-            Err((_, run)) => self.retain_turn_run(run, failure),
+            Ok(token) => self.root = Some(token),
+            Err((_, run)) => self.keep_turn_run(run),
         }
+        taken
     }
 
     /// A parked member root cannot resume keeps its pump, its private Reply on its wait, and the
@@ -712,7 +799,11 @@ impl NativeWorkerProbe {
         run: ExecutorRun,
         failure: ProbeFailure,
     ) -> Result<T, ProbeFailure> {
-        self.retained_driver_turn_run = Some(run);
+        self.keep_turn_run(run);
         Err(failure)
+    }
+
+    fn keep_turn_run(&mut self, run: ExecutorRun) {
+        self.retained_driver_turn_run = Some(run);
     }
 }

@@ -72,7 +72,8 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
          pub mod executor {{\n{EXECUTOR}\n\
          pub mod private_transport {{\nuse crate::sel4_rt;\n{checked}\n{TRANSPORT_STUBS}\n}}\n\
          mod pump_turn {{\n{turn}\nuse crate::nt_component_suspension;\n{TURN_HOOKS}\n}}\n\
-         pub(crate) use pump_turn::{{park_receive, ParkedReceive, ParkedReceiveOutcome}};\n\
+         pub(crate) use pump_turn::{{park_receive, ParkedReceive, ParkedReceiveOutcome, \
+         PumpTurnError, PumpTurnSelector, member_release_epoch}};\n\
          pub(crate) use pump_turn::test_hooks;\n\
          pub mod driver_turn_pool {{\n{POOL_STUBS}\n{worker}\n}}\n}}\n\
          pub mod component_shared_pump {{\n\
@@ -134,7 +135,7 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 9 passed"),
+        stdout.contains("test result: ok. 11 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -288,6 +289,15 @@ pub mod driver_launch {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PortConnectPumpSelector(pub u64);
+    /// A queued callback's provider step, owning a scripted pump (#382 T3).
+    #[derive(Debug, PartialEq, Eq)]
+    pub struct QueuedCallbackStep(pub u64);
+    pub type QueuedCallbackStepResult = Result<u64, (u64, u64)>;
+    /// The provider step: it records which executor ran it.
+    pub unsafe fn run_queued_callback_step(step: QueuedCallbackStep) -> QueuedCallbackStepResult {
+        crate::world().pump_steps.push(crate::who());
+        Ok(step.0 + 1)
+    }
     #[derive(Debug)]
     pub struct DeferredRunningLane;
     #[derive(Debug)]
@@ -380,6 +390,11 @@ pub enum TurnNesting {
 pub enum RootTurn {
     StateCensus,
     ConnectPump,
+    QueuedCallback,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutorError {
+    NoIdleExecutor,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TurnJobId(pub u64);
@@ -723,9 +738,9 @@ impl ExecutorPool {
         table: &mut ExecutorTable,
         token: RunToken,
         _nesting: TurnNesting,
-    ) -> Result<ExecutorRun, ((), RunToken)> {
+    ) -> Result<ExecutorRun, (ExecutorError, RunToken)> {
         if table.phase != Phase::Root {
-            return Err(((), token));
+            return Err((ExecutorError::NoIdleExecutor, token));
         }
         table.phase = Phase::Admitted;
         table.log.push("admit");
@@ -753,6 +768,7 @@ pub(crate) fn local() -> &'static Local {
     LOCAL.with(|local| *local)
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct ProbeFailure {
     pub stage: &'static [u8],
     pub status: u64,
@@ -1226,6 +1242,44 @@ mod cases {
         assert_eq!((probe.parked_turn_runs.len(), probe.parked_turn_runs.quarantined()), (1, 1));
         assert!(probe.root.is_some(), "a parked member leaves the run token with root");
         assert!(probe.retained_driver_turn_run.is_none());
+    }
+
+    /// #382 T3: a queued callback's provider step runs on the member, never on root, and its
+    /// exact terminal releases the member, which advances the release epoch.
+    #[test]
+    fn a_queued_callback_step_runs_on_the_member() {
+        let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
+        let released = crate::executor::member_release_epoch();
+        let step = crate::driver_launch::QueuedCallbackStep(5);
+        let result = unsafe { (*owner).run_queued_callback_turn(step) };
+        assert!(matches!(result, Ok(Ok(6))));
+        let world = crate::world();
+        assert!(!world.member_panicked, "{}", world.out);
+        assert_eq!(world.pump_steps, ["member"], "the step ran once, on the member");
+        drop(world);
+        let probe = unsafe { &*owner };
+        assert_eq!(probe.table.phase, Phase::Root);
+        assert!(probe.root.is_some());
+        assert!(crate::executor::member_release_epoch() > released);
+    }
+
+    /// #382 T3: with no admissible member the step never runs and comes back whole, named as
+    /// the one refusal a member's release lifts; the run token stays with root.
+    #[test]
+    fn with_no_admissible_member_the_unrun_step_comes_back_whole() {
+        let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
+        unsafe { (*owner).table.phase = Phase::Admitted };
+        let step = crate::driver_launch::QueuedCallbackStep(5);
+        match unsafe { (*owner).run_queued_callback_turn(step) } {
+            Err(crate::executor::PumpTurnError::Unrun {
+                selector: crate::executor::PumpTurnSelector::QueuedCallback(step),
+                no_member: true,
+                ..
+            }) => assert_eq!(step, crate::driver_launch::QueuedCallbackStep(5)),
+            _ => panic!("the unrun step must come back whole"),
+        }
+        assert!(crate::world().pump_steps.is_empty(), "the step never ran");
+        assert!(unsafe { &*owner }.root.is_some());
     }
 
     /// With no pool the step never runs, and never on root's own stack.

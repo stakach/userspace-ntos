@@ -16431,6 +16431,65 @@ unsafe fn redrive_recorded_connect_pump_turn(
     }
 }
 
+/// How a queued callback's provider step went as a member turn (#382 T3).
+pub(crate) enum QueuedCallbackStepTurn {
+    Ran(crate::driver_launch::QueuedCallbackStepResult),
+    /// No admissible pool member: the step never ran. A member's release is its wake.
+    NoMember(crate::driver_launch::QueuedCallbackStep),
+    /// Refused before the member's Call for another reason, or with no pool: the step never
+    /// ran, and it never runs on root's own stack instead.
+    Refused(crate::driver_launch::QueuedCallbackStep),
+    /// The step was handed to the member and stays there with the kept run.
+    Lost,
+}
+
+/// Run one queued callback's provider step as a root turn on a driver-turn member. The step
+/// never runs on root's own stack: an unrun step comes back whole to its queue row.
+pub(crate) unsafe fn run_queued_callback_step_turn(
+    step: crate::driver_launch::QueuedCallbackStep,
+) -> QueuedCallbackStepTurn {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    let receipt = |stage: &[u8], status: u64| {
+        if REFUSALS.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::print_str(b"[executor-turn] queued-callback-refused stage=");
+            crate::print_str(stage);
+            crate::print_str(b" status=");
+            crate::print_hex_u64(status);
+            crate::print_str(b"\n");
+        }
+    };
+    #[cfg(feature = "executor-processor-number-route")]
+    {
+        use crate::executor::{PumpTurnError, PumpTurnSelector};
+        let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
+        if owner.is_null() {
+            receipt(b"no-pool", 0);
+            return QueuedCallbackStepTurn::Refused(step);
+        }
+        match unsafe { (&mut *owner).run_queued_callback_turn(step) } {
+            Ok(result) => QueuedCallbackStepTurn::Ran(result),
+            Err(PumpTurnError::Unrun {
+                selector: PumpTurnSelector::QueuedCallback(step), failure, no_member,
+            }) => {
+                receipt(failure.stage, failure.status);
+                if no_member { QueuedCallbackStepTurn::NoMember(step) }
+                else { QueuedCallbackStepTurn::Refused(step) }
+            }
+            // Only this turn's own selector is ever handed back; a CONNECT selector names a
+            // recorded row and owns nothing.
+            Err(PumpTurnError::Unrun { failure, .. } | PumpTurnError::Lost(failure)) => {
+                receipt(failure.stage, failure.status);
+                QueuedCallbackStepTurn::Lost
+            }
+        }
+    }
+    #[cfg(not(feature = "executor-processor-number-route"))]
+    {
+        receipt(b"no-pool", 0);
+        QueuedCallbackStepTurn::Refused(step)
+    }
+}
+
 unsafe fn settle_suspended_connect_pumps_inner(
     deferred_running: &mut Option<crate::driver_launch::DeferredRunningLane>,
 ) -> ConnectPumpSettlement {
@@ -16637,6 +16696,8 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         Progress::Completed | Progress::TerminalFailure(_) | Progress::NeedsChild
         | Progress::Quarantined => FilePumpTurn::Progressed,
         Progress::RecordedStep | Progress::InnerFilePending => FilePumpTurn::Retained,
+        // The unrun step is back in its row; the next pass runs once a member is released.
+        Progress::AwaitingMember => FilePumpTurn::Retained,
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
         Progress::PendingRestore => FilePumpTurn::RetryableRestore,
         Progress::Blocked => FilePumpTurn::Blocked,

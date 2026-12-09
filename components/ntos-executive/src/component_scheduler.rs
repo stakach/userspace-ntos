@@ -1521,6 +1521,30 @@ fn trace_connect_child_quarantine(reason: u64) {
     print_u64(reason); print_str(b"\n");
 }
 
+/// One queued callback's provider step, taken out of its queue row: resume its recorded child
+/// step, or (with none) retry its restore. It owns the pump and the step until it returns them.
+pub(crate) struct QueuedCallbackStep {
+    pub(crate) pump: HostedPumpRestore,
+    pub(crate) step: Option<crate::service_sec_image::NestedChildStep>,
+}
+
+/// What the provider step returned: the next pump, or both owners back when the pump could not
+/// take the recorded step.
+pub(crate) type QueuedCallbackStepResult =
+    Result<HostedPumpRestore, (HostedPumpRestore, crate::service_sec_image::NestedChildStep)>;
+
+/// Run one queued callback's provider step (#382 T3). This is the only part of the queued turn
+/// that runs on a driver-turn member: it enters the provider's pump and touches no queue row.
+pub(crate) unsafe fn run_queued_callback_step(
+    queued: QueuedCallbackStep,
+) -> QueuedCallbackStepResult {
+    let QueuedCallbackStep { pump, step } = queued;
+    match step {
+        None => Ok(retry_child_work(pump)),
+        Some(step) => resume_child_work(pump, step),
+    }
+}
+
 pub(super) unsafe fn resume_child_work(
     pump: HostedPumpRestore,
     step: crate::service_sec_image::NestedChildStep,
