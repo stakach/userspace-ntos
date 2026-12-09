@@ -196,13 +196,6 @@ impl ExecNtHandler {
             .pm
             .handle_flags(source_pid, source_handle)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        // Token keeps its own generic mapping until #753 slice 1b checks its descriptor.
-        let desired_access = desired_access.map(|access| match object {
-            HandleObject::TokenObject(_) | HandleObject::Token(_) => {
-                nt_security::map_token_access(access)
-            }
-            _ => access,
-        });
         let access = self.duplicate_target_access(
             object,
             source_access,
@@ -326,7 +319,25 @@ impl ExecNtHandler {
                     .job_security(job)
                     .ok_or(nt_process::STATUS_INVALID_HANDLE),
             ),
+            HandleObject::TokenObject(token) => {
+                DuplicateSecurity::Token(self.token_duplicate_security(Some(token)))
+            }
+            HandleObject::Token(pid) => DuplicateSecurity::Token(
+                self.token_duplicate_security(self.pm.process_primary_token(pid)),
+            ),
             _ => DuplicateSecurity::Unassessed,
+        }
+    }
+
+    /// A token's descriptor lookup: `None` for a token that was never inserted, an error for a
+    /// token that no longer exists.
+    fn token_duplicate_security(
+        &self,
+        token: Option<nt_security::TokenId>,
+    ) -> Option<Result<&[u8], u32>> {
+        match token.filter(|token| self.token_store.get(*token).is_some()) {
+            Some(token) => self.token_store.object_security(token).map(Ok),
+            None => Some(Err(nt_process::STATUS_INVALID_HANDLE)),
         }
     }
 

@@ -24,6 +24,9 @@ pub enum DuplicateSecurity<D> {
     Directory(D),
     Section(D),
     Job(D),
+    /// A token's own descriptor; `None` for a token that was never inserted, which
+    /// `ObCheckObjectAccess` grants.
+    Token(Option<D>),
     /// Types with their own security procedure (`IopGetSetSecurityObject`): widening is refused.
     File,
     /// `CmpSecurityMethod`: widening is refused.
@@ -49,6 +52,7 @@ impl<D, E> DuplicateSecurity<Result<D, E>> {
             Self::Directory(descriptor) => DuplicateSecurity::Directory(descriptor?),
             Self::Section(descriptor) => DuplicateSecurity::Section(descriptor?),
             Self::Job(descriptor) => DuplicateSecurity::Job(descriptor?),
+            Self::Token(descriptor) => DuplicateSecurity::Token(descriptor.transpose()?),
             Self::File => DuplicateSecurity::File,
             Self::Key => DuplicateSecurity::Key,
             Self::Unassessed => DuplicateSecurity::Unassessed,
@@ -65,6 +69,7 @@ impl<D> DuplicateSecurity<D> {
             Self::Directory(descriptor) => DuplicateSecurity::Directory(convert(descriptor)),
             Self::Section(descriptor) => DuplicateSecurity::Section(convert(descriptor)),
             Self::Job(descriptor) => DuplicateSecurity::Job(convert(descriptor)),
+            Self::Token(descriptor) => DuplicateSecurity::Token(descriptor.map(convert)),
             Self::File => DuplicateSecurity::File,
             Self::Key => DuplicateSecurity::Key,
             Self::Unassessed => DuplicateSecurity::Unassessed,
@@ -80,6 +85,7 @@ impl<D> DuplicateSecurity<D> {
             Self::File => Some(&FILE_GENERIC_MAPPING),
             Self::Key => Some(&crate::KEY_GENERIC_MAPPING),
             Self::Job(_) => Some(&crate::JOB_GENERIC_MAPPING),
+            Self::Token(_) => Some(&crate::TOKEN_GENERIC_MAPPING),
             Self::Unassessed => None,
         }
     }
@@ -158,27 +164,41 @@ pub fn authorize_duplicate_widening<D: AsRef<[u8]>>(
         DuplicateSecurity::Job(descriptor) => {
             crate::authorize_job_open(subject, descriptor.as_ref(), target, mode)
         }
-        DuplicateSecurity::File | DuplicateSecurity::Key | DuplicateSecurity::Unassessed => {
-            Ok(fixed_widening(security, target))
-        }
+        DuplicateSecurity::Token(Some(descriptor)) => crate::object_security::authorize(
+            subject,
+            descriptor.as_ref(),
+            target,
+            mode,
+            &crate::TOKEN_GENERIC_MAPPING,
+        ),
+        DuplicateSecurity::File
+        | DuplicateSecurity::Key
+        | DuplicateSecurity::Token(None)
+        | DuplicateSecurity::Unassessed => Ok(fixed_widening(security, target)),
     }
 }
 
-/// The decision for types whose widening needs no subject: File and Key are refused and
-/// Unassessed types are not checked. `None` means the stored descriptor must be checked.
+/// The decision for objects whose widening needs no subject: File and Key are refused, and an
+/// uninserted token or an Unassessed type is not checked. `None` means the stored descriptor must be checked.
 pub fn duplicate_widening_without_subject<D>(
     security: &DuplicateSecurity<D>,
     target: u32,
 ) -> Option<AccessCheckResult> {
     matches!(
         security,
-        DuplicateSecurity::File | DuplicateSecurity::Key | DuplicateSecurity::Unassessed
+        DuplicateSecurity::File
+            | DuplicateSecurity::Key
+            | DuplicateSecurity::Token(None)
+            | DuplicateSecurity::Unassessed
     )
     .then(|| fixed_widening(security, target))
 }
 
 fn fixed_widening<D>(security: &DuplicateSecurity<D>, target: u32) -> AccessCheckResult {
-    let unchecked = matches!(security, DuplicateSecurity::Unassessed);
+    let unchecked = matches!(
+        security,
+        DuplicateSecurity::Token(_) | DuplicateSecurity::Unassessed
+    );
     AccessCheckResult {
         status: if unchecked {
             crate::STATUS_SUCCESS

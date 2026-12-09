@@ -149,15 +149,24 @@ fn root_drives_the_turn_through_exact_parks_and_one_exact_terminal() {
             "TurnParked::acknowledged(",
             // The arrival's quarantine record is owned before root consumes the arrival.
             "self.quarantined_turn_members.try_reserve(1)",
-            "self.table.accept_turn_parked(run, parked)",
+            // #382 T2: the turn parks and resumes only through root's parked-run table.
+            "self.parked_turn_runs.accept(&mut self.table, run, parked, member)",
             "receive_for_parked(&request)",
             "post_outcome(job.nonce(), outcome)",
-            "self.table.resume(token, ExecutorResume::Routed(wait))",
+            "self.parked_turn_runs.resume(&mut self.table, token, wait)",
+            "parked.job() != job",
+            "parked.into_context()",
             "self.table.bind_fault(&run, binding)",
             "self.table.mark_turn_call_entered(&run, job, endpoint_claim)",
             "private_transport::call_turn(",
         ],
     );
+    assert!(
+        !step.contains("self.table.accept_turn_parked(") && !step.contains("self.table.resume("),
+        "no turn parks or resumes around the parked-run table"
+    );
+    let quarantine = body_of(TURN, "    fn quarantine_parked_member<T>(");
+    assert!(quarantine.contains("self.parked_turn_runs.quarantine(wait)"));
     let finish = body_of(TURN, "    unsafe fn settle_pump_terminal(");
     ordered(
         finish,

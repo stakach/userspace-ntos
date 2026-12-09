@@ -87,7 +87,7 @@ fn a_copied_thread_token_gets_the_impersonation_dacl_inserted_as_open_as_self_se
         &nt,
         "self.insert_service_token_security(token, previous_mode, open_as_self, Some(&creator)",
     );
-    assert!(dacl < assign && assign < position(&nt, "self.insert_owned_token_handle("));
+    assert!(dacl < assign && assign < position(&nt, "self.insert_granted_token_handle("));
     // The DACL names the target thread's process primary token (`Thread2->ThreadsProcess`).
     assert!(nt.contains(&squash("self.pm.process_primary_token(target_pid)")));
 }
