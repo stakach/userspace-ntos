@@ -299,6 +299,11 @@ struct PendingHostedFilterAdmission {
     resource_plan: PreparedHostedResourcePlan,
 }
 
+/// A no-entry refusal of the parked AddDevice's child, kept with its observation while the
+/// batch waits on that lane-idle epoch, so the root offers it on every drive (#758).
+pub(crate) type RetainedAddDeviceRefusal =
+    nt_driver_start::RetainedRefusal<crate::service_sec_image::NestedChildStep>;
+
 /// The batch retains the move-only resource lease and native AddDevice transaction while the
 /// root runs one child outside every provider stack. The Ready cursor is not advanced yet.
 struct PendingHostedAddDevice {
@@ -309,6 +314,7 @@ struct PendingHostedAddDevice {
     blocked: bool,
     quarantined_child_step: Option<crate::service_sec_image::NestedChildStep>,
     child_wait: nt_driver_start::AddDeviceChildWait,
+    refusal: Option<RetainedAddDeviceRefusal>,
 }
 
 /// The function FDO has returned, but its ordered class filter still owns an entered
@@ -323,6 +329,7 @@ struct PendingHostedUpperFilter {
     blocked: bool,
     quarantined_child_step: Option<crate::service_sec_image::NestedChildStep>,
     child_wait: nt_driver_start::AddDeviceChildWait,
+    refusal: Option<RetainedAddDeviceRefusal>,
 }
 
 /// Held, never released or resumed: the parent's AddDevice may still be running.
@@ -659,12 +666,44 @@ impl OwnedHostedPnpStartBatch {
     /// The parked AddDevice's child step sampled `epoch` and no lane admitted it. Nothing
     /// entered, so the parent stays parked unchanged and the child reruns once a lane goes idle.
     pub(crate) fn observe_add_device_child_refused(&mut self, epoch: u64) {
-        let wait = match (self.pending_upper_filter.as_mut(), self.pending_add_device.as_mut()) {
-            (Some(pending), _) => &mut pending.child_wait,
-            (None, Some(pending)) => &mut pending.child_wait,
-            (None, None) => return,
-        };
+        let (wait, refusal) =
+            match (self.pending_upper_filter.as_mut(), self.pending_add_device.as_mut()) {
+                (Some(pending), _) => (&mut pending.child_wait, &mut pending.refusal),
+                (None, Some(pending)) => (&mut pending.child_wait, &mut pending.refusal),
+                (None, None) => return,
+            };
         wait.observe(true, epoch);
+        // An earlier epoch's refusal certifies nothing once its child has rerun.
+        *refusal = None;
+    }
+
+    /// Keep this epoch's no-entry refusal while the child waits for its lane (#758). A refusal
+    /// from another epoch, or with one already kept, is handed back: it certifies nothing here.
+    pub(crate) fn retain_add_device_refusal(
+        &mut self, refused: RetainedAddDeviceRefusal,
+    ) -> Result<(), RetainedAddDeviceRefusal> {
+        let (wait, refusal) =
+            match (self.pending_upper_filter.as_mut(), self.pending_add_device.as_mut()) {
+                (Some(pending), _) => (&pending.child_wait, &mut pending.refusal),
+                (None, Some(pending)) => (&pending.child_wait, &mut pending.refusal),
+                (None, None) => return Err(refused),
+            };
+        if refusal.is_some()
+            || wait.action(refused.epoch()) != nt_driver_start::AddDeviceChildAction::AwaitLaneIdle
+        {
+            return Err(refused);
+        }
+        *refusal = Some(refused);
+        Ok(())
+    }
+
+    /// The kept refusal, for the root to offer to the current START candidates (#758).
+    pub(crate) fn take_add_device_refusal(&mut self) -> Option<RetainedAddDeviceRefusal> {
+        match (self.pending_upper_filter.as_mut(), self.pending_add_device.as_mut()) {
+            (Some(pending), _) => pending.refusal.take(),
+            (None, Some(pending)) => pending.refusal.take(),
+            (None, None) => None,
+        }
     }
 
     /// The parked AddDevice waits on a CONNECT that will never return (#382 S4f). Record the
@@ -888,6 +927,7 @@ impl OwnedHostedPnpStartBatch {
                     child_step_recorded: false, blocked,
                     quarantined_child_step: None,
                     child_wait: nt_driver_start::AddDeviceChildWait::new(),
+                    refusal: None,
                 });
                 return Some(OwnedHostedPnpStartProgress::AwaitingCompletion);
             }
@@ -901,6 +941,7 @@ impl OwnedHostedPnpStartBatch {
                     child_step_recorded: false, blocked,
                     quarantined_child_step: None,
                     child_wait: nt_driver_start::AddDeviceChildWait::new(),
+                    refusal: None,
                 });
                 return Some(OwnedHostedPnpStartProgress::AwaitingCompletion);
             }
@@ -1648,6 +1689,18 @@ impl OwnedHostedPnpRebalance {
 
     pub(crate) fn observe_add_device_child_refused(&mut self, epoch: u64) {
         if self.add_device_wait_stage() { self.restart.observe_add_device_child_refused(epoch) }
+    }
+
+    pub(crate) fn retain_add_device_refusal(
+        &mut self, refused: RetainedAddDeviceRefusal,
+    ) -> Result<(), RetainedAddDeviceRefusal> {
+        if !self.add_device_wait_stage() { return Err(refused) }
+        self.restart.retain_add_device_refusal(refused)
+    }
+
+    pub(crate) fn take_add_device_refusal(&mut self) -> Option<RetainedAddDeviceRefusal> {
+        if !self.add_device_wait_stage() { return None }
+        self.restart.take_add_device_refusal()
     }
 
     fn fail_terminal(&mut self, failure: HostedPnpStartBatchFailure) {

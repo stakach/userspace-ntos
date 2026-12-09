@@ -15973,7 +15973,8 @@ struct ParkedAddDeviceStep {
     ran_child: bool,
     /// A certain, no-effect File refusal can certify one distinct START parent on
     /// that exact route. The AddDevice batch still owns its turn and receives no step.
-    refused_prerequisite: Option<(NestedChildStep, nt_driver_start::RefusedFileChild)>,
+    /// A kept refusal is offered again on every drive while its lane epoch holds (#758).
+    refused_prerequisite: Option<hosted_pnp_start::RetainedAddDeviceRefusal>,
 }
 
 /// What one child step of a parked AddDevice did, judged by the admission it got.
@@ -16086,20 +16087,21 @@ unsafe fn run_add_device_child(epoch: u64) -> AddDeviceChildRun {
 /// batch that happened to request it. If its exact refused route is held by a
 /// ready START, hand that single no-effect certificate to the START while the
 /// AddDevice turn, batch, and Reply remain parked (#589).
+///
+/// The selection reads the START candidates as they are now. With none selectable the
+/// refusal is handed back for its batch to keep, so a START that becomes retryable or
+/// child-ready later in the same lane epoch is found on a later drive (#758).
 unsafe fn resume_add_device_start_prerequisite(
     turn: RootAddDeviceOwner,
     handler: *const ExecNtHandler,
     owner: RootAddDeviceOwner,
-    step: NestedChildStep,
-    witness: nt_driver_start::RefusedFileChild,
+    refusal: hosted_pnp_start::RetainedAddDeviceRefusal,
     retained: &mut Option<RootStartPrerequisite>,
-) -> bool {
+) -> Result<bool, hosted_pnp_start::RetainedAddDeviceRefusal> {
     // One parked AddDevice turn retains at most one START chain. A fresh refusal
     // cannot replace an unfinished chain or borrow its no-effect observation.
-    if retained.is_some() { return false; }
-    let nt_driver_start::RefusedFileChild::NoEntry { route, epoch, .. } = witness else {
-        return false;
-    };
+    if retained.is_some() { return Err(refusal); }
+    let (route, epoch) = (refusal.route(), crate::driver_launch::hosted_admission_epoch());
     let exact = || ParkedRootAddDevicePermit::retained(turn, unsafe { &*handler }).is_some();
     let starts = crate::driver_launch::matching_start_prerequisite_candidates(route, epoch);
     let exact_parked = exact();
@@ -16108,20 +16110,24 @@ unsafe fn resume_add_device_start_prerequisite(
         u64::from(starts[0].child_ready), starts[1].ticket,
         u64::from(starts[1].child_ready),
     ]);
-    let selected = nt_driver_start::select_add_device_start_prerequisite(
-        turn, owner, exact_parked, epoch, &[witness], &starts,
-    );
+    let offer = refusal.offer(turn, owner, exact_parked, epoch, &starts);
     trace_add_device_prerequisite(3, epoch, [
-        u64::from(!matches!(selected,
-            nt_driver_start::AddDeviceStartPrerequisite::AwaitLaneIdle)),
-        0, 0, 0, 0, 0,
+        u64::from(matches!(offer, nt_driver_start::RefusalOffer::Selected { .. })),
+        u64::from(matches!(offer, nt_driver_start::RefusalOffer::Retain(_))), 0, 0, 0, 0,
     ]);
-    let (ticket, route, progress) = match selected {
+    let (step, witness, selected) = match offer {
+        nt_driver_start::RefusalOffer::Selected { step, refusal, selected } =>
+            (step, refusal, selected),
+        nt_driver_start::RefusalOffer::Retain(refusal) => return Err(refusal),
+        // The lane epoch moved: the refused child reruns, so this observation is spent.
+        nt_driver_start::RefusalOffer::Stale(step) => { drop(step); return Ok(false) }
+    };
+    let (ticket, progress) = match selected {
         nt_driver_start::AddDeviceStartPrerequisite::DriveExactStart { ticket, route } => {
             let progress = crate::driver_launch::resume_refused_start_prerequisite(
                 ticket, route, epoch, step, exact,
             );
-            (ticket, route, progress)
+            (ticket, progress)
         }
         nt_driver_start::AddDeviceStartPrerequisite::DriveExactStartParent { ticket, route } => {
             // The refused AddDevice child had no provider entry. It supplies no
@@ -16130,9 +16136,10 @@ unsafe fn resume_add_device_start_prerequisite(
             let progress = crate::driver_launch::run_one_exact_start_prerequisite_parent_step(
                 ticket, route, exact,
             );
-            (ticket, route, progress)
+            (ticket, progress)
         }
-        nt_driver_start::AddDeviceStartPrerequisite::AwaitLaneIdle => return false,
+        nt_driver_start::AddDeviceStartPrerequisite::AwaitLaneIdle =>
+            unreachable!("a selected refusal offer names one exact START"),
     };
     if progress == crate::driver_launch::ExactStartPrerequisiteProgress::Retained {
         *retained = RootStartPrerequisite::after_progress(
@@ -16143,7 +16150,44 @@ unsafe fn resume_add_device_start_prerequisite(
     // retained chain remains to prevent a later refusal selecting another route.
     let resumed = progress != crate::driver_launch::ExactStartPrerequisiteProgress::Blocked;
     trace_add_device_prerequisite(4, epoch, [ticket, u64::from(resumed), 0, 0, 0, 0]);
-    resumed
+    Ok(resumed)
+}
+
+/// Return an unspent refusal to its exact parked AddDevice batch (#758). A batch that no
+/// longer waits on that refusal's lane epoch hands it back; its child reruns instead.
+unsafe fn retain_root_add_device_refusal(
+    handler: *mut ExecNtHandler,
+    owner: RootAddDeviceOwner,
+    refusal: hosted_pnp_start::RetainedAddDeviceRefusal,
+) {
+    let kept = match owner {
+        RootAddDeviceOwner::DriverStart(reservation) => match (*handler).pending_driver_starts
+            .get_mut(reservation.slot()).filter(|pending| pending.reservation == reservation)
+        {
+            Some(pending) => pending.batch.retain_add_device_refusal(refusal),
+            None => Err(refusal),
+        },
+        RootAddDeviceOwner::PnpRebalance(reservation) => match (*handler).pending_pnp_operations
+            .get_mut(reservation.slot()).filter(|pending| pending.reservation == reservation)
+            .map(|pending| &mut pending.operation)
+        {
+            Some(OwnedPendingPnpOperation::Rebalance(batch)) =>
+                batch.retain_add_device_refusal(refusal),
+            _ => Err(refusal),
+        },
+    };
+    // Not kept: the lane epoch moved or the batch left its AddDevice wait, so the
+    // observation certifies nothing further.
+    drop(kept);
+}
+
+/// Only a certain no-entry refusal certifies a START prerequisite; any other refused pass
+/// entered nothing and leaves no observation to keep.
+fn retained_refusal(
+    step: NestedChildStep,
+    witness: Option<nt_driver_start::RefusedFileChild>,
+) -> Option<hosted_pnp_start::RetainedAddDeviceRefusal> {
+    witness.and_then(|witness| nt_driver_start::RetainedRefusal::new(step, witness).ok())
 }
 
 /// Run at most one certified nested File step for an exact retained AddDevice batch. Its
@@ -16170,7 +16214,11 @@ unsafe fn run_one_pending_add_device_child_step(
             return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
         }
         if action == AddDeviceChildAction::AwaitLaneIdle {
-            return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
+            // Offer the kept refusal again: a START may have become selectable (#758).
+            let refused_prerequisite = (*handler).pending_driver_starts.get_mut(slot)
+                .filter(|pending| pending.reservation == reservation)
+                .and_then(|pending| pending.batch.take_add_device_refusal());
+            return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite });
         }
         let run = run_add_device_child(epoch);
         let pending = (*handler).pending_driver_starts.get_mut(slot)
@@ -16181,7 +16229,7 @@ unsafe fn run_one_pending_add_device_child_step(
             AddDeviceChildRun::Refused { step, witness } => {
                 pending.batch.observe_add_device_child_refused(epoch);
                 return Some(ParkedAddDeviceStep { owner, ran_child: false,
-                    refused_prerequisite: witness.map(|witness| (step, witness)) });
+                    refused_prerequisite: retained_refusal(step, witness) });
             }
         };
         let ran_child = step.ran_child();
@@ -16209,7 +16257,15 @@ unsafe fn run_one_pending_add_device_child_step(
         return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
     }
     if action == AddDeviceChildAction::AwaitLaneIdle {
-        return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite: None });
+        // Offer the kept refusal again: a START may have become selectable (#758).
+        let refused_prerequisite = (*handler).pending_pnp_operations.get_mut(slot)
+            .filter(|pending| pending.reservation == reservation)
+            .and_then(|pending| match &mut pending.operation {
+                OwnedPendingPnpOperation::Rebalance(batch) => batch.take_add_device_refusal(),
+                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) =>
+                    None,
+            });
+        return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite });
     }
     let run = run_add_device_child(epoch);
     let pending = (*handler).pending_pnp_operations.get_mut(slot)
@@ -16223,7 +16279,7 @@ unsafe fn run_one_pending_add_device_child_step(
         AddDeviceChildRun::Refused { step, witness } => {
             batch.observe_add_device_child_refused(epoch);
             return Some(ParkedAddDeviceStep { owner, ran_child: false,
-                refused_prerequisite: witness.map(|witness| (step, witness)) });
+                refused_prerequisite: retained_refusal(step, witness) });
         }
     };
     let ran_child = step.ran_child();

@@ -260,7 +260,11 @@ impl<S> RetainedRefusal<S> {
     /// Only a certain no-entry refusal of a real IRP can be retained.
     pub fn new(step: S, refusal: RefusedFileChild) -> Result<Self, S> {
         match refusal {
-            RefusedFileChild::NoEntry { irp_id, route, epoch } if irp_id != 0 => Ok(Self {
+            RefusedFileChild::NoEntry {
+                irp_id,
+                route,
+                epoch,
+            } if irp_id != 0 => Ok(Self {
                 step,
                 irp_id,
                 route,
@@ -308,7 +312,7 @@ impl<S> RetainedRefusal<S> {
             &[refusal],
             starts,
         ) {
-            AddDeviceStartPrerequisite::AwaitLaneIdle => RefusalOffer::Stale(self.step),
+            AddDeviceStartPrerequisite::AwaitLaneIdle => RefusalOffer::Retain(self),
             selected => RefusalOffer::Selected {
                 step: self.step,
                 refusal,
