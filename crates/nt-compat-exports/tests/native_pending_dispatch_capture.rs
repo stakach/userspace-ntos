@@ -65,7 +65,7 @@ impl<'ast> Visit<'ast> for Capture {
     }
     fn visit_expr_struct(&mut self, expression: &'ast syn::ExprStruct) {
         let name = expression.path.segments.last().unwrap().ident.to_string();
-        if matches!(name.as_str(), "PendingProviderWaitDispatch" | "PendingLpcWaitDispatch" | "PendingReceiveDispatch" | "PendingRootIngressDispatch" | "PendingServiceWaitDispatch" | "PendingRootMaintenanceDispatch" | "PendingNestedRestoreDispatch") {
+        if matches!(name.as_str(), "PendingProviderWaitDispatch" | "PendingLpcWaitDispatch" | "PendingReceiveDispatch" | "PendingServiceWaitDispatch" | "PendingRootMaintenanceDispatch" | "PendingNestedRestoreDispatch") {
             self.constructor = Some(name);
             let fields = expression.fields.iter().find_map(|field| {
                 if matches!(&field.member, syn::Member::Named(name) if name == "snapshot") {
@@ -127,7 +127,6 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
                     "PendingProviderWaitDispatch" => &["ProviderWait"],
                     "PendingLpcWaitDispatch" => &["LpcWait"],
                     "PendingReceiveDispatch" => &["Receive"],
-                    "PendingRootIngressDispatch" => &["RootIngress"],
                     "PendingServiceWaitDispatch" => &["ServiceWait"],
                     "PendingRootMaintenanceDispatch" => &["RootMaintenance"],
                     "PendingNestedRestoreDispatch" => &["NestedRestore", "NestedRestoreQuarantined"],
@@ -172,7 +171,7 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
     let mut initial = InitialBranches(Vec::new(), &bridge);
     initial.visit_file(&bridge);
     initial.0.sort();
-    assert_eq!(initial.0, ["PendingLpcWaitDispatch", "PendingNestedRestoreDispatch", "PendingProviderWaitDispatch", "PendingReceiveDispatch", "PendingRootIngressDispatch", "PendingRootMaintenanceDispatch", "PendingServiceWaitDispatch"],
+    assert_eq!(initial.0, ["PendingLpcWaitDispatch", "PendingNestedRestoreDispatch", "PendingProviderWaitDispatch", "PendingReceiveDispatch", "PendingRootMaintenanceDispatch", "PendingServiceWaitDispatch"],
         "each initial suspension must use the canonical capture policy");
 
     // Read at runtime so a missing module is a behavioral assertion, not a compile failure.

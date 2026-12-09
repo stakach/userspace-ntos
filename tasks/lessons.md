@@ -35,6 +35,7 @@
 - A bounded root-event preemption needs an exact event checkpoint: the selected Call has either acknowledged and freed its Reply or durably parked it with its own owner. Restore the provider parent only after that checkpoint. Do not treat a numeric Reply, a timeout, or an uncertain park as proof.
 - Audit work before the apparent receive boundary. Post-syscall redrives, finalizers, timers, and IRQ paths can enter providers before a receive macro runs. Separate event-local publication from global progress before admitting a root event under a held parent.
 - Give delegated code work the exact checkout and HEAD. Agents share the filesystem and default to the main checkout; verify their target before editing, then check both checkouts before committing.
+- The root-ingress owner that implemented these rules was never wired to a producer and was deleted in #676. The scenario (an independent root event while a provider parent is held) is now a requirement for the #382 executor stage-2 design: https://github.com/stakach/userspace-ntos/issues/382#issuecomment-7529735422
 
 ## Recover From Retired Hosted Runtimes
 - A missing hosted-process runtime during asynchronous ingress or cleanup is a lifetime mismatch to reject or retain under its exact process and Reply owner. Do not add a panic-only diagnostic or synthetic fallback; make runtime lookup fallible at the boundary, record the missing identity, and return a real terminal status only when the effect is known.

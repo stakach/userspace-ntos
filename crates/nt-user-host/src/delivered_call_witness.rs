@@ -27,7 +27,7 @@ pub struct ObservedCallRow<B> {
     pub completed: bool,
     pub reply_cap: u64,
     pub admission_sequence: u64,
-    /// A deferred processor, timer, root-ingress, receive-settlement or quarantine owner.
+    /// A deferred processor, timer, receive-settlement or quarantine owner.
     pub owner_attached: bool,
 }
 

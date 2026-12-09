@@ -1,5 +1,5 @@
-//! RED contract for the first root-to-executor Call. The existing root-ingress pass owns a
-//! nested parent; these tests cover the independent front-end that lends one run token.
+//! RED contract for the first root-to-executor Call. These tests cover the independent
+//! front-end that lends one run token.
 
 use crate::process_identity::{ProcessGeneration, ProcessIdentity};
 use crate::root_executor_turn::{

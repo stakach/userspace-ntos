@@ -109,7 +109,7 @@ impl Call {
 struct Row {
     binding: Binding, call: Option<Call>, delivered: bool,
     completion: Option<()>, released: bool,
-    receive_settlement: Option<()>, root_ingress: Option<()>,
+    receive_settlement: Option<()>,
 }
 static mut CALLS: Vec<Option<Row>> = Vec::new();
 fn row(admission: u64, info: u64, service_number: u64) -> Option<Row> {
@@ -122,7 +122,7 @@ fn row(admission: u64, info: u64, service_number: u64) -> Option<Row> {
             parkable: true,
         }),
         delivered: true, completion: None, released: false,
-        receive_settlement: None, root_ingress: None,
+        receive_settlement: None,
     })
 }
 fn reset(rows: Vec<Option<Row>>) { unsafe { *core::ptr::addr_of_mut!(CALLS) = rows; } }
@@ -192,14 +192,5 @@ fn a_selected_receive_child_cannot_be_returned_as_an_ordinary_busy_call() {
     reset(vec![Some(held_row)]);
     assert_eq!(selected(current(), &ticket()), Err(Error::Retain),
         "the exact child settlement retains its own parent and Reply owner");
-}
-
-#[test]
-fn a_root_ingress_parent_cannot_be_returned_as_an_ordinary_busy_call() {
-    let mut held_row = row(2136905, 0x2005, 0x1002).unwrap();
-    held_row.root_ingress = Some(());
-    reset(vec![Some(held_row)]);
-    assert_eq!(selected(current(), &ticket()), Err(Error::Retain),
-        "the root ingress parent retains its separate physical owner");
 }
 "#;

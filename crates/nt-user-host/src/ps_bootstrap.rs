@@ -1,5 +1,6 @@
 //! Bootstrap Ps/Se ownership moved intact into the executive's long-lived handler.
 use nt_process::{ProcessManager, ThreadState, STATUS_INVALID_PARAMETER};
+use crate::ps_object_security::{assign_process_object_security, assign_thread_object_security};
 use nt_security::{AccessToken, AnonymousLogonTokenIds, TokenStore};
 
 /// Owns the original policy managers before native hosted-process admission. This is deliberately
@@ -48,6 +49,11 @@ impl PsBootstrapState {
         let tid = pm.create_thread(pid, start_address, parameter, true)?;
         pm.set_thread_state(tid, ThreadState::Running)?;
         pm.designate_initial_system(pid, tid)?;
+        // PsInitialSystemProcess and its first system thread are inserted under the SYSTEM subject.
+        let process_security = assign_process_object_security(&pm, &mut token_store, tid, None)?;
+        let thread_security = assign_thread_object_security(&pm, &mut token_store, pid)?;
+        pm.insert_process_security(pid, process_security)?;
+        pm.insert_thread_security(tid, thread_security)?;
         let anonymous_logon_tokens = token_store.insert_anonymous_logon_tokens();
         Ok(Self {
             pm,

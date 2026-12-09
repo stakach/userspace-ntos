@@ -256,7 +256,7 @@ impl Ready { fn reply(&self) -> u64 { self.reply } }
 struct HostedCall {
     binding: Binding, admission: Admission, call: Option<Call>, delivered: bool,
     released: bool, completion: Option<Completion>, recycled: Option<Ready>,
-    root_ingress: Option<()>, deferred_timer: Option<DeferredTimerPhase>,
+    deferred_timer: Option<DeferredTimerPhase>,
     deferred_processor: Option<DeferredProcessorPhase>,
 }
 static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
@@ -343,7 +343,7 @@ fn reset() {
             call: Some(Call { reply: REPLY, sequence: 23, executor: CALLER.tcb,
                 message: Message { badge: CALLER.badge }, stop: Stop::NotEntered, acked: false }),
             delivered: true, released: false, completion: None, recycled: None,
-            root_ingress: None, deferred_processor: None,
+            deferred_processor: None,
             deferred_timer: Some(DeferredTimerPhase::Parked(ParkedTimerCall { id: ID })),
         })];
     }

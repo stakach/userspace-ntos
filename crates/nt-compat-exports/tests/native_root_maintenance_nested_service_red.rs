@@ -91,7 +91,7 @@ fn unknown_post_receive_shape_keeps_the_raw_pump_before_classification() {
         && store.contains("RootMaintenancePumpCompletion::NestedServiceTail(_) => false"),
         "unknown returns and retained nested tails must not enter a terminal transfer");
     let classify = RECEIVE.split("unsafe fn classify_returned_win32k_pump(").nth(1)
-        .unwrap().split("pub(crate) unsafe fn classify_root_ingress_unwind_result(")
+        .unwrap().split("pub(crate) enum ReceivePageRestoreOutcome {")
         .next().unwrap();
     assert!(classify.contains("Result<ProviderWaitPumpCompletion, (u32, crate::spawn_hosts::PumpResult)>"));
     assert!(classify.contains("return Err((0xC000_0001, pump))"),
