@@ -2663,6 +2663,17 @@ fn settling_receive(
     Ok(Some(SettlingReceive { barrier, state }))
 }
 
+/// Before cancelling a Call: as `settling_receive`, except that a quarantined child's Call ends
+/// with nothing to settle (#727 7d). Its parent stays quarantined and its row is never recycled.
+fn cancelling_receive(
+    receive: &mut Option<ReceiveSettlement>,
+) -> Result<Option<SettlingReceive<'_>>, Error> {
+    if receive.as_ref().is_some_and(|receive| receive.state.is_quarantined()) {
+        return Ok(None);
+    }
+    settling_receive(receive)
+}
+
 fn settle_receive(
     binding: Binding,
     receive: Option<SettlingReceive<'_>>,
@@ -2785,6 +2796,36 @@ pub(crate) unsafe fn child_ack_row(
     })
 }
 
+/// Quarantine the selected Receive child that owns `reply` when its ACK was refused before any
+/// effect (A) or its result is unknown (B), together with its parked parent (#727 7d). The
+/// caller has already taken the Reply out of the root's slot. The Call, its Reply's pool
+/// record, the settlement and the parent stay retained; the child stops owning the loop.
+/// `Ok(None)`: `reply` is not a Receive child's. A refusal changes nothing.
+pub(crate) unsafe fn quarantine_unacknowledged_receive_child(
+    reply: u64,
+) -> Result<Option<nt_user_host::receive_settlement_state::ReceiveQuarantineCause>, Error> {
+    use nt_user_host::receive_settlement_state::ReceiveQuarantineCause as Cause;
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
+        .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))
+    else {
+        return Ok(None);
+    };
+    let Some(ReceiveSettlement { parent, state, .. }) = row.receive_settlement.as_mut() else {
+        return Ok(None);
+    };
+    let call = row.call.as_ref().ok_or(Error::Admission)?;
+    // An acknowledged ACK (C1) or an ended Call has a definite result: not this containment.
+    if !row.delivered || row.completion.is_some() || call.is_acknowledged() {
+        return Err(Error::Admission);
+    }
+    let cause = if call.reply_indeterminate() { Cause::AckIndeterminate } else { Cause::AckNotSent };
+    let parent = parent.as_ref().ok_or(Error::Admission)?;
+    let selected = state.selected_mut().ok_or(Error::Admission)?;
+    super::nested::quarantine_unclaimed_receive_parent(parent)?;
+    selected.quarantine(cause);
+    Ok(Some(cause))
+}
+
 /// The selected child whose acknowledged syscall is blocked by the shared page. A different
 /// pending Receive cannot authorize holder-only ingress while this parent remains parked.
 /// A restarted or cancelled child does not authorize holder ingress (#727 F1): its parent's
@@ -2865,7 +2906,7 @@ pub(crate) unsafe fn with_bound_receive_scope<T>(
     let parent = (&*core::ptr::addr_of!(CALLS))
         .iter()
         .flatten()
-        .filter_map(|row| row.receive_settlement.as_ref()?.parent.as_ref())
+        .filter_map(|row| selected(row)?.parent.as_ref())
         .find(|parent| parent.identity() == identity)
         .ok_or(Error::Admission)?;
     super::nested::with_receive_scope(parent, use_scope)
@@ -3185,7 +3226,7 @@ unsafe fn cancel_hosted_inner(
         }
         return Ok(());
     }
-    let receive = settling_receive(&mut row.receive_settlement)?;
+    let receive = cancelling_receive(&mut row.receive_settlement)?;
     let owner = owner();
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let stopped = row.call.as_ref().is_some_and(ExternalIngress::is_stopped);

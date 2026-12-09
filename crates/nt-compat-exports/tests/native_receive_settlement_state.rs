@@ -66,14 +66,16 @@ fn a_refused_settlement_stays_in_the_state() {
     assert!(!HOSTED.contains("unreachable!(\"a Receive child settles once"));
     let settling = function("settling_receive(");
     assert!(settling.contains("state.selected_mut().ok_or(Error::Admission)?"));
-    for finisher in [
-        "finish_acknowledged(row: &mut HostedCall)",
-        "restart_hosted(",
-        "cancel_hosted_inner(",
+    // Cancellation borrows through `cancelling_receive`, which lets a quarantined child's
+    // Call end with nothing to settle (#727 7d) and otherwise is `settling_receive`.
+    for (finisher, borrow) in [
+        ("finish_acknowledged(row: &mut HostedCall)", "settling_receive"),
+        ("restart_hosted(", "settling_receive"),
+        ("cancel_hosted_inner(", "cancelling_receive"),
     ] {
         let body = function(finisher);
         let take = body
-            .find("let receive = settling_receive(&mut row.receive_settlement)?;")
+            .find(&format!("let receive = {borrow}(&mut row.receive_settlement)?;"))
             .unwrap_or_else(|| panic!("{finisher} must borrow the Selected state first"));
         let finish = body
             .find("_with_settlement(&mut row.call")
