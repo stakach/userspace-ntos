@@ -7,6 +7,8 @@ use std::process::Command;
 
 const HOSTED: &str = include_str!("../../../components/ntos-executive/src/component_ingress_hosted.rs");
 const REFUSAL: &str = include_str!("../../../crates/nt-user-host/src/receive_boundary_refusal.rs");
+const SETTLEMENT_STATE: &str =
+    include_str!("../../../crates/nt-user-host/src/receive_settlement_state.rs");
 
 /// The real refusal vocabulary, bound to this fixture's lane and page errors.
 fn refusal_module() -> String {
@@ -43,7 +45,9 @@ fn selected_receive_does_not_consume_a_parked_child_below_an_active_page_holder(
     ].join("\n");
     let fixture = format!("{}\n{CASES}", SUPPORT
         .replace("/* NATIVE_BOUNDARY */", &boundary)
-        .replace("/* RECEIVE_BOUNDARY_REFUSAL */", &refusal_module()));
+        .replace("/* RECEIVE_BOUNDARY_REFUSAL */", &refusal_module())
+        .replace("/* RECEIVE_SETTLEMENT_STATE */",
+            SETTLEMENT_STATE.split_once("#[cfg(test)]").map_or(SETTLEMENT_STATE, |(m, _)| m)));
     let directory = std::env::temp_dir().join(format!(
         "nt-receive-page-claim-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -94,6 +98,9 @@ mod nt_user_host {
     pub mod receive_page_progress { pub use crate::ReceivePageProgressKey; }
     pub mod receive_boundary_refusal {
         /* RECEIVE_BOUNDARY_REFUSAL */
+    }
+    pub mod receive_settlement_state {
+        /* RECEIVE_SETTLEMENT_STATE */
     }
 }
 
@@ -201,7 +208,7 @@ mod hosted {
     #[derive(Clone, Copy, Eq, PartialEq)]
     enum Completion { Acknowledged }
     struct ReceiveSettlement {
-        transferred: bool, rejected: Option<()>,
+        state: nt_user_host::receive_settlement_state::ReceiveSettlementState<()>,
         parent: Option<nested::Parent>, barrier: nested::Barrier,
     }
     struct HostedCall { receive_settlement: Option<ReceiveSettlement>, completion: Option<Completion> }
@@ -224,7 +231,7 @@ mod hosted {
         unsafe {
             *core::ptr::addr_of_mut!(CALLS) = vec![Some(HostedCall {
                 receive_settlement: Some(ReceiveSettlement {
-                    transferred: false, rejected: None,
+                    state: nt_user_host::receive_settlement_state::ReceiveSettlementState::new(),
                     parent: Some(nested::Parent { reply: 79905, dispatch: 93 }),
                     barrier: nested::Barrier { reply: 79905, admission: 77 },
                 }), completion: Some(Completion::Acknowledged),
@@ -234,7 +241,7 @@ mod hosted {
     pub fn retained() -> bool {
         unsafe { (&*core::ptr::addr_of!(CALLS))[0].as_ref().is_some_and(|row|
             row.receive_settlement.as_ref().is_some_and(|receive|
-                !receive.transferred && receive.parent.is_some())) }
+                receive.state.is_selected() && receive.parent.is_some())) }
     }
     /* NATIVE_BOUNDARY */
 }
