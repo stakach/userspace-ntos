@@ -1147,6 +1147,26 @@ pub(crate) unsafe fn quarantine_claimed_receive_parent(
     Ok(())
 }
 
+/// The parked parent of a Receive child that can never settle (#727 7d). No page was claimed
+/// and no restore was permitted, so only the phase changes: the row keeps its physical hold,
+/// caller Reply, scope and parked page publication, and its lane stays NestedExecution. The
+/// handle stays with the child's quarantined settlement; nothing resumes or restores it.
+pub(crate) unsafe fn quarantine_unclaimed_receive_parent(
+    handle: &ParkedParentHandle,
+) -> Result<(), Error> {
+    let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
+        .get_mut(handle.index).and_then(Option::as_mut).ok_or(Error::Admission)?;
+    if !row_matches(handle, parent) || !parent.receive_child
+        || parent.phase != ParentPhase::Parked
+        || parent.claimed_receive.is_some() || parent.receive_restore.is_some()
+        || !parent.physical.held()
+    {
+        return Err(Error::Admission);
+    }
+    parent.phase = ParentPhase::Quarantined;
+    Ok(())
+}
+
 /// Borrow the exact claim while the Parent still owns it. A page refusal or uncertain write
 /// leaves the move-only claim in that row for quarantine rather than dropping it on the stack.
 pub(crate) unsafe fn with_restored_receive_page_claim<T>(

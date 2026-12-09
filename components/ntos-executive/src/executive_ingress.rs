@@ -559,6 +559,17 @@ unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool, blocking: bool) 
             && REPLY_MAIN_SLOT.load(Ordering::Relaxed) == reply_cptr
             && crate::root_reply_park::quarantine_current_hosted_reply()
         {
+            // A selected Receive child whose ACK was not delivered can never settle: its Reply
+            // is out of the slot now, so quarantine its settlement with its parked parent and
+            // stop letting it own the loop (#727 7d). A child that refuses stays selected and
+            // the receive below stops under its own receipt.
+            if let Ok(Some(cause)) = runtime::quarantine_unacknowledged_receive_child(reply_cptr) {
+                print_str(b"[receive-child-quarantine] reply=");
+                print_u64(reply_cptr);
+                print_str(b" cause=");
+                print_str(cause.name());
+                print_str(b"\n");
+            }
             return receive_waiting(0, blocking);
         }
         return ReceiveOutcome::RetainedFailure(ReceiveRetention::UndeliveredReply);

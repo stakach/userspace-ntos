@@ -16,6 +16,28 @@ pub enum ReceiveSettlementState<S> {
     Rejected(S),
     /// The outer boundary went to the root; the child no longer owns the loop.
     Transferred,
+    /// The child's Call cannot settle: its ACK was refused before any effect, or its result is
+    /// unknown. The Call, its Reply and the parked parent stay retained in their rows and are
+    /// never resumed; the child no longer owns the loop and the row is never recycled.
+    Quarantined(ReceiveQuarantineCause),
+}
+
+/// Why a selected child's settlement was quarantined.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReceiveQuarantineCause {
+    /// (A) The ACK was refused before any effect.
+    AckNotSent,
+    /// (B) The ACK was attempted and its result is unknown.
+    AckIndeterminate,
+}
+
+impl ReceiveQuarantineCause {
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::AckNotSent => b"ack-not-sent",
+            Self::AckIndeterminate => b"ack-indeterminate",
+        }
+    }
 }
 
 /// A transition the current state does not allow. Nothing changed.
@@ -31,7 +53,11 @@ impl<S> ReceiveSettlementState<S> {
 
     /// Whether the child still owns the root's loop: Selected or Rejected.
     pub fn is_selected(&self) -> bool {
-        !matches!(self, Self::Transferred)
+        matches!(self, Self::Selected | Self::Rejected(_))
+    }
+
+    pub fn is_quarantined(&self) -> bool {
+        matches!(self, Self::Quarantined(_))
     }
 
     pub fn is_rejected(&self) -> bool {
@@ -47,7 +73,8 @@ impl<S> ReceiveSettlementState<S> {
         matches!(self, Self::Selected)
     }
 
-    /// The only way to refuse a settlement: borrow the state while it is Selected.
+    /// The only way to refuse or quarantine a settlement: borrow the state while it is
+    /// Selected.
     pub fn selected_mut(&mut self) -> Option<SelectedReceive<'_, S>> {
         matches!(self, Self::Selected).then_some(SelectedReceive(self))
     }
@@ -70,6 +97,12 @@ impl<S> SelectedReceive<'_, S> {
     /// Keep the refused settlement; the child stays selected.
     pub fn reject(self, settlement: S) {
         *self.0 = ReceiveSettlementState::Rejected(settlement);
+    }
+
+    /// Quarantine a child whose Call cannot settle. Borrowed while Selected, so the
+    /// transition cannot fail after the caller's other rows have changed.
+    pub fn quarantine(self, cause: ReceiveQuarantineCause) {
+        *self.0 = ReceiveSettlementState::Quarantined(cause);
     }
 }
 

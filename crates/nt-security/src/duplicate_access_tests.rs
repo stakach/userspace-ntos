@@ -444,3 +444,49 @@ fn job_target_access_is_job_mapped_and_a_widened_job_duplicate_checks_its_descri
     let missing: DuplicateSecurity<Result<&[u8], u32>> = DuplicateSecurity::Job(Err(0xC000_0008));
     assert_eq!(missing.transpose().unwrap_err(), 0xC000_0008);
 }
+
+const DEBUG_OBJECT_WAIT_STATE_CHANGE: u32 = 0x0001;
+const DEBUG_OBJECT_ADD_REMOVE_PROCESS: u32 = 0x0002;
+
+#[test]
+fn debug_object_target_access_is_mapped_and_a_widened_duplicate_checks_its_descriptor() {
+    let descriptor = crate::assign_debug_object_security(
+        &primary(&AccessToken::system()),
+        None,
+        None,
+        ProcessorMode::KernelMode,
+        &mut SecurityAssignmentAudit::default(),
+    )
+    .unwrap();
+    let debug = DuplicateSecurity::DebugObject(descriptor.as_slice());
+    assert_eq!(
+        duplicate_access(&debug, DEBUG_OBJECT_WAIT_STATE_CHANGE, Some(GENERIC_READ)),
+        DuplicateAccess {
+            target: crate::DEBUG_OBJECT_GENERIC_MAPPING.generic_read,
+            widened: true,
+        }
+    );
+    assert!(duplicate_widening_without_subject(&debug, DEBUG_OBJECT_ADD_REMOVE_PROCESS).is_none());
+    let user = with_debug(AccessToken::user(3));
+    assert_eq!(
+        widen(
+            &user,
+            debug,
+            DEBUG_OBJECT_ADD_REMOVE_PROCESS,
+            ProcessorMode::UserMode
+        ),
+        DENIED
+    );
+    assert_eq!(
+        widen(
+            &AccessToken::system(),
+            debug,
+            DEBUG_OBJECT_ADD_REMOVE_PROCESS,
+            ProcessorMode::UserMode
+        ),
+        (0, DEBUG_OBJECT_ADD_REMOVE_PROCESS)
+    );
+    let missing: DuplicateSecurity<Result<&[u8], u32>> =
+        DuplicateSecurity::DebugObject(Err(0xC000_0008));
+    assert_eq!(missing.transpose().unwrap_err(), 0xC000_0008);
+}

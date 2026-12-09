@@ -38,3 +38,32 @@ fn a_transferred_child_cannot_be_refused() {
     assert!(state.selected_mut().is_none() && !state.can_settle());
     assert!(state.is_transferred());
 }
+
+/// #727 7d: a child whose ACK was refused or is indeterminate is quarantined. It stops owning
+/// the loop, can no longer settle, transfer or be quarantined again.
+#[test]
+fn a_quarantined_child_stops_owning_the_loop_and_never_settles() {
+    for cause in [ReceiveQuarantineCause::AckNotSent, ReceiveQuarantineCause::AckIndeterminate] {
+        let mut state = ReceiveSettlementState::<u8>::new();
+        state.selected_mut().expect("a new child is selected").quarantine(cause);
+        assert_eq!(state, ReceiveSettlementState::Quarantined(cause));
+        assert!(state.is_quarantined());
+        assert!(!state.is_selected(), "a quarantined child no longer gates the loop");
+        assert!(!state.is_rejected() && !state.is_transferred() && !state.can_settle());
+        assert!(state.selected_mut().is_none(), "a quarantine is recorded once");
+        assert_eq!(state.transfer(), Err(ReceiveSettlementStateError::NotSelected));
+        assert_eq!(state, ReceiveSettlementState::Quarantined(cause));
+    }
+}
+
+/// Only a Selected, unrefused child can be quarantined: a refused receipt or a transferred
+/// boundary is never replaced.
+#[test]
+fn only_a_selected_child_is_quarantined() {
+    let mut rejected = ReceiveSettlementState::new();
+    rejected.selected_mut().unwrap().reject(7u8);
+    assert!(rejected.selected_mut().is_none() && !rejected.is_quarantined());
+    let mut transferred = ReceiveSettlementState::<u8>::new();
+    transferred.transfer().unwrap();
+    assert!(transferred.selected_mut().is_none() && !transferred.is_quarantined());
+}

@@ -1643,6 +1643,54 @@ fn debug_object_handles_report_last_reference() {
 }
 
 #[test]
+fn a_debug_object_carries_its_inserted_descriptor_until_it_is_destroyed() {
+    const DESCRIPTOR: [u8; 20] = [1, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let mut pm = ProcessManager::new();
+    let object = pm.create_debug_object(0).unwrap();
+    assert_eq!(pm.debug_object_security(object), None);
+    pm.insert_debug_object_security(object, DESCRIPTOR.to_vec())
+        .unwrap();
+    assert_eq!(pm.debug_object_security(object), Some(&DESCRIPTOR[..]));
+    assert_eq!(
+        pm.insert_debug_object_security(object + 1, DESCRIPTOR.to_vec()),
+        Err(STATUS_INVALID_HANDLE)
+    );
+
+    pm.destroy_debug_object(object);
+    assert_eq!(pm.debug_object_security(object), None);
+    // A reused slot starts without the previous object's descriptor.
+    let reused = pm.create_debug_object(0).unwrap();
+    assert_eq!(pm.debug_object_security(reused), None);
+}
+
+#[test]
+fn closing_a_debug_object_detaches_its_debuggees_but_keeps_the_body() {
+    let mut pm = ProcessManager::new();
+    let debugger = pm.create_process("debugger.exe", None, None);
+    let debugger_thread = pm.create_thread(debugger, 0x1000, 0, true).unwrap();
+    let target = pm.create_process("target.exe", None, None);
+    pm.create_thread(target, 0x2000, 0, true).unwrap();
+    let object = pm.create_debug_object(0).unwrap();
+    pm.debug_active_process(
+        target,
+        object,
+        ClientId {
+            unique_process: debugger,
+            unique_thread: debugger_thread,
+        },
+    )
+    .unwrap();
+
+    // DbgkpCloseObject on the last handle of a permanent object: the debugger is gone, but the
+    // object body stays reachable by name.
+    assert_eq!(pm.close_debug_object(object), 1);
+    assert!(pm.debug_object(object).unwrap().debugger_inactive());
+    assert_eq!(pm.process_debug_port(target), None);
+    assert_eq!(pm.destroy_debug_object(object), 0);
+    assert!(pm.debug_object(object).is_none());
+}
+
+#[test]
 fn terminate_thread_handle_resolution_checks_identity_type_and_access() {
     const THREAD_TERMINATE: u32 = 0x0001;
     let mut pm = ProcessManager::new();

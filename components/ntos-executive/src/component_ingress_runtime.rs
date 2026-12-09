@@ -78,6 +78,7 @@ pub(crate) use hosted::{
     ReceiveSettlementBoundary, ReceiveChildObservation, RootReplyImportOutcome,
     receive_child_pending, receive_child_pending_exact, receive_child_is_current, receive_child_observation,
     child_ack_row, pending_receive_child, PendingReceiveChild,
+    quarantine_unacknowledged_receive_child,
     receive_child_delivery_allowed, with_bound_receive_scope,
 };
 pub(crate) use hosted::delivery_gate_snapshot;
