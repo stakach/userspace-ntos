@@ -32,7 +32,8 @@ fn nested_start_repeated_yields_return_to_the_exact_owner() {
         .0;
     let native_helper = &SCHEDULER[helper_start..drive_start];
     syn::parse_str::<syn::ItemEnum>(native_enum).expect("complete native iteration result");
-    syn::parse_str::<syn::ItemFn>(native_helper).expect("complete native receive operation");
+    // The receive operation and the member's owed-service retention it returns.
+    syn::parse_str::<syn::File>(native_helper).expect("complete native receive operation");
 
     let loop_start = SCHEDULER[drive_start..]
         .find("    while entered.result.scheduler_yielded {")
@@ -93,6 +94,14 @@ static CURRENT_REPLY: AtomicU64 = AtomicU64::new(START_REPLY);
 static RECEIVES: AtomicUsize = AtomicUsize::new(0);
 static HANDOFFS: AtomicUsize = AtomicUsize::new(0);
 static UNCERTAIN: AtomicBool = AtomicBool::new(false);
+static MEMBER: AtomicBool = AtomicBool::new(false);
+static SERVICES: AtomicUsize = AtomicUsize::new(0);
+static LANE_RUNNING: AtomicBool = AtomicBool::new(false);
+const SERVICE_EPOCH: u64 = 41;
+fn scheduler_service_epoch() -> u64 { SERVICE_EPOCH }
+mod executor {
+    pub fn on_turn_member() -> bool { super::MEMBER.load(super::Ordering::SeqCst) }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Route(u64);
@@ -101,7 +110,9 @@ struct Parent(u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Dispatch { route: Route, epoch: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SchedulerYieldStep { Service, Receive }
+struct Ticket(u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SchedulerYieldStep { Service, Restore(Ticket), Receive }
 impl SchedulerYieldStep {
     fn may_receive(self) -> bool { self == Self::Receive }
 }
@@ -127,7 +138,7 @@ struct EnteredPump {
 }
 struct PendingSchedulerYield {
     entered: EnteredPump, dispatch: Option<Dispatch>, origin: SchedulerYieldOrigin,
-    waiting_for_projection: bool, waiting_for_page: bool,
+    waiting_for_projection: bool, waiting_for_page: bool, service_epoch: u64,
 }
 enum HostedPumpRestore { SchedulerYieldRetained(PendingSchedulerYield), Uncertain(EnteredPump) }
 mod win32k_glue {
@@ -143,6 +154,7 @@ mod win32k_glue {
 struct ComponentSchedulerScope;
 impl ComponentSchedulerScope {
     fn service_irq_yield(&self, _bank: u64) -> Result<scsi_srb_pump_owner::SchedulerServiceSample, ()> {
+        SERVICES.fetch_add(1, Ordering::SeqCst);
         if REFUSE_SERVICE.load(Ordering::SeqCst) { Err(()) }
         else { Ok(scsi_srb_pump_owner::SchedulerServiceSample) }
     }
@@ -188,6 +200,15 @@ mod spawn_hosts {
         }
         pub fn current_reply(route: Route) -> Result<u64, ()> {
             (route == START_ROUTE).then(|| CURRENT_REPLY.load(Ordering::SeqCst)).ok_or(())
+        }
+        pub mod nested {
+            use super::super::super::super::super::*;
+            pub struct ParkedParent(u64);
+            impl ParkedParent { pub fn into_ticket(self) -> Ticket { Ticket(self.0) } }
+            /// The running lane, if any, is parked exactly once.
+            pub fn park_current() -> Result<Option<ParkedParent>, ()> {
+                Ok(LANE_RUNNING.swap(false, Ordering::SeqCst).then_some(ParkedParent(79_400)))
+            }
         }
     } } }
     pub fn component_pump_continue_receive_after_scheduler_service(
@@ -258,6 +279,9 @@ fn assert_exact_retained(
 }
 
 fn reset() {
+    MEMBER.store(false, Ordering::SeqCst);
+    SERVICES.store(0, Ordering::SeqCst);
+    LANE_RUNNING.store(false, Ordering::SeqCst);
     RECEIVES.store(0, Ordering::SeqCst);
     HANDOFFS.store(0, Ordering::SeqCst);
     UNCERTAIN.store(false, Ordering::SeqCst);
@@ -274,6 +298,36 @@ fn service_refusal_keeps_the_exact_start_and_parent_without_receiving() {
     );
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 0);
     assert_eq!(HANDOFFS.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn a_member_owes_roots_service_and_parks_its_running_lane() {
+    // #382 C': a driver-turn member never runs root's timer, IRQ or DPC service. It parks
+    // the running lane for root and retains the yield under the current service epoch.
+    reset();
+    MEMBER.store(true, Ordering::SeqCst);
+    LANE_RUNNING.store(true, Ordering::SeqCst);
+    let HostedPumpRestore::SchedulerYieldRetained(pending) = (unsafe { nested_start(true) })
+    else { panic!("a member's owed service must retain its exact yield") };
+    assert_eq!(SERVICES.load(Ordering::SeqCst), 0, "the member ran root's service");
+    assert_eq!(RECEIVES.load(Ordering::SeqCst), 0);
+    assert_eq!(HANDOFFS.load(Ordering::SeqCst), 0);
+    assert!(!LANE_RUNNING.load(Ordering::SeqCst), "the member left the lane running");
+    assert_eq!(pending.entered.step, SchedulerYieldStep::Restore(Ticket(79_400)));
+    assert_eq!(pending.entered.parent, Some(OUTER_PARENT));
+    assert_eq!(pending.entered.channel.reply_cap, START_REPLY);
+    assert_eq!(pending.origin, SchedulerYieldOrigin::ServiceRefused);
+    assert_eq!(pending.service_epoch, SERVICE_EPOCH);
+    assert_eq!(pending.dispatch, Some(Dispatch { route: START_ROUTE, epoch: 1_888 }));
+    // With no lane running nothing is parked: only the service is owed.
+    reset();
+    MEMBER.store(true, Ordering::SeqCst);
+    let HostedPumpRestore::SchedulerYieldRetained(pending) = (unsafe { nested_start(true) })
+    else { panic!("a member's owed service must retain its exact yield") };
+    assert_eq!(pending.entered.step, SchedulerYieldStep::Service);
+    assert_eq!(SERVICES.load(Ordering::SeqCst), 0);
+    assert_eq!(RECEIVES.load(Ordering::SeqCst), 0);
+    assert!(!UNCERTAIN.load(Ordering::SeqCst));
 }
 
 #[test]

@@ -16708,6 +16708,7 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         Progress::RecordedStep | Progress::InnerFilePending => FilePumpTurn::Retained,
         // The unrun step is back in its row; the next pass runs once a member is released.
         Progress::AwaitingMember => FilePumpTurn::Retained,
+        Progress::AwaitingRootService => FilePumpTurn::Retained,
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
         Progress::PendingRestore => FilePumpTurn::RetryableRestore,
         Progress::Blocked => FilePumpTurn::Blocked,

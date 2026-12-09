@@ -3,11 +3,14 @@
 //! A native SYSTEM WAL fold, a provider registry edit, a mutable-hive journal and a background
 //! snapshot holder each progress only from the root's outer loop unless a receive that retains
 //! a parent drives them in its own frame. This pass is the one ordered list of those steps,
-//! with their readiness predicates. Its host decides how a step brackets its global service
-//! call (the pump parks and restores its exact parent) and owns the step diagnostics.
+//! with their readiness predicates. It runs in a pump receive off a driver-turn member, and on
+//! root's own queued-callback park (#382 C'); only the pump has step diagnostics.
 
-use super::file_pump_diagnostic::Stage;
+use super::file_pump_diagnostic::{note_nested_progress, Stage, StageScope};
+use super::shared_ingress::owner::runtime;
 use super::shared_ingress::owner::runtime::nested::NestedRestoreTicket;
+use super::PumpChannel;
+use nt_component_suspension::peer_registry::PeerRoute;
 
 /// What one nested root progress pass did.
 pub(super) enum NestedRootProgress {
@@ -27,24 +30,67 @@ pub(super) enum NestedRootStop {
     RestoreRefused(Option<NestedRestoreTicket>),
 }
 
-/// How a pass's caller runs each global service call and records its steps.
-pub(super) trait NestedProgressHost {
-    /// A diagnostic scope held for one stage.
-    type StageGuard;
+/// Who runs a pass: a pump receive, with its channel and route for the step diagnostics, or
+/// root's own queued-callback park (#382 C'), which has neither. Both bracket a step's global
+/// service call the same way.
+#[derive(Clone, Copy)]
+pub(super) struct NestedProgressHost<'a> {
+    pump: Option<(&'a PumpChannel, PeerRoute)>,
+}
 
-    unsafe fn enter_stage(&self, stage: Stage) -> Self::StageGuard;
-    unsafe fn note_progress(&self, stage: Stage, progressed: bool);
-    /// Run one global service call with the host's own context out of its way, and put that
-    /// context back before returning.
-    unsafe fn bracket<R>(&self, service: impl FnOnce() -> R) -> Result<R, NestedRootStop>;
-    unsafe fn trace_fold(&self, event: &'static [u8]);
-    /// Whether the host has scheduler work of its own (background holder evidence only).
-    unsafe fn scheduler_work_pending(&self) -> bool;
-    unsafe fn trace_background_holder(&self, gates: (bool, bool, bool, bool), serviced: usize);
+impl<'a> NestedProgressHost<'a> {
+    pub(super) const fn pump(ch: &'a PumpChannel, route: PeerRoute) -> Self {
+        Self { pump: Some((ch, route)) }
+    }
+
+    pub(super) const fn root() -> Self {
+        Self { pump: None }
+    }
+
+    unsafe fn enter_stage(&self, stage: Stage) -> Option<StageScope> {
+        self.pump.and_then(|(ch, _)| StageScope::enter(ch, stage))
+    }
+
+    unsafe fn note_progress(&self, stage: Stage, progressed: bool) {
+        if let Some((ch, _)) = self.pump {
+            note_nested_progress(ch, stage, progressed);
+        }
+    }
+
+    unsafe fn trace_fold(&self, event: &'static [u8]) {
+        if let Some((_, route)) = self.pump {
+            super::shared_pump::trace_ps_create_event(event, route, 0, 0);
+        }
+    }
+
+    /// Whether the pump has scheduler work of its own (background holder evidence only).
+    unsafe fn scheduler_work_pending(&self) -> bool {
+        self.pump.is_some_and(|(ch, _)| super::pump_scheduler_work_bits(ch, false) != 0)
+    }
+
+    unsafe fn trace_background_holder(&self, gates: (bool, bool, bool, bool), serviced: usize) {
+        if let Some((ch, _)) = self.pump {
+            super::shared_pump::trace_background_holder_service(ch, gates, serviced);
+        }
+    }
+
+    /// Run one global service call with the running lane's exact parent parked (none when no
+    /// lane runs, as on root's own loop), and put that parent back before returning.
+    unsafe fn bracket<R>(&self, service: impl FnOnce() -> R) -> Result<R, NestedRootStop> {
+        let mut parent = match runtime::nested::park_current() {
+            Ok(parent) => parent,
+            Err(_) => return Err(NestedRootStop::Wall),
+        };
+        let result = service();
+        if runtime::nested::restore_or_retain(&mut parent).is_err() {
+            return Err(NestedRootStop::RestoreRefused(runtime::nested::claim_refused(&mut parent)));
+        }
+        Ok(result)
+    }
 }
 
 pub(super) unsafe fn nested_root_progress_pass(
-    host: &impl NestedProgressHost,
+    host: &NestedProgressHost<'_>,
 ) -> NestedRootProgress {
     // A native SYSTEM fold may finish its second physical slot while this IRP Receive
     // retains the parent Call. Release its exact CM checkpoint and reserve before a

@@ -95,6 +95,12 @@ pub(crate) fn member_release_epoch() -> u64 {
     local().member_releases.load(Ordering::Acquire)
 }
 
+/// Whether this executor is a driver-turn member running a root turn (#382 C'). Its worker loop
+/// publishes the turn's entry arguments only for the turn's duration.
+pub(crate) fn on_turn_member() -> bool {
+    !local().turn_park.load(Ordering::Acquire).is_null()
+}
+
 /// The turn's name in receipts.
 fn turn_name(turn: RootTurn) -> &'static [u8] {
     match turn {

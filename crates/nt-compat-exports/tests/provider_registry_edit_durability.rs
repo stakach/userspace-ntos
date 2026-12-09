@@ -122,7 +122,7 @@ fn a_provider_lane_is_woken_only_after_publication_and_never_twice() {
 
 #[test]
 fn a_nested_provider_pump_drives_the_mutable_hive_work_and_its_journal() {
-    assert!(SHARED_PUMP.contains("match nested_root_progress_pass(&PumpNestedHost { ch, route })"));
+    assert!(SHARED_PUMP.contains("match nested_root_progress_pass(&NestedProgressHost::pump(ch, route))"));
     assert!(NESTED_ROOT_PROGRESS.contains("mutable_hive_mutation_work::redrive_nested()"));
     assert!(NESTED_ROOT_PROGRESS.contains("service_mounted_native_mutable_hive_wal(id)"));
 }

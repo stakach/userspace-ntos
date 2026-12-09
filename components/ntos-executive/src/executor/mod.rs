@@ -39,11 +39,17 @@ pub(crate) use root_fault_supervisor::RootFaultSupervisor;
 pub(crate) use native_worker::{park_current_processor_number, ProcessorDispatch};
 #[cfg(feature = "executor-processor-number-route")]
 pub(crate) use native_worker::{
-    member_release_epoch, park_receive, ParkedReceive, ParkedReceiveOutcome, PumpTurnError,
+    member_release_epoch, on_turn_member, park_receive, ParkedReceive, ParkedReceiveOutcome,
+    PumpTurnError,
     PumpTurnSelector,
 };
 /// With no driver-turn pool no member is ever released.
 #[cfg(not(feature = "executor-processor-number-route"))]
 pub(crate) fn member_release_epoch() -> u64 {
     0
+}
+/// With no driver-turn pool root is the only executor.
+#[cfg(not(feature = "executor-processor-number-route"))]
+pub(crate) fn on_turn_member() -> bool {
+    false
 }

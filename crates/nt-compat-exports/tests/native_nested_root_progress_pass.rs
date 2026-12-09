@@ -84,8 +84,8 @@ fn the_pump_receive_delegates_to_the_pass_exactly_once() {
             "receive_or_park(",
         ],
     );
-    // The pump host keeps its exact park/restore bracket.
-    let bracket = body_of(PUMP, "    unsafe fn bracket<R>(");
+    // Every host keeps the exact park/restore bracket.
+    let bracket = body_of(PASS, "    unsafe fn bracket<R>(");
     ordered(
         bracket,
         &[

@@ -630,6 +630,9 @@ pub(super) unsafe fn park_queued_callback_root_receive(
         }
         *root_event_consumed = true;
     }
+    // Root owns the scheduler service and progress pass a driver-turn member's step owes
+    // (#382 C'): run them before this turn retries or blocks, then advance the epoch.
+    crate::spawn_hosts::service_root_for_parked_callback();
     // This retry remains inside the same root-event settlement loop. The
     // consumed marker must survive until a different ingress is received.
     if retry && queued_child_yield_owns_dispatch(&permit) {

@@ -57,7 +57,12 @@ struct Row {
     child_step: Option<crate::service_sec_image::NestedChildStep>,
     /// The row's wait below a quarantined File row was reported (#382 S3b).
     file_wait_reported: bool,
+    /// Consecutive retry turns that ended in the same scheduler yield (#382 C').
+    idle_retries: u64,
 }
+
+/// Retry turns into the same scheduler yield after which a row reports a parked idle stall.
+const IDLE_RETRY_STALL: u64 = 64;
 
 /// Why a row entered quarantine. Each cause is local and final: no native event follows it.
 #[derive(Clone, Copy)]
@@ -239,6 +244,9 @@ pub(crate) enum QueuedCallbackProgress {
     /// No driver-turn member was admissible: the unrun step is back in its row, and a
     /// member's release wakes the turn (#382 T3).
     AwaitingMember,
+    /// The row's retained yield owes root's scheduler service: no member turn ran, and root's
+    /// queued-callback park runs that service before it next retries (#382 C').
+    AwaitingRootService,
     /// The resumed child's effect is uncertain, or the returned callback's terminal was
     /// refused. The row keeps its claim, pump, Reply and parents for good, leaves root
     /// selection and fences only its own lane and older rows.
@@ -326,7 +334,7 @@ pub(super) unsafe fn claim(
         sequence, file_floor, claim: HostedWorkQueueClaim::dequeue(key, entry),
         admission: None,
         ndis: None, continuation: QueuedCallbackContinuation::new(), child_step: None,
-        file_wait_reported: false,
+        file_wait_reported: false, idle_retries: 0,
     });
     trace_queued_callback(1, index, sequence);
     true
@@ -856,14 +864,15 @@ pub(crate) unsafe fn trace_connect_callback_rows() {
         slot.as_ref().map(|row| (index, row)))
     {
         let physical = row.continuation.parked().and_then(|pump| pump.child_work_identity());
-        print_str(b"[connect-callback-row] index/sequence/pump/step/resuming/tcb/reply=");
+        print_str(b"[connect-callback-row] index/sequence/pump/step/resuming/tcb/reply/retries=");
         print_u64(index as u64); print_str(b"/");
         print_u64(row.sequence); print_str(b"/");
         print_u64(u64::from(row.continuation.parked().is_some())); print_str(b"/");
         print_u64(u64::from(row.child_step.is_some())); print_str(b"/");
         print_u64(u64::from(row.continuation.is_resuming())); print_str(b"/");
         print_u64(physical.map_or(0, |identity| identity.tcb)); print_str(b"/");
-        print_u64(physical.map_or(0, |identity| identity.reply_cap)); print_str(b"\n");
+        print_u64(physical.map_or(0, |identity| identity.reply_cap)); print_str(b"/");
+        print_u64(row.idle_retries); print_str(b"\n");
     }
 }
 
@@ -1097,7 +1106,7 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
     selector: QueuedCallbackSelector,
 ) -> QueuedCallbackProgress {
     let index = selector.claim.index;
-    let (floor, has_step, retry) = {
+    let (floor, has_step, retry, awaits_root_service) = {
         let rows = &*core::ptr::addr_of!(CLAIMS);
         let Some(row) = rows.get(index).and_then(Option::as_ref) else {
             return QueuedCallbackProgress::Blocked;
@@ -1106,15 +1115,21 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
             || exact_physical_identity(index, row) != Ok(selector.physical)
             || newer_row_fences(rows, row)
         { return QueuedCallbackProgress::Blocked; }
-        let retry = row.continuation.parked()
+        let parked = row.continuation.parked();
+        let retry = parked
             .is_some_and(component_scheduler::HostedPumpRestore::retryable_continuation);
-        (row.file_floor, row.child_step.is_some(), retry)
+        let awaits_root_service = parked
+            .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service);
+        (row.file_floor, row.child_step.is_some(), retry, awaits_root_service)
     };
     if crate::driver_launch::generic_file_pump_fences_after(floor) {
         return QueuedCallbackProgress::InnerFilePending;
     }
     if retry && has_step { return QueuedCallbackProgress::Blocked; }
     if !has_step && !retry { return QueuedCallbackProgress::AwaitingLocalChild; }
+    // A driver-turn member's yield still owes root's scheduler service: no member turn can
+    // move it until root's queued-callback park runs that service (#382 C').
+    if retry && awaits_root_service { return QueuedCallbackProgress::AwaitingRootService; }
     let (pump, step) = {
         let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
             .get_mut(index).and_then(Option::as_mut) else {
@@ -1149,9 +1164,34 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
         // The member keeps the pump with its kept run: the row stays resuming.
         StepTurn::Lost => return QueuedCallbackProgress::Blocked,
     };
-    match next {
+    let same_yield = retry && matches!(next,
+        component_scheduler::HostedPumpRestore::SchedulerYieldRetained(_));
+    let progress = match next {
         component_scheduler::HostedPumpRestore::Restored(pr) =>
             finish_returned_callback(selector, pr),
         retained => retain_result(selector, retained),
-    }
+    };
+    note_idle_retry(selector, same_yield);
+    progress
+}
+
+/// Count a retry turn that ended in the same scheduler yield; any other end resets the count.
+/// Past [`IDLE_RETRY_STALL`] the row reports a parked idle stall, bounded to the first eight
+/// and then powers of two (#382 C').
+unsafe fn note_idle_retry(selector: QueuedCallbackSelector, same_yield: bool) {
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
+        .get_mut(selector.claim.index).and_then(Option::as_mut)
+        .filter(|row| selector.claim.owns(row)) else { return };
+    row.idle_retries = if same_yield { row.idle_retries.saturating_add(1) } else { 0 };
+    if row.idle_retries <= IDLE_RETRY_STALL { return; }
+    let over = row.idle_retries - IDLE_RETRY_STALL;
+    if over > 8 && !over.is_power_of_two() { return; }
+    let route = row.continuation.parked()
+        .and_then(|pump| pump.child_work_identity())
+        .map_or(0, |identity| identity.route.badge());
+    print_str(b"[executor-turn] parked-idle-stall route=");
+    print_u64(route);
+    print_str(b" wait=idle retries=");
+    print_u64(row.idle_retries);
+    print_str(b"\n");
 }

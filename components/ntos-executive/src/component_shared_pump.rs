@@ -480,7 +480,7 @@ pub(super) fn ps_create_parent_progress() -> (u64, u64, u64) {
     )
 }
 
-fn trace_ps_create_event(stage: &[u8], route: PeerRoute, reply: u64, info: u64) {
+pub(super) fn trace_ps_create_event(stage: &[u8], route: PeerRoute, reply: u64, info: u64) {
     if PS_CREATE_RECEIVE_TRACE.load(Ordering::Relaxed) == 0 {
         return;
     }
@@ -856,7 +856,7 @@ unsafe fn inline_irq_work_pending() -> bool {
 
 /// Bounded evidence for the in-frame background holder service, with the three gates that
 /// would otherwise have had to fire for the outer loop to drive it.
-fn trace_background_holder_service(
+pub(super) fn trace_background_holder_service(
     ch: &PumpChannel,
     gates: (bool, bool, bool, bool),
     serviced: usize,
@@ -1176,49 +1176,6 @@ unsafe fn receive_or_park(
     }
 }
 
-/// The pump as a nested root progress host: each global service call runs with this receive's
-/// exact parent parked, and a refused restore keeps its ticket for the pump's own refusal.
-struct PumpNestedHost<'a> {
-    ch: &'a PumpChannel,
-    route: PeerRoute,
-}
-
-impl NestedProgressHost for PumpNestedHost<'_> {
-    type StageGuard = Option<StageScope>;
-
-    unsafe fn enter_stage(&self, stage: Stage) -> Option<StageScope> {
-        StageScope::enter(self.ch, stage)
-    }
-
-    unsafe fn note_progress(&self, stage: Stage, progressed: bool) {
-        note_nested_progress(self.ch, stage, progressed);
-    }
-
-    unsafe fn bracket<R>(&self, service: impl FnOnce() -> R) -> Result<R, NestedRootStop> {
-        let mut parent = match runtime::nested::park_current() {
-            Ok(parent) => parent,
-            Err(_) => return Err(NestedRootStop::Wall),
-        };
-        let result = service();
-        if runtime::nested::restore_or_retain(&mut parent).is_err() {
-            return Err(NestedRootStop::RestoreRefused(runtime::nested::claim_refused(&mut parent)));
-        }
-        Ok(result)
-    }
-
-    unsafe fn trace_fold(&self, event: &'static [u8]) {
-        trace_ps_create_event(event, self.route, 0, 0);
-    }
-
-    unsafe fn scheduler_work_pending(&self) -> bool {
-        pump_scheduler_work_bits(self.ch, false) != 0
-    }
-
-    unsafe fn trace_background_holder(&self, gates: (bool, bool, bool, bool), serviced: usize) {
-        trace_background_holder_service(self.ch, gates, serviced);
-    }
-}
-
 pub(super) unsafe fn receive(
     ch: &PumpChannel, route: PeerRoute, retained_seh: bool, serviced_scheduler_yield: bool,
     retain_busy: bool,
@@ -1304,14 +1261,17 @@ pub(super) unsafe fn receive(
         }
         // Root-global storage progress this receive's frame must drive while it retains its
         // parent: one authoritative pass, with this pump parking its exact parent per step.
-        match nested_root_progress_pass(&PumpNestedHost { ch, route }) {
-            NestedRootProgress::Progressed => continue,
-            NestedRootProgress::Idle => {}
-            NestedRootProgress::Stopped(NestedRootStop::Wall) => {
-                return PumpMessage::transport_wall();
-            }
-            NestedRootProgress::Stopped(NestedRootStop::RestoreRefused(ticket)) => {
-                return nested_restore_refusal(ticket);
+        // A driver-turn member never runs it: root's queued-callback park does (#382 C').
+        if !crate::executor::on_turn_member() {
+            match nested_root_progress_pass(&NestedProgressHost::pump(ch, route)) {
+                NestedRootProgress::Progressed => continue,
+                NestedRootProgress::Idle => {}
+                NestedRootProgress::Stopped(NestedRootStop::Wall) => {
+                    return PumpMessage::transport_wall();
+                }
+                NestedRootProgress::Stopped(NestedRootStop::RestoreRefused(ticket)) => {
+                    return nested_restore_refusal(ticket);
+                }
             }
         }
         let nested_file_ready = {
@@ -1604,6 +1564,16 @@ pub(super) unsafe fn receive(
                 return PumpMessage::transport_wall();
             }
         };
+        // A driver-turn member never receives as root (#382 C'). With no lane executing, root's
+        // own receive would take whatever arrives next, so the member ends its turn with the
+        // scheduler yield instead: root's queued-callback park runs the root-global work and
+        // retries this step on a member once it has serviced. Only a child-work channel (a
+        // queued callback's step) runs on a member and retains the yield for that retry.
+        if blocking && execution == nt_component_suspension::IngressExecutionOwner::Idle
+            && crate::executor::on_turn_member() && ch.child_work_capable
+        {
+            return PumpMessage::scheduler_yield();
+        }
         if trace_enclosed {
             if let Some(wait) = &enclosed_wait {
                 trace_enclosed_physical_receive(b"owner-admitted", wait, ch, route, blocking, 0, 0);

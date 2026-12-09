@@ -3038,6 +3038,40 @@ pub(crate) unsafe fn component_pump_continue_receive(
     component_pump_continue_receive_half(ch, previous, false, false)
 }
 
+/// Root's own scheduler service and nested root progress pass while a parked queued callback
+/// holds it (#382 C'): the timer, IRQ and DPC work and the root-global storage progress a
+/// driver-turn member owes and never runs. Each step brackets its service exactly as in a pump
+/// (with no running lane it parks nothing). Advancing the epoch afterwards lets an owed member
+/// service complete.
+pub(crate) unsafe fn service_root_for_parked_callback() {
+    {
+        let scope = crate::driver_launch::ComponentSchedulerScope::enter();
+        // As in `root_progress_pass`: a parent this service could not restore is root's.
+        drop(scope.service_irq_yield(0));
+    }
+    let progress = nested_root_progress::nested_root_progress_pass(
+        &nested_root_progress::NestedProgressHost::root());
+    crate::driver_launch::note_root_scheduler_service();
+    if let nested_root_progress::NestedRootProgress::Stopped(stop) = progress {
+        trace_root_progress_stop(&stop);
+    }
+}
+
+/// Bounded evidence that root's own progress pass stopped at a step; the step's work stays
+/// pending for its next pass.
+fn trace_root_progress_stop(stop: &nested_root_progress::NestedRootStop) {
+    static STOPS: AtomicU64 = AtomicU64::new(0);
+    let n = STOPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    crate::print_str(match stop {
+        nested_root_progress::NestedRootStop::Wall => b"[root-progress-pass] stopped=wall n=",
+        nested_root_progress::NestedRootStop::RestoreRefused(_) =>
+            b"[root-progress-pass] stopped=restore-refused n=",
+    });
+    crate::print_u64(n);
+    crate::print_str(b"\n");
+}
+
 /// Continue only the receive half after this invocation's scheduler has serviced IRQ/timer
 /// demand. The service pass retains the physical Call and Reply; no request is sent again.
 pub(crate) unsafe fn component_pump_continue_receive_after_scheduler_service(

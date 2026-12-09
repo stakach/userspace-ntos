@@ -144,7 +144,7 @@ fn completed_native_fold_can_advance_inside_the_active_irp_pump() {
         .expect("active component Receive pump");
     let body = &pump[start..];
     let loop_start = body.find("loop {").expect("retained Receive loop");
-    let pass_call = body.find("nested_root_progress_pass(&PumpNestedHost { ch, route })")
+    let pass_call = body.find("nested_root_progress_pass(&NestedProgressHost::pump(ch, route))")
         .expect("nested root progress under held parent");
     let next_message = body.find("runtime::next_message(route)")
         .expect("blocking Receive frontier");
@@ -171,7 +171,7 @@ fn overdue_wal_fold_progresses_at_nested_receive_boundary_without_timer_storm() 
 
     let pump = source("component_shared_pump.rs");
     let body = &pump[pump.find("pub(super) unsafe fn receive(").unwrap()..];
-    let pass_call = body.find("nested_root_progress_pass(&PumpNestedHost { ch, route })")
+    let pass_call = body.find("nested_root_progress_pass(&NestedProgressHost::pump(ch, route))")
         .expect("nested receiver must run the nested root progress pass");
     let next_message = body.find("runtime::next_message(route)")
         .expect("next blocking receive");
@@ -183,7 +183,7 @@ fn overdue_wal_fold_progresses_at_nested_receive_boundary_without_timer_storm() 
     let narrow = &pass[pass.find("let wal_fold_pending").unwrap()..fold];
     assert!(narrow.contains("host.bracket("),
         "the fold must run inside the host's park/restore bracket");
-    let host = &pump[pump.find("    unsafe fn bracket<R>(").unwrap()..];
+    let host = &pass[pass.find("    unsafe fn bracket<R>(").unwrap()..];
     let host = &host[..host.find("service()").unwrap()];
     assert!(host.contains("runtime::nested::park_current()"),
         "the fold must run with its physical Receive parent parked");

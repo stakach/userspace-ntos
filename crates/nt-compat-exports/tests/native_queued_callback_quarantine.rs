@@ -145,6 +145,8 @@ const QUEUE_ITEMS: &[&str] = &[
     "unsafe fn refuse_terminal(",
     "unsafe fn restore_unrun_step(",
     "pub(crate) unsafe fn resume_queued_callback_after_file_settlement(",
+    "const IDLE_RETRY_STALL",
+    "unsafe fn note_idle_retry(",
 ];
 
 const SERVICE_ITEMS: &[&str] = &[
@@ -265,7 +267,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 17 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 18 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -346,6 +348,7 @@ pub mod component_scheduler {
     pub(crate) use crate::scheduler_step::*;
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct PeerRoute(pub u64);
+    impl PeerRoute { pub fn badge(self) -> u64 { self.0 } }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct ChildWorkPhysicalIdentity {
         pub route: PeerRoute,
@@ -367,17 +370,32 @@ pub mod component_scheduler {
         ParkedDispatchWait { ready: bool, reply: u64, parent: Box<u64> },
         /// A child continuation whose retry is fenced for good: an identity, never retryable.
         ChildWorkUnretryable { identity: ChildWorkPhysicalIdentity, parent: Box<u64> },
+        /// A member's scheduler yield retained under root's service epoch (#382 C').
+        SchedulerYieldRetained(PendingYield),
     }
+    #[derive(Debug)]
+    pub struct PendingYield { epoch: u64, identity: ChildWorkPhysicalIdentity, parent: Box<u64> }
+    /// Root's scheduler-service epoch: advanced by root's queued-callback park.
+    pub static SERVICE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    /// How the next retry turns end: a renewed yield (the default) or needing a child step.
+    pub static RETRY_WAKES: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     impl HostedPumpRestore {
         pub fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
             match self {
                 Self::ChildWorkReady { identity, .. }
-                | Self::ChildWorkUnretryable { identity, .. } => Some(*identity),
+                | Self::ChildWorkUnretryable { identity, .. }
+                | Self::SchedulerYieldRetained(PendingYield { identity, .. }) => Some(*identity),
                 _ => None,
             }
         }
         pub fn retryable_continuation(&self) -> bool {
-            matches!(self, Self::ParkedDispatchWait { ready: true, .. })
+            matches!(self, Self::ParkedDispatchWait { ready: true, .. }
+                | Self::SchedulerYieldRetained(_))
+        }
+        pub fn awaits_root_service(&self) -> bool {
+            matches!(self, Self::SchedulerYieldRetained(PendingYield { epoch, .. })
+                if *epoch == SERVICE_EPOCH.load(std::sync::atomic::Ordering::Relaxed))
         }
         pub fn awaiting_own_wake(&self) -> bool {
             matches!(self, Self::ParkedDispatchWait { ready: false, .. })
@@ -409,14 +427,32 @@ pub mod component_scheduler {
             }),
             Some("unretryable") =>
                 return Ok(HostedPumpRestore::ChildWorkUnretryable { identity, parent }),
+            Some("scheduler-yield") => return Ok(HostedPumpRestore::SchedulerYieldRetained(
+                PendingYield {
+                    epoch: SERVICE_EPOCH.load(std::sync::atomic::Ordering::Relaxed),
+                    identity, parent,
+                })),
             Some(other) => panic!("unscripted stop {other}"),
             None => {}
         }
         Ok(HostedPumpRestore::Restored(PumpResult { reply_cap: identity.reply_cap, completed: true }))
     }
     pub unsafe fn retry_child_work(pump: HostedPumpRestore) -> HostedPumpRestore {
-        RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        pump
+        use std::sync::atomic::Ordering;
+        RETRIES.fetch_add(1, Ordering::Relaxed);
+        match pump {
+            // The member's receive is still idle: it yields again under the current epoch,
+            // unless a case scripts the retry to end needing its next child step instead.
+            HostedPumpRestore::SchedulerYieldRetained(PendingYield { identity, parent, .. }) =>
+                if RETRY_WAKES.load(Ordering::Relaxed) {
+                    HostedPumpRestore::ChildWorkReady { identity, parent }
+                } else {
+                    HostedPumpRestore::SchedulerYieldRetained(PendingYield {
+                        epoch: SERVICE_EPOCH.load(Ordering::Relaxed), identity, parent,
+                    })
+                },
+            pump => pump,
+        }
     }
 }
 
@@ -621,6 +657,8 @@ fn reset() {
     *component_scheduler::NEXT_STOP.lock().unwrap() = None;
     service_sec_image::NO_MEMBER.store(0, Ordering::Relaxed);
     service_sec_image::REFUSE.store(false, Ordering::Relaxed);
+    component_scheduler::SERVICE_EPOCH.store(0, Ordering::Relaxed);
+    component_scheduler::RETRY_WAKES.store(false, Ordering::Relaxed);
 }
 
 fn settled(settlement: ConnectPumpSettlement) -> &'static str {
@@ -1166,6 +1204,86 @@ fn a_refused_member_turn_keeps_the_step_and_never_runs_it_inline() {
         let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
         assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Parked);
         assert!(row.child_step.is_some());
+    }
+}
+
+fn expect_progress(progress: QueuedCallbackProgress, expected: &str) {
+    let name = match progress {
+        QueuedCallbackProgress::PendingRestore => "PendingRestore",
+        QueuedCallbackProgress::AwaitingRootService => "AwaitingRootService",
+        QueuedCallbackProgress::Blocked => "Blocked",
+        QueuedCallbackProgress::NeedsChild => "NeedsChild",
+        QueuedCallbackProgress::Completed => "Completed",
+        QueuedCallbackProgress::Fault(_) => "Fault",
+        QueuedCallbackProgress::Quarantined => "Quarantined",
+        QueuedCallbackProgress::InnerFilePending => "InnerFilePending",
+        QueuedCallbackProgress::AwaitingLocalChild => "AwaitingLocalChild",
+        QueuedCallbackProgress::AwaitingMember => "AwaitingMember",
+        QueuedCallbackProgress::RecordedStep => "RecordedStep",
+        QueuedCallbackProgress::TerminalFailure(_) => "TerminalFailure",
+    };
+    let out = OUT.lock().unwrap().clone();
+    assert_eq!(name, expected, "{out}");
+}
+
+/// #382 C': a member's idle receive retains a scheduler yield. Its retry starts no member turn
+/// until root's queued-callback park has run the service it owes (the epoch moved); each retry
+/// into the same yield is counted, and past the threshold the row reports a bounded stall.
+#[test]
+fn a_member_yield_retries_only_after_root_service_and_reports_a_bounded_stall() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let selector = park(Q, 79);
+        let step = service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+        assert!(matches!(record_queued_callback_child_step(selector, step),
+            QueuedCallbackProgress::RecordedStep));
+        *component_scheduler::NEXT_STOP.lock().unwrap() = Some("scheduler-yield");
+        expect_progress(resume_queued_callback_after_file_settlement(selector), "PendingRestore");
+        let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
+        assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Parked,
+            "the yield keeps the row Parked: it still owns the root");
+        let retry = match queued_callback_root_action() {
+            Some(QueuedCallbackRootAction::RetryRestore(retry)) => retry,
+            _ => panic!("the retained yield is the row's retry"),
+        };
+        let member_turns = || LOG.lock().unwrap().iter()
+            .filter(|event| *event == "member-turn").count();
+        assert_eq!(member_turns(), 1);
+
+        // No root service since the yield: no member turn.
+        expect_progress(resume_queued_callback_after_file_settlement(retry), "AwaitingRootService");
+        assert_eq!(member_turns(), 1, "the skipped retry started a member turn");
+        assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 0);
+
+        // Each root service lets exactly one retry turn run; each renews the same yield.
+        for turn in 1..=200u64 {
+            component_scheduler::SERVICE_EPOCH.fetch_add(1, Ordering::Relaxed);
+            expect_progress(resume_queued_callback_after_file_settlement(retry), "PendingRestore");
+            expect_progress(resume_queued_callback_after_file_settlement(retry), "AwaitingRootService");
+            let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().unwrap();
+            assert_eq!(row.idle_retries, turn);
+        }
+        assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 200);
+        assert_eq!(member_turns(), 201);
+        let out = OUT.lock().unwrap().clone();
+        let stalls = out.lines().filter(|line| line.starts_with("[executor-turn] parked-idle-stall"))
+            .collect::<Vec<_>>();
+        assert!(!out.contains("retries=64\n"), "{out}");
+        assert_eq!(stalls.first().copied(),
+            Some("[executor-turn] parked-idle-stall route=2 wait=idle retries=65"), "{out}");
+        // Bounded: the first eight past the threshold, then powers of two (80, 96, 128, 192).
+        assert_eq!(stalls.len(), 12, "{out}");
+        assert_eq!(stalls.last().copied(),
+            Some("[executor-turn] parked-idle-stall route=2 wait=idle retries=192"));
+
+        // A retry that ends anywhere else is progress: the count resets.
+        component_scheduler::RETRY_WAKES.store(true, Ordering::Relaxed);
+        component_scheduler::SERVICE_EPOCH.fetch_add(1, Ordering::Relaxed);
+        expect_progress(resume_queued_callback_after_file_settlement(retry), "NeedsChild");
+        let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().unwrap();
+        assert_eq!(row.idle_retries, 0);
+        assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Parked);
     }
 }
 

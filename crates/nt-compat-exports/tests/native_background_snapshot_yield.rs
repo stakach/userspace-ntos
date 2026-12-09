@@ -119,7 +119,7 @@ fn the_nested_frame_drives_the_background_holder_in_place() {
     assert!(run_frame(Frame { irp: false, kernel_irq_yield: false }, true).is_ok());
     // The nested root progress pass is the pump receive's in-frame storage progress.
     let receive = &PUMP[PUMP.find("pub(super) unsafe fn receive(").unwrap()..];
-    let pass_call = receive.find("nested_root_progress_pass(&PumpNestedHost { ch, route })")
+    let pass_call = receive.find("nested_root_progress_pass(&NestedProgressHost::pump(ch, route))")
         .expect("the pump receive runs the nested root progress pass");
     assert!(pass_call < receive.find("let nested_file_ready").unwrap());
     let wal = PASS.find("service_mounted_native_registry_wal(id)").expect("registry WAL section");
@@ -132,15 +132,15 @@ fn the_nested_frame_drives_the_background_holder_in_place() {
     let bracket = section.find("host.bracket(").unwrap();
     let service = section.find("service_mounted_native_background_holder()").unwrap();
     assert!(bracket < service, "the service runs inside the host's park/restore bracket");
-    // The pump host's bracket keeps the exact parent parked across the service.
-    let host = &PUMP[PUMP.find("    unsafe fn bracket<R>(").unwrap()..];
+    // The host's bracket keeps the exact parent parked across the service.
+    let host = &PASS[PASS.find("    unsafe fn bracket<R>(").unwrap()..];
     let host = &host[..host.find("\n    }\n").unwrap()];
     let park = host.find("runtime::nested::park_current()").unwrap();
     let service = host.find("service()").unwrap();
     let restore = host.find("runtime::nested::restore_or_retain(&mut parent)").unwrap();
     assert!(park < service && service < restore, "the exact parent stays parked across it");
     assert!(section.contains("host.trace_background_holder(gates, serviced)")
-        && PUMP.contains("trace_background_holder_service(self.ch, gates, serviced)"),
+        && PASS.contains("trace_background_holder_service(ch, gates, serviced)"),
         "the three gate values are logged");
     let block = include_str!("../../../components/ntos-executive/src/mounted_native_block.rs");
     let ready = block

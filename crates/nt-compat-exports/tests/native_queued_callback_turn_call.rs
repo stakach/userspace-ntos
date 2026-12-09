@@ -64,7 +64,7 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued-callback turn Call regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 17 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 18 passed"), "every case ran:\n{stdout}");
 }
 
 
@@ -243,7 +243,14 @@ mod spawn_hosts {
     pub(crate) mod shared_ingress {
         pub(crate) mod owner { pub(crate) use crate::runtime; }
     }
+    /// Root's scheduler service and progress pass for its parked callback (#382 C'): records
+    /// which effects had run when it ran.
+    pub(crate) unsafe fn service_root_for_parked_callback() {
+        let at = crate::effects();
+        crate::ROOT_SERVICES.lock().unwrap().push(at);
+    }
 }
+static ROOT_SERVICES: std::sync::Mutex<Vec<Vec<&'static str>>> = std::sync::Mutex::new(Vec::new());
 
 fn trace_handback_refusal(_: &[u8], _: u64, _: bool) {}
 fn trace_ingress_owner_refusal(cause: &[u8]) {
@@ -355,6 +362,22 @@ fn the_selected_receive_child_returns_under_the_callback_permit() {
     assert_eq!(effects, ["defer-queued", "receive"]);
     assert_eq!(result, QueuedCallbackPark::Turn(Turn::Next));
     assert!(consumed);
+}
+
+#[test]
+fn roots_callback_park_runs_the_owed_service_before_it_receives() {
+    // #382 C': root's park runs the scheduler service and progress pass a member's yield owes,
+    // after its own arrival is serviced and before it receives; an admitted Call returns first.
+    reset(false, false, false);
+    ROOT_SERVICES.lock().unwrap().clear();
+    let (_, _, effects) = park(TIMER_BADGE, 0, 0);
+    assert_eq!(effects, ["notification", "exact-turn", "receive"]);
+    assert_eq!(*ROOT_SERVICES.lock().unwrap(), [vec!["notification", "exact-turn"]]);
+    reset(false, false, false);
+    ROOT_SERVICES.lock().unwrap().clear();
+    let (result, _, _) = park(CALL_BADGE, NATIVE, 4);
+    assert_eq!(result, QueuedCallbackPark::Admit(ParkedTurn::QueuedCallback));
+    assert!(ROOT_SERVICES.lock().unwrap().is_empty(), "an admitted Call runs first");
 }
 
 #[test]
