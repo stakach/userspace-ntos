@@ -14,10 +14,10 @@ pub mod preload_catalog;
 mod start_device_admission;
 pub use add_device_child_wait::{AddDeviceChildAction, AddDeviceChildWait};
 pub use add_device_root_policy::{
-    parked_add_device_disposition, root_add_device_stop_action, FailedAddDevice,
-    ParkedAddDeviceDisposition, ParkedAddDeviceReadiness, RootAddDeviceStop,
-    RootAddDeviceStopAction, CM_PROB_FAILED_ADD, DN_HAS_PROBLEM, STATUS_UNSUCCESSFUL,
-    UNCERTAIN_ADD_DEVICE,
+    parked_add_device_disposition, parked_add_device_turn_action, root_add_device_stop_action,
+    FailedAddDevice, ParkedAddDeviceDisposition, ParkedAddDeviceReadiness,
+    ParkedAddDeviceTurnAction, RootAddDeviceStop, RootAddDeviceStopAction, CM_PROB_FAILED_ADD,
+    DN_HAS_PROBLEM, STATUS_UNSUCCESSFUL, UNCERTAIN_ADD_DEVICE,
 };
 pub use add_device_selection::{
     select_add_device_row, AddDeviceReadiness, AddDeviceSelection, AddDeviceSelectionEvidence,

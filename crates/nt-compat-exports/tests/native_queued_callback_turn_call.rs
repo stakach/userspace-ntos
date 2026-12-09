@@ -64,7 +64,7 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued-callback turn Call regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 15 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 17 passed"), "every case ran:\n{stdout}");
 }
 
 
@@ -131,10 +131,13 @@ struct State {
     add_device: bool,
     parks: u32,
     held: Option<ParkedTurn>,
+    held_defer_refused: bool,
+    untouched: bool,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     effects: Vec::new(), win32k_busy: false, owns_volume: false, child_selected: false,
     can_park: true, unsettled: true, delivery: 1, add_device: false, parks: 0, held: None,
+    held_defer_refused: false, untouched: false,
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -211,10 +214,22 @@ pub(crate) mod runtime {
         assert_eq!((reply, permit.0), (crate::CALL_REPLY, crate::CALLBACK));
         crate::effect("defer-queued"); Ok(())
     }
+    pub(crate) struct DeliveredCallWitness;
+    pub(crate) unsafe fn witness_delivered_badge(_: u64) -> Option<DeliveredCallWitness> {
+        Some(DeliveredCallWitness)
+    }
+    pub(crate) unsafe fn delivered_call_left_untouched(_: &DeliveredCallWitness) -> bool {
+        crate::effect("untouched?");
+        crate::state().untouched
+    }
     pub(crate) unsafe fn defer_hosted_delivery_for_held_owner(
         reply: u64, _: u64, permit: &crate::ParkedRootHeldOwnerPermit,
     ) -> Result<(), ()> {
         assert_eq!(reply, crate::CALL_REPLY);
+        if crate::state().held_defer_refused {
+            crate::effect("defer-held-refused");
+            return Err(());
+        }
         crate::effect(match permit.owner() {
             crate::ParkedTurn::QueuedCallback => "defer-held-queued",
             crate::ParkedTurn::ConnectPump => "defer-held-connect",
@@ -230,6 +245,16 @@ mod spawn_hosts {
     }
 }
 
+fn trace_handback_refusal(_: &[u8], _: u64, _: bool) {}
+fn trace_ingress_owner_refusal(cause: &[u8]) {
+    effect(if cause == b"changed-reply" { "owner-changed-reply" } else { "owner-refused" });
+}
+unsafe fn reject_hosted_ingress(
+    _: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit, _: &mut Message,
+) -> Turn {
+    effect("reject");
+    Turn::Next
+}
 unsafe fn receive(
     _: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit, _: u64,
     _: impl FnOnce() -> u64,
@@ -262,6 +287,8 @@ fn reset(win32k_busy: bool, owns_volume: bool, child_selected: bool) {
     state.delivery = 1;
     state.add_device = false;
     state.held = None;
+    state.held_defer_refused = false;
+    state.untouched = false;
 }
 /// A `Retained` settlement: the callback is unsettled but has no parkable root action.
 fn wait(delivery: u8, unsettled: bool) -> (QueuedCallbackPark, bool, Option<&'static [u8]>, Vec<&'static str>) {
@@ -362,7 +389,7 @@ fn a_retained_callback_cannot_receive_over_an_inexact_delivery() {
         let (result, _, reason, effects) = wait(delivery, true);
         assert_eq!(result, QueuedCallbackPark::Turn(Turn::Exit));
         assert_eq!(reason, Some(&b"retained-settlement-ingress-owner"[..]));
-        assert!(effects.is_empty());
+        assert_eq!(effects.len(), 1, "only the sub-cause is recorded: {effects:?}");
     }
     // With nothing delivered, the wait is the plain receive.
     assert_eq!(wait(0, true).3, ["receive"]);
@@ -422,6 +449,52 @@ fn a_held_connect_or_file_pump_returns_its_own_receive_child_to_its_row() {
         assert_eq!(effects, [defer, "receive"],
             "{held:?}: its settlement's own Receive child was admitted as a fresh Call");
         assert_eq!((result, consumed, reason), (QueuedCallbackPark::Turn(Turn::Next), true, None));
+    }
+}
+
+/// #382 S4e: a refused handback of a Call that provably stayed untouched rejects that one
+/// Call; a refusal with any partial effect still stops under its reason.
+#[test]
+fn a_refused_held_owner_handback_rejects_only_an_untouched_call() {
+    for (untouched, expected, reason) in [
+        (true, vec!["defer-held-connect-refused", "untouched?", "reject"], None),
+        (false, vec!["defer-held-connect-refused", "untouched?"],
+            Some(&b"retained-settlement-ingress-defer"[..])),
+    ] {
+        reset(false, false, true);
+        {
+            let mut state = state();
+            state.effects.clear();
+            state.can_park = false;
+            state.unsettled = false;
+            state.held = Some(ParkedTurn::ConnectPump);
+            state.held_defer_refused = true;
+            state.untouched = untouched;
+        }
+        let mut msg = Message { badge: CHILD_BADGE, mi: NATIVE, m0: 4, m1: 0, m2: 0, m3: 0 };
+        let mut ingress = Ingress { parked_turns: ParkedTurns { queued: QueuedTurn }, fault_ep: 10 };
+        let mut exit = LoopExit { stop: 0, stop_ssn: 0, reason: None };
+        let mut consumed = false;
+        let result = unsafe { wait_retained_settlement(
+            &mut msg, &mut ingress, &mut ExecNtHandler, &mut exit, &mut consumed, false,
+        ) };
+        let effects: Vec<&str> = effects().into_iter()
+            .map(|effect| if effect == "defer-held-refused" { "defer-held-connect-refused" } else { effect })
+            .collect();
+        assert_eq!(effects, expected, "untouched={untouched}");
+        assert_eq!(exit.reason, reason, "untouched={untouched}");
+        let turn = if untouched { Turn::Next } else { Turn::Exit };
+        assert_eq!(result, QueuedCallbackPark::Turn(turn));
+    }
+}
+
+#[test]
+fn a_retained_callback_names_why_an_inexact_delivery_stops() {
+    reset(false, false, false);
+    for (delivery, cause) in [(2, "owner-changed-reply"), (3, "owner-refused")] {
+        let (_, _, reason, effects) = wait(delivery, true);
+        assert_eq!(reason, Some(&b"retained-settlement-ingress-owner"[..]));
+        assert_eq!(effects, [cause], "the stop names its sub-cause");
     }
 }
 

@@ -18,7 +18,7 @@ use nt_user_host::processor_deferred_query::{DeferredProcessorQuery, ReadyProces
 use nt_user_host::thread_physical_placement::PlacementIdentity;
 use crate::spawn_hosts::shared_ingress::owner::runtime::{
     ProcessorDeferredTicket, park_processor_query, take_deferred_processor_query,
-    witness_processor_ingress, processor_park_left_no_effect,
+    witness_delivered_call, delivered_call_left_untouched,
     restore_deferred_processor_query, mark_deferred_processor_call_entry_intent,
     mark_deferred_processor_call_entered,
     demote_deferred_processor_before_call,
@@ -167,9 +167,9 @@ fn initial_preflight_block(stage: &'static [u8], ticket: ProcessorDeferredTicket
 pub(crate) unsafe fn park_current_processor_number(
     caller: HostedThreadRuntime,
 ) -> Result<ProcessorDeferredTicket, ProcessorDispatch> {
-    let witness = unsafe { witness_processor_ingress(caller.binding()) };
+    let witness = unsafe { witness_delivered_call(caller.binding()) };
     let refusal = || match witness {
-        Some(witness) if unsafe { processor_park_left_no_effect(&witness) } =>
+        Some(witness) if unsafe { delivered_call_left_untouched(&witness) } =>
             ProcessorDispatch::Refused,
         _ => ProcessorDispatch::RetainedFailure,
     };

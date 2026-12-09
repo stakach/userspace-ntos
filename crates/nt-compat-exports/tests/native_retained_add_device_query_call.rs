@@ -155,6 +155,11 @@ pub(crate) mod runtime {
         crate::LOCAL.reply_main_slot.store(0, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
+    pub(crate) struct DeliveredCallWitness;
+    pub(crate) unsafe fn witness_delivered_badge(_: u64) -> Option<DeliveredCallWitness> { None }
+    pub(crate) unsafe fn delivered_call_left_untouched(_: &DeliveredCallWitness) -> bool {
+        panic!("AddDevice owns this wait")
+    }
     pub(crate) enum CurrentUnexecutedHostedDelivery { None, Exact, ChangedReply, Refused }
     pub(crate) unsafe fn current_unexecuted_hosted_delivery(
         reply: u64, badge: u64,
@@ -177,6 +182,13 @@ mod spawn_hosts {
     }
 }
 
+fn trace_handback_refusal(_: &[u8], _: u64, _: bool) {}
+fn trace_ingress_owner_refusal(_: &[u8]) {}
+unsafe fn reject_hosted_ingress(
+    _: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit, _: &mut Message,
+) -> Turn {
+    panic!("AddDevice owns this wait")
+}
 unsafe fn receive(
     _: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit, _: u64,
     reply: impl FnOnce() -> u64,

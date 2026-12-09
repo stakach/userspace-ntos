@@ -106,7 +106,7 @@ fn a_non_child_arrival_is_handled_then_the_root_receives_again() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 5 passed"),
+        stdout.contains("test result: ok. 6 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -127,9 +127,9 @@ pub enum ReceiveChildRootEvent { Notification, SelectedChild, Unrelated }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Turn { Next, Exit }
 
-pub struct World { pub effects: Vec<String>, pub defer_ok: bool }
+pub struct World { pub effects: Vec<String>, pub defer_ok: bool, pub untouched: bool }
 thread_local! {
-    pub static WORLD: RefCell<World> = RefCell::new(World { effects: Vec::new(), defer_ok: true });
+    pub static WORLD: RefCell<World> = RefCell::new(World { effects: Vec::new(), defer_ok: true, untouched: false });
 }
 fn effect(what: String) { WORLD.with(|world| world.borrow_mut().effects.push(what)); }
 
@@ -137,6 +137,7 @@ pub struct Local { pub reply_main_slot: AtomicU64 }
 static LOCAL: Local = Local { reply_main_slot: AtomicU64::new(REPLY) };
 fn local() -> &'static Local { &LOCAL }
 
+fn trace_handback_refusal(_: &[u8], _: u64, _: bool) {}
 fn badge_has_delay_timer(badge: u64) -> bool { badge == TIMER_BADGE }
 fn hosted_irq_lines_from_badge(badge: u64) -> u64 { u64::from(badge == IRQ_BADGE) }
 /// A notification badge has no hosted binding.
@@ -177,6 +178,15 @@ pub mod runtime {
         assert_eq!(reply, crate::REPLY);
         if crate::WORLD.with(|world| world.borrow().defer_ok) { Ok(()) } else { Err(()) }
     }
+    pub struct DeliveredCallWitness(u64);
+    pub unsafe fn witness_delivered_badge(badge: u64) -> Option<DeliveredCallWitness> {
+        crate::effect(format!("witness {badge}"));
+        Some(DeliveredCallWitness(badge))
+    }
+    pub unsafe fn delivered_call_left_untouched(witness: &DeliveredCallWitness) -> bool {
+        crate::effect(format!("untouched? {}", witness.0));
+        crate::WORLD.with(|world| world.borrow().untouched)
+    }
 }
 pub mod spawn_hosts {
     pub mod shared_ingress { pub mod owner { pub use crate::runtime; } }
@@ -201,7 +211,13 @@ mod cases {
     fn arrive(badge: u64, rescan: bool, defer_ok: bool)
         -> (ControlFlow<Turn, u64>, u64, Option<&'static [u8]>, Vec<String>)
     {
-        WORLD.with(|world| *world.borrow_mut() = World { effects: Vec::new(), defer_ok });
+        arrive_untouched(badge, rescan, defer_ok, false)
+    }
+
+    fn arrive_untouched(badge: u64, rescan: bool, defer_ok: bool, untouched: bool)
+        -> (ControlFlow<Turn, u64>, u64, Option<&'static [u8]>, Vec<String>)
+    {
+        WORLD.with(|world| *world.borrow_mut() = World { effects: Vec::new(), defer_ok, untouched });
         let mut handler = ExecNtHandler;
         let mut lp = LoopState {
             msg: Message { badge, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0 },
@@ -239,17 +255,29 @@ mod cases {
     fn an_unrelated_call_returns_to_its_row_then_the_child_is_received() {
         let (flow, next, reason, effects) = arrive(CALL_BADGE, false, true);
         assert_eq!(flow, ControlFlow::Break(Turn::Next));
-        assert_eq!(effects, [format!("defer {CALL_BADGE}"), format!("receive {REPLY}")],
+        assert_eq!(effects, [format!("witness {CALL_BADGE}"), format!("defer {CALL_BADGE}"),
+            format!("receive {REPLY}")],
             "an unrelated Call ran while the Receive child was pending");
         assert_eq!((next, reason), (CHILD_BADGE, None));
     }
 
     #[test]
-    fn a_refused_return_stops_without_receiving_over_the_call() {
+    fn a_refused_return_with_a_partial_effect_stops_without_receiving_over_the_call() {
         let (flow, _, reason, effects) = arrive(CALL_BADGE, false, false);
         assert_eq!(flow, ControlFlow::Break(Turn::Exit));
         assert_eq!(reason, Some(&b"receive-child-unrelated-defer"[..]));
-        assert_eq!(effects, [format!("defer {CALL_BADGE}")]);
+        assert_eq!(effects, [format!("witness {CALL_BADGE}"), format!("defer {CALL_BADGE}"),
+            format!("untouched? {CALL_BADGE}")]);
+    }
+
+    /// #382 S4e: a refused return that provably left the Call untouched rejects that one
+    /// Call; the loop goes on and the pending child is still received first.
+    #[test]
+    fn a_refused_return_of_an_untouched_call_rejects_only_that_call() {
+        let (_, _, reason, effects) = arrive_untouched(CALL_BADGE, false, false, true);
+        assert_eq!(reason, None, "an untouched refused Call stopped the loop");
+        assert_eq!(effects, [format!("witness {CALL_BADGE}"), format!("defer {CALL_BADGE}"),
+            format!("untouched? {CALL_BADGE}"), "reject".to_string()]);
     }
 
     #[test]
