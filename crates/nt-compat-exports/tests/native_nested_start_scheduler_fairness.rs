@@ -57,8 +57,13 @@ fn nested_start_repeated_yields_return_to_the_exact_owner() {
         .expect("retained yield predicate") + impl_at;
     let awaits_end = SCHEDULER[awaits_at..].find("\n    }\n").expect("predicate end") + awaits_at + 7;
     let awaits = &SCHEDULER[awaits_at..awaits_end];
+    let retry_at = SCHEDULER[impl_at..].find("    pub(super) const fn retryable(&self) -> bool {")
+        .expect("retained yield retry gate") + impl_at;
+    let retry_end = SCHEDULER[retry_at..].find("\n    }\n").expect("retry gate end") + retry_at + 7;
+    let retryable = SCHEDULER[retry_at..retry_end]
+        .replace("pub(super) const fn retryable", "pub(crate) const fn retryable");
     let fixture = format!(
-        "{SUPPORT}\nimpl PendingSchedulerYield {{\n{awaits}\n}}\n{native_enum}\n{native_helper}\n{RUNNER}")
+        "{SUPPORT}\nimpl PendingSchedulerYield {{\n{awaits}\n{retryable}\n}}\n{native_enum}\n{native_helper}\n{RUNNER}")
         .replace("/* NATIVE_SERVICE_EPOCH */", service_epoch)
         .replace("/* NATIVE_SCHEDULER_LOOP */", native_loop);
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
@@ -111,6 +116,9 @@ static UNCERTAIN: AtomicBool = AtomicBool::new(false);
 static MEMBER: AtomicBool = AtomicBool::new(false);
 static SERVICES: AtomicUsize = AtomicUsize::new(0);
 static LANE_RUNNING: AtomicBool = AtomicBool::new(false);
+static PARK_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+static PARK_RETAINED: AtomicBool = AtomicBool::new(false);
+static PARK_REFUSED_NO_EFFECT: AtomicBool = AtomicBool::new(false);
 const SERVICE_EPOCH: u64 = 41;
 fn scheduler_service_epoch() -> u64 { SERVICE_EPOCH }
 mod executor {
@@ -129,11 +137,12 @@ struct Ticket(u64);
 enum SchedulerYieldStep { Service, Restore(Ticket), Receive }
 impl SchedulerYieldStep {
     fn may_receive(self) -> bool { self == Self::Receive }
+    const fn retryable(&self) -> bool { matches!(self, Self::Service | Self::Restore(_)) }
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReceiveResume { SchedulerService }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SchedulerYieldOrigin { ServiceRefused, PostReceive, NestedRestore }
+enum SchedulerYieldOrigin { ServiceRefused, PostReceive, NestedRestore, PhysicalParkRetained }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StartupKind { Source, Class }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -220,9 +229,23 @@ mod spawn_hosts {
             use super::super::super::super::super::*;
             pub struct ParkedParent(u64);
             impl ParkedParent { pub fn into_ticket(self) -> Ticket { Ticket(self.0) } }
-            /// The running lane, if any, is parked exactly once.
-            pub fn park_current() -> Result<Option<ParkedParent>, ()> {
-                Ok(LANE_RUNNING.swap(false, Ordering::SeqCst).then_some(ParkedParent(79_400)))
+            pub enum ServiceParkOutcome {
+                NoRunningLane, Parked(ParkedParent), RefusedNoEffect(()), Retained(()),
+            }
+            /// A retained park may already own the physical lane, unlike a no-effect refusal.
+            pub fn park_current_service() -> ServiceParkOutcome {
+                PARK_ATTEMPTS.fetch_add(1, Ordering::SeqCst);
+                if PARK_RETAINED.swap(false, Ordering::SeqCst) {
+                    LANE_RUNNING.store(false, Ordering::SeqCst);
+                    return ServiceParkOutcome::Retained(());
+                }
+                if PARK_REFUSED_NO_EFFECT.load(Ordering::SeqCst) {
+                    return ServiceParkOutcome::RefusedNoEffect(());
+                }
+                match LANE_RUNNING.swap(false, Ordering::SeqCst) {
+                    true => ServiceParkOutcome::Parked(ParkedParent(79_400)),
+                    false => ServiceParkOutcome::NoRunningLane,
+                }
             }
         }
     } } }
@@ -301,6 +324,9 @@ fn reset() {
     MEMBER.store(false, Ordering::SeqCst);
     SERVICES.store(0, Ordering::SeqCst);
     LANE_RUNNING.store(false, Ordering::SeqCst);
+    PARK_ATTEMPTS.store(0, Ordering::SeqCst);
+    PARK_RETAINED.store(false, Ordering::SeqCst);
+    PARK_REFUSED_NO_EFFECT.store(false, Ordering::SeqCst);
     RECEIVES.store(0, Ordering::SeqCst);
     HANDOFFS.store(0, Ordering::SeqCst);
     UNCERTAIN.store(false, Ordering::SeqCst);
@@ -347,6 +373,45 @@ fn a_member_owes_roots_service_and_parks_its_running_lane() {
     assert_eq!(SERVICES.load(Ordering::SeqCst), 0);
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 0);
     assert!(!UNCERTAIN.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_retained_member_park_keeps_the_exact_pump_reply_and_parent_without_replay() {
+    reset();
+    MEMBER.store(true, Ordering::SeqCst);
+    LANE_RUNNING.store(true, Ordering::SeqCst);
+    PARK_RETAINED.store(true, Ordering::SeqCst);
+    let HostedPumpRestore::SchedulerYieldRetained(pending) = (unsafe { nested_start(true) })
+    else { panic!("a physically retained park lost its exact pump") };
+    assert_eq!(pending.entered.route, Some(START_ROUTE));
+    assert_eq!(pending.entered.channel.tcb, 216_198);
+    assert_eq!(pending.entered.channel.reply_cap, START_REPLY);
+    assert_eq!(pending.entered.result.reply_cap, START_REPLY);
+    assert_eq!(pending.entered.parent, Some(OUTER_PARENT));
+    assert_eq!(pending.entered.step, SchedulerYieldStep::Service);
+    assert_eq!(pending.origin, SchedulerYieldOrigin::PhysicalParkRetained);
+    assert_eq!(pending.service_epoch, None);
+    assert!(!pending.retryable(), "an uncertain park has no safe replay ticket");
+    assert!(!pending.awaits_root_service(), "root service cannot authorize a receive");
+    assert_eq!(PARK_ATTEMPTS.load(Ordering::SeqCst), 1);
+    assert_eq!(SERVICES.load(Ordering::SeqCst), 0);
+    assert_eq!(RECEIVES.load(Ordering::SeqCst), 0);
+    assert_eq!(HANDOFFS.load(Ordering::SeqCst), 0);
+
+    // The same typed boundary must preserve the distinct no-effect retry authority.
+    reset();
+    MEMBER.store(true, Ordering::SeqCst);
+    LANE_RUNNING.store(true, Ordering::SeqCst);
+    PARK_REFUSED_NO_EFFECT.store(true, Ordering::SeqCst);
+    let HostedPumpRestore::SchedulerYieldRetained(refused) = (unsafe { nested_start(true) })
+    else { panic!("a no-effect refusal lost its exact pump") };
+    assert_eq!(refused.entered.parent, Some(OUTER_PARENT));
+    assert_eq!(refused.entered.channel.reply_cap, START_REPLY);
+    assert_eq!(refused.origin, SchedulerYieldOrigin::ServiceRefused);
+    assert!(refused.retryable());
+    assert!(refused.awaits_root_service());
+    assert!(LANE_RUNNING.load(Ordering::SeqCst));
+    assert_eq!(RECEIVES.load(Ordering::SeqCst), 0);
 }
 
 #[test]

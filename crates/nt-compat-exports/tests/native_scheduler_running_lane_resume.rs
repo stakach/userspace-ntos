@@ -117,8 +117,8 @@ struct PumpResult { scheduler_yielded: bool, reply_cap: u64, nested_restore_yiel
 enum SchedulerYieldStep { Service, Receive, Restore, Quarantined }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReceiveResume { SchedulerService, NestedRestore }
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum SchedulerYieldOrigin { ServiceRefused, PostReceive, NestedRestore }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SchedulerYieldOrigin { ServiceRefused, PostReceive, NestedRestore, PhysicalParkRetained }
 struct EnteredPump {
     channel: Channel,
     route: Option<Route>,
@@ -317,6 +317,29 @@ fn a_members_owed_service_waits_for_roots_service_epoch() {
     })), "root serviced: the owed step resumes as a new member turn's receive");
     assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 1);
     assert!(!UNCERTAIN.load(Ordering::SeqCst));
+}
+
+#[test]
+fn an_uncertain_physical_park_never_receives_even_after_a_root_epoch() {
+    reset(OWN_LANE);
+    MEMBER.store(true, Ordering::SeqCst);
+    let mut retained = pending(false);
+    retained.origin = SchedulerYieldOrigin::PhysicalParkRetained;
+    for _ in 0..2 {
+        let HostedPumpRestore::SchedulerYieldRetained(still_retained) =
+            (unsafe { native::resume_scheduler_yield(retained) }) else {
+                panic!("an uncertain physical park cannot enter Receive")
+            };
+        assert_eq!(still_retained.entered.route, Some(ROUTE));
+        assert_eq!(still_retained.entered.channel.reply_cap, REPLY);
+        assert_eq!(still_retained.entered.result.reply_cap, REPLY);
+        assert_eq!(still_retained.entered.parent, Some(PARENT));
+        assert_eq!(still_retained.origin, SchedulerYieldOrigin::PhysicalParkRetained);
+        assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 0);
+        assert!(!UNCERTAIN.load(Ordering::SeqCst));
+        SERVICE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        retained = still_retained;
+    }
 }
 
 #[test]

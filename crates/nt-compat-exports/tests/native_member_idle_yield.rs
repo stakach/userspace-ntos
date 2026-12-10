@@ -182,12 +182,12 @@ fn a_members_owed_service_completes_only_after_root_serviced() {
         &[
             "if !step.may_receive() {",
             "if crate::executor::on_turn_member() {",
-            "return SchedulerReceiveIteration::Retained(member_service_owed(EnteredPump {",
+            "return member_service_owed(EnteredPump {",
             "scope.service_irq_yield(channel.shared_va)",
         ],
     );
     let owed = body_of(SCHED, "unsafe fn member_service_owed(");
-    ordered(owed, &["runtime::nested::park_current()", "service_epoch: Some(scheduler_service_epoch())"]);
+    ordered(owed, &["runtime::nested::park_current_service()", "service_epoch: if origin == SchedulerYieldOrigin::PhysicalParkRetained {"]);
     assert!(!owed.contains("service_irq_yield"));
     // The retry completes the owed step only once root's epoch moved past the yield. A
     // root-retained yield owes nothing: the member's turn owes its Service step afresh.
@@ -212,9 +212,35 @@ fn a_members_owed_service_completes_only_after_root_serviced() {
         "the owed-service site and the predicate");
     assert_eq!(
         SCHED.matches("PendingSchedulerYield {").count(),
-        SCHED.matches("service_epoch: None,").count() + 5,
-        "the struct, its impl, the owed-service signature and site, and the destructure"
+        SCHED.matches("service_epoch: None,").count() + 4,
+        "the struct, its impl, the owed-service site, and the destructure"
     );
+}
+
+#[test]
+fn a_retained_member_park_quarantines_the_exact_pump_without_receive_or_replay() {
+    let owed = body_of(SCHED, "unsafe fn member_service_owed(");
+    ordered(owed, &[
+        "runtime::nested::park_current_service()",
+        "ServiceParkOutcome::Retained(_) =>",
+        "(SchedulerYieldStep::Service, SchedulerYieldOrigin::PhysicalParkRetained)",
+        "PendingSchedulerYield {",
+        "entered,",
+        "origin,",
+    ]);
+    assert!(!owed.contains("runtime::nested::park_current()"),
+        "the lossy park API cannot distinguish no-effect from retained");
+    let pending = body_of(SCHED, "impl PendingSchedulerYield {");
+    assert!(pending.contains("!matches!(self.origin, SchedulerYieldOrigin::PhysicalParkRetained)"));
+    let resume = body_of(SCHED, "unsafe fn resume_scheduler_yield_with_page(");
+    assert!(resume.contains("if pending.origin == SchedulerYieldOrigin::PhysicalParkRetained"));
+    let retry = body_of(SCHED, "pub(crate) fn retryable_continuation(&self) -> bool {");
+    assert!(retry.contains("Self::SchedulerYieldRetained(pending) => pending.retryable()"));
+    let owner = body_of(SCHED, "pub(crate) unsafe fn retry_refusal_owner(&self) -> RetryRefusalOwner {");
+    assert!(owner.contains("Self::SchedulerYieldRetained(pending) if !pending.retryable()"));
+    assert!(owner.contains("Owner::Unretryable"));
+    let row = body_of(QUEUE, "unsafe fn retain_result(");
+    assert!(row.contains("QuarantineCause::undrivable(&pump)"));
 }
 
 #[test]

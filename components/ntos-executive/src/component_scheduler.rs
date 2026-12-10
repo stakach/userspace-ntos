@@ -822,6 +822,9 @@ enum SchedulerYieldOrigin {
     ServiceRefused,
     PostReceive,
     NestedRestore,
+    /// The member's park entered an uncertain physical effect. Its exact pump and Reply stay
+    /// in the owner, but no ticket exists that could authorize another service or receive.
+    PhysicalParkRetained,
 }
 
 /// Observational continuation stage. The retained ticket is still owned by PendingSchedulerYield;
@@ -839,9 +842,11 @@ impl PendingSchedulerYield {
         self.service_epoch == Some(scheduler_service_epoch())
     }
     pub(super) const fn retryable(&self) -> bool {
-        self.entered.step.retryable() || self.waiting_for_projection || self.waiting_for_page
+        !matches!(self.origin, SchedulerYieldOrigin::PhysicalParkRetained)
+            && (self.entered.step.retryable() || self.waiting_for_projection || self.waiting_for_page)
     }
     pub(super) fn retry_progress(&self) -> Option<PendingSchedulerProgress> {
+        if self.origin == SchedulerYieldOrigin::PhysicalParkRetained { return None; }
         if self.waiting_for_projection || self.waiting_for_page { return None; }
         match self.entered.step {
             SchedulerYieldStep::Service => Some(PendingSchedulerProgress::Service),
@@ -851,7 +856,8 @@ impl PendingSchedulerYield {
     }
     /// The park was refused, so the lane was never held and still executes.
     const fn lane_running(&self) -> bool {
-        matches!(self.entered.step, SchedulerYieldStep::Service)
+        !matches!(self.origin, SchedulerYieldOrigin::PhysicalParkRetained)
+            && matches!(self.entered.step, SchedulerYieldStep::Service)
             && !self.waiting_for_projection
     }
 }
@@ -885,11 +891,11 @@ unsafe fn drive_scheduler_receive_once(
         trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 2, Some(result));
         // A driver-turn member never runs root's timer, IRQ or DPC work (#382 C').
         if crate::executor::on_turn_member() {
-            return SchedulerReceiveIteration::Retained(member_service_owed(EnteredPump {
+            return member_service_owed(EnteredPump {
                 channel: *channel, route: entered.route, caller: entered.caller,
                 parent: entered.parent.take(), result: *result, step: *step,
                 resume: ReceiveResume::SchedulerService, ordinals: entered.ordinals,
-            }));
+            });
         }
         let serviced = scope.service_irq_yield(channel.shared_va);
         if let (Some(owner), Ok(sample)) = (observed_owner, serviced.as_ref()) {
@@ -989,24 +995,35 @@ unsafe fn drive_scheduler_receive_once(
 /// A member's scheduler yield owes root's service. Park the running lane, if any, exactly as
 /// the service would, so root can receive while the turn is retained; leave the timer, IRQ and
 /// DPC work, and the restore, to root's queued-callback park and the epoch it advances.
-unsafe fn member_service_owed(mut entered: EnteredPump) -> PendingSchedulerYield {
+unsafe fn member_service_owed(mut entered: EnteredPump) -> SchedulerReceiveIteration {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
-    entered.step = match runtime::nested::park_current() {
+    use runtime::nested::ServiceParkOutcome;
+    let (step, origin) = match runtime::nested::park_current_service() {
         // No lane runs: nothing is held, the service alone is owed.
-        Ok(None) => SchedulerYieldStep::Service,
-        Ok(Some(parent)) => SchedulerYieldStep::Restore(parent.into_ticket()),
+        ServiceParkOutcome::NoRunningLane =>
+            (SchedulerYieldStep::Service, SchedulerYieldOrigin::ServiceRefused),
+        ServiceParkOutcome::Parked(parent) =>
+            (SchedulerYieldStep::Restore(parent.into_ticket()), SchedulerYieldOrigin::ServiceRefused),
         // The park was refused before any effect: the lane still runs, the service is owed.
-        Err(_) => SchedulerYieldStep::Service,
+        ServiceParkOutcome::RefusedNoEffect(_) =>
+            (SchedulerYieldStep::Service, SchedulerYieldOrigin::ServiceRefused),
+        // No restore ticket exists for a physical effect that may already have happened.
+        // Keep the complete entered pump in the owner, with no retry or receive authority.
+        ServiceParkOutcome::Retained(_) =>
+            (SchedulerYieldStep::Service, SchedulerYieldOrigin::PhysicalParkRetained),
     };
+    entered.step = step;
     let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
-    PendingSchedulerYield {
+    SchedulerReceiveIteration::Retained(PendingSchedulerYield {
         entered,
         dispatch,
-        origin: SchedulerYieldOrigin::ServiceRefused,
+        origin,
         waiting_for_projection: false,
         waiting_for_page: false,
-        service_epoch: Some(scheduler_service_epoch()),
-    }
+        service_epoch: if origin == SchedulerYieldOrigin::PhysicalParkRetained {
+            None
+        } else { Some(scheduler_service_epoch()) },
+    })
 }
 
 unsafe fn drive_entered_pump(
@@ -1266,6 +1283,9 @@ unsafe fn resume_scheduler_yield_with_page(
     mut root_page: Option<&mut crate::win32k_glue::RootMaintenanceReceivePage>,
 ) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    if pending.origin == SchedulerYieldOrigin::PhysicalParkRetained {
+        return HostedPumpRestore::SchedulerYieldRetained(pending);
+    }
     // A post-receive turn may still own its own running lane: its next scheduler service
     // parks that lane before the receive. The old refused-service and nested-restore paths
     // have no such witness, and a foreign running lane always keeps this owner retained.
