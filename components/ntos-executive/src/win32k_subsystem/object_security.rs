@@ -92,10 +92,12 @@ unsafe fn assign_from_descriptors(
     directory: Option<AssignmentDirectory<'_>>,
     object: u64,
     object_type: u64,
+    object_generation: u64,
 ) -> i32 {
     let packet = AssignmentPacket {
         object,
         object_type,
+        object_generation,
         access_state,
         parent,
         creator,
@@ -170,6 +172,11 @@ pub(super) extern "win64" fn assign_export(
         } else {
             None
         };
+        let Some(identity) = (*core::ptr::addr_of!(OBJ_TABLE)).identity(object)
+            .filter(|identity| identity.object_type == object_type)
+        else {
+            return STATUS_INVALID_HANDLE_I32;
+        };
         assign_from_descriptors(
             access_state,
             parent.as_ref().map(CapturedUserObjectSecurityDescriptor::as_slice),
@@ -177,6 +184,7 @@ pub(super) extern "win64" fn assign_export(
             None,
             object,
             object_type,
+            identity.generation,
         )
     }
 }
@@ -215,6 +223,7 @@ pub(super) unsafe fn assign_on_insert(object: u64) -> i32 {
         directory,
         identity.body,
         identity.object_type,
+        identity.generation,
     )
 }
 

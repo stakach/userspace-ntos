@@ -8108,20 +8108,31 @@ extern "win64" fn s_ob_create_object(
 unsafe fn object_attributes_create_name(
     object_attributes: u64,
 ) -> Result<Option<nt_object_manager::win32k_user_objects::UserObjectCreateName>, i32> {
-    use nt_object_manager::win32k_user_objects::{
-        UserObjectCreateName, USER_OBJECT_CREATE_NAME_MAX,
+    use nt_object_manager::win32k_user_objects::{UserObjectCreateName, USER_OBJECT_CREATE_NAME_MAX};
+    use nt_user_host::win32k_object_security::{classify_object_name_header, ObjectNameHeader};
+    let root = if object_attributes == 0 {
+        0
+    } else {
+        read_unaligned((object_attributes + 8) as *const u64)
     };
-    let Some((buffer, count)) = object_attributes_unicode_buffer(object_attributes) else {
+    let header = if object_attributes == 0 {
+        None
+    } else {
+        let object_name = read_unaligned((object_attributes + 0x10) as *const u64);
+        (object_name != 0).then(|| ObjectNameHeader {
+            length: read_unaligned(object_name as *const u16),
+            buffer: read_unaligned((object_name + 8) as *const u64),
+        })
+    };
+    let Some((buffer, count)) =
+        classify_object_name_header(root, header).map_err(|status| status as i32)?
+    else {
         return Ok(None);
     };
-    if count > USER_OBJECT_CREATE_NAME_MAX {
-        return Err(STATUS_INSUFFICIENT_RESOURCES_I32);
-    }
     let mut units = [0u16; USER_OBJECT_CREATE_NAME_MAX];
     for (index, unit) in units[..count].iter_mut().enumerate() {
         *unit = read_unaligned((buffer + (index * 2) as u64) as *const u16);
     }
-    let root = read_unaligned((object_attributes + 8) as *const u64);
     UserObjectCreateName::new(root, &units[..count])
         .map(Some)
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES_I32)

@@ -259,7 +259,7 @@ unsafe fn resolve_parent_descriptor(
     caller: NativeHandleCaller,
     directory: nt_user_host::win32k_object_security::AssignmentDirectory<'_>,
 ) -> Result<Vec<u8>, u32> {
-    let path = directory.ascii_path()?;
+    let path = directory.ascii_parent_path()?;
     crate::service_sec_image::registry_live_handler()?.created_object_parent_descriptor(
         caller,
         directory.root,

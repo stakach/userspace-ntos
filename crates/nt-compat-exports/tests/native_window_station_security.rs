@@ -47,6 +47,24 @@ fn create_retains_the_window_station_name_for_insert() {
 }
 
 #[test]
+fn malformed_nonnull_object_name_is_refused_instead_of_becoming_unnamed() {
+    // ObjectAttributes == NULL, ObjectName == NULL, and a zero-length name may be unnamed.
+    // A nonzero odd Length, a nonzero Length with NULL Buffer, and oversize must be errors;
+    // otherwise ObInsertObject omits the named object's parent-directory descriptor.
+    let create_name = body(WIN32K, "unsafe fn object_attributes_create_name(");
+    position(
+        &create_name,
+        "classify_object_name_header(root, header).map_err(|status| status as i32)?",
+    );
+    assert!(!create_name.contains("object_attributes_unicode_buffer(object_attributes)"));
+    // Other win32k ObjectAttributes probes intentionally retain their old permissive helper.
+    position(
+        &squash(WIN32K),
+        "unsafe fn object_attributes_unicode_buffer(",
+    );
+}
+
+#[test]
 fn insert_assigns_before_the_first_handle_and_a_refusal_consumes_the_creator_reference() {
     let insert = body(WIN32K, "extern \"win64\" fn s_ob_insert_object(");
     let assign = position(&insert, "object_security::assign_on_insert(object)");
@@ -70,14 +88,22 @@ fn insert_assignment_names_the_create_directory_as_the_inserting_thread() {
 #[test]
 fn root_resolves_the_parent_directory_before_policy() {
     let advance = squash(SUBJECT);
-    let resolve = position(&advance, "resolve_parent_descriptor(self.owner.caller, directory)");
+    let resolve = position(
+        &advance,
+        "resolve_parent_descriptor(self.owner.caller, directory)",
+    );
     let policy = position(&advance, "win32k_subsystem::object_security::assign(");
     assert!(resolve < policy);
+    position(&advance, "directory.ascii_parent_path()?");
     let parent = body(NAMESPACE, "pub(crate) fn created_object_parent_descriptor(");
-    let root = position(&parent, "self.native_directory_root_and_path(caller, root, path)?");
-    let directory = position(&parent, "self.obj_parent(path, root)");
+    let root = position(
+        &parent,
+        "self.native_directory_root_and_path(caller, root, parent_path)?",
+    );
+    let directory = position(&parent, "self.obj_resolve(parent_path, root)");
     let descriptor = position(&parent, "self.directory_security_descriptor(parent)?");
     assert!(root < directory && directory < descriptor);
+    assert!(!parent.contains("self.obj_parent("));
 }
 
 #[test]
