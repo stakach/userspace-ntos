@@ -299,3 +299,56 @@ fn a_failed_or_foreign_parse_result_is_not_admitted() {
     assert_eq!(store.admit_desktop_parse_result(NtStatus::OBJECT_NAME_EXISTS, 0x9000, true),
         Err(NtStatus::INVALID_PARAMETER));
 }
+
+#[test]
+fn create_name_is_pending_create_info_consumed_by_insert() {
+    let mut store = UserObjectStore::new();
+    let generation = store
+        .create(
+            ObKind::WindowStation,
+            WINSTA_TYPE,
+            0x5000,
+            Some(&[1, 2]),
+            UserObjectName::InteractiveWindowStation,
+            0,
+        )
+        .unwrap();
+    let units: alloc::vec::Vec<u16> = "WinSta0".encode_utf16().collect();
+    let name = UserObjectCreateName::new(0x44, &units).unwrap();
+    assert_eq!(
+        store.retain_create_name(0x5000, generation + 1, name),
+        Err(UserObjectError::Stale)
+    );
+    store.retain_create_name(0x5000, generation, name).unwrap();
+
+    let pending = store.pending_create_info(0x5000).unwrap();
+    assert_eq!(pending.identity.kind, ObKind::WindowStation);
+    assert_eq!(pending.creator, Some(&[1, 2][..]));
+    let retained = pending.name.unwrap();
+    assert_eq!((retained.root(), retained.units()), (0x44, &units[..]));
+
+    store.insert(0x5000).unwrap();
+    assert_eq!(
+        store.pending_create_info(0x5000),
+        None,
+        "insert consumes create info"
+    );
+    assert_eq!(
+        store.retain_create_name(0x5000, generation, name),
+        Err(UserObjectError::WrongState)
+    );
+}
+
+#[test]
+fn create_name_is_bounded_and_nonempty() {
+    assert_eq!(
+        UserObjectCreateName::new(0, &[]),
+        Err(UserObjectError::InvalidParameter)
+    );
+    let long = [u16::from(b'a'); USER_OBJECT_CREATE_NAME_MAX + 1];
+    assert_eq!(
+        UserObjectCreateName::new(0, &long),
+        Err(UserObjectError::Exhausted)
+    );
+    assert!(UserObjectCreateName::new(0, &long[..USER_OBJECT_CREATE_NAME_MAX]).is_ok());
+}

@@ -1,5 +1,12 @@
 # Lessons
 
+## Preserve ReactOS Empty Object-Name Semantics
+- `ObpCaptureObjectName` in `references/reactos/ntoskrnl/ob/oblife.c` accepts a non-null `UNICODE_STRING` with `Length == 0` as an empty captured name, even with a null Buffer. `ObInsertObject` then treats its null captured name buffer as unnamed (`obhandle.c`). Distinguish this valid empty case from odd nonzero length, nonzero length with null Buffer, and names beyond the provider's bounded capacity.
+- The same capture path rejects a null `ObjectName` pointer with a nonzero `RootDirectory` (`oblife.c:570-592`). Model root and name presence together; a non-null zero-length name remains valid and unnamed even when root is nonzero.
+- For a native boundary with shared permissive probes, add a focused pure classifier and behavioral tests before wiring the boundary. Keep unrelated probes' parsing behavior unchanged.
+- Check the native type initializer before inferring `SecurityRequired` from a hosted static's default fields. ReactOS `ExpWin32kInit` sets it for WindowStation and reuses the initializer for Desktop, so unnamed WindowStation insertion still requires security assignment.
+- Descriptor inheritance needs the resolved parent Directory, not an ASCII conversion of the final object leaf. Keep the leaf in UTF-16, convert only supported parent components, and validate absolute versus relative names against the supplied root.
+
 ## Clean Worktrees Without Losing Shared Git Objects
 - Before deleting an inactive worktree, check its source status, submodule status, open file handles, and whether any surviving submodule object store names it in `objects/info/alternates`. A clean checkout can still be an object source for another checkout.
 - If a removed alternate is already missing, restore reachable objects from an independent remote clone, verify `git fsck --connectivity-only`, then remove the dead alternate. A normal fetch can fail with unresolved deltas while it trusts the missing alternate.

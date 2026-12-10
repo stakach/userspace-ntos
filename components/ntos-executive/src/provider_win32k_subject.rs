@@ -63,8 +63,7 @@ pub(crate) unsafe fn submit_assign(
     generation: u64,
 ) -> Option<i32> {
     let _durable = allocator::enter_durable();
-    let max = nt_user_host::win32k_object_security::HEADER_LEN
-        + 2 * nt_user_host::win32k_object_security::MAX_DESCRIPTOR_LEN;
+    let max = nt_user_host::win32k_object_security::MAX_PACKET_LEN;
     if subject_id == 0 || packet == 0 || generation == 0
         || length < nt_user_host::win32k_object_security::HEADER_LEN as u64
         || length > max as u64
@@ -201,6 +200,29 @@ impl AssignWork {
                         return AssignStep::Progress;
                     }
                 };
+                // ObInsertObject's parent is the Directory its captured name resolves into,
+                // looked up in the creating caller's namespace before assignment.
+                let parent = match packet.directory {
+                    Some(directory) => {
+                        match resolve_parent_descriptor(self.owner.caller, directory) {
+                            Ok(parent) => Some(parent),
+                            Err(status) => {
+                                self.status = status as i32;
+                                self.phase = AssignPhase::ReadyReply;
+                                return AssignStep::Progress;
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                let packet = match parent.as_deref() {
+                    Some(parent) => nt_user_host::win32k_object_security::AssignmentPacket {
+                        parent: Some(parent),
+                        directory: None,
+                        ..packet
+                    },
+                    None => packet,
+                };
                 let projection = Some(Win32kSubjectProjection {
                     access_state: packet.access_state,
                     primary_token: 0,
@@ -231,6 +253,18 @@ impl AssignWork {
             AssignPhase::ReplyEntered => unreachable!(),
         }
     }
+}
+
+unsafe fn resolve_parent_descriptor(
+    caller: NativeHandleCaller,
+    directory: nt_user_host::win32k_object_security::AssignmentDirectory<'_>,
+) -> Result<Vec<u8>, u32> {
+    let path = directory.ascii_parent_path()?;
+    crate::service_sec_image::registry_live_handler()?.created_object_parent_descriptor(
+        caller,
+        directory.root,
+        &path,
+    )
 }
 
 pub(crate) unsafe fn redrive_assigns() -> bool {
