@@ -32,6 +32,52 @@ pub const USER_OBJECT_CAPACITY: usize = 64;
 pub const OB_SECURITY_DESCRIPTOR_MAX: usize = 1024;
 /// Generations travel in 32 bits on the provider broker wire.
 pub const USER_OBJECT_GENERATION_MAX: u64 = u32::MAX as u64;
+/// Maximum UTF-16 units of one captured ObjectAttributes name.
+pub const USER_OBJECT_CREATE_NAME_MAX: usize = 128;
+
+/// The ObjectAttributes `(RootDirectory, ObjectName)` that `ObCreateObject` captured and
+/// `ObInsertObject` resolves to the object's parent Directory (`ob/obhandle.c:3096,3183`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UserObjectCreateName {
+    root: u64,
+    len: usize,
+    units: [u16; USER_OBJECT_CREATE_NAME_MAX],
+}
+
+impl UserObjectCreateName {
+    pub fn new(root: u64, units: &[u16]) -> Result<Self, UserObjectError> {
+        if units.is_empty() {
+            return Err(UserObjectError::InvalidParameter);
+        }
+        if units.len() > USER_OBJECT_CREATE_NAME_MAX {
+            return Err(UserObjectError::Exhausted);
+        }
+        let mut name = Self {
+            root,
+            len: units.len(),
+            units: [0; USER_OBJECT_CREATE_NAME_MAX],
+        };
+        name.units[..units.len()].copy_from_slice(units);
+        Ok(name)
+    }
+
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    pub fn units(&self) -> &[u16] {
+        &self.units[..self.len]
+    }
+}
+
+/// What a created-but-not-inserted object holds for `ObInsertObject`'s security assignment.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct UserObjectPendingCreate<'a> {
+    pub identity: UserObjectIdentity,
+    /// The captured ObjectAttributes descriptor, if any.
+    pub creator: Option<&'a [u8]>,
+    pub name: Option<&'a UserObjectCreateName>,
+}
 
 /// The names this provider resolves without a namespace directory. A name is visible only
 /// while its object is inserted and has at least one handle.
@@ -89,6 +135,8 @@ struct Entry {
     handle_attributes: u32,
     security_len: usize,
     security: [u8; OB_SECURITY_DESCRIPTOR_MAX],
+    /// Create information `ObInsertObject` consumes; `None` once inserted or when unnamed.
+    create_name: Option<UserObjectCreateName>,
 }
 
 impl Entry {
@@ -198,6 +246,7 @@ impl UserObjectStore {
             handle_attributes,
             security_len: 0,
             security: [0; OB_SECURITY_DESCRIPTOR_MAX],
+            create_name: None,
         };
         if let Some(descriptor) = descriptor {
             entry.set_security_descriptor(descriptor);
@@ -227,7 +276,33 @@ impl UserObjectStore {
         let entry = self.entries[index].as_mut().ok_or(UserObjectError::Unknown)?;
         entry.inserted = true;
         entry.handle_count = 1;
+        entry.create_name = None;
         Ok((entry.identity, entry.handle_attributes))
+    }
+
+    /// Retain the ObjectAttributes name `ObCreateObject` captured for exactly this created body.
+    pub fn retain_create_name(
+        &mut self,
+        body: u64,
+        generation: u64,
+        name: UserObjectCreateName,
+    ) -> Result<(), UserObjectError> {
+        let entry = self.exact_mut(body, generation)?;
+        if entry.inserted {
+            return Err(UserObjectError::WrongState);
+        }
+        entry.create_name = Some(name);
+        Ok(())
+    }
+
+    /// The create information of a body that has not been inserted yet.
+    pub fn pending_create_info(&self, body: u64) -> Option<UserObjectPendingCreate<'_>> {
+        let entry = self.entry(body).filter(|entry| !entry.inserted)?;
+        Some(UserObjectPendingCreate {
+            identity: entry.identity,
+            creator: entry.security_descriptor(),
+            name: entry.create_name.as_ref(),
+        })
     }
 
     /// A new handle to an inserted object that also takes its own pointer reference
