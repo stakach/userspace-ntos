@@ -1,0 +1,363 @@
+//! A parked queued callback must service a due wait owned by its exact member route.
+
+use std::process::Command;
+
+const SPAWN: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
+const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+const POLICY: &str =
+    include_str!("../../nt-component-suspension/src/queued_callback_continuation.rs");
+
+fn function(source: &str, signature: &str) -> String {
+    let start = source.find(signature).expect("production root service");
+    let body = start + source[start..].find('{').expect("function body");
+    let mut depth = 0;
+    for (offset, byte) in source.as_bytes()[body..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return source[start..=body + offset].to_owned();
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated root service")
+}
+
+#[test]
+fn parked_callback_services_its_due_member_wait_before_retry() {
+    let root = function(
+        SPAWN,
+        "pub(crate) unsafe fn service_root_for_parked_callback(",
+    );
+    let fixture = format!(
+        r#"
+use std::sync::atomic::{{AtomicBool, AtomicU64, Ordering}};
+
+static DUE: AtomicBool = AtomicBool::new(false);
+static WAKE_CALLS: AtomicU64 = AtomicU64::new(0);
+static COMPLETE: AtomicBool = AtomicBool::new(true);
+
+pub(crate) struct ParkedCallbackRootService {{
+    pub(crate) scheduler_completed: bool,
+    pub(crate) worked: bool,
+}}
+
+struct Sample;
+impl Sample {{ fn is_empty(&self) -> bool {{ true }} }}
+mod driver_launch {{
+    pub type QueuedCallbackSelector = u64;
+    pub type QueuedCallbackRootAction = u64;
+    pub struct ComponentSchedulerScope;
+    impl ComponentSchedulerScope {{
+        pub fn enter() -> Self {{ Self }}
+        pub unsafe fn service_irq_yield(&self, _: u64) -> Result<crate::Sample, ()> {{
+            if crate::COMPLETE.load(crate::Ordering::SeqCst) {{ Ok(crate::Sample) }}
+            else {{ Err(()) }}
+        }}
+    }}
+    pub unsafe fn service_queued_callback_owner_due_wait(
+        selector: QueuedCallbackSelector, action: QueuedCallbackRootAction,
+    ) -> u64 {{
+        assert_eq!(selector, 42);
+        assert_eq!(action, 7);
+        crate::WAKE_CALLS.fetch_add(1, crate::Ordering::SeqCst);
+        u64::from(crate::DUE.swap(false, crate::Ordering::SeqCst))
+    }}
+}}
+mod nested_root_progress {{
+    pub enum NestedRootProgress {{ Progressed, Idle, Stopped(()) }}
+    pub struct NestedProgressHost;
+    impl NestedProgressHost {{ pub fn root() -> Self {{ Self }} }}
+    pub unsafe fn nested_root_progress_pass(_: &NestedProgressHost) -> NestedRootProgress {{
+        NestedRootProgress::Idle
+    }}
+}}
+fn trace_root_progress_stop(_: &()) {{}}
+mod writable_fs {{ pub mod volume_owner {{ pub fn owns_volume() -> bool {{ false }} }} }}
+mod shared_ingress {{ pub mod owner {{ pub mod runtime {{
+    pub unsafe fn service_autonomous() -> Result<bool, ()> {{ Ok(false) }}
+}} }} }}
+
+{root}
+
+#[test]
+fn due_wait_completes_one_member_service_without_general_timer_work() {{
+    WAKE_CALLS.store(0, Ordering::SeqCst);
+    COMPLETE.store(true, Ordering::SeqCst);
+    DUE.store(true, Ordering::SeqCst);
+    let service = unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
+    assert!(service.scheduler_completed);
+    assert!(service.worked, "the exact member's due wait was skipped");
+    assert_eq!(WAKE_CALLS.load(Ordering::SeqCst), 1);
+}}
+
+#[test]
+fn refused_scheduler_service_cannot_wake_a_member_wait() {{
+    WAKE_CALLS.store(0, Ordering::SeqCst);
+    COMPLETE.store(false, Ordering::SeqCst);
+    DUE.store(true, Ordering::SeqCst);
+    let service = unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
+    assert!(!service.scheduler_completed);
+    assert_eq!(WAKE_CALLS.load(Ordering::SeqCst), 0);
+    assert!(DUE.load(Ordering::SeqCst));
+}}
+"#
+    );
+    let directory = std::env::temp_dir().join(format!(
+        "nt-queued-callback-due-wait-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _remove = Remove(directory.clone());
+    let input = directory.join("fixture.rs");
+    let binary = directory.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let compiled = Command::new("rustc")
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "native due-wait fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run = Command::new(&binary)
+        .arg("--test-threads=1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "native due-wait regression:\n{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+#[test]
+fn exact_due_wait_keeps_foreign_and_uncertain_replies_owned() {
+    let owner = function(DRIVER, "fn hosted_driver_wait_owner(");
+    let drain = function(DRIVER, "unsafe fn hosted_driver_wait_wake_due_inner(");
+    let redrive = function(
+        DRIVER,
+        "unsafe fn hosted_driver_wait_redrive_selected_for_owner(",
+    );
+    let scoped = function(
+        DRIVER,
+        "pub(crate) unsafe fn service_queued_callback_owner_due_wait(",
+    );
+    let selection = function(POLICY, "pub fn oldest_due_owned_wait<");
+    let fixture = format!(
+        r#"
+use std::sync::atomic::{{AtomicBool, AtomicU64, Ordering}};
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct Route {{ badge: u64, generation: u64 }}
+type HostedDriverWaitOwner = (Route, u64, u64);
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct QueuedCallbackSelector {{ owner: HostedDriverWaitOwner, claim: u64 }}
+impl QueuedCallbackSelector {{ fn wait_owner(self) -> HostedDriverWaitOwner {{ self.owner }} }}
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum QueuedCallbackRootAction {{
+    NeedsChild(QueuedCallbackSelector), ResumeRecordedStep(QueuedCallbackSelector),
+    RetryRestore(QueuedCallbackSelector), Done,
+}}
+#[derive(Clone, Copy)]
+struct Shared {{ route: Route, dispatch: u64 }}
+#[derive(Clone, Copy)]
+struct Deadline(u64);
+impl Deadline {{
+    fn is_due(self, now: nt_time::TimeSnapshot) -> bool {{ self.0 <= now.monotonic_100ns }}
+    fn ordering_key(self, _: nt_time::TimeSnapshot) -> i128 {{ self.0 as i128 }}
+}}
+struct HostedDriverRawWaiter {{
+    shared: Shared, reply_cap: u64, sequence: u64, deadline: Deadline,
+    wake_status: Option<i32>, reply_retry_at: u64, api_multiple: bool,
+    token: u64, reply_entered: bool,
+}}
+mod nt_time {{
+    #[derive(Clone, Copy)]
+    pub struct TimeSnapshot {{ pub monotonic_100ns: u64 }}
+}}
+mod nt_component_suspension {{
+    {selection}
+}}
+static mut HOSTED_DRIVER_WAITERS: Option<Vec<HostedDriverRawWaiter>> = None;
+static NOW: AtomicU64 = AtomicU64::new(0);
+static ROOT_ACTION: AtomicU64 = AtomicU64::new(0);
+static FAIL_ONCE: AtomicBool = AtomicBool::new(true);
+static REPLY_ENTERS: AtomicU64 = AtomicU64::new(0);
+static ACKS: AtomicU64 = AtomicU64::new(0);
+static TIMEOUTS: AtomicU64 = AtomicU64::new(0);
+unsafe fn hosted_driver_waiters_mut() -> &'static mut Vec<HostedDriverRawWaiter> {{
+    (*std::ptr::addr_of_mut!(HOSTED_DRIVER_WAITERS)).as_mut().unwrap()
+}}
+fn nt_time_snapshot() -> nt_time::TimeSnapshot {{
+    nt_time::TimeSnapshot {{ monotonic_100ns: NOW.load(Ordering::SeqCst) }}
+}}
+unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootAction> {{
+    let current = QueuedCallbackSelector {{
+        owner: (Route {{ badge: 20, generation: 2 }}, 7, 45),
+        claim: if ROOT_ACTION.load(Ordering::SeqCst) == 2 {{ 99 }} else {{ 42 }},
+    }};
+    match ROOT_ACTION.load(Ordering::SeqCst) {{
+        1 | 2 => Some(QueuedCallbackRootAction::NeedsChild(current)),
+        3 => Some(QueuedCallbackRootAction::RetryRestore(current)),
+        4 => Some(QueuedCallbackRootAction::Done),
+        _ => None,
+    }}
+}}
+const STATUS_TIMEOUT_I32: i32 = 0x102;
+fn record_hosted_driver_wait_timeout(_: bool) {{ TIMEOUTS.fetch_add(1, Ordering::SeqCst); }}
+fn record_hosted_driver_wait_wake_error(_: bool) {{}}
+unsafe fn reply_hosted_driver_waiter(
+    mut waiter: HostedDriverRawWaiter, status: i32, cause: &'static [u8],
+) -> bool {{
+    if !waiter.reply_entered {{
+        assert_eq!(cause, b"deadline");
+        waiter.reply_entered = true;
+        REPLY_ENTERS.fetch_add(1, Ordering::SeqCst);
+    }} else {{
+        assert_eq!(cause, b"reply-redrive");
+    }}
+    waiter.wake_status = Some(status);
+    if waiter.token == 35 && FAIL_ONCE.swap(false, Ordering::SeqCst) {{
+        waiter.reply_retry_at = NOW.load(Ordering::SeqCst) + 10;
+        hosted_driver_waiters_mut().push(waiter);
+        return false;
+    }}
+    ACKS.fetch_add(1, Ordering::SeqCst);
+    true
+}}
+
+{owner}
+{redrive}
+{drain}
+{scoped}
+
+#[test]
+fn stale_permit_cannot_ack_new_head_or_changed_action() {{
+    let exact = (Route {{ badge: 20, generation: 2 }}, 7, 45);
+    let permit = QueuedCallbackSelector {{ owner: exact, claim: 42 }};
+    ACKS.store(0, Ordering::SeqCst);
+    REPLY_ENTERS.store(0, Ordering::SeqCst);
+    unsafe {{ HOSTED_DRIVER_WAITERS = Some(vec![HostedDriverRawWaiter {{
+        shared: Shared {{ route: exact.0, dispatch: exact.1 }},
+        reply_cap: exact.2, sequence: 3, deadline: Deadline(100),
+        wake_status: None, reply_retry_at: 0, api_multiple: false,
+        token: 36, reply_entered: false,
+    }}]); }}
+    FAIL_ONCE.store(false, Ordering::SeqCst);
+    NOW.store(101, Ordering::SeqCst);
+    let expected = QueuedCallbackRootAction::NeedsChild(permit);
+    for action in [0, 2, 3, 4] {{
+        ROOT_ACTION.store(action, Ordering::SeqCst);
+        assert_eq!(unsafe {{ service_queued_callback_owner_due_wait(permit, expected) }}, 0);
+        assert_eq!(unsafe {{ hosted_driver_waiters_mut() }}.len(), 1);
+        assert_eq!(ACKS.load(Ordering::SeqCst), 0);
+    }}
+    ROOT_ACTION.store(1, Ordering::SeqCst);
+    assert_eq!(unsafe {{ service_queued_callback_owner_due_wait(permit, expected) }}, 1);
+    assert!(unsafe {{ hosted_driver_waiters_mut() }}.is_empty());
+    assert_eq!(ACKS.load(Ordering::SeqCst), 1);
+}}
+
+#[test]
+fn exact_timeout_retains_foreign_route_and_retries_one_reply() {{
+    let self_route = Route {{ badge: 20, generation: 2 }};
+    let stale_route = Route {{ badge: 20, generation: 1 }};
+    let exact = (self_route, 7, 45);
+    let foreign = (stale_route, 7, 45);
+    unsafe {{ HOSTED_DRIVER_WAITERS = Some(vec![
+        HostedDriverRawWaiter {{ shared: Shared {{ route: foreign.0, dispatch: foreign.1 }},
+            reply_cap: foreign.2, sequence: 1, deadline: Deadline(90),
+            wake_status: None, reply_retry_at: 0, api_multiple: false,
+            token: 34, reply_entered: false }},
+        HostedDriverRawWaiter {{ shared: Shared {{ route: exact.0, dispatch: exact.1 }},
+            reply_cap: exact.2, sequence: 2, deadline: Deadline(100),
+            wake_status: None, reply_retry_at: 0, api_multiple: false,
+            token: 35, reply_entered: false }},
+    ]); }}
+    NOW.store(101, Ordering::SeqCst);
+    let at = nt_time::TimeSnapshot {{ monotonic_100ns: 101 }};
+    assert_eq!(unsafe {{ hosted_driver_wait_wake_due_inner(at, Some(exact)) }}, 0);
+    assert_eq!(REPLY_ENTERS.load(Ordering::SeqCst), 1);
+    assert_eq!(ACKS.load(Ordering::SeqCst), 0);
+    assert_eq!(unsafe {{ hosted_driver_waiters_mut() }}.iter().filter(|row|
+        row.wake_status.is_none()).count(), 1, "foreign due row remains unselected");
+
+    NOW.store(105, Ordering::SeqCst);
+    let early = nt_time::TimeSnapshot {{ monotonic_100ns: 105 }};
+    assert_eq!(unsafe {{ hosted_driver_wait_wake_due_inner(early, Some(exact)) }}, 0);
+    assert_eq!(REPLY_ENTERS.load(Ordering::SeqCst), 1);
+    assert_eq!(ACKS.load(Ordering::SeqCst), 0);
+
+    NOW.store(111, Ordering::SeqCst);
+    let retry = nt_time::TimeSnapshot {{ monotonic_100ns: 111 }};
+    assert_eq!(unsafe {{ hosted_driver_wait_wake_due_inner(retry, Some(exact)) }}, 1);
+    assert_eq!(REPLY_ENTERS.load(Ordering::SeqCst), 1, "an uncertain Reply was replayed");
+    assert_eq!(ACKS.load(Ordering::SeqCst), 1);
+    assert_eq!(unsafe {{ hosted_driver_waiters_mut() }}.len(), 1);
+    assert_eq!(unsafe {{ hosted_driver_wait_wake_due_inner(retry, None) }}, 1,
+        "ordinary timer drain still selects the foreign due row");
+    assert_eq!(TIMEOUTS.load(Ordering::SeqCst), 1);
+}}
+"#
+    );
+    let directory = std::env::temp_dir().join(format!(
+        "nt-exact-due-wait-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos(),
+    ));
+    std::fs::create_dir(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _remove = Remove(directory.clone());
+    let input = directory.join("fixture.rs");
+    let binary = directory.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let compiled = Command::new("rustc")
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input)
+        .arg("-o")
+        .arg(&binary)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "exact due-wait fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let run = Command::new(&binary)
+        .arg("--test-threads=1")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "exact due-wait regression:\n{}{}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

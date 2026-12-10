@@ -635,7 +635,7 @@ pub(super) unsafe fn park_queued_callback_root_receive(
     // Root owns the root-global work a driver-turn member's step never runs (#382 C'): run it
     // before this turn retries or blocks. Only a fresh root event or work this service did
     // advances the epoch, so an idle member's retry costs one turn per root event, not a spin.
-    let service = match crate::spawn_hosts::service_root_for_parked_callback() {
+    let service = match crate::spawn_hosts::service_root_for_parked_callback(permit.0, permit.1) {
         Ok(service) => service,
         Err(()) => {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;

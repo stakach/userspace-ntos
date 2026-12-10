@@ -216,6 +216,16 @@ impl QueuedCallbackSelector {
         (self.physical.dispatch, self.physical.reply_cap)
     }
 
+    /// Exact physical owner for a root-scoped hosted wait wake. The root action that supplies
+    /// this selector has already authenticated the live route, dispatch and Reply.
+    pub(crate) fn wait_owner(self) -> (
+        nt_component_suspension::peer_registry::PeerRoute,
+        nt_component_suspension::LaneDispatchIdentity,
+        u64,
+    ) {
+        (self.physical.route, self.physical.dispatch, self.physical.reply_cap)
+    }
+
     /// Copied queue and physical identity for failure receipts; grants no queue authority.
     pub(crate) fn diagnostic_identity(self) -> [u64; 10] {
         let (dispatch, reply) = self.dispatch_reply();

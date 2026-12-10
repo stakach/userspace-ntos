@@ -200,3 +200,22 @@ fn first_empty_completed_service_releases_one_yield_but_not_a_repeat() {
             "a refused service cannot satisfy a member's owed service");
     }
 }
+
+#[test]
+fn due_wait_selection_requires_the_exact_route_dispatch_and_reply() {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    struct Route { badge: u64, generation: u64 }
+    let owner = (Route { badge: 20, generation: 2 }, 7u64, 45u64);
+    let stale = (Route { badge: 20, generation: 1 }, 7, 45);
+    let foreign_dispatch = (owner.0, 8, 45);
+    let foreign_reply = (owner.0, 7, 46);
+    let rows = [
+        (stale, 1, true, 1), (foreign_dispatch, 2, true, 2),
+        (foreign_reply, 3, true, 3), (owner, 4, false, 0),
+        (owner, 6, true, 6), (owner, 5, true, 5),
+    ];
+    assert_eq!(oldest_due_owned_wait(Some(owner), rows), Some(5));
+    assert_eq!(oldest_due_owned_wait(None, rows), Some(1));
+    assert_eq!(oldest_due_owned_wait(Some(owner),
+        [(stale, 1, true, 1), (owner, 2, false, 0)]), None);
+}

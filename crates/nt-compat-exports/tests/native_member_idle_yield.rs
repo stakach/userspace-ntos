@@ -156,7 +156,7 @@ fn roots_callback_park_services_before_it_retries_or_blocks() {
         &[
             "let fresh_event = !*root_event_consumed;",
             "*root_event_consumed = true;",
-            "crate::spawn_hosts::service_root_for_parked_callback()",
+            "crate::spawn_hosts::service_root_for_parked_callback(permit.0, permit.1)",
             "queued_callback_first_owed_service(permit.0)",
             "queued_callback_service_epoch_advances(",
             "crate::driver_launch::note_root_scheduler_service();",

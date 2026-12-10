@@ -3058,13 +3058,22 @@ pub(crate) struct ParkedCallbackRootService {
     pub(crate) worked: bool,
 }
 
-pub(crate) unsafe fn service_root_for_parked_callback() -> Result<ParkedCallbackRootService, ()> {
+pub(crate) unsafe fn service_root_for_parked_callback(
+    selector: crate::driver_launch::QueuedCallbackSelector,
+    action: crate::driver_launch::QueuedCallbackRootAction,
+) -> Result<ParkedCallbackRootService, ()> {
     use shared_ingress::owner::runtime;
     let scheduler = {
         let scope = crate::driver_launch::ComponentSchedulerScope::enter();
         // As in `root_progress_pass`: a parent this service could not restore is root's.
         scope.service_irq_yield(0).ok()
     };
+    // The bootstrap timer scan is absent after the live handler takes ownership. Only a
+    // waiter bound to this callback's exact parked physical route may be acknowledged here;
+    // its member pump will drive that route, while foreign waits remain for the outer loop.
+    let owned_wait = if scheduler.is_some() {
+        crate::driver_launch::service_queued_callback_owner_due_wait(selector, action)
+    } else { 0 };
     let progress = nested_root_progress::nested_root_progress_pass(
         &nested_root_progress::NestedProgressHost::root());
     let passed = match progress {
@@ -3079,7 +3088,8 @@ pub(crate) unsafe fn service_root_for_parked_callback() -> Result<ParkedCallback
         && runtime::service_autonomous().map_err(|_| ())?;
     Ok(ParkedCallbackRootService {
         scheduler_completed: scheduler.is_some(),
-        worked: scheduler.is_some_and(|sample| !sample.is_empty()) || passed || autonomous,
+        worked: scheduler.is_some_and(|sample| !sample.is_empty())
+            || owned_wait != 0 || passed || autonomous,
     })
 }
 

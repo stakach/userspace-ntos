@@ -15772,17 +15772,21 @@ impl ParkedRootHeldOwnerPermit {
 /// Proof that the newest physical queue callback still needs a local child or a certified
 /// no-effects restore retry. The selector includes queue generation and physical Reply identity;
 /// it is reselected at every park because the Reply can be refreshed within one generation.
-pub(crate) struct ParkedRootQueuedCallbackPermit(crate::driver_launch::QueuedCallbackSelector);
+pub(crate) struct ParkedRootQueuedCallbackPermit(
+    pub(crate) crate::driver_launch::QueuedCallbackSelector,
+    pub(crate) crate::driver_launch::QueuedCallbackRootAction,
+);
 
 impl ParkedRootQueuedCallbackPermit {
     unsafe fn retained() -> Option<Self> {
         use crate::driver_launch::QueuedCallbackRootAction as Action;
-        let selector = match crate::driver_launch::queued_callback_root_action()? {
+        let action = crate::driver_launch::queued_callback_root_action()?;
+        let selector = match action {
             Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
             | Action::RetryRestore(selector) => selector,
         };
         crate::driver_launch::queued_callback_file_floor(selector)?;
-        Some(Self(selector))
+        Some(Self(selector, action))
     }
 
     pub(crate) unsafe fn is_exact(&self) -> bool {

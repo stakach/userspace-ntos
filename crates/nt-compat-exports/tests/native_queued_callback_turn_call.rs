@@ -105,9 +105,9 @@ mod nt_status {
     pub struct NtStatus;
     impl NtStatus { pub const DEVICE_BUSY: Self = Self; pub fn raw(self) -> i32 { 0xc00000e8u32 as i32 } }
 }
-struct ParkedRootQueuedCallbackPermit(u64);
+struct ParkedRootQueuedCallbackPermit(u64, u64);
 impl ParkedRootQueuedCallbackPermit {
-    fn retained() -> Option<Self> { Some(Self(CALLBACK)) }
+    fn retained() -> Option<Self> { Some(Self(CALLBACK, 7)) }
 }
 /// The innermost held settlement owner: a queued callback while one is unsettled, else `held`.
 struct ParkedRootHeldOwnerPermit(ParkedTurn);
@@ -287,7 +287,7 @@ mod spawn_hosts {
         pub(crate) scheduler_completed: bool,
         pub(crate) worked: bool,
     }
-    pub(crate) unsafe fn service_root_for_parked_callback() -> Result<ParkedCallbackRootService, ()> {
+    pub(crate) unsafe fn service_root_for_parked_callback(_: u64, _: u64) -> Result<ParkedCallbackRootService, ()> {
         let at = crate::effects();
         crate::ROOT_SERVICES.lock().unwrap().push(at);
         // One pass's worth of work: the next pass finds none.

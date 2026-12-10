@@ -592,6 +592,7 @@ fn local() -> &'static ExecutorLocal { &ROOT_LOCAL }
 "#;
 
 const MODEL_STUBS: &str = r#"
+pub mod peer_registry { pub use crate::component_scheduler::PeerRoute; }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Lane { pub index: u32, pub generation: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

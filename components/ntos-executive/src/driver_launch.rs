@@ -18266,23 +18266,58 @@ unsafe fn drain_hosted_driver_dpc_snapshot() -> u64 {
     delivered
 }
 
+type HostedDriverWaitOwner = (
+    nt_component_suspension::peer_registry::PeerRoute,
+    nt_component_suspension::LaneDispatchIdentity,
+    u64,
+);
+
+fn hosted_driver_wait_owner(waiter: &HostedDriverRawWaiter) -> HostedDriverWaitOwner {
+    (waiter.shared.route, waiter.shared.dispatch, waiter.reply_cap)
+}
+
+/// The root callback owns only this physical member route. Its waiter may be selected and
+/// ACKed while the callback bank stays parked; the member pump later drives that same route.
+pub(crate) unsafe fn service_queued_callback_owner_due_wait(
+    selector: QueuedCallbackSelector,
+    expected_action: QueuedCallbackRootAction,
+) -> u64 {
+    if !matches!(expected_action,
+        QueuedCallbackRootAction::NeedsChild(current)
+        | QueuedCallbackRootAction::ResumeRecordedStep(current)
+        | QueuedCallbackRootAction::RetryRestore(current) if current == selector)
+        || queued_callback_root_action() != Some(expected_action)
+    { return 0; }
+    hosted_driver_wait_wake_due_inner(crate::nt_time_snapshot(), Some(selector.wait_owner()))
+}
+
 pub(crate) unsafe fn hosted_driver_wait_wake_due(now: nt_time::TimeSnapshot) -> u64 {
-    let mut woken = hosted_driver_wait_redrive_selected();
+    hosted_driver_wait_wake_due_inner(now, None)
+}
+
+unsafe fn hosted_driver_wait_wake_due_inner(
+    now: nt_time::TimeSnapshot, owner: Option<HostedDriverWaitOwner>,
+) -> u64 {
+    let mut woken = hosted_driver_wait_redrive_selected_for_owner(
+        owner, owner.map(|_| now.monotonic_100ns),
+    );
     loop {
-        let due_index = {
+        let due_sequence = {
             let Some(waiters) = (*core::ptr::addr_of!(HOSTED_DRIVER_WAITERS)).as_ref() else {
                 return woken;
             };
-            waiters
-                .iter()
-                .enumerate()
-                .filter(|(_, waiter)| waiter.wake_status.is_none() && waiter.deadline.is_due(now))
-                .min_by_key(|(_, waiter)| (waiter.deadline.ordering_key(now), waiter.sequence))
-                .map(|(index, _)| index)
+            nt_component_suspension::oldest_due_owned_wait(owner, waiters.iter()
+                .filter(|waiter| waiter.wake_status.is_none())
+                .map(|waiter| (hosted_driver_wait_owner(waiter), waiter.sequence,
+                    waiter.deadline.is_due(now), waiter.deadline.ordering_key(now))))
         };
-        let Some(index) = due_index else {
+        let Some(sequence) = due_sequence else {
             break;
         };
+        let index = hosted_driver_waiters_mut().iter().position(|waiter|
+            waiter.sequence == sequence && waiter.wake_status.is_none()
+                && owner.is_none_or(|owner| hosted_driver_wait_owner(waiter) == owner))
+            .expect("selected exact hosted wait disappeared before Reply");
         let waiter = hosted_driver_waiters_mut().remove(index);
         let api_multiple = waiter.api_multiple;
         if reply_hosted_driver_waiter(waiter, STATUS_TIMEOUT_I32, b"deadline") {
@@ -18346,6 +18381,12 @@ pub(super) unsafe fn hosted_driver_wait_select_event_consumer(
 }
 
 pub(super) unsafe fn hosted_driver_wait_redrive_selected() -> u64 {
+    hosted_driver_wait_redrive_selected_for_owner(None, None)
+}
+
+unsafe fn hosted_driver_wait_redrive_selected_for_owner(
+    owner: Option<HostedDriverWaitOwner>, retry_now: Option<u64>,
+) -> u64 {
     let mut delivered = 0;
     let mut cursor = (*core::ptr::addr_of!(HOSTED_DRIVER_WAITERS))
         .as_ref().map(Vec::len).unwrap_or(0);
@@ -18353,6 +18394,8 @@ pub(super) unsafe fn hosted_driver_wait_redrive_selected() -> u64 {
         cursor -= 1;
         let selected = (*core::ptr::addr_of!(HOSTED_DRIVER_WAITERS))
             .as_ref().and_then(|rows| rows.get(cursor))
+            .filter(|row| owner.is_none_or(|owner| hosted_driver_wait_owner(row) == owner)
+                && retry_now.is_none_or(|now| row.reply_retry_at <= now))
             .and_then(|row| row.wake_status);
         let Some(status) = selected else { continue; };
         let waiter = hosted_driver_waiters_mut().remove(cursor);

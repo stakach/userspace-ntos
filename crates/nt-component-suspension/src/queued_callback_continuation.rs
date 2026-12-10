@@ -208,6 +208,20 @@ pub const fn queued_callback_service_epoch_advances(
     service_completed && (fresh_event || root_worked || first_owed_yield)
 }
 
+/// Select a due wait in timer order. A scoped owner key includes the route's generation,
+/// dispatch and Reply; a shared badge or a due foreign row grants no scoped wake.
+pub fn oldest_due_owned_wait<K: Copy + Eq>(
+    owner: Option<K>,
+    rows: impl IntoIterator<Item = (K, u64, bool, i128)>,
+) -> Option<u64> {
+    rows.into_iter()
+        .filter_map(|(key, sequence, due, deadline_key)|
+            (due && owner.is_none_or(|owner| owner == key))
+                .then_some((deadline_key, sequence)))
+        .min()
+        .map(|(_, sequence)| sequence)
+}
+
 #[cfg(test)]
 #[path = "queued_callback_continuation_tests.rs"]
 mod tests;
