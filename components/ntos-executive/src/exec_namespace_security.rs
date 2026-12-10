@@ -23,6 +23,30 @@ impl ExecNtHandler {
             .ok_or(0xC000_0022)
     }
 
+    /// The descriptor of the Directory an object named `(root, path)` is inserted into, as
+    /// `ObInsertObject` reads `ObjectNameInfo->Directory` (`ob/obhandle.c:3183-3188`). `root`
+    /// is a Directory handle in `caller`'s table; `path` is lower-case ASCII.
+    pub(crate) fn created_object_parent_descriptor(
+        &self,
+        caller: nt_process::native_handle::NativeHandleCaller,
+        root: u64,
+        path: &[u8],
+    ) -> Result<Vec<u8>, u32> {
+        const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
+        let _durable = allocator::enter_durable();
+        let (root, path) = self.native_directory_root_and_path(caller, root, path)?;
+        let parent = self
+            .obj_parent(path, root)
+            .ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
+        let descriptor = self.directory_security_descriptor(parent)?;
+        let mut owned = Vec::new();
+        owned
+            .try_reserve_exact(descriptor.len())
+            .map_err(|_| 0xC000_009Au32)?;
+        owned.extend_from_slice(descriptor);
+        Ok(owned)
+    }
+
     pub(super) fn prepare_namespace_directory_references(
         &self,
         indices: [Option<usize>; 3],

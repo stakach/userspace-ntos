@@ -8065,18 +8065,66 @@ extern "win64" fn s_ob_create_object(
         let descriptor = security
             .as_ref()
             .map(CapturedUserObjectSecurityDescriptor::as_slice);
-        if user_object_handle::store()
-            .create(kind, obj_type, body, descriptor, name, attributes)
-            .is_err()
-        {
-            assert!(provider_pool_free(body), "failed USER object create leaked its body");
+        // ObpCaptureObjectCreateInformation keeps (RootDirectory, ObjectName) for
+        // ObInsertObject's parent lookup. Only a WindowStation is inserted here; win32k's
+        // Desktop parse procedure creates its handle without ObInsertObject.
+        let create_name = if kind == ObKind::WindowStation {
+            match object_attributes_create_name(object_attributes) {
+                Ok(create_name) => create_name,
+                Err(status) => {
+                    assert!(
+                        provider_pool_free(body),
+                        "failed USER object capture leaked its body"
+                    );
+                    return status;
+                }
+            }
+        } else {
+            None
+        };
+        let Ok(generation) =
+            user_object_handle::store().create(kind, obj_type, body, descriptor, name, attributes)
+        else {
+            assert!(
+                provider_pool_free(body),
+                "failed USER object create leaked its body"
+            );
             return STATUS_INSUFFICIENT_RESOURCES_I32;
+        };
+        if let Some(create_name) = create_name {
+            user_object_handle::store()
+                .retain_create_name(body, generation, create_name)
+                .expect("a just-created USER body retains its create name");
         }
         if !object_out.is_null() {
             write_unaligned(object_out, body);
         }
         0
     }
+}
+
+/// The ObjectAttributes `(RootDirectory, ObjectName)` an `ObCreateObject` captures; `None` for an
+/// unnamed object.
+unsafe fn object_attributes_create_name(
+    object_attributes: u64,
+) -> Result<Option<nt_object_manager::win32k_user_objects::UserObjectCreateName>, i32> {
+    use nt_object_manager::win32k_user_objects::{
+        UserObjectCreateName, USER_OBJECT_CREATE_NAME_MAX,
+    };
+    let Some((buffer, count)) = object_attributes_unicode_buffer(object_attributes) else {
+        return Ok(None);
+    };
+    if count > USER_OBJECT_CREATE_NAME_MAX {
+        return Err(STATUS_INSUFFICIENT_RESOURCES_I32);
+    }
+    let mut units = [0u16; USER_OBJECT_CREATE_NAME_MAX];
+    for (index, unit) in units[..count].iter_mut().enumerate() {
+        *unit = read_unaligned((buffer + (index * 2) as u64) as *const u16);
+    }
+    let root = read_unaligned((object_attributes + 8) as *const u64);
+    UserObjectCreateName::new(root, &units[..count])
+        .map(Some)
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES_I32)
 }
 
 /// `NTSTATUS ObInsertObject(PVOID Object, PACCESS_STATE, ACCESS_MASK, ULONG ObjectPointerBias,
@@ -8098,6 +8146,18 @@ extern "win64" fn s_ob_insert_object(
             return STATUS_INVALID_PARAMETER_I32;
         }
         user_object_handle::drain();
+        // A SecurityRequired USER type gets its descriptor before its first handle; a refused
+        // assignment consumes the creator reference (`ob/obhandle.c:3180-3240`).
+        if user_object_handle::store()
+            .pending_create_info(object)
+            .is_some_and(|pending| pending.identity.kind != ObKind::Other)
+        {
+            let status = object_security::assign_on_insert(object);
+            if status != 0 {
+                s_ob_dereference_object(object);
+                return status;
+            }
+        }
         let (identity, attributes) = match user_object_handle::store().insert(object) {
             Ok(inserted) => inserted,
             Err(UserObjectError::Unknown) => return STATUS_INVALID_HANDLE_I32,

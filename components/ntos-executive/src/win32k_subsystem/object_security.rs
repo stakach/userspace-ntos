@@ -5,12 +5,13 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_object_manager::object_security::{
     ObjectSecurityCache, ObjectSecurityCacheIo, ObjectSecurityCacheStats,
 };
-use nt_user_host::win32k_object_security::AssignmentPacket;
+use nt_user_host::win32k_object_security::{AssignmentDirectory, AssignmentPacket};
 
 static BUSY: AtomicBool = AtomicBool::new(false);
 static mut CACHE: ObjectSecurityCache = ObjectSecurityCache::new();
 static ASSIGNMENTS: AtomicU64 = AtomicU64::new(0);
 static ASSIGNMENT_SUCCESSES: AtomicU64 = AtomicU64::new(0);
+static WINDOW_STATION_ASSIGNMENTS: AtomicU64 = AtomicU64::new(0);
 static PRIVILEGE_CHECKS: AtomicU64 = AtomicU64::new(0);
 static PRIVILEGE_DENIALS: AtomicU64 = AtomicU64::new(0);
 
@@ -33,6 +34,8 @@ pub(crate) fn print_assignment_stats() {
     print_u64(PRIVILEGE_CHECKS.load(Ordering::Relaxed));
     print_str(b" privilege-denials=");
     print_u64(PRIVILEGE_DENIALS.load(Ordering::Relaxed));
+    print_str(b" window-stations=");
+    print_u64(WINDOW_STATION_ASSIGNMENTS.load(Ordering::Relaxed));
     print_str(b"\n");
 }
 
@@ -86,6 +89,7 @@ unsafe fn assign_from_descriptors(
     access_state: u64,
     parent: Option<&[u8]>,
     creator: Option<&[u8]>,
+    directory: Option<AssignmentDirectory<'_>>,
     object: u64,
     object_type: u64,
 ) -> i32 {
@@ -95,6 +99,7 @@ unsafe fn assign_from_descriptors(
         access_state,
         parent,
         creator,
+        directory,
     };
     let len = match packet.encoded_len() {
         Ok(len) => len,
@@ -169,10 +174,48 @@ pub(super) extern "win64" fn assign_export(
             access_state,
             parent.as_ref().map(CapturedUserObjectSecurityDescriptor::as_slice),
             creator.as_ref().map(CapturedUserObjectSecurityDescriptor::as_slice),
+            None,
             object,
             object_type,
         )
     }
+}
+
+/// `ObInsertObject`'s `ObAssignSecurity` for a created USER object (`ob/obhandle.c:3180-3195`):
+/// as the inserting thread (no caller AccessState, so `SeCreateAccessState` on the current
+/// thread), from the captured ObjectAttributes descriptor and the parent Directory the captured
+/// name resolves into. The store borrow ends before the pool or broker is entered.
+pub(super) unsafe fn assign_on_insert(object: u64) -> i32 {
+    let mut creator = CapturedUserObjectSecurityDescriptor::empty();
+    let (identity, create_name) = {
+        let Some(pending) = (*core::ptr::addr_of!(OBJ_TABLE)).pending_create_info(object) else {
+            return STATUS_INVALID_HANDLE_I32;
+        };
+        if let Some(bytes) = pending.creator {
+            creator.bytes[..bytes.len()].copy_from_slice(bytes);
+            creator.len = bytes.len();
+        }
+        (pending.identity, pending.name.copied())
+    };
+    let mut name = [0u8; nt_user_host::win32k_object_security::MAX_NAME_LEN];
+    let directory = create_name.as_ref().map(|create_name| {
+        let units = create_name.units();
+        for (bytes, unit) in name.chunks_exact_mut(2).zip(units) {
+            bytes.copy_from_slice(&unit.to_le_bytes());
+        }
+        AssignmentDirectory {
+            root: create_name.root(),
+            name: &name[..units.len() * 2],
+        }
+    });
+    assign_from_descriptors(
+        0,
+        None,
+        (creator.len != 0).then_some(creator.as_slice()),
+        directory,
+        identity.body,
+        identity.object_type,
+    )
 }
 
 pub(crate) unsafe fn assign(
@@ -180,12 +223,11 @@ pub(crate) unsafe fn assign(
     subject: &nt_security::CapturedSubjectTokens<'_>,
     mode: nt_types::AccessMode,
 ) -> Result<(), u32> {
-    if packet.object_type != nt_object_manager::object_type::desktop_object_type_addr()
-        || (*core::ptr::addr_of!(OBJ_TABLE)).kind_by_body(packet.object)
-            != Some(ObKind::Desktop)
-    {
+    let Some(kind) = classify_type(packet.object_type).filter(|&kind| {
+        (*core::ptr::addr_of!(OBJ_TABLE)).kind_by_body(packet.object) == Some(kind)
+    }) else {
         return Err(STATUS_INVALID_HANDLE_I32 as u32);
-    }
+    };
     let object_type = packet.object_type as *const nt_object_manager::object_type::ObjectType;
     if read_volatile(core::ptr::addr_of!((*object_type).type_info.methods[5])) != 0 {
         return Err(STATUS_NOT_SUPPORTED_I32 as u32);
@@ -198,8 +240,9 @@ pub(crate) unsafe fn assign(
         generic_all: read_volatile(core::ptr::addr_of!(native.generic_all)),
     };
     ASSIGNMENTS.fetch_add(1, Ordering::Relaxed);
-    let result = nt_user_host::win32k_object_security::assign_exact_desktop(
+    let result = nt_user_host::win32k_object_security::assign_exact_user_object(
         &mut *core::ptr::addr_of_mut!(OBJ_TABLE),
+        kind,
         packet,
         subject,
         &mapping,
@@ -210,6 +253,10 @@ pub(crate) unsafe fn assign(
         record_assignment_audit,
     );
     ASSIGNMENT_SUCCESSES.fetch_add(u64::from(result.is_ok()), Ordering::Relaxed);
+    WINDOW_STATION_ASSIGNMENTS.fetch_add(
+        u64::from(result.is_ok() && kind == ObKind::WindowStation),
+        Ordering::Relaxed,
+    );
     result
 }
 
