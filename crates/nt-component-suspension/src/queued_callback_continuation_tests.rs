@@ -188,3 +188,15 @@ fn without_a_quarantine_every_predicate_matches_the_one_it_replaced() {
         }
     }
 }
+
+#[test]
+fn first_empty_completed_service_releases_one_yield_but_not_a_repeat() {
+    assert!(queued_callback_service_epoch_advances(true, false, false, true));
+    assert!(!queued_callback_service_epoch_advances(true, false, false, false));
+    assert!(queued_callback_service_epoch_advances(true, true, false, false));
+    assert!(queued_callback_service_epoch_advances(true, false, true, false));
+    for (event, worked, first) in [(false, false, true), (true, false, false), (false, true, false)] {
+        assert!(!queued_callback_service_epoch_advances(false, event, worked, first),
+            "a refused service cannot satisfy a member's owed service");
+    }
+}

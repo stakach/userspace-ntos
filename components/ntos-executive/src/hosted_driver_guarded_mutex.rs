@@ -182,7 +182,7 @@ pub(crate) fn service(
                         && row.reply == cookie && !row.acquired) {
                         unsafe { crate::provider_bugcheck::report(0xc4, [LABEL, RELEASE, exec, cookie]); }
                     }
-                    let _ = wake_hosted_driver_waiters_for_instance(instance);
+                    let _ = wake_hosted_driver_waiters_for_instance(instance, b"guarded-release");
                     HostedDriverWaitServiceResult::Reply(STATUS_SUCCESS)
                 }
                 Ok(None) => HostedDriverWaitServiceResult::Reply(STATUS_SUCCESS),
@@ -222,7 +222,7 @@ pub(super) fn cancel_pending(instance: usize, thread_handle: u64, reply: u64) {
     }.unwrap_or_else(|_| unsafe {
         crate::provider_bugcheck::report(0xc4, [LABEL, ACQUIRE, row.exec, row.reply])
     });
-    if wake.is_some() { let _ = wake_hosted_driver_waiters_for_instance(row.instance); }
+    if wake.is_some() { let _ = wake_hosted_driver_waiters_for_instance(row.instance, b"guarded-acquire"); }
 }
 
 pub(super) fn acknowledged(instance: usize, thread_handle: u64, reply: u64, cancelled: bool) {

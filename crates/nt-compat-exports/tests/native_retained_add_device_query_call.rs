@@ -63,6 +63,7 @@ struct ParkedTurns { add_device: Option<()> }
 impl ParkedTurns {
     fn add_device(&self) -> Option<&()> { self.add_device.as_ref() }
     fn queued_callbacks(&self) -> &[()] { &[] }
+    fn queued_callback_top(&self) -> Option<u64> { None }
     fn observe_park(&mut self) {}
 }
 struct Ingress { parked_turns: ParkedTurns, fault_ep: u64 }
@@ -110,7 +111,7 @@ struct Local { reply_main_slot: AtomicU64 }
 static LOCAL: Local = Local { reply_main_slot: AtomicU64::new(QUERY_REPLY) };
 fn local() -> &'static Local { &LOCAL }
 
-fn trace_retained_settlement_wait(_: bool, _: bool) {}
+fn trace_retained_settlement_wait(_: bool, _: bool, _: bool, _: bool, _: u64) {}
 fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool { false }
 unsafe fn park_queued_callback_root_receive(
     _: &mut Message, _: &mut Ingress, _: &mut ExecNtHandler,
@@ -119,6 +120,10 @@ unsafe fn park_queued_callback_root_receive(
 fn prepare_parked_add_device_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool { true }
 mod driver_launch {
     pub(crate) unsafe fn unsettled_queued_callback() -> bool { panic!("AddDevice owns this wait") }
+    pub(crate) unsafe fn queued_callback_awaits_root_service(_: u64) -> bool {
+        panic!("AddDevice owns this wait")
+    }
+    pub(crate) fn scheduler_service_epoch() -> u64 { 0 }
 }
 struct ParkedRootHeldOwnerPermit;
 impl ParkedRootHeldOwnerPermit {

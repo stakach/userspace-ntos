@@ -33,10 +33,28 @@ pub(super) unsafe fn arm_root_receive(handler: &ExecNtHandler, arm: ReceiveArm<'
         ReceiveArm::Parked(due_owners) => {
             let now = nt_time_snapshot();
             let owners = root_polled_owners(handler, now);
-            match due_owners.select(now.monotonic_100ns, &owners) {
+            let selected = due_owners.select(now.monotonic_100ns, &owners);
+            let programmed = match selected {
                 Some((deadline, source)) => delay_timer_program(deadline, source),
                 None => true,
+            };
+            if crate::driver_launch::unsettled_queued_callback() {
+                trace_queued_root_receive_arm(selected, programmed);
             }
+            programmed
         }
     }
+}
+
+/// The queued callback's parked receive may have no new due owner to arm. Record that
+/// decision without selecting or programming the deadline a second time.
+fn trace_queued_root_receive_arm(selected: Option<(u64, u64)>, programmed: bool) {
+    let n = QUEUED_ROOT_RECEIVE_ARM_TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    print_str(b"[queued-root-receive-arm] n/selected/deadline/source/programmed=");
+    for value in [n, u64::from(selected.is_some()), selected.map_or(0, |row| row.0),
+        selected.map_or(0, |row| row.1), u64::from(programmed)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
 }

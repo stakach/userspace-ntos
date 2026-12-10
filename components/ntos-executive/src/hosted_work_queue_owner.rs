@@ -1184,6 +1184,42 @@ pub(crate) unsafe fn queued_callback_awaits_root_service(selector: QueuedCallbac
         .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service)
 }
 
+/// The first member-owed yield of this exact claim gets one completed root service even if
+/// its sample is empty. A retry that returned to a scheduler yield has `idle_retries > 0` and
+/// must await an event or work instead of self-waking on another empty service.
+pub(crate) unsafe fn queued_callback_first_owed_service(
+    selector: QueuedCallbackSelector,
+) -> bool {
+    (&*core::ptr::addr_of!(CLAIMS)).get(selector.claim.index).and_then(Option::as_ref)
+        .filter(|row| same_selector(row, selector) && row.idle_retries == 0)
+        .and_then(|row| row.continuation.parked())
+        .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service)
+}
+
+/// Bounded receipt for the exact root service decision, including row state after credit.
+pub(crate) unsafe fn trace_queued_callback_service_decision(
+    selector: QueuedCallbackSelector, completed: bool, fresh_event: bool,
+    worked: bool, first_owed: bool, advanced: bool,
+) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    let row = (&*core::ptr::addr_of!(CLAIMS)).get(selector.claim.index)
+        .and_then(Option::as_ref).filter(|row| same_selector(row, selector));
+    let awaits = row.and_then(|row| row.continuation.parked())
+        .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service);
+    let identity = selector.diagnostic_identity();
+    print_str(b"[queued-service-decision] n/index/sequence/reply/epoch/awaits/retries/completed/fresh/worked/first/advanced=");
+    for value in [n, identity[0], identity[1], identity[9],
+        component_scheduler::scheduler_service_epoch(), u64::from(awaits),
+        row.map_or(0, |row| row.idle_retries), u64::from(completed),
+        u64::from(fresh_event), u64::from(worked), u64::from(first_owed),
+        u64::from(advanced)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// Count a retry turn that ended in the same scheduler yield; any other end resets the count.
 /// Past [`IDLE_RETRY_STALL`] the row reports a parked idle stall, bounded to the first eight
 /// and then powers of two (#382 C').

@@ -635,8 +635,8 @@ pub(super) unsafe fn park_queued_callback_root_receive(
     // Root owns the root-global work a driver-turn member's step never runs (#382 C'): run it
     // before this turn retries or blocks. Only a fresh root event or work this service did
     // advances the epoch, so an idle member's retry costs one turn per root event, not a spin.
-    let worked = match crate::spawn_hosts::service_root_for_parked_callback() {
-        Ok(worked) => worked,
+    let service = match crate::spawn_hosts::service_root_for_parked_callback() {
+        Ok(service) => service,
         Err(()) => {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             exit.stop_ssn = 0;
@@ -644,9 +644,17 @@ pub(super) unsafe fn park_queued_callback_root_receive(
             return QueuedCallbackPark::Turn(Turn::Exit);
         }
     };
-    if fresh_event || worked {
+    let first_owed = crate::driver_launch::queued_callback_first_owed_service(permit.0);
+    let advanced = nt_component_suspension::queued_callback_service_epoch_advances(
+        service.scheduler_completed, fresh_event, service.worked, first_owed,
+    );
+    if advanced {
         crate::driver_launch::note_root_scheduler_service();
     }
+    crate::driver_launch::trace_queued_callback_service_decision(
+        permit.0, service.scheduler_completed, fresh_event, service.worked, first_owed,
+        advanced,
+    );
     // This retry remains inside the same root-event settlement loop. The
     // consumed marker must survive until a different ingress is received. A row still owed
     // root's service gains nothing from a retry: root blocks for its next event instead.
@@ -706,15 +714,19 @@ pub(super) unsafe fn wait_retained_settlement(
     root_event_consumed: &mut bool,
     retry: bool,
 ) -> QueuedCallbackPark {
-    trace_retained_settlement_wait(
-        ingress.parked_turns.add_device().is_some(),
-        !ingress.parked_turns.queued_callbacks().is_empty(),
-    );
-    // The retained owner's own progress so far is not a wake; only what follows is (#382).
+    // The retained owner's progress so far is not a wake; only what follows is (#382).
     ingress.parked_turns.observe_park();
-    if ingress.parked_turns.add_device().is_none()
-        && queued_callback_turn_can_park(&ingress.parked_turns)
-    {
+    let add_device = ingress.parked_turns.add_device().is_some();
+    let queued_turn = !ingress.parked_turns.queued_callbacks().is_empty();
+    let can_park = !add_device && queued_callback_turn_can_park(&ingress.parked_turns);
+    let awaits = queued_turn
+        && ingress.parked_turns.queued_callback_top()
+            .is_some_and(|selector| crate::driver_launch::queued_callback_awaits_root_service(selector));
+    trace_retained_settlement_wait(
+        add_device, queued_turn,
+        can_park, awaits, crate::driver_launch::scheduler_service_epoch(),
+    );
+    if can_park {
         return park_queued_callback_root_receive(
             msg, ingress, nt_handler, exit, root_event_consumed, retry,
         );

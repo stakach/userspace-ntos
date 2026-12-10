@@ -157,7 +157,8 @@ fn roots_callback_park_services_before_it_retries_or_blocks() {
             "let fresh_event = !*root_event_consumed;",
             "*root_event_consumed = true;",
             "crate::spawn_hosts::service_root_for_parked_callback()",
-            "if fresh_event || worked {",
+            "queued_callback_first_owed_service(permit.0)",
+            "queued_callback_service_epoch_advances(",
             "crate::driver_launch::note_root_scheduler_service();",
             "if retry && !crate::driver_launch::queued_callback_awaits_root_service(permit.0)",
             "&& queued_child_yield_owns_dispatch(&permit)",
@@ -171,6 +172,9 @@ fn roots_callback_park_services_before_it_retries_or_blocks() {
     assert_eq!(bumps, 1);
     let awaits = body_of(QUEUE, "pub(crate) unsafe fn queued_callback_awaits_root_service(");
     ordered(awaits, &["same_selector(row, selector)", "HostedPumpRestore::awaits_root_service"]);
+    let first = body_of(QUEUE, "pub(crate) unsafe fn queued_callback_first_owed_service(");
+    ordered(first, &["same_selector(row, selector) && row.idle_retries == 0",
+        "HostedPumpRestore::awaits_root_service"]);
 }
 
 #[test]

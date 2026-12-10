@@ -114,7 +114,7 @@ pub(crate) fn service(
             };
             let count = manager().count(key).expect("released live mutex lost its generation");
             unsafe { publish(exec, count, if count == 1 { 0 } else { owner }); }
-            if count == 1 { let _ = wake_hosted_driver_waiters_for_instance(index); }
+            if count == 1 { let _ = wake_hosted_driver_waiters_for_instance(index, b"mutex-release"); }
             (STATUS_SUCCESS, previous as u32 as u64)
         }
         _ => (STATUS_INVALID_PARAMETER, 0),

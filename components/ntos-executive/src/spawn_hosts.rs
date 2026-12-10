@@ -3049,14 +3049,21 @@ pub(crate) unsafe fn component_pump_continue_receive(
 /// park drives no lane, so root's next receive would meet it undriven. A member's pump still
 /// resumes its own route; a foreign due wait waits for the callback to settle.
 ///
-/// `Ok(true)` when any of it did work a member's owed yield may need; root advances the epoch.
-/// An autonomous transport refusal keeps its owner's entered state: `Err`.
-pub(crate) unsafe fn service_root_for_parked_callback() -> Result<bool, ()> {
+/// The receipt separates a completed empty scheduler service from work reported by the other
+/// passes. An autonomous transport refusal keeps its owner's entered state: `Err`.
+pub(crate) struct ParkedCallbackRootService {
+    /// The owed timer/IRQ/DPC service returned with its parent restored, even if it was empty.
+    pub(crate) scheduler_completed: bool,
+    /// The service or subsequent root progress had work to report.
+    pub(crate) worked: bool,
+}
+
+pub(crate) unsafe fn service_root_for_parked_callback() -> Result<ParkedCallbackRootService, ()> {
     use shared_ingress::owner::runtime;
     let scheduler = {
         let scope = crate::driver_launch::ComponentSchedulerScope::enter();
         // As in `root_progress_pass`: a parent this service could not restore is root's.
-        scope.service_irq_yield(0).map_or(false, |sample| !sample.is_empty())
+        scope.service_irq_yield(0).ok()
     };
     let progress = nested_root_progress::nested_root_progress_pass(
         &nested_root_progress::NestedProgressHost::root());
@@ -3070,7 +3077,10 @@ pub(crate) unsafe fn service_root_for_parked_callback() -> Result<bool, ()> {
     };
     let autonomous = !crate::writable_fs::volume_owner::owns_volume()
         && runtime::service_autonomous().map_err(|_| ())?;
-    Ok(scheduler || passed || autonomous)
+    Ok(ParkedCallbackRootService {
+        scheduler_completed: scheduler.is_some(),
+        worked: scheduler.is_some_and(|sample| !sample.is_empty()) || passed || autonomous,
+    })
 }
 
 /// Bounded evidence that a driver-turn member's pump reached an idle receive with no yield of

@@ -15687,8 +15687,12 @@ fn trace_root_restore_drain(drain: nt_component_suspension::RootRestoreDrain) {
     print_str(b"\n");
 }
 
+static QUEUED_ROOT_RECEIVE_ARM_TRACED: AtomicU64 = AtomicU64::new(0);
+
 /// Bounded evidence for `executor::flow::wait_retained_settlement`.
-fn trace_retained_settlement_wait(add_device_turn: bool, queued_turn: bool) {
+fn trace_retained_settlement_wait(
+    add_device_turn: bool, queued_turn: bool, can_park: bool, awaits: bool, epoch: u64,
+) {
     static TRACED: AtomicU64 = AtomicU64::new(0);
     let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 16 && !n.is_power_of_two() {
@@ -15700,6 +15704,10 @@ fn trace_retained_settlement_wait(add_device_turn: bool, queued_turn: bool) {
     print_u64(u64::from(add_device_turn));
     print_str(b" queued-turn=");
     print_u64(u64::from(queued_turn));
+    print_str(b" can-park/awaits/epoch=");
+    for value in [u64::from(can_park), u64::from(awaits), epoch] {
+        print_str(b"/"); print_u64(value);
+    }
     print_str(b"\n");
 }
 

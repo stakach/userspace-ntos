@@ -196,6 +196,18 @@ where
     rows.into_iter().any(|(other, occupancy)| other > sequence && occupancy.occupies_lane())
 }
 
+/// A successful root scheduler service completes one member-owed yield even when its sample
+/// was empty and the enclosing root event was already consumed. The first empty credit is
+/// claim-local; a retry that yielded again must wait for an event or actual root work.
+pub const fn queued_callback_service_epoch_advances(
+    service_completed: bool,
+    fresh_event: bool,
+    root_worked: bool,
+    first_owed_yield: bool,
+) -> bool {
+    service_completed && (fresh_event || root_worked || first_owed_yield)
+}
+
 #[cfg(test)]
 #[path = "queued_callback_continuation_tests.rs"]
 mod tests;
