@@ -786,8 +786,6 @@ def prove_foreground_console_cleared(before, expected_before_sha256, image):
         return VisualProof(False, error="console close has no exact source or frame geometry",
                            image_name=image.name, image_sha256=current_sha, fatal=True)
 
-    client_anchors = ((500, 100), (600, 100), (500, 200),
-                      (600, 200), (500, 300), (600, 300))
     def pixel(pixels, x, y):
         offset = (y * width + x) * 3
         return pixels[offset], pixels[offset + 1], pixels[offset + 2]
@@ -796,10 +794,10 @@ def prove_foreground_console_cleared(before, expected_before_sha256, image):
         red, green, blue = rgb
         return blue >= 75 and blue >= green + 25 and green >= red + 15
 
-    # Find the title's dark horizontal band in the source rather than
-    # assuming its top row. Both observed placements cover x=500 and x=600;
-    # a changed placement fails closed if those points are outside the window.
-    title_rows = [y for y in range(40, 100)
+    # The source frame proves the console's vertical position. KVM has painted
+    # its title at both y=46..69 and y=134..157; the client anchors must follow
+    # that measured title instead of remaining at the first placement.
+    title_rows = [y for y in range(40, 200)
                   if all(20 <= min(pixel(source_pixels, x, y))
                          and max(pixel(source_pixels, x, y)) <= 60
                          and max(pixel(source_pixels, x, y))
@@ -810,6 +808,8 @@ def prove_foreground_console_cleared(before, expected_before_sha256, image):
                            image_name=image.name, image_sha256=current_sha, fatal=True)
     title_y = title_rows[len(title_rows) // 2]
     title_anchors = ((500, title_y), (600, title_y))
+    client_anchors = tuple((x, title_y + offset)
+                           for offset in (50, 150, 250) for x in (500, 600))
 
     # The source must actually contain the console's black client surface at
     # each anchor. The new frame must independently show the blue wallpaper

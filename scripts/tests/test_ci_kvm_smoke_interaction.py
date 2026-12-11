@@ -432,6 +432,34 @@ class RecordedMovedHoverArrowTests(unittest.TestCase):
                                  for events, _pause in batch for event in events))
 
 
+class RecordedShiftedConsoleClearanceTests(unittest.TestCase):
+    def test_recorded_shifted_console_remains_a_nonfatal_foreground_wait(self):
+        # KVM 48780702072 boot 1: cmd.exe's real title was at y=132..158,
+        # beyond the clearance proof's old fixed title scan. The first wait
+        # frame still painted the console even though its title was absent.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "shifted_foreground_console_48780702072")
+        digests = {
+            "titled": "37e515fbdca4b2a4d13385a1bc510506366474e708750f62936b2e9d8f999aa0",
+            "still-visible": "f15e840b244cd916697015109595dd0d89dd6165a966752fa34e9de20512b422",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for label, digest in digests.items():
+                frame = root / f"{label}.ppm"
+                frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
+            titled = root / "titled.ppm"
+            still_visible = root / "still-visible.ppm"
+            source = prove_start_menu_search_box(titled)
+            self.assertIsNotNone(START_CONSOLE_TITLE.search(source.ocr_text))
+            proof = prove_foreground_console_cleared(titled, digests["titled"], still_visible)
+            self.assertFalse(proof.passed)
+            self.assertFalse(proof.fatal, proof.error)
+            self.assertEqual(proof.error, "console window still covers desktop")
+            self.assertEqual(proof.image_sha256, digests["still-visible"])
+
+
 class RecordedSearchFocusLossTests(unittest.TestCase):
     def test_recorded_caret_blink_gets_off_phase_probe_before_rearm(self):
         # KVM 48764280335 boot 2: a real focused edit had its caret on in the
