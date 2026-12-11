@@ -1246,12 +1246,21 @@ pub(crate) unsafe fn trace_queued_callback_service_decision(
     let awaits = row.and_then(|row| row.continuation.parked())
         .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service);
     let identity = selector.diagnostic_identity();
-    print_str(b"[queued-service-decision] n/index/sequence/reply/epoch/awaits/retries/completed/fresh/worked/first/advanced=");
+    let route = selector.wait_owner().0.badge();
+    let action = match row.and_then(|row| row.continuation.parked().map(|pump| (row, pump))) {
+        Some((row, component_scheduler::HostedPumpRestore::ChildWorkReady { .. }))
+            if row.child_step.is_some() => 2,
+        Some((_, component_scheduler::HostedPumpRestore::ChildWorkReady { .. })) => 1,
+        Some((_, pump)) if pump.retryable_continuation() => 3,
+        _ => 0,
+    };
+    print_str(b"[queued-service-decision] n/index/sequence/reply/epoch/awaits/retries/completed/fresh/worked/first/advanced/route/action/domain/cookie/head/item/lane/lane-gen/dispatch-epoch=");
     for value in [n, identity[0], identity[1], identity[9],
         component_scheduler::scheduler_service_epoch(), u64::from(awaits),
         row.map_or(0, |row| row.idle_retries), u64::from(completed),
         u64::from(fresh_event), u64::from(worked), u64::from(first_owed),
-        u64::from(advanced)] {
+        u64::from(advanced), route, action, identity[2], identity[3], identity[4],
+        identity[5], identity[6], identity[7], identity[8]] {
         print_str(b"/"); print_u64(value);
     }
     print_str(b"\n");
