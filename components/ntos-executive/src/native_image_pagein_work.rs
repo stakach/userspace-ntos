@@ -88,6 +88,27 @@ enum Purpose {
 enum Phase { AwaitSource, Read, Publish, MapPage, ScanSyscall, DispatchSyscall, ReplyReady, ReadyError, ReplyEntered, ReplySent, Cancel, Cancelled, Indeterminate }
 const LOCAL_FAULT_STEPS: usize = 16;
 
+#[derive(Clone, Copy)]
+struct ThreadDependencyProbe {
+    phase: Phase,
+    purpose: Purpose,
+    reply: u64,
+    pending_irp: Option<u64>,
+    cancel_requested: bool,
+}
+
+impl ThreadDependencyProbe {
+    fn capture(work: &Work) -> Self {
+        Self {
+            phase: work.phase,
+            purpose: work.purpose,
+            reply: work.reply,
+            pending_irp: work.read.as_ref().and_then(ImageRead::pending_key),
+            cancel_requested: work.cancel_requested,
+        }
+    }
+}
+
 struct Work {
     pi: usize,
     tid: u64,
@@ -142,6 +163,9 @@ static EXECUTING_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
 static mut EXECUTING_SOURCE: Option<(ImageAreaId, u32, Phase)> = None;
 static mut EXECUTING_PROBE: Option<(nt_hosted_runtime::SpanOwner, u64,
     crate::installer_child_span_census::PageInProbe)> = None;
+static mut EXECUTING_THREAD_PROBE: Option<ThreadDependencyProbe> = None;
+static THREAD_DEPENDENCY_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static TERMINAL_ROW_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 static ADMISSIONS: AtomicU64 = AtomicU64::new(0);
 static UNREADY_FAULT_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -553,6 +577,45 @@ pub(crate) unsafe fn submit_for_file_mode_input(
 pub(crate) fn has_thread(tid: u64) -> bool {
     EXECUTING_TID.load(Ordering::Acquire) == tid
         || unsafe { (&*core::ptr::addr_of!(WORK)).iter().flatten().any(|work| work.tid == tid) }
+}
+
+fn trace_thread_probe(tid: u64, kind: &[u8], probe: ThreadDependencyProbe) {
+    let phase = match probe.phase {
+        Phase::AwaitSource => 1, Phase::Read => 2, Phase::Publish => 3,
+        Phase::MapPage => 4, Phase::ScanSyscall => 5, Phase::DispatchSyscall => 6,
+        Phase::ReplyReady => 7, Phase::ReadyError => 8, Phase::ReplyEntered => 9,
+        Phase::ReplySent => 10, Phase::Cancel => 11, Phase::Cancelled => 12,
+        Phase::Indeterminate => 13,
+    };
+    let purpose = match probe.purpose {
+        Purpose::Fault => 1, Purpose::ReceiveChild => 2, Purpose::SyscallCopy(_) => 3,
+        Purpose::VmLock { .. } => 4, Purpose::VmCopy { .. } => 5,
+        Purpose::RoutedFileModeInput { .. } => 6, Purpose::SyscallRetry { .. } => 7,
+    };
+    print_str(b"[native-image-thread-614] tid/kind/phase/purpose/reply/irp/cancel=");
+    print_u64(tid); print_str(b"/"); print_str(kind); print_str(b"/");
+    print_u64(phase); print_str(b"/"); print_u64(purpose); print_str(b"/0x");
+    print_hex((probe.reply >> 32) as u32); print_hex(probe.reply as u32);
+    print_str(b"/0x");
+    let irp = probe.pending_irp.unwrap_or(0);
+    print_hex((irp >> 32) as u32); print_hex(irp as u32);
+    print_str(b"/"); print_u64(u64::from(probe.cancel_requested)); print_str(b"\n");
+}
+
+/// Read-only, bounded owner snapshot after the retirement gate identified this worker.
+pub(crate) fn trace_thread_dependency(tid: u64) {
+    let sample = THREAD_DEPENDENCY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    unsafe {
+        if EXECUTING_TID.load(Ordering::Acquire) == tid {
+            if let Some(probe) = *core::ptr::addr_of!(EXECUTING_THREAD_PROBE) {
+                trace_thread_probe(tid, b"executing", probe);
+            }
+        }
+        for work in (&*core::ptr::addr_of!(WORK)).iter().flatten().filter(|work| work.tid == tid) {
+            trace_thread_probe(tid, b"queued", ThreadDependencyProbe::capture(work));
+        }
+    }
 }
 
 pub(crate) fn has_process(pi: usize, preserve_tid: Option<u64>) -> bool {
@@ -1245,6 +1308,8 @@ unsafe fn redrive_rows(
                 *core::ptr::addr_of_mut!(EXECUTING_SOURCE) =
                     Some((work.view.view.area(), work.rva, work.phase));
                 *core::ptr::addr_of_mut!(EXECUTING_PROBE) = diagnostic_probe(&work, true);
+                *core::ptr::addr_of_mut!(EXECUTING_THREAD_PROBE) =
+                    Some(ThreadDependencyProbe::capture(&work));
                 work.drive_progress = false;
                 let before = core::mem::discriminant(&work.phase);
                 let pending_before = work.read.as_ref().and_then(ImageRead::pending_key);
@@ -1305,8 +1370,19 @@ unsafe fn redrive_rows(
             }
         });
         if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
+        else if handler.pm.thread(work.logical.thread().thread_id())
+            .is_some_and(|thread| thread.state == nt_process::ThreadState::Terminated)
+            || handler.pm.process(work.logical.process().pid)
+                .is_some_and(|process| process.state == nt_process::ProcessState::Terminated)
+        {
+            let sample = TERMINAL_ROW_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+            if sample <= 16 || sample.is_power_of_two() {
+                trace_thread_probe(work.tid, b"terminal-done", ThreadDependencyProbe::capture(&work));
+            }
+        }
         *core::ptr::addr_of_mut!(EXECUTING_SOURCE) = None;
         *core::ptr::addr_of_mut!(EXECUTING_PROBE) = None;
+        *core::ptr::addr_of_mut!(EXECUTING_THREAD_PROBE) = None;
         EXECUTING_TID.store(0, Ordering::Release);
         EXECUTING_PI.store(u64::MAX, Ordering::Release);
         EXECUTING_CALLER_PI.store(u64::MAX, Ordering::Release);

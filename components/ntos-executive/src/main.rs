@@ -19606,6 +19606,9 @@ unsafe fn trace_hosted_thread_runtime_dependencies(tid: u64) {
         mask | (u64::from(*present) << bit)
     });
     trace_hosted_thread_retire_gate(tid, b"runtime-mask", mask);
+    if mask & (1 << 12) != 0 {
+        native_image_pagein_work::trace_thread_dependency(tid);
+    }
 }
 
 /// A termination that met this caller's unsettled CALLS timer refused before suspending the
