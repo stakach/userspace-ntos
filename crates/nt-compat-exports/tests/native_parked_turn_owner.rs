@@ -241,6 +241,16 @@ static NOW: AtomicU64 = AtomicU64::new(0);
 fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
 static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
 static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
+// The extracted receive-arm diagnostic reads these counters; timer effects remain
+// controlled by delay_timer_program and the fixture's effect log.
+struct TimerArmAuthority;
+impl TimerArmAuthority {
+    fn physical_wake_100ns(&self) -> u64 { 0 }
+    fn is_armed(&self) -> bool { false }
+}
+static LAST_REARM_AUTHORITY: TimerArmAuthority = TimerArmAuthority;
+static TIMER_SHOTS_PROGRAMMED: AtomicU64 = AtomicU64::new(0);
+static DELAY_TIMER_IRQ_STATE: AtomicU64 = AtomicU64::new(1);
 /// The inputs of a CONNECT pump's empty child decision, as `local_child_inputs` reads them.
 static LOCAL_CHILD: Mutex<nt_driver_start::LocalChildInputs> = Mutex::new(
     nt_driver_start::LocalChildInputs {
