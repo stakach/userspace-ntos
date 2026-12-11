@@ -68,6 +68,7 @@ mod registry_key_targets;
 mod registry_security_audit;
 mod diagnostic_receipt_budget;
 mod explorer_text_paint_trace;
+mod explorer_key_route_trace;
 mod diagnostic_repeat_filter;
 mod registry_checkpoint_audit;
 mod registry_query_audit;

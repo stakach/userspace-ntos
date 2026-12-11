@@ -4199,6 +4199,19 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             return CompletedEffect::Uncertain;
         }
         if output_len == win32k_glue::COMPLETED_MSG_SNAPSHOT_BYTES {
+            if let (Some(message), Some(context)) = (
+                nt_user_callback::published_keydown_message(
+                    dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                    &dispatch.arg_snapshot[..output_len],
+                ),
+                dispatch.dispatch_context,
+            ) {
+                crate::explorer_key_route_trace::published(
+                    nt_handler, dispatch.logical_caller, completion_pi, context.dispatch_id,
+                    dispatch.ssn, message,
+                    crate::explorer_key_route_trace::Route::Retained,
+                );
+            }
             copied_char_output = nt_user_callback::published_char_message(
                 dispatch.ssn, dispatch.status, dispatch.provider_output_len,
                 &dispatch.arg_snapshot[..output_len],
@@ -4228,7 +4241,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             print_hex_u64(hwnd);
             print_str(b" message=0x");
             print_hex(message.unwrap_or(0));
-            if message == Some(nt_user_callback::WM_CHAR) {
+            if message.is_some_and(nt_user_callback::message_wparam_is_private) {
                 print_str(b" wParam=<private>");
             } else {
                 print_str(b" wParam=0x");

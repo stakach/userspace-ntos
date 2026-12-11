@@ -38,9 +38,10 @@ pub use dispatch_return::{DispatchReturn, DispatchReturnError, DispatchReturnRec
 mod windowproc;
 pub use message_output::{
     message_dispatch_output_length, message_dispatch_output_length_matches_result,
-    message_dispatch_returned_message, published_char_message, published_char_code_unit,
-    published_left_button_message,
-    staged_dispatch_char_message, PublishedCharMessage, PublishedMouseMessage, StagedCharMessage,
+    message_dispatch_returned_message, message_wparam_is_private,
+    published_char_message, published_char_code_unit,
+    published_keydown_message, published_left_button_message, staged_dispatch_char_message,
+    PublishedCharMessage, PublishedKeydownMessage, PublishedMouseMessage, StagedCharMessage,
 };
 mod text_paint_trace;
 pub use text_paint_trace::{TextPaintTrace, TextTraceArm, TextTraceCaller, TextTraceFidelity,

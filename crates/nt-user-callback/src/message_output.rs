@@ -2,7 +2,7 @@
 
 use crate::{
     DISPATCH_MESSAGE_OUTPUT_BYTES, NTUSER_DISPATCH_MESSAGE_SSN, NTUSER_GET_MESSAGE_SSN,
-    NTUSER_PEEK_MESSAGE_SSN, WM_CHAR, WM_QUIT,
+    NTUSER_PEEK_MESSAGE_SSN, WM_CHAR, WM_KEYDOWN, WM_QUIT,
 };
 
 const WM_LBUTTONDOWN: u32 = 0x0201;
@@ -11,6 +11,12 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_NCLBUTTONDOWN: u32 = 0x00a1;
 const WM_NCLBUTTONUP: u32 = 0x00a2;
 const WM_NCLBUTTONDBLCLK: u32 = 0x00a3;
+
+/// Keyboard-message WPARAM may identify a typed key or character. Diagnostic
+/// serial may name the message kind but must not print this payload.
+pub const fn message_wparam_is_private(message: u32) -> bool {
+    message >= 0x0100 && message <= 0x0109
+}
 
 /// One fully published mouse message returned to a USER message loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +43,40 @@ pub struct StagedCharMessage {
 pub struct PublishedCharMessage {
     pub hwnd: u64,
     pub time: u32,
+}
+
+/// Window and timestamp of a provider-published `WM_KEYDOWN`.
+/// The key value remains private to the complete copied `MSG`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PublishedKeydownMessage {
+    pub hwnd: u64,
+    pub time: u32,
+}
+
+/// Recognize a complete `WM_KEYDOWN` returned by Get/Peek after client copyout.
+/// A keyboard-class edge alone is not a published GUI message; Peek may repeat
+/// the same queued message, so this receipt does not count dequeue or dispatch.
+pub fn published_keydown_message(
+    ssn: u64,
+    raw_result: u64,
+    published_length: u32,
+    bytes: &[u8],
+) -> Option<PublishedKeydownMessage> {
+    if !message_dispatch_returned_message(ssn, raw_result)
+        || published_length != DISPATCH_MESSAGE_OUTPUT_BYTES
+        || bytes.len() != DISPATCH_MESSAGE_OUTPUT_BYTES as usize
+        || u32::from_le_bytes(bytes[8..12].try_into().ok()?) != WM_KEYDOWN
+    {
+        return None;
+    }
+    let hwnd = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    if hwnd == 0 {
+        return None;
+    }
+    Some(PublishedKeydownMessage {
+        hwnd,
+        time: u32::from_le_bytes(bytes[0x20..0x24].try_into().ok()?),
+    })
 }
 
 /// Recognize a complete `WM_CHAR` returned by Get/Peek after its output has been copied back.
@@ -169,6 +209,16 @@ pub const fn message_dispatch_output_length_matches_result(
 mod tests {
     use super::*;
     use crate::NTUSER_DISPATCH_MESSAGE_SSN;
+
+    #[test]
+    fn keyboard_message_payloads_are_private_in_diagnostic_serial() {
+        for message in 0x0100..=0x0109 {
+            assert!(message_wparam_is_private(message));
+        }
+        for message in [0, WM_QUIT, WM_LBUTTONDOWN, WM_LBUTTONUP] {
+            assert!(!message_wparam_is_private(message));
+        }
+    }
 
     #[test]
     fn mouse_receipt_requires_exact_published_message_and_preserves_target() {

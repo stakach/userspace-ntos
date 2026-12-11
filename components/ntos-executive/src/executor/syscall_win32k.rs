@@ -4551,6 +4551,15 @@ pub(super) unsafe fn syscall_win32k_route(
                 }
                 st = 0;
             } else if explorer_gui_client {
+                if let Some(message) = nt_user_callback::published_keydown_message(
+                    lp.msg.m0, st, direct_provider_output_len, output,
+                ) {
+                    crate::explorer_key_route_trace::published(
+                        &nt_handler, dispatch_client.logical_caller, pi, dispatch_id,
+                        lp.msg.m0, message,
+                        crate::explorer_key_route_trace::Route::Immediate,
+                    );
+                }
                 published_char_output = nt_user_callback::published_char_message(
                     lp.msg.m0, st, direct_provider_output_len, output,
                 );
@@ -4729,7 +4738,7 @@ pub(super) unsafe fn syscall_win32k_route(
             print_hex_u64(hwnd);
             print_str(b" message=0x");
             print_hex(message);
-            if message as u32 == nt_user_callback::WM_CHAR {
+            if nt_user_callback::message_wparam_is_private(message) {
                 print_str(b" wParam=<private>");
             } else {
                 print_str(b" wParam=0x");
