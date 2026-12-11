@@ -1020,8 +1020,12 @@ unsafe fn member_service_owed(mut entered: EnteredPump) -> SchedulerReceiveItera
         // No lane runs: nothing is held, the service alone is owed.
         ServiceParkOutcome::NoRunningLane =>
             (SchedulerYieldStep::Service, SchedulerYieldOrigin::ServiceRefused),
-        ServiceParkOutcome::Parked(parent) =>
-            (SchedulerYieldStep::Restore(parent.into_ticket()), SchedulerYieldOrigin::ServiceRefused),
+        ServiceParkOutcome::Parked(parent) => match parent.into_scheduler_service_ticket() {
+            Ok(ticket) =>
+                (SchedulerYieldStep::Restore(ticket), SchedulerYieldOrigin::ServiceRefused),
+            Err(ticket) =>
+                (SchedulerYieldStep::Quarantined(ticket), SchedulerYieldOrigin::ServiceRefused),
+        },
         // The park was refused before any effect: the lane still runs, the service is owed.
         ServiceParkOutcome::RefusedNoEffect(_) =>
             (SchedulerYieldStep::Service, SchedulerYieldOrigin::ServiceRefused),

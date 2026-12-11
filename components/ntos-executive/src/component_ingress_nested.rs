@@ -119,6 +119,15 @@ impl ParkedParentHandle {
         ticket
     }
 
+    /// Transfer a newly parked scheduler-service parent into the exact restore owner. The
+    /// ticket is retained even if the pure row transition refuses; that refusal cannot make
+    /// the physical hold safe to drop or authorize a second park.
+    pub(crate) unsafe fn into_scheduler_service_ticket(self) -> Result<NestedRestoreTicket, NestedRestoreTicket> {
+        let admitted = retain_parked_parent_for_restore(&self, false);
+        let ticket = self.into_ticket();
+        admitted.map(|()| ticket).map_err(|_| ticket)
+    }
+
     pub(crate) fn identity(&self) -> NestedExecutionIdentity {
         self.identity
     }
@@ -1269,19 +1278,29 @@ pub(crate) unsafe fn restore_or_retain(
 pub(crate) unsafe fn retain_child_work_parent(
     handle: &mut Option<ParkedParentHandle>,
 ) -> Result<Option<NestedRestoreTicket>, Error> {
-    let Some(ticket) = handle.as_ref() else { return Ok(None) };
+    let Some(parent_handle) = handle.as_ref() else { return Ok(None) };
+    retain_parked_parent_for_restore(parent_handle, true)?;
+    Ok(claim_refused(handle))
+}
+
+/// Both child work and scheduler service first name the same retained physical row. The
+/// transfer is pure; only its caller decides which continuation owns the resulting ticket.
+unsafe fn retain_parked_parent_for_restore(
+    handle: &ParkedParentHandle, child_work: bool,
+) -> Result<(), Error> {
     let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
-        .get_mut(ticket.index)
+        .get_mut(handle.index)
         .and_then(Option::as_mut)
         .ok_or(Error::Admission)?;
-    if !row_matches(ticket, parent)
+    if !row_matches(handle, parent)
         || parent.phase != ParentPhase::Parked || !parent.physical.held()
+        || (!child_work && parent.child_work_retained)
     {
         return Err(Error::Admission);
     }
     parent.phase = ParentPhase::RestorePending;
-    parent.child_work_retained = true;
-    Ok(claim_refused(handle))
+    parent.child_work_retained |= child_work;
+    Ok(())
 }
 
 /// Read-only route census for a bounded child-work diagnostic. A set bit reports an observed

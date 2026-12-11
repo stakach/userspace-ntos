@@ -134,7 +134,7 @@ struct Dispatch { route: Route, epoch: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ticket(u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SchedulerYieldStep { Service, Restore(Ticket), Receive }
+enum SchedulerYieldStep { Service, Restore(Ticket), Receive, Quarantined(Ticket) }
 impl SchedulerYieldStep {
     fn may_receive(self) -> bool { self == Self::Receive }
     const fn retryable(&self) -> bool { matches!(self, Self::Service | Self::Restore(_)) }
@@ -228,7 +228,12 @@ mod spawn_hosts {
         pub mod nested {
             use super::super::super::super::super::*;
             pub struct ParkedParent(u64);
-            impl ParkedParent { pub fn into_ticket(self) -> Ticket { Ticket(self.0) } }
+            impl ParkedParent {
+                pub fn into_ticket(self) -> Ticket { Ticket(self.0) }
+                pub fn into_scheduler_service_ticket(self) -> Result<Ticket, Ticket> {
+                    Ok(self.into_ticket())
+                }
+            }
             pub enum ServiceParkOutcome {
                 NoRunningLane, Parked(ParkedParent), RefusedNoEffect(()), Retained(()),
             }
