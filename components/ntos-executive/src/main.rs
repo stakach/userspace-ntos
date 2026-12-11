@@ -19580,6 +19580,34 @@ fn trace_hosted_thread_retire_gate(tid: u64, stage: &[u8], detail: u64) {
     print_str(b"\n");
 }
 
+/// Bit positions match the dependencies in `terminate_hosted_thread_mechanism` below.
+/// Observation occurs only after one of the pure predicates refused retirement.
+unsafe fn trace_hosted_thread_runtime_dependencies(tid: u64) {
+    let present = [
+        (&*core::ptr::addr_of!(SYNCHRONOUS_FILE_WAITERS)).has_runtime_dependency_for_thread(tid),
+        object_wait_apc::has_thread(tid),
+        object_wait_reply::has_thread(tid),
+        pending_file_apc::has_thread(tid),
+        current_apc::has_thread(tid),
+        registry_mutation_work::has_thread(tid),
+        spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid),
+        spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_thread(tid),
+        section_metadata_work::has_thread(tid),
+        process_image_snapshot_work::has_thread(tid),
+        hosted_spawn_uncertainty::has_thread(tid),
+        section_pagein_work::has_thread(tid),
+        native_image_pagein_work::has_thread(tid),
+        vm_lock_pagein_work::has_thread(tid),
+        vm_copy_work::has_thread(tid),
+        service_sec_image::section_writeback_work::has_thread(tid),
+        service_sec_image::section_extend_work::has_thread(tid),
+    ];
+    let mask = present.iter().enumerate().fold(0u64, |mask, (bit, present)| {
+        mask | (u64::from(*present) << bit)
+    });
+    trace_hosted_thread_retire_gate(tid, b"runtime-mask", mask);
+}
+
 /// A termination that met this caller's unsettled CALLS timer refused before suspending the
 /// thread. Its owner calls this after settling or activating that row, so the retained
 /// termination is retried; `hosted_termination::reconcile` acts only on a terminated thread
@@ -19666,6 +19694,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || service_sec_image::section_extend_work::has_thread(tid)
     {
         trace_hosted_thread_retire_gate(tid, b"runtime-dependent", tcb);
+        trace_hosted_thread_runtime_dependencies(tid);
         return false;
     }
     // A provider-side KeWait owns both the component rendezvous and this thread's native reply.
@@ -19727,6 +19756,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || service_sec_image::section_extend_work::has_thread(tid)
     {
         trace_hosted_thread_retire_gate(tid, b"post-win32-dependent", tcb);
+        trace_hosted_thread_runtime_dependencies(tid);
         return false;
     }
     // The stop above already acknowledged; no second Suspend after cancellation erased its owner.
