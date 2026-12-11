@@ -462,6 +462,54 @@ class RecordedShiftedConsoleClearanceTests(unittest.TestCase):
 
 
 class RecordedSearchFocusLossTests(unittest.TestCase):
+    def test_rearmed_console_focus_waits_for_fresh_caret_on_unchanged_edit(self):
+        fixture = Path(__file__).parent / "fixtures" / "search_caret_after_console_48894552624"
+        script = Script((1024, 768), 0, load_script(DEFAULT_SCRIPT).steps[:4])
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            on = gzip.decompress((fixture / "on.ppm.gz").read_bytes())
+            off = gzip.decompress((fixture / "off.ppm.gz").read_bytes())
+            (root / "precheck.ppm").write_bytes(on)
+            precheck = prove_search_focus(root / "precheck.ppm")
+            self.assertTrue(precheck.passed)
+            self.assertEqual(precheck.image_sha256,
+                             "e5385433a30e823782de263369fb3b308ca51e47d9e77fb3b31e654b501bb7ad")
+            self.assertEqual(hashlib.sha256(off).hexdigest(),
+                             "52100449c1fbdfa10374a523b830b614d39790226e19916762b0df08ff2276cc")
+            frames = iter((off, off, on))
+            now = [2.0]
+            inputs = []
+            runner = InteractionRunner(
+                script, inputs.append,
+                lambda name: (root / name).write_bytes(next(frames)),
+                root / "interaction.jsonl", clock=lambda: now[0],
+                checks={"search-focus": lambda name: prove_search_focus(root / name)},
+                search_surface=lambda before, digest, after:
+                    prove_same_start_search_surface(root / before, digest, root / after))
+            runner.arm(0)
+            runner.index = 3
+            runner.acted = True
+            runner.step_started_at = 0
+            runner.step_deadline = 60
+            runner.next_at = now[0]
+            runner.search_result_rearms = 1
+            runner._search_focus_click_skipped = True
+            runner._search_focus_precheck = (
+                precheck.image_name, precheck.image_sha256, precheck.search_rect)
+
+            for _ in range(2):
+                runner.advance(now[0])
+                self.assertFalse(runner.halted)
+                self.assertEqual(runner.index, 3)
+                self.assertEqual(runner.step_deadline, 60)
+                self.assertEqual(inputs, [])
+                now[0] = runner.next_at
+            runner.advance(now[0])
+            self.assertTrue(runner.finished)
+            self.assertTrue(runner.checkpoints["search-focus"].passed)
+            self.assertEqual(runner.search_result_rearms, 1)
+            self.assertEqual(inputs, [])
+
     def test_recorded_caret_blink_gets_off_phase_probe_before_rearm(self):
         # KVM 48764280335 boot 2: a real focused edit had its caret on in the
         # neutral frame, off in probes 2.02 seconds apart, then on again in the

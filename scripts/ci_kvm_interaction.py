@@ -858,14 +858,19 @@ class InteractionRunner:
         if (surface.fatal or surface.image_name != frame
                 or surface.image_sha256 != proof.image_sha256):
             raise RuntimeError("search focus surface proof changed captured frame")
+        same_edit = surface.passed and surface.search_rect == prior_rect
         if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
+            # A console rearm can exhaust the recovery budget while this edit
+            # is still visible. Keep polling for its caret under the existing
+            # deadline without pressing any button or key.
+            if same_edit:
+                return False
             raise RuntimeError("search focus lost after bounded rearm")
         deadline = (self.step_deadline if self._search_focus_retry_deadline is None
                     else min(self.step_deadline, self._search_focus_retry_deadline))
         if completed_at + SEARCH_RESULT_REARM_PAUSE >= deadline:
             raise RuntimeError("search focus retry exceeded original deadline")
         self._search_focus_retry_deadline = deadline
-        same_edit = surface.passed and surface.search_rect == prior_rect
         self._rearm_search_sequence(
             frame, "search-focus" if same_edit else "start-menu",
             "search caret absent on unchanged edit" if same_edit
