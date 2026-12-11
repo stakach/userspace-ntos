@@ -39,6 +39,8 @@ use std::sync::atomic::{{AtomicBool, AtomicU64, Ordering}};
 static DUE: AtomicBool = AtomicBool::new(false);
 static WAKE_CALLS: AtomicU64 = AtomicU64::new(0);
 static COMPLETE: AtomicBool = AtomicBool::new(true);
+static OWNS_VOLUME: AtomicBool = AtomicBool::new(false);
+static AUTONOMOUS_CALLS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) struct ParkedCallbackRootService {{
     pub(crate) scheduler_completed: bool,
@@ -46,16 +48,20 @@ pub(crate) struct ParkedCallbackRootService {{
 }}
 
 struct Sample;
-impl Sample {{ fn is_empty(&self) -> bool {{ true }} }}
+impl Sample {{
+    fn is_empty(&self) -> bool {{ true }}
+    fn work_counts(&self) -> (u64, u64, u64) {{ (0, 0, 0) }}
+}}
 mod driver_launch {{
     pub type QueuedCallbackSelector = u64;
     pub type QueuedCallbackRootAction = u64;
+    pub enum SchedulerServiceRefusal {{ Park, ParentRetained(()) }}
     pub struct ComponentSchedulerScope;
     impl ComponentSchedulerScope {{
         pub fn enter() -> Self {{ Self }}
-        pub unsafe fn service_irq_yield(&self, _: u64) -> Result<crate::Sample, ()> {{
+        pub unsafe fn service_irq_yield(&self, _: u64) -> Result<crate::Sample, SchedulerServiceRefusal> {{
             if crate::COMPLETE.load(crate::Ordering::SeqCst) {{ Ok(crate::Sample) }}
-            else {{ Err(()) }}
+            else {{ Err(SchedulerServiceRefusal::Park) }}
         }}
     }}
     pub unsafe fn service_queued_callback_owner_due_wait(
@@ -76,9 +82,17 @@ mod nested_root_progress {{
     }}
 }}
 fn trace_root_progress_stop(_: &()) {{}}
-mod writable_fs {{ pub mod volume_owner {{ pub fn owns_volume() -> bool {{ false }} }} }}
+fn trace_parked_callback_root_service(
+    _: u64, _: u64, _: u64, _: u64, _: u64, _: u64, _: bool, _: Result<bool, ()>,
+) {{}}
+mod writable_fs {{ pub mod volume_owner {{
+    pub fn owns_volume() -> bool {{ crate::OWNS_VOLUME.load(crate::Ordering::SeqCst) }}
+}} }}
 mod shared_ingress {{ pub mod owner {{ pub mod runtime {{
-    pub unsafe fn service_autonomous() -> Result<bool, ()> {{ Ok(false) }}
+    pub unsafe fn service_autonomous() -> Result<bool, ()> {{
+        crate::AUTONOMOUS_CALLS.fetch_add(1, crate::Ordering::SeqCst);
+        Ok(false)
+    }}
 }} }} }}
 
 {root}
@@ -103,6 +117,19 @@ fn refused_scheduler_service_cannot_wake_a_member_wait() {{
     assert!(!service.scheduler_completed);
     assert_eq!(WAKE_CALLS.load(Ordering::SeqCst), 0);
     assert!(DUE.load(Ordering::SeqCst));
+}}
+
+#[test]
+fn root_autonomous_service_respects_volume_ownership() {{
+    COMPLETE.store(true, Ordering::SeqCst);
+    DUE.store(false, Ordering::SeqCst);
+    AUTONOMOUS_CALLS.store(0, Ordering::SeqCst);
+    OWNS_VOLUME.store(true, Ordering::SeqCst);
+    unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
+    assert_eq!(AUTONOMOUS_CALLS.load(Ordering::SeqCst), 0);
+    OWNS_VOLUME.store(false, Ordering::SeqCst);
+    unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
+    assert_eq!(AUTONOMOUS_CALLS.load(Ordering::SeqCst), 1);
 }}
 "#
     );
@@ -244,6 +271,9 @@ unsafe fn reply_hosted_driver_waiter(
     ACKS.fetch_add(1, Ordering::SeqCst);
     true
 }}
+unsafe fn trace_queued_callback_wait_selection(
+    _: &HostedDriverRawWaiter, _: bool, _: bool,
+) {{}}
 
 {owner}
 {redrive}
