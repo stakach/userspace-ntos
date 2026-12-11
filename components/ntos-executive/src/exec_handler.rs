@@ -21648,23 +21648,7 @@ impl ExecNtHandler {
             PM_HANDLES_CLOSED.fetch_add(1, Ordering::Relaxed);
         }
         for file_id in reserved_files {
-            let cancelled = driver_launch::cancel_hosted_file_lifecycle_reservation(file_id);
-            // #614: a console client may exit while its conhost window stays live. Record
-            // whether the exact hosted File crossed from process-handle rundown into the
-            // canonical CLEANUP/CLOSE owner. This is observation only; the File's native
-            // generation and lifecycle row remain authoritative.
-            static RUNDOWN_FILE_SAMPLES: AtomicU64 = AtomicU64::new(0);
-            if RUNDOWN_FILE_SAMPLES.fetch_add(1, Ordering::Relaxed) < 256 {
-                let file = driver_launch::io_manager_mut().file(nt_io_manager::FileId(file_id));
-                print_str(b"[process-rundown-file] pid/file/cancelled/present/deferred/irp-refs=");
-                print_u64(pid as u64);
-                print_str(b"/"); print_hex_u64(file_id);
-                print_str(b"/"); print_u64(u64::from(cancelled));
-                print_str(b"/"); print_u64(u64::from(file.is_some()));
-                print_str(b"/"); print_u64(u64::from(file.is_some_and(|file| file.close_deferred)));
-                print_str(b"/"); print_u64(file.map_or(0, |file| file.outstanding_irp_refs as u64));
-                print_str(b"\n");
-            }
+            let _ = driver_launch::cancel_hosted_file_lifecycle_reservation(file_id);
         }
         unsafe {
             crate::power_manager::remove_process_wakeup_latency(pid as u64);

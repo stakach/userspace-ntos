@@ -27,32 +27,14 @@ fn function<'a>(source: &'a str, signature: &str) -> Option<&'a str> {
 
 fn completion_handoff() -> String {
     const SIGNATURE: &str = "unsafe fn finish_completed_row(";
-    if let Some(helper) = function(SOURCE, SIGNATURE) {
-        let redrive = function(SOURCE, "unsafe fn redrive_rows(")
-            .expect("production image page-in redrive");
-        assert!(
-            redrive.contains("finish_completed_row(index, work, done, handler)"),
-            "redrive must use the executed completion handoff",
-        );
-        return helper.to_owned();
-    }
-
-    // Before the refactor, execute the existing native tail verbatim. This baseline
-    // compiles and fails because completion clears ownership without retrying termination.
-    let start = SOURCE
-        .find("        if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }")
-        .expect("production image page-in completion tail");
-    let end_marker = "        EXECUTING_INDEX.store(u64::MAX, Ordering::Release);";
-    let end = start
-        + SOURCE[start..]
-            .find(end_marker)
-            .expect("production executing-index retirement")
-        + end_marker.len();
-    format!(
-        "unsafe fn finish_completed_row(index: usize, work: Work, done: bool, \
-         handler: &mut ExecNtHandler) {{\n{}\n}}",
-        &SOURCE[start..end]
-    )
+    let helper = function(SOURCE, SIGNATURE).expect("production image page-in completion handoff");
+    let redrive = function(SOURCE, "unsafe fn redrive_rows(")
+        .expect("production image page-in redrive");
+    assert!(
+        redrive.contains("finish_completed_row(index, work, done, handler)"),
+        "redrive must use the executed completion handoff",
+    );
+    helper.to_owned()
 }
 
 #[test]
@@ -137,21 +119,13 @@ impl ProcessManager {
         } else { nt_process::ProcessState::Running } })
     }
 }
-struct ThreadDependencyProbe;
-impl ThreadDependencyProbe {
-    fn capture(_: &Work) -> Self { Self }
-}
-fn trace_thread_probe(_: u64, _: &[u8], _: ThreadDependencyProbe) {}
-
 static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING_SOURCE: Option<()> = None;
 static mut EXECUTING_PROBE: Option<()> = None;
-static mut EXECUTING_THREAD_PROBE: Option<()> = None;
 static EXECUTING_TID: AtomicU64 = AtomicU64::new(0);
 static EXECUTING_PI: AtomicU64 = AtomicU64::new(u64::MAX);
 static EXECUTING_CALLER_PI: AtomicU64 = AtomicU64::new(u64::MAX);
 static EXECUTING_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
-static TERMINAL_ROW_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static ATTEMPTS: Mutex<Vec<(Logical, bool, bool)>> = Mutex::new(Vec::new());
 
 mod hosted_termination {
@@ -179,7 +153,6 @@ unsafe fn enter(rows: Vec<Option<Work>>, index: usize) {
     *core::ptr::addr_of_mut!(WORK) = rows;
     *core::ptr::addr_of_mut!(EXECUTING_SOURCE) = Some(());
     *core::ptr::addr_of_mut!(EXECUTING_PROBE) = Some(());
-    *core::ptr::addr_of_mut!(EXECUTING_THREAD_PROBE) = Some(());
     EXECUTING_TID.store(744, Ordering::Release);
     EXECUTING_PI.store(27, Ordering::Release);
     EXECUTING_CALLER_PI.store(27, Ordering::Release);
@@ -193,7 +166,6 @@ fn cleared() {
     unsafe {
         assert!((*core::ptr::addr_of!(EXECUTING_SOURCE)).is_none());
         assert!((*core::ptr::addr_of!(EXECUTING_PROBE)).is_none());
-        assert!((*core::ptr::addr_of!(EXECUTING_THREAD_PROBE)).is_none());
     }
 }
 fn main() {
