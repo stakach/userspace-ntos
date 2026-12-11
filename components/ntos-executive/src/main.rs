@@ -18474,12 +18474,14 @@ unsafe fn ack_parked_queued_callback_timer(badge: u64) -> Result<(), nt_status::
     LAST_REARM_AUTHORITY.invalidate();
     TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
     let ack = delay_timer_ack_irq();
+    let ticks = TIMER_TICKS_SEEN.load(Ordering::Relaxed);
+    let irq = DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire);
+    drop(_delivery);
     let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
     if n <= 8 || n.is_power_of_two() {
         print_str(b"[queued-callback-timer-ack] n/badge/shot-armed/shot-wake/shot-source/ticks/irq/acked=");
         for value in [n, badge, u64::from(shot_armed), shot_wake, shot_source,
-            TIMER_TICKS_SEEN.load(Ordering::Relaxed),
-            DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire), u64::from(ack.is_ok())] {
+            ticks, irq, u64::from(ack.is_ok())] {
             print_str(b"/"); print_u64(value);
         }
         print_str(b"\n");
