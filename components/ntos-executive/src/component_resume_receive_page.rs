@@ -22,6 +22,52 @@ pub(crate) fn pending_is_page_holder(
         && win32k_glue::shared_page_client_identity(client) == identity.client
 }
 
+/// The exact Busy refusal, copied before any child permit or page authority moves. Sampling
+/// bounds serial output if a retained child reaches the same refusal on repeated root turns.
+fn trace_receive_restore_fence(
+    parent: &crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
+    child: nt_component_suspension::ExternalAdmissionKey,
+    frame: &nt_component_suspension::SuspensionFrame<ComponentNativeContinuation, ComponentSuspensionCompletion>,
+    top: Option<&nt_component_suspension::SuspensionFrame<ComponentNativeContinuation, ComponentSuspensionCompletion>>,
+    holder: nt_user_callback::SharedPageCurrentHolder,
+    snapshot: nt_component_suspension::ReceiveRestoreFenceSnapshot,
+    deferred: bool,
+    binding: Result<nt_component_suspension::LaneBinding, nt_component_suspension::LaneError>,
+) {
+    use core::fmt::Write as _;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let (index, generation) = parent.ticket().trace_selector();
+    let mut record = nt_printf::record::RecordBuffer::<384>::new();
+    let _ = writeln!(record,
+        "[receive-restore-fence] sample={sample} child={child:?} parent={:?} parked={index}/{generation} physical={binding:?}",
+        parent.identity());
+    sel4_rt::print_record(record.bytes());
+    let mut record = nt_printf::record::RecordBuffer::<384>::new();
+    let _ = writeln!(record, "[receive-restore-fence] holder={holder:?}");
+    sel4_rt::print_record(record.bytes());
+    let mut record = nt_printf::record::RecordBuffer::<384>::new();
+    let _ = writeln!(record,
+        "[receive-restore-fence] candidate-key={:?} candidate-owner={:?} candidate-phase={:?}",
+        frame.key, frame.owner, receive_page_frame_phase(&frame.phase));
+    sel4_rt::print_record(record.bytes());
+    let mut record = nt_printf::record::RecordBuffer::<384>::new();
+    let _ = writeln!(record,
+        "[receive-restore-fence] actual-top={:?}",
+        top.map(|frame| (frame.key, frame.owner, receive_page_frame_phase(&frame.phase))));
+    sel4_rt::print_record(record.bytes());
+    let mut record = nt_printf::record::RecordBuffer::<384>::new();
+    let _ = writeln!(record,
+        "[receive-restore-fence] scope={:?} waiting={:?} running={:?} terminals={:?}/{:?} foreign={} newer={} busy={} sole={} deferred={}",
+        snapshot.scope, snapshot.waiting_frame, snapshot.running,
+        snapshot.terminal_lanes, snapshot.terminal_count, snapshot.terminal_foreign,
+        snapshot.newer_nested_execution, snapshot.execution_busy,
+        snapshot.sole_holder_fence, deferred);
+    sel4_rt::print_record(record.bytes());
+}
+
 fn receive_page_frame_phase<R>(
     phase: &nt_component_suspension::SuspensionPhase<R>,
 ) -> nt_user_host::receive_page_progress::ReceivePageFramePhase {
@@ -436,13 +482,21 @@ pub(crate) unsafe fn claim_receive_page(
             let refusal = nt_user_host::receive_boundary_refusal::ReceiveBoundaryRefusal::new(
                 Check::Readiness, Cause::Lane(error));
             // Only a fence held solely by the Active page holder's lane waits (#696).
-            let holder_fence = match crate::win32k_shared_page_authority::current_holder() {
-                nt_user_callback::SharedPageCurrentHolder::Active(holder) => lanes
-                    .receive_restore_fenced_only_by(
-                        scope, key, frame.owner, child, holder.dispatch.lane),
-                _ => false,
+            let holder = crate::win32k_shared_page_authority::current_holder();
+            let holder_lane = match holder {
+                nt_user_callback::SharedPageCurrentHolder::Active(identity) =>
+                    Some(identity.dispatch.lane),
+                _ => None,
             };
-            return Ok(Err(if refusal.waits_on_page_holder(holder_fence) {
+            let snapshot = lanes.receive_restore_fence_snapshot(
+                scope, key, frame.owner, child, holder_lane);
+            let deferred = refusal.waits_on_page_holder(snapshot.sole_holder_fence);
+            if matches!(error, nt_component_suspension::LaneError::Busy) {
+                trace_receive_restore_fence(parent, child, frame, lanes.top(lane).ok().flatten(),
+                    holder, snapshot, deferred,
+                    lanes.binding(lane));
+            }
+            return Ok(Err(if deferred {
                 OuterBoundaryError::Deferred(runtime::ReceivePageBlocker {
                     parent: parent.identity(), child,
                 })

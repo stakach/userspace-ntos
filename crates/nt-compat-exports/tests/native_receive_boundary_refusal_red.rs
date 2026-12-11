@@ -28,7 +28,7 @@ fn readiness_refusal_keeps_its_lane_error_and_waits_only_on_the_holder_fence() {
     assert!(!claim.contains("map_err(|_| runtime::Error::Admission)"),
         "NotTop and every other lane error must not collapse into Admission");
     assert!(claim.contains("Check::Readiness, Cause::Lane(error)"));
-    assert!(claim.contains("receive_restore_fenced_only_by("),
-        "the wait must be proven against the exact holder lane");
+    assert!(claim.contains("receive_restore_fence_snapshot("),
+        "the wait must be proven against a snapshot of the exact holder lane");
     assert!(claim.contains("waits_on_page_holder("));
 }

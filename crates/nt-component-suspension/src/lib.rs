@@ -158,6 +158,7 @@ pub use ingress::{
 };
 mod resume_pass;
 mod receive_suspension;
+pub use receive_suspension::ReceiveRestoreFenceSnapshot;
 mod root_maintenance;
 pub use root_maintenance::RootMaintenanceNestedResult;
 mod nested_restore_frame;
