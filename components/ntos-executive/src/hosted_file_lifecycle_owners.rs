@@ -40,6 +40,16 @@ struct Row {
 static mut ROWS: Vec<Row> = Vec::new();
 static RETRY_READY: AtomicBool = AtomicBool::new(false);
 
+fn trace_lifecycle_614(stage: &[u8], file_id: FileId, major: u8) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    if SAMPLES.fetch_add(1, Ordering::Relaxed) >= 8192 { return; }
+    print_str(b"[hosted-file-lifecycle-614] stage/file/major=");
+    print_str(stage);
+    print_str(b"/"); print_hex_u64(file_id.raw());
+    print_str(b"/"); print_hex(major as u32);
+    print_str(b"\n");
+}
+
 fn rows() -> &'static mut Vec<Row> {
     // Executive work is serialized. No row borrow spans a hosted invocation.
     unsafe { &mut *core::ptr::addr_of_mut!(ROWS) }
@@ -185,18 +195,24 @@ fn route_live(projection: &IrpProjection) -> Option<usize> {
 
 fn finish_returned(file_id: FileId, returned: FileLifecycleReturn) -> bool {
     match io_manager_mut().finish_file_lifecycle(returned) {
-        Ok(FileLifecycleResult::Returned { .. }) => true,
+        Ok(FileLifecycleResult::Returned { .. }) => {
+            trace_lifecycle_614(b"returned", file_id, 0);
+            true
+        }
         Ok(FileLifecycleResult::Outstanding(owner)) => {
+            trace_lifecycle_614(b"outstanding", file_id, 0);
             rows()[index(file_id).unwrap()].payload = Some(Payload::Retained(owner));
             true
         }
         Ok(FileLifecycleResult::NotEntered { status, prepared }) => {
             // No driver entry occurred. The manager can retry this exact preparation.
+            trace_lifecycle_614(b"not-entered", file_id, prepared.projection().major);
             retain(file_id, Payload::Prepared(prepared), status);
             true
         }
         Err(rejection) => {
             let (status, returned) = rejection.into_parts();
+            trace_lifecycle_614(b"refused", file_id, 0);
             retain(file_id, Payload::Returned(returned), status);
             false
         }
@@ -211,6 +227,7 @@ fn dispatch_prepared(
     let projection = prepared.projection().clone();
     let Some(route) = route_live(&projection) else {
         // This operation has not entered a driver, so it remains retryable.
+        trace_lifecycle_614(b"route-absent", file_id, projection.major);
         retain(
             file_id,
             Payload::Prepared(prepared),
@@ -222,6 +239,7 @@ fn dispatch_prepared(
         crate::with_provider_process_manager(|pm| pm.validate_native_handle_caller(executor))
     };
     if executor_live.is_err() {
+        trace_lifecycle_614(b"executor-invalid", file_id, projection.major);
         retain(
             file_id,
             Payload::Prepared(prepared),
@@ -238,6 +256,7 @@ fn dispatch_prepared(
         }
         .is_ok();
     if !requestor_valid {
+        trace_lifecycle_614(b"requestor-invalid", file_id, projection.major);
         retain(
             file_id,
             Payload::Prepared(prepared),
@@ -249,10 +268,12 @@ fn dispatch_prepared(
         Ok(invocation) => invocation,
         Err(rejection) => {
             let (status, prepared) = rejection.into_parts();
+            trace_lifecycle_614(b"begin-refused", file_id, projection.major);
             retain(file_id, Payload::Prepared(prepared), status);
             return false;
         }
     };
+    trace_lifecycle_614(b"invoke", file_id, projection.major);
     // The projection retains the original requestor TID. The system caller is
     // execution authority only, and does not reauthenticate an exited thread.
     match hosted_file_dispatch::execute_kept(route, executor, &projection, &[], &mut []) {
@@ -567,6 +588,7 @@ pub(super) fn retire() -> usize {
         if !rows()[cursor].executing && rows()[cursor].payload.is_none()
             && io_manager_mut().file(rows()[cursor].file_id).is_none()
         {
+            trace_lifecycle_614(b"retired", rows()[cursor].file_id, 0);
             release_requestor(cursor);
             retired += 1;
         } else {
