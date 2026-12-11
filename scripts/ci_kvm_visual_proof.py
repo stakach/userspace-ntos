@@ -934,7 +934,7 @@ def prove_same_start_search_surface(before, expected_before_sha256, image):
                        search_rect=search_rect if same else None)
 
 
-def _prove_exact_command_query(image, result):
+def _prove_exact_command_query(image, result, *, verified_search_rect=None):
     """Append exact edit-text OCR to an independently proven result frame."""
     try:
         width, height, pixels = read_ppm(image)
@@ -942,7 +942,8 @@ def _prove_exact_command_query(image, result):
         return VisualProof(False, result.ocr_text,
                            f"search query framebuffer unavailable: {error}",
                            result.image_name, result.image_sha256, fatal=True)
-    search_rect = locate_start_search_edit(width, height, pixels)
+    search_rect = (verified_search_rect if verified_search_rect is not None
+                   else locate_start_search_edit(width, height, pixels))
     if search_rect is None:
         return VisualProof(False, result.ocr_text,
                            "search edit surface absent or covered",
@@ -1052,6 +1053,64 @@ def prove_hovered_command_prompt_search_result(before, expected_before_sha256, i
     return _prove_exact_command_query(image, selected_result)
 
 
+def _prove_result_panel_pointer_mask(before, expected_before_sha256, image, cursor):
+    """Keep aiming when a measured arrow alone masks one panel sample.
+
+    This is not a click receipt. The prior result row must be byte-identical,
+    the search edit must remain complete, and the current query is re-read.
+    """
+    before, image = Path(before), Path(image)
+    try:
+        old_bytes, new_bytes = before.read_bytes(), image.read_bytes()
+        old_width, old_height, old = read_ppm(before)
+        width, height, new = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"result panel pointer frame unavailable: {error}",
+                           image_name=image.name, fatal=True)
+    digest = hashlib.sha256(new_bytes).hexdigest()
+    if (hashlib.sha256(old_bytes).hexdigest() != expected_before_sha256
+            or (old_width, old_height) != (1024, 768)
+            or (width, height) != (1024, 768)
+            or cursor is None or cursor.image_name != image.name
+            or cursor.image_sha256 != digest or cursor.position is None
+            or cursor.footprint != (11, 20) or cursor.achromatic_pixels < 30):
+        return VisualProof(False, error="result panel pointer identity absent",
+                           image_name=image.name, image_sha256=digest)
+    x, y = cursor.position
+    if not (x <= 100 < x + cursor.footprint[0]
+            and y <= 300 < y + cursor.footprint[1]):
+        return VisualProof(False, error="panel sample outside measured arrow",
+                           image_name=image.name, image_sha256=digest)
+    prior_rect = locate_start_search_edit(old_width, old_height, old)
+    current_rect = locate_start_search_edit(width, height, new, require_panel=False)
+    if prior_rect is None or current_rect != prior_rect:
+        return VisualProof(False, error="search edit changed under result pointer",
+                           image_name=image.name, image_sha256=digest)
+
+    def rgb(pixels, point):
+        offset = (point[1] * width + point[0]) * 3
+        return pixels[offset:offset + 3]
+
+    panel = _START_LEFT_PANEL_SAMPLES + _START_RIGHT_PANEL_SAMPLES
+    changed = [point for point in panel if rgb(old, point) != rgb(new, point)]
+    if (changed != [(100, 300)]
+            or any(rgb(old, point) != rgb(new, point)
+                   for point in _search_surface_anchors(prior_rect))
+            or any(old[(row * width + col) * 3:(row * width + col) * 3 + 3]
+                   != new[(row * width + col) * 3:(row * width + col) * 3 + 3]
+                   for row in range(232, 264) for col in range(7, 244))):
+        return VisualProof(False, error="result or panel changed beyond measured arrow",
+                           image_name=image.name, image_sha256=digest)
+    prior = prove_command_prompt_search_result(before)
+    if not prior.passed or prior.image_sha256 != expected_before_sha256:
+        return VisualProof(False, error="prior exact result absent",
+                           image_name=image.name, image_sha256=digest, fatal=prior.fatal)
+    result = VisualProof(True, "measured arrow masks only one Start panel sample",
+                         image_name=image.name, image_sha256=digest)
+    return _prove_exact_command_query(image, result,
+                                      verified_search_rect=current_rect)
+
+
 def prove_pointer_masked_command_prompt_search_result(
         before, expected_before_sha256, image, prior_cursor, current_cursor):
     """Allow another aim sample when a measured arrow masks proven result text.
@@ -1062,7 +1121,10 @@ def prove_pointer_masked_command_prompt_search_result(
     before, image = Path(before), Path(image)
     surface = prove_same_start_search_surface(before, expected_before_sha256, image)
     if not surface.passed:
-        return surface
+        if surface.fatal:
+            return surface
+        return _prove_result_panel_pointer_mask(before, expected_before_sha256,
+                                                image, current_cursor)
     prior = prove_command_prompt_search_result(before)
     if not prior.passed or prior.image_sha256 != expected_before_sha256:
         return VisualProof(False, error="prior exact search result not proven",
