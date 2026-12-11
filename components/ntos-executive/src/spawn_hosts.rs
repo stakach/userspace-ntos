@@ -275,6 +275,7 @@ static ROOT_STACK_PHYSICAL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static ROOT_STACK_DXG_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static ROOT_STACK_PUMP_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static ROOT_STACK_DXG_ARMED: AtomicBool = AtomicBool::new(false);
+static MEMBER_PUMP_STACK_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) enum RootStackProbe {
     IngressPhysical,
@@ -315,6 +316,31 @@ unsafe fn trace_root_stack_rsp_value(probe: RootStackProbe, rsp: u64) {
     crate::print_str(b"[root-stack] stage=");
     crate::print_str(stage);
     crate::print_str(b" rsp=");
+    crate::print_u64(rsp);
+    crate::print_str(b"\n");
+}
+
+// Capture the caller's stack pointer before the large pump frame is allocated. A member
+// guard fault cannot report its caller chain, so this bounded receipt distinguishes a
+// deep retained entry from repeated flat receives without changing pump ownership.
+#[inline(always)]
+unsafe fn trace_member_pump_rsp(site: &[u8]) {
+    if !crate::executor::on_turn_member() {
+        return;
+    }
+    let rsp: u64;
+    core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags));
+    trace_member_pump_rsp_value(site, rsp);
+}
+
+#[inline(never)]
+unsafe fn trace_member_pump_rsp_value(site: &[u8], rsp: u64) {
+    if MEMBER_PUMP_STACK_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 256 {
+        return;
+    }
+    crate::print_str(b"[member-pump-stack] site/rsp=");
+    crate::print_str(site);
+    crate::print_str(b"/");
     crate::print_u64(rsp);
     crate::print_str(b"\n");
 }
@@ -3668,6 +3694,7 @@ unsafe fn component_pump_continue_receive_half_scoped(
     claimed_seh: Option<hosted_seh_pump::SehLease>,
     retain_busy: bool,
 ) -> Result<PumpResult, ReceiveContinueError> {
+    trace_member_pump_rsp(b"receive-half");
     if let Some(yielded) = previous.receive_yield() {
         crate::win32k_glue::trace_receive_phase(
             b"resume-enter", yielded.parent, yielded.child, yielded.owner,
@@ -3867,6 +3894,7 @@ enum PumpResume {
 
 #[inline(never)]
 unsafe fn component_pump_inner(ch: &PumpChannel, resume: PumpResume) -> PumpResult {
+    trace_member_pump_rsp(b"enter");
     crate::provider_bugcheck::stop_if_pending();
     let owns_depth = pump_enter_depth(ch, resume);
     component_pump_enter(
