@@ -433,6 +433,61 @@ class RecordedMovedHoverArrowTests(unittest.TestCase):
 
 
 class RecordedSearchFocusLossTests(unittest.TestCase):
+    def test_recorded_caret_blink_gets_off_phase_probe_before_rearm(self):
+        # KVM 48764280335 boot 2: a real focused edit had its caret on in the
+        # neutral frame, off in probes 2.02 seconds apart, then on again in the
+        # rearm precheck. Sampling the same blink phase twice falsely rearmed.
+        fixture = Path(__file__).parent / "fixtures" / "search_caret_blink_48764280335"
+        digests = {
+            "on": "842bc559b8e17a75f88d4a09229ee163dfd8860796667a0329edc185d3153ad4",
+            "off": "e2123c60d66d45c8bdfb940adc148d9812b20ae4df9ba69821287c9b61f60341",
+        }
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "start-menu", "actions": [],
+                                          "wait_seconds": 0},
+                                         {"name": "search-focus", "actions": [],
+                                          "wait_seconds": 30,
+                                          "readiness_poll_seconds": 2}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frames = {}
+            for label, digest in digests.items():
+                data = gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes())
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+                frames[label] = data
+            (root / "neutral.ppm").write_bytes(frames["on"])
+            self.assertTrue(prove_search_focus(root / "neutral.ppm").passed)
+            clock = [2.0]
+            sent = []
+            def capture(name):
+                # The recorded off frame recurs at +4s. A shorter, staggered
+                # probe samples the genuine on phase before any rearm or input.
+                (root / name).write_bytes(frames["off" if clock[0] in (2.0, 4.0)
+                                                 else "on"])
+            runner = InteractionRunner(
+                script, sent.append, capture, root / "interaction.jsonl",
+                clock=lambda: clock[0],
+                checks={"search-focus": lambda name: prove_search_focus(root / name)})
+            runner.arm(0)
+            runner.index = 1
+            runner.acted = True
+            runner.step_started_at = 0
+            runner.step_deadline = 30
+            runner.next_at = 2
+            runner._search_focus_click_skipped = True
+            runner._search_focus_precheck = ("neutral.ppm", digests["on"],
+                                             (12, 678, 239, 708))
+            runner.advance(clock[0])
+            self.assertFalse(runner.halted)
+            self.assertLess(runner.next_at, 3.0,
+                            "the next probe must not repeat the two-second blink phase")
+            clock[0] = runner.next_at
+            runner.advance(clock[0])
+            self.assertTrue(runner.finished)
+            self.assertEqual(runner.failures, 0)
+            self.assertEqual(runner.search_result_rearms, 0)
+            self.assertEqual(sent, [], "a prefocused edit needs no click or key")
+
     def test_start_origin_transient_can_resume_proved_menu_without_click(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [

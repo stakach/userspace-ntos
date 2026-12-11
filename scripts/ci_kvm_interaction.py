@@ -612,6 +612,13 @@ class InteractionRunner:
                             else:
                                 interval = min(8, step.readiness_poll_seconds
                                                * 2 ** (self.poll_attempt - 1))
+                                if (step.name == "search-focus"
+                                        and self._search_focus_click_skipped
+                                        and self._search_focus_absent == 1):
+                                    # A focused edit's caret can be off in one
+                                    # frame. Do not sample the same blink phase
+                                    # again before deciding to rearm it.
+                                    interval = min(interval, SEARCH_FOCUS_PRECHECK_PAUSE)
                                 self.next_at = min(self.step_deadline, completed_at + interval)
                                 now = completed_at
                                 continue
