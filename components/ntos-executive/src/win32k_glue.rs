@@ -116,6 +116,8 @@ static USER_CALLBACK_CONTEXT_TRACES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_WM_CREATE_GATE_TRACES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_MOUSE_ROUTE_SELECTED_TRACES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_MOUSE_ROUTE_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
+static USER_CALLBACK_EXPLORER_FOCUS_SELECTED_TRACES: AtomicU64 = AtomicU64::new(0);
+static USER_CALLBACK_EXPLORER_FOCUS_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_REAL_RESOURCE_STARTED: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_CONTINUATION_PUSHES: AtomicU64 = AtomicU64::new(0);
 static USER_CALLBACK_CONTINUATION_UNWINDS: AtomicU64 = AtomicU64::new(0);
@@ -4284,6 +4286,24 @@ pub(crate) unsafe fn service_user_callback(
                 print_str(b"/"); print_hex_u64(callback_payload_u64(frame, 0x28));
                 print_str(b"\n");
             }
+            if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
+                && callback_client_is_explorer(client)
+                && nt_user_callback::is_focus_transition_message(window_message)
+                && USER_CALLBACK_EXPLORER_FOCUS_SELECTED_TRACES.fetch_add(1, Ordering::Relaxed) < 96
+            {
+                print_str(b"[explorer-focus-callback] phase=selected dispatch/pi/pid/pgen/tid/badge/hwnd/msg/owner-known/owner-pi=");
+                print_u64(request.dispatch_id);
+                print_str(b"/"); print_u64(client.pi as u64);
+                print_str(b"/"); print_u64(client.pid);
+                print_str(b"/"); print_u64(client.generation);
+                print_str(b"/"); print_u64(client.tid);
+                print_str(b"/"); print_hex_u64(client.badge);
+                print_str(b"/"); print_hex_u64(window_hwnd);
+                print_str(b"/"); print_hex(window_message);
+                print_str(b"/"); print_u64(u64::from(window_owner_pi.is_some()));
+                print_str(b"/"); print_u64(window_owner_pi.unwrap_or(0) as u64);
+                print_str(b"\n");
+            }
             if callback_trace {
                 if crate::steady_trace::admit(crate::steady_trace::Stream::UserCallback, &[
                     b"selected", &request.api_index.to_le_bytes(), &window_message.to_le_bytes(),
@@ -6506,6 +6526,24 @@ pub(crate) unsafe fn complete_controlled_user_callback(
         print_str(b"[user-callback-mouse-route] phase=returned dispatch/callback/pi/pid/pgen/tid/hwnd/msg/result/status=");
         print_u64(request.dispatch_id);
         print_str(b"/"); print_u64(request.callback_id as u64);
+        print_str(b"/"); print_u64(completed_client.pi as u64);
+        print_str(b"/"); print_u64(completed_client.pid);
+        print_str(b"/"); print_u64(completed_client.generation);
+        print_str(b"/"); print_u64(completed_client.tid);
+        print_str(b"/"); print_hex_u64(request_window);
+        print_str(b"/"); print_hex(request_window_message);
+        print_str(b"/"); print_hex_u64(callback_payload_u64(frame, 0x38));
+        print_str(b"/"); print_hex(callback_status as u32);
+        print_str(b"\n");
+    }
+    if request.api_index == nt_user_callback::USER32_CALLBACK_WINDOWPROC
+        && callback_client_is_explorer(completed_client)
+        && nt_user_callback::is_focus_transition_message(request_window_message)
+        && result_length >= 0x40
+        && USER_CALLBACK_EXPLORER_FOCUS_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) < 96
+    {
+        print_str(b"[explorer-focus-callback] phase=returned dispatch/pi/pid/pgen/tid/hwnd/msg/result/status=");
+        print_u64(request.dispatch_id);
         print_str(b"/"); print_u64(completed_client.pi as u64);
         print_str(b"/"); print_u64(completed_client.pid);
         print_str(b"/"); print_u64(completed_client.generation);

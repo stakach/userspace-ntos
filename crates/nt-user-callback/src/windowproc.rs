@@ -6,6 +6,12 @@ use core::ops::Range;
 const ARGUMENT_BYTES: usize = 0x40;
 const LPARAM_BUFFER_SIZE_OFFSET: usize = 0x30;
 
+/// WindowProc notifications that can witness activation or focus changes.
+/// `WM_MOUSEACTIVATE` is the preceding decision, so it is deliberately absent.
+pub const fn is_focus_transition_message(message: u32) -> bool {
+    matches!(message, 0x0006 | 0x0007 | 0x0008 | 0x001c | 0x0086)
+}
+
 /// `-1` carries scalar lParam; nonnegative sizes carry exactly that many appended bytes.
 /// A zero-sized blob still has a valid target at the end of the copied header.
 pub fn windowproc_lparam_span(payload: &[u8]) -> Result<Option<Range<usize>>, ValidationError> {

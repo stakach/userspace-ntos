@@ -36,6 +36,7 @@ pub use shared_page_lease::{
 };
 pub use dispatch_return::{DispatchReturn, DispatchReturnError, DispatchReturnReceipt};
 mod windowproc;
+pub use windowproc::is_focus_transition_message;
 pub use message_output::{
     message_dispatch_output_length, message_dispatch_output_length_matches_result,
     message_dispatch_returned_message, message_wparam_is_private,
