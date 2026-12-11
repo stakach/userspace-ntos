@@ -695,6 +695,20 @@ pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootA
     }
 }
 
+/// Observation only: the newest parked claim's recorded physical wait owner. This does not
+/// authenticate that owner or select a callback for execution.
+pub(crate) unsafe fn queued_callback_recorded_wait_owner() -> Option<(
+    nt_component_suspension::peer_registry::PeerRoute,
+    nt_component_suspension::LaneDispatchIdentity,
+    u64,
+)> {
+    let rows = &*core::ptr::addr_of!(CLAIMS);
+    let index = select_queued_callback_row(rows.iter().enumerate().filter_map(|(index, slot)|
+        slot.as_ref().map(|row| (index, row.sequence, row.continuation.occupancy()))))?;
+    let physical = rows.get(index)?.as_ref()?.continuation.parked()?.child_work_identity()?;
+    Some((physical.route, physical.dispatch, physical.reply_cap))
+}
+
 /// What the root did with a newest Parked row it could not select (#382 S3a).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnselectableRow {
@@ -1231,6 +1245,26 @@ pub(crate) unsafe fn queued_callback_first_owed_service(
         .filter(|row| same_selector(row, selector) && row.idle_retries == 0)
         .and_then(|row| row.continuation.parked())
         .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service)
+}
+
+/// The ingress event was received before this pass's consumed marker was set. The receipt
+/// names the exact queued turn that saw it, without granting a scheduler epoch or reusing it.
+pub(crate) fn trace_pre_serviced_queued_notification(
+    selector: QueuedCallbackSelector,
+    badge: u64, rescan: bool, consumed_before: bool, consumed_after: bool,
+) {
+    static MATCHED: AtomicU64 = AtomicU64::new(0);
+    let n = MATCHED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 64 && !n.is_power_of_two() { return; }
+    let identity = selector.diagnostic_identity();
+    print_str(b"[queued-event-consumed] n/index/sequence/reply/lane/lane-gen/dispatch-epoch/badge/timer/rescan/before/after/fresh-before/fresh-after=");
+    for value in [n, identity[0], identity[1], identity[9], identity[6], identity[7],
+        identity[8], badge, u64::from(crate::badge_has_delay_timer(badge)),
+        u64::from(rescan), u64::from(consumed_before), u64::from(consumed_after),
+        u64::from(!consumed_before), u64::from(!consumed_after)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
 }
 
 /// Bounded receipt for the exact root service decision, including row state after credit.

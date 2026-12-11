@@ -3084,15 +3084,54 @@ pub(crate) struct ParkedCallbackRootService {
     pub(crate) worked: bool,
 }
 
+/// Keep the callback's scheduler service and later exact-owner wait scan visible as separate
+/// observations. A refused parent restore is reported distinctly from a completed empty
+/// service; neither receipt changes the retained parent.
+fn trace_parked_callback_root_service(
+    selector: crate::driver_launch::QueuedCallbackSelector,
+    // 1: completed, 2: park refused before work, 3: parent restore retained after work.
+    scheduler_end: u64, timer_work: u64, irq_lines: u64, dpcs: u64,
+    owned_wait: u64, progress: bool, autonomous: Result<bool, ()>,
+) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static INTERESTING: AtomicU64 = AtomicU64::new(0);
+    let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    let interesting = scheduler_end != 1 || timer_work != 0 || owned_wait != 0;
+    let significant = interesting.then(|| INTERESTING.fetch_add(1, Ordering::Relaxed) + 1);
+    if n > 64 && !n.is_power_of_two()
+        && !significant.is_some_and(|event| event <= 32 || event.is_power_of_two())
+    { return; }
+    let identity = selector.diagnostic_identity();
+    print_str(b"[queued-root-service] n/index/sequence/reply/lane/lane-gen/dispatch-epoch/end/timer/irq/dpc/owned-wait/progress/autonomous/autonomous-error=");
+    for value in [n, identity[0], identity[1], identity[9], identity[6], identity[7],
+        identity[8], scheduler_end, timer_work, irq_lines, dpcs, owned_wait,
+        u64::from(progress), u64::from(autonomous.unwrap_or(false)),
+        u64::from(autonomous.is_err())] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 pub(crate) unsafe fn service_root_for_parked_callback(
     selector: crate::driver_launch::QueuedCallbackSelector,
     action: crate::driver_launch::QueuedCallbackRootAction,
 ) -> Result<ParkedCallbackRootService, ()> {
     use shared_ingress::owner::runtime;
-    let scheduler = {
+    let ((scheduler_end, timer_work, irq_lines, dpcs), scheduler) = {
         let scope = crate::driver_launch::ComponentSchedulerScope::enter();
         // As in `root_progress_pass`: a parent this service could not restore is root's.
-        scope.service_irq_yield(0).ok()
+        let result = scope.service_irq_yield(0);
+        let observation = match &result {
+            Ok(sample) => {
+                let (timer, irq, dpc) = sample.work_counts();
+                (1, timer, irq, dpc)
+            }
+            Err(crate::driver_launch::SchedulerServiceRefusal::Park) => (2, 0, 0, 0),
+            Err(crate::driver_launch::SchedulerServiceRefusal::ParentRetained(_)) =>
+                (3, 0, 0, 0),
+        };
+        // Drop a refused restore before leaving this scheduler scope, as before the receipt.
+        (observation, result.ok())
     };
     // The bootstrap timer scan is absent after the live handler takes ownership. Only a
     // waiter bound to this callback's exact parked physical route may be acknowledged here;
@@ -3110,8 +3149,14 @@ pub(crate) unsafe fn service_root_for_parked_callback(
             false
         }
     };
-    let autonomous = !crate::writable_fs::volume_owner::owns_volume()
-        && runtime::service_autonomous().map_err(|_| ())?;
+    let autonomous = if crate::writable_fs::volume_owner::owns_volume() {
+        Ok(false)
+    } else {
+        runtime::service_autonomous().map_err(|_| ())
+    };
+    trace_parked_callback_root_service(selector, scheduler_end, timer_work, irq_lines, dpcs,
+        owned_wait, passed, autonomous);
+    let autonomous = autonomous?;
     Ok(ParkedCallbackRootService {
         scheduler_completed: scheduler.is_some(),
         worked: scheduler.is_some_and(|sample| !sample.is_empty())

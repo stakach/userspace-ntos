@@ -539,6 +539,7 @@ pub(crate) use hosted_work_queue_owner::{
     QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector,
     UnselectableRow, settle_unselectable_queued_callback,
     queued_callback_file_floor, queued_callback_root_action,
+    queued_callback_recorded_wait_owner,
     watch_queued_callback_root_retirement, queued_callback_root_retired,
     queued_callback_root_watch_present, queued_callback_refreshed_selector,
     consume_queued_callback_root_retirement, queued_callback_newer_root_child,
@@ -546,6 +547,7 @@ pub(crate) use hosted_work_queue_owner::{
     unsettled_queued_callback, queued_callback_claim_quarantined,
     queued_callback_settlement_epochs, queued_callback_awaits_root_service,
     queued_callback_first_owed_service, trace_queued_callback_service_decision,
+    trace_pre_serviced_queued_notification,
 };
 #[path = "hosted_file_owners.rs"]
 mod hosted_file_owners;
@@ -18276,6 +18278,27 @@ fn hosted_driver_wait_owner(waiter: &HostedDriverRawWaiter) -> HostedDriverWaitO
     (waiter.shared.route, waiter.shared.dispatch, waiter.reply_cap)
 }
 
+/// Capture the selected callback's exact wait owner before its Reply changes the row. The
+/// recorded claim is a diagnostic filter only; it grants no authority to select or wake.
+unsafe fn trace_queued_callback_wait_selection(
+    waiter: &HostedDriverRawWaiter, scoped: bool, redrive: bool,
+) {
+    static MATCHED: AtomicU64 = AtomicU64::new(0);
+    if queued_callback_recorded_wait_owner() != Some(hosted_driver_wait_owner(waiter)) {
+        return;
+    }
+    let n = MATCHED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() { return; }
+    print_str(b"[queued-wait-selected] n/scoped/redrive/route/lane/lane-gen/epoch/reply/token/instance/sequence=");
+    for value in [n, u64::from(scoped), u64::from(redrive),
+        waiter.shared.route.badge(), waiter.shared.dispatch.lane().index as u64,
+        waiter.shared.dispatch.lane().generation, waiter.shared.dispatch.epoch(),
+        waiter.reply_cap, waiter.shared.token, waiter.instance as u64, waiter.sequence] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// The root callback owns only this physical member route. Its waiter may be selected and
 /// ACKed while the callback bank stays parked; the member pump later drives that same route.
 pub(crate) unsafe fn service_queued_callback_owner_due_wait(
@@ -18319,6 +18342,7 @@ unsafe fn hosted_driver_wait_wake_due_inner(
                 && owner.is_none_or(|owner| hosted_driver_wait_owner(waiter) == owner))
             .expect("selected exact hosted wait disappeared before Reply");
         let waiter = hosted_driver_waiters_mut().remove(index);
+        trace_queued_callback_wait_selection(&waiter, owner.is_some(), false);
         let api_multiple = waiter.api_multiple;
         if reply_hosted_driver_waiter(waiter, STATUS_TIMEOUT_I32, b"deadline") {
             record_hosted_driver_wait_timeout(api_multiple);
@@ -18399,6 +18423,7 @@ unsafe fn hosted_driver_wait_redrive_selected_for_owner(
             .and_then(|row| row.wake_status);
         let Some(status) = selected else { continue; };
         let waiter = hosted_driver_waiters_mut().remove(cursor);
+        trace_queued_callback_wait_selection(&waiter, owner.is_some(), true);
         if reply_hosted_driver_waiter(waiter, status, b"reply-redrive") {
             delivered += 1;
         }
