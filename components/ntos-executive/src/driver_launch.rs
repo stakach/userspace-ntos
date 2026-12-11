@@ -82161,21 +82161,6 @@ fn release_hosted_file_with_provenance(file_id: u64, provenance: &[u8]) -> Resul
     crate::io_lifecycle_trace::hosted_file_release(
         provenance, file_id, before, result.as_ref().err().copied().unwrap_or(0),
     );
-    // #614: preserve the exact File identity through a late console-client exit.
-    // The normal repeat filter groups identical release shapes, which cannot tell
-    // whether the client's final ConDrv handle actually queued CLEANUP/CLOSE.
-    static FINAL_HANDLE_RELEASE_SAMPLES: AtomicU64 = AtomicU64::new(0);
-    if provenance == b"final-handle"
-        && FINAL_HANDLE_RELEASE_SAMPLES.fetch_add(1, Ordering::Relaxed) < 4096
-    {
-        print_str(b"[hosted-final-file-release] file/status/state/irp-refs/deferred=");
-        print_hex_u64(file_id);
-        print_str(b"/"); print_hex_u64(result.as_ref().err().copied().unwrap_or(0) as u64);
-        print_str(b"/"); print_hex_u64(before.map_or(u64::MAX, |shape| shape.state));
-        print_str(b"/"); print_hex_u64(before.map_or(u64::MAX, |shape| shape.irp_refs));
-        print_str(b"/"); print_u64(u64::from(before.is_some_and(|shape| shape.deferred)));
-        print_str(b"\n");
-    }
     result
 }
 
