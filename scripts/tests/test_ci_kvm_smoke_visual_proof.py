@@ -765,6 +765,40 @@ class VisualProofTests(unittest.TestCase):
                     image.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
                     self.assertFalse(sparse_proof(image).passed)
 
+    def test_saved_start_edit_with_only_se_is_still_visible(self):
+        # KVM 48720037110 boot 1, probe 9: the full panel, bordered edit and
+        # magnifier are painted, but only "Se" of the placeholder has arrived.
+        # Probe 8 is the immediately preceding bare desktop; the older console
+        # frame covers the edit. Neither can authorize a search click.
+        fixtures = Path(__file__).parent / "fixtures"
+        cases = (
+            ("start_menu_probe09_48720037110.ppm.gz",
+             "7a2a4e0e405a35d80896e3fac5ceb3c41436f2852c0cb3548e8146ead91bf069",
+             True),
+            ("start_menu_probe08_48720037110.ppm.gz",
+             "e44bbaff3eedc6e88d7a241e867622733f9002eb8f653a5430d22bdd136780a5",
+             False),
+            ("start_menu_probe08_47667444654.ppm.gz",
+             "ff980b32f4f45e983bfe6b0aee408a03cfd7d108ee0cc004fac10d96b722f0b3",
+             False),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for name, digest, visible in cases:
+                with self.subTest(frame=name):
+                    image = Path(directory) / "recorded.ppm"
+                    image.write_bytes(gzip.decompress((fixtures / name).read_bytes()))
+                    self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+                    with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                        ocr.side_effect = (
+                            subprocess.CompletedProcess([], 0, "All Programs\n", ""),
+                            subprocess.CompletedProcess([], 0, "Se\n", ""),
+                        )
+                        proof = prove_start_menu_search_box(image)
+                    self.assertEqual(proof.passed, visible, proof.error)
+                    self.assertEqual(proof.search_rect,
+                                     (12, 694, 239, 724) if visible else None)
+                    self.assertEqual(proof.image_sha256, digest)
+
     def test_saved_shifted_start_search_edit_requires_its_real_visible_surface(self):
         # KVM 47460221596 probe 05: the full Start panel and search edit are
         # visible, but the edit moved from y678..707 to y694..723. The recorded
