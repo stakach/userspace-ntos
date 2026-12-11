@@ -268,6 +268,20 @@ def neutral_batches(neutral, screen):
     return pointer_batches(neutral, screen)
 
 
+def click_target_reached(step, position, target):
+    """Accept a measured Start click inside its central icon, even off center.
+
+    The pinned desktop's Start icon contains this 17-by-19-pixel interior.
+    Other controls retain the strict three-pixel target check because their
+    clickable region is not established by this Start-button evidence.
+    """
+    if cursor_is_at_target(position, target):
+        return True
+    return (step.name == "start-menu" and position is not None
+            and abs(position[0] - target[0]) <= 8
+            and abs(position[1] - target[1]) <= 9)
+
+
 def neutral_cursor_point(target, screen):
     """Choose a visible point outside the target probe, close to a pin corner."""
     width, height = screen
@@ -1282,8 +1296,8 @@ class InteractionRunner:
             self._record(receipt)
             if pointing:
                 last_off_target = (proof.image_name, proof.image_sha256,
-                                   proof.position, proof.footprint) if not cursor_is_at_target(
-                                       proof.position, target) else None
+                                   proof.position, proof.footprint) if not click_target_reached(
+                                       step, proof.position, target) else None
                 missing_after_off_target = 0
             elif (not busy_wait and proof.position is None and proof.footprint is None
                   and last_off_target is not None):
@@ -1414,7 +1428,7 @@ class InteractionRunner:
                 calibration = None
             if self.clock() > aim_started_at + settle_budget:
                 raise RuntimeError("guest cursor did not settle within bounded time")
-            if cursor_is_at_target(proof.position, target):
+            if click_target_reached(step, proof.position, target):
                 if step.name == "command-prompt" and self.pointer_masked_active:
                     # A measured arrow can temporarily cover the result glyphs.
                     # Continue observing under the same bound; only a fresh

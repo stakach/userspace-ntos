@@ -1909,6 +1909,49 @@ class InteractionRunnerTests(unittest.TestCase):
         return InteractionRunner(parse_script(DOCUMENT), perform or self.performed.append,
                                  capture or self.captured.append, self.log, self.clock)
 
+    def test_recorded_start_icon_contact_can_press_without_center_chasing(self):
+        # KVM 48772567565 boot 1: the stable arrow tip was inside the Start
+        # icon at (24, 748), but repeated tiny corrections never moved it to
+        # the script's exact center (28, 743). Keep the real frame as the
+        # pointer witness and require a real button transition at that tip.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_button_inside_48772567565")
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            digests = {
+                "neutral": "844537099beedcf7850274b549c2c156ef1f9b2d80555244ffe3fcdfc4015892",
+                "aim": "a8ecaebceda3eefdde9e1ab7e02a0eb6cdb5b7ea7fd6df410486d0d464e3d32b",
+            }
+            for label, digest in digests.items():
+                frame = root / f"{label}.ppm"
+                frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
+            measured = prove_cursor_position(root / "neutral.ppm", root / "aim.ppm",
+                                             (28, 743))
+            self.assertEqual(measured.position, (24, 748))
+            self.assertEqual(measured.footprint, (11, 18))
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "baseline", "actions": [],
+                                          "wait_seconds": 0},
+                                         {"name": "start-menu", "actions": [
+                                             {"verified_click": [28, 743]}],
+                                          "wait_seconds": 0}]})
+        def perform(batches):
+            self.performed.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+        runner = InteractionRunner(
+            script, perform, self.captured.append, self.log, self.clock,
+            cursor_probe=lambda _before, name, _target:
+                CursorProof(measured.position, name, digests["aim"],
+                            measured.footprint, measured.achromatic_pixels))
+        runner.arm(0)
+        runner.advance(0)
+        self.assertEqual(runner.failures, 0, self.log.read_text())
+        self.assertEqual([event["data"]["down"] for batch in self.performed
+                          for events, _ in batch for event in events
+                          if event["type"] == "btn"], [True, False])
+
     def test_production_start_refuses_button_when_cursor_stays_short(self):
         production = load_script(DEFAULT_SCRIPT)
         start = next(step for step in production.steps if step.name == "start-menu")
