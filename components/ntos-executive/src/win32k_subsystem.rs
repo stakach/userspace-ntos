@@ -12074,7 +12074,17 @@ extern "win64" fn s_ex_release_resource_lite(resource: u64) {
         print_str(b" event=");
         print_win32k_hex64(event);
         print_str(b"\n");
-        s_ke_set_event(event, 0, 0);
+        let previous = s_ke_set_event(event, 0, 0);
+        // A resource handoff owns the ticket before this signal. Keep the
+        // completed signal distinct from the preceding grant receipt when a
+        // waiter fails to resume after accepted keyboard input (#551).
+        print_str(b"[win32k-resource-wait] signal-complete resource=");
+        print_win32k_hex64(resource);
+        print_str(b" event=");
+        print_win32k_hex64(event);
+        print_str(b" previous=");
+        print_hex(previous as u32);
+        print_str(b"\n");
     }
 }
 
