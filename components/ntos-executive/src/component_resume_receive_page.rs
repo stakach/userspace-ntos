@@ -24,7 +24,7 @@ pub(crate) fn pending_is_page_holder(
 
 /// The exact Busy refusal, copied before any child permit or page authority moves. Sampling
 /// bounds serial output if a retained child reaches the same refusal on repeated root turns.
-fn trace_receive_restore_fence(
+unsafe fn trace_receive_restore_fence(
     parent: &crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
     child: nt_component_suspension::ExternalAdmissionKey,
     frame: &nt_component_suspension::SuspensionFrame<ComponentNativeContinuation, ComponentSuspensionCompletion>,
@@ -40,14 +40,20 @@ fn trace_receive_restore_fence(
     let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
     if sample > 16 && !sample.is_power_of_two() { return; }
     let (index, generation) = parent.ticket().trace_selector();
+    let parent = parent.identity();
     let mut record = nt_printf::record::RecordBuffer::<384>::new();
     let _ = writeln!(record,
-        "[receive-restore-fence] sample={sample} child={child:?} parent={:?} parked={index}/{generation} physical={binding:?}",
-        parent.identity());
+        "[receive-restore-fence] sample={sample} child={child:?} parent-sequence={} parent-dispatch={:?} parked={index}/{generation} physical={binding:?}",
+        parent.sequence(), parent.dispatch());
     sel4_rt::print_record(record.bytes());
     let mut record = nt_printf::record::RecordBuffer::<384>::new();
-    let _ = writeln!(record, "[receive-restore-fence] holder={holder:?}");
+    let _ = writeln!(record, "[receive-restore-fence] holder={holder:?} newest={:?}",
+        snapshot.newest_nested_execution);
     sel4_rt::print_record(record.bytes());
+    if let Some((lane, sequence, _)) = snapshot.newest_nested_execution {
+        crate::spawn_hosts::shared_ingress::owner::runtime::nested::
+            trace_nested_restore_owner(lane, sequence);
+    }
     let mut record = nt_printf::record::RecordBuffer::<384>::new();
     let _ = writeln!(record,
         "[receive-restore-fence] candidate-key={:?} candidate-owner={:?} candidate-phase={:?}",
@@ -63,7 +69,7 @@ fn trace_receive_restore_fence(
         "[receive-restore-fence] scope={:?} waiting={:?} running={:?} terminals={:?}/{:?} foreign={} newer={} busy={} sole={} deferred={}",
         snapshot.scope, snapshot.waiting_frame, snapshot.running,
         snapshot.terminal_lanes, snapshot.terminal_count, snapshot.terminal_foreign,
-        snapshot.newer_nested_execution, snapshot.execution_busy,
+        snapshot.newest_nested_execution.is_some(), snapshot.execution_busy,
         snapshot.sole_holder_fence, deferred);
     sel4_rt::print_record(record.bytes());
 }

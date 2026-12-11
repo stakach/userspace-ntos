@@ -221,7 +221,7 @@ unsafe impl NestedPreEntryParentRestoreReceipt for RestoredSourceIoctlPage {
     fn scope_identity(&self) -> NestedExecutionIdentity { self.0 }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ParentPhase {
     /// The row exists before any physical effect. No scope has been created yet.
     Acquiring,
@@ -1636,6 +1636,32 @@ pub(crate) unsafe fn restore_pending_ticket(ticket: NestedRestoreTicket) -> Resu
 /// Take explicit ownership of a refused restore (see the ownership rule on the handle).
 pub(crate) fn claim_refused(handle: &mut Option<ParkedParentHandle>) -> Option<NestedRestoreTicket> {
     handle.take().map(ParkedParentHandle::into_ticket)
+}
+
+/// Name the live row behind a blocked older restore without driving either owner.
+pub(crate) unsafe fn trace_nested_restore_owner(
+    lane: nt_component_suspension::LaneHandle,
+    sequence: u64,
+) {
+    use core::fmt::Write as _;
+    let rows = &*core::ptr::addr_of!(PARENTS);
+    let mut record = nt_printf::record::RecordBuffer::<384>::new();
+    if let Some((index, owner)) = rows.iter().enumerate().find_map(|(index, row)| {
+        let row = row.as_ref()?;
+        let scope = row.scope.as_ref()?.identity();
+        (scope.sequence() == sequence && scope.dispatch().lane() == lane)
+            .then_some((index, row))
+    }) {
+        let _ = writeln!(record,
+            "[receive-restore-owner] scope={sequence} lane={lane:?} row={index}/{} dispatch-epoch={} reply={} phase={:?} root-queued={} child-work={} receive={} claimed={} source-ioctl={}",
+            owner.generation, owner.dispatch.epoch(), owner.reply, owner.phase,
+            owner.root_queued, owner.child_work_retained, owner.receive_child,
+            owner.claimed_receive.is_some(), owner.source_ioctl.is_some());
+    } else {
+        let _ = writeln!(record,
+            "[receive-restore-owner] scope={sequence} lane={lane:?} row=absent");
+    }
+    sel4_rt::print_record(record.bytes());
 }
 
 /// An ordinary row has no source-IOCTL or claimed Receive owner of its own.

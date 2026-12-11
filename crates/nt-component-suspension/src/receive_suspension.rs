@@ -20,7 +20,7 @@ pub struct ReceiveRestoreFenceSnapshot {
     pub terminal_lanes: [Option<LaneHandle>; 4],
     pub terminal_count: usize,
     pub terminal_foreign: bool,
-    pub newer_nested_execution: bool,
+    pub newest_nested_execution: Option<(LaneHandle, u64, LaneBinding)>,
     pub execution_busy: bool,
     pub sole_holder_fence: bool,
 }
@@ -254,20 +254,32 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             terminal_lanes,
             terminal_count,
             terminal_foreign,
-            newer_nested_execution: self.newer_nested_execution(scope),
+            newest_nested_execution: self.newer_nested_executions(scope)
+                .max_by_key(|(_, sequence, _)| *sequence),
             execution_busy: self.execution_busy(),
             sole_holder_fence: holder_lane.is_some_and(|lane|
                 self.receive_restore_fenced_only_by(scope, key, owner, child, lane)),
         }
     }
 
-    fn newer_nested_execution(&self, scope: &NestedExecutionScope) -> bool {
-        self.slots.iter().any(|slot| {
-            slot.lane.as_ref().is_some_and(|lane| {
-                matches!(lane.phase, LanePhase::NestedExecution(sequence)
-                    if sequence > scope.identity().sequence())
-            })
+    fn newer_nested_executions(
+        &self,
+        scope: &NestedExecutionScope,
+    ) -> impl Iterator<Item = (LaneHandle, u64, LaneBinding)> + '_ {
+        let parent_sequence = scope.identity().sequence();
+        self.slots.iter().enumerate().filter_map(move |(index, slot)| {
+            let lane = slot.lane.as_ref()?;
+            let LanePhase::NestedExecution(sequence) = lane.phase else { return None };
+            (sequence > parent_sequence).then_some((
+                LaneHandle { index: index as u32, generation: slot.generation },
+                sequence,
+                lane.binding,
+            ))
         })
+    }
+
+    fn newer_nested_execution(&self, scope: &NestedExecutionScope) -> bool {
+        self.newer_nested_executions(scope).next().is_some()
     }
 
     fn receive_restore_epoch(
