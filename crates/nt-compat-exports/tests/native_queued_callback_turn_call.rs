@@ -199,6 +199,7 @@ mod driver_launch {
     pub fn note_root_scheduler_service() {
         crate::EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
+    pub unsafe fn take_queued_callback_notification_credit(_: u64, _: bool) -> bool { false }
     pub fn scheduler_service_epoch() -> u64 {
         crate::EPOCH.load(std::sync::atomic::Ordering::SeqCst)
     }

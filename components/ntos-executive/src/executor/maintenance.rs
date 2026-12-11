@@ -464,6 +464,14 @@ pub(super) unsafe fn maintain(
             lp.exit.record(b"queued-callback-notification");
             return ControlFlow::Break(Turn::Exit);
         }
+        if lp.ingress.parked_turns.queued_callback_top() != Some(selector)
+            || !crate::driver_launch::record_queued_callback_notification(selector)
+        {
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = 0;
+            lp.exit.record(b"queued-callback-arrival");
+            return ControlFlow::Break(Turn::Exit);
+        }
         root_event_consumed = true;
         crate::driver_launch::trace_pre_serviced_queued_notification(
             selector, lp.msg.badge, rescan, consumed_before, root_event_consumed);
