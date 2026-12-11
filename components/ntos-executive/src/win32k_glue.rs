@@ -7975,15 +7975,20 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command(
         let result = KernelJobResult::new();
         let native = crate::initial_system_driver_caller();
         let mut entered = false;
+        // #614: classify a process-exit Busy without treating a numeric status as entry proof.
+        let job_phase = core::cell::Cell::new(0u64);
         let mut execute = |mut channel: crate::spawn_hosts::PumpChannel, lane, publication| {
             // The client fields describe the attached Ps target. The retained kernel
             // activation, not that terminating client's Reply, owns execution and waits.
             channel.logical_caller = None;
             channel.caps.provider_wait = true;
+            job_phase.set(1); // Attempting exact Ps retirement job capture.
             let caller = capture_ps_retirement_job(
                 &channel, lane, native, &result, client,
             )?;
+            job_phase.set(2); // Capture completed; the runner may now enter provider work.
             let run = run_kernel_job(caller, &result, publication)?;
+            job_phase.set(3); // Runner returned an outcome, possibly incomplete.
             if let (KernelJobRun::Parked, Some(logical)) = (&run, client.logical_caller) {
                 // The job left root parked in a provider wait. Its retirement comes back
                 // for this exact result slot once runtime readiness has resumed it.
@@ -7994,12 +7999,53 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command(
         let Some(dispatch_id) = next_win32k_dispatch_id() else {
             return (0xC000_009Au64, false).into();
         };
-        return win32k_dispatch_wide_observed_inner(
+        let mut pre_entry_busy = None;
+        let outcome = win32k_dispatch_wide_observed_inner(
             dispatch_id, 0, command, expected_provider_state, flags, 0, 0, &[],
             [command, expected_provider_state, flags, 0], None, None,
             client, win32k_subsystem::WIN32K_REQUEST_PS_RETIREMENT, true,
-            Some(&mut entered), Some(&mut execute), None, None, None, None, DispatchMode::Standard,
+            Some(&mut entered), Some(&mut execute), None, None, None,
+            Some(&mut pre_entry_busy), DispatchMode::Standard,
         );
+        if command == win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT
+            && matches!(outcome, Win32kDispatchOutcome::Known { value, completed: false }
+                if value == u64::from(nt_process::STATUS_DEVICE_BUSY))
+        {
+            static BUSY_TRACES: AtomicU64 = AtomicU64::new(0);
+            let sample = BUSY_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+            if sample <= 16 || sample.is_power_of_two() {
+                // 1/2 = pre-entry publication/reservation; 3 = capture refused;
+                // 4 = runner refused; 5 = incomplete runner outcome; 0 = unclassified.
+                let stage = match pre_entry_busy.map(|receipt| receipt.stage) {
+                    Some(Win32kPreEntryBusyStage::FreshPublication) => 1,
+                    Some(Win32kPreEntryBusyStage::PageReservation) => 2,
+                    None => match job_phase.get() { 1 => 3, 2 => 4, 3 => 5, _ => 0 },
+                };
+                // 0 = no provider request entered; 2 = entry cannot be inferred here.
+                let effect = if stage == 1 || stage == 2 || stage == 3 { 0 } else { 2 };
+                let (holder_kind, holder_dispatch) = match
+                    crate::win32k_shared_page_authority::current_holder()
+                {
+                    nt_user_callback::SharedPageCurrentHolder::None => (0, 0),
+                    nt_user_callback::SharedPageCurrentHolder::Reserved(id) => (1, id.dispatch_id),
+                    nt_user_callback::SharedPageCurrentHolder::Active(id) => (2, id.dispatch.dispatch_id),
+                    nt_user_callback::SharedPageCurrentHolder::Restoring(id) => (3, id.dispatch.dispatch_id),
+                    nt_user_callback::SharedPageCurrentHolder::Uncertain(id) => (4, id.dispatch.dispatch_id),
+                    nt_user_callback::SharedPageCurrentHolder::UncertainReservation(id) =>
+                        (5, id.dispatch_id),
+                };
+                print_str(b"[ps-win32-exit-busy-614] stage/provider-entry/pi/pid/gen/tid/badge/dispatch/receipt/dispatch-entered/job-phase/holder-after-kind/holder-after-dispatch=");
+                for value in [stage, effect, u64::from(client.pi), client.pid, client.generation,
+                    client.tid, client.badge, dispatch_id,
+                    pre_entry_busy.map_or(0, |receipt| receipt.identity.dispatch_id),
+                    u64::from(entered), job_phase.get(), holder_kind, holder_dispatch]
+                {
+                    print_str(b"/"); print_hex_u64(value);
+                }
+                print_str(b"\n");
+            }
+        }
+        return outcome;
     }
     win32k_dispatch_wide_with_completion_args_and_kind(
         0,
