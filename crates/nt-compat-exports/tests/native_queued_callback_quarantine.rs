@@ -296,6 +296,8 @@ static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static OUT: Mutex<String> = Mutex::new(String::new());
 fn log(event: impl Into<String>) { LOG.lock().unwrap().push(event.into()); }
 fn print_str(bytes: &[u8]) { OUT.lock().unwrap().push_str(std::str::from_utf8(bytes).unwrap()); }
+// The fixture exercises queue ownership, not bounded native serial diagnostics.
+fn trace_unresumable_pump(_: &component_scheduler::HostedPumpRestore) {}
 fn print_u64(value: u64) { OUT.lock().unwrap().push_str(&value.to_string()); }
 
 const STATUS_SUCCESS: i32 = 0;
