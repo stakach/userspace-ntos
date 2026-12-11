@@ -79992,6 +79992,42 @@ impl FileIrpPumpContinuation {
         }
     }
 
+    /// Separate a pre-receive File refusal from a retained pump on the running START lane.
+    #[cold]
+    #[inline(never)]
+    unsafe fn trace_running_start_resume_refusal(&self, stage: &[u8], status: nt_status::NtStatus) {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        if self.major != IRP_MJ_PNP
+            || !self.dispatch_request.is_some_and(|request|
+                u64::from(request.minor) == IRP_MN_START_DEVICE)
+        {
+            return;
+        }
+        let Some(physical) = self.pump.as_ref()
+            .and_then(component_scheduler::HostedPumpRestore::child_work_identity)
+        else { return; };
+        if runtime::running_lane() != Some(physical.dispatch.lane()) { return; }
+        static SAMPLES: AtomicU64 = AtomicU64::new(0);
+        let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 16 && !n.is_power_of_two() { return; }
+        let owner = self.pump.as_ref().map_or(b"none".as_slice(),
+            |pump| pump.retry_refusal_owner().label());
+        print_str(b"[running-start-resume-refusal] stage=");
+        print_str(stage);
+        print_str(b" owner=");
+        print_str(owner);
+        print_str(b" sample/irp/route/lane/gen/epoch/reply/pump/status=");
+        for value in [n, self.canonical_irp_id, physical.route.badge(),
+            u64::from(physical.dispatch.lane().index), physical.dispatch.lane().generation,
+            physical.dispatch.epoch(), physical.reply_cap, self.pump_kind_for_census(),
+            status.raw() as u32 as u64]
+        {
+            print_u64(value);
+            print_str(b"/");
+        }
+        print_str(b"\n");
+    }
+
     /// Resume the receive half after an outer-loop child step. A physical or SEH refusal
     /// returns this entire owner to the File row; it never replays the initial ReplyRequest.
     pub(super) unsafe fn resume_after_child(
@@ -80003,11 +80039,13 @@ impl FileIrpPumpContinuation {
         if !can_resume {
             return Err(self);
         }
-        if self.rebind_bindings().is_err() {
+        if let Err(status) = self.rebind_bindings() {
+            self.trace_running_start_resume_refusal(b"rebind", status);
             self.suspend_bindings();
             return Err(self);
         }
-        if self.reproject_resource_bank().is_err() {
+        if let Err(status) = self.reproject_resource_bank() {
+            self.trace_running_start_resume_refusal(b"resource-bank", status);
             self.suspend_bindings();
             return Err(self);
         }
@@ -80039,6 +80077,7 @@ impl FileIrpPumpContinuation {
             other => {
                 self.pump = Some(other);
                 self.ready_for_child = false;
+                self.trace_running_start_resume_refusal(b"pump-retained", nt_status::NtStatus::SUCCESS);
                 self.suspend_bindings();
                 Err(self)
             }
