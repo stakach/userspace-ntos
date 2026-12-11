@@ -270,6 +270,18 @@ pub mod nt_time {
     #[derive(Clone, Copy)]
     pub struct TimeSnapshot { pub monotonic_100ns: u64 }
 }
+pub mod nt_delay_execution { pub use crate::nt_time::TimeSnapshot; }
+struct TimerShot;
+impl TimerShot {
+    fn is_armed(&self) -> bool { false }
+    fn physical_wake_100ns(&self) -> u64 { 0 }
+}
+static LAST_REARM_AUTHORITY: TimerShot = TimerShot;
+static LAST_REARM_SOURCE: AtomicU64 = AtomicU64::new(0);
+static TIMER_SHOTS_PROGRAMMED: AtomicU64 = AtomicU64::new(0);
+static TIMER_SHOTS_RETAINED: AtomicU64 = AtomicU64::new(0);
+static DELAY_TIMER_IRQ_STATE: AtomicU64 = AtomicU64::new(0);
+static TIMER_TICKS_SEEN: AtomicU64 = AtomicU64::new(0);
 fn nt_time_snapshot() -> nt_time::TimeSnapshot {
     nt_time::TimeSnapshot { monotonic_100ns: monotonic_time_100ns() }
 }

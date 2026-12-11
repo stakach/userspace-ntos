@@ -15717,7 +15717,7 @@ unsafe fn service_parked_queued_callback_notification(
     let _ = driver_launch::latch_hosted_irq_badge(badge);
     let _ = driver_launch::drain_pending_hosted_irqs();
     if badge_has_delay_timer(badge) {
-        ack_parked_queued_callback_timer()?;
+        ack_parked_queued_callback_timer(badge)?;
     }
     Ok(())
 }
