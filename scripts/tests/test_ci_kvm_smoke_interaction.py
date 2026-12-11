@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest import mock
@@ -26,6 +27,7 @@ from scripts.ci_kvm_visual_proof import (VisualProof, contains_search_focus_care
                                          prove_foreground_console_cleared,
                                          prove_command_prompt_search_result,
                                          prove_hovered_command_prompt_search_result,
+                                         prove_pointer_masked_command_prompt_search_result,
                                          prove_search_focus,
                                          prove_same_start_search_surface,
                                          prove_start_menu_search_box)
@@ -107,6 +109,55 @@ def recorded_start_search_edit_proof(path, visible_frame):
 
 
 class RecordedMovedHoverArrowTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_first_result_aim_keeps_recorded_panel_pointer_pending(self):
+        # KVM 48740770448 boot 1: the neutral frame proves the exact result,
+        # but has no measured prior cursor. The first aim's arrow covers only
+        # one Start panel sample while the result and query remain visible.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "result_panel_pointer_48740770448")
+        digests = {
+            "neutral": "98274d33eb19f148853a55d35b183b11805b576d46cd7a632f8ac75d85638eec",
+            "aim": "b7126161fe534cb124303e0c3c12ba30ab609dd5f688c387ee606d380ddc5a03",
+        }
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "command-prompt", "actions": [
+                                   {"verified_click": [100, 261]}], "wait_seconds": 0}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frames = {}
+            for label, digest in digests.items():
+                frame = root / f"{label}.ppm"
+                frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
+                frames[label] = frame
+            cursor = prove_cursor_position(frames["neutral"], frames["aim"], (100, 261))
+            self.assertEqual((cursor.position, cursor.footprint), ((95, 285), (11, 20)))
+            batches = []
+            runner = InteractionRunner(
+                script, batches.append, lambda _name: None, root / "interaction.jsonl",
+                clock=lambda: 0.0,
+                checks={"command-prompt-search":
+                        lambda name: prove_command_prompt_search_result(root / name)},
+                search_hover=lambda before, digest, after:
+                    prove_hovered_command_prompt_search_result(root / before, digest, root / after),
+                search_pointer_masked=lambda before, digest, after, prior, current:
+                    prove_pointer_masked_command_prompt_search_result(
+                        root / before, digest, root / after, prior, current),
+            )
+            self.assertTrue(runner._search_result_visible(frames["neutral"].name))
+            self.assertIsNone(runner.search_result_reference_cursor)
+            self.assertTrue(runner._search_result_visible(
+                frames["aim"].name, allow_hover=True, cursor=cursor))
+            self.assertTrue(runner.pointer_masked_active)
+            receipts = [json.loads(line) for line in
+                        (root / "interaction.jsonl").read_text().splitlines()]
+            self.assertEqual(receipts[-1]["event"], "target-visibility")
+            self.assertTrue(receipts[-1]["pointer_masked"])
+            self.assertFalse(receipts[-1]["passed"])
+            self.assertFalse(any(event["type"] == "btn" for batch in batches
+                                 for events, _pause in batch for event in events))
+
     def test_pointer_masked_result_continues_aim_but_never_authorizes_button(self):
         # KVM 47512230463: the aim5 result was proven; aim6's measured arrow
         # masked its glyphs at (105,234) while still 27 px short of the click.

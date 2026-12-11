@@ -684,7 +684,6 @@ class InteractionRunner:
         if (not proof.passed and not proof.fatal and allow_hover
                 and self.search_pointer_masked is not None
                 and self.search_result_reference is not None
-                and self.search_result_reference_cursor is not None
                 and cursor is not None):
             previous, digest = self.search_result_reference
             masked = self.search_pointer_masked(
