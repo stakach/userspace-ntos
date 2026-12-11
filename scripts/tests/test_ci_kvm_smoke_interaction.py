@@ -108,6 +108,83 @@ def recorded_start_search_edit_proof(path, visible_frame):
                        search_rect=(12, 678, 239, 708) if visible else None)
 
 
+class RecordedStartReflowTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_visible_menu_reflow_settles_before_search_aim(self):
+        # KVM 48750382347 boot 1: the full Start menu moved up 16 pixels
+        # between its checkpoint and the step-4 neutral capture. No click was
+        # sent in that run. A stable second full frame must set the new target.
+        fixture = Path(__file__).parent / "fixtures" / "start_search_reflow_48750382347"
+        digests = {
+            "start": "7f50661ee87e8ea3fba8e1eeedc54feb54987241ee610a1381caa6207f9806d3",
+            "neutral": "1d9d6e0697d3d9acbbe0868bdc5ac8866d79a0697662fb3167d15fa39e7c26c0",
+        }
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "start-menu", "actions": [],
+                                          "wait_seconds": 0},
+                                         {"name": "search-focus", "actions": [
+                                   {"verified_text_click": [100, 690]}],
+                                   "wait_seconds": 10, "readiness_poll_seconds": 1}]})
+        class ReachedAim(Exception):
+            pass
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frames = {}
+            for label, digest in digests.items():
+                frame = root / f"{label}.ppm"
+                frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
+                frames[label] = frame
+            start = prove_start_menu_search_box(frames["start"])
+            neutral = prove_start_menu_search_box(frames["neutral"])
+            self.assertTrue(start.passed)
+            self.assertTrue(neutral.passed)
+            self.assertEqual(start.search_rect, (12, 694, 239, 724))
+            self.assertEqual(neutral.search_rect, (12, 678, 239, 708))
+            calls = []
+            def perform(batch):
+                calls.append(batch)
+                if len(calls) == 3:
+                    raise ReachedAim
+            def capture(name):
+                (root / name).write_bytes(frames["neutral"].read_bytes())
+            runner = InteractionRunner(
+                script, perform, capture, root / "interaction.jsonl", clock=lambda: 0.0,
+                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name)},
+                cursor_probe=lambda *_args: None,
+                text_cursor_probe=lambda *_args: None,
+                search_surface=lambda before, digest, after:
+                    prove_same_start_search_surface(root / before, digest, root / after),
+            )
+            runner.checkpoints["start-menu"] = start
+            runner.index = 1
+            runner.last_capture = frames["start"].name
+            runner.step_deadline = 10.0
+            with self.assertRaises(ReachedAim):
+                runner._verified_click(script.steps[1], (100, 690), text_edit=True)
+            self.assertEqual(calls[2], pointer_batches((100, 690), script.screen))
+            self.assertEqual(runner.checkpoints["start-menu"].search_rect,
+                             (12, 678, 239, 708))
+            self.assertFalse(any(event["type"] == "btn" for batch in calls[:3]
+                                 for events, _pause in batch for event in events))
+            unsettled_batches = []
+            def unsettled_capture(name):
+                (root / name).write_bytes(frames["start"].read_bytes())
+            unsettled = InteractionRunner(
+                script, unsettled_batches.append, unsettled_capture,
+                root / "unsettled.jsonl", clock=lambda: 0.0,
+                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name)},
+            )
+            unsettled.checkpoints["start-menu"] = start
+            unsettled.step_deadline = 10.0
+            self.assertIsNone(unsettled._settle_search_edit_reflow(
+                frames["neutral"].name, "unsettled"))
+            self.assertEqual(unsettled.checkpoints["start-menu"].search_rect,
+                             (12, 694, 239, 724))
+            self.assertFalse(any(event["type"] == "btn" for batch in unsettled_batches
+                                 for events, _pause in batch for event in events))
+
+
 class RecordedMovedHoverArrowTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
     def test_first_result_aim_keeps_recorded_panel_pointer_pending(self):

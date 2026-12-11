@@ -756,6 +756,43 @@ class InteractionRunner:
             raise RuntimeError(proof.error or "search-edit proof failed")
         return visible, proof.image_sha256, proof.search_rect if visible else None
 
+    def _settle_search_edit_reflow(self, frame, prefix):
+        """Reprove the recorded 16-pixel Start reflow before aiming at its edit."""
+        prior = self.checkpoints.get("start-menu")
+        check = self.checks.get("start-menu")
+        if (prior is None or not prior.passed or prior.search_rect is None
+                or check is None or self.step_deadline is None
+                or self.clock() + SEARCH_FOCUS_PRECHECK_PAUSE >= self.step_deadline):
+            return None
+        current = check(frame)
+        self._require_exact_target_frame(current, frame, "search edit reflow")
+        if current.fatal:
+            raise RuntimeError(current.error or "search edit reflow proof failed")
+        old_rect, new_rect = prior.search_rect, current.search_rect
+        if (not current.passed or new_rect is None
+                or new_rect != (old_rect[0], old_rect[1] - 16,
+                                old_rect[2], old_rect[3] - 16)):
+            return None
+        self.perform([([], SEARCH_FOCUS_PRECHECK_PAUSE)])
+        settled_frame = f"{prefix}-reflow-settled.ppm"
+        self.capture(settled_frame)
+        settled = check(settled_frame)
+        self._require_exact_target_frame(settled, settled_frame,
+                                         "settled search edit")
+        if settled.fatal:
+            raise RuntimeError(settled.error or "settled search edit proof failed")
+        if (not settled.passed or settled.search_rect != new_rect
+                or self.clock() >= self.step_deadline):
+            return None
+        self.checkpoints["start-menu"] = settled
+        self._record({"event": "search-edit-reflow", "step": self.index + 1,
+                      "before": prior.image_name, "before_sha256": prior.image_sha256,
+                      "neutral": frame, "neutral_sha256": current.image_sha256,
+                      "settled": settled_frame,
+                      "settled_sha256": settled.image_sha256,
+                      "search_rect": list(new_rect)})
+        return settled_frame, settled.image_sha256, new_rect
+
     def _rearm_command_prompt_search(self, frame):
         result = self._last_search_result_proof
         if result is not None and result.image_name == frame:
@@ -1072,8 +1109,11 @@ class InteractionRunner:
         if step.name == "search-focus":
             visible, digest, rect = self._search_edit_visible(baseline)
             if not visible:
-                self._rearm_search_edit(baseline)
-                return None
+                reflow = self._settle_search_edit_reflow(baseline, prefix)
+                if reflow is None:
+                    self._rearm_search_edit(baseline)
+                    return None
+                baseline, digest, rect = reflow
             search_edit_baseline = (baseline, digest, rect)
             if text_edit:
                 left, top, right, bottom = rect
