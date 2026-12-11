@@ -7484,8 +7484,65 @@ unsafe fn pump_suspend_walled_component(ch: &PumpChannel, outcome: PumpLoopOutco
         crate::print_u64(route.badge());
         crate::print_str(b" tcb=");
         crate::print_u64(route.identity().executor);
+        let source = runtime::physical_source(route);
+        crate::print_str(b" source=");
+        match source.as_ref().map(|source| source.kind) {
+            Ok(runtime::PhysicalSourceKind::Primary) => crate::print_str(b"primary"),
+            Ok(runtime::PhysicalSourceKind::DispatchWorker { ordinal }) => {
+                crate::print_str(b"dispatch-worker/");
+                crate::print_u64(ordinal);
+            }
+            Ok(runtime::PhysicalSourceKind::SystemThread { handle }) => {
+                crate::print_str(b"system-thread/");
+                crate::print_u64(handle);
+            }
+            Ok(runtime::PhysicalSourceKind::Interrupt(irq)) => {
+                crate::print_str(b"interrupt/");
+                crate::print_u64(irq.domain_id);
+                crate::print_str(b"/");
+                crate::print_u64(irq.domain_cookie);
+                crate::print_str(b"/");
+                crate::print_u64(irq.lane_generation);
+            }
+            Err(_) => crate::print_str(b"unresolved"),
+        }
+        if let Ok(source) = source.as_ref() {
+            crate::print_str(b" domain=");
+            match source.domain {
+                runtime::PhysicalDomain::Provider { domain, .. } => {
+                    crate::print_str(b"provider/");
+                    crate::print_u64(domain.domain);
+                    crate::print_str(b"/");
+                    crate::print_u64(domain.generation);
+                }
+                runtime::PhysicalDomain::Hosted(domain) => {
+                    crate::print_str(b"hosted/");
+                    crate::print_u64(domain.domain_id.raw());
+                    crate::print_str(b"/");
+                    crate::print_u64(domain.cookie);
+                }
+            }
+            crate::print_str(b" pml4=");
+            crate::print_u64(source.pml4);
+        }
+        if let Ok(dispatch) = runtime::dispatch(route) {
+            crate::print_str(b" dispatch-lane/gen/epoch=");
+            crate::print_u64(dispatch.lane().index as u64);
+            crate::print_str(b"/");
+            crate::print_u64(dispatch.lane().generation);
+            crate::print_str(b"/");
+            crate::print_u64(dispatch.epoch());
+        } else {
+            crate::print_str(b" dispatch=unavailable");
+        }
+        if let Ok(reply) = runtime::current_reply(route) {
+            crate::print_str(b" reply=");
+            crate::print_u64(reply);
+        } else {
+            crate::print_str(b" reply=unavailable");
+        }
         PUMP_WALL_SUSPENDS.fetch_add(1, Ordering::Relaxed);
-        if matches!(runtime::physical_source(route), Ok(source)
+        if matches!(source, Ok(source)
             if matches!(source.kind, runtime::PhysicalSourceKind::SystemThread { .. }))
         {
             assert!(crate::driver_launch::terminate_failed_autonomous_service(route),
