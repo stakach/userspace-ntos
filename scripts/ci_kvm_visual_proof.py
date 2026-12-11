@@ -786,41 +786,59 @@ def prove_foreground_console_cleared(before, expected_before_sha256, image):
         return VisualProof(False, error="console close has no exact source or frame geometry",
                            image_name=image.name, image_sha256=current_sha, fatal=True)
 
-    def pixel(pixels, x, y):
-        offset = (y * width + x) * 3
-        return pixels[offset], pixels[offset + 1], pixels[offset + 2]
-
-    def wallpaper(rgb):
-        red, green, blue = rgb
-        return blue >= 75 and blue >= green + 25 and green >= red + 15
-
-    # The source frame proves the console's vertical position. KVM has painted
-    # its title at both y=46..69 and y=134..157; the client anchors must follow
-    # that measured title instead of remaining at the first placement.
-    title_rows = [y for y in range(40, 200)
-                  if all(20 <= min(pixel(source_pixels, x, y))
-                         and max(pixel(source_pixels, x, y)) <= 60
-                         and max(pixel(source_pixels, x, y))
-                             - min(pixel(source_pixels, x, y)) <= 8
-                         for x in (500, 600))]
-    if not title_rows:
+    surface = _foreground_console_samples(width, source_pixels)
+    if surface is None:
         return VisualProof(False, error="proved console title geometry unavailable",
                            image_name=image.name, image_sha256=current_sha, fatal=True)
-    title_y = title_rows[len(title_rows) // 2]
-    title_anchors = ((500, title_y), (600, title_y))
-    client_anchors = tuple((x, title_y + offset)
-                           for offset in (50, 150, 250) for x in (500, 600))
 
-    # The source must actually contain the console's black client surface at
-    # each anchor. The new frame must independently show the blue wallpaper
-    # there, not another dark/blank or still-painted console frame.
-    source_console = all(max(pixel(source_pixels, x, y)) <= 16
-                         for x, y in client_anchors)
-    desktop_visible = all(wallpaper(pixel(current_pixels, x, y))
-                          for x, y in (*title_anchors, *client_anchors))
-    passed = source_console and desktop_visible
+    def wallpaper(offset):
+        red, green, blue = current_pixels[offset:offset + 3]
+        return blue >= 75 and blue >= green + 25 and green >= red + 15
+
+    title, client = surface
+    passed = (_black_console_client(source_pixels, client)
+              and all(wallpaper(offset) for offset in (*title, *client)))
     return VisualProof(passed, error="" if passed else "console window still covers desktop",
                        image_name=image.name, image_sha256=current_sha)
+
+
+def _foreground_console_samples(width, pixels):
+    """Return the desktop coordinates covered by the measured title and client."""
+    def offset(x, y):
+        return (y * width + x) * 3
+
+    def title_pixel(x, y):
+        rgb = pixels[offset(x, y):offset(x, y) + 3]
+        return 20 <= min(rgb) <= max(rgb) <= 60 and max(rgb) - min(rgb) <= 8
+
+    # The pinned console has appeared at two different heights. Find its title
+    # before sampling the client area relative to it.
+    columns = (500, 600)
+    title_rows = [y for y in range(40, 200) if all(title_pixel(x, y) for x in columns)]
+    if not title_rows:
+        return None
+    title_y = title_rows[len(title_rows) // 2]
+    client = tuple(offset(x, title_y + dy) for dy in (50, 150, 250) for x in columns)
+    return tuple(offset(x, title_y) for x in columns), client
+
+
+def _black_console_client(pixels, offsets):
+    return all(max(pixels[pos:pos + 3]) <= 16 for pos in offsets)
+
+
+def prove_foreground_console_present(image):
+    """Check console geometry in the same frame as the caller's title OCR."""
+    image = Path(image)
+    try:
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        width, height, pixels = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"console framebuffer unavailable: {error}",
+                           image_name=image.name, fatal=True)
+    samples = _foreground_console_samples(width, pixels) if (width, height) == (1024, 768) else None
+    passed = samples is not None and _black_console_client(pixels, samples[1])
+    return VisualProof(passed, error="" if passed else "console surface geometry unavailable",
+                       image_name=image.name, image_sha256=digest)
 
 
 def prove_search_focus(image):

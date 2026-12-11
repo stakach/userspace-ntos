@@ -25,6 +25,7 @@ from scripts.ci_kvm_cursor import (CursorProof, cursor_is_at_target,
                                    prove_text_cursor_position)
 from scripts.ci_kvm_visual_proof import (VisualProof, contains_search_focus_caret,
                                          prove_foreground_console_cleared,
+                                         prove_foreground_console_present,
                                          prove_command_prompt_search_result,
                                          prove_hovered_command_prompt_search_result,
                                          prove_pointer_masked_command_prompt_search_result,
@@ -1215,6 +1216,42 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
 
 
 class RecordedCommandPromptOcclusionTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("tesseract"), "requires screenshot OCR")
+    def test_console_and_visible_search_edit_enter_input_free_wait(self):
+        fixture = Path(__file__).parent / "fixtures" / "result_console_48866342185" / "aim.ppm.gz"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frame = root / "aim.ppm"
+            frame.write_bytes(gzip.decompress(fixture.read_bytes()))
+            digest = hashlib.sha256(frame.read_bytes()).hexdigest()
+            self.assertEqual(digest, "9068b72a8be130933d3a9835018c8dde007a80b976402761097de8dd48638c23")
+            menu = prove_start_menu_search_box(frame)
+            self.assertTrue(menu.passed)
+            self.assertIsNotNone(START_CONSOLE_TITLE.search(menu.ocr_text))
+            result = prove_command_prompt_search_result(frame)
+            self.assertFalse(result.passed)
+            self.assertFalse(result.fatal)
+
+            emitted = []
+            runner = InteractionRunner(load_script(DEFAULT_SCRIPT), emitted.append,
+                                       lambda _name: None, root / "interaction.jsonl",
+                                       clock=lambda: 1.5,
+                                       checks={
+                                           "start-menu": lambda _name: menu,
+                                           "command-prompt-search": lambda _name: result,
+                                           "foreground-console-present": lambda name:
+                                               prove_foreground_console_present(root / name),
+                                           "foreground-console-cleared": lambda *_args:
+                                               VisualProof(False),
+                                       })
+            runner.index = 5
+            self.assertFalse(runner._search_result_visible(frame.name))
+            runner._rearm_command_prompt_search(frame.name)
+            self.assertEqual(runner.index, 5)
+            self.assertEqual(runner.search_result_rearms, 0)
+            self.assertEqual(runner._pending_foreground_transient[:2], (frame.name, digest))
+            self.assertEqual(emitted, [])
+
     def test_occluded_search_result_rearms_before_any_click(self):
         # Run 46842825836: an independently launched cmd.exe moved in front of
         # the Start result between the verified query and the result click.
