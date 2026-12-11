@@ -208,6 +208,17 @@ pub const fn queued_callback_service_epoch_advances(
     service_completed && (fresh_event || root_worked || first_owed_yield)
 }
 
+/// A notification ACKed before the root's callback park can satisfy only one completed
+/// scheduler service of that exact turn. A refused service or a different turn leaves the
+/// credit pending; a retry of the same turn cannot reuse it.
+pub fn take_queued_callback_notification_credit<K: Eq>(
+    pending: &mut Option<K>, selector: &K, service_completed: bool,
+) -> bool {
+    if !service_completed || pending.as_ref() != Some(selector) { return false; }
+    pending.take();
+    true
+}
+
 /// Select a due wait in timer order. A scoped owner key includes the route's generation,
 /// dispatch and Reply; a shared badge or a due foreign row grants no scoped wake.
 pub fn oldest_due_owned_wait<K: Copy + Eq>(

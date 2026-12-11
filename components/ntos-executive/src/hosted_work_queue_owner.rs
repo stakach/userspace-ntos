@@ -59,6 +59,9 @@ struct Row {
     file_wait_reported: bool,
     /// Consecutive retry turns that ended in the same scheduler yield (#382 C').
     idle_retries: u64,
+    /// One coalesced root notification already ACKed for this exact parked physical claim.
+    /// Its first completed scheduler service consumes the credit; retirement drops it.
+    notification_credit: Option<QueuedCallbackSelector>,
 }
 
 /// Retry turns into the same scheduler yield after which a row reports a parked idle stall.
@@ -344,7 +347,7 @@ pub(super) unsafe fn claim(
         sequence, file_floor, claim: HostedWorkQueueClaim::dequeue(key, entry),
         admission: None,
         ndis: None, continuation: QueuedCallbackContinuation::new(), child_step: None,
-        file_wait_reported: false, idle_retries: 0,
+        file_wait_reported: false, idle_retries: 0, notification_credit: None,
     });
     trace_queued_callback(1, index, sequence);
     true
@@ -1245,6 +1248,31 @@ pub(crate) unsafe fn queued_callback_first_owed_service(
         .filter(|row| same_selector(row, selector) && row.idle_retries == 0)
         .and_then(|row| row.continuation.parked())
         .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service)
+}
+
+/// Keep an ACKed notification with its exact live claim until a completed root service.
+/// Repeated notifications for the same physical claim coalesce while service is refused;
+/// a refreshed Reply supersedes a stale physical credit without transferring authority.
+pub(crate) unsafe fn record_queued_callback_notification(
+    selector: QueuedCallbackSelector,
+) -> bool {
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
+        .get_mut(selector.claim.index).and_then(Option::as_mut)
+        .filter(|row| same_selector(row, selector)) else { return false; };
+    row.notification_credit = Some(selector);
+    true
+}
+
+/// The row owns its one-use credit: a different claim, physical Reply, or refused scheduler
+/// service cannot consume it, and retirement drops it with the row.
+pub(crate) unsafe fn take_queued_callback_notification_credit(
+    selector: QueuedCallbackSelector, service_completed: bool,
+) -> bool {
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
+        .get_mut(selector.claim.index).and_then(Option::as_mut)
+        .filter(|row| same_selector(row, selector)) else { return false; };
+    nt_component_suspension::take_queued_callback_notification_credit(
+        &mut row.notification_credit, &selector, service_completed)
 }
 
 /// The ingress event was received before this pass's consumed marker was set. The receipt

@@ -106,6 +106,7 @@ pub use queued_callback_continuation::{
     queued_callback_lane_admission, queued_callback_row_fenced,
     queued_callback_row_waits_on_quarantined, queued_callback_rows_unsettled,
     queued_callback_service_epoch_advances,
+    take_queued_callback_notification_credit,
     oldest_due_owned_wait,
     select_queued_callback_row, QueuedCallbackContinuation, QueuedCallbackLaneAdmission,
     QueuedCallbackOccupancy,

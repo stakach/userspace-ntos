@@ -594,7 +594,7 @@ pub(super) unsafe fn park_queued_callback_root_receive(
     // its next receive compares against (#382).
     ingress.parked_turns.observe_park();
     // A root event this call services or defers is new progress a member's owed yield may need.
-    let fresh_event = !*root_event_consumed;
+    let ingress_event = !*root_event_consumed;
     if !*root_event_consumed {
         if badge_has_delay_timer(msg.badge) || hosted_irq_lines_from_badge(msg.badge) != 0 {
             if service_parked_queued_callback_notification(msg.badge).is_err() {
@@ -645,6 +645,9 @@ pub(super) unsafe fn park_queued_callback_root_receive(
         }
     };
     let first_owed = crate::driver_launch::queued_callback_first_owed_service(permit.0);
+    let pre_serviced_event = crate::driver_launch::take_queued_callback_notification_credit(
+        permit.0, service.scheduler_completed);
+    let fresh_event = ingress_event || pre_serviced_event;
     let advanced = nt_component_suspension::queued_callback_service_epoch_advances(
         service.scheduler_completed, fresh_event, service.worked, first_owed,
     );

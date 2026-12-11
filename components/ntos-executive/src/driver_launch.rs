@@ -546,6 +546,7 @@ pub(crate) use hosted_work_queue_owner::{
     record_queued_callback_child_step, resume_queued_callback_after_file_settlement,
     unsettled_queued_callback, queued_callback_claim_quarantined,
     queued_callback_settlement_epochs, queued_callback_awaits_root_service,
+    record_queued_callback_notification, take_queued_callback_notification_credit,
     queued_callback_first_owed_service, trace_queued_callback_service_decision,
     trace_pre_serviced_queued_notification,
 };

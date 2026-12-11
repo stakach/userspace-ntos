@@ -202,6 +202,31 @@ fn first_empty_completed_service_releases_one_yield_but_not_a_repeat() {
 }
 
 #[test]
+fn pre_serviced_notification_credits_only_one_completed_service_of_its_exact_claim() {
+    let exact = WITNESS;
+    let other_claim = Witness { sequence: exact.sequence + 1, ..exact };
+    let foreign = Witness { lane: exact.lane + 1, ..exact };
+    let stale = Witness { generation: exact.generation + 1, ..exact };
+    let other_dispatch = Witness { epoch: exact.epoch + 1, ..exact };
+    let reused_reply = Witness { reply: exact.reply + 1, ..exact };
+    let mut pending = Some(exact);
+    for wrong in [other_claim, foreign, stale, other_dispatch, reused_reply] {
+        assert!(!take_queued_callback_notification_credit(&mut pending, &wrong, true));
+        assert!(!queued_callback_service_epoch_advances(true, false, false, false));
+        assert_eq!(pending, Some(exact), "a different claim cannot consume the event");
+    }
+    assert!(!take_queued_callback_notification_credit(&mut pending, &exact, false));
+    assert_eq!(pending, Some(exact), "refused service leaves the exact credit pending");
+    let credited = take_queued_callback_notification_credit(&mut pending, &exact, true);
+    assert!(credited);
+    assert!(queued_callback_service_epoch_advances(true, credited, false, false));
+    assert_eq!(pending, None);
+    assert!(!take_queued_callback_notification_credit(&mut pending, &exact, true));
+    assert!(!queued_callback_service_epoch_advances(true, false, false, false),
+        "a retry cannot advance on the same notification again");
+}
+
+#[test]
 fn due_wait_selection_requires_the_exact_route_dispatch_and_reply() {
     #[derive(Clone, Copy, Eq, PartialEq)]
     struct Route { badge: u64, generation: u64 }

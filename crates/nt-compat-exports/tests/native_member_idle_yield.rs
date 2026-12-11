@@ -154,10 +154,12 @@ fn roots_callback_park_services_before_it_retries_or_blocks() {
     ordered(
         park,
         &[
-            "let fresh_event = !*root_event_consumed;",
+            "let ingress_event = !*root_event_consumed;",
             "*root_event_consumed = true;",
             "crate::spawn_hosts::service_root_for_parked_callback(permit.0, permit.1)",
             "queued_callback_first_owed_service(permit.0)",
+            "take_queued_callback_notification_credit(",
+            "let fresh_event = ingress_event || pre_serviced_event;",
             "queued_callback_service_epoch_advances(",
             "crate::driver_launch::note_root_scheduler_service();",
             "if retry && !crate::driver_launch::queued_callback_awaits_root_service(permit.0)",
