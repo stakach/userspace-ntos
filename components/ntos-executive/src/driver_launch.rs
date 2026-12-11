@@ -68449,19 +68449,6 @@ fn trace_ordinary_irp_lane(instance: usize, major: u64, irp: u64, stage: u64,
     print_u64(worker); print_str(b"\n");
 }
 
-/// Name the no-entry Busy gate for a canonical IRP after backend operation admission.
-fn trace_exact_dispatch_busy(stage: &[u8], instance: usize, major: u64, irp: u64) {
-    static TRACED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
-    let Some(counter) = TRACED.get(instance) else { return; };
-    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    if n > 8 && !n.is_power_of_two() { return; }
-    print_str(b"[exact-irp-dispatch-busy] n/stage/instance/major/irp=");
-    print_u64(n); print_str(b"/"); print_str(stage); print_str(b"/");
-    print_u64(instance as u64); print_str(b"/");
-    print_u64(major); print_str(b"/"); print_hex_u64(irp);
-    print_str(b"\n");
-}
-
 /// Bounded #601 evidence at the two no-entry Busy gates shared by SYSTEM File work and
 /// mounted CREATE. This observes the exact route; it does not admit or wake a dispatch.
 fn trace_provider_irp_admission_busy(
@@ -80468,8 +80455,6 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         match selection {
             Some(selection) => Some(selection),
             None => {
-                trace_exact_dispatch_busy(b"class-selection", dispatch_index, major,
-                    canonical_irp_id);
                 return Some(HostedIrpTransportResult::NotDispatched {
                     status: nt_status::NtStatus::DEVICE_BUSY,
                 });
@@ -80576,10 +80561,6 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             });
         };
         if let Err(status) = restore_hosted_device_resource_state(binding, bank, cnode, false) {
-            if status == nt_status::NtStatus::DEVICE_BUSY {
-                trace_exact_dispatch_busy(b"resource-projection", dispatch_index, major,
-                    canonical_irp_id);
-            }
             return Some(HostedIrpTransportResult::NotDispatched { status });
         }
     }
@@ -80760,10 +80741,6 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
     }
     if let Some(guard) = _device_dispatch_context.as_mut() {
         if let Err(status) = guard.bind_projection_shared(ch.shared_va) {
-            if status == nt_status::NtStatus::DEVICE_BUSY {
-                trace_exact_dispatch_busy(b"context-bind", dispatch_index, major,
-                    canonical_irp_id);
-            }
             return Some(HostedIrpTransportResult::NotDispatched { status });
         }
     }
@@ -80808,8 +80785,6 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             dispatch_index, selection, Some(canonical_irp_id),
             selection.newly_retains(canonical_irp_id),
         ) {
-            trace_exact_dispatch_busy(b"class-enter", dispatch_index, major,
-                canonical_irp_id);
             return Some(HostedIrpTransportResult::NotDispatched {
                 status: nt_status::NtStatus::DEVICE_BUSY,
             });

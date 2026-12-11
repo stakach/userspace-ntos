@@ -413,24 +413,6 @@ impl RetryRefusalOwner {
 }
 
 impl HostedPumpRestore {
-    /// Read-only reason for a retained scheduler yield that has no legal retry.
-    pub(crate) fn scheduler_yield_retention_snapshot(&self) -> Option<(u64, u64, u64)> {
-        let Self::SchedulerYieldRetained(pending) = self else { return None; };
-        let origin = match pending.origin {
-            SchedulerYieldOrigin::ServiceRefused => 1,
-            SchedulerYieldOrigin::PostReceive => 2,
-            SchedulerYieldOrigin::NestedRestore => 3,
-            SchedulerYieldOrigin::PhysicalParkRetained => 4,
-        };
-        let step = match pending.entered.step {
-            SchedulerYieldStep::Service => 1,
-            SchedulerYieldStep::Restore(_) => 2,
-            SchedulerYieldStep::Receive => 3,
-            SchedulerYieldStep::Quarantined(_) => 4,
-        };
-        Some((origin, step, pending.service_epoch.unwrap_or(0)))
-    }
-
     /// Classify why a retry of this retained continuation was refused. Read-only.
     pub(crate) unsafe fn retry_refusal_owner(&self) -> RetryRefusalOwner {
         use crate::spawn_hosts::shared_ingress::owner::runtime;

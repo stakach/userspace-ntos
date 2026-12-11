@@ -952,12 +952,6 @@ fn trace_unresumable_pump(pump: &component_scheduler::HostedPumpRestore) {
     print_str(variant);
     print_str(b" refusal=");
     print_str(unsafe { pump.retry_refusal_owner() }.label());
-    if let Some((origin, step, service_epoch)) = pump.scheduler_yield_retention_snapshot() {
-        print_str(b" origin/step/service-epoch=");
-        print_u64(origin); print_str(b"/");
-        print_u64(step); print_str(b"/");
-        print_u64(service_epoch);
-    }
     print_str(b"\n");
 }
 
