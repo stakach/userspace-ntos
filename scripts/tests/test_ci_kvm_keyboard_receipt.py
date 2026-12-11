@@ -3,8 +3,11 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from scripts.ci_kvm_interaction import InteractionRunner, action_batches, load_script
+from scripts import ci_kvm_smoke
+from scripts.ci_kvm_interaction import (InteractionRunner, action_batches,
+                                        chord_batches, load_script)
 from scripts.ci_kvm_keyboard_receipt import KeyboardClassReceipt, SCAN_CODES
 
 
@@ -76,6 +79,26 @@ class KeyboardClassReceiptTests(unittest.TestCase):
         self.assertEqual(receipts, [(True, 0), (False, 1)])
         self.assertEqual(script.steps[runner.index].name, "start-menu")
         self.assertEqual(runner.search_result_rearms, 1)
+
+    def test_console_close_alt_f4_prevalidates_and_waits_for_exact_class_sequence(self):
+        # KVM 48709017271: the console-close rearm must pass the same QMP
+        # preflight and consumed-class receipt gate as every other key.
+        batches = chord_batches(("alt", "f4"))
+        with patch.object(ci_kvm_smoke, "LOG", self.serial), patch.object(
+                ci_kvm_smoke.socket, "socket",
+                side_effect=RuntimeError("QMP reached after key preflight")):
+            with self.assertRaisesRegex(RuntimeError, "QMP reached after key preflight"):
+                ci_kvm_smoke.send_input_batches(batches)
+        receipts = []
+        for events, _pause in batches:
+            for event in events:
+                code, flags, _label = self.receipt.expected(event)
+                sequence = len(receipts) + 1
+                self.append(sequence, code, flags)
+                self.assertEqual(self.receipt.wait_for(event, 0.01), sequence)
+                receipts.append((event["data"]["key"]["data"], code, flags))
+        self.assertEqual(receipts, [("alt", 0x38, 0), ("f4", 0x3e, 0),
+                                    ("f4", 0x3e, 1), ("alt", 0x38, 1)])
 
     def test_both_desktop_scripts_use_mapped_keyboard_qcodes(self):
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",

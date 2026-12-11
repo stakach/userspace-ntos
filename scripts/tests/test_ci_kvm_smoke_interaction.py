@@ -281,6 +281,127 @@ class RecordedMovedHoverArrowTests(unittest.TestCase):
 
 
 class RecordedSearchFocusLossTests(unittest.TestCase):
+    def test_foreground_console_covering_search_result_closes_before_start_rearm(self):
+        # KVM 48709017271 boot 1: an exact step-6 result frame showed a
+        # foreground cmd.exe title after the query result was proved earlier.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "start-menu", "actions": [],
+                                    "wait_seconds": 60},
+                                   {"name": "command-prompt", "actions": [
+                                       {"verified_click": [100, 261]}],
+                                    "wait_seconds": 60}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            emitted = []
+            frame = "recorded-result-occluded.ppm"
+            def result(name):
+                return VisualProof(False, "‘C\\Windows\\system32\\cmd.exe",
+                                   "Command Prompt search result not visible",
+                                   name, "console-frame-sha")
+            def start(name):
+                return VisualProof(False, "‘C\\Windows\\system32\\cmd.exe",
+                                   "Start menu search box not visible",
+                                   name, "console-frame-sha")
+            runner = InteractionRunner(script, emitted.append, lambda _name: None,
+                                       root / "interaction.jsonl", clock=lambda: 1.5,
+                                       checks={"start-menu": start,
+                                               "command-prompt-search": result})
+            runner.index = 1
+            self.assertFalse(runner._search_result_visible(frame))
+            runner._rearm_command_prompt_search(frame)
+            self.assertEqual(runner.index, 0)
+            self.assertEqual(runner.search_result_rearms, 1)
+            self.assertEqual(emitted, [chord_batches(("alt", "f4"))],
+                             "ESC leaves the proved foreground console covering Start")
+            self.assertFalse(any(event["type"] == "btn" for batch in emitted
+                                 for events, _pause in batch for event in events))
+
+    def test_foreground_console_stealing_search_focus_rearms_within_original_deadline(self):
+        # KVM 48709017271 boot 2: Explorer spawned a startup cmd.exe after the
+        # Start search box was proved, but before the search click reached the guest.
+        # A missing caret in the console's frame cannot authorize query typing.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "start-menu", "actions": [
+                                       {"verified_click": [28, 743]}],
+                                    "wait_seconds": 60, "readiness_poll_seconds": 2},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_text_click": [100, 690]}],
+                                    "wait_seconds": 60, "readiness_poll_seconds": 1.5},
+                                   {"name": "command-prompt-search", "actions": [
+                                       {"type": "command"}], "wait_seconds": 0}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            emitted = []
+            captured = []
+            clock = [1.5]
+            def focus(name):
+                return VisualProof(False, "", "search insertion caret absent", name,
+                                   "console-frame-sha")
+            def start(name):
+                return VisualProof(False,
+                                   "C:\\Windows\\system32\\cmd.exe\nAPPLAUNCH_DONE",
+                                   "Start menu search box not visible", name,
+                                   "console-frame-sha")
+            runner = InteractionRunner(script, emitted.append, captured.append,
+                                       root / "interaction.jsonl", clock=lambda: clock[0],
+                                       checks={"start-menu": start,
+                                               "search-focus": focus})
+            runner.arm(0)
+            runner.index = 1
+            runner.acted = True  # The measured search click was sent, then lost focus.
+            runner.step_started_at = 0
+            runner.step_deadline = 60
+            runner.next_at = clock[0]
+            runner.advance(clock[0])
+            self.assertFalse(runner.halted)
+            self.assertEqual(runner.index, 0, "console occlusion must restart at Start")
+            self.assertEqual(runner._search_focus_retry_deadline, 60)
+            self.assertEqual(emitted, [chord_batches(("alt", "f4"))])
+            self.assertFalse(any(entry.get("event") == "action" and
+                                 entry.get("name") == "command-prompt-search"
+                                 for entry in map(json.loads,
+                                                  (root / "interaction.jsonl").read_text().splitlines())))
+
+    def test_console_close_requires_exact_title_frame_budget_and_deadline(self):
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "start-menu", "actions": [],
+                                          "wait_seconds": 60},
+                                         {"name": "search-focus", "actions": [],
+                                          "wait_seconds": 60}]})
+        cases = (
+            ("C:\\Windows\\system32\\notepad.exe", "frame-sha", 0, 60, None),
+            ("C:\\Windows\\system32\\cmd.exe", "other-sha", 0, 60,
+             "changed captured frame"),
+            ("C:\\Windows\\system32\\cmd.exe", "frame-sha", 1, 60, None),
+            ("C:\\Windows\\system32\\cmd.exe", "frame-sha", 0, 1.5,
+             "exceeded original deadline"),
+        )
+        for title, digest, rearms, deadline, expected_error in cases:
+            with self.subTest(title=title, digest=digest, rearms=rearms,
+                              deadline=deadline), tempfile.TemporaryDirectory() as directory:
+                inputs = []
+                runner = InteractionRunner(
+                    script, inputs.append, lambda _name: None,
+                    Path(directory) / "interaction.jsonl", clock=lambda: 1.5,
+                    checks={"start-menu": lambda name: VisualProof(
+                        False, title, "Start menu search box not visible", name, digest)})
+                runner.index = 1
+                runner.search_result_rearms = rearms
+                frame = "captured-probe.ppm"
+                if expected_error:
+                    with self.assertRaisesRegex(RuntimeError, expected_error):
+                        runner._close_proved_foreground_console(
+                            frame, "frame-sha", deadline=deadline,
+                            observed_at=1.5)
+                else:
+                    self.assertFalse(runner._close_proved_foreground_console(
+                        frame, "frame-sha", deadline=deadline,
+                        observed_at=1.5))
+                self.assertEqual(inputs, [],
+                                 "unproved or exhausted console cannot receive Alt+F4")
+
     def test_focus_readiness_outlives_recorded_late_button_delivery(self):
         # KVM 46926723388 published the search click's button-up near the old
         # 12-second caret deadline. Keep polling for a genuine caret after it.

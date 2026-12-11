@@ -416,6 +416,7 @@ class InteractionRunner:
         self.focus_observer_admitted = False
         self.search_result_reference = None
         self.search_result_reference_cursor = None
+        self._last_search_result_proof = None
         self.hover_result_active = False
         self.pointer_masked_active = False
         self.serial_offset = serial_offset
@@ -586,6 +587,10 @@ class InteractionRunner:
                             if self._rearm_lost_start(step, name, proof, completed_at):
                                 self._rearmed = False
                                 break
+                            if self._rearm_foreground_console_search_focus(
+                                    step, name, proof, completed_at):
+                                self._rearmed = False
+                                break
                             if self._rearm_skipped_search_focus(
                                     step, name, proof, completed_at):
                                 self._rearmed = False
@@ -701,6 +706,7 @@ class InteractionRunner:
                       "pointer_masked": self.pointer_masked_active})
         if proof.fatal:
             raise RuntimeError(proof.error or "search-result proof failed")
+        self._last_search_result_proof = proof
         return proof.passed
 
     @staticmethod
@@ -749,9 +755,19 @@ class InteractionRunner:
         return visible, proof.image_sha256, proof.search_rect if visible else None
 
     def _rearm_command_prompt_search(self, frame):
+        result = self._last_search_result_proof
+        close_console = False
+        if result is not None and result.image_name == frame:
+            self._require_exact_target_frame(result, frame, "search-result")
+            if (not result.passed and not result.fatal
+                    and START_CONSOLE_TITLE.search(result.ocr_text) is not None):
+                close_console = self._close_proved_foreground_console(
+                    frame, result.image_sha256,
+                    deadline=self._search_focus_retry_deadline,
+                    observed_at=self.clock())
         self._rearm_search_sequence(frame, "start-menu",
                                     "search result occluded before measured click",
-                                    close_menu=True)
+                                    close_menu=not close_console)
 
     def _rearm_search_edit(self, frame):
         self._rearm_search_sequence(frame, "start-menu",
@@ -790,6 +806,52 @@ class InteractionRunner:
             close_menu=not same_edit)
         return True
 
+    def _rearm_foreground_console_search_focus(self, step, frame, proof, completed_at):
+        """Close a proved foreground console before retrying the measured Start path."""
+        if (step.name != "search-focus" or proof.passed or proof.fatal
+                or proof.error != "search insertion caret absent"
+                or proof.search_rect is not None
+                or self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS):
+            return False
+        self._require_exact_target_frame(proof, frame, "search-focus")
+        deadline = (self.step_deadline if self._search_focus_retry_deadline is None
+                    else min(self.step_deadline, self._search_focus_retry_deadline))
+        if not self._close_proved_foreground_console(
+                frame, proof.image_sha256, deadline=deadline,
+                observed_at=completed_at):
+            return False
+        self._search_focus_retry_deadline = deadline
+        self._rearm_search_sequence(frame, "start-menu",
+                                    "foreground console occluded search focus",
+                                    close_menu=False)
+        return True
+
+    def _close_proved_foreground_console(self, frame, expected_sha, *,
+                                         deadline=None, observed_at=None):
+        """Send Alt+F4 only for a captured, same-frame cmd title and absent Start."""
+        if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
+            return False
+        check = self.checks.get("start-menu")
+        if check is None:
+            return False
+        menu = check(frame)
+        self._require_exact_target_frame(menu, frame, "foreground-console")
+        if menu.image_sha256 != expected_sha:
+            raise RuntimeError("foreground-console proof changed captured frame")
+        if (menu.passed or menu.fatal or menu.search_rect is not None
+                or menu.error not in ("Start search click point covered",
+                                      "Start menu search box not visible")
+                or START_CONSOLE_TITLE.search(menu.ocr_text) is None):
+            return False
+        if (deadline is not None
+                and observed_at + SEARCH_RESULT_REARM_PAUSE >= deadline):
+            raise RuntimeError("search focus retry exceeded original deadline")
+        self._record({"event": "foreground-console", "step": self.index + 1,
+                      "file": frame, "image_sha256": menu.image_sha256,
+                      "ocr_text": menu.ocr_text})
+        self.perform(chord_batches(("alt", "f4")))
+        return True
+
     def _rearm_search_sequence(self, frame, restart_at, reason, *, close_menu):
         if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
             raise RuntimeError("search target disappeared after bounded rearm")
@@ -822,6 +884,7 @@ class InteractionRunner:
         self._search_focus_absent = 0
         self.search_result_reference = None
         self.search_result_reference_cursor = None
+        self._last_search_result_proof = None
         self.hover_result_active = False
         self.pointer_masked_active = False
         self.index = start
