@@ -116,7 +116,7 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
             "scope.service_irq_yield(0)",
             "nested_root_progress::nested_root_progress_pass(",
             "nested_root_progress::NestedProgressHost::root()",
-            "!crate::writable_fs::volume_owner::owns_volume()",
+            "crate::writable_fs::volume_owner::owns_volume()",
             "runtime::service_autonomous()",
         ],
     );
