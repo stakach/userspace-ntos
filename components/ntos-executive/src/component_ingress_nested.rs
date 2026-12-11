@@ -420,6 +420,24 @@ fn trace_source_park(stage: &[u8]) {
     crate::print_str(b"\n");
 }
 
+/// Identify the exact physical parent that made a service park unretryable. A service has no
+/// source IOCTL, so the source-only park receipts do not explain its retained outcome.
+fn trace_service_park_retained(stage: &[u8], route: PeerRoute, parent: &Parent) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    crate::print_str(b"[service-park-retained] n/stage/executor/route-lane/parent-gen/parent-phase/parent-executor/parent-lane/held/canonical/scope=");
+    crate::print_u64(n); crate::print_str(b"/");
+    crate::print_str(stage); crate::print_str(b"/");
+    for value in [route.identity().executor, route.identity().lane.index as u64,
+        parent.generation, parent.phase as u64, parent.route.identity().executor,
+        parent.route.identity().lane.index as u64, u64::from(parent.physical.held()),
+        u64::from(parent.physical.canonical_pending()), u64::from(parent.scope.is_some())] {
+        crate::print_u64(value); crate::print_str(b"/");
+    }
+    crate::print_str(b"\n");
+}
+
 /// Observe the exact owner at a native deferred-resume return without changing admission.
 pub(crate) unsafe fn trace_deferred_resume_owner(
     lane: nt_component_suspension::LaneHandle,
@@ -502,10 +520,11 @@ unsafe fn park_current_attempt(
     let rows = &mut *core::ptr::addr_of_mut!(PARENTS);
     // A retained uncertain hold fences its physical TCB even if its old route was retired.
     // A new route generation may not acquire that TCB through a second row.
-    if rows.iter().flatten().any(|parent| {
+    if let Some(parent) = rows.iter().flatten().find(|parent| {
         parent.route.identity().executor == route.identity().executor
     }) {
         if source_selected { trace_source_park(b"existing-physical-parent"); }
+        else { trace_service_park_retained(b"existing-parent", route, parent); }
         if let Some(source) = source_ioctl {
             return ParkAttemptOutcome::RetainedPreflight(source);
         }
@@ -563,6 +582,10 @@ unsafe fn park_current_attempt(
             // A held or possibly entered acquire has no scope/handle yet. Keep it fenced and
             // visible as quarantine; never reissue acquire through another generation.
             rows[index].as_mut().expect("retained parent").phase = ParentPhase::Quarantined;
+            if !source_selected {
+                trace_service_park_retained(b"physical-acquire", route,
+                    rows[index].as_ref().expect("retained parent"));
+            }
         }
         return ParkAttemptOutcome::Retained(error);
     }
@@ -592,6 +615,10 @@ unsafe fn park_current_attempt(
                 }
             } else {
                 parent.phase = ParentPhase::Quarantined;
+            }
+            if !source_selected {
+                trace_service_park_retained(b"scope-suspend", route,
+                    rows[index].as_ref().expect("retained parent"));
             }
             return ParkAttemptOutcome::Retained(Error::Admission);
         }

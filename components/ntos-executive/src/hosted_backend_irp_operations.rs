@@ -64,18 +64,25 @@ pub(super) fn dispatch(
             // A dispatch is issued once per IRP: an identical key is the I/O Manager
             // dispatching it again, which nothing here may do.
             let _ = operations().still_running(key, kept);
+            trace_dispatch_busy(b"collect", key);
             return TraitDispatch::NotDispatched(nt_status::NtStatus::DEVICE_BUSY);
         }
-        IrpOperationAdmission::Busy =>
-            return TraitDispatch::NotDispatched(nt_status::NtStatus::DEVICE_BUSY),
+        IrpOperationAdmission::Busy => {
+            trace_dispatch_busy(b"admit", key);
+            return TraitDispatch::NotDispatched(nt_status::NtStatus::DEVICE_BUSY);
+        }
     }
     if operations().reserve().is_err() {
         return TraitDispatch::NotDispatched(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
     }
     match issue() {
         None => TraitDispatch::NotDispatched(nt_status::NtStatus::DEVICE_NOT_CONNECTED),
-        Some(BackendDispatch::Returned(HostedIrpTransportResult::NotDispatched { status })) =>
-            TraitDispatch::NotDispatched(status),
+        Some(BackendDispatch::Returned(HostedIrpTransportResult::NotDispatched { status })) => {
+            if status == nt_status::NtStatus::DEVICE_BUSY {
+                trace_dispatch_busy(b"issue", key);
+            }
+            TraitDispatch::NotDispatched(status)
+        }
         Some(BackendDispatch::Returned(HostedIrpTransportResult::Returned {
             status, information, file_context,
         })) => TraitDispatch::Returned { status, information, file_context },
@@ -278,5 +285,18 @@ fn trace(stage: &[u8], key: IrpOperationKey) {
     print_hex_u64(key.irp);
     print_str(b" op=");
     print_hex_u64(key.operation);
+    print_str(b"\n");
+}
+
+/// A prepared IRP that never entered keeps its I/O Manager token. Name the layer that rejected
+/// it so repeated PnP DEVICE_BUSY receipts can be tied to one physical admission gate.
+fn trace_dispatch_busy(stage: &[u8], key: IrpOperationKey) {
+    static TRACED: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+    let Some(counter) = TRACED.get(key.instance) else { return; };
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    print_str(b"[backend-irp-dispatch-busy] n/stage/instance/irp=");
+    print_u64(n); print_str(b"/"); print_str(stage); print_str(b"/");
+    print_u64(key.instance as u64); print_str(b"/"); print_hex_u64(key.irp);
     print_str(b"\n");
 }
