@@ -990,6 +990,7 @@ class InteractionRunner:
         settle_budget = (_cursor_budget if _cursor_budget is not None
                          else MAX_CURSOR_SETTLE_SECONDS)
         corrections = 0
+        stationary_corrections = 0
         candidate = None
         calibration = None
         reference_footprint = None
@@ -1074,6 +1075,7 @@ class InteractionRunner:
                 # Admit one fresh bounded correction epoch after busy recovery;
                 # busy_wait prevents a second reset under the same deadline.
                 corrections = 0
+                stationary_corrections = 0
             receipt = {"event": "cursor-aim", "step": self.index + 1,
                        "attempt": attempt, "target": list(target),
                        "position": list(proof.position) if proof.position else None,
@@ -1187,6 +1189,7 @@ class InteractionRunner:
                 raise RuntimeError("low-gain cursor shape changed before click")
             if shape_changed:
                 calibration = None
+                stationary_corrections = 0
             reference_footprint = proof.footprint
             gain = low_gain if low_gain is not None else 1
             if calibration is not None:
@@ -1200,6 +1203,14 @@ class InteractionRunner:
                     requested = sum(axis * axis for axis in previous_correction)
                     observed = sum(sent * moved for sent, moved
                                    in zip(previous_correction, movement))
+                    if low_gain is None:
+                        if max(map(abs, movement)) <= CURSOR_JITTER_PIXELS:
+                            stationary_corrections += 1
+                            if stationary_corrections >= 2:
+                                raise RuntimeError(
+                                    "guest cursor made no visible progress after two corrections")
+                        else:
+                            stationary_corrections = 0
                     if low_gain is not None:
                         if (max(map(abs, movement)) <= CURSOR_JITTER_PIXELS
                                 or observed <= 0):

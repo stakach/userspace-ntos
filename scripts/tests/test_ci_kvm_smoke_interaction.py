@@ -2730,7 +2730,7 @@ class InteractionRunnerTests(unittest.TestCase):
                 self.assertEqual(sum(rel_sum(batches) != (0, 0)
                                      for _count, _at, batches in actions[2:]), 7)
 
-    def test_verified_click_post_busy_shortfall_exhausts_fresh_budget_without_press(self):
+    def test_verified_click_post_busy_stationary_arrow_stops_before_correction_backlog(self):
         short = ((930, 96), (11, 21), 110)
         spinner = ((920, 85), (21, 16), 0)
         # A second busy interval must not grant another set of corrections.
@@ -2741,11 +2741,11 @@ class InteractionRunnerTests(unittest.TestCase):
 
         self.assertTrue(runner.halted)
         self.assertEqual(runner.last_failure["error"],
-                         "guest cursor missed target after bounded correction")
+                         "guest cursor made no visible progress after two corrections")
         self.assertLess(self.clock.now - aim_started, 90)
-        self.assertEqual(len(seen), 68 + len(recovery))
+        self.assertEqual(len(seen), 78)
         self.assertEqual(sum(rel_sum(batches) != (0, 0)
-                             for _count, _at, batches in actions[2:]), 14)
+                             for _count, _at, batches in actions[2:]), 10)
         self.assertFalse(any(event["type"] == "btn"
                              for _count, _at, batches in actions
                              for events, _pause in batches for event in events))
@@ -3427,9 +3427,11 @@ class InteractionRunnerTests(unittest.TestCase):
         runner.advance(0)
         self.assertTrue(runner.finished)
         self.assertEqual(runner.failures, 1)
-        self.assertEqual(len(runner.cursor_receipts), 16)
+        self.assertEqual(runner.last_failure["error"],
+                         "guest cursor made no visible progress after two corrections")
+        self.assertEqual(len(runner.cursor_receipts), 6)
         self.assertEqual(sum(rel_sum(batches) != (0, 0)
-                             for batches in self.performed[2:]), 7)
+                             for batches in self.performed[2:]), 2)
         self.assertTrue(all(not any(event["type"] == "btn"
                                     for events, _pause in batches for event in events)
                             for batches in self.performed))
