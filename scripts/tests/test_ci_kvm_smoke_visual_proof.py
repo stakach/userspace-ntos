@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import ci_kvm_visual_proof
-from scripts.ci_kvm_cursor import CursorProof
+from scripts.ci_kvm_cursor import CursorProof, prove_cursor_position
 from scripts.ci_kvm_interaction import InteractionRunner, parse_script
 from scripts.ci_kvm_ppm import crop_ppm
 from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
@@ -20,10 +20,67 @@ from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
                                          contains_ver_result, prove_basicproof_directory,
                                          prove_child_stdout_completion,
                                          prove_command_prompt_search_result,
+                                         prove_pointer_masked_command_prompt_search_result,
                                          prove_readonly_attribute, prove_ready_prompt,
                                          prove_start_menu_search_box,
                                          prove_same_start_search_surface,
                                          prove_ver_result)
+
+
+class ResultPanelPointerTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_recorded_arrow_over_one_panel_sample_keeps_exact_result_pending(self):
+        # KVM 48740770448 boot 1: at step 6 the arrow covers only the pinned
+        # (100,300) panel sample. The edit, query and result row remain visible.
+        # This is an aim receipt, never authorization to click a masked target.
+        fixture = Path(__file__).parent / "fixtures" / "result_panel_pointer_48740770448"
+        digests = {
+            "neutral": "98274d33eb19f148853a55d35b183b11805b576d46cd7a632f8ac75d85638eec",
+            "aim": "b7126161fe534cb124303e0c3c12ba30ab609dd5f688c387ee606d380ddc5a03",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            for label, digest in digests.items():
+                frame = Path(directory) / f"{label}.ppm"
+                frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
+                frames[label] = frame
+            self.assertTrue(prove_command_prompt_search_result(frames["neutral"]).passed)
+            self.assertFalse(prove_same_start_search_surface(
+                frames["neutral"], digests["neutral"], frames["aim"]).passed)
+            cursor = prove_cursor_position(frames["neutral"], frames["aim"], (100, 261))
+            self.assertEqual((cursor.position, cursor.footprint), ((95, 285), (11, 20)))
+            proof = prove_pointer_masked_command_prompt_search_result(
+                frames["neutral"], digests["neutral"], frames["aim"], None, cursor)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.image_sha256, digests["aim"])
+            misplaced = CursorProof((180, 285), frames["aim"].name,
+                                    digests["aim"], (11, 20), 105)
+            self.assertFalse(prove_pointer_masked_command_prompt_search_result(
+                frames["neutral"], digests["neutral"], frames["aim"], None,
+                misplaced).passed)
+            for label, point, color in (
+                ("panel", (250, 300), (0, 0, 0)),
+                ("query", (35, 690), (30, 30, 30)),
+            ):
+                altered = bytearray(frames["aim"].read_bytes())
+                offset = len(b"P6\n1024 768\n255\n")
+                if label == "query":
+                    for y in range(683, 701):
+                        for x in range(18, 180):
+                            pixel = offset + (y * 1024 + x) * 3
+                            altered[pixel:pixel + 3] = bytes(color)
+                else:
+                    pixel = offset + (point[1] * 1024 + point[0]) * 3
+                    altered[pixel:pixel + 3] = bytes(color)
+                bad = Path(directory) / f"{label}.ppm"
+                bad.write_bytes(altered)
+                bad_cursor = CursorProof(cursor.position, bad.name,
+                                         hashlib.sha256(altered).hexdigest(),
+                                         cursor.footprint, cursor.achromatic_pixels)
+                self.assertFalse(prove_pointer_masked_command_prompt_search_result(
+                    frames["neutral"], digests["neutral"], bad, None,
+                    bad_cursor).passed, label)
 
 
 class SearchFocusFrameTests(unittest.TestCase):
