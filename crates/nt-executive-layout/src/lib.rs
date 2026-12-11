@@ -189,8 +189,8 @@ pub mod root {
     /// Cells reserved for the driver-turn pool. Boot registers fewer; the rest let the pool
     /// grow by registration without moving a band.
     pub const DRIVER_TURN_EXECUTOR_SLOTS: usize = 8;
-    const DRIVER_TURN_EXECUTOR_STRIDE: u64 = 0x8_0000;
-    const DRIVER_TURN_STACK: u64 = 0x4_0000;
+    const DRIVER_TURN_EXECUTOR_STRIDE: u64 = 0x10_0000;
+    const DRIVER_TURN_STACK: u64 = 0x8_0000;
 
     /// One driver-turn executor's private pages. Every gap between them is an unmapped page,
     /// so each part faults instead of reaching its neighbour.
@@ -206,7 +206,7 @@ pub mod root {
         pub transient: Region,
     }
 
-    /// Cell layout: guard page, 256 KiB stack, unmapped page, IPC page, then the supervisor's
+    /// Cell layout: guard page, 512 KiB stack, unmapped page, IPC page, then the supervisor's
     /// unmapped guard page, its stack, an unmapped page, its IPC page, an unmapped page, and
     /// the transient lane to the end of the cell.
     pub const fn driver_turn_executor_slot(index: usize) -> Option<DriverTurnExecutorSlot> {

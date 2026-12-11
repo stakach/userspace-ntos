@@ -144,12 +144,12 @@ fn every_root_band_is_where_the_plan_says() {
         (
             &root::DRIVER_TURN_EXECUTORS,
             0x0106_1020_0000,
-            0x0106_1060_0000,
+            0x0106_10a0_0000,
         ),
         (
             &root::ROOT_FAULT_SUPERVISOR_CELL,
-            0x0106_1060_0000,
-            0x0106_1062_0000,
+            0x0106_10a0_0000,
+            0x0106_10a2_0000,
         ),
         (&root::DYNAMIC_RUNTIME, 0x0107_0000_0000, 0x0107_c800_0000),
         (&root::DISPLAY_WINDOW, 0x0200_0000_0000, 0x0280_0000_0000),
@@ -295,21 +295,21 @@ fn every_driver_turn_executor_cell_keeps_guarded_private_parts() {
     assert_eq!(first.stack.base, 0x0106_1020_1000);
     assert_eq!(
         first.stack.len,
-        256 * 1024,
-        "a pump needs more than the 47 KB to reach its entry"
+        512 * 1024,
+        "a nested LPC callback needs measured pump depth plus headroom"
     );
-    assert_eq!(first.ipc.base, 0x0106_1024_2000);
+    assert_eq!(first.ipc.base, 0x0106_1028_2000);
     // #382 step 2a: each member's fault supervisor has its own guarded stack and IPC page.
-    assert_eq!(first.supervisor.guard.base, 0x0106_1024_3000);
-    assert_eq!(first.supervisor.stack.base, 0x0106_1024_4000);
+    assert_eq!(first.supervisor.guard.base, 0x0106_1028_3000);
+    assert_eq!(first.supervisor.stack.base, 0x0106_1028_4000);
     assert_eq!(
         first.supervisor.stack.len,
         root::EXECUTOR_FAULT_SUPERVISOR.stack.len,
         "the supervisor's stack is the typed supervisors' size"
     );
-    assert_eq!(first.supervisor.ipc.base, 0x0106_1024_d000);
-    assert_eq!(first.transient.base, 0x0106_1024_f000);
-    assert_eq!(first.transient.end(), 0x0106_1028_0000);
+    assert_eq!(first.supervisor.ipc.base, 0x0106_1028_d000);
+    assert_eq!(first.transient.base, 0x0106_1028_f000);
+    assert_eq!(first.transient.end(), 0x0106_1030_0000);
     assert!(root::driver_turn_executor_slot(root::DRIVER_TURN_EXECUTOR_SLOTS).is_none());
     let mut parts = Vec::new();
     for index in 0..root::DRIVER_TURN_EXECUTOR_SLOTS {
@@ -361,6 +361,20 @@ fn every_driver_turn_executor_cell_keeps_guarded_private_parts() {
     assert!(!root::in_driver_turn_transient_lane(
         root::EXECUTOR_WORKERS.end() - 1
     ));
+}
+
+/// KVM 48682235932 entered a nested pump with 253,952 bytes already live on a
+/// driver-turn member, then faulted while probing its 31,016-byte entry frame.
+/// Reserve room for that observed path and 64 KiB beyond it, while retaining
+/// the existing private transient lane for callback allocations.
+#[test]
+fn driver_turn_stack_covers_observed_nested_callback_path() {
+    let slot = root::driver_turn_executor_slot(0).expect("driver-turn member");
+    let measured_live = 253_952;
+    let entry_frame = 31_016;
+    let headroom = 64 * 1024;
+    assert!(slot.stack.len >= measured_live + entry_frame + headroom);
+    assert!(slot.transient.len >= 192 * 1024);
 }
 
 #[test]
