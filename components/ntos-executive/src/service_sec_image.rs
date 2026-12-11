@@ -15717,6 +15717,20 @@ unsafe fn service_parked_queued_callback_notification(
     let _ = driver_launch::latch_hosted_irq_badge(badge);
     let _ = driver_launch::drain_pending_hosted_irqs();
     if badge_has_delay_timer(badge) {
+        static TIMER_DELIVERIES: AtomicU64 = AtomicU64::new(0);
+        let n = TIMER_DELIVERIES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 8 || n.is_power_of_two() {
+            print_str(b"[queued-root-timer-delivery] n/badge/now/wake/armed/source/deadline/pending=");
+            for value in [n, badge, monotonic_time_100ns(),
+                LAST_REARM_AUTHORITY.physical_wake_100ns(),
+                u64::from(LAST_REARM_AUTHORITY.is_armed()),
+                LAST_REARM_SOURCE.load(Ordering::Relaxed),
+                LAST_REARM_DEADLINE.load(Ordering::Relaxed),
+                DELAY_TIMER_TICKS_PENDING.load(Ordering::Acquire)] {
+                print_str(b"/"); print_u64(value);
+            }
+            print_str(b"\n");
+        }
         ack_parked_queued_callback_timer()?;
     }
     Ok(())
