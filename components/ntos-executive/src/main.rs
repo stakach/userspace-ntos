@@ -19431,9 +19431,11 @@ unsafe fn release_hosted_thread_win32_context(
 ) -> bool {
     const STATUS_DEVICE_NOT_READY: u32 = 0xC000_00A3;
     let Some(pi) = handler.hosted_thread_pi_for_tid(tid) else {
+        trace_hosted_thread_retire_gate(tid, b"win32-no-pi", 0);
         return false;
     };
     let Some(pid) = handler.pm_pid_for_pi(pi) else {
+        trace_hosted_thread_retire_gate(tid, b"win32-no-pid", pi as u64);
         return false;
     };
     let final_mechanism = hosted_process_has_one_mechanism_left(pid, handler);
@@ -19447,10 +19449,14 @@ unsafe fn release_hosted_thread_win32_context(
         .and_then(|(target, process)| handler.execution_roles.role(target, process));
     let Some(client) = process_role.and_then(|process_role|
         win32k_lifecycle_client(tid, handler, Some(process_role))) else {
-        return thread_win32.is_none()
+        let clear = thread_win32.is_none()
             && process_win32.is_none()
             && (!final_mechanism
                 || win32k_glue::retire_dead_user_callback_client(pi as u32, u64::from(pid)));
+        if !clear {
+            trace_hosted_thread_retire_gate(tid, b"win32-no-client", pi as u64);
+        }
+        return clear;
     };
 
     if handler
@@ -19460,9 +19466,11 @@ unsafe fn release_hosted_thread_win32_context(
     {
         let _ = win32k_glue::unwind_dead_client_user_callbacks(pi as u32);
         if win32k_glue::client_has_active_callback_frames(pi as u32) {
+            trace_hosted_thread_retire_gate(tid, b"win32-callback-frames", pi as u64);
             return false;
         }
     } else if win32k_glue::client_has_active_callback_frames(pi as u32) {
+        trace_hosted_thread_retire_gate(tid, b"win32-live-callback", pi as u64);
         return false;
     }
 
@@ -19471,11 +19479,13 @@ unsafe fn release_hosted_thread_win32_context(
     if (thread_win32.is_some() && !provider_thread)
         || (process_win32.is_some() && !provider_process)
     {
+        trace_hosted_thread_retire_gate(tid, b"win32-no-provider", pi as u64);
         return false;
     }
 
     if let Some(expected) = thread_win32 {
         if !win32k_glue::retire_thread_attach(client) {
+            trace_hosted_thread_retire_gate(tid, b"win32-thread-attach", expected);
             return false;
         }
         let flags = if final_mechanism {
@@ -19491,9 +19501,11 @@ unsafe fn release_hosted_thread_win32_context(
         );
         if !completed && status as u32 == nt_process::STATUS_PENDING {
             // Parked in a provider wait and retained for this retirement; not a failure.
+            trace_hosted_thread_retire_gate(tid, b"win32-thread-pending", status);
             return false;
         }
         if !completed || status as u32 != 0 {
+            trace_hosted_thread_retire_gate(tid, b"win32-thread-refused", status);
             print_str(b"[ps-win32-exit] thread callout failed tid=");
             print_u64(tid);
             print_str(b" status=0x");
@@ -19505,6 +19517,7 @@ unsafe fn release_hosted_thread_win32_context(
             .pm
             .clear_thread_win32_exact(tid as nt_process::ThreadId, expected)
         {
+            trace_hosted_thread_retire_gate(tid, b"win32-thread-clear", expected);
             return false;
         }
     }
@@ -19514,6 +19527,7 @@ unsafe fn release_hosted_thread_win32_context(
             .remove_process_win32_job_membership(pid, expected)
             .is_err()
         {
+            trace_hosted_thread_retire_gate(tid, b"win32-job-membership", expected);
             return false;
         }
         let win32k_glue::Win32kDispatchOutcome::Known { value: status, completed } = win32k_glue::win32k_dispatch_ps_provider_command(
@@ -19523,9 +19537,11 @@ unsafe fn release_hosted_thread_win32_context(
             client,
         );
         if !completed && status as u32 == nt_process::STATUS_PENDING {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-pending", status);
             return false;
         }
         if !completed || status as u32 != 0 {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-refused", status);
             print_str(b"[ps-win32-exit] process callout failed pid=");
             print_u64(u64::from(pid));
             print_str(b" status=0x");
@@ -19534,16 +19550,65 @@ unsafe fn release_hosted_thread_win32_context(
             return false;
         }
         if !handler.pm.clear_process_win32_exact(pid, expected) {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-clear", expected);
             return false;
         }
     }
 
     if final_mechanism {
         if !win32k_glue::retire_dead_user_callback_client(pi as u32, u64::from(pid)) {
+            trace_hosted_thread_retire_gate(tid, b"win32-dead-client", pi as u64);
             return false;
         }
     }
     true
+}
+
+// Temporary #614 observation. The exact terminated thread identity is logged at each
+// ownership refusal so a later process delete cannot be mistaken for handle rundown.
+fn trace_hosted_thread_retire_gate(tid: u64, stage: &[u8], detail: u64) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    if SAMPLES.fetch_add(1, Ordering::Relaxed) >= 2048 {
+        return;
+    }
+    print_str(b"[thread-retire-gate-614] tid/stage/detail=");
+    print_u64(tid);
+    print_str(b"/");
+    print_str(stage);
+    print_str(b"/");
+    print_hex_u64(detail);
+    print_str(b"\n");
+}
+
+/// Bit positions match the dependencies in `terminate_hosted_thread_mechanism` below.
+/// Observation occurs only after one of the pure predicates refused retirement.
+unsafe fn trace_hosted_thread_runtime_dependencies(tid: u64) {
+    let present = [
+        (&*core::ptr::addr_of!(SYNCHRONOUS_FILE_WAITERS)).has_runtime_dependency_for_thread(tid),
+        object_wait_apc::has_thread(tid),
+        object_wait_reply::has_thread(tid),
+        pending_file_apc::has_thread(tid),
+        current_apc::has_thread(tid),
+        registry_mutation_work::has_thread(tid),
+        spawn_hosts::shared_ingress::owner::runtime::has_deferred_processor_thread(tid),
+        spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_thread(tid),
+        section_metadata_work::has_thread(tid),
+        process_image_snapshot_work::has_thread(tid),
+        hosted_spawn_uncertainty::has_thread(tid),
+        section_pagein_work::has_thread(tid),
+        native_image_pagein_work::has_thread(tid),
+        vm_lock_pagein_work::has_thread(tid),
+        vm_copy_work::has_thread(tid),
+        service_sec_image::section_writeback_work::has_thread(tid),
+        service_sec_image::section_extend_work::has_thread(tid),
+    ];
+    let mask = present.iter().enumerate().fold(0u64, |mask, (bit, present)| {
+        mask | (u64::from(*present) << bit)
+    });
+    trace_hosted_thread_retire_gate(tid, b"runtime-mask", mask);
+    if mask & (1 << 12) != 0 {
+        native_image_pagein_work::trace_thread_dependency(tid);
+    }
 }
 
 /// A termination that met this caller's unsettled CALLS timer refused before suspending the
@@ -19571,12 +19636,19 @@ unsafe fn terminate_hosted_thread_mechanism(
     handler: &mut ExecNtHandler,
 ) -> bool {
     if handler.pm.has_thread_suspend_control(tid as nt_process::ThreadId) {
+        trace_hosted_thread_retire_gate(tid, b"suspend-control", 0);
         return false;
     }
     let tcb = match handler.hosted_thread_tcb(tid) {
         Some(tcb) if tcb > 1 => tcb,
-        None => return false,
-        Some(_) => return false,
+        None => {
+            trace_hosted_thread_retire_gate(tid, b"missing-tcb", 0);
+            return false;
+        }
+        Some(tcb) => {
+            trace_hosted_thread_retire_gate(tid, b"invalid-tcb", tcb);
+            return false;
+        }
     };
     // A Parked CALLS timer is cancelled exactly; a Due, Claimed or Prepared one refuses until
     // its owner settles it and retries this termination (reconcile_timer_caller_termination).
@@ -19585,6 +19657,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || spawn_hosts::shared_ingress::owner::runtime::cancel_parked_timer_for_thread(tcb).is_err()
         || spawn_hosts::shared_ingress::owner::runtime::has_deferred_timer_thread(tid)
         || !handler.hosted_thread_placement_may_retire(tid, tcb) {
+        trace_hosted_thread_retire_gate(tid, b"placement-or-timer", tcb);
         return false;
     }
     // Seal physical cancellation before any parked owner redrives its revoke/retype stages.
@@ -19592,6 +19665,7 @@ unsafe fn terminate_hosted_thread_mechanism(
     if tcb_suspend_r(tcb) != 0
         || spawn_hosts::shared_ingress::owner::runtime::cancel_hosted_caller(tcb).is_err()
     {
+        trace_hosted_thread_retire_gate(tid, b"stop-or-cancel", tcb);
         return false;
     }
     crate::service_sec_image::synchronous_file_cancellation::request_thread(handler, tid);
@@ -19622,22 +19696,34 @@ unsafe fn terminate_hosted_thread_mechanism(
         || service_sec_image::section_writeback_work::has_thread(tid)
         || service_sec_image::section_extend_work::has_thread(tid)
     {
+        trace_hosted_thread_retire_gate(tid, b"runtime-dependent", tcb);
+        trace_hosted_thread_runtime_dependencies(tid);
         return false;
     }
     // A provider-side KeWait owns both the component rendezvous and this thread's native reply.
     // Unwind it before win32k context or TCB retirement so neither side can retain a dead client.
     if !crate::service_sec_image::provider_wait_cancel_client_thread(handler, tid) {
+        trace_hosted_thread_retire_gate(tid, b"provider-wait", tcb);
         return false;
     }
     notify_thread_termination_ports(tid, handler);
+    trace_hosted_thread_retire_gate(tid, b"win32-enter", tcb);
     if !release_hosted_thread_win32_context(tid, handler) {
+        trace_hosted_thread_retire_gate(tid, b"win32-pending", tcb);
         return false;
     }
     if handler.pm.has_thread_suspend_control(tid as nt_process::ThreadId) {
+        trace_hosted_thread_retire_gate(tid, b"post-win32-suspend", tcb);
         return false;
     }
-    if !thread_alert::cancel_thread(handler, tid) { return false; }
-    if !io_completion_cancel_thread(handler, tid) { return false; }
+    if !thread_alert::cancel_thread(handler, tid) {
+        trace_hosted_thread_retire_gate(tid, b"thread-alert", tcb);
+        return false;
+    }
+    if !io_completion_cancel_thread(handler, tid) {
+        trace_hosted_thread_retire_gate(tid, b"iocp-cancel", tcb);
+        return false;
+    }
     let _ = handler.user_timer_cancel_thread(tid);
     delay_timer_rearm(handler);
     wait_cancel_thread(handler, tid);
@@ -19672,6 +19758,8 @@ unsafe fn terminate_hosted_thread_mechanism(
         || service_sec_image::section_writeback_work::has_thread(tid)
         || service_sec_image::section_extend_work::has_thread(tid)
     {
+        trace_hosted_thread_retire_gate(tid, b"post-win32-dependent", tcb);
+        trace_hosted_thread_runtime_dependencies(tid);
         return false;
     }
     // The stop above already acknowledged; no second Suspend after cancellation erased its owner.
@@ -19679,7 +19767,10 @@ unsafe fn terminate_hosted_thread_mechanism(
     let stack_release = if suspend == 0 {
         match handler.capture_hosted_thread_stack_release(tid, tcb) {
             Ok(request) => request,
-            Err(_) => return false,
+            Err(_) => {
+                trace_hosted_thread_retire_gate(tid, b"stack-capture", tcb);
+                return false;
+            }
         }
     } else {
         None
@@ -19727,6 +19818,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         PM_TERMINATE_THREAD_TCB_RECLAIMED.fetch_add(1, Ordering::Relaxed);
         true
     } else {
+        trace_hosted_thread_retire_gate(tid, b"delete-not-ready", tcb);
         false
     }
 }
