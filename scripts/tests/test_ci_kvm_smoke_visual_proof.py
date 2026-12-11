@@ -271,20 +271,11 @@ class VisualProofTests(unittest.TestCase):
                                        lambda: 44.34)
             runner.step_started_at = 0
             runner.step_deadline = 60
-            self.assertTrue(runner._rearm_lost_start(
-                script.steps[0], image.name, proof, 44.34),
-                "a visible console may trigger one measured Start reopen")
-            self.assertEqual(runner.start_rearms, 1)
-            self.assertEqual(runner._start_retry_deadline, 60)
-            self.assertEqual(performed, [], "rearm alone must not send a button")
-            entries = [json.loads(line) for line in
-                       (Path(directory) / "interaction.jsonl").read_text().splitlines()]
-            reason = next(entry["reason"] for entry in entries
-                          if entry["event"] == "rearm").lower()
-            self.assertIn("absent", reason)
-            self.assertIn("console", reason)
-            self.assertNotIn("cover", reason)
-            self.assertNotIn("stole", reason)
+            with self.assertRaisesRegex(RuntimeError, "lacks exact wait proof"):
+                runner._rearm_lost_start(script.steps[0], image.name, proof, 44.34)
+            self.assertEqual(performed, [], "unproved clearance must not send input")
+            self.assertFalse((Path(directory) / "interaction.jsonl").exists(),
+                             "unproved clearance must not record a rearm")
 
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
     def test_recorded_command_search_accepts_exact_query_with_end_caret(self):

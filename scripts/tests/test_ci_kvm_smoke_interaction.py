@@ -11,7 +11,7 @@ import unittest
 from unittest import mock
 
 from scripts.ci_kvm_interaction import (
-    DEFAULT_SCRIPT, InteractionRunner, Script, action_batches, chord_batches,
+    DEFAULT_SCRIPT, START_CONSOLE_TITLE, InteractionRunner, Script, action_batches, chord_batches,
     held_click_batches, load_script,
     measured_low_gain, neutral_batches, neutral_cursor_point, parse_script, pointer_batches, relative_deltas,
     relative_pointer_batches,
@@ -23,6 +23,7 @@ from scripts.ci_kvm_cursor import (CursorProof, cursor_is_at_target,
                                    measure_cursor_hotspot, prove_cursor_position,
                                    prove_text_cursor_position)
 from scripts.ci_kvm_visual_proof import (VisualProof, contains_search_focus_caret,
+                                         prove_foreground_console_cleared,
                                          prove_command_prompt_search_result,
                                          prove_hovered_command_prompt_search_result,
                                          prove_search_focus,
@@ -57,6 +58,29 @@ def recorded_start_search_occlusion_frames(root):
     digests = {
         "start-visible": "af7b859b5448174c9654bff33f8744565db931eabb0da559e77431a7fe699fb2",
         "search-occluded": "a44fb8236bba30ab7f97c2425505fd8cd0525465896fac36cc3b552511913d84",
+    }
+    frames = {}
+    for label, digest in digests.items():
+        frame = root / f"{label}.ppm"
+        frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+        if hashlib.sha256(frame.read_bytes()).hexdigest() != digest:
+            raise AssertionError(f"recorded {label} frame changed")
+        frames[label] = frame
+    return frames
+
+
+def recorded_foreground_console_frames(root):
+    # KVM 48726361502 boot 2: the search menu disappears before the startup
+    # console has a readable title; Alt+F4 later reaches the guest input class,
+    # yet a fresh post-chord frame still shows that same console window.
+    fixture = Path(__file__).parent / "fixtures" / "foreground_console_48726361502"
+    digests = {
+        "menu": "3cf56793438f064c4374445d13f26a078184f44cf61a9033de411e0b720b5064",
+        "bare": "97ab86aa4e620a25fbd2c8eead30b001016cd68c3e5420c47c1b2846b1225a89",
+        "desktop": "b68694dda0cd5d0a10d09252f26d8eff9dfd02a977a475f33858cbce162355aa",
+        "partial": "fa5238209d1e4064d54f67eedda71a295814ded95b7972a7288dcabc27ed5546",
+        "titled": "6df3c61c2bde5a632fc19a0ef6596938e8fba5a747aa50bbc1e47e767e4cd52b",
+        "after-alt": "d35fc5280e47336ef6fda50cbfbdabe5214d5e6bb8a6fc31faa853ab16190f2e",
     }
     frames = {}
     for label, digest in digests.items():
@@ -281,7 +305,187 @@ class RecordedMovedHoverArrowTests(unittest.TestCase):
 
 
 class RecordedSearchFocusLossTests(unittest.TestCase):
-    def test_foreground_console_covering_search_result_closes_before_start_rearm(self):
+    def test_start_origin_transient_can_resume_proved_menu_without_click(self):
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "start-menu", "actions": [
+                                       {"verified_click": [28, 743]}],
+                                    "wait_seconds": 60},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_text_click": [100, 690]}],
+                                    "wait_seconds": 60,
+                                    "readiness_poll_seconds": 1.5}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frames = recorded_foreground_console_frames(root)
+            emitted = []
+            clock = [1.5]
+            def capture(name):
+                (root / name).write_bytes(frames["menu"].read_bytes())
+            runner = InteractionRunner(
+                script, emitted.append, capture, root / "interaction.jsonl",
+                clock=lambda: clock[0],
+                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                        "foreground-console-cleared": lambda before, digest, after:
+                            prove_foreground_console_cleared(root / before, digest,
+                                                             root / after)})
+            runner.arm(0)
+            runner.acted = True  # the original measured Start click already occurred
+            runner.step_started_at = 0
+            runner.step_deadline = 60
+            titled = frames["titled"]
+            title_proof = prove_start_menu_search_box(titled)
+            self.assertTrue(runner._begin_foreground_transient(
+                titled.name, title_proof.image_sha256))
+            clock[0] = runner.next_at
+            runner.advance(clock[0])
+            self.assertFalse(runner.halted)
+            self.assertEqual(runner.index, 1)
+            self.assertEqual(runner.search_result_rearms, 1)
+            self.assertEqual(emitted, [], "a newly visible Start menu needs no click")
+            self.assertEqual(runner.checkpoints["start-menu"].image_sha256,
+                             hashlib.sha256(frames["menu"].read_bytes()).hexdigest())
+
+    def test_result_poll_waits_for_recorded_foreground_console(self):
+        # The same Run console can arrive while the typed query's result is
+        # polling. A failed result frame with its exact title must enter the
+        # shared input-free wait before a generic focus rearm can act.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "start-menu", "actions": [],
+                                    "wait_seconds": 60},
+                                   {"name": "search-focus", "actions": [],
+                                    "wait_seconds": 60},
+                                   {"name": "command-prompt-search", "actions": [],
+                                    "wait_seconds": 60,
+                                    "readiness_poll_seconds": 1.5}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            titled = recorded_foreground_console_frames(root)["titled"]
+            emitted = []
+            def capture(name):
+                (root / name).write_bytes(titled.read_bytes())
+            runner = InteractionRunner(
+                script, emitted.append, capture, root / "interaction.jsonl",
+                clock=lambda: 1.5,
+                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                        "command-prompt-search": lambda name:
+                            prove_command_prompt_search_result(root / name),
+                        "foreground-console-cleared": lambda before, digest, after:
+                            prove_foreground_console_cleared(root / before, digest,
+                                                             root / after)})
+            runner.arm(0)
+            runner.index = 2
+            runner.acted = True
+            runner.step_started_at = 0
+            runner.step_deadline = 60
+            runner.next_at = 1.5
+            runner.advance(1.5)
+            self.assertIsNotNone(runner._pending_foreground_transient)
+            self.assertEqual(runner.index, 2)
+            self.assertEqual(emitted, [], "a proved console gets no input")
+            self.assertFalse(runner.halted)
+
+    def test_recorded_console_waits_without_input_before_start_rearm(self):
+        # Run 48726361502, boot 2: step-4 probes 03/04/07/08. The startup
+        # cmd.exe is a legitimate Run script. Wait without input for its
+        # occlusion to clear; a bare desktop before its title proves nothing.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "start-menu", "actions": [
+                                       {"verified_click": [28, 743]}],
+                                    "wait_seconds": 60},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_text_click": [100, 690]}],
+                                    "wait_seconds": 60,
+                                    "readiness_poll_seconds": 1.5}]})
+        # The bare frame still contains Start; the desktop pointer frame does
+        # not. Both predate the console and are counterfactual clear frames for
+        # the visual transition, not evidence of this run's actual outcome.
+        for after_label, cleared, restart in (("partial", False, 1),
+                                              ("after-alt", False, 1),
+                                              ("bare", True, 1),
+                                              ("menu", True, 1),
+                                              ("desktop", True, 0)):
+            with self.subTest(after=after_label), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                frames = recorded_foreground_console_frames(root)
+                emitted = []
+                captures = []
+                clock = [1.5]
+                def capture(name):
+                    captures.append(name)
+                    (root / name).write_bytes(frames[after_label].read_bytes())
+                runner = InteractionRunner(
+                    script, emitted.append, capture, root / "interaction.jsonl",
+                    clock=lambda: clock[0],
+                    checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                            "search-focus": lambda name: prove_search_focus(root / name),
+                            "foreground-console-cleared": lambda before, digest, after:
+                                prove_foreground_console_cleared(root / before, digest,
+                                                                 root / after)})
+                runner.arm(0)
+                runner.index = 1
+                runner.acted = True
+                runner.step_started_at = 0
+                runner.step_deadline = 60
+
+                for label in ("menu", "bare", "partial"):
+                    frame = frames[label]
+                    proof = prove_start_menu_search_box(frame)
+                    self.assertIsNone(START_CONSOLE_TITLE.search(proof.ocr_text), label)
+                    self.assertFalse(runner._begin_foreground_transient(
+                        frame.name, proof.image_sha256), label)
+                self.assertEqual(emitted, [], "no title authorizes no console input")
+
+                titled = frames["titled"]
+                focus = prove_search_focus(titled)
+                console = prove_start_menu_search_box(titled)
+                self.assertFalse(focus.passed)
+                self.assertIsNotNone(START_CONSOLE_TITLE.search(console.ocr_text))
+                self.assertTrue(runner._rearm_foreground_console_search_focus(
+                    script.steps[1], titled.name, focus, 1.5))
+                self.assertEqual(runner.index, 1, "title alone cannot rearm Start")
+                self.assertEqual(emitted, [])
+                self.assertEqual(runner._pending_foreground_transient[2], 181.5)
+
+                clock[0] = runner.next_at
+                runner.advance(clock[0])
+                self.assertEqual(len(captures), 1, "clearance requires one new frame")
+                self.assertEqual(hashlib.sha256((root / captures[0]).read_bytes()).hexdigest(),
+                                 hashlib.sha256(frames[after_label].read_bytes()).hexdigest())
+                receipts = [json.loads(line) for line in
+                            (root / "interaction.jsonl").read_text().splitlines()]
+                close = [entry for entry in receipts if entry.get("event") == "foreground-transient"]
+                self.assertEqual(len(close), 1)
+                self.assertEqual(close[0]["passed"], cleared)
+                self.assertEqual(runner.index, restart)
+                self.assertEqual(any(entry.get("event") == "rearm" for entry in receipts),
+                                 cleared, "only a proved disappearance may restart Start")
+                self.assertIsNone(runner._search_focus_retry_deadline)
+                self.assertEqual(emitted, [],
+                                 "a pending console gets no chord or Start button")
+                if cleared:
+                    if after_label == "menu":
+                        self.assertEqual(runner.checkpoints["start-menu"].image_sha256,
+                                         hashlib.sha256(frames["menu"].read_bytes()).hexdigest())
+                    self.assertIsNone(runner.step_deadline,
+                                      "rearmed step receives a fresh per-step deadline")
+                    self.assertEqual(runner.search_result_rearms, 1)
+                    with self.assertRaisesRegex(RuntimeError, "second foreground"):
+                        runner._begin_foreground_transient(titled.name, focus.image_sha256)
+                if not cleared:
+                    clock[0] = 181.5
+                    runner.advance(clock[0])
+                    self.assertTrue(runner.halted,
+                                    "an uncleared console must fail at the bounded wait deadline")
+                    self.assertEqual(runner.index, 1)
+                    self.assertFalse(any(entry.get("event") == "rearm" for entry in
+                                         map(json.loads,
+                                             (root / "interaction.jsonl").read_text().splitlines())))
+                    self.assertEqual(emitted, [])
+
+    def test_foreground_console_covering_search_result_waits_without_input(self):
         # KVM 48709017271 boot 1: an exact step-6 result frame showed a
         # foreground cmd.exe title after the query result was proved earlier.
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
@@ -306,18 +510,23 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             runner = InteractionRunner(script, emitted.append, lambda _name: None,
                                        root / "interaction.jsonl", clock=lambda: 1.5,
                                        checks={"start-menu": start,
-                                               "command-prompt-search": result})
+                                               "command-prompt-search": result,
+                                               "foreground-console-cleared":
+                                                   lambda _before, _digest, name: VisualProof(
+                                                       False, image_name=name,
+                                                       image_sha256="still-open")})
             runner.index = 1
             self.assertFalse(runner._search_result_visible(frame))
             runner._rearm_command_prompt_search(frame)
-            self.assertEqual(runner.index, 0)
-            self.assertEqual(runner.search_result_rearms, 1)
-            self.assertEqual(emitted, [chord_batches(("alt", "f4"))],
-                             "ESC leaves the proved foreground console covering Start")
+            self.assertEqual(runner.index, 1)
+            self.assertEqual(runner.search_result_rearms, 0)
+            self.assertIsNotNone(runner._pending_foreground_transient)
+            self.assertEqual(emitted, [],
+                             "the legitimate startup console must receive no input")
             self.assertFalse(any(event["type"] == "btn" for batch in emitted
                                  for events, _pause in batch for event in events))
 
-    def test_foreground_console_stealing_search_focus_rearms_within_original_deadline(self):
+    def test_foreground_console_stealing_search_focus_rearms_after_visual_clearance(self):
         # KVM 48709017271 boot 2: Explorer spawned a startup cmd.exe after the
         # Start search box was proved, but before the search click reached the guest.
         # A missing caret in the console's frame cannot authorize query typing.
@@ -340,14 +549,20 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
                 return VisualProof(False, "", "search insertion caret absent", name,
                                    "console-frame-sha")
             def start(name):
+                closed = "foreground-wait-probe" in name
                 return VisualProof(False,
+                                   "" if closed else
                                    "C:\\Windows\\system32\\cmd.exe\nAPPLAUNCH_DONE",
                                    "Start menu search box not visible", name,
-                                   "console-frame-sha")
+                                   "clear-frame-sha" if closed else "console-frame-sha")
             runner = InteractionRunner(script, emitted.append, captured.append,
                                        root / "interaction.jsonl", clock=lambda: clock[0],
                                        checks={"start-menu": start,
-                                               "search-focus": focus})
+                                               "search-focus": focus,
+                                               "foreground-console-cleared":
+                                                   lambda _before, _digest, name: VisualProof(
+                                                       True, image_name=name,
+                                                       image_sha256="clear-frame-sha")})
             runner.arm(0)
             runner.index = 1
             runner.acted = True  # The measured search click was sent, then lost focus.
@@ -356,51 +571,54 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
             runner.next_at = clock[0]
             runner.advance(clock[0])
             self.assertFalse(runner.halted)
+            self.assertEqual(runner.index, 1, "Start must wait for a clear proof")
+            self.assertEqual(emitted, [])
+            clock[0] = runner.next_at
+            runner.advance(clock[0])
+            self.assertFalse(runner.halted)
             self.assertEqual(runner.index, 0, "console occlusion must restart at Start")
-            self.assertEqual(runner._search_focus_retry_deadline, 60)
-            self.assertEqual(emitted, [chord_batches(("alt", "f4"))])
+            self.assertIsNone(runner._search_focus_retry_deadline)
+            self.assertEqual(runner.search_result_rearms, 1)
+            self.assertEqual(emitted, [])
             self.assertFalse(any(entry.get("event") == "action" and
                                  entry.get("name") == "command-prompt-search"
                                  for entry in map(json.loads,
                                                   (root / "interaction.jsonl").read_text().splitlines())))
 
-    def test_console_close_requires_exact_title_frame_budget_and_deadline(self):
+    def test_foreground_wait_requires_exact_title_frame_and_single_budget(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
                                "steps": [{"name": "start-menu", "actions": [],
                                           "wait_seconds": 60},
                                          {"name": "search-focus", "actions": [],
                                           "wait_seconds": 60}]})
         cases = (
-            ("C:\\Windows\\system32\\notepad.exe", "frame-sha", 0, 60, None),
-            ("C:\\Windows\\system32\\cmd.exe", "other-sha", 0, 60,
+            ("C:\\Windows\\system32\\notepad.exe", "frame-sha", 0, None),
+            ("C:\\Windows\\system32\\cmd.exe", "other-sha", 0,
              "changed captured frame"),
-            ("C:\\Windows\\system32\\cmd.exe", "frame-sha", 1, 60, None),
-            ("C:\\Windows\\system32\\cmd.exe", "frame-sha", 0, 1.5,
-             "exceeded original deadline"),
+            ("C:\\Windows\\system32\\cmd.exe", "frame-sha", 1,
+             "second foreground console takeover"),
         )
-        for title, digest, rearms, deadline, expected_error in cases:
+        for title, digest, rearms, expected_error in cases:
             with self.subTest(title=title, digest=digest, rearms=rearms,
-                              deadline=deadline), tempfile.TemporaryDirectory() as directory:
+                              ), tempfile.TemporaryDirectory() as directory:
                 inputs = []
                 runner = InteractionRunner(
                     script, inputs.append, lambda _name: None,
                     Path(directory) / "interaction.jsonl", clock=lambda: 1.5,
                     checks={"start-menu": lambda name: VisualProof(
-                        False, title, "Start menu search box not visible", name, digest)})
+                        False, title, "Start menu search box not visible", name, digest),
+                            "foreground-console-cleared": lambda *_args: VisualProof(False)})
                 runner.index = 1
                 runner.search_result_rearms = rearms
                 frame = "captured-probe.ppm"
                 if expected_error:
                     with self.assertRaisesRegex(RuntimeError, expected_error):
-                        runner._close_proved_foreground_console(
-                            frame, "frame-sha", deadline=deadline,
-                            observed_at=1.5)
+                        runner._begin_foreground_transient(frame, "frame-sha")
                 else:
-                    self.assertFalse(runner._close_proved_foreground_console(
-                        frame, "frame-sha", deadline=deadline,
-                        observed_at=1.5))
+                    self.assertFalse(runner._begin_foreground_transient(
+                        frame, "frame-sha"))
                 self.assertEqual(inputs, [],
-                                 "unproved or exhausted console cannot receive Alt+F4")
+                                 "unproved or exhausted console cannot receive input")
 
     def test_focus_readiness_outlives_recorded_late_button_delivery(self):
         # KVM 46926723388 published the search click's button-up near the old
@@ -1141,7 +1359,8 @@ class ParseScriptTests(unittest.TestCase):
                 self.assertEqual(focus.actions, (("verified_text_click", (100, 690)),))
                 self.assertEqual(focus.readiness_poll_seconds, 1.5)
                 self.assertEqual(search.name, "command-prompt-search")
-                self.assertEqual(search.actions, (("type", "command"),))
+                self.assertEqual(search.actions,
+                                 (("key", ("ctrl", "a")), ("type", "command")))
                 self.assertEqual(search.readiness_poll_seconds, 2.0)
                 self.assertEqual(launch.name, "command-prompt")
                 self.assertEqual(launch.actions, (("verified_click", (100, 261)),))
@@ -1168,7 +1387,8 @@ class ParseScriptTests(unittest.TestCase):
                           "search-focus", "command-prompt-search",
                           "command-prompt", "ver"])
         self.assertEqual(script.steps[3].actions, (("verified_text_click", (100, 690)),))
-        self.assertEqual(script.steps[4].actions, (("type", "command"),))
+        self.assertEqual(script.steps[4].actions,
+                         (("key", ("ctrl", "a")), ("type", "command")))
         self.assertEqual(script.steps[5].actions, (("verified_click", (100, 261)),))
         self.assertEqual(script.steps[6].actions, (("type", "ver\n"),))
 
@@ -1948,7 +2168,7 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertEqual((receipt["attempt"], receipt["ready_after_seconds"]), (1, 2))
         self.assertEqual(receipt["image_sha256"], "start-sha")
 
-    def test_console_title_rearms_absent_start_once_with_original_deadline(self):
+    def test_console_title_waits_then_rearms_start_with_fresh_deadline(self):
         # KVM 47203897498: probe 05 lacked the Start search target while the
         # desktop populated; probe 09 also showed a startup cmd title.
         # The old run spent its whole 60-second Start budget polling and never
@@ -1967,6 +2187,9 @@ class InteractionRunnerTests(unittest.TestCase):
             (False, "Start menu search box not visible", "My Documents\nTask Manager"),
             (False, "Start menu search box not visible",
              "My Documents\n‘C\\Windows\\system32\\cmd.exe\nAPPLAUNCH_DONE"),
+            (False, "Start menu search box not visible",
+             "My Documents\n‘C\\Windows\\system32\\cmd.exe\nAPPLAUNCH_DONE"),
+            (False, "Start menu search box not visible", "My Documents"),
             (True, "", "Search programs and files"),
         ))
         def start_proof(name):
@@ -1985,6 +2208,8 @@ class InteractionRunnerTests(unittest.TestCase):
         runner = InteractionRunner(
             script, perform, self.captured.append, self.log, self.clock,
             checks={"start-menu": start_proof,
+                    "foreground-console-cleared": lambda _before, _digest, name:
+                        VisualProof(True, image_name=name, image_sha256=name + "-sha"),
                     "search-focus": lambda name: VisualProof(
                         False, error="caret absent", image_name=name,
                         image_sha256=name + "-sha")},
@@ -1994,18 +2219,26 @@ class InteractionRunnerTests(unittest.TestCase):
         original_deadline = runner.step_deadline
         self.clock.now = runner.next_at
         runner.advance(self.clock.now)  # probe 05: no console title proof
-        self.assertEqual(runner.start_rearms, 0)
+        self.assertEqual(runner.search_result_rearms, 0)
         self.clock.now = runner.next_at
         runner.advance(self.clock.now)  # probe 09: cmd title visible, Start absent
-        self.assertEqual(runner.start_rearms, 1)
+        self.assertEqual(runner.search_result_rearms, 0)
+        self.assertEqual(runner.index, 1)
+        self.assertTrue(runner.acted)
+        self.assertIsNotNone(runner._pending_foreground_transient)
+        self.clock.now = runner.next_at
+        runner.advance(self.clock.now)  # fresh visual clearance, no input
+        self.assertEqual(runner.search_result_rearms, 1)
+        self.assertIsNone(runner.step_deadline)
         self.assertEqual(runner.index, 1)
         self.assertFalse(runner.acted)
         self.clock.now = runner.next_at
         runner.advance(self.clock.now)  # fresh neutral/aim and second Start press
-        self.assertEqual(runner.step_deadline, original_deadline)
-        self.assertTrue(any("start-retry-1-neutral" in name for name in self.captured))
-        self.assertTrue(any("start-retry-1-neutral" in before and
-                            "start-retry-1-aim" in after
+        self.assertGreater(runner.step_deadline, original_deadline)
+        self.assertTrue(any("rearm-1-start-attempt-2-neutral" in name
+                            for name in self.captured))
+        self.assertTrue(any("rearm-1-start-attempt-2-neutral" in before and
+                            "rearm-1-start-attempt-2-aim" in after
                             for before, after, _target in measured),
                         "the second button needs fresh measured pointer frames")
         buttons = [event for batches in self.performed for events, _ in batches
@@ -2053,7 +2286,10 @@ class InteractionRunnerTests(unittest.TestCase):
 
                 runner = InteractionRunner(
                     script, perform, captured.append, log, clock,
-                    checks={"start-menu": absent},
+                    checks={"start-menu": absent,
+                            "foreground-console-cleared": lambda _before, _digest, name:
+                                VisualProof(False, image_name=name,
+                                            image_sha256=name + "-sha")},
                     cursor_probe=lambda _before, name, target:
                     CursorProof(target, name, name + "-sha", (11, 20), 90))
                 runner.arm(0)
@@ -2063,10 +2299,12 @@ class InteractionRunnerTests(unittest.TestCase):
                 runner.advance(clock.now)
 
                 self.assertLess(clock.now, original_deadline)
-                self.assertEqual(runner.start_rearms, expected_rearms)
+                self.assertEqual(runner.search_result_rearms, 0)
+                self.assertEqual(runner._pending_foreground_transient is not None,
+                                 bool(expected_rearms))
                 receipts = [json.loads(line) for line in log.read_text().splitlines()]
                 self.assertEqual(sum(entry["event"] == "rearm" for entry in receipts),
-                                 expected_rearms)
+                                 0)
                 self.assertEqual(sum(event["type"] == "btn" and event["data"]["down"]
                                      for batches in performed for events, _ in batches
                                      for event in events), 1,
@@ -2076,7 +2314,8 @@ class InteractionRunnerTests(unittest.TestCase):
                     runner.advance(clock.now)
                     self.assertEqual(sum(event["type"] == "btn" and event["data"]["down"]
                                          for batches in performed for events, _ in batches
-                                         for event in events), 2)
+                                         for event in events), 1,
+                                     "temporary startup console receives no retry click")
                 self.assertEqual(runner.step_deadline, original_deadline)
 
     def test_retried_start_without_visual_proof_halts_without_search_input(self):
@@ -2100,13 +2339,16 @@ class InteractionRunnerTests(unittest.TestCase):
                                "Start menu search box not visible", name, name + "-sha")
         runner = InteractionRunner(
             script, perform, self.captured.append, self.log, self.clock,
-            checks={"start-menu": absent},
+            checks={"start-menu": absent,
+                    "foreground-console-cleared": lambda _before, _digest, name:
+                        VisualProof(False, image_name=name,
+                                    image_sha256=name + "-sha")},
             cursor_probe=lambda _before, name, target:
             CursorProof(target, name, name + "-sha", (11, 20), 90))
         runner.arm(0)
         runner.advance(0)
         deadline = runner.step_deadline
-        for _ in range(12):
+        for _ in range(100):
             if runner.finished:
                 break
             self.clock.now = runner.next_at
@@ -2114,12 +2356,12 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertTrue(runner.finished)
         self.assertEqual(runner.failures, 1)
         self.assertEqual(runner.index, 1)
-        self.assertEqual(runner.start_rearms, 1)
+        self.assertEqual(runner.search_result_rearms, 0)
         self.assertEqual(runner.step_deadline, deadline)
         self.assertEqual(len(self.captured), len(set(self.captured)))
         buttons = [event for batches in self.performed for events, _ in batches
                    for event in events if event["type"] == "btn" and event["data"]["down"]]
-        self.assertEqual(len(buttons), 2, "one retry is the entire Start recovery budget")
+        self.assertEqual(len(buttons), 1, "an uncleared startup console receives no retry click")
         self.assertFalse(any(event["type"] == "key" for batches in self.performed
                              for events, _ in batches for event in events))
 

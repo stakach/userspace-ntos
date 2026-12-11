@@ -80,29 +80,10 @@ class KeyboardClassReceiptTests(unittest.TestCase):
         self.assertEqual(script.steps[runner.index].name, "start-menu")
         self.assertEqual(runner.search_result_rearms, 1)
 
-    def test_console_close_alt_f4_prevalidates_and_waits_for_exact_class_sequence(self):
-        # KVM 48709017271: the console-close rearm must pass the same QMP
-        # preflight and consumed-class receipt gate as every other key.
-        batches = chord_batches(("alt", "f4"))
-        with patch.object(ci_kvm_smoke, "LOG", self.serial), patch.object(
-                ci_kvm_smoke.socket, "socket",
-                side_effect=RuntimeError("QMP reached after key preflight")):
-            with self.assertRaisesRegex(RuntimeError, "QMP reached after key preflight"):
-                ci_kvm_smoke.send_input_batches(batches)
-        receipts = []
-        for events, _pause in batches:
-            for event in events:
-                code, flags, _label = self.receipt.expected(event)
-                sequence = len(receipts) + 1
-                self.append(sequence, code, flags)
-                self.assertEqual(self.receipt.wait_for(event, 0.01), sequence)
-                receipts.append((event["data"]["key"]["data"], code, flags))
-        self.assertEqual(receipts, [("alt", 0x38, 0), ("f4", 0x3e, 0),
-                                    ("f4", 0x3e, 1), ("alt", 0x38, 1)])
-
-    def test_both_desktop_scripts_use_mapped_keyboard_qcodes(self):
+    def test_desktop_scripts_use_mapped_keyboard_qcodes(self):
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
-                     "kvm_processor_route_interaction_steps.json"):
+                     "kvm_processor_route_interaction_steps.json",
+                     "kvm_class_output_interaction_steps.json"):
             script = load_script(Path(__file__).parents[1] / name)
             qcodes = [event["data"]["key"]["data"]
                       for step in script.steps for action in step.actions
@@ -120,8 +101,25 @@ class KeyboardClassReceiptTests(unittest.TestCase):
                                  for action in search.actions
                                  for events, _pause in action_batches(action, script.screen)
                                  for event in events if event["type"] == "key"]
-                self.assertEqual(len(search_qcodes), 14)
+                self.assertEqual(len(search_qcodes), 18)
                 self.assertNotIn("ret", search_qcodes)
+
+    def test_search_query_replacement_prevalidates_exact_ctrl_a(self):
+        # A foreground takeover may leave a partial old query in the Start
+        # edit. Once the caret is reproved, replace that text before typing.
+        for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
+                     "kvm_processor_route_interaction_steps.json",
+                     "kvm_class_output_interaction_steps.json"):
+            script = load_script(Path(__file__).parents[1] / name)
+            search = next(step for step in script.steps
+                          if step.name == "command-prompt-search")
+            self.assertEqual(search.actions[0], ("key", ("ctrl", "a")), name)
+            self.assertEqual(search.actions[1][0], "type", name)
+        receipts = [self.receipt.expected(event)[0:2]
+                    for events, _pause in chord_batches(("ctrl", "a"))
+                    for event in events]
+        self.assertEqual(receipts, [(0x1d, 0), (0x1e, 0),
+                                    (0x1e, 1), (0x1d, 1)])
 
 
 if __name__ == "__main__":

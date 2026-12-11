@@ -75,8 +75,9 @@ CURSOR_JITTER_PIXELS = 1
 CURSOR_SHAPE_SETTLE = 0.8  # observe still frames while queued motion or busy artwork settles
 MIN_CURSOR_ACHROMATIC_PIXELS = 8  # enough outline/fill pixels to reject blue busy animation
 MAX_SEARCH_RESULT_REARMS = 1  # a scene change may invalidate the result once per boot
-MAX_START_REARMS = 1  # one measured reopen after a console appears with no Start target
 SEARCH_RESULT_REARM_PAUSE = 0.3
+FOREGROUND_TRANSIENT_POLL_SECONDS = 2.0
+FOREGROUND_TRANSIENT_SECONDS = 180.0
 START_CONSOLE_TITLE = re.compile(
     # KVM 47504608734 OCR read the drive-root slash as `A` in `CAWindows`.
     r"(?im)^[^\w\r\n]{0,3}[a-z](?::?\\|A)Windows\\system32\\cmd\.exe[ \t]*$"
@@ -425,15 +426,14 @@ class InteractionRunner:
         self.halted = False
         self.last_failure = None
         self.search_result_rearms = 0
-        self.start_rearms = 0
         self.start_attempts = 0
         self.capture_generation = 0
-        self._start_retry_deadline = None
-        self._start_retry_started_at = None
         self._search_focus_precheck = None
         self._search_focus_click_skipped = False
         self._search_focus_absent = 0
         self._search_focus_retry_deadline = None
+        self._pending_foreground_transient = None
+        self._foreground_transient_probes = 0
         self.query_focus_absent = 0
         self._rearmed = False
 
@@ -460,6 +460,11 @@ class InteractionRunner:
         shots = []
         while self.in_progress and now >= self.next_at:
             step = self.script.steps[self.index]
+            if self._pending_foreground_transient is not None:
+                shot = self._probe_pending_foreground_transient(step)
+                if shot is not None:
+                    shots.append(shot)
+                break
             if not self.acted:
                 if (self.focus_observer_ready is not None
                         and step.name == "start-menu"
@@ -510,12 +515,8 @@ class InteractionRunner:
                     break
                 self.acted = True
                 acted_at = self.clock()
-                if step.name == "start-menu" and self._start_retry_deadline is not None:
-                    self.step_started_at = self._start_retry_started_at
-                    self.step_deadline = self._start_retry_deadline
-                else:
-                    self.step_started_at = acted_at
-                    self.step_deadline = acted_at + step.wait_seconds
+                self.step_started_at = acted_at
+                self.step_deadline = acted_at + step.wait_seconds
                 if (step.name in ("start-menu", "search-focus")
                         and self._search_focus_retry_deadline is not None):
                     self.step_deadline = min(self.step_deadline,
@@ -584,6 +585,11 @@ class InteractionRunner:
                         if not proof.passed:
                             if step.name == "command-prompt-search" and not proof.fatal:
                                 self._observe_query_focus(name, proof.image_sha256)
+                                if (START_CONSOLE_TITLE.search(proof.ocr_text) is not None
+                                        and self._begin_foreground_transient(
+                                            name, proof.image_sha256)):
+                                    self._rearmed = False
+                                    break
                             if self._rearm_lost_start(step, name, proof, completed_at):
                                 self._rearmed = False
                                 break
@@ -614,9 +620,6 @@ class InteractionRunner:
                         self.halted = True
             if self.halted:
                 break
-            if step.name == "start-menu":
-                self._start_retry_deadline = None
-                self._start_retry_started_at = None
             if step.name == "search-focus":
                 self._search_focus_retry_deadline = None
             self.index += 1
@@ -756,20 +759,26 @@ class InteractionRunner:
 
     def _rearm_command_prompt_search(self, frame):
         result = self._last_search_result_proof
-        close_console = False
         if result is not None and result.image_name == frame:
             self._require_exact_target_frame(result, frame, "search-result")
             if (not result.passed and not result.fatal
                     and START_CONSOLE_TITLE.search(result.ocr_text) is not None):
-                close_console = self._close_proved_foreground_console(
-                    frame, result.image_sha256,
-                    deadline=self._search_focus_retry_deadline,
-                    observed_at=self.clock())
+                if self._begin_foreground_transient(frame, result.image_sha256):
+                    return
+                raise RuntimeError("titled foreground console lacks exact wait proof")
         self._rearm_search_sequence(frame, "start-menu",
                                     "search result occluded before measured click",
-                                    close_menu=not close_console)
+                                    close_menu=True)
 
     def _rearm_search_edit(self, frame):
+        menu = self.checks.get("start-menu")
+        if menu is not None:
+            proof = menu(frame)
+            self._require_exact_target_frame(proof, frame, "search-edit foreground")
+            if START_CONSOLE_TITLE.search(proof.ocr_text) is not None:
+                if self._begin_foreground_transient(frame, proof.image_sha256):
+                    return
+                raise RuntimeError("titled foreground console lacks exact wait proof")
         self._rearm_search_sequence(frame, "start-menu",
                                     "search edit occluded before measured click",
                                     close_menu=True)
@@ -807,30 +816,100 @@ class InteractionRunner:
         return True
 
     def _rearm_foreground_console_search_focus(self, step, frame, proof, completed_at):
-        """Close a proved foreground console before retrying the measured Start path."""
+        """Wait for a proved temporary foreground console to clear without input."""
         if (step.name != "search-focus" or proof.passed or proof.fatal
                 or proof.error != "search insertion caret absent"
-                or proof.search_rect is not None
-                or self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS):
+                or proof.search_rect is not None):
             return False
         self._require_exact_target_frame(proof, frame, "search-focus")
-        deadline = (self.step_deadline if self._search_focus_retry_deadline is None
-                    else min(self.step_deadline, self._search_focus_retry_deadline))
-        if not self._close_proved_foreground_console(
-                frame, proof.image_sha256, deadline=deadline,
-                observed_at=completed_at):
+        menu = self.checks.get("start-menu")
+        if menu is None:
             return False
-        self._search_focus_retry_deadline = deadline
-        self._rearm_search_sequence(frame, "start-menu",
-                                    "foreground console occluded search focus",
-                                    close_menu=False)
-        return True
+        menu_proof = menu(frame)
+        self._require_exact_target_frame(menu_proof, frame, "search-focus foreground")
+        if menu_proof.image_sha256 != proof.image_sha256:
+            raise RuntimeError("search-focus foreground changed captured frame")
+        if START_CONSOLE_TITLE.search(menu_proof.ocr_text) is None:
+            return False
+        if self._begin_foreground_transient(frame, proof.image_sha256):
+            return True
+        raise RuntimeError("titled foreground console lacks exact wait proof")
 
-    def _close_proved_foreground_console(self, frame, expected_sha, *,
-                                         deadline=None, observed_at=None):
-        """Send Alt+F4 only for a captured, same-frame cmd title and absent Start."""
-        if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
-            return False
+    def _probe_pending_foreground_transient(self, step):
+        """Poll exact fresh frames; do not send input while startup owns foreground."""
+        source_frame, source_sha, deadline, source_index = self._pending_foreground_transient
+        if self.index != source_index:
+            self._fail(step, "foreground transient", RuntimeError("foreground wait step changed"))
+            self.halted = True
+            return None
+        if self.clock() > deadline + POLL_SCHEDULING_SLACK:
+            self._fail(step, "foreground transient", RuntimeError("foreground console exceeded 180-second wait"))
+            self.halted = True
+            return None
+        self._foreground_transient_probes += 1
+        frame = (f"native-kvm-interact-{self.index + 1:02d}-{step.name}-"
+                 f"foreground-wait-probe-{self._foreground_transient_probes:02d}.ppm")
+        try:
+            self.capture(frame)
+            captured_at = self.clock()
+            self.last_capture = frame
+            self._record({"event": "screenshot", "step": self.index + 1,
+                          "name": "foreground-wait", "file": frame})
+            if captured_at > deadline + POLL_SCHEDULING_SLACK:
+                raise RuntimeError("foreground frame captured after wait deadline")
+            cleared = self.checks["foreground-console-cleared"](
+                source_frame, source_sha, frame)
+            menu = self.checks["start-menu"](frame)
+            self._require_exact_target_frame(cleared, frame, "foreground-clearance")
+            self._require_exact_target_frame(menu, frame, "foreground-clearance Start")
+            if cleared.image_sha256 != menu.image_sha256:
+                raise RuntimeError("foreground checks changed captured frame")
+            if cleared.fatal or menu.fatal:
+                raise RuntimeError(cleared.error or menu.error or "foreground clearance proof failed")
+            title_present = START_CONSOLE_TITLE.search(menu.ocr_text) is not None
+            passed = cleared.passed and not title_present
+            self._record({"event": "foreground-transient", "step": self.index + 1,
+                          "file": frame, "image_sha256": cleared.image_sha256,
+                          "passed": passed, "console_title_present": title_present,
+                          "desktop_pixels_clear": cleared.passed,
+                          "deadline_remaining_seconds": round(deadline - captured_at, 2)})
+            if passed and captured_at <= deadline:
+                self._pending_foreground_transient = None
+                self._search_focus_retry_deadline = None
+                if menu.passed:
+                    self.checkpoints["start-menu"] = menu
+                if menu.passed and step.name == "start-menu":
+                    next_step = self.index + 1
+                    if (next_step >= len(self.script.steps)
+                            or self.script.steps[next_step].name != "search-focus"):
+                        raise RuntimeError("cleared Start menu has no search-focus step")
+                    self._record({"event": "checkpoint", "step": self.index + 1,
+                                  "name": "start-menu", "passed": True,
+                                  "error": "", "ocr_text": menu.ocr_text,
+                                  "image_sha256": menu.image_sha256, "file": frame})
+                    self.search_result_rearms += 1
+                    self._record({"event": "rearm", "step": self.index + 1,
+                                  "from": "start-menu", "to": "search-focus", "file": frame,
+                                  "reason": "foreground startup console visually cleared"})
+                    self._restart_at(next_step, frame,
+                                     ("search-focus", "command-prompt-search",
+                                      "command-prompt"))
+                else:
+                    self._rearm_search_sequence(
+                        frame, "search-focus" if menu.passed else "start-menu",
+                        "foreground startup console visually cleared", close_menu=False)
+                self._rearmed = False  # this pending branch already stops advance
+            elif captured_at >= deadline:
+                raise RuntimeError("foreground console remained through 180-second wait")
+            else:
+                self.next_at = min(deadline, captured_at + FOREGROUND_TRANSIENT_POLL_SECONDS)
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            self._fail(step, "foreground transient", error)
+            self.halted = True
+        return frame
+
+    def _begin_foreground_transient(self, frame, expected_sha):
+        """Admit one exact titled frame to a bounded, input-free startup wait."""
         check = self.checks.get("start-menu")
         if check is None:
             return False
@@ -843,13 +922,21 @@ class InteractionRunner:
                                       "Start menu search box not visible")
                 or START_CONSOLE_TITLE.search(menu.ocr_text) is None):
             return False
-        if (deadline is not None
-                and observed_at + SEARCH_RESULT_REARM_PAUSE >= deadline):
-            raise RuntimeError("search focus retry exceeded original deadline")
+        if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
+            raise RuntimeError("second foreground console takeover after bounded rearm")
+        if self._pending_foreground_transient is not None:
+            raise RuntimeError("foreground console wait already active")
+        if "foreground-console-cleared" not in self.checks:
+            raise RuntimeError("foreground console has no visual clearance check")
+        deadline = self.clock() + FOREGROUND_TRANSIENT_SECONDS
         self._record({"event": "foreground-console", "step": self.index + 1,
                       "file": frame, "image_sha256": menu.image_sha256,
-                      "ocr_text": menu.ocr_text})
-        self.perform(chord_batches(("alt", "f4")))
+                      "ocr_text": menu.ocr_text, "wait_deadline": deadline})
+        self._pending_foreground_transient = (frame, menu.image_sha256,
+                                              deadline, self.index)
+        self._foreground_transient_probes = 0
+        self.next_at = min(deadline, self.clock() + FOREGROUND_TRANSIENT_POLL_SECONDS)
+        self._rearmed = True
         return True
 
     def _rearm_search_sequence(self, frame, restart_at, reason, *, close_menu):
@@ -904,35 +991,21 @@ class InteractionRunner:
         if self.capture_generation:
             prefix += f"-rearm-{self.capture_generation}"
         if step.name == "start-menu" and self.start_attempts > 1:
-            suffix = (f"start-retry-{self.start_rearms}"
-                      if self.start_attempts == 2 and self.start_rearms
-                      else f"start-attempt-{self.start_attempts}")
-            prefix += "-" + suffix
+            prefix += f"-start-attempt-{self.start_attempts}"
         return prefix
 
     def _rearm_lost_start(self, step, frame, proof, completed_at):
         if (step.name != "start-menu" or len(step.actions) != 1
                 or step.actions[0][0] != VERIFIED_POINTER_ACTION
                 or proof.passed or proof.fatal
-                or self.start_rearms >= MAX_START_REARMS
                 or proof.error not in ("Start search click point covered",
                                        "Start menu search box not visible")
                 or proof.image_name != frame or not proof.image_sha256.strip()
-                or START_CONSOLE_TITLE.search(proof.ocr_text) is None
-                or completed_at + SEARCH_RESULT_REARM_PAUSE >= self.step_deadline):
+                or START_CONSOLE_TITLE.search(proof.ocr_text) is None):
             return False
-        self._start_retry_deadline = self.step_deadline
-        self._start_retry_started_at = self.step_started_at
-        self.start_rearms += 1
-        self._record({"event": "rearm", "step": self.index + 1,
-                      "from": step.name, "to": step.name, "file": frame,
-                      "image_sha256": proof.image_sha256,
-                      "reason": "Start search target absent with console title visible",
-                      "deadline_remaining_seconds": round(self.step_deadline - completed_at, 2)})
-        self._restart_at(self.index, frame,
-                         ("start-menu", "search-focus", "command-prompt-search",
-                          "command-prompt"))
-        return True
+        if self._begin_foreground_transient(frame, proof.image_sha256):
+            return True
+        raise RuntimeError("titled foreground console lacks exact wait proof")
 
     def _observe_query_focus(self, frame, query_digest):
         check = self.checks.get("search-focus")
@@ -1302,9 +1375,6 @@ class InteractionRunner:
                     # selected-row or exact OCR proof may authorize the click.
                     self.perform([([], CURSOR_SHAPE_SETTLE)])
                     continue
-                if (step.name == "start-menu" and self._start_retry_deadline is not None
-                        and self.clock() + CLICK_HOLD + BUTTON_PAUSE > self._start_retry_deadline):
-                    raise RuntimeError("Start retry pointer settled after original deadline")
                 if (step.name in ("start-menu", "search-focus")
                         and self._search_focus_retry_deadline is not None
                         and self.clock() + CLICK_HOLD + BUTTON_PAUSE

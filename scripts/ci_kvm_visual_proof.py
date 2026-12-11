@@ -760,6 +760,69 @@ def prove_start_menu_search_box(image):
                        proof.image_name, proof.image_sha256, search_rect=search_rect)
 
 
+def prove_foreground_console_cleared(before, expected_before_sha256, image):
+    """Require fresh desktop pixels where the proved startup console was painted.
+
+    These samples lie in the client area of both recorded console placements on
+    the pinned 1024x768 LiberNT desktop. The caller separately requires the
+    console title to be absent from the same new frame. A missing OCR title by
+    itself is never a close receipt: the console can be partly painted or its
+    foreground activation can hide Start before its title appears.
+    """
+    before, image = Path(before), Path(image)
+    try:
+        source = before.read_bytes()
+        current = image.read_bytes()
+        source_sha = hashlib.sha256(source).hexdigest()
+        current_sha = hashlib.sha256(current).hexdigest()
+        width, height, source_pixels = read_ppm(before)
+        new_width, new_height, current_pixels = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"console close framebuffer unavailable: {error}",
+                           image_name=image.name, fatal=True)
+    if (before == image or source_sha != expected_before_sha256
+            or (width, height) != (1024, 768)
+            or (new_width, new_height) != (width, height)):
+        return VisualProof(False, error="console close has no exact source or frame geometry",
+                           image_name=image.name, image_sha256=current_sha, fatal=True)
+
+    client_anchors = ((500, 100), (600, 100), (500, 200),
+                      (600, 200), (500, 300), (600, 300))
+    def pixel(pixels, x, y):
+        offset = (y * width + x) * 3
+        return pixels[offset], pixels[offset + 1], pixels[offset + 2]
+
+    def wallpaper(rgb):
+        red, green, blue = rgb
+        return blue >= 75 and blue >= green + 25 and green >= red + 15
+
+    # Find the title's dark horizontal band in the source rather than
+    # assuming its top row. Both observed placements cover x=500 and x=600;
+    # a changed placement fails closed if those points are outside the window.
+    title_rows = [y for y in range(40, 100)
+                  if all(20 <= min(pixel(source_pixels, x, y))
+                         and max(pixel(source_pixels, x, y)) <= 60
+                         and max(pixel(source_pixels, x, y))
+                             - min(pixel(source_pixels, x, y)) <= 8
+                         for x in (500, 600))]
+    if not title_rows:
+        return VisualProof(False, error="proved console title geometry unavailable",
+                           image_name=image.name, image_sha256=current_sha, fatal=True)
+    title_y = title_rows[len(title_rows) // 2]
+    title_anchors = ((500, title_y), (600, title_y))
+
+    # The source must actually contain the console's black client surface at
+    # each anchor. The new frame must independently show the blue wallpaper
+    # there, not another dark/blank or still-painted console frame.
+    source_console = all(max(pixel(source_pixels, x, y)) <= 16
+                         for x, y in client_anchors)
+    desktop_visible = all(wallpaper(pixel(current_pixels, x, y))
+                          for x, y in (*title_anchors, *client_anchors))
+    passed = source_console and desktop_visible
+    return VisualProof(passed, error="" if passed else "console window still covers desktop",
+                       image_name=image.name, image_sha256=current_sha)
+
+
 def prove_search_focus(image):
     """Gate query input on an insertion caret in the captured Start search edit."""
     image = Path(image)
