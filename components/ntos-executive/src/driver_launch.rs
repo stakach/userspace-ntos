@@ -50173,6 +50173,9 @@ unsafe fn drain_hosted_device_relation_query() -> usize {
                         Err(rejection) if rejection.status() == nt_status::NtStatus::DEVICE_BUSY => {
                             (*core::ptr::addr_of_mut!(HOSTED_DEVICE_RELATION_QUERY))
                                 .as_mut().unwrap().prepared = Some(rejection.into_prepared());
+                            trace_relation_dispatch_wait(b"unentered-busy",
+                                (*core::ptr::addr_of!(HOSTED_DEVICE_RELATION_QUERY))
+                                    .as_ref().unwrap());
                             return progress;
                         }
                         Err(rejection) => {
@@ -50208,7 +50211,12 @@ unsafe fn drain_hosted_device_relation_query() -> usize {
                                 ),
                             ),
                         Ok(ExternalPnpDispatchResult::Pending { irp_id: pending_id }) =>
-                            assert_eq!(pending_id, irp_id),
+                        {
+                            assert_eq!(pending_id, irp_id);
+                            trace_relation_dispatch_wait(b"entered-pending",
+                                (*core::ptr::addr_of!(HOSTED_DEVICE_RELATION_QUERY))
+                                    .as_ref().unwrap());
+                        }
                         Ok(ExternalPnpDispatchResult::Indeterminate {
                             irp_id: retained_id, transport_status,
                         }) => {
@@ -50234,6 +50242,9 @@ unsafe fn drain_hosted_device_relation_query() -> usize {
                     )
                 };
                 let Some(completion) = io_manager_mut().completed_irp(irp_id) else {
+                    trace_relation_dispatch_wait(b"awaiting-completion",
+                        (*core::ptr::addr_of!(HOSTED_DEVICE_RELATION_QUERY))
+                            .as_ref().unwrap());
                     return progress;
                 };
                 let identity_valid = completion.id == irp_id
@@ -59130,6 +59141,22 @@ fn relation_query_phase_code(phase: HostedDeviceRelationQueryPhase) -> u64 {
         | HostedDeviceRelationQueryPhase::AwaitingAcpiPciAddressMethodAck { .. } => 10,
         _ => 11,
     }
+}
+
+/// A phase-one relation query can hold either an unentered preparation or a dispatched
+/// IRP. Sample the exact owner so a stationary guest identifies which path owes progress.
+fn trace_relation_dispatch_wait(stage: &[u8], query: &HostedDeviceRelationQuery) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count > 16 && !count.is_power_of_two() { return; }
+    print_str(b"[pnp-relation-dispatch-wait] stage=");
+    print_str(stage);
+    print_str(b" sequence/irp/prepared/completion-driver/device=");
+    print_u64(query.claim.sequence); print_str(b"/");
+    print_u64(query.irp_id.raw()); print_str(b"/");
+    print_u64(u64::from(query.prepared.is_some())); print_str(b"/");
+    print_u64(query.completion_driver_id.raw()); print_str(b"/");
+    print_u64(query.completion_device_id.raw()); print_str(b"\n");
 }
 
 fn note_relation_wait(

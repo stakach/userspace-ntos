@@ -908,6 +908,9 @@ unsafe fn retain_result(
     }
     // Put back Parked, a pump the root can never select or drive would own the root for good.
     if let Some(cause) = QuarantineCause::undrivable(&pump) {
+        if matches!(cause, QuarantineCause::Unresumable) {
+            trace_unresumable_pump(&pump);
+        }
         return quarantine(selector, pump, cause);
     }
     if let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
@@ -926,6 +929,30 @@ unsafe fn retain_result(
         }
     }
     QueuedCallbackProgress::Fault(orphaned(selector.claim, OrphanStage::ResumeResult, pump))
+}
+
+/// Distinguish an uncertain physical refusal from a completed pump that lost its queue
+/// terminal. The existing quarantine receipt names the claim but not the returned variant.
+fn trace_unresumable_pump(pump: &component_scheduler::HostedPumpRestore) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
+    use component_scheduler::HostedPumpRestore as Restore;
+    let variant: &[u8] = match pump {
+        Restore::Restored(_) => b"restored",
+        Restore::Unattributed(_) => b"unattributed",
+        Restore::ChildWorkReady { .. } => b"child-ready",
+        Restore::ChildWorkQuarantined { .. } => b"child-quarantined",
+        Restore::ChildWorkPending(_) => b"child-pending",
+        Restore::Retained { .. } => b"retained",
+        Restore::SchedulerYieldRetained(_) => b"scheduler-yield",
+        Restore::ParkedDispatchWait(_) => b"dispatch-wait",
+        Restore::NestedAcknowledgedWait(_) => b"nested-wait",
+    };
+    print_str(b"[queued-callback-unresumable] variant=");
+    print_str(variant);
+    print_str(b" refusal=");
+    print_str(unsafe { pump.retry_refusal_owner() }.label());
+    print_str(b"\n");
 }
 
 /// Retain the resume's own result in its row for good. The selector is the identity the root
