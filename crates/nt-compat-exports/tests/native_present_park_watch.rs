@@ -21,7 +21,7 @@ fn input_no_present_follows_names_the_last_presenter_after_the_stall_threshold()
     assert_eq!(watch.park(AT + STALL_100NS - 1), None);
     assert_eq!(
         watch.park(AT + STALL_100NS),
-        Some(PresentPark { last: present(AT), presents: 1, age: STALL_100NS, input_since: 3 })
+        Some(PresentPark { last: present(AT), presents: 1, decoded: 0, age: STALL_100NS, input_since: 3 })
     );
 }
 
@@ -44,14 +44,17 @@ fn an_idle_desktop_and_boot_input_never_report() {
 }
 
 #[test]
-fn progress_distinguishes_later_presents_after_input_settles() {
+fn progress_distinguishes_decoded_requests_from_retirements_after_input_settles() {
     let mut watch = PresentParkWatch::new();
     assert_eq!(watch.progress(AT), None);
+    watch.present_decoded();
     watch.present(present(AT));
     watch.input(2);
+    watch.present_decoded();
     watch.present(present(AT + 1));
+    watch.present_decoded();
     assert_eq!(watch.progress(AT + 12), Some(PresentPark {
-        last: present(AT + 1), presents: 2, age: 11, input_since: 0,
+        last: present(AT + 1), presents: 2, decoded: 3, age: 11, input_since: 0,
     }));
     assert_eq!(watch.park(AT + 10 * STALL_100NS), None);
 }

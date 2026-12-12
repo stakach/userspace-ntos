@@ -336,7 +336,7 @@ pub(crate) fn print_hold_snapshot(now: u64) {
     }
 }
 
-/// Name where the thread that presented last is parked while input waits for a present.
+/// Observe a quiet display interval and locate the last presenter.
 fn print_present_park(now: u64) {
     use core::fmt::Write;
     let (progress, park) = unsafe {
@@ -346,13 +346,17 @@ fn print_present_park(now: u64) {
     if let Some(progress) = progress {
         let mut record = nt_printf::record::RecordBuffer::<256>::new();
         let _ = writeln!(record,
-            "[present-progress] t_ms={} last_ms={} retired={} input-since={} lane={}/{} epoch={}",
-            now / 10_000, progress.last.at / 10_000, progress.presents,
+            "[present-progress] t_ms={} last_ms={} decoded={} retired={} input-since={} lane={}/{} epoch={}",
+            now / 10_000, progress.last.at / 10_000, progress.decoded, progress.presents,
             progress.input_since, progress.last.lane_index, progress.last.lane_generation,
             progress.last.epoch);
         sel4_rt::print_record(record.bytes());
     }
-    let Some(park) = park else { return; };
+    // The input may already have been followed by a present. Both an idle desktop and
+    // missing later paint can then have input-since=0. Sample its owner at heartbeat cadence.
+    let Some(park) = park.or_else(|| progress.filter(|progress|
+        progress.age >= 10 * crate::present_park_watch::STALL_100NS)) else { return; };
+    unsafe { crate::hosted_kernel_win32k_source_ioctl::trace_present_work(); }
     let lane = nt_component_suspension::LaneHandle {
         index: park.last.lane_index, generation: park.last.lane_generation,
     };

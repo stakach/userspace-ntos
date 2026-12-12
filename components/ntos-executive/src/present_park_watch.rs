@@ -24,6 +24,7 @@ pub(crate) struct LastPresent {
 pub(crate) struct PresentPark {
     pub(crate) last: LastPresent,
     pub(crate) presents: u64,
+    pub(crate) decoded: u64,
     pub(crate) age: u64,
     pub(crate) input_since: u64,
 }
@@ -31,13 +32,19 @@ pub(crate) struct PresentPark {
 pub(crate) struct PresentParkWatch {
     last: Option<LastPresent>,
     presents: u64,
+    decoded: u64,
     input_since: u64,
     reports: u64,
 }
 
 impl PresentParkWatch {
     pub(crate) const fn new() -> Self {
-        Self { last: None, presents: 0, input_since: 0, reports: 0 }
+        Self { last: None, presents: 0, decoded: 0, input_since: 0, reports: 0 }
+    }
+
+    /// The source bridge decoded the request once, before admitting its IRP.
+    pub(crate) fn present_decoded(&mut self) {
+        self.decoded = self.decoded.saturating_add(1);
     }
 
     /// A present completed: input before it is settled.
@@ -61,6 +68,7 @@ impl PresentParkWatch {
         Some(PresentPark {
             last,
             presents: self.presents,
+            decoded: self.decoded,
             age: now.saturating_sub(last.at),
             input_since: self.input_since,
         })
