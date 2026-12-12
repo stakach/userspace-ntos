@@ -26,7 +26,7 @@ use nt_component_suspension::{
 use nt_component_suspension::peer_registry::PeerRoute;
 
 use crate::driver_launch::{
-    PortConnectPumpProgress, PortConnectPumpSelector, QueuedCallbackStep, QueuedCallbackStepResult,
+    PortConnectPumpProgress, PortConnectPumpSelector, ProviderPumpStep, ProviderPumpStepResult,
 };
 use crate::executor::local;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
@@ -44,7 +44,9 @@ pub(crate) enum PumpTurnSelector {
     /// The recorded CONNECT pump step (#382 step 2c).
     ConnectPump(PortConnectPumpSelector),
     /// One queued callback's provider step, with the pump it owns (#382 T3).
-    QueuedCallback(QueuedCallbackStep),
+    QueuedCallback(ProviderPumpStep),
+    /// One resumed AddDevice provider step. Root owns the AddDevice transaction.
+    AddDevice(ProviderPumpStep),
 }
 
 impl PumpTurnSelector {
@@ -52,6 +54,7 @@ impl PumpTurnSelector {
         match self {
             Self::ConnectPump(_) => RootTurn::ConnectPump,
             Self::QueuedCallback(_) => RootTurn::QueuedCallback,
+            Self::AddDevice(_) => RootTurn::AddDevice,
         }
     }
 }
@@ -59,7 +62,8 @@ impl PumpTurnSelector {
 /// The result of the pump step a turn ran, of the selector's own kind.
 pub(crate) enum PumpTurnProgress {
     ConnectPump(PortConnectPumpProgress),
-    QueuedCallback(QueuedCallbackStepResult),
+    QueuedCallback(ProviderPumpStepResult),
+    AddDevice(ProviderPumpStepResult),
 }
 
 impl PumpTurnProgress {
@@ -67,6 +71,7 @@ impl PumpTurnProgress {
         match self {
             Self::ConnectPump(_) => RootTurn::ConnectPump,
             Self::QueuedCallback(_) => RootTurn::QueuedCallback,
+            Self::AddDevice(_) => RootTurn::AddDevice,
         }
     }
 }
@@ -106,6 +111,7 @@ fn turn_name(turn: RootTurn) -> &'static [u8] {
     match turn {
         RootTurn::ConnectPump => b"connect",
         RootTurn::QueuedCallback => b"queued-callback",
+        RootTurn::AddDevice => b"add-device",
         RootTurn::StateCensus => b"census",
     }
 }
@@ -264,7 +270,10 @@ pub(super) unsafe fn run_member_pump_turn(args: &WorkerEntryArgs, nonce: u64) {
             crate::driver_launch::redrive_recorded_connect_pump(selector)
         }),
         PumpTurnSelector::QueuedCallback(step) => PumpTurnProgress::QueuedCallback(unsafe {
-            crate::driver_launch::run_queued_callback_step(step)
+            crate::driver_launch::run_provider_pump_step(step)
+        }),
+        PumpTurnSelector::AddDevice(step) => PumpTurnProgress::AddDevice(unsafe {
+            crate::driver_launch::run_provider_pump_step(step)
         }),
     };
     local().turn_park.store(core::ptr::null_mut(), Ordering::Release);
@@ -397,14 +406,28 @@ impl NativeWorkerProbe {
     /// Root is the sole accessor of this published owner and holds the run token.
     pub(crate) unsafe fn run_queued_callback_turn(
         &mut self,
-        step: QueuedCallbackStep,
-    ) -> Result<QueuedCallbackStepResult, PumpTurnError> {
+        step: ProviderPumpStep,
+    ) -> Result<ProviderPumpStepResult, PumpTurnError> {
         let _root = crate::service_sec_image::require_root(b"queued-callback-turn");
         match unsafe { self.run_pump_turn(PumpTurnSelector::QueuedCallback(step)) }? {
             PumpTurnProgress::QueuedCallback(result) => Ok(result),
             // `settle_pump_terminal` checked the kind against the posted selector.
-            PumpTurnProgress::ConnectPump(_) =>
-                Err(PumpTurnError::Lost(ProbeFailure::at(b"turn-progress-kind", 0))),
+            _ => Err(PumpTurnError::Lost(ProbeFailure::at(b"turn-progress-kind", 0))),
+        }
+    }
+
+    /// Run one AddDevice provider step on an admitted pool member.
+    ///
+    /// # Safety
+    /// Root is the sole accessor of this published owner and holds the run token.
+    pub(crate) unsafe fn run_add_device_turn(
+        &mut self,
+        step: ProviderPumpStep,
+    ) -> Result<ProviderPumpStepResult, PumpTurnError> {
+        let _root = crate::service_sec_image::require_root(b"add-device-turn");
+        match unsafe { self.run_pump_turn(PumpTurnSelector::AddDevice(step)) }? {
+            PumpTurnProgress::AddDevice(result) => Ok(result),
+            _ => Err(PumpTurnError::Lost(ProbeFailure::at(b"turn-progress-kind", 0))),
         }
     }
 
@@ -736,10 +759,17 @@ impl NativeWorkerProbe {
 
     /// A bounded `[executor-turn] slot/turn=<index>/<turn>/<what>` receipt.
     fn turn_receipt(&mut self, index: usize, turn: RootTurn, what: &[u8]) {
-        if self.turn_receipts >= TURN_RECEIPT_LIMIT {
+        // Earlier CONNECT and callback traffic can exhaust the shared trace budget
+        // before the first AddDevice resumes during boot.
+        let (receipts, limit) = if turn == RootTurn::AddDevice {
+            (&mut self.add_device_turn_receipts, 16)
+        } else {
+            (&mut self.turn_receipts, TURN_RECEIPT_LIMIT)
+        };
+        if *receipts >= limit {
             return;
         }
-        self.turn_receipts += 1;
+        *receipts += 1;
         crate::print_str(b"[executor-turn] slot/turn=");
         crate::print_u64(index as u64);
         crate::print_str(b"/");

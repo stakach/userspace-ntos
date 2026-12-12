@@ -635,29 +635,12 @@ pub(super) unsafe fn park_queued_callback_root_receive(
     // Root owns the root-global work a driver-turn member's step never runs (#382 C'): run it
     // before this turn retries or blocks. Only a fresh root event or work this service did
     // advances the epoch, so an idle member's retry costs one turn per root event, not a spin.
-    let service = match crate::spawn_hosts::service_root_for_parked_callback(permit.0, permit.1) {
-        Ok(service) => service,
-        Err(()) => {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record(b"queued-callback-root-service");
-            return QueuedCallbackPark::Turn(Turn::Exit);
-        }
-    };
-    let first_owed = crate::driver_launch::queued_callback_first_owed_service(permit.0);
-    let pre_serviced_event = crate::driver_launch::take_queued_callback_notification_credit(
-        permit.0, service.scheduler_completed);
-    let fresh_event = ingress_event || pre_serviced_event;
-    let advanced = nt_component_suspension::queued_callback_service_epoch_advances(
-        service.scheduler_completed, fresh_event, service.worked, first_owed,
-    );
-    if advanced {
-        crate::driver_launch::note_root_scheduler_service();
+    if service_parked_queued_callback_scheduler(&permit, ingress_event).is_err() {
+        exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+        exit.stop_ssn = 0;
+        exit.record(b"queued-callback-root-service");
+        return QueuedCallbackPark::Turn(Turn::Exit);
     }
-    crate::driver_launch::trace_queued_callback_service_decision(
-        permit.0, service.scheduler_completed, fresh_event, service.worked, first_owed,
-        advanced,
-    );
     // This retry remains inside the same root-event settlement loop. The
     // consumed marker must survive until a different ingress is received. A row still owed
     // root's service gains nothing from a retry: root blocks for its next event instead.
@@ -681,6 +664,30 @@ pub(super) unsafe fn park_queued_callback_root_receive(
     };
     (msg.badge, msg.mi, msg.m0, msg.m1, msg.m2, msg.m3) = received;
     QueuedCallbackPark::Turn(Turn::Next)
+}
+
+/// Complete one scheduler service for the exact parked callback. Its first empty service,
+/// consumed notification, or actual work can authorize one new provider turn.
+unsafe fn service_parked_queued_callback_scheduler(
+    permit: &ParkedRootQueuedCallbackPermit,
+    ingress_event: bool,
+) -> Result<bool, ()> {
+    let service = crate::spawn_hosts::service_root_for_parked_callback(permit.0, permit.1)?;
+    let first_owed = crate::driver_launch::queued_callback_first_owed_service(permit.0);
+    let pre_serviced_event = crate::driver_launch::take_queued_callback_notification_credit(
+        permit.0, service.scheduler_completed);
+    let fresh_event = ingress_event || pre_serviced_event;
+    let advanced = nt_component_suspension::queued_callback_service_epoch_advances(
+        service.scheduler_completed, fresh_event, service.worked, first_owed,
+    );
+    if advanced {
+        crate::driver_launch::note_root_scheduler_service();
+    }
+    crate::driver_launch::trace_queued_callback_service_decision(
+        permit.0, service.scheduler_completed, fresh_event, service.worked, first_owed,
+        advanced,
+    );
+    Ok(advanced)
 }
 
 /// The parked turn's retried restore resumed its child, which took a scheduler yield and still
@@ -837,6 +844,25 @@ pub(super) unsafe fn wait_retained_settlement(
                 exit.stop_ssn = 0;
                 exit.record(b"retained-settlement-ingress-owner");
                 return QueuedCallbackPark::Turn(Turn::Exit);
+            }
+        }
+    }
+    // A nested callback may owe scheduler service while AddDevice still owns ingress.
+    // Keep AddDevice's Call policy above and service only the exact innermost callback.
+    if retry && add_device && awaits {
+        if let Some(permit) = ParkedRootQueuedCallbackPermit::retained()
+            .filter(|permit| ingress.parked_turns.queued_callback_top() == Some(permit.0))
+        {
+            // Any notification already consumed by maintenance carries its callback credit.
+            match service_parked_queued_callback_scheduler(&permit, false) {
+                Ok(true) => return QueuedCallbackPark::Retry,
+                Ok(false) => {}
+                Err(()) => {
+                    exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                    exit.stop_ssn = 0;
+                    exit.record(b"queued-callback-root-service");
+                    return QueuedCallbackPark::Turn(Turn::Exit);
+                }
             }
         }
     }

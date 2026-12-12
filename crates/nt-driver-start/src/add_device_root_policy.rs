@@ -24,6 +24,8 @@ pub struct ParkedAddDeviceReadiness {
     pub child_recorded: bool,
     pub retry_parent: bool,
     pub awaiting_own_wake: bool,
+    /// Root owes timer, IRQ and DPC service to the member's retained provider.
+    pub awaits_root_scheduler_service: bool,
     pub awaiting_connect: bool,
     /// Every CONNECT row holding a pump is quarantined: none of them settles, ever (#382 S4f).
     pub connect_hung: bool,
@@ -34,6 +36,7 @@ pub enum ParkedAddDeviceDisposition {
     RunChild,
     RetryParent,
     AwaitOwnWake,
+    AwaitRootSchedulerService,
     AwaitConnect,
     /// The parent waits on a CONNECT whose port pump is quarantined for good (#382 S4f).
     AwaitQuarantinedConnect,
@@ -54,6 +57,8 @@ pub const fn parked_add_device_disposition(
         ParkedAddDeviceDisposition::AwaitQuarantinedConnect
     } else if readiness.awaiting_connect {
         ParkedAddDeviceDisposition::AwaitConnect
+    } else if readiness.awaits_root_scheduler_service {
+        ParkedAddDeviceDisposition::AwaitRootSchedulerService
     } else if readiness.awaiting_own_wake {
         ParkedAddDeviceDisposition::AwaitOwnWake
     } else if readiness.retry_parent || readiness.child_recorded {

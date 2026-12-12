@@ -10,7 +10,7 @@ const NESTED: &str =
 
 #[test]
 fn member_handoff_makes_the_exact_parked_parent_restore_admissible() {
-    let start = SCHEDULER.find("unsafe fn member_service_owed(")
+    let start = SCHEDULER.find("unsafe fn park_member_scheduler_service(")
         .expect("native member scheduler service handoff");
     let end = SCHEDULER[start..].find("\nunsafe fn drive_entered_pump(")
         .expect("end of native handoff") + start;

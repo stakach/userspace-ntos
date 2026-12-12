@@ -12,7 +12,7 @@ use crate::{
     executor_local::PhysicalWorkerEndpointClaim, root_reply_replacement::RootReplyIdentity,
 };
 
-/// The exact turn root sends to a pool member. Later steps add pump turns.
+/// The exact turn root sends to a pool member.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RootTurn {
     /// Ask the member to report the executor-local state it runs with: its IPC buffer, its
@@ -24,6 +24,8 @@ pub enum RootTurn {
     /// Run one queued callback's provider step: resume its recorded child step or retry its
     /// restore. Root keeps the queue row; the member parks like CONNECT (#382 T3).
     QueuedCallback,
+    /// Run one AddDevice provider step while root retains the batch, leases and rollback.
+    AddDevice,
 }
 
 /// Table-issued identity for one root-owned private Call. Its nonce comes from the same

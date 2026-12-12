@@ -125,6 +125,15 @@ mod driver_launch {
     }
     pub(crate) fn scheduler_service_epoch() -> u64 { 0 }
 }
+struct ParkedRootQueuedCallbackPermit(u64);
+impl ParkedRootQueuedCallbackPermit {
+    fn retained() -> Option<Self> { panic!("this test has no queued callback") }
+}
+fn service_parked_queued_callback_scheduler(
+    _: &ParkedRootQueuedCallbackPermit, _: bool,
+) -> Result<bool, ()> {
+    panic!("this test has no queued callback")
+}
 struct ParkedRootHeldOwnerPermit;
 impl ParkedRootHeldOwnerPermit {
     unsafe fn retained() -> Option<Self> { panic!("AddDevice owns this wait") }

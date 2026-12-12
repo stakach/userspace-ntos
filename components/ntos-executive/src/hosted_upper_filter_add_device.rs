@@ -143,6 +143,10 @@ impl UpperFilterAttachContinuation {
                 | ActivePhase::Finalized(_))))
     }
 
+    pub(crate) fn awaits_root_scheduler_service(&self) -> bool {
+        self.pump().is_some_and(AddDevicePumpContinuation::awaits_root_scheduler_service)
+    }
+
     pub(crate) fn awaiting_own_wake(&self) -> bool {
         self.pump().is_some_and(AddDevicePumpContinuation::awaiting_own_wake)
     }

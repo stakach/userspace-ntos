@@ -160,9 +160,9 @@ const SERVICE_ITEMS: &[&str] = &[
 
 /// The provider step a member turn runs (#382 T3): compiled over the scripted pump below.
 const SCHEDULER_ITEMS: &[&str] = &[
-    "pub(crate) struct QueuedCallbackStep",
-    "pub(crate) type QueuedCallbackStepResult",
-    "pub(crate) unsafe fn run_queued_callback_step(",
+    "pub(crate) struct ProviderPumpStep",
+    "pub(crate) type ProviderPumpStepResult",
+    "pub(crate) unsafe fn run_provider_pump_step(",
 ];
 
 /// The words the parked-turn owner publishes in the executor-local block.
@@ -464,12 +464,12 @@ pub mod service_sec_image {
     impl NestedChildStep {
         pub fn ran_child(&self) -> bool { self.ran }
     }
-    use crate::component_scheduler::{QueuedCallbackStep, QueuedCallbackStepResult};
+    use crate::component_scheduler::{ProviderPumpStep, ProviderPumpStepResult};
     /// The member-turn outcome, as production names it (#382 T3).
-    pub(crate) enum QueuedCallbackStepTurn {
-        Ran(QueuedCallbackStepResult),
-        NoMember(QueuedCallbackStep),
-        Refused(QueuedCallbackStep),
+    pub(crate) enum ProviderPumpStepTurn {
+        Ran(ProviderPumpStepResult),
+        NoMember(ProviderPumpStep),
+        Refused(ProviderPumpStep),
         #[allow(dead_code)]
         Lost,
     }
@@ -479,20 +479,20 @@ pub mod service_sec_image {
     pub static REFUSE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     /// The member runs the production provider step; root never does.
     pub(crate) unsafe fn run_queued_callback_step_turn(
-        step: QueuedCallbackStep,
-    ) -> QueuedCallbackStepTurn {
+        step: ProviderPumpStep,
+    ) -> ProviderPumpStepTurn {
         use std::sync::atomic::Ordering;
         if REFUSE.swap(false, Ordering::Relaxed) {
             crate::log("turn-refused");
-            return QueuedCallbackStepTurn::Refused(step);
+            return ProviderPumpStepTurn::Refused(step);
         }
         if NO_MEMBER.load(Ordering::Relaxed) > 0 {
             NO_MEMBER.fetch_sub(1, Ordering::Relaxed);
             crate::log("turn-no-member");
-            return QueuedCallbackStepTurn::NoMember(step);
+            return ProviderPumpStepTurn::NoMember(step);
         }
         crate::log("member-turn");
-        QueuedCallbackStepTurn::Ran(crate::component_scheduler::run_queued_callback_step(step))
+        ProviderPumpStepTurn::Ran(crate::component_scheduler::run_provider_pump_step(step))
     }
 }
 

@@ -32,11 +32,16 @@ fn parked_callback_services_its_due_member_wait_before_retry() {
         SPAWN,
         "pub(crate) unsafe fn service_root_for_parked_callback(",
     );
+    let progress = function(
+        SPAWN,
+        "pub(crate) unsafe fn service_parked_provider_progress(",
+    );
     let fixture = format!(
         r#"
 use std::sync::atomic::{{AtomicBool, AtomicU64, Ordering}};
 
 static DUE: AtomicBool = AtomicBool::new(false);
+static STORAGE: AtomicBool = AtomicBool::new(false);
 static WAKE_CALLS: AtomicU64 = AtomicU64::new(0);
 static COMPLETE: AtomicBool = AtomicBool::new(true);
 static OWNS_VOLUME: AtomicBool = AtomicBool::new(false);
@@ -78,7 +83,11 @@ mod nested_root_progress {{
     pub struct NestedProgressHost;
     impl NestedProgressHost {{ pub fn root() -> Self {{ Self }} }}
     pub unsafe fn nested_root_progress_pass(_: &NestedProgressHost) -> NestedRootProgress {{
-        NestedRootProgress::Idle
+        if crate::STORAGE.swap(false, crate::Ordering::SeqCst) {{
+            NestedRootProgress::Progressed
+        }} else {{
+            NestedRootProgress::Idle
+        }}
     }}
 }}
 fn trace_root_progress_stop(_: &()) {{}}
@@ -96,6 +105,7 @@ mod shared_ingress {{ pub mod owner {{ pub mod runtime {{
 }} }} }}
 
 {root}
+{progress}
 
 #[test]
 fn due_wait_completes_one_member_service_without_general_timer_work() {{
@@ -117,6 +127,17 @@ fn refused_scheduler_service_cannot_wake_a_member_wait() {{
     assert!(!service.scheduler_completed);
     assert_eq!(WAKE_CALLS.load(Ordering::SeqCst), 0);
     assert!(DUE.load(Ordering::SeqCst));
+}}
+
+#[test]
+fn storage_progress_is_reported_without_a_due_wait_or_timer_work() {{
+    COMPLETE.store(true, Ordering::SeqCst);
+    DUE.store(false, Ordering::SeqCst);
+    STORAGE.store(true, Ordering::SeqCst);
+    let first = unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
+    let second = unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
+    assert!(first.scheduler_completed && first.worked);
+    assert!(second.scheduler_completed && !second.worked);
 }}
 
 #[test]

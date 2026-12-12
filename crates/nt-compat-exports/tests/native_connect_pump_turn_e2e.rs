@@ -140,7 +140,7 @@ fn a_yielding_connect_step_runs_end_to_end_as_a_member_turn() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 12 passed"),
+        stdout.contains("test result: ok. 15 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -299,23 +299,33 @@ pub mod driver_launch {
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PortConnectPumpSelector(pub u64);
-    /// A queued callback's provider step, owning a scripted pump (#382 T3).
+    /// A move-only provider step owning a scripted pump.
     #[derive(Debug, PartialEq, Eq)]
-    pub struct QueuedCallbackStep(pub u64);
-    pub type QueuedCallbackStepResult = Result<u64, (u64, u64)>;
+    pub struct ProviderPumpStep(pub u64);
+    pub type ProviderPumpStepResult = Result<u64, (u64, u64)>;
     /// A step whose pump receives with no lane executing (an idle receive), as a queued
     /// callback's restore did (#382 T3, KVM 48257714558): a nested non-child-work Syscall pump
     /// that has no yield returning the receive to its owner.
     pub const IDLE_RECEIVE_STEP: u64 = 9;
+    pub const DISPATCH_RECEIVE_STEP: u64 = 63;
     /// The provider step: it records which executor ran it, and for `IDLE_RECEIVE_STEP`
     /// receives through the production park.
-    pub unsafe fn run_queued_callback_step(step: QueuedCallbackStep) -> QueuedCallbackStepResult {
+    pub unsafe fn run_provider_pump_step(step: ProviderPumpStep) -> ProviderPumpStepResult {
         crate::world().pump_steps.push(crate::who());
         if step.0 == IDLE_RECEIVE_STEP {
             let saw = unsafe {
                 crate::component_shared_pump::receive_or_park(
                     ROUTE, IngressExecutionOwner::Idle, 0x7cb, true, false,
                     crate::spawn_hosts::ReqKind::Syscall, false,
+                )
+            };
+            crate::world().member_saw.push(saw);
+        }
+        if step.0 == DISPATCH_RECEIVE_STEP {
+            let saw = unsafe {
+                crate::component_shared_pump::receive_or_park(
+                    ROUTE, IngressExecutionOwner::Dispatch(DISPATCH), 0x7cb, true, false,
+                    crate::spawn_hosts::ReqKind::Irp, true,
                 )
             };
             crate::world().member_saw.push(saw);
@@ -417,6 +427,7 @@ pub enum RootTurn {
     StateCensus,
     ConnectPump,
     QueuedCallback,
+    AddDevice,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExecutorError {
@@ -864,6 +875,7 @@ pub struct NativeWorkerProbe {
     pub locals: Locals,
     pub retained_driver_turn_run: Option<ExecutorRun>,
     pub turn_receipts: u64,
+    pub add_device_turn_receipts: u64,
     pub turn_quarantine_receipts: u64,
     pub quarantined_turn_members: Vec<pump_turn::QuarantinedTurnMember>,
     pub parked_turn_runs: ParkedRuns<pump_turn::TurnMember>,
@@ -919,6 +931,7 @@ pub fn spawn_member(endpoint: u64, refuse_park: bool) -> &'static mut NativeWork
         locals: Locals,
         retained_driver_turn_run: None,
         turn_receipts: 0,
+        add_device_turn_receipts: 0,
         turn_quarantine_receipts: 0,
         quarantined_turn_members: Vec::new(),
         parked_turn_runs: ParkedRuns::new(),
@@ -1285,7 +1298,7 @@ mod cases {
     fn a_queued_callback_step_runs_on_the_member() {
         let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
         let released = crate::executor::member_release_epoch();
-        let step = crate::driver_launch::QueuedCallbackStep(5);
+        let step = crate::driver_launch::ProviderPumpStep(5);
         let result = unsafe { (*owner).run_queued_callback_turn(step) };
         assert!(matches!(result, Ok(Ok(6))));
         let world = crate::world();
@@ -1309,7 +1322,7 @@ mod cases {
         let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
         crate::world().arrivals.push_back(Ok(Arrival::Call { badge: 0x41 }));
         let before = crate::world().out.len();
-        let step = crate::driver_launch::QueuedCallbackStep(crate::driver_launch::IDLE_RECEIVE_STEP);
+        let step = crate::driver_launch::ProviderPumpStep(crate::driver_launch::IDLE_RECEIVE_STEP);
         let result = unsafe { (*owner).run_queued_callback_turn(step) };
         assert!(matches!(result, Ok(Ok(10))));
         let world = crate::world();
@@ -1334,17 +1347,67 @@ mod cases {
     fn with_no_admissible_member_the_unrun_step_comes_back_whole() {
         let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
         unsafe { (*owner).table.phase = Phase::Admitted };
-        let step = crate::driver_launch::QueuedCallbackStep(5);
+        let step = crate::driver_launch::ProviderPumpStep(5);
         match unsafe { (*owner).run_queued_callback_turn(step) } {
             Err(crate::executor::PumpTurnError::Unrun {
                 selector: crate::executor::PumpTurnSelector::QueuedCallback(step),
                 no_member: true,
                 ..
-            }) => assert_eq!(step, crate::driver_launch::QueuedCallbackStep(5)),
+            }) => assert_eq!(step, crate::driver_launch::ProviderPumpStep(5)),
             _ => panic!("the unrun step must come back whole"),
         }
         assert!(crate::world().pump_steps.is_empty(), "the step never ran");
         assert!(unsafe { &*owner }.root.is_some());
+    }
+
+    #[test]
+    fn add_device_runs_one_exact_member_step_and_releases_the_member() {
+        let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
+        let epoch = crate::executor::member_release_epoch();
+        let step = crate::driver_launch::ProviderPumpStep(5);
+        let result = unsafe { (*owner).run_add_device_turn(step) };
+        assert!(matches!(result, Ok(Ok(6))));
+        assert_eq!(crate::world().pump_steps, ["member"]);
+        assert_eq!(unsafe { &*owner }.table.phase, Phase::Root);
+        assert_eq!(crate::executor::member_release_epoch(), epoch + 1);
+    }
+
+    #[test]
+    fn add_device_dispatch_receive_parks_and_returns_the_exact_arrival() {
+        use crate::driver_launch::{DISPATCH_RECEIVE_STEP, ProviderPumpStep};
+        let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
+        unsafe { (*owner).turn_receipts = u64::MAX };
+        let arrival = Arrival::Call { badge: 0x54 };
+        crate::world().arrivals.push_back(Ok(arrival.clone()));
+        let result = unsafe { (*owner).run_add_device_turn(ProviderPumpStep(DISPATCH_RECEIVE_STEP)) };
+        assert!(matches!(result, Ok(Ok(64))));
+        let world = crate::world();
+        assert_eq!(world.pump_steps, ["member"]);
+        assert_eq!(world.receives, ["root"]);
+        assert_eq!(world.member_saw, [(Ok(arrival), None)]);
+        assert!(world.out.contains("add-device/parked"), "{}", world.out);
+        let probe = unsafe { &*owner };
+        assert_eq!(probe.table.phase, Phase::Root);
+        assert!(probe.root.is_some());
+    }
+
+    #[test]
+    fn add_device_without_a_member_returns_the_unrun_exact_step() {
+        let owner = world(true, false).unwrap() as *mut NativeWorkerProbe;
+        unsafe { (*owner).table.phase = Phase::Admitted };
+        let epoch = crate::executor::member_release_epoch();
+        let step = crate::driver_launch::ProviderPumpStep(41);
+        match unsafe { (*owner).run_add_device_turn(step) } {
+            Err(crate::executor::PumpTurnError::Unrun {
+                selector: crate::executor::PumpTurnSelector::AddDevice(step),
+                no_member: true,
+                ..
+            }) => assert_eq!(step, crate::driver_launch::ProviderPumpStep(41)),
+            _ => panic!("the exact AddDevice step must remain unrun"),
+        }
+        assert!(crate::world().pump_steps.is_empty());
+        assert!(unsafe { &*owner }.root.is_some());
+        assert_eq!(crate::executor::member_release_epoch(), epoch);
     }
 
     /// With no pool the step never runs, and never on root's own stack.

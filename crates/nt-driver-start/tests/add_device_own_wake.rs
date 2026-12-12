@@ -79,3 +79,30 @@ fn child_retry_connect_and_uncertainty_have_distinct_dispositions() {
         );
     }
 }
+
+#[test]
+fn only_the_exact_unblocked_parent_can_request_root_scheduler_service() {
+    let ready = Readiness {
+        awaiting_own_wake: true,
+        awaits_root_scheduler_service: true,
+        ..Readiness::default()
+    };
+    assert_eq!(
+        parked_add_device_disposition(ready),
+        Disposition::AwaitRootSchedulerService
+    );
+    assert_eq!(
+        parked_add_device_disposition(Readiness {
+            awaiting_connect: true,
+            ..ready
+        }),
+        Disposition::AwaitConnect
+    );
+    assert_eq!(
+        parked_add_device_disposition(Readiness {
+            quarantined: true,
+            ..ready
+        }),
+        Disposition::Uncertain
+    );
+}

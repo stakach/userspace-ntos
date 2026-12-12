@@ -14,16 +14,15 @@ pub(crate) use service_continuation::drive as drive_kept_pumps;
 
 static YIELDS: AtomicU64 = AtomicU64::new(0);
 
-/// Times root's queued-callback park has run the scheduler service and the nested root
-/// progress pass (#382 C'). A driver-turn member's owed service completes only once this has
-/// moved past its yield; root alone advances it.
+/// Root's scheduler service epoch. A member keeps its exact receive until root has serviced
+/// the scheduler since the member yielded.
 static ROOT_SCHEDULER_SERVICES: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn scheduler_service_epoch() -> u64 {
     ROOT_SCHEDULER_SERVICES.load(Ordering::Acquire)
 }
 
-/// Root ran the scheduler service and the progress pass for its parked queued callback.
+/// Root completed a scheduler service for its parked provider turn.
 pub(crate) fn note_root_scheduler_service() {
     ROOT_SCHEDULER_SERVICES.fetch_add(1, Ordering::Release);
 }
@@ -232,6 +231,8 @@ pub(super) struct PendingChildWorkRestore {
     parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
     outer_restored: bool,
     retryable: bool,
+    /// The receive is ready only after root services the member's checkpoint.
+    service_epoch: Option<u64>,
     /// This exact attempt stopped before its next receive because another lane
     /// owned execution. Parent restores already performed remain in this row.
     deferred_running: Option<DeferredRunningLane>,
@@ -282,6 +283,10 @@ enum PendingReceiveMode {
 }
 
 impl PendingChildWorkRestore {
+    fn awaits_root_service(&self) -> bool {
+        self.service_epoch == Some(scheduler_service_epoch())
+    }
+
     fn waiting_on_execution(&self) -> bool {
         if !self.retryable || !self.inner_restored || !self.outer_restored {
             return false;
@@ -316,7 +321,8 @@ impl PendingChildWorkRestore {
     /// continuation's own receive may collect that lane's next message: the root must drive it
     /// again and must never take an idle receive in its place.
     pub(super) fn scheduler_yield_pending(&self) -> bool {
-        self.retryable && !self.waiting_on_projection() && !self.waiting_on_execution()
+        self.retryable && !self.awaits_root_service()
+            && !self.waiting_on_projection() && !self.waiting_on_execution()
             && self.mode == PendingReceiveMode::SchedulerYield
     }
 }
@@ -472,7 +478,11 @@ impl HostedPumpRestore {
     /// A retained scheduler yield still owed root's scheduler service (#382 C'): its retry
     /// turn would only retain it again, so its owner waits for root's next service.
     pub(crate) fn awaits_root_service(&self) -> bool {
-        matches!(self, Self::SchedulerYieldRetained(pending) if pending.awaits_root_service())
+        match self {
+            Self::SchedulerYieldRetained(pending) => pending.awaits_root_service(),
+            Self::ChildWorkPending(pending) => pending.awaits_root_service(),
+            _ => false,
+        }
     }
 
     /// A retained continuation its owner may drive again with [`retry_child_work`], without
@@ -994,11 +1004,11 @@ unsafe fn drive_scheduler_receive_once(
 
 /// A member's scheduler yield owes root's service. Park the running lane, if any, exactly as
 /// the service would, so root can receive while the turn is retained; leave the timer, IRQ and
-/// DPC work, and the restore, to root's queued-callback park and the epoch it advances.
-unsafe fn member_service_owed(mut entered: EnteredPump) -> SchedulerReceiveIteration {
+/// DPC work to root. The member keeps the exact restore ticket.
+unsafe fn park_member_scheduler_service() -> (SchedulerYieldStep, SchedulerYieldOrigin) {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     use runtime::nested::ServiceParkOutcome;
-    let (step, origin) = match runtime::nested::park_current_service() {
+    match runtime::nested::park_current_service() {
         // No lane runs: nothing is held, the service alone is owed.
         ServiceParkOutcome::NoRunningLane =>
             (SchedulerYieldStep::Service, SchedulerYieldOrigin::ServiceRefused),
@@ -1015,7 +1025,12 @@ unsafe fn member_service_owed(mut entered: EnteredPump) -> SchedulerReceiveItera
         // Keep the complete entered pump in the owner, with no retry or receive authority.
         ServiceParkOutcome::Retained(_) =>
             (SchedulerYieldStep::Service, SchedulerYieldOrigin::PhysicalParkRetained),
-    };
+    }
+}
+
+unsafe fn member_service_owed(mut entered: EnteredPump) -> SchedulerReceiveIteration {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let (step, origin) = park_member_scheduler_service();
     entered.step = step;
     let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
     SchedulerReceiveIteration::Retained(PendingSchedulerYield {
@@ -1200,6 +1215,7 @@ unsafe fn drive_entered_pump(
             inner_restored: false, inner_receipt: None,
             outer_restored: parent.is_none(), parent,
             retryable: exact_reply && result.nested_restore_yield.is_some(),
+            service_epoch: None,
             deferred_running: None,
         };
         if !pending.retryable { trace_connect_child_restore(17, &pending); }
@@ -1621,24 +1637,23 @@ fn trace_connect_child_quarantine(reason: u64) {
     print_u64(reason); print_str(b"\n");
 }
 
-/// One queued callback's provider step, taken out of its queue row: resume its recorded child
-/// step, or (with none) retry its restore. It owns the pump and the step until it returns them.
-pub(crate) struct QueuedCallbackStep {
+/// A provider pump with its recorded child step, if one was selected.
+/// Without a child step, the provider retries its existing continuation.
+pub(crate) struct ProviderPumpStep {
     pub(crate) pump: HostedPumpRestore,
     pub(crate) step: Option<crate::service_sec_image::NestedChildStep>,
 }
 
 /// What the provider step returned: the next pump, or both owners back when the pump could not
 /// take the recorded step.
-pub(crate) type QueuedCallbackStepResult =
+pub(crate) type ProviderPumpStepResult =
     Result<HostedPumpRestore, (HostedPumpRestore, crate::service_sec_image::NestedChildStep)>;
 
-/// Run one queued callback's provider step (#382 T3). This is the only part of the queued turn
-/// that runs on a driver-turn member: it enters the provider's pump and touches no queue row.
-pub(crate) unsafe fn run_queued_callback_step(
-    queued: QueuedCallbackStep,
-) -> QueuedCallbackStepResult {
-    let QueuedCallbackStep { pump, step } = queued;
+/// Run one provider step on a driver-turn member. Root retains the owning transaction.
+pub(crate) unsafe fn run_provider_pump_step(
+    provider_step: ProviderPumpStep,
+) -> ProviderPumpStepResult {
+    let ProviderPumpStep { pump, step } = provider_step;
     match step {
         None => Ok(retry_child_work(pump)),
         Some(step) => resume_child_work(pump, step),
@@ -1673,6 +1688,7 @@ pub(super) unsafe fn resume_child_work(
         result, channel, dispatch, caller, inner_ticket,
         inner_restored: inner_ticket.is_none(), inner_receipt: None,
         outer_restored: parent.is_none(), parent, retryable: true,
+        service_epoch: None,
         deferred_running: None,
     }))
 }
@@ -1877,8 +1893,44 @@ pub(crate) fn trace_connect_child_receive_yield(
     unsafe { crate::driver_launch::hosted_work_queue_owner::trace_connect_callback_rows(); }
 }
 
+/// Keep the already-entered child receive while root runs scheduler work for its yield.
+unsafe fn defer_member_child_scheduler_service(
+    mut pending: PendingChildWorkRestore,
+    result: crate::spawn_hosts::PumpResult,
+    mut channel: crate::spawn_hosts::PumpChannel,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> HostedPumpRestore {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    if result.reply_cap == 0 || runtime::current_reply(route).ok() != Some(result.reply_cap)
+        || runtime::dispatch(route).ok() != Some(pending.dispatch)
+    {
+        return retain_uncertain_receive(pending, result, channel, 17);
+    }
+    channel.reply_cap = result.reply_cap;
+    let (step, origin) = park_member_scheduler_service();
+    pending.result = result;
+    pending.channel = channel;
+    if let Some(ticket) = step.parent() {
+        pending.inner_ticket = Some(ticket);
+        pending.inner_restored = false;
+        pending.inner_receipt = None;
+    }
+    pending.mode = PendingReceiveMode::SchedulerYield;
+    pending.retryable = step.retryable() && origin != SchedulerYieldOrigin::PhysicalParkRetained;
+    if pending.retryable {
+        pending.service_epoch = Some(scheduler_service_epoch());
+    }
+    HostedPumpRestore::ChildWorkPending(pending)
+}
+
 unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    if pending.awaits_root_service() {
+        return HostedPumpRestore::ChildWorkPending(pending);
+    }
+    if pending.service_epoch.take().is_some() {
+        pending.mode = PendingReceiveMode::SchedulerServiced;
+    }
     pending.deferred_running = None;
     trace_connect_child_restore(20, &pending);
     let route = match runtime::channel_route(&pending.channel) {
@@ -2052,6 +2104,9 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
     if result.scheduler_yielded {
         if !serviced {
             trace_connect_child_result(1, &result);
+            if crate::executor::on_turn_member() {
+                return defer_member_child_scheduler_service(pending, result, channel, route);
+            }
             let step = scheduler_yield_step(scope.service_irq_yield(channel.shared_va));
             if !step.may_receive() {
                 // Never receive on a lane the service did not hand back. A refused park ran
