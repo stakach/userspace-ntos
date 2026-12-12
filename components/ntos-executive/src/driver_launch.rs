@@ -81089,6 +81089,19 @@ impl FileIrpPumpContinuation {
     let (source_registered, source_subject) = active_hosted_irp_transfer_mut(sh, canonical_irp_id)
         .map(|active| (active.source_registered, active.create_subject.take()))
         .unwrap_or((false, None));
+    if pr.status == nt_status::NtStatus::OBJECT_NAME_COLLISION.raw() {
+        static COLLISIONS: AtomicU64 = AtomicU64::new(0);
+        let sample = COLLISIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if sample <= 16 || sample.is_power_of_two() {
+            use core::fmt::Write;
+            let mut record = nt_printf::record::RecordBuffer::<320>::new();
+            let _ = writeln!(record,
+                "[file-pump-collision] sample={} irp={:#x} instance={} major={:#x} worker={} completed={} source-registered={}",
+                sample, canonical_irp_id, dispatch_index, major, ordinary_worker,
+                pr.completed, source_registered);
+            sel4_rt::print_record(record.bytes());
+        }
+    }
     if let Some(identity) = source_subject {
         hosted_create_subject_registration::finish(
             d,

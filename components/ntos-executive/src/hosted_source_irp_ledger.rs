@@ -38,6 +38,7 @@ static LOCK: AtomicU64 = AtomicU64::new(0);
 static mut LEDGER: SourceIrpLedger = SourceIrpLedger::new();
 static mut AUXILIARY: SourceIrpAuxiliaryLedger = SourceIrpAuxiliaryLedger::new();
 static mut SCSI_CHILDREN: ScsiSourceRetentionLedger = ScsiSourceRetentionLedger::new();
+static PROJECTED_REGISTRATION_COLLISIONS: AtomicU64 = AtomicU64::new(0);
 static IOREUSE_REFUSAL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static IOREUSE_SCSI_SUCCESS_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static SCSI_AFTER_CALLBACK_REFUSAL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -2782,6 +2783,26 @@ enum ProjectedRegistrationRoute<'a> {
     Irq,
 }
 
+/// Record which owner blocked the incoming packet before it could enter a provider.
+fn trace_projected_registration_collision(
+    irp: u64, node: u64, node_generation: u64, incoming: SourceIrpAllocation,
+    projection: Option<&CallerProjection>, prior: Option<(SourceIrpTicket, SourceIrpAllocation)>,
+) {
+    let sample = PROJECTED_REGISTRATION_COLLISIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<768>::new();
+    let _ = writeln!(record,
+        "[caller-irp-registration-collision] sample={} irp={:#x} domain={:?} raw={:#x} generation={} node={:#x}/{} projection={:?} ledger={:?}",
+        sample, irp, incoming.domain, incoming.component_address, incoming.pool_generation,
+        node, node_generation, projection.map(|row| (
+            row.canonical_irp_id, row.allocation.component_address, row.allocation.pool_generation,
+            row.node, row.node_generation, row.ticket.id.get(), row.terminal_started,
+            row.terminal_finished, row.released_members,
+        )), prior);
+    sel4_rt::print_record(record.bytes());
+}
+
 /// Publish one canonical caller packet after ingress-specific authority has been established.
 /// Both primary and IRQ lanes use the same physical node, graph, ACK and requestor transaction;
 /// only the primary ingress reads or marks its active pump transfer.
@@ -2811,14 +2832,18 @@ fn register_projected_packet(
         let Some(prepared_graph) = (unsafe {
             capture_projected_graph_unlocked(inst, allocation, entry)
         }) else { return (STATUS_INVALID_PARAMETER, 0, 0); };
-        if caller_projections().iter().any(|row| {
+        let projection = caller_projections().iter().find(|row| {
             row.allocation.domain == allocation.domain
                 && (row.allocation.component_address == raw_irp
                     || row.node == node && row.node_generation == node_generation)
-        }) || [SourceIrpOwner::HostedDriver(instance_index),
+        });
+        let prior = [SourceIrpOwner::HostedDriver(instance_index),
             SourceIrpOwner::HostedCaller(instance_index)]
-            .iter().any(|owner| ledger().registered(*owner, allocation.domain, raw_irp).is_some())
-        {
+            .into_iter().find_map(|owner| ledger().registered(owner, allocation.domain, raw_irp));
+        if projection.is_some() || prior.is_some() {
+            trace_projected_registration_collision(
+                canonical_irp_id, node, node_generation, allocation, projection, prior,
+            );
             return (nt_status::NtStatus::OBJECT_NAME_COLLISION.raw(), 0, 0);
         }
         let Some(exec) = (unsafe {
@@ -2845,8 +2870,11 @@ fn register_projected_packet(
             Ok(ticket) => ticket,
             Err(SourceIrpLedgerError::Exhausted) =>
                 return (STATUS_INSUFFICIENT_RESOURCES, 0, 0),
-            Err(SourceIrpLedgerError::AlreadyLive) =>
-                return (nt_status::NtStatus::OBJECT_NAME_COLLISION.raw(), 0, 0),
+            Err(SourceIrpLedgerError::AlreadyLive) => {
+                trace_projected_registration_collision(canonical_irp_id, node, node_generation,
+                    allocation, None, ledger().registered(allocation.owner, allocation.domain, raw_irp));
+                return (nt_status::NtStatus::OBJECT_NAME_COLLISION.raw(), 0, 0);
+            }
             Err(_) => return (STATUS_INVALID_PARAMETER, 0, 0),
         };
         let source = match SourceIrpForwardIdentity::new(ticket, allocation) {
