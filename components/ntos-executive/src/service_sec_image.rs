@@ -6636,7 +6636,8 @@ unsafe fn service_receive_child_fault(
             }
             // A routed source that is not ready would make Direct residency dispatch a READ
             // that can return Pending. Own it first; a ready or local page stays inline.
-            if crate::receive_child_pagein::deferral_admitted()
+            let deferral_refusal = crate::receive_child_pagein::deferral_refusal();
+            if deferral_refusal.is_none()
                 && crate::native_image_pagein_work::submit_receive_child(
                     handler, binding, observed.child, observed.parent,
                     image.page, image.access, image.observation,
@@ -6644,17 +6645,23 @@ unsafe fn service_receive_child_fault(
             {
                 return Ok(ReceiveChildFaultOutcome::PageInOwned);
             }
-            match handler.service_native_image_page_residency(
+            let resident = handler.service_native_image_page_residency(
                 binding.pi,
                 image.page,
                 image.access,
                 image.observation,
-            ).map_err(served(Capture::NativeImage))? {
+            ).and_then(|resident| match resident {
                 Some(()) => Ok(()),
                 None => service_legacy_image_page_residency(
                     handler, binding.pi, image.page, image.access, image.observation,
-                ).map_err(served(Capture::NativeImage)),
-            }.map(|()| ReceiveChildFaultOutcome::Serviced)
+                ),
+            });
+            resident.map(|()| ReceiveChildFaultOutcome::Serviced).map_err(|status| {
+                crate::receive_child_pagein::trace_inline_fault_failure(
+                    deferral_refusal, binding.badge, observed.child.reply(), image.page, status,
+                );
+                served(Capture::NativeImage)(status)
+            })
         }
     }
 }
