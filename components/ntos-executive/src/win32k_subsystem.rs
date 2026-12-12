@@ -1346,6 +1346,8 @@ pub const SSN_NT_USER_INITIALIZE: u64 = 0x10FA;
 pub const SSN_NT_USER_INITIALIZE_REAL: u64 = 0x125A;
 /// Pinned LiberNT win32u service number used by Explorer during Start-menu dispatch.
 pub const SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT: u64 = 0x12EE;
+/// Pinned LiberNT GDI text extent service with staged client outputs.
+pub(crate) const SSN_NT_GDI_GET_TEXT_EXTENT_EX_W: u64 = 0x11D9;
 
 /// A bounded native receipt for the video imports reached by real NtUserInitialize.
 /// The shared dispatch identity and attached client distinguish a returned child call
@@ -1376,6 +1378,14 @@ unsafe fn trace_selected_win32k_return(
         // observer QueryWindow Busy flood. This is a diagnostic, not authority.
         if DPI_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24 { return; }
         b"[dpi-awareness-return] phase=".as_slice()
+    } else if ssn == SSN_NT_GDI_GET_TEXT_EXTENT_EX_W && phase == b"terminal" {
+        static TEXT_EXTENT_PUBLISHED: AtomicU64 = AtomicU64::new(0);
+        static TEXT_EXTENT_UNPUBLISHED: AtomicU64 = AtomicU64::new(0);
+        let counter = if published { &TEXT_EXTENT_PUBLISHED } else { &TEXT_EXTENT_UNPUBLISHED };
+        if counter.fetch_add(1, Ordering::Relaxed) >= 24 {
+            return;
+        }
+        b"[text-extent-return] phase=".as_slice()
     } else {
         return;
     };

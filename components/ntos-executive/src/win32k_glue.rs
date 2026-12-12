@@ -7904,16 +7904,23 @@ fn capture_win32k_dispatch_return(
     let outcome = receipt
         .ok_or(nt_user_callback::DispatchReturnError::Incomplete)
         .and_then(|receipt| receipt.authenticate(dispatch_id, ssn, result, completed));
-    if outcome.is_err()
-        && matches!(ssn, 0x1008 | win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT | win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL)
-    {
-        static WIN32K_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
-        static DPI_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
-        let ordinal = if ssn == win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT {
-            DPI_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed)
-        } else {
-            WIN32K_RETURN_REFUSALS.fetch_add(1, Ordering::Relaxed)
-        };
+    let trace_counter = match ssn {
+        0x1008 | win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL => {
+            static WIN32K_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+            Some(&WIN32K_RETURN_REFUSALS)
+        }
+        win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT => {
+            static DPI_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+            Some(&DPI_RETURN_REFUSALS)
+        }
+        win32k_subsystem::SSN_NT_GDI_GET_TEXT_EXTENT_EX_W if completed => {
+            static TEXT_EXTENT_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+            Some(&TEXT_EXTENT_RETURN_REFUSALS)
+        }
+        _ => None,
+    };
+    if let Some(counter) = trace_counter.filter(|_| outcome.is_err()) {
+        let ordinal = counter.fetch_add(1, Ordering::Relaxed);
         if ordinal < 32 {
             use core::fmt::Write;
             let mut record = nt_printf::record::RecordBuffer::<320>::new();
