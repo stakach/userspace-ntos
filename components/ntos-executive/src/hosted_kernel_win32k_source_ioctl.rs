@@ -2078,15 +2078,25 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         // Only a direct inline terminal restores before waking. Pending requests and kernel
         // jobs have already sent their Reply and must first prove its acknowledgement.
         let before_wake = !work.reply_entered && !work.pending && work.kernel_job_owner.is_none();
+        // The binding query can fail before the Reply is entered. Leave the page parked and
+        // retain the published packet and terminal receipt for the next exact attempt.
+        let stopped = before_wake && runtime::retained_service_owner_stopped(
+            work.route, work.dispatch, work.reply, work.token,
+        );
+        let wake = if before_wake && !stopped {
+            runtime::prepare_direct_service_reply(work.route, work.dispatch, work.reply, work.token)
+        } else {
+            None
+        };
         if !work.terminal_acknowledged || !work.resources_committed
-            || work.discarding || work.cancellation_terminal
+            || work.discarding || work.cancellation_terminal || stopped
             || (!before_wake && !work.reply_acked)
             || (before_wake && (work.reply_acked || !work.packet_prepared
-                || work.packet_lease.is_some() || work.terminal.is_none()
-                || runtime::retained_service_owner_stopped(
-                    work.route, work.dispatch, work.reply, work.token)))
+                || work.packet_lease.is_some() || work.terminal.is_none()))
         {
             work.indeterminate = true;
+        } else if before_wake && wake.is_none() {
+            // The original Reply, packet and terminal all remain owned. No page was taken.
         } else if work.kernel_job_owner.is_some() {
             // The kernel-job runner owns the page on its stack. Keep this Work and its
             // validated ACK until that exact runner restores the page and retires it.
@@ -2099,9 +2109,12 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
             ) {
                 crate::service_sec_image::direct_source_page::DirectSourcePageHandoff::Applied => {
                     work.awaiting_page_handoff = false;
-                    if before_wake {
+                    if let Some(wake) = wake {
                         let (status, _) = work.terminal.expect("checked inline terminal");
-                        work.wake_published_reply(status);
+                        // The page is active and the preflight names this exact physical Reply.
+                        // An uncertain send cannot return the page or authorize a retry.
+                        work.reply_entered = true;
+                        let _ = runtime::wake_prepared_service(wake, status as i32);
                     } else {
                         done = work.retire();
                     }

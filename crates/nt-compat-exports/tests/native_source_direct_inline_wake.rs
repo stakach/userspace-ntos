@@ -77,7 +77,7 @@ use std::cell::RefCell;
 const STATUS_PENDING: i32 = 259;
 #[derive(Default)]
 struct Probe {
-    busy: bool, fenced: bool, ack: bool, pool_busy: bool, stopped: bool,
+    busy: bool, fenced: bool, ack: bool, pool_busy: bool, stopped: bool, binding_unavailable: bool,
     copies: usize, restores: usize, wakes: usize, page: u64, page_at_wake: u64,
     receipt: Option<[u64; 4]>,
 }
@@ -100,9 +100,20 @@ mod win32k_subsystem {
 }
 mod runtime {
     pub fn retained_service_owner_stopped(_:u64, _:u64, _:u64, _:u64) -> bool { crate::probe(|p| p.stopped) }
+    pub struct Prepared([u64; 4]);
+    pub fn prepare_direct_service_reply(route:u64, dispatch:u64, reply:u64, token:u64)
+        -> Option<Prepared>
+    {
+        crate::probe(|p| (!p.binding_unavailable).then_some(Prepared([route, dispatch, reply, token])))
+    }
+    pub fn wake_prepared_service(prepared: Prepared, status: i32) {
+        let [route, dispatch, reply, token] = prepared.0;
+        wake_service(route, dispatch, reply, token, status);
+    }
     pub fn wake_service(route:u64, dispatch:u64, reply:u64, token:u64, status:i32) {
         assert_eq!((route, dispatch, reply, token), (42, 458488, 82159, 8577));
         crate::probe(|p| {
+            if p.binding_unavailable { return; } // The binding query refused before native Reply.
             assert_eq!(p.copies, 1);
             p.wakes += 1;
             p.page_at_wake = p.page;
@@ -219,6 +230,22 @@ fn stopped_provider_cannot_be_woken_on_a_busy_retry() {
     assert!(!drive(&mut work));
     assert!(work.terminal_ack_receipt.is_some());
     probe(|p| assert_eq!((p.restores, p.wakes), (0, 0)));
+}
+
+#[test]
+fn retryable_binding_query_does_not_take_the_shared_page() {
+    let mut work = Work::new();
+    probe(|p| p.binding_unavailable = true);
+    assert!(!drive(&mut work));
+    probe(|p| {
+        assert_eq!((p.copies, p.restores, p.wakes), (1, 0, 0));
+        p.binding_unavailable = false;
+    });
+    assert!(work.terminal_ack_receipt.is_some() && !work.reply_entered);
+    assert!(!drive(&mut work));
+    probe(|p| p.ack = true);
+    assert!(drive(&mut work));
+    probe(|p| assert_eq!((p.copies, p.restores, p.wakes), (1, 1, 1)));
 }
 
 #[test]
