@@ -863,6 +863,9 @@ impl HostedAddDeviceContinuation {
             .map_err(|(_, step)| step)
     }
 
+    // This is a separate transaction turn. Keep its pump and restore temporaries
+    // out of the enclosing batch's frame.
+    #[inline(never)]
     pub(crate) unsafe fn resume(mut self) -> HostedAddDeviceProgress {
         let key = self.retained.key();
         if let Ok(owners) = self.retained.owners_mut(key) {
