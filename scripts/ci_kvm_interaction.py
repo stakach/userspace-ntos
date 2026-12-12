@@ -448,6 +448,7 @@ class InteractionRunner:
         self._search_focus_absent = 0
         self._search_focus_retry_deadline = None
         self._pending_foreground_transient = None
+        self._foreground_transient_used = False
         self._foreground_transient_probes = 0
         self.query_focus_absent = 0
         self._rearmed = False
@@ -997,7 +998,8 @@ class InteractionRunner:
                 else:
                     self._rearm_search_sequence(
                         frame, "search-focus" if menu.passed else "start-menu",
-                        "foreground startup console visually cleared", close_menu=False)
+                        "foreground startup console visually cleared", close_menu=False,
+                        foreground_clearance=True)
                 self._rearmed = False  # this pending branch already stops advance
             elif captured_at >= deadline:
                 raise RuntimeError("foreground console remained through 180-second wait")
@@ -1035,16 +1037,17 @@ class InteractionRunner:
               or menu.error not in ("Start search click point covered",
                                     "Start menu search box not visible")):
             return False
-        if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
-            raise RuntimeError("second foreground console takeover after bounded rearm")
         if self._pending_foreground_transient is not None:
             raise RuntimeError("foreground console wait already active")
+        if self._foreground_transient_used:
+            raise RuntimeError("second foreground console takeover after bounded wait")
         if "foreground-console-cleared" not in self.checks:
             raise RuntimeError("foreground console has no visual clearance check")
         deadline = self.clock() + FOREGROUND_TRANSIENT_SECONDS
         self._record({"event": "foreground-console", "step": self.index + 1,
                       "file": frame, "image_sha256": menu.image_sha256,
                       "ocr_text": menu.ocr_text, "wait_deadline": deadline})
+        self._foreground_transient_used = True
         self._pending_foreground_transient = (frame, menu.image_sha256,
                                               deadline, self.index)
         self._foreground_transient_probes = 0
@@ -1052,8 +1055,11 @@ class InteractionRunner:
         self._rearmed = True
         return True
 
-    def _rearm_search_sequence(self, frame, restart_at, reason, *, close_menu):
-        if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
+    def _rearm_search_sequence(self, frame, restart_at, reason, *, close_menu,
+                               foreground_clearance=False):
+        # Only the single independently proved console clearance can follow
+        # a generic scene rearm made before that console painted its title.
+        if not foreground_clearance and self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
             raise RuntimeError("search target disappeared after bounded rearm")
         start = next((index for index, step in enumerate(self.script.steps)
                       if step.name == restart_at), None)
@@ -1112,7 +1118,7 @@ class InteractionRunner:
         # startup script's output identifies the unrelated console after launch.
         if (step.name != "command-prompt" or proof.fatal
                 or completed_at >= self.step_deadline
-                or self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS
+                or self._foreground_transient_used
                 or START_CONSOLE_TITLE.search(proof.ocr_text) is None
                 or re.search(r"\bAPPLAUNCH[_ ]DONE\b", proof.ocr_text) is None):
             return False

@@ -902,6 +902,7 @@ class RecordedSearchFocusLossTests(unittest.TestCase):
                             "foreground-console-cleared": lambda *_args: VisualProof(False)})
                 runner.index = 1
                 runner.search_result_rearms = rearms
+                runner._foreground_transient_used = bool(rearms)
                 frame = "captured-probe.ppm"
                 if expected_error:
                     with self.assertRaisesRegex(RuntimeError, expected_error):
@@ -1333,6 +1334,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
             runner.index = next(i for i, step in enumerate(script.steps)
                                 if step.name == "command-prompt")
             runner.acted = True
+            runner.search_result_rearms = 1  # Earlier untyped menu repair.
             runner.step_started_at, runner.step_deadline, runner.next_at = 0, 120, 0
             runner.advance(0)
             self.assertIsNone(runner._pending_foreground_transient)
@@ -1343,13 +1345,13 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
             self.assertIsNotNone(runner._pending_foreground_transient)
             self.assertEqual(runner._pending_foreground_transient[:2],
                              (captured[-1], digests["app-launch-done"]))
-            self.assertEqual(runner.search_result_rearms, 0)
+            self.assertEqual(runner.search_result_rearms, 1)
             self.assertEqual(events, [])
 
             clock[0] = runner.next_at
             runner.advance(clock[0])
             self.assertIsNone(runner._pending_foreground_transient)
-            self.assertEqual(runner.search_result_rearms, 1)
+            self.assertEqual(runner.search_result_rearms, 2)
             self.assertEqual(script.steps[runner.index].name, "start-menu")
             self.assertEqual(events, [])
 
@@ -1448,10 +1450,11 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                                                VisualProof(False),
                                        })
             runner.index = 5
+            runner.search_result_rearms = 1
             self.assertFalse(runner._search_result_visible(frame.name))
             runner._rearm_command_prompt_search(frame.name)
             self.assertEqual(runner.index, 5)
-            self.assertEqual(runner.search_result_rearms, 0)
+            self.assertEqual(runner.search_result_rearms, 1)
             self.assertEqual(runner._pending_foreground_transient[:2], (frame.name, digest))
             self.assertEqual(emitted, [])
 
