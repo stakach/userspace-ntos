@@ -213,7 +213,7 @@ pub(crate) use component_scheduler::{
 pub(crate) use component_scheduler::DeferredRunningLane;
 pub(crate) use component_scheduler::{note_root_scheduler_service, scheduler_service_epoch};
 pub(crate) use component_scheduler::{
-    run_queued_callback_step, QueuedCallbackStep, QueuedCallbackStepResult,
+    run_provider_pump_step, ProviderPumpStep, ProviderPumpStepResult,
 };
 pub(crate) use component_scheduler::handoff_exact_component_once;
 pub(crate) use component_scheduler::{HostedPumpRestore, retain_root_nested_service,

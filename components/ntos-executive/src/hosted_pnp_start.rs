@@ -618,7 +618,7 @@ impl OwnedHostedPnpStartBatch {
 
     /// Observe one exact retained parent. The low census bits retain their earlier meaning;
     /// bit 7 is its own physical wake, 8 a CONNECT child, 9 the upper-filter owner and 10 a
-    /// CONNECT whose every pump is quarantined.
+    /// CONNECT whose every pump is quarantined and 11 a provider owed scheduler service.
     pub(crate) fn root_add_device_observation(&self)
         -> Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>
     {
@@ -634,6 +634,7 @@ impl OwnedHostedPnpStartBatch {
                     child_recorded: pending.child_step_recorded,
                     retry_parent: pending.continuation.retry_without_new_child(),
                     awaiting_own_wake: pending.continuation.awaiting_own_wake(),
+                    awaits_root_scheduler_service: pending.continuation.awaits_root_scheduler_service(),
                     awaiting_connect: connect != driver_launch::ConnectOccupancy::Vacant,
                     connect_hung: matches!(connect, driver_launch::ConnectOccupancy::Quarantined(_)),
                 }, pending.devnode_index == cursor, true)
@@ -647,6 +648,7 @@ impl OwnedHostedPnpStartBatch {
                     child_recorded: pending.child_step_recorded,
                     retry_parent: pending.continuation.retry_without_new_child(),
                     awaiting_own_wake: pending.continuation.awaiting_own_wake(),
+                    awaits_root_scheduler_service: pending.continuation.awaits_root_scheduler_service(),
                     awaiting_connect: connect != driver_launch::ConnectOccupancy::Vacant,
                     connect_hung: matches!(connect, driver_launch::ConnectOccupancy::Quarantined(_)),
                 }, pending.devnode_index == cursor, false)
@@ -660,7 +662,8 @@ impl OwnedHostedPnpStartBatch {
             | (u64::from(facts.awaiting_own_wake) << 7)
             | (u64::from(facts.awaiting_connect) << 8)
             | (u64::from(upper) << 9)
-            | (u64::from(facts.connect_hung) << 10);
+            | (u64::from(facts.connect_hung) << 10)
+            | (u64::from(facts.awaits_root_scheduler_service) << 11);
         let disposition = if at_cursor {
             parked_add_device_disposition(ParkedAddDeviceReadiness {
                 child_ready: !facts.child_recorded && facts.child_ready,

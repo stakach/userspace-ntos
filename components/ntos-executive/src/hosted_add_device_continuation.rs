@@ -113,11 +113,18 @@ impl AddDeviceBanks {
     pub(super) fn held(&self) -> bool { self.ticket.is_some() }
 }
 
+enum AddDeviceStepAdmission {
+    Ready,
+    AwaitMemberRelease(u64),
+    Fenced,
+}
+
 /// The native AddDevice request has one dispatch page and one physical Reply. A yielded pump
 /// owns the Reply here; its caller keeps this with both leased pages and rollback transaction.
 pub(super) struct AddDevicePumpContinuation {
     pump: Option<component_scheduler::HostedPumpRestore>,
     child_step: Option<crate::service_sec_image::NestedChildStep>,
+    admission: AddDeviceStepAdmission,
     instance_index: usize,
     shared_va: u64,
     driver_object: u64,
@@ -146,7 +153,8 @@ pub(super) unsafe fn dispatch_pdo_projection_progress(
     };
     let pump = component_scheduler::hosted_component_pump_with_caller_add_device_child_work(&ch, caller);
     AddDevicePumpContinuation {
-        pump: Some(pump), child_step: None, instance_index: projection_instance,
+        pump: Some(pump), child_step: None, admission: AddDeviceStepAdmission::Ready,
+        instance_index: projection_instance,
         shared_va: sh, driver_object: 0, pdo_object: 0, projection: true,
     }.into_progress()
 }
@@ -160,11 +168,16 @@ pub(super) enum AddDevicePumpProgress {
 
 impl AddDevicePumpContinuation {
     pub(super) fn child_work_ready(&self) -> bool {
-        self.child_step.is_none()
+        matches!(self.admission, AddDeviceStepAdmission::Ready) && self.child_step.is_none()
             && matches!(self.pump, Some(component_scheduler::HostedPumpRestore::ChildWorkReady { .. }))
     }
 
     pub(super) fn retry_without_new_child(&self) -> bool {
+        match self.admission {
+            AddDeviceStepAdmission::Fenced => return false,
+            AddDeviceStepAdmission::AwaitMemberRelease(_) => return true,
+            AddDeviceStepAdmission::Ready => {}
+        }
         self.child_step.is_some()
             || self.pump.as_ref()
                 .is_some_and(component_scheduler::HostedPumpRestore::retryable_continuation)
@@ -172,8 +185,20 @@ impl AddDevicePumpContinuation {
                 Some(component_scheduler::HostedPumpRestore::Retained { retryable: true, .. }))
     }
 
+    pub(super) fn awaits_root_scheduler_service(&self) -> bool {
+        matches!(self.admission, AddDeviceStepAdmission::Ready)
+            && self.pump.as_ref().is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service)
+    }
+
     pub(super) fn awaiting_own_wake(&self) -> bool {
-        self.pump.as_ref().is_some_and(component_scheduler::HostedPumpRestore::awaiting_own_wake)
+        match self.admission {
+            AddDeviceStepAdmission::AwaitMemberRelease(epoch) =>
+                crate::executor::member_release_epoch() == epoch,
+            AddDeviceStepAdmission::Fenced => false,
+            AddDeviceStepAdmission::Ready =>
+                self.awaits_root_scheduler_service() || self.pump.as_ref()
+                    .is_some_and(component_scheduler::HostedPumpRestore::awaiting_own_wake),
+        }
     }
 
     pub(super) fn record_child_step(
@@ -185,7 +210,26 @@ impl AddDevicePumpContinuation {
         Ok(())
     }
 
+    fn restore_unrun_step(&mut self, unrun: component_scheduler::ProviderPumpStep) {
+        let component_scheduler::ProviderPumpStep { pump, step } = unrun;
+        self.pump = Some(pump);
+        self.child_step = step;
+    }
+
     pub(super) unsafe fn resume(mut self) -> AddDevicePumpProgress {
+        match self.admission {
+            AddDeviceStepAdmission::Fenced => return AddDevicePumpProgress::RetainedRefusal(self),
+            AddDeviceStepAdmission::AwaitMemberRelease(epoch) => {
+                if crate::executor::member_release_epoch() == epoch {
+                    return AddDevicePumpProgress::RetainedRefusal(self);
+                }
+                self.admission = AddDeviceStepAdmission::Ready;
+            }
+            AddDeviceStepAdmission::Ready => {}
+        }
+        if self.awaits_root_scheduler_service() {
+            return AddDevicePumpProgress::RetainedRefusal(self);
+        }
         let Some(pump) = self.pump.take() else {
             return AddDevicePumpProgress::RetainedRefusal(self);
         };
@@ -196,31 +240,53 @@ impl AddDevicePumpContinuation {
             component_scheduler::HostedPumpRestore::SchedulerYieldRetained(_) => 5,
             _ => 4,
         });
-        let next = match pump {
+        let member_step = match pump {
             component_scheduler::HostedPumpRestore::ChildWorkReady { .. } => {
                 let Some(step) = self.child_step.take() else {
                     self.pump = Some(pump);
                     return AddDevicePumpProgress::RetainedRefusal(self);
                 };
-                match component_scheduler::resume_child_work(pump, step) {
-                    Ok(next) => next,
-                    Err((pump, step)) => {
-                        self.pump = Some(pump);
-                        self.child_step = Some(step);
-                        return AddDevicePumpProgress::RetainedRefusal(self);
-                    }
+                Some(component_scheduler::ProviderPumpStep { pump, step: Some(step) })
+            }
+            pump if pump.retryable_continuation() =>
+                Some(component_scheduler::ProviderPumpStep { pump, step: None }),
+            component_scheduler::HostedPumpRestore::Retained { retryable: true, .. } => {
+                self.pump = Some(component_scheduler::retry_retained_add_device_restore(pump));
+                None
+            }
+            other => {
+                self.pump = Some(other);
+                None
+            }
+        };
+        if let Some(step) = member_step {
+            use crate::service_sec_image::ProviderPumpStepTurn as StepTurn;
+            let release = crate::executor::member_release_epoch();
+            match crate::service_sec_image::run_add_device_step_turn(step) {
+                StepTurn::Ran(Ok(next)) => self.pump = Some(next),
+                StepTurn::Ran(Err((pump, step))) => {
+                    self.restore_unrun_step(component_scheduler::ProviderPumpStep {
+                        pump, step: Some(step),
+                    });
+                    return AddDevicePumpProgress::RetainedRefusal(self);
+                }
+                StepTurn::NoMember(unrun) => {
+                    self.restore_unrun_step(unrun);
+                    self.admission = AddDeviceStepAdmission::AwaitMemberRelease(release);
+                    return AddDevicePumpProgress::RetainedRefusal(self);
+                }
+                StepTurn::Refused(unrun) => {
+                    self.restore_unrun_step(unrun);
+                    self.admission = AddDeviceStepAdmission::Fenced;
+                    return AddDevicePumpProgress::RetainedRefusal(self);
+                }
+                StepTurn::Lost => {
+                    // The called member still owns the step. Keep the transaction fenced.
+                    self.admission = AddDeviceStepAdmission::Fenced;
+                    return AddDevicePumpProgress::RetainedRefusal(self);
                 }
             }
-            pump if pump.retryable_continuation() => component_scheduler::retry_child_work(pump),
-            component_scheduler::HostedPumpRestore::Retained {
-                result, key, ticket, retryable: true,
-            } => component_scheduler::retry_retained_add_device_restore(
-                component_scheduler::HostedPumpRestore::Retained {
-                    result, key, ticket, retryable: true,
-                }),
-            other => other,
-        };
-        self.pump = Some(next);
+        }
         let detail = match self.pump.as_ref() {
             Some(component_scheduler::HostedPumpRestore::Restored(result)) =>
                 1 | (u64::from(result.completed) << 8),
@@ -300,7 +366,8 @@ pub(super) unsafe fn dispatch_class_lower_alias_progress(
         &ch, caller,
     );
     AddDevicePumpContinuation {
-        pump: Some(pump), child_step: None, instance_index: class_instance,
+        pump: Some(pump), child_step: None, admission: AddDeviceStepAdmission::Ready,
+        instance_index: class_instance,
         shared_va: sh, driver_object: 0, pdo_object: prepared.pdo_object,
         projection: true,
     }.into_progress()
@@ -378,7 +445,7 @@ pub(super) unsafe fn dispatch_add_device_for_instance_progress(
     };
     let pump = component_scheduler::hosted_component_pump_with_caller_add_device_child_work(&ch, caller);
     AddDevicePumpContinuation {
-        pump: Some(pump), child_step: None,
+        pump: Some(pump), child_step: None, admission: AddDeviceStepAdmission::Ready,
         instance_index: pump_index, shared_va: sh, driver_object, pdo_object,
         projection: false,
     }.into_progress()
@@ -679,6 +746,12 @@ impl HostedAddDeviceContinuation {
                 || owners.commit_retry.is_some()
                 || owners.pump.as_ref()
                     .is_some_and(AddDevicePumpContinuation::retry_without_new_child))
+    }
+
+    pub(crate) fn awaits_root_scheduler_service(&self) -> bool {
+        self.retained.owners(self.retained.key()).ok()
+            .and_then(|owners| owners.pump.as_ref())
+            .is_some_and(AddDevicePumpContinuation::awaits_root_scheduler_service)
     }
 
     pub(crate) fn awaiting_own_wake(&self) -> bool {

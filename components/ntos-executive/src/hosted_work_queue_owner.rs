@@ -1134,10 +1134,10 @@ unsafe fn refuse_terminal(
 /// and report `progress`. A row that no longer takes it is an orphan, a named stop.
 unsafe fn restore_unrun_step(
     selector: QueuedCallbackSelector,
-    unrun: component_scheduler::QueuedCallbackStep,
+    unrun: component_scheduler::ProviderPumpStep,
     progress: QueuedCallbackProgress,
 ) -> QueuedCallbackProgress {
-    let component_scheduler::QueuedCallbackStep { mut pump, step } = unrun;
+    let component_scheduler::ProviderPumpStep { mut pump, step } = unrun;
     if let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
         .get_mut(selector.claim.index).and_then(Option::as_mut)
     {
@@ -1201,14 +1201,14 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
         let Some(step) = step else { return retain_result(selector, pump); };
         Some(step)
     };
-    use crate::service_sec_image::QueuedCallbackStepTurn as StepTurn;
+    use crate::service_sec_image::ProviderPumpStepTurn as StepTurn;
     let next = match crate::service_sec_image::run_queued_callback_step_turn(
-        component_scheduler::QueuedCallbackStep { pump, step },
+        component_scheduler::ProviderPumpStep { pump, step },
     ) {
         StepTurn::Ran(Ok(next)) => next,
         StepTurn::Ran(Err((pump, step))) => {
             return restore_unrun_step(selector,
-                component_scheduler::QueuedCallbackStep { pump, step: Some(step) },
+                component_scheduler::ProviderPumpStep { pump, step: Some(step) },
                 QueuedCallbackProgress::Blocked);
         }
         StepTurn::NoMember(unrun) =>

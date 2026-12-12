@@ -447,6 +447,7 @@ pub(super) unsafe fn maintain(
     // settle any inner CONNECT, then resume that same batch before general redrives.
     // The sealed child step is deposited before any subsequent batch borrow.
     let mut root_event_consumed = rescan;
+    let mut add_device_service_steps = 0;
     if !root_event_consumed && parked_turn_snapshot().queued_callback_exclusive
         && (badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0)
     {
@@ -938,6 +939,29 @@ pub(super) unsafe fn maintain(
             | (u64::from(awaiting_connect_child) << 1)
             | (u64::from(ran_child) << 2));
         let add_device_decision = root_add_device_disposition(&nt_handler, reservation);
+        if !awaiting_connect_child && matches!(add_device_decision,
+            Some((nt_driver_start::ParkedAddDeviceDisposition::AwaitRootSchedulerService, _)))
+        {
+            // The batch and its Reply stay parked. Complete the member's owed scheduler
+            // service here, after the batch drive released its borrows.
+            if add_device_service_steps == 8 {
+                lp.ingress.parked_turns.note_budget_remaining();
+            } else {
+                let sample = {
+                    let scope = crate::driver_launch::ComponentSchedulerScope::enter();
+                    scope.service_irq_yield(0).ok()
+                };
+                let advanced = nt_component_suspension::queued_callback_service_epoch_advances(
+                    sample.is_some(), false, sample.is_some_and(|sample| !sample.is_empty()),
+                    add_device_service_steps == 0,
+                );
+                add_device_service_steps += 1;
+                if advanced {
+                    crate::driver_launch::note_root_scheduler_service();
+                    continue 'queued_callback_settlement;
+                }
+            }
+        }
         trace_connect_add_device_boundary(5,
             add_device_decision.map_or(0, |(_, bits)| bits));
         trace_connect_add_device_boundary(6,

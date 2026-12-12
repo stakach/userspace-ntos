@@ -58,7 +58,7 @@ fn the_queue_owner_never_runs_the_provider_step_on_root() {
         ],
     );
     // The only provider step the member runs is the scheduler's own, with no queue state.
-    let step = body_of(SCHEDULER, "pub(crate) unsafe fn run_queued_callback_step(");
+    let step = body_of(SCHEDULER, "pub(crate) unsafe fn run_provider_pump_step(");
     assert!(step.contains("retry_child_work(pump)"));
     assert!(step.contains("resume_child_work(pump, step)"));
     for root_only in ["CLAIMS", "ROOT_RETIREMENT_WATCHES", "require_root", "parked_turns"] {
@@ -76,7 +76,7 @@ fn the_member_runs_exactly_the_posted_queued_callback_step() {
             "take_selector(nonce)",
             "local().turn_park.store(",
             "PumpTurnSelector::QueuedCallback(step) => PumpTurnProgress::QueuedCallback(",
-            "crate::driver_launch::run_queued_callback_step(step)",
+            "crate::driver_launch::run_provider_pump_step(step)",
             "post_progress(nonce, progress)",
         ],
     );

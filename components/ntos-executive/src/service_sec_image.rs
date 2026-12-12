@@ -16023,7 +16023,8 @@ fn trace_add_device_child_wait(stage: &[u8], epoch: u64) {
 }
 
 /// Bounded receipt at the exact root failure decision. Codes: 0 missing exact owner,
-/// 1 child, 2 retry, 3 physical own-wake, 4 CONNECT wait, 5 uncertain, 6 quarantined CONNECT. The census
+/// 1 child, 2 retry, 3 physical own-wake, 4 CONNECT wait, 5 uncertain, 6 quarantined CONNECT,
+/// 7 owed scheduler service. The census
 /// includes the exact Ready cursor and owner kind. Badge/consumed and CONNECT origin
 /// correlate the decision with physical root events and child progress probes.
 fn trace_add_device_failure_decision(
@@ -16043,6 +16044,7 @@ fn trace_add_device_failure_decision(
         Some((Disposition::AwaitConnect, bits)) => (4, bits),
         Some((Disposition::Uncertain, bits)) => (5, bits),
         Some((Disposition::AwaitQuarantinedConnect, bits)) => (6, bits),
+        Some((Disposition::AwaitRootSchedulerService, bits)) => (7, bits),
     };
     print_str(b"[add-device-decision] owner=");
     print_root_add_device_owner(handler, owner);
@@ -16453,27 +16455,55 @@ unsafe fn redrive_recorded_connect_pump_turn(
     }
 }
 
-/// How a queued callback's provider step went as a member turn (#382 T3).
-pub(crate) enum QueuedCallbackStepTurn {
-    Ran(crate::driver_launch::QueuedCallbackStepResult),
+/// Result of handing a provider step to a driver-turn member.
+pub(crate) enum ProviderPumpStepTurn {
+    Ran(crate::driver_launch::ProviderPumpStepResult),
     /// No admissible pool member: the step never ran. A member's release is its wake.
-    NoMember(crate::driver_launch::QueuedCallbackStep),
+    NoMember(crate::driver_launch::ProviderPumpStep),
     /// Refused before the member's Call for another reason, or with no pool: the step never
     /// ran, and it never runs on root's own stack instead.
-    Refused(crate::driver_launch::QueuedCallbackStep),
+    Refused(crate::driver_launch::ProviderPumpStep),
     /// The step was handed to the member and stays there with the kept run.
     Lost,
 }
 
-/// Run one queued callback's provider step as a root turn on a driver-turn member. The step
-/// never runs on root's own stack: an unrun step comes back whole to its queue row.
+#[derive(Clone, Copy)]
+enum ProviderStepOwner {
+    QueuedCallback,
+    AddDevice,
+}
+
+/// Run one queued callback's provider step while root retains the queue row.
 pub(crate) unsafe fn run_queued_callback_step_turn(
-    step: crate::driver_launch::QueuedCallbackStep,
-) -> QueuedCallbackStepTurn {
+    step: crate::driver_launch::ProviderPumpStep,
+) -> ProviderPumpStepTurn {
     static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    run_owned_provider_step(
+        step, ProviderStepOwner::QueuedCallback,
+        b"[executor-turn] queued-callback-refused stage=", &REFUSALS,
+    )
+}
+
+/// Run one AddDevice provider step while root retains the batch and leased pages.
+pub(crate) unsafe fn run_add_device_step_turn(
+    step: crate::driver_launch::ProviderPumpStep,
+) -> ProviderPumpStepTurn {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    run_owned_provider_step(
+        step, ProviderStepOwner::AddDevice,
+        b"[executor-turn] add-device-refused stage=", &REFUSALS,
+    )
+}
+
+unsafe fn run_owned_provider_step(
+    step: crate::driver_launch::ProviderPumpStep,
+    owner_kind: ProviderStepOwner,
+    prefix: &[u8],
+    refusals: &AtomicU64,
+) -> ProviderPumpStepTurn {
     let receipt = |stage: &[u8], status: u64| {
-        if REFUSALS.fetch_add(1, Ordering::Relaxed) < 16 {
-            crate::print_str(b"[executor-turn] queued-callback-refused stage=");
+        if refusals.fetch_add(1, Ordering::Relaxed) < 16 {
+            crate::print_str(prefix);
             crate::print_str(stage);
             crate::print_str(b" status=");
             crate::print_hex_u64(status);
@@ -16484,32 +16514,38 @@ pub(crate) unsafe fn run_queued_callback_step_turn(
     {
         use crate::executor::{PumpTurnError, PumpTurnSelector};
         let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
-        if owner.is_null() {
-            receipt(b"no-pool", 0);
-            return QueuedCallbackStepTurn::Refused(step);
-        }
-        match unsafe { (&mut *owner).run_queued_callback_turn(step) } {
-            Ok(result) => QueuedCallbackStepTurn::Ran(result),
-            Err(PumpTurnError::Unrun {
-                selector: PumpTurnSelector::QueuedCallback(step), failure, no_member,
-            }) => {
-                receipt(failure.stage, failure.status);
-                if no_member { QueuedCallbackStepTurn::NoMember(step) }
-                else { QueuedCallbackStepTurn::Refused(step) }
-            }
-            // Only this turn's own selector is ever handed back; a CONNECT selector names a
-            // recorded row and owns nothing.
-            Err(PumpTurnError::Unrun { failure, .. } | PumpTurnError::Lost(failure)) => {
-                receipt(failure.stage, failure.status);
-                QueuedCallbackStepTurn::Lost
-            }
+        if !owner.is_null() {
+            let probe = unsafe { &mut *owner };
+            let result = match owner_kind {
+                ProviderStepOwner::QueuedCallback => unsafe { probe.run_queued_callback_turn(step) },
+                ProviderStepOwner::AddDevice => unsafe { probe.run_add_device_turn(step) },
+            };
+            return match result {
+                Ok(result) => ProviderPumpStepTurn::Ran(result),
+                Err(PumpTurnError::Unrun { selector, failure, no_member }) => {
+                    receipt(failure.stage, failure.status);
+                    let step = match (owner_kind, selector) {
+                        (ProviderStepOwner::QueuedCallback, PumpTurnSelector::QueuedCallback(step))
+                        | (ProviderStepOwner::AddDevice, PumpTurnSelector::AddDevice(step)) => step,
+                        _ => return ProviderPumpStepTurn::Lost,
+                    };
+                    if no_member {
+                        ProviderPumpStepTurn::NoMember(step)
+                    } else {
+                        ProviderPumpStepTurn::Refused(step)
+                    }
+                }
+                Err(PumpTurnError::Lost(failure)) => {
+                    receipt(failure.stage, failure.status);
+                    ProviderPumpStepTurn::Lost
+                }
+            };
         }
     }
     #[cfg(not(feature = "executor-processor-number-route"))]
-    {
-        receipt(b"no-pool", 0);
-        QueuedCallbackStepTurn::Refused(step)
-    }
+    let _ = owner_kind;
+    receipt(b"no-pool", 0);
+    ProviderPumpStepTurn::Refused(step)
 }
 
 unsafe fn settle_suspended_connect_pumps_inner(

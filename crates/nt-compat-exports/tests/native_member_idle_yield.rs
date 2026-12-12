@@ -14,6 +14,8 @@ const PASS: &str =
     include_str!("../../../components/ntos-executive/src/nested_root_progress.rs");
 const SCHED: &str = include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
 const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor/flow.rs");
+const MAINTENANCE: &str =
+    include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
 const QUEUE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
@@ -168,10 +170,13 @@ fn roots_callback_park_services_before_it_retries_or_blocks() {
             "let received = match receive(",
         ],
     );
-    // Root alone advances the epoch, only from its park.
-    let bumps = [PUMP, SPAWN, FLOW, SCHED, QUEUE, SERVICE].iter()
-        .map(|source| source.matches("note_root_scheduler_service();").count()).sum::<usize>();
-    assert_eq!(bumps, 1);
+    // Only root's two parked-provider paths can advance the epoch.
+    for source in [PUMP, SPAWN, SCHED, QUEUE, SERVICE] {
+        assert!(!source.contains("note_root_scheduler_service();"));
+    }
+    for root in [FLOW, MAINTENANCE] {
+        assert_eq!(root.matches("note_root_scheduler_service();").count(), 1);
+    }
     let awaits = body_of(QUEUE, "pub(crate) unsafe fn queued_callback_awaits_root_service(");
     ordered(awaits, &["same_selector(row, selector)", "HostedPumpRestore::awaits_root_service"]);
     let first = body_of(QUEUE, "pub(crate) unsafe fn queued_callback_first_owed_service(");
@@ -193,7 +198,9 @@ fn a_members_owed_service_completes_only_after_root_serviced() {
         ],
     );
     let owed = body_of(SCHED, "unsafe fn member_service_owed(");
-    ordered(owed, &["runtime::nested::park_current_service()", "service_epoch: if origin == SchedulerYieldOrigin::PhysicalParkRetained {"]);
+    let park = body_of(SCHED, "unsafe fn park_member_scheduler_service(");
+    assert!(park.contains("runtime::nested::park_current_service()"));
+    ordered(owed, &["park_member_scheduler_service()", "service_epoch: if origin == SchedulerYieldOrigin::PhysicalParkRetained {"]);
     assert!(!owed.contains("service_irq_yield"));
     // The retry completes the owed step only once root's epoch moved past the yield. A
     // root-retained yield owes nothing: the member's turn owes its Service step afresh.
@@ -208,33 +215,29 @@ fn a_members_owed_service_completes_only_after_root_serviced() {
             "pending.entered.step = retry_scheduler_yield_restore(pending.entered.step);",
         ],
     );
-    // One predicate: only an owed yield compares root's epoch with its own.
-    assert_eq!(SCHED.matches("self.service_epoch == Some(scheduler_service_epoch())").count(), 1);
-    assert!(SCHED.contains(
-        "matches!(self, Self::SchedulerYieldRetained(pending) if pending.awaits_root_service())"));
-    // KVM 48287752356: only the member's owed service records an epoch. Every yield root
-    // retains owes nothing, so its (possibly running) lane is driven by the next turn.
-    assert_eq!(SCHED.matches("Some(scheduler_service_epoch())").count(), 2,
-        "the owed-service site and the predicate");
-    assert_eq!(
-        SCHED.matches("PendingSchedulerYield {").count(),
-        SCHED.matches("service_epoch: None,").count() + 4,
-        "the struct, its impl, the owed-service site, and the destructure"
-    );
+    let awaits = body_of(SCHED, "    pub(crate) fn awaits_root_service(");
+    assert!(awaits.contains("Self::SchedulerYieldRetained(pending) => pending.awaits_root_service()"));
+    assert!(awaits.contains("Self::ChildWorkPending(pending) => pending.awaits_root_service()"));
+    let deferred = body_of(SCHED, "unsafe fn defer_member_child_scheduler_service(");
+    assert!(deferred.contains("pending.service_epoch = Some(scheduler_service_epoch())"));
+    let source_yields = SCHED.matches("PendingSchedulerYield {").count();
+    // Both PendingChildWorkRestore constructors also begin with no scheduler debt.
+    let empty_yields = SCHED.matches("service_epoch: None,").count() - 2;
+    assert_eq!(source_yields, empty_yields + 4,
+        "the struct, impl, member-owned yield, and destructure contain no explicit None");
 }
 
 #[test]
 fn a_retained_member_park_quarantines_the_exact_pump_without_receive_or_replay() {
     let owed = body_of(SCHED, "unsafe fn member_service_owed(");
-    ordered(owed, &[
+    let park = body_of(SCHED, "unsafe fn park_member_scheduler_service(");
+    ordered(park, &[
         "runtime::nested::park_current_service()",
         "ServiceParkOutcome::Retained(_) =>",
         "(SchedulerYieldStep::Service, SchedulerYieldOrigin::PhysicalParkRetained)",
-        "PendingSchedulerYield {",
-        "entered,",
-        "origin,",
     ]);
-    assert!(!owed.contains("runtime::nested::park_current()"),
+    ordered(owed, &["park_member_scheduler_service()", "PendingSchedulerYield {", "entered,", "origin,"]);
+    assert!(!park.contains("runtime::nested::park_current()"),
         "the lossy park API cannot distinguish no-effect from retained");
     let pending = body_of(SCHED, "impl PendingSchedulerYield {");
     assert!(pending.contains("!matches!(self.origin, SchedulerYieldOrigin::PhysicalParkRetained)"));
