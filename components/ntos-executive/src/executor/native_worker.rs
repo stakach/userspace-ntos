@@ -274,6 +274,7 @@ pub(crate) struct NativeWorkerProbe {
     /// Bounded `[executor-turn] slot/turn=connect/...` receipts printed so far.
     #[cfg(feature = "executor-processor-number-route")]
     turn_receipts: u64,
+    add_device_turn_receipts: u64,
     /// Bounded `[executor-turn-quarantine]` receipts printed so far.
     #[cfg(feature = "executor-processor-number-route")]
     turn_quarantine_receipts: u64,
@@ -335,6 +336,7 @@ impl NativeWorkerProbe {
                 retained_driver_turn_run: None,
                 #[cfg(feature = "executor-processor-number-route")]
                 turn_receipts: 0,
+                add_device_turn_receipts: 0,
                 #[cfg(feature = "executor-processor-number-route")]
                 turn_quarantine_receipts: 0,
                 #[cfg(feature = "executor-processor-number-route")]

@@ -761,17 +761,15 @@ impl NativeWorkerProbe {
     fn turn_receipt(&mut self, index: usize, turn: RootTurn, what: &[u8]) {
         // Earlier CONNECT and callback traffic can exhaust the shared trace budget
         // before the first AddDevice resumes during boot.
-        if turn == RootTurn::AddDevice {
-            static ADD_DEVICE_RECEIPTS: AtomicU64 = AtomicU64::new(0);
-            if ADD_DEVICE_RECEIPTS.fetch_add(1, Ordering::Relaxed) >= 16 {
-                return;
-            }
+        let (receipts, limit) = if turn == RootTurn::AddDevice {
+            (&mut self.add_device_turn_receipts, 16)
         } else {
-            if self.turn_receipts >= TURN_RECEIPT_LIMIT {
-                return;
-            }
-            self.turn_receipts += 1;
+            (&mut self.turn_receipts, TURN_RECEIPT_LIMIT)
+        };
+        if *receipts >= limit {
+            return;
         }
+        *receipts += 1;
         crate::print_str(b"[executor-turn] slot/turn=");
         crate::print_u64(index as u64);
         crate::print_str(b"/");
