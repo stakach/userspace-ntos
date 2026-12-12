@@ -605,6 +605,9 @@ class InteractionRunner:
                                             name, proof.image_sha256)):
                                     self._rearmed = False
                                     break
+                            if self._rearm_after_startup_console(step, name, proof, completed_at):
+                                self._rearmed = False
+                                break
                             if self._rearm_lost_start(step, name, proof, completed_at):
                                 self._rearmed = False
                                 break
@@ -1103,6 +1106,25 @@ class InteractionRunner:
         if step.name == "start-menu" and self.start_attempts > 1:
             prefix += f"-start-attempt-{self.start_attempts}"
         return prefix
+
+    def _rearm_after_startup_console(self, step, frame, proof, completed_at):
+        # A title alone can belong to the requested shell, still opening. The
+        # startup script's output identifies the unrelated console after launch.
+        if (step.name != "command-prompt" or proof.fatal
+                or completed_at >= self.step_deadline
+                or self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS
+                or START_CONSOLE_TITLE.search(proof.ocr_text) is None
+                or re.search(r"\bAPPLAUNCH[_ ]DONE\b", proof.ocr_text) is None):
+            return False
+        check = self.checks.get("foreground-console-present")
+        if check is None:
+            return False
+        self._require_exact_target_frame(proof, frame, "startup console output")
+        surface = check(frame)
+        self._require_exact_target_frame(surface, frame, "startup console surface")
+        if surface.fatal or surface.image_sha256 != proof.image_sha256:
+            raise RuntimeError(surface.error or "startup console surface changed captured frame")
+        return surface.passed and self._begin_foreground_transient(frame, proof.image_sha256)
 
     def _rearm_lost_start(self, step, frame, proof, completed_at):
         if (step.name != "start-menu" or len(step.actions) != 1

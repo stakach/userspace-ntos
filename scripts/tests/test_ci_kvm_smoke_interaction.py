@@ -29,7 +29,7 @@ from scripts.ci_kvm_visual_proof import (VisualProof, contains_search_focus_care
                                          prove_command_prompt_search_result,
                                          prove_hovered_command_prompt_search_result,
                                          prove_pointer_masked_command_prompt_search_result,
-                                         prove_search_focus,
+                                         prove_ready_prompt, prove_search_focus,
                                          prove_same_start_search_surface,
                                          prove_start_menu_search_box)
 
@@ -1296,6 +1296,63 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
 
 
 class RecordedCommandPromptOcclusionTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("tesseract"), "requires screenshot OCR")
+    def test_result_click_recovers_only_from_proved_startup_console(self):
+        # A titled window alone could be the intended shell opening normally.
+        fixture = Path(__file__).parent / "fixtures" / "startup_console_after_result_48914186772"
+        digests = {
+            "title-only": "30b6cc6bb3d746ea701eb89b1327decdb56a892078e3ef460a3945edc6804333",
+            "app-launch-done": "f53fce5a76e6e3efe2c6cd68c17a7a6cc17cb56322b442d236d3a506a4990e36",
+            "desktop-cleared": "e58473f92276be1f9885ce6b967ce5b429fda27b1fb3445eb4d3c689388b419d",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frames = iter(digests)
+            events = []
+            captured = []
+            clock = [0.0]
+
+            def capture(name):
+                role = next(frames)
+                data = gzip.decompress((fixture / f"{role}.ppm.gz").read_bytes())
+                self.assertEqual(hashlib.sha256(data).hexdigest(), digests[role])
+                captured.append(name)
+                (root / name).write_bytes(data)
+
+            script = load_script(DEFAULT_SCRIPT)
+            runner = InteractionRunner(
+                script, events.append, capture, root / "interaction.jsonl",
+                clock=lambda: clock[0],
+                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                        "command-prompt": lambda name: prove_ready_prompt(root / name),
+                        "foreground-console-present": lambda name:
+                            prove_foreground_console_present(root / name),
+                        "foreground-console-cleared": lambda before, digest, after:
+                            prove_foreground_console_cleared(root / before, digest, root / after)})
+            runner.arm(0)
+            runner.index = next(i for i, step in enumerate(script.steps)
+                                if step.name == "command-prompt")
+            runner.acted = True
+            runner.step_started_at, runner.step_deadline, runner.next_at = 0, 120, 0
+            runner.advance(0)
+            self.assertIsNone(runner._pending_foreground_transient)
+            self.assertEqual(events, [])
+
+            clock[0] = runner.next_at
+            runner.advance(clock[0])
+            self.assertIsNotNone(runner._pending_foreground_transient)
+            self.assertEqual(runner._pending_foreground_transient[:2],
+                             (captured[-1], digests["app-launch-done"]))
+            self.assertEqual(runner.search_result_rearms, 0)
+            self.assertEqual(events, [])
+
+            clock[0] = runner.next_at
+            runner.advance(clock[0])
+            self.assertIsNone(runner._pending_foreground_transient)
+            self.assertEqual(runner.search_result_rearms, 1)
+            self.assertEqual(script.steps[runner.index].name, "start-menu")
+            self.assertEqual(events, [])
+
     @unittest.skipUnless(shutil.which("tesseract"), "requires screenshot OCR")
     def test_lost_edit_waits_for_the_recorded_startup_console_title(self):
         # Boot 2 of 48903684465 lost the verified edit before the startup
