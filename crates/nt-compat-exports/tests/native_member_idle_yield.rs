@@ -158,18 +158,22 @@ fn roots_callback_park_services_before_it_retries_or_blocks() {
         &[
             "let ingress_event = !*root_event_consumed;",
             "*root_event_consumed = true;",
-            "crate::spawn_hosts::service_root_for_parked_callback(permit.0, permit.1)",
-            "queued_callback_first_owed_service(permit.0)",
-            "take_queued_callback_notification_credit(",
-            "let fresh_event = ingress_event || pre_serviced_event;",
-            "queued_callback_service_epoch_advances(",
-            "crate::driver_launch::note_root_scheduler_service();",
+            "service_parked_queued_callback_scheduler(&permit, ingress_event)",
             "if retry && !crate::driver_launch::queued_callback_awaits_root_service(permit.0)",
             "&& queued_child_yield_owns_dispatch(&permit)",
             "prepare_parked_queued_callback_receive(",
             "let received = match receive(",
         ],
     );
+    let scheduler_service = body_of(FLOW, "unsafe fn service_parked_queued_callback_scheduler(");
+    ordered(scheduler_service, &[
+            "crate::spawn_hosts::service_root_for_parked_callback(permit.0, permit.1)",
+            "queued_callback_first_owed_service(permit.0)",
+            "take_queued_callback_notification_credit(",
+            "let fresh_event = ingress_event || pre_serviced_event;",
+            "queued_callback_service_epoch_advances(",
+            "crate::driver_launch::note_root_scheduler_service();",
+    ]);
     // Only root's two parked-provider paths can advance the epoch.
     for source in [PUMP, SPAWN, SCHED, QUEUE, SERVICE] {
         assert!(!source.contains("note_root_scheduler_service();"));
@@ -275,7 +279,7 @@ fn a_row_retrying_into_the_same_yield_reports_a_bounded_stall() {
     ordered(
         resume,
         &[
-            "let same_yield = retry && matches!(next,",
+            "let same_yield = retry && (next.awaits_root_service() || matches!(next,",
             "note_idle_retry(selector, same_yield)",
         ],
     );

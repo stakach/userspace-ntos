@@ -53,7 +53,10 @@ fn the_native_mapping_drives_scheduler_yielded_continuations() {
     let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
     assert!(service.contains("| Progress::SchedulerYielded =>\n            FilePumpTurn::Progressed"));
     let scheduler = include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
-    assert!(scheduler.contains("self.retryable && !self.waiting_on_projection() && !self.waiting_on_execution()")
+    let eligibility = scheduler.split_once("pub(super) fn scheduler_yield_pending(&self)")
+        .unwrap().1.split("\n    }").next().unwrap();
+    assert!(eligibility.contains("self.retryable && !self.awaits_root_service()")
+        && eligibility.contains("&& !self.waiting_on_projection() && !self.waiting_on_execution()")
         && scheduler.contains("&& self.mode == PendingReceiveMode::SchedulerYield"),
         "scheduler yielded work must use eligibility after exact projection and execution ownership checks");
 }

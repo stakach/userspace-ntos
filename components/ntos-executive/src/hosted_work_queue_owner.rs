@@ -1218,8 +1218,8 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
         // The member keeps the pump with its kept run: the row stays resuming.
         StepTurn::Lost => return QueuedCallbackProgress::Blocked,
     };
-    let same_yield = retry && matches!(next,
-        component_scheduler::HostedPumpRestore::SchedulerYieldRetained(_));
+    let same_yield = retry && (next.awaits_root_service() || matches!(next,
+        component_scheduler::HostedPumpRestore::SchedulerYieldRetained(_)));
     let progress = match next {
         component_scheduler::HostedPumpRestore::Restored(pr) =>
             finish_returned_callback(selector, pr),

@@ -34,11 +34,12 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let policy: String = POLICY.lines().filter(|line| !line.starts_with("//!"))
         .map(|line| format!("{line}\n")).collect();
     let fixture = format!(
-        "{SUPPORT}\nmod nt_driver_start {{\n{policy}\n}}\n{}\n{}\n{}\n{}\n{CASES}",
+        "{SUPPORT}\nmod nt_driver_start {{\n{policy}\n}}\n{}\n{}\n{}\n{}\n{}\n{CASES}",
         function("pub(super) unsafe fn parked_turn_call("),
         function("pub(super) unsafe fn park_queued_callback_root_receive("),
         function("pub(super) unsafe fn queued_child_yield_owns_dispatch("),
         function("pub(super) unsafe fn wait_retained_settlement("),
+        function("unsafe fn service_parked_queued_callback_scheduler("),
     );
     let directory = std::env::temp_dir().join(format!(
         "nt-queued-callback-turn-call-{}-{}",
@@ -64,7 +65,7 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued-callback turn Call regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 22 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 24 passed"), "every case ran:\n{stdout}");
 }
 
 
@@ -93,7 +94,9 @@ impl ParkedTurns {
     /// The newest turn is the permit's exact claim.
     fn queued_callback_top(&self) -> Option<u64> { effect("exact-turn"); Some(CALLBACK) }
     fn add_device(&self) -> Option<&()> { state().add_device.then_some(&()) }
-    fn queued_callbacks(&self) -> &[()] { &[] }
+    fn queued_callbacks(&self) -> &[()] {
+        if state().nested_callback { &[()] } else { &[] }
+    }
     /// The wake record's park snapshot (#382 step D), counted apart from the effects.
     fn observe_park(&mut self) { state().parks += 1; }
 }
@@ -129,6 +132,7 @@ struct State {
     unsettled: bool,
     delivery: u8,
     add_device: bool,
+    nested_callback: bool,
     parks: u32,
     held: Option<ParkedTurn>,
     held_defer_refused: bool,
@@ -145,7 +149,8 @@ static EPOCH: AtomicU64 = AtomicU64::new(0);
 static ROW_EPOCH: AtomicU64 = AtomicU64::new(0);
 static STATE: Mutex<State> = Mutex::new(State {
     effects: Vec::new(), win32k_busy: false, owns_volume: false, child_selected: false,
-    can_park: true, unsettled: true, delivery: 1, add_device: false, parks: 0, held: None,
+    can_park: true, unsettled: true, delivery: 1, add_device: false, nested_callback: false,
+    parks: 0, held: None,
     held_defer_refused: false, untouched: false, child_yield: false, root_work: false,
     scheduler_completes: true, idle_retries: 0,
 });
@@ -349,6 +354,7 @@ fn reset(win32k_busy: bool, owns_volume: bool, child_selected: bool) {
     state.unsettled = true;
     state.delivery = 1;
     state.add_device = false;
+    state.nested_callback = false;
     state.held = None;
     state.held_defer_refused = false;
     state.untouched = false;
@@ -657,6 +663,51 @@ fn a_retained_callback_names_why_an_inexact_delivery_stops() {
         assert_eq!(reason, Some(&b"retained-settlement-ingress-owner"[..]));
         assert_eq!(effects, [cause], "the stop names its sub-cause");
     }
+}
+
+/// KVM 48928637961: the i8042 AddDevice held root ingress while a younger callback
+/// owed scheduler service. A recurring empty yield still waits for actual progress.
+#[test]
+fn nested_callback_scheduler_service_runs_before_the_add_device_receive() {
+    reset(false, false, false);
+    {
+        let mut state = state();
+        state.add_device = true;
+        state.nested_callback = true;
+        state.child_yield = true;
+    }
+    ROOT_SERVICES.lock().unwrap().clear();
+    ROW_EPOCH.store(EPOCH.load(Ordering::SeqCst), Ordering::SeqCst);
+    let (result, consumed, reason, effects) = wait_after(0, true, true);
+    assert_eq!((result, consumed, reason), (QueuedCallbackPark::Retry, true, None));
+    assert!(!effects.contains(&"receive"));
+    assert_eq!(ROOT_SERVICES.lock().unwrap().len(), 1);
+    assert!(EPOCH.load(Ordering::SeqCst) > ROW_EPOCH.load(Ordering::SeqCst));
+
+    state().idle_retries = 1;
+    ROW_EPOCH.store(EPOCH.load(Ordering::SeqCst), Ordering::SeqCst);
+    let (result, _, reason, effects) = wait_after(0, true, true);
+    assert_eq!((result, reason), (QueuedCallbackPark::Turn(Turn::Next), None));
+    assert!(effects.ends_with(&["prepare-add-device", "receive"]));
+    assert_eq!(ROOT_SERVICES.lock().unwrap().len(), 2);
+    assert_eq!(EPOCH.load(Ordering::SeqCst), ROW_EPOCH.load(Ordering::SeqCst));
+}
+
+#[test]
+fn nested_callback_scheduler_service_preserves_add_devices_delivered_call() {
+    reset(false, false, false);
+    {
+        let mut state = state();
+        state.add_device = true;
+        state.nested_callback = true;
+        state.child_yield = true;
+    }
+    ROOT_SERVICES.lock().unwrap().clear();
+    ROW_EPOCH.store(EPOCH.load(Ordering::SeqCst), Ordering::SeqCst);
+    let (result, consumed, reason, effects) = wait(1, true);
+    assert_eq!((result, consumed, reason), (QueuedCallbackPark::Admit(ParkedTurn::AddDevice), false, None));
+    assert!(!effects.contains(&"receive"));
+    assert!(ROOT_SERVICES.lock().unwrap().is_empty());
 }
 
 #[test]
