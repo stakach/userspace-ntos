@@ -1756,6 +1756,30 @@ pub(crate) unsafe fn complete_protocol(
     Ok(())
 }
 
+/// Fence one entered exchange. Only a Stop ACK and an unchanged dispatch/Reply let
+/// this path release the scheduler's execution witness. The protocol owner keeps its job.
+pub(crate) unsafe fn quarantine_wall_dispatch(
+    route: PeerRoute,
+    expected_dispatch: LaneDispatchIdentity,
+    expected_reply: u64,
+) -> Result<(), Error> {
+    if dispatch(route)? != expected_dispatch || current_reply(route)? != expected_reply {
+        return Err(Error::PhysicalIdentity);
+    }
+    quarantine(route)?;
+    let owner = owner();
+    let installation = owner.installations.iter().find(|row| row.route() == route)
+        .ok_or(Error::UnknownPeer)?;
+    installation
+        .quarantine_stopped_dispatch(
+            owner.peers.as_ref().expect("ready peers"),
+            lanes(),
+            expected_dispatch,
+            expected_reply,
+        )
+        .map_err(|error| retirement::failure("quarantine-stopped-dispatch", error))
+}
+
 /// Stop once and retain all remaining cancellation, Reply and alias obligations. This is not
 /// deletion or a successful drain proof; uncertain stop remains entered in PeerInstallation.
 pub(crate) unsafe fn quarantine(route: PeerRoute) -> Result<(), Error> {

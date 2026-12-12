@@ -62549,7 +62549,8 @@ unsafe fn hosted_irq_lane_is_referenced(lane: &HostedIrqLaneRuntime) -> bool {
         lane.identity.domain_cookie,
         lane.identity.lane_generation,
     );
-    hosted_irq_stack_lease::blocks_lane_retirement(lane.identity)
+    hosted_irq_broker::quarantine_blocks_lane_retirement(lane.identity)
+        || hosted_irq_stack_lease::blocks_lane_retirement(lane.identity)
         || hosted_class_callback_thunk::references_irq_lane(
             lane.projection_instance,
             lane.domain,
@@ -62877,6 +62878,11 @@ unsafe fn release_hosted_irq_line_caps(
     line: &mut HostedIrqLine,
     connection_deliveries_drained: bool,
 ) -> u64 {
+    if (&*core::ptr::addr_of!(QUARANTINED_IRQ_DELIVERIES)).iter()
+        .any(|row| row.delivery.identity == line.rundown.identity())
+    {
+        return 1;
+    }
     if line.rundown.disposition() == InterruptLineDisposition::Released {
         return u64::from(line.handler_cap != 0 || line.notification_cap != 0);
     }
@@ -63409,6 +63415,7 @@ unsafe fn hosted_irq_projection_matches(connection: HostedIrqConnection) -> bool
 enum HostedIrqConnectionDispatchOutcome {
     Completed(bool),
     DeferredBusy,
+    Quarantined,
 }
 
 unsafe fn hosted_irq_private_projection(connection: HostedIrqConnection) -> Option<(u64, u64)> {
@@ -63517,6 +63524,9 @@ unsafe fn dispatch_hosted_irq_connection_on_lane(
             refresh_hosted_device_resource_state(binding, irq_shared);
             Ok(HostedIrqConnectionDispatchOutcome::DeferredBusy)
         }
+        Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Quarantined) => {
+            Ok(HostedIrqConnectionDispatchOutcome::Quarantined)
+        }
     }
 }
 
@@ -63529,6 +63539,49 @@ enum HostedIrqServiceOutcome {
 struct HostedIrqLeasedConnection {
     connection: HostedIrqConnection,
     lease: InterruptConnectionLease,
+}
+
+struct QuarantinedIrqDelivery {
+    delivery: InterruptLineDelivery,
+    leased: Vec<HostedIrqLeasedConnection>,
+}
+
+static mut QUARANTINED_IRQ_DELIVERIES: Vec<QuarantinedIrqDelivery> = Vec::new();
+
+unsafe fn retain_walled_irq_delivery(
+    line: HostedIrqLine,
+    delivery: InterruptLineDelivery,
+    leased: Vec<HostedIrqLeasedConnection>,
+) -> nt_status::NtStatus {
+    let rows = &mut *core::ptr::addr_of_mut!(QUARANTINED_IRQ_DELIVERIES);
+    rows.push(QuarantinedIrqDelivery { delivery, leased });
+    let Some(index) = hosted_irq_lines().and_then(|lines| {
+        lines.iter().position(|live| live.rundown.identity() == delivery.identity)
+    }) else {
+        return nt_status::NtStatus::INVALID_DEVICE_REQUEST;
+    };
+    let live = &mut hosted_irq_lines_mut()[index];
+    let Ok(mask) = live.rundown.quarantine() else {
+        return nt_status::NtStatus::INVALID_DEVICE_REQUEST;
+    };
+    let mask_status = if live.rundown.hardware_masked() {
+        Ok(())
+    } else {
+        crate::mask_ioapic_irq_handler_checked(live.handler_cap)
+            .and_then(|()| live.rundown.confirm_mask(mask)
+                .map_err(|_| nt_status::NtStatus::INVALID_DEVICE_REQUEST))
+    };
+    for connection in hosted_irq_connections_mut().iter_mut()
+        .filter(|connection| hosted_irq_connection_owns_line(**connection, line.physical_line))
+    {
+        connection.rundown.quarantine();
+    }
+    print_str(b"[hosted-irq-wall-delivery] sequence/connections=");
+    print_u64(delivery.sequence);
+    print_str(b"/");
+    print_u64(rows.last().map_or(0, |row| row.leased.len()) as u64);
+    print_str(b"\n");
+    mask_status.err().unwrap_or(nt_status::NtStatus::UNSUCCESSFUL)
 }
 
 unsafe fn retained_hosted_irq_line_bank_conflict(
@@ -63680,6 +63733,13 @@ unsafe fn service_hosted_irq_event(
         // retried. Rearming a partially retired level line would reopen delivery into stale state.
         return Ok(HostedIrqServiceOutcome::Serviced(0));
     }
+    let retained_slot = {
+        let _durable = crate::allocator::enter_durable();
+        (&mut *core::ptr::addr_of_mut!(QUARANTINED_IRQ_DELIVERIES)).try_reserve(1)
+    };
+    if retained_slot.is_err() {
+        return Ok(HostedIrqServiceOutcome::DeferredBusy);
+    }
     let delivery = match hosted_irq_lines_mut()[line_index].rundown.begin_delivery() {
         Ok(delivery) => delivery,
         Err(_) => {
@@ -63690,7 +63750,12 @@ unsafe fn service_hosted_irq_event(
     };
     let mut leased = Vec::new();
     if let Some(live_len) = hosted_irq_connections().map(Vec::len) {
-        leased.try_reserve_exact(live_len).map_err(|_| {
+        let reserved = {
+            // This Vec can move to the retained delivery after the interrupt scan returns.
+            let _durable = crate::allocator::enter_durable();
+            leased.try_reserve_exact(live_len)
+        };
+        reserved.map_err(|_| {
             quarantine_hosted_irq_delivery(
                 line.physical_line,
                 line.rundown.identity(),
@@ -63802,6 +63867,9 @@ unsafe fn service_hosted_irq_event(
             Ok(HostedIrqConnectionDispatchOutcome::Completed(claimed)) => {
                 dispatched = dispatched.saturating_add(1);
                 claimed
+            }
+            Ok(HostedIrqConnectionDispatchOutcome::Quarantined) => {
+                return Err(retain_walled_irq_delivery(line, delivery, leased));
             }
             Ok(HostedIrqConnectionDispatchOutcome::DeferredBusy) if dispatched == 0 => {
                 return defer_hosted_irq_line_delivery(line_index, delivery, &leased);

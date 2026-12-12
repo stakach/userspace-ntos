@@ -2807,6 +2807,15 @@ pub(crate) struct HostedIrqExchangeResult {
     pub faults: u64,
     pub demand: u64,
     pub parent: IrqExchangeParent,
+    /// Present when an entered root exchange walled. The broker owns the arena and its leases.
+    pub wall: Option<IrqExchangeWall>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IrqExchangeWall {
+    pub route: nt_component_suspension::peer_registry::PeerRoute,
+    pub dispatch: nt_component_suspension::LaneDispatchIdentity,
+    pub execution_stopped: bool,
 }
 
 /// What became of the invocation the IRQ exchange parked (#333). A refused restore is never a
@@ -2908,6 +2917,7 @@ pub(crate) unsafe fn component_hosted_irq_exchange(
     action: HostedIrqExchangeAction,
     expected_badge: u64,
     completion_label: u64,
+    root_owned: bool,
 ) -> Result<HostedIrqExchangeResult, IrqExchangeParkRefused> {
     use shared_ingress::owner::runtime;
     let mut parent = runtime::nested::park_current().map_err(|_| IrqExchangeParkRefused)?;
@@ -3013,10 +3023,33 @@ pub(crate) unsafe fn component_hosted_irq_exchange(
         runtime::complete_protocol(route, dispatch, ch.reply_cap, completion_label, &token.transport_words())
             .expect("authenticate IRQ arena-token completion");
     }
-    pump_suspend_walled_component(ch, outcome);
-    let parent = match runtime::nested::restore(&mut parent) {
-        Ok(()) => IrqExchangeParent::Restored,
-        Err(_) => IrqExchangeParent::RootQueued,
+    let wall = if message == HostedIrqExchangeMessage::Wall {
+        // Nested exchange services can still own a live marshalling tail or a parked physical
+        // parent. Until those owners support a retained exit, preserve their existing fence.
+        if !root_owned || parent.is_some() {
+            pump_suspend_walled_component(ch, outcome);
+            unreachable!("nested IRQ wall returned without settling its owners");
+        }
+        let source = trace_pump_wall(ch, outcome, route);
+        let exact_irq = route.badge() == expected_badge
+            && source.is_ok_and(|source| {
+                source.kind == runtime::PhysicalSourceKind::Interrupt(identity)
+            });
+        let execution_stopped = exact_irq
+            && runtime::quarantine_wall_dispatch(route, dispatch, ch.reply_cap).is_ok();
+        crate::print_str(if execution_stopped {
+            b" -> IRQ execution stopped; arena remains owned\n"
+        } else {
+            b" -> IRQ execution uncertain; arena remains owned\n"
+        });
+        Some(IrqExchangeWall { route, dispatch, execution_stopped })
+    } else {
+        None
+    };
+    let parent = if wall.is_some() || runtime::nested::restore(&mut parent).is_ok() {
+        IrqExchangeParent::Restored
+    } else {
+        IrqExchangeParent::RootQueued
     };
     Ok(HostedIrqExchangeResult {
         reply_cap: ch.reply_cap,
@@ -3030,6 +3063,7 @@ pub(crate) unsafe fn component_hosted_irq_exchange(
         faults: outcome.accounting.faults(),
         demand: outcome.accounting.demand(),
         parent,
+        wall,
     })
 }
 
@@ -7509,34 +7543,12 @@ unsafe fn pump_suspend_walled_component(ch: &PumpChannel, outcome: PumpLoopOutco
         && outcome.gui_copyout_reply.is_none()
         && outcome.gui_copyout_pending.is_none()
     {
-        pump_wall_state_diag(ch, outcome);
-        crate::print_str(b"[pump] WALL label=");
-        crate::print_u64(outcome.wall_label);
-        crate::print_str(b" ip=0x");
-        crate::print_hex((outcome.wall_ip >> 32) as u32);
-        crate::print_hex(outcome.wall_ip as u32);
-        crate::print_str(b" addr=0x");
-        crate::print_hex((outcome.wall_addr >> 32) as u32);
-        crate::print_hex(outcome.wall_addr as u32);
-        if outcome.wall_label == 3 {
-            crate::print_str(b" exc#=");
-            crate::print_u64(outcome.wall_exception);
-            crate::print_str(b" code=0x");
-            crate::print_hex((outcome.wall_code >> 32) as u32);
-            crate::print_hex(outcome.wall_code as u32);
-            crate::print_str(b" flags=0x");
-            crate::print_hex(outcome.wall_flags as u32);
-        }
         use shared_ingress::owner::runtime;
         let route = runtime::channel_route(ch)
             .expect("wall retains an invalid physical source without invoking Stop")
             .expect("wall requires its exact retained ingress route");
-        crate::print_str(b" badge=");
-        crate::print_u64(route.badge());
-        crate::print_str(b" tcb=");
-        crate::print_u64(route.identity().executor);
-        PUMP_WALL_SUSPENDS.fetch_add(1, Ordering::Relaxed);
-        if matches!(runtime::physical_source(route), Ok(source)
+        let source = trace_pump_wall(ch, outcome, route);
+        if matches!(source, Ok(source)
             if matches!(source.kind, runtime::PhysicalSourceKind::SystemThread { .. }))
         {
             assert!(crate::driver_launch::terminate_failed_autonomous_service(route),
@@ -7555,6 +7567,97 @@ unsafe fn pump_suspend_walled_component(ch: &PumpChannel, outcome: PumpLoopOutco
         // Running lane, complete their dispatch, restore a nested parent, or retry any effect.
         panic!("component wall requires owner-specific semantic cancellation before continuation");
     }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn trace_pump_wall(
+    ch: &PumpChannel,
+    outcome: PumpLoopOutcome,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> Result<shared_ingress::owner::runtime::PhysicalSource, shared_ingress::owner::runtime::Error> {
+    use shared_ingress::owner::runtime;
+    pump_wall_state_diag(ch, outcome);
+    crate::print_str(b"[pump] WALL label=");
+    crate::print_u64(outcome.wall_label);
+    crate::print_str(b" ip=0x");
+    crate::print_hex((outcome.wall_ip >> 32) as u32);
+    crate::print_hex(outcome.wall_ip as u32);
+    crate::print_str(b" addr=0x");
+    crate::print_hex((outcome.wall_addr >> 32) as u32);
+    crate::print_hex(outcome.wall_addr as u32);
+    if outcome.wall_label == 3 {
+        crate::print_str(b" exc#=");
+        crate::print_u64(outcome.wall_exception);
+        crate::print_str(b" code=0x");
+        crate::print_hex((outcome.wall_code >> 32) as u32);
+        crate::print_hex(outcome.wall_code as u32);
+        crate::print_str(b" flags=0x");
+        crate::print_hex(outcome.wall_flags as u32);
+    }
+    crate::print_str(b" badge=");
+    crate::print_u64(route.badge());
+    crate::print_str(b" tcb=");
+    crate::print_u64(route.identity().executor);
+    let source = runtime::physical_source(route);
+    crate::print_str(b" source=");
+    match source.as_ref().map(|source| source.kind) {
+        Ok(runtime::PhysicalSourceKind::Primary) => crate::print_str(b"primary"),
+        Ok(runtime::PhysicalSourceKind::DispatchWorker { ordinal }) => {
+            crate::print_str(b"dispatch-worker/");
+            crate::print_u64(ordinal);
+        }
+        Ok(runtime::PhysicalSourceKind::SystemThread { handle }) => {
+            crate::print_str(b"system-thread/");
+            crate::print_u64(handle);
+        }
+        Ok(runtime::PhysicalSourceKind::Interrupt(irq)) => {
+            crate::print_str(b"interrupt/");
+            crate::print_u64(irq.domain_id);
+            crate::print_str(b"/");
+            crate::print_u64(irq.domain_cookie);
+            crate::print_str(b"/");
+            crate::print_u64(irq.lane_generation);
+        }
+        Err(_) => crate::print_str(b"unresolved"),
+    }
+    if let Ok(source) = source.as_ref() {
+        crate::print_str(b" domain=");
+        match source.domain {
+            runtime::PhysicalDomain::Provider { domain, .. } => {
+                crate::print_str(b"provider/");
+                crate::print_u64(domain.domain);
+                crate::print_str(b"/");
+                crate::print_u64(domain.generation);
+            }
+            runtime::PhysicalDomain::Hosted(domain) => {
+                crate::print_str(b"hosted/");
+                crate::print_u64(domain.domain_id.raw());
+                crate::print_str(b"/");
+                crate::print_u64(domain.cookie);
+            }
+        }
+        crate::print_str(b" pml4=");
+        crate::print_u64(source.pml4);
+    }
+    if let Ok(dispatch) = runtime::dispatch(route) {
+        crate::print_str(b" dispatch-lane/gen/epoch=");
+        crate::print_u64(dispatch.lane().index as u64);
+        crate::print_str(b"/");
+        crate::print_u64(dispatch.lane().generation);
+        crate::print_str(b"/");
+        crate::print_u64(dispatch.epoch());
+    } else {
+        crate::print_str(b" dispatch=unavailable");
+    }
+    if let Ok(reply) = runtime::current_reply(route) {
+        crate::print_str(b" reply=");
+        crate::print_u64(reply);
+    } else {
+        crate::print_str(b" reply=unavailable");
+    }
+    PUMP_WALL_SUSPENDS.fetch_add(1, Ordering::Relaxed);
+    source
 }
 
 #[inline(never)]

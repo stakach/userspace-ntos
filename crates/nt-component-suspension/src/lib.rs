@@ -462,6 +462,8 @@ pub enum LanePhase {
     /// Execution lent to a nested provider; only its retained scope may restore this epoch.
     NestedExecution(u64),
     Suspended,
+    /// A stopped executor still owns an entered dispatch and cannot be selected or reused.
+    Quarantined,
     Terminal,
 }
 

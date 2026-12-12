@@ -27,7 +27,8 @@ use nt_kernel_exec::win32k_staged_output::{
 /// This policy has no bearing on copyback, page ownership, or Reply settlement.
 pub(crate) const fn trace_retained_output_failure(ssn: u64) -> bool {
     matches!(ssn, win32k_subsystem::SSN_NT_USER_INITIALIZE_REAL
-        | win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT | 0x11d9)
+        | win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT
+        | win32k_subsystem::SSN_NT_GDI_GET_TEXT_EXTENT_EX_W)
 }
 
 #[derive(Clone, Copy)]
