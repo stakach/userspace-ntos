@@ -180,6 +180,22 @@ fn a_wait_names_a_job_on_the_routes_own_lane() {
     assert_eq!(ExecutorWait::new(route, foreign), None);
 }
 
+/// #382 T3 C': a pump's receive owner names its wait only for a dispatch. A driver-turn member
+/// never serves root traffic, so an idle receive (no lane executing, taking whatever root
+/// receives next) is no wait at all, nor is a startup receive.
+#[test]
+fn only_a_dispatch_receive_names_a_wait() {
+    let mut routes = Routes::new();
+    let route = routes.route();
+    let own = LaneDispatchIdentity { lane: route.identity().lane, epoch: 5 };
+    assert_eq!(
+        ExecutorWait::for_receive(route, IngressExecutionOwner::Dispatch(own)),
+        ExecutorWait::new(route, own)
+    );
+    assert_eq!(ExecutorWait::for_receive(route, IngressExecutionOwner::Idle), None);
+    assert_eq!(ExecutorWait::for_receive(route, IngressExecutionOwner::Startup(route)), None);
+}
+
 #[test]
 fn routed_arrival_resumes_exactly_the_executor_parked_on_that_wait() {
     let mut routes = Routes::new();

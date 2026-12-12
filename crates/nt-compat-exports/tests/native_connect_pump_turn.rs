@@ -123,7 +123,7 @@ fn root_drives_the_turn_through_exact_parks_and_one_exact_terminal() {
         &[
             "require_root(b\"connect-pump-turn\")",
             "self.run_pump_turn(PumpTurnSelector::ConnectPump(selector))",
-            "PumpTurnProgress::ConnectPump(progress) => Ok(progress)",
+            "Ok(PumpTurnProgress::ConnectPump(progress)) => Ok(progress)",
         ],
     );
     let turn = body_of(TURN, "    pub(crate) unsafe fn run_pump_turn(");
@@ -140,18 +140,47 @@ fn root_drives_the_turn_through_exact_parks_and_one_exact_terminal() {
             "private_transport::call_turn(",
         ],
     );
-    let step = body_of(TURN, "    unsafe fn settle_pump_park(");
+    // Root serves a park between its two halves: the member stays parked with its posted
+    // receive, root performs that receive, then resumes it on the same wait.
     ordered(
-        step,
+        turn,
+        &[
+            "self.advance_pump_turn(run, member, job, turn, (info, result, echoed))",
+            "PumpTurnStep::Parked(parked) => parked,",
+            "receive_for_parked(&parked.request)",
+            "self.resume_pump_park(parked, outcome)",
+        ],
+    );
+    let advance = body_of(TURN, "    unsafe fn advance_pump_turn(");
+    ordered(
+        advance,
+        &[
+            "returned.0 == PUMP_TURN_PARKED_INFO",
+            "self.accept_pump_park(run, member, job, turn, returned)",
+            "self.settle_pump_terminal(run, &member, job, turn, returned)",
+        ],
+    );
+    let park = body_of(TURN, "    unsafe fn accept_pump_park(");
+    ordered(
+        park,
         &[
             "take_receive(job.nonce())",
-            "ExecutorWait::new(request.route, dispatch)",
+            "ExecutorWait::for_receive(request.route, request.execution)",
             "TurnParked::acknowledged(",
             // The arrival's quarantine record is owned before root consumes the arrival.
             "self.quarantined_turn_members.try_reserve(1)",
             // #382 T2: the turn parks and resumes only through root's parked-run table.
             "self.parked_turn_runs.accept(&mut self.table, run, parked, member)",
-            "receive_for_parked(&request)",
+            // While the member is parked root holds the run token.
+            "self.root = Some(token);",
+        ],
+    );
+    assert!(!park.contains("receive_for_parked("), "accepting a park performs no receive");
+    let step = body_of(TURN, "    unsafe fn resume_pump_park(");
+    ordered(
+        step,
+        &[
+            "self.root.take()",
             "post_outcome(job.nonce(), outcome)",
             "self.parked_turn_runs.resume(&mut self.table, token, wait)",
             "parked.job() != job",
@@ -161,10 +190,12 @@ fn root_drives_the_turn_through_exact_parks_and_one_exact_terminal() {
             "private_transport::call_turn(",
         ],
     );
-    assert!(
-        !step.contains("self.table.accept_turn_parked(") && !step.contains("self.table.resume("),
-        "no turn parks or resumes around the parked-run table"
-    );
+    for unsplit in [&park, &step] {
+        assert!(
+            !unsplit.contains("self.table.accept_turn_parked(") && !unsplit.contains("self.table.resume("),
+            "no turn parks or resumes around the parked-run table"
+        );
+    }
     let quarantine = body_of(TURN, "    fn quarantine_parked_member<T>(");
     assert!(quarantine.contains("self.parked_turn_runs.quarantine(wait)"));
     let finish = body_of(TURN, "    unsafe fn settle_pump_terminal(");

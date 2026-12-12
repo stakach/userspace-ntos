@@ -14,7 +14,7 @@ use crate::{
     root_reply_replacement::{
         RootReplyIdentity, RootReplyReplacementError, RootReplySlotState, RootReplySlotTable,
     },
-    LaneDispatchIdentity,
+    IngressExecutionOwner, LaneDispatchIdentity,
 };
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -58,13 +58,25 @@ pub struct ExecutorWait {
 impl ExecutorWait {
     /// A dispatch is one job on one lane, so it can only be awaited on that lane's own route.
     pub fn new(route: PeerRoute, dispatch: LaneDispatchIdentity) -> Option<Self> {
-        (dispatch.lane() == route.identity().lane).then_some(Self { route, dispatch })
+        (dispatch.lane() == route.identity().lane)
+            .then_some(Self { route, dispatch })
+    }
+
+    /// The wait a pump's receive owner names: only its dispatch. An idle receive (no lane
+    /// executing) would take whatever root receives next, and a driver-turn member never serves
+    /// root traffic (#382 T3 C'); a startup receive has no dispatch. Neither names a wait.
+    pub fn for_receive(route: PeerRoute, owner: IngressExecutionOwner) -> Option<Self> {
+        match owner {
+            IngressExecutionOwner::Dispatch(dispatch) => Self::new(route, dispatch),
+            IngressExecutionOwner::Idle | IngressExecutionOwner::Startup(_) => None,
+        }
     }
 
     pub const fn route(self) -> PeerRoute {
         self.route
     }
 
+    /// The awaited dispatch.
     pub const fn dispatch(self) -> LaneDispatchIdentity {
         self.dispatch
     }

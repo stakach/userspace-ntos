@@ -31,7 +31,7 @@ fn parked_keyboard_reprojects_its_resource_bank_before_resuming_start() {
     let rebind = between(
         DRIVER,
         "    unsafe fn rebind_bindings(",
-        "    /// Resume the receive half after an outer-loop child step.",
+        "    /// Separate a pre-receive File refusal from a retained pump",
     );
     let resume = between(
         DRIVER,
@@ -39,7 +39,7 @@ fn parked_keyboard_reprojects_its_resource_bank_before_resuming_start() {
         "\n}\n\npub(super) enum HostedIrpDispatchProgress",
     );
     let fixture = format!(
-        "mod retained_dispatch_context {{\n{OWNER}\n}}\n{SUPPORT}\nmod native {{\nuse super::*;\nimpl FileIrpPumpContinuation {{\n    unsafe fn rebind_bindings({rebind}\n    pub(super) unsafe fn resume_after_child({resume}\n}}\n}}\n{CASES}"
+        "mod retained_dispatch_context {{\n{OWNER}\n}}\n{SUPPORT}\nmod native {{\nuse super::*;\nimpl FileIrpPumpContinuation {{\n    unsafe fn trace_running_start_resume_refusal(&self, _: &[u8], _: nt_status::NtStatus) {{}}\n    unsafe fn rebind_bindings({rebind}\n    pub(super) unsafe fn resume_after_child({resume}\n}}\n}}\n{CASES}"
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-parked-keyboard-resource-resume-{}-{}",
@@ -94,6 +94,7 @@ mod nt_status {
     #[derive(Clone, Copy, Debug)]
     pub struct NtStatus;
     impl NtStatus {
+        pub const SUCCESS: Self = Self;
         pub const DEVICE_BUSY: Self = Self;
         pub const DEVICE_NOT_CONNECTED: Self = Self;
     }

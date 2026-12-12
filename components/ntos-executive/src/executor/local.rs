@@ -102,6 +102,10 @@ pub(crate) struct ExecutorLocal {
     /// because the block is also built by host tests without the native turn types; the
     /// native connect turn alone stores and reads it.
     pub(crate) turn_park: AtomicPtr<()>,
+    /// Root's count of driver-turn pool members released back to idle by an exact terminal
+    /// (#382 T3). A turn waiting for an admissible member compares it in its wake record.
+    /// Members never write theirs.
+    pub(crate) member_releases: AtomicU64,
     /// Built only in this module.
     _sealed: Sealed,
 }
@@ -436,6 +440,7 @@ impl ExecutorLocal {
             parked_turns: &ROOT_EXECUTOR_LOCAL.parked_turn_storage,
             parked_turn_storage: ParkedTurnSignals::new(),
             turn_park: AtomicPtr::new(core::ptr::null_mut()),
+            member_releases: AtomicU64::new(0),
             _sealed: Sealed,
         }
     }

@@ -26,7 +26,14 @@ fn retained_scheduler_resume_distinguishes_its_own_running_lane() {
     let native = &SCHEDULER[start..end];
     syn::parse_file(native).expect("complete native resume functions");
 
-    let fixture = format!("{SUPPORT}\nmod native {{ use super::*; {native} }}\n{RUNNER}");
+    // The production predicate a retained yield answers (#382 C').
+    let impl_at = SCHEDULER.find("impl PendingSchedulerYield {").expect("retained yield impl");
+    let awaits_at = SCHEDULER[impl_at..].find("    pub(crate) fn awaits_root_service(&self) -> bool {")
+        .expect("retained yield predicate") + impl_at;
+    let awaits_end = SCHEDULER[awaits_at..].find("\n    }\n").expect("predicate end") + awaits_at + 7;
+    let awaits = &SCHEDULER[awaits_at..awaits_end];
+    let fixture = format!(
+        "{SUPPORT}\nimpl PendingSchedulerYield {{\n{awaits}\n}}\nmod native {{ use super::*; {native} }}\n{RUNNER}");
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-running-lane-resume-red-{}-{}",
         std::process::id(),
@@ -70,8 +77,15 @@ const PARENT: u64 = 79_359;
 static RUNNING: AtomicU64 = AtomicU64::new(0);
 static RUNNING_TCB: AtomicU64 = AtomicU64::new(240_101);
 static SERVICE_RECEIVES: AtomicUsize = AtomicUsize::new(0);
+static ENTERED_OWING_SERVICE: AtomicBool = AtomicBool::new(false);
 static UNCERTAIN: AtomicBool = AtomicBool::new(false);
 static EXACT_PARENT_HELD: AtomicBool = AtomicBool::new(false);
+static MEMBER: AtomicBool = AtomicBool::new(false);
+static SERVICE_EPOCH: AtomicU64 = AtomicU64::new(7);
+fn scheduler_service_epoch() -> u64 { SERVICE_EPOCH.load(Ordering::SeqCst) }
+mod executor {
+    pub fn on_turn_member() -> bool { super::MEMBER.load(super::Ordering::SeqCst) }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Route(u64);
@@ -103,8 +117,8 @@ struct PumpResult { scheduler_yielded: bool, reply_cap: u64, nested_restore_yiel
 enum SchedulerYieldStep { Service, Receive, Restore, Quarantined }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReceiveResume { SchedulerService, NestedRestore }
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum SchedulerYieldOrigin { ServiceRefused, PostReceive, NestedRestore }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum SchedulerYieldOrigin { ServiceRefused, PostReceive, NestedRestore, PhysicalParkRetained }
 struct EnteredPump {
     channel: Channel,
     route: Option<Route>,
@@ -116,7 +130,7 @@ struct EnteredPump {
 }
 struct PendingSchedulerYield {
     entered: EnteredPump, dispatch: Option<Dispatch>, origin: SchedulerYieldOrigin,
-    waiting_for_projection: bool, waiting_for_page: bool,
+    waiting_for_projection: bool, waiting_for_page: bool, service_epoch: Option<u64>,
 }
 enum HostedPumpRestore {
     SchedulerYieldRetained(PendingSchedulerYield),
@@ -212,7 +226,10 @@ unsafe fn drive_entered_pump(
     assert_eq!(entered.channel.reply_cap, REPLY);
     assert_eq!(entered.parent, Some(PARENT));
     assert!(matches!(entered.step, SchedulerYieldStep::Service | SchedulerYieldStep::Receive));
+    // A member enters with Service only for a root-retained yield; the receive operation's
+    // member branch then leaves that service to root (see the fairness fixture).
     assert!(entered.result.scheduler_yielded);
+    ENTERED_OWING_SERVICE.store(entered.step == SchedulerYieldStep::Service, Ordering::SeqCst);
     SERVICE_RECEIVES.fetch_add(1, Ordering::SeqCst);
     HostedPumpRestore::Restored(PumpResult {
         scheduler_yielded: false, reply_cap: REPLY, nested_restore_yield: None,
@@ -237,15 +254,92 @@ fn pending(post_receive: bool) -> PendingSchedulerYield {
             else { SchedulerYieldOrigin::ServiceRefused },
         waiting_for_projection: false,
         waiting_for_page: false,
+        // Retained on root: no member owes root a service for it.
+        service_epoch: None,
     }
+}
+
+/// A member's yield whose scheduler service it left to root (its lane parked, #382 C').
+fn owed(mut pending: PendingSchedulerYield) -> PendingSchedulerYield {
+    pending.service_epoch = Some(scheduler_service_epoch());
+    pending
 }
 
 fn reset(lane: u64) {
     RUNNING.store(lane, Ordering::SeqCst);
     RUNNING_TCB.store(SOURCE.tcb, Ordering::SeqCst);
     SERVICE_RECEIVES.store(0, Ordering::SeqCst);
+    ENTERED_OWING_SERVICE.store(false, Ordering::SeqCst);
     UNCERTAIN.store(false, Ordering::SeqCst);
     EXACT_PARENT_HELD.store(false, Ordering::SeqCst);
+    MEMBER.store(false, Ordering::SeqCst);
+}
+
+#[test]
+fn a_root_retained_yield_on_its_running_lane_is_driven_by_the_next_member_turn() {
+    // KVM 48287752356: root's inline queued-callback pump resumed its lane (resume-external)
+    // and retained a post-receive yield while that lane still ran. Nothing owed root a
+    // service, yet the yield was treated as awaiting it: no member turn drove the lane and
+    // root's idle receive exited on the running lane. The retry must drive it now.
+    reset(OWN_LANE);
+    MEMBER.store(true, Ordering::SeqCst);
+    let yielded = pending(true);
+    assert!(!yielded.awaits_root_service(), "a root-retained yield owes root nothing");
+    let result = unsafe { native::resume_scheduler_yield(yielded) };
+    assert!(matches!(result, HostedPumpRestore::Restored(_)),
+        "the running lane was left undriven by its own retry turn");
+    assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 1);
+    // Root never ran this yield's service: the member's turn still owes it (and so parks the
+    // lane for root), rather than receiving as though root had serviced it.
+    assert!(ENTERED_OWING_SERVICE.load(Ordering::SeqCst), "the member skipped the owed service");
+    assert!(!UNCERTAIN.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_members_owed_service_waits_for_roots_service_epoch() {
+    // #382 C': a member's owed scheduler service is root's. Until root's queued-callback park
+    // advances the epoch, the retry retains the exact yield without receiving; afterwards the
+    // owed step completes as a receive without the member running the service.
+    reset(0);
+    MEMBER.store(true, Ordering::SeqCst);
+    let HostedPumpRestore::SchedulerYieldRetained(retained) =
+        (unsafe { native::resume_scheduler_yield(owed(pending(false))) }) else {
+            panic!("no root service since the yield: the member must not receive")
+        };
+    assert_eq!(retained.entered.step, SchedulerYieldStep::Service);
+    assert_eq!(retained.entered.parent, Some(PARENT));
+    assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 0);
+
+    SERVICE_EPOCH.fetch_add(1, Ordering::SeqCst);
+    let result = unsafe { native::resume_scheduler_yield(retained) };
+    assert!(matches!(result, HostedPumpRestore::Restored(PumpResult {
+        scheduler_yielded: false, reply_cap: REPLY, ..
+    })), "root serviced: the owed step resumes as a new member turn's receive");
+    assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 1);
+    assert!(!UNCERTAIN.load(Ordering::SeqCst));
+}
+
+#[test]
+fn an_uncertain_physical_park_never_receives_even_after_a_root_epoch() {
+    reset(OWN_LANE);
+    MEMBER.store(true, Ordering::SeqCst);
+    let mut retained = pending(false);
+    retained.origin = SchedulerYieldOrigin::PhysicalParkRetained;
+    for _ in 0..2 {
+        let HostedPumpRestore::SchedulerYieldRetained(still_retained) =
+            (unsafe { native::resume_scheduler_yield(retained) }) else {
+                panic!("an uncertain physical park cannot enter Receive")
+            };
+        assert_eq!(still_retained.entered.route, Some(ROUTE));
+        assert_eq!(still_retained.entered.channel.reply_cap, REPLY);
+        assert_eq!(still_retained.entered.result.reply_cap, REPLY);
+        assert_eq!(still_retained.entered.parent, Some(PARENT));
+        assert_eq!(still_retained.origin, SchedulerYieldOrigin::PhysicalParkRetained);
+        assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 0);
+        assert!(!UNCERTAIN.load(Ordering::SeqCst));
+        SERVICE_EPOCH.fetch_add(1, Ordering::SeqCst);
+        retained = still_retained;
+    }
 }
 
 #[test]

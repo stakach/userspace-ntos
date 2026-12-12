@@ -57,7 +57,15 @@ struct Row {
     child_step: Option<crate::service_sec_image::NestedChildStep>,
     /// The row's wait below a quarantined File row was reported (#382 S3b).
     file_wait_reported: bool,
+    /// Consecutive retry turns that ended in the same scheduler yield (#382 C').
+    idle_retries: u64,
+    /// One coalesced root notification already ACKed for this exact parked physical claim.
+    /// Its first completed scheduler service consumes the credit; retirement drops it.
+    notification_credit: Option<QueuedCallbackSelector>,
 }
+
+/// Retry turns into the same scheduler yield after which a row reports a parked idle stall.
+const IDLE_RETRY_STALL: u64 = 64;
 
 /// Why a row entered quarantine. Each cause is local and final: no native event follows it.
 #[derive(Clone, Copy)]
@@ -211,6 +219,16 @@ impl QueuedCallbackSelector {
         (self.physical.dispatch, self.physical.reply_cap)
     }
 
+    /// Exact physical owner for a root-scoped hosted wait wake. The root action that supplies
+    /// this selector has already authenticated the live route, dispatch and Reply.
+    pub(crate) fn wait_owner(self) -> (
+        nt_component_suspension::peer_registry::PeerRoute,
+        nt_component_suspension::LaneDispatchIdentity,
+        u64,
+    ) {
+        (self.physical.route, self.physical.dispatch, self.physical.reply_cap)
+    }
+
     /// Copied queue and physical identity for failure receipts; grants no queue authority.
     pub(crate) fn diagnostic_identity(self) -> [u64; 10] {
         let (dispatch, reply) = self.dispatch_reply();
@@ -236,6 +254,12 @@ pub(crate) enum QueuedCallbackProgress {
     AwaitingLocalChild,
     RecordedStep,
     InnerFilePending,
+    /// No driver-turn member was admissible: the unrun step is back in its row, and a
+    /// member's release wakes the turn (#382 T3).
+    AwaitingMember,
+    /// The row's retained yield owes root's scheduler service: no member turn ran, and root's
+    /// queued-callback park runs that service before it next retries (#382 C').
+    AwaitingRootService,
     /// The resumed child's effect is uncertain, or the returned callback's terminal was
     /// refused. The row keeps its claim, pump, Reply and parents for good, leaves root
     /// selection and fences only its own lane and older rows.
@@ -323,7 +347,7 @@ pub(super) unsafe fn claim(
         sequence, file_floor, claim: HostedWorkQueueClaim::dequeue(key, entry),
         admission: None,
         ndis: None, continuation: QueuedCallbackContinuation::new(), child_step: None,
-        file_wait_reported: false,
+        file_wait_reported: false, idle_retries: 0, notification_credit: None,
     });
     trace_queued_callback(1, index, sequence);
     true
@@ -674,6 +698,20 @@ pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootA
     }
 }
 
+/// Observation only: the newest parked claim's recorded physical wait owner. This does not
+/// authenticate that owner or select a callback for execution.
+pub(crate) unsafe fn queued_callback_recorded_wait_owner() -> Option<(
+    nt_component_suspension::peer_registry::PeerRoute,
+    nt_component_suspension::LaneDispatchIdentity,
+    u64,
+)> {
+    let rows = &*core::ptr::addr_of!(CLAIMS);
+    let index = select_queued_callback_row(rows.iter().enumerate().filter_map(|(index, slot)|
+        slot.as_ref().map(|row| (index, row.sequence, row.continuation.occupancy()))))?;
+    let physical = rows.get(index)?.as_ref()?.continuation.parked()?.child_work_identity()?;
+    Some((physical.route, physical.dispatch, physical.reply_cap))
+}
+
 /// What the root did with a newest Parked row it could not select (#382 S3a).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum UnselectableRow {
@@ -853,14 +891,15 @@ pub(crate) unsafe fn trace_connect_callback_rows() {
         slot.as_ref().map(|row| (index, row)))
     {
         let physical = row.continuation.parked().and_then(|pump| pump.child_work_identity());
-        print_str(b"[connect-callback-row] index/sequence/pump/step/resuming/tcb/reply=");
+        print_str(b"[connect-callback-row] index/sequence/pump/step/resuming/tcb/reply/retries=");
         print_u64(index as u64); print_str(b"/");
         print_u64(row.sequence); print_str(b"/");
         print_u64(u64::from(row.continuation.parked().is_some())); print_str(b"/");
         print_u64(u64::from(row.child_step.is_some())); print_str(b"/");
         print_u64(u64::from(row.continuation.is_resuming())); print_str(b"/");
         print_u64(physical.map_or(0, |identity| identity.tcb)); print_str(b"/");
-        print_u64(physical.map_or(0, |identity| identity.reply_cap)); print_str(b"\n");
+        print_u64(physical.map_or(0, |identity| identity.reply_cap)); print_str(b"/");
+        print_u64(row.idle_retries); print_str(b"\n");
     }
 }
 
@@ -886,6 +925,9 @@ unsafe fn retain_result(
     }
     // Put back Parked, a pump the root can never select or drive would own the root for good.
     if let Some(cause) = QuarantineCause::undrivable(&pump) {
+        if matches!(cause, QuarantineCause::Unresumable) {
+            trace_unresumable_pump(&pump);
+        }
         return quarantine(selector, pump, cause);
     }
     if let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
@@ -904,6 +946,30 @@ unsafe fn retain_result(
         }
     }
     QueuedCallbackProgress::Fault(orphaned(selector.claim, OrphanStage::ResumeResult, pump))
+}
+
+/// Distinguish an uncertain physical refusal from a completed pump that lost its queue
+/// terminal. The existing quarantine receipt names the claim but not the returned variant.
+fn trace_unresumable_pump(pump: &component_scheduler::HostedPumpRestore) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    if COUNT.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
+    use component_scheduler::HostedPumpRestore as Restore;
+    let variant: &[u8] = match pump {
+        Restore::Restored(_) => b"restored",
+        Restore::Unattributed(_) => b"unattributed",
+        Restore::ChildWorkReady { .. } => b"child-ready",
+        Restore::ChildWorkQuarantined { .. } => b"child-quarantined",
+        Restore::ChildWorkPending(_) => b"child-pending",
+        Restore::Retained { .. } => b"retained",
+        Restore::SchedulerYieldRetained(_) => b"scheduler-yield",
+        Restore::ParkedDispatchWait(_) => b"dispatch-wait",
+        Restore::NestedAcknowledgedWait(_) => b"nested-wait",
+    };
+    print_str(b"[queued-callback-unresumable] variant=");
+    print_str(variant);
+    print_str(b" refusal=");
+    print_str(unsafe { pump.retry_refusal_owner() }.label());
+    print_str(b"\n");
 }
 
 /// Retain the resume's own result in its row for good. The selector is the identity the root
@@ -1064,13 +1130,37 @@ unsafe fn refuse_terminal(
         QuarantineCause::Terminal(refusal))
 }
 
+/// Put a step that did not run back into its exact resuming row, with its recorded child step,
+/// and report `progress`. A row that no longer takes it is an orphan, a named stop.
+unsafe fn restore_unrun_step(
+    selector: QueuedCallbackSelector,
+    unrun: component_scheduler::QueuedCallbackStep,
+    progress: QueuedCallbackProgress,
+) -> QueuedCallbackProgress {
+    let component_scheduler::QueuedCallbackStep { mut pump, step } = unrun;
+    if let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
+        .get_mut(selector.claim.index).and_then(Option::as_mut)
+    {
+        if selector.claim.owns(row) && row.child_step.is_none() {
+            match row.continuation.settle_resume(pump) {
+                Ok(()) => {
+                    row.child_step = step;
+                    return progress;
+                }
+                Err(returned) => pump = returned,
+            }
+        }
+    }
+    QueuedCallbackProgress::Fault(orphaned(selector.claim, OrphanStage::ResumeStep, (pump, step)))
+}
+
 /// Run only the already-sealed child receipt, or retry one certified no-effects restore.
 /// The root must have settled every generic File owner newer than this queue claim first.
 pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
     selector: QueuedCallbackSelector,
 ) -> QueuedCallbackProgress {
     let index = selector.claim.index;
-    let (floor, has_step, retry) = {
+    let (floor, has_step, retry, awaits_root_service) = {
         let rows = &*core::ptr::addr_of!(CLAIMS);
         let Some(row) = rows.get(index).and_then(Option::as_ref) else {
             return QueuedCallbackProgress::Blocked;
@@ -1079,15 +1169,21 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
             || exact_physical_identity(index, row) != Ok(selector.physical)
             || newer_row_fences(rows, row)
         { return QueuedCallbackProgress::Blocked; }
-        let retry = row.continuation.parked()
+        let parked = row.continuation.parked();
+        let retry = parked
             .is_some_and(component_scheduler::HostedPumpRestore::retryable_continuation);
-        (row.file_floor, row.child_step.is_some(), retry)
+        let awaits_root_service = parked
+            .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service);
+        (row.file_floor, row.child_step.is_some(), retry, awaits_root_service)
     };
     if crate::driver_launch::generic_file_pump_fences_after(floor) {
         return QueuedCallbackProgress::InnerFilePending;
     }
     if retry && has_step { return QueuedCallbackProgress::Blocked; }
     if !has_step && !retry { return QueuedCallbackProgress::AwaitingLocalChild; }
+    // A driver-turn member's yield still owes root's scheduler service: no member turn can
+    // move it until root's queued-callback park runs that service (#382 C').
+    if retry && awaits_root_service { return QueuedCallbackProgress::AwaitingRootService; }
     let (pump, step) = {
         let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
             .get_mut(index).and_then(Option::as_mut) else {
@@ -1098,34 +1194,157 @@ pub(crate) unsafe fn resume_queued_callback_after_file_settlement(
         };
         (pump, row.child_step.take())
     };
-    let next = if retry {
-        component_scheduler::retry_child_work(pump)
+    // The provider step runs on a driver-turn member, never on root's stack (#382 T3).
+    let step = if retry {
+        None
     } else {
         let Some(step) = step else { return retain_result(selector, pump); };
-        match component_scheduler::resume_child_work(pump, step) {
-            Ok(next) => next,
-            Err((mut pump, step)) => {
-                if let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
-                    .get_mut(index).and_then(Option::as_mut)
-                {
-                    if selector.claim.owns(row) && row.child_step.is_none() {
-                        match row.continuation.settle_resume(pump) {
-                            Ok(()) => {
-                                row.child_step = Some(step);
-                                return QueuedCallbackProgress::Blocked;
-                            }
-                            Err(returned) => pump = returned,
-                        }
-                    }
-                }
-                return QueuedCallbackProgress::Fault(
-                    orphaned(selector.claim, OrphanStage::ResumeStep, (pump, step)));
-            }
-        }
+        Some(step)
     };
-    match next {
+    use crate::service_sec_image::QueuedCallbackStepTurn as StepTurn;
+    let next = match crate::service_sec_image::run_queued_callback_step_turn(
+        component_scheduler::QueuedCallbackStep { pump, step },
+    ) {
+        StepTurn::Ran(Ok(next)) => next,
+        StepTurn::Ran(Err((pump, step))) => {
+            return restore_unrun_step(selector,
+                component_scheduler::QueuedCallbackStep { pump, step: Some(step) },
+                QueuedCallbackProgress::Blocked);
+        }
+        StepTurn::NoMember(unrun) =>
+            return restore_unrun_step(selector, unrun, QueuedCallbackProgress::AwaitingMember),
+        StepTurn::Refused(unrun) =>
+            return restore_unrun_step(selector, unrun, QueuedCallbackProgress::Blocked),
+        // The member keeps the pump with its kept run: the row stays resuming.
+        StepTurn::Lost => return QueuedCallbackProgress::Blocked,
+    };
+    let same_yield = retry && matches!(next,
+        component_scheduler::HostedPumpRestore::SchedulerYieldRetained(_));
+    let progress = match next {
         component_scheduler::HostedPumpRestore::Restored(pr) =>
             finish_returned_callback(selector, pr),
         retained => retain_result(selector, retained),
+    };
+    note_idle_retry(selector, same_yield);
+    progress
+}
+
+/// Whether the selector's parked row holds a member's scheduler yield still owed root's
+/// service (#382 C'): retrying it before root's next event or work only yields again.
+pub(crate) unsafe fn queued_callback_awaits_root_service(selector: QueuedCallbackSelector) -> bool {
+    (&*core::ptr::addr_of!(CLAIMS)).get(selector.claim.index).and_then(Option::as_ref)
+        .filter(|row| same_selector(row, selector))
+        .and_then(|row| row.continuation.parked())
+        .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service)
+}
+
+/// The first member-owed yield of this exact claim gets one completed root service even if
+/// its sample is empty. A retry that returned to a scheduler yield has `idle_retries > 0` and
+/// must await an event or work instead of self-waking on another empty service.
+pub(crate) unsafe fn queued_callback_first_owed_service(
+    selector: QueuedCallbackSelector,
+) -> bool {
+    (&*core::ptr::addr_of!(CLAIMS)).get(selector.claim.index).and_then(Option::as_ref)
+        .filter(|row| same_selector(row, selector) && row.idle_retries == 0)
+        .and_then(|row| row.continuation.parked())
+        .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service)
+}
+
+/// Keep an ACKed notification with its exact live claim until a completed root service.
+/// Repeated notifications for the same physical claim coalesce while service is refused;
+/// a refreshed Reply supersedes a stale physical credit without transferring authority.
+pub(crate) unsafe fn record_queued_callback_notification(
+    selector: QueuedCallbackSelector,
+) -> bool {
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
+        .get_mut(selector.claim.index).and_then(Option::as_mut)
+        .filter(|row| same_selector(row, selector)) else { return false; };
+    row.notification_credit = Some(selector);
+    true
+}
+
+/// The row owns its one-use credit: a different claim, physical Reply, or refused scheduler
+/// service cannot consume it, and retirement drops it with the row.
+pub(crate) unsafe fn take_queued_callback_notification_credit(
+    selector: QueuedCallbackSelector, service_completed: bool,
+) -> bool {
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
+        .get_mut(selector.claim.index).and_then(Option::as_mut)
+        .filter(|row| same_selector(row, selector)) else { return false; };
+    nt_component_suspension::take_queued_callback_notification_credit(
+        &mut row.notification_credit, &selector, service_completed)
+}
+
+/// The ingress event was received before this pass's consumed marker was set. The receipt
+/// names the exact queued turn that saw it, without granting a scheduler epoch or reusing it.
+pub(crate) fn trace_pre_serviced_queued_notification(
+    selector: QueuedCallbackSelector,
+    badge: u64, rescan: bool, consumed_before: bool, consumed_after: bool,
+) {
+    static MATCHED: AtomicU64 = AtomicU64::new(0);
+    let n = MATCHED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 64 && !n.is_power_of_two() { return; }
+    let identity = selector.diagnostic_identity();
+    print_str(b"[queued-event-consumed] n/index/sequence/reply/lane/lane-gen/dispatch-epoch/badge/timer/rescan/before/after/fresh-before/fresh-after=");
+    for value in [n, identity[0], identity[1], identity[9], identity[6], identity[7],
+        identity[8], badge, u64::from(crate::badge_has_delay_timer(badge)),
+        u64::from(rescan), u64::from(consumed_before), u64::from(consumed_after),
+        u64::from(!consumed_before), u64::from(!consumed_after)] {
+        print_str(b"/"); print_u64(value);
     }
+    print_str(b"\n");
+}
+
+/// Bounded receipt for the exact root service decision, including row state after credit.
+pub(crate) unsafe fn trace_queued_callback_service_decision(
+    selector: QueuedCallbackSelector, completed: bool, fresh_event: bool,
+    worked: bool, first_owed: bool, advanced: bool,
+) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    let row = (&*core::ptr::addr_of!(CLAIMS)).get(selector.claim.index)
+        .and_then(Option::as_ref).filter(|row| same_selector(row, selector));
+    let awaits = row.and_then(|row| row.continuation.parked())
+        .is_some_and(component_scheduler::HostedPumpRestore::awaits_root_service);
+    let identity = selector.diagnostic_identity();
+    let route = selector.wait_owner().0.badge();
+    let action = match row.and_then(|row| row.continuation.parked().map(|pump| (row, pump))) {
+        Some((row, component_scheduler::HostedPumpRestore::ChildWorkReady { .. }))
+            if row.child_step.is_some() => 2,
+        Some((_, component_scheduler::HostedPumpRestore::ChildWorkReady { .. })) => 1,
+        Some((_, pump)) if pump.retryable_continuation() => 3,
+        _ => 0,
+    };
+    print_str(b"[queued-service-decision] n/index/sequence/reply/epoch/awaits/retries/completed/fresh/worked/first/advanced/route/action/domain/cookie/head/item/lane/lane-gen/dispatch-epoch=");
+    for value in [n, identity[0], identity[1], identity[9],
+        component_scheduler::scheduler_service_epoch(), u64::from(awaits),
+        row.map_or(0, |row| row.idle_retries), u64::from(completed),
+        u64::from(fresh_event), u64::from(worked), u64::from(first_owed),
+        u64::from(advanced), route, action, identity[2], identity[3], identity[4],
+        identity[5], identity[6], identity[7], identity[8]] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+/// Count a retry turn that ended in the same scheduler yield; any other end resets the count.
+/// Past [`IDLE_RETRY_STALL`] the row reports a parked idle stall, bounded to the first eight
+/// and then powers of two (#382 C').
+unsafe fn note_idle_retry(selector: QueuedCallbackSelector, same_yield: bool) {
+    let Some(row) = (&mut *core::ptr::addr_of_mut!(CLAIMS))
+        .get_mut(selector.claim.index).and_then(Option::as_mut)
+        .filter(|row| selector.claim.owns(row)) else { return };
+    row.idle_retries = if same_yield { row.idle_retries.saturating_add(1) } else { 0 };
+    if row.idle_retries <= IDLE_RETRY_STALL { return; }
+    let over = row.idle_retries - IDLE_RETRY_STALL;
+    if over > 8 && !over.is_power_of_two() { return; }
+    let route = row.continuation.parked()
+        .and_then(|pump| pump.child_work_identity())
+        .map_or(0, |identity| identity.route.badge());
+    print_str(b"[executor-turn] parked-idle-stall route=");
+    print_u64(route);
+    print_str(b" wait=idle retries=");
+    print_u64(row.idle_retries);
+    print_str(b"\n");
 }

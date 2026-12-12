@@ -1204,6 +1204,28 @@ unsafe fn runs_with_receive_child(row: &Work) -> bool {
     )
 }
 
+/// Release this page-in's thread dependency before retrying an exact terminated caller.
+/// A pending or uncertain effect stays in its original row and cannot be reconciled here.
+unsafe fn finish_completed_row(
+    index: usize, work: Work, done: bool, handler: &mut ExecNtHandler,
+) {
+    let logical = work.logical;
+    let terminal = done && (handler.pm.thread(work.logical.thread().thread_id())
+        .is_some_and(|thread| thread.state == nt_process::ThreadState::Terminated)
+        || handler.pm.process(work.logical.process().pid)
+            .is_some_and(|process| process.state == nt_process::ProcessState::Terminated));
+    if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
+    *core::ptr::addr_of_mut!(EXECUTING_SOURCE) = None;
+    *core::ptr::addr_of_mut!(EXECUTING_PROBE) = None;
+    EXECUTING_TID.store(0, Ordering::Release);
+    EXECUTING_PI.store(u64::MAX, Ordering::Release);
+    EXECUTING_CALLER_PI.store(u64::MAX, Ordering::Release);
+    EXECUTING_INDEX.store(u64::MAX, Ordering::Release);
+    if terminal {
+        let _ = hosted_termination::reconcile(handler, logical);
+    }
+}
+
 unsafe fn redrive_rows(
     handler: &mut ExecNtHandler, dispatcher: &NativeSyscallDispatcher, receive_child_only: bool,
 ) {
@@ -1304,13 +1326,7 @@ unsafe fn redrive_rows(
                         advance(handler, dispatcher, &mut work),
             }
         });
-        if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
-        *core::ptr::addr_of_mut!(EXECUTING_SOURCE) = None;
-        *core::ptr::addr_of_mut!(EXECUTING_PROBE) = None;
-        EXECUTING_TID.store(0, Ordering::Release);
-        EXECUTING_PI.store(u64::MAX, Ordering::Release);
-        EXECUTING_CALLER_PI.store(u64::MAX, Ordering::Release);
-        EXECUTING_INDEX.store(u64::MAX, Ordering::Release);
+        finish_completed_row(index, work, done, handler);
     }
     let now = monotonic_time_100ns();
     NEXT.store(if immediate_followup

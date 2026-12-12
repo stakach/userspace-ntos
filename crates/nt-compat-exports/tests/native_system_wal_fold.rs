@@ -144,16 +144,20 @@ fn completed_native_fold_can_advance_inside_the_active_irp_pump() {
         .expect("active component Receive pump");
     let body = &pump[start..];
     let loop_start = body.find("loop {").expect("retained Receive loop");
-    let mutation = body.find("crate::registry_mutation_work::redrive_provider()")
-        .expect("CM mutation redrive under held parent");
+    let pass_call = body.find("nested_root_progress_pass(&NestedProgressHost::pump(ch, route))")
+        .expect("nested root progress under held parent");
     let next_message = body.find("runtime::next_message(route)")
         .expect("blocking Receive frontier");
-    let progress = body.find("redrive_retained_system_wal_fold_after_native_completion()")
+    assert!(loop_start < pass_call && pass_call < next_message);
+    let pass = source("nested_root_progress.rs");
+    let mutation = pass.find("crate::registry_mutation_work::redrive_provider()")
+        .expect("CM mutation redrive under held parent");
+    let progress = pass.find("redrive_retained_system_wal_fold_after_native_completion()")
         .expect("exact folded checkpoint continuation under held parent");
-    assert!(loop_start < progress && progress < mutation && mutation < next_message,
+    assert!(progress < mutation,
         "the folded checkpoint must release CM's writer before a BUSY mutation retries or the active IRP pump waits");
-    let narrow = &body[loop_start..mutation];
-    assert!(!narrow.contains("finalize_service_loop_state("),
+    assert!(!body[loop_start..pass_call].contains("finalize_service_loop_state(")
+        && !pass[..mutation].contains("finalize_service_loop_state("),
         "the active IRP pump must not run the generic provider/filesystem finalizer");
 }
 
@@ -167,14 +171,21 @@ fn overdue_wal_fold_progresses_at_nested_receive_boundary_without_timer_storm() 
 
     let pump = source("component_shared_pump.rs");
     let body = &pump[pump.find("pub(super) unsafe fn receive(").unwrap()..];
-    let fold = body.find("service_due_system_wal_fold()")
-        .expect("nested receiver must service a due SYSTEM WAL fold");
+    let pass_call = body.find("nested_root_progress_pass(&NestedProgressHost::pump(ch, route))")
+        .expect("nested receiver must run the nested root progress pass");
     let next_message = body.find("runtime::next_message(route)")
         .expect("next blocking receive");
-    assert!(fold < next_message,
+    assert!(pass_call < next_message,
         "a retained IRP pump must advance the fold before it blocks for another message");
-    let narrow = &body[..fold];
-    assert!(narrow.contains("runtime::nested::park_current()"),
+    let pass = source("nested_root_progress.rs");
+    let fold = pass.find("service_due_system_wal_fold()")
+        .expect("nested receiver must service a due SYSTEM WAL fold");
+    let narrow = &pass[pass.find("let wal_fold_pending").unwrap()..fold];
+    assert!(narrow.contains("host.bracket("),
+        "the fold must run inside the host's park/restore bracket");
+    let host = &pass[pass.find("    unsafe fn bracket<R>(").unwrap()..];
+    let host = &host[..host.find("service()").unwrap()];
+    assert!(host.contains("runtime::nested::park_current()"),
         "the fold must run with its physical Receive parent parked");
 
     let service = source("service_sec_image.rs");

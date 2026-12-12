@@ -50,7 +50,11 @@ mod driver_turn_pool;
 #[path = "native_pump_turn.rs"]
 mod pump_turn;
 #[cfg(feature = "executor-processor-number-route")]
-pub(crate) use pump_turn::{park_receive, ParkedReceive, ParkedReceiveOutcome};
+pub(crate) use pump_turn::{
+    member_release_epoch, on_turn_member, park_receive, ParkedReceive, ParkedReceiveOutcome,
+    PumpTurnError,
+    PumpTurnSelector,
+};
 #[cfg(feature = "executor-processor-number-route")]
 pub(crate) use processor_route::{park_current_processor_number, ProcessorDispatch};
 

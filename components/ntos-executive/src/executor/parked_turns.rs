@@ -65,6 +65,7 @@ unsafe fn wake_epochs() -> nt_driver_start::WakeEpochs {
         file_blocked: crate::driver_launch::file_row_block_epoch(),
         connect_quarantined: crate::driver_launch::connect_row_quarantine_epoch(),
         local_child: nt_driver_start::local_child_identity(local_child_inputs()),
+        member_released: crate::executor::member_release_epoch(),
     }
 }
 

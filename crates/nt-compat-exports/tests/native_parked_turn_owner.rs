@@ -90,6 +90,7 @@ fn hoisted(source: &str) -> String {
 
 /// The only part that names the owner's spelling: everything the cases call goes through here.
 const HARNESS: &str = r#"
+static QUEUED_ROOT_RECEIVE_ARM_TRACED: AtomicU64 = AtomicU64::new(0);
 struct ExecutorLocal { parked_turns: &'static ParkedTurnSignals }
 static ROOT_PARKED_TURN_SIGNALS: ParkedTurnSignals = ParkedTurnSignals::new();
 static ROOT_LOCAL: ExecutorLocal = ExecutorLocal { parked_turns: &ROOT_PARKED_TURN_SIGNALS };
@@ -231,6 +232,10 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 static LOG: Mutex<Vec<String>> = Mutex::new(Vec::new());
 fn log(event: impl Into<String>) { LOG.lock().unwrap().push(event.into()); }
 fn take_log() -> Vec<String> { core::mem::take(&mut *LOG.lock().unwrap()) }
+// Timer assertions compare effects. Receive-arm receipts are observation only.
+fn take_effect_log() -> Vec<String> {
+    take_log().into_iter().filter(|entry| !entry.starts_with("print:")).collect()
+}
 
 static NOW: AtomicU64 = AtomicU64::new(0);
 fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
@@ -265,6 +270,18 @@ pub mod nt_time {
     #[derive(Clone, Copy)]
     pub struct TimeSnapshot { pub monotonic_100ns: u64 }
 }
+pub mod nt_delay_execution { pub use crate::nt_time::TimeSnapshot; }
+struct TimerShot;
+impl TimerShot {
+    fn is_armed(&self) -> bool { false }
+    fn physical_wake_100ns(&self) -> u64 { 0 }
+}
+static LAST_REARM_AUTHORITY: TimerShot = TimerShot;
+static LAST_REARM_SOURCE: AtomicU64 = AtomicU64::new(0);
+static TIMER_SHOTS_PROGRAMMED: AtomicU64 = AtomicU64::new(0);
+static TIMER_SHOTS_RETAINED: AtomicU64 = AtomicU64::new(0);
+static DELAY_TIMER_IRQ_STATE: AtomicU64 = AtomicU64::new(0);
+static TIMER_TICKS_SEEN: AtomicU64 = AtomicU64::new(0);
 fn nt_time_snapshot() -> nt_time::TimeSnapshot {
     nt_time::TimeSnapshot { monotonic_100ns: monotonic_time_100ns() }
 }
@@ -367,6 +384,12 @@ pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     pub fn lane_idle_epoch() -> u64 { LANE_IDLE.load(Ordering::Relaxed) }
 }}}}
 use spawn_hosts::shared_ingress::owner::runtime::LANE_IDLE;
+pub mod executor {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    /// Pool members released back to idle (#382 T3).
+    pub static MEMBER_RELEASES: AtomicU64 = AtomicU64::new(0);
+    pub fn member_release_epoch() -> u64 { MEMBER_RELEASES.load(Ordering::Relaxed) }
+}
 
 fn print_str(bytes: &[u8]) { log(format!("print:{}", std::str::from_utf8(bytes).unwrap())); }
 fn print_u64(value: u64) { log(format!("print:{value}")); }
@@ -523,7 +546,7 @@ fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
         assert!(can_park_queued(&p));
         assert!(prepare_queued(&mut p));
         assert_eq!(observed(), (false, true));
-        assert!(take_log().is_empty(), "its child's Call or the wake epochs end the wait");
+        assert!(take_effect_log().is_empty(), "its child's Call or the wake epochs end the wait");
 
         // A recorded step is not a parkable action.
         *driver_launch::ACTION.lock().unwrap() = Some(Action::ResumeRecordedStep(first));
@@ -535,7 +558,7 @@ fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
         *driver_launch::ACTION.lock().unwrap() = Some(Action::RetryRestore(refreshed));
         assert!(prepare_queued(&mut p));
         assert_eq!(queued_owners(&p), vec![refreshed]);
-        assert!(take_log().is_empty(), "a restore retry wakes on the next root event, not a shot");
+        assert!(take_effect_log().is_empty(), "a restore retry wakes on the next root event, not a shot");
 
         // A newer claim pushes its own turn above it; an older one is refused.
         let newer = Selector { claim: 2, reply: 80 };
@@ -747,24 +770,24 @@ fn a_parked_turn_wakes_for_a_time_gated_nested_runner_deadline() {
             vec![(deadline, DELAY_TIMER_SOURCE_PROVIDER_DIRECTORY)];
         set(Some(deadline));
         assert!(prepare_queued(&mut p));
-        assert_eq!(take_log(), vec![format!("program:24:{deadline}")],
+        assert_eq!(take_effect_log(), vec![format!("program:24:{deadline}")],
             "a parked queued-callback turn stranded the nested runner's retry deadline");
 
         // A due deadline the pass did not run arms once, then waits for it to move: no spin.
         set(Some(1_000));
         assert!(prepare_queued(&mut p));
-        assert_eq!(take_log(), vec!["program:24:1000".to_owned()]);
+        assert_eq!(take_effect_log(), vec!["program:24:1000".to_owned()]);
         assert!(prepare_queued(&mut p));
-        assert!(take_log().is_empty(), "an unchanged due owner would program an immediate shot: a spin");
+        assert!(take_effect_log().is_empty(), "an unchanged due owner would program an immediate shot: a spin");
         set(None);
         assert!(prepare_queued(&mut p));
-        assert!(take_log().is_empty());
+        assert!(take_effect_log().is_empty());
 
         // The AddDevice turn's parked receive takes the same shot.
         install_add(&mut p, DRIVER_START);
         set(Some(deadline));
         assert!(prepare_add(&mut p));
-        assert_eq!(take_log(), vec![format!("program:24:{deadline}")],
+        assert_eq!(take_effect_log(), vec![format!("program:24:{deadline}")],
             "a parked AddDevice turn stranded the nested runner's retry deadline");
     }
 }

@@ -27,7 +27,8 @@ class DesktopSearchFlowTests(unittest.TestCase):
                                  (("verified_text_click", (100, 690)),))
                 self.assertIsNotNone(steps[start + 1].readiness_poll_seconds)
                 self.assertEqual(names[start + 2], "command-prompt-search")
-                self.assertEqual(steps[start + 2].actions, (("type", "command"),))
+                self.assertEqual(steps[start + 2].actions,
+                                 (("key", ("ctrl", "a")), ("type", "command")))
                 self.assertEqual(names[start + 3], "command-prompt")
                 self.assertEqual(steps[start + 3].actions,
                                  (("verified_click", (100, 261)),))

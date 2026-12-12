@@ -32,6 +32,8 @@ pub struct WakeEpochs {
     /// The identity of a CONNECT pump's empty child decision's inputs
     /// ([`local_child_identity`]).
     pub local_child: u64,
+    /// Driver-turn pool members released back to idle (#382 T3).
+    pub member_released: u64,
 }
 
 /// The inputs of a CONNECT pump's empty child decision (#382, #652): its nested child step
@@ -96,6 +98,8 @@ pub enum WakeSource {
     LocalChild,
     /// The queued-callback settlement spent its budget on progress with work left (#700).
     QueuedSettlement,
+    /// A driver-turn pool member was released back to idle (#382 T3).
+    MemberRelease,
 }
 
 impl WakeSource {
@@ -115,6 +119,7 @@ impl WakeSource {
             Self::DeferredStart => b"deferred-start",
             Self::LocalChild => b"local-child",
             Self::QueuedSettlement => b"queued-settlement",
+            Self::MemberRelease => b"member-release",
         }
     }
 }
@@ -266,6 +271,10 @@ fn advanced(seen: WakeEpochs, current: WakeEpochs) -> Option<WakeSource> {
             seen.local_child != current.local_child,
             WakeSource::LocalChild,
         ),
+        (
+            seen.member_released != current.member_released,
+            WakeSource::MemberRelease,
+        ),
     ]
     .into_iter()
     .find_map(|(moved, source)| moved.then_some(source))
@@ -321,6 +330,9 @@ pub enum ParkedWait {
     /// re-imports it from its row, ahead of any native arrival, so that receive is its wake.
     /// Withholding it until other progress moves would leave it no wake at all.
     DeferredChild,
+    /// The turn's step found no admissible driver-turn pool member (#382 T3). Its step stays in
+    /// its row, never run on the root; a member's release to idle is its event.
+    PoolMember,
 }
 
 /// The lifecycle states of a parked turn.
@@ -393,6 +405,9 @@ pub const fn parked_turn_wake(state: ParkedTurnState) -> Option<TurnWake> {
             | ParkedWait::ParentRetry
             | ParkedWait::DeferredChild,
         ) => Some(TurnWake::Endpoint),
+        ParkedTurnState::Parked(ParkedWait::PoolMember) => {
+            Some(TurnWake::Epoch(WakeSource::MemberRelease))
+        }
         ParkedTurnState::Parked(ParkedWait::PumpChild) => {
             Some(TurnWake::Epoch(WakeSource::LocalChild))
         }

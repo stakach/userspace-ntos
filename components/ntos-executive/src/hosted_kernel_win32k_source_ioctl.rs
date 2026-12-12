@@ -765,8 +765,12 @@ impl CaptureWork {
                 self.packet_address, self.packet_length, self.packet_generation,
             ) {
                 Ok((lease, packet)) => {
-                    if let Err(error) = wire::decode_request(&packet) {
-                        return self.fail(wire_status(error));
+                    let request = match wire::decode_request(&packet) {
+                        Ok(request) => request,
+                        Err(error) => return self.fail(wire_status(error)),
+                    };
+                    if request.code == nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT {
+                        crate::present_park_watch::watch().present_decoded();
                     }
                     self.packet = Some((lease, packet));
                     self.phase = CapturePhase::IrpHeader;
@@ -1970,6 +1974,28 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
     if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop(), Some(index));
     (selection, step)
+}
+
+/// Report the live display-provider work during a quiet interval. A decoded request can
+/// still be in capture or have been refused before it became an admitted Work row.
+pub(crate) unsafe fn trace_present_work() {
+    use core::fmt::Write;
+    let mut rows = (&*core::ptr::addr_of!(WORK)).iter().flatten()
+        .filter(|work| work.code == nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT);
+    let first = rows.next();
+    let count = usize::from(first.is_some()) + rows.count();
+    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let _ = write!(record, "[present-work] admitted-live={}", count);
+    if let Some(work) = first {
+        let lane = work.dispatch.lane();
+        let _ = write!(record,
+            " lane={}/{} epoch={} reply={} token={} entered={} pending={} terminal={:?} reply-acked={} terminal-acked={} handoff-pending={} indeterminate={}",
+            lane.index, lane.generation, work.dispatch.epoch(), work.reply, work.token,
+            work.entered, work.pending, work.terminal, work.reply_acked, work.terminal_acknowledged,
+            work.awaiting_page_handoff, work.indeterminate);
+    }
+    let _ = writeln!(record);
+    sel4_rt::print_record(record.bytes());
 }
 
 /// A completed present names its lane to the root's present/input park watch.

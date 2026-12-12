@@ -306,7 +306,8 @@ fn serviced_scheduler_yield_blocks_on_exact_worker_receive_despite_renewed_timer
         fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
             // The physical receive, or a pool member's park at it (#382 step 2c).
             if matches!(&*call.func, Expr::Path(path) if path.path.is_ident("receive_or_park")) {
-                self.0 |= call.args.len() == 5
+                // Then the channel's kind and child-work capability (#382 T3 C').
+                self.0 |= call.args.len() == 7
                     && matches!(&call.args[0], Expr::Path(path)
                         if path.path.is_ident("route"))
                     && matches!(&call.args[1], Expr::Path(path)

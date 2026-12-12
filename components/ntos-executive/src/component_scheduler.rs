@@ -14,6 +14,20 @@ pub(crate) use service_continuation::drive as drive_kept_pumps;
 
 static YIELDS: AtomicU64 = AtomicU64::new(0);
 
+/// Times root's queued-callback park has run the scheduler service and the nested root
+/// progress pass (#382 C'). A driver-turn member's owed service completes only once this has
+/// moved past its yield; root alone advances it.
+static ROOT_SCHEDULER_SERVICES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn scheduler_service_epoch() -> u64 {
+    ROOT_SCHEDULER_SERVICES.load(Ordering::Acquire)
+}
+
+/// Root ran the scheduler service and the progress pass for its parked queued callback.
+pub(crate) fn note_root_scheduler_service() {
+    ROOT_SCHEDULER_SERVICES.fetch_add(1, Ordering::Release);
+}
+
 #[derive(Clone, Copy)]
 enum StartupKind { Source, Class }
 
@@ -455,6 +469,12 @@ impl HostedPumpRestore {
         })
     }
 
+    /// A retained scheduler yield still owed root's scheduler service (#382 C'): its retry
+    /// turn would only retain it again, so its owner waits for root's next service.
+    pub(crate) fn awaits_root_service(&self) -> bool {
+        matches!(self, Self::SchedulerYieldRetained(pending) if pending.awaits_root_service())
+    }
+
     /// A retained continuation its owner may drive again with [`retry_child_work`], without
     /// selecting a new child.
     pub(crate) fn retryable_continuation(&self) -> bool {
@@ -790,6 +810,11 @@ pub(super) struct PendingSchedulerYield {
     /// The exact win32k page was busy before a root-owned receive. The scheduler service and
     /// nested parent restore are already consumed; retry only that same receive.
     waiting_for_page: bool,
+    /// Root's scheduler-service epoch when a driver-turn member retained this yield owing
+    /// root's service (#382 C'); its retry waits for the epoch to move. `None` when root
+    /// retained it: nothing is owed, and its lane (possibly still running) needs the next
+    /// turn to drive it (KVM 48287752356).
+    service_epoch: Option<u64>,
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -797,6 +822,9 @@ enum SchedulerYieldOrigin {
     ServiceRefused,
     PostReceive,
     NestedRestore,
+    /// The member's park entered an uncertain physical effect. Its exact pump and Reply stay
+    /// in the owner, but no ticket exists that could authorize another service or receive.
+    PhysicalParkRetained,
 }
 
 /// Observational continuation stage. The retained ticket is still owned by PendingSchedulerYield;
@@ -808,10 +836,17 @@ pub(super) enum PendingSchedulerProgress {
 }
 
 impl PendingSchedulerYield {
+    /// A driver-turn member's retained yield whose owed scheduler service root has not run
+    /// since it was retained (#382 C'): retrying it could only retain it again.
+    pub(crate) fn awaits_root_service(&self) -> bool {
+        self.service_epoch == Some(scheduler_service_epoch())
+    }
     pub(super) const fn retryable(&self) -> bool {
-        self.entered.step.retryable() || self.waiting_for_projection || self.waiting_for_page
+        !matches!(self.origin, SchedulerYieldOrigin::PhysicalParkRetained)
+            && (self.entered.step.retryable() || self.waiting_for_projection || self.waiting_for_page)
     }
     pub(super) fn retry_progress(&self) -> Option<PendingSchedulerProgress> {
+        if self.origin == SchedulerYieldOrigin::PhysicalParkRetained { return None; }
         if self.waiting_for_projection || self.waiting_for_page { return None; }
         match self.entered.step {
             SchedulerYieldStep::Service => Some(PendingSchedulerProgress::Service),
@@ -821,7 +856,8 @@ impl PendingSchedulerYield {
     }
     /// The park was refused, so the lane was never held and still executes.
     const fn lane_running(&self) -> bool {
-        matches!(self.entered.step, SchedulerYieldStep::Service)
+        !matches!(self.origin, SchedulerYieldOrigin::PhysicalParkRetained)
+            && matches!(self.entered.step, SchedulerYieldStep::Service)
             && !self.waiting_for_projection
     }
 }
@@ -853,6 +889,14 @@ unsafe fn drive_scheduler_receive_once(
         }
         trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 2, Some(result));
         trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 2, Some(result));
+        // A driver-turn member never runs root's timer, IRQ or DPC work (#382 C').
+        if crate::executor::on_turn_member() {
+            return member_service_owed(EnteredPump {
+                channel: *channel, route: entered.route, caller: entered.caller,
+                parent: entered.parent.take(), result: *result, step: *step,
+                resume: ReceiveResume::SchedulerService, ordinals: entered.ordinals,
+            });
+        }
         let serviced = scope.service_irq_yield(channel.shared_va);
         if let (Some(owner), Ok(sample)) = (observed_owner, serviced.as_ref()) {
             owner.record_scheduler_service(*sample);
@@ -871,6 +915,7 @@ unsafe fn drive_scheduler_receive_once(
                 origin: SchedulerYieldOrigin::ServiceRefused,
                 waiting_for_projection: false,
                 waiting_for_page: false,
+                service_epoch: None,
             });
         }
         trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 3, Some(result));
@@ -893,6 +938,7 @@ unsafe fn drive_scheduler_receive_once(
                     dispatch, origin: SchedulerYieldOrigin::PostReceive,
                     waiting_for_projection: false,
                     waiting_for_page: true,
+                    service_epoch: None,
                 });
             }
             Err(crate::win32k_glue::RootMaintenancePageError::Uncertain) => {
@@ -946,6 +992,44 @@ unsafe fn drive_scheduler_receive_once(
     SchedulerReceiveIteration::Continue
 }
 
+/// A member's scheduler yield owes root's service. Park the running lane, if any, exactly as
+/// the service would, so root can receive while the turn is retained; leave the timer, IRQ and
+/// DPC work, and the restore, to root's queued-callback park and the epoch it advances.
+unsafe fn member_service_owed(mut entered: EnteredPump) -> SchedulerReceiveIteration {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    use runtime::nested::ServiceParkOutcome;
+    let (step, origin) = match runtime::nested::park_current_service() {
+        // No lane runs: nothing is held, the service alone is owed.
+        ServiceParkOutcome::NoRunningLane =>
+            (SchedulerYieldStep::Service, SchedulerYieldOrigin::ServiceRefused),
+        ServiceParkOutcome::Parked(parent) => match parent.into_scheduler_service_ticket() {
+            Ok(ticket) =>
+                (SchedulerYieldStep::Restore(ticket), SchedulerYieldOrigin::ServiceRefused),
+            Err(ticket) =>
+                (SchedulerYieldStep::Quarantined(ticket), SchedulerYieldOrigin::ServiceRefused),
+        },
+        // The park was refused before any effect: the lane still runs, the service is owed.
+        ServiceParkOutcome::RefusedNoEffect(_) =>
+            (SchedulerYieldStep::Service, SchedulerYieldOrigin::ServiceRefused),
+        // No restore ticket exists for a physical effect that may already have happened.
+        // Keep the complete entered pump in the owner, with no retry or receive authority.
+        ServiceParkOutcome::Retained(_) =>
+            (SchedulerYieldStep::Service, SchedulerYieldOrigin::PhysicalParkRetained),
+    };
+    entered.step = step;
+    let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
+    SchedulerReceiveIteration::Retained(PendingSchedulerYield {
+        entered,
+        dispatch,
+        origin,
+        waiting_for_projection: false,
+        waiting_for_page: false,
+        service_epoch: if origin == SchedulerYieldOrigin::PhysicalParkRetained {
+            None
+        } else { Some(scheduler_service_epoch()) },
+    })
+}
+
 unsafe fn drive_entered_pump(
     scope: &ComponentSchedulerScope,
     entered: EnteredPump,
@@ -979,6 +1063,7 @@ unsafe fn drive_entered_pump(
                     entered, dispatch, origin: SchedulerYieldOrigin::PostReceive,
                     waiting_for_projection: false,
                     waiting_for_page: false,
+                    service_epoch: None,
                 });
             }
             SchedulerReceiveIteration::Continue => {}
@@ -1138,6 +1223,7 @@ unsafe fn drive_entered_pump(
             origin: SchedulerYieldOrigin::NestedRestore,
             waiting_for_projection: false,
             waiting_for_page: false,
+            service_epoch: None,
         });
     }
     if result.completed {
@@ -1201,6 +1287,9 @@ unsafe fn resume_scheduler_yield_with_page(
     mut root_page: Option<&mut crate::win32k_glue::RootMaintenanceReceivePage>,
 ) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    if pending.origin == SchedulerYieldOrigin::PhysicalParkRetained {
+        return HostedPumpRestore::SchedulerYieldRetained(pending);
+    }
     // A post-receive turn may still own its own running lane: its next scheduler service
     // parks that lane before the receive. The old refused-service and nested-restore paths
     // have no such witness, and a foreign running lane always keeps this owner retained.
@@ -1233,6 +1322,16 @@ unsafe fn resume_scheduler_yield_with_page(
             return HostedPumpRestore::SchedulerYieldRetained(pending);
         }
     }
+    // Root's queued-callback park ran the service a member owes, or nothing has moved. A
+    // root-retained yield owes nothing: its Service step is owed afresh by this turn.
+    if crate::executor::on_turn_member() && pending.service_epoch.is_some() {
+        if pending.awaits_root_service() {
+            return HostedPumpRestore::SchedulerYieldRetained(pending);
+        }
+        if pending.entered.step == SchedulerYieldStep::Service {
+            pending.entered.step = SchedulerYieldStep::Receive;
+        }
+    }
     pending.entered.step = retry_scheduler_yield_restore(pending.entered.step);
     if !matches!(pending.entered.step, SchedulerYieldStep::Service | SchedulerYieldStep::Receive) {
         return HostedPumpRestore::SchedulerYieldRetained(pending);
@@ -1246,7 +1345,7 @@ unsafe fn resume_scheduler_yield_with_page(
         }
     }
     let PendingSchedulerYield { mut entered, dispatch, origin, waiting_for_projection,
-        waiting_for_page: _ } = pending;
+        waiting_for_page: _, service_epoch: _ } = pending;
     // The lane runs again. It must still be the exact dispatch, caller and projection that
     // stopped; otherwise the receive is never taken and the result stays uncertain.
     let authentic = match entered.route {
@@ -1269,6 +1368,7 @@ unsafe fn resume_scheduler_yield_with_page(
                     return HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
                         entered, dispatch, origin, waiting_for_projection,
                         waiting_for_page: true,
+                        service_epoch: None,
                     });
                 }
                 Err(crate::win32k_glue::RootMaintenancePageError::Uncertain) => {
@@ -1521,6 +1621,30 @@ fn trace_connect_child_quarantine(reason: u64) {
     print_u64(reason); print_str(b"\n");
 }
 
+/// One queued callback's provider step, taken out of its queue row: resume its recorded child
+/// step, or (with none) retry its restore. It owns the pump and the step until it returns them.
+pub(crate) struct QueuedCallbackStep {
+    pub(crate) pump: HostedPumpRestore,
+    pub(crate) step: Option<crate::service_sec_image::NestedChildStep>,
+}
+
+/// What the provider step returned: the next pump, or both owners back when the pump could not
+/// take the recorded step.
+pub(crate) type QueuedCallbackStepResult =
+    Result<HostedPumpRestore, (HostedPumpRestore, crate::service_sec_image::NestedChildStep)>;
+
+/// Run one queued callback's provider step (#382 T3). This is the only part of the queued turn
+/// that runs on a driver-turn member: it enters the provider's pump and touches no queue row.
+pub(crate) unsafe fn run_queued_callback_step(
+    queued: QueuedCallbackStep,
+) -> QueuedCallbackStepResult {
+    let QueuedCallbackStep { pump, step } = queued;
+    match step {
+        None => Ok(retry_child_work(pump)),
+        Some(step) => resume_child_work(pump, step),
+    }
+}
+
 pub(super) unsafe fn resume_child_work(
     pump: HostedPumpRestore,
     step: crate::service_sec_image::NestedChildStep,
@@ -1616,6 +1740,7 @@ pub(crate) unsafe fn retain_root_nested_service(
         dispatch: Some(dispatch), origin: SchedulerYieldOrigin::NestedRestore,
         waiting_for_projection: false,
         waiting_for_page: false,
+        service_epoch: None,
     }))
 }
 

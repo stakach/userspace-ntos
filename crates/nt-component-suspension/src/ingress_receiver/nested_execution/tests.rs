@@ -778,6 +778,18 @@ fn receive_restore_fence_held_only_by_page_holder_lane_is_a_no_effect_wait() {
     assert_eq!(f.lanes.receive_restore_readiness(&scope, key, owner, child),
         Err(crate::LaneError::Busy));
     assert!(f.lanes.receive_restore_fenced_only_by(&scope, key, owner, child, holder.lane()));
+    let fence = f.lanes.receive_restore_fence_snapshot(
+        &scope, key, owner, child, Some(holder.lane()));
+    assert_eq!(fence.scope, Ok(()));
+    assert!(fence.waiting_frame.is_ok());
+    assert_eq!(fence.running, Some(holder.lane()));
+    assert_eq!(fence.terminal_count, 0);
+    assert!(!fence.terminal_foreign);
+    assert_eq!(fence.newest_nested_execution, None);
+    assert!(fence.execution_busy && fence.sole_holder_fence);
+    let foreign = f.lanes.receive_restore_fence_snapshot(
+        &scope, key, owner, child, Some(dispatch.lane()));
+    assert!(!foreign.sole_holder_fence);
     assert!(!f.lanes.receive_restore_fenced_only_by(&scope, key, owner, child, dispatch.lane()),
         "a fence held by another lane is not this holder's progress");
     let foreign_child = child_settlement().admission_key();
@@ -788,10 +800,16 @@ fn receive_restore_fence_held_only_by_page_holder_lane_is_a_no_effect_wait() {
         "the wait observation has no effect on the Waiting child");
 
     // A newer nested execution is a different ordering obligation, not the holder's progress.
-    let _nested = f.receiver.suspend_for_nested_execution(
+    let nested = f.receiver.suspend_for_nested_execution(
         holder_route, holder, &mut f.lanes, &f.peers, bound,
     ).unwrap();
     assert!(!f.lanes.receive_restore_fenced_only_by(&scope, key, owner, child, holder.lane()));
+    let nested_fence = f.lanes.receive_restore_fence_snapshot(
+        &scope, key, owner, child, Some(holder.lane()));
+    assert_eq!(nested_fence.newest_nested_execution, Some((
+        holder.lane(), nested.identity().sequence(), f.lanes.binding(holder.lane()).unwrap(),
+    )));
+    assert!(!nested_fence.sole_holder_fence);
     assert_eq!(f.lanes.frame(dispatch.lane(), key).unwrap().unwrap(), &original);
 }
 

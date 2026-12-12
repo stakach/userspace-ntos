@@ -21,6 +21,7 @@ SCAN_CODES = {
     "s": 0x1f, "t": 0x14, "u": 0x16, "v": 0x2f, "x": 0x2d,
     "comma": 0x33, "dot": 0x34, "equal": 0x0d, "minus": 0x0c, "slash": 0x35,
     "spc": 0x39, "ret": 0x1c, "shift": 0x2a,
+    "ctrl": 0x1d,
 }
 CLASS_RECORD = re.compile(
     rb"\[kbd-class-record\] sequence=(\d+) code=(?:0x)+([0-9a-fA-F]+) "

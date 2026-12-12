@@ -119,6 +119,15 @@ impl ParkedParentHandle {
         ticket
     }
 
+    /// Transfer a newly parked scheduler-service parent into the exact restore owner. The
+    /// ticket is retained even if the pure row transition refuses; that refusal cannot make
+    /// the physical hold safe to drop or authorize a second park.
+    pub(crate) unsafe fn into_scheduler_service_ticket(self) -> Result<NestedRestoreTicket, NestedRestoreTicket> {
+        let admitted = retain_parked_parent_for_restore(&self, false);
+        let ticket = self.into_ticket();
+        admitted.map(|()| ticket).map_err(|_| ticket)
+    }
+
     pub(crate) fn identity(&self) -> NestedExecutionIdentity {
         self.identity
     }
@@ -212,7 +221,7 @@ unsafe impl NestedPreEntryParentRestoreReceipt for RestoredSourceIoctlPage {
     fn scope_identity(&self) -> NestedExecutionIdentity { self.0 }
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ParentPhase {
     /// The row exists before any physical effect. No scope has been created yet.
     Acquiring,
@@ -1242,19 +1251,29 @@ pub(crate) unsafe fn restore_or_retain(
 pub(crate) unsafe fn retain_child_work_parent(
     handle: &mut Option<ParkedParentHandle>,
 ) -> Result<Option<NestedRestoreTicket>, Error> {
-    let Some(ticket) = handle.as_ref() else { return Ok(None) };
+    let Some(parent_handle) = handle.as_ref() else { return Ok(None) };
+    retain_parked_parent_for_restore(parent_handle, true)?;
+    Ok(claim_refused(handle))
+}
+
+/// Both child work and scheduler service first name the same retained physical row. The
+/// transfer is pure; only its caller decides which continuation owns the resulting ticket.
+unsafe fn retain_parked_parent_for_restore(
+    handle: &ParkedParentHandle, child_work: bool,
+) -> Result<(), Error> {
     let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))
-        .get_mut(ticket.index)
+        .get_mut(handle.index)
         .and_then(Option::as_mut)
         .ok_or(Error::Admission)?;
-    if !row_matches(ticket, parent)
+    if !row_matches(handle, parent)
         || parent.phase != ParentPhase::Parked || !parent.physical.held()
+        || (!child_work && parent.child_work_retained)
     {
         return Err(Error::Admission);
     }
     parent.phase = ParentPhase::RestorePending;
-    parent.child_work_retained = true;
-    Ok(claim_refused(handle))
+    parent.child_work_retained |= child_work;
+    Ok(())
 }
 
 /// Read-only route census for a bounded child-work diagnostic. A set bit reports an observed
@@ -1617,6 +1636,32 @@ pub(crate) unsafe fn restore_pending_ticket(ticket: NestedRestoreTicket) -> Resu
 /// Take explicit ownership of a refused restore (see the ownership rule on the handle).
 pub(crate) fn claim_refused(handle: &mut Option<ParkedParentHandle>) -> Option<NestedRestoreTicket> {
     handle.take().map(ParkedParentHandle::into_ticket)
+}
+
+/// Name the live row behind a blocked older restore without driving either owner.
+pub(crate) unsafe fn trace_nested_restore_owner(
+    lane: nt_component_suspension::LaneHandle,
+    sequence: u64,
+) {
+    use core::fmt::Write as _;
+    let rows = &*core::ptr::addr_of!(PARENTS);
+    let mut record = nt_printf::record::RecordBuffer::<384>::new();
+    if let Some((index, owner)) = rows.iter().enumerate().find_map(|(index, row)| {
+        let row = row.as_ref()?;
+        let scope = row.scope.as_ref()?.identity();
+        (scope.sequence() == sequence && scope.dispatch().lane() == lane)
+            .then_some((index, row))
+    }) {
+        let _ = writeln!(record,
+            "[receive-restore-owner] scope={sequence} lane={lane:?} row={index}/{} dispatch-epoch={} reply={} phase={:?} root-queued={} child-work={} receive={} claimed={} source-ioctl={}",
+            owner.generation, owner.dispatch.epoch(), owner.reply, owner.phase,
+            owner.root_queued, owner.child_work_retained, owner.receive_child,
+            owner.claimed_receive.is_some(), owner.source_ioctl.is_some());
+    } else {
+        let _ = writeln!(record,
+            "[receive-restore-owner] scope={sequence} lane={lane:?} row=absent");
+    }
+    sel4_rt::print_record(record.bytes());
 }
 
 /// An ordinary row has no source-IOCTL or claimed Receive owner of its own.

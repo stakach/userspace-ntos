@@ -24,6 +24,8 @@ pub(crate) mod shared_ingress;
 mod shared_pump;
 #[path = "hosted_file_pump_diagnostic.rs"]
 mod file_pump_diagnostic;
+#[path = "nested_root_progress.rs"]
+mod nested_root_progress;
 #[path = "hosted_seh_pump.rs"]
 mod hosted_seh_pump;
 
@@ -273,6 +275,7 @@ static ROOT_STACK_PHYSICAL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static ROOT_STACK_DXG_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static ROOT_STACK_PUMP_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static ROOT_STACK_DXG_ARMED: AtomicBool = AtomicBool::new(false);
+static MEMBER_PUMP_STACK_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) enum RootStackProbe {
     IngressPhysical,
@@ -313,6 +316,31 @@ unsafe fn trace_root_stack_rsp_value(probe: RootStackProbe, rsp: u64) {
     crate::print_str(b"[root-stack] stage=");
     crate::print_str(stage);
     crate::print_str(b" rsp=");
+    crate::print_u64(rsp);
+    crate::print_str(b"\n");
+}
+
+// Capture the caller's stack pointer before the large pump frame is allocated. A member
+// guard fault cannot report its caller chain, so this bounded receipt distinguishes a
+// deep retained entry from repeated flat receives without changing pump ownership.
+#[inline(always)]
+unsafe fn trace_member_pump_rsp(site: &[u8]) {
+    if !crate::executor::on_turn_member() {
+        return;
+    }
+    let rsp: u64;
+    core::arch::asm!("mov {}, rsp", out(reg) rsp, options(nostack, nomem, preserves_flags));
+    trace_member_pump_rsp_value(site, rsp);
+}
+
+#[inline(never)]
+unsafe fn trace_member_pump_rsp_value(site: &[u8], rsp: u64) {
+    if MEMBER_PUMP_STACK_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) >= 256 {
+        return;
+    }
+    crate::print_str(b"[member-pump-stack] site/rsp=");
+    crate::print_str(site);
+    crate::print_str(b"/");
     crate::print_u64(rsp);
     crate::print_str(b"\n");
 }
@@ -3036,6 +3064,142 @@ pub(crate) unsafe fn component_pump_continue_receive(
     component_pump_continue_receive_half(ch, previous, false, false)
 }
 
+/// Root's own share of the root-global work while a parked queued callback holds it (#382
+/// C'): the work a driver-turn member never runs and a pump receive ran inline before T3. The
+/// timer, IRQ and DPC service, the nested root progress pass (each step bracketed as in a
+/// pump; with no running lane it parks nothing), and an autonomous system-thread Call unless
+/// the registry journal owns the volume.
+///
+/// No acknowledged retained service is resumed here: that leaves its lane Running, and only
+/// the pump that then receives on it (or `root_progress_pass`'s outer run) drives it. This
+/// park drives no lane, so root's next receive would meet it undriven. A member's pump still
+/// resumes its own route; a foreign due wait waits for the callback to settle.
+///
+/// The receipt separates a completed empty scheduler service from work reported by the other
+/// passes. An autonomous transport refusal keeps its owner's entered state: `Err`.
+pub(crate) struct ParkedCallbackRootService {
+    /// The owed timer/IRQ/DPC service returned with its parent restored, even if it was empty.
+    pub(crate) scheduler_completed: bool,
+    /// The service or subsequent root progress had work to report.
+    pub(crate) worked: bool,
+}
+
+/// Keep the callback's scheduler service and later exact-owner wait scan visible as separate
+/// observations. A refused parent restore is reported distinctly from a completed empty
+/// service; neither receipt changes the retained parent.
+fn trace_parked_callback_root_service(
+    selector: crate::driver_launch::QueuedCallbackSelector,
+    // 1: completed, 2: park refused before work, 3: parent restore retained after work.
+    scheduler_end: u64, timer_work: u64, irq_lines: u64, dpcs: u64,
+    owned_wait: u64, progress: bool, autonomous: Result<bool, ()>,
+) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    static INTERESTING: AtomicU64 = AtomicU64::new(0);
+    let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    let interesting = scheduler_end != 1 || timer_work != 0 || owned_wait != 0;
+    let significant = interesting.then(|| INTERESTING.fetch_add(1, Ordering::Relaxed) + 1);
+    if n > 64 && !n.is_power_of_two()
+        && !significant.is_some_and(|event| event <= 32 || event.is_power_of_two())
+    { return; }
+    let identity = selector.diagnostic_identity();
+    print_str(b"[queued-root-service] n/index/sequence/reply/lane/lane-gen/dispatch-epoch/end/timer/irq/dpc/owned-wait/progress/autonomous/autonomous-error=");
+    for value in [n, identity[0], identity[1], identity[9], identity[6], identity[7],
+        identity[8], scheduler_end, timer_work, irq_lines, dpcs, owned_wait,
+        u64::from(progress), u64::from(autonomous.unwrap_or(false)),
+        u64::from(autonomous.is_err())] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+pub(crate) unsafe fn service_root_for_parked_callback(
+    selector: crate::driver_launch::QueuedCallbackSelector,
+    action: crate::driver_launch::QueuedCallbackRootAction,
+) -> Result<ParkedCallbackRootService, ()> {
+    use shared_ingress::owner::runtime;
+    let ((scheduler_end, timer_work, irq_lines, dpcs), scheduler) = {
+        let scope = crate::driver_launch::ComponentSchedulerScope::enter();
+        // As in `root_progress_pass`: a parent this service could not restore is root's.
+        let result = scope.service_irq_yield(0);
+        let observation = match &result {
+            Ok(sample) => {
+                let (timer, irq, dpc) = sample.work_counts();
+                (1, timer, irq, dpc)
+            }
+            Err(crate::driver_launch::SchedulerServiceRefusal::Park) => (2, 0, 0, 0),
+            Err(crate::driver_launch::SchedulerServiceRefusal::ParentRetained(_)) =>
+                (3, 0, 0, 0),
+        };
+        // Drop a refused restore before leaving this scheduler scope, as before the receipt.
+        (observation, result.ok())
+    };
+    // The bootstrap timer scan is absent after the live handler takes ownership. Only a
+    // waiter bound to this callback's exact parked physical route may be acknowledged here;
+    // its member pump will drive that route, while foreign waits remain for the outer loop.
+    let owned_wait = if scheduler.is_some() {
+        crate::driver_launch::service_queued_callback_owner_due_wait(selector, action)
+    } else { 0 };
+    let progress = nested_root_progress::nested_root_progress_pass(
+        &nested_root_progress::NestedProgressHost::root());
+    let passed = match progress {
+        nested_root_progress::NestedRootProgress::Progressed => true,
+        nested_root_progress::NestedRootProgress::Idle => false,
+        nested_root_progress::NestedRootProgress::Stopped(stop) => {
+            trace_root_progress_stop(&stop);
+            false
+        }
+    };
+    let autonomous = if crate::writable_fs::volume_owner::owns_volume() {
+        Ok(false)
+    } else {
+        runtime::service_autonomous().map_err(|_| ())
+    };
+    trace_parked_callback_root_service(selector, scheduler_end, timer_work, irq_lines, dpcs,
+        owned_wait, passed, autonomous);
+    let autonomous = autonomous?;
+    Ok(ParkedCallbackRootService {
+        scheduler_completed: scheduler.is_some(),
+        worked: scheduler.is_some_and(|sample| !sample.is_empty())
+            || owned_wait != 0 || passed || autonomous,
+    })
+}
+
+/// Bounded evidence that a driver-turn member's pump reached an idle receive with no yield of
+/// its own to return the receive to its owner (#382 T3 C'): its park refused it before any
+/// post or Reply. The first eight, then powers of two.
+pub(crate) fn trace_member_idle_park_refused(
+    kind: ReqKind, child_work: bool, route: nt_component_suspension::peer_registry::PeerRoute,
+) {
+    static REFUSED: AtomicU64 = AtomicU64::new(0);
+    let n = REFUSED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    crate::print_str(b"[executor-turn] idle-park-refused kind=");
+    crate::print_str(match kind {
+        ReqKind::Irp => b"irp",
+        ReqKind::Syscall => b"syscall",
+    });
+    crate::print_str(b" child-work=");
+    crate::print_u64(u64::from(child_work));
+    crate::print_str(b" route=");
+    crate::print_u64(route.badge());
+    crate::print_str(b"\n");
+}
+
+/// Bounded evidence that root's own progress pass stopped at a step; the step's work stays
+/// pending for its next pass.
+fn trace_root_progress_stop(stop: &nested_root_progress::NestedRootStop) {
+    static STOPS: AtomicU64 = AtomicU64::new(0);
+    let n = STOPS.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    crate::print_str(match stop {
+        nested_root_progress::NestedRootStop::Wall => b"[root-progress-pass] stopped=wall n=",
+        nested_root_progress::NestedRootStop::RestoreRefused(_) =>
+            b"[root-progress-pass] stopped=restore-refused n=",
+    });
+    crate::print_u64(n);
+    crate::print_str(b"\n");
+}
+
 /// Continue only the receive half after this invocation's scheduler has serviced IRQ/timer
 /// demand. The service pass retains the physical Call and Reply; no request is sent again.
 pub(crate) unsafe fn component_pump_continue_receive_after_scheduler_service(
@@ -3575,6 +3739,7 @@ unsafe fn component_pump_continue_receive_half_scoped(
     claimed_seh: Option<hosted_seh_pump::SehLease>,
     retain_busy: bool,
 ) -> Result<PumpResult, ReceiveContinueError> {
+    trace_member_pump_rsp(b"receive-half");
     if let Some(yielded) = previous.receive_yield() {
         crate::win32k_glue::trace_receive_phase(
             b"resume-enter", yielded.parent, yielded.child, yielded.owner,
@@ -3774,6 +3939,7 @@ enum PumpResume {
 
 #[inline(never)]
 unsafe fn component_pump_inner(ch: &PumpChannel, resume: PumpResume) -> PumpResult {
+    trace_member_pump_rsp(b"enter");
     crate::provider_bugcheck::stop_if_pending();
     let owns_depth = pump_enter_depth(ch, resume);
     component_pump_enter(

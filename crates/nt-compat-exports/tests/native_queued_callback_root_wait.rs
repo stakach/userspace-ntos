@@ -120,7 +120,7 @@ fn queued_wait_acks_the_current_notification_and_arms_no_timer_before_receive() 
         "unsafe fn service_parked_queued_callback_notification(",
     );
     assert!(
-        notify.contains("ack_parked_queued_callback_timer()"),
+        notify.contains("ack_parked_queued_callback_timer(badge)"),
         "the current timer badge must be ACKed before another blocking Receive"
     );
     // The turn wakes on its child's Call or an exact epoch, never a retry shot (#382).

@@ -188,3 +188,59 @@ fn without_a_quarantine_every_predicate_matches_the_one_it_replaced() {
         }
     }
 }
+
+#[test]
+fn first_empty_completed_service_releases_one_yield_but_not_a_repeat() {
+    assert!(queued_callback_service_epoch_advances(true, false, false, true));
+    assert!(!queued_callback_service_epoch_advances(true, false, false, false));
+    assert!(queued_callback_service_epoch_advances(true, true, false, false));
+    assert!(queued_callback_service_epoch_advances(true, false, true, false));
+    for (event, worked, first) in [(false, false, true), (true, false, false), (false, true, false)] {
+        assert!(!queued_callback_service_epoch_advances(false, event, worked, first),
+            "a refused service cannot satisfy a member's owed service");
+    }
+}
+
+#[test]
+fn pre_serviced_notification_credits_only_one_completed_service_of_its_exact_claim() {
+    let exact = WITNESS;
+    let other_claim = Witness { sequence: exact.sequence + 1, ..exact };
+    let foreign = Witness { lane: exact.lane + 1, ..exact };
+    let stale = Witness { generation: exact.generation + 1, ..exact };
+    let other_dispatch = Witness { epoch: exact.epoch + 1, ..exact };
+    let reused_reply = Witness { reply: exact.reply + 1, ..exact };
+    let mut pending = Some(exact);
+    for wrong in [other_claim, foreign, stale, other_dispatch, reused_reply] {
+        assert!(!take_queued_callback_notification_credit(&mut pending, &wrong, true));
+        assert!(!queued_callback_service_epoch_advances(true, false, false, false));
+        assert_eq!(pending, Some(exact), "a different claim cannot consume the event");
+    }
+    assert!(!take_queued_callback_notification_credit(&mut pending, &exact, false));
+    assert_eq!(pending, Some(exact), "refused service leaves the exact credit pending");
+    let credited = take_queued_callback_notification_credit(&mut pending, &exact, true);
+    assert!(credited);
+    assert!(queued_callback_service_epoch_advances(true, credited, false, false));
+    assert_eq!(pending, None);
+    assert!(!take_queued_callback_notification_credit(&mut pending, &exact, true));
+    assert!(!queued_callback_service_epoch_advances(true, false, false, false),
+        "a retry cannot advance on the same notification again");
+}
+
+#[test]
+fn due_wait_selection_requires_the_exact_route_dispatch_and_reply() {
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    struct Route { badge: u64, generation: u64 }
+    let owner = (Route { badge: 20, generation: 2 }, 7u64, 45u64);
+    let stale = (Route { badge: 20, generation: 1 }, 7, 45);
+    let foreign_dispatch = (owner.0, 8, 45);
+    let foreign_reply = (owner.0, 7, 46);
+    let rows = [
+        (stale, 1, true, 1), (foreign_dispatch, 2, true, 2),
+        (foreign_reply, 3, true, 3), (owner, 4, false, 0),
+        (owner, 6, true, 6), (owner, 5, true, 5),
+    ];
+    assert_eq!(oldest_due_owned_wait(Some(owner), rows), Some(5));
+    assert_eq!(oldest_due_owned_wait(None, rows), Some(1));
+    assert_eq!(oldest_due_owned_wait(Some(owner),
+        [(stale, 1, true, 1), (owner, 2, false, 0)]), None);
+}

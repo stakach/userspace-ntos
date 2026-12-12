@@ -162,7 +162,7 @@ pub(crate) fn service(
             for row in pending().iter().filter(|row| row.exec == exec) {
                 if !woken.contains(&row.instance) { woken.push(row.instance); }
             }
-            for waiter in woken { let _ = wake_hosted_driver_waiters_for_instance(waiter); }
+            for waiter in woken { let _ = wake_hosted_driver_waiters_for_instance(waiter, b"spin-release"); }
             return HostedDriverWaitServiceResult::Reply(STATUS_SUCCESS);
         }
         _ => return HostedDriverWaitServiceResult::Reply(STATUS_INVALID_PARAMETER),

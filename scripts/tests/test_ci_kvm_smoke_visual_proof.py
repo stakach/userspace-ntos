@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from scripts import ci_kvm_visual_proof
-from scripts.ci_kvm_cursor import CursorProof
+from scripts.ci_kvm_cursor import CursorProof, prove_cursor_position
 from scripts.ci_kvm_interaction import InteractionRunner, parse_script
 from scripts.ci_kvm_ppm import crop_ppm
 from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
@@ -20,10 +20,67 @@ from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
                                          contains_ver_result, prove_basicproof_directory,
                                          prove_child_stdout_completion,
                                          prove_command_prompt_search_result,
+                                         prove_pointer_masked_command_prompt_search_result,
                                          prove_readonly_attribute, prove_ready_prompt,
                                          prove_start_menu_search_box,
                                          prove_same_start_search_surface,
                                          prove_ver_result)
+
+
+class ResultPanelPointerTests(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_recorded_arrow_over_one_panel_sample_keeps_exact_result_pending(self):
+        # KVM 48740770448 boot 1: at step 6 the arrow covers only the pinned
+        # (100,300) panel sample. The edit, query and result row remain visible.
+        # This is an aim receipt, never authorization to click a masked target.
+        fixture = Path(__file__).parent / "fixtures" / "result_panel_pointer_48740770448"
+        digests = {
+            "neutral": "98274d33eb19f148853a55d35b183b11805b576d46cd7a632f8ac75d85638eec",
+            "aim": "b7126161fe534cb124303e0c3c12ba30ab609dd5f688c387ee606d380ddc5a03",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            frames = {}
+            for label, digest in digests.items():
+                frame = Path(directory) / f"{label}.ppm"
+                frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
+                frames[label] = frame
+            self.assertTrue(prove_command_prompt_search_result(frames["neutral"]).passed)
+            self.assertFalse(prove_same_start_search_surface(
+                frames["neutral"], digests["neutral"], frames["aim"]).passed)
+            cursor = prove_cursor_position(frames["neutral"], frames["aim"], (100, 261))
+            self.assertEqual((cursor.position, cursor.footprint), ((95, 285), (11, 20)))
+            proof = prove_pointer_masked_command_prompt_search_result(
+                frames["neutral"], digests["neutral"], frames["aim"], None, cursor)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.image_sha256, digests["aim"])
+            misplaced = CursorProof((180, 285), frames["aim"].name,
+                                    digests["aim"], (11, 20), 105)
+            self.assertFalse(prove_pointer_masked_command_prompt_search_result(
+                frames["neutral"], digests["neutral"], frames["aim"], None,
+                misplaced).passed)
+            for label, point, color in (
+                ("panel", (250, 300), (0, 0, 0)),
+                ("query", (35, 690), (30, 30, 30)),
+            ):
+                altered = bytearray(frames["aim"].read_bytes())
+                offset = len(b"P6\n1024 768\n255\n")
+                if label == "query":
+                    for y in range(683, 701):
+                        for x in range(18, 180):
+                            pixel = offset + (y * 1024 + x) * 3
+                            altered[pixel:pixel + 3] = bytes(color)
+                else:
+                    pixel = offset + (point[1] * 1024 + point[0]) * 3
+                    altered[pixel:pixel + 3] = bytes(color)
+                bad = Path(directory) / f"{label}.ppm"
+                bad.write_bytes(altered)
+                bad_cursor = CursorProof(cursor.position, bad.name,
+                                         hashlib.sha256(altered).hexdigest(),
+                                         cursor.footprint, cursor.achromatic_pixels)
+                self.assertFalse(prove_pointer_masked_command_prompt_search_result(
+                    frames["neutral"], digests["neutral"], bad, None,
+                    bad_cursor).passed, label)
 
 
 class SearchFocusFrameTests(unittest.TestCase):
@@ -271,20 +328,11 @@ class VisualProofTests(unittest.TestCase):
                                        lambda: 44.34)
             runner.step_started_at = 0
             runner.step_deadline = 60
-            self.assertTrue(runner._rearm_lost_start(
-                script.steps[0], image.name, proof, 44.34),
-                "a visible console may trigger one measured Start reopen")
-            self.assertEqual(runner.start_rearms, 1)
-            self.assertEqual(runner._start_retry_deadline, 60)
-            self.assertEqual(performed, [], "rearm alone must not send a button")
-            entries = [json.loads(line) for line in
-                       (Path(directory) / "interaction.jsonl").read_text().splitlines()]
-            reason = next(entry["reason"] for entry in entries
-                          if entry["event"] == "rearm").lower()
-            self.assertIn("absent", reason)
-            self.assertIn("console", reason)
-            self.assertNotIn("cover", reason)
-            self.assertNotIn("stole", reason)
+            with self.assertRaisesRegex(RuntimeError, "lacks exact wait proof"):
+                runner._rearm_lost_start(script.steps[0], image.name, proof, 44.34)
+            self.assertEqual(performed, [], "unproved clearance must not send input")
+            self.assertFalse((Path(directory) / "interaction.jsonl").exists(),
+                             "unproved clearance must not record a rearm")
 
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
     def test_recorded_command_search_accepts_exact_query_with_end_caret(self):
@@ -764,6 +812,40 @@ class VisualProofTests(unittest.TestCase):
                     image = Path(directory) / f"{label}.ppm"
                     image.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
                     self.assertFalse(sparse_proof(image).passed)
+
+    def test_saved_start_edit_with_only_se_is_still_visible(self):
+        # KVM 48720037110 boot 1, probe 9: the full panel, bordered edit and
+        # magnifier are painted, but only "Se" of the placeholder has arrived.
+        # Probe 8 is the immediately preceding bare desktop; the older console
+        # frame covers the edit. Neither can authorize a search click.
+        fixtures = Path(__file__).parent / "fixtures"
+        cases = (
+            ("start_menu_probe09_48720037110.ppm.gz",
+             "7a2a4e0e405a35d80896e3fac5ceb3c41436f2852c0cb3548e8146ead91bf069",
+             True),
+            ("start_menu_probe08_48720037110.ppm.gz",
+             "e44bbaff3eedc6e88d7a241e867622733f9002eb8f653a5430d22bdd136780a5",
+             False),
+            ("start_menu_probe08_47667444654.ppm.gz",
+             "ff980b32f4f45e983bfe6b0aee408a03cfd7d108ee0cc004fac10d96b722f0b3",
+             False),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            for name, digest, visible in cases:
+                with self.subTest(frame=name):
+                    image = Path(directory) / "recorded.ppm"
+                    image.write_bytes(gzip.decompress((fixtures / name).read_bytes()))
+                    self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+                    with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                        ocr.side_effect = (
+                            subprocess.CompletedProcess([], 0, "All Programs\n", ""),
+                            subprocess.CompletedProcess([], 0, "Se\n", ""),
+                        )
+                        proof = prove_start_menu_search_box(image)
+                    self.assertEqual(proof.passed, visible, proof.error)
+                    self.assertEqual(proof.search_rect,
+                                     (12, 694, 239, 724) if visible else None)
+                    self.assertEqual(proof.image_sha256, digest)
 
     def test_saved_shifted_start_search_edit_requires_its_real_visible_surface(self):
         # KVM 47460221596 probe 05: the full Start panel and search edit are

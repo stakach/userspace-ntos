@@ -37,7 +37,7 @@ fn every_pump_turn_shares_one_cell_and_one_driver() {
         "a turn kind is a selector variant with its progress");
     let driver = function(TURN, "pub(crate) unsafe fn run_pump_turn(");
     assert!(driver.contains("selector: PumpTurnSelector")
-        && driver.contains("Result<PumpTurnProgress, ProbeFailure>"));
+        && driver.contains("Result<PumpTurnProgress, PumpTurnError>"));
     assert!(driver.contains("bind_turn_job(&run, endpoint_claim, turn)"),
         "the bound job names the selector's own RootTurn");
     assert!(!driver.contains("RootTurn::ConnectPump"),

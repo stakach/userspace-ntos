@@ -279,7 +279,10 @@ unsafe fn retain_pump(
     let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
     let identity = lanes
         .retain_terminal_running(lane, reply_object, key, owner, payload)
-        .unwrap_or_else(|(error, _)| panic!("retained provider pump lost its authority: {:?}", error));
+        .unwrap_or_else(|(error, payload)| {
+            trace_rejected_pump_owner(lanes, lane, reply_object, key, owner, reason, error, &payload);
+            panic!("retained provider pump lost its authority: {:?}", error);
+        });
     let mut attempt = lanes
         .begin_terminal_stage(identity, reply_object, TerminalStage::Output)
         .expect("retained provider pump lost its uncertainty owner");
@@ -291,6 +294,55 @@ unsafe fn retain_pump(
         )
         .expect("retained provider pump uncertainty publication failed");
     report_retained_failure(lane, reason, Some(TerminalStage::Output), None, false);
+}
+
+/// Capture the original stop and current lane before the panic handler parks the root.
+#[inline(never)]
+fn trace_rejected_pump_owner(
+    lanes: &ComponentLanes,
+    lane: nt_component_suspension::LaneHandle,
+    reply: u64,
+    key: nt_component_suspension::SuspensionKey,
+    owner: nt_component_suspension::SuspensionOwner,
+    reason: &[u8],
+    error: nt_component_suspension::LaneError,
+    payload: &NativeTerminal,
+) {
+    use nt_component_suspension::SuspensionPhase;
+    let top = lanes.top(lane).ok().flatten().map(|frame| {
+        let phase = match &frame.phase {
+            SuspensionPhase::Waiting => "Waiting",
+            SuspensionPhase::Selected { .. } => "Selected",
+            SuspensionPhase::Resuming { .. } => "Resuming",
+            SuspensionPhase::ResumingChildParked { .. } => "ResumingChildParked",
+            SuspensionPhase::ResumingChildQuarantined { .. } => "ResumingChildQuarantined",
+            SuspensionPhase::ResumeRefused { .. } => "ResumeRefused",
+            SuspensionPhase::Cancelled { .. } => "Cancelled",
+            SuspensionPhase::MaintenanceWaiting { .. } => "MaintenanceWaiting",
+            SuspensionPhase::MaintenanceReady { .. } => "MaintenanceReady",
+            SuspensionPhase::MaintenanceResuming { .. } => "MaintenanceResuming",
+            SuspensionPhase::NestedTerminal => "NestedTerminal",
+        };
+        (frame.key, frame.owner.dispatch_id, frame.owner == owner, phase)
+    });
+    let mut record = nt_printf::record::RecordBuffer::<768>::new();
+    let _ = writeln!(record,
+        "[retained-pump-owner-refused] reason={} error={:?} lane={}/{} key={:?} owner-dispatch={} reply={} live-reply={:?} epoch={:?} running={:?} lane-phase={:?} top={:?}",
+        core::str::from_utf8(reason).unwrap_or("unknown"), error, lane.index, lane.generation,
+        key, owner.dispatch_id, reply, lanes.binding(lane).ok().map(|binding| binding.reply_object),
+        lanes.active_dispatch_identity(lane).ok().flatten().map(|dispatch| dispatch.epoch()),
+        lanes.running(), lanes.phase(lane), top);
+    if let Some(RetainedEvidence::Pump(retained)) = payload.evidence.as_deref() {
+        let pump = &retained.pump;
+        let _ = writeln!(record,
+            "[retained-pump-stop] pause={:?} tcb={} pump-reply={} status={:#x} wall-label={:#x} wall-ip={:#x} wall-address={:#x} capture={:?}",
+            retained.pause, retained.channel.tcb, pump.reply_cap, pump.status as u32,
+            pump.wall_label, pump.wall_ip, pump.wall_addr,
+            pump.provider_wait_capture_refusal.map(|refusal| (refusal.reason, refusal.label, refusal.observed_badge)));
+    }
+    sel4_rt::print_record(if record.overflowed() {
+        b"[retained-pump-owner-refused] trace truncated\n"
+    } else { record.bytes() });
 }
 
 static DELIVERY_FAILURES: AtomicU64 = AtomicU64::new(0);

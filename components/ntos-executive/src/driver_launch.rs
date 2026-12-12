@@ -211,6 +211,10 @@ pub(crate) use component_scheduler::{
     retry_scheduler_yield_restore, drive_kept_pumps, intercept_service_reply, take_service_reply,
 };
 pub(crate) use component_scheduler::DeferredRunningLane;
+pub(crate) use component_scheduler::{note_root_scheduler_service, scheduler_service_epoch};
+pub(crate) use component_scheduler::{
+    run_queued_callback_step, QueuedCallbackStep, QueuedCallbackStepResult,
+};
 pub(crate) use component_scheduler::handoff_exact_component_once;
 pub(crate) use component_scheduler::{HostedPumpRestore, retain_root_nested_service,
     retry_child_work, retry_root_nested_service};
@@ -535,12 +539,16 @@ pub(crate) use hosted_work_queue_owner::{
     QueuedCallbackProgress, QueuedCallbackRootAction, QueuedCallbackSelector,
     UnselectableRow, settle_unselectable_queued_callback,
     queued_callback_file_floor, queued_callback_root_action,
+    queued_callback_recorded_wait_owner,
     watch_queued_callback_root_retirement, queued_callback_root_retired,
     queued_callback_root_watch_present, queued_callback_refreshed_selector,
     consume_queued_callback_root_retirement, queued_callback_newer_root_child,
     record_queued_callback_child_step, resume_queued_callback_after_file_settlement,
     unsettled_queued_callback, queued_callback_claim_quarantined,
-    queued_callback_settlement_epochs,
+    queued_callback_settlement_epochs, queued_callback_awaits_root_service,
+    record_queued_callback_notification, take_queued_callback_notification_credit,
+    queued_callback_first_owed_service, trace_queued_callback_service_decision,
+    trace_pre_serviced_queued_notification,
 };
 #[path = "hosted_file_owners.rs"]
 mod hosted_file_owners;
@@ -17814,6 +17822,12 @@ fn park_hosted_driver_wait(
     } else {
         HOSTED_DRIVER_WAIT_SINGLE_PARKED.fetch_add(1, Ordering::Relaxed);
     }
+    if let Some(waiter) = unsafe { hosted_driver_waiters_mut() }.iter().find(|row| {
+        row.instance == instance && row.sequence == sequence
+            && row.reply_cap == active_reply_cap && row.thread_handle == thread_handle
+    }) {
+        trace_hosted_driver_wait_boundary(b"admitted", b"none", waiter, 0);
+    }
     if crate::spawn_hosts::active_pnp_start_receive() {
         if NESTED_PNP_WAIT_TRACE_ROWS.fetch_update(Ordering::AcqRel, Ordering::Acquire,
             |used| (used < NESTED_PNP_WAIT_TRACE_LIMIT).then_some(used + 1)).is_ok() {
@@ -17844,7 +17858,10 @@ fn park_hosted_driver_wait(
     })
 }
 
-unsafe fn reply_hosted_driver_waiter(mut waiter: HostedDriverRawWaiter, status: i32) -> bool {
+unsafe fn reply_hosted_driver_waiter(
+    mut waiter: HostedDriverRawWaiter, status: i32, cause: &'static [u8],
+) -> bool {
+    trace_hosted_driver_wait_boundary(b"selected", cause, &waiter, status);
     let shared = waiter.shared;
     let instance = waiter.instance;
     let thread_handle = waiter.thread_handle;
@@ -18102,7 +18119,7 @@ pub(crate) unsafe fn hosted_driver_timer_wake_due(
             };
             write_unaligned((exec_timer + 4) as *mut i32, 1);
             delivered = delivered.saturating_add(1);
-            let woken = wake_hosted_driver_waiters_for_instance(instance_index);
+            let woken = wake_hosted_driver_waiters_for_instance(instance_index, b"timer-object");
             delivered = delivered.saturating_add(woken);
 
             let mut dpc_queue = 0;
@@ -18252,26 +18269,83 @@ unsafe fn drain_hosted_driver_dpc_snapshot() -> u64 {
     delivered
 }
 
+type HostedDriverWaitOwner = (
+    nt_component_suspension::peer_registry::PeerRoute,
+    nt_component_suspension::LaneDispatchIdentity,
+    u64,
+);
+
+fn hosted_driver_wait_owner(waiter: &HostedDriverRawWaiter) -> HostedDriverWaitOwner {
+    (waiter.shared.route, waiter.shared.dispatch, waiter.reply_cap)
+}
+
+/// Capture the selected callback's exact wait owner before its Reply changes the row. The
+/// recorded claim is a diagnostic filter only; it grants no authority to select or wake.
+unsafe fn trace_queued_callback_wait_selection(
+    waiter: &HostedDriverRawWaiter, scoped: bool, redrive: bool,
+) {
+    static MATCHED: AtomicU64 = AtomicU64::new(0);
+    if queued_callback_recorded_wait_owner() != Some(hosted_driver_wait_owner(waiter)) {
+        return;
+    }
+    let n = MATCHED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() { return; }
+    print_str(b"[queued-wait-selected] n/scoped/redrive/route/lane/lane-gen/epoch/reply/token/instance/sequence=");
+    for value in [n, u64::from(scoped), u64::from(redrive),
+        waiter.shared.route.badge(), waiter.shared.dispatch.lane().index as u64,
+        waiter.shared.dispatch.lane().generation, waiter.shared.dispatch.epoch(),
+        waiter.reply_cap, waiter.shared.token, waiter.instance as u64, waiter.sequence] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+/// The root callback owns only this physical member route. Its waiter may be selected and
+/// ACKed while the callback bank stays parked; the member pump later drives that same route.
+pub(crate) unsafe fn service_queued_callback_owner_due_wait(
+    selector: QueuedCallbackSelector,
+    expected_action: QueuedCallbackRootAction,
+) -> u64 {
+    if !matches!(expected_action,
+        QueuedCallbackRootAction::NeedsChild(current)
+        | QueuedCallbackRootAction::ResumeRecordedStep(current)
+        | QueuedCallbackRootAction::RetryRestore(current) if current == selector)
+        || queued_callback_root_action() != Some(expected_action)
+    { return 0; }
+    hosted_driver_wait_wake_due_inner(crate::nt_time_snapshot(), Some(selector.wait_owner()))
+}
+
 pub(crate) unsafe fn hosted_driver_wait_wake_due(now: nt_time::TimeSnapshot) -> u64 {
-    let mut woken = hosted_driver_wait_redrive_selected();
+    hosted_driver_wait_wake_due_inner(now, None)
+}
+
+unsafe fn hosted_driver_wait_wake_due_inner(
+    now: nt_time::TimeSnapshot, owner: Option<HostedDriverWaitOwner>,
+) -> u64 {
+    let mut woken = hosted_driver_wait_redrive_selected_for_owner(
+        owner, owner.map(|_| now.monotonic_100ns),
+    );
     loop {
-        let due_index = {
+        let due_sequence = {
             let Some(waiters) = (*core::ptr::addr_of!(HOSTED_DRIVER_WAITERS)).as_ref() else {
                 return woken;
             };
-            waiters
-                .iter()
-                .enumerate()
-                .filter(|(_, waiter)| waiter.wake_status.is_none() && waiter.deadline.is_due(now))
-                .min_by_key(|(_, waiter)| (waiter.deadline.ordering_key(now), waiter.sequence))
-                .map(|(index, _)| index)
+            nt_component_suspension::oldest_due_owned_wait(owner, waiters.iter()
+                .filter(|waiter| waiter.wake_status.is_none())
+                .map(|waiter| (hosted_driver_wait_owner(waiter), waiter.sequence,
+                    waiter.deadline.is_due(now), waiter.deadline.ordering_key(now))))
         };
-        let Some(index) = due_index else {
+        let Some(sequence) = due_sequence else {
             break;
         };
+        let index = hosted_driver_waiters_mut().iter().position(|waiter|
+            waiter.sequence == sequence && waiter.wake_status.is_none()
+                && owner.is_none_or(|owner| hosted_driver_wait_owner(waiter) == owner))
+            .expect("selected exact hosted wait disappeared before Reply");
         let waiter = hosted_driver_waiters_mut().remove(index);
+        trace_queued_callback_wait_selection(&waiter, owner.is_some(), false);
         let api_multiple = waiter.api_multiple;
-        if reply_hosted_driver_waiter(waiter, STATUS_TIMEOUT_I32) {
+        if reply_hosted_driver_waiter(waiter, STATUS_TIMEOUT_I32, b"deadline") {
             record_hosted_driver_wait_timeout(api_multiple);
             woken += 1;
         } else {
@@ -18281,8 +18355,8 @@ pub(crate) unsafe fn hosted_driver_wait_wake_due(now: nt_time::TimeSnapshot) -> 
     woken
 }
 
-fn wake_hosted_driver_waiters_for_instance(instance: usize) -> u64 {
-    wake_hosted_driver_waiters_for_instance_inner(instance)
+fn wake_hosted_driver_waiters_for_instance(instance: usize, cause: &'static [u8]) -> u64 {
+    wake_hosted_driver_waiters_for_instance_inner(instance, cause)
 }
 
 pub(super) unsafe fn hosted_driver_wait_oldest_event_consumer_sequence(
@@ -18332,6 +18406,12 @@ pub(super) unsafe fn hosted_driver_wait_select_event_consumer(
 }
 
 pub(super) unsafe fn hosted_driver_wait_redrive_selected() -> u64 {
+    hosted_driver_wait_redrive_selected_for_owner(None, None)
+}
+
+unsafe fn hosted_driver_wait_redrive_selected_for_owner(
+    owner: Option<HostedDriverWaitOwner>, retry_now: Option<u64>,
+) -> u64 {
     let mut delivered = 0;
     let mut cursor = (*core::ptr::addr_of!(HOSTED_DRIVER_WAITERS))
         .as_ref().map(Vec::len).unwrap_or(0);
@@ -18339,17 +18419,20 @@ pub(super) unsafe fn hosted_driver_wait_redrive_selected() -> u64 {
         cursor -= 1;
         let selected = (*core::ptr::addr_of!(HOSTED_DRIVER_WAITERS))
             .as_ref().and_then(|rows| rows.get(cursor))
+            .filter(|row| owner.is_none_or(|owner| hosted_driver_wait_owner(row) == owner)
+                && retry_now.is_none_or(|now| row.reply_retry_at <= now))
             .and_then(|row| row.wake_status);
         let Some(status) = selected else { continue; };
         let waiter = hosted_driver_waiters_mut().remove(cursor);
-        if reply_hosted_driver_waiter(waiter, status) {
+        trace_queued_callback_wait_selection(&waiter, owner.is_some(), true);
+        if reply_hosted_driver_waiter(waiter, status, b"reply-redrive") {
             delivered += 1;
         }
     }
     delivered
 }
 
-fn wake_hosted_driver_waiters_for_instance_inner(instance: usize) -> u64 {
+fn wake_hosted_driver_waiters_for_instance_inner(instance: usize, cause: &'static [u8]) -> u64 {
     let mut woken = 0u64;
     loop {
         let ready_index = unsafe {
@@ -18380,7 +18463,7 @@ fn wake_hosted_driver_waiters_for_instance_inner(instance: usize) -> u64 {
                 _ => {
                     record_hosted_driver_wait_wake_error(wait_is_multiple);
                     unsafe {
-                        let _ = reply_hosted_driver_waiter(waiter, STATUS_INVALID_PARAMETER);
+                        let _ = reply_hosted_driver_waiter(waiter, STATUS_INVALID_PARAMETER, cause);
                     }
                     continue;
                 }
@@ -18390,11 +18473,11 @@ fn wake_hosted_driver_waiters_for_instance_inner(instance: usize) -> u64 {
         if !consumed {
             record_hosted_driver_wait_wake_error(wait_is_multiple);
             unsafe {
-                let _ = reply_hosted_driver_waiter(waiter, STATUS_INVALID_PARAMETER);
+                let _ = reply_hosted_driver_waiter(waiter, STATUS_INVALID_PARAMETER, cause);
             }
             continue;
         }
-        let replied = unsafe { reply_hosted_driver_waiter(waiter, ready_status as i32) };
+        let replied = unsafe { reply_hosted_driver_waiter(waiter, ready_status as i32, cause) };
         if replied {
             record_hosted_driver_wait_woken(wait_is_multiple);
             woken += 1;
@@ -50116,6 +50199,9 @@ unsafe fn drain_hosted_device_relation_query() -> usize {
                         Err(rejection) if rejection.status() == nt_status::NtStatus::DEVICE_BUSY => {
                             (*core::ptr::addr_of_mut!(HOSTED_DEVICE_RELATION_QUERY))
                                 .as_mut().unwrap().prepared = Some(rejection.into_prepared());
+                            trace_relation_dispatch_wait(b"unentered-busy",
+                                (*core::ptr::addr_of!(HOSTED_DEVICE_RELATION_QUERY))
+                                    .as_ref().unwrap());
                             return progress;
                         }
                         Err(rejection) => {
@@ -50151,7 +50237,12 @@ unsafe fn drain_hosted_device_relation_query() -> usize {
                                 ),
                             ),
                         Ok(ExternalPnpDispatchResult::Pending { irp_id: pending_id }) =>
-                            assert_eq!(pending_id, irp_id),
+                        {
+                            assert_eq!(pending_id, irp_id);
+                            trace_relation_dispatch_wait(b"entered-pending",
+                                (*core::ptr::addr_of!(HOSTED_DEVICE_RELATION_QUERY))
+                                    .as_ref().unwrap());
+                        }
                         Ok(ExternalPnpDispatchResult::Indeterminate {
                             irp_id: retained_id, transport_status,
                         }) => {
@@ -50177,6 +50268,9 @@ unsafe fn drain_hosted_device_relation_query() -> usize {
                     )
                 };
                 let Some(completion) = io_manager_mut().completed_irp(irp_id) else {
+                    trace_relation_dispatch_wait(b"awaiting-completion",
+                        (*core::ptr::addr_of!(HOSTED_DEVICE_RELATION_QUERY))
+                            .as_ref().unwrap());
                     return progress;
                 };
                 let identity_valid = completion.id == irp_id
@@ -59073,6 +59167,22 @@ fn relation_query_phase_code(phase: HostedDeviceRelationQueryPhase) -> u64 {
         | HostedDeviceRelationQueryPhase::AwaitingAcpiPciAddressMethodAck { .. } => 10,
         _ => 11,
     }
+}
+
+/// A phase-one relation query can hold either an unentered preparation or a dispatched
+/// IRP. Sample the exact owner so a stationary guest identifies which path owes progress.
+fn trace_relation_dispatch_wait(stage: &[u8], query: &HostedDeviceRelationQuery) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if count > 16 && !count.is_power_of_two() { return; }
+    print_str(b"[pnp-relation-dispatch-wait] stage=");
+    print_str(stage);
+    print_str(b" sequence/irp/prepared/completion-driver/device=");
+    print_u64(query.claim.sequence); print_str(b"/");
+    print_u64(query.irp_id.raw()); print_str(b"/");
+    print_u64(u64::from(query.prepared.is_some())); print_str(b"/");
+    print_u64(query.completion_driver_id.raw()); print_str(b"/");
+    print_u64(query.completion_device_id.raw()); print_str(b"\n");
 }
 
 fn note_relation_wait(
@@ -68123,6 +68233,33 @@ static NESTED_PNP_WAIT_TRACE_ROWS: AtomicU64 = AtomicU64::new(0);
 static NESTED_PNP_WAIT_TRACE_LIMIT_REPORTED: AtomicBool = AtomicBool::new(false);
 const NESTED_PNP_WAIT_TRACE_LIMIT: u64 = 64;
 
+/// The early service tokens include boot's first queued callback; later tokens are sampled
+/// logarithmically. Read only the root-owned waiter at its admission or selected wake.
+fn trace_hosted_driver_wait_boundary(
+    stage: &[u8], cause: &[u8], waiter: &HostedDriverRawWaiter, status: i32,
+) {
+    let token = waiter.shared.token;
+    if token > 64 && !token.is_power_of_two() { return; }
+    print_str(b"[hosted-wait-boundary] stage="); print_str(stage);
+    print_str(b" cause="); print_str(cause);
+    print_str(b" route/token/reply/instance/sequence=");
+    for value in [waiter.shared.route.badge(), token, waiter.reply_cap,
+        waiter.instance as u64, waiter.sequence] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b" kind/count/objects=");
+    print_str(if waiter.api_multiple { b"multiple" } else { b"single" });
+    print_str(b"/"); print_u64(waiter.objects.len() as u64);
+    for object in waiter.objects.iter().take(4) {
+        print_str(b"/"); print_hex64(*object);
+    }
+    print_str(b" deadline/infinite/status=");
+    print_u64(waiter.deadline.monotonic_target(crate::nt_time_snapshot()).unwrap_or(0));
+    print_str(b"/"); print_u64(u64::from(waiter.deadline == nt_kernel_exec::Deadline::Infinite));
+    print_str(b"/"); print_hex(status as u32);
+    print_str(b"\n");
+}
+
 /// The wait ledger is root-owned. Emit copied values here, at its own admission/terminal
 /// boundary; an isolated provider pump must never walk this Vec to diagnose its Receive.
 fn trace_nested_pnp_wait(stage: &[u8], waiter: &HostedDriverRawWaiter, status: i32) {
@@ -74420,7 +74557,7 @@ pub(crate) fn service_hosted_driver_ke_set_event(
         return 0;
     };
     let previous = unsafe { kevent::kevent_set(exec_event as *mut u8) as i32 };
-    let woken = wake_hosted_driver_waiters_for_instance(instance);
+    let woken = wake_hosted_driver_waiters_for_instance(instance, b"set-event");
     if woken != 0 && request <= 8 {
         print_str(b"[driver-wait] KeSetEvent woke=");
         print_u64(woken);
@@ -74453,7 +74590,7 @@ pub(crate) unsafe fn service_hosted_irq_lane_set_event(
         return Err(nt_status::NtStatus::INVALID_PARAMETER);
     }
     let previous = kevent::kevent_set(exec_event as *mut u8) as i32;
-    let woken = wake_hosted_driver_waiters_for_instance(instance_index);
+    let woken = wake_hosted_driver_waiters_for_instance(instance_index, b"irq-set-event");
     if woken != 0 {
         print_str(b"[irq-event] woke waiters=");
         print_u64(woken as u64);
@@ -74935,7 +75072,7 @@ fn pulse_hosted_driver_event(instance: usize, exec_event: u64) -> (i32, u64) {
     unsafe {
         kevent::kevent_set(exec_event as *mut u8);
     }
-    let woken = wake_hosted_driver_waiters_for_instance(instance);
+    let woken = wake_hosted_driver_waiters_for_instance(instance, b"pulse-event");
     unsafe {
         kevent::kevent_clear(exec_event as *mut u8);
     }
@@ -74950,7 +75087,7 @@ fn release_hosted_driver_semaphore(
 ) -> Result<(i32, u64), i32> {
     let previous = unsafe { ksemaphore_release(exec_semaphore as *mut u8, adjustment) }
         .map_err(|_| STATUS_SEMAPHORE_LIMIT_EXCEEDED)?;
-    Ok((previous, wake_hosted_driver_waiters_for_instance(instance)))
+    Ok((previous, wake_hosted_driver_waiters_for_instance(instance, b"release-semaphore")))
 }
 
 /// KePulseEvent or KeReleaseSemaphore from an authenticated IRQ lane, through its instance's
@@ -75084,7 +75221,7 @@ unsafe fn retry_exited_hosted_system_thread_after_publication(instance: usize, h
         .and_then(|table| table.get(handle))
         .is_some_and(|thread| thread.exit_status.is_some());
     if exited && hosted_thread_resources::retire_thread(instance, handle) {
-        let _ = wake_hosted_driver_waiters_for_instance(instance);
+        let _ = wake_hosted_driver_waiters_for_instance(instance, b"thread-retire");
     }
 }
 
@@ -75446,7 +75583,7 @@ pub(crate) fn service_hosted_driver_ps_terminate_system_thread(
         // Stop/retirement owns the nonreturning Call and every installed alias. Even a failed
         // stop remains retained; neither this service nor its pump deletes the active Reply.
         if hosted_thread_resources::retire_thread(instance, runtime.handle) {
-            let _ = wake_hosted_driver_waiters_for_instance(instance);
+            let _ = wake_hosted_driver_waiters_for_instance(instance, b"thread-retire");
         }
     }
     HOSTED_DRIVER_SYSTEM_THREAD_TERMINATIONS.fetch_add(1, Ordering::Relaxed);
@@ -79855,6 +79992,42 @@ impl FileIrpPumpContinuation {
         }
     }
 
+    /// Separate a pre-receive File refusal from a retained pump on the running START lane.
+    #[cold]
+    #[inline(never)]
+    unsafe fn trace_running_start_resume_refusal(&self, stage: &[u8], status: nt_status::NtStatus) {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        if self.major != IRP_MJ_PNP
+            || !self.dispatch_request.is_some_and(|request|
+                u64::from(request.minor) == IRP_MN_START_DEVICE)
+        {
+            return;
+        }
+        let Some(physical) = self.pump.as_ref()
+            .and_then(component_scheduler::HostedPumpRestore::child_work_identity)
+        else { return; };
+        if runtime::running_lane() != Some(physical.dispatch.lane()) { return; }
+        static SAMPLES: AtomicU64 = AtomicU64::new(0);
+        let n = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 16 && !n.is_power_of_two() { return; }
+        let owner = self.pump.as_ref().map_or(b"none".as_slice(),
+            |pump| pump.retry_refusal_owner().label());
+        print_str(b"[running-start-resume-refusal] stage=");
+        print_str(stage);
+        print_str(b" owner=");
+        print_str(owner);
+        print_str(b" sample/irp/route/lane/gen/epoch/reply/pump/status=");
+        for value in [n, self.canonical_irp_id, physical.route.badge(),
+            u64::from(physical.dispatch.lane().index), physical.dispatch.lane().generation,
+            physical.dispatch.epoch(), physical.reply_cap, self.pump_kind_for_census(),
+            status.raw() as u32 as u64]
+        {
+            print_u64(value);
+            print_str(b"/");
+        }
+        print_str(b"\n");
+    }
+
     /// Resume the receive half after an outer-loop child step. A physical or SEH refusal
     /// returns this entire owner to the File row; it never replays the initial ReplyRequest.
     pub(super) unsafe fn resume_after_child(
@@ -79866,11 +80039,13 @@ impl FileIrpPumpContinuation {
         if !can_resume {
             return Err(self);
         }
-        if self.rebind_bindings().is_err() {
+        if let Err(status) = self.rebind_bindings() {
+            self.trace_running_start_resume_refusal(b"rebind", status);
             self.suspend_bindings();
             return Err(self);
         }
-        if self.reproject_resource_bank().is_err() {
+        if let Err(status) = self.reproject_resource_bank() {
+            self.trace_running_start_resume_refusal(b"resource-bank", status);
             self.suspend_bindings();
             return Err(self);
         }
@@ -79902,6 +80077,7 @@ impl FileIrpPumpContinuation {
             other => {
                 self.pump = Some(other);
                 self.ready_for_child = false;
+                self.trace_running_start_resume_refusal(b"pump-retained", nt_status::NtStatus::SUCCESS);
                 self.suspend_bindings();
                 Err(self)
             }

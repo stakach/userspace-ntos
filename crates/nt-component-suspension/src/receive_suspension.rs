@@ -10,6 +10,21 @@ pub(crate) struct NestedChildAdmission {
     pub(crate) restored: bool,
 }
 
+/// A bounded, read-only receipt from one Receive restore preflight. The terminal count includes
+/// lanes beyond the four copied identities; `terminal_foreign` still covers every such lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ReceiveRestoreFenceSnapshot {
+    pub scope: Result<(), LaneError>,
+    pub waiting_frame: Result<u64, LaneError>,
+    pub running: Option<LaneHandle>,
+    pub terminal_lanes: [Option<LaneHandle>; 4],
+    pub terminal_count: usize,
+    pub terminal_foreign: bool,
+    pub newest_nested_execution: Option<(LaneHandle, u64, LaneBinding)>,
+    pub execution_busy: bool,
+    pub sole_holder_fence: bool,
+}
+
 impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
     /// Reuse any resumed component wait frame; reserve handoff before the next hold.
     pub fn reserve_receive_rearm_capacity(
@@ -212,13 +227,59 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
             && self.waiting_receive_epoch(scope, key, owner, child).is_ok()
     }
 
-    fn newer_nested_execution(&self, scope: &NestedExecutionScope) -> bool {
-        self.slots.iter().any(|slot| {
-            slot.lane.as_ref().is_some_and(|lane| {
-                matches!(lane.phase, LanePhase::NestedExecution(sequence)
-                    if sequence > scope.identity().sequence())
-            })
+    /// Copy the exact fence predicates at a refused Receive boundary, including terminal lanes
+    /// that do not fit in the bounded identity array. This neither selects nor resumes a frame.
+    pub fn receive_restore_fence_snapshot(
+        &self,
+        scope: &NestedExecutionScope,
+        key: SuspensionKey,
+        owner: SuspensionOwner,
+        child: ExternalAdmissionKey,
+        holder_lane: Option<LaneHandle>,
+    ) -> ReceiveRestoreFenceSnapshot {
+        let mut terminal_lanes = [None; 4];
+        let mut terminal_count = 0;
+        let mut terminal_foreign = false;
+        for lane in self.invoking_terminal_lanes() {
+            if terminal_count < terminal_lanes.len() {
+                terminal_lanes[terminal_count] = Some(lane);
+            }
+            terminal_count += 1;
+            terminal_foreign |= Some(lane) != holder_lane;
+        }
+        ReceiveRestoreFenceSnapshot {
+            scope: self.validate_receive_scope(scope),
+            waiting_frame: self.waiting_receive_epoch(scope, key, owner, child),
+            running: self.running,
+            terminal_lanes,
+            terminal_count,
+            terminal_foreign,
+            newest_nested_execution: self.newer_nested_executions(scope)
+                .max_by_key(|(_, sequence, _)| *sequence),
+            execution_busy: self.execution_busy(),
+            sole_holder_fence: holder_lane.is_some_and(|lane|
+                self.receive_restore_fenced_only_by(scope, key, owner, child, lane)),
+        }
+    }
+
+    fn newer_nested_executions(
+        &self,
+        scope: &NestedExecutionScope,
+    ) -> impl Iterator<Item = (LaneHandle, u64, LaneBinding)> + '_ {
+        let parent_sequence = scope.identity().sequence();
+        self.slots.iter().enumerate().filter_map(move |(index, slot)| {
+            let lane = slot.lane.as_ref()?;
+            let LanePhase::NestedExecution(sequence) = lane.phase else { return None };
+            (sequence > parent_sequence).then_some((
+                LaneHandle { index: index as u32, generation: slot.generation },
+                sequence,
+                lane.binding,
+            ))
         })
+    }
+
+    fn newer_nested_execution(&self, scope: &NestedExecutionScope) -> bool {
+        self.newer_nested_executions(scope).next().is_some()
     }
 
     fn receive_restore_epoch(

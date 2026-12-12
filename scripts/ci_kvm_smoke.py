@@ -31,6 +31,8 @@ if __package__:
                                       prove_child_stdout_completion,
                                       prove_basicproof_directory,
                                       prove_command_prompt_search_result,
+                                      prove_foreground_console_cleared,
+                                      prove_foreground_console_present,
                                       prove_readonly_attribute, prove_ready_prompt,
                                       prove_search_focus, prove_same_start_search_surface,
                                       prove_hovered_command_prompt_search_result,
@@ -55,6 +57,8 @@ else:
                                     prove_child_stdout_completion,
                                     prove_basicproof_directory,
                                     prove_command_prompt_search_result,
+                                    prove_foreground_console_cleared,
+                                    prove_foreground_console_present,
                                     prove_readonly_attribute, prove_ready_prompt,
                                     prove_search_focus, prove_same_start_search_surface,
                                     prove_hovered_command_prompt_search_result,
@@ -1272,6 +1276,10 @@ def main():
         if interaction_script is not None:
             checks = {
                 "start-menu": lambda name: prove_start_menu_search_box(ROOT / name),
+                "foreground-console-present": lambda name:
+                    prove_foreground_console_present(ROOT / name),
+                "foreground-console-cleared": lambda before, digest, after:
+                    prove_foreground_console_cleared(ROOT / before, digest, ROOT / after),
                 "search-focus": lambda name: prove_search_focus(ROOT / name),
                 "command-prompt-search": lambda name: prove_command_prompt_search_result(ROOT / name),
                 "command-prompt": lambda name: prove_ready_prompt(ROOT / name),

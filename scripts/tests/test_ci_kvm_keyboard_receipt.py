@@ -3,8 +3,11 @@
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from scripts.ci_kvm_interaction import InteractionRunner, action_batches, load_script
+from scripts import ci_kvm_smoke
+from scripts.ci_kvm_interaction import (InteractionRunner, action_batches,
+                                        chord_batches, load_script)
 from scripts.ci_kvm_keyboard_receipt import KeyboardClassReceipt, SCAN_CODES
 
 
@@ -77,9 +80,10 @@ class KeyboardClassReceiptTests(unittest.TestCase):
         self.assertEqual(script.steps[runner.index].name, "start-menu")
         self.assertEqual(runner.search_result_rearms, 1)
 
-    def test_both_desktop_scripts_use_mapped_keyboard_qcodes(self):
+    def test_desktop_scripts_use_mapped_keyboard_qcodes(self):
         for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
-                     "kvm_processor_route_interaction_steps.json"):
+                     "kvm_processor_route_interaction_steps.json",
+                     "kvm_class_output_interaction_steps.json"):
             script = load_script(Path(__file__).parents[1] / name)
             qcodes = [event["data"]["key"]["data"]
                       for step in script.steps for action in step.actions
@@ -97,8 +101,25 @@ class KeyboardClassReceiptTests(unittest.TestCase):
                                  for action in search.actions
                                  for events, _pause in action_batches(action, script.screen)
                                  for event in events if event["type"] == "key"]
-                self.assertEqual(len(search_qcodes), 14)
+                self.assertEqual(len(search_qcodes), 18)
                 self.assertNotIn("ret", search_qcodes)
+
+    def test_search_query_replacement_prevalidates_exact_ctrl_a(self):
+        # A foreground takeover may leave a partial old query in the Start
+        # edit. Once the caret is reproved, replace that text before typing.
+        for name in ("kvm_interaction_steps.json", "kvm_filebasic_interaction_steps.json",
+                     "kvm_processor_route_interaction_steps.json",
+                     "kvm_class_output_interaction_steps.json"):
+            script = load_script(Path(__file__).parents[1] / name)
+            search = next(step for step in script.steps
+                          if step.name == "command-prompt-search")
+            self.assertEqual(search.actions[0], ("key", ("ctrl", "a")), name)
+            self.assertEqual(search.actions[1][0], "type", name)
+        receipts = [self.receipt.expected(event)[0:2]
+                    for events, _pause in chord_batches(("ctrl", "a"))
+                    for event in events]
+        self.assertEqual(receipts, [(0x1d, 0), (0x1e, 0),
+                                    (0x1e, 1), (0x1d, 1)])
 
 
 if __name__ == "__main__":
