@@ -462,6 +462,38 @@ class RecordedShiftedConsoleClearanceTests(unittest.TestCase):
 
 
 class RecordedSearchFocusLossTests(unittest.TestCase):
+    def test_same_edit_focus_retry_leaves_first_console_wait_available(self):
+        # In boot 1 of KVM 48899575571, one focus retry preceded the first console.
+        with tempfile.TemporaryDirectory() as directory:
+            inputs = []
+            runner = InteractionRunner(
+                load_script(DEFAULT_SCRIPT), inputs.append, lambda _name: None,
+                Path(directory) / "interaction.jsonl", clock=lambda: 3.0,
+                checks={
+                    "start-menu": lambda frame: VisualProof(
+                        False, r"C:\Windows\system32\cmd.exe",
+                        "Start menu search box not visible", frame, "console-sha"),
+                    "foreground-console-cleared": lambda *_args: VisualProof(False),
+                }, search_surface=stable_search_surface)
+            runner.arm(0)
+            runner.index = 3
+            runner.step_deadline = 60
+            runner._search_focus_click_skipped = True
+            runner._search_focus_absent = 1
+            rect = (12, 678, 239, 708)
+            runner._search_focus_precheck = ("precheck.ppm", "prior-sha", rect)
+            off = VisualProof(False, error="search insertion caret absent",
+                              image_name="blink.ppm", image_sha256="visible-search-edit-sha",
+                              search_rect=rect)
+            self.assertTrue(runner._rearm_skipped_search_focus(
+                runner.script.steps[3], "blink.ppm", off, 3.0))
+            self.assertEqual(runner.index, 3)
+            self.assertEqual(runner._search_focus_retry_deadline, 60)
+            self.assertEqual(runner.search_result_rearms, 0)
+            runner.index = 5
+            self.assertTrue(runner._begin_foreground_transient("console.ppm", "console-sha"))
+            self.assertEqual(inputs, [])
+
     def test_rearmed_console_focus_waits_for_fresh_caret_on_unchanged_edit(self):
         fixture = Path(__file__).parent / "fixtures" / "search_caret_after_console_48894552624"
         script = Script((1024, 768), 0, load_script(DEFAULT_SCRIPT).steps[:4])

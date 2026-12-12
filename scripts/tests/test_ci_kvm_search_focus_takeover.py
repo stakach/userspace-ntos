@@ -62,7 +62,7 @@ class SearchFocusTakeoverTests(unittest.TestCase):
             input_events.extend(event for events, _pause in batches for event in events)
 
         def capture(name):
-            if retry_no_caret and runner.search_result_rearms == 1:
+            if retry_no_caret and runner._search_focus_retry_deadline is not None:
                 source = "probe1"
                 clock[0] += 0.6
             elif name.endswith("-focus-precheck-3.ppm"):
@@ -143,7 +143,7 @@ class SearchFocusTakeoverTests(unittest.TestCase):
             clock[0] = 95.32
             runner.advance(clock[0])
             self.assertEqual(runner.index, 1)
-            self.assertEqual(runner.search_result_rearms, 1)
+            self.assertEqual(runner.search_result_rearms, 0)
             self.assertEqual(runner._search_focus_retry_deadline, 151.25)
             self.assertFalse(runner.halted)
             self.assertFalse(any(event["type"] == "btn" for event in events))
