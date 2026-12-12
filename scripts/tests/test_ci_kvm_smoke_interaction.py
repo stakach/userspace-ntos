@@ -1297,6 +1297,72 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
 
 class RecordedCommandPromptOcclusionTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("tesseract"), "requires screenshot OCR")
+    def test_lost_edit_waits_for_the_recorded_startup_console_title(self):
+        # Boot 2 of 48903684465 lost the verified edit before the startup
+        # console painted its title. The eager Escape spent the only rearm.
+        fixture = Path(__file__).parent / "fixtures" / "partial_foreground_console_48903684465"
+        digests = {
+            "edit": "78b8398fc0840ba428a5adb8fc1cafe76368ce29cc0d1305300ab4f53e9e1a81",
+            "partial": "5d91020478145ca9a47b1ba97007b905e484385ad53b697a3b1dc38e565b9d44",
+            "titled": "b85671d29cf539317a7a1ff965191c079e11af616d1b680874f474749ced1ff6",
+        }
+        frames = {role: gzip.decompress((fixture / f"{role}.ppm.gz").read_bytes())
+                  for role in digests}
+        for role, data in frames.items():
+            self.assertEqual(hashlib.sha256(data).hexdigest(), digests[role])
+
+        for title_appears in (True, False):
+            with self.subTest(title_appears=title_appears), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                clock = [0.0]
+                input_events = []
+                captured = []
+
+                def capture(name):
+                    role = "edit" if len(captured) < 4 else "partial"
+                    if title_appears and len(captured) >= 12:
+                        role = "titled"
+                    captured.append(name)
+                    (root / name).write_bytes(frames[role])
+
+                def perform(batches):
+                    for events, pause in batches:
+                        input_events.extend((len(captured), event) for event in events)
+                        clock[0] += pause
+
+                script = load_script(DEFAULT_SCRIPT)
+                runner = InteractionRunner(
+                    script, perform, capture, root / "interaction.jsonl", clock=lambda: clock[0],
+                    checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                            "search-focus": lambda name: prove_search_focus(root / name),
+                            "foreground-console-cleared": lambda *_args: self.fail(
+                                "clearance polling must start on the next advance")},
+                    search_surface=lambda before, digest, after:
+                        prove_same_start_search_surface(root / before, digest, root / after),
+                    cursor_probe=lambda *_args: self.fail("no aim is safe during the transition"),
+                    text_cursor_probe=lambda *_args: self.fail("no text aim is safe either"))
+                runner.arm(0)
+                runner.index = next(i for i, step in enumerate(script.steps)
+                                    if step.name == "search-focus")
+                runner.next_at = 0
+                runner.last_capture = "prior.ppm"
+                runner.advance(0)
+
+                self.assertFalse(runner.halted, runner.last_failure)
+                self.assertEqual(len(captured), 13)
+                self.assertFalse(any(event["type"] == "btn" for _, event in input_events))
+                keys = [count for count, event in input_events if event["type"] == "key"]
+                if title_appears:
+                    self.assertEqual(keys, [])
+                    self.assertEqual(runner.search_result_rearms, 0)
+                    self.assertEqual(runner._pending_foreground_transient[:2],
+                                     (captured[-1], digests["titled"]))
+                else:
+                    self.assertEqual(keys, [13, 13])
+                    self.assertEqual(runner.search_result_rearms, 1)
+                    self.assertIsNone(runner._pending_foreground_transient)
+
+    @unittest.skipUnless(shutil.which("tesseract"), "requires screenshot OCR")
     def test_console_and_visible_search_edit_enter_input_free_wait(self):
         fixture = Path(__file__).parent / "fixtures" / "result_console_48866342185" / "aim.ppm.gz"
         with tempfile.TemporaryDirectory() as directory:

@@ -79,13 +79,14 @@ SEARCH_RESULT_REARM_PAUSE = 0.3
 FOREGROUND_TRANSIENT_POLL_SECONDS = 2.0
 FOREGROUND_TRANSIENT_SECONDS = 180.0
 START_CONSOLE_TITLE = re.compile(
-    # KVM 47504608734 OCR read the drive-root slash as `A` in `CAWindows`.
-    r"(?im)^[^\w\r\n]{0,3}[a-z](?::?\\|A)Windows\\system32\\cmd\.exe[ \t]*$"
+    # OCR can read the drive root as CAWindows or CA\Windows.
+    r"(?im)^[^\w\r\n]{0,3}[a-z](?::?\\|A\\?)Windows\\system32\\cmd\.exe[ \t]*$"
 )
 # The Start search caret blinks. Sample the neutral, pre-click framebuffer for
 # a short finite interval before attempting a cursor measurement over its edit.
 SEARCH_FOCUS_PRECHECK_SAMPLES = 5
 SEARCH_FOCUS_PRECHECK_PAUSE = 0.6
+SEARCH_EDIT_OCCLUSION_SAMPLES = 8
 POLL_SCHEDULING_SLACK = 1.0  # the bounded boot loop polls at most once per second
 FOCUS_OBSERVER_READY_SECONDS = 300  # RunOnce startup precedes the observer's Run-key launch
 CHAR_QCODES = {" ": "spc", "\n": "ret", "\t": "tab", ".": "dot", ",": "comma",
@@ -775,7 +776,7 @@ class InteractionRunner:
                       "error": error})
         if proof.fatal:
             raise RuntimeError(proof.error or "search-edit proof failed")
-        return visible, proof.image_sha256, proof.search_rect if visible else None
+        return visible, proof.image_sha256, proof.search_rect
 
     def _settle_search_edit_reflow(self, frame, prefix):
         """Reprove the recorded 16-pixel Start reflow before aiming at its edit."""
@@ -827,6 +828,32 @@ class InteractionRunner:
         self._rearm_search_sequence(frame, "start-menu",
                                     "search result occluded before measured click",
                                     close_menu=True)
+
+    def _settle_occluded_search_edit(self, frame, digest, prior, prefix):
+        """Give a newly covered edit time to resolve before sending Escape."""
+        menu = self.checks["start-menu"]
+        for attempt in range(SEARCH_EDIT_OCCLUSION_SAMPLES + 1):
+            proof = menu(frame)
+            self._require_exact_target_frame(proof, frame, "occluded search edit")
+            if proof.fatal or proof.image_sha256 != digest:
+                raise RuntimeError(proof.error or "occluded search edit proof changed frame")
+            if START_CONSOLE_TITLE.search(proof.ocr_text) is not None:
+                if self._begin_foreground_transient(frame, digest):
+                    return None
+                raise RuntimeError("titled foreground console lacks exact wait proof")
+            if (proof.search_rect is not None or attempt == SEARCH_EDIT_OCCLUSION_SAMPLES
+                    or (self._search_focus_retry_deadline is not None
+                        and self.clock() + FOREGROUND_TRANSIENT_POLL_SECONDS
+                        >= self._search_focus_retry_deadline)):
+                break
+            self.perform([([], FOREGROUND_TRANSIENT_POLL_SECONDS)])
+            frame = f"{prefix}-occlusion-probe-{attempt + 1:02d}.ppm"
+            self.capture(frame)
+            visible, digest, _rect = self._search_edit_visible(frame, prior)
+            if visible:
+                return frame
+        self._rearm_search_edit(frame)
+        return None
 
     def _rearm_search_edit(self, frame):
         menu = self.checks.get("start-menu")
@@ -1181,11 +1208,16 @@ class InteractionRunner:
                     baseline = f"{prefix}-focus-precheck-{attempt}.ppm"
                     self.capture(baseline)
                 if search_edit_baseline is not None and attempt > 1:
-                    visible, _digest, _rect = self._search_edit_visible(
+                    visible, digest, rect = self._search_edit_visible(
                         baseline, search_edit_baseline)
                     if not visible:
-                        self._rearm_search_edit(baseline)
-                        return None
+                        if rect is not None:
+                            self._rearm_search_edit(baseline)
+                            return None
+                        baseline = self._settle_occluded_search_edit(
+                            baseline, digest, search_edit_baseline, prefix)
+                        if baseline is None:
+                            return None
                 proof = self.checks[step.name](baseline)
                 if proof.fatal:
                     raise RuntimeError(proof.error or "search focus precheck failed")
