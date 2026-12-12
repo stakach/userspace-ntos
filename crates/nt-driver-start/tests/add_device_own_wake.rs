@@ -92,11 +92,17 @@ fn only_the_exact_unblocked_parent_can_request_root_scheduler_service() {
         Disposition::AwaitRootSchedulerService
     );
     assert_eq!(
-        parked_add_device_disposition(Readiness { awaiting_connect: true, ..ready }),
+        parked_add_device_disposition(Readiness {
+            awaiting_connect: true,
+            ..ready
+        }),
         Disposition::AwaitConnect
     );
     assert_eq!(
-        parked_add_device_disposition(Readiness { quarantined: true, ..ready }),
+        parked_add_device_disposition(Readiness {
+            quarantined: true,
+            ..ready
+        }),
         Disposition::Uncertain
     );
 }
