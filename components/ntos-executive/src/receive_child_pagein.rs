@@ -18,15 +18,15 @@ pub(crate) enum DeferralRefusal {
     RegistryVolumeOwned,
 }
 
-/// Deferral needs the ordinary root receive. An exclusive AddDevice, queued-callback or
-/// registry-journal root owns its own timer and notification protocol instead.
-pub(crate) unsafe fn deferral_refusal() -> Option<DeferralRefusal> {
+/// The selected child can suspend below its exact parked callback turn. Its page-in temporarily
+/// owns receive preparation and notification delivery while the callback remains parked.
+pub(crate) unsafe fn deferral_refusal(queued_child_permitted: bool) -> Option<DeferralRefusal> {
     let turns = service_sec_image::parked_turn_snapshot();
     if turns.add_device_exclusive {
         Some(DeferralRefusal::AddDeviceExclusive)
-    } else if turns.queued_callback_exclusive {
+    } else if turns.queued_callback_exclusive && !queued_child_permitted {
         Some(DeferralRefusal::QueuedCallbackExclusive)
-    } else if driver_launch::unsettled_queued_callback() {
+    } else if !turns.queued_callback_exclusive && driver_launch::unsettled_queued_callback() {
         Some(DeferralRefusal::QueuedCallbackUnsettled)
     } else if writable_fs::volume_owner::owns_volume() {
         Some(DeferralRefusal::RegistryVolumeOwned)

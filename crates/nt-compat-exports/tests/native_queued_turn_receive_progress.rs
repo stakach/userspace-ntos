@@ -60,7 +60,7 @@ fn queued_turn_progress_is_settled_before_the_receive_not_an_exit() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued turn receive regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 8 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 9 passed"), "every case ran:\n{stdout}");
 }
 
 const SUPPORT: &str = r#"
@@ -101,6 +101,7 @@ impl SettlementFault {
 enum ConnectPumpSettlement { Settled, AwaitingLocalChild, RetryableRestore, Retained, Blocked, Fault(SettlementFault) }
 
 struct State {
+    pagein: bool,
     fence: bool,
     turns: usize,
     action: Action,
@@ -108,7 +109,7 @@ struct State {
     effects: Vec<&'static str>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
-    fence: false, turns: 0, action: Action::NeedsChild, script: Vec::new(), effects: Vec::new(),
+    pagein: false, fence: false, turns: 0, action: Action::NeedsChild, script: Vec::new(), effects: Vec::new(),
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -228,13 +229,15 @@ mod ipc_message {
         pub fn capture() -> Self { crate::effect("capture"); Self }
     }
 }
-mod native_image_pagein_work { pub fn owns_receive_child() -> bool { false } }
-mod receive_child_pagein { pub fn prepare_receive() -> Result<(), ()> { Ok(()) } }
+mod native_image_pagein_work { pub fn owns_receive_child() -> bool { crate::state().pagein } }
+mod receive_child_pagein {
+    pub fn prepare_receive() -> Result<(), ()> { crate::effect("pagein-shot"); Ok(()) }
+}
 mod nt_user_host { pub mod receive_stop_receipt {
     pub enum ReceiveStopReceipt { PageInShot(()) }
 }}
 mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
-    pub fn receive_child_pending() -> bool { false }
+    pub fn receive_child_pending() -> bool { crate::state().pagein }
 }}}}
 "#;
 
@@ -249,6 +252,7 @@ fn prepare(
     [false, true].map(|reply| {
         {
             let mut state = state();
+            state.pagein = false;
             state.fence = true;
             state.turns = 1;
             state.action = action;
@@ -264,6 +268,30 @@ fn prepare(
 }
 
 fn proceeds(flow: &ControlFlow<Turn, bool>) -> bool { matches!(flow, ControlFlow::Continue(_)) }
+
+// #780. The selected child has already parked its Reply with the page-in row. The
+// callback needs the child and the storage timer must wake it before any callback retry.
+#[test]
+fn owned_pagein_arms_its_shot_with_the_callback_still_parked() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let mut ingress = Ingress { parked_turns: ParkedTurns };
+    let mut exit = LoopExit::default();
+    for action in [Action::NeedsChild, Action::RetryRestore] {
+        {
+            let mut state = state();
+            state.fence = true;
+            state.turns = 1;
+            state.action = action;
+            state.pagein = true;
+            state.script.clear();
+            state.effects.clear();
+        }
+        let flow = unsafe { prepare_receive(&mut ingress, &mut ExecNtHandler, &mut exit, false) };
+        assert_eq!(flow, ControlFlow::Continue(true));
+        assert_eq!(state().effects, ["gate", "pagein-shot"]);
+        state().pagein = false;
+    }
+}
 
 #[test]
 fn a_parkable_turn_parks_without_settling() {

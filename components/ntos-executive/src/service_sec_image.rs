@@ -6580,6 +6580,7 @@ unsafe fn service_receive_child_fault(
     binding: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
     pml4: u64,
     scratch_base: u64,
+    callback_turn: Option<QueuedCallbackSelector>,
 ) -> Result<ReceiveChildFaultOutcome, ChildFaultStop> {
     use nt_user_host::receive_stop_receipt::{ChildFaultCapture as Capture, ChildFaultEffect};
     // A check refused before any service ran; a service's own status does not prove that.
@@ -6636,13 +6637,23 @@ unsafe fn service_receive_child_fault(
             }
             // A routed source that is not ready would make Direct residency dispatch a READ
             // that can return Pending. Own it first; a ready or local page stays inline.
-            let deferral_refusal = crate::receive_child_pagein::deferral_refusal();
+            let queued_child_permitted = callback_turn.is_some_and(|held|
+                ParkedRootQueuedCallbackPermit::permits_receive_child(held));
+            let deferral_refusal = crate::receive_child_pagein::deferral_refusal(queued_child_permitted);
             if deferral_refusal.is_none()
                 && crate::native_image_pagein_work::submit_receive_child(
                     handler, binding, observed.child, observed.parent,
                     image.page, image.access, image.observation,
                 ).map_err(served(Capture::NativeImage))?
             {
+                if queued_child_permitted {
+                    print_str(b"[receive-child-pagein] parked callback badge/reply/page=");
+                    for value in [binding.badge, observed.child.reply(), image.page] {
+                        print_str(b"/");
+                        print_hex_u64(value);
+                    }
+                    print_str(b"\n");
+                }
                 return Ok(ReceiveChildFaultOutcome::PageInOwned);
             }
             let resident = handler.service_native_image_page_residency(
@@ -15785,6 +15796,14 @@ pub(crate) struct ParkedRootQueuedCallbackPermit(
 );
 
 impl ParkedRootQueuedCallbackPermit {
+    /// The independently authenticated Receive child can wait below the newest parked
+    /// callback. Only the same claim can refresh its physical witness across a resume.
+    unsafe fn permits_receive_child(held: QueuedCallbackSelector) -> bool {
+        Self::retained().is_some_and(|permit| {
+            (permit.0 == held || permit.0.refreshes(held)) && permit.is_exact()
+        })
+    }
+
     unsafe fn retained() -> Option<Self> {
         use crate::driver_launch::QueuedCallbackRootAction as Action;
         let action = crate::driver_launch::queued_callback_root_action()?;
