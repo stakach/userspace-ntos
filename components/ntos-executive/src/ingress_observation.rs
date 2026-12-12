@@ -339,7 +339,20 @@ pub(crate) fn print_hold_snapshot(now: u64) {
 /// Name where the thread that presented last is parked while input waits for a present.
 fn print_present_park(now: u64) {
     use core::fmt::Write;
-    let Some(park) = (unsafe { crate::present_park_watch::watch().park(now) }) else { return; };
+    let (progress, park) = unsafe {
+        let watch = crate::present_park_watch::watch();
+        (watch.progress(now), watch.park(now))
+    };
+    if let Some(progress) = progress {
+        let mut record = nt_printf::record::RecordBuffer::<256>::new();
+        let _ = writeln!(record,
+            "[present-progress] t_ms={} last_ms={} retired={} input-since={} lane={}/{} epoch={}",
+            now / 10_000, progress.last.at / 10_000, progress.presents,
+            progress.input_since, progress.last.lane_index, progress.last.lane_generation,
+            progress.last.epoch);
+        sel4_rt::print_record(record.bytes());
+    }
+    let Some(park) = park else { return; };
     let lane = nt_component_suspension::LaneHandle {
         index: park.last.lane_index, generation: park.last.lane_generation,
     };

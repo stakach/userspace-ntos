@@ -19,7 +19,7 @@ pub(crate) struct LastPresent {
     pub(crate) at: u64,
 }
 
-/// A stall: `input_since` class records arrived in the `age` since the last present.
+/// `input_since` class records arrived in the `age` since the last present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct PresentPark {
     pub(crate) last: LastPresent,
@@ -55,15 +55,25 @@ impl PresentParkWatch {
         }
     }
 
+    /// Read progress even when a present has already retired the pending input.
+    pub(crate) fn progress(&self, now: u64) -> Option<PresentPark> {
+        let last = self.last?;
+        Some(PresentPark {
+            last,
+            presents: self.presents,
+            age: now.saturating_sub(last.at),
+            input_since: self.input_since,
+        })
+    }
+
     /// The stall to report at `now`, if input has waited at least [`STALL_100NS`] for a present.
     pub(crate) fn park(&mut self, now: u64) -> Option<PresentPark> {
-        let last = self.last?;
-        let age = now.saturating_sub(last.at);
-        if self.input_since == 0 || age < STALL_100NS || self.reports >= REPORT_LIMIT {
+        let progress = self.progress(now)?;
+        if progress.input_since == 0 || progress.age < STALL_100NS || self.reports >= REPORT_LIMIT {
             return None;
         }
         self.reports += 1;
-        Some(PresentPark { last, presents: self.presents, age, input_since: self.input_since })
+        Some(progress)
     }
 }
 

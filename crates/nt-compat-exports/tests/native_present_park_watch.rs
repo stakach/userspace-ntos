@@ -44,6 +44,19 @@ fn an_idle_desktop_and_boot_input_never_report() {
 }
 
 #[test]
+fn progress_distinguishes_later_presents_after_input_settles() {
+    let mut watch = PresentParkWatch::new();
+    assert_eq!(watch.progress(AT), None);
+    watch.present(present(AT));
+    watch.input(2);
+    watch.present(present(AT + 1));
+    assert_eq!(watch.progress(AT + 12), Some(PresentPark {
+        last: present(AT + 1), presents: 2, age: 11, input_since: 0,
+    }));
+    assert_eq!(watch.park(AT + 10 * STALL_100NS), None);
+}
+
+#[test]
 fn reports_are_bounded() {
     let mut watch = PresentParkWatch::new();
     watch.present(present(AT));
