@@ -93,9 +93,19 @@ pub(crate) enum NestedIoctlTerminalStep {
     Indeterminate,
 }
 
-/// A move-only validated terminal ACK after the source Work committed its Reply and resources.
-/// Selected nested Work retires before handing this to its parent checkpoint; direct Work keeps
-/// its service owner until the exact parked page is restored and acknowledged.
+/// A direct Work has committed its terminal and resources. The waiting provider may still
+/// be blocked on the physical Reply, so this witness cannot settle a nested child.
+pub(crate) struct DirectIoctlTerminal {
+    key: NestedIoctlKey,
+    ack: super::hosted_source_terminal_packet::ValidatedTerminalAck,
+}
+
+impl DirectIoctlTerminal {
+    pub(crate) fn key(&self) -> NestedIoctlKey { self.key }
+    fn into_ack(self) -> super::hosted_source_terminal_packet::ValidatedTerminalAck { self.ack }
+}
+
+/// The selected nested Work has also acknowledged its Reply and retired its service owner.
 pub(crate) struct SettledIoctlTerminal {
     key: NestedIoctlKey,
     ack: super::hosted_source_terminal_packet::ValidatedTerminalAck,
@@ -103,16 +113,13 @@ pub(crate) struct SettledIoctlTerminal {
 
 impl SettledIoctlTerminal {
     pub(crate) fn key(&self) -> NestedIoctlKey { self.key }
-    fn into_ack(self) -> super::hosted_source_terminal_packet::ValidatedTerminalAck { self.ack }
     pub(crate) fn packet(&self) -> nt_io_manager::source_terminal::TerminalPacketIdentity {
         self.ack.packet()
     }
 }
 
-// SAFETY: the selected nested path constructs this only after `Work::advance` returns done.
-// That path requires a decoded matching terminal ACK, origin commit, Reply ACK, resource release,
-// and retirement of the same route/dispatch/Reply/token/source ticket. The direct path constructs
-// it before retirement and passes it only to the separate exact ServiceWait page boundary.
+// SAFETY: only the selected nested path constructs this after Work retirement. It requires
+// a matching terminal ACK, origin commit, Reply ACK and exact service retirement.
 unsafe impl nt_component_suspension::NestedPreEntryChildReceipt<NestedIoctlKey>
     for SettledIoctlTerminal
 {
@@ -1192,7 +1199,7 @@ impl Work {
             && completion.major == expected_major
     }
 
-    unsafe fn publish_reply(&mut self, status: u32) -> bool {
+    unsafe fn publish_reply(&mut self, status: u32, direct: bool) -> bool {
         if self.reply_entered {
             return true;
         }
@@ -1223,9 +1230,20 @@ impl Work {
                 | crate::win32k_subsystem::RootPoolError::Indeterminate);
             return false;
         }
-        self.reply_entered = true;
         self.packet_lease = None;
         drop(core::mem::take(&mut self.packet));
+        // An inline Reply can run the provider immediately on another core. Keep it blocked
+        // until its own ServiceWait page is current. A Busy claim retries only the handoff.
+        if direct && !self.pending && self.kernel_job_owner.is_none() {
+            self.awaiting_page_handoff = true;
+        } else {
+            self.wake_published_reply(status);
+        }
+        false
+    }
+
+    unsafe fn wake_published_reply(&mut self, status: u32) {
+        self.reply_entered = true;
         let _ = runtime::wake_service(
             self.route,
             self.dispatch,
@@ -1233,7 +1251,6 @@ impl Work {
             self.token,
             status as i32,
         );
-        false
     }
 
     unsafe fn capture_output(&mut self) -> bool {
@@ -1719,7 +1736,7 @@ impl Work {
             }
         }
         if self.pending && !self.reply_entered {
-            return self.publish_reply(STATUS_PENDING as u32);
+            return self.publish_reply(STATUS_PENDING as u32, direct);
         }
         if !self.pending && !self.reply_entered {
             if !self.capture_output() || !self.deliver_terminal()
@@ -1727,7 +1744,7 @@ impl Work {
                 return false;
             }
             let (status, _) = self.terminal.expect("inline source IOCTL terminal");
-            return self.publish_reply(status);
+            return self.publish_reply(status, direct);
         }
         if !self.reply_acked {
             self.reply_acked = runtime::reconcile_retained_service_reply(
@@ -2058,25 +2075,36 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     let mut done = if work.awaiting_page_handoff { false }
         else { work.advance(handler, true) };
     if work.awaiting_page_handoff && !work.indeterminate {
-        // The Work's physical effects are finished, but its service owner is not retired.
-        // A Busy page claim retains this same Work and ACK; no retry may re-enter advance.
-        if !work.terminal_acknowledged || !work.reply_acked || !work.resources_committed
+        // Only a direct inline terminal restores before waking. Pending requests and kernel
+        // jobs have already sent their Reply and must first prove its acknowledgement.
+        let before_wake = !work.reply_entered && !work.pending && work.kernel_job_owner.is_none();
+        if !work.terminal_acknowledged || !work.resources_committed
             || work.discarding || work.cancellation_terminal
+            || (!before_wake && !work.reply_acked)
+            || (before_wake && (work.reply_acked || !work.packet_prepared
+                || work.packet_lease.is_some() || work.terminal.is_none()
+                || runtime::retained_service_owner_stopped(
+                    work.route, work.dispatch, work.reply, work.token)))
         {
             work.indeterminate = true;
         } else if work.kernel_job_owner.is_some() {
             // The kernel-job runner owns the page on its stack. Keep this Work and its
             // validated ACK until that exact runner restores the page and retires it.
-        } else if let (Some(key), Some(ack)) =
-            (work.nested_terminal_key(), work.terminal_ack_receipt.take())
+        } else if let Some((key, ack)) = work.nested_terminal_key()
+            .and_then(|key| work.terminal_ack_receipt.take().map(|ack| (key, ack)))
         {
-            let settled = SettledIoctlTerminal { key, ack };
+            let settled = DirectIoctlTerminal { key, ack };
             match crate::service_sec_image::direct_source_page::settle_direct_source_ioctl_terminal(
                 settled,
             ) {
                 crate::service_sec_image::direct_source_page::DirectSourcePageHandoff::Applied => {
                     work.awaiting_page_handoff = false;
-                    done = work.retire();
+                    if before_wake {
+                        let (status, _) = work.terminal.expect("checked inline terminal");
+                        work.wake_published_reply(status);
+                    } else {
+                        done = work.retire();
+                    }
                 }
                 crate::service_sec_image::direct_source_page::DirectSourcePageHandoff::Retry(
                     settled,

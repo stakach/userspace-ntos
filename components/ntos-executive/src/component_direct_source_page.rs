@@ -8,8 +8,8 @@ use super::*;
 
 pub(crate) enum DirectSourcePageHandoff {
     Applied,
-    Retry(crate::driver_launch::hosted_kernel_win32k_source_ioctl::SettledIoctlTerminal),
-    Fenced(crate::driver_launch::hosted_kernel_win32k_source_ioctl::SettledIoctlTerminal),
+    Retry(crate::driver_launch::hosted_kernel_win32k_source_ioctl::DirectIoctlTerminal),
+    Fenced(crate::driver_launch::hosted_kernel_win32k_source_ioctl::DirectIoctlTerminal),
 }
 
 type Key = crate::driver_launch::hosted_kernel_win32k_source_ioctl::NestedIoctlKey;
@@ -133,7 +133,7 @@ unsafe fn transition_state(
 /// Consume the source child's move-only validated receipt only after an exact physical restore.
 /// The caller retains it and its completed Work on Busy; uncertainty fences both owners.
 pub(crate) unsafe fn settle_direct_source_ioctl_terminal(
-    settled: crate::driver_launch::hosted_kernel_win32k_source_ioctl::SettledIoctlTerminal,
+    settled: crate::driver_launch::hosted_kernel_win32k_source_ioctl::DirectIoctlTerminal,
 ) -> DirectSourcePageHandoff {
     use win32k_glue::{DirectSourcePageRestore as State, SharedResumeSelection};
     use DirectSourcePageHandoff::{Applied, Fenced, Retry};
