@@ -116,12 +116,17 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
         root,
         &[
             "scope.service_irq_yield(0)",
-            "nested_root_progress::nested_root_progress_pass(",
-            "nested_root_progress::NestedProgressHost::root()",
+            "service_parked_provider_progress()",
             "crate::writable_fs::volume_owner::owns_volume()",
             "runtime::service_autonomous()",
         ],
     );
+    let progress = body_of(SPAWN, "pub(crate) unsafe fn service_parked_provider_progress(");
+    ordered(progress, &[
+        "nested_root_progress::nested_root_progress_pass(",
+        "nested_root_progress::NestedProgressHost::root()",
+    ]);
+    assert!(MAINTENANCE.contains("crate::spawn_hosts::service_parked_provider_progress()"));
     // A resumed retained service leaves its lane Running; this park drives no lane, so root's
     // next receive would meet it undriven at the running-lane gate.
     assert!(!root.contains("resume_acknowledged_retained_services"),
@@ -132,7 +137,7 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
         .iter()
         .map(|source| source.matches("nested_root_progress_pass(").count())
         .sum::<usize>();
-    assert_eq!(callers, 2, "the pump and root's callback park are the only callers");
+    assert_eq!(callers, 2, "the pump and parked root providers share one progress pass");
 }
 
 #[test]

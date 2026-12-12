@@ -120,6 +120,7 @@ fn a_members_nested_scheduler_yield_retains_its_receive_until_root_services_it()
     ordered(maintenance, &[
         "ParkedAddDeviceDisposition::AwaitRootSchedulerService",
         "scope.service_irq_yield(0)",
+        "crate::spawn_hosts::service_parked_provider_progress()",
         "queued_callback_service_epoch_advances(",
         "note_root_scheduler_service()",
         "continue 'queued_callback_settlement;",

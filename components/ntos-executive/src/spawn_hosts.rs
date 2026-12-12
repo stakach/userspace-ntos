@@ -3139,16 +3139,7 @@ pub(crate) unsafe fn service_root_for_parked_callback(
     let owned_wait = if scheduler.is_some() {
         crate::driver_launch::service_queued_callback_owner_due_wait(selector, action)
     } else { 0 };
-    let progress = nested_root_progress::nested_root_progress_pass(
-        &nested_root_progress::NestedProgressHost::root());
-    let passed = match progress {
-        nested_root_progress::NestedRootProgress::Progressed => true,
-        nested_root_progress::NestedRootProgress::Idle => false,
-        nested_root_progress::NestedRootProgress::Stopped(stop) => {
-            trace_root_progress_stop(&stop);
-            false
-        }
-    };
+    let passed = service_parked_provider_progress();
     let autonomous = if crate::writable_fs::volume_owner::owns_volume() {
         Ok(false)
     } else {
@@ -3162,6 +3153,21 @@ pub(crate) unsafe fn service_root_for_parked_callback(
         worked: scheduler.is_some_and(|sample| !sample.is_empty())
             || owned_wait != 0 || passed || autonomous,
     })
+}
+
+/// Drive the shared root storage pass for a parked provider. Its member owns only
+/// the next receive, so root must progress registry and WAL work before that retry.
+pub(crate) unsafe fn service_parked_provider_progress() -> bool {
+    match nested_root_progress::nested_root_progress_pass(
+        &nested_root_progress::NestedProgressHost::root(),
+    ) {
+        nested_root_progress::NestedRootProgress::Progressed => true,
+        nested_root_progress::NestedRootProgress::Idle => false,
+        nested_root_progress::NestedRootProgress::Stopped(stop) => {
+            trace_root_progress_stop(&stop);
+            false
+        }
+    }
 }
 
 /// Bounded evidence that a driver-turn member's pump reached an idle receive with no yield of

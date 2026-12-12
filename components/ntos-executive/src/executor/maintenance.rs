@@ -947,13 +947,16 @@ pub(super) unsafe fn maintain(
             if add_device_service_steps == 8 {
                 lp.ingress.parked_turns.note_budget_remaining();
             } else {
+                let _message = crate::ipc_message::SavedMessageBuffer::capture();
                 let sample = {
                     let scope = crate::driver_launch::ComponentSchedulerScope::enter();
                     scope.service_irq_yield(0).ok()
                 };
+                let provider_progress = sample.is_some()
+                    && crate::spawn_hosts::service_parked_provider_progress();
+                let worked = provider_progress || sample.is_some_and(|sample| !sample.is_empty());
                 let advanced = nt_component_suspension::queued_callback_service_epoch_advances(
-                    sample.is_some(), false, sample.is_some_and(|sample| !sample.is_empty()),
-                    add_device_service_steps == 0,
+                    sample.is_some(), false, worked, add_device_service_steps == 0,
                 );
                 add_device_service_steps += 1;
                 if advanced {
