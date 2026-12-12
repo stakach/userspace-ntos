@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::peer_registry::PeerPhase;
+use crate::{LaneDispatchIdentity, LanePhase, RunningOp};
 
 /// Stops fresh physical-source admission before attempting fallible peer retirement.
 /// A refused retirement remains retryable while the source stays fenced.
@@ -193,6 +194,36 @@ impl PeerInstallation {
         self.phase = PeerInstallationPhase::Retiring(entered);
         invoke(effect).map_err(PeerRetirementError::Invoke)?;
         self.phase = PeerInstallationPhase::Retiring(acknowledged);
+        Ok(())
+    }
+
+    /// Contain an entered dispatch once its physical Stop is acknowledged. The peer remains
+    /// retired from admission, and the dispatch, Reply and continuations remain owned by the lane.
+    /// Only the shared execution witness is released so other lanes can run.
+    pub fn quarantine_stopped_dispatch<C, R, T>(
+        &self,
+        peers: &PeerRegistry,
+        lanes: &mut ComponentSuspensionLanes<C, R, T>,
+        dispatch: LaneDispatchIdentity,
+        reply_object: u64,
+    ) -> Result<(), PeerRetirementError<Infallible>> {
+        if self.phase != PeerInstallationPhase::Retiring(PeerRetirementPhase::Stopped) {
+            return Err(PeerRetirementError::InvalidPhase);
+        }
+        self.retirement_registry(peers, false)?;
+        let handle = self.route.identity().lane;
+        let lane_error = |error| PeerRetirementError::Lane(PeerLaneError::Lane(error));
+        lanes.validate_running(handle, reply_object).map_err(lane_error)?;
+        let lane = lanes.lane_mut(handle).map_err(lane_error)?;
+        if lane.shared_peer != Some(self.route)
+            || lane.binding.executor_id != self.route.identity().executor
+            || lane.binding.receive_endpoint != self.route.endpoint()
+            || lane.dispatch != Some(dispatch)
+        {
+            return Err(PeerRetirementError::WrongOwner);
+        }
+        lane.phase = LanePhase::Quarantined;
+        lanes.set_running(None, RunningOp::QuarantineStoppedDispatch);
         Ok(())
     }
 

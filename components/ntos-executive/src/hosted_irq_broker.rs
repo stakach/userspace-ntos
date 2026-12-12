@@ -14,6 +14,7 @@ mod forwarded_irps;
 pub(super) enum HostedIrqRootDispatchOutcome {
     Completed(nt_hosted_runtime::HostedIrqArenaResult),
     DeferredBusy,
+    Quarantined,
 }
 
 #[derive(Clone, Copy)]
@@ -58,6 +59,64 @@ struct HostedIrqRootSession {
     dpc_resource: Option<HostedDpcResourceIdentity>,
     service_locks: Vec<InterruptActualLockLease>,
     class_acks: Vec<ClassCallbackAck>,
+    wall: Option<RetainedIrqWall>,
+}
+
+struct RetainedIrqWall {
+    token: nt_hosted_runtime::HostedIrqArenaToken,
+    reply: u64,
+    physical: crate::spawn_hosts::IrqExchangeWall,
+}
+
+struct QuarantinedIrqSession {
+    session: HostedIrqRootSession,
+    activation: Option<HostedDpcActivation>,
+}
+
+// A root IRQ or DPC dispatch reserves one slot before any arena, lock or activation effect.
+// A synchronous exchange can nest arena calls, but never starts another root session.
+static mut QUARANTINED_SESSIONS: Vec<QuarantinedIrqSession> = Vec::new();
+
+unsafe fn reserve_quarantined_session() -> bool {
+    (&mut *core::ptr::addr_of_mut!(QUARANTINED_SESSIONS)).try_reserve(1).is_ok()
+}
+
+unsafe fn retain_quarantined_session(
+    session: HostedIrqRootSession,
+    activation: Option<HostedDpcActivation>,
+) {
+    if let Some(wall) = session.wall.as_ref() {
+        print_str(b"[hosted-irq-wall] route/epoch/reply/transaction/sequence/stopped/activation=");
+        for value in [
+            wall.physical.route.badge(),
+            wall.physical.dispatch.epoch(),
+            wall.reply,
+            wall.token.transaction,
+            wall.token.sequence,
+            u64::from(wall.physical.execution_stopped),
+            activation.as_ref().map_or(0, |activation| activation.sequence),
+        ] {
+            print_u64(value);
+            print_str(b"/");
+        }
+        print_str(b"\n");
+    }
+    (&mut *core::ptr::addr_of_mut!(QUARANTINED_SESSIONS))
+        .push(QuarantinedIrqSession { session, activation });
+}
+
+pub(super) unsafe fn quarantine_blocks_lane_retirement(
+    identity: nt_hosted_runtime::HostedIrqLaneIdentity,
+) -> bool {
+    (&*core::ptr::addr_of!(QUARANTINED_SESSIONS)).iter().any(|row| {
+        row.session.lanes.iter().any(|held| held.lane.identity == identity)
+            || row.activation.is_some_and(|activation| {
+                let owner = activation.identity.owner;
+                owner.domain_id == identity.domain_id
+                    && owner.domain_cookie == identity.domain_cookie
+                    && owner.lane_generation == identity.lane_generation
+            })
+    })
 }
 
 /// One begun arena service and its exact parent dispatch. The synchronous broker consumes this
@@ -1536,6 +1595,7 @@ impl HostedIrqRootSession {
             },
             lane.badge,
             FSD_IRQ_LANE_COMPLETION_LABEL,
+            self.call_frames.is_empty(),
         ) else {
             print_str(b"[hosted-irq-exchange] parent-park-refused\n");
             return Err(nt_status::NtStatus::DEVICE_BUSY);
@@ -1543,35 +1603,40 @@ impl HostedIrqRootSession {
         if result.parent == crate::spawn_hosts::IrqExchangeParent::RootQueued {
             print_str(b"[hosted-irq-exchange] parent-restore-refused root-queued\n");
         }
-        let current_lane = lane_view_for_domain(
-            lane.projection_instance,
-            HostedDomainIdentity {
-                domain_id: nt_io_manager::HostedDomainId(lane.identity.domain_id),
-                cookie: lane.identity.domain_cookie,
-            },
-            lane.identity.lane_generation,
-        );
-        let advanced_reply = match current_lane.as_ref() {
-            Ok(current)
-                if current.channel.ingress_route == lane.channel.ingress_route
-                    && current.channel.tcb == lane.channel.tcb
-                    && current.channel.pml4 == lane.channel.pml4
-                    && current.arena_va == lane.arena_va
-                    && current.badge == lane.badge =>
-            {
-                nt_hosted_runtime::advance_authenticated_irq_session_reply(
-                    retained.identity,
-                    current.identity,
-                    retained.channel.reply_cap,
-                    result.reply_cap,
-                    Some(current.channel.reply_cap),
-                )
+        if let Some(physical) = result.wall {
+            self.wall = Some(RetainedIrqWall { token: reply, reply: result.reply_cap, physical });
+        }
+        let advanced_reply = if self.wall.is_some() {
+            None
+        } else {
+            let current_lane = lane_view_for_domain(
+                lane.projection_instance,
+                HostedDomainIdentity {
+                    domain_id: nt_io_manager::HostedDomainId(lane.identity.domain_id),
+                    cookie: lane.identity.domain_cookie,
+                },
+                lane.identity.lane_generation,
+            );
+            match current_lane.as_ref() {
+                Ok(current)
+                    if current.channel.ingress_route == lane.channel.ingress_route
+                        && current.channel.tcb == lane.channel.tcb
+                        && current.channel.pml4 == lane.channel.pml4
+                        && current.arena_va == lane.arena_va
+                        && current.badge == lane.badge =>
+                {
+                    nt_hosted_runtime::advance_authenticated_irq_session_reply(
+                        retained.identity,
+                        current.identity,
+                        retained.channel.reply_cap,
+                        result.reply_cap,
+                        Some(current.channel.reply_cap),
+                    )
+                }
+                _ => None,
             }
-            _ => None,
         };
-        if advanced_reply.is_none()
-            || result.message == crate::spawn_hosts::HostedIrqExchangeMessage::Wall
-        {
+        if advanced_reply.is_none() {
             print_str(b"[hosted-irq-arena-fault] domain=");
             print_u64(lane.identity.domain_id);
             print_str(b" cookie=");
@@ -3285,6 +3350,9 @@ impl HostedIrqRootSession {
             return Err(arena_status(error));
         }
         let exchange = self.exchange(step.lane_index, service);
+        if self.wall.is_some() {
+            return exchange;
+        }
         if command.kind == nt_hosted_runtime::HostedIrqServiceKind::DeferredDereference {
             // Only the worker's acknowledgement of this exact service releases a deferred final
             // dereference to its PASSIVE_LEVEL drain; an uncertain exchange parks it for good.
@@ -3447,6 +3515,10 @@ pub(super) unsafe fn dispatch_interrupt(
 ) -> Result<HostedIrqRootDispatchOutcome, nt_status::NtStatus> {
     validate_hosted_irq_actual_lock(connection)?;
     let lane = lane_view(connection)?;
+    let _durable = crate::allocator::enter_durable();
+    if !reserve_quarantined_session() {
+        return Ok(HostedIrqRootDispatchOutcome::DeferredBusy);
+    }
     let mut lanes = Vec::new();
     lanes
         .try_reserve_exact(1)
@@ -3524,8 +3596,13 @@ pub(super) unsafe fn dispatch_interrupt(
         dpc_resource: None,
         service_locks: Vec::new(),
         class_acks: Vec::new(),
+        wall: None,
     };
     let result = session.drive_dispatch(0, dispatch);
+    if session.wall.is_some() {
+        retain_quarantined_session(session, None);
+        return Ok(HostedIrqRootDispatchOutcome::Quarantined);
+    }
     let dispatch_faulted = result
         .as_ref()
         .is_ok_and(|result| result.faulted || result.status != STATUS_SUCCESS);
@@ -3739,6 +3816,10 @@ unsafe fn dispatch_next_dpc(
             return Err(status);
         }
     };
+    let _durable = crate::allocator::enter_durable();
+    if !reserve_quarantined_session() {
+        return Ok(HostedDpcRootDispatchOutcome::DeferredBusy);
+    }
     let mut lanes = Vec::new();
     lanes
         .try_reserve_exact(1)
@@ -3924,8 +4005,13 @@ unsafe fn dispatch_next_dpc(
         dpc_resource: activation.resource,
         service_locks: Vec::new(),
         class_acks: Vec::new(),
+        wall: None,
     };
     let result = session.drive_dispatch(0, dispatch);
+    if session.wall.is_some() {
+        retain_quarantined_session(session, Some(activation));
+        return Err(nt_status::NtStatus::UNSUCCESSFUL);
+    }
     super::hosted_dpc_transition_trace::record(
         8, Some(owner), activation.identity.dpc_token, activation.identity.generation,
         activation.sequence,
