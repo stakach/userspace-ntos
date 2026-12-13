@@ -25670,6 +25670,13 @@ enum OwnedPendingPnpOperation {
     Rebalance(OwnedHostedPnpRebalance),
     Removal(OwnedHostedPnpRemoval),
     RawStart(OwnedHostedRawPdoStart),
+    RawStartNoProvider,
+    /// Prepared provider ownership cannot be routed to a canonical direct IRP. Retry only its
+    /// proven discard; keep the caller and request until the owner is safely retired.
+    RawStartUnroutable {
+        owner: Option<driver_launch::HostedAcceptedPdoProviderOwner>,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+    },
 }
 
 enum OwnedPendingPnpOperationProgress {
@@ -25714,6 +25721,25 @@ impl OwnedPendingPnpOperation {
             Self::RawStart(start) => {
                 OwnedPendingPnpOperationProgress::RawStart(unsafe { start.drive(actions) })
             }
+            Self::RawStartNoProvider => OwnedPendingPnpOperationProgress::RawStart(
+                RawPdoStartProgress::Awaiting,
+            ),
+            Self::RawStartUnroutable { owner, request } => {
+                let Some(claim) = owner.take() else {
+                    return OwnedPendingPnpOperationProgress::RawStart(RawPdoStartProgress::Released);
+                };
+                match unsafe { driver_launch::discard_hosted_raw_pdo_start(claim) } {
+                    driver_launch::HostedRawPdoStartDiscard::Retired =>
+                        OwnedPendingPnpOperationProgress::RawStart(RawPdoStartProgress::NotEntered {
+                            request: request.take(),
+                            status: nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw() as u32,
+                        }),
+                    driver_launch::HostedRawPdoStartDiscard::Retained(claim) => {
+                        *owner = Some(claim);
+                        OwnedPendingPnpOperationProgress::RawStart(RawPdoStartProgress::Awaiting)
+                    }
+                }
+            }
         }
     }
 
@@ -25722,19 +25748,41 @@ impl OwnedPendingPnpOperation {
             Self::Rebalance(batch) => batch.needs_completion_redrive(),
             Self::Removal(batch) => batch.needs_completion_redrive(),
             Self::RawStart(start) => start.needs_completion_redrive(),
+            Self::RawStartNoProvider => false,
+            Self::RawStartUnroutable { owner, .. } => owner.is_some(),
         }
     }
+}
+
+enum RawStartSettlement {
+    Observed(RawPdoStartProgress),
+    LedgerRecorded {
+        request: nt_pnp_manager::StartDeviceRequestIdentity,
+        status: u32,
+        ownership_lost: bool,
+    },
+    /// A provider terminal arrived after an ownership-loss Reply. The ledger already retired
+    /// the caller, so this exact proof remains with the provider barrier for reconciliation.
+    LateReceipt(nt_pnp_manager::StartDeviceLifecycleReceipt),
+}
+
+struct PendingRawStart {
+    reply: Option<PendingStartSyscallReply>,
+    settlement: Option<RawStartSettlement>,
+    ledger_abandoned: bool,
 }
 
 struct PendingPnpOperationTransfer {
     operation: OwnedPendingPnpOperation,
     reservation: nt_driver_start::PendingOperationReservation,
+    raw_start: Option<PendingRawStart>,
 }
 
 struct PendingPnpOperation {
     operation: OwnedPendingPnpOperation,
     reservation: nt_driver_start::PendingOperationReservation,
     reply: Option<PendingPnpSyscallReply>,
+    raw_start: Option<PendingRawStart>,
 }
 
 static mut EXEC_NT_HANDLER_WORK: core::mem::MaybeUninit<ExecNtHandler> =

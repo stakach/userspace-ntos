@@ -1069,7 +1069,7 @@ pub(super) unsafe fn syscall_tail(
         return ControlFlow::Break(Turn::Next);
     }
     if let Some(transfer) = sc.transfer_pending_pnp_operation.take() {
-        pending_pnp_operation_transfer(&mut nt_handler, transfer);
+        let receive_admitted = pending_pnp_operation_transfer(&mut nt_handler, transfer);
         trace_indefinite_wait_park(
             &nt_handler,
             lp.msg.badge,
@@ -1080,6 +1080,12 @@ pub(super) unsafe fn syscall_tail(
         mark_wait_parked(
             &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
         )?;
+        if !receive_admitted {
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = 0;
+            lp.exit.record(b"raw-start-reply-selector-retained");
+            return ControlFlow::Break(Turn::Exit);
+        }
         let _ = pump_hosted_io_and_redrive_driver_starts(
             driver_launch::drain_hosted_driver_dpcs(),
             &mut nt_handler,
