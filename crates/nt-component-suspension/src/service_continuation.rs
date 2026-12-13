@@ -22,6 +22,16 @@
 extern crate alloc;
 use alloc::vec::Vec;
 
+/// A terminal native operation may release its owned result to a Reply only while both
+/// the original source route and the exact publication still match. A refusal returns
+/// the same move-only owner so the caller can keep it beside the original Reply.
+pub fn gate_terminal_reply<T>(
+    owner: T, source_current: bool, publication_exact: bool,
+) -> Result<T, T> {
+    if source_current && publication_exact { Ok(owner) }
+    else { Err(owner) }
+}
+
 /// Why a registration was refused. Every owned value is handed back, so nothing is lost.
 #[derive(Debug, Eq, PartialEq)]
 pub struct RegistrationRefused<T, S, P> {
