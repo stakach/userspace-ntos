@@ -130,3 +130,54 @@ fn permanent_named_pipe_creation_is_admitted_before_file_parse_or_irp() {
         "self.resolve_file_parse_root(&captured)",
     );
 }
+
+#[test]
+fn permanent_token_creation_is_admitted_before_token_insertion() {
+    let create = between(HANDLER, "unsafe fn nt_create_token(", "unsafe fn nt_open_thread_token(");
+    order(
+        create,
+        "captured_oa = Some(oa);",
+        "self.admit_created_object_attribute_bits(",
+    );
+    order(
+        create,
+        "self.admit_created_object_attribute_bits(",
+        "self.token_store.insert_created(",
+    );
+}
+
+#[test]
+fn process_and_thread_type_invalid_attributes_are_rejected_before_publication() {
+    let thread_ex = between(
+        HANDLER,
+        "unsafe fn nt_create_thread_ex_service(",
+        "let create_suspended =",
+    );
+    order(
+        thread_ex,
+        "self.validate_process_thread_create_attributes(args[2])",
+        "let caller_pid =",
+    );
+
+    let process = between(
+        HANDLER,
+        "unsafe fn nt_create_process_service(",
+        "unsafe fn nt_wait_for_debug_event_service(",
+    );
+    order(
+        process,
+        "self.validate_process_thread_create_attributes(args[2])",
+        "match crate::process_image_snapshot_work::submit_routed_process_image(",
+    );
+
+    let legacy_thread = between(
+        HANDLER,
+        "NativeService::NtCreateThread => {",
+        "NativeService::NtCreateEvent => {",
+    );
+    order(
+        legacy_thread,
+        "self.validate_process_thread_create_attributes(args[2])",
+        "let captured = match nt_thread_start::amd64_context::CapturedAmd64Context::capture(",
+    );
+}

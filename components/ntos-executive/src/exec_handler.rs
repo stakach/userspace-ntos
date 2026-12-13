@@ -14589,6 +14589,11 @@ impl ExecNtHandler {
             return STATUS_NOT_SUPPORTED;
         }
 
+        if let Err(status) = self.validate_process_thread_create_attributes(args[2]) {
+            self.queue_write(thread_handle_out, 0);
+            return status;
+        }
+
         let caller_pid = match self.pm_pid_for_pi(self.pi) {
             Some(pid) => pid,
             None => {
@@ -17917,6 +17922,11 @@ impl ExecNtHandler {
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
                 let mut output = [0u8; OBJECT_BASIC_INFORMATION_SIZE];
+                if let nt_process::HandleObject::TokenObject(token) = object {
+                    if self.token_store.is_permanent(token) == Some(true) {
+                        output[0..4].copy_from_slice(&OBJ_PERMANENT.to_le_bytes());
+                    }
+                }
                 output[4..8].copy_from_slice(&granted_access.to_le_bytes());
                 output[8..12].copy_from_slice(&1u32.to_le_bytes()); // HandleCount
                 output[12..16].copy_from_slice(&1u32.to_le_bytes()); // PointerCount
@@ -22636,6 +22646,23 @@ impl ExecNtHandler {
             }
         }
 
+        let attributes = captured_oa
+            .as_ref()
+            .map(|oa| u32::from_le_bytes(oa[24..28].try_into().unwrap()))
+            .unwrap_or(0);
+        if let Err(status) = self.admit_created_object_attribute_bits(attributes, previous_mode) {
+            SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+            return status;
+        }
+        // Named token publication needs a namespace reference and last-handle unlink. Do not
+        // report successful creation while silently discarding the caller's ObjectName.
+        if captured_oa.as_ref().is_some_and(|oa| {
+            u64::from_le_bytes(oa[16..24].try_into().unwrap()) != 0
+        }) {
+            SE_CREATE_TOKEN_LAST_STATUS.store(STATUS_NOT_SUPPORTED as u64, Ordering::Relaxed);
+            return STATUS_NOT_SUPPORTED;
+        }
+
         let request = nt_security::CreateTokenArgs {
             token_type: token_type_arg,
             authentication_id: args[4],
@@ -22702,6 +22729,13 @@ impl ExecNtHandler {
             captured.expiration_time,
             captured.source,
         );
+        if attributes & OBJ_PERMANENT != 0 {
+            if let Err(status) = self.token_store.set_permanent(token, true) {
+                let _ = self.token_store.release(token);
+                SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                return status;
+            }
+        }
         if let Err(status) =
             self.insert_service_token_security(token, previous_mode, false, creator.as_deref())
         {
@@ -25014,6 +25048,28 @@ impl ExecNtHandler {
         })();
         subject.release(&mut self.token_store)?;
         admission
+    }
+
+    /// Process and Thread object types reject these create flags before either object is
+    /// published. ReactOS declares them as InvalidAttributes in PspInitPhase0.
+    unsafe fn validate_process_thread_create_attributes(&mut self, oa_va: u64) -> Result<(), u32> {
+        const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+        const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+        const OBJ_EXCLUSIVE: u32 = 0x0000_0020;
+        const OBJ_OPENIF: u32 = 0x0000_0080;
+        if oa_va == 0 {
+            return Ok(());
+        }
+        if oa_va & 3 != 0 {
+            return Err(STATUS_DATATYPE_MISALIGNMENT);
+        }
+        let oa = self.capture_user_value::<nt_ntdll_layout::ObjectAttributes>(oa_va)?;
+        if oa.length < core::mem::size_of::<nt_ntdll_layout::ObjectAttributes>() as u32
+            || oa.attributes & (OBJ_PERMANENT | OBJ_EXCLUSIVE | OBJ_OPENIF) != 0
+        {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        Ok(())
     }
 
     fn event_root_index(&self, root: u64) -> Result<usize, u32> {
@@ -27420,6 +27476,12 @@ impl ExecNtHandler {
         if handle < OBJ_HANDLE_BASE && granted_access & DELETE_ACCESS != DELETE_ACCESS {
             return STATUS_ACCESS_DENIED;
         }
+        if let nt_process::HandleObject::TokenObject(token) = object {
+            return self
+                .token_store
+                .set_permanent(token, false)
+                .map_or_else(|status| status, |()| 0);
+        }
         let Some(index) = self.query_object_namespace_index(object, direct_index) else {
             return STATUS_OBJECT_TYPE_MISMATCH;
         };
@@ -27462,6 +27524,12 @@ impl ExecNtHandler {
         };
         if handle < OBJ_HANDLE_BASE && granted_access & DELETE_ACCESS != DELETE_ACCESS {
             return 0xC000_0022;
+        }
+        if let nt_process::HandleObject::TokenObject(token) = object {
+            return self
+                .token_store
+                .set_permanent(token, true)
+                .map_or_else(|status| status, |()| 0);
         }
         let Some(index) = self.query_object_namespace_index(object, direct_index) else {
             return STATUS_OBJECT_TYPE_MISMATCH;
@@ -33254,6 +33322,9 @@ impl ExecNtHandler {
         if !self.probe_user_output(args[0], 8) {
             return STATUS_ACCESS_VIOLATION;
         }
+        if let Err(status) = self.validate_process_thread_create_attributes(args[2]) {
+            return status;
+        }
         let Some(caller_pid) = self.pm_pid_for_pi(self.pi) else {
             return nt_process::STATUS_INVALID_HANDLE;
         };
@@ -35414,6 +35485,11 @@ impl ExecNtHandler {
                 }
                 if args[NT_CREATE_THREAD_CONTEXT_ARG] == 0 {
                     return STATUS_INVALID_PARAMETER;
+                }
+                if let Err(status) = unsafe {
+                    self.validate_process_thread_create_attributes(args[2])
+                } {
+                    return status;
                 }
                 // Capture and normalize once before routing; the queued owner retains every
                 // supported register group until it is published into the new thread's TEB.
