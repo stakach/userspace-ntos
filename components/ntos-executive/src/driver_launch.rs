@@ -52900,6 +52900,53 @@ pub(crate) unsafe fn hosted_pnp_start_diagnostic_identity(
     Some((devnode_id, generation, pdo_id, state, raw_device_ok))
 }
 
+/// Read-only gate snapshot for a bounded raw START trace. Property state codes are
+/// 0 unqueried, 1 known absent, 2 present, and 3 unavailable with no PDO properties.
+pub(crate) struct RawStartDiagnosticSnapshot {
+    pub(crate) devnode: u64,
+    pub(crate) generation: u64,
+    pub(crate) pdo: u64,
+    pub(crate) state: u32,
+    /// 0 false, 1 true, 2 capability query unavailable.
+    pub(crate) raw_device_ok: u8,
+    pub(crate) boot_raw: u8,
+    pub(crate) boot_translated: u8,
+    pub(crate) requirements: u8,
+    pub(crate) allocated_raw: u8,
+    pub(crate) allocated_translated: u8,
+    pub(crate) resources_ready: bool,
+}
+
+pub(crate) unsafe fn raw_start_diagnostic_snapshot(
+    instance: &str,
+) -> Option<RawStartDiagnosticSnapshot> {
+    use nt_pnp_manager::PropertyBlobState;
+    fn property_code(state: &PropertyBlobState) -> u8 {
+        match state {
+            PropertyBlobState::Unqueried => 0,
+            PropertyBlobState::KnownNone => 1,
+            PropertyBlobState::Present(_) => 2,
+        }
+    }
+    let pnp = hosted_pnp_manager_mut();
+    let devnode = pnp.devnode_for_instance(instance)?;
+    let generation = pnp.generation(devnode)?;
+    let pdo = pnp.pdo(devnode)?;
+    let state = pnp.state(devnode)? as u32;
+    let properties = pnp.enumerated_pdo_properties(pdo);
+    Some(RawStartDiagnosticSnapshot {
+        devnode, generation, pdo, state,
+        raw_device_ok: properties.and_then(|properties| properties.capabilities.as_ref())
+            .map_or(2, |capabilities| capabilities.raw_device_ok as u8),
+        boot_raw: properties.map_or(3, |properties| property_code(&properties.boot_resources_raw)),
+        boot_translated: properties.map_or(3, |properties| property_code(&properties.boot_resources_translated)),
+        requirements: properties.map_or(3, |properties| property_code(&properties.resource_requirements)),
+        allocated_raw: properties.map_or(3, |properties| property_code(&properties.allocated_resources_raw)),
+        allocated_translated: properties.map_or(3, |properties| property_code(&properties.allocated_resources_translated)),
+        resources_ready: properties.is_some_and(|properties| properties.raw_start_resource_bytes().is_some()),
+    })
+}
+
 /// A detached PnP completion keeps its payload owner until the exact provider ACK retires the
 /// canonical IRP. START additionally preserves its pending proof and resource payload.
 unsafe fn drain_hosted_detached_pnp_completion(irp_id: IrpId) -> bool {
