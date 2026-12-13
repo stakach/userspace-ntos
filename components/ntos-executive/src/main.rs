@@ -7702,6 +7702,7 @@ pub(crate) fn census_tick_static(now: u64) {
     io_lifecycle_trace::print_census();
     driver_launch::print_hosted_file_rpc_phase();
     driver_launch::print_hosted_pnp_relation_census();
+    writable_fs::print_system_wal_fold_census();
     driver_launch::print_hosted_video_registry_set_census();
     hosted_pnp_start::print_hosted_video_route_census();
     video_device::print_hosted_video_publication_census();

@@ -1,4 +1,4 @@
-//! Finite, read-only thread evidence for post-font service readiness.
+//! Finite, read-only thread evidence for startup service readiness.
 //! Each sample requires a unique committed execution role and a live thread binding.
 
 use crate::*;
@@ -10,15 +10,18 @@ use nt_user_host::startup_thread_sample::StartupThreadSampleRoster;
 
 const INTERVAL_100NS: u64 = 10 * 10_000_000;
 const SAMPLES_PER_ROLE: u64 = 60;
-const ROLES: [(nt_exe_image::HostedProcessRole, &[u8]); 3] = [
+const ROLES: [(nt_exe_image::HostedProcessRole, &[u8]); 4] = [
     (nt_exe_image::HostedProcessRole::InteractiveLogon, b"winlogon"),
     (nt_exe_image::HostedProcessRole::ServiceControlManager, b"services"),
     (nt_exe_image::HostedProcessRole::LocalSecurityAuthority, b"lsass"),
+    (nt_exe_image::HostedProcessRole::NativeSession, b"smss"),
 ];
+
+const WINLOGON_WORKER_SLOT: usize = ROLES.len();
 
 static NEXT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-static mut ROSTER: Option<StartupThreadSampleRoster<HostedThreadRole, 4>> = None;
+static mut ROSTER: Option<StartupThreadSampleRoster<HostedThreadRole, { WINLOGON_WORKER_SLOT + 1 }>> = None;
 
 struct InFlight;
 impl Drop for InFlight {
@@ -120,7 +123,6 @@ unsafe fn sample_role(
 /// startup wait. The worker is selected by its runtime role, never by a TID.
 unsafe fn sample_winlogon_worker(now: u64) {
     const ROLE: HostedThreadRole = HostedThreadRole::WinlogonWorker { slot: 1 };
-    const ROSTER_SLOT: usize = 3;
 
     let Ok(handler_ptr) = service_sec_image::registry_live_handler_pointer() else { return; };
     let ((target, process), binding, lifetime, object_wait) = {
@@ -142,7 +144,7 @@ unsafe fn sample_winlogon_worker(now: u64) {
             *roster = StartupThreadSampleRoster::new(INTERVAL_100NS, SAMPLES_PER_ROLE);
         }
         let Some(ordinal) = roster.as_mut().and_then(|roster| roster.claim_for_role(
-            ROSTER_SLOT, ROLE, Some(binding), Some(lifetime), now,
+            WINLOGON_WORKER_SLOT, ROLE, Some(binding), Some(lifetime), now,
         )) else { return; };
         ordinal
     };
