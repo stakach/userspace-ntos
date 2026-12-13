@@ -1420,11 +1420,39 @@ pub(super) fn suspended_pump_restore_retryable(
     irp_id: IrpId,
     key: ExternalFileIrpPumpKey,
 ) -> bool {
-    let Some(id) = find(irp_id) else { return false; };
-    if row(id).flight != Flight::PumpSuspended || !live_route(id) { return false; }
-    matches!(row(id).payload.as_ref(), Some(Payload::PumpSuspended(owner))
-        if owner.invocation.key() == key
-            && owner.continuation.retry_without_new_child())
+    // The Port CONNECT selector is read-only until this exact File owner can retry.
+    // Record its first refusal gate without granting any retry from this receipt.
+    let Some(id) = find(irp_id) else {
+        trace_port_connect_file_retry(irp_id, 0, 1); return false;
+    };
+    if row(id).flight != Flight::PumpSuspended {
+        trace_port_connect_file_retry(irp_id, id as u64, 2); return false;
+    }
+    if !live_route(id) {
+        trace_port_connect_file_retry(irp_id, id as u64, 3); return false;
+    }
+    let gate = match row(id).payload.as_ref() {
+        Some(Payload::PumpSuspended(owner)) if owner.invocation.key() == key =>
+            if owner.continuation.retry_without_new_child() { 0 } else { 5 },
+        Some(Payload::PumpSuspended(_)) => 4,
+        _ => 6,
+    };
+    trace_port_connect_file_retry(irp_id, id as u64, gate);
+    gate == 0
+}
+
+/// Gate 0 is an exact retryable owner; other values name a refusal. Sample unchanged polls.
+fn trace_port_connect_file_retry(irp_id: IrpId, row_id: u64, gate: u64) {
+    static PROBES: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    let n = PROBES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() && gate == 5 { return; }
+    if n > 128 && !n.is_power_of_two() { return; }
+    print_str(b"[connect-file-retry] n/irp/row/gate=");
+    for value in [n, irp_id.raw(), row_id, gate] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
 }
 
 /// The exact retained File pump stopped before a new receive because another

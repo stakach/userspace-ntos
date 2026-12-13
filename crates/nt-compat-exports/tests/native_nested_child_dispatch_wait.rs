@@ -221,6 +221,7 @@ fn fence_nested_acknowledged_wait(mut pending: PendingNestedAcknowledgedWait) ->
     HostedPumpRestore::NestedAcknowledgedWait(pending)
 }
 fn trace_connect_child_restore(_: u64, _: &PendingChildWorkRestore) {}
+fn trace_nested_ack_wait(_: &[u8], _: &PendingNestedAcknowledgedWait, _: u64, _: Option<Option<Lane>>) {}
 "#;
 
 const CASES: &str = r#"

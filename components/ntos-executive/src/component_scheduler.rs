@@ -1109,6 +1109,7 @@ unsafe fn drive_entered_pump(
             wait,
             retryable: exact,
         };
+        trace_nested_ack_wait(b"enclosed", &pending, u64::from(exact), None);
         return if exact {
             HostedPumpRestore::NestedAcknowledgedWait(pending)
         } else {
@@ -1461,12 +1462,52 @@ impl PendingNestedAcknowledgedWait {
     fn ready(&self) -> bool {
         use crate::spawn_hosts::shared_ingress::owner::runtime;
         let wait = self.wait;
-        self.retryable && unsafe {
-            runtime::running_lane().is_none()
-                && matches!(runtime::service_wait_resume_ready_exact(
-                    wait.route, wait.dispatch, wait.reply, wait.token), Ok(true))
+        let running = unsafe { runtime::running_lane() };
+        let decision = if !self.retryable || running.is_some() { None } else {
+            Some(unsafe { runtime::service_wait_resume_ready_exact(
+                wait.route, wait.dispatch, wait.reply, wait.token) })
+        };
+        let status = match decision { Some(Ok(true)) => 1, Some(Ok(false)) => 0,
+            Some(Err(_)) => 2, None => 3 };
+        let ready = status == 1;
+        static PROBES: AtomicU64 = AtomicU64::new(0);
+        let n = PROBES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 32 || n.is_power_of_two() {
+            trace_nested_ack_wait(b"ready", self, status, Some(running));
         }
+        ready
     }
+}
+
+/// Copied, bounded receipts only. Neither this witness nor a Reply ACK selects a receive.
+fn trace_nested_ack_wait(
+    stage: &[u8], pending: &PendingNestedAcknowledgedWait, decision: u64,
+    running: Option<Option<nt_component_suspension::LaneHandle>>,
+) {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    static TRANSITIONS: AtomicU64 = AtomicU64::new(0);
+    if running.is_none() {
+        let n = TRANSITIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 64 && !n.is_power_of_two() { return; }
+    }
+    let wait = pending.wait;
+    let witness = unsafe { runtime::service_wait_page_holder_witness(
+        wait.route, wait.dispatch, wait.reply, wait.token,
+    ) };
+    print_str(b"[nested-ack-wait] stage="); print_str(stage);
+    print_str(b" route/executor/lane/gen/epoch/reply/token/parent/retry/decision/running/rows/phase/resumable/next/readiness=");
+    for value in [wait.route.badge(), wait.route.identity().executor,
+        u64::from(wait.dispatch.lane().index), wait.dispatch.lane().generation,
+        wait.dispatch.epoch(), wait.reply, wait.token,
+        u64::from(pending.entered.parent.is_some()), u64::from(pending.retryable),
+        decision, running.flatten().map_or(0, |lane| u64::from(lane.index) + 1),
+        witness.exact_rows, witness.phase,
+        witness.can_resume.map_or(2, u64::from),
+        witness.next_call.map_or(2, u64::from),
+        u64::from(witness.readiness as u8)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
 }
 
 /// An identity refusal cannot become ready on a later wake. Keep the entered pump and its
@@ -1545,6 +1586,7 @@ pub(super) unsafe fn resume_nested_acknowledged_wait(
     if !pending.ready() {
         return HostedPumpRestore::NestedAcknowledgedWait(pending);
     }
+    trace_nested_ack_wait(b"resume-enter", &pending, 1, None);
     let PendingNestedAcknowledgedWait { mut entered, wait, retryable: _ } = pending;
     let authentic = runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
         && entered.caller.is_none_or(|caller| crate::provider_registry_caller::resolve_retained(
@@ -1552,9 +1594,11 @@ pub(super) unsafe fn resume_nested_acknowledged_wait(
         && crate::driver_launch::driver_thread_projection::enter(
             &entered.channel, entered.caller).is_ok();
     if !authentic {
-        return fence_nested_acknowledged_wait(PendingNestedAcknowledgedWait {
+        let fenced = PendingNestedAcknowledgedWait {
             entered, wait, retryable: false,
-        });
+        };
+        trace_nested_ack_wait(b"auth-refused", &fenced, 0, None);
+        return fence_nested_acknowledged_wait(fenced);
     }
     entered.channel.reply_cap = wait.reply;
     if !matches!(runtime::resume_service_exact(
@@ -1562,9 +1606,11 @@ pub(super) unsafe fn resume_nested_acknowledged_wait(
         || !matches!(runtime::service_wait_resumed_for_receive_exact(
             wait.route, wait.dispatch, wait.reply, wait.token), Ok(true))
     {
-        return fence_nested_acknowledged_wait(PendingNestedAcknowledgedWait {
+        let fenced = PendingNestedAcknowledgedWait {
             entered, wait, retryable: false,
-        });
+        };
+        trace_nested_ack_wait(b"service-refused", &fenced, 0, None);
+        return fence_nested_acknowledged_wait(fenced);
     }
     let previous = entered.result;
     entered.result = match crate::spawn_hosts::component_pump_continue_nested_acknowledged_wait(
@@ -2244,6 +2290,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 wait,
                 retryable: exact,
             };
+            trace_nested_ack_wait(b"post-child", &nested, u64::from(exact), None);
             return if exact {
                 HostedPumpRestore::NestedAcknowledgedWait(nested)
             } else {

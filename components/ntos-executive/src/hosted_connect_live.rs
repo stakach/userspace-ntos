@@ -1009,6 +1009,13 @@ fn connect_pump_orphaned<T>(
 /// Resume an exact retained pump after its own scheduler yield or a recorded child step. This
 /// does not run another child or reissue the original provider entry.
 pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress {
+    static REDRIVE_PASSES: AtomicU64 = AtomicU64::new(0);
+    let pass = REDRIVE_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
+    if pass <= 32 || pass.is_power_of_two() {
+        print_str(b"[connect-restore-pass] n/rows=");
+        print_u64(pass); print_str(b"/"); print_u64(rows().len() as u64);
+        print_str(b"\n");
+    }
     for (row_index, slot) in rows().iter_mut().enumerate() {
         let Some(work) = slot.as_deref_mut() else { continue; };
         if work.blocked() { continue; }

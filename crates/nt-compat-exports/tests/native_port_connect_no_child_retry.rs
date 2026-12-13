@@ -84,6 +84,7 @@ mod nt_io_manager {
 }
 use nt_io_manager::IrpId;
 type ExternalFileIrpPumpKey = u64;
+fn trace_port_connect_restore_selector(_: IrpId, _: u64, _: u64, _: bool) {}
 mod service_sec_image { pub type NestedChildStep = u64; }
 mod component_scheduler {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
