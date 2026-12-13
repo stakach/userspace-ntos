@@ -194,6 +194,7 @@ static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
 static BUSY_WIN32K_RETAIN_COUNT: AtomicU64 = AtomicU64::new(0);
 static WIN32K_PREENTRY_REFUSAL_COUNT: AtomicU64 = AtomicU64::new(0);
 static QUERY_VALUE_CALL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static QUERY_VALUE_SETTLE_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 // The nested AddDevice startup can admit its last SMSS QueryValue after the first 64
 // lifecycle records. Keep the ordinary stages through that window, then sample sparsely.
 const QUERY_VALUE_CALL_TRACE_PREFIX: u64 = 128;
@@ -216,6 +217,50 @@ fn trace_query_value_row(stage: &[u8], row: &HostedCall, detail: u64) {
         u64::from(call.is_acknowledged()), u64::from(row.completion.is_some()),
         u64::from(row.receive_settlement.is_some()),
         u64::from(row.deferred_processor.is_some()), detail,
+    ] {
+        print_str(b"/");
+        print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+#[derive(Clone, Copy)]
+struct QueryValueSettleTrace {
+    binding: Binding,
+    sequence: u64,
+    reply: u64,
+    ordinal: u64,
+    sampled: bool,
+}
+
+fn query_value_settle_trace(row: &HostedCall) -> Option<QueryValueSettleTrace> {
+    let call = row.call.as_ref()?;
+    if (call.message().info() >> 12) != nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL
+        || call.message().registers()[0] != crate::SSN_NT_QUERY_VALUE_KEY
+    { return None }
+    let ordinal = QUERY_VALUE_SETTLE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    Some(QueryValueSettleTrace {
+        binding: row.binding,
+        sequence: call.admission_sequence(),
+        reply: call.reply(),
+        ordinal,
+        sampled: ordinal <= 64 || ordinal.is_power_of_two(),
+    })
+}
+
+/// Observe the same Call across checked Free, where `row.call` becomes `row.recycled`.
+/// This copied identity is diagnostic only and cannot authorize a Reply or Free query.
+fn trace_query_value_settlement(
+    stage: &[u8], key: QueryValueSettleTrace, query_tcb: u64, query_reply: u64,
+    detail: u64, force: bool,
+) {
+    if !force && !key.sampled { return }
+    print_str(b"[query-value-settle] stage/ordinal/pi/pid/tid/tcb/seq/reply/query-tcb/query-reply/detail=");
+    print_str(stage);
+    for value in [
+        key.ordinal, key.binding.pi as u64, u64::from(key.binding.process.pid),
+        key.binding.tid, key.binding.tcb, key.sequence, key.reply,
+        query_tcb, query_reply, detail,
     ] {
         print_str(b"/");
         print_u64(value);
@@ -2522,7 +2567,14 @@ unsafe fn reply_hosted_inner(
         trace_query_value_row(b"reply-ack", row, words[0]);
     }
     trace_query_value_row(b"settle-enter", row, words[0]);
-    finish_acknowledged(row)?;
+    let query_trace = query_value_settle_trace(row);
+    let finished = finish_acknowledged_with_trace(row, query_trace);
+    if let Some(key) = query_trace {
+        trace_query_value_settlement(
+            b"settle-return", key, 0, 0, u64::from(finished.is_ok()), finished.is_err(),
+        );
+    }
+    finished?;
     Ok(if newly_acknowledged {
         key.map_or(HostedReplyTimingReceipt::Unverified,
             HostedReplyTimingReceipt::NewlyAcknowledged)
@@ -2607,21 +2659,56 @@ pub(crate) unsafe fn finish_deferred_processor_query(
 }
 
 unsafe fn finish_acknowledged(row: &mut HostedCall) -> Result<(), Error> {
+    let query_trace = query_value_settle_trace(row);
+    finish_acknowledged_with_trace(row, query_trace)
+}
+
+unsafe fn finish_acknowledged_with_trace(
+    row: &mut HostedCall, query_trace: Option<QueryValueSettleTrace>,
+) -> Result<(), Error> {
     let original = row.call.as_ref().map(|call| (call.admission_sequence(), call.reply()));
     let receive = settling_receive(&mut row.receive_settlement)?;
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let owner = owner();
-    let (ready, _message, settlement) = owner
+    let finished = owner
         .receiver
         .as_mut()
         .expect("ready receiver")
         .finish_external_with_settlement(&mut row.call, |tcb, reply| {
-            crate::spawn_hosts::query_component_reply_binding(tcb, reply)
-        })
-        .map_err(|_| Error::Reply)?;
+            if let Some(key) = query_trace {
+                trace_query_value_settlement(b"free-query-enter", key, tcb, reply, 0, false);
+            }
+            let observed = crate::spawn_hosts::query_component_reply_binding(tcb, reply);
+            if let Some(key) = query_trace {
+                let detail = match &observed {
+                    Ok(ReplyBindingObservation::Free) => 0,
+                    Ok(ReplyBindingObservation::Offered) => 1,
+                    Ok(ReplyBindingObservation::BoundToTarget) => 2,
+                    Ok(ReplyBindingObservation::BoundElsewhere) => 3,
+                    Err(_) => 4,
+                };
+                trace_query_value_settlement(
+                    b"free-query-return", key, tcb, reply, detail, detail != 0,
+                );
+            }
+            observed
+        });
+    if let Some(key) = query_trace {
+        trace_query_value_settlement(
+            b"free-finish", key, 0, 0, u64::from(finished.is_ok()), finished.is_err(),
+        );
+    }
+    let (ready, _message, settlement) = finished.map_err(|_| Error::Reply)?;
     row.recycled = Some(ready);
     row.completion = Some(Completion::Acknowledged);
-    settle_receive(row.binding, receive, settlement)?;
+    let receive_result = settle_receive(row.binding, receive, settlement);
+    if let Some(key) = query_trace {
+        trace_query_value_settlement(
+            b"receive-settle", key, 0, 0, u64::from(receive_result.is_ok()),
+            receive_result.is_err(),
+        );
+    }
+    receive_result?;
     if let Some((sequence, reply)) = original {
         trace_ifeo_settled(row.binding, sequence, reply);
     }
