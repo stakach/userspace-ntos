@@ -22,6 +22,7 @@ pub mod native_acl_inheritance;
 mod native_sd;
 mod object_security;
 mod object_creation_grant;
+mod permanent_object_creation;
 mod directory_security;
 mod file_object_security;
 mod port;
@@ -42,6 +43,7 @@ mod token_info;
 mod token_set;
 
 pub use access_denial_ledger::{AccessDenialKey, AccessDenialLedger, AccessDenialReport};
+pub use permanent_object_creation::authorize_permanent_object_creation;
 pub use file_object_security::{file_query_security_descriptor, file_set_security_status};
 pub use access::{
     access_check, access_check_by_type, check_token_privileges, map_token_access, privilege_check,

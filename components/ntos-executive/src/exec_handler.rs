@@ -4650,7 +4650,7 @@ impl ExecNtHandler {
         let status = match unsafe { lpc_client() } {
             Some(client) => match client.create_port(&name16, 4, 0x148, 0x2400) {
                 Ok(handle) if handle != 0 => {
-                    match self.register_lpc_port_object(&name16, 0, handle) {
+                    match self.register_lpc_port_object(&name16, 0, handle, false) {
                         Ok(index) => {
                             SRM_COMMAND_PORT_OBJECT_HANDLE.store(handle, Ordering::Relaxed);
                             print_str(b"[srm-init] registered \\SeRmCommandPort obj=");
@@ -24984,6 +24984,38 @@ impl ExecNtHandler {
         })
     }
 
+    /// Create-only privilege admission. The captured attributes are caller-owned bytes, but
+    /// the effective token and PreviousMode come from the authenticated native caller.
+    /// This must precede anonymous allocation and even an existing-name OPENIF lookup.
+    fn admit_created_object_attributes(
+        &mut self,
+        captured: &CapturedNamedObjectAttributes,
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> Result<(), u32> {
+        self.admit_created_object_attribute_bits(captured.attributes, previous_mode)
+    }
+
+    fn admit_created_object_attribute_bits(
+        &mut self,
+        attributes: u32,
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> Result<(), u32> {
+        if attributes & OBJ_PERMANENT == 0 {
+            return Ok(());
+        }
+        let caller = self.native_handle_caller(previous_mode)?;
+        let mut subject = nt_user_host::native_caller_subject::NativeCallerSubject::capture(
+            &self.pm, &mut self.token_store, caller,
+        )?;
+        let admission = (|| {
+            let tokens = subject.resolve(&self.token_store)?;
+            nt_security::authorize_permanent_object_creation(true, &tokens, subject.mode())
+                .map(|_| ())
+        })();
+        subject.release(&mut self.token_store)?;
+        admission
+    }
+
     fn event_root_index(&self, root: u64) -> Result<usize, u32> {
         match root {
             0 => Ok(0),
@@ -26444,6 +26476,11 @@ impl ExecNtHandler {
                 Err(status) => return status,
             }
         };
+        if let Some(captured) = captured.as_ref() {
+            if let Err(status) = self.admit_created_object_attributes(captured, previous_mode) {
+                return status;
+            }
+        }
 
         let mut namespace = None;
         let mut permanent = false;
@@ -31649,6 +31686,7 @@ impl ExecNtHandler {
         name16: &[u16],
         root_idx: usize,
         handle: u64,
+        permanent: bool,
     ) -> Result<usize, u32> {
         const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
         const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
@@ -31670,7 +31708,7 @@ impl ExecNtHandler {
             self.obj_ns[index].payload = handle;
             return Ok(index);
         }
-        let Some(index) = self.obj_create(&nbuf[..nlen], root_idx, OBJ_KIND_LPC_PORT, &[], false)
+        let Some(index) = self.obj_create(&nbuf[..nlen], root_idx, OBJ_KIND_LPC_PORT, &[], permanent)
         else {
             return Err(STATUS_OBJECT_PATH_NOT_FOUND);
         };
@@ -35227,6 +35265,13 @@ impl ExecNtHandler {
                     Ok(name) => name,
                     Err(status) => return status,
                 };
+                let attributes = match self.capture_user_u32(args[1] + 24) {
+                    Ok(attributes) => attributes,
+                    Err(status) => return status,
+                };
+                if let Err(status) = self.admit_created_object_attribute_bits(attributes, ctx.previous_mode) {
+                    return status;
+                }
                 if name16.is_empty() {
                     print_str(b"[lpc-port] NtCreatePort missing ObjectName -> failing\n");
                     return STATUS_OBJECT_NAME_INVALID;
@@ -35305,7 +35350,9 @@ impl ExecNtHandler {
                         return status.raw() as u32;
                     }
                 };
-                match self.register_lpc_port_object(&name16, root_idx, handle) {
+                match self.register_lpc_port_object(
+                    &name16, root_idx, handle, attributes & OBJ_PERMANENT != 0,
+                ) {
                     Ok(_) => {}
                     Err(status) => return status,
                 }
@@ -36100,6 +36147,9 @@ impl ExecNtHandler {
                         Ok(captured) => captured,
                         Err(status) => return status,
                     };
+                    if let Err(status) = self.admit_created_object_attributes(&captured, ctx.previous_mode) {
+                        return status;
+                    }
                     let Some(path) = captured.path() else {
                         let Some(index) = self.obj_create_anon_event(auto_reset, init_state) else {
                             return 0xC000_009A;
@@ -36499,6 +36549,9 @@ impl ExecNtHandler {
                     Ok(captured) => captured,
                     Err(status) => return status,
                 };
+                if let Err(status) = self.admit_created_object_attributes(&captured, ctx.previous_mode) {
+                    return status;
+                }
                 let Some(path) = captured.path() else {
                     return create_anonymous(self).unwrap_or_else(|status| status);
                 };
@@ -36761,6 +36814,9 @@ impl ExecNtHandler {
                     Ok(captured) => captured,
                     Err(status) => return status,
                 };
+                if let Err(status) = self.admit_created_object_attributes(&captured, ctx.previous_mode) {
+                    return status;
+                }
                 let Some(path) = captured.path() else {
                     return create_anonymous(self).unwrap_or_else(|status| status);
                 };
@@ -36956,6 +37012,9 @@ impl ExecNtHandler {
                     Ok(captured) => captured,
                     Err(status) => return status,
                 };
+                if let Err(status) = self.admit_created_object_attributes(&captured, ctx.previous_mode) {
+                    return status;
+                }
                 let Some(path) = captured.path() else {
                     return create_anonymous(self).unwrap_or_else(|status| status);
                 };
@@ -37205,7 +37264,7 @@ impl ExecNtHandler {
 
                 let out_handle = args[0];
                 let desired_access = nt_ulong_arg(args[1]);
-                let _object_attributes = args[2];
+                let object_attributes = args[2];
                 let flags = nt_ulong_arg(args[3]);
                 if flags != 0 {
                     return STATUS_INVALID_PARAMETER;
@@ -37218,6 +37277,15 @@ impl ExecNtHandler {
                 }
                 if !self.probe_event_output(out_handle, 8) {
                     return STATUS_ACCESS_VIOLATION;
+                }
+                if object_attributes != 0 {
+                    let captured = match self.capture_named_object_attributes(object_attributes) {
+                        Ok(captured) => captured,
+                        Err(status) => return status,
+                    };
+                    if let Err(status) = self.admit_created_object_attributes(&captured, ctx.previous_mode) {
+                        return status;
+                    }
                 }
                 let handle = self.mint_keyed_event_handle(desired_access);
                 if !self.xas_write_u64(out_handle, handle) {
@@ -38663,7 +38731,7 @@ impl ExecNtHandler {
             // NtCreateSymbolicLinkObject(*Handle[R10]=args[0], access, *OA[R8]=args[2],
             // *LinkTarget[R9]=args[3]). SmpInit creates the \?? drive-letter links.
             NativeService::NtCreateSymbolicLinkObject => unsafe {
-                self.nt_create_symbolic_link_object(args)
+                self.nt_create_symbolic_link_object(args, ctx.previous_mode)
             },
             // NtOpenSymbolicLinkObject(*Handle[R10]=args[0], DesiredAccess, *OA[R8]=args[2]).
             // Resolve; hand back a handle only for an actual symbolic link (a dir match is a miss).
@@ -39855,6 +39923,11 @@ impl ExecNtHandler {
                         Err(status) => return status,
                     }
                 };
+                if let Some(captured) = captured.as_ref() {
+                    if let Err(status) = self.admit_created_object_attributes(captured, ctx.previous_mode) {
+                        return status;
+                    }
+                }
                 let attributes = captured.as_ref().map_or(0, |captured| captured.attributes);
                 let create_anonymous = |this: &mut Self| -> u32 {
                     let object_id = match this.io_completion_ports.create(concurrency) {
@@ -42110,6 +42183,18 @@ impl ExecNtHandler {
                 let registry_slot = reg.index_for_file(self.pi, sec_file);
 
                 if allocation_attrs & SEC_IMAGE != 0 {
+                    let image_attributes = if args[2] == 0 {
+                        None
+                    } else {
+                        let captured = match self.capture_named_object_attributes(args[2]) {
+                            Ok(captured) => captured,
+                            Err(status) => return status,
+                        };
+                        if let Err(status) = self.admit_created_object_attributes(&captured, previous_mode) {
+                            return status;
+                        }
+                        Some(captured)
+                    };
                     let caller = match self.native_handle_caller(previous_mode) {
                         Ok(caller) => caller,
                         Err(status) => return status,
@@ -42119,13 +42204,7 @@ impl ExecNtHandler {
                             | nt_process::HandleObject::DiskFile { .. }
                             | nt_process::HandleObject::OverlayFile(_)) {
                             let mut image_object_attributes = 0;
-                            let named = if args[2] == 0 {
-                                None
-                            } else {
-                                let captured = match self.capture_named_object_attributes(args[2]) {
-                                    Ok(captured) => captured,
-                                    Err(status) => return status,
-                                };
+                            let named = if let Some(captured) = image_attributes.as_ref() {
                                 image_object_attributes = captured.attributes;
                                 if let Some(path) = captured.path() {
                                     let (root_index, path) = match self.event_root_and_path(captured.root, path) {
@@ -42146,6 +42225,8 @@ impl ExecNtHandler {
                                 } else {
                                     None
                                 }
+                            } else {
+                                None
                             };
                             match source.object() {
                                 nt_process::HandleObject::DiskFile { .. }

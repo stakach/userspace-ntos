@@ -1,0 +1,98 @@
+//! #768: creation attributes must be admitted before an object can be allocated or opened.
+//!
+//! The native service has no host-executable `ExecNtHandler` harness. These source-order
+//! guards cover the entry points where an anonymous event and an existing OPENIF name
+//! previously bypassed the create privilege check. Subject/mode semantics belong to the
+//! shared admission contract's executable crate tests.
+
+const HANDLER: &str = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+const DEBUG_OBJECT: &str = include_str!("../../../components/ntos-executive/src/exec_debug_object.rs");
+
+fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
+    source
+        .split_once(start)
+        .expect("create entry point")
+        .1
+        .split_once(end)
+        .expect("following entry point")
+        .0
+}
+
+fn order(source: &str, earlier: &str, later: &str) {
+    let earlier_index = source
+        .find(earlier)
+        .unwrap_or_else(|| panic!("missing `{earlier}`"));
+    let later_index = source
+        .find(later)
+        .unwrap_or_else(|| panic!("missing `{later}`"));
+    assert!(earlier_index < later_index, "`{earlier}` must precede `{later}`");
+}
+
+#[test]
+fn permanent_unnamed_event_is_admitted_before_anonymous_allocation() {
+    let service = between(
+        HANDLER,
+        "NativeService::NtCreateEvent => {",
+        "NativeService::NtOpenEvent => unsafe {",
+    );
+    // OA==0 contains no OBJ_PERMANENT and remains an ordinary anonymous create.
+    order(service, "if oa == 0 {", "self.capture_named_object_attributes(oa)");
+    let captured = service
+        .split_once("self.capture_named_object_attributes(oa)")
+        .expect("raw ObjectAttributes capture")
+        .1;
+    order(
+        captured,
+        "self.admit_created_object_attributes(&captured, ctx.previous_mode)",
+        "let Some(path) = captured.path() else {",
+    );
+    order(
+        captured,
+        "self.admit_created_object_attributes(&captured, ctx.previous_mode)",
+        "self.obj_create_anon_event(auto_reset, init_state)",
+    );
+}
+
+#[test]
+fn permanent_openif_checks_creation_privilege_before_existing_name_resolution() {
+    let event = between(
+        HANDLER,
+        "NativeService::NtCreateEvent => {",
+        "NativeService::NtOpenEvent => unsafe {",
+    );
+    let event = event
+        .split_once("self.capture_named_object_attributes(oa)")
+        .expect("event attributes capture")
+        .1;
+    order(
+        event,
+        "self.admit_created_object_attributes(&captured, ctx.previous_mode)",
+        "self.obj_resolve(path, root_idx)",
+    );
+
+    let job = between(HANDLER, "unsafe fn nt_create_job_object(", "unsafe fn nt_open_job_object(");
+    let job = job
+        .split_once("self.capture_named_object_attributes(args[2])")
+        .expect("job attributes capture")
+        .1;
+    order(
+        job,
+        "self.admit_created_object_attributes(captured, previous_mode)",
+        "self.obj_resolve(path, root)",
+    );
+
+    let debug = between(
+        DEBUG_OBJECT,
+        "pub(super) unsafe fn nt_create_debug_object(",
+        "unsafe fn open_existing_named_debug_object(",
+    );
+    let debug = debug
+        .split_once("self.capture_named_object_attributes(address)")
+        .expect("debug attributes capture")
+        .1;
+    order(
+        debug,
+        "self.admit_created_object_attributes(captured, previous_mode)",
+        "self.obj_resolve(path, root)",
+    );
+}

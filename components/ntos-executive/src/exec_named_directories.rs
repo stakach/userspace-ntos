@@ -24,6 +24,11 @@ impl ExecNtHandler {
             Ok(captured) => captured,
             Err(status) => return status,
         };
+        if create {
+            if let Err(status) = self.admit_created_object_attributes(&captured, previous_mode) {
+                return status;
+            }
+        }
         if captured.path().is_none() {
             return 0xC000_0033; // STATUS_OBJECT_NAME_INVALID
         }

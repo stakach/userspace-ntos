@@ -171,21 +171,16 @@ impl ExecNtHandler {
             };
             let permanent = attributes & OBJ_PERMANENT != 0;
             if create && permanent {
-                let mut required = [nt_security::PrivilegeAdjustment {
-                    luid: nt_security::Luid::new(16),
-                    attributes: 0,
-                }];
-                let granted = tokens.check_privileges(&mut required, true, mode);
-                SECTION_PRIVILEGES_USED.fetch_add(
-                    u64::from(
-                        required[0].attributes & nt_security::SE_PRIVILEGE_USED_FOR_ACCESS != 0,
-                    ),
-                    Ordering::Relaxed,
+                let admission = nt_security::authorize_permanent_object_creation(
+                    true, &tokens, mode,
                 );
-                SECTION_PRIVILEGE_DENIALS.fetch_add(u64::from(!granted), Ordering::Relaxed);
-                if !granted {
-                    return Err(0xC000_0061);
-                }
+                SECTION_PRIVILEGES_USED.fetch_add(
+                    u64::from(matches!(admission, Ok(true))), Ordering::Relaxed,
+                );
+                SECTION_PRIVILEGE_DENIALS.fetch_add(
+                    u64::from(admission.is_err()), Ordering::Relaxed,
+                );
+                admission?;
             }
             let mut parent = None;
             let mut root = None;
