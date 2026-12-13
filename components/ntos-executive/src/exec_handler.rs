@@ -19632,58 +19632,75 @@ impl ExecNtHandler {
             Ok(reservation) => reservation,
             Err(_) => return self.pnp_complete_start_without_irp(request, STATUS_INSUFFICIENT_RESOURCES),
         };
+        let Some(reply) = PendingStartSyscallReply::before_native(self, reservation.slot()) else {
+            let _ = self.pending_pnp_operations.cancel(reservation);
+            return self.pnp_complete_start_without_irp(request, STATUS_INSUFFICIENT_RESOURCES);
+        };
+        // The pending ledger path and physical Reply owner are established before the raw PDO
+        // provider can mutate PnP state or dispatch its canonical START IRP.
+        if self.pnp_start_device_calls.mark_pending(request).is_err() {
+            self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
+                operation: OwnedPendingPnpOperation::RawStartNoProvider,
+                reservation,
+                raw_start: Some(PendingRawStart {
+                    reply: Some(reply),
+                    ledger_abandoned: false,
+                    settlement: Some(RawStartSettlement::Observed(RawPdoStartProgress::NotEntered {
+                        request: Some(request), status: STATUS_INSUFFICIENT_RESOURCES,
+                    })),
+                }),
+            });
+            return nt_status::NtStatus::PENDING.raw() as u32;
+        }
         let (pdo, owner) = match driver_launch::prepare_hosted_raw_pdo_start_for_instance(instance) {
             Ok(prepared) => prepared,
             Err(status) => {
-                self.pending_pnp_operations.cancel(reservation)
-                    .expect("unentered raw START lost its reservation");
-                return self.pnp_complete_start_without_irp(request, status.raw() as u32);
+                self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
+                    operation: OwnedPendingPnpOperation::RawStartNoProvider,
+                    reservation,
+                    raw_start: Some(PendingRawStart {
+                        reply: Some(reply),
+                        ledger_abandoned: false,
+                        settlement: Some(RawStartSettlement::Observed(RawPdoStartProgress::NotEntered {
+                            request: Some(request), status: status.raw() as u32,
+                        })),
+                    }),
+                });
+                return nt_status::NtStatus::PENDING.raw() as u32;
             }
         };
-        let provider_irp = owner.direct_provider_irp()
-            .expect("prepared raw START lost its canonical provider IRP");
+        let Some(provider_irp) = owner.direct_provider_irp() else {
+            self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
+                operation: OwnedPendingPnpOperation::RawStartUnroutable {
+                    owner: Some(owner), request: Some(request),
+                },
+                reservation,
+                raw_start: Some(PendingRawStart {
+                    reply: Some(reply), settlement: None, ledger_abandoned: false,
+                }),
+            });
+            return nt_status::NtStatus::PENDING.raw() as u32;
+        };
         let mut start = match driver_launch::begin_hosted_raw_pdo_start_dispatch(pdo, provider_irp) {
-            Ok(token) => OwnedHostedRawPdoStart::new(pdo, owner, token, request),
+            Ok(token) => OwnedHostedRawPdoStart::new(pdo, owner, provider_irp, token, request),
             Err(status) => OwnedHostedRawPdoStart::without_token(
-                pdo, owner, request, status.raw() as u32,
+                pdo, owner, provider_irp, request, status.raw() as u32,
             ),
         };
-        match start.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
-            RawPdoStartProgress::Awaiting => {
-                self.pnp_start_device_calls.mark_pending(request)
-                    .expect("parked raw START request lost its synchronous owner");
-                self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
-                    operation: OwnedPendingPnpOperation::RawStart(start),
-                    reservation,
-                });
-                nt_status::NtStatus::PENDING.raw() as u32
-            }
-            RawPdoStartProgress::NotEntered { request: ended, status } => {
-                self.pending_pnp_operations.cancel(reservation)
-                    .expect("proven unentered raw START lost its reservation");
-                assert_eq!(ended, Some(request), "raw START lost its exact request");
-                self.pnp_complete_start_without_irp(request, status)
-            }
-            RawPdoStartProgress::Complete { request: ended, receipt, status } => {
-                self.pending_pnp_operations.cancel(reservation)
-                    .expect("completed raw START lost its reservation");
-                assert_eq!(ended, Some(request), "raw START completed another request");
-                self.pnp_complete_start_lifecycle(request, receipt, status)
-            }
-            RawPdoStartProgress::OwnershipLost { request: lost, irp_id, status } => {
-                assert_eq!(lost, request, "uncertain raw START lost its exact request");
-                self.pnp_complete_start_ownership_lost(request, irp_id, None, status);
-                self.pending_pnp_operations.publish(reservation, PendingPnpOperation {
-                    operation: OwnedPendingPnpOperation::RawStart(start),
-                    reservation,
-                    reply: None,
-                }).expect("uncertain raw START lost its retained provider owner");
-                status
-            }
-            RawPdoStartProgress::Released => {
-                unreachable!("a new raw START cannot release before its first decision")
-            }
-        }
+        let progress = start.drive(PnpDeviceActions::of(&self.pnp_freeze));
+        self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
+            operation: OwnedPendingPnpOperation::RawStart(start),
+            reservation,
+            raw_start: Some(PendingRawStart {
+                reply: Some(reply),
+                ledger_abandoned: false,
+                settlement: match progress {
+                    RawPdoStartProgress::Awaiting => None,
+                    terminal => Some(RawStartSettlement::Observed(terminal)),
+                },
+            }),
+        });
+        nt_status::NtStatus::PENDING.raw() as u32
     }
 
     /// The slot is made visible as Reserved before native entry. A nested StartDevice cannot
@@ -20088,6 +20105,7 @@ impl ExecNtHandler {
                 self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                     operation: OwnedPendingPnpOperation::Rebalance(batch),
                     reservation,
+                    raw_start: None,
                 });
                 nt_status::NtStatus::PENDING.raw() as u32
             }
@@ -20110,6 +20128,7 @@ impl ExecNtHandler {
                             operation: OwnedPendingPnpOperation::Rebalance(batch),
                             reservation,
                             reply: None,
+                            raw_start: None,
                         },
                     )
                     .expect("indeterminate PnP rebalance rejected its barrier owner");
@@ -20170,6 +20189,7 @@ impl ExecNtHandler {
                 self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                     operation: OwnedPendingPnpOperation::Removal(removal),
                     reservation,
+                    raw_start: None,
                 });
                 nt_status::NtStatus::PENDING.raw() as u32
             }
@@ -20192,6 +20212,7 @@ impl ExecNtHandler {
                             operation: OwnedPendingPnpOperation::Removal(removal),
                             reservation,
                             reply: None,
+                            raw_start: None,
                         },
                     )
                     .expect("indeterminate PnP removal rejected its barrier owner");
