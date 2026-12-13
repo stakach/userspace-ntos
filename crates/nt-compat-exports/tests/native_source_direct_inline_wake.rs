@@ -164,7 +164,7 @@ impl Work {
     fn commit_terminal(&self, _: ()) -> bool { true }
     fn retire(&self) -> bool { assert!(self.reply_acked); true }
     /* publish */
-    unsafe fn advance(&mut self, handler: (), direct: bool) -> bool {
+    unsafe fn advance(&mut self, handler: (), direct: bool, _hold_inline_terminal: bool) -> bool {
         if self.indeterminate { return false; }
         /* inline */
         assert!(!self.pending);
@@ -174,6 +174,7 @@ impl Work {
 fn drive(work: &mut Work) -> bool {
     unsafe {
         let handler = ();
+        let hold_inline_terminal = false;
         /* drive */
         done
     }
@@ -260,7 +261,7 @@ fn pending_nested_and_kernel_job_keep_their_own_checkpoint() {
             work.terminal_ack_receipt = None;
         }
         if direct { assert!(!drive(&mut work)); }
-        else { assert!(!unsafe { work.advance((), false) }); }
+        else { assert!(!unsafe { work.advance((), false, false) }); }
         probe(|p| assert_eq!((p.restores, p.wakes), (0, 1)));
         assert_eq!(work.terminal_ack_receipt.is_some(), !pending);
     }

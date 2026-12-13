@@ -46,7 +46,7 @@ fn fixture_source() -> String {
     let classifier = optional_method(SOURCE, "retain_source_liveness");
     let advance_prefix = between(
         SOURCE,
-        "    unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool) -> bool {",
+        "    unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool,\n        hold_inline_terminal: bool) -> bool {",
         "            let aperture =",
     );
     let terminal_prefix = between(
@@ -254,7 +254,7 @@ fn main() {
     let mut terminal = work(source(), true);
     assert_eq!(unsafe { preentry.source.live() }.observation(), Observation::Busy,
         "a held component lock was mistaken for a stale source");
-    assert!(!unsafe { preentry.advance(core::ptr::null_mut(), true) });
+    assert!(!unsafe { preentry.advance(core::ptr::null_mut(), true, false) });
     assert!(!unsafe { terminal.deliver_terminal() });
     assert_eq!(POOL_LOCK.load(Ordering::Acquire), component.word());
     assert_eq!(ROOT_YIELDS.load(Ordering::Relaxed), 0);
@@ -265,7 +265,7 @@ fn main() {
 
     hosted_pool_lock::release_hosted_pool_lock(&POOL_LOCK, component).unwrap();
     assert_eq!(unsafe { preentry.source.live() }.observation(), Observation::Live);
-    assert!(unsafe { preentry.advance(core::ptr::null_mut(), true) });
+    assert!(unsafe { preentry.advance(core::ptr::null_mut(), true, false) });
     assert!(preentry.entered && !preentry.indeterminate);
     assert!(unsafe { terminal.deliver_terminal() });
     retained(&preentry);
@@ -278,7 +278,7 @@ fn main() {
     assert_eq!(stale_preentry.source.irp.pointer, old_address,
         "the same address must be checked with a new generation");
     assert_eq!(unsafe { stale_preentry.source.live() }.observation(), Observation::Stale);
-    assert!(!unsafe { stale_preentry.advance(core::ptr::null_mut(), true) });
+    assert!(!unsafe { stale_preentry.advance(core::ptr::null_mut(), true, false) });
     assert!(!unsafe { stale_terminal.deliver_terminal() });
     assert!(stale_preentry.indeterminate && stale_terminal.indeterminate,
         "stale physical source must be quarantined");
@@ -286,7 +286,7 @@ fn main() {
     retained(&stale_terminal);
 
     GENERATIONS[0].store(1, Ordering::Release);
-    assert!(!unsafe { stale_preentry.advance(core::ptr::null_mut(), true) },
+    assert!(!unsafe { stale_preentry.advance(core::ptr::null_mut(), true, false) },
         "quarantined pre-entry work must never enter later");
     assert!(!stale_preentry.entered);
     assert_eq!(ROOT_YIELDS.load(Ordering::Relaxed), 0);
