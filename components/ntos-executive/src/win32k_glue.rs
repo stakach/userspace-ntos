@@ -7909,6 +7909,10 @@ fn capture_win32k_dispatch_return(
             static WIN32K_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
             Some(&WIN32K_RETURN_REFUSALS)
         }
+        win32k_subsystem::SSN_NT_USER_SET_WINDOW_STATION_USER => {
+            static WINDOW_STATION_USER_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
+            Some(&WINDOW_STATION_USER_RETURN_REFUSALS)
+        }
         win32k_subsystem::SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT => {
             static DPI_RETURN_REFUSALS: AtomicU64 = AtomicU64::new(0);
             Some(&DPI_RETURN_REFUSALS)

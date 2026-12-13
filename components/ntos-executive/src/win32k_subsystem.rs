@@ -1670,6 +1670,8 @@ pub const PDEVOBJ_L_CHANGE_DISPLAY_SETTINGS_RVA: u64 = 0x1b790;
 
 /// SSN NtUserSwitchDesktop — SSDT idx 0x288 (== `WIN32K_SERVICE_BASE + 0x288`).
 pub const SSN_NT_USER_SWITCH_DESKTOP: u64 = 0x1288;
+/// Pinned LiberNT win32u.dll export; Winlogon calls this after profile keyboard setup.
+pub const SSN_NT_USER_SET_WINDOW_STATION_USER: u64 = 0x1286;
 /// SSN NtUserSetProcessWindowStation — win32k's real PROCESSINFO/EPROCESS station association.
 pub const SSN_NT_USER_SET_PROCESS_WINDOW_STATION: u64 = 0x10ac;
 
