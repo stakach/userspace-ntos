@@ -1,7 +1,7 @@
 # Native File Acceptance
 
 `file_acceptance.exe` is a freestanding AMD64 NT 5.2 native-subsystem executable.
-Its exact twenty imports resolve to our real ntdll. There are no private syscall
+Its exact twenty-one imports resolve to our real ntdll. There are no private syscall
 numbers, executive test endpoints, injected replies or driver-name routing rules.
 
 Build serially after our ntdll is built:
@@ -41,7 +41,7 @@ Every observation is `[file-acceptance] case=NAME field=FIELD actual=0xHEX
 expected=0xHEX` (one physical line).
 The actual NtDisplayString transport may prepend exactly `[smss] `; the parser
 accepts that framing, not arbitrary substring matches. The fixture emits LF only.
-Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Nineteen completed groups are required:
+Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty completed groups are required:
 
 - Relative CREATE/reopen/read through a real absolute parent directory handle.
 - Read-only File write denial and nondirectory RootDirectory rejection.
@@ -75,6 +75,10 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Nineteen comp
   BUFFER_TOO_SMALL and the exact required length. A full query checks that length,
   canonical full name case-insensitively, and guard canaries. The main thread waits
   ten seconds at most on the real worker thread handle and reads its released result.
+- The source-built fixture disables SeCreatePermanentPrivilege in its own process token,
+  then calls real `NtCreateEvent` with an unnamed `OBJ_PERMANENT` attribute. The syscall
+  must return `STATUS_PRIVILEGE_NOT_HELD` without writing the output handle. A
+  nonpermanent event still creates and closes, and the original privilege state is restored.
 
 ABI and fault precedence come from ReactOS `ntoskrnl/io/iomgr/iofunc.c`:
 `NtQueryInformationFile` validates class/length, probes IOSB/output, then resolves

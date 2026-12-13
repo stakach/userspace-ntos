@@ -31,6 +31,7 @@ const FILE_IMPORTS: &[&str] = &[
     "NtProtectVirtualMemory",
     "NtFreeVirtualMemory",
     "NtCreateEvent",
+    "RtlAdjustPrivilege",
     "NtWaitForSingleObject",
     "NtClose",
     "NtDisplayString",

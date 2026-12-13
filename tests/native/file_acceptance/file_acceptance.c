@@ -29,6 +29,7 @@ IMPORT NTSTATUS NtAllocateVirtualMemory(HANDLE, void **, uintptr_t, size_t *, ui
 IMPORT NTSTATUS NtProtectVirtualMemory(HANDLE, void **, size_t *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtFreeVirtualMemory(HANDLE, void **, size_t *, uint32_t);
 IMPORT NTSTATUS NtCreateEvent(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t, uint8_t);
+IMPORT NTSTATUS RtlAdjustPrivilege(uint32_t, uint8_t, uint8_t, uint8_t *);
 IMPORT NTSTATUS NtWaitForSingleObject(HANDLE, uint8_t, int64_t *);
 IMPORT NTSTATUS NtClose(HANDLE);
 IMPORT NTSTATUS NtDisplayString(UNICODE_STRING *);
@@ -458,6 +459,37 @@ static void registry_case(void)
     close_handle(worker); ++completed;
 }
 
+static void permanent_event_admission_case(void)
+{
+    /* BootExecute runs this source-built image in its own process. Disable the process
+       token's privilege so the syscall, rather than the fixture's initial SYSTEM token,
+       decides whether an unnamed OBJ_PERMANENT event may be created. */
+    uint8_t was_enabled = 0;
+    status("permanent-event-privilege-disable",
+           RtlAdjustPrivilege(16, 0, 0, &was_enabled), SUCCESS);
+    if (was_enabled > 1) fail();
+
+    OBJECT_ATTRIBUTES oa = {sizeof(oa), 0, 0, 0x10, 0, 0};
+    HANDLE denied = (HANDLE)SENTINEL;
+    status("permanent-event-denied",
+           NtCreateEvent(&denied, 0x001f0003, &oa, 0, 0),
+           (NTSTATUS)0xc0000061u);
+    eq("permanent-event-denied", "handle-unchanged", (uintptr_t)denied, SENTINEL);
+
+    oa.Attributes = 0;
+    HANDLE control = (HANDLE)SENTINEL;
+    status("permanent-event-nonpermanent",
+           NtCreateEvent(&control, 0x001f0003, &oa, 0, 0), SUCCESS);
+    if (control == 0 || (uintptr_t)control == SENTINEL) fail();
+    status("permanent-event-control-close", NtClose(control), SUCCESS);
+
+    uint8_t disabled_state = 0xff;
+    status("permanent-event-privilege-restore",
+           RtlAdjustPrivilege(16, was_enabled, 0, &disabled_state), SUCCESS);
+    eq("permanent-event-privilege-restore", "prior-state", disabled_state, 0);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -537,7 +569,8 @@ void NtProcessStartup(void *peb)
     query_cases(child); mode_cases(child); fault_cases(child);
     close_handle(child);
     registry_case();
-    eq("PASS", "cases", completed, 19);
+    permanent_event_admission_case();
+    eq("PASS", "cases", completed, 20);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

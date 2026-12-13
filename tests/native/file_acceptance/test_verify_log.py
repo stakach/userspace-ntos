@@ -28,13 +28,33 @@ def accepted_log():
             lines.append(record(case, field, value))
     for (case, field), (count, value) in REPEATED.items():
         lines.extend(record(case, field, value) for _ in range(count))
-    lines += [record("PASS", "cases", 19), record("EXIT-REQUEST", "status", 0),
+    lines += [record("PASS", "cases", 20), record("EXIT-REQUEST", "status", 0),
               "[process-terminal-committed] pi=23 pid=413 generation=7 exit-status=0x00000000 signaled=1",
               "[process-delete] retired pi=23 pid=413 generation=7 threads=2"]
     return "\n".join(lines)
 
 
 class AcceptanceParserTests(unittest.TestCase):
+    def test_permanent_event_denial_requires_real_status_and_untouched_output(self):
+        for case, field, value in [
+            ("permanent-event-privilege-disable", "status", 0),
+            ("permanent-event-denied", "status", 0xC0000061),
+            ("permanent-event-denied", "handle-unchanged", 0xABABABABABABABAB),
+            ("permanent-event-nonpermanent", "status", 0),
+            ("permanent-event-control-close", "status", 0),
+            ("permanent-event-privilege-restore", "status", 0),
+            ("permanent-event-privilege-restore", "prior-state", 0),
+        ]:
+            with self.subTest(case=case, field=field):
+                missing = accepted_log().replace(record(case, field, value), "")
+                with self.assertRaises(ValueError):
+                    verify(missing)
+                wrong = accepted_log().replace(
+                    record(case, field, value), record(case, field, value ^ 1, value)
+                )
+                with self.assertRaises(ValueError):
+                    verify(wrong)
+
     def test_direct_create_outputs_and_probe_order_receipts_are_required(self):
         cases = {"direct-create-open", "direct-create-close", "direct-create-collision",
                  "create-handle-before-iosb", "create-iosb-before-attributes",
@@ -99,7 +119,7 @@ class AcceptanceParserTests(unittest.TestCase):
         text = accepted_log().replace("[file-acceptance]", "[smss] [file-acceptance]")
         self.assertEqual(verify(text.replace("threads=2", "threads=0")), (413, 7))
         for malformed in [text.replace("[smss] [file-acceptance]", "junk [file-acceptance]", 1),
-                          text.replace("expected=0x0000000000000013", "expected=0x0000000000000013.")]:
+                          text.replace("expected=0x0000000000000014", "expected=0x0000000000000014.")]:
             with self.subTest(log=malformed), self.assertRaises(ValueError):
                 verify(malformed)
 
@@ -189,9 +209,9 @@ class AcceptanceParserTests(unittest.TestCase):
     def test_replayed_or_truncated_receipts_fail(self):
         text = accepted_log()
         for log in [text + "\n" + text.splitlines()[-1],
-                    text + "\n" + record("PASS", "cases", 19),
+                    text + "\n" + record("PASS", "cases", 20),
                     text.replace("signaled=1", "signaled=0"),
-                    text.replace(" expected=0x0000000000000013", "")]:
+                    text.replace(" expected=0x0000000000000014", "")]:
             with self.subTest(log=log), self.assertRaises(ValueError):
                 verify(log)
 

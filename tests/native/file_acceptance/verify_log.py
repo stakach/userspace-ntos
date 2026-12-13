@@ -68,6 +68,13 @@ REQUIRED = {
     ("relative-read", "status"): 0,
     ("relative-read", "bytes"): 1,
     ("write-readonly-handle", "status"): 0xC0000022,
+    ("permanent-event-privilege-disable", "status"): 0,
+    ("permanent-event-denied", "status"): 0xC0000061,
+    ("permanent-event-denied", "handle-unchanged"): 0xABABABABABABABAB,
+    ("permanent-event-nonpermanent", "status"): 0,
+    ("permanent-event-control-close", "status"): 0,
+    ("permanent-event-privilege-restore", "status"): 0,
+    ("permanent-event-privilege-restore", "prior-state"): 0,
     ("write-access-before-probe", "status"): 0xC0000022,
     ("nondirectory-root", "status"): 0xC0000103,
     ("file-all", "boundary-canaries"): 1,
@@ -140,7 +147,7 @@ REQUIRED = {
     ("mode-restore", "status"): 0,
     ("mode-restore-query", "status"): 0,
     ("mode-restore-query", "mode"): 0x1020,
-    ("PASS", "cases"): 19,
+    ("PASS", "cases"): 20,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
