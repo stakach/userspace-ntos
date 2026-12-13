@@ -296,6 +296,7 @@ impl AddDevicePumpContinuation {
             Some(component_scheduler::HostedPumpRestore::Retained { retryable, .. }) =>
                 4 | (u64::from(*retryable) << 8),
             Some(component_scheduler::HostedPumpRestore::ChildWorkQuarantined { .. }) => 5,
+            Some(component_scheduler::HostedPumpRestore::WallRetained { .. }) => 10,
             Some(component_scheduler::HostedPumpRestore::Unattributed(_)) => 6,
             Some(component_scheduler::HostedPumpRestore::SchedulerYieldRetained(pending)) =>
                 7 | (u64::from(pending.retryable()) << 8),

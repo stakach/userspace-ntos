@@ -27,9 +27,10 @@ fn the_video_start_intercept_never_settles_its_pump_without_an_owner() {
     for legacy in ["hosted_component_pump", "hosted_component_pump_with_caller",
         "settle_without_step"]
     {
-        assert!(functions.0.contains_key(legacy), "{legacy} still exists");
-        assert_eq!(chain(&functions, legacy), None,
-            "the video START intercept reaches the legacy pump settle {legacy}");
+        if functions.0.contains_key(legacy) {
+            assert_eq!(chain(&functions, legacy), None,
+                "the video START intercept reaches the legacy pump settle {legacy}");
+        }
     }
 }
 

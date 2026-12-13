@@ -7,7 +7,7 @@ use nt_user_host::receive_stop_receipt::{PageBoundaryStop, ReceiveRetention};
 use nt_user_host::root_handoff_readmission::{HandoffAdmissionGate, HandoffRefusal};
 
 // seL4 boot-cap slot for the executive's own TCB; used only as a live Reply-query probe.
-const ROOT_THREAD_CAP: u64 = 1;
+pub(crate) const ROOT_THREAD_CAP: u64 = 1;
 
 pub(crate) enum ReceiveOutcome {
     Message((u64, u64, u64, u64, u64, u64)),

@@ -5,7 +5,7 @@ const ROOT: &str = include_str!("../../../components/ntos-executive/src/service_
 
 #[test]
 fn checked_root_reply_park_validates_before_mutating_pool_or_main_slot() {
-    let body = PARK.split("fn try_commit(").nth(1)
+    let body = PARK.split("pub(crate) unsafe fn try_commit(self) -> Result<(), Self>").nth(1)
         .expect("checked park commit")
         .split("pub(crate) unsafe fn quarantine_current_hosted_reply").next().unwrap();
     assert!(body.contains("REPLY_MAIN_SLOT.load"));

@@ -23,7 +23,7 @@ pub(super) struct Syscall {
 /// Preserve the exact root Reply after an uncertain callback completion. The fence either
 /// rotates it into the durable handoff table or leaves it in the root slot; neither path
 /// reports a result or replays the provider operation.
-unsafe fn fence_uncertain_callback_completion(
+unsafe fn fence_uncertain_callback_completion<C>(
     exit: &mut LoopExit,
     procs: &mut [ProcExec],
     pfilled: &mut [[u64; 512]],
@@ -31,7 +31,7 @@ unsafe fn fence_uncertain_callback_completion(
     caller: nt_user_host::fenced_reply::FencedCaller,
     ssn: u64,
     reason: &'static [u8],
-) -> ControlFlow<Turn, core::convert::Infallible> {
+) -> ControlFlow<Turn, C> {
     let pi = caller.pi;
     let _ = fence_win32k_handoff_caller(reason, caller, ssn);
     procs[pi].faults = exit.faults;
@@ -143,6 +143,7 @@ pub(super) struct SyscallOutcome {
     /// #421: this NtCreateFile/NtOpenFile staged a pended CREATE; trace its caller handoff.
     pub(super) pended_create: Option<crate::native_device_path_trace::StagedCreate>,
     pub(super) transfer_pending_driver_start: Option<PendingDriverStartTransfer>,
+    pub(super) transfer_native_driver_wall: Option<native_driver_wall_transfer::PendingNativeDriverWallTransfer>,
     pub(super) transfer_native_directory_open: Option<crate::native_directory_open_work::PendingNativeDirectoryOpen>,
     pub(super) transfer_native_file_target: Option<crate::native_file_target_open_work::PendingNativeFileTargetOpen>,
     pub(super) transfer_native_directory_effect: Option<crate::native_directory_effect_work::PendingNativeDirectoryEffect>,
@@ -199,6 +200,7 @@ impl SyscallOutcome {
             published_file_io: None,
             pended_create: None,
             transfer_pending_driver_start: None,
+            transfer_native_driver_wall: None,
             transfer_native_directory_open: None,
             transfer_native_file_target: None,
             transfer_native_directory_effect: None,
@@ -222,6 +224,343 @@ impl Drop for SyscallOutcome {
             }
         }
     }
+}
+
+/// Only the disjoint loop fields touched by callback completion. The handler is a separate
+/// mutable owner, so passing the whole LoopState would borrow it twice.
+struct CallbackLoop<'a> {
+    exit: &'a mut LoopExit,
+    parks: &'a mut Parks,
+    msg: &'a mut Message,
+    ingress: &'a mut Ingress,
+}
+
+/// Keep the large callback completion owner in a separate frame from ordinary syscall ingress.
+#[inline(never)]
+unsafe fn complete_ready_user_callback_return(
+    lp: &mut CallbackLoop<'_>,
+    ev: &Event,
+    nt_handler: &mut ExecNtHandler,
+    procs: &mut [ProcExec],
+    pfilled: &mut [[u64; 512]],
+    filled_pages: &mut [u64; 512],
+    pi: usize,
+    current_tid: u64,
+    resume_ip: u64,
+    sp: u64,
+    flags: u64,
+    parked_syscall_reply: nt_syscall_abi::ParkedSyscallReply,
+    fenced_caller: nt_user_host::fenced_reply::FencedCaller,
+) -> ControlFlow<Turn, ()> {
+    let mut nt_handler = nt_handler;
+    let fault_ep = lp.ingress.fault_ep;
+    let Event { scratch_base, pml4, .. } = *ev;
+    let Some(wait_record_reservation) = callback_wait_retention::reserve_wait_record()
+    else {
+        // No callback state was consumed. The caller can observe a resource
+        // refusal without losing a pending wait or its bound Reply.
+        let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
+        reply_parked_syscall(reply_main, nt_process::STATUS_INSUFFICIENT_RESOURCES as u64);
+        let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
+        )?;
+        lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0; lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
+        return ControlFlow::Break(Turn::Next);
+    };
+    let Some(callback_reply_reservation) =
+        root_reply_park::RootReplyReservation::before_native()
+    else {
+        let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
+        reply_parked_syscall(reply_main, nt_process::STATUS_INSUFFICIENT_RESOURCES as u64);
+        let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
+        )?;
+        lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0; lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
+        return ControlFlow::Break(Turn::Next);
+    };
+    let callback_completion = win32k_glue::complete_controlled_user_callback(
+        pi as u32,
+        lp.msg.badge,
+        current_tid,
+        get_recv_mr(9),
+        lp.msg.m3,
+        get_recv_mr(7),
+        resume_ip,
+        sp,
+        flags,
+    );
+    if let Some(win32k_glue::CompletedUserCallback::PageBusy) = callback_completion {
+        assert!(callback_reply_reservation.cancel_no_effects(),
+            "Busy callback changed its unused Reply reservation");
+        drop(wait_record_reservation);
+        if defer_user_callback_return(
+            pi as u32, lp.msg.badge, current_tid, get_recv_mr(9), lp.msg.m3,
+            get_recv_mr(7), parked_syscall_reply,
+        ) {
+            procs[pi].faults = lp.exit.faults;
+            procs[pi].first = lp.exit.first;
+            procs[pi].ntfaults = lp.exit.ntfaults;
+            pfilled[pi] = *filled_pages;
+            let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
+            let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+                &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
+            )?;
+            lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0;
+            lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
+            return ControlFlow::Break(Turn::Next);
+        }
+        let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
+        reply_parked_syscall(reply_main, nt_process::STATUS_INSUFFICIENT_RESOURCES as u64);
+        let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
+        )?;
+        lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0;
+        lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
+        return ControlFlow::Break(Turn::Next);
+    }
+    if let Some(win32k_glue::CompletedUserCallback::PageFenced) = callback_completion {
+        assert!(callback_reply_reservation.cancel_no_effects(),
+            "fenced callback changed its unused Reply reservation");
+        drop(wait_record_reservation);
+        return fence_uncertain_callback_completion(
+            &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
+            lp.msg.m0, b"callback-page-restore-uncertain",
+        );
+    }
+    if let Some(completion) = callback_completion {
+        if let win32k_glue::CompletedUserCallback::CaptureRefused {
+            lane, callback_token, provider_reply_cap,
+        } = completion {
+            let _ = provider_reply_cap; // The provider owner records an uncertain zero Reply.
+            assert!(win32k_glue::retain_callback_outer_reply(
+                lane, callback_token, local().reply_main_slot.load(Ordering::Relaxed),
+            ), "refused callback lost its two exact Reply owners");
+            assert!(callback_reply_reservation.commit(),
+                "reserved callback Reply replacement lost its exact lease");
+            procs[pi].faults = lp.exit.faults;
+            procs[pi].first = lp.exit.first;
+            procs[pi].ntfaults = lp.exit.ntfaults;
+            pfilled[pi] = *filled_pages;
+            let _ = finalize_service_loop_state(&mut nt_handler);
+            let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
+            let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+                &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
+            )?;
+            lp.msg.badge = nb;
+            lp.msg.mi = nmi;
+            lp.msg.m0 = nm0;
+            lp.msg.m1 = nm1;
+            lp.msg.m2 = nm2;
+            lp.msg.m3 = nm3;
+            return ControlFlow::Break(Turn::Next);
+        }
+    }
+    assert!(callback_reply_reservation.cancel_no_effects(),
+        "ordinary callback return lost its unused Reply reservation");
+    if let Some(completion) = callback_completion {
+        if !sync_completed_user_callback_win32k_context(
+            &mut nt_handler,
+            pi,
+            current_tid,
+        ) {
+            print_str(
+                b"[win32k-context] ERROR: callback completion could not publish Ps identity\n",
+            );
+            if let win32k_glue::CompletedUserCallback::Completed { .. } = completion {
+                // The provider dispatch finished; only this caller's Ps identity
+                // is uncertain. Its thread stays blocked like a hung NT thread.
+                let ssn = lp.msg.m0;
+                return ControlFlow::Break(contain_fenced_caller(
+                    &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                    procs, pfilled, filled_pages, fenced_caller, ssn,
+                    b"callback-context-publication-uncertain",
+                ));
+            }
+            // A suspended wait holds the lane's only resume record. Keep it with
+            // the caller's Reply in one quarantined callback-wait row (#729): the
+            // wait is never admitted, so the lane and the caller stay blocked for
+            // good, while every other owner keeps being served.
+            let reason: &'static [u8] = b"callback-context-publication-uncertain-wait";
+            let wait = RetainedCallbackWait::suspended(
+                completion, local().reply_main_slot.load(Ordering::Relaxed),
+            ).expect("only a suspended wait reaches here");
+            let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
+                // The Reply stays in root's slot with no owner to take it.
+                drop(wait_record_reservation);
+                return fence_uncertain_callback_completion(
+                    &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
+                    lp.msg.m0, reason,
+                );
+            };
+            callback_wait_retention::contain_reserved_callback_wait(
+                wait, wait_record_reservation,
+            );
+            reply_park.commit();
+            procs[pi].faults = lp.exit.faults;
+            procs[pi].first = lp.exit.first;
+            procs[pi].ntfaults = lp.exit.ntfaults;
+            pfilled[pi] = *filled_pages;
+            let ssn = lp.msg.m0;
+            return ControlFlow::Break(receive_after_contained_caller(
+                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                fenced_caller, ssn, reason,
+            ));
+        }
+        let staged_context = match completion {
+            win32k_glue::CompletedUserCallback::CaptureRefused { .. } => {
+                unreachable!("refused callback returns before context classification")
+            }
+            win32k_glue::CompletedUserCallback::PageBusy
+            | win32k_glue::CompletedUserCallback::PageFenced => {
+                unreachable!("page refusal returns before callback context classification")
+            }
+            win32k_glue::CompletedUserCallback::Completed {
+                outer_dispatch,
+                callback_context,
+            } => {
+                let mut outer_dispatch_completed = false;
+                if let Some(dispatch) = outer_dispatch {
+                    let dispatch_ssn = dispatch.ssn;
+                    let dispatch_status = dispatch.status;
+                    let dispatch_return = dispatch.dispatch_return;
+                    let effect = process_completed_user_callback_outer_dispatch(
+                        nt_handler,
+                        pi,
+                        pml4,
+                        lp.msg.badge,
+                        current_tid,
+                        dispatch,
+                        filled_pages,
+                        lp.exit.faults as usize,
+                        scratch_base,
+                    );
+                    let action = nt_user_callback::decide_completed_callback(
+                        dispatch_ssn, dispatch_status, dispatch_return, effect,
+                    );
+                    match action {
+                        nt_user_callback::CompletedCallbackAction::RestartUnchanged => {}
+                        nt_user_callback::CompletedCallbackAction::RestartWithZero => {
+                            if !win32k_glue::complete_staged_user_callback_context(
+                                callback_context, 0,
+                            ) {
+                                return ControlFlow::Break(contain_fenced_caller(
+                                    &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                                    procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
+                                    b"callback-zero-context-uncertain",
+                                ));
+                            }
+                        }
+                        nt_user_callback::CompletedCallbackAction::Quarantine => {
+                            return ControlFlow::Break(contain_fenced_caller(
+                                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                                procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
+                                b"callback-output-uncertain",
+                            ));
+                        }
+                    }
+                    let dispatch_id = dispatch.dispatch_context
+                        .map(|context| context.dispatch_id).unwrap_or(0);
+                    if let Err(error) = crate::win32k_arg_capture::complete_dispatch(
+                        dispatch_id, dispatch.arg_lease(), dispatch_return,
+                        dispatch_status, true,
+                    ) {
+                        print_str(b"[win32k-arg-capture] retained callback dispatch/error=");
+                        print_u64(dispatch_id);
+                        print_str(b"/");
+                        print_u64(error as u64);
+                        print_str(b"\n");
+                        return ControlFlow::Break(contain_fenced_caller(
+                            &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                            procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
+                            b"callback-arg-capture-uncertain",
+                        ));
+                    }
+                    outer_dispatch_completed = true;
+                }
+                if outer_dispatch_completed {
+                    pfilled[pi] = *filled_pages;
+                }
+                callback_context
+            }
+            win32k_glue::CompletedUserCallback::ProviderWaitSuspended { .. }
+            | win32k_glue::CompletedUserCallback::LpcWaitSuspended { .. }
+            | win32k_glue::CompletedUserCallback::ReceiveSuspended { .. }
+            | win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. } => {
+                let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
+                    panic!("callback wait must retain its original Reply");
+                };
+                let wait = RetainedCallbackWait::suspended(
+                    completion, local().reply_main_slot.load(Ordering::Relaxed),
+                ).expect("a suspended callback completion is a wait");
+                let dispatch_id = wait.dispatch_id();
+                // The Reply belongs to the admitted continuation or, on any other
+                // outcome, to the retained callback-wait owner (#336).
+                let _ = callback_wait_retention::admit_reserved_callback_wait(
+                    &mut nt_handler, wait, wait_record_reservation,
+                );
+                reply_park.commit();
+                procs[pi].faults = lp.exit.faults;
+                procs[pi].first = lp.exit.first;
+                procs[pi].ntfaults = lp.exit.ntfaults;
+                pfilled[pi] = *filled_pages;
+                let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(nt_handler));
+                if component_suspension_owns_hosted_dispatch(dispatch_id) {
+                    mark_wait_parked(
+                        &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
+                    )?;
+                }
+                let _ = finalize_service_loop_state(&mut nt_handler);
+                let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
+                let (nb, nmi, nm0, nm1, nm2, nm3) =
+                    receive(
+                        &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
+                    )?;
+                lp.msg.badge = nb;
+                lp.msg.mi = nmi;
+                lp.msg.m0 = nm0;
+                lp.msg.m1 = nm1;
+                lp.msg.m2 = nm2;
+                lp.msg.m3 = nm3;
+                return ControlFlow::Break(Turn::Next);
+            }
+        };
+        drain_deferred_user_callback_returns(
+            &mut nt_handler,
+            Some(CurrentCallbackPaging {
+                pi,
+                faults: lp.exit.faults as usize,
+                filled_pages,
+            }),
+            procs,
+            pfilled,
+        );
+        procs[pi].faults = lp.exit.faults;
+        procs[pi].first = lp.exit.first;
+        procs[pi].ntfaults = lp.exit.ntfaults;
+        pfilled[pi] = *filled_pages;
+        let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
+        let restarted = win32k_glue::restart_staged_user_callback_context(
+            staged_context,
+            reply_main,
+        );
+        if !restarted {
+            return fence_uncertain_callback_completion(
+                &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
+                lp.msg.m0, b"callback-restart-uncertain",
+            );
+        }
+        let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
+        )?;
+        lp.msg.badge = nb;
+        lp.msg.mi = nmi;
+        lp.msg.m0 = nm0;
+        lp.msg.m1 = nm1;
+        lp.msg.m2 = nm2;
+        lp.msg.m3 = nm3;
+        return ControlFlow::Break(Turn::Next);
+    }
+    ControlFlow::Continue(())
 }
 
 #[inline(never)]
@@ -528,310 +867,18 @@ pub(super) unsafe fn syscall(
                 return ControlFlow::Break(Turn::Next);
             }
             win32k_glue::UserCallbackReturnReadiness::Ready => {
-                let Some(wait_record_reservation) = callback_wait_retention::reserve_wait_record()
-                else {
-                    // No callback state was consumed. The caller can observe a resource
-                    // refusal without losing a pending wait or its bound Reply.
-                    let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
-                    reply_parked_syscall(reply_main, nt_process::STATUS_INSUFFICIENT_RESOURCES as u64);
-                    let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
-                        &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
-                    )?;
-                    lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0; lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
-                    return ControlFlow::Break(Turn::Next);
+                let mut callback_loop = CallbackLoop {
+                    exit: &mut lp.exit,
+                    parks: &mut lp.parks,
+                    msg: &mut lp.msg,
+                    ingress: &mut lp.ingress,
                 };
-                let Some(callback_reply_reservation) =
-                    root_reply_park::RootReplyReservation::before_native()
-                else {
-                    let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
-                    reply_parked_syscall(reply_main, nt_process::STATUS_INSUFFICIENT_RESOURCES as u64);
-                    let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
-                        &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
-                    )?;
-                    lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0; lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
-                    return ControlFlow::Break(Turn::Next);
-                };
-                let callback_completion = win32k_glue::complete_controlled_user_callback(
-                    pi as u32,
-                    lp.msg.badge,
-                    current_tid,
-                    get_recv_mr(9),
-                    lp.msg.m3,
-                    get_recv_mr(7),
-                    resume_ip,
-                    sp,
-                    flags,
-                );
-                if let Some(win32k_glue::CompletedUserCallback::PageBusy) = callback_completion {
-                    assert!(callback_reply_reservation.cancel_no_effects(),
-                        "Busy callback changed its unused Reply reservation");
-                    drop(wait_record_reservation);
-                    if defer_user_callback_return(
-                        pi as u32, lp.msg.badge, current_tid, get_recv_mr(9), lp.msg.m3,
-                        get_recv_mr(7), parked_syscall_reply,
-                    ) {
-                        procs[pi].faults = lp.exit.faults;
-                        procs[pi].first = lp.exit.first;
-                        procs[pi].ntfaults = lp.exit.ntfaults;
-                        pfilled[pi] = *filled_pages;
-                        let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
-                        let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
-                            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
-                        )?;
-                        lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0;
-                        lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
-                        return ControlFlow::Break(Turn::Next);
-                    }
-                    let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
-                    reply_parked_syscall(reply_main, nt_process::STATUS_INSUFFICIENT_RESOURCES as u64);
-                    let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
-                        &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
-                    )?;
-                    lp.msg.badge = nb; lp.msg.mi = nmi; lp.msg.m0 = nm0;
-                    lp.msg.m1 = nm1; lp.msg.m2 = nm2; lp.msg.m3 = nm3;
-                    return ControlFlow::Break(Turn::Next);
-                }
-                if let Some(win32k_glue::CompletedUserCallback::PageFenced) = callback_completion {
-                    assert!(callback_reply_reservation.cancel_no_effects(),
-                        "fenced callback changed its unused Reply reservation");
-                    drop(wait_record_reservation);
-                    return fence_uncertain_callback_completion(
-                        &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
-                        lp.msg.m0, b"callback-page-restore-uncertain",
-                    );
-                }
-                if let Some(completion) = callback_completion {
-                    if let win32k_glue::CompletedUserCallback::CaptureRefused {
-                        lane, callback_token, provider_reply_cap,
-                    } = completion {
-                        let _ = provider_reply_cap; // The provider owner records an uncertain zero Reply.
-                        assert!(win32k_glue::retain_callback_outer_reply(
-                            lane, callback_token, local().reply_main_slot.load(Ordering::Relaxed),
-                        ), "refused callback lost its two exact Reply owners");
-                        assert!(callback_reply_reservation.commit(),
-                            "reserved callback Reply replacement lost its exact lease");
-                        procs[pi].faults = lp.exit.faults;
-                        procs[pi].first = lp.exit.first;
-                        procs[pi].ntfaults = lp.exit.ntfaults;
-                        pfilled[pi] = *filled_pages;
-                        let _ = finalize_service_loop_state(&mut nt_handler);
-                        let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
-                        let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
-                            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
-                        )?;
-                        lp.msg.badge = nb;
-                        lp.msg.mi = nmi;
-                        lp.msg.m0 = nm0;
-                        lp.msg.m1 = nm1;
-                        lp.msg.m2 = nm2;
-                        lp.msg.m3 = nm3;
-                        return ControlFlow::Break(Turn::Next);
-                    }
-                }
-                assert!(callback_reply_reservation.cancel_no_effects(),
-                    "ordinary callback return lost its unused Reply reservation");
-                if let Some(completion) = callback_completion {
-                    if !sync_completed_user_callback_win32k_context(
-                        &mut nt_handler,
-                        pi,
-                        current_tid,
-                    ) {
-                        print_str(
-                            b"[win32k-context] ERROR: callback completion could not publish Ps identity\n",
-                        );
-                        if let win32k_glue::CompletedUserCallback::Completed { .. } = completion {
-                            // The provider dispatch finished; only this caller's Ps identity
-                            // is uncertain. Its thread stays blocked like a hung NT thread.
-                            let ssn = lp.msg.m0;
-                            return ControlFlow::Break(contain_fenced_caller(
-                                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                                procs, pfilled, filled_pages, fenced_caller, ssn,
-                                b"callback-context-publication-uncertain",
-                            ));
-                        }
-                        // A suspended wait holds the lane's only resume record. Keep it with
-                        // the caller's Reply in one quarantined callback-wait row (#729): the
-                        // wait is never admitted, so the lane and the caller stay blocked for
-                        // good, while every other owner keeps being served.
-                        let reason: &'static [u8] = b"callback-context-publication-uncertain-wait";
-                        let wait = RetainedCallbackWait::suspended(
-                            completion, local().reply_main_slot.load(Ordering::Relaxed),
-                        ).expect("only a suspended wait reaches here");
-                        let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
-                            // The Reply stays in root's slot with no owner to take it.
-                            drop(wait_record_reservation);
-                            return fence_uncertain_callback_completion(
-                                &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
-                                lp.msg.m0, reason,
-                            );
-                        };
-                        callback_wait_retention::contain_reserved_callback_wait(
-                            wait, wait_record_reservation,
-                        );
-                        reply_park.commit();
-                        procs[pi].faults = lp.exit.faults;
-                        procs[pi].first = lp.exit.first;
-                        procs[pi].ntfaults = lp.exit.ntfaults;
-                        pfilled[pi] = *filled_pages;
-                        let ssn = lp.msg.m0;
-                        return ControlFlow::Break(receive_after_contained_caller(
-                            &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                            fenced_caller, ssn, reason,
-                        ));
-                    }
-                    let staged_context = match completion {
-                        win32k_glue::CompletedUserCallback::CaptureRefused { .. } => {
-                            unreachable!("refused callback returns before context classification")
-                        }
-                        win32k_glue::CompletedUserCallback::PageBusy
-                        | win32k_glue::CompletedUserCallback::PageFenced => {
-                            unreachable!("page refusal returns before callback context classification")
-                        }
-                        win32k_glue::CompletedUserCallback::Completed {
-                            outer_dispatch,
-                            callback_context,
-                        } => {
-                            let mut outer_dispatch_completed = false;
-                            if let Some(dispatch) = outer_dispatch {
-                                let dispatch_ssn = dispatch.ssn;
-                                let dispatch_status = dispatch.status;
-                                let dispatch_return = dispatch.dispatch_return;
-                                let effect = process_completed_user_callback_outer_dispatch(
-                                    nt_handler,
-                                    pi,
-                                    pml4,
-                                    lp.msg.badge,
-                                    current_tid,
-                                    dispatch,
-                                    filled_pages,
-                                    lp.exit.faults as usize,
-                                    scratch_base,
-                                );
-                                let action = nt_user_callback::decide_completed_callback(
-                                    dispatch_ssn, dispatch_status, dispatch_return, effect,
-                                );
-                                match action {
-                                    nt_user_callback::CompletedCallbackAction::RestartUnchanged => {}
-                                    nt_user_callback::CompletedCallbackAction::RestartWithZero => {
-                                        if !win32k_glue::complete_staged_user_callback_context(
-                                            callback_context, 0,
-                                        ) {
-                                            return ControlFlow::Break(contain_fenced_caller(
-                                                &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                                                procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
-                                                b"callback-zero-context-uncertain",
-                                            ));
-                                        }
-                                    }
-                                    nt_user_callback::CompletedCallbackAction::Quarantine => {
-                                        return ControlFlow::Break(contain_fenced_caller(
-                                            &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                                            procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
-                                            b"callback-output-uncertain",
-                                        ));
-                                    }
-                                }
-                                let dispatch_id = dispatch.dispatch_context
-                                    .map(|context| context.dispatch_id).unwrap_or(0);
-                                if let Err(error) = crate::win32k_arg_capture::complete_dispatch(
-                                    dispatch_id, dispatch.arg_lease(), dispatch_return,
-                                    dispatch_status, true,
-                                ) {
-                                    print_str(b"[win32k-arg-capture] retained callback dispatch/error=");
-                                    print_u64(dispatch_id);
-                                    print_str(b"/");
-                                    print_u64(error as u64);
-                                    print_str(b"\n");
-                                    return ControlFlow::Break(contain_fenced_caller(
-                                        &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                                        procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
-                                        b"callback-arg-capture-uncertain",
-                                    ));
-                                }
-                                outer_dispatch_completed = true;
-                            }
-                            if outer_dispatch_completed {
-                                pfilled[pi] = *filled_pages;
-                            }
-                            callback_context
-                        }
-                        win32k_glue::CompletedUserCallback::ProviderWaitSuspended { .. }
-                        | win32k_glue::CompletedUserCallback::LpcWaitSuspended { .. }
-                        | win32k_glue::CompletedUserCallback::ReceiveSuspended { .. }
-                        | win32k_glue::CompletedUserCallback::ServiceWaitSuspended { .. } => {
-                            let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
-                                panic!("callback wait must retain its original Reply");
-                            };
-                            let wait = RetainedCallbackWait::suspended(
-                                completion, local().reply_main_slot.load(Ordering::Relaxed),
-                            ).expect("a suspended callback completion is a wait");
-                            let dispatch_id = wait.dispatch_id();
-                            // The Reply belongs to the admitted continuation or, on any other
-                            // outcome, to the retained callback-wait owner (#336).
-                            let _ = callback_wait_retention::admit_reserved_callback_wait(
-                                &mut nt_handler, wait, wait_record_reservation,
-                            );
-                            reply_park.commit();
-                            procs[pi].faults = lp.exit.faults;
-                            procs[pi].first = lp.exit.first;
-                            procs[pi].ntfaults = lp.exit.ntfaults;
-                            pfilled[pi] = *filled_pages;
-                            let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(nt_handler));
-                            if component_suspension_owns_hosted_dispatch(dispatch_id) {
-                                mark_wait_parked(
-                                    &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
-                                )?;
-                            }
-                            let _ = finalize_service_loop_state(&mut nt_handler);
-                            let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
-                            let (nb, nmi, nm0, nm1, nm2, nm3) =
-                                receive(
-                                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
-                                )?;
-                            lp.msg.badge = nb;
-                            lp.msg.mi = nmi;
-                            lp.msg.m0 = nm0;
-                            lp.msg.m1 = nm1;
-                            lp.msg.m2 = nm2;
-                            lp.msg.m3 = nm3;
-                            return ControlFlow::Break(Turn::Next);
-                        }
-                    };
-                    drain_deferred_user_callback_returns(
-                        &mut nt_handler,
-                        Some(CurrentCallbackPaging {
-                            pi,
-                            faults: lp.exit.faults as usize,
-                            filled_pages,
-                        }),
-                        procs,
-                        pfilled,
-                    );
-                    procs[pi].faults = lp.exit.faults;
-                    procs[pi].first = lp.exit.first;
-                    procs[pi].ntfaults = lp.exit.ntfaults;
-                    pfilled[pi] = *filled_pages;
-                    let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
-                    let restarted = win32k_glue::restart_staged_user_callback_context(
-                        staged_context,
-                        reply_main,
-                    );
-                    if !restarted {
-                        return fence_uncertain_callback_completion(
-                            &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
-                            lp.msg.m0, b"callback-restart-uncertain",
-                        );
-                    }
-                    let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
-                        &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || reply_main,
-                    )?;
-                    lp.msg.badge = nb;
-                    lp.msg.mi = nmi;
-                    lp.msg.m0 = nm0;
-                    lp.msg.m1 = nm1;
-                    lp.msg.m2 = nm2;
-                    lp.msg.m3 = nm3;
-                    return ControlFlow::Break(Turn::Next);
+                match complete_ready_user_callback_return(
+                    &mut callback_loop, ev, nt_handler, procs, pfilled, filled_pages,
+                    pi, current_tid, resume_ip, sp, flags, parked_syscall_reply, fenced_caller,
+                ) {
+                    ControlFlow::Break(turn) => return ControlFlow::Break(turn),
+                    ControlFlow::Continue(()) => {}
                 }
             }
             win32k_glue::UserCallbackReturnReadiness::Fenced => {

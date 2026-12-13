@@ -144,6 +144,7 @@ struct PumpResult {
 }
 impl PumpResult {
     fn receive_yield(&self) -> Option<()> { None }
+    fn provider_wait_request(&self) -> Option<()> { self.provider_wait_request }
 }
 mod win32k_glue { pub(crate) type ServiceWaitYield = super::ServiceWait; }
 #[derive(Debug)]

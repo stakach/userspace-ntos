@@ -22,8 +22,9 @@ fn scsi_srb_timing_brackets_the_exact_component_pump() {
         .expect("RED: arm SCSI-SRB timing only for an exact admitted dispatch");
     let entered = dispatch.find("scsi_srb_pump_timing.enter_pump(")
         .expect("RED: record an atomic entry before invoking the component pump");
-    let pump = dispatch.find("component_scheduler::hosted_component_pump_with_caller(&ch, caller)")
-        .expect("the caller-bound physical component pump must remain in place");
+    let pump = dispatch.find("let pump = match (mode, scsi_srb_pump_owner.as_ref())")
+        .expect("the admitted SCSI owner reaches the caller-bound physical pump");
+    assert!(dispatch.contains("hosted_component_pump_with_caller_retained(&ch, caller)"));
     let exited = dispatch.find("scsi_srb_pump_timing.exit_pump(")
         .expect("RED: record an atomic exit immediately after the component pump");
     let release = dispatch.find("drop(transfer_guard)").unwrap();
@@ -38,7 +39,7 @@ fn scsi_srb_timing_brackets_the_exact_component_pump() {
 
 #[test]
 fn nested_pump_census_uses_only_local_ticks_and_atomics() {
-    let timing = between(DISPATCH, "struct ScsiSrbPumpTiming", "unsafe fn dispatch_irp_for_instance_exact(");
+    let timing = between(DISPATCH, "struct ScsiSrbPumpTiming", "pub(super) struct FileIrpPumpContinuation");
     assert!(timing.contains("AtomicU64") && timing.contains("Ordering::Relaxed"),
         "RED: SCSI-SRB entry, exit, and phase totals need atomic-only census storage");
     assert!(timing.contains("entries") && timing.contains("exits")

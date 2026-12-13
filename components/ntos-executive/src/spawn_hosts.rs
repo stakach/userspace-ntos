@@ -2040,18 +2040,21 @@ impl ProviderWaitCaptureRefusal {
     }
 }
 
+type PumpExclusivePayload = nt_user_host::pump_exclusive_stop::PumpExclusiveStop<
+    crate::win32k_glue::ReceiveYield,
+    nt_provider_wait::ProviderWaitRequest,
+>;
+
 #[derive(Clone, Copy)]
 struct PumpLoopOutcome {
     completed: bool,
     startup_stack_receipt: Option<[u64; 5]>,
     callback_suspended: bool,
     provider_wait_suspended: bool,
-    provider_wait_request: Option<nt_provider_wait::ProviderWaitRequest>,
+    exclusive_stop: PumpExclusivePayload,
     provider_wait_capture_refusal: Option<ProviderWaitCaptureRefusal>,
     lpc_wait_suspended: bool,
     scheduler_yielded: bool,
-    /// The receive half yields one physical handoff at a time: one retained Receive owner.
-    receive_yielded: Option<crate::win32k_glue::ReceiveYield>,
     service_wait_yield: Option<crate::win32k_glue::ServiceWaitYield>,
     nested_acknowledged_wait_yield: bool,
     maintenance_yield: Option<crate::win32k_glue::RootMaintenanceYield>,
@@ -2074,7 +2077,11 @@ struct PumpLoopOutcome {
 
 impl PumpLoopOutcome {
     fn receive_yield(&self) -> Option<crate::win32k_glue::ReceiveYield> {
-        self.receive_yielded
+        self.exclusive_stop.receive()
+    }
+
+    fn provider_wait_request(&self) -> Option<nt_provider_wait::ProviderWaitRequest> {
+        self.exclusive_stop.provider_wait()
     }
 
     #[inline]
@@ -2084,11 +2091,10 @@ impl PumpLoopOutcome {
             startup_stack_receipt: None,
             callback_suspended: false,
             provider_wait_suspended: false,
-            provider_wait_request: None,
+            exclusive_stop: PumpExclusivePayload::None,
             provider_wait_capture_refusal: None,
             lpc_wait_suspended: false,
             scheduler_yielded: false,
-            receive_yielded: None,
             service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
@@ -2578,8 +2584,9 @@ pub(crate) struct PumpResult {
     pub startup_stack_receipt: Option<[u64; 5]>,
     pub callback_suspended: bool,
     /// The component is blocked in its provider-wait rendezvous and its reply object remains bound.
-    /// Exact bytes captured when the provider's labelled Call reached this pump.
-    pub provider_wait_request: Option<nt_provider_wait::ProviderWaitRequest>,
+    /// Exact bytes captured when the provider's labelled Call reached this pump. A provider
+    /// wait and receive handoff are mutually exclusive exits from one segment.
+    exclusive_stop: PumpExclusivePayload,
     /// A labelled Call whose physical identity or lane page was refused. This is retained
     /// independently of an admitted provider-wait request or deferred service work.
     pub provider_wait_capture_refusal: Option<ProviderWaitCaptureRefusal>,
@@ -2590,8 +2597,6 @@ pub(crate) struct PumpResult {
     /// The request remains live while IRQ scheduler work runs. Continue its receive half on this
     /// reply object with the same accounting; do not replay an initial request or callback resume.
     pub scheduler_yielded: bool,
-    /// The receive half yields one physical handoff at a time: one retained Receive owner.
-    receive_yielded: Option<crate::win32k_glue::ReceiveYield>,
     pub service_wait_yield: Option<crate::win32k_glue::ServiceWaitYield>,
     pub nested_acknowledged_wait_yield: bool,
     pub maintenance_yield: Option<crate::win32k_glue::RootMaintenanceYield>,
@@ -2628,7 +2633,12 @@ pub(crate) struct PumpResult {
     accounting: nt_user_host::component_pump::ComponentPumpAccounting,
 }
 
+
 impl PumpResult {
+    pub(crate) fn provider_wait_request(&self) -> Option<nt_provider_wait::ProviderWaitRequest> {
+        self.exclusive_stop.provider_wait()
+    }
+
     /// The single stop this pump result represents (#671). Every Win32k pump path matches on
     /// this one classification instead of testing the stop flags in its own order.
     pub(crate) fn pause(&self) -> nt_user_host::pump_pause::PumpPause {
@@ -2646,8 +2656,8 @@ impl PumpResult {
             nested_restore_quarantined: self.nested_restore_quarantined.is_some(),
             scheduler: self.scheduler_yielded,
             callback: self.callback_suspended,
-            provider_wait_request: self.provider_wait_request.is_some(),
-            service_deferred: self.service_deferred && self.provider_wait_request.is_none(),
+            provider_wait_request: self.provider_wait_request().is_some(),
+            service_deferred: self.service_deferred && self.provider_wait_request().is_none(),
             lpc_wait: self.lpc_wait_suspended,
             gui_copyout_reply: self.gui_copyout_reply.is_some(),
             gui_copyout_pending: self.gui_copyout_pending.is_some(),
@@ -2655,7 +2665,7 @@ impl PumpResult {
     }
 
     pub(crate) fn provider_wait_suspended(&self) -> bool {
-        self.provider_wait_request.is_some() || self.service_deferred
+        self.provider_wait_request().is_some() || self.service_deferred
     }
 
     /// An entered hosted File service may stop on its own retained Call before the shared
@@ -2666,7 +2676,7 @@ impl PumpResult {
         &mut self,
         wait: crate::win32k_glue::ServiceWaitYield,
     ) -> bool {
-        if !self.service_deferred || self.provider_wait_request.is_some()
+        if !self.service_deferred || self.provider_wait_request().is_some()
             || self.service_wait_yield.is_some()
             || self.refused_before_entry || self.wall_label != 0 || self.wall_exception != 0
             || self.reply_cap == 0 || self.reply_cap != wait.reply || wait.token == 0
@@ -2685,14 +2695,14 @@ impl PumpResult {
     }
 
     pub(crate) fn receive_yield(&self) -> Option<crate::win32k_glue::ReceiveYield> {
-        self.receive_yielded
+        self.exclusive_stop.receive()
     }
 
     /// The dispatch suspended with its publication still on the shared page: some pending
     /// owner (callback frame, wait, yield or nested row) will resume it.
     pub(crate) fn page_yielded(&self) -> bool {
         self.callback_suspended || self.provider_wait_suspended() || self.lpc_wait_suspended
-            || self.receive_yielded.is_some() || self.service_wait_yield.is_some()
+            || self.receive_yield().is_some() || self.service_wait_yield.is_some()
             || self.maintenance_yield.is_some() || self.nested_restore_yield.is_some()
             || self.nested_restore_quarantined.is_some()
             || self.gui_copyout_reply.is_some() || self.gui_copyout_pending.is_some()
@@ -2709,12 +2719,11 @@ impl PumpResult {
             completed: false,
             startup_stack_receipt: None,
             callback_suspended: false,
-            provider_wait_request: None,
+            exclusive_stop: PumpExclusivePayload::None,
             provider_wait_capture_refusal: None,
             service_deferred: false,
             lpc_wait_suspended: false,
             scheduler_yielded: false,
-            receive_yielded: None,
             service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
@@ -3880,7 +3889,7 @@ unsafe fn component_pump_continue_receive_half_scoped(
         }
         outcome.callback_suspended = false;
         outcome.provider_wait_suspended = false;
-        outcome.provider_wait_request = None;
+        outcome.exclusive_stop = outcome.exclusive_stop.clear_provider_wait();
         outcome.lpc_wait_suspended = false;
         outcome.wall_label = nt_unwind::seh_transport::RAISE_LABEL;
     }
@@ -4046,7 +4055,7 @@ unsafe fn component_pump_enter(
         }
         outcome.callback_suspended = false;
         outcome.provider_wait_suspended = false;
-        outcome.provider_wait_request = None;
+        outcome.exclusive_stop = outcome.exclusive_stop.clear_provider_wait();
         outcome.lpc_wait_suspended = false;
         outcome.wall_label = nt_unwind::seh_transport::RAISE_LABEL;
     }
@@ -4187,7 +4196,7 @@ unsafe fn component_pump_loop(
         msg.restore_received();
         if let Some(yielded) = msg.receive_yield() {
             assert!(!seh.retained(), "retained exception cannot yield its receive ownership");
-            outcome.receive_yielded = Some(yielded);
+            outcome.exclusive_stop = PumpExclusivePayload::Receive(yielded);
             break;
         }
         if let Some(yielded) = msg.service_wait_yield {
@@ -4422,7 +4431,7 @@ unsafe fn component_pump_loop(
             if request.validate().is_err() {
                 crate::print_str(b"[provider-wait-capture] invalid labelled request retained\n");
             }
-            outcome.provider_wait_request = Some(request);
+            outcome.exclusive_stop = PumpExclusivePayload::ProviderWait(request);
             outcome.provider_wait_suspended = true;
             break;
         } else if label == crate::win32k_subsystem::W32_LPC_WAIT_LABEL
@@ -6716,7 +6725,11 @@ unsafe fn component_pump_loop(
                     )
                 }
             } else {
-                STATUS_INVALID_PARAMETER_I32
+                Some(STATUS_INVALID_PARAMETER_I32)
+            };
+            let Some(status) = status else {
+                outcome.provider_wait_suspended = true;
+                break;
             };
             pump_reply_recv4_into!(ch, *reply_cap, msg, 1, status as u32 as u64, 0, 0, 0);
             continue;
@@ -6732,7 +6745,11 @@ unsafe fn component_pump_loop(
                     )
                 }
             } else {
-                STATUS_INVALID_PARAMETER_I32
+                Some(STATUS_INVALID_PARAMETER_I32)
+            };
+            let Some(status) = status else {
+                outcome.provider_wait_suspended = true;
+                break;
             };
             pump_reply_recv4_into!(ch, *reply_cap, msg, 1, status as u32 as u64, 0, 0, 0);
             continue;
@@ -6774,8 +6791,12 @@ unsafe fn component_pump_loop(
             && ch.caps.kind == ReqKind::Irp
         {
             let result = crate::driver_launch::service_hosted_provider_callback(
-                ch, msg.m0, msg.m1, msg.m2, msg.m3,
+                ch, *reply_cap, msg.m0, msg.m1, msg.m2, msg.m3,
             );
+            let Some(result) = result else {
+                outcome.provider_wait_suspended = true;
+                break;
+            };
             pump_reply_recv_into!(ch, *reply_cap, msg, 1, result);
             continue;
         } else if label == 6 {
@@ -7503,7 +7524,10 @@ unsafe fn pump_finish_slice(
 ) -> PumpResult {
     use nt_user_host::component_pump::PumpDepthDisposition;
     match outcome.accounting.after_slice(
-        outcome.scheduler_yielded || outcome.receive_yield().is_some()
+        // A wall leaves the semantic dispatch owned even after the physical Stop ACK.
+        // Do not release its depth before that owner can retain the stopped result.
+        (!outcome.completed && outcome.wall_label != 0)
+            || outcome.scheduler_yielded || outcome.receive_yield().is_some()
             || outcome.service_wait_yield.is_some() || outcome.maintenance_yield.is_some()
             || outcome.nested_restore_yield.is_some()
             || outcome.nested_child_work.is_some()
@@ -7563,9 +7587,9 @@ unsafe fn pump_suspend_walled_component(ch: &PumpChannel, outcome: PumpLoopOutco
             b" -> Stop unresolved; semantic owners and parent retained\n"
         });
         // Provider dispatches, primary driver requests and IRQ arena transactions have semantic
-        // owners outside this pump. Stop ACK is not their cancellation receipt. Do not clear the
-        // Running lane, complete their dispatch, restore a nested parent, or retry any effect.
-        panic!("component wall requires owner-specific semantic cancellation before continuation");
+        // owners outside this pump. Stop ACK is not their cancellation receipt. The scheduler
+        // retains the entered result and its parent for those owners; no completion or Reply
+        // follows from the physical Stop.
     }
 }
 
@@ -7719,14 +7743,13 @@ unsafe fn pump_result_from_outcome(
         completed: outcome.completed,
         startup_stack_receipt: outcome.startup_stack_receipt,
         callback_suspended: outcome.callback_suspended,
-        provider_wait_request: outcome.provider_wait_request,
+        exclusive_stop: outcome.exclusive_stop,
         provider_wait_capture_refusal: outcome.provider_wait_capture_refusal,
         service_deferred: outcome.provider_wait_suspended
-            && outcome.provider_wait_request.is_none()
+            && outcome.provider_wait_request().is_none()
             && (ch.caps.kind == ReqKind::Irp || shared_pump::autonomous(ch)),
         lpc_wait_suspended: outcome.lpc_wait_suspended,
         scheduler_yielded: outcome.scheduler_yielded,
-        receive_yielded: outcome.receive_yielded,
         service_wait_yield: outcome.service_wait_yield,
         nested_acknowledged_wait_yield: outcome.nested_acknowledged_wait_yield,
         maintenance_yield: outcome.maintenance_yield,

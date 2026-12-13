@@ -957,6 +957,7 @@ fn trace_unresumable_pump(pump: &component_scheduler::HostedPumpRestore) {
     let variant: &[u8] = match pump {
         Restore::Restored(_) => b"restored",
         Restore::Unattributed(_) => b"unattributed",
+        Restore::WallRetained { .. } => b"wall-retained",
         Restore::ChildWorkReady { .. } => b"child-ready",
         Restore::ChildWorkQuarantined { .. } => b"child-quarantined",
         Restore::ChildWorkPending(_) => b"child-pending",

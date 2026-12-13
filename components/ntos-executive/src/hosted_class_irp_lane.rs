@@ -122,6 +122,7 @@ struct Lane {
     delete_ticket: Option<DynamicDeleteTicket>,
     delete_restore: Option<PendingDeleteRestore>,
     delete_unattributed_result: Option<crate::spawn_hosts::PumpResult>,
+    wall: Option<component_scheduler::HostedPumpRestore>,
     delete_yield: Option<component_scheduler::PendingSchedulerYield>,
     /// The startup pump, retained mid scheduler-yield while the lane is still `Preparing`.
     startup_yield: Option<component_scheduler::PendingSchedulerYield>,
@@ -397,7 +398,7 @@ unsafe fn construct_new(instance_index: usize) -> Result<(), nt_status::NtStatus
             current_irp: nt_hosted_runtime::WorkerIrpClaim::idle(), startup_dispatch: None,
             active_irp: None,
             delete_ticket: None, delete_restore: None, delete_unattributed_result: None,
-            delete_yield: None, startup_yield: None });
+            delete_yield: None, startup_yield: None, wall: None });
         rows.len() - 1
     };
     let result = construct(index, inst);
@@ -440,6 +441,12 @@ unsafe fn settle_startup(
         component_scheduler::HostedPumpRestore::SchedulerYieldRetained(pending) => {
             (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_yield = Some(pending);
             return Ok(Startup::Pending);
+        }
+        wall @ component_scheduler::HostedPumpRestore::WallRetained { .. } => {
+            let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
+            row.wall = Some(wall);
+            row.phase = Phase::Uncertain;
+            return Err(STATUS_INVALID_HANDLE as u32);
         }
         // A RecvFirst startup parks no outer parent and runs no child work: anything else is
         // an uncertain entered startup, fenced with the lane.
@@ -819,6 +826,12 @@ unsafe fn settle_delete_pump(
     index: usize, pump: component_scheduler::HostedPumpRestore,
 ) -> DeleteCallbackProgress {
     match pump {
+        wall @ component_scheduler::HostedPumpRestore::WallRetained { .. } => {
+            let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
+            row.wall = Some(wall);
+            row.phase = Phase::Uncertain;
+            DeleteCallbackProgress::Uncertain
+        }
         component_scheduler::HostedPumpRestore::Restored(result) => {
             finish_delete_result(index, result)
         }

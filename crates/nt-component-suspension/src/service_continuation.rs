@@ -80,6 +80,9 @@ enum Phase<T, S, P, E, R> {
     Completing { parent: T, envelope: E },
     /// The step ran and its reply is kept. The parent has been handed back.
     Settled { envelope: E, reply: R },
+    /// A duplicate stopped source appeared while the step was completing. Keep its exact
+    /// answer and intercepted envelope, but never hand the parent back or release a Reply.
+    FencedReply { parent: T, envelope: E, reply: R },
     /// The pump entered an uncertain effect. Nothing is replied and nothing is released.
     Fenced { _parent: T, _step: Option<S>, _pump: Option<P>, _envelope: E },
     /// Only observable inside one transition of this module.
@@ -89,6 +92,7 @@ enum Phase<T, S, P, E, R> {
 struct Row<K, T, S, P, E, R> {
     key: K,
     phase: Phase<T, S, P, E, R>,
+    quarantined: bool,
 }
 
 /// The registered services, keyed by the parked parent of the lane that called them.
@@ -124,6 +128,9 @@ pub enum Completion<S, P, R> {
     RetryTail(S),
     /// The post-provider tail lost exact identity or entered an uncertain effect. Keep all owners.
     FenceTail(S),
+    /// The step moved into another quarantined owner. Fence this row's parent and Reply
+    /// without inventing a step result or dropping the intercepted envelope.
+    FenceNoTail,
 }
 
 /// The outcome of one tail attempt. A newly entered unfinished pump is retained, never replayed.
@@ -164,7 +171,7 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
             });
         }
         debug_assert!(self.rows.capacity() > self.rows.len() + self.reserved);
-        self.rows.push(Row { key, phase: Phase::Registered { parent, step, pump } });
+        self.rows.push(Row { key, phase: Phase::Registered { parent, step, pump }, quarantined: false });
         Ok(())
     }
 
@@ -180,12 +187,21 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
             });
         }
         debug_assert!(self.rows.capacity() > self.rows.len() + self.reserved);
-        self.rows.push(Row { key, phase: Phase::RegisteredTail { parent, step } });
+        self.rows.push(Row { key, phase: Phase::RegisteredTail { parent, step }, quarantined: false });
         Ok(())
     }
 
     fn row(&mut self, key: K) -> Option<&mut Row<K, T, S, P, E, R>> {
         self.rows.iter_mut().find(|row| row.key == key)
+    }
+
+    /// A second stopped source claimed this exact parent. Its caller retains that second
+    /// owner separately; this row still intercepts X's envelope, but no pump, tail or reply
+    /// may advance past the duplicate until an explicit owner-specific resolution exists.
+    pub fn quarantine_key(&mut self, key: K) -> bool {
+        let Some(row) = self.row(key) else { return false };
+        row.quarantined = true;
+        true
     }
 
     /// Keep `step` and the unfinished `pump` for the parked `parent` of lane X. The row is
@@ -203,7 +219,7 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
         if let Some(reason) = reason {
             return Err(RegistrationRefused { reason, parent, step, pump });
         }
-        self.rows.push(Row { key, phase: Phase::Registered { parent, step, pump } });
+        self.rows.push(Row { key, phase: Phase::Registered { parent, step, pump }, quarantined: false });
         Ok(())
     }
 
@@ -248,14 +264,14 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
     /// The envelope remains in this row until that parent has actually been restored.
     pub fn settled(&self, key: K) -> bool {
         self.rows.iter().any(|row| row.key == key
-            && matches!(row.phase, Phase::Settled { .. }))
+            && !row.quarantined && matches!(row.phase, Phase::Settled { .. }))
     }
 
     /// The services whose lane has replied and whose pump may be driven, in registration
     /// order. A lane that has not reached its reply yet is never driven.
     pub fn drivable(&self) -> impl Iterator<Item = K> + '_ {
         self.rows.iter()
-            .filter(|row| matches!(row.phase, Phase::Awaiting { .. }))
+            .filter(|row| !row.quarantined && matches!(row.phase, Phase::Awaiting { .. }))
             .map(|row| row.key)
     }
 
@@ -272,13 +288,13 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
     /// Tails whose provider result is already retained and whose Reply was intercepted.
     pub fn drivable_tails(&self) -> impl Iterator<Item = K> + '_ {
         self.rows.iter()
-            .filter(|row| matches!(row.phase, Phase::TailPending { .. }))
+            .filter(|row| !row.quarantined && matches!(row.phase, Phase::TailPending { .. }))
             .map(|row| row.key)
     }
 
     /// Take one no-pump tail; its owner must call `continue_tail`, `fence_tail`, or `settle`.
     pub fn take_tail(&mut self, key: K) -> Option<S> {
-        let row = self.row(key).filter(|row| matches!(row.phase, Phase::TailPending { .. }))?;
+        let row = self.row(key).filter(|row| !row.quarantined && matches!(row.phase, Phase::TailPending { .. }))?;
         let Phase::TailPending { parent, step, envelope } =
             core::mem::replace(&mut row.phase, Phase::Moving)
         else { unreachable!("matched above") };
@@ -289,7 +305,7 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
     /// Take `key`'s pump to drive it once. It must come back through [`Self::unfinished`],
     /// [`Self::fenced`] or [`Self::finished`].
     pub fn take_pump(&mut self, key: K) -> Option<P> {
-        let row = self.row(key).filter(|row| matches!(row.phase, Phase::Awaiting { .. }))?;
+        let row = self.row(key).filter(|row| !row.quarantined && matches!(row.phase, Phase::Awaiting { .. }))?;
         let Phase::Awaiting { parent, step, pump, envelope } =
             core::mem::replace(&mut row.phase, Phase::Moving)
         else { unreachable!("matched above") };
@@ -370,12 +386,30 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
         Ok(())
     }
 
+    /// The completing step was transferred to a stopped child owner. Its original service
+    /// row still holds the exact parent and intercepted Reply, permanently without a reply.
+    pub fn fence_no_tail(&mut self, key: K) -> bool {
+        let Some(row) = self.row(key).filter(|row| matches!(row.phase, Phase::Completing { .. }))
+        else { return false };
+        let Phase::Completing { parent, envelope } =
+            core::mem::replace(&mut row.phase, Phase::Moving)
+        else { unreachable!("matched above") };
+        row.phase = Phase::Fenced {
+            _parent: parent, _step: None, _pump: None, _envelope: envelope,
+        };
+        true
+    }
+
     /// Store the step's reply, then hand back the parent for release.
     pub fn settle(&mut self, key: K, reply: R) -> Option<SettledParent<K, T>> {
         let row = self.row(key).filter(|row| matches!(row.phase, Phase::Completing { .. }))?;
         let Phase::Completing { parent, envelope } =
             core::mem::replace(&mut row.phase, Phase::Moving)
         else { unreachable!("matched above") };
+        if row.quarantined {
+            row.phase = Phase::FencedReply { parent, envelope, reply };
+            return None;
+        }
         row.phase = Phase::Settled { envelope, reply };
         Some(SettledParent { key, parent })
     }
@@ -383,7 +417,7 @@ impl<K: Copy + Eq, T, S, P, E, R> ServiceContinuations<K, T, S, P, E, R> {
     /// After X's parent is restored, release its reply exactly once.
     pub fn take_reply(&mut self, key: K) -> Option<(E, R)> {
         let index = self.rows.iter().position(|row|
-            row.key == key && matches!(row.phase, Phase::Settled { .. }))?;
+            row.key == key && !row.quarantined && matches!(row.phase, Phase::Settled { .. }))?;
         match self.rows.swap_remove(index).phase {
             Phase::Settled { envelope, reply } => Some((envelope, reply)),
             _ => unreachable!("matched above"),
@@ -437,6 +471,10 @@ pub fn drive_one<K: Copy + Eq, T, S, P, E, R, O, Owner>(
                 }
                 Completion::FenceTail(step) => {
                     let _ = services(owner).fence_tail(key, step);
+                    None
+                }
+                Completion::FenceNoTail => {
+                    let _ = services(owner).fence_no_tail(key);
                     None
                 }
             }
@@ -555,6 +593,94 @@ mod tests {
             |_, _| -> Completion<u8, u8, (u64, i32)> { panic!("step") }), None);
         assert!(!services.awaiting(3), "the owner must fence the lane, not retry it");
         assert!(!services.has_drivable() && services.take_reply(3).is_none());
+    }
+
+    #[test]
+    fn a_stopped_component_keeps_the_exact_parent_step_pump_and_reply() {
+        let mut services = intercepted(19, 9);
+        assert_eq!(drive_one(&mut services, |services| services, 19, PumpProgress::Fenced,
+            |_, _: i32| -> Completion<u8, u8, (u64, i32)> {
+                panic!("a stopped component cannot complete its service")
+            }), None);
+        let row = services.rows.iter().find(|row| row.key == 19).unwrap();
+        match &row.phase {
+            Phase::Fenced { _parent, _step, _pump, _envelope } => {
+                assert_eq!(*_parent, "parent");
+                assert_eq!(*_step, Some(7));
+                assert_eq!(*_pump, Some(9));
+                assert_eq!(*_envelope, 0xE);
+            }
+            _ => panic!("the stopped service lost its exact owner"),
+        }
+        assert!(!services.has_drivable());
+        assert_eq!(services.take_reply(19), None);
+    }
+
+    #[test]
+    fn a_duplicate_wall_before_reply_intercepts_but_never_drives_the_original() {
+        let mut services = Services::new();
+        services.register(19, "first", 7, 9).unwrap();
+        let slot = services.reserve().unwrap();
+        let refused = services.register_reserved(slot, 19, "wall", 8, 10).unwrap_err();
+        assert_eq!(refused.reason, RegistrationRefusal::Duplicate);
+        assert!(services.quarantine_key(19));
+        assert_eq!(services.intercept(|key| key == 19, 0xE), Ok(19));
+        assert!(!services.has_drivable());
+        assert_eq!(services.take_reply(19), None);
+        let row = services.rows.iter().find(|row| row.key == 19).unwrap();
+        assert!(matches!(row.phase, Phase::Awaiting { .. }));
+    }
+
+    #[test]
+    fn a_duplicate_wall_after_reply_keeps_the_original_envelope() {
+        let mut services = intercepted(19, 9);
+        assert!(services.quarantine_key(19));
+        assert!(!services.has_drivable());
+        assert_eq!(services.take_reply(19), None);
+        let row = services.rows.iter().find(|row| row.key == 19).unwrap();
+        match &row.phase {
+            Phase::Awaiting { parent, step, pump, envelope } =>
+                assert_eq!((*parent, *step, *pump, *envelope), ("parent", 7, 9, 0xE)),
+            _ => panic!("quarantine lost the intercepted Reply"),
+        }
+    }
+
+    #[test]
+    fn a_duplicate_wall_during_completion_keeps_the_returned_answer() {
+        let mut services = intercepted(19, 0);
+        let pump = services.take_pump(19).unwrap();
+        assert_eq!(advance(pump), PumpProgress::Finished(0x10));
+        let step = services.finished(19).unwrap();
+        assert!(services.quarantine_key(19));
+        assert_eq!(services.settle(19, (1, i32::from(step))), None);
+        assert_eq!(services.take_reply(19), None);
+        let row = services.rows.iter().find(|row| row.key == 19).unwrap();
+        match &row.phase {
+            Phase::FencedReply { parent, envelope, reply } =>
+                assert_eq!((*parent, *envelope, *reply), ("parent", 0xE, (1, 7))),
+            _ => panic!("quarantine lost the completing answer"),
+        }
+    }
+
+    #[test]
+    fn a_moved_wall_step_fences_its_original_parent_and_reply_without_an_answer() {
+        let mut services = intercepted(23, 0);
+        let pump = services.take_pump(23).unwrap();
+        assert_eq!(advance(pump), PumpProgress::Finished(0x10));
+        let step = services.finished(23).unwrap();
+        assert_eq!(step, 7, "the caller moves the step into the wall owner");
+        assert!(services.fence_no_tail(23));
+        assert_eq!(services.take_reply(23), None);
+        let row = services.rows.iter().find(|row| row.key == 23).unwrap();
+        match &row.phase {
+            Phase::Fenced { _parent, _step, _pump, _envelope } => {
+                assert_eq!(*_parent, "parent");
+                assert_eq!(*_step, None);
+                assert_eq!(*_pump, None);
+                assert_eq!(*_envelope, 0xE);
+            }
+            _ => panic!("moved wall step released its original Reply"),
+        }
     }
 
     #[test]

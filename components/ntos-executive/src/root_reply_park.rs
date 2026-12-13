@@ -13,23 +13,38 @@ pub(crate) struct RootReplyPark {
 pub(crate) struct RootReplyReservation {
     park: RootReplyPark,
     lease: Option<nt_component_suspension::RootReplyReplacementLease>,
+    active_identity: nt_component_suspension::RootReplyIdentity,
+}
+
+/// A refusal has no pool effect and still carries the lease. An uncertain result has already
+/// changed the pool and must never hand that lease back as though it were cancellable.
+pub(crate) enum RootReplyReservationCommit {
+    Committed,
+    Refused(RootReplyReservation),
+    Uncertain,
 }
 
 impl RootReplyReservation {
     pub(crate) fn active(&self) -> u64 { self.park.active }
 
+    pub(crate) fn active_identity(&self)
+        -> nt_component_suspension::RootReplyIdentity
+    {
+        self.active_identity
+    }
+
     pub(crate) unsafe fn before_native() -> Option<Self> {
         let park = RootReplyPark::prepare()?;
+        let active_identity = wait_reply_pool_ref().find_cap(park.active)?;
         let lease = if let Some((index, cap)) = park.replacement {
             let pool = wait_reply_pool_mut();
-            let active = pool.find_cap(park.active)?;
             let replacement = pool.at(index)?;
             if replacement.cap() != cap { return None; }
-            Some(pool.reserve(active, replacement).ok()?)
+            Some(pool.reserve(active_identity, replacement).ok()?)
         } else {
             None
         };
-        Some(Self { park, lease })
+        Some(Self { park, lease, active_identity })
     }
 
     pub(crate) unsafe fn cancel_no_effects(self) -> bool {
@@ -39,20 +54,79 @@ impl RootReplyReservation {
         }
     }
 
-    pub(crate) unsafe fn commit(self) -> bool {
-        if REPLY_MAIN_SLOT.load(Ordering::Relaxed) != self.park.active { return false; }
+    /// The replacement was reserved only for a selector transition that never took place.
+    /// Cancelling that pure table reservation does not cancel the driver's native operation.
+    pub(crate) unsafe fn try_cancel_unused(self) -> Result<(), Self> {
         match self.lease {
-            Some(lease) => {
-                let Some((_, cap)) = self.park.replacement else { return false; };
-                if wait_reply_pool_mut().commit(lease).ok().map(|identity| identity.cap()) != Some(cap) {
-                    return false;
-                }
-                REPLY_MAIN_SLOT.store(cap, Ordering::Relaxed);
-                true
-            }
-            None => self.park.try_commit().is_ok(),
+            Some(lease) => if wait_reply_pool_mut().cancel_no_effects(lease).is_ok() {
+                Ok(())
+            } else {
+                Err(self)
+            },
+            None => Ok(()),
         }
     }
+
+    pub(crate) unsafe fn commit(self) -> bool {
+        matches!(self.try_commit(), RootReplyReservationCommit::Committed)
+    }
+
+    /// Keep the exact pre-effect lease with its semantic owner if the root selector changed
+    /// before publication. The caller must retain the returned reservation and withhold its
+    /// ordinary Reply; a failed transition is not permission to reuse either capability.
+    pub(crate) unsafe fn try_commit(self) -> RootReplyReservationCommit {
+        if REPLY_MAIN_SLOT.load(Ordering::Relaxed) != self.park.active {
+            return RootReplyReservationCommit::Refused(self);
+        }
+        if wait_reply_pool_ref().find_cap(self.park.active) != Some(self.active_identity) {
+            return RootReplyReservationCommit::Refused(self);
+        }
+        match self.lease {
+            Some(lease) => {
+                let Some((_, cap)) = self.park.replacement else {
+                    return RootReplyReservationCommit::Refused(self);
+                };
+                let identity = match wait_reply_pool_mut().commit(lease) {
+                    Ok(identity) => identity,
+                    // The pool's commit checks its exact lease and active state before writing.
+                    Err(_) => return RootReplyReservationCommit::Refused(self),
+                };
+                if identity.cap() != cap {
+                    return RootReplyReservationCommit::Uncertain;
+                }
+                REPLY_MAIN_SLOT.store(cap, Ordering::Relaxed);
+                RootReplyReservationCommit::Committed
+            }
+            None => if self.park.commit_prepared() {
+                RootReplyReservationCommit::Committed
+            } else {
+                RootReplyReservationCommit::Refused(self)
+            },
+        }
+    }
+}
+
+/// A different root Reply may receive unrelated work while a refused transfer retains its
+/// original Call. An active hosted Reply is still bound to its own Call, so it is not eligible.
+/// This samples only existing authority and never allocates or changes the Reply pool.
+pub(crate) unsafe fn current_receive_authority(
+    retained: nt_component_suspension::RootReplyIdentity,
+) -> Option<u64> {
+    let current = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
+    if current == 0 { return Some(0); }
+    let pool = wait_reply_pool_ref();
+    let identity = pool.find_cap(current)?;
+    if identity == retained
+        || pool.state(identity).ok() != Some(nt_component_suspension::RootReplySlotState::Used)
+        || runtime::owns_ingress_reply(current)
+        || runtime::owns_hosted_reply(current)
+        || spawn_hosts::query_component_reply_binding(
+            crate::executive_ingress::ROOT_THREAD_CAP, current)
+            != Ok(nt_component_suspension::ReplyBindingObservation::Free)
+    {
+        return None;
+    }
+    Some(current)
 }
 
 impl RootReplyPark {
@@ -97,21 +171,25 @@ impl RootReplyPark {
     /// refusal is checked before touching the pool or main slot, so the owner can keep the
     /// original Reply without a panic or an uncertain replacement.
     pub(crate) unsafe fn try_commit(self) -> Result<(), Self> {
+        if self.commit_prepared() { Ok(()) } else { Err(self) }
+    }
+
+    unsafe fn commit_prepared(&self) -> bool {
         if REPLY_MAIN_SLOT.load(Ordering::Relaxed) != self.active {
-            return Err(self);
+            return false;
         }
         let Some(active_identity) = wait_reply_pool_ref().find_cap(self.active) else {
-            return Err(self);
+            return false;
         };
         if wait_reply_pool_ref().state(active_identity).ok() != Some(
             nt_component_suspension::RootReplySlotState::Used)
         {
-            return Err(self);
+            return false;
         }
         match self.replacement {
             None => {
                 if !runtime::can_park_hosted_reply(self.active) {
-                    return Err(self);
+                    return false;
                 }
                 REPLY_MAIN_SLOT.store(0, Ordering::Relaxed);
             }
@@ -120,13 +198,13 @@ impl RootReplyPark {
                     identity.cap() == cap && wait_reply_pool_ref().state(identity).ok()
                         == Some(nt_component_suspension::RootReplySlotState::Free)
                 }) || runtime::owns_ingress_reply(cap) {
-                    return Err(self);
+                    return false;
                 }
-                if !wait_reply_pool_mark_used(index) { return Err(self); }
+                if !wait_reply_pool_mark_used(index) { return false; }
                 REPLY_MAIN_SLOT.store(cap, Ordering::Relaxed);
             }
         }
-        Ok(())
+        true
     }
 }
 

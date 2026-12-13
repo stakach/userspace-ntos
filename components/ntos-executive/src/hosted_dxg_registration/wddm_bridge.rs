@@ -299,6 +299,10 @@ pub(crate) unsafe fn service(
 pub(crate) enum WddmBridgeStep {
     Admission(WddmAdmission),
     Awaiting { finish: ExportFinish, tail: BridgeTail },
+    /// A stopped provider cannot produce an export result. Keep its physical parent and
+    /// the entire caller write-back in the service row's fenced tail, without a Reply.
+    Walled { _kept: component_scheduler::service_continuation::KeptPump,
+        _finish: ExportFinish, _tail: BridgeTail },
     Returned { result: Result<u64, i32>, tail: BridgeTail },
 }
 
@@ -330,7 +334,7 @@ impl WddmBridgeStep {
         match self {
             Self::Admission(admission) => admission.enter(),
             Self::Returned { result, tail } => tail.try_finish(result),
-            Self::Awaiting { .. } => WddmBridgeProgress::Fence(self),
+            Self::Awaiting { .. } | Self::Walled { .. } => WddmBridgeProgress::Fence(self),
         }
     }
 
@@ -464,13 +468,24 @@ impl WddmAdmission {
                 WddmBridgeProgress::Again(WddmBridgeStep::Awaiting { finish, tail },
                     turn.into_retained_pump()),
             ExportDispatch::Kept(KeptExport { kept, finish }) => {
-                let step = WddmBridgeStep::Awaiting { finish, tail };
                 match kept.into_continuing_pump() {
-                    Ok(pump) => WddmBridgeProgress::Again(step, pump),
-                    Err(kept) => {
-                        let _ = kept.fence();
-                        WddmBridgeProgress::Fence(step)
-                    }
+                    Ok(pump) => WddmBridgeProgress::Again(
+                        WddmBridgeStep::Awaiting { finish, tail }, pump),
+                    Err(kept) => match kept.into_walled_pump() {
+                        // The current service row already owns the intercepted Reply and
+                        // its step, so it can fence the whole stopped target directly.
+                        Ok(pump) => WddmBridgeProgress::Again(
+                            WddmBridgeStep::Awaiting { finish, tail }, pump),
+                        Err(kept) => match kept.fence() {
+                            component_scheduler::service_continuation::KeptFence::Result(_) =>
+                                WddmBridgeProgress::Fence(
+                                    WddmBridgeStep::Awaiting { finish, tail }),
+                            component_scheduler::service_continuation::KeptFence::Walled(kept) =>
+                                WddmBridgeProgress::Fence(WddmBridgeStep::Walled {
+                                    _kept: kept, _finish: finish, _tail: tail,
+                                }),
+                        },
+                    },
                 }
             }
         }

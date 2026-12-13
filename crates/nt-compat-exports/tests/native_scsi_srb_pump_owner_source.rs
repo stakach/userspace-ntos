@@ -10,7 +10,10 @@ fn scsi_owner_is_published_after_transfer_admission_and_retires_after_pump() {
     let claim = dispatch.find("SCSI_SRB_PUMP_OWNERS.claim(")
         .expect("RED: exact SCSI owner slot is claimed before provider pump");
     let enter = dispatch.find("scsi_srb_pump_timing.enter_pump()").unwrap();
-    let pump = dispatch.find("component_scheduler::hosted_component_pump_with_caller(&ch, caller)").unwrap();
+    let pump = dispatch.find("let pump = match (mode, scsi_srb_pump_owner.as_ref())")
+        .expect("the SCSI owner is supplied to the typed retained pump");
+    assert!(dispatch.contains("hosted_component_pump_observed_retained(")
+        && dispatch.contains("hosted_component_pump_with_caller_retained("));
     let retire = dispatch.find("drop(scsi_srb_pump_owner)")
         .expect("RED: exact owner slot must retire after the provider pump returns");
     let settle = dispatch.find("continuation.finish(out)").unwrap();

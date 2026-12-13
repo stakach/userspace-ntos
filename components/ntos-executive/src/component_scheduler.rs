@@ -332,6 +332,15 @@ impl PendingChildWorkRestore {
 pub(crate) enum HostedPumpRestore {
     Restored(crate::spawn_hosts::PumpResult),
     Unattributed(crate::spawn_hosts::PumpResult),
+    /// Physical Stop isolated the exact source, but its semantic dispatch and any parked
+    /// parent are still owned here. No retry, restore, completion, or Reply is authorized.
+    WallRetained {
+        result: crate::spawn_hosts::PumpResult,
+        parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
+        channel: crate::spawn_hosts::PumpChannel,
+        route: Option<nt_component_suspension::peer_registry::PeerRoute>,
+        caller: Option<nt_process::native_handle::NativeHandleCaller>,
+    },
     /// The outer caller owns the stopped pump result and move-only outer physical parent while
     /// root executes one retained child. Neither parent is restored on this stack.
     ChildWorkReady {
@@ -445,7 +454,8 @@ impl HostedPumpRestore {
             Self::NestedAcknowledgedWait(pending) if !pending.ready() =>
                 if lane_running() { Owner::Execution } else { Owner::ServiceWait },
             Self::Retained { retryable: true, .. } => Owner::NestedTicket,
-            Self::Retained { retryable: false, .. } | Self::ChildWorkQuarantined { .. } =>
+            Self::Retained { retryable: false, .. } | Self::ChildWorkQuarantined { .. }
+            | Self::WallRetained { .. } =>
                 Owner::Unretryable,
             _ => Owner::Unclassified,
         }
@@ -520,14 +530,15 @@ impl HostedPumpRestore {
     /// result is returned; a refused outer restore defers the running lane's reply until that
     /// parent is restored. An unfinished pump is waited for at root level; under a lane it is
     /// fenced, driven to the end of its dispatch, and its caller gets an uncertain result.
-    unsafe fn legacy(self) -> crate::spawn_hosts::PumpResult {
+    pub(super) unsafe fn legacy(self) -> crate::spawn_hosts::PumpResult {
         service_continuation::settle_without_step(self)
     }
 
     /// Whether an unfinished pump still holds a parked outer parent.
     fn has_outer_parent(&self) -> bool {
         match self {
-            Self::ChildWorkReady { parent, .. } | Self::ChildWorkQuarantined { parent, .. } =>
+            Self::ChildWorkReady { parent, .. } | Self::ChildWorkQuarantined { parent, .. }
+            | Self::WallRetained { parent, .. } =>
                 parent.is_some(),
             Self::ChildWorkPending(pending) => pending.parent.is_some(),
             Self::SchedulerYieldRetained(pending) => pending.entered.parent.is_some(),
@@ -542,7 +553,8 @@ impl HostedPumpRestore {
         &mut self,
     ) -> Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle> {
         match self {
-            Self::ChildWorkReady { parent, .. } | Self::ChildWorkQuarantined { parent, .. } =>
+            Self::ChildWorkReady { parent, .. } | Self::ChildWorkQuarantined { parent, .. }
+            | Self::WallRetained { parent, .. } =>
                 parent.take(),
             Self::ChildWorkPending(pending) => {
                 pending.outer_restored = true;
@@ -559,6 +571,7 @@ impl HostedPumpRestore {
         match self {
             Self::Restored(result) | Self::Unattributed(result)
             | Self::ChildWorkReady { result, .. } | Self::ChildWorkQuarantined { result, .. }
+            | Self::WallRetained { result, .. }
             | Self::Retained { result, .. } => *result,
             Self::ChildWorkPending(pending) => pending.result,
             Self::SchedulerYieldRetained(pending) => pending.entered.result,
@@ -568,32 +581,11 @@ impl HostedPumpRestore {
     }
 }
 
-pub(super) unsafe fn hosted_component_pump(
-    channel: &crate::spawn_hosts::PumpChannel,
-) -> crate::spawn_hosts::PumpResult {
-    hosted_component_pump_inner(channel, None, None).legacy()
-}
-
-pub(super) unsafe fn hosted_component_pump_with_caller(
-    channel: &crate::spawn_hosts::PumpChannel,
-    caller: nt_process::native_handle::NativeHandleCaller,
-) -> crate::spawn_hosts::PumpResult {
-    hosted_component_pump_inner(channel, Some(caller), None).legacy()
-}
-
 pub(super) unsafe fn hosted_component_pump_with_caller_retained(
     channel: &crate::spawn_hosts::PumpChannel,
     caller: nt_process::native_handle::NativeHandleCaller,
 ) -> HostedPumpRestore {
     hosted_component_pump_inner(channel, Some(caller), None)
-}
-
-pub(super) unsafe fn hosted_component_pump_observed(
-    channel: &crate::spawn_hosts::PumpChannel,
-    caller: Option<nt_process::native_handle::NativeHandleCaller>,
-    owner: &scsi_srb_pump_owner::ScsiSrbPumpOwnerClaim<'_, SCSI_SRB_PUMP_OWNER_SLOTS>,
-) -> crate::spawn_hosts::PumpResult {
-    hosted_component_pump_inner(channel, caller, Some(owner)).legacy()
 }
 
 /// Preserve the observed SCSI timeline while returning a typed suspended child-work result.
@@ -1119,7 +1111,7 @@ unsafe fn drive_entered_pump(
     // A semantic service can park the worker's exact Call before shared receive sees the wait.
     // The File owner already retains this invocation; attach the authenticated wait to its
     // receive-only continuation instead of treating the unfinished result as a fault wall.
-    if result.provider_wait_suspended() && result.provider_wait_request.is_none()
+    if result.provider_wait_suspended() && result.provider_wait_request().is_none()
         && channel.caps.parked_dispatch_yield && parent.is_none()
     {
         let parked = route.and_then(|route| runtime::dispatch(route).ok().and_then(|dispatch|
@@ -1257,6 +1249,13 @@ unsafe fn drive_entered_pump(
         }
         trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 6, Some(&result));
         trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 6, Some(&result));
+    }
+    if result.wall_label != 0 && !result.completed {
+        // The source was stopped by the shared ingress owner. A stopped TCB is not a
+        // semantic cancellation receipt, so even an already parked parent stays here.
+        return HostedPumpRestore::WallRetained {
+            result, parent, channel: *channel, route, caller,
+        };
     }
     trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 7, Some(&result));
     trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 7, Some(&result));

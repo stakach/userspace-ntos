@@ -89,7 +89,7 @@ fn refusal_storage_is_reserved_before_add_device_is_entered() {
         .find("driver_launch::call_add_device_for_bus_pdo_progress(")
         .expect("function AddDevice entry");
     assert!(reserve < enter);
-    let filter = body(PNP_START, "unsafe fn finish_add_device_for_devnode(");
+    let filter = body(PNP_START, "unsafe fn finish_upper_filter_driver_resolution(");
     let reserve = filter
         .find("let refusal = match AddDeviceRefusalSlot::reserve() {")
         .expect("upper-filter AddDevice reserves its refusal slot");

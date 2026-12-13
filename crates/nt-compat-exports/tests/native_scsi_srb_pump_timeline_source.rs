@@ -10,7 +10,7 @@ fn only_the_admitted_scsi_dispatch_passes_its_exact_claim_to_the_scheduler() {
     let enter = dispatch.find("scsi_srb_pump_timing.enter_pump()").unwrap();
     let observed_child = dispatch.find("component_scheduler::hosted_component_pump_observed_child_work(")
         .expect("suspend-aware SCSI dispatch must pass its exact claim to the scheduler");
-    let observed = dispatch.find("component_scheduler::hosted_component_pump_observed(")
+    let observed = dispatch.find("component_scheduler::hosted_component_pump_observed_retained(")
         .expect("synchronous SCSI dispatch must pass its exact claim to the scheduler");
     let retire = dispatch.find("drop(scsi_srb_pump_owner)").unwrap();
     assert!(claim < enter && enter < observed_child && observed_child < observed && observed < retire);
@@ -25,8 +25,8 @@ fn only_the_admitted_scsi_dispatch_passes_its_exact_claim_to_the_scheduler() {
         .expect("SCSI timing must include the resumed child-work interval");
     assert!(restored < exit,
         "SCSI timing must settle only after a completed or resumed pump restores its parent");
-    assert!(dispatch.contains("hosted_component_pump_with_caller(&ch, caller)"),
-        "non-SCSI dispatch keeps its original caller-bound pump");
+    assert!(dispatch.contains("hosted_component_pump_with_caller_retained(&ch, caller)"),
+        "non-SCSI dispatch keeps its caller-bound retained pump");
 }
 
 #[test]

@@ -1147,7 +1147,7 @@ unsafe fn observe_driver_entry_pump(
     (&mut *core::ptr::addr_of_mut!(ACTIVATIONS))
         .recipient_mut(caller)?
         .observe(attempt, *result, facts, status, current.reply_cap)?;
-    if let Some(request) = result.provider_wait_request {
+    if let Some(request) = result.provider_wait_request() {
         // No mechanism call or bank release separates observation, capture and retention.
         // Keep the lane Running and exclusive until owned runtime readiness admission.
         with_provider_process_manager(|pm| {

@@ -5261,8 +5261,8 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
         print_u64(pending.dispatch.dispatch_id); print_str(b"/");
         print_u64(pump.receive_yield().is_some() as u64); print_str(b"/");
         print_u64(pump.service_wait_yield.is_some() as u64); print_str(b"/");
-        print_u64(pump.provider_wait_request.map_or(0, |request| request.header.wait_id)); print_str(b"/");
-        print_u64((pump.provider_wait_suspended() && pump.provider_wait_request.is_none()) as u64);
+        print_u64(pump.provider_wait_request().map_or(0, |request| request.header.wait_id)); print_str(b"/");
+        print_u64((pump.provider_wait_suspended() && pump.provider_wait_request().is_none()) as u64);
         print_str(b"/"); print_u64(pump.lpc_wait_suspended as u64);
         print_str(b"/"); print_u64(pump.callback_suspended as u64);
         print_str(b"/"); print_u64(pump.completed as u64);
@@ -5299,7 +5299,7 @@ pub(crate) unsafe fn resume_suspended_provider_wait_component(
             ProviderWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32)
         }
         ResumePumpPause::ProviderWait => {
-            let request = pump.provider_wait_request.expect("classified provider wait");
+            let request = pump.provider_wait_request().expect("classified provider wait");
             if trace_handoff {
                 print_str(b"[nested-provider-snapshot] stage=begin old-wait/new-wait/dispatch=");
                 print_u64(wait_id); print_str(b"/"); print_u64(request.header.wait_id);
@@ -5453,7 +5453,7 @@ pub(crate) unsafe fn classify_ordinary_gui_copyout_result(
             })
         }
         PumpPause::ProviderWait => {
-            let request = pump.provider_wait_request.expect("classified provider wait");
+            let request = pump.provider_wait_request().expect("classified provider wait");
             ProviderWaitPumpCompletion::Reparked(PendingProviderWaitDispatch {
                 request, dispatch, client,
                 shared_resume: try_capture_exact_shared_resume_snapshot(dispatch, client),
@@ -5699,7 +5699,7 @@ pub(crate) unsafe fn resume_suspended_lpc_wait_component(
             return LpcWaitPumpCompletion::RetainedFailure(pending, 0xC000_000Du32 as i32);
         }
         ResumePumpPause::ProviderWait => {
-            let request = pump.provider_wait_request.expect("classified provider wait");
+            let request = pump.provider_wait_request().expect("classified provider wait");
             return LpcWaitPumpCompletion::ProviderReparked(PendingProviderWaitDispatch {
                 request,
                 dispatch: pending.dispatch,
@@ -6702,7 +6702,7 @@ pub(crate) unsafe fn complete_controlled_user_callback(
             pending, callback_token, callback_context,
         });
     }
-    if let Some(wait_request) = component.provider_wait_request {
+    if let Some(wait_request) = component.provider_wait_request() {
         let pending = PendingProviderWaitDispatch {
             request: wait_request,
             dispatch: dispatch_context,
@@ -9064,7 +9064,7 @@ unsafe fn win32k_dispatch_wide_observed_inner(
             capture_suspended_published_win32k_context(callback_client);
         }
         PumpPause::ProviderWait => {
-            let request = pr.provider_wait_request.expect("classified provider wait");
+            let request = pr.provider_wait_request().expect("classified provider wait");
             let (arg_snapshot_len, arg_snapshot) = capture_initial_arg_snapshot(ssn, completion_args);
             core::ptr::write(
                 core::ptr::addr_of_mut!(PROVIDER_WAIT_PENDING_DISPATCH),

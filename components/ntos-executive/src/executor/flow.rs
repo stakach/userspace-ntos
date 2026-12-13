@@ -463,6 +463,9 @@ pub(super) unsafe fn mark_wait_parked(
             b"all-live-waiting",
         )
         && !defer_quiesce_for_root_continuations(b"all-live-waiting")
+        && nt_handler.pending_driver_start_transfer.is_none()
+        && nt_handler.pending_start_driver_loads.iter()
+            .all(|slot| !matches!(slot, StartDriverLoadSlot::Pending(_)))
         && !driver_launch::native_disk_proof_hardware_irp_pending()
         && !driver_launch::active_relation_wal_retained()
         && root_maintenance_owner::next_ready_ticket().is_none()

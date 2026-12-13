@@ -154,7 +154,7 @@ pub(crate) unsafe fn service_hosted_driver_zw_load_driver(
     service_name: u64,
     badge: u64,
     reply_cap: u64,
-) -> i32 {
+) -> Option<i32> {
     hosted_zw_load_driver::service(channel, service_name, badge, reply_cap)
 }
 pub(crate) unsafe fn service_hosted_driver_zw_unload_driver(
@@ -162,7 +162,7 @@ pub(crate) unsafe fn service_hosted_driver_zw_unload_driver(
     service_name: u64,
     badge: u64,
     reply_cap: u64,
-) -> i32 {
+) -> Option<i32> {
     hosted_zw_load_driver::service_unload(channel, service_name, badge, reply_cap)
 }
 #[path = "hosted_image_paging.rs"]
@@ -205,7 +205,6 @@ pub(crate) mod hosted_dpc_transition_trace;
 pub(crate) use hosted_dpc_scheduler::{
     next_deadline as hosted_dpc_next_deadline, wake_due as hosted_dpc_wake_due,
 };
-use component_scheduler::hosted_component_pump;
 pub(crate) use component_scheduler::{
     ComponentSchedulerScope, SchedulerServiceRefusal, SchedulerYieldStep, scheduler_yield_step,
     retry_scheduler_yield_restore, drive_kept_pumps, intercept_service_reply, take_service_reply,
@@ -35400,10 +35399,13 @@ impl HostedProviderExportAdmission {
                 let step = ProviderExportStep::Awaiting { finish, tail };
                 match kept.into_continuing_pump() {
                     Ok(pump) => ProviderExportProgress::Again(step, pump),
-                    Err(kept) => {
-                        let _ = kept.fence();
-                        ProviderExportProgress::Fence(step)
-                    }
+                    Err(kept) => match kept.into_walled_pump() {
+                        Ok(pump) => ProviderExportProgress::Again(step, pump),
+                        Err(kept) => {
+                            let _ = kept.fence();
+                            ProviderExportProgress::Fence(step)
+                        }
+                    },
                 }
             }
             ProviderExportService::RootTurn { finish, turn, tail } =>
@@ -36235,12 +36237,12 @@ enum HostedComponentDispatchError {
     Status(i32),
     Wall(crate::spawn_hosts::PumpResult),
     /// The target is still running; its pump is kept in the callback chain (#420).
-    Kept,
+    Kept(provider_callback_continuation::KeptChain),
 }
 
 #[path = "hosted_provider_callback_continuation.rs"]
 mod provider_callback_continuation;
-pub(crate) use provider_callback_continuation::ProviderCallbackStep;
+pub(crate) use provider_callback_continuation::{ProviderCallbackProgress, ProviderCallbackStep};
 use provider_callback_continuation::{with_tail, CALLBACK_KEPT};
 
 type HostedProviderCallbackDispatcher<'a> = dyn FnMut(
@@ -36337,6 +36339,12 @@ unsafe fn dispatch_hosted_component_target(
         _ => return Err(HostedComponentDispatchError::Status(
             nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw())),
     };
+    let permit = match provider_callback_continuation::reserve_target() {
+        Ok(Some(permit)) => permit,
+        Ok(None) => return Err(HostedComponentDispatchError::Status(
+            nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw())),
+        Err(status) => return Err(HostedComponentDispatchError::Status(status)),
+    };
     let (ch, shared) = prepare_hosted_component_target(
         instance_index, inst, exec_code_va, target, args, stack_args,
     );
@@ -36345,8 +36353,8 @@ unsafe fn dispatch_hosted_component_target(
         InService::Finished(pr) => pr,
         // Its tails then wait for it.
         InService::Kept(kept) => {
-            if provider_callback_continuation::keep_target(kept, instance_index, shared) {
-                return Err(HostedComponentDispatchError::Kept);
+            if let Some(exact) = permit.keep_target(kept, instance_index, shared) {
+                return Err(HostedComponentDispatchError::Kept(exact));
             }
             return Err(HostedComponentDispatchError::Status(STATUS_UNSUCCESSFUL));
         }
@@ -36489,10 +36497,10 @@ unsafe fn dispatch_dependent_provider_callback(
             trace_hosted_provider_callback_wall(record, dependent_inst, pr);
             Err(STATUS_UNSUCCESSFUL)
         }
-        Err(HostedComponentDispatchError::Kept) => {
+        Err(HostedComponentDispatchError::Kept(exact)) => {
             // The refresh and wall mapping wait with the kept target.
             provider_callback_continuation::attach_core(
-                record, dependent_inst, dependent_binding, dependent_shared);
+                exact, record, dependent_inst, dependent_binding, dependent_shared);
             Err(CALLBACK_KEPT)
         }
     }
@@ -36700,7 +36708,7 @@ unsafe fn drain_hosted_work_queue_for_instance(
             // A queued target settles through finish_hosted_component_target, which never
             // keeps: only the provider-callback dispatcher does.
             QueuedComponentTargetProgress::Returned(
-                Err(HostedComponentDispatchError::Kept)) =>
+                Err(HostedComponentDispatchError::Kept(_))) =>
                 unreachable!("queued component target kept"),
             QueuedComponentTargetProgress::Returned(
                 Err(HostedComponentDispatchError::Status(status))) => {
@@ -38410,11 +38418,12 @@ unsafe fn hosted_provider_callback_device_binding(
 
 pub(crate) unsafe fn service_hosted_provider_callback(
     provider_channel: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
     callback_cookie: u64,
     arg0: u64,
     arg1: u64,
     arg2: u64,
-) -> u64 {
+) -> Option<u64> {
     let mut args = [0u64; HOSTED_PROVIDER_EXPORT_ARG_CAP];
     args[0] = arg0;
     args[1] = arg1;
@@ -38428,22 +38437,28 @@ pub(crate) unsafe fn service_hosted_provider_callback(
         );
         stack_index += 1;
     }
-    service_hosted_provider_callback_explicit(provider_channel, callback_cookie, args)
+    service_hosted_provider_callback_explicit(provider_channel, reply_cap, callback_cookie, args)
 }
 
 unsafe fn service_hosted_provider_callback_explicit(
     provider_channel: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
     callback_cookie: u64,
     args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-) -> u64 {
+) -> Option<u64> {
+    use component_scheduler::service_continuation::CallbackQuarantineSlot;
     let caller = match crate::provider_registry_caller::resolve(provider_channel) {
         Ok(caller) => caller,
-        Err(status) => return status as u64,
+        Err(status) => return Some(status as u64),
     };
     // Hold the continuation row before the dependent can be entered (#420).
     let slot = match component_scheduler::service_continuation::reserve_slot() {
         Ok(slot) => slot,
-        Err(status) => return hosted_provider_callback_failure(status),
+        Err(status) => return Some(hosted_provider_callback_failure(status)),
+    };
+    let quarantine = match CallbackQuarantineSlot::reserve(provider_channel, reply_cap) {
+        Ok(owner) => owner,
+        Err(status) => return Some(hosted_provider_callback_failure(status)),
     };
     let mut dispatch = provider_callback_continuation::callback_dispatcher(caller);
     let service = service_hosted_provider_callback_service(
@@ -38455,20 +38470,55 @@ unsafe fn service_hosted_provider_callback_explicit(
         true,
     );
     let pending = match service {
-        provider_callback_continuation::CallbackService::Replied(value) => return value,
+        provider_callback_continuation::CallbackService::Replied(value) => return Some(value),
         provider_callback_continuation::CallbackService::Kept(pending) => pending,
+        provider_callback_continuation::CallbackService::Walled(pending) => {
+            let (kept, step) = pending.into_step(caller);
+            return settle_provider_callback_registration(provider_channel, quarantine,
+                kept.register(slot, ServiceStep::ProviderCallback(step)));
+        }
     };
     // The dependent is still running while the provider lane stays parked. The step owns
     // every adapter tail, the dispatch context and the dependency lease, and replies the
     // true result.
     let (kept, step) = pending.into_step(caller);
-    match kept.register(slot, ServiceStep::ProviderCallback(step)) {
-        // The reply this returns is intercepted and never sent.
-        Ok(()) => nt_status::NtStatus::PENDING.raw() as u32 as u64,
-        Err((uncertain, step)) => match step {
-            ServiceStep::ProviderCallback(step) => step.complete(uncertain),
-            _ => unreachable!("provider callback step"),
-        },
+    settle_provider_callback_registration(provider_channel, quarantine,
+        kept.register(slot, ServiceStep::ProviderCallback(step)))
+}
+
+/// Only a registered exact intercept row permits a PENDING reply. Otherwise the stopped
+/// callback and original Reply move into the preallocated quarantine before returning None.
+unsafe fn settle_provider_callback_registration(
+    channel: &crate::spawn_hosts::PumpChannel,
+    quarantine: component_scheduler::service_continuation::CallbackQuarantineSlot,
+    registration: component_scheduler::service_continuation::ServiceRegistration,
+) -> Option<u64> {
+    use component_scheduler::service_continuation::{CallbackQuarantineOwner, ServiceRegistration};
+    match registration {
+        ServiceRegistration::Registered => Some(nt_status::NtStatus::PENDING.raw() as u32 as u64),
+        ServiceRegistration::WallUnregistered(kept, step) => {
+            quarantine.publish(channel, CallbackQuarantineOwner::Kept(kept, step));
+            None
+        }
+        ServiceRegistration::Refused(uncertain, ServiceStep::ProviderCallback(step)) => {
+            match step.complete(uncertain) {
+                ProviderCallbackProgress::Reply(value) => Some(value),
+                ProviderCallbackProgress::Again(step, pump) => {
+                    quarantine.publish(channel, CallbackQuarantineOwner::Pump(
+                        pump, ServiceStep::ProviderCallback(step)));
+                    None
+                }
+                ProviderCallbackProgress::Fence(step) => {
+                    quarantine.publish(channel, CallbackQuarantineOwner::Step(
+                        ServiceStep::ProviderCallback(step)));
+                    None
+                }
+            }
+        }
+        ServiceRegistration::Refused(_, step) => {
+            quarantine.publish(channel, CallbackQuarantineOwner::Step(step));
+            None
+        }
     }
 }
 
@@ -38488,6 +38538,9 @@ unsafe fn service_hosted_provider_callback_with_dispatch(
         // Keep mode is off, so no dispatch can be kept.
         provider_callback_continuation::CallbackService::Kept(_) =>
             unreachable!("returning provider callback was kept"),
+        // KeepScope(false) refuses a target before entry, so no wall owner can be made.
+        provider_callback_continuation::CallbackService::Walled(_) =>
+            unreachable!("IRQ callback cannot enter a kept target"),
     }
 }
 
@@ -45195,31 +45248,26 @@ unsafe fn begin_load_driver_checked(
         return Err(nt_status::NtStatus(0xC000_010Eu32 as i32)); // STATUS_IMAGE_ALREADY_LOADED
     }
 
+    // Reserve the post-entry continuation metadata before entering any native effect. A
+    // stopped DriverEntry must never be forced through an uncertain-result fallback because
+    // allocating its path failed after the provider was entered.
+    let mut rest_path = alloc::string::String::new();
+    rest_path.try_reserve_exact(driver_object_path.len())
+        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+    rest_path.push_str(driver_object_path);
+
     let Some(instance) = reserve_instance_slot() else {
         print_str(b"[driver-launch] instance reservation failed\n");
         return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
     };
 
-    let progress = match load_driver_reserved(fs, path, driver_object_path, instance, caller) {
+    let entered = match load_driver_reserved(fs, path, driver_object_path, instance, caller) {
         Ok(progress) => progress,
-        Err(status) => LoadProgress::Done(Err(status)),
+        Err(status) => EnteredLoadProgress {
+            progress: LoadProgress::Done(Err(status)), parent: None,
+        },
     };
-    Ok(PendingLoadRest::settle(progress, instance, driver_object_path))
-}
-
-/// Load one driver for a caller that owns no continuation: a root-level caller waits for the
-/// true result. A kept pump needs a lane's parked parent, which a root caller never has.
-pub(crate) unsafe fn load_driver(
-    fs: &Fat32,
-    path: &[u8],
-    class: DriverClass,
-    driver_object_path: &str,
-    caller: nt_process::native_handle::NativeHandleCaller,
-) -> Result<DriverComponent, nt_status::NtStatus> {
-    match begin_load_driver(fs, path, class, driver_object_path, caller) {
-        DriverLoad::Done(result) => result,
-        DriverLoad::Kept(pending) => Err(pending.fence()),
-    }
+    Ok(PendingLoadRest::settle(entered, instance, rest_path))
 }
 
 /// How a driver load ended for its caller.
@@ -45228,6 +45276,126 @@ pub(crate) enum DriverLoad {
     /// A pump of the load is still running while the calling lane is parked for it; the
     /// caller's service keeps [`PendingDriverLoad`].
     Kept(PendingDriverLoad),
+    /// A root turn retained a reinitialization callback after DriverEntry publication.
+    Pending(PendingDriverLoadReinit),
+    RootTurn(PendingDriverLoadRoot),
+    /// The true result is known, but its source parent and Reply remain parked for a
+    /// pre-reserved service tail to intercept and restore.
+    TerminalWithParent(PendingDriverLoadTerminal),
+}
+
+/// The syscall Reply owner retains an entered load or unload across a root turn. Its exact
+/// pump, native finish state and any parked parent stay move-only until a true result exists.
+#[must_use = "transfer to the syscall Reply owner before returning from native dispatch"]
+pub(crate) enum PendingDriverOperation {
+    Load(DriverLoad),
+    Unload(DriverUnload),
+}
+
+pub(crate) enum DriverOperationProgress {
+    Pending(PendingDriverOperation),
+    LoadDone(Result<DriverComponent, nt_status::NtStatus>),
+    UnloadDone(Result<(), nt_status::NtStatus>),
+}
+
+impl PendingDriverOperation {
+    pub(crate) fn try_load(
+        load: DriverLoad,
+    ) -> Result<Self, Result<DriverComponent, nt_status::NtStatus>> {
+        match load {
+            DriverLoad::Done(result) => Err(result),
+            pending => Ok(Self::Load(pending)),
+        }
+    }
+
+    pub(crate) fn try_unload(
+        unload: DriverUnload,
+    ) -> Result<Self, Result<(), nt_status::NtStatus>> {
+        match unload {
+            DriverUnload::Done(result) => Err(result),
+            pending => Ok(Self::Unload(pending)),
+        }
+    }
+
+    pub(crate) unsafe fn poll(self) -> DriverOperationProgress {
+        match self {
+            Self::Load(DriverLoad::RootTurn(pending)) => Self::settle_load(pending.resume()),
+            Self::Load(DriverLoad::Pending(pending)) => Self::settle_load(pending.resume()),
+            Self::Unload(DriverUnload::RootTurn(pending)) => Self::settle_unload(pending.resume()),
+            Self::Load(DriverLoad::Kept(pending)) if !pending.kept.is_wall() =>
+                Self::settle_load(pending.fence_once()),
+            Self::Unload(DriverUnload::Kept(pending)) if !pending.kept.is_wall() =>
+                Self::settle_unload(pending.fence_once()),
+            pending => DriverOperationProgress::Pending(pending),
+        }
+    }
+
+    unsafe fn settle_load(mut load: DriverLoad) -> DriverOperationProgress {
+        loop {
+            match load {
+                DriverLoad::Done(result) => return DriverOperationProgress::LoadDone(result),
+                DriverLoad::Kept(pending) if !pending.kept.is_wall() =>
+                    load = pending.fence_once(),
+                pending => return DriverOperationProgress::Pending(Self::Load(pending)),
+            }
+        }
+    }
+
+    unsafe fn settle_unload(unload: DriverUnload) -> DriverOperationProgress {
+        match unload {
+            DriverUnload::Done(result) => DriverOperationProgress::UnloadDone(result),
+            DriverUnload::Kept(pending) if !pending.kept.is_wall() =>
+                Self::settle_unload(pending.fence_once()),
+            pending => DriverOperationProgress::Pending(Self::Unload(pending)),
+        }
+    }
+}
+
+#[must_use = "retain the root DriverEntry pump until it returns"]
+pub(crate) struct PendingDriverLoadRoot {
+    turn: component_scheduler::service_continuation::RootTurnPump,
+    rest: PendingLoadRest,
+}
+
+#[must_use = "register the true result with its parked source Reply"]
+pub(crate) struct PendingDriverLoadTerminal {
+    result: Result<DriverComponent, nt_status::NtStatus>,
+    parent: crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
+}
+
+impl PendingDriverLoadTerminal {
+    pub(crate) fn into_parts(self) -> (
+        Result<DriverComponent, nt_status::NtStatus>,
+        crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
+    ) { (self.result, self.parent) }
+}
+
+impl PendingDriverLoadRoot {
+    pub(crate) unsafe fn resume(self) -> DriverLoad {
+        use component_scheduler::service_continuation::RootTurnProgress;
+        let Self { turn, rest } = self;
+        match turn.resume() {
+            RootTurnProgress::Finished(pr) | RootTurnProgress::Fenced(pr) => rest.finish(pr),
+            RootTurnProgress::Pending(turn) => DriverLoad::RootTurn(Self { turn, rest }),
+        }
+    }
+}
+
+#[must_use = "retain the load until its executing reinitialization callback returns"]
+pub(crate) struct PendingDriverLoadReinit {
+    component: DriverComponent,
+    pending: hosted_driver_reinitialization::PendingLoadReinit,
+    instance: usize,
+    driver_object_path: alloc::string::String,
+    parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
+}
+
+impl PendingDriverLoadReinit {
+    pub(crate) unsafe fn resume(self) -> DriverLoad {
+        let Self { component, pending, instance, driver_object_path, parent } = self;
+        PendingLoadRest::settle_with_parent(continue_reinit(component, pending.resume()), instance,
+            driver_object_path, parent)
+    }
 }
 
 #[must_use = "an entered DriverEntry is owed its finish"]
@@ -45237,16 +45405,14 @@ pub(crate) struct PendingDriverLoad {
 }
 
 impl PendingDriverLoad {
-    /// No service can keep this load: fence its pump and finish on the uncertain result.
-    unsafe fn fence(self) -> nt_status::NtStatus {
-        let mut pending = self;
-        loop {
-            let pr = pending.kept.fence();
-            match pending.rest.finish(pr) {
-                DriverLoad::Done(Ok(_)) => return nt_status::NtStatus::UNSUCCESSFUL,
-                DriverLoad::Done(Err(status)) => return status,
-                DriverLoad::Kept(next) => pending = next,
-            }
+    /// Fence an ordinary uncertain pump once. If the source was walled, keep the exact
+    /// pump and load tail instead of turning its Stop ACK into a terminal status.
+    unsafe fn fence_once(self) -> DriverLoad {
+        let Self { kept, rest } = self;
+        match kept.fence() {
+            component_scheduler::service_continuation::KeptFence::Result(pr) => rest.finish(pr),
+            component_scheduler::service_continuation::KeptFence::Walled(kept) =>
+                DriverLoad::Kept(Self { kept, rest }),
         }
     }
 }
@@ -45256,34 +45422,60 @@ pub(crate) struct PendingLoadRest {
     stage: LoadStage,
     instance: usize,
     driver_object_path: alloc::string::String,
+    parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
 }
 
 impl PendingLoadRest {
     unsafe fn settle(
-        progress: LoadProgress, instance: usize, driver_object_path: &str,
+        entered: EnteredLoadProgress, instance: usize,
+        driver_object_path: alloc::string::String,
+    ) -> DriverLoad {
+        Self::settle_with_parent(entered.progress, instance, driver_object_path, entered.parent)
+    }
+
+    unsafe fn settle_with_parent(
+        progress: LoadProgress, instance: usize, driver_object_path: alloc::string::String,
+        parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
     ) -> DriverLoad {
         match progress {
-            LoadProgress::Done(loaded) => DriverLoad::Done(rollback_failed_load(
-                instance, driver_object_path, loaded)),
-            LoadProgress::Kept(kept, stage) => {
-                let mut path = alloc::string::String::new();
-                if path.try_reserve_exact(driver_object_path.len()).is_err() {
-                    // Without its path the rest cannot be kept: finish on the uncertain result.
-                    let pr = kept.fence();
-                    return Self::settle(stage.finish(pr), instance, driver_object_path);
+            LoadProgress::Done(result) => match parent {
+                Some(parent) => DriverLoad::TerminalWithParent(PendingDriverLoadTerminal {
+                    result: rollback_failed_load(instance, &driver_object_path, result), parent,
+                }),
+                None => DriverLoad::Done(rollback_failed_load(instance, &driver_object_path, result)),
+            },
+            LoadProgress::Kept(kept, stage) => DriverLoad::Kept(PendingDriverLoad {
+                kept, rest: Self { stage, instance, driver_object_path, parent },
+            }),
+            LoadProgress::Pending(component, pending) => match parent {
+                Some(outer) => {
+                    let (kept, reinit, parent) = pending.attach_parent(outer);
+                    DriverLoad::Kept(PendingDriverLoad { kept, rest: Self {
+                        stage: LoadStage::Reinit(component, reinit), instance,
+                        driver_object_path, parent,
+                    } })
                 }
-                path.push_str(driver_object_path);
-                DriverLoad::Kept(PendingDriverLoad {
-                    kept, rest: Self { stage, instance, driver_object_path: path },
-                })
-            }
+                None => DriverLoad::Pending(PendingDriverLoadReinit {
+                    component, pending, instance, driver_object_path, parent: None,
+                }),
+            },
+            LoadProgress::RootTurn(turn, stage) => match parent {
+                Some(outer) => DriverLoad::Kept(PendingDriverLoad {
+                    kept: turn.attach_parent(outer), rest: Self {
+                        stage, instance, driver_object_path, parent: None,
+                    },
+                }),
+                None => DriverLoad::RootTurn(PendingDriverLoadRoot {
+                    turn, rest: Self { stage, instance, driver_object_path, parent: None },
+                }),
+            },
         }
     }
 
     /// Continue the load on the kept pump's true result.
     pub(crate) unsafe fn finish(self, pr: crate::spawn_hosts::PumpResult) -> DriverLoad {
-        let Self { stage, instance, driver_object_path } = self;
-        Self::settle(stage.finish(pr), instance, &driver_object_path)
+        let Self { stage, instance, driver_object_path, parent } = self;
+        Self::settle_with_parent(stage.finish(pr), instance, driver_object_path, parent)
     }
 }
 
@@ -45367,7 +45559,7 @@ unsafe fn load_driver_reserved(
     driver_object_path: &str,
     instance: usize,
     caller: nt_process::native_handle::NativeHandleCaller,
-) -> Result<LoadProgress, nt_status::NtStatus> {
+) -> Result<EnteredLoadProgress, nt_status::NtStatus> {
     let Some(win) = ExecVaWindow::try_for_instance(instance) else {
         print_str(b"[driver-launch] instance VA window exhausted inst=");
         print_u64(instance as u64);
@@ -46027,13 +46219,19 @@ unsafe fn load_driver_reserved(
     // A DriverEntry still running while the caller's lane is parked keeps that parent (#420):
     // the caller's service owns the rest of the load, and nothing is published or rolled back.
     let pr = match component_scheduler::service_continuation::settle_parked(pump, &mut parent) {
-        ServicePump::Kept(kept) => return Ok(LoadProgress::Kept(kept, LoadStage::DriverEntry(tail))),
+        ServicePump::Kept(kept) => return Ok(EnteredLoadProgress {
+            progress: LoadProgress::Kept(kept, LoadStage::DriverEntry(tail)), parent,
+        }),
         ServicePump::Finished(pr) | ServicePump::Fenced(pr) => pr,
-        ServicePump::RootTurn(turn) => turn.fence_unowned(),
+        ServicePump::RootTurn(turn) =>
+            return Ok(EnteredLoadProgress {
+                progress: LoadProgress::RootTurn(turn, LoadStage::DriverEntry(tail)), parent,
+            }),
     };
-    crate::spawn_hosts::shared_ingress::owner::runtime::nested::restore(&mut parent)
-        .map_err(|_| nt_status::NtStatus::UNSUCCESSFUL)?;
-    Ok(tail.finish(pr))
+    // Reinitialization is part of this load. Keep the caller's parent parked until the
+    // callback actually finishes; restoring it here would let ZwLoadDriver reply while a
+    // freshly entered callback is physically stopped behind a wall.
+    Ok(EnteredLoadProgress { progress: tail.finish(pr), parent })
 }
 
 /// Everything a load needs once its DriverEntry pump has returned (#420).
@@ -46056,6 +46254,16 @@ pub(crate) enum LoadProgress {
     Done(Result<DriverComponent, nt_status::NtStatus>),
     /// A pump of this load is still running while the calling lane is parked for it.
     Kept(component_scheduler::service_continuation::KeptPump, LoadStage),
+    Pending(DriverComponent, hosted_driver_reinitialization::PendingLoadReinit),
+    RootTurn(component_scheduler::service_continuation::RootTurnPump, LoadStage),
+}
+
+/// The first DriverEntry slice alone may still hold its original source parent. Subsequent
+/// reinit/continuation slices use `LoadProgress`, so another parent cannot be introduced by
+/// a later `PendingLoadRest::finish`.
+struct EnteredLoadProgress {
+    progress: LoadProgress,
+    parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
 }
 
 /// Which pump of the load is kept.
@@ -46083,6 +46291,8 @@ unsafe fn continue_reinit(
         hosted_driver_reinitialization::ReinitRun::Done(Err(status)) => LoadProgress::Done(Err(status)),
         hosted_driver_reinitialization::ReinitRun::Kept(kept, reinit) =>
             LoadProgress::Kept(kept, LoadStage::Reinit(dc, reinit)),
+        hosted_driver_reinitialization::ReinitRun::Pending(pending) =>
+            LoadProgress::Pending(dc, pending),
     }
 }
 
@@ -75816,6 +76026,8 @@ pub(crate) enum ProjectionDispatch {
     Done(Result<u64, nt_status::NtStatus>),
     /// Still running while the calling lane (or the step continuing for it) is parked.
     Kept(component_scheduler::service_continuation::KeptPump, ProjectionFinish),
+    /// The root turn retains the entered projection and its exact finish state.
+    Pending(PendingProjectionControl),
 }
 
 /// What a projection control needs once its kept pump has returned.
@@ -75855,7 +76067,8 @@ pub(crate) unsafe fn begin_device_projection_control(
     match component_scheduler::service_continuation::settle(pump) {
         ServicePump::Finished(pr) | ServicePump::Fenced(pr) => ProjectionDispatch::Done(finish.after(pr)),
         ServicePump::Kept(kept) => ProjectionDispatch::Kept(kept, finish),
-        ServicePump::RootTurn(turn) => ProjectionDispatch::Done(finish.after(turn.fence_unowned())),
+        ServicePump::RootTurn(turn) => ProjectionDispatch::Pending(PendingProjectionControl {
+            pump: PendingProjectionPump::Root(turn), index, sh }),
     }
 }
 
@@ -75868,21 +76081,53 @@ pub(crate) enum ProjectionControl {
 
 #[must_use = "an entered projection control is owed its finish"]
 pub(crate) struct PendingProjectionControl {
-    turn: component_scheduler::service_continuation::RootTurnPump,
+    pump: PendingProjectionPump,
     index: usize,
     sh: u64,
 }
 
+enum PendingProjectionPump {
+    Root(component_scheduler::service_continuation::RootTurnPump),
+    Wall(component_scheduler::service_continuation::KeptPump),
+}
+
 impl PendingProjectionControl {
+    /// A load kept its caller parked while a root reinitialization turn was entered. Move
+    /// that parent into the callback's service continuation before the caller can reply.
+    pub(crate) fn attach_parent(
+        self,
+        parent: crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
+    ) -> (component_scheduler::service_continuation::KeptPump, ProjectionFinish,
+        Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>) {
+        let Self { pump, index, sh } = self;
+        match pump {
+            PendingProjectionPump::Root(turn) =>
+                (turn.attach_parent(parent), ProjectionFinish { index, sh }, None),
+            PendingProjectionPump::Wall(kept) =>
+                (kept, ProjectionFinish { index, sh }, Some(parent)),
+        }
+    }
+    pub(crate) fn is_wall(&self) -> bool {
+        match &self.pump {
+            PendingProjectionPump::Root(turn) => turn.is_wall(),
+            PendingProjectionPump::Wall(kept) => kept.is_wall(),
+        }
+    }
     /// Continue once from a root turn: the true result once the dispatch has returned.
     pub(crate) unsafe fn resume(self) -> ProjectionControl {
         use component_scheduler::service_continuation::RootTurnProgress as Progress;
-        let Self { turn, index, sh } = self;
+        let Self { pump, index, sh } = self;
+        let turn = match pump {
+            PendingProjectionPump::Root(turn) => turn,
+            PendingProjectionPump::Wall(kept) => return ProjectionControl::Pending(
+                PendingProjectionControl { pump: PendingProjectionPump::Wall(kept), index, sh }),
+        };
         match turn.resume() {
             Progress::Finished(pr) | Progress::Fenced(pr) =>
                 ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
             Progress::Pending(turn) =>
-                ProjectionControl::Pending(PendingProjectionControl { turn, index, sh }),
+                ProjectionControl::Pending(PendingProjectionControl {
+                    pump: PendingProjectionPump::Root(turn), index, sh }),
         }
     }
 }
@@ -75910,7 +76155,8 @@ pub(crate) unsafe fn dispatch_device_projection_control_at_root(
         Progress::Finished(pr) | Progress::Fenced(pr) =>
             ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
         Progress::Pending(turn) =>
-            ProjectionControl::Pending(PendingProjectionControl { turn, index, sh }),
+            ProjectionControl::Pending(PendingProjectionControl {
+                pump: PendingProjectionPump::Root(turn), index, sh }),
     }
 }
 
@@ -75935,10 +76181,16 @@ pub(crate) unsafe fn dispatch_device_projection_control_retained(
     match component_scheduler::service_continuation::settle(pump) {
         ServicePump::Finished(pr) | ServicePump::Fenced(pr) =>
             ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
-        ServicePump::Kept(kept) =>
-            ProjectionControl::Done(finish_device_projection_control(index, sh, kept.fence())),
+        ServicePump::Kept(kept) => match kept.fence() {
+            component_scheduler::service_continuation::KeptFence::Result(pr) =>
+                ProjectionControl::Done(finish_device_projection_control(index, sh, pr)),
+            component_scheduler::service_continuation::KeptFence::Walled(kept) =>
+                ProjectionControl::Pending(PendingProjectionControl {
+                    pump: PendingProjectionPump::Wall(kept), index, sh }),
+        },
         ServicePump::RootTurn(turn) =>
-            ProjectionControl::Pending(PendingProjectionControl { turn, index, sh }),
+            ProjectionControl::Pending(PendingProjectionControl {
+                pump: PendingProjectionPump::Root(turn), index, sh }),
     }
 }
 
@@ -75955,6 +76207,9 @@ unsafe fn create_hosted_pdo_projection(
         Some(service) if provider_callback_continuation::keeps() => service,
         _ => return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST),
     };
+    let permit = provider_callback_continuation::reserve_target()
+        .map_err(nt_status::NtStatus)?
+        .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     let (ch, sh) = prepare_device_projection_control_for_instance(
         projection_instance, 0, FSD_DISPATCH_CREATE_PDO_PROJECTION, 0, 0, false, None,
     )?;
@@ -75962,7 +76217,7 @@ unsafe fn create_hosted_pdo_projection(
     match component_scheduler::service_continuation::settle_in_service(&service, pump) {
         InService::Finished(pr) =>
             finish_pdo_projection(finish_device_projection_control(projection_instance, sh, pr)),
-        InService::Kept(kept) => if provider_callback_continuation::keep_pdo_projection(
+        InService::Kept(kept) => if permit.keep_pdo_projection(
             kept, projection_instance, sh)
         {
             Err(nt_status::NtStatus(CALLBACK_KEPT))
@@ -79094,34 +79349,49 @@ unsafe fn dispatch_prepared_hosted_pnp_start(
     }
 }
 
-/// Route SCM/native driver stop through the live hosted driver's real `DriverUnload`, then remove
-/// canonical I/O Manager records and Object Manager namespace entries. A root-level caller
-/// waits for an unfinished `DriverUnload` and gets its true result.
-pub(crate) unsafe fn unload_driver_by_name(
-    driver_object_path: &str,
-) -> Result<(), nt_status::NtStatus> {
-    match begin_driver_unload(driver_object_path) {
-        DriverUnload::Done(result) => result,
-        // Only a lane's service can keep the continuation; this caller has none.
-        DriverUnload::Kept(pending) => {
-            let _ = pending.kept.fence();
-            Err(nt_status::NtStatus::UNSUCCESSFUL)
-        }
-    }
-}
-
 /// How a driver stop ended for its caller.
 pub(crate) enum DriverUnload {
     Done(Result<(), nt_status::NtStatus>),
     /// `DriverUnload` is still running while the calling lane is parked for it. The I/O
     /// Manager stays `UnloadRequested`; the caller's service keeps [`PendingDriverUnload`].
     Kept(PendingDriverUnload),
+    RootTurn(PendingDriverUnloadRoot),
+}
+
+#[must_use = "retain the entered DriverUnload pump until it returns"]
+pub(crate) struct PendingDriverUnloadRoot {
+    turn: component_scheduler::service_continuation::RootTurnPump,
+    finish: DriverUnloadFinish,
+}
+
+impl PendingDriverUnloadRoot {
+    pub(crate) unsafe fn resume(self) -> DriverUnload {
+        use component_scheduler::service_continuation::RootTurnProgress;
+        let Self { turn, finish } = self;
+        match turn.resume() {
+            RootTurnProgress::Finished(pr) | RootTurnProgress::Fenced(pr) =>
+                DriverUnload::Done(finish.after_callback(pr)),
+            RootTurnProgress::Pending(turn) => DriverUnload::RootTurn(Self { turn, finish }),
+        }
+    }
 }
 
 #[must_use = "an entered DriverUnload is owed its finish"]
 pub(crate) struct PendingDriverUnload {
     pub(crate) kept: component_scheduler::service_continuation::KeptPump,
     pub(crate) finish: DriverUnloadFinish,
+}
+
+impl PendingDriverUnload {
+    unsafe fn fence_once(self) -> DriverUnload {
+        let Self { kept, finish } = self;
+        match kept.fence() {
+            component_scheduler::service_continuation::KeptFence::Result(pr) =>
+                DriverUnload::Done(finish.after_callback(pr)),
+            component_scheduler::service_continuation::KeptFence::Walled(kept) =>
+                DriverUnload::Kept(Self { kept, finish }),
+        }
+    }
 }
 
 /// Everything the stop needs after `DriverUnload` returns.
@@ -79218,7 +79488,7 @@ unsafe fn begin_driver_unload_inner(
                     Ok(DriverUnload::Kept(PendingDriverUnload { kept, finish })),
                 // NtUnloadDriver has no retained guest-reply owner for a root turn yet.
                 Ok(component_scheduler::service_continuation::ServicePump::RootTurn(turn)) =>
-                    Ok(DriverUnload::Done(finish.after_callback(turn.fence_unowned()))),
+                    Ok(DriverUnload::RootTurn(PendingDriverUnloadRoot { turn, finish })),
             }
         }
         nt_io_manager::DriverUnloadState::UnloadRequested => {
@@ -79920,6 +80190,20 @@ pub(super) struct FileIrpPumpContinuation {
     trace_dispatch: bool,
     ready_for_child: bool,
     child_step: Option<crate::service_sec_image::NestedChildStep>,
+}
+
+/// Synchronous internal File controls have no polling row. A stopped component keeps the
+/// entire entered invocation here, including transfer, Reply, caller, route and parent.
+static mut WALLED_FILE_PUMPS: Vec<FileIrpPumpContinuation> = Vec::new();
+
+unsafe fn retain_unowned_file_wall(continuation: FileIrpPumpContinuation) {
+    let walled = &mut *core::ptr::addr_of_mut!(WALLED_FILE_PUMPS);
+    if walled.try_reserve(1).is_ok() {
+        walled.push(continuation);
+    } else {
+        // Dropping the continuation could restore a parent and free its transfer lease.
+        core::mem::forget(continuation);
+    }
 }
 
 impl FileIrpPumpContinuation {
@@ -80975,12 +81259,23 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                     &ch, caller),
             })
         }
-        (None, Some(owner)) =>
-            component_scheduler::HostedPumpRestore::Restored(
-                component_scheduler::hosted_component_pump_observed(&ch, Some(caller), owner)),
-        (None, None) =>
-            component_scheduler::HostedPumpRestore::Restored(
-                component_scheduler::hosted_component_pump_with_caller(&ch, caller)),
+        (None, Some(owner)) => {
+            let pump = component_scheduler::hosted_component_pump_observed_retained(
+                &ch, Some(caller), owner);
+            if matches!(pump, component_scheduler::HostedPumpRestore::WallRetained { .. }) {
+                pump
+            } else {
+                component_scheduler::HostedPumpRestore::Restored(pump.legacy())
+            }
+        }
+        (None, None) => {
+            let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
+            if matches!(pump, component_scheduler::HostedPumpRestore::WallRetained { .. }) {
+                pump
+            } else {
+                component_scheduler::HostedPumpRestore::Restored(pump.legacy())
+            }
+        }
     };
     drop(scsi_srb_pump_owner);
     let ready_for_child =
@@ -81027,7 +81322,15 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         crate::driver_launch::trace_port_connect_handoff_probe(
             61, &ch, u64::from(continuation.child_work_ready()),
         );
-        *yielded.expect("child-work handoff requires a File owner").0 = Some(continuation);
+        if let Some((slot, _)) = yielded {
+            *slot = Some(continuation);
+        } else {
+            // Synchronous controls have no File row. Keep their entire semantic dispatch,
+            // transfer and parked parent in the wall quarantine instead of finishing it.
+            debug_assert!(matches!(continuation.pump,
+                Some(component_scheduler::HostedPumpRestore::WallRetained { .. })));
+            retain_unowned_file_wall(continuation);
+        }
         crate::driver_launch::trace_port_connect_handoff_probe(62, &ch, dispatch_seq);
         return None;
     }
