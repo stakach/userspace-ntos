@@ -646,6 +646,11 @@ use callback_wait_retention::{admit_callback_wait, RetainedCallbackWait};
 
 const COMPONENT_SUSPENSION_MAX_DEPTH: usize = 64;
 const COMPONENT_EXECUTION_LANE_CAPACITY: usize = 256;
+#[path = "initial_component_wait_probe.rs"]
+mod initial_component_wait_probe;
+pub(crate) use initial_component_wait_probe::{sample_initial_component_wait,
+    sample_precommit_initial_wait};
+
 static mut PROVIDER_WAIT_ARBITER: nt_provider_wait::ProviderDispatcherWaitArbiter<
     crate::exec_handler::ProviderDispatcherLease,
 > = nt_provider_wait::ProviderDispatcherWaitArbiter::new();

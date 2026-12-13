@@ -10,8 +10,9 @@ use nt_user_host::startup_thread_sample::{exact_extra_sample, StartupThreadSampl
 
 const INTERVAL_100NS: u64 = 10 * 10_000_000;
 const SAMPLES_PER_ROLE: u64 = 60;
-const ROLES: [(nt_exe_image::HostedProcessRole, &[u8]); 4] = [
+const ROLES: [(nt_exe_image::HostedProcessRole, &[u8]); 5] = [
     (nt_exe_image::HostedProcessRole::InteractiveLogon, b"winlogon"),
+    (nt_exe_image::HostedProcessRole::InteractiveShellBootstrap, b"userinit"),
     (nt_exe_image::HostedProcessRole::ServiceControlManager, b"services"),
     (nt_exe_image::HostedProcessRole::LocalSecurityAuthority, b"lsass"),
     (nt_exe_image::HostedProcessRole::NativeSession, b"smss"),
@@ -120,6 +121,15 @@ unsafe fn sample_role(
             sample_winlogon_code_context(handler_ptr, target, process, binding, lifetime,
                 ordinal, &regs, b"main");
         }
+    }
+    if matches!(role, nt_exe_image::HostedProcessRole::InteractiveLogon
+        | nt_exe_image::HostedProcessRole::InteractiveShellBootstrap)
+    {
+        service_sec_image::sample_initial_component_wait(handler, target, binding, Some(lifetime),
+            ordinal, label);
+    }
+    if matches!(role, nt_exe_image::HostedProcessRole::InteractiveLogon) {
+        service_sec_image::sample_precommit_initial_wait(handler, binding, ordinal);
     }
     win32k_glue::trace_hosted_tcb_debug_state(b"startup-readiness-sample", binding.tcb, 0);
 }
