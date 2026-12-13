@@ -194,6 +194,9 @@ static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
 static BUSY_WIN32K_RETAIN_COUNT: AtomicU64 = AtomicU64::new(0);
 static WIN32K_PREENTRY_REFUSAL_COUNT: AtomicU64 = AtomicU64::new(0);
 static QUERY_VALUE_CALL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+// The nested AddDevice startup can admit its last SMSS QueryValue after the first 64
+// lifecycle records. Keep the ordinary stages through that window, then sample sparsely.
+const QUERY_VALUE_CALL_TRACE_PREFIX: u64 = 128;
 
 /// Diagnostic-only observation of the original hosted Call at a native syscall boundary.
 /// This never supplies Reply authority: the row and its admission key stay with CALLS.
@@ -203,7 +206,7 @@ fn trace_query_value_row(stage: &[u8], row: &HostedCall, detail: u64) {
         || call.message().registers()[0] != crate::SSN_NT_QUERY_VALUE_KEY
     { return }
     let count = QUERY_VALUE_CALL_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    if count > 64 && !count.is_power_of_two() { return }
+    if count > QUERY_VALUE_CALL_TRACE_PREFIX && !count.is_power_of_two() { return }
     print_str(b"[query-value-call] stage/count/pi/pid/tid/badge/tcb/seq/reply/delivered/ack/completion/receive/deferred/detail=");
     print_str(stage);
     for value in [
@@ -229,7 +232,7 @@ pub(crate) unsafe fn trace_query_value_call(stage: &[u8], badge: u64, reply: u64
         trace_query_value_row(stage, row, detail);
     } else {
         let count = QUERY_VALUE_CALL_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-        if count <= 64 || count.is_power_of_two() {
+        if count <= QUERY_VALUE_CALL_TRACE_PREFIX || count.is_power_of_two() {
             print_str(b"[query-value-call] stage/count/badge/reply/detail=missing/");
             print_u64(count);
             print_str(b"/"); print_u64(badge);
