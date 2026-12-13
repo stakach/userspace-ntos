@@ -2567,14 +2567,7 @@ unsafe fn reply_hosted_inner(
         trace_query_value_row(b"reply-ack", row, words[0]);
     }
     trace_query_value_row(b"settle-enter", row, words[0]);
-    let query_trace = query_value_settle_trace(row);
-    let finished = finish_acknowledged_with_trace(row, query_trace);
-    if let Some(key) = query_trace {
-        trace_query_value_settlement(
-            b"settle-return", key, 0, 0, u64::from(finished.is_ok()), finished.is_err(),
-        );
-    }
-    finished?;
+    finish_acknowledged(row)?;
     Ok(if newly_acknowledged {
         key.map_or(HostedReplyTimingReceipt::Unverified,
             HostedReplyTimingReceipt::NewlyAcknowledged)
@@ -2660,12 +2653,6 @@ pub(crate) unsafe fn finish_deferred_processor_query(
 
 unsafe fn finish_acknowledged(row: &mut HostedCall) -> Result<(), Error> {
     let query_trace = query_value_settle_trace(row);
-    finish_acknowledged_with_trace(row, query_trace)
-}
-
-unsafe fn finish_acknowledged_with_trace(
-    row: &mut HostedCall, query_trace: Option<QueryValueSettleTrace>,
-) -> Result<(), Error> {
     let original = row.call.as_ref().map(|call| (call.admission_sequence(), call.reply()));
     let receive = settling_receive(&mut row.receive_settlement)?;
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
@@ -2726,6 +2713,9 @@ unsafe fn finish_acknowledged_with_trace(
     });
     if let Some((parent, child, trace_owner)) = trace {
         crate::win32k_glue::trace_receive_phase(b"child-ack-free", parent, child, trace_owner);
+    }
+    if let Some(key) = query_trace {
+        trace_query_value_settlement(b"settle-return", key, 0, 0, 1, false);
     }
     Ok(())
 }
