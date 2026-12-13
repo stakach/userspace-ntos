@@ -138,7 +138,7 @@ pub(super) fn prepare_boot_directory_security(
                 )
             } else if entry.name().eq_ignore_ascii_case(b"security") {
                 nt_security::assign_security_directory_security(&subject, &mut audit)
-            } else if [b"objecttypes".as_slice(), b"driver", b"filesystem", b"windows"]
+            } else if [b"objecttypes".as_slice(), b"driver", b"filesystem", b"windows", b"kernelobjects"]
                 .iter().any(|name| entry.name().eq_ignore_ascii_case(name)) {
                 nt_security::assign_directory_security(
                     &subject,
@@ -174,6 +174,46 @@ pub(super) fn prepare_boot_directory_security(
             });
         }
         Ok(records)
+    })();
+    captured.release(tokens)?;
+    result
+}
+
+/// Seed the permanent ReactOS-compatible null-handle object from the same captured boot
+/// subject and its exact parent directory descriptor. Named opens use this descriptor.
+pub(super) fn prepare_boot_default_keyed_event_security(
+    pm: &nt_process::ProcessManager,
+    tokens: &mut nt_security::TokenStore,
+    namespace: &[ObjEntry],
+    directories: &[DirectorySecurityRecord],
+) -> Result<Vec<(u64, Vec<u8>)>, u32> {
+    let _durable = allocator::enter_durable();
+    let event = namespace.iter().find(|entry|
+        entry.kind == OBJ_KIND_KEYED_EVENT
+            && entry.name() == nt_user_host::keyed_event::DEFAULT_KEYED_EVENT_LEAF
+            && entry.permanent
+            && namespace.get(entry.parent).is_some_and(|parent|
+                parent.parent == 0 && parent.name() == b"KernelObjects"))
+        .ok_or(0xC000_0008u32)?;
+    let parent = namespace.get(event.parent).ok_or(0xC000_0008u32)?;
+    let parent_descriptor = directories.iter()
+        .find(|record| record.identity == parent.identity)
+        .ok_or(0xC000_0008u32)?;
+    let identity = pm.initial_system_identity().ok_or(0xC000_0008u32)?;
+    if !pm.validate_initial_system_caller(identity) { return Err(0xC000_0008); }
+    let primary = pm.process_primary_token(identity.process_id()).ok_or(0xC000_007Cu32)?;
+    let client = pm.thread_impersonation(identity.thread_id()).map(|context|
+        nt_security::SubjectClientIdentity { token: context.token, level: context.level });
+    let mut captured = nt_security::CapturedSubjectContext::capture(
+        tokens, primary, client, u64::from(identity.process_id()))?;
+    let result = (|| {
+        let subject = captured.resolve(tokens)?;
+        let mut audit = nt_security::SecurityAssignmentAudit::default();
+        let descriptor = nt_security::assign_keyed_event_security(
+            &subject, None, Some(&parent_descriptor.descriptor),
+            nt_security::ProcessorMode::KernelMode, &mut audit)?;
+        assignment_audit(audit);
+        Ok(alloc::vec![(event.identity, descriptor)])
     })();
     captured.release(tokens)?;
     result

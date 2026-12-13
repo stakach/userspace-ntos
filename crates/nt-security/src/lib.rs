@@ -28,6 +28,7 @@ mod file_object_security;
 mod port;
 mod ps_security;
 mod job_object_security;
+mod keyed_event_object_security;
 mod duplicate_access;
 pub mod raw_rtl;
 mod section_security;
@@ -114,6 +115,8 @@ pub use duplicate_access::{
     DuplicateAccess, DuplicateSecurity, FILE_GENERIC_MAPPING,
 };
 pub use job_object_security::{assign_job_security, authorize_job_open, JOB_GENERIC_MAPPING};
+pub use keyed_event_object_security::{assign_keyed_event_security, authorize_keyed_event_open,
+    KEYED_EVENT_GENERIC_MAPPING};
 pub use ps_security::{
     assign_process_security, assign_thread_security, authorize_process_open, authorize_thread_open,
     PROCESS_GENERIC_MAPPING, THREAD_GENERIC_MAPPING,

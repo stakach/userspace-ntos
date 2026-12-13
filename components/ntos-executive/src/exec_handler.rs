@@ -1508,6 +1508,10 @@ fn trace_handle_object_for(nt: &ExecNtHandler, handle: u64) {
             print_str(b"event id=0x");
             print_hex_u64(id.0);
         }
+        Some(nt_process::HandleObject::KeyedEvent(identity)) => {
+            print_str(b"keyed-event identity=0x");
+            print_hex_u64(identity);
+        }
         Some(nt_process::HandleObject::Opaque(tag)) => {
             print_str(b"opaque tag=0x");
             print_hex_u64(tag);
@@ -3517,6 +3521,7 @@ pub(super) fn build_initial_object_namespace() -> ObjectNamespace {
         b"Driver",
         b"FileSystem",
         b"Security",
+        b"KernelObjects",
     ] {
         v.push_dir(d, 0, true).expect("initial object directory");
     }
@@ -3526,6 +3531,11 @@ pub(super) fn build_initial_object_namespace() -> ObjectNamespace {
         .expect("initial WindowStations directory");
     v.push_symlink(b"DosDevices", 0, b"\\??", true)
         .expect("initial DosDevices alias");
+    let kernel_objects = v.iter().position(|entry| entry.name() == b"KernelObjects")
+        .expect("initial KernelObjects directory");
+    v.push_kind(nt_user_host::keyed_event::DEFAULT_KEYED_EVENT_LEAF,
+        kernel_objects, OBJ_KIND_KEYED_EVENT, &[], true)
+        .expect("permanent default keyed event");
     v
 }
 
@@ -4318,6 +4328,9 @@ impl ExecNtHandler {
         let directory_security = directory_security::prepare_boot_directory_security(
             &pm, &mut token_store, &obj_ns, directory_protection_mode,
         ).expect("initialize exact core directory security from bootstrap subject");
+        let keyed_event_security = directory_security::prepare_boot_default_keyed_event_security(
+            &pm, &mut token_store, &obj_ns, &directory_security,
+        ).expect("initialize permanent default keyed event security");
         macro_rules! write_field {
             ($field:ident, $value:expr) => {
                 unsafe {
@@ -4375,6 +4388,7 @@ impl ExecNtHandler {
         write_field!(events, events);
         write_field!(event_objects, event_objects);
         write_field!(named_event_security, Vec::new());
+        write_field!(keyed_event_security, keyed_event_security);
         write_field!(provider_timers, provider_timers);
         write_field!(user_timers, nt_user_timer::TimerTable::with_capacity(32));
         write_field!(user_timer_rearm_requested, false);
@@ -4432,8 +4446,10 @@ impl ExecNtHandler {
         write_field!(wait_park_count, 0);
         write_field!(wait_park_all, false);
         write_field!(keyed_wait_key, u64::MAX);
+        write_field!(keyed_wait_rendezvous, None);
         write_field!(keyed_wait_timeout, PendingWaitTimeout::none());
         write_field!(keyed_release_wait_key, u64::MAX);
+        write_field!(keyed_release_rendezvous, None);
         write_field!(keyed_release_wait_timeout, PendingWaitTimeout::none());
         write_field!(delay_requested, false);
         write_field!(delay_interval_100ns, 0);
@@ -10535,20 +10551,145 @@ impl ExecNtHandler {
         Ok(index)
     }
 
-    /// Mint a process-local handle for an anonymous keyed event. The wait/release rendezvous is
-    /// currently keyed by the caller's raw `Key` value, so the object only needs durable handle-table
-    /// ownership plus a non-NULL value for ReactOS' per-process RTL keyed-event global.
-    pub(crate) fn mint_keyed_event_handle(&mut self, access: u32) -> u64 {
-        if let Some(pid) = self.pm_pid_for_pi(self.pi) {
-            if let Ok(h) = self.insert_process_handle(
-                pid,
-                nt_process::HandleObject::Opaque(KEYEDEVENT_HANDLE_TAG),
-                access,
-            ) {
-                return h as u64;
+    fn keyed_event_index_for_identity(&self, identity: u64) -> Option<usize> {
+        self.obj_ns.iter().position(|entry| {
+            entry.is_live() && entry.kind == OBJ_KIND_KEYED_EVENT && entry.identity == identity
+        })
+    }
+
+    fn map_keyed_event_access(mut access: u32) -> u32 {
+        const ALL: u32 = 0x001F_0003;
+        if access & 0x8000_0000 != 0 { access |= 0x0002_0001; }
+        if access & 0x4000_0000 != 0 { access |= 0x0002_0002; }
+        if access & 0x2000_0000 != 0 { access |= 0x0002_0000; }
+        if access & (0x1000_0000 | 0x0200_0000) != 0 { access |= ALL; }
+        access & !(0xF000_0000 | 0x0200_0000)
+    }
+
+    fn assign_created_keyed_event_security(
+        &mut self, creator_address: u64, named: Option<(usize, &[u8])>,
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> Result<Vec<u8>, u32> {
+        let _durable = allocator::enter_durable();
+        let creator = match creator_address {
+            0 => None,
+            address => Some(self.capture_named_creator_security_descriptor(address)?),
+        };
+        let parent = match named {
+            Some((root, path)) => {
+                let index = self.obj_parent(path, root).ok_or(0xC000_003Au32)?;
+                Some(self.directory_security_descriptor(index)?.to_vec())
             }
+            None => None,
+        };
+        let caller = self.native_handle_caller(previous_mode)?;
+        nt_user_host::keyed_event_security::assign(
+            &self.pm, &mut self.token_store, caller,
+            creator.as_deref(), parent.as_deref(),
+        )
+    }
+
+    fn authorize_keyed_event_open(
+        &mut self, identity: u64, desired_access: u32,
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> Result<u32, u32> {
+        let caller = self.native_handle_caller(previous_mode)?;
+        let descriptor = self.keyed_event_security.iter()
+            .find(|(owned, _)| *owned == identity)
+            .map(|(_, descriptor)| descriptor.as_slice())
+            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let result = nt_user_host::keyed_event_security::authorize_open(
+            &self.pm, &mut self.token_store, caller, descriptor, desired_access,
+        )?;
+        if result.granted() { Ok(result.granted_access) }
+        else { Err(result.status) }
+    }
+
+    fn rollback_keyed_event_create(&mut self, index: usize) {
+        if !self.obj_ns.get(index).is_some_and(|entry| entry.is_live()
+            && entry.kind == OBJ_KIND_KEYED_EVENT) { return; }
+        let identity = self.obj_ns[index].identity;
+        self.keyed_event_security.retain(|(owned, _)| *owned != identity);
+        self.retire_namespace_slot(index);
+    }
+
+    fn mint_typed_keyed_event_handle(
+        &mut self, identity: u64, access: u32, attributes: u32,
+    ) -> Result<u64, u32> {
+        let pid = self.pm_pid_for_pi(self.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        self.keyed_event_index_for_identity(identity).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let reservation = self.reserve_current_process_handle_slot(attributes)?;
+        if let Err(status) = self.pm.bind_reserved_handle(reservation,
+            nt_process::HandleObject::KeyedEvent(identity), Self::map_keyed_event_access(access)) {
+            let _ = self.pm.cancel_reserved_handle(reservation);
+            return Err(status);
         }
-        self.mint_handle()
+        let handle = match self.pm.publish_reserved_handle(reservation) {
+            Ok(handle) => handle,
+            Err(status) => {
+                let _ = self.pm.cancel_bound_handle(reservation);
+                return Err(status);
+            }
+        };
+        PM_HANDLE_PEAK.fetch_max(self.pm.handle_count(pid) as u64, Ordering::Relaxed);
+        PM_HANDLES_TRACKED.fetch_add(1, Ordering::Relaxed);
+        Ok(handle as u64)
+    }
+
+    fn default_keyed_event_identity(&mut self) -> Result<u64, u32> {
+        let observed = self.obj_resolve(nt_user_host::keyed_event::DEFAULT_KEYED_EVENT_PATH, 0)
+            .and_then(|index| self.obj_ns.get(index))
+            .map(|entry| (entry.kind, entry.identity, entry.permanent));
+        nt_user_host::keyed_event::admit_default_object(observed, OBJ_KIND_KEYED_EVENT)
+    }
+
+    fn capture_keyed_event_rendezvous(
+        &mut self, handle: u64, key: u64,
+        side: nt_user_host::keyed_event::KeyedEventSide,
+    ) -> Result<nt_user_host::keyed_event::KeyedEventRendezvous, u32> {
+        use nt_user_host::keyed_event::{KeyedEventAdmissionError as Error, KeyedEventRendezvous};
+        if key & 1 != 0 { return Err(0xC000_00EF); } // STATUS_INVALID_PARAMETER_1
+        let process = self.capture_thread_process_identity(self.pi, self.current_tid)
+            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let (identity, access) = if handle == 0 {
+            (self.default_keyed_event_identity()?, 0x001F_0003)
+        } else {
+            let pid = self.pm_pid_for_pi(self.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+            let handle = nt_process::Handle::try_from(handle)
+                .map_err(|_| nt_process::STATUS_INVALID_HANDLE)?;
+            let identity = match self.pm.lookup_handle(pid, handle) {
+                Some(nt_process::HandleObject::KeyedEvent(identity)) => identity,
+                Some(_) => return Err(0xC000_0024), // STATUS_OBJECT_TYPE_MISMATCH
+                None => return Err(nt_process::STATUS_INVALID_HANDLE),
+            };
+            self.keyed_event_index_for_identity(identity)
+                .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+            let access = self.pm.handle_access(pid, handle)
+                .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+            (identity, access)
+        };
+        KeyedEventRendezvous::admit(identity, process, key, access, side).map_err(|error| match error {
+            Error::InvalidKey => 0xC000_00EF,
+            Error::AccessDenied => 0xC000_0022,
+            Error::InvalidObject | Error::InvalidProcess => nt_process::STATUS_INVALID_HANDLE,
+        })
+    }
+
+    pub(crate) fn retain_keyed_event_wait_reference(&mut self, identity: u64) -> bool {
+        let Some(index) = self.keyed_event_index_for_identity(identity) else { return false; };
+        let Some(references) = self.obj_ns[index].wait_references.checked_add(1) else { return false; };
+        self.obj_ns[index].wait_references = references;
+        true
+    }
+
+    pub(crate) fn release_keyed_event_wait_reference(&mut self, identity: u64) -> bool {
+        let Some(index) = self.keyed_event_index_for_identity(identity) else { return false; };
+        let Some(references) = self.obj_ns[index].wait_references.checked_sub(1) else { return false; };
+        self.obj_ns[index].wait_references = references;
+        if self.pm.handle_object_count(nt_process::HandleObject::KeyedEvent(identity)) == 0 {
+            self.obj_delete_name_check(index);
+        }
+        true
     }
 
     /// Reserve the caller's handle for an object opened with `object_attributes`; the bound
@@ -17461,9 +17602,7 @@ impl ExecNtHandler {
                 {
                     b"SymbolicLink"
                 }
-                nt_process::HandleObject::Opaque(tag) if tag == KEYEDEVENT_HANDLE_TAG => {
-                    b"KeyedEvent"
-                }
+                nt_process::HandleObject::KeyedEvent(_) => b"KeyedEvent",
                 nt_process::HandleObject::Opaque(_) => b"Object",
             },
         }
@@ -17483,6 +17622,9 @@ impl ExecNtHandler {
         }
         if let nt_process::HandleObject::IoCompletion(id) = object {
             return self.io_completion_namespace_index(id);
+        }
+        if let nt_process::HandleObject::KeyedEvent(identity) = object {
+            return self.keyed_event_index_for_identity(identity);
         }
         if let nt_process::HandleObject::ObjectDirectory(identity) = object {
             return self.directory_namespace_index_for_identity(identity).ok();
@@ -21256,6 +21398,13 @@ impl ExecNtHandler {
             }
             nt_process::HandleObject::Event(id) => {
                 self.release_event_handle_reference(nt_kernel_exec::EventObjectId(id));
+            }
+            nt_process::HandleObject::KeyedEvent(identity) => {
+                if self.pm.handle_object_count(nt_process::HandleObject::KeyedEvent(identity)) == 0 {
+                    if let Some(index) = self.keyed_event_index_for_identity(identity) {
+                        self.obj_delete_name_check(index);
+                    }
+                }
             }
             nt_process::HandleObject::TokenObject(token) => {
                 let _ = self.token_store.release(token);
@@ -25809,6 +25958,7 @@ impl ExecNtHandler {
                 return;
             }
             OBJ_KIND_SYMBOLIC_LINK | OBJ_KIND_LPC_PORT => {}
+            OBJ_KIND_KEYED_EVENT => {}
             OBJ_KIND_TIMER => {
                 self.events.remove_existing(index as u64);
                 self.user_timer_remove(index as u64);
@@ -25822,10 +25972,14 @@ impl ExecNtHandler {
             _ => return,
         }
         let parent = self.obj_ns[index].parent;
+        if kind == OBJ_KIND_KEYED_EVENT {
+            let identity = self.obj_ns[index].identity;
+            self.keyed_event_security.retain(|(owned, _)| *owned != identity);
+        }
         let parent_identity = self.obj_ns.get(parent).map(|entry| entry.identity);
-        if Self::object_namespace_handle_tag(kind, index).is_some() {
-            // Handles to these kinds encode the index, so the slot is reused only once the
-            // handle tables, the wait records and the dispatcher stores no longer name it.
+        if kind == OBJ_KIND_KEYED_EVENT || Self::object_namespace_handle_tag(kind, index).is_some() {
+            // Retire only once handles, wait records and dispatcher stores release the object.
+            // Keyed handles carry an exact generation identity; legacy handles encode the index.
             self.retire_namespace_slot(index);
         } else {
             self.obj_ns[index].unlink();
@@ -37336,6 +37490,7 @@ impl ExecNtHandler {
                 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
                 const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
                 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+                const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
 
                 let out_handle = args[0];
                 let desired_access = nt_ulong_arg(args[1]);
@@ -37353,7 +37508,7 @@ impl ExecNtHandler {
                 if !self.probe_event_output(out_handle, 8) {
                     return STATUS_ACCESS_VIOLATION;
                 }
-                if object_attributes != 0 {
+                let captured = if object_attributes == 0 { None } else {
                     let captured = match self.capture_named_object_attributes(object_attributes) {
                         Ok(captured) => captured,
                         Err(status) => return status,
@@ -37361,32 +37516,161 @@ impl ExecNtHandler {
                     if let Err(status) = self.admit_created_object_attributes(&captured, ctx.previous_mode) {
                         return status;
                     }
+                    Some(captured)
+                };
+                let mut existing = false;
+                let mut descriptor = None;
+                let mut granted_access = desired_access;
+                let index = if let Some(captured) = captured.as_ref() {
+                    if let Some(path) = captured.path() {
+                        let (root, path) = match self.event_root_and_path(captured.root, path) {
+                            Ok(value) => value,
+                            Err(status) => return status,
+                        };
+                        let observed = self.obj_resolve(path, root)
+                            .map(|index| (self.obj_ns[index].kind, self.obj_ns[index].identity));
+                        let disposition = match nt_user_host::keyed_event::admit_named_create(
+                            observed, OBJ_KIND_KEYED_EVENT, captured.attributes) {
+                            Ok(disposition) => disposition,
+                            Err(status) => return status,
+                        };
+                        if let nt_user_host::keyed_event::NamedKeyedEventAdmission::Open(identity) = disposition {
+                            let Some(index) = self.keyed_event_index_for_identity(identity) else {
+                                return nt_process::STATUS_INVALID_HANDLE;
+                            };
+                            granted_access = match self.authorize_keyed_event_open(
+                                identity, desired_access, ctx.previous_mode) {
+                                Ok(access) => access,
+                                Err(status) => return status,
+                            };
+                            existing = true;
+                            index
+                        } else {
+                            descriptor = Some(match self.assign_created_keyed_event_security(
+                                captured.security_descriptor, Some((root, path)), ctx.previous_mode) {
+                                Ok(descriptor) => descriptor,
+                                Err(status) => return status,
+                            });
+                            if self.keyed_event_security.try_reserve(1).is_err() {
+                                return nt_process::STATUS_INSUFFICIENT_RESOURCES;
+                            }
+                            match self.obj_create(path, root, OBJ_KIND_KEYED_EVENT, &[],
+                                captured.attributes & OBJ_PERMANENT != 0) {
+                                Some(index) if self.obj_ns[index].kind == OBJ_KIND_KEYED_EVENT => index,
+                                Some(_) => return 0xC000_0024, // A dangling final link is not a keyed event.
+                                None => return STATUS_OBJECT_PATH_NOT_FOUND,
+                            }
+                        }
+                    } else {
+                        descriptor = Some(match self.assign_created_keyed_event_security(
+                            captured.security_descriptor, None, ctx.previous_mode) {
+                            Ok(descriptor) => descriptor,
+                            Err(status) => return status,
+                        });
+                        if self.keyed_event_security.try_reserve(1).is_err() {
+                            return nt_process::STATUS_INSUFFICIENT_RESOURCES;
+                        }
+                        match self.obj_ns.push_kind(&[], OBJ_PARENT_ANONYMOUS,
+                            OBJ_KIND_KEYED_EVENT, &[], captured.attributes & OBJ_PERMANENT != 0) {
+                            Some(index) => index,
+                            None => return nt_process::STATUS_INSUFFICIENT_RESOURCES,
+                        }
+                    }
+                } else {
+                    descriptor = Some(match self.assign_created_keyed_event_security(
+                        0, None, ctx.previous_mode) {
+                        Ok(descriptor) => descriptor,
+                        Err(status) => return status,
+                    });
+                    if self.keyed_event_security.try_reserve(1).is_err() {
+                        return nt_process::STATUS_INSUFFICIENT_RESOURCES;
+                    }
+                    match self.obj_ns.push_kind(&[], OBJ_PARENT_ANONYMOUS,
+                        OBJ_KIND_KEYED_EVENT, &[], false) {
+                        Some(index) => index,
+                        None => return nt_process::STATUS_INSUFFICIENT_RESOURCES,
+                    }
+                };
+                let identity = self.obj_ns[index].identity;
+                if let Some(descriptor) = descriptor {
+                    self.keyed_event_security.push((identity, descriptor));
                 }
-                let handle = self.mint_keyed_event_handle(desired_access);
+                let handle = match self.mint_typed_keyed_event_handle(identity, granted_access,
+                    captured.as_ref().map_or(0, |captured| captured.attributes)) {
+                    Ok(handle) => handle,
+                    Err(status) => {
+                        if !existing { self.rollback_keyed_event_create(index); }
+                        return status;
+                    }
+                };
                 if !self.xas_write_u64(out_handle, handle) {
+                    self.close_current_handle(handle);
+                    if !existing { self.rollback_keyed_event_create(index); }
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                if existing { 0x4000_0000 } else { 0 }
+            },
+            NativeService::NtOpenKeyedEvent => unsafe {
+                const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
+                const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
+                const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
+                if args[0] == 0 { return STATUS_ACCESS_VIOLATION; }
+                if args[0] & 7 != 0 { return STATUS_DATATYPE_MISALIGNMENT; }
+                if !self.probe_event_output(args[0], 8) { return STATUS_ACCESS_VIOLATION; }
+                if args[2] == 0 { return 0xC000_000D; }
+                let captured = match self.capture_named_object_attributes(args[2]) {
+                    Ok(captured) => captured,
+                    Err(status) => return status,
+                };
+                let Some(path) = captured.path() else { return STATUS_OBJECT_NAME_INVALID; };
+                let (root, path) = match self.event_root_and_path(captured.root, path) {
+                    Ok(value) => value,
+                    Err(status) => return status,
+                };
+                let observed = self.obj_resolve(path, root)
+                    .map(|index| (self.obj_ns[index].kind, self.obj_ns[index].identity));
+                let identity = match nt_user_host::keyed_event::admit_named_open(observed, OBJ_KIND_KEYED_EVENT) {
+                    Ok(identity) => identity,
+                    Err(status) => return status,
+                };
+                let granted_access = match self.authorize_keyed_event_open(
+                    identity, nt_ulong_arg(args[1]), ctx.previous_mode) {
+                    Ok(access) => access,
+                    Err(status) => return status,
+                };
+                let handle = match self.mint_typed_keyed_event_handle(identity, granted_access,
+                    captured.attributes) {
+                    Ok(handle) => handle,
+                    Err(status) => return status,
+                };
+                if !self.xas_write_u64(args[0], handle) {
                     self.close_current_handle(handle);
                     return STATUS_ACCESS_VIOLATION;
                 }
                 0
             },
             // NtReleaseKeyedEvent(Handle, Key, Alertable, Timeout) — pair with one waiter parked by
-            // NtWaitForKeyedEvent on the same raw key. If no waiter has arrived yet, the release side
+            // NtWaitForKeyedEvent on the same object, process and key. Otherwise the release side
             // parks as the symmetric half of the keyed-event rendezvous and is woken by the later wait.
             NativeService::NtReleaseKeyedEvent => unsafe {
-                let _handle = args[0];
                 let key = args[1];
                 let _alertable = args[2];
                 let timeout_ptr = args[3];
-                if keyed_wait_wake_one(self, key, 0) {
+                let rendezvous = match self.capture_keyed_event_rendezvous(
+                    args[0], key, nt_user_host::keyed_event::KeyedEventSide::Release) {
+                    Ok(value) => value,
+                    Err(status) => return status,
+                };
+                let timeout = match self.wait_timeout_interval(timeout_ptr) {
+                    Ok(timeout) => timeout.map(PendingWaitTimeout::from_interval),
+                    Err(status) => return status,
+                };
+                if keyed_wait_wake_one(self, rendezvous, 0) {
                     print_str(b"[keyed] NtReleaseKeyedEvent key=0x");
                     print_hex_u64(key);
                     print_str(b" -> WAKE one\n");
                     0
                 } else {
-                    let timeout = match self.wait_timeout_interval(timeout_ptr) {
-                        Ok(timeout) => timeout.map(PendingWaitTimeout::from_interval),
-                        Err(status) => return status,
-                    };
                     if let Some(timeout) = timeout {
                         if timeout.is_due_now() == Some(true) {
                             return 0x102;
@@ -37394,27 +37678,32 @@ impl ExecNtHandler {
                         self.keyed_release_wait_timeout = timeout;
                     }
                     self.keyed_release_wait_key = key;
+                    self.keyed_release_rendezvous = Some(rendezvous);
                     0x102
                 }
             },
             // NtWaitForKeyedEvent(Handle, Key, Alertable, Timeout) — park this syscall's reply cap
-            // on the key. The service loop performs the actual steal once resume_ip/rsp/rflags are
+            // on the admitted rendezvous. The service loop steals it at the reply site, once resume_ip/rsp/rflags are
             // available at the reply site.
             NativeService::NtWaitForKeyedEvent => unsafe {
-                let _handle = args[0];
                 let key = args[1];
                 let _alertable = args[2];
                 let timeout_ptr = args[3];
-                if keyed_release_wake_one(self, key, 0) {
+                let rendezvous = match self.capture_keyed_event_rendezvous(
+                    args[0], key, nt_user_host::keyed_event::KeyedEventSide::Wait) {
+                    Ok(value) => value,
+                    Err(status) => return status,
+                };
+                let timeout = match self.wait_timeout_interval(timeout_ptr) {
+                    Ok(timeout) => timeout.map(PendingWaitTimeout::from_interval),
+                    Err(status) => return status,
+                };
+                if keyed_release_wake_one(self, rendezvous, 0) {
                     print_str(b"[keyed] NtWaitForKeyedEvent key=0x");
                     print_hex_u64(key);
                     print_str(b" -> WAKE releaser\n");
                     return 0;
                 }
-                let timeout = match self.wait_timeout_interval(timeout_ptr) {
-                    Ok(timeout) => timeout.map(PendingWaitTimeout::from_interval),
-                    Err(status) => return status,
-                };
                 if let Some(timeout) = timeout {
                     if timeout.is_due_now() == Some(true) {
                         return 0x102;
@@ -37422,6 +37711,7 @@ impl ExecNtHandler {
                     self.keyed_wait_timeout = timeout;
                 }
                 self.keyed_wait_key = key;
+                self.keyed_wait_rendezvous = Some(rendezvous);
                 0x102
             },
             // Model process information setters through real EPROCESS state. Unsupported classes fail

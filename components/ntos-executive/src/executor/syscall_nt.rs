@@ -149,8 +149,10 @@ pub(super) unsafe fn syscall_nt_route(
     nt_handler.wait_park_count = 0;
     nt_handler.wait_park_all = false;
     nt_handler.keyed_wait_key = u64::MAX;
+    nt_handler.keyed_wait_rendezvous = None;
     nt_handler.keyed_wait_timeout = PendingWaitTimeout::none();
     nt_handler.keyed_release_wait_key = u64::MAX;
+    nt_handler.keyed_release_rendezvous = None;
     nt_handler.keyed_release_wait_timeout = PendingWaitTimeout::none();
     nt_handler.delay_requested = false;
     nt_handler.delay_interval_100ns = 0;
@@ -1242,10 +1244,12 @@ pub(super) unsafe fn syscall_nt_route(
     }
     if nt_handler.keyed_wait_key != u64::MAX {
         sc.park_keyed_wait_key = nt_handler.keyed_wait_key;
+        sc.park_keyed_wait_rendezvous = nt_handler.keyed_wait_rendezvous;
         sc.park_keyed_wait_deadline = nt_handler.keyed_wait_timeout.deadline();
     }
     if nt_handler.keyed_release_wait_key != u64::MAX {
         sc.park_keyed_release_wait_key = nt_handler.keyed_release_wait_key;
+        sc.park_keyed_release_rendezvous = nt_handler.keyed_release_rendezvous;
         sc.park_keyed_release_wait_deadline =
             nt_handler.keyed_release_wait_timeout.deadline();
     }
