@@ -497,6 +497,7 @@ pub fn boot_start_admitted(
 pub enum PendingOperationTableError {
     Full,
     StaleReservation,
+    MissingOwner,
 }
 
 enum Slot<T> {
@@ -579,7 +580,8 @@ impl<T> PendingOperationTable<T> {
         reservation: PendingOperationReservation,
         value: T,
     ) -> Result<usize, PendingOperationTableError> {
-        self.publish_retained(reservation, value).map_err(|(error, _value)| error)
+        self.publish_retained(reservation, value)
+            .map_err(|(error, _value)| error)
     }
 
     /// Publish an exact pre-entry reservation without dropping an entered native owner if
@@ -599,6 +601,27 @@ impl<T> PendingOperationTable<T> {
             }
             _ => Err((PendingOperationTableError::StaleReservation, value)),
         }
+    }
+
+    /// Move an owner out of caller-held storage only after the exact reservation is proven.
+    /// Refusal leaves `owner` in place, avoiding a large by-value error path for native rows.
+    pub fn publish_from(
+        &mut self,
+        reservation: PendingOperationReservation,
+        owner: &mut Option<T>,
+    ) -> Result<usize, PendingOperationTableError> {
+        match self.slots.get(reservation.slot) {
+            Some(Slot::Reserved { generation }) if *generation == reservation.generation => {}
+            _ => return Err(PendingOperationTableError::StaleReservation),
+        }
+        let value = owner
+            .take()
+            .ok_or(PendingOperationTableError::MissingOwner)?;
+        self.slots[reservation.slot] = Slot::Occupied {
+            generation: reservation.generation,
+            value,
+        };
+        Ok(reservation.slot)
     }
 
     pub fn get(&self, slot: usize) -> Option<&T> {
