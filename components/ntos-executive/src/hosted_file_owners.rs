@@ -1747,6 +1747,42 @@ fn trace_generic_file_selector(
     print_u64(u64::from(selected)); print_str(b"\n");
 }
 
+/// Observe the exact Hook File row at the root's receive boundary. A nested AddDevice
+/// turn can keep the selector from running after a physical ACK; this copies the
+/// selector's admission inputs without claiming the row or resuming its parent.
+pub(super) fn trace_hook_file_root_receive() {
+    if !hosted_input_hook_live::entered_port_source_unpublished() { return; }
+    let Some(owner) = rows().iter().filter(|row| pump_occupies(row))
+        .max_by_key(|row| row.id) else { return; };
+    let Some(identity) = owner.hook_pump else { return; };
+    let authorities_live = owner.authorities.iter().all(|authority| authority.live());
+    let (key_matches, child_ready, retryable) = match owner.payload.as_ref() {
+        Some(Payload::PumpSuspended(pump)) => (
+            pump.invocation.key() == identity.current_key,
+            pump.continuation.child_work_ready(),
+            pump.continuation.retry_without_new_child(),
+        ),
+        _ => (false, false, false),
+    };
+    let selected = owner.flight == Flight::PumpSuspended && !owner.hook_pump_claimed
+        && owner.irp_id.is_some() && authorities_live && key_matches && child_ready;
+    let flight = match owner.flight {
+        Flight::Preparing => 1, Flight::QueuedDispatch => 2, Flight::Dispatch => 3,
+        Flight::PumpSuspended => 4, Flight::PumpReturned => 5, Flight::Copy => 6,
+        Flight::Cancel => 7, Flight::Acknowledge => 8, Flight::Idle => 9,
+        Flight::Blocked => 10,
+    };
+    print_str(b"[hook-root-file] row/irp/owner/flight/claimed/authority/key/child/retry/selected/work-ready/retry-at/child-ran=");
+    for value in [owner.id, owner.irp_id.map_or(0, |id| id.raw()), identity.owner_id,
+        flight, u64::from(owner.hook_pump_claimed), u64::from(authorities_live),
+        u64::from(key_matches), u64::from(child_ready), u64::from(retryable),
+        u64::from(selected), u64::from(owner.work_ready), owner.retry_after,
+        owner.recorded_generic_child_ran.map_or(2, u64::from)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 fn trace_generic_file_no_candidate() {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     if !hosted_input_hook_live::entered_port_source_unpublished() { return; }

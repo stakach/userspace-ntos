@@ -589,6 +589,34 @@ pub(super) fn trace_hook_root_receive(blocks: bool, ready: nt_driver_start::Read
     print_str(b"\n");
 }
 
+/// Copy a returned Receive's shape and timer counters while an ACKed Hook child
+/// remains held. These samples cannot authorize a Reply or wake a child.
+pub(crate) fn trace_hook_root_receive_outcome(outcome: &crate::executive_ingress::ReceiveOutcome) {
+    if !crate::driver_launch::hosted_hook_port_waiting() { return; }
+    static SAMPLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let (kind, badge, info) = match outcome {
+        crate::executive_ingress::ReceiveOutcome::Message(message) =>
+            (1, message.0, message.1),
+        crate::executive_ingress::ReceiveOutcome::OuterBoundary(_) => (2, 0, 0),
+        crate::executive_ingress::ReceiveOutcome::PageBusy(_) => (3, 0, 0),
+        crate::executive_ingress::ReceiveOutcome::RetainedFailure(_) => (4, 0, 0),
+        crate::executive_ingress::ReceiveOutcome::Empty => (5, 0, 0),
+    };
+    print_str(b"[hook-root-return] sample/now/kind/badge/info/irq/pending/ticks/shot-armed/shot-wake/source=");
+    for value in [sample, monotonic_time_100ns(), kind, badge, info,
+        DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire),
+        DELAY_TIMER_TICKS_PENDING.load(Ordering::Acquire),
+        TIMER_TICKS_SEEN.load(Ordering::Relaxed),
+        u64::from(LAST_REARM_AUTHORITY.is_armed()),
+        LAST_REARM_AUTHORITY.physical_wake_100ns(),
+        LAST_REARM_SOURCE.load(Ordering::Relaxed)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// Observe the last outer receive boundary before a guest can go all-HLT. A
 /// periodic census cannot run after this receive blocks. Sampling changes no
 /// timer, Reply, IRQ, or retained owner; transition and periodic print budgets
@@ -622,6 +650,10 @@ fn trace_root_receive_idle_state(
         false
     };
     if !ordinary_sample && !hook_sample { return; }
+    if hook_sample {
+        crate::driver_launch::trace_hook_file_root_receive();
+        unsafe { crate::driver_launch::trace_hook_class_root_receive(); }
+    }
 
     let hold = unsafe { spawn_hosts::shared_ingress::owner::runtime::hold_snapshot() };
     let gate = unsafe {

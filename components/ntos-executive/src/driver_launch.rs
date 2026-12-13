@@ -73679,6 +73679,14 @@ pub(crate) fn hosted_hook_port_waiting() -> bool {
     hosted_input_hook_live::entered_port_source_unpublished()
 }
 
+pub(crate) fn trace_hook_file_root_receive() {
+    hosted_file_owners::trace_hook_file_root_receive();
+}
+
+pub(crate) unsafe fn trace_hook_class_root_receive() {
+    hosted_input_hook_live::trace_class_source_after_hook();
+}
+
 pub(crate) unsafe fn nested_hosted_hook_forward_ready() -> bool {
     hosted_input_hook_live::nested_work_ready()
 }

@@ -377,9 +377,11 @@ fn trace_class_source(stage: u64, work: &ClassSource, target: u64) {
     print_str(b"\n");
 }
 
-/// Observe only published, live class sources after the lower Hook event is signaled.
+/// Observe live class sources after the lower Hook event or at a bounded root
+/// receive boundary. This never claims a service-wait Reply.
 pub(super) unsafe fn trace_class_source_after_hook() {
     static COUNT: AtomicU64 = AtomicU64::new(0);
+    if class_sources().is_empty() { return; }
     if COUNT.fetch_add(1, Ordering::Relaxed) >= 10 { return; }
     let count = class_sources().len();
     print_str(b"[hook-class-post-event-count] rows=");
