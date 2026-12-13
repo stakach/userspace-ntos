@@ -426,8 +426,6 @@ impl PendingStartProofLedger {
         Self { rows: Vec::new() }
     }
 
-    /// Publish a value that is safe to drop on refusal. Entered native owners must use
-    /// [`Self::publish_retained`] so a stale reservation returns their move-only state.
     pub fn publish(
         &mut self,
         proof: PendingStartTerminalProof,
@@ -574,6 +572,8 @@ impl<T> PendingOperationTable<T> {
         }
     }
 
+    /// Publish a value that is safe to drop on refusal. Entered native owners must use
+    /// [`Self::publish_retained`] so a stale reservation returns their move-only state.
     pub fn publish(
         &mut self,
         reservation: PendingOperationReservation,
