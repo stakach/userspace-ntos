@@ -580,6 +580,8 @@ pub(super) fn trace_hook_root_receive(blocks: bool, ready: nt_driver_start::Read
         core::sync::atomic::AtomicU64::new(0);
     let n = HOOK_RECEIVES.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 16 && !n.is_power_of_two() { return; }
+    crate::driver_launch::trace_hook_file_root_receive();
+    unsafe { crate::driver_launch::trace_hook_class_root_receive(); }
     print_str(b"[hook-root-receive] n/block/kept/nested/add/start/queued=");
     for value in [n, u64::from(blocks), ready.kept_pumps.unwrap_or(0),
         ready.nested_runner.unwrap_or(0), ready.add_device_child.unwrap_or(0),
@@ -650,11 +652,6 @@ fn trace_root_receive_idle_state(
         false
     };
     if !ordinary_sample && !hook_sample { return; }
-    if hook_sample {
-        crate::driver_launch::trace_hook_file_root_receive();
-        unsafe { crate::driver_launch::trace_hook_class_root_receive(); }
-    }
-
     let hold = unsafe { spawn_hosts::shared_ingress::owner::runtime::hold_snapshot() };
     let gate = unsafe {
         spawn_hosts::shared_ingress::owner::runtime::delivery_gate_snapshot(0)
