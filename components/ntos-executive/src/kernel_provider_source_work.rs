@@ -261,6 +261,49 @@ pub(crate) unsafe fn pending_resumed_wait(wait: win32k_glue::ServiceWaitYield) -
         .is_some()
 }
 
+/// Bounded trace payload for a Ps activation on the source's exact dispatch. The physical
+/// route and external Reply/token distinguish the selected owner from a coincident lane.
+pub(crate) unsafe fn ps_source_frame_snapshot(
+    wait: win32k_glue::ServiceWaitYield,
+) -> [u64; 9] {
+    let activations = &*core::ptr::addr_of!(ACTIVATIONS);
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let mut cursor = 0;
+    while let Some(caller) = activations.next_matching_recipient_after(cursor, |recipient|
+        recipient.ps_retirement().is_some())
+    {
+        if caller.activation_id() <= cursor { break; }
+        cursor = caller.activation_id();
+        if caller.dispatch() != wait.dispatch { continue; }
+        let Ok(recipient) = activations.recipient(caller) else { continue; };
+        let capture = recipient.selected_wait_capture();
+        let frame_resuming = capture.is_some_and(|capture| {
+            lanes.top(caller.dispatch().lane()).ok().flatten().is_some_and(|frame|
+                frame.key == capture.key() && frame.owner == caller.owner()
+                    && matches!(&frame.continuation, ComponentNativeContinuation::Kernel(selected)
+                        if *selected == capture)
+                    && matches!(&frame.phase,
+                        nt_component_suspension::SuspensionPhase::Resuming { .. }))
+        });
+        let channel = recipient.execution_channel(caller).ok();
+        let authenticated = channel.as_ref().is_some_and(|channel|
+            recipient.matches(channel) && authenticated_channel_caller(channel) == Ok(caller));
+        let route = channel.as_ref().and_then(|channel|
+            ingress::channel_route(channel).ok().flatten());
+        let identity = route.map(|route| route.identity());
+        let physical = route.and_then(|route|
+            ingress::parked_service_wait_identity(route, caller.dispatch()).ok().flatten());
+        return [caller.activation_id(), u64::from(capture.is_some()),
+            u64::from(frame_resuming), u64::from(authenticated),
+            identity.map_or(0, |id| id.domain),
+            identity.map_or(0, |id| id.domain_generation),
+            identity.map_or(0, |id| id.executor),
+            physical.map_or(0, |(reply, _)| reply),
+            physical.map_or(0, |(_, token)| token)];
+    }
+    [0; 9]
+}
+
 unsafe fn has_resumed_work() -> bool {
     (&*core::ptr::addr_of!(ACTIVATIONS))
         .next_matching_recipient_after(0, |recipient| recipient.resumed_source().is_some()

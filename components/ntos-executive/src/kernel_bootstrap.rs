@@ -370,6 +370,12 @@ impl KernelJobRecipient {
         self.wait.resumed_from_wait()
     }
 
+    pub(super) fn selected_wait_capture(
+        &self,
+    ) -> Option<nt_user_host::provider_kernel_activation::KernelProviderWaitCapture> {
+        self.wait.active_resume()
+    }
+
     /// The activation, not the retry index, owns a source stop beneath its selected wait.
     pub(super) fn resumed_source(&self) -> Option<super::source_work::ResumedSourceWork> {
         self.resumed_source

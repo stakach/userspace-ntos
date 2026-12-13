@@ -1386,6 +1386,17 @@ impl Work {
                         print_hex_u64(value);
                     }
                     print_str(b"\n");
+                    let snapshot = crate::service_sec_image::kernel_provider_activation::ps_source_frame_snapshot(
+                        crate::win32k_glue::ServiceWaitYield {
+                            route: self.route, dispatch: self.dispatch,
+                            reply: self.reply, token: self.token,
+                        },
+                    );
+                    print_str(b"[source-ioctl-ps-frame] activation/selected/resuming/auth/route-domain/route-gen/executor/physical-reply/physical-token=");
+                    for value in snapshot {
+                        print_str(b"/"); print_hex_u64(value);
+                    }
+                    print_str(b"\n");
                 }
             }
         }
