@@ -49,6 +49,7 @@ mod durable_context_lease_tests;
 pub mod returned_pump_owner;
 pub mod callback_resume_owner;
 pub mod win32k_dispatch_outcome;
+pub mod pump_exclusive_stop;
 #[cfg(test)]
 mod win32k_dispatch_outcome_tests;
 #[cfg(test)]
