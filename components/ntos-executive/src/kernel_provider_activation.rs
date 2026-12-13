@@ -19,7 +19,8 @@ pub(crate) use ps_callout::{redrive as redrive_ps_callouts, retain as retain_ps_
     settle as settle_ps_callout, PsCalloutState};
 #[path = "kernel_provider_source_work.rs"]
 mod source_work;
-pub(crate) use source_work::source_work_yield;
+pub(crate) use source_work::{park_resumed, pending_resumed_wait, redrive_resumed_waits,
+    resumed_next_deadline, resumed_wake_due, source_work_yield};
 #[path = "kernel_provider_terminal.rs"]
 mod terminal;
 #[path = "kernel_provider_wait_work.rs"]

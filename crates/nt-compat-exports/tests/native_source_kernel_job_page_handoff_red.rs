@@ -52,7 +52,10 @@ fn kernel_job_source_ack_waits_for_its_runner_page_restore() {
 
     let terminal = between(KERNEL, "pub(super) unsafe fn terminal(&self)",
         "/// A long-parked job is visible");
-    assert!(terminal.contains("kernel_job_source_work_page_ready("),
+    let exact_terminal = between(KERNEL, "unsafe fn exact_source_terminal(",
+        "impl ParkedSourceWork");
+    assert!(terminal.contains("exact_source_terminal(")
+        && exact_terminal.contains("kernel_job_source_work_page_ready("),
         "RED: terminal ACK alone is insufficient; the Work must have committed its Reply and resources and retained its validated receipt");
 
     let resume = between(KERNEL, "pub(super) unsafe fn resume(",

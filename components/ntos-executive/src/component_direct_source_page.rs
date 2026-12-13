@@ -5,6 +5,21 @@
 //! refusal has no effect; a later attempt uses the same Work and never re-enters it.
 
 use super::*;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+static SELECTION_REFUSAL_TRACES: AtomicU64 = AtomicU64::new(0);
+
+fn trace_selection_refusal(stage: &[u8], key: Key) {
+    let sample = SELECTION_REFUSAL_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    print_str(b"[direct-source-page-selection] stage="); print_str(stage);
+    print_str(b" sample/lane/lane-generation/epoch/reply/token=");
+    for value in [sample, u64::from(key.dispatch.lane().index),
+        key.dispatch.lane().generation, key.dispatch.epoch(), key.reply, key.token] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
 
 pub(crate) enum DirectSourcePageHandoff {
     Applied,
@@ -73,28 +88,41 @@ unsafe fn selected_wait(
     let frame = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
         .frame(lane, suspension)
         .ok()
-        .flatten()?;
+        .flatten();
+    let Some(frame) = frame else {
+        trace_selection_refusal(b"no-frame", key);
+        return None;
+    };
     if !matches!(
         &frame.phase,
         nt_component_suspension::SuspensionPhase::Waiting
             | nt_component_suspension::SuspensionPhase::Selected { .. }
     ) {
+        trace_selection_refusal(b"wrong-phase", key);
         return None;
     }
     let ComponentNativeContinuation::Hosted(hosted) = frame.continuation else {
+        trace_selection_refusal(b"not-hosted", key);
         return None;
     };
     let PendingComponentDispatch::ServiceWait(pending) = hosted.pending else {
+        trace_selection_refusal(b"not-service-wait", key);
         return None;
     };
-    if !hosted.return_target.can_resume()
-        || !exact_live_source(pending, key)
-        || service_wait_expected_owner(pending) != Some(frame.owner)
-        || !matches!(
-            pending.direct_page_restore,
-            win32k_glue::DirectSourcePageRestore::None
-        )
-    {
+    if !hosted.return_target.can_resume() {
+        trace_selection_refusal(b"unresumable", key);
+        return None;
+    }
+    if !exact_live_source(pending, key) {
+        trace_selection_refusal(b"wrong-source", key);
+        return None;
+    }
+    if service_wait_expected_owner(pending) != Some(frame.owner) {
+        trace_selection_refusal(b"wrong-owner", key);
+        return None;
+    }
+    if !matches!(pending.direct_page_restore, win32k_glue::DirectSourcePageRestore::None) {
+        trace_selection_refusal(b"already-restored", key);
         return None;
     }
     Some((frame.owner, pending))

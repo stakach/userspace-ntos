@@ -3244,6 +3244,7 @@ const DELAY_TIMER_SOURCE_SECTION_WRITEBACK: u64 = 50;
 const DELAY_TIMER_SOURCE_SECTION_EXTEND: u64 = 51;
 /// A kernel job's scheduler yield whose lane stayed held retries its parent restore (#333).
 const DELAY_TIMER_SOURCE_KERNEL_YIELD_RETRY: u64 = 52;
+const DELAY_TIMER_SOURCE_KERNEL_RESUMED_SOURCE: u64 = 70;
 const DELAY_TIMER_SOURCE_ALPC_TIMEOUT: u64 = 53;
 /// A kept backend pump returned while a row's copy or ACK waited for it (#420).
 const DELAY_TIMER_SOURCE_COMPLETION_RETRY: u64 = 54;
@@ -18102,6 +18103,8 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
         + subdrain!(29, unsafe { win32k_glue::win32k_startup_restore_wake_due(now_100ns) })
         + subdrain!(29, unsafe {
             service_sec_image::kernel_provider_activation::yield_retry::wake_due(now_100ns) })
+        + subdrain!(29, unsafe {
+            service_sec_image::kernel_provider_activation::resumed_wake_due(now_100ns) })
         + subdrain!(14, cm_key_ownership::wake_due(now_100ns))
         + subdrain!(15, cm_snapshot_ownership::wake_due(now_100ns))
         + subdrain!(16, driver_launch::hosted_file_retry_wake_due(now_100ns))

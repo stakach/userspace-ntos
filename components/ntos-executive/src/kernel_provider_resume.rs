@@ -57,6 +57,9 @@ unsafe fn claim_driver_entry_wait_resume(
 pub(crate) enum DriverEntryWaitOutcome {
     WaitCaptured(KernelProviderWaitCapture),
     Returned(nt_component_suspension::TerminalIdentity),
+    /// The selected wait retains its Resuming frame while its own inline source terminal
+    /// completes; a distinct source owner must bind the exact Work before root redrive.
+    SourceWorkYielded(KernelProviderWaitCapture, spawn_hosts::PumpResult),
     Stopped(spawn_hosts::PumpResult),
     /// A scheduler service kept the lane held; `yield_retry` continues this same receive.
     YieldRetained,
@@ -154,12 +157,12 @@ pub(super) unsafe fn finish_stopped_wait(
             return Ok(DriverEntryWaitOutcome::WaitCaptured(next));
         }
         KernelProviderStoppedOutcome::Returned(status) => status,
-        // A wait-resumed job never yields source work: its return belongs to this frame's
-        // terminal owner, so the pump preflight leaves that stop to the existing path.
+        KernelProviderStoppedOutcome::SourceWorkYielded => {
+            return Ok(DriverEntryWaitOutcome::SourceWorkYielded(previous, result));
+        }
         KernelProviderStoppedOutcome::Walled
         | KernelProviderStoppedOutcome::CallbackSuspended
-        | KernelProviderStoppedOutcome::LpcWaitSuspended
-        | KernelProviderStoppedOutcome::SourceWorkYielded => {
+        | KernelProviderStoppedOutcome::LpcWaitSuspended => {
             return Ok(DriverEntryWaitOutcome::Stopped(result));
         }
     };

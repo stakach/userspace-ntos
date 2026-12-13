@@ -2061,6 +2061,16 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     let Some((index, mut work)) = (0..count).find_map(|step| {
         let index = (start + step) % count;
         if (&*core::ptr::addr_of!(EXECUTING)).contains(&index) { return None; }
+        // A selected kernel wait has already yielded this inline terminal. Its activation
+        // retains an exact admission even if binding was temporarily refused; do not let the
+        // generic direct path settle its page or Reply before that owner can bind.
+        if (&*core::ptr::addr_of!(WORK))[index].as_ref().is_some_and(|work|
+            crate::service_sec_image::kernel_provider_activation::pending_resumed_wait(
+                crate::win32k_glue::ServiceWaitYield {
+                    route: work.route, dispatch: work.dispatch,
+                    reply: work.reply, token: work.token,
+                },
+            )) { return None; }
         if nested_ready_only && !(&*core::ptr::addr_of!(WORK))[index]
             .as_ref().is_some_and(|work| work.ready_for_nested_step()) { return None; }
         (&mut *core::ptr::addr_of_mut!(WORK))[index].take().map(|work| (index, work))

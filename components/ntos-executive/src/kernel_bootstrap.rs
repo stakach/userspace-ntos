@@ -20,6 +20,7 @@ pub(super) struct KernelJobRecipient {
     refusal: KernelCaptureRefusalSlot,
     destination: KernelJobDestination,
     ps_retirement: Option<(u32, nt_user_host::provider_ps_retirement::PsRetirementTarget)>,
+    resumed_source: Option<super::source_work::ResumedSourceWork>,
 }
 
 /// Inline storage belongs to this activation before any native Call. A refused labelled Call
@@ -91,6 +92,7 @@ impl KernelJobRecipient {
             refusal: KernelCaptureRefusalSlot::Available,
             destination: KernelJobDestination::DriverEntry,
             ps_retirement: None,
+            resumed_source: None,
         })
     }
 
@@ -366,6 +368,50 @@ impl KernelJobRecipient {
     /// An execution entered by a selected wait returns through that frame's terminal owner.
     pub(super) fn resumed_from_wait(&self) -> bool {
         self.wait.resumed_from_wait()
+    }
+
+    /// The activation, not the retry index, owns a source stop beneath its selected wait.
+    pub(super) fn resumed_source(&self) -> Option<super::source_work::ResumedSourceWork> {
+        self.resumed_source
+    }
+
+
+    /// The observed stopped state itself remains discoverable if admission fails before a
+    /// pending source marker can be installed. Only the selected frame can name this owner.
+    pub(super) fn resumed_source_candidate(
+        &self,
+    ) -> Option<(
+        nt_user_host::provider_kernel_activation::KernelProviderWaitCapture,
+        win32k_glue::ServiceWaitYield,
+    )> {
+        use nt_user_host::provider_kernel_wait::KernelProviderStoppedOutcome;
+        if self.resumed_source.is_some()
+            || self.wait.stopped_outcome() != Ok(KernelProviderStoppedOutcome::SourceWorkYielded)
+        { return None; }
+        Some((self.wait.active_resume()?, self.observation?.service_wait_yield?))
+    }
+
+    pub(super) fn retain_resumed_source(
+        &mut self,
+        source: super::source_work::ResumedSourceWork,
+    ) -> Result<(), u32> {
+        if self.resumed_source.is_some() || !self.resumed_source_candidate()
+            .is_some_and(|(capture, wait)| source.matches_candidate(capture, wait)) {
+            return Err(nt_process::STATUS_INVALID_HANDLE);
+        }
+        self.resumed_source = Some(source);
+        Ok(())
+    }
+
+    pub(super) fn clear_resumed_source(
+        &mut self,
+        source: super::source_work::ResumedSourceWork,
+    ) -> Result<(), u32> {
+        if !self.resumed_source.is_some_and(|retained| retained.matches(source)) {
+            return Err(nt_process::STATUS_INVALID_HANDLE);
+        }
+        self.resumed_source = None;
+        Ok(())
     }
 
     /// Claim the one receive continuation of a stop on this job's own inline source terminal.

@@ -469,7 +469,12 @@ pub(crate) unsafe fn next_deadline(pm: &nt_process::ProcessManager) -> Option<u6
 
 /// Copy retained demand without runtime eligibility checks or claiming a continuation.
 pub(crate) unsafe fn retained_deadline() -> Option<u64> {
-    (&*core::ptr::addr_of!(WAKE)).next_deadline()
+    match ((&*core::ptr::addr_of!(WAKE)).next_deadline(),
+        kernel_provider_activation::resumed_next_deadline()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+        (None, None) => None,
+    }
 }
 
 /// Count a scheduler wake as timer work without acknowledging demand or entering a provider.
@@ -899,6 +904,9 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
     if kernel_provider_activation::yield_retry::redrive_waits() {
         kernel_provider_activation::publish_runtime_waits(&mut *handler);
     }
+    if kernel_provider_activation::redrive_resumed_waits() {
+        kernel_provider_activation::publish_runtime_waits(&mut *handler);
+    }
     if let Some(ticket) = nested_restore_owner::next_retry() {
         let _message = crate::ipc_message::SavedMessageBuffer::capture();
         let _durable = allocator::enter_durable();
@@ -1012,6 +1020,14 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
                         progressed = true;
                     }
                     Ok(DriverEntryWaitOutcome::Returned(_terminal)) => progressed = true,
+                    Ok(DriverEntryWaitOutcome::SourceWorkYielded(previous, result)) => {
+                        match kernel_provider_activation::park_resumed(
+                            capture.caller(), previous, result,
+                        ) {
+                            Ok(()) => progressed = true,
+                            Err(status) => report_retained(status),
+                        }
+                    }
                     Ok(DriverEntryWaitOutcome::Stopped(_)
                         | DriverEntryWaitOutcome::YieldRetained) => {}
                     Err(status) => report_retained(status),
