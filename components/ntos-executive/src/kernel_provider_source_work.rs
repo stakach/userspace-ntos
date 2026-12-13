@@ -177,6 +177,41 @@ pub(crate) unsafe fn source_work_yield(
         .then_some(win32k_glue::ServiceWaitYield { route, dispatch, reply, token })
 }
 
+/// Before a direct source step, authenticate the selected Ps frame against the unique Work
+/// and its physical service wait. A captured Waiting frame has no owner for this receive.
+pub(crate) unsafe fn selected_inline_source_wait(wait: win32k_glue::ServiceWaitYield) -> bool {
+    if !driver_launch::hosted_kernel_win32k_source_ioctl::unowned_inline_source_work(
+        wait.route, wait.dispatch, wait.reply, wait.token,
+    ) { return false; }
+    let activations = &*core::ptr::addr_of!(ACTIVATIONS);
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let mut cursor = 0;
+    while let Some(caller) = activations.next_matching_recipient_after(cursor, |recipient|
+        recipient.ps_retirement().is_some() && recipient.resumed_from_wait())
+    {
+        if caller.activation_id() <= cursor { break; }
+        cursor = caller.activation_id();
+        if caller.dispatch() != wait.dispatch { continue; }
+        let Ok(recipient) = activations.recipient(caller) else { continue; };
+        let Some(capture) = recipient.selected_wait_capture() else { continue; };
+        let Ok(Some(frame)) = lanes.top(caller.dispatch().lane()) else { continue; };
+        if frame.key != capture.key() || frame.owner != caller.owner()
+            || !matches!(&frame.continuation, ComponentNativeContinuation::Kernel(selected)
+                if *selected == capture)
+            || !matches!(&frame.phase, nt_component_suspension::SuspensionPhase::Resuming { .. })
+        { continue; }
+        let Ok(channel) = recipient.execution_channel(caller) else { continue; };
+        if !recipient.matches(&channel) || authenticated_channel_caller(&channel) != Ok(caller)
+            || ingress::channel_route(&channel).ok().flatten() != Some(wait.route)
+            || ingress::dispatch(wait.route).ok() != Some(wait.dispatch)
+            || ingress::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+                != Some((wait.reply, wait.token))
+        { continue; }
+        return true;
+    }
+    false
+}
+
 /// Lend the publication of an observed source-work stop. A refusal has no effect: the stop
 /// stays owned by its activation and is reported through the existing incomplete path.
 pub(super) unsafe fn park(

@@ -921,6 +921,13 @@ pub(super) unsafe fn arm_pending(
 }
 
 impl Work {
+    fn unowned_inline_candidate(&self) -> bool {
+        !self.pending && !self.discarding && !self.indeterminate
+            && !self.reply_entered && !self.terminal_acknowledged
+            && self.kernel_job_owner.is_none()
+            && (!self.entered || self.terminal.is_some())
+    }
+
     fn nested_terminal_key(&self) -> Option<NestedIoctlKey> {
         NestedSourceWorkKey::new(
             self.route, self.dispatch, self.reply, self.nonce, self.token,
@@ -1681,7 +1688,8 @@ impl Work {
         true
     }
 
-    unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool) -> bool {
+    unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool,
+        hold_inline_terminal: bool) -> bool {
         // A direct child with a validated terminal cannot retire its service owner until the
         // exact parked parent's page has been physically restored. The selected nested path
         // carries its own move-only parent checkpoint and is unaffected.
@@ -1746,6 +1754,12 @@ impl Work {
                 Err(status) => self.terminal = Some((status.raw() as u32, 0)),
             }
         }
+        // The selected Ps frame has no hosted ServiceWait parent to restore. Leave an inline
+        // result untouched until that frame's pump observes and binds this source Work.
+        // A Pending dispatch keeps its existing independent Reply path.
+        if hold_inline_terminal && !self.pending && self.terminal.is_some() {
+            return false;
+        }
         if self.pending && !self.reply_entered {
             return self.publish_reply(STATUS_PENDING as u32, direct);
         }
@@ -1804,6 +1818,22 @@ pub(crate) unsafe fn inline_terminal_state(
     if work.indeterminate { return Some(Terminal::Indeterminate); }
     if work.terminal_acknowledged { return Some(Terminal::Acknowledged); }
     work.terminal.is_some().then_some(Terminal::Unacknowledged)
+}
+
+/// An exact, unique direct source request that a selected Ps continuation can own.
+/// Pending work and entered Replies keep their independent completion path.
+pub(crate) unsafe fn unowned_inline_source_work(
+    route: Route,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+) -> bool {
+    let mut matches = (&*core::ptr::addr_of!(WORK)).iter().enumerate().filter(|(_, row)|
+        row.as_ref().is_some_and(|work| work.route == route && work.dispatch == dispatch
+            && work.reply == reply && work.token == token));
+    let Some((index, Some(work))) = matches.next() else { return false; };
+    matches.next().is_none() && !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
+        && work.unowned_inline_candidate()
 }
 
 /// Bind only the direct Work for the kernel job's observed service wait. The returned full
@@ -1973,7 +2003,7 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
         .expect("preflight nested Work exclusion");
     let before_attempt = work.terminal_packet.as_ref()
         .map_or(0, |packet| packet.dispatch_observation().0);
-    let done = work.advance(handler, false);
+    let done = work.advance(handler, false, false);
     let observation = work.terminal_packet.as_ref().map(|packet| packet.dispatch_observation());
     let step = if work.indeterminate
         || work.terminal_packet.as_ref().is_some_and(|packet| packet.indeterminate()) {
@@ -2069,12 +2099,22 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     let count = (&*core::ptr::addr_of!(WORK)).len();
     if count == 0 { return false; }
     let start = CURSOR.load(Ordering::Relaxed) as usize % count;
-    let Some((index, mut work)) = (0..count).find_map(|step| {
+    let Some((index, mut work, hold_inline_terminal)) = (0..count).find_map(|step| {
         let index = (start + step) % count;
         if (&*core::ptr::addr_of!(EXECUTING)).contains(&index) { return None; }
-        // A selected kernel wait has already yielded this inline terminal. Its activation
-        // retains an exact admission even if binding was temporarily refused; do not let the
-        // generic direct path settle its page or Reply before that owner can bind.
+        // Snapshot selected ownership before taking Work. If a prior pass produced an
+        // inline terminal, leave that terminal untouched until the Ps pump binds it.
+        let hold_inline_terminal = (&*core::ptr::addr_of!(WORK))[index].as_ref().is_some_and(|work|
+            work.unowned_inline_candidate()
+                && crate::service_sec_image::kernel_provider_activation::selected_inline_source_wait(
+                    crate::win32k_glue::ServiceWaitYield {
+                        route: work.route, dispatch: work.dispatch,
+                        reply: work.reply, token: work.token,
+                    },
+                ));
+        if hold_inline_terminal && (&*core::ptr::addr_of!(WORK))[index]
+            .as_ref().is_some_and(|work| work.terminal.is_some()) { return None; }
+        // An observed source yield also retains its exact Work across refused binding.
         if (&*core::ptr::addr_of!(WORK))[index].as_ref().is_some_and(|work|
             crate::service_sec_image::kernel_provider_activation::pending_resumed_wait(
                 crate::win32k_glue::ServiceWaitYield {
@@ -2084,7 +2124,8 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
             )) { return None; }
         if nested_ready_only && !(&*core::ptr::addr_of!(WORK))[index]
             .as_ref().is_some_and(|work| work.ready_for_nested_step()) { return None; }
-        (&mut *core::ptr::addr_of_mut!(WORK))[index].take().map(|work| (index, work))
+        (&mut *core::ptr::addr_of_mut!(WORK))[index].take()
+            .map(|work| (index, work, hold_inline_terminal))
     }) else { return false };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
@@ -2094,7 +2135,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
     let before = work.progress_state();
     let mut done = if work.awaiting_page_handoff { false }
-        else { work.advance(handler, true) };
+        else { work.advance(handler, true, hold_inline_terminal) };
     if work.awaiting_page_handoff && !work.indeterminate {
         // Only a direct inline terminal restores before waking. Pending requests and kernel
         // jobs have already sent their Reply and must first prove its acknowledgement.

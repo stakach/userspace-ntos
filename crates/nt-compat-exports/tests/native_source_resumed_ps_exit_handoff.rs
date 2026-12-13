@@ -53,7 +53,7 @@ fn resumed_ps_exit_source_terminal_is_selected_by_its_old_wait() {
         section(
             SOURCE,
             "pub(crate) unsafe fn source_work_yield(",
-            "/// Lend the publication",
+            "/// Before a direct source step",
             false,
         ),
     );
