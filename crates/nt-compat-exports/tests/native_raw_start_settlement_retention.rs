@@ -48,7 +48,7 @@ struct Request(u64);
 struct Receipt { id: u64, dropped: Rc<Cell<u64>> }
 impl Drop for Receipt { fn drop(&mut self) { self.dropped.set(self.dropped.get() + 1); } }
 struct Reply { reply_cap: u64, send_attempted: bool, send_succeeded: bool,
-    abandoned: bool, delivery_retired: bool }
+    receive_detached: bool, abandoned: bool, delivery_retired: bool }
 impl Reply {
     unsafe fn retire_delivery(&mut self) { self.delivery_retired = true; }
     unsafe fn send_once(&mut self, handler: &mut ExecNtHandler, _: u32) -> bool {
@@ -114,6 +114,14 @@ impl Ledger {
 }
 struct ExecNtHandler { pending_pnp_operations: Table, pnp_start_device_calls: Ledger,
     sends: u64, records: u64, refuse_send: bool }
+enum RawStartTracePhase {
+    LedgerRefused, LedgerRecorded, ReplyRefused, ReplyPending, ReplySent, ReplyRecorded,
+}
+#[derive(Default)]
+struct RawStartTraceDetail {
+    slot: u64, status: u32, provider_irp: u64, reply_cap: u64, flags: u64,
+}
+fn trace_raw_start(_: Request, _: RawStartTracePhase, _: RawStartTraceDetail) {}
 fn record_pending_start_reply(handler: &mut ExecNtHandler, _: Request, _: u32, _: bool) -> bool {
     handler.records += 1;
     !handler.pnp_start_device_calls.refuse_reply
@@ -126,7 +134,7 @@ fn handler(refuse_completion: bool, refuse_reply: bool) -> ExecNtHandler {
         pending_pnp_operations: Table {
             row: Some(PendingPnpOperation { raw_start: Some(PendingRawStart {
                 reply: Some(Reply { reply_cap: 71, send_attempted: false, send_succeeded: false,
-                    abandoned: false, delivery_retired: false }),
+                    receive_detached: true, abandoned: false, delivery_retired: false }),
                 settlement: None,
                 ledger_abandoned: false,
             }) }),

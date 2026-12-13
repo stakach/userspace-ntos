@@ -20,6 +20,115 @@ pub(crate) enum ChildVspacePublicationObservation {
 static PNP_START_RESULT_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_START_FAILURE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_START_LOOKUP_CONTEXT_TRACE_N: AtomicU64 = AtomicU64::new(0);
+// Each of the first 32 START requests can emit a phase once. A stuck provider cannot
+// exhaust the diagnostic budget by repeatedly redriving the same pending row.
+static RAW_START_TRACE_SEEN: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
+
+#[derive(Clone, Copy)]
+pub(crate) enum RawStartTracePhase {
+    Route = 0,
+    PrepRejected = 1,
+    ProviderPrepared = 2,
+    Dispatch = 3,
+    InitialProgress = 4,
+    RedriveProgress = 5,
+    LedgerRecorded = 6,
+    LedgerRefused = 7,
+    ReplyPending = 8,
+    ReplySent = 9,
+    ReplyRefused = 10,
+    ReplyRecorded = 11,
+    TransferPublished = 12,
+    TransferRefused = 13,
+}
+
+impl RawStartTracePhase {
+    fn name(self) -> &'static [u8] {
+        match self {
+            Self::Route => b"route",
+            Self::PrepRejected => b"prep-rejected",
+            Self::ProviderPrepared => b"provider-prepared",
+            Self::Dispatch => b"dispatch",
+            Self::InitialProgress => b"initial-progress",
+            Self::RedriveProgress => b"redrive-progress",
+            Self::LedgerRecorded => b"ledger-recorded",
+            Self::LedgerRefused => b"ledger-refused",
+            Self::ReplyPending => b"reply-pending",
+            Self::ReplySent => b"reply-sent",
+            Self::ReplyRefused => b"reply-refused",
+            Self::ReplyRecorded => b"reply-recorded",
+            Self::TransferPublished => b"transfer-published",
+            Self::TransferRefused => b"transfer-refused",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct RawStartTraceDetail {
+    pub(crate) slot: u64,
+    pub(crate) status: u32,
+    pub(crate) provider_irp: u64,
+    pub(crate) reply_cap: u64,
+    /// Progress: 0 awaiting, 1 not entered, 2 lifecycle complete, 3 ownership lost.
+    /// Dispatch: 0 refusal, 1 accepted. Reply: attempt/success/detached/abandoned bits.
+    pub(crate) flags: u64,
+}
+
+fn raw_start_trace_once(request: nt_pnp_manager::StartDeviceRequestIdentity,
+    phase: RawStartTracePhase) -> bool {
+    let Some(index) = request.sequence().checked_sub(1)
+        .filter(|index| *index < RAW_START_TRACE_SEEN.len() as u64) else { return false };
+    let bit = 1u64 << phase as u8;
+    RAW_START_TRACE_SEEN[index as usize].fetch_or(bit, Ordering::Relaxed) & bit == 0
+}
+
+pub(crate) fn trace_raw_start(request: nt_pnp_manager::StartDeviceRequestIdentity,
+    phase: RawStartTracePhase, detail: RawStartTraceDetail) {
+    if !raw_start_trace_once(request, phase) { return; }
+    print_str(b"[raw-start] call=");
+    print_u64(request.sequence());
+    print_str(b" phase=");
+    print_str(phase.name());
+    print_str(b" slot/status/irp/reply/flags=");
+    print_u64(detail.slot);
+    print_str(b"/0x");
+    print_hex_u64(detail.status as u64);
+    print_str(b"/");
+    print_u64(detail.provider_irp);
+    print_str(b"/");
+    print_u64(detail.reply_cap);
+    print_str(b"/");
+    print_u64(detail.flags);
+    print_str(b"\n");
+}
+
+unsafe fn trace_raw_start_snapshot(request: nt_pnp_manager::StartDeviceRequestIdentity,
+    instance: &str) {
+    if !raw_start_trace_once(request, RawStartTracePhase::Route) { return; }
+    let snapshot = driver_launch::raw_start_diagnostic_snapshot(instance);
+    print_str(b"[raw-start] call=");
+    print_u64(request.sequence());
+    print_str(b" phase=route instance=");
+    print_str(instance.as_bytes());
+    let Some(snapshot) = snapshot else {
+        print_str(b" snapshot=missing\n");
+        return;
+    };
+    print_str(b" devnode/gen/pdo/state/raw-ok=");
+    print_u64(snapshot.devnode);
+    print_str(b"/"); print_u64(snapshot.generation);
+    print_str(b"/"); print_u64(snapshot.pdo);
+    print_str(b"/"); print_u64(snapshot.state as u64);
+    print_str(b"/"); print_u64(snapshot.raw_device_ok as u64);
+    print_str(b" boot-raw/translated/requirements/allocated-raw/translated/ready=");
+    for (index, value) in [snapshot.boot_raw, snapshot.boot_translated,
+        snapshot.requirements, snapshot.allocated_raw, snapshot.allocated_translated,
+        snapshot.resources_ready as u8].into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_u64(value as u64);
+    }
+    print_str(b"\n");
+}
 static PNP_DEVICE_STATUS_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_DEVICE_STATUS_FAILURE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 // Diagnostic only: identify any legacy FAT lookup attempted after the boot route drains.
@@ -19625,20 +19734,34 @@ impl ExecNtHandler {
         instance: &str,
         request: nt_pnp_manager::StartDeviceRequestIdentity,
     ) -> u32 {
+        trace_raw_start_snapshot(request, instance);
         if REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0 || !wait_reply_pool_has_free() {
+            trace_raw_start(request, RawStartTracePhase::PrepRejected,
+                RawStartTraceDetail { status: STATUS_INSUFFICIENT_RESOURCES, ..Default::default() });
             return self.pnp_complete_start_without_irp(request, STATUS_INSUFFICIENT_RESOURCES);
         }
         let reservation = match self.pending_pnp_operations.reserve() {
             Ok(reservation) => reservation,
-            Err(_) => return self.pnp_complete_start_without_irp(request, STATUS_INSUFFICIENT_RESOURCES),
+            Err(_) => {
+                trace_raw_start(request, RawStartTracePhase::PrepRejected,
+                    RawStartTraceDetail { status: STATUS_INSUFFICIENT_RESOURCES, ..Default::default() });
+                return self.pnp_complete_start_without_irp(request, STATUS_INSUFFICIENT_RESOURCES);
+            }
         };
         let Some(reply) = PendingStartSyscallReply::before_native(self, reservation.slot()) else {
+            trace_raw_start(request, RawStartTracePhase::PrepRejected,
+                RawStartTraceDetail { slot: reservation.slot() as u64,
+                    status: STATUS_INSUFFICIENT_RESOURCES, ..Default::default() });
             let _ = self.pending_pnp_operations.cancel(reservation);
             return self.pnp_complete_start_without_irp(request, STATUS_INSUFFICIENT_RESOURCES);
         };
         // The pending ledger path and physical Reply owner are established before the raw PDO
         // provider can mutate PnP state or dispatch its canonical START IRP.
         if self.pnp_start_device_calls.mark_pending(request).is_err() {
+            trace_raw_start(request, RawStartTracePhase::PrepRejected,
+                RawStartTraceDetail { slot: reservation.slot() as u64,
+                    status: STATUS_INSUFFICIENT_RESOURCES, reply_cap: reply.reply_cap,
+                    ..Default::default() });
             self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                 operation: OwnedPendingPnpOperation::RawStartNoProvider,
                 reservation,
@@ -19655,6 +19778,10 @@ impl ExecNtHandler {
         let (pdo, owner) = match driver_launch::prepare_hosted_raw_pdo_start_for_instance(instance) {
             Ok(prepared) => prepared,
             Err(status) => {
+                trace_raw_start(request, RawStartTracePhase::PrepRejected,
+                    RawStartTraceDetail { slot: reservation.slot() as u64,
+                        status: status.raw() as u32, reply_cap: reply.reply_cap,
+                        ..Default::default() });
                 self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                     operation: OwnedPendingPnpOperation::RawStartNoProvider,
                     reservation,
@@ -19670,6 +19797,10 @@ impl ExecNtHandler {
             }
         };
         let Some(provider_irp) = owner.direct_provider_irp() else {
+            trace_raw_start(request, RawStartTracePhase::PrepRejected,
+                RawStartTraceDetail { slot: reservation.slot() as u64,
+                    status: STATUS_INVALID_DEVICE_REQUEST, reply_cap: reply.reply_cap,
+                    ..Default::default() });
             self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                 operation: OwnedPendingPnpOperation::RawStartUnroutable {
                     owner: Some(owner), request: Some(request),
@@ -19681,13 +19812,40 @@ impl ExecNtHandler {
             });
             return nt_status::NtStatus::PENDING.raw() as u32;
         };
+        trace_raw_start(request, RawStartTracePhase::ProviderPrepared,
+            RawStartTraceDetail { slot: reservation.slot() as u64,
+                provider_irp: provider_irp.raw(), reply_cap: reply.reply_cap,
+                ..Default::default() });
         let mut start = match driver_launch::begin_hosted_raw_pdo_start_dispatch(pdo, provider_irp) {
-            Ok(token) => OwnedHostedRawPdoStart::new(pdo, owner, provider_irp, token, request),
-            Err(status) => OwnedHostedRawPdoStart::without_token(
-                pdo, owner, provider_irp, request, status.raw() as u32,
-            ),
+            Ok(token) => {
+                trace_raw_start(request, RawStartTracePhase::Dispatch,
+                    RawStartTraceDetail { slot: reservation.slot() as u64,
+                        provider_irp: provider_irp.raw(), reply_cap: reply.reply_cap,
+                        flags: 1, ..Default::default() });
+                OwnedHostedRawPdoStart::new(pdo, owner, provider_irp, token, request)
+            }
+            Err(status) => {
+                trace_raw_start(request, RawStartTracePhase::Dispatch,
+                    RawStartTraceDetail { slot: reservation.slot() as u64,
+                        status: status.raw() as u32, provider_irp: provider_irp.raw(),
+                        reply_cap: reply.reply_cap, ..Default::default() });
+                OwnedHostedRawPdoStart::without_token(
+                    pdo, owner, provider_irp, request, status.raw() as u32,
+                )
+            }
         };
         let progress = start.drive(PnpDeviceActions::of(&self.pnp_freeze));
+        let (flags, status) = match &progress {
+            RawPdoStartProgress::Awaiting => (0, 0),
+            RawPdoStartProgress::NotEntered { status, .. } => (1, *status),
+            RawPdoStartProgress::Complete { status, .. } => (2, *status),
+            RawPdoStartProgress::OwnershipLost { status, .. } => (3, *status),
+            RawPdoStartProgress::Released => (4, 0),
+        };
+        trace_raw_start(request, RawStartTracePhase::InitialProgress,
+            RawStartTraceDetail { slot: reservation.slot() as u64, status,
+                provider_irp: provider_irp.raw(), reply_cap: reply.reply_cap,
+                flags, ..Default::default() });
         self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
             operation: OwnedPendingPnpOperation::RawStart(start),
             reservation,

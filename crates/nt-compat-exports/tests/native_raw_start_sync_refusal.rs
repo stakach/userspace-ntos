@@ -46,7 +46,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static REPLY_MAIN_SLOT: AtomicU64 = AtomicU64::new(71);
 const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000_009a;
+const STATUS_INVALID_DEVICE_REQUEST: u32 = 0xc000_0010;
 fn wait_reply_pool_has_free() -> bool { true }
+enum RawStartTracePhase { PrepRejected, ProviderPrepared, Dispatch, InitialProgress }
+#[derive(Default)]
+struct RawStartTraceDetail {
+    slot: u64, status: u32, provider_irp: u64, reply_cap: u64, flags: u64,
+}
+fn trace_raw_start(_: Request, _: RawStartTracePhase, _: RawStartTraceDetail) {}
+fn trace_raw_start_snapshot(_: Request, _: &str) {}
 
 mod nt_status {
     #[derive(Clone, Copy)]
@@ -87,12 +95,15 @@ impl Table {
 struct PnpFreeze;
 struct PnpDeviceActions;
 impl PnpDeviceActions { fn of(_: &PnpFreeze) -> Self { Self } }
-struct ProviderOwner { irp: Option<u64> }
-impl ProviderOwner { fn direct_provider_irp(&self) -> Option<u64> { self.irp } }
+#[derive(Clone, Copy)]
+struct IrpId(u64);
+impl IrpId { fn raw(self) -> u64 { self.0 } }
+struct ProviderOwner { irp: Option<IrpId> }
+impl ProviderOwner { fn direct_provider_irp(&self) -> Option<IrpId> { self.irp } }
 struct OwnedHostedRawPdoStart;
 impl OwnedHostedRawPdoStart {
-    fn new(_: u64, _: ProviderOwner, _: u64, _: u64, _: Request) -> Self { Self }
-    fn without_token(_: u64, _: ProviderOwner, _: u64, _: Request, _: u32) -> Self { Self }
+    fn new(_: u64, _: ProviderOwner, _: IrpId, _: u64, _: Request) -> Self { Self }
+    fn without_token(_: u64, _: ProviderOwner, _: IrpId, _: Request, _: u32) -> Self { Self }
     fn drive(&mut self, _: PnpDeviceActions) -> RawPdoStartProgress {
         RawPdoStartProgress::Complete {
             request: Some(Request(9)), receipt: Receipt {
@@ -117,9 +128,11 @@ enum RawStartSettlement {
     LedgerRecorded { request: Request, status: u32, ownership_lost: bool },
     LateReceipt(Receipt),
 }
-struct PendingStartSyscallReply;
+struct PendingStartSyscallReply { reply_cap: u64 }
 impl PendingStartSyscallReply {
-    unsafe fn before_native(_: &ExecNtHandler, _: usize) -> Option<Self> { Some(Self) }
+    unsafe fn before_native(_: &ExecNtHandler, _: usize) -> Option<Self> {
+        Some(Self { reply_cap: 71 })
+    }
 }
 struct PendingRawStart { reply: Option<PendingStartSyscallReply>,
     settlement: Option<RawStartSettlement>, ledger_abandoned: bool }
@@ -132,9 +145,9 @@ mod driver_launch {
     pub fn prepare_hosted_raw_pdo_start_for_instance(_: &str)
         -> Result<(u64, ProviderOwner), nt_status::NtStatus> {
         Ok((17, ProviderOwner { irp: MISSING_IRP.with(|missing|
-            (!missing.get()).then_some(31)) }))
+            (!missing.get()).then_some(IrpId(31))) }))
     }
-    pub fn begin_hosted_raw_pdo_start_dispatch(_: u64, _: u64)
+    pub fn begin_hosted_raw_pdo_start_dispatch(_: u64, _: IrpId)
         -> Result<u64, nt_status::NtStatus> { Ok(41) }
 }
 

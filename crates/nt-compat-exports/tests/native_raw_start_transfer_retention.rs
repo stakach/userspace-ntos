@@ -42,14 +42,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static REPLY_MAIN_SLOT: AtomicU64 = AtomicU64::new(71);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Reservation(u64);
+impl Reservation { fn slot(self) -> usize { self.0 as usize } }
+#[derive(Clone, Copy)]
+struct Request(u64);
 struct Operation { id: u64 }
-struct Reply { admit: bool }
+impl Operation { fn request_identity(&self) -> Option<Request> { Some(Request(self.id)) } }
+enum OwnedPendingPnpOperation {
+    RawStart(Operation),
+    RawStartUnroutable { request: Option<Request> },
+}
+enum RawStartTracePhase { TransferPublished, TransferRefused }
+#[derive(Default)]
+struct RawStartTraceDetail {
+    slot: u64, status: u32, provider_irp: u64, reply_cap: u64, flags: u64,
+}
+fn trace_raw_start(_: Request, _: RawStartTracePhase, _: RawStartTraceDetail) {}
+struct Reply { admit: bool, reply_cap: u64 }
 impl Reply { unsafe fn publish_selector(&mut self) -> bool { self.admit } }
 struct PendingRawStart { reply: Option<Reply> }
 struct PendingPnpSyscallReply { tid: u64, badge: u64, reply_cap: u64 }
-struct PendingPnpOperation { operation: Operation, reservation: Reservation,
+struct PendingPnpOperation { operation: OwnedPendingPnpOperation, reservation: Reservation,
     reply: Option<PendingPnpSyscallReply>, raw_start: Option<PendingRawStart> }
-struct PendingPnpOperationTransfer { operation: Operation, reservation: Reservation,
+struct PendingPnpOperationTransfer { operation: OwnedPendingPnpOperation, reservation: Reservation,
     raw_start: Option<PendingRawStart> }
 struct Table { refuse: bool, row: Option<PendingPnpOperation> }
 impl Table {
@@ -84,9 +98,9 @@ fn refused_publication_retains_exact_operation_and_caller() {
     };
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         pending_pnp_operation_transfer(&mut handler,
-            PendingPnpOperationTransfer { operation: Operation { id: 83 },
+            PendingPnpOperationTransfer { operation: OwnedPendingPnpOperation::RawStart(Operation { id: 83 }),
                 reservation: Reservation(3), raw_start: Some(PendingRawStart {
-                    reply: Some(Reply { admit: true }),
+                    reply: Some(Reply { admit: true, reply_cap: 71 }),
                 }) })
     }));
     assert!(result.is_ok(), "a stale table generation cannot panic the root");
@@ -101,9 +115,9 @@ fn refused_selector_keeps_published_row_and_blocks_receive() {
         pending_pnp_operation_transfer: None, current_tid: 9, current_badge: 17,
     };
     let admitted = unsafe { pending_pnp_operation_transfer(&mut handler,
-        PendingPnpOperationTransfer { operation: Operation { id: 84 },
+        PendingPnpOperationTransfer { operation: OwnedPendingPnpOperation::RawStart(Operation { id: 84 }),
             reservation: Reservation(3), raw_start: Some(PendingRawStart {
-                reply: Some(Reply { admit: false }),
+                reply: Some(Reply { admit: false, reply_cap: 71 }),
             }) }) };
     assert!(!admitted, "a refused Reply selector cannot authorize another receive");
     assert!(handler.pending_pnp_operations.row.is_some(), "raw owner remains published");
