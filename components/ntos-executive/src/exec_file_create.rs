@@ -33,7 +33,11 @@ fn trace_pnp_install_pipe(stage: &[u8], pi: usize, generation: Option<u64>, stat
 }
 
 impl ExecNtHandler {
-    pub(super) unsafe fn nt_create_file_service(&mut self, args: &[u64]) -> u32 {
+    pub(super) unsafe fn nt_create_file_service(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         let file_handle_out = args[0];
         let desired_access = nt_ulong_arg(args[1]);
         let file_attributes = nt_ulong_arg(args[5]);
@@ -91,6 +95,11 @@ impl ExecNtHandler {
             Ok(captured) => captured,
             Err(status) => return status,
         };
+        if let Err(status) =
+            self.admit_created_object_attribute_bits(captured.attributes, previous_mode)
+        {
+            return status;
+        }
         let parse_root = match self.resolve_file_parse_root(&captured) {
             Ok(root) => root,
             Err(status) => return status,

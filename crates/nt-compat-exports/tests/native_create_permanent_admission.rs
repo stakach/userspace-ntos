@@ -7,6 +7,7 @@
 
 const HANDLER: &str = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
 const DEBUG_OBJECT: &str = include_str!("../../../components/ntos-executive/src/exec_debug_object.rs");
+const FILE_CREATE: &str = include_str!("../../../components/ntos-executive/src/exec_file_create.rs");
 
 fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     source
@@ -94,5 +95,38 @@ fn permanent_openif_checks_creation_privilege_before_existing_name_resolution() 
         debug,
         "self.admit_created_object_attributes(captured, previous_mode)",
         "self.obj_resolve(path, root)",
+    );
+}
+
+#[test]
+fn permanent_file_creation_is_admitted_before_file_parse_or_irp() {
+    let create = between(
+        FILE_CREATE,
+        "pub(super) unsafe fn nt_create_file_service(",
+        "let parse_root = match self.resolve_file_parse_root(&captured)",
+    );
+    order(
+        create,
+        "self.capture_file_object_attributes(args[2])",
+        "self.admit_created_object_attribute_bits(captured.attributes, previous_mode)",
+    );
+}
+
+#[test]
+fn permanent_named_pipe_creation_is_admitted_before_file_parse_or_irp() {
+    let create = between(
+        HANDLER,
+        "NativeService::NtCreateNamedPipeFile => unsafe {",
+        "NativeService::NtCreatePort => unsafe {",
+    );
+    order(
+        create,
+        "self.capture_file_object_attributes(args[2])",
+        "self.admit_created_object_attribute_bits(captured.attributes, ctx.previous_mode)",
+    );
+    order(
+        create,
+        "self.admit_created_object_attribute_bits(captured.attributes, ctx.previous_mode)",
+        "self.resolve_file_parse_root(&captured)",
     );
 }

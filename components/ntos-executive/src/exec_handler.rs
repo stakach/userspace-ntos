@@ -34112,6 +34112,9 @@ impl ExecNtHandler {
                     Ok(captured) => captured,
                     Err(status) => return status,
                 };
+                if let Err(status) = self.admit_created_object_attribute_bits(captured.attributes, ctx.previous_mode) {
+                    return status;
+                }
                 let parse_root = match self.resolve_file_parse_root(&captured) {
                     Ok(root) => root,
                     Err(status) => return status,
@@ -40434,7 +40437,9 @@ impl ExecNtHandler {
             // CreateOptions=args[8], EaBuffer=args[9], EaLength=args[10].
             // Route named-pipe client opens through the isolated npfs FSD for every hosted process.
             // Other file namespaces remain unsupported rather than receiving a fake handle.
-            NativeService::NtCreateFile => unsafe { self.nt_create_file_service(args) },
+            NativeService::NtCreateFile => unsafe {
+                self.nt_create_file_service(args, ctx.previous_mode)
+            },
             // NtCancelIoFile(FileHandle[R10], *IoStatusBlock[RDX]). Cancel all pending I/O issued by
             // the current thread for the target FILE_OBJECT. The cancelled IRPs complete through
             // their own IOSBs/events/file objects with STATUS_CANCELLED; this syscall's IOSB reports
