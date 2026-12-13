@@ -426,6 +426,8 @@ impl PendingStartProofLedger {
         Self { rows: Vec::new() }
     }
 
+    /// Publish a value that is safe to drop on refusal. Entered native owners must use
+    /// [`Self::publish_retained`] so a stale reservation returns their move-only state.
     pub fn publish(
         &mut self,
         proof: PendingStartTerminalProof,
@@ -577,6 +579,16 @@ impl<T> PendingOperationTable<T> {
         reservation: PendingOperationReservation,
         value: T,
     ) -> Result<usize, PendingOperationTableError> {
+        self.publish_retained(reservation, value).map_err(|(error, _value)| error)
+    }
+
+    /// Publish an exact pre-entry reservation without dropping an entered native owner if
+    /// its slot was unexpectedly refused. The caller must keep the returned value fenced.
+    pub fn publish_retained(
+        &mut self,
+        reservation: PendingOperationReservation,
+        value: T,
+    ) -> Result<usize, (PendingOperationTableError, T)> {
         match self.slots.get(reservation.slot) {
             Some(Slot::Reserved { generation }) if *generation == reservation.generation => {
                 self.slots[reservation.slot] = Slot::Occupied {
@@ -585,7 +597,7 @@ impl<T> PendingOperationTable<T> {
                 };
                 Ok(reservation.slot)
             }
-            _ => Err(PendingOperationTableError::StaleReservation),
+            _ => Err((PendingOperationTableError::StaleReservation, value)),
         }
     }
 
