@@ -25038,16 +25038,12 @@ impl ExecNtHandler {
             return Ok(());
         }
         let caller = self.native_handle_caller(previous_mode)?;
-        let mut subject = nt_user_host::native_caller_subject::NativeCallerSubject::capture(
-            &self.pm, &mut self.token_store, caller,
-        )?;
-        let admission = (|| {
-            let tokens = subject.resolve(&self.token_store)?;
-            nt_security::authorize_permanent_object_creation(true, &tokens, subject.mode())
-                .map(|_| ())
-        })();
-        subject.release(&mut self.token_store)?;
-        admission
+        nt_user_host::native_caller_subject::admit_permanent_object_creation(
+            &self.pm,
+            &mut self.token_store,
+            caller,
+            attributes,
+        )
     }
 
     /// Process and Thread object types reject these create flags before either object is

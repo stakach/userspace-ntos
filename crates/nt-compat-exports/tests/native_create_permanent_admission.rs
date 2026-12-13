@@ -147,6 +147,18 @@ fn permanent_token_creation_is_admitted_before_token_insertion() {
 }
 
 #[test]
+fn native_create_admission_uses_the_executable_caller_contract() {
+    let admission = between(
+        HANDLER,
+        "fn admit_created_object_attribute_bits(",
+        "unsafe fn validate_process_thread_create_attributes(",
+    );
+    assert!(admission.contains(
+        "nt_user_host::native_caller_subject::admit_permanent_object_creation("
+    ));
+}
+
+#[test]
 fn process_and_thread_type_invalid_attributes_are_rejected_before_publication() {
     let thread_ex = between(
         HANDLER,
