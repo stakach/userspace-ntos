@@ -210,8 +210,7 @@ pub(crate) unsafe fn service_wait_census(
 
 static NESTED_PNP_SERVICE_WAIT_ROWS: AtomicU64 = AtomicU64::new(0);
 const NESTED_PNP_SERVICE_WAIT_LIMIT: u64 = 64;
-static SERVICE_WAIT_OWNER_TRACES: AtomicU64 = AtomicU64::new(0);
-const SERVICE_WAIT_OWNER_TRACE_LIMIT: u64 = 512;
+static SERVICE_WAIT_PARKS: AtomicU64 = AtomicU64::new(0);
 
 fn wait_phase_receipt(phase: WaitPhase) -> u64 {
     match phase {
@@ -405,7 +404,8 @@ unsafe fn park(route: PeerRoute, token: u64, kind: WaitKind) -> Result<(), Error
         error
     })?;
     let autonomous = matches!(source.kind, PhysicalSourceKind::SystemThread { .. });
-    let nested_pnp_trace = crate::spawn_hosts::active_pnp_start_receive()
+    let selected_pnp = crate::spawn_hosts::active_pnp_start_receive();
+    let nested_pnp_trace = selected_pnp
         && NESTED_PNP_SERVICE_WAIT_ROWS.fetch_update(Ordering::AcqRel, Ordering::Acquire,
             |used| (used < NESTED_PNP_SERVICE_WAIT_LIMIT).then_some(used + 1)).is_ok();
     let waits = &mut *core::ptr::addr_of_mut!(WAITS);
@@ -490,10 +490,10 @@ unsafe fn park(route: PeerRoute, token: u64, kind: WaitKind) -> Result<(), Error
         return Err(Error::Admission);
     }
     waits[index].phase = WaitPhase::Parked;
-    waits[index].owner_trace = SERVICE_WAIT_OWNER_TRACES.fetch_update(
-        Ordering::AcqRel, Ordering::Acquire,
-        |used| (used < SERVICE_WAIT_OWNER_TRACE_LIMIT).then_some(used + 1),
-    ).is_ok();
+    let ordinal = SERVICE_WAIT_PARKS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    waits[index].owner_trace = nt_user_host::service_wait_trace::trace_service_wait_lifecycle(
+        ordinal, selected_pnp, false, crate::DEBUG_TRACE,
+    );
     trace_service_wait_owner(
         b"parked", &waits[index], Some(core::panic::Location::caller()),
     );
@@ -1029,6 +1029,8 @@ unsafe fn wake_service_inner(
     }
     if !matches!(result, Ok(IngressReplyObservation::Acknowledged)) {
         if let Some(wait) = wait_exact(route, dispatch, reply, token) {
+            // Preserve the remaining owner transitions after this exceptional Reply result.
+            wait.owner_trace = true;
             trace_service_wait_owner(b"reply-unacknowledged", wait, None);
         }
         return Err(Error::Reply);
