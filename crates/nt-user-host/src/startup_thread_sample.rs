@@ -6,6 +6,22 @@
 
 use crate::thread_binding::ThreadBinding;
 use nt_process::ThreadLifetime;
+use core::ops::RangeInclusive;
+
+/// Admit a finite secondary observation only while the original sampled thread
+/// and its process generation are still the published owner. A native read can
+/// yield, so callers check again after copying client memory before printing it.
+pub fn exact_extra_sample<R: Copy + Eq>(
+    ordinal: u64,
+    window: RangeInclusive<u64>,
+    claimed: ThreadBinding<R>,
+    lifetime: ThreadLifetime,
+    current: Option<ThreadBinding<R>>,
+    current_lifetime: Option<ThreadLifetime>,
+) -> bool {
+    window.contains(&ordinal) && current == Some(claimed)
+        && current_lifetime == Some(lifetime)
+}
 
 pub struct StartupThreadSampleGate<R> {
     owner: ThreadBinding<R>,

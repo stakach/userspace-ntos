@@ -2,7 +2,9 @@
 //! thread, at a bounded cadence. Observing it never grants execution rights.
 
 use crate::process_identity::{ProcessGeneration, ProcessIdentity};
-use crate::startup_thread_sample::{StartupThreadSampleGate, StartupThreadSampleRoster};
+use crate::startup_thread_sample::{
+    exact_extra_sample, StartupThreadSampleGate, StartupThreadSampleRoster,
+};
 use crate::thread_binding::ThreadBinding;
 use nt_process::ProcessManager;
 
@@ -119,4 +121,38 @@ fn startup_worker_slot_rejects_main_binding_without_spending_budget() {
     assert_eq!(roster.claim_for_role(1, Role::Worker, Some(worker), Some(lifetime), 1100), Some(2),
         "wrong-role observations cannot consume the worker's finite budget");
     assert_eq!(roster.claim_for_role(1, Role::Worker, Some(worker), Some(lifetime), 1200), None);
+}
+
+#[test]
+fn extra_loader_observation_requires_the_claimed_live_owner_and_bounded_window() {
+    let (mut pm, binding, lifetime) = captured();
+    let window = 12..=24;
+    assert!(!exact_extra_sample(11, window.clone(), binding, lifetime,
+        Some(binding), Some(lifetime)));
+    assert!(exact_extra_sample(12, window.clone(), binding, lifetime,
+        Some(binding), Some(lifetime)));
+    assert!(exact_extra_sample(24, window.clone(), binding, lifetime,
+        Some(binding), Some(lifetime)));
+    assert!(!exact_extra_sample(25, window.clone(), binding, lifetime,
+        Some(binding), Some(lifetime)));
+
+    let recycled_process = ThreadBinding {
+        process: ProcessIdentity {
+            generation: ProcessGeneration::Hosted(8), ..binding.process
+        },
+        ..binding
+    };
+    assert!(!exact_extra_sample(20, window.clone(), binding, lifetime,
+        Some(recycled_process), Some(lifetime)));
+    assert!(!exact_extra_sample(20, window.clone(), binding, lifetime,
+        Some(ThreadBinding { tcb: binding.tcb + 1, ..binding }), Some(lifetime)));
+
+    let tid = binding.tid as u32;
+    pm.terminate_thread(tid, 0).unwrap();
+    let plan = pm.prepare_thread_activation(tid, 0x3000, 0, false, 0x7000, 0, false).unwrap();
+    pm.commit_thread_activation(plan).unwrap();
+    let reused_lifetime = pm.thread_lifetime(tid).unwrap();
+    assert!(!exact_extra_sample(20, window, binding, lifetime,
+        Some(binding), Some(reused_lifetime)),
+        "a recycled thread with the same TID and TCB cannot supply loader-lock evidence");
 }

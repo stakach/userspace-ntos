@@ -6,7 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_user_host::object_wait::diagnostic::{
     classify_wait_target, CurrentWaitTarget, ObjectWaitTargetStamp, WaitTargetClassification,
 };
-use nt_user_host::startup_thread_sample::StartupThreadSampleRoster;
+use nt_user_host::startup_thread_sample::{exact_extra_sample, StartupThreadSampleRoster};
 
 const INTERVAL_100NS: u64 = 10 * 10_000_000;
 const SAMPLES_PER_ROLE: u64 = 60;
@@ -115,8 +115,173 @@ unsafe fn sample_role(
         if let Some((record, age)) = exact_wait {
             print_exact_wait_target(handler, process_generation, lifetime.generation(), record, age);
         }
+        if valid {
+            sample_winlogon_loader_lock(handler_ptr, target, process, binding, lifetime, ordinal);
+            sample_winlogon_code_context(handler_ptr, target, process, binding, lifetime,
+                ordinal, &regs, b"main");
+        }
     }
     win32k_glue::trace_hosted_tcb_debug_state(b"startup-readiness-sample", binding.tcb, 0);
+}
+
+/// A small, finite view of the process's own loader critical section. The lock
+/// pointer comes from that process's PEB, never from a remembered ntdll address.
+/// A client-memory copy can yield, so no copied field is printed after an owner
+/// change. These observations neither acquire the lock nor wake its waiters.
+unsafe fn sample_winlogon_loader_lock(
+    handler_ptr: *mut ExecNtHandler,
+    target: nt_exe_image::SpawnTarget,
+    process: nt_user_host::process_identity::ProcessIdentity,
+    binding: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+    lifetime: nt_process::ThreadLifetime,
+    ordinal: u64,
+) {
+    const SAMPLE_WINDOW: core::ops::RangeInclusive<u64> = 12..=24;
+    let handler = &*handler_ptr;
+    let exact_owner = |handler: &ExecNtHandler| {
+        let current = handler.hosted_main_thread_sample_owner(target.pi);
+        handler.unique_live_execution_target(nt_exe_image::HostedProcessRole::InteractiveLogon)
+            == Some((target, process))
+            && exact_extra_sample(
+                ordinal, SAMPLE_WINDOW, binding, lifetime,
+                current.map(|(binding, _)| binding),
+                current.map(|(_, lifetime)| lifetime),
+            )
+    };
+    if !exact_owner(handler) { return; }
+    let Some(runtime) = hosted_process_runtime::hosted_process_runtime_for_exact(
+        target.pi, target.generation,
+    ) else { return; };
+    if runtime.scratch_base == 0 { return; }
+    let peb = handler.pm.query_process_basic(process.pid, u64::MAX)
+        .ok().map(|basic| basic.peb_base_address).filter(|peb| *peb != 0);
+    let lock = peb.and_then(|peb| peb.checked_add(0x110)).and_then(|address| {
+        fault_stack_diagnostics::read_fault_stack_word(
+            handler, target.pi, Some(process), address, 0, runtime.scratch_base,
+        )
+    }).filter(|lock| *lock >= 0x1_0000 && *lock < 0x0000_8000_0000_0000 && *lock & 7 == 0);
+    let read_lock = |offset| lock.and_then(|lock| lock.checked_add(offset)).and_then(|address| {
+        fault_stack_diagnostics::read_fault_stack_word(
+            handler, target.pi, Some(process), address, 0, runtime.scratch_base,
+        )
+    });
+    let counts = read_lock(0x8);
+    let owner = read_lock(0x10);
+    let semaphore = read_lock(0x18);
+    if !exact_owner(&*handler_ptr)
+        || hosted_process_runtime::hosted_process_runtime_for_exact(
+            target.pi, target.generation,
+        ).is_none_or(|current| current.scratch_base != runtime.scratch_base)
+    { return; }
+
+    print_str(b"[winlogon-loader-lock] sample/pi/pid/pgen/tid/tgen/tcb/peb/lock/read-mask/lock-count-bits/recursion-bits/owner/semaphore/owner-is-main=");
+    let mask = u64::from(peb.is_some()) | (u64::from(lock.is_some()) << 1)
+        | (u64::from(counts.is_some()) << 2) | (u64::from(owner.is_some()) << 3)
+        | (u64::from(semaphore.is_some()) << 4);
+    let generation = match process.generation {
+        nt_types::ProcessGeneration::Hosted(generation)
+        | nt_types::ProcessGeneration::Temporary(generation) => generation,
+    };
+    for (position, value) in [
+        ordinal, target.pi as u64, u64::from(process.pid), generation,
+        binding.tid, lifetime.generation(), binding.tcb, peb.unwrap_or(0),
+        lock.unwrap_or(0), mask,
+        counts.map_or(0, |words| words as u32 as u64),
+        counts.map_or(0, |words| (words >> 32) as u32 as u64),
+        owner.unwrap_or(0), semaphore.unwrap_or(0),
+        u64::from(owner == Some(binding.tid)),
+    ].into_iter().enumerate() {
+        if position != 0 { print_str(b"/"); }
+        print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+/// TCB register sampling can report a blocked syscall's saved resume IP minus
+/// two bytes, so this is a *reported* RIP, not necessarily an instruction
+/// boundary. Copy neighboring client code and the top stack word under the
+/// exact process generation to distinguish that transport artifact from the
+/// bytes staged in ntdll. The probe has no execution or Reply authority.
+unsafe fn sample_winlogon_code_context(
+    handler_ptr: *mut ExecNtHandler,
+    target: nt_exe_image::SpawnTarget,
+    process: nt_user_host::process_identity::ProcessIdentity,
+    binding: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+    lifetime: nt_process::ThreadLifetime,
+    ordinal: u64,
+    regs: &[u64; 20],
+    label: &[u8],
+) {
+    let window = if binding.role == HostedThreadRole::Main { 12..=24 } else { 4..=16 };
+    let handler = &*handler_ptr;
+    let exact_owner = |handler: &ExecNtHandler| {
+        let current = if binding.role == HostedThreadRole::Main {
+            handler.hosted_main_thread_sample_owner(target.pi)
+        } else {
+            handler.hosted_role_thread_sample_owner(target.pi, binding.role)
+        };
+        handler.unique_live_execution_target(nt_exe_image::HostedProcessRole::InteractiveLogon)
+            == Some((target, process))
+            && exact_extra_sample(
+                ordinal, window.clone(), binding, lifetime,
+                current.map(|(binding, _)| binding),
+                current.map(|(_, lifetime)| lifetime),
+            )
+    };
+    if !exact_owner(handler) { return; }
+    let Some(runtime) = hosted_process_runtime::hosted_process_runtime_for_exact(
+        target.pi, target.generation,
+    ) else { return; };
+    if runtime.scratch_base == 0 { return; }
+    let caller = fault_stack_diagnostics::read_fault_stack_word(
+        handler, target.pi, Some(process), regs[1], 0, runtime.scratch_base,
+    );
+    let code_base = regs[0].checked_sub(8).filter(|base| {
+        *base >= 0x1_0000 && base.checked_add(16).is_some_and(|end| end < 0x0000_8000_0000_0000)
+    });
+    let mut code = [0u8; 16];
+    let code_read = code_base.is_some_and(|base| {
+        img_spawn::client_copyin_process_mapped_for(
+            target.pi as u64, process, base, &mut code, runtime.scratch_base,
+        )
+    });
+    if !exact_owner(&*handler_ptr)
+        || hosted_process_runtime::hosted_process_runtime_for_exact(
+            target.pi, target.generation,
+        ).is_none_or(|current| current.scratch_base != runtime.scratch_base)
+    { return; }
+    let mut first = [0u8; 8];
+    first.copy_from_slice(&code[..8]);
+    let mut second = [0u8; 8];
+    second.copy_from_slice(&code[8..]);
+    let process_generation = match process.generation {
+        nt_types::ProcessGeneration::Hosted(generation)
+        | nt_types::ProcessGeneration::Temporary(generation) => generation,
+    };
+    print_str(b"[winlogon-code-context] role="); print_str(label);
+    print_str(b" sample/pi/pid/pgen/tid/tgen/badge/tcb/caller-read/code-read/service-parked=");
+    for (position, value) in [
+        ordinal, target.pi as u64, u64::from(process.pid), process_generation, binding.tid,
+        lifetime.generation(), binding.badge, binding.tcb,
+        u64::from(caller.is_some()), u64::from(code_read),
+        u64::from(thread_wait_state_badge_parked(binding.badge)),
+    ].into_iter().enumerate() {
+        if position != 0 { print_str(b"/"); }
+        print_u64(value);
+    }
+    print_str(b" reported-rip=0x"); print_hex_u64(regs[0]);
+    print_str(b" rsp=0x"); print_hex_u64(regs[1]);
+    print_str(b" rcx=0x"); print_hex_u64(regs[5]);
+    print_str(b" rax=0x"); print_hex_u64(regs[3]);
+    print_str(b" caller-word=0x"); print_hex_u64(caller.unwrap_or(0));
+    print_str(b" code-base=0x"); print_hex_u64(code_base.unwrap_or(0));
+    print_str(b" code-qwords-le=0x"); print_hex_u64(u64::from_le_bytes(first));
+    print_str(b"/0x"); print_hex_u64(u64::from_le_bytes(second));
+    if let Some(site) = thread_wait_state_badge_park_site(binding.badge) {
+        print_str(b" first-park-site="); print_str(site.file().as_bytes());
+        print_str(b":"); print_u64(u64::from(site.line()));
+    }
+    print_str(b"\n");
 }
 
 /// Sample the published GUI status worker, whose signal releases winlogon's
@@ -191,6 +356,10 @@ unsafe fn sample_winlogon_worker(now: u64) {
     print_str(b"\n");
     if let Some((record, age)) = exact_wait {
         print_exact_wait_target(handler, process_generation, lifetime.generation(), record, age);
+    }
+    if valid {
+        sample_winlogon_code_context(handler_ptr, target, process, binding, lifetime,
+            ordinal, &regs, b"worker/1");
     }
     win32k_glue::trace_hosted_tcb_debug_state(b"startup-worker-sample", binding.tcb, 0);
 }
