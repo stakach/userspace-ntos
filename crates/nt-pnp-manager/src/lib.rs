@@ -702,7 +702,8 @@ impl StartDeviceCallLedger {
 
     /// Complete an entered raw START before sending its one-shot syscall Reply. A refusal
     /// returns the exact manager-minted receipt so the native owner can retain it. The reply
-    /// is still awaiting, so publication cannot finalize or allocate after this handoff.
+    /// is still awaiting or its caller has retired. In the latter case, pre-reserved terminal
+    /// storage finalizes the abandoned request without attempting a Reply.
     pub fn complete_lifecycle_retaining(
         &mut self,
         identity: StartDeviceRequestIdentity,
@@ -714,11 +715,19 @@ impl StartDeviceCallLedger {
             self.protocol_errors = self.protocol_errors.saturating_add(1);
             return Err((StartDeviceLedgerError::UnknownRequest, receipt));
         };
-        if request.completion.is_some() || request.reply != ActiveStartDeviceReply::Awaiting {
+        if request.completion.is_some()
+            || !matches!(request.reply,
+                ActiveStartDeviceReply::Awaiting | ActiveStartDeviceReply::Abandoned)
+        {
             self.protocol_errors = self.protocol_errors.saturating_add(1);
             return Err((StartDeviceLedgerError::WrongPhase, receipt));
         }
         request.completion = Some(StartDeviceCompletion::Lifecycle { receipt, status });
+        if request.reply == ActiveStartDeviceReply::Abandoned {
+            // Publication already transferred the receipt into the ledger. A terminal-store
+            // refusal leaves that owner in `active`; it cannot be returned to the caller.
+            let _ = self.finalize_if_ready(identity);
+        }
         Ok(())
     }
 
@@ -4720,6 +4729,23 @@ mod tests {
         assert_eq!(row.lifecycle_receipt().map(StartDeviceLifecycleReceipt::dispatch),
             Some(dispatch));
         assert!(row.reply_matches());
+    }
+
+    #[test]
+    fn retained_raw_start_lifecycle_survives_caller_retirement() {
+        let mut ledger = StartDeviceCallLedger::new();
+        let request = ledger.begin(r"ROOT\RAW_START_RETIRED\0000").unwrap();
+        ledger.mark_pending(request).unwrap();
+        ledger.abandon(request).unwrap();
+        let receipt = completed_start_receipt(0x99, false, 0);
+        let dispatch = receipt.dispatch();
+        ledger.complete_lifecycle_retaining(request, receipt, 0).unwrap();
+        assert_eq!(ledger.active_len(), 0);
+        let row = &ledger.terminal_rows()[0];
+        assert_eq!(row.identity(), request);
+        assert_eq!(row.lifecycle_receipt().map(StartDeviceLifecycleReceipt::dispatch),
+            Some(dispatch));
+        assert_eq!(row.reply_outcome(), StartDeviceReplyOutcome::Abandoned);
     }
 
     #[test]
