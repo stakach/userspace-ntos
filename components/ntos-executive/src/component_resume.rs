@@ -572,6 +572,23 @@ pub(super) enum ReceivePreparation {
     PendingDelivery,
 }
 
+/// #785: show the root's real blocking decision while a Hook File owner is held. This only
+/// copies readiness identities; an ACK neither grants a poll nor completes the owner.
+pub(super) fn trace_hook_root_receive(blocks: bool, ready: nt_driver_start::ReadyNow) {
+    if !crate::driver_launch::hosted_hook_port_waiting() { return; }
+    static HOOK_RECEIVES: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    let n = HOOK_RECEIVES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    print_str(b"[hook-root-receive] n/block/kept/nested/add/start/queued=");
+    for value in [n, u64::from(blocks), ready.kept_pumps.unwrap_or(0),
+        ready.nested_runner.unwrap_or(0), ready.add_device_child.unwrap_or(0),
+        ready.deferred_start.unwrap_or(0), ready.queued_settlement.unwrap_or(0)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// Observe the last outer receive boundary before a guest can go all-HLT. A
 /// periodic census cannot run after this receive blocks. Sampling changes no
 /// timer, Reply, IRQ, or retained owner; transition and periodic print budgets
@@ -595,7 +612,16 @@ fn trace_root_receive_idle_state(
         dispatch_depth: spawn_hosts::dispatch_depth(),
         suspended_components: spawn_hosts::SUSPENDED_COMPONENT_OUTSTANDING.load(Ordering::Relaxed),
     };
-    if !PROBE.observe(state, now) { return; }
+    let ordinary_sample = PROBE.observe(state, now);
+    let hook_sample = if crate::driver_launch::hosted_hook_port_waiting() {
+        static HOOK_RECEIVES: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        let n = HOOK_RECEIVES.fetch_add(1, Ordering::Relaxed) + 1;
+        n <= 16 || n.is_power_of_two()
+    } else {
+        false
+    };
+    if !ordinary_sample && !hook_sample { return; }
 
     let hold = unsafe { spawn_hosts::shared_ingress::owner::runtime::hold_snapshot() };
     let gate = unsafe {

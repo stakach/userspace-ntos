@@ -386,5 +386,7 @@ unsafe fn prepare_receive(
 /// blocks while work is ready now (#656); an empty poll runs another selection pass.
 pub(super) unsafe fn parked_receive_blocks(ingress: &mut Ingress, handler: &ExecNtHandler) -> bool {
     let ready = root_work_ready_now(handler, &ingress.parked_turns);
-    ingress.parked_turns.receive_blocks(ready)
+    let blocks = ingress.parked_turns.receive_blocks(ready);
+    crate::component_resume::trace_hook_root_receive(blocks, ready);
+    blocks
 }
