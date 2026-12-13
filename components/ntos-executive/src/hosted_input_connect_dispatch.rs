@@ -39,6 +39,7 @@ static CONNECT_DISPATCH_CENSUS: ConnectDispatchCensus = ConnectDispatchCensus {
 };
 
 /// A copied selector decision for a retained Port CONNECT, never a retry permit.
+/// Phase 1 is suspended, 2 is restore retry, and 3 has a child ready for its own selector.
 fn trace_port_connect_restore_selector(
     irp: nt_io_manager::IrpId, phase: u64, child_steps: u64, retryable: bool,
 ) {
@@ -265,7 +266,7 @@ impl PortLocalConnect {
         let (irp, key, phase) = match self.phase {
             PortConnectPhase::PumpSuspended(irp, key) if self.child_steps.is_empty() => {
                 if hosted_file_owners::suspended_pump_child_ready(irp, key) {
-                    trace_port_connect_restore_selector(irp, 1, 1, false);
+                    trace_port_connect_restore_selector(irp, 3, 0, false);
                     return None;
                 }
                 (irp, key, 1)
