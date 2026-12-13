@@ -22,6 +22,33 @@ static HOOK_NESTED_RETURN_PROBES: AtomicU64 = AtomicU64::new(0);
 static NESTED_REGISTRY_WAKE_GAP_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static INLINE_SOURCE_WORK_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static CONFINED_SERVICE_WAIT_TRACE_N: AtomicU64 = AtomicU64::new(0);
+static ENCLOSED_ACK_CHECKPOINTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// Read-only evidence for an ACK that arrives while a nested receive still owns its frame.
+/// A copied ACK is not permission to adopt a Call or resume the service wait.
+unsafe fn trace_enclosed_ack_checkpoint(
+    checkpoint: usize, ch: &PumpChannel, route: PeerRoute,
+) {
+    if !PumpReceiveScope::enclosed() || ch.caps.kind != ReqKind::Irp
+        || !ch.caps.parked_dispatch_yield { return; }
+    let Ok(dispatch) = runtime::dispatch(route) else { return };
+    let Ok(Some((reply, token))) =
+        runtime::acknowledged_service_wait_identity(route, dispatch) else { return };
+    let sample = ENCLOSED_ACK_CHECKPOINTS[checkpoint].fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let witness = runtime::service_wait_page_holder_witness(route, dispatch, reply, token);
+    crate::print_str(b"[enclosed-ack-checkpoint] stage/sample/route/lane/gen/epoch/reply/token/channel-reply/current-reply/parked-cap/nested-cap/rows/phase/resumable/next/readiness=");
+    for value in [checkpoint as u64, sample, route.badge(),
+        u64::from(dispatch.lane().index), dispatch.lane().generation, dispatch.epoch(),
+        reply, token, ch.reply_cap, runtime::current_reply(route).ok().unwrap_or(0),
+        u64::from(ch.caps.parked_dispatch_yield),
+        u64::from(ch.caps.nested_acknowledged_wait_yield), witness.exact_rows, witness.phase,
+        witness.can_resume.map_or(2, u64::from), witness.next_call.map_or(2, u64::from),
+        u64::from(witness.readiness as u8)] {
+        crate::print_str(b"/"); crate::print_u64(value);
+    }
+    crate::print_str(b"\n");
+}
 
 /// Observation only: this pump's provider is parked in its own service Call, the pump took no
 /// yield, and its inline child pass could not progress. Root stays in this receive until
@@ -1202,6 +1229,7 @@ pub(super) unsafe fn receive(
     let mut census_clock = nt_time::PhaseClock::new();
     loop {
         let mut enclosed_wait = None;
+        trace_enclosed_ack_checkpoint(0, ch, route);
         record_active_syscall_transition(
             &census_scope, SYSCALL_PHASE_PUMP_WORK, &mut census_clock);
         trace_ps_create_receive(ch, b"loop", Some(route));
@@ -1272,7 +1300,10 @@ pub(super) unsafe fn receive(
         // A driver-turn member never runs it: root's queued-callback park does (#382 C').
         if off_member {
             match nested_root_progress_pass(&NestedProgressHost::pump(ch, route)) {
-                NestedRootProgress::Progressed => continue,
+                NestedRootProgress::Progressed => {
+                    trace_enclosed_ack_checkpoint(1, ch, route);
+                    continue;
+                }
                 NestedRootProgress::Idle => {}
                 NestedRootProgress::Stopped(NestedRootStop::Wall) => {
                     return PumpMessage::transport_wall();
@@ -1439,6 +1470,7 @@ pub(super) unsafe fn receive(
             }
             return message;
         }
+        trace_enclosed_ack_checkpoint(2, ch, route);
         // The registry journal has moved the mounted volume into its own transaction.
         // Leave autonomous Calls in the retained receiver until that owner releases it.
         if off_member && !crate::writable_fs::volume_owner::owns_volume() {
@@ -1531,6 +1563,7 @@ pub(super) unsafe fn receive(
             crate::driver_launch::trace_port_connect_outer_probe(45, ch, 0);
         }
         let blocking = serviced_scheduler_yield || !timer_checkpoint;
+        trace_enclosed_ack_checkpoint(3, ch, route);
         let trace_enclosed = enclosed_wait.as_ref().is_some_and(|wait|
             wait.sample <= 16 || wait.sample.is_power_of_two());
         if let Some(wait) = &enclosed_wait {
