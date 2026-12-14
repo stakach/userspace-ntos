@@ -451,6 +451,12 @@ static FIND_CURSOR_ICON_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static CURSOR_LOOKUP_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_BITBLT_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_MESSAGE_CALL_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_MESSAGE_WAIT_TRACE: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_MESSAGE_WAIT_TCB: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_MESSAGE_WAIT_ID: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_MESSAGE_WAIT_DISPATCH: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_MESSAGE_WAIT_LANE_INDEX: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_MESSAGE_WAIT_LANE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn traced_gui_call(
     client: win32k_glue::Win32kClientContext,
@@ -1730,6 +1736,60 @@ fn trace_provider_wait_admission(stage: &[u8], wait_id: u64, status: i32, detail
     print_str(b"\n");
 }
 
+fn winlogon_main_message_wait(pending: &win32k_glue::PendingProviderWaitDispatch) -> bool {
+    pending.dispatch.ssn == NTUSER_MESSAGE_CALL_SSN
+        && pending.client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
+        && pending.client.role == Some(HostedThreadRole::Main)
+}
+
+fn trace_winlogon_message_wait(
+    stage: &str,
+    pending: &win32k_glue::PendingProviderWaitDispatch,
+) {
+    if !winlogon_main_message_wait(pending)
+        || WINLOGON_MESSAGE_WAIT_TRACE.fetch_add(1, Ordering::Relaxed) >= 128
+    {
+        return;
+    }
+    use core::fmt::Write;
+    let request = &pending.request;
+    let mut record = nt_printf::record::RecordBuffer::<768>::new();
+    let _ = write!(record,
+        "[winlogon-message-wait] stage={} pi/gen/tid/tcb={}/{}/{}/{} dispatch={} lane={:?} wait={} type={} timeout-kind={} timeout-100ns={} count={}",
+        stage, pending.client.pi, pending.client.generation, pending.client.tid,
+        pending.client.tcb, pending.dispatch.dispatch_id, pending.dispatch.lane,
+        request.header.wait_id, request.header.wait_type,
+        request.header.timeout_kind, request.header.timeout_100ns,
+        request.header.object_count);
+    for object in request.objects.iter().take((request.header.object_count as usize).min(8)) {
+        let _ = write!(record, " object={}/{}/{}", object.object_type,
+            object.object_id, object.object_generation);
+    }
+    let _ = writeln!(record);
+    sel4_rt::print_record(record.bytes());
+}
+
+pub(crate) unsafe fn trace_winlogon_message_wait_state(tcb: u64) {
+    if WINLOGON_MESSAGE_WAIT_TCB.load(Ordering::Acquire) != tcb { return; }
+    let wait_id = WINLOGON_MESSAGE_WAIT_ID.load(Ordering::Relaxed);
+    let dispatch = WINLOGON_MESSAGE_WAIT_DISPATCH.load(Ordering::Relaxed);
+    let lane = nt_component_suspension::LaneHandle {
+        index: WINLOGON_MESSAGE_WAIT_LANE_INDEX.load(Ordering::Relaxed) as u32,
+        generation: WINLOGON_MESSAGE_WAIT_LANE_GENERATION.load(Ordering::Relaxed),
+    };
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let arbiter = &*core::ptr::addr_of!(PROVIDER_WAIT_ARBITER);
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let _ = writeln!(record,
+        "[winlogon-message-wait-state] tcb={} dispatch={} lane={:?} wait={} retained={} phase={:?} active={:?} top={:?} external-depth={:?}",
+        tcb, dispatch, lane, wait_id, u8::from(arbiter.contains(wait_id)),
+        lanes.phase(lane), lanes.active_dispatch_identity(lane),
+        lanes.top(lane).map(|top| top.map(|frame| (frame.key, frame.owner.dispatch_id))),
+        lanes.external_depth(lane));
+    sel4_rt::print_record(record.bytes());
+}
+
 fn provider_wait_expected_owner(
     pending: win32k_glue::PendingProviderWaitDispatch,
 ) -> Option<nt_provider_wait::ProviderWaitOwner> {
@@ -2234,6 +2294,10 @@ unsafe fn provider_wait_admit_with_transfer(
         return RetainedWaitAdmission::RefusedNoEffect;
     };
     let wait_id = pending.request.header.wait_id;
+    if winlogon_main_message_wait(&pending) {
+        WINLOGON_MESSAGE_WAIT_TCB.store(0, Ordering::Release);
+    }
+    trace_winlogon_message_wait("request", &pending);
     let sequence = next_dispatcher_wait_sequence();
     let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
         pending: PendingComponentDispatch::Provider(pending),
@@ -2277,6 +2341,14 @@ unsafe fn provider_wait_admit_with_transfer(
         nt_time_snapshot(),
     ) {
         Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Parked { .. }) => {
+            trace_winlogon_message_wait("parked", &pending);
+            if winlogon_main_message_wait(&pending) {
+                WINLOGON_MESSAGE_WAIT_ID.store(wait_id, Ordering::Relaxed);
+                WINLOGON_MESSAGE_WAIT_DISPATCH.store(pending.dispatch.dispatch_id, Ordering::Relaxed);
+                WINLOGON_MESSAGE_WAIT_LANE_INDEX.store(u64::from(lane.index), Ordering::Relaxed);
+                WINLOGON_MESSAGE_WAIT_LANE_GENERATION.store(lane.generation, Ordering::Relaxed);
+                WINLOGON_MESSAGE_WAIT_TCB.store(pending.client.tcb, Ordering::Release);
+            }
             if initial_target { print_str(b"[initial-provider-wait] stage=parked\n"); }
             PROVIDER_WAIT_PARKED_ADMISSIONS.fetch_add(1, Ordering::Relaxed);
             trace_provider_wait_admission(
@@ -2287,6 +2359,7 @@ unsafe fn provider_wait_admit_with_transfer(
             );
         }
         Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Satisfied { wait_id, status }) => {
+            trace_winlogon_message_wait("satisfied", &pending);
             if initial_target { print_str(b"[initial-provider-wait] stage=satisfied\n"); }
             trace_provider_wait_admission(
                 b"ready",
@@ -2305,6 +2378,7 @@ unsafe fn provider_wait_admit_with_transfer(
             }
         }
         Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::TimedOut { wait_id }) => {
+            trace_winlogon_message_wait("timed-out", &pending);
             if initial_target { print_str(b"[initial-provider-wait] stage=timeout\n"); }
             trace_provider_wait_admission(
                 b"timeout",
@@ -2323,6 +2397,7 @@ unsafe fn provider_wait_admit_with_transfer(
             }
         }
         Err(error) => {
+            trace_winlogon_message_wait("rejected", &pending);
             if initial_target { print_str(b"[initial-provider-wait] stage=rejected\n"); }
             let status = provider_wait_status_for_error(error);
             trace_provider_wait_admission(

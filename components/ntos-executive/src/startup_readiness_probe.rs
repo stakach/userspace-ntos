@@ -159,6 +159,9 @@ unsafe fn sample_role(
                 reply_kind: state[win32k_glue::TCB_DBG_CALL_REPLY_KIND],
                 reply_index: state[win32k_glue::TCB_DBG_CALL_REPLY_INDEX],
             };
+            if witness.ssn == 0x1007 {
+                service_sec_image::trace_winlogon_message_wait_state(binding.tcb);
+            }
             if LAST_WINLOGON_FAULT == Some(witness)
                 && PROBED_WINLOGON_FAULT != Some(witness)
                 && WINLOGON_BINDING_PROBES < 5
