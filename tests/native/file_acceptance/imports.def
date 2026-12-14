@@ -11,6 +11,10 @@ EXPORTS
     NtProtectVirtualMemory
     NtFreeVirtualMemory
     NtCreateEvent
+    NtCreateToken
+    NtQueryObject
+    NtMakeTemporaryObject
+    NtMakePermanentObject
     RtlAdjustPrivilege
     NtWaitForSingleObject
     NtClose

@@ -147,7 +147,7 @@ REQUIRED = {
     ("mode-restore", "status"): 0,
     ("mode-restore-query", "status"): 0,
     ("mode-restore-query", "mode"): 0x1020,
-    ("PASS", "cases"): 20,
+    ("PASS", "cases"): 21,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -189,6 +189,73 @@ REPEATED = {
     ("close", "status"): (7, 0),
 }
 
+TOKEN_REQUIRED = {
+    ("token-create-privilege", "status"): 0,
+    ("token-permanent-privilege", "status"): 0,
+    ("token-temp-create", "status"): 0,
+    ("token-temp-create", "handle-published"): 1,
+    ("token-temp-query", "status"): 0,
+    ("token-temp-query", "name-length"): len("\\NtosTokenAcceptanceTemp") * 2,
+    ("token-temp-query", "name-equal"): 1,
+    ("token-temp-query", "name-extent"): 1,
+    ("token-temp-collision", "status"): 0xC0000035,
+    ("token-temp-collision", "handle-unchanged"): 0xABABABABABABABAB,
+    ("token-temp-openif", "status"): 0x40000000,
+    ("token-temp-openif", "distinct-handle"): 1,
+    ("token-temp-openif-query", "status"): 0,
+    ("token-temp-openif-query", "name-length"): len("\\NtosTokenAcceptanceTemp") * 2,
+    ("token-temp-openif-query", "name-equal"): 1,
+    ("token-temp-openif-query", "name-extent"): 1,
+    ("token-temp-first-close", "status"): 0,
+    ("token-temp-still-named", "status"): 0xC0000035,
+    ("token-temp-still-named", "handle-unchanged"): 0xABABABABABABABAB,
+    ("token-temp-last-close", "status"): 0,
+    ("token-temp-recreate", "status"): 0,
+    ("token-temp-recreate", "handle-published"): 1,
+    ("token-temp-recreated-query", "status"): 0,
+    ("token-temp-recreated-query", "name-length"): len("\\NtosTokenAcceptanceTemp") * 2,
+    ("token-temp-recreated-query", "name-equal"): 1,
+    ("token-temp-recreated-query", "name-extent"): 1,
+    ("token-temp-recreated-close", "status"): 0,
+    ("token-permanent-create", "status"): 0,
+    ("token-permanent-create", "handle-published"): 1,
+    ("token-permanent-zero-close", "status"): 0,
+    ("token-permanent-reopen", "status"): 0x40000000,
+    ("token-permanent-reopen", "handle-published"): 1,
+    ("token-permanent-query", "status"): 0,
+    ("token-permanent-query", "name-length"): len("\\NtosTokenAcceptancePermanent") * 2,
+    ("token-permanent-query", "name-equal"): 1,
+    ("token-permanent-query", "name-extent"): 1,
+    ("token-permanent-basic", "status"): 0,
+    ("token-permanent-basic", "permanent"): 0x10,
+    ("token-permanent-basic", "basic-size"): 56,
+    ("token-make-temporary", "status"): 0,
+    ("token-temporary-basic", "status"): 0,
+    ("token-temporary-basic", "permanent"): 0,
+    ("token-temporary-basic", "basic-size"): 56,
+    ("token-temporary-last-close", "status"): 0,
+    ("token-permanent-recreate", "status"): 0,
+    ("token-permanent-recreate", "handle-published"): 1,
+    ("token-make-permanent", "status"): 0,
+    ("token-remade-basic", "status"): 0,
+    ("token-remade-basic", "permanent"): 0x10,
+    ("token-remade-basic", "basic-size"): 56,
+    ("token-remade-close", "status"): 0,
+    ("token-remade-reopen", "status"): 0x40000000,
+    ("token-remade-reopen", "handle-published"): 1,
+    ("token-remade-temporary", "status"): 0,
+    ("token-remade-last-close", "status"): 0,
+    ("token-remade-recreate", "status"): 0,
+    ("token-remade-recreate", "handle-published"): 1,
+    ("token-remade-recreated-close", "status"): 0,
+    ("token-permanent-privilege-restore", "status"): 0,
+    ("token-permanent-privilege-restore", "prior-state"): 1,
+    ("token-create-privilege-restore", "status"): 0,
+    ("token-create-privilege-restore", "prior-state"): 1,
+}
+REQUIRED.update(TOKEN_REQUIRED)
+TOKEN_SEQUENCE = tuple(key for key in TOKEN_REQUIRED if key[1] == "status")
+
 
 def verify(text):
     observations = {}
@@ -202,6 +269,8 @@ def verify(text):
             if not match:
                 raise ValueError(f"malformed fixture observation at line {number + 1}")
             case, field, actual, expected = match.groups()
+            if case.startswith("token-") and (case, field) not in TOKEN_REQUIRED:
+                raise ValueError(f"unexpected named Token receipt {case}/{field}")
             if case.startswith("FAIL") or int(actual, 16) != int(expected, 16):
                 raise ValueError(f"failed fixture observation {case}/{field}")
             observations.setdefault((case, field), []).append((number, int(actual, 16)))
@@ -219,6 +288,9 @@ def verify(text):
         values = observations.get(key, [])
         if len(values) != count or any(value != expected for _, value in values):
             raise ValueError(f"incomplete repeated native observations {key}")
+    token_lines = [observations[key][0][0] for key in TOKEN_SEQUENCE]
+    if token_lines != sorted(set(token_lines)):
+        raise ValueError("named Token lifecycle receipts out of order")
     name_values = observations.get(("file-all", "name-bytes"), [])
     information_values = observations.get(("file-all", "information"), [])
     if len(name_values) != 1 or len(information_values) != 1:

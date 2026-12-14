@@ -1,6 +1,6 @@
 import unittest
 
-from verify_log import REQUIRED, REPEATED, verify
+from verify_log import REQUIRED, REPEATED, TOKEN_REQUIRED, verify
 
 
 def record(case, field, actual, expected=None):
@@ -28,13 +28,38 @@ def accepted_log():
             lines.append(record(case, field, value))
     for (case, field), (count, value) in REPEATED.items():
         lines.extend(record(case, field, value) for _ in range(count))
-    lines += [record("PASS", "cases", 20), record("EXIT-REQUEST", "status", 0),
+    lines += [record("PASS", "cases", 21), record("EXIT-REQUEST", "status", 0),
               "[process-terminal-committed] pi=23 pid=413 generation=7 exit-status=0x00000000 signaled=1",
               "[process-delete] retired pi=23 pid=413 generation=7 threads=2"]
     return "\n".join(lines)
 
 
 class AcceptanceParserTests(unittest.TestCase):
+    def test_named_token_live_receipts_are_required_exactly_once(self):
+        baseline = accepted_log()
+        self.assertEqual(verify(baseline), (413, 7))
+        for (case, field), value in TOKEN_REQUIRED.items():
+            with self.subTest(case=case, field=field):
+                line = record(case, field, value)
+                with self.assertRaises(ValueError):
+                    verify(baseline.replace(line, "", 1))
+                with self.assertRaises(ValueError):
+                    verify(baseline.replace(line, record(case, field, value ^ 1, value), 1))
+                with self.assertRaises(ValueError):
+                    verify(baseline.replace(line, record(case, field, value ^ 1), 1))
+                with self.assertRaises(ValueError):
+                    verify(baseline + "\n" + line)
+
+    def test_named_token_lifecycle_order_and_unexpected_receipts_fail(self):
+        lines = accepted_log().splitlines()
+        first = next(i for i, line in enumerate(lines) if "case=token-temp-first-close " in line)
+        last = next(i for i, line in enumerate(lines) if "case=token-temp-last-close " in line)
+        lines[first], lines[last] = lines[last], lines[first]
+        with self.assertRaisesRegex(ValueError, "lifecycle receipts out of order"):
+            verify("\n".join(lines))
+        with self.assertRaisesRegex(ValueError, "unexpected named Token receipt"):
+            verify(accepted_log() + "\n" + record("token-forged", "status", 0))
+
     def test_permanent_event_denial_requires_real_status_and_untouched_output(self):
         for case, field, value in [
             ("permanent-event-privilege-disable", "status", 0),
@@ -119,7 +144,7 @@ class AcceptanceParserTests(unittest.TestCase):
         text = accepted_log().replace("[file-acceptance]", "[smss] [file-acceptance]")
         self.assertEqual(verify(text.replace("threads=2", "threads=0")), (413, 7))
         for malformed in [text.replace("[smss] [file-acceptance]", "junk [file-acceptance]", 1),
-                          text.replace("expected=0x0000000000000014", "expected=0x0000000000000014.")]:
+                          text.replace("expected=0x0000000000000015", "expected=0x0000000000000015.")]:
             with self.subTest(log=malformed), self.assertRaises(ValueError):
                 verify(malformed)
 
@@ -209,9 +234,9 @@ class AcceptanceParserTests(unittest.TestCase):
     def test_replayed_or_truncated_receipts_fail(self):
         text = accepted_log()
         for log in [text + "\n" + text.splitlines()[-1],
-                    text + "\n" + record("PASS", "cases", 20),
+                    text + "\n" + record("PASS", "cases", 21),
                     text.replace("signaled=1", "signaled=0"),
-                    text.replace(" expected=0x0000000000000014", "")]:
+                    text.replace(" expected=0x0000000000000015", "")]:
             with self.subTest(log=log), self.assertRaises(ValueError):
                 verify(log)
 

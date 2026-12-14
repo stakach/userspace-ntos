@@ -1,7 +1,7 @@
 # Native File Acceptance
 
 `file_acceptance.exe` is a freestanding AMD64 NT 5.2 native-subsystem executable.
-Its exact twenty-one imports resolve to our real ntdll. There are no private syscall
+Its exact twenty-five imports resolve to our real ntdll. There are no private syscall
 numbers, executive test endpoints, injected replies or driver-name routing rules.
 
 Build serially after our ntdll is built:
@@ -41,7 +41,7 @@ Every observation is `[file-acceptance] case=NAME field=FIELD actual=0xHEX
 expected=0xHEX` (one physical line).
 The actual NtDisplayString transport may prepend exactly `[smss] `; the parser
 accepts that framing, not arbitrary substring matches. The fixture emits LF only.
-Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty completed groups are required:
+Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-one completed groups are required:
 
 - Relative CREATE/reopen/read through a real absolute parent directory handle.
 - Read-only File write denial and nondirectory RootDirectory rejection.
@@ -79,6 +79,14 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty comple
   then calls real `NtCreateEvent` with an unnamed `OBJ_PERMANENT` attribute. The syscall
   must return `STATUS_PRIVILEGE_NOT_HELD` without writing the output handle. A
   nonpermanent event still creates and closes, and the original privilege state is restored.
+- The fixture enables SeCreateTokenPrivilege in its own SYSTEM process token and calls real
+  `NtCreateToken` with a named primary Token. `NtQueryObject` verifies the exact name. A
+  duplicate create collides, `OBJ_OPENIF` returns a distinct handle and `STATUS_OBJECT_NAME_EXISTS`,
+  and the name remains occupied until the second handle closes. A fresh create then succeeds.
+  A permanent Token survives zero handles and reopens through `OBJ_OPENIF`; the basic query
+  reports `OBJ_PERMANENT`. `NtMakeTemporaryObject` and `NtMakePermanentObject` are exercised
+  through typed Token handles, with query and fresh-create receipts proving each transition.
+  The fixture removes its permanent names and restores both privilege states before exiting.
 
 ABI and fault precedence come from ReactOS `ntoskrnl/io/iomgr/iofunc.c`:
 `NtQueryInformationFile` validates class/length, probes IOSB/output, then resolves

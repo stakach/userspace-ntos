@@ -29,6 +29,11 @@ IMPORT NTSTATUS NtAllocateVirtualMemory(HANDLE, void **, uintptr_t, size_t *, ui
 IMPORT NTSTATUS NtProtectVirtualMemory(HANDLE, void **, size_t *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtFreeVirtualMemory(HANDLE, void **, size_t *, uint32_t);
 IMPORT NTSTATUS NtCreateEvent(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t, uint8_t);
+IMPORT NTSTATUS NtCreateToken(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t, void *, void *,
+                              void *, void *, void *, void *, void *, void *, void *);
+IMPORT NTSTATUS NtQueryObject(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtMakeTemporaryObject(HANDLE);
+IMPORT NTSTATUS NtMakePermanentObject(HANDLE);
 IMPORT NTSTATUS RtlAdjustPrivilege(uint32_t, uint8_t, uint8_t, uint8_t *);
 IMPORT NTSTATUS NtWaitForSingleObject(HANDLE, uint8_t, int64_t *);
 IMPORT NTSTATUS NtClose(HANDLE);
@@ -68,6 +73,20 @@ _Static_assert(offsetof(PROCESS_BASIC_INFORMATION, UniqueProcessId) == 32, "AMD6
 #define PAGE_RW 4u
 #define PAGE_NOACCESS 1u
 #define PAGE_GUARD 0x100u
+#define OBJ_PERMANENT 0x10u
+#define OBJ_OPENIF 0x80u
+#define TOKEN_ALL_ACCESS 0x000f01ffu
+
+typedef struct { uint32_t LowPart; int32_t HighPart; } LUID;
+typedef struct { void *Sid; uint32_t Attributes, Padding; } TOKEN_USER_INPUT;
+typedef struct { uint32_t GroupCount, Padding; } TOKEN_GROUPS_EMPTY;
+typedef struct { uint32_t PrivilegeCount; } TOKEN_PRIVILEGES_EMPTY;
+typedef struct { void *PrimaryGroup; } TOKEN_PRIMARY_GROUP_INPUT;
+typedef struct { char SourceName[8]; LUID SourceIdentifier; } TOKEN_SOURCE_INPUT;
+typedef struct { UNICODE_STRING Name; uint16_t Text[128]; } TOKEN_NAME_OUTPUT;
+_Static_assert(sizeof(TOKEN_USER_INPUT) == 16, "AMD64 TOKEN_USER");
+_Static_assert(sizeof(TOKEN_GROUPS_EMPTY) == 8, "AMD64 TOKEN_GROUPS header");
+_Static_assert(sizeof(TOKEN_SOURCE_INPUT) == 16, "AMD64 TOKEN_SOURCE");
 
 static unsigned completed;
 static unsigned registry_completed;
@@ -490,6 +509,122 @@ static void permanent_event_admission_case(void)
     ++completed;
 }
 
+/* SMSS launches this source-built image through BootExecute. Its SYSTEM process token owns
+   SeCreateTokenPrivilege; enable it only for these real public ntdll calls. The inputs are the
+   minimal valid primary Token shape that NtCreateToken captures, with no test-only syscall. */
+static NTSTATUS create_named_token(HANDLE *out, OBJECT_ATTRIBUTES *oa)
+{
+    static uint8_t system_sid[12] = {1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0};
+    LUID authentication = {0x3e7, 0};
+    int64_t expiration = INT64_MAX;
+    TOKEN_USER_INPUT user = {system_sid, 0, 0};
+    TOKEN_GROUPS_EMPTY groups = {0, 0};
+    TOKEN_PRIVILEGES_EMPTY privileges = {0};
+    TOKEN_PRIMARY_GROUP_INPUT primary = {system_sid};
+    TOKEN_SOURCE_INPUT source = {{'N','t','o','s','T','e','s','t'}, {0x789, 0}};
+    return NtCreateToken(out, TOKEN_ALL_ACCESS, oa, 1, &authentication, &expiration,
+                         &user, &groups, &privileges, 0, &primary, 0, &source);
+}
+
+static void token_name(HANDLE token, const UNICODE_STRING *expected, const char *case_name)
+{
+    TOKEN_NAME_OUTPUT output; uint32_t used = 0;
+    fill(&output, sizeof(output), 0);
+    status(case_name, NtQueryObject(token, 1, &output, sizeof(output), &used), SUCCESS);
+    eq(case_name, "name-length", output.Name.Length, expected->Length);
+    eq(case_name, "name-equal",
+       output.Name.Buffer == output.Text &&
+       same(output.Name.Buffer, expected->Buffer, expected->Length), 1);
+    eq(case_name, "name-extent", used >= 16u + expected->Length + 2u &&
+       used <= sizeof(output), 1);
+}
+
+static void token_permanent_flag(HANDLE token, uint32_t expected, const char *case_name)
+{
+    uint8_t output[56] = {0}; uint32_t used = 0;
+    status(case_name, NtQueryObject(token, 0, output, sizeof(output), &used), SUCCESS);
+    eq(case_name, "permanent", u32(output) & OBJ_PERMANENT, expected);
+    eq(case_name, "basic-size", used, sizeof(output));
+}
+
+static void named_token_case(void)
+{
+    uint8_t create_was_enabled = 0, permanent_was_enabled = 0;
+    status("token-create-privilege", RtlAdjustPrivilege(2, 1, 0, &create_was_enabled), SUCCESS);
+    status("token-permanent-privilege", RtlAdjustPrivilege(16, 1, 0, &permanent_was_enabled), SUCCESS);
+
+    uint16_t temp_units[128], permanent_units[128];
+    UNICODE_STRING temp_name = string("\\NtosTokenAcceptanceTemp", temp_units);
+    UNICODE_STRING permanent_name = string("\\NtosTokenAcceptancePermanent", permanent_units);
+    OBJECT_ATTRIBUTES temp = attributes(0, &temp_name);
+    OBJECT_ATTRIBUTES permanent = attributes(0, &permanent_name);
+    HANDLE first = (HANDLE)SENTINEL, second = (HANDLE)SENTINEL, fresh = (HANDLE)SENTINEL;
+
+    status("token-temp-create", create_named_token(&first, &temp), SUCCESS);
+    eq("token-temp-create", "handle-published", first != 0 && (uintptr_t)first != SENTINEL, 1);
+    token_name(first, &temp_name, "token-temp-query");
+    HANDLE refused = (HANDLE)SENTINEL;
+    status("token-temp-collision", create_named_token(&refused, &temp), (NTSTATUS)0xc0000035u);
+    eq("token-temp-collision", "handle-unchanged", (uintptr_t)refused, SENTINEL);
+    temp.Attributes |= OBJ_OPENIF;
+    status("token-temp-openif", create_named_token(&second, &temp), (NTSTATUS)0x40000000u);
+    eq("token-temp-openif", "distinct-handle", second != 0 && second != first &&
+       (uintptr_t)second != SENTINEL, 1);
+    token_name(second, &temp_name, "token-temp-openif-query");
+    status("token-temp-first-close", NtClose(first), SUCCESS);
+    temp.Attributes &= ~OBJ_OPENIF;
+    refused = (HANDLE)SENTINEL;
+    status("token-temp-still-named", create_named_token(&refused, &temp), (NTSTATUS)0xc0000035u);
+    eq("token-temp-still-named", "handle-unchanged", (uintptr_t)refused, SENTINEL);
+    status("token-temp-last-close", NtClose(second), SUCCESS);
+    status("token-temp-recreate", create_named_token(&fresh, &temp), SUCCESS);
+    eq("token-temp-recreate", "handle-published", fresh != 0 && (uintptr_t)fresh != SENTINEL, 1);
+    token_name(fresh, &temp_name, "token-temp-recreated-query");
+    status("token-temp-recreated-close", NtClose(fresh), SUCCESS);
+
+    permanent.Attributes |= OBJ_PERMANENT;
+    first = (HANDLE)SENTINEL;
+    status("token-permanent-create", create_named_token(&first, &permanent), SUCCESS);
+    eq("token-permanent-create", "handle-published", first != 0 && (uintptr_t)first != SENTINEL, 1);
+    status("token-permanent-zero-close", NtClose(first), SUCCESS);
+    permanent.Attributes = OBJ_OPENIF;
+    second = (HANDLE)SENTINEL;
+    status("token-permanent-reopen", create_named_token(&second, &permanent), (NTSTATUS)0x40000000u);
+    eq("token-permanent-reopen", "handle-published", second != 0 && (uintptr_t)second != SENTINEL, 1);
+    token_name(second, &permanent_name, "token-permanent-query");
+    token_permanent_flag(second, OBJ_PERMANENT, "token-permanent-basic");
+    status("token-make-temporary", NtMakeTemporaryObject(second), SUCCESS);
+    token_permanent_flag(second, 0, "token-temporary-basic");
+    status("token-temporary-last-close", NtClose(second), SUCCESS);
+    permanent.Attributes = 0;
+    fresh = (HANDLE)SENTINEL;
+    status("token-permanent-recreate", create_named_token(&fresh, &permanent), SUCCESS);
+    eq("token-permanent-recreate", "handle-published", fresh != 0 && (uintptr_t)fresh != SENTINEL, 1);
+    status("token-make-permanent", NtMakePermanentObject(fresh), SUCCESS);
+    token_permanent_flag(fresh, OBJ_PERMANENT, "token-remade-basic");
+    status("token-remade-close", NtClose(fresh), SUCCESS);
+    permanent.Attributes = OBJ_OPENIF;
+    second = (HANDLE)SENTINEL;
+    status("token-remade-reopen", create_named_token(&second, &permanent), (NTSTATUS)0x40000000u);
+    eq("token-remade-reopen", "handle-published", second != 0 && (uintptr_t)second != SENTINEL, 1);
+    status("token-remade-temporary", NtMakeTemporaryObject(second), SUCCESS);
+    status("token-remade-last-close", NtClose(second), SUCCESS);
+    permanent.Attributes = 0;
+    fresh = (HANDLE)SENTINEL;
+    status("token-remade-recreate", create_named_token(&fresh, &permanent), SUCCESS);
+    eq("token-remade-recreate", "handle-published", fresh != 0 && (uintptr_t)fresh != SENTINEL, 1);
+    status("token-remade-recreated-close", NtClose(fresh), SUCCESS);
+
+    uint8_t previous = 0xff;
+    status("token-permanent-privilege-restore",
+           RtlAdjustPrivilege(16, permanent_was_enabled, 0, &previous), SUCCESS);
+    eq("token-permanent-privilege-restore", "prior-state", previous, 1);
+    status("token-create-privilege-restore",
+           RtlAdjustPrivilege(2, create_was_enabled, 0, &previous), SUCCESS);
+    eq("token-create-privilege-restore", "prior-state", previous, 1);
+    ++completed;
+}
+
 void NtProcessStartup(void *peb)
 {
     (void)peb;
@@ -570,7 +705,8 @@ void NtProcessStartup(void *peb)
     close_handle(child);
     registry_case();
     permanent_event_admission_case();
-    eq("PASS", "cases", completed, 20);
+    named_token_case();
+    eq("PASS", "cases", completed, 21);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
