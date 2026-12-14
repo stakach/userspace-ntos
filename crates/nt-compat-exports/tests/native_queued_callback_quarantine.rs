@@ -511,6 +511,7 @@ unsafe fn drive_one_nested_file_child_step() -> service_sec_image::NestedChildSt
     }
 }
 unsafe fn settle_one_generic_file_pump_after(_: u64) -> FilePumpTurn { FilePumpTurn::Settled }
+fn trace_hook_queued_callback_no_child(_: QueuedCallbackSelector) {}
 
 /// The scheduler's live physical check of the returned callback's exact source.
 static PHYSICAL_BOUND: AtomicBool = AtomicBool::new(true);

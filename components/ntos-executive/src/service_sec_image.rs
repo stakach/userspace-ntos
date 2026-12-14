@@ -17016,6 +17016,26 @@ enum FilePumpTurn {
     Fault(crate::driver_launch::SettlementFault),
 }
 
+/// Bounded observation of a queued callback whose requested child had no runnable
+/// nested provider. The callback's exact File floor is checked before comparing it
+/// with File owners; this receipt grants no right to settle or resume any owner.
+fn trace_hook_queued_callback_no_child(selector: QueuedCallbackSelector) {
+    if !crate::driver_launch::hosted_hook_port_waiting() { return; }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let sample = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let identity = selector.diagnostic_identity();
+    let floor = unsafe { crate::driver_launch::queued_callback_file_floor(selector) };
+    let high_water = crate::driver_launch::generic_file_owner_high_water();
+    let newer = floor.is_some_and(crate::driver_launch::generic_file_pump_unsettled_after);
+    print_str(b"[hook-queued-no-child] sample/index/seq/lane/gen/epoch/reply/floor-valid/floor/file-high/live-newer=");
+    for value in [sample, identity[0], identity[1], identity[6], identity[7], identity[8], identity[9],
+        u64::from(floor.is_some()), floor.unwrap_or(0), high_water, u64::from(newer)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// Settle only one queued callback transition. Its File floor is captured before native
 /// callback entry, so an older File parent stays parked until this callback completes.
 unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
@@ -17035,7 +17055,10 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
             let step = drive_one_nested_file_child_step();
             return match crate::driver_launch::record_queued_callback_child_step(selector, step) {
                 Progress::RecordedStep => FilePumpTurn::Progressed,
-                Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
+                Progress::AwaitingLocalChild => {
+                    trace_hook_queued_callback_no_child(selector);
+                    FilePumpTurn::AwaitingLocalChild
+                }
                 Progress::Blocked => FilePumpTurn::Blocked,
                 Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),
                 _ => FilePumpTurn::Retained,

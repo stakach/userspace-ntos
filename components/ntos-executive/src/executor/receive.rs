@@ -22,6 +22,7 @@ fn settle(
     exit: &mut LoopExit,
     outcome: crate::executive_ingress::ReceiveOutcome,
 ) -> ControlFlow<Turn, Received> {
+    crate::component_resume::trace_hook_root_receive_outcome(&outcome);
     match outcome {
         crate::executive_ingress::ReceiveOutcome::Message(message) => {
             ingress.receive_page_progress.clear();
