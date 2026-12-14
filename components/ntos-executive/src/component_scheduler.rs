@@ -1428,8 +1428,9 @@ pub(super) struct PendingDispatchWait {
     wait: crate::win32k_glue::ServiceWaitYield,
 }
 
-/// An ACKed service wait reached within nested File receive work. Unlike a root parked
-/// dispatch, this keeps the File owner's exact receive half and any parked entry parent.
+/// A service wait reached within nested File receive work, retained before or after its ACK.
+/// Unlike a root parked dispatch, this keeps the File owner's exact receive half and any
+/// parked entry parent.
 #[must_use = "keep the exact wait and enclosing parent until the receive can resume"]
 pub(super) struct PendingNestedAcknowledgedWait {
     entered: EnteredPump,
@@ -1437,9 +1438,9 @@ pub(super) struct PendingNestedAcknowledgedWait {
     retryable: bool,
 }
 
-/// The post-child and ordinary pump classifiers must use the same physical ACKed wait
-/// witness. A Reply ACK alone is insufficient: the exact lane, dispatch and token still own
-/// the deferred next Call, and neither caller may replay the receive that already ran.
+/// The post-child and ordinary pump classifiers use the same physical service-wait witness.
+/// A parked wait may transfer before its ACK; an ACK alone is also insufficient. The exact
+/// lane, dispatch, Reply and token must still own the receive, with no replay of the Call.
 unsafe fn nested_acknowledged_wait_exact(
     result: &crate::spawn_hosts::PumpResult,
     channel: &crate::spawn_hosts::PumpChannel,
@@ -1453,8 +1454,10 @@ unsafe fn nested_acknowledged_wait_exact(
         && wait.reply == result.reply_cap
         && runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
         && runtime::current_reply(wait.route).ok() == Some(wait.reply)
-        && runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch)
-            .ok().flatten() == Some((wait.reply, wait.token))
+        && (runtime::parked_service_wait_identity(wait.route, wait.dispatch)
+                .ok().flatten() == Some((wait.reply, wait.token))
+            || runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch)
+                .ok().flatten() == Some((wait.reply, wait.token)))
 }
 
 impl PendingNestedAcknowledgedWait {
@@ -1576,8 +1579,8 @@ pub(super) unsafe fn resume_dispatch_wait(pending: PendingDispatchWait) -> Hoste
     drive_entered_pump(&scope, entered, None, None, None)
 }
 
-/// Any entry parent remains parked here. Resume the exact ACKed service token first; only then
-/// enter the saved receive half, which may adopt the already held next Call.
+/// Any entry parent remains parked here. Wait for the exact service ACK and next Call, then
+/// resume that token before entering the saved receive half. No Call is replayed.
 pub(super) unsafe fn resume_nested_acknowledged_wait(
     pending: PendingNestedAcknowledgedWait,
 ) -> HostedPumpRestore {

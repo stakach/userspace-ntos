@@ -955,11 +955,12 @@ struct EnclosedDispatchWait {
 enum ParkedDispatchWaitDecision {
     NoWait,
     YieldToRoot(crate::win32k_glue::ServiceWaitYield),
+    TransferEnclosed(crate::win32k_glue::ServiceWaitYield),
     ContinueEnclosed(EnclosedDispatchWait),
 }
 
-/// Read-only: the exact parked service wait of this pump's own lane, when its File owner may
-/// keep the receive half. Root-level File dispatches only; see the crate rule.
+/// The exact parked service wait of this pump's own lane, when its File owner can keep the
+/// receive half. An enclosed receive transfers before it can block across a later ACK.
 unsafe fn parked_dispatch_wait_yield(
     ch: &PumpChannel, route: PeerRoute,
 ) -> ParkedDispatchWaitDecision {
@@ -978,9 +979,8 @@ unsafe fn parked_dispatch_wait_yield(
             own_wait_parked: parked.is_some(),
             owner_keeps_continuation: ch.caps.parked_dispatch_yield,
             nested_in_lane: runtime::hold_snapshot().running.is_some(),
-            // The root boundary that resumes a kept pump is unreachable while an enclosing
-            // receive, even one whose own lane is parked, stays on the stack (#420).
             enclosing_receive: PumpReceiveScope::enclosed(),
+            enclosed_receive_retainer: ch.caps.nested_acknowledged_wait_yield,
         });
     match decision {
         nt_component_suspension::ParkedDispatchReceive::YieldToRoot => {
@@ -988,6 +988,16 @@ unsafe fn parked_dispatch_wait_yield(
                 return ParkedDispatchWaitDecision::NoWait;
             };
             ParkedDispatchWaitDecision::YieldToRoot(
+                crate::win32k_glue::ServiceWaitYield { route, dispatch, reply, token })
+        }
+        nt_component_suspension::ParkedDispatchReceive::TransferEnclosed => {
+            let Some((reply, token)) = parked else {
+                return ParkedDispatchWaitDecision::NoWait;
+            };
+            if runtime::current_reply(route).ok() != Some(reply) {
+                return ParkedDispatchWaitDecision::NoWait;
+            }
+            ParkedDispatchWaitDecision::TransferEnclosed(
                 crate::win32k_glue::ServiceWaitYield { route, dispatch, reply, token })
         }
         nt_component_suspension::ParkedDispatchReceive::Continue => {
@@ -1269,6 +1279,10 @@ pub(super) unsafe fn receive(
                     trace_ps_create_receive(ch, b"dispatch-wait-yield", Some(route));
                     trace_parked_dispatch_yield(yielded);
                     return PumpMessage::hosted_service_wait_yield(yielded);
+                }
+                ParkedDispatchWaitDecision::TransferEnclosed(yielded) => {
+                    trace_ps_create_receive(ch, b"enclosed-dispatch-wait-transfer", Some(route));
+                    return PumpMessage::hosted_nested_acknowledged_wait_yield(yielded);
                 }
                 ParkedDispatchWaitDecision::ContinueEnclosed(wait) => {
                     enclosed_wait = Some(wait);

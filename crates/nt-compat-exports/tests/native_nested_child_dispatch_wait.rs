@@ -320,6 +320,32 @@ fn acknowledged_nested_wait_retains_the_exact_file_receive_owner() {
     assert!(!saved.entered.result.is_service_wait_yield());
 }
 #[test]
+fn enclosed_wait_retains_its_receive_before_the_ack_and_next_call() {
+    // The lower CONNECT is still parked when this receive is about to block. Its ACK can
+    // arrive from another owner without delivering an interim Call to this receive.
+    let wait = ServiceWait { route: Route(7002), dispatch: dispatch(), reply: 79045, token: 54 };
+    let HostedPumpRestore::NestedAcknowledgedWait(saved) =
+        classify_nested_ack(wait, nested_pending()) else {
+            panic!("the pre-ACK wait lost its receive owner before the physical Receive");
+        };
+    assert!(saved.retryable, "the exact parked token must wait for ACK and the next Call");
+    assert_eq!(saved.wait, wait);
+    assert_eq!(saved.entered.channel.reply_cap, wait.reply);
+    assert_eq!(saved.entered.parent, None);
+    for stale in [
+        ServiceWait { dispatch: Dispatch { epoch: 757, ..dispatch() }, ..wait },
+        ServiceWait { reply: 79046, ..wait },
+        ServiceWait { token: 53, ..wait },
+        ServiceWait { route: Route(7003), ..wait },
+    ] {
+        match classify_nested_ack(stale, nested_pending()) {
+            HostedPumpRestore::ChildWorkPending(saved) => assert!(!saved.retryable),
+            HostedPumpRestore::NestedAcknowledgedWait(saved) => assert!(!saved.retryable),
+            _ => panic!("a stale pre-ACK owner cannot resume or replay CONNECT"),
+        }
+    }
+}
+#[test]
 fn stale_nested_wait_or_missing_capability_remains_fenced() {
     let exact = ServiceWait { route: Route(7002), dispatch: dispatch(), reply: 79045, token: 55 };
     let mut no_cap = nested_pending();
