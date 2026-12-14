@@ -452,6 +452,7 @@ static CURSOR_LOOKUP_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_BITBLT_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_MESSAGE_CALL_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_WINDOW_STATION_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
+static USERINIT_GUI_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_GUI_WAIT_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_GUI_WAIT_TCB: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_GUI_WAIT_ID: AtomicU64 = AtomicU64::new(0);
@@ -482,6 +483,11 @@ fn traced_gui_call(
         && client.role == Some(HostedThreadRole::Main)
     {
         Some(("winlogon-window-station-user", &WINLOGON_WINDOW_STATION_OWNER_TRACE, 1024))
+    } else if client.process_role
+        == Some(nt_exe_image::HostedProcessRole::InteractiveShellBootstrap)
+        && client.role == Some(HostedThreadRole::Main)
+    {
+        Some(("userinit-gui", &USERINIT_GUI_OWNER_TRACE, 128))
     } else {
         None
     }
@@ -547,10 +553,10 @@ pub(crate) unsafe fn trace_cursor_lookup_owner(
     );
     let mut record = nt_printf::record::RecordBuffer::<512>::new();
     let _ = writeln!(record,
-        "[{}-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} original-tcb/seq/reply={:?} dispatch={} lane={:?} entered={} not-completed={} callback-suspended={}",
+        "[{}-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} original-tcb/seq/reply={:?} dispatch={} lane={:?} entered={} not-completed={} callback-suspended={} ssn=0x{:x}",
         label, stage, client.pi, client.pid, client.generation, client.tid, client.badge, client.tcb,
         key, dispatch_id, lane, u8::from(entered), u8::from(not_completed),
-        u8::from(callback_suspended));
+        u8::from(callback_suspended), ssn);
     sel4_rt::print_record(record.bytes());
 }
 
@@ -568,9 +574,9 @@ pub(crate) fn trace_cursor_lookup_lane(
     use core::fmt::Write;
     let mut record = nt_printf::record::RecordBuffer::<512>::new();
     let _ = writeln!(record,
-        "[{}-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} dispatch={} lane={:?} original-key=root-only",
+        "[{}-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} dispatch={} lane={:?} original-key=root-only ssn=0x{:x}",
         label, stage, client.pi, client.pid, client.generation, client.tid, client.badge, client.tcb,
-        dispatch_id, lane);
+        dispatch_id, lane, ssn);
     sel4_rt::print_record(record.bytes());
 }
 static SESSION_CURSOR_SERVE_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -1916,6 +1922,77 @@ pub(crate) unsafe fn trace_initial_thread_wait_state(
                     event.object_id, event.object_generation);
             }
         }
+    }
+}
+
+/// Sample only the live shell-bootstrap main thread's exact hosted GUI owner.
+/// An absent frame means the provider may still be executing; it is not a completed call.
+pub(crate) unsafe fn trace_userinit_gui_continuation_state(
+    source: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+    lifetime: nt_process::ThreadLifetime,
+) {
+    let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
+    if handler.is_null()
+        || (&*handler).capture_process_identity(source.pi) != Some(source.process)
+        || (&*handler).hosted_main_thread_sample_owner(source.pi) != Some((source, lifetime))
+    {
+        return;
+    }
+    let generation = match source.process.generation {
+        nt_types::ProcessGeneration::Hosted(generation)
+        | nt_types::ProcessGeneration::Temporary(generation) => generation,
+    };
+    let expected = nt_component_suspension::SuspensionHostedClient {
+        client_pi: source.pi as u32,
+        client_generation: generation,
+        client_tid: source.tid,
+        client_badge: source.badge,
+    };
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let mut matches = 0usize;
+    for (lane, frame) in lanes.frames() {
+        if frame.owner.hosted_client() != Some(expected) { continue; }
+        matches += 1;
+        if matches > 4 { continue; }
+        let ComponentNativeContinuation::Hosted(continuation) = &frame.continuation else {
+            sel4_rt::print_record(b"[userinit-gui-continuation] hosted-owner/nonhosted-frame\n");
+            continue;
+        };
+        let client = continuation.pending.client();
+        let client_matches = client.pi == expected.client_pi
+            && client.generation == expected.client_generation
+            && client.pid == u64::from(source.process.pid)
+            && client.tid == expected.client_tid
+            && client.badge == expected.client_badge
+            && client.tcb == source.tcb;
+        let kind = match continuation.pending {
+            PendingComponentDispatch::Provider(_) => "provider",
+            PendingComponentDispatch::Lpc(_) => "lpc",
+            PendingComponentDispatch::Receive(_) => "receive",
+            PendingComponentDispatch::ServiceWait(_) => "service-wait",
+            PendingComponentDispatch::RootMaintenance(_) => "root-maintenance",
+            PendingComponentDispatch::NestedRestore(_) => "nested-restore",
+            PendingComponentDispatch::GuiCopyout(_) => "gui-copyout",
+        };
+        let reply = continuation.return_target.delivery().map(|view| view.reply_cap())
+            .or_else(|| continuation.return_target.retirement().map(|view| view.reply_cap));
+        use core::fmt::Write;
+        let mut record = nt_printf::record::RecordBuffer::<768>::new();
+        let _ = writeln!(record,
+            "[userinit-gui-continuation] source={}/{}/{}/{} lane={:?} kind={} client-match={} destination={:?} reply={:?} owner={:?} key={:?} waiting={} lane-phase={:?} active={:?}",
+            source.pi, generation, source.tid, source.tcb, lane, kind,
+            u8::from(client_matches), continuation.destination, reply, frame.owner, frame.key,
+            u8::from(matches!(&frame.phase, nt_component_suspension::SuspensionPhase::Waiting)),
+            lanes.phase(lane), lanes.active_dispatch_identity(lane));
+        sel4_rt::print_record(record.bytes());
+    }
+    if matches == 0 {
+        sel4_rt::print_record(b"[userinit-gui-continuation] exact-frames=0\n");
+    } else if matches > 4 {
+        use core::fmt::Write;
+        let mut record = nt_printf::record::RecordBuffer::<96>::new();
+        let _ = writeln!(record, "[userinit-gui-continuation] exact-frames={} printed=4", matches);
+        sel4_rt::print_record(record.bytes());
     }
 }
 

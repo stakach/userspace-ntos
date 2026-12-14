@@ -10,8 +10,9 @@ use nt_user_host::startup_thread_sample::StartupThreadSampleRoster;
 
 const INTERVAL_100NS: u64 = 10 * 10_000_000;
 const SAMPLES_PER_ROLE: u64 = 60;
-const ROLES: [(nt_exe_image::HostedProcessRole, &[u8]); 4] = [
+const ROLES: [(nt_exe_image::HostedProcessRole, &[u8]); 5] = [
     (nt_exe_image::HostedProcessRole::InteractiveLogon, b"winlogon"),
+    (nt_exe_image::HostedProcessRole::InteractiveShellBootstrap, b"userinit"),
     (nt_exe_image::HostedProcessRole::ServiceControlManager, b"services"),
     (nt_exe_image::HostedProcessRole::LocalSecurityAuthority, b"lsass"),
     (nt_exe_image::HostedProcessRole::NativeSession, b"smss"),
@@ -134,6 +135,24 @@ unsafe fn sample_role(
     let debug = win32k_glue::trace_hosted_tcb_debug_state(
         b"startup-readiness-sample", binding.tcb, 0,
     );
+    if matches!(role, nt_exe_image::HostedProcessRole::InteractiveShellBootstrap) {
+        if let Some(state) = debug.filter(|_| valid) {
+            print_str(b"[startup-userinit-owner] pi/pgen/tid/tgen/tcb/ssn/rip/rsp/tcb-state/fault/reply-kind/reply-index=");
+            for (position, value) in [
+                target.pi as u64, process_generation, binding.tid, lifetime.generation(),
+                binding.tcb, regs[3], regs[0], regs[1],
+                state[win32k_glue::TCB_DBG_STATE],
+                state[win32k_glue::TCB_DBG_PENDING_FAULT],
+                state[win32k_glue::TCB_DBG_CALL_REPLY_KIND],
+                state[win32k_glue::TCB_DBG_CALL_REPLY_INDEX],
+            ].into_iter().enumerate() {
+                if position != 0 { print_str(b"/"); }
+                print_hex_u64(value);
+            }
+            print_str(b"\n");
+        }
+        service_sec_image::trace_userinit_gui_continuation_state(binding, lifetime);
+    }
     // The registered Winlogon main thread can stall after profile setup with a
     // retained UnknownSyscall. Name the saved service number and return context
     // from the same checked TCB reads, without assuming a PID, TID or image VA.
