@@ -450,6 +450,7 @@ static STRETCH_DIBITS_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static FIND_CURSOR_ICON_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static CURSOR_LOOKUP_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_BITBLT_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_MESSAGE_CALL_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 
 fn traced_gui_call(
     client: win32k_glue::Win32kClientContext,
@@ -462,6 +463,11 @@ fn traced_gui_call(
         && client.role == Some(HostedThreadRole::WinlogonWorker { slot: 1 })
     {
         Some(("winlogon-bitblt", &WINLOGON_BITBLT_OWNER_TRACE, 2048))
+    } else if ssn == NTUSER_MESSAGE_CALL_SSN
+        && client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
+        && client.role == Some(HostedThreadRole::Main)
+    {
+        Some(("winlogon-message-call", &WINLOGON_MESSAGE_CALL_OWNER_TRACE, 4096))
     } else {
         None
     }
