@@ -165,6 +165,8 @@ struct ClassSource {
     pending: Option<IrpId>,
     pump_key: Option<ExternalFileIrpPumpKey>,
     file_owner_row_id: Option<u64>,
+    /// File row that captured this lower-edge source, before its own Hook pump exists.
+    parent_file_owner_row_id: u64,
     pump_return_consumed: bool,
     unowned_yield: Option<hosted_file_owners::HookDispatchFailure>,
     returned_terminal: Option<PortTerminalCandidate>,
@@ -592,8 +594,8 @@ unsafe fn dispatch_class_lower(
     if read_volatile((ch.shared_va + SH_ACTIVE_IRP) as *const u64) != irp {
         return Some((INVALID, false));
     }
-    let Some(canonical_id) =
-        hosted_file_owners::unique_executing_device_irp(class_target.device_id())
+    let Some((canonical_id, parent_file_owner_row_id)) =
+        hosted_file_owners::unique_executing_device_irp_row(class_target.device_id())
     else {
         return Some((BUSY, false));
     };
@@ -634,7 +636,7 @@ unsafe fn dispatch_class_lower(
         owner_id, port_device, control_code,
         input_length, input,
         input_pointer, origin, caller, entered: false, pending: None,
-        pump_key: None, file_owner_row_id: None,
+        pump_key: None, file_owner_row_id: None, parent_file_owner_row_id,
         pump_return_consumed: false, unowned_yield: None,
         returned_terminal: None,
         terminal_status: None, published: false,
@@ -1337,16 +1339,67 @@ pub(super) unsafe fn redrive() {
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
-    class_sources().iter().any(|row| {
-        row.pump_key.is_none() && row.unowned_yield.is_none() && (!row.entered
-            || (row.terminal_status.is_some() && !row.published)
+    class_sources().iter().any(|row| class_source_ready(row))
+        || port_sources().iter().any(|row| {
+            row.pump_key.is_none() && row.unowned_yield.is_none() && !row.blocked && (!row.entered
+                || (row.terminal_candidate.is_some() && row.terminal_status.is_none())
+                || (row.terminal_status.is_some() && !row.published)
+                || row.pending.is_some_and(|id| completed_irp_exact(id.raw()).is_some()))
+        })
+}
+
+/// A queued callback may run its child under an unready File owner only when
+/// that exact top File owner captured a ready Hook source.
+pub(super) unsafe fn nested_class_work_ready_for_parent_file(parent_file_row_id: u64) -> bool {
+    class_sources().iter().any(|row| row.parent_file_owner_row_id == parent_file_row_id
+        && class_source_ready(row))
+}
+
+unsafe fn class_source_ready(row: &ClassSource) -> bool {
+    row.quarantine.is_none() && row.pump_key.is_none() && row.unowned_yield.is_none()
+        && (!row.entered || (row.terminal_status.is_some() && !row.published)
             || row.pending.is_some_and(|id| completed_irp_exact(id.raw()).is_some()))
-    }) || port_sources().iter().any(|row| {
-        row.pump_key.is_none() && row.unowned_yield.is_none() && !row.blocked && (!row.entered
-            || (row.terminal_candidate.is_some() && row.terminal_status.is_none())
-            || (row.terminal_status.is_some() && !row.published)
-            || row.pending.is_some_and(|id| completed_irp_exact(id.raw()).is_some()))
-    })
+}
+
+fn class_source_progress_bits(row: &ClassSource) -> [bool; 11] {
+    [row.entered, row.pending.is_some(), row.pump_key.is_some(),
+        row.unowned_yield.is_some(), row.returned_terminal.is_some(),
+        row.terminal_status.is_some(), row.canonical_acknowledged,
+        row.pin_released, row.source_released, row.published,
+        row.quarantine.is_some()]
+}
+
+/// Run only the newest ready class source captured by the top File row. A
+/// pre-entry refusal is Waiting; an entered step without proof is Uncertain.
+pub(super) unsafe fn redrive_nested_class_for_parent_file(
+    parent_file_row_id: u64,
+) -> nt_component_suspension::NestedChildRedrive {
+    use nt_component_suspension::NestedChildRedrive as Outcome;
+    let Some(index) = class_sources().iter().rposition(|row|
+        row.parent_file_owner_row_id == parent_file_row_id && class_source_ready(row))
+    else { return Outcome::Waiting };
+    let ptr = class_sources()[index].as_mut() as *mut ClassSource;
+    let was_entered = (*ptr).entered;
+    if !was_entered {
+        // `prepare_available` may construct or resume a worker before this source
+        // changes state. Ordinary root redrive owns that startup; this targeted
+        // step enters only when read-only selection finds an existing worker.
+        let Some((port_index, port_instance, _)) =
+            hosted_driver_device_route_by_device_id((*ptr).port_device.device_id().raw())
+        else { return Outcome::Waiting };
+        if instance_domain_identity(port_instance) != Some((*ptr).port_device.domain())
+            || hosted_class_irp_lane::select_new(port_index).is_none()
+        { return Outcome::Waiting; }
+    }
+    let before = class_source_progress_bits(&*ptr);
+    advance_class_source(&mut *ptr);
+    if (*ptr).origin.preparation_uncertain()
+        || (*ptr).quarantine.is_some() || (*ptr).unowned_yield.is_some() { Outcome::Uncertain }
+    else if (*ptr).entered && (*ptr).pending.is_none()
+        && (*ptr).terminal_status.is_none() && !(*ptr).published { Outcome::Uncertain }
+    else if class_source_progress_bits(&*ptr) != before { Outcome::Progressed }
+    else if was_entered || (*ptr).entered { Outcome::Uncertain }
+    else { Outcome::Waiting }
 }
 
 pub(super) fn entered_port_source_unpublished() -> bool {

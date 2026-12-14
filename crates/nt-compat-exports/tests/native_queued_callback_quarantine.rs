@@ -268,7 +268,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 19 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 23 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -506,17 +506,43 @@ pub mod executor {
 
 static NEXT_STEP_INDETERMINATE: AtomicBool = AtomicBool::new(false);
 static FILE_RETRY_PENDING: AtomicBool = AtomicBool::new(false);
+static FILE_UNREADY_PENDING: AtomicBool = AtomicBool::new(false);
+static NEWEST_FILE_ROW: AtomicU64 = AtomicU64::new(1);
+static HOOK_CHILD_PARENT_FILE_ROW: AtomicU64 = AtomicU64::new(0);
+static UNRELATED_GENERIC_READY: AtomicBool = AtomicBool::new(false);
+static HOOK_CHILD_PREENTRY_REFUSAL: AtomicBool = AtomicBool::new(false);
 unsafe fn drive_one_nested_file_child_step() -> service_sec_image::NestedChildStep {
     log("child-step");
+    if UNRELATED_GENERIC_READY.load(Ordering::Relaxed) {
+        log("unrelated-child");
+    } else if HOOK_CHILD_PARENT_FILE_ROW.load(Ordering::Relaxed) == 1 {
+        log("hook-child");
+        FILE_UNREADY_PENDING.store(false, Ordering::Relaxed);
+    }
     service_sec_image::NestedChildStep {
         ran: true, indeterminate: NEXT_STEP_INDETERMINATE.load(Ordering::Relaxed),
     }
+}
+unsafe fn drive_one_nested_hook_class_child_step_for_parent_file(
+    row: u64,
+) -> service_sec_image::NestedChildStep {
+    assert_eq!(row, HOOK_CHILD_PARENT_FILE_ROW.load(Ordering::Relaxed));
+    if HOOK_CHILD_PREENTRY_REFUSAL.load(Ordering::Relaxed) {
+        log("hook-refused");
+        return service_sec_image::NestedChildStep { ran: false, indeterminate: false };
+    }
+    log("hook-child");
+    FILE_UNREADY_PENDING.store(false, Ordering::Relaxed);
+    service_sec_image::NestedChildStep { ran: true, indeterminate: false }
 }
 unsafe fn settle_one_generic_file_pump_after(floor: u64) -> FilePumpTurn {
     if FILE_RETRY_PENDING.swap(false, Ordering::Relaxed) {
         assert_eq!(floor, 0, "only the callback's captured File floor authorizes this retry");
         log("file-retry");
         FilePumpTurn::Progressed
+    } else if FILE_UNREADY_PENDING.load(Ordering::Relaxed) {
+        log("file-unready");
+        FilePumpTurn::Retained
     } else {
         FilePumpTurn::Settled
     }
@@ -549,6 +575,14 @@ unsafe fn held_settlement_owner() -> Option<nt_driver_start::ParkedTurn> {
 }
 
 pub mod driver_launch {
+    pub(crate) unsafe fn nested_hosted_hook_class_ready_for_parent_file(row: u64) -> bool {
+        crate::HOOK_CHILD_PARENT_FILE_ROW.load(std::sync::atomic::Ordering::Relaxed) == row
+    }
+    pub(crate) fn top_generic_file_waiting_for_child_after(floor: u64) -> Option<u64> {
+        let row = crate::NEWEST_FILE_ROW.load(std::sync::atomic::Ordering::Relaxed);
+        (row > floor && crate::FILE_UNREADY_PENDING.load(std::sync::atomic::Ordering::Relaxed))
+            .then_some(row)
+    }
     pub(crate) use super::*;
     /// The one File row a case quarantines above callback floors, if any.
     pub(crate) static FILE_QUARANTINED: std::sync::Mutex<Option<u64>> =
@@ -670,6 +704,11 @@ fn reset() {
     component_scheduler::RETRIES.store(0, Ordering::Relaxed);
     *component_scheduler::NEXT_STOP.lock().unwrap() = None;
     FILE_RETRY_PENDING.store(false, Ordering::Relaxed);
+    FILE_UNREADY_PENDING.store(false, Ordering::Relaxed);
+    NEWEST_FILE_ROW.store(1, Ordering::Relaxed);
+    HOOK_CHILD_PARENT_FILE_ROW.store(0, Ordering::Relaxed);
+    UNRELATED_GENERIC_READY.store(false, Ordering::Relaxed);
+    HOOK_CHILD_PREENTRY_REFUSAL.store(false, Ordering::Relaxed);
     service_sec_image::NO_MEMBER.store(0, Ordering::Relaxed);
     service_sec_image::REFUSE.store(false, Ordering::Relaxed);
     component_scheduler::SERVICE_EPOCH.store(0, Ordering::Relaxed);
@@ -705,6 +744,74 @@ fn ready_file_above_queued_callback_floor_runs_before_another_child_step() {
         let child = log.iter().position(|event| event == "child-step")
             .expect("the queued callback still needs its child after File settlement");
         assert!(file < child, "the queued child ran before its newer File owner: {log:?}");
+    }
+}
+
+/// Boot 49245858181: the newer Hook File row could not run itself, while a ready Hook source
+/// created above this callback's floor needed its one retained child step. Returning Retained
+/// on the unready File row before that step leaves both owners parked indefinitely.
+#[test]
+fn unready_newer_file_allows_its_ready_hook_child() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let selector = park(Q, 79);
+        assert_eq!(queued_callback_file_floor(selector), Some(0));
+        FILE_UNREADY_PENDING.store(true, Ordering::Relaxed);
+        HOOK_CHILD_PARENT_FILE_ROW.store(1, Ordering::Relaxed);
+        UNRELATED_GENERIC_READY.store(true, Ordering::Relaxed);
+        let _ = settle_queued_callbacks();
+        let log = LOG.lock().unwrap().clone();
+        assert!(log.iter().any(|event| event == "hook-child"),
+            "the queued child never advanced the unready Hook source: {log:?}");
+        assert!(!FILE_UNREADY_PENDING.load(Ordering::Relaxed),
+            "the newer File row still waits after its Hook child ran");
+        assert!(!log.iter().any(|event| event == "unrelated-child"),
+            "generic work consumed the callback's exact Hook child step: {log:?}");
+    }
+}
+
+#[test]
+fn unready_newer_file_without_its_hook_child_remains_retained() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let _selector = park(Q, 79);
+        FILE_UNREADY_PENDING.store(true, Ordering::Relaxed);
+        assert_eq!(settled(settle_queued_callbacks()), "retained");
+        assert!(!LOG.lock().unwrap().iter().any(|event| event == "child-step"));
+    }
+}
+
+#[test]
+fn ready_hook_child_of_older_file_cannot_pass_unready_top_file() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let _selector = park(Q, 79);
+        FILE_UNREADY_PENDING.store(true, Ordering::Relaxed);
+        NEWEST_FILE_ROW.store(2, Ordering::Relaxed);
+        HOOK_CHILD_PARENT_FILE_ROW.store(1, Ordering::Relaxed);
+        assert_eq!(settled(settle_queued_callbacks()), "retained");
+        assert!(!LOG.lock().unwrap().iter().any(|event| event == "child-step"));
+    }
+}
+
+#[test]
+fn exact_hook_preentry_refusal_keeps_callback_child_unspent() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let _selector = park(Q, 79);
+        FILE_UNREADY_PENDING.store(true, Ordering::Relaxed);
+        HOOK_CHILD_PARENT_FILE_ROW.store(1, Ordering::Relaxed);
+        HOOK_CHILD_PREENTRY_REFUSAL.store(true, Ordering::Relaxed);
+        assert_eq!(settled(settle_queued_callbacks()), "awaiting-local-child");
+        assert!(FILE_UNREADY_PENDING.load(Ordering::Relaxed));
+        HOOK_CHILD_PREENTRY_REFUSAL.store(false, Ordering::Relaxed);
+        let _ = settle_queued_callbacks();
+        assert!(!FILE_UNREADY_PENDING.load(Ordering::Relaxed));
+        assert!(LOG.lock().unwrap().iter().any(|event| event == "hook-child"));
     }
 }
 

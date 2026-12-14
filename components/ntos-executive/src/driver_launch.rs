@@ -73691,6 +73691,16 @@ pub(crate) unsafe fn nested_hosted_hook_forward_ready() -> bool {
     hosted_input_hook_live::nested_work_ready()
 }
 
+pub(crate) unsafe fn nested_hosted_hook_class_ready_for_parent_file(row_id: u64) -> bool {
+    hosted_input_hook_live::nested_class_work_ready_for_parent_file(row_id)
+}
+
+pub(crate) unsafe fn redrive_nested_hosted_hook_class_for_parent_file(
+    row_id: u64,
+) -> nt_component_suspension::NestedChildRedrive {
+    hosted_input_hook_live::redrive_nested_class_for_parent_file(row_id)
+}
+
 pub(crate) unsafe fn redrive_nested_hosted_hook_forward() -> bool {
     hosted_input_hook_live::redrive_nested_ready()
 }
@@ -80080,6 +80090,10 @@ pub(crate) fn generic_file_owner_high_water() -> u64 {
 
 pub(crate) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
     hosted_file_owners::generic_file_pump_unsettled_after(floor)
+}
+
+pub(crate) fn top_generic_file_waiting_for_child_after(floor: u64) -> Option<u64> {
+    hosted_file_owners::top_generic_file_waiting_for_child_after(floor)
 }
 
 pub(crate) fn generic_file_pump_fences_after(floor: u64) -> bool {

@@ -1867,9 +1867,8 @@ pub(super) fn claim_suspended_generic_file_pump() -> Option<GenericFilePumpSelec
 pub(super) fn claim_suspended_generic_file_pump_after(
     floor: u64,
 ) -> Option<GenericFilePumpSelector> {
-    let index = rows().iter().enumerate()
-        .filter(|(_, owner)| owner.id > floor && pump_occupies(owner))
-        .max_by_key(|(_, owner)| owner.id).map(|(index, _)| index);
+    let newest = newest_generic_file_pump_after(floor);
+    let index = rows().iter().position(|owner| Some(owner.id) == newest);
     let Some(index) = index else {
         trace_generic_file_no_candidate();
         return None;
@@ -1901,6 +1900,28 @@ pub(super) fn claim_suspended_generic_file_pump_after(
             hook_owner_id: identity.owner_id,
             device: identity.device,
         })
+}
+
+/// The physical top File pump above a callback's captured floor, including an
+/// unready or quarantined row that still fences older work.
+pub(super) fn newest_generic_file_pump_after(floor: u64) -> Option<u64> {
+    rows().iter().filter(|owner| owner.id > floor && pump_occupies(owner))
+        .map(|owner| owner.id).max()
+}
+
+/// The top Hook File pump is waiting for its first child, with no sealed child
+/// receipt or retryable next Call. Only its own nested source can unblock it.
+pub(super) fn top_generic_file_waiting_for_child_after(floor: u64) -> Option<u64> {
+    let id = newest_generic_file_pump_after(floor)?;
+    let owner = rows().iter().find(|owner| owner.id == id)?;
+    let identity = owner.hook_pump?;
+    let Some(Payload::PumpSuspended(pump)) = owner.payload.as_ref() else { return None };
+    (owner.flight == Flight::PumpSuspended && !owner.hook_pump_claimed
+        && owner.recorded_generic_child_ran.is_none()
+        && owner.irp_id.is_some() && owner.authorities.iter().all(|authority| authority.live())
+        && pump.invocation.key() == identity.current_key
+        && !pump.continuation.child_work_ready()
+        && !pump.continuation.retry_without_new_child()).then_some(id)
 }
 
 fn exact_generic_pump(selector: GenericFilePumpSelector) -> bool {
@@ -3929,12 +3950,20 @@ pub(super) fn queued_read_matches(irp_id: IrpId, file_id: FileId, tid: u64) -> b
 pub(super) fn unique_executing_device_irp(
     target: nt_io_manager::DeviceId,
 ) -> Option<IrpId> {
+    unique_executing_device_irp_row(target).map(|(irp, _)| irp)
+}
+
+/// The exact File row whose canonical IRP is executing on this target. The row ID is
+/// stable across later flight changes and lets a nested source retain its parent floor.
+pub(super) fn unique_executing_device_irp_row(
+    target: nt_io_manager::DeviceId,
+) -> Option<(IrpId, u64)> {
     let mut found = None;
     for row in rows().iter().filter(|row| {
         row.flight == Flight::Dispatch && row.primary_device == Some(target)
     }) {
         let id = row.irp_id?;
-        if found.replace(id).is_some() {
+        if found.replace((id, row.id)).is_some() {
             return None;
         }
     }

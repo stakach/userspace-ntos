@@ -9062,6 +9062,20 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
     NestedChildStep { outcome }
 }
 
+/// Under an unready top File pump, only that pump's captured class source can
+/// satisfy the callback's child request. Generic runner progress would consume
+/// its one-use observation without advancing the File pump.
+unsafe fn drive_one_nested_hook_class_child_step_for_parent_file(row_id: u64) -> NestedChildStep {
+    use nt_component_suspension::NestedChildRedrive as Outcome;
+    let outcome = match crate::driver_launch::redrive_nested_hosted_hook_class_for_parent_file(row_id) {
+        Outcome::Waiting => NestedChildStepOutcome::NoReady,
+        Outcome::Progressed => NestedChildStepOutcome::Progressed,
+        Outcome::OwnedPending => NestedChildStepOutcome::OwnedPending,
+        Outcome::Uncertain => NestedChildStepOutcome::Indeterminate,
+    };
+    NestedChildStep { outcome }
+}
+
 static NESTED_UNCERTAIN_RUNNER_SITE: core::sync::atomic::AtomicU64 =
     core::sync::atomic::AtomicU64::new(0);
 
@@ -17011,18 +17025,27 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
     // A nested File receive above this callback's floor can become ready without another
     // child Call. Settle it before even a NeedsChild step, or that step can repeatedly find
     // no runnable child while the ACKed File owner waits ready (#785).
-    match settle_one_generic_file_pump_after(floor) {
+    let hook_parent = match settle_one_generic_file_pump_after(floor) {
         FilePumpTurn::Progressed => return FilePumpTurn::Progressed,
-        FilePumpTurn::Settled => {}
+        FilePumpTurn::Settled => None,
+        FilePumpTurn::Retained if matches!(action, Action::NeedsChild(_)) => {
+            let Some(row) = crate::driver_launch::top_generic_file_waiting_for_child_after(floor)
+                .filter(|row| crate::driver_launch::nested_hosted_hook_class_ready_for_parent_file(*row))
+            else { return FilePumpTurn::Retained };
+            Some(row)
+        }
         other => return other,
-    }
+    };
     // The File transition may have created a newer callback. Only the same exact row may
     // resume; a different selected row must first settle in physical LIFO order.
     if crate::driver_launch::queued_callback_root_action() != Some(action) {
         return FilePumpTurn::Progressed;
     }
     if let Action::NeedsChild(selector) = action {
-        let step = drive_one_nested_file_child_step();
+        let step = match hook_parent {
+            Some(row) => drive_one_nested_hook_class_child_step_for_parent_file(row),
+            None => drive_one_nested_file_child_step(),
+        };
         return match crate::driver_launch::record_queued_callback_child_step(selector, step) {
             Progress::RecordedStep => FilePumpTurn::Progressed,
             Progress::AwaitingLocalChild => {
