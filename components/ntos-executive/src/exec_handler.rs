@@ -17643,6 +17643,15 @@ impl ExecNtHandler {
                     && entry.payload == u64::from(section)
             });
         }
+        if let nt_process::HandleObject::TokenObject(token) = object {
+            // The TokenStore owns the body, while a live ObjEntry is the only name authority.
+            // A destroyed or replaced entry cannot answer a query for this handle.
+            return self.obj_ns.iter().position(|entry| {
+                entry.is_live()
+                    && entry.kind == OBJ_KIND_TOKEN
+                    && entry.payload == u64::from(token.raw())
+            });
+        }
         if let nt_process::HandleObject::Event(id) = object {
             let id = nt_kernel_exec::EventObjectId(id);
             let index = usize::try_from(self.event_objects.snapshot(id).ok()?.native_identity).ok()?;
@@ -17690,7 +17699,9 @@ impl ExecNtHandler {
             let index = (handle - OBJ_HANDLE_BASE) as usize;
             self.obj_ns
                 .get(index)
-                .filter(|entry| entry.is_live())
+                // Token namespace entries are reachable only through typed retained handles.
+                // An OBJ_HANDLE_BASE pseudo handle has neither Token access nor a Token ref.
+                .filter(|entry| entry.is_live() && entry.kind != OBJ_KIND_TOKEN)
                 .ok_or(STATUS_INVALID_HANDLE)?;
             return Ok((
                 nt_process::HandleObject::Opaque(handle),
@@ -21390,6 +21401,40 @@ impl ExecNtHandler {
         }
     }
 
+    fn release_named_token_handle(&mut self, token: nt_security::TokenId) {
+        // ProcessManager has already removed this handle. It alone answers whether another
+        // handle still owns the name; process-primary references do not affect that decision.
+        let object = nt_process::HandleObject::TokenObject(token);
+        let index = self.query_object_namespace_index(object, None);
+        let entry = index.and_then(|index| self.obj_ns.get(index)).and_then(|entry| {
+            nt_user_host::named_token::TokenNameSnapshot::from_entry(
+                entry.identity, entry.payload, entry.permanent,
+            ).ok()
+        });
+        // Bound but not yet visible handle publications still own the token. Count those too
+        // before removing a temporary name or its independent TokenStore reference.
+        let last_handle = self.pm.handle_object_reference_count(object) == 0;
+        let Ok(mut retirement) = nt_user_host::named_token::release_token_owner(
+            &mut self.token_store, token, entry, last_handle,
+        ) else {
+            return;
+        };
+        if let (Some(index), Some(snapshot)) = (index, entry) {
+            if retirement.is_some()
+                && self.obj_ns.get(index).is_some_and(|current| {
+                    current.is_live() && current.kind == OBJ_KIND_TOKEN
+                        && current.identity == snapshot.identity()
+                        && current.payload == u64::from(token.raw())
+                })
+                && self.retire_namespace_slot(index)
+            {
+                let _ = nt_user_host::named_token::finish_name_retirement(
+                    &mut self.token_store, &mut retirement, snapshot.identity(), token,
+                );
+            }
+        }
+    }
+
     pub(crate) fn release_handle_object(&mut self, object: nt_process::HandleObject) {
         match object {
             // The provider releases the body reference when it drains the root's ledger.
@@ -21407,7 +21452,7 @@ impl ExecNtHandler {
                 }
             }
             nt_process::HandleObject::TokenObject(token) => {
-                let _ = self.token_store.release(token);
+                self.release_named_token_handle(token);
             }
             nt_process::HandleObject::IoCompletion(id) => {
                 self.release_io_completion_reference(id);
@@ -22716,6 +22761,9 @@ impl ExecNtHandler {
         const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
         const STATUS_PRIVILEGE_NOT_HELD: u32 = 0xC000_0061;
         const STATUS_BAD_TOKEN_TYPE: u32 = 0xC000_00A8;
+        const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
+        const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
+        const OBJ_OPENIF: u32 = 0x0000_0080;
 
         SE_CREATE_TOKEN_CALLS.fetch_add(1, Ordering::Relaxed);
         SE_CREATE_TOKEN_ARGC.store(args.len() as u64, Ordering::Relaxed);
@@ -22803,15 +22851,19 @@ impl ExecNtHandler {
             SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
             return status;
         }
-        // Named token publication needs a namespace reference and last-handle unlink. Do not
-        // report successful creation while silently discarding the caller's ObjectName.
-        if captured_oa.as_ref().is_some_and(|oa| {
-            u64::from_le_bytes(oa[16..24].try_into().unwrap()) != 0
-        }) {
-            SE_CREATE_TOKEN_LAST_STATUS.store(STATUS_NOT_SUPPORTED as u64, Ordering::Relaxed);
-            return STATUS_NOT_SUPPORTED;
-        }
-
+        let force_access_check = attributes & 0x400 != 0; // OBJ_FORCE_ACCESS_CHECK
+        // Decode the name from the same captured_oa used for QoS and creator security. The
+        // nested UNICODE_STRING is copied, but the caller's OA is never consulted a second time.
+        let named_oa = match captured_oa.as_ref() {
+            Some(oa) => match self.capture_named_object_attributes_from_oa(oa) {
+                Ok(named) => Some(named),
+                Err(status) => {
+                    SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                    return status;
+                }
+            },
+            None => None,
+        };
         let request = nt_security::CreateTokenArgs {
             token_type: token_type_arg,
             authentication_id: args[4],
@@ -22824,11 +22876,10 @@ impl ExecNtHandler {
             token_default_dacl: args[11],
             token_source: args[12],
         };
-        // The bounded cross-address-space capture. Scoped so the immutable borrow of `self` ends
-        // before the token store is mutated.
-        let captured = {
-            self.capture_client(|memory| nt_security::capture_token(memory, &request, level))
-        };
+        // Capture every token input before a named OPENIF can return an existing handle.
+        let captured = self.capture_client(|memory| {
+            nt_security::capture_token(memory, &request, level)
+        });
         let captured = match captured {
             Ok(captured) => captured,
             Err(status) => {
@@ -22837,6 +22888,104 @@ impl ExecNtHandler {
                 return status;
             }
         };
+        let creator = match captured_oa {
+            Some(oa) => match self.capture_token_creator_security(&oa) {
+                Ok(creator) => creator,
+                Err(status) => {
+                    SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                    return status;
+                }
+            },
+            None => None,
+        };
+        // A fresh entry is inserted only after the token and its descriptor exist. Keep the
+        // parent and the original leaf spelling, not a second token/name identity map.
+        let mut new_name = None;
+        let mut open_existing = None;
+        if let Some(named) = named_oa.as_ref() {
+            if let Some(original_path) = named.original_path() {
+                let caller = match self.native_handle_caller(previous_mode) {
+                    Ok(caller) => caller,
+                    Err(status) => {
+                        SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                        return status;
+                    }
+                };
+                let case_insensitive = attributes & 0x40 != 0; // OBJ_CASE_INSENSITIVE
+                let directory = match self.admit_named_token_directory(
+                    caller, named.root, original_path, case_insensitive, attributes,
+                ) {
+                    Ok(admission) => admission,
+                    Err(status) => {
+                        SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                        return status;
+                    }
+                };
+                let observed = if let namespace_security::NamedTokenDirectoryAdmission::Existing(index) = &directory {
+                    let entry = &self.obj_ns[*index];
+                    if entry.kind != OBJ_KIND_TOKEN {
+                        let status = if attributes & OBJ_OPENIF != 0 {
+                            0xC000_0024 // STATUS_OBJECT_TYPE_MISMATCH
+                        } else {
+                            0xC000_0035 // STATUS_OBJECT_NAME_COLLISION
+                        };
+                        SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                        return status;
+                    }
+                    let snapshot = match nt_user_host::named_token::TokenNameSnapshot::from_entry(
+                        entry.identity, entry.payload, entry.permanent,
+                    ) {
+                        Ok(snapshot) => snapshot,
+                        Err(status) => {
+                            SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                            return status;
+                        }
+                    };
+                    Some((OBJ_KIND_TOKEN, snapshot))
+                } else {
+                    None
+                };
+                let admission = match nt_user_host::named_token::admit_named_create(
+                    observed, OBJ_KIND_TOKEN, attributes & OBJ_OPENIF != 0,
+                ) {
+                    Ok(admission) => admission,
+                    Err(status) => {
+                        SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                        return status;
+                    }
+                };
+                if let nt_user_host::named_token::NamedTokenCreate::Open(snapshot) = admission {
+                    let namespace_security::NamedTokenDirectoryAdmission::Existing(index) = &directory else {
+                        SE_CREATE_TOKEN_LAST_STATUS.store(
+                            nt_process::STATUS_INVALID_HANDLE as u64, Ordering::Relaxed,
+                        );
+                        return nt_process::STATUS_INVALID_HANDLE;
+                    };
+                    open_existing = Some((*index, snapshot));
+                } else {
+                    let leaf = original_path.rsplit(|&byte| byte == b'\\').next().unwrap_or(&[]);
+                    if leaf.is_empty() || leaf.len() > OBJ_NAME_CAP {
+                        SE_CREATE_TOKEN_LAST_STATUS.store(
+                            STATUS_OBJECT_NAME_INVALID as u64, Ordering::Relaxed,
+                        );
+                        return STATUS_OBJECT_NAME_INVALID;
+                    }
+                    let namespace_security::NamedTokenDirectoryAdmission::Create {
+                        parent, identity, descriptor,
+                    } = directory else {
+                        SE_CREATE_TOKEN_LAST_STATUS.store(
+                            nt_process::STATUS_INVALID_HANDLE as u64, Ordering::Relaxed,
+                        );
+                        return nt_process::STATUS_INVALID_HANDLE;
+                    };
+                    let mut spelling = [0u8; OBJ_NAME_CAP];
+                    spelling[..leaf.len()].copy_from_slice(leaf);
+                    new_name = Some((
+                        parent, identity, spelling, leaf.len(), case_insensitive, descriptor,
+                    ));
+                }
+            }
+        }
 
         let Some(caller_pid) = self.pm_pid_for_pi(self.pi) else {
             SE_CREATE_TOKEN_LAST_STATUS
@@ -22862,16 +23011,46 @@ impl ExecNtHandler {
         let token_type = captured.token.token_type;
         let source_name = u64::from_le_bytes(captured.source.name);
 
-        // SepCreateToken's ObCreateObject captures the explicit descriptor before the token.
-        let creator = match captured_oa {
-            Some(oa) => match self.capture_token_creator_security(&oa) {
-                Ok(creator) => creator,
+        if let Some((index, snapshot)) = open_existing {
+            // ReactOS captures the new token's inputs before ObInsertObject resolves OPENIF.
+            // An existing-name open must not turn malformed token pointers into NAME_EXISTS.
+            if !self.obj_ns.get(index).is_some_and(|entry| {
+                entry.is_live() && entry.kind == OBJ_KIND_TOKEN
+                    && entry.identity == snapshot.identity()
+                    && entry.payload == u64::from(snapshot.token_id().raw())
+            }) {
+                SE_CREATE_TOKEN_LAST_STATUS.store(
+                    nt_process::STATUS_INVALID_HANDLE as u64, Ordering::Relaxed,
+                );
+                return nt_process::STATUS_INVALID_HANDLE;
+            }
+            let token = snapshot.token_id();
+            let granted = match self.authorize_token_open_with_check_mode(
+                token, desired_access, previous_mode, false, force_access_check,
+            ) {
+                Ok(granted) => granted,
                 Err(status) => {
                     SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
                     return status;
                 }
-            },
-            None => None,
+            };
+            if let Err(status) = self.token_store.retain(token) {
+                SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                return status;
+            }
+            let status = self.insert_granted_token_handle(caller_pid, token, granted, out);
+            let result = if status == 0 { 0x4000_0000 } else { status }; // NAME_EXISTS
+            SE_CREATE_TOKEN_LAST_STATUS.store(result as u64, Ordering::Relaxed);
+            return result;
+        }
+        let granted = match self.grant_created_token_handle(
+            desired_access, previous_mode, force_access_check,
+        ) {
+            Ok(granted) => granted,
+            Err(status) => {
+                SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
+                return status;
+            }
         };
         let token = self.token_store.insert_created(
             captured.token,
@@ -22885,16 +23064,80 @@ impl ExecNtHandler {
                 return status;
             }
         }
-        if let Err(status) =
-            self.insert_service_token_security(token, previous_mode, false, creator.as_deref())
+        let parent_descriptor = new_name.as_ref().map(|(_, _, _, _, _, sd)| sd.as_slice());
+        if let Err(status) = self.insert_service_token_security_with_parent(
+            token, previous_mode, false, creator.as_deref(), parent_descriptor,
+            force_access_check,
+        )
         {
             SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
             return status;
         }
-        let status = self.insert_owned_token_handle(caller_pid, token, desired_access, out);
+        let mut published_name = None;
+        if let Some((parent, parent_identity, spelling, len, case_insensitive, _descriptor)) = new_name {
+            if !self.obj_ns.get(parent).is_some_and(|entry| {
+                entry.is_live() && entry.kind == OBJ_KIND_DIRECTORY
+                    && entry.identity == parent_identity
+            }) {
+                let _ = self.token_store.release(token);
+                return STATUS_OBJECT_PATH_NOT_FOUND;
+            }
+            if self.obj_child_case(parent, &spelling[..len], case_insensitive).is_some() {
+                let _ = self.token_store.release(token);
+                return 0xC000_0035; // STATUS_OBJECT_NAME_COLLISION
+            }
+            if self.obj_ns.try_reserve(1).is_err() {
+                let _ = self.token_store.release(token);
+                return nt_process::STATUS_INSUFFICIENT_RESOURCES;
+            }
+            // obj_create/obj_insert reuse an existing case-insensitive child. Admission above
+            // already applied the caller's case policy, so publish directly into a fresh slot.
+            let Some(index) = self.obj_ns.push_kind(
+                &spelling[..len], parent, OBJ_KIND_TOKEN, &[],
+                attributes & OBJ_PERMANENT != 0,
+            ) else {
+                let _ = self.token_store.release(token);
+                return nt_process::STATUS_INSUFFICIENT_RESOURCES;
+            };
+            self.obj_ns[index].payload = u64::from(token.raw());
+            let identity = self.obj_ns[index].identity;
+            let snapshot = match nt_user_host::named_token::TokenNameSnapshot::from_entry(
+                identity, self.obj_ns[index].payload, self.obj_ns[index].permanent,
+            ) {
+                Ok(snapshot) => snapshot,
+                Err(status) => {
+                    self.retire_namespace_slot(index);
+                    let _ = self.token_store.release(token);
+                    return status;
+                }
+            };
+            if let Err(status) = nt_user_host::named_token::publish_name(
+                &mut self.token_store, token, snapshot,
+            ) {
+                self.retire_namespace_slot(index);
+                let _ = self.token_store.release(token);
+                return status;
+            }
+            published_name = Some((index, identity));
+        }
+        let status = self.insert_granted_token_handle(caller_pid, token, granted, out);
         SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
         if status != 0 {
-            // `insert_owned_token_handle` already released the token on every failure path.
+            // Handle insertion or output publication already released the provisional owner.
+            // A failed create must also undo an exact name, including OBJ_PERMANENT. The output
+            // failure path may already have closed the handle and retired a temporary name.
+            if let Some((index, identity)) = published_name {
+                if self.obj_ns.get(index).is_some_and(|entry| {
+                    entry.is_live() && entry.kind == OBJ_KIND_TOKEN
+                        && entry.identity == identity
+                        && entry.payload == u64::from(token.raw())
+                }) && self.pm.handle_object_reference_count(
+                    nt_process::HandleObject::TokenObject(token),
+                ) == 0 {
+                    self.retire_namespace_slot(index);
+                    let _ = self.token_store.release(token);
+                }
+            }
             return status;
         }
         if SE_CREATE_TOKEN_MINTED.fetch_add(1, Ordering::Relaxed) < 16 {
@@ -25082,7 +25325,6 @@ impl ExecNtHandler {
         oa_va: u64,
     ) -> Result<CapturedNamedObjectAttributes, u32> {
         const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
-        const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
 
         if oa_va == 0 {
             return Err(named_object_refusal::named_object_capture_refused(
@@ -25090,6 +25332,17 @@ impl ExecNtHandler {
         }
         let mut oa = [0u8; 0x30];
         self.process_memory_read_status(self.pi, oa_va, &mut oa)?;
+        self.capture_named_object_attributes_from_oa(&oa)
+    }
+
+    /// Decode the name using the same OBJECT_ATTRIBUTES bytes already captured by a service.
+    /// Nested UNICODE_STRING/name memory is copied once, without re-reading the OA after QoS.
+    unsafe fn capture_named_object_attributes_from_oa(
+        &mut self,
+        oa: &[u8; 0x30],
+    ) -> Result<CapturedNamedObjectAttributes, u32> {
+        const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+        const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
         if u32::from_le_bytes(oa[0..4].try_into().unwrap()) < 0x30 {
             return Err(named_object_refusal::named_object_capture_refused(
                 named_object_refusal::Refusal::new(b"oa-length", STATUS_INVALID_PARAMETER, self.pi)));
@@ -27627,9 +27880,25 @@ impl ExecNtHandler {
             return STATUS_ACCESS_DENIED;
         }
         if let nt_process::HandleObject::TokenObject(token) = object {
-            return self
-                .token_store
-                .set_permanent(token, false)
+            let named = self.query_object_namespace_index(object, direct_index);
+            if let Some(index) = named {
+                let entry = &self.obj_ns[index];
+                let snapshot = match nt_user_host::named_token::TokenNameSnapshot::from_entry(
+                    entry.identity, entry.payload, entry.permanent,
+                ).and_then(|snapshot| snapshot.make_temporary(token)) {
+                    Ok(snapshot) => snapshot,
+                    Err(status) => return status,
+                };
+                if let Err(status) = self.token_store.set_permanent(token, false) {
+                    return status;
+                }
+                if self.obj_ns[index].identity != snapshot.identity() {
+                    return nt_process::STATUS_INVALID_HANDLE;
+                }
+                self.obj_ns[index].permanent = false;
+                return 0;
+            }
+            return self.token_store.set_permanent(token, false)
                 .map_or_else(|status| status, |()| 0);
         }
         let Some(index) = self.query_object_namespace_index(object, direct_index) else {
@@ -27676,10 +27945,22 @@ impl ExecNtHandler {
             return 0xC000_0022;
         }
         if let nt_process::HandleObject::TokenObject(token) = object {
-            return self
-                .token_store
-                .set_permanent(token, true)
-                .map_or_else(|status| status, |()| 0);
+            let named = self.query_object_namespace_index(object, direct_index);
+            if let Some(index) = named {
+                if !self.obj_ns.get(index).is_some_and(|entry| {
+                    entry.is_live() && entry.kind == OBJ_KIND_TOKEN
+                        && entry.payload == u64::from(token.raw())
+                }) {
+                    return nt_process::STATUS_INVALID_HANDLE;
+                }
+            }
+            if let Err(status) = self.token_store.set_permanent(token, true) {
+                return status;
+            }
+            if let Some(index) = named {
+                self.obj_ns[index].permanent = true;
+            }
+            return 0;
         }
         let Some(index) = self.query_object_namespace_index(object, direct_index) else {
             return STATUS_OBJECT_TYPE_MISMATCH;

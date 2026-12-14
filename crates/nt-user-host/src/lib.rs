@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod commit_release;
+pub mod named_token;
 pub mod object_wait;
 pub mod startup_wait_observation;
 pub mod startup_thread_sample;

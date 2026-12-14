@@ -83,8 +83,10 @@ fn a_direct_thread_token_open_is_checked_and_a_copy_is_not() {
 
 #[test]
 fn token_open_refusals_are_traced_as_token_denials() {
-    let glue = body(GLUE, "pub(super) fn authorize_token_open(");
-    assert!(glue.contains(&squash("authorize_token_object_open(")));
+    let wrapper = body(GLUE, "pub(super) fn authorize_token_open(");
+    assert!(wrapper.contains(&squash("self.authorize_token_open_with_check_mode(")));
+    let glue = body(GLUE, "pub(super) fn authorize_token_open_with_check_mode(");
+    assert!(glue.contains(&squash("authorize_token_object_open_with_check_mode(")));
     assert!(glue.contains(&squash("DeniedObject::Token")));
     assert!(squash(TRACE).contains(&squash("Self::Token => b\"Token\",")));
 }

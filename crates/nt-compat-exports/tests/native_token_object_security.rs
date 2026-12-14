@@ -49,21 +49,18 @@ fn token_services_receive_the_callers_previous_mode() {
 
 #[test]
 fn duplicate_and_create_assign_the_object_attributes_descriptor_before_the_handle() {
-    for (signature, token) in [
-        ("unsafe fn nt_duplicate_token(", "duplicate"),
-        ("unsafe fn nt_create_token(", "token"),
-    ] {
-        let nt = body(signature);
-        let capture = position(&nt, "self.capture_token_creator_security(&oa)");
-        let assign = position(
-            &nt,
-            &format!(
-                "self.insert_service_token_security({token}, previous_mode, false, creator.as_deref()"
-            ),
-        );
-        let handle = position(&nt, "self.insert_owned_token_handle(");
-        assert!(capture < assign && assign < handle, "{signature}");
-    }
+    let duplicate = body("unsafe fn nt_duplicate_token(");
+    assert!(position(&duplicate, "self.capture_token_creator_security(&oa)")
+        < position(&duplicate, "self.insert_service_token_security(duplicate, previous_mode, false, creator.as_deref()")
+        && position(&duplicate, "self.insert_service_token_security(duplicate, previous_mode, false, creator.as_deref()")
+            < position(&duplicate, "self.insert_owned_token_handle("));
+
+    let create = body("unsafe fn nt_create_token(");
+    assert!(position(&create, "self.capture_token_creator_security(&oa)")
+        < position(&create, "self.insert_service_token_security_with_parent(token, previous_mode, false, creator.as_deref(), parent_descriptor,")
+        && position(&create, "self.insert_service_token_security_with_parent(token, previous_mode, false, creator.as_deref(), parent_descriptor,")
+            < create.rfind(&squash("self.insert_granted_token_handle(caller_pid, token, granted, out)"))
+                .expect("new-token handle insert"));
 }
 
 #[test]

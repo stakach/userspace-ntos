@@ -20,20 +20,59 @@ pub fn assign_inserted_token_security(
     token: TokenId,
     creator: Option<&[u8]>,
 ) -> Result<(), u32> {
+    assign_inserted_token_security_with_parent(pm, tokens, caller, as_self, token, creator, None, false)
+}
+
+/// Named Token insertion supplies the resolved parent Directory SD. The caller owns the exact
+/// namespace identity check; this assignment only consumes descriptor bytes and retained subject.
+pub fn assign_inserted_token_security_with_parent(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    as_self: bool,
+    token: TokenId,
+    creator: Option<&[u8]>,
+    parent: Option<&[u8]>,
+    force_access_check: bool,
+) -> Result<(), u32> {
     let mut subject = capture(pm, tokens, caller, as_self)?;
     // A privilege decision of the assignment (SeSecurityPrivilege for an explicit SACL,
     // SeRestorePrivilege for a foreign owner) is part of SeAssignSecurityEx's result, as for a
     // named section or directory; it is not a reason to refuse the insertion.
     let descriptor = subject.resolve(tokens).and_then(|resolved| {
-        nt_security::assign_token_security(
+        nt_security::assign_token_security_with_parent(
             &resolved,
             creator,
-            subject.mode(),
+            parent,
+            if force_access_check { ProcessorMode::UserMode } else { subject.mode() },
             &mut SecurityAssignmentAudit::default(),
         )
     });
     subject.release(tokens)?;
     tokens.insert_object_security(token, descriptor?)
+}
+
+/// Admit the newly created Token handle grant without checking its freshly assigned DACL.
+/// The real caller retains its handle scope; OBJ_FORCE_ACCESS_CHECK only changes privilege mode.
+pub fn prepare_token_creation_handle_grant(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    desired_access: u32,
+    force_access_check: bool,
+) -> Result<u32, u32> {
+    let mut subject = capture(pm, tokens, caller, false)?;
+    let grant = subject.resolve(tokens).and_then(|resolved| {
+        nt_security::prepare_object_creation_grant(
+            &resolved,
+            desired_access,
+            &nt_security::TOKEN_GENERIC_MAPPING,
+            if force_access_check { ProcessorMode::UserMode } else { subject.mode() },
+            &mut None,
+        )
+    });
+    subject.release(tokens)?;
+    grant
 }
 
 /// `SeSubProcessToken`'s `ObInsertObject` of a new process's primary token: the creating thread's
@@ -65,6 +104,21 @@ pub fn authorize_token_object_open(
     token: TokenId,
     desired_access: u32,
 ) -> Result<AccessCheckResult, u32> {
+    authorize_token_object_open_with_check_mode(
+        pm, tokens, caller, as_self, token, desired_access, false,
+    )
+}
+
+/// Force a user-mode DACL check without changing the authenticated caller's handle scope.
+pub fn authorize_token_object_open_with_check_mode(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    as_self: bool,
+    token: TokenId,
+    desired_access: u32,
+    force_access_check: bool,
+) -> Result<AccessCheckResult, u32> {
     tokens.get(token).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
     let mut subject = capture(pm, tokens, caller, as_self)?;
     let result = subject.resolve(tokens).and_then(|resolved| {
@@ -72,7 +126,7 @@ pub fn authorize_token_object_open(
             &resolved,
             tokens.object_security(token),
             desired_access,
-            subject.mode(),
+            if force_access_check { ProcessorMode::UserMode } else { subject.mode() },
         )
     });
     subject.release(tokens)?;
