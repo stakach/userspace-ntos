@@ -7,6 +7,9 @@ static READY: AtomicBool = AtomicBool::new(false);
 static mut ROOT_LINES: LineBuffer<4096> = LineBuffer::new();
 /// Bytes Root fed to its serial framing; components and workers never reach the counter.
 static ROOT_SERIAL_BYTES: AtomicU64 = AtomicU64::new(0);
+// Count only complete records emitted by Root. The syscall and kernel serial write are included.
+static ROOT_RECORD_BYTES: AtomicU64 = AtomicU64::new(0);
+static ROOT_RECORD_TICKS: AtomicU64 = AtomicU64::new(0);
 
 const ANCHOR_OFFSET: usize = 4096 - core::mem::size_of::<usize>();
 const _: () = assert!(ANCHOR_OFFSET >= sel4_rt::IPC_BUFFER_SIZE_BYTES);
@@ -47,13 +50,25 @@ pub fn print_str(bytes: &[u8]) {
         ROOT_SERIAL_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         // Only Root's private page contains a pointer. The record syscall is non-IPC and
         // cannot reenter the single Root executor while its framing buffer is borrowed.
-        (&mut *(anchor as *mut LineBuffer<4096>)).feed(bytes, sel4_rt::print_record);
+        (&mut *(anchor as *mut LineBuffer<4096>)).feed(bytes, |record| {
+            let started = crate::disk_census_ticks();
+            sel4_rt::print_record(record);
+            let elapsed = crate::disk_census_ticks().saturating_sub(started);
+            ROOT_RECORD_BYTES.fetch_add(record.len() as u64, Ordering::Relaxed);
+            ROOT_RECORD_TICKS.fetch_add(elapsed, Ordering::Relaxed);
+        });
     }
 }
 
 /// Monotonic count of serial bytes Root has emitted, for per-dispatch cost attribution.
 pub(crate) fn root_serial_bytes() -> u64 {
     ROOT_SERIAL_BYTES.load(Ordering::Relaxed)
+}
+
+/// Inclusive Root record cost for an exact root-owned observation window.
+pub(crate) fn root_record_cost() -> (u64, u64) {
+    (ROOT_RECORD_BYTES.load(Ordering::Relaxed),
+        ROOT_RECORD_TICKS.load(Ordering::Relaxed))
 }
 
 /// Root's private IPC page alone carries the record anchor; components and workers see zero.
