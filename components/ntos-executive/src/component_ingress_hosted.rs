@@ -1295,6 +1295,28 @@ pub(crate) unsafe fn owns_hosted_reply(reply: u64) -> bool {
         })
 }
 
+/// Copied diagnostic provenance for a registered caller's retained Win32K Call.
+/// A duplicate is deliberately reported as ambiguous; neither the cap nor the
+/// admission sequence is Reply authority outside CALLS.
+pub(crate) unsafe fn diagnostic_reply_for_binding(
+    binding: Binding, ssn: u64,
+) -> (Option<(u64, u64, bool, bool)>, usize) {
+    let mut candidate = None;
+    let mut count = 0;
+    for row in (&*core::ptr::addr_of!(CALLS)).iter().flatten() {
+        if row.binding != binding { continue; }
+        let original = row.call.as_ref().filter(|call| call.message().registers()[0] == ssn)
+            .map(|call| (call.reply(), call.admission_sequence(), false));
+        let recycled = row.recycled.as_ref().filter(|call|
+            call.message().is_some_and(|message| message.registers()[0] == ssn))
+            .map(|call| (call.reply(), row.admission.admission_sequence(), true));
+        let Some((reply, sequence, was_recycled)) = original.or(recycled) else { continue; };
+        count += 1;
+        candidate = Some((reply, sequence, was_recycled, row.released));
+    }
+    (if count == 1 { candidate } else { None }, count)
+}
+
 pub(crate) unsafe fn can_park_hosted_reply(reply: u64) -> bool {
     (&*core::ptr::addr_of!(CALLS))
         .iter()

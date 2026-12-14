@@ -161,13 +161,14 @@ unsafe fn sample_role(
             };
             if LAST_WINLOGON_FAULT == Some(witness)
                 && PROBED_WINLOGON_FAULT != Some(witness)
-                && WINLOGON_BINDING_PROBES < 4
+                && WINLOGON_BINDING_PROBES < 5
             {
                 // The probe is read only, but each native query can schedule other work.
                 // Retain the exact role owner before reporting the observations.
-                PROBED_WINLOGON_FAULT = Some(witness);
                 WINLOGON_BINDING_PROBES += 1;
-                probe_winlogon_reply_binding(handler_ptr, target, binding, lifetime, witness);
+                if probe_winlogon_reply_binding(handler_ptr, target, binding, lifetime, witness) {
+                    PROBED_WINLOGON_FAULT = Some(witness);
+                }
             }
             LAST_WINLOGON_FAULT = Some(witness);
         } else {
@@ -176,33 +177,68 @@ unsafe fn sample_role(
     }
 }
 
-/// Query a bounded page of exact root-owned Reply caps only after two identical
-/// Winlogon fault samples. A missing match is inconclusive if the pool is larger
-/// than the page, an object is elsewhere, or the owner changes during a query.
+/// Query the exact retained CALLS cap first, or a bounded page of root-owned
+/// caps if no unique row exists. A missing match is always inconclusive.
 unsafe fn probe_winlogon_reply_binding(
     handler_ptr: *const ExecNtHandler,
     target: nt_exe_image::SpawnTarget,
     binding: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
     lifetime: nt_process::ThreadLifetime,
     witness: WinlogonFaultWitness,
-) {
+) -> bool {
     const MAX_SLOTS: usize = 512;
-    let pool = wait_reply_pool_ref();
-    let examined = pool.len().min(MAX_SLOTS);
+    let (candidate, rows) =
+        spawn_hosts::shared_ingress::owner::runtime::diagnostic_reply_for_binding(
+            binding, witness.ssn,
+        );
+    let pool_len = wait_reply_pool_ref().len();
+    let start = if candidate.is_some() { 0 } else {
+        usize::from(WINLOGON_BINDING_PROBES - 1) * MAX_SLOTS
+    };
+    let examined = if candidate.is_some() { 0 } else {
+        pool_len.saturating_sub(start).min(MAX_SLOTS)
+    };
     let mut queried = 0u64;
     let mut errors = 0u64;
     let mut matches = [0u64; 4];
     let mut match_slots = [0u64; 4];
     let mut match_count = 0usize;
-    for index in 0..examined {
-        let Some(identity) = pool.at(index) else { continue; };
-        if !matches!(pool.state(identity),
-            Ok(nt_component_suspension::RootReplySlotState::Used
-                | nt_component_suspension::RootReplySlotState::Quarantined))
-        { continue; }
+    let mut row_binding = 5u64; // no unique row
+    let mut row_pool_slot = u64::MAX;
+    let mut row_pool_state = u64::MAX;
+    if let Some((cap, _, _, _)) = candidate {
+        let before = wait_reply_pool_ref().find_cap(cap);
+        let before_state = before.and_then(|identity| wait_reply_pool_ref().state(identity).ok());
+        queried += 1;
+        row_binding = match spawn_hosts::query_component_reply_binding(binding.tcb, cap) {
+            Ok(nt_component_suspension::ReplyBindingObservation::Free) => 0,
+            Ok(nt_component_suspension::ReplyBindingObservation::Offered) => 1,
+            Ok(nt_component_suspension::ReplyBindingObservation::BoundToTarget) => 2,
+            Ok(nt_component_suspension::ReplyBindingObservation::BoundElsewhere) => 3,
+            Err(_) => { errors += 1; 4 },
+        };
+        if before != wait_reply_pool_ref().find_cap(cap)
+            || before_state != before.and_then(|identity| wait_reply_pool_ref().state(identity).ok())
+        { return false; }
+        if let Some(identity) = before {
+            row_pool_slot = identity.slot() as u64;
+            row_pool_state = before_state.map_or(u64::MAX, reply_slot_state_code);
+        }
+        if row_binding == 2 {
+            matches[0] = cap;
+            match_slots[0] = row_pool_slot;
+            match_count = 1;
+        }
+    }
+    for index in start..start + examined {
+        let Some(identity) = wait_reply_pool_ref().at(index) else { continue; };
+        let state = wait_reply_pool_ref().state(identity).ok();
         queried += 1;
         match spawn_hosts::query_component_reply_binding(binding.tcb, identity.cap()) {
             Ok(nt_component_suspension::ReplyBindingObservation::BoundToTarget) => {
+                if wait_reply_pool_ref().at(index) != Some(identity)
+                    || wait_reply_pool_ref().state(identity).ok() != state
+                { return false; }
                 if match_count < matches.len() {
                     matches[match_count] = identity.cap();
                     match_slots[match_count] = identity.slot() as u64;
@@ -217,12 +253,17 @@ unsafe fn probe_winlogon_reply_binding(
     if handler.unique_live_execution_target(nt_exe_image::HostedProcessRole::InteractiveLogon)
         != Some((target, witness.process))
         || handler.hosted_main_thread_sample_owner(target.pi) != Some((binding, lifetime))
-    { return; }
-    print_str(b"[startup-winlogon-reply-binding] pi/tid/tgen/tcb/ssn/rip/reply-kind/index/pool-len/examined/queried/errors/matches=");
+    { return false; }
+    print_str(b"[startup-winlogon-reply-binding] pi/tid/tgen/tcb/ssn/rip/reply-kind/index/rows/row-cap/row-seq/row-recycled/row-released/row-binding/row-slot/row-state/pool-len/start/examined/queried/errors/matches=");
     for (position, value) in [
         target.pi as u64, binding.tid, lifetime.generation(), binding.tcb,
         witness.ssn, witness.rip, witness.reply_kind, witness.reply_index,
-        pool.len() as u64, examined as u64, queried, errors, match_count as u64,
+        rows as u64, candidate.map_or(0, |row| row.0),
+        candidate.map_or(0, |row| row.1),
+        candidate.map_or(0, |row| u64::from(row.2)),
+        candidate.map_or(0, |row| u64::from(row.3)),
+        row_binding, row_pool_slot, row_pool_state,
+        pool_len as u64, start as u64, examined as u64, queried, errors, match_count as u64,
     ].into_iter().enumerate() {
         if position != 0 { print_str(b"/"); }
         print_hex_u64(value);
@@ -234,6 +275,19 @@ unsafe fn probe_winlogon_reply_binding(
         print_u64(u64::from(spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(matches[index])));
     }
     print_str(b"\n");
+    errors == 0 && (candidate.is_some() || start + examined >= pool_len)
+}
+
+fn reply_slot_state_code(state: nt_component_suspension::RootReplySlotState) -> u64 {
+    use nt_component_suspension::RootReplySlotState;
+    match state {
+        RootReplySlotState::Vacant => 0,
+        RootReplySlotState::Free => 1,
+        RootReplySlotState::Reserved => 2,
+        RootReplySlotState::SparePrepared => 3,
+        RootReplySlotState::Used => 4,
+        RootReplySlotState::Quarantined => 5,
+    }
 }
 
 /// Sample the published GUI status worker, whose signal releases winlogon's
