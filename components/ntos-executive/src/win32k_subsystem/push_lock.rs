@@ -289,20 +289,38 @@ static WAIT_TRACES: AtomicU64 = AtomicU64::new(0);
 
 /// Bounded evidence of which lane blocks on which push lock. The first sixteen waits are
 /// reported, then only power-of-two samples, so an early burst cannot hide a later stall.
-unsafe fn trace_wait(address: u64, word: u64) {
+unsafe fn trace_wait(address: u64, word: u64, node: u64) {
     let sample = WAIT_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
-    if sample > 16 && !sample.is_power_of_two() {
+    let process_init = active_win32k_callout_phase()
+        .is_some_and(|phase| phase.phase == Win32kCalloutPhase::ProcessInitialize);
+    if sample > 16 && !sample.is_power_of_two() && !process_init {
         return;
     }
     let image_rva = address.checked_sub(WIN32K_CODE_VA).filter(|rva| *rva < 1 << 28).unwrap_or(0);
     let ids = current_lane_ids();
-    print_str(b"[win32k-pushlock-wait] sample/lock/image-rva/word/ethread/pi/tid=");
+    print_str(b"[win32k-pushlock-wait] sample/lock/image-rva/word/node/ethread/pi/tid=");
     for value in [
-        sample, address, image_rva, word, current_ethread(),
+        sample, address, image_rva, word, node, current_ethread(),
         ids.client_pi.load(Ordering::Relaxed), ids.thread_id.load(Ordering::Relaxed),
     ] {
         print_str(b"/");
         print_hex_u64(value);
+    }
+    // The pinned LiberNT win32k.sys .symz names RVA 0x23c120 gUserCrit. Its
+    // USER_CRIT layout contains the lock at +0, exclusive owner at +8,
+    // recursion at +16, last owner at +24, and handoff flag at +32. This is
+    // read-only evidence for the process-init stall, not push-lock authority.
+    if process_init && image_rva == 0x23c120 {
+        print_str(b" usercrit-owner/recursion/last-owner/handoff=");
+        for value in [
+            core::ptr::read_volatile((address + 8) as *const u64),
+            u64::from(core::ptr::read_volatile((address + 16) as *const u32)),
+            core::ptr::read_volatile((address + 24) as *const u64),
+            u64::from(core::ptr::read_volatile((address + 32) as *const u32)),
+        ] {
+            print_str(b"/");
+            print_hex_u64(value);
+        }
     }
     print_str(b"\n");
 }
@@ -362,7 +380,7 @@ unsafe fn acquire(address: u64, shared: bool) {
                             optimize(&lock, plan.new);
                         }
                         if waiter(node).flags.fetch_and(!2, Ordering::AcqRel) & 2 != 0 {
-                            trace_wait(address, lock.atomic().load(Ordering::Acquire));
+                            trace_wait(address, lock.atomic().load(Ordering::Acquire), node);
                             let status = s_ke_wait_for_single_object(node, 28, 0, 0, 0);
                             if status != 0 {
                                 crate::provider_bugcheck::report(
