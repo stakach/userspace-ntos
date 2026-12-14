@@ -4750,6 +4750,13 @@ fn defer_quiesce_for_active_user_callbacks(site: &[u8]) -> bool {
 }
 
 fn defer_quiesce_for_root_continuations(site: &[u8]) -> bool {
+    // Process wait badges say nothing about a parked root turn. Its exact owner is
+    // retained until the AddDevice or queued callback turn settles, and the root's
+    // receive still has a wake source while either published fence is raised (#798).
+    let turns = parked_turn_snapshot();
+    if turns.add_device_exclusive || turns.queued_callback_exclusive {
+        return true;
+    }
     if unsafe { crate::exec_handler::initial_thread_creation::retained_initial_reply_pending() } {
         if INITIAL_REPLY_QUIESCE_DEFER_TRACE.fetch_add(1, Ordering::Relaxed) < 8 {
             print_str(b"[quiesce] deferring ");
