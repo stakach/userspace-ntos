@@ -108,7 +108,7 @@ unsafe fn sample_role(
         | nt_types::ProcessGeneration::Temporary(generation) => generation,
     };
     print_str(b"[startup-readiness-sample] role="); print_str(label);
-    print_str(b" n/t-ms/pi/pid/pgen/tid/tgen/tcb/wait-seq/object/age-ms/event-present/event-signaled/event-ever-set/srm-connected/regs-valid=");
+    print_str(b" n/t-ms/pi/pid/pgen/tid/tgen/tcb/wait-seq/object/age-ms/lsa-event-present/lsa-event-signaled/lsa-event-ever-set/srm-connected/regs-valid=");
     for (position, value) in [
         ordinal, now / 10_000, target.pi as u64, u64::from(binding.process.pid),
         process_generation, binding.tid, lifetime.generation(), binding.tcb,
@@ -136,7 +136,10 @@ unsafe fn sample_role(
         b"startup-readiness-sample", binding.tcb, 0,
     );
     if matches!(role, nt_exe_image::HostedProcessRole::InteractiveShellBootstrap) {
-        if let Some(state) = debug.filter(|_| valid) {
+        if let Some(state) = debug.filter(|state| {
+            valid && state[win32k_glue::TCB_DBG_STATE] == 5
+                && state[win32k_glue::TCB_DBG_PENDING_FAULT] == 2
+        }) {
             print_str(b"[startup-userinit-owner] pi/pgen/tid/tgen/tcb/ssn/rip/rsp/tcb-state/fault/reply-kind/reply-index=");
             for (position, value) in [
                 target.pi as u64, process_generation, binding.tid, lifetime.generation(),
