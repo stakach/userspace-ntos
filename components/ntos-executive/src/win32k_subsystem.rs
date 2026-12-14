@@ -6410,7 +6410,9 @@ static LPC_WAIT_NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn trace_process_init_local_event_wait(
     phase: Win32kCalloutPhaseRecord,
+    primitive: nt_provider_wait::ProviderWaitPrimitive,
     snapshot: nt_provider_wait::ProviderLocalEventSnapshot,
+    allocation: Option<nt_provider_wait::ProviderAllocationSnapshot>,
 ) {
     if PROCESS_INIT_WAIT_EVENT_BODIES
         .iter()
@@ -6430,6 +6432,8 @@ fn trace_process_init_local_event_wait(
     print_u64(phase.pid);
     print_str(b"/");
     print_u64(phase.tid);
+    print_str(b" primitive=");
+    print_u64(primitive as u64);
     print_str(b" local=");
     print_win32k_hex64(snapshot.id.raw());
     print_str(b" canonical=");
@@ -6450,6 +6454,14 @@ fn trace_process_init_local_event_wait(
     }
     print_str(b" offset=");
     print_win32k_hex64(snapshot.storage.offset);
+    print_str(b" allocation-tag/capacity=");
+    if let Some(allocation) = allocation {
+        print_hex(allocation.tag);
+        print_str(b"/");
+        print_u64(allocation.capacity);
+    } else {
+        print_str(b"unknown");
+    }
     print_str(b"\n");
 }
 
@@ -6601,7 +6613,11 @@ fn trace_provider_wait_resolution_reject(
 }
 
 impl ProviderWaitAdmission {
-    unsafe fn resolve(bodies: &[u64], dispatch_id: u64) -> Option<Self> {
+    unsafe fn resolve(
+        bodies: &[u64],
+        dispatch_id: u64,
+        primitive: nt_provider_wait::ProviderWaitPrimitive,
+    ) -> Option<Self> {
         let mut admission = Self {
             objects: [nt_provider_wait::ProviderWaitObject::EMPTY; nt_provider_wait::PROVIDER_WAIT_MAX_OBJECTS],
             leases: [None; nt_provider_wait::PROVIDER_WAIT_MAX_OBJECTS],
@@ -6611,7 +6627,7 @@ impl ProviderWaitAdmission {
             return None;
         }
         for (index, &body) in bodies.iter().enumerate() {
-            let (object, lease) = match provider_wait_object_for_dispatcher(body) {
+            let (object, lease) = match provider_wait_object_for_dispatcher(body, primitive) {
                 Ok(object) => object,
                 Err(failure) => {
                     trace_provider_wait_resolution_reject(dispatch_id, index, body, failure);
@@ -6702,6 +6718,7 @@ unsafe fn provider_wait_backing_active(
 
 unsafe fn provider_wait_object_for_dispatcher(
     object_body: u64,
+    primitive: nt_provider_wait::ProviderWaitPrimitive,
 ) -> Result<(nt_provider_wait::ProviderWaitObject, Option<ProviderWaitLease>), ProviderWaitResolutionFailure> {
     let process_init_phase = active_win32k_callout_phase()
         .filter(|phase| phase.phase == Win32kCalloutPhase::ProcessInitialize);
@@ -6743,7 +6760,10 @@ unsafe fn provider_wait_object_for_dispatcher(
                     .acquire_lease(snapshot.id, nt_provider_wait::ProviderLocalEventLeaseKind::Wait)
                     .map_err(|_| ProviderWaitResolutionFailure { kind: b"local-event-lease", status: STATUS_INVALID_HANDLE_I32 })?;
                 if let Some(phase) = process_init_phase {
-                    trace_process_init_local_event_wait(phase, snapshot);
+                    let allocation = provider_allocations_unlocked(&mut metadata)
+                        .and_then(|allocations| allocations.containing(object_body,
+                            nt_kernel_exec::kevent::kevent_layout::SIZE_OF as u64).ok());
+                    trace_process_init_local_event_wait(phase, primitive, snapshot, allocation);
                 }
                 return Ok((lease.canonical, Some(ProviderWaitLease::Event(lease))));
             }
@@ -6925,7 +6945,7 @@ unsafe fn provider_wait_rendezvous(
             return 0xC000_000Du32 as i32;
         }
     };
-    let Some(mut admission) = ProviderWaitAdmission::resolve(bodies, owner.dispatch_id) else {
+    let Some(mut admission) = ProviderWaitAdmission::resolve(bodies, owner.dispatch_id, primitive) else {
         print_str(b"[win32k-provider-wait-reject] resolve\n");
         return 0xC000_000Du32 as i32;
     };
