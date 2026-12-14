@@ -1105,6 +1105,37 @@ pub(crate) unsafe fn with_delivered_call_message<R>(
     Some(read(call.message()))
 }
 
+/// Read-only rejection receipt for the QueryValue startup frontier. The ordinary exact
+/// selector above stays authoritative; these rows cannot authorize a Call or Reply.
+pub(crate) unsafe fn trace_query_value_admission_rows(reply: u64, badge: u64) {
+    print_str(b"[query-value-admission] badge/reply/root-reply=");
+    print_u64(badge);
+    print_str(b"/"); print_u64(reply);
+    print_str(b"/"); print_u64(crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed));
+    print_str(b"\n");
+    let mut count = 0u64;
+    for row in (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| row.binding.badge == badge) {
+        count += 1;
+        if count > 4 { continue }
+        print_str(b"[query-value-admission-row] index/pi/tid/tcb/seq/reply/info/delivered/released/completed/ack=");
+        for value in [
+            count, row.binding.pi as u64, row.binding.tid, row.binding.tcb,
+            row.call.as_ref().map_or(0, |call| call.admission_sequence()),
+            row.call.as_ref().map_or(0, |call| call.reply()),
+            row.call.as_ref().map_or(0, |call| call.message().info()),
+            u64::from(row.delivered), u64::from(row.released),
+            u64::from(row.completion.is_some()),
+            u64::from(row.call.as_ref().is_some_and(|call| call.is_acknowledged())),
+        ] {
+            print_str(b"/"); print_u64(value);
+        }
+        print_str(b"\n");
+    }
+    print_str(b"[query-value-admission] badge-row-count=");
+    print_u64(count);
+    print_str(b"\n");
+}
+
 /// A queued callback may hold an exact physical provider parent while a different, unexecuted
 /// root Call arrives. The permit is issued and checked against the newest retained queue row.
 pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(

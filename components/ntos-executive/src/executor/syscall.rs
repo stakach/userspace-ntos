@@ -620,11 +620,53 @@ pub(super) unsafe fn syscall(
     lp.msg.m0 = nt_syscall_abi::normalize_external_raw_ssn(lp.msg.m0, native_call_transport);
     // The captured request must be the exact delivered Call root's Reply holds, word for
     // word, as its ingress row retains it (#731): an SSN match is shape, not authority.
-    if native_call_transport && crate::spawn_hosts::shared_ingress::owner::runtime::with_delivered_call_message(
-        local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
-        |call| nt_syscall_abi::native_call_request_admitted(
-            ev.native_ingress_request.as_ref(), call.info(), |index| call.word(index)),
-    ) != Some(true) {
+    let native_request_match = if native_call_transport {
+        crate::spawn_hosts::shared_ingress::owner::runtime::with_delivered_call_message(
+            local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
+            |call| {
+                let result = nt_syscall_abi::native_call_request_match(
+                    ev.native_ingress_request.as_ref(), call.info(), |index| call.word(index));
+                let different_word = match result {
+                    Err(nt_syscall_abi::NativeCallRequestRefusal::WordMismatch { index }
+                        | nt_syscall_abi::NativeCallRequestRefusal::ExtraWord { index }) =>
+                        Some((index, ev.native_ingress_request.as_ref().and_then(|request| request.word(index)), call.word(index))),
+                    _ => None,
+                };
+                (result, call.info(), different_word)
+            },
+        )
+    } else {
+        None
+    };
+    if native_call_transport && !native_request_match.as_ref().is_some_and(|(result, _, _)| result.is_ok()) {
+        if lp.msg.m0 == crate::SSN_NT_QUERY_VALUE_KEY {
+            print_str(b"[query-value-admission] refusal=");
+            let reason = match native_request_match.as_ref() {
+                None => b"no-delivered-row".as_slice(),
+                Some((Err(nt_syscall_abi::NativeCallRequestRefusal::MissingCapture), _, _)) => b"missing-capture",
+                Some((Err(nt_syscall_abi::NativeCallRequestRefusal::WireInfoMismatch), _, _)) => b"wire-info",
+                Some((Err(nt_syscall_abi::NativeCallRequestRefusal::MissingPrefix), _, _)) => b"missing-prefix",
+                Some((Err(nt_syscall_abi::NativeCallRequestRefusal::WordMismatch { .. }), _, _)) => b"word",
+                Some((Err(nt_syscall_abi::NativeCallRequestRefusal::ExtraWord { .. }), _, _)) => b"extra-word",
+                Some((Ok(()), _, _)) => unreachable!(),
+            };
+            print_str(reason);
+            print_str(b" badge/reply/capture-info/call-info/index/capture-word/call-word=");
+            for value in [
+                lp.msg.badge,
+                local().reply_main_slot.load(Ordering::Relaxed),
+                ev.native_ingress_request.as_ref().map_or(0, |request| request.wire_info()),
+                native_request_match.as_ref().map_or(0, |(_, info, _)| *info),
+                native_request_match.as_ref().and_then(|(_, _, word)| *word).map_or(u64::MAX, |(index, _, _)| index as u64),
+                native_request_match.as_ref().and_then(|(_, _, word)| *word).and_then(|(_, value, _)| value).unwrap_or(0),
+                native_request_match.as_ref().and_then(|(_, _, word)| *word).and_then(|(_, _, value)| value).unwrap_or(0),
+            ] {
+                print_str(b"/"); print_u64(value);
+            }
+            print_str(b"\n");
+            crate::spawn_hosts::shared_ingress::owner::runtime::trace_query_value_admission_rows(
+                local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge);
+        }
         return ControlFlow::Break(lp.reject_hosted_ingress());
     }
     // Native-call adaptation changed lp.msg.mi to UnknownSyscall. Retained Call
