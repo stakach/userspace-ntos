@@ -1189,7 +1189,37 @@ unsafe fn advance_port_source(work: &mut PortSource) {
             HostedForwardDispatchReply::InlineTerminal(status.raw()), true,
         );
         trace_port_source(71, work, u64::from(work.published));
+        if work.published {
+            trace_port_source_ack(work);
+        }
     }
+}
+
+/// Observe the original Hook source after its physical Reply ACK. The ACK alone does not
+/// establish a next Call or authorize resuming its retained receive (#785).
+unsafe fn trace_port_source_ack(work: &PortSource) {
+    let origin = &work.origin;
+    let witness = runtime::service_wait_page_holder_witness(
+        origin.route, origin.dispatch, origin.reply, origin.token,
+    );
+    let source_tcb = runtime::physical_source(origin.route).map_or(0, |source| source.tcb);
+    let mut state = [0u64; crate::win32k_glue::TCB_DEBUG_STATE_WORDS];
+    if source_tcb != 0 {
+        crate::win32k_glue::tcb_read_debug_state(source_tcb, origin.reply, &mut state);
+    }
+    print_str(b"[hook-port-ack] route/epoch/reply/token/rows/phase/can-resume/next-call/readiness/tcb/state/sched/enqueued/pending-reply=");
+    for value in [origin.route.badge(), origin.dispatch.epoch(), origin.reply, origin.token,
+        witness.exact_rows, witness.phase,
+        witness.can_resume.map_or(2, u64::from),
+        witness.next_call.map_or(2, u64::from), witness.readiness as u64,
+        source_tcb,
+        state[crate::win32k_glue::TCB_DBG_STATE],
+        state[crate::win32k_glue::TCB_DBG_SCHEDULABLE],
+        state[crate::win32k_glue::TCB_DBG_ENQUEUED],
+        state[crate::win32k_glue::TCB_DBG_PENDING_REPLY]] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
 }
 
 /// Stage: 0 entry (index=class count, owner=port count), 1/2 class before/after,

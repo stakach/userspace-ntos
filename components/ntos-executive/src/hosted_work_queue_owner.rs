@@ -672,6 +672,45 @@ fn selector_for(index: usize, row: &Row) -> Option<QueuedCallbackSelector> {
     Some(QueuedCallbackSelector { claim: QueuedCallbackClaim::of(index, row), physical })
 }
 
+/// Read-only root receipt for a retained callback with an external service wait. This records
+/// why a valid row was or was not selectable after its source Reply ACK (#785).
+unsafe fn trace_queued_callback_wait_action(index: usize, row: &Row) {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    static COUNT: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    let Some(pump) = row.continuation.parked() else { return; };
+    let Some(physical) = pump.child_work_identity() else { return; };
+    let lane = usize::try_from(physical.dispatch.lane().index).unwrap_or(63).min(63);
+    let n = COUNT[lane].fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    let census = runtime::service_wait_census(
+        physical.route, Some(physical.dispatch), Some(physical.reply_cap),
+    );
+    if census.exact_rows == 0 { return; }
+    use component_scheduler::HostedPumpRestore as Pump;
+    let variant = match pump {
+        Pump::Restored(_) => 1, Pump::Unattributed(_) => 2,
+        Pump::WallRetained { .. } => 3, Pump::ChildWorkReady { .. } => 4,
+        Pump::ChildWorkQuarantined { .. } => 5, Pump::ChildWorkPending(_) => 6,
+        Pump::Retained { .. } => 7, Pump::SchedulerYieldRetained(_) => 8,
+        Pump::ParkedDispatchWait(_) => 9, Pump::NestedAcknowledgedWait(_) => 10,
+    };
+    print_str(b"[queued-callback-wait-action] n/index/sequence/floor/step/variant/retry/awaits/refusal/selector/route/epoch/reply/rows/phase/token/top/can-resume/next-call/running/flags/service-epoch=");
+    for value in [n, index as u64, row.sequence, row.file_floor,
+        u64::from(row.child_step.is_some()), variant,
+        u64::from(pump.retryable_continuation()), u64::from(pump.awaits_root_service())] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"/"); print_str(pump.retry_refusal_owner().label());
+    for value in [u64::from(selector_for(index, row).is_some()), physical.route.badge(),
+        physical.dispatch.epoch(), physical.reply_cap, census.exact_rows as u64,
+        census.phase, census.token, census.external_top, census.can_resume,
+        census.next_call, census.running_lane, census.flags,
+        component_scheduler::scheduler_service_epoch()] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// Newer claimed callbacks are physically nested beneath older work, including older File
 /// pumps. Select in reverse claim order; a recorded step never authorizes a second child.
 pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootAction> {
@@ -681,6 +720,7 @@ pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootA
     let index = select_queued_callback_row(rows.iter().enumerate().filter_map(|(index, slot)|
         slot.as_ref().map(|row| (index, row.sequence, row.continuation.occupancy()))))?;
     let row = rows.get(index)?.as_ref()?;
+    trace_queued_callback_wait_action(index, row);
     if waits_on_quarantined_file(row) {
         note_quarantined_file_wait(index);
         return None;

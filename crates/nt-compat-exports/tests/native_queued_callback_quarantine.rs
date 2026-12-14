@@ -217,6 +217,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
         fixture.push_str(&item(QUEUE, declaration));
         fixture.push('\n');
     }
+    fixture.push_str("unsafe fn trace_queued_callback_wait_action(_: usize, _: &Row) {}\n");
     for declaration in SERVICE_ITEMS {
         fixture.push_str(&item(SERVICE, declaration));
         fixture.push('\n');
