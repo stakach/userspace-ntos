@@ -22,6 +22,21 @@ const WINLOGON_WORKER_SLOT: usize = ROLES.len();
 static NEXT_SAMPLE: AtomicU64 = AtomicU64::new(0);
 static IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static mut ROSTER: Option<StartupThreadSampleRoster<HostedThreadRole, { WINLOGON_WORKER_SLOT + 1 }>> = None;
+static mut LAST_WINLOGON_FAULT: Option<WinlogonFaultWitness> = None;
+static mut PROBED_WINLOGON_FAULT: Option<WinlogonFaultWitness> = None;
+static mut WINLOGON_BINDING_PROBES: u8 = 0;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct WinlogonFaultWitness {
+    process: nt_user_host::process_identity::ProcessIdentity,
+    tid: u64,
+    thread_generation: u64,
+    tcb: u64,
+    ssn: u64,
+    rip: u64,
+    reply_kind: u64,
+    reply_index: u64,
+}
 
 struct InFlight;
 impl Drop for InFlight {
@@ -122,11 +137,11 @@ unsafe fn sample_role(
     // The registered Winlogon main thread can stall after profile setup with a
     // retained UnknownSyscall. Name the saved service number and return context
     // from the same checked TCB reads, without assuming a PID, TID or image VA.
-    if matches!(role, nt_exe_image::HostedProcessRole::InteractiveLogon) && valid {
+    if matches!(role, nt_exe_image::HostedProcessRole::InteractiveLogon) {
         if let Some(state) = debug.filter(|state| {
             state[win32k_glue::TCB_DBG_STATE] == 5
                 && state[win32k_glue::TCB_DBG_PENDING_FAULT] == 2
-        }) {
+        }).filter(|_| valid) {
             print_str(b"[startup-winlogon-fault] pi/pgen/tid/tgen/tcb/ssn/rip/rsp/rcx/r11/reply-kind/reply-index=");
             for (position, value) in [
                 target.pi as u64, process_generation, binding.tid, lifetime.generation(),
@@ -138,8 +153,87 @@ unsafe fn sample_role(
                 print_hex_u64(value);
             }
             print_str(b"\n");
+            let witness = WinlogonFaultWitness {
+                process, tid: binding.tid, thread_generation: lifetime.generation(),
+                tcb: binding.tcb, ssn: regs[3], rip: regs[0],
+                reply_kind: state[win32k_glue::TCB_DBG_CALL_REPLY_KIND],
+                reply_index: state[win32k_glue::TCB_DBG_CALL_REPLY_INDEX],
+            };
+            if LAST_WINLOGON_FAULT == Some(witness)
+                && PROBED_WINLOGON_FAULT != Some(witness)
+                && WINLOGON_BINDING_PROBES < 4
+            {
+                // The probe is read only, but each native query can schedule other work.
+                // Retain the exact role owner before reporting the observations.
+                PROBED_WINLOGON_FAULT = Some(witness);
+                WINLOGON_BINDING_PROBES += 1;
+                probe_winlogon_reply_binding(handler_ptr, target, binding, lifetime, witness);
+            }
+            LAST_WINLOGON_FAULT = Some(witness);
+        } else {
+            LAST_WINLOGON_FAULT = None;
         }
     }
+}
+
+/// Query a bounded page of exact root-owned Reply caps only after two identical
+/// Winlogon fault samples. A missing match is inconclusive if the pool is larger
+/// than the page, an object is elsewhere, or the owner changes during a query.
+unsafe fn probe_winlogon_reply_binding(
+    handler_ptr: *const ExecNtHandler,
+    target: nt_exe_image::SpawnTarget,
+    binding: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+    lifetime: nt_process::ThreadLifetime,
+    witness: WinlogonFaultWitness,
+) {
+    const MAX_SLOTS: usize = 512;
+    let pool = wait_reply_pool_ref();
+    let examined = pool.len().min(MAX_SLOTS);
+    let mut queried = 0u64;
+    let mut errors = 0u64;
+    let mut matches = [0u64; 4];
+    let mut match_slots = [0u64; 4];
+    let mut match_count = 0usize;
+    for index in 0..examined {
+        let Some(identity) = pool.at(index) else { continue; };
+        if !matches!(pool.state(identity),
+            Ok(nt_component_suspension::RootReplySlotState::Used
+                | nt_component_suspension::RootReplySlotState::Quarantined))
+        { continue; }
+        queried += 1;
+        match spawn_hosts::query_component_reply_binding(binding.tcb, identity.cap()) {
+            Ok(nt_component_suspension::ReplyBindingObservation::BoundToTarget) => {
+                if match_count < matches.len() {
+                    matches[match_count] = identity.cap();
+                    match_slots[match_count] = identity.slot() as u64;
+                }
+                match_count += 1;
+            }
+            Err(_) => errors += 1,
+            _ => {}
+        }
+    }
+    let handler = &*handler_ptr;
+    if handler.unique_live_execution_target(nt_exe_image::HostedProcessRole::InteractiveLogon)
+        != Some((target, witness.process))
+        || handler.hosted_main_thread_sample_owner(target.pi) != Some((binding, lifetime))
+    { return; }
+    print_str(b"[startup-winlogon-reply-binding] pi/tid/tgen/tcb/ssn/rip/reply-kind/index/pool-len/examined/queried/errors/matches=");
+    for (position, value) in [
+        target.pi as u64, binding.tid, lifetime.generation(), binding.tcb,
+        witness.ssn, witness.rip, witness.reply_kind, witness.reply_index,
+        pool.len() as u64, examined as u64, queried, errors, match_count as u64,
+    ].into_iter().enumerate() {
+        if position != 0 { print_str(b"/"); }
+        print_hex_u64(value);
+    }
+    for index in 0..match_count.min(matches.len()) {
+        print_str(b" cap/slot/hosted-owned=");
+        print_hex_u64(matches[index]); print_str(b"/");
+        print_u64(match_slots[index]); print_str(b"/");
+        print_u64(u64::from(spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(matches[index])));
+    }
+    print_str(b"\n");
 }
 
 /// Sample the published GUI status worker, whose signal releases winlogon's
