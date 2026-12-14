@@ -9444,9 +9444,11 @@ fn print_tcb_debug_state_body(state: &[u64; TCB_DEBUG_STATE_WORDS]) {
     print_tcb_debug_opt(state[TCB_DBG_FAULT_EP_TAIL]);
 }
 
-pub(crate) unsafe fn trace_hosted_tcb_debug_state(label: &[u8], tcb: u64, reply_cap: u64) {
+pub(crate) unsafe fn trace_hosted_tcb_debug_state(
+    label: &[u8], tcb: u64, reply_cap: u64,
+) -> Option<[u64; TCB_DEBUG_STATE_WORDS]> {
     if tcb == 0 {
-        return;
+        return None;
     }
     let mut state = [0u64; TCB_DEBUG_STATE_WORDS];
     tcb_read_debug_state(tcb, reply_cap, &mut state);
@@ -9458,6 +9460,7 @@ pub(crate) unsafe fn trace_hosted_tcb_debug_state(label: &[u8], tcb: u64, reply_
     print_hex(reply_cap as u32);
     print_tcb_debug_state_body(&state);
     print_str(b"\n");
+    Some(state)
 }
 
 pub(crate) unsafe fn trace_win32k_tcb_debug_state() {

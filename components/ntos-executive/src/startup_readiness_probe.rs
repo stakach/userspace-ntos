@@ -116,7 +116,30 @@ unsafe fn sample_role(
             print_exact_wait_target(handler, process_generation, lifetime.generation(), record, age);
         }
     }
-    win32k_glue::trace_hosted_tcb_debug_state(b"startup-readiness-sample", binding.tcb, 0);
+    let debug = win32k_glue::trace_hosted_tcb_debug_state(
+        b"startup-readiness-sample", binding.tcb, 0,
+    );
+    // The registered Winlogon main thread can stall after profile setup with a
+    // retained UnknownSyscall. Name the saved service number and return context
+    // from the same checked TCB reads, without assuming a PID, TID or image VA.
+    if matches!(role, nt_exe_image::HostedProcessRole::InteractiveLogon) && valid {
+        if let Some(state) = debug.filter(|state| {
+            state[win32k_glue::TCB_DBG_STATE] == 5
+                && state[win32k_glue::TCB_DBG_PENDING_FAULT] == 2
+        }) {
+            print_str(b"[startup-winlogon-fault] pi/pgen/tid/tgen/tcb/ssn/rip/rsp/rcx/r11/reply-kind/reply-index=");
+            for (position, value) in [
+                target.pi as u64, process_generation, binding.tid, lifetime.generation(),
+                binding.tcb, regs[3], regs[0], regs[1], regs[5], regs[13],
+                state[win32k_glue::TCB_DBG_CALL_REPLY_KIND],
+                state[win32k_glue::TCB_DBG_CALL_REPLY_INDEX],
+            ].into_iter().enumerate() {
+                if position != 0 { print_str(b"/"); }
+                print_hex_u64(value);
+            }
+            print_str(b"\n");
+        }
+    }
 }
 
 /// Sample the published GUI status worker, whose signal releases winlogon's
