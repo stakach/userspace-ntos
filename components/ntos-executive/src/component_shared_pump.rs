@@ -22,6 +22,8 @@ static HOOK_NESTED_RETURN_PROBES: AtomicU64 = AtomicU64::new(0);
 static NESTED_REGISTRY_WAKE_GAP_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static INLINE_SOURCE_WORK_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static CONFINED_SERVICE_WAIT_TRACE_N: AtomicU64 = AtomicU64::new(0);
+static PARKED_DISPATCH_PREFLIGHT_TRACE_N: [AtomicU64; 64] =
+    [const { AtomicU64::new(0) }; 64];
 static ENCLOSED_ACK_CHECKPOINTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Read-only evidence for an ACK that arrives while a nested receive still owns its frame.
@@ -959,11 +961,45 @@ enum ParkedDispatchWaitDecision {
     ContinueEnclosed(EnclosedDispatchWait),
 }
 
+/// Read-only receipt before this pump decides whether its own parked service wait can
+/// leave the physical Receive. In particular, a nested File owner may have a durable
+/// retainer while this receive is only depth one; the live path must establish that
+/// scope before any policy change (#785).
+unsafe fn trace_parked_dispatch_preflight(ch: &PumpChannel, route: PeerRoute) {
+    if ch.caps.kind != ReqKind::Irp { return; }
+    let dispatch = runtime::dispatch(route).ok();
+    let parked = dispatch.and_then(|dispatch|
+        runtime::parked_service_wait_identity(route, dispatch).ok().flatten());
+    let Some((wait_reply, token)) = parked else { return; };
+    let lane = dispatch.map_or(63, |dispatch|
+        usize::try_from(dispatch.lane().index).unwrap_or(63).min(63));
+    let sample = PARKED_DISPATCH_PREFLIGHT_TRACE_N[lane].fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 8 && !sample.is_power_of_two() { return; }
+    let depth = crate::executor::local().receive_depth.load(Ordering::Acquire);
+    crate::print_str(b"[parked-dispatch-preflight] n/route/tcb/channel-reply/depth/enclosed/parked-cap/nested-cap/kernel/volume/running/lane/gen/epoch/wait-reply/token/current-reply=");
+    for value in [sample, route.badge(), ch.tcb, ch.reply_cap, depth,
+        u64::from(PumpReceiveScope::enclosed()),
+        u64::from(ch.caps.parked_dispatch_yield),
+        u64::from(ch.caps.nested_acknowledged_wait_yield),
+        u64::from(ch.kernel_caller.is_some()),
+        u64::from(crate::writable_fs::volume_owner::owns_volume()),
+        u64::from(runtime::hold_snapshot().running.is_some()),
+        dispatch.map_or(0, |dispatch| u64::from(dispatch.lane().index)),
+        dispatch.map_or(0, |dispatch| dispatch.lane().generation),
+        dispatch.map_or(0, |dispatch| dispatch.epoch()),
+        wait_reply, token,
+        runtime::current_reply(route).ok().unwrap_or(0)] {
+        crate::print_str(b"/"); crate::print_u64(value);
+    }
+    crate::print_str(b"\n");
+}
+
 /// The exact parked service wait of this pump's own lane, when its File owner can keep the
 /// receive half. An enclosed receive transfers before it can block across a later ACK.
 unsafe fn parked_dispatch_wait_yield(
     ch: &PumpChannel, route: PeerRoute,
 ) -> ParkedDispatchWaitDecision {
+    trace_parked_dispatch_preflight(ch, route);
     let enclosed = PumpReceiveScope::enclosed();
     let enclosed_retainer = enclosed && ch.caps.nested_acknowledged_wait_yield;
     if !(ch.caps.parked_dispatch_yield || enclosed_retainer) || ch.caps.kind != ReqKind::Irp
