@@ -267,7 +267,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 18 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 19 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -504,13 +504,22 @@ pub mod executor {
 }
 
 static NEXT_STEP_INDETERMINATE: AtomicBool = AtomicBool::new(false);
+static FILE_RETRY_PENDING: AtomicBool = AtomicBool::new(false);
 unsafe fn drive_one_nested_file_child_step() -> service_sec_image::NestedChildStep {
     log("child-step");
     service_sec_image::NestedChildStep {
         ran: true, indeterminate: NEXT_STEP_INDETERMINATE.load(Ordering::Relaxed),
     }
 }
-unsafe fn settle_one_generic_file_pump_after(_: u64) -> FilePumpTurn { FilePumpTurn::Settled }
+unsafe fn settle_one_generic_file_pump_after(floor: u64) -> FilePumpTurn {
+    if FILE_RETRY_PENDING.swap(false, Ordering::Relaxed) {
+        assert_eq!(floor, 0, "only the callback's captured File floor authorizes this retry");
+        log("file-retry");
+        FilePumpTurn::Progressed
+    } else {
+        FilePumpTurn::Settled
+    }
+}
 fn trace_hook_queued_callback_no_child(_: QueuedCallbackSelector) {}
 
 /// The scheduler's live physical check of the returned callback's exact source.
@@ -659,6 +668,7 @@ fn reset() {
     component_scheduler::RESUMES.store(0, Ordering::Relaxed);
     component_scheduler::RETRIES.store(0, Ordering::Relaxed);
     *component_scheduler::NEXT_STOP.lock().unwrap() = None;
+    FILE_RETRY_PENDING.store(false, Ordering::Relaxed);
     service_sec_image::NO_MEMBER.store(0, Ordering::Relaxed);
     service_sec_image::REFUSE.store(false, Ordering::Relaxed);
     component_scheduler::SERVICE_EPOCH.store(0, Ordering::Relaxed);
@@ -673,6 +683,27 @@ fn settled(settlement: ConnectPumpSettlement) -> &'static str {
         ConnectPumpSettlement::Retained => "retained",
         ConnectPumpSettlement::Blocked => "blocked",
         ConnectPumpSettlement::Fault(fault) => std::str::from_utf8(fault.reason()).unwrap(),
+    }
+}
+
+/// Boot 49206702146: the newer Hook File row owns an ACKed receive-only retry, while the
+/// enclosing queued callback still asks for a child. The File retry must run first; a new
+/// child request cannot consume the same root turn while its exact next Call is already ready.
+#[test]
+fn ready_file_above_queued_callback_floor_runs_before_another_child_step() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let selector = park(Q, 79);
+        assert_eq!(queued_callback_file_floor(selector), Some(0));
+        FILE_RETRY_PENDING.store(true, Ordering::Relaxed);
+        let _ = settle_queued_callbacks();
+        let log = LOG.lock().unwrap().clone();
+        let file = log.iter().position(|event| event == "file-retry")
+            .expect("the exact newer File retry was skipped");
+        let child = log.iter().position(|event| event == "child-step")
+            .expect("the queued callback still needs its child after File settlement");
+        assert!(file < child, "the queued child ran before its newer File owner: {log:?}");
     }
 }
 

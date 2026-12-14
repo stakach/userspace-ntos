@@ -16995,24 +16995,15 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         };
     };
     let selector = match action {
-        Action::NeedsChild(selector) => {
-            let step = drive_one_nested_file_child_step();
-            return match crate::driver_launch::record_queued_callback_child_step(selector, step) {
-                Progress::RecordedStep => FilePumpTurn::Progressed,
-                Progress::AwaitingLocalChild => {
-                    trace_hook_queued_callback_no_child(selector);
-                    FilePumpTurn::AwaitingLocalChild
-                }
-                Progress::Blocked => FilePumpTurn::Blocked,
-                Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),
-                _ => FilePumpTurn::Retained,
-            };
-        }
-        Action::ResumeRecordedStep(selector) | Action::RetryRestore(selector) => selector,
+        Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
+        | Action::RetryRestore(selector) => selector,
     };
     let Some(floor) = crate::driver_launch::queued_callback_file_floor(selector) else {
         return FilePumpTurn::Retained;
     };
+    // A nested File receive above this callback's floor can become ready without another
+    // child Call. Settle it before even a NeedsChild step, or that step can repeatedly find
+    // no runnable child while the ACKed File owner waits ready (#785).
     match settle_one_generic_file_pump_after(floor) {
         FilePumpTurn::Progressed => return FilePumpTurn::Progressed,
         FilePumpTurn::Settled => {}
@@ -17022,6 +17013,19 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
     // resume; a different selected row must first settle in physical LIFO order.
     if crate::driver_launch::queued_callback_root_action() != Some(action) {
         return FilePumpTurn::Progressed;
+    }
+    if let Action::NeedsChild(selector) = action {
+        let step = drive_one_nested_file_child_step();
+        return match crate::driver_launch::record_queued_callback_child_step(selector, step) {
+            Progress::RecordedStep => FilePumpTurn::Progressed,
+            Progress::AwaitingLocalChild => {
+                trace_hook_queued_callback_no_child(selector);
+                FilePumpTurn::AwaitingLocalChild
+            }
+            Progress::Blocked => FilePumpTurn::Blocked,
+            Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),
+            _ => FilePumpTurn::Retained,
+        };
     }
     match crate::driver_launch::resume_queued_callback_after_file_settlement(selector) {
         // A quarantined row left selection; reselect without it in the same pass.
