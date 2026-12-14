@@ -1778,6 +1778,7 @@ pub(crate) fn trace_winlogon_gui_wait(
 }
 
 pub(crate) fn record_winlogon_gui_wait_parked(
+    handler: &ExecNtHandler,
     pending: &win32k_glue::PendingProviderWaitDispatch,
 ) {
     if !winlogon_main_gui_wait(pending) { return; }
@@ -1793,35 +1794,35 @@ pub(crate) fn record_winlogon_gui_wait_parked(
         event.map_or(0, |object| object.object_generation), Ordering::Relaxed);
     WINLOGON_GUI_WAIT_TCB.store(pending.client.tcb, Ordering::Release);
     if let Some(event) = event {
-        unsafe { trace_winlogon_gui_event("parked", pending.request.header.wait_id, event.object_id,
-            event.object_generation) };
+        trace_provider_wait_event(handler, "winlogon-parked", pending.request.header.wait_id,
+            event.object_id, event.object_generation);
     }
 }
 
-/// Read the exact canonical Event behind a retained Winlogon provider wait without selecting it.
-unsafe fn trace_winlogon_gui_event(stage: &str, wait_id: u64, object_id: u64, generation: u64) {
-    let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
-    if handler.is_null() { return; }
+/// Read the exact canonical Event behind a retained provider wait without selecting it.
+fn trace_provider_wait_event(
+    handler: &ExecNtHandler, stage: &str, wait_id: u64, object_id: u64, generation: u64,
+) {
     let Some(id) = nt_kernel_exec::EventObjectId::from_wire_parts(object_id, generation) else {
         return;
     };
-    let snapshot = match (&*handler).event_objects.snapshot(id) {
+    let snapshot = match handler.event_objects.snapshot(id) {
         Ok(snapshot) => snapshot,
         Err(error) => {
             use core::fmt::Write;
             let mut record = nt_printf::record::RecordBuffer::<256>::new();
             let _ = writeln!(record,
-                "[winlogon-gui-event] stage={} wait={} object={}/{} snapshot-error={:?}",
+                "[provider-wait-event] stage={} wait={} object={}/{} snapshot-error={:?}",
                 stage, wait_id, object_id, generation, error);
             sel4_rt::print_record(record.bytes());
             return;
         }
     };
-    let state = (&*handler).events.query_with_sequence(snapshot.native_identity);
+    let state = handler.events.query_with_sequence(snapshot.native_identity);
     use core::fmt::Write;
     let mut record = nt_printf::record::RecordBuffer::<512>::new();
     let _ = writeln!(record,
-        "[winlogon-gui-event] stage={} wait={} object={}/{} owner={:?} native={} local={:?} body={:?} leases={}/{}/{} backing={:?}",
+        "[provider-wait-event] stage={} wait={} object={}/{} owner={:?} native={} local={:?} body={:?} leases={}/{}/{} backing={:?}",
         stage, wait_id, object_id, generation, snapshot.owner, snapshot.native_identity,
         snapshot.provider_local_identity, snapshot.provider_body,
         snapshot.native_wait_leases, snapshot.gui_wait_leases, snapshot.provider_wait_leases,
@@ -1864,7 +1865,56 @@ pub(crate) unsafe fn trace_winlogon_gui_wait_state(tcb: u64) {
         let object_id = WINLOGON_GUI_WAIT_EVENT_ID.load(Ordering::Relaxed);
         let generation = WINLOGON_GUI_WAIT_EVENT_GENERATION.load(Ordering::Relaxed);
         if object_id != 0 && generation != 0 {
-            trace_winlogon_gui_event("stationary", wait_id, object_id, generation);
+            let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
+            if !handler.is_null() {
+                trace_provider_wait_event(&*handler, "winlogon-stationary", wait_id, object_id,
+                    generation);
+            }
+        }
+    }
+}
+
+/// Observe a foreign initial-thread callout only through its retained exact source binding.
+pub(crate) unsafe fn trace_initial_thread_wait_state(
+    source: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+) {
+    let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
+    if handler.is_null() || (&*handler).capture_process_identity(source.pi) != Some(source.process) {
+        return;
+    }
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let arbiter = &*core::ptr::addr_of!(PROVIDER_WAIT_ARBITER);
+    for (lane, frame) in lanes.frames() {
+        let ComponentNativeContinuation::Hosted(continuation) = &frame.continuation else { continue; };
+        let HostedContinuationDestination::InitialThread(origin) = continuation.destination else {
+            continue;
+        };
+        if origin.source() != source { continue; }
+        let PendingComponentDispatch::Provider(pending) = continuation.pending else { continue; };
+        let target = origin.target();
+        let wait_id = pending.request.header.wait_id;
+        let reply = continuation.return_target.delivery().map(|reply| reply.reply_cap())
+            .or_else(|| continuation.return_target.retirement().map(|view| view.reply_cap));
+        use core::fmt::Write;
+        let mut record = nt_printf::record::RecordBuffer::<768>::new();
+        let _ = writeln!(record,
+            "[initial-thread-wait-state] source={}/{}/{} target={}/{}/{} target-live={} reply={:?} dispatch={} lane={:?} wait={} key-match={} owner-match={} arbiter={} waiting={} lane-phase={:?} objects={}",
+            source.pi, source.tid, source.tcb, target.pi, target.tid, target.tcb,
+            u8::from((&*handler).capture_process_identity(target.pi) == Some(target.process)),
+            reply, pending.dispatch.dispatch_id, lane, wait_id,
+            u8::from(frame.key == provider_wait_key(wait_id)),
+            u8::from(Some(frame.owner) == provider_wait_expected_owner(pending)
+                && pending.dispatch.lane == lane),
+            u8::from(arbiter.contains(wait_id)),
+            u8::from(matches!(&frame.phase, nt_component_suspension::SuspensionPhase::Waiting)),
+            lanes.phase(lane), pending.request.header.object_count);
+        sel4_rt::print_record(record.bytes());
+        if pending.request.header.object_count == 1 {
+            let event = pending.request.objects[0];
+            if event.object_type == nt_provider_wait::ProviderWaitObjectType::Event as u32 {
+                trace_provider_wait_event(&*handler, "initial-stationary", wait_id,
+                    event.object_id, event.object_generation);
+            }
         }
     }
 }
@@ -2419,8 +2469,17 @@ unsafe fn provider_wait_admit_with_transfer(
     ) {
         Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Parked { .. }) => {
             trace_winlogon_gui_wait("parked", &pending);
-            record_winlogon_gui_wait_parked(&pending);
-            if initial_target { print_str(b"[initial-provider-wait] stage=parked\n"); }
+            record_winlogon_gui_wait_parked(nt_handler, &pending);
+            if initial_target {
+                print_str(b"[initial-provider-wait] stage=parked\n");
+                if pending.request.header.object_count == 1 {
+                    let event = pending.request.objects[0];
+                    if event.object_type == nt_provider_wait::ProviderWaitObjectType::Event as u32 {
+                        trace_provider_wait_event(nt_handler, "initial-parked", wait_id,
+                            event.object_id, event.object_generation);
+                    }
+                }
+            }
             PROVIDER_WAIT_PARKED_ADMISSIONS.fetch_add(1, Ordering::Relaxed);
             trace_provider_wait_admission(
                 b"park",

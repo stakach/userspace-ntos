@@ -1188,7 +1188,7 @@ unsafe fn rearm_reparked(
                     ..
                 }) => {
                     crate::service_sec_image::trace_winlogon_gui_wait("repark-parked", &next);
-                    crate::service_sec_image::record_winlogon_gui_wait_parked(&next);
+                    crate::service_sec_image::record_winlogon_gui_wait_parked(&*nt_handler, &next);
                     PROVIDER_WAIT_PARKED_ADMISSIONS.fetch_add(1, Ordering::Relaxed);
                     trace_provider_wait_admission(
                         b"repark",

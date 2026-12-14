@@ -138,6 +138,7 @@ unsafe fn sample_role(
     // retained UnknownSyscall. Name the saved service number and return context
     // from the same checked TCB reads, without assuming a PID, TID or image VA.
     if matches!(role, nt_exe_image::HostedProcessRole::InteractiveLogon) {
+        service_sec_image::trace_initial_thread_wait_state(binding);
         if let Some(state) = debug.filter(|state| {
             state[win32k_glue::TCB_DBG_STATE] == 5
                 && state[win32k_glue::TCB_DBG_PENDING_FAULT] == 2
