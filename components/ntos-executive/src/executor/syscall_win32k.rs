@@ -3919,6 +3919,14 @@ pub(super) unsafe fn syscall_win32k_route(
             }
         }
         let dispatch_ssn = effective_ssn;
+        crate::winlogon_dialog_visibility_probe::trace(
+            crate::winlogon_dialog_visibility_probe::Phase::Entry,
+            &nt_handler, client.logical_caller, dispatch_id,
+            lp.msg.m0, [a0, a1, a2, a3],
+            (set_window_pos_stack_arg_count == set_window_pos_stack_args.len())
+                .then_some(set_window_pos_stack_args[2]),
+            Some(local().reply_main_slot.load(Ordering::Relaxed)), None,
+        );
         trace_cursor_lookup_owner(
             "pre-dispatch", client, lp.msg.m0, dispatch_id, None, false, false, false,
         );
@@ -3982,6 +3990,24 @@ pub(super) unsafe fn syscall_win32k_route(
             &mut pre_entry_busy,
             &mut dispatch_entered,
             &mut dispatch_context,
+        );
+        crate::winlogon_dialog_visibility_probe::trace(
+            crate::winlogon_dialog_visibility_probe::Phase::Provider,
+            &nt_handler, client.logical_caller, dispatch_id,
+            lp.msg.m0, [a0, a1, a2, a3],
+            (set_window_pos_stack_arg_count == set_window_pos_stack_args.len())
+                .then_some(set_window_pos_stack_args[2]),
+            Some(local().reply_main_slot.load(Ordering::Relaxed)),
+            Some(crate::winlogon_dialog_visibility_probe::ProviderResult {
+                value: r.0,
+                value_known: r.1 && dispatch_return
+                    .and_then(nt_user_callback::DispatchReturn::handler_value) == Some(r.0),
+                entered: dispatch_entered,
+                provider_completed: r.1,
+                handler_known: dispatch_return
+                    .and_then(nt_user_callback::DispatchReturn::handler_value)
+                    .is_some(),
+            }),
         );
         let no_effect_busy = win32k_glue::Win32kDispatchWithReceipt {
             outcome: (r.0, r.1).into(), dispatch_return, pre_entry_busy,
