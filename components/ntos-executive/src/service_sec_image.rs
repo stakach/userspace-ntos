@@ -458,6 +458,8 @@ static WINLOGON_GUI_WAIT_ID: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_GUI_WAIT_DISPATCH: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_GUI_WAIT_LANE_INDEX: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_GUI_WAIT_LANE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_GUI_WAIT_EVENT_ID: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_GUI_WAIT_EVENT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn traced_gui_call(
     client: win32k_glue::Win32kClientContext,
@@ -1779,11 +1781,52 @@ pub(crate) fn record_winlogon_gui_wait_parked(
     pending: &win32k_glue::PendingProviderWaitDispatch,
 ) {
     if !winlogon_main_gui_wait(pending) { return; }
+    let event = (pending.request.header.object_count == 1)
+        .then_some(pending.request.objects[0])
+        .filter(|object| object.object_type == nt_provider_wait::ProviderWaitObjectType::Event as u32);
     WINLOGON_GUI_WAIT_ID.store(pending.request.header.wait_id, Ordering::Relaxed);
     WINLOGON_GUI_WAIT_DISPATCH.store(pending.dispatch.dispatch_id, Ordering::Relaxed);
     WINLOGON_GUI_WAIT_LANE_INDEX.store(u64::from(pending.dispatch.lane.index), Ordering::Relaxed);
     WINLOGON_GUI_WAIT_LANE_GENERATION.store(pending.dispatch.lane.generation, Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_EVENT_ID.store(event.map_or(0, |object| object.object_id), Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_EVENT_GENERATION.store(
+        event.map_or(0, |object| object.object_generation), Ordering::Relaxed);
     WINLOGON_GUI_WAIT_TCB.store(pending.client.tcb, Ordering::Release);
+    if let Some(event) = event {
+        unsafe { trace_winlogon_gui_event("parked", pending.request.header.wait_id, event.object_id,
+            event.object_generation) };
+    }
+}
+
+/// Read the exact canonical Event behind a retained Winlogon provider wait without selecting it.
+unsafe fn trace_winlogon_gui_event(stage: &str, wait_id: u64, object_id: u64, generation: u64) {
+    let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
+    if handler.is_null() { return; }
+    let Some(id) = nt_kernel_exec::EventObjectId::from_wire_parts(object_id, generation) else {
+        return;
+    };
+    let snapshot = match (&*handler).event_objects.snapshot(id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            use core::fmt::Write;
+            let mut record = nt_printf::record::RecordBuffer::<256>::new();
+            let _ = writeln!(record,
+                "[winlogon-gui-event] stage={} wait={} object={}/{} snapshot-error={:?}",
+                stage, wait_id, object_id, generation, error);
+            sel4_rt::print_record(record.bytes());
+            return;
+        }
+    };
+    let state = (&*handler).events.query_with_sequence(snapshot.native_identity);
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let _ = writeln!(record,
+        "[winlogon-gui-event] stage={} wait={} object={}/{} owner={:?} native={} local={:?} body={:?} leases={}/{}/{} backing={:?}",
+        stage, wait_id, object_id, generation, snapshot.owner, snapshot.native_identity,
+        snapshot.provider_local_identity, snapshot.provider_body,
+        snapshot.native_wait_leases, snapshot.gui_wait_leases, snapshot.provider_wait_leases,
+        state);
+    sel4_rt::print_record(record.bytes());
 }
 
 pub(crate) fn clear_winlogon_gui_wait_state(
@@ -1817,6 +1860,13 @@ pub(crate) unsafe fn trace_winlogon_gui_wait_state(tcb: u64) {
         lanes.top(lane).map(|top| top.map(|frame| (frame.key, frame.owner.dispatch_id))),
         lanes.external_depth(lane));
     sel4_rt::print_record(record.bytes());
+    if top_wait == Some(wait_id) {
+        let object_id = WINLOGON_GUI_WAIT_EVENT_ID.load(Ordering::Relaxed);
+        let generation = WINLOGON_GUI_WAIT_EVENT_GENERATION.load(Ordering::Relaxed);
+        if object_id != 0 && generation != 0 {
+            trace_winlogon_gui_event("stationary", wait_id, object_id, generation);
+        }
+    }
 }
 
 fn provider_wait_expected_owner(
