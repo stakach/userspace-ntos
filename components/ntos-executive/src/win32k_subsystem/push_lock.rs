@@ -286,14 +286,20 @@ unsafe fn optimize(lock: &LockLease, mut old: u64) {
 }
 
 static WAIT_TRACES: AtomicU64 = AtomicU64::new(0);
+static PROCESS_INIT_WAIT_TRACES: AtomicU64 = AtomicU64::new(0);
 
-/// Bounded evidence of which lane blocks on which push lock. The first sixteen waits are
-/// reported, then only power-of-two samples, so an early burst cannot hide a later stall.
+/// Bounded evidence of which lane blocks on which push lock. The first sixteen waits and
+/// the first sixty-four process-init waits are reported; later waits use power-of-two samples.
 unsafe fn trace_wait(address: u64, word: u64, node: u64) {
     let sample = WAIT_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
     let process_init = active_win32k_callout_phase()
         .is_some_and(|phase| phase.phase == Win32kCalloutPhase::ProcessInitialize);
-    if sample > 16 && !sample.is_power_of_two() && !process_init {
+    let process_init_sample = process_init
+        .then(|| PROCESS_INIT_WAIT_TRACES.fetch_add(1, Ordering::Relaxed) + 1);
+    if sample > 16
+        && !sample.is_power_of_two()
+        && !process_init_sample.is_some_and(|sample| sample <= 64 || sample.is_power_of_two())
+    {
         return;
     }
     let image_rva = address.checked_sub(WIN32K_CODE_VA).filter(|rva| *rva < 1 << 28).unwrap_or(0);
