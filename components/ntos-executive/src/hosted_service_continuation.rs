@@ -764,14 +764,21 @@ pub(in crate::driver_launch) unsafe fn settle_for_file_owner(
     // semantic owner and parked parent; generic root settling would fence it into a
     // returned result and could release a Reply without provider completion.
     if matches!(pump, HostedPumpRestore::WallRetained { .. }) { return pump; }
+    // This File row also owns the enclosing parent of an exact nested receive. Generic
+    // settlement treats that parent as a reason to fence a Kept pump, but the ACKed wait
+    // and parent must stay together until the scheduler sees its next physical Call.
+    if matches!(pump, HostedPumpRestore::NestedAcknowledgedWait(ref pending)
+        if pending.retryable)
+    {
+        trace_file_owner(b"nested-wait-retained");
+        return pump;
+    }
     let unfinished = !matches!(pump, HostedPumpRestore::Restored(_)
         | HostedPumpRestore::Unattributed(_) | HostedPumpRestore::Retained { .. });
     // A pump parked in its own wait is kept even where root could block: the root progress
     // loop delivers no hosted syscall, and its wake may need one (#420, #427 A).
     if unfinished && nt_component_suspension::settle_unfinished(
-        matches!(pump, HostedPumpRestore::ParkedDispatchWait(_))
-            || matches!(pump, HostedPumpRestore::NestedAcknowledgedWait(ref pending)
-                if pending.retryable),
+        matches!(pump, HostedPumpRestore::ParkedDispatchWait(_)),
         pump.has_outer_parent(),
         continuing().is_some(),
         component_scheduler::is_active(),
