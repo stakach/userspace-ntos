@@ -377,6 +377,28 @@ fn trace_class_source(stage: u64, work: &ClassSource, target: u64) {
     print_str(b"\n");
 }
 
+/// Bounded read-only admission receipt for a lower Hook source that has not entered its
+/// port worker. The existing source trace starts only after admission, so it cannot
+/// distinguish an unselected child from a specific refused prerequisite (#785).
+unsafe fn trace_class_admission(
+    stage: u64, work: &ClassSource, port_index: Option<usize>, detail: u64,
+) {
+    static COUNT: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    let (phase, route, admits, worker) = port_index.map_or((0, 0, 0, 0), |index| {
+        hosted_class_irp_lane::ordinary_admission_snapshot(index)
+    });
+    print_str(b"[hook-class-admission] n/stage/owner/irp/route/epoch/reply/token/port/phase/route-ready/admits/worker/detail=");
+    for value in [n, stage, work.owner_id, work.irp, work.origin.route.badge(),
+        work.origin.dispatch.epoch(), work.origin.reply, work.origin.token,
+        work.port_device.device_id().raw(), phase, route, admits, worker, detail] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// Observe live class sources after the lower Hook event or at a bounded root
 /// receive boundary. This never claims a service-wait Reply.
 pub(super) unsafe fn trace_class_source_after_hook() {
@@ -726,18 +748,39 @@ unsafe fn class_terminal(
 unsafe fn advance_class_source(work: &mut ClassSource) {
     if work.published || work.quarantine.is_some() { return; }
     if !work.entered {
-        if hosted_reverse_class_projection::validate(work.owner_id).is_err()
-            || hosted_reverse_class_projection::port_source_for_hook(work.owner_id)
-                != Ok(work.port_device)
-        { return; }
+        if hosted_reverse_class_projection::validate(work.owner_id).is_err() {
+            trace_class_admission(1, work, None, 0);
+            return;
+        }
+        if hosted_reverse_class_projection::port_source_for_hook(work.owner_id)
+            != Ok(work.port_device) {
+            trace_class_admission(2, work, None, 0);
+            return;
+        }
         let Some((port_index, port_instance, _)) =
             hosted_driver_device_route_by_device_id(work.port_device.device_id().raw())
-        else { return; };
+        else {
+            trace_class_admission(3, work, None, 0);
+            return;
+        };
         if instance_domain_identity(port_instance) != Some(work.port_device.domain())
-            || hosted_class_irp_lane::prepare_available(port_index).is_err()
-            || hosted_class_irp_lane::select_new(port_index).is_none()
-            || active_port().try_reserve(1).is_err()
-        { return; }
+        {
+            trace_class_admission(4, work, Some(port_index), 0);
+            return;
+        }
+        if let Err(status) = hosted_class_irp_lane::prepare_available(port_index) {
+            trace_class_admission(5, work, Some(port_index), status.raw() as u32 as u64);
+            return;
+        }
+        if hosted_class_irp_lane::select_new(port_index).is_none() {
+            trace_class_admission(6, work, Some(port_index), 0);
+            return;
+        }
+        if active_port().try_reserve(1).is_err() {
+            trace_class_admission(7, work, Some(port_index), 0);
+            return;
+        }
+        trace_class_admission(8, work, Some(port_index), 0);
         work.entered = true;
         active_port().push(ActivePortDispatch {
             target: work.port_device,
@@ -1191,6 +1234,9 @@ pub(super) unsafe fn redrive() {
     for index in 0..class_count {
         let ptr = class_sources()[index].as_mut() as *mut ClassSource;
         let owner_id = (*ptr).owner_id;
+        if !(*ptr).entered {
+            trace_class_admission(0, &*ptr, None, 0);
+        }
         if trace {
             trace_hook_redrive(1, index as u64, (*ptr).owner_id, (*ptr).entered,
                 (*ptr).published, (*ptr).pump_key.is_some(), (*ptr).unowned_yield.is_some());
