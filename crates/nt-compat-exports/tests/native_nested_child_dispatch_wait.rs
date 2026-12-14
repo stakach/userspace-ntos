@@ -8,6 +8,8 @@ use std::process::Command;
 
 const SCHEDULER: &str =
     include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
+const SHARED_PUMP: &str =
+    include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
 
 struct FixtureDirectory(std::path::PathBuf);
 
@@ -16,6 +18,118 @@ impl Drop for FixtureDirectory {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+#[test]
+fn nested_source_transfers_parked_receive_before_its_ack() {
+    let body = SHARED_PUMP
+        .split_once("unsafe fn parked_dispatch_wait_yield(")
+        .expect("production parked dispatch adapter")
+        .1
+        .split_once("\n}\n\n/// One live shared receive")
+        .expect("end of production adapter")
+        .0;
+    let fixture = ADAPTER_HARNESS.replace(
+        "/* adapter */",
+        &format!("unsafe fn parked_dispatch_wait_yield({body}\n}}"),
+    );
+    let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+        "nt-nested-dispatch-adapter-{}", std::process::id(),
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let input = directory.0.join("fixture.rs");
+    let binary = directory.0.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "adapter fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr));
+    let run = Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    assert!(run.status.success(), "nested receive adapter regression:\n{}{}",
+        String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+}
+
+const ADAPTER_HARNESS: &str = r#"
+#[derive(Clone, Copy, Debug, Eq, PartialEq)] struct PeerRoute(u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)] struct Dispatch(u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)] enum ReqKind { Irp, Other }
+#[derive(Clone, Copy)] struct Caps {
+    parked_dispatch_yield: bool, nested_acknowledged_wait_yield: bool, kind: ReqKind,
+}
+struct PumpChannel { caps: Caps, kernel_caller: Option<()>, reply_cap: u64 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct EnclosedDispatchWait { route: PeerRoute, dispatch: Dispatch, reply: u64, token: u64, sample: u64 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ParkedDispatchWaitDecision {
+    NoWait, YieldToRoot(win32k_glue::ServiceWaitYield),
+    TransferEnclosed(win32k_glue::ServiceWaitYield), ContinueEnclosed(EnclosedDispatchWait),
+}
+mod win32k_glue {
+    use super::*;
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct ServiceWaitYield { pub route: PeerRoute, pub dispatch: Dispatch, pub reply: u64, pub token: u64 }
+}
+mod writable_fs { pub mod volume_owner { pub fn owns_volume() -> bool { false } } }
+struct PumpReceiveScope;
+impl PumpReceiveScope { fn enclosed() -> bool { true } }
+fn trace_enclosed_dispatch_wait(_: &PumpChannel, _: PeerRoute, _: Dispatch, _: (u64, u64)) -> u64 { 1 }
+mod runtime {
+    use super::*;
+    pub struct Hold { pub running: Option<()> }
+    pub fn hold_snapshot() -> Hold { Hold { running: Some(()) } }
+    pub fn dispatch(route: PeerRoute) -> Result<Dispatch, ()> { Ok(Dispatch(route.0)) }
+    pub fn parked_service_wait_identity(route: PeerRoute, _: Dispatch) -> Result<Option<(u64, u64)>, ()> {
+        Ok((route.0 != 7004).then_some((81828, 39)))
+    }
+    pub fn current_reply(route: PeerRoute) -> Result<u64, ()> {
+        Ok(if route.0 == 7003 { 81829 } else { 81828 })
+    }
+}
+mod nt_component_suspension {
+    #[derive(Clone, Copy)]
+    pub struct ParkedDispatch {
+        pub own_wait_parked: bool, pub owner_keeps_continuation: bool,
+        pub nested_in_lane: bool, pub enclosing_receive: bool,
+        pub enclosed_receive_retainer: bool,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum ParkedDispatchReceive { Continue, YieldToRoot, TransferEnclosed }
+    pub fn parked_dispatch_receive(d: ParkedDispatch) -> ParkedDispatchReceive {
+        if !d.own_wait_parked || !d.owner_keeps_continuation { return ParkedDispatchReceive::Continue; }
+        if d.enclosing_receive && d.enclosed_receive_retainer { return ParkedDispatchReceive::TransferEnclosed; }
+        if !d.enclosing_receive && !d.nested_in_lane { return ParkedDispatchReceive::YieldToRoot; }
+        ParkedDispatchReceive::Continue
+    }
+}
+/* adapter */
+fn channel(retained: bool) -> PumpChannel {
+    PumpChannel { caps: Caps { parked_dispatch_yield: false,
+        nested_acknowledged_wait_yield: retained, kind: ReqKind::Irp },
+        kernel_caller: None, reply_cap: 81828 }
+}
+#[test]
+fn nested_source_wait_transfers_before_ack() {
+    assert_eq!(unsafe { parked_dispatch_wait_yield(&channel(true), PeerRoute(7002)) },
+        ParkedDispatchWaitDecision::TransferEnclosed(win32k_glue::ServiceWaitYield {
+            route: PeerRoute(7002), dispatch: Dispatch(7002), reply: 81828, token: 39,
+        }));
+}
+#[test]
+fn replacement_reply_cannot_take_wait() {
+    assert_eq!(unsafe { parked_dispatch_wait_yield(&channel(true), PeerRoute(7003)) },
+        ParkedDispatchWaitDecision::NoWait);
+}
+#[test]
+fn nested_source_without_retainer_cannot_transfer() {
+    assert_eq!(unsafe { parked_dispatch_wait_yield(&channel(false), PeerRoute(7002)) },
+        ParkedDispatchWaitDecision::NoWait);
+}
+#[test]
+fn no_parked_wait_cannot_transfer() {
+    assert_eq!(unsafe { parked_dispatch_wait_yield(&channel(true), PeerRoute(7004)) },
+        ParkedDispatchWaitDecision::NoWait);
+}
+"#;
 
 #[test]
 fn resumed_child_service_wait_remains_owned_by_its_file_row() {

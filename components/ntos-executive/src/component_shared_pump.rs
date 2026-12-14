@@ -30,7 +30,7 @@ unsafe fn trace_enclosed_ack_checkpoint(
     checkpoint: usize, ch: &PumpChannel, route: PeerRoute,
 ) {
     if !PumpReceiveScope::enclosed() || ch.caps.kind != ReqKind::Irp
-        || !ch.caps.parked_dispatch_yield { return; }
+        || !(ch.caps.parked_dispatch_yield || ch.caps.nested_acknowledged_wait_yield) { return; }
     let Ok(dispatch) = runtime::dispatch(route) else { return };
     let Ok(Some((reply, token))) =
         runtime::acknowledged_service_wait_identity(route, dispatch) else { return };
@@ -964,7 +964,9 @@ enum ParkedDispatchWaitDecision {
 unsafe fn parked_dispatch_wait_yield(
     ch: &PumpChannel, route: PeerRoute,
 ) -> ParkedDispatchWaitDecision {
-    if !ch.caps.parked_dispatch_yield || ch.caps.kind != ReqKind::Irp
+    let enclosed = PumpReceiveScope::enclosed();
+    let enclosed_retainer = enclosed && ch.caps.nested_acknowledged_wait_yield;
+    if !(ch.caps.parked_dispatch_yield || enclosed_retainer) || ch.caps.kind != ReqKind::Irp
         || ch.kernel_caller.is_some()
         || crate::writable_fs::volume_owner::owns_volume()
     {
@@ -977,10 +979,10 @@ unsafe fn parked_dispatch_wait_yield(
     let decision = nt_component_suspension::parked_dispatch_receive(
         nt_component_suspension::ParkedDispatch {
             own_wait_parked: parked.is_some(),
-            owner_keeps_continuation: ch.caps.parked_dispatch_yield,
+            owner_keeps_continuation: ch.caps.parked_dispatch_yield || enclosed_retainer,
             nested_in_lane: runtime::hold_snapshot().running.is_some(),
-            enclosing_receive: PumpReceiveScope::enclosed(),
-            enclosed_receive_retainer: ch.caps.nested_acknowledged_wait_yield,
+            enclosing_receive: enclosed,
+            enclosed_receive_retainer: enclosed_retainer,
         });
     match decision {
         nt_component_suspension::ParkedDispatchReceive::YieldToRoot => {
