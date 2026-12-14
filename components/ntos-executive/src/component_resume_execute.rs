@@ -1165,6 +1165,8 @@ unsafe fn rearm_reparked(
     }
     match next {
         PendingComponentDispatch::Provider(next) => {
+            crate::service_sec_image::clear_winlogon_gui_wait_state(&next);
+            crate::service_sec_image::trace_winlogon_gui_wait("repark-request", &next);
             if trace_nested_provider {
                 trace_nested_provider_outer(b"arbiter-begin", row.key,
                     row.owner.dispatch_id, next.request.header.wait_id, sequence);
@@ -1185,6 +1187,8 @@ unsafe fn rearm_reparked(
                 Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Parked {
                     ..
                 }) => {
+                    crate::service_sec_image::trace_winlogon_gui_wait("repark-parked", &next);
+                    crate::service_sec_image::record_winlogon_gui_wait_parked(&next);
                     PROVIDER_WAIT_PARKED_ADMISSIONS.fetch_add(1, Ordering::Relaxed);
                     trace_provider_wait_admission(
                         b"repark",
@@ -1198,6 +1202,7 @@ unsafe fn rearm_reparked(
                     wait_id,
                     status,
                 }) => {
+                    crate::service_sec_image::trace_winlogon_gui_wait("repark-satisfied", &next);
                     trace_provider_wait_admission(
                         b"ready-rearm",
                         wait_id,
@@ -1212,6 +1217,7 @@ unsafe fn rearm_reparked(
                 Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::TimedOut {
                     wait_id,
                 }) => {
+                    crate::service_sec_image::trace_winlogon_gui_wait("repark-timed-out", &next);
                     trace_provider_wait_admission(
                         b"timeout-rearm",
                         wait_id,
@@ -1226,6 +1232,7 @@ unsafe fn rearm_reparked(
                     );
                 }
                 Err(error) => {
+                    crate::service_sec_image::trace_winlogon_gui_wait("repark-rejected", &next);
                     let status = provider_wait_status_for_error(error);
                     trace_provider_wait_admission(
                         b"reject-rearm",

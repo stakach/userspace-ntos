@@ -1748,7 +1748,7 @@ fn winlogon_main_gui_wait(pending: &win32k_glue::PendingProviderWaitDispatch) ->
         && pending.client.role == Some(HostedThreadRole::Main)
 }
 
-fn trace_winlogon_gui_wait(
+pub(crate) fn trace_winlogon_gui_wait(
     stage: &str,
     pending: &win32k_glue::PendingProviderWaitDispatch,
 ) {
@@ -1775,6 +1775,25 @@ fn trace_winlogon_gui_wait(
     sel4_rt::print_record(record.bytes());
 }
 
+pub(crate) fn record_winlogon_gui_wait_parked(
+    pending: &win32k_glue::PendingProviderWaitDispatch,
+) {
+    if !winlogon_main_gui_wait(pending) { return; }
+    WINLOGON_GUI_WAIT_ID.store(pending.request.header.wait_id, Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_DISPATCH.store(pending.dispatch.dispatch_id, Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_LANE_INDEX.store(u64::from(pending.dispatch.lane.index), Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_LANE_GENERATION.store(pending.dispatch.lane.generation, Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_TCB.store(pending.client.tcb, Ordering::Release);
+}
+
+pub(crate) fn clear_winlogon_gui_wait_state(
+    pending: &win32k_glue::PendingProviderWaitDispatch,
+) {
+    if winlogon_main_gui_wait(pending) {
+        WINLOGON_GUI_WAIT_TCB.store(0, Ordering::Release);
+    }
+}
+
 pub(crate) unsafe fn trace_winlogon_gui_wait_state(tcb: u64) {
     if WINLOGON_GUI_WAIT_TCB.load(Ordering::Acquire) != tcb { return; }
     let wait_id = WINLOGON_GUI_WAIT_ID.load(Ordering::Relaxed);
@@ -1785,11 +1804,15 @@ pub(crate) unsafe fn trace_winlogon_gui_wait_state(tcb: u64) {
     };
     let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
     let arbiter = &*core::ptr::addr_of!(PROVIDER_WAIT_ARBITER);
+    let top_wait = lanes.top(lane).ok().flatten().and_then(|frame|
+        (frame.key.kind == nt_component_suspension::SuspensionKind::ProviderWait)
+            .then_some(frame.key.id));
     use core::fmt::Write;
     let mut record = nt_printf::record::RecordBuffer::<512>::new();
     let _ = writeln!(record,
-        "[winlogon-gui-wait-state] tcb={} dispatch={} lane={:?} wait={} retained={} phase={:?} active={:?} top={:?} external-depth={:?}",
+        "[winlogon-gui-wait-state] tcb={} dispatch={} lane={:?} recorded-wait={} recorded-retained={} top-wait={:?} top-retained={} phase={:?} active={:?} top={:?} external-depth={:?}",
         tcb, dispatch, lane, wait_id, u8::from(arbiter.contains(wait_id)),
+        top_wait, u8::from(top_wait.is_some_and(|id| arbiter.contains(id))),
         lanes.phase(lane), lanes.active_dispatch_identity(lane),
         lanes.top(lane).map(|top| top.map(|frame| (frame.key, frame.owner.dispatch_id))),
         lanes.external_depth(lane));
@@ -2300,9 +2323,7 @@ unsafe fn provider_wait_admit_with_transfer(
         return RetainedWaitAdmission::RefusedNoEffect;
     };
     let wait_id = pending.request.header.wait_id;
-    if winlogon_main_gui_wait(&pending) {
-        WINLOGON_GUI_WAIT_TCB.store(0, Ordering::Release);
-    }
+    clear_winlogon_gui_wait_state(&pending);
     trace_winlogon_gui_wait("request", &pending);
     let sequence = next_dispatcher_wait_sequence();
     let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
@@ -2348,13 +2369,7 @@ unsafe fn provider_wait_admit_with_transfer(
     ) {
         Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Parked { .. }) => {
             trace_winlogon_gui_wait("parked", &pending);
-            if winlogon_main_gui_wait(&pending) {
-                WINLOGON_GUI_WAIT_ID.store(wait_id, Ordering::Relaxed);
-                WINLOGON_GUI_WAIT_DISPATCH.store(pending.dispatch.dispatch_id, Ordering::Relaxed);
-                WINLOGON_GUI_WAIT_LANE_INDEX.store(u64::from(lane.index), Ordering::Relaxed);
-                WINLOGON_GUI_WAIT_LANE_GENERATION.store(lane.generation, Ordering::Relaxed);
-                WINLOGON_GUI_WAIT_TCB.store(pending.client.tcb, Ordering::Release);
-            }
+            record_winlogon_gui_wait_parked(&pending);
             if initial_target { print_str(b"[initial-provider-wait] stage=parked\n"); }
             PROVIDER_WAIT_PARKED_ADMISSIONS.fetch_add(1, Ordering::Relaxed);
             trace_provider_wait_admission(
