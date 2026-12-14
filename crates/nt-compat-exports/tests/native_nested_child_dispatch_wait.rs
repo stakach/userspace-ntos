@@ -73,6 +73,7 @@ mod writable_fs { pub mod volume_owner { pub fn owns_volume() -> bool { false } 
 struct PumpReceiveScope;
 impl PumpReceiveScope { fn enclosed() -> bool { true } }
 fn trace_enclosed_dispatch_wait(_: &PumpChannel, _: PeerRoute, _: Dispatch, _: (u64, u64)) -> u64 { 1 }
+fn trace_parked_dispatch_preflight(_: &PumpChannel, _: PeerRoute) {}
 mod runtime {
     use super::*;
     pub struct Hold { pub running: Option<()> }
