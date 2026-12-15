@@ -2177,7 +2177,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
                 },
             )) { return None; }
         if nested_ready_only && !(&*core::ptr::addr_of!(WORK))[index]
-            .as_ref().is_some_and(|work| work.ready_for_nested_step()) { return None; }
+            .as_ref().is_some_and(|work| generic_nested_work_ready(index, work)) { return None; }
         (&mut *core::ptr::addr_of_mut!(WORK))[index].take()
             .map(|work| (index, work, hold_inline_terminal))
     }) else { return false };
@@ -2383,10 +2383,31 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
     redrive_capture(handler) | retire_released_monitor_arrays() | redrive_one(handler, false)
 }
 
+/// A settled kernel job owns its page handoff and retires this exact Work itself. The generic
+/// nested runner has no step to perform for that row. Leave every incomplete, stale or ambiguous
+/// row visible so it cannot be silently treated as an owned completion.
+unsafe fn generic_nested_work_ready(index: usize, work: &Work) -> bool {
+    if !work.ready_for_nested_step() { return false; }
+    let Some(caller) = work.kernel_job_owner else { return true; };
+    let Some(key) = work.nested_terminal_key() else { return true; };
+    if caller.dispatch() != key.dispatch
+        || !work.kernel_job_page_handoff_ready(key, caller)
+        || runtime::retained_service_owner_stopped(
+            work.route, work.dispatch, work.reply, work.token,
+        )
+        || runtime::dispatch(key.route).ok() != Some(key.dispatch)
+        || runtime::current_reply(key.route).ok() != Some(key.reply)
+    { return true; }
+    (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(other_index, row)|
+        other_index != index && row.as_ref().is_some_and(|other|
+            other.route == work.route && other.dispatch == work.dispatch
+                && other.reply == work.reply && other.token == work.token))
+}
+
 pub(super) unsafe fn nested_work_ready() -> bool {
     capture_ready(false) || (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
         !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
-            && row.as_ref().is_some_and(|work| work.ready_for_nested_step())
+            && row.as_ref().is_some_and(|work| generic_nested_work_ready(index, work))
     })
 }
 
@@ -2397,7 +2418,8 @@ pub(super) unsafe fn nested_probe_bits() -> u64 {
     let work = &*core::ptr::addr_of!(WORK);
     let executing = &*core::ptr::addr_of!(EXECUTING);
     let work_ready = work.iter().enumerate().any(|(index, row)| {
-        !executing.contains(&index) && row.as_ref().is_some_and(|row| row.ready_for_nested_step())
+        !executing.contains(&index) && row.as_ref().is_some_and(|row|
+            generic_nested_work_ready(index, row))
     });
     u64::from(CAPTURE_ACTIVE.load(Ordering::Acquire))
         | (u64::from(capture_ready(false)) << 1)

@@ -30,10 +30,28 @@ fn inline_terminal_hold() -> String {
     format!("{start}{body}")
 }
 
+fn generic_nested_readiness() -> String {
+    let start = "unsafe fn generic_nested_work_ready(index: usize, work: &Work) -> bool {";
+    let end = "\n}\n\npub(super) unsafe fn nested_work_ready()";
+    let Some((_, rest)) = SOURCE.split_once(start) else { return String::new(); };
+    let body = rest.split_once(end).expect("generic nested readiness end").0;
+    format!("{start}{body}\n}}")
+}
+
+fn aggregate_nested_readiness() -> String {
+    let start = "pub(super) unsafe fn nested_work_ready() -> bool {";
+    let end = "\n}\n\n/// Read-only source snapshot";
+    let rest = SOURCE.split_once(start).expect("aggregate nested readiness").1;
+    let body = rest.split_once(end).expect("aggregate nested readiness end").0;
+    format!("unsafe fn nested_work_ready() -> bool {{{body}\n}}")
+}
+
 #[test]
 fn selected_ps_inline_terminal_waits_for_observation_and_binding() {
     let fixture = HARNESS.replace("/* select */", &direct_candidate_selection())
-        .replace("/* hold */", &inline_terminal_hold());
+        .replace("/* hold */", &inline_terminal_hold())
+        .replace("/* nested ready */", &generic_nested_readiness())
+        .replace("/* aggregate ready */", &aggregate_nested_readiness());
     let directory = std::env::temp_dir().join(format!(
         "nt-resumed-ps-preterminal-{}-{}",
         std::process::id(),
@@ -71,10 +89,31 @@ const HARNESS: &str = r#"
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Work { route: u64, dispatch: u64, reply: u64, token: u64,
-    entered: bool, pending: bool, terminal: Option<u32>, kernel_job_owner: Option<u64> }
+struct Caller { id: u64, dispatch: u64 }
+impl Caller { fn dispatch(self) -> u64 { self.dispatch } }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Key { route: u64, dispatch: u64, reply: u64, token: u64, nonce: u64 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Work { route: u64, dispatch: u64, reply: u64, token: u64, nonce: u64,
+    entered: bool, pending: bool, terminal: Option<u32>, kernel_job_owner: Option<Caller>,
+    awaiting_page_handoff: bool, terminal_acknowledged: bool, ack_receipt: bool,
+    reply_acked: bool, resources_committed: bool, discarding: bool,
+    cancellation_terminal: bool, indeterminate: bool }
 impl Work {
     fn ready_for_nested_step(&self) -> bool { true }
+    fn nested_terminal_key(&self) -> Option<Key> {
+        (self.reply != 0 && self.token != 0 && self.nonce != 0).then_some(Key {
+            route: self.route, dispatch: self.dispatch, reply: self.reply,
+            token: self.token, nonce: self.nonce,
+        })
+    }
+    fn kernel_job_page_handoff_ready(&self, key: Key, caller: Caller) -> bool {
+        self.nested_terminal_key() == Some(key) && self.kernel_job_owner == Some(caller)
+            && self.awaiting_page_handoff && self.terminal_acknowledged
+            && self.ack_receipt && self.reply_acked && self.resources_committed
+            && !self.pending && !self.discarding && !self.cancellation_terminal
+            && !self.indeterminate
+    }
     fn unowned_inline_candidate(&self) -> bool {
         !self.pending && self.kernel_job_owner.is_none()
             && (!self.entered || self.terminal.is_some())
@@ -110,8 +149,28 @@ static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<usize> = Vec::new();
 static mut SELECTED: Option<win32k_glue::ServiceWaitYield> = None;
 static CURSOR: AtomicU64 = AtomicU64::new(0);
+static CURRENT_DISPATCH: AtomicU64 = AtomicU64::new(0);
+static CURRENT_REPLY: AtomicU64 = AtomicU64::new(0);
+static OWNER_STOPPED: AtomicU64 = AtomicU64::new(0);
 static DIRECT_ADVANCES: AtomicU64 = AtomicU64::new(0);
 static DIRECT_ACKS: AtomicU64 = AtomicU64::new(0);
+fn capture_ready(_: bool) -> bool { false }
+mod runtime {
+    use super::{wait, CURRENT_DISPATCH, CURRENT_REPLY, OWNER_STOPPED, Ordering};
+    pub fn retained_service_owner_stopped(
+        route: u64, dispatch: u64, reply: u64, token: u64,
+    ) -> bool {
+        route == wait().route && dispatch == wait().dispatch
+            && reply == wait().reply && token == wait().token
+            && OWNER_STOPPED.load(Ordering::Relaxed) != 0
+    }
+    pub fn dispatch(route: u64) -> Result<u64, ()> {
+        (route == wait().route).then(|| CURRENT_DISPATCH.load(Ordering::Relaxed)).ok_or(())
+    }
+    pub fn current_reply(route: u64) -> Result<u64, ()> {
+        (route == wait().route).then(|| CURRENT_REPLY.load(Ordering::Relaxed)).ok_or(())
+    }
+}
 
 fn wait() -> win32k_glue::ServiceWaitYield {
     // KVM 49069254150: exact selected Ps owner for source token 0x421.
@@ -121,8 +180,12 @@ fn wait() -> win32k_glue::ServiceWaitYield {
 }
 fn source(entered: bool, pending: bool, terminal: bool, owner: Option<u64>) -> Work {
     Work { route: wait().route, dispatch: wait().dispatch,
-        reply: wait().reply, token: wait().token,
-        entered, pending, terminal: terminal.then_some(0), kernel_job_owner: owner }
+        reply: wait().reply, token: wait().token, nonce: 1,
+        entered, pending, terminal: terminal.then_some(0),
+        kernel_job_owner: owner.map(|id| Caller { id, dispatch: wait().dispatch }),
+        awaiting_page_handoff: false, terminal_acknowledged: false,
+        ack_receipt: false, reply_acked: false, resources_committed: false,
+        discarding: false, cancellation_terminal: false, indeterminate: false }
 }
 unsafe fn reset(source: Work) {
     let rows = &mut *core::ptr::addr_of_mut!(WORK);
@@ -130,9 +193,14 @@ unsafe fn reset(source: Work) {
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).clear();
     core::ptr::write(core::ptr::addr_of_mut!(SELECTED), Some(wait()));
     CURSOR.store(0, Ordering::Relaxed);
+    CURRENT_DISPATCH.store(wait().dispatch, Ordering::Relaxed);
+    CURRENT_REPLY.store(wait().reply, Ordering::Relaxed);
+    OWNER_STOPPED.store(0, Ordering::Relaxed);
     DIRECT_ADVANCES.store(0, Ordering::Relaxed);
     DIRECT_ACKS.store(0, Ordering::Relaxed);
 }
+/* nested ready */
+/* aggregate ready */
 unsafe fn direct_redrive_selects_one(nested_ready_only: bool) -> bool {
     let count = (&*core::ptr::addr_of!(WORK)).len();
     if count == 0 { return false; }
@@ -186,6 +254,55 @@ fn bound_work_can_progress_after_selected_owner_claims_it() {
     unsafe { reset(source(true, false, true, Some(9))); }
     assert!(unsafe { direct_redrive_selects_one(false) });
     assert_eq!(DIRECT_ADVANCES.load(Ordering::Relaxed), 1);
+}
+#[test]
+fn settled_kernel_job_page_handoff_is_not_generic_nested_work() {
+    let mut work = source(true, false, true, Some(9));
+    work.awaiting_page_handoff = true;
+    work.terminal_acknowledged = true;
+    work.ack_receipt = true;
+    work.reply_acked = true;
+    work.resources_committed = true;
+    unsafe { reset(work); }
+    assert!(!unsafe { nested_work_ready() }, "settled job handoff is not generic ready Work");
+    assert!(!unsafe { direct_redrive_selects_one(true) },
+        "a settled handoff belongs to the exact kernel job, not the generic nested runner");
+    assert_eq!(DIRECT_ADVANCES.load(Ordering::Relaxed), 0);
+    work.awaiting_page_handoff = false;
+    unsafe { reset(work); }
+    assert!(unsafe { nested_work_ready() });
+    assert!(unsafe { direct_redrive_selects_one(true) },
+        "a bound Work before page handoff must still be runnable");
+}
+#[test]
+fn stale_or_ambiguous_handoff_stays_visible_to_generic_nested_runner() {
+    let mut work = source(true, false, true, Some(9));
+    work.awaiting_page_handoff = true;
+    work.terminal_acknowledged = true;
+    work.ack_receipt = true;
+    work.reply_acked = true;
+    work.resources_committed = true;
+    unsafe { reset(work); }
+    CURRENT_REPLY.store(work.reply + 1, Ordering::Relaxed);
+    assert!(unsafe { nested_work_ready() });
+    assert!(unsafe { direct_redrive_selects_one(true) }, "stale canonical Reply must not hide Work");
+    unsafe { reset(work); }
+    CURRENT_DISPATCH.store(work.dispatch + 1, Ordering::Relaxed);
+    assert!(unsafe { nested_work_ready() });
+    assert!(unsafe { direct_redrive_selects_one(true) }, "stale dispatch must not hide Work");
+    unsafe { reset(work); }
+    OWNER_STOPPED.store(1, Ordering::Relaxed);
+    assert!(unsafe { nested_work_ready() });
+    assert!(unsafe { direct_redrive_selects_one(true) }, "stopped owner cleanup must remain visible");
+    unsafe { reset(work); let mut duplicate = work; duplicate.nonce += 1;
+        (&mut *core::ptr::addr_of_mut!(WORK)).push(Some(duplicate)); }
+    assert!(unsafe { nested_work_ready() });
+    assert!(unsafe { direct_redrive_selects_one(true) },
+        "duplicate physical owner with a different Work key must not hide Work");
+    work.resources_committed = false;
+    unsafe { reset(work); }
+    assert!(unsafe { nested_work_ready() });
+    assert!(unsafe { direct_redrive_selects_one(true) }, "incomplete handoff must remain visible");
 }
 #[test]
 fn pending_work_does_not_wait_for_an_inline_terminal_owner() {
