@@ -36457,6 +36457,12 @@ unsafe fn dispatch_queued_component_target(
         instance_index, inst, exec_code_va, target, args,
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
     );
+    // The already claimed queue row keeps this pump and its exact physical Reply across
+    // an enclosed service wait. Ordinary target preparation grants no such authority.
+    let ch = crate::spawn_hosts::PumpChannel {
+        caps: crate::spawn_hosts::HostCaps { parked_dispatch_yield: true, ..ch.caps },
+        ..ch
+    };
     match component_scheduler::hosted_component_pump_with_caller_child_work(&ch, caller) {
         component_scheduler::HostedPumpRestore::Restored(pr) =>
             QueuedComponentTargetProgress::Returned(
