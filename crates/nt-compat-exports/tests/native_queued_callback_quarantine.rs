@@ -277,7 +277,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 24 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 25 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -1227,6 +1227,25 @@ fn parked_wait_and_newer_file_child_take_retained_receive_without_callback_watch
         assert!(LOG.lock().unwrap().iter().any(|event| event == "file-awaiting-child"));
         assert!(!(&*core::ptr::addr_of!(ROOT_RETIREMENT_WATCHES)).watched(selector.claim),
             "the callback has no terminal ACK to watch before its own wait ACK");
+        assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn new_service_wait_after_callback_restore_takes_retained_receive() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let selector = park(Q, 79);
+        let step = service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+        assert!(matches!(record_queued_callback_child_step(selector, step),
+            QueuedCallbackProgress::RecordedStep));
+        *component_scheduler::NEXT_STOP.lock().unwrap() = Some("dispatch-wait");
+        assert_eq!(settled(settle_queued_callbacks()), "retained",
+            "the newly parked wait needs its own ACK before a callback restore turn");
+        assert!(matches!(queued_callback_root_action(),
+            Some(QueuedCallbackRootAction::ServiceOwnedWait(current)) if current == selector));
+        assert!(!(&*core::ptr::addr_of!(ROOT_RETIREMENT_WATCHES)).watched(selector.claim));
         assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 0);
     }
 }

@@ -17370,6 +17370,11 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         Progress::AwaitingMember => FilePumpTurn::Retained,
         Progress::AwaitingRootService => FilePumpTurn::Retained,
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
+        // The resumed callback can park a *new* service wait with a rotated Reply. The
+        // restore attempt is complete, but its new wait must be ACKed before another
+        // callback receive turn or retirement watch is opened.
+        Progress::PendingRestore if matches!(crate::driver_launch::queued_callback_root_action(),
+            Some(Action::ServiceOwnedWait(_))) => FilePumpTurn::Retained,
         Progress::PendingRestore => FilePumpTurn::RetryableRestore,
         Progress::Blocked => FilePumpTurn::Blocked,
         Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),
