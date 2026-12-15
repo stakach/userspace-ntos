@@ -20701,7 +20701,7 @@ fn hosted_process_wait_snapshot(
                     ParkState::ReadyOrRunning
                 }
                 Some(nt_process::ThreadState::Waiting) => ParkState::Waiting {
-                    parked: thread_wait_state_badge_parked(thread.badge),
+                    parked: thread_wait_state_exact_caller_parked(thread.caller),
                 },
                 Some(nt_process::ThreadState::Initialized)
                 | Some(nt_process::ThreadState::Suspended)

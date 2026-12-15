@@ -18255,14 +18255,6 @@ fn thread_wait_state_reset() -> bool {
     }
 }
 
-#[track_caller]
-fn thread_wait_state_park_badge(badge: u64) {
-    unsafe {
-        (&mut *core::ptr::addr_of_mut!(THREAD_WAIT_PARKED))
-            .park(badge, core::panic::Location::caller());
-    }
-}
-
 fn thread_wait_state_set_tid(
     handler: &mut ExecNtHandler,
     tid: u64,
@@ -18290,8 +18282,21 @@ fn thread_wait_state_set_badge(
 
 #[track_caller]
 fn thread_wait_state_park_badge_waiting(handler: &mut ExecNtHandler, badge: u64) {
-    thread_wait_state_park_badge(badge);
+    let caller = handler.admit_hosted_thread_ingress(badge).ok().and_then(|runtime|
+        handler.capture_provider_logical_caller(
+            runtime.pi, runtime.tid, runtime.badge, runtime.tcb,
+        ));
+    unsafe {
+        (&mut *core::ptr::addr_of_mut!(THREAD_WAIT_PARKED))
+            .park_with_caller(badge, caller, core::panic::Location::caller());
+    }
     thread_wait_state_set_badge(handler, badge, nt_process::ThreadState::Waiting);
+}
+
+fn thread_wait_state_exact_caller_parked(
+    caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+) -> bool {
+    unsafe { (&*core::ptr::addr_of!(THREAD_WAIT_PARKED)).contains_exact(caller) }
 }
 
 fn thread_wait_state_mark_badge_waiting(handler: &mut ExecNtHandler, badge: u64) {
