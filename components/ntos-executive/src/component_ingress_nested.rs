@@ -15,7 +15,8 @@ pub(crate) use source_ioctl::{
 use crate::{win32k_glue, win32k_subsystem};
 use alloc::boxed::Box;
 use super::physical_hold::PhysicalExecutionHold;
-use nt_component_suspension::{NestedExecutionIdentity, NestedExecutionScope};
+use nt_component_suspension::{NestedExecutionError, NestedExecutionIdentity,
+    NestedExecutionScope, NestedRestoreCensus};
 use nt_user_host::physical_execution_restore::RestoreStep;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use nt_time::CoalescedRetryWake;
@@ -939,7 +940,9 @@ unsafe fn restore_stages(
     if parent.physical.restore_step()? == RestoreStep::Canonical {
         let scope = parent.scope.as_mut().ok_or(Error::Admission)?;
         let owner = owner();
-        owner
+        let scope_identity = scope.identity();
+        let reply = parent.reply;
+        let restored = owner
             .receiver
             .as_mut()
             .expect("ready receiver")
@@ -948,8 +951,12 @@ unsafe fn restore_stages(
                 lanes(),
                 owner.peers.as_ref().expect("ready peers"),
                 |tcb, reply| crate::spawn_hosts::query_component_reply_binding(tcb, reply),
-            )
-            .map_err(|_| Error::Admission)?;
+            );
+        if let Err(ref error) = restored {
+            let census = lanes().nested_restore_census(scope);
+            trace_canonical_restore_refusal(scope_identity, reply, census, error);
+        }
+        restored.map_err(|_| Error::Admission)?;
         parent.physical.canonical_restored()?;
     }
     if parent.physical.restore_step()? == RestoreStep::Projection {
@@ -983,6 +990,43 @@ unsafe fn restore_stages(
     }
     *handle = None;
     Ok(restored)
+}
+
+/// Bounded observation of canonical restore refusals for an exact parent.
+/// The error and nested lane census are evidence only; neither may grant a retry.
+fn trace_canonical_restore_refusal<E>(
+    scope: NestedExecutionIdentity, reply: u64, census: NestedRestoreCensus,
+    error: &NestedExecutionError<E>,
+) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let error_code = match error {
+        NestedExecutionError::WrongOwner => 1,
+        NestedExecutionError::Busy => 2,
+        NestedExecutionError::InvalidReplyState => 3,
+        NestedExecutionError::BindingMismatch => 4,
+        NestedExecutionError::NoCapacity => 5,
+        NestedExecutionError::Consumed => 6,
+        NestedExecutionError::Query(_) => 7,
+    };
+    let newer = census.newest_nested_execution;
+    print_str(b"[canonical-restore-refusal] sample/error/route-badge/route-endpoint/domain/domain-gen/executor/route-lane/gen/epoch/dispatch-lane/gen/reply/scope-seq/scope-lane-current/execution-busy/newer-lane/gen/seq/reply=");
+    let route = scope.route();
+    let identity = route.identity();
+    for value in [n, error_code, route.badge(), route.endpoint(), identity.domain,
+        identity.domain_generation, identity.executor, u64::from(identity.lane.index),
+        identity.lane.generation, scope.dispatch().epoch(),
+        u64::from(scope.dispatch().lane().index), scope.dispatch().lane().generation,
+        reply, scope.sequence(), u64::from(census.scope_current),
+        u64::from(census.execution_busy),
+        newer.map_or(0, |(lane, _, _)| u64::from(lane.index)),
+        newer.map_or(0, |(lane, _, _)| lane.generation),
+        newer.map_or(0, |(_, sequence, _)| sequence),
+        newer.map_or(0, |(_, _, binding)| binding.reply_object)] {
+        crate::print_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
 }
 
 /// Persist recovery authority before a fallible restore. A stack handle can then disappear

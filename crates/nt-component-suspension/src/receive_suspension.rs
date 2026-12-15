@@ -262,7 +262,7 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
         }
     }
 
-    fn newer_nested_executions(
+    pub(crate) fn newer_nested_executions(
         &self,
         scope: &NestedExecutionScope,
     ) -> impl Iterator<Item = (LaneHandle, u64, LaneBinding)> + '_ {

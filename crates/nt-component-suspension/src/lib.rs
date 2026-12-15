@@ -124,7 +124,8 @@ pub use retained_child_dispatch::{
 mod retained_work;
 mod reserved_receive;
 mod ingress_receiver;
-pub use ingress_receiver::{NestedExecutionError, NestedExecutionIdentity, NestedExecutionScope};
+pub use ingress_receiver::{NestedExecutionError, NestedExecutionIdentity, NestedExecutionScope,
+    NestedRestoreCensus};
 pub use ingress_receiver::{CancelledStoppedCall, StoppedRouteError};
 mod reply_pool;
 mod root_reply_replacement;
