@@ -1587,7 +1587,14 @@ pub(crate) unsafe fn trace_pending_ticket_refusal(ticket: NestedRestoreTicket) {
         .get(ticket.index).and_then(Option::as_ref);
     let facts = pending_ticket_refusal_snapshot(ticket, row);
     let exact = row.filter(|_| facts.is_some());
-    print_str(b"[nested-ticket-refusal] n/index/gen/exact/route/dispatch/lane/gen/reply/phase/restore-step/held/claimed/child-work/root-queued=");
+    let service = crate::driver_launch::with_service_continuations(|services| [
+        u64::from(services.awaiting(ticket)),
+        u64::from(services.intercepted(ticket)),
+        u64::from(services.drivable().any(|key| key == ticket)),
+        u64::from(services.drivable_tails().any(|key| key == ticket)),
+        u64::from(services.settled(ticket)),
+    ]);
+    print_str(b"[nested-ticket-refusal] n/index/gen/exact/route/dispatch/lane/gen/reply/phase/restore-step/held/claimed/child-work/root-queued/service-await/intercept/drive/tail/settled=");
     for word in [n, ticket.index as u64, ticket.generation,
         u64::from(exact.is_some()), exact.map_or(0, |row| row.route.badge()),
         exact.map_or(0, |row| row.dispatch.epoch()),
@@ -1596,7 +1603,8 @@ pub(crate) unsafe fn trace_pending_ticket_refusal(ticket: NestedRestoreTicket) {
         exact.map_or(0, |row| row.reply),
         facts.map_or(0, |facts| facts[0]), facts.map_or(0, |facts| facts[1]),
         facts.map_or(0, |facts| facts[2]), facts.map_or(0, |facts| facts[3]),
-        facts.map_or(0, |facts| facts[4]), facts.map_or(0, |facts| facts[5])] {
+        facts.map_or(0, |facts| facts[4]), facts.map_or(0, |facts| facts[5]),
+        service[0], service[1], service[2], service[3], service[4]] {
         crate::print_u64(word); print_str(b"/");
     }
     print_str(b"\n");

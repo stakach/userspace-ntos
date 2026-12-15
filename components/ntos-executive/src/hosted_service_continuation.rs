@@ -77,6 +77,19 @@ pub(crate) enum ServiceDelivery {
 }
 
 impl ServiceStep {
+    /// Diagnostic family only. The retained row still owns the step and its Reply.
+    fn trace_kind(&self) -> u64 {
+        match self {
+            Self::ZwUnloadDriver(_) => 1,
+            Self::ZwLoadDriver(_) => 2,
+            Self::ZwLoadTerminal(_) => 3,
+            Self::ProviderExport(_) => 4,
+            Self::WddmBridge(_) => 5,
+            Self::ProviderCallback(_) => 6,
+            Self::ConnectSubmit(_) => 7,
+        }
+    }
+
     /// A second continuation cannot be retried recursively on its own uncertain result.
     /// Both supported steps carry a slot reserved before their first native effect.
     unsafe fn quarantine_refused(
@@ -886,6 +899,7 @@ impl KeptPump {
             return ServiceRegistration::Refused(fence_with_parent(pump, parent, b"parent"), step);
         }
         let ticket = parent.ticket();
+        let step_kind = step.trace_kind();
         let Some(reservation) = slot.take() else {
             if wall {
                 services().quarantine_key(ticket);
@@ -896,6 +910,7 @@ impl KeptPump {
         };
         match services().register_reserved(reservation, ticket, parent, step, pump) {
             Ok(()) => {
+                trace_kept_service(b"registered", ticket, step_kind, 0);
                 trace(b"registered", ticket);
                 ServiceRegistration::Registered
             }
@@ -1196,11 +1211,21 @@ unsafe fn drive_kept_pumps() -> Option<usize> {
         if keys.try_reserve(services().drivable().count()).is_err() { return None; }
         keys.extend(services().drivable());
         for key in keys {
+            let mut progress_kind = 0;
             let settled = nt_component_suspension::drive_one(
                 &mut (), |_| services(), key,
-                |pump| retry(pump),
+                |pump| {
+                    let progress = retry(pump);
+                    progress_kind = match &progress {
+                        PumpProgress::Unfinished(_) => 1,
+                        PumpProgress::Finished(_) => 2,
+                        PumpProgress::Fenced(_) => 3,
+                    };
+                    progress
+                },
                 |step, result| finish_kept_service_step(key, step, result),
             );
+            trace_kept_service(b"drive", key, progress_kind, u64::from(settled.is_some()));
             let Some(SettledParent { key, parent }) = settled else { continue };
             finished += 1;
             if nested::finish_service_await(parent).is_err() {
@@ -1208,6 +1233,7 @@ unsafe fn drive_kept_pumps() -> Option<usize> {
             } else {
                 trace(b"settled", key);
             }
+            clear_kept_service_sample(key);
         }
     }
     Some(finished)
@@ -1418,4 +1444,43 @@ fn trace(stage: &[u8], ticket: nested::NestedRestoreTicket) {
     print_str(b" lane=");
     print_u64(ticket.identity().dispatch().lane().index as u64);
     print_str(b"\n");
+}
+
+/// Sample the exact service key, family at registration, and kept-pump result at root.
+/// A sampled drive is observation only: it cannot authorize a restore or Reply.
+static mut DRIVE_SAMPLES: [Option<(nested::NestedRestoreTicket, u64)>; 32] = [None; 32];
+fn trace_kept_service(stage: &[u8], ticket: nested::NestedRestoreTicket, value: u64, settled: u64) {
+    // Keep a bounded count per exact live ticket. A global power-of-two counter could omit
+    // the stalled row whenever another drivable service alternates with it.
+    static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+    let n = if stage == b"drive" {
+        let rows = unsafe { &mut *core::ptr::addr_of_mut!(DRIVE_SAMPLES) };
+        let slot = rows.iter().position(|row| row.as_ref().is_some_and(|(key, _)| *key == ticket))
+            .or_else(|| rows.iter().position(Option::is_none));
+        let n = if let Some(slot) = slot {
+            let row = &mut rows[slot];
+            let n = (*row).map_or(0, |(_, count)| count) + 1;
+            *row = Some((ticket, n));
+            n
+        } else { OVERFLOW.fetch_add(1, Ordering::Relaxed) + 1 };
+        if n > 32 && !n.is_power_of_two() { return; }
+        n
+    } else { 0 };
+    let identity = ticket.identity();
+    let (index, generation) = ticket.trace_selector();
+    print_str(b"[kept-service] stage/n/index/gen/route/epoch/lane/lane-gen/value/settled=");
+    print_str(stage);
+    for word in [n, index as u64, generation, identity.route().badge(),
+        identity.dispatch().epoch(), identity.dispatch().lane().index as u64,
+        identity.dispatch().lane().generation, value, settled] {
+        print_str(b"/"); print_u64(word);
+    }
+    print_str(b"\n");
+}
+
+fn clear_kept_service_sample(ticket: nested::NestedRestoreTicket) {
+    let rows = unsafe { &mut *core::ptr::addr_of_mut!(DRIVE_SAMPLES) };
+    if let Some(row) = rows.iter_mut().find(|row| row.as_ref().is_some_and(|(key, _)| *key == ticket)) {
+        *row = None;
+    }
 }
