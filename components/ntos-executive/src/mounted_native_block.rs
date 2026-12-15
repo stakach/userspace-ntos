@@ -1275,6 +1275,10 @@ static HOLDER_SETTLE_PROGRESS: AtomicU64 = AtomicU64::new(0);
 static HOLDER_VISIBLE_BEFORE_PUMP: AtomicU64 = AtomicU64::new(0);
 static HOLDER_OTHER_PUMP_BETWEEN: AtomicU64 = AtomicU64::new(0);
 static HOLDER_LAST_PUMP: AtomicU64 = AtomicU64::new(0);
+static HOLDER_GUARD_BUSY: AtomicU64 = AtomicU64::new(0);
+static HOLDER_STEP_NONE: AtomicU64 = AtomicU64::new(0);
+static HOLDER_CLAIM_MISS: AtomicU64 = AtomicU64::new(0);
+static HOLDER_DISPATCH_ZERO: AtomicU64 = AtomicU64::new(0);
 
 unsafe fn observe_holder_settle() {
     let pumps = IO_MANAGER_PUMPS.load(Ordering::Relaxed);
@@ -1296,18 +1300,31 @@ pub(super) fn print_background_holder_census() {
         print_u64(counter.load(Ordering::Relaxed));
     }
     print_str(b"\n");
+    print_str(b"[census] background-holder refusal guard-busy/step-none/claim-miss/dispatch-zero=");
+    for (index, counter) in [&HOLDER_GUARD_BUSY, &HOLDER_STEP_NONE,
+        &HOLDER_CLAIM_MISS, &HOLDER_DISPATCH_ZERO].into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_u64(counter.load(Ordering::Relaxed));
+    }
+    print_str(b"\n");
 }
 
 pub(super) unsafe fn service_background_holder() -> usize {
     use crate::outer_native_io::{background_holder_step, BackgroundHolderStep};
-    let Some(_guard) = NativeServiceGuard::enter() else { return 0; };
+    let Some(_guard) = NativeServiceGuard::enter() else {
+        HOLDER_GUARD_BUSY.fetch_add(1, Ordering::Relaxed);
+        return 0;
+    };
     match background_holder_step(
         (&*core::ptr::addr_of!(PENDING)).is_some(),
         pending_is_background(),
         crate::mounted_volume::mounted_sector_claimable() == Some(true),
         crate::writable_fs::native_snapshot_io::background_outer_io_queued(),
     ) {
-        BackgroundHolderStep::None => 0,
+        BackgroundHolderStep::None => {
+            HOLDER_STEP_NONE.fetch_add(1, Ordering::Relaxed);
+            0
+        }
         BackgroundHolderStep::Settle => {
             observe_holder_settle();
             let progress = poll_pending();
@@ -1318,8 +1335,13 @@ pub(super) unsafe fn service_background_holder() -> usize {
         BackgroundHolderStep::Enter => {
             let Some(route) = native_disk_relation::native_storage_route() else { return 0; };
             let Some(claim) = crate::writable_fs::native_snapshot_io::claim_background_snapshot_io()
-            else { return 0; };
-            dispatch_claim(route, WorkClaim::Snapshot(claim), None).progress()
+            else {
+                HOLDER_CLAIM_MISS.fetch_add(1, Ordering::Relaxed);
+                return 0;
+            };
+            let progress = dispatch_claim(route, WorkClaim::Snapshot(claim), None).progress();
+            if progress == 0 { HOLDER_DISPATCH_ZERO.fetch_add(1, Ordering::Relaxed); }
+            progress
         }
     }
 }
