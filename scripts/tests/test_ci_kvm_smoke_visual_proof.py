@@ -1381,6 +1381,26 @@ class VisualProofTests(unittest.TestCase):
                              hashlib.sha256(image.read_bytes()).hexdigest())
 
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_moved_ver_console_keeps_command_and_result_in_one_frame(self):
+        # KVM 49670491679 boot 1 visibly returned from ver. Full-frame OCR
+        # joined a desktop glyph to Microsoft and rejected the exact result.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "ver_moved_49670491679.ppm.gz")
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "ver.ppm"
+            image.write_bytes(gzip.decompress(fixture.read_bytes()))
+            digest = "cf82f6b32e51c7b5fb2a0c4429f26558e6cb9bc02fa3429b69eeb84d739ed7b3"
+            self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+            proof = prove_ver_result(image)
+            self.assertTrue(proof.passed, proof.ocr_text)
+            self.assertEqual(proof.image_sha256, digest)
+            ready = Path(directory) / "ready.ppm"
+            ready.write_bytes(gzip.decompress((Path(__file__).parent / "fixtures" /
+                "foreground_console_overlapped_49670491679" / "ready.ppm.gz").read_bytes()))
+            self.assertFalse(prove_ver_result(ready).passed,
+                             "a ready prompt alone cannot satisfy the ver result")
+
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
     def test_saved_top_left_ready_console_proves_prompt(self):
         # KVM 47527280586 probe 15 has a real foreground ready console whose
         # title and banner are above the older fallback crop. The CI runner's

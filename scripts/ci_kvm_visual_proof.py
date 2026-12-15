@@ -1252,8 +1252,35 @@ def prove_pointer_masked_command_prompt_search_result(
 
 def prove_ver_result(image):
     """Require the typed command and its response in the final original PPM."""
-    return _prove_image(image, contains_ver_result,
-                        "typed ver and response not both visible")
+    proof = _prove_image(image, contains_ver_result,
+                         "typed ver and response not both visible")
+    if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
+        return proof
+    transcript = proof.ocr_text
+    for crop in _title_anchored_console_crops(image):
+        try:
+            frame = crop_ppm(image, *crop)
+            result = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11"],
+                input=frame, capture_output=True, timeout=20, check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            return VisualProof(False, transcript, f"ver crop OCR unavailable: {error}",
+                               proof.image_name, proof.image_sha256, fatal=True)
+        foreground = (result.stdout.decode("utf-8", errors="replace")
+                      if isinstance(result.stdout, bytes) else result.stdout)
+        transcript += f"\nver crop {crop}:\n" + foreground
+        if result.returncode != 0:
+            stderr = (result.stderr.decode("utf-8", errors="replace")
+                      if isinstance(result.stderr, bytes) else result.stderr)
+            return VisualProof(False, transcript,
+                               f"ver crop OCR failed ({result.returncode}): {stderr.strip()}",
+                               proof.image_name, proof.image_sha256, fatal=True)
+        if contains_ver_result(foreground):
+            return VisualProof(True, transcript, image_name=proof.image_name,
+                               image_sha256=proof.image_sha256)
+    return VisualProof(False, transcript, proof.error,
+                       proof.image_name, proof.image_sha256)
 
 
 def prove_readonly_attribute(image, name, *, readonly):
