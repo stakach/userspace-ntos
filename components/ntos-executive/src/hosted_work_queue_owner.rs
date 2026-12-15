@@ -974,6 +974,7 @@ unsafe fn retain_result(
     }
     // Put back Parked, a pump the root can never select or drive would own the root for good.
     if let Some(cause) = QuarantineCause::undrivable(&pump) {
+        pump.trace_queued_callback_returned(selector.claim.sequence);
         if matches!(cause, QuarantineCause::Unresumable) {
             trace_unresumable_pump(&pump);
         }

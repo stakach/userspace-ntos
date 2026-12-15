@@ -428,6 +428,70 @@ impl RetryRefusalOwner {
 }
 
 impl HostedPumpRestore {
+    /// Bounded read-only receipt when a resumed queued callback returns an undrivable pump.
+    /// The returned wait can differ from the wait whose ACK authorized this resume.
+    pub(crate) fn trace_queued_callback_returned(&self, sequence: u64) {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 16 && !n.is_power_of_two() { return; }
+        let (variant, held) = match self {
+            Self::Restored(_) => (1, None),
+            Self::Unattributed(_) => (2, None),
+            Self::WallRetained { .. } => (3, None),
+            Self::ChildWorkReady { .. } => (4, None),
+            Self::ChildWorkQuarantined { .. } => (5, None),
+            Self::ChildWorkPending(_) => (6, None),
+            Self::Retained { .. } => (7, None),
+            Self::SchedulerYieldRetained(_) => (8, None),
+            Self::ParkedDispatchWait(pending) => (9, Some((&pending.entered, pending.wait))),
+            Self::NestedAcknowledgedWait(pending) =>
+                (10, Some((&pending.entered, pending.wait))),
+        };
+        print_str(b"[queued-callback-returned] sample/sequence/variant/saved-child-id/retry/awaits/owned-wait/held-route/epoch/lane/gen/reply/token/entry-route/channel-route/result-reply/channel-reply/saved-route/epoch/lane/gen/reply/token/result-flags/service-yield/nested-yield=");
+        for value in [n, sequence, variant, u64::from(self.child_work_identity().is_some()),
+            u64::from(self.retryable_continuation()), u64::from(self.awaiting_own_wake()),
+            u64::from(self.retained_service_wait())] {
+            print_u64(value); print_str(b"/");
+        }
+        if let Some((entered, wait)) = held {
+            let result = &entered.result;
+            let saved = result.service_wait_yield;
+            let flags = u64::from(result.reply_cap != 0)
+                | (u64::from(saved.is_some()) << 1)
+                | (u64::from(result.nested_acknowledged_wait_yield) << 2)
+                | (u64::from(result.receive_yield().is_some()) << 3)
+                | (u64::from(result.maintenance_yield.is_some()) << 4)
+                | (u64::from(result.nested_restore_yield.is_some()) << 5)
+                | (u64::from(result.nested_child_work.is_some()) << 6)
+                | (u64::from(result.nested_restore_quarantined.is_some()) << 7)
+                | (u64::from(result.scheduler_yielded) << 8)
+                | (u64::from(result.completed) << 9)
+                | (u64::from(result.callback_suspended) << 10)
+                | (u64::from(result.provider_wait_suspended()) << 11)
+                | (u64::from(result.lpc_wait_suspended) << 12);
+            for value in [wait.route.badge(), wait.dispatch.epoch(),
+                u64::from(wait.dispatch.lane().index), wait.dispatch.lane().generation,
+                wait.reply, wait.token,
+                entered.route.map_or(0, |route| route.badge()),
+                entered.channel.ingress_route.map_or(0, |route| route.badge()),
+                result.reply_cap, entered.channel.reply_cap,
+                saved.map_or(0, |saved| saved.route.badge()),
+                saved.map_or(0, |saved| saved.dispatch.epoch()),
+                saved.map_or(0, |saved| u64::from(saved.dispatch.lane().index)),
+                saved.map_or(0, |saved| saved.dispatch.lane().generation),
+                saved.map_or(0, |saved| saved.reply),
+                saved.map_or(0, |saved| saved.token),
+                flags, u64::from(result.is_service_wait_yield()),
+                u64::from(result.is_nested_acknowledged_wait_yield())] {
+                print_u64(value); print_str(b"/");
+            }
+        }
+        print_str(b"\n");
+        if let Self::ChildWorkPending(pending) = self {
+            trace_child_pending_receipt(n, 3, 0, pending);
+        }
+    }
+
     /// Classify why a retry of this retained continuation was refused. Read-only.
     pub(crate) unsafe fn retry_refusal_owner(&self) -> RetryRefusalOwner {
         use crate::spawn_hosts::shared_ingress::owner::runtime;

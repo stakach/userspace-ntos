@@ -397,6 +397,7 @@ pub mod component_scheduler {
     pub static PARKED_WAIT_READY: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
     impl HostedPumpRestore {
+        pub fn trace_queued_callback_returned(&self, _: u64) {}
         pub fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
             match self {
                 Self::ChildWorkReady { identity, .. }
