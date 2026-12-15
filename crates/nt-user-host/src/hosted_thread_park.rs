@@ -1,14 +1,16 @@
 //! Root-owned record of hosted threads parked on retained wait Replies.
 //!
-//! A badge records the current wait state for diagnostics and the ordinary
-//! executor census. It does not identify a physical caller across reuse.
+//! A badge supports diagnostics. The ordinary executor census requires the
+//! exact process and thread activation so a reused badge cannot prove a park.
 
+use crate::provider_logical_caller::ProviderLogicalCaller;
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy)]
 struct ThreadWaitPark {
     badge: u64,
     site: Option<&'static core::panic::Location<'static>>,
+    caller: Option<ProviderLogicalCaller>,
 }
 
 pub struct ThreadWaitParkTable {
@@ -43,6 +45,13 @@ impl ThreadWaitParkTable {
             .any(|entry| entry.site.is_some() && entry.badge == badge)
     }
 
+    /// A fresh caller only proves a park for the same process and thread activation.
+    pub fn contains_exact(&self, caller: Option<ProviderLogicalCaller>) -> bool {
+        caller.is_some_and(|caller| self.entries.iter().any(|entry| {
+            entry.site.is_some() && entry.badge == caller.badge() && entry.caller == Some(caller)
+        }))
+    }
+
     pub fn site(&self, badge: u64) -> Option<&'static core::panic::Location<'static>> {
         self.entries
             .iter()
@@ -50,14 +59,27 @@ impl ThreadWaitParkTable {
             .and_then(|entry| entry.site)
     }
 
-    pub fn park(&mut self, badge: u64, site: &'static core::panic::Location<'static>) {
-        if self.contains(badge) {
+    pub fn park_with_caller(
+        &mut self,
+        badge: u64,
+        caller: Option<ProviderLogicalCaller>,
+        site: &'static core::panic::Location<'static>,
+    ) {
+        let caller = caller.filter(|caller| caller.badge() == badge);
+        if let Some(slot) = self.entries.iter_mut()
+            .find(|slot| slot.site.is_some() && slot.badge == badge)
+        {
+            if slot.caller != caller {
+                slot.caller = caller;
+                slot.site = Some(site);
+            }
             return;
         }
         if let Some(slot) = self.entries.iter_mut().find(|slot| slot.site.is_none()) {
             *slot = ThreadWaitPark {
                 badge,
                 site: Some(site),
+                caller,
             };
             return;
         }
@@ -71,6 +93,7 @@ impl ThreadWaitParkTable {
         self.entries.push(ThreadWaitPark {
             badge,
             site: Some(site),
+            caller,
         });
     }
 
@@ -99,10 +122,14 @@ impl ThreadWaitParkTable {
 #[cfg(test)]
 mod tests {
     use super::{ThreadWaitPark, ThreadWaitParkTable};
+    use crate::process_identity::{ProcessGeneration, ProcessIdentity};
+    use crate::provider_logical_caller::ProviderLogicalCaller;
+    use crate::thread_binding::ThreadBinding;
+    use nt_process::ProcessManager;
 
     #[track_caller]
     fn park(table: &mut ThreadWaitParkTable, badge: u64) {
-        table.park(badge, core::panic::Location::caller());
+        table.park_with_caller(badge, None, core::panic::Location::caller());
     }
 
     #[test]
@@ -125,10 +152,7 @@ mod tests {
 
     #[test]
     fn distinct_upper_badges_do_not_share_a_park_record() {
-        assert_eq!(
-            core::mem::size_of::<ThreadWaitPark>(),
-            2 * core::mem::size_of::<u64>()
-        );
+        assert!(core::mem::size_of::<ThreadWaitPark>() <= 128);
         let mut table = ThreadWaitParkTable::new();
         park(&mut table, u64::MAX - 1);
         assert!(table.contains(u64::MAX - 1));
@@ -137,5 +161,38 @@ mod tests {
         assert_eq!(table.stats().0, 2);
         table.clear(u64::MAX - 1);
         assert!(table.contains(u64::MAX));
+    }
+
+    #[test]
+    fn reused_badge_cannot_prove_another_thread_activation_is_parked() {
+        let mut pm = ProcessManager::new();
+        let pid = pm.create_process("park.exe", None, None);
+        pm.create_thread(pid, 0x1000, 0, false).unwrap();
+        let tid = pm.create_thread(pid, 0x1000, 0, false).unwrap();
+        let binding = ThreadBinding {
+            pi: 2,
+            process: ProcessIdentity { pid, generation: ProcessGeneration::Hosted(3) },
+            tid: u64::from(tid),
+            badge: 41,
+            role: (),
+            tcb: 8,
+            reservations: None,
+        };
+        let first = ProviderLogicalCaller::capture(binding, pm.thread_lifetime(tid).unwrap()).unwrap();
+        let mut table = ThreadWaitParkTable::new();
+        table.park_with_caller(first.badge(), Some(first), core::panic::Location::caller());
+        assert!(table.contains_exact(Some(first)));
+
+        pm.terminate_thread(tid, 0).unwrap();
+        let plan = pm.prepare_thread_activation(tid, 0x2000, 0, false, 0x3000, 0, false).unwrap();
+        pm.commit_thread_activation(plan).unwrap();
+        let reused = ProviderLogicalCaller::capture(binding, pm.thread_lifetime(tid).unwrap()).unwrap();
+        assert_ne!(first, reused);
+        assert!(!table.contains_exact(Some(reused)));
+        assert!(!table.contains_exact(None));
+        table.park_with_caller(reused.badge(), Some(reused), core::panic::Location::caller());
+        assert!(!table.contains_exact(Some(first)));
+        assert!(table.contains_exact(Some(reused)));
+        assert_eq!(table.stats().0, 1);
     }
 }
