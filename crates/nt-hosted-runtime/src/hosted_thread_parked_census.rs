@@ -6,8 +6,7 @@ pub enum HostedThreadParkState {
     ReadyOrRunning,
     Waiting { parked: bool },
     Inactive,
-    /// Existing native behavior ignores a missing state. Treating it as a veto needs a
-    /// separately reproduced regression and native proof.
+    /// A live runtime thread without a PM state cannot prove that it parked.
     Unknown,
 }
 
@@ -17,8 +16,8 @@ pub struct HostedThreadParkedCensus {
     pub all_parked: bool,
 }
 
-/// Preserve the native census rule: only runnable or waiting threads are relevant.
-/// An overflowed snapshot is live but cannot establish that every relevant thread parked.
+/// A live runtime thread is relevant unless its state proves it inactive. Missing
+/// state or an overflowed snapshot cannot establish that every live thread parked.
 pub fn hosted_thread_parked_census(
     states: impl IntoIterator<Item = HostedThreadParkState>,
     overflow: bool,
@@ -37,7 +36,11 @@ pub fn hosted_thread_parked_census(
                     all_parked = false;
                 }
             }
-            HostedThreadParkState::Inactive | HostedThreadParkState::Unknown => {}
+            HostedThreadParkState::Unknown => {
+                relevant += 1;
+                all_parked = false;
+            }
+            HostedThreadParkState::Inactive => {}
         }
     }
     HostedThreadParkedCensus {
@@ -76,17 +79,20 @@ mod tests {
     }
 
     #[test]
-    fn unknown_alone_has_no_relevant_thread_but_does_not_veto_parked_waiter() {
+    fn unknown_only_live_thread_is_not_parked() {
         let unknown_only = hosted_thread_parked_census([State::Unknown], false);
-        assert!(!unknown_only.live);
+        assert!(unknown_only.live);
         assert!(!unknown_only.all_parked);
+    }
 
-        let with_parked_waiter = hosted_thread_parked_census(
-            [State::Unknown, State::Waiting { parked: true }],
+    #[test]
+    fn unknown_thread_state_vetoes_parked_owner() {
+        let census = hosted_thread_parked_census(
+            [State::Waiting { parked: true }, State::Unknown],
             false,
         );
-        assert!(with_parked_waiter.live);
-        assert!(with_parked_waiter.all_parked);
+        assert!(census.live);
+        assert!(!census.all_parked, "missing PM state cannot prove every thread parked");
     }
 
     #[test]
