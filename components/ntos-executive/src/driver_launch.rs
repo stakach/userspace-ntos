@@ -73236,13 +73236,32 @@ pub(crate) unsafe fn provider_section_target_dispatch_ready(
 }
 
 pub(crate) unsafe fn redrive_nested_win32k_source_work(handler: *mut ExecNtHandler) -> bool {
-    let ioctl = hosted_kernel_win32k_source_ioctl::nested_work_ready()
+    let ioctl_ready = hosted_kernel_win32k_source_ioctl::nested_work_ready();
+    let ioctl = ioctl_ready
         && hosted_kernel_win32k_source_ioctl::redrive_nested_ready(handler);
-    let pnp = hosted_kernel_win32k_source_pnp::nested_work_ready()
+    let pnp_ready = hosted_kernel_win32k_source_pnp::nested_work_ready();
+    let pnp = pnp_ready
         && hosted_kernel_win32k_source_pnp::redrive_nested_ready(handler);
-    let fsd = hosted_kernel_win32k_source_fsd::nested_work_ready()
+    let fsd_ready = hosted_kernel_win32k_source_fsd::nested_work_ready();
+    let fsd = fsd_ready
         && hosted_kernel_win32k_source_fsd::redrive_nested_ready(handler);
-    ioctl || pnp || fsd
+    let progressed = ioctl || pnp || fsd;
+    if !progressed {
+        static SAMPLES: AtomicU64 = AtomicU64::new(0);
+        if SAMPLES.fetch_add(1, Ordering::Relaxed) < 16 {
+            let ready = u64::from(ioctl_ready) | (u64::from(pnp_ready) << 1)
+                | (u64::from(fsd_ready) << 2);
+            print_str(b"[nested-source-no-progress] ready/ioctl/pnp/fsd=");
+            print_u64(ready); print_str(b"/");
+            print_hex_u64(hosted_kernel_win32k_source_ioctl::nested_probe_bits());
+            print_str(b"/");
+            print_hex_u64(hosted_kernel_win32k_source_pnp::nested_probe_bits());
+            print_str(b"/");
+            print_hex_u64(hosted_kernel_win32k_source_fsd::nested_probe_bits());
+            print_str(b"\n");
+        }
+    }
+    progressed
 }
 
 pub(crate) unsafe fn win32k_source_ioctl_inline_terminal(
