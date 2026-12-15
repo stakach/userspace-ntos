@@ -2500,13 +2500,6 @@ unsafe fn provider_wait_admit_with_transfer(
         return RetainedWaitAdmission::RefusedNoEffect;
     };
     let wait_id = pending.request.header.wait_id;
-    for object in pending.request.objects.iter()
-        .take(pending.request.header.object_count as usize)
-    {
-        if object.object_type == nt_provider_wait::ProviderWaitObjectType::Mutant as u32 {
-            crate::provider_dispatcher_backend::trace_sync_wait_admission(owner, *object, wait_id);
-        }
-    }
     clear_winlogon_gui_wait_state(&pending);
     trace_winlogon_gui_wait("request", &pending);
     let sequence = next_dispatcher_wait_sequence();

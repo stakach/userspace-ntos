@@ -2038,19 +2038,39 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
 /// still be in capture or have been refused before it became an admitted Work row.
 pub(crate) unsafe fn trace_present_work() {
     use core::fmt::Write;
-    let mut rows = (&*core::ptr::addr_of!(WORK)).iter().flatten()
-        .filter(|work| work.code == nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT);
+    let mut rows = (&*core::ptr::addr_of!(WORK)).iter().enumerate()
+        .filter_map(|(index, row)| row.as_ref().map(|work| (index, work)))
+        .filter(|(_, work)| work.code == nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT);
     let first = rows.next();
     let count = usize::from(first.is_some()) + rows.count();
-    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let mut record = nt_printf::record::RecordBuffer::<1024>::new();
     let _ = write!(record, "[present-work] admitted-live={}", count);
-    if let Some(work) = first {
+    if let Some((index, work)) = first {
         let lane = work.dispatch.lane();
         let _ = write!(record,
             " lane={}/{} epoch={} reply={} token={} entered={} pending={} terminal={:?} reply-acked={} terminal-acked={} handoff-pending={} indeterminate={}",
             lane.index, lane.generation, work.dispatch.epoch(), work.reply, work.token,
             work.entered, work.pending, work.terminal, work.reply_acked, work.terminal_acknowledged,
             work.awaiting_page_handoff, work.indeterminate);
+        let target_device = work.target.device_id().raw();
+        let target_instance = hosted_driver_device_route_by_device_id(target_device)
+            .map(|(instance, _, _)| instance);
+        let provider_instance = target_instance.map(|instance|
+            hosted_provider_dispatch_route_for_instance(instance)
+                .map_or(instance, |route| route.provider_instance));
+        let primary = provider_instance.and_then(hosted_ingress_sources::primary_route);
+        let readiness = primary.map(|route| runtime::local_admission_readiness(route));
+        let wait = crate::win32k_glue::ServiceWaitYield {
+            route: work.route, dispatch: work.dispatch,
+            reply: work.reply, token: work.token,
+        };
+        let _ = write!(record,
+            " device={} target-instance={:?} provider-instance={:?} primary={:?} readiness={:?} target-ready={} parent-retained={} pending-resumed={} executing={}",
+            target_device, target_instance, provider_instance, primary, readiness,
+            target_dispatch_ready(work.target.device_id()),
+            runtime::nested::source_ioctl_parent_retained(),
+            crate::service_sec_image::kernel_provider_activation::pending_resumed_wait(wait),
+            (&*core::ptr::addr_of!(EXECUTING)).contains(&index));
     }
     let _ = writeln!(record);
     sel4_rt::print_record(record.bytes());
