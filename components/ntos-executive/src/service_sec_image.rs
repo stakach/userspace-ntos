@@ -16264,6 +16264,33 @@ fn trace_retained_settlement_wait(
     print_str(b"\n");
 }
 
+/// The queued callback may be retained below a different AddDevice root turn. Record that
+/// turn's reservation, not only the published boolean, so a later parked receive can be
+/// attributed to the exact live owner.
+fn trace_retained_add_device_owner(
+    handler: &ExecNtHandler, owner: Option<RootAddDeviceOwner>,
+) {
+    let Some(owner) = owner else { return; };
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let (kind, reservation) = match owner {
+        RootAddDeviceOwner::DriverStart(reservation) => (1, reservation),
+        RootAddDeviceOwner::PnpRebalance(reservation) => (2, reservation),
+    };
+    print_str(b"[retained-add-device-owner] n/kind/slot/gen/exact/parked/queued-unsettled=");
+    for word in [n, kind, reservation.slot() as u64,
+        reservation.diagnostic_generation(),
+        u64::from(root_add_device_owner_exact_present(handler, owner)),
+        u64::from(root_add_device_still_parked(handler, owner)),
+        u64::from(unsafe { crate::driver_launch::unsettled_queued_callback() })] {
+        print_u64(word); print_str(b"/");
+    }
+    print_str(b" owner=");
+    print_root_add_device_owner(handler, owner);
+    print_str(b"\n");
+}
+
 unsafe fn service_parked_queued_callback_notification(
     badge: u64,
 ) -> Result<(), nt_status::NtStatus> {

@@ -739,6 +739,7 @@ pub(super) unsafe fn wait_retained_settlement(
         add_device, queued_turn,
         can_park, awaits, crate::driver_launch::scheduler_service_epoch(),
     );
+    trace_retained_add_device_owner(nt_handler, ingress.parked_turns.add_device());
     if can_park {
         return park_queued_callback_root_receive(
             msg, ingress, nt_handler, exit, root_event_consumed, retry,

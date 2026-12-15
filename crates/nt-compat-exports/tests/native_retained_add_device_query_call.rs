@@ -112,6 +112,7 @@ static LOCAL: Local = Local { reply_main_slot: AtomicU64::new(QUERY_REPLY) };
 fn local() -> &'static Local { &LOCAL }
 
 fn trace_retained_settlement_wait(_: bool, _: bool, _: bool, _: bool, _: u64) {}
+fn trace_retained_add_device_owner(_: &ExecNtHandler, _: Option<&()>) {}
 fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool { false }
 unsafe fn park_queued_callback_root_receive(
     _: &mut Message, _: &mut Ingress, _: &mut ExecNtHandler,

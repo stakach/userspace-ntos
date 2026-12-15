@@ -1545,6 +1545,63 @@ pub(crate) unsafe fn pending_ticket(ticket: NestedRestoreTicket) -> bool {
         })
 }
 
+/// Diagnostic facts for one authenticated refused restore. Zero is reserved for an absent or
+/// changed ticket; these values never grant permission to retry a physical effect.
+fn pending_ticket_refusal_snapshot(
+    ticket: NestedRestoreTicket, parent: Option<&Parent>,
+) -> Option<[u64; 6]> {
+    let parent = parent.filter(|parent| ticket_matches(ticket, parent))?;
+    let phase = match parent.phase {
+        ParentPhase::Acquiring => 1,
+        ParentPhase::Parked => 2,
+        ParentPhase::RestorePending => 3,
+        ParentPhase::ServiceAwait => 4,
+        ParentPhase::RestoreAttempt => 5,
+        ParentPhase::AbortPending => 6,
+        ParentPhase::AbortAttempt => 7,
+        ParentPhase::Quarantined => 8,
+        ParentPhase::ReceiveParentRestored => 9,
+    };
+    let restore_step = match parent.physical.restore_step() {
+        Ok(RestoreStep::Canonical) => 1,
+        Ok(RestoreStep::Projection) => 2,
+        Ok(RestoreStep::ProjectionEntered) => 3,
+        Ok(RestoreStep::Release) => 4,
+        Ok(RestoreStep::UncertainRelease) => 5,
+        Ok(RestoreStep::Finalize) => 6,
+        Ok(RestoreStep::Done) => 7,
+        Err(_) => 8,
+    };
+    Some([phase, restore_step, u64::from(parent.physical.held()),
+        u64::from(parent.claimed_receive.is_some()),
+        u64::from(parent.child_work_retained), u64::from(parent.root_queued)])
+}
+
+/// A refused inner child restore can be ServiceAwait (no restore yet) or a retryable physical
+/// stage. Name the exact row and stage before assigning the next root wake cause.
+pub(crate) unsafe fn trace_pending_ticket_refusal(ticket: NestedRestoreTicket) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let row = (&*core::ptr::addr_of!(PARENTS))
+        .get(ticket.index).and_then(Option::as_ref);
+    let facts = pending_ticket_refusal_snapshot(ticket, row);
+    let exact = row.filter(|_| facts.is_some());
+    print_str(b"[nested-ticket-refusal] n/index/gen/exact/route/dispatch/lane/gen/reply/phase/restore-step/held/claimed/child-work/root-queued=");
+    for word in [n, ticket.index as u64, ticket.generation,
+        u64::from(exact.is_some()), exact.map_or(0, |row| row.route.badge()),
+        exact.map_or(0, |row| row.dispatch.epoch()),
+        exact.map_or(0, |row| u64::from(row.dispatch.lane().index)),
+        exact.map_or(0, |row| row.dispatch.lane().generation),
+        exact.map_or(0, |row| row.reply),
+        facts.map_or(0, |facts| facts[0]), facts.map_or(0, |facts| facts[1]),
+        facts.map_or(0, |facts| facts[2]), facts.map_or(0, |facts| facts[3]),
+        facts.map_or(0, |facts| facts[4]), facts.map_or(0, |facts| facts[5])] {
+        crate::print_u64(word); print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
 /// Keep a parked parent for a service continuation (#420). No physical effect: the row keeps
 /// the Reply, scope and hold, and every restore is refused until [`finish_service_await`].
 pub(crate) unsafe fn await_service(handle: &ParkedParentHandle) -> Result<(), Error> {

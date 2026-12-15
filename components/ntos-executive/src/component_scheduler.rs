@@ -2147,6 +2147,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             Err(_) => {
                 pending.retryable = runtime::nested::pending_ticket(ticket);
                 if !pending.retryable { trace_connect_child_restore(3, &pending); }
+                runtime::nested::trace_pending_ticket_refusal(ticket);
                 trace_child_pending_reason(2, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
