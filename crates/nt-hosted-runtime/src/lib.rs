@@ -46,6 +46,10 @@ pub use root_gap_file_rpc::{GapFileRpcDispatch, GapFileRpcEntry, GapFileRpcGroup
     GapFileRpcIdentity, GapFileRpcRefusal, GapFileRpcRoute, GapFileRpcSnapshot,
     GapFileRpcTickets, GapFileRpcWallMarks, RootGapFileRpcLedger};
 mod setup_owner_census;
+mod hosted_thread_parked_census;
+pub use hosted_thread_parked_census::{
+    hosted_thread_parked_census, HostedThreadParkState, HostedThreadParkedCensus,
+};
 mod setup_registry_write_receipt;
 mod installer_fault_receipt;
 mod primary_alias_activation;
