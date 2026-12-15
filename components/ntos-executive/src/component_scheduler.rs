@@ -499,6 +499,18 @@ impl HostedPumpRestore {
         }
     }
 
+    /// Diagnostic receipt only: the AddDevice owner supplies the before/after stage.
+    /// It neither authenticates nor advances the retained child.
+    pub(crate) fn trace_add_device_child_pending(&self, stage: u64) {
+        let Self::ChildWorkPending(pending) = self else { return; };
+        static BEFORE: AtomicU64 = AtomicU64::new(0);
+        static AFTER: AtomicU64 = AtomicU64::new(0);
+        let count = if stage == 1 { &BEFORE } else { &AFTER };
+        let sample = count.fetch_add(1, Ordering::Relaxed) + 1;
+        if sample > 16 && !sample.is_power_of_two() { return; }
+        trace_child_pending_receipt(sample, stage, 0, pending);
+    }
+
     pub(super) fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
         let (channel, dispatch, reply_cap, retained_wait) = match self {
             Self::ChildWorkReady { result, channel, dispatch, .. } =>
@@ -1949,6 +1961,59 @@ fn trace_connect_child_restore(reason: u64, pending: &PendingChildWorkRestore) {
     print_str(b"\n");
 }
 
+/// Stage 1/2 brackets an AddDevice member turn; stage 3 names the retained
+/// scheduler branch. Reasons 1-6 are before receive, 7-8 are no-effect
+/// receive refusals, and 9-15 follow an entered receive.
+fn trace_child_pending_reason(reason: u64, pending: &PendingChildWorkRestore) {
+    if !pending.retryable { return; }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let sample = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    trace_child_pending_receipt(sample, 3, reason, pending);
+}
+
+fn trace_child_pending_receipt(
+    sample: u64, stage: u64, reason: u64, pending: &PendingChildWorkRestore,
+) {
+    let phase = if pending.awaits_root_service() { 1 }
+        else if !pending.inner_restored { 2 }
+        else if !pending.outer_restored { 3 }
+        else { 4 };
+    let mode = match pending.mode {
+        PendingReceiveMode::ChildWork => 0,
+        PendingReceiveMode::NestedRestore => 1,
+        PendingReceiveMode::SchedulerYield => 2,
+        PendingReceiveMode::SchedulerServiced => 3,
+    };
+    let inner = pending.inner_ticket.map(|ticket| ticket.trace_selector());
+    let outer = pending.parent.as_ref().map(|parent| parent.ticket().trace_selector());
+    let deferred = pending.deferred_running;
+    print_str(b"[child-pending-receipt] sample/stage/reason/phase/mode/inner/outer/retry/service-epoch/route/dispatch/lane/gen/result-reply/channel-reply/inner-ticket-index/gen/outer-ticket-index/gen/deferred-route/dispatch/lane/gen/completed/scheduler-yield/nested-child/nested-restore/service-wait=");
+    for value in [sample, stage, reason, phase, mode,
+        u64::from(pending.inner_restored), u64::from(pending.outer_restored),
+        u64::from(pending.retryable), pending.service_epoch.unwrap_or(0),
+        pending.channel.ingress_route.map_or(0, |route| route.badge()),
+        pending.dispatch.epoch(), u64::from(pending.dispatch.lane().index),
+        pending.dispatch.lane().generation, pending.result.reply_cap,
+        pending.channel.reply_cap,
+        inner.map_or(0, |(index, _)| index as u64),
+        inner.map_or(0, |(_, generation)| generation),
+        outer.map_or(0, |(index, _)| index as u64),
+        outer.map_or(0, |(_, generation)| generation),
+        deferred.map_or(0, |lane| lane.route.badge()),
+        deferred.map_or(0, |lane| lane.dispatch.epoch()),
+        deferred.map_or(0, |lane| u64::from(lane.dispatch.lane().index)),
+        deferred.map_or(0, |lane| lane.dispatch.lane().generation),
+        u64::from(pending.result.completed),
+        u64::from(pending.result.scheduler_yielded),
+        u64::from(pending.result.nested_child_work.is_some()),
+        u64::from(pending.result.nested_restore_yield.is_some()),
+        u64::from(pending.result.service_wait_yield.is_some())] {
+        print_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
 fn trace_connect_child_result(stage: u64, result: &crate::spawn_hosts::PumpResult) {
     if stage == 0 && result.scheduler_yielded {
         CONNECT_CHILD_YIELD_PROBE_REPLY.store(result.reply_cap, Ordering::Release);
@@ -2037,12 +2102,14 @@ unsafe fn defer_member_child_scheduler_service(
     if pending.retryable {
         pending.service_epoch = Some(scheduler_service_epoch());
     }
+    trace_child_pending_reason(13, &pending);
     HostedPumpRestore::ChildWorkPending(pending)
 }
 
 unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     if pending.awaits_root_service() {
+        trace_child_pending_reason(1, &pending);
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if pending.service_epoch.take().is_some() {
@@ -2080,6 +2147,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             Err(_) => {
                 pending.retryable = runtime::nested::pending_ticket(ticket);
                 if !pending.retryable { trace_connect_child_restore(3, &pending); }
+                trace_child_pending_reason(2, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
         }
@@ -2093,6 +2161,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 runtime::nested::pending_ticket(ticket)
             });
             if !pending.retryable { trace_connect_child_restore(4, &pending); }
+            trace_child_pending_reason(3, &pending);
             return HostedPumpRestore::ChildWorkPending(pending);
         }
         pending.outer_restored = true;
@@ -2144,6 +2213,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                     pending.deferred_running = other_running_lane(route);
                 }
                 trace_nested_child_receive_defer(&pending, route);
+                trace_child_pending_reason(4, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             nt_component_suspension::NestedChildReceiveDisposition::Refuse(_) => {
@@ -2166,6 +2236,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                     pending.deferred_running = other_running_lane(route);
                 }
                 trace_nested_child_receive_defer(&pending, route);
+                trace_child_pending_reason(5, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             Turn::Refuse => {
@@ -2181,6 +2252,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
     if crate::driver_launch::driver_thread_projection::exact_projection_blocked(
         route, pending.dispatch,
     ) {
+        trace_child_pending_reason(6, &pending);
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if crate::driver_launch::driver_thread_projection::enter(&pending.channel, pending.caller).is_err() {
@@ -2213,6 +2285,8 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 crate::spawn_hosts::ReceiveContinueError::BusyNoEffect
                 | crate::spawn_hosts::ReceiveContinueError::Refused(nt_process::STATUS_INSUFFICIENT_RESOURCES));
             if !pending.retryable { trace_connect_child_restore(8, &pending); }
+            trace_child_pending_reason(if matches!(error,
+                crate::spawn_hosts::ReceiveContinueError::BusyNoEffect) { 7 } else { 8 }, &pending);
             return HostedPumpRestore::ChildWorkPending(pending);
         }
     };
@@ -2241,6 +2315,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 pending.result = result;
                 pending.channel = channel;
                 if !pending.retryable { trace_connect_child_restore(19, &pending); }
+                trace_child_pending_reason(9, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             trace_connect_child_result(2, &result);
@@ -2254,6 +2329,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 pending.mode = PendingReceiveMode::SchedulerServiced;
                 pending.result = result;
                 pending.channel = channel;
+                trace_child_pending_reason(10, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             Err(_) => return retain_uncertain_receive(pending, result, channel, 17),
@@ -2279,6 +2355,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 pending.result = result;
                 pending.channel = channel;
                 pending.retryable = true;
+                trace_child_pending_reason(11, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             Err(crate::spawn_hosts::ReceiveContinueError::Refused(
@@ -2288,6 +2365,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 pending.result = result;
                 pending.channel = channel;
                 pending.retryable = true;
+                trace_child_pending_reason(12, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             Err(crate::spawn_hosts::ReceiveContinueError::Refused(_)) =>
@@ -2309,6 +2387,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         pending.result = result;
         pending.channel = channel;
         pending.retryable = true;
+        trace_child_pending_reason(14, &pending);
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if let Some(crate::spawn_hosts::NestedChildWorkState::Ready(_)) = result.nested_child_work {
@@ -2341,6 +2420,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         pending.result = result;
         pending.channel = channel;
         if !pending.retryable { trace_connect_child_restore(18, &pending); }
+        trace_child_pending_reason(15, &pending);
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if let Some(wait) = result.service_wait_yield {

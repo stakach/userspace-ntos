@@ -262,8 +262,12 @@ impl AddDevicePumpContinuation {
         if let Some(step) = member_step {
             use crate::service_sec_image::ProviderPumpStepTurn as StepTurn;
             let release = crate::executor::member_release_epoch();
+            step.pump.trace_add_device_child_pending(1);
             match crate::service_sec_image::run_add_device_step_turn(step) {
-                StepTurn::Ran(Ok(next)) => self.pump = Some(next),
+                StepTurn::Ran(Ok(next)) => {
+                    next.trace_add_device_child_pending(2);
+                    self.pump = Some(next);
+                }
                 StepTurn::Ran(Err((pump, step))) => {
                     self.restore_unrun_step(component_scheduler::ProviderPumpStep {
                         pump, step: Some(step),
