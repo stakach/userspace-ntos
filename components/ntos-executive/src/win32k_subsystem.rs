@@ -6401,6 +6401,7 @@ extern "win64" fn s_ke_wait_for_single_object(
 }
 
 static PROVIDER_WAIT_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static USERCRIT_HELD_WAIT_TRACES: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_WAIT_INVALID_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_WAIT_RESOLVE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PROCESS_INIT_EVENT_WAIT_TRACE_N: AtomicU64 = AtomicU64::new(0);
@@ -6697,6 +6698,67 @@ impl ProviderWaitAdmission {
     }
 }
 
+/// Diagnose a provider wait entered while this lane owns the pinned image's
+/// USER critical section. This is read-only and never grants wait or lock
+/// authority. The image-map check keeps the pinned RVA out of an absent map.
+unsafe fn trace_usercrit_held_wait(
+    wait_id: u64,
+    owner: nt_provider_wait::ProviderWaitOwner,
+    primitive: nt_provider_wait::ProviderWaitPrimitive,
+    bodies: &[u64],
+    admission: &ProviderWaitAdmission,
+    timeout_kind: nt_provider_wait::ProviderWaitTimeoutKind,
+    timeout_100ns: i64,
+) {
+    let image_owner = WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire);
+    let ethread = current_ethread();
+    if image_owner == 0 || ethread == 0 {
+        return;
+    }
+    const USER_CRIT_RVA: u64 = 0x23c120;
+    let lock = WIN32K_CODE_VA + USER_CRIT_RVA;
+    let current_owner = core::ptr::read_volatile((lock + 8) as *const u64);
+    let recursion = core::ptr::read_volatile((lock + 16) as *const u32);
+    if WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire) != image_owner
+        || current_owner != ethread || recursion == 0
+    {
+        return;
+    }
+    let ordinal = USERCRIT_HELD_WAIT_TRACES.fetch_add(1, Ordering::Relaxed);
+    if ordinal >= 2048 {
+        return;
+    }
+    print_str(b"[usercrit-held-wait] n/wait/dispatch/ethread/recursion/primitive/count/timeout-kind/timeout-100ns=");
+    for (index, value) in [
+        ordinal + 1,
+        wait_id,
+        owner.dispatch_id,
+        ethread,
+        u64::from(recursion),
+        primitive as u64,
+        admission.count as u64,
+        timeout_kind as u64,
+        timeout_100ns as u64,
+    ].into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_u64(value);
+    }
+    for index in 0..admission.count {
+        let object = admission.objects[index];
+        print_str(b" object/body/type/id/gen=");
+        for value in [
+            bodies[index],
+            u64::from(object.object_type),
+            object.object_id,
+            object.object_generation,
+        ] {
+            print_str(b"/");
+            print_hex_u64(value);
+        }
+    }
+    print_str(b"\n");
+}
+
 unsafe fn provider_wait_backing_active(
     metadata: &mut ProviderMetadataGuard,
     body: u64,
@@ -6949,6 +7011,9 @@ unsafe fn provider_wait_rendezvous(
         print_str(b"[win32k-provider-wait-reject] resolve\n");
         return 0xC000_000Du32 as i32;
     };
+    trace_usercrit_held_wait(
+        wait_id, owner, primitive, bodies, &admission, timeout_kind, timeout_100ns,
+    );
     let page = provider_wait_page_for_current_lane();
     let mut request = nt_provider_wait::ProviderWaitRequest::empty();
     if let Err(error) = request
