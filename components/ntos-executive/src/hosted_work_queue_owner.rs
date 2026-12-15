@@ -737,8 +737,9 @@ pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootA
                 Some(QueuedCallbackRootAction::ResumeRecordedStep(selector)),
         component_scheduler::HostedPumpRestore::ChildWorkReady { .. } =>
             Some(QueuedCallbackRootAction::NeedsChild(selector)),
-        pump @ component_scheduler::HostedPumpRestore::ParkedDispatchWait(_)
-            if !pump.retryable_continuation() =>
+        pump @ (component_scheduler::HostedPumpRestore::ParkedDispatchWait(_)
+            | component_scheduler::HostedPumpRestore::NestedAcknowledgedWait(_))
+            if pump.retained_service_wait() && !pump.retryable_continuation() =>
                 Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)),
         pump if pump.retryable_continuation() =>
                 Some(QueuedCallbackRootAction::RetryRestore(selector)),

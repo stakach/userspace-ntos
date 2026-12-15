@@ -42,14 +42,25 @@ enum QueuedCallbackRootAction {
 }
 mod component_scheduler {
     #[derive(Clone, Copy)]
+    pub struct NestedWait { pub ready: bool, pub retained: bool }
+    #[derive(Clone, Copy)]
     pub enum HostedPumpRestore {
-        ParkedDispatchWait(()), ChildWorkReady { result: (), channel: (), dispatch: () }, Other,
+        ParkedDispatchWait(()), NestedAcknowledgedWait(NestedWait),
+        ChildWorkReady { result: (), channel: (), dispatch: () }, Other,
     }
     impl HostedPumpRestore {
-        pub fn retryable_continuation(&self) -> bool { false }
+        pub fn retryable_continuation(&self) -> bool {
+            matches!(self, Self::NestedAcknowledgedWait(NestedWait {
+                ready: true, retained: true,
+            }))
+        }
+        pub fn retained_service_wait(&self) -> bool {
+            matches!(self, Self::ParkedDispatchWait(())
+                | Self::NestedAcknowledgedWait(NestedWait { retained: true, .. }))
+        }
     }
 }
-use component_scheduler::HostedPumpRestore as Pump;
+use component_scheduler::{HostedPumpRestore as Pump, NestedWait};
 #[derive(Clone, Copy)]
 struct Continuation { pump: Pump }
 impl Continuation {
@@ -91,6 +102,22 @@ fn exact_parked_wait_has_service_action_without_restore_authority() {
             child_step: None, exact: true });
         assert_eq!(queued_callback_root_action(),
             Some(QueuedCallbackRootAction::ServiceOwnedWait(QueuedCallbackSelector(7))));
+        CLAIMS[0].as_mut().unwrap().continuation.pump =
+            Pump::NestedAcknowledgedWait(NestedWait { ready: false, retained: true });
+        assert_eq!(queued_callback_root_action(),
+            Some(QueuedCallbackRootAction::ServiceOwnedWait(QueuedCallbackSelector(7))),
+            "an exact nested service wait must keep its newer File child selectable");
+        CLAIMS[0].as_mut().unwrap().continuation.pump =
+            Pump::NestedAcknowledgedWait(NestedWait { ready: true, retained: true });
+        assert_eq!(queued_callback_root_action(),
+            Some(QueuedCallbackRootAction::RetryRestore(QueuedCallbackSelector(7))),
+            "only the ACKed wait with a next Call may retry its restore");
+        CLAIMS[0].as_mut().unwrap().continuation.pump =
+            Pump::NestedAcknowledgedWait(NestedWait { ready: false, retained: false });
+        assert_eq!(queued_callback_root_action(), None,
+            "a fenced nested wait must not be serviced or restored");
+        CLAIMS[0].as_mut().unwrap().continuation.pump =
+            Pump::NestedAcknowledgedWait(NestedWait { ready: false, retained: true });
         use std::sync::atomic::Ordering;
         DUE.store(false, Ordering::SeqCst);
         assert_eq!(service_queued_callback_owner_due_wait(QueuedCallbackSelector(7),
@@ -107,6 +134,10 @@ fn exact_parked_wait_has_service_action_without_restore_authority() {
         CLAIMS[0].as_mut().unwrap().exact = false;
         assert_eq!(queued_callback_root_action(), None,
             "an unauthenticated parked wait cannot service a foreign Reply");
+        CLAIMS[0].as_mut().unwrap().continuation.pump =
+            Pump::NestedAcknowledgedWait(NestedWait { ready: true, retained: true });
+        assert_eq!(queued_callback_root_action(), None,
+            "an unauthenticated ACK cannot restore a foreign Reply");
         assert_eq!(service_queued_callback_owner_due_wait(QueuedCallbackSelector(7),
             QueuedCallbackRootAction::ServiceOwnedWait(QueuedCallbackSelector(7))), 0);
     }

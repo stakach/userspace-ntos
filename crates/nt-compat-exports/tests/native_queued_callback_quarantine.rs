@@ -381,6 +381,7 @@ pub mod component_scheduler {
         /// The exact receive half and parent stay in this File-owned service wait.
         ParkedDispatchWait { ready: bool, identity: ChildWorkPhysicalIdentity,
             reply: u64, parent: Box<u64> },
+        NestedAcknowledgedWait(()),
         /// A child continuation whose retry is fenced for good: an identity, never retryable.
         ChildWorkUnretryable { identity: ChildWorkPhysicalIdentity, parent: Box<u64> },
         /// A member's scheduler yield retained under root's service epoch (#382 C').
@@ -420,7 +421,8 @@ pub mod component_scheduler {
                 if !PARKED_WAIT_READY.load(std::sync::atomic::Ordering::Relaxed))
         }
         pub fn retained_service_wait(&self) -> bool {
-            matches!(self, Self::ParkedDispatchWait { .. })
+            matches!(self, Self::ParkedDispatchWait { .. }
+                | Self::NestedAcknowledgedWait(_))
         }
     }
     /// What the next resume stops with instead of returning, when a case scripts it.
