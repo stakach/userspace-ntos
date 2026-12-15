@@ -2409,6 +2409,46 @@ pub(super) unsafe fn nested_probe_bits() -> u64 {
         | ((executing.len().min(255) as u64) << 24)
 }
 
+/// Read only the exact source rows when an unrelated queued callback is about to be
+/// quarantined for a nested child with no progress. A ready row may be held by its own
+/// Ps page or kernel job; the aggregate ready bit alone cannot certify uncertainty.
+pub(super) unsafe fn trace_nested_work_at_child_quarantine() {
+    let rows = &*core::ptr::addr_of!(WORK);
+    let executing = &*core::ptr::addr_of!(EXECUTING);
+    print_str(b"[nested-source-child-quarantine] rows/executing=");
+    print_u64(rows.len() as u64); print_str(b"/");
+    print_u64(executing.len() as u64); print_str(b"\n");
+    for (index, work) in rows.iter().enumerate().filter_map(|(index, row)|
+        row.as_ref().map(|work| (index, work)))
+        .filter(|(_, work)| work.ready_for_nested_step() || work.kernel_job_owner.is_some())
+        .take(8)
+    {
+        let wait = crate::win32k_glue::ServiceWaitYield {
+            route: work.route, dispatch: work.dispatch, reply: work.reply, token: work.token,
+        };
+        let selected_inline = work.unowned_inline_candidate()
+            && crate::service_sec_image::kernel_provider_activation::selected_inline_source_wait(wait)
+            && work.terminal.is_some();
+        let resumed_wait = crate::service_sec_image::kernel_provider_activation::pending_resumed_wait(wait);
+        let route = work.route.identity();
+        print_str(b"[nested-source-child-row] index/route-domain/route-gen/executor/lane/gen/epoch/reply/token/ready/executing/selected-inline/resumed-wait/job/page-handoff/entered/pending/terminal/terminal-ack/ack-receipt/reply-acked/resources-committed/indeterminate=");
+        for value in [index as u64, route.domain, route.domain_generation, route.executor,
+            work.dispatch.lane().index as u64, work.dispatch.lane().generation,
+            work.dispatch.epoch(), work.reply, work.token,
+            u64::from(work.ready_for_nested_step()),
+            u64::from(executing.contains(&index)), u64::from(selected_inline),
+            u64::from(resumed_wait), u64::from(work.kernel_job_owner.is_some()),
+            u64::from(work.awaiting_page_handoff), u64::from(work.entered),
+            u64::from(work.pending), u64::from(work.terminal.is_some()),
+            u64::from(work.terminal_acknowledged),
+            u64::from(work.terminal_ack_receipt.is_some()), u64::from(work.reply_acked),
+            u64::from(work.resources_committed), u64::from(work.indeterminate)] {
+            print_u64(value); print_str(b"/");
+        }
+        print_str(b"\n");
+    }
+}
+
 pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
     redrive_capture(handler) || redrive_one(handler, true)
 }

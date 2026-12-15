@@ -73236,6 +73236,10 @@ pub(crate) unsafe fn nested_win32k_source_work_ready() -> bool {
         || hosted_kernel_win32k_source_fsd::nested_work_ready()
 }
 
+pub(crate) unsafe fn trace_nested_source_work_at_child_quarantine() {
+    hosted_kernel_win32k_source_ioctl::trace_nested_work_at_child_quarantine();
+}
+
 pub(crate) unsafe fn provider_section_target_dispatch_ready(
     device_id: nt_io_manager::DeviceId,
 ) -> bool {

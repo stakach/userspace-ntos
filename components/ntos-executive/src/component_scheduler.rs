@@ -1837,6 +1837,9 @@ fn trace_connect_child_quarantine(reason: u64) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     if !crate::driver_launch::hosted_connect_pending_reply_published()
         || COUNT.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
+    if reason == 1 {
+        unsafe { crate::driver_launch::trace_nested_source_work_at_child_quarantine(); }
+    }
     print_str(b"[connect-child-quarantine] reason=");
     print_u64(reason); print_str(b"\n");
 }
