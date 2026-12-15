@@ -3243,12 +3243,9 @@ pub(crate) static W32_DISPATCH_TRACE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static W32_ASSERT_LOG: AtomicU64 = AtomicU64::new(0);
 /// BATCH 43: latched when winlogon crosses its win32k NtUserGetClassInfo class-call-proc wall and
 /// creates its SAS window (first NtUserCreateWindowEx 0x1077 SUCCESS) — the proven interactive
-/// milestone. Drives the `exec_winlogon_sas_window` gate spec + the milestone park/quiesce.
+/// milestone. Drives the `exec_winlogon_sas_window` gate spec and per-thread frontier
+/// containment; the ordinary parked census decides quiescence.
 pub(crate) static WINLOGON_SAS_MILESTONE: AtomicU64 = AtomicU64::new(0);
-/// Winlogon's main thread is parked on the anonymous rpcrt4 server-ready event while a hosted
-/// winlogon worker is still able to signal it. This is not process quiescence: the worker owns the
-/// forward-progress edge. Cleared when the main thread is woken and produces its next event.
-pub(crate) static WINLOGON_MAIN_EVENT_WAIT_PARKED: AtomicU64 = AtomicU64::new(0);
 /// Set (=1) when winlogon has crossed the WHOLE of InitializeSAS + WinMain's post-SAS setup and
 /// entered its SAS message loop — the first `UserGetMessage`/`UserPeekMessage` (SSN 0x1006/0x1001)
 /// AFTER the SAS milestone, i.e. `WinMain`'s `while (GetMessageW(&Msg, SASWindow, …))`
@@ -18649,6 +18646,13 @@ fn keyed_waiter_table_stats() -> (usize, usize, usize, u64, u64) {
 
 fn keyed_release_waiter_table_stats() -> (usize, usize, usize, u64, u64) {
     unsafe { (&*core::ptr::addr_of!(KEYED_RELEASE_WAITERS)).stats() }
+}
+
+fn keyed_wait_reconciliation_outstanding() -> bool {
+    unsafe {
+        (&*core::ptr::addr_of!(KEYED_WAITERS)).has_retained_reply()
+            || (&*core::ptr::addr_of!(KEYED_RELEASE_WAITERS)).has_retained_reply()
+    }
 }
 
 fn keyed_waiter_len() -> usize {

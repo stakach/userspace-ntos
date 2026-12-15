@@ -62,12 +62,9 @@ pub(super) unsafe fn syscall_tail(
         return ControlFlow::Break(Turn::Next);
     }
     if !sc.handled {
-        // ★ BATCH 43 — winlogon SAS-window MILESTONE park (recv-next-without-reply). winlogon has
-        // CROSSED its win32k class-call-proc wall and created its SAS window; its further
-        // window-show→paint flow exceeds the 620s TCG budget. Park it here (its TCB stays blocked
-        // at the proven-advanced state) and QUIESCE to the gate — provided the boot is otherwise at
-        // steady state (winlogon crossed msgina + LSA signalled). This is the win32k analogue of the
-        // listener milestone parks below.
+        // An unhandled SAS-window request has no typed GUI wait or provider continuation.
+        // Contain only its caller, then let the ordinary parked census decide whether any
+        // other hosted thread or retained root work can still advance.
         if sc.wl_milestone_park {
             // No typed GUI wait or provider continuation accepted this request. Keep the
             // frontier explicit: contain this thread rather than orphan its held Call.
@@ -76,37 +73,9 @@ pub(super) unsafe fn syscall_tail(
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
             pfilled[pi] = *filled_pages;
-            lp.parks.crash_parked |= owner_bit_for_badge(&nt_handler, lp.msg.badge);
-            service_watchdog_record_crash_parked(lp.parks.crash_parked);
-            let userinit_shell_pending =
-                userinit_shell_frontier_pending(&nt_handler, lp.parks.crash_parked, lp.parks.wait_parked);
-            let explorer_chrome_pending = interactive_shell_chrome_frontier_pending(
-                &nt_handler,
-                lp.parks.crash_parked,
-                lp.parks.wait_parked,
-            );
-            let pre_user_shell_pending = pre_user_shell_frontier_pending(
-                &nt_handler,
-                lp.parks.crash_parked,
-                lp.parks.wait_parked,
-                b"winlogon-milestone",
-            );
-            if !pre_user_shell_pending
-                && !userinit_shell_pending
-                && !explorer_chrome_pending
-                && WINLOGON_KEY_OPENED.load(Ordering::Relaxed) != 0
-                && LSA_RPC_SERVER_ACTIVE_SIGNALLED.load(Ordering::Relaxed) != 0
-                && !defer_quiesce_for_root_continuations(b"winlogon-milestone")
-            {
-                print_str(b"[quiesce] winlogon reached its win32k SAS-window milestone + steady state -> run gate\n");
-                lp.exit.stop = lp.msg.m0;
-                lp.exit.record(b"winlogon-sas-milestone");
-                return ControlFlow::Break(Turn::Exit);
-            } else if userinit_shell_pending {
-                print_str(b"[quiesce] winlogon milestone parked; deferring gate until userinit attempts its shell image\n");
-            } else if explorer_chrome_pending {
-                print_str(b"[quiesce] winlogon milestone parked; deferring gate until Explorer reaches shell chrome paint\n");
-            }
+            mark_wait_parked(
+                &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, lp.msg.m0,
+            )?;
             let _ = finalize_service_loop_state(&mut nt_handler);
             let (nb, nmi, nm0, nm1, nm2, nm3) =
                 receive(
@@ -825,26 +794,8 @@ pub(super) unsafe fn syscall_tail(
     // queue keyed by the event, rotate REPLY_MAIN to a fresh pool object, recv the next event
     // WITHOUT replying). The matching NtSetEvent wakes it. If the pool/queue is exhausted,
     // wait_park returns false → fall through to a normal (immediate WAIT_0) reply, never a hang.
-    // A winlogon worker that has started but has not yet created the SAS/status window is a
-    // live signaler for the main thread's anonymous server-ready event. The historical
-    // `WL_WORKER_FAULTS > 0` shortcut treated any serviced worker syscall as a terminal park
-    // and stopped immediately after RegisterClassExWOW, before the runnable worker's next
-    // timeslice. Park the main thread normally and keep servicing the worker instead.
-    let winlogon_worker_can_signal = sc.park_wait_event >= 0
-        && hosted_pi_has_role(
-            &nt_handler,
-            pi,
-            nt_exe_image::HostedProcessRole::InteractiveLogon,
-        )
-        && hosted_main_badge_has_role(
-            &nt_handler,
-            lp.msg.badge,
-            nt_exe_image::HostedProcessRole::InteractiveLogon,
-        )
-        && nt_handler
-            .hosted_thread_tcb_for_role(pi, HostedThreadRole::WinlogonWorker { slot: 1 })
-            .is_some()
-        && WINLOGON_SAS_MILESTONE.load(Ordering::Relaxed) == 0;
+    // The waiter remains owned by its exact event and Reply; a process role does not
+    // establish which live thread can signal it.
     let park_wait_tid = nt_handler.current_tid;
     if sc.park_wait_event >= 0 && reply_main != 0 {
         let timed = sc.park_wait_deadline != nt_delay_execution::Deadline::Infinite;
@@ -874,10 +825,6 @@ pub(super) unsafe fn syscall_tail(
             let current_tid = nt_handler.current_tid;
             let wait_still_parked = wait_recheck_after_park(&mut nt_handler, current_tid);
             delay_timer_rearm_after_park(&mut nt_handler, timed);
-            if winlogon_worker_can_signal && wait_still_parked {
-                WINLOGON_MAIN_EVENT_WAIT_PARKED.store(1, Ordering::Relaxed);
-                print_str(b"[wl-main] parked on worker-ready event; runnable worker remains a signaler\n");
-            }
             if !timed && wait_still_parked {
                 trace_indefinite_wait_park(
                     &nt_handler,

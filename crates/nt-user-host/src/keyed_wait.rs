@@ -217,6 +217,12 @@ impl<I: Copy + Eq> KeyedWaiterTable<I> {
             .min()
     }
 
+    /// An occupied row retains its exact Reply through an entered or uncertain
+    /// effect, including phases that have no retry deadline.
+    pub fn has_retained_reply(&self) -> bool {
+        self.entries.iter().any(Option::is_some)
+    }
+
     pub fn len(&self) -> usize {
         self.entries.len()
     }

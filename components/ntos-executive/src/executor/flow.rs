@@ -477,6 +477,7 @@ pub(super) unsafe fn quiesce_if_all_live_parked(
             b"all-live-waiting",
         )
         && !defer_quiesce_for_root_continuations(b"all-live-waiting")
+        && !keyed_wait_reconciliation_outstanding()
         && nt_handler.pending_driver_start_transfer.is_none()
         && nt_handler.pending_start_driver_loads.iter()
             .all(|slot| !matches!(slot, StartDriverLoadSlot::Pending(_)))
