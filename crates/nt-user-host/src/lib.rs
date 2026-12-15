@@ -59,6 +59,7 @@ mod retained_owner_table_tests;
 pub mod root_handoff_readmission;
 pub mod hosted_reply_owner_classification;
 pub mod hosted_thread_park;
+pub mod keyed_wait;
 #[cfg(test)]
 #[path = "hosted_reply_owner_classification_tests.rs"]
 mod hosted_reply_owner_classification_tests;
