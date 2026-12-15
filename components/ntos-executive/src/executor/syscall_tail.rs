@@ -739,9 +739,12 @@ pub(super) unsafe fn syscall_tail(
         if timed && !delay_timer_init() {
             sc.result = 0xC000_009A;
         } else if keyed_release_wait_park(
+            &nt_handler,
             sc.park_keyed_release_wait_key,
             nt_handler.current_tid,
             sc.park_keyed_release_wait_deadline,
+            lp.msg.mi,
+            lp.msg.m0,
         ) {
             delay_timer_rearm_after_park(&mut nt_handler, timed);
             print_str(b"[keyed] NtReleaseKeyedEvent key=0x");
@@ -785,9 +788,12 @@ pub(super) unsafe fn syscall_tail(
         if timed && !delay_timer_init() {
             sc.result = 0xC000_009A;
         } else if keyed_wait_park(
+            &nt_handler,
             sc.park_keyed_wait_key,
             nt_handler.current_tid,
             sc.park_keyed_wait_deadline,
+            lp.msg.mi,
+            lp.msg.m0,
         ) {
             delay_timer_rearm_after_park(&mut nt_handler, timed);
             print_str(b"[keyed] NtWaitForKeyedEvent key=0x");

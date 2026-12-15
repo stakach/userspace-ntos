@@ -2521,14 +2521,27 @@ static USER_TIMER_APC_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 /// waits, but are keyed by an arbitrary user pointer instead of an object-namespace event index.
 /// ReactOS condition variables pass the address of each stack wait-entry's `WaitKey` field and wake
 /// with `NtReleaseKeyedEvent(..., &Entry->WaitKey, ...)`.
-use nt_user_host::keyed_wait::{KeyedWaiterRecord, KeyedWaiterTable};
+use nt_user_host::keyed_wait::{KeyedWaitReplyOwner, KeyedWaitReplyPhase,
+    KeyedWaiterRecord, KeyedWaiterTable};
+
+/// Numeric keyed-event keys select rendezvous partners; they never authorize a Reply. The
+/// caller lifetime and pool generation identify the saved receive, and a hosted handoff key
+/// additionally authenticates the shared ingress Call's acknowledgement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct KeyedWaitIdentity {
+    caller: nt_user_host::provider_logical_caller::ProviderLogicalCaller,
+    reply: nt_component_suspension::RootReplyIdentity,
+    hosted: Option<nt_user_host::root_handoff_readmission::HandoffKey<HostedThreadRole>>,
+}
+
+type NativeKeyedWaiter = KeyedWaiterRecord<KeyedWaitIdentity>;
 
 const KEYED_WAITER_INITIAL_RESERVE: usize = 16;
 
-static mut KEYED_WAITERS: KeyedWaiterTable = KeyedWaiterTable::new();
+static mut KEYED_WAITERS: KeyedWaiterTable<KeyedWaitIdentity> = KeyedWaiterTable::new();
 /// Keyed events are symmetric rendezvous objects: a wait pairs with a release, and whichever side
 /// arrives first parks until the other side arrives or its timeout expires.
-static mut KEYED_RELEASE_WAITERS: KeyedWaiterTable = KeyedWaiterTable::new();
+static mut KEYED_RELEASE_WAITERS: KeyedWaiterTable<KeyedWaitIdentity> = KeyedWaiterTable::new();
 static KEYED_WAIT_PARKED_COUNT: AtomicU64 = AtomicU64::new(0);
 static KEYED_WAIT_WOKEN_COUNT: AtomicU64 = AtomicU64::new(0);
 static KEYED_RELEASE_PARKED_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -18646,11 +18659,11 @@ fn keyed_release_waiter_len() -> usize {
     unsafe { (&*core::ptr::addr_of!(KEYED_RELEASE_WAITERS)).len() }
 }
 
-fn keyed_waiter_record(slot: usize) -> Option<KeyedWaiterRecord> {
+fn keyed_waiter_record(slot: usize) -> Option<NativeKeyedWaiter> {
     unsafe { (&*core::ptr::addr_of!(KEYED_WAITERS)).record(slot) }
 }
 
-fn keyed_release_waiter_record(slot: usize) -> Option<KeyedWaiterRecord> {
+fn keyed_release_waiter_record(slot: usize) -> Option<NativeKeyedWaiter> {
     unsafe { (&*core::ptr::addr_of!(KEYED_RELEASE_WAITERS)).record(slot) }
 }
 
@@ -18662,33 +18675,292 @@ fn keyed_release_waiter_find_key(key: u64) -> Option<usize> {
     unsafe { (&*core::ptr::addr_of!(KEYED_RELEASE_WAITERS)).find_key(key) }
 }
 
-fn keyed_waiter_park(record: KeyedWaiterRecord) -> bool {
+fn keyed_waiter_park(record: NativeKeyedWaiter) -> bool {
     unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS)).park(record) }
 }
 
-fn keyed_release_waiter_park(record: KeyedWaiterRecord) -> bool {
+fn keyed_release_waiter_park(record: NativeKeyedWaiter) -> bool {
     unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS)).park(record) }
 }
 
-fn keyed_wait_clear_slot(slot: usize) {
+fn keyed_wait_begin_send(slot: usize, identity: KeyedWaitIdentity) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS))
+        .begin_send(slot, identity).is_some() }
+}
+
+fn keyed_wait_finish_send(
+    slot: usize, identity: KeyedWaitIdentity, acknowledged: bool, now_100ns: u64,
+) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS))
+        .finish_send(slot, identity, acknowledged, now_100ns).is_some() }
+}
+
+fn keyed_wait_defer_acknowledged_send(
+    slot: usize, identity: KeyedWaitIdentity, retry_at_100ns: u64,
+) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS))
+        .defer_acknowledged_send(slot, identity, retry_at_100ns) }
+}
+
+fn keyed_wait_retire_acknowledged_send(slot: usize, identity: KeyedWaitIdentity) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS))
+        .retire_acknowledged_send(slot, identity).is_some() }
+}
+
+fn keyed_wait_begin_cancel(slot: usize, identity: KeyedWaitIdentity) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS))
+        .begin_cancel(slot, identity).is_some() }
+}
+
+fn keyed_wait_finish_cancel(slot: usize, identity: KeyedWaitIdentity, acknowledged: bool) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS))
+        .finish_cancel(slot, identity, acknowledged).is_some() }
+}
+
+fn keyed_wait_cancel_acknowledge(
+    slot: usize, identity: KeyedWaitIdentity, release_side: bool, now_100ns: u64,
+) -> bool {
     unsafe {
-        (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS)).clear_slot(slot);
+        let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+            else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+        table.acknowledge_cancel(slot, identity, now_100ns)
     }
+}
+
+fn keyed_wait_cancel_private_deleted(
+    slot: usize, identity: KeyedWaitIdentity, release_side: bool, now_100ns: u64,
+) -> bool {
+    unsafe {
+        let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+            else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+        table.acknowledge_private_delete(slot, identity, now_100ns)
+    }
+}
+
+fn keyed_wait_cancel_delete_no_effect(
+    slot: usize, identity: KeyedWaitIdentity, release_side: bool,
+) -> bool {
+    unsafe {
+        let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+            else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+        table.private_delete_no_effect(slot, identity)
+    }
+}
+
+fn keyed_wait_cancel_enter_delete(
+    slot: usize, identity: KeyedWaitIdentity, release_side: bool,
+) -> bool {
+    unsafe {
+        let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+            else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+        table.enter_private_delete(slot, identity)
+    }
+}
+
+fn keyed_wait_cancel_enter_retype(
+    slot: usize, identity: KeyedWaitIdentity, release_side: bool,
+) -> bool {
+    unsafe {
+        let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+            else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+        table.enter_private_retype(slot, identity)
+    }
+}
+
+fn keyed_wait_cancel_retype_no_effect(
+    slot: usize, identity: KeyedWaitIdentity, release_side: bool,
+) -> bool {
+    unsafe {
+        let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+            else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+        table.private_retype_no_effect(slot, identity)
+    }
+}
+
+fn keyed_wait_cancel_retype_uncertain(
+    slot: usize, identity: KeyedWaitIdentity, release_side: bool,
+) -> bool {
+    unsafe {
+        let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+            else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+        table.private_retype_uncertain(slot, identity)
+    }
+}
+
+fn keyed_wait_cancel_retyped(
+    slot: usize, identity: KeyedWaitIdentity, release_side: bool, now_100ns: u64,
+) -> bool {
+    unsafe {
+        let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+            else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+        table.acknowledge_private_retype(slot, identity, now_100ns)
+    }
+}
+
+fn keyed_wait_cancel_defer(
+    slot: usize, identity: KeyedWaitIdentity, release_side: bool, retry_at_100ns: u64,
+) -> bool {
+    unsafe {
+        let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+            else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+        table.defer_cancel(slot, identity, retry_at_100ns)
+    }
+}
+
+/// Capture only the current admitted caller and the exact used root-pool Reply generation.
+/// Hosted Calls also retain their admission key for the later send receipt.
+unsafe fn keyed_wait_identity(
+    handler: &ExecNtHandler, tid: u64, cap: u64, info: u64, raw_ssn: u64,
+) -> Option<KeyedWaitIdentity> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let tcb = handler.hosted_thread_tcb(tid)?;
+    let caller = handler.capture_provider_logical_caller(
+        handler.pi, tid, handler.current_badge, tcb)?;
+    let pool = wait_reply_pool_ref();
+    let reply = pool.find_cap(cap)?;
+    if pool.state(reply).ok()? != nt_component_suspension::RootReplySlotState::Used {
+        return None;
+    }
+    let hosted = if runtime::owns_hosted_reply(cap) {
+        let binding = handler.admit_hosted_thread_ingress(caller.badge()).ok()?.binding();
+        Some(runtime::current_hosted_call_key(binding, cap, info, raw_ssn)?)
+    } else {
+        if runtime::owns_ingress_reply(cap) { return None; }
+        None
+    };
+    Some(KeyedWaitIdentity { caller, reply, hosted })
+}
+
+/// A parked key is only a rendezvous selector. The saved caller lifetime, used Reply-pool
+/// generation, and (for shared ingress) exact hosted Call must still own the native send.
+unsafe fn keyed_wait_send_ready(handler: &ExecNtHandler, record: NativeKeyedWaiter) -> bool {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    use nt_component_suspension::ReplyBindingObservation;
+    let identity = record.owner.identity();
+    let cap = record.reply_cap;
+    let pool = wait_reply_pool_ref();
+    if cap == 0 || identity.reply.cap() != cap
+        || u64::from(identity.caller.thread().thread_id()) != record.tid
+        || !handler.validate_provider_logical_caller(identity.caller)
+        || pool.find_cap(cap) != Some(identity.reply)
+        || pool.state(identity.reply).ok()
+            != Some(nt_component_suspension::RootReplySlotState::Used)
+        || REPLY_MAIN_SLOT.load(Ordering::Relaxed) == cap
+    { return false; }
+    // The binding query uses the root IPC buffer. Restore the interrupted syscall's payload
+    // before the rendezvous path continues to dispatch its own Reply.
+    let binding = {
+        let _saved = ipc_message::SavedMessageBuffer::capture();
+        spawn_hosts::query_component_reply_binding(identity.caller.tcb(), cap)
+    };
+    if binding != Ok(ReplyBindingObservation::BoundToTarget) { return false; }
+    match identity.hosted {
+        Some(key) => matches!(runtime::hosted_file_reply_owner_snapshot(key),
+            runtime::HostedFileReplyOwnerSnapshot::Retained {
+                delivered: true, acknowledged: false, ..
+            }),
+        None => !runtime::owns_hosted_reply(cap) && !runtime::owns_ingress_reply(cap),
+    }
+}
+
+/// Teardown has already physically stopped the caller, so ordinary ingress admission may be
+/// gone. Its saved runtime binding, PM lifetime and Reply generation must still be the same.
+unsafe fn keyed_wait_cancel_owner_current(
+    handler: &ExecNtHandler, record: NativeKeyedWaiter,
+) -> bool {
+    let identity = record.owner.identity();
+    let pool = wait_reply_pool_ref();
+    record.reply_cap != 0 && identity.reply.cap() == record.reply_cap
+        && u64::from(identity.caller.thread().thread_id()) == record.tid
+        && handler.thread_runtime.get_by_tid(record.tid)
+            .is_some_and(|runtime| identity.caller.validate(
+                Some(runtime.binding()),
+                handler.pm.thread_lifetime(identity.caller.thread().thread_id()),
+            ).is_ok())
+        && pool.find_cap(record.reply_cap) == Some(identity.reply)
+        && pool.state(identity.reply).ok()
+            == Some(nt_component_suspension::RootReplySlotState::Used)
+        && REPLY_MAIN_SLOT.load(Ordering::Relaxed) != record.reply_cap
+}
+
+unsafe fn keyed_wait_send_acknowledged(
+    identity: KeyedWaitIdentity, observation: ClientReplyTimingObservation,
+) -> bool {
+    use ClientReplyTimingObservation as Observation;
+    match (identity.hosted, observation) {
+        (Some(expected), Observation::NewlyAcknowledged(actual)) => expected == actual,
+        (Some(key), Observation::Refused | Observation::AlreadyAcknowledged
+            | Observation::UnverifiedDelivered) => matches!(
+            spawn_hosts::shared_ingress::owner::runtime::hosted_file_reply_owner_snapshot(key),
+            spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyOwnerSnapshot::Retained {
+                acknowledged: true, ..
+            } | spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyOwnerSnapshot::Recycled(
+                spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyCompletion::Acknowledged
+            )
+        ),
+        // Private Replies have no shared-ingress admission key. Their successful native
+        // Reply label is used only after the exact pool and caller binding checks above.
+        (None, Observation::UnverifiedDelivered) => true,
+        _ => false,
+    }
+}
+
+/// Release only the generation that the parked waiter captured. A failed post-ACK release
+/// leaves the keyed row occupied in its entered/uncertain state; it never permits a resend.
+unsafe fn keyed_wait_release_exact(
+    identity: KeyedWaitIdentity, cancelled: bool,
+) -> bool {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let cap = identity.reply.cap();
+    let pool = wait_reply_pool_ref();
+    if pool.find_cap(cap) != Some(identity.reply)
+        || pool.state(identity.reply).ok()
+            != Some(nt_component_suspension::RootReplySlotState::Used)
+        || REPLY_MAIN_SLOT.load(Ordering::Relaxed) == cap
+    { return false; }
+    if let Some(key) = identity.hosted {
+        let matching = match (cancelled, runtime::hosted_file_reply_owner_snapshot(key)) {
+            (true, runtime::HostedFileReplyOwnerSnapshot::Recycled(
+                runtime::HostedFileReplyCompletion::Cancelled)) => true,
+            (true, runtime::HostedFileReplyOwnerSnapshot::Released(
+                runtime::HostedFileReplyCompletion::Cancelled)) => return true,
+            (false, runtime::HostedFileReplyOwnerSnapshot::Recycled(
+                runtime::HostedFileReplyCompletion::Acknowledged)) => true,
+            (false, runtime::HostedFileReplyOwnerSnapshot::Released(
+                runtime::HostedFileReplyCompletion::Acknowledged)) => return true,
+            _ => false,
+        };
+        if !matching { return false; }
+        return runtime::release_hosted_reply(cap).is_ok();
+    }
+    if runtime::owns_hosted_reply(cap) || runtime::owns_ingress_reply(cap) {
+        return false;
+    }
+    let current = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
+    let main = pool.find_cap(current);
+    (current == 0 || main.is_some())
+        && wait_reply_pool_mut().mark_free(identity.reply, main).is_ok()
 }
 
 /// PARK the current caller on a keyed-event key (`NtWaitForKeyedEvent`). This is the same
 /// reply-cap steal/rotate operation as `wait_park_multi`, with the wait condition keyed by a raw
 /// user pointer instead of an executive event index.
 unsafe fn keyed_wait_park(
+    handler: &ExecNtHandler,
     key: u64,
     tid: u64,
     deadline: nt_delay_execution::Deadline,
+    info: u64,
+    raw_ssn: u64,
 ) -> bool {
     let stolen = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
     if stolen == 0 {
         return false;
     }
     let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
+        return false;
+    };
+    let Some(identity) = keyed_wait_identity(handler, tid, stolen, info, raw_ssn) else {
         return false;
     };
 
@@ -18697,6 +18969,8 @@ unsafe fn keyed_wait_park(
         reply_cap: stolen,
         tid,
         deadline,
+        owner: KeyedWaitReplyOwner::new(identity),
+        reconcile_at_100ns: 0,
     }) {
         return false;
     }
@@ -18705,40 +18979,140 @@ unsafe fn keyed_wait_park(
     true
 }
 
-/// Wake one caller parked on `key`, returning `true` when a matching waiter was resumed.
-unsafe fn keyed_wait_wake_one(handler: &mut ExecNtHandler, key: u64, status: u64) -> bool {
-    let Some(slot) = keyed_waiter_find_key(key) else {
-        return false;
-    };
-    let Some(record) = keyed_waiter_record(slot) else {
-        keyed_wait_clear_slot(slot);
-        return false;
-    };
-    let cap = record.reply_cap;
-    if cap == 0 {
-        keyed_wait_clear_slot(slot);
+const KEYED_ACK_RECONCILE_INTERVAL_100NS: u64 = 2_500_000;
+
+/// Finish only a positively acknowledged Reply. A failed Free/receive-settlement query or
+/// semantic release keeps this exact row for a later timer or termination retry; no path here
+/// calls native Reply again.
+unsafe fn keyed_wait_reconcile_acknowledged_slot(
+    handler: &ExecNtHandler, slot: usize, release_side: bool, now_100ns: u64,
+) -> bool {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let record = if release_side { keyed_release_waiter_record(slot) }
+        else { keyed_waiter_record(slot) };
+    let Some(record) = record else { return false; };
+    if record.owner.phase() != KeyedWaitReplyPhase::SendAcknowledged
+        || now_100ns < record.reconcile_at_100ns
+    { return false; }
+    let identity = record.owner.identity();
+    let settled = (match identity.hosted {
+        Some(key) => match runtime::hosted_file_reply_owner_snapshot(key) {
+            runtime::HostedFileReplyOwnerSnapshot::Retained {
+                acknowledged: true, ..
+            } => matches!(runtime::finish_acknowledged_hosted_reply(record.reply_cap), Ok(true)),
+            runtime::HostedFileReplyOwnerSnapshot::Recycled(
+                runtime::HostedFileReplyCompletion::Acknowledged)
+            | runtime::HostedFileReplyOwnerSnapshot::Released(
+                runtime::HostedFileReplyCompletion::Acknowledged) => true,
+            _ => false,
+        },
+        None => true,
+    }) && keyed_wait_release_exact(identity, false);
+    if !settled {
+        let retry_at = now_100ns.saturating_add(KEYED_ACK_RECONCILE_INTERVAL_100NS);
+        if release_side {
+            keyed_release_wait_defer_acknowledged_send(slot, identity, retry_at);
+        } else {
+            keyed_wait_defer_acknowledged_send(slot, identity, retry_at);
+        }
+        delay_timer_rearm(handler);
         return false;
     }
-    reply_parked_syscall(cap, status);
-    release_reply_pool_cap(cap);
-    thread_wait_state_clear_tid_ready(handler, record.tid);
-    keyed_wait_clear_slot(slot);
-    KEYED_WAIT_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
+    if release_side { keyed_release_wait_retire_acknowledged_send(slot, identity) }
+        else { keyed_wait_retire_acknowledged_send(slot, identity) }
+}
+
+/// Both sides and their timeouts enter the same sealed, one-shot send contract. The table
+/// borrow ends before native entry, so an uncertain result remains in its exact row.
+unsafe fn keyed_wait_send_slot(
+    handler: &mut ExecNtHandler, slot: usize, release_side: bool, status: u64,
+) -> bool {
+    let record = if release_side { keyed_release_waiter_record(slot) }
+        else { keyed_waiter_record(slot) };
+    let Some(record) = record else { return false; };
+    if record.owner.phase() != KeyedWaitReplyPhase::Parked
+        || !keyed_wait_send_ready(handler, record)
+    { return false; }
+    let identity = record.owner.identity();
+    let entered = if release_side { keyed_release_wait_begin_send(slot, identity) }
+        else { keyed_wait_begin_send(slot, identity) };
+    if !entered { return false; }
+    let observation = client_reply_on_observed(record.reply_cap, 1, status, 0, 0, 0);
+    let acknowledged = keyed_wait_send_acknowledged(identity, observation);
+    let now_100ns = monotonic_time_100ns();
+    let recorded = if release_side {
+        keyed_release_wait_finish_send(slot, identity, acknowledged, now_100ns)
+    } else {
+        keyed_wait_finish_send(slot, identity, acknowledged, now_100ns)
+    };
+    if !recorded { return false; }
+    // A positive ACK is the rendezvous result even when later pool cleanup needs a retry.
+    // Publishing Ready still requires the same live caller, never a reused badge.
+    if handler.validate_provider_logical_caller(identity.caller) {
+        thread_wait_state_clear_badge_ready(handler, identity.caller.badge());
+    }
+    if release_side {
+        KEYED_RELEASE_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
+    } else {
+        KEYED_WAIT_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+    let _ = keyed_wait_reconcile_acknowledged_slot(handler, slot, release_side, now_100ns);
     true
 }
 
-fn keyed_release_wait_clear_slot(slot: usize) {
-    unsafe {
-        (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS)).clear_slot(slot);
-    }
+/// Wake one caller parked on `key`, returning `true` only after its exact Reply ACKs.
+unsafe fn keyed_wait_wake_one(handler: &mut ExecNtHandler, key: u64, status: u64) -> bool {
+    let Some(slot) = keyed_waiter_find_key(key) else { return false; };
+    keyed_wait_send_slot(handler, slot, false, status)
+}
+
+fn keyed_release_wait_begin_send(slot: usize, identity: KeyedWaitIdentity) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS))
+        .begin_send(slot, identity).is_some() }
+}
+
+fn keyed_release_wait_finish_send(
+    slot: usize, identity: KeyedWaitIdentity, acknowledged: bool, now_100ns: u64,
+) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS))
+        .finish_send(slot, identity, acknowledged, now_100ns).is_some() }
+}
+
+fn keyed_release_wait_defer_acknowledged_send(
+    slot: usize, identity: KeyedWaitIdentity, retry_at_100ns: u64,
+) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS))
+        .defer_acknowledged_send(slot, identity, retry_at_100ns) }
+}
+
+fn keyed_release_wait_retire_acknowledged_send(
+    slot: usize, identity: KeyedWaitIdentity,
+) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS))
+        .retire_acknowledged_send(slot, identity).is_some() }
+}
+
+fn keyed_release_wait_begin_cancel(slot: usize, identity: KeyedWaitIdentity) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS))
+        .begin_cancel(slot, identity).is_some() }
+}
+
+fn keyed_release_wait_finish_cancel(
+    slot: usize, identity: KeyedWaitIdentity, acknowledged: bool,
+) -> bool {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS))
+        .finish_cancel(slot, identity, acknowledged).is_some() }
 }
 
 /// PARK the current caller on the release side of a keyed-event rendezvous. A later
 /// `NtWaitForKeyedEvent` on the same raw key wakes this parked releaser and itself returns success.
 unsafe fn keyed_release_wait_park(
+    handler: &ExecNtHandler,
     key: u64,
     tid: u64,
     deadline: nt_delay_execution::Deadline,
+    info: u64,
+    raw_ssn: u64,
 ) -> bool {
     let stolen = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
     if stolen == 0 {
@@ -18747,12 +19121,17 @@ unsafe fn keyed_release_wait_park(
     let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
         return false;
     };
+    let Some(identity) = keyed_wait_identity(handler, tid, stolen, info, raw_ssn) else {
+        return false;
+    };
 
     if !keyed_release_waiter_park(KeyedWaiterRecord {
         key,
         reply_cap: stolen,
         tid,
         deadline,
+        owner: KeyedWaitReplyOwner::new(identity),
+        reconcile_at_100ns: 0,
     }) {
         return false;
     }
@@ -18763,43 +19142,36 @@ unsafe fn keyed_release_wait_park(
 
 /// Wake one caller parked by `NtReleaseKeyedEvent`, returning true when this wait pairs with it.
 unsafe fn keyed_release_wake_one(handler: &mut ExecNtHandler, key: u64, status: u64) -> bool {
-    let Some(slot) = keyed_release_waiter_find_key(key) else {
-        return false;
-    };
-    let Some(record) = keyed_release_waiter_record(slot) else {
-        keyed_release_wait_clear_slot(slot);
-        return false;
-    };
-    let cap = record.reply_cap;
-    if cap == 0 {
-        keyed_release_wait_clear_slot(slot);
-        return false;
-    }
-    reply_parked_syscall(cap, status);
-    release_reply_pool_cap(cap);
-    thread_wait_state_clear_tid_ready(handler, record.tid);
-    keyed_release_wait_clear_slot(slot);
-    KEYED_RELEASE_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
-    true
+    let Some(slot) = keyed_release_waiter_find_key(key) else { return false; };
+    keyed_wait_send_slot(handler, slot, true, status)
 }
 
 unsafe fn keyed_wait_wake_due(handler: &mut ExecNtHandler, now: nt_time::TimeSnapshot) -> u64 {
     let mut woken = 0;
     for slot in 0..keyed_waiter_len() {
-        let Some(record) = keyed_waiter_record(slot) else {
-            continue;
-        };
-        if !record.deadline.is_due(now) {
+        let Some(record) = keyed_waiter_record(slot) else { continue; };
+        if record.owner.phase() == KeyedWaitReplyPhase::SendAcknowledged {
+            let _ = keyed_wait_reconcile_acknowledged_slot(
+                handler, slot, false, now.monotonic_100ns);
             continue;
         }
-        let cap = record.reply_cap;
-        if cap != 0 {
-            reply_parked_syscall(cap, 0x102);
-            release_reply_pool_cap(cap);
-            thread_wait_state_clear_tid_ready(handler, record.tid);
+        if matches!(record.owner.phase(), KeyedWaitReplyPhase::CancelAcknowledged
+            | KeyedWaitReplyPhase::PrivateDeleteReady
+            | KeyedWaitReplyPhase::PrivateDeleted
+            | KeyedWaitReplyPhase::PrivateRetypeEntered
+            | KeyedWaitReplyPhase::PrivateRetypeUncertain)
+        {
+            if now.monotonic_100ns >= record.reconcile_at_100ns {
+                let _ = keyed_wait_cancel_slot(handler, slot, false);
+            }
+            continue;
+        }
+        if record.owner.phase() == KeyedWaitReplyPhase::Parked
+            && record.deadline.is_due(now)
+            && keyed_wait_send_slot(handler, slot, false, 0x102)
+        {
             woken += 1;
         }
-        keyed_wait_clear_slot(slot);
     }
     woken
 }
@@ -18807,60 +19179,226 @@ unsafe fn keyed_wait_wake_due(handler: &mut ExecNtHandler, now: nt_time::TimeSna
 unsafe fn keyed_release_wait_wake_due(handler: &mut ExecNtHandler, now: nt_time::TimeSnapshot) -> u64 {
     let mut woken = 0;
     for slot in 0..keyed_release_waiter_len() {
-        let Some(record) = keyed_release_waiter_record(slot) else {
-            continue;
-        };
-        if !record.deadline.is_due(now) {
+        let Some(record) = keyed_release_waiter_record(slot) else { continue; };
+        if record.owner.phase() == KeyedWaitReplyPhase::SendAcknowledged {
+            let _ = keyed_wait_reconcile_acknowledged_slot(
+                handler, slot, true, now.monotonic_100ns);
             continue;
         }
-        let cap = record.reply_cap;
-        if cap != 0 {
-            reply_parked_syscall(cap, 0x102);
-            release_reply_pool_cap(cap);
-            thread_wait_state_clear_tid_ready(handler, record.tid);
+        if matches!(record.owner.phase(), KeyedWaitReplyPhase::CancelAcknowledged
+            | KeyedWaitReplyPhase::PrivateDeleteReady
+            | KeyedWaitReplyPhase::PrivateDeleted
+            | KeyedWaitReplyPhase::PrivateRetypeEntered
+            | KeyedWaitReplyPhase::PrivateRetypeUncertain)
+        {
+            if now.monotonic_100ns >= record.reconcile_at_100ns {
+                let _ = keyed_wait_cancel_slot(handler, slot, true);
+            }
+            continue;
+        }
+        if record.owner.phase() == KeyedWaitReplyPhase::Parked
+            && record.deadline.is_due(now)
+            && keyed_wait_send_slot(handler, slot, true, 0x102)
+        {
             woken += 1;
         }
-        keyed_release_wait_clear_slot(slot);
     }
     woken
 }
 
-unsafe fn keyed_wait_cancel_thread(handler: &ExecNtHandler, tid: u64) {
-    for slot in 0..keyed_waiter_len() {
-        let Some(record) = keyed_waiter_record(slot) else {
-            continue;
-        };
-        if record.tid != tid {
-            continue;
-        }
-        let cap = record.reply_cap;
-        if cap != 0 {
-            if cancel_parked_reply_transport(cap) {
-                release_reply_pool_cap(cap);
-            }
-        }
-        keyed_wait_clear_slot(slot);
+unsafe fn keyed_wait_cancel_retry_later(
+    handler: &ExecNtHandler, slot: usize, identity: KeyedWaitIdentity, release_side: bool,
+) {
+    let retry_at = monotonic_time_100ns().saturating_add(KEYED_ACK_RECONCILE_INTERVAL_100NS);
+    if keyed_wait_cancel_defer(slot, identity, release_side, retry_at) {
+        delay_timer_rearm(handler);
     }
-    thread_wait_state_clear_tid(handler, tid);
 }
 
-unsafe fn keyed_release_wait_cancel_thread(handler: &ExecNtHandler, tid: u64) {
-    for slot in 0..keyed_release_waiter_len() {
-        let Some(record) = keyed_release_waiter_record(slot) else {
-            continue;
-        };
-        if record.tid != tid {
-            continue;
-        }
-        let cap = record.reply_cap;
-        if cap != 0 {
-            if cancel_parked_reply_transport(cap) {
-                release_reply_pool_cap(cap);
+/// A stopped caller may release its exact parked Reply only after physical cancellation.
+/// Confirmed hosted cancellation and private Delete/Retype are separate durable stages: retry
+/// only their remaining cleanup, never an earlier native effect.
+unsafe fn keyed_wait_cancel_slot(
+    handler: &ExecNtHandler, slot: usize, release_side: bool,
+) -> bool {
+    let record = if release_side { keyed_release_waiter_record(slot) }
+        else { keyed_waiter_record(slot) };
+    let Some(record) = record else { return false; };
+    if !keyed_wait_cancel_owner_current(handler, record) { return false; }
+    let identity = record.owner.identity();
+    let mut phase = record.owner.phase();
+    let mut entered_now = false;
+    if phase == KeyedWaitReplyPhase::Parked {
+        let entered = if release_side { keyed_release_wait_begin_cancel(slot, identity) }
+            else { keyed_wait_begin_cancel(slot, identity) };
+        if !entered { return false; }
+        phase = KeyedWaitReplyPhase::CancelEntered;
+        entered_now = true;
+    } else if phase == KeyedWaitReplyPhase::PrivateDeleteReady {
+        if identity.hosted.is_some()
+            || !keyed_wait_cancel_enter_delete(slot, identity, release_side)
+        { return false; }
+        phase = KeyedWaitReplyPhase::CancelEntered;
+        entered_now = true;
+    }
+    // A previously entered Delete with no checked result is not a retry grant.
+    if phase == KeyedWaitReplyPhase::CancelEntered {
+        if !entered_now { return false; }
+        match identity.hosted {
+            Some(key) => {
+                let cancelled = matches!(
+                    spawn_hosts::shared_ingress::owner::runtime::hosted_file_reply_owner_snapshot(key),
+                    spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyOwnerSnapshot::Recycled(
+                        spawn_hosts::shared_ingress::owner::runtime::HostedFileReplyCompletion::Cancelled
+                    )
+                );
+                if !cancelled {
+                    if release_side { keyed_release_wait_finish_cancel(slot, identity, false); }
+                    else { keyed_wait_finish_cancel(slot, identity, false); }
+                    return false;
+                }
+                if !keyed_wait_cancel_acknowledge(
+                    slot, identity, release_side, monotonic_time_100ns())
+                { return false; }
+                phase = KeyedWaitReplyPhase::CancelAcknowledged;
+            }
+            None => {
+                if spawn_hosts::shared_ingress::owner::runtime::owns_ingress_reply(record.reply_cap) {
+                    if release_side { keyed_release_wait_finish_cancel(slot, identity, false); }
+                    else { keyed_wait_finish_cancel(slot, identity, false); }
+                    return false;
+                }
+                // For a Reply CTE, rust-micro reports every nonzero Delete label before its
+                // splice/slot-clear commit. Preserve this no-effect receipt and retry only
+                // under the same caller and used Reply-pool generation.
+                if cnode_delete_r(record.reply_cap) != 0 {
+                    if keyed_wait_cancel_delete_no_effect(slot, identity, release_side) {
+                        keyed_wait_cancel_retry_later(handler, slot, identity, release_side);
+                    }
+                    return false;
+                }
+                if !keyed_wait_cancel_private_deleted(
+                    slot, identity, release_side, monotonic_time_100ns())
+                { return false; }
+                phase = KeyedWaitReplyPhase::PrivateDeleted;
             }
         }
-        keyed_release_wait_clear_slot(slot);
     }
-    thread_wait_state_clear_tid(handler, tid);
+    if phase == KeyedWaitReplyPhase::PrivateDeleted {
+        if identity.hosted.is_some() || !keyed_wait_cancel_enter_retype(slot, identity, release_side)
+        { return false; }
+        let label = untyped_retype_r(CAP_INIT_UNTYPED, OBJ_REPLY, 0, 1, record.reply_cap);
+        match label {
+            0 => {
+                if !keyed_wait_cancel_retyped(
+                    slot, identity, release_side, monotonic_time_100ns())
+                { return false; }
+                phase = KeyedWaitReplyPhase::CancelAcknowledged;
+            }
+            1..=10 => {
+                if keyed_wait_cancel_retype_no_effect(slot, identity, release_side) {
+                    keyed_wait_cancel_retry_later(handler, slot, identity, release_side);
+                }
+                return false;
+            }
+            _ => {
+                if keyed_wait_cancel_retype_uncertain(slot, identity, release_side) {
+                    keyed_wait_cancel_retry_later(handler, slot, identity, release_side);
+                }
+                return false;
+            }
+        }
+    }
+    if matches!(phase, KeyedWaitReplyPhase::PrivateRetypeEntered
+        | KeyedWaitReplyPhase::PrivateRetypeUncertain)
+    {
+        // The binding query accepts only a present Reply capability. Error is not evidence of
+        // an empty slot. This positive Free observation is valid only under the retained exact
+        // pool generation and exclusive private slot checked above.
+        let observed = {
+            let _saved = ipc_message::SavedMessageBuffer::capture();
+            spawn_hosts::query_component_reply_binding(1, record.reply_cap)
+        };
+        if identity.hosted.is_some()
+            || observed != Ok(nt_component_suspension::ReplyBindingObservation::Free)
+        {
+            keyed_wait_cancel_retry_later(handler, slot, identity, release_side);
+            return false;
+        }
+        if !keyed_wait_cancel_retyped(slot, identity, release_side, monotonic_time_100ns()) {
+            return false;
+        }
+        phase = KeyedWaitReplyPhase::CancelAcknowledged;
+    }
+    if phase != KeyedWaitReplyPhase::CancelAcknowledged { return false; }
+    if !keyed_wait_release_exact(identity, true) {
+        keyed_wait_cancel_retry_later(handler, slot, identity, release_side);
+        return false;
+    }
+    if release_side { keyed_release_wait_finish_cancel(slot, identity, true) }
+        else { keyed_wait_finish_cancel(slot, identity, true) }
+}
+
+unsafe fn keyed_wait_cancel_thread_side(
+    handler: &mut ExecNtHandler, tid: u64, release_side: bool,
+) -> bool {
+    let len = if release_side { keyed_release_waiter_len() } else { keyed_waiter_len() };
+    for slot in 0..len {
+        let record = if release_side { keyed_release_waiter_record(slot) }
+            else { keyed_waiter_record(slot) };
+        let Some(record) = record else { continue; };
+        if record.tid == tid {
+            if record.owner.phase() == KeyedWaitReplyPhase::SendAcknowledged {
+                // Acknowledged sends can finish their exact cleanup without a second Reply.
+                if !keyed_wait_reconcile_acknowledged_slot(
+                    handler, slot, release_side, monotonic_time_100ns())
+                { return false; }
+            } else if !keyed_wait_cancel_slot(handler, slot, release_side) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Termination must settle an already acknowledged keyed Reply before generic hosted Call
+/// cancellation; that generic path may only stop a still-blocked Call. An indeterminate send
+/// remains owned and refuses termination without trying to cancel or replay it.
+unsafe fn keyed_wait_pre_terminate_side(
+    handler: &ExecNtHandler, tid: u64, release_side: bool,
+) -> bool {
+    let len = if release_side { keyed_release_waiter_len() } else { keyed_waiter_len() };
+    for slot in 0..len {
+        let record = if release_side { keyed_release_waiter_record(slot) }
+            else { keyed_waiter_record(slot) };
+        let Some(record) = record else { continue; };
+        if record.tid != tid { continue; }
+        match record.owner.phase() {
+            KeyedWaitReplyPhase::Parked => {}
+            KeyedWaitReplyPhase::SendAcknowledged => {
+                if !keyed_wait_reconcile_acknowledged_slot(
+                    handler, slot, release_side, monotonic_time_100ns())
+                { return false; }
+            }
+            KeyedWaitReplyPhase::CancelAcknowledged
+            | KeyedWaitReplyPhase::PrivateDeleteReady
+            | KeyedWaitReplyPhase::PrivateDeleted
+            | KeyedWaitReplyPhase::PrivateRetypeEntered
+            | KeyedWaitReplyPhase::PrivateRetypeUncertain => {
+                if !keyed_wait_cancel_slot(handler, slot, release_side) { return false; }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
+unsafe fn keyed_wait_cancel_thread(handler: &mut ExecNtHandler, tid: u64) -> bool {
+    keyed_wait_cancel_thread_side(handler, tid, false)
+}
+
+unsafe fn keyed_release_wait_cancel_thread(handler: &mut ExecNtHandler, tid: u64) -> bool {
+    keyed_wait_cancel_thread_side(handler, tid, true)
 }
 
 /// Contain the current hosted fault/native Call without replying. Shared ingress records Stop
@@ -19457,6 +19995,12 @@ unsafe fn terminate_hosted_thread_mechanism(
         trace_hosted_thread_retire_gate(tid, b"placement-or-timer", tcb);
         return false;
     }
+    if !keyed_wait_pre_terminate_side(handler, tid, false)
+        || !keyed_wait_pre_terminate_side(handler, tid, true)
+    {
+        trace_hosted_thread_retire_gate(tid, b"keyed-reply", tcb);
+        return false;
+    }
     // Seal physical cancellation before any parked owner redrives its revoke/retype stages.
     // Shared Reply cleanup consumes this stop ACK, never a numeric capability deletion.
     if tcb_suspend_r(tcb) != 0
@@ -19523,8 +20067,13 @@ unsafe fn terminate_hosted_thread_mechanism(
     let _ = handler.user_timer_cancel_thread(tid);
     delay_timer_rearm(handler);
     wait_cancel_thread(handler, tid);
-    keyed_wait_cancel_thread(handler, tid);
-    keyed_release_wait_cancel_thread(handler, tid);
+    if !keyed_wait_cancel_thread(handler, tid)
+        || !keyed_release_wait_cancel_thread(handler, tid)
+    {
+        trace_hosted_thread_retire_gate(tid, b"keyed-reply", tcb);
+        return false;
+    }
+    thread_wait_state_clear_tid(handler, tid);
     hosted_io_cancel_thread(tid, handler);
     let abandoned_mutants = handler.abandon_mutants_for_thread(tid);
     if abandoned_mutants != 0 {
