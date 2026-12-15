@@ -2071,6 +2071,40 @@ pub(crate) unsafe fn trace_present_work() {
             runtime::nested::source_ioctl_parent_retained(),
             crate::service_sec_image::kernel_provider_activation::pending_resumed_wait(wait),
             (&*core::ptr::addr_of!(EXECUTING)).contains(&index));
+        if let Some(route) = primary {
+            let lane = route.identity().lane;
+            let lanes = &*core::ptr::addr_of!(crate::service_sec_image::COMPONENT_SUSPENSIONS);
+            let dispatch = runtime::dispatch(route).ok();
+            let reply = runtime::current_reply(route).ok();
+            let admission = runtime::admission_readiness(route).ok();
+            let wait = runtime::service_wait_census(route, dispatch, reply);
+            let top = lanes.top(lane).ok().flatten();
+            let worker = provider_instance.map(|instance| (
+                crate::hosted_class_irp_lane::ordinary_admission_snapshot(instance),
+                crate::hosted_class_irp_lane::ordinary_pool_census(instance),
+            ));
+            let mut detail = nt_printf::record::RecordBuffer::<1536>::new();
+            let _ = write!(detail,
+                "[present-target-lane] phase={:?} dispatch={:?} reply={:?} running={:?} busy={} suspensions={:?} external-depth={:?} external-top={:?} top={:?}",
+                lanes.phase(lane), dispatch, reply, lanes.running(), lanes.execution_busy(),
+                lanes.suspension_count(lane), lanes.external_depth(lane),
+                lanes.external_top(lane), top.map(|frame| (&frame.key, &frame.owner)));
+            let _ = write!(detail,
+                " held={:?} held-reply={:?} retained-owner={:?} receive-busy={:?} pool={:?} wait={}/{}/{}/{}/{}/{}/{}/{}/{} divertible={} provider-route={} worker={:?}",
+                admission.as_ref().map(|state| state.held_call),
+                admission.as_ref().map(|state| state.held_call_reply),
+                admission.as_ref().and_then(|state| state.retained_reply_owner),
+                admission.as_ref().map(|state| state.receive_busy),
+                admission.as_ref().map(|state| (state.pool_len, state.pool_capacity)),
+                wait.route_rows, wait.exact_rows, wait.phase, wait.token, wait.external_top,
+                wait.next_call, wait.can_resume, wait.running_lane, wait.flags,
+                runtime::primary_dispatch_divertible(route),
+                target_instance.is_some_and(|instance|
+                    hosted_provider_dispatch_route_for_instance(instance).is_some()),
+                worker);
+            let _ = writeln!(detail);
+            sel4_rt::print_record(detail.bytes());
+        }
     }
     let _ = writeln!(record);
     sel4_rt::print_record(record.bytes());
