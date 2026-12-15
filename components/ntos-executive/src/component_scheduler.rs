@@ -1164,6 +1164,18 @@ unsafe fn drive_entered_pump(
     if let Some(wait) = result.service_wait_yield.filter(|wait|
         channel.caps.parked_dispatch_yield && parent.is_none() && route == Some(wait.route))
     {
+        // Shared receive may have adopted a later Call than the entry channel remembers.
+        // Only its still-parked typed wait can refresh the retained Reply; an uncertain
+        // receive keeps the stale channel and fails the queue's exact selector.
+        if result.is_service_wait_yield() && result.reply_cap == wait.reply
+            && channel.ingress_route == Some(wait.route)
+            && runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
+            && runtime::current_reply(wait.route).ok() == Some(wait.reply)
+            && runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+                == Some((wait.reply, wait.token))
+        {
+            channel.reply_cap = wait.reply;
+        }
         return HostedPumpRestore::ParkedDispatchWait(PendingDispatchWait {
             entered: EnteredPump {
                 channel: *channel, route, caller, parent, result, step,
