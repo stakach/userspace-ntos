@@ -1425,6 +1425,12 @@ pub(super) unsafe fn redrive_nested_class_for_parent_file_service_wait(
         row.parent_file_owner_row_id == parent_file_row_id && class_source_ready(row))
     else { return Outcome::Waiting };
     if work.entered { return redrive_nested_class_for_parent_file(parent_file_row_id); }
+    // Worker construction is itself a native effect. Authenticate the exact
+    // captured Hook projection before starting it, as class admission does.
+    if hosted_reverse_class_projection::validate(work.owner_id).is_err()
+        || hosted_reverse_class_projection::port_source_for_hook(work.owner_id)
+            != Ok(work.port_device)
+    { return Outcome::Waiting; }
     let Some((port_index, port_instance, _)) =
         hosted_driver_device_route_by_device_id(work.port_device.device_id().raw())
     else { return Outcome::Waiting };
@@ -1444,6 +1450,30 @@ pub(super) unsafe fn redrive_nested_class_for_parent_file_service_wait(
     if after != before { return Outcome::Progressed; }
     if preparation.is_err() { return Outcome::Waiting; }
     redrive_nested_class_for_parent_file(parent_file_row_id)
+}
+
+/// A retained startup of the exact class source nested under this File row is
+/// root work once per changed scheduler phase. This digest is only a poll hint:
+/// the lane row authenticates the physical Reply again before each retry.
+pub(super) unsafe fn nested_class_startup_retry_identity_for_parent_file(
+    parent_file_row_id: u64,
+) -> Option<u64> {
+    let work = class_sources().iter().rev().find(|row|
+        row.parent_file_owner_row_id == parent_file_row_id && class_source_ready(row)
+            && !row.entered)?;
+    hosted_reverse_class_projection::validate(work.owner_id).ok()?;
+    if hosted_reverse_class_projection::port_source_for_hook(work.owner_id).ok()?
+        != work.port_device { return None; }
+    let (port_index, port_instance, _) =
+        hosted_driver_device_route_by_device_id(work.port_device.device_id().raw())?;
+    if instance_domain_identity(port_instance) != Some(work.port_device.domain()) {
+        return None;
+    }
+    let startup = hosted_class_irp_lane::startup_retry_identity(port_index)?;
+    Some([parent_file_row_id, work.owner_id, work.port_device.device_id().raw(),
+        work.port_device.address(), work.port_device.generation(), startup]
+        .into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, word|
+            (hash ^ word).wrapping_mul(0x100_0000_01b3)))
 }
 
 pub(super) fn entered_port_source_unpublished() -> bool {

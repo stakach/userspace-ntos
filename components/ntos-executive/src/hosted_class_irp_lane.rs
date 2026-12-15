@@ -731,6 +731,29 @@ pub(super) unsafe fn startup_retry_progress(
     })
 }
 
+/// One root poll for a changed, retryable startup phase of this exact worker
+/// domain. The digest is a scheduling hint, never authority to resume a Reply.
+pub(super) unsafe fn startup_retry_identity(instance_index: usize) -> Option<u64> {
+    let inst = instance(instance_index)?;
+    let domain = instance_domain_identity(inst)?;
+    let row = (&*core::ptr::addr_of!(LANES)).iter().find(|row| {
+        row.instance == instance_index && row.domain == domain && row.pml4 == inst.pml4
+            && row.phase == Phase::Preparing && row.startup_yield.is_some()
+    })?;
+    let (phase, ticket_index, ticket_generation) =
+        match row.startup_yield.as_ref()?.retry_progress()? {
+            component_scheduler::PendingSchedulerProgress::Service => (1, 0, 0),
+            component_scheduler::PendingSchedulerProgress::Restore(ticket) => {
+                let (index, generation) = ticket.trace_selector();
+                (2, index as u64, generation)
+            }
+        };
+    Some([instance_index as u64, domain.domain_id.raw(), domain.cookie,
+        inst.pml4, row.ordinal, phase, ticket_index, ticket_generation]
+        .into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, word|
+            (hash ^ word).wrapping_mul(0x100_0000_01b3)))
+}
+
 /// The exact READY Call for a retained worker startup, observed without consuming it. The
 /// startup pump still owns both Replies and alone may resume the receive. A generic pending
 /// message or another domain's READY cannot wake a lower-edge owner.

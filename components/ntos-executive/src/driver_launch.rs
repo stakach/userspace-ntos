@@ -73733,6 +73733,16 @@ pub(crate) unsafe fn redrive_nested_hosted_hook_class_for_parent_file_service_wa
     hosted_input_hook_live::redrive_nested_class_for_parent_file_service_wait(row_id)
 }
 
+/// The selected unACKed callback owns the only File parent whose class worker
+/// startup can make this root poll useful. The returned digest grants no effect.
+pub(crate) unsafe fn nested_hosted_hook_class_startup_retry_identity() -> Option<u64> {
+    let QueuedCallbackRootAction::ServiceOwnedWait(selector) = queued_callback_root_action()?
+        else { return None };
+    let floor = queued_callback_file_floor(selector)?;
+    let row = top_generic_file_waiting_for_child_after(floor)?;
+    hosted_input_hook_live::nested_class_startup_retry_identity_for_parent_file(row)
+}
+
 pub(crate) unsafe fn redrive_nested_hosted_hook_forward() -> bool {
     hosted_input_hook_live::redrive_nested_ready()
 }

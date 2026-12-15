@@ -9164,9 +9164,13 @@ pub(crate) unsafe fn root_work_ready_now(
     handler: &ExecNtHandler,
     turns: &ParkedTurns,
 ) -> nt_driver_start::ReadyNow {
-    let nested_runner = nested_hosted_file_work_ready().then(|| {
-        nested_runner_deadlines().into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, deadline|
-            (hash ^ deadline.unwrap_or(u64::MAX)).wrapping_mul(0x100_0000_01b3))
+    let class_startup = crate::driver_launch::nested_hosted_hook_class_startup_retry_identity();
+    let nested_runner = (nested_hosted_file_work_ready() || class_startup.is_some()).then(|| {
+        let deadlines = nested_runner_deadlines().into_iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |hash, deadline|
+                (hash ^ deadline.unwrap_or(u64::MAX)).wrapping_mul(0x100_0000_01b3));
+        class_startup.map_or(deadlines, |identity|
+            (deadlines ^ identity).wrapping_mul(0x100_0000_01b3))
     });
     nt_driver_start::ReadyNow {
         kept_pumps: crate::driver_launch::with_service_continuations(|services|
