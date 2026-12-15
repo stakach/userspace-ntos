@@ -9,6 +9,73 @@ use nt_user_host::provider_dispatcher_backend::{
 // The root dispatcher owns canonical sync state. Provider-side bodies never enter this table;
 // its keys are local generation identities published through the authenticated broker.
 static mut ROOT_PROVIDER_SYNC: Option<nt_provider_wait::ProviderLocalSyncCatalog> = None;
+static MUTANT_OWNER_TRACES: AtomicU64 = AtomicU64::new(0);
+
+/// Read-only ownership receipts for a bounded boot investigation. The catalog's
+/// caller identity is authoritative; a provider KMUTANT header is not.
+fn trace_mutant_owner(
+    stage: &[u8],
+    snapshot: nt_provider_wait::ProviderLocalSyncSnapshot,
+    caller: Option<nt_component_suspension::SuspensionCaller>,
+    dispatch_id: u64,
+    wait_id: u64,
+) {
+    if snapshot.kind != nt_provider_wait::ProviderSyncKind::Mutant
+        || MUTANT_OWNER_TRACES.fetch_add(1, Ordering::Relaxed) >= 2048
+    {
+        return;
+    }
+    print_str(b"[root-mutant-owner] stage=");
+    print_str(stage);
+    print_str(b" canonical-id/gen/local-id/body/signal/leases/dispatch/wait=");
+    for (index, value) in [
+        snapshot.canonical.map_or(0, |object| object.object_id),
+        snapshot.canonical.map_or(0, |object| object.object_generation),
+        snapshot.id.raw(),
+        snapshot.body,
+        snapshot.signal_state as u32 as u64,
+        snapshot.wait_leases as u64,
+        dispatch_id,
+        wait_id,
+    ].into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_hex_u64(value);
+    }
+    for (label, identity) in [(b" owner=".as_slice(), snapshot.mutant_owner),
+        (b" caller=".as_slice(), caller)] {
+        print_str(label);
+        match identity {
+            Some(nt_component_suspension::SuspensionCaller::Hosted(hosted)) => {
+                print_str(b"hosted/");
+                for (index, value) in [hosted.client_pi as u64, hosted.client_generation,
+                    hosted.client_tid, hosted.client_badge].into_iter().enumerate() {
+                    if index != 0 { print_str(b"/"); }
+                    print_u64(value);
+                }
+            }
+            Some(nt_component_suspension::SuspensionCaller::Kernel { lane }) => {
+                print_str(b"kernel/"); print_u64(lane.index as u64);
+                print_str(b"/"); print_u64(lane.generation);
+            }
+            None => print_str(b"none"),
+        }
+    }
+    print_str(b"\n");
+}
+
+pub(crate) unsafe fn trace_sync_wait_admission(
+    owner: nt_provider_wait::ProviderWaitOwner,
+    object: nt_provider_wait::ProviderWaitObject,
+    wait_id: u64,
+) {
+    let provider = nt_provider_wait::ProviderDomainIdentity {
+        domain: owner.provider_domain,
+        generation: owner.provider_generation,
+    };
+    if let Some(snapshot) = snapshot_sync_for_stale_trace(provider, object) {
+        trace_mutant_owner(b"request", snapshot, Some(owner.caller), owner.dispatch_id, wait_id);
+    }
+}
 
 unsafe fn sync_catalog_mut(
     provider: nt_provider_wait::ProviderDomainIdentity,
@@ -91,8 +158,16 @@ pub(crate) unsafe fn release_sync_mutant(
     local_identity: u64,
     owner: nt_provider_wait::ProviderWaitOwner,
 ) -> Result<i32, u32> {
-    sync_catalog_mut(provider)?.release_mutant(local_identity, owner)
-        .map_err(|_| 0xC000_000Du32)
+    let catalog = sync_catalog_mut(provider)?;
+    if let Ok(snapshot) = catalog.snapshot_for_body(local_identity) {
+        trace_mutant_owner(b"release-before", snapshot, Some(owner.caller), owner.dispatch_id, 0);
+    }
+    let result = catalog.release_mutant(local_identity, owner)
+        .map_err(|_| 0xC000_000Du32);
+    if let Ok(snapshot) = catalog.snapshot_for_body(local_identity) {
+        trace_mutant_owner(b"release-after", snapshot, Some(owner.caller), owner.dispatch_id, 0);
+    }
+    result
 }
 
 pub(crate) unsafe fn begin_retire_sync(
@@ -201,8 +276,13 @@ impl ProviderEventBacking for NativeEventBacking<'_> {
             domain: owner.provider_domain,
             generation: owner.provider_generation,
         };
-        unsafe { sync_catalog_mut(provider)?.acquire_wait(owner, object) }
-            .map_err(|_| 0xC000_000Du32)
+        let catalog = unsafe { sync_catalog_mut(provider)? };
+        let lease = catalog.acquire_wait(owner, object)
+            .map_err(|_| 0xC000_000Du32)?;
+        if let Ok(snapshot) = catalog.snapshot_for_canonical(object) {
+            trace_mutant_owner(b"lease", snapshot, Some(owner.caller), owner.dispatch_id, 0);
+        }
+        Ok(lease)
     }
 
     fn sync_wait_is_ready(&self, lease: nt_provider_wait::ProviderLocalSyncLease) -> bool {
@@ -211,9 +291,16 @@ impl ProviderEventBacking for NativeEventBacking<'_> {
     }
 
     fn consume_sync_wait(&mut self, lease: nt_provider_wait::ProviderLocalSyncLease) {
-        assert!(unsafe { sync_catalog_for_lease(lease).consume_ready(lease) }
+        let catalog = unsafe { sync_catalog_for_lease(lease) };
+        if let Ok(snapshot) = catalog.snapshot_for_canonical(lease.canonical) {
+            trace_mutant_owner(b"consume-before", snapshot, Some(lease.caller), 0, 0);
+        }
+        assert!(catalog.consume_ready(lease)
             .expect("canonical sync consumption lost its exact lease"),
             "canonical sync waiter selected an unready object");
+        if let Ok(snapshot) = catalog.snapshot_for_canonical(lease.canonical) {
+            trace_mutant_owner(b"consume-after", snapshot, Some(lease.caller), 0, 0);
+        }
     }
 
     fn release_sync_wait(&mut self, lease: nt_provider_wait::ProviderLocalSyncLease) {
