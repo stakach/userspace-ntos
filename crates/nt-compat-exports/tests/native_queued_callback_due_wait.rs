@@ -223,7 +223,7 @@ impl QueuedCallbackSelector {{ fn wait_owner(self) -> HostedDriverWaitOwner {{ s
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum QueuedCallbackRootAction {{
     NeedsChild(QueuedCallbackSelector), ResumeRecordedStep(QueuedCallbackSelector),
-    RetryRestore(QueuedCallbackSelector), Done,
+    RetryRestore(QueuedCallbackSelector), ServiceOwnedWait(QueuedCallbackSelector), Done,
 }}
 #[derive(Clone, Copy)]
 struct Shared {{ route: Route, dispatch: u64 }}

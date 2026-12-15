@@ -247,6 +247,8 @@ pub(crate) enum QueuedCallbackRootAction {
     NeedsChild(QueuedCallbackSelector),
     ResumeRecordedStep(QueuedCallbackSelector),
     RetryRestore(QueuedCallbackSelector),
+    /// Its own physical service wait may be woken while the callback pump stays parked.
+    ServiceOwnedWait(QueuedCallbackSelector),
 }
 
 pub(crate) enum QueuedCallbackProgress {
@@ -735,6 +737,9 @@ pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootA
                 Some(QueuedCallbackRootAction::ResumeRecordedStep(selector)),
         component_scheduler::HostedPumpRestore::ChildWorkReady { .. } =>
             Some(QueuedCallbackRootAction::NeedsChild(selector)),
+        pump @ component_scheduler::HostedPumpRestore::ParkedDispatchWait(_)
+            if !pump.retryable_continuation() =>
+                Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)),
         pump if pump.retryable_continuation() =>
                 Some(QueuedCallbackRootAction::RetryRestore(selector)),
         _ => None,
@@ -822,7 +827,7 @@ pub(crate) unsafe fn watch_queued_callback_root_retirement(
         Some(QueuedCallbackRootAction::NeedsChild(selected)
             | QueuedCallbackRootAction::ResumeRecordedStep(selected)
             | QueuedCallbackRootAction::RetryRestore(selected)) => selected,
-        None => return false,
+        Some(QueuedCallbackRootAction::ServiceOwnedWait(_)) | None => return false,
     };
     if selected != selector || queued_callback_file_floor(selector).is_none()
     { return false; }

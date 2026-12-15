@@ -317,6 +317,7 @@ pub mod driver_launch {
         NeedsChild(QueuedCallbackSelector),
         ResumeRecordedStep(QueuedCallbackSelector),
         RetryRestore(QueuedCallbackSelector),
+        ServiceOwnedWait(QueuedCallbackSelector),
     }
     pub static ACTION: Mutex<Option<QueuedCallbackRootAction>> = Mutex::new(None);
     pub static REFRESHED: Mutex<Option<QueuedCallbackSelector>> = Mutex::new(None);

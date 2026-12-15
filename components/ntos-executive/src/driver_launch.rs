@@ -18308,7 +18308,8 @@ pub(crate) unsafe fn service_queued_callback_owner_due_wait(
     if !matches!(expected_action,
         QueuedCallbackRootAction::NeedsChild(current)
         | QueuedCallbackRootAction::ResumeRecordedStep(current)
-        | QueuedCallbackRootAction::RetryRestore(current) if current == selector)
+        | QueuedCallbackRootAction::RetryRestore(current)
+        | QueuedCallbackRootAction::ServiceOwnedWait(current) if current == selector)
         || queued_callback_root_action() != Some(expected_action)
     { return 0; }
     hosted_driver_wait_wake_due_inner(crate::nt_time_snapshot(), Some(selector.wait_owner()))

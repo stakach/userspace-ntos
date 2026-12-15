@@ -15756,6 +15756,7 @@ unsafe fn trace_queued_callback_root_failure(
         Action::NeedsChild(selector) => ("needs-child", selector.diagnostic_identity()),
         Action::ResumeRecordedStep(selector) => ("resume-step", selector.diagnostic_identity()),
         Action::RetryRestore(selector) => ("retry-restore", selector.diagnostic_identity()),
+        Action::ServiceOwnedWait(selector) => ("service-owned-wait", selector.diagnostic_identity()),
     });
     let top = current.last().copied();
     let mut record = nt_printf::record::RecordBuffer::<1536>::new();
@@ -16343,7 +16344,7 @@ impl ParkedRootQueuedCallbackPermit {
         let action = crate::driver_launch::queued_callback_root_action()?;
         let selector = match action {
             Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
-            | Action::RetryRestore(selector) => selector,
+            | Action::RetryRestore(selector) | Action::ServiceOwnedWait(selector) => selector,
         };
         crate::driver_launch::queued_callback_file_floor(selector)?;
         Some(Self(selector, action))
@@ -16353,7 +16354,7 @@ impl ParkedRootQueuedCallbackPermit {
         use crate::driver_launch::QueuedCallbackRootAction as Action;
         matches!(crate::driver_launch::queued_callback_root_action(),
             Some(Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
-                | Action::RetryRestore(selector))
+                | Action::RetryRestore(selector) | Action::ServiceOwnedWait(selector))
                 if selector == self.0)
             && crate::driver_launch::queued_callback_file_floor(self.0).is_some()
     }
@@ -17305,11 +17306,20 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
     };
     let selector = match action {
         Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
-        | Action::RetryRestore(selector) => selector,
+        | Action::RetryRestore(selector) | Action::ServiceOwnedWait(selector) => selector,
     };
     let Some(floor) = crate::driver_launch::queued_callback_file_floor(selector) else {
         return FilePumpTurn::Retained;
     };
+    // Waking this callback's exact service wait only ACKs its suspended Reply. It does not
+    // restore or execute the callback, so a newer File child still settles first below.
+    // Service the wait before inspecting that child: it may itself be waiting for this ACK.
+    if matches!(action, Action::ServiceOwnedWait(_))
+        && crate::driver_launch::queued_callback_root_action() == Some(action)
+        && crate::driver_launch::service_queued_callback_owner_due_wait(selector, action) != 0
+    {
+        return FilePumpTurn::Progressed;
+    }
     // A nested File receive above this callback's floor can become ready without another
     // child Call. Settle it before even a NeedsChild step, or that step can repeatedly find
     // no runnable child while the ACKed File owner waits ready (#785).
@@ -17322,6 +17332,10 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
             else { return FilePumpTurn::Retained };
             Some(row)
         }
+        // This callback's service wait is still unACKed. A newer File child may wait for
+        // that ACK, but it cannot grant a callback child turn or terminal retirement watch.
+        FilePumpTurn::AwaitingLocalChild if matches!(action, Action::ServiceOwnedWait(_)) =>
+            return FilePumpTurn::Retained,
         other => return other,
     };
     // The File transition may have created a newer callback. Only the same exact row may
@@ -17329,6 +17343,8 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
     if crate::driver_launch::queued_callback_root_action() != Some(action) {
         return FilePumpTurn::Progressed;
     }
+    // The next settlement reselects RetryRestore only after the wait Reply is ACKed.
+    if matches!(action, Action::ServiceOwnedWait(_)) { return FilePumpTurn::Retained; }
     if let Action::NeedsChild(selector) = action {
         let step = match hook_parent {
             Some(row) => drive_one_nested_hook_class_child_step_for_parent_file(row),

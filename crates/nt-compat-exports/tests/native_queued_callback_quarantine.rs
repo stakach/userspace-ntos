@@ -214,7 +214,16 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     fixture.push_str(&model_module("call", CALL));
     fixture.push_str("}\n");
     for declaration in QUEUE_ITEMS {
-        fixture.push_str(&item(QUEUE, declaration));
+        let source = item(QUEUE, declaration);
+        // This fixture's compact pump uses a struct variant for its scripted readiness.
+        if *declaration == "pub(crate) unsafe fn queued_callback_root_action(" {
+            fixture.push_str(&source.replace(
+                "component_scheduler::HostedPumpRestore::ParkedDispatchWait(_)",
+                "component_scheduler::HostedPumpRestore::ParkedDispatchWait { .. }",
+            ));
+        } else {
+            fixture.push_str(&source);
+        }
         fixture.push('\n');
     }
     fixture.push_str("unsafe fn trace_queued_callback_wait_action(_: usize, _: &Row) {}\n");
@@ -268,7 +277,7 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native queued-callback quarantine regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 23 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 24 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS: &str = r#"
@@ -521,6 +530,7 @@ pub mod executor {
 static NEXT_STEP_INDETERMINATE: AtomicBool = AtomicBool::new(false);
 static FILE_RETRY_PENDING: AtomicBool = AtomicBool::new(false);
 static FILE_UNREADY_PENDING: AtomicBool = AtomicBool::new(false);
+static FILE_AWAITING_CHILD: AtomicBool = AtomicBool::new(false);
 static NEWEST_FILE_ROW: AtomicU64 = AtomicU64::new(1);
 static HOOK_CHILD_PARENT_FILE_ROW: AtomicU64 = AtomicU64::new(0);
 static UNRELATED_GENERIC_READY: AtomicBool = AtomicBool::new(false);
@@ -550,7 +560,10 @@ unsafe fn drive_one_nested_hook_class_child_step_for_parent_file(
     service_sec_image::NestedChildStep { ran: true, indeterminate: false }
 }
 unsafe fn settle_one_generic_file_pump_after(floor: u64) -> FilePumpTurn {
-    if FILE_RETRY_PENDING.swap(false, Ordering::Relaxed) {
+    if FILE_AWAITING_CHILD.load(Ordering::Relaxed) {
+        log("file-awaiting-child");
+        FilePumpTurn::AwaitingLocalChild
+    } else if FILE_RETRY_PENDING.swap(false, Ordering::Relaxed) {
         assert_eq!(floor, 0, "only the callback's captured File floor authorizes this retry");
         log("file-retry");
         FilePumpTurn::Progressed
@@ -589,6 +602,9 @@ unsafe fn held_settlement_owner() -> Option<nt_driver_start::ParkedTurn> {
 }
 
 pub mod driver_launch {
+    pub(crate) unsafe fn service_queued_callback_owner_due_wait(
+        _: QueuedCallbackSelector, _: QueuedCallbackRootAction,
+    ) -> u64 { 0 }
     pub(crate) unsafe fn nested_hosted_hook_class_ready_for_parent_file(row: u64) -> bool {
         crate::HOOK_CHILD_PARENT_FILE_ROW.load(std::sync::atomic::Ordering::Relaxed) == row
     }
@@ -719,6 +735,7 @@ fn reset() {
     *component_scheduler::NEXT_STOP.lock().unwrap() = None;
     FILE_RETRY_PENDING.store(false, Ordering::Relaxed);
     FILE_UNREADY_PENDING.store(false, Ordering::Relaxed);
+    FILE_AWAITING_CHILD.store(false, Ordering::Relaxed);
     NEWEST_FILE_ROW.store(1, Ordering::Relaxed);
     HOOK_CHILD_PARENT_FILE_ROW.store(0, Ordering::Relaxed);
     UNRELATED_GENERIC_READY.store(false, Ordering::Relaxed);
@@ -1157,7 +1174,9 @@ fn a_callback_stopped_on_its_own_service_wait_retains_until_exact_wake() {
             component_scheduler::HostedPumpRestore::ParkedDispatchWait {
                 reply: 79, parent, .. }) if **parent == 1079));
         assert!(unsettled_queued_callback(), "the wait still owns the root");
-        assert!(queued_callback_root_action().is_none(), "no ACK, no retry");
+        assert!(matches!(queued_callback_root_action(),
+            Some(QueuedCallbackRootAction::ServiceOwnedWait(current)) if current == selector),
+            "the exact unACKed wait may be serviced without restoring the callback");
         assert!(settle_unselectable_queued_callback().is_none(), "an exact wait stays live");
         assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 0);
         component_scheduler::PARKED_WAIT_READY.store(true, Ordering::Relaxed);
@@ -1186,6 +1205,29 @@ fn a_callback_stopped_on_its_own_service_wait_retains_until_exact_wake() {
         assert!(matches!(resume_queued_callback_after_file_settlement(retry),
             QueuedCallbackProgress::Blocked), "a duplicate retry has no owner");
         assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[test]
+fn parked_wait_and_newer_file_child_take_retained_receive_without_callback_watch() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    reset();
+    unsafe {
+        let selector = park(Q, 79);
+        let step = service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+        assert!(matches!(record_queued_callback_child_step(selector, step),
+            QueuedCallbackProgress::RecordedStep));
+        *component_scheduler::NEXT_STOP.lock().unwrap() = Some("dispatch-wait");
+        expect_progress(resume_queued_callback_after_file_settlement(selector), "PendingRestore");
+        assert!(matches!(queued_callback_root_action(),
+            Some(QueuedCallbackRootAction::ServiceOwnedWait(current)) if current == selector));
+        FILE_AWAITING_CHILD.store(true, Ordering::Relaxed);
+        assert_eq!(settled(settle_queued_callbacks()), "retained",
+            "an unACKed callback wait cannot open a callback child receive turn");
+        assert!(LOG.lock().unwrap().iter().any(|event| event == "file-awaiting-child"));
+        assert!(!(&*core::ptr::addr_of!(ROOT_RETIREMENT_WATCHES)).watched(selector.claim),
+            "the callback has no terminal ACK to watch before its own wait ACK");
+        assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 0);
     }
 }
 
@@ -1228,7 +1270,8 @@ fn a_first_entry_stopped_on_its_own_service_wait_stays_parked() {
         assert!(row.claim.entered(), "never ACKed");
         assert!(unsettled_queued_callback());
         assert_eq!(lane_admission(Q), QueuedCallbackLaneAdmission::SettleFirst);
-        assert!(queued_callback_root_action().is_none());
+        assert!(matches!(queued_callback_root_action(),
+            Some(QueuedCallbackRootAction::ServiceOwnedWait(_))));
         assert!(settle_unselectable_queued_callback().is_none());
         assert!(!OUT.lock().unwrap().contains("[queued-callback-quarantine]"));
     }
