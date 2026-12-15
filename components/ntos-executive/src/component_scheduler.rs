@@ -1155,9 +1155,20 @@ unsafe fn park_member_scheduler_service() -> (SchedulerYieldStep, SchedulerYield
 
 unsafe fn member_service_owed(mut entered: EnteredPump) -> SchedulerReceiveIteration {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    // A renewed receive may have adopted the provider's next Call after the previous wait
+    // ACK. Refresh the member's channel only from that exact route's current Reply, before
+    // parking its scheduler service; the returned continuation must retain the new binding.
+    let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
+    if let (Some(route), Some(_)) = (entered.route, dispatch) {
+        if entered.channel.ingress_route == Some(route)
+            && entered.result.reply_cap != 0
+            && runtime::current_reply(route).ok() == Some(entered.result.reply_cap)
+        {
+            entered.channel.reply_cap = entered.result.reply_cap;
+        }
+    }
     let (step, origin) = park_member_scheduler_service();
     entered.step = step;
-    let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
     SchedulerReceiveIteration::Retained(PendingSchedulerYield {
         entered,
         dispatch,

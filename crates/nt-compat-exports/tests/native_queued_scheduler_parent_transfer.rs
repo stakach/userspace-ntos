@@ -86,13 +86,29 @@ impl ParkedParentHandle {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)] enum SchedulerYieldOrigin {
     ServiceRefused, PhysicalParkRetained,
 }
-#[derive(Clone, Copy)] struct EnteredPump { route: Option<u64>, step: SchedulerYieldStep }
+#[derive(Clone, Copy)] struct Channel { ingress_route: Option<u64>, reply_cap: u64 }
+#[derive(Clone, Copy)] struct PumpResult { reply_cap: u64 }
+#[derive(Clone, Copy)] struct EnteredPump {
+    route: Option<u64>, step: SchedulerYieldStep, channel: Channel, result: PumpResult,
+}
 struct PendingSchedulerYield {
     entered: EnteredPump, dispatch: Option<u64>, origin: SchedulerYieldOrigin,
     waiting_for_projection: bool, waiting_for_page: bool, service_epoch: Option<u64>,
 }
+impl PendingSchedulerYield {
+    fn child_work_identity(&self) -> Option<(u64, u64, u64)> {
+        let route = self.entered.route?;
+        let dispatch = self.dispatch?;
+        let reply = self.entered.result.reply_cap;
+        (reply != 0 && self.entered.channel.ingress_route == Some(route)
+            && self.entered.channel.reply_cap == reply).then_some((route, dispatch, reply))
+    }
+}
 enum SchedulerReceiveIteration { Retained(PendingSchedulerYield) }
 fn scheduler_service_epoch() -> u64 { 7 }
+static LIVE_ROUTE: AtomicU64 = AtomicU64::new(13);
+static LIVE_DISPATCH: AtomicU64 = AtomicU64::new(13);
+static LIVE_REPLY: AtomicU64 = AtomicU64::new(82015);
 mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     pub mod nested {
         pub enum ServiceParkOutcome {
@@ -107,22 +123,74 @@ mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
             ServiceParkOutcome::Parked(super::super::super::super::super::ParkedParentHandle)
         }
     }
-    pub fn dispatch(route: u64) -> Result<u64, ()> { Ok(route) }
+    pub fn dispatch(route: u64) -> Result<u64, ()> {
+        (route == super::super::super::super::LIVE_ROUTE.load(
+            super::super::super::super::Ordering::SeqCst))
+            .then(|| super::super::super::super::LIVE_DISPATCH.load(
+                super::super::super::super::Ordering::SeqCst)).ok_or(())
+    }
+    pub fn current_reply(route: u64) -> Result<u64, ()> {
+        (route == super::super::super::super::LIVE_ROUTE.load(
+            super::super::super::super::Ordering::SeqCst))
+            .then(|| super::super::super::super::LIVE_REPLY.load(
+                super::super::super::super::Ordering::SeqCst)).ok_or(())
+    }
 }}}}
 fn pending_ticket(_: Ticket) -> bool { PHASE.load(Ordering::SeqCst) == RESTORE_PENDING }
 "#;
 
 const RUNNER: &str = r#"
+fn entered(route: u64, channel_reply: u64, result_reply: u64) -> EnteredPump {
+    EnteredPump {
+        route: Some(route), step: SchedulerYieldStep::Receive,
+        channel: Channel { ingress_route: Some(route), reply_cap: channel_reply },
+        result: PumpResult { reply_cap: result_reply },
+    }
+}
 #[test]
 fn parked_parent_becomes_retryable_before_its_scheduler_service() {
-    let entered = EnteredPump { route: Some(13), step: SchedulerYieldStep::Receive };
-    let SchedulerReceiveIteration::Retained(pending) = (unsafe { member_service_owed(entered) });
+    let SchedulerReceiveIteration::Retained(pending) =
+        (unsafe { member_service_owed(entered(13, 82015, 82015)) });
     assert_eq!(pending.origin, SchedulerYieldOrigin::ServiceRefused);
     let SchedulerYieldStep::Restore(ticket) = pending.entered.step else {
         panic!("parked parent must retain the exact restore ticket");
     };
     assert!(pending_ticket(ticket), "the exact parent is still Parked, so the restore refuses it");
     assert_eq!(pending.service_epoch, Some(7));
+}
+#[test]
+fn renewed_member_yield_adopts_only_its_exact_new_reply_before_parking() {
+    // The prior wait's Reply was 81942. The next received Call and canonical route now
+    // own 82015; root must be able to select the returned scheduler continuation.
+    LIVE_ROUTE.store(13, Ordering::SeqCst);
+    LIVE_DISPATCH.store(13, Ordering::SeqCst);
+    LIVE_REPLY.store(82015, Ordering::SeqCst);
+    let SchedulerReceiveIteration::Retained(pending) =
+        (unsafe { member_service_owed(entered(13, 81942, 82015)) });
+    assert_eq!(pending.entered.channel.reply_cap, 82015,
+        "the new exact Reply must replace the previous wait's Reply");
+    assert_eq!(pending.child_work_identity(), Some((13, 13, 82015)));
+}
+#[test]
+fn stale_or_missing_canonical_reply_cannot_refresh_member_channel() {
+    LIVE_ROUTE.store(13, Ordering::SeqCst);
+    LIVE_DISPATCH.store(13, Ordering::SeqCst);
+    for (route, result_reply, live_reply) in
+        [(13, 82015, 81942), (14, 82015, 82015), (13, 0, 0)] {
+        LIVE_REPLY.store(live_reply, Ordering::SeqCst);
+        let SchedulerReceiveIteration::Retained(pending) =
+            (unsafe { member_service_owed(entered(route, 81942, result_reply)) });
+        assert_eq!(pending.entered.channel.reply_cap, 81942,
+            "a stale, foreign or zero Reply must not be adopted");
+        assert_eq!(pending.child_work_identity(), None);
+    }
+    LIVE_REPLY.store(82015, Ordering::SeqCst);
+    let mut foreign_channel = entered(13, 81942, 82015);
+    foreign_channel.channel.ingress_route = Some(14);
+    let SchedulerReceiveIteration::Retained(pending) =
+        (unsafe { member_service_owed(foreign_channel) });
+    assert_eq!(pending.entered.channel.reply_cap, 81942);
+    assert_eq!(pending.child_work_identity(), None);
 }
 "#;
 
