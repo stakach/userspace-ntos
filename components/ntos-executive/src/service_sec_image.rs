@@ -20691,31 +20691,30 @@ fn hosted_process_wait_snapshot(
         return None;
     }
     let (count, overflow) = nt_handler.hosted_thread_quiesce_records_for_pi(pi, threads);
-    let mut relevant = 0usize;
-    let mut all_parked = true;
-    for thread in threads[..count].iter().copied() {
-        match thread.state {
-            Some(nt_process::ThreadState::Ready) | Some(nt_process::ThreadState::Running) => {
-                relevant += 1;
-                all_parked = false;
-            }
-            Some(nt_process::ThreadState::Waiting) => {
-                relevant += 1;
-                if !thread_wait_state_badge_parked(thread.badge) {
-                    all_parked = false;
+    use nt_hosted_runtime::HostedThreadParkState as ParkState;
+    let census = nt_hosted_runtime::hosted_thread_parked_census(
+        threads[..count]
+            .iter()
+            .copied()
+            .map(|thread| match thread.state {
+                Some(nt_process::ThreadState::Ready) | Some(nt_process::ThreadState::Running) => {
+                    ParkState::ReadyOrRunning
                 }
-            }
-            Some(nt_process::ThreadState::Initialized)
-            | Some(nt_process::ThreadState::Suspended)
-            | Some(nt_process::ThreadState::Terminated)
-            | None => {}
-        }
-    }
+                Some(nt_process::ThreadState::Waiting) => ParkState::Waiting {
+                    parked: thread_wait_state_badge_parked(thread.badge),
+                },
+                Some(nt_process::ThreadState::Initialized)
+                | Some(nt_process::ThreadState::Suspended)
+                | Some(nt_process::ThreadState::Terminated) => ParkState::Inactive,
+                None => ParkState::Unknown,
+            }),
+        overflow,
+    );
     Some(HostedProcessWaitSnapshot {
         owner,
         count,
-        live: overflow || relevant != 0,
-        all_parked: !overflow && relevant != 0 && all_parked,
+        live: census.live,
+        all_parked: census.all_parked,
         overflow,
     })
 }

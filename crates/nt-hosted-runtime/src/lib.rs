@@ -40,6 +40,10 @@ mod start_menu_phase;
 mod start_thread_call_timing;
 mod root_gap_route;
 mod setup_owner_census;
+mod hosted_thread_parked_census;
+pub use hosted_thread_parked_census::{
+    hosted_thread_parked_census, HostedThreadParkState, HostedThreadParkedCensus,
+};
 mod setup_registry_write_receipt;
 mod installer_fault_receipt;
 mod primary_alias_activation;
