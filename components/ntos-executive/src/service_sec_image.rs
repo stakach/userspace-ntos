@@ -17359,6 +17359,28 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
             else { return FilePumpTurn::Retained };
             Some(row)
         }
+        FilePumpTurn::Retained if matches!(action, Action::ServiceOwnedWait(_)) => {
+            // The selected callback's own Reply stays unACKed. Its newer File
+            // pump can still own a distinct class source that needs a worker
+            // before the File return can wake this service wait.
+            let Some(row) = crate::driver_launch::top_generic_file_waiting_for_child_after(floor)
+                .filter(|row| crate::driver_launch::nested_hosted_hook_class_ready_for_parent_file(*row))
+            else { return FilePumpTurn::Retained };
+            if crate::driver_launch::queued_callback_root_action() != Some(action) {
+                return FilePumpTurn::Progressed;
+            }
+            let outcome =
+                crate::driver_launch::redrive_nested_hosted_hook_class_for_parent_file_service_wait(row);
+            if crate::driver_launch::queued_callback_root_action() != Some(action) {
+                return FilePumpTurn::Progressed;
+            }
+            return match outcome {
+                nt_component_suspension::NestedChildRedrive::Progressed => FilePumpTurn::Progressed,
+                nt_component_suspension::NestedChildRedrive::Waiting
+                | nt_component_suspension::NestedChildRedrive::OwnedPending
+                | nt_component_suspension::NestedChildRedrive::Uncertain => FilePumpTurn::Retained,
+            };
+        }
         // This callback's service wait is still unACKed. A newer File child may wait for
         // that ACK, but it cannot grant a callback child turn or terminal retirement watch.
         FilePumpTurn::AwaitingLocalChild if matches!(action, Action::ServiceOwnedWait(_)) =>

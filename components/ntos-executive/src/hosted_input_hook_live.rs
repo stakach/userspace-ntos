@@ -1412,6 +1412,40 @@ pub(super) unsafe fn redrive_nested_class_for_parent_file(
     else { Outcome::Waiting }
 }
 
+/// The selected queued callback is waiting for its own Hook Reply, while the
+/// newer File pump holds this exact class source. Its ordinary class worker may
+/// still be entered by the enclosing Port Hook. Prepare a distinct worker under
+/// the class lane's durable startup row before attempting the captured source;
+/// neither the callback's Reply nor its child-step receipt is touched here.
+pub(super) unsafe fn redrive_nested_class_for_parent_file_service_wait(
+    parent_file_row_id: u64,
+) -> nt_component_suspension::NestedChildRedrive {
+    use nt_component_suspension::NestedChildRedrive as Outcome;
+    let Some(work) = class_sources().iter().rev().find(|row|
+        row.parent_file_owner_row_id == parent_file_row_id && class_source_ready(row))
+    else { return Outcome::Waiting };
+    if work.entered { return redrive_nested_class_for_parent_file(parent_file_row_id); }
+    let Some((port_index, port_instance, _)) =
+        hosted_driver_device_route_by_device_id(work.port_device.device_id().raw())
+    else { return Outcome::Waiting };
+    if instance_domain_identity(port_instance) != Some(work.port_device.domain()) {
+        return Outcome::Waiting;
+    }
+    // A worker startup can enter and retain its own physical Reply even when
+    // the source has not changed. Compare the durable lane owners before
+    // classifying a busy result as a pure pre-entry refusal.
+    let before = hosted_class_irp_lane::ordinary_pool_census(port_index);
+    let preparation = hosted_class_irp_lane::prepare_available(port_index);
+    let after = hosted_class_irp_lane::ordinary_pool_census(port_index);
+    // A previously fenced startup is no more admissible than one fenced by
+    // this attempt; neither is evidence of a clean pre-entry refusal.
+    if after.4 != 0 { return Outcome::Uncertain; }
+    if after.3 > 0 { return Outcome::OwnedPending; }
+    if after != before { return Outcome::Progressed; }
+    if preparation.is_err() { return Outcome::Waiting; }
+    redrive_nested_class_for_parent_file(parent_file_row_id)
+}
+
 pub(super) fn entered_port_source_unpublished() -> bool {
     port_sources().iter().any(|port| port.entered && !port.published)
 }

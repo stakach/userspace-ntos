@@ -73727,6 +73727,12 @@ pub(crate) unsafe fn redrive_nested_hosted_hook_class_for_parent_file(
     hosted_input_hook_live::redrive_nested_class_for_parent_file(row_id)
 }
 
+pub(crate) unsafe fn redrive_nested_hosted_hook_class_for_parent_file_service_wait(
+    row_id: u64,
+) -> nt_component_suspension::NestedChildRedrive {
+    hosted_input_hook_live::redrive_nested_class_for_parent_file_service_wait(row_id)
+}
+
 pub(crate) unsafe fn redrive_nested_hosted_hook_forward() -> bool {
     hosted_input_hook_live::redrive_nested_ready()
 }
