@@ -7,8 +7,8 @@ use alloc::vec::Vec;
 
 #[derive(Clone, Copy)]
 struct ThreadWaitPark {
-    badge_plus_one: u64,
-    site: &'static core::panic::Location<'static>,
+    badge: u64,
+    site: Option<&'static core::panic::Location<'static>>,
 }
 
 pub struct ThreadWaitParkTable {
@@ -38,35 +38,26 @@ impl ThreadWaitParkTable {
     }
 
     pub fn contains(&self, badge: u64) -> bool {
-        let needle = badge.saturating_add(1);
-        needle != 0
-            && self
-                .entries
-                .iter()
-                .any(|entry| entry.badge_plus_one == needle)
+        self.entries
+            .iter()
+            .any(|entry| entry.site.is_some() && entry.badge == badge)
     }
 
     pub fn site(&self, badge: u64) -> Option<&'static core::panic::Location<'static>> {
-        let needle = badge.checked_add(1)?;
         self.entries
             .iter()
-            .find(|entry| entry.badge_plus_one == needle)
-            .map(|entry| entry.site)
+            .find(|entry| entry.site.is_some() && entry.badge == badge)
+            .and_then(|entry| entry.site)
     }
 
     pub fn park(&mut self, badge: u64, site: &'static core::panic::Location<'static>) {
-        let encoded = badge.saturating_add(1);
-        if encoded == 0 || self.contains(badge) {
+        if self.contains(badge) {
             return;
         }
-        if let Some(slot) = self
-            .entries
-            .iter_mut()
-            .find(|slot| slot.badge_plus_one == 0)
-        {
+        if let Some(slot) = self.entries.iter_mut().find(|slot| slot.site.is_none()) {
             *slot = ThreadWaitPark {
-                badge_plus_one: encoded,
-                site,
+                badge,
+                site: Some(site),
             };
             return;
         }
@@ -78,19 +69,15 @@ impl ThreadWaitParkTable {
             }
         }
         self.entries.push(ThreadWaitPark {
-            badge_plus_one: encoded,
-            site,
+            badge,
+            site: Some(site),
         });
     }
 
     pub fn clear(&mut self, badge: u64) {
-        let encoded = badge.saturating_add(1);
-        if encoded == 0 {
-            return;
-        }
         for slot in &mut self.entries {
-            if slot.badge_plus_one == encoded {
-                slot.badge_plus_one = 0;
+            if slot.site.is_some() && slot.badge == badge {
+                slot.site = None;
             }
         }
     }
@@ -99,7 +86,7 @@ impl ThreadWaitParkTable {
         (
             self.entries
                 .iter()
-                .filter(|entry| entry.badge_plus_one != 0)
+                .filter(|entry| entry.site.is_some())
                 .count(),
             self.entries.len(),
             self.entries.capacity(),
@@ -111,7 +98,7 @@ impl ThreadWaitParkTable {
 
 #[cfg(test)]
 mod tests {
-    use super::ThreadWaitParkTable;
+    use super::{ThreadWaitPark, ThreadWaitParkTable};
 
     #[track_caller]
     fn park(table: &mut ThreadWaitParkTable, badge: u64) {
@@ -134,5 +121,21 @@ mod tests {
         assert_eq!(table.stats().1, 1);
         assert!(table.reset(2));
         assert_eq!(table.stats().0, 0);
+    }
+
+    #[test]
+    fn distinct_upper_badges_do_not_share_a_park_record() {
+        assert_eq!(
+            core::mem::size_of::<ThreadWaitPark>(),
+            2 * core::mem::size_of::<u64>()
+        );
+        let mut table = ThreadWaitParkTable::new();
+        park(&mut table, u64::MAX - 1);
+        assert!(table.contains(u64::MAX - 1));
+        assert!(!table.contains(u64::MAX));
+        park(&mut table, u64::MAX);
+        assert_eq!(table.stats().0, 2);
+        table.clear(u64::MAX - 1);
+        assert!(table.contains(u64::MAX));
     }
 }
