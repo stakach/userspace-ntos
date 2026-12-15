@@ -120,7 +120,10 @@ impl QuarantineCause {
     /// selects a parked pump only by its child identity, then runs its child or retries it.
     fn undrivable(pump: &component_scheduler::HostedPumpRestore) -> Option<Self> {
         let child = matches!(pump, component_scheduler::HostedPumpRestore::ChildWorkReady { .. });
-        if pump.child_work_identity().is_some() && (child || pump.retryable_continuation()) {
+        let owned_wait = pump.retained_service_wait() && pump.awaiting_own_wake();
+        if pump.child_work_identity().is_some()
+            && (child || pump.retryable_continuation() || owned_wait)
+        {
             None
         } else if pump.awaiting_own_wake() || pump.retryable_continuation() {
             Some(Self::AwaitingOwnWake)

@@ -469,16 +469,35 @@ impl HostedPumpRestore {
     }
 
     pub(super) fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
-        let (channel, dispatch, reply_cap) = match self {
+        let (channel, dispatch, reply_cap, retained_wait) = match self {
             Self::ChildWorkReady { result, channel, dispatch, .. } =>
-                (channel, *dispatch, result.reply_cap),
+                (channel, *dispatch, result.reply_cap, None),
             Self::ChildWorkPending(pending) =>
-                (&pending.channel, pending.dispatch, pending.result.reply_cap),
+                (&pending.channel, pending.dispatch, pending.result.reply_cap, None),
             Self::SchedulerYieldRetained(pending) =>
-                (&pending.entered.channel, pending.dispatch?, pending.entered.result.reply_cap),
+                (&pending.entered.channel, pending.dispatch?, pending.entered.result.reply_cap,
+                    None),
+            Self::ParkedDispatchWait(pending) =>
+                (&pending.entered.channel, pending.wait.dispatch, pending.wait.reply,
+                    Some((&pending.entered, pending.wait, false))),
+            Self::NestedAcknowledgedWait(pending) if pending.retryable =>
+                (&pending.entered.channel, pending.wait.dispatch, pending.wait.reply,
+                    Some((&pending.entered, pending.wait, true))),
             _ => return None,
         };
         if reply_cap == 0 || channel.reply_cap != reply_cap { return None; }
+        if let Some((entered, wait, nested)) = retained_wait {
+            let result = &entered.result;
+            let saved = result.service_wait_yield?;
+            if entered.route != Some(wait.route)
+                || channel.ingress_route != Some(wait.route)
+                || result.reply_cap != wait.reply
+                || saved.route != wait.route || saved.dispatch != wait.dispatch
+                || saved.reply != wait.reply || saved.token != wait.token
+                || if nested { !result.is_nested_acknowledged_wait_yield() }
+                    else { !result.is_service_wait_yield() }
+            { return None; }
+        }
         Some(ChildWorkPhysicalIdentity {
             route: channel.ingress_route?, dispatch, reply_cap,
             tcb: channel.tcb, pml4: channel.pml4, shared_va: channel.shared_va,
@@ -514,6 +533,13 @@ impl HostedPumpRestore {
             || matches!(self, Self::NestedAcknowledgedWait(pending) if pending.retryable && !pending.ready())
             || matches!(self, Self::ChildWorkPending(pending)
                 if pending.waiting_on_projection() || pending.waiting_on_execution())
+    }
+
+    /// A typed service wait still owns its receive half. Projection and execution waits use
+    /// different fences even when they too await a physical wake.
+    pub(crate) fn retained_service_wait(&self) -> bool {
+        matches!(self, Self::ParkedDispatchWait(_))
+            || matches!(self, Self::NestedAcknowledgedWait(pending) if pending.retryable)
     }
 
     /// The retained pump stopped at a scheduler yield while its lane still runs: only its own

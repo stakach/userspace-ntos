@@ -369,8 +369,9 @@ pub mod component_scheduler {
         Restored(PumpResult),
         ChildWorkReady { identity: ChildWorkPhysicalIdentity, parent: Box<u64> },
         ChildWorkQuarantined { reply: u64, parent: Box<u64> },
-        /// A File dispatch the callback issued parked a service wait (#420): no child identity.
-        ParkedDispatchWait { ready: bool, reply: u64, parent: Box<u64> },
+        /// The exact receive half and parent stay in this File-owned service wait.
+        ParkedDispatchWait { ready: bool, identity: ChildWorkPhysicalIdentity,
+            reply: u64, parent: Box<u64> },
         /// A child continuation whose retry is fenced for good: an identity, never retryable.
         ChildWorkUnretryable { identity: ChildWorkPhysicalIdentity, parent: Box<u64> },
         /// A member's scheduler yield retained under root's service epoch (#382 C').
@@ -383,25 +384,34 @@ pub mod component_scheduler {
     /// How the next retry turns end: a renewed yield (the default) or needing a child step.
     pub static RETRY_WAKES: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
+    pub static PARKED_WAIT_READY: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
     impl HostedPumpRestore {
         pub fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
             match self {
                 Self::ChildWorkReady { identity, .. }
                 | Self::ChildWorkUnretryable { identity, .. }
-                | Self::SchedulerYieldRetained(PendingYield { identity, .. }) => Some(*identity),
+                | Self::SchedulerYieldRetained(PendingYield { identity, .. })
+                | Self::ParkedDispatchWait { identity, .. } => Some(*identity),
                 _ => None,
             }
         }
         pub fn retryable_continuation(&self) -> bool {
             matches!(self, Self::ParkedDispatchWait { ready: true, .. }
                 | Self::SchedulerYieldRetained(_))
+                || matches!(self, Self::ParkedDispatchWait { .. }
+                    if PARKED_WAIT_READY.load(std::sync::atomic::Ordering::Relaxed))
         }
         pub fn awaits_root_service(&self) -> bool {
             matches!(self, Self::SchedulerYieldRetained(PendingYield { epoch, .. })
                 if *epoch == SERVICE_EPOCH.load(std::sync::atomic::Ordering::Relaxed))
         }
         pub fn awaiting_own_wake(&self) -> bool {
-            matches!(self, Self::ParkedDispatchWait { ready: false, .. })
+            matches!(self, Self::ParkedDispatchWait { ready: false, .. }
+                if !PARKED_WAIT_READY.load(std::sync::atomic::Ordering::Relaxed))
+        }
+        pub fn retained_service_wait(&self) -> bool {
+            matches!(self, Self::ParkedDispatchWait { .. })
         }
     }
     /// What the next resume stops with instead of returning, when a case scripts it.
@@ -423,10 +433,10 @@ pub mod component_scheduler {
         }
         match NEXT_STOP.lock().unwrap().take() {
             Some("dispatch-wait") => return Ok(HostedPumpRestore::ParkedDispatchWait {
-                ready: false, reply: identity.reply_cap, parent,
+                ready: false, identity, reply: identity.reply_cap, parent,
             }),
             Some("woken-dispatch-wait") => return Ok(HostedPumpRestore::ParkedDispatchWait {
-                ready: true, reply: identity.reply_cap, parent,
+                ready: true, identity, reply: identity.reply_cap, parent,
             }),
             Some("unretryable") =>
                 return Ok(HostedPumpRestore::ChildWorkUnretryable { identity, parent }),
@@ -454,6 +464,10 @@ pub mod component_scheduler {
                         epoch: SERVICE_EPOCH.load(Ordering::Relaxed), identity, parent,
                     })
                 },
+            HostedPumpRestore::ParkedDispatchWait { ready, identity, reply, .. }
+                if ready || PARKED_WAIT_READY.load(Ordering::Relaxed) =>
+                    HostedPumpRestore::Restored(PumpResult { reply_cap: reply,
+                        completed: identity.reply_cap == reply }),
             pump => pump,
         }
     }
@@ -713,6 +727,7 @@ fn reset() {
     service_sec_image::REFUSE.store(false, Ordering::Relaxed);
     component_scheduler::SERVICE_EPOCH.store(0, Ordering::Relaxed);
     component_scheduler::RETRY_WAKES.store(false, Ordering::Relaxed);
+    component_scheduler::PARKED_WAIT_READY.store(false, Ordering::Relaxed);
 }
 
 fn settled(settlement: ConnectPumpSettlement) -> &'static str {
@@ -1125,11 +1140,52 @@ unsafe fn undrivable_resume_quarantines(stop: &'static str, cause: &str) {
 }
 
 #[test]
-fn a_callback_stopped_on_its_own_service_wait_quarantines_as_awaiting_own_wake() {
+fn a_callback_stopped_on_its_own_service_wait_retains_until_exact_wake() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-    for stop in ["dispatch-wait", "woken-dispatch-wait"] {
-        reset();
-        unsafe { undrivable_resume_quarantines(stop, "awaiting-own-wake"); }
+    reset();
+    unsafe {
+        let selector = park(Q, 79);
+        let step = service_sec_image::NestedChildStep { ran: true, indeterminate: false };
+        assert!(matches!(record_queued_callback_child_step(selector, step),
+            QueuedCallbackProgress::RecordedStep));
+        *component_scheduler::NEXT_STOP.lock().unwrap() = Some("dispatch-wait");
+        expect_progress(resume_queued_callback_after_file_settlement(selector), "PendingRestore");
+        let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("wait row retained");
+        assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Parked);
+        assert!(selector.claim.owns(row) && row.claim.entered());
+        assert!(matches!(&row.continuation, QueuedCallbackContinuation::Parked(
+            component_scheduler::HostedPumpRestore::ParkedDispatchWait {
+                reply: 79, parent, .. }) if **parent == 1079));
+        assert!(unsettled_queued_callback(), "the wait still owns the root");
+        assert!(queued_callback_root_action().is_none(), "no ACK, no retry");
+        assert!(settle_unselectable_queued_callback().is_none(), "an exact wait stays live");
+        assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 0);
+        component_scheduler::PARKED_WAIT_READY.store(true, Ordering::Relaxed);
+        let mut stale_claim = selector;
+        stale_claim.claim.sequence += 1;
+        let mut stale_generation = selector;
+        stale_generation.physical.dispatch.lane.generation += 1;
+        let mut stale_dispatch = selector;
+        stale_dispatch.physical.dispatch.epoch += 1;
+        let mut stale_reply = selector;
+        stale_reply.physical.reply_cap += 1;
+        for stale in [stale_claim, stale_generation, stale_dispatch, stale_reply] {
+            assert!(matches!(resume_queued_callback_after_file_settlement(stale),
+                QueuedCallbackProgress::Blocked), "stale owner cannot consume the wake");
+        }
+        assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 0);
+        let retry = match queued_callback_root_action() {
+            Some(QueuedCallbackRootAction::RetryRestore(retry)) => retry,
+            _ => panic!("the exact wake selects the retained receive"),
+        };
+        assert!(retry == selector, "the wake must not select another queue claim");
+        expect_progress(resume_queued_callback_after_file_settlement(retry), "Completed");
+        assert!((&*core::ptr::addr_of!(CLAIMS))[Q].is_none(), "one terminal ACK retires the row");
+        assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 1);
+        assert!(queued_callback_root_action().is_none());
+        assert!(matches!(resume_queued_callback_after_file_settlement(retry),
+            QueuedCallbackProgress::Blocked), "a duplicate retry has no owner");
+        assert_eq!(component_scheduler::RETRIES.load(Ordering::Relaxed), 1);
     }
 }
 
@@ -1140,11 +1196,9 @@ fn a_callback_stopped_on_an_unretryable_continuation_quarantines_as_unresumable(
     unsafe { undrivable_resume_quarantines("unretryable", "unresumable"); }
 }
 
-/// #382 S3a: a callback whose first entry stops on its own service wait has no child identity.
-/// Parked, the root could never select it and it owned the root for good: every later settlement
-/// returned Retained. It is quarantined at entry instead and its lane is fenced.
+/// #714: the first entry keeps its exact parked receive and queue admission until the ACK.
 #[test]
-fn a_first_entry_stopped_on_its_own_service_wait_quarantines_at_entry() {
+fn a_first_entry_stopped_on_its_own_service_wait_stays_parked() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
     reset();
     unsafe {
@@ -1158,30 +1212,25 @@ fn a_first_entry_stopped_on_its_own_service_wait_quarantines_at_entry() {
         assert!(enter(Q, key).is_some());
         assert_eq!(
             retain_pump(Q, key, component_scheduler::HostedPumpRestore::ParkedDispatchWait {
-                ready: false, reply: 79, parent: Box::new(1079),
+                ready: false, identity: identity(Q, 79), reply: 79, parent: Box::new(1079),
             }),
-            Some(RetainedCallback::Quarantined),
+            Some(RetainedCallback::Parked),
         );
         let row = (&*core::ptr::addr_of!(CLAIMS))[Q].as_ref().expect("the row is retained");
-        assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Quarantined,
-            "an undrivable first entry must not own the root");
+        assert_eq!(row.continuation.occupancy(), QueuedCallbackOccupancy::Parked);
         match &row.continuation {
-            QueuedCallbackContinuation::Quarantined { pump, witness } => {
+            QueuedCallbackContinuation::Parked(pump) => {
                 assert!(matches!(pump, component_scheduler::HostedPumpRestore::ParkedDispatchWait {
                     reply: 79, parent, .. } if **parent == 1079), "the pump stays in its row");
-                assert_eq!(*witness, None, "the root never authenticated a first entry");
             }
-            other => panic!("not quarantined: {other:?}"),
+            other => panic!("not parked: {other:?}"),
         }
         assert!(row.claim.entered(), "never ACKed");
-        assert!(!unsettled_queued_callback());
-        assert_eq!(lane_admission(Q), QueuedCallbackLaneAdmission::Fenced, "its lane is fenced");
-        assert_eq!(settled(settle_queued_callbacks()), "settled");
-        let out = OUT.lock().unwrap().clone();
-        let expected = format!(
-            "[queued-callback-quarantine] claim={Q} seq={} witness=none cause=awaiting-own-wake\n",
-            row.sequence);
-        assert!(out.contains(&expected), "{out}");
+        assert!(unsettled_queued_callback());
+        assert_eq!(lane_admission(Q), QueuedCallbackLaneAdmission::SettleFirst);
+        assert!(queued_callback_root_action().is_none());
+        assert!(settle_unselectable_queued_callback().is_none());
+        assert!(!OUT.lock().unwrap().contains("[queued-callback-quarantine]"));
     }
 }
 
