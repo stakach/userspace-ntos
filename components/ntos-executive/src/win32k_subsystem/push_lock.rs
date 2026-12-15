@@ -317,15 +317,34 @@ unsafe fn trace_wait(address: u64, word: u64, node: u64) {
     // recursion at +16, last owner at +24, and handoff flag at +32. This is
     // read-only evidence for the process-init stall, not push-lock authority.
     if process_init && image_rva == 0x23c120 {
+        let owner = core::ptr::read_volatile((address + 8) as *const u64);
         print_str(b" usercrit-owner/recursion/last-owner/handoff=");
         for value in [
-            core::ptr::read_volatile((address + 8) as *const u64),
+            owner,
             u64::from(core::ptr::read_volatile((address + 16) as *const u32)),
             core::ptr::read_volatile((address + 24) as *const u64),
             u64::from(core::ptr::read_volatile((address + 32) as *const u32)),
         ] {
             print_str(b"/");
             print_hex_u64(value);
+        }
+        if let Some(index) = thread_context_index_for_ethread(owner) {
+            let witness = nt_hosted_runtime::UserCritOwnerWitness {
+                ethread: owner,
+                image_map_owner: WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire),
+                process_index: thread_ctx_pi(index) as usize,
+                process_generation: thread_ctx_generation(index),
+                thread_id: thread_ctx_tid(index),
+            };
+            crate::csrss_thread_probe::record_usercrit_owner(witness);
+            print_str(b" owner-pi/tid/pgen=");
+            for value in [witness.process_index as u64, witness.thread_id,
+                witness.process_generation] {
+                print_str(b"/");
+                print_u64(value);
+            }
+        } else {
+            print_str(b" owner-thread=unknown");
         }
     }
     print_str(b"\n");
