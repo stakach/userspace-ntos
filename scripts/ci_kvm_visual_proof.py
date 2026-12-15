@@ -1,7 +1,9 @@
 """Read a captured guest framebuffer for the command result required by the desktop gate."""
 
 from dataclasses import dataclass
+import csv
 import hashlib
+import io
 from pathlib import Path
 import re
 import subprocess
@@ -47,10 +49,9 @@ SEARCH_COMMAND_PROMPT = re.compile(r"(?im)^" + SEARCH_RESULT_PREFIX + r"Command 
 SEARCH_MENU_SHUTDOWN = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"Shut[ \t]*down\.?[ \t]*$")
 # The Start edit can move vertically as the panel's content changes. Its
 # observed border, rather than a fixed screen row, owns click and text crops.
-# Original pixels covering each observed foreground console position on the
-# pinned 1024x768 desktop. Full-frame sparse OCR can mix the prior Start menu
-# with the new window. Each block crop must independently show the title,
-# banner and empty prompt; evidence cannot be joined across positions.
+# Original pixels covering earlier foreground console positions. Sparse OCR of
+# the full frame can mix desktop text with the new window. Each crop must
+# independently show the title, banner and empty prompt.
 READY_CONSOLE_CROPS = ((130, 130, 760, 610), (65, 65, 655, 525))
 # On the pinned 1024x768 LiberNT desktop, focus draws a one-pixel insertion
 # caret six through twenty-one rows below the edit's observed top border. It
@@ -291,6 +292,45 @@ def _prove_image(image, predicate, missing):
                        image_sha256=image_sha256)
 
 
+def _title_anchored_console_crops(image):
+    """Locate a moved console from its painted title, then OCR its own pixels."""
+    width, height, _ = read_ppm(image)
+    if width < 670 or height < 440:
+        return ()
+    try:
+        result = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
+            input=Path(image).read_bytes(), capture_output=True, timeout=20, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ()
+    if result.returncode != 0:
+        return ()
+    rows = csv.DictReader(io.StringIO(result.stdout.decode("utf-8", errors="replace")),
+                          delimiter="\t")
+    lines = {}
+    for row in rows:
+        if row["level"] == "5":
+            key = tuple(row[field] for field in ("page_num", "block_num", "par_num", "line_num"))
+            lines.setdefault(key, []).append(row)
+    crops = []
+    for words in lines.values():
+        for first, second in zip(words, words[1:]):
+            if (re.fullmatch(r"\W*Command\W*", first["text"], re.IGNORECASE)
+                    and re.fullmatch(r"\W*Prompt\W*", second["text"], re.IGNORECASE)):
+                title_left = int(first["left"])
+                title_right = int(second["left"]) + int(second["width"])
+                title_top = min(int(first["top"]), int(second["top"]))
+                # The pinned console is 670x440; its caption is centered. Move
+                # the crop with the real caption instead of assuming a screen row.
+                left = max(0, min((title_left + title_right) // 2 - 335, width - 670))
+                top = max(0, min(title_top - 14, height - 440))
+                crop = (left, top, left + 670, top + 440)
+                if crop not in crops:
+                    crops.append(crop)
+    return tuple(crops)
+
+
 def prove_ready_prompt(image):
     """Require a visible ready Command Prompt before any test command is typed."""
     proof = _prove_image(image, contains_ready_prompt,
@@ -298,7 +338,11 @@ def prove_ready_prompt(image):
     if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
         return proof
     transcript = proof.ocr_text
-    for crop in READY_CONSOLE_CROPS:
+    def candidate_crops():
+        yield from READY_CONSOLE_CROPS
+        yield from _title_anchored_console_crops(image)
+
+    for crop in candidate_crops():
         try:
             frame = crop_ppm(image, *crop)
             result = subprocess.run(
