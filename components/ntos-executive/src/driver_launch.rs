@@ -80426,6 +80426,9 @@ impl FileIrpPumpContinuation {
             print_str(b"/");
         }
         print_str(b"\n");
+        if let Some(pump) = self.pump.as_ref() {
+            pump.trace_running_start_nested_ticket(n, self.canonical_irp_id);
+        }
     }
 
     /// Resume the receive half after an outer-loop child step. A physical or SEH refusal

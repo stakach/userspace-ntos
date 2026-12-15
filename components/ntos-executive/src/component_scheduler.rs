@@ -461,6 +461,37 @@ impl HostedPumpRestore {
         }
     }
 
+    /// Read-only phase receipt for a retained START on the running lane. The caller
+    /// bounds samples and checks the PnP START and lane generation; this receipt
+    /// also records route, dispatch, and Reply for comparison with the running owner.
+    /// Phase 1 owes root service; 2 owes inner restore; 3 owes outer restore; 4 has
+    /// passed both restores but may still wait on projection or execution. It grants
+    /// no restore authority.
+    pub(crate) fn trace_running_start_nested_ticket(&self, sample: u64, irp: u64) {
+        let Self::ChildWorkPending(pending) = self else { return; };
+        let phase = if pending.awaits_root_service() { 1 }
+            else if !pending.inner_restored { 2 }
+            else if !pending.outer_restored { 3 }
+            else { 4 };
+        let inner = pending.inner_ticket.map(|ticket| ticket.trace_selector());
+        let outer = pending.parent.as_ref().map(|parent| parent.ticket().trace_selector());
+        print_str(b"[running-start-nested-ticket] sample/irp/phase/inner/outer/retry/route/dispatch/lane/gen/result-reply/channel-reply/inner-ticket-index/gen/outer-ticket-index/gen=");
+        for value in [sample, irp, phase, u64::from(pending.inner_restored),
+            u64::from(pending.outer_restored), u64::from(pending.retryable),
+            pending.channel.ingress_route.map_or(0, |route| route.badge()),
+            pending.dispatch.epoch(), u64::from(pending.dispatch.lane().index),
+            pending.dispatch.lane().generation, pending.result.reply_cap,
+            pending.channel.reply_cap,
+            inner.map_or(0, |(index, _)| index as u64),
+            inner.map_or(0, |(_, generation)| generation),
+            outer.map_or(0, |(index, _)| index as u64),
+            outer.map_or(0, |(_, generation)| generation)] {
+            print_u64(value);
+            print_str(b"/");
+        }
+        print_str(b"\n");
+    }
+
     pub(crate) fn deferred_running_lane(&self) -> Option<DeferredRunningLane> {
         match self {
             Self::ChildWorkPending(pending) if pending.retryable => pending.deferred_running,
