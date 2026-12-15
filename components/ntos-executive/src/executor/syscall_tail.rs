@@ -242,13 +242,6 @@ pub(super) unsafe fn syscall_tail(
             {
                 LSA_SERVER_WALL_SSN.store(lp.msg.m0, Ordering::Relaxed);
             }
-            if is_wl_worker && WINLOGON_MAIN_EVENT_WAIT_PARKED.load(Ordering::Relaxed) != 0
-            {
-                print_str(b"[wl-worker] parked before signalling the waiting winlogon main thread -> run gate\n");
-                lp.exit.stop = lp.msg.m0;
-                lp.exit.record(b"winlogon-worker-parked");
-                return ControlFlow::Break(Turn::Exit);
-            }
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
