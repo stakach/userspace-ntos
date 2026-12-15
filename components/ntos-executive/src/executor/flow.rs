@@ -448,6 +448,20 @@ pub(super) unsafe fn mark_wait_parked(
         parks.crash_parked,
         parks.wait_parked,
     );
+    quiesce_if_all_live_parked(parks, nt_handler, exit, pi, ip)
+}
+
+/// Run the ordinary all-live and pending-work gate after a caller has published its
+/// parked state. Preserve the gate's short-circuit order and exit recording for
+/// the existing wait-park path.
+#[track_caller]
+pub(super) unsafe fn quiesce_if_all_live_parked(
+    parks: &Parks,
+    nt_handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+    pi: usize,
+    ip: u64,
+) -> ControlFlow<Turn> {
     // Only the validation profile compiles the retained source-probe owner.
     #[cfg(feature = "source-irp-integration")]
     let source_irp_probe_outstanding =
