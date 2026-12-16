@@ -17,10 +17,10 @@ from dataclasses import asdict, dataclass, field
 import re
 
 try:
-    from .ci_kvm_visual_proof import VisualProof
+    from .ci_kvm_visual_proof import VisualProof, readonly_attribute_path
     from .ci_kvm_filebasic_receipts import FileBasicProof, prove_filebasic_receipts
 except ImportError:
-    from ci_kvm_visual_proof import VisualProof
+    from ci_kvm_visual_proof import VisualProof, readonly_attribute_path
     from ci_kvm_filebasic_receipts import FileBasicProof, prove_filebasic_receipts
 
 # The runner's stop after a scripted interaction step failed: an interaction result, not a fault.
@@ -117,8 +117,23 @@ def boot_verdict(serial, interaction, runner_failures=()):
     reasons = list(runner_failures) + faults
     desktop_passed = sealed and not faults and all(
         failure == f"guest terminal {INTERACTION_CHECKPOINT_STOP}" for failure in runner_failures)
-    filebasic = (prove_filebasic_receipts(serial)
-                 if interaction.required_checkpoints else None)
+    filebasic = None
+    if interaction.required_checkpoints:
+        baseline = interaction.checkpoints.get("basicproof-baseline-readback")
+        final = interaction.checkpoints.get("basicproof-readback")
+        paths = (
+            readonly_attribute_path(baseline.ocr_text, "basicproof.txt", readonly=False)
+            if baseline is not None and baseline.passed else None,
+            readonly_attribute_path(final.ocr_text, "basicproof.txt", readonly=True)
+            if final is not None and final.passed else None,
+        )
+        # The FileBasic profile operates on the pinned installed C: volume.
+        if (paths[0] is None or paths[1] is None
+                or paths[0].casefold() != paths[1].casefold()
+                or not paths[0].casefold().startswith("c:\\")):
+            filebasic = FileBasicProof(False, "exact visible FileBasic target path missing or inconsistent")
+        else:
+            filebasic = prove_filebasic_receipts(serial, expected_path=paths[0][2:])
     if filebasic is not None and not filebasic.passed:
         reasons.append(filebasic.error)
     if not sealed:

@@ -115,14 +115,14 @@ def contains_ver_result(text):
     return command is not None and RESULT.search(text, command.end()) is not None
 
 
-def contains_readonly_attribute(text, name, *, readonly):
-    """Match the last typed attrib query to its exact result in the same directory."""
+def readonly_attribute_path(text, name, *, readonly):
+    """Return the exact visible path after a completed attrib query, or None."""
     if not re.fullmatch(r"[a-z0-9._-]+", name, re.IGNORECASE):
-        return False
+        return None
     commands = [match for match in ATTRIB_COMMAND.finditer(text)
                 if match.group("name").casefold() == name.casefold()]
     if not commands:
-        return False
+        return None
     command = commands[-1]
     directory = command.group("directory").rstrip("\\")
     expected_path = (directory + "\\" + name).casefold()
@@ -130,12 +130,19 @@ def contains_readonly_attribute(text, name, *, readonly):
     returned = ATTRIB_RETURNED.search(tail)
     if (returned is None or
             returned.group("directory").rstrip("\\").casefold() != directory.casefold()):
-        return False
+        return None
     tail = tail[:returned.start()]
     for result in ATTRIB_RESULT.finditer(tail):
         if result.group("path").casefold() == expected_path:
-            return ("r" in result.group("flags").casefold()) == readonly
-    return False
+            if ("r" in result.group("flags").casefold()) == readonly:
+                return result.group("path")
+            return None
+    return None
+
+
+def contains_readonly_attribute(text, name, *, readonly):
+    """Match the last typed attrib query to its exact result in the same directory."""
+    return readonly_attribute_path(text, name, readonly=readonly) is not None
 
 
 def contains_ready_prompt(text):

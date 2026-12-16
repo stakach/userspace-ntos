@@ -26,7 +26,63 @@ def native_set(irp, attrs, handle):
     )
 
 
+def mounted_set(irp, attrs, handle, *, path=r"\Users\User\basicproof.txt"):
+    target = (f'[mounted-basic-target] stage=park irp={irp} file={handle} '
+              f'context=77 mount=3 overlay_mount=4 overlay_file=55 '
+              f'exact=1 path="{path}"\n').encode()
+
+    def provider(stage):
+        return (f'[mounted-basic-owner] stage={stage} irp={irp} file={handle} '
+                f'context=77 mount=3 overlay_mount=4 overlay_file=55 '
+                f'status=0 stable=100 attrs={attrs}\n').encode()
+
+    def owner(stage):
+        return (f'[file-set-owner] stage={stage} table=2 slot=3 '
+                f'generation={irp} irp={irp} pi=4 tid=5 '
+                f'status=0 file={handle}\n').encode()
+
+    return target + provider("terminal") + owner("reply") + provider("ack") + owner("retired")
+
+
+def readback(readonly, *, directory=r"C:\Users\User"):
+    flags = "R" if readonly else "A"
+    name = directory + r"\basicproof.txt"
+    text = (f"{directory}>attrib basicproof.txt\n"
+            f"{flags} {name}\n{directory}>\n")
+    return VisualProof(True, ocr_text=text)
+
+
 class FileBasicInteractionTests(unittest.TestCase):
+    def test_verdict_rejects_local_set_receipts_despite_visible_target_readbacks(self):
+        required = ("basicproof-baseline-readback", "basicproof-readback")
+        outcome = InteractionOutcome(
+            requested=True, armed=True, completed=14, total=14,
+            visual_proof=VisualProof(True), required_checkpoints=required,
+            checkpoints={required[0]: readback(False), required[1]: readback(True)})
+        serial = SEALED + native_set(101, 16, 81) + native_set(102, 17, 82)
+        self.assertFalse(boot_verdict(serial, outcome).passed)
+
+    def test_verdict_rejects_unrelated_mounted_set_despite_visible_target_readbacks(self):
+        required = ("basicproof-baseline-readback", "basicproof-readback")
+        outcome = InteractionOutcome(
+            requested=True, armed=True, completed=14, total=14,
+            visual_proof=VisualProof(True), required_checkpoints=required,
+            checkpoints={required[0]: readback(False), required[1]: readback(True)})
+        other = r"\Users\User\other.txt"
+        serial = (SEALED + mounted_set(101, 16, 81, path=other)
+                  + mounted_set(102, 17, 82, path=other))
+        self.assertFalse(boot_verdict(serial, outcome).passed)
+
+    def test_verdict_rejects_disagreeing_visible_target_directories(self):
+        required = ("basicproof-baseline-readback", "basicproof-readback")
+        outcome = InteractionOutcome(
+            requested=True, armed=True, completed=14, total=14,
+            visual_proof=VisualProof(True), required_checkpoints=required,
+            checkpoints={required[0]: readback(False),
+                         required[1]: readback(True, directory=r"D:\Scratch")})
+        serial = SEALED + mounted_set(101, 16, 81) + mounted_set(102, 17, 82)
+        self.assertFalse(boot_verdict(serial, outcome).passed)
+
     def test_profile_keeps_desktop_proof_then_clears_and_sets_one_scratch_file(self):
         desktop = load_script(DEFAULT_SCRIPT)
         profile = parse_script(json.loads(FILEBASIC_SCRIPT.read_text()))
@@ -177,14 +233,14 @@ class FileBasicInteractionTests(unittest.TestCase):
                        visual_proof=VisualProof(True), required_checkpoints=required)
         self.assertFalse(boot_verdict(SEALED,
                                       InteractionOutcome(**outcome)).passed)
-        outcome["checkpoints"] = {required[0]: VisualProof(True),
+        outcome["checkpoints"] = {required[0]: readback(False),
                                   required[1]: VisualProof(False, error="R absent")}
         self.assertFalse(boot_verdict(SEALED,
                                       InteractionOutcome(**outcome)).passed)
-        outcome["checkpoints"][required[1]] = VisualProof(True)
+        outcome["checkpoints"][required[1]] = readback(True)
         self.assertFalse(boot_verdict(SEALED,
                                       InteractionOutcome(**outcome)).passed)
-        serial = SEALED + native_set(101, 16, 81) + native_set(102, 17, 82)
+        serial = SEALED + mounted_set(101, 16, 81) + mounted_set(102, 17, 82)
         verdict = boot_verdict(serial, InteractionOutcome(**outcome))
         self.assertTrue(verdict.passed, verdict.reasons)
         self.assertTrue(verdict.to_json()["filebasic_receipts"]["passed"])
