@@ -340,6 +340,50 @@ fn detached_pnp_completion_requires_actual_driver_terminal_before_ack_entry() {
 }
 
 #[test]
+fn detached_pnp_completion_identifies_invalid_parameter_refusal_without_losing_owner() {
+    let mut io = io();
+    let (retained, release) = pending(&mut io);
+    let id = retained.irp_id();
+    let owner_payload = retained.payload().as_ptr();
+    release.set(true);
+    assert_eq!(io.pump(), 1);
+    let completed = io.completed_irp(id).unwrap();
+
+    io.irp_mut(id).unwrap().detached_file_owner = true;
+    let refusal = io.prepare_external_pnp_completion(retained).unwrap_err();
+    assert_eq!(refusal.status(), NtStatus::INVALID_PARAMETER);
+    assert_eq!(
+        refusal.prepare_reason(),
+        Some(ExternalPnpCompletionPrepareRefusalReason::DetachedFileOwner)
+    );
+    assert_eq!(refusal.owner().irp_id(), id);
+    assert_eq!(refusal.owner().payload().as_ptr(), owner_payload);
+    assert_eq!(io.completed_irp(id), Some(completed));
+    assert!(io.irp(id).unwrap().completion_ack_reservation.is_none());
+
+    io.irp_mut(id).unwrap().detached_file_owner = false;
+    io.irp_mut(id).unwrap().external_pnp_terminal_receipt_claimed = true;
+    let refusal = io
+        .prepare_external_pnp_completion(refusal.into_owner())
+        .unwrap_err();
+    assert_eq!(refusal.status(), NtStatus::INVALID_PARAMETER);
+    assert_eq!(
+        refusal.prepare_reason(),
+        Some(ExternalPnpCompletionPrepareRefusalReason::TerminalReceiptClaimed)
+    );
+    assert_eq!(refusal.owner().irp_id(), id);
+    assert_eq!(refusal.owner().payload().as_ptr(), owner_payload);
+    assert_eq!(io.completed_irp(id), Some(completed));
+    assert!(io.irp(id).unwrap().completion_ack_reservation.is_none());
+
+    io.irp_mut(id).unwrap().external_pnp_terminal_receipt_claimed = false;
+    let invocation = io
+        .prepare_external_pnp_completion(refusal.into_owner())
+        .unwrap();
+    assert_eq!(invocation.completion().id, id);
+}
+
+#[test]
 fn detached_pnp_completion_foreign_ack_runs_without_manager_borrow_and_returns_exact_payload() {
     let mut io = io();
     let (retained, release) = pending(&mut io);

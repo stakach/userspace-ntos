@@ -7,6 +7,7 @@ use crate::source_irp_auxiliary::SourcePoolAllocationIdentity;
 mod completion;
 pub use completion::{
     ExternalPnpCompletionInvocation, ExternalPnpCompletionRejection, ExternalPnpCompletionReturn,
+    ExternalPnpCompletionPrepareRefusalReason,
     ExternalPnpFilterCompletionInvocation, ExternalPnpFilterCompletionReturn,
     ExternalPnpFilterOutput,
 };
@@ -228,7 +229,9 @@ impl<P> IoManager<P> {
         &mut self,
         returned: ExternalPnpReturn,
     ) -> Result<ExternalPnpFinishResult, ExternalPnpFinishRejection> {
-        let valid = self.validate_external_pnp_invocation(&returned.invocation);
+        let valid = self
+            .validate_external_pnp_invocation(&returned.invocation)
+            .map_err(|_| NtStatus::INVALID_PARAMETER);
         if let Err(status) = valid {
             return Err(ExternalPnpFinishRejection {
                 status,
@@ -258,39 +261,69 @@ impl<P> IoManager<P> {
     fn validate_external_pnp_invocation(
         &self,
         invocation: &ExternalPnpInvocation,
-    ) -> Result<(), NtStatus> {
+    ) -> Result<(), ExternalPnpCompletionPrepareRefusalReason> {
+        use ExternalPnpCompletionPrepareRefusalReason as Reason;
         let prepared = &invocation.prepared;
         let snapshot = &invocation.snapshot;
         if prepared.manager_identity == 0 || prepared.manager_identity != self.ownership_identity()
         {
-            return Err(NtStatus::INVALID_PARAMETER);
+            return Err(Reason::ManagerIdentity);
         }
         let irp = self
             .irp(prepared.irp_id)
-            .ok_or(NtStatus::INVALID_PARAMETER)?;
-        if irp.id != snapshot.projection.irp_id
-            || irp.client_id != snapshot.client
-            || matches!(irp.state, IrpState::Allocated | IrpState::Initialized)
-            || irp.origin_driver_id != snapshot.origin_driver
-            || irp.origin_device_id != snapshot.origin_device
-            || irp.origin_major != nt_io_abi::major::IRP_MJ_PNP
-            || irp.origin_minor != snapshot.minor
-            || irp.origin_pnp_relation_type != snapshot.relation_type
-            || irp.file_id.is_some()
-            || irp.requestor_tid != snapshot.projection.requestor_tid
-            || irp.user_data != snapshot.projection.user_data
-            || irp.buffer != snapshot.projection.buffer
-            || irp.stack.len() != snapshot.stack.len()
-            || !irp
-                .stack
-                .iter()
-                .zip(&snapshot.stack)
-                .all(|(entry, pair)| (entry.driver_id, entry.device_id) == *pair)
-            || !irp
-                .current_stack()
-                .is_some_and(|stack| stack.major == nt_io_abi::major::IRP_MJ_PNP)
+            .ok_or(Reason::MissingCanonicalIrp)?;
+        if irp.id != snapshot.projection.irp_id {
+            return Err(Reason::CanonicalIrpId);
+        }
+        if irp.client_id != snapshot.client {
+            return Err(Reason::Client);
+        }
+        if matches!(irp.state, IrpState::Allocated | IrpState::Initialized) {
+            return Err(Reason::IrpState);
+        }
+        if irp.origin_driver_id != snapshot.origin_driver {
+            return Err(Reason::OriginDriver);
+        }
+        if irp.origin_device_id != snapshot.origin_device {
+            return Err(Reason::OriginDevice);
+        }
+        if irp.origin_major != nt_io_abi::major::IRP_MJ_PNP {
+            return Err(Reason::OriginMajor);
+        }
+        if irp.origin_minor != snapshot.minor {
+            return Err(Reason::OriginMinor);
+        }
+        if irp.origin_pnp_relation_type != snapshot.relation_type {
+            return Err(Reason::RelationType);
+        }
+        if irp.file_id.is_some() {
+            return Err(Reason::FileOwner);
+        }
+        if irp.requestor_tid != snapshot.projection.requestor_tid {
+            return Err(Reason::RequestorThread);
+        }
+        if irp.user_data != snapshot.projection.user_data {
+            return Err(Reason::UserData);
+        }
+        if irp.buffer != snapshot.projection.buffer {
+            return Err(Reason::Buffer);
+        }
+        if irp.stack.len() != snapshot.stack.len() {
+            return Err(Reason::StackLength);
+        }
+        if !irp
+            .stack
+            .iter()
+            .zip(&snapshot.stack)
+            .all(|(entry, pair)| (entry.driver_id, entry.device_id) == *pair)
         {
-            return Err(NtStatus::INVALID_PARAMETER);
+            return Err(Reason::StackIdentity);
+        }
+        if !irp
+            .current_stack()
+            .is_some_and(|stack| stack.major == nt_io_abi::major::IRP_MJ_PNP)
+        {
+            return Err(Reason::CurrentStackMajor);
         }
         Ok(())
     }
