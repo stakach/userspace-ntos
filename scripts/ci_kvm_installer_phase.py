@@ -8,13 +8,21 @@ import re
 
 
 _BIRTH = re.compile(r"\[pm-dynamic\] allocated hosted process .*?\bpid=(\d+)\b.*?\bpgen=(\d+)\b")
-_ASSIGN = re.compile(r"\[pnp-install-batch\] child-pid/gen/file/ordinal/total=(\d+)/(\d+)/")
+_ASSIGN_PREFIX_TEXT = r"\[pnp-install-batch\] child-pid/gen/file/ordinal/total=(\d+)/(\d+)/"
+_ASSIGN_PREFIX = re.compile(_ASSIGN_PREFIX_TEXT)
+_ASSIGN = re.compile(_ASSIGN_PREFIX_TEXT + r"(0[xX][0-9a-fA-F]+|\d+)/(\d+)/(\d+)\b")
 _ATTACH = re.compile(r"\[pnp-install-child\] child-pid/gen/owner-pid/gen/client-file/server-file=(\d+)/(\d+)/(\d+)/(\d+)/")
 _ENUM = re.compile(r"\[pnp-install-enum-open\] child-pid/gen/server-file/ordinal/status=(\d+)/(\d+)/[^/]+/(\d+)/(\S+)")
 _TERMINAL = re.compile(r"\[pnp-install-batch\] child-terminal pid/gen/server-file/client-file/status=(\d+)/(\d+)/")
 _TICK = re.compile(r"\bat_100ns=(\d+)\b")
 _LOADER_PAIR = re.compile(r"nt-ntdll: snap resolved=.*?\bpid=0x([0-9a-fA-F]+)\b.*?\bqpc-start=0x([0-9a-fA-F]+)\b.*?\bqpc-end=0x([0-9a-fA-F]+)\b")
 _OWNER = re.compile(r"\bowner-pid/gen=(\d+)/(\d+)\b")
+_MAX_BATCH_DEVICES = 512
+
+
+def _mark_invalid(row, reason):
+    if reason not in row["invalid"]:
+        row["invalid"].append(reason)
 
 
 def _duration_ms(first, last):
@@ -28,6 +36,8 @@ def parse_installer_phases(lines, max_rows=512):
     if max_rows < 1:
         raise ValueError("max_rows must be positive")
     rows = {}
+    batches = {}
+    client_file_owner = {}
     loader = []
     overflow = 0
     for line in lines:
@@ -51,6 +61,14 @@ def parse_installer_phases(lines, max_rows=512):
                 }
             else:
                 rows[key]["invalid"].append("duplicate-birth")
+            continue
+        assignment_prefix = _ASSIGN_PREFIX.search(line)
+        if assignment_prefix is not None and _ASSIGN.search(line) is None:
+            key = (int(assignment_prefix.group(1)), int(assignment_prefix.group(2)))
+            row = rows.get(key)
+            if row is not None:
+                row["installer_observed"] = True
+                _mark_invalid(row, "malformed-assignment")
             continue
         for pattern, field in ((_ASSIGN, "assignment_100ns"),
                                (_ATTACH, "attach_100ns"),
@@ -83,6 +101,44 @@ def parse_installer_phases(lines, max_rows=512):
                         row["invalid"].append("owner-conflict")
                     else:
                         row["owner_pid"], row["owner_generation"] = owner_identity
+                if field == "assignment_100ns":
+                    file_text = match.group(3)
+                    client_file = int(file_text, 16 if file_text.lower().startswith("0x") else 10)
+                    ordinal = int(match.group(4))
+                    total = int(match.group(5))
+                    batch = batches.get(key)
+                    if batch is None:
+                        previous = client_file_owner.setdefault(client_file, key)
+                        if previous != key:
+                            _mark_invalid(row, "assignment-file-conflict")
+                            _mark_invalid(rows[previous], "assignment-file-conflict")
+                        batch = {"file": client_file, "total": total,
+                                 "last_tick": tick, "min_tick": tick, "max_tick": tick,
+                                 "ordinals": set()}
+                        batches[key] = batch
+                        row[field] = tick
+                    else:
+                        if client_file != batch["file"]:
+                            _mark_invalid(row, "assignment-file-conflict")
+                            other = client_file_owner.get(client_file)
+                            if other is not None and other != key:
+                                _mark_invalid(rows[other], "assignment-file-conflict")
+                        if total != batch["total"]:
+                            _mark_invalid(row, "assignment-total-conflict")
+                        if tick < batch["last_tick"]:
+                            _mark_invalid(row, "nonmonotonic-assignment")
+                        batch["last_tick"] = tick
+                        batch["min_tick"] = min(batch["min_tick"], tick)
+                        batch["max_tick"] = max(batch["max_tick"], tick)
+                    if not 1 <= total <= _MAX_BATCH_DEVICES:
+                        _mark_invalid(row, "assignment-total-out-of-range")
+                    elif not 1 <= ordinal <= total:
+                        _mark_invalid(row, "assignment-ordinal-out-of-range")
+                    elif ordinal in batch["ordinals"]:
+                        _mark_invalid(row, "duplicate-assignment")
+                    else:
+                        batch["ordinals"].add(ordinal)
+                    break
                 prior = row[field]
                 if prior is None:
                     row[field] = tick
@@ -104,11 +160,15 @@ def parse_installer_phases(lines, max_rows=512):
             row["invalid"].append("nonmonotonic-terminal")
         for field in ("attach_100ns", "assignment_100ns", "enum_open_100ns"):
             value = row[field]
-            if value is not None and (value < row["birth_100ns"] or
+            batch = (batches.get((row["pid"], row["generation"]))
+                     if field == "assignment_100ns" else None)
+            earliest = batch["min_tick"] if batch else value
+            latest = batch["max_tick"] if batch else value
+            if value is not None and (earliest < row["birth_100ns"] or
                                       (row["terminal_100ns"] is not None
-                                       and value > row["terminal_100ns"])):
+                                       and latest > row["terminal_100ns"])):
                 row[field] = None
-                row["invalid"].append("outside-lifetime-" + field.removesuffix("_100ns"))
+                _mark_invalid(row, "outside-lifetime-" + field.removesuffix("_100ns"))
         by_pid.setdefault(row["pid"], []).append(row)
     for pid, start, end in loader:
         candidates = [row for row in by_pid.get(pid, ())
