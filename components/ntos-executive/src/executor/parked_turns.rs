@@ -233,6 +233,22 @@ impl ParkedTurns {
         self.queued_callbacks.last().copied()
     }
 
+    /// A serviced notification may resume this parent and park the same claim under a new
+    /// Reply. Reselect only that claim's exact current action before the caller grants any
+    /// notification credit or runs scheduler service. A different top or claim is a refusal.
+    pub(super) unsafe fn refresh_queued_callback_after_notification(
+        &mut self,
+        expected: QueuedCallbackSelector,
+    ) -> Option<ParkedRootQueuedCallbackPermit> {
+        if self.queued_callback_top() != Some(expected) { return None; }
+        let permit = ParkedRootQueuedCallbackPermit::retained()?;
+        if !permit.is_exact() || !(permit.0 == expected || permit.0.refreshes(expected)) {
+            return None;
+        }
+        *self.queued_callbacks.last_mut()? = permit.0;
+        Some(permit)
+    }
+
     /// Park the root on `owner`'s AddDevice. The caller has checked that no turn is held.
     pub(super) fn install_add_device(&mut self, owner: RootAddDeviceOwner) {
         self.add_device = Some(owner);

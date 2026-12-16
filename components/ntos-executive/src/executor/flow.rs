@@ -578,7 +578,7 @@ pub(super) unsafe fn park_queued_callback_root_receive(
     retry: bool,
 ) -> QueuedCallbackPark {
     let fault_ep = ingress.fault_ep;
-    let permit = match ParkedRootQueuedCallbackPermit::retained() {
+    let mut permit = match ParkedRootQueuedCallbackPermit::retained() {
         Some(permit) => permit,
         None => {
             exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -606,8 +606,12 @@ pub(super) unsafe fn park_queued_callback_root_receive(
                 exit.record(b"queued-callback-notification");
                 return QueuedCallbackPark::Turn(Turn::Exit);
             }
-            // The serviced notification belongs to the exact turn this permit parked.
-            if ingress.parked_turns.queued_callback_top() != Some(permit.0) {
+            // ACK may have resumed the same claim under a new Reply. Keep the permit and
+            // parked turn synchronized before root scheduler service uses either witness.
+            if let Some(current) = ingress.parked_turns
+                .refresh_queued_callback_after_notification(permit.0) {
+                permit = current;
+            } else {
                 exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 exit.stop_ssn = 0;
                 exit.record(b"queued-callback-arrival");
