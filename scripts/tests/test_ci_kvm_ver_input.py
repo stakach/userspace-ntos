@@ -1,6 +1,8 @@
 """A visible prompt must echo the exact command before Return is sent."""
 
 import json
+import gzip
+import hashlib
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,12 +10,47 @@ from unittest.mock import patch
 import subprocess
 
 from scripts import ci_kvm_visual_proof
+from scripts.ci_kvm_ppm import read_ppm
 from scripts.ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, Script,
                                         load_script)
 from scripts.ci_kvm_visual_proof import VisualProof
 
 
+RECORDED_VER_INPUT = Path(__file__).parent / "fixtures" / "ver_input_49887663001"
+RECORDED_SHA256 = {
+    "probe02": "984cc6c19a5cc1185d9ee427b4930bbfa8030eaf53274161e07f216341ab1db5",
+    "probe05": "d5c84c04d6befb5c3d4c072ea8083f3c70f37efba9c7615c90ea217cfcf63d14",
+}
+
+
 class VerInputGateTests(unittest.TestCase):
+    def test_recorded_pre_enter_frames_prove_the_rendered_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for label, digest in RECORDED_SHA256.items():
+                with self.subTest(frame=label):
+                    raw = gzip.decompress((RECORDED_VER_INPUT / f"{label}.ppm.gz").read_bytes())
+                    self.assertEqual(hashlib.sha256(raw).hexdigest(), digest)
+                    image = Path(directory) / f"{label}.ppm"
+                    image.write_bytes(raw)
+                    proof = ci_kvm_visual_proof.prove_ver_input(image)
+                    self.assertTrue(proof.passed, proof.ocr_text)
+                    self.assertEqual(proof.image_sha256, digest)
+
+    def test_recorded_prompt_hidden_by_foreground_pixels_refuses_return(self):
+        raw = gzip.decompress((RECORDED_VER_INPUT / "probe02.ppm.gz").read_bytes())
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "covered.ppm"
+            image.write_bytes(raw)
+            width, _, pixels = read_ppm(image)
+            header = len(raw) - len(pixels)
+            covered = bytearray(raw)
+            for y in range(154, 181):
+                for x in range(70, 350):
+                    offset = header + (y * width + x) * 3
+                    covered[offset:offset + 3] = b"\0\0\0"
+            image.write_bytes(covered)
+            self.assertFalse(ci_kvm_visual_proof.prove_ver_input(image).passed)
+
     def test_desktop_script_separates_text_proof_from_return(self):
         for profile in (DEFAULT_SCRIPT,
                         DEFAULT_SCRIPT.with_name("kvm_filebasic_interaction_steps.json"),
@@ -106,6 +143,14 @@ class VerInputGateTests(unittest.TestCase):
                 self.assertTrue(proof.passed)
                 self.assertEqual((proof.image_name, proof.image_sha256),
                                  (image.name, "fresh-frame-sha"))
+                ocr.return_value = subprocess.CompletedProcess(
+                    [], 0, b"LiberNT [Version 0.4]\n"
+                           b"C:\\Users\\User>ver,\n", b"")
+                self.assertFalse(ci_kvm_visual_proof.prove_ver_input(image).passed)
+                ocr.return_value = subprocess.CompletedProcess(
+                    [], 0, b"LiberNT [Version 0.4]\n"
+                           b"C:\\Users\\User>ver.\n", b"")
+                self.assertFalse(ci_kvm_visual_proof.prove_ver_input(image).passed)
 
 
 if __name__ == "__main__":
