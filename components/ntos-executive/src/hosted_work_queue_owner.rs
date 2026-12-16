@@ -1314,6 +1314,49 @@ pub(crate) unsafe fn record_queued_callback_notification(
     true
 }
 
+/// Read-only failure receipt for a timer already ACKed at the parked root turn (#818).
+/// Keep the turn and queue witnesses separate: a rotated Reply can change the row's
+/// physical identity without changing the claim that owns the root turn.
+pub(crate) unsafe fn trace_queued_callback_arrival_refusal(
+    expected: QueuedCallbackSelector,
+    top_after_service: Option<QueuedCallbackSelector>,
+    credit_attempted: bool,
+) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let row = (&*core::ptr::addr_of!(CLAIMS))
+        .get(expected.claim.index).and_then(Option::as_ref);
+    let refreshed = queued_callback_refreshed_selector(expected);
+    print_str(b"[queued-callback-arrival-refusal-818] n/credit-attempted/row-present/claim-owned/parked/exact/refreshed=");
+    for value in [
+        n,
+        u64::from(credit_attempted),
+        u64::from(row.is_some()),
+        u64::from(row.is_some_and(|row| expected.claim.owns(row))),
+        u64::from(row.is_some_and(|row| row.continuation.parked().is_some())),
+        u64::from(row.is_some_and(|row| same_selector(row, expected))),
+        u64::from(refreshed.is_some()),
+    ] {
+        print_u64(value); print_str(b"/");
+    }
+    for (name, selector) in [
+        (b" expected=".as_slice(), Some(expected)),
+        (b" top=".as_slice(), top_after_service),
+        (b" current=".as_slice(), refreshed),
+    ] {
+        print_str(name);
+        if let Some(selector) = selector {
+            for value in selector.diagnostic_identity() {
+                print_u64(value); print_str(b"/");
+            }
+        } else {
+            print_str(b"none");
+        }
+    }
+    print_str(b"\n");
+}
+
 /// The row owns its one-use credit: a different claim, physical Reply, or refused scheduler
 /// service cannot consume it, and retirement drops it with the row.
 pub(crate) unsafe fn take_queued_callback_notification_credit(
