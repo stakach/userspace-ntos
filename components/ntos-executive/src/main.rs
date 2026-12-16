@@ -25,6 +25,7 @@ mod hpet_read_observation;
 mod calibrated_tsc_clock;
 mod csrss_thread_probe;
 mod startup_readiness_probe;
+mod winlogon_dialog_visibility_probe;
 mod desktop_completion_marker;
 pub use serial_records::{debug_put_char, print_str, print_u64};
 pub use serial_records::yield_now;
