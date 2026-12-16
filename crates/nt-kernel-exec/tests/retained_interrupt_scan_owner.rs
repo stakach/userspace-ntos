@@ -223,3 +223,44 @@ fn parked_scan_returns_the_same_route_metadata_with_its_lease() {
     assert_eq!(routes[0].lease, lease);
     physical.complete_delivery(routes[0].lease).unwrap();
 }
+
+#[test]
+fn a_partially_scanned_line_can_adopt_the_entered_isr_without_losing_earlier_results() {
+    let mut line = InterruptLineRundown::new(InterruptLineIdentity::new(0, 1, 9).unwrap());
+    let delivery = line.begin_delivery().unwrap();
+    let mut first_connection = InterruptConnectionRundown::new(
+        InterruptConnectionIdentity::new(7, 11, 0x100, 3).unwrap(),
+    );
+    let mut second_connection = InterruptConnectionRundown::new(
+        InterruptConnectionIdentity::new(7, 11, 0x200, 3).unwrap(),
+    );
+    let first_lease = first_connection.acquire_delivery().unwrap();
+    let second_lease = second_connection.acquire_delivery().unwrap();
+    let mut scan = InterruptScan::try_from_connections(vec![
+        connection(0x100), connection(0x200),
+    ]).unwrap();
+    assert_eq!(scan.next_isr().unwrap().interrupt, 0x100);
+    assert_eq!(scan.complete_isr(false), InterruptScanProgress::Continue);
+    assert_eq!(scan.next_isr().unwrap().interrupt, 0x200);
+
+    let mut owner = RetainedInterruptScanOwner::<ServiceKey>::new(
+        delivery, vec![first_lease, second_lease], scan,
+    ).ok().expect("the entered second ISR retains the partial scan");
+    let exact = ServiceKey {
+        lane_generation: 4, transaction: 8, parent_sequence: 12,
+        service_sequence: 13, reply: 0xabcdef,
+    };
+    owner.park_current(exact).unwrap();
+    assert!(owner.next_isr().is_none());
+    // Recover the exact owner to prove the earlier ISR result stays recorded.
+    let mut owner = owner.finish().err().expect("unfinished owner stays intact");
+    assert!(matches!(owner.resume_current(exact, true).unwrap(),
+        InterruptScanProgress::Complete { claimed: true, .. }));
+    let (same_delivery, leases) = owner.finish().ok().unwrap();
+    assert_eq!(same_delivery, delivery);
+    assert_eq!(leases, vec![first_lease, second_lease]);
+    assert!(matches!(line.complete_scan(same_delivery).unwrap(),
+        InterruptLineScanCompletion::Acknowledge(_)));
+    first_connection.complete_delivery(leases[0]).unwrap();
+    second_connection.complete_delivery(leases[1]).unwrap();
+}

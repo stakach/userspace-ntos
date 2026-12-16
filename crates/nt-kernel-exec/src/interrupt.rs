@@ -360,6 +360,7 @@ pub struct RetainedInterruptScanOwner<K, L = InterruptConnectionLease> {
 }
 
 impl<K: Eq, L: Borrow<InterruptConnectionLease>> RetainedInterruptScanOwner<K, L> {
+    /// Adopt a new scan or one with an ISR already entered by the native line dispatcher.
     /// Validation failure returns the delivery, leases and scan to the caller for explicit
     /// quarantine or release; a live lease is not dropped on a route mismatch.
     pub fn new(
@@ -375,12 +376,13 @@ impl<K: Eq, L: Borrow<InterruptConnectionLease>> RetainedInterruptScanOwner<K, L
             InterruptScan,
         ),
     > {
+        let initial = scan.cursor == 0 && !scan.awaiting_result && scan.passes == 1;
+        let entered = scan.awaiting_result && scan.cursor < scan.entries.len();
         if delivery.sequence == 0
             || delivery.identity.generation == 0
-            || scan.cursor != 0
-            || scan.awaiting_result
+            || !(initial || entered)
             || scan.complete
-            || scan.passes != 1
+            || scan.passes == 0
             || leases.len() != scan.entries.len()
             || leases.iter().zip(&scan.entries).any(|(lease, entry)| {
                 let lease = lease.borrow();
@@ -402,7 +404,11 @@ impl<K: Eq, L: Borrow<InterruptConnectionLease>> RetainedInterruptScanOwner<K, L
             delivery,
             leases,
             scan,
-            state: RetainedScanState::Ready,
+            state: if entered {
+                RetainedScanState::Running
+            } else {
+                RetainedScanState::Ready
+            },
         })
     }
 
