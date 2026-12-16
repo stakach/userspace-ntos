@@ -1,0 +1,552 @@
+//! Exact File/IRP timing inside one installer Close-to-Unmap gap.
+//!
+//! Value-only diagnostics. A ticket is an observation join, never dispatch authority.
+
+use crate::{
+    HostedFileRpcDiagnostic, HostedFileRpcDurations, HostedFileRpcIdentity, HostedFileRpcMarks,
+    SpanOwner,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GapFileRpcDispatch {
+    Direct,
+    QueuedRedrive,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GapFileRpcRefusal {
+    Yielded,
+    NoEntry,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GapFileRpcIdentity {
+    pub process_index: usize,
+    pub process_generation: u64,
+    pub file_id: u64,
+    pub device_id: u64,
+    pub irp_id: u64,
+    pub major: u8,
+    pub dispatch: GapFileRpcDispatch,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GapFileRpcEntry {
+    pub identity: GapFileRpcIdentity,
+    pub phases: HostedFileRpcDurations,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GapFileRpcSnapshot<const OPS: usize> {
+    pub entries: [Option<GapFileRpcEntry>; OPS],
+    pub attempted: u64,
+    pub completed: u64,
+    pub active: u64,
+    pub straddled: u64,
+    pub mismatched: u64,
+    pub unknown_identity: u64,
+    pub unknown_clock: u64,
+    pub rejected_marks: u64,
+    pub capacity_overflow: u64,
+    pub yielded: u64,
+    pub no_entry: u64,
+}
+
+impl<const OPS: usize> GapFileRpcSnapshot<OPS> {
+    const fn empty() -> Self {
+        Self {
+            entries: [None; OPS],
+            attempted: 0,
+            completed: 0,
+            active: 0,
+            straddled: 0,
+            mismatched: 0,
+            unknown_identity: 0,
+            unknown_clock: 0,
+            rejected_marks: 0,
+            capacity_overflow: 0,
+            yielded: 0,
+            no_entry: 0,
+        }
+    }
+
+    /// Every admitted observation is either still active or in exactly one final bucket.
+    /// Wrong-identity attempts are independent refusals and do not consume an observation.
+    pub fn reconciles(&self) -> bool {
+        let buckets = [
+            self.completed,
+            self.active,
+            self.straddled,
+            self.unknown_identity,
+            self.unknown_clock,
+            self.rejected_marks,
+            self.capacity_overflow,
+            self.yielded,
+            self.no_entry,
+        ];
+        let accounted = buckets.into_iter().try_fold(0u64, u64::checked_add);
+        accounted == Some(self.attempted)
+            && self.entries.iter().flatten().count() as u64 == self.completed
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct GapFileRpcTicket {
+    row: usize,
+    owner: SpanOwner,
+    return_at_100ns: u64,
+    operation: usize,
+    serial: u64,
+}
+
+pub type GapFileRpcTickets<const ROWS: usize> = [Option<GapFileRpcTicket>; ROWS];
+
+#[derive(Clone, Copy)]
+struct Active {
+    identity: GapFileRpcIdentity,
+    entered_at_100ns: u64,
+    serial: u64,
+}
+
+struct Row<const OPS: usize> {
+    owner: SpanOwner,
+    return_at_100ns: u64,
+    next_serial: u64,
+    active: [Option<Active>; OPS],
+    snapshot: GapFileRpcSnapshot<OPS>,
+}
+
+pub struct RootGapFileRpcLedger<const ROWS: usize, const OPS: usize> {
+    rows: [Option<Row<OPS>>; ROWS],
+}
+
+impl<const ROWS: usize, const OPS: usize> RootGapFileRpcLedger<ROWS, OPS> {
+    pub const fn new() -> Self {
+        Self {
+            rows: [const { None }; ROWS],
+        }
+    }
+
+    pub fn arm(&mut self, slot: usize, owner: SpanOwner, return_at_100ns: u64) -> bool {
+        let Some(row) = self.rows.get_mut(slot) else {
+            return false;
+        };
+        if row.is_some()
+            || owner.process_generation == 0
+            || owner.thread_generation == 0
+            || return_at_100ns == 0
+        {
+            return false;
+        }
+        *row = Some(Row {
+            owner,
+            return_at_100ns,
+            next_serial: 1,
+            active: [None; OPS],
+            snapshot: GapFileRpcSnapshot::empty(),
+        });
+        true
+    }
+
+    /// Start a marker in every open gap. A marker still active at retirement is reported as
+    /// straddled; observing only the eventual guard drop would silently miss that operation.
+    pub fn begin(
+        &mut self,
+        identity: GapFileRpcIdentity,
+        entered_at_100ns: u64,
+    ) -> GapFileRpcTickets<ROWS> {
+        let mut tickets = [None; ROWS];
+        for (slot, row) in self.rows.iter_mut().enumerate() {
+            let Some(row) = row.as_mut() else {
+                continue;
+            };
+            row.snapshot.attempted = row.snapshot.attempted.saturating_add(1);
+            if !matches!(identity.major, 3 | 4)
+                || identity.process_generation == 0
+                || identity.file_id == 0
+                || identity.device_id == 0
+                || identity.irp_id == 0
+            {
+                row.snapshot.unknown_identity = row.snapshot.unknown_identity.saturating_add(1);
+                continue;
+            }
+            if entered_at_100ns == 0 {
+                row.snapshot.unknown_clock = row.snapshot.unknown_clock.saturating_add(1);
+                continue;
+            }
+            if entered_at_100ns < row.return_at_100ns {
+                row.snapshot.straddled = row.snapshot.straddled.saturating_add(1);
+                continue;
+            }
+            let used = row.snapshot.completed.saturating_add(row.snapshot.active);
+            let Some(operation) = row
+                .active
+                .iter()
+                .position(Option::is_none)
+                .filter(|_| used < OPS as u64)
+            else {
+                row.snapshot.capacity_overflow = row.snapshot.capacity_overflow.saturating_add(1);
+                continue;
+            };
+            let Some(next) = row.next_serial.checked_add(1) else {
+                row.snapshot.capacity_overflow = row.snapshot.capacity_overflow.saturating_add(1);
+                continue;
+            };
+            let serial = row.next_serial;
+            row.next_serial = next;
+            row.active[operation] = Some(Active {
+                identity,
+                entered_at_100ns,
+                serial,
+            });
+            row.snapshot.active = row.snapshot.active.saturating_add(1);
+            tickets[slot] = Some(GapFileRpcTicket {
+                row: slot,
+                owner: row.owner,
+                return_at_100ns: row.return_at_100ns,
+                operation,
+                serial,
+            });
+        }
+        tickets
+    }
+
+    pub fn finish(
+        &mut self,
+        tickets: GapFileRpcTickets<ROWS>,
+        identity: GapFileRpcIdentity,
+        marks: HostedFileRpcMarks,
+        terminal_at_100ns: u64,
+    ) {
+        for ticket in tickets.into_iter().flatten() {
+            let Some(row) = self.claimed_row(ticket, identity) else {
+                continue;
+            };
+            let active = row.active[ticket.operation].take().unwrap();
+            row.snapshot.active -= 1;
+            if terminal_at_100ns == 0 || terminal_at_100ns < active.entered_at_100ns {
+                row.snapshot.unknown_clock = row.snapshot.unknown_clock.saturating_add(1);
+                continue;
+            }
+            if marks.entered == 0
+                || marks.invoked == 0
+                || marks.returned == 0
+                || marks.terminal == 0
+            {
+                row.snapshot.rejected_marks = row.snapshot.rejected_marks.saturating_add(1);
+                continue;
+            }
+            let rpc = HostedFileRpcIdentity {
+                irp_id: identity.irp_id,
+                major: identity.major,
+            };
+            let phases = HostedFileRpcDiagnostic::new().record(rpc, rpc, marks);
+            let Some(phases) = phases else {
+                row.snapshot.rejected_marks = row.snapshot.rejected_marks.saturating_add(1);
+                continue;
+            };
+            let Some(entry) = row
+                .snapshot
+                .entries
+                .iter_mut()
+                .find(|entry| entry.is_none())
+            else {
+                row.snapshot.capacity_overflow = row.snapshot.capacity_overflow.saturating_add(1);
+                continue;
+            };
+            *entry = Some(GapFileRpcEntry { identity, phases });
+            row.snapshot.completed = row.snapshot.completed.saturating_add(1);
+        }
+    }
+
+    pub fn refuse(
+        &mut self,
+        tickets: GapFileRpcTickets<ROWS>,
+        identity: GapFileRpcIdentity,
+        reason: GapFileRpcRefusal,
+    ) {
+        for ticket in tickets.into_iter().flatten() {
+            let Some(row) = self.claimed_row(ticket, identity) else {
+                continue;
+            };
+            row.active[ticket.operation] = None;
+            row.snapshot.active -= 1;
+            match reason {
+                GapFileRpcRefusal::Yielded => {
+                    row.snapshot.yielded = row.snapshot.yielded.saturating_add(1);
+                }
+                GapFileRpcRefusal::NoEntry => {
+                    row.snapshot.no_entry = row.snapshot.no_entry.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn claimed_row(
+        &mut self,
+        ticket: GapFileRpcTicket,
+        identity: GapFileRpcIdentity,
+    ) -> Option<&mut Row<OPS>> {
+        let row = self.rows.get_mut(ticket.row)?.as_mut()?;
+        if row.owner != ticket.owner || row.return_at_100ns != ticket.return_at_100ns {
+            return None;
+        }
+        let active = row.active.get(ticket.operation)?.as_ref()?;
+        if active.serial != ticket.serial {
+            return None;
+        }
+        if active.identity != identity {
+            row.snapshot.mismatched = row.snapshot.mismatched.saturating_add(1);
+            return None;
+        }
+        Some(row)
+    }
+
+    pub fn sample(
+        &self,
+        slot: usize,
+        owner: SpanOwner,
+        return_at_100ns: u64,
+    ) -> Option<GapFileRpcSnapshot<OPS>> {
+        self.rows
+            .get(slot)?
+            .as_ref()
+            .filter(|row| row.owner == owner && row.return_at_100ns == return_at_100ns)
+            .map(|row| row.snapshot)
+    }
+
+    pub fn retire(
+        &mut self,
+        slot: usize,
+        owner: SpanOwner,
+        return_at_100ns: u64,
+    ) -> Option<GapFileRpcSnapshot<OPS>> {
+        self.sample(slot, owner, return_at_100ns)?;
+        let mut row = self.rows[slot].take().unwrap();
+        row.snapshot.straddled = row.snapshot.straddled.saturating_add(row.snapshot.active);
+        row.snapshot.active = 0;
+        Some(row.snapshot)
+    }
+}
+
+impl<const ROWS: usize, const OPS: usize> Default for RootGapFileRpcLedger<ROWS, OPS> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{HostedFileRpcMarks, SpanOwner};
+    use alloc::vec::Vec;
+
+    fn owner(generation: u64) -> SpanOwner {
+        SpanOwner {
+            process_index: 3,
+            process_generation: generation,
+            thread_id: 7,
+            thread_generation: 2,
+        }
+    }
+
+    fn identity(generation: u64, file: u64, irp: u64) -> GapFileRpcIdentity {
+        GapFileRpcIdentity {
+            process_index: 11,
+            process_generation: generation,
+            file_id: file,
+            device_id: 14,
+            irp_id: irp,
+            major: 3,
+            dispatch: GapFileRpcDispatch::Direct,
+        }
+    }
+
+    fn marks() -> HostedFileRpcMarks {
+        HostedFileRpcMarks {
+            entered: 10,
+            invoked: 12,
+            returned: 24,
+            terminal: 27,
+            pump_ticks: 8,
+            bank_ticks: 3,
+        }
+    }
+
+    #[test]
+    fn exact_file_and_irp_phases_reconcile_inside_one_gap() {
+        let mut ledger = RootGapFileRpcLedger::<1, 4>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let first = ledger.begin(identity(6, 101, 201), 110);
+        let second = ledger.begin(identity(6, 102, 202), 120);
+        ledger.finish(first, identity(6, 101, 201), marks(), 130);
+        ledger.finish(second, identity(6, 102, 202), marks(), 140);
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.attempted, 2);
+        assert_eq!(snap.completed, 2);
+        assert_eq!(snap.active, 0);
+        assert!(snap.reconciles());
+        let entries: Vec<_> = snap.entries.into_iter().flatten().collect();
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].identity.irp_id, 201);
+        assert_eq!(entries[0].phases.pump, 8);
+        assert_eq!(entries[1].identity.file_id, 102);
+    }
+
+    #[test]
+    fn reused_process_file_and_irp_numbers_cannot_finish_another_observation() {
+        let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let ticket = ledger.begin(identity(6, 101, 201), 110);
+        ledger.finish(ticket, identity(7, 101, 201), marks(), 130);
+        ledger.finish(ticket, identity(6, 102, 201), marks(), 140);
+        ledger.finish(ticket, identity(6, 101, 202), marks(), 150);
+        let mut wrong_device = identity(6, 101, 201);
+        wrong_device.device_id = 15;
+        ledger.finish(ticket, wrong_device, marks(), 151);
+        let mut wrong_major = identity(6, 101, 201);
+        wrong_major.major = 4;
+        ledger.finish(ticket, wrong_major, marks(), 152);
+        let snap = ledger.sample(0, owner(5), 100).unwrap();
+        assert_eq!(snap.mismatched, 5);
+        assert_eq!(snap.active, 1);
+        ledger.finish(ticket, identity(6, 101, 201), marks(), 160);
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.completed, 1);
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn crossing_gap_boundaries_is_explicit() {
+        let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let before = ledger.begin(identity(6, 101, 201), 90);
+        ledger.finish(before, identity(6, 101, 201), marks(), 110);
+        let still_running = ledger.begin(identity(6, 102, 202), 120);
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.straddled, 2);
+        assert_eq!(snap.completed, 0);
+        assert!(snap.reconciles());
+        ledger.finish(still_running, identity(6, 102, 202), marks(), 150);
+        assert_eq!(ledger.sample(0, owner(5), 100), None);
+    }
+
+    #[test]
+    fn queued_redrive_and_direct_dispatch_have_distinct_identity() {
+        let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let mut queued = identity(6, 101, 201);
+        queued.dispatch = GapFileRpcDispatch::QueuedRedrive;
+        let ticket = ledger.begin(queued, 110);
+        ledger.finish(ticket, identity(6, 101, 201), marks(), 130);
+        assert_eq!(ledger.sample(0, owner(5), 100).unwrap().mismatched, 1);
+        ledger.finish(ticket, queued, marks(), 140);
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(
+            snap.entries[0].unwrap().identity.dispatch,
+            GapFileRpcDispatch::QueuedRedrive
+        );
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn bad_marks_and_capacity_are_accounted_without_fabricated_duration() {
+        let mut ledger = RootGapFileRpcLedger::<1, 1>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let first = ledger.begin(identity(6, 101, 201), 110);
+        let overflow = ledger.begin(identity(6, 102, 202), 120);
+        let mut invalid = marks();
+        invalid.bank_ticks = 9;
+        ledger.finish(first, identity(6, 101, 201), invalid, 130);
+        ledger.finish(overflow, identity(6, 102, 202), marks(), 140);
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.attempted, 2);
+        assert_eq!(snap.rejected_marks, 1);
+        assert_eq!(snap.capacity_overflow, 1);
+        assert_eq!(snap.completed, 0);
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn a_reused_gap_slot_rejects_stale_ticket_and_stamp() {
+        let mut ledger = RootGapFileRpcLedger::<1, 1>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let stale = ledger.begin(identity(6, 101, 201), 110);
+        assert!(ledger.retire(0, owner(5), 100).is_some());
+        assert!(ledger.arm(0, owner(5), 200));
+        ledger.finish(stale, identity(6, 101, 201), marks(), 230);
+        assert_eq!(ledger.sample(0, owner(5), 100), None);
+        let snap = ledger.retire(0, owner(5), 200).unwrap();
+        assert_eq!(snap.attempted, 0);
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn missing_identity_and_clock_stay_unknown() {
+        let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let mut no_route = identity(6, 101, 201);
+        no_route.device_id = 0;
+        let missing = ledger.begin(no_route, 110);
+        ledger.finish(missing, no_route, marks(), 130);
+        let no_clock = ledger.begin(identity(6, 102, 202), 0);
+        ledger.finish(no_clock, identity(6, 102, 202), marks(), 130);
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.unknown_identity, 1);
+        assert_eq!(snap.unknown_clock, 1);
+        assert_eq!(snap.completed, 0);
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn yielded_dispatch_is_not_a_completed_rpc_or_a_second_direct_call() {
+        let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let direct = identity(6, 101, 201);
+        let first = ledger.begin(direct, 110);
+        ledger.refuse(first, direct, GapFileRpcRefusal::Yielded);
+        let mut redrive = direct;
+        redrive.dispatch = GapFileRpcDispatch::QueuedRedrive;
+        let second = ledger.begin(redrive, 120);
+        ledger.finish(second, redrive, marks(), 140);
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.yielded, 1);
+        assert_eq!(snap.completed, 1);
+        assert_eq!(
+            snap.entries[0].unwrap().identity.dispatch,
+            GapFileRpcDispatch::QueuedRedrive
+        );
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn proven_no_entry_does_not_invent_invocation_time() {
+        let mut ledger = RootGapFileRpcLedger::<1, 1>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let identity = identity(6, 101, 201);
+        let ticket = ledger.begin(identity, 110);
+        ledger.refuse(ticket, identity, GapFileRpcRefusal::NoEntry);
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.no_entry, 1);
+        assert_eq!(snap.completed, 0);
+        assert_eq!(snap.entries, [None]);
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn reused_operation_slot_requires_its_new_ticket() {
+        let mut ledger = RootGapFileRpcLedger::<1, 1>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let identity = identity(6, 101, 201);
+        let stale = ledger.begin(identity, 110);
+        ledger.refuse(stale, identity, GapFileRpcRefusal::Yielded);
+        let live = ledger.begin(identity, 120);
+        ledger.finish(stale, identity, marks(), 130);
+        assert_eq!(ledger.sample(0, owner(5), 100).unwrap().active, 1);
+        ledger.finish(live, identity, marks(), 140);
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.yielded, 1);
+        assert_eq!(snap.completed, 1);
+        assert!(snap.reconciles());
+    }
+}
