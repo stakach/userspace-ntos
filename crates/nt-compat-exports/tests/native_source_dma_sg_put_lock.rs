@@ -109,6 +109,8 @@ const HOSTED_SG_CONTEXT_CURRENT_VA: u64 = 0x18;
 const HOSTED_SG_CONTEXT_LENGTH: u64 = 0x20;
 const HOSTED_SG_CONTEXT_WRITE_TO_DEVICE: u64 = 0x28;
 static LOCKED: AtomicBool = AtomicBool::new(false);
+static GATE_BUSY_OBSERVED: AtomicBool = AtomicBool::new(false);
+thread_local! { static CURRENT_THREAD_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 static RETIRE_SUCCEEDS: AtomicBool = AtomicBool::new(false);
 static INVALIDATE_ON_LAST_ALIAS: AtomicBool = AtomicBool::new(false);
 static RETIRED_ALIASES: AtomicUsize = AtomicUsize::new(0);
@@ -125,12 +127,21 @@ static mut FSD_SHARED_VADDR: u64 = 0;
 struct HostedDmaAllocationGuard;
 impl HostedDmaAllocationGuard {
     fn acquire() -> Self {
+        if LOCKED.load(Ordering::Acquire) {
+            GATE_BUSY_OBSERVED.store(true, Ordering::Release);
+        }
         assert!(!LOCKED.swap(true, Ordering::AcqRel), "recursive spin guard");
+        CURRENT_THREAD_GUARD.with(|held| {
+            assert!(!held.replace(true), "recursive guard on the current lane");
+        });
         Self
     }
 }
 impl Drop for HostedDmaAllocationGuard {
-    fn drop(&mut self) { LOCKED.store(false, Ordering::Release); }
+    fn drop(&mut self) {
+        CURRENT_THREAD_GUARD.with(|held| held.set(false));
+        LOCKED.store(false, Ordering::Release);
+    }
 }
 fn token() -> u64 { core::ptr::addr_of!(TOKEN) as u64 }
 struct HostedDmaAdapterMetadata { adapter_id: u64 }
@@ -155,7 +166,7 @@ impl FixtureDmaRecord {
 }
 unsafe fn dma_shared_record(record: u64) -> FixtureDmaRecord { FixtureDmaRecord(record) }
 unsafe fn begin_dma_allocation_record(record: u64) {
-    assert!(LOCKED.load(Ordering::Acquire), "begin without allocation guard");
+    assert!(CURRENT_THREAD_GUARD.with(|held| held.get()), "begin without allocation guard");
     let previous = dma_record_load(record, SH_DMA_ALLOC_RECORD_LEN);
     dma_record_store(record, SH_DMA_ALLOC_RECORD_LEN, DMA_RECORD_RESERVED);
     if previous != DMA_RECORD_RESERVED {
@@ -163,14 +174,14 @@ unsafe fn begin_dma_allocation_record(record: u64) {
     }
 }
 unsafe fn begin_dma_record_retirement(record: u64, epoch: u64) {
-    assert!(LOCKED.load(Ordering::Acquire), "retirement without allocation guard");
+    assert!(CURRENT_THREAD_GUARD.with(|held| held.get()), "retirement without allocation guard");
     assert_ne!(epoch, 0);
     assert_eq!(dma_shared_record(record).retirement_epoch(), 0);
     begin_dma_allocation_record(record);
     dma_record_store(record, SH_DMA_ALLOC_RECORD_RETIREMENT_EPOCH, epoch);
 }
 unsafe fn clear_dma_allocation_record(record: u64) {
-    assert!(LOCKED.load(Ordering::Acquire), "clear without allocation guard");
+    assert!(CURRENT_THREAD_GUARD.with(|held| held.get()), "clear without allocation guard");
     for offset in [SH_DMA_ALLOC_RECORD_LOGICAL, SH_DMA_ALLOC_RECORD_LEN,
         SH_DMA_ALLOC_RECORD_VA, SH_DMA_ALLOC_RECORD_KIND, SH_DMA_ALLOC_RECORD_SOURCE_VA,
         SH_DMA_ALLOC_RECORD_MAP_REGISTER, SH_DMA_ALLOC_RECORD_ADAPTER_ID,
@@ -183,13 +194,13 @@ unsafe fn first_free_dma_allocation_record(sh: u64) -> Option<u64> {
         .find(|&record| dma_record_load(record, SH_DMA_ALLOC_RECORD_LEN) == 0)
 }
 unsafe fn dma_query_sg_members(adapter: u64, list: u64) -> Option<(u64, u64)> {
-    assert!(!LOCKED.load(Ordering::Acquire), "provider query under spin guard");
+    assert!(!CURRENT_THREAD_GUARD.with(|held| held.get()), "provider query under spin guard");
     assert_eq!((adapter, list), (7, 11));
     QUERIES.fetch_add(1, Ordering::Relaxed);
     Some((token(), core::ptr::addr_of!(CONTEXT) as u64))
 }
 unsafe fn dma_retire_sg_list(adapter: u64, list: u64) -> bool {
-    assert!(!LOCKED.load(Ordering::Acquire), "provider retirement under spin guard");
+    assert!(!CURRENT_THREAD_GUARD.with(|held| held.get()), "provider retirement under spin guard");
     assert_eq!((adapter, list), (7, 11));
     let old = dma_allocation_record(FSD_SHARED_VADDR, 0).unwrap();
     assert_eq!(dma_record_load(old, SH_DMA_ALLOC_RECORD_LEN), DMA_RECORD_RESERVED,
@@ -228,6 +239,8 @@ struct FixtureMemory {
 
 fn reset_with(kind: u64, write_to_device: u8) -> FixtureMemory {
     LOCKED.store(false, Ordering::Release);
+    GATE_BUSY_OBSERVED.store(false, Ordering::Release);
+    CURRENT_THREAD_GUARD.with(|held| held.set(false));
     RETIRE_SUCCEEDS.store(false, Ordering::Release);
     INVALIDATE_ON_LAST_ALIAS.store(false, Ordering::Release);
     RETIRED_ALIASES.store(0, Ordering::Relaxed);
@@ -269,6 +282,34 @@ fn reset_with(kind: u64, write_to_device: u8) -> FixtureMemory {
 
 fn reset() -> FixtureMemory {
     reset_with(HOSTED_DMA_RECORD_KIND_MAP_TRANSFER, 1)
+}
+
+#[test]
+fn contended_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
+    let _memory = reset();
+    RETIRE_SUCCEEDS.store(true, Ordering::Release);
+    // A different map-transfer lane holds the shared-record gate. The IRQ callback
+    // may query its exact SG graph but must neither spin forever nor return void
+    // before its local reservation and root retirement are complete.
+    LOCKED.store(true, Ordering::Release);
+    let worker = std::thread::spawn(|| s_dma_put_scatter_gather_list(7, 11, 0));
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while QUERIES.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(QUERIES.load(Ordering::Acquire), 1, "the exact SG query must enter");
+    while !GATE_BUSY_OBSERVED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(GATE_BUSY_OBSERVED.load(Ordering::Acquire), "PutSG must observe the busy local gate");
+    assert_eq!(RETIRES.load(Ordering::Acquire), 0, "no root effect before gate admission");
+    assert!(!worker.is_finished(), "void PutSG cannot lose the SG owner on Busy");
+    LOCKED.store(false, Ordering::Release);
+    worker.join().expect("the retained IRQ callback must complete after gate release");
+    assert_eq!(RETIRES.load(Ordering::Acquire), 1, "root SG retirement enters exactly once");
+    assert_eq!(HOSTED_DMA_RECORD_CLEARED_COUNT.load(Ordering::Acquire), 1);
+    let row = unsafe { dma_allocation_record(FSD_SHARED_VADDR, 0).unwrap() };
+    assert_eq!(unsafe { dma_record_load(row, SH_DMA_ALLOC_RECORD_LEN) }, 0);
 }
 
 #[test]
