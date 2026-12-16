@@ -332,6 +332,15 @@ impl PendingChildWorkRestore {
 pub(crate) enum HostedPumpRestore {
     Restored(crate::spawn_hosts::PumpResult),
     Unattributed(crate::spawn_hosts::PumpResult),
+    /// Physical Stop isolated the exact source, but its semantic dispatch and any parked
+    /// parent are still owned here. No retry, restore, completion, or Reply is authorized.
+    WallRetained {
+        result: crate::spawn_hosts::PumpResult,
+        parent: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
+        channel: crate::spawn_hosts::PumpChannel,
+        route: Option<nt_component_suspension::peer_registry::PeerRoute>,
+        caller: Option<nt_process::native_handle::NativeHandleCaller>,
+    },
     /// The outer caller owns the stopped pump result and move-only outer physical parent while
     /// root executes one retained child. Neither parent is restored on this stack.
     ChildWorkReady {
@@ -419,6 +428,70 @@ impl RetryRefusalOwner {
 }
 
 impl HostedPumpRestore {
+    /// Bounded read-only receipt when a resumed queued callback returns an undrivable pump.
+    /// The returned wait can differ from the wait whose ACK authorized this resume.
+    pub(crate) fn trace_queued_callback_returned(&self, sequence: u64) {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 16 && !n.is_power_of_two() { return; }
+        let (variant, held) = match self {
+            Self::Restored(_) => (1, None),
+            Self::Unattributed(_) => (2, None),
+            Self::WallRetained { .. } => (3, None),
+            Self::ChildWorkReady { .. } => (4, None),
+            Self::ChildWorkQuarantined { .. } => (5, None),
+            Self::ChildWorkPending(_) => (6, None),
+            Self::Retained { .. } => (7, None),
+            Self::SchedulerYieldRetained(_) => (8, None),
+            Self::ParkedDispatchWait(pending) => (9, Some((&pending.entered, pending.wait))),
+            Self::NestedAcknowledgedWait(pending) =>
+                (10, Some((&pending.entered, pending.wait))),
+        };
+        print_str(b"[queued-callback-returned] sample/sequence/variant/saved-child-id/retry/awaits/owned-wait/held-route/epoch/lane/gen/reply/token/entry-route/channel-route/result-reply/channel-reply/saved-route/epoch/lane/gen/reply/token/result-flags/service-yield/nested-yield=");
+        for value in [n, sequence, variant, u64::from(self.child_work_identity().is_some()),
+            u64::from(self.retryable_continuation()), u64::from(self.awaiting_own_wake()),
+            u64::from(self.retained_service_wait())] {
+            print_u64(value); print_str(b"/");
+        }
+        if let Some((entered, wait)) = held {
+            let result = &entered.result;
+            let saved = result.service_wait_yield;
+            let flags = u64::from(result.reply_cap != 0)
+                | (u64::from(saved.is_some()) << 1)
+                | (u64::from(result.nested_acknowledged_wait_yield) << 2)
+                | (u64::from(result.receive_yield().is_some()) << 3)
+                | (u64::from(result.maintenance_yield.is_some()) << 4)
+                | (u64::from(result.nested_restore_yield.is_some()) << 5)
+                | (u64::from(result.nested_child_work.is_some()) << 6)
+                | (u64::from(result.nested_restore_quarantined.is_some()) << 7)
+                | (u64::from(result.scheduler_yielded) << 8)
+                | (u64::from(result.completed) << 9)
+                | (u64::from(result.callback_suspended) << 10)
+                | (u64::from(result.provider_wait_suspended()) << 11)
+                | (u64::from(result.lpc_wait_suspended) << 12);
+            for value in [wait.route.badge(), wait.dispatch.epoch(),
+                u64::from(wait.dispatch.lane().index), wait.dispatch.lane().generation,
+                wait.reply, wait.token,
+                entered.route.map_or(0, |route| route.badge()),
+                entered.channel.ingress_route.map_or(0, |route| route.badge()),
+                result.reply_cap, entered.channel.reply_cap,
+                saved.map_or(0, |saved| saved.route.badge()),
+                saved.map_or(0, |saved| saved.dispatch.epoch()),
+                saved.map_or(0, |saved| u64::from(saved.dispatch.lane().index)),
+                saved.map_or(0, |saved| saved.dispatch.lane().generation),
+                saved.map_or(0, |saved| saved.reply),
+                saved.map_or(0, |saved| saved.token),
+                flags, u64::from(result.is_service_wait_yield()),
+                u64::from(result.is_nested_acknowledged_wait_yield())] {
+                print_u64(value); print_str(b"/");
+            }
+        }
+        print_str(b"\n");
+        if let Self::ChildWorkPending(pending) = self {
+            trace_child_pending_receipt(n, 3, 0, pending);
+        }
+    }
+
     /// Classify why a retry of this retained continuation was refused. Read-only.
     pub(crate) unsafe fn retry_refusal_owner(&self) -> RetryRefusalOwner {
         use crate::spawn_hosts::shared_ingress::owner::runtime;
@@ -445,10 +518,42 @@ impl HostedPumpRestore {
             Self::NestedAcknowledgedWait(pending) if !pending.ready() =>
                 if lane_running() { Owner::Execution } else { Owner::ServiceWait },
             Self::Retained { retryable: true, .. } => Owner::NestedTicket,
-            Self::Retained { retryable: false, .. } | Self::ChildWorkQuarantined { .. } =>
+            Self::Retained { retryable: false, .. } | Self::ChildWorkQuarantined { .. }
+            | Self::WallRetained { .. } =>
                 Owner::Unretryable,
             _ => Owner::Unclassified,
         }
+    }
+
+    /// Read-only phase receipt for a retained START on the running lane. The caller
+    /// bounds samples and checks the PnP START and lane generation; this receipt
+    /// also records route, dispatch, and Reply for comparison with the running owner.
+    /// Phase 1 owes root service; 2 owes inner restore; 3 owes outer restore; 4 has
+    /// passed both restores but may still wait on projection or execution. It grants
+    /// no restore authority.
+    pub(crate) fn trace_running_start_nested_ticket(&self, sample: u64, irp: u64) {
+        let Self::ChildWorkPending(pending) = self else { return; };
+        let phase = if pending.awaits_root_service() { 1 }
+            else if !pending.inner_restored { 2 }
+            else if !pending.outer_restored { 3 }
+            else { 4 };
+        let inner = pending.inner_ticket.map(|ticket| ticket.trace_selector());
+        let outer = pending.parent.as_ref().map(|parent| parent.ticket().trace_selector());
+        print_str(b"[running-start-nested-ticket] sample/irp/phase/inner/outer/retry/route/dispatch/lane/gen/result-reply/channel-reply/inner-ticket-index/gen/outer-ticket-index/gen=");
+        for value in [sample, irp, phase, u64::from(pending.inner_restored),
+            u64::from(pending.outer_restored), u64::from(pending.retryable),
+            pending.channel.ingress_route.map_or(0, |route| route.badge()),
+            pending.dispatch.epoch(), u64::from(pending.dispatch.lane().index),
+            pending.dispatch.lane().generation, pending.result.reply_cap,
+            pending.channel.reply_cap,
+            inner.map_or(0, |(index, _)| index as u64),
+            inner.map_or(0, |(_, generation)| generation),
+            outer.map_or(0, |(index, _)| index as u64),
+            outer.map_or(0, |(_, generation)| generation)] {
+            print_u64(value);
+            print_str(b"/");
+        }
+        print_str(b"\n");
     }
 
     pub(crate) fn deferred_running_lane(&self) -> Option<DeferredRunningLane> {
@@ -458,17 +563,48 @@ impl HostedPumpRestore {
         }
     }
 
+    /// Diagnostic receipt only: the AddDevice owner supplies the before/after stage.
+    /// It neither authenticates nor advances the retained child.
+    pub(crate) fn trace_add_device_child_pending(&self, stage: u64) {
+        let Self::ChildWorkPending(pending) = self else { return; };
+        static BEFORE: AtomicU64 = AtomicU64::new(0);
+        static AFTER: AtomicU64 = AtomicU64::new(0);
+        let count = if stage == 1 { &BEFORE } else { &AFTER };
+        let sample = count.fetch_add(1, Ordering::Relaxed) + 1;
+        if sample > 16 && !sample.is_power_of_two() { return; }
+        trace_child_pending_receipt(sample, stage, 0, pending);
+    }
+
     pub(super) fn child_work_identity(&self) -> Option<ChildWorkPhysicalIdentity> {
-        let (channel, dispatch, reply_cap) = match self {
+        let (channel, dispatch, reply_cap, retained_wait) = match self {
             Self::ChildWorkReady { result, channel, dispatch, .. } =>
-                (channel, *dispatch, result.reply_cap),
+                (channel, *dispatch, result.reply_cap, None),
             Self::ChildWorkPending(pending) =>
-                (&pending.channel, pending.dispatch, pending.result.reply_cap),
+                (&pending.channel, pending.dispatch, pending.result.reply_cap, None),
             Self::SchedulerYieldRetained(pending) =>
-                (&pending.entered.channel, pending.dispatch?, pending.entered.result.reply_cap),
+                (&pending.entered.channel, pending.dispatch?, pending.entered.result.reply_cap,
+                    None),
+            Self::ParkedDispatchWait(pending) =>
+                (&pending.entered.channel, pending.wait.dispatch, pending.wait.reply,
+                    Some((&pending.entered, pending.wait, false))),
+            Self::NestedAcknowledgedWait(pending) if pending.retryable =>
+                (&pending.entered.channel, pending.wait.dispatch, pending.wait.reply,
+                    Some((&pending.entered, pending.wait, true))),
             _ => return None,
         };
         if reply_cap == 0 || channel.reply_cap != reply_cap { return None; }
+        if let Some((entered, wait, nested)) = retained_wait {
+            let result = &entered.result;
+            let saved = result.service_wait_yield?;
+            if entered.route != Some(wait.route)
+                || channel.ingress_route != Some(wait.route)
+                || result.reply_cap != wait.reply
+                || saved.route != wait.route || saved.dispatch != wait.dispatch
+                || saved.reply != wait.reply || saved.token != wait.token
+                || if nested { !result.is_nested_acknowledged_wait_yield() }
+                    else { !result.is_service_wait_yield() }
+            { return None; }
+        }
         Some(ChildWorkPhysicalIdentity {
             route: channel.ingress_route?, dispatch, reply_cap,
             tcb: channel.tcb, pml4: channel.pml4, shared_va: channel.shared_va,
@@ -506,6 +642,13 @@ impl HostedPumpRestore {
                 if pending.waiting_on_projection() || pending.waiting_on_execution())
     }
 
+    /// A typed service wait still owns its receive half. Projection and execution waits use
+    /// different fences even when they too await a physical wake.
+    pub(crate) fn retained_service_wait(&self) -> bool {
+        matches!(self, Self::ParkedDispatchWait(_))
+            || matches!(self, Self::NestedAcknowledgedWait(pending) if pending.retryable)
+    }
+
     /// The retained pump stopped at a scheduler yield while its lane still runs: only its own
     /// receive may collect that lane's next message.
     pub(super) fn scheduler_yield_pending(&self) -> bool {
@@ -520,14 +663,15 @@ impl HostedPumpRestore {
     /// result is returned; a refused outer restore defers the running lane's reply until that
     /// parent is restored. An unfinished pump is waited for at root level; under a lane it is
     /// fenced, driven to the end of its dispatch, and its caller gets an uncertain result.
-    unsafe fn legacy(self) -> crate::spawn_hosts::PumpResult {
+    pub(super) unsafe fn legacy(self) -> crate::spawn_hosts::PumpResult {
         service_continuation::settle_without_step(self)
     }
 
     /// Whether an unfinished pump still holds a parked outer parent.
     fn has_outer_parent(&self) -> bool {
         match self {
-            Self::ChildWorkReady { parent, .. } | Self::ChildWorkQuarantined { parent, .. } =>
+            Self::ChildWorkReady { parent, .. } | Self::ChildWorkQuarantined { parent, .. }
+            | Self::WallRetained { parent, .. } =>
                 parent.is_some(),
             Self::ChildWorkPending(pending) => pending.parent.is_some(),
             Self::SchedulerYieldRetained(pending) => pending.entered.parent.is_some(),
@@ -542,7 +686,8 @@ impl HostedPumpRestore {
         &mut self,
     ) -> Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle> {
         match self {
-            Self::ChildWorkReady { parent, .. } | Self::ChildWorkQuarantined { parent, .. } =>
+            Self::ChildWorkReady { parent, .. } | Self::ChildWorkQuarantined { parent, .. }
+            | Self::WallRetained { parent, .. } =>
                 parent.take(),
             Self::ChildWorkPending(pending) => {
                 pending.outer_restored = true;
@@ -559,6 +704,7 @@ impl HostedPumpRestore {
         match self {
             Self::Restored(result) | Self::Unattributed(result)
             | Self::ChildWorkReady { result, .. } | Self::ChildWorkQuarantined { result, .. }
+            | Self::WallRetained { result, .. }
             | Self::Retained { result, .. } => *result,
             Self::ChildWorkPending(pending) => pending.result,
             Self::SchedulerYieldRetained(pending) => pending.entered.result,
@@ -568,32 +714,11 @@ impl HostedPumpRestore {
     }
 }
 
-pub(super) unsafe fn hosted_component_pump(
-    channel: &crate::spawn_hosts::PumpChannel,
-) -> crate::spawn_hosts::PumpResult {
-    hosted_component_pump_inner(channel, None, None).legacy()
-}
-
-pub(super) unsafe fn hosted_component_pump_with_caller(
-    channel: &crate::spawn_hosts::PumpChannel,
-    caller: nt_process::native_handle::NativeHandleCaller,
-) -> crate::spawn_hosts::PumpResult {
-    hosted_component_pump_inner(channel, Some(caller), None).legacy()
-}
-
 pub(super) unsafe fn hosted_component_pump_with_caller_retained(
     channel: &crate::spawn_hosts::PumpChannel,
     caller: nt_process::native_handle::NativeHandleCaller,
 ) -> HostedPumpRestore {
     hosted_component_pump_inner(channel, Some(caller), None)
-}
-
-pub(super) unsafe fn hosted_component_pump_observed(
-    channel: &crate::spawn_hosts::PumpChannel,
-    caller: Option<nt_process::native_handle::NativeHandleCaller>,
-    owner: &scsi_srb_pump_owner::ScsiSrbPumpOwnerClaim<'_, SCSI_SRB_PUMP_OWNER_SLOTS>,
-) -> crate::spawn_hosts::PumpResult {
-    hosted_component_pump_inner(channel, caller, Some(owner)).legacy()
 }
 
 /// Preserve the observed SCSI timeline while returning a typed suspended child-work result.
@@ -1030,9 +1155,20 @@ unsafe fn park_member_scheduler_service() -> (SchedulerYieldStep, SchedulerYield
 
 unsafe fn member_service_owed(mut entered: EnteredPump) -> SchedulerReceiveIteration {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
+    // A renewed receive may have adopted the provider's next Call after the previous wait
+    // ACK. Refresh the member's channel only from that exact route's current Reply, before
+    // parking its scheduler service; the returned continuation must retain the new binding.
+    let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
+    if let (Some(route), Some(_)) = (entered.route, dispatch) {
+        if entered.channel.ingress_route == Some(route)
+            && entered.result.reply_cap != 0
+            && runtime::current_reply(route).ok() == Some(entered.result.reply_cap)
+        {
+            entered.channel.reply_cap = entered.result.reply_cap;
+        }
+    }
     let (step, origin) = park_member_scheduler_service();
     entered.step = step;
-    let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
     SchedulerReceiveIteration::Retained(PendingSchedulerYield {
         entered,
         dispatch,
@@ -1109,6 +1245,7 @@ unsafe fn drive_entered_pump(
             wait,
             retryable: exact,
         };
+        trace_nested_ack_wait(b"enclosed", &pending, u64::from(exact), None);
         return if exact {
             HostedPumpRestore::NestedAcknowledgedWait(pending)
         } else {
@@ -1118,7 +1255,7 @@ unsafe fn drive_entered_pump(
     // A semantic service can park the worker's exact Call before shared receive sees the wait.
     // The File owner already retains this invocation; attach the authenticated wait to its
     // receive-only continuation instead of treating the unfinished result as a fault wall.
-    if result.provider_wait_suspended() && result.provider_wait_request.is_none()
+    if result.provider_wait_suspended() && result.provider_wait_request().is_none()
         && channel.caps.parked_dispatch_yield && parent.is_none()
     {
         let parked = route.and_then(|route| runtime::dispatch(route).ok().and_then(|dispatch|
@@ -1145,6 +1282,18 @@ unsafe fn drive_entered_pump(
     if let Some(wait) = result.service_wait_yield.filter(|wait|
         channel.caps.parked_dispatch_yield && parent.is_none() && route == Some(wait.route))
     {
+        // Shared receive may have adopted a later Call than the entry channel remembers.
+        // Only its still-parked typed wait can refresh the retained Reply; an uncertain
+        // receive keeps the stale channel and fails the queue's exact selector.
+        if result.is_service_wait_yield() && result.reply_cap == wait.reply
+            && channel.ingress_route == Some(wait.route)
+            && runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
+            && runtime::current_reply(wait.route).ok() == Some(wait.reply)
+            && runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+                == Some((wait.reply, wait.token))
+        {
+            channel.reply_cap = wait.reply;
+        }
         return HostedPumpRestore::ParkedDispatchWait(PendingDispatchWait {
             entered: EnteredPump {
                 channel: *channel, route, caller, parent, result, step,
@@ -1256,6 +1405,13 @@ unsafe fn drive_entered_pump(
         }
         trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 6, Some(&result));
         trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 6, Some(&result));
+    }
+    if result.wall_label != 0 && !result.completed {
+        // The source was stopped by the shared ingress owner. A stopped TCB is not a
+        // semantic cancellation receipt, so even an already parked parent stays here.
+        return HostedPumpRestore::WallRetained {
+            result, parent, channel: *channel, route, caller,
+        };
     }
     trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 7, Some(&result));
     trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 7, Some(&result));
@@ -1428,8 +1584,9 @@ pub(super) struct PendingDispatchWait {
     wait: crate::win32k_glue::ServiceWaitYield,
 }
 
-/// An ACKed service wait reached within nested File receive work. Unlike a root parked
-/// dispatch, this keeps the File owner's exact receive half and any parked entry parent.
+/// A service wait reached within nested File receive work, retained before or after its ACK.
+/// Unlike a root parked dispatch, this keeps the File owner's exact receive half and any
+/// parked entry parent.
 #[must_use = "keep the exact wait and enclosing parent until the receive can resume"]
 pub(super) struct PendingNestedAcknowledgedWait {
     entered: EnteredPump,
@@ -1437,9 +1594,9 @@ pub(super) struct PendingNestedAcknowledgedWait {
     retryable: bool,
 }
 
-/// The post-child and ordinary pump classifiers must use the same physical ACKed wait
-/// witness. A Reply ACK alone is insufficient: the exact lane, dispatch and token still own
-/// the deferred next Call, and neither caller may replay the receive that already ran.
+/// The post-child and ordinary pump classifiers use the same physical service-wait witness.
+/// A parked wait may transfer before its ACK; an ACK alone is also insufficient. The exact
+/// lane, dispatch, Reply and token must still own the receive, with no replay of the Call.
 unsafe fn nested_acknowledged_wait_exact(
     result: &crate::spawn_hosts::PumpResult,
     channel: &crate::spawn_hosts::PumpChannel,
@@ -1453,20 +1610,62 @@ unsafe fn nested_acknowledged_wait_exact(
         && wait.reply == result.reply_cap
         && runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
         && runtime::current_reply(wait.route).ok() == Some(wait.reply)
-        && runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch)
-            .ok().flatten() == Some((wait.reply, wait.token))
+        && (runtime::parked_service_wait_identity(wait.route, wait.dispatch)
+                .ok().flatten() == Some((wait.reply, wait.token))
+            || runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch)
+                .ok().flatten() == Some((wait.reply, wait.token)))
 }
 
 impl PendingNestedAcknowledgedWait {
     fn ready(&self) -> bool {
         use crate::spawn_hosts::shared_ingress::owner::runtime;
         let wait = self.wait;
-        self.retryable && unsafe {
-            runtime::running_lane().is_none()
-                && matches!(runtime::service_wait_resume_ready_exact(
-                    wait.route, wait.dispatch, wait.reply, wait.token), Ok(true))
+        let running = unsafe { runtime::running_lane() };
+        let decision = if !self.retryable || running.is_some() { None } else {
+            Some(unsafe { runtime::service_wait_resume_ready_exact(
+                wait.route, wait.dispatch, wait.reply, wait.token) })
+        };
+        let status = match decision { Some(Ok(true)) => 1, Some(Ok(false)) => 0,
+            Some(Err(_)) => 2, None => 3 };
+        let ready = status == 1;
+        static PROBES: AtomicU64 = AtomicU64::new(0);
+        let n = PROBES.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= 32 || n.is_power_of_two() {
+            trace_nested_ack_wait(b"ready", self, status, Some(running));
         }
+        ready
     }
+}
+
+/// Copied, bounded receipts only. Neither this witness nor a Reply ACK selects a receive.
+fn trace_nested_ack_wait(
+    stage: &[u8], pending: &PendingNestedAcknowledgedWait, decision: u64,
+    running: Option<Option<nt_component_suspension::LaneHandle>>,
+) {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    static TRANSITIONS: AtomicU64 = AtomicU64::new(0);
+    if running.is_none() {
+        let n = TRANSITIONS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 64 && !n.is_power_of_two() { return; }
+    }
+    let wait = pending.wait;
+    let witness = unsafe { runtime::service_wait_page_holder_witness(
+        wait.route, wait.dispatch, wait.reply, wait.token,
+    ) };
+    print_str(b"[nested-ack-wait] stage="); print_str(stage);
+    print_str(b" route/executor/lane/gen/epoch/reply/token/parent/retry/decision/running/rows/phase/resumable/next/readiness=");
+    for value in [wait.route.badge(), wait.route.identity().executor,
+        u64::from(wait.dispatch.lane().index), wait.dispatch.lane().generation,
+        wait.dispatch.epoch(), wait.reply, wait.token,
+        u64::from(pending.entered.parent.is_some()), u64::from(pending.retryable),
+        decision, running.flatten().map_or(0, |lane| u64::from(lane.index) + 1),
+        witness.exact_rows, witness.phase,
+        witness.can_resume.map_or(2, u64::from),
+        witness.next_call.map_or(2, u64::from),
+        u64::from(witness.readiness as u8)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
 }
 
 /// An identity refusal cannot become ready on a later wake. Keep the entered pump and its
@@ -1536,8 +1735,8 @@ pub(super) unsafe fn resume_dispatch_wait(pending: PendingDispatchWait) -> Hoste
     drive_entered_pump(&scope, entered, None, None, None)
 }
 
-/// Any entry parent remains parked here. Resume the exact ACKed service token first; only then
-/// enter the saved receive half, which may adopt the already held next Call.
+/// Any entry parent remains parked here. Wait for the exact service ACK and next Call, then
+/// resume that token before entering the saved receive half. No Call is replayed.
 pub(super) unsafe fn resume_nested_acknowledged_wait(
     pending: PendingNestedAcknowledgedWait,
 ) -> HostedPumpRestore {
@@ -1545,6 +1744,7 @@ pub(super) unsafe fn resume_nested_acknowledged_wait(
     if !pending.ready() {
         return HostedPumpRestore::NestedAcknowledgedWait(pending);
     }
+    trace_nested_ack_wait(b"resume-enter", &pending, 1, None);
     let PendingNestedAcknowledgedWait { mut entered, wait, retryable: _ } = pending;
     let authentic = runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
         && entered.caller.is_none_or(|caller| crate::provider_registry_caller::resolve_retained(
@@ -1552,9 +1752,11 @@ pub(super) unsafe fn resume_nested_acknowledged_wait(
         && crate::driver_launch::driver_thread_projection::enter(
             &entered.channel, entered.caller).is_ok();
     if !authentic {
-        return fence_nested_acknowledged_wait(PendingNestedAcknowledgedWait {
+        let fenced = PendingNestedAcknowledgedWait {
             entered, wait, retryable: false,
-        });
+        };
+        trace_nested_ack_wait(b"auth-refused", &fenced, 0, None);
+        return fence_nested_acknowledged_wait(fenced);
     }
     entered.channel.reply_cap = wait.reply;
     if !matches!(runtime::resume_service_exact(
@@ -1562,9 +1764,11 @@ pub(super) unsafe fn resume_nested_acknowledged_wait(
         || !matches!(runtime::service_wait_resumed_for_receive_exact(
             wait.route, wait.dispatch, wait.reply, wait.token), Ok(true))
     {
-        return fence_nested_acknowledged_wait(PendingNestedAcknowledgedWait {
+        let fenced = PendingNestedAcknowledgedWait {
             entered, wait, retryable: false,
-        });
+        };
+        trace_nested_ack_wait(b"service-refused", &fenced, 0, None);
+        return fence_nested_acknowledged_wait(fenced);
     }
     let previous = entered.result;
     entered.result = match crate::spawn_hosts::component_pump_continue_nested_acknowledged_wait(
@@ -1633,6 +1837,9 @@ fn trace_connect_child_quarantine(reason: u64) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     if !crate::driver_launch::hosted_connect_pending_reply_published()
         || COUNT.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
+    if reason == 1 {
+        unsafe { crate::driver_launch::trace_nested_source_work_at_child_quarantine(); }
+    }
     print_str(b"[connect-child-quarantine] reason=");
     print_u64(reason); print_str(b"\n");
 }
@@ -1832,6 +2039,59 @@ fn trace_connect_child_restore(reason: u64, pending: &PendingChildWorkRestore) {
     print_str(b"\n");
 }
 
+/// Stage 1/2 brackets an AddDevice member turn; stage 3 names the retained
+/// scheduler branch. Reasons 1-6 are before receive, 7-8 are no-effect
+/// receive refusals, and 9-15 follow an entered receive.
+fn trace_child_pending_reason(reason: u64, pending: &PendingChildWorkRestore) {
+    if !pending.retryable { return; }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let sample = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    trace_child_pending_receipt(sample, 3, reason, pending);
+}
+
+fn trace_child_pending_receipt(
+    sample: u64, stage: u64, reason: u64, pending: &PendingChildWorkRestore,
+) {
+    let phase = if pending.awaits_root_service() { 1 }
+        else if !pending.inner_restored { 2 }
+        else if !pending.outer_restored { 3 }
+        else { 4 };
+    let mode = match pending.mode {
+        PendingReceiveMode::ChildWork => 0,
+        PendingReceiveMode::NestedRestore => 1,
+        PendingReceiveMode::SchedulerYield => 2,
+        PendingReceiveMode::SchedulerServiced => 3,
+    };
+    let inner = pending.inner_ticket.map(|ticket| ticket.trace_selector());
+    let outer = pending.parent.as_ref().map(|parent| parent.ticket().trace_selector());
+    let deferred = pending.deferred_running;
+    print_str(b"[child-pending-receipt] sample/stage/reason/phase/mode/inner/outer/retry/service-epoch/route/dispatch/lane/gen/result-reply/channel-reply/inner-ticket-index/gen/outer-ticket-index/gen/deferred-route/dispatch/lane/gen/completed/scheduler-yield/nested-child/nested-restore/service-wait=");
+    for value in [sample, stage, reason, phase, mode,
+        u64::from(pending.inner_restored), u64::from(pending.outer_restored),
+        u64::from(pending.retryable), pending.service_epoch.unwrap_or(0),
+        pending.channel.ingress_route.map_or(0, |route| route.badge()),
+        pending.dispatch.epoch(), u64::from(pending.dispatch.lane().index),
+        pending.dispatch.lane().generation, pending.result.reply_cap,
+        pending.channel.reply_cap,
+        inner.map_or(0, |(index, _)| index as u64),
+        inner.map_or(0, |(_, generation)| generation),
+        outer.map_or(0, |(index, _)| index as u64),
+        outer.map_or(0, |(_, generation)| generation),
+        deferred.map_or(0, |lane| lane.route.badge()),
+        deferred.map_or(0, |lane| lane.dispatch.epoch()),
+        deferred.map_or(0, |lane| u64::from(lane.dispatch.lane().index)),
+        deferred.map_or(0, |lane| lane.dispatch.lane().generation),
+        u64::from(pending.result.completed),
+        u64::from(pending.result.scheduler_yielded),
+        u64::from(pending.result.nested_child_work.is_some()),
+        u64::from(pending.result.nested_restore_yield.is_some()),
+        u64::from(pending.result.service_wait_yield.is_some())] {
+        print_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
+}
+
 fn trace_connect_child_result(stage: u64, result: &crate::spawn_hosts::PumpResult) {
     if stage == 0 && result.scheduler_yielded {
         CONNECT_CHILD_YIELD_PROBE_REPLY.store(result.reply_cap, Ordering::Release);
@@ -1920,12 +2180,14 @@ unsafe fn defer_member_child_scheduler_service(
     if pending.retryable {
         pending.service_epoch = Some(scheduler_service_epoch());
     }
+    trace_child_pending_reason(13, &pending);
     HostedPumpRestore::ChildWorkPending(pending)
 }
 
 unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     if pending.awaits_root_service() {
+        trace_child_pending_reason(1, &pending);
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if pending.service_epoch.take().is_some() {
@@ -1963,6 +2225,8 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             Err(_) => {
                 pending.retryable = runtime::nested::pending_ticket(ticket);
                 if !pending.retryable { trace_connect_child_restore(3, &pending); }
+                runtime::nested::trace_pending_ticket_refusal(ticket);
+                trace_child_pending_reason(2, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
         }
@@ -1976,6 +2240,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 runtime::nested::pending_ticket(ticket)
             });
             if !pending.retryable { trace_connect_child_restore(4, &pending); }
+            trace_child_pending_reason(3, &pending);
             return HostedPumpRestore::ChildWorkPending(pending);
         }
         pending.outer_restored = true;
@@ -2027,6 +2292,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                     pending.deferred_running = other_running_lane(route);
                 }
                 trace_nested_child_receive_defer(&pending, route);
+                trace_child_pending_reason(4, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             nt_component_suspension::NestedChildReceiveDisposition::Refuse(_) => {
@@ -2049,6 +2315,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                     pending.deferred_running = other_running_lane(route);
                 }
                 trace_nested_child_receive_defer(&pending, route);
+                trace_child_pending_reason(5, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             Turn::Refuse => {
@@ -2064,6 +2331,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
     if crate::driver_launch::driver_thread_projection::exact_projection_blocked(
         route, pending.dispatch,
     ) {
+        trace_child_pending_reason(6, &pending);
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if crate::driver_launch::driver_thread_projection::enter(&pending.channel, pending.caller).is_err() {
@@ -2096,6 +2364,8 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 crate::spawn_hosts::ReceiveContinueError::BusyNoEffect
                 | crate::spawn_hosts::ReceiveContinueError::Refused(nt_process::STATUS_INSUFFICIENT_RESOURCES));
             if !pending.retryable { trace_connect_child_restore(8, &pending); }
+            trace_child_pending_reason(if matches!(error,
+                crate::spawn_hosts::ReceiveContinueError::BusyNoEffect) { 7 } else { 8 }, &pending);
             return HostedPumpRestore::ChildWorkPending(pending);
         }
     };
@@ -2124,6 +2394,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 pending.result = result;
                 pending.channel = channel;
                 if !pending.retryable { trace_connect_child_restore(19, &pending); }
+                trace_child_pending_reason(9, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             trace_connect_child_result(2, &result);
@@ -2137,6 +2408,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 pending.mode = PendingReceiveMode::SchedulerServiced;
                 pending.result = result;
                 pending.channel = channel;
+                trace_child_pending_reason(10, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             Err(_) => return retain_uncertain_receive(pending, result, channel, 17),
@@ -2162,6 +2434,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 pending.result = result;
                 pending.channel = channel;
                 pending.retryable = true;
+                trace_child_pending_reason(11, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             Err(crate::spawn_hosts::ReceiveContinueError::Refused(
@@ -2171,6 +2444,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 pending.result = result;
                 pending.channel = channel;
                 pending.retryable = true;
+                trace_child_pending_reason(12, &pending);
                 return HostedPumpRestore::ChildWorkPending(pending);
             }
             Err(crate::spawn_hosts::ReceiveContinueError::Refused(_)) =>
@@ -2192,6 +2466,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         pending.result = result;
         pending.channel = channel;
         pending.retryable = true;
+        trace_child_pending_reason(14, &pending);
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if let Some(crate::spawn_hosts::NestedChildWorkState::Ready(_)) = result.nested_child_work {
@@ -2224,6 +2499,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         pending.result = result;
         pending.channel = channel;
         if !pending.retryable { trace_connect_child_restore(18, &pending); }
+        trace_child_pending_reason(15, &pending);
         return HostedPumpRestore::ChildWorkPending(pending);
     }
     if let Some(wait) = result.service_wait_yield {
@@ -2244,6 +2520,7 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
                 wait,
                 retryable: exact,
             };
+            trace_nested_ack_wait(b"post-child", &nested, u64::from(exact), None);
             return if exact {
                 HostedPumpRestore::NestedAcknowledgedWait(nested)
             } else {

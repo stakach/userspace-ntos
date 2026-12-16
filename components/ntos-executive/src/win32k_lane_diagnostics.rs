@@ -38,6 +38,7 @@ pub(super) fn phase_name(phase: Option<LanePhase>) -> &'static [u8] {
         Some(LanePhase::Running) => b"running",
         Some(LanePhase::NestedExecution(_)) => b"nested-execution",
         Some(LanePhase::Suspended) => b"suspended",
+        Some(LanePhase::Quarantined) => b"quarantined",
         Some(LanePhase::Terminal) => b"terminal",
         None => b"unknown",
     }

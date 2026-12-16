@@ -181,6 +181,8 @@ pub(super) unsafe fn syscall_nt_route(
         nt_handler.pending_driver_start_transfer.is_none(),
         "previous syscall leaked a driver START continuation reservation"
     );
+    assert!(nt_handler.pending_native_driver_wall_transfer.is_none(),
+        "previous syscall retained an unpublished native driver wall transfer");
     assert!(
         nt_handler.pending_pnp_operation_transfer.is_none(),
         "previous syscall leaked a PnP operation continuation reservation"
@@ -1285,6 +1287,7 @@ pub(super) unsafe fn syscall_nt_route(
     if let Some(transfer) = nt_handler.pending_driver_start_transfer.take() {
         sc.transfer_pending_driver_start = Some(transfer);
     }
+    sc.transfer_native_driver_wall = nt_handler.pending_native_driver_wall_transfer.take();
     sc.transfer_native_directory_open = nt_handler.pending_native_directory_open_transfer.take();
     sc.transfer_native_file_target = nt_handler.pending_native_file_target_transfer.take();
     sc.transfer_native_directory_effect = nt_handler.pending_native_directory_effect_transfer.take();

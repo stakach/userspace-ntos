@@ -24,7 +24,7 @@ fn non_connect_start_restore_refusal_records_its_exact_parent_identity() {
         .split_once("fn trace_connect_child_restore(")
         .expect("native child restore trace")
         .1
-        .split_once("\nfn trace_connect_child_result(")
+        .split_once("\nfn trace_child_pending_reason(")
         .expect("end of child restore trace")
         .0;
     let fixture = format!(

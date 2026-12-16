@@ -176,6 +176,7 @@ unsafe fn ensure_queued_callback_root_turn(_: &mut ParkedTurns, permit: &ParkedR
 }
 unsafe fn prepare_parked_queued_callback_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool { true }
 fn trace_retained_settlement_wait(_: bool, _: bool, _: bool, _: bool, _: u64) {}
+fn trace_retained_add_device_owner(_: &ExecNtHandler, _: Option<&()>) {}
 unsafe fn queued_callback_turn_can_park(_: &ParkedTurns) -> bool { state().can_park }
 fn prepare_parked_add_device_receive(_: &mut ParkedTurns, _: &ExecNtHandler) -> bool {
     assert!(state().add_device); effect("prepare-add-device"); true

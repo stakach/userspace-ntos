@@ -252,19 +252,46 @@ impl NativeSyscallRequest {
 /// every word must match; an SSN match alone is message shape, not authority. Every native
 /// Call also needs its two prefix words: a zero-word envelope cannot borrow a stale MR0 and
 /// enter a zero-argument ULONG service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeCallRequestRefusal {
+    MissingCapture,
+    WireInfoMismatch,
+    MissingPrefix,
+    WordMismatch { index: usize },
+    ExtraWord { index: usize },
+}
+
+/// Compare the captured request against the delivered Call and name the first mismatch.
+/// The result is diagnostic as well as the executive's exact admission predicate.
+pub fn native_call_request_match(
+    request: Option<&NativeSyscallRequest>,
+    call_info: u64,
+    call_word: impl Fn(usize) -> Option<u64>,
+) -> Result<(), NativeCallRequestRefusal> {
+    let request = request.ok_or(NativeCallRequestRefusal::MissingCapture)?;
+    if request.wire_info() != call_info {
+        return Err(NativeCallRequestRefusal::WireInfoMismatch);
+    }
+    if request.word(1).is_none() {
+        return Err(NativeCallRequestRefusal::MissingPrefix);
+    }
+    for index in 0..request.length() {
+        if request.word(index).is_none() || request.word(index) != call_word(index) {
+            return Err(NativeCallRequestRefusal::WordMismatch { index });
+        }
+    }
+    if call_word(request.length()).is_some() {
+        return Err(NativeCallRequestRefusal::ExtraWord { index: request.length() });
+    }
+    Ok(())
+}
+
 pub fn native_call_request_admitted(
     request: Option<&NativeSyscallRequest>,
     call_info: u64,
     call_word: impl Fn(usize) -> Option<u64>,
 ) -> bool {
-    request.is_some_and(|request| {
-        request.wire_info() == call_info
-            && request.word(1).is_some()
-            && (0..request.length()).all(|index| {
-                request.word(index).is_some() && request.word(index) == call_word(index)
-            })
-            && call_word(request.length()).is_none()
-    })
+    native_call_request_match(request, call_info, call_word).is_ok()
 }
 
 /// The native-call ingress disposition for the zero-argument processor-number service.

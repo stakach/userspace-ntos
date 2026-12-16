@@ -20,6 +20,7 @@ pub enum RunningOp {
     RollbackAdmission,
     BeginResume,
     Rearm,
+    QuarantineStoppedDispatch,
 }
 
 impl RunningOp {
@@ -38,6 +39,7 @@ impl RunningOp {
             Self::RollbackAdmission => "rollback-admission",
             Self::BeginResume => "begin-resume",
             Self::Rearm => "rearm",
+            Self::QuarantineStoppedDispatch => "quarantine-stopped-dispatch",
         }
     }
 }

@@ -450,6 +450,17 @@ static STRETCH_DIBITS_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static FIND_CURSOR_ICON_MARSHAL_TRACE: AtomicU64 = AtomicU64::new(0);
 static CURSOR_LOOKUP_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_BITBLT_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_MESSAGE_CALL_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_WINDOW_STATION_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
+static USERINIT_GUI_OWNER_TRACE: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_GUI_WAIT_TRACE: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_GUI_WAIT_TCB: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_GUI_WAIT_ID: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_GUI_WAIT_DISPATCH: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_GUI_WAIT_LANE_INDEX: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_GUI_WAIT_LANE_GENERATION: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_GUI_WAIT_EVENT_ID: AtomicU64 = AtomicU64::new(0);
+static WINLOGON_GUI_WAIT_EVENT_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn traced_gui_call(
     client: win32k_glue::Win32kClientContext,
@@ -462,6 +473,21 @@ fn traced_gui_call(
         && client.role == Some(HostedThreadRole::WinlogonWorker { slot: 1 })
     {
         Some(("winlogon-bitblt", &WINLOGON_BITBLT_OWNER_TRACE, 2048))
+    } else if ssn == NTUSER_MESSAGE_CALL_SSN
+        && client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
+        && client.role == Some(HostedThreadRole::Main)
+    {
+        Some(("winlogon-message-call", &WINLOGON_MESSAGE_CALL_OWNER_TRACE, 4096))
+    } else if ssn == 0x1286
+        && client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
+        && client.role == Some(HostedThreadRole::Main)
+    {
+        Some(("winlogon-window-station-user", &WINLOGON_WINDOW_STATION_OWNER_TRACE, 1024))
+    } else if client.process_role
+        == Some(nt_exe_image::HostedProcessRole::InteractiveShellBootstrap)
+        && client.role == Some(HostedThreadRole::Main)
+    {
+        Some(("userinit-gui", &USERINIT_GUI_OWNER_TRACE, 128))
     } else {
         None
     }
@@ -527,10 +553,10 @@ pub(crate) unsafe fn trace_cursor_lookup_owner(
     );
     let mut record = nt_printf::record::RecordBuffer::<512>::new();
     let _ = writeln!(record,
-        "[{}-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} original-tcb/seq/reply={:?} dispatch={} lane={:?} entered={} not-completed={} callback-suspended={}",
+        "[{}-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} original-tcb/seq/reply={:?} dispatch={} lane={:?} entered={} not-completed={} callback-suspended={} ssn=0x{:x}",
         label, stage, client.pi, client.pid, client.generation, client.tid, client.badge, client.tcb,
         key, dispatch_id, lane, u8::from(entered), u8::from(not_completed),
-        u8::from(callback_suspended));
+        u8::from(callback_suspended), ssn);
     sel4_rt::print_record(record.bytes());
 }
 
@@ -548,9 +574,9 @@ pub(crate) fn trace_cursor_lookup_lane(
     use core::fmt::Write;
     let mut record = nt_printf::record::RecordBuffer::<512>::new();
     let _ = writeln!(record,
-        "[{}-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} dispatch={} lane={:?} original-key=root-only",
+        "[{}-owner] stage={} pi/pid/gen/tid/badge/tcb={}/{}/{}/{}/{}/{} dispatch={} lane={:?} original-key=root-only ssn=0x{:x}",
         label, stage, client.pi, client.pid, client.generation, client.tid, client.badge, client.tcb,
-        dispatch_id, lane);
+        dispatch_id, lane, ssn);
     sel4_rt::print_record(record.bytes());
 }
 static SESSION_CURSOR_SERVE_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -1724,6 +1750,252 @@ fn trace_provider_wait_admission(stage: &[u8], wait_id: u64, status: i32, detail
     print_str(b"\n");
 }
 
+fn winlogon_main_gui_wait(pending: &win32k_glue::PendingProviderWaitDispatch) -> bool {
+    matches!(pending.dispatch.ssn, NTUSER_MESSAGE_CALL_SSN | 0x1286)
+        && pending.client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
+        && pending.client.role == Some(HostedThreadRole::Main)
+}
+
+pub(crate) fn trace_winlogon_gui_wait(
+    stage: &str,
+    pending: &win32k_glue::PendingProviderWaitDispatch,
+) {
+    if !winlogon_main_gui_wait(pending)
+        || WINLOGON_GUI_WAIT_TRACE.fetch_add(1, Ordering::Relaxed) >= 128
+    {
+        return;
+    }
+    use core::fmt::Write;
+    let request = &pending.request;
+    let mut record = nt_printf::record::RecordBuffer::<768>::new();
+    let _ = write!(record,
+        "[winlogon-gui-wait] stage={} ssn={:#x} pi/gen/tid/tcb={}/{}/{}/{} dispatch={} lane={:?} wait={} type={} timeout-kind={} timeout-100ns={} count={}",
+        stage, pending.dispatch.ssn, pending.client.pi, pending.client.generation, pending.client.tid,
+        pending.client.tcb, pending.dispatch.dispatch_id, pending.dispatch.lane,
+        request.header.wait_id, request.header.wait_type,
+        request.header.timeout_kind, request.header.timeout_100ns,
+        request.header.object_count);
+    for object in request.objects.iter().take((request.header.object_count as usize).min(8)) {
+        let _ = write!(record, " object={}/{}/{}", object.object_type,
+            object.object_id, object.object_generation);
+    }
+    let _ = writeln!(record);
+    sel4_rt::print_record(record.bytes());
+}
+
+pub(crate) fn record_winlogon_gui_wait_parked(
+    handler: &ExecNtHandler,
+    pending: &win32k_glue::PendingProviderWaitDispatch,
+) {
+    if !winlogon_main_gui_wait(pending) { return; }
+    let event = (pending.request.header.object_count == 1)
+        .then_some(pending.request.objects[0])
+        .filter(|object| object.object_type == nt_provider_wait::ProviderWaitObjectType::Event as u32);
+    WINLOGON_GUI_WAIT_ID.store(pending.request.header.wait_id, Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_DISPATCH.store(pending.dispatch.dispatch_id, Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_LANE_INDEX.store(u64::from(pending.dispatch.lane.index), Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_LANE_GENERATION.store(pending.dispatch.lane.generation, Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_EVENT_ID.store(event.map_or(0, |object| object.object_id), Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_EVENT_GENERATION.store(
+        event.map_or(0, |object| object.object_generation), Ordering::Relaxed);
+    WINLOGON_GUI_WAIT_TCB.store(pending.client.tcb, Ordering::Release);
+    if let Some(event) = event {
+        trace_provider_wait_event(handler, "winlogon-parked", pending.request.header.wait_id,
+            event.object_id, event.object_generation);
+    }
+}
+
+/// Read the exact canonical Event behind a retained provider wait without selecting it.
+fn trace_provider_wait_event(
+    handler: &ExecNtHandler, stage: &str, wait_id: u64, object_id: u64, generation: u64,
+) {
+    let Some(id) = nt_kernel_exec::EventObjectId::from_wire_parts(object_id, generation) else {
+        return;
+    };
+    let snapshot = match handler.event_objects.snapshot(id) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            use core::fmt::Write;
+            let mut record = nt_printf::record::RecordBuffer::<256>::new();
+            let _ = writeln!(record,
+                "[provider-wait-event] stage={} wait={} object={}/{} snapshot-error={:?}",
+                stage, wait_id, object_id, generation, error);
+            sel4_rt::print_record(record.bytes());
+            return;
+        }
+    };
+    let state = handler.events.query_with_sequence(snapshot.native_identity);
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let _ = writeln!(record,
+        "[provider-wait-event] stage={} wait={} object={}/{} owner={:?} native={} local={:?} body={:?} leases={}/{}/{} backing={:?}",
+        stage, wait_id, object_id, generation, snapshot.owner, snapshot.native_identity,
+        snapshot.provider_local_identity, snapshot.provider_body,
+        snapshot.native_wait_leases, snapshot.gui_wait_leases, snapshot.provider_wait_leases,
+        state);
+    sel4_rt::print_record(record.bytes());
+}
+
+pub(crate) fn clear_winlogon_gui_wait_state(
+    pending: &win32k_glue::PendingProviderWaitDispatch,
+) {
+    if winlogon_main_gui_wait(pending) {
+        WINLOGON_GUI_WAIT_TCB.store(0, Ordering::Release);
+    }
+}
+
+pub(crate) unsafe fn trace_winlogon_gui_wait_state(tcb: u64) {
+    if WINLOGON_GUI_WAIT_TCB.load(Ordering::Acquire) != tcb { return; }
+    let wait_id = WINLOGON_GUI_WAIT_ID.load(Ordering::Relaxed);
+    let dispatch = WINLOGON_GUI_WAIT_DISPATCH.load(Ordering::Relaxed);
+    let lane = nt_component_suspension::LaneHandle {
+        index: WINLOGON_GUI_WAIT_LANE_INDEX.load(Ordering::Relaxed) as u32,
+        generation: WINLOGON_GUI_WAIT_LANE_GENERATION.load(Ordering::Relaxed),
+    };
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let arbiter = &*core::ptr::addr_of!(PROVIDER_WAIT_ARBITER);
+    let top_wait = lanes.top(lane).ok().flatten().and_then(|frame|
+        (frame.key.kind == nt_component_suspension::SuspensionKind::ProviderWait)
+            .then_some(frame.key.id));
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let _ = writeln!(record,
+        "[winlogon-gui-wait-state] tcb={} dispatch={} lane={:?} recorded-wait={} recorded-retained={} top-wait={:?} top-retained={} phase={:?} active={:?} top={:?} external-depth={:?}",
+        tcb, dispatch, lane, wait_id, u8::from(arbiter.contains(wait_id)),
+        top_wait, u8::from(top_wait.is_some_and(|id| arbiter.contains(id))),
+        lanes.phase(lane), lanes.active_dispatch_identity(lane),
+        lanes.top(lane).map(|top| top.map(|frame| (frame.key, frame.owner.dispatch_id))),
+        lanes.external_depth(lane));
+    sel4_rt::print_record(record.bytes());
+    if top_wait == Some(wait_id) {
+        let object_id = WINLOGON_GUI_WAIT_EVENT_ID.load(Ordering::Relaxed);
+        let generation = WINLOGON_GUI_WAIT_EVENT_GENERATION.load(Ordering::Relaxed);
+        if object_id != 0 && generation != 0 {
+            let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
+            if !handler.is_null() {
+                trace_provider_wait_event(&*handler, "winlogon-stationary", wait_id, object_id,
+                    generation);
+            }
+        }
+    }
+}
+
+/// Observe a foreign initial-thread callout only through its retained exact source binding.
+pub(crate) unsafe fn trace_initial_thread_wait_state(
+    source: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+) {
+    let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
+    if handler.is_null() || (&*handler).capture_process_identity(source.pi) != Some(source.process) {
+        return;
+    }
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let arbiter = &*core::ptr::addr_of!(PROVIDER_WAIT_ARBITER);
+    for (lane, frame) in lanes.frames() {
+        let ComponentNativeContinuation::Hosted(continuation) = &frame.continuation else { continue; };
+        let HostedContinuationDestination::InitialThread(origin) = continuation.destination else {
+            continue;
+        };
+        if origin.source() != source { continue; }
+        let PendingComponentDispatch::Provider(pending) = continuation.pending else { continue; };
+        let target = origin.target();
+        let wait_id = pending.request.header.wait_id;
+        let reply = continuation.return_target.delivery().map(|reply| reply.reply_cap())
+            .or_else(|| continuation.return_target.retirement().map(|view| view.reply_cap));
+        use core::fmt::Write;
+        let mut record = nt_printf::record::RecordBuffer::<768>::new();
+        let _ = writeln!(record,
+            "[initial-thread-wait-state] source={}/{}/{} target={}/{}/{} target-live={} reply={:?} dispatch={} lane={:?} wait={} key-match={} owner-match={} arbiter={} waiting={} lane-phase={:?} objects={}",
+            source.pi, source.tid, source.tcb, target.pi, target.tid, target.tcb,
+            u8::from((&*handler).capture_process_identity(target.pi) == Some(target.process)),
+            reply, pending.dispatch.dispatch_id, lane, wait_id,
+            u8::from(frame.key == provider_wait_key(wait_id)),
+            u8::from(Some(frame.owner) == provider_wait_expected_owner(pending)
+                && pending.dispatch.lane == lane),
+            u8::from(arbiter.contains(wait_id)),
+            u8::from(matches!(&frame.phase, nt_component_suspension::SuspensionPhase::Waiting)),
+            lanes.phase(lane), pending.request.header.object_count);
+        sel4_rt::print_record(record.bytes());
+        if pending.request.header.object_count == 1 {
+            let event = pending.request.objects[0];
+            if event.object_type == nt_provider_wait::ProviderWaitObjectType::Event as u32 {
+                trace_provider_wait_event(&*handler, "initial-stationary", wait_id,
+                    event.object_id, event.object_generation);
+            }
+        }
+    }
+}
+
+/// Sample only the live shell-bootstrap main thread's exact hosted GUI owner.
+/// An absent frame means the provider may still be executing; it is not a completed call.
+pub(crate) unsafe fn trace_userinit_gui_continuation_state(
+    source: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
+    lifetime: nt_process::ThreadLifetime,
+) {
+    let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
+    if handler.is_null()
+        || (&*handler).capture_process_identity(source.pi) != Some(source.process)
+        || (&*handler).hosted_main_thread_sample_owner(source.pi) != Some((source, lifetime))
+    {
+        return;
+    }
+    let generation = match source.process.generation {
+        nt_types::ProcessGeneration::Hosted(generation)
+        | nt_types::ProcessGeneration::Temporary(generation) => generation,
+    };
+    let expected = nt_component_suspension::SuspensionHostedClient {
+        client_pi: source.pi as u32,
+        client_generation: generation,
+        client_tid: source.tid,
+        client_badge: source.badge,
+    };
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let mut matches = 0usize;
+    for (lane, frame) in lanes.frames() {
+        if frame.owner.hosted_client() != Some(expected) { continue; }
+        matches += 1;
+        if matches > 4 { continue; }
+        let ComponentNativeContinuation::Hosted(continuation) = &frame.continuation else {
+            sel4_rt::print_record(b"[userinit-gui-continuation] hosted-owner/nonhosted-frame\n");
+            continue;
+        };
+        let client = continuation.pending.client();
+        let client_matches = client.pi == expected.client_pi
+            && client.generation == expected.client_generation
+            && client.pid == u64::from(source.process.pid)
+            && client.tid == expected.client_tid
+            && client.badge == expected.client_badge
+            && client.tcb == source.tcb;
+        let kind = match continuation.pending {
+            PendingComponentDispatch::Provider(_) => "provider",
+            PendingComponentDispatch::Lpc(_) => "lpc",
+            PendingComponentDispatch::Receive(_) => "receive",
+            PendingComponentDispatch::ServiceWait(_) => "service-wait",
+            PendingComponentDispatch::RootMaintenance(_) => "root-maintenance",
+            PendingComponentDispatch::NestedRestore(_) => "nested-restore",
+            PendingComponentDispatch::GuiCopyout(_) => "gui-copyout",
+        };
+        let reply = continuation.return_target.delivery().map(|view| view.reply_cap())
+            .or_else(|| continuation.return_target.retirement().map(|view| view.reply_cap));
+        use core::fmt::Write;
+        let mut record = nt_printf::record::RecordBuffer::<768>::new();
+        let _ = writeln!(record,
+            "[userinit-gui-continuation] source={}/{}/{}/{} lane={:?} kind={} client-match={} destination={:?} reply={:?} owner={:?} key={:?} waiting={} lane-phase={:?} active={:?}",
+            source.pi, generation, source.tid, source.tcb, lane, kind,
+            u8::from(client_matches), continuation.destination, reply, frame.owner, frame.key,
+            u8::from(matches!(&frame.phase, nt_component_suspension::SuspensionPhase::Waiting)),
+            lanes.phase(lane), lanes.active_dispatch_identity(lane));
+        sel4_rt::print_record(record.bytes());
+    }
+    if matches == 0 {
+        sel4_rt::print_record(b"[userinit-gui-continuation] exact-frames=0\n");
+    } else if matches > 4 {
+        use core::fmt::Write;
+        let mut record = nt_printf::record::RecordBuffer::<96>::new();
+        let _ = writeln!(record, "[userinit-gui-continuation] exact-frames={} printed=4", matches);
+        sel4_rt::print_record(record.bytes());
+    }
+}
+
 fn provider_wait_expected_owner(
     pending: win32k_glue::PendingProviderWaitDispatch,
 ) -> Option<nt_provider_wait::ProviderWaitOwner> {
@@ -2228,6 +2500,8 @@ unsafe fn provider_wait_admit_with_transfer(
         return RetainedWaitAdmission::RefusedNoEffect;
     };
     let wait_id = pending.request.header.wait_id;
+    clear_winlogon_gui_wait_state(&pending);
+    trace_winlogon_gui_wait("request", &pending);
     let sequence = next_dispatcher_wait_sequence();
     let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
         pending: PendingComponentDispatch::Provider(pending),
@@ -2271,7 +2545,18 @@ unsafe fn provider_wait_admit_with_transfer(
         nt_time_snapshot(),
     ) {
         Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Parked { .. }) => {
-            if initial_target { print_str(b"[initial-provider-wait] stage=parked\n"); }
+            trace_winlogon_gui_wait("parked", &pending);
+            record_winlogon_gui_wait_parked(nt_handler, &pending);
+            if initial_target {
+                print_str(b"[initial-provider-wait] stage=parked\n");
+                if pending.request.header.object_count == 1 {
+                    let event = pending.request.objects[0];
+                    if event.object_type == nt_provider_wait::ProviderWaitObjectType::Event as u32 {
+                        trace_provider_wait_event(nt_handler, "initial-parked", wait_id,
+                            event.object_id, event.object_generation);
+                    }
+                }
+            }
             PROVIDER_WAIT_PARKED_ADMISSIONS.fetch_add(1, Ordering::Relaxed);
             trace_provider_wait_admission(
                 b"park",
@@ -2281,6 +2566,7 @@ unsafe fn provider_wait_admit_with_transfer(
             );
         }
         Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::Satisfied { wait_id, status }) => {
+            trace_winlogon_gui_wait("satisfied", &pending);
             if initial_target { print_str(b"[initial-provider-wait] stage=satisfied\n"); }
             trace_provider_wait_admission(
                 b"ready",
@@ -2299,6 +2585,7 @@ unsafe fn provider_wait_admit_with_transfer(
             }
         }
         Ok(nt_provider_wait::ProviderDispatcherWaitAdmission::TimedOut { wait_id }) => {
+            trace_winlogon_gui_wait("timed-out", &pending);
             if initial_target { print_str(b"[initial-provider-wait] stage=timeout\n"); }
             trace_provider_wait_admission(
                 b"timeout",
@@ -2317,6 +2604,7 @@ unsafe fn provider_wait_admit_with_transfer(
             }
         }
         Err(error) => {
+            trace_winlogon_gui_wait("rejected", &pending);
             if initial_target { print_str(b"[initial-provider-wait] stage=rejected\n"); }
             let status = provider_wait_status_for_error(error);
             trace_provider_wait_admission(
@@ -4750,6 +5038,13 @@ fn defer_quiesce_for_active_user_callbacks(site: &[u8]) -> bool {
 }
 
 fn defer_quiesce_for_root_continuations(site: &[u8]) -> bool {
+    // Process wait badges say nothing about a parked root turn. Its exact owner is
+    // retained until the AddDevice or queued callback turn settles, and the root's
+    // receive still has a wake source while either published fence is raised (#798).
+    let turns = parked_turn_snapshot();
+    if turns.add_device_exclusive || turns.queued_callback_exclusive {
+        return true;
+    }
     if unsafe { crate::exec_handler::initial_thread_creation::retained_initial_reply_pending() } {
         if INITIAL_REPLY_QUIESCE_DEFER_TRACE.fetch_add(1, Ordering::Relaxed) < 8 {
             print_str(b"[quiesce] deferring ");
@@ -5542,6 +5837,9 @@ fn redrive_service_loop_global_work(nt_handler: &mut ExecNtHandler) -> Option<u3
         unsafe { rearm_registered_active_delay_timer_with_handler(nt_handler) };
     }
     if unsafe { kernel_provider_activation::yield_retry::next_deadline() }.is_some() {
+        unsafe { rearm_registered_active_delay_timer_with_handler(nt_handler) };
+    }
+    if unsafe { kernel_provider_activation::resumed_next_deadline() }.is_some() {
         unsafe { rearm_registered_active_delay_timer_with_handler(nt_handler) };
     }
     end(Step::DeferredDrains, t, ());
@@ -6580,6 +6878,7 @@ unsafe fn service_receive_child_fault(
     binding: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
     pml4: u64,
     scratch_base: u64,
+    callback_turn: Option<QueuedCallbackSelector>,
 ) -> Result<ReceiveChildFaultOutcome, ChildFaultStop> {
     use nt_user_host::receive_stop_receipt::{ChildFaultCapture as Capture, ChildFaultEffect};
     // A check refused before any service ran; a service's own status does not prove that.
@@ -6636,25 +6935,42 @@ unsafe fn service_receive_child_fault(
             }
             // A routed source that is not ready would make Direct residency dispatch a READ
             // that can return Pending. Own it first; a ready or local page stays inline.
-            if crate::receive_child_pagein::deferral_admitted()
+            let queued_child_permitted = callback_turn.is_some_and(|held|
+                ParkedRootQueuedCallbackPermit::permits_receive_child(held));
+            let deferral_refusal = crate::receive_child_pagein::deferral_refusal(queued_child_permitted);
+            if deferral_refusal.is_none()
                 && crate::native_image_pagein_work::submit_receive_child(
                     handler, binding, observed.child, observed.parent,
                     image.page, image.access, image.observation,
                 ).map_err(served(Capture::NativeImage))?
             {
+                if queued_child_permitted {
+                    print_str(b"[receive-child-pagein] parked callback badge/reply/page=");
+                    for value in [binding.badge, observed.child.reply(), image.page] {
+                        print_str(b"/");
+                        print_hex_u64(value);
+                    }
+                    print_str(b"\n");
+                }
                 return Ok(ReceiveChildFaultOutcome::PageInOwned);
             }
-            match handler.service_native_image_page_residency(
+            let resident = handler.service_native_image_page_residency(
                 binding.pi,
                 image.page,
                 image.access,
                 image.observation,
-            ).map_err(served(Capture::NativeImage))? {
+            ).and_then(|resident| match resident {
                 Some(()) => Ok(()),
                 None => service_legacy_image_page_residency(
                     handler, binding.pi, image.page, image.access, image.observation,
-                ).map_err(served(Capture::NativeImage)),
-            }.map(|()| ReceiveChildFaultOutcome::Serviced)
+                ),
+            });
+            resident.map(|()| ReceiveChildFaultOutcome::Serviced).map_err(|status| {
+                crate::receive_child_pagein::trace_inline_fault_failure(
+                    deferral_refusal, binding.badge, observed.child.reply(), image.page, status,
+                );
+                served(Capture::NativeImage)(status)
+            })
         }
     }
 }
@@ -8848,9 +9164,13 @@ pub(crate) unsafe fn root_work_ready_now(
     handler: &ExecNtHandler,
     turns: &ParkedTurns,
 ) -> nt_driver_start::ReadyNow {
-    let nested_runner = nested_hosted_file_work_ready().then(|| {
-        nested_runner_deadlines().into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, deadline|
-            (hash ^ deadline.unwrap_or(u64::MAX)).wrapping_mul(0x100_0000_01b3))
+    let class_startup = crate::driver_launch::nested_hosted_hook_class_startup_retry_identity();
+    let nested_runner = (nested_hosted_file_work_ready() || class_startup.is_some()).then(|| {
+        let deadlines = nested_runner_deadlines().into_iter()
+            .fold(0xcbf2_9ce4_8422_2325u64, |hash, deadline|
+                (hash ^ deadline.unwrap_or(u64::MAX)).wrapping_mul(0x100_0000_01b3));
+        class_startup.map_or(deadlines, |identity|
+            (deadlines ^ identity).wrapping_mul(0x100_0000_01b3))
     });
     nt_driver_start::ReadyNow {
         kept_pumps: crate::driver_launch::with_service_continuations(|services|
@@ -9031,6 +9351,20 @@ pub(crate) unsafe fn drive_one_nested_file_child_step() -> NestedChildStep {
             before_admission,
             crate::driver_launch::hosted_admission_counts(), pass);
     }
+    NestedChildStep { outcome }
+}
+
+/// Under an unready top File pump, only that pump's captured class source can
+/// satisfy the callback's child request. Generic runner progress would consume
+/// its one-use observation without advancing the File pump.
+unsafe fn drive_one_nested_hook_class_child_step_for_parent_file(row_id: u64) -> NestedChildStep {
+    use nt_component_suspension::NestedChildRedrive as Outcome;
+    let outcome = match crate::driver_launch::redrive_nested_hosted_hook_class_for_parent_file(row_id) {
+        Outcome::Waiting => NestedChildStepOutcome::NoReady,
+        Outcome::Progressed => NestedChildStepOutcome::Progressed,
+        Outcome::OwnedPending => NestedChildStepOutcome::OwnedPending,
+        Outcome::Uncertain => NestedChildStepOutcome::Indeterminate,
+    };
     NestedChildStep { outcome }
 }
 
@@ -12344,8 +12678,6 @@ pub(crate) unsafe fn service_sec_image(
     scratch_base: u64,
     ntdll: (u64, &nt_pe_loader::PeFile),
     driver_starts: DriverStartBootstrap,
-    boot_system_pnp_plan: &InlineDriverLaunchPlan,
-    demand_pnp_plan: &InlineDriverLaunchPlan,
 ) -> Result<(
     u64,
     u64,
@@ -12566,9 +12898,10 @@ pub(crate) unsafe fn service_sec_image(
         );
     }
     KUSER_CLOCK_INIT_OK.store(true, Ordering::Release);
-    launch_live_pnp_plans(
-        nt_handler as *mut ExecNtHandler,
-        &[boot_system_pnp_plan, demand_pnp_plan],
+    let _ = nt_handler.boot_launch_controller.drive(
+        &mut nt_handler.pending_driver_starts,
+        true,
+        true,
     );
     // Per-hosted-process state, indexed by fault badge (0 = smss, 1 = csrss). The SINGLE service
     // loop multiplexes both: each thread faults through a fault-EP cap minted with its badge, so the
@@ -14915,43 +15248,249 @@ pub(crate) fn trace_file_cleanup_receive_owner_rows() {
     }
 }
 
+impl PendingStartSyscallReply {
+    /// Capture the exact caller and reserve a replacement root Reply before DriverEntry or
+    /// AddDevice can run. A failure here has no native effect and may return a normal status.
+    pub(crate) unsafe fn before_native(handler: &ExecNtHandler, slot: usize) -> Option<Self> {
+        let pi = handler.pi;
+        let tid = handler.current_tid;
+        let badge = handler.current_badge;
+        let thread = handler.pm.thread_lifetime(tid as nt_process::ThreadId)?;
+        let tcb = handler.hosted_thread_tcb(tid)?;
+        let reply_cap = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
+        let reply_identity = wait_reply_pool_ref().find_cap(reply_cap)?;
+        if reply_cap == 0
+            || !handler.pm.validate_thread_lifetime(thread)
+            || handler.pm_pid_for_pi(pi) != Some(thread.process_id())
+            || handler.hosted_thread_pi_for_tid(tid) != Some(pi)
+            || handler.hosted_thread_badge_for_tid(tid) != Some(badge)
+            || spawn_hosts::query_component_reply_binding(tcb, reply_cap)
+                != Ok(nt_component_suspension::ReplyBindingObservation::BoundToTarget)
+        {
+            return None;
+        }
+        let replacement = root_reply_park::RootReplyReservation::before_native()?;
+        let pre_entry_selector_mismatch = replacement.active() != reply_cap
+            || replacement.active_identity() != reply_identity;
+        Some(Self {
+            slot, pi, tid, badge, tcb, thread, reply_cap, reply_identity,
+            replacement: Some(replacement), receive_detached: false, send_attempted: false,
+            send_succeeded: false, pre_entry_selector_mismatch,
+            abandoned: false, delivery_retired: false,
+        })
+    }
+
+    /// Cancelling the unused spare is a pure pool transition. A refusal returns the exact
+    /// lease so a synchronous result can be transferred instead of silently discarding it.
+    pub(crate) unsafe fn cancel_unused(mut self) -> Result<(), Self> {
+        let Some(replacement) = self.replacement.take() else { return Ok(()) };
+        match replacement.try_cancel_unused() {
+            Ok(()) => Ok(()),
+            Err(replacement) => {
+                self.replacement = Some(replacement);
+                Err(self)
+            }
+        }
+    }
+
+    /// The semantic owner is already published. Only then may the main selector change.
+    /// A refused transition may continue unrelated root work on an independently free Reply.
+    unsafe fn publish_selector(&mut self) -> bool {
+        if self.receive_detached {
+            self.retry_unused_cancellation();
+            return true;
+        }
+        if self.pre_entry_selector_mismatch {
+            // A different root Call became selected during pure preflight. The original
+            // lease cannot rotate that Call's selector. Cancel it while preserving this
+            // caller's exact Reply and wait for independent receive authority.
+            self.retry_unused_cancellation();
+            self.receive_detached = self.replacement.is_none()
+                && root_reply_park::current_receive_authority(self.reply_identity).is_some();
+            return self.receive_detached;
+        }
+        let Some(replacement) = self.replacement.take() else { return false };
+        match replacement.try_commit() {
+            root_reply_park::RootReplyReservationCommit::Committed => {
+                self.receive_detached = true;
+                true
+            }
+            root_reply_park::RootReplyReservationCommit::Refused(replacement) => {
+                self.replacement = Some(replacement);
+                if root_reply_park::current_receive_authority(self.reply_identity).is_some() {
+                    self.receive_detached = true;
+                    self.retry_unused_cancellation();
+                    true
+                } else {
+                    false
+                }
+            }
+            root_reply_park::RootReplyReservationCommit::Uncertain => false,
+        }
+    }
+
+    unsafe fn retry_unused_cancellation(&mut self) {
+        if let Some(replacement) = self.replacement.take() {
+            if let Err(replacement) = replacement.try_cancel_unused() {
+                self.replacement = Some(replacement);
+            }
+        }
+    }
+
+    unsafe fn live_authority(&self, handler: &ExecNtHandler) -> bool {
+        self.thread.thread_id() as u64 == self.tid
+            && handler.pm_pid_for_pi(self.pi) == Some(self.thread.process_id())
+            && handler.pm.thread_lifetime(self.thread.thread_id()) == Some(self.thread)
+            && handler.pm.validate_thread_lifetime(self.thread)
+            && handler.hosted_thread_pi_for_tid(self.tid) == Some(self.pi)
+            && handler.hosted_thread_tcb(self.tid) == Some(self.tcb)
+            && handler.hosted_thread_badge_for_tid(self.tid) == Some(self.badge)
+            && wait_reply_pool_ref().find_cap(self.reply_cap) == Some(self.reply_identity)
+            && wait_reply_pool_ref().state(self.reply_identity).ok()
+                == Some(nt_component_suspension::RootReplySlotState::Used)
+            && spawn_hosts::query_component_reply_binding(self.tcb, self.reply_cap)
+                == Ok(nt_component_suspension::ReplyBindingObservation::BoundToTarget)
+    }
+
+    /// Exactly one physical send attempt. An uncertain send or stale identity retains this row.
+    unsafe fn send_once(&mut self, handler: &mut ExecNtHandler, status: u32) -> bool {
+        if !self.receive_detached || self.send_attempted || self.abandoned { return false; }
+        self.retry_unused_cancellation();
+        if self.replacement.is_some() { return false; }
+        self.send_attempted = true;
+        if !self.live_authority(handler) { return false; }
+        if !reply_parked_syscall(self.reply_cap, status as u64) { return false; }
+        self.send_succeeded = true;
+        release_reply_pool_cap(self.reply_cap);
+        thread_wait_state_clear_badge_ready(handler, self.badge);
+        true
+    }
+
+    /// Caller retirement revokes delivery only. The native load or START batch and its
+    /// request identity remain in their owner row until they produce a real outcome.
+    unsafe fn retire_delivery(&mut self) {
+        self.abandoned = true;
+        if self.delivery_retired || !self.receive_detached { return; }
+        self.retry_unused_cancellation();
+        if self.replacement.is_some()
+            || wait_reply_pool_ref().find_cap(self.reply_cap) != Some(self.reply_identity)
+        {
+            return;
+        }
+        if cancel_parked_reply_transport(self.reply_cap) {
+            release_reply_pool_cap(self.reply_cap);
+            thread_wait_state_clear_badge(self.badge);
+            self.delivery_retired = true;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn pending_driver_start_transfer(
     nt_handler: &mut ExecNtHandler,
     transfer: PendingDriverStartTransfer,
-) {
-    let PendingDriverStartTransfer {
-        batch,
-        reservation,
-        request,
-    } = transfer;
-    let stolen = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
-    assert_ne!(
-        stolen, 0,
-        "pending driver START Reply object disappeared after preflight"
-    );
-    let reply_park = root_reply_park::RootReplyPark::prepare()
-        .expect("pending driver START Reply-pool claim disappeared after preflight");
-    let reply = PendingPnpSyscallReply {
-        tid: nt_handler.current_tid,
-        badge: nt_handler.current_badge,
-        reply_cap: stolen,
-    };
-    let owner = PendingDriverStartOwner::User {
-        request: Some(request),
-        reply: Some(reply),
-    };
-    nt_handler
-        .pending_driver_starts
-        .publish(reservation, PendingDriverStart {
-            batch,
-            reservation,
-            bootstrap_predecessors: alloc::vec::Vec::new(),
-            owner,
-            observed_wait_stage: None,
-        })
-        .expect("reserved driver START continuation rejected its exact batch");
-    reply_park.commit();
+) -> StartPublishedOwner {
+    match transfer {
+        PendingDriverStartTransfer::ExistingSlot { slot } => return StartPublishedOwner::Slot(slot),
+        PendingDriverStartTransfer::Loading {
+            slot, operation, spec, reservation, request, reply,
+        } => {
+            let Some(buffer) = nt_handler.pending_start_driver_loads.get_mut(slot)
+                .and_then(StartDriverLoadSlot::take_reserved) else {
+                nt_handler.pending_driver_start_transfer = Some(
+                    PendingDriverStartTransfer::Loading {
+                        slot, operation, spec, reservation, request, reply,
+                    });
+                return StartPublishedOwner::Retained;
+            };
+            nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Loading {
+                operation, spec, reservation, request, reply,
+            });
+            return StartPublishedOwner::Slot(slot);
+        }
+        PendingDriverStartTransfer::Terminal { slot, status, request, reply } => {
+            let Some(buffer) = nt_handler.pending_start_driver_loads.get_mut(slot)
+                .and_then(StartDriverLoadSlot::take_reserved) else {
+                nt_handler.pending_driver_start_transfer = Some(
+                    PendingDriverStartTransfer::Terminal { slot, status, request, reply });
+                return StartPublishedOwner::Retained;
+            };
+            nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
+                status, request, reply,
+            });
+            return StartPublishedOwner::Slot(slot);
+        }
+        PendingDriverStartTransfer::CancelTerminal {
+            slot, reservation, batch, status, request, reply,
+        } => {
+            let Some(buffer) = nt_handler.pending_start_driver_loads.get_mut(slot)
+                .and_then(StartDriverLoadSlot::take_reserved) else {
+                nt_handler.pending_driver_start_transfer = Some(
+                    PendingDriverStartTransfer::CancelTerminal {
+                        slot, reservation, batch, status, request, reply,
+                    });
+                return StartPublishedOwner::Retained;
+            };
+            nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::CancelTerminal {
+                reservation, batch, status, request, reply,
+            });
+            return StartPublishedOwner::Slot(slot);
+        }
+        PendingDriverStartTransfer::EvidenceMissing {
+            slot, reservation, batch, status, request, reply,
+        } => {
+            let Some(buffer) = nt_handler.pending_start_driver_loads.get_mut(slot)
+                .and_then(StartDriverLoadSlot::take_reserved) else {
+                nt_handler.pending_driver_start_transfer = Some(
+                    PendingDriverStartTransfer::EvidenceMissing {
+                        slot, reservation, batch, status, request, reply,
+                    });
+                return StartPublishedOwner::Retained;
+            };
+            nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::EvidenceMissing {
+                reservation, batch, status, request, reply,
+            });
+            return StartPublishedOwner::Slot(slot);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StartPublishedOwner {
+    Slot(usize),
+    /// Exact owner remains in the handler's unpublished transfer; no receive is authorized.
+    Retained,
+}
+
+impl StartPublishedOwner {
+    unsafe fn reply_mut(self, handler: &mut ExecNtHandler) -> Option<&mut PendingStartSyscallReply> {
+        match self {
+            Self::Slot(index) => {
+                let slot = handler.pending_start_driver_loads.get_mut(index)?;
+                match slot {
+                    StartDriverLoadSlot::Pending(owner) => match owner.as_mut() {
+                        PendingStartDriverLoad::Loading { reply, .. }
+                        | PendingStartDriverLoad::BatchDriving { reply, .. }
+                        | PendingStartDriverLoad::Terminal { reply, .. }
+                        | PendingStartDriverLoad::BarrierTerminal { reply, .. }
+                        | PendingStartDriverLoad::CancelTerminal { reply, .. }
+                        | PendingStartDriverLoad::EvidenceMissing { reply, .. }
+                        | PendingStartDriverLoad::InvalidLoadOutcome { reply, .. } => Some(reply),
+                        PendingStartDriverLoad::Unpublished(pending) => match &mut pending.as_mut()?.owner {
+                            PendingDriverStartOwner::User { reply, .. } => reply.as_mut(),
+                            _ => None,
+                        },
+                    },
+                    _ => None,
+                }
+            }
+            Self::Retained => None,
+        }
+    }
+
+    unsafe fn admit_receive(self, handler: &mut ExecNtHandler) -> bool {
+        self.reply_mut(handler).is_some_and(|reply| reply.publish_selector())
+    }
 }
 
 unsafe fn pending_pnp_operation_transfer(
@@ -15024,16 +15563,16 @@ fn record_pending_start_result(
     request: nt_pnp_manager::StartDeviceRequestIdentity,
     batch: &mut OwnedHostedPnpStartBatch,
     status: u32,
-) {
-    let evidence = batch
-        .take_single_start_evidence()
-        .expect("pending live StartDevice batch did not own exactly one devnode");
+    ownership_lost: bool,
+) -> bool {
+    if !nt_handler.pnp_start_device_calls.can_complete(request) {
+        return false;
+    }
+    let Some(evidence) = batch.take_single_start_evidence() else { return false };
     let result = match evidence {
-        SingleStartEvidence::Consumed => {
-            panic!("pending live StartDevice batch evidence was consumed twice")
-        }
+        SingleStartEvidence::Consumed => return false,
         SingleStartEvidence::NotDispatched => {
-            if status == nt_status::NtStatus::SUCCESS.raw() as u32 {
+            if !ownership_lost && status == nt_status::NtStatus::SUCCESS.raw() as u32 {
                 nt_handler
                     .pnp_start_device_calls
                     .complete_protocol_without_start_irp(request, status)
@@ -15043,17 +15582,33 @@ fn record_pending_start_result(
                     .complete_without_start_irp(request, status)
             }
         }
-        SingleStartEvidence::Lifecycle { receipt } => nt_handler
-            .pnp_start_device_calls
-            .complete_lifecycle(request, receipt, status),
-        SingleStartEvidence::Dispatched { irp_id } => nt_handler
-            .pnp_start_device_calls
-            .complete_protocol_ownership_lost(request, irp_id, None, status),
-        SingleStartEvidence::OwnershipLost { irp_id, receipt } => nt_handler
-            .pnp_start_device_calls
-            .complete_protocol_ownership_lost(request, irp_id, receipt, status),
+        SingleStartEvidence::Lifecycle { receipt } => if ownership_lost {
+            nt_handler.pnp_start_device_calls.complete_protocol_ownership_lost(
+                request, receipt.dispatch().canonical_irp_id, Some(receipt), status,
+            )
+        } else {
+            nt_handler.pnp_start_device_calls.complete_lifecycle(request, receipt, status)
+        },
+        SingleStartEvidence::Dispatched { irp_id } => if ownership_lost {
+            nt_handler.pnp_start_device_calls.complete_ownership_lost(
+                request, irp_id, None, status,
+            )
+        } else {
+            nt_handler.pnp_start_device_calls.complete_protocol_ownership_lost(
+                request, irp_id, None, status,
+            )
+        },
+        SingleStartEvidence::OwnershipLost { irp_id, receipt } => if ownership_lost {
+            nt_handler.pnp_start_device_calls.complete_ownership_lost(
+                request, irp_id, receipt, status,
+            )
+        } else {
+            nt_handler.pnp_start_device_calls.complete_protocol_ownership_lost(
+                request, irp_id, receipt, status,
+            )
+        },
     };
-    result.expect("pending StartDevice result lost its exact request");
+    result.is_ok()
 }
 
 fn record_pending_start_reply(
@@ -15061,13 +15616,13 @@ fn record_pending_start_reply(
     request: nt_pnp_manager::StartDeviceRequestIdentity,
     status: u32,
     delivered: bool,
-) {
+) -> bool {
     match nt_handler
         .pnp_start_device_calls
         .record_reply(request, status, delivered)
     {
-        Ok(()) | Err(nt_pnp_manager::StartDeviceLedgerError::ReplyFailed) => {}
-        Err(_) => panic!("pending StartDevice reply did not match its exact result"),
+        Ok(()) => true,
+        Err(_) => false,
     }
 }
 
@@ -15205,6 +15760,7 @@ unsafe fn trace_queued_callback_root_failure(
         Action::NeedsChild(selector) => ("needs-child", selector.diagnostic_identity()),
         Action::ResumeRecordedStep(selector) => ("resume-step", selector.diagnostic_identity()),
         Action::RetryRestore(selector) => ("retry-restore", selector.diagnostic_identity()),
+        Action::ServiceOwnedWait(selector) => ("service-owned-wait", selector.diagnostic_identity()),
     });
     let top = current.last().copied();
     let mut record = nt_printf::record::RecordBuffer::<1536>::new();
@@ -15652,6 +16208,7 @@ pub(crate) unsafe fn root_progress_pass() -> Result<(), RootPassError> {
         return Ok(());
     }
     let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
+    let _ = crate::native_driver_wall_transfer::redrive(&mut *handler);
     component_resume::run_outer(handler);
     let _ = kernel_provider_activation::redrive_ready_completions();
     match component_resume::prepare_receive(&mut *handler) {
@@ -15708,6 +16265,33 @@ fn trace_retained_settlement_wait(
     for value in [u64::from(can_park), u64::from(awaits), epoch] {
         print_str(b"/"); print_u64(value);
     }
+    print_str(b"\n");
+}
+
+/// The queued callback may be retained below a different AddDevice root turn. Record that
+/// turn's reservation, not only the published boolean, so a later parked receive can be
+/// attributed to the exact live owner.
+fn trace_retained_add_device_owner(
+    handler: &ExecNtHandler, owner: Option<RootAddDeviceOwner>,
+) {
+    let Some(owner) = owner else { return; };
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let (kind, reservation) = match owner {
+        RootAddDeviceOwner::DriverStart(reservation) => (1, reservation),
+        RootAddDeviceOwner::PnpRebalance(reservation) => (2, reservation),
+    };
+    print_str(b"[retained-add-device-owner] n/kind/slot/gen/exact/parked/queued-unsettled=");
+    for word in [n, kind, reservation.slot() as u64,
+        reservation.diagnostic_generation(),
+        u64::from(root_add_device_owner_exact_present(handler, owner)),
+        u64::from(root_add_device_still_parked(handler, owner)),
+        u64::from(unsafe { crate::driver_launch::unsettled_queued_callback() })] {
+        print_u64(word); print_str(b"/");
+    }
+    print_str(b" owner=");
+    print_root_add_device_owner(handler, owner);
     print_str(b"\n");
 }
 
@@ -15778,12 +16362,20 @@ pub(crate) struct ParkedRootQueuedCallbackPermit(
 );
 
 impl ParkedRootQueuedCallbackPermit {
+    /// The independently authenticated Receive child can wait below the newest parked
+    /// callback. Only the same claim can refresh its physical witness across a resume.
+    unsafe fn permits_receive_child(held: QueuedCallbackSelector) -> bool {
+        Self::retained().is_some_and(|permit| {
+            (permit.0 == held || permit.0.refreshes(held)) && permit.is_exact()
+        })
+    }
+
     unsafe fn retained() -> Option<Self> {
         use crate::driver_launch::QueuedCallbackRootAction as Action;
         let action = crate::driver_launch::queued_callback_root_action()?;
         let selector = match action {
             Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
-            | Action::RetryRestore(selector) => selector,
+            | Action::RetryRestore(selector) | Action::ServiceOwnedWait(selector) => selector,
         };
         crate::driver_launch::queued_callback_file_floor(selector)?;
         Some(Self(selector, action))
@@ -15793,7 +16385,7 @@ impl ParkedRootQueuedCallbackPermit {
         use crate::driver_launch::QueuedCallbackRootAction as Action;
         matches!(crate::driver_launch::queued_callback_root_action(),
             Some(Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
-                | Action::RetryRestore(selector))
+                | Action::RetryRestore(selector) | Action::ServiceOwnedWait(selector))
                 if selector == self.0)
             && crate::driver_launch::queued_callback_file_floor(self.0).is_some()
     }
@@ -16709,6 +17301,26 @@ enum FilePumpTurn {
     Fault(crate::driver_launch::SettlementFault),
 }
 
+/// Bounded observation of a queued callback whose requested child had no runnable
+/// nested provider. The callback's exact File floor is checked before comparing it
+/// with File owners; this receipt grants no right to settle or resume any owner.
+fn trace_hook_queued_callback_no_child(selector: QueuedCallbackSelector) {
+    if !crate::driver_launch::hosted_hook_port_waiting() { return; }
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let sample = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let identity = selector.diagnostic_identity();
+    let floor = unsafe { crate::driver_launch::queued_callback_file_floor(selector) };
+    let high_water = crate::driver_launch::generic_file_owner_high_water();
+    let newer = floor.is_some_and(crate::driver_launch::generic_file_pump_unsettled_after);
+    print_str(b"[hook-queued-no-child] sample/index/seq/lane/gen/epoch/reply/floor-valid/floor/file-high/live-newer=");
+    for value in [sample, identity[0], identity[1], identity[6], identity[7], identity[8], identity[9],
+        u64::from(floor.is_some()), floor.unwrap_or(0), high_water, u64::from(newer)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// Settle only one queued callback transition. Its File floor is captured before native
 /// callback entry, so an older File parent stays parked until this callback completes.
 unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
@@ -16724,30 +17336,83 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         };
     };
     let selector = match action {
-        Action::NeedsChild(selector) => {
-            let step = drive_one_nested_file_child_step();
-            return match crate::driver_launch::record_queued_callback_child_step(selector, step) {
-                Progress::RecordedStep => FilePumpTurn::Progressed,
-                Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
-                Progress::Blocked => FilePumpTurn::Blocked,
-                Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),
-                _ => FilePumpTurn::Retained,
-            };
-        }
-        Action::ResumeRecordedStep(selector) | Action::RetryRestore(selector) => selector,
+        Action::NeedsChild(selector) | Action::ResumeRecordedStep(selector)
+        | Action::RetryRestore(selector) | Action::ServiceOwnedWait(selector) => selector,
     };
     let Some(floor) = crate::driver_launch::queued_callback_file_floor(selector) else {
         return FilePumpTurn::Retained;
     };
-    match settle_one_generic_file_pump_after(floor) {
-        FilePumpTurn::Progressed => return FilePumpTurn::Progressed,
-        FilePumpTurn::Settled => {}
-        other => return other,
+    // Waking this callback's exact service wait only ACKs its suspended Reply. It does not
+    // restore or execute the callback, so a newer File child still settles first below.
+    // Service the wait before inspecting that child: it may itself be waiting for this ACK.
+    if matches!(action, Action::ServiceOwnedWait(_))
+        && crate::driver_launch::queued_callback_root_action() == Some(action)
+        && crate::driver_launch::service_queued_callback_owner_due_wait(selector, action) != 0
+    {
+        return FilePumpTurn::Progressed;
     }
+    // A nested File receive above this callback's floor can become ready without another
+    // child Call. Settle it before even a NeedsChild step, or that step can repeatedly find
+    // no runnable child while the ACKed File owner waits ready (#785).
+    let hook_parent = match settle_one_generic_file_pump_after(floor) {
+        FilePumpTurn::Progressed => return FilePumpTurn::Progressed,
+        FilePumpTurn::Settled => None,
+        FilePumpTurn::Retained if matches!(action, Action::NeedsChild(_)) => {
+            let Some(row) = crate::driver_launch::top_generic_file_waiting_for_child_after(floor)
+                .filter(|row| crate::driver_launch::nested_hosted_hook_class_ready_for_parent_file(*row))
+            else { return FilePumpTurn::Retained };
+            Some(row)
+        }
+        FilePumpTurn::Retained if matches!(action, Action::ServiceOwnedWait(_)) => {
+            // The selected callback's own Reply stays unACKed. Its newer File
+            // pump can still own a distinct class source that needs a worker
+            // before the File return can wake this service wait.
+            let Some(row) = crate::driver_launch::top_generic_file_waiting_for_child_after(floor)
+                .filter(|row| crate::driver_launch::nested_hosted_hook_class_ready_for_parent_file(*row))
+            else { return FilePumpTurn::Retained };
+            if crate::driver_launch::queued_callback_root_action() != Some(action) {
+                return FilePumpTurn::Progressed;
+            }
+            let outcome =
+                crate::driver_launch::redrive_nested_hosted_hook_class_for_parent_file_service_wait(row);
+            if crate::driver_launch::queued_callback_root_action() != Some(action) {
+                return FilePumpTurn::Progressed;
+            }
+            return match outcome {
+                nt_component_suspension::NestedChildRedrive::Progressed => FilePumpTurn::Progressed,
+                nt_component_suspension::NestedChildRedrive::Waiting
+                | nt_component_suspension::NestedChildRedrive::OwnedPending
+                | nt_component_suspension::NestedChildRedrive::Uncertain => FilePumpTurn::Retained,
+            };
+        }
+        // This callback's service wait is still unACKed. A newer File child may wait for
+        // that ACK, but it cannot grant a callback child turn or terminal retirement watch.
+        FilePumpTurn::AwaitingLocalChild if matches!(action, Action::ServiceOwnedWait(_)) =>
+            return FilePumpTurn::Retained,
+        other => return other,
+    };
     // The File transition may have created a newer callback. Only the same exact row may
     // resume; a different selected row must first settle in physical LIFO order.
     if crate::driver_launch::queued_callback_root_action() != Some(action) {
         return FilePumpTurn::Progressed;
+    }
+    // The next settlement reselects RetryRestore only after the wait Reply is ACKed.
+    if matches!(action, Action::ServiceOwnedWait(_)) { return FilePumpTurn::Retained; }
+    if let Action::NeedsChild(selector) = action {
+        let step = match hook_parent {
+            Some(row) => drive_one_nested_hook_class_child_step_for_parent_file(row),
+            None => drive_one_nested_file_child_step(),
+        };
+        return match crate::driver_launch::record_queued_callback_child_step(selector, step) {
+            Progress::RecordedStep => FilePumpTurn::Progressed,
+            Progress::AwaitingLocalChild => {
+                trace_hook_queued_callback_no_child(selector);
+                FilePumpTurn::AwaitingLocalChild
+            }
+            Progress::Blocked => FilePumpTurn::Blocked,
+            Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),
+            _ => FilePumpTurn::Retained,
+        };
     }
     match crate::driver_launch::resume_queued_callback_after_file_settlement(selector) {
         // A quarantined row left selection; reselect without it in the same pass.
@@ -16758,6 +17423,11 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
         Progress::AwaitingMember => FilePumpTurn::Retained,
         Progress::AwaitingRootService => FilePumpTurn::Retained,
         Progress::AwaitingLocalChild => FilePumpTurn::AwaitingLocalChild,
+        // The resumed callback can park a *new* service wait with a rotated Reply. The
+        // restore attempt is complete, but its new wait must be ACKed before another
+        // callback receive turn or retirement watch is opened.
+        Progress::PendingRestore if matches!(crate::driver_launch::queued_callback_root_action(),
+            Some(Action::ServiceOwnedWait(_))) => FilePumpTurn::Retained,
         Progress::PendingRestore => FilePumpTurn::RetryableRestore,
         Progress::Blocked => FilePumpTurn::Blocked,
         Progress::Fault(fault) => FilePumpTurn::Fault(fault.into()),
@@ -16875,11 +17545,460 @@ unsafe fn pending_driver_start_redrive_all(nt_handler: &mut ExecNtHandler) -> u6
     pending_driver_start_redrive_selected(nt_handler, None, false)
 }
 
+/// Settle a real typed load terminal without carrying the operation into START-batch frames.
+#[inline(never)]
+#[inline(never)]
+unsafe fn drive_start_after_completed_load(
+    nt_handler: &mut ExecNtHandler,
+    slot: usize,
+    driver_id: u64,
+    ready_for_pnp: bool,
+    spec: DriverServiceLaunchSpec,
+    reservation: nt_driver_start::PendingOperationReservation,
+    request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+    reply: PendingStartSyscallReply,
+    buffer: alloc::boxed::Box<core::mem::MaybeUninit<PendingStartDriverLoad>>,
+) -> u64 {
+    // The exact heap cell was reserved before DriverEntry. Construct the batch in that cell
+    // and let the next root pass drive it with the same Reply selector and START reservation.
+    nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+        buffer,
+        PendingStartDriverLoad::BatchDriving {
+            batch: OwnedHostedPnpStartBatch::new_for_driver(
+                driver_id, ready_for_pnp, spec, HostedPnpStartOptions::demand_start(),
+            ),
+            reservation,
+            request,
+            reply,
+        },
+    );
+    1
+}
+
+unsafe fn finish_pending_start_driver_load(
+    nt_handler: &mut ExecNtHandler,
+    slot: usize,
+    result: Result<driver_launch::DriverComponent, nt_status::NtStatus>,
+    spec: DriverServiceLaunchSpec,
+    reservation: nt_driver_start::PendingOperationReservation,
+    request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+    reply: PendingStartSyscallReply,
+    buffer: alloc::boxed::Box<core::mem::MaybeUninit<PendingStartDriverLoad>>,
+) -> u64 {
+                        let context = match result {
+                            Ok(loaded) => driver_launch::loaded_driver_pnp_start_context(
+                                &spec.driver_object_path,
+                            ).filter(|context| context.0 == loaded.driver_id)
+                                .ok_or(nt_status::NtStatus::DEVICE_NOT_READY),
+                            Err(status) => Err(status),
+                        };
+                        match context {
+                            Err(status) => {
+                                let status = status.raw() as u32;
+                                if nt_handler.pending_driver_starts.cancel(reservation).is_ok() {
+                                    if let Some(request) = request {
+                                        let _ = nt_handler.pnp_start_device_calls
+                                            .complete_without_start_irp(request, status);
+                                    }
+                                    nt_handler.pending_start_driver_loads[slot] =
+                                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
+                                            status, request, reply,
+                                        });
+                                } else {
+                                    nt_handler.pending_start_driver_loads[slot] =
+                                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::CancelTerminal {
+                                            reservation, batch: None, status, request, reply,
+                                        });
+                                }
+                            }
+                            Ok((driver_id, ready_for_pnp)) if !ready_for_pnp => {
+                                let status = nt_status::NtStatus::DEVICE_NOT_READY.raw() as u32;
+                                if nt_handler.pending_driver_starts.cancel(reservation).is_ok() {
+                                    if let Some(request) = request {
+                                        let _ = nt_handler.pnp_start_device_calls
+                                            .complete_without_start_irp(request, status);
+                                    }
+                                    nt_handler.pending_start_driver_loads[slot] =
+                                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
+                                            status, request, reply,
+                                        });
+                                } else {
+                                    nt_handler.pending_start_driver_loads[slot] =
+                                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::CancelTerminal {
+                                            reservation, batch: None, status, request, reply,
+                                        });
+                                }
+                                let _ = driver_id;
+                            }
+                            Ok((driver_id, ready_for_pnp)) => {
+                                return drive_start_after_completed_load(
+                                    nt_handler, slot, driver_id, ready_for_pnp, spec,
+                                    reservation, request, reply, buffer,
+                                );
+                            }
+                        }
+    1
+}
+
+#[inline(never)]
+unsafe fn redrive_pending_start_driver_load(
+    nt_handler: &mut ExecNtHandler,
+    slot: usize,
+    operation: driver_launch::PendingDriverOperation,
+    spec: DriverServiceLaunchSpec,
+    reservation: nt_driver_start::PendingOperationReservation,
+    request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+    mut reply: PendingStartSyscallReply,
+    buffer: alloc::boxed::Box<core::mem::MaybeUninit<PendingStartDriverLoad>>,
+) -> u64 {
+    let mut progressed = 0u64;
+                if !reply.receive_detached && !reply.publish_selector() {
+                    nt_handler.pending_start_driver_loads[slot] =
+                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Loading {
+                            operation, spec, reservation, request, reply,
+                        });
+                    return progressed;
+                }
+                match operation.poll() {
+                    driver_launch::DriverOperationProgress::Pending(operation) => {
+                        nt_handler.pending_start_driver_loads[slot] =
+                            StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Loading {
+                                operation, spec, reservation, request, reply,
+                            });
+                    }
+                    driver_launch::DriverOperationProgress::LoadDone(result) => {
+                        return finish_pending_start_driver_load(
+                            nt_handler, slot, result, spec, reservation, request, reply, buffer,
+                        );
+                    }
+                    driver_launch::DriverOperationProgress::UnloadDone(_) => {
+                        nt_handler.pending_start_driver_loads[slot] =
+                            StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::InvalidLoadOutcome {
+                                spec, reservation, request, reply,
+                            });
+                    }
+                }
+    progressed
+}
+
+#[inline(never)]
+unsafe fn redrive_start_batch_in_slot(
+    nt_handler: &mut ExecNtHandler,
+    slot: usize,
+    mut batch: OwnedHostedPnpStartBatch,
+    reservation: nt_driver_start::PendingOperationReservation,
+    request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+    mut reply: PendingStartSyscallReply,
+    buffer: alloc::boxed::Box<core::mem::MaybeUninit<PendingStartDriverLoad>>,
+) -> u64 {
+    if !reply.receive_detached && !reply.publish_selector() {
+        nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+            buffer, PendingStartDriverLoad::BatchDriving { batch, reservation, request, reply },
+        );
+        return 0;
+    }
+    match batch.drive(PnpDeviceActions::of(&nt_handler.pnp_freeze)) {
+        OwnedHostedPnpStartProgress::AwaitingCompletion => {
+            let mut pending = Some(PendingDriverStart {
+                batch, reservation,
+                bootstrap_predecessors: alloc::vec::Vec::new(),
+                owner: PendingDriverStartOwner::User { request, reply: Some(reply) },
+                observed_wait_stage: None,
+            });
+            if nt_handler.pending_driver_starts.publish_from(reservation, &mut pending).is_ok() {
+                nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::Reserved(buffer);
+            } else {
+                nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+                    buffer, PendingStartDriverLoad::Unpublished(pending),
+                );
+            }
+            1
+        }
+        OwnedHostedPnpStartProgress::Complete(result) => {
+            let status = match result {
+                Ok(_) => nt_status::NtStatus::SUCCESS.raw() as u32,
+                Err(failure) => failure.status.raw() as u32,
+            };
+            let owner = if nt_handler.pending_driver_starts.cancel(reservation).is_err() {
+                PendingStartDriverLoad::CancelTerminal {
+                    reservation, batch: Some(batch), status, request, reply,
+                }
+            } else if request.is_some_and(|request| !record_pending_start_result(
+                nt_handler, request, &mut batch, status, false,
+            )) {
+                PendingStartDriverLoad::EvidenceMissing {
+                    reservation: None, batch, status, request, reply,
+                }
+            } else {
+                PendingStartDriverLoad::Terminal { status, request, reply }
+            };
+            nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(buffer, owner);
+            1
+        }
+        OwnedHostedPnpStartProgress::OwnershipLost(failure) => {
+            let status = failure.status.raw() as u32;
+            if request.is_some_and(|request| !record_pending_start_result(
+                nt_handler, request, &mut batch, status, true,
+            )) {
+                nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+                    buffer, PendingStartDriverLoad::EvidenceMissing {
+                        reservation: Some(reservation), batch, status, request, reply,
+                    },
+                );
+                return 1;
+            }
+            let mut pending = Some(PendingDriverStart {
+                batch, reservation,
+                bootstrap_predecessors: alloc::vec::Vec::new(),
+                owner: PendingDriverStartOwner::User { request: None, reply: None },
+                observed_wait_stage: None,
+            });
+            if nt_handler.pending_driver_starts.publish_from(reservation, &mut pending).is_ok() {
+                nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+                    buffer, PendingStartDriverLoad::Terminal { status, request, reply },
+                );
+            } else {
+                nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+                    buffer, PendingStartDriverLoad::BarrierTerminal {
+                        pending, status, request, reply,
+                    },
+                );
+            }
+            1
+        }
+    }
+}
+
+#[inline(never)]
+unsafe fn redrive_start_cancel_terminal(
+    nt_handler: &mut ExecNtHandler,
+    slot: usize,
+    reservation: nt_driver_start::PendingOperationReservation,
+    mut batch: Option<OwnedHostedPnpStartBatch>,
+    status: u32,
+    request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+    mut reply: PendingStartSyscallReply,
+    buffer: alloc::boxed::Box<core::mem::MaybeUninit<PendingStartDriverLoad>>,
+) -> u64 {
+                if nt_handler.pending_driver_starts.cancel(reservation).is_ok() {
+                    let mut result_recorded = true;
+                    if let Some(request) = request {
+                        if let Some(batch) = batch.as_mut() {
+                            result_recorded = record_pending_start_result(
+                                nt_handler, request, batch, status, false,
+                            );
+                        } else {
+                            result_recorded = nt_handler.pnp_start_device_calls
+                                .complete_without_start_irp(request, status).is_ok();
+                        }
+                    }
+                    if !result_recorded {
+                        if let Some(batch) = batch {
+                            nt_handler.pending_start_driver_loads[slot] =
+                                StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::EvidenceMissing {
+                                    reservation: None, batch, status, request, reply,
+                                });
+                            return 0;
+                        }
+                        reply.send_attempted = true;
+                    }
+                    nt_handler.pending_start_driver_loads[slot] =
+                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
+                            status, request, reply,
+                        });
+                    return 1;
+                } else {
+                    nt_handler.pending_start_driver_loads[slot] =
+                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::CancelTerminal {
+                            reservation, batch, status, request, reply,
+                        });
+                }
+    0
+}
+
+unsafe fn pending_start_driver_load_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
+    let mut progressed = 0u64;
+    if let Some(transfer) = nt_handler.pending_driver_start_transfer.take() {
+        let published = pending_driver_start_transfer(nt_handler, transfer);
+        if published.admit_receive(nt_handler) {
+            progressed = progressed.saturating_add(1);
+        }
+    }
+    for slot in 0..nt_handler.pending_start_driver_loads.len() {
+        let state = core::mem::replace(
+            &mut nt_handler.pending_start_driver_loads[slot],
+            StartDriverLoadSlot::Driving,
+        );
+        let StartDriverLoadSlot::Pending(boxed) = state else {
+            nt_handler.pending_start_driver_loads[slot] = state;
+            continue;
+        };
+        let raw = alloc::boxed::Box::into_raw(boxed);
+        let owner = raw.read();
+        let buffer = alloc::boxed::Box::from_raw(
+            raw.cast::<core::mem::MaybeUninit<PendingStartDriverLoad>>(),
+        );
+        match owner {
+            PendingStartDriverLoad::BatchDriving { batch, reservation, request, reply } => {
+                progressed = progressed.saturating_add(redrive_start_batch_in_slot(
+                    nt_handler, slot, batch, reservation, request, reply, buffer,
+                ));
+            }
+            PendingStartDriverLoad::Unpublished(pending) => {
+                let mut pending = pending;
+                let Some(reservation) = pending.as_ref().map(|pending| pending.reservation) else {
+                    nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+                        buffer, PendingStartDriverLoad::Unpublished(pending));
+                    continue;
+                };
+                match nt_handler.pending_driver_starts.publish_from(reservation, &mut pending) {
+                    Ok(_) => {
+                        nt_handler.pending_start_driver_loads[slot] =
+                            StartDriverLoadSlot::Reserved(buffer);
+                        progressed = progressed.saturating_add(1);
+                    },
+                    Err(_) => nt_handler.pending_start_driver_loads[slot] =
+                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Unpublished(pending)),
+                }
+            }
+            PendingStartDriverLoad::BarrierTerminal { pending, status, request, reply } => {
+                let mut pending = pending;
+                let Some(reservation) = pending.as_ref().map(|pending| pending.reservation) else {
+                    nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+                        buffer, PendingStartDriverLoad::BarrierTerminal {
+                            pending, status, request, reply,
+                        });
+                    continue;
+                };
+                match nt_handler.pending_driver_starts.publish_from(reservation, &mut pending) {
+                    Ok(_) => {
+                        nt_handler.pending_start_driver_loads[slot] =
+                            StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
+                                status, request, reply,
+                            });
+                        progressed = progressed.saturating_add(1);
+                    }
+                    Err(_) => nt_handler.pending_start_driver_loads[slot] =
+                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::BarrierTerminal {
+                            pending, status, request, reply,
+                        }),
+                }
+            }
+            PendingStartDriverLoad::CancelTerminal {
+                reservation, batch, status, request, reply,
+            } => {
+                progressed = progressed.saturating_add(redrive_start_cancel_terminal(
+                    nt_handler, slot, reservation, batch, status, request, reply, buffer,
+                ));
+            }
+            PendingStartDriverLoad::InvalidLoadOutcome { spec, reservation, request, reply } => {
+                nt_handler.pending_start_driver_loads[slot] =
+                    StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::InvalidLoadOutcome {
+                        spec, reservation, request, reply,
+                    });
+            }
+            PendingStartDriverLoad::EvidenceMissing {
+                reservation, batch, status, request, reply,
+            } => {
+                // The true native outcome exists but its canonical START evidence is absent.
+                // Keep the batch, exact reservation, caller, and Reply fenced for diagnosis.
+                nt_handler.pending_start_driver_loads[slot] =
+                    StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::EvidenceMissing {
+                        reservation, batch, status, request, reply,
+                    });
+            }
+            PendingStartDriverLoad::Loading {
+                operation, spec, reservation, request, reply,
+            } => {
+                progressed = progressed.saturating_add(redrive_pending_start_driver_load(
+                    nt_handler, slot, operation, spec, reservation, request, reply, buffer,
+                ));
+            }
+            PendingStartDriverLoad::Terminal { status, request, mut reply } => {
+                if reply.abandoned {
+                    if !reply.receive_detached { let _ = reply.publish_selector(); }
+                    reply.retire_delivery();
+                }
+                if reply.abandoned && reply.delivery_retired {
+                    nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::Vacant;
+                    drop(buffer);
+                    progressed = progressed.saturating_add(1);
+                } else if reply.send_succeeded || reply.send_once(nt_handler, status) {
+                    if request.is_none_or(|request|
+                        record_pending_start_reply(nt_handler, request, status, true))
+                    {
+                        nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::Vacant;
+                    drop(buffer);
+                        progressed = progressed.saturating_add(1);
+                    } else {
+                        // Physical send succeeded. Keep its one-shot receipt; never send again.
+                        nt_handler.pending_start_driver_loads[slot] =
+                            StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
+                                status, request, reply,
+                            });
+                    }
+                } else {
+                    nt_handler.pending_start_driver_loads[slot] =
+                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
+                            status, request, reply,
+                        });
+                }
+            }
+        }
+    }
+    progressed
+}
+
 unsafe fn pending_driver_start_redrive_flat_root_selected(
     nt_handler: &mut ExecNtHandler,
     reservation: nt_driver_start::PendingOperationReservation,
 ) -> u64 {
     pending_driver_start_redrive_selected(nt_handler, Some(reservation), true)
+}
+
+unsafe fn stage_start_terminal_reply(
+    handler: &mut ExecNtHandler,
+    status: u32,
+    request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+    reply: PendingStartSyscallReply,
+) {
+    let slot = reply.slot;
+    if let Some(buffer) = handler.pending_start_driver_loads.get_mut(slot)
+        .and_then(StartDriverLoadSlot::take_reserved)
+    {
+        handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+            buffer, PendingStartDriverLoad::Terminal { status, request, reply },
+        );
+    } else {
+        // The exact Reply remains a root transfer if its terminal cell was disturbed.
+        handler.pending_driver_start_transfer = Some(PendingDriverStartTransfer::Terminal {
+            slot, status, request, reply,
+        });
+    }
+}
+
+unsafe fn stage_start_missing_evidence(
+    handler: &mut ExecNtHandler,
+    reservation: Option<nt_driver_start::PendingOperationReservation>,
+    batch: OwnedHostedPnpStartBatch,
+    status: u32,
+    request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+    reply: PendingStartSyscallReply,
+) {
+    let slot = reply.slot;
+    if let Some(buffer) = handler.pending_start_driver_loads.get_mut(slot)
+        .and_then(StartDriverLoadSlot::take_reserved)
+    {
+        handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+            buffer, PendingStartDriverLoad::EvidenceMissing {
+                reservation, batch, status, request, reply,
+            },
+        );
+    } else {
+        handler.pending_driver_start_transfer = Some(PendingDriverStartTransfer::EvidenceMissing {
+            slot, reservation, batch, status, request, reply,
+        });
+    }
 }
 
 /// The root can settle only a selected parked AddDevice batch before any unrelated start row.
@@ -16896,11 +18015,26 @@ unsafe fn pending_driver_start_redrive_selected(
         {
             continue;
         }
+        if let Some(pending) = nt_handler.pending_driver_starts.get_mut(slot) {
+            if let PendingDriverStartOwner::User { reply: Some(reply), .. } = &mut pending.owner {
+                if !reply.receive_detached { let _ = reply.publish_selector(); }
+            }
+        }
         let bootstrap_barrier = {
             let table = &nt_handler.pending_driver_starts;
             let Some(pending) = table.get(slot) else {
                 continue;
             };
+            if let PendingDriverStartOwner::User { reply: Some(reply), .. } = &pending.owner {
+                if !reply.receive_detached
+                    || !matches!(nt_handler.pending_start_driver_loads.get(reply.slot),
+                        Some(StartDriverLoadSlot::Reserved(_)))
+                {
+                    // The native batch may have entered, but the original Reply still owns
+                    // the selected root receive or its pre-reserved terminal row is absent.
+                    continue;
+                }
+            }
             if selected.is_some()
                 && matches!(pending.batch.wait_stage(),
                     hosted_pnp_start::HostedPnpWaitStage::AddDevice
@@ -16974,10 +18108,9 @@ unsafe fn pending_driver_start_redrive_selected(
                     Ok(_) => nt_status::NtStatus::SUCCESS.raw() as u32,
                     Err(failure) => failure.status.raw() as u32,
                 };
-                let mut pending = nt_handler
-                    .pending_driver_starts
-                    .take(slot)
-                    .expect("completed driver START continuation disappeared");
+                let Some(mut pending) = nt_handler.pending_driver_starts.take(slot) else {
+                    continue;
+                };
                 match &mut pending.owner {
                     PendingDriverStartOwner::CriticalChild { claim } => {
                         if let Some(claim) = claim.take() {
@@ -16989,26 +18122,19 @@ unsafe fn pending_driver_start_redrive_selected(
                         .merge(*target, pending.batch.report()),
                     PendingDriverStartOwner::User { request, reply } => {
                         let request = request.take();
-                        if let Some(request) = request {
+                        let result_recorded = request.is_none_or(|request|
                             record_pending_start_result(
-                                nt_handler,
-                                request,
-                                &mut pending.batch,
-                                status,
-                            );
-                        }
+                                nt_handler, request, &mut pending.batch, status, false,
+                            ));
                         let reply = reply.take();
                         if let Some(reply) = reply {
-                            let delivered = pending_driver_start_reply_owner(
-                                nt_handler,
-                                reply.reply_cap,
-                                reply.badge,
-                                status,
-                            );
-                            let request = request.expect(
-                                "pending StartDevice reply survived after request retirement",
-                            );
-                            record_pending_start_reply(nt_handler, request, status, delivered);
+                            if result_recorded {
+                                stage_start_terminal_reply(nt_handler, status, request, reply);
+                            } else {
+                                stage_start_missing_evidence(
+                                    nt_handler, None, pending.batch, status, request, reply,
+                                );
+                            }
                         }
                     }
                 }
@@ -17038,54 +18164,55 @@ unsafe fn pending_driver_start_redrive_selected(
                             }
                             None
                         }
-                        PendingDriverStartOwner::User { request, reply } => Some((
-                            request.take(),
-                            reply.take(),
-                            pending.batch.take_single_start_evidence(),
-                        )),
+                        PendingDriverStartOwner::User { request, reply } => {
+                            let can_complete = request.as_ref().copied().is_none_or(|identity|
+                                nt_handler.pnp_start_device_calls.can_complete(identity));
+                            Some((
+                                request.take(),
+                                reply.take(),
+                                if can_complete { pending.batch.take_single_start_evidence() }
+                                else { None },
+                            ))
+                        }
                     }
                 };
                 if let Some((target, report)) = boot_report {
                     nt_handler.boot_driver_start_reports.merge(target, report);
                 }
                 if let Some((request, reply, evidence)) = user {
-                    if let Some(request) = request {
-                        let evidence = evidence
-                            .expect("lost live StartDevice batch did not own exactly one devnode");
-                        let result = match evidence {
-                            SingleStartEvidence::Consumed => {
-                                panic!("lost live StartDevice batch evidence was consumed twice")
+                    let result_recorded = match (request, evidence) {
+                        (None, _) => true,
+                        (Some(request), Some(SingleStartEvidence::NotDispatched)) => nt_handler
+                            .pnp_start_device_calls.complete_without_start_irp(request, status).is_ok(),
+                        (Some(request), Some(SingleStartEvidence::Lifecycle { receipt })) =>
+                            nt_handler.pnp_start_device_calls.complete_protocol_ownership_lost(
+                                request, receipt.dispatch().canonical_irp_id, Some(receipt), status,
+                            ).is_ok(),
+                        (Some(request), Some(SingleStartEvidence::Dispatched { irp_id })) =>
+                            nt_handler.pnp_start_device_calls.complete_ownership_lost(
+                                request, irp_id, None, status,
+                            ).is_ok(),
+                        (Some(request), Some(SingleStartEvidence::OwnershipLost { irp_id, receipt })) =>
+                            nt_handler.pnp_start_device_calls.complete_ownership_lost(
+                                request, irp_id, receipt, status,
+                            ).is_ok(),
+                        _ => false,
+                    };
+                    if !result_recorded {
+                        if let Some(reply) = reply {
+                            if let Some(pending) = nt_handler.pending_driver_starts.take(slot) {
+                                stage_start_missing_evidence(nt_handler, Some(pending.reservation),
+                                    pending.batch, status, request, reply);
+                            } else {
+                                let mut reply = reply;
+                                reply.send_attempted = true;
+                                stage_start_terminal_reply(nt_handler, status, request, reply);
                             }
-                            SingleStartEvidence::NotDispatched => nt_handler
-                                .pnp_start_device_calls
-                                .complete_without_start_irp(request, status),
-                            SingleStartEvidence::Lifecycle { receipt } => nt_handler
-                                .pnp_start_device_calls
-                                .complete_protocol_ownership_lost(
-                                    request,
-                                    receipt.dispatch().canonical_irp_id,
-                                    Some(receipt),
-                                    status,
-                                ),
-                            SingleStartEvidence::Dispatched { irp_id } => nt_handler
-                                .pnp_start_device_calls
-                                .complete_ownership_lost(request, irp_id, None, status),
-                            SingleStartEvidence::OwnershipLost { irp_id, receipt } => nt_handler
-                                .pnp_start_device_calls
-                                .complete_ownership_lost(request, irp_id, receipt, status),
-                        };
-                        result.expect("lost StartDevice result lost its exact request");
+                        }
+                        continue;
                     }
                     if let Some(reply) = reply {
-                        let request = request
-                            .expect("lost StartDevice reply survived after request retirement");
-                        let delivered = pending_driver_start_reply_owner(
-                            nt_handler,
-                            reply.reply_cap,
-                            reply.badge,
-                            status,
-                        );
-                        record_pending_start_reply(nt_handler, request, status, delivered);
+                        stage_start_terminal_reply(nt_handler, status, request, reply);
                         completed += 1;
                     }
                 }
@@ -17256,12 +18383,225 @@ unsafe fn pending_pnp_operation_redrive_selected(
     completed
 }
 
+/// A claimed critical child keeps its exact START reservation across DriverEntry. The root
+/// converts it to a START batch only after the load has truly settled.
+pub(crate) struct PendingCriticalChildDriverLoad {
+    claim: nt_pnp_manager::CriticalChildStartClaim,
+    spec: DriverServiceLaunchSpec,
+    reservation: nt_driver_start::PendingOperationReservation,
+    operation: driver_launch::PendingDriverOperation,
+    row_storage: alloc::boxed::Box<Option<PendingDriverStart>>,
+}
+
+/// Reserved is published before DriverEntry, so reentrant root work cannot consume its
+/// capacity or reuse the slot while the native effect is still on the caller's stack.
+pub(crate) enum CriticalChildDriverLoadSlot {
+    Vacant,
+    Reserved,
+    Pending(PendingCriticalChildDriverLoad),
+    /// The exact START row refused its reserved table generation after DriverEntry or
+    /// AddDevice. Keep its batch and claim; no sibling can reinterpret this result.
+    UnpublishedStart(alloc::boxed::Box<Option<PendingDriverStart>>),
+    /// The batch completed but cancellation refused its exact reservation. Retain both
+    /// the batch and claim; its result cannot be reported until ownership is reconciled.
+    CompletedReservation {
+        row: alloc::boxed::Box<Option<PendingDriverStart>>,
+        status: u32,
+    },
+    /// A terminal load could not cancel its exact START reservation. Keep the claim and
+    /// observed status without publishing it as a terminal critical-child result.
+    FailedReservation {
+        claim: nt_pnp_manager::CriticalChildStartClaim,
+        reservation: nt_driver_start::PendingOperationReservation,
+        status: nt_status::NtStatus,
+    },
+    /// A retained load returned the wrong typed terminal. Keep its exact START claim and
+    /// observed result without inventing a load status or admitting a sibling child.
+    TypedMismatch {
+        claim: nt_pnp_manager::CriticalChildStartClaim,
+        reservation: nt_driver_start::PendingOperationReservation,
+        spec: DriverServiceLaunchSpec,
+        result: Result<(), nt_status::NtStatus>,
+    },
+}
+
+fn reserve_critical_child_load_slot(nt_handler: &mut ExecNtHandler) -> Result<usize, ()> {
+    if let Some(index) = nt_handler.pending_critical_child_loads.iter()
+        .position(|slot| matches!(slot, CriticalChildDriverLoadSlot::Vacant)) {
+        nt_handler.pending_critical_child_loads[index] = CriticalChildDriverLoadSlot::Reserved;
+        return Ok(index);
+    }
+    nt_handler.pending_critical_child_loads.try_reserve(1).map_err(|_| ())?;
+    let index = nt_handler.pending_critical_child_loads.len();
+    nt_handler.pending_critical_child_loads.push(CriticalChildDriverLoadSlot::Reserved);
+    Ok(index)
+}
+
+static CRITICAL_CHILD_LOAD_PROGRESS_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+struct CriticalChildLoadProgressGuard;
+
+impl CriticalChildLoadProgressGuard {
+    fn enter() -> Option<Self> {
+        (!CRITICAL_CHILD_LOAD_PROGRESS_ACTIVE.swap(true, Ordering::AcqRel)).then_some(Self)
+    }
+}
+
+impl Drop for CriticalChildLoadProgressGuard {
+    fn drop(&mut self) {
+        CRITICAL_CHILD_LOAD_PROGRESS_ACTIVE.store(false, Ordering::Release);
+    }
+}
+
+unsafe fn fail_critical_child_driver_load(
+    nt_handler: &mut ExecNtHandler,
+    slot: usize,
+    claim: nt_pnp_manager::CriticalChildStartClaim,
+    reservation: nt_driver_start::PendingOperationReservation,
+    status: nt_status::NtStatus,
+) {
+    if nt_handler.pending_driver_starts.cancel(reservation).is_ok() {
+        nt_handler.pending_critical_child_loads[slot] = CriticalChildDriverLoadSlot::Vacant;
+        driver_launch::complete_hosted_critical_child_start(claim, status.raw() as u32);
+    } else {
+        nt_handler.pending_critical_child_loads[slot] =
+            CriticalChildDriverLoadSlot::FailedReservation { claim, reservation, status };
+    }
+}
+
+unsafe fn finish_critical_child_driver_load(
+    nt_handler: &mut ExecNtHandler,
+    slot: usize,
+    claim: nt_pnp_manager::CriticalChildStartClaim,
+    reservation: nt_driver_start::PendingOperationReservation,
+    spec: DriverServiceLaunchSpec,
+    mut row_storage: alloc::boxed::Box<Option<PendingDriverStart>>,
+) {
+    let Some((driver_id, ready_for_pnp)) =
+        driver_launch::loaded_driver_pnp_start_context(&spec.driver_object_path) else {
+        fail_critical_child_driver_load(nt_handler, slot, claim, reservation,
+            nt_status::NtStatus::DEVICE_NOT_READY);
+        return;
+    };
+    if !ready_for_pnp {
+        fail_critical_child_driver_load(nt_handler, slot, claim, reservation,
+            nt_status::NtStatus::DEVICE_NOT_READY);
+        return;
+    }
+    let mut batch = OwnedHostedPnpStartBatch::new_for_driver(
+        driver_id, ready_for_pnp, spec, HostedPnpStartOptions::demand_start(),
+    );
+    match batch.drive(PnpDeviceActions::of(&nt_handler.pnp_freeze)) {
+        OwnedHostedPnpStartProgress::Complete(result) => {
+            let status = result.map(|_| 0).unwrap_or_else(|failure| failure.status.raw() as u32);
+            if nt_handler.pending_driver_starts.cancel(reservation).is_ok() {
+                nt_handler.pending_critical_child_loads[slot] = CriticalChildDriverLoadSlot::Vacant;
+                driver_launch::complete_hosted_critical_child_start(claim, status);
+            } else {
+                *row_storage = Some(PendingDriverStart {
+                    batch, reservation, bootstrap_predecessors: alloc::vec::Vec::new(),
+                    owner: PendingDriverStartOwner::CriticalChild { claim: Some(claim) },
+                    observed_wait_stage: None,
+                });
+                nt_handler.pending_critical_child_loads[slot] =
+                    CriticalChildDriverLoadSlot::CompletedReservation {
+                        row: row_storage, status,
+                    };
+            }
+        }
+        OwnedHostedPnpStartProgress::AwaitingCompletion => {
+            *row_storage = Some(PendingDriverStart {
+                batch, reservation, bootstrap_predecessors: alloc::vec::Vec::new(),
+                owner: PendingDriverStartOwner::CriticalChild { claim: Some(claim) },
+                observed_wait_stage: None,
+            });
+            nt_handler.pending_critical_child_loads[slot] =
+                match nt_handler.pending_driver_starts.publish_from(reservation, &mut row_storage) {
+                    Ok(_) => CriticalChildDriverLoadSlot::Vacant,
+                    Err(_) => CriticalChildDriverLoadSlot::UnpublishedStart(row_storage),
+                };
+        }
+        OwnedHostedPnpStartProgress::OwnershipLost(_) => {
+            driver_launch::quarantine_hosted_critical_child_start(claim);
+            *row_storage = Some(PendingDriverStart {
+                batch, reservation, bootstrap_predecessors: alloc::vec::Vec::new(),
+                owner: PendingDriverStartOwner::CriticalChild { claim: None },
+                observed_wait_stage: None,
+            });
+            nt_handler.pending_critical_child_loads[slot] =
+                match nt_handler.pending_driver_starts.publish_from(reservation, &mut row_storage) {
+                    Ok(_) => CriticalChildDriverLoadSlot::Vacant,
+                    Err(_) => CriticalChildDriverLoadSlot::UnpublishedStart(row_storage),
+                };
+        }
+    }
+}
+
+unsafe fn redrive_pending_critical_child_loads(nt_handler: &mut ExecNtHandler) -> u64 {
+    if hosted_pnp_start::hosted_start_batch_drive_active() {
+        return 0;
+    }
+    let Some(_guard) = CriticalChildLoadProgressGuard::enter() else {
+        return 0;
+    };
+    let mut settled = 0u64;
+    for index in 0..nt_handler.pending_critical_child_loads.len() {
+        if !matches!(&nt_handler.pending_critical_child_loads[index],
+            CriticalChildDriverLoadSlot::Pending(_)) {
+            continue;
+        }
+        let CriticalChildDriverLoadSlot::Pending(mut pending) = core::mem::replace(
+            &mut nt_handler.pending_critical_child_loads[index],
+            CriticalChildDriverLoadSlot::Reserved,
+        ) else { unreachable!("inspected critical-child load slot changed") };
+        match pending.operation.poll() {
+            driver_launch::DriverOperationProgress::Pending(operation) => {
+                pending.operation = operation;
+                assert!(matches!(&nt_handler.pending_critical_child_loads[index],
+                    CriticalChildDriverLoadSlot::Reserved));
+                nt_handler.pending_critical_child_loads[index] =
+                    CriticalChildDriverLoadSlot::Pending(pending);
+            }
+            driver_launch::DriverOperationProgress::LoadDone(result) => {
+                // The reserved slot remains owned while the START batch may reenter root work.
+                assert!(matches!(&nt_handler.pending_critical_child_loads[index],
+                    CriticalChildDriverLoadSlot::Reserved));
+                if result.is_ok() {
+                    finish_critical_child_driver_load(nt_handler, index, pending.claim,
+                        pending.reservation, pending.spec, pending.row_storage);
+                } else {
+                    let status = result.err().expect("checked failed critical load");
+                    fail_critical_child_driver_load(nt_handler, index, pending.claim,
+                        pending.reservation, status);
+                }
+                settled += 1;
+            }
+            driver_launch::DriverOperationProgress::UnloadDone(result) => {
+                driver_launch::quarantine_hosted_critical_child_start(pending.claim);
+                nt_handler.pending_critical_child_loads[index] =
+                    CriticalChildDriverLoadSlot::TypedMismatch {
+                        claim: pending.claim,
+                        reservation: pending.reservation,
+                        spec: pending.spec,
+                        result,
+                    };
+                print_str(b"[pnp-critical-start] mismatched load outcome retained\n");
+            }
+        }
+    }
+    settled
+}
+
 unsafe fn start_committed_critical_children(nt_handler: &mut ExecNtHandler) -> u64 {
     // A synchronous boot/config batch may reenter this pump between AddDevice and START,
     // before its continuation has been published in pending_driver_starts.
     if hosted_pnp_start::hosted_start_batch_drive_active() {
         return 0;
     }
+    let Some(_guard) = CriticalChildLoadProgressGuard::enter() else {
+        return 0;
+    };
     let Some(mount) = LIVE_CONFIG_MANAGER_SYSTEM_MOUNT else {
         return 0;
     };
@@ -17278,6 +18618,19 @@ unsafe fn start_committed_critical_children(nt_handler: &mut ExecNtHandler) -> u
                 nt_handler.pending_driver_starts.get(slot).is_some_and(|pending| {
                     pending.batch.owns_current_bus_child(instance, key.child().pdo_object_id())
                 })
+            }) && !nt_handler.pending_critical_child_loads.iter().any(|slot| {
+                match slot {
+                    CriticalChildDriverLoadSlot::Pending(pending) => pending.spec.devnodes.iter()
+                        .any(|devnode| devnode.instance_id.eq_ignore_ascii_case(instance)),
+                    CriticalChildDriverLoadSlot::Vacant => false,
+                    // A refused reservation retains an exact claim or batch. Fence new
+                    // critical children until that ownership is reconciled.
+                    CriticalChildDriverLoadSlot::Reserved
+                    | CriticalChildDriverLoadSlot::UnpublishedStart(_)
+                    | CriticalChildDriverLoadSlot::CompletedReservation { .. }
+                    | CriticalChildDriverLoadSlot::FailedReservation { .. }
+                    | CriticalChildDriverLoadSlot::TypedMismatch { .. } => true,
+                }
             }),
         ) {
             Ok(Some(claim)) => claim,
@@ -17330,9 +18683,28 @@ unsafe fn start_committed_critical_children(nt_handler: &mut ExecNtHandler) -> u
                 continue;
             }
         };
+        let load_slot = match reserve_critical_child_load_slot(nt_handler) {
+            Ok(slot) => slot,
+            Err(()) => {
+                driver_launch::complete_hosted_critical_child_start(
+                    claim, nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw() as u32,
+                );
+                continue;
+            }
+        };
+        // The row's durable storage is reserved before DriverEntry or AddDevice. A later
+        // pending/refused START can move into this page without allocating after effects.
+        let Some(row_storage) = crate::boot_launch_controller::reserve_pending_start_row() else {
+            nt_handler.pending_critical_child_loads[load_slot] = CriticalChildDriverLoadSlot::Vacant;
+            driver_launch::complete_hosted_critical_child_start(
+                claim, nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw() as u32,
+            );
+            continue;
+        };
         let reservation = match nt_handler.pending_driver_starts.reserve() {
             Ok(reservation) => reservation,
             Err(_) => {
+                nt_handler.pending_critical_child_loads[load_slot] = CriticalChildDriverLoadSlot::Vacant;
                 driver_launch::complete_hosted_critical_child_start(
                     claim,
                     nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw() as u32,
@@ -17340,81 +18712,38 @@ unsafe fn start_committed_critical_children(nt_handler: &mut ExecNtHandler) -> u
                 continue;
             }
         };
-        let context = match driver_launch::loaded_driver_pnp_start_context(&spec.driver_object_path) {
-            Some(context) => Ok(context),
-            None if driver_launch::driver_id_by_name(&spec.driver_object_path).is_some() => {
-                Err(nt_status::NtStatus::DEVICE_NOT_READY)
-            }
-            None => match exec_fs() {
-                Some(fs) => driver_launch::load_driver(
-                    &fs,
-                    &spec.image_path,
-                    spec.class,
-                    &spec.driver_object_path,
-                    initial_system_driver_caller(),
-                )
-                .and_then(|_| {
-                    driver_launch::loaded_driver_pnp_start_context(&spec.driver_object_path)
-                        .ok_or(nt_status::NtStatus::DEVICE_NOT_READY)
-                }),
-                None => Err(nt_status::NtStatus::OBJECT_NAME_NOT_FOUND),
-            },
-        };
-        let (driver_id, ready_for_pnp) = match context {
-            Ok(context) => context,
-            Err(status) => {
-                nt_handler.pending_driver_starts.cancel(reservation)
-                    .expect("failed critical driver load lost its START reservation");
-                driver_launch::complete_hosted_critical_child_start(claim, status.raw() as u32);
-                continue;
-            }
-        };
-        if !ready_for_pnp {
-            nt_handler.pending_driver_starts.cancel(reservation)
-                .expect("non-PnP critical driver lost its START reservation");
-            driver_launch::complete_hosted_critical_child_start(
-                claim,
-                nt_status::NtStatus::DEVICE_NOT_READY.raw() as u32,
-            );
+        if driver_launch::loaded_driver_pnp_start_context(&spec.driver_object_path).is_some() {
+            finish_critical_child_driver_load(nt_handler, load_slot, claim, reservation, spec,
+                row_storage);
             continue;
         }
-        let mut batch = OwnedHostedPnpStartBatch::new_for_driver(
-            driver_id,
-            ready_for_pnp,
-            spec,
-            HostedPnpStartOptions::demand_start(),
+        if driver_launch::driver_id_by_name(&spec.driver_object_path).is_some() {
+            fail_critical_child_driver_load(nt_handler, load_slot, claim, reservation,
+                nt_status::NtStatus::DEVICE_NOT_READY);
+            continue;
+        }
+        let Some(fs) = exec_fs() else {
+            fail_critical_child_driver_load(nt_handler, load_slot, claim, reservation,
+                nt_status::NtStatus::OBJECT_NAME_NOT_FOUND);
+            continue;
+        };
+        // The exact slot was published before DriverEntry. Reentrant root work cannot
+        // steal its capacity or claim identity.
+        let load = driver_launch::begin_load_driver(
+            &fs, &spec.image_path, spec.class, &spec.driver_object_path,
+            initial_system_driver_caller(),
         );
-        match batch.drive(PnpDeviceActions::of(&nt_handler.pnp_freeze)) {
-            OwnedHostedPnpStartProgress::Complete(result) => {
-                nt_handler.pending_driver_starts.cancel(reservation)
-                    .expect("completed critical START lost its continuation reservation");
-                let status = result.map(|_| 0).unwrap_or_else(|failure| failure.status.raw() as u32);
-                driver_launch::complete_hosted_critical_child_start(claim, status);
+        match driver_launch::PendingDriverOperation::try_load(load) {
+            Ok(operation) => nt_handler.pending_critical_child_loads[load_slot] =
+                CriticalChildDriverLoadSlot::Pending(PendingCriticalChildDriverLoad {
+                    claim, spec, reservation, operation, row_storage,
+                }),
+            Err(Ok(_)) => {
+                finish_critical_child_driver_load(nt_handler, load_slot, claim, reservation, spec,
+                    row_storage);
             }
-            OwnedHostedPnpStartProgress::AwaitingCompletion => {
-                nt_handler.pending_driver_starts.publish(
-                    reservation,
-                    PendingDriverStart {
-                        batch,
-                        reservation,
-                        bootstrap_predecessors: alloc::vec::Vec::new(),
-                        owner: PendingDriverStartOwner::CriticalChild { claim: Some(claim) },
-                        observed_wait_stage: None,
-                    },
-                ).expect("pending critical START rejected its pre-reserved continuation");
-            }
-            OwnedHostedPnpStartProgress::OwnershipLost(_) => {
-                driver_launch::quarantine_hosted_critical_child_start(claim);
-                nt_handler.pending_driver_starts.publish(
-                    reservation,
-                    PendingDriverStart {
-                        batch,
-                        reservation,
-                        bootstrap_predecessors: alloc::vec::Vec::new(),
-                        owner: PendingDriverStartOwner::CriticalChild { claim: None },
-                        observed_wait_stage: None,
-                    },
-                ).expect("uncertain critical START lost its retained continuation");
+            Err(Err(status)) => {
+                fail_critical_child_driver_load(nt_handler, load_slot, claim, reservation, status);
             }
         }
     }
@@ -17494,11 +18823,25 @@ unsafe fn pump_hosted_io_and_redrive_driver_starts(
     if crate::config_manager_take_device_action_wake() {
         nt_handler.pnp_signal_pending_action();
     }
+    let boot_launch = nt_handler.boot_launch_controller.drive(
+        &mut nt_handler.pending_driver_starts, true, true,
+    );
     let t = begin();
-    let driver_starts = end(Step::DriverStarts, t, pending_driver_start_redrive_all(nt_handler));
+    let load_starts = pending_start_driver_load_redrive_all(nt_handler);
+    let batch_starts = pending_driver_start_redrive_all(nt_handler);
+    // A load or START batch can become terminal in this turn. Settle its retained Reply before
+    // a receive can block with no further wake source.
+    let terminal_starts = pending_start_driver_load_redrive_all(nt_handler);
+    let terminal_after_batch = pending_start_driver_load_redrive_all(nt_handler);
+    let driver_starts = end(Step::DriverStarts, t, load_starts
+        .saturating_add(batch_starts)
+        .saturating_add(terminal_starts)
+        .saturating_add(terminal_after_batch)
+        .saturating_add(crate::native_driver_wall_transfer::redrive(nt_handler)));
     let t = begin();
-    let critical_children =
-        end(Step::CriticalChildren, t, start_committed_critical_children(nt_handler));
+    let critical_children = end(Step::CriticalChildren, t,
+        redrive_pending_critical_child_loads(nt_handler)
+            .saturating_add(start_committed_critical_children(nt_handler)));
     let t = begin();
     let pnp_operations = end(Step::PnpOperations, t, pending_pnp_operation_redrive_all(nt_handler));
     let mut progress = activated
@@ -17507,6 +18850,7 @@ unsafe fn pump_hosted_io_and_redrive_driver_starts(
         .saturating_add(serviced)
         .saturating_add(native_blocks)
         .saturating_add(pumped)
+        .saturating_add(boot_launch)
         .saturating_add(driver_starts)
         .saturating_add(critical_children)
         .saturating_add(pnp_operations);
@@ -17518,7 +18862,12 @@ unsafe fn pump_hosted_io_and_redrive_driver_starts(
     if !hosted_pnp_start::hosted_start_batch_drive_active()
         && !driver_launch::hosted_bus_relation_pending()
         && !driver_launch::hosted_critical_child_start_pending()
+        && nt_handler.boot_launch_controller.finished()
+        && !nt_handler.pending_critical_child_loads.iter().any(|slot|
+            !matches!(slot, CriticalChildDriverLoadSlot::Vacant))
         && nt_handler.pending_driver_starts.occupied_slots().next().is_none()
+        && nt_handler.pending_start_driver_loads.iter()
+            .all(|slot| !matches!(slot, StartDriverLoadSlot::Pending(_)))
         && nt_handler.pending_pnp_operations.occupied_slots().next().is_none()
     {
         progress = progress.saturating_add(
@@ -17549,6 +18898,9 @@ fn pending_driver_start_redrive_needed(nt_handler: &ExecNtHandler) -> bool {
                 .is_some_and(|pending| pending.batch.needs_completion_redrive())
         });
     driver_start
+        || !nt_handler.boot_launch_controller.finished()
+        || nt_handler.pending_critical_child_loads.iter().any(|slot|
+            matches!(slot, CriticalChildDriverLoadSlot::Pending(_)))
         || nt_handler
             .pending_pnp_operations
             .occupied_slots()
@@ -17585,6 +18937,37 @@ pub(crate) unsafe fn pending_driver_start_abandon_thread(
     tid: u64,
 ) -> u64 {
     let mut abandoned = 0u64;
+    for slot in 0..nt_handler.pending_start_driver_loads.len() {
+        let request = {
+            let Some(StartDriverLoadSlot::Pending(owner)) =
+                nt_handler.pending_start_driver_loads.get_mut(slot) else { continue };
+            let (request, reply) = match owner.as_mut() {
+                PendingStartDriverLoad::Loading { request, reply, .. }
+                | PendingStartDriverLoad::BatchDriving { request, reply, .. }
+                | PendingStartDriverLoad::Terminal { request, reply, .. }
+                | PendingStartDriverLoad::BarrierTerminal { request, reply, .. }
+                | PendingStartDriverLoad::CancelTerminal { request, reply, .. }
+                | PendingStartDriverLoad::EvidenceMissing { request, reply, .. }
+                | PendingStartDriverLoad::InvalidLoadOutcome { request, reply, .. } =>
+                    (request.as_ref().copied(), reply),
+                PendingStartDriverLoad::Unpublished(pending) => {
+                    let Some(pending) = pending.as_mut() else { continue };
+                    match &mut pending.owner {
+                        PendingDriverStartOwner::User { request, reply: Some(reply) } =>
+                            (request.as_ref().copied(), reply),
+                        _ => continue,
+                    }
+                }
+            };
+            if reply.tid != tid || reply.abandoned { continue; }
+            reply.retire_delivery();
+            request
+        };
+        if let Some(request) = request {
+            let _ = nt_handler.pnp_start_device_calls.abandon(request);
+        }
+        abandoned = abandoned.saturating_add(1);
+    }
     for slot in 0..nt_handler.pending_driver_starts.slot_count() {
         let matches = nt_handler
             .pending_driver_starts
@@ -17595,13 +18978,13 @@ pub(crate) unsafe fn pending_driver_start_abandon_thread(
                     PendingDriverStartOwner::User {
                         request: Some(_),
                         reply: Some(reply),
-                    } if reply.tid == tid && reply.reply_cap != 0
+                    } if reply.tid == tid && reply.reply_cap != 0 && !reply.abandoned
                 )
             });
         if !matches {
             continue;
         }
-        let (request, reply) = {
+        let request = {
             let pending = nt_handler
                 .pending_driver_starts
                 .get_mut(slot)
@@ -17609,23 +18992,13 @@ pub(crate) unsafe fn pending_driver_start_abandon_thread(
             let PendingDriverStartOwner::User { request, reply } = &mut pending.owner else {
                 unreachable!()
             };
-            (
-                request.expect("parked StartDevice reply lost its exact request"),
-                reply
-                    .take()
-                    .expect("user START reply disappeared during abandonment"),
-            )
+            let request = request.as_ref().copied();
+            if let Some(reply) = reply.as_mut() { reply.retire_delivery(); }
+            request
         };
-        nt_handler
-            .pnp_start_device_calls
-            .abandon(request)
-            .expect("abandoned StartDevice reply did not match its pending request");
-        let cap = reply.reply_cap;
-        let cancelled = cancel_parked_reply_transport(cap);
-        if cancelled {
-            release_reply_pool_cap(cap);
+        if let Some(request) = request {
+            let _ = nt_handler.pnp_start_device_calls.abandon(request);
         }
-        thread_wait_state_clear_badge(reply.badge);
         abandoned += 1;
     }
     for slot in 0..nt_handler.pending_pnp_operations.slot_count() {

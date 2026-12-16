@@ -2040,18 +2040,21 @@ impl ProviderWaitCaptureRefusal {
     }
 }
 
+type PumpExclusivePayload = nt_user_host::pump_exclusive_stop::PumpExclusiveStop<
+    crate::win32k_glue::ReceiveYield,
+    nt_provider_wait::ProviderWaitRequest,
+>;
+
 #[derive(Clone, Copy)]
 struct PumpLoopOutcome {
     completed: bool,
     startup_stack_receipt: Option<[u64; 5]>,
     callback_suspended: bool,
     provider_wait_suspended: bool,
-    provider_wait_request: Option<nt_provider_wait::ProviderWaitRequest>,
+    exclusive_stop: PumpExclusivePayload,
     provider_wait_capture_refusal: Option<ProviderWaitCaptureRefusal>,
     lpc_wait_suspended: bool,
     scheduler_yielded: bool,
-    /// The receive half yields one physical handoff at a time: one retained Receive owner.
-    receive_yielded: Option<crate::win32k_glue::ReceiveYield>,
     service_wait_yield: Option<crate::win32k_glue::ServiceWaitYield>,
     nested_acknowledged_wait_yield: bool,
     maintenance_yield: Option<crate::win32k_glue::RootMaintenanceYield>,
@@ -2074,7 +2077,11 @@ struct PumpLoopOutcome {
 
 impl PumpLoopOutcome {
     fn receive_yield(&self) -> Option<crate::win32k_glue::ReceiveYield> {
-        self.receive_yielded
+        self.exclusive_stop.receive()
+    }
+
+    fn provider_wait_request(&self) -> Option<nt_provider_wait::ProviderWaitRequest> {
+        self.exclusive_stop.provider_wait()
     }
 
     #[inline]
@@ -2084,11 +2091,10 @@ impl PumpLoopOutcome {
             startup_stack_receipt: None,
             callback_suspended: false,
             provider_wait_suspended: false,
-            provider_wait_request: None,
+            exclusive_stop: PumpExclusivePayload::None,
             provider_wait_capture_refusal: None,
             lpc_wait_suspended: false,
             scheduler_yielded: false,
-            receive_yielded: None,
             service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
@@ -2578,8 +2584,9 @@ pub(crate) struct PumpResult {
     pub startup_stack_receipt: Option<[u64; 5]>,
     pub callback_suspended: bool,
     /// The component is blocked in its provider-wait rendezvous and its reply object remains bound.
-    /// Exact bytes captured when the provider's labelled Call reached this pump.
-    pub provider_wait_request: Option<nt_provider_wait::ProviderWaitRequest>,
+    /// Exact bytes captured when the provider's labelled Call reached this pump. A provider
+    /// wait and receive handoff are mutually exclusive exits from one segment.
+    exclusive_stop: PumpExclusivePayload,
     /// A labelled Call whose physical identity or lane page was refused. This is retained
     /// independently of an admitted provider-wait request or deferred service work.
     pub provider_wait_capture_refusal: Option<ProviderWaitCaptureRefusal>,
@@ -2590,8 +2597,6 @@ pub(crate) struct PumpResult {
     /// The request remains live while IRQ scheduler work runs. Continue its receive half on this
     /// reply object with the same accounting; do not replay an initial request or callback resume.
     pub scheduler_yielded: bool,
-    /// The receive half yields one physical handoff at a time: one retained Receive owner.
-    receive_yielded: Option<crate::win32k_glue::ReceiveYield>,
     pub service_wait_yield: Option<crate::win32k_glue::ServiceWaitYield>,
     pub nested_acknowledged_wait_yield: bool,
     pub maintenance_yield: Option<crate::win32k_glue::RootMaintenanceYield>,
@@ -2628,7 +2633,12 @@ pub(crate) struct PumpResult {
     accounting: nt_user_host::component_pump::ComponentPumpAccounting,
 }
 
+
 impl PumpResult {
+    pub(crate) fn provider_wait_request(&self) -> Option<nt_provider_wait::ProviderWaitRequest> {
+        self.exclusive_stop.provider_wait()
+    }
+
     /// The single stop this pump result represents (#671). Every Win32k pump path matches on
     /// this one classification instead of testing the stop flags in its own order.
     pub(crate) fn pause(&self) -> nt_user_host::pump_pause::PumpPause {
@@ -2646,8 +2656,8 @@ impl PumpResult {
             nested_restore_quarantined: self.nested_restore_quarantined.is_some(),
             scheduler: self.scheduler_yielded,
             callback: self.callback_suspended,
-            provider_wait_request: self.provider_wait_request.is_some(),
-            service_deferred: self.service_deferred && self.provider_wait_request.is_none(),
+            provider_wait_request: self.provider_wait_request().is_some(),
+            service_deferred: self.service_deferred && self.provider_wait_request().is_none(),
             lpc_wait: self.lpc_wait_suspended,
             gui_copyout_reply: self.gui_copyout_reply.is_some(),
             gui_copyout_pending: self.gui_copyout_pending.is_some(),
@@ -2655,7 +2665,7 @@ impl PumpResult {
     }
 
     pub(crate) fn provider_wait_suspended(&self) -> bool {
-        self.provider_wait_request.is_some() || self.service_deferred
+        self.provider_wait_request().is_some() || self.service_deferred
     }
 
     /// An entered hosted File service may stop on its own retained Call before the shared
@@ -2666,7 +2676,7 @@ impl PumpResult {
         &mut self,
         wait: crate::win32k_glue::ServiceWaitYield,
     ) -> bool {
-        if !self.service_deferred || self.provider_wait_request.is_some()
+        if !self.service_deferred || self.provider_wait_request().is_some()
             || self.service_wait_yield.is_some()
             || self.refused_before_entry || self.wall_label != 0 || self.wall_exception != 0
             || self.reply_cap == 0 || self.reply_cap != wait.reply || wait.token == 0
@@ -2685,14 +2695,14 @@ impl PumpResult {
     }
 
     pub(crate) fn receive_yield(&self) -> Option<crate::win32k_glue::ReceiveYield> {
-        self.receive_yielded
+        self.exclusive_stop.receive()
     }
 
     /// The dispatch suspended with its publication still on the shared page: some pending
     /// owner (callback frame, wait, yield or nested row) will resume it.
     pub(crate) fn page_yielded(&self) -> bool {
         self.callback_suspended || self.provider_wait_suspended() || self.lpc_wait_suspended
-            || self.receive_yielded.is_some() || self.service_wait_yield.is_some()
+            || self.receive_yield().is_some() || self.service_wait_yield.is_some()
             || self.maintenance_yield.is_some() || self.nested_restore_yield.is_some()
             || self.nested_restore_quarantined.is_some()
             || self.gui_copyout_reply.is_some() || self.gui_copyout_pending.is_some()
@@ -2709,12 +2719,11 @@ impl PumpResult {
             completed: false,
             startup_stack_receipt: None,
             callback_suspended: false,
-            provider_wait_request: None,
+            exclusive_stop: PumpExclusivePayload::None,
             provider_wait_capture_refusal: None,
             service_deferred: false,
             lpc_wait_suspended: false,
             scheduler_yielded: false,
-            receive_yielded: None,
             service_wait_yield: None, nested_acknowledged_wait_yield: false,
             maintenance_yield: None,
             nested_restore_yield: None,
@@ -2807,6 +2816,15 @@ pub(crate) struct HostedIrqExchangeResult {
     pub faults: u64,
     pub demand: u64,
     pub parent: IrqExchangeParent,
+    /// Present when an entered root exchange walled. The broker owns the arena and its leases.
+    pub wall: Option<IrqExchangeWall>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct IrqExchangeWall {
+    pub route: nt_component_suspension::peer_registry::PeerRoute,
+    pub dispatch: nt_component_suspension::LaneDispatchIdentity,
+    pub execution_stopped: bool,
 }
 
 /// What became of the invocation the IRQ exchange parked (#333). A refused restore is never a
@@ -2908,6 +2926,7 @@ pub(crate) unsafe fn component_hosted_irq_exchange(
     action: HostedIrqExchangeAction,
     expected_badge: u64,
     completion_label: u64,
+    root_owned: bool,
 ) -> Result<HostedIrqExchangeResult, IrqExchangeParkRefused> {
     use shared_ingress::owner::runtime;
     let mut parent = runtime::nested::park_current().map_err(|_| IrqExchangeParkRefused)?;
@@ -3013,10 +3032,33 @@ pub(crate) unsafe fn component_hosted_irq_exchange(
         runtime::complete_protocol(route, dispatch, ch.reply_cap, completion_label, &token.transport_words())
             .expect("authenticate IRQ arena-token completion");
     }
-    pump_suspend_walled_component(ch, outcome);
-    let parent = match runtime::nested::restore(&mut parent) {
-        Ok(()) => IrqExchangeParent::Restored,
-        Err(_) => IrqExchangeParent::RootQueued,
+    let wall = if message == HostedIrqExchangeMessage::Wall {
+        // Nested exchange services can still own a live marshalling tail or a parked physical
+        // parent. Until those owners support a retained exit, preserve their existing fence.
+        if !root_owned || parent.is_some() {
+            pump_suspend_walled_component(ch, outcome);
+            unreachable!("nested IRQ wall returned without settling its owners");
+        }
+        let source = trace_pump_wall(ch, outcome, route);
+        let exact_irq = route.badge() == expected_badge
+            && source.is_ok_and(|source| {
+                source.kind == runtime::PhysicalSourceKind::Interrupt(identity)
+            });
+        let execution_stopped = exact_irq
+            && runtime::quarantine_wall_dispatch(route, dispatch, ch.reply_cap).is_ok();
+        crate::print_str(if execution_stopped {
+            b" -> IRQ execution stopped; arena remains owned\n"
+        } else {
+            b" -> IRQ execution uncertain; arena remains owned\n"
+        });
+        Some(IrqExchangeWall { route, dispatch, execution_stopped })
+    } else {
+        None
+    };
+    let parent = if wall.is_some() || runtime::nested::restore(&mut parent).is_ok() {
+        IrqExchangeParent::Restored
+    } else {
+        IrqExchangeParent::RootQueued
     };
     Ok(HostedIrqExchangeResult {
         reply_cap: ch.reply_cap,
@@ -3030,6 +3072,7 @@ pub(crate) unsafe fn component_hosted_irq_exchange(
         faults: outcome.accounting.faults(),
         demand: outcome.accounting.demand(),
         parent,
+        wall,
     })
 }
 
@@ -3846,7 +3889,7 @@ unsafe fn component_pump_continue_receive_half_scoped(
         }
         outcome.callback_suspended = false;
         outcome.provider_wait_suspended = false;
-        outcome.provider_wait_request = None;
+        outcome.exclusive_stop = outcome.exclusive_stop.clear_provider_wait();
         outcome.lpc_wait_suspended = false;
         outcome.wall_label = nt_unwind::seh_transport::RAISE_LABEL;
     }
@@ -4012,7 +4055,7 @@ unsafe fn component_pump_enter(
         }
         outcome.callback_suspended = false;
         outcome.provider_wait_suspended = false;
-        outcome.provider_wait_request = None;
+        outcome.exclusive_stop = outcome.exclusive_stop.clear_provider_wait();
         outcome.lpc_wait_suspended = false;
         outcome.wall_label = nt_unwind::seh_transport::RAISE_LABEL;
     }
@@ -4153,7 +4196,7 @@ unsafe fn component_pump_loop(
         msg.restore_received();
         if let Some(yielded) = msg.receive_yield() {
             assert!(!seh.retained(), "retained exception cannot yield its receive ownership");
-            outcome.receive_yielded = Some(yielded);
+            outcome.exclusive_stop = PumpExclusivePayload::Receive(yielded);
             break;
         }
         if let Some(yielded) = msg.service_wait_yield {
@@ -4388,7 +4431,7 @@ unsafe fn component_pump_loop(
             if request.validate().is_err() {
                 crate::print_str(b"[provider-wait-capture] invalid labelled request retained\n");
             }
-            outcome.provider_wait_request = Some(request);
+            outcome.exclusive_stop = PumpExclusivePayload::ProviderWait(request);
             outcome.provider_wait_suspended = true;
             break;
         } else if label == crate::win32k_subsystem::W32_LPC_WAIT_LABEL
@@ -6682,7 +6725,11 @@ unsafe fn component_pump_loop(
                     )
                 }
             } else {
-                STATUS_INVALID_PARAMETER_I32
+                Some(STATUS_INVALID_PARAMETER_I32)
+            };
+            let Some(status) = status else {
+                outcome.provider_wait_suspended = true;
+                break;
             };
             pump_reply_recv4_into!(ch, *reply_cap, msg, 1, status as u32 as u64, 0, 0, 0);
             continue;
@@ -6698,7 +6745,11 @@ unsafe fn component_pump_loop(
                     )
                 }
             } else {
-                STATUS_INVALID_PARAMETER_I32
+                Some(STATUS_INVALID_PARAMETER_I32)
+            };
+            let Some(status) = status else {
+                outcome.provider_wait_suspended = true;
+                break;
             };
             pump_reply_recv4_into!(ch, *reply_cap, msg, 1, status as u32 as u64, 0, 0, 0);
             continue;
@@ -6740,8 +6791,12 @@ unsafe fn component_pump_loop(
             && ch.caps.kind == ReqKind::Irp
         {
             let result = crate::driver_launch::service_hosted_provider_callback(
-                ch, msg.m0, msg.m1, msg.m2, msg.m3,
+                ch, *reply_cap, msg.m0, msg.m1, msg.m2, msg.m3,
             );
+            let Some(result) = result else {
+                outcome.provider_wait_suspended = true;
+                break;
+            };
             pump_reply_recv_into!(ch, *reply_cap, msg, 1, result);
             continue;
         } else if label == 6 {
@@ -7469,7 +7524,10 @@ unsafe fn pump_finish_slice(
 ) -> PumpResult {
     use nt_user_host::component_pump::PumpDepthDisposition;
     match outcome.accounting.after_slice(
-        outcome.scheduler_yielded || outcome.receive_yield().is_some()
+        // A wall leaves the semantic dispatch owned even after the physical Stop ACK.
+        // Do not release its depth before that owner can retain the stopped result.
+        (!outcome.completed && outcome.wall_label != 0)
+            || outcome.scheduler_yielded || outcome.receive_yield().is_some()
             || outcome.service_wait_yield.is_some() || outcome.maintenance_yield.is_some()
             || outcome.nested_restore_yield.is_some()
             || outcome.nested_child_work.is_some()
@@ -7509,34 +7567,12 @@ unsafe fn pump_suspend_walled_component(ch: &PumpChannel, outcome: PumpLoopOutco
         && outcome.gui_copyout_reply.is_none()
         && outcome.gui_copyout_pending.is_none()
     {
-        pump_wall_state_diag(ch, outcome);
-        crate::print_str(b"[pump] WALL label=");
-        crate::print_u64(outcome.wall_label);
-        crate::print_str(b" ip=0x");
-        crate::print_hex((outcome.wall_ip >> 32) as u32);
-        crate::print_hex(outcome.wall_ip as u32);
-        crate::print_str(b" addr=0x");
-        crate::print_hex((outcome.wall_addr >> 32) as u32);
-        crate::print_hex(outcome.wall_addr as u32);
-        if outcome.wall_label == 3 {
-            crate::print_str(b" exc#=");
-            crate::print_u64(outcome.wall_exception);
-            crate::print_str(b" code=0x");
-            crate::print_hex((outcome.wall_code >> 32) as u32);
-            crate::print_hex(outcome.wall_code as u32);
-            crate::print_str(b" flags=0x");
-            crate::print_hex(outcome.wall_flags as u32);
-        }
         use shared_ingress::owner::runtime;
         let route = runtime::channel_route(ch)
             .expect("wall retains an invalid physical source without invoking Stop")
             .expect("wall requires its exact retained ingress route");
-        crate::print_str(b" badge=");
-        crate::print_u64(route.badge());
-        crate::print_str(b" tcb=");
-        crate::print_u64(route.identity().executor);
-        PUMP_WALL_SUSPENDS.fetch_add(1, Ordering::Relaxed);
-        if matches!(runtime::physical_source(route), Ok(source)
+        let source = trace_pump_wall(ch, outcome, route);
+        if matches!(source, Ok(source)
             if matches!(source.kind, runtime::PhysicalSourceKind::SystemThread { .. }))
         {
             assert!(crate::driver_launch::terminate_failed_autonomous_service(route),
@@ -7551,10 +7587,101 @@ unsafe fn pump_suspend_walled_component(ch: &PumpChannel, outcome: PumpLoopOutco
             b" -> Stop unresolved; semantic owners and parent retained\n"
         });
         // Provider dispatches, primary driver requests and IRQ arena transactions have semantic
-        // owners outside this pump. Stop ACK is not their cancellation receipt. Do not clear the
-        // Running lane, complete their dispatch, restore a nested parent, or retry any effect.
-        panic!("component wall requires owner-specific semantic cancellation before continuation");
+        // owners outside this pump. Stop ACK is not their cancellation receipt. The scheduler
+        // retains the entered result and its parent for those owners; no completion or Reply
+        // follows from the physical Stop.
     }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn trace_pump_wall(
+    ch: &PumpChannel,
+    outcome: PumpLoopOutcome,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> Result<shared_ingress::owner::runtime::PhysicalSource, shared_ingress::owner::runtime::Error> {
+    use shared_ingress::owner::runtime;
+    pump_wall_state_diag(ch, outcome);
+    crate::print_str(b"[pump] WALL label=");
+    crate::print_u64(outcome.wall_label);
+    crate::print_str(b" ip=0x");
+    crate::print_hex((outcome.wall_ip >> 32) as u32);
+    crate::print_hex(outcome.wall_ip as u32);
+    crate::print_str(b" addr=0x");
+    crate::print_hex((outcome.wall_addr >> 32) as u32);
+    crate::print_hex(outcome.wall_addr as u32);
+    if outcome.wall_label == 3 {
+        crate::print_str(b" exc#=");
+        crate::print_u64(outcome.wall_exception);
+        crate::print_str(b" code=0x");
+        crate::print_hex((outcome.wall_code >> 32) as u32);
+        crate::print_hex(outcome.wall_code as u32);
+        crate::print_str(b" flags=0x");
+        crate::print_hex(outcome.wall_flags as u32);
+    }
+    crate::print_str(b" badge=");
+    crate::print_u64(route.badge());
+    crate::print_str(b" tcb=");
+    crate::print_u64(route.identity().executor);
+    let source = runtime::physical_source(route);
+    crate::print_str(b" source=");
+    match source.as_ref().map(|source| source.kind) {
+        Ok(runtime::PhysicalSourceKind::Primary) => crate::print_str(b"primary"),
+        Ok(runtime::PhysicalSourceKind::DispatchWorker { ordinal }) => {
+            crate::print_str(b"dispatch-worker/");
+            crate::print_u64(ordinal);
+        }
+        Ok(runtime::PhysicalSourceKind::SystemThread { handle }) => {
+            crate::print_str(b"system-thread/");
+            crate::print_u64(handle);
+        }
+        Ok(runtime::PhysicalSourceKind::Interrupt(irq)) => {
+            crate::print_str(b"interrupt/");
+            crate::print_u64(irq.domain_id);
+            crate::print_str(b"/");
+            crate::print_u64(irq.domain_cookie);
+            crate::print_str(b"/");
+            crate::print_u64(irq.lane_generation);
+        }
+        Err(_) => crate::print_str(b"unresolved"),
+    }
+    if let Ok(source) = source.as_ref() {
+        crate::print_str(b" domain=");
+        match source.domain {
+            runtime::PhysicalDomain::Provider { domain, .. } => {
+                crate::print_str(b"provider/");
+                crate::print_u64(domain.domain);
+                crate::print_str(b"/");
+                crate::print_u64(domain.generation);
+            }
+            runtime::PhysicalDomain::Hosted(domain) => {
+                crate::print_str(b"hosted/");
+                crate::print_u64(domain.domain_id.raw());
+                crate::print_str(b"/");
+                crate::print_u64(domain.cookie);
+            }
+        }
+        crate::print_str(b" pml4=");
+        crate::print_u64(source.pml4);
+    }
+    if let Ok(dispatch) = runtime::dispatch(route) {
+        crate::print_str(b" dispatch-lane/gen/epoch=");
+        crate::print_u64(dispatch.lane().index as u64);
+        crate::print_str(b"/");
+        crate::print_u64(dispatch.lane().generation);
+        crate::print_str(b"/");
+        crate::print_u64(dispatch.epoch());
+    } else {
+        crate::print_str(b" dispatch=unavailable");
+    }
+    if let Ok(reply) = runtime::current_reply(route) {
+        crate::print_str(b" reply=");
+        crate::print_u64(reply);
+    } else {
+        crate::print_str(b" reply=unavailable");
+    }
+    PUMP_WALL_SUSPENDS.fetch_add(1, Ordering::Relaxed);
+    source
 }
 
 #[inline(never)]
@@ -7616,14 +7743,13 @@ unsafe fn pump_result_from_outcome(
         completed: outcome.completed,
         startup_stack_receipt: outcome.startup_stack_receipt,
         callback_suspended: outcome.callback_suspended,
-        provider_wait_request: outcome.provider_wait_request,
+        exclusive_stop: outcome.exclusive_stop,
         provider_wait_capture_refusal: outcome.provider_wait_capture_refusal,
         service_deferred: outcome.provider_wait_suspended
-            && outcome.provider_wait_request.is_none()
+            && outcome.provider_wait_request().is_none()
             && (ch.caps.kind == ReqKind::Irp || shared_pump::autonomous(ch)),
         lpc_wait_suspended: outcome.lpc_wait_suspended,
         scheduler_yielded: outcome.scheduler_yielded,
-        receive_yielded: outcome.receive_yielded,
         service_wait_yield: outcome.service_wait_yield,
         nested_acknowledged_wait_yield: outcome.nested_acknowledged_wait_yield,
         maintenance_yield: outcome.maintenance_yield,

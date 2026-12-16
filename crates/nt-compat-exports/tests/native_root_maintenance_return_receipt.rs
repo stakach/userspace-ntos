@@ -28,7 +28,7 @@ fn refusal_receipt_names_typed_completion_and_first_store_guard() {
         .nth(1).expect("effectful root maintenance receive")
         .split("pub(crate) unsafe fn resume_suspended_receive_component(").next().unwrap();
     for field in ["[root-pump-return-shape]", "pump.provider_wait_suspended()",
-                  "pump.provider_wait_request.is_some()", "pump.service_wait_yield.is_some()",
+                  "pump.provider_wait_request().is_some()", "pump.service_wait_yield.is_some()",
                   "pump.nested_acknowledged_wait_yield", "pump.nested_restore_yield.is_some()",
                   "nested-ticket-seq=", "nested-ticket-route=", "nested-ticket-epoch=",
                   "pump.completed", "pump.status"] {

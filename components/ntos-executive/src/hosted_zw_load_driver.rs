@@ -165,11 +165,11 @@ pub(super) unsafe fn service(
     service_name: u64,
     badge: u64,
     reply_cap: u64,
-) -> i32 {
+) -> Option<i32> {
     let _durable = crate::allocator::enter_durable();
     let call = match capture_driver_call(channel, service_name, badge, reply_cap) {
         Ok(call) => call,
-        Err(status) => return status,
+        Err(status) => return Some(status),
     };
     let selected = crate::live_config_driver_service_launch_spec_from_registry_path(
         &call.path,
@@ -180,22 +180,40 @@ pub(super) unsafe fn service(
     }
     let spec = match selected {
         Ok(spec) => spec,
-        Err(status) => return status,
+        Err(status) => return Some(status),
     };
     if driver_id_by_name(&spec.driver_object_path).is_some() {
-        return STATUS_IMAGE_ALREADY_LOADED_LOCAL;
+        return Some(STATUS_IMAGE_ALREADY_LOADED_LOCAL);
     }
     let _reservation = match DriverTransitionReservation::acquire(&spec.driver_object_path) {
         Ok(reservation) => reservation,
-        Err(status) => return status,
+        Err(status) => return Some(status),
     };
     let Some(fs) = crate::exec_fs() else {
-        return STATUS_OBJECT_NAME_NOT_FOUND_LOCAL;
+        return Some(STATUS_OBJECT_NAME_NOT_FOUND_LOCAL);
     };
     // Hold the continuation row before DriverEntry can be entered (#420).
     let slot = match crate::driver_launch::reserve_service_slot() {
         Ok(slot) => slot,
-        Err(status) => return status,
+        Err(status) => return Some(status),
+    };
+    let quarantine = match crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineSlot::reserve(
+        channel, reply_cap,
+    ) {
+        Ok(slot) => slot,
+        Err(status) => return Some(status),
+    };
+    // A later reinitialization stage can stop after the initial service row is registered.
+    // Reserve its no-reply owner before DriverEntry too, so that transition cannot allocate.
+    let continuation_quarantine = match crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineSlot::reserve(
+        channel, reply_cap,
+    ) {
+        Ok(slot) => slot,
+        Err(status) => return Some(status),
+    };
+    let source = SourceCall {
+        channel: *channel, instance_index: call.instance_index, route: call.route,
+        dispatch: call.dispatch, reply_cap,
     };
     let system_caller = crate::initial_system_driver_caller();
     let outcome = begin_load_driver(
@@ -205,24 +223,69 @@ pub(super) unsafe fn service(
         &spec.driver_object_path,
         system_caller,
     );
-    let source = SourceCall {
-        channel: *channel, instance_index: call.instance_index, route: call.route,
-        dispatch: call.dispatch, reply_cap,
-    };
     let pending = match outcome {
-        DriverLoad::Done(outcome) => return finish_load(source, &spec.driver_object_path, outcome),
+        DriverLoad::Done(result) => {
+            let owner = RetainedZwLoad {
+                outcome: DriverLoad::Done(result), source,
+                driver_object_path: spec.driver_object_path, _reservation,
+            };
+            return match owner.try_finish() {
+                Ok(status) => Some(status),
+                Err(owner) => {
+                    quarantine.publish(channel,
+                        crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::ZwLoad(owner));
+                    None
+                }
+            };
+        }
         DriverLoad::Kept(pending) => pending,
+        DriverLoad::TerminalWithParent(terminal) => {
+            let (result, parent) = terminal.into_parts();
+            let step = crate::driver_launch::ServiceStep::ZwLoadTerminal(PendingZwLoadTerminal {
+                result, source: PendingZwLoadSource {
+                    source, driver_object_path: spec.driver_object_path, _reservation,
+                    quarantine: Some(continuation_quarantine),
+                },
+            });
+            return match crate::driver_launch::component_scheduler::service_continuation::register_parked_tail(
+                slot, parent, step,
+            ) {
+                Ok(()) => Some(nt_status::NtStatus::PENDING.raw()),
+                Err((parent, step)) => {
+                    quarantine.publish(channel,
+                        crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::ParkedTail(parent, step));
+                    None
+                }
+            };
+        }
+        pending @ (DriverLoad::Pending(_) | DriverLoad::RootTurn(_)) => {
+            quarantine.publish(channel,
+                crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::ZwLoad(
+                    RetainedZwLoad { outcome: pending, source,
+                        driver_object_path: spec.driver_object_path, _reservation }));
+            return None;
+        }
     };
     // DriverEntry (or a reinitialization callback) is still running: this lane stays parked,
     // and the load's own finish replies with its true status. The reservation stays held.
     let step = PendingZwLoad {
         rest: pending.rest, source, driver_object_path: spec.driver_object_path,
-        _reservation,
+        _reservation, quarantine: Some(continuation_quarantine),
     };
     match pending.kept.register(slot, crate::driver_launch::ServiceStep::ZwLoadDriver(step)) {
         // The reply this returns is intercepted and never sent.
-        Ok(()) => nt_status::NtStatus::PENDING.raw(),
-        Err((uncertain, step)) => step.complete(uncertain).words[0] as u32 as i32,
+        crate::driver_launch::component_scheduler::service_continuation::ServiceRegistration::Registered =>
+            Some(nt_status::NtStatus::PENDING.raw()),
+        crate::driver_launch::component_scheduler::service_continuation::ServiceRegistration::Refused(uncertain, step) => {
+            quarantine.publish(channel,
+                crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::RefusedStep(step, uncertain));
+            None
+        }
+        crate::driver_launch::component_scheduler::service_continuation::ServiceRegistration::WallUnregistered(kept, step) => {
+            quarantine.publish(channel,
+                crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::Kept(kept, step));
+            None
+        }
     }
 }
 
@@ -237,19 +300,43 @@ struct SourceCall {
     reply_cap: u64,
 }
 
-unsafe fn finish_load(
-    source: SourceCall, driver_object_path: &str,
-    outcome: Result<DriverComponent, nt_status::NtStatus>,
-) -> i32 {
-    if !source_reply_unchanged(&source.channel, source.instance_index, source.route,
-        source.dispatch, source.reply_cap)
-    {
-        panic!("ZwLoadDriver source Reply or dispatch changed during nested launch");
-    }
-    match outcome {
-        Ok(loaded) if driver_id_by_name(driver_object_path) == Some(loaded.driver_id) => 0,
-        Ok(_) => panic!("ZwLoadDriver succeeded without publishing exact driver identity"),
-        Err(status) => status.raw(),
+/// An entered root-turn load from Zw that could not be attached to the source lane.
+/// Its source Reply and transition reservation stay owned by a pre-entry quarantine slot.
+pub(crate) struct RetainedZwLoad {
+    outcome: DriverLoad,
+    source: SourceCall,
+    driver_object_path: alloc::string::String,
+    _reservation: DriverTransitionReservation,
+}
+
+/// The analogous retained unload, including its exact source and transition reservation.
+pub(crate) struct RetainedZwUnload {
+    outcome: DriverUnload,
+    source: SourceCall,
+    _reservation: DriverTransitionReservation,
+}
+
+impl RetainedZwLoad {
+    /// Release a terminal result only while its original source and published driver are
+    /// still exact. A failed proof returns every owner to the caller's pre-entry fence.
+    unsafe fn try_finish(self) -> Result<i32, Self> {
+        let source = self.source;
+        let source_current = source_reply_unchanged(&source.channel, source.instance_index,
+            source.route, source.dispatch, source.reply_cap);
+        let publication_exact = match &self.outcome {
+            DriverLoad::Done(Ok(loaded)) =>
+                driver_id_by_name(&self.driver_object_path) == Some(loaded.driver_id),
+            DriverLoad::Done(Err(_)) => true,
+            _ => false,
+        };
+        let owner = nt_component_suspension::gate_terminal_reply(
+            self, source_current, publication_exact,
+        )?;
+        match owner {
+            Self { outcome: DriverLoad::Done(Ok(_)), .. } => Ok(0),
+            Self { outcome: DriverLoad::Done(Err(status)), .. } => Ok(status.raw()),
+            owner => Err(owner),
+        }
     }
 }
 
@@ -259,25 +346,131 @@ pub(crate) struct PendingZwLoad {
     source: SourceCall,
     driver_object_path: alloc::string::String,
     _reservation: DriverTransitionReservation,
+    quarantine: Option<crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineSlot>,
+}
+
+/// A true load result with a still-parked source. The registered no-pump tail owns it
+/// until the source envelope is intercepted and its parent can be restored.
+pub(crate) struct PendingZwLoadTerminal {
+    result: Result<DriverComponent, nt_status::NtStatus>,
+    source: PendingZwLoadSource,
+}
+
+pub(crate) struct PendingZwLoadSource {
+    source: SourceCall,
+    driver_object_path: alloc::string::String,
+    _reservation: DriverTransitionReservation,
+    quarantine: Option<crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineSlot>,
+}
+
+impl PendingZwLoadSource {
+    /// Keep a second parked parent and the load's true result with the original source Reply.
+    /// The enclosing service row also fences its own intercepted envelope.
+    pub(crate) unsafe fn quarantine_terminal(
+        mut self, terminal: PendingDriverLoadTerminal,
+    ) -> Result<(), (PendingDriverLoadTerminal, Self)> {
+        let Some(slot) = self.quarantine.take() else { return Err((terminal, self)) };
+        slot.publish_captured(
+            crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::ZwLoad(
+                RetainedZwLoad {
+                    outcome: DriverLoad::TerminalWithParent(terminal),
+                    source: self.source, driver_object_path: self.driver_object_path,
+                    _reservation: self._reservation,
+                }));
+        Ok(())
+    }
+}
+
+impl PendingZwLoadTerminal {
+    pub(crate) unsafe fn finish(self) -> Result<i32, Self> {
+        let source = self.source.source;
+        let source_current = source_reply_unchanged(&source.channel, source.instance_index,
+            source.route, source.dispatch, source.reply_cap);
+        let publication_exact = match &self.result {
+            Ok(loaded) => driver_id_by_name(&self.source.driver_object_path)
+                == Some(loaded.driver_id),
+            Err(_) => true,
+        };
+        let terminal = nt_component_suspension::gate_terminal_reply(
+            self, source_current, publication_exact,
+        )?;
+        Ok(match terminal.result { Ok(_) => 0, Err(status) => status.raw() })
+    }
 }
 
 /// A load step's next act after its kept pump returned.
 pub(crate) enum ZwLoadRun {
     Reply(i32),
+    /// The exact source or publication changed after DriverEntry. The pre-entry slot now
+    /// owns the completed load and original Reply; the service row keeps its envelope.
+    Quarantined,
     /// Another pump of the same load stopped unfinished; it continues the same parked lane.
     Kept(crate::driver_launch::component_scheduler::service_continuation::KeptPump, PendingZwLoad),
+    /// A nested parent still owns this true result. The enclosing service row must fence
+    /// its original Reply while this second parent remains parked.
+    Terminal(PendingDriverLoadTerminal, PendingZwLoadSource),
 }
 
 impl PendingZwLoad {
+    /// A continuing row already owns the source Reply. Fence a refused next pump in the
+    /// pre-entry slot instead of recursively running this same semantic step on uncertainty.
+    pub(crate) unsafe fn quarantine_refused(
+        mut self, uncertain: crate::spawn_hosts::PumpResult,
+    ) -> Result<(), (crate::spawn_hosts::PumpResult, crate::driver_launch::ServiceStep)> {
+        let Some(slot) = self.quarantine.take() else {
+            return Err((uncertain, crate::driver_launch::ServiceStep::ZwLoadDriver(self)));
+        };
+        slot.publish_captured(
+            crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::RefusedStep(
+                crate::driver_launch::ServiceStep::ZwLoadDriver(self), uncertain));
+        Ok(())
+    }
+
+    pub(crate) unsafe fn quarantine_wall(
+        mut self,
+        kept: crate::driver_launch::component_scheduler::service_continuation::KeptPump,
+    ) -> Result<(), (crate::driver_launch::component_scheduler::service_continuation::KeptPump,
+                    crate::driver_launch::ServiceStep)> {
+        let Some(slot) = self.quarantine.take() else {
+            return Err((kept, crate::driver_launch::ServiceStep::ZwLoadDriver(self)));
+        };
+        slot.publish_captured(
+            crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::Kept(
+                kept, crate::driver_launch::ServiceStep::ZwLoadDriver(self)));
+        Ok(())
+    }
+
     pub(crate) unsafe fn complete(self, pr: crate::spawn_hosts::PumpResult) -> ZwLoadRun {
         let _durable = crate::allocator::enter_durable();
-        let Self { rest, source, driver_object_path, _reservation } = self;
+        let Self { rest, source, driver_object_path, _reservation, quarantine } = self;
         match rest.finish(pr) {
-            DriverLoad::Done(outcome) =>
-                ZwLoadRun::Reply(finish_load(source, &driver_object_path, outcome)),
+            DriverLoad::Done(outcome) => {
+                let owner = RetainedZwLoad {
+                    outcome: DriverLoad::Done(outcome), source, driver_object_path, _reservation,
+                };
+                match owner.try_finish() {
+                    Ok(status) => ZwLoadRun::Reply(status),
+                    Err(owner) => {
+                        if let Some(slot) = quarantine {
+                            slot.publish_captured(
+                                crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::ZwLoad(owner));
+                        } else {
+                            print_str(b"[zw-load] terminal source slot missing; owner fenced\n");
+                            core::mem::forget(owner);
+                        }
+                        ZwLoadRun::Quarantined
+                    }
+                }
+            }
             DriverLoad::Kept(pending) => ZwLoadRun::Kept(pending.kept, Self {
-                rest: pending.rest, source, driver_object_path, _reservation,
+                rest: pending.rest, source, driver_object_path, _reservation, quarantine,
             }),
+            DriverLoad::TerminalWithParent(terminal) => ZwLoadRun::Terminal(terminal,
+                PendingZwLoadSource { source, driver_object_path, _reservation, quarantine }),
+            // A continuing service step supplies the source's parked parent. The load's
+            // next callback therefore returns Kept rather than a parentless root turn.
+            DriverLoad::Pending(_) | DriverLoad::RootTurn(_) =>
+                unreachable!("ZwLoadDriver continuation retains its source parent"),
         }
     }
 }
@@ -287,16 +480,16 @@ pub(super) unsafe fn service_unload(
     service_name: u64,
     badge: u64,
     reply_cap: u64,
-) -> i32 {
+) -> Option<i32> {
     let _durable = crate::allocator::enter_durable();
     let call = match capture_driver_call(channel, service_name, badge, reply_cap) {
         Ok(call) => call,
-        Err(status) => return status,
+        Err(status) => return Some(status),
     };
     // Hold the continuation row before DriverUnload can be entered (#420).
     let slot = match crate::driver_launch::reserve_service_slot() {
         Ok(slot) => slot,
-        Err(status) => return status,
+        Err(status) => return Some(status),
     };
     let selected = crate::live_config_driver_service_launch_spec_from_registry_path(
         &call.path,
@@ -307,34 +500,63 @@ pub(super) unsafe fn service_unload(
     }
     let spec = match selected {
         Ok(spec) => spec,
-        Err(status) => return status,
+        Err(status) => return Some(status),
     };
     let Some(target_driver_id) = driver_id_by_name(&spec.driver_object_path) else {
-        return STATUS_OBJECT_NAME_NOT_FOUND_LOCAL;
+        return Some(STATUS_OBJECT_NAME_NOT_FOUND_LOCAL);
     };
     if instance_by_driver_id(target_driver_id).is_some_and(|(index, _)| index == call.instance_index) {
-        return nt_status::NtStatus::DEVICE_BUSY.raw();
+        return Some(nt_status::NtStatus::DEVICE_BUSY.raw());
     }
     let _reservation = match DriverTransitionReservation::acquire(&spec.driver_object_path) {
         Ok(reservation) => reservation,
-        Err(status) => return status,
+        Err(status) => return Some(status),
+    };
+    let quarantine = match crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineSlot::reserve(
+        channel, reply_cap,
+    ) {
+        Ok(slot) => slot,
+        Err(status) => return Some(status),
+    };
+    let source = SourceCall {
+        channel: *channel, instance_index: call.instance_index, route: call.route,
+        dispatch: call.dispatch, reply_cap,
     };
     let outcome = begin_driver_unload(&spec.driver_object_path);
     if !source_reply_unchanged(channel, call.instance_index, call.route, call.dispatch, reply_cap) {
-        panic!("ZwUnloadDriver source Reply or dispatch changed during nested unload");
+        quarantine.publish(channel,
+            crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::ZwUnload(
+                RetainedZwUnload { outcome, source, _reservation }));
+        return None;
     }
     let pending = match outcome {
-        DriverUnload::Done(Ok(())) => return 0,
-        DriverUnload::Done(Err(status)) => return status.raw(),
+        DriverUnload::Done(Ok(())) => return Some(0),
+        DriverUnload::Done(Err(status)) => return Some(status.raw()),
         DriverUnload::Kept(pending) => pending,
+        pending @ DriverUnload::RootTurn(_) => {
+            quarantine.publish(channel,
+                crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::ZwUnload(
+                    RetainedZwUnload { outcome: pending, source, _reservation }));
+            return None;
+        }
     };
     // DriverUnload is still running: this lane stays parked, and the stop's finish replies
     // with the true status. The reservation stays held until then.
     let step = PendingZwUnload { finish: pending.finish, _reservation: _reservation };
     match pending.kept.register(slot, crate::driver_launch::ServiceStep::ZwUnloadDriver(step)) {
         // The reply this returns is intercepted and never sent.
-        Ok(()) => nt_status::NtStatus::PENDING.raw(),
-        Err((uncertain, step)) => step.complete(uncertain).words[0] as u32 as i32,
+        crate::driver_launch::component_scheduler::service_continuation::ServiceRegistration::Registered =>
+            Some(nt_status::NtStatus::PENDING.raw()),
+        crate::driver_launch::component_scheduler::service_continuation::ServiceRegistration::Refused(uncertain, step) => {
+            quarantine.publish(channel,
+                crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::RefusedStep(step, uncertain));
+            None
+        }
+        crate::driver_launch::component_scheduler::service_continuation::ServiceRegistration::WallUnregistered(kept, step) => {
+            quarantine.publish(channel,
+                crate::driver_launch::component_scheduler::service_continuation::SourceQuarantineOwner::Kept(kept, step));
+            None
+        }
     }
 }
 

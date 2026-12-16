@@ -20,7 +20,7 @@ fn labelled_provider_wait_captures_a_validated_full_request_in_the_pump_result()
     let labelled_call = &pump[start..end];
     assert!(labelled_call.contains("ProviderWaitRequest")
         && labelled_call.contains(".validate()")
-        && labelled_call.contains("outcome.provider_wait_request = Some("),
+        && labelled_call.contains("outcome.exclusive_stop = PumpExclusivePayload::ProviderWait(request)"),
         "capture and validate the complete request at its exact provider wait Call");
 
     let outcome = pump.split_once("struct PumpLoopOutcome {")
@@ -29,8 +29,10 @@ fn labelled_provider_wait_captures_a_validated_full_request_in_the_pump_result()
     let result = pump.split_once("pub(crate) struct PumpResult {")
         .and_then(|(_, rest)| rest.split_once("\n}").map(|(body, _)| body))
         .expect("retained pump result exists");
-    assert!(outcome.contains("provider_wait_request: Option<nt_provider_wait::ProviderWaitRequest>")
-        && result.contains("provider_wait_request: Option<nt_provider_wait::ProviderWaitRequest>"),
+    assert!(outcome.contains("exclusive_stop: PumpExclusivePayload")
+        && result.contains("exclusive_stop: PumpExclusivePayload")
+        && pump.contains("nt_user_host::pump_exclusive_stop::PumpExclusiveStop<")
+        && pump.contains("exclusive_stop: outcome.exclusive_stop"),
         "the labelled request must survive the pump return as a typed retained value");
 }
 

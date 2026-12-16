@@ -4469,6 +4469,9 @@ impl ExecNtHandler {
         write_field!(pending_file_io_wait, false);
         write_field!(pending_file_io_reservation, None);
         write_field!(pending_driver_starts, driver_starts.pending);
+        write_field!(pending_start_driver_loads, alloc::vec::Vec::new());
+        write_field!(boot_launch_controller, driver_starts.launch);
+        write_field!(pending_critical_child_loads, alloc::vec::Vec::new());
         write_field!(
             pnp_start_device_calls,
             nt_pnp_manager::StartDeviceCallLedger::new()
@@ -4476,6 +4479,8 @@ impl ExecNtHandler {
         write_field!(boot_driver_start_reports, driver_starts.reports);
         write_field!(native_driver_load_report, NativeDriverLoadReport::default());
         write_field!(pending_driver_start_transfer, None);
+        write_field!(pending_driver_start_entering, false);
+        write_field!(pending_native_driver_wall_transfer, None);
         write_field!(
             pending_pnp_operations,
             nt_driver_start::PendingOperationTable::with_capacity(4)
@@ -7337,7 +7342,9 @@ impl ExecNtHandler {
         self.native_driver_load_report.load_calls =
             self.native_driver_load_report.load_calls.saturating_add(1);
         let status = self.nt_load_driver_inner(service_name_ustr);
-        self.native_driver_load_report.record_terminal(status);
+        if self.pending_native_driver_wall_transfer.is_none() {
+            self.native_driver_load_report.record_terminal(status);
+        }
         status
     }
 
@@ -7373,15 +7380,31 @@ impl ExecNtHandler {
             Ok(caller) => caller,
             Err(status) => return status,
         };
-        match driver_launch::load_driver(
+        let Some(prepared) = native_driver_wall_transfer::PreparedNativeDriverWall::before_native(self)
+        else { return STATUS_INSUFFICIENT_RESOURCES };
+        let load = driver_launch::begin_load_driver(
             &fs,
             &spec.image_path,
             spec.class,
             &spec.driver_object_path,
             caller,
-        ) {
-            Ok(_) => nt_status::NtStatus::SUCCESS.raw() as u32,
-            Err(status) => status.raw() as u32,
+        );
+        match driver_launch::PendingDriverOperation::try_load(load) {
+            Ok(owner) => {
+                self.pending_native_driver_wall_transfer = Some(prepared.into_transfer(
+                    native_driver_wall_transfer::NativeDriverCallKind::Load, owner,
+                ));
+                nt_status::NtStatus::PENDING.raw() as u32
+            }
+            Err(result) => {
+                if !prepared.cancel_no_wall() {
+                    print_str(b"[native-driver-wall] finished load retained a Reply spare\n");
+                }
+                match result {
+                    Ok(_) => nt_status::NtStatus::SUCCESS.raw() as u32,
+                    Err(status) => status.raw() as u32,
+                }
+            }
         }
     }
 
@@ -7412,9 +7435,25 @@ impl ExecNtHandler {
                 return nt_status::NtStatus::DEVICE_BUSY.raw() as u32;
             }
         }
-        match driver_launch::unload_driver_by_name(&driver_object_path) {
-            Ok(()) => 0,
-            Err(status) => status.raw() as u32,
+        let Some(prepared) = native_driver_wall_transfer::PreparedNativeDriverWall::before_native(self)
+        else { return STATUS_INSUFFICIENT_RESOURCES };
+        let unload = driver_launch::begin_driver_unload(&driver_object_path);
+        match driver_launch::PendingDriverOperation::try_unload(unload) {
+            Ok(owner) => {
+                self.pending_native_driver_wall_transfer = Some(prepared.into_transfer(
+                    native_driver_wall_transfer::NativeDriverCallKind::Unload, owner,
+                ));
+                nt_status::NtStatus::PENDING.raw() as u32
+            }
+            Err(result) => {
+                if !prepared.cancel_no_wall() {
+                    print_str(b"[native-driver-wall] finished unload retained a Reply spare\n");
+                }
+                match result {
+                    Ok(()) => 0,
+                    Err(status) => status.raw() as u32,
+                }
+            }
         }
     }
 
@@ -19810,7 +19849,100 @@ impl ExecNtHandler {
         }
     }
 
+    /// The slot is made visible as Reserved before native entry. A nested StartDevice cannot
+    /// reuse it even if DriverEntry reenters this handler before the outer call returns.
+    fn reserve_start_driver_load_slot(&mut self) -> Option<usize> {
+        if let Some((index, slot)) = self.pending_start_driver_loads.iter_mut().enumerate()
+            .find(|(_, slot)| matches!(slot, StartDriverLoadSlot::Vacant))
+        {
+            *slot = StartDriverLoadSlot::before_native()?;
+            return Some(index);
+        }
+        self.pending_start_driver_loads.try_reserve(1).ok()?;
+        let reserved = StartDriverLoadSlot::before_native()?;
+        let index = self.pending_start_driver_loads.len();
+        self.pending_start_driver_loads.push(reserved);
+        Some(index)
+    }
+
+    /// A true synchronous terminal can use the original Reply only after its unused spare was
+    /// cancelled. If cancellation refuses, transfer the exact terminal instead of losing it.
+    unsafe fn finish_start_reply(
+        &mut self, slot: usize, request: nt_pnp_manager::StartDeviceRequestIdentity,
+        reply: PendingStartSyscallReply, status: u32,
+    ) -> u32 {
+        self.pending_driver_start_entering = false;
+        match reply.cancel_unused() {
+            Ok(()) => {
+                self.pending_start_driver_loads[slot] = StartDriverLoadSlot::Vacant;
+                status
+            }
+            Err(reply) => {
+                let mut reply = reply;
+                if self.pnp_start_device_reply_tail == Some(request) {
+                    self.pnp_start_device_reply_tail = None;
+                } else {
+                    // The completed ledger row and the syscall tail disagree about caller.
+                    // Retain the original Reply but do not deliver status to another thread.
+                    reply.send_attempted = true;
+                }
+                self.pending_driver_start_transfer = Some(PendingDriverStartTransfer::Terminal {
+                    slot, status, request: Some(request), reply,
+                });
+                nt_status::NtStatus::PENDING.raw() as u32
+            }
+        }
+    }
+
+    unsafe fn fence_start_cancel_refusal(
+        &mut self,
+        slot: usize,
+        reservation: nt_driver_start::PendingOperationReservation,
+        batch: Option<OwnedHostedPnpStartBatch>,
+        status: u32,
+        request: nt_pnp_manager::StartDeviceRequestIdentity,
+        mut reply: PendingStartSyscallReply,
+    ) -> u32 {
+        let request = if self.pnp_start_device_calls.mark_pending(request).is_ok() {
+            Some(request)
+        } else {
+            reply.send_attempted = true;
+            None
+        };
+        self.pending_driver_start_transfer = Some(PendingDriverStartTransfer::CancelTerminal {
+            slot, reservation, batch, status, request, reply,
+        });
+        self.pending_driver_start_entering = false;
+        nt_status::NtStatus::PENDING.raw() as u32
+    }
+
+    unsafe fn fence_start_missing_evidence(
+        &mut self,
+        slot: usize,
+        reservation: Option<nt_driver_start::PendingOperationReservation>,
+        batch: OwnedHostedPnpStartBatch,
+        status: u32,
+        request: nt_pnp_manager::StartDeviceRequestIdentity,
+        mut reply: PendingStartSyscallReply,
+    ) -> u32 {
+        let request = if self.pnp_start_device_calls.mark_pending(request).is_ok() {
+            Some(request)
+        } else {
+            reply.send_attempted = true;
+            None
+        };
+        self.pending_driver_start_transfer = Some(PendingDriverStartTransfer::EvidenceMissing {
+            slot, reservation, batch, status, request, reply,
+        });
+        self.pending_driver_start_entering = false;
+        nt_status::NtStatus::PENDING.raw() as u32
+    }
+
+    #[inline(never)]
     unsafe fn pnp_control_start_device(&mut self, buffer: u64, buffer_len: usize) -> u32 {
+        if self.pending_driver_start_entering || self.pending_driver_start_transfer.is_some() {
+            return nt_status::NtStatus::DEVICE_BUSY.raw() as u32;
+        }
         if buffer == 0 || buffer_len < PNP_CONTROL_DEVICE_CONTROL_LEN {
             return STATUS_INVALID_PARAMETER;
         }
@@ -19918,16 +20050,81 @@ impl ExecNtHandler {
             Ok(reservation) => reservation,
             Err(_) => no_start_irp!(STATUS_INSUFFICIENT_RESOURCES),
         };
+        let slot = match self.reserve_start_driver_load_slot() {
+            Some(slot) => slot,
+            None => {
+                let _ = self.pending_driver_starts.cancel(reservation);
+                no_start_irp!(STATUS_INSUFFICIENT_RESOURCES);
+            }
+        };
+        let mut reply = match PendingStartSyscallReply::before_native(self, slot) {
+            Some(reply) => reply,
+            None => {
+                self.pending_start_driver_loads[slot] = StartDriverLoadSlot::Vacant;
+                let _ = self.pending_driver_starts.cancel(reservation);
+                no_start_irp!(STATUS_INSUFFICIENT_RESOURCES);
+            }
+        };
+        self.pending_driver_start_entering = true;
+        if reply.pre_entry_selector_mismatch {
+            // The Reply selector changed during pure preflight. DriverEntry has not run.
+            // Keep the lease and exact original Reply in a root row; a normal syscall
+            // return here could answer whichever Call now owns the selected cap.
+            let status = STATUS_INSUFFICIENT_RESOURCES;
+            if self.pending_driver_starts.cancel(reservation).is_err() {
+                return self.fence_start_cancel_refusal(
+                    slot, reservation, None, status, request, reply,
+                );
+            }
+            if self.pnp_start_device_calls.mark_pending(request).is_err() {
+                reply.send_attempted = true;
+            }
+            if self.pnp_start_device_calls
+                .complete_without_start_irp(request, status).is_err()
+            {
+                reply.send_attempted = true;
+            }
+            self.pending_driver_start_transfer = Some(PendingDriverStartTransfer::Terminal {
+                slot, status, request: Some(request), reply,
+            });
+            self.pending_driver_start_entering = false;
+            return nt_status::NtStatus::PENDING.raw() as u32;
+        }
+        self.pnp_drive_start_after_preflight(
+            &instance, spec, caller, reservation, slot, request, reply,
+        )
+    }
+
+    #[inline(never)]
+    unsafe fn pnp_drive_start_after_preflight(
+        &mut self,
+        instance: &str,
+        spec: DriverServiceLaunchSpec,
+        caller: nt_process::native_handle::NativeHandleCaller,
+        reservation: nt_driver_start::PendingOperationReservation,
+        slot: usize,
+        request: nt_pnp_manager::StartDeviceRequestIdentity,
+        mut reply: PendingStartSyscallReply,
+    ) -> u32 {
+        macro_rules! finish_without_start {
+            ($status:expr) => {{
+                let status = $status;
+                if self.pending_driver_starts.cancel(reservation).is_err() {
+                    return self.fence_start_cancel_refusal(
+                        slot, reservation, None, status, request, reply,
+                    );
+                }
+                let completed = self.pnp_complete_start_without_irp(request, status);
+                return self.finish_start_reply(slot, request, reply, completed);
+            }};
+        }
 
         let (driver_id, ready_for_pnp) =
             match driver_launch::loaded_driver_pnp_start_context(&spec.driver_object_path) {
                 Some(context) => context,
                 None => {
                     if driver_launch::driver_id_by_name(&spec.driver_object_path).is_some() {
-                        self.pending_driver_starts
-                            .cancel(reservation)
-                            .expect("unusable PnP route lost its START reservation");
-                        no_start_irp!(STATUS_DEVICE_NOT_READY);
+                        finish_without_start!(STATUS_DEVICE_NOT_READY);
                     }
                     print_str(b"[pnp-start] ensure-load instance=");
                     print_str(instance.as_bytes());
@@ -19936,98 +20133,101 @@ impl ExecNtHandler {
                     print_str(b" driver=");
                     print_str(spec.driver_object_path.as_bytes());
                     print_str(b"\n");
-                    let load_status = match exec_fs() {
-                        Some(fs) => match driver_launch::load_driver(
-                            &fs,
-                            &spec.image_path,
-                            spec.class,
-                            &spec.driver_object_path,
-                            caller,
-                        ) {
-                            Ok(_) => 0,
-                            Err(status) => status.raw() as u32,
-                        },
-                        None => STATUS_OBJECT_NAME_NOT_FOUND,
+                    let Some(fs) = exec_fs() else {
+                        finish_without_start!(STATUS_OBJECT_NAME_NOT_FOUND);
                     };
-                    if load_status != 0 {
-                        self.pending_driver_starts
-                            .cancel(reservation)
-                            .expect("failed driver load lost its START reservation");
-                        no_start_irp!(load_status);
+                    let load = driver_launch::begin_load_driver(
+                        &fs, &spec.image_path, spec.class, &spec.driver_object_path, caller,
+                    );
+                    match driver_launch::PendingDriverOperation::try_load(load) {
+                        Ok(operation) => {
+                            let owned_request = if self.pnp_start_device_calls.mark_pending(request)
+                                .is_ok() { Some(request) } else {
+                                // The native load has entered. Retain it and the bound Reply,
+                                // but withhold delivery if the ledger lost this exact request.
+                                reply.send_attempted = true;
+                                None
+                            };
+                            self.pending_driver_start_transfer = Some(
+                                PendingDriverStartTransfer::Loading {
+                                    slot, operation, spec, reservation,
+                                    request: owned_request, reply,
+                                },
+                            );
+                            self.pending_driver_start_entering = false;
+                            return nt_status::NtStatus::PENDING.raw() as u32;
+                        }
+                        Err(Err(status)) => finish_without_start!(status.raw() as u32),
+                        Err(Ok(loaded)) => {
+                            if driver_launch::loaded_driver_pnp_start_context(
+                                &spec.driver_object_path)
+                                .is_none_or(|context| context.0 != loaded.driver_id)
+                            {
+                                finish_without_start!(STATUS_DEVICE_NOT_READY);
+                            }
+                        }
                     }
                     let Some(context) =
                         driver_launch::loaded_driver_pnp_start_context(&spec.driver_object_path)
                     else {
-                        self.pending_driver_starts
-                            .cancel(reservation)
-                            .expect("unpublished driver load lost its START reservation");
-                        no_start_irp!(STATUS_UNSUCCESSFUL);
+                        finish_without_start!(STATUS_DEVICE_NOT_READY);
                     };
                     context
                 }
             };
         if !ready_for_pnp {
-            self.pending_driver_starts
-                .cancel(reservation)
-                .expect("non-PnP driver lost its START reservation");
-            no_start_irp!(STATUS_DEVICE_NOT_READY);
+            finish_without_start!(STATUS_DEVICE_NOT_READY);
         }
 
-        let mut batch = OwnedHostedPnpStartBatch::new_for_driver(
-            driver_id,
-            ready_for_pnp,
-            spec,
-            HostedPnpStartOptions::demand_start(),
+        self.pnp_drive_loaded_start_batch(
+            driver_id, ready_for_pnp, spec, reservation, slot, request, reply,
+        )
+    }
+
+    #[inline(never)]
+    unsafe fn pnp_drive_loaded_start_batch(
+        &mut self,
+        driver_id: u64,
+        ready_for_pnp: bool,
+        spec: DriverServiceLaunchSpec,
+        reservation: nt_driver_start::PendingOperationReservation,
+        slot: usize,
+        request: nt_pnp_manager::StartDeviceRequestIdentity,
+        mut reply: PendingStartSyscallReply,
+    ) -> u32 {
+        let Some(buffer) = self.pending_start_driver_loads.get_mut(slot)
+            .and_then(StartDriverLoadSlot::take_reserved) else {
+            if self.pending_driver_starts.cancel(reservation).is_err() {
+                return self.fence_start_cancel_refusal(
+                    slot, reservation, None,
+                    nt_status::NtStatus::DEVICE_BUSY.raw() as u32, request, reply,
+                );
+            }
+            let status = self.pnp_complete_start_without_irp(
+                request, nt_status::NtStatus::DEVICE_BUSY.raw() as u32,
+            );
+            return self.finish_start_reply(slot, request, reply, status);
+        };
+        let owned_request = if self.pnp_start_device_calls.mark_pending(request).is_ok() {
+            Some(request)
+        } else {
+            reply.send_attempted = true;
+            None
+        };
+        self.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
+            buffer,
+            PendingStartDriverLoad::BatchDriving {
+                batch: OwnedHostedPnpStartBatch::new_for_driver(
+                    driver_id, ready_for_pnp, spec, HostedPnpStartOptions::demand_start(),
+                ),
+                reservation,
+                request: owned_request,
+                reply,
+            },
         );
-        match batch.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
-            OwnedHostedPnpStartProgress::AwaitingCompletion => {
-                self.pnp_start_device_calls
-                    .mark_pending(request)
-                    .expect("parked StartDevice request lost its synchronous owner");
-                self.pending_driver_start_transfer = Some(PendingDriverStartTransfer {
-                    batch,
-                    reservation,
-                    request,
-                });
-                nt_status::NtStatus::PENDING.raw() as u32
-            }
-            OwnedHostedPnpStartProgress::Complete(result) => {
-                self.pending_driver_starts
-                    .cancel(reservation)
-                    .expect("synchronous live START lost its reservation");
-                let status = match result {
-                    Ok(_) => 0,
-                    Err(failure) => failure.status.raw() as u32,
-                };
-                let evidence = batch
-                    .take_single_start_evidence()
-                    .expect("live StartDevice batch did not own exactly one devnode");
-                self.pnp_complete_start_evidence(request, evidence, status, false)
-            }
-            OwnedHostedPnpStartProgress::OwnershipLost(failure) => {
-                let status = failure.status.raw() as u32;
-                let evidence = batch
-                    .take_single_start_evidence()
-                    .expect("lost live StartDevice batch did not own exactly one devnode");
-                self.pnp_complete_start_evidence(request, evidence, status, true);
-                self.pending_driver_starts
-                    .publish(
-                        reservation,
-                        PendingDriverStart {
-                            batch,
-                            reservation,
-                            bootstrap_predecessors: alloc::vec::Vec::new(),
-                            owner: PendingDriverStartOwner::User {
-                                request: None,
-                                reply: None,
-                            },
-                            observed_wait_stage: None,
-                        },
-                    )
-                    .expect("indeterminate user START rejected its barrier owner");
-                status
-            }
-        }
+        self.pending_driver_start_transfer = Some(PendingDriverStartTransfer::ExistingSlot { slot });
+        self.pending_driver_start_entering = false;
+        nt_status::NtStatus::PENDING.raw() as u32
     }
 
     unsafe fn pnp_begin_rebalance(

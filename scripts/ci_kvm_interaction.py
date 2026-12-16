@@ -967,6 +967,34 @@ class InteractionRunner:
                 raise RuntimeError("foreground checks changed captured frame")
             if cleared.fatal or menu.fatal:
                 raise RuntimeError(cleared.error or menu.error or "foreground clearance proof failed")
+            if step.name == "command-prompt" and self.acted:
+                # APPLAUNCH's console may remain behind the newly opened
+                # requested shell. The exact ready prompt is stronger proof
+                # than clearing every pixel of that older window.
+                ready = self.checks[step.name](frame)
+                self._require_exact_target_frame(ready, frame, "requested shell")
+                if ready.image_sha256 != cleared.image_sha256:
+                    raise RuntimeError("requested shell proof changed captured frame")
+                if ready.fatal:
+                    raise RuntimeError(ready.error or "requested shell proof failed")
+                if ready.passed and ready.image_sha256 != source_sha:
+                    self.checkpoints[step.name] = ready
+                    self._record({"event": "foreground-target-ready", "step": self.index + 1,
+                                  "file": frame, "image_sha256": ready.image_sha256,
+                                  "source_sha256": source_sha})
+                    self._record({"event": "checkpoint", "step": self.index + 1,
+                                  "name": step.name, "passed": True, "error": "",
+                                  "ocr_text": ready.ocr_text,
+                                  "image_sha256": ready.image_sha256,
+                                  "attempt": self._foreground_transient_probes,
+                                  "ready_after_seconds": round(captured_at - self.step_started_at, 2),
+                                  "file": frame})
+                    self._pending_foreground_transient = None
+                    self._search_focus_retry_deadline = None
+                    self.index += 1
+                    self.acted = False
+                    self.next_at = captured_at
+                    return frame
             title_present = START_CONSOLE_TITLE.search(menu.ocr_text) is not None
             passed = cleared.passed and not title_present
             self._record({"event": "foreground-transient", "step": self.index + 1,

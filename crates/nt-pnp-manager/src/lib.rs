@@ -641,6 +641,14 @@ impl StartDeviceCallLedger {
         Ok(())
     }
 
+    /// Pure preflight before moving a canonical START receipt out of its batch. A refusal
+    /// leaves that receipt with the native owner, so the caller can fence the whole batch.
+    pub fn can_complete(&self, identity: StartDeviceRequestIdentity) -> bool {
+        self.active.iter().any(|request| {
+            request.identity == identity && request.completion.is_none()
+        })
+    }
+
     fn complete(
         &mut self,
         identity: StartDeviceRequestIdentity,
@@ -4786,5 +4794,18 @@ mod tests {
         assert_eq!(ledger.result_for_reply(old), None);
         assert_eq!(ledger.record_reply(old, 0xc000_000e, true), Err(StartDeviceLedgerError::UnknownRequest));
         assert_eq!(ledger.terminal_by_identity(current).unwrap().instance_id(), r"PCI\VEN_2222\0002");
+    }
+
+    #[test]
+    fn start_device_completion_preflight_preserves_evidence_on_refusal() {
+        let mut ledger = StartDeviceCallLedger::new();
+        let request = ledger.begin(r"PCI\PREFLIGHT\0001").unwrap();
+        let other = StartDeviceRequestIdentity { sequence: request.sequence() + 1 };
+        assert!(ledger.can_complete(request));
+        assert!(!ledger.can_complete(other));
+        ledger.complete_without_start_irp(request, 0xc000_0001).unwrap();
+        assert!(!ledger.can_complete(request));
+        ledger.record_reply(request, 0xc000_0001, true).unwrap();
+        assert!(!ledger.can_complete(request));
     }
 }

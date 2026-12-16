@@ -14,7 +14,14 @@ fn retained_provider_mutation_reschedules_after_a_progressing_bounded_sweep() {
     let wake = pass.find("if progressed && crate::registry_mutation_work::wake_due(").unwrap();
     assert!(pass[wake..].trim_start_matches(|c| c != '{')
         .starts_with("{\n        return NestedRootProgress::Progressed;"));
-    assert!(pump.contains("NestedRootProgress::Progressed => continue,"));
+    let progressed = pump
+        .split_once("NestedRootProgress::Progressed => {")
+        .expect("progressing nested-root arm")
+        .1
+        .split_once("NestedRootProgress::Idle =>")
+        .expect("following idle arm")
+        .0;
+    assert!(progressed.contains("continue;"));
 }
 
 #[test]

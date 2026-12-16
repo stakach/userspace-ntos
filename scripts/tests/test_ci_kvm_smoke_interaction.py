@@ -1655,6 +1655,66 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                                 and receipt.get("name") == "command-prompt-search"
                                 and receipt.get("passed")), launch)
 
+    @unittest.skipUnless(shutil.which("tesseract"), "requires screenshot OCR")
+    def test_requested_shell_can_open_over_older_launch_console(self):
+        # KVM 49670491679 boot 2: the APPLAUNCH console stayed behind the
+        # requested ready shell. Waiting for every old console pixel to clear
+        # exhausted 180 seconds despite a new, exact ready-prompt frame.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "foreground_console_overlapped_49670491679")
+        digests = {
+            "source": "c14e8796317545946dc6f1f6b1c45575999ed5ed900d350ef3ff5d0a99052016",
+            "ready": "6086ceadaf153523f49e6edb43ad7fd742fcd07246f6543f66be0086961227e8",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for label, digest in digests.items():
+                frame = root / f"{label}.ppm"
+                frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
+            self.assertFalse(prove_ready_prompt(root / "source.ppm").passed)
+            self.assertTrue(prove_ready_prompt(root / "ready.ppm").passed)
+            self.assertFalse(prove_foreground_console_cleared(
+                root / "source.ppm", digests["source"], root / "ready.ppm").passed)
+
+            captured = []
+            inputs = []
+            clock = [10.0]
+            surfaces = iter(("source", "ready"))
+            def capture(name):
+                captured.append(name)
+                (root / name).write_bytes((root / f"{next(surfaces)}.ppm").read_bytes())
+
+            script = load_script(DEFAULT_SCRIPT)
+            runner = InteractionRunner(
+                script, inputs.append, capture, root / "interaction.jsonl",
+                clock=lambda: clock[0],
+                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                        "command-prompt": lambda name: prove_ready_prompt(root / name),
+                        "foreground-console-cleared": lambda before, digest, after:
+                            prove_foreground_console_cleared(root / before, digest, root / after)})
+            runner.arm(0)
+            runner.index = next(i for i, step in enumerate(script.steps)
+                                if step.name == "command-prompt")
+            runner.acted = True  # The verified result click was already sent.
+            runner.step_started_at, runner.step_deadline, runner.next_at = 0, 120, 10
+            runner._foreground_transient_used = True
+            runner._pending_foreground_transient = (
+                "source.ppm", digests["source"], 180, runner.index)
+            runner.advance(10)
+            self.assertIsNotNone(runner._pending_foreground_transient)
+            self.assertEqual(script.steps[runner.index].name, "command-prompt")
+            self.assertEqual(inputs, [])
+            clock[0] = runner.next_at
+            runner.advance(clock[0])
+            self.assertEqual(inputs, [], "a foreground wait must not send another click")
+            self.assertEqual(len(captured), 2)
+            self.assertIsNone(runner._pending_foreground_transient)
+            self.assertTrue(runner.checkpoints["command-prompt"].passed)
+            self.assertEqual(script.steps[runner.index].name, "ver")
+            self.assertFalse(runner.halted)
+
+
 DOCUMENT = {
     "screen": [1024, 768],
     "settle_seconds": 20,

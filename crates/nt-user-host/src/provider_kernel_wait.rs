@@ -229,7 +229,7 @@ impl KernelProviderWaitState {
 
     /// The entered frame's origin survives IRQ receive tickets and a subsequent physical wait.
     /// It is distinct from that new stopped request until the next canonical resume is claimed.
-    pub(crate) fn active_resume(&self) -> Option<KernelProviderWaitCapture> {
+    pub fn active_resume(&self) -> Option<KernelProviderWaitCapture> {
         self.active_resume
     }
 

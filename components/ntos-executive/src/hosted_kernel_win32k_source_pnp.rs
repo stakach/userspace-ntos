@@ -1354,6 +1354,25 @@ pub(super) unsafe fn nested_work_ready() -> bool {
     })
 }
 
+/// Read-only source snapshot for a bounded failed nested pass. Bits 0..4 are active,
+/// due, eligible without/with handler, and ready Work; bytes 1..3 hold row counts.
+pub(super) unsafe fn nested_probe_bits() -> u64 {
+    let captures = &*core::ptr::addr_of!(CAPTURES);
+    let work = &*core::ptr::addr_of!(WORK);
+    let executing = &*core::ptr::addr_of!(EXECUTING);
+    let work_ready = work.iter().enumerate().any(|(index, row)| {
+        !executing.contains(&index) && row.as_ref().is_some_and(|row| row.ready_for_nested_step())
+    });
+    u64::from(CAPTURE_ACTIVE.load(Ordering::Acquire))
+        | (u64::from(capture_ready(false)) << 1)
+        | (u64::from(captures.iter().any(|work| work.eligible_with_handler(false))) << 2)
+        | (u64::from(captures.iter().any(|work| work.eligible_with_handler(true))) << 3)
+        | (u64::from(work_ready) << 4)
+        | ((captures.len().min(255) as u64) << 8)
+        | ((work.len().min(255) as u64) << 16)
+        | ((executing.len().min(255) as u64) << 24)
+}
+
 pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
     redrive_capture(handler) || redrive_one(handler, true)
 }

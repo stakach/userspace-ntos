@@ -1,6 +1,6 @@
 //! A native Call dispatches only on the request captured from that exact Call (#731).
 //!
-//! The predicate itself is `nt_syscall_abi::native_call_request_admitted`, tested in that
+//! The predicate itself is `nt_syscall_abi::native_call_request_match`, tested in that
 //! crate. Pin that root's syscall admission feeds it the delivered Call as its ingress row
 //! retains it, never the live message registers alone.
 
@@ -11,16 +11,18 @@ const HOSTED: &str =
 #[test]
 fn syscall_admission_compares_the_request_with_the_delivered_row() {
     let admission = SYSCALL
-        .split_once("if native_call_transport && crate::spawn_hosts::shared_ingress::owner::runtime::with_delivered_call_message(")
+        .split_once("let native_request_match = if native_call_transport {")
         .expect("native admission reads the delivered row")
         .1
         .split_once("return ControlFlow::Break(lp.reject_hosted_ingress());")
         .unwrap()
         .0;
     assert!(admission.contains("local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,"));
+    assert!(admission.contains("with_delivered_call_message("));
     assert!(admission.contains("ev.native_ingress_request.as_ref(), call.info(), |index| call.word(index))"));
-    assert!(admission.contains(") != Some(true) {"), "a missing or ambiguous row refuses");
-    assert_eq!(SYSCALL.matches("native_call_request_admitted(").count(), 1);
+    assert!(admission.contains("!native_request_match.as_ref().is_some_and(|(result, _, _)| result.is_ok())"),
+        "a missing, ambiguous or mismatched row refuses");
+    assert_eq!(SYSCALL.matches("native_call_request_match(").count(), 1);
     assert!(!SYSCALL.contains("request.word(0) != Some(raw_external_ssn)"));
 }
 

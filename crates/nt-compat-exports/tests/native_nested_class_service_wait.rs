@@ -144,6 +144,7 @@ struct PumpResult {
 }
 impl PumpResult {
     fn receive_yield(&self) -> Option<()> { None }
+    fn provider_wait_request(&self) -> Option<()> { self.provider_wait_request }
 }
 mod win32k_glue { pub(crate) type ServiceWaitYield = super::ServiceWait; }
 #[derive(Debug)]
@@ -186,6 +187,9 @@ mod runtime {
     use super::*;
     pub fn dispatch(route: Route) -> Result<Dispatch, ()> {
         (route == Route(78601)).then_some(Dispatch { route, generation: 41 }).ok_or(())
+    }
+    pub fn current_reply(route: Route) -> Result<u64, ()> {
+        (route == Route(78601)).then_some(78782).ok_or(())
     }
     pub fn parked_service_wait_identity(
         route: Route, dispatch: Dispatch,

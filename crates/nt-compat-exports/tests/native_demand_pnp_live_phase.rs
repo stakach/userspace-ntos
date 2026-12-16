@@ -24,12 +24,12 @@ fn all_registry_pnp_launch_occurs_after_live_file_handler_registration() {
         .split("register_service_delay_drain_context(&mut nt_handler);")
         .nth(1)
         .expect("live handler registration");
-    let demand = live.find("launch_live_pnp_plans(")
+    let demand = live.find("nt_handler.boot_launch_controller.drive(")
         .expect("PnP launch in live handler phase");
     let first_receive = live.find("// Per-hosted-process state")
         .expect("first live receive setup");
     assert!(demand < first_receive,
         "PnP dependencies must load before user-mode receive begins");
-    assert!(live[demand..first_receive].contains("&[boot_system_pnp_plan, demand_pnp_plan]"),
-        "both registry PnP Start classes must use the live handler phase");
+    assert!(MAIN.contains("[system_boot_driver_plan, config_pnp_plan, config_demand_pnp_plan]"),
+        "all three registry PnP Start classes must stay in the launch controller");
 }

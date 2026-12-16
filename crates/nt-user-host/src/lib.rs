@@ -14,6 +14,9 @@ pub mod commit_release;
 pub mod named_token;
 pub mod object_wait;
 pub mod startup_wait_observation;
+pub mod service_wait_trace;
+#[cfg(test)]
+mod service_wait_trace_tests;
 pub mod startup_thread_sample;
 #[cfg(test)]
 #[path = "startup_thread_sample_tests.rs"]
@@ -47,6 +50,7 @@ mod durable_context_lease_tests;
 pub mod returned_pump_owner;
 pub mod callback_resume_owner;
 pub mod win32k_dispatch_outcome;
+pub mod pump_exclusive_stop;
 #[cfg(test)]
 mod win32k_dispatch_outcome_tests;
 #[cfg(test)]

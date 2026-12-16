@@ -250,6 +250,7 @@ pub(crate) struct OwnedHostedPnpStartBatch {
     pending_device_id: u64,
     pending_add_device: Option<PendingHostedAddDevice>,
     pending_upper_filter: Option<PendingHostedUpperFilter>,
+    pending_upper_filter_load: Option<PendingHostedUpperFilterLoad>,
     /// An AddDevice whose effect is uncertain. Its devnode has failed; the parked parent, its
     /// Reply, banks and resource plan stay here for the life of the batch row (#420).
     fenced_add_device: Option<FencedHostedAddDevice>,
@@ -297,6 +298,17 @@ struct PendingHostedFilterAdmission {
     devnode_index: usize,
     device_id: u64,
     resource_plan: PreparedHostedResourcePlan,
+}
+
+/// Function AddDevice has returned, but a registry-selected upper filter's DriverEntry still
+/// owns a native turn. Keep the exact resource lease, ordered policy and Ready cursor in this
+/// batch until that load has truly settled; no AddDevice or filter callback is replayed.
+struct PendingHostedUpperFilterLoad {
+    devnode_index: usize,
+    device_id: u64,
+    resource_plan: PreparedHostedResourcePlan,
+    resolution: Option<UpperFilterDriverResolution>,
+    resolved: Option<Result<(Option<nt_config_client::UpperFilterLaunchPlanSnapshot>, Vec<u64>), nt_status::NtStatus>>,
 }
 
 /// A no-entry refusal of the parked AddDevice's child, kept with its observation while the
@@ -410,6 +422,7 @@ impl OwnedHostedPnpStartBatch {
             pending_device_id: 0,
             pending_add_device: None,
             pending_upper_filter: None,
+            pending_upper_filter_load: None,
             fenced_add_device: None,
             connect_hung: None,
             pending_filter_admission: None,
@@ -442,6 +455,8 @@ impl OwnedHostedPnpStartBatch {
             HostedPnpWaitStage::AddDeviceConnectHung
         } else if self.pending_relations.is_some() {
             HostedPnpWaitStage::Relations
+        } else if self.pending_upper_filter_load.is_some() {
+            HostedPnpWaitStage::FilterAdmission
         } else if self.pending_add_device.is_some() || self.pending_upper_filter.is_some() {
             HostedPnpWaitStage::AddDevice
         } else if self.pending_filter_admission.is_some() {
@@ -486,6 +501,8 @@ impl OwnedHostedPnpStartBatch {
             devnode.instance_id.eq_ignore_ascii_case(instance_id)
                 && driver_launch::hosted_bus_reported_device_id(instance_id) == Some(child_pdo)
                 && [
+                    self.pending_upper_filter_load.as_ref().map(|pending|
+                        (pending.devnode_index, pending.device_id)),
                     self.pending_filter.as_ref().map(|pending| (pending.devnode_index, pending.device_id)),
                     self.pending_filter_admission.as_ref().map(|pending| (pending.devnode_index, pending.device_id)),
                     self.pending_grant_admission.as_ref().map(|pending| (pending.devnode_index, pending.device_id)),
@@ -506,14 +523,22 @@ impl OwnedHostedPnpStartBatch {
     /// The live StartDevice path owns exactly one devnode. Keep its canonical START receipt across
     /// any later initial-BusRelations wait so the outer syscall can join to the retired IRP.
     pub(crate) fn take_single_start_evidence(&mut self) -> Option<SingleStartEvidence> {
-        if self.spec.devnodes.len() == 1 {
+        let evidence_admissible = match &self.single_start_evidence {
+            SingleStartEvidence::Consumed => false,
+            SingleStartEvidence::NotDispatched => true,
+            SingleStartEvidence::Dispatched { irp_id } => *irp_id != 0,
+            SingleStartEvidence::Lifecycle { receipt } =>
+                receipt.dispatch().canonical_irp_id != 0,
+            SingleStartEvidence::OwnershipLost { irp_id, receipt } =>
+                *irp_id != 0 && receipt.as_ref().is_none_or(|receipt|
+                    receipt.dispatch().canonical_irp_id == *irp_id),
+        };
+        if self.spec.devnodes.len() == 1
+            && evidence_admissible
+        {
             let evidence = core::mem::replace(
                 &mut self.single_start_evidence,
                 SingleStartEvidence::Consumed,
-            );
-            assert!(
-                !matches!(evidence, SingleStartEvidence::Consumed),
-                "single-devnode START evidence was consumed twice"
             );
             Some(evidence)
         } else {
@@ -597,6 +622,10 @@ impl OwnedHostedPnpStartBatch {
     pub(crate) fn needs_completion_redrive(&self) -> bool {
         self.pending_add_device.is_some()
             || self.pending_upper_filter.is_some()
+            || self.pending_upper_filter_load.as_ref().is_some_and(|pending| {
+                pending.resolution.as_ref().map_or(true, |resolution|
+                    resolution.fenced_result.is_none())
+            })
             || self.pending_filter_admission.is_some()
             || self.pending_grant_admission.as_ref().is_some_and(|pending| pending.blocked_status.is_none())
             || self.pending_filter
@@ -864,6 +893,13 @@ impl OwnedHostedPnpStartBatch {
     /// driver's PDO cannot enter AddDevice before that bus reports it, so driving this row
     /// could only return `BusRelationPending` again.
     pub(crate) fn flat_root_add_device_readiness(&self) -> nt_driver_start::AddDeviceReadiness {
+        // The loaded filter may enter its own AddDevice only on the flat root turn. A pending
+        // DriverEntry remains with this batch until it settles and offers no admission.
+        if self.pending_upper_filter_load.as_ref().is_some_and(|pending|
+            matches!(pending.resolved.as_ref(), Some(Ok(_)))
+            && pending.devnode_index == self.coordinator.next_devnode()) {
+            return nt_driver_start::AddDeviceReadiness::Ready;
+        }
         if self.wait_stage() != HostedPnpWaitStage::DevnodeAdmission
             || self.coordinator.phase() != nt_driver_start::BatchPhase::Ready
         {
@@ -967,6 +1003,16 @@ impl OwnedHostedPnpStartBatch {
                     quarantined_child_step: None,
                     child_wait: nt_driver_start::AddDeviceChildWait::new(),
                     refusal,
+                });
+                return Some(OwnedHostedPnpStartProgress::AwaitingCompletion);
+            }
+            HostedPnpDevnodeProgress::UpperFilterLoadPending {
+                device_id, resource_plan, resolution,
+            } => {
+                assert!(self.pending_upper_filter_load.is_none());
+                self.pending_upper_filter_load = Some(PendingHostedUpperFilterLoad {
+                    devnode_index, device_id, resource_plan,
+                    resolution: Some(resolution), resolved: None,
                 });
                 return Some(OwnedHostedPnpStartProgress::AwaitingCompletion);
             }
@@ -1117,6 +1163,7 @@ impl OwnedHostedPnpStartBatch {
             }
             HostedPnpDevnodeProgress::AddDevicePending { .. }
             | HostedPnpDevnodeProgress::UpperFilterPending { .. }
+            | HostedPnpDevnodeProgress::UpperFilterLoadPending { .. }
             | HostedPnpDevnodeProgress::BusRelationPending { .. }
             | HostedPnpDevnodeProgress::FilterAdmissionPending { .. }
             | HostedPnpDevnodeProgress::FilterPending { .. }
@@ -1221,6 +1268,43 @@ impl OwnedHostedPnpStartBatch {
                     return outcome;
                 }
                 continue;
+            }
+            if let Some(mut pending) = self.pending_upper_filter_load.take() {
+                let devnode_index = pending.devnode_index;
+                assert_eq!(self.coordinator.next_devnode(), devnode_index);
+                let instance_id = &self.spec.devnodes[devnode_index].instance_id;
+                let resolution = match pending.resolved.take() {
+                    Some(result) => UpperFilterDriverResolutionProgress::Done(result),
+                    None => pending.resolution.take()
+                        .expect("pending upper-filter load lost its ordered plan")
+                        .drive(instance_id),
+                };
+                match resolution {
+                    UpperFilterDriverResolutionProgress::Pending(resolution) => {
+                        pending.resolution = Some(resolution);
+                        self.pending_upper_filter_load = Some(pending);
+                        return OwnedHostedPnpStartProgress::AwaitingCompletion;
+                    }
+                    UpperFilterDriverResolutionProgress::Done(Ok(result))
+                        if !flat_root_add_device_permit => {
+                        // Loading may finish on an ordinary completion turn. The filter's
+                        // AddDevice still waits for the selected flat root device-action turn.
+                        pending.resolved = Some(Ok(result));
+                        self.pending_upper_filter_load = Some(pending);
+                        return OwnedHostedPnpStartProgress::AwaitingCompletion;
+                    }
+                    complete => {
+                        flat_root_add_device_permit = false;
+                        let progress = finish_upper_filter_driver_resolution(
+                            complete, pending.device_id, pending.resource_plan,
+                            &self.spec.service_name, instance_id, self.options, &mut self.report,
+                        );
+                        if let Some(outcome) = self.apply_devnode_progress(devnode_index, progress) {
+                            return outcome;
+                        }
+                        continue;
+                    }
+                }
             }
             if let Some(refresh) = self.pending_relations {
                 if pump_before_observe {
@@ -2762,6 +2846,11 @@ enum HostedPnpDevnodeProgress {
         blocked: bool,
         refusal: AddDeviceRefusalSlot,
     },
+    UpperFilterLoadPending {
+        device_id: u64,
+        resource_plan: PreparedHostedResourcePlan,
+        resolution: UpperFilterDriverResolution,
+    },
     BusRelationPending { require_accepted_bus_pdo: bool },
     ResourceAdmissionPending,
     FilterAdmissionPending {
@@ -2806,94 +2895,151 @@ enum HostedPnpDevnodeProgress {
     },
 }
 
-unsafe fn resolve_upper_filter_drivers(
-    instance_id: &str,
-) -> Result<(u64, Vec<u64>), nt_status::NtStatus> {
-    let plan = config_manager_query_upper_filter_launch_plan(instance_id)
-        .map_err(nt_status::NtStatus)?;
-    let Some(plan) = plan else {
-        if config_manager_query_upper_filter_launch_plan(instance_id)
-            .map_err(nt_status::NtStatus)?
-            .is_some()
-        {
-            return Err(nt_status::NtStatus::DEVICE_NOT_READY);
-        }
-        return Ok((0, Vec::new()));
+/// The plan and ID storage are allocated before any filter DriverEntry is entered. The cursor
+/// advances once per settled binding, even if the load crosses a root turn or a component wall.
+struct UpperFilterDriverResolution {
+    plan: nt_config_client::UpperFilterLaunchPlanSnapshot,
+    driver_ids: Vec<u64>,
+    next_binding: usize,
+    pending: Option<driver_launch::PendingDriverOperation>,
+    /// A retained load returned the wrong operation kind. Keep its exact typed result and
+    /// ordered policy in the batch; no filter attach or later START may use it as a status.
+    fenced_result: Option<Result<(), nt_status::NtStatus>>,
+}
+
+enum UpperFilterDriverResolutionProgress {
+    Done(Result<(Option<nt_config_client::UpperFilterLaunchPlanSnapshot>, Vec<u64>), nt_status::NtStatus>),
+    Pending(UpperFilterDriverResolution),
+}
+
+unsafe fn resolve_upper_filter_drivers(instance_id: &str)
+    -> UpperFilterDriverResolutionProgress {
+    let plan = match config_manager_query_upper_filter_launch_plan(instance_id)
+        .map_err(nt_status::NtStatus) {
+        Ok(Some(plan)) => plan,
+        Ok(None) => return UpperFilterDriverResolutionProgress::Done(
+            match config_manager_query_upper_filter_launch_plan(instance_id)
+                .map_err(nt_status::NtStatus) {
+                Ok(None) => Ok((None, Vec::new())),
+                Ok(Some(_)) => Err(nt_status::NtStatus::DEVICE_NOT_READY),
+                Err(status) => Err(status),
+            }),
+        Err(status) => return UpperFilterDriverResolutionProgress::Done(Err(status)),
     };
     let mut driver_ids = Vec::new();
-    driver_ids
-        .try_reserve_exact(plan.bindings.len())
-        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+    if driver_ids.try_reserve_exact(plan.bindings.len()).is_err() {
+        return UpperFilterDriverResolutionProgress::Done(
+            Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES));
+    }
+    UpperFilterDriverResolution {
+        plan, driver_ids, next_binding: 0, pending: None, fenced_result: None,
+    }.drive(instance_id)
+}
 
-    for binding in &plan.bindings {
-        let driver_id = if let Some((driver_id, _)) =
-            driver_launch::loaded_driver_pnp_start_context(&binding.driver_object_path)
-        {
-            driver_id
+impl UpperFilterDriverResolution {
+    unsafe fn current(&self, instance_id: &str) -> Result<(), nt_status::NtStatus> {
+        if config_manager_query_upper_filter_launch_plan(instance_id)
+            .map_err(nt_status::NtStatus)?.as_ref() == Some(&self.plan) {
+            Ok(())
         } else {
-            if driver_launch::driver_id_by_name(&binding.driver_object_path).is_some() {
-                return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
-            }
-            // DriverEntry is an irreversible native effect. Check the entire ordered policy and
-            // every resolved service again before entering it, then fence the result afterward.
-            if config_manager_query_upper_filter_launch_plan(instance_id)
-                .map_err(nt_status::NtStatus)?
-                .as_ref()
-                != Some(&plan)
-            {
-                return Err(nt_status::NtStatus::DEVICE_NOT_READY);
-            }
-            let image_path = registry_ascii_path(&binding.image_path)
-                .ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
-            let fs = crate::fs_loader::exec_fs().ok_or(nt_status::NtStatus::DEVICE_NOT_READY)?;
-            let loaded = driver_launch::load_driver(
-                &fs,
-                &image_path,
-                driver_launch::DriverClass::Device,
-                &binding.driver_object_path,
-                initial_system_driver_caller(),
-            )?;
-            if config_manager_query_upper_filter_launch_plan(instance_id)
-                .map_err(nt_status::NtStatus)?
-                .as_ref()
-                != Some(&plan)
-            {
-                return Err(nt_status::NtStatus::DEVICE_NOT_READY);
-            }
-            if driver_launch::loaded_driver_pnp_start_context(&binding.driver_object_path)
-                .map(|context| context.0)
-                != Some(loaded.driver_id)
-            {
-                return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
-            }
-            loaded.driver_id
-        };
-        if driver_launch::driver_add_device(driver_id) == 0 {
-            return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+            Err(nt_status::NtStatus::DEVICE_NOT_READY)
         }
-        driver_ids.push(driver_id);
     }
-    if config_manager_query_upper_filter_launch_plan(instance_id)
-        .map_err(nt_status::NtStatus)?
-        .as_ref()
-        != Some(&plan)
-    {
-        return Err(nt_status::NtStatus::DEVICE_NOT_READY);
+
+    unsafe fn drive(mut self, instance_id: &str) -> UpperFilterDriverResolutionProgress {
+        if self.fenced_result.is_some() {
+            return UpperFilterDriverResolutionProgress::Pending(self);
+        }
+        while self.next_binding < self.plan.bindings.len() {
+            let binding = &self.plan.bindings[self.next_binding];
+            let loaded_id = if let Some(pending) = self.pending.take() {
+                match pending.poll() {
+                    driver_launch::DriverOperationProgress::Pending(pending) => {
+                        self.pending = Some(pending);
+                        return UpperFilterDriverResolutionProgress::Pending(self);
+                    }
+                    driver_launch::DriverOperationProgress::LoadDone(Ok(loaded)) =>
+                        Some(loaded.driver_id),
+                    driver_launch::DriverOperationProgress::LoadDone(Err(status)) => {
+                        return UpperFilterDriverResolutionProgress::Done(Err(status));
+                    }
+                    driver_launch::DriverOperationProgress::UnloadDone(result) => {
+                        self.fenced_result = Some(result);
+                        print_str(b"[pnp-upper-filter] mismatched load outcome retained\n");
+                        return UpperFilterDriverResolutionProgress::Pending(self);
+                    }
+                }
+            } else if let Some((driver_id, _)) =
+                driver_launch::loaded_driver_pnp_start_context(&binding.driver_object_path) {
+                Some(driver_id)
+            } else {
+                if driver_launch::driver_id_by_name(&binding.driver_object_path).is_some() {
+                    return UpperFilterDriverResolutionProgress::Done(
+                        Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+                }
+                // DriverEntry is irreversible. Recheck the entire ordered policy before entry.
+                if let Err(status) = self.current(instance_id) {
+                    return UpperFilterDriverResolutionProgress::Done(Err(status));
+                }
+                let Some(image_path) = registry_ascii_path(&binding.image_path) else {
+                    return UpperFilterDriverResolutionProgress::Done(
+                        Err(nt_status::NtStatus::INVALID_PARAMETER));
+                };
+                let Some(fs) = crate::fs_loader::exec_fs() else {
+                    return UpperFilterDriverResolutionProgress::Done(
+                        Err(nt_status::NtStatus::DEVICE_NOT_READY));
+                };
+                let load = driver_launch::begin_load_driver(
+                    &fs, &image_path, driver_launch::DriverClass::Device,
+                    &binding.driver_object_path, initial_system_driver_caller(),
+                );
+                match driver_launch::PendingDriverOperation::try_load(load) {
+                    Ok(pending) => {
+                        self.pending = Some(pending);
+                        return UpperFilterDriverResolutionProgress::Pending(self);
+                    }
+                    Err(result) => match result {
+                        Ok(loaded) => Some(loaded.driver_id),
+                        Err(status) => return UpperFilterDriverResolutionProgress::Done(Err(status)),
+                    },
+                }
+            };
+            // A retained load returns only status. Recover the driver ID from its canonical slot.
+            if let Err(status) = self.current(instance_id) {
+                return UpperFilterDriverResolutionProgress::Done(Err(status));
+            }
+            let Some((driver_id, _)) = driver_launch::loaded_driver_pnp_start_context(
+                &binding.driver_object_path) else {
+                return UpperFilterDriverResolutionProgress::Done(
+                    Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+            };
+            if loaded_id.is_some_and(|loaded_id| loaded_id != driver_id)
+                || driver_launch::driver_add_device(driver_id) == 0 {
+                return UpperFilterDriverResolutionProgress::Done(
+                    Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+            }
+            self.driver_ids.push(driver_id);
+            self.next_binding += 1;
+        }
+        if let Err(status) = self.current(instance_id) {
+            return UpperFilterDriverResolutionProgress::Done(Err(status));
+        }
+        for (binding, driver_id) in self.plan.bindings.iter().zip(&self.driver_ids) {
+            print_str(b"[pnp-upper-filter] devnode=");
+            print_str(instance_id.as_bytes());
+            print_str(b" generation=");
+            print_u64(self.plan.mount_generation);
+            print_str(b" service=");
+            print_str(binding.service_name.as_bytes());
+            print_str(b" driver-id=");
+            print_u64(*driver_id);
+            print_str(b" object=");
+            print_str(binding.driver_object_path.as_bytes());
+            print_str(b"\n");
+        }
+        UpperFilterDriverResolutionProgress::Done(
+            Ok((Some(self.plan), self.driver_ids)))
     }
-    for (binding, driver_id) in plan.bindings.iter().zip(&driver_ids) {
-        print_str(b"[pnp-upper-filter] devnode=");
-        print_str(instance_id.as_bytes());
-        print_str(b" generation=");
-        print_u64(plan.mount_generation);
-        print_str(b" service=");
-        print_str(binding.service_name.as_bytes());
-        print_str(b" driver-id=");
-        print_u64(*driver_id);
-        print_str(b" object=");
-        print_str(binding.driver_object_path.as_bytes());
-        print_str(b"\n");
-    }
-    Ok((plan.mount_generation, driver_ids))
 }
 
 unsafe fn start_one_devnode<H, C>(
@@ -3165,40 +3311,10 @@ unsafe fn finish_add_device_for_devnode(
                     device_id,
                 );
             }
-            let (filter_generation, upper_filter_driver_ids) = match resolve_upper_filter_drivers(instance_id) {
-                Ok(plan) => plan,
-                Err(status) => {
-                    print_str(b"[pnp-upper-filter] resolve failed status=0x");
-                    print_hex(status.raw() as u32);
-                    print_str(b" devnode=");
-                    print_str(instance_id.as_bytes());
-                    print_str(b"\n");
-                    return finish_filter_failure(
-                        device_id,
-                        resource_plan,
-                        service_name,
-                        instance_id,
-                        options,
-                        status,
-                        report,
-                    );
-                }
-            };
-            // Reserve the filter AddDevice's refusal storage before entering it (#758).
-            let refusal = match AddDeviceRefusalSlot::reserve() {
-                Ok(refusal) => refusal,
-                Err(status) => return finish_filter_failure(
-                    device_id, resource_plan, service_name, instance_id, options, status, report,
-                ),
-            };
-            let upper_filter = driver_launch::attach_hosted_class_upper_filters_progress(
-                instance_id,
-                device_id,
-                filter_generation,
-                &upper_filter_driver_ids,
-            );
-            finish_upper_filter_progress(upper_filter, device_id, resource_plan, refusal,
-                service_name, instance_id, options, report)
+            finish_upper_filter_driver_resolution(
+                resolve_upper_filter_drivers(instance_id), device_id, resource_plan,
+                service_name, instance_id, options, report,
+            )
         }
         Err(status) => {
             let status = resource_plan
@@ -3214,6 +3330,61 @@ unsafe fn finish_add_device_for_devnode(
             }
         }
     }
+}
+
+/// Continue after every ordered upper-filter DriverEntry has settled. A retained load keeps the
+/// function FDO and its resource lease with the batch; only the final result can enter the
+/// filter AddDevice path.
+unsafe fn finish_upper_filter_driver_resolution(
+    resolution: UpperFilterDriverResolutionProgress,
+    device_id: u64,
+    resource_plan: PreparedHostedResourcePlan,
+    service_name: &str,
+    instance_id: &str,
+    options: HostedPnpStartOptions,
+    report: &mut HostedPnpStartReport,
+) -> HostedPnpDevnodeProgress {
+    let (filter_plan, upper_filter_driver_ids) = match resolution {
+        UpperFilterDriverResolutionProgress::Pending(resolution) => {
+            return HostedPnpDevnodeProgress::UpperFilterLoadPending {
+                device_id, resource_plan, resolution,
+            };
+        }
+        UpperFilterDriverResolutionProgress::Done(Ok(plan)) => plan,
+        UpperFilterDriverResolutionProgress::Done(Err(status)) => {
+            print_str(b"[pnp-upper-filter] resolve failed status=0x");
+            print_hex(status.raw() as u32);
+            print_str(b" devnode=");
+            print_str(instance_id.as_bytes());
+            print_str(b"\n");
+            return finish_filter_failure(
+                device_id, resource_plan, service_name, instance_id, options, status, report,
+            );
+        }
+    };
+    // The completed plan may wait for a later flat-root AddDevice turn. Revalidate the full
+    // ordered snapshot at the actual attachment boundary, including the no-filter case.
+    let current_plan = config_manager_query_upper_filter_launch_plan(instance_id)
+        .map_err(nt_status::NtStatus);
+    if current_plan.as_ref().ok() != Some(&filter_plan) {
+        return finish_filter_failure(
+            device_id, resource_plan, service_name, instance_id, options,
+            current_plan.err().unwrap_or(nt_status::NtStatus::DEVICE_NOT_READY), report,
+        );
+    }
+    let filter_generation = filter_plan.as_ref().map_or(0, |plan| plan.mount_generation);
+    // Reserve the filter AddDevice's refusal storage before entering it (#758).
+    let refusal = match AddDeviceRefusalSlot::reserve() {
+        Ok(refusal) => refusal,
+        Err(status) => return finish_filter_failure(
+            device_id, resource_plan, service_name, instance_id, options, status, report,
+        ),
+    };
+    let upper_filter = driver_launch::attach_hosted_class_upper_filters_progress(
+        instance_id, device_id, filter_generation, &upper_filter_driver_ids,
+    );
+    finish_upper_filter_progress(upper_filter, device_id, resource_plan, refusal,
+        service_name, instance_id, options, report)
 }
 
 /// Function AddDevice has already returned. Keep the original resource plan at the same Ready

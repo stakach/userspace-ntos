@@ -54,10 +54,10 @@ const FLAG_TESTS: [&str; 8] = [
     "if let Some(yielded) = pump.receive_yield()",
     "if let Some(yielded) = pump.service_wait_yield",
     "if let Some(yielded) = pump.maintenance_yield",
-    "if let Some(request) = pump.provider_wait_request",
+    "if let Some(request) = pump.provider_wait_request()",
     "if let Some(yielded) = pr.receive_yield()",
     "if let Some(yielded) = pr.service_wait_yield",
-    "if let Some(request) = pr.provider_wait_request",
+    "if let Some(request) = pr.provider_wait_request()",
     "} else if !pump.completed",
 ];
 
@@ -309,8 +309,8 @@ fn the_pump_result_maps_every_stop_into_the_shared_pause() {
         "nested_restore_quarantined: self.nested_restore_quarantined.is_some()",
         "scheduler: self.scheduler_yielded",
         "callback: self.callback_suspended",
-        "provider_wait_request: self.provider_wait_request.is_some()",
-        "service_deferred: self.service_deferred && self.provider_wait_request.is_none()",
+        "provider_wait_request: self.provider_wait_request().is_some()",
+        "service_deferred: self.service_deferred && self.provider_wait_request().is_none()",
         "lpc_wait: self.lpc_wait_suspended",
         "gui_copyout_reply: self.gui_copyout_reply.is_some()",
         "gui_copyout_pending: self.gui_copyout_pending.is_some()",

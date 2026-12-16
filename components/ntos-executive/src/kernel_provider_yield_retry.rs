@@ -147,6 +147,13 @@ pub(crate) unsafe fn redrive_waits() -> bool {
         match resume(caller) {
             Ok(Some(Resumed::Wait(resume::DriverEntryWaitOutcome::WaitCaptured(_)
                 | resume::DriverEntryWaitOutcome::Returned(_)))) => progressed = true,
+            Ok(Some(Resumed::Wait(resume::DriverEntryWaitOutcome::SourceWorkYielded(
+                capture, result,
+            )))) => {
+                if super::source_work::park_resumed(caller, capture, result).is_ok() {
+                    progressed = true;
+                }
+            }
             Ok(_) => {}
             Err(status) => trace(b"retained-failure", caller, status == 0),
         }

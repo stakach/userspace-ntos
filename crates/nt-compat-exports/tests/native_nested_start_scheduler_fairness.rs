@@ -146,7 +146,10 @@ enum SchedulerYieldOrigin { ServiceRefused, PostReceive, NestedRestore, Physical
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum StartupKind { Source, Class }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PumpChannel { shared_va: u64, tcb: u64, reply_cap: u64, child_work_capable: bool }
+struct PumpChannel {
+    shared_va: u64, tcb: u64, ingress_route: Option<Route>,
+    reply_cap: u64, child_work_capable: bool,
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PumpResult { scheduler_yielded: bool, reply_cap: u64 }
 struct EnteredPump {
@@ -291,7 +294,8 @@ unsafe fn drive(mut entered: EnteredPump) -> HostedPumpRestore {
 unsafe fn nested_start(child_work_capable: bool) -> HostedPumpRestore {
     drive(EnteredPump {
         channel: PumpChannel {
-            shared_va: 0x1000, tcb: 216_198, reply_cap: START_REPLY,
+            shared_va: 0x1000, tcb: 216_198, ingress_route: Some(START_ROUTE),
+            reply_cap: START_REPLY,
             child_work_capable,
         },
         route: Some(START_ROUTE), caller: None, parent: Some(OUTER_PARENT),

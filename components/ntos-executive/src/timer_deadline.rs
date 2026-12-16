@@ -45,7 +45,7 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
 }
 
 /// How many owners the registry holds.
-pub(super) const OWNER_COUNT: usize = 66;
+pub(super) const OWNER_COUNT: usize = 67;
 
 /// The one registry of root-polled owners (#656): each owner's next deadline at this snapshot
 /// and the timer source it arms. The idle receive and every parked receive arm from it, so an
@@ -117,6 +117,10 @@ pub(super) unsafe fn owners(
         (
             service_sec_image::kernel_provider_activation::yield_retry::next_deadline(),
             DELAY_TIMER_SOURCE_KERNEL_YIELD_RETRY,
+        ),
+        (
+            service_sec_image::kernel_provider_activation::resumed_next_deadline(),
+            DELAY_TIMER_SOURCE_KERNEL_RESUMED_SOURCE,
         ),
         (
             driver_launch::hosted_acpi_pci_route_recovery_next_deadline(now.monotonic_100ns),

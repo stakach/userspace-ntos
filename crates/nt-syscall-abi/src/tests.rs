@@ -771,3 +771,22 @@ fn a_native_request_still_needs_both_prefix_words() {
     let request = NativeSyscallRequest::capture(info, [ssn, 0, 0, 0], |_| unreachable!()).unwrap();
     assert!(!native_call_request_admitted(Some(&request), info, |index| words.get(index).copied()));
 }
+
+#[test]
+fn native_request_refusal_identifies_the_first_different_wire_word() {
+    let call = DeliveredCall::new(&[0x18, 0xf000f, 0x1000_0040, 0x1000_0080]);
+    let mut changed = call.words.clone();
+    changed[5] ^= 1;
+    assert_eq!(
+        native_call_request_match(Some(&call.request()), call.info, |index| changed.get(index).copied()),
+        Err(NativeCallRequestRefusal::WordMismatch { index: 5 }),
+    );
+    assert_eq!(
+        native_call_request_match(None, call.info, |index| call.words.get(index).copied()),
+        Err(NativeCallRequestRefusal::MissingCapture),
+    );
+    assert_eq!(
+        native_call_request_match(Some(&call.request()), call.info, |index| call.words.get(index).copied()),
+        Ok(()),
+    );
+}

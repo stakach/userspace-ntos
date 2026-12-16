@@ -1139,6 +1139,11 @@ diagnosis-free failure.
 - `git stash` on a clean tree stashes nothing, and the next `git stash pop` applies an older
   unrelated stash. To compare branches, use a separate worktree or `git show <rev>:<path>`.
 
+## Audit Dirty Edits Before Removing An Inactive Checkout
+- Read each dirty diff and compare its behavior with current `main` and active PRs. Discard
+  only edits already integrated or superseded; keep the primary repository and active
+  worktree evidence. Old branch names alone do not establish that a dirty edit is stale.
+
 ## Focused Tests Do Not Prove A Commit
 - Native code can pass its focused fixtures and still break other checks. A function-local
   static under `executor/` fails the layout check. A new retain site breaks another fixture's

@@ -124,7 +124,8 @@ pub use retained_child_dispatch::{
 mod retained_work;
 mod reserved_receive;
 mod ingress_receiver;
-pub use ingress_receiver::{NestedExecutionError, NestedExecutionIdentity, NestedExecutionScope};
+pub use ingress_receiver::{NestedExecutionError, NestedExecutionIdentity, NestedExecutionScope,
+    NestedRestoreCensus};
 pub use ingress_receiver::{CancelledStoppedCall, StoppedRouteError};
 mod reply_pool;
 mod root_reply_replacement;
@@ -191,7 +192,7 @@ mod kept_tail_chain;
 pub use kept_tail_chain::{run_tails, ChainEnd, TailRun};
 mod service_continuation;
 pub use service_continuation::{
-    drive_one, drive_tail_one, Completion, PumpProgress, RegistrationRefusal,
+    drive_one, drive_tail_one, gate_terminal_reply, Completion, PumpProgress, RegistrationRefusal,
     RegistrationRefused, ServiceContinuations, ServiceReservation, SettledParent,
     TailCompletion,
 };
@@ -462,6 +463,8 @@ pub enum LanePhase {
     /// Execution lent to a nested provider; only its retained scope may restore this epoch.
     NestedExecution(u64),
     Suspended,
+    /// A stopped executor still owns an entered dispatch and cannot be selected or reused.
+    Quarantined,
     Terminal,
 }
 

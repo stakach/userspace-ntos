@@ -1,4 +1,5 @@
-//! A dispatch parked inside another pump's receive must not yield (#420, #427 A).
+//! A dispatch parked inside an enclosing receive without a durable retainer stays on its stack
+//! (#420, #427 A).
 //!
 //! The model is boot 44950677448. partmgr reads the partition table: its lane parks in its
 //! own service wait for the READ it sent to disk. Root stays inside partmgr's pump receive,
@@ -6,9 +7,9 @@
 //! parks its own lane on the SCSI READ(10), which goes pending, and a hosted DPC later
 //! completes it, acknowledging disk's parked Call.
 //!
-//! The only resumer of a yielded dispatch is the root boundary (`drain_root_restores`). Root
-//! reaches it only once partmgr's receive returns, and that receive waits on disk's READ. A
-//! yield there leaves the dispatch with no resumer: every vCPU halts.
+//! The File owner in this path cannot retain both receives. Root reaches its restore boundary
+//! only once partmgr's receive returns, and that receive waits on disk's READ. Yielding without
+//! a retainer would leave the dispatch with no resumer: every vCPU halts.
 
 use nt_component_suspension::{parked_dispatch_receive, ParkedDispatch, ParkedDispatchReceive};
 
@@ -20,6 +21,8 @@ const DISK_READ_IN_PARTMGR_RECEIVE: ParkedDispatch = ParkedDispatch {
     // partmgr's lane is parked, not running, so no running lane is held.
     nested_in_lane: false,
     enclosing_receive: true,
+    // The partmgr receive has no durable owner for disk's receive half.
+    enclosed_receive_retainer: false,
 };
 
 #[derive(Debug, Default)]
@@ -58,6 +61,9 @@ impl Boot {
                 ParkedDispatchReceive::YieldToRoot => {
                     self.in_disk_pump = false;
                     self.disk_kept = true;
+                }
+                ParkedDispatchReceive::TransferEnclosed => {
+                    panic!("the partmgr receive cannot retain disk's receive half")
                 }
             }
             return;
@@ -101,6 +107,7 @@ fn every_yield_has_a_root_boundary_resumer() {
             owner_keeps_continuation: bits & 2 != 0,
             nested_in_lane: bits & 4 != 0,
             enclosing_receive: bits & 8 != 0,
+            enclosed_receive_retainer: false,
         };
         let resumable = dispatch.own_wait_parked && dispatch.owner_keeps_continuation
             && !dispatch.nested_in_lane && !dispatch.enclosing_receive;

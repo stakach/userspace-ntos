@@ -38,6 +38,21 @@ static CONNECT_DISPATCH_CENSUS: ConnectDispatchCensus = ConnectDispatchCensus {
     returned: AtomicU64::new(0),
 };
 
+/// A copied selector decision for a retained Port CONNECT, never a retry permit.
+/// Phase 1 is suspended, 2 is restore retry, and 3 has a child ready for its own selector.
+fn trace_port_connect_restore_selector(
+    irp: nt_io_manager::IrpId, phase: u64, child_steps: u64, retryable: bool,
+) {
+    static PROBES: AtomicU64 = AtomicU64::new(0);
+    let n = PROBES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() { return; }
+    print_str(b"[connect-restore-selector] n/irp/phase/child-steps/retryable=");
+    for value in [n, irp.raw(), phase, child_steps, u64::from(retryable)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// One line, printed once when the boot-progress epoch seals.
 pub(crate) fn print_connect_dispatch_census() {
     print_str(b"[connect-census] dispatches suspended=");
@@ -248,17 +263,20 @@ impl PortLocalConnect {
     pub(super) fn restore_retryable_selector(
         &self,
     ) -> Option<(nt_io_manager::IrpId, ExternalFileIrpPumpKey)> {
-        let (irp, key) = match self.phase {
+        let (irp, key, phase) = match self.phase {
             PortConnectPhase::PumpSuspended(irp, key) if self.child_steps.is_empty() => {
                 if hosted_file_owners::suspended_pump_child_ready(irp, key) {
+                    trace_port_connect_restore_selector(irp, 3, 0, false);
                     return None;
                 }
-                (irp, key)
+                (irp, key, 1)
             }
-            PortConnectPhase::PumpRestoreRetry(irp, key) => (irp, key),
+            PortConnectPhase::PumpRestoreRetry(irp, key) => (irp, key, 2),
             _ => return None,
         };
-        hosted_file_owners::suspended_pump_restore_retryable(irp, key).then_some((irp, key))
+        let retryable = hosted_file_owners::suspended_pump_restore_retryable(irp, key);
+        trace_port_connect_restore_selector(irp, phase, self.child_steps.len() as u64, retryable);
+        retryable.then_some((irp, key))
     }
 
     /// Consume no new root event here. A child step, if needed, was retained before this method

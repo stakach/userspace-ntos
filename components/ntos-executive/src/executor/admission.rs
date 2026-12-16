@@ -119,12 +119,14 @@ pub(super) unsafe fn admit<'a>(
         ).expect("selected Receive child owns its exact fault observation");
         assert!(receive_vspace::validate_current(&nt_handler, event_runtime.binding(), observed),
             "Receive child and held provider require exact distinct current VSpace objects");
+        let callback_turn = lp.ingress.parked_turns.queued_callback_top();
         match service_receive_child_fault(
             &mut nt_handler,
             observed,
             event_runtime.binding(),
             procs[event_runtime.pi].pml4,
             procs[event_runtime.pi].scratch_base,
+            callback_turn,
         ) {
             Ok(ReceiveChildFaultOutcome::Serviced) => {}
             Ok(ReceiveChildFaultOutcome::PageInOwned) => {
@@ -137,7 +139,6 @@ pub(super) unsafe fn admit<'a>(
                     observed.trace_owner,
                 );
                 crate::native_image_pagein_work::redrive_receive_child(&mut nt_handler, lp.dispatcher);
-                let _ = finalize_service_loop_state(&mut nt_handler);
                 let received = receive(
                     &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || local().reply_main_slot.load(Ordering::Relaxed),
                 )?;

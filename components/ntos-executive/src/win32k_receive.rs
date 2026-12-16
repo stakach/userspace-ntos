@@ -269,7 +269,7 @@ unsafe fn settle_restored_nested_pump(
         pump.completed,
     );
     retire_win32k_on_wall(&pump);
-    let result = if let Some(request) = pump.provider_wait_request {
+    let result = if let Some(request) = pump.provider_wait_request() {
         ProviderWaitPumpCompletion::Reparked(PendingProviderWaitDispatch {
             request,
             dispatch: snapshot.dispatch,
@@ -1227,7 +1227,7 @@ pub(crate) unsafe fn classify_root_maintenance_returned_pump(
     // before classification so an owner-store refusal can distinguish it.
     static ROOT_RETURN_SHAPE_TRACES: AtomicU64 = AtomicU64::new(0);
     let provider_suspended = pump.provider_wait_suspended();
-    let provider_request = pump.provider_wait_request.is_some();
+    let provider_request = pump.provider_wait_request().is_some();
     let lane_not_running = (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
         .phase(pending.yielded.dispatch.lane())
         != Ok(nt_component_suspension::LanePhase::Running);
@@ -1373,7 +1373,7 @@ unsafe fn classify_returned_win32k_pump(
     retire_win32k_on_wall(&pump);
     let completion = match pause {
         PumpPause::ProviderWait => {
-            let request = pump.provider_wait_request.expect("classified provider wait");
+            let request = pump.provider_wait_request().expect("classified provider wait");
             ProviderWaitPumpCompletion::Reparked(PendingProviderWaitDispatch {
                 request,
                 dispatch: snapshot.dispatch,
@@ -1568,7 +1568,7 @@ pub(crate) unsafe fn resume_suspended_receive_component(
     retire_win32k_on_wall(&pump);
     let completion = match pause {
         ResumePumpPause::ProviderWait => {
-            let request = pump.provider_wait_request.expect("classified provider wait");
+            let request = pump.provider_wait_request().expect("classified provider wait");
             ProviderWaitPumpCompletion::Reparked(PendingProviderWaitDispatch {
                 request,
                 dispatch: pending.snapshot.dispatch,
@@ -1787,7 +1787,7 @@ unsafe fn classify_resumed_service_wait(
     retire_win32k_on_wall(&pump);
     let completion = match pause {
         ResumePumpPause::ProviderWait => {
-            let request = pump.provider_wait_request.expect("classified provider wait");
+            let request = pump.provider_wait_request().expect("classified provider wait");
             let client = pending.snapshot.client;
             let expected_owner = if win32k_client_context_is_admitted(client)
                 && client.logical_caller.is_some()

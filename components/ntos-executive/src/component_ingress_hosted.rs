@@ -194,6 +194,10 @@ static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
 static BUSY_WIN32K_RETAIN_COUNT: AtomicU64 = AtomicU64::new(0);
 static WIN32K_PREENTRY_REFUSAL_COUNT: AtomicU64 = AtomicU64::new(0);
 static QUERY_VALUE_CALL_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static QUERY_VALUE_SETTLE_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
+// The nested AddDevice startup can admit its last SMSS QueryValue after the first 64
+// lifecycle records. Keep the ordinary stages through that window, then sample sparsely.
+const QUERY_VALUE_CALL_TRACE_PREFIX: u64 = 128;
 
 /// Diagnostic-only observation of the original hosted Call at a native syscall boundary.
 /// This never supplies Reply authority: the row and its admission key stay with CALLS.
@@ -203,7 +207,7 @@ fn trace_query_value_row(stage: &[u8], row: &HostedCall, detail: u64) {
         || call.message().registers()[0] != crate::SSN_NT_QUERY_VALUE_KEY
     { return }
     let count = QUERY_VALUE_CALL_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-    if count > 64 && !count.is_power_of_two() { return }
+    if count > QUERY_VALUE_CALL_TRACE_PREFIX && !count.is_power_of_two() { return }
     print_str(b"[query-value-call] stage/count/pi/pid/tid/badge/tcb/seq/reply/delivered/ack/completion/receive/deferred/detail=");
     print_str(stage);
     for value in [
@@ -220,6 +224,50 @@ fn trace_query_value_row(stage: &[u8], row: &HostedCall, detail: u64) {
     print_str(b"\n");
 }
 
+#[derive(Clone, Copy)]
+struct QueryValueSettleTrace {
+    binding: Binding,
+    sequence: u64,
+    reply: u64,
+    ordinal: u64,
+    sampled: bool,
+}
+
+fn query_value_settle_trace(row: &HostedCall) -> Option<QueryValueSettleTrace> {
+    let call = row.call.as_ref()?;
+    if (call.message().info() >> 12) != nt_syscall_abi::NT_NATIVE_SYSCALL_LABEL
+        || call.message().registers()[0] != crate::SSN_NT_QUERY_VALUE_KEY
+    { return None }
+    let ordinal = QUERY_VALUE_SETTLE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    Some(QueryValueSettleTrace {
+        binding: row.binding,
+        sequence: call.admission_sequence(),
+        reply: call.reply(),
+        ordinal,
+        sampled: ordinal <= 64 || ordinal.is_power_of_two(),
+    })
+}
+
+/// Observe the same Call across checked Free, where `row.call` becomes `row.recycled`.
+/// This copied identity is diagnostic only and cannot authorize a Reply or Free query.
+fn trace_query_value_settlement(
+    stage: &[u8], key: QueryValueSettleTrace, query_tcb: u64, query_reply: u64,
+    detail: u64, force: bool,
+) {
+    if !force && !key.sampled { return }
+    print_str(b"[query-value-settle] stage/ordinal/pi/pid/tid/tcb/seq/reply/query-tcb/query-reply/detail=");
+    print_str(stage);
+    for value in [
+        key.ordinal, key.binding.pi as u64, u64::from(key.binding.process.pid),
+        key.binding.tid, key.binding.tcb, key.sequence, key.reply,
+        query_tcb, query_reply, detail,
+    ] {
+        print_str(b"/");
+        print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 pub(crate) unsafe fn trace_query_value_call(stage: &[u8], badge: u64, reply: u64, ssn: u64, detail: u64) {
     if ssn != crate::SSN_NT_QUERY_VALUE_KEY { return }
     if let Some(row) = (&*core::ptr::addr_of!(CALLS)).iter().flatten().find(|row| {
@@ -229,7 +277,7 @@ pub(crate) unsafe fn trace_query_value_call(stage: &[u8], badge: u64, reply: u64
         trace_query_value_row(stage, row, detail);
     } else {
         let count = QUERY_VALUE_CALL_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
-        if count <= 64 || count.is_power_of_two() {
+        if count <= QUERY_VALUE_CALL_TRACE_PREFIX || count.is_power_of_two() {
             print_str(b"[query-value-call] stage/count/badge/reply/detail=missing/");
             print_u64(count);
             print_str(b"/"); print_u64(badge);
@@ -1057,6 +1105,37 @@ pub(crate) unsafe fn with_delivered_call_message<R>(
     Some(read(call.message()))
 }
 
+/// Read-only rejection receipt for the QueryValue startup frontier. The ordinary exact
+/// selector above stays authoritative; these rows cannot authorize a Call or Reply.
+pub(crate) unsafe fn trace_query_value_admission_rows(reply: u64, badge: u64) {
+    print_str(b"[query-value-admission] badge/reply/root-reply=");
+    print_u64(badge);
+    print_str(b"/"); print_u64(reply);
+    print_str(b"/"); print_u64(crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed));
+    print_str(b"\n");
+    let mut count = 0u64;
+    for row in (&*core::ptr::addr_of!(CALLS)).iter().flatten().filter(|row| row.binding.badge == badge) {
+        count += 1;
+        if count > 4 { continue }
+        print_str(b"[query-value-admission-row] index/pi/tid/tcb/seq/reply/info/delivered/released/completed/ack=");
+        for value in [
+            count, row.binding.pi as u64, row.binding.tid, row.binding.tcb,
+            row.call.as_ref().map_or(0, |call| call.admission_sequence()),
+            row.call.as_ref().map_or(0, |call| call.reply()),
+            row.call.as_ref().map_or(0, |call| call.message().info()),
+            u64::from(row.delivered), u64::from(row.released),
+            u64::from(row.completion.is_some()),
+            u64::from(row.call.as_ref().is_some_and(|call| call.is_acknowledged())),
+        ] {
+            print_str(b"/"); print_u64(value);
+        }
+        print_str(b"\n");
+    }
+    print_str(b"[query-value-admission] badge-row-count=");
+    print_u64(count);
+    print_str(b"\n");
+}
+
 /// A queued callback may hold an exact physical provider parent while a different, unexecuted
 /// root Call arrives. The permit is issued and checked against the newest retained queue row.
 pub(crate) unsafe fn defer_hosted_delivery_for_queued_callback(
@@ -1214,6 +1293,28 @@ pub(crate) unsafe fn owns_hosted_reply(reply: u64) -> bool {
                     .as_ref()
                     .is_some_and(|call| call.reply() == reply)
         })
+}
+
+/// Copied diagnostic provenance for a registered caller's retained Win32K Call.
+/// A duplicate is deliberately reported as ambiguous; neither the cap nor the
+/// admission sequence is Reply authority outside CALLS.
+pub(crate) unsafe fn diagnostic_reply_for_binding(
+    binding: Binding, ssn: u64,
+) -> (Option<(u64, u64, bool, bool)>, usize) {
+    let mut candidate = None;
+    let mut count = 0;
+    for row in (&*core::ptr::addr_of!(CALLS)).iter().flatten() {
+        if row.binding != binding { continue; }
+        let original = row.call.as_ref().filter(|call| call.message().registers()[0] == ssn)
+            .map(|call| (call.reply(), call.admission_sequence(), false));
+        let recycled = row.recycled.as_ref().filter(|call|
+            call.message().is_some_and(|message| message.registers()[0] == ssn))
+            .map(|call| (call.reply(), row.admission.admission_sequence(), true));
+        let Some((reply, sequence, was_recycled)) = original.or(recycled) else { continue; };
+        count += 1;
+        candidate = Some((reply, sequence, was_recycled, row.released));
+    }
+    (if count == 1 { candidate } else { None }, count)
 }
 
 pub(crate) unsafe fn can_park_hosted_reply(reply: u64) -> bool {
@@ -2604,21 +2705,50 @@ pub(crate) unsafe fn finish_deferred_processor_query(
 }
 
 unsafe fn finish_acknowledged(row: &mut HostedCall) -> Result<(), Error> {
+    let query_trace = query_value_settle_trace(row);
     let original = row.call.as_ref().map(|call| (call.admission_sequence(), call.reply()));
     let receive = settling_receive(&mut row.receive_settlement)?;
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     let owner = owner();
-    let (ready, _message, settlement) = owner
+    let finished = owner
         .receiver
         .as_mut()
         .expect("ready receiver")
         .finish_external_with_settlement(&mut row.call, |tcb, reply| {
-            crate::spawn_hosts::query_component_reply_binding(tcb, reply)
-        })
-        .map_err(|_| Error::Reply)?;
+            if let Some(key) = query_trace {
+                trace_query_value_settlement(b"free-query-enter", key, tcb, reply, 0, false);
+            }
+            let observed = crate::spawn_hosts::query_component_reply_binding(tcb, reply);
+            if let Some(key) = query_trace {
+                let detail = match &observed {
+                    Ok(ReplyBindingObservation::Free) => 0,
+                    Ok(ReplyBindingObservation::Offered) => 1,
+                    Ok(ReplyBindingObservation::BoundToTarget) => 2,
+                    Ok(ReplyBindingObservation::BoundElsewhere) => 3,
+                    Err(_) => 4,
+                };
+                trace_query_value_settlement(
+                    b"free-query-return", key, tcb, reply, detail, detail != 0,
+                );
+            }
+            observed
+        });
+    if let Some(key) = query_trace {
+        trace_query_value_settlement(
+            b"free-finish", key, 0, 0, u64::from(finished.is_ok()), finished.is_err(),
+        );
+    }
+    let (ready, _message, settlement) = finished.map_err(|_| Error::Reply)?;
     row.recycled = Some(ready);
     row.completion = Some(Completion::Acknowledged);
-    settle_receive(row.binding, receive, settlement)?;
+    let receive_result = settle_receive(row.binding, receive, settlement);
+    if let Some(key) = query_trace {
+        trace_query_value_settlement(
+            b"receive-settle", key, 0, 0, u64::from(receive_result.is_ok()),
+            receive_result.is_err(),
+        );
+    }
+    receive_result?;
     if let Some((sequence, reply)) = original {
         trace_ifeo_settled(row.binding, sequence, reply);
     }
@@ -2636,6 +2766,9 @@ unsafe fn finish_acknowledged(row: &mut HostedCall) -> Result<(), Error> {
     });
     if let Some((parent, child, trace_owner)) = trace {
         crate::win32k_glue::trace_receive_phase(b"child-ack-free", parent, child, trace_owner);
+    }
+    if let Some(key) = query_trace {
+        trace_query_value_settlement(b"settle-return", key, 0, 0, 1, false);
     }
     Ok(())
 }

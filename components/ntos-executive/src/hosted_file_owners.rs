@@ -1420,11 +1420,39 @@ pub(super) fn suspended_pump_restore_retryable(
     irp_id: IrpId,
     key: ExternalFileIrpPumpKey,
 ) -> bool {
-    let Some(id) = find(irp_id) else { return false; };
-    if row(id).flight != Flight::PumpSuspended || !live_route(id) { return false; }
-    matches!(row(id).payload.as_ref(), Some(Payload::PumpSuspended(owner))
-        if owner.invocation.key() == key
-            && owner.continuation.retry_without_new_child())
+    // The Port CONNECT selector is read-only until this exact File owner can retry.
+    // Record its first refusal gate without granting any retry from this receipt.
+    let Some(id) = find(irp_id) else {
+        trace_port_connect_file_retry(irp_id, 0, 1); return false;
+    };
+    if row(id).flight != Flight::PumpSuspended {
+        trace_port_connect_file_retry(irp_id, id as u64, 2); return false;
+    }
+    if !live_route(id) {
+        trace_port_connect_file_retry(irp_id, id as u64, 3); return false;
+    }
+    let gate = match row(id).payload.as_ref() {
+        Some(Payload::PumpSuspended(owner)) if owner.invocation.key() == key =>
+            if owner.continuation.retry_without_new_child() { 0 } else { 5 },
+        Some(Payload::PumpSuspended(_)) => 4,
+        _ => 6,
+    };
+    trace_port_connect_file_retry(irp_id, id as u64, gate);
+    gate == 0
+}
+
+/// Gate 0 is an exact retryable owner; other values name a refusal. Sample unchanged polls.
+fn trace_port_connect_file_retry(irp_id: IrpId, row_id: u64, gate: u64) {
+    static PROBES: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    let n = PROBES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n > 32 && !n.is_power_of_two() && gate == 5 { return; }
+    if n > 128 && !n.is_power_of_two() { return; }
+    print_str(b"[connect-file-retry] n/irp/row/gate=");
+    for value in [n, irp_id.raw(), row_id, gate] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
 }
 
 /// The exact retained File pump stopped before a new receive because another
@@ -1719,6 +1747,42 @@ fn trace_generic_file_selector(
     print_u64(u64::from(selected)); print_str(b"\n");
 }
 
+/// Observe the exact Hook File row at the root's receive boundary. A nested AddDevice
+/// turn can keep the selector from running after a physical ACK; this copies the
+/// selector's admission inputs without claiming the row or resuming its parent.
+pub(super) fn trace_hook_file_root_receive() {
+    if !hosted_input_hook_live::entered_port_source_unpublished() { return; }
+    let Some(owner) = rows().iter().filter(|row| pump_occupies(row))
+        .max_by_key(|row| row.id) else { return; };
+    let Some(identity) = owner.hook_pump else { return; };
+    let authorities_live = owner.authorities.iter().all(|authority| authority.live());
+    let (key_matches, child_ready, retryable) = match owner.payload.as_ref() {
+        Some(Payload::PumpSuspended(pump)) => (
+            pump.invocation.key() == identity.current_key,
+            pump.continuation.child_work_ready(),
+            pump.continuation.retry_without_new_child(),
+        ),
+        _ => (false, false, false),
+    };
+    let selected = owner.flight == Flight::PumpSuspended && !owner.hook_pump_claimed
+        && owner.irp_id.is_some() && authorities_live && key_matches && child_ready;
+    let flight = match owner.flight {
+        Flight::Preparing => 1, Flight::QueuedDispatch => 2, Flight::Dispatch => 3,
+        Flight::PumpSuspended => 4, Flight::PumpReturned => 5, Flight::Copy => 6,
+        Flight::Cancel => 7, Flight::Acknowledge => 8, Flight::Idle => 9,
+        Flight::Blocked => 10,
+    };
+    print_str(b"[hook-root-file] row/irp/owner/flight/claimed/authority/key/child/retry/selected/work-ready/retry-at/child-ran=");
+    for value in [owner.id, owner.irp_id.map_or(0, |id| id.raw()), identity.owner_id,
+        flight, u64::from(owner.hook_pump_claimed), u64::from(authorities_live),
+        u64::from(key_matches), u64::from(child_ready), u64::from(retryable),
+        u64::from(selected), u64::from(owner.work_ready), owner.retry_after,
+        owner.recorded_generic_child_ran.map_or(2, u64::from)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 fn trace_generic_file_no_candidate() {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     if !hosted_input_hook_live::entered_port_source_unpublished() { return; }
@@ -1803,9 +1867,8 @@ pub(super) fn claim_suspended_generic_file_pump() -> Option<GenericFilePumpSelec
 pub(super) fn claim_suspended_generic_file_pump_after(
     floor: u64,
 ) -> Option<GenericFilePumpSelector> {
-    let index = rows().iter().enumerate()
-        .filter(|(_, owner)| owner.id > floor && pump_occupies(owner))
-        .max_by_key(|(_, owner)| owner.id).map(|(index, _)| index);
+    let newest = newest_generic_file_pump_after(floor);
+    let index = rows().iter().position(|owner| Some(owner.id) == newest);
     let Some(index) = index else {
         trace_generic_file_no_candidate();
         return None;
@@ -1837,6 +1900,28 @@ pub(super) fn claim_suspended_generic_file_pump_after(
             hook_owner_id: identity.owner_id,
             device: identity.device,
         })
+}
+
+/// The physical top File pump above a callback's captured floor, including an
+/// unready or quarantined row that still fences older work.
+pub(super) fn newest_generic_file_pump_after(floor: u64) -> Option<u64> {
+    rows().iter().filter(|owner| owner.id > floor && pump_occupies(owner))
+        .map(|owner| owner.id).max()
+}
+
+/// The top Hook File pump is waiting for its first child, with no sealed child
+/// receipt or retryable next Call. Only its own nested source can unblock it.
+pub(super) fn top_generic_file_waiting_for_child_after(floor: u64) -> Option<u64> {
+    let id = newest_generic_file_pump_after(floor)?;
+    let owner = rows().iter().find(|owner| owner.id == id)?;
+    let identity = owner.hook_pump?;
+    let Some(Payload::PumpSuspended(pump)) = owner.payload.as_ref() else { return None };
+    (owner.flight == Flight::PumpSuspended && !owner.hook_pump_claimed
+        && owner.recorded_generic_child_ran.is_none()
+        && owner.irp_id.is_some() && owner.authorities.iter().all(|authority| authority.live())
+        && pump.invocation.key() == identity.current_key
+        && !pump.continuation.child_work_ready()
+        && !pump.continuation.retry_without_new_child()).then_some(id)
 }
 
 fn exact_generic_pump(selector: GenericFilePumpSelector) -> bool {
@@ -3865,12 +3950,20 @@ pub(super) fn queued_read_matches(irp_id: IrpId, file_id: FileId, tid: u64) -> b
 pub(super) fn unique_executing_device_irp(
     target: nt_io_manager::DeviceId,
 ) -> Option<IrpId> {
+    unique_executing_device_irp_row(target).map(|(irp, _)| irp)
+}
+
+/// The exact File row whose canonical IRP is executing on this target. The row ID is
+/// stable across later flight changes and lets a nested source retain its parent floor.
+pub(super) fn unique_executing_device_irp_row(
+    target: nt_io_manager::DeviceId,
+) -> Option<(IrpId, u64)> {
     let mut found = None;
     for row in rows().iter().filter(|row| {
         row.flight == Flight::Dispatch && row.primary_device == Some(target)
     }) {
         let id = row.irp_id?;
-        if found.replace(id).is_some() {
+        if found.replace((id, row.id)).is_some() {
             return None;
         }
     }

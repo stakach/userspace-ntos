@@ -35,6 +35,8 @@ pub struct ProviderAllocationSnapshot {
     pub identity: ProviderAllocationIdentity,
     pub base: u64,
     pub capacity: u64,
+    /// Diagnostic pool tag or call site; never allocation authority.
+    pub tag: u32,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -124,6 +126,7 @@ impl ProviderAllocationRecord {
             },
             base: self.base,
             capacity: self.capacity,
+            tag: self.tag,
         })
     }
 

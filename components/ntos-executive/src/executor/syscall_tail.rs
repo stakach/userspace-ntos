@@ -994,10 +994,48 @@ pub(super) unsafe fn syscall_tail(
         lp.msg.m3 = nm3;
         return ControlFlow::Break(Turn::Next);
     }
+    // A native driver load/unload whose provider did not return owns the exact syscall Reply.
+    // Its pre-entry reservation and semantic tail are published before the root selector is
+    // rotated. There is no status to send while that owner remains pending or walled.
+    if let Some(transfer) = sc.transfer_native_driver_wall.take() {
+        let tid = nt_handler.current_tid;
+        let publication = native_driver_wall_transfer::publish(
+            transfer, nt_handler, pi, tid, lp.msg.badge,
+        );
+        mark_wait_parked(
+            &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
+        )?;
+        let _ = finalize_service_loop_state(&mut nt_handler);
+        let receive_authorized = match publication {
+            native_driver_wall_transfer::NativeDriverWallPublication::Committed => true,
+            native_driver_wall_transfer::NativeDriverWallPublication::Refused { slot, reply } =>
+                native_driver_wall_transfer::admit_refused_receive(slot, reply),
+            native_driver_wall_transfer::NativeDriverWallPublication::Uncertain => false,
+        };
+        if !receive_authorized {
+            // Root receive is unavailable; this is never a guest STATUS_DEVICE_BUSY reply.
+            // The row still owns the semantic driver tail and original bound Reply.
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = 0;
+            lp.exit.record(b"native-driver-reply-selector-retained");
+            return ControlFlow::Break(Turn::Exit);
+        }
+        let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
+        let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
+            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
+        )?;
+        lp.msg.badge = nb;
+        lp.msg.mi = nmi;
+        lp.msg.m0 = nm0;
+        lp.msg.m1 = nm1;
+        lp.msg.m2 = nm2;
+        lp.msg.m3 = nm3;
+        return ControlFlow::Break(Turn::Next);
+    }
     // A pending StartDevice syscall transfers its reply independently of the notification
     // stream. Publication precedes Reply-object rotation.
     if let Some(transfer) = sc.transfer_pending_driver_start.take() {
-        pending_driver_start_transfer(&mut nt_handler, transfer);
+        let published = pending_driver_start_transfer(&mut nt_handler, transfer);
         trace_indefinite_wait_park(
             &nt_handler,
             lp.msg.badge,
@@ -1008,6 +1046,15 @@ pub(super) unsafe fn syscall_tail(
         mark_wait_parked(
             &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
         )?;
+        let _ = finalize_service_loop_state(&mut nt_handler);
+        if !published.admit_receive(&mut nt_handler) {
+            // An entered load or START still owns the original bound Reply. This is a root
+            // receive refusal, never a guest STATUS_PENDING or synthetic failure Reply.
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = 0;
+            lp.exit.record(b"start-driver-reply-selector-retained");
+            return ControlFlow::Break(Turn::Exit);
+        }
         let _ = pump_hosted_io_and_redrive_driver_starts(
             driver_launch::drain_hosted_driver_dpcs(),
             &mut nt_handler,

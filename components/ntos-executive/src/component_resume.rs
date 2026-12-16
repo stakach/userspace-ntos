@@ -469,7 +469,12 @@ pub(crate) unsafe fn next_deadline(pm: &nt_process::ProcessManager) -> Option<u6
 
 /// Copy retained demand without runtime eligibility checks or claiming a continuation.
 pub(crate) unsafe fn retained_deadline() -> Option<u64> {
-    (&*core::ptr::addr_of!(WAKE)).next_deadline()
+    match ((&*core::ptr::addr_of!(WAKE)).next_deadline(),
+        kernel_provider_activation::resumed_next_deadline()) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+        (None, None) => None,
+    }
 }
 
 /// Count a scheduler wake as timer work without acknowledging demand or entering a provider.
@@ -567,6 +572,53 @@ pub(super) enum ReceivePreparation {
     PendingDelivery,
 }
 
+/// #785: show the root's real blocking decision while a Hook File owner is held. This only
+/// copies readiness identities; an ACK neither grants a poll nor completes the owner.
+pub(super) fn trace_hook_root_receive(blocks: bool, ready: nt_driver_start::ReadyNow) {
+    if !crate::driver_launch::hosted_hook_port_waiting() { return; }
+    static HOOK_RECEIVES: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    let n = HOOK_RECEIVES.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    crate::driver_launch::trace_hook_file_root_receive();
+    unsafe { crate::driver_launch::trace_hook_class_root_receive(); }
+    print_str(b"[hook-root-receive] n/block/kept/nested/add/start/queued=");
+    for value in [n, u64::from(blocks), ready.kept_pumps.unwrap_or(0),
+        ready.nested_runner.unwrap_or(0), ready.add_device_child.unwrap_or(0),
+        ready.deferred_start.unwrap_or(0), ready.queued_settlement.unwrap_or(0)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+/// Copy a returned Receive's shape and timer counters while an ACKed Hook child
+/// remains held. These samples cannot authorize a Reply or wake a child.
+pub(crate) fn trace_hook_root_receive_outcome(outcome: &crate::executive_ingress::ReceiveOutcome) {
+    if !crate::driver_launch::hosted_hook_port_waiting() { return; }
+    static SAMPLES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let (kind, badge, info) = match outcome {
+        crate::executive_ingress::ReceiveOutcome::Message(message) =>
+            (1, message.0, message.1),
+        crate::executive_ingress::ReceiveOutcome::OuterBoundary(_) => (2, 0, 0),
+        crate::executive_ingress::ReceiveOutcome::PageBusy(_) => (3, 0, 0),
+        crate::executive_ingress::ReceiveOutcome::RetainedFailure(_) => (4, 0, 0),
+        crate::executive_ingress::ReceiveOutcome::Empty => (5, 0, 0),
+    };
+    print_str(b"[hook-root-return] sample/now/kind/badge/info/irq/pending/ticks/shot-armed/shot-wake/source=");
+    for value in [sample, monotonic_time_100ns(), kind, badge, info,
+        DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire),
+        DELAY_TIMER_TICKS_PENDING.load(Ordering::Acquire),
+        TIMER_TICKS_SEEN.load(Ordering::Relaxed),
+        u64::from(LAST_REARM_AUTHORITY.is_armed()),
+        LAST_REARM_AUTHORITY.physical_wake_100ns(),
+        LAST_REARM_SOURCE.load(Ordering::Relaxed)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
 /// Observe the last outer receive boundary before a guest can go all-HLT. A
 /// periodic census cannot run after this receive blocks. Sampling changes no
 /// timer, Reply, IRQ, or retained owner; transition and periodic print budgets
@@ -590,8 +642,16 @@ fn trace_root_receive_idle_state(
         dispatch_depth: spawn_hosts::dispatch_depth(),
         suspended_components: spawn_hosts::SUSPENDED_COMPONENT_OUTSTANDING.load(Ordering::Relaxed),
     };
-    if !PROBE.observe(state, now) { return; }
-
+    let ordinary_sample = PROBE.observe(state, now);
+    let hook_sample = if crate::driver_launch::hosted_hook_port_waiting() {
+        static HOOK_RECEIVES: core::sync::atomic::AtomicU64 =
+            core::sync::atomic::AtomicU64::new(0);
+        let n = HOOK_RECEIVES.fetch_add(1, Ordering::Relaxed) + 1;
+        n <= 16 || n.is_power_of_two()
+    } else {
+        false
+    };
+    if !ordinary_sample && !hook_sample { return; }
     let hold = unsafe { spawn_hosts::shared_ingress::owner::runtime::hold_snapshot() };
     let gate = unsafe {
         spawn_hosts::shared_ingress::owner::runtime::delivery_gate_snapshot(0)
@@ -899,6 +959,9 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
     if kernel_provider_activation::yield_retry::redrive_waits() {
         kernel_provider_activation::publish_runtime_waits(&mut *handler);
     }
+    if kernel_provider_activation::redrive_resumed_waits() {
+        kernel_provider_activation::publish_runtime_waits(&mut *handler);
+    }
     if let Some(ticket) = nested_restore_owner::next_retry() {
         let _message = crate::ipc_message::SavedMessageBuffer::capture();
         let _durable = allocator::enter_durable();
@@ -1012,6 +1075,14 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
                         progressed = true;
                     }
                     Ok(DriverEntryWaitOutcome::Returned(_terminal)) => progressed = true,
+                    Ok(DriverEntryWaitOutcome::SourceWorkYielded(previous, result)) => {
+                        match kernel_provider_activation::park_resumed(
+                            capture.caller(), previous, result,
+                        ) {
+                            Ok(()) => progressed = true,
+                            Err(status) => report_retained(status),
+                        }
+                    }
                     Ok(DriverEntryWaitOutcome::Stopped(_)
                         | DriverEntryWaitOutcome::YieldRetained) => {}
                     Err(status) => report_retained(status),

@@ -30,7 +30,7 @@ pub(crate) use services::{
     next_service_wait_token, park_retained_service, park_service, reconcile_retained_service_reply,
     resume_acknowledged_retained_services, resume_service, resume_service_exact,
     retained_service_resume_ready, retained_service_cancelled,
-    parked_service_wait_identity, primary_dispatch_acknowledged_wait,
+    parked_service_wait_identity, prepare_direct_service_reply, primary_dispatch_acknowledged_wait,
     acknowledged_service_wait_identity,
     primary_dispatch_parked, service_wait_census,
     service_wait_resume_ready_exact,
@@ -45,7 +45,7 @@ pub(crate) use services::{
     wake_query_path_rejected_service, wake_query_path_service, wake_hosted_forward_service, wake_registry_service,
     wake_directory_service, wake_section_create_service, wake_section_map_service,
     wake_win32k_section_map_service,
-    wake_gdi_image_service, wake_service,
+    wake_gdi_image_service, wake_prepared_service, wake_service,
     wake_win32k_subject_assign_service,
     wake_file_object_device_name_service,
     wake_file_object_reference_handle_service,
@@ -69,6 +69,7 @@ pub(crate) use hosted::{
     is_win32k_native_call,
     finish_acknowledged_hosted_reply, hosted_can_resume, hosted_cancellation_census,
     hosted_reply_cancelled, owns_hosted_reply, release_hosted_reply, reply_hosted, reply_hosted_observed,
+    diagnostic_reply_for_binding,
     current_hosted_call_key, hosted_file_reply_owner_snapshot, HostedFileReplyCompletion,
     HostedFileReplyOwnerSnapshot, HostedReplyTimingReceipt, restart_hosted, can_restart_hosted,
     stop_and_cancel_hosted, stop_hosted_caller, take_hosted_with,
@@ -82,7 +83,7 @@ pub(crate) use hosted::{
     receive_child_delivery_allowed, with_bound_receive_scope,
 };
 pub(crate) use hosted::delivery_gate_snapshot;
-pub(crate) use hosted::trace_query_value_call;
+pub(crate) use hosted::{trace_query_value_admission_rows, trace_query_value_call};
 pub(crate) use hosted::{
     timer_call_next_deadline, park_timer_call, TimerParkFailure, reconcile_committed_timer_park,
     next_parked_timer_due_after, bind_timer_due, reoffer_timer_due_no_effect,
@@ -1754,6 +1755,30 @@ pub(crate) unsafe fn complete_protocol(
     crate::provider_win32k_subject::retire_completed(route, dispatch);
     crate::provider_registry_caller::retire_completed(route, dispatch);
     Ok(())
+}
+
+/// Fence one entered exchange. Only a Stop ACK and an unchanged dispatch/Reply let
+/// this path release the scheduler's execution witness. The protocol owner keeps its job.
+pub(crate) unsafe fn quarantine_wall_dispatch(
+    route: PeerRoute,
+    expected_dispatch: LaneDispatchIdentity,
+    expected_reply: u64,
+) -> Result<(), Error> {
+    if dispatch(route)? != expected_dispatch || current_reply(route)? != expected_reply {
+        return Err(Error::PhysicalIdentity);
+    }
+    quarantine(route)?;
+    let owner = owner();
+    let installation = owner.installations.iter().find(|row| row.route() == route)
+        .ok_or(Error::UnknownPeer)?;
+    installation
+        .quarantine_stopped_dispatch(
+            owner.peers.as_ref().expect("ready peers"),
+            lanes(),
+            expected_dispatch,
+            expected_reply,
+        )
+        .map_err(|error| retirement::failure("quarantine-stopped-dispatch", error))
 }
 
 /// Stop once and retain all remaining cancellation, Reply and alias obligations. This is not

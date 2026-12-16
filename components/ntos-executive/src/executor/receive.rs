@@ -22,6 +22,7 @@ fn settle(
     exit: &mut LoopExit,
     outcome: crate::executive_ingress::ReceiveOutcome,
 ) -> ControlFlow<Turn, Received> {
+    crate::component_resume::trace_hook_root_receive_outcome(&outcome);
     match outcome {
         crate::executive_ingress::ReceiveOutcome::Message(message) => {
             ingress.receive_page_progress.clear();
@@ -340,6 +341,18 @@ unsafe fn prepare_receive(
     let receipt = |receive: &'static [u8], reply_receive: &'static [u8]|
         if reply { reply_receive } else { receive };
     drive_running_lane(ingress, nt_handler, exit)?;
+    if crate::native_image_pagein_work::owns_receive_child() {
+        if let Err(refusal) = crate::receive_child_pagein::prepare_receive() {
+            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            exit.stop_ssn = 0;
+            exit.record_receive_stop(
+                nt_user_host::receive_stop_receipt::ReceiveStopReceipt::PageInShot(refusal));
+            return ControlFlow::Break(Turn::Exit);
+        }
+        // Direct root work cannot make progress while the child owns this receive. The armed
+        // storage/page-in shot or an IRQ wakes the exact continuation.
+        return ControlFlow::Continue(true);
+    }
     let add_device = parked_turn_snapshot().add_device_exclusive;
     let queued_fence = if add_device || !parked_turn_snapshot().queued_callback_exclusive {
         QueuedFenceReceive::Ordinary
@@ -362,14 +375,6 @@ unsafe fn prepare_receive(
         if !prepare_parked_retained_receive(&mut ingress.parked_turns, nt_handler) {
             return fail(exit, receipt(b"retained-receive", b"retained-reply-receive"));
         }
-    } else if crate::native_image_pagein_work::owns_receive_child() {
-        if let Err(refusal) = crate::receive_child_pagein::prepare_receive() {
-            exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-            exit.stop_ssn = 0;
-            exit.record_receive_stop(
-                nt_user_host::receive_stop_receipt::ReceiveStopReceipt::PageInShot(refusal));
-            return ControlFlow::Break(Turn::Exit);
-        }
     } else if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
         if !prepare_service_receive(nt_handler) {
             return fail(exit, receipt(b"queued-work-receive-poll", b"queued-work-reply-poll"));
@@ -382,5 +387,7 @@ unsafe fn prepare_receive(
 /// blocks while work is ready now (#656); an empty poll runs another selection pass.
 pub(super) unsafe fn parked_receive_blocks(ingress: &mut Ingress, handler: &ExecNtHandler) -> bool {
     let ready = root_work_ready_now(handler, &ingress.parked_turns);
-    ingress.parked_turns.receive_blocks(ready)
+    let blocks = ingress.parked_turns.receive_blocks(ready);
+    crate::component_resume::trace_hook_root_receive(blocks, ready);
+    blocks
 }

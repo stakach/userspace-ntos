@@ -38,6 +38,8 @@ mod installer_syscall_span;
 mod root_service_gap;
 mod start_menu_phase;
 mod start_thread_call_timing;
+mod usercrit_owner_probe;
+pub use usercrit_owner_probe::UserCritOwnerWitness;
 mod root_gap_route;
 mod setup_owner_census;
 mod setup_registry_write_receipt;
