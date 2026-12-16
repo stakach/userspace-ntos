@@ -10,7 +10,7 @@ def successful_log():
          for stage in ("CREATE-RUN", "SET-RUN", "READBACK-RUN", "CLOSE-RUN")] +
         ["[font-setup] PASS RUN-REGISTERED", "[font-setup] EXIT-REQUEST status=0x00000000",
          "[process-terminal-committed] pi=20 pid=40 generation=2 exit-status=0x00000000 signaled=1",
-         "[process-delete] retired pi=20 pid=40 generation=2 threads=1"])
+         "[process-delete] object retired pi=20 pid=40 generation=2 threads=1"])
     identity = ("pointer=0x0000010000300000 native-generation=7 view-generation=8 "
                 "provider-domain=4 provider-generation=3 base=0x0000010004000000 "
                 "section-index=2 section-generation=11 backing-kind=2 file-present=1 "
@@ -31,13 +31,15 @@ def successful_log():
         "thread-generation=6 process=hosted process-pi=25 process-generation=5 "
         "canonical-current=1 process-signaled=1 status=0x00000000 return-value=0 "
         f"retired-view {identity}",
-        "[process-delete] retired pi=25 pid=80 generation=5 threads=1"])
+        "[process-delete] object retired pi=25 pid=80 generation=5 threads=1"])
     return setup + "\n" + font
 
 
 class FontCleanupLogTests(unittest.TestCase):
     def test_complete_exact_receipts(self):
         self.assertEqual(verify(successful_log()), (80, 5, 1))
+        with self.assertRaises(ValueError):
+            verify(successful_log().replace("[process-delete] object retired", "[process-delete] retired"))
 
     def test_missing_or_duplicate_required_lines(self):
         lines = successful_log().splitlines()

@@ -35,6 +35,17 @@ fn park_basic(table: &mut PendingFileIoTable) -> (PendingFileIoIdentity, u64) {
 }
 
 #[test]
+fn owned_file_work_blocks_terminal_quiescence_through_inline_delivery() {
+    let mut table = PendingFileIoTable::new();
+    assert!(!table.has_root_owned_delivery_work());
+    let (identity, irp_id) = park_basic(&mut table);
+    assert!(table.has_root_owned_delivery_work());
+    assert_eq!(table.commit_owned_basic_terminal_exact(identity, irp_id, 0), Some(()));
+    assert!(table.has_root_owned_delivery_work(),
+        "OwnedInline still owns IOSB, Reply and File reference delivery");
+}
+
+#[test]
 fn basic_terminal_refuses_crossed_row_generation_and_irp() {
     let mut table = PendingFileIoTable::new();
     let (identity, irp_id) = park_basic(&mut table);
