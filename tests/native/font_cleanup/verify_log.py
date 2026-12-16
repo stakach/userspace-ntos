@@ -11,7 +11,7 @@ TERMINAL = re.compile(
     r"^\[process-terminal-committed\] pi=(\d+) pid=(\d+) generation=(\d+) "
     r"exit-status=0x([0-9a-f]{8}) signaled=1$"
 )
-DELETED = re.compile(r"^\[process-delete\] retired pi=(\d+) pid=(\d+) generation=(\d+) threads=(\d+)$")
+DELETED = re.compile(r"^\[process-delete\] object retired pi=(\d+) pid=(\d+) generation=(\d+) threads=(\d+)$")
 IDENTITY = (
     r"pointer=(?P<pointer>0x[0-9a-f]{16}) native-generation=(?P<native_generation>[1-9]\d*) "
     r"view-generation=(?P<view_generation>[1-9]\d*) provider-domain=(?P<provider_domain>[1-9]\d*) "
