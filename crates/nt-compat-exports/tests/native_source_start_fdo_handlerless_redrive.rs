@@ -16,7 +16,7 @@ fn nested_start_fdo_uses_retained_process_authority_without_file_handler() {
     assert!(launch.contains("pub(crate) unsafe fn redrive_nested_hosted_start_fdo()"));
 
     let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
-    let handlerless = &service[service.find("unsafe fn redrive_nested_hosted_input_work() -> bool {").unwrap()..];
+    let handlerless = &service[service.find("unsafe fn redrive_nested_hosted_input_work()").unwrap()..];
     let handlerless = &handlerless[..handlerless.find("\n}").unwrap()];
     assert!(handlerless.contains("nested_hosted_start_fdo_ready()"));
     assert!(handlerless.contains("redrive_nested_hosted_start_fdo()"));

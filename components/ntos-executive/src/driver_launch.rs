@@ -73861,7 +73861,8 @@ pub(crate) unsafe fn nested_hosted_start_fdo_ready() -> bool {
     hosted_start_fdo_work::nested_work_ready()
 }
 
-pub(crate) unsafe fn redrive_nested_hosted_start_fdo() -> bool {
+pub(crate) unsafe fn redrive_nested_hosted_start_fdo()
+    -> Option<nt_component_suspension::NestedChildRedrive> {
     hosted_start_fdo_work::redrive_nested_ready()
 }
 
