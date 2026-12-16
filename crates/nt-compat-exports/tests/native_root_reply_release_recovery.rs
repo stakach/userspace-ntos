@@ -70,7 +70,12 @@ fn retained_hosted_handoff_refusal_does_not_unwind_root_ingress() {
         .split_once("pub(crate) unsafe fn reply_receive(")
         .expect("root receive boundary")
         .0;
-    assert!(receive.contains("match runtime::take_hosted_with("));
+    let take = receive.find("let delivery = runtime::take_hosted_with(")
+        .expect("hosted handoff is attempted");
+    let refusal = receive[take..].find("let delivered = match delivery {")
+        .expect("the handoff result is handled without unwinding");
+    assert!(receive[take..take + refusal].contains("TAKE_HOSTED_PHASE.completed(phase_started);"),
+        "timing must not replace the handoff refusal path");
     assert!(!receive.contains(".expect(\"hosted ingress handoff retained after refusal\")"));
     assert!(receive.contains("return ReceiveOutcome::RetainedFailure"));
 }

@@ -39,6 +39,16 @@ pub const CHILD_REPLY: u64 = 0x40;
 pub static REPLY_MAIN_SLOT: AtomicU64 = AtomicU64::new(CHILD_REPLY);
 pub const ROOT_THREAD_CAP: u64 = 1;
 
+// The extracted receive exercises ownership and refusal, not the native TSC census.
+struct IngressPhaseAtomic;
+impl IngressPhaseAtomic {
+    fn begin() -> Option<u64> { None }
+    fn completed(&self, _: Option<u64>) {}
+}
+static TAKE_HOSTED_PHASE: IngressPhaseAtomic = IngressPhaseAtomic;
+static AUTONOMOUS_PHASE: IngressPhaseAtomic = IngressPhaseAtomic;
+static RECEIVE_PHASE: IngressPhaseAtomic = IngressPhaseAtomic;
+
 thread_local! {
     /// The selected Receive child is delivered and not acknowledged.
     pub static CHILD_PENDING: Cell<bool> = const { Cell::new(true) };

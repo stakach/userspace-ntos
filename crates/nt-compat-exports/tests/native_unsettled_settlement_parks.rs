@@ -133,7 +133,7 @@ fn a_deferred_receive_child_is_re_offered_by_the_very_next_receive() {
 #[test]
 fn autonomous_calls_stay_retained_while_a_settlement_owner_is_held() {
     let gate = EXECUTIVE_INGRESS
-        .find("if runtime::service_autonomous()")
+        .find("let autonomous = runtime::service_autonomous();")
         .expect("autonomous servicing");
     let opened = EXECUTIVE_INGRESS[..gate]
         .rfind("if !runtime::receive_child_pending()")
@@ -143,6 +143,10 @@ fn autonomous_calls_stay_retained_while_a_settlement_owner_is_held() {
             .contains("crate::service_sec_image::held_settlement_owner().is_none()"),
         "a held CONNECT or File pump leaves autonomous servicing open"
     );
+    let serviced = &EXECUTIVE_INGRESS[gate..];
+    assert!(serviced.contains("if autonomous\n")
+        && serviced.contains(".expect(\"autonomous ingress remains retained on failure\")"),
+        "the measured result must still retain autonomous ingress on failure");
 }
 
 /// One item, from its doc comment and attributes to its closing brace.
