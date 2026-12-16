@@ -1,9 +1,13 @@
 """A guest FileBasic probe must prove a real before/after attribute change."""
 
 import json
+import gzip
+import hashlib
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from scripts.ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, Script,
                                         load_script, parse_script)
@@ -27,6 +31,43 @@ def native_set(irp, attrs, handle):
 
 
 class FileBasicInteractionTests(unittest.TestCase):
+    def test_recorded_create_prompt_requires_clear_pointer_before_return(self):
+        # Run 49910210961: Return produced an empty prompt, but the pointer
+        # covering its first path component made both OCR passes misread it.
+        fixture = Path(__file__).parent / "fixtures" / "create_pointer_49910210961.ppm.gz"
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "create.ppm"
+            image.write_bytes(gzip.decompress(fixture.read_bytes()))
+            self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(),
+                             "c6ad93f656aa7ad3d3ac7c80cf08a4958989ab22f37f99eed13c948eaf0668a2")
+            proof = ci_kvm_visual_proof.prove_basicproof_create_completion(image)
+            combined = "C:\\Users\\User>md basicproofdir basicproof\nC:\\Users\\User>\n"
+            with patch("scripts.ci_kvm_visual_proof.subprocess.run",
+                       return_value=subprocess.CompletedProcess([], 0, combined.encode(), b"")), \
+                 patch("scripts.ci_kvm_visual_proof.crop_ppm") as crop:
+                self.assertFalse(ci_kvm_visual_proof.prove_basicproof_create_completion(
+                    image).passed)
+                crop.assert_not_called()
+        self.assertFalse(proof.passed)
+        self.assertIn("C:\\Users\\User>md basicproof", proof.ocr_text)
+        self.assertIn("create prompt crop: C:\\llsers\\User>", proof.ocr_text)
+        steps = {step.name: step for step in load_script(FILEBASIC_SCRIPT).steps}
+        self.assertEqual(steps["basicproof-create-input"].actions,
+                         (("move", (925, 100)), ("type", "md basicproof")))
+        self.assertEqual(steps["basicproof-create"].actions, (("key", ("ret",)),))
+
+    def test_recorded_unreturned_create_input_cannot_complete(self):
+        fixture = Path(__file__).parent / "fixtures" / "create_unreturned_49910210961.ppm.gz"
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "create-unreturned.ppm"
+            image.write_bytes(gzip.decompress(fixture.read_bytes()))
+            self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(),
+                             "88058ae19d60419b7512e11aaa2ede5f9be4d9fbd2ec5a7658ffdebd13a5a1d3")
+            proof = ci_kvm_visual_proof.prove_basicproof_create_completion(image)
+        self.assertFalse(proof.passed)
+        self.assertIn("C:\\Users\\User>md basicproof", proof.ocr_text)
+        self.assertNotIn("create prompt crop: C:\\Users\\User>", proof.ocr_text)
+
     def test_profile_keeps_desktop_proof_then_clears_and_sets_one_scratch_file(self):
         desktop = load_script(DEFAULT_SCRIPT)
         profile = parse_script(json.loads(FILEBASIC_SCRIPT.read_text()))
@@ -43,7 +84,7 @@ class FileBasicInteractionTests(unittest.TestCase):
                           "basicproof-baseline-readback", "basicproof-set-readonly",
                           "basicproof-readback"])
         self.assertEqual([step.actions for step in profile.steps[len(desktop.steps):]], [
-            (("type", "md basicproof"),),
+            (("move", (925, 100)), ("type", "md basicproof")),
             (("key", ("ret",)),),
             (("type", "dir basicproof\n"),),
             (("type", "if not exist basicproof.txt echo filebasic>basicproof.txt\n"),),
@@ -108,7 +149,7 @@ class FileBasicInteractionTests(unittest.TestCase):
             runner.advance(23)
             self.assertTrue(runner.finished)
             self.assertEqual(runner.index, 1)
-            self.assertEqual(len(performed), 2)
+            self.assertEqual(len(performed), 3)
             self.assertEqual(list(runner.checkpoints),
                              ["basicproof-create-input", "basicproof-create"])
             self.assertFalse(any("directory-list" in name for name in captured))

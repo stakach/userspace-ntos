@@ -11,7 +11,7 @@
     {"name": "command-prompt", "actions": [{"verified_click": [100, 261]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
     {"name": "ver-input", "actions": [{"type": "ver"}], "wait_seconds": 30, "readiness_poll_seconds": 2},
     {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
-    {"name": "basicproof-create-input", "actions": [{"type": "md basicproof"}], "wait_seconds": 10, "readiness_poll_seconds": 2},
+    {"name": "basicproof-create-input", "actions": [{"move": [925, 100]}, {"type": "md basicproof"}], "wait_seconds": 10, "readiness_poll_seconds": 2},
     {"name": "basicproof-create", "actions": [{"key": ["ret"]}], "wait_seconds": 20, "readiness_poll_seconds": 2},
     {"name": "basicproof-directory-list", "actions": [{"type": "dir basicproof\n"}], "wait_seconds": 30, "readiness_poll_seconds": 2},
     {"name": "basicproof-file-create", "actions": [{"type": "if not exist basicproof.txt echo filebasic>basicproof.txt\n"}], "wait_seconds": 20},
