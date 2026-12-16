@@ -38,6 +38,7 @@ if __package__:
                                       prove_hovered_command_prompt_search_result,
                                       prove_pointer_masked_command_prompt_search_result,
                                       prove_start_menu_search_box,
+                                      prove_ver_input,
                                       prove_ver_result)
 else:
     from ci_kvm_busy_pointer_probe import BusyPointerObservation
@@ -64,6 +65,7 @@ else:
                                     prove_hovered_command_prompt_search_result,
                                     prove_pointer_masked_command_prompt_search_result,
                                     prove_start_menu_search_box,
+                                    prove_ver_input,
                                     prove_ver_result)
 
 
@@ -1321,6 +1323,7 @@ def main():
                 "search-focus": lambda name: prove_search_focus(ROOT / name),
                 "command-prompt-search": lambda name: prove_command_prompt_search_result(ROOT / name),
                 "command-prompt": lambda name: prove_ready_prompt(ROOT / name),
+                "ver-input": lambda name: prove_ver_input(ROOT / name),
                 "basicproof-create-input": lambda name: prove_basicproof_create_input(ROOT / name),
                 "basicproof-create": lambda name: prove_basicproof_create_completion(
                     ROOT / name, expect_existing=args.expect_persisted_basicproof),
