@@ -25,7 +25,8 @@ mod detached;
 pub use detached::{ExternalPnpFinishRejection, ExternalPnpFinishResult, ExternalPnpInvocation,
     ExternalPnpReturn, RetainedExternalPnp};
 pub use detached::{ExternalPnpCompletionInvocation, ExternalPnpCompletionReturn,
-    ExternalPnpCompletionRejection, ExternalPnpFilterCompletionInvocation,
+    ExternalPnpCompletionRejection, ExternalPnpCompletionPrepareRefusalReason,
+    ExternalPnpFilterCompletionInvocation,
     ExternalPnpFilterCompletionReturn, ExternalPnpFilterOutput};
 
 pub(crate) fn validate_external_parameter_layout(
