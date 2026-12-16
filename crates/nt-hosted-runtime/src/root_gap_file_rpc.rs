@@ -30,6 +30,55 @@ pub struct GapFileRpcIdentity {
     pub dispatch: GapFileRpcDispatch,
 }
 
+/// Grouping excludes the canonical IRP number; each operation still requires its exact ticket.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GapFileRpcRoute {
+    pub process_index: usize,
+    pub process_generation: u64,
+    pub file_id: u64,
+    pub device_id: u64,
+    pub major: u8,
+    pub dispatch: GapFileRpcDispatch,
+}
+
+impl GapFileRpcIdentity {
+    pub const fn route(self) -> GapFileRpcRoute {
+        GapFileRpcRoute {
+            process_index: self.process_index,
+            process_generation: self.process_generation,
+            file_id: self.file_id,
+            device_id: self.device_id,
+            major: self.major,
+            dispatch: self.dispatch,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GapFileRpcGroup {
+    pub route: GapFileRpcRoute,
+    pub calls: u64,
+    pub phases: HostedFileRpcDurations,
+}
+
+const ZERO_PHASES: HostedFileRpcDurations = HostedFileRpcDurations {
+    prepare: 0,
+    pump: 0,
+    invoke_other: 0,
+    terminal: 0,
+    bank: 0,
+    total: 0,
+};
+
+fn add_phases(total: &mut HostedFileRpcDurations, phases: HostedFileRpcDurations) {
+    total.prepare = total.prepare.saturating_add(phases.prepare);
+    total.pump = total.pump.saturating_add(phases.pump);
+    total.invoke_other = total.invoke_other.saturating_add(phases.invoke_other);
+    total.terminal = total.terminal.saturating_add(phases.terminal);
+    total.bank = total.bank.saturating_add(phases.bank);
+    total.total = total.total.saturating_add(phases.total);
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GapFileRpcEntry {
     pub identity: GapFileRpcIdentity,
@@ -38,7 +87,11 @@ pub struct GapFileRpcEntry {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct GapFileRpcSnapshot<const OPS: usize> {
+    /// First bounded exact-IRP examples; later completions remain in the group totals.
     pub entries: [Option<GapFileRpcEntry>; OPS],
+    pub groups: [Option<GapFileRpcGroup>; OPS],
+    pub total_phases: HostedFileRpcDurations,
+    pub route_overflow_phases: HostedFileRpcDurations,
     pub attempted: u64,
     pub completed: u64,
     pub active: u64,
@@ -48,6 +101,8 @@ pub struct GapFileRpcSnapshot<const OPS: usize> {
     pub unknown_clock: u64,
     pub rejected_marks: u64,
     pub capacity_overflow: u64,
+    pub sample_overflow: u64,
+    pub route_overflow: u64,
     pub yielded: u64,
     pub no_entry: u64,
 }
@@ -56,6 +111,9 @@ impl<const OPS: usize> GapFileRpcSnapshot<OPS> {
     const fn empty() -> Self {
         Self {
             entries: [None; OPS],
+            groups: [None; OPS],
+            total_phases: ZERO_PHASES,
+            route_overflow_phases: ZERO_PHASES,
             attempted: 0,
             completed: 0,
             active: 0,
@@ -65,6 +123,8 @@ impl<const OPS: usize> GapFileRpcSnapshot<OPS> {
             unknown_clock: 0,
             rejected_marks: 0,
             capacity_overflow: 0,
+            sample_overflow: 0,
+            route_overflow: 0,
             yielded: 0,
             no_entry: 0,
         }
@@ -85,8 +145,16 @@ impl<const OPS: usize> GapFileRpcSnapshot<OPS> {
             self.no_entry,
         ];
         let accounted = buckets.into_iter().try_fold(0u64, u64::checked_add);
+        let grouped = self
+            .groups
+            .iter()
+            .flatten()
+            .try_fold(0u64, |count, group| count.checked_add(group.calls));
+        let sampled = self.entries.iter().flatten().count() as u64;
         accounted == Some(self.attempted)
-            && self.entries.iter().flatten().count() as u64 == self.completed
+            && grouped.and_then(|count| count.checked_add(self.route_overflow))
+                == Some(self.completed)
+            && sampled.checked_add(self.sample_overflow) == Some(self.completed)
     }
 }
 
@@ -178,13 +246,7 @@ impl<const ROWS: usize, const OPS: usize> RootGapFileRpcLedger<ROWS, OPS> {
                 row.snapshot.straddled = row.snapshot.straddled.saturating_add(1);
                 continue;
             }
-            let used = row.snapshot.completed.saturating_add(row.snapshot.active);
-            let Some(operation) = row
-                .active
-                .iter()
-                .position(Option::is_none)
-                .filter(|_| used < OPS as u64)
-            else {
+            let Some(operation) = row.active.iter().position(Option::is_none) else {
                 row.snapshot.capacity_overflow = row.snapshot.capacity_overflow.saturating_add(1);
                 continue;
             };
@@ -245,17 +307,38 @@ impl<const ROWS: usize, const OPS: usize> RootGapFileRpcLedger<ROWS, OPS> {
                 row.snapshot.rejected_marks = row.snapshot.rejected_marks.saturating_add(1);
                 continue;
             };
-            let Some(entry) = row
+            row.snapshot.completed = row.snapshot.completed.saturating_add(1);
+            add_phases(&mut row.snapshot.total_phases, phases);
+            let route = identity.route();
+            if let Some(group) = row
+                .snapshot
+                .groups
+                .iter_mut()
+                .flatten()
+                .find(|group| group.route == route)
+            {
+                group.calls = group.calls.saturating_add(1);
+                add_phases(&mut group.phases, phases);
+            } else if let Some(slot) = row.snapshot.groups.iter_mut().find(|slot| slot.is_none()) {
+                *slot = Some(GapFileRpcGroup {
+                    route,
+                    calls: 1,
+                    phases,
+                });
+            } else {
+                row.snapshot.route_overflow = row.snapshot.route_overflow.saturating_add(1);
+                add_phases(&mut row.snapshot.route_overflow_phases, phases);
+            }
+            if let Some(entry) = row
                 .snapshot
                 .entries
                 .iter_mut()
                 .find(|entry| entry.is_none())
-            else {
-                row.snapshot.capacity_overflow = row.snapshot.capacity_overflow.saturating_add(1);
-                continue;
-            };
-            *entry = Some(GapFileRpcEntry { identity, phases });
-            row.snapshot.completed = row.snapshot.completed.saturating_add(1);
+            {
+                *entry = Some(GapFileRpcEntry { identity, phases });
+            } else {
+                row.snapshot.sample_overflow = row.snapshot.sample_overflow.saturating_add(1);
+            }
         }
     }
 
@@ -547,6 +630,44 @@ mod tests {
         let snap = ledger.retire(0, owner(5), 100).unwrap();
         assert_eq!(snap.yielded, 1);
         assert_eq!(snap.completed, 1);
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn sequential_irps_reuse_live_capacity_without_losing_phase_totals() {
+        let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        for irp in 201..211 {
+            let exact = identity(6, 101, irp);
+            let ticket = ledger.begin(exact, 110);
+            ledger.finish(ticket, exact, marks(), 130);
+        }
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.attempted, 10);
+        assert_eq!(snap.completed, 10);
+        assert_eq!(snap.capacity_overflow, 0);
+        assert_eq!(snap.groups[0].unwrap().calls, 10);
+        assert_eq!(snap.groups[0].unwrap().phases.total, 170);
+        assert_eq!(snap.sample_overflow, 8);
+        assert_eq!(snap.route_overflow, 0);
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn route_capacity_overflow_retains_unclassified_phase_time() {
+        let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        for (file, irp) in [(101, 201), (102, 202), (103, 203)] {
+            let exact = identity(6, file, irp);
+            let ticket = ledger.begin(exact, 110);
+            ledger.finish(ticket, exact, marks(), 130);
+        }
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.completed, 3);
+        assert_eq!(snap.route_overflow, 1);
+        assert_eq!(snap.sample_overflow, 1);
+        assert_eq!(snap.total_phases.total, 51);
+        assert_eq!(snap.route_overflow_phases.total, 17);
         assert!(snap.reconciles());
     }
 }

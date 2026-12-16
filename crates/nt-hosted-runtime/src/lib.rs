@@ -42,8 +42,9 @@ mod usercrit_owner_probe;
 pub use usercrit_owner_probe::UserCritOwnerWitness;
 mod root_gap_route;
 mod root_gap_file_rpc;
-pub use root_gap_file_rpc::{GapFileRpcDispatch, GapFileRpcEntry, GapFileRpcIdentity,
-    GapFileRpcRefusal, GapFileRpcSnapshot, GapFileRpcTickets, RootGapFileRpcLedger};
+pub use root_gap_file_rpc::{GapFileRpcDispatch, GapFileRpcEntry, GapFileRpcGroup,
+    GapFileRpcIdentity, GapFileRpcRefusal, GapFileRpcRoute, GapFileRpcSnapshot,
+    GapFileRpcTickets, RootGapFileRpcLedger};
 mod setup_owner_census;
 mod setup_registry_write_receipt;
 mod installer_fault_receipt;
