@@ -22,12 +22,15 @@ fn immediate_char_arm_follows_exact_successful_client_copyback_and_arg_settlemen
     let copyback = IMMEDIATE.split("if ok && !sc.redirected_user_callback && msg_returns_to_client {")
         .nth(1).expect("direct MSG copyback");
     ordered(copyback, &["direct_provider_output_len as usize == WIN32K_MSG_BYTES",
-        "img_spawn::client_copyout_mapped(", "} else if explorer_gui_client {",
+        "img_spawn::client_copyout_mapped(", "} else {",
+        "published_keyboard_message(", "if explorer_gui_client {",
         "published_char_message(", "published_char_code_unit("]);
-    ordered(IMMEDIATE, &["published_char_message(",
+    ordered(IMMEDIATE, &["published_keyboard_message(",
         "crate::win32k_arg_capture::complete_dispatch(",
         "if ok && direct_outputs_settled && !sc.redirected_user_callback",
         "authenticated_handler_result == Some(st)",
+        "if let Some(message) = published_keyboard_output {",
+        "gui_keyboard_trace::immediate(",
         "if let Some(message) = published_char_output {",
         "explorer_text_paint_trace::arm("]);
     assert!(IMMEDIATE.contains("message, published_char_unit, dispatch_id"));
@@ -39,10 +42,12 @@ fn parked_char_arm_follows_all_copyouts_and_only_the_settled_return() {
     let completion = PARKED.split("unsafe fn process_completed_user_callback_outer_dispatch(")
         .nth(1).expect("parked completion");
     ordered(completion, &["message_dispatch_output_length_matches_result(",
-        "img_spawn::client_copyout_mapped(", "published_char_message(",
+        "img_spawn::client_copyout_mapped(", "published_keyboard_message(",
+        "published_char_message(",
         "published_char_code_unit(",
         "win32k_staged_output::copy_back_completed(",
         "if output_effect != CompletedEffect::Settled {",
+        "gui_keyboard_trace::retained(",
         "explorer_text_paint_trace::arm_retained(", "CompletedEffect::Settled"]);
     assert!(PARKED.contains("wParam=<private>"));
 }

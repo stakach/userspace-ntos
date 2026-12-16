@@ -16,6 +16,12 @@ except ImportError:
 
 OCR_PUNCT_PREFIX = r"[ \t]*[^\w\s]{0,3}[ \t]*"
 COMMAND = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>[ \t]*ver[ \t]*$")
+# A painted block cursor can OCR as one or two commas on an unreturned input
+# line. prove_ver_input also checks the same frame's cursor pixels before
+# accepting that punctuation; the completed-command gate requires the result.
+VER_INPUT_COMMAND = re.compile(
+    r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>[ \t]*ver(?P<cursor>,{0,2})[ \t]*$"
+)
 # Sparse full-frame OCR drops the narrow i in Microsoft, can read Windows as
 # Wondows, and inserts spaces around version dots on the saved 7/7 frame.
 # Keep the product words, version digits, brackets, and whole result line anchored.
@@ -113,6 +119,23 @@ def contains_ver_result(text):
     """Require the typed command and its response in that order in one framebuffer."""
     command = COMMAND.search(text)
     return command is not None and RESULT.search(text, command.end()) is not None
+
+
+def contains_ver_input(text):
+    """Require the last console input line to be an exact, unreturned `ver`."""
+    title = READY_TITLE.search(text)
+    return title is not None and _ver_input_line(text[title.end():]) is not None
+
+
+def _ver_input_line(text):
+    """Find only the final typed line in one console text region."""
+    banner = READY_BANNER.search(text)
+    if banner is None:
+        return None
+    commands = list(VER_INPUT_COMMAND.finditer(text, banner.end()))
+    if not commands:
+        return None
+    return commands[-1] if not text[commands[-1].end():].strip() else None
 
 
 def readonly_attribute_path(text, name, *, readonly):
@@ -375,6 +398,95 @@ def prove_ready_prompt(image):
             return VisualProof(True, transcript, image_name=proof.image_name,
                                image_sha256=proof.image_sha256)
     return VisualProof(False, transcript, proof.error,
+                       proof.image_name, proof.image_sha256)
+
+
+def _block_cursor_after_ver(image, crop, frame):
+    """Accept cursor punctuation only when the same pixels contain a separate block cursor."""
+    try:
+        boxes = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6", "tsv"],
+            input=frame, capture_output=True, timeout=20, check=False,
+        )
+        if boxes.returncode != 0:
+            return False
+        width, height, pixels = read_ppm(image)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+    rows = csv.DictReader(io.StringIO(boxes.stdout.decode("utf-8", errors="replace")),
+                          delimiter="\t")
+    for row in rows:
+        if row.get("level") != "5":
+            continue
+        command = VER_INPUT_COMMAND.fullmatch((row.get("text") or "").strip())
+        if command is None or not command.group("cursor"):
+            continue
+        try:
+            left = crop[0] + int(row.get("left"))
+            top = crop[1] + int(row.get("top"))
+            right = left + int(row.get("width"))
+            bottom = top + int(row.get("height"))
+        except (TypeError, ValueError):
+            continue
+        cursor_left, cursor_top = right - 8, bottom - 4
+        if not (0 <= left < cursor_left < right <= width
+                and 0 <= top < cursor_top < bottom <= height):
+            continue
+        if not all(min(pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]) > 220
+                   for y in range(cursor_top, bottom)
+                   for x in range(cursor_left, right)):
+            continue
+        try:
+            line = crop_ppm(image, max(crop[0], left - 2), max(crop[1], top - 6),
+                            cursor_left, min(crop[3], bottom + 8), scale=3)
+            clipped = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
+                input=line, capture_output=True, timeout=20, check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            continue
+        if clipped.returncode == 0 and re.search(
+                r"(?im)^[a-z]:\\[^\r\n>]*[>=]ver[ \t]*$",
+                clipped.stdout.decode("utf-8", errors="replace")):
+            return True
+    return False
+
+
+def prove_ver_input(image):
+    """Inspect the current console pixels before allowing a Return key."""
+    proof = _prove_image(image, contains_ver_input,
+                         "exact ver input line not visible")
+    if proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
+        return proof
+    transcript = proof.ocr_text
+    crops = tuple(dict.fromkeys((*READY_CONSOLE_CROPS,
+                                 *_title_anchored_console_crops(image))))
+    for console in crops:
+        crop = (console[0], console[1], console[2],
+                min(console[3], console[1] + 126))
+        try:
+            frame = crop_ppm(image, *crop)
+            result = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
+                input=frame, capture_output=True, timeout=20, check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            return VisualProof(False, transcript,
+                               f"ver input crop unavailable: {error}",
+                               proof.image_name, proof.image_sha256, fatal=True)
+        foreground = result.stdout.decode("utf-8", errors="replace")
+        transcript += f"\nver input crop {crop}:\n" + foreground
+        if result.returncode != 0:
+            stderr = result.stderr.decode("utf-8", errors="replace")
+            return VisualProof(False, transcript,
+                               f"ver input crop OCR failed ({result.returncode}): {stderr.strip()}",
+                               proof.image_name, proof.image_sha256, fatal=True)
+        command = _ver_input_line(foreground)
+        if command and (not command.group("cursor")
+                        or _block_cursor_after_ver(image, crop, frame)):
+            return VisualProof(True, transcript, image_name=proof.image_name,
+                               image_sha256=proof.image_sha256)
+    return VisualProof(False, transcript, "exact ver input line not visible in console crop",
                        proof.image_name, proof.image_sha256)
 
 
