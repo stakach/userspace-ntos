@@ -9134,13 +9134,39 @@ unsafe fn prepare_service_receive(
 
 /// CONNECT and HOOK own their source Replies and provider projections directly. Their nested
 /// redrive does not borrow the File handler used by the other hosted work runners.
-unsafe fn redrive_nested_hosted_input_work() -> bool {
-    if crate::driver_launch::nested_hosted_start_fdo_ready()
-        && crate::driver_launch::redrive_nested_hosted_start_fdo() { return true; }
-    if crate::driver_launch::nested_hosted_connect_forward_ready()
-        && crate::driver_launch::redrive_nested_hosted_connect_forward() { return true; }
-    crate::driver_launch::nested_hosted_hook_forward_ready()
-        && crate::driver_launch::redrive_nested_hosted_hook_forward()
+unsafe fn redrive_nested_hosted_input_work()
+    -> Option<nt_component_suspension::NestedChildRedrive> {
+    use nt_component_suspension::{fold_nested_child_redrive, NestedChildRedrive as Outcome};
+    let mut pass = None;
+    if crate::driver_launch::nested_hosted_start_fdo_ready() {
+        // A ready row can disappear into another nested pass before selection. No row
+        // entered in that case, so it cannot fence the parked parent.
+        let outcome = crate::driver_launch::redrive_nested_hosted_start_fdo()
+            .unwrap_or(Outcome::Waiting);
+        pass = fold_nested_child_redrive(pass, outcome);
+        if outcome == Outcome::Progressed { return pass; }
+    }
+    if crate::driver_launch::nested_hosted_connect_forward_ready() {
+        let outcome = Outcome::from(crate::driver_launch::redrive_nested_hosted_connect_forward());
+        pass = fold_nested_child_redrive(pass, outcome);
+        if outcome == Outcome::Progressed { return pass; }
+    }
+    if crate::driver_launch::nested_hosted_hook_forward_ready() {
+        let outcome = Outcome::from(crate::driver_launch::redrive_nested_hosted_hook_forward());
+        pass = fold_nested_child_redrive(pass, outcome);
+    }
+    pass
+}
+
+/// Keep the exact typed result in the enclosing child pass. A certified no-entry
+/// START refusal must remain Waiting when the parked parent's decision is made.
+unsafe fn redrive_nested_hosted_input_pass(
+    pass: &mut Option<nt_component_suspension::NestedChildRedrive>,
+) -> bool {
+    use nt_component_suspension::{fold_nested_child_redrive, NestedChildRedrive as Outcome};
+    let Some(outcome) = redrive_nested_hosted_input_work() else { return false; };
+    *pass = fold_nested_child_redrive(*pass, outcome);
+    outcome == Outcome::Progressed
 }
 
 /// Every time-gated nested runner's retry deadline, the identity of ready nested runners. Each
@@ -9409,12 +9435,15 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
     let mut pass = None;
     let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
     if handler.is_null() {
-        // Unready runners are not tried; only progress counts here.
-        let progressed = redrive_nested_hosted_input_work()
-            || (crate::provider_section_broker::bootstrap_capture_ready()
-                && crate::provider_section_broker::redrive_nested_ready(core::ptr::null_mut()));
-        return (progressed.then_some(nt_component_suspension::NestedChildRedrive::Progressed),
-            progressed);
+        if redrive_nested_hosted_input_pass(&mut pass) {
+            return (pass, true);
+        }
+        if crate::provider_section_broker::bootstrap_capture_ready() {
+            pass = nt_component_suspension::fold_nested_child_redrive(pass,
+                nt_component_suspension::NestedChildRedrive::from(
+                    crate::provider_section_broker::redrive_nested_ready(core::ptr::null_mut())));
+        }
+        return (pass, pass == Some(nt_component_suspension::NestedChildRedrive::Progressed));
     }
     // Check each owner immediately before entry. A runner may reserve a large Work frame even
     // when its row is not ready, so never enter a later runner after one has progressed.
@@ -9438,10 +9467,8 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
         || unsafe { crate::driver_launch::redrive_nested_hosted_lower_pnp(handler) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_lower_file_ready(),
         || unsafe { crate::driver_launch::redrive_nested_hosted_lower_file(handler) }) { return (pass, true); }
-    // Ungated runners report only their own progress.
-    if redrive_nested_hosted_input_work() {
-        return (nt_component_suspension::fold_nested_child_redrive(pass,
-            nt_component_suspension::NestedChildRedrive::Progressed), true);
+    if redrive_nested_hosted_input_pass(&mut pass) {
+        return (pass, true);
     }
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_kernel_file_read_query_ready(),
         || unsafe { crate::driver_launch::redrive_nested_hosted_kernel_file_read_query(handler) }) { return (pass, true); }
