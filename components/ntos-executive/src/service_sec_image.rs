@@ -5045,6 +5045,14 @@ fn defer_quiesce_for_root_continuations(site: &[u8]) -> bool {
     if turns.add_device_exclusive || turns.queued_callback_exclusive {
         return true;
     }
+    if pending_owned_file_work_outstanding() {
+        if OWNED_FILE_QUIESCE_DEFER_TRACE.fetch_add(1, Ordering::Relaxed) < 8 {
+            print_str(b"[quiesce] deferring ");
+            print_str(site);
+            print_str(b": committed owned File work needs root redrive\n");
+        }
+        return true;
+    }
     if unsafe { crate::exec_handler::initial_thread_creation::retained_initial_reply_pending() } {
         if INITIAL_REPLY_QUIESCE_DEFER_TRACE.fetch_add(1, Ordering::Relaxed) < 8 {
             print_str(b"[quiesce] deferring ");
@@ -5054,6 +5062,14 @@ fn defer_quiesce_for_root_continuations(site: &[u8]) -> bool {
         return true;
     }
     defer_quiesce_for_active_user_callbacks(site)
+}
+
+static OWNED_FILE_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
+
+fn pending_owned_file_work_outstanding() -> bool {
+    // The root alone owns this table during the terminal gate. A reserved slot is
+    // not work; the table predicate observes only committed owned File rows.
+    unsafe { (&*core::ptr::addr_of!(PENDING_FILE_IO)).has_root_owned_delivery_work() }
 }
 
 unsafe fn pending_hosted_fault_endpoint_sender(

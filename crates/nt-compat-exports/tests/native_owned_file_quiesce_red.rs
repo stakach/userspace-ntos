@@ -1,0 +1,103 @@
+//! #810: the last live caller can park while its exact owned File row still needs
+//! the root's first post-park redrive. That row must veto terminal quiescence.
+
+use std::process::Command;
+
+const SERVICE: &str =
+    include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor/flow.rs");
+const TAIL: &str = include_str!("../../../components/ntos-executive/src/executor/syscall_tail.rs");
+
+fn production_function(source: &'static str, signature: &str) -> &'static str {
+    let start = source.find(signature).expect("production function");
+    let open = start + source[start..].find('{').expect("function open");
+    let mut depth = 0usize;
+    for (offset, byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[start..=open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated production function");
+}
+
+#[test]
+fn committed_owned_file_work_vetoes_terminal_quiescence_before_redrive() {
+    let parked = production_function(FLOW, "pub(super) unsafe fn mark_wait_parked(");
+    assert!(parked.contains("defer_quiesce_for_root_continuations("));
+    let handoff = production_function(TAIL, "pub(super) unsafe fn syscall_tail(");
+    let published = handoff.find("if let Some(published) = sc.published_file_io.take()")
+        .expect("published File owner handoff");
+    let branch = &handoff[published..];
+    let park = branch.find("mark_wait_parked(").expect("published owner park");
+    let redrive = branch.find("pending_file_io_redrive_all(").expect("owned File redrive");
+    assert!(park < redrive,
+        "the post-park redrive needs the retained owner to veto the gate first");
+
+    let fixture = FIXTURE.replace("/* PRODUCTION_GATE */", production_function(
+        SERVICE, "fn defer_quiesce_for_root_continuations(site: &[u8])"));
+    let directory = std::env::temp_dir().join(format!("nt-owned-file-quiesce-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let source = directory.join("fixture.rs");
+    let binary = directory.join("fixture");
+    std::fs::write(&source, fixture).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&source).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr));
+    let run = Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    let _ = std::fs::remove_dir_all(&directory);
+    assert!(run.status.success(), "production quiescence regression:\n{}{}",
+        String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+}
+
+const FIXTURE: &str = r#"
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+
+static OWNED: AtomicBool = AtomicBool::new(false);
+static PARKED_TURN: AtomicBool = AtomicBool::new(false);
+static INITIAL_REPLY: AtomicBool = AtomicBool::new(false);
+static OWNED_FILE_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
+static INITIAL_REPLY_QUIESCE_DEFER_TRACE: AtomicUsize = AtomicUsize::new(0);
+
+struct Turns { add_device_exclusive: bool, queued_callback_exclusive: bool }
+fn parked_turn_snapshot() -> Turns {
+    Turns { add_device_exclusive: PARKED_TURN.load(Ordering::Relaxed),
+        queued_callback_exclusive: false }
+}
+mod exec_handler {
+    pub mod initial_thread_creation {
+        pub fn retained_initial_reply_pending() -> bool {
+            crate::INITIAL_REPLY.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+}
+fn print_str(_: &[u8]) {}
+fn defer_quiesce_for_active_user_callbacks(_: &[u8]) -> bool { false }
+fn pending_owned_file_work_outstanding() -> bool { OWNED.load(Ordering::Relaxed) }
+
+/* PRODUCTION_GATE */
+
+#[test]
+fn only_exact_owned_work_or_an_existing_root_owner_defers() {
+    assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    OWNED.store(true, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"),
+        "committed OwnedModeInputCapture needs its first post-park redrive");
+    OWNED.store(false, Ordering::Relaxed);
+    assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"),
+        "an unrelated external pending row is not a root-owned work claim");
+    PARKED_TURN.store(true, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    PARKED_TURN.store(false, Ordering::Relaxed);
+    INITIAL_REPLY.store(true, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+}
+"#;

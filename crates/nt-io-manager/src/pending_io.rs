@@ -1170,6 +1170,15 @@ impl PendingFileIoTable {
             .any(|slot| slot.is_some_and(|pending| pending.tid == tid))
     }
 
+    /// A committed File row whose mutation or result delivery is owned by the root,
+    /// not an external completion. Keep `OwnedInline` until exact row retirement.
+    /// Reservations and rows awaiting a provider are not this wake source.
+    pub fn has_root_owned_delivery_work(&self) -> bool {
+        self.slots.iter().any(|slot| slot.is_some_and(|pending|
+            pending.operation.is_owned_work_uncommitted()
+                || matches!(pending.operation, PendingFileIoOperation::OwnedInline(_))))
+    }
+
     pub fn drain_all(&self) -> impl Iterator<Item = (usize, PendingFileIo)> + '_ {
         self.slots
             .iter()
@@ -2095,6 +2104,45 @@ mod tests {
         }
         assert_eq!(table.len(), initial_capacity + 3);
         assert!(table.capacity() >= table.len());
+    }
+
+    #[test]
+    fn externally_pending_file_row_is_not_root_owned_work() {
+        let mut table = PendingFileIoTable::new();
+        table.park(pending(19, 23, 29)).unwrap();
+        assert!(!table.has_root_owned_delivery_work());
+    }
+
+    #[test]
+    fn parked_mode_input_remains_root_owned_through_mutation_and_delivery() {
+        let mut table = PendingFileIoTable::new();
+        let mut row = pending(19, 23, 76);
+        row.major = nt_io_abi::major::IRP_MJ_SET_INFORMATION;
+        row.operation = PendingFileIoOperation::OwnedModeInputCapture(
+            PendingOwnedModeInputCapture {
+                input_va: 0x1000,
+                length: 4,
+                next_page: 0x1000,
+                pending_page: 0,
+                pending_token: 0,
+                signal_reset: false,
+            },
+        );
+        row.output_va = 0;
+        row.output_len = 0;
+        row.apc_routine = 0;
+        row.completion_port_suppressed = true;
+        row.event_obj_idx = u64::MAX;
+        let slot = table.park(row).expect("valid parked FileModeInformation owner");
+        let identity = table.identity(slot).unwrap();
+        assert!(table.has_root_owned_delivery_work());
+        assert_eq!(table.mark_mode_input_signal_reset_exact(identity, 23), Some(()));
+        assert_eq!(table.complete_mode_input_page_exact(identity, 23, 0x1000, 0, 0), Some(()));
+        assert_eq!(table.finish_mode_input_capture_exact(identity, 23, 0x16), Some(()));
+        assert!(table.has_root_owned_delivery_work());
+        assert_eq!(table.commit_owned_mode_exact(identity, 23, 0), Some(()));
+        assert!(table.has_root_owned_delivery_work(),
+            "terminal mode mutation still owes exact delivery");
     }
 
     #[test]
