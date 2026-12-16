@@ -4,7 +4,9 @@
 //! this move-only owner under its authenticated IRQ service route, Reply and token, and may
 //! retry only its local, pre-effect record reservation after that same service is observed.
 
-use crate::allocation_gate::{AllocationGateError, AllocationOwnerStamp, AllocationWaiter};
+use crate::allocation_gate::{
+    AllocationGateError, AllocationGuard, AllocationOwnerStamp, AllocationWaiter,
+};
 
 /// An unentered PutSG operation and its registered gate waiter.
 #[must_use = "retain the SG graph and IRQ service until gate admission is resolved"]
@@ -104,14 +106,14 @@ enum LocalGateAttempt<T> {
 fn attempt_local<T>(
     waiter: &AllocationWaiter<'_>,
     stamp: AllocationOwnerStamp,
-    operation: impl FnOnce() -> Option<T>,
+    operation: impl FnOnce(&AllocationGuard<'_>) -> Option<T>,
 ) -> LocalGateAttempt<T> {
     if !waiter.release_observed() {
         return LocalGateAttempt::Waiting;
     }
     match waiter.try_acquire(stamp) {
         Ok(guard) => {
-            let result = operation();
+            let result = operation(&guard);
             drop(guard);
             match result {
                 Some(value) => LocalGateAttempt::Applied(value),
@@ -145,18 +147,19 @@ impl<'a, Sg, Service: Eq> RetainedPutSgGateWait<'a, Sg, Service> {
     }
 
     /// Retry only after the exact service is revalidated by its native owner. `reserve`
-    /// must reserve a local record and perform no provider, pointer or IPC effect. The gate
-    /// guard is released before this method returns; a Busy recheck retains the waiter.
+    /// receives the acquired gate guard and must reserve a local record without provider,
+    /// pointer or IPC effects. The guard is released before this method returns; a Busy
+    /// recheck retains the waiter.
     pub fn retry_local_reservation<Claim>(
         self,
         observed_service: &Service,
         stamp: AllocationOwnerStamp,
-        reserve: impl FnOnce(&Sg) -> Option<Claim>,
+        reserve: impl FnOnce(&AllocationGuard<'_>, &Sg) -> Option<Claim>,
     ) -> PutSgGateProgress<'a, Sg, Service, Claim> {
         if observed_service != &self.service_key {
             return PutSgGateProgress::Waiting(self);
         }
-        let attempt = attempt_local(&self.waiter, stamp, || reserve(&self.sg_owner));
+        let attempt = attempt_local(&self.waiter, stamp, |guard| reserve(guard, &self.sg_owner));
         match attempt {
             LocalGateAttempt::Applied(local_claim) => {
                 PutSgGateProgress::Reserved(ReservedPutSgRetirement {
@@ -295,18 +298,19 @@ impl<'a, Sg, Service: Eq, Claim> RetainedPutSgClearWait<'a, Sg, Service, Claim> 
     }
 
     /// Retry only the local clear. This type has no root-retirement entry point, and
-    /// `clear` must have no provider, pointer or IPC effect beyond the owned record.
+    /// `clear` receives the acquired gate guard and must have no provider, pointer or IPC
+    /// effect beyond the owned record.
     pub fn retry_local_clear(
         self,
         observed_service: &Service,
         stamp: AllocationOwnerStamp,
-        clear: impl FnOnce(&Sg, &Claim) -> bool,
+        clear: impl FnOnce(&AllocationGuard<'_>, &Sg, &Claim) -> bool,
     ) -> PutSgClearProgress<'a, Sg, Service, Claim> {
         if observed_service != self.service_key() {
             return PutSgClearProgress::Waiting(self);
         }
-        let attempt = attempt_local(&self.waiter, stamp, || {
-            clear(self.sg_owner(), self.local_claim()).then_some(())
+        let attempt = attempt_local(&self.waiter, stamp, |guard| {
+            clear(guard, self.sg_owner(), self.local_claim()).then_some(())
         });
         match attempt {
             LocalGateAttempt::Applied(()) => PutSgClearProgress::Cleared(ClearedPutSgRetirement {
