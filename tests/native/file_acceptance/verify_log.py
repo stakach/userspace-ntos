@@ -9,7 +9,7 @@ RECORD = re.compile(
     r"actual=0x([0-9a-f]{16}) expected=0x([0-9a-f]{16})$"
 )
 RETIRED = re.compile(
-    r"^\[process-delete\] retired pi=(\d+) pid=(\d+) generation=(\d+) threads=(\d+)$"
+    r"^\[process-delete\] object retired pi=(\d+) pid=(\d+) generation=(\d+) threads=(\d+)$"
 )
 TERMINAL = re.compile(
     r"^\[process-terminal-committed\] pi=(\d+) pid=(\d+) generation=(\d+) "

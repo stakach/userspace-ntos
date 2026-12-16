@@ -116,7 +116,7 @@ process exit, completed SMSS wait, desktop or whole-OS acceptance. The parser
 requires every expected group, rejects every actual/expected mismatch and failure
 marker, and correlates the PID returned by genuine ProcessBasicInformation with
 an actual `[process-terminal-committed]` zero exit/signaled receipt and subsequent
-`[process-delete] retired` for the exact same PI/PID/generation. Thread counts are
+`[process-delete] object retired` for the exact same PI/PID/generation. Thread counts are
 actual retirement evidence, not assumed to include workers already retired earlier.
 The runner separately retains the unchanged desktop/sentinel verdict and requires
 the fixture parser too. Screenshots remain necessary when claiming desktop.

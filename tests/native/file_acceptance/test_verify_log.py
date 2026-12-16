@@ -30,7 +30,7 @@ def accepted_log():
         lines.extend(record(case, field, value) for _ in range(count))
     lines += [record("PASS", "cases", 21), record("EXIT-REQUEST", "status", 0),
               "[process-terminal-committed] pi=23 pid=413 generation=7 exit-status=0x00000000 signaled=1",
-              "[process-delete] retired pi=23 pid=413 generation=7 threads=2"]
+              "[process-delete] object retired pi=23 pid=413 generation=7 threads=2"]
     return "\n".join(lines)
 
 
@@ -139,6 +139,8 @@ class AcceptanceParserTests(unittest.TestCase):
 
     def test_exact_dynamic_identity_and_retirement(self):
         self.assertEqual(verify(accepted_log()), (413, 7))
+        with self.assertRaisesRegex(ValueError, "exact-generation process/thread resource retirement"):
+            verify(accepted_log().replace("[process-delete] object retired", "[process-delete] retired"))
 
     def test_actual_display_transport_prefix_and_empty_final_thread_inventory(self):
         text = accepted_log().replace("[file-acceptance]", "[smss] [file-acceptance]")
