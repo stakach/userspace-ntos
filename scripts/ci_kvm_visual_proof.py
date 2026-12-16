@@ -16,6 +16,11 @@ except ImportError:
 
 OCR_PUNCT_PREFIX = r"[ \t]*[^\w\s]{0,3}[ \t]*"
 COMMAND = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>[ \t]*ver[ \t]*$")
+# A painted block cursor can OCR as one or two commas on an unreturned input
+# line. The completed-command gate above still requires the echoed exact word.
+VER_INPUT_COMMAND = re.compile(
+    r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>[ \t]*ver,{0,2}[ \t]*$"
+)
 # Sparse full-frame OCR drops the narrow i in Microsoft, can read Windows as
 # Wondows, and inserts spaces around version dots on the saved 7/7 frame.
 # Keep the product words, version digits, brackets, and whole result line anchored.
@@ -113,6 +118,18 @@ def contains_ver_result(text):
     """Require the typed command and its response in that order in one framebuffer."""
     command = COMMAND.search(text)
     return command is not None and RESULT.search(text, command.end()) is not None
+
+
+def contains_ver_input(text):
+    """Require the last console input line to be an exact, unreturned `ver`."""
+    title = READY_TITLE.search(text)
+    banner = READY_BANNER.search(text, title.end()) if title else None
+    if banner is None:
+        return False
+    commands = list(VER_INPUT_COMMAND.finditer(text, banner.end()))
+    if not commands:
+        return False
+    return not text[commands[-1].end():].strip()
 
 
 def contains_readonly_attribute(text, name, *, readonly):
@@ -368,6 +385,40 @@ def prove_ready_prompt(image):
             return VisualProof(True, transcript, image_name=proof.image_name,
                                image_sha256=proof.image_sha256)
     return VisualProof(False, transcript, proof.error,
+                       proof.image_name, proof.image_sha256)
+
+
+def prove_ver_input(image):
+    """Inspect the current console pixels before allowing a Return key."""
+    proof = _prove_image(image, contains_ver_input,
+                         "exact ver input line not visible")
+    if proof.fatal:
+        return proof
+    transcript = proof.ocr_text
+    crops = tuple(dict.fromkeys((*READY_CONSOLE_CROPS,
+                                 *_title_anchored_console_crops(image))))
+    for crop in crops:
+        try:
+            frame = crop_ppm(image, *crop)
+            result = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
+                input=frame, capture_output=True, timeout=20, check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            return VisualProof(False, transcript,
+                               f"ver input crop unavailable: {error}",
+                               proof.image_name, proof.image_sha256, fatal=True)
+        foreground = result.stdout.decode("utf-8", errors="replace")
+        transcript += f"\nver input crop {crop}:\n" + foreground
+        if result.returncode != 0:
+            stderr = result.stderr.decode("utf-8", errors="replace")
+            return VisualProof(False, transcript,
+                               f"ver input crop OCR failed ({result.returncode}): {stderr.strip()}",
+                               proof.image_name, proof.image_sha256, fatal=True)
+        if contains_ver_input(foreground):
+            return VisualProof(True, transcript, image_name=proof.image_name,
+                               image_sha256=proof.image_sha256)
+    return VisualProof(False, transcript, "exact ver input line not visible in console crop",
                        proof.image_name, proof.image_sha256)
 
 
