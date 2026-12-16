@@ -98,6 +98,7 @@ pub struct GapFileRpcSnapshot<const OPS: usize> {
     pub straddled: u64,
     pub mismatched: u64,
     pub unknown_identity: u64,
+    pub changed_generation: u64,
     pub unknown_clock: u64,
     pub rejected_marks: u64,
     pub capacity_overflow: u64,
@@ -120,6 +121,7 @@ impl<const OPS: usize> GapFileRpcSnapshot<OPS> {
             straddled: 0,
             mismatched: 0,
             unknown_identity: 0,
+            changed_generation: 0,
             unknown_clock: 0,
             rejected_marks: 0,
             capacity_overflow: 0,
@@ -138,6 +140,7 @@ impl<const OPS: usize> GapFileRpcSnapshot<OPS> {
             self.active,
             self.straddled,
             self.unknown_identity,
+            self.changed_generation,
             self.unknown_clock,
             self.rejected_marks,
             self.capacity_overflow,
@@ -199,7 +202,8 @@ impl<const ROWS: usize, const OPS: usize> RootGapFileRpcLedger<ROWS, OPS> {
         let Some(row) = self.rows.get_mut(slot) else {
             return false;
         };
-        if row.is_some()
+        // The root gap and route ledgers replace an older Close for this owner in place.
+        if row.as_ref().is_some_and(|existing| existing.owner != owner)
             || owner.process_generation == 0
             || owner.thread_generation == 0
             || return_at_100ns == 0
@@ -221,6 +225,7 @@ impl<const ROWS: usize, const OPS: usize> RootGapFileRpcLedger<ROWS, OPS> {
     pub fn begin(
         &mut self,
         identity: GapFileRpcIdentity,
+        current_generation: Option<u64>,
         entered_at_100ns: u64,
     ) -> GapFileRpcTickets<ROWS> {
         let mut tickets = [None; ROWS];
@@ -236,6 +241,15 @@ impl<const ROWS: usize, const OPS: usize> RootGapFileRpcLedger<ROWS, OPS> {
                 || identity.irp_id == 0
             {
                 row.snapshot.unknown_identity = row.snapshot.unknown_identity.saturating_add(1);
+                continue;
+            }
+            let Some(current_generation) = current_generation.filter(|generation| *generation != 0)
+            else {
+                row.snapshot.unknown_identity = row.snapshot.unknown_identity.saturating_add(1);
+                continue;
+            };
+            if current_generation != identity.process_generation {
+                row.snapshot.changed_generation = row.snapshot.changed_generation.saturating_add(1);
                 continue;
             }
             if entered_at_100ns == 0 {
@@ -410,6 +424,14 @@ impl<const ROWS: usize, const OPS: usize> RootGapFileRpcLedger<ROWS, OPS> {
         row.snapshot.active = 0;
         Some(row.snapshot)
     }
+
+    pub fn retire_owner(&mut self, owner: SpanOwner) {
+        for row in &mut self.rows {
+            if row.as_ref().is_some_and(|existing| existing.owner == owner) {
+                *row = None;
+            }
+        }
+    }
 }
 
 impl<const ROWS: usize, const OPS: usize> Default for RootGapFileRpcLedger<ROWS, OPS> {
@@ -456,12 +478,24 @@ mod tests {
         }
     }
 
+    fn begin<const ROWS: usize, const OPS: usize>(
+        ledger: &mut RootGapFileRpcLedger<ROWS, OPS>,
+        identity: GapFileRpcIdentity,
+        entered_at_100ns: u64,
+    ) -> GapFileRpcTickets<ROWS> {
+        ledger.begin(
+            identity,
+            Some(identity.process_generation),
+            entered_at_100ns,
+        )
+    }
+
     #[test]
     fn exact_file_and_irp_phases_reconcile_inside_one_gap() {
         let mut ledger = RootGapFileRpcLedger::<1, 4>::new();
         assert!(ledger.arm(0, owner(5), 100));
-        let first = ledger.begin(identity(6, 101, 201), 110);
-        let second = ledger.begin(identity(6, 102, 202), 120);
+        let first = begin(&mut ledger, identity(6, 101, 201), 110);
+        let second = begin(&mut ledger, identity(6, 102, 202), 120);
         ledger.finish(first, identity(6, 101, 201), marks(), 130);
         ledger.finish(second, identity(6, 102, 202), marks(), 140);
         let snap = ledger.retire(0, owner(5), 100).unwrap();
@@ -480,7 +514,7 @@ mod tests {
     fn reused_process_file_and_irp_numbers_cannot_finish_another_observation() {
         let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
         assert!(ledger.arm(0, owner(5), 100));
-        let ticket = ledger.begin(identity(6, 101, 201), 110);
+        let ticket = begin(&mut ledger, identity(6, 101, 201), 110);
         ledger.finish(ticket, identity(7, 101, 201), marks(), 130);
         ledger.finish(ticket, identity(6, 102, 201), marks(), 140);
         ledger.finish(ticket, identity(6, 101, 202), marks(), 150);
@@ -503,9 +537,9 @@ mod tests {
     fn crossing_gap_boundaries_is_explicit() {
         let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
         assert!(ledger.arm(0, owner(5), 100));
-        let before = ledger.begin(identity(6, 101, 201), 90);
+        let before = begin(&mut ledger, identity(6, 101, 201), 90);
         ledger.finish(before, identity(6, 101, 201), marks(), 110);
-        let still_running = ledger.begin(identity(6, 102, 202), 120);
+        let still_running = begin(&mut ledger, identity(6, 102, 202), 120);
         let snap = ledger.retire(0, owner(5), 100).unwrap();
         assert_eq!(snap.straddled, 2);
         assert_eq!(snap.completed, 0);
@@ -520,7 +554,7 @@ mod tests {
         assert!(ledger.arm(0, owner(5), 100));
         let mut queued = identity(6, 101, 201);
         queued.dispatch = GapFileRpcDispatch::QueuedRedrive;
-        let ticket = ledger.begin(queued, 110);
+        let ticket = begin(&mut ledger, queued, 110);
         ledger.finish(ticket, identity(6, 101, 201), marks(), 130);
         assert_eq!(ledger.sample(0, owner(5), 100).unwrap().mismatched, 1);
         ledger.finish(ticket, queued, marks(), 140);
@@ -536,8 +570,8 @@ mod tests {
     fn bad_marks_and_capacity_are_accounted_without_fabricated_duration() {
         let mut ledger = RootGapFileRpcLedger::<1, 1>::new();
         assert!(ledger.arm(0, owner(5), 100));
-        let first = ledger.begin(identity(6, 101, 201), 110);
-        let overflow = ledger.begin(identity(6, 102, 202), 120);
+        let first = begin(&mut ledger, identity(6, 101, 201), 110);
+        let overflow = begin(&mut ledger, identity(6, 102, 202), 120);
         let mut invalid = marks();
         invalid.bank_ticks = 9;
         ledger.finish(first, identity(6, 101, 201), invalid, 130);
@@ -554,7 +588,7 @@ mod tests {
     fn a_reused_gap_slot_rejects_stale_ticket_and_stamp() {
         let mut ledger = RootGapFileRpcLedger::<1, 1>::new();
         assert!(ledger.arm(0, owner(5), 100));
-        let stale = ledger.begin(identity(6, 101, 201), 110);
+        let stale = begin(&mut ledger, identity(6, 101, 201), 110);
         assert!(ledger.retire(0, owner(5), 100).is_some());
         assert!(ledger.arm(0, owner(5), 200));
         ledger.finish(stale, identity(6, 101, 201), marks(), 230);
@@ -570,9 +604,9 @@ mod tests {
         assert!(ledger.arm(0, owner(5), 100));
         let mut no_route = identity(6, 101, 201);
         no_route.device_id = 0;
-        let missing = ledger.begin(no_route, 110);
+        let missing = begin(&mut ledger, no_route, 110);
         ledger.finish(missing, no_route, marks(), 130);
-        let no_clock = ledger.begin(identity(6, 102, 202), 0);
+        let no_clock = begin(&mut ledger, identity(6, 102, 202), 0);
         ledger.finish(no_clock, identity(6, 102, 202), marks(), 130);
         let snap = ledger.retire(0, owner(5), 100).unwrap();
         assert_eq!(snap.unknown_identity, 1);
@@ -586,11 +620,11 @@ mod tests {
         let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
         assert!(ledger.arm(0, owner(5), 100));
         let direct = identity(6, 101, 201);
-        let first = ledger.begin(direct, 110);
+        let first = begin(&mut ledger, direct, 110);
         ledger.refuse(first, direct, GapFileRpcRefusal::Yielded);
         let mut redrive = direct;
         redrive.dispatch = GapFileRpcDispatch::QueuedRedrive;
-        let second = ledger.begin(redrive, 120);
+        let second = begin(&mut ledger, redrive, 120);
         ledger.finish(second, redrive, marks(), 140);
         let snap = ledger.retire(0, owner(5), 100).unwrap();
         assert_eq!(snap.yielded, 1);
@@ -607,7 +641,7 @@ mod tests {
         let mut ledger = RootGapFileRpcLedger::<1, 1>::new();
         assert!(ledger.arm(0, owner(5), 100));
         let identity = identity(6, 101, 201);
-        let ticket = ledger.begin(identity, 110);
+        let ticket = begin(&mut ledger, identity, 110);
         ledger.refuse(ticket, identity, GapFileRpcRefusal::NoEntry);
         let snap = ledger.retire(0, owner(5), 100).unwrap();
         assert_eq!(snap.no_entry, 1);
@@ -621,9 +655,9 @@ mod tests {
         let mut ledger = RootGapFileRpcLedger::<1, 1>::new();
         assert!(ledger.arm(0, owner(5), 100));
         let identity = identity(6, 101, 201);
-        let stale = ledger.begin(identity, 110);
+        let stale = begin(&mut ledger, identity, 110);
         ledger.refuse(stale, identity, GapFileRpcRefusal::Yielded);
-        let live = ledger.begin(identity, 120);
+        let live = begin(&mut ledger, identity, 120);
         ledger.finish(stale, identity, marks(), 130);
         assert_eq!(ledger.sample(0, owner(5), 100).unwrap().active, 1);
         ledger.finish(live, identity, marks(), 140);
@@ -639,7 +673,7 @@ mod tests {
         assert!(ledger.arm(0, owner(5), 100));
         for irp in 201..211 {
             let exact = identity(6, 101, irp);
-            let ticket = ledger.begin(exact, 110);
+            let ticket = begin(&mut ledger, exact, 110);
             ledger.finish(ticket, exact, marks(), 130);
         }
         let snap = ledger.retire(0, owner(5), 100).unwrap();
@@ -659,7 +693,7 @@ mod tests {
         assert!(ledger.arm(0, owner(5), 100));
         for (file, irp) in [(101, 201), (102, 202), (103, 203)] {
             let exact = identity(6, file, irp);
-            let ticket = ledger.begin(exact, 110);
+            let ticket = begin(&mut ledger, exact, 110);
             ledger.finish(ticket, exact, marks(), 130);
         }
         let snap = ledger.retire(0, owner(5), 100).unwrap();
@@ -668,6 +702,52 @@ mod tests {
         assert_eq!(snap.sample_overflow, 1);
         assert_eq!(snap.total_phases.total, 51);
         assert_eq!(snap.route_overflow_phases.total, 17);
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn newer_close_replaces_the_same_owner_gap_without_accepting_its_old_ticket() {
+        let mut ledger = RootGapFileRpcLedger::<1, 1>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let old = begin(&mut ledger, identity(6, 101, 201), 110);
+        assert!(ledger.arm(0, owner(5), 200));
+        ledger.finish(old, identity(6, 101, 201), marks(), 230);
+        assert_eq!(ledger.sample(0, owner(5), 100), None);
+        let exact = identity(6, 102, 202);
+        let current = begin(&mut ledger, exact, 210);
+        ledger.finish(current, exact, marks(), 240);
+        let snap = ledger.retire(0, owner(5), 200).unwrap();
+        assert_eq!(snap.attempted, 1);
+        assert_eq!(snap.completed, 1);
+        assert!(snap.reconciles());
+    }
+
+    #[test]
+    fn owner_retirement_discards_only_that_owners_row() {
+        let mut ledger = RootGapFileRpcLedger::<2, 1>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        assert!(ledger.arm(1, owner(6), 120));
+        ledger.retire_owner(owner(5));
+        assert_eq!(ledger.sample(0, owner(5), 100), None);
+        assert!(ledger.sample(1, owner(6), 120).is_some());
+        assert!(ledger.arm(0, owner(7), 140));
+    }
+
+    #[test]
+    fn process_index_reuse_and_unreadable_generation_cannot_attribute_an_irp() {
+        let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
+        assert!(ledger.arm(0, owner(5), 100));
+        let exact = identity(6, 101, 201);
+        let reused = ledger.begin(exact, Some(7), 110);
+        let unreadable = ledger.begin(exact, None, 120);
+        ledger.finish(reused, exact, marks(), 130);
+        ledger.finish(unreadable, exact, marks(), 140);
+        let snap = ledger.retire(0, owner(5), 100).unwrap();
+        assert_eq!(snap.attempted, 2);
+        assert_eq!(snap.changed_generation, 1);
+        assert_eq!(snap.unknown_identity, 1);
+        assert_eq!(snap.completed, 0);
+        assert_eq!(snap.entries, [None, None]);
         assert!(snap.reconciles());
     }
 }
