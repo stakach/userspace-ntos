@@ -38147,7 +38147,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 if keyed_wait_wake_one(self, rendezvous, 0) {
-                    print_str(b"[keyed] NtReleaseKeyedEvent key=0x");
+                    print_str(b"[keyed] NtReleaseKeyedEvent key=");
                     print_hex_u64(key);
                     print_keyed_rendezvous_identity(rendezvous);
                     print_str(b" -> WAKE one\n");
@@ -38181,7 +38181,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 if keyed_release_wake_one(self, rendezvous, 0) {
-                    print_str(b"[keyed] NtWaitForKeyedEvent key=0x");
+                    print_str(b"[keyed] NtWaitForKeyedEvent key=");
                     print_hex_u64(key);
                     print_keyed_rendezvous_identity(rendezvous);
                     print_str(b" -> WAKE releaser\n");

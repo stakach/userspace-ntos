@@ -18905,7 +18905,7 @@ fn print_keyed_rendezvous_identity(
         nt_types::ProcessGeneration::Hosted(generation) => (true, generation),
         nt_types::ProcessGeneration::Temporary(generation) => (false, generation),
     };
-    print_str(b" object=0x");
+    print_str(b" object=");
     print_hex_u64(rendezvous.object_identity());
     print_str(b" pid=");
     print_u64(u64::from(process.pid));
@@ -18913,6 +18913,40 @@ fn print_keyed_rendezvous_identity(
     print_u64(generation);
     print_str(b" hosted=");
     print_u64(u64::from(hosted));
+}
+
+/// Bounded receipt at the parked keyed Reply boundary. The selected owner and physical shot
+/// must both be visible before an indefinite root Receive can strand a finite timeout.
+unsafe fn trace_keyed_timer_park(
+    handler: &ExecNtHandler,
+    deadline: nt_delay_execution::Deadline,
+    release: bool,
+) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    if deadline == nt_delay_execution::Deadline::Infinite
+        || SAMPLES.fetch_add(1, Ordering::Relaxed) >= 32
+    {
+        return;
+    }
+    let now = nt_time_snapshot();
+    let selected = delay_timer_next_deadline(handler, now);
+    print_str(b"[keyed-timer-park] side=");
+    print_str(if release { &b"release"[..] } else { &b"wait"[..] });
+    print_str(b" now/selected/source/shot/shot-source/irq/ticks=");
+    print_u64(now.monotonic_100ns);
+    print_str(b"/");
+    print_u64(selected.map_or(u64::MAX, |(value, _)| value));
+    print_str(b"/");
+    print_u64(selected.map_or(u64::MAX, |(_, source)| source));
+    print_str(b"/");
+    print_u64(LAST_REARM_AUTHORITY.physical_wake_100ns());
+    print_str(b"/");
+    print_u64(LAST_REARM_SOURCE.load(Ordering::Relaxed));
+    print_str(b"/");
+    print_u64(DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire) as u64);
+    print_str(b"/");
+    print_u64(TIMER_TICKS_SEEN.load(Ordering::Relaxed));
+    print_str(b"\n");
 }
 
 /// PARK the current caller on a keyed-event key (`NtWaitForKeyedEvent`). This is the same
