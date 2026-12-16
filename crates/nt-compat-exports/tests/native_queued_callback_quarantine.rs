@@ -150,6 +150,8 @@ const QUEUE_ITEMS: &[&str] = &[
 ];
 
 const SERVICE_ITEMS: &[&str] = &[
+    "pub(crate) struct ParkedRootQueuedCallbackPermit",
+    "impl ParkedRootQueuedCallbackPermit",
     "enum ConnectPumpSettlement",
     "enum FilePumpTurn",
     "unsafe fn settle_queued_callback_turn(",
