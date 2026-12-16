@@ -22,11 +22,11 @@ fn irq_wall_does_not_unwind_the_brokers_transaction_or_leases() {
     let dispatch = "    let result = session.drive_dispatch(0, dispatch);";
     let start = source.find(dispatch).expect("interrupt root dispatch");
     let end = source[start..]
-        .find("    service_release?;")
+        .find("    if matches!(&result, Ok(HostedIrqDispatchDrive::Parked)) {")
         .map(|offset| start + offset)
-        .expect("interrupt root dispatch result");
+        .expect("interrupt parked dispatch branch");
     let native = &source[start..end];
-    let fixture = format!("{IRQ_BROKER_SUPPORT}\n{native}\n    Ok(HostedIrqRootDispatchOutcome::Completed(result))\n}}\n{IRQ_BROKER_CASE}");
+    let fixture = format!("{IRQ_BROKER_SUPPORT}\n{native}\n    SERVICE_RELEASES.fetch_add(1, Ordering::SeqCst);\n    ARENA_FINISHES.fetch_add(1, Ordering::SeqCst);\n    OUTER_RELEASES.fetch_add(1, Ordering::SeqCst);\n    Ok(HostedIrqRootDispatchOutcome::Completed(result.unwrap()))\n}}\n{IRQ_BROKER_CASE}");
     run_native_fixture(fixture);
 }
 
@@ -36,11 +36,11 @@ fn dpc_wall_retains_the_entered_activation_before_normal_completion() {
     let dispatch = "    let result = session.drive_dispatch(0, dispatch);";
     let start = source.rfind(dispatch).expect("DPC root dispatch");
     let end = source[start..]
-        .find("    super::hosted_dpc_transition_trace::record(")
+        .find("    let result = match result {")
         .map(|offset| start + offset)
-        .expect("normal DPC completion");
+        .expect("DPC terminal result");
     let native = &source[start..end];
-    let fixture = format!("{DPC_SUPPORT}\n{native}\n    result\n}}\n{DPC_CASE}");
+    let fixture = format!("{DPC_SUPPORT}\n{native}\n    Ok(result.unwrap())\n}}\n{DPC_CASE}");
     run_native_fixture(fixture);
 }
 

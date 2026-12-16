@@ -495,6 +495,22 @@ impl HostedDpcTable {
         }))
     }
 
+    /// Authenticate the exact entered DPC before a retained root service resumes.
+    pub fn owns_activation(&self, activation: HostedDpcActivation) -> bool {
+        self.record_index(activation.identity).ok().is_some_and(|index| {
+            let record = &self.records[index];
+            record.live
+                && record.routine == activation.routine
+                && record.deferred_context == activation.deferred_context
+                && record.in_flight.is_some_and(|queued| {
+                    queued.sequence == activation.sequence
+                        && queued.resource == activation.resource
+                        && queued.argument1 == activation.system_argument1
+                        && queued.argument2 == activation.system_argument2
+                })
+        })
+    }
+
     pub fn complete(&mut self, activation: HostedDpcActivation) -> Result<(), HostedDpcError> {
         let index = self.record_index(activation.identity)?;
         let record = &mut self.records[index];
@@ -737,6 +753,24 @@ mod tests {
         table.abort(activation).unwrap();
 
         assert_eq!(table.begin_next(owner), Ok(Some(activation)));
+    }
+
+    #[test]
+    fn retained_activation_requires_its_exact_in_flight_owner() {
+        let mut table = HostedDpcTable::new();
+        let active_owner = owner(73);
+        let identity = table.register(active_owner, 0x1000, 0x2000, 0x3000).unwrap();
+        table.queue(identity, 0x44, 0x55).unwrap();
+        let activation = table.begin_next(active_owner).unwrap().unwrap();
+        assert!(table.owns_activation(activation));
+        assert!(!table.owns_activation(HostedDpcActivation {
+            sequence: activation.sequence + 1, ..activation
+        }));
+        assert!(!table.owns_activation(HostedDpcActivation {
+            identity: HostedDpcIdentity { owner: owner(74), ..identity }, ..activation
+        }));
+        table.complete(activation).unwrap();
+        assert!(!table.owns_activation(activation));
     }
 
     #[test]

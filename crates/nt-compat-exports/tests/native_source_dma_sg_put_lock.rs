@@ -55,7 +55,16 @@ fn put_sg_preserves_copyback_and_releases_guard_before_provider_effects() {
         "fn s_dma_flush_adapter_buffers(",
         1,
     );
-    let fixture = format!("{PORTS}\n{copy}\n{flush}\n{claim_helpers}\n{helpers}\n{host_body}\n{CASES}");
+    let gate_start = source.find("    unsafe fn acquire_for_put_sg(")
+        .expect("native PutSG gate admission");
+    let gate_end = source[gate_start..].find("\n    }\n}\nconst HOSTED_DMA_RECORD_FLAG")
+        .map(|offset| gate_start + offset + "\n    }".len())
+        .expect("end of native PutSG gate admission");
+    let gate_method = &source[gate_start..gate_end];
+    syn::parse_str::<syn::ImplItemFn>(gate_method)
+        .expect("complete native PutSG gate admission body");
+    let ports = PORTS.replace("/* NATIVE_PUT_SG_GATE_ADMISSION */", gate_method);
+    let fixture = format!("{ports}\n{copy}\n{flush}\n{claim_helpers}\n{helpers}\n{host_body}\n{CASES}");
     let directory =
         std::env::temp_dir().join(format!("nt-native-dma-sg-put-lock-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -110,7 +119,9 @@ const HOSTED_SG_CONTEXT_LENGTH: u64 = 0x20;
 const HOSTED_SG_CONTEXT_WRITE_TO_DEVICE: u64 = 0x28;
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static GATE_BUSY_OBSERVED: AtomicBool = AtomicBool::new(false);
+static SERVICE_WAITS: AtomicUsize = AtomicUsize::new(0);
 thread_local! { static CURRENT_THREAD_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static IRQ_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 static RETIRE_SUCCEEDS: AtomicBool = AtomicBool::new(false);
 static INVALIDATE_ON_LAST_ALIAS: AtomicBool = AtomicBool::new(false);
 static RETIRED_ALIASES: AtomicUsize = AtomicUsize::new(0);
@@ -124,8 +135,76 @@ static mut CONTEXT: [u64; 8] = [0; 8];
 static mut TOKEN: [u64; 4] = [0x4D41_5052_4547_3031, 1, 7, 0];
 static mut FSD_SHARED_VADDR: u64 = 0;
 
-struct HostedDmaAllocationGuard;
+const FSD_SERVICE_DMA_ADAPTER_LABEL: u64 = 19;
+const STATUS_SUCCESS: i32 = 0;
+struct FixtureGate;
+static HOSTED_DMA_ALLOCATION_GATE: FixtureGate = FixtureGate;
+mod nt_dma_manager {
+    pub mod allocation_gate {
+        pub struct AllocationWaiter;
+        impl AllocationWaiter { pub fn observed_epoch(&self) -> u64 { 0 } }
+        pub enum AllocationWaitAdmission {
+            Acquired(()),
+            Busy { waiter: AllocationWaiter, holder: u64 },
+            InvalidOwner,
+        }
+    }
+}
+impl FixtureGate {
+    fn try_acquire_or_register(&self, _: u64) -> nt_dma_manager::allocation_gate::AllocationWaitAdmission {
+        use nt_dma_manager::allocation_gate::{AllocationWaitAdmission, AllocationWaiter};
+        if LOCKED.swap(true, Ordering::AcqRel) {
+            GATE_BUSY_OBSERVED.store(true, Ordering::Release);
+            AllocationWaitAdmission::Busy { waiter: AllocationWaiter, holder: 1 }
+        } else {
+            CURRENT_THREAD_GUARD.with(|held| assert!(!held.replace(true)));
+            AllocationWaitAdmission::Acquired(())
+        }
+    }
+}
+mod nt_hosted_runtime {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HostedIrqServiceKind { DmaGateWait }
+    pub const HOSTED_IRQ_ARENA_ARGUMENT_CAP: usize = 12;
+    pub struct HostedIrqServiceCommand {
+        pub kind: HostedIrqServiceKind,
+        pub service_id: u64,
+        pub target_domain_id: u64,
+        pub target_domain_cookie: u64,
+        pub authority_cookie: u64,
+        pub grant: u64,
+        pub argument_count: u8,
+        pub arguments: [u64; HOSTED_IRQ_ARENA_ARGUMENT_CAP],
+    }
+    pub struct HostedIrqArenaResult {
+        pub status: i32,
+        pub faulted: bool,
+        pub value_count: u8,
+    }
+}
+struct Identity { domain_id: u64, domain_cookie: u64 }
+unsafe fn hosted_irq_lane_context() -> Option<((), Identity, (), u8, u64)> {
+    IRQ_CONTEXT.with(|active| active.get().then_some(((), Identity {
+        domain_id: 7, domain_cookie: 11,
+    }, (), 0, 13)))
+}
+fn hosted_irq_lane_protocol_fault(_: u64) -> ! { panic!("IRQ gate protocol fault") }
+unsafe fn hosted_irq_lane_service(
+    command: nt_hosted_runtime::HostedIrqServiceCommand,
+) -> nt_hosted_runtime::HostedIrqArenaResult {
+    assert_eq!(command.kind, nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait);
+    assert_eq!((command.service_id, command.target_domain_id,
+        command.target_domain_cookie, command.authority_cookie, command.grant,
+        command.argument_count), (19, 7, 11, 0, 13, 4));
+    assert_eq!((command.arguments[1], command.arguments[2]), (7, 11));
+    assert!(matches!(command.arguments[0], 1 | 2));
+    SERVICE_WAITS.fetch_add(1, Ordering::SeqCst);
+    while LOCKED.load(Ordering::Acquire) { std::thread::yield_now(); }
+    nt_hosted_runtime::HostedIrqArenaResult { status: 0, faulted: false, value_count: 0 }
+}
+struct HostedDmaAllocationGuard { _lease: () }
 impl HostedDmaAllocationGuard {
+    fn stamp() -> u64 { 1 }
     fn acquire() -> Self {
         if LOCKED.load(Ordering::Acquire) {
             GATE_BUSY_OBSERVED.store(true, Ordering::Release);
@@ -134,8 +213,9 @@ impl HostedDmaAllocationGuard {
         CURRENT_THREAD_GUARD.with(|held| {
             assert!(!held.replace(true), "recursive guard on the current lane");
         });
-        Self
+        Self { _lease: () }
     }
+    /* NATIVE_PUT_SG_GATE_ADMISSION */
 }
 impl Drop for HostedDmaAllocationGuard {
     fn drop(&mut self) {
@@ -240,7 +320,9 @@ struct FixtureMemory {
 fn reset_with(kind: u64, write_to_device: u8) -> FixtureMemory {
     LOCKED.store(false, Ordering::Release);
     GATE_BUSY_OBSERVED.store(false, Ordering::Release);
+    SERVICE_WAITS.store(0, Ordering::Release);
     CURRENT_THREAD_GUARD.with(|held| held.set(false));
+    IRQ_CONTEXT.with(|active| active.set(false));
     RETIRE_SUCCEEDS.store(false, Ordering::Release);
     INVALIDATE_ON_LAST_ALIAS.store(false, Ordering::Release);
     RETIRED_ALIASES.store(0, Ordering::Relaxed);
@@ -292,7 +374,10 @@ fn contended_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
     // may query its exact SG graph but must neither spin forever nor return void
     // before its local reservation and root retirement are complete.
     LOCKED.store(true, Ordering::Release);
-    let worker = std::thread::spawn(|| s_dma_put_scatter_gather_list(7, 11, 0));
+    let worker = std::thread::spawn(|| {
+        IRQ_CONTEXT.with(|active| active.set(true));
+        s_dma_put_scatter_gather_list(7, 11, 0)
+    });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     while QUERIES.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
         std::thread::yield_now();
@@ -302,6 +387,11 @@ fn contended_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
         std::thread::yield_now();
     }
     assert!(GATE_BUSY_OBSERVED.load(Ordering::Acquire), "PutSG must observe the busy local gate");
+    while SERVICE_WAITS.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(SERVICE_WAITS.load(Ordering::Acquire), 1,
+        "one entered IRQ callback must publish a no-effect gate wait");
     assert_eq!(RETIRES.load(Ordering::Acquire), 0, "no root effect before gate admission");
     assert!(!worker.is_finished(), "void PutSG cannot lose the SG owner on Busy");
     LOCKED.store(false, Ordering::Release);

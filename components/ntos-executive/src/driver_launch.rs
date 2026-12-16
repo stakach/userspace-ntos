@@ -12734,6 +12734,56 @@ impl HostedDmaAllocationGuard {
             }
         }
     }
+
+    /// A PutSG callback on an IRQ lane must yield its entered callback to the root when another
+    /// worker holds the allocation gate. The waiter stays on this stack across the service Call;
+    /// a Reply only retries local admission and never authorizes a provider effect.
+    #[track_caller]
+    unsafe fn acquire_for_put_sg(adapter: u64, list: u64, phase: u64) -> Self {
+        use nt_dma_manager::allocation_gate::AllocationWaitAdmission;
+
+        if hosted_irq_lane_context().is_none() {
+            return Self::acquire();
+        }
+        let stamp = Self::stamp();
+        loop {
+            match HOSTED_DMA_ALLOCATION_GATE.try_acquire_or_register(stamp) {
+                AllocationWaitAdmission::Acquired(lease) => return Self { _lease: lease },
+                AllocationWaitAdmission::Busy { waiter, .. } => {
+                    let (_, identity, _, depth, grant) = hosted_irq_lane_context()
+                        .unwrap_or_else(|| hosted_irq_lane_protocol_fault(list));
+                    if depth != 0 {
+                        // A nested dispatch has root-side post-processing on the C/Rust stack.
+                        // Until that continuation is durable, stop the worker so the broker
+                        // walls the whole transaction rather than popping an entered frame.
+                        drop(waiter);
+                        hosted_irq_lane_protocol_fault(list);
+                    }
+                    let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+                    arguments[..4].copy_from_slice(&[
+                        phase, adapter, list, waiter.observed_epoch(),
+                    ]);
+                    let result = hosted_irq_lane_service(nt_hosted_runtime::HostedIrqServiceCommand {
+                        kind: nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait,
+                        service_id: FSD_SERVICE_DMA_ADAPTER_LABEL,
+                        target_domain_id: identity.domain_id,
+                        target_domain_cookie: identity.domain_cookie,
+                        authority_cookie: 0,
+                        grant,
+                        argument_count: 4,
+                        arguments,
+                    });
+                    if result.faulted || result.status != STATUS_SUCCESS || result.value_count != 0 {
+                        hosted_irq_lane_protocol_fault(list);
+                    }
+                    drop(waiter);
+                }
+                AllocationWaitAdmission::InvalidOwner => {
+                    hosted_irq_lane_protocol_fault(list);
+                }
+            }
+        }
+    }
 }
 const HOSTED_DMA_RECORD_FLAG_WRITE_TO_DEVICE: u64 = 1;
 const HOSTED_DMA_MAP_REGISTER_SIGNATURE: u64 = 0x4D41_5052_4547_3031; // "MAPREG01"
@@ -14980,7 +15030,9 @@ extern "win64" fn s_dma_put_scatter_gather_list(
         // Mark every local mapping for this token before an external effect. A duplicate PutSG
         // sees the reservation and cannot replay an uncertain provider retirement.
         let plan = {
-            let _allocation_guard = HostedDmaAllocationGuard::acquire();
+            let _allocation_guard = HostedDmaAllocationGuard::acquire_for_put_sg(
+                adapter, scatter_gather, 1,
+            );
             dma_reserve_sg_records_under_gate(
                 &_allocation_guard,
                 adapter,
@@ -14998,7 +15050,9 @@ extern "win64" fn s_dma_put_scatter_gather_list(
             dma_copy_bytes(source_va, bounce_va, copy_len);
         }
         if dma_retire_sg_list(adapter, scatter_gather) {
-            let _allocation_guard = HostedDmaAllocationGuard::acquire();
+            let _allocation_guard = HostedDmaAllocationGuard::acquire_for_put_sg(
+                adapter, scatter_gather, 2,
+            );
             dma_clear_retired_sg_records_under_gate(&_allocation_guard, plan.claim);
         }
     }
@@ -62765,6 +62819,13 @@ unsafe fn hosted_irq_cr8_fault_lane(
 }
 
 unsafe fn hosted_irq_lane_is_referenced(lane: &HostedIrqLaneRuntime) -> bool {
+    let active_dma_wait = (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter().any(|row| {
+        row.scan.leases().iter().any(|held| {
+            held.connection.binding.projection_instance == lane.projection_instance
+                && held.connection.binding.projection_domain == lane.domain
+                && held.connection.lane_generation == lane.identity.lane_generation
+        })
+    });
     let connection = hosted_irq_connections().is_some_and(|connections| {
         connections.iter().any(|connection| {
             connection.rundown.disposition() == InterruptConnectionDisposition::Active
@@ -62779,6 +62840,7 @@ unsafe fn hosted_irq_lane_is_referenced(lane: &HostedIrqLaneRuntime) -> bool {
         lane.identity.lane_generation,
     );
     hosted_irq_broker::quarantine_blocks_lane_retirement(lane.identity)
+        || active_dma_wait
         || hosted_irq_stack_lease::blocks_lane_retirement(lane.identity)
         || hosted_class_callback_thunk::references_irq_lane(
             lane.projection_instance,
@@ -63054,6 +63116,8 @@ pub(crate) fn hosted_retained_record_census() -> [Option<(usize, usize)>; 4] {
 
 pub(crate) fn hosted_irq_work_pending() -> bool {
     HOSTED_IRQ_PENDING_EVENTS.load(Ordering::Acquire) != 0
+        || unsafe { !(&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).is_empty() }
+        || unsafe { hosted_irq_broker::active_dma_gate_dpc_pending() }
 }
 
 pub(crate) fn hosted_irq_retry_next_deadline() -> Option<u64> {
@@ -63107,6 +63171,11 @@ unsafe fn release_hosted_irq_line_caps(
     line: &mut HostedIrqLine,
     connection_deliveries_drained: bool,
 ) -> u64 {
+    if (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter()
+        .any(|row| row.line.rundown.identity() == line.rundown.identity())
+    {
+        return 1;
+    }
     if (&*core::ptr::addr_of!(QUARANTINED_IRQ_DELIVERIES)).iter()
         .any(|row| row.delivery.identity == line.rundown.identity())
     {
@@ -63476,6 +63545,14 @@ unsafe fn retire_hosted_irq_connection(
         Err(error) => return Err(hosted_hal_status(error)),
     }
     let physical_line = connection.physical_line;
+    if (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter().any(|row| {
+        row.scan.leases().iter().any(|held| {
+            held.lease.identity == connection.rundown.identity()
+                && held.connection.route == connection.route
+        })
+    }) {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
     let last_on_line = hosted_irq_connections().is_none_or(|connections| {
         connections.iter().enumerate().all(|(index, candidate)| {
             index == connection_index
@@ -63644,6 +63721,7 @@ unsafe fn hosted_irq_projection_matches(connection: HostedIrqConnection) -> bool
 enum HostedIrqConnectionDispatchOutcome {
     Completed(bool),
     DeferredBusy,
+    Parked(hosted_irq_broker::HostedIrqParkedSession),
     Quarantined,
 }
 
@@ -63723,35 +63801,15 @@ unsafe fn dispatch_hosted_irq_connection_on_lane(
             Err(status)
         }
         Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Completed(result)) => {
-            if result.faulted || result.status != STATUS_SUCCESS || result.value_count != 1 {
-                refresh_hosted_device_resource_state(binding, irq_shared);
-                return Err(if result.status == STATUS_SUCCESS {
-                    nt_status::NtStatus::INVALID_DEVICE_REQUEST
-                } else {
-                    nt_status::NtStatus(result.status)
-                });
-            }
-            let claimed = result.claimed();
-            let deliveries =
-                read_volatile((irq_shared + SH_RESOURCE_INTERRUPT_DELIVERIES) as *const u64);
-            write_volatile(
-                (irq_shared + SH_RESOURCE_INTERRUPT_DELIVERED_VECTOR) as *mut u64,
-                route.tokens.vector as u64,
-            );
-            write_volatile(
-                (irq_shared + SH_RESOURCE_INTERRUPT_ISR_CLAIMED) as *mut u64,
-                claimed as u64,
-            );
-            write_volatile(
-                (irq_shared + SH_RESOURCE_INTERRUPT_DELIVERIES) as *mut u64,
-                deliveries.saturating_add(1),
-            );
-            refresh_hosted_device_resource_state(binding, irq_shared);
-            Ok(HostedIrqConnectionDispatchOutcome::Completed(claimed))
+            record_hosted_irq_completed(binding, route, irq_shared, result)
+                .map(HostedIrqConnectionDispatchOutcome::Completed)
         }
         Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::DeferredBusy) => {
             refresh_hosted_device_resource_state(binding, irq_shared);
             Ok(HostedIrqConnectionDispatchOutcome::DeferredBusy)
+        }
+        Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Parked(owner)) => {
+            Ok(HostedIrqConnectionDispatchOutcome::Parked(owner))
         }
         Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Quarantined) => {
             Ok(HostedIrqConnectionDispatchOutcome::Quarantined)
@@ -63759,15 +63817,247 @@ unsafe fn dispatch_hosted_irq_connection_on_lane(
     }
 }
 
+unsafe fn record_hosted_irq_completed(
+    binding: HostedDeviceBinding,
+    route: nt_resource_manager::ConnectedInterrupt,
+    irq_shared: u64,
+    result: nt_hosted_runtime::HostedIrqArenaResult,
+) -> Result<bool, nt_status::NtStatus> {
+    if result.faulted || result.status != STATUS_SUCCESS || result.value_count != 1 {
+        refresh_hosted_device_resource_state(binding, irq_shared);
+        return Err(if result.status == STATUS_SUCCESS {
+            nt_status::NtStatus::INVALID_DEVICE_REQUEST
+        } else {
+            nt_status::NtStatus(result.status)
+        });
+    }
+    let claimed = result.claimed();
+    let deliveries = read_volatile((irq_shared + SH_RESOURCE_INTERRUPT_DELIVERIES) as *const u64);
+    write_volatile((irq_shared + SH_RESOURCE_INTERRUPT_DELIVERED_VECTOR) as *mut u64,
+        route.tokens.vector as u64);
+    write_volatile((irq_shared + SH_RESOURCE_INTERRUPT_ISR_CLAIMED) as *mut u64,
+        claimed as u64);
+    write_volatile((irq_shared + SH_RESOURCE_INTERRUPT_DELIVERIES) as *mut u64,
+        deliveries.saturating_add(1));
+    refresh_hosted_device_resource_state(binding, irq_shared);
+    Ok(claimed)
+}
+
 enum HostedIrqServiceOutcome {
     Serviced(u64),
     DeferredBusy,
+    Parked,
 }
 
 #[derive(Clone, Copy)]
 struct HostedIrqLeasedConnection {
     connection: HostedIrqConnection,
     lease: InterruptConnectionLease,
+}
+
+impl core::borrow::Borrow<InterruptConnectionLease> for HostedIrqLeasedConnection {
+    fn borrow(&self) -> &InterruptConnectionLease { &self.lease }
+}
+
+struct ActiveDmaGateIrq {
+    line: HostedIrqLine,
+    scan: nt_kernel_exec::RetainedInterruptScanOwner<
+        hosted_irq_broker::HostedIrqGateWaitKey,
+        HostedIrqLeasedConnection,
+    >,
+    broker: hosted_irq_broker::HostedIrqParkedSession,
+    claimed: u64,
+    dispatched: u64,
+    due_100ns: u64,
+}
+
+static mut ACTIVE_DMA_GATE_IRQS: Vec<ActiveDmaGateIrq> = Vec::new();
+
+unsafe fn active_dma_gate_irq_still_owned(row: &ActiveDmaGateIrq) -> bool {
+    let delivery = row.scan.delivery();
+    let line_current = hosted_irq_lines().is_some_and(|lines| lines.iter().any(|line| {
+        line.rundown.identity() == delivery.identity
+            && line.physical_line == row.line.physical_line
+            && line.event_bit == row.line.event_bit
+            && line.handler_cap == row.line.handler_cap
+            && line.rundown.disposition() == nt_kernel_exec::InterruptLineDisposition::Active
+            && line.rundown.phase()
+                == nt_kernel_exec::InterruptLineDeliveryPhase::Scanning(delivery.sequence)
+            && !line.rundown.hardware_masked()
+    }));
+    line_current
+        && row.scan.leases().iter().all(|held| {
+            hosted_irq_connections().is_some_and(|connections| connections.iter().any(|live| {
+                *live == held.connection
+                    && live.rundown.has_delivery_lease()
+                    && hosted_physical_irq_lease_live(
+                        live.route.tokens.interrupt_id, live.route,
+                    )
+            }))
+        })
+        && row.scan.leases().iter().any(|held| held.connection == row.broker.connection())
+}
+
+unsafe fn quarantine_active_dma_gate_irq(row: ActiveDmaGateIrq) -> nt_status::NtStatus {
+    row.broker.quarantine();
+    let (delivery, leased) = row.scan.into_quarantine_parts();
+    retain_walled_irq_delivery(row.line, delivery, leased)
+}
+
+unsafe fn poll_active_dma_gate_irqs() -> u64 {
+    let budget = (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).len();
+    let mut serviced = 0u64;
+    for _ in 0..budget {
+        let Some(mut row) = nt_kernel_exec::take_next_retained_interrupt_row(
+            &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)) else { break; };
+        let now = crate::monotonic_time_100ns();
+        if !active_dma_gate_irq_still_owned(&row) {
+            let _ = quarantine_active_dma_gate_irq(row);
+            continue;
+        }
+        if row.due_100ns > now {
+            HOSTED_IRQ_RETRY_WAKE.publish(row.due_100ns);
+            (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).push(row);
+            continue;
+        }
+        if row.broker.release_observed() == Some(false) {
+            row.due_100ns = now.saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS);
+            HOSTED_IRQ_RETRY_WAKE.publish(row.due_100ns);
+            (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).push(row);
+            continue;
+        }
+        let Some(key) = row.broker.key() else {
+            let _ = quarantine_active_dma_gate_irq(row);
+            continue;
+        };
+        let connection = row.broker.connection();
+        let line = row.line;
+        let claimed_before = row.claimed;
+        let dispatched_before = row.dispatched;
+        let mut scan = row.scan;
+        match row.broker.resume() {
+            Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Parked(broker)) => {
+                let Some(next_key) = broker.key() else {
+                    broker.quarantine();
+                    let (delivery, leased) = scan.into_quarantine_parts();
+                    let _ = retain_walled_irq_delivery(line, delivery, leased);
+                    continue;
+                };
+                if scan.rekey_parked(key, next_key).is_err() {
+                    broker.quarantine();
+                    let (delivery, leased) = scan.into_quarantine_parts();
+                    let _ = retain_walled_irq_delivery(line, delivery, leased);
+                    continue;
+                }
+                let due = crate::monotonic_time_100ns()
+                    .saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS);
+                (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).push(ActiveDmaGateIrq {
+                    line, scan, broker, claimed: claimed_before, dispatched: dispatched_before,
+                    due_100ns: due,
+                });
+                HOSTED_IRQ_RETRY_WAKE.publish(due);
+            }
+            Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Completed(result)) => {
+                let completed = hosted_device_binding_by_device_id(connection.binding.device_id)
+                    .filter(|binding| *binding == connection.binding)
+                    .and_then(|binding| hosted_irq_private_projection(connection)
+                        .map(|(shared, _)| (binding, shared)))
+                    .ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)
+                    .and_then(|(binding, shared)| {
+                        record_hosted_irq_completed(binding, connection.route, shared, result)
+                    });
+                let Ok(is_claimed) = completed else {
+                    let (delivery, leased) = scan.into_quarantine_parts();
+                    let _ = retain_walled_irq_delivery(line, delivery, leased);
+                    continue;
+                };
+                let Ok(progress) = scan.resume_current(key, is_claimed) else {
+                    let (delivery, leased) = scan.into_quarantine_parts();
+                    let _ = retain_walled_irq_delivery(line, delivery, leased);
+                    continue;
+                };
+                let claimed = claimed_before.saturating_add(u64::from(is_claimed));
+                let outcome = match progress {
+                    InterruptScanProgress::Complete { .. } => match scan.finish() {
+                        Ok((delivery, leased)) =>
+                            finish_hosted_irq_scan(line, delivery, leased, claimed, true),
+                        Err(owner) => {
+                            let (delivery, leased) = owner.into_quarantine_parts();
+                            Err(retain_walled_irq_delivery(line, delivery, leased))
+                        }
+                    },
+                    InterruptScanProgress::Continue => match scan.into_ready_parts() {
+                        Ok((delivery, leased, scan)) => {
+                            let line_index = hosted_irq_lines().and_then(|lines| lines.iter()
+                                .position(|live| live.rundown.identity() == line.rundown.identity()));
+                            match line_index {
+                                Some(index) => drive_hosted_irq_scan(index, line, delivery,
+                                    leased, scan, claimed, dispatched_before.saturating_add(1)),
+                                None => Err(retain_walled_irq_delivery(line, delivery, leased)),
+                            }
+                        }
+                        Err(owner) => {
+                            let (delivery, leased) = owner.into_quarantine_parts();
+                            Err(retain_walled_irq_delivery(line, delivery, leased))
+                        }
+                    },
+                };
+                if matches!(outcome, Ok(HostedIrqServiceOutcome::Serviced(_))) {
+                    serviced = serviced.saturating_add(1);
+                }
+            }
+            _ => {
+                // The broker already retains uncertain service ownership. Mask the line and
+                // retain every lease without acknowledging its hardware handler.
+                let (delivery, leased) = scan.into_quarantine_parts();
+                let _ = retain_walled_irq_delivery(line, delivery, leased);
+            }
+        }
+    }
+    serviced
+}
+
+unsafe fn retain_active_dma_gate_irq(
+    line: HostedIrqLine,
+    delivery: InterruptLineDelivery,
+    leased: Vec<HostedIrqLeasedConnection>,
+    scan: InterruptScan,
+    broker: hosted_irq_broker::HostedIrqParkedSession,
+    claimed: u64,
+    dispatched: u64,
+) -> Result<HostedIrqServiceOutcome, nt_status::NtStatus> {
+    let Some(key) = broker.key() else {
+        broker.quarantine();
+        return Err(retain_walled_irq_delivery(line, delivery, leased));
+    };
+    let mut owner = match nt_kernel_exec::RetainedInterruptScanOwner::new(
+        delivery, leased, scan,
+    ) {
+        Ok(owner) => owner,
+        Err((_, delivery, leased, _scan)) => {
+            broker.quarantine();
+            return Err(retain_walled_irq_delivery(line, delivery, leased));
+        }
+    };
+    if owner.park_current(key).is_err() {
+        broker.quarantine();
+        let (delivery, leased) = owner.into_quarantine_parts();
+        return Err(retain_walled_irq_delivery(line, delivery, leased));
+    }
+    let rows = &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS);
+    if rows.len() == rows.capacity() {
+        broker.quarantine();
+        let (delivery, leased) = owner.into_quarantine_parts();
+        return Err(retain_walled_irq_delivery(line, delivery, leased));
+    }
+    rows.push(ActiveDmaGateIrq {
+        line, scan: owner, broker, claimed, dispatched,
+        due_100ns: crate::monotonic_time_100ns().saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS),
+    });
+    HOSTED_IRQ_RETRY_WAKE.publish(
+        crate::monotonic_time_100ns().saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS),
+    );
+    Ok(HostedIrqServiceOutcome::Parked)
 }
 
 struct QuarantinedIrqDelivery {
@@ -63962,11 +64252,24 @@ unsafe fn service_hosted_irq_event(
         // retried. Rearming a partially retired level line would reopen delivery into stale state.
         return Ok(HostedIrqServiceOutcome::Serviced(0));
     }
+    if (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter().any(|row| {
+        row.line.rundown.identity() == line.rundown.identity()
+    }) {
+        // The retained delivery is still Scanning and has not ACKed the handler.
+        return Ok(HostedIrqServiceOutcome::Parked);
+    }
     let retained_slot = {
         let _durable = crate::allocator::enter_durable();
         (&mut *core::ptr::addr_of_mut!(QUARANTINED_IRQ_DELIVERIES)).try_reserve(1)
     };
     if retained_slot.is_err() {
+        return Ok(HostedIrqServiceOutcome::DeferredBusy);
+    }
+    let active_slot = {
+        let _durable = crate::allocator::enter_durable();
+        (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).try_reserve(1)
+    };
+    if active_slot.is_err() {
         return Ok(HostedIrqServiceOutcome::DeferredBusy);
     }
     let delivery = match hosted_irq_lines_mut()[line_index].rundown.begin_delivery() {
@@ -64075,8 +64378,18 @@ unsafe fn service_hosted_irq_event(
             ));
         }
     };
-    let mut claimed = 0u64;
-    let mut dispatched = 0u64;
+    drive_hosted_irq_scan(line_index, line, delivery, leased, scan, 0, 0)
+}
+
+unsafe fn drive_hosted_irq_scan(
+    line_index: usize,
+    line: HostedIrqLine,
+    delivery: InterruptLineDelivery,
+    leased: Vec<HostedIrqLeasedConnection>,
+    mut scan: InterruptScan,
+    mut claimed: u64,
+    mut dispatched: u64,
+) -> Result<HostedIrqServiceOutcome, nt_status::NtStatus> {
     let mut scan_complete = false;
     while let Some(ready) = scan.next_isr() {
         let Some(connection) = leased
@@ -64099,6 +64412,11 @@ unsafe fn service_hosted_irq_event(
             }
             Ok(HostedIrqConnectionDispatchOutcome::Quarantined) => {
                 return Err(retain_walled_irq_delivery(line, delivery, leased));
+            }
+            Ok(HostedIrqConnectionDispatchOutcome::Parked(broker)) => {
+                return retain_active_dma_gate_irq(
+                    line, delivery, leased, scan, broker, claimed, dispatched,
+                );
             }
             Ok(HostedIrqConnectionDispatchOutcome::DeferredBusy) if dispatched == 0 => {
                 return defer_hosted_irq_line_delivery(line_index, delivery, &leased);
@@ -64140,6 +64458,16 @@ unsafe fn service_hosted_irq_event(
             break;
         }
     }
+    finish_hosted_irq_scan(line, delivery, leased, claimed, scan_complete)
+}
+
+unsafe fn finish_hosted_irq_scan(
+    line: HostedIrqLine,
+    delivery: InterruptLineDelivery,
+    leased: Vec<HostedIrqLeasedConnection>,
+    claimed: u64,
+    scan_complete: bool,
+) -> Result<HostedIrqServiceOutcome, nt_status::NtStatus> {
     let Some(line_index) = hosted_irq_lines().and_then(|lines| {
         lines
             .iter()
@@ -64302,7 +64630,10 @@ fn trace_hosted_irq_line_outcome(event_bit: u8, outcome: &[u8], claimed: u64, re
 }
 
 unsafe fn drain_pending_hosted_irqs_snapshot() -> u64 {
-    let mut serviced = 0u64;
+    // Resume entered gate waits before admitting any fresh line delivery. Their handlers remain
+    // unacknowledged and their rundown leases stay owned by the active rows above.
+    let mut serviced = poll_active_dma_gate_irqs()
+        .saturating_add(hosted_irq_broker::poll_active_dma_gate_dpcs());
     let pending = HOSTED_IRQ_PENDING_EVENTS.swap(0, Ordering::AcqRel);
     let mut deferred = 0u64;
     let mut bits = pending;
@@ -64332,6 +64663,7 @@ unsafe fn drain_pending_hosted_irqs_snapshot() -> u64 {
                     print_str(b"\n");
                 }
             }
+            Ok(HostedIrqServiceOutcome::Parked) => {}
             Err(status) => {
                 trace_hosted_irq_line_outcome(event_bit, b"failed", 0, false);
                 print_str(b"[hosted-irq] dispatch failed event=");

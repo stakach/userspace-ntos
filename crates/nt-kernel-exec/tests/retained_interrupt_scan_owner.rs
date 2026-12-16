@@ -11,6 +11,20 @@ use nt_kernel_exec::{
     InterruptScan, InterruptScanProgress, RetainedInterruptScanOwner,
 };
 
+#[test]
+fn a_bounded_retry_pass_visits_each_original_parked_line_once() {
+    let mut rows = vec![1, 2, 3];
+    let budget = rows.len();
+    let mut visited = Vec::new();
+    for _ in 0..budget {
+        let row = nt_kernel_exec::take_next_retained_interrupt_row(&mut rows).unwrap();
+        visited.push(row);
+        rows.push(row);
+    }
+    assert_eq!(visited, vec![1, 2, 3]);
+    assert_eq!(rows, vec![1, 2, 3]);
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ServiceKey {
     lane_generation: u64,
@@ -263,4 +277,71 @@ fn a_partially_scanned_line_can_adopt_the_entered_isr_without_losing_earlier_res
         InterruptLineScanCompletion::Acknowledge(_)));
     first_connection.complete_delivery(leases[0]).unwrap();
     second_connection.complete_delivery(leases[1]).unwrap();
+}
+
+#[test]
+fn a_recontended_wake_rekeys_only_the_parked_service_without_completing_the_isr() {
+    let mut line = InterruptLineRundown::new(InterruptLineIdentity::new(0, 1, 9).unwrap());
+    let delivery = line.begin_delivery().unwrap();
+    let mut physical = InterruptConnectionRundown::new(
+        InterruptConnectionIdentity::new(7, 11, 0x100, 3).unwrap(),
+    );
+    let lease = physical.acquire_delivery().unwrap();
+    let scan = InterruptScan::try_from_connections(vec![connection(0x100)]).unwrap();
+    let mut owner = RetainedInterruptScanOwner::<ServiceKey>::new(
+        delivery, vec![lease], scan,
+    ).ok().unwrap();
+    owner.next_isr().unwrap();
+    let first = ServiceKey {
+        lane_generation: 4, transaction: 8, parent_sequence: 12,
+        service_sequence: 13, reply: 0xabcdef,
+    };
+    let second = ServiceKey { service_sequence: 14, reply: 0xabcdf0, ..first };
+    owner.park_current(first).unwrap();
+    assert!(owner.rekey_parked(ServiceKey { reply: first.reply + 1, ..first }, second).is_err());
+    owner.rekey_parked(first, second).unwrap();
+    assert!(owner.resume_current(first, true).is_err());
+    assert!(owner.next_isr().is_none());
+    assert!(physical.has_delivery_lease());
+    assert!(matches!(owner.resume_current(second, true).unwrap(),
+        InterruptScanProgress::Complete { claimed: true, .. }));
+    let (same_delivery, leases) = owner.finish().ok().unwrap();
+    assert_eq!((same_delivery, leases), (delivery, vec![lease]));
+    physical.complete_delivery(lease).unwrap();
+}
+
+#[test]
+fn resumed_unclaimed_isr_returns_a_ready_scan_without_releasing_its_line() {
+    let mut line = InterruptLineRundown::new(InterruptLineIdentity::new(0, 1, 9).unwrap());
+    let delivery = line.begin_delivery().unwrap();
+    let mut first_connection = InterruptConnectionRundown::new(
+        InterruptConnectionIdentity::new(7, 11, 0x100, 3).unwrap(),
+    );
+    let mut second_connection = InterruptConnectionRundown::new(
+        InterruptConnectionIdentity::new(7, 11, 0x200, 3).unwrap(),
+    );
+    let first_lease = first_connection.acquire_delivery().unwrap();
+    let second_lease = second_connection.acquire_delivery().unwrap();
+    let scan = InterruptScan::try_from_connections(vec![
+        connection(0x100), connection(0x200),
+    ]).unwrap();
+    let mut owner = RetainedInterruptScanOwner::<ServiceKey>::new(
+        delivery, vec![first_lease, second_lease], scan,
+    ).ok().unwrap();
+    owner.next_isr().unwrap();
+    let key = ServiceKey {
+        lane_generation: 4, transaction: 8, parent_sequence: 12,
+        service_sequence: 13, reply: 0xabcdef,
+    };
+    owner.park_current(key).unwrap();
+    let mut owner = owner.into_ready_parts().err().expect("parked ISR cannot free the scan");
+    assert_eq!(owner.resume_current(key, false).unwrap(), InterruptScanProgress::Continue);
+    let (same_delivery, leases, mut scan) = owner.into_ready_parts().ok().unwrap();
+    assert_eq!(same_delivery, delivery);
+    assert_eq!(leases, vec![first_lease, second_lease]);
+    assert_eq!(scan.next_isr().unwrap().interrupt, 0x200);
+    assert!(first_connection.has_delivery_lease());
+    assert!(second_connection.has_delivery_lease());
+    first_connection.complete_delivery(first_lease).unwrap();
+    second_connection.complete_delivery(second_lease).unwrap();
 }

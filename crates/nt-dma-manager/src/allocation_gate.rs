@@ -91,8 +91,14 @@ impl AllocationGate {
         }
     }
 
-    fn release_epoch(&self) -> u64 {
+    pub fn release_epoch(&self) -> u64 {
         self.release_epoch.load(Ordering::SeqCst)
+    }
+
+    /// Root uses this only to schedule an entered waiter. The worker must still retry the gate
+    /// CAS before touching any local record, since another owner may have acquired it meanwhile.
+    pub fn release_observed_since(&self, observed_epoch: u64) -> bool {
+        self.release_epoch() != observed_epoch || self.owner.load(Ordering::Acquire) == 0
     }
 
     fn register_after_busy(&self, observed_epoch: u64) -> AllocationWaiter<'_> {
@@ -115,10 +121,13 @@ impl AllocationGate {
 }
 
 impl<'a> AllocationWaiter<'a> {
+    pub fn observed_epoch(&self) -> u64 {
+        self.observed_epoch
+    }
+
     pub fn release_observed(&self) -> bool {
         self.released_at_registration
-            || self.gate.release_epoch() != self.observed_epoch
-            || self.gate.owner.load(Ordering::Acquire) == 0
+            || self.gate.release_observed_since(self.observed_epoch)
     }
 
     /// Retry only a local gate admission. A release notification is advisory: another
@@ -325,6 +334,27 @@ mod tests {
         drop(waiter);
         assert_eq!(gate.registered_waiters(), 0);
         assert!(gate.try_acquire(contender).is_ok());
+    }
+
+    #[test]
+    fn root_release_hint_covers_pre_service_release_and_recontended_wake() {
+        let gate = AllocationGate::new();
+        let first_stamp = AllocationOwnerStamp { stack_page: 0x1001_1000, source_line: 12620 };
+        let waiter_stamp = AllocationOwnerStamp { stack_page: 0x1001_2000, source_line: 13444 };
+        let next_stamp = AllocationOwnerStamp { stack_page: 0x1001_3000, source_line: 13445 };
+        let first = gate.try_acquire(first_stamp).unwrap();
+        let waiter = wait_on(&gate, waiter_stamp);
+        let observed = waiter.observed_epoch();
+        assert!(!gate.release_observed_since(observed));
+        drop(first);
+        let next = gate.try_acquire(next_stamp).unwrap();
+        assert!(gate.release_observed_since(observed),
+            "root must find a release that preceded the wait service");
+        assert!(matches!(waiter.try_acquire(waiter_stamp),
+            Err(AllocationGateError::Busy { holder }) if holder == next_stamp),
+            "the release hint cannot confer admission past a new holder");
+        drop(next);
+        assert!(waiter.try_acquire(waiter_stamp).is_ok());
     }
 
     #[test]

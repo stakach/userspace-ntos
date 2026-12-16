@@ -346,6 +346,12 @@ enum RetainedScanState<K> {
     Complete,
 }
 
+/// Take the oldest retained row so a fixed retry budget visits each original row once.
+/// Reparked rows belong at the tail of the same queue.
+pub fn take_next_retained_interrupt_row<T>(rows: &mut Vec<T>) -> Option<T> {
+    if rows.is_empty() { None } else { Some(rows.remove(0)) }
+}
+
 /// Owns one shared-line scan and its rundown leases across a parked ISR service.
 ///
 /// The caller authenticates the physical route and Reply before resuming with its exact service
@@ -360,6 +366,10 @@ pub struct RetainedInterruptScanOwner<K, L = InterruptConnectionLease> {
 }
 
 impl<K: Eq, L: Borrow<InterruptConnectionLease>> RetainedInterruptScanOwner<K, L> {
+    pub fn delivery(&self) -> InterruptLineDelivery { self.delivery }
+
+    pub fn leases(&self) -> &[L] { &self.leases }
+
     /// Adopt a new scan or one with an ISR already entered by the native line dispatcher.
     /// Validation failure returns the delivery, leases and scan to the caller for explicit
     /// quarantine or release; a live lease is not dropped on a route mismatch.
@@ -432,6 +442,22 @@ impl<K: Eq, L: Borrow<InterruptConnectionLease>> RetainedInterruptScanOwner<K, L
         }
     }
 
+    /// A gate release may wake the same entered ISR only for a new gate owner to win the CAS.
+    /// Replace the old service key with the new begun service without reporting an ISR result.
+    pub fn rekey_parked(&mut self, old: K, new: K) -> Result<(), RetainedInterruptScanError> {
+        match &mut self.state {
+            RetainedScanState::Parked(held) if *held == old && old != new => {
+                *held = new;
+                Ok(())
+            }
+            RetainedScanState::Parked(held) if *held == old => {
+                Err(RetainedInterruptScanError::ServiceAlreadyParked)
+            }
+            RetainedScanState::Parked(_) => Err(RetainedInterruptScanError::WrongService),
+            _ => Err(RetainedInterruptScanError::NoIsrInFlight),
+        }
+    }
+
     pub fn resume_current(
         &mut self,
         key: K,
@@ -474,6 +500,23 @@ impl<K: Eq, L: Borrow<InterruptConnectionLease>> RetainedInterruptScanOwner<K, L
         } else {
             Err(self)
         }
+    }
+
+    /// Return a resumed scan to the normal line dispatcher after recording its ISR result.
+    /// A parked or running ISR keeps the delivery and every lease.
+    pub fn into_ready_parts(self) -> Result<(InterruptLineDelivery, Vec<L>, InterruptScan), Self> {
+        if matches!(&self.state, RetainedScanState::Ready) {
+            Ok((self.delivery, self.leases, self.scan))
+        } else {
+            Err(self)
+        }
+    }
+
+    /// After the physical worker and line are quarantined, return the exact delivery and
+    /// leases to the caller's durable quarantine row. The scan is discarded without reporting
+    /// an ISR result; this method must never be used for a live completion or ACK.
+    pub fn into_quarantine_parts(self) -> (InterruptLineDelivery, Vec<L>) {
+        (self.delivery, self.leases)
     }
 }
 

@@ -129,6 +129,7 @@ pub use interrupt::{
     InterruptScanBuildError, InterruptScanProgress, InterruptTable, ReadyIsr,
     RetainedInterruptScanError, RetainedInterruptScanOwner, SYNTHETIC_DIRQL,
     rescan_after_acknowledgement,
+    take_next_retained_interrupt_row,
 };
 pub use interrupt_lock::{
     InterruptActualLockError, InterruptActualLockIdentity, InterruptActualLockLease,
