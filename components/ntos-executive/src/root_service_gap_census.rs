@@ -5,7 +5,7 @@
 use crate::*;
 use core::sync::atomic::{AtomicBool, Ordering};
 use nt_hosted_runtime::{CounterDelta, HotProcessCost, HotProcessRank,
-    GapIoKind, GapIoObservation, GapRouteSnapshot, RootGapRouteLedger,
+    GapIoKind, GapIoObservation, GapRouteSnapshot, IngressPhaseCosts, RootGapRouteLedger,
     RootGapBaselineBudget, RootGapObservation, RootServiceGapLedger, RootRuntimeDelta,
     RuntimeSample, SpanOwner, rank_hot_process_deltas, top_counter_deltas};
 
@@ -26,6 +26,7 @@ struct Baseline {
     hot_calls: [u64; HOT],
     outer_file_calls: [u64; 2],
     record_cost: (u64, u64),
+    ingress: IngressPhaseCosts,
     owners: [HotProcessCost; MAX_PI],
 }
 
@@ -36,6 +37,7 @@ impl Baseline {
             hot_ticks: [0; HOT], hot_calls: [0; HOT],
             outer_file_calls: [0; 2],
             record_cost: (0, 0),
+            ingress: IngressPhaseCosts::EMPTY,
             owners: [HotProcessCost::EMPTY; MAX_PI] }
     }
 
@@ -58,6 +60,7 @@ impl Baseline {
         self.hot_calls = hot_calls;
         self.outer_file_calls = crate::exec_handler::native_io_attribution::snapshot_file_calls();
         self.record_cost = crate::serial_records::root_record_cost();
+        self.ingress = crate::executive_ingress::phase_snapshot();
         self.owners = crate::native_process_time_census::snapshot_hot_file();
         true
     }
@@ -83,6 +86,7 @@ impl Baseline {
         let record_cost = crate::serial_records::root_record_cost();
         let record_cost = (record_cost.0.checked_sub(self.record_cost.0)?,
             record_cost.1.checked_sub(self.record_cost.1)?);
+        let ingress = crate::executive_ingress::phase_snapshot().checked_delta(self.ingress)?;
         let observed_at_100ns = monotonic_time_100ns();
         if observed_at_100ns < self.at_100ns { return None; }
         let elapsed_tsc = crate::disk_census_ticks().checked_sub(self.at_tsc)?;
@@ -100,7 +104,7 @@ impl Baseline {
         let owners = rank_hot_process_deltas::<MAX_PI, 3>(&self.owners, &current_owners);
         Some(CounterSummary { started_at_100ns: self.at_100ns, observed_at_100ns,
             elapsed_tsc, totals, steps, hot, owners,
-            outer_file_calls, record_cost, routes: None })
+            outer_file_calls, record_cost, ingress, routes: None })
     }
 }
 
@@ -143,6 +147,7 @@ pub(crate) struct CounterSummary {
     owners: Option<HotProcessRank<3>>,
     outer_file_calls: [u64; 2],
     record_cost: (u64, u64),
+    ingress: IngressPhaseCosts,
     routes: Option<GapRouteSnapshot<FILE_ROUTES>>,
 }
 
@@ -353,6 +358,14 @@ fn print_observation(phase: &[u8], observation: RootGapObservation,
     print_str(b" root-serial-record/bytes/ticks=");
     print_u64(counters.record_cost.0); print_str(b"/");
     print_u64(counters.record_cost.1);
+    print_str(b" root-unified-ingress-inclusive-ticks/calls/clock-regressions:");
+    for (name, cost) in [(b"take-hosted=".as_slice(), counters.ingress.take_hosted),
+        (b"autonomous=".as_slice(), counters.ingress.autonomous),
+        (b"receive=".as_slice(), counters.ingress.receive)] {
+        print_str(b" "); print_str(name); print_u64(cost.ticks);
+        print_str(b"/"); print_u64(cost.calls);
+        print_str(b"/"); print_u64(cost.clock_regressions);
+    }
     print_str(b" root-wide-inclusive-tsc/elapsed/dispatch/recv-blocked/loop-kuser/loop-drain/loop-quiesce/drain-scan/drain-work/drain-rearm=");
     print_u64(counters.elapsed_tsc);
     for value in counters.totals { print_str(b"/"); print_u64(value); }

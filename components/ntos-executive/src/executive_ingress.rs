@@ -6,6 +6,57 @@ use nt_component_suspension::{IngressExecutionOwner, ReceivedMessage, ReplyBindi
 use nt_user_host::receive_stop_receipt::{PageBoundaryStop, ReceiveRetention};
 use nt_user_host::root_handoff_readmission::{HandoffAdmissionGate, HandoffRefusal};
 
+struct IngressPhaseAtomic {
+    calls: AtomicU64,
+    ticks: AtomicU64,
+    clock_regressions: AtomicU64,
+}
+
+impl IngressPhaseAtomic {
+    const fn new() -> Self {
+        Self { calls: AtomicU64::new(0), ticks: AtomicU64::new(0),
+            clock_regressions: AtomicU64::new(0) }
+    }
+
+    fn begin() -> Option<u64> {
+        (crate::service_sec_image::root_service_gap_census::has_active_file_route_gap()
+            && crate::serial_records::is_root_executor()).then(crate::disk_census_ticks)
+    }
+
+    fn completed(&self, started: Option<u64>) {
+        let Some(started) = started else { return; };
+        let finished = crate::disk_census_ticks();
+        self.calls.fetch_add(1, Ordering::Relaxed);
+        if let Some(ticks) = finished.checked_sub(started) {
+            self.ticks.fetch_add(ticks, Ordering::Relaxed);
+        } else {
+            self.clock_regressions.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn snapshot(&self) -> nt_hosted_runtime::IngressPhaseCost {
+        nt_hosted_runtime::IngressPhaseCost {
+            calls: self.calls.load(Ordering::Relaxed),
+            ticks: self.ticks.load(Ordering::Relaxed),
+            clock_regressions: self.clock_regressions.load(Ordering::Relaxed),
+        }
+    }
+}
+
+static TAKE_HOSTED_PHASE: IngressPhaseAtomic = IngressPhaseAtomic::new();
+static AUTONOMOUS_PHASE: IngressPhaseAtomic = IngressPhaseAtomic::new();
+static RECEIVE_PHASE: IngressPhaseAtomic = IngressPhaseAtomic::new();
+
+/// Cumulative completed-call costs. An in-flight receive is absent until it returns; its
+/// elapsed TSC interval may contain blocking and must be read beside the root SC sample.
+pub(crate) fn phase_snapshot() -> nt_hosted_runtime::IngressPhaseCosts {
+    nt_hosted_runtime::IngressPhaseCosts {
+        take_hosted: TAKE_HOSTED_PHASE.snapshot(),
+        autonomous: AUTONOMOUS_PHASE.snapshot(),
+        receive: RECEIVE_PHASE.snapshot(),
+    }
+}
+
 // seL4 boot-cap slot for the executive's own TCB; used only as a live Reply-query probe.
 pub(crate) const ROOT_THREAD_CAP: u64 = 1;
 
@@ -384,7 +435,8 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
         }
         let mut import_outcome = HostedReplyImport::RefusedNoEffect;
         let mut import_entry = None;
-        let delivered = match runtime::take_hosted_with(|reply, _message| {
+        let phase_started = IngressPhaseAtomic::begin();
+        let delivery = runtime::take_hosted_with(|reply, _message| {
             if !runtime::receive_child_delivery_allowed(reply) {
                 return runtime::RootReplyImportOutcome::RefusedNoEffect;
             }
@@ -396,7 +448,9 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
                     runtime::RootReplyImportOutcome::RefusedNoEffect,
                 HostedReplyImport::Retained => runtime::RootReplyImportOutcome::Retained,
             }
-        }) {
+        });
+        TAKE_HOSTED_PHASE.completed(phase_started);
+        let delivered = match delivery {
             Ok(delivered) => delivered,
             Err(refusal) => {
                 if import_outcome == HostedReplyImport::Retained {
@@ -449,7 +503,10 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
             && !crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
             && crate::service_sec_image::held_settlement_owner().is_none()
         {
-            if runtime::service_autonomous()
+            let phase_started = IngressPhaseAtomic::begin();
+            let autonomous = runtime::service_autonomous();
+            AUTONOMOUS_PHASE.completed(phase_started);
+            if autonomous
                 .expect("autonomous ingress remains retained on failure")
             {
                 continue;
@@ -457,7 +514,10 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
         }
         runtime::trace_ifeo_root_receive();
         crate::driver_launch::trace_primary_wait_before_root_idle();
-        let arrival = match runtime::receive(IngressExecutionOwner::Idle, ROOT_THREAD_CAP, blocking, false) {
+        let phase_started = IngressPhaseAtomic::begin();
+        let received = runtime::receive(IngressExecutionOwner::Idle, ROOT_THREAD_CAP, blocking, false);
+        RECEIVE_PHASE.completed(phase_started);
+        let arrival = match received {
             Ok(arrival) => arrival,
             Err(error) => {
                 print_str(b"[ingress-receive-error] root kind=");

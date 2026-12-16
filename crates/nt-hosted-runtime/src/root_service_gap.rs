@@ -152,6 +152,47 @@ pub struct CounterDelta {
     pub ticks: u64,
 }
 
+/// Completed-call inclusive TSC counters from the root's unified ingress. A receive can
+/// block, so its elapsed ticks are not proof of CPU execution without root SC evidence.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IngressPhaseCost {
+    pub calls: u64,
+    pub ticks: u64,
+    pub clock_regressions: u64,
+}
+
+impl IngressPhaseCost {
+    pub const EMPTY: Self = Self { calls: 0, ticks: 0, clock_regressions: 0 };
+
+    fn checked_delta(self, before: Self) -> Option<Self> {
+        Some(Self {
+            calls: self.calls.checked_sub(before.calls)?,
+            ticks: self.ticks.checked_sub(before.ticks)?,
+            clock_regressions: self.clock_regressions.checked_sub(before.clock_regressions)?,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct IngressPhaseCosts {
+    pub take_hosted: IngressPhaseCost,
+    pub autonomous: IngressPhaseCost,
+    pub receive: IngressPhaseCost,
+}
+
+impl IngressPhaseCosts {
+    pub const EMPTY: Self = Self { take_hosted: IngressPhaseCost::EMPTY,
+        autonomous: IngressPhaseCost::EMPTY, receive: IngressPhaseCost::EMPTY };
+
+    pub fn checked_delta(self, before: Self) -> Option<Self> {
+        Some(Self {
+            take_hosted: self.take_hosted.checked_delta(before.take_hosted)?,
+            autonomous: self.autonomous.checked_delta(before.autonomous)?,
+            receive: self.receive.checked_delta(before.receive)?,
+        })
+    }
+}
+
 /// Rank cumulative counter changes without accepting a wrap/regression as huge work.
 /// All counters must be monotonic, including those outside the returned top set.
 pub fn top_counter_deltas<const TOP: usize>(before: &[u64], mut current: impl FnMut(usize) -> u64)
@@ -285,6 +326,33 @@ mod tests {
     const NEXT: SpanOwner = SpanOwner { process_generation: 20, ..A };
     const ROOT: RuntimeSample = RuntimeSample { sched_context: 14,
         bound_us: 100, donated_us: 2 };
+
+    #[test]
+    fn unified_ingress_delta_refuses_any_regressed_counter() {
+        let before = IngressPhaseCosts {
+            take_hosted: IngressPhaseCost { calls: 3, ticks: 300, clock_regressions: 0 },
+            autonomous: IngressPhaseCost { calls: 5, ticks: 500, clock_regressions: 1 },
+            receive: IngressPhaseCost { calls: 7, ticks: 700, clock_regressions: 0 },
+        };
+        let after = IngressPhaseCosts {
+            take_hosted: IngressPhaseCost { calls: 6, ticks: 390, clock_regressions: 0 },
+            autonomous: IngressPhaseCost { calls: 7, ticks: 560, clock_regressions: 2 },
+            receive: IngressPhaseCost { calls: 8, ticks: 710, clock_regressions: 0 },
+        };
+        assert_eq!(after.checked_delta(before), Some(IngressPhaseCosts {
+            take_hosted: IngressPhaseCost { calls: 3, ticks: 90, clock_regressions: 0 },
+            autonomous: IngressPhaseCost { calls: 2, ticks: 60, clock_regressions: 1 },
+            receive: IngressPhaseCost { calls: 1, ticks: 10, clock_regressions: 0 },
+        }));
+        assert!(IngressPhaseCosts { receive: IngressPhaseCost { ticks: 699,
+            ..after.receive }, ..after }.checked_delta(before).is_none());
+        assert!(IngressPhaseCosts { autonomous: IngressPhaseCost { calls: 4,
+            ..after.autonomous }, ..after }.checked_delta(before).is_none());
+        assert!(IngressPhaseCosts { take_hosted: IngressPhaseCost { clock_regressions: 0,
+            ..after.take_hosted }, ..after }.checked_delta(
+                IngressPhaseCosts { take_hosted: IngressPhaseCost { clock_regressions: 1,
+                    ..before.take_hosted }, ..before }).is_none());
+    }
 
     #[test]
     fn exact_owner_generation_and_return_are_required() {
