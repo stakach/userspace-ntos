@@ -8,7 +8,8 @@ use core::cell::{Cell, RefCell};
 use nt_io_manager::{
     retained_query_path_forward::SourceIrpTicket, DeviceCharacteristics, DeviceFlags, DeviceType,
     DispatchContext, DispatchOutcome, DriverCompletion, DriverDispatchBackend,
-    ExternalPnpDispatchResult, IrpId, IrpProjection, MockObjectPort, PnpBackendDispatch, PnpParameters,
+    ExternalPnpCompletionPrepareRefusalReason, ExternalPnpDispatchResult, IrpId, IrpProjection,
+    MockObjectPort, PnpBackendDispatch, PnpParameters,
     source_irp_ledger::{SourceIrpAllocation, SourceIrpOwner},
 };
 use nt_status::NtStatus;
@@ -64,6 +65,132 @@ impl DriverDispatchBackend for StartBackend {
     fn cancel_irp(&mut self, _irp: nt_io_manager::IrpId) -> Result<(), NtStatus> {
         Err(NtStatus::NOT_SUPPORTED)
     }
+}
+
+#[test]
+fn start_completion_prepare_refusal_keeps_exact_retained_owner_and_reason() {
+    let mut io = nt_io_manager::IoManager::new(MockObjectPort::new());
+    let client = io.register_client();
+    let ready = Rc::new(Cell::new(false));
+    let pending = Rc::new(RefCell::new(None));
+    let lower_driver = io
+        .create_kernel_driver_with_majors(
+            &NtPath::parse_str(r"\Driver\PortStartRefusal").unwrap(),
+            Box::new(PendingSource {
+                ready: ready.clone(),
+                pending: pending.clone(),
+            }),
+            &[nt_pnp_abi::IRP_MJ_PNP],
+        )
+        .unwrap();
+    let upper_driver = io
+        .create_kernel_driver_with_majors(
+            &NtPath::parse_str(r"\Driver\ClassStartRefusal").unwrap(),
+            Box::new(StartBackend),
+            &[nt_pnp_abi::IRP_MJ_PNP],
+        )
+        .unwrap();
+    let lower_device = io
+        .create_device(
+            lower_driver,
+            None,
+            DeviceType::UNKNOWN,
+            DeviceCharacteristics::empty(),
+            DeviceFlags::empty(),
+            0,
+        )
+        .unwrap();
+    let upper_device = io
+        .create_device(
+            upper_driver,
+            None,
+            DeviceType::UNKNOWN,
+            DeviceCharacteristics::empty(),
+            DeviceFlags::empty(),
+            0,
+        )
+        .unwrap();
+    io.attach_device_to_stack(upper_device, lower_device)
+        .unwrap();
+    let upper_domain = io.register_hosted_domain();
+    let lower_domain = io.register_hosted_domain();
+    io.bind_hosted_device_pointer(upper_domain, 0x2200, upper_device)
+        .unwrap();
+    let lower = io
+        .bind_hosted_device_pointer(lower_domain, 0x1100, lower_device)
+        .unwrap();
+    let mut pnp = PnpManager::new();
+    let devnode = pnp.create_service_bound_devnode_without_resources(
+        r"ACPI\PNP0F13\0",
+        Some("i8042prt"),
+        0x9100,
+    );
+    pnp.set_fdo(devnode, lower_device.raw()).unwrap();
+    let mut raw = vec![0u8; 20];
+    raw[..4].copy_from_slice(&1u32.to_le_bytes());
+    let mut translated = raw.clone();
+    translated[4..8].copy_from_slice(&1u32.to_le_bytes());
+    let mut source_payload = raw.clone();
+    source_payload.extend_from_slice(&translated);
+    let source = io
+        .prepare_external_pnp_owned_to_exact_device(
+            client,
+            upper_device,
+            12,
+            PnpParameters::start(raw.len() as u32, translated.len() as u32).unwrap(),
+            source_payload,
+        )
+        .unwrap();
+    io.irp_mut(source.irp_id()).unwrap().stack[1].minor = nt_pnp_abi::IRP_MN_START_DEVICE;
+    let ticket = SourceIrpTicket::new(upper_domain, 8, 1).unwrap();
+    let prepared = PreparedStartFdoForward::prepare(
+        &pnp,
+        &mut io,
+        ticket,
+        source.irp_id(),
+        0x2200,
+        lower,
+        devnode,
+        client,
+        12,
+        raw,
+        translated,
+    )
+    .unwrap();
+    let identity = prepared.identity();
+    let invocation = prepared.begin(&pnp, &mut io, identity).unwrap();
+    let returned = invocation.invoke(|_, projection| {
+        *pending.borrow_mut() = Some(projection.irp_id);
+        PnpBackendDispatch::Pending
+    });
+    let retained = match returned.finish(&mut io).unwrap() {
+        StartFdoForwardResult::Retained(retained) => retained,
+        outcome => panic!("pending START did not retain: {outcome:?}"),
+    };
+    let provider_irp = retained.provider_irp();
+    ready.set(true);
+    assert_eq!(io.pump(), 1);
+    let completed = io.completed_irp(provider_irp).unwrap();
+    io.irp_mut(provider_irp).unwrap().origin_device_id = upper_device;
+
+    let (error, retained) = retained
+        .prepare_completion(&pnp, &mut io, identity)
+        .unwrap_err();
+    assert_eq!(
+        error,
+        StartFdoForwardError::LowerCompletionPrepare {
+            status: NtStatus::INVALID_PARAMETER,
+            reason: Some(ExternalPnpCompletionPrepareRefusalReason::OriginDevice),
+        }
+    );
+    assert_eq!(retained.identity(), identity);
+    assert_eq!(retained.provider_irp(), provider_irp);
+    assert_eq!(io.completed_irp(provider_irp).unwrap().device_id, upper_device);
+
+    io.irp_mut(provider_irp).unwrap().origin_device_id = lower_device;
+    assert_eq!(io.completed_irp(provider_irp), Some(completed));
+    let invocation = retained.prepare_completion(&pnp, &mut io, identity).unwrap();
+    assert_eq!(invocation.completion().id, provider_irp);
 }
 
 #[test]

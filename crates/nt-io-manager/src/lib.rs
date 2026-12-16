@@ -235,6 +235,7 @@ pub use external_dispatch::{
     ExternalPnpFinishRejection, ExternalPnpFinishResult, ExternalPnpInvocation, ExternalPnpReturn,
     RetainedExternalPnp,
     ExternalPnpCompletionInvocation, ExternalPnpCompletionReturn, ExternalPnpCompletionRejection,
+    ExternalPnpCompletionPrepareRefusalReason,
     ExternalPnpFilterCompletionInvocation, ExternalPnpFilterCompletionReturn,
     ExternalPnpFilterOutput,
     PreparedExternalPnpIrp, PreparedExternalPnpRejection,
