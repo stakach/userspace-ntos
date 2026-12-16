@@ -38149,6 +38149,7 @@ impl ExecNtHandler {
                 if keyed_wait_wake_one(self, rendezvous, 0) {
                     print_str(b"[keyed] NtReleaseKeyedEvent key=0x");
                     print_hex_u64(key);
+                    print_keyed_rendezvous_identity(rendezvous);
                     print_str(b" -> WAKE one\n");
                     0
                 } else {
@@ -38182,6 +38183,7 @@ impl ExecNtHandler {
                 if keyed_release_wake_one(self, rendezvous, 0) {
                     print_str(b"[keyed] NtWaitForKeyedEvent key=0x");
                     print_hex_u64(key);
+                    print_keyed_rendezvous_identity(rendezvous);
                     print_str(b" -> WAKE releaser\n");
                     return 0;
                 }

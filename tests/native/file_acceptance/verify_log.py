@@ -15,6 +15,12 @@ TERMINAL = re.compile(
     r"^\[process-terminal-committed\] pi=(\d+) pid=(\d+) generation=(\d+) "
     r"exit-status=0x([0-9a-f]{8}) signaled=1$"
 )
+KEYED_NATIVE = re.compile(
+    r"^\[keyed\] (NtWaitForKeyedEvent|NtReleaseKeyedEvent) key=0x([0-9a-f]+) "
+    r"object=0x([0-9a-f]+) pid=(\d+) generation=(\d+) hosted=([01]) "
+    r"-> (PARK caller|PARK releaser|WAKE one|WAKE releaser)$"
+)
+KEYED_FIXTURE_KEY = 0x78607860
 
 # Each required check must originate from the executable, not be inferred from desktop paint.
 REQUIRED = {
@@ -147,7 +153,20 @@ REQUIRED = {
     ("mode-restore", "status"): 0,
     ("mode-restore-query", "status"): 0,
     ("mode-restore-query", "mode"): 0x1020,
-    ("PASS", "cases"): 21,
+    ("keyed-a-create", "status"): 0,
+    ("keyed-b-create", "status"): 0,
+    ("keyed-distinct-handles", "value"): 1,
+    ("keyed-ready-create", "status"): 0,
+    ("keyed-worker-create", "status"): 0,
+    ("keyed-worker-ready", "status"): 0,
+    ("keyed-ready-wait", "status"): 0,
+    ("keyed-b-release", "status"): 0x102,
+    ("keyed-worker-still-waiting", "status"): 0x102,
+    ("keyed-a-release", "status"): 0,
+    ("keyed-a-wait", "status"): 0,
+    ("keyed-worker-join", "status"): 0,
+    ("keyed-worker-joined", "completed"): 1,
+    ("PASS", "cases"): 22,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -186,7 +205,7 @@ REPEATED = {
     ("position", "status"): (8, 0),
     ("position", "information"): (8, 8),
     ("position", "offset"): (8, 16),
-    ("close", "status"): (7, 0),
+    ("close", "status"): (11, 0),
 }
 
 TOKEN_REQUIRED = {
@@ -260,6 +279,7 @@ TOKEN_SEQUENCE = tuple(key for key in TOKEN_REQUIRED if key[1] == "status")
 def verify(text):
     observations = {}
     terminals, retirements = [], []
+    keyed_native = []
     lines = text.splitlines()
     for number, line in enumerate(lines):
         if "[provider-bugcheck] terminal" in line or "[pump] WALL" in line:
@@ -280,6 +300,11 @@ def verify(text):
         if match := RETIRED.fullmatch(line):
             pi, pid, generation, threads = map(int, match.groups())
             retirements.append((number, pi, pid, generation, threads))
+        if match := KEYED_NATIVE.fullmatch(line):
+            operation, key, object_id, pid, generation, hosted, action = match.groups()
+            if int(key, 16) == KEYED_FIXTURE_KEY:
+                keyed_native.append((number, operation, int(object_id, 16),
+                                     int(pid), int(generation), int(hosted), action))
     for key, expected in REQUIRED.items():
         values = observations.get(key, [])
         if len(values) != 1 or values[0][1] != expected:
@@ -303,6 +328,30 @@ def verify(text):
     if len(pids) != 1 or pids[0][1] == 0:
         raise ValueError("missing unique dynamic process identity")
     pid = pids[0][1]
+    keyed_roles = {
+        ("NtWaitForKeyedEvent", "PARK caller"): "a-park",
+        ("NtReleaseKeyedEvent", "PARK releaser"): "b-park",
+        ("NtReleaseKeyedEvent", "WAKE one"): "a-wake",
+    }
+    keyed_receipts = {}
+    for row in keyed_native:
+        number, operation, object_id, owner_pid, owner_generation, hosted, action = row
+        role = keyed_roles.get((operation, action))
+        if (role is None or role in keyed_receipts or object_id == 0 or
+                owner_pid != pid or owner_generation == 0 or hosted != 1):
+            raise ValueError("keyed native receipt provenance or cardinality invalid")
+        keyed_receipts[role] = row
+    if set(keyed_receipts) != set(keyed_roles.values()):
+        raise ValueError("keyed native receipt missing")
+    a_park, b_park, a_wake = (keyed_receipts[role] for role in ("a-park", "b-park", "a-wake"))
+    b_timeout = observations[("keyed-b-release", "status")][0][0]
+    a_release = observations[("keyed-a-release", "status")][0][0]
+    a_wait = observations[("keyed-a-wait", "status")][0][0]
+    if (a_park[2] != a_wake[2] or a_park[2] == b_park[2] or
+            len({a_park[4], b_park[4], a_wake[4]}) != 1 or
+            not (a_park[0] < b_timeout and b_park[0] < b_timeout < a_wake[0]
+                 < a_release and b_timeout < a_wait)):
+        raise ValueError("keyed native receipt object identity or lifecycle invalid")
     begin = observations[("BEGIN", "version")][0][0]
     passed = observations[("PASS", "cases")][0][0]
     exit_request = observations[("EXIT-REQUEST", "status")][0][0]
@@ -321,6 +370,8 @@ def verify(text):
     if len(exits) != 1 or exits[0][3] == 0 or exits[0][4] != 0:
         raise ValueError("missing unique zero-status canonical process exit")
     terminal_line, pi, _, generation, _ = exits[0]
+    if a_park[4] != generation:
+        raise ValueError("keyed native receipt process generation differs from exit")
     retired = [row for row in retirements if row[1:4] == (pi, pid, generation)]
     if len(retired) != 1 or retired[0][0] <= terminal_line:
         raise ValueError("missing exact-generation process/thread resource retirement")

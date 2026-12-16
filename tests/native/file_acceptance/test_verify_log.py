@@ -13,6 +13,13 @@ def accepted_log():
     lines = [record("BEGIN", "version", 1), record("identity", "pid", 413)]
     for (case, field), value in REQUIRED.items():
         if case not in {"BEGIN", "PASS", "EXIT-REQUEST"}:
+            if (case, field) == ("keyed-b-release", "status"):
+                lines.extend([
+                    "[keyed] NtWaitForKeyedEvent key=0x0000000078607860 object=0x00000000000000a1 pid=413 generation=7 hosted=1 -> PARK caller",
+                    "[keyed] NtReleaseKeyedEvent key=0x0000000078607860 object=0x00000000000000b2 pid=413 generation=7 hosted=1 -> PARK releaser",
+                ])
+            if (case, field) == ("keyed-a-release", "status"):
+                lines.append("[keyed] NtReleaseKeyedEvent key=0x0000000078607860 object=0x00000000000000a1 pid=413 generation=7 hosted=1 -> WAKE one")
             lines.append(record(case, field, value))
     receipts = {
         ("parent-open", "status"): 0,
@@ -28,13 +35,34 @@ def accepted_log():
             lines.append(record(case, field, value))
     for (case, field), (count, value) in REPEATED.items():
         lines.extend(record(case, field, value) for _ in range(count))
-    lines += [record("PASS", "cases", 21), record("EXIT-REQUEST", "status", 0),
+    lines += [record("PASS", "cases", 22), record("EXIT-REQUEST", "status", 0),
               "[process-terminal-committed] pi=23 pid=413 generation=7 exit-status=0x00000000 signaled=1",
               "[process-delete] object retired pi=23 pid=413 generation=7 threads=2"]
     return "\n".join(lines)
 
 
 class AcceptanceParserTests(unittest.TestCase):
+    def test_keyed_cross_object_exchange_requires_live_park_and_wake_receipts(self):
+        baseline = accepted_log()
+        self.assertEqual(verify(baseline), (413, 7))
+        for receipt in ("PARK caller", "PARK releaser", "WAKE one"):
+            with self.subTest(receipt=receipt):
+                missing = "\n".join(line for line in baseline.splitlines()
+                                    if not ("[keyed]" in line and receipt in line))
+                with self.assertRaisesRegex(ValueError, "keyed.*receipt"):
+                    verify(missing)
+        with self.assertRaisesRegex(ValueError, "keyed.*receipt"):
+            verify(baseline.replace("object=0x00000000000000b2", "object=0x00000000000000a1"))
+        with self.assertRaisesRegex(ValueError, "keyed.*receipt"):
+            verify(baseline.replace("pid=413 generation=7 hosted=1 -> PARK releaser",
+                                    "pid=413 generation=8 hosted=1 -> PARK releaser"))
+        lines = baseline.splitlines()
+        b_park = next(i for i, line in enumerate(lines) if "[keyed]" in line and "PARK releaser" in line)
+        b_timeout = next(i for i, line in enumerate(lines) if "case=keyed-b-release " in line)
+        lines[b_park], lines[b_timeout] = lines[b_timeout], lines[b_park]
+        with self.assertRaisesRegex(ValueError, "keyed.*receipt"):
+            verify("\n".join(lines))
+
     def test_named_token_live_receipts_are_required_exactly_once(self):
         baseline = accepted_log()
         self.assertEqual(verify(baseline), (413, 7))
@@ -146,7 +174,7 @@ class AcceptanceParserTests(unittest.TestCase):
         text = accepted_log().replace("[file-acceptance]", "[smss] [file-acceptance]")
         self.assertEqual(verify(text.replace("threads=2", "threads=0")), (413, 7))
         for malformed in [text.replace("[smss] [file-acceptance]", "junk [file-acceptance]", 1),
-                          text.replace("expected=0x0000000000000015", "expected=0x0000000000000015.")]:
+                          text.replace("expected=0x0000000000000016", "expected=0x0000000000000016.")]:
             with self.subTest(log=malformed), self.assertRaises(ValueError):
                 verify(malformed)
 
@@ -236,9 +264,9 @@ class AcceptanceParserTests(unittest.TestCase):
     def test_replayed_or_truncated_receipts_fail(self):
         text = accepted_log()
         for log in [text + "\n" + text.splitlines()[-1],
-                    text + "\n" + record("PASS", "cases", 21),
+                    text + "\n" + record("PASS", "cases", 22),
                     text.replace("signaled=1", "signaled=0"),
-                    text.replace(" expected=0x0000000000000015", "")]:
+                    text.replace(" expected=0x0000000000000016", "")]:
             with self.subTest(log=log), self.assertRaises(ValueError):
                 verify(log)
 

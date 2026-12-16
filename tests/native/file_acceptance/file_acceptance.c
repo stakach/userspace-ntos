@@ -29,6 +29,10 @@ IMPORT NTSTATUS NtAllocateVirtualMemory(HANDLE, void **, uintptr_t, size_t *, ui
 IMPORT NTSTATUS NtProtectVirtualMemory(HANDLE, void **, size_t *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtFreeVirtualMemory(HANDLE, void **, size_t *, uint32_t);
 IMPORT NTSTATUS NtCreateEvent(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t, uint8_t);
+IMPORT NTSTATUS NtSetEvent(HANDLE, int32_t *);
+IMPORT NTSTATUS NtCreateKeyedEvent(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t);
+IMPORT NTSTATUS NtWaitForKeyedEvent(HANDLE, void *, uint8_t, int64_t *);
+IMPORT NTSTATUS NtReleaseKeyedEvent(HANDLE, void *, uint8_t, int64_t *);
 IMPORT NTSTATUS NtCreateToken(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, uint32_t, void *, void *,
                               void *, void *, void *, void *, void *, void *, void *);
 IMPORT NTSTATUS NtQueryObject(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
@@ -90,6 +94,7 @@ _Static_assert(sizeof(TOKEN_SOURCE_INPUT) == 16, "AMD64 TOKEN_SOURCE");
 
 static unsigned completed;
 static unsigned registry_completed;
+static unsigned keyed_completed;
 static const unsigned char payload[16] = "native-file-io!";
 
 static void emit(const char *case_name, const char *field, uint64_t actual, uint64_t expected)
@@ -478,6 +483,55 @@ static void registry_case(void)
     close_handle(worker); ++completed;
 }
 
+typedef struct { HANDLE object, ready; } KEYED_WORKER_CONTEXT;
+#define KEYED_FIXTURE_KEY ((void *)(uintptr_t)0x78607860u)
+
+static NTSTATUS keyed_worker(void *opaque)
+{
+    KEYED_WORKER_CONTEXT *context = (KEYED_WORKER_CONTEXT *)opaque;
+    status("keyed-worker-ready", NtSetEvent(context->ready, 0), SUCCESS);
+    int64_t timeout = -100000000ll; /* Ten seconds, bounded even if the main thread fails. */
+    status("keyed-a-wait", NtWaitForKeyedEvent(context->object, KEYED_FIXTURE_KEY,
+           0, &timeout), SUCCESS);
+    __atomic_store_n(&keyed_completed, 1, __ATOMIC_RELEASE);
+    NTSTATUS returned = NtTerminateThread(CURRENT_THREAD, SUCCESS);
+    emit("FAIL-THREAD-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
+    fail();
+}
+
+static void keyed_cross_object_case(void)
+{
+    OBJECT_ATTRIBUTES oa = {sizeof(oa), 0, 0, 0, 0, 0};
+    HANDLE a = 0, b = 0, ready = 0, worker = 0;
+    status("keyed-a-create", NtCreateKeyedEvent(&a, 0x001f0003u, &oa, 0), SUCCESS);
+    status("keyed-b-create", NtCreateKeyedEvent(&b, 0x001f0003u, &oa, 0), SUCCESS);
+    eq("keyed-distinct-handles", "value", a != b, 1);
+    status("keyed-ready-create", NtCreateEvent(&ready, 0x001f0003u, &oa, 1, 0), SUCCESS);
+    KEYED_WORKER_CONTEXT context = {a, ready};
+    CLIENT_ID id = {0, 0};
+    status("keyed-worker-create", RtlCreateUserThread(CURRENT_PROCESS, 0, 0, 0,
+           0, 0, keyed_worker, &context, &worker, &id), SUCCESS);
+    if (!worker || !id.UniqueThread) fail();
+    int64_t ready_timeout = -100000000ll;
+    status("keyed-ready-wait", NtWaitForSingleObject(ready, 0, &ready_timeout), SUCCESS);
+
+    /* B has the same process and key as A but a different object identity. The
+       release must park and time out while the worker remains waiting on A. */
+    int64_t short_timeout = -10000000ll; /* One second for the worker to enter A's wait. */
+    status("keyed-b-release", NtReleaseKeyedEvent(b, KEYED_FIXTURE_KEY,
+           0, &short_timeout), TIMEOUT);
+    int64_t worker_poll = 0;
+    status("keyed-worker-still-waiting", NtWaitForSingleObject(worker, 0, &worker_poll), TIMEOUT);
+    int64_t release_timeout = -100000000ll;
+    status("keyed-a-release", NtReleaseKeyedEvent(a, KEYED_FIXTURE_KEY,
+           0, &release_timeout), SUCCESS);
+    int64_t join_timeout = -100000000ll;
+    status("keyed-worker-join", NtWaitForSingleObject(worker, 0, &join_timeout), SUCCESS);
+    eq("keyed-worker-joined", "completed", __atomic_load_n(&keyed_completed, __ATOMIC_ACQUIRE), 1);
+    close_handle(worker); close_handle(ready); close_handle(b); close_handle(a);
+    ++completed;
+}
+
 static void permanent_event_admission_case(void)
 {
     /* BootExecute runs this source-built image in its own process. Disable the process
@@ -706,7 +760,8 @@ void NtProcessStartup(void *peb)
     registry_case();
     permanent_event_admission_case();
     named_token_case();
-    eq("PASS", "cases", completed, 21);
+    keyed_cross_object_case();
+    eq("PASS", "cases", completed, 22);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

@@ -41,7 +41,7 @@ Every observation is `[file-acceptance] case=NAME field=FIELD actual=0xHEX
 expected=0xHEX` (one physical line).
 The actual NtDisplayString transport may prepend exactly `[smss] `; the parser
 accepts that framing, not arbitrary substring matches. The fixture emits LF only.
-Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-one completed groups are required:
+Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-two completed groups are required:
 
 - Relative CREATE/reopen/read through a real absolute parent directory handle.
 - Read-only File write denial and nondirectory RootDirectory rejection.
@@ -87,6 +87,10 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-one co
   reports `OBJ_PERMANENT`. `NtMakeTemporaryObject` and `NtMakePermanentObject` are exercised
   through typed Token handles, with query and fresh-create receipts proving each transition.
   The fixture removes its permanent names and restores both privilege states before exiting.
+- A worker waits on keyed-event object A. The main thread releases distinct object B
+  with the same process and key; B must park and time out while A remains waiting.
+  Releasing A then wakes the worker. The verifier requires correlated native park
+  and wake receipts with distinct object identities and the fixture's process generation.
 
 ABI and fault precedence come from ReactOS `ntoskrnl/io/iomgr/iofunc.c`:
 `NtQueryInformationFile` validates class/length, probes IOSB/output, then resolves
@@ -110,7 +114,7 @@ every historical NT release has identical failed-call output contents.
 
 ## Evidence Limits
 
-`case=PASS field=cases actual=...0013 expected=...0013` and `EXIT-REQUEST` mean the
+`case=PASS field=cases actual=...0016 expected=...0016` and `EXIT-REQUEST` mean the
 assertions completed and termination was requested. They are NOT alone proof of
 process exit, completed SMSS wait, desktop or whole-OS acceptance. The parser
 requires every expected group, rejects every actual/expected mismatch and failure

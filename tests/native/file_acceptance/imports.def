@@ -11,6 +11,10 @@ EXPORTS
     NtProtectVirtualMemory
     NtFreeVirtualMemory
     NtCreateEvent
+    NtSetEvent
+    NtCreateKeyedEvent
+    NtWaitForKeyedEvent
+    NtReleaseKeyedEvent
     NtCreateToken
     NtQueryObject
     NtMakeTemporaryObject

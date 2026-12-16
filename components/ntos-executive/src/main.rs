@@ -18896,6 +18896,25 @@ fn keyed_release_wait_release_or_quarantine(handler: &mut ExecNtHandler, slot: u
     released
 }
 
+/// Emit the admitted keyed-event identity alongside its rendezvous transition.
+fn print_keyed_rendezvous_identity(
+    rendezvous: nt_user_host::keyed_event::KeyedEventRendezvous,
+) {
+    let process = rendezvous.process();
+    let (hosted, generation) = match process.generation {
+        nt_types::ProcessGeneration::Hosted(generation) => (true, generation),
+        nt_types::ProcessGeneration::Temporary(generation) => (false, generation),
+    };
+    print_str(b" object=0x");
+    print_hex_u64(rendezvous.object_identity());
+    print_str(b" pid=");
+    print_u64(u64::from(process.pid));
+    print_str(b" generation=");
+    print_u64(generation);
+    print_str(b" hosted=");
+    print_u64(u64::from(hosted));
+}
+
 /// PARK the current caller on a keyed-event key (`NtWaitForKeyedEvent`). This is the same
 /// reply-cap steal/rotate operation as `wait_park_multi`. The record owns the admitted object
 /// generation and process incarnation until a definite Reply or cancellation.

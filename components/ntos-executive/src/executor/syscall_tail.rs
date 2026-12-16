@@ -748,6 +748,9 @@ pub(super) unsafe fn syscall_tail(
             delay_timer_rearm_after_park(&mut nt_handler, timed);
             print_str(b"[keyed] NtReleaseKeyedEvent key=0x");
             print_hex_u64(sc.park_keyed_release_wait_key);
+            print_keyed_rendezvous_identity(
+                sc.park_keyed_release_rendezvous.expect("admitted keyed release"),
+            );
             print_str(b" -> PARK releaser\n");
             if !timed {
                 trace_indefinite_wait_park(
@@ -796,6 +799,9 @@ pub(super) unsafe fn syscall_tail(
             delay_timer_rearm_after_park(&mut nt_handler, timed);
             print_str(b"[keyed] NtWaitForKeyedEvent key=0x");
             print_hex_u64(sc.park_keyed_wait_key);
+            print_keyed_rendezvous_identity(
+                sc.park_keyed_wait_rendezvous.expect("admitted keyed wait"),
+            );
             print_str(b" -> PARK caller\n");
             if !timed {
                 trace_indefinite_wait_park(
