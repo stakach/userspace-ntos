@@ -15,8 +15,9 @@ def loader_pair(pid, start, end):
             f"tsc=0x1 qpc-start=0x{start:x} qpc-end=0x{end:x}")
 
 
-def assignment(pid, generation, tick):
-    return (f"[pnp-install-batch] child-pid/gen/file/ordinal/total={pid}/{generation}/0x1/1/1 "
+def assignment(pid, generation, tick, ordinal=1, total=1, client_file=1):
+    return (f"[pnp-install-batch] child-pid/gen/file/ordinal/total="
+            f"{pid}/{generation}/0x{client_file:x}/{ordinal}/{total} "
             f"server-file=0x2 device=\"ACPI\\PNP0C0F\\1\" owner-pid/gen=248/9 "
             f"at_100ns={tick}")
 
@@ -43,7 +44,7 @@ class InstallerPhaseTests(unittest.TestCase):
             assignment(356, 12, 120_000),
             loader_pair(356, 110_000, 130_000),
             enum_open(356, 12, 140_000), terminal(356, 12, 200_000),
-            birth(356, 13, 300_000), assignment(356, 13, 320_000),
+            birth(356, 13, 300_000), assignment(356, 13, 320_000, client_file=3),
             loader_pair(356, 310_000, 350_000),
             enum_open(356, 13, 360_000), terminal(356, 13, 400_000),
         ]
@@ -57,6 +58,77 @@ class InstallerPhaseTests(unittest.TestCase):
         self.assertEqual([row["terminal_100ns"] for row in rows], [200_000, 400_000])
         self.assertEqual([(row["owner_pid"], row["owner_generation"]) for row in rows],
                          [(248, 9), (248, 9)])
+
+    def test_distinct_batch_ordinals_preserve_first_assignment_tick(self):
+        row = parse_installer_phases([
+            birth(356, 12, 100_000),
+            assignment(356, 12, 120_000, 1, 3),
+            assignment(356, 12, 130_000, 2, 3),
+            assignment(356, 12, 140_000, 3, 3),
+            terminal(356, 12, 200_000),
+        ])["rows"][0]
+        self.assertEqual(row["assignment_100ns"], 120_000)
+        self.assertEqual(row["invalid"], [])
+
+    def test_repeated_ordinal_is_ambiguous_even_at_the_same_tick(self):
+        row = parse_installer_phases([
+            birth(356, 12, 100_000),
+            assignment(356, 12, 120_000, 1, 3),
+            assignment(356, 12, 130_000, 2, 3),
+            assignment(356, 12, 130_000, 2, 3),
+        ])["rows"][0]
+        self.assertIn("duplicate-assignment", row["invalid"])
+
+    def test_changed_batch_total_and_client_file_are_refused(self):
+        row = parse_installer_phases([
+            birth(356, 12, 100_000),
+            assignment(356, 12, 120_000, 1, 3),
+            assignment(356, 12, 130_000, 2, 4),
+            assignment(356, 12, 140_000, 3, 3, client_file=2),
+        ])["rows"][0]
+        self.assertIn("assignment-total-conflict", row["invalid"])
+        self.assertIn("assignment-file-conflict", row["invalid"])
+
+    def test_same_client_file_cannot_cross_child_generation(self):
+        rows = parse_installer_phases([
+            birth(356, 12, 100_000), assignment(356, 12, 120_000),
+            terminal(356, 12, 200_000),
+            birth(356, 13, 300_000), assignment(356, 13, 320_000),
+        ])["rows"]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(all("assignment-file-conflict" in row["invalid"] for row in rows))
+
+    def test_batch_ordinal_and_total_are_bounded(self):
+        invalid_ordinal = parse_installer_phases([
+            birth(356, 12, 100_000), assignment(356, 12, 120_000, 0, 3),
+        ])["rows"][0]
+        self.assertIn("assignment-ordinal-out-of-range", invalid_ordinal["invalid"])
+        excessive_total = parse_installer_phases([
+            birth(356, 12, 100_000), assignment(356, 12, 120_000, 1, 513),
+        ])["rows"][0]
+        self.assertIn("assignment-total-out-of-range", excessive_total["invalid"])
+
+    def test_malformed_assignment_still_marks_exact_child_observed(self):
+        malformed = assignment(356, 12, 120_000).replace("/0x1/1/1", "/oops/1/1")
+        row = parse_installer_phases([birth(356, 12, 100_000), malformed])["rows"][0]
+        self.assertTrue(row["installer_observed"])
+        self.assertIn("malformed-assignment", row["invalid"])
+
+    def test_batch_timestamps_must_advance_and_stay_within_lifetime(self):
+        row = parse_installer_phases([
+            birth(356, 12, 100_000),
+            assignment(356, 12, 120_000, 1, 3),
+            assignment(356, 12, 110_000, 2, 3),
+        ])["rows"][0]
+        self.assertIn("nonmonotonic-assignment", row["invalid"])
+        row = parse_installer_phases([
+            birth(356, 12, 100_000),
+            assignment(356, 12, 120_000, 1, 3),
+            terminal(356, 12, 200_000),
+            assignment(356, 12, 210_000, 2, 3),
+        ])["rows"][0]
+        self.assertIsNone(row["assignment_100ns"])
+        self.assertIn("outside-lifetime-assignment", row["invalid"])
 
     def test_nonmonotonic_phase_is_unknown_instead_of_negative_duration(self):
         lines = [birth(356, 12, 100_000), loader_pair(356, 140_000, 130_000),
