@@ -505,7 +505,8 @@ jobs:
             > native-kvm-focus-observer.json
       # A disk is published from a boot that passed the desktop gate, or from a failed boot the
       # runner marked as worth continuing: it went idle after setup completed and a user logged
-      # on, or it ran its whole bound without a fault. The manifest records
+      # on, or its original bound or interaction safety window stopped a captured guest
+      # without a fatal receipt. The manifest records
       # which kind of stop produced the disk and later runs check it against this conclusion.
       - name: Prepare full stopped writable disk for an exact later run
         id: publish-disk
