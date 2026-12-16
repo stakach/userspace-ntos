@@ -13974,14 +13974,14 @@ unsafe fn dma_retire_claimed_map(adapter: u64, claim: DmaRetirementClaim) {
 
 // The spin guard protects only the local shared-record transition. A provider service can
 // suspend this lane and reenter DMA from another lane, so it must run after the guard drops.
-unsafe fn dma_reserve_sg_records(
+unsafe fn dma_reserve_sg_records_under_gate(
+    _allocation_guard: &HostedDmaAllocationGuard,
     adapter: u64,
     map_register_base: u64,
     current_va: u64,
     length: u32,
     write_to_device: u8,
 ) -> Option<DmaSgFlushPlan> {
-    let _allocation_guard = HostedDmaAllocationGuard::acquire();
     let metadata = dma_adapter_metadata(adapter)?;
     if map_register_base == 0 || current_va == 0 || length == 0 {
         return None;
@@ -14012,8 +14012,10 @@ struct DmaSgFlushPlan {
     copyback: Option<(u64, u64, u64)>,
 }
 
-unsafe fn dma_clear_retired_sg_records(claim: DmaRetirementClaim) {
-    let _allocation_guard = HostedDmaAllocationGuard::acquire();
+unsafe fn dma_clear_retired_sg_records_under_gate(
+    _allocation_guard: &HostedDmaAllocationGuard,
+    claim: DmaRetirementClaim,
+) {
     dma_clear_records_for_map(&claim);
 }
 
@@ -14977,9 +14979,18 @@ extern "win64" fn s_dma_put_scatter_gather_list(
         };
         // Mark every local mapping for this token before an external effect. A duplicate PutSG
         // sees the reservation and cannot replay an uncertain provider retirement.
-        let Some(plan) = dma_reserve_sg_records(
-            adapter, map_register, current_va, length, direction,
-        ) else {
+        let plan = {
+            let _allocation_guard = HostedDmaAllocationGuard::acquire();
+            dma_reserve_sg_records_under_gate(
+                &_allocation_guard,
+                adapter,
+                map_register,
+                current_va,
+                length,
+                direction,
+            )
+        };
+        let Some(plan) = plan else {
             HOSTED_DMA_PUT_SG_RESERVE_FAILED_COUNT.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -14987,7 +14998,8 @@ extern "win64" fn s_dma_put_scatter_gather_list(
             dma_copy_bytes(source_va, bounce_va, copy_len);
         }
         if dma_retire_sg_list(adapter, scatter_gather) {
-            dma_clear_retired_sg_records(plan.claim);
+            let _allocation_guard = HostedDmaAllocationGuard::acquire();
+            dma_clear_retired_sg_records_under_gate(&_allocation_guard, plan.claim);
         }
     }
 }

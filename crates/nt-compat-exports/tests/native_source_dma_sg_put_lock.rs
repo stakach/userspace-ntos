@@ -27,7 +27,7 @@ fn put_sg_preserves_copyback_and_releases_guard_before_provider_effects() {
     let claim_helpers = &source[claim_start..claim_start + claim_end];
     syn::parse_file(claim_helpers).expect("complete native claim and clear bodies");
     let helpers_start = source
-        .find("unsafe fn dma_reserve_sg_records(")
+        .find("unsafe fn dma_reserve_sg_records_under_gate(")
         .expect("short SG record transitions");
     let helpers_end = source[helpers_start..]
         .find("\nextern \"win64\" fn s_dma_allocate_adapter_channel(")
