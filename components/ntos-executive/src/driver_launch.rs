@@ -12746,19 +12746,28 @@ impl HostedDmaAllocationGuard {
             return Self::acquire();
         }
         let stamp = Self::stamp();
+        let mut waited = false;
         loop {
             match HOSTED_DMA_ALLOCATION_GATE.try_acquire_or_register(stamp) {
-                AllocationWaitAdmission::Acquired(lease) => return Self { _lease: lease },
+                AllocationWaitAdmission::Acquired(lease) => {
+                    if waited {
+                        HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Self { _lease: lease };
+                }
                 AllocationWaitAdmission::Busy { waiter, .. } => {
+                    waited = true;
                     let (_, identity, _, depth, grant) = hosted_irq_lane_context()
                         .unwrap_or_else(|| hosted_irq_lane_protocol_fault(list));
                     if depth != 0 {
                         // A nested dispatch has root-side post-processing on the C/Rust stack.
                         // Until that continuation is durable, stop the worker so the broker
                         // walls the whole transaction rather than popping an entered frame.
+                        HOSTED_DMA_GATE_WAIT_NESTED_WALLED.fetch_add(1, Ordering::Relaxed);
                         drop(waiter);
                         hosted_irq_lane_protocol_fault(list);
                     }
+                    HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
                     let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];
                     arguments[..4].copy_from_slice(&[
                         phase, adapter, list, waiter.observed_epoch(),
@@ -56383,6 +56392,14 @@ static HOSTED_IRQ_EVENTS_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static HOSTED_IRQ_SERVICE_TRACE: HostedIrqServiceTrace = HostedIrqServiceTrace::new();
 static HOSTED_IRQ_EVENTS_DEFERRED_BUSY: AtomicU64 = AtomicU64::new(0);
 static HOSTED_IRQ_EVENTS_ACKNOWLEDGED: AtomicU64 = AtomicU64::new(0);
+// Aggregate event counts only: retries can add multiple attempts/no-release checks, and a
+// service can complete without first parking if release precedes root receipt. Concurrent
+// PutSG waiters are not paired by these counters. Only the periodic root census prints them.
+static HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_NO_RELEASE_CHECKS: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_SERVICE_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_NESTED_WALLED: AtomicU64 = AtomicU64::new(0);
 static mut HOSTED_DEVICE_PROPERTY_TRANSFERS: Option<HostedDevicePropertyTransferTable> = None;
 static mut HOSTED_PNP_TRANSACTIONS: Option<Vec<HostedPnpTransaction>> = None;
 static mut HOSTED_PNP_PENDING_PROOFS: Option<nt_driver_start::PendingStartProofLedger> = None;
@@ -63094,6 +63111,18 @@ pub(crate) fn hosted_irq_delivery_census() -> (u64, u64, u64, u64, u64) {
         HOSTED_IRQ_SERVICE_TRACE.total(),
         HOSTED_IRQ_EVENTS_DEFERRED_BUSY.load(Ordering::Relaxed),
         HOSTED_IRQ_EVENTS_ACKNOWLEDGED.load(Ordering::Relaxed),
+    )
+}
+
+/// Aggregate PutSG gate events, sampled only by the periodic root census. They identify a live
+/// path but do not correlate concurrent waiters or establish a particular wake's owner.
+pub(crate) fn hosted_dma_gate_wait_census() -> (u64, u64, u64, u64, u64) {
+    (
+        HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.load(Ordering::Relaxed),
+        HOSTED_DMA_GATE_WAIT_NO_RELEASE_CHECKS.load(Ordering::Relaxed),
+        HOSTED_DMA_GATE_WAIT_SERVICE_COMPLETED.load(Ordering::Relaxed),
+        HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.load(Ordering::Relaxed),
+        HOSTED_DMA_GATE_WAIT_NESTED_WALLED.load(Ordering::Relaxed),
     )
 }
 

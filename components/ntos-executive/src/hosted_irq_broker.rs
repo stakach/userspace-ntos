@@ -3409,6 +3409,7 @@ impl HostedIrqRootSession {
             // never effect authority: the resumed worker still retries the gate CAS. Keep the
             // exact begun service and physical Reply if the holder has not released yet.
             if !HOSTED_DMA_ALLOCATION_GATE.release_observed_since(command.arguments[3]) {
+                HOSTED_DMA_GATE_WAIT_NO_RELEASE_CHECKS.fetch_add(1, Ordering::Relaxed);
                 self.dma_gate_wait = Some(step);
                 return Ok(HostedIrqServiceDrive::Parked);
             }
@@ -3502,6 +3503,9 @@ impl HostedIrqRootSession {
         let message = exchange?;
         if self.lanes[step.lane_index].parked_services.pop() != Some(service) {
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        }
+        if command.kind == nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait {
+            HOSTED_DMA_GATE_WAIT_SERVICE_COMPLETED.fetch_add(1, Ordering::Relaxed);
         }
         Ok(HostedIrqServiceDrive::Message(message))
     }

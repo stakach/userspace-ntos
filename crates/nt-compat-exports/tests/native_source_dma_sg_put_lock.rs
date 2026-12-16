@@ -120,6 +120,9 @@ const HOSTED_SG_CONTEXT_WRITE_TO_DEVICE: u64 = 0x28;
 static LOCKED: AtomicBool = AtomicBool::new(false);
 static GATE_BUSY_OBSERVED: AtomicBool = AtomicBool::new(false);
 static SERVICE_WAITS: AtomicUsize = AtomicUsize::new(0);
+static HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_NESTED_WALLED: AtomicU64 = AtomicU64::new(0);
 thread_local! { static CURRENT_THREAD_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 thread_local! { static IRQ_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 static RETIRE_SUCCEEDS: AtomicBool = AtomicBool::new(false);
@@ -321,6 +324,9 @@ fn reset_with(kind: u64, write_to_device: u8) -> FixtureMemory {
     LOCKED.store(false, Ordering::Release);
     GATE_BUSY_OBSERVED.store(false, Ordering::Release);
     SERVICE_WAITS.store(0, Ordering::Release);
+    HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.store(0, Ordering::Relaxed);
+    HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.store(0, Ordering::Relaxed);
+    HOSTED_DMA_GATE_WAIT_NESTED_WALLED.store(0, Ordering::Relaxed);
     CURRENT_THREAD_GUARD.with(|held| held.set(false));
     IRQ_CONTEXT.with(|active| active.set(false));
     RETIRE_SUCCEEDS.store(false, Ordering::Release);
@@ -392,10 +398,14 @@ fn contended_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
     }
     assert_eq!(SERVICE_WAITS.load(Ordering::Acquire), 1,
         "one entered IRQ callback must publish a no-effect gate wait");
+    assert_eq!(HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.load(Ordering::Relaxed), 1);
+    assert_eq!(HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.load(Ordering::Relaxed), 0);
     assert_eq!(RETIRES.load(Ordering::Acquire), 0, "no root effect before gate admission");
     assert!(!worker.is_finished(), "void PutSG cannot lose the SG owner on Busy");
     LOCKED.store(false, Ordering::Release);
     worker.join().expect("the retained IRQ callback must complete after gate release");
+    assert_eq!(HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.load(Ordering::Relaxed), 1,
+        "worker admission is counted only after the gate CAS succeeds");
     assert_eq!(RETIRES.load(Ordering::Acquire), 1, "root SG retirement enters exactly once");
     assert_eq!(HOSTED_DMA_RECORD_CLEARED_COUNT.load(Ordering::Acquire), 1);
     let row = unsafe { dma_allocation_record(FSD_SHARED_VADDR, 0).unwrap() };
