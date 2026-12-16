@@ -9,6 +9,7 @@
     {"name": "search-focus", "actions": [{"verified_text_click": [100, 690]}], "wait_seconds": 60, "readiness_poll_seconds": 1.5},
     {"name": "command-prompt-search", "actions": [{"key": ["ctrl", "a"]}, {"type": "command"}], "wait_seconds": 60, "readiness_poll_seconds": 2},
     {"name": "command-prompt", "actions": [{"verified_click": [100, 261]}], "wait_seconds": 120, "readiness_poll_seconds": 4},
-    {"name": "ver", "actions": [{"type": "ver\n"}], "wait_seconds": 120, "readiness_poll_seconds": 4}
+    {"name": "ver-input", "actions": [{"type": "ver"}], "wait_seconds": 30, "readiness_poll_seconds": 2},
+    {"name": "ver", "actions": [{"key": ["ret"]}], "wait_seconds": 120, "readiness_poll_seconds": 4}
   ]
 }

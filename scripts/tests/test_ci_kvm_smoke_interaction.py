@@ -1598,7 +1598,8 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                 clock=lambda: clock[0], checks={
                     gate: (lambda name, gate=gate: proof(name, gate))
                     for gate in ("start-menu", "search-focus",
-                                 "command-prompt-search", "command-prompt", "ver")},
+                                 "command-prompt-search", "command-prompt",
+                                 "ver-input", "ver")},
                 cursor_probe=lambda _before, after, target:
                     CursorProof(target, after, "fresh-arrow-sha", (11, 21), 110),
                 text_cursor_probe=lambda before, prior, after, target:
@@ -1621,7 +1622,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                 runner.advance(clock[0])
             self.assertFalse(any(index == 5 and event["type"] == "btn"
                                  for index, batch in inputs for event in batch))
-            for _ in range(12):
+            for _ in range(15):
                 if runner.finished:
                     break
                 clock[0] = max(clock[0], runner.next_at)
@@ -1640,7 +1641,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                               "command-prompt-search"])
             self.assertTrue(all(runner.checkpoints[gate].passed for gate in
                                 ("start-menu", "search-focus", "command-prompt-search",
-                                 "command-prompt")))
+                                 "command-prompt", "ver-input")))
             self.assertEqual([receipt["position"] for receipt in runner.cursor_receipts],
                              [[28, 743], [28, 743], [100, 261], [100, 261]])
             self.assertEqual(sum(index == 5 and event["type"] == "btn"
@@ -1711,7 +1712,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
             self.assertEqual(len(captured), 2)
             self.assertIsNone(runner._pending_foreground_transient)
             self.assertTrue(runner.checkpoints["command-prompt"].passed)
-            self.assertEqual(script.steps[runner.index].name, "ver")
+            self.assertEqual(script.steps[runner.index].name, "ver-input")
             self.assertFalse(runner.halted)
 
 
@@ -1894,17 +1895,18 @@ class ParseScriptTests(unittest.TestCase):
         # still absent; 45425894277 had a visible menu after a 60 s settle.
         self.assertEqual(script.steps[2].wait_seconds, 60.0)
         self.assertEqual([step.readiness_poll_seconds for step in script.steps],
-                         [None, None, 2.0, 1.5, 2.0, 4.0, 4.0])
+                         [None, None, 2.0, 1.5, 2.0, 4.0, 2.0, 4.0])
         # A ready console screenshot is required after the measured click.
         self.assertEqual([step.name for step in script.steps],
                          ["baseline", "desktop-pointer", "start-menu",
                           "search-focus", "command-prompt-search",
-                          "command-prompt", "ver"])
+                          "command-prompt", "ver-input", "ver"])
         self.assertEqual(script.steps[3].actions, (("verified_text_click", (100, 690)),))
         self.assertEqual(script.steps[4].actions,
                          (("key", ("ctrl", "a")), ("type", "command")))
         self.assertEqual(script.steps[5].actions, (("verified_click", (100, 261)),))
-        self.assertEqual(script.steps[6].actions, (("type", "ver\n"),))
+        self.assertEqual(script.steps[6].actions, (("type", "ver"),))
+        self.assertEqual(script.steps[7].actions, (("key", ("ret",)),))
 
     def test_removed_search_retry_option_is_rejected(self):
         profile = json.loads(DEFAULT_SCRIPT.read_text())
