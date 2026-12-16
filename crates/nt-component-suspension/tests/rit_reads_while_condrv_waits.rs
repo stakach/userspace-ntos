@@ -17,6 +17,7 @@ const CONDRV_PARKED: ParkedDispatch = ParkedDispatch {
     owner_keeps_continuation: true,
     nested_in_lane: false,
     enclosing_receive: false,
+    enclosed_receive_retainer: false,
 };
 
 #[derive(Default)]
@@ -44,6 +45,9 @@ impl Desktop {
                 // completes the read, but the RIT's hosted syscalls are never delivered.
                 ParkedDispatchReceive::Continue => return,
                 ParkedDispatchReceive::YieldToRoot => self.root_in_condrv_pump = false,
+                ParkedDispatchReceive::TransferEnclosed => {
+                    panic!("condrv has no enclosing receive owner")
+                }
             }
         }
         // The root loop's own receive, with no dispatch entered.
@@ -84,7 +88,7 @@ fn the_rit_read_loop_continues_while_a_condrv_dispatch_is_parked() {
 #[test]
 fn only_the_root_level_condrv_dispatch_yields() {
     // cmd's request entered from the root loop yields; the same park reached inside another
-    // pump's receive keeps receiving, because only the root resumes a kept dispatch.
+    // pump's receive keeps receiving because this fixture has no enclosing retainer.
     assert_eq!(parked_dispatch_receive(CONDRV_PARKED), ParkedDispatchReceive::YieldToRoot);
     let nested = ParkedDispatch { enclosing_receive: true, ..CONDRV_PARKED };
     assert_eq!(parked_dispatch_receive(nested), ParkedDispatchReceive::Continue);

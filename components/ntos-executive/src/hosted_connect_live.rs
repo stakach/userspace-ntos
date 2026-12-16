@@ -436,6 +436,15 @@ unsafe fn submit(
             return Some((status, false));
         }
     };
+    let quarantine = match component_scheduler::service_continuation::SourceQuarantineSlot::reserve(
+        ch, reply_cap,
+    ) {
+        Ok(quarantine) => quarantine,
+        Err(status) => {
+            abort_capture(source);
+            return Some((status, false));
+        }
+    };
     let owner_id = match hosted_reverse_class_projection::begin(
         class_index, port_index, class_port, source.payload().class_device, lower_origin,
     ) {
@@ -448,7 +457,7 @@ unsafe fn submit(
     let submit = ConnectSubmit {
         source, class_index, class_domain, class_port_address: class_port.address(),
         port_index, lower_origin, route, dispatch, reply, token, caller, source_irp,
-        owner_id, configured: None,
+        owner_id, configured: None, quarantine: Some(quarantine),
     };
     match submit.advance(nt_hosted_runtime::ConnectSubmitNext::Enter(
         nt_hosted_runtime::ConnectSubmitStage::FIRST))
@@ -459,13 +468,27 @@ unsafe fn submit(
             slot, crate::driver_launch::ServiceStep::ConnectSubmit(pending),
         ) {
             // The class driver stays parked; this reply is intercepted and never sent.
-            Ok(()) => Some((nt_status::NtStatus::PENDING.raw(), false)),
+            component_scheduler::service_continuation::ServiceRegistration::Registered =>
+                Some((nt_status::NtStatus::PENDING.raw(), false)),
+            component_scheduler::service_continuation::ServiceRegistration::WallUnregistered(
+                kept, step,
+            ) => {
+                if let Err((kept, step)) = step.quarantine_wall(kept, Some(ch)) {
+                    component_scheduler::service_continuation::retain_unregistered_wall(
+                        kept, step, ch, reply_cap,
+                    );
+                }
+                None
+            }
             // The class driver is still running here, so a park is made at once.
-            Err((uncertain, step)) => match step.answer(uncertain) {
-                component_scheduler::service_continuation::ServiceAnswer::Reply(reply) =>
+            component_scheduler::service_continuation::ServiceRegistration::Refused(
+                uncertain, step,
+            ) => match step.answer(uncertain) {
+                Some(component_scheduler::service_continuation::ServiceAnswer::Reply(reply)) =>
                     Some((reply.words[0] as u32 as i32, reply.words[1] != 0)),
-                component_scheduler::service_continuation::ServiceAnswer::ParkConnect(parked) =>
+                Some(component_scheduler::service_continuation::ServiceAnswer::ParkConnect(parked)) =>
                     parked.park(),
+                None => None,
             },
         },
     }
@@ -488,6 +511,7 @@ pub(crate) struct ConnectSubmit {
     source_irp: u64,
     owner_id: u64,
     configured: Option<hosted_reverse_class_projection::PreparedReverseClassProjection>,
+    quarantine: Option<component_scheduler::service_continuation::SourceQuarantineSlot>,
 }
 
 /// A kept submit: the stage whose pump is still running in the port driver.
@@ -560,6 +584,7 @@ impl ConnectSubmit {
         let Self {
             source, class_index, class_domain, class_port_address, port_index, lower_origin,
             route, dispatch, reply, token, caller, source_irp, owner_id: _, configured,
+            quarantine: _quarantine,
         } = self;
         let Some(configured) = configured else {
             abort_capture(source);
@@ -631,6 +656,12 @@ impl ConnectSubmit {
 }
 
 impl PendingConnectSubmit {
+    pub(crate) fn take_quarantine_slot(
+        &mut self,
+    ) -> Option<component_scheduler::service_continuation::SourceQuarantineSlot> {
+        self.submit.quarantine.take()
+    }
+
     /// The kept stage's pump returned: finish that stage on its true result and continue.
     pub(crate) unsafe fn complete(self, result: crate::spawn_hosts::PumpResult) -> SubmitRun {
         use nt_hosted_runtime::ConnectStageEnd;
@@ -1009,6 +1040,13 @@ fn connect_pump_orphaned<T>(
 /// Resume an exact retained pump after its own scheduler yield or a recorded child step. This
 /// does not run another child or reissue the original provider entry.
 pub(super) unsafe fn redrive_retryable_connect_pump() -> PortConnectPumpProgress {
+    static REDRIVE_PASSES: AtomicU64 = AtomicU64::new(0);
+    let pass = REDRIVE_PASSES.fetch_add(1, Ordering::Relaxed) + 1;
+    if pass <= 32 || pass.is_power_of_two() {
+        print_str(b"[connect-restore-pass] n/rows=");
+        print_u64(pass); print_str(b"/"); print_u64(rows().len() as u64);
+        print_str(b"\n");
+    }
     for (row_index, slot) in rows().iter_mut().enumerate() {
         let Some(work) = slot.as_deref_mut() else { continue; };
         if work.blocked() { continue; }

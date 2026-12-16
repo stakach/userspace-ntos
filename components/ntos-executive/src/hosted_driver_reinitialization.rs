@@ -177,6 +177,37 @@ pub(super) enum ReinitRun {
     /// A callback is still running while the load's calling lane is parked; its ticket stays
     /// Executing with the load's continuation.
     Kept(crate::driver_launch::component_scheduler::service_continuation::KeptPump, ReinitKept),
+    /// A root turn owns the entered callback and its executing ticket without a parent lane.
+    Pending(PendingLoadReinit),
+}
+
+#[must_use = "retain the executing callback until its exact pump returns"]
+pub(crate) struct PendingLoadReinit {
+    pending: PendingReinit,
+    index: usize,
+    caller: nt_process::native_handle::NativeHandleCaller,
+}
+
+impl PendingLoadReinit {
+    pub(crate) fn is_wall(&self) -> bool { self.pending.dispatch.is_wall() }
+    pub(crate) fn attach_parent(
+        self,
+        parent: crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
+    ) -> (crate::driver_launch::component_scheduler::service_continuation::KeptPump, ReinitKept,
+        Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>) {
+        let Self { pending, index, caller } = self;
+        let PendingReinit { ticket, dispatch } = pending;
+        let (kept, finish, outer) = dispatch.attach_parent(parent);
+        (kept, ReinitKept { index, ticket, finish, caller }, outer)
+    }
+    pub(crate) unsafe fn resume(self) -> ReinitRun {
+        let Self { pending, index, caller } = self;
+        match pending.resume() {
+            Ok(ReinitStep::Acknowledged) => begin_pending_for_instance(index, caller),
+            Ok(ReinitStep::Pending(pending)) => ReinitRun::Pending(Self { pending, index, caller }),
+            Err(status) => ReinitRun::Done(Err(status)),
+        }
+    }
 }
 
 #[must_use = "an executing reinitialization callback is owed its acknowledgement"]
@@ -239,6 +270,10 @@ pub(super) unsafe fn begin_pending_for_instance(
             }
             crate::driver_launch::ProjectionDispatch::Kept(kept, finish) =>
                 return ReinitRun::Kept(kept, ReinitKept { index, ticket, finish, caller }),
+            crate::driver_launch::ProjectionDispatch::Pending(dispatch) =>
+                return ReinitRun::Pending(PendingLoadReinit {
+                    pending: PendingReinit { ticket, dispatch }, index, caller,
+                }),
         }
     }
 }

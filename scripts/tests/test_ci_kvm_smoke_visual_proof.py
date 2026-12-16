@@ -1345,7 +1345,9 @@ class VisualProofTests(unittest.TestCase):
                     image = Path(directory) / filename.removesuffix(".gz")
                     image.write_bytes(gzip.decompress((fixtures / filename).read_bytes()))
                     self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
-                    with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
+                    with patch("scripts.ci_kvm_visual_proof._title_anchored_console_crops",
+                               return_value=()), \
+                         patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                         ocr.side_effect = (
                             subprocess.CompletedProcess([], 0, sparse, ""),
                             subprocess.CompletedProcess([], 0, foreground, ""),
@@ -1360,6 +1362,43 @@ class VisualProofTests(unittest.TestCase):
                         self.assertEqual(ocr.call_args_list[1].kwargs["input"],
                                          crop_ppm(image, 130, 130, 760, 610))
                         self.assertIn("C:\\Users\\User>", proof.ocr_text)
+
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_moved_ready_console_keeps_title_banner_and_prompt_in_one_frame(self):
+        # KVM 49662291236 probe 14: cmd moved to x45,y44. Full-frame sparse
+        # OCR joins desktop text to the prompt; the fixed fallback crops cut
+        # off its title and drive letter. The guest showed a ready console.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "command_prompt_moved_ready_49662291236.ppm.gz")
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "ready.ppm"
+            image.write_bytes(gzip.decompress(fixture.read_bytes()))
+            self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(),
+                             "d112bfbd030872971b43e976b7c9a26303d9d9b73ee6c7facefff7041c2554b6")
+            proof = prove_ready_prompt(image)
+            self.assertTrue(proof.passed, proof.ocr_text)
+            self.assertEqual(proof.image_sha256,
+                             hashlib.sha256(image.read_bytes()).hexdigest())
+
+    @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
+    def test_moved_ver_console_keeps_command_and_result_in_one_frame(self):
+        # KVM 49670491679 boot 1 visibly returned from ver. Full-frame OCR
+        # joined a desktop glyph to Microsoft and rejected the exact result.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "ver_moved_49670491679.ppm.gz")
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "ver.ppm"
+            image.write_bytes(gzip.decompress(fixture.read_bytes()))
+            digest = "cf82f6b32e51c7b5fb2a0c4429f26558e6cb9bc02fa3429b69eeb84d739ed7b3"
+            self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), digest)
+            proof = prove_ver_result(image)
+            self.assertTrue(proof.passed, proof.ocr_text)
+            self.assertEqual(proof.image_sha256, digest)
+            ready = Path(directory) / "ready.ppm"
+            ready.write_bytes(gzip.decompress((Path(__file__).parent / "fixtures" /
+                "foreground_console_overlapped_49670491679" / "ready.ppm.gz").read_bytes()))
+            self.assertFalse(prove_ver_result(ready).passed,
+                             "a ready prompt alone cannot satisfy the ver result")
 
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
     def test_saved_top_left_ready_console_proves_prompt(self):

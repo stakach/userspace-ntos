@@ -61,8 +61,13 @@ fn generic_file_parent_never_skips_newer_unsettled_hook_row() {
     let selector = OWNERS.split_once("fn claim_suspended_generic_file_pump()")
         .expect("generic File selector").1
         .split_once("fn exact_generic_pump(").expect("selector boundary").0;
-    assert!(selector.contains("max_by_key") && selector.contains("pump_occupies(owner)"),
-        "claim must inspect the newest unsettled Hook row before an older parent");
+    assert!(selector.contains("newest_generic_file_pump_after(floor)"),
+        "claim must select the same newest Hook row used by nested child ordering");
+    let newest = OWNERS.split_once("fn newest_generic_file_pump_after(")
+        .expect("shared newest Hook row selector").1
+        .split_once("\n}\n").expect("newest selector boundary").0;
+    assert!(newest.contains("pump_occupies(owner)") && newest.contains(".max()"),
+        "the shared selector must inspect the newest occupied Hook row before an older parent");
     let occupies = OWNERS.split_once("fn pump_occupies(")
         .expect("Hook row occupancy").1
         .split_once("\n}\n").expect("occupancy boundary").0;
@@ -77,6 +82,27 @@ fn generic_file_parent_never_skips_newer_unsettled_hook_row() {
         .split_once("pub(super) enum DispatchResult").expect("retry boundary").0;
     assert!(retry.contains("newer_pump_fences(owner.id)"),
         "retry must not restore a parent ahead of a newer blocked or returned child");
+}
+
+#[test]
+fn targeted_hook_child_refusal_requires_read_only_lane_preflight() {
+    let targeted = HOOK.split_once("unsafe fn redrive_nested_class_for_parent_file(")
+        .expect("targeted Hook class child").1
+        .split_once("\n}\n").expect("targeted child boundary").0;
+    let admission = targeted.find("hosted_class_irp_lane::select_new(port_index)")
+        .expect("read-only exact lane selection");
+    let entry = targeted.find("advance_class_source(&mut *ptr)")
+        .expect("targeted native source entry");
+    assert!(admission < entry, "an unselected lane cannot certify a no-effect refusal");
+    let quarantine = targeted.find("(*ptr).quarantine.is_some()")
+        .expect("uncertain source quarantine");
+    let uncertain_reply = targeted.find("(*ptr).origin.preparation_uncertain()")
+        .expect("uncertain physical Reply");
+    let progress = targeted.find("class_source_progress_bits(&*ptr) != before")
+        .expect("exact source progress");
+    assert!(entry < uncertain_reply && uncertain_reply < progress
+        && entry < quarantine && quarantine < progress,
+        "a quarantined source cannot consume the callback's successful child receipt");
 }
 
 #[test]

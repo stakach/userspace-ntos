@@ -25,7 +25,7 @@ fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 fn direct_redrive_moves_the_validated_terminal_receipt_before_discarding_work() {
     let work = between(
         SOURCE,
-        "unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool) -> bool {",
+        "unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool,\n        hold_inline_terminal: bool) -> bool {",
         "/// Read-only progress of the exact retained inline terminal.",
     );
     assert!(work.find("if direct && self.terminal_ack_receipt.is_some()").unwrap()
@@ -48,7 +48,7 @@ fn direct_redrive_moves_the_validated_terminal_receipt_before_discarding_work() 
         && direct.contains("work.terminal_ack_receipt = Some(settled.into_ack())")
         && direct.contains("work.indeterminate = true"),
         "Busy must retain the ACK without replay and uncertainty must fence the Work");
-    assert!(SOURCE.contains("let done = work.advance(handler, false);"),
+    assert!(SOURCE.contains("let done = work.advance(handler, false, false);"),
         "selected nested child settlement keeps its own physical checkpoint");
 }
 
@@ -65,7 +65,7 @@ fn sealed_stop_without_terminal_ack_cannot_fake_a_direct_child_settlement() {
     let stopped = between(
         SOURCE,
         "unsafe fn finish_stopped(&mut self, handler: *mut ExecNtHandler) -> bool {",
-        "unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool) -> bool {",
+        "unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool,\n        hold_inline_terminal: bool) -> bool {",
     );
     assert!(stopped.contains("retained_service_owner_stopped_at_broker(")
         && stopped.contains("self.discarding = true"),

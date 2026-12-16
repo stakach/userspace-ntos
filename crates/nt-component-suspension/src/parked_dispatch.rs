@@ -26,6 +26,9 @@ pub struct ParkedDispatch {
     /// The pump was entered inside another pump's receive (its nested File work, DPC or IRQ
     /// pass), even one whose own lane is parked rather than running.
     pub enclosing_receive: bool,
+    /// The enclosing scheduler can retain this exact receive half. The adapter still must
+    /// authenticate its dispatch, Reply and wait token before the transfer.
+    pub enclosed_receive_retainer: bool,
 }
 
 /// The entered shared receive's next step.
@@ -35,24 +38,81 @@ pub enum ParkedDispatchReceive {
     Continue,
     /// Unwind the pump to its owner; the root loop delivers other work until the wake.
     YieldToRoot,
+    /// Unwind this child receive to the enclosing owner's retained continuation before a
+    /// physical Receive can block across its service ACK.
+    TransferEnclosed,
 }
 
-/// Only an ordinary dispatch with an owner for its continuation, entered at root level, can
-/// leave its parked wait at the root. A nested lane's parent is held by this pump, and a pump
-/// nobody keeps would have no receive half to resume.
+/// Only a dispatch with an owner for its continuation can leave its parked wait. A pump nobody
+/// keeps has no receive half to resume.
 ///
-/// The owner resumes the receive half only at a root boundary. An enclosing receive keeps the
-/// root off that boundary until its own service settles, and that service may be waiting on
-/// this very dispatch (partmgr's partition READ to disk in boot 44950677448): a yield there
-/// has no resumer. Such a dispatch keeps receiving, and its wake (a DPC completion, a timer,
-/// a signal) is serviced by its own receive, as before.
+/// The owner resumes the receive half only at a root boundary. An enclosing receive keeps root
+/// off that boundary until its own service settles, and that service may be waiting on this very
+/// dispatch (partmgr's partition READ to disk in boot 44950677448). Only a durable enclosing
+/// retainer can instead keep both receives while root services the ACK. Without it, this
+/// dispatch keeps receiving on its own stack. A running nested lane may transfer only to that
+/// durable enclosing owner; it cannot yield an unowned receive to the root.
 pub const fn parked_dispatch_receive(dispatch: ParkedDispatch) -> ParkedDispatchReceive {
-    if dispatch.own_wait_parked && dispatch.owner_keeps_continuation && !dispatch.nested_in_lane
-        && !dispatch.enclosing_receive
-    {
-        ParkedDispatchReceive::YieldToRoot
-    } else {
-        ParkedDispatchReceive::Continue
+    if !dispatch.own_wait_parked || !dispatch.owner_keeps_continuation {
+        return ParkedDispatchReceive::Continue;
+    }
+    if dispatch.enclosing_receive {
+        return if dispatch.enclosed_receive_retainer {
+            ParkedDispatchReceive::TransferEnclosed
+        } else {
+            ParkedDispatchReceive::Continue
+        };
+    }
+    if dispatch.nested_in_lane { return ParkedDispatchReceive::Continue; }
+    ParkedDispatchReceive::YieldToRoot
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enclosed_parked_wait_transfers_only_to_a_receive_retainer() {
+        let nested = ParkedDispatch {
+            own_wait_parked: true,
+            owner_keeps_continuation: true,
+            nested_in_lane: false,
+            enclosing_receive: true,
+            enclosed_receive_retainer: true,
+        };
+        assert_eq!(
+            parked_dispatch_receive(nested),
+            ParkedDispatchReceive::TransferEnclosed,
+            "an ACK can arrive before a later Call, so the enclosed physical Receive cannot block",
+        );
+        assert_eq!(
+            parked_dispatch_receive(ParkedDispatch { enclosed_receive_retainer: false, ..nested }),
+            ParkedDispatchReceive::Continue,
+            "without a durable receive owner, the receive must remain on its stack",
+        );
+        assert_eq!(
+            parked_dispatch_receive(ParkedDispatch { own_wait_parked: false, ..nested }),
+            ParkedDispatchReceive::Continue,
+        );
+    }
+
+    #[test]
+    fn nested_enclosed_wait_with_durable_parent_transfers_before_ack() {
+        let nested = ParkedDispatch {
+            own_wait_parked: true,
+            owner_keeps_continuation: true,
+            nested_in_lane: true,
+            enclosing_receive: true,
+            enclosed_receive_retainer: true,
+        };
+        assert_eq!(parked_dispatch_receive(nested),
+            ParkedDispatchReceive::TransferEnclosed,
+            "a nested parent retained by the scheduler must not block its receive across ACK",
+        );
+        assert_eq!(parked_dispatch_receive(ParkedDispatch {
+            enclosing_receive: false, ..nested
+        }), ParkedDispatchReceive::Continue,
+            "a running nested lane cannot yield without an enclosing receive owner");
     }
 }
 

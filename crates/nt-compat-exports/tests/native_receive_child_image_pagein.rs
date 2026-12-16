@@ -184,3 +184,19 @@ fn the_receive_child_redrive_also_drives_the_awaited_producer() {
     assert!(rule.contains("Phase::AwaitSource") && rule.contains("Phase::Read | Phase::Publish"),
         "only a producing row whose page a waiting child needs");
 }
+
+// A completed child may return an OuterBoundary instead of a new Message. The old message
+// must not be reclassified as an interrupt, and no idle receive may bypass a running lane.
+#[test]
+fn a_pagein_wait_keeps_the_lane_gate_and_restores_the_parent_before_reusing_a_message() {
+    let source = syn::parse_file(RECEIVE).unwrap();
+    let prepare = calls(function(&source, "prepare_receive"));
+    assert!(position(&prepare, "drive_running_lane") < position(&prepare, "prepare_receive"));
+    assert!(position(&prepare, "prepare_receive") < position(&prepare, "settle_queued_fence_before_receive"));
+    let maintenance = syn::parse_file(MAINTENANCE).unwrap();
+    let maintain = calls(function(&maintenance, "maintain"));
+    assert!(position(&maintain, "run_receive") < position(&maintain, "receive_child_root_action"));
+    let branch = after(ADMISSION, "ReceiveChildFaultOutcome::PageInOwned");
+    let branch = branch.split("Err(stop)").next().unwrap();
+    assert!(!branch.contains("finalize_service_loop_state"));
+}

@@ -199,7 +199,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 15 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 16 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -317,6 +317,7 @@ pub mod driver_launch {
         NeedsChild(QueuedCallbackSelector),
         ResumeRecordedStep(QueuedCallbackSelector),
         RetryRestore(QueuedCallbackSelector),
+        ServiceOwnedWait(QueuedCallbackSelector),
     }
     pub static ACTION: Mutex<Option<QueuedCallbackRootAction>> = Mutex::new(None);
     pub static REFRESHED: Mutex<Option<QueuedCallbackSelector>> = Mutex::new(None);
@@ -376,6 +377,11 @@ pub mod driver_launch {
     pub fn with_service_continuations<T>(observe: impl FnOnce(&Services) -> T) -> T {
         observe(&Services)
     }
+    pub static CLASS_STARTUP_IDENTITY: AtomicU64 = AtomicU64::new(0);
+    pub fn nested_hosted_hook_class_startup_retry_identity() -> Option<u64> {
+        let identity = CLASS_STARTUP_IDENTITY.load(Ordering::Relaxed);
+        (identity != 0).then_some(identity)
+    }
 }
 
 pub mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
@@ -402,7 +408,10 @@ unsafe fn settle_queued_callback_turn() -> FilePumpTurn {
     FilePumpTurn::Progressed
 }
 /// The other ready-now owners have nothing ready in these cases.
-unsafe fn nested_hosted_file_work_ready() -> bool { false }
+static NESTED_CLASS_READY: AtomicBool = AtomicBool::new(false);
+unsafe fn nested_hosted_file_work_ready() -> bool {
+    NESTED_CLASS_READY.load(Ordering::Relaxed)
+}
 unsafe fn nested_runner_deadlines() -> [Option<u64>; 7] { [None; 7] }
 unsafe fn root_add_device_disposition(_: &ExecNtHandler, _: RootAddDeviceOwner)
     -> Option<(nt_driver_start::ParkedAddDeviceDisposition, u64)>
@@ -444,6 +453,8 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     *LOCAL_CHILD.lock().unwrap() = nt_driver_start::LocalChildInputs::default();
     *HELD.lock().unwrap() = None;
     PROGRESSED_TURNS.store(0, Ordering::Relaxed);
+    NESTED_CLASS_READY.store(false, Ordering::Relaxed);
+    driver_launch::CLASS_STARTUP_IDENTITY.store(0, Ordering::Relaxed);
     guard
 }
 
@@ -789,6 +800,35 @@ fn a_parked_turn_wakes_for_a_time_gated_nested_runner_deadline() {
         assert!(prepare_add(&mut p));
         assert_eq!(take_effect_log(), vec![format!("program:24:{deadline}")],
             "a parked AddDevice turn stranded the nested runner's retry deadline");
+    }
+}
+
+/// Boot 49560358098: a selected Hook service wait owns an exact newer File
+/// class source. A worker startup retained by its own scheduler Service/Restore
+/// has no later Call or timer deadline to wake the root. Each changed startup
+/// identity grants one poll; an unchanged refusal cannot spin.
+#[test]
+fn retained_class_startup_wakes_the_queued_turn_once_per_owned_phase() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        let selector = Selector { claim: 16, reply: 81955 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::ServiceOwnedWait(selector));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact permit");
+        assert!(ensure_queued(&mut p, &permit));
+        NESTED_CLASS_READY.store(true, Ordering::Relaxed);
+        park(&mut p);
+        assert!(!blocks_now(&mut p), "the class source gets its initial poll");
+        assert!(blocks_now(&mut p), "an unchanged source cannot spin");
+
+        driver_launch::CLASS_STARTUP_IDENTITY.store(0x1b00_0001, Ordering::Relaxed);
+        assert!(!blocks_now(&mut p), "new Preparing Service owner gets one root poll");
+        assert!(blocks_now(&mut p), "the same refused Service phase cannot spin");
+        driver_launch::CLASS_STARTUP_IDENTITY.store(0x1b00_0002, Ordering::Relaxed);
+        assert!(!blocks_now(&mut p), "a changed exact restore phase gets one root poll");
+        assert!(blocks_now(&mut p));
+        assert!(queued_owners(&p).contains(&selector), "the callback still owns its Reply");
     }
 }
 

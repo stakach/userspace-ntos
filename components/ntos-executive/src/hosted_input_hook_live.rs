@@ -165,6 +165,8 @@ struct ClassSource {
     pending: Option<IrpId>,
     pump_key: Option<ExternalFileIrpPumpKey>,
     file_owner_row_id: Option<u64>,
+    /// File row that captured this lower-edge source, before its own Hook pump exists.
+    parent_file_owner_row_id: u64,
     pump_return_consumed: bool,
     unowned_yield: Option<hosted_file_owners::HookDispatchFailure>,
     returned_terminal: Option<PortTerminalCandidate>,
@@ -377,15 +379,41 @@ fn trace_class_source(stage: u64, work: &ClassSource, target: u64) {
     print_str(b"\n");
 }
 
-/// Observe only published, live class sources after the lower Hook event is signaled.
+/// Bounded read-only admission receipt for a lower Hook source that has not entered its
+/// port worker. The existing source trace starts only after admission, so it cannot
+/// distinguish an unselected child from a specific refused prerequisite (#785).
+unsafe fn trace_class_admission(
+    stage: u64, work: &ClassSource, port_index: Option<usize>, detail: u64,
+) {
+    static COUNT: core::sync::atomic::AtomicU64 =
+        core::sync::atomic::AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    let (phase, route, admits, worker) = port_index.map_or((0, 0, 0, 0), |index| {
+        hosted_class_irp_lane::ordinary_admission_snapshot(index)
+    });
+    print_str(b"[hook-class-admission] n/stage/owner/irp/route/epoch/reply/token/port/phase/route-ready/admits/worker/detail=");
+    for value in [n, stage, work.owner_id, work.irp, work.origin.route.badge(),
+        work.origin.dispatch.epoch(), work.origin.reply, work.origin.token,
+        work.port_device.device_id().raw(), phase, route, admits, worker, detail] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
+}
+
+/// Observe live class sources after the lower Hook event or at a bounded root
+/// receive boundary. This never claims a service-wait Reply.
 pub(super) unsafe fn trace_class_source_after_hook() {
     static COUNT: AtomicU64 = AtomicU64::new(0);
-    if COUNT.fetch_add(1, Ordering::Relaxed) >= 10 { return; }
+    if class_sources().is_empty() { return; }
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 10 && !n.is_power_of_two() { return; }
     let count = class_sources().len();
     print_str(b"[hook-class-post-event-count] rows=");
     print_u64(count as u64); print_str(b"\n");
     for index in 0..count {
-        let Some((irp, route, dispatch, reply, token, class_tcb, flags)) =
+        let Some((irp, route, dispatch, reply, token, class_tcb, flags,
+            parent_file_row, class_index, ready)) =
             class_sources().get(index).map(|work| (
                 work.irp, work.origin.route, work.origin.dispatch,
                 work.origin.reply, work.origin.token, work.instance.tcb,
@@ -394,7 +422,11 @@ pub(super) unsafe fn trace_class_source_after_hook() {
                     | (u64::from(work.canonical_acknowledged) << 2)
                     | (u64::from(work.pin_released) << 3)
                     | (u64::from(work.source_released) << 4),
+                work.parent_file_owner_row_id, work.class_index, class_source_ready(work),
             )) else { continue; };
+        let (lane_phase, route_ready, admits, worker) =
+            hosted_class_irp_lane::ordinary_admission_snapshot(class_index);
+        let selectable = hosted_class_irp_lane::select_new(class_index).is_some();
         let wait = runtime::hosted_forward_wait_probe(route, dispatch, reply, token);
         let current_reply = runtime::current_reply(route).ok() == Some(reply);
         let source_tcb = runtime::physical_source(route).map_or(0, |source| source.tcb);
@@ -402,11 +434,15 @@ pub(super) unsafe fn trace_class_source_after_hook() {
         if source_tcb != 0 {
             crate::win32k_glue::tcb_read_debug_state(source_tcb, reply, &mut state);
         }
-        print_str(b"[hook-class-post-event] irp/route/epoch/reply/token/class-tcb/source-tcb/flags/wait-phase/can-resume/next-call/current-reply/tcb-state/sched/enqueued/pending-reply=");
+        print_str(b"[hook-class-post-event] irp/route/epoch/reply/token/class-tcb/source-tcb/flags/parent-file/ready/lane-phase/route-ready/admits/worker/selectable/wait-phase/can-resume/next-call/current-reply/tcb-state/sched/enqueued/pending-reply=");
         print_hex_u64(irp); print_str(b"/"); print_hex_u64(route.badge()); print_str(b"/");
         print_u64(dispatch.epoch()); print_str(b"/"); print_hex_u64(reply); print_str(b"/");
         print_hex_u64(token); print_str(b"/"); print_hex_u64(class_tcb); print_str(b"/");
         print_hex_u64(source_tcb); print_str(b"/"); print_u64(flags);
+        for value in [parent_file_row, u64::from(ready), lane_phase, route_ready,
+            admits, worker, u64::from(selectable)] {
+            print_str(b"/"); print_u64(value);
+        }
         print_str(b"/"); print_u64(wait.map_or(9, |state| state.0));
         print_str(b"/"); print_u64(wait.map_or(2, |state| state.1));
         print_str(b"/"); print_u64(wait.map_or(2, |state| state.2));
@@ -568,8 +604,8 @@ unsafe fn dispatch_class_lower(
     if read_volatile((ch.shared_va + SH_ACTIVE_IRP) as *const u64) != irp {
         return Some((INVALID, false));
     }
-    let Some(canonical_id) =
-        hosted_file_owners::unique_executing_device_irp(class_target.device_id())
+    let Some((canonical_id, parent_file_owner_row_id)) =
+        hosted_file_owners::unique_executing_device_irp_row(class_target.device_id())
     else {
         return Some((BUSY, false));
     };
@@ -610,7 +646,7 @@ unsafe fn dispatch_class_lower(
         owner_id, port_device, control_code,
         input_length, input,
         input_pointer, origin, caller, entered: false, pending: None,
-        pump_key: None, file_owner_row_id: None,
+        pump_key: None, file_owner_row_id: None, parent_file_owner_row_id,
         pump_return_consumed: false, unowned_yield: None,
         returned_terminal: None,
         terminal_status: None, published: false,
@@ -724,18 +760,39 @@ unsafe fn class_terminal(
 unsafe fn advance_class_source(work: &mut ClassSource) {
     if work.published || work.quarantine.is_some() { return; }
     if !work.entered {
-        if hosted_reverse_class_projection::validate(work.owner_id).is_err()
-            || hosted_reverse_class_projection::port_source_for_hook(work.owner_id)
-                != Ok(work.port_device)
-        { return; }
+        if hosted_reverse_class_projection::validate(work.owner_id).is_err() {
+            trace_class_admission(1, work, None, 0);
+            return;
+        }
+        if hosted_reverse_class_projection::port_source_for_hook(work.owner_id)
+            != Ok(work.port_device) {
+            trace_class_admission(2, work, None, 0);
+            return;
+        }
         let Some((port_index, port_instance, _)) =
             hosted_driver_device_route_by_device_id(work.port_device.device_id().raw())
-        else { return; };
+        else {
+            trace_class_admission(3, work, None, 0);
+            return;
+        };
         if instance_domain_identity(port_instance) != Some(work.port_device.domain())
-            || hosted_class_irp_lane::prepare_available(port_index).is_err()
-            || hosted_class_irp_lane::select_new(port_index).is_none()
-            || active_port().try_reserve(1).is_err()
-        { return; }
+        {
+            trace_class_admission(4, work, Some(port_index), 0);
+            return;
+        }
+        if let Err(status) = hosted_class_irp_lane::prepare_available(port_index) {
+            trace_class_admission(5, work, Some(port_index), status.raw() as u32 as u64);
+            return;
+        }
+        if hosted_class_irp_lane::select_new(port_index).is_none() {
+            trace_class_admission(6, work, Some(port_index), 0);
+            return;
+        }
+        if active_port().try_reserve(1).is_err() {
+            trace_class_admission(7, work, Some(port_index), 0);
+            return;
+        }
+        trace_class_admission(8, work, Some(port_index), 0);
         work.entered = true;
         active_port().push(ActivePortDispatch {
             target: work.port_device,
@@ -1144,7 +1201,37 @@ unsafe fn advance_port_source(work: &mut PortSource) {
             HostedForwardDispatchReply::InlineTerminal(status.raw()), true,
         );
         trace_port_source(71, work, u64::from(work.published));
+        if work.published {
+            trace_port_source_ack(work);
+        }
     }
+}
+
+/// Observe the original Hook source after its physical Reply ACK. The ACK alone does not
+/// establish a next Call or authorize resuming its retained receive (#785).
+unsafe fn trace_port_source_ack(work: &PortSource) {
+    let origin = &work.origin;
+    let witness = runtime::service_wait_page_holder_witness(
+        origin.route, origin.dispatch, origin.reply, origin.token,
+    );
+    let source_tcb = runtime::physical_source(origin.route).map_or(0, |source| source.tcb);
+    let mut state = [0u64; crate::win32k_glue::TCB_DEBUG_STATE_WORDS];
+    if source_tcb != 0 {
+        crate::win32k_glue::tcb_read_debug_state(source_tcb, origin.reply, &mut state);
+    }
+    print_str(b"[hook-port-ack] route/epoch/reply/token/rows/phase/can-resume/next-call/readiness/tcb/state/sched/enqueued/pending-reply=");
+    for value in [origin.route.badge(), origin.dispatch.epoch(), origin.reply, origin.token,
+        witness.exact_rows, witness.phase,
+        witness.can_resume.map_or(2, u64::from),
+        witness.next_call.map_or(2, u64::from), witness.readiness as u64,
+        source_tcb,
+        state[crate::win32k_glue::TCB_DBG_STATE],
+        state[crate::win32k_glue::TCB_DBG_SCHEDULABLE],
+        state[crate::win32k_glue::TCB_DBG_ENQUEUED],
+        state[crate::win32k_glue::TCB_DBG_PENDING_REPLY]] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
 }
 
 /// Stage: 0 entry (index=class count, owner=port count), 1/2 class before/after,
@@ -1189,6 +1276,9 @@ pub(super) unsafe fn redrive() {
     for index in 0..class_count {
         let ptr = class_sources()[index].as_mut() as *mut ClassSource;
         let owner_id = (*ptr).owner_id;
+        if !(*ptr).entered {
+            trace_class_admission(0, &*ptr, None, 0);
+        }
         if trace {
             trace_hook_redrive(1, index as u64, (*ptr).owner_id, (*ptr).entered,
                 (*ptr).published, (*ptr).pump_key.is_some(), (*ptr).unowned_yield.is_some());
@@ -1259,16 +1349,131 @@ pub(super) unsafe fn redrive() {
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
-    class_sources().iter().any(|row| {
-        row.pump_key.is_none() && row.unowned_yield.is_none() && (!row.entered
-            || (row.terminal_status.is_some() && !row.published)
+    class_sources().iter().any(|row| class_source_ready(row))
+        || port_sources().iter().any(|row| {
+            row.pump_key.is_none() && row.unowned_yield.is_none() && !row.blocked && (!row.entered
+                || (row.terminal_candidate.is_some() && row.terminal_status.is_none())
+                || (row.terminal_status.is_some() && !row.published)
+                || row.pending.is_some_and(|id| completed_irp_exact(id.raw()).is_some()))
+        })
+}
+
+/// A queued callback may run its child under an unready File owner only when
+/// that exact top File owner captured a ready Hook source.
+pub(super) unsafe fn nested_class_work_ready_for_parent_file(parent_file_row_id: u64) -> bool {
+    class_sources().iter().any(|row| row.parent_file_owner_row_id == parent_file_row_id
+        && class_source_ready(row))
+}
+
+unsafe fn class_source_ready(row: &ClassSource) -> bool {
+    row.quarantine.is_none() && row.pump_key.is_none() && row.unowned_yield.is_none()
+        && (!row.entered || (row.terminal_status.is_some() && !row.published)
             || row.pending.is_some_and(|id| completed_irp_exact(id.raw()).is_some()))
-    }) || port_sources().iter().any(|row| {
-        row.pump_key.is_none() && row.unowned_yield.is_none() && !row.blocked && (!row.entered
-            || (row.terminal_candidate.is_some() && row.terminal_status.is_none())
-            || (row.terminal_status.is_some() && !row.published)
-            || row.pending.is_some_and(|id| completed_irp_exact(id.raw()).is_some()))
-    })
+}
+
+fn class_source_progress_bits(row: &ClassSource) -> [bool; 11] {
+    [row.entered, row.pending.is_some(), row.pump_key.is_some(),
+        row.unowned_yield.is_some(), row.returned_terminal.is_some(),
+        row.terminal_status.is_some(), row.canonical_acknowledged,
+        row.pin_released, row.source_released, row.published,
+        row.quarantine.is_some()]
+}
+
+/// Run only the newest ready class source captured by the top File row. A
+/// pre-entry refusal is Waiting; an entered step without proof is Uncertain.
+pub(super) unsafe fn redrive_nested_class_for_parent_file(
+    parent_file_row_id: u64,
+) -> nt_component_suspension::NestedChildRedrive {
+    use nt_component_suspension::NestedChildRedrive as Outcome;
+    let Some(index) = class_sources().iter().rposition(|row|
+        row.parent_file_owner_row_id == parent_file_row_id && class_source_ready(row))
+    else { return Outcome::Waiting };
+    let ptr = class_sources()[index].as_mut() as *mut ClassSource;
+    let was_entered = (*ptr).entered;
+    if !was_entered {
+        // `prepare_available` may construct or resume a worker before this source
+        // changes state. Ordinary root redrive owns that startup; this targeted
+        // step enters only when read-only selection finds an existing worker.
+        let Some((port_index, port_instance, _)) =
+            hosted_driver_device_route_by_device_id((*ptr).port_device.device_id().raw())
+        else { return Outcome::Waiting };
+        if instance_domain_identity(port_instance) != Some((*ptr).port_device.domain())
+            || hosted_class_irp_lane::select_new(port_index).is_none()
+        { return Outcome::Waiting; }
+    }
+    let before = class_source_progress_bits(&*ptr);
+    advance_class_source(&mut *ptr);
+    if (*ptr).origin.preparation_uncertain()
+        || (*ptr).quarantine.is_some() || (*ptr).unowned_yield.is_some() { Outcome::Uncertain }
+    else if (*ptr).entered && (*ptr).pending.is_none()
+        && (*ptr).terminal_status.is_none() && !(*ptr).published { Outcome::Uncertain }
+    else if class_source_progress_bits(&*ptr) != before { Outcome::Progressed }
+    else if was_entered || (*ptr).entered { Outcome::Uncertain }
+    else { Outcome::Waiting }
+}
+
+/// The selected queued callback is waiting for its own Hook Reply, while the
+/// newer File pump holds this exact class source. Its ordinary class worker may
+/// still be entered by the enclosing Port Hook. Prepare a distinct worker under
+/// the class lane's durable startup row before attempting the captured source;
+/// neither the callback's Reply nor its child-step receipt is touched here.
+pub(super) unsafe fn redrive_nested_class_for_parent_file_service_wait(
+    parent_file_row_id: u64,
+) -> nt_component_suspension::NestedChildRedrive {
+    use nt_component_suspension::NestedChildRedrive as Outcome;
+    let Some(work) = class_sources().iter().rev().find(|row|
+        row.parent_file_owner_row_id == parent_file_row_id && class_source_ready(row))
+    else { return Outcome::Waiting };
+    if work.entered { return redrive_nested_class_for_parent_file(parent_file_row_id); }
+    // Worker construction is itself a native effect. Authenticate the exact
+    // captured Hook projection before starting it, as class admission does.
+    if hosted_reverse_class_projection::validate(work.owner_id).is_err()
+        || hosted_reverse_class_projection::port_source_for_hook(work.owner_id)
+            != Ok(work.port_device)
+    { return Outcome::Waiting; }
+    let Some((port_index, port_instance, _)) =
+        hosted_driver_device_route_by_device_id(work.port_device.device_id().raw())
+    else { return Outcome::Waiting };
+    if instance_domain_identity(port_instance) != Some(work.port_device.domain()) {
+        return Outcome::Waiting;
+    }
+    // A worker startup can enter and retain its own physical Reply even when
+    // the source has not changed. Compare the durable lane owners before
+    // classifying a busy result as a pure pre-entry refusal.
+    let before = hosted_class_irp_lane::ordinary_pool_census(port_index);
+    let preparation = hosted_class_irp_lane::prepare_available(port_index);
+    let after = hosted_class_irp_lane::ordinary_pool_census(port_index);
+    // A previously fenced startup is no more admissible than one fenced by
+    // this attempt; neither is evidence of a clean pre-entry refusal.
+    if after.4 != 0 { return Outcome::Uncertain; }
+    if after.3 > 0 { return Outcome::OwnedPending; }
+    if after != before { return Outcome::Progressed; }
+    if preparation.is_err() { return Outcome::Waiting; }
+    redrive_nested_class_for_parent_file(parent_file_row_id)
+}
+
+/// A retained startup of the exact class source nested under this File row is
+/// root work once per changed scheduler phase. This digest is only a poll hint:
+/// the lane row authenticates the physical Reply again before each retry.
+pub(super) unsafe fn nested_class_startup_retry_identity_for_parent_file(
+    parent_file_row_id: u64,
+) -> Option<u64> {
+    let work = class_sources().iter().rev().find(|row|
+        row.parent_file_owner_row_id == parent_file_row_id && class_source_ready(row)
+            && !row.entered)?;
+    hosted_reverse_class_projection::validate(work.owner_id).ok()?;
+    if hosted_reverse_class_projection::port_source_for_hook(work.owner_id).ok()?
+        != work.port_device { return None; }
+    let (port_index, port_instance, _) =
+        hosted_driver_device_route_by_device_id(work.port_device.device_id().raw())?;
+    if instance_domain_identity(port_instance) != Some(work.port_device.domain()) {
+        return None;
+    }
+    let startup = hosted_class_irp_lane::startup_retry_identity(port_index)?;
+    Some([parent_file_row_id, work.owner_id, work.port_device.device_id().raw(),
+        work.port_device.address(), work.port_device.generation(), startup]
+        .into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, word|
+            (hash ^ word).wrapping_mul(0x100_0000_01b3)))
 }
 
 pub(super) fn entered_port_source_unpublished() -> bool {

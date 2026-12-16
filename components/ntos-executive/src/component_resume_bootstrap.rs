@@ -90,6 +90,7 @@ pub(crate) unsafe fn run_bootstrap_outer(
         win32k_glue::drain_win32k_startup_restores();
         // A selected wait whose scheduler service kept the lane held continues here (#333).
         let _ = kernel_provider_activation::yield_retry::redrive_waits();
+        let _ = kernel_provider_activation::redrive_resumed_waits();
     if let Some(initialized) = kernel_provider_activation::take_retained_bootstrap_result(target) {
         return Ok(BootstrapPassOutcome::TargetAcknowledged { initialized });
     }
@@ -105,6 +106,7 @@ pub(crate) unsafe fn run_bootstrap_outer(
             spawn_hosts::shared_ingress::owner::runtime::nested::next_abort_deadline(),
             win32k_glue::win32k_startup_restore_next_deadline(),
             kernel_provider_activation::yield_retry::next_deadline(),
+            kernel_provider_activation::resumed_next_deadline(),
         ].into_iter().flatten().min() {
             return Ok(BootstrapPassOutcome::Deferred { deadline });
         }
@@ -136,6 +138,14 @@ pub(crate) unsafe fn run_bootstrap_outer(
                     progressed = true;
                 }
                 Ok(DriverEntryWaitOutcome::Returned(_)) => progressed = true,
+                Ok(DriverEntryWaitOutcome::SourceWorkYielded(previous, result)) => {
+                    match kernel_provider_activation::park_resumed(
+                        capture.caller(), previous, result,
+                    ) {
+                        Ok(()) => progressed = true,
+                        Err(status) => report_retained(status),
+                    }
+                }
                 Ok(DriverEntryWaitOutcome::Stopped(_) | DriverEntryWaitOutcome::YieldRetained) => {}
                 Err(status) => report_retained(status),
             }

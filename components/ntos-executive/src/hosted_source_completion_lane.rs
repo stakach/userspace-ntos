@@ -63,6 +63,7 @@ struct SourceCompletionLane {
     command: Option<SourceCompletionCommand>,
     outcome: Option<HostedIrpUnwindOutcome>,
     pump: Option<crate::spawn_hosts::PumpResult>,
+    wall: Option<component_scheduler::HostedPumpRestore>,
     dispatch: Option<nt_component_suspension::LaneDispatchIdentity>,
     startup_dispatch: Option<nt_component_suspension::LaneDispatchIdentity>,
     nested_restore: Option<SourcePendingRestore>,
@@ -320,6 +321,7 @@ pub(super) unsafe fn prepare(
             command: Some(command),
             outcome: None,
             pump: None,
+            wall: None,
             dispatch: None,
             startup_dispatch: None,
             nested_restore: None,
@@ -458,6 +460,10 @@ unsafe fn settle_startup(
         component_scheduler::HostedPumpRestore::SchedulerYieldRetained(pending) => {
             (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_yield = Some(pending);
             return Ok(Startup::Pending);
+        }
+        wall @ component_scheduler::HostedPumpRestore::WallRetained { .. } => {
+            (&mut *core::ptr::addr_of_mut!(LANES))[index].wall = Some(wall);
+            return Err(STATUS_INVALID_HANDLE as u32);
         }
         // A RecvFirst startup parks no outer parent and runs no child work: anything else is
         // an uncertain entered startup, fenced with the lane.
@@ -750,6 +756,12 @@ unsafe fn settle_dispatch_pump(
     index: usize, pump: component_scheduler::HostedPumpRestore,
 ) -> SourceCompletionDispatch {
     match pump {
+        wall @ component_scheduler::HostedPumpRestore::WallRetained { .. } => {
+            let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
+            row.wall = Some(wall);
+            row.phase = Phase::Uncertain;
+            SourceCompletionDispatch::Uncertain
+        }
         component_scheduler::HostedPumpRestore::Restored(pump) => finish_slice(index, pump),
         component_scheduler::HostedPumpRestore::Retained {
             result, key, ticket, retryable,

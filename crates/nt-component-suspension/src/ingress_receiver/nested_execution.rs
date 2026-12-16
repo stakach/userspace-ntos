@@ -17,6 +17,15 @@ pub enum NestedExecutionError<E> {
     Query(E),
 }
 
+/// Read-only facts at one exact nested parent restore boundary. A newer scope or busy
+/// execution fences restoration; this census grants no authority to resume either lane.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NestedRestoreCensus {
+    pub scope_current: bool,
+    pub execution_busy: bool,
+    pub newest_nested_execution: Option<(crate::LaneHandle, u64, crate::LaneBinding)>,
+}
+
 /// No native effect is performed by this scope. The adapter must keep the parent stopped while
 /// nested work runs, including after an ACK: a Free Reply alone does not stop its physical TCB.
 /// Dropping this owner deliberately leaves the parent fenced, never implicitly resumable.
@@ -67,6 +76,24 @@ impl NestedExecutionScope {
     }
     pub const fn is_consumed(&self) -> bool {
         self.consumed
+    }
+}
+
+impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
+    pub fn nested_restore_census(&self, scope: &NestedExecutionScope) -> NestedRestoreCensus {
+        let scope_current = self.lane(scope.dispatch.lane()).is_ok_and(|lane| {
+            lane.phase == LanePhase::NestedExecution(scope.sequence)
+                && lane.shared_peer == Some(scope.route)
+                && lane.dispatch == Some(scope.dispatch)
+                && lane.binding.reply_object == scope.reply
+                && !scope.consumed
+        });
+        NestedRestoreCensus {
+            scope_current,
+            execution_busy: self.execution_busy(),
+            newest_nested_execution: self.newer_nested_executions(scope)
+                .max_by_key(|(_, sequence, _)| *sequence),
+        }
     }
 }
 

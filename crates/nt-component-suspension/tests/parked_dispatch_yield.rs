@@ -14,6 +14,7 @@ const ROOT_FILE_DISPATCH: ParkedDispatch = ParkedDispatch {
     owner_keeps_continuation: true,
     nested_in_lane: false,
     enclosing_receive: false,
+    enclosed_receive_retainer: false,
 };
 
 #[derive(Debug, Default)]
@@ -61,6 +62,9 @@ impl Boot {
                     );
                     self.in_pump = false;
                     self.kept = true;
+                }
+                ParkedDispatchReceive::TransferEnclosed => {
+                    panic!("root File dispatch has no enclosing receive")
                 }
             }
             return;

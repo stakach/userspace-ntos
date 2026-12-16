@@ -1,6 +1,61 @@
 use super::*;
 use crate::provider_kernel_pump::KernelProviderPumpAttempt;
 
+/// A resumed Ps source stop parks an external service wait on top of its still-Resuming
+/// ProviderWait frame. The receive attempt is valid before the shared pump retires that token.
+#[test]
+fn resumed_source_attempt_uses_exact_parked_external_token_until_shared_receive() {
+    use crate::provider_kernel_pump::KernelSourceTerminal;
+    use crate::provider_kernel_wait::KernelProviderStoppedOutcome;
+
+    let mut f = Fixture::new();
+    let lane = f.caller.dispatch.lane();
+    let reply = f.caller.current_binding(&f.lanes).unwrap().reply_object;
+    let token = 1045;
+    f.lanes.select(f.capture.key(), 258).unwrap();
+    let (capture, mut entered, _) = f.resume().unwrap().into_parts();
+    let mut source = facts(reply, false);
+    source.provider_wait_suspended = false;
+    source.source_work_yielded = true;
+    f.activations.recipient_mut(f.caller).unwrap().state
+        .observe(&mut entered, source, None).unwrap();
+    assert_eq!(f.state().stopped_outcome(), Ok(KernelProviderStoppedOutcome::SourceWorkYielded));
+    f.lanes.suspend_running(lane, reply, token).unwrap();
+    assert_eq!(f.lanes.phase(lane), Ok(LanePhase::Suspended));
+    assert_eq!(f.lanes.external_top(lane), Ok(Some(token)));
+    assert_eq!(f.lanes.top(lane).unwrap().unwrap().phase,
+        SuspensionPhase::Resuming { completion: 258, cancelled: false });
+    assert!(f.activations.validate_wait_execution(
+        f.caller, &f.pm, &f.catalog, &f.lanes, capture, &entered,
+    ).is_err());
+    assert!(f.activations.validate_resumed_source_work(
+        f.caller, &f.pm, &f.catalog, &f.lanes, capture, reply, token + 1,
+    ).is_err());
+    assert_eq!(f.activations.validate_resumed_source_work(
+        f.caller, &f.pm, &f.catalog, &f.lanes, capture, reply, token,
+    ), Ok(()));
+
+    let receive = f.activations.recipient_mut(f.caller).unwrap().state
+        .begin_receive_after_source_work(KernelSourceTerminal::Acknowledged).unwrap();
+    assert!(f.activations.validate_resumed_source_work(
+        f.caller, &f.pm, &f.catalog, &f.lanes, capture, reply, token,
+    ).is_err());
+    assert!(f.activations.validate_resumed_source_attempt(
+        f.caller, &f.pm, &f.catalog, &f.lanes, capture, reply, token + 1, &receive,
+    ).is_err());
+    assert_eq!(f.activations.validate_resumed_source_attempt(
+        f.caller, &f.pm, &f.catalog, &f.lanes, capture, reply, token, &receive,
+    ), Ok(()));
+    f.lanes.resume_external(lane, reply, token).unwrap();
+    f.lanes.retire_external_running(lane, reply, token).unwrap();
+    assert!(f.activations.validate_resumed_source_attempt(
+        f.caller, &f.pm, &f.catalog, &f.lanes, capture, reply, token, &receive,
+    ).is_err());
+    assert_eq!(f.activations.validate_wait_execution(
+        f.caller, &f.pm, &f.catalog, &f.lanes, capture, &receive,
+    ), Ok(()));
+}
+
 fn validate(
     f: &mut Fixture,
     capture: KernelProviderWaitCapture,

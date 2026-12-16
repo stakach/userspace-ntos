@@ -1346,6 +1346,8 @@ pub const SSN_NT_USER_INITIALIZE: u64 = 0x10FA;
 pub const SSN_NT_USER_INITIALIZE_REAL: u64 = 0x125A;
 /// Pinned LiberNT win32u service number used by Explorer during Start-menu dispatch.
 pub const SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT: u64 = 0x12EE;
+/// Pinned LiberNT GDI text extent service with staged client outputs.
+pub(crate) const SSN_NT_GDI_GET_TEXT_EXTENT_EX_W: u64 = 0x11D9;
 
 /// A bounded native receipt for the video imports reached by real NtUserInitialize.
 /// The shared dispatch identity and attached client distinguish a returned child call
@@ -1376,6 +1378,14 @@ unsafe fn trace_selected_win32k_return(
         // observer QueryWindow Busy flood. This is a diagnostic, not authority.
         if DPI_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24 { return; }
         b"[dpi-awareness-return] phase=".as_slice()
+    } else if ssn == SSN_NT_GDI_GET_TEXT_EXTENT_EX_W && phase == b"terminal" {
+        static TEXT_EXTENT_PUBLISHED: AtomicU64 = AtomicU64::new(0);
+        static TEXT_EXTENT_UNPUBLISHED: AtomicU64 = AtomicU64::new(0);
+        let counter = if published { &TEXT_EXTENT_PUBLISHED } else { &TEXT_EXTENT_UNPUBLISHED };
+        if counter.fetch_add(1, Ordering::Relaxed) >= 24 {
+            return;
+        }
+        b"[text-extent-return] phase=".as_slice()
     } else {
         return;
     };
@@ -5772,6 +5782,7 @@ unsafe fn provider_local_event_call(event: u64, op: u64) -> (u64, u64) {
         print_win32k_hex64(event);
         print_str(b"\n");
     }
+    trace_process_init_local_event_operation(event, op, out1, out2);
     (out1, out2)
 }
 
@@ -6390,9 +6401,99 @@ extern "win64" fn s_ke_wait_for_single_object(
 }
 
 static PROVIDER_WAIT_NEXT_ID: AtomicU64 = AtomicU64::new(1);
+static USERCRIT_HELD_WAIT_TRACES: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_WAIT_INVALID_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_WAIT_RESOLVE_TRACE_N: AtomicU64 = AtomicU64::new(0);
+static PROCESS_INIT_EVENT_WAIT_TRACE_N: AtomicU64 = AtomicU64::new(0);
+static PROCESS_INIT_EVENT_OPERATION_TRACE_N: AtomicU64 = AtomicU64::new(0);
+static PROCESS_INIT_WAIT_EVENT_BODIES: [AtomicU64; 32] = [const { AtomicU64::new(0) }; 32];
 static LPC_WAIT_NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+fn trace_process_init_local_event_wait(
+    phase: Win32kCalloutPhaseRecord,
+    primitive: nt_provider_wait::ProviderWaitPrimitive,
+    snapshot: nt_provider_wait::ProviderLocalEventSnapshot,
+    allocation: Option<nt_provider_wait::ProviderAllocationSnapshot>,
+) {
+    if PROCESS_INIT_WAIT_EVENT_BODIES
+        .iter()
+        .any(|body| body.load(Ordering::Relaxed) == snapshot.body)
+    {
+        return;
+    }
+    let ordinal = PROCESS_INIT_EVENT_WAIT_TRACE_N.fetch_add(1, Ordering::Relaxed);
+    PROCESS_INIT_WAIT_EVENT_BODIES[ordinal as usize % PROCESS_INIT_WAIT_EVENT_BODIES.len()]
+        .store(snapshot.body, Ordering::Relaxed);
+    if ordinal >= 64 {
+        return;
+    }
+    print_str(b"[win32k-init-event-wait] pi/pid/tid=");
+    print_u64(phase.pi as u64);
+    print_str(b"/");
+    print_u64(phase.pid);
+    print_str(b"/");
+    print_u64(phase.tid);
+    print_str(b" primitive=");
+    print_u64(primitive as u64);
+    print_str(b" local=");
+    print_win32k_hex64(snapshot.id.raw());
+    print_str(b" canonical=");
+    if let Some(canonical) = snapshot.canonical {
+        print_u64(canonical.object_id);
+        print_str(b"/");
+        print_u64(canonical.object_generation);
+    } else {
+        print_str(b"unknown");
+    }
+    print_str(b" body=");
+    print_win32k_hex64(snapshot.body);
+    print_str(b" storage=");
+    match snapshot.storage.backing {
+        nt_provider_wait::ProviderEventBacking::Static { .. } => print_str(b"static"),
+        nt_provider_wait::ProviderEventBacking::Allocation { .. } => print_str(b"allocation"),
+        nt_provider_wait::ProviderEventBacking::Stack { .. } => print_str(b"stack"),
+    }
+    print_str(b" offset=");
+    print_win32k_hex64(snapshot.storage.offset);
+    print_str(b" allocation-tag/capacity=");
+    if let Some(allocation) = allocation {
+        print_hex(allocation.tag);
+        print_str(b"/");
+        print_u64(allocation.capacity);
+    } else {
+        print_str(b"unknown");
+    }
+    print_str(b"\n");
+}
+
+fn trace_process_init_local_event_operation(event: u64, op: u64, out1: u64, out2: u64) {
+    if !PROCESS_INIT_WAIT_EVENT_BODIES
+        .iter()
+        .any(|body| body.load(Ordering::Relaxed) == event)
+    {
+        return;
+    }
+    if PROCESS_INIT_EVENT_OPERATION_TRACE_N.fetch_add(1, Ordering::Relaxed) >= 128 {
+        return;
+    }
+    print_str(b"[win32k-init-event-operation] body=");
+    print_win32k_hex64(event);
+    print_str(b" op/out1/out2=");
+    print_u64(op);
+    print_str(b"/");
+    print_u64(out1);
+    print_str(b"/");
+    print_u64(out2);
+    print_str(b" pi/tid=");
+    if let Some(thread) = unsafe { current_thread_context_index() } {
+        print_u64(unsafe { thread_ctx_pi(thread) });
+        print_str(b"/");
+        print_u64(unsafe { thread_ctx_tid(thread) });
+    } else {
+        print_str(b"unknown");
+    }
+    print_str(b"\n");
+}
 
 fn trace_provider_wait_component(stage: &[u8], value0: u64, value1: u64, value2: u64) {
     let n = PROVIDER_WAIT_COMPONENT_TRACE_N.fetch_add(1, Ordering::Relaxed);
@@ -6513,7 +6614,11 @@ fn trace_provider_wait_resolution_reject(
 }
 
 impl ProviderWaitAdmission {
-    unsafe fn resolve(bodies: &[u64], dispatch_id: u64) -> Option<Self> {
+    unsafe fn resolve(
+        bodies: &[u64],
+        dispatch_id: u64,
+        primitive: nt_provider_wait::ProviderWaitPrimitive,
+    ) -> Option<Self> {
         let mut admission = Self {
             objects: [nt_provider_wait::ProviderWaitObject::EMPTY; nt_provider_wait::PROVIDER_WAIT_MAX_OBJECTS],
             leases: [None; nt_provider_wait::PROVIDER_WAIT_MAX_OBJECTS],
@@ -6523,7 +6628,7 @@ impl ProviderWaitAdmission {
             return None;
         }
         for (index, &body) in bodies.iter().enumerate() {
-            let (object, lease) = match provider_wait_object_for_dispatcher(body) {
+            let (object, lease) = match provider_wait_object_for_dispatcher(body, primitive) {
                 Ok(object) => object,
                 Err(failure) => {
                     trace_provider_wait_resolution_reject(dispatch_id, index, body, failure);
@@ -6593,6 +6698,67 @@ impl ProviderWaitAdmission {
     }
 }
 
+/// Diagnose a provider wait entered while this lane owns the pinned image's
+/// USER critical section. This is read-only and never grants wait or lock
+/// authority. The image-map check keeps the pinned RVA out of an absent map.
+unsafe fn trace_usercrit_held_wait(
+    wait_id: u64,
+    owner: nt_provider_wait::ProviderWaitOwner,
+    primitive: nt_provider_wait::ProviderWaitPrimitive,
+    bodies: &[u64],
+    admission: &ProviderWaitAdmission,
+    timeout_kind: nt_provider_wait::ProviderWaitTimeoutKind,
+    timeout_100ns: i64,
+) {
+    let image_owner = WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire);
+    let ethread = current_ethread();
+    if image_owner == 0 || ethread == 0 {
+        return;
+    }
+    const USER_CRIT_RVA: u64 = 0x23c120;
+    let lock = WIN32K_CODE_VA + USER_CRIT_RVA;
+    let current_owner = core::ptr::read_volatile((lock + 8) as *const u64);
+    let recursion = core::ptr::read_volatile((lock + 16) as *const u32);
+    if WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire) != image_owner
+        || current_owner != ethread || recursion == 0
+    {
+        return;
+    }
+    let ordinal = USERCRIT_HELD_WAIT_TRACES.fetch_add(1, Ordering::Relaxed);
+    if ordinal >= 2048 {
+        return;
+    }
+    print_str(b"[usercrit-held-wait] n/wait/dispatch/ethread/recursion/primitive/count/timeout-kind/timeout-100ns=");
+    for (index, value) in [
+        ordinal + 1,
+        wait_id,
+        owner.dispatch_id,
+        ethread,
+        u64::from(recursion),
+        primitive as u64,
+        admission.count as u64,
+        timeout_kind as u64,
+        timeout_100ns as u64,
+    ].into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_u64(value);
+    }
+    for index in 0..admission.count {
+        let object = admission.objects[index];
+        print_str(b" object/body/type/id/gen=");
+        for value in [
+            bodies[index],
+            u64::from(object.object_type),
+            object.object_id,
+            object.object_generation,
+        ] {
+            print_str(b"/");
+            print_hex_u64(value);
+        }
+    }
+    print_str(b"\n");
+}
+
 unsafe fn provider_wait_backing_active(
     metadata: &mut ProviderMetadataGuard,
     body: u64,
@@ -6614,7 +6780,10 @@ unsafe fn provider_wait_backing_active(
 
 unsafe fn provider_wait_object_for_dispatcher(
     object_body: u64,
+    primitive: nt_provider_wait::ProviderWaitPrimitive,
 ) -> Result<(nt_provider_wait::ProviderWaitObject, Option<ProviderWaitLease>), ProviderWaitResolutionFailure> {
+    let process_init_phase = active_win32k_callout_phase()
+        .filter(|phase| phase.phase == Win32kCalloutPhase::ProcessInitialize);
     {
         let _metadata = ProviderMetadataGuard::acquire();
         match (&mut *core::ptr::addr_of_mut!(WIN32K_EVENT_PROJECTIONS))
@@ -6652,6 +6821,12 @@ unsafe fn provider_wait_object_for_dispatcher(
                 let lease = events
                     .acquire_lease(snapshot.id, nt_provider_wait::ProviderLocalEventLeaseKind::Wait)
                     .map_err(|_| ProviderWaitResolutionFailure { kind: b"local-event-lease", status: STATUS_INVALID_HANDLE_I32 })?;
+                if let Some(phase) = process_init_phase {
+                    let allocation = provider_allocations_unlocked(&mut metadata)
+                        .and_then(|allocations| allocations.containing(object_body,
+                            nt_kernel_exec::kevent::kevent_layout::SIZE_OF as u64).ok());
+                    trace_process_init_local_event_wait(phase, primitive, snapshot, allocation);
+                }
                 return Ok((lease.canonical, Some(ProviderWaitLease::Event(lease))));
             }
         }
@@ -6832,10 +7007,13 @@ unsafe fn provider_wait_rendezvous(
             return 0xC000_000Du32 as i32;
         }
     };
-    let Some(mut admission) = ProviderWaitAdmission::resolve(bodies, owner.dispatch_id) else {
+    let Some(mut admission) = ProviderWaitAdmission::resolve(bodies, owner.dispatch_id, primitive) else {
         print_str(b"[win32k-provider-wait-reject] resolve\n");
         return 0xC000_000Du32 as i32;
     };
+    trace_usercrit_held_wait(
+        wait_id, owner, primitive, bodies, &admission, timeout_kind, timeout_100ns,
+    );
     let page = provider_wait_page_for_current_lane();
     let mut request = nt_provider_wait::ProviderWaitRequest::empty();
     if let Err(error) = request

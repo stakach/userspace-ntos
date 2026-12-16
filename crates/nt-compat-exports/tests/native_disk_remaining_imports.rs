@@ -32,13 +32,13 @@ fn boot_reinit_registration_is_owned_and_drained_after_boot_driver_launch() {
         );
     }
     let launch = SERVICE
-        .find("launch_live_pnp_plans(")
+        .find("let boot_launch = nt_handler.boot_launch_controller.drive(")
         .expect("boot driver launch");
     let first_critical = SERVICE
-        .find("unsafe fn start_committed_critical_children(")
+        .find(".saturating_add(start_committed_critical_children(nt_handler))")
         .expect("deferred PnP DriverEntry phase");
     let drain = SERVICE
-        .find("run_pending_boot_callbacks(")
+        .find("driver_launch::run_pending_boot_callbacks()")
         .expect("boot callback phase");
     assert!(
         launch < first_critical && first_critical < drain,

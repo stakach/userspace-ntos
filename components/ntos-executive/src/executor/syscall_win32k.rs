@@ -2232,9 +2232,17 @@ pub(super) unsafe fn syscall_win32k_route(
                         if result_info == 0 { 0 } else { 8 },
                     );
                     let n = MESSAGE_CALL_MARSHAL_TRACE.fetch_add(1, Ordering::Relaxed);
-                    if n < 32 {
+                    // Winlogon's profile-to-shell path can outlast the shared first-call
+                    // budget. Keep its main-thread arguments visible beside the exact
+                    // dispatch/Reply trace, with a higher finite ceiling.
+                    let winlogon_main = winlogon_gui_client
+                        && nt_handler.hosted_thread_role(current_tid)
+                            == Some(HostedThreadRole::Main);
+                    if n < 32 || (winlogon_main && n < 128) {
                         print_str(b"[w32marshal] NtUserMessageCall pi=");
                         print_u64(pi as u64);
+                        print_str(b" tid=");
+                        print_u64(current_tid);
                         print_str(b" hwnd=0x");
                         print_hex_u64(a0);
                         print_str(b" msg=0x");

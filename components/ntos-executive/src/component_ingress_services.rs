@@ -3,6 +3,8 @@
 use super::*;
 use crate::{print_hex_u64, print_str};
 use core::sync::atomic::{AtomicU64, Ordering};
+use nt_component_suspension::ReplyBindingObservation;
+
 
 #[derive(Clone, Copy, PartialEq)]
 enum WaitPhase {
@@ -208,8 +210,7 @@ pub(crate) unsafe fn service_wait_census(
 
 static NESTED_PNP_SERVICE_WAIT_ROWS: AtomicU64 = AtomicU64::new(0);
 const NESTED_PNP_SERVICE_WAIT_LIMIT: u64 = 64;
-static SERVICE_WAIT_OWNER_TRACES: AtomicU64 = AtomicU64::new(0);
-const SERVICE_WAIT_OWNER_TRACE_LIMIT: u64 = 512;
+static SERVICE_WAIT_PARKS: AtomicU64 = AtomicU64::new(0);
 
 fn wait_phase_receipt(phase: WaitPhase) -> u64 {
     match phase {
@@ -403,7 +404,8 @@ unsafe fn park(route: PeerRoute, token: u64, kind: WaitKind) -> Result<(), Error
         error
     })?;
     let autonomous = matches!(source.kind, PhysicalSourceKind::SystemThread { .. });
-    let nested_pnp_trace = crate::spawn_hosts::active_pnp_start_receive()
+    let selected_pnp = crate::spawn_hosts::active_pnp_start_receive();
+    let nested_pnp_trace = selected_pnp
         && NESTED_PNP_SERVICE_WAIT_ROWS.fetch_update(Ordering::AcqRel, Ordering::Acquire,
             |used| (used < NESTED_PNP_SERVICE_WAIT_LIMIT).then_some(used + 1)).is_ok();
     let waits = &mut *core::ptr::addr_of_mut!(WAITS);
@@ -488,10 +490,10 @@ unsafe fn park(route: PeerRoute, token: u64, kind: WaitKind) -> Result<(), Error
         return Err(Error::Admission);
     }
     waits[index].phase = WaitPhase::Parked;
-    waits[index].owner_trace = SERVICE_WAIT_OWNER_TRACES.fetch_update(
-        Ordering::AcqRel, Ordering::Acquire,
-        |used| (used < SERVICE_WAIT_OWNER_TRACE_LIMIT).then_some(used + 1),
-    ).is_ok();
+    let ordinal = SERVICE_WAIT_PARKS.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+    waits[index].owner_trace = nt_user_host::service_wait_trace::trace_service_wait_lifecycle(
+        ordinal, selected_pnp, false, crate::DEBUG_TRACE,
+    );
     trace_service_wait_owner(
         b"parked", &waits[index], Some(core::panic::Location::caller()),
     );
@@ -513,6 +515,48 @@ pub(crate) unsafe fn wake_service(
         token,
         ServiceCompletion::Status(status),
     )
+}
+
+/// One checked physical Reply on the root turn that will restore this wait's page.
+pub(crate) struct PreparedServiceReply {
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+}
+
+/// Query before taking the singleton page. The caller must consume this in the same root
+/// turn, without entering another provider, changing the Reply or admitting another wait.
+pub(crate) unsafe fn prepare_direct_service_reply(
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+) -> Option<PreparedServiceReply> {
+    if parked_service_wait_identity(route, dispatch).ok()? != Some((reply, token)) {
+        return None;
+    }
+    let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+    if crate::spawn_hosts::query_component_reply_binding(route.identity().executor, reply).ok()?
+        != ReplyBindingObservation::BoundToTarget
+    {
+        return None;
+    }
+    Some(PreparedServiceReply { route, dispatch, reply, token })
+}
+
+pub(crate) unsafe fn wake_prepared_service(
+    prepared: PreparedServiceReply,
+    status: i32,
+) -> Result<(), Error> {
+    let result = wake_service_inner(
+        prepared.route, prepared.dispatch, prepared.reply, prepared.token,
+        ServiceCompletion::Status(status), Some(prepared),
+    );
+    if result.is_err() {
+        crate::spawn_hosts::PUMP_REPLY_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+    result
 }
 
 pub(crate) unsafe fn wake_win32k_subject_assign_service(
@@ -909,7 +953,7 @@ unsafe fn wake_with_completion(
     token: u64,
     completion: ServiceCompletion,
 ) -> Result<(), Error> {
-    let result = wake_service_inner(route, dispatch, reply, token, completion);
+    let result = wake_service_inner(route, dispatch, reply, token, completion, None);
     if result.is_err() {
         crate::spawn_hosts::PUMP_REPLY_ERRORS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     }
@@ -922,6 +966,7 @@ unsafe fn wake_service_inner(
     reply: u64,
     token: u64,
     completion: ServiceCompletion,
+    prepared: Option<PreparedServiceReply>,
 ) -> Result<(), Error> {
     if self::dispatch(route)? != dispatch || current_reply(route)? != reply {
         return Err(Error::Admission);
@@ -957,7 +1002,15 @@ unsafe fn wake_service_inner(
             token,
             lanes(),
             owner.peers.as_ref().expect("ready peers"),
-            |tcb, reply| crate::spawn_hosts::query_component_reply_binding(tcb, reply),
+            |tcb, cap| match prepared {
+                Some(proof) if proof.route == route && proof.dispatch == dispatch
+                    && proof.reply == cap && proof.token == token
+                    && tcb == proof.route.identity().executor =>
+                    Ok(ReplyBindingObservation::BoundToTarget),
+                Some(_) => Err(Error::Admission),
+                None => crate::spawn_hosts::query_component_reply_binding(tcb, cap)
+                    .map_err(|_| Error::Reply),
+            },
             |reply| {
                 if crate::reply_on(reply, info, m0, m1, m2, m3) == 0 {
                     IngressReplyObservation::Acknowledged
@@ -976,6 +1029,8 @@ unsafe fn wake_service_inner(
     }
     if !matches!(result, Ok(IngressReplyObservation::Acknowledged)) {
         if let Some(wait) = wait_exact(route, dispatch, reply, token) {
+            // Preserve the remaining owner transitions after this exceptional Reply result.
+            wait.owner_trace = true;
             trace_service_wait_owner(b"reply-unacknowledged", wait, None);
         }
         return Err(Error::Reply);

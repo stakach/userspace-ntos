@@ -65,7 +65,7 @@ pub(crate) mod hive_wal;
 
 #[path = "writable_fs/system_wal_fold.rs"]
 mod system_wal_fold;
-pub(crate) use system_wal_fold::{fold_system_wal_if_dirty,
+pub(crate) use system_wal_fold::{fold_system_wal_if_dirty, print_system_wal_fold_census,
     redrive_retained_system_wal_fold_after_native_completion, system_wal_fold_ack_pending};
 
 /// Inspect only; terminal quiesce cannot start a new snapshot or CM operation.

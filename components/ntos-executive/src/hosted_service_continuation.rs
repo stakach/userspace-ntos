@@ -44,6 +44,9 @@ pub(crate) enum ServiceStep {
     /// `ZwLoadDriver` from a hosted driver: the rest of DriverEntry's load (publication,
     /// reinitialization callbacks, rollback) and its status.
     ZwLoadDriver(crate::driver_launch::hosted_zw_load_driver::PendingZwLoad),
+    /// DriverEntry returned with its source still parked. This no-pump row owns the true
+    /// result and waits for the exact source Reply envelope before restoring the parent.
+    ZwLoadTerminal(crate::driver_launch::hosted_zw_load_driver::PendingZwLoadTerminal),
     /// A hosted dependent's provider export: the dispatch's finish and the export's tail.
     ProviderExport(crate::driver_launch::ProviderExportStep),
     /// A routed WDDM bridge call from win32k: the worker finish and the caller write-back.
@@ -55,6 +58,8 @@ pub(crate) enum ServiceStep {
     /// stages and the tail that parks the class driver's Call.
     ConnectSubmit(crate::driver_launch::PendingConnectSubmit),
 }
+
+
 
 /// What a step owes X once its pump has returned: a reply, or (for a CONNECT submit whose
 /// stages all returned) parking X's Call on its retained service, which only X's restored
@@ -72,67 +77,178 @@ pub(crate) enum ServiceDelivery {
 }
 
 impl ServiceStep {
+    /// Diagnostic family only. The retained row still owns the step and its Reply.
+    fn trace_kind(&self) -> u64 {
+        match self {
+            Self::ZwUnloadDriver(_) => 1,
+            Self::ZwLoadDriver(_) => 2,
+            Self::ZwLoadTerminal(_) => 3,
+            Self::ProviderExport(_) => 4,
+            Self::WddmBridge(_) => 5,
+            Self::ProviderCallback(_) => 6,
+            Self::ConnectSubmit(_) => 7,
+        }
+    }
+
+    /// A second continuation cannot be retried recursively on its own uncertain result.
+    /// Both supported steps carry a slot reserved before their first native effect.
+    unsafe fn quarantine_refused(
+        self, uncertain: crate::spawn_hosts::PumpResult,
+    ) -> Result<(), (crate::spawn_hosts::PumpResult, Self)> {
+        match self {
+            Self::ZwLoadDriver(pending) => pending.quarantine_refused(uncertain),
+            Self::ConnectSubmit(mut pending) => {
+                let Some(slot) = pending.take_quarantine_slot() else {
+                    return Err((uncertain, Self::ConnectSubmit(pending)));
+                };
+                slot.publish_captured(SourceQuarantineOwner::RefusedStep(
+                    Self::ConnectSubmit(pending), uncertain,
+                ));
+                Ok(())
+            }
+            step => Err((uncertain, step)),
+        }
+    }
+
+    /// Keep CONNECT's exact source Reply with a wall even when a registered continuation
+    /// cannot accept its next step. The slot was allocated before the first port effect.
+    pub(crate) unsafe fn quarantine_wall(
+        mut self, kept: KeptPump, channel: Option<&crate::spawn_hosts::PumpChannel>,
+    ) -> Result<(), (KeptPump, Self)> {
+        let slot = match &mut self {
+            Self::ConnectSubmit(pending) => pending.take_quarantine_slot(),
+            _ => None,
+        };
+        let Some(slot) = slot else { return Err((kept, self)) };
+        let owner = SourceQuarantineOwner::Kept(kept, self);
+        if let Some(channel) = channel { slot.publish(channel, owner); }
+        else { slot.publish_captured(owner); }
+        Ok(())
+    }
+
     /// Run the step once at a root boundary, where X is parked: a CONNECT park is handed to
     /// X's restored receive instead of being made here.
-    pub(crate) unsafe fn answer(self, result: crate::spawn_hosts::PumpResult) -> ServiceAnswer {
-        if let Self::ZwLoadDriver(pending) = self {
-            use crate::driver_launch::hosted_zw_load_driver::ZwLoadRun;
-            return match pending.complete(result) {
-                ZwLoadRun::Reply(status) => ServiceAnswer::Reply(ServiceReply::status(status)),
+    #[inline(never)]
+    pub(crate) unsafe fn answer(self, result: crate::spawn_hosts::PumpResult) -> Option<ServiceAnswer> {
+        match self {
+            Self::ZwLoadDriver(pending) => Self::answer_zw_load(pending, result),
+            Self::ConnectSubmit(pending) => Self::answer_connect(pending, result),
+            step => step.complete(result).map(ServiceAnswer::Reply),
+        }
+    }
+
+    /// Keep the Zw load continuation in a separate native frame. A pending load owns a
+    /// large driver-entry state, which must not share a stack frame with CONNECT's state.
+    #[inline(never)]
+    unsafe fn answer_zw_load(
+        pending: crate::driver_launch::hosted_zw_load_driver::PendingZwLoad,
+        result: crate::spawn_hosts::PumpResult,
+    ) -> Option<ServiceAnswer> {
+        use crate::driver_launch::hosted_zw_load_driver::ZwLoadRun;
+        match pending.complete(result) {
+                ZwLoadRun::Reply(status) => Some(ServiceAnswer::Reply(ServiceReply::status(status))),
+                ZwLoadRun::Quarantined => None,
+                ZwLoadRun::Terminal(terminal, source) => {
+                    if let Err(owner) = source.quarantine_terminal(terminal) {
+                        print_str(b"[service] Zw terminal quarantine slot missing; owner fenced\n");
+                        core::mem::forget(owner);
+                    }
+                    None
+                }
                 // A reinitialization callback stopped unfinished: it continues this same row.
                 ZwLoadRun::Kept(kept, pending) => match kept.register(
                     continuing_slot(), Self::ZwLoadDriver(pending),
                 ) {
-                    Ok(()) => ServiceAnswer::Reply(ServiceReply::status(nt_status::NtStatus::PENDING.raw())),
-                    Err((uncertain, step)) => step.answer(uncertain),
+                    ServiceRegistration::Registered => Some(ServiceAnswer::Reply(
+                        ServiceReply::status(nt_status::NtStatus::PENDING.raw()))),
+                    ServiceRegistration::Refused(uncertain, step) =>
+                        fence_refused_continuation(uncertain, step),
+                    ServiceRegistration::WallUnregistered(kept, step) => {
+                        let owner = match step {
+                            Self::ZwLoadDriver(pending) => pending.quarantine_wall(kept),
+                            step => Err((kept, step)),
+                        };
+                        if let Err((kept, step)) = owner {
+                            retain_continuing_wall(kept, step);
+                        }
+                        None
+                    }
                 },
-            };
         }
-        let Self::ConnectSubmit(pending) = self else {
-            return ServiceAnswer::Reply(self.complete(result));
-        };
+    }
+
+    /// CONNECT may carry a second staged pump and a parked Call. Keep its local frame
+    /// separate from Zw load and the outer service row.
+    #[inline(never)]
+    unsafe fn answer_connect(
+        pending: crate::driver_launch::PendingConnectSubmit,
+        result: crate::spawn_hosts::PumpResult,
+    ) -> Option<ServiceAnswer> {
         use crate::driver_launch::SubmitRun;
         match pending.complete(result) {
-            SubmitRun::Reply((status, accepted)) => ServiceAnswer::Reply(ServiceReply {
+            SubmitRun::Reply((status, accepted)) => Some(ServiceAnswer::Reply(ServiceReply {
                 info: None, words: [status as u32 as u64, u64::from(accepted), 0, 0],
-            }),
-            SubmitRun::Park(parked) => ServiceAnswer::ParkConnect(parked),
+            })),
+            SubmitRun::Park(parked) => Some(ServiceAnswer::ParkConnect(parked)),
             // A later stage stopped unfinished: it continues this same row.
             SubmitRun::Kept(kept, pending) => match kept.register(
                 continuing_slot(), Self::ConnectSubmit(pending),
             ) {
-                Ok(()) => ServiceAnswer::Reply(ServiceReply::status(nt_status::NtStatus::PENDING.raw())),
-                Err((uncertain, step)) => step.answer(uncertain),
+                ServiceRegistration::Registered => Some(ServiceAnswer::Reply(
+                    ServiceReply::status(nt_status::NtStatus::PENDING.raw()))),
+                ServiceRegistration::Refused(uncertain, step) =>
+                    fence_refused_continuation(uncertain, step),
+                ServiceRegistration::WallUnregistered(kept, step) => {
+                    if let Err((kept, step)) = step.quarantine_wall(kept, None) {
+                        retain_continuing_wall(kept, step);
+                    }
+                    None
+                }
             },
         }
     }
 
     /// Run the step once on its pump's result. A refused registration runs it at once on the
     /// uncertain result, so the service's own tail still releases what it holds.
-    pub(crate) unsafe fn complete(self, result: crate::spawn_hosts::PumpResult) -> ServiceReply {
+    #[inline(never)]
+    pub(crate) unsafe fn complete(self, result: crate::spawn_hosts::PumpResult) -> Option<ServiceReply> {
         match self {
             // Runs where the service runs, with X executing: a park is made at once.
-            Self::ConnectSubmit(_) => match self.answer(result) {
-                ServiceAnswer::Reply(reply) => reply,
-                ServiceAnswer::ParkConnect(parked) => match parked.park() {
+            Self::ConnectSubmit(pending) => match Self::answer_connect(pending, result)? {
+                ServiceAnswer::Reply(reply) => Some(reply),
+                ServiceAnswer::ParkConnect(parked) => Some(match parked.park() {
                     Some((status, accepted)) => ServiceReply {
                         info: None, words: [status as u32 as u64, u64::from(accepted), 0, 0],
                     },
                     None => ServiceReply::status(nt_status::NtStatus::PENDING.raw()),
-                },
+                }),
             },
-            Self::ZwUnloadDriver(pending) => ServiceReply::status(pending.finish(result)),
+            Self::ZwUnloadDriver(pending) => Some(ServiceReply::status(pending.finish(result))),
+            Self::ZwLoadTerminal(_) => None,
             // Runs where the service runs: a further kept pump has no row of its own here, so
             // it is answered on the uncertain result through `answer`.
-            Self::ZwLoadDriver(_) => match self.answer(result) {
-                ServiceAnswer::Reply(reply) => reply,
+            Self::ZwLoadDriver(pending) => match Self::answer_zw_load(pending, result)? {
+                ServiceAnswer::Reply(reply) => Some(reply),
                 ServiceAnswer::ParkConnect(_) => unreachable!("a load never parks a CONNECT"),
             },
-            Self::ProviderExport(step) => ServiceReply {
+            Self::ProviderExport(step) => Some(ServiceReply {
                 info: None, words: [step.complete(result), 0, 0, 0],
-            },
-            Self::ProviderCallback(step) =>
-                ServiceReply { info: None, words: [step.complete(result), 0, 0, 0] },
+            }),
+            Self::ProviderCallback(step) => {
+                use crate::driver_launch::ProviderCallbackProgress;
+                match step.complete(result) {
+                    ProviderCallbackProgress::Reply(value) =>
+                        Some(ServiceReply { info: None, words: [value, 0, 0, 0] }),
+                    ProviderCallbackProgress::Again(step, pump) => {
+                        retain_refused_callback(Some(pump), step);
+                        None
+                    }
+                    ProviderCallbackProgress::Fence(step) => {
+                        retain_refused_callback(None, step);
+                        None
+                    }
+                }
+            }
             // WDDM is driven by the retained row, which may retry or fence its post-provider
             // tail. Calling the synchronous completion path would lose that owner.
             Self::WddmBridge(_) => unreachable!("WDDM requires retained service completion"),
@@ -150,9 +266,38 @@ static mut SERVICES: Services = ServiceContinuations::new();
 /// retryable one to the end of its dispatch, so its lanes and rows are released; nothing is
 /// replayed, and a non-retryable one stays fenced with every resource.
 static mut FENCED: Vec<HostedPumpRestore> = Vec::new();
+/// A wall whose reserved service slot was unavailable still owns the exact source Reply.
+/// Its caller stops the physical pump without ReplyRecv after moving this row here.
+struct UnregisteredWall {
+    kept: KeptPump,
+    step: ServiceStep,
+    channel: crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+    route: Option<nt_component_suspension::peer_registry::PeerRoute>,
+}
+static mut UNREGISTERED_WALLS: Vec<UnregisteredWall> = Vec::new();
+/// A continuing service already has an intercepted Reply in SERVICES. If its next step
+/// cannot register, keep that stopped child and step while the original row is fenced.
+static mut CONTINUING_WALLS: Vec<(KeptPump, ServiceStep)> = Vec::new();
+/// An impossible missing pre-entry slot still keeps the refused semantic step. The exact
+/// service row is quarantined first, so this fallback cannot release its source Reply.
+static mut CONTINUING_REFUSED_STEPS: Vec<(crate::spawn_hosts::PumpResult, ServiceStep)> = Vec::new();
 /// A parked service whose reserved tail could not be registered remains an exact physical
 /// fence. No reply or provider retry is possible from this sidecar.
 static mut FENCED_TAILS: Vec<(nested::ParkedParentHandle, ServiceStep)> = Vec::new();
+/// A refused callback continuation keeps its stopped pump and every tail. Its caller must
+/// withhold the Reply when completion returns None.
+static mut REFUSED_CALLBACKS: Vec<(Option<HostedPumpRestore>, crate::driver_launch::ProviderCallbackStep)> = Vec::new();
+
+unsafe fn retain_refused_callback(
+    pump: Option<HostedPumpRestore>, step: crate::driver_launch::ProviderCallbackStep,
+) {
+    let _durable = crate::allocator::enter_durable();
+    let owner = (pump, step);
+    let retained = &mut *core::ptr::addr_of_mut!(REFUSED_CALLBACKS);
+    if retained.try_reserve(1).is_err() { core::mem::forget(owner); }
+    else { retained.push(owner); }
+}
 
 fn services() -> &'static mut Services {
     unsafe { &mut *core::ptr::addr_of_mut!(SERVICES) }
@@ -168,6 +313,100 @@ pub(crate) fn with_services<T>(observe: impl FnOnce(&Services) -> T) -> T {
 /// dispatch, so keeping its step can never be refused for capacity after an entered effect.
 #[must_use = "hold the slot until the service has replied or registered its step"]
 pub(crate) struct ServiceSlot(Option<ServiceReservation>);
+
+/// A callback's no-reply owner, allocated before dependent entry.
+pub(crate) struct CallbackQuarantineSlot {
+    raw: *mut CallbackQuarantine,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    tcb: u64,
+    pml4: u64,
+    reply_cap: u64,
+}
+
+/// A pre-entry no-reply slot for any service whose source Reply must remain paired with
+/// a stopped semantic owner. Callback and CONNECT use the same allocation-free fence.
+pub(crate) type SourceQuarantineSlot = CallbackQuarantineSlot;
+
+struct CallbackQuarantine {
+    next: *mut CallbackQuarantine,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    tcb: u64,
+    pml4: u64,
+    reply_cap: u64,
+    route_still_matches: bool,
+    owner: CallbackQuarantineOwner,
+}
+
+pub(crate) enum CallbackQuarantineOwner {
+    Kept(KeptPump, ServiceStep),
+    Pump(HostedPumpRestore, ServiceStep),
+    Step(ServiceStep),
+    ParkedTail(nested::ParkedParentHandle, ServiceStep),
+    ZwLoad(crate::driver_launch::hosted_zw_load_driver::RetainedZwLoad),
+    ZwUnload(crate::driver_launch::hosted_zw_load_driver::RetainedZwUnload),
+    /// A refused intercept never reruns the semantic tail against an uncertain pump result.
+    /// Keep both with the physical source Reply until its exact row can be reconciled.
+    RefusedStep(ServiceStep, crate::spawn_hosts::PumpResult),
+}
+pub(crate) type SourceQuarantineOwner = CallbackQuarantineOwner;
+
+static mut CALLBACK_QUARANTINES: *mut CallbackQuarantine = core::ptr::null_mut();
+
+impl CallbackQuarantineSlot {
+    pub(crate) unsafe fn reserve(
+        channel: &crate::spawn_hosts::PumpChannel, reply_cap: u64,
+    ) -> Result<Self, i32> {
+        if reply_cap == 0
+            || crate::spawn_hosts::query_component_reply_binding(channel.tcb, reply_cap)
+                != Ok(nt_component_suspension::ReplyBindingObservation::BoundToTarget)
+        { return Err(STATUS_INVALID_DEVICE_REQUEST); }
+        let route = crate::spawn_hosts::shared_ingress::owner::runtime::channel_route(channel)
+            .ok().flatten().ok_or(STATUS_INVALID_DEVICE_REQUEST)?;
+        let _durable = crate::allocator::enter_durable();
+        let raw = alloc::alloc::alloc(core::alloc::Layout::new::<CallbackQuarantine>())
+            as *mut CallbackQuarantine;
+        if raw.is_null() { return Err(STATUS_INSUFFICIENT_RESOURCES); }
+        Ok(Self { raw, route, tcb: channel.tcb, pml4: channel.pml4, reply_cap })
+    }
+
+    pub(crate) unsafe fn publish(
+        self, channel: &crate::spawn_hosts::PumpChannel, owner: CallbackQuarantineOwner,
+    ) {
+        let route_still_matches = channel.ingress_route == Some(self.route)
+            && channel.tcb == self.tcb && channel.pml4 == self.pml4
+            && channel.reply_cap == self.reply_cap
+            && crate::spawn_hosts::shared_ingress::owner::runtime::channel_route(channel)
+                .ok().flatten() == Some(self.route);
+        self.publish_with_observation(owner, route_still_matches);
+    }
+
+    /// A continuing step no longer has the channel borrow. The slot retains its captured
+    /// pre-entry route and Reply, without claiming a fresh physical observation.
+    pub(crate) unsafe fn publish_captured(self, owner: SourceQuarantineOwner) {
+        self.publish_with_observation(owner, false);
+    }
+
+    unsafe fn publish_with_observation(mut self, owner: CallbackQuarantineOwner,
+        route_still_matches: bool,
+    ) {
+        self.raw.write(CallbackQuarantine {
+            next: *core::ptr::addr_of!(CALLBACK_QUARANTINES),
+            route: self.route, tcb: self.tcb, pml4: self.pml4,
+            reply_cap: self.reply_cap, route_still_matches, owner,
+        });
+        *core::ptr::addr_of_mut!(CALLBACK_QUARANTINES) = self.raw;
+        self.raw = core::ptr::null_mut();
+    }
+}
+
+impl Drop for CallbackQuarantineSlot {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            unsafe { alloc::alloc::dealloc(self.raw as *mut u8,
+                core::alloc::Layout::new::<CallbackQuarantine>()); }
+        }
+    }
+}
 
 impl ServiceSlot {
     fn take(&mut self) -> Option<ServiceReservation> { self.0.take() }
@@ -253,6 +492,9 @@ unsafe fn continuing() -> Option<nested::NestedRestoreTicket> {
 enum KeptParent {
     Parked(nested::ParkedParentHandle),
     Continuing(nested::NestedRestoreTicket),
+    /// A stopped target's parked parent may move into the registered service row only so
+    /// its Reply envelope is intercepted; the row fences parent, step and pump together.
+    Wall(nested::ParkedParentHandle),
 }
 
 /// An unfinished pump and the parked parent of the lane X whose service ran it. Only the
@@ -262,6 +504,27 @@ enum KeptParent {
 pub(crate) struct KeptPump {
     pump: HostedPumpRestore,
     parent: KeptParent,
+}
+
+/// A caller without a service step may receive a result only after a genuine returned or
+/// non-wall uncertain pump. A stopped source must keep the whole semantic owner instead.
+pub(crate) enum KeptFence {
+    Result(crate::spawn_hosts::PumpResult),
+    Walled(KeptPump),
+}
+
+/// A registered service has an exact row that intercepts X's outgoing Reply. A stopped
+/// target with no such row must travel to the caller's no-reply boundary as a move-only
+/// owner; it cannot be represented by PENDING or an uncertain PumpResult.
+pub(crate) enum ServiceRegistration {
+    Registered,
+    Refused(crate::spawn_hosts::PumpResult, ServiceStep),
+    WallUnregistered(KeptPump, ServiceStep),
+}
+
+pub(crate) enum RootFence {
+    Result(crate::spawn_hosts::PumpResult),
+    Walled(RootTurnPump),
 }
 
 /// How a service's pump ended for its caller.
@@ -296,9 +559,22 @@ pub(crate) enum RootTurnProgress {
 }
 
 impl RootTurnPump {
+    pub(crate) fn is_wall(&self) -> bool {
+        matches!(self.pump, HostedPumpRestore::WallRetained { .. })
+    }
     /// Transfer an unfinished root pump into an already registered service row. The caller
     /// must retain its exact parent and Reply envelope before taking this move-only value.
     pub(crate) fn into_retained_pump(self) -> HostedPumpRestore { self.pump }
+
+    /// Bind a root turn to the exact caller that remained parked across it. Its service
+    /// row intercepts that caller's Reply until the pump genuinely finishes.
+    pub(crate) fn attach_parent(self, parent: nested::ParkedParentHandle) -> KeptPump {
+        let wall = matches!(self.pump, HostedPumpRestore::WallRetained { .. });
+        KeptPump {
+            pump: self.pump,
+            parent: if wall { KeptParent::Wall(parent) } else { KeptParent::Parked(parent) },
+        }
+    }
 
     /// Continue the pump once from a root turn; a frame that may block waits for it here.
     pub(crate) unsafe fn resume(self) -> RootTurnProgress {
@@ -316,6 +592,9 @@ impl RootTurnPump {
     }
 
     unsafe fn retry_once(self) -> RootTurnProgress {
+        if matches!(self.pump, HostedPumpRestore::WallRetained { .. }) {
+            return RootTurnProgress::Pending(self);
+        }
         match retry(self.pump) {
             PumpProgress::Finished(result) => RootTurnProgress::Finished(result),
             PumpProgress::Unfinished(pump) => RootTurnProgress::Pending(Self { pump }),
@@ -329,8 +608,11 @@ impl RootTurnPump {
     /// A caller with no retained owner for a root turn: the pump is fenced and driven to the
     /// end of its dispatch, and the caller sees an uncertain result. Each such caller is still
     /// owed a typed retained row (#420); the marker names them.
-    pub(crate) unsafe fn fence_unowned(self) -> crate::spawn_hosts::PumpResult {
-        fence_pump(self.pump, b"root-turn-unowned")
+    pub(crate) unsafe fn fence_unowned(self) -> RootFence {
+        if matches!(self.pump, HostedPumpRestore::WallRetained { .. }) {
+            return RootFence::Walled(self);
+        }
+        RootFence::Result(fence_pump(self.pump, b"root-turn-unowned"))
     }
 }
 
@@ -338,6 +620,19 @@ impl RootTurnPump {
 /// level, where there is no lane X, the caller waits here and receives the true result.
 pub(in crate::driver_launch) unsafe fn settle(pump: HostedPumpRestore) -> ServicePump {
     match pump {
+        mut wall @ HostedPumpRestore::WallRetained { .. } => {
+            match wall.take_outer_parent() {
+                Some(parent) => ServicePump::Kept(KeptPump {
+                    pump: wall, parent: KeptParent::Wall(parent),
+                }),
+                None => match continuing() {
+                    Some(key) => ServicePump::Kept(KeptPump {
+                        pump: wall, parent: KeptParent::Continuing(key),
+                    }),
+                    None => ServicePump::RootTurn(RootTurnPump { pump: wall }),
+                },
+            }
+        }
         HostedPumpRestore::Restored(result) | HostedPumpRestore::Unattributed(result) =>
             ServicePump::Finished(result),
         HostedPumpRestore::Retained { result, ticket, .. } => {
@@ -381,6 +676,8 @@ pub(in crate::driver_launch) unsafe fn settle_at_root(
     _row: &RootRow, pump: HostedPumpRestore,
 ) -> RootTurnProgress {
     match pump {
+        wall @ HostedPumpRestore::WallRetained { .. } =>
+            RootTurnProgress::Pending(RootTurnPump { pump: wall }),
         HostedPumpRestore::Restored(result) | HostedPumpRestore::Unattributed(result) =>
             RootTurnProgress::Finished(result),
         HostedPumpRestore::Retained { result, ticket, .. } => {
@@ -423,6 +720,14 @@ pub(in crate::driver_launch) unsafe fn settle_in_service(
     _service: &LaneService, pump: HostedPumpRestore,
 ) -> InService {
     match pump {
+        mut wall @ HostedPumpRestore::WallRetained { .. } => {
+            let parent = match wall.take_outer_parent() {
+                Some(parent) => KeptParent::Wall(parent),
+                None => KeptParent::Continuing(
+                    continuing().expect("a wall without a parked parent continues a service")),
+            };
+            InService::Kept(KeptPump { pump: wall, parent })
+        }
         HostedPumpRestore::Restored(result) | HostedPumpRestore::Unattributed(result) =>
             InService::Finished(result),
         HostedPumpRestore::Retained { result, ticket, .. } => {
@@ -450,6 +755,8 @@ pub(in crate::driver_launch) unsafe fn settle_parked(
     let unfinished = !matches!(pump, HostedPumpRestore::Restored(_)
         | HostedPumpRestore::Unattributed(_) | HostedPumpRestore::Retained { .. });
     match parent.take() {
+        Some(handle) if matches!(pump, HostedPumpRestore::WallRetained { .. }) =>
+            ServicePump::Kept(KeptPump { pump, parent: KeptParent::Wall(handle) }),
         Some(handle) if unfinished =>
             ServicePump::Kept(KeptPump { pump, parent: KeptParent::Parked(handle) }),
         handle => {
@@ -466,14 +773,25 @@ pub(in crate::driver_launch) unsafe fn settle_parked(
 pub(in crate::driver_launch) unsafe fn settle_for_file_owner(
     pump: HostedPumpRestore,
 ) -> HostedPumpRestore {
+    // A physical Stop does not settle the File dispatch. Its row must keep the exact
+    // semantic owner and parked parent; generic root settling would fence it into a
+    // returned result and could release a Reply without provider completion.
+    if matches!(pump, HostedPumpRestore::WallRetained { .. }) { return pump; }
+    // This File row also owns the enclosing parent of an exact nested receive. Generic
+    // settlement treats that parent as a reason to fence a Kept pump, but the ACKed wait
+    // and parent must stay together until the scheduler sees its next physical Call.
+    if matches!(pump, HostedPumpRestore::NestedAcknowledgedWait(ref pending)
+        if pending.retryable)
+    {
+        trace_file_owner(b"nested-wait-retained");
+        return pump;
+    }
     let unfinished = !matches!(pump, HostedPumpRestore::Restored(_)
         | HostedPumpRestore::Unattributed(_) | HostedPumpRestore::Retained { .. });
     // A pump parked in its own wait is kept even where root could block: the root progress
     // loop delivers no hosted syscall, and its wake may need one (#420, #427 A).
     if unfinished && nt_component_suspension::settle_unfinished(
-        matches!(pump, HostedPumpRestore::ParkedDispatchWait(_))
-            || matches!(pump, HostedPumpRestore::NestedAcknowledgedWait(ref pending)
-                if pending.retryable),
+        matches!(pump, HostedPumpRestore::ParkedDispatchWait(_)),
         pump.has_outer_parent(),
         continuing().is_some(),
         component_scheduler::is_active(),
@@ -489,7 +807,10 @@ pub(in crate::driver_launch) unsafe fn settle_for_file_owner(
         ServicePump::RootTurn(turn) => turn.pump,
         // No File chain runs under a lane's service (call-context map); one that did has no
         // step for that lane's reply.
-        ServicePump::Kept(kept) => HostedPumpRestore::Restored(kept.fence()),
+        ServicePump::Kept(kept) => match kept.fence() {
+            KeptFence::Result(result) => HostedPumpRestore::Restored(result),
+            KeptFence::Walled(_) => unreachable!("File walls return before generic settlement"),
+        },
     }
 }
 
@@ -514,6 +835,27 @@ unsafe fn settle_parentless(unfinished: HostedPumpRestore) -> ServicePump {
 }
 
 impl KeptPump {
+    pub(crate) fn is_wall(&self) -> bool {
+        matches!(self.pump, HostedPumpRestore::WallRetained { .. })
+    }
+    pub(crate) fn is_walled(&self) -> bool {
+        matches!(self.parent, KeptParent::Wall(_))
+    }
+    /// Rejoin a stopped target's parked parent to its exact pump when an enclosing service
+    /// row will retain both with its own step and Reply envelope. No restore is attempted.
+    pub(crate) fn into_walled_pump(self) -> Result<HostedPumpRestore, Self> {
+        let Self { mut pump, parent } = self;
+        match parent {
+            KeptParent::Wall(parent) => match &mut pump {
+                HostedPumpRestore::WallRetained { parent: own, .. } if own.is_none() => {
+                    *own = Some(parent);
+                    Ok(pump)
+                }
+                _ => Err(Self { pump, parent: KeptParent::Wall(parent) }),
+            },
+            parent => Err(Self { pump, parent }),
+        }
+    }
     /// Transfer an unfinished pump into the tail row already driving this exact service.
     /// A parent from another lane or row is never authority for this transition.
     pub(crate) unsafe fn into_continuing_pump(self) -> Result<HostedPumpRestore, Self> {
@@ -529,50 +871,116 @@ impl KeptPump {
     /// back the step with the uncertain result, so the service still runs its own tail.
     pub(crate) unsafe fn register(
         self, mut slot: ServiceSlot, step: ServiceStep,
-    ) -> Result<(), (crate::spawn_hosts::PumpResult, ServiceStep)> {
+    ) -> ServiceRegistration {
         let Self { pump, parent } = self;
-        let parent = match parent {
-            KeptParent::Parked(parent) => parent,
+        let (parent, wall) = match parent {
+            KeptParent::Parked(parent) => (parent, false),
+            KeptParent::Wall(parent) => (parent, true),
             KeptParent::Continuing(key) => {
                 // The running step collects this as its remaining continuation.
                 let continued = &mut *core::ptr::addr_of_mut!(CONTINUED);
                 if continued.is_some() {
-                    return Err((fence_pump(pump, b"continued-twice"), step));
+                    if matches!(pump, HostedPumpRestore::WallRetained { .. }) {
+                        // X's envelope is already owned by this exact service row. Fence it
+                        // before handing the second wall to its pre-entry source slot.
+                        services().quarantine_key(key);
+                        return ServiceRegistration::WallUnregistered(
+                            Self { pump, parent: KeptParent::Continuing(key) }, step);
+                    }
+                    return ServiceRegistration::Refused(fence_pump(pump, b"continued-twice"), step);
                 }
                 *continued = Some((key, step, pump));
                 trace(b"continued", key);
-                return Ok(());
+                return ServiceRegistration::Registered;
             }
         };
-        if nested::await_service(&parent).is_err() {
-            return Err((fence_with_parent(pump, parent, b"parent"), step));
+        let awaited = nested::await_service(&parent).is_ok();
+        if !awaited && !wall {
+            return ServiceRegistration::Refused(fence_with_parent(pump, parent, b"parent"), step);
         }
         let ticket = parent.ticket();
+        let step_kind = step.trace_kind();
         let Some(reservation) = slot.take() else {
-            return Err((fence_with_parent(pump, parent, b"slot"), step));
+            if wall {
+                services().quarantine_key(ticket);
+                return ServiceRegistration::WallUnregistered(
+                    Self { pump, parent: KeptParent::Wall(parent) }, step);
+            }
+            return ServiceRegistration::Refused(fence_with_parent(pump, parent, b"slot"), step);
         };
         match services().register_reserved(reservation, ticket, parent, step, pump) {
             Ok(()) => {
+                trace_kept_service(b"registered", ticket, step_kind, 0);
                 trace(b"registered", ticket);
-                Ok(())
+                ServiceRegistration::Registered
             }
             Err(refused) => {
+                if wall {
+                    services().quarantine_key(ticket);
+                    return ServiceRegistration::WallUnregistered(
+                        Self { pump: refused.pump, parent: KeptParent::Wall(refused.parent) },
+                        refused.step,
+                    );
+                }
                 // No row can reply to X: hand its parent back, and let X's reply wait for it.
                 if let Ok(ticket) = nested::finish_service_await(refused.parent) {
                     crate::spawn_hosts::defer_reply_until_ticket_restored(ticket);
                 }
-                Err((fence_pump(refused.pump, b"duplicate"), refused.step))
+                ServiceRegistration::Refused(fence_pump(refused.pump, b"duplicate"), refused.step)
             }
         }
     }
 
     /// A service with no step for this pump: fence it and release X with an uncertain result.
-    pub(crate) unsafe fn fence(self) -> crate::spawn_hosts::PumpResult {
+    pub(crate) unsafe fn fence(self) -> KeptFence {
+        if matches!(self.pump, HostedPumpRestore::WallRetained { .. }) {
+            return KeptFence::Walled(self);
+        }
         match self.parent {
-            KeptParent::Parked(parent) => fence_with_parent(self.pump, parent, b"no-step"),
-            KeptParent::Continuing(_) => fence_pump(self.pump, b"no-step"),
+            KeptParent::Parked(parent) =>
+                KeptFence::Result(fence_with_parent(self.pump, parent, b"no-step")),
+            KeptParent::Continuing(_) =>
+                KeptFence::Result(fence_pump(self.pump, b"no-step")),
+            KeptParent::Wall(_) => unreachable!("a wall returns its typed owner"),
         }
     }
+}
+
+/// Called before a source's no-reply suspension. The physical Reply and exact route are
+/// retained with the semantic wall and service step even if the sidecar cannot allocate.
+pub(crate) unsafe fn retain_unregistered_wall(
+    kept: KeptPump, step: ServiceStep, channel: &crate::spawn_hosts::PumpChannel, reply_cap: u64,
+) {
+    let owner = UnregisteredWall {
+        kept, step, channel: *channel, reply_cap,
+        route: crate::spawn_hosts::shared_ingress::owner::runtime::channel_route(channel)
+            .ok().flatten(),
+    };
+    let rows = &mut *core::ptr::addr_of_mut!(UNREGISTERED_WALLS);
+    if rows.try_reserve(1).is_ok() { rows.push(owner); }
+    else { core::mem::forget(owner); }
+}
+
+unsafe fn retain_continuing_wall(kept: KeptPump, step: ServiceStep) {
+    let rows = &mut *core::ptr::addr_of_mut!(CONTINUING_WALLS);
+    if rows.try_reserve(1).is_ok() { rows.push((kept, step)); }
+    else { core::mem::forget((kept, step)); }
+}
+
+/// A second continuation was refused after the service had already entered native code.
+/// Recursing into `answer` would retry the same step until stack exhaustion; instead keep
+/// its exact result and step with the pre-entry source slot and fence the intercepted row.
+unsafe fn fence_refused_continuation(
+    uncertain: crate::spawn_hosts::PumpResult, step: ServiceStep,
+) -> Option<ServiceAnswer> {
+    if let Some(key) = continuing() { services().quarantine_key(key); }
+    if let Err(owner) = step.quarantine_refused(uncertain) {
+        let _durable = crate::allocator::enter_durable();
+        let retained = &mut *core::ptr::addr_of_mut!(CONTINUING_REFUSED_STEPS);
+        if retained.try_reserve(1).is_err() { core::mem::forget(owner); }
+        else { retained.push(owner); }
+    }
+    None
 }
 
 /// X's parent is released for an uncertain reply: restored now, or its reply waits for it.
@@ -642,6 +1050,9 @@ unsafe fn await_root(pump: HostedPumpRestore) -> RootTurnProgress {
 }
 
 unsafe fn await_root_unguarded(pump: HostedPumpRestore) -> RootTurnProgress {
+    if matches!(pump, HostedPumpRestore::WallRetained { .. }) {
+        return RootTurnProgress::Pending(RootTurnPump { pump });
+    }
     let _waiting = RootWaitScope::enter();
     if crate::dispatcher_bootstrap::is_owned() {
         let mut pump = Some(pump);
@@ -714,9 +1125,15 @@ fn trace_root(stage: &[u8]) {
 pub(super) unsafe fn settle_without_step(pump: HostedPumpRestore) -> crate::spawn_hosts::PumpResult {
     match settle(pump) {
         ServicePump::Finished(result) | ServicePump::Fenced(result) => result,
-        ServicePump::Kept(kept) => kept.fence(),
+        ServicePump::Kept(kept) => match kept.fence() {
+            KeptFence::Result(result) => result,
+            KeptFence::Walled(_) => unreachable!("legacy caller checked wall before settlement"),
+        },
         // This caller has no retained owner for a root turn yet.
-        ServicePump::RootTurn(turn) => turn.fence_unowned(),
+        ServicePump::RootTurn(turn) => match turn.fence_unowned() {
+            RootFence::Result(result) => result,
+            RootFence::Walled(_) => unreachable!("legacy caller checked wall before settlement"),
+        },
     }
 }
 
@@ -794,41 +1211,21 @@ unsafe fn drive_kept_pumps() -> Option<usize> {
         if keys.try_reserve(services().drivable().count()).is_err() { return None; }
         keys.extend(services().drivable());
         for key in keys {
+            let mut progress_kind = 0;
             let settled = nt_component_suspension::drive_one(
                 &mut (), |_| services(), key,
-                |pump| retry(pump),
-                |step, result| {
-                    if let ServiceStep::WddmBridge(step) = step {
-                        let scope = ContinuingScope::enter(key);
-                        let progress = step.finish_pump(result);
-                        drop(scope);
-                        return match progress {
-                            crate::driver_launch::WddmBridgeProgress::Reply((status, value)) =>
-                                Completion::Reply(ServiceAnswer::Reply(ServiceReply {
-                                    info: None, words: [status as u32 as u64, value, 0, 0],
-                                })),
-                            crate::driver_launch::WddmBridgeProgress::Retry(step) =>
-                                Completion::RetryTail(ServiceStep::WddmBridge(step)),
-                            crate::driver_launch::WddmBridgeProgress::Fence(step) =>
-                                Completion::FenceTail(ServiceStep::WddmBridge(step)),
-                            crate::driver_launch::WddmBridgeProgress::Again(step, pump) =>
-                                Completion::Again(ServiceStep::WddmBridge(step), pump),
-                        };
-                    }
-                    let scope = ContinuingScope::enter(key);
-                    let reply = step.answer(result);
-                    drop(scope);
-                    match (&mut *core::ptr::addr_of_mut!(CONTINUED)).take() {
-                        Some((owner, step, pump)) if owner == key => Completion::Again(step, pump),
-                        Some((_, _, pump)) => {
-                            // Not this row's tail: it can never be continued.
-                            let _ = fence_pump(pump, b"continued-foreign");
-                            Completion::Reply(reply)
-                        }
-                        None => Completion::Reply(reply),
-                    }
+                |pump| {
+                    let progress = retry(pump);
+                    progress_kind = match &progress {
+                        PumpProgress::Unfinished(_) => 1,
+                        PumpProgress::Finished(_) => 2,
+                        PumpProgress::Fenced(_) => 3,
+                    };
+                    progress
                 },
+                |step, result| finish_kept_service_step(key, step, result),
             );
+            trace_kept_service(b"drive", key, progress_kind, u64::from(settled.is_some()));
             let Some(SettledParent { key, parent }) = settled else { continue };
             finished += 1;
             if nested::finish_service_await(parent).is_err() {
@@ -836,9 +1233,98 @@ unsafe fn drive_kept_pumps() -> Option<usize> {
             } else {
                 trace(b"settled", key);
             }
+            clear_kept_service_sample(key);
         }
     }
     Some(finished)
+}
+
+type ServiceCompletion = Completion<ServiceStep, HostedPumpRestore, ServiceAnswer>;
+
+/// The service's semantic tail can enter another provider. Keep it out of the registry
+/// traversal frame, whose snapshot and pump owner must remain live across this call.
+#[inline(never)]
+unsafe fn finish_kept_service_step(
+    key: nested::NestedRestoreTicket,
+    step: ServiceStep,
+    result: crate::spawn_hosts::PumpResult,
+) -> ServiceCompletion {
+    match step {
+        ServiceStep::ProviderCallback(step) => finish_provider_callback_step(key, step, result),
+        ServiceStep::WddmBridge(step) => finish_wddm_bridge_step(key, step, result),
+        step => finish_other_kept_step(key, step, result),
+    }
+}
+
+#[inline(never)]
+unsafe fn finish_provider_callback_step(
+    key: nested::NestedRestoreTicket,
+    step: crate::driver_launch::ProviderCallbackStep,
+    result: crate::spawn_hosts::PumpResult,
+) -> ServiceCompletion {
+    use crate::driver_launch::ProviderCallbackProgress;
+    let scope = ContinuingScope::enter(key);
+    let progress = step.complete(result);
+    drop(scope);
+    match progress {
+        ProviderCallbackProgress::Reply(value) =>
+            Completion::Reply(ServiceAnswer::Reply(ServiceReply {
+                info: None, words: [value, 0, 0, 0],
+            })),
+        ProviderCallbackProgress::Again(step, pump) =>
+            Completion::Again(ServiceStep::ProviderCallback(step), pump),
+        ProviderCallbackProgress::Fence(step) =>
+            Completion::FenceTail(ServiceStep::ProviderCallback(step)),
+    }
+}
+
+#[inline(never)]
+unsafe fn finish_wddm_bridge_step(
+    key: nested::NestedRestoreTicket,
+    step: crate::driver_launch::WddmBridgeStep,
+    result: crate::spawn_hosts::PumpResult,
+) -> ServiceCompletion {
+    let scope = ContinuingScope::enter(key);
+    let progress = step.finish_pump(result);
+    drop(scope);
+    match progress {
+        crate::driver_launch::WddmBridgeProgress::Reply((status, value)) =>
+            Completion::Reply(ServiceAnswer::Reply(ServiceReply {
+                info: None, words: [status as u32 as u64, value, 0, 0],
+            })),
+        crate::driver_launch::WddmBridgeProgress::Retry(step) =>
+            Completion::RetryTail(ServiceStep::WddmBridge(step)),
+        crate::driver_launch::WddmBridgeProgress::Fence(step) =>
+            Completion::FenceTail(ServiceStep::WddmBridge(step)),
+        crate::driver_launch::WddmBridgeProgress::Again(step, pump) =>
+            Completion::Again(ServiceStep::WddmBridge(step), pump),
+    }
+}
+
+#[inline(never)]
+unsafe fn finish_other_kept_step(
+    key: nested::NestedRestoreTicket,
+    step: ServiceStep,
+    result: crate::spawn_hosts::PumpResult,
+) -> ServiceCompletion {
+    let scope = ContinuingScope::enter(key);
+    let reply = step.answer(result);
+    drop(scope);
+    match (&mut *core::ptr::addr_of_mut!(CONTINUED)).take() {
+        Some((owner, step, pump)) if owner == key => Completion::Again(step, pump),
+        Some((_, _, pump)) => {
+            // Not this row's tail: it can never be continued.
+            let _ = fence_pump(pump, b"continued-foreign");
+            match reply {
+                Some(reply) => Completion::Reply(reply),
+                None => Completion::FenceNoTail,
+            }
+        }
+        None => match reply {
+            Some(reply) => Completion::Reply(reply),
+            None => Completion::FenceNoTail,
+        },
+    }
 }
 
 /// Drive each fenced service tail once. `None` is a refused snapshot allocation.
@@ -875,6 +1361,11 @@ unsafe fn drive_tail_step(
     step: ServiceStep,
 ) -> ServiceTailCompletion {
     match step {
+        ServiceStep::ZwLoadTerminal(step) => match step.finish() {
+            Ok(status) => TailCompletion::Reply(ServiceAnswer::Reply(
+                ServiceReply::status(status))),
+            Err(step) => TailCompletion::Fence(ServiceStep::ZwLoadTerminal(step)),
+        },
         ServiceStep::ProviderExport(step) => drive_provider_export_tail(key, step),
         ServiceStep::WddmBridge(step) => drive_wddm_bridge_tail(key, step),
         step => TailCompletion::Fence(step),
@@ -953,4 +1444,43 @@ fn trace(stage: &[u8], ticket: nested::NestedRestoreTicket) {
     print_str(b" lane=");
     print_u64(ticket.identity().dispatch().lane().index as u64);
     print_str(b"\n");
+}
+
+/// Sample the exact service key, family at registration, and kept-pump result at root.
+/// A sampled drive is observation only: it cannot authorize a restore or Reply.
+static mut DRIVE_SAMPLES: [Option<(nested::NestedRestoreTicket, u64)>; 32] = [None; 32];
+fn trace_kept_service(stage: &[u8], ticket: nested::NestedRestoreTicket, value: u64, settled: u64) {
+    // Keep a bounded count per exact live ticket. A global power-of-two counter could omit
+    // the stalled row whenever another drivable service alternates with it.
+    static OVERFLOW: AtomicU64 = AtomicU64::new(0);
+    let n = if stage == b"drive" {
+        let rows = unsafe { &mut *core::ptr::addr_of_mut!(DRIVE_SAMPLES) };
+        let slot = rows.iter().position(|row| row.as_ref().is_some_and(|(key, _)| *key == ticket))
+            .or_else(|| rows.iter().position(Option::is_none));
+        let n = if let Some(slot) = slot {
+            let row = &mut rows[slot];
+            let n = (*row).map_or(0, |(_, count)| count) + 1;
+            *row = Some((ticket, n));
+            n
+        } else { OVERFLOW.fetch_add(1, Ordering::Relaxed) + 1 };
+        if n > 32 && !n.is_power_of_two() { return; }
+        n
+    } else { 0 };
+    let identity = ticket.identity();
+    let (index, generation) = ticket.trace_selector();
+    print_str(b"[kept-service] stage/n/index/gen/route/epoch/lane/lane-gen/value/settled=");
+    print_str(stage);
+    for word in [n, index as u64, generation, identity.route().badge(),
+        identity.dispatch().epoch(), identity.dispatch().lane().index as u64,
+        identity.dispatch().lane().generation, value, settled] {
+        print_str(b"/"); print_u64(word);
+    }
+    print_str(b"\n");
+}
+
+fn clear_kept_service_sample(ticket: nested::NestedRestoreTicket) {
+    let rows = unsafe { &mut *core::ptr::addr_of_mut!(DRIVE_SAMPLES) };
+    if let Some(row) = rows.iter_mut().find(|row| row.as_ref().is_some_and(|(key, _)| *key == ticket)) {
+        *row = None;
+    }
 }

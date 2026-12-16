@@ -15,7 +15,8 @@ pub(crate) use source_ioctl::{
 use crate::{win32k_glue, win32k_subsystem};
 use alloc::boxed::Box;
 use super::physical_hold::PhysicalExecutionHold;
-use nt_component_suspension::{NestedExecutionIdentity, NestedExecutionScope};
+use nt_component_suspension::{NestedExecutionError, NestedExecutionIdentity,
+    NestedExecutionScope, NestedRestoreCensus};
 use nt_user_host::physical_execution_restore::RestoreStep;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use nt_time::CoalescedRetryWake;
@@ -939,7 +940,9 @@ unsafe fn restore_stages(
     if parent.physical.restore_step()? == RestoreStep::Canonical {
         let scope = parent.scope.as_mut().ok_or(Error::Admission)?;
         let owner = owner();
-        owner
+        let scope_identity = scope.identity();
+        let reply = parent.reply;
+        let restored = owner
             .receiver
             .as_mut()
             .expect("ready receiver")
@@ -948,8 +951,12 @@ unsafe fn restore_stages(
                 lanes(),
                 owner.peers.as_ref().expect("ready peers"),
                 |tcb, reply| crate::spawn_hosts::query_component_reply_binding(tcb, reply),
-            )
-            .map_err(|_| Error::Admission)?;
+            );
+        if let Err(ref error) = restored {
+            let census = lanes().nested_restore_census(scope);
+            trace_canonical_restore_refusal(scope_identity, reply, census, error);
+        }
+        restored.map_err(|_| Error::Admission)?;
         parent.physical.canonical_restored()?;
     }
     if parent.physical.restore_step()? == RestoreStep::Projection {
@@ -983,6 +990,43 @@ unsafe fn restore_stages(
     }
     *handle = None;
     Ok(restored)
+}
+
+/// Bounded observation of canonical restore refusals for an exact parent.
+/// The error and nested lane census are evidence only; neither may grant a retry.
+fn trace_canonical_restore_refusal<E>(
+    scope: NestedExecutionIdentity, reply: u64, census: NestedRestoreCensus,
+    error: &NestedExecutionError<E>,
+) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let error_code = match error {
+        NestedExecutionError::WrongOwner => 1,
+        NestedExecutionError::Busy => 2,
+        NestedExecutionError::InvalidReplyState => 3,
+        NestedExecutionError::BindingMismatch => 4,
+        NestedExecutionError::NoCapacity => 5,
+        NestedExecutionError::Consumed => 6,
+        NestedExecutionError::Query(_) => 7,
+    };
+    let newer = census.newest_nested_execution;
+    print_str(b"[canonical-restore-refusal] sample/error/route-badge/route-endpoint/domain/domain-gen/executor/route-lane/gen/epoch/dispatch-lane/gen/reply/scope-seq/scope-lane-current/execution-busy/newer-lane/gen/seq/reply=");
+    let route = scope.route();
+    let identity = route.identity();
+    for value in [n, error_code, route.badge(), route.endpoint(), identity.domain,
+        identity.domain_generation, identity.executor, u64::from(identity.lane.index),
+        identity.lane.generation, scope.dispatch().epoch(),
+        u64::from(scope.dispatch().lane().index), scope.dispatch().lane().generation,
+        reply, scope.sequence(), u64::from(census.scope_current),
+        u64::from(census.execution_busy),
+        newer.map_or(0, |(lane, _, _)| u64::from(lane.index)),
+        newer.map_or(0, |(lane, _, _)| lane.generation),
+        newer.map_or(0, |(_, sequence, _)| sequence),
+        newer.map_or(0, |(_, _, binding)| binding.reply_object)] {
+        crate::print_u64(value); print_str(b"/");
+    }
+    print_str(b"\n");
 }
 
 /// Persist recovery authority before a fallible restore. A stack handle can then disappear
@@ -1543,6 +1587,71 @@ pub(crate) unsafe fn pending_ticket(ticket: NestedRestoreTicket) -> bool {
                     _ => false,
                 }
         })
+}
+
+/// Diagnostic facts for one authenticated refused restore. Zero is reserved for an absent or
+/// changed ticket; these values never grant permission to retry a physical effect.
+fn pending_ticket_refusal_snapshot(
+    ticket: NestedRestoreTicket, parent: Option<&Parent>,
+) -> Option<[u64; 6]> {
+    let parent = parent.filter(|parent| ticket_matches(ticket, parent))?;
+    let phase = match parent.phase {
+        ParentPhase::Acquiring => 1,
+        ParentPhase::Parked => 2,
+        ParentPhase::RestorePending => 3,
+        ParentPhase::ServiceAwait => 4,
+        ParentPhase::RestoreAttempt => 5,
+        ParentPhase::AbortPending => 6,
+        ParentPhase::AbortAttempt => 7,
+        ParentPhase::Quarantined => 8,
+        ParentPhase::ReceiveParentRestored => 9,
+    };
+    let restore_step = match parent.physical.restore_step() {
+        Ok(RestoreStep::Canonical) => 1,
+        Ok(RestoreStep::Projection) => 2,
+        Ok(RestoreStep::ProjectionEntered) => 3,
+        Ok(RestoreStep::Release) => 4,
+        Ok(RestoreStep::UncertainRelease) => 5,
+        Ok(RestoreStep::Finalize) => 6,
+        Ok(RestoreStep::Done) => 7,
+        Err(_) => 8,
+    };
+    Some([phase, restore_step, u64::from(parent.physical.held()),
+        u64::from(parent.claimed_receive.is_some()),
+        u64::from(parent.child_work_retained), u64::from(parent.root_queued)])
+}
+
+/// A refused inner child restore can be ServiceAwait (no restore yet) or a retryable physical
+/// stage. Name the exact row and stage before assigning the next root wake cause.
+pub(crate) unsafe fn trace_pending_ticket_refusal(ticket: NestedRestoreTicket) {
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let row = (&*core::ptr::addr_of!(PARENTS))
+        .get(ticket.index).and_then(Option::as_ref);
+    let facts = pending_ticket_refusal_snapshot(ticket, row);
+    let exact = row.filter(|_| facts.is_some());
+    let service = crate::driver_launch::with_service_continuations(|services| [
+        u64::from(services.awaiting(ticket)),
+        u64::from(services.intercepted(ticket)),
+        u64::from(services.drivable().any(|key| key == ticket)),
+        u64::from(services.drivable_tails().any(|key| key == ticket)),
+        u64::from(services.settled(ticket)),
+    ]);
+    print_str(b"[nested-ticket-refusal] n/index/gen/exact/route/dispatch/lane/gen/reply/phase/restore-step/held/claimed/child-work/root-queued/service-await/intercept/drive/tail/settled=");
+    for word in [n, ticket.index as u64, ticket.generation,
+        u64::from(exact.is_some()), exact.map_or(0, |row| row.route.badge()),
+        exact.map_or(0, |row| row.dispatch.epoch()),
+        exact.map_or(0, |row| u64::from(row.dispatch.lane().index)),
+        exact.map_or(0, |row| row.dispatch.lane().generation),
+        exact.map_or(0, |row| row.reply),
+        facts.map_or(0, |facts| facts[0]), facts.map_or(0, |facts| facts[1]),
+        facts.map_or(0, |facts| facts[2]), facts.map_or(0, |facts| facts[3]),
+        facts.map_or(0, |facts| facts[4]), facts.map_or(0, |facts| facts[5]),
+        service[0], service[1], service[2], service[3], service[4]] {
+        crate::print_u64(word); print_str(b"/");
+    }
+    print_str(b"\n");
 }
 
 /// Keep a parked parent for a service continuation (#420). No physical effect: the row keeps

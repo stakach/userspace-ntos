@@ -28,6 +28,7 @@ type Phase = nt_hosted_runtime::RetainedSystemFoldPhase;
 // An uncertain physical fold remains here until restart and boot recovery. CM retains the exact
 // ACK result, so an uncertain ACK may be retried with this preparation and without replaying I/O.
 static mut FOLD_WORK: Option<FoldWork> = None;
+static FOLD_SETTLEMENT_TRACES: AtomicU64 = AtomicU64::new(0);
 static FOLD_ADMISSION_TRACES: AtomicU64 = AtomicU64::new(0);
 
 /// Record the admitted manifest and CM preparation before a clean pair can return without
@@ -53,6 +54,34 @@ fn trace_fold_admission(
     };
     print_str(b" cm="); print_str(cm_state);
     print_str(b" status=0x"); print_hex(status); print_str(b"\n");
+}
+
+/// The physical fold can finish while its Config Manager receipt is still owned.
+pub(crate) fn print_system_wal_fold_census() {
+    let work = unsafe { (&*core::ptr::addr_of!(FOLD_WORK)).as_ref() };
+    if let Some(work) = work {
+        print_fold_settlement(b"census", work, 0);
+    }
+}
+
+fn print_fold_settlement(stage: &[u8], work: &FoldWork, status: u32) {
+    let sample = FOLD_SETTLEMENT_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
+    if stage != b"census" && sample > 16 && !sample.is_power_of_two() { return; }
+    print_str(b"[system-wal-fold-settlement] stage="); print_str(stage);
+    print_str(b" phase="); print_str(match work.phase {
+        Phase::Folding => b"folding",
+        Phase::Acknowledging => b"acknowledging",
+        Phase::Installing => b"installing",
+        Phase::Failed => b"failed",
+    });
+    print_str(b" token/image-generation/cm-idle/volume-owned/status=");
+    let (token, generation) = work.prepared.as_ref().map_or((0, 0), |prepared|
+        (prepared.transfer_token, prepared.image_generation));
+    for value in [token, generation, u64::from(crate::config_manager_channel_idle()),
+        u64::from(volume_owner::owns_volume())] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"/0x"); print_hex(status); print_str(b"\n");
 }
 
 /// One terminal observation; do not enter CM or the physical reserve while Receive is gone.
@@ -396,11 +425,14 @@ unsafe fn acknowledge_retained() -> Result<bool, u32> {
     let work = (&*core::ptr::addr_of!(FOLD_WORK)).as_ref()
         .ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
     debug_assert!(work.phase == Phase::Acknowledging);
+    print_fold_settlement(b"ack-enter", work, 0);
     if let Some(prepared) = work.prepared.as_ref() {
         if let Err(status) = crate::config_manager_acknowledge_system_hive_checkpoint(prepared) {
+            print_fold_settlement(b"ack-refused", work, status as u32);
             return Err(block(status as u32));
         }
     }
+    print_fold_settlement(b"ack-settled", work, 0);
     (&mut *core::ptr::addr_of_mut!(FOLD_WORK)).as_mut()
         .expect("acknowledged fold owner").phase = Phase::Installing;
     install_retained()
@@ -460,6 +492,7 @@ unsafe fn install_retained() -> Result<bool, u32> {
         work.phase = Phase::Failed;
         return Err(block(status));
     }
+    print_fold_settlement(b"installed", work, 0);
     *core::ptr::addr_of_mut!(FOLD_WORK) = None;
     SYSTEM_WAL_FOLD_REQUIRED.store(false, Ordering::Release);
     crate::service_sec_image::note_system_wal_fold_complete();

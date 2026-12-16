@@ -19,7 +19,9 @@ pub(crate) use ps_callout::{redrive as redrive_ps_callouts, retain as retain_ps_
     settle as settle_ps_callout, PsCalloutState};
 #[path = "kernel_provider_source_work.rs"]
 mod source_work;
-pub(crate) use source_work::source_work_yield;
+pub(crate) use source_work::{park_resumed, pending_resumed_wait, selected_inline_source_wait, redrive_resumed_waits,
+    resumed_next_deadline, resumed_wake_due, source_work_yield};
+pub(crate) use source_work::ps_source_frame_snapshot;
 #[path = "kernel_provider_terminal.rs"]
 mod terminal;
 #[path = "kernel_provider_wait_work.rs"]
@@ -1145,7 +1147,7 @@ unsafe fn observe_driver_entry_pump(
     (&mut *core::ptr::addr_of_mut!(ACTIVATIONS))
         .recipient_mut(caller)?
         .observe(attempt, *result, facts, status, current.reply_cap)?;
-    if let Some(request) = result.provider_wait_request {
+    if let Some(request) = result.provider_wait_request() {
         // No mechanism call or bank release separates observation, capture and retention.
         // Keep the lane Running and exclusive until owned runtime readiness admission.
         with_provider_process_manager(|pm| {

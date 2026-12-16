@@ -10,13 +10,58 @@
 use nt_user_host::receive_stop_receipt::ReceiveWakeRefusal;
 use crate::*;
 
-/// Deferral needs the ordinary root receive. An exclusive AddDevice, queued-callback or
-/// registry-journal root owns its own timer and notification protocol instead.
-pub(crate) unsafe fn deferral_admitted() -> bool {
-    !service_sec_image::parked_turn_snapshot().add_device_exclusive
-        && !service_sec_image::parked_turn_snapshot().queued_callback_exclusive
-        && !driver_launch::unsettled_queued_callback()
-        && !writable_fs::volume_owner::owns_volume()
+#[derive(Clone, Copy)]
+pub(crate) enum DeferralRefusal {
+    AddDeviceExclusive,
+    QueuedCallbackExclusive,
+    QueuedCallbackUnsettled,
+    RegistryVolumeOwned,
+}
+
+/// The selected child can suspend below its exact parked callback turn. Its page-in temporarily
+/// owns receive preparation and notification delivery while the callback remains parked.
+pub(crate) unsafe fn deferral_refusal(queued_child_permitted: bool) -> Option<DeferralRefusal> {
+    let turns = service_sec_image::parked_turn_snapshot();
+    if turns.add_device_exclusive {
+        Some(DeferralRefusal::AddDeviceExclusive)
+    } else if turns.queued_callback_exclusive && !queued_child_permitted {
+        Some(DeferralRefusal::QueuedCallbackExclusive)
+    } else if !turns.queued_callback_exclusive && driver_launch::unsettled_queued_callback() {
+        Some(DeferralRefusal::QueuedCallbackUnsettled)
+    } else if writable_fs::volume_owner::owns_volume() {
+        Some(DeferralRefusal::RegistryVolumeOwned)
+    } else {
+        None
+    }
+}
+
+/// Evidence from the decision before inline residency. No deferral refusal means that
+/// submission ran and reported no owned page-in work.
+pub(crate) fn trace_inline_fault_failure(
+    refusal: Option<DeferralRefusal>,
+    badge: u64,
+    reply: u64,
+    page: u64,
+    status: u32,
+) {
+    static FAILURES: AtomicU64 = AtomicU64::new(0);
+    let sample = FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 16 && !sample.is_power_of_two() { return; }
+    let reason: &[u8] = match refusal {
+        Some(DeferralRefusal::AddDeviceExclusive) => b"add-device-exclusive",
+        Some(DeferralRefusal::QueuedCallbackExclusive) => b"queued-callback-exclusive",
+        Some(DeferralRefusal::QueuedCallbackUnsettled) => b"queued-callback-unsettled",
+        Some(DeferralRefusal::RegistryVolumeOwned) => b"registry-volume-owned",
+        None => b"submission-inline",
+    };
+    print_str(b"[receive-child-pagein-inline-failure] reason=");
+    print_str(reason);
+    print_str(b" sample/badge/reply/page/status=");
+    for value in [sample, badge, reply, page, u64::from(status)] {
+        print_str(b"/");
+        print_hex_u64(value);
+    }
+    print_str(b"\n");
 }
 
 /// One timer or IRQ notification while the child's page-in owns its Reply.

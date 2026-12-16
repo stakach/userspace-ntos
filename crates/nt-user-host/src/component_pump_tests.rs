@@ -276,6 +276,17 @@ fn yield_never_releases_or_transfers_depth() {
 }
 
 #[test]
+fn stopped_wall_keeps_dispatch_depth_for_its_quarantined_owner() {
+    let mut accounting = ComponentPumpAccounting::new(true);
+    accounting.record_fault();
+    // The native wall slice passes the same retained disposition as a scheduler yield.
+    // Physical Stop alone cannot release the semantic dispatch's counted depth.
+    assert_eq!(accounting.after_slice(true, false), PumpDepthDisposition::Retained);
+    assert!(accounting.owns_depth());
+    assert_eq!(accounting.faults(), 1);
+}
+
+#[test]
 fn repeated_counted_waits_carry_depth_and_cumulative_budgets() {
     let mut accounting = ComponentPumpAccounting::new(true);
     for count in 1..=4 {

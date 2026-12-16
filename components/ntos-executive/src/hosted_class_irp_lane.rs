@@ -122,6 +122,7 @@ struct Lane {
     delete_ticket: Option<DynamicDeleteTicket>,
     delete_restore: Option<PendingDeleteRestore>,
     delete_unattributed_result: Option<crate::spawn_hosts::PumpResult>,
+    wall: Option<component_scheduler::HostedPumpRestore>,
     delete_yield: Option<component_scheduler::PendingSchedulerYield>,
     /// The startup pump, retained mid scheduler-yield while the lane is still `Preparing`.
     startup_yield: Option<component_scheduler::PendingSchedulerYield>,
@@ -397,7 +398,7 @@ unsafe fn construct_new(instance_index: usize) -> Result<(), nt_status::NtStatus
             current_irp: nt_hosted_runtime::WorkerIrpClaim::idle(), startup_dispatch: None,
             active_irp: None,
             delete_ticket: None, delete_restore: None, delete_unattributed_result: None,
-            delete_yield: None, startup_yield: None });
+            delete_yield: None, startup_yield: None, wall: None });
         rows.len() - 1
     };
     let result = construct(index, inst);
@@ -440,6 +441,12 @@ unsafe fn settle_startup(
         component_scheduler::HostedPumpRestore::SchedulerYieldRetained(pending) => {
             (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_yield = Some(pending);
             return Ok(Startup::Pending);
+        }
+        wall @ component_scheduler::HostedPumpRestore::WallRetained { .. } => {
+            let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
+            row.wall = Some(wall);
+            row.phase = Phase::Uncertain;
+            return Err(STATUS_INVALID_HANDLE as u32);
         }
         // A RecvFirst startup parks no outer parent and runs no child work: anything else is
         // an uncertain entered startup, fenced with the lane.
@@ -724,6 +731,29 @@ pub(super) unsafe fn startup_retry_progress(
     })
 }
 
+/// One root poll for a changed, retryable startup phase of this exact worker
+/// domain. The digest is a scheduling hint, never authority to resume a Reply.
+pub(super) unsafe fn startup_retry_identity(instance_index: usize) -> Option<u64> {
+    let inst = instance(instance_index)?;
+    let domain = instance_domain_identity(inst)?;
+    let row = (&*core::ptr::addr_of!(LANES)).iter().find(|row| {
+        row.instance == instance_index && row.domain == domain && row.pml4 == inst.pml4
+            && row.phase == Phase::Preparing && row.startup_yield.is_some()
+    })?;
+    let (phase, ticket_index, ticket_generation) =
+        match row.startup_yield.as_ref()?.retry_progress()? {
+            component_scheduler::PendingSchedulerProgress::Service => (1, 0, 0),
+            component_scheduler::PendingSchedulerProgress::Restore(ticket) => {
+                let (index, generation) = ticket.trace_selector();
+                (2, index as u64, generation)
+            }
+        };
+    Some([instance_index as u64, domain.domain_id.raw(), domain.cookie,
+        inst.pml4, row.ordinal, phase, ticket_index, ticket_generation]
+        .into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, word|
+            (hash ^ word).wrapping_mul(0x100_0000_01b3)))
+}
+
 /// The exact READY Call for a retained worker startup, observed without consuming it. The
 /// startup pump still owns both Replies and alone may resume the receive. A generic pending
 /// message or another domain's READY cannot wake a lower-edge owner.
@@ -819,6 +849,12 @@ unsafe fn settle_delete_pump(
     index: usize, pump: component_scheduler::HostedPumpRestore,
 ) -> DeleteCallbackProgress {
     match pump {
+        wall @ component_scheduler::HostedPumpRestore::WallRetained { .. } => {
+            let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
+            row.wall = Some(wall);
+            row.phase = Phase::Uncertain;
+            DeleteCallbackProgress::Uncertain
+        }
         component_scheduler::HostedPumpRestore::Restored(result) => {
             finish_delete_result(index, result)
         }

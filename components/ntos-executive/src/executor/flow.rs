@@ -463,6 +463,9 @@ pub(super) unsafe fn mark_wait_parked(
             b"all-live-waiting",
         )
         && !defer_quiesce_for_root_continuations(b"all-live-waiting")
+        && nt_handler.pending_driver_start_transfer.is_none()
+        && nt_handler.pending_start_driver_loads.iter()
+            .all(|slot| !matches!(slot, StartDriverLoadSlot::Pending(_)))
         && !driver_launch::native_disk_proof_hardware_irp_pending()
         && !driver_launch::active_relation_wal_retained()
         && root_maintenance_owner::next_ready_ticket().is_none()
@@ -736,6 +739,7 @@ pub(super) unsafe fn wait_retained_settlement(
         add_device, queued_turn,
         can_park, awaits, crate::driver_launch::scheduler_service_epoch(),
     );
+    trace_retained_add_device_owner(nt_handler, ingress.parked_turns.add_device());
     if can_park {
         return park_queued_callback_root_receive(
             msg, ingress, nt_handler, exit, root_event_consumed, retry,

@@ -27,6 +27,61 @@ mod nested_restore_result;
 mod nested_restore_chain;
 mod nested_callback_terminal;
 
+#[test]
+fn nested_restore_census_names_newest_newer_scope() {
+    let mut f = Fixture::new();
+    let (outer_route, outer_dispatch) = f.parent(1);
+    let outer = f.receiver.suspend_for_nested_execution(
+        outer_route, outer_dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let (inner_route, inner_dispatch) = f.parent(2);
+    let inner = f.receiver.suspend_for_nested_execution(
+        inner_route, inner_dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    let (newest_route, newest_dispatch) = f.parent(3);
+    let newest = f.receiver.suspend_for_nested_execution(
+        newest_route, newest_dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    assert!(newest.identity().sequence() > inner.identity().sequence());
+
+    let census = f.lanes.nested_restore_census(&outer);
+    assert!(census.scope_current);
+    assert!(!census.execution_busy);
+    assert_eq!(census.newest_nested_execution,
+        Some((newest_dispatch.lane(), newest.identity().sequence(),
+            f.lanes.binding(newest_dispatch.lane()).unwrap())));
+}
+
+#[test]
+fn nested_restore_census_has_no_newer_scope_for_top_parent() {
+    let mut f = Fixture::new();
+    let (route, dispatch) = f.parent(1);
+    let scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+
+    let census = f.lanes.nested_restore_census(&scope);
+    assert!(census.scope_current);
+    assert!(!census.execution_busy);
+    assert_eq!(census.newest_nested_execution, None);
+}
+
+#[test]
+fn nested_restore_census_reports_stale_consumed_scope() {
+    let mut f = Fixture::new();
+    let (route, dispatch) = f.parent(1);
+    let mut scope = f.receiver.suspend_for_nested_execution(
+        route, dispatch, &mut f.lanes, &f.peers, bound,
+    ).unwrap();
+    f.receiver.resume_nested_execution(&mut scope, &mut f.lanes, &f.peers, bound)
+        .unwrap();
+
+    let census = f.lanes.nested_restore_census(&scope);
+    assert!(!census.scope_current);
+    assert!(census.execution_busy);
+    assert_eq!(census.newest_nested_execution, None);
+}
+
 fn child_settlement() -> crate::ExternalSettlement {
     let lanes = ComponentSuspensionLanes::<u64, u32>::new(1, 2);
     let mut receiver = IngressReceiver::new(20, 300, 1).unwrap();
@@ -1247,11 +1302,18 @@ fn nested_scopes_restore_in_lifo_order_across_domains() {
         .receiver
         .suspend_for_nested_execution(second, second_dispatch, &mut f.lanes, &f.peers, bound)
         .unwrap();
+    let outer_identity = outer.identity();
     assert_eq!(
         f.receiver
             .resume_nested_execution(&mut outer, &mut f.lanes, &f.peers, no_query),
         Err(NestedExecutionError::Busy)
     );
+    assert_eq!(outer.identity(), outer_identity);
+    assert!(!outer.is_consumed());
+    let refusal_census = f.lanes.nested_restore_census(&outer);
+    assert!(refusal_census.scope_current);
+    assert_eq!(refusal_census.newest_nested_execution.map(|(_, sequence, _)| sequence),
+        Some(inner.identity().sequence()));
     f.receiver
         .resume_nested_execution(&mut inner, &mut f.lanes, &f.peers, bound)
         .unwrap();
@@ -1262,6 +1324,7 @@ fn nested_scopes_restore_in_lifo_order_across_domains() {
     f.receiver
         .resume_nested_execution(&mut outer, &mut f.lanes, &f.peers, bound)
         .unwrap();
+    assert!(outer.is_consumed());
     assert_eq!(f.lanes.running(), Some(first_dispatch.lane()));
 }
 

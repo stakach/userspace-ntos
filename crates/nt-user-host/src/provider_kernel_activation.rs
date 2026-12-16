@@ -61,6 +61,11 @@ pub struct KernelProviderCaller {
 }
 
 impl KernelProviderCaller {
+    /// Stable table identity for bounded maintenance selection; not execution authority.
+    pub const fn activation_id(self) -> u64 {
+        self.activation
+    }
+
     pub const fn owner(self) -> SuspensionOwner {
         SuspensionOwner {
             provider_domain: self.provider.domain,
@@ -292,6 +297,29 @@ impl<D> KernelProviderActivations<D> {
             .find(|row| row.caller == caller)
             .map(|row| &row.recipient)
             .ok_or(STATUS_INVALID_HANDLE)
+    }
+
+    /// Select one retained recipient for a maintenance pass without allocating or carrying a
+    /// row borrow into its effects. Wrap at the end so an unready row cannot starve later rows.
+    pub fn next_matching_recipient_after(
+        &self,
+        after: u64,
+        matches: impl Fn(&D) -> bool,
+    ) -> Option<KernelProviderCaller> {
+        let mut later = None;
+        let mut wrapped = None;
+        for row in &self.rows {
+            if row.completion.is_some() || !matches(&row.recipient) { continue; }
+            let id = row.caller.activation;
+            if id > after {
+                if later.is_none_or(|selected: KernelProviderCaller| id < selected.activation) {
+                    later = Some(row.caller);
+                }
+            } else if wrapped.is_none_or(|selected: KernelProviderCaller| id < selected.activation) {
+                wrapped = Some(row.caller);
+            }
+        }
+        later.or(wrapped)
     }
 
     /// Update local metadata of an unfinished activation only. Do not hold this borrow across
@@ -623,6 +651,101 @@ impl<D> KernelProviderActivations<D> {
             .progress()
             .validate_attempt(attempt)
             .map_err(|_| STATUS_INVALID_HANDLE)
+    }
+
+    /// A selected wait remains the owner while its resumed provider call yields its own
+    /// inline source terminal. The source has no hosted parent page to restore: only this
+    /// exact Resuming frame and external service token may authorize its receive half.
+    fn validate_resumed_source_frame<C, R, T>(
+        &self,
+        caller: KernelProviderCaller,
+        pm: &ProcessManager,
+        catalog: &ProviderDomainCatalog,
+        lanes: &ComponentSuspensionLanes<C, R, T>,
+        capture: KernelProviderWaitCapture,
+        source_reply: u64,
+        source_token: u64,
+    ) -> Result<(), u32>
+    where
+        C: KernelProviderWaitContinuation,
+    {
+        self.validate_retained(caller, pm, catalog, lanes)?;
+        let lane = caller.dispatch.lane();
+        let frame = lanes
+            .top(lane)
+            .map_err(|_| STATUS_INVALID_HANDLE)?
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        if source_token == 0
+            || capture.caller() != caller
+            || lanes.phase(lane) != Ok(LanePhase::Suspended)
+            || lanes.suspension_count(lane) != Ok(1)
+            || lanes.external_depth(lane) != Ok(1)
+            || lanes.external_top(lane) != Ok(Some(source_token))
+            || caller.current_binding(lanes)?.reply_object != source_reply
+            || frame.key != capture.key()
+            || frame.owner != caller.owner()
+            || frame.continuation.kernel_wait_capture() != Some(capture)
+            || !matches!(frame.phase, SuspensionPhase::Resuming { .. })
+        {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        Ok(())
+    }
+
+    /// Preflight the observed source stop while its exact external service wait is parked.
+    pub fn validate_resumed_source_work<C, R, T>(
+        &mut self,
+        caller: KernelProviderCaller,
+        pm: &ProcessManager,
+        catalog: &ProviderDomainCatalog,
+        lanes: &ComponentSuspensionLanes<C, R, T>,
+        capture: KernelProviderWaitCapture,
+        source_reply: u64,
+        source_token: u64,
+    ) -> Result<(), u32>
+    where
+        C: KernelProviderWaitContinuation,
+        D: KernelProviderWaitRecipient,
+    {
+        use crate::provider_kernel_wait::KernelProviderStoppedOutcome;
+        self.validate_resumed_source_frame(
+            caller, pm, catalog, lanes, capture, source_reply, source_token,
+        )?;
+        let state = self.recipient_mut(caller)?.kernel_wait_state();
+        if state.active_resume() != Some(capture)
+            || state.stopped_outcome() != Ok(KernelProviderStoppedOutcome::SourceWorkYielded)
+        {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        Ok(())
+    }
+
+    /// After claiming the unique receive attempt, the stop is no longer queryable. Verify
+    /// the same selected frame and external token before entering the shared receive path,
+    /// which alone will retire that service wait and make the lane Running again.
+    pub fn validate_resumed_source_attempt<C, R, T>(
+        &mut self,
+        caller: KernelProviderCaller,
+        pm: &ProcessManager,
+        catalog: &ProviderDomainCatalog,
+        lanes: &ComponentSuspensionLanes<C, R, T>,
+        capture: KernelProviderWaitCapture,
+        source_reply: u64,
+        source_token: u64,
+        attempt: &KernelProviderPumpAttempt,
+    ) -> Result<(), u32>
+    where
+        C: KernelProviderWaitContinuation,
+        D: KernelProviderWaitRecipient,
+    {
+        self.validate_resumed_source_frame(
+            caller, pm, catalog, lanes, capture, source_reply, source_token,
+        )?;
+        let state = self.recipient_mut(caller)?.kernel_wait_state();
+        if state.active_resume() != Some(capture) {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        state.progress().validate_attempt(attempt).map_err(|_| STATUS_INVALID_HANDLE)
     }
 
     /// Record only a genuine provider return observed by the authenticated native adapter.

@@ -279,6 +279,75 @@ fn native_true_drain_proof_cannot_override_canonical_ownership() {
     );
 }
 
+fn running_dispatch(lanes: &mut Lanes, owner: &PeerInstallation) -> LaneDispatchIdentity {
+    let lane = owner.route().identity().lane;
+    lanes.lane_mut(lane).unwrap().phase = LanePhase::Idle;
+    lanes.begin_dispatch(lane, 33).unwrap();
+    lanes.active_dispatch_identity(lane).unwrap().unwrap()
+}
+
+#[test]
+fn stopped_dispatch_quarantine_releases_execution_and_retains_its_entire_job() {
+    let (mut lanes, mut peers, mut owner) = prepared();
+    let dispatch = running_dispatch(&mut lanes, &owner);
+    let lane = dispatch.lane();
+    lanes.suspend_running(lane, 33, 73).unwrap();
+    lanes.resume_external(lane, 33, 73).unwrap();
+    let independent = lanes.allocate(LaneBinding {
+        executor_id: 51, receive_endpoint: 52, reply_object: 53,
+    }).unwrap();
+    let idle_epoch = lanes.idle_epoch();
+
+    stopped(&lanes, &mut peers, &mut owner);
+    owner.quarantine_stopped_dispatch(&peers, &mut lanes, dispatch, 33).unwrap();
+
+    assert_eq!(lanes.running(), None);
+    assert_eq!(lanes.phase(lane), Ok(LanePhase::Quarantined));
+    assert_eq!(lanes.active_dispatch_identity(lane), Ok(Some(dispatch)));
+    assert_eq!(lanes.binding(lane).unwrap().reply_object, 33);
+    assert_eq!(lanes.external_depth(lane), Ok(1));
+    assert_eq!(lanes.idle_epoch(), idle_epoch);
+    assert_eq!(lanes.running_transitions().last_clear.unwrap().dispatch_epoch, Some(dispatch.epoch()));
+    assert!(lanes.begin_dispatch(lane, 33).is_err());
+    assert!(lanes.resume_external(lane, 33, 73).is_err());
+    assert!(lanes.finish_dispatch(lane, 33).is_err());
+    assert!(lanes.release(lane, 33).is_err());
+    assert_eq!(
+        owner.prove_retirement_drain(&peers, &lanes, yes),
+        Err(PeerRetirementError::NotDrained)
+    );
+    assert_eq!(peers.resolve(owner.route().badge()), None);
+    assert_eq!(peers.resolve_retiring(owner.route().badge()), Some(owner.route()));
+    lanes.begin_dispatch(independent, 53).unwrap();
+    assert!(owner.quarantine_stopped_dispatch(&peers, &mut lanes, dispatch, 33).is_err());
+    assert_eq!(lanes.running(), Some(independent));
+}
+
+#[test]
+fn stopped_dispatch_quarantine_requires_ack_and_exact_dispatch_and_reply() {
+    for stop_acknowledged in [false, true] {
+        let (mut lanes, mut peers, mut owner) = prepared();
+        let dispatch = running_dispatch(&mut lanes, &owner);
+        let lane = dispatch.lane();
+        owner.begin_retirement(&mut peers, 7, 8, &lanes).unwrap();
+        let stop = owner.retire_effect(&peers, &lanes, |_| {
+            if stop_acknowledged { Ok(()) } else { Err(9u8) }
+        });
+        assert_eq!(stop.is_ok(), stop_acknowledged);
+
+        let stale = LaneDispatchIdentity { lane, epoch: dispatch.epoch() + 1 };
+        assert!(owner.quarantine_stopped_dispatch(&peers, &mut lanes, stale, 33).is_err());
+        assert!(owner.quarantine_stopped_dispatch(&peers, &mut lanes, dispatch, 34).is_err());
+        if !stop_acknowledged {
+            assert!(owner.quarantine_stopped_dispatch(&peers, &mut lanes, dispatch, 33).is_err());
+        }
+        assert_eq!(lanes.running(), Some(lane));
+        assert_eq!(lanes.phase(lane), Ok(LanePhase::Running));
+        assert_eq!(lanes.active_dispatch_identity(lane), Ok(Some(dispatch)));
+        assert!(owner.retire_effect(&peers, &lanes, no_effect).is_err());
+    }
+}
+
 #[test]
 fn retiring_one_domain_preserves_other_routes_and_retention() {
     let (mut lanes, mut peers, mut owner) = prepared();

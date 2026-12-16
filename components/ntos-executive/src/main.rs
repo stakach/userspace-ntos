@@ -32,6 +32,7 @@ pub use serial_records::yield_now;
 mod acpi_platform;
 mod boot_namespace;
 mod boot_progress;
+mod boot_launch_controller;
 pub(crate) use boot_progress::{
     boot_progress_epoch, boot_progress_sealed, note_boot_progress, BootProgress,
 };
@@ -170,6 +171,7 @@ mod file_reference_retirement;
 mod hosted_termination;
 mod parked_reply;
 mod root_reply_park;
+mod native_driver_wall_transfer;
 mod pending_file_caller;
 mod pending_file_create;
 mod pending_file_apc;
@@ -3244,6 +3246,7 @@ const DELAY_TIMER_SOURCE_SECTION_WRITEBACK: u64 = 50;
 const DELAY_TIMER_SOURCE_SECTION_EXTEND: u64 = 51;
 /// A kernel job's scheduler yield whose lane stayed held retries its parent restore (#333).
 const DELAY_TIMER_SOURCE_KERNEL_YIELD_RETRY: u64 = 52;
+const DELAY_TIMER_SOURCE_KERNEL_RESUMED_SOURCE: u64 = 70;
 const DELAY_TIMER_SOURCE_ALPC_TIMEOUT: u64 = 53;
 /// A kept backend pump returned while a row's copy or ACK waited for it (#420).
 const DELAY_TIMER_SOURCE_COMPLETION_RETRY: u64 = 54;
@@ -7702,6 +7705,7 @@ pub(crate) fn census_tick_static(now: u64) {
     io_lifecycle_trace::print_census();
     driver_launch::print_hosted_file_rpc_phase();
     driver_launch::print_hosted_pnp_relation_census();
+    writable_fs::print_system_wal_fold_census();
     driver_launch::print_hosted_video_registry_set_census();
     hosted_pnp_start::print_hosted_video_route_census();
     video_device::print_hosted_video_publication_census();
@@ -18101,6 +18105,8 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
         + subdrain!(29, unsafe { win32k_glue::win32k_startup_restore_wake_due(now_100ns) })
         + subdrain!(29, unsafe {
             service_sec_image::kernel_provider_activation::yield_retry::wake_due(now_100ns) })
+        + subdrain!(29, unsafe {
+            service_sec_image::kernel_provider_activation::resumed_wake_due(now_100ns) })
         + subdrain!(14, cm_key_ownership::wake_due(now_100ns))
         + subdrain!(15, cm_snapshot_ownership::wake_due(now_100ns))
         + subdrain!(16, driver_launch::hosted_file_retry_wake_due(now_100ns))
@@ -24949,10 +24955,17 @@ struct ExecNtHandler {
     /// side effects, and the service loop attaches the live syscall Reply object only when an exact
     /// START IRP remains pending.
     pending_driver_starts: nt_driver_start::PendingOperationTable<PendingDriverStart>,
+    pending_start_driver_loads: alloc::vec::Vec<StartDriverLoadSlot>,
+    boot_launch_controller: boot_launch_controller::BootLaunchController,
+    pending_critical_child_loads: alloc::vec::Vec<service_sec_image::CriticalChildDriverLoadSlot>,
     pnp_start_device_calls: nt_pnp_manager::StartDeviceCallLedger,
     boot_driver_start_reports: BootDriverStartReports,
     native_driver_load_report: NativeDriverLoadReport,
     pending_driver_start_transfer: Option<PendingDriverStartTransfer>,
+    pending_driver_start_entering: bool,
+    /// A native load/unload whose provider stopped keeps its semantic tail and pre-reserved
+    /// root Reply until the syscall tail publishes their exact no-reply owner.
+    pending_native_driver_wall_transfer: Option<native_driver_wall_transfer::PendingNativeDriverWallTransfer>,
     pending_pnp_operations: nt_driver_start::PendingOperationTable<PendingPnpOperation>,
     /// The hung AddDevice that holds the PnP device-action worker for good (#382 S4f). Every
     /// START, rebalance, removal and raw START drive reads it as `PnpDeviceActions`.
@@ -25128,14 +25141,20 @@ struct DriverStartBootstrap {
     reports: BootDriverStartReports,
     /// The PnP device-action worker of these batches; it moves with them into the handler.
     pnp_freeze: Option<HungAddDevice>,
+    launch: boot_launch_controller::BootLaunchController,
 }
 
 impl DriverStartBootstrap {
-    fn with_capacity(capacity: usize) -> Self {
+    fn with_capacity(
+        capacity: usize,
+        plans: [&'static InlineDriverLaunchPlan; 3],
+        object_client: *mut ObjectClient<ObChan<'static>>,
+    ) -> Self {
         Self {
             pending: nt_driver_start::PendingOperationTable::with_capacity(capacity),
             reports: BootDriverStartReports::default(),
             pnp_freeze: None,
+            launch: boot_launch_controller::BootLaunchController::new(plans, object_client),
         }
     }
 }
@@ -25214,176 +25233,6 @@ fn prepare_boot_driver_start(
             None
         };
     Ok(prepared_start)
-}
-
-struct DrivenBootDriverStart {
-    batch: OwnedHostedPnpStartBatch,
-    reservation: nt_driver_start::PendingOperationReservation,
-    predecessors: alloc::vec::Vec<nt_driver_start::PendingOperationReservation>,
-    progress: OwnedHostedPnpStartProgress,
-}
-
-/// Drive callbacks with no mutable borrow of the pending table. The pre-reserved continuation
-/// remains owned by the caller until `publish_boot_driver_start` consumes this result.
-unsafe fn drive_boot_driver_start(
-    dc: &driver_launch::DriverComponent,
-    prepared: PreparedBootDriverStart,
-    options: HostedPnpStartOptions,
-    actions: PnpDeviceActions,
-) -> DrivenBootDriverStart {
-    let PreparedBootDriverStart { owned, reservation, predecessors, dependent_devnodes } = prepared;
-    let mut batch = OwnedHostedPnpStartBatch::new(dc, owned, options);
-    batch.require_bootstrap_bus_pdos(dependent_devnodes);
-    let progress = if predecessors.is_empty() {
-        batch.drive(actions)
-    } else {
-        OwnedHostedPnpStartProgress::AwaitingCompletion
-    };
-    DrivenBootDriverStart { batch, reservation, predecessors, progress }
-}
-
-/// Publish the generation-exact result under its pre-reserved slot. An uncertain START retains
-/// its batch and ownership barrier rather than replaying the native callback.
-fn publish_boot_driver_start(
-    driven: DrivenBootDriverStart,
-    target: BootDriverStartReportTarget,
-    pending: &mut nt_driver_start::PendingOperationTable<PendingDriverStart>,
-    reports: &mut BootDriverStartReports,
-) -> HostedPnpStartReport {
-    let DrivenBootDriverStart { batch, reservation, predecessors, progress } = driven;
-    let report = match progress {
-        OwnedHostedPnpStartProgress::Complete(_) => {
-            pending.cancel(reservation).expect("synchronous boot START lost its continuation reservation");
-            reports.merge(target, batch.report());
-            batch.report()
-        }
-        OwnedHostedPnpStartProgress::AwaitingCompletion => {
-            let report = batch.report();
-            pending.publish(reservation, PendingDriverStart {
-                batch, reservation, bootstrap_predecessors: predecessors,
-                owner: PendingDriverStartOwner::Boot { target, report_published: false },
-                observed_wait_stage: None,
-            }).expect("pending boot START rejected its pre-reserved owner");
-            report
-        }
-        OwnedHostedPnpStartProgress::OwnershipLost(_) => {
-            let report = batch.report();
-            reports.merge(target, batch.report());
-            pending.publish(reservation, PendingDriverStart {
-                batch, reservation, bootstrap_predecessors: predecessors,
-                owner: PendingDriverStartOwner::Boot { target, report_published: true },
-                observed_wait_stage: None,
-            }).expect("indeterminate boot START rejected its barrier owner");
-            report
-        }
-    };
-    report
-}
-
-unsafe fn launch_boot_driver_service(
-    fs: &Fat32,
-    spec: &InlineDriverLaunchSpec,
-    plan: &InlineDriverLaunchPlan,
-    options: HostedPnpStartOptions,
-    driver_starts: &mut DriverStartBootstrap,
-) -> Option<(driver_launch::DriverComponent, HostedPnpStartReport)> {
-    let target = BootDriverStartReportTarget {
-        trace: options.trace,
-        pci: inline_launch_spec_has_pci_devnode(plan.devnodes_for(spec)),
-    };
-    let prepared_start = prepare_boot_driver_start(spec, plan, &mut driver_starts.pending).ok()?;
-    let Ok(dc) = load_driver(
-        fs,
-        spec.image_path.as_bytes(),
-        spec.class,
-        spec.driver_object_path.as_str(),
-        initial_system_driver_caller(),
-    ) else {
-        if let Some(prepared) = prepared_start {
-            driver_starts
-                .pending
-                .cancel(prepared.reservation)
-                .expect("failed boot driver load lost its START reservation");
-        }
-        return None;
-    };
-    let Some(prepared) = prepared_start else {
-        return Some((dc, HostedPnpStartReport::default()));
-    };
-    let actions = PnpDeviceActions::of(&driver_starts.pnp_freeze);
-    let driven = drive_boot_driver_start(&dc, prepared, options, actions);
-    let report = publish_boot_driver_start(driven, target,
-        &mut driver_starts.pending, &mut driver_starts.reports);
-    Some((dc, report))
-}
-
-/// Registry-selected PnP DriverEntry may open another provider device (as BasicDisplay opens
-/// DxgKrnl). Run both Start classes after the live File handler is registered, preserving their
-/// plan order and the exact resource windows that bootstrap published for each devnode.
-unsafe fn launch_live_pnp_plans(
-    handler: *mut ExecNtHandler,
-    plans: &[&InlineDriverLaunchPlan],
-) {
-    if plans.iter().all(|plan| plan.as_slice().is_empty()) { return; }
-    let Some(fs) = exec_fs() else {
-        print_str(b"[driver-launch] live PnP launch has no filesystem\n");
-        return;
-    };
-    for &plan in plans {
-        for spec in plan.as_slice() {
-            print_str(b"[driver-launch] launching live PnP service ");
-            print_str(spec.service_name.as_bytes());
-            print_str(b" path=");
-            print_str(spec.image_path.as_bytes());
-            print_str(b" devnodes=");
-            print_u64(spec.devnode_count as u64);
-            print_str(b"\n");
-            let options = HostedPnpStartOptions::config_pnp();
-            let target = BootDriverStartReportTarget {
-                trace: options.trace,
-                pci: inline_launch_spec_has_pci_devnode(plan.devnodes_for(spec)),
-            };
-            let prepared = match prepare_boot_driver_start(
-                spec, plan, &mut (*handler).pending_driver_starts,
-            ) {
-                Ok(prepared) => prepared,
-                Err(()) => continue,
-            };
-            // No handler field borrow crosses DriverEntry. Nested CREATE uses this live handler.
-            let loaded = load_driver(
-                &fs,
-                spec.image_path.as_bytes(),
-                spec.class,
-                spec.driver_object_path.as_str(),
-                initial_system_driver_caller(),
-            );
-            let Ok(dc) = loaded else {
-                if let Some(prepared) = prepared {
-                    (*handler).pending_driver_starts.cancel(prepared.reservation)
-                        .expect("failed live PnP driver load lost START reservation");
-                }
-                print_str(b"[driver-launch] live PnP load failed service=");
-                print_str(spec.service_name.as_bytes());
-                print_str(b"\n");
-                continue;
-            };
-            let Some(prepared) = prepared else { continue; };
-            let actions = PnpDeviceActions::of(&(*handler).pnp_freeze);
-            let driven = drive_boot_driver_start(&dc, prepared, options, actions);
-            let report = publish_boot_driver_start(
-                driven, target,
-                &mut (*handler).pending_driver_starts,
-                &mut (*handler).boot_driver_start_reports,
-            );
-            print_str(b"[driver-launch] live PnP START attempted/terminal/pending=");
-            print_u64(report.attempted);
-            print_str(b"/");
-            print_u64(report.terminal);
-            print_str(b"/");
-            print_u64(report.pending);
-            print_str(b"\n");
-        }
-    }
 }
 
 fn report_deferred_generic_hardware_checks(
@@ -25641,10 +25490,157 @@ struct PendingPnpSyscallReply {
     reply_cap: u64,
 }
 
-struct PendingDriverStartTransfer {
-    batch: OwnedHostedPnpStartBatch,
-    reservation: nt_driver_start::PendingOperationReservation,
-    request: nt_pnp_manager::StartDeviceRequestIdentity,
+enum PendingDriverStartTransfer {
+    /// The preallocated slot already owns the batch; only selector admission remains.
+    ExistingSlot { slot: usize },
+    Loading {
+        slot: usize,
+        operation: driver_launch::PendingDriverOperation,
+        spec: DriverServiceLaunchSpec,
+        reservation: nt_driver_start::PendingOperationReservation,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+    /// The native operation returned, but cancellation of an unused Reply spare was refused.
+    /// Keep the real terminal and its original Reply until a root transfer can settle it.
+    Terminal {
+        slot: usize,
+        status: u32,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+    CancelTerminal {
+        slot: usize,
+        reservation: nt_driver_start::PendingOperationReservation,
+        batch: Option<OwnedHostedPnpStartBatch>,
+        status: u32,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+    EvidenceMissing {
+        slot: usize,
+        reservation: Option<nt_driver_start::PendingOperationReservation>,
+        batch: OwnedHostedPnpStartBatch,
+        status: u32,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+}
+
+/// A reserved slot cannot be reused by a nested StartDevice while DriverEntry is running.
+enum StartDriverLoadSlot {
+    Vacant,
+    Reserved(alloc::boxed::Box<core::mem::MaybeUninit<PendingStartDriverLoad>>),
+    /// Root redrive temporarily moves the owner out of this same allocation.
+    Driving,
+    Pending(alloc::boxed::Box<PendingStartDriverLoad>),
+}
+
+impl StartDriverLoadSlot {
+    /// Allocate the entire owner cell before native entry; later publication only writes it.
+    fn before_native() -> Option<Self> {
+        let layout = alloc::alloc::Layout::new::<PendingStartDriverLoad>();
+        let ptr = unsafe { alloc::alloc::alloc(layout) };
+        let ptr = core::ptr::NonNull::new(ptr)?;
+        let buffer = unsafe {
+            alloc::boxed::Box::from_raw(ptr.as_ptr().cast::<core::mem::MaybeUninit<PendingStartDriverLoad>>())
+        };
+        Some(Self::Reserved(buffer))
+    }
+
+    fn take_reserved(
+        &mut self,
+    ) -> Option<alloc::boxed::Box<core::mem::MaybeUninit<PendingStartDriverLoad>>> {
+        let state = core::mem::replace(self, Self::Vacant);
+        match state {
+            Self::Reserved(buffer) => Some(buffer),
+            other => { *self = other; None }
+        }
+    }
+
+    /// Write an owner into the exact allocation reserved before native entry.
+    fn from_buffer(
+        buffer: alloc::boxed::Box<core::mem::MaybeUninit<PendingStartDriverLoad>>,
+        owner: PendingStartDriverLoad,
+    ) -> Self {
+        let raw = alloc::boxed::Box::into_raw(buffer);
+        unsafe {
+            raw.write(core::mem::MaybeUninit::new(owner));
+            Self::Pending(alloc::boxed::Box::from_raw(raw.cast::<PendingStartDriverLoad>()))
+        }
+    }
+}
+
+enum PendingStartDriverLoad {
+    BatchDriving {
+        batch: OwnedHostedPnpStartBatch,
+        reservation: nt_driver_start::PendingOperationReservation,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+    /// The table refused the exact publication after native effects; retain the entire
+    /// generation-bound batch rather than dropping it or inventing a replacement slot.
+    Unpublished(Option<PendingDriverStart>),
+    /// Ownership-lost batch still owns its entered native barrier, while the caller has a
+    /// true terminal status. Both owners stay in this one pre-reserved row until publication.
+    BarrierTerminal {
+        pending: Option<PendingDriverStart>,
+        status: u32,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+    CancelTerminal {
+        reservation: nt_driver_start::PendingOperationReservation,
+        batch: Option<OwnedHostedPnpStartBatch>,
+        status: u32,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+    EvidenceMissing {
+        reservation: Option<nt_driver_start::PendingOperationReservation>,
+        batch: OwnedHostedPnpStartBatch,
+        status: u32,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+    /// A typed load API invariant failed. The START reservation and Reply are quarantined;
+    /// no guessed status can be sent to the guest.
+    InvalidLoadOutcome {
+        spec: DriverServiceLaunchSpec,
+        reservation: nt_driver_start::PendingOperationReservation,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+    Loading {
+        operation: driver_launch::PendingDriverOperation,
+        spec: DriverServiceLaunchSpec,
+        reservation: nt_driver_start::PendingOperationReservation,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+    Terminal {
+        status: u32,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+        reply: PendingStartSyscallReply,
+    },
+}
+
+struct PendingStartSyscallReply {
+    slot: usize,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    tcb: u64,
+    thread: nt_process::ThreadLifetime,
+    reply_cap: u64,
+    reply_identity: nt_component_suspension::RootReplyIdentity,
+    replacement: Option<root_reply_park::RootReplyReservation>,
+    receive_detached: bool,
+    send_attempted: bool,
+    send_succeeded: bool,
+    pre_entry_selector_mismatch: bool,
+    abandoned: bool,
+    delivery_retired: bool,
 }
 
 enum PendingDriverStartOwner {
@@ -25653,7 +25649,7 @@ enum PendingDriverStartOwner {
     },
     User {
         request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
-        reply: Option<PendingPnpSyscallReply>,
+        reply: Option<PendingStartSyscallReply>,
     },
     Boot {
         target: BootDriverStartReportTarget,
@@ -29211,6 +29207,674 @@ fn driver_object_route_registered<B: nt_object_client::Backend>(
     driver_bound && dc.drvobj != 0
 }
 
+/// Run the source-built NPFS proof only after the ordered boot provider search has a true
+/// terminal result. A retained DriverEntry never reports provider absence or starts this probe.
+/// The caller must own the serialized root driver/IRP turn and exclusive object-client access.
+/// The proof dispatches native IRPs and acknowledges their exact completions.
+unsafe fn run_npfs_proofs<B: nt_object_client::Backend>(
+    object_client: &mut ObjectClient<B>,
+    dc: &driver_launch::DriverComponent,
+    driver_object_path: &str,
+    passed: &mut u64,
+) {
+    publish_npfs_io_objects(object_client, dc, driver_object_path, passed);
+    // C1 checks: the general dynamic path loaded npfs isolated + ran its DriverEntry.
+    check(
+        b"npfs_driver_entry_entered",
+        (dc.verdict & V_ENTERED) != 0,
+        passed,
+    );
+    check(
+        b"npfs_device_created",
+        (dc.verdict & V_DEVICE) != 0 && driver_launch::driver_has_live_device(dc.driver_id),
+        passed,
+    );
+    check(
+        b"npfs_driver_entry_success",
+        (dc.verdict & V_SUCCESS) != 0,
+        passed,
+    );
+    check(
+        b"npfs_major_function_table",
+        (dc.verdict & V_MJ) != 0,
+        passed,
+    );
+    // Isolation proof: npfs runs in its OWN VSpace (a distinct PML4 cap != the executive's).
+    check(
+        b"npfs_isolated_vspace",
+        dc.pml4 != 0 && dc.pml4 != CAP_INIT_THREAD_VSPACE,
+        passed,
+    );
+    if dc.finished && (dc.verdict & V_MJ) != 0 {
+        // C2 round-trip: dispatch a REAL IRP_MJ_CREATE_NAMED_PIPE (major 1) to the live
+        // component with a private probe pipe (UTF-16 "\ntstest") — exercising npfs's REAL
+        // NpFsdCreateNamedPipe through a real FILE_OBJECT + IO_STACK_LOCATION. Proves the
+        // routing path is real without consuming the live SCM `\ntsvcs` server instance.
+        let name16: [u8; 16] = *b"\\\0n\0t\0s\0t\0e\0s\0t\0";
+        let name_units = [
+            b'\\' as u16,
+            b'n' as u16,
+            b't' as u16,
+            b's' as u16,
+            b't' as u16,
+            b'e' as u16,
+            b's' as u16,
+            b't' as u16,
+        ];
+        let release_test_file = |file_id: u64| {
+            let caller = initial_system_driver_caller();
+            let requestor = with_provider_process_manager(|pm| {
+                pm.reference_native_requestor(caller)
+            });
+            let Ok(requestor) = requestor else { return false };
+            if let Err((_, mut requestor)) =
+                driver_launch::reserve_hosted_file_lifecycle(file_id, caller, requestor)
+            {
+                with_provider_process_manager(|pm| requestor.release(pm))
+                    .expect("boot lifecycle requestor release");
+                return false;
+            }
+            if driver_launch::release_hosted_file(file_id).is_err() {
+                let _ = driver_launch::cancel_hosted_file_lifecycle_reservation(file_id);
+                return false;
+            }
+            for _ in 0..4 {
+                let _ = driver_launch::pump_hosted_file_lifecycle();
+                let _ = driver_launch::pump_hosted_io_completions();
+                if !driver_launch::hosted_file_exists(file_id) {
+                    return true;
+                }
+            }
+            false
+        };
+        let npfs_device_id = driver_launch::device_id_by_name("\\Device\\NamedPipe");
+        let r = npfs_device_id
+            .and_then(|device_id| {
+                driver_launch::allocate_hosted_file(
+                    device_id,
+                    0x001f_01ff,
+                    3,
+                    0,
+                    &name_units,
+                )
+                .ok()
+            })
+            .and_then(|file_id| {
+                match driver_launch::dispatch_hosted_file_create_irp_result_exact(
+                    file_id,
+                    1, /* IRP_MJ_CREATE_NAMED_PIPE */
+                    initial_system_driver_caller(),
+                    CreateParameters {
+                        opened_case_sensitive: false,
+                        desired_access: AccessMask::from_bits_retain(0x001f_01ff),
+                        share_access: ShareAccess::from_bits_retain(3),
+                        create_options: CreateOptions::empty(),
+                        create_disposition: 3, /* FILE_OPEN_IF */
+                        file_attributes: 0,
+                        ea_length: 0,
+                        related_file: None,
+                    },
+                    &name16,
+                ) {
+                    Ok((status, information, _, context)) => {
+                        Some((status, information, file_id, context.unwrap_or(0)))
+                    }
+                    Err(_) => {
+                        let _ = release_test_file(file_id);
+                        None
+                    }
+                }
+            });
+        if let Some((st, info, srv_fid, srv_context)) = r {
+            print_str(
+                b"[npfs-svc] C2 dispatch IRP_MJ_CREATE_NAMED_PIPE(\\ntstest) -> status=0x",
+            );
+            print_hex(st as u32);
+            print_str(b" info=");
+            print_u64(info);
+            print_str(b" fsctx=0x");
+            print_hex(srv_context as u32);
+            print_str(b"\n");
+            check(b"npfs_dispatch_roundtrip", true, passed);
+            // C-a: NpFsdCreateNamedPipe COMPLETED — SUCCESS + FILE_CREATED(2) + a real CCB-backed
+            // FsContext. The VCB prefix-tree/ERESOURCE/security trampolines ran for real.
+            check(
+                b"npfs_create_named_pipe_complete",
+                st == 0 && info == 2 && srv_fid != 0 && srv_context != 0,
+                passed,
+            );
+            // C-a: create-then-CONNECT — a client IRP_MJ_CREATE(\ntstest) must find the FCB via the
+            // real prefix tree and return a connected client-end FILE_OBJECT (proves Insert+Find work).
+            let client_create = npfs_device_id
+                .and_then(|device_id| {
+                    match driver_launch::allocate_hosted_file(
+                        device_id,
+                        0x001f_01ff,
+                        3,
+                        0,
+                        &name_units,
+                    ) {
+                        Ok(file_id) => Some(file_id),
+                        Err(status) => {
+                            print_str(b"[npfs-svc] client File allocation failed status=0x");
+                            print_hex(status);
+                            print_str(b"\n");
+                            None
+                        }
+                    }
+                })
+                .and_then(|file_id| {
+                    match driver_launch::dispatch_hosted_file_create_irp_result_exact(
+                        file_id,
+                        0, /* IRP_MJ_CREATE */
+                        initial_system_driver_caller(),
+                        CreateParameters {
+                            opened_case_sensitive: false,
+                            desired_access: AccessMask::from_bits_retain(0x001f_01ff),
+                            share_access: ShareAccess::from_bits_retain(3),
+                            create_options: CreateOptions::empty(),
+                            create_disposition: 1, /* FILE_OPEN */
+                            file_attributes: 0,
+                            ea_length: 0,
+                            related_file: None,
+                        },
+                        &name16,
+                    ) {
+                        Ok((status, information, _, context)) => {
+                            Some((status, information, file_id, context.unwrap_or(0)))
+                        }
+                        Err(status) => {
+                            print_str(b"[npfs-svc] client CREATE dispatch failed status=0x");
+                            print_hex(status);
+                            print_str(b"\n");
+                            let _ = release_test_file(file_id);
+                            None
+                        }
+                    }
+                });
+            let mut client_lifecycle_ok = false;
+            if let Some((cst, _cinfo, cli_fid, cli_context)) = client_create {
+                print_str(b"[npfs-svc] C-a connect IRP_MJ_CREATE(\\ntstest) -> status=0x");
+                print_hex(cst as u32);
+                print_str(b" fsctx=0x");
+                print_hex(cli_context as u32);
+                print_str(b"\n");
+                check(
+                    b"npfs_client_connect_finds_fcb",
+                    cst == 0 && cli_fid != 0 && cli_context != 0,
+                    passed,
+                );
+                check(
+                    b"npfs_client_server_endpoint_ids_distinct",
+                    cst == 0 && srv_fid != 0 && cli_fid != 0 && srv_fid != cli_fid,
+                    passed,
+                );
+                if cst == 0 && cli_fid != 0 {
+                    let boot_caller = initial_system_driver_caller();
+                    let npfs_dispatch_irp = |major, fsctl, file_id, input: &[u8], output: &mut [u8]| {
+                        driver_launch::npfs_dispatch_irp(major, fsctl, file_id, input, output, boot_caller)
+                    };
+                    let pipe_info = [1u8, 0, 0, 0, 0, 0, 0, 0];
+                    let mut set_out = [];
+                    if let Some((sst, sinfo)) = npfs_dispatch_irp(
+                        6,  /* IRP_MJ_SET_INFORMATION */
+                        23, /* FilePipeInformation */
+                        cli_fid,
+                        &pipe_info,
+                        &mut set_out,
+                    ) {
+                        print_str(b"[npfs-svc] C-b IRP_MJ_SET_INFORMATION(FilePipeInformation) -> status=0x");
+                        print_hex(sst as u32);
+                        print_str(b" info=");
+                        print_u64(sinfo);
+                        print_str(b"\n");
+                        check(
+                            b"npfs_set_pipe_information",
+                            sst == 0 && sinfo == 0,
+                            passed,
+                        );
+                    }
+
+                    // ★ C-c: the CONNECTION DATA PLANE. With a real connected server<->client
+                    // pair (srv_fid + cli_fid on \ntstest), prove REAL cross-end data flow:
+                    // IRP_MJ_WRITE on the SERVER end must land in the CLIENT end's read queue
+                    // (server->client / OUTBOUND), and vice versa. This is the load-bearing
+                    // rpcrt4 Ndr transport (a REAL connection object, not a synthetic mint).
+                    let payload = *b"NDR-PLANE"; // 9 bytes, exact write length
+                    let mut wnone = [];
+                    let srv_write = npfs_dispatch_irp(
+                        4, /* IRP_MJ_WRITE */
+                        0, srv_fid, &payload, &mut wnone,
+                    );
+                    let mut rbuf = [0u8; 16];
+                    let cli_read = npfs_dispatch_irp(
+                        3, /* IRP_MJ_READ */
+                        0,
+                        cli_fid,
+                        &[],
+                        &mut rbuf,
+                    );
+                    let mut s2c_ok = false;
+                    if let (Some((wst, winfo)), Some((rst, rinfo))) = (srv_write, cli_read)
+                    {
+                        print_str(b"[npfs-svc] C-c DATA-PLANE srv-write status=0x");
+                        print_hex(wst as u32);
+                        print_str(b" wrote=");
+                        print_u64(winfo);
+                        print_str(b" | cli-read status=0x");
+                        print_hex(rst as u32);
+                        print_str(b" read=");
+                        print_u64(rinfo);
+                        print_str(b" bytes=");
+                        for &b in rbuf.iter().take(9) {
+                            print_hex(b as u32);
+                        }
+                        print_str(b"\n");
+                        // server->client: client read back exactly what server wrote.
+                        s2c_ok =
+                            wst == 0 && rst == 0 && rinfo == 9 && rbuf[..9] == payload[..9];
+                    }
+                    check(
+                        b"exec_pipe_data_plane_server_to_client",
+                        s2c_ok,
+                        passed,
+                    );
+
+                    // client->server: reverse direction (INBOUND) through the same connection.
+                    let creq = *b"RPC-REQ"; // 7 bytes, exact write length
+                    let mut cwnone = [];
+                    let cli_write = npfs_dispatch_irp(
+                        4, /* IRP_MJ_WRITE */
+                        0,
+                        cli_fid,
+                        &creq,
+                        &mut cwnone,
+                    );
+                    let mut sbuf = [0u8; 16];
+                    let srv_read = npfs_dispatch_irp(
+                        3, /* IRP_MJ_READ */
+                        0,
+                        srv_fid,
+                        &[],
+                        &mut sbuf,
+                    );
+                    let mut c2s_ok = false;
+                    if let (Some((wst2, _)), Some((rst2, rinfo2))) = (cli_write, srv_read) {
+                        c2s_ok =
+                            wst2 == 0 && rst2 == 0 && rinfo2 == 7 && sbuf[..7] == creq[..7];
+                    }
+                    check(
+                        b"exec_pipe_data_plane_client_to_server",
+                        c2s_ok,
+                        passed,
+                    );
+
+                    // ★ C-d: a REAL flush-behind-queued-write that npfs PENDS. NpCommonFlushBuffers
+                    // (npfs/flushbuf.c) inspects the pipe end's DataQueue: a FLUSH on the SERVER end
+                    // checks DataQueue[OUTBOUND], on the CLIENT end DataQueue[INBOUND]. If that queue
+                    // is in state WriteEntries (queued write data no reader has drained yet), the
+                    // flush IRP is QUEUED behind the writes (NpAddDataQueueEntry) → STATUS_PENDING;
+                    // an empty queue returns SUCCESS synchronously. So: WRITE a payload onto one end
+                    // (it sits in that end's write queue — no matching read yet), then FLUSH the SAME
+                    // end BEFORE draining → npfs genuinely returns 0x103. Do it in BOTH directions so
+                    // a real flush pends TWICE, then drain the queues (the matching reads) to complete
+                    // the pended flush IRPs. This is the real npfs write-blocks-flush semantics, driven
+                    // through the isolated npfs.sys IRP path — not a modeled shortcut.
+                    let mut fnone = [];
+                    // Direction 1 — server end: queue an OUTBOUND write, flush before the client reads.
+                    let _ = npfs_dispatch_irp(
+                        4, /* WRITE */
+                        0, srv_fid, b"FLUSH-A", &mut fnone,
+                    );
+                    let mut fout1 = [];
+                    let srv_flush = driver_launch::npfs_dispatch_irp_exact(
+                        9, /* IRP_MJ_FLUSH_BUFFERS */
+                        0,
+                        srv_fid,
+                        &[],
+                        &mut fout1,
+                        boot_caller,
+                    );
+                    let srv_flush_pended = matches!(
+                        srv_flush,
+                        Some((st, _, irp_id))
+                            if st as u32 == 0x0000_0103 && irp_id != 0
+                    );
+                    if srv_flush_pended {
+                        NT_FLUSH_BUFFERS_FILE_PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // Drain direction 1 (the client read completes the queued write + the pended flush).
+                    let mut fdrain1 = [0u8; 16];
+                    let _ =
+                        npfs_dispatch_irp(3 /* READ */, 0, cli_fid, &[], &mut fdrain1);
+                    let srv_flush_delivered = srv_flush
+                        .and_then(|(_, _, irp_id)| {
+                            driver_launch::copy_completed_irp(irp_id, false)
+                                .map(|completion| (irp_id, completion))
+                        })
+                        .is_some_and(|(irp_id, (st, info, bytes))| {
+                            st == 0
+                                && info == 0
+                                && bytes.is_empty()
+                                && driver_launch::acknowledge_completed_irp(irp_id).is_ok()
+                        });
+
+                    // Direction 2 — client end: queue an INBOUND write, flush before the server reads.
+                    let _ = npfs_dispatch_irp(
+                        4, /* WRITE */
+                        0, cli_fid, b"FLUSH-B", &mut fnone,
+                    );
+                    let mut fout2 = [];
+                    let cli_flush = driver_launch::npfs_dispatch_irp_exact(
+                        9, /* IRP_MJ_FLUSH_BUFFERS */
+                        0,
+                        cli_fid,
+                        &[],
+                        &mut fout2,
+                        boot_caller,
+                    );
+                    let cli_flush_pended = matches!(
+                        cli_flush,
+                        Some((st, _, irp_id))
+                            if st as u32 == 0x0000_0103 && irp_id != 0
+                    );
+                    if cli_flush_pended {
+                        NT_FLUSH_BUFFERS_FILE_PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let mut fdrain2 = [0u8; 16];
+                    let _ =
+                        npfs_dispatch_irp(3 /* READ */, 0, srv_fid, &[], &mut fdrain2);
+                    let cli_flush_delivered = cli_flush
+                        .and_then(|(_, _, irp_id)| {
+                            driver_launch::copy_completed_irp(irp_id, false)
+                                .map(|completion| (irp_id, completion))
+                        })
+                        .is_some_and(|(irp_id, (st, info, bytes))| {
+                            st == 0
+                                && info == 0
+                                && bytes.is_empty()
+                                && driver_launch::acknowledge_completed_irp(irp_id).is_ok()
+                        });
+
+                    print_str(b"[npfs-svc] C-d FLUSH-PENDING srv_pended=");
+                    print_u64(srv_flush_pended as u64);
+                    print_str(b" cli_pended=");
+                    print_u64(cli_flush_pended as u64);
+                    print_str(b" exact-delivery=");
+                    print_u64((srv_flush_delivered && cli_flush_delivered) as u64);
+                    print_str(b" pend_count=");
+                    print_u64(NT_FLUSH_BUFFERS_FILE_PENDING_COUNT.load(Ordering::Relaxed));
+                    print_str(b"\n");
+                    check(
+                        b"exec_npfs_flush_pending_exact_completion",
+                        srv_flush_pended
+                            && cli_flush_pended
+                            && srv_flush_delivered
+                            && cli_flush_delivered,
+                        passed,
+                    );
+
+                    // ★ C-e: TWO CONCURRENT IRPs ON ONE FILE_OBJECT — the ordinary rpcrt4
+                    // server shape, and the exact shape that used to HANG the hosted
+                    // npfs.sys. `RPCRT4_io_thread` keeps a READ pending on the connection
+                    // while `RPCRT4_worker_thread` WRITES the response on the SAME handle.
+                    // Drive precisely that here and assert the BYTES both ways:
+                    //   1. the server end issues a READ npfs must PEND (inbound queue empty),
+                    //   2. with that read still outstanding, the server end WRITES a 48-byte
+                    //      response — the second live IRP on the same FILE_OBJECT,
+                    //   3. the client reads exactly those 48 bytes,
+                    //   4. the client writes, which COMPLETES the server's still-pending read
+                    //      (npfs' `NpWriteDataQueue` → `IofCompleteRequest`) and the delivered
+                    //      payload must be byte-exact in the completion stash.
+                    let srv_projection = driver_launch::capture_file_projection_identity(srv_fid);
+                    let cli_projection = driver_launch::capture_file_projection_identity(cli_fid);
+                    let projection_is_current = || {
+                        srv_projection.is_some_and(driver_launch::file_projection_identity_is_current)
+                            && cli_projection.is_some_and(driver_launch::file_projection_identity_is_current)
+                    };
+                    let projection_before = projection_is_current()
+                        && matches!((srv_projection, cli_projection), (Some(server), Some(client))
+                            if server.file_id() != client.file_id()
+                                && server.address() != client.address());
+                    let mut pend_out = [0u8; 64];
+                    let srv_pending = driver_launch::npfs_dispatch_irp_exact(
+                        3, /* READ */
+                        0,
+                        srv_fid,
+                        &[],
+                        &mut pend_out,
+                        boot_caller,
+                    );
+                    let srv_read_pended = matches!(
+                        srv_pending,
+                        Some((st, _, irp_id)) if st as u32 == 0x0000_0103 && irp_id != 0
+                    );
+                    let projection_pending = projection_is_current();
+                    let mut response = [0u8; 48];
+                    for (i, slot) in response.iter_mut().enumerate() {
+                        *slot = 0x40u8.wrapping_add(i as u8);
+                    }
+                    let mut cnone = [];
+                    let concur_write = npfs_dispatch_irp(
+                        4, /* WRITE */
+                        0, srv_fid, &response, &mut cnone,
+                    );
+                    let projection_write = projection_is_current();
+                    let mut resp_in = [0u8; 64];
+                    let concur_read =
+                        npfs_dispatch_irp(3 /* READ */, 0, cli_fid, &[], &mut resp_in);
+                    let response_ok = matches!(concur_write, Some((0, 48)))
+                        && matches!(concur_read, Some((0, 48)))
+                        && resp_in[..48] == response[..48];
+                    let projection_read = projection_is_current();
+                    // Now wake the server's STILL-pending read from the other end.
+                    let wake = *b"WAKE-PENDING-READ";
+                    let cli_wake = npfs_dispatch_irp(
+                        4, /* WRITE */
+                        0, cli_fid, &wake, &mut cnone,
+                    );
+                    let stash = srv_pending.and_then(|(_, _, irp_id)| {
+                        driver_launch::copy_completed_irp(irp_id, true)
+                    });
+                    let stash_acked = srv_pending
+                        .map(|(_, _, irp_id)| {
+                            driver_launch::acknowledge_completed_irp(irp_id).is_ok()
+                        })
+                        .unwrap_or(false);
+                    let projection_acked = projection_is_current();
+                    let pending_delivered = match &stash {
+                        Some((st, info, bytes)) => {
+                            *st == 0
+                                && *info == wake.len() as u64
+                                && bytes.len() == wake.len()
+                                && bytes[..] == wake[..]
+                        }
+                        None => false,
+                    };
+                    print_str(b"[npfs-svc] C-e CONCURRENT-IRP pended=");
+                    print_u64(srv_read_pended as u64);
+                    print_str(b" response_ok=");
+                    print_u64(response_ok as u64);
+                    print_str(b" wake_written=");
+                    print_u64(matches!(cli_wake, Some((0, _))) as u64);
+                    print_str(b" pending_delivered=");
+                    print_u64(pending_delivered as u64);
+                    print_str(b" fo_reused=");
+                    print_u64(driver_launch::FSD_FO_REUSED.load(Ordering::Relaxed));
+                    print_str(b"\n");
+                    // A pending read AND a write on ONE FILE_OBJECT both complete with the
+                    // right bytes, their completion was acknowledged, and the
+                    // write actually reused the open's FILE_OBJECT rather than a fresh one.
+                    check(
+                        b"exec_npfs_concurrent_irp_read_and_write",
+                        srv_read_pended
+                            && response_ok
+                            && pending_delivered
+                            && stash_acked
+                            && driver_launch::FSD_FO_REUSED.load(Ordering::Relaxed) >= 4,
+                        passed,
+                    );
+
+                    // C-f observes canonical binding generations, not NPFS-private pointers.
+                    // No publication lease is added to make the tested lifetime survive.
+                    print_str(b"[npfs-svc] C-f FO-LIFETIME canonical-before=");
+                    print_u64(projection_before as u64);
+                    print_str(b" pending=");
+                    print_u64(projection_pending as u64);
+                    print_str(b" write=");
+                    print_u64(projection_write as u64);
+                    print_str(b" read=");
+                    print_u64(projection_read as u64);
+                    print_str(b" acknowledged=");
+                    print_u64(projection_acked as u64);
+                    print_str(b"\n");
+                    check(
+                        b"exec_npfs_file_object_lifetime",
+                        projection_before
+                            && projection_pending
+                            && projection_write
+                            && projection_read
+                            && projection_acked
+                            && srv_read_pended
+                            && response_ok
+                            && pending_delivered
+                            && stash_acked,
+                        passed,
+                    );
+
+                    // ★ C-h: the rpcrt4 HEADER-THEN-BODY shape — a 48-byte write against a
+                    // SMALLER (16-byte) pending read. This is byte-for-byte the shape the LSA
+                    // self-RPC response takes (`rpcrt4_conn_np_read` reads the 16-byte PDU
+                    // header first, so the reader's queued entry is 16 bytes while the server
+                    // writes the whole 48-byte response), and it is the dispatch that used to
+                    // never return from npfs. npfs must complete the reader with
+                    // STATUS_BUFFER_OVERFLOW + 16 bytes and queue the 32-byte remainder.
+                    let mut hdr_in = [0u8; 16];
+                    let hdr_pend = driver_launch::npfs_dispatch_irp_exact(
+                        3,
+                        /* READ */ 0,
+                        cli_fid,
+                        &[],
+                        &mut hdr_in,
+                        boot_caller,
+                    );
+                    let hdr_pended = matches!(
+                        hdr_pend,
+                        Some((st, _, irp_id)) if st as u32 == 0x0000_0103 && irp_id != 0
+                    );
+                    print_str(b"[npfs-svc] C-h HDR-READ pended=");
+                    print_u64(hdr_pended as u64);
+                    print_str(b" -> now writing 48 over a 16-byte pending read\n");
+                    let body_write = npfs_dispatch_irp(
+                        4, /* WRITE */
+                        0, srv_fid, &response, &mut cnone,
+                    );
+                    let hdr_stash = hdr_pend.and_then(|(_, _, irp_id)| {
+                        driver_launch::copy_completed_irp(irp_id, true)
+                    });
+                    let hdr_stash_acked = hdr_pend
+                        .map(|(_, _, irp_id)| {
+                            driver_launch::acknowledge_completed_irp(irp_id).is_ok()
+                        })
+                        .unwrap_or(false);
+                    let hdr_ok = match &hdr_stash {
+                        Some((st, info, bytes)) => {
+                            *st == 0x8000_0005
+                                && *info == 16
+                                && bytes.len() == 16
+                                && bytes[..] == response[..16]
+                        }
+                        None => false,
+                    };
+                    // The remaining 32 bytes stay queued; drain them with a second read.
+                    let mut rest_in = [0u8; 64];
+                    let rest_read =
+                        npfs_dispatch_irp(3 /* READ */, 0, cli_fid, &[], &mut rest_in);
+                    let rest_ok = matches!(rest_read, Some((0, 32)))
+                        && rest_in[..32] == response[16..48];
+                    print_str(b"[npfs-svc] C-h SPLIT-WRITE write=");
+                    print_hex(match body_write {
+                        Some((st, _)) => st as u32,
+                        None => 0xFFFF_FFFF,
+                    });
+                    print_str(b" hdr_ok=");
+                    print_u64(hdr_ok as u64);
+                    print_str(b" rest_ok=");
+                    print_u64(rest_ok as u64);
+                    print_str(b"\n");
+                    check(
+                        b"exec_npfs_write_split_across_pending_read",
+                        hdr_pended
+                            && body_write.is_some()
+                            && hdr_ok
+                            && hdr_stash_acked
+                            && rest_ok,
+                        passed,
+                    );
+
+                    // ★ C-i: THE RESULT A DISPATCH RETURNS IS ITS OWN — the behavioural leg
+                    // of `exec_irp_transport_call_bound`. Run three IRPs whose results are
+                    // mutually DISTINGUISHABLE: (1) queue an 11-byte payload the client has
+                    // not read, (2) a SET_INFORMATION whose completion is (0, 0), (3) a READ
+                    // whose completion is (0, 11, payload). Under the old Send/Recv transport
+                    // a `done` queued for an earlier cycle could satisfy the pump's Recv, so
+                    // the READ could return the SET's (0, 0); a fault injector had to
+                    // manufacture that slip to prove the sequence handshake caught it. Under
+                    // the `Call` transport the component is BlockedOnReply between its Call
+                    // and our reply, so it cannot publish a second completion at all — the
+                    // misordering is unrepresentable and needs no injector, only this proof
+                    // that each completion is the one its own request provoked.
+                    let slip_payload = *b"PHASE-SLIP!";
+                    let mut snone = [];
+                    let slip_write = npfs_dispatch_irp(
+                        4, /* WRITE */
+                        0,
+                        srv_fid,
+                        &slip_payload,
+                        &mut snone,
+                    );
+                    let mut set_out2 = [];
+                    let slip_set = npfs_dispatch_irp(
+                        6,  /* IRP_MJ_SET_INFORMATION */
+                        23, /* FilePipeInformation */
+                        cli_fid,
+                        &[1u8, 0, 0, 0, 0, 0, 0, 0],
+                        &mut set_out2,
+                    );
+                    let mut slip_in = [0u8; 32];
+                    let slip_read =
+                        npfs_dispatch_irp(3 /* READ */, 0, cli_fid, &[], &mut slip_in);
+                    let slip_ok = matches!(slip_write, Some((0, 11)))
+                        && matches!(slip_set, Some((0, 0)))
+                        && matches!(slip_read, Some((0, 11)))
+                        && slip_in[..11] == slip_payload[..];
+                    TRANSPORT_IRP_ROUNDTRIP.store(slip_ok, Ordering::Relaxed);
+                    print_str(b"[npfs-svc] C-i per-request completions distinct: read=");
+                    print_hex(match slip_read {
+                        Some((st, _)) => st as u32,
+                        None => 0xFFFF_FFFF,
+                    });
+                    print_str(b" info=");
+                    print_u64(match slip_read {
+                        Some((_, n)) => n,
+                        None => 0,
+                    });
+                    print_str(b" bytes_ok=");
+                    print_u64((slip_in[..11] == slip_payload[..]) as u64);
+                    print_str(b"\n");
+                }
+                client_lifecycle_ok = release_test_file(cli_fid);
+            }
+            let server_lifecycle_ok = release_test_file(srv_fid);
+            check(
+                b"exec_npfs_canonical_file_lifecycle",
+                client_lifecycle_ok && server_lifecycle_ok,
+                passed,
+            );
+        }
+    }
+}
+
 fn park() -> ! {
     loop {
         yield_now();
@@ -31825,6 +32489,8 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
         .count();
     let mut driver_start_bootstrap = DriverStartBootstrap::with_capacity(
         PENDING_DRIVER_LOAD_INITIAL_CAPACITY.saturating_add(replyless_device_service_count),
+        [system_boot_driver_plan, config_pnp_plan, config_demand_pnp_plan],
+        &mut *c as *mut ObjectClient<ObChan<'static>>,
     );
     let scm_service_selection = system_hive_service_selection_report(
         &auto_win32_service_snapshot,
@@ -32006,60 +32672,13 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
     // stack is being activated. The named-pipe provider is discovered by the DEVICE_OBJECT it
     // publishes, not by a compiled-in service or image name.
     if let Some(fs) = exec_fs() {
-        let mut named_pipe_provider = None;
-        let mut remaining_boot_services = system_boot_driver_plan.as_slice().iter();
-        for spec in remaining_boot_services.by_ref() {
-            let spec_devnodes = system_boot_driver_plan.devnodes_for(spec);
-            if driver_launch::driver_id_by_name(spec.driver_object_path.as_str()).is_some() {
-                print_str(b"[driver-launch] boot/system service already loaded ");
-                print_str(spec.service_name.as_bytes());
-                print_str(b"\n");
-                continue;
-            }
-            print_str(b"[driver-launch] launching boot/system service ");
-            print_str(spec.service_name.as_bytes());
-            print_str(b" path=");
-            print_str(spec.image_path.as_bytes());
-            if spec.devnode_count != 0 {
-                print_str(b" devnodes=");
-                print_u64(spec.devnode_count as u64);
-                if let Some(first) = spec_devnodes.first() {
-                    print_str(b" first=");
-                    print_str(first.instance_id.as_bytes());
-                }
-            }
-            print_str(b"\n");
-            if let Some((dc, _)) = launch_boot_driver_service(
-                &fs,
-                spec,
-                system_boot_driver_plan,
-                HostedPnpStartOptions::boot_service(),
-                &mut driver_start_bootstrap,
-            ) {
-                let named_pipe_device = c
-                    .query_object("\\Device\\NamedPipe", true)
-                    .ok()
-                    .is_some_and(|info| {
-                        info.route_kind == 2
-                            && info.owner_component == driver_launch::IO_MANAGER_COMPONENT_ID
-                            && driver_launch::device_owned_by_driver(
-                                info.owner_local_id,
-                                dc.driver_id,
-                            )
-                    });
-                if named_pipe_device {
-                    named_pipe_provider = Some((dc, spec.driver_object_path));
-                    break;
-                }
-                print_str(b"[driver-launch] service ");
-                print_str(spec.service_name.as_bytes());
-                print_str(b" did not own \\Device\\NamedPipe\n");
-            } else {
-                print_str(b"[driver-launch] boot/system service ");
-                print_str(spec.service_name.as_bytes());
-                print_str(b" load failed\n");
-            }
-        }
+        // Admit boot services in imported order. A retained DriverEntry keeps its exact
+        // provider-search cursor and START reservation in the controller.
+        let _ = driver_start_bootstrap.launch.drive(
+            &mut driver_start_bootstrap.pending,
+            false,
+            false,
+        );
         let (mounted_volume_ingress_ok, mounted_volume_attribute_ok) = mounted_volume_device_id
             .map(|device_id| mounted_volume_ingress_probe::run(device_id))
             .unwrap_or((false, false));
@@ -32107,690 +32726,13 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
             mounted_copy_up_ok,
             &mut passed,
         );
-        if let Some((dc, driver_object_path)) = named_pipe_provider {
-            publish_npfs_io_objects(&mut *c, &dc, driver_object_path.as_str(), &mut passed);
-            // C1 checks: the general dynamic path loaded npfs isolated + ran its DriverEntry.
-            check(
-                b"npfs_driver_entry_entered",
-                (dc.verdict & V_ENTERED) != 0,
-                &mut passed,
-            );
-            check(
-                b"npfs_device_created",
-                (dc.verdict & V_DEVICE) != 0 && driver_launch::driver_has_live_device(dc.driver_id),
-                &mut passed,
-            );
-            check(
-                b"npfs_driver_entry_success",
-                (dc.verdict & V_SUCCESS) != 0,
-                &mut passed,
-            );
-            check(
-                b"npfs_major_function_table",
-                (dc.verdict & V_MJ) != 0,
-                &mut passed,
-            );
-            // Isolation proof: npfs runs in its OWN VSpace (a distinct PML4 cap != the executive's).
-            check(
-                b"npfs_isolated_vspace",
-                dc.pml4 != 0 && dc.pml4 != CAP_INIT_THREAD_VSPACE,
-                &mut passed,
-            );
-            if dc.finished && (dc.verdict & V_MJ) != 0 {
-                // C2 round-trip: dispatch a REAL IRP_MJ_CREATE_NAMED_PIPE (major 1) to the live
-                // component with a private probe pipe (UTF-16 "\ntstest") — exercising npfs's REAL
-                // NpFsdCreateNamedPipe through a real FILE_OBJECT + IO_STACK_LOCATION. Proves the
-                // routing path is real without consuming the live SCM `\ntsvcs` server instance.
-                let name16: [u8; 16] = *b"\\\0n\0t\0s\0t\0e\0s\0t\0";
-                let name_units = [
-                    b'\\' as u16,
-                    b'n' as u16,
-                    b't' as u16,
-                    b's' as u16,
-                    b't' as u16,
-                    b'e' as u16,
-                    b's' as u16,
-                    b't' as u16,
-                ];
-                let release_test_file = |file_id: u64| {
-                    let caller = initial_system_driver_caller();
-                    let requestor = with_provider_process_manager(|pm| {
-                        pm.reference_native_requestor(caller)
-                    });
-                    let Ok(requestor) = requestor else { return false };
-                    if let Err((_, mut requestor)) =
-                        driver_launch::reserve_hosted_file_lifecycle(file_id, caller, requestor)
-                    {
-                        with_provider_process_manager(|pm| requestor.release(pm))
-                            .expect("boot lifecycle requestor release");
-                        return false;
-                    }
-                    if driver_launch::release_hosted_file(file_id).is_err() {
-                        let _ = driver_launch::cancel_hosted_file_lifecycle_reservation(file_id);
-                        return false;
-                    }
-                    for _ in 0..4 {
-                        let _ = driver_launch::pump_hosted_file_lifecycle();
-                        let _ = driver_launch::pump_hosted_io_completions();
-                        if !driver_launch::hosted_file_exists(file_id) {
-                            return true;
-                        }
-                    }
-                    false
-                };
-                let npfs_device_id = driver_launch::device_id_by_name("\\Device\\NamedPipe");
-                let r = npfs_device_id
-                    .and_then(|device_id| {
-                        driver_launch::allocate_hosted_file(
-                            device_id,
-                            0x001f_01ff,
-                            3,
-                            0,
-                            &name_units,
-                        )
-                        .ok()
-                    })
-                    .and_then(|file_id| {
-                        match driver_launch::dispatch_hosted_file_create_irp_result_exact(
-                            file_id,
-                            1, /* IRP_MJ_CREATE_NAMED_PIPE */
-                            initial_system_driver_caller(),
-                            CreateParameters {
-                                opened_case_sensitive: false,
-                                desired_access: AccessMask::from_bits_retain(0x001f_01ff),
-                                share_access: ShareAccess::from_bits_retain(3),
-                                create_options: CreateOptions::empty(),
-                                create_disposition: 3, /* FILE_OPEN_IF */
-                                file_attributes: 0,
-                                ea_length: 0,
-                                related_file: None,
-                            },
-                            &name16,
-                        ) {
-                            Ok((status, information, _, context)) => {
-                                Some((status, information, file_id, context.unwrap_or(0)))
-                            }
-                            Err(_) => {
-                                let _ = release_test_file(file_id);
-                                None
-                            }
-                        }
-                    });
-                if let Some((st, info, srv_fid, srv_context)) = r {
-                    print_str(
-                        b"[npfs-svc] C2 dispatch IRP_MJ_CREATE_NAMED_PIPE(\\ntstest) -> status=0x",
-                    );
-                    print_hex(st as u32);
-                    print_str(b" info=");
-                    print_u64(info);
-                    print_str(b" fsctx=0x");
-                    print_hex(srv_context as u32);
-                    print_str(b"\n");
-                    check(b"npfs_dispatch_roundtrip", true, &mut passed);
-                    // C-a: NpFsdCreateNamedPipe COMPLETED — SUCCESS + FILE_CREATED(2) + a real CCB-backed
-                    // FsContext. The VCB prefix-tree/ERESOURCE/security trampolines ran for real.
-                    check(
-                        b"npfs_create_named_pipe_complete",
-                        st == 0 && info == 2 && srv_fid != 0 && srv_context != 0,
-                        &mut passed,
-                    );
-                    // C-a: create-then-CONNECT — a client IRP_MJ_CREATE(\ntstest) must find the FCB via the
-                    // real prefix tree and return a connected client-end FILE_OBJECT (proves Insert+Find work).
-                    let client_create = npfs_device_id
-                        .and_then(|device_id| {
-                            match driver_launch::allocate_hosted_file(
-                                device_id,
-                                0x001f_01ff,
-                                3,
-                                0,
-                                &name_units,
-                            ) {
-                                Ok(file_id) => Some(file_id),
-                                Err(status) => {
-                                    print_str(b"[npfs-svc] client File allocation failed status=0x");
-                                    print_hex(status);
-                                    print_str(b"\n");
-                                    None
-                                }
-                            }
-                        })
-                        .and_then(|file_id| {
-                            match driver_launch::dispatch_hosted_file_create_irp_result_exact(
-                                file_id,
-                                0, /* IRP_MJ_CREATE */
-                                initial_system_driver_caller(),
-                                CreateParameters {
-                                    opened_case_sensitive: false,
-                                    desired_access: AccessMask::from_bits_retain(0x001f_01ff),
-                                    share_access: ShareAccess::from_bits_retain(3),
-                                    create_options: CreateOptions::empty(),
-                                    create_disposition: 1, /* FILE_OPEN */
-                                    file_attributes: 0,
-                                    ea_length: 0,
-                                    related_file: None,
-                                },
-                                &name16,
-                            ) {
-                                Ok((status, information, _, context)) => {
-                                    Some((status, information, file_id, context.unwrap_or(0)))
-                                }
-                                Err(status) => {
-                                    print_str(b"[npfs-svc] client CREATE dispatch failed status=0x");
-                                    print_hex(status);
-                                    print_str(b"\n");
-                                    let _ = release_test_file(file_id);
-                                    None
-                                }
-                            }
-                        });
-                    let mut client_lifecycle_ok = false;
-                    if let Some((cst, _cinfo, cli_fid, cli_context)) = client_create {
-                        print_str(b"[npfs-svc] C-a connect IRP_MJ_CREATE(\\ntstest) -> status=0x");
-                        print_hex(cst as u32);
-                        print_str(b" fsctx=0x");
-                        print_hex(cli_context as u32);
-                        print_str(b"\n");
-                        check(
-                            b"npfs_client_connect_finds_fcb",
-                            cst == 0 && cli_fid != 0 && cli_context != 0,
-                            &mut passed,
-                        );
-                        check(
-                            b"npfs_client_server_endpoint_ids_distinct",
-                            cst == 0 && srv_fid != 0 && cli_fid != 0 && srv_fid != cli_fid,
-                            &mut passed,
-                        );
-                        if cst == 0 && cli_fid != 0 {
-                            let boot_caller = initial_system_driver_caller();
-                            let npfs_dispatch_irp = |major, fsctl, file_id, input: &[u8], output: &mut [u8]| {
-                                driver_launch::npfs_dispatch_irp(major, fsctl, file_id, input, output, boot_caller)
-                            };
-                            let pipe_info = [1u8, 0, 0, 0, 0, 0, 0, 0];
-                            let mut set_out = [];
-                            if let Some((sst, sinfo)) = npfs_dispatch_irp(
-                                6,  /* IRP_MJ_SET_INFORMATION */
-                                23, /* FilePipeInformation */
-                                cli_fid,
-                                &pipe_info,
-                                &mut set_out,
-                            ) {
-                                print_str(b"[npfs-svc] C-b IRP_MJ_SET_INFORMATION(FilePipeInformation) -> status=0x");
-                                print_hex(sst as u32);
-                                print_str(b" info=");
-                                print_u64(sinfo);
-                                print_str(b"\n");
-                                check(
-                                    b"npfs_set_pipe_information",
-                                    sst == 0 && sinfo == 0,
-                                    &mut passed,
-                                );
-                            }
-
-                            // ★ C-c: the CONNECTION DATA PLANE. With a real connected server<->client
-                            // pair (srv_fid + cli_fid on \ntstest), prove REAL cross-end data flow:
-                            // IRP_MJ_WRITE on the SERVER end must land in the CLIENT end's read queue
-                            // (server->client / OUTBOUND), and vice versa. This is the load-bearing
-                            // rpcrt4 Ndr transport (a REAL connection object, not a synthetic mint).
-                            let payload = *b"NDR-PLANE"; // 9 bytes, exact write length
-                            let mut wnone = [];
-                            let srv_write = npfs_dispatch_irp(
-                                4, /* IRP_MJ_WRITE */
-                                0, srv_fid, &payload, &mut wnone,
-                            );
-                            let mut rbuf = [0u8; 16];
-                            let cli_read = npfs_dispatch_irp(
-                                3, /* IRP_MJ_READ */
-                                0,
-                                cli_fid,
-                                &[],
-                                &mut rbuf,
-                            );
-                            let mut s2c_ok = false;
-                            if let (Some((wst, winfo)), Some((rst, rinfo))) = (srv_write, cli_read)
-                            {
-                                print_str(b"[npfs-svc] C-c DATA-PLANE srv-write status=0x");
-                                print_hex(wst as u32);
-                                print_str(b" wrote=");
-                                print_u64(winfo);
-                                print_str(b" | cli-read status=0x");
-                                print_hex(rst as u32);
-                                print_str(b" read=");
-                                print_u64(rinfo);
-                                print_str(b" bytes=");
-                                for &b in rbuf.iter().take(9) {
-                                    print_hex(b as u32);
-                                }
-                                print_str(b"\n");
-                                // server->client: client read back exactly what server wrote.
-                                s2c_ok =
-                                    wst == 0 && rst == 0 && rinfo == 9 && rbuf[..9] == payload[..9];
-                            }
-                            check(
-                                b"exec_pipe_data_plane_server_to_client",
-                                s2c_ok,
-                                &mut passed,
-                            );
-
-                            // client->server: reverse direction (INBOUND) through the same connection.
-                            let creq = *b"RPC-REQ"; // 7 bytes, exact write length
-                            let mut cwnone = [];
-                            let cli_write = npfs_dispatch_irp(
-                                4, /* IRP_MJ_WRITE */
-                                0,
-                                cli_fid,
-                                &creq,
-                                &mut cwnone,
-                            );
-                            let mut sbuf = [0u8; 16];
-                            let srv_read = npfs_dispatch_irp(
-                                3, /* IRP_MJ_READ */
-                                0,
-                                srv_fid,
-                                &[],
-                                &mut sbuf,
-                            );
-                            let mut c2s_ok = false;
-                            if let (Some((wst2, _)), Some((rst2, rinfo2))) = (cli_write, srv_read) {
-                                c2s_ok =
-                                    wst2 == 0 && rst2 == 0 && rinfo2 == 7 && sbuf[..7] == creq[..7];
-                            }
-                            check(
-                                b"exec_pipe_data_plane_client_to_server",
-                                c2s_ok,
-                                &mut passed,
-                            );
-
-                            // ★ C-d: a REAL flush-behind-queued-write that npfs PENDS. NpCommonFlushBuffers
-                            // (npfs/flushbuf.c) inspects the pipe end's DataQueue: a FLUSH on the SERVER end
-                            // checks DataQueue[OUTBOUND], on the CLIENT end DataQueue[INBOUND]. If that queue
-                            // is in state WriteEntries (queued write data no reader has drained yet), the
-                            // flush IRP is QUEUED behind the writes (NpAddDataQueueEntry) → STATUS_PENDING;
-                            // an empty queue returns SUCCESS synchronously. So: WRITE a payload onto one end
-                            // (it sits in that end's write queue — no matching read yet), then FLUSH the SAME
-                            // end BEFORE draining → npfs genuinely returns 0x103. Do it in BOTH directions so
-                            // a real flush pends TWICE, then drain the queues (the matching reads) to complete
-                            // the pended flush IRPs. This is the real npfs write-blocks-flush semantics, driven
-                            // through the isolated npfs.sys IRP path — not a modeled shortcut.
-                            let mut fnone = [];
-                            // Direction 1 — server end: queue an OUTBOUND write, flush before the client reads.
-                            let _ = npfs_dispatch_irp(
-                                4, /* WRITE */
-                                0, srv_fid, b"FLUSH-A", &mut fnone,
-                            );
-                            let mut fout1 = [];
-                            let srv_flush = driver_launch::npfs_dispatch_irp_exact(
-                                9, /* IRP_MJ_FLUSH_BUFFERS */
-                                0,
-                                srv_fid,
-                                &[],
-                                &mut fout1,
-                                boot_caller,
-                            );
-                            let srv_flush_pended = matches!(
-                                srv_flush,
-                                Some((st, _, irp_id))
-                                    if st as u32 == 0x0000_0103 && irp_id != 0
-                            );
-                            if srv_flush_pended {
-                                NT_FLUSH_BUFFERS_FILE_PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
-                            }
-                            // Drain direction 1 (the client read completes the queued write + the pended flush).
-                            let mut fdrain1 = [0u8; 16];
-                            let _ =
-                                npfs_dispatch_irp(3 /* READ */, 0, cli_fid, &[], &mut fdrain1);
-                            let srv_flush_delivered = srv_flush
-                                .and_then(|(_, _, irp_id)| {
-                                    driver_launch::copy_completed_irp(irp_id, false)
-                                        .map(|completion| (irp_id, completion))
-                                })
-                                .is_some_and(|(irp_id, (st, info, bytes))| {
-                                    st == 0
-                                        && info == 0
-                                        && bytes.is_empty()
-                                        && driver_launch::acknowledge_completed_irp(irp_id).is_ok()
-                                });
-
-                            // Direction 2 — client end: queue an INBOUND write, flush before the server reads.
-                            let _ = npfs_dispatch_irp(
-                                4, /* WRITE */
-                                0, cli_fid, b"FLUSH-B", &mut fnone,
-                            );
-                            let mut fout2 = [];
-                            let cli_flush = driver_launch::npfs_dispatch_irp_exact(
-                                9, /* IRP_MJ_FLUSH_BUFFERS */
-                                0,
-                                cli_fid,
-                                &[],
-                                &mut fout2,
-                                boot_caller,
-                            );
-                            let cli_flush_pended = matches!(
-                                cli_flush,
-                                Some((st, _, irp_id))
-                                    if st as u32 == 0x0000_0103 && irp_id != 0
-                            );
-                            if cli_flush_pended {
-                                NT_FLUSH_BUFFERS_FILE_PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let mut fdrain2 = [0u8; 16];
-                            let _ =
-                                npfs_dispatch_irp(3 /* READ */, 0, srv_fid, &[], &mut fdrain2);
-                            let cli_flush_delivered = cli_flush
-                                .and_then(|(_, _, irp_id)| {
-                                    driver_launch::copy_completed_irp(irp_id, false)
-                                        .map(|completion| (irp_id, completion))
-                                })
-                                .is_some_and(|(irp_id, (st, info, bytes))| {
-                                    st == 0
-                                        && info == 0
-                                        && bytes.is_empty()
-                                        && driver_launch::acknowledge_completed_irp(irp_id).is_ok()
-                                });
-
-                            print_str(b"[npfs-svc] C-d FLUSH-PENDING srv_pended=");
-                            print_u64(srv_flush_pended as u64);
-                            print_str(b" cli_pended=");
-                            print_u64(cli_flush_pended as u64);
-                            print_str(b" exact-delivery=");
-                            print_u64((srv_flush_delivered && cli_flush_delivered) as u64);
-                            print_str(b" pend_count=");
-                            print_u64(NT_FLUSH_BUFFERS_FILE_PENDING_COUNT.load(Ordering::Relaxed));
-                            print_str(b"\n");
-                            check(
-                                b"exec_npfs_flush_pending_exact_completion",
-                                srv_flush_pended
-                                    && cli_flush_pended
-                                    && srv_flush_delivered
-                                    && cli_flush_delivered,
-                                &mut passed,
-                            );
-
-                            // ★ C-e: TWO CONCURRENT IRPs ON ONE FILE_OBJECT — the ordinary rpcrt4
-                            // server shape, and the exact shape that used to HANG the hosted
-                            // npfs.sys. `RPCRT4_io_thread` keeps a READ pending on the connection
-                            // while `RPCRT4_worker_thread` WRITES the response on the SAME handle.
-                            // Drive precisely that here and assert the BYTES both ways:
-                            //   1. the server end issues a READ npfs must PEND (inbound queue empty),
-                            //   2. with that read still outstanding, the server end WRITES a 48-byte
-                            //      response — the second live IRP on the same FILE_OBJECT,
-                            //   3. the client reads exactly those 48 bytes,
-                            //   4. the client writes, which COMPLETES the server's still-pending read
-                            //      (npfs' `NpWriteDataQueue` → `IofCompleteRequest`) and the delivered
-                            //      payload must be byte-exact in the completion stash.
-                            let srv_projection = driver_launch::capture_file_projection_identity(srv_fid);
-                            let cli_projection = driver_launch::capture_file_projection_identity(cli_fid);
-                            let projection_is_current = || {
-                                srv_projection.is_some_and(driver_launch::file_projection_identity_is_current)
-                                    && cli_projection.is_some_and(driver_launch::file_projection_identity_is_current)
-                            };
-                            let projection_before = projection_is_current()
-                                && matches!((srv_projection, cli_projection), (Some(server), Some(client))
-                                    if server.file_id() != client.file_id()
-                                        && server.address() != client.address());
-                            let mut pend_out = [0u8; 64];
-                            let srv_pending = driver_launch::npfs_dispatch_irp_exact(
-                                3, /* READ */
-                                0,
-                                srv_fid,
-                                &[],
-                                &mut pend_out,
-                                boot_caller,
-                            );
-                            let srv_read_pended = matches!(
-                                srv_pending,
-                                Some((st, _, irp_id)) if st as u32 == 0x0000_0103 && irp_id != 0
-                            );
-                            let projection_pending = projection_is_current();
-                            let mut response = [0u8; 48];
-                            for (i, slot) in response.iter_mut().enumerate() {
-                                *slot = 0x40u8.wrapping_add(i as u8);
-                            }
-                            let mut cnone = [];
-                            let concur_write = npfs_dispatch_irp(
-                                4, /* WRITE */
-                                0, srv_fid, &response, &mut cnone,
-                            );
-                            let projection_write = projection_is_current();
-                            let mut resp_in = [0u8; 64];
-                            let concur_read =
-                                npfs_dispatch_irp(3 /* READ */, 0, cli_fid, &[], &mut resp_in);
-                            let response_ok = matches!(concur_write, Some((0, 48)))
-                                && matches!(concur_read, Some((0, 48)))
-                                && resp_in[..48] == response[..48];
-                            let projection_read = projection_is_current();
-                            // Now wake the server's STILL-pending read from the other end.
-                            let wake = *b"WAKE-PENDING-READ";
-                            let cli_wake = npfs_dispatch_irp(
-                                4, /* WRITE */
-                                0, cli_fid, &wake, &mut cnone,
-                            );
-                            let stash = srv_pending.and_then(|(_, _, irp_id)| {
-                                driver_launch::copy_completed_irp(irp_id, true)
-                            });
-                            let stash_acked = srv_pending
-                                .map(|(_, _, irp_id)| {
-                                    driver_launch::acknowledge_completed_irp(irp_id).is_ok()
-                                })
-                                .unwrap_or(false);
-                            let projection_acked = projection_is_current();
-                            let pending_delivered = match &stash {
-                                Some((st, info, bytes)) => {
-                                    *st == 0
-                                        && *info == wake.len() as u64
-                                        && bytes.len() == wake.len()
-                                        && bytes[..] == wake[..]
-                                }
-                                None => false,
-                            };
-                            print_str(b"[npfs-svc] C-e CONCURRENT-IRP pended=");
-                            print_u64(srv_read_pended as u64);
-                            print_str(b" response_ok=");
-                            print_u64(response_ok as u64);
-                            print_str(b" wake_written=");
-                            print_u64(matches!(cli_wake, Some((0, _))) as u64);
-                            print_str(b" pending_delivered=");
-                            print_u64(pending_delivered as u64);
-                            print_str(b" fo_reused=");
-                            print_u64(driver_launch::FSD_FO_REUSED.load(Ordering::Relaxed));
-                            print_str(b"\n");
-                            // A pending read AND a write on ONE FILE_OBJECT both complete with the
-                            // right bytes, their completion was acknowledged, and the
-                            // write actually reused the open's FILE_OBJECT rather than a fresh one.
-                            check(
-                                b"exec_npfs_concurrent_irp_read_and_write",
-                                srv_read_pended
-                                    && response_ok
-                                    && pending_delivered
-                                    && stash_acked
-                                    && driver_launch::FSD_FO_REUSED.load(Ordering::Relaxed) >= 4,
-                                &mut passed,
-                            );
-
-                            // C-f observes canonical binding generations, not NPFS-private pointers.
-                            // No publication lease is added to make the tested lifetime survive.
-                            print_str(b"[npfs-svc] C-f FO-LIFETIME canonical-before=");
-                            print_u64(projection_before as u64);
-                            print_str(b" pending=");
-                            print_u64(projection_pending as u64);
-                            print_str(b" write=");
-                            print_u64(projection_write as u64);
-                            print_str(b" read=");
-                            print_u64(projection_read as u64);
-                            print_str(b" acknowledged=");
-                            print_u64(projection_acked as u64);
-                            print_str(b"\n");
-                            check(
-                                b"exec_npfs_file_object_lifetime",
-                                projection_before
-                                    && projection_pending
-                                    && projection_write
-                                    && projection_read
-                                    && projection_acked
-                                    && srv_read_pended
-                                    && response_ok
-                                    && pending_delivered
-                                    && stash_acked,
-                                &mut passed,
-                            );
-
-                            // ★ C-h: the rpcrt4 HEADER-THEN-BODY shape — a 48-byte write against a
-                            // SMALLER (16-byte) pending read. This is byte-for-byte the shape the LSA
-                            // self-RPC response takes (`rpcrt4_conn_np_read` reads the 16-byte PDU
-                            // header first, so the reader's queued entry is 16 bytes while the server
-                            // writes the whole 48-byte response), and it is the dispatch that used to
-                            // never return from npfs. npfs must complete the reader with
-                            // STATUS_BUFFER_OVERFLOW + 16 bytes and queue the 32-byte remainder.
-                            let mut hdr_in = [0u8; 16];
-                            let hdr_pend = driver_launch::npfs_dispatch_irp_exact(
-                                3,
-                                /* READ */ 0,
-                                cli_fid,
-                                &[],
-                                &mut hdr_in,
-                                boot_caller,
-                            );
-                            let hdr_pended = matches!(
-                                hdr_pend,
-                                Some((st, _, irp_id)) if st as u32 == 0x0000_0103 && irp_id != 0
-                            );
-                            print_str(b"[npfs-svc] C-h HDR-READ pended=");
-                            print_u64(hdr_pended as u64);
-                            print_str(b" -> now writing 48 over a 16-byte pending read\n");
-                            let body_write = npfs_dispatch_irp(
-                                4, /* WRITE */
-                                0, srv_fid, &response, &mut cnone,
-                            );
-                            let hdr_stash = hdr_pend.and_then(|(_, _, irp_id)| {
-                                driver_launch::copy_completed_irp(irp_id, true)
-                            });
-                            let hdr_stash_acked = hdr_pend
-                                .map(|(_, _, irp_id)| {
-                                    driver_launch::acknowledge_completed_irp(irp_id).is_ok()
-                                })
-                                .unwrap_or(false);
-                            let hdr_ok = match &hdr_stash {
-                                Some((st, info, bytes)) => {
-                                    *st == 0x8000_0005
-                                        && *info == 16
-                                        && bytes.len() == 16
-                                        && bytes[..] == response[..16]
-                                }
-                                None => false,
-                            };
-                            // The remaining 32 bytes stay queued; drain them with a second read.
-                            let mut rest_in = [0u8; 64];
-                            let rest_read =
-                                npfs_dispatch_irp(3 /* READ */, 0, cli_fid, &[], &mut rest_in);
-                            let rest_ok = matches!(rest_read, Some((0, 32)))
-                                && rest_in[..32] == response[16..48];
-                            print_str(b"[npfs-svc] C-h SPLIT-WRITE write=");
-                            print_hex(match body_write {
-                                Some((st, _)) => st as u32,
-                                None => 0xFFFF_FFFF,
-                            });
-                            print_str(b" hdr_ok=");
-                            print_u64(hdr_ok as u64);
-                            print_str(b" rest_ok=");
-                            print_u64(rest_ok as u64);
-                            print_str(b"\n");
-                            check(
-                                b"exec_npfs_write_split_across_pending_read",
-                                hdr_pended
-                                    && body_write.is_some()
-                                    && hdr_ok
-                                    && hdr_stash_acked
-                                    && rest_ok,
-                                &mut passed,
-                            );
-
-                            // ★ C-i: THE RESULT A DISPATCH RETURNS IS ITS OWN — the behavioural leg
-                            // of `exec_irp_transport_call_bound`. Run three IRPs whose results are
-                            // mutually DISTINGUISHABLE: (1) queue an 11-byte payload the client has
-                            // not read, (2) a SET_INFORMATION whose completion is (0, 0), (3) a READ
-                            // whose completion is (0, 11, payload). Under the old Send/Recv transport
-                            // a `done` queued for an earlier cycle could satisfy the pump's Recv, so
-                            // the READ could return the SET's (0, 0); a fault injector had to
-                            // manufacture that slip to prove the sequence handshake caught it. Under
-                            // the `Call` transport the component is BlockedOnReply between its Call
-                            // and our reply, so it cannot publish a second completion at all — the
-                            // misordering is unrepresentable and needs no injector, only this proof
-                            // that each completion is the one its own request provoked.
-                            let slip_payload = *b"PHASE-SLIP!";
-                            let mut snone = [];
-                            let slip_write = npfs_dispatch_irp(
-                                4, /* WRITE */
-                                0,
-                                srv_fid,
-                                &slip_payload,
-                                &mut snone,
-                            );
-                            let mut set_out2 = [];
-                            let slip_set = npfs_dispatch_irp(
-                                6,  /* IRP_MJ_SET_INFORMATION */
-                                23, /* FilePipeInformation */
-                                cli_fid,
-                                &[1u8, 0, 0, 0, 0, 0, 0, 0],
-                                &mut set_out2,
-                            );
-                            let mut slip_in = [0u8; 32];
-                            let slip_read =
-                                npfs_dispatch_irp(3 /* READ */, 0, cli_fid, &[], &mut slip_in);
-                            let slip_ok = matches!(slip_write, Some((0, 11)))
-                                && matches!(slip_set, Some((0, 0)))
-                                && matches!(slip_read, Some((0, 11)))
-                                && slip_in[..11] == slip_payload[..];
-                            TRANSPORT_IRP_ROUNDTRIP.store(slip_ok, Ordering::Relaxed);
-                            print_str(b"[npfs-svc] C-i per-request completions distinct: read=");
-                            print_hex(match slip_read {
-                                Some((st, _)) => st as u32,
-                                None => 0xFFFF_FFFF,
-                            });
-                            print_str(b" info=");
-                            print_u64(match slip_read {
-                                Some((_, n)) => n,
-                                None => 0,
-                            });
-                            print_str(b" bytes_ok=");
-                            print_u64((slip_in[..11] == slip_payload[..]) as u64);
-                            print_str(b"\n");
-                        }
-                        client_lifecycle_ok = release_test_file(cli_fid);
-                    }
-                    let server_lifecycle_ok = release_test_file(srv_fid);
-                    check(
-                        b"exec_npfs_canonical_file_lifecycle",
-                        client_lifecycle_ok && server_lifecycle_ok,
-                        &mut passed,
-                    );
-                }
-            }
-        } else {
-            print_str(b"[driver-launch] no boot/system service published \\Device\\NamedPipe\n");
-        }
-
-        for spec in remaining_boot_services {
-            if driver_launch::driver_id_by_name(spec.driver_object_path.as_str()).is_some() {
-                continue;
-            }
-            print_str(b"[driver-launch] launching boot/system service ");
-            print_str(spec.service_name.as_bytes());
-            print_str(b" path=");
-            print_str(spec.image_path.as_bytes());
-            print_str(b"\n");
-            if launch_boot_driver_service(
-                &fs,
-                spec,
-                system_boot_driver_plan,
-                HostedPnpStartOptions::boot_service(),
-                &mut driver_start_bootstrap,
-            )
-            .is_none()
-            {
-                print_str(b"[driver-launch] boot/system service ");
-                print_str(spec.service_name.as_bytes());
-                print_str(b" load failed\n");
-            }
-        }
+        // The NPFS proof is owned by the controller. If provider search is retained, it
+        // prints no absence and admits no later system or live PnP service.
+        let _ = driver_start_bootstrap.launch.drive(
+            &mut driver_start_bootstrap.pending,
+            true,
+            false,
+        );
 
     }
 
@@ -33959,8 +33901,6 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                         SCRATCH_BASE,
                         (NTDLL_BASE, smss_ntdll_pe),
                         driver_start_bootstrap,
-                        config_pnp_plan,
-                        config_demand_pnp_plan,
                     ) {
                     Ok((
                         sfaults,
@@ -33979,6 +33919,12 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                     // the retained catalog and canonical process ownership tables, not loop context.
                     let observation_handler =
                         &*(core::ptr::addr_of!(EXEC_NT_HANDLER_WORK) as *const ExecNtHandler);
+                    passed = passed.saturating_add(
+                        observation_handler.boot_launch_controller.proof_passed());
+                    check(b"exec_boot_launch_controller_complete",
+                        observation_handler.boot_launch_controller.finished(), &mut passed);
+                    check(b"exec_boot_named_pipe_provider_found",
+                        observation_handler.boot_launch_controller.provider_found(), &mut passed);
                     let final_config = final_driver_start_reports.config_pnp;
                     let final_boot = final_driver_start_reports.boot_service;
                     let hosted_pnp_pending_proofs =

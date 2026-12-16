@@ -93,9 +93,19 @@ pub(crate) enum NestedIoctlTerminalStep {
     Indeterminate,
 }
 
-/// A move-only validated terminal ACK after the source Work committed its Reply and resources.
-/// Selected nested Work retires before handing this to its parent checkpoint; direct Work keeps
-/// its service owner until the exact parked page is restored and acknowledged.
+/// A direct Work has committed its terminal and resources. The waiting provider may still
+/// be blocked on the physical Reply, so this witness cannot settle a nested child.
+pub(crate) struct DirectIoctlTerminal {
+    key: NestedIoctlKey,
+    ack: super::hosted_source_terminal_packet::ValidatedTerminalAck,
+}
+
+impl DirectIoctlTerminal {
+    pub(crate) fn key(&self) -> NestedIoctlKey { self.key }
+    fn into_ack(self) -> super::hosted_source_terminal_packet::ValidatedTerminalAck { self.ack }
+}
+
+/// The selected nested Work has also acknowledged its Reply and retired its service owner.
 pub(crate) struct SettledIoctlTerminal {
     key: NestedIoctlKey,
     ack: super::hosted_source_terminal_packet::ValidatedTerminalAck,
@@ -103,16 +113,13 @@ pub(crate) struct SettledIoctlTerminal {
 
 impl SettledIoctlTerminal {
     pub(crate) fn key(&self) -> NestedIoctlKey { self.key }
-    fn into_ack(self) -> super::hosted_source_terminal_packet::ValidatedTerminalAck { self.ack }
     pub(crate) fn packet(&self) -> nt_io_manager::source_terminal::TerminalPacketIdentity {
         self.ack.packet()
     }
 }
 
-// SAFETY: the selected nested path constructs this only after `Work::advance` returns done.
-// That path requires a decoded matching terminal ACK, origin commit, Reply ACK, resource release,
-// and retirement of the same route/dispatch/Reply/token/source ticket. The direct path constructs
-// it before retirement and passes it only to the separate exact ServiceWait page boundary.
+// SAFETY: only the selected nested path constructs this after Work retirement. It requires
+// a matching terminal ACK, origin commit, Reply ACK and exact service retirement.
 unsafe impl nt_component_suspension::NestedPreEntryChildReceipt<NestedIoctlKey>
     for SettledIoctlTerminal
 {
@@ -914,6 +921,13 @@ pub(super) unsafe fn arm_pending(
 }
 
 impl Work {
+    fn unowned_inline_candidate(&self) -> bool {
+        !self.pending && !self.discarding && !self.indeterminate
+            && !self.reply_entered && !self.terminal_acknowledged
+            && self.kernel_job_owner.is_none()
+            && (!self.entered || self.terminal.is_some())
+    }
+
     fn nested_terminal_key(&self) -> Option<NestedIoctlKey> {
         NestedSourceWorkKey::new(
             self.route, self.dispatch, self.reply, self.nonce, self.token,
@@ -1192,7 +1206,7 @@ impl Work {
             && completion.major == expected_major
     }
 
-    unsafe fn publish_reply(&mut self, status: u32) -> bool {
+    unsafe fn publish_reply(&mut self, status: u32, direct: bool) -> bool {
         if self.reply_entered {
             return true;
         }
@@ -1223,9 +1237,20 @@ impl Work {
                 | crate::win32k_subsystem::RootPoolError::Indeterminate);
             return false;
         }
-        self.reply_entered = true;
         self.packet_lease = None;
         drop(core::mem::take(&mut self.packet));
+        // An inline Reply can run the provider immediately on another core. Keep it blocked
+        // until its own ServiceWait page is current. A Busy claim retries only the handoff.
+        if direct && !self.pending && self.kernel_job_owner.is_none() {
+            self.awaiting_page_handoff = true;
+        } else {
+            self.wake_published_reply(status);
+        }
+        false
+    }
+
+    unsafe fn wake_published_reply(&mut self, status: u32) {
+        self.reply_entered = true;
         let _ = runtime::wake_service(
             self.route,
             self.dispatch,
@@ -1233,7 +1258,6 @@ impl Work {
             self.token,
             status as i32,
         );
-        false
     }
 
     unsafe fn capture_output(&mut self) -> bool {
@@ -1367,6 +1391,17 @@ impl Work {
                         u64::from(status), information] {
                         print_str(b"/");
                         print_hex_u64(value);
+                    }
+                    print_str(b"\n");
+                    let snapshot = crate::service_sec_image::kernel_provider_activation::ps_source_frame_snapshot(
+                        crate::win32k_glue::ServiceWaitYield {
+                            route: self.route, dispatch: self.dispatch,
+                            reply: self.reply, token: self.token,
+                        },
+                    );
+                    print_str(b"[source-ioctl-ps-frame] activation/selected/resuming/auth/route-domain/route-gen/executor/physical-reply/physical-token=");
+                    for value in snapshot {
+                        print_str(b"/"); print_hex_u64(value);
                     }
                     print_str(b"\n");
                 }
@@ -1653,7 +1688,8 @@ impl Work {
         true
     }
 
-    unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool) -> bool {
+    unsafe fn advance(&mut self, handler: *mut ExecNtHandler, direct: bool,
+        hold_inline_terminal: bool) -> bool {
         // A direct child with a validated terminal cannot retire its service owner until the
         // exact parked parent's page has been physically restored. The selected nested path
         // carries its own move-only parent checkpoint and is unaffected.
@@ -1718,8 +1754,14 @@ impl Work {
                 Err(status) => self.terminal = Some((status.raw() as u32, 0)),
             }
         }
+        // The selected Ps frame has no hosted ServiceWait parent to restore. Leave an inline
+        // result untouched until that frame's pump observes and binds this source Work.
+        // A Pending dispatch keeps its existing independent Reply path.
+        if hold_inline_terminal && !self.pending && self.terminal.is_some() {
+            return false;
+        }
         if self.pending && !self.reply_entered {
-            return self.publish_reply(STATUS_PENDING as u32);
+            return self.publish_reply(STATUS_PENDING as u32, direct);
         }
         if !self.pending && !self.reply_entered {
             if !self.capture_output() || !self.deliver_terminal()
@@ -1727,7 +1769,7 @@ impl Work {
                 return false;
             }
             let (status, _) = self.terminal.expect("inline source IOCTL terminal");
-            return self.publish_reply(status);
+            return self.publish_reply(status, direct);
         }
         if !self.reply_acked {
             self.reply_acked = runtime::reconcile_retained_service_reply(
@@ -1776,6 +1818,22 @@ pub(crate) unsafe fn inline_terminal_state(
     if work.indeterminate { return Some(Terminal::Indeterminate); }
     if work.terminal_acknowledged { return Some(Terminal::Acknowledged); }
     work.terminal.is_some().then_some(Terminal::Unacknowledged)
+}
+
+/// An exact, unique direct source request that a selected Ps continuation can own.
+/// Pending work and entered Replies keep their independent completion path.
+pub(crate) unsafe fn unowned_inline_source_work(
+    route: Route,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+) -> bool {
+    let mut matches = (&*core::ptr::addr_of!(WORK)).iter().enumerate().filter(|(_, row)|
+        row.as_ref().is_some_and(|work| work.route == route && work.dispatch == dispatch
+            && work.reply == reply && work.token == token));
+    let Some((index, Some(work))) = matches.next() else { return false; };
+    matches.next().is_none() && !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
+        && work.unowned_inline_candidate()
 }
 
 /// Bind only the direct Work for the kernel job's observed service wait. The returned full
@@ -1945,7 +2003,7 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
         .expect("preflight nested Work exclusion");
     let before_attempt = work.terminal_packet.as_ref()
         .map_or(0, |packet| packet.dispatch_observation().0);
-    let done = work.advance(handler, false);
+    let done = work.advance(handler, false, false);
     let observation = work.terminal_packet.as_ref().map(|packet| packet.dispatch_observation());
     let step = if work.indeterminate
         || work.terminal_packet.as_ref().is_some_and(|packet| packet.indeterminate()) {
@@ -1980,19 +2038,73 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
 /// still be in capture or have been refused before it became an admitted Work row.
 pub(crate) unsafe fn trace_present_work() {
     use core::fmt::Write;
-    let mut rows = (&*core::ptr::addr_of!(WORK)).iter().flatten()
-        .filter(|work| work.code == nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT);
+    let mut rows = (&*core::ptr::addr_of!(WORK)).iter().enumerate()
+        .filter_map(|(index, row)| row.as_ref().map(|work| (index, work)))
+        .filter(|(_, work)| work.code == nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT);
     let first = rows.next();
     let count = usize::from(first.is_some()) + rows.count();
-    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let mut record = nt_printf::record::RecordBuffer::<1024>::new();
     let _ = write!(record, "[present-work] admitted-live={}", count);
-    if let Some(work) = first {
+    if let Some((index, work)) = first {
         let lane = work.dispatch.lane();
         let _ = write!(record,
             " lane={}/{} epoch={} reply={} token={} entered={} pending={} terminal={:?} reply-acked={} terminal-acked={} handoff-pending={} indeterminate={}",
             lane.index, lane.generation, work.dispatch.epoch(), work.reply, work.token,
             work.entered, work.pending, work.terminal, work.reply_acked, work.terminal_acknowledged,
             work.awaiting_page_handoff, work.indeterminate);
+        let target_device = work.target.device_id().raw();
+        let target_instance = hosted_driver_device_route_by_device_id(target_device)
+            .map(|(instance, _, _)| instance);
+        let provider_instance = target_instance.map(|instance|
+            hosted_provider_dispatch_route_for_instance(instance)
+                .map_or(instance, |route| route.provider_instance));
+        let primary = provider_instance.and_then(hosted_ingress_sources::primary_route);
+        let readiness = primary.map(|route| runtime::local_admission_readiness(route));
+        let wait = crate::win32k_glue::ServiceWaitYield {
+            route: work.route, dispatch: work.dispatch,
+            reply: work.reply, token: work.token,
+        };
+        let _ = write!(record,
+            " device={} target-instance={:?} provider-instance={:?} primary={:?} readiness={:?} target-ready={} parent-retained={} pending-resumed={} executing={}",
+            target_device, target_instance, provider_instance, primary, readiness,
+            target_dispatch_ready(work.target.device_id()),
+            runtime::nested::source_ioctl_parent_retained(),
+            crate::service_sec_image::kernel_provider_activation::pending_resumed_wait(wait),
+            (&*core::ptr::addr_of!(EXECUTING)).contains(&index));
+        if let Some(route) = primary {
+            let lane = route.identity().lane;
+            let lanes = &*core::ptr::addr_of!(crate::service_sec_image::COMPONENT_SUSPENSIONS);
+            let dispatch = runtime::dispatch(route).ok();
+            let reply = runtime::current_reply(route).ok();
+            let admission = runtime::admission_readiness(route).ok();
+            let wait = runtime::service_wait_census(route, dispatch, reply);
+            let top = lanes.top(lane).ok().flatten();
+            let worker = provider_instance.map(|instance| (
+                crate::hosted_class_irp_lane::ordinary_admission_snapshot(instance),
+                crate::hosted_class_irp_lane::ordinary_pool_census(instance),
+            ));
+            let mut detail = nt_printf::record::RecordBuffer::<1536>::new();
+            let _ = write!(detail,
+                "[present-target-lane] phase={:?} dispatch={:?} reply={:?} running={:?} busy={} suspensions={:?} external-depth={:?} external-top={:?} top={:?}",
+                lanes.phase(lane), dispatch, reply, lanes.running(), lanes.execution_busy(),
+                lanes.suspension_count(lane), lanes.external_depth(lane),
+                lanes.external_top(lane), top.map(|frame| (&frame.key, &frame.owner)));
+            let _ = write!(detail,
+                " held={:?} held-reply={:?} retained-owner={:?} receive-busy={:?} pool={:?} wait={}/{}/{}/{}/{}/{}/{}/{}/{} divertible={} provider-route={} worker={:?}",
+                admission.as_ref().map(|state| state.held_call),
+                admission.as_ref().map(|state| state.held_call_reply),
+                admission.as_ref().and_then(|state| state.retained_reply_owner),
+                admission.as_ref().map(|state| state.receive_busy),
+                admission.as_ref().map(|state| (state.pool_len, state.pool_capacity)),
+                wait.route_rows, wait.exact_rows, wait.phase, wait.token, wait.external_top,
+                wait.next_call, wait.can_resume, wait.running_lane, wait.flags,
+                runtime::primary_dispatch_divertible(route),
+                target_instance.is_some_and(|instance|
+                    hosted_provider_dispatch_route_for_instance(instance).is_some()),
+                worker);
+            let _ = writeln!(detail);
+            sel4_rt::print_record(detail.bytes());
+        }
     }
     let _ = writeln!(record);
     sel4_rt::print_record(record.bytes());
@@ -2041,12 +2153,33 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     let count = (&*core::ptr::addr_of!(WORK)).len();
     if count == 0 { return false; }
     let start = CURSOR.load(Ordering::Relaxed) as usize % count;
-    let Some((index, mut work)) = (0..count).find_map(|step| {
+    let Some((index, mut work, hold_inline_terminal)) = (0..count).find_map(|step| {
         let index = (start + step) % count;
         if (&*core::ptr::addr_of!(EXECUTING)).contains(&index) { return None; }
+        // Snapshot selected ownership before taking Work. If a prior pass produced an
+        // inline terminal, leave that terminal untouched until the Ps pump binds it.
+        let hold_inline_terminal = (&*core::ptr::addr_of!(WORK))[index].as_ref().is_some_and(|work|
+            work.unowned_inline_candidate()
+                && crate::service_sec_image::kernel_provider_activation::selected_inline_source_wait(
+                    crate::win32k_glue::ServiceWaitYield {
+                        route: work.route, dispatch: work.dispatch,
+                        reply: work.reply, token: work.token,
+                    },
+                ));
+        if hold_inline_terminal && (&*core::ptr::addr_of!(WORK))[index]
+            .as_ref().is_some_and(|work| work.terminal.is_some()) { return None; }
+        // An observed source yield also retains its exact Work across refused binding.
+        if (&*core::ptr::addr_of!(WORK))[index].as_ref().is_some_and(|work|
+            crate::service_sec_image::kernel_provider_activation::pending_resumed_wait(
+                crate::win32k_glue::ServiceWaitYield {
+                    route: work.route, dispatch: work.dispatch,
+                    reply: work.reply, token: work.token,
+                },
+            )) { return None; }
         if nested_ready_only && !(&*core::ptr::addr_of!(WORK))[index]
-            .as_ref().is_some_and(|work| work.ready_for_nested_step()) { return None; }
-        (&mut *core::ptr::addr_of_mut!(WORK))[index].take().map(|work| (index, work))
+            .as_ref().is_some_and(|work| generic_nested_work_ready(index, work)) { return None; }
+        (&mut *core::ptr::addr_of_mut!(WORK))[index].take()
+            .map(|work| (index, work, hold_inline_terminal))
     }) else { return false };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
@@ -2056,27 +2189,51 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
     let before = work.progress_state();
     let mut done = if work.awaiting_page_handoff { false }
-        else { work.advance(handler, true) };
+        else { work.advance(handler, true, hold_inline_terminal) };
     if work.awaiting_page_handoff && !work.indeterminate {
-        // The Work's physical effects are finished, but its service owner is not retired.
-        // A Busy page claim retains this same Work and ACK; no retry may re-enter advance.
-        if !work.terminal_acknowledged || !work.reply_acked || !work.resources_committed
-            || work.discarding || work.cancellation_terminal
+        // Only a direct inline terminal restores before waking. Pending requests and kernel
+        // jobs have already sent their Reply and must first prove its acknowledgement.
+        let before_wake = !work.reply_entered && !work.pending && work.kernel_job_owner.is_none();
+        // The binding query can fail before the Reply is entered. Leave the page parked and
+        // retain the published packet and terminal receipt for the next exact attempt.
+        let stopped = before_wake && runtime::retained_service_owner_stopped(
+            work.route, work.dispatch, work.reply, work.token,
+        );
+        let wake = if before_wake && !stopped {
+            runtime::prepare_direct_service_reply(work.route, work.dispatch, work.reply, work.token)
+        } else {
+            None
+        };
+        if !work.terminal_acknowledged || !work.resources_committed
+            || work.discarding || work.cancellation_terminal || stopped
+            || (!before_wake && !work.reply_acked)
+            || (before_wake && (work.reply_acked || !work.packet_prepared
+                || work.packet_lease.is_some() || work.terminal.is_none()))
         {
             work.indeterminate = true;
+        } else if before_wake && wake.is_none() {
+            // The original Reply, packet and terminal all remain owned. No page was taken.
         } else if work.kernel_job_owner.is_some() {
             // The kernel-job runner owns the page on its stack. Keep this Work and its
             // validated ACK until that exact runner restores the page and retires it.
-        } else if let (Some(key), Some(ack)) =
-            (work.nested_terminal_key(), work.terminal_ack_receipt.take())
+        } else if let Some((key, ack)) = work.nested_terminal_key()
+            .and_then(|key| work.terminal_ack_receipt.take().map(|ack| (key, ack)))
         {
-            let settled = SettledIoctlTerminal { key, ack };
+            let settled = DirectIoctlTerminal { key, ack };
             match crate::service_sec_image::direct_source_page::settle_direct_source_ioctl_terminal(
                 settled,
             ) {
                 crate::service_sec_image::direct_source_page::DirectSourcePageHandoff::Applied => {
                     work.awaiting_page_handoff = false;
-                    done = work.retire();
+                    if let Some(wake) = wake {
+                        let (status, _) = work.terminal.expect("checked inline terminal");
+                        // The page is active and the preflight names this exact physical Reply.
+                        // An uncertain send cannot return the page or authorize a retry.
+                        work.reply_entered = true;
+                        let _ = runtime::wake_prepared_service(wake, status as i32);
+                    } else {
+                        done = work.retire();
+                    }
                 }
                 crate::service_sec_image::direct_source_page::DirectSourcePageHandoff::Retry(
                     settled,
@@ -2226,11 +2383,92 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
     redrive_capture(handler) | retire_released_monitor_arrays() | redrive_one(handler, false)
 }
 
+/// A settled kernel job owns its page handoff and retires this exact Work itself. The generic
+/// nested runner has no step to perform for that row. Leave every incomplete, stale or ambiguous
+/// row visible so it cannot be silently treated as an owned completion.
+unsafe fn generic_nested_work_ready(index: usize, work: &Work) -> bool {
+    if !work.ready_for_nested_step() { return false; }
+    let Some(caller) = work.kernel_job_owner else { return true; };
+    let Some(key) = work.nested_terminal_key() else { return true; };
+    if caller.dispatch() != key.dispatch
+        || !work.kernel_job_page_handoff_ready(key, caller)
+        || runtime::retained_service_owner_stopped(
+            work.route, work.dispatch, work.reply, work.token,
+        )
+        || runtime::dispatch(key.route).ok() != Some(key.dispatch)
+        || runtime::current_reply(key.route).ok() != Some(key.reply)
+    { return true; }
+    (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(other_index, row)|
+        other_index != index && row.as_ref().is_some_and(|other|
+            other.route == work.route && other.dispatch == work.dispatch
+                && other.reply == work.reply && other.token == work.token))
+}
+
 pub(super) unsafe fn nested_work_ready() -> bool {
     capture_ready(false) || (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
         !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
-            && row.as_ref().is_some_and(|work| work.ready_for_nested_step())
+            && row.as_ref().is_some_and(|work| generic_nested_work_ready(index, work))
     })
+}
+
+/// Read-only source snapshot for a bounded failed nested pass. Bits 0..4 are active,
+/// due, eligible without/with handler, and ready Work; bytes 1..3 hold row counts.
+pub(super) unsafe fn nested_probe_bits() -> u64 {
+    let captures = &*core::ptr::addr_of!(CAPTURES);
+    let work = &*core::ptr::addr_of!(WORK);
+    let executing = &*core::ptr::addr_of!(EXECUTING);
+    let work_ready = work.iter().enumerate().any(|(index, row)| {
+        !executing.contains(&index) && row.as_ref().is_some_and(|row|
+            generic_nested_work_ready(index, row))
+    });
+    u64::from(CAPTURE_ACTIVE.load(Ordering::Acquire))
+        | (u64::from(capture_ready(false)) << 1)
+        | (u64::from(captures.iter().any(|work| work.eligible_with_handler(false))) << 2)
+        | (u64::from(captures.iter().any(|work| work.eligible_with_handler(true))) << 3)
+        | (u64::from(work_ready) << 4)
+        | ((captures.len().min(255) as u64) << 8)
+        | ((work.len().min(255) as u64) << 16)
+        | ((executing.len().min(255) as u64) << 24)
+}
+
+/// Read only the exact source rows when an unrelated queued callback is about to be
+/// quarantined for a nested child with no progress. A ready row may be held by its own
+/// Ps page or kernel job; the aggregate ready bit alone cannot certify uncertainty.
+pub(super) unsafe fn trace_nested_work_at_child_quarantine() {
+    let rows = &*core::ptr::addr_of!(WORK);
+    let executing = &*core::ptr::addr_of!(EXECUTING);
+    print_str(b"[nested-source-child-quarantine] rows/executing=");
+    print_u64(rows.len() as u64); print_str(b"/");
+    print_u64(executing.len() as u64); print_str(b"\n");
+    for (index, work) in rows.iter().enumerate().filter_map(|(index, row)|
+        row.as_ref().map(|work| (index, work)))
+        .filter(|(_, work)| work.ready_for_nested_step() || work.kernel_job_owner.is_some())
+        .take(8)
+    {
+        let wait = crate::win32k_glue::ServiceWaitYield {
+            route: work.route, dispatch: work.dispatch, reply: work.reply, token: work.token,
+        };
+        let selected_inline = work.unowned_inline_candidate()
+            && crate::service_sec_image::kernel_provider_activation::selected_inline_source_wait(wait)
+            && work.terminal.is_some();
+        let resumed_wait = crate::service_sec_image::kernel_provider_activation::pending_resumed_wait(wait);
+        let route = work.route.identity();
+        print_str(b"[nested-source-child-row] index/route-domain/route-gen/executor/lane/gen/epoch/reply/token/ready/executing/selected-inline/resumed-wait/job/page-handoff/entered/pending/terminal/terminal-ack/ack-receipt/reply-acked/resources-committed/indeterminate=");
+        for value in [index as u64, route.domain, route.domain_generation, route.executor,
+            work.dispatch.lane().index as u64, work.dispatch.lane().generation,
+            work.dispatch.epoch(), work.reply, work.token,
+            u64::from(work.ready_for_nested_step()),
+            u64::from(executing.contains(&index)), u64::from(selected_inline),
+            u64::from(resumed_wait), u64::from(work.kernel_job_owner.is_some()),
+            u64::from(work.awaiting_page_handoff), u64::from(work.entered),
+            u64::from(work.pending), u64::from(work.terminal.is_some()),
+            u64::from(work.terminal_acknowledged),
+            u64::from(work.terminal_ack_receipt.is_some()), u64::from(work.reply_acked),
+            u64::from(work.resources_committed), u64::from(work.indeterminate)] {
+            print_u64(value); print_str(b"/");
+        }
+        print_str(b"\n");
+    }
 }
 
 pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
