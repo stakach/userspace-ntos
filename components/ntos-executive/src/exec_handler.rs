@@ -26313,19 +26313,22 @@ impl ExecNtHandler {
         )
     }
 
-    pub(crate) fn remove_process_win32_job_membership(
+    /// Preserve the job callout's physical pre-entry receipt for Ps exit. `None` means the
+    /// process has no job, so no Win32 provider effect was attempted. A returned dispatch
+    /// still needs its completion/status classified by the exact Ps exit owner.
+    pub(crate) fn remove_process_win32_job_membership_observed(
         &mut self,
         pid: nt_process::ProcessId,
         w32process: u64,
-    ) -> Result<(), u32> {
-        let Some(job) = self.pm.process_job(pid) else {
-            return Ok(());
-        };
-        self.dispatch_win32_job_callout(
-            job,
-            win32k_subsystem::PS_W32_JOB_CONTROL_REMOVE_PROCESS,
+    ) -> Result<Option<win32k_glue::Win32kDispatchEvidence>, u32> {
+        let Some(job) = self.pm.process_job(pid) else { return Ok(None) };
+        let callouts = registered_win32_callouts_for_manager(&mut self.pm)?;
+        if callouts.job_callout == 0 { return Err(STATUS_DEVICE_NOT_READY); }
+        Ok(Some(unsafe { win32k_glue::win32k_dispatch_job_remove_observed(
+            job as u64,
+            win32k_subsystem::PS_W32_JOB_CONTROL_REMOVE_PROCESS as u64,
             w32process,
-        )
+        ) }))
     }
 
     fn drain_job_destructions(&mut self) {

@@ -380,7 +380,7 @@ fn a_pending_call_is_admitted_between_two_budget_slices() {
 }
 
 /// Every kind of work the root can run now, each alone with its identity.
-fn ready_now_states() -> [(ReadyNow, WakeSource); 5] {
+fn ready_now_states() -> [(ReadyNow, WakeSource); 6] {
     [
         (
             ReadyNow {
@@ -416,6 +416,13 @@ fn ready_now_states() -> [(ReadyNow, WakeSource); 5] {
                 ..ReadyNow::NONE
             },
             WakeSource::QueuedSettlement,
+        ),
+        (
+            ReadyNow {
+                ps_exit_retry: Some(2),
+                ..ReadyNow::NONE
+            },
+            WakeSource::PsExitRetry,
         ),
     ]
 }
@@ -480,6 +487,7 @@ fn ready_work_polls_once_per_identity() {
             add_device_child: ready.add_device_child.map(|identity| identity + 1),
             deferred_start: ready.deferred_start.map(|identity| identity + 1),
             queued_settlement: ready.queued_settlement.map(|identity| identity + 1),
+            ps_exit_retry: ready.ps_exit_retry.map(|identity| identity + 1),
         };
         assert_eq!(
             wake.before_receive(epochs, progressed),
