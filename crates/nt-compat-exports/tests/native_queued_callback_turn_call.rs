@@ -65,7 +65,7 @@ fn queued_callback_turn_admits_unrelated_calls_and_keeps_the_root_deferrals() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued-callback turn Call regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 25 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 26 passed"), "every case ran:\n{stdout}");
 }
 
 
@@ -149,6 +149,7 @@ struct State {
     root_work: bool,
     scheduler_completes: bool,
     notification_ok: bool,
+    notification_credit: Option<u64>,
     idle_retries: u64,
 }
 /// Root's scheduler-service epoch and the epoch the row's member yield was retained under.
@@ -159,7 +160,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     can_park: true, unsettled: true, delivery: 1, add_device: false, nested_callback: false,
     parks: 0, held: None,
     held_defer_refused: false, untouched: false, child_yield: false, root_work: false,
-    scheduler_completes: true, notification_ok: true, idle_retries: 0,
+    scheduler_completes: true, notification_ok: true, notification_credit: None, idle_retries: 0,
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -213,7 +214,17 @@ mod driver_launch {
     pub fn note_root_scheduler_service() {
         crate::EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
-    pub unsafe fn take_queued_callback_notification_credit(_: u64, _: bool) -> bool { false }
+    pub unsafe fn record_queued_callback_notification(selector: u64) -> bool {
+        if selector != crate::CALLBACK { return false; }
+        crate::state().notification_credit = Some(selector);
+        true
+    }
+    pub unsafe fn take_queued_callback_notification_credit(selector: u64, completed: bool) -> bool {
+        let mut state = crate::state();
+        if !completed || state.notification_credit != Some(selector) { return false; }
+        state.notification_credit = None;
+        true
+    }
     pub fn scheduler_service_epoch() -> u64 {
         crate::EPOCH.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -371,6 +382,7 @@ fn reset(win32k_busy: bool, owns_volume: bool, child_selected: bool) {
     state.root_work = false;
     state.scheduler_completes = true;
     state.notification_ok = true;
+    state.notification_credit = None;
     state.idle_retries = 0;
 }
 
@@ -500,7 +512,33 @@ fn uncertain_notification_ack_never_refreshes_or_services_the_callback() {
     assert_eq!(exit.reason, Some(b"queued-callback-notification".as_slice()));
     assert!(!consumed);
     assert_eq!(effects(), ["notification"]);
+    assert_eq!(state().notification_credit, None);
     assert!(ROOT_SERVICES.lock().unwrap().is_empty());
+}
+
+#[test]
+fn acked_arrival_survives_refused_scheduler_service_and_duplicate_notification() {
+    reset(false, false, false);
+    state().scheduler_completes = false;
+    state().idle_retries = 1;
+    EPOCH.store(0, Ordering::SeqCst);
+    let (turn, consumed, _) = park(TIMER_BADGE, 0, 0);
+    assert_eq!(turn, QueuedCallbackPark::Turn(Turn::Next));
+    assert!(consumed);
+    assert_eq!(state().notification_credit, Some(CALLBACK),
+        "ACKed arrival remains owned until a completed scheduler service");
+    assert_eq!(EPOCH.load(Ordering::SeqCst), 0);
+
+    // A second ACK for the same parked claim coalesces with the first.
+    let _ = park(TIMER_BADGE, 0, 0);
+    assert_eq!(state().notification_credit, Some(CALLBACK));
+    state().scheduler_completes = true;
+    let permit = ParkedRootQueuedCallbackPermit::retained().unwrap();
+    assert!(unsafe { service_parked_queued_callback_scheduler(&permit, false) }.unwrap());
+    assert_eq!(state().notification_credit, None);
+    assert!(!unsafe { service_parked_queued_callback_scheduler(&permit, false) }.unwrap());
+    assert_eq!(EPOCH.load(Ordering::SeqCst), 1,
+        "duplicate notification authorizes only one completed epoch");
 }
 
 #[test]

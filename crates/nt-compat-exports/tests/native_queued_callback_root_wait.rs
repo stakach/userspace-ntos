@@ -162,9 +162,10 @@ fn serviced_notification_refreshes_the_owned_turn_before_credit_or_scheduler_ser
     let flow = function_body(FLOW, "pub(super) unsafe fn park_queued_callback_root_receive(");
     let service = flow.find("service_parked_queued_callback_notification(msg.badge)").unwrap();
     let refreshed = flow.find("refresh_queued_callback_after_notification(permit.0)").unwrap();
+    let recorded = flow.find("record_queued_callback_notification(permit.0)").unwrap();
     let scheduled = flow.find("service_parked_queued_callback_scheduler(&permit").unwrap();
-    assert!(service < refreshed && refreshed < scheduled,
-        "scheduler service must use the same claim's current permit");
+    assert!(service < refreshed && refreshed < recorded && recorded < scheduled,
+        "a completed ACK must retain exact credit through a refused scheduler service");
     assert!(flow[service..refreshed].contains(".is_err()")
         && flow[service..refreshed].contains("return QueuedCallbackPark::Turn(Turn::Exit)"),
         "uncertain notification ACK must never reach scheduler service");
