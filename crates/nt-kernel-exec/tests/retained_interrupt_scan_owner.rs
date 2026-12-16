@@ -3,6 +3,7 @@
 //! service resumes. The root validates physical route and Reply before supplying `ServiceKey`.
 
 use core::borrow::Borrow;
+use std::cell::Cell;
 use nt_kernel_exec::{
     InterruptConnection, InterruptConnectionIdentity, InterruptConnectionLease,
     InterruptConnectionRundown,
@@ -43,6 +44,70 @@ fn connection(interrupt: u64) -> InterruptConnection {
     }
 }
 
+struct DropTrackedLease<'a> {
+    lease: InterruptConnectionLease,
+    drops: &'a Cell<u32>,
+}
+
+impl Borrow<InterruptConnectionLease> for DropTrackedLease<'_> {
+    fn borrow(&self) -> &InterruptConnectionLease {
+        &self.lease
+    }
+}
+
+impl Drop for DropTrackedLease<'_> {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+#[test]
+fn rejected_scan_keeps_its_move_only_lease_alive_for_the_caller() {
+    let mut line = InterruptLineRundown::new(InterruptLineIdentity::new(0, 1, 9).unwrap());
+    let delivery = line.begin_delivery().unwrap();
+    let mut physical = InterruptConnectionRundown::new(
+        InterruptConnectionIdentity::new(7, 11, 0x100, 3).unwrap(),
+    );
+    let lease = physical.acquire_delivery().unwrap();
+    let drops = Cell::new(0);
+    let tracked = DropTrackedLease { lease, drops: &drops };
+    let stale_route = InterruptScan::try_from_connections(vec![connection(0x200)]).unwrap();
+    let refused = RetainedInterruptScanOwner::<ServiceKey, DropTrackedLease>::new(
+        delivery, vec![tracked], stale_route,
+    );
+    assert!(refused.is_err());
+    assert_eq!(drops.get(), 0, "a rejected owner cannot drop the exact lease");
+    assert!(physical.has_delivery_lease());
+    drop(refused);
+    assert_eq!(drops.get(), 1, "the caller decides when to release the returned lease");
+    physical.complete_delivery(lease).unwrap();
+}
+
+#[test]
+fn rejected_native_scan_returns_the_exact_delivery_leases_and_scan() {
+    let mut line = InterruptLineRundown::new(InterruptLineIdentity::new(0, 1, 9).unwrap());
+    let delivery = line.begin_delivery().unwrap();
+    let mut physical = InterruptConnectionRundown::new(
+        InterruptConnectionIdentity::new(7, 11, 0x100, 3).unwrap(),
+    );
+    let lease = physical.acquire_delivery().unwrap();
+    // The route was recycled after the lease snapshot. Rejecting the scan must not drop the
+    // live delivery or its exact rundown lease.
+    let scan = InterruptScan::try_from_connections(vec![connection(0x200)]).unwrap();
+    let Err((error, returned_delivery, returned_leases, mut returned_scan)) =
+        RetainedInterruptScanOwner::<ServiceKey>::new(delivery, vec![lease], scan)
+    else {
+        panic!("mismatched route must refuse the scan owner");
+    };
+    assert_eq!(error, nt_kernel_exec::RetainedInterruptScanError::InvalidOwner);
+    assert_eq!(returned_delivery, delivery);
+    assert_eq!(returned_leases, vec![lease]);
+    assert_eq!(returned_scan.next_isr().unwrap().interrupt, 0x200);
+    assert!(physical.has_delivery_lease());
+    physical.complete_delivery(returned_leases[0]).unwrap();
+    assert!(!physical.has_delivery_lease());
+}
+
 #[test]
 fn parked_first_isr_retains_line_and_leases_until_exact_resume_then_retires_once() {
     let mut line = InterruptLineRundown::new(InterruptLineIdentity::new(0, 1, 9).unwrap());
@@ -56,7 +121,8 @@ fn parked_first_isr_retains_line_and_leases_until_exact_resume_then_retires_once
     let scan =
         InterruptScan::try_from_connections(vec![connection(0x100), connection(0x200)]).unwrap();
     let mut owner: RetainedInterruptScanOwner<ServiceKey> =
-        RetainedInterruptScanOwner::new(delivery, vec![first_lease, second_lease], scan).unwrap();
+        RetainedInterruptScanOwner::new(delivery, vec![first_lease, second_lease], scan)
+            .ok().expect("valid line scan owner");
 
     assert_eq!(owner.next_isr().unwrap().interrupt, 0x100);
     let exact = ServiceKey {
@@ -142,7 +208,7 @@ fn parked_scan_returns_the_same_route_metadata_with_its_lease() {
     let scan = InterruptScan::try_from_connections(vec![connection(0x100)]).unwrap();
     let mut owner = RetainedInterruptScanOwner::<ServiceKey, LeasedRoute>::new(
         delivery, vec![LeasedRoute { lease, route: 0x42 }], scan,
-    ).unwrap();
+    ).ok().expect("valid line scan owner");
     assert_eq!(owner.next_isr().unwrap().interrupt, 0x100);
     let key = ServiceKey {
         lane_generation: 4, transaction: 8, parent_sequence: 12,

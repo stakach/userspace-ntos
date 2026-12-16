@@ -360,11 +360,21 @@ pub struct RetainedInterruptScanOwner<K, L = InterruptConnectionLease> {
 }
 
 impl<K: Eq, L: Borrow<InterruptConnectionLease>> RetainedInterruptScanOwner<K, L> {
+    /// Validation failure returns the delivery, leases and scan to the caller for explicit
+    /// quarantine or release; a live lease is not dropped on a route mismatch.
     pub fn new(
         delivery: InterruptLineDelivery,
         leases: Vec<L>,
         scan: InterruptScan,
-    ) -> Result<Self, RetainedInterruptScanError> {
+    ) -> Result<
+        Self,
+        (
+            RetainedInterruptScanError,
+            InterruptLineDelivery,
+            Vec<L>,
+            InterruptScan,
+        ),
+    > {
         if delivery.sequence == 0
             || delivery.identity.generation == 0
             || scan.cursor != 0
@@ -381,7 +391,12 @@ impl<K: Eq, L: Borrow<InterruptConnectionLease>> RetainedInterruptScanOwner<K, L
                     || lease.identity.connection_id != entry.interrupt
             })
         {
-            return Err(RetainedInterruptScanError::InvalidOwner);
+            return Err((
+                RetainedInterruptScanError::InvalidOwner,
+                delivery,
+                leases,
+                scan,
+            ));
         }
         Ok(Self {
             delivery,
