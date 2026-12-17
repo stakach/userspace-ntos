@@ -142,6 +142,12 @@ def readonly_attribute_path(text, name, *, readonly):
     """Return the exact visible path after a completed attrib query, or None."""
     if not re.fullmatch(r"[a-z0-9._-]+", name, re.IGNORECASE):
         return None
+    # The saved checkpoint appends OCR from the original console crop after
+    # full-frame OCR. Parse that crop as its own transcript: the annotation is
+    # not guest text, and the full frame can merge or split console glyphs.
+    _, marker, crop = text.rpartition("\nattrib crop: ")
+    if marker:
+        text = crop
     commands = [match for match in ATTRIB_COMMAND.finditer(text)
                 if match.group("name").casefold() == name.casefold()]
     if not commands:

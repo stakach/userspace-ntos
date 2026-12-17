@@ -57,6 +57,36 @@ def readback(readonly, *, directory=r"C:\Users\User"):
 
 
 class FileBasicInteractionTests(unittest.TestCase):
+    def test_verdict_uses_exact_attrib_crop_from_saved_boot1_ocr(self):
+        # Run 49946953218: both cropped checkpoints passed, but full-frame OCR
+        # merged the clear command with "Manager" and split the set filename.
+        baseline = ("Manager C:\\Users\\User>attrib basicproof.txt\n"
+                    "C:\\Users\\User>\n"
+                    "attrib crop: C:\\Users\\User>attrib basicproof.txt\n"
+                    "A C:\\Users\\User\\basicproof.txt\n"
+                    "C:\\Users\\User>\n")
+        final = ("C:\\Users\\User>attrib basicproof.txt\n"
+                 "A C:\\Users\\User\\basicproof.txt\n"
+                 "C:\\Users\\User>attrib basicproof. txt\n"
+                 "attrib crop: C:\\Users\\User>attrib basicproof.txt\n"
+                 "A oR C:\\Users\\User\\basicproof.txt\n"
+                 "C:\\Users\\User>\n")
+        required = ("basicproof-baseline-readback", "basicproof-readback")
+        outcome = InteractionOutcome(
+            requested=True, armed=True, completed=19, total=19,
+            visual_proof=VisualProof(True), required_checkpoints=required,
+            checkpoints={required[0]: VisualProof(True, ocr_text=baseline),
+                         required[1]: VisualProof(True, ocr_text=final)})
+        serial = SEALED + mounted_set(101, 160, 81) + mounted_set(102, 161, 82)
+        verdict = boot_verdict(serial, outcome)
+        self.assertTrue(verdict.passed, verdict.reasons)
+
+        # A stale full-frame target cannot override a disagreeing exact crop.
+        wrong = final.replace("attrib crop: C:\\Users\\User>",
+                              "attrib crop: C:\\Users\\Other>")
+        outcome.checkpoints[required[1]] = VisualProof(True, ocr_text=wrong)
+        self.assertFalse(boot_verdict(serial, outcome).passed)
+
     def test_verdict_rejects_local_set_receipts_despite_visible_target_readbacks(self):
         required = ("basicproof-baseline-readback", "basicproof-readback")
         outcome = InteractionOutcome(
