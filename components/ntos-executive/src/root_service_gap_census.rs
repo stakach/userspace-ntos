@@ -8,7 +8,7 @@ use nt_hosted_runtime::{CounterDelta, HotProcessCost, HotProcessRank,
     GapFileRpcIdentity, GapFileRpcRefusal, GapFileRpcSnapshot, GapFileRpcTickets,
     GapIoKind, GapIoObservation, GapRouteSnapshot, RootGapFileRpcLedger, RootGapRouteLedger,
     RootGapBaselineBudget, RootGapObservation, RootServiceGapLedger, RootRuntimeDelta,
-    RuntimeSample, SpanOwner, rank_hot_process_deltas, top_counter_deltas};
+    OpenCloseGap, RuntimeSample, SpanOwner, rank_hot_process_deltas, top_counter_deltas};
 
 const ROWS: usize = super::installer_child_span_census::ROWS;
 const STEPS: usize = crate::reply_tail_step_census::STEPS;
@@ -255,9 +255,11 @@ pub(crate) fn capture_delta(owner: SpanOwner, return_at_100ns: u64)
     Some(summary)
 }
 
-pub(crate) fn sample(owner: SpanOwner, return_at_100ns: u64, now: u64,
+pub(crate) fn sample(gap: OpenCloseGap,
     root: Option<RuntimeSample>, counters: Option<CounterSummary>) {
     if !crate::serial_records::is_root_executor() { return; }
+    let OpenCloseGap { owner, return_at_100ns, age_100ns, .. } = gap;
+    let now = return_at_100ns.saturating_add(age_100ns);
     let slot = unsafe { (&*core::ptr::addr_of!(LEDGER)) }.slot(owner, return_at_100ns);
     let Some(observation) = unsafe { (&mut *core::ptr::addr_of_mut!(LEDGER)) }
         .sample(owner, return_at_100ns, now, root) else { return; };
@@ -268,7 +270,7 @@ pub(crate) fn sample(owner: SpanOwner, return_at_100ns: u64, now: u64,
     let rpc = slot.and_then(|slot| unsafe { (&*core::ptr::addr_of!(FILE_RPC_LEDGER)) }
         .sample(slot, owner, return_at_100ns));
     print_file_rpc_observation(b"sample", observation, rpc);
-    print_observation(b"sample", observation, counters);
+    print_observation(b"sample", observation, gap, counters);
 }
 
 fn print_file_rpc_observation(phase: &[u8], observation: RootGapObservation,
@@ -338,9 +340,11 @@ fn print_file_rpc_observation(phase: &[u8], observation: RootGapObservation,
     }
 }
 
-pub(crate) fn finish(owner: SpanOwner, return_at_100ns: u64, now: u64, is_unmap: bool,
+pub(crate) fn finish(gap: OpenCloseGap, is_unmap: bool,
     root: Option<RuntimeSample>, counters: Option<CounterSummary>) {
     if !crate::serial_records::is_root_executor() { return; }
+    let OpenCloseGap { owner, return_at_100ns, age_100ns, .. } = gap;
+    let now = return_at_100ns.saturating_add(age_100ns);
     let ledger = unsafe { &mut *core::ptr::addr_of_mut!(LEDGER) };
     let slot = ledger.slot(owner, return_at_100ns);
     let observation = ledger.finish(owner, return_at_100ns, now, is_unmap, root);
@@ -355,7 +359,7 @@ pub(crate) fn finish(owner: SpanOwner, return_at_100ns: u64, now: u64, is_unmap:
             counters.routes, counters.outer_file_calls);
     }
     print_file_rpc_observation(b"unmap-entry", observation, rpc);
-    print_observation(b"unmap-entry", observation, counters);
+    print_observation(b"unmap-entry", observation, gap, counters);
 }
 
 pub(crate) fn retire(owner: SpanOwner) {
@@ -438,7 +442,7 @@ pub(crate) fn print_budget() {
     }
 }
 
-fn print_observation(phase: &[u8], observation: RootGapObservation,
+fn print_observation(phase: &[u8], observation: RootGapObservation, gap: OpenCloseGap,
     counters: Option<CounterSummary>) {
     print_str(b"[installer-child-root-gap] phase="); print_str(phase);
     print_str(b" pi/pgen/tid/tgen/return-at/observed-at/age-ms/root-sc-separate-window-kind/bound-us/donated-us=");
@@ -457,6 +461,10 @@ fn print_observation(phase: &[u8], observation: RootGapObservation,
         if index != 0 { print_str(b"/"); }
         print_u64(value);
     }
+    print_str(b" routed-fault-acknowledged-wall-100ns/unresolved=");
+    print_u64(gap.acknowledged_fault_overlap_100ns);
+    print_str(b"/");
+    print_u64(u64::from(gap.routed_fault_unresolved));
     let Some(counters) = counters else {
         print_str(b" tsc-counter-regression-or-unavailable=1\n"); return;
     };

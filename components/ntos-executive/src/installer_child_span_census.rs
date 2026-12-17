@@ -277,7 +277,7 @@ pub(crate) fn begin(handler: &ExecNtHandler, pi: usize, tid: u64,
         owner, ssn, now, runtime) };
     if let Some(gap) = open {
         if begun {
-            super::root_service_gap_census::finish(owner, gap.return_at_100ns, now,
+            super::root_service_gap_census::finish(gap,
                 ssn == SSN_NT_UNMAP_VIEW_OF_SECTION, runtime.root, counters);
         } else { super::root_service_gap_census::retire(owner); }
     }
@@ -380,6 +380,10 @@ pub(crate) fn maybe_sample_gap(handler: &ExecNtHandler, now: u64) {
         // Earlier candidates can perform debug IPC and serial output. Timestamp this
         // exact candidate at its own counter boundary, not at the start of the pass.
         let sample_at = monotonic_time_100ns();
+        let Some(observation) = (unsafe {
+            (&*core::ptr::addr_of!(SPANS)).open_close_gap(owner, sample_at)
+        }).filter(|current| current.return_at_100ns == return_at
+            && current.from_status == gap.from_status) else { continue; };
         let root_counters = super::root_service_gap_census::capture_delta(owner, return_at);
         let runtime = runtime_sample(handler, owner, badge);
 
@@ -410,8 +414,7 @@ pub(crate) fn maybe_sample_gap(handler: &ExecNtHandler, now: u64) {
             && handler.hosted_thread_tcb_for_badge(badge) == Some(tcb)
             && still_same_gap
         {
-            super::root_service_gap_census::sample(owner, return_at, sample_at,
-                runtime.root, root_counters);
+            super::root_service_gap_census::sample(observation, runtime.root, root_counters);
             print_str(b"[installer-child-open-close-gap-tcb] pi/pgen/tid/tgen/badge/tcb/return-at-100ns/sample-at-100ns/age-ms/close-status/regs-valid/state/sched/enqueued/active-sc/pending-reply/reply-to/fault-type/blocked-is-call/call-reply-kind/call-reply-index/receiver-tcb/receiver-cspace/receiver-state=");
             for (index, value) in [owner.process_index as u64, owner.process_generation,
                 owner.thread_id, owner.thread_generation, badge, tcb,

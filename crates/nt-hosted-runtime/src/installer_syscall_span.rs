@@ -108,6 +108,10 @@ pub struct OpenCloseGap {
     pub from_status: u32,
     pub return_at_100ns: u64,
     pub age_100ns: u64,
+    /// Overlap of exact routed faults whose Replies have already been acknowledged.
+    pub acknowledged_fault_overlap_100ns: u64,
+    /// An admitted routed fault in this interval has no acknowledged Reply yet.
+    pub routed_fault_unresolved: bool,
 }
 
 /// Finite diagnostic claims, independent of the physical timer. Each exact child can
@@ -670,9 +674,13 @@ impl<const N: usize, const TOP: usize> InstallerSyscallSpans<N, TOP> {
         if row.active.is_some() || row.pending.is_some() { return None; }
         let last = row.last_return?;
         if last.ssn != SSN_NT_CLOSE || last.status == STATUS_PENDING { return None; }
-        Some(OpenCloseGap { owner, from_status: last.status,
-            return_at_100ns: last.at_100ns,
-            age_100ns: now.checked_sub(last.at_100ns)? })
+        let age_100ns = now.checked_sub(last.at_100ns)?;
+        Some(OpenCloseGap { owner, from_status: last.status, return_at_100ns: last.at_100ns,
+            age_100ns,
+            acknowledged_fault_overlap_100ns: row.completed_fault_open_gap_100ns.min(age_100ns),
+            routed_fault_unresolved: row.active_fault.is_some_and(|fault|
+                !fault.crossed_next_entry && fault.entered_at_100ns <= now),
+        })
     }
 
     /// Arm a single observation deadline for the exact terminal Close after the native
@@ -799,12 +807,50 @@ mod tests {
         assert!(ledger.return_from_dispatch(A, SSN_NT_CLOSE, 0xC000_0008, 200));
         assert_eq!(ledger.open_close_gap(A, 5_000_200), Some(OpenCloseGap {
             owner: A, from_status: 0xC000_0008, return_at_100ns: 200,
-            age_100ns: 5_000_000,
+            age_100ns: 5_000_000, acknowledged_fault_overlap_100ns: 0,
+            routed_fault_unresolved: false,
         }));
         assert!(ledger.begin(A, SSN_NT_UNMAP_VIEW_OF_SECTION, 5_000_300));
         assert_eq!(ledger.open_close_gap(A, 5_000_400), None);
         assert!(ledger.return_from_dispatch(A, SSN_NT_UNMAP_VIEW_OF_SECTION, 0, 5_000_500));
         assert_eq!(ledger.open_close_gap(A, 5_000_600), None);
+    }
+
+    #[test]
+    fn open_close_gap_reports_fault_overlap_only_for_the_observed_return() {
+        let mut ledger = InstallerSyscallSpans::<1, 2>::new();
+        assert!(ledger.activate(A));
+        assert!(ledger.begin(A, SSN_NT_CLOSE, 100));
+        assert!(ledger.return_from_dispatch(A, SSN_NT_CLOSE, 0, 200));
+
+        let first = ledger.fault_enter(A, 7, 250).unwrap();
+        let pending = ledger.open_close_gap(A, 300).unwrap();
+        assert_eq!(pending.acknowledged_fault_overlap_100ns, 0);
+        assert!(pending.routed_fault_unresolved);
+        assert!(ledger.fault_reply_accepted(first, 350));
+        let settled = ledger.open_close_gap(A, 400).unwrap();
+        assert_eq!(settled.acknowledged_fault_overlap_100ns, 100);
+        assert!(!settled.routed_fault_unresolved);
+
+        let second = ledger.fault_enter(A, 8, 420).unwrap();
+        assert!(ledger.begin(A, SSN_NT_CLOSE, 450));
+        assert!(ledger.return_from_dispatch(A, SSN_NT_CLOSE, 0, 470));
+        assert!(ledger.fault_reply_accepted(second, 500));
+        let newer = ledger.open_close_gap(A, 550).unwrap();
+        assert_eq!(newer.return_at_100ns, 470);
+        assert_eq!(newer.acknowledged_fault_overlap_100ns, 0);
+        assert!(!newer.routed_fault_unresolved);
+        let old_owner_fault = ledger.fault_enter(A, 9, 560).unwrap();
+        let reused = SpanOwner { thread_generation: A.thread_generation + 1, ..A };
+        assert!(ledger.activate(reused));
+        assert_eq!(ledger.open_close_gap(A, 600), None);
+        assert_eq!(ledger.open_close_gap(reused, 600), None);
+        assert!(ledger.begin(reused, SSN_NT_CLOSE, 610));
+        assert!(ledger.return_from_dispatch(reused, SSN_NT_CLOSE, 0, 620));
+        assert!(!ledger.fault_reply_accepted(old_owner_fault, 630));
+        let reused_gap = ledger.open_close_gap(reused, 640).unwrap();
+        assert_eq!(reused_gap.acknowledged_fault_overlap_100ns, 0);
+        assert!(!reused_gap.routed_fault_unresolved);
     }
 
     #[test]
