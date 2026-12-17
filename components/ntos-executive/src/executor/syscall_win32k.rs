@@ -593,6 +593,7 @@ pub(super) unsafe fn syscall_win32k_route(
     let mut message_output_stage_failed = false;
     let mut published_char_output = None;
     let mut published_char_unit = None;
+    let mut published_keyboard_output = None;
     let mut diagnostic_batch_receipt = 0u64;
     let mut dispatch_char_input = None;
     if msg_syscall {
@@ -4571,14 +4572,19 @@ pub(super) unsafe fn syscall_win32k_route(
                     print_str(b"\n");
                 }
                 st = 0;
-            } else if explorer_gui_client {
-                published_char_output = nt_user_callback::published_char_message(
+            } else {
+                published_keyboard_output = nt_user_callback::published_keyboard_message(
                     lp.msg.m0, st, direct_provider_output_len, output,
                 );
-                if published_char_output.is_some() {
-                    published_char_unit = nt_user_callback::published_char_code_unit(
+                if explorer_gui_client {
+                    published_char_output = nt_user_callback::published_char_message(
                         lp.msg.m0, st, direct_provider_output_len, output,
                     );
+                    if published_char_output.is_some() {
+                        published_char_unit = nt_user_callback::published_char_code_unit(
+                            lp.msg.m0, st, direct_provider_output_len, output,
+                        );
+                    }
                 }
             }
         }
@@ -5007,6 +5013,11 @@ pub(super) unsafe fn syscall_win32k_route(
         && authenticated_handler_result == Some(st)
         && !callback_suspended && !handoff.parked && dispatch_entered
     {
+        if let Some(message) = published_keyboard_output {
+            crate::gui_keyboard_trace::immediate(
+                &nt_handler, dispatch_client, dispatch_id, message,
+            );
+        }
         if let Some(message) = published_char_output {
             crate::explorer_text_paint_trace::arm(
                 &nt_handler, dispatch_client, message, published_char_unit, dispatch_id,

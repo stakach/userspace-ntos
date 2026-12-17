@@ -27,7 +27,8 @@ pub(crate) use parked_turns::{
     StartAdmissionDrive,
 };
 use parked_turns::{
-    ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
+    ensure_queued_callback_root_turn, queued_callback_notification_owner,
+    prepare_parked_add_device_receive,
     prepare_parked_queued_callback_receive, prepare_parked_retained_receive,
     queued_callback_turn_can_park, queued_callback_turn_wait,
     note_queued_callback_turn_admission, release_root_add_device_turn,
@@ -4396,6 +4397,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     use nt_user_callback::CompletedEffect;
     let mut copied_char_output = None;
     let mut copied_char_unit = None;
+    let mut copied_keyboard_output = None;
     let winlogon_completion = live_gui_caller_role(
         nt_handler, dispatch.logical_caller, completion_pi,
     ) == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -4487,6 +4489,10 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             return CompletedEffect::Uncertain;
         }
         if output_len == win32k_glue::COMPLETED_MSG_SNAPSHOT_BYTES {
+            copied_keyboard_output = nt_user_callback::published_keyboard_message(
+                dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                &dispatch.arg_snapshot[..output_len],
+            );
             copied_char_output = nt_user_callback::published_char_message(
                 dispatch.ssn, dispatch.status, dispatch.provider_output_len,
                 &dispatch.arg_snapshot[..output_len],
@@ -4603,6 +4609,13 @@ unsafe fn process_completed_user_callback_outer_dispatch(
         dispatch.ssn, dispatch.args, dispatch.status, dispatch.dispatch_return);
     // The entire parked completion has settled, including all staged outputs.
     // A provider result or a copied snapshot alone cannot arm the edit epoch.
+    if let (Some(caller), Some(message), Some(context)) = (
+        dispatch.logical_caller, copied_keyboard_output, dispatch.dispatch_context,
+    ) {
+        crate::gui_keyboard_trace::retained(
+            nt_handler, caller, context.dispatch_id, message,
+        );
+    }
     if let (Some(caller), Some(message), Some(context)) = (
         dispatch.logical_caller, copied_char_output, dispatch.dispatch_context,
     ) {
@@ -15816,6 +15829,46 @@ unsafe fn trace_queued_callback_root_failure(
         top.map(|selector| crate::driver_launch::queued_callback_root_retired(selector)),
         action, u8::from(crate::driver_launch::unsettled_queued_callback()));
     sel4_rt::print_record(record.bytes());
+}
+
+/// One terminal notification refusal ends the loop, so this fixed-shape receipt is bounded
+/// without sampling. Both identities are complete or explicitly absent; no formatting buffer
+/// can silently truncate the claim, physical dispatch epoch, or Reply that refused credit.
+unsafe fn trace_queued_callback_notification_refusal(
+    stage: &'static [u8], current: &[QueuedCallbackSelector],
+) {
+    use crate::driver_launch::QueuedCallbackRootAction as Action;
+    let selected = crate::driver_launch::queued_callback_root_action();
+    let (kind, selector) = match selected {
+        Some(Action::NeedsChild(selector)) => (b"needs-child".as_slice(), Some(selector)),
+        Some(Action::ResumeRecordedStep(selector)) => (b"resume-step".as_slice(), Some(selector)),
+        Some(Action::RetryRestore(selector)) => (b"retry-restore".as_slice(), Some(selector)),
+        Some(Action::ServiceOwnedWait(selector)) => (b"service-owned-wait".as_slice(), Some(selector)),
+        None => (b"none".as_slice(), None),
+    };
+    let print_identity = |owner: Option<QueuedCallbackSelector>| {
+        match owner {
+            Some(owner) => {
+                print_str(b"present");
+                for word in owner.diagnostic_identity() {
+                    print_str(b"/");
+                    print_u64(word);
+                }
+            }
+            None => print_str(b"none"),
+        }
+    };
+    print_str(b"[queued-callback-notification-refusal] stage=");
+    print_str(stage);
+    print_str(b" depth=");
+    print_u64(current.len() as u64);
+    print_str(b" top=");
+    print_identity(current.last().copied());
+    print_str(b" selected-kind=");
+    print_str(kind);
+    print_str(b" selected=");
+    print_identity(selector);
+    print_str(b" identity=index/sequence/domain/cookie/head/item/lane/lane-gen/epoch/reply missing=explicit truncated=0\n");
 }
 
 /// Census totals of asynchronous callers held while their dispatch was in flight (#427).
