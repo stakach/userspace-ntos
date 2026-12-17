@@ -8,6 +8,41 @@ use super::*;
 
 static BASIC_OWNER_RECEIPTS: AtomicU64 = AtomicU64::new(0);
 const BASIC_OWNER_RECEIPT_LIMIT: u64 = 4096;
+static BASIC_TARGET_RECEIPTS: AtomicU64 = AtomicU64::new(0);
+const BASIC_TARGET_RECEIPT_LIMIT: u64 = 4096;
+
+fn basic_target_receipt(identity: BasicIdentity, name: Option<&[u16]>) {
+    if BASIC_TARGET_RECEIPTS.fetch_add(1, Ordering::Relaxed) >= BASIC_TARGET_RECEIPT_LIMIT {
+        return;
+    }
+    // This evidence must never silently truncate or replace part of the retained name.
+    let exact = name.is_some_and(|units| {
+        units.len() <= 120 && units.iter().all(|unit| {
+            u8::try_from(*unit).is_ok_and(|byte| (b' '..=b'~').contains(&byte) && byte != b'"')
+        })
+    });
+    crate::print_str(b"[mounted-basic-target] stage=park irp=");
+    crate::print_u64(identity.irp.raw());
+    crate::print_str(b" file=");
+    crate::print_u64(identity.file.raw());
+    crate::print_str(b" context=");
+    crate::print_u64(identity.context.raw());
+    crate::print_str(b" mount=");
+    crate::print_u64(identity.mount.value());
+    crate::print_str(b" overlay_mount=");
+    crate::print_u64(identity.overlay_mount.value());
+    crate::print_str(b" overlay_file=");
+    crate::print_u64(identity.overlay_file);
+    crate::print_str(b" exact=");
+    crate::print_u64(exact as u64);
+    crate::print_str(b" path=\"");
+    if exact {
+        for unit in name.expect("exact name was checked") {
+            crate::debug_put_char(*unit as u8);
+        }
+    }
+    crate::print_str(b"\"\n");
+}
 
 fn basic_owner_receipt(stage: &[u8], entry: &MountedBasicSet, status: NtStatus) {
     if BASIC_OWNER_RECEIPTS.fetch_add(1, Ordering::Relaxed) >= BASIC_OWNER_RECEIPT_LIMIT {
@@ -97,6 +132,9 @@ impl MountedVolumeBackend {
             input,
             phase: BasicPhase::Captured,
         });
+        let identity = self.pending_basic.last().expect("just parked Basic owner").identity;
+        let name = self.opens.get(context, file.raw()).ok().map(|record| record.name);
+        basic_target_receipt(identity, name);
         Ok(DispatchOutcome::Pending)
     }
 

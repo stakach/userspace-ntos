@@ -15,6 +15,7 @@ import unittest
 
 from scripts.ci_kvm_verdict import (INTERACTION_CHECKPOINT_STOP, InteractionOutcome,
                                     boot_verdict)
+from scripts.ci_kvm_filebasic_disk_state import next_state
 
 REPO = Path(__file__).resolve().parents[2]
 WORKFLOW = REPO / ".github/workflows/native-kvm-smoke.yml"
@@ -33,7 +34,12 @@ boot = int(count.read_text()) + 1 if count.exists() else 1
 count.write_text(str(boot))
 scenario = json.loads(os.environ["SCENARIO"])[boot - 1]
 Path("native-kvm-smoke.log").write_text(f"boot {boot}\n")
-Path("native-kvm-interact.jsonl").write_text(f"interaction {boot}\n")
+Path("native-kvm-interact.jsonl").write_text(
+    json.dumps({"event": "checkpoint", "name": "basicproof-create", "passed": True}) + "\n"
+    if scenario.get("created_basicproof") else
+    json.dumps({"event": "checkpoint", "name": "start-menu", "passed": False}) + "\n"
+    if os.environ.get("INTERACTION_PROFILE") == "filebasic" else f"interaction {boot}\n")
+Path(f"native-kvm-boot-args-{boot}.json").write_text(json.dumps(sys.argv[1:]))
 Path("native-kvm-verdict.json").write_text(json.dumps(
     {"boot": boot, "passed": scenario["status"] == 0,
      "desktop_passed": scenario["desktop"]}))
@@ -52,18 +58,26 @@ def boot_step_script():
     return script.replace("${{ inputs.boot_runs || '1' }}", "2")
 
 
-def run_two_boots(*scenario):
+def disk_validation_script():
+    workflow = WORKFLOW.read_text()
+    step = workflow.split("      - name: Validate disk continuation mode\n", 1)[1]
+    step = step.split("\n      - name:", 1)[0]
+    return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+
+def run_two_boots(*scenario, interaction_profile="desktop", filebasic_disk_state="fresh"):
     root = Path(tempfile.mkdtemp())
     try:
         (root / "scripts").mkdir()
         (root / "scripts/ci_kvm_smoke.py").write_text(FAKE_RUNNER)
-        for helper in ("ci_kvm_boot_sequence.py",):
+        for helper in ("ci_kvm_boot_sequence.py", "ci_kvm_filebasic_disk_state.py"):
             if (REPO / "scripts" / helper).exists():
                 shutil.copy(REPO / "scripts" / helper, root / "scripts" / helper)
         (root / "rust-micro/.tmp").mkdir(parents=True)
         (root / "rust-micro/.tmp/disk.img").write_bytes(b"disk")
         env = {**os.environ, "SCENARIO": json.dumps(list(scenario)), "BOOT_SECONDS": "60",
-               "INTERACT": "1", "INTERACTION_PROFILE": "desktop"}
+               "INTERACT": "1", "INTERACTION_PROFILE": interaction_profile,
+               "FILEBASIC_DISK_STATE": filebasic_disk_state}
         for name in ("REQUIRE_PASSIVE_WORKER_PROBE", "REQUIRE_FAULT_SUPERVISOR_PROBE",
                      "REQUIRE_PROCESSOR_ROUTE", "REQUIRE_TIMER_WORKER", "REQUIRE_DELAY_ROUTE",
                      "REQUIRE_FOCUS_OBSERVER"):
@@ -98,6 +112,74 @@ class DesktopGateTests(unittest.TestCase):
 
 
 class TwoBootWorkflowTests(unittest.TestCase):
+    def test_persisted_filebasic_state_requires_continuation(self):
+        script = disk_validation_script()
+        base = {**os.environ, "FILEBASIC_DISK_STATE": "persisted",
+                "INTERACTION_PROFILE": "filebasic", "INTERACT": "1",
+                "RESUME_RUN_ID": "", "RESUME_RUN_ATTEMPT": "",
+                "MIGRATE_RUN_ID": "", "MIGRATE_RUN_ATTEMPT": ""}
+        refused = subprocess.run(["bash", "-e", "-c", script], env=base,
+                                 text=True, capture_output=True, check=False)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertIn("requires FileBasic interaction and a continued disk", refused.stderr)
+        allowed = subprocess.run(["bash", "-e", "-c", script],
+                                 env={**base, "MIGRATE_RUN_ID": "123",
+                                      "MIGRATE_RUN_ATTEMPT": "1"},
+                                 text=True, capture_output=True, check=False)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+        for override in ({"INTERACTION_PROFILE": "desktop"}, {"INTERACT": ""}):
+            with self.subTest(override=override):
+                refused = subprocess.run(["bash", "-e", "-c", script],
+                                         env={**base, "MIGRATE_RUN_ID": "123",
+                                              "MIGRATE_RUN_ATTEMPT": "1", **override},
+                                         text=True, capture_output=True, check=False)
+                self.assertNotEqual(refused.returncode, 0)
+
+    def test_migrated_filebasic_disk_stays_persisted_when_boot_1_fails_before_create(self):
+        result, boots, evidence = run_two_boots(
+            {"status": 1, "desktop": True}, {"status": 0, "desktop": True},
+            interaction_profile="filebasic", filebasic_disk_state="persisted")
+        self.assertEqual(boots, 2, result.stderr)
+        for boot in (1, 2):
+            self.assertIn("--expect-persisted-basicproof",
+                          json.loads(evidence[f"native-kvm-boot-args-{boot}.json"]))
+
+    def test_fresh_filebasic_disk_becomes_persisted_after_create_checkpoint(self):
+        result, boots, evidence = run_two_boots(
+            {"status": 1, "desktop": True, "created_basicproof": True},
+            {"status": 0, "desktop": True}, interaction_profile="filebasic")
+        self.assertEqual(boots, 2, result.stderr)
+        self.assertNotIn("--expect-persisted-basicproof",
+                         json.loads(evidence["native-kvm-boot-args-1.json"]))
+        self.assertIn("--expect-persisted-basicproof",
+                      json.loads(evidence["native-kvm-boot-args-2.json"]))
+
+    def test_fresh_filebasic_disk_remains_fresh_when_boot_1_stops_before_create(self):
+        result, boots, evidence = run_two_boots(
+            {"status": 1, "desktop": True}, {"status": 0, "desktop": True},
+            interaction_profile="filebasic")
+        self.assertEqual(boots, 2, result.stderr)
+        self.assertNotIn("--expect-persisted-basicproof",
+                         json.loads(evidence["native-kvm-boot-args-2.json"]))
+
+    def test_fresh_filebasic_state_requires_parseable_interaction_evidence(self):
+        root = Path(tempfile.mkdtemp())
+        try:
+            log = root / "native-kvm-interact.jsonl"
+            with self.assertRaisesRegex(ValueError, "unavailable"):
+                next_state("fresh", log)
+            log.write_text("not JSON\n")
+            with self.assertRaisesRegex(ValueError, "invalid"):
+                next_state("fresh", log)
+            log.write_text("{}\n")
+            with self.assertRaisesRegex(ValueError, "no recognized event"):
+                next_state("fresh", log)
+            log.write_text(json.dumps({"event": "checkpoint", "name": "basicproof-create",
+                                       "passed": False}) + "\n")
+            self.assertEqual(next_state("fresh", log), "fresh")
+        finally:
+            shutil.rmtree(root)
+
     def test_a_sealed_boot_with_a_failed_interaction_still_reboots_and_fails_the_job(self):
         result, boots, evidence = run_two_boots({"status": 1, "desktop": True},
                                                 {"status": 0, "desktop": True})
