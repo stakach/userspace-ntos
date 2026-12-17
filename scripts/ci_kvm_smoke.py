@@ -1523,8 +1523,8 @@ def main():
                             sample_busy_pointer_owner, INTERACTION_LOG,
                             max_seconds=min(90, remaining))
                         if busy_pointer_probe is not None:
-                            print("Guest step-2 busy cursor refused; observing without input "
-                                  "for at most 90s", flush=True)
+                            print(f"Guest step-{busy_pointer_probe.step} busy cursor refused; "
+                                  "observing without input for at most 90s", flush=True)
                         else:
                             terminal_reason = INTERACTION_CHECKPOINT_STOP
                             print("Guest interaction checkpoint failed; stopping bounded boot",

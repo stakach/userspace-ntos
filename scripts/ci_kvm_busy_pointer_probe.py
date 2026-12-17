@@ -14,11 +14,12 @@ import time
 MAX_OBSERVATION_SECONDS = 90
 OBSERVATION_INTERVAL_SECONDS = 10
 POINTING_INK_PIXELS = 8
+ELIGIBLE_STEPS = {(2, "desktop-pointer"), (3, "start-menu")}
 
 
 class BusyPointerObservation:
     def __init__(self, runner, capture, sample, log_path, clock, max_seconds,
-                 baseline, target):
+                 baseline, target, step, step_name):
         self.capture = capture
         self.sample = sample
         self.cursor_probe = runner.cursor_probe
@@ -27,6 +28,8 @@ class BusyPointerObservation:
         self.armed_at = runner.armed_at
         self.baseline = baseline
         self.target = target
+        self.step = step
+        self.step_name = step_name
         self.started_at = clock()
         self.deadline = self.started_at + min(MAX_OBSERVATION_SECONDS, max_seconds)
         self.next_at = self.started_at
@@ -38,18 +41,21 @@ class BusyPointerObservation:
     @classmethod
     def from_failed_interaction(cls, runner, capture, sample, log_path,
                                 clock=time.monotonic, max_seconds=90):
-        """Only the recorded step-2, no-arrow timeout admits passive observation."""
+        """Only an exact early desktop or Start no-arrow timeout admits observation."""
         failure = runner.last_failure
-        if (not runner.halted or runner.index != 1
-                or len(runner.script.steps) < 2
-                or runner.script.steps[1].name != "desktop-pointer"
-                or failure != {"step": 2, "name": "desktop-pointer",
+        step = runner.index + 1
+        if (not runner.halted or len(runner.script.steps) <= runner.index
+                or runner.index < 0):
+            return None
+        step_name = runner.script.steps[runner.index].name
+        if ((step, step_name) not in ELIGIBLE_STEPS
+                or failure != {"step": step, "name": step_name,
                                "what": "action 1 verified_click",
                                "error": "guest cursor did not settle within bounded time"}
                 or runner.cursor_probe is None or max_seconds <= 0):
             return None
         receipts = [receipt for receipt in runner.cursor_receipts
-                    if receipt.get("step") == 2]
+                    if receipt.get("step") == step]
         if (not receipts or any(receipt.get("position") is not None
                                 and receipt.get("footprint") is not None
                                 and receipt.get("achromatic_pixels", 0)
@@ -63,7 +69,7 @@ class BusyPointerObservation:
                        or receipt.get("target") != target for receipt in receipts)):
             return None
         return cls(runner, capture, sample, log_path, clock, max_seconds,
-                   baseline, tuple(target))
+                   baseline, tuple(target), step, step_name)
 
     def _record(self, receipt):
         try:
@@ -81,6 +87,7 @@ class BusyPointerObservation:
         self.finished = True
         self.finished_at = min(at, self.deadline)
         self._record({"event": "busy-pointer-probe-end", "reason": reason,
+                      "step": self.step, "name": self.step_name,
                       "after_failure_seconds": round(self.finished_at - self.started_at, 2),
                       "frames": self.attempt})
 
@@ -92,7 +99,7 @@ class BusyPointerObservation:
             self._finish("deadline", now)
             return
         self.attempt += 1
-        name = (f"native-kvm-interact-02-desktop-pointer-busy-probe-"
+        name = (f"native-kvm-interact-{self.step:02d}-{self.step_name}-busy-probe-"
                 f"{self.attempt:02d}.ppm")
         try:
             self.capture(name)
@@ -104,9 +111,12 @@ class BusyPointerObservation:
                 raise RuntimeError("busy pointer owner sample unavailable")
             frame_at = self.clock()
             recorded = self._record({"event": "busy-pointer-probe",
+                          "step": self.step, "name": self.step_name,
                           "elapsed_seconds": round(frame_at - self.armed_at, 2),
                           "after_failure_seconds": round(frame_at - self.started_at, 2),
                           "attempt": self.attempt, "file": name,
+                          "baseline_file": self.baseline,
+                          "target": list(self.target),
                           "image_sha256": proof.image_sha256,
                           "position": list(proof.position) if proof.position else None,
                           "footprint": list(proof.footprint) if proof.footprint else None,
@@ -124,7 +134,8 @@ class BusyPointerObservation:
                 self._finish("log-error", self.clock())
                 return
         except (OSError, RuntimeError, ValueError, KeyError) as error:
-            self._record({"event": "busy-pointer-probe-error", "attempt": self.attempt,
+            self._record({"event": "busy-pointer-probe-error", "step": self.step,
+                          "name": self.step_name, "attempt": self.attempt,
                           "error": str(error)})
             self._finish("probe-error", self.clock())
             return
