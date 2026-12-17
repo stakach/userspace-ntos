@@ -139,6 +139,11 @@ unsafe fn ensure_queued(p: &mut Parked, permit: &ParkedRootQueuedCallbackPermit)
     ensure_queued_callback_root_turn(p, permit)
 }
 unsafe fn settle_queued(p: &mut Parked) -> bool { settle_parked_queued_callback_turn(p) }
+unsafe fn refresh_after_notification(
+    p: &mut Parked, expected: driver_launch::QueuedCallbackSelector,
+) -> Option<ParkedRootQueuedCallbackPermit> {
+    p.refresh_queued_callback_after_notification(expected)
+}
 /// What code outside the root loop reads: (AddDevice fence, queued fence).
 fn observed() -> (bool, bool) {
     let snapshot = parked_turn_snapshot();
@@ -202,7 +207,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 17 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 18 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -587,6 +592,44 @@ fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
         assert!(!ensure_queued(&mut p, &permit));
         assert_eq!(take_log(), vec!["root-failure:not-newer-child".to_owned()]);
         assert_eq!(queued_owners(&p), vec![refreshed, newer]);
+    }
+}
+
+#[test]
+fn serviced_notification_reselects_only_the_same_claims_current_reply() {
+    let _guard = begin();
+    let mut p = parked();
+    let original = Selector { claim: 1, reply: 70 };
+    unsafe {
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(original));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        let permit = ParkedRootQueuedCallbackPermit::retained().unwrap();
+        assert!(ensure_queued(&mut p, &permit));
+        take_log();
+
+        // The ACKed timer serviced the callback, and its own row parked a new Reply.
+        let refreshed = Selector { claim: 1, reply: 71 };
+        *driver_launch::REFRESHED.lock().unwrap() = Some(refreshed);
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(refreshed));
+        assert_eq!(refresh_after_notification(&mut p, original).unwrap().0, refreshed);
+        assert_eq!(queued_owners(&p), vec![refreshed]);
+        assert!(take_log().is_empty(), "refresh keeps one retirement watch");
+
+        // A stale arrival cannot claim the new Reply. A duplicate can observe it again,
+        // but this observation alone grants no scheduler credit.
+        assert!(refresh_after_notification(&mut p, original).is_none());
+        assert_eq!(refresh_after_notification(&mut p, refreshed).unwrap().0, refreshed);
+
+        // An action for another claim never changes this turn.
+        let foreign = Selector { claim: 2, reply: 80 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(foreign));
+        assert!(refresh_after_notification(&mut p, refreshed).is_none());
+        assert_eq!(queued_owners(&p), vec![refreshed]);
+
+        // An uncertain service with no authenticated current action grants no owner.
+        *driver_launch::ACTION.lock().unwrap() = None;
+        assert!(refresh_after_notification(&mut p, refreshed).is_none());
+        assert_eq!(queued_owners(&p), vec![refreshed]);
     }
 }
 

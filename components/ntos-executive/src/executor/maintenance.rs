@@ -475,15 +475,17 @@ pub(super) unsafe fn maintain(
             lp.exit.record(b"queued-callback-notification");
             return ControlFlow::Break(Turn::Exit);
         }
-        if lp.ingress.parked_turns.queued_callback_top() != Some(selector) {
+        let Some(permit) = lp.ingress.parked_turns
+            .refresh_queued_callback_after_notification(selector)
+        else {
             trace_queued_callback_notification_refusal(
                 b"owner-changed", lp.ingress.parked_turns.queued_callbacks());
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
             lp.exit.record(b"queued-callback-arrival-owner-changed");
             return ControlFlow::Break(Turn::Exit);
-        }
-        if !crate::driver_launch::record_queued_callback_notification(selector) {
+        };
+        if !crate::driver_launch::record_queued_callback_notification(permit.0) {
             trace_queued_callback_notification_refusal(
                 b"credit-refused", lp.ingress.parked_turns.queued_callbacks());
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
@@ -493,7 +495,7 @@ pub(super) unsafe fn maintain(
         }
         root_event_consumed = true;
         crate::driver_launch::trace_pre_serviced_queued_notification(
-            selector, lp.msg.badge, rescan, consumed_before, root_event_consumed);
+            permit.0, lp.msg.badge, rescan, consumed_before, root_event_consumed);
     }
     if lp.ingress.parked_turns.add_device().is_some() && !root_event_consumed {
         if badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0 {
