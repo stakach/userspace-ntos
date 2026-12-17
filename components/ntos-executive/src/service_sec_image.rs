@@ -18929,6 +18929,7 @@ unsafe fn pump_hosted_io_and_redrive_driver_starts(
         },
         driver_launch::mounted_native_physical_irp_pending,
     );
+    let overlay_probe = crate::mounted_volume_ingress_probe::redrive_overlay_probe_retirement();
     if crate::config_manager_take_device_action_wake() {
         nt_handler.pnp_signal_pending_action();
     }
@@ -18959,6 +18960,7 @@ unsafe fn pump_hosted_io_and_redrive_driver_starts(
         .saturating_add(serviced)
         .saturating_add(native_blocks)
         .saturating_add(pumped)
+        .saturating_add(overlay_probe)
         .saturating_add(boot_launch)
         .saturating_add(driver_starts)
         .saturating_add(critical_children)
