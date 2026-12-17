@@ -5,7 +5,8 @@
 use crate::*;
 use core::sync::atomic::{AtomicBool, Ordering};
 use nt_hosted_runtime::{CounterDelta, HotProcessCost, HotProcessRank,
-    GapIoKind, GapIoObservation, GapRouteSnapshot, RootGapRouteLedger,
+    GapFileRpcIdentity, GapFileRpcRefusal, GapFileRpcSnapshot, GapFileRpcTickets,
+    GapIoKind, GapIoObservation, GapRouteSnapshot, RootGapFileRpcLedger, RootGapRouteLedger,
     RootGapBaselineBudget, RootGapObservation, RootServiceGapLedger, RootRuntimeDelta,
     RuntimeSample, SpanOwner, rank_hot_process_deltas, top_counter_deltas};
 
@@ -15,6 +16,7 @@ const HOT: usize = crate::hot_service_cost_census::HOT_SERVICES;
 const TOTALS: usize = 8;
 const BASELINE_LIMIT: u64 = 2048;
 const FILE_ROUTES: usize = 12;
+const FILE_RPCS: usize = 12;
 
 struct Baseline {
     at_100ns: u64,
@@ -148,6 +150,7 @@ pub(crate) struct CounterSummary {
 
 static mut LEDGER: RootServiceGapLedger<ROWS> = RootServiceGapLedger::new();
 static mut FILE_ROUTE_LEDGER: RootGapRouteLedger<ROWS, FILE_ROUTES> = RootGapRouteLedger::new();
+static mut FILE_RPC_LEDGER: RootGapFileRpcLedger<ROWS, FILE_RPCS> = RootGapFileRpcLedger::new();
 static FILE_ROUTE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static mut BASELINES: [Baseline; ROWS] = [const { Baseline::new() }; ROWS];
 static mut BASELINE_BUDGET: RootGapBaselineBudget = RootGapBaselineBudget::new(BASELINE_LIMIT);
@@ -162,10 +165,18 @@ pub(crate) fn arm(owner: SpanOwner, return_at_100ns: u64) -> bool {
         ledger.retire(owner);
         return false;
     }
+    let rpcs = unsafe { &mut *core::ptr::addr_of_mut!(FILE_RPC_LEDGER) };
+    if !rpcs.arm(slot, owner, return_at_100ns) {
+        ledger.retire(owner);
+        let _ = routes.retire(slot, owner, return_at_100ns);
+        refresh_file_route_activity(routes);
+        return false;
+    }
     let budget = unsafe { &mut *core::ptr::addr_of_mut!(BASELINE_BUDGET) };
     if !budget.admit() {
         ledger.retire(owner);
         let _ = routes.retire(slot, owner, return_at_100ns);
+        let _ = rpcs.retire(slot, owner, return_at_100ns);
         refresh_file_route_activity(routes);
         if budget.refused() == 1 {
             print_str(b"[installer-child-root-gap] baseline-limit-reached used/limit=");
@@ -177,6 +188,7 @@ pub(crate) fn arm(owner: SpanOwner, return_at_100ns: u64) -> bool {
     if !unsafe { (&mut *core::ptr::addr_of_mut!(BASELINES))[slot].capture() } {
         ledger.retire(owner);
         let _ = routes.retire(slot, owner, return_at_100ns);
+        let _ = rpcs.retire(slot, owner, return_at_100ns);
         refresh_file_route_activity(routes);
         return false;
     }
@@ -192,6 +204,32 @@ pub(crate) fn has_active_file_route_gap() -> bool {
 pub(crate) fn record_file_route(observation: GapIoObservation) {
     if !has_active_file_route_gap() || !crate::serial_records::is_root_executor() { return; }
     unsafe { (&mut *core::ptr::addr_of_mut!(FILE_ROUTE_LEDGER)).record(observation); }
+}
+
+/// Observe one exact native File dispatch in every open Close-to-Unmap gap.
+/// A ticket joins diagnostic values only; it is never a File or Reply authority.
+pub(crate) fn begin_file_rpc(identity: GapFileRpcIdentity,
+    current_generation: Option<u64>, entered_at_100ns: u64) -> GapFileRpcTickets<ROWS> {
+    if !has_active_file_route_gap() || !crate::serial_records::is_root_executor() {
+        return [None; ROWS];
+    }
+    unsafe { (&mut *core::ptr::addr_of_mut!(FILE_RPC_LEDGER)) }
+        .begin(identity, current_generation, entered_at_100ns)
+}
+
+pub(crate) fn finish_file_rpc(tickets: GapFileRpcTickets<ROWS>,
+    identity: GapFileRpcIdentity, marks: nt_hosted_runtime::HostedFileRpcMarks,
+    wall_marks: nt_hosted_runtime::GapFileRpcWallMarks) {
+    if !crate::serial_records::is_root_executor() { return; }
+    unsafe { (&mut *core::ptr::addr_of_mut!(FILE_RPC_LEDGER)) }
+        .finish(tickets, identity, marks, wall_marks);
+}
+
+pub(crate) fn refuse_file_rpc(tickets: GapFileRpcTickets<ROWS>,
+    identity: GapFileRpcIdentity, reason: GapFileRpcRefusal) {
+    if !crate::serial_records::is_root_executor() { return; }
+    unsafe { (&mut *core::ptr::addr_of_mut!(FILE_RPC_LEDGER)) }
+        .refuse(tickets, identity, reason);
 }
 
 fn refresh_file_route_activity(routes: &RootGapRouteLedger<ROWS, FILE_ROUTES>) {
@@ -220,13 +258,84 @@ pub(crate) fn capture_delta(owner: SpanOwner, return_at_100ns: u64)
 pub(crate) fn sample(owner: SpanOwner, return_at_100ns: u64, now: u64,
     root: Option<RuntimeSample>, counters: Option<CounterSummary>) {
     if !crate::serial_records::is_root_executor() { return; }
+    let slot = unsafe { (&*core::ptr::addr_of!(LEDGER)) }.slot(owner, return_at_100ns);
     let Some(observation) = unsafe { (&mut *core::ptr::addr_of_mut!(LEDGER)) }
         .sample(owner, return_at_100ns, now, root) else { return; };
     if let Some(counters) = counters.as_ref() {
         print_file_route_observation(b"sample", observation,
             counters.routes, counters.outer_file_calls);
     }
+    let rpc = slot.and_then(|slot| unsafe { (&*core::ptr::addr_of!(FILE_RPC_LEDGER)) }
+        .sample(slot, owner, return_at_100ns));
+    print_file_rpc_observation(b"sample", observation, rpc);
     print_observation(b"sample", observation, counters);
+}
+
+fn print_file_rpc_observation(phase: &[u8], observation: RootGapObservation,
+    snapshot: Option<GapFileRpcSnapshot<FILE_RPCS>>) {
+    let Some(snapshot) = snapshot else { return; };
+    print_str(b"[installer-child-root-file-rpc] attempted-scope=all-native-file-dispatches-in-gap accepted-scope=exact-gap-owner phase=");
+    print_str(phase);
+    print_str(b" owner-pi/gen/tid/tgen/return-at/observed-at=");
+    for (index, value) in [observation.owner.process_index as u64,
+        observation.owner.process_generation, observation.owner.thread_id,
+        observation.owner.thread_generation, observation.return_at_100ns,
+        observation.observed_at_100ns].into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_u64(value);
+    }
+    print_str(b" attempted/completed/active/straddled/yielded/no-entry/incomplete/mismatched/unknown-id/changed-gen/unknown-clock/rejected-marks/capacity-overflow/sample-overflow/route-overflow/reconciles=");
+    for (index, value) in [snapshot.attempted, snapshot.completed, snapshot.active,
+        snapshot.straddled, snapshot.yielded, snapshot.no_entry, snapshot.incomplete,
+        snapshot.mismatched, snapshot.unknown_identity, snapshot.changed_generation, snapshot.unknown_clock,
+        snapshot.rejected_marks, snapshot.capacity_overflow, snapshot.sample_overflow,
+        snapshot.route_overflow, u64::from(snapshot.reconciles())]
+        .into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_u64(value);
+    }
+    print_str(b" inclusive-wall-100ns/phase-ticks/route-overflow-wall-100ns/phase-ticks=");
+    for (index, value) in [snapshot.total_wall_100ns, snapshot.total_phases.total,
+        snapshot.route_overflow_wall_100ns, snapshot.route_overflow_phases.total]
+        .into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_u64(value);
+    }
+    print_str(b"\n");
+    for entry in snapshot.entries.into_iter().flatten() {
+        print_str(b"[installer-child-root-file-rpc-entry] pi/gen/file/device/irp/major/dispatch/entered/invoked/returned/terminal/wall-100ns/prepare-ticks/pump-ticks/invoke-other-ticks/terminal-ticks/bank-ticks/total-ticks=");
+        for (index, value) in [entry.identity.process_index as u64,
+            entry.identity.process_generation, entry.identity.file_id,
+            entry.identity.device_id, entry.identity.irp_id,
+            entry.identity.major as u64,
+            u64::from(matches!(entry.identity.dispatch,
+                nt_hosted_runtime::GapFileRpcDispatch::QueuedRedrive)),
+            entry.wall_marks.entered, entry.wall_marks.invoked,
+            entry.wall_marks.returned, entry.wall_marks.terminal,
+            entry.wall_total_100ns, entry.phases.prepare, entry.phases.pump,
+            entry.phases.invoke_other, entry.phases.terminal, entry.phases.bank,
+            entry.phases.total].into_iter().enumerate() {
+            if index != 0 { print_str(b"/"); }
+            print_u64(value);
+        }
+        print_str(b"\n");
+    }
+    for group in snapshot.groups.into_iter().flatten() {
+        print_str(b"[installer-child-root-file-rpc-route] pi/gen/file/device/major/dispatch/calls/wall-100ns/prepare-ticks/pump-ticks/invoke-other-ticks/terminal-ticks/bank-ticks/total-ticks=");
+        for (index, value) in [group.route.process_index as u64,
+            group.route.process_generation, group.route.file_id,
+            group.route.device_id, group.route.major as u64,
+            u64::from(matches!(group.route.dispatch,
+                nt_hosted_runtime::GapFileRpcDispatch::QueuedRedrive)),
+            group.calls, group.wall_total_100ns, group.phases.prepare,
+            group.phases.pump, group.phases.invoke_other, group.phases.terminal,
+            group.phases.bank, group.phases.total]
+            .into_iter().enumerate() {
+            if index != 0 { print_str(b"/"); }
+            print_u64(value);
+        }
+        print_str(b"\n");
+    }
 }
 
 pub(crate) fn finish(owner: SpanOwner, return_at_100ns: u64, now: u64, is_unmap: bool,
@@ -237,12 +346,15 @@ pub(crate) fn finish(owner: SpanOwner, return_at_100ns: u64, now: u64, is_unmap:
     let observation = ledger.finish(owner, return_at_100ns, now, is_unmap, root);
     let routes = unsafe { &mut *core::ptr::addr_of_mut!(FILE_ROUTE_LEDGER) };
     let _ = slot.and_then(|slot| routes.retire(slot, owner, return_at_100ns));
+    let rpc = slot.and_then(|slot| unsafe { (&mut *core::ptr::addr_of_mut!(FILE_RPC_LEDGER)) }
+        .retire(slot, owner, return_at_100ns));
     refresh_file_route_activity(routes);
     let Some(observation) = observation else { return; };
     if let Some(counters) = counters.as_ref() {
         print_file_route_observation(b"unmap-entry", observation,
             counters.routes, counters.outer_file_calls);
     }
+    print_file_rpc_observation(b"unmap-entry", observation, rpc);
     print_observation(b"unmap-entry", observation, counters);
 }
 
@@ -251,6 +363,7 @@ pub(crate) fn retire(owner: SpanOwner) {
     unsafe { (&mut *core::ptr::addr_of_mut!(LEDGER)) }.retire(owner);
     let routes = unsafe { &mut *core::ptr::addr_of_mut!(FILE_ROUTE_LEDGER) };
     routes.retire_owner(owner);
+    unsafe { (&mut *core::ptr::addr_of_mut!(FILE_RPC_LEDGER)) }.retire_owner(owner);
     refresh_file_route_activity(routes);
 }
 

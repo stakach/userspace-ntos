@@ -193,6 +193,7 @@ impl AdmissionReceipt {
 struct Row {
     caller: nt_process::native_handle::NativeHandleCaller,
     requestor: nt_process::native_handle::NativeThreadProcessReference,
+    gap_origin: Option<super::FileRpcOrigin>,
     id: u64,
     irp_id: Option<IrpId>,
     primary_device: Option<nt_io_manager::DeviceId>,
@@ -546,7 +547,13 @@ impl Drop for ScsiRpcPhaseGuard {
 
 struct FileRpcPhaseGuard {
     entered: u64,
+    entered_at_100ns: u64,
+    invoked_at_100ns: u64,
+    returned_at_100ns: u64,
     identity: Option<nt_hosted_runtime::HostedFileRpcIdentity>,
+    gap: Option<(nt_hosted_runtime::GapFileRpcIdentity,
+        nt_hosted_runtime::GapFileRpcTickets<{ crate::service_sec_image::installer_child_span_census::ROWS }>)>,
+    gap_refusal: Option<nt_hosted_runtime::GapFileRpcRefusal>,
     invoked: u64,
     returned: u64,
     pump_ticks: u64,
@@ -555,16 +562,66 @@ struct FileRpcPhaseGuard {
 
 impl FileRpcPhaseGuard {
     fn new(major: u8) -> Self {
-        Self { entered: if matches!(major, major::IRP_MJ_READ | major::IRP_MJ_WRITE) {
-            crate::disk_census_ticks()
-        } else { 0 }, identity: None, invoked: 0, returned: 0,
+        let observed = matches!(major, major::IRP_MJ_READ | major::IRP_MJ_WRITE);
+        Self { entered: if observed { crate::disk_census_ticks() } else { 0 },
+            entered_at_100ns: if observed { crate::monotonic_time_100ns() } else { 0 },
+            invoked_at_100ns: 0, returned_at_100ns: 0,
+            identity: None, gap: None, gap_refusal: None, invoked: 0, returned: 0,
             pump_ticks: 0, bank_ticks: 0 }
+    }
+
+    fn observe_gap(&mut self, id: u64, invocation: &ExternalFileIrpInvocation,
+        dispatch: nt_hosted_runtime::GapFileRpcDispatch,
+        current_generation: Option<u64>) {
+        use crate::service_sec_image::root_service_gap_census as gap;
+        if self.entered == 0 || !gap::has_active_file_route_gap() { return; }
+        let owner = row(id);
+        let file_id = invocation.projection().file_id.map(FileId::raw).unwrap_or(0);
+        let device_id = invocation.route().device_id().raw();
+        let origin = owner.gap_origin.filter(|origin| {
+            origin.file_id == file_id && origin.device_id == device_id
+                && origin.process_id == owner.caller.original_thread().process_id()
+                && owner.requestor.is_held()
+        });
+        let identity = nt_hosted_runtime::GapFileRpcIdentity {
+            process_index: origin.map_or(0, |origin| origin.process_index),
+            process_generation: origin.map_or(0, |origin| origin.process_generation),
+            file_id,
+            device_id,
+            irp_id: invocation.irp_id().raw(),
+            major: invocation.projection().major,
+            dispatch,
+        };
+        let tickets = gap::begin_file_rpc(identity, current_generation, self.entered_at_100ns);
+        self.gap = Some((identity, tickets));
     }
 }
 
 impl Drop for FileRpcPhaseGuard {
     fn drop(&mut self) {
         let Some(identity) = self.identity else { return; };
+        if let Some((gap_identity, tickets)) = self.gap.take() {
+            use crate::service_sec_image::root_service_gap_census as gap;
+            if self.gap_refusal.is_some() || self.invoked == 0 || self.returned == 0 {
+                let reason = self.gap_refusal.unwrap_or(if self.invoked == 0 {
+                    nt_hosted_runtime::GapFileRpcRefusal::NoEntry
+                } else {
+                    nt_hosted_runtime::GapFileRpcRefusal::Incomplete
+                });
+                gap::refuse_file_rpc(tickets, gap_identity, reason);
+            } else {
+                gap::finish_file_rpc(tickets, gap_identity, nt_hosted_runtime::HostedFileRpcMarks {
+                    entered: self.entered, invoked: self.invoked, returned: self.returned,
+                    terminal: crate::disk_census_ticks(), pump_ticks: self.pump_ticks,
+                    bank_ticks: self.bank_ticks,
+                }, nt_hosted_runtime::GapFileRpcWallMarks {
+                    entered: self.entered_at_100ns,
+                    invoked: self.invoked_at_100ns,
+                    returned: self.returned_at_100ns,
+                    terminal: crate::monotonic_time_100ns(),
+                });
+            }
+        }
         if self.invoked == 0 || self.returned == 0 { return; }
         let marks = nt_hosted_runtime::HostedFileRpcMarks {
             entered: self.entered, invoked: self.invoked, returned: self.returned,
@@ -865,6 +922,7 @@ fn remove(id: u64) -> Result<Row, nt_status::NtStatus> {
 fn reserve(
     caller: nt_process::native_handle::NativeHandleCaller,
     output_capture: ExternalFileIrpOutputCapture,
+    gap_origin: Option<super::FileRpcOrigin>,
 ) -> Result<u64, nt_status::NtStatus> {
     let id = unsafe { NEXT_ID };
     let next = id
@@ -880,6 +938,7 @@ fn reserve(
     rows().push(Row {
         caller,
         requestor,
+        gap_origin,
         id,
         irp_id: None,
         primary_device: None,
@@ -1529,7 +1588,7 @@ pub(super) unsafe fn resume_suspended_port_connect_pump(
                 // A missing row is a fatal owner invariant, never a provider terminal status.
                 return PortConnectPumpDrive::UnownedReturned(returned);
             };
-            return match settle_returned_dispatch(id, irp_id, returned) {
+            return match settle_returned_dispatch(id, irp_id, returned, None) {
                 Ok(result) => PortConnectPumpDrive::Returned(result),
                 Err(refusal) => PortConnectPumpDrive::Rejected(refusal.status()),
             };
@@ -1987,7 +2046,7 @@ unsafe fn resume_generic_file_pump(
                 trace_file_return_probe(61, selector.irp_id);
                 return file_pump_orphaned(selector, FileOrphanStage::Return, returned);
             };
-            let settled = settle_returned_dispatch(id, selector.irp_id, returned);
+            let settled = settle_returned_dispatch(id, selector.irp_id, returned, None);
             trace_file_return_probe(62, selector.irp_id);
             return match settled {
                 Ok(DispatchResult::Outstanding { .. }) if row(id).flight == Flight::PumpReturned =>
@@ -2432,6 +2491,7 @@ pub(super) fn dispatch_mutable_method_neither_suspend_aware(
         ExternalFileIrpDispatchPolicy::MutableMethodNeitherInputAtDevice,
         None,
         Admission::Refuse,
+        None,
         |invocation, caller, capture| {
             match hosted_file_dispatch::invoke_suspend_aware(invocation, caller, capture) {
                 hosted_file_dispatch::InvokeResult::Returned(returned) => Ok(returned),
@@ -2513,7 +2573,8 @@ fn dispatch_retaining(
     policy: ExternalFileIrpDispatchPolicy,
 ) -> Result<PlainDispatch, ScsiDispatchRefusal> {
     let result = dispatch_with_port_connect(
-        caller, request, input, initial_output, policy, None, Admission::Refuse, invoke_retaining,
+        caller, request, input, initial_output, policy, None, Admission::Refuse, None,
+        invoke_retaining,
     );
     match result {
         Ok(result) => Ok(PlainDispatch::Ready(result)),
@@ -2616,7 +2677,7 @@ pub(super) fn dispatch_deferring(
     initial_output: &[u8],
     policy: ExternalFileIrpDispatchPolicy,
 ) -> Result<DispatchResult, nt_status::NtStatus> {
-    dispatch_deferring_with(caller, request, input, initial_output, policy, Admission::Refuse)
+    dispatch_deferring_with(caller, request, input, initial_output, policy, Admission::Refuse, None)
 }
 
 /// [`dispatch_deferring`] for a syscall caller, whose STATUS_PENDING is published before any
@@ -2628,13 +2689,24 @@ pub(super) fn dispatch_deferring_queued(
     initial_output: &[u8],
     policy: ExternalFileIrpDispatchPolicy,
 ) -> Result<DispatchResult, nt_status::NtStatus> {
+    dispatch_deferring_queued_with_origin(caller, request, input, initial_output, policy, None)
+}
+
+pub(super) fn dispatch_deferring_queued_with_origin(
+    caller: nt_process::native_handle::NativeHandleCaller,
+    request: ExternalFileIrpRequest,
+    input: &[u8],
+    initial_output: &[u8],
+    policy: ExternalFileIrpDispatchPolicy,
+    origin: Option<super::FileRpcOrigin>,
+) -> Result<DispatchResult, nt_status::NtStatus> {
     // A scoped SCSI proof authorizes only its own frame; such an IRP is never queued.
     let admission = if unsafe { pending_scsi_proof_slot() }.is_some() {
         Admission::Refuse
     } else {
         Admission::Queue
     };
-    dispatch_deferring_with(caller, request, input, initial_output, policy, admission)
+    dispatch_deferring_with(caller, request, input, initial_output, policy, admission, origin)
 }
 
 fn dispatch_deferring_with(
@@ -2644,9 +2716,10 @@ fn dispatch_deferring_with(
     initial_output: &[u8],
     policy: ExternalFileIrpDispatchPolicy,
     admission: Admission,
+    origin: Option<super::FileRpcOrigin>,
 ) -> Result<DispatchResult, nt_status::NtStatus> {
     match dispatch_with_port_connect(
-        caller, request, input, initial_output, policy, None, admission, invoke_retaining,
+        caller, request, input, initial_output, policy, None, admission, origin, invoke_retaining,
     ) {
         Ok(result) => Ok(result),
         Err(DispatchFailure::Status(status)) => Err(status),
@@ -2938,6 +3011,7 @@ pub(super) fn dispatch_port_connect(
         ExternalFileIrpDispatchPolicy::MutableMethodNeitherInputAtDevice,
         Some(device),
         Admission::Refuse,
+        None,
         |invocation, caller, capture| {
             match hosted_file_dispatch::invoke_suspend_aware(invocation, caller, capture) {
                 hosted_file_dispatch::InvokeResult::Returned(returned) => Ok(returned),
@@ -3347,12 +3421,18 @@ fn queued_cancel(row: &Row) -> bool {
 /// IRP without provider entry. Must run where entering a provider cannot disturb a caller's
 /// Reply or received message: the root's global-work pass, after the queuing syscall parked its
 /// Reply.
-pub(super) fn redrive_queued_dispatches() -> usize {
+pub(super) fn queued_redrive_candidates() -> Vec<u64> {
     let _durable = crate::allocator::enter_durable();
-    let candidates = nt_hosted_runtime::queued_admission_candidates(&queued_admissions());
-    candidates.into_iter()
-        .filter(|id| matches!(redrive_queued(*id), QueuedReadRedriveOutcome::Progressed))
-        .count()
+    nt_hosted_runtime::queued_admission_candidates(&queued_admissions())
+}
+
+pub(super) fn queued_redrive_origin_pi(id: u64) -> Option<usize> {
+    rows().iter().find(|row| row.id == id)?.gap_origin.map(|origin| origin.process_index)
+}
+
+pub(super) fn redrive_queued_candidate(id: u64, current_generation: Option<u64>) -> bool {
+    if !rows().iter().any(|row| row.id == id) { return false; }
+    matches!(redrive_queued(id, current_generation), QueuedReadRedriveOutcome::Progressed)
 }
 
 fn dispatch_with_port_connect<Yield>(
@@ -3363,6 +3443,7 @@ fn dispatch_with_port_connect<Yield>(
     policy: ExternalFileIrpDispatchPolicy,
     port_connect_device: Option<nt_io_manager::DeviceId>,
     admission: Admission,
+    origin: Option<super::FileRpcOrigin>,
     invoke: impl FnOnce(
         ExternalFileIrpInvocation,
         nt_process::native_handle::NativeHandleCaller,
@@ -3382,7 +3463,7 @@ fn dispatch_with_port_connect<Yield>(
         Ok(bytes)
     };
     let buffers = ExternalFileIrpBuffers::new(copy(input)?, copy(initial_output)?);
-    let id = reserve(caller, policy.output_capture())?;
+    let id = reserve(caller, policy.output_capture(), origin)?;
     if let Some(device) = port_connect_device {
         trace_port_connect_dispatch(0, IrpId(0), device);
     }
@@ -3438,6 +3519,11 @@ fn dispatch_with_port_connect<Yield>(
         phase.identity = Some(nt_hosted_runtime::HostedFileRpcIdentity {
             irp_id: irp_id.raw(), major,
         });
+        // The root has not yielded since ExecNtHandler captured this generation. All File
+        // preparation above is local; the first provider callback is the `invoke` below.
+        let generation = row(id).gap_origin.map(|origin| origin.process_generation);
+        phase.observe_gap(id, &invocation, nt_hosted_runtime::GapFileRpcDispatch::Direct,
+            generation);
     }
     // Capture the canonical File row at its own entry boundary. `invoke` can reenter
     // the provider pump before this root-owned function returns.
@@ -3452,11 +3538,15 @@ fn dispatch_with_port_connect<Yield>(
     if let Some(device) = port_connect_device {
         trace_port_connect_dispatch(2, irp_id, device);
     }
-    if phase.entered != 0 { phase.invoked = crate::disk_census_ticks(); }
+    if phase.entered != 0 {
+        phase.invoked = crate::disk_census_ticks();
+        phase.invoked_at_100ns = crate::monotonic_time_100ns();
+    }
     if scsi_phase.started.is_some() { scsi_phase.invoked = Some(crate::disk_census_ticks()); }
     let returned = match invoke(invocation, row(id).caller, policy.output_capture()) {
         Ok(returned) => returned,
         Err(yielded) => {
+            phase.gap_refusal = Some(nt_hosted_runtime::GapFileRpcRefusal::Yielded);
             trace_nested_pnp_create_owner(2, id, irp_id);
             return Err(DispatchFailure::Yield(yielded));
         }
@@ -3465,13 +3555,18 @@ fn dispatch_with_port_connect<Yield>(
     if scsi_phase.started.is_some() { scsi_phase.returned = Some(crate::disk_census_ticks()); }
     if phase.entered != 0 {
         phase.returned = crate::disk_census_ticks();
+        phase.returned_at_100ns = crate::monotonic_time_100ns();
         phase.pump_ticks = row(id).phase_pump_ticks;
         phase.bank_ticks = row(id).phase_bank_ticks;
     }
     if let Some(device) = port_connect_device {
         trace_port_connect_dispatch(3, irp_id, device);
     }
-    settle_returned_dispatch(id, irp_id, returned).map_err(|refusal| match refusal {
+    let result = settle_returned_dispatch(id, irp_id, returned, Some(&mut phase));
+    if matches!(&result, Err(ScsiDispatchRefusal::NoEntry(_))) {
+        phase.gap_refusal = Some(nt_hosted_runtime::GapFileRpcRefusal::NoEntry);
+    }
+    result.map_err(|refusal| match refusal {
         ScsiDispatchRefusal::Status(status) => DispatchFailure::Status(status),
         ScsiDispatchRefusal::NoEntry(receipt) => DispatchFailure::NoEntry(receipt),
     })
@@ -3481,6 +3576,7 @@ fn settle_returned_dispatch(
     id: u64,
     irp_id: IrpId,
     returned: ExternalFileIrpReturn,
+    mut phase: Option<&mut FileRpcPhaseGuard>,
 ) -> Result<DispatchResult, ScsiDispatchRefusal> {
     trace_file_return_probe(70, irp_id);
     let result = match io_manager_mut().finish_external_file_irp(returned) {
@@ -3503,6 +3599,9 @@ fn settle_returned_dispatch(
                 // A resumed pump had entered its provider; a no-admission return contradicts that.
                 block(id, Payload::Prepared(prepared), nt_status::NtStatus::DEVICE_BUSY);
                 return Ok(DispatchResult::Outstanding { irp_id });
+            }
+            if let Some(phase) = phase.as_deref_mut() {
+                phase.gap_refusal = Some(nt_hosted_runtime::GapFileRpcRefusal::NoEntry);
             }
             if row(id).queue_not_admitted {
                 queue_unadmitted(id, prepared, QueueReason::NoLane);
@@ -3528,6 +3627,9 @@ fn settle_returned_dispatch(
                 // A resumed pump had entered its provider; a no-entry return contradicts that.
                 block(id, Payload::Prepared(prepared), status);
                 return Ok(DispatchResult::Outstanding { irp_id });
+            }
+            if let Some(phase) = phase.as_deref_mut() {
+                phase.gap_refusal = Some(nt_hosted_runtime::GapFileRpcRefusal::NoEntry);
             }
             if discard(id, prepared).is_err() {
                 return Ok(DispatchResult::Outstanding { irp_id });
@@ -3715,7 +3817,7 @@ pub(super) fn queue_read(
         return QueuedReadPreparation::RefusedNoOwner(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
     }
     output.resize(output_len, 0);
-    let id = match reserve(caller, ExternalFileIrpDispatchPolicy::File.output_capture()) {
+    let id = match reserve(caller, ExternalFileIrpDispatchPolicy::File.output_capture(), None) {
         Ok(id) => id,
         Err(status) => return QueuedReadPreparation::RefusedNoOwner(status),
     };
@@ -3759,13 +3861,13 @@ pub(super) enum QueuedReadRedriveOutcome {
 
 pub(super) fn redrive_queued_read(irp_id: IrpId) -> QueuedReadRedriveOutcome {
     let Some(id) = find(irp_id) else { return QueuedReadRedriveOutcome::NoWork };
-    redrive_queued(id)
+    redrive_queued(id, None)
 }
 
 /// Enter the exact queued IRP at most once: a queued READ after its parent Reply was restored,
 /// or a not-admitted ordinary IRP after its caller's Reply was parked. A rejected or uncertain
 /// effect remains in this row; only a manager-validated no-admission requeues it.
-fn redrive_queued(id: u64) -> QueuedReadRedriveOutcome {
+fn redrive_queued(id: u64, current_generation: Option<u64>) -> QueuedReadRedriveOutcome {
     let _durable = crate::allocator::enter_durable();
     if row(id).flight != Flight::QueuedDispatch { return QueuedReadRedriveOutcome::NoWork }
     row(id).startup_probe_owed = false;
@@ -3846,14 +3948,18 @@ fn redrive_queued(id: u64) -> QueuedReadRedriveOutcome {
     row(id).flight = Flight::Dispatch;
     row(id).phase_major = major;
     phase.identity = Some(nt_hosted_runtime::HostedFileRpcIdentity { irp_id: irp_id.raw(), major });
+    phase.observe_gap(id, &invocation, nt_hosted_runtime::GapFileRpcDispatch::QueuedRedrive,
+        current_generation);
     let returned = if !live_route(id) {
         // begin_prepared_external_file_irp transferred the exact manager owner, but the
         // captured native authority/generation is no longer live. No provider has entered.
+        phase.gap_refusal = Some(nt_hosted_runtime::GapFileRpcRefusal::NoEntry);
         invocation.returned(ExternalFileIrpOutcome::NotEntered {
             status: nt_status::NtStatus::DEVICE_NOT_CONNECTED,
         })
     } else {
         phase.invoked = crate::disk_census_ticks();
+        phase.invoked_at_100ns = crate::monotonic_time_100ns();
         match hosted_file_dispatch::invoke_retaining(
             invocation, row(id).caller, row(id).output_capture,
         ) {
@@ -3862,10 +3968,18 @@ fn redrive_queued(id: u64) -> QueuedReadRedriveOutcome {
             hosted_file_dispatch::InvokeResult::ChildWorkYield {
                 invocation, key, continuation,
             // A queued IRP is never bound to a scoped SCSI proof.
-            } => return match defer_pump(irp_id, invocation, key, continuation, None) {
+            } => {
+                let deferred = defer_pump(irp_id, invocation, key, continuation, None);
+                phase.gap_refusal = Some(if deferred.is_ok() {
+                    nt_hosted_runtime::GapFileRpcRefusal::Yielded
+                } else {
+                    nt_hosted_runtime::GapFileRpcRefusal::Incomplete
+                });
+                return match deferred {
                 Ok(()) => QueuedReadRedriveOutcome::Progressed,
                 Err(status) => QueuedReadRedriveOutcome::Retained(status),
-            },
+                };
+            }
             hosted_file_dispatch::InvokeResult::UnkeyedChildWorkYield {
                 invocation, continuation,
             } => {
@@ -3876,6 +3990,7 @@ fn redrive_queued(id: u64) -> QueuedReadRedriveOutcome {
         }
     };
     phase.returned = crate::disk_census_ticks();
+    phase.returned_at_100ns = crate::monotonic_time_100ns();
     phase.pump_ticks = row(id).phase_pump_ticks;
     phase.bank_ticks = row(id).phase_bank_ticks;
     let result = match io_manager_mut().finish_external_file_irp(returned) {
@@ -3887,6 +4002,10 @@ fn redrive_queued(id: u64) -> QueuedReadRedriveOutcome {
             return QueuedReadRedriveOutcome::Retained(status);
         }
     };
+    if matches!(&result, ExternalFileIrpResult::NotEntered { .. }
+        | ExternalFileIrpResult::NotAdmitted { .. }) {
+        phase.gap_refusal = Some(nt_hosted_runtime::GapFileRpcRefusal::NoEntry);
+    }
     if queued && !matches!(result, ExternalFileIrpResult::NotAdmitted { .. }) {
         trace_irp_queue(2, id, major);
     }

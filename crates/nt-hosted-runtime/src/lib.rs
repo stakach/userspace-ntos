@@ -44,7 +44,7 @@ mod root_gap_route;
 mod root_gap_file_rpc;
 pub use root_gap_file_rpc::{GapFileRpcDispatch, GapFileRpcEntry, GapFileRpcGroup,
     GapFileRpcIdentity, GapFileRpcRefusal, GapFileRpcRoute, GapFileRpcSnapshot,
-    GapFileRpcTickets, RootGapFileRpcLedger};
+    GapFileRpcTickets, GapFileRpcWallMarks, RootGapFileRpcLedger};
 mod setup_owner_census;
 mod setup_registry_write_receipt;
 mod installer_fault_receipt;

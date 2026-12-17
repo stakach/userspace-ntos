@@ -28497,14 +28497,24 @@ impl ExecNtHandler {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(i32, u64, u64), u32> {
+        let caller = self.hosted_file_native_caller()?;
+        let origin = self.hosted_process_generation(self.pi)
+            .zip(self.pm_pid_for_pi(self.pi))
+            .filter(|(generation, pid)| *generation != 0
+                && *pid == caller.original_thread().process_id())
+            .map(|(process_generation, process_id)| driver_launch::FileRpcOrigin {
+                process_index: self.pi, process_generation, process_id,
+                file_id: route.file_id, device_id: route.device_id,
+            });
         let (status, information, pending_irp_id, _) =
-            driver_launch::dispatch_hosted_file_read_write_irp_result_exact(
+            driver_launch::dispatch_hosted_file_read_write_irp_result_exact_with_origin(
                 route.file_id,
                 major,
-                self.hosted_file_native_caller()?,
+                caller,
                 parameters,
                 input,
                 output,
+                origin,
             )?;
         if driver_launch::device_id_by_name("\\Device\\NamedPipe") == Some(route.device_id) {
             NPFS_ROUTED_IRPS.fetch_add(1, Ordering::Relaxed);
