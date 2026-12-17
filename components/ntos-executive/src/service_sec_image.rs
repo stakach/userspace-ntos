@@ -5914,7 +5914,20 @@ fn redrive_service_loop_global_work(nt_handler: &mut ExecNtHandler) -> Option<u3
         // An admitted IRP's return frees its lane for the next queued one; settle that here,
         // before the root can block, until no queued IRP can move (bounded per pass).
         for _ in 0..64 {
-            if driver_launch::redrive_queued_hosted_dispatches() == 0 { break; }
+            let candidates = driver_launch::queued_hosted_redrive_candidates();
+            let mut progressed = 0;
+            for id in candidates {
+                // An earlier provider callback can reenter and change a later PI. Read this
+                // generation before this candidate's callback, without retaining a PM borrow.
+                let generation = if root_service_gap_census::has_active_file_route_gap() {
+                    driver_launch::queued_hosted_redrive_origin_pi(id)
+                        .and_then(|pi| nt_handler.hosted_process_generation(pi))
+                } else { None };
+                if driver_launch::redrive_queued_hosted_candidate(id, generation) {
+                    progressed += 1;
+                }
+            }
+            if progressed == 0 { break; }
             FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);
             if !driver_launch::queued_hosted_admission_due() { break; }
         }
