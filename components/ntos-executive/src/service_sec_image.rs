@@ -4396,6 +4396,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     use nt_user_callback::CompletedEffect;
     let mut copied_char_output = None;
     let mut copied_char_unit = None;
+    let mut copied_keyboard_output = None;
     let winlogon_completion = live_gui_caller_role(
         nt_handler, dispatch.logical_caller, completion_pi,
     ) == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -4487,6 +4488,10 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             return CompletedEffect::Uncertain;
         }
         if output_len == win32k_glue::COMPLETED_MSG_SNAPSHOT_BYTES {
+            copied_keyboard_output = nt_user_callback::published_keyboard_message(
+                dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                &dispatch.arg_snapshot[..output_len],
+            );
             copied_char_output = nt_user_callback::published_char_message(
                 dispatch.ssn, dispatch.status, dispatch.provider_output_len,
                 &dispatch.arg_snapshot[..output_len],
@@ -4603,6 +4608,13 @@ unsafe fn process_completed_user_callback_outer_dispatch(
         dispatch.ssn, dispatch.args, dispatch.status, dispatch.dispatch_return);
     // The entire parked completion has settled, including all staged outputs.
     // A provider result or a copied snapshot alone cannot arm the edit epoch.
+    if let (Some(caller), Some(message), Some(context)) = (
+        dispatch.logical_caller, copied_keyboard_output, dispatch.dispatch_context,
+    ) {
+        crate::gui_keyboard_trace::retained(
+            nt_handler, caller, context.dispatch_id, message,
+        );
+    }
     if let (Some(caller), Some(message), Some(context)) = (
         dispatch.logical_caller, copied_char_output, dispatch.dispatch_context,
     ) {
