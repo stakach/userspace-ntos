@@ -248,8 +248,9 @@ impl<const ROWS: usize, const OPS: usize> RootGapFileRpcLedger<ROWS, OPS> {
         true
     }
 
-    /// Start a marker in every open gap. A marker still active at retirement is reported as
-    /// straddled; observing only the eventual guard drop would silently miss that operation.
+    /// Record an authenticated File origin under its own identity in each open gap.
+    /// The gap owner can be waiting while the root services another process's request.
+    /// A marker still active at retirement is reported as straddled.
     pub fn begin(
         &mut self,
         identity: GapFileRpcIdentity,
@@ -282,10 +283,6 @@ impl<const ROWS: usize, const OPS: usize> RootGapFileRpcLedger<ROWS, OPS> {
                     && row.owner.process_generation != identity.process_generation
             {
                 row.snapshot.changed_generation = row.snapshot.changed_generation.saturating_add(1);
-                continue;
-            }
-            if row.owner.process_index != identity.process_index {
-                row.snapshot.unknown_identity = row.snapshot.unknown_identity.saturating_add(1);
                 continue;
             }
             if entered_at_100ns == 0 {
@@ -750,22 +747,26 @@ mod tests {
     }
 
     #[test]
-    fn exact_gap_owner_and_ordered_wall_marks_are_required() {
+    fn file_origin_keeps_its_own_generation_inside_another_threads_gap() {
         let mut ledger = RootGapFileRpcLedger::<1, 2>::new();
         assert!(ledger.arm(0, owner(5), 100));
-        let mut wrong_pi = identity(5, 101, 201);
-        wrong_pi.process_index = 4;
-        let ignored = begin(&mut ledger, wrong_pi, 110);
-        finish(&mut ledger, ignored, wrong_pi, marks(), 140);
+        let origin = GapFileRpcIdentity { process_index: 4, ..identity(9, 101, 201) };
+        let ticket = ledger.begin(origin, Some(9), 110);
+        finish(&mut ledger, ticket, origin, marks(), 140);
+        let stale = ledger.begin(origin, Some(10), 115);
+        assert!(stale[0].is_none());
         let exact = identity(5, 101, 202);
         let ticket = begin(&mut ledger, exact, 120);
         ledger.finish(ticket, exact, marks(), GapFileRpcWallMarks {
             entered: 120, invoked: 130, returned: 129, terminal: 140,
         });
         let snap = ledger.retire(0, owner(5), 100).unwrap();
-        assert_eq!(snap.unknown_identity, 1);
+        assert_eq!(snap.completed, 1);
+        assert_eq!(snap.entries[0].unwrap().identity, origin);
+        assert_eq!(snap.groups[0].unwrap().route, origin.route());
+        assert_eq!(snap.total_wall_100ns, 30);
+        assert_eq!(snap.changed_generation, 1);
         assert_eq!(snap.unknown_clock, 1);
-        assert_eq!(snap.completed, 0);
         assert!(snap.reconciles());
     }
 

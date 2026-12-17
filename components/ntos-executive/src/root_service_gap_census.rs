@@ -274,7 +274,7 @@ pub(crate) fn sample(owner: SpanOwner, return_at_100ns: u64, now: u64,
 fn print_file_rpc_observation(phase: &[u8], observation: RootGapObservation,
     snapshot: Option<GapFileRpcSnapshot<FILE_RPCS>>) {
     let Some(snapshot) = snapshot else { return; };
-    print_str(b"[installer-child-root-file-rpc] attempted-scope=all-native-file-dispatches-in-gap accepted-scope=exact-gap-owner phase=");
+    print_str(b"[installer-child-root-file-rpc] attempted-scope=all-native-file-dispatches-in-gap accepted-scope=authenticated-file-origins-in-gap phase=");
     print_str(phase);
     print_str(b" owner-pi/gen/tid/tgen/return-at/observed-at=");
     for (index, value) in [observation.owner.process_index as u64,
