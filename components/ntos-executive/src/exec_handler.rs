@@ -19,6 +19,7 @@ pub(crate) enum ChildVspacePublicationObservation {
 
 static PNP_START_RESULT_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_START_FAILURE_TRACE_N: AtomicU64 = AtomicU64::new(0);
+static PNP_RAW_START_RESULT_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_START_LOOKUP_CONTEXT_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_DEVICE_STATUS_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_DEVICE_STATUS_FAILURE_TRACE_N: AtomicU64 = AtomicU64::new(0);
@@ -19395,15 +19396,25 @@ impl ExecNtHandler {
         identity: nt_pnp_manager::StartDeviceRequestIdentity,
         status: u32,
         delivered: bool,
+        raw_reply_cap: Option<u64>,
     ) -> Result<(), nt_pnp_manager::StartDeviceLedgerError> {
         let result = self.pnp_start_device_calls.record_reply(identity, status, delivered);
+        // An old terminal row cannot authenticate this raw Reply if its record was refused.
+        if raw_reply_cap.is_some() && result.is_err() {
+            return result;
+        }
         // The terminal row is indexed by the manager-minted request identity. Never infer an
         // instance from the currently scheduled process when a pending START finally replies.
         if let Some(row) = self.pnp_start_device_calls.terminal_by_identity(identity) {
             let n = PNP_START_RESULT_TRACE_N.fetch_add(1, Ordering::Relaxed);
             let failure = row.status() != 0 || !delivered;
             let failure_n = failure.then(|| PNP_START_FAILURE_TRACE_N.fetch_add(1, Ordering::Relaxed));
-            if n < 32 || (n < 8192 && n % 128 == 0) || failure_n.is_some_and(|n| n < 32) {
+            let raw_sample = raw_reply_cap.is_some_and(|_| {
+                PNP_RAW_START_RESULT_TRACE_N.fetch_add(1, Ordering::Relaxed) < 32
+            });
+            if raw_sample || n < 32 || (n < 8192 && n % 128 == 0)
+                || failure_n.is_some_and(|n| n < 32)
+            {
                 print_str(b"[pnp-start-result] call=");
                 print_u64(identity.sequence());
                 print_str(b" instance=");
@@ -19429,6 +19440,14 @@ impl ExecNtHandler {
                 print_hex_u64(status as u64);
                 print_str(b" delivered=");
                 print_u64(delivered as u64);
+                if let Some(reply_cap) = raw_reply_cap {
+                    print_str(b" reply-cap=");
+                    print_u64(reply_cap);
+                }
+                if let Some(receipt) = row.lifecycle_receipt() {
+                    print_str(b" canonical-irp=");
+                    print_hex_u64(receipt.dispatch().canonical_irp_id);
+                }
                 print_str(b"\n");
             }
         }

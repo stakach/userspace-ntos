@@ -114,7 +114,8 @@ impl Ledger {
 }
 struct ExecNtHandler { pending_pnp_operations: Table, pnp_start_device_calls: Ledger,
     sends: u64, records: u64, refuse_send: bool }
-fn record_pending_start_reply(handler: &mut ExecNtHandler, _: Request, _: u32, _: bool) -> bool {
+fn record_pending_start_reply(handler: &mut ExecNtHandler, _: Request, _: u32, reply_cap: Option<u64>) -> bool {
+    assert_eq!(reply_cap, Some(71), "the recorded Reply comes from the retained raw START");
     handler.records += 1;
     !handler.pnp_start_device_calls.refuse_reply
 }

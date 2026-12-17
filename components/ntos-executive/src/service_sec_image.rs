@@ -15745,15 +15745,9 @@ fn record_pending_start_reply(
     nt_handler: &mut ExecNtHandler,
     request: nt_pnp_manager::StartDeviceRequestIdentity,
     status: u32,
-    delivered: bool,
+    raw_reply_cap: Option<u64>,
 ) -> bool {
-    match nt_handler
-        .pnp_start_device_calls
-        .record_reply(request, status, delivered)
-    {
-        Ok(()) => true,
-        Err(_) => false,
-    }
+    nt_handler.pnp_record_start_device_reply(request, status, true, raw_reply_cap).is_ok()
 }
 
 fn trace_pending_driver_start_wait(
@@ -18111,7 +18105,7 @@ unsafe fn pending_start_driver_load_redrive_all(nt_handler: &mut ExecNtHandler) 
                     progressed = progressed.saturating_add(1);
                 } else if reply.send_succeeded || reply.send_once(nt_handler, status) {
                     if request.is_none_or(|request|
-                        record_pending_start_reply(nt_handler, request, status, true))
+                        record_pending_start_reply(nt_handler, request, status, None))
                     {
                         nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::Vacant;
                     drop(buffer);
@@ -18567,6 +18561,7 @@ unsafe fn settle_pending_raw_start(
         let _ = reply.send_once(nt_handler, status);
     }
     let sent = reply.send_succeeded;
+    let reply_cap = reply.reply_cap;
     if let Some(raw) = nt_handler.pending_pnp_operations.get_mut(slot)
         .and_then(|pending| pending.raw_start.as_mut()) {
         raw.reply = Some(reply);
@@ -18574,7 +18569,7 @@ unsafe fn settle_pending_raw_start(
             request, status, ownership_lost,
         });
     }
-    if !sent || !record_pending_start_reply(nt_handler, request, status, true) {
+    if !sent || !record_pending_start_reply(nt_handler, request, status, Some(reply_cap)) {
         return 0;
     }
     if ownership_lost {

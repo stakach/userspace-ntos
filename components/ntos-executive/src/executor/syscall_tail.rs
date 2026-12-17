@@ -1616,6 +1616,7 @@ pub(super) unsafe fn syscall_tail(
             identity,
             status,
             native_reply_delivered,
+            None,
         ) {
             Ok(()) | Err(nt_pnp_manager::StartDeviceLedgerError::ReplyFailed) => {}
             Err(_) => panic!("StartDevice reply did not match its exact result"),
