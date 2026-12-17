@@ -996,11 +996,21 @@ class InteractionRunner:
                     self.next_at = captured_at
                     return frame
             title_present = START_CONSOLE_TITLE.search(menu.ocr_text) is not None
-            passed = cleared.passed and not title_present
+            console_gone = cleared.passed and not title_present
+            menu_ready = (step.name == "start-menu" and self.acted
+                          and len(step.actions) == 1
+                          and step.actions[0][0] == VERIFIED_POINTER_ACTION
+                          and menu.passed and menu.search_rect is not None
+                          and menu.image_sha256 != source_sha)
+            # The already-clicked Start menu can cover a persistent background
+            # console. Its exact pixel search edit admits only the next measured
+            # focus click; text still waits for that step's fresh caret proof.
+            passed = console_gone or menu_ready
             self._record({"event": "foreground-transient", "step": self.index + 1,
                           "file": frame, "image_sha256": cleared.image_sha256,
                           "passed": passed, "console_title_present": title_present,
                           "desktop_pixels_clear": cleared.passed,
+                          "start_search_edit_visible": menu_ready,
                           "deadline_remaining_seconds": round(deadline - captured_at, 2)})
             if passed and captured_at <= deadline:
                 self._pending_foreground_transient = None
@@ -1019,7 +1029,9 @@ class InteractionRunner:
                     self.search_result_rearms += 1
                     self._record({"event": "rearm", "step": self.index + 1,
                                   "from": "start-menu", "to": "search-focus", "file": frame,
-                                  "reason": "foreground startup console visually cleared"})
+                                  "reason": ("Start search edit proved over background console"
+                                             if menu_ready else
+                                             "foreground startup console visually cleared")})
                     self._restart_at(next_step, frame,
                                      ("search-focus", "command-prompt-search",
                                       "command-prompt"))
