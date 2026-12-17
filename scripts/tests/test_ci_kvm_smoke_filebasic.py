@@ -135,7 +135,10 @@ class FileBasicInteractionTests(unittest.TestCase):
                 crop.assert_not_called()
         self.assertFalse(proof.passed)
         self.assertIn("C:\\Users\\User>md basicproof", proof.ocr_text)
-        self.assertIn("create prompt crop: C:\\llsers\\User>", proof.ocr_text)
+        # Following the detected title shifts this crop one pixel right; the
+        # saved pointer still corrupts the exact returned directory.
+        self.assertIn("create prompt crop: C:\\lsers\\User>", proof.ocr_text)
+        self.assertNotIn("create prompt crop: C:\\Users\\User>", proof.ocr_text)
         steps = {step.name: step for step in load_script(FILEBASIC_SCRIPT).steps}
         self.assertEqual(steps["basicproof-create-input"].actions,
                          (("move", (925, 100)), ("type", "md basicproof")))
