@@ -2,9 +2,11 @@
 
 use crate::*;
 use alloc::vec::Vec;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_io_manager::{
     DeviceId, ExternalDispatchResult, FileId, InformationParameters, IoParameters, IrpId,
+    PagingReadCompletionTiming,
 };
 use nt_memory_manager::data_section::{
     plan_data_section_read_window, DataSectionReadWindow, DATA_PAGE_SIZE,
@@ -78,6 +80,14 @@ fn drive_boundary(phase: &Phase) -> DriveBoundary {
     }
 }
 
+struct ReadTiming {
+    irp: IrpId,
+    close_return_at: u64,
+    bound_at: Option<u64>,
+    observed_at: Option<u64>,
+    completion: Option<PagingReadCompletionTiming>,
+}
+
 struct Work {
     purpose: Purpose,
     pi: usize,
@@ -98,6 +108,7 @@ struct Work {
     capture: driver_launch::hosted_file_capture::Capture,
     origin_driver: u64,
     read_id: Option<PendingSectionPageReadId>,
+    read_timing: Option<ReadTiming>,
     query_output: [u8; 24],
     query_status: u32,
     query_information: u64,
@@ -119,6 +130,7 @@ static EXECUTING_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
 static mut EXECUTING_PROBE: Option<(nt_hosted_runtime::SpanOwner, u64,
     crate::installer_child_span_census::PageInProbe)> = None;
 static NEXT: AtomicU64 = AtomicU64::new(0);
+static TIMED_FAULT_READS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) unsafe fn submit(
     handler: &mut ExecNtHandler,
@@ -260,6 +272,7 @@ unsafe fn submit_owned(
         capture,
         origin_driver,
         read_id: None,
+        read_timing: None,
         query_output: [0; 24],
         query_status: 0,
         query_information: 0,
@@ -674,15 +687,30 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
             }
             output.resize(plan.length(), 0);
             // IoPageRead: paging I/O never moves the File's CurrentByteOffset.
-            let result = driver_launch::io_manager_mut().build_and_dispatch_paging_to_device(
-                nt_types::ClientId(driver_launch::IO_MANAGER_COMPONENT_ID),
-                DeviceId(work.capture.device_id()),
-                FileId(work.capture.file_id()),
-                work.tid,
-                nt_io_manager::irp_request_flags::PagingTransfer::Read,
-                plan.offset(),
-                &mut output,
-            );
+            let close_return_at = work.installer_fault_ticket.and_then(|ticket| {
+                crate::installer_child_span_census::long_close_return_for_fault(
+                    ticket, work.phase_entered_at_100ns,
+                )
+            }).filter(|_| {
+                let count = TIMED_FAULT_READS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                count != 0 && (count <= 32 || count.is_power_of_two())
+            });
+            let client = nt_types::ClientId(driver_launch::IO_MANAGER_COMPONENT_ID);
+            let device = DeviceId(work.capture.device_id());
+            let file = FileId(work.capture.file_id());
+            let io = driver_launch::io_manager_mut();
+            let result = if close_return_at.is_some() {
+                io.build_and_dispatch_timed_paging_read(
+                    client, device, file, work.tid, plan.offset(), &mut output,
+                    diagnostic_time_100ns,
+                )
+            } else {
+                io.build_and_dispatch_paging_to_device(
+                    client, device, file, work.tid,
+                    nt_io_manager::irp_request_flags::PagingTransfer::Read,
+                    plan.offset(), &mut output,
+                )
+            };
             match result {
                 Ok(ExternalDispatchResult::Completed {
                     status,
@@ -708,6 +736,15 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
                 Ok(ExternalDispatchResult::Pending { irp_id }) => {
                     assert!((&mut *core::ptr::addr_of_mut!(READS))
                         .bind(work.read_id.unwrap(), irp_id.raw()));
+                    if let Some(close_return_at) = close_return_at {
+                        work.read_timing = Some(ReadTiming {
+                            irp: irp_id,
+                            close_return_at,
+                            bound_at: diagnostic_time_100ns(),
+                            observed_at: None,
+                            completion: None,
+                        });
+                    }
                     work.phase = Phase::Pending(irp_id);
                 }
                 Err(status) => {
@@ -742,6 +779,9 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
             {
                 work.phase = Phase::Indeterminate;
                 return false;
+            }
+            if let Some(timing) = &mut work.read_timing {
+                timing.observed_at = diagnostic_time_100ns();
             }
             work.phase = if (&*core::ptr::addr_of!(READS))
                 .failure(work.read_id.unwrap(), irp.raw())
@@ -808,10 +848,19 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
         Phase::AckPending(irp) => {
             let irp = *irp;
             work.phase = Phase::Indeterminate;
-            match completion_retry::step_status(
-                driver_launch::io_manager_mut().acknowledge_completed_irp_strict(irp),
-            ) {
-                CompletionStep::Done(_) => {}
+            let io = driver_launch::io_manager_mut();
+            let acknowledged = if work.read_timing.is_some() {
+                io.acknowledge_timed_paging_read_strict(irp)
+                    .map(|(_, timing)| timing)
+            } else {
+                io.acknowledge_completed_irp_strict(irp).map(|_| None)
+            };
+            match completion_retry::step_status(acknowledged) {
+                CompletionStep::Done(completion) => {
+                    if let Some(timing) = &mut work.read_timing {
+                        timing.completion = completion;
+                    }
+                }
                 CompletionStep::Retry => {
                     work.phase = Phase::AckPending(irp);
                     return false;
@@ -948,9 +997,12 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
             thread_wait_state_clear_badge_ready(handler, work.badge);
             if matches!(work.purpose, Purpose::Fault) {
                 if let Some(ticket) = work.installer_fault_ticket.take() {
-                    crate::installer_child_span_census::complete_routed_fault(
+                    let settled_at = crate::installer_child_span_census::complete_routed_fault(
                         handler, work.logical, work.badge, work.reply, ticket,
                     );
+                    if let (Some(timing), Some(settled_at)) = (work.read_timing.take(), settled_at) {
+                        trace_installer_read_timing(ticket.owner(), work.reply, timing, settled_at);
+                    }
                 }
             }
             true
@@ -1030,6 +1082,27 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
         }
         Phase::Indeterminate => false,
     }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_installer_read_timing(owner: nt_hosted_runtime::SpanOwner, reply: u64,
+    timing: ReadTiming, settled_at: u64,
+) {
+    let published_at = timing.completion.as_ref().and_then(|row| row.published_at);
+    let backend_acknowledged_at = timing.completion
+        .and_then(|row| row.backend_acknowledged_at);
+    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let _ = writeln!(record,
+        "[installer-child-data-page-read] pi/pgen/tid/tgen/close-return-at/reply/irp={}/{}/{}/{}/{}/{}/{} pending-bind-100ns={:?} published-100ns={published_at:?} observed-100ns={:?} backend-ack-100ns={backend_acknowledged_at:?} fault-reply-settled-100ns={settled_at}",
+        owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
+        timing.close_return_at, reply, timing.irp.raw(), timing.bound_at, timing.observed_at,
+    );
+    sel4_rt::print_record(if record.overflowed() {
+        b"[installer-child-data-page-read] record-overflow\n"
+    } else {
+        record.bytes()
+    });
 }
 
 pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {

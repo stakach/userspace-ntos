@@ -683,6 +683,17 @@ impl<const N: usize, const TOP: usize> InstallerSyscallSpans<N, TOP> {
         })
     }
 
+    /// Associate timing only with the open Close gap that still owns this fault ticket.
+    pub fn fault_open_close_gap(&self, ticket: InstallerFaultTicket, now: u64)
+        -> Option<OpenCloseGap> {
+        let row = self.rows.iter().find(|row| row.owner == Some(ticket.owner))?;
+        let fault = row.active_fault?;
+        if fault.ticket != ticket || fault.crossed_next_entry || fault.entered_at_100ns > now {
+            return None;
+        }
+        self.open_close_gap(ticket.owner, now)
+    }
+
     /// Arm a single observation deadline for the exact terminal Close after the native
     /// caller has confirmed that the bounded diagnostic still has sample capacity.
     pub fn arm_open_close_gap_deadline(&mut self, owner: SpanOwner) -> bool {
@@ -825,9 +836,12 @@ mod tests {
 
         let first = ledger.fault_enter(A, 7, 250).unwrap();
         let pending = ledger.open_close_gap(A, 300).unwrap();
+        assert_eq!(ledger.fault_open_close_gap(first, 300), Some(pending));
+        assert_eq!(ledger.fault_open_close_gap(first, 240), None);
         assert_eq!(pending.acknowledged_fault_overlap_100ns, 0);
         assert!(pending.routed_fault_unresolved);
         assert!(ledger.fault_reply_accepted(first, 350));
+        assert_eq!(ledger.fault_open_close_gap(first, 350), None);
         let settled = ledger.open_close_gap(A, 400).unwrap();
         assert_eq!(settled.acknowledged_fault_overlap_100ns, 100);
         assert!(!settled.routed_fault_unresolved);
@@ -835,6 +849,7 @@ mod tests {
         let second = ledger.fault_enter(A, 8, 420).unwrap();
         assert!(ledger.begin(A, SSN_NT_CLOSE, 450));
         assert!(ledger.return_from_dispatch(A, SSN_NT_CLOSE, 0, 470));
+        assert_eq!(ledger.fault_open_close_gap(second, 480), None);
         assert!(ledger.fault_reply_accepted(second, 500));
         let newer = ledger.open_close_gap(A, 550).unwrap();
         assert_eq!(newer.return_at_100ns, 470);
@@ -847,6 +862,7 @@ mod tests {
         assert_eq!(ledger.open_close_gap(reused, 600), None);
         assert!(ledger.begin(reused, SSN_NT_CLOSE, 610));
         assert!(ledger.return_from_dispatch(reused, SSN_NT_CLOSE, 0, 620));
+        assert_eq!(ledger.fault_open_close_gap(old_owner_fault, 625), None);
         assert!(!ledger.fault_reply_accepted(old_owner_fault, 630));
         let reused_gap = ledger.open_close_gap(reused, 640).unwrap();
         assert_eq!(reused_gap.acknowledged_fault_overlap_100ns, 0);

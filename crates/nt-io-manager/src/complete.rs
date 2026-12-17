@@ -16,7 +16,7 @@ use nt_types::ClientId;
 use crate::dispatch::DriverCompletion;
 use crate::irp::{CancelState, IrpCompletionOrigin, IrpState};
 use crate::object_port::ObjectManagerPort;
-use crate::{DeviceId, DriverId, FileId, IoManager, IrpId};
+use crate::{DeviceId, DriverId, FileId, IoManager, IrpId, PagingReadCompletionTiming};
 
 // Synchronous CREATE only needs a brief opportunity to consume an already-ready terminal
 // completion. A backend can keep reporting unrelated records, so this path must yield back to
@@ -458,6 +458,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
     pub(crate) fn publish_completed_irp(&mut self, irp_id: IrpId) {
         self.completed_irps.push_back(irp_id);
         self.completion_sequence = self.completion_sequence.wrapping_add(1);
+        self.paging_read_watches.published(irp_id);
     }
 
     /// How many IRPs have been published as completed. A root turn parked on a provider
@@ -700,6 +701,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
     /// acknowledge independent ready requests out of enumeration order.
     pub fn acknowledge_completed_irp(&mut self, irp_id: IrpId) -> Result<CompletedIrp, NtStatus> {
         self.acknowledge_completed_irp_inner(irp_id, true)
+            .map(|(completion, _)| completion)
     }
 
     /// Require a live backend acknowledgement before reclaiming a published completion.
@@ -713,13 +715,22 @@ impl<P: ObjectManagerPort> IoManager<P> {
         irp_id: IrpId,
     ) -> Result<CompletedIrp, NtStatus> {
         self.acknowledge_completed_irp_inner(irp_id, false)
+            .map(|(completion, _)| completion)
+    }
+
+    /// Strict completion acknowledgement with the optional stamps for a timed paging read.
+    pub fn acknowledge_timed_paging_read_strict(
+        &mut self,
+        irp_id: IrpId,
+    ) -> Result<(CompletedIrp, Option<PagingReadCompletionTiming>), NtStatus> {
+        self.acknowledge_completed_irp_inner(irp_id, false)
     }
 
     fn acknowledge_completed_irp_inner(
         &mut self,
         irp_id: IrpId,
         reclaim_faulted_backend: bool,
-    ) -> Result<CompletedIrp, NtStatus> {
+    ) -> Result<(CompletedIrp, Option<PagingReadCompletionTiming>), NtStatus> {
         if self
             .irp(irp_id)
             .is_some_and(|irp| irp.has_external_retirement_owner())
@@ -737,15 +748,19 @@ impl<P: ObjectManagerPort> IoManager<P> {
             .map(|driver| driver.backend.0 as usize)
             .filter(|index| *index < self.backends.len())
             .ok_or(NtStatus::INVALID_PARAMETER)?;
-        if !self.completion_owes_backend(irp_id) {
+        let backend_acknowledged = if !self.completion_owes_backend(irp_id) {
             // A returned completion's state is the I/O Manager's own; no backend holds it.
+            false
         } else if self.backends[backend_index].is_faulted() {
             if !reclaim_faulted_backend {
                 return Err(NtStatus::DEVICE_NOT_CONNECTED);
             }
+            false
         } else {
             self.backends[backend_index].acknowledge_completion(irp_id)?;
-        }
+            completed.completion_origin == IrpCompletionOrigin::Driver
+        };
+        let timing = self.paging_read_watches.timing(irp_id, backend_acknowledged);
         let subsidiary = self
             .irp(irp_id)
             .is_some_and(|irp| irp.subsidiary_file_lifecycle.is_some());
@@ -762,7 +777,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 self.schedule_deferred_file_close(file_id);
             }
         }
-        Ok(completed)
+        Ok((completed, timing))
     }
 
     pub(crate) fn reap_manager_owned_completions(&mut self) {

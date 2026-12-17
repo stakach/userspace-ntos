@@ -76,6 +76,7 @@ pub mod hosted_provider_child_route;
 mod completion_ack;
 mod completion_retirement;
 mod returned_completion;
+mod paging_read_timing;
 mod projection_allocation;
 mod hosted_attached_device_reference;
 mod hosted_safe_attach;
@@ -188,6 +189,7 @@ pub use cleanup_wait::{
     PendingFileCleanupWait, PendingFileCleanupWaitReservation, PendingFileCleanupWaitTable,
 };
 pub use complete::{CompletedIrp, IoPumpReport};
+pub use paging_read_timing::PagingReadCompletionTiming;
 pub use returned_completion::{ReturnedIrp, ReturnedIrpRejection};
 pub use completion_unwind::{
     CompletionClaimRelease, CompletionOwnerClaim, CompletionOwnerPhase,
@@ -404,6 +406,7 @@ pub struct IoManager<P> {
     irps: GenStore<IrpId, IrpRecord>,
     hosted_domains: GenStore<HostedDomainId, HostedDomainRecord>,
     completed_irps: VecDeque<IrpId>,
+    paging_read_watches: paging_read_timing::PagingReadWatches,
     /// IRPs published as completed, ever. Waiters compare it to an earlier snapshot.
     completion_sequence: u64,
     manager_owned_irps: Vec<IrpId>,
@@ -435,6 +438,7 @@ impl<P> IoManager<P> {
             irps: GenStore::new(),
             hosted_domains: GenStore::new(),
             completed_irps: VecDeque::new(),
+            paging_read_watches: paging_read_timing::PagingReadWatches::default(),
             completion_sequence: 0,
             manager_owned_irps: Vec::new(),
             cancel_dispatch_retries: Vec::new(),
@@ -1515,6 +1519,7 @@ impl<P> IoManager<P> {
             return None;
         }
         let record = self.irps.remove(id)?;
+        self.paging_read_watches.retire(id);
         self.completed_irps.retain(|queued| *queued != id);
         if let Some(file_id) = record.file_id {
             if let Some(file) = self.files.get_mut(file_id) {
@@ -1605,6 +1610,7 @@ mod tests {
     mod detached_external_pnp;
     mod detached_external_pnp_completion;
     mod detached_external_power_tests;
+    mod paging_read_timing;
     mod returned_completion;
 
     use super::*;
