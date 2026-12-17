@@ -267,7 +267,7 @@ fn suspend_dispatch_for_pump(
     if let Some(identity) = row.hook_pump.as_mut() { identity.current_key = key; }
     Ok(())
 }
-fn settle_returned_dispatch(id: u64, irp: IrpId, _: Returned) -> Result<DispatchResult, Refusal> {
+fn settle_returned_dispatch(id: u64, irp: IrpId, _: Returned, _: Option<()>) -> Result<DispatchResult, Refusal> {
     log("settle-returned");
     match world(|w| w.returned_to) {
         Some(flight) => { row(id).flight = flight; Ok(DispatchResult::Outstanding { irp_id: irp }) }
