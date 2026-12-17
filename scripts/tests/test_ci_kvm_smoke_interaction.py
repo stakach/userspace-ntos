@@ -433,6 +433,92 @@ class RecordedMovedHoverArrowTests(unittest.TestCase):
                                  for events, _pause in batch for event in events))
 
 
+class RecordedStartOverlayConsoleTests(unittest.TestCase):
+    def test_proved_start_overlay_resumes_search_without_console_disappearance(self):
+        # KVM 49968320761 boot 1: the verified Start click opened the search
+        # menu over APPLAUNCH. The background console never retired, so the
+        # old wallpaper-clearance gate consumed its entire 180-second budget.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_overlay_console_49968320761")
+        digests = {
+            "console": "8c3c0ed789ec52bcf36704848f533ddd2120a9806984cc24de872697c27f0648",
+            "menu": "81fdb8d3eebefe44c16a60999e1b54930453c57bdafb9412e560a0b384c8e512",
+        }
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "start-menu", "actions": [
+                                       {"verified_click": [28, 743]}],
+                                    "wait_seconds": 60},
+                                   {"name": "search-focus", "actions": [
+                                       {"verified_text_click": [100, 690]}],
+                                    "wait_seconds": 60,
+                                    "readiness_poll_seconds": 1.5}]})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            frames = {}
+            for label, digest in digests.items():
+                frame = root / f"{label}.ppm"
+                frame.write_bytes(gzip.decompress((fixture / f"{label}.ppm.gz").read_bytes()))
+                self.assertEqual(hashlib.sha256(frame.read_bytes()).hexdigest(), digest)
+                frames[label] = frame
+            source = prove_start_menu_search_box(frames["console"])
+            menu = prove_start_menu_search_box(frames["menu"])
+            self.assertFalse(source.passed)
+            self.assertTrue(menu.passed)
+            self.assertEqual(menu.search_rect, (12, 678, 239, 708))
+            self.assertFalse(prove_foreground_console_cleared(
+                frames["console"], source.image_sha256, frames["menu"]).passed)
+            emitted = []
+            clock = [120.17]
+
+            def capture(name):
+                (root / name).write_bytes(frames["menu"].read_bytes())
+
+            runner = InteractionRunner(
+                script, emitted.append, capture, root / "interaction.jsonl",
+                clock=lambda: clock[0],
+                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                        "foreground-console-cleared": lambda before, digest, after:
+                            prove_foreground_console_cleared(root / before, digest,
+                                                             root / after)})
+            runner.arm(0)
+            runner.acted = True  # the measured Start click was already sent
+            runner.step_started_at = 116.88
+            runner.step_deadline = 176.88
+            self.assertTrue(runner._begin_foreground_transient(
+                frames["console"].name, source.image_sha256))
+            clock[0] = runner.next_at
+            runner.advance(clock[0])
+            self.assertFalse(runner.halted)
+            self.assertEqual(runner.index, 1, "proved Start edit must reach measured focus gate")
+            self.assertEqual(runner.checkpoints["start-menu"].image_sha256,
+                             digests["menu"])
+            self.assertEqual(emitted, [], "foreground wait must not send input")
+
+            # A fresh screenshot with the same background console and no
+            # original-pixel search edit must remain in the input-free wait.
+            clock[0] = 120.17
+            def capture_without_menu(name):
+                (root / name).write_bytes(frames["console"].read_bytes())
+            blocked = InteractionRunner(
+                script, emitted.append, capture_without_menu,
+                root / "blocked-interaction.jsonl", clock=lambda: clock[0],
+                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                        "foreground-console-cleared": lambda before, digest, after:
+                            prove_foreground_console_cleared(root / before, digest,
+                                                             root / after)})
+            blocked.arm(0)
+            blocked.acted = True
+            self.assertTrue(blocked._begin_foreground_transient(
+                frames["console"].name, source.image_sha256))
+            clock[0] = blocked.next_at
+            blocked.advance(clock[0])
+            self.assertFalse(blocked.halted)
+            self.assertEqual(blocked.index, 0)
+            self.assertIsNotNone(blocked._pending_foreground_transient)
+            self.assertEqual(emitted, [])
+
+
 class RecordedShiftedConsoleClearanceTests(unittest.TestCase):
     def test_recorded_shifted_console_remains_a_nonfatal_foreground_wait(self):
         # KVM 48780702072 boot 1: cmd.exe's real title was at y=132..158,
