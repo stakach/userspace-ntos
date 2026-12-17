@@ -143,30 +143,34 @@ class RecordedStartReflowTests(unittest.TestCase):
             self.assertEqual(start.search_rect, (12, 694, 239, 724))
             self.assertEqual(neutral.search_rect, (12, 678, 239, 708))
             calls = []
+            target_motion = pointer_batches((100, 690), script.screen)
             def perform(batch):
                 calls.append(batch)
-                if len(calls) == 3:
+                if batch == target_motion:
                     raise ReachedAim
             def capture(name):
                 (root / name).write_bytes(frames["neutral"].read_bytes())
+            now = [0.0]
             runner = InteractionRunner(
-                script, perform, capture, root / "interaction.jsonl", clock=lambda: 0.0,
-                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name)},
+                script, perform, capture, root / "interaction.jsonl", clock=lambda: now[0],
+                checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                        "search-focus": lambda _name: VisualProof(False)},
                 cursor_probe=lambda *_args: None,
                 text_cursor_probe=lambda *_args: None,
                 search_surface=lambda before, digest, after:
                     prove_same_start_search_surface(root / before, digest, root / after),
             )
             runner.checkpoints["start-menu"] = start
-            runner.index = 1
-            runner.last_capture = frames["start"].name
-            runner.step_deadline = 10.0
+            runner.arm(now[0])
+            runner._restart_at(1, frames["start"].name, ("search-focus",))
+            now[0] = runner.next_at
+            self.assertIsNone(runner.step_deadline)
             with self.assertRaises(ReachedAim):
-                runner._verified_click(script.steps[1], (100, 690), text_edit=True)
-            self.assertEqual(calls[2], pointer_batches((100, 690), script.screen))
+                runner.advance(now[0])
+            self.assertEqual(calls[-1], target_motion)
             self.assertEqual(runner.checkpoints["start-menu"].search_rect,
                              (12, 678, 239, 708))
-            self.assertFalse(any(event["type"] == "btn" for batch in calls[:3]
+            self.assertFalse(any(event["type"] == "btn" for batch in calls
                                  for events, _pause in batch for event in events))
             unsettled_batches = []
             def unsettled_capture(name):
@@ -177,9 +181,8 @@ class RecordedStartReflowTests(unittest.TestCase):
                 checks={"start-menu": lambda name: prove_start_menu_search_box(root / name)},
             )
             unsettled.checkpoints["start-menu"] = start
-            unsettled.step_deadline = 10.0
             self.assertIsNone(unsettled._settle_search_edit_reflow(
-                frames["neutral"].name, "unsettled"))
+                frames["neutral"].name, "unsettled", deadline=10.0))
             self.assertEqual(unsettled.checkpoints["start-menu"].search_rect,
                              (12, 694, 239, 724))
             self.assertFalse(any(event["type"] == "btn" for batch in unsettled_batches

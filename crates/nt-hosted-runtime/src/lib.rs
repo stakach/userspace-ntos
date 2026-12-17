@@ -106,7 +106,9 @@ pub use root_service_gap::{CounterDelta, HotIoCost, HotProcessCost, HotProcessDe
     top_counter_deltas};
 pub use start_menu_phase::{OPEN_START_MENU_MESSAGE, StartMenuPhase, StartMenuPositionCompletion,
     StartMenuPositionEvent, StartMenuPositionObservation, StartMenuRequest,
-    StartMenuWindowIdentity, StartMenuWindowRoles, StartMenuPositionWindow};
+    StartMenuWindowIdentity, StartMenuWindowRoles, StartMenuPositionWindow,
+    StartMenuGeometry, StartMenuGeometryCall, StartMenuGeometryResult,
+    StartMenuGeometryReceipt, StartMenuGeometryRefusal, StartMenuGeometryTrace};
 pub use start_thread_call_timing::{CallToken, HandlerState, OpenCallObservation, OpenCallPhase, ReplyKey, ReplyReceipt, ReplyToPositionGap, SettledState,
     StartCallEnvelope, StartThreadCallTiming, TimingInterval, TimingIntervalKind, TimingRefusal,
     TimingSnapshot};
