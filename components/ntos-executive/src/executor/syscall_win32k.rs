@@ -3973,6 +3973,19 @@ pub(super) unsafe fn syscall_win32k_route(
                 None
             }
         };
+        if explorer_gui_client && set_window_pos_staged_stack {
+            start_menu_latency_trace::position_intent(
+                &nt_handler, dispatch_client.logical_caller, pi, current_tid, lp.msg.badge,
+                a0, dispatch_id,
+                nt_hosted_runtime::StartMenuGeometry {
+                    x: d_a2 as i32,
+                    y: d_a3 as i32,
+                    cx: set_window_pos_stack_args[0] as i32,
+                    cy: set_window_pos_stack_args[1] as i32,
+                    flags: set_window_pos_stack_args[2] as u32,
+                },
+            );
+        }
         let mut r = dispatch_win32k_for_client_with_completion_args(
             &mut nt_handler,
             dispatch_id,
