@@ -50,9 +50,13 @@ impl Observation {
         };
         let mut record = observation.record("queued");
         let rva = resource.checked_sub(WIN32K_CODE_VA).filter(|rva| *rva < 1 << 28);
+        match rva {
+            Some(rva) => { let _ = write!(record, " image-rva={rva:#x}"); }
+            None => { let _ = write!(record, " image-rva=unknown"); }
+        }
         let _ = write!(
             record,
-            " image-rva={rva:#x?} request-exclusive={} waiter-pi/pgen/tid=",
+            " request-exclusive={} waiter-pi/pgen/tid=",
             u8::from(mode == ResourceMode::Exclusive)
         );
         append_thread(&mut record, waiter);
