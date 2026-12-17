@@ -350,6 +350,8 @@ class VisualProofTests(unittest.TestCase):
         self.assertEqual(proof.image_sha256, hashlib.sha256(raw).hexdigest())
         self.assertIn("search query crop 3x: command", proof.ocr_text)
 
+    @patch("scripts.ci_kvm_visual_proof._filebasic_console_crop",
+           new=lambda _image, region: region)
     def test_saved_second_boot_directory_persistence_is_a_real_completion(self):
         # KVM 46064001108 boot 1 created and listed basicproof. Boot 2's
         # original step-8 frame shows the exact existing-directory result and
@@ -390,6 +392,8 @@ class VisualProofTests(unittest.TestCase):
             "A subdirectory or file basicproof already exists.\n"
             "C:\\Users\\User>dir basicproof\n"))
 
+    @patch("scripts.ci_kvm_visual_proof._filebasic_console_crop",
+           new=lambda _image, region: region)
     def test_saved_child_stdout_crop_follows_console_position(self):
         # KVM 46059546967 probe 5 visibly shows child output and a returned
         # prompt at y=484. The old prompt crop at y=558 missed the console.
@@ -418,6 +422,8 @@ class VisualProofTests(unittest.TestCase):
              patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=pending):
             self.assertFalse(prove_child_stdout_completion(image).passed)
 
+    @patch("scripts.ci_kvm_visual_proof._filebasic_console_crop",
+           new=lambda _image, region: region)
     def test_saved_attrib_readback_uses_exact_console_pixels_and_returned_prompt(self):
         # KVM 46055607414 probe 3: the mounted clear completed and this original
         # frame rendered `A C:\\Users\\User\\basicproof.txt`, but sparse full-frame
@@ -448,6 +454,8 @@ class VisualProofTests(unittest.TestCase):
              patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=pending):
             self.assertFalse(prove_readonly_attribute(image, "basicproof.txt", readonly=False).passed)
 
+    @patch("scripts.ci_kvm_visual_proof._filebasic_console_crop",
+           new=lambda _image, region: region)
     def test_saved_create_input_is_verified_before_return_from_its_own_frame(self):
         # Run 46025217921 step 7: the exact command is visible with a block
         # cursor; the subsequent Return never reached the guest.
@@ -482,6 +490,8 @@ class VisualProofTests(unittest.TestCase):
                                        + "C:\\Users\\User>\n", "")]
                 self.assertFalse(ci_kvm_visual_proof.prove_basicproof_create_input(image).passed)
 
+    @patch("scripts.ci_kvm_visual_proof._filebasic_console_crop",
+           new=lambda _image, region: region)
     def test_saved_missing_return_cannot_prove_create_completion(self):
         prompt = "C:\\Users\\User>"
         complete = prompt + "md basicproof\n_ | " + prompt + "\n"
@@ -525,6 +535,8 @@ class VisualProofTests(unittest.TestCase):
                                        "\nA subdirectory or file basicproof already exists.\n", "")]
                 self.assertFalse(ci_kvm_visual_proof.prove_basicproof_create_completion(image).passed)
 
+    @patch("scripts.ci_kvm_visual_proof._filebasic_console_crop",
+           new=lambda _image, region: region)
     def test_recorded_child_stdout_requires_marker_and_cropped_empty_prompt(self):
         # Run 46018329889 probe 05: the original frame visibly has both lines,
         # but sparse full-frame OCR joins desktop glyphs to the prompt.
@@ -559,6 +571,8 @@ class VisualProofTests(unittest.TestCase):
                                        b"C:\\Users\\User>\n", b"")]
                 self.assertFalse(prove_child_stdout_completion(image).passed)
 
+    @patch("scripts.ci_kvm_visual_proof._filebasic_console_crop",
+           new=lambda _image, region: region)
     def test_directory_gate_rejects_recorded_dropped_input_and_missing_directory(self):
         prompt = "C:\\Users\\User>"
         good = (prompt + "dir basicproof\n"
@@ -584,6 +598,8 @@ class VisualProofTests(unittest.TestCase):
                 ocr.return_value = subprocess.CompletedProcess([], 0, good, "")
                 self.assertTrue(prove_basicproof_directory(image).passed)
 
+    @patch("scripts.ci_kvm_visual_proof._filebasic_console_crop",
+           new=lambda _image, region: region)
     def test_directory_gate_recovers_saved_zero_count_ocr_with_exact_crop(self):
         # KVM 46044370404 visibly returned from an empty listing. Sparse whole-frame
         # OCR read its actual zero as "@ File(s)" and rejected the real directory.
@@ -612,6 +628,8 @@ class VisualProofTests(unittest.TestCase):
              patch("scripts.ci_kvm_visual_proof.crop_ppm", return_value=pending):
             self.assertFalse(prove_basicproof_directory(original).passed)
 
+    @patch("scripts.ci_kvm_visual_proof._filebasic_console_crop",
+           new=lambda _image, region: region)
     def test_directory_gate_second_boot_crop_contains_returned_prompt(self):
         # Original Boot2 probe06 PPM SHA: 1cd9ed43778a9b17a139979df0202c1461f5e1849818938c28ac5c3db4731e0d.
         # The persisted-directory line moves the listing's returned prompt below the

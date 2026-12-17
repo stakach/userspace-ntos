@@ -63,8 +63,8 @@ READY_CONSOLE_CROPS = ((130, 130, 760, 610), (65, 65, 655, 525))
 # caret six through twenty-one rows below the edit's observed top border. It
 # begins at x=19 when empty and moves with the query.
 SEARCH_CARET_COLUMNS = range(19, 209)
-# The top console input row and the next returned prompt row in the pinned
-# 1024x768 FileBasic frame. Each crop is read from the original captured PPM.
+# FileBasic regions are coordinates relative to the original console at
+# (65, 65). _filebasic_console_crop moves them with the observed title.
 CREATE_INPUT_CROP = (70, 216, 600, 243)
 CREATE_PROMPT_CROP = (70, 250, 600, 274)
 # On the second boot the persisted directory adds an error line, moving the
@@ -138,14 +138,20 @@ def _ver_input_line(text):
     return commands[-1] if not text[commands[-1].end():].strip() else None
 
 
-def contains_readonly_attribute(text, name, *, readonly):
-    """Match the last typed attrib query to its exact result in the same directory."""
+def readonly_attribute_path(text, name, *, readonly):
+    """Return the exact visible path after a completed attrib query, or None."""
     if not re.fullmatch(r"[a-z0-9._-]+", name, re.IGNORECASE):
-        return False
+        return None
+    # The saved checkpoint appends OCR from the original console crop after
+    # full-frame OCR. Parse that crop as its own transcript: the annotation is
+    # not guest text, and the full frame can merge or split console glyphs.
+    _, marker, crop = text.rpartition("\nattrib crop: ")
+    if marker:
+        text = crop
     commands = [match for match in ATTRIB_COMMAND.finditer(text)
                 if match.group("name").casefold() == name.casefold()]
     if not commands:
-        return False
+        return None
     command = commands[-1]
     directory = command.group("directory").rstrip("\\")
     expected_path = (directory + "\\" + name).casefold()
@@ -153,12 +159,19 @@ def contains_readonly_attribute(text, name, *, readonly):
     returned = ATTRIB_RETURNED.search(tail)
     if (returned is None or
             returned.group("directory").rstrip("\\").casefold() != directory.casefold()):
-        return False
+        return None
     tail = tail[:returned.start()]
     for result in ATTRIB_RESULT.finditer(tail):
         if result.group("path").casefold() == expected_path:
-            return ("r" in result.group("flags").casefold()) == readonly
-    return False
+            if ("r" in result.group("flags").casefold()) == readonly:
+                return result.group("path")
+            return None
+    return None
+
+
+def contains_readonly_attribute(text, name, *, readonly):
+    """Match the last typed attrib query to its exact result in the same directory."""
+    return readonly_attribute_path(text, name, readonly=readonly) is not None
 
 
 def contains_ready_prompt(text):
@@ -354,6 +367,43 @@ def _title_anchored_console_crops(image):
     return tuple(crops)
 
 
+def _filebasic_console_crop(image, region):
+    """Move a FileBasic region with the one visible Command Prompt window.
+
+    The bottom of the historical attrib region extends five pixels past the
+    inferred 440-pixel console. Clip only that edge, never include desktop or
+    another window's pixels. Missing or ambiguous titles cannot authorize input.
+    """
+    consoles = _title_anchored_console_crops(image)
+    if len(consoles) != 1:
+        raise ValueError(f"expected one foreground Command Prompt title, found {len(consoles)}")
+    console = consoles[0]
+    left = console[0] + region[0] - 65
+    top = console[1] + region[1] - 65
+    right = console[0] + region[2] - 65
+    raw_bottom = console[1] + region[3] - 65
+    if raw_bottom > console[3] and (region != ATTRIB_READBACK_CROP
+                                    or raw_bottom - console[3] > 5):
+        raise ValueError("FileBasic crop extends beyond observed console")
+    bottom = min(raw_bottom, console[3])
+    if not (console[0] <= left < right <= console[2]
+            and console[1] <= top < bottom <= console[3]):
+        raise ValueError("FileBasic crop falls outside observed console")
+    return left, top, right, bottom
+
+
+def _pad_ppm_bottom(frame, rows):
+    """Add blank OCR margin without reading pixels below the console window."""
+    header = frame.split(b"\n", 3)
+    if len(header) != 4 or header[0] != b"P6" or header[2] != b"255":
+        raise ValueError("invalid cropped PPM for OCR padding")
+    width, height = (int(value) for value in header[1].split())
+    if len(header[3]) != width * height * 3:
+        raise ValueError("invalid cropped PPM pixel data")
+    return (f"P6\n{width} {height + rows}\n255\n".encode()
+            + header[3] + b"\xff" * (width * rows * 3))
+
+
 def prove_ready_prompt(image):
     """Require a visible ready Command Prompt before any test command is typed."""
     proof = _prove_image(image, contains_ready_prompt,
@@ -493,7 +543,7 @@ def prove_basicproof_create_input(image):
     if not result.passed:
         return result
     try:
-        line_frame = crop_ppm(image, *CREATE_INPUT_CROP)
+        line_frame = crop_ppm(image, *_filebasic_console_crop(image, CREATE_INPUT_CROP))
         line_ocr = subprocess.run(
             ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
             input=line_frame, capture_output=True, timeout=20, check=False,
@@ -523,7 +573,7 @@ def prove_basicproof_create_completion(image, *, expect_existing=False):
         return result
     if expect_existing:
         try:
-            existing_frame = crop_ppm(image, *CREATE_EXISTING_CROP)
+            existing_frame = crop_ppm(image, *_filebasic_console_crop(image, CREATE_EXISTING_CROP))
             existing_ocr = subprocess.run(
                 ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
                 input=existing_frame, capture_output=True, timeout=20, check=False,
@@ -553,7 +603,7 @@ def prove_basicproof_create_completion(image, *, expect_existing=False):
         return VisualProof(False, result.ocr_text, "md basicproof reported an error",
                            result.image_name, result.image_sha256)
     try:
-        prompt_frame = crop_ppm(image, *CREATE_PROMPT_CROP)
+        prompt_frame = crop_ppm(image, *_filebasic_console_crop(image, CREATE_PROMPT_CROP))
         prompt_ocr = subprocess.run(
             ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
             input=prompt_frame, capture_output=True, timeout=20, check=False,
@@ -579,10 +629,13 @@ def prove_basicproof_create_completion(image, *, expect_existing=False):
 def prove_child_stdout_completion(image):
     result = _prove_image(image, contains_child_stdout_completion,
                           "child stdout marker and returned prompt not visible")
-    if result.passed or result.fatal:
+    if result.fatal:
         return result
     try:
-        completion_frame = crop_ppm(image, *CHILD_COMPLETION_CROP)
+        region = _filebasic_console_crop(image, CHILD_COMPLETION_CROP)
+        if result.passed:
+            return result
+        completion_frame = crop_ppm(image, *region)
         completion_ocr = subprocess.run(
             ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
             input=completion_frame, capture_output=True, timeout=20, check=False,
@@ -607,10 +660,13 @@ def prove_child_stdout_completion(image):
 def prove_basicproof_directory(image):
     result = _prove_image(image, contains_basicproof_directory,
                           "basicproof directory listing not visible")
-    if result.passed or result.fatal:
+    if result.fatal:
         return result
     try:
-        frame = crop_ppm(image, *DIRECTORY_LIST_CROP)
+        region = _filebasic_console_crop(image, DIRECTORY_LIST_CROP)
+        if result.passed:
+            return result
+        frame = crop_ppm(image, *region)
         ocr = subprocess.run(
             ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
             input=frame, capture_output=True, timeout=20, check=False,
@@ -1401,10 +1457,13 @@ def prove_readonly_attribute(image, name, *, readonly):
     result = _prove_image(image,
                           lambda text: contains_readonly_attribute(text, name, readonly=readonly),
                           f"exact {name} attrib readback with read-only {state} not visible")
-    if result.passed or result.fatal:
+    if result.fatal:
         return result
     try:
-        frame = crop_ppm(image, *ATTRIB_READBACK_CROP, scale=2)
+        region = _filebasic_console_crop(image, ATTRIB_READBACK_CROP)
+        if result.passed:
+            return result
+        frame = crop_ppm(image, *region, scale=2)
         ocr = subprocess.run(
             ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
             input=frame, capture_output=True, timeout=20, check=False,
@@ -1413,12 +1472,31 @@ def prove_readonly_attribute(image, name, *, readonly):
         return VisualProof(False, result.ocr_text, f"attrib crop OCR unavailable: {error}",
                            result.image_name, result.image_sha256, fatal=True)
     text = ocr.stdout.decode("utf-8", errors="replace")
-    transcript = result.ocr_text + "\nattrib crop: " + text
     if ocr.returncode != 0:
         detail = ocr.stderr.decode("utf-8", errors="replace").strip()
-        return VisualProof(False, transcript,
+        return VisualProof(False, result.ocr_text,
                            f"attrib crop OCR failed ({ocr.returncode}): {detail}",
                            result.image_name, result.image_sha256, fatal=True)
+    if not contains_readonly_attribute(text, name, readonly=readonly):
+        try:
+            # A blank margin stabilizes OCR on the lower prompt without
+            # pulling desktop wallpaper pixels into the console proof.
+            padded = subprocess.run(
+                ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"],
+                input=_pad_ppm_bottom(frame, 10), capture_output=True,
+                timeout=20, check=False,
+            )
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            return VisualProof(False, result.ocr_text,
+                               f"attrib padded OCR unavailable: {error}",
+                               result.image_name, result.image_sha256, fatal=True)
+        if padded.returncode != 0:
+            detail = padded.stderr.decode("utf-8", errors="replace").strip()
+            return VisualProof(False, result.ocr_text,
+                               f"attrib padded OCR failed ({padded.returncode}): {detail}",
+                               result.image_name, result.image_sha256, fatal=True)
+        text = padded.stdout.decode("utf-8", errors="replace")
+    transcript = result.ocr_text + "\nattrib crop: " + text
     if not contains_readonly_attribute(text, name, readonly=readonly):
         return VisualProof(False, transcript, result.error,
                            result.image_name, result.image_sha256)

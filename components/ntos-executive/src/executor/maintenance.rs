@@ -451,10 +451,20 @@ pub(super) unsafe fn maintain(
     if !root_event_consumed && parked_turn_snapshot().queued_callback_exclusive
         && (badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0)
     {
-        let Some(selector) = lp.ingress.parked_turns.queued_callback_top() else {
+        if lp.ingress.parked_turns.queued_callback_top().is_none() {
+            trace_queued_callback_notification_refusal(
+                b"missing-turn", lp.ingress.parked_turns.queued_callbacks());
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
             lp.exit.record(b"queued-callback-missing-turn");
+            return ControlFlow::Break(Turn::Exit);
+        }
+        let Some(selector) = queued_callback_notification_owner(&mut lp.ingress.parked_turns) else {
+            trace_queued_callback_notification_refusal(
+                b"witness-mismatch", lp.ingress.parked_turns.queued_callbacks());
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = 0;
+            lp.exit.record(b"queued-callback-witness-mismatch");
             return ControlFlow::Break(Turn::Exit);
         };
         let consumed_before = root_event_consumed;
@@ -465,12 +475,20 @@ pub(super) unsafe fn maintain(
             lp.exit.record(b"queued-callback-notification");
             return ControlFlow::Break(Turn::Exit);
         }
-        if lp.ingress.parked_turns.queued_callback_top() != Some(selector)
-            || !crate::driver_launch::record_queued_callback_notification(selector)
-        {
+        if lp.ingress.parked_turns.queued_callback_top() != Some(selector) {
+            trace_queued_callback_notification_refusal(
+                b"owner-changed", lp.ingress.parked_turns.queued_callbacks());
             lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
             lp.exit.stop_ssn = 0;
-            lp.exit.record(b"queued-callback-arrival");
+            lp.exit.record(b"queued-callback-arrival-owner-changed");
+            return ControlFlow::Break(Turn::Exit);
+        }
+        if !crate::driver_launch::record_queued_callback_notification(selector) {
+            trace_queued_callback_notification_refusal(
+                b"credit-refused", lp.ingress.parked_turns.queued_callbacks());
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = 0;
+            lp.exit.record(b"queued-callback-arrival-credit-refused");
             return ControlFlow::Break(Turn::Exit);
         }
         root_event_consumed = true;
