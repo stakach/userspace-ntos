@@ -53,6 +53,8 @@ static mut INSTANCES: [DriverInstance; 15] = [EMPTY; 15];
 static mut IDLE: [u64; 15] = [0; 15];
 static mut READY: [bool; 15] = [false; 15];
 static mut PRESENT: [bool; 15] = [false; 15];
+static mut BOOTSTRAP_BUSY: [bool; 15] = [false; 15];
+static mut BOOTSTRAP_CLEAR: Option<u64> = None;
 unsafe fn driver_instances_mut() -> &'static mut [DriverInstance; 15] { &mut *std::ptr::addr_of_mut!(INSTANCES) }
 fn instance(index: usize) -> Option<DriverInstance> { unsafe {
     driver_instances_mut().get(index).copied().filter(|row| row.used)
@@ -78,6 +80,9 @@ fn instance_by_driver_id(driver: u64) -> Option<(usize, ())> {
 }
 mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     pub unsafe fn lane_idle_epoch() -> u64 { 0 }
+    pub unsafe fn bootstrap_retry_ready_edge() -> Option<u64> {
+        super::super::super::super::BOOTSTRAP_CLEAR
+    }
     pub unsafe fn lane_idle_epoch_for_domain(domain: super::super::super::super::HostedDomainIdentity)
         -> Option<u64> {
         super::super::super::super::PRESENT[domain.id as usize]
@@ -92,9 +97,19 @@ mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
 mod hosted_ingress_sources { pub fn primary_route(index: usize) -> Option<super::PeerRoute> {
     Some(super::PeerRoute(index))
 } }
-mod hosted_class_irp_lane { pub unsafe fn ordinary_ready(_: usize) -> bool { false } }
+mod hosted_class_irp_lane {
+    pub unsafe fn ordinary_ready(_: usize) -> bool { false }
+    pub unsafe fn bootstrap_busy_for_instance(instance: usize) -> bool {
+        super::BOOTSTRAP_BUSY[instance]
+    }
+    pub unsafe fn any_bootstrap_busy() -> bool {
+        (*std::ptr::addr_of!(super::BOOTSTRAP_BUSY)).into_iter().any(|busy| busy)
+    }
+}
 fn setup() { unsafe {
+    BOOTSTRAP_CLEAR = None;
     for index in [6, 14] {
+        BOOTSTRAP_BUSY[index] = false;
         driver_instances_mut()[index] = DriverInstance { used: true, driver_id: index as u64,
             domain: HostedDomainIdentity { id: index as u64, cookie: 9 }, file_worker_epoch: 0 };
         IDLE[index] = 0;
@@ -185,6 +200,21 @@ fn only_own_receiver_readiness_wakes_without_an_idle_event() {
     assert!(!before.became_ready());
     unsafe { READY[6] = true; }
     assert!(before.became_ready());
+}
+
+#[test]
+fn clearing_bootstrap_admission_wakes_only_the_waiting_instance() {
+    setup();
+    unsafe { BOOTSTRAP_BUSY[14] = true; }
+    let waiting_worker = AdmissionReceipt::capture(Some(nt_io_manager::DriverId(14)));
+    let condrv = AdmissionReceipt::capture(Some(nt_io_manager::DriverId(6)));
+    let global_before = admission_epoch();
+    assert_eq!(waiting_worker.current_epoch(), waiting_worker.refused);
+
+    unsafe { BOOTSTRAP_CLEAR = Some(1); }
+    assert_ne!(waiting_worker.current_epoch(), waiting_worker.refused);
+    assert_eq!(condrv.current_epoch(), condrv.refused);
+    assert_ne!(admission_epoch(), global_before);
 }
 
 #[test]

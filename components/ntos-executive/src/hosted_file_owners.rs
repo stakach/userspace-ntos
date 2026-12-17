@@ -165,7 +165,17 @@ impl AdmissionReceipt {
             )
         };
         match idle {
-            Some(idle) => AdmissionEpoch::Ready(worker.wrapping_add(idle)),
+            Some(idle) => {
+                let busy_clear = unsafe { hosted_class_irp_lane::bootstrap_busy_for_instance(owner.instance) }
+                    .then(|| unsafe {
+                        crate::spawn_hosts::shared_ingress::owner::runtime::bootstrap_retry_ready_edge()
+                    }).flatten();
+                let ordinary = worker.wrapping_add(idle);
+                AdmissionEpoch::Ready(match busy_clear {
+                    Some(sequence) => ordinary.rotate_left(17) ^ sequence.rotate_left(41) ^ 0xb005_7a47,
+                    None => ordinary,
+                })
+            }
             None => AdmissionEpoch::MissingDomain,
         }
     }
@@ -451,8 +461,14 @@ pub(super) fn lane_freed(instance_index: usize, domain: HostedDomainIdentity) {
 /// Changes whenever a hosted lane becomes admissible, a worker claim ends, or a queued
 /// head retires without occupying a lane (#427).
 pub(super) fn admission_epoch() -> u64 {
-    LANE_EPOCH.load(Ordering::Acquire)
-        .wrapping_add(unsafe { crate::spawn_hosts::shared_ingress::owner::runtime::lane_idle_epoch() })
+    let ordinary = LANE_EPOCH.load(Ordering::Acquire)
+        .wrapping_add(unsafe { crate::spawn_hosts::shared_ingress::owner::runtime::lane_idle_epoch() });
+    if unsafe { hosted_class_irp_lane::any_bootstrap_busy() } {
+        unsafe {
+            crate::spawn_hosts::shared_ingress::owner::runtime::bootstrap_retry_ready_edge()
+        }.map_or(ordinary, |sequence|
+            ordinary.rotate_left(17) ^ sequence.rotate_left(41) ^ 0xb005_7a47)
+    } else { ordinary }
 }
 
 static mut ROWS: Vec<Row> = Vec::new();
