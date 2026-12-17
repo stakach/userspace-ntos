@@ -782,13 +782,13 @@ class InteractionRunner:
             raise RuntimeError(proof.error or "search-edit proof failed")
         return visible, proof.image_sha256, proof.search_rect
 
-    def _settle_search_edit_reflow(self, frame, prefix):
+    def _settle_search_edit_reflow(self, frame, prefix, deadline):
         """Reprove the recorded 16-pixel Start reflow before aiming at its edit."""
         prior = self.checkpoints.get("start-menu")
         check = self.checks.get("start-menu")
         if (prior is None or not prior.passed or prior.search_rect is None
-                or check is None or self.step_deadline is None
-                or self.clock() + SEARCH_FOCUS_PRECHECK_PAUSE >= self.step_deadline):
+                or check is None
+                or self.clock() + SEARCH_FOCUS_PRECHECK_PAUSE >= deadline):
             return None
         current = check(frame)
         self._require_exact_target_frame(current, frame, "search edit reflow")
@@ -797,7 +797,8 @@ class InteractionRunner:
         old_rect, new_rect = prior.search_rect, current.search_rect
         if (not current.passed or new_rect is None
                 or new_rect != (old_rect[0], old_rect[1] - 16,
-                                old_rect[2], old_rect[3] - 16)):
+                                old_rect[2], old_rect[3] - 16)
+                or self.clock() + SEARCH_FOCUS_PRECHECK_PAUSE >= deadline):
             return None
         self.perform([([], SEARCH_FOCUS_PRECHECK_PAUSE)])
         settled_frame = f"{prefix}-reflow-settled.ppm"
@@ -808,7 +809,7 @@ class InteractionRunner:
         if settled.fatal:
             raise RuntimeError(settled.error or "settled search edit proof failed")
         if (not settled.passed or settled.search_rect != new_rect
-                or self.clock() >= self.step_deadline):
+                or self.clock() >= deadline):
             return None
         self.checkpoints["start-menu"] = settled
         self._record({"event": "search-edit-reflow", "step": self.index + 1,
@@ -1249,9 +1250,13 @@ class InteractionRunner:
             return None
         search_edit_baseline = None
         if step.name == "search-focus":
+            # Geometry is checked before the click and its visual readiness deadline.
+            reflow_deadline = self.clock() + step.wait_seconds
+            if self._search_focus_retry_deadline is not None:
+                reflow_deadline = min(reflow_deadline, self._search_focus_retry_deadline)
             visible, digest, rect = self._search_edit_visible(baseline)
             if not visible:
-                reflow = self._settle_search_edit_reflow(baseline, prefix)
+                reflow = self._settle_search_edit_reflow(baseline, prefix, reflow_deadline)
                 if reflow is None:
                     self._rearm_search_edit(baseline)
                     return None
