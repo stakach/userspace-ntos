@@ -18144,7 +18144,12 @@ pub(crate) unsafe fn hosted_driver_timer_wake_due(
 }
 
 pub(crate) fn hosted_driver_dpc_activation_pending() -> bool {
-    unsafe { (*core::ptr::addr_of!(HOSTED_DPCS)).as_ref().is_some_and(HostedDpcTable::has_queued) }
+    unsafe {
+        (*core::ptr::addr_of!(HOSTED_DPCS)).as_ref().is_some_and(HostedDpcTable::has_queued)
+            // An entered DPC retains its running service while class-pool admission is busy.
+            // ResumeWake paces refused passes from 1 to 16 ms; other owners still get scanned.
+            || hosted_irq_broker::retained_class_dpc_pending()
+    }
 }
 
 static CONNECT_DPC_PROBE_ARMED: AtomicBool = AtomicBool::new(false);
