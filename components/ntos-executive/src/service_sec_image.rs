@@ -9162,8 +9162,10 @@ unsafe fn prepare_service_receive(
 ) -> bool {
     loop {
         match component_resume::prepare_receive(handler) {
-            component_resume::ReceivePreparation::Ready =>
-                return arm_root_receive(handler, ReceiveArm::Idle),
+            component_resume::ReceivePreparation::Ready => {
+                crate::section_pagein_work::refresh_published_read_wake();
+                return arm_root_receive(handler, ReceiveArm::Idle);
+            }
             component_resume::ReceivePreparation::PendingDelivery => {
                 let ticks = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
                 if ticks == 0 { continue; }

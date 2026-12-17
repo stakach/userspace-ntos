@@ -108,6 +108,7 @@ struct Work {
     capture: driver_launch::hosted_file_capture::Capture,
     origin_driver: u64,
     read_id: Option<PendingSectionPageReadId>,
+    ready_probe: Option<PendingSectionPageReadId>,
     read_timing: Option<ReadTiming>,
     query_output: [u8; 24],
     query_status: u32,
@@ -130,6 +131,7 @@ static EXECUTING_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
 static mut EXECUTING_PROBE: Option<(nt_hosted_runtime::SpanOwner, u64,
     crate::installer_child_span_census::PageInProbe)> = None;
 static NEXT: AtomicU64 = AtomicU64::new(0);
+static PUBLISHED_READ_WAKE: AtomicBool = AtomicBool::new(false);
 static TIMED_FAULT_READS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) unsafe fn submit(
@@ -272,6 +274,7 @@ unsafe fn submit_owned(
         capture,
         origin_driver,
         read_id: None,
+        ready_probe: None,
         read_timing: None,
         query_output: [0; 24],
         query_status: 0,
@@ -362,7 +365,13 @@ pub(crate) fn has_process(pi: usize, preserve_tid: Option<u64>) -> bool {
 pub(crate) fn next_deadline() -> Option<u64> {
     (EXECUTING_TID.load(Ordering::Acquire) != 0
         || unsafe { (&*core::ptr::addr_of!(WORK)).iter().any(Option::is_some) })
-    .then(|| completion_retry::row_deadline(NEXT.load(Ordering::Acquire)))
+    .then(|| {
+        if PUBLISHED_READ_WAKE.load(Ordering::Acquire) {
+            0
+        } else {
+            completion_retry::row_deadline(NEXT.load(Ordering::Acquire))
+        }
+    })
 }
 
 pub(crate) fn wake_due(now: u64) -> u64 {
@@ -1105,10 +1114,55 @@ fn trace_installer_read_timing(owner: nt_hosted_runtime::SpanOwner, reply: u64,
     });
 }
 
-pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
-    if next_deadline().is_none_or(|deadline| monotonic_time_100ns() < deadline)
-        || ACTIVE.swap(true, Ordering::AcqRel)
+/// A published terminal grants one early pass to its own retained data fault read.
+/// The normal drive still owns completion validation, copying and acknowledgement.
+unsafe fn published_fault_read(work: &Work) -> Option<PendingSectionPageReadId> {
+    if !matches!(work.purpose, Purpose::Fault) {
+        return None;
+    }
+    let Phase::Pending(irp) = &work.phase else { return None; };
+    let read = work.read_id?;
+    if work.ready_probe == Some(read)
+        || (&*core::ptr::addr_of!(READS)).bound_key_if(
+            read, work.section, work.lease, work.page_index,
+        ) != Some(irp.raw())
     {
+        return None;
+    }
+    // A retained File or CONNECT owner can reach ordinary Receive preparation while its
+    // foreign frame still owns the manager. Do not inspect the manager in that case.
+    let parked = service_sec_image::parked_turn_snapshot();
+    if parked.add_device_exclusive || parked.queued_callback_exclusive
+        || service_sec_image::held_settlement_owner().is_some()
+        || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+    {
+        return None;
+    }
+    driver_launch::io_manager_mut().completed_irp(*irp).map(|_| read)
+}
+
+unsafe fn has_published_fault_read() -> bool {
+    (&*core::ptr::addr_of!(WORK)).iter().flatten()
+        .any(|work| published_fault_read(work).is_some())
+}
+
+/// The ordinary root Receive boundary can observe completions published after maintenance.
+/// Latch their wake for the common timer arm without borrowing the manager in timer code.
+pub(crate) unsafe fn refresh_published_read_wake() {
+    if !ACTIVE.load(Ordering::Acquire) {
+        PUBLISHED_READ_WAKE.store(has_published_fault_read(), Ordering::Release);
+    }
+}
+
+pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
+    if next_deadline().is_none() || ACTIVE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    PUBLISHED_READ_WAKE.store(false, Ordering::Release);
+    let retry_due = completion_retry::row_deadline(NEXT.load(Ordering::Acquire))
+        <= monotonic_time_100ns();
+    if !retry_due && !has_published_fault_read() {
+        ACTIVE.store(false, Ordering::Release);
         return;
     }
     let _durable = allocator::enter_durable();
@@ -1118,6 +1172,13 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
         let Some(mut work) = (&mut *core::ptr::addr_of_mut!(WORK))[index].take() else {
             continue;
         };
+        if !retry_due {
+            let Some(read) = published_fault_read(&work) else {
+                (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+                continue;
+            };
+            work.ready_probe = Some(read);
+        }
         EXECUTING_INDEX.store(index as u64, Ordering::Release);
         EXECUTING_TID.store(work.tid, Ordering::Release);
         EXECUTING_PI.store(work.pi as u64, Ordering::Release);
@@ -1222,8 +1283,13 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
         EXECUTING_INDEX.store(u64::MAX, Ordering::Release);
     }
     let now = monotonic_time_100ns();
-    NEXT.store(if immediate_followup { now } else {
-        now.saturating_add(RETRY_DELAY)
-    }, Ordering::Release);
+    if retry_due {
+        NEXT.store(if immediate_followup { now } else {
+            now.saturating_add(RETRY_DELAY)
+        }, Ordering::Release);
+    } else if immediate_followup {
+        NEXT.fetch_min(now, Ordering::AcqRel);
+    }
+    // An early-only pass leaves other retry deadlines and any nested submission intact.
     ACTIVE.store(false, Ordering::Release);
 }
