@@ -1168,3 +1168,8 @@ diagnosis-free failure.
 - To check whether a file is clean at HEAD, test for empty output instead:
   `[ -z "$(git show HEAD:<file> | rustfmt --edition 2021 --check 2>&1)" ]`. After running rustfmt,
   run `git diff --stat` to confirm that only your own hunks changed.
+
+## Resume Only An Exact Workflow Head
+- `resume_run_id` requires the source run's `head_sha` to equal the workflow head. After changing
+  interaction or boot code, use `migrate_run_id` and its attempt instead; that route verifies
+  ancestry, the source manifest and disk hashes, and rolls back a failed candidate.

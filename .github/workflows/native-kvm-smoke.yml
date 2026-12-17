@@ -43,6 +43,11 @@ on:
         type: choice
         default: desktop
         options: [desktop, processor-route, filebasic, class-output]
+      filebasic_disk_state:
+        description: FileBasic directory state on the initial disk; persisted requires a restored or migrated disk
+        type: choice
+        default: fresh
+        options: [fresh, persisted]
       multicore:
         description: Place worker threads on their affinity cores (the default); clear to build with NTOS_GUEST_WORKER_MULTICORE=0 and keep every guest thread on core 0
         type: boolean
@@ -145,6 +150,9 @@ jobs:
           RESUME_RUN_ATTEMPT: ${{ inputs.resume_run_attempt }}
           MIGRATE_RUN_ID: ${{ inputs.migrate_run_id }}
           MIGRATE_RUN_ATTEMPT: ${{ inputs.migrate_run_attempt }}
+          FILEBASIC_DISK_STATE: ${{ inputs.filebasic_disk_state || 'fresh' }}
+          INTERACTION_PROFILE: ${{ inputs.interaction_profile || 'desktop' }}
+          INTERACT: ${{ inputs.interact && '1' || '' }}
         run: |
           if [ -n "$RESUME_RUN_ID" ] && [ -n "$MIGRATE_RUN_ID" ]; then
             echo 'exact-head continuation and cross-commit migration are exclusive' >&2
@@ -155,6 +163,12 @@ jobs:
              { [ -n "$MIGRATE_RUN_ID" ] && [ -z "$MIGRATE_RUN_ATTEMPT" ]; } || \
              { [ -z "$MIGRATE_RUN_ID" ] && [ -n "$MIGRATE_RUN_ATTEMPT" ]; }; then
             echo 'disk run ID and attempt must be supplied together' >&2
+            exit 1
+          fi
+          if [ "$FILEBASIC_DISK_STATE" = persisted ] && \
+             { [ "$INTERACTION_PROFILE" != filebasic ] || [ -z "$INTERACT" ] || \
+               { [ -z "$RESUME_RUN_ID" ] && [ -z "$MIGRATE_RUN_ID" ]; }; }; then
+            echo 'persisted FileBasic state requires FileBasic interaction and a continued disk' >&2
             exit 1
           fi
       - name: Authenticate requested exact-head continuation run
@@ -378,6 +392,7 @@ jobs:
           QEMU_CPU_MODEL: host,invtsc=on
           INTERACT: ${{ inputs.interact && '1' || '' }}
           INTERACTION_PROFILE: ${{ inputs.interaction_profile || 'desktop' }}
+          FILEBASIC_DISK_STATE: ${{ inputs.filebasic_disk_state || 'fresh' }}
           REQUIRE_PASSIVE_WORKER_PROBE: ${{ inputs.executor_passive_worker_probe && '1' || '' }}
           REQUIRE_FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '' }}
           REQUIRE_PROCESSOR_ROUTE: ${{ inputs.executor_processor_number_route && '1' || '' }}
@@ -404,9 +419,13 @@ jobs:
               *) echo "unknown interaction profile: $INTERACTION_PROFILE" >&2; exit 1 ;;
             esac
           fi
+          boot1_args=()
+          if [ "$INTERACTION_PROFILE" = filebasic ] && [ "$FILEBASIC_DISK_STATE" = persisted ]; then
+            boot1_args=(--expect-persisted-basicproof)
+          fi
           boot_status=0
           rm -f native-kvm-qemu-stopped
-          python3 scripts/ci_kvm_smoke.py --seconds "$BOOT_SECONDS" --trace-interrupts "${focus_args[@]}" "${interact_args[@]}" || boot_status=$?
+          python3 scripts/ci_kvm_smoke.py --seconds "$BOOT_SECONDS" --trace-interrupts "${boot1_args[@]}" "${focus_args[@]}" "${interact_args[@]}" || boot_status=$?
           if [ "${#probe_args[@]}" -ne 0 ] \
             && ! python3 scripts/ci_kvm_probe_markers.py native-kvm-smoke.log "${probe_args[@]}"; then
             boot_status=1
@@ -414,6 +433,9 @@ jobs:
           if [ ! -f native-kvm-qemu-stopped ]; then echo 'QEMU cleanup unconfirmed; skipping disk hash' >&2; exit 1; fi
           sha256sum rust-micro/.tmp/disk.img > native-kvm-image-after-boot1.sha256
           if [ "${{ inputs.boot_runs || '1' }}" = '2' ]; then
+            if [ "$INTERACTION_PROFILE" = filebasic ]; then
+              FILEBASIC_DISK_STATE=$(python3 scripts/ci_kvm_filebasic_disk_state.py "$FILEBASIC_DISK_STATE" native-kvm-interact.jsonl)
+            fi
             # Boot 2 reboots the same disk to prove the desktop persists. It also runs after a
             # boot 1 whose clean sealed desktop failed only an interaction step, or that left a
             # disk worth continuing; the job still fails with boot 1 (ci_kvm_boot_sequence.py).
@@ -436,9 +458,9 @@ jobs:
             # The probe has stopped and reaped QEMU; no image rebuild occurs between boots.
             boot_status=0
             boot2_args=()
-            if [ "$boot1_status" -eq 0 ] && [ "$INTERACTION_PROFILE" = filebasic ]; then
-              # Boot 1 proved the directory and file on this exact disk. Boot 2 must observe
-              # their persistence, then verify the real listing and attribute receipts again.
+            if [ "$INTERACTION_PROFILE" = filebasic ] && [ "$FILEBASIC_DISK_STATE" = persisted ]; then
+              # The initial continued disk or boot 1's exact create checkpoint established
+              # the directory. Boot 2 must observe its persistence on this same disk.
               boot2_args=(--expect-persisted-basicproof)
             fi
             rm -f native-kvm-qemu-stopped
