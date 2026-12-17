@@ -4383,6 +4383,37 @@ fn live_gui_caller_role(
     nt_handler.live_execution_role(pi)
 }
 
+/// Observe only a complete MSG after the caller's output copy has succeeded.
+pub(crate) fn observe_copied_left_button_message(
+    ssn: u64, result: u64, length: u32, bytes: &[u8],
+    pi: usize, tid: u64, badge: u64, dispatch_id: u64, stage: &[u8],
+) {
+    if crate::executor::local().gui_mouse_message_traces.load(Ordering::Relaxed) >= 128 {
+        return;
+    }
+    let Some(mouse) = nt_user_callback::published_left_button_message(ssn, result, length, bytes)
+    else { return; };
+    let sequence = crate::executor::local().gui_mouse_message_traces.fetch_add(1, Ordering::Relaxed);
+    if sequence >= 128 { return; }
+    print_str(b"[gui-left-button-message] sequence=");
+    print_u64(sequence + 1);
+    print_str(b" pi/tid/badge/dispatch/ssn/hwnd/message/wparam/lparam/time/pt=");
+    print_u64(pi as u64);
+    print_str(b"/"); print_u64(tid);
+    print_str(b"/"); print_hex_u64(badge);
+    print_str(b"/"); print_u64(dispatch_id);
+    print_str(b"/"); print_hex_u64(ssn);
+    print_str(b"/"); print_hex_u64(mouse.hwnd);
+    print_str(b"/"); print_hex(mouse.message);
+    print_str(b"/"); print_hex_u64(mouse.wparam);
+    print_str(b"/"); print_hex_u64(mouse.lparam);
+    print_str(b"/"); print_u64(mouse.time as u64);
+    print_str(b"/"); print_hex(mouse.x as u32);
+    print_str(b"/"); print_hex(mouse.y as u32);
+    print_str(b" stage="); print_str(stage);
+    print_str(b"\n");
+}
+
 unsafe fn process_completed_user_callback_outer_dispatch(
     nt_handler: &mut ExecNtHandler,
     completion_pi: usize,
@@ -4489,6 +4520,13 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             return CompletedEffect::Uncertain;
         }
         if output_len == win32k_glue::COMPLETED_MSG_SNAPSHOT_BYTES {
+            if let Some(context) = dispatch.dispatch_context {
+                observe_copied_left_button_message(
+                    dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                    &dispatch.arg_snapshot[..output_len], completion_pi, completion_tid,
+                    completion_badge, context.dispatch_id, b"retained",
+                );
+            }
             copied_keyboard_output = nt_user_callback::published_keyboard_message(
                 dispatch.ssn, dispatch.status, dispatch.provider_output_len,
                 &dispatch.arg_snapshot[..output_len],
