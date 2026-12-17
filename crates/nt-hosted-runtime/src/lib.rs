@@ -206,6 +206,7 @@ pub use hosted_irq_arena::{
     HostedIrqArenaToken, HostedIrqDispatchCommand, HostedIrqDispatchKind, HostedIrqDispatchPage,
     HostedIrqFaultKind, HostedIrqFaultRecord, HostedIrqGrantIdentity, HostedIrqLaneDirection,
     HostedIrqLaneIdentity, HostedIrqServiceCommand, HostedIrqServiceCursor,
+    HostedIrqReadyService, HostedIrqServiceContinuation,
     HostedIrqServiceKind, HostedIrqServicePage,
     HostedIrqIrpBank, HostedIrqIrpBankError, HostedIrqIrpBankMapper,
     HostedIrqIrpBankTransfer, HostedIrqIrpPoolPin, HostedIrqRootBankMapper,
