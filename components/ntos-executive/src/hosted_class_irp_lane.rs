@@ -126,6 +126,7 @@ struct Lane {
     delete_yield: Option<component_scheduler::PendingSchedulerYield>,
     /// The startup pump, retained mid scheduler-yield while the lane is still `Preparing`.
     startup_yield: Option<component_scheduler::PendingSchedulerYield>,
+    startup_failure_stage: StartupFailureStage,
 }
 
 static mut LANES: Vec<Lane> = Vec::new();
@@ -398,7 +399,7 @@ unsafe fn construct_new(instance_index: usize) -> Result<(), nt_status::NtStatus
             current_irp: nt_hosted_runtime::WorkerIrpClaim::idle(), startup_dispatch: None,
             active_irp: None,
             delete_ticket: None, delete_restore: None, delete_unattributed_result: None,
-            delete_yield: None, startup_yield: None, wall: None });
+            delete_yield: None, startup_yield: None, startup_failure_stage: StartupFailureStage::None, wall: None });
         rows.len() - 1
     };
     let result = construct(index, inst);
@@ -407,6 +408,13 @@ unsafe fn construct_new(instance_index: usize) -> Result<(), nt_status::NtStatus
 
 /// The startup's state after one slice: started, still owed its scheduler yield, or failed.
 enum Startup { Ready, Pending }
+
+#[derive(Clone, Copy)]
+#[repr(u8)]
+enum StartupFailureStage {
+    None, Slot, Shared, Table, Create, Spawn, Bank, BankShape, Attach, Enroll,
+    Bootstrap, Caller, Channel, Pump, PumpWall, PumpVariant, PumpReceipt,
+}
 
 unsafe fn finish_startup(index: usize, result: Result<Startup, u32>) -> Result<(), nt_status::NtStatus> {
     let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
@@ -445,17 +453,24 @@ unsafe fn settle_startup(
         wall @ component_scheduler::HostedPumpRestore::WallRetained { .. } => {
             let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
             row.wall = Some(wall);
+            row.startup_failure_stage = StartupFailureStage::PumpWall;
             row.phase = Phase::Uncertain;
             return Err(STATUS_INVALID_HANDLE as u32);
         }
         // A RecvFirst startup parks no outer parent and runs no child work: anything else is
         // an uncertain entered startup, fenced with the lane.
-        _ => return Err(STATUS_INVALID_HANDLE as u32),
+        _ => {
+            (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_failure_stage =
+                StartupFailureStage::PumpVariant;
+            return Err(STATUS_INVALID_HANDLE as u32);
+        }
     };
     let row = &(&*core::ptr::addr_of!(LANES))[index];
     if !pump.completed || pump.status != STATUS_SUCCESS
         || pump.startup_stack_receipt != Some([row.ordinal, row.domain.domain_id.raw(),
             row.domain.cookie, row.component_shared, row.handle]) {
+        (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_failure_stage =
+            StartupFailureStage::PumpReceipt;
         return Err(STATUS_INVALID_HANDLE as u32);
     }
     Ok(Startup::Ready)
@@ -471,72 +486,112 @@ fn trace_startup_return(row: &Lane, status: u32) {
     print_u64(row.ordinal); print_str(b"/");
     print_u64(match row.phase { Phase::Ready => 1, Phase::Uncertain => 2, _ => 0 });
     print_str(b"/"); print_hex(status); print_str(b"\n");
+    if status != 0 {
+        print_str(b"[class-startup-failure] instance/domain/cookie/ordinal/stage/status/handle/tcb/reply/route/badge/lane/gen=");
+        print_u64(row.instance as u64); print_str(b"/");
+        print_u64(row.domain.domain_id.raw()); print_str(b"/");
+        print_u64(row.domain.cookie); print_str(b"/");
+        print_u64(row.ordinal); print_str(b"/");
+        print_u64(row.startup_failure_stage as u64); print_str(b"/");
+        print_hex(status); print_str(b"/");
+        print_u64(row.handle); print_str(b"/");
+        print_u64(row.tcb); print_str(b"/");
+        print_u64(row.reply_cap); print_str(b"/");
+        print_u64(row.route.map_or(0, |route| route.endpoint())); print_str(b"/");
+        print_u64(row.route.map_or(0, |route| route.badge())); print_str(b"/");
+        print_u64(row.route.map_or(0, |route| u64::from(route.identity().lane.index)));
+        print_str(b"/");
+        print_u64(row.route.map_or(0, |route| route.identity().lane.generation));
+        print_str(b"\n");
+    }
 }
 
 unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> {
-    let (instance_index, domain, ordinal) = {
-        let row = &(&*core::ptr::addr_of!(LANES))[index];
-        (row.instance, row.domain, row.ordinal)
-    };
-    let slot = allocate_hosted_driver_component_slot(instance_index)
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
-    let shared = hosted_worker_component_base_for_slot(slot)
-        .and_then(|base| base.checked_add(BANK_OFFSET))
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
-    let handle = hosted_driver_thread_table_mut(instance_index)
-        .ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?
-        .create(entry as *const () as u64, shared)
-        .map_err(|error| hosted_driver_thread_error_status(error) as u32)?;
-    (&mut *core::ptr::addr_of_mut!(LANES))[index].handle = handle;
-    let spawn = spawn_hosted_driver_worker_thread_with_shared_bank(
-        instance_index, inst, handle, slot, entry as *const () as u64, shared,
-        Some(HostedWorkerSharedBankSpec { offset: BANK_OFFSET, frames: FSD_SHARED_FRAMES,
-            arg_offset: Some(ARG_OFFSET) }),
-    ).ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
-    let bank = spawn.shared_bank.ok_or(STATUS_INVALID_HANDLE as u32)?;
-    if bank.component != shared || bank.arg_component
-        != hosted_worker_component_base_for_slot(slot).and_then(|base| base.checked_add(ARG_OFFSET))
-        || bank.arg_executive.is_none() { return Err(STATUS_INVALID_HANDLE as u32); }
-    hosted_driver_thread_table_mut(instance_index)
-        .ok_or(STATUS_INVALID_HANDLE as u32)?
-        .attach_tcb(handle, spawn.tcb)
-        .map_err(|error| hosted_driver_thread_error_status(error) as u32)?;
-    let worker = HostedDriverThreadRuntime {
-        instance: instance_index, domain, handle, tcb: spawn.tcb, pml4: inst.pml4,
-        reply_cap: spawn.reply_cap, ingress_route: None, construction: spawn.construction,
-        component_slot: spawn.component_slot, exec_alias_slot: spawn.exec_alias_slot,
-        component_scratch_va: spawn.component_scratch_va, exec_scratch_va: spawn.exec_scratch_va,
-        shared_bank: spawn.shared_bank,
-        raw_cnode: spawn.raw_cnode, cnode: spawn.cnode, sched_context: spawn.sched_context,
-    };
-    hosted_driver_thread_runtimes_mut().push(worker);
-    {
+    let mut stage = StartupFailureStage::Slot;
+    let result = (|| -> Result<Startup, u32> {
+        let (instance_index, domain, ordinal) = {
+            let row = &(&*core::ptr::addr_of!(LANES))[index];
+            (row.instance, row.domain, row.ordinal)
+        };
+        let slot = allocate_hosted_driver_component_slot(instance_index)
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
+        stage = StartupFailureStage::Shared;
+        let shared = hosted_worker_component_base_for_slot(slot)
+            .and_then(|base| base.checked_add(BANK_OFFSET))
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
+        stage = StartupFailureStage::Table;
+        let table = hosted_driver_thread_table_mut(instance_index)
+            .ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
+        stage = StartupFailureStage::Create;
+        let handle = table.create(entry as *const () as u64, shared)
+            .map_err(|error| hosted_driver_thread_error_status(error) as u32)?;
+        (&mut *core::ptr::addr_of_mut!(LANES))[index].handle = handle;
+        stage = StartupFailureStage::Spawn;
+        let spawn = spawn_hosted_driver_worker_thread_with_shared_bank(
+            instance_index, inst, handle, slot, entry as *const () as u64, shared,
+            Some(HostedWorkerSharedBankSpec { offset: BANK_OFFSET, frames: FSD_SHARED_FRAMES,
+                arg_offset: Some(ARG_OFFSET) }),
+        ).ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
+        stage = StartupFailureStage::Bank;
+        let bank = spawn.shared_bank.ok_or(STATUS_INVALID_HANDLE as u32)?;
+        stage = StartupFailureStage::BankShape;
+        if bank.component != shared || bank.arg_component
+            != hosted_worker_component_base_for_slot(slot).and_then(|base| base.checked_add(ARG_OFFSET))
+            || bank.arg_executive.is_none() { return Err(STATUS_INVALID_HANDLE as u32); }
+        stage = StartupFailureStage::Attach;
+        hosted_driver_thread_table_mut(instance_index)
+            .ok_or(STATUS_INVALID_HANDLE as u32)?
+            .attach_tcb(handle, spawn.tcb)
+            .map_err(|error| hosted_driver_thread_error_status(error) as u32)?;
+        let worker = HostedDriverThreadRuntime {
+            instance: instance_index, domain, handle, tcb: spawn.tcb, pml4: inst.pml4,
+            reply_cap: spawn.reply_cap, ingress_route: None, construction: spawn.construction,
+            component_slot: spawn.component_slot, exec_alias_slot: spawn.exec_alias_slot,
+            component_scratch_va: spawn.component_scratch_va, exec_scratch_va: spawn.exec_scratch_va,
+            shared_bank: spawn.shared_bank,
+            raw_cnode: spawn.raw_cnode, cnode: spawn.cnode, sched_context: spawn.sched_context,
+        };
+        hosted_driver_thread_runtimes_mut().push(worker);
+        {
+            let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
+            row.tcb = spawn.tcb;
+            row.reply_cap = spawn.reply_cap;
+            row.component_shared = shared;
+            row.executive_shared = bank.executive;
+        }
+        hosted_thread_resources::enter_shared(spawn.construction, spawn.reply_cap);
+        stage = StartupFailureStage::Enroll;
+        let route = hosted_ingress_sources::enroll_completion(instance_index, ordinal, spawn.reply_cap)
+            .map_err(|_| STATUS_INVALID_HANDLE as u32)?;
+        (&mut *core::ptr::addr_of_mut!(LANES))[index].route = Some(route);
+        hosted_driver_thread_runtimes_mut().iter_mut()
+            .find(|runtime| runtime.instance == instance_index && runtime.handle == handle)
+            .unwrap().ingress_route = Some(route);
+        write_volatile((spawn.exec_scratch_va + SCRATCH_BANK_OFFSET) as *mut u64, shared);
+        for (offset, value) in [(0x80, ordinal), (0x88, domain.domain_id.raw()),
+            (0x90, domain.cookie), (0x98, handle)] {
+            write_volatile((bank.executive + offset) as *mut u64, value);
+        }
+        write_volatile((bank.executive + SH_SEH_FOREIGN_CALL2_VA) as *mut u64,
+            read_volatile((inst.exec_shared_va + SH_SEH_FOREIGN_CALL2_VA) as *const u64));
+        stage = StartupFailureStage::Bootstrap;
+        let startup = runtime::start_bootstrap(route, spawn.cnode, spawn.sched_context)
+            .map_err(|_| STATUS_INVALID_HANDLE as u32)?;
+        (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_dispatch = Some(startup);
+        stage = StartupFailureStage::Caller;
+        let caller = hosted_thread_resources::registry_caller(worker)?;
+        stage = StartupFailureStage::Channel;
+        let ch = channel(index, worker, crate::spawn_hosts::InitialAction::RecvFirst)?;
+        stage = StartupFailureStage::Pump;
+        settle_startup(index, component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller))
+    })();
+    if result.is_err() {
         let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
-        row.tcb = spawn.tcb;
-        row.reply_cap = spawn.reply_cap;
-        row.component_shared = shared;
-        row.executive_shared = bank.executive;
+        if matches!(row.startup_failure_stage, StartupFailureStage::None) {
+            row.startup_failure_stage = stage;
+        }
     }
-    hosted_thread_resources::enter_shared(spawn.construction, spawn.reply_cap);
-    let route = hosted_ingress_sources::enroll_completion(instance_index, ordinal, spawn.reply_cap)
-        .map_err(|_| STATUS_INVALID_HANDLE as u32)?;
-    (&mut *core::ptr::addr_of_mut!(LANES))[index].route = Some(route);
-    hosted_driver_thread_runtimes_mut().iter_mut()
-        .find(|runtime| runtime.instance == instance_index && runtime.handle == handle)
-        .unwrap().ingress_route = Some(route);
-    write_volatile((spawn.exec_scratch_va + SCRATCH_BANK_OFFSET) as *mut u64, shared);
-    for (offset, value) in [(0x80, ordinal), (0x88, domain.domain_id.raw()),
-        (0x90, domain.cookie), (0x98, handle)] {
-        write_volatile((bank.executive + offset) as *mut u64, value);
-    }
-    write_volatile((bank.executive + SH_SEH_FOREIGN_CALL2_VA) as *mut u64,
-        read_volatile((inst.exec_shared_va + SH_SEH_FOREIGN_CALL2_VA) as *const u64));
-    let startup = runtime::start_bootstrap(route, spawn.cnode, spawn.sched_context)
-        .map_err(|_| STATUS_INVALID_HANDLE as u32)?;
-    (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_dispatch = Some(startup);
-    let caller = hosted_thread_resources::registry_caller(worker)?;
-    let ch = channel(index, worker, crate::spawn_hosts::InitialAction::RecvFirst)?;
-    settle_startup(index, component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller))
+    result
 }
 
 unsafe fn channel(index: usize, worker: HostedDriverThreadRuntime,
