@@ -36,9 +36,11 @@ fn dpc_wall_retains_the_entered_activation_before_normal_completion() {
     let dispatch = "    let result = session.drive_dispatch(0, dispatch);";
     let start = source.rfind(dispatch).expect("DPC root dispatch");
     let end = source[start..]
-        .find("    super::hosted_dpc_transition_trace::record(")
+        // The retained class-service path has its own owner contract. Keep this
+        // fixture on the wall exit, before either the retry or normal finalizer.
+        .find("    if let Some(step) = session.deferred_class_step.as_ref() {")
         .map(|offset| start + offset)
-        .expect("normal DPC completion");
+        .expect("retained DPC service branch");
     let native = &source[start..end];
     let fixture = format!("{DPC_SUPPORT}\n{native}\n    result\n}}\n{DPC_CASE}");
     run_native_fixture(fixture);
