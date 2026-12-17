@@ -33,3 +33,19 @@ fn class_startup_failure_receipt_retains_stage_and_owner() {
     assert!(bootstrap.contains("let running = lanes.running()"));
     assert!(bootstrap.contains("reply_before"));
 }
+
+#[test]
+fn typed_busy_keeps_the_exact_stopped_worker_for_a_global_clear_retry() {
+    let lane = include_str!("../../../components/ntos-executive/src/hosted_class_irp_lane.rs");
+    let runtime = include_str!("../../../components/ntos-executive/src/component_ingress_runtime.rs");
+    let file = include_str!("../../../components/ntos-executive/src/hosted_file_owners.rs");
+    assert!(runtime.contains("BootstrapStartFailure::Busy"));
+    assert!(runtime.contains("row.bootstrap = false"));
+    assert!(lane.contains("Startup::BootstrapBusy"));
+    assert!(lane.contains("row.bootstrap_busy = true"));
+    assert!(lane.contains("retry_bootstrap_busy(index)"));
+    assert!(lane.contains("if runtime::bootstrap_retry_ready_edge().is_none()"));
+    assert!(runtime.contains("if table.execution_busy() { return None; }"));
+    assert!(file.contains("bootstrap_retry_ready_edge()"));
+    assert!(file.contains("bootstrap_busy_for_instance"));
+}

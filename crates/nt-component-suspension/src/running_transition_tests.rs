@@ -38,6 +38,7 @@ fn each_running_change_records_its_operation_lane_and_dispatch() {
         (clear.op, clear.lane, clear.dispatch_epoch, clear.sequence),
         (RunningOp::Suspend, lane, Some(epoch), 2)
     );
+    assert_eq!(lanes.idle_epoch(), 0, "suspension clears execution without making a lane idle");
 
     lanes.resume_external(lane, reply, 41).unwrap();
     let set = lanes.running_transitions().last_set.unwrap();
@@ -61,6 +62,25 @@ fn a_refused_change_records_nothing() {
         Err(LaneError::Busy)
     );
     assert_eq!(lanes.running_transitions(), before);
+}
+
+#[test]
+fn busy_poll_does_not_wake_until_the_running_lane_really_clears() {
+    let mut lanes = Lanes::new(2, 4);
+    let running = lanes.allocate(binding(1)).unwrap();
+    let waiting = lanes.allocate(binding(2)).unwrap();
+    lanes.begin_dispatch(running, binding(1).reply_object).unwrap();
+    let clear_before = lanes.running_transitions().last_clear;
+    for _ in 0..3 {
+        assert_eq!(lanes.begin_dispatch(waiting, binding(2).reply_object), Err(LaneError::Busy));
+        assert_eq!(lanes.running_transitions().last_clear, clear_before);
+    }
+    lanes.finish_dispatch(running, binding(1).reply_object).unwrap();
+    let clear = lanes.running_transitions().last_clear.unwrap();
+    assert_eq!(clear.op, RunningOp::FinishDispatch);
+    assert_eq!(lanes.idle_epoch(), 1);
+    assert!(clear.sequence > clear_before.map_or(0, |clear| clear.sequence));
+    lanes.begin_dispatch(waiting, binding(2).reply_object).unwrap();
 }
 
 #[test]

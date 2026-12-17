@@ -126,6 +126,7 @@ struct Lane {
     delete_yield: Option<component_scheduler::PendingSchedulerYield>,
     /// The startup pump, retained mid scheduler-yield while the lane is still `Preparing`.
     startup_yield: Option<component_scheduler::PendingSchedulerYield>,
+    bootstrap_busy: bool,
     startup_failure_stage: StartupFailureStage,
 }
 
@@ -344,6 +345,9 @@ pub(super) unsafe fn prepare(instance_index: usize) -> Result<(), nt_status::NtS
                 component_scheduler::resume_scheduler_yield(pending));
             return finish_startup(index, result);
         }
+        if (&*core::ptr::addr_of!(LANES))[index].bootstrap_busy {
+            return finish_startup(index, retry_bootstrap_busy(index));
+        }
         let row = &(&*core::ptr::addr_of!(LANES))[index];
         return if row.phase == Phase::Ready && row.route.is_some_and(|route|
             matches!(runtime::ready_for_admission(route), Ok(true))) { Ok(()) }
@@ -371,6 +375,9 @@ pub(super) unsafe fn prepare_available(instance_index: usize) -> Result<(), nt_s
                     && row.phase == Phase::Preparing
             });
             let Some(index) = preparing else { return Err(nt_status::NtStatus::DEVICE_BUSY); };
+            if (&*core::ptr::addr_of!(LANES))[index].bootstrap_busy {
+                return finish_startup(index, retry_bootstrap_busy(index));
+            }
             let Some(pending) = (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_yield.take()
             else { return Err(nt_status::NtStatus::DEVICE_BUSY); };
             finish_startup(index, settle_startup(index,
@@ -399,7 +406,8 @@ unsafe fn construct_new(instance_index: usize) -> Result<(), nt_status::NtStatus
             current_irp: nt_hosted_runtime::WorkerIrpClaim::idle(), startup_dispatch: None,
             active_irp: None,
             delete_ticket: None, delete_restore: None, delete_unattributed_result: None,
-            delete_yield: None, startup_yield: None, startup_failure_stage: StartupFailureStage::None, wall: None });
+            delete_yield: None, startup_yield: None, bootstrap_busy: false,
+            startup_failure_stage: StartupFailureStage::None, wall: None });
         rows.len() - 1
     };
     let result = construct(index, inst);
@@ -407,7 +415,7 @@ unsafe fn construct_new(instance_index: usize) -> Result<(), nt_status::NtStatus
 }
 
 /// The startup's state after one slice: started, still owed its scheduler yield, or failed.
-enum Startup { Ready, Pending }
+enum Startup { Ready, Pending, BootstrapBusy }
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -419,6 +427,12 @@ enum StartupFailureStage {
 unsafe fn finish_startup(index: usize, result: Result<Startup, u32>) -> Result<(), nt_status::NtStatus> {
     let row = &mut (&mut *core::ptr::addr_of_mut!(LANES))[index];
     match result {
+        Ok(Startup::BootstrapBusy) => {
+            row.phase = Phase::Preparing;
+            row.bootstrap_busy = true;
+            row.startup_failure_stage = StartupFailureStage::Bootstrap;
+            Err(nt_status::NtStatus::DEVICE_BUSY)
+        }
         Ok(Startup::Pending) => {
             let retryable = row.startup_yield.as_ref()
                 .is_some_and(component_scheduler::PendingSchedulerYield::retryable);
@@ -427,12 +441,14 @@ unsafe fn finish_startup(index: usize, result: Result<Startup, u32>) -> Result<(
         }
         Ok(Startup::Ready) => {
             row.phase = Phase::Ready;
+            row.bootstrap_busy = false;
             trace_startup_return(row, 0);
             hosted_file_owners::lane_freed(row.instance, row.domain);
             Ok(())
         }
         Err(status) => {
             row.phase = Phase::Uncertain;
+            row.bootstrap_busy = false;
             trace_startup_return(row, status);
             Err(nt_status::NtStatus(status as i32))
         }
@@ -486,6 +502,18 @@ fn trace_startup_return(row: &Lane, status: u32) {
     print_u64(row.ordinal); print_str(b"/");
     print_u64(match row.phase { Phase::Ready => 1, Phase::Uncertain => 2, _ => 0 });
     print_str(b"/"); print_hex(status); print_str(b"\n");
+    if status == 0 && matches!(row.startup_failure_stage, StartupFailureStage::Bootstrap) {
+        print_str(b"[class-startup-retry] instance/ordinal/tcb/route/badge/lane/gen=");
+        print_u64(row.instance as u64); print_str(b"/");
+        print_u64(row.ordinal); print_str(b"/");
+        print_u64(row.tcb); print_str(b"/");
+        print_u64(row.route.map_or(0, |route| route.endpoint())); print_str(b"/");
+        print_u64(row.route.map_or(0, |route| route.badge())); print_str(b"/");
+        print_u64(row.route.map_or(0, |route| u64::from(route.identity().lane.index)));
+        print_str(b"/");
+        print_u64(row.route.map_or(0, |route| route.identity().lane.generation));
+        print_str(b"\n");
+    }
     if status != 0 {
         print_str(b"[class-startup-failure] instance/domain/cookie/ordinal/stage/status/handle/tcb/reply/route/badge/lane/gen=");
         print_u64(row.instance as u64); print_str(b"/");
@@ -575,8 +603,13 @@ unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> 
         write_volatile((bank.executive + SH_SEH_FOREIGN_CALL2_VA) as *mut u64,
             read_volatile((inst.exec_shared_va + SH_SEH_FOREIGN_CALL2_VA) as *const u64));
         stage = StartupFailureStage::Bootstrap;
-        let startup = runtime::start_bootstrap(route, spawn.cnode, spawn.sched_context)
-            .map_err(|_| STATUS_INVALID_HANDLE as u32)?;
+        let startup = match runtime::start_bootstrap_classified(
+            route, spawn.cnode, spawn.sched_context,
+        ) {
+            Ok(startup) => startup,
+            Err(runtime::BootstrapStartFailure::Busy) => return Ok(Startup::BootstrapBusy),
+            Err(runtime::BootstrapStartFailure::Other(_)) => return Err(STATUS_INVALID_HANDLE as u32),
+        };
         (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_dispatch = Some(startup);
         stage = StartupFailureStage::Caller;
         let caller = hosted_thread_resources::registry_caller(worker)?;
@@ -592,6 +625,55 @@ unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> 
         }
     }
     result
+}
+
+/// Retry only the bootstrap of the same stopped, enrolled worker after global execution clears.
+unsafe fn retry_bootstrap_busy(index: usize) -> Result<Startup, u32> {
+    let row = &(&*core::ptr::addr_of!(LANES))[index];
+    if row.phase != Phase::Preparing || !row.bootstrap_busy || row.startup_dispatch.is_some()
+        || row.startup_yield.is_some() { return Err(STATUS_INVALID_HANDLE as u32); }
+    // Polls while the global token is held cannot start this stopped worker. The same edge
+    // drives the File owner and generic AddDevice readiness epochs.
+    if runtime::bootstrap_retry_ready_edge().is_none() {
+        return Ok(Startup::BootstrapBusy);
+    }
+    let route = row.route.ok_or(STATUS_INVALID_HANDLE as u32)?;
+    let worker = worker(row.instance, row.ordinal).ok_or(STATUS_INVALID_HANDLE as u32)?;
+    let source = runtime::physical_source(route).map_err(|_| STATUS_INVALID_HANDLE as u32)?;
+    if worker.handle != row.handle || worker.tcb != row.tcb
+        || worker.reply_cap != row.reply_cap || worker.ingress_route != Some(route)
+        || source.tcb != row.tcb || source.pml4 != row.pml4
+        || source.domain != runtime::PhysicalDomain::Hosted(row.domain)
+        || !matches!(source.kind, runtime::PhysicalSourceKind::DispatchWorker { ordinal }
+            if ordinal == row.ordinal)
+        || !hosted_ingress_sources::verify(source)
+    { return Err(STATUS_INVALID_HANDLE as u32); }
+    let startup = match runtime::start_bootstrap_classified(
+        route, worker.cnode, worker.sched_context,
+    ) {
+        Ok(startup) => startup,
+        Err(runtime::BootstrapStartFailure::Busy) => return Ok(Startup::BootstrapBusy),
+        Err(runtime::BootstrapStartFailure::Other(_)) => return Err(STATUS_INVALID_HANDLE as u32),
+    };
+    (&mut *core::ptr::addr_of_mut!(LANES))[index].bootstrap_busy = false;
+    (&mut *core::ptr::addr_of_mut!(LANES))[index].startup_dispatch = Some(startup);
+    let caller = hosted_thread_resources::registry_caller(worker)?;
+    let ch = channel(index, worker, crate::spawn_hosts::InitialAction::RecvFirst)?;
+    settle_startup(index, component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller))
+}
+
+pub(super) unsafe fn bootstrap_busy_for_instance(instance_index: usize) -> bool {
+    let Some(inst) = instance(instance_index) else { return false; };
+    let Some(domain) = instance_domain_identity(inst) else { return false; };
+    (&*core::ptr::addr_of!(LANES)).iter().any(|row| row.instance == instance_index
+        && row.domain == domain && row.pml4 == inst.pml4 && row.phase == Phase::Preparing
+        && row.bootstrap_busy)
+}
+
+pub(super) unsafe fn any_bootstrap_busy() -> bool {
+    (&*core::ptr::addr_of!(LANES)).iter().any(|row| row.phase == Phase::Preparing
+        && row.bootstrap_busy && instance(row.instance).is_some_and(|inst|
+            instance_domain_identity(inst) == Some(row.domain) && inst.pml4 == row.pml4))
 }
 
 unsafe fn channel(index: usize, worker: HostedDriverThreadRuntime,
