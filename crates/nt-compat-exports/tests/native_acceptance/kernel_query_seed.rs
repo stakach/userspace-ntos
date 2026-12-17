@@ -21,7 +21,7 @@ fn kernel_branch() -> syn::Block {
     let file = syn::parse_file(&source).unwrap();
     let function = file.items.iter().find_map(|item| match item {
         syn::Item::Fn(function)
-            if function.sig.ident == "dispatch_external_irp_to_device_record_result_exact" =>
+            if function.sig.ident == "dispatch_external_irp_to_device_record_result_exact_with_origin" =>
                 Some(function),
         _ => None,
     }).expect("exact external File dispatch boundary");
