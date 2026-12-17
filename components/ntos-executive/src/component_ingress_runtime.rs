@@ -524,31 +524,51 @@ pub(crate) unsafe fn start_worker(
     .map_err(|_| Error::Startup)
 }
 
+pub(crate) enum BootstrapStartFailure { Busy, Other(Error) }
+
 pub(crate) unsafe fn start_bootstrap(
+    route: PeerRoute, cnode: u64, sched_context: u64,
+) -> Result<LaneDispatchIdentity, Error> {
+    start_bootstrap_inner(route, cnode, sched_context, false)
+        .map_err(|failure| match failure {
+            BootstrapStartFailure::Busy => Error::Startup,
+            BootstrapStartFailure::Other(error) => error,
+        })
+}
+
+pub(crate) unsafe fn start_bootstrap_classified(
+    route: PeerRoute, cnode: u64, sched_context: u64,
+) -> Result<LaneDispatchIdentity, BootstrapStartFailure> {
+    start_bootstrap_inner(route, cnode, sched_context, true)
+}
+
+unsafe fn start_bootstrap_inner(
     route: PeerRoute,
     cnode: u64,
     sched_context: u64,
-) -> Result<LaneDispatchIdentity, Error> {
+    retry_busy: bool,
+) -> Result<LaneDispatchIdentity, BootstrapStartFailure> {
     if resolve(route, false).is_none() || sched_context == 0 {
-        return Err(Error::PhysicalIdentity);
+        return Err(BootstrapStartFailure::Other(Error::PhysicalIdentity));
     }
+    let reply_before = current_reply(route).unwrap_or(0);
     let row = (&mut *core::ptr::addr_of_mut!(NATIVE_PEERS))
         .iter_mut()
         .find(|row| row.route == Some(route))
-        .ok_or(Error::UnknownPeer)?;
+        .ok_or(BootstrapStartFailure::Other(Error::UnknownPeer))?;
     if row.bootstrap {
-        return Err(Error::Startup);
+        return Err(BootstrapStartFailure::Other(Error::Startup));
     }
     let owner = owner();
     let lanes = lanes();
     let binding = lanes
         .binding(route.identity().lane)
-        .map_err(|_| Error::Startup)?;
+        .map_err(|_| BootstrapStartFailure::Other(Error::Startup))?;
     let installation = owner
         .installations
         .iter_mut()
         .find(|row| row.route() == route)
-        .ok_or(Error::UnknownPeer)?;
+        .ok_or(BootstrapStartFailure::Other(Error::UnknownPeer))?;
     row.bootstrap = true;
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     installation
@@ -575,7 +595,45 @@ pub(crate) unsafe fn start_bootstrap(
                 }
             },
         )
-        .map_err(|_| Error::Startup)
+        .map_err(|error| {
+            // Diagnostic only: a typed pre-resume lane refusal and an uncertain native
+            // resume have different owners. The existing startup result and fence stay intact.
+            static REFUSALS: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            let n = REFUSALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                use nt_component_suspension::{LaneError, PeerStartupError, StartupError};
+                let kind = match &error {
+                    PeerStartupError::Startup(StartupError::Lane(LaneError::Busy)) => 1,
+                    PeerStartupError::Startup(StartupError::Lane(_)) => 2,
+                    PeerStartupError::Startup(StartupError::BindingMismatch) => 3,
+                    PeerStartupError::Startup(StartupError::Query(_)) => 4,
+                    PeerStartupError::Resume(_) => 5,
+                    PeerStartupError::Route(_) => 6,
+                    PeerStartupError::InvalidPhase => 7,
+                    PeerStartupError::BindingMismatch => 8,
+                };
+                let resume = match &error { PeerStartupError::Resume(status) => *status, _ => 0 };
+                let lane = route.identity().lane;
+                let running = lanes.running();
+                crate::print_str(b"[component-startup-inner] n/kind/lane/gen/running/gen/reply/resume=");
+                for value in [n, kind, u64::from(lane.index), lane.generation,
+                    running.map_or(0, |lane| u64::from(lane.index)),
+                    running.map_or(0, |lane| lane.generation), reply_before, resume] {
+                    crate::print_u64(value); crate::print_str(b"/");
+                }
+                crate::print_str(b"\n");
+            }
+            if retry_busy && matches!(error,
+                nt_component_suspension::PeerStartupError::Startup(
+                    nt_component_suspension::StartupError::Lane(
+                        nt_component_suspension::LaneError::Busy))) {
+                row.bootstrap = false;
+                BootstrapStartFailure::Busy
+            } else {
+                BootstrapStartFailure::Other(Error::Startup)
+            }
+        })
 }
 
 /// Startup admission can fail before worker execution, whereas a failed native resume leaves
@@ -1077,6 +1135,14 @@ pub(crate) unsafe fn admit_named(
 /// Read-only: the lane holding the execution token, for a refusal receipt.
 pub(crate) unsafe fn running_lane() -> Option<nt_component_suspension::LaneHandle> {
     lanes().running()
+}
+
+/// Read-only wake hint for a stopped bootstrap worker. A cleared running lane alone is not
+/// enough: an entered terminal owner can still hold execution. Admission remains authoritative.
+pub(crate) unsafe fn bootstrap_retry_ready_edge() -> Option<u64> {
+    let table = lanes();
+    if table.execution_busy() { return None; }
+    Some(table.running_transitions().last_clear.map_or(0, |transition| transition.sequence))
 }
 
 /// Scheduling hint only; `admit` still owns the final physical Reply check.
