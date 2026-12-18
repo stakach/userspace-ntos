@@ -62,6 +62,9 @@ struct Wait {
     nested_pnp_trace: bool,
     /// Follow early waits through the owner's transitions even when PnP START begins later.
     owner_trace: bool,
+    park_caller: &'static core::panic::Location<'static>,
+    enclosed_trace: bool,
+    enclosed_wake_attempts: u64,
 }
 
 impl Wait {
@@ -259,6 +262,81 @@ fn trace_service_wait_owner(
     if let Some(caller) = caller {
         print_str(b" caller="); print_str(caller.file().as_bytes());
         print_str(b":"); crate::print_u64(u64::from(caller.line()));
+    }
+    if wait.enclosed_trace {
+        print_str(b" autonomous="); crate::print_u64(u64::from(wait.autonomous));
+    }
+    print_str(b"\n");
+}
+
+static ENCLOSED_TRANSFERS: AtomicU64 = AtomicU64::new(0);
+
+/// Follow the exact parked wait after a nested File receive transfers its saved Reply.
+/// This diagnostic never grants a resume or changes the wait's physical phase.
+pub(crate) unsafe fn trace_enclosed_service_wait_transfer(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64, token: u64,
+) {
+    let Some(wait) = wait_exact(route, dispatch, reply, token) else { return };
+    if wait.enclosed_trace || wait.phase != WaitPhase::Parked { return; }
+    let sample = ENCLOSED_TRANSFERS.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 64 && !sample.is_power_of_two() { return; }
+    wait.enclosed_trace = true;
+    wait.owner_trace = true;
+    trace_service_wait_owner(b"enclosed-transfer", wait, Some(wait.park_caller));
+}
+
+/// An exact transferred row may receive a foreign or premature wake. Observe the proposed
+/// identity before admission, then the result, without treating either receipt as authority.
+unsafe fn trace_enclosed_wake_attempt(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64, token: u64,
+    completion: ServiceCompletion,
+) -> bool {
+    // Avoid a diagnostic scan on the normal wake path until a nested transfer occurs.
+    if ENCLOSED_TRANSFERS.load(Ordering::Relaxed) == 0 { return false; }
+    let waits = &mut *core::ptr::addr_of_mut!(WAITS);
+    let mut exact = None;
+    let mut foreign_route = None;
+    let mut route_owner = None;
+    let mut ambiguous_route = false;
+    for (index, wait) in waits.iter().enumerate().filter(|(_, wait)| wait.enclosed_trace) {
+        if wait.dispatch == dispatch && wait.reply == reply && wait.token == token {
+            if wait.route == route {
+                exact = Some(index);
+                break;
+            }
+            foreign_route = Some(index);
+        }
+        if wait.route == route && wait.phase != WaitPhase::Finished {
+            ambiguous_route |= route_owner.replace(index).is_some();
+        }
+    }
+    // A route-only mismatch is useful only with an unambiguous live owner.
+    let owner = exact.or(foreign_route).or(if ambiguous_route { None } else { route_owner });
+    let Some(wait) = owner.and_then(|index| waits.get_mut(index)) else { return false };
+    wait.enclosed_wake_attempts = wait.enclosed_wake_attempts.saturating_add(1);
+    let sample = wait.enclosed_wake_attempts;
+    if sample > 8 && !sample.is_power_of_two() { return false; }
+    print_str(b"[enclosed-wake] stage=attempt sample/route/lane/gen/epoch/reply/token/phase/completion/asked-route/lane/gen/epoch/reply/token/asked-completion=");
+    for value in [sample, wait.route.badge(), u64::from(wait.dispatch.lane().index),
+        wait.dispatch.lane().generation, wait.dispatch.epoch(), wait.reply, wait.token,
+        wait_phase_receipt(wait.phase), wait_completion_receipt(wait.completion),
+        route.badge(), u64::from(dispatch.lane().index), dispatch.lane().generation, dispatch.epoch(),
+        reply, token, wait_completion_receipt(Some(completion))] {
+        print_str(b"/"); crate::print_u64(value);
+    }
+    print_str(b"\n");
+    true
+}
+
+fn trace_enclosed_wake_result(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64, token: u64,
+    result: &Result<(), Error>,
+) {
+    print_str(b"[enclosed-wake] stage=result route/lane/gen/epoch/reply/token/ok/error=");
+    for value in [route.badge(), u64::from(dispatch.lane().index),
+        dispatch.lane().generation, dispatch.epoch(), reply, token,
+        u64::from(result.is_ok()), result.as_ref().err().map_or(0, Error::diagnostic_code)] {
+        print_str(b"/"); crate::print_u64(value);
     }
     print_str(b"\n");
 }
@@ -461,6 +539,9 @@ unsafe fn park(route: PeerRoute, token: u64, kind: WaitKind) -> Result<(), Error
             semantic_retired: false,
             nested_pnp_trace,
             owner_trace: false,
+            park_caller: core::panic::Location::caller(),
+            enclosed_trace: false,
+            enclosed_wake_attempts: 0,
         });
         waits.len() - 1
     };
@@ -477,6 +558,9 @@ unsafe fn park(route: PeerRoute, token: u64, kind: WaitKind) -> Result<(), Error
         semantic_retired: false,
         nested_pnp_trace,
         owner_trace: false,
+        park_caller: core::panic::Location::caller(),
+        enclosed_trace: false,
+        enclosed_wake_attempts: 0,
     };
     if lanes()
         .suspend_running(route.identity().lane, reply, token)
@@ -961,6 +1045,20 @@ unsafe fn wake_with_completion(
 }
 
 unsafe fn wake_service_inner(
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+    completion: ServiceCompletion,
+    prepared: Option<PreparedServiceReply>,
+) -> Result<(), Error> {
+    let traced = trace_enclosed_wake_attempt(route, dispatch, reply, token, completion);
+    let result = wake_service_inner_impl(route, dispatch, reply, token, completion, prepared);
+    if traced { trace_enclosed_wake_result(route, dispatch, reply, token, &result); }
+    result
+}
+
+unsafe fn wake_service_inner_impl(
     route: PeerRoute,
     dispatch: LaneDispatchIdentity,
     reply: u64,

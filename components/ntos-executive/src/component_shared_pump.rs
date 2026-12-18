@@ -1035,6 +1035,7 @@ unsafe fn parked_dispatch_wait_yield(
             if runtime::current_reply(route).ok() != Some(reply) {
                 return ParkedDispatchWaitDecision::NoWait;
             }
+            runtime::trace_enclosed_service_wait_transfer(route, dispatch, reply, token);
             ParkedDispatchWaitDecision::TransferEnclosed(
                 crate::win32k_glue::ServiceWaitYield { route, dispatch, reply, token })
         }

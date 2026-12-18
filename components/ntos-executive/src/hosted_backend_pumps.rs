@@ -20,6 +20,14 @@ enum Continuation {
 }
 
 impl Continuation {
+    fn nested_wait_identity(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {
+        match self {
+            Self::File(continuation) => continuation.pump.as_ref()
+                .and_then(component_scheduler::HostedPumpRestore::nested_wait_identity),
+            Self::VideoFindAdapter(_) => None,
+        }
+    }
+
     fn retryable(&self) -> bool {
         match self {
             Self::File(continuation) => continuation.retry_without_new_child(),
@@ -363,12 +371,17 @@ pub(super) unsafe fn dispatch_exact_child_work(
             tail.finish(result).map(BackendDispatch::Returned),
         HostedIrpDispatchProgress::ChildWorkYield(continuation) => {
             output.resize(out.len(), 0);
+            let nested_wait = continuation.pump.as_ref()
+                .and_then(component_scheduler::HostedPumpRestore::nested_wait_identity);
             let ticket = kept().keep(KeptBackend {
                 continuation: Continuation::File(continuation), output, tail,
                 start_irp_id: Some(canonical_irp_id),
                 refused_child_epoch: None,
             });
             trace(b"start-child-kept", ticket.id());
+            if let Some(wait) = nested_wait {
+                trace_start_nested_wait_owner(ticket.id(), canonical_irp_id, wait);
+            }
             Some(BackendDispatch::Pending(ticket))
         }
     }
@@ -799,6 +812,7 @@ pub(super) unsafe fn exact_start_resume_allowed() -> bool {
 
 unsafe fn resume_claimed_backend(id: u64, parent: KeptBackend) -> bool {
     let KeptBackend { continuation, mut output, tail, start_irp_id, refused_child_epoch } = parent;
+    let prior_nested_wait = continuation.nested_wait_identity();
     match continuation.resume(&mut output) {
         Ok(result) => {
             let result = tail.finish_returned(result);
@@ -811,6 +825,12 @@ unsafe fn resume_claimed_backend(id: u64, parent: KeptBackend) -> bool {
             true
         }
         Err(continuation) => {
+            if let (Some(irp), Some(wait)) = (start_irp_id, continuation.nested_wait_identity()) {
+                let same = prior_nested_wait.is_some_and(|prior| prior.route == wait.route
+                    && prior.dispatch == wait.dispatch && prior.reply == wait.reply
+                    && prior.token == wait.token);
+                if !same { trace_start_nested_wait_owner(id, irp, wait); }
+            }
             if kept().unfinished(id, KeptBackend {
                 continuation, output, tail, start_irp_id, refused_child_epoch,
             }).is_err() {
@@ -819,6 +839,21 @@ unsafe fn resume_claimed_backend(id: u64, parent: KeptBackend) -> bool {
             false
         }
     }
+}
+
+fn trace_start_nested_wait_owner(
+    ticket: u64, irp: u64, wait: crate::win32k_glue::ServiceWaitYield,
+) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let sample = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if sample > 64 && !sample.is_power_of_two() { return; }
+    print_str(b"[start-nested-wait-owner] ticket/irp/route/lane/gen/epoch/reply/token=");
+    for value in [ticket, irp, wait.route.badge(),
+        u64::from(wait.dispatch.lane().index), wait.dispatch.lane().generation,
+        wait.dispatch.epoch(), wait.reply, wait.token] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b"\n");
 }
 
 fn trace(stage: &[u8], id: u64) {
