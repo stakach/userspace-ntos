@@ -76122,6 +76122,11 @@ unsafe fn prepare_device_projection_control_for_instance(
 unsafe fn finish_device_projection_control(
     index: usize, sh: u64, pr: crate::spawn_hosts::PumpResult,
 ) -> Result<u64, nt_status::NtStatus> {
+    if pr.refused_before_entry {
+        // An admission refusal cannot fault the backend owning other in-flight IRPs.
+        // Its output bank has not been entered, so only the original refusal is valid.
+        return Err(nt_status::NtStatus(pr.status));
+    }
     if !pr.completed {
         register_instance_ready(index, false);
         return Err(nt_status::NtStatus::UNSUCCESSFUL);
