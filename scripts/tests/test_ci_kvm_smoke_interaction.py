@@ -1413,6 +1413,9 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
             runner = InteractionRunner(
                 script, events.append, capture, root / "interaction.jsonl",
                 clock=lambda: clock[0],
+                serial_offset=lambda: 30 + len(captured),
+                command_prompt_click_receiver=lambda _start, _end, through, _point:
+                    {"pid": 728, "tid": 732} if through >= 32 else None,
                 checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
                         "command-prompt": lambda name: prove_ready_prompt(root / name),
                         "foreground-console-present": lambda name:
@@ -1423,6 +1426,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
             runner.index = next(i for i, step in enumerate(script.steps)
                                 if step.name == "command-prompt")
             runner.acted = True
+            runner._command_prompt_click = (10, 20, (100, 261))
             runner.search_result_rearms = 1  # Earlier untyped menu repair.
             runner.step_started_at, runner.step_deadline, runner.next_at = 0, 120, 0
             runner.advance(0)
@@ -2330,6 +2334,56 @@ class InteractionRunnerTests(unittest.TestCase):
     def runner(self, perform=None, capture=None):
         return InteractionRunner(parse_script(DOCUMENT), perform or self.performed.append,
                                  capture or self.captured.append, self.log, self.clock)
+
+    def test_misdirected_command_prompt_click_waits_for_clearance_under_original_deadline(self):
+        # KVM 50179799432 boot 1, probes 2 and 5. The startup console never
+        # painted APPLAUNCH_DONE, but both input messages reached its existing TID.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "start-menu", "actions": [],
+                                          "wait_seconds": 0},
+                                         {"name": "command-prompt", "actions": [
+                                             {"verified_click": [100, 261]}],
+                                          "wait_seconds": 120, "readiness_poll_seconds": 2}]})
+        title = "C:\\Windows\\system32\\cmd.exe"
+        visible = "native-kvm-interact-06-command-prompt-probe-02.ppm"
+        checks = {
+            "command-prompt": lambda name: VisualProof(
+                False, title if name == visible else "My Documents",
+                "ready Command Prompt not visible", name, name + "-sha"),
+            "start-menu": lambda name: VisualProof(
+                False, title if name == visible else "My Documents",
+                "Start menu search box not visible", name, name + "-sha"),
+            "foreground-console-present": lambda name: VisualProof(
+                True, image_name=name, image_sha256=name + "-sha"),
+            "foreground-console-cleared": lambda _before, _sha, name: VisualProof(
+                True, image_name=name, image_sha256=name + "-sha"),
+        }
+        runner = InteractionRunner(script, self.performed.append, self.captured.append,
+                                   self.log, self.clock, checks=checks,
+                                   serial_offset=lambda: 11078076)
+        runner.arm(0)
+        runner.index = 1
+        runner.acted = True
+        runner.step_started_at = 165.47
+        runner.step_deadline = 285.47
+        self.clock.now = 175.13
+        observed = []
+        runner.command_prompt_click_receiver = lambda *evidence: (
+            observed.append(evidence) or {"pid": 728, "generation": 24, "tid": 732})
+        runner._command_prompt_click = (10753389, 10760782, (100, 261))
+        self.assertTrue(runner._rearm_after_startup_console(
+            script.steps[1], visible, checks["command-prompt"](visible), self.clock.now, 11078076))
+        self.assertEqual(observed, [(10753389, 10760782, 11078076, (100, 261))])
+        self.assertEqual(runner._pending_foreground_transient[2], 285.47)
+        self.clock.now = 200.68
+        runner.advance(self.clock.now)
+        self.assertEqual(runner.index, 0)
+        self.assertEqual(runner.search_result_rearms, 1)
+        self.assertEqual(self.performed, [], "no input before exact clearance")
+        self.clock.now = 285.48
+        runner.advance(self.clock.now)
+        self.assertTrue(runner.halted, "recovery cannot spend a new input deadline")
+        self.assertEqual(self.performed, [])
 
     def test_recorded_start_icon_contact_can_press_without_center_chasing(self):
         # KVM 48772567565 boot 1: the stable arrow tip was inside the Start

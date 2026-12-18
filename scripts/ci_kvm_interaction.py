@@ -406,7 +406,7 @@ class InteractionRunner:
     def __init__(self, script, perform, capture, log_path, clock=time.monotonic,
                  checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None,
                  search_surface=None, search_hover=None, search_pointer_masked=None,
-                 focus_observer_ready=None):
+                 focus_observer_ready=None, command_prompt_click_receiver=None):
         self.script = script
         self.perform = perform
         self.capture = capture
@@ -436,6 +436,9 @@ class InteractionRunner:
         self.hover_result_active = False
         self.pointer_masked_active = False
         self.serial_offset = serial_offset
+        self.command_prompt_click_receiver = command_prompt_click_receiver
+        self._command_prompt_click = None
+        self._command_prompt_retry_deadline = None
         self.cursor_receipts = []
         self.last_capture = None
         self.halted = False
@@ -476,6 +479,11 @@ class InteractionRunner:
         shots = []
         while self.in_progress and now >= self.next_at:
             step = self.script.steps[self.index]
+            if self._command_prompt_retry_expired():
+                self._fail(step, "readiness",
+                           RuntimeError("Command Prompt recovery exceeded original deadline"))
+                self.halted = True
+                break
             if self._pending_foreground_transient is not None:
                 shot = self._probe_pending_foreground_transient(step)
                 if shot is not None:
@@ -533,6 +541,8 @@ class InteractionRunner:
                 acted_at = self.clock()
                 self.step_started_at = acted_at
                 self.step_deadline = acted_at + step.wait_seconds
+                if self._command_prompt_retry_deadline is not None:
+                    self.step_deadline = min(self.step_deadline, self._command_prompt_retry_deadline)
                 if (step.name in ("start-menu", "search-focus")
                         and self._search_focus_retry_deadline is not None):
                     self.step_deadline = min(self.step_deadline,
@@ -565,6 +575,8 @@ class InteractionRunner:
             try:
                 self.capture(name)
                 frame_at = self.clock()
+                observed_through = (self._serial_position()
+                                    if step.name == "command-prompt" else None)
                 captured = True
                 self.last_capture = name
                 self._record({"event": "screenshot", "step": self.index + 1,
@@ -606,7 +618,8 @@ class InteractionRunner:
                                             name, proof.image_sha256)):
                                     self._rearmed = False
                                     break
-                            if self._rearm_after_startup_console(step, name, proof, completed_at):
+                            if self._rearm_after_startup_console(
+                                    step, name, proof, completed_at, observed_through):
                                 self._rearmed = False
                                 break
                             if self._rearm_lost_start(step, name, proof, completed_at):
@@ -648,6 +661,8 @@ class InteractionRunner:
                 break
             if step.name == "search-focus":
                 self._search_focus_retry_deadline = None
+            if step.name == "command-prompt":
+                self._command_prompt_retry_deadline = None
             self.index += 1
             self.acted = False
             now = self.clock()
@@ -657,6 +672,8 @@ class InteractionRunner:
     def _act(self, step):
         if step.name == "start-menu":
             self.start_attempts += 1
+        if step.name == "command-prompt":
+            self._command_prompt_click = None
         for number, action in enumerate(step.actions, 1):
             try:
                 if action[0] in (VERIFIED_POINTER_ACTION, VERIFIED_TEXT_POINTER_ACTION,
@@ -671,12 +688,19 @@ class InteractionRunner:
                         return
                     if step.name == "search-focus":
                         self._search_focus_click_skipped = button_sent is False
-                    self._record({"event": "action", "step": self.index + 1,
-                                  "name": step.name, "action": number,
-                                  "kind": action[0], "argument": list(action[1]),
-                                  "button_sent": button_sent})
+                    entry = {"event": "action", "step": self.index + 1,
+                             "name": step.name, "action": number,
+                             "kind": action[0], "argument": list(action[1]),
+                             "button_sent": button_sent}
+                    if step.name == "command-prompt" and self._command_prompt_click is not None:
+                        start, end, _position = self._command_prompt_click
+                        entry.update(button_serial_start=start, button_serial_end=end)
+                    self._record(entry)
                     continue
-                self.perform(action_batches(action, self.script.screen))
+                batches = action_batches(action, self.script.screen)
+                if self._command_prompt_retry_expired(sum(pause for _events, pause in batches)):
+                    raise RuntimeError("Command Prompt recovery exceeded original deadline")
+                self.perform(batches)
                 self._record({"event": "action", "step": self.index + 1, "name": step.name,
                               "action": number, "kind": action[0],
                               "argument": list(action[1]) if action[0] != "type" else action[1]})
@@ -992,6 +1016,7 @@ class InteractionRunner:
                                   "file": frame})
                     self._pending_foreground_transient = None
                     self._search_focus_retry_deadline = None
+                    self._command_prompt_retry_deadline = None
                     self.index += 1
                     self.acted = False
                     self.next_at = captured_at
@@ -1051,7 +1076,8 @@ class InteractionRunner:
             self.halted = True
         return frame
 
-    def _begin_foreground_transient(self, frame, expected_sha, *, allow_visible_edit=False):
+    def _begin_foreground_transient(self, frame, expected_sha, *, allow_visible_edit=False,
+                                    original_deadline=None):
         """Admit one exact titled frame to a bounded, input-free startup wait."""
         check = self.checks.get("start-menu")
         if check is None:
@@ -1085,6 +1111,10 @@ class InteractionRunner:
         if "foreground-console-cleared" not in self.checks:
             raise RuntimeError("foreground console has no visual clearance check")
         deadline = self.clock() + FOREGROUND_TRANSIENT_SECONDS
+        if original_deadline is not None:
+            deadline = min(deadline, original_deadline)
+        if self.clock() >= deadline:
+            return False
         self._record({"event": "foreground-console", "step": self.index + 1,
                       "file": frame, "image_sha256": menu.image_sha256,
                       "ocr_text": menu.ocr_text, "wait_deadline": deadline})
@@ -1109,6 +1139,8 @@ class InteractionRunner:
         if close_menu:
             # The result was occluded before its click. Close any partly visible
             # menu and repeat all ordinary visual gates from the Start button.
+            if self._command_prompt_retry_expired():
+                raise RuntimeError("Command Prompt recovery exceeded original deadline")
             self.perform(chord_batches(("esc",)))
         self.search_result_rearms += 1
         self._record({"event": "rearm", "step": self.index + 1,
@@ -1154,14 +1186,12 @@ class InteractionRunner:
             prefix += f"-start-attempt-{self.start_attempts}"
         return prefix
 
-    def _rearm_after_startup_console(self, step, frame, proof, completed_at):
-        # A title alone can belong to the requested shell, still opening. The
-        # startup script's output identifies the unrelated console after launch.
+    def _rearm_after_startup_console(self, step, frame, proof, completed_at, observed_through):
         if (step.name != "command-prompt" or proof.fatal
                 or completed_at >= self.step_deadline
                 or self._foreground_transient_used
-                or START_CONSOLE_TITLE.search(proof.ocr_text) is None
-                or re.search(r"\bAPPLAUNCH[_ ]DONE\b", proof.ocr_text) is None):
+                or self.command_prompt_click_receiver is None or self._command_prompt_click is None
+                or START_CONSOLE_TITLE.search(proof.ocr_text) is None):
             return False
         check = self.checks.get("foreground-console-present")
         if check is None:
@@ -1171,7 +1201,19 @@ class InteractionRunner:
         self._require_exact_target_frame(surface, frame, "startup console surface")
         if surface.fatal or surface.image_sha256 != proof.image_sha256:
             raise RuntimeError(surface.error or "startup console surface changed captured frame")
-        return surface.passed and self._begin_foreground_transient(frame, proof.image_sha256)
+        if not surface.passed:
+            return False
+        if observed_through is None:
+            return False
+        click_start, click_end, position = self._command_prompt_click
+        receipt = self.command_prompt_click_receiver(click_start, click_end, observed_through, position)
+        if receipt is None or not self._begin_foreground_transient(
+                frame, proof.image_sha256, original_deadline=self.step_deadline):
+            return False
+        self._command_prompt_retry_deadline = self.step_deadline
+        self._record({"event": "startup-conhost-click", "step": self.index + 1,
+                      "file": frame, "image_sha256": proof.image_sha256, "receipt": receipt})
+        return True
 
     def _rearm_lost_start(self, step, frame, proof, completed_at):
         if (step.name != "start-menu" or len(step.actions) != 1
@@ -1571,7 +1613,18 @@ class InteractionRunner:
                         and self.clock() + CLICK_HOLD + BUTTON_PAUSE
                         > self._search_focus_retry_deadline):
                     raise RuntimeError("search focus retry pointer settled after original deadline")
+                if self._command_prompt_retry_expired(CLICK_HOLD + BUTTON_PAUSE):
+                    raise RuntimeError("Command Prompt recovery exceeded original deadline")
+                track_click = (step.name == "command-prompt"
+                               and self.command_prompt_click_receiver is not None)
+                click_start = self._serial_position() if track_click else None
                 self.perform(held_click_batches())
+                click_end = self._serial_position() if click_start is not None else None
+                if click_end is not None:
+                    self._command_prompt_click = (click_start, click_end, proof.position)
+                if step.name == "command-prompt":
+                    # A newly proved target click owns its own visual result wait.
+                    self._command_prompt_retry_deadline = None
                 return True
             correction_limit = (LOW_GAIN_MAX_CORRECTIONS if low_gain is not None
                                 else MAX_CURSOR_CORRECTIONS)
@@ -1605,13 +1658,20 @@ class InteractionRunner:
         return (f"{self.index}/{len(self.script.steps)} interaction steps completed, "
                 f"{self.failures} input/capture/checkpoint errors")
 
+    def _command_prompt_retry_expired(self, delay=0):
+        return (self._command_prompt_retry_deadline is not None
+                and self.clock() + delay >= self._command_prompt_retry_deadline)
+
+    def _serial_position(self):
+        try:
+            return self.serial_offset() if self.serial_offset is not None else None
+        except OSError:
+            return None
+
     def _record(self, entry):
         entry = {"elapsed_seconds": round(self.clock() - (self.armed_at or 0), 2), **entry}
         if self.serial_offset is not None:
-            try:
-                entry["serial_bytes"] = self.serial_offset()
-            except OSError:
-                entry["serial_bytes"] = None
+            entry["serial_bytes"] = self._serial_position()
         try:
             with self.log_path.open("a") as log:
                 log.write(json.dumps(entry) + "\n")
