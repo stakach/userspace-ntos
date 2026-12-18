@@ -365,3 +365,147 @@ impl<const N: usize> Default for StartMenuPhase<N> {
         Self::new()
     }
 }
+
+/// One Start request's direct SetWindowPos diagnostic expires after three minutes.
+pub const START_MENU_GEOMETRY_WINDOW_100NS: u64 = 180 * 10_000_000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartMenuGeometry {
+    pub x: i32, pub y: i32, pub cx: i32, pub cy: i32, pub flags: u32,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartMenuGeometryCall {
+    pub owner: SpanOwner,
+    pub hwnd: u64,
+    pub dispatch_id: u64,
+    pub at_100ns: u64,
+    pub geometry: StartMenuGeometry,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartMenuGeometryResult {
+    pub owner: SpanOwner,
+    pub hwnd: u64,
+    pub dispatch_id: u64,
+    pub at_100ns: u64,
+    pub completion: StartMenuPositionCompletion,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StartMenuGeometryReceipt {
+    pub request_dispatch_id: u64,
+    pub call: StartMenuGeometryCall,
+    pub settled_at_100ns: u64,
+    pub value: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StartMenuGeometryRefusal {
+    WrongOwner, StaleRequest, ClockRegression, Expired,
+    DuplicateDispatch, Capacity, Unpaired, Unsettled,
+}
+
+#[derive(Clone, Copy)]
+struct GeometryCallSlot {
+    call: StartMenuGeometryCall,
+    settled: bool,
+}
+
+#[derive(Clone, Copy)]
+struct GeometryPhase<const CALLS: usize> {
+    request: StartMenuRequest,
+    calls: [Option<GeometryCallSlot>; CALLS],
+    used: usize,
+}
+
+/// Fixed-budget observation only. Neither HWND nor geometry authorizes a window action.
+/// A completed call keeps its slot so a duplicate dispatch cannot replenish capacity.
+pub struct StartMenuGeometryTrace<const REQUESTS: usize, const CALLS: usize> {
+    phases: [Option<GeometryPhase<CALLS>>; REQUESTS],
+    used: usize,
+}
+
+impl<const REQUESTS: usize, const CALLS: usize> StartMenuGeometryTrace<REQUESTS, CALLS> {
+    pub const fn new() -> Self { Self { phases: [None; REQUESTS], used: 0 } }
+
+    pub fn tracks_owner_at(&self, owner: SpanOwner, at_100ns: u64) -> bool {
+        self.phases.iter().flatten().any(|phase| phase.request.owner == owner
+            && at_100ns.checked_sub(phase.request.at_100ns)
+                .is_some_and(|elapsed| elapsed <= START_MENU_GEOMETRY_WINDOW_100NS))
+    }
+
+    pub fn arm(&mut self, request: StartMenuRequest) -> Result<(), StartMenuGeometryRefusal> {
+        if self.phases.iter().flatten().any(|phase| {
+            phase.request.owner == request.owner
+                && (request.dispatch_id <= phase.request.dispatch_id
+                    || request.at_100ns <= phase.request.at_100ns)
+        }) {
+            return Err(StartMenuGeometryRefusal::StaleRequest);
+        }
+        if self.used >= REQUESTS { return Err(StartMenuGeometryRefusal::Capacity); }
+        self.phases[self.used] = Some(GeometryPhase {
+            request, calls: [None; CALLS], used: 0,
+        });
+        self.used += 1;
+        Ok(())
+    }
+
+    pub fn record_call(&mut self, call: StartMenuGeometryCall)
+        -> Result<(), StartMenuGeometryRefusal> {
+        let Some(phase) = self.phases.iter_mut().flatten().rev().find(|phase| {
+            phase.request.owner == call.owner && call.at_100ns >= phase.request.at_100ns
+        }) else {
+            return Err(if self.phases.iter().flatten().any(|phase| phase.request.owner == call.owner) {
+                StartMenuGeometryRefusal::ClockRegression
+            } else { StartMenuGeometryRefusal::WrongOwner });
+        };
+        if call.dispatch_id <= phase.request.dispatch_id || call.hwnd == 0 {
+            return Err(StartMenuGeometryRefusal::StaleRequest);
+        }
+        if call.at_100ns - phase.request.at_100ns > START_MENU_GEOMETRY_WINDOW_100NS {
+            return Err(StartMenuGeometryRefusal::Expired);
+        }
+        if phase.calls.iter().flatten().any(|slot| slot.call.dispatch_id == call.dispatch_id) {
+            return Err(StartMenuGeometryRefusal::DuplicateDispatch);
+        }
+        if phase.used >= CALLS { return Err(StartMenuGeometryRefusal::Capacity); }
+        phase.calls[phase.used] = Some(GeometryCallSlot { call, settled: false });
+        phase.used += 1;
+        Ok(())
+    }
+
+    pub fn record_result(&mut self, result: StartMenuGeometryResult)
+        -> Result<StartMenuGeometryReceipt, StartMenuGeometryRefusal> {
+        let Some((request, slot)) = self.phases.iter_mut().flatten()
+            .find_map(|phase| {
+                let request = phase.request;
+                phase.calls.iter_mut().flatten().find(|slot| slot.call.owner == result.owner
+                    && slot.call.dispatch_id == result.dispatch_id && slot.call.hwnd == result.hwnd
+                    && !slot.settled).map(|slot| (request, slot))
+            })
+        else { return Err(StartMenuGeometryRefusal::Unpaired); };
+        if result.at_100ns < slot.call.at_100ns {
+            return Err(StartMenuGeometryRefusal::ClockRegression);
+        }
+        if result.at_100ns - request.at_100ns > START_MENU_GEOMETRY_WINDOW_100NS {
+            return Err(StartMenuGeometryRefusal::Expired);
+        }
+        let value = match result.completion {
+            StartMenuPositionCompletion::SettledImmediate { value }
+            | StartMenuPositionCompletion::SettledRetained { value } if value != 0 => value,
+            _ => return Err(StartMenuGeometryRefusal::Unsettled),
+        };
+        slot.settled = true;
+        Ok(StartMenuGeometryReceipt {
+            request_dispatch_id: request.dispatch_id,
+            call: slot.call,
+            settled_at_100ns: result.at_100ns,
+            value,
+        })
+    }
+}
+
+impl<const REQUESTS: usize, const CALLS: usize> Default for StartMenuGeometryTrace<REQUESTS, CALLS> {
+    fn default() -> Self { Self::new() }
+}

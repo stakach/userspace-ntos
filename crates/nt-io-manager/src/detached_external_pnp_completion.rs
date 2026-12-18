@@ -100,16 +100,86 @@ impl ExternalPnpFilterCompletionReturn {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ExternalPnpCompletionPrepareRefusalReason {
+    ManagerIdentity,
+    MissingCanonicalIrp,
+    CanonicalIrpId,
+    Client,
+    IrpState,
+    OriginDriver,
+    OriginDevice,
+    OriginMajor,
+    OriginMinor,
+    RelationType,
+    FileOwner,
+    RequestorThread,
+    UserData,
+    Buffer,
+    StackLength,
+    StackIdentity,
+    CurrentStackMajor,
+    FilterOutput,
+    MissingCompletionIrp,
+    CompletionNotRecorded,
+    AckReservationPresent,
+    DetachedFileOwner,
+    TerminalReceiptClaimed,
+    CompletionOrigin,
+    CompletionMajor,
+    CompletionPending,
+    MissingCompletionBackend,
+}
+
+impl ExternalPnpCompletionPrepareRefusalReason {
+    pub const fn as_str(self) -> &'static str {
+        use ExternalPnpCompletionPrepareRefusalReason as Reason;
+        match self {
+            Reason::ManagerIdentity => "manager-identity",
+            Reason::MissingCanonicalIrp => "missing-canonical-irp",
+            Reason::CanonicalIrpId => "canonical-irp-id",
+            Reason::Client => "client",
+            Reason::IrpState => "irp-state",
+            Reason::OriginDriver => "origin-driver",
+            Reason::OriginDevice => "origin-device",
+            Reason::OriginMajor => "origin-major",
+            Reason::OriginMinor => "origin-minor",
+            Reason::RelationType => "relation-type",
+            Reason::FileOwner => "file-owner",
+            Reason::RequestorThread => "requestor-thread",
+            Reason::UserData => "user-data",
+            Reason::Buffer => "buffer",
+            Reason::StackLength => "stack-length",
+            Reason::StackIdentity => "stack-identity",
+            Reason::CurrentStackMajor => "current-stack-major",
+            Reason::FilterOutput => "filter-output",
+            Reason::MissingCompletionIrp => "missing-completion-irp",
+            Reason::CompletionNotRecorded => "completion-not-recorded",
+            Reason::AckReservationPresent => "ack-reservation-present",
+            Reason::DetachedFileOwner => "detached-file-owner",
+            Reason::TerminalReceiptClaimed => "terminal-receipt-claimed",
+            Reason::CompletionOrigin => "completion-origin",
+            Reason::CompletionMajor => "completion-major",
+            Reason::CompletionPending => "completion-pending",
+            Reason::MissingCompletionBackend => "missing-completion-backend",
+        }
+    }
+}
+
 #[derive(Debug)]
 #[must_use = "retain the rejected completion owner"]
 pub struct ExternalPnpCompletionRejection<T> {
     status: NtStatus,
+    prepare_reason: Option<ExternalPnpCompletionPrepareRefusalReason>,
     owner: T,
 }
 
 impl<T> ExternalPnpCompletionRejection<T> {
     pub fn status(&self) -> NtStatus {
         self.status
+    }
+    pub fn prepare_reason(&self) -> Option<ExternalPnpCompletionPrepareRefusalReason> {
+        self.prepare_reason
     }
     pub fn owner(&self) -> &T {
         &self.owner
@@ -198,7 +268,8 @@ impl<P: ObjectManagerPort> IoManager<P> {
         returned: &ExternalPnpCompletionReturn,
     ) -> Result<(), NtStatus> {
         let invocation = &returned.invocation;
-        self.validate_external_pnp_invocation(&invocation.owner.owner.invocation)?;
+        self.validate_external_pnp_invocation(&invocation.owner.owner.invocation)
+            .map_err(|_| NtStatus::INVALID_PARAMETER)?;
         let completion = &invocation.completion;
         let irp = self.irp(completion.id).ok_or(NtStatus::INVALID_PARAMETER)?;
         if irp.completion_ack_reservation != Some(invocation.reservation)
@@ -255,16 +326,17 @@ impl<P: ObjectManagerPort> IoManager<P> {
     ) -> Result<ExternalPnpCompletionInvocation, ExternalPnpCompletionRejection<RetainedExternalPnp>>
     {
         let valid = (|| {
-            self.validate_external_pnp_invocation(&retained.owner.invocation)?;
+            self.validate_external_pnp_invocation(&retained.owner.invocation)
+                .map_err(|reason| (NtStatus::INVALID_PARAMETER, Some(reason)))?;
             if !matches!(&retained.owner.invocation.snapshot.projection.parameters,
             IoParameters::Pnp(parameters) if match filter_output {
                 Some(_) => parameters.minor == nt_pnp_abi::IRP_MN_FILTER_RESOURCE_REQUIREMENTS,
                 None => parameters.has_status_only_result(),
             }) {
-                return Err(NtStatus::NOT_SUPPORTED);
+                return Err((NtStatus::NOT_SUPPORTED, None));
             }
             let id = retained.irp_id();
-            let completion = self.completed_irp_snapshot(id).ok_or(NtStatus::PENDING)?;
+            let completion = self.completed_irp_snapshot(id).ok_or((NtStatus::PENDING, None))?;
             // This owner only carries a status result. A nonzero Information value could be a
             // provider-owned output pointer and must be adopted by a different contract.
             let scalar_device_state = retained.owner.invocation.snapshot.minor
@@ -272,14 +344,14 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 && completion.status.is_success()
                 && completion.information & !(nt_pnp_abi::PNP_DEVICE_STATE_KNOWN_MASK as u64) == 0;
             if filter_output.is_none() && completion.information != 0 && !scalar_device_state {
-                return Err(NtStatus::NOT_SUPPORTED);
+                return Err((NtStatus::NOT_SUPPORTED, None));
             }
             if filter_output.is_some_and(|output| {
                 !output.matches(&completion, retained.filter_input_allocation)
             }) {
-                return Err(NtStatus::INVALID_PARAMETER);
+                return Err((NtStatus::INVALID_PARAMETER, Some(ExternalPnpCompletionPrepareRefusalReason::FilterOutput)));
             }
-            let irp = self.irp(id).ok_or(NtStatus::INVALID_PARAMETER)?;
+            let irp = self.irp(id).ok_or((NtStatus::INVALID_PARAMETER, Some(ExternalPnpCompletionPrepareRefusalReason::MissingCompletionIrp)))?;
             if !irp.current_stack().is_some_and(|stack| {
                 matches!(&stack.parameters, IoParameters::Pnp(parameters)
                     if stack.minor == parameters.minor
@@ -291,33 +363,46 @@ impl<P: ObjectManagerPort> IoManager<P> {
                             None => parameters.has_status_only_result(),
                         })
             }) {
-                return Err(NtStatus::NOT_SUPPORTED);
+                return Err((NtStatus::NOT_SUPPORTED, None));
             }
-            if !self.completed_irps.contains(&id)
-                || irp.completion_ack_reservation.is_some()
-                || irp.detached_file_owner
-                || irp.external_pnp_terminal_receipt_claimed
-                || completion.completion_origin != IrpCompletionOrigin::Driver
-                || completion.major != nt_io_abi::major::IRP_MJ_PNP
-                || completion.status == NtStatus::PENDING
-            {
-                return Err(NtStatus::INVALID_PARAMETER);
+            use ExternalPnpCompletionPrepareRefusalReason as Reason;
+            let refusal = if !self.completed_irps.contains(&id) {
+                Some(Reason::CompletionNotRecorded)
+            } else if irp.completion_ack_reservation.is_some() {
+                Some(Reason::AckReservationPresent)
+            } else if irp.detached_file_owner {
+                Some(Reason::DetachedFileOwner)
+            } else if irp.external_pnp_terminal_receipt_claimed {
+                Some(Reason::TerminalReceiptClaimed)
+            } else if completion.completion_origin != IrpCompletionOrigin::Driver {
+                Some(Reason::CompletionOrigin)
+            } else if completion.major != nt_io_abi::major::IRP_MJ_PNP {
+                Some(Reason::CompletionMajor)
+            } else if completion.status == NtStatus::PENDING {
+                Some(Reason::CompletionPending)
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                return Err((NtStatus::INVALID_PARAMETER, Some(reason)));
             }
             let backend_index = self
                 .driver(completion.completion_driver_id)
                 .map(|driver| driver.backend.0 as usize)
                 .filter(|index| *index < self.backends.len())
-                .ok_or(NtStatus::INVALID_PARAMETER)?;
+                .ok_or((NtStatus::INVALID_PARAMETER, Some(Reason::MissingCompletionBackend)))?;
             let backend_owed = self.completion_owes_backend(id);
             if backend_owed && self.backends[backend_index].is_faulted() {
-                return Err(NtStatus::DEVICE_NOT_CONNECTED);
+                return Err((NtStatus::DEVICE_NOT_CONNECTED, None));
             }
-            let reservation = CompletionAckReservation::new(self.ownership_identity(), id)?;
+            let reservation = CompletionAckReservation::new(self.ownership_identity(), id)
+                .map_err(|status| (status, None))?;
             Ok((completion, reservation, backend_index, backend_owed))
         })();
         match valid {
-            Err(status) => Err(ExternalPnpCompletionRejection {
+            Err((status, prepare_reason)) => Err(ExternalPnpCompletionRejection {
                 status,
+                prepare_reason,
                 owner: retained,
             }),
             Ok((completion, reservation, backend_index, backend_owed)) => {
@@ -349,6 +434,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
         if let Err(status) = valid {
             return Err(ExternalPnpCompletionRejection {
                 status,
+                prepare_reason: None,
                 owner: returned,
             });
         }
@@ -358,6 +444,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
         {
             return Err(ExternalPnpCompletionRejection {
                 status,
+                prepare_reason: None,
                 owner: returned,
             });
         }
@@ -409,6 +496,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
         if let Err(status) = valid {
             return Err(ExternalPnpCompletionRejection {
                 status,
+                prepare_reason: None,
                 owner: returned,
             });
         }
@@ -431,6 +519,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 let status = rejection.status();
                 Err(ExternalPnpCompletionRejection {
                     status,
+                    prepare_reason: rejection.prepare_reason(),
                     owner: ExternalPnpFilterCompletionReturn {
                         inner: rejection.into_owner(),
                         output,
@@ -452,6 +541,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
             Ok(inner) => Ok(ExternalPnpFilterCompletionInvocation { inner, output }),
             Err(rejection) => Err(ExternalPnpCompletionRejection {
                 status: rejection.status(),
+                prepare_reason: rejection.prepare_reason(),
                 owner: ExternalPnpFilterCompletionReturn {
                     inner: rejection.into_owner(),
                     output,

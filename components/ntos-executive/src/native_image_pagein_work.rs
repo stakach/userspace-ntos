@@ -1092,7 +1092,7 @@ unsafe fn advance(
             thread_wait_state_clear_badge_ready(handler, work.badge);
             if matches!(work.purpose, Purpose::Fault) {
                 if let Some(ticket) = work.installer_fault_ticket.take() {
-                    crate::installer_child_span_census::complete_routed_fault(
+                    let _ = crate::installer_child_span_census::complete_routed_fault(
                         handler, work.logical, work.badge, work.reply, ticket,
                     );
                 }

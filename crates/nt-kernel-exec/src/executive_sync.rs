@@ -115,6 +115,13 @@ struct ResourceOwner {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResourceWaitTicket(u64);
 
+impl ResourceWaitTicket {
+    /// Diagnostic identity of this admission within the resource store.
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResourceWaitAdmission {
     Acquired,

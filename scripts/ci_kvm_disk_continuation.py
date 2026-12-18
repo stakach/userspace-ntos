@@ -28,7 +28,8 @@ BOUND_REACHED_MARKER = ROOT / "native-kvm-bound-reached.txt"
 # How the source boot ended, and the only run conclusion each kind of disk may come from.
 # A desktop disk comes from boots that passed the desktop gate. A failed run publishes only
 # a disk the runner marked: post-setup-idle (stationary after setup completed and a user
-# logged on) or bound-reached (the whole bound ran without a fault before any desktop).
+# logged on) or bound-reached (the original boot bound or its interaction safety
+# window stopped a live, captured guest without a fatal receipt).
 # Every other failed boot is rolled back, never published. `bounded` is the pre-gate kind,
 # when a run that reached its bound concluded success.
 STOP_CONCLUSIONS = {"desktop": "success", "post-setup-idle": "failure",

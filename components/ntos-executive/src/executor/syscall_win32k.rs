@@ -593,6 +593,7 @@ pub(super) unsafe fn syscall_win32k_route(
     let mut message_output_stage_failed = false;
     let mut published_char_output = None;
     let mut published_char_unit = None;
+    let mut published_keyboard_output = None;
     let mut diagnostic_batch_receipt = 0u64;
     let mut dispatch_char_input = None;
     if msg_syscall {
@@ -3972,6 +3973,19 @@ pub(super) unsafe fn syscall_win32k_route(
                 None
             }
         };
+        if explorer_gui_client && set_window_pos_staged_stack {
+            start_menu_latency_trace::position_intent(
+                &nt_handler, dispatch_client.logical_caller, pi, current_tid, lp.msg.badge,
+                a0, dispatch_id,
+                nt_hosted_runtime::StartMenuGeometry {
+                    x: d_a2 as i32,
+                    y: d_a3 as i32,
+                    cx: set_window_pos_stack_args[0] as i32,
+                    cy: set_window_pos_stack_args[1] as i32,
+                    flags: set_window_pos_stack_args[2] as u32,
+                },
+            );
+        }
         let mut r = dispatch_win32k_for_client_with_completion_args(
             &mut nt_handler,
             dispatch_id,
@@ -4558,14 +4572,19 @@ pub(super) unsafe fn syscall_win32k_route(
                     print_str(b"\n");
                 }
                 st = 0;
-            } else if explorer_gui_client {
-                published_char_output = nt_user_callback::published_char_message(
+            } else {
+                published_keyboard_output = nt_user_callback::published_keyboard_message(
                     lp.msg.m0, st, direct_provider_output_len, output,
                 );
-                if published_char_output.is_some() {
-                    published_char_unit = nt_user_callback::published_char_code_unit(
+                if explorer_gui_client {
+                    published_char_output = nt_user_callback::published_char_message(
                         lp.msg.m0, st, direct_provider_output_len, output,
                     );
+                    if published_char_output.is_some() {
+                        published_char_unit = nt_user_callback::published_char_code_unit(
+                            lp.msg.m0, st, direct_provider_output_len, output,
+                        );
+                    }
                 }
             }
         }
@@ -4597,50 +4616,16 @@ pub(super) unsafe fn syscall_win32k_route(
             print_str(b"\n");
         }
     }
-    // A class callback and completed File read do not identify which GUI client received a
-    // click. Observe complete, copied-back left-button MSGs for every client, with a separate
-    // bounded budget so the normal high-volume message sampler cannot hide desktop input.
-    if ok
-        && !sc.redirected_user_callback
-        && direct_outputs_settled && msg_returns_to_client
+    // Observe only complete, copied-back left-button MSGs; retained completion shares this
+    // receipt after its own caller copyout.
+    if ok && !sc.redirected_user_callback && direct_outputs_settled && msg_returns_to_client
         && direct_provider_output_len == WIN32K_MSG_BYTES as u32
-        && local().gui_mouse_message_traces.load(Ordering::Relaxed) < 128
     {
         let output = core::slice::from_raw_parts(d_a0 as *const u8, WIN32K_MSG_BYTES);
-        if let Some(mouse) = nt_user_callback::published_left_button_message(
-            lp.msg.m0, st, direct_provider_output_len, output,
-        ) {
-            let sequence = local().gui_mouse_message_traces.fetch_add(1, Ordering::Relaxed);
-            if sequence < 128 {
-                print_str(b"[gui-left-button-message] sequence=");
-                print_u64(sequence + 1);
-                print_str(b" pi/tid/badge/dispatch/ssn/hwnd/message/wparam/lparam/time/pt=");
-                print_u64(pi as u64);
-                print_str(b"/");
-                print_u64(current_tid);
-                print_str(b"/");
-                print_hex_u64(lp.msg.badge);
-                print_str(b"/");
-                print_u64(dispatch_context.as_ref().map_or(0, |ctx| ctx.dispatch_id));
-                print_str(b"/");
-                print_hex_u64(lp.msg.m0);
-                print_str(b"/");
-                print_hex_u64(mouse.hwnd);
-                print_str(b"/");
-                print_hex(mouse.message);
-                print_str(b"/");
-                print_hex_u64(mouse.wparam);
-                print_str(b"/");
-                print_hex_u64(mouse.lparam);
-                print_str(b"/");
-                print_u64(mouse.time as u64);
-                print_str(b"/");
-                print_hex(mouse.x as u32);
-                print_str(b"/");
-                print_hex(mouse.y as u32);
-                print_str(b"\n");
-            }
-        }
+        crate::service_sec_image::observe_copied_left_button_message(
+            lp.msg.m0, st, direct_provider_output_len, output, pi, current_tid, lp.msg.badge,
+            dispatch_context.as_ref().map_or(0, |ctx| ctx.dispatch_id), b"direct",
+        );
     }
     // #620: only a complete copied-back Start request from the authenticated
     // Explorer client can begin a timing observation. The numeric message is
@@ -4994,6 +4979,11 @@ pub(super) unsafe fn syscall_win32k_route(
         && authenticated_handler_result == Some(st)
         && !callback_suspended && !handoff.parked && dispatch_entered
     {
+        if let Some(message) = published_keyboard_output {
+            crate::gui_keyboard_trace::immediate(
+                &nt_handler, dispatch_client, dispatch_id, message,
+            );
+        }
         if let Some(message) = published_char_output {
             crate::explorer_text_paint_trace::arm(
                 &nt_handler, dispatch_client, message, published_char_unit, dispatch_id,

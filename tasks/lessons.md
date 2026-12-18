@@ -8,6 +8,7 @@
 - Descriptor inheritance needs the resolved parent Directory, not an ASCII conversion of the final object leaf. Keep the leaf in UTF-16, convert only supported parent components, and validate absolute versus relative names against the supplied root.
 
 ## Clean Worktrees Without Losing Shared Git Objects
+- Classify every dirty source file against its issue, PR, and current reproduction before preserving it. Remove abandoned edits after confirming their intended behavior is obsolete; retain a relevant uncommitted regression with its exact owner and next validation step.
 - Before deleting an inactive worktree, check its source status, submodule status, open file handles, and whether any surviving submodule object store names it in `objects/info/alternates`. A clean checkout can still be an object source for another checkout.
 - If a removed alternate is already missing, restore reachable objects from an independent remote clone, verify `git fsck --connectivity-only`, then remove the dead alternate. A normal fetch can fail with unresolved deltas while it trusts the missing alternate.
 - Local branch names do not need to survive disk cleanup when they are merged into the current mainline, unoccupied by a worktree, and have no open PR. Keep branches with unique commits or active work.
@@ -1167,3 +1168,8 @@ diagnosis-free failure.
 - To check whether a file is clean at HEAD, test for empty output instead:
   `[ -z "$(git show HEAD:<file> | rustfmt --edition 2021 --check 2>&1)" ]`. After running rustfmt,
   run `git diff --stat` to confirm that only your own hunks changed.
+
+## Resume Only An Exact Workflow Head
+- `resume_run_id` requires the source run's `head_sha` to equal the workflow head. After changing
+  interaction or boot code, use `migrate_run_id` and its attempt instead; that route verifies
+  ancestry, the source manifest and disk hashes, and rolls back a failed candidate.

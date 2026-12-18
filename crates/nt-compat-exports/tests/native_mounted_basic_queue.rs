@@ -34,6 +34,7 @@ fn mounted_basic_queue_retains_exact_owner_through_completion_ack() {
 
 const MOCKS: &str = r#"
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct NtStatus(i32);
@@ -48,8 +49,10 @@ impl NtStatus {
 }
 const RESIDENT_BUSY: NtStatus = NtStatus(0x8000_0011u32 as i32);
 fn status(raw: u32) -> NtStatus { NtStatus(raw as i32) }
-fn print_str(_: &[u8]) {}
-fn print_u64(_: u64) {}
+static TRACE: Mutex<String> = Mutex::new(String::new());
+fn print_str(bytes: &[u8]) { TRACE.lock().unwrap().push_str(std::str::from_utf8(bytes).unwrap()); }
+fn print_u64(value: u64) { TRACE.lock().unwrap().push_str(&value.to_string()); }
+fn debug_put_char(byte: u8) { TRACE.lock().unwrap().push(byte as char); }
 
 static PHYSICAL_MOUNT: AtomicU64 = AtomicU64::new(3);
 static OVERLAY_MOUNT: AtomicU64 = AtomicU64::new(4);
@@ -153,15 +156,16 @@ mod writable_fs {
 }
 
 #[derive(Clone, Copy)]
-struct OpenRecord { source: nt_fs::LayeredOpenSource }
+struct OpenRecord { source: nt_fs::LayeredOpenSource, name: &'static [u16] }
 struct Opens;
 impl Opens {
     fn get(&self, context: nt_fs::LayeredOpenContextId, file: u64)
         -> Result<OpenRecord, u32> {
         if context.raw() == 77 && file == 41 {
+            static NAME: OnceLock<Vec<u16>> = OnceLock::new();
             Ok(OpenRecord { source: nt_fs::LayeredOpenSource::Overlay {
                 file_id: OPEN_OVERLAY_FILE.load(Ordering::SeqCst),
-            } })
+            }, name: NAME.get_or_init(|| "users\\user\\basicproof.txt".encode_utf16().collect()) })
         } else {
             Err(NtStatus::INVALID_HANDLE.0 as u32)
         }
@@ -185,6 +189,7 @@ fn context_index(context: nt_fs::LayeredOpenContextId) -> Option<usize> {
 
 const CASES: &str = r#"
 fn reset() {
+    TRACE.lock().unwrap().clear();
     PHYSICAL_MOUNT.store(3, Ordering::SeqCst);
     OVERLAY_MOUNT.store(4, Ordering::SeqCst);
     OPEN_OVERLAY_FILE.store(55, Ordering::SeqCst);
@@ -237,6 +242,8 @@ fn copied_input_and_exact_irp_are_owned_before_any_effect() {
     assert_eq!(backend.pending_basic[0].identity.overlay_mount,
                nt_memory_manager::SectionMountId(4));
     assert_eq!(backend.pending_basic[0].identity.overlay_file, 55);
+    assert!(TRACE.lock().unwrap().contains(
+        "[mounted-basic-target] stage=park irp=101 file=41 context=77 mount=3 overlay_mount=4 overlay_file=55 exact=1 path=\"users\\user\\basicproof.txt\""));
     assert_eq!(park(&mut backend, 101, &input(17)), Err(NtStatus::INVALID_PARAMETER));
     assert_eq!(PREPARES.load(Ordering::SeqCst), 0);
     assert_eq!(APPLIES.load(Ordering::SeqCst), 0);

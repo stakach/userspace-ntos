@@ -98,18 +98,23 @@ fn trace_start_fdo_completion_refusal(
         return;
     }
     use nt_pnp_manager::StartFdoForwardError as Error;
-    let (variant, status): (&[u8], i32) = match error {
-        Error::WrongIdentity => (b"WrongIdentity", 0),
-        Error::WrongSource => (b"WrongSource", 0),
-        Error::WrongLower => (b"WrongLower", 0),
-        Error::SameDomain => (b"SameDomain", 0),
-        Error::Upper(status) => (b"Upper", status.raw()),
-        Error::Lower(status) => (b"Lower", status.raw()),
-        Error::Prepare(status) => (b"Prepare", status.raw()),
-        Error::Dispatch(status) => (b"Dispatch", status.raw()),
-        Error::WrongTerminal => (b"WrongTerminal", 0),
-        Error::ProviderAckRequired => (b"ProviderAckRequired", 0),
-        Error::SourceCompletionRequired => (b"SourceCompletionRequired", 0),
+    let (variant, status, reason): (&[u8], i32, Option<&'static str>) = match error {
+        Error::WrongIdentity => (b"WrongIdentity", 0, None),
+        Error::WrongSource => (b"WrongSource", 0, None),
+        Error::WrongLower => (b"WrongLower", 0, None),
+        Error::SameDomain => (b"SameDomain", 0, None),
+        Error::Upper(status) => (b"Upper", status.raw(), None),
+        Error::Lower(status) => (b"Lower", status.raw(), None),
+        Error::LowerCompletionPrepare { status, reason } => (
+            b"LowerCompletionPrepare",
+            status.raw(),
+            reason.map(|reason| reason.as_str()),
+        ),
+        Error::Prepare(status) => (b"Prepare", status.raw(), None),
+        Error::Dispatch(status) => (b"Dispatch", status.raw(), None),
+        Error::WrongTerminal => (b"WrongTerminal", 0, None),
+        Error::ProviderAckRequired => (b"ProviderAckRequired", 0, None),
+        Error::SourceCompletionRequired => (b"SourceCompletionRequired", 0, None),
     };
     print_str(b"[start-fdo-completion-refusal-494] variant/status/route/lane/generation/epoch/reply/token/provider/source=");
     print_str(variant);
@@ -127,6 +132,10 @@ fn trace_start_fdo_completion_refusal(
     ] {
         print_str(b"/");
         print_u64(value);
+    }
+    if let Some(reason) = reason {
+        print_str(b" reason=");
+        print_str(reason.as_bytes());
     }
     print_str(b"\n");
 }
@@ -411,6 +420,7 @@ fn status_for_forward(error: nt_pnp_manager::StartFdoForwardError) -> i32 {
     match error {
         nt_pnp_manager::StartFdoForwardError::Upper(status)
         | nt_pnp_manager::StartFdoForwardError::Lower(status)
+        | nt_pnp_manager::StartFdoForwardError::LowerCompletionPrepare { status, .. }
         | nt_pnp_manager::StartFdoForwardError::Prepare(status)
         | nt_pnp_manager::StartFdoForwardError::Dispatch(status) => status.raw(),
         _ => INVALID,
