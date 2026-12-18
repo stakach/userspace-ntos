@@ -706,8 +706,8 @@ pub(super) unsafe fn syscall_tail(
             sc.park_keyed_release_rendezvous.expect("admitted keyed release"),
             keyed_tid,
             sc.park_keyed_release_wait_deadline,
-            lp.msg.mi,
-            lp.msg.m0,
+            call.wire_info,
+            call.raw_external_ssn,
         ) {
             delay_timer_rearm_after_park(&mut nt_handler, timed);
             print_str(b"[keyed] NtReleaseKeyedEvent key=");
@@ -759,8 +759,8 @@ pub(super) unsafe fn syscall_tail(
             sc.park_keyed_wait_rendezvous.expect("admitted keyed wait"),
             keyed_tid,
             sc.park_keyed_wait_deadline,
-            lp.msg.mi,
-            lp.msg.m0,
+            call.wire_info,
+            call.raw_external_ssn,
         ) {
             delay_timer_rearm_after_park(&mut nt_handler, timed);
             print_str(b"[keyed] NtWaitForKeyedEvent key=");
