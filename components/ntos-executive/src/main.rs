@@ -19225,9 +19225,19 @@ unsafe fn keyed_wait_wake_due_side(
         }
         if record.owner.phase() == KeyedWaitReplyPhase::Parked
             && record.deadline.is_due(now)
-            && keyed_wait_send_slot(handler, slot, release_side, 0x102)
+            && now.monotonic_100ns >= record.reconcile_at_100ns
         {
-            woken += 1;
+            if keyed_wait_send_slot(handler, slot, release_side, 0x102) {
+                woken += 1;
+            } else {
+                let retry_at = monotonic_time_100ns().max(now.monotonic_100ns)
+                    .saturating_add(KEYED_ACK_RECONCILE_INTERVAL_100NS);
+                let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+                    else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+                // The table refuses any entered, uncertain, retired or replaced owner.
+                // The surrounding timer drain rearms from the new deadline census.
+                let _ = table.defer_parked_timeout(slot, record.owner.identity(), now, retry_at);
+            }
         }
     }
     woken

@@ -11,7 +11,8 @@ pub struct KeyedWaiterRecord<I: Copy + Eq> {
     pub tid: u64,
     pub deadline: Deadline,
     pub owner: KeyedWaitReplyOwner<I>,
-    /// Next attempt to finish an already acknowledged send. This never authorizes a resend.
+    /// Monotonic retry boundary for a refused deadline or retained settlement.
+    /// Only a still-parked owner may enter a new send; this never authorizes a resend.
     pub reconcile_at_100ns: u64,
 }
 
@@ -82,6 +83,24 @@ impl<I: Copy + Eq> KeyedWaiterTable<I> {
         let entry = self.entries.get_mut(slot)?.as_mut()?;
         if !entry.owner.begin_send(identity) { return None; }
         Some(*entry)
+    }
+
+    /// Pace an expired timeout whose send was refused before entry. Preserve the
+    /// original NT deadline (including its clock domain) and the exact parked owner.
+    pub fn defer_parked_timeout(
+        &mut self, slot: usize, identity: I, now: TimeSnapshot, retry_at_100ns: u64,
+    ) -> bool {
+        let Some(record) = self.entries.get_mut(slot).and_then(Option::as_mut) else {
+            return false;
+        };
+        if record.owner.identity() != identity
+            || record.owner.phase() != KeyedWaitReplyPhase::Parked
+            || !record.deadline.is_due(now)
+            || record.reconcile_at_100ns > now.monotonic_100ns
+            || retry_at_100ns <= now.monotonic_100ns
+        { return false; }
+        record.reconcile_at_100ns = retry_at_100ns;
+        true
     }
 
     pub fn finish_send(
@@ -250,7 +269,8 @@ impl<I: Copy + Eq> KeyedWaiterTable<I> {
             .iter()
             .filter_map(Option::as_ref)
             .filter_map(|entry| match entry.owner.phase() {
-                KeyedWaitReplyPhase::Parked => entry.deadline.monotonic_target(now),
+                KeyedWaitReplyPhase::Parked => entry.deadline.monotonic_target(now)
+                    .map(|target| target.max(entry.reconcile_at_100ns)),
                 KeyedWaitReplyPhase::SendAcknowledged
                 | KeyedWaitReplyPhase::CancelAcknowledged
                 | KeyedWaitReplyPhase::PrivateDeleteReady
@@ -565,6 +585,37 @@ mod tests {
         assert!(table.begin_object_release(1, 302));
         assert!(table.retire_object_reference(1, 302));
         assert_eq!(table.next_deadline(now), None);
+    }
+
+    #[test]
+    fn parked_timeout_retry_preserves_absolute_clock_projection_and_exact_owner() {
+        let mut table = KeyedWaiterTable::new();
+        let due = TimeSnapshot {
+            monotonic_100ns: 10, system_time_100ns: 130, clock_generation: 0,
+        };
+        let deadline = Deadline::Absolute { system_time_100ns: 130 };
+        assert!(table.park(record(5, deadline)));
+        assert!(table.park(record(6, Deadline::Infinite)));
+        assert!(!table.defer_parked_timeout(0, 304, due, 25));
+        assert!(!table.defer_parked_timeout(1, 306, due, 25));
+        assert!(!table.defer_parked_timeout(0, 305, due, 10));
+        assert!(table.defer_parked_timeout(0, 305, due, 25));
+        assert_eq!(table.record(0).unwrap().deadline, deadline);
+        assert_eq!(table.next_deadline(due), Some(25));
+
+        let adjusted = TimeSnapshot {
+            monotonic_100ns: 11, system_time_100ns: 50, clock_generation: 1,
+        };
+        assert_eq!(table.next_deadline(adjusted), Some(91));
+        assert!(!table.defer_parked_timeout(0, 305, adjusted, 100));
+        let due_again = TimeSnapshot {
+            monotonic_100ns: 12, system_time_100ns: 140, clock_generation: 2,
+        };
+        assert_eq!(table.next_deadline(due_again), Some(25));
+        assert!(!table.defer_parked_timeout(0, 305, due_again, 30));
+        assert!(table.begin_send(0, 305).is_some());
+        assert!(!table.defer_parked_timeout(0, 305, due_again, 30));
+        assert_eq!(table.next_deadline(due_again), None);
     }
 
     #[test]
