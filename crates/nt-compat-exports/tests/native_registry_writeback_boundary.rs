@@ -105,6 +105,25 @@ fn retained_wal_files_and_checkpoint_images_escape_transient_request_scope() {
 }
 
 #[test]
+fn persistence_busy_holder_receipt_is_only_on_the_sampled_unadmitted_provider_retry() {
+    let source = include_str!("../../../components/ntos-executive/src/registry_mutation_work.rs");
+    let trace = source_block(source, "fn trace_existing_provider_retry(");
+    let sample = trace.find("if !trace_interface_retry_at(count) { return; }").unwrap();
+    let predicate = trace.find("let persistence_busy =").unwrap();
+    let holder = trace.find("print_admit_holder(prepared)").unwrap();
+    assert!(sample < predicate && predicate < holder);
+    assert!(trace.contains("matches!(work.phase, Phase::Admit)"));
+    assert!(trace.contains("matches!(substage, AdmitRetrySubstage::PersistenceAdmit)"));
+    assert!(trace.contains("error == nt_status::NtStatus::DEVICE_BUSY.raw()"));
+    assert!(trace.contains("matches!(&work.persistence.owner, PersistenceOwner::Unadmitted)"));
+    let capacity = include_str!("../../../components/ntos-executive/src/writable_fs/system_snapshot_capacity.rs");
+    let observation = source_block(capacity, "pub(crate) unsafe fn print_admit_holder(");
+    assert!(!observation.contains("addr_of_mut!"));
+    assert!(!observation.contains("begin_fold("));
+    assert!(!observation.contains("reserve_snapshot_replacement_by_path("));
+}
+
+#[test]
 fn non_system_wal_fold_fences_new_system_capacity_admission_until_install() {
     let capacity = include_str!("../../../components/ntos-executive/src/writable_fs/system_snapshot_capacity.rs");
     let fold = include_str!("../../../components/ntos-executive/src/writable_fs/system_wal_fold.rs");
@@ -299,6 +318,7 @@ fn cm_persistence_owner_retains_refused_release_for_exact_retry() {
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         static LIVE_CONFIG_MANAGER_SYSTEM_GENERATION: AtomicU64 = AtomicU64::new(0);
         static ACTIVE_BATCH: AtomicBool = AtomicBool::new(false);
+        static HELD_BATCH: AtomicBool = AtomicBool::new(false);
         #[derive(Clone, Copy, PartialEq, Eq)] struct SystemHiveMutationStorageBinding(u8);
         struct PreparedSystemHiveMutation(SystemHiveMutationStorageBinding);
         impl PreparedSystemHiveMutation {
@@ -341,22 +361,39 @@ fn cm_persistence_owner_retains_refused_release_for_exact_retry() {
             }
         }
         mod fs_loader {
-            pub fn exec_fs_mount_identity() -> Option<crate::nt_memory_manager::SectionMountId> { None }
+            use super::*;
+            pub static ROUTE: AtomicUsize = AtomicUsize::new(0);
+            pub fn exec_fs_mount_identity() -> Option<crate::nt_memory_manager::SectionMountId> {
+                (ROUTE.load(Ordering::Relaxed) != 0).then_some(crate::nt_memory_manager::SectionMountId)
+            }
             pub fn exec_block_route_kind(_: crate::nt_memory_manager::SectionMountId)
-                -> Option<crate::nt_fs::BlockSourceKind> { None }
+                -> Option<crate::nt_fs::BlockSourceKind> {
+                match ROUTE.load(Ordering::Relaxed) {
+                    1 => Some(crate::nt_fs::BlockSourceKind::Draining),
+                    2 => Some(crate::nt_fs::BlockSourceKind::Native),
+                    _ => None,
+                }
+            }
         }
         mod writable_fs {
             use super::*;
-            pub fn ensure_mounted() -> Result<(), u32> { Ok(()) }
+            pub static MOUNT_BUSY: AtomicBool = AtomicBool::new(false);
+            pub fn ensure_mounted() -> Result<(), u32> {
+                if MOUNT_BUSY.load(Ordering::Relaxed) { Err(nt_status::NtStatus::DEVICE_BUSY.raw()) }
+                else { Ok(()) }
+            }
             pub fn block_uncertain_snapshot_reserve() {}
             pub static LEGACY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
             pub static CAPACITY_FULL: AtomicBool = AtomicBool::new(false);
+            pub static CAPACITY_BUSY: AtomicBool = AtomicBool::new(false);
             pub static CAPACITY_CHECKS: AtomicUsize = AtomicUsize::new(0);
             pub mod system_snapshot_capacity {
                 use super::*;
                 pub unsafe fn admit(prepared: &PreparedSystemHiveMutation) -> Result<bool, u32> {
                     CAPACITY_CHECKS.fetch_add(1, Ordering::Relaxed);
-                    if CAPACITY_FULL.load(Ordering::Relaxed) {
+                    if CAPACITY_BUSY.load(Ordering::Relaxed) {
+                        Err(nt_status::NtStatus::DEVICE_BUSY.raw())
+                    } else if CAPACITY_FULL.load(Ordering::Relaxed) {
                         Err(nt_fs::STATUS_DISK_FULL)
                     } else {
                         Ok(prepared.0.0 != 9)
@@ -397,10 +434,14 @@ fn cm_persistence_owner_retains_refused_release_for_exact_retry() {
                     let _ = (token, pair);
                     Ok(())
                 }
-                pub fn begin_wal_continuation_recheck() -> Result<u64, u32> { Ok(1) }
+                pub static RECHECK_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                pub fn begin_wal_continuation_recheck() -> Result<u64, u32> {
+                    if RECHECK_BUSY.load(Ordering::Relaxed) { Err(crate::nt_status::NtStatus::DEVICE_BUSY.raw()) }
+                    else { Ok(1) }
+                }
             }
             pub mod native_snapshot_io {
-                pub fn admission_busy(_: u32) -> bool { false }
+                pub fn admission_busy(status: u32) -> bool { status == crate::nt_status::NtStatus::DEVICE_BUSY.raw() }
             }
             pub mod registry_journal {
                 use super::*;
@@ -471,6 +512,7 @@ fn cm_persistence_owner_retains_refused_release_for_exact_retry() {
                 }
                 pub unsafe fn holds_reserve() -> bool {
                     super::super::ACTIVE_BATCH.load(std::sync::atomic::Ordering::Relaxed)
+                        || super::super::HELD_BATCH.load(std::sync::atomic::Ordering::Relaxed)
                 }
                 pub unsafe fn reserve(_: u64, _: &PreparedSystemHiveMutation, bytes: Vec<u8>)
                     -> Result<BatchReservation, (nt_fs::SystemWalBatchError, Vec<u8>)> {
@@ -591,6 +633,50 @@ fn cm_persistence_owner_retains_refused_release_for_exact_retry() {
             full.abort_after_receipt(abort).unwrap();
             full.release_rolled_back(SystemHiveMutationAbortAcknowledgement(abort)).unwrap();
             CAPACITY_FULL.store(false, Ordering::Release);
+
+            // The same unadmitted mutation may be refused at several boundaries. Its raw
+            // status and semantic owner do not change, but the sampled diagnostic must name
+            // the actual boundary from this attempt, never infer it from DEVICE_BUSY alone.
+            let mut refused = MutationPersistence::new();
+            let busy = nt_status::NtStatus::DEVICE_BUSY.raw();
+            writable_fs::MOUNT_BUSY.store(true, Ordering::Release);
+            let checks = CAPACITY_CHECKS.load(Ordering::Acquire);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::EnsureMounted);
+            assert_eq!(CAPACITY_CHECKS.load(Ordering::Acquire), checks);
+            assert!(refused.binding.is_none());
+            assert!(!refused.has_journal());
+            writable_fs::MOUNT_BUSY.store(false, Ordering::Release);
+
+            writable_fs::CAPACITY_BUSY.store(true, Ordering::Release);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::SnapshotCapacity);
+            assert!(refused.binding.is_none());
+            assert!(matches!(&refused.owner, PersistenceOwner::Unadmitted));
+            writable_fs::CAPACITY_BUSY.store(false, Ordering::Release);
+
+            HELD_BATCH.store(true, Ordering::Release);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::BatchHoldsReserve);
+            assert!(matches!(&refused.owner, PersistenceOwner::Unadmitted));
+            assert!(refused.binding == Some(prepared.storage_binding()));
+            HELD_BATCH.store(false, Ordering::Release);
+
+            fs_loader::ROUTE.store(1, Ordering::Release);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::MountDraining);
+            assert!(matches!(&refused.owner, PersistenceOwner::Unadmitted));
+
+            fs_loader::ROUTE.store(2, Ordering::Release);
+            writable_fs::snapshot_storage::RECHECK_BUSY.store(true, Ordering::Release);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::NativeRecheckBegin);
+            assert!(matches!(&refused.owner, PersistenceOwner::Unadmitted));
+            assert!(refused.commit_receipt.is_none());
+            writable_fs::snapshot_storage::RECHECK_BUSY.store(false, Ordering::Release);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::NativeRecheckBegin);
+            assert!(refused.admitting(), "an entered recheck is distinct from unadmitted Busy");
         } }
     "#;
     let directory = std::env::temp_dir().join(format!(

@@ -290,6 +290,45 @@ enum PersistenceOwner {
     Wal(WalJournal),
 }
 
+/// The local admission operation most recently attempted. This witness never grants a lease
+/// or selects a retry; the existing provider retry receipt uses it only for unadmitted Busy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PersistenceAdmitBoundary {
+    Unobserved,
+    EnsureMounted,
+    SnapshotCapacity,
+    BatchReserve,
+    BatchFrameDrain,
+    BatchHoldsReserve,
+    MountDraining,
+    NativeRecheckBegin,
+    NativeRecheckAwait,
+    RecheckedBatchOwner,
+    BatchInstall,
+    LegacyJournal,
+    WalJournal,
+}
+
+impl PersistenceAdmitBoundary {
+    fn label(self) -> &'static [u8] {
+        match self {
+            Self::Unobserved => b"unobserved",
+            Self::EnsureMounted => b"ensure-mounted",
+            Self::SnapshotCapacity => b"snapshot-capacity",
+            Self::BatchReserve => b"batch-reserve-slot",
+            Self::BatchFrameDrain => b"batch-frame-drain",
+            Self::BatchHoldsReserve => b"batch-holds-reserve",
+            Self::MountDraining => b"mount-draining",
+            Self::NativeRecheckBegin => b"native-recheck-begin",
+            Self::NativeRecheckAwait => b"native-recheck-await",
+            Self::RecheckedBatchOwner => b"rechecked-batch-owner",
+            Self::BatchInstall => b"batch-install",
+            Self::LegacyJournal => b"legacy-journal",
+            Self::WalJournal => b"wal-journal",
+        }
+    }
+}
+
 /// One retained storage owner, chosen from the mounted snapshot format before CM COMMIT.
 /// The exact CM receipt and typed acknowledgement are required to release either format.
 pub(crate) struct MutationPersistence {
@@ -299,6 +338,7 @@ pub(crate) struct MutationPersistence {
     commit_receipt: Option<SystemHiveMutationCommitReceipt>,
     abort_receipt: Option<SystemHiveMutationAbortReceipt>,
     marker_complete: bool,
+    last_admit_boundary: PersistenceAdmitBoundary,
 }
 
 impl MutationPersistence {
@@ -341,6 +381,7 @@ impl MutationPersistence {
             commit_receipt: None,
             abort_receipt: None,
             marker_complete: false,
+            last_admit_boundary: PersistenceAdmitBoundary::Unobserved,
         }
     }
 
@@ -359,11 +400,13 @@ impl MutationPersistence {
         prepared: &PreparedSystemHiveMutation,
         bytes: Vec<u8>,
     ) -> Result<(), u32> {
+        self.last_admit_boundary = PersistenceAdmitBoundary::Unobserved;
         if matches!(&self.owner, PersistenceOwner::BatchAdmissionPending { .. }) {
             let PersistenceOwner::BatchAdmissionPending { owner, bytes: retained } =
                 core::mem::replace(&mut self.owner, PersistenceOwner::Unadmitted)
             else { unreachable!() };
             drop(bytes);
+            self.last_admit_boundary = PersistenceAdmitBoundary::BatchInstall;
             let epoch = match writable_fs::system_wal_batch_native::install(owner) {
                 Ok(epoch) => epoch,
                 Err((_status, owner)) => {
@@ -375,6 +418,7 @@ impl MutationPersistence {
         }
         if let PersistenceOwner::Admitting { recheck_id, .. } = &self.owner {
             let recheck_id = *recheck_id;
+            self.last_admit_boundary = PersistenceAdmitBoundary::NativeRecheckAwait;
             let Some((lease, token, rechecked)) =
                 writable_fs::snapshot_storage::take_rechecked_wal_continuation(recheck_id)?
             else { return Err(nt_status::NtStatus::DEVICE_BUSY.raw() as u32); };
@@ -385,9 +429,11 @@ impl MutationPersistence {
             // moves into the WAL. The retained copy is the only bytes that may be persisted.
             drop(bytes);
             let durable_generation = LIVE_CONFIG_MANAGER_SYSTEM_GENERATION.load(Ordering::Acquire);
+            self.last_admit_boundary = PersistenceAdmitBoundary::RecheckedBatchOwner;
             let owner = writable_fs::registry_wal::BatchOwner::admit_rechecked(
                 prepared, lease, token, rechecked, durable_generation,
             )?;
+            self.last_admit_boundary = PersistenceAdmitBoundary::BatchInstall;
             let epoch = match writable_fs::system_wal_batch_native::install(owner) {
                 Ok(epoch) => epoch,
                 Err((_status, owner)) => {
@@ -398,8 +444,10 @@ impl MutationPersistence {
             return self.reserve_batch_slot(prepared, retained, epoch);
         }
         assert!(matches!(&self.owner, PersistenceOwner::Unadmitted), "one storage owner per CM mutation");
+        self.last_admit_boundary = PersistenceAdmitBoundary::EnsureMounted;
         writable_fs::ensure_mounted()?;
         if !writable_fs::legacy_snapshot_writes_allowed() {
+            self.last_admit_boundary = PersistenceAdmitBoundary::SnapshotCapacity;
             let admitted = writable_fs::system_snapshot_capacity::admit(prepared)?;
             if !bytes.is_empty() && !admitted {
                 return Err(nt_fs::STATUS_DATA_ERROR);
@@ -413,6 +461,7 @@ impl MutationPersistence {
         // An empty semantic journal still occupies one CM generation. It cannot bypass a
         // sealed batch whose earlier published bytes have not reached their physical barrier.
         if writable_fs::system_wal_batch_native::holds_reserve() {
+            self.last_admit_boundary = PersistenceAdmitBoundary::BatchHoldsReserve;
             return Err(nt_status::NtStatus::DEVICE_BUSY.raw() as u32);
         }
         if bytes.is_empty() {
@@ -424,9 +473,12 @@ impl MutationPersistence {
         }
         match crate::fs_loader::exec_fs_mount_identity()
             .and_then(crate::fs_loader::exec_block_route_kind) {
-            Some(nt_fs::BlockSourceKind::Draining) =>
-                return Err(nt_status::NtStatus::DEVICE_BUSY.raw() as u32),
+            Some(nt_fs::BlockSourceKind::Draining) => {
+                self.last_admit_boundary = PersistenceAdmitBoundary::MountDraining;
+                return Err(nt_status::NtStatus::DEVICE_BUSY.raw() as u32);
+            }
             Some(nt_fs::BlockSourceKind::Native) => {
+                self.last_admit_boundary = PersistenceAdmitBoundary::NativeRecheckBegin;
                 let recheck_id = writable_fs::snapshot_storage::begin_wal_continuation_recheck()
                     .map_err(|status| if writable_fs::native_snapshot_io::admission_busy(status) {
                         nt_status::NtStatus::DEVICE_BUSY.raw() as u32
@@ -438,10 +490,12 @@ impl MutationPersistence {
             _ => {}
         }
         self.owner = if writable_fs::legacy_snapshot_writes_allowed() {
+            self.last_admit_boundary = PersistenceAdmitBoundary::LegacyJournal;
             let journal = writable_fs::registry_journal::Journal::admit(bytes, ())
                 .map_err(|(status, _, ())| status)?;
             PersistenceOwner::Legacy(journal)
         } else {
+            self.last_admit_boundary = PersistenceAdmitBoundary::WalJournal;
             let wal = WalJournal::admit(prepared, bytes)?;
             PersistenceOwner::Wal(wal)
         };
@@ -452,6 +506,7 @@ impl MutationPersistence {
     unsafe fn reserve_batch_slot(
         &mut self, prepared: &PreparedSystemHiveMutation, bytes: Vec<u8>, epoch: u64,
     ) -> Result<(), u32> {
+        self.last_admit_boundary = PersistenceAdmitBoundary::BatchReserve;
         match writable_fs::system_wal_batch_native::reserve(epoch, prepared, bytes) {
             Ok(reservation) => {
                 self.binding = Some(prepared.storage_binding());
@@ -463,6 +518,7 @@ impl MutationPersistence {
                 // Earlier published rows occupy this bounded frame. Their independent
                 // physical owner can drain; this row has not entered CM COMMIT and retries
                 // against the next batch. A single oversized row remains a terminal error.
+                self.last_admit_boundary = PersistenceAdmitBoundary::BatchFrameDrain;
                 writable_fs::system_wal_batch_native::request_drain(epoch)?;
                 Err(nt_status::NtStatus::DEVICE_BUSY.raw() as u32)
             }
@@ -1104,6 +1160,10 @@ fn trace_existing_provider_retry(work: &Work, error: i32, substage: AdmitRetrySu
         1
     };
     if !trace_interface_retry_at(count) { return; }
+    let persistence_busy = matches!(work.phase, Phase::Admit)
+        && matches!(substage, AdmitRetrySubstage::PersistenceAdmit)
+        && error == nt_status::NtStatus::DEVICE_BUSY.raw()
+        && matches!(&work.persistence.owner, PersistenceOwner::Unadmitted);
     print_str(b"[registry-existing-retry] id="); print_u64(work.id);
     print_str(b" count="); print_u64(count);
     print_str(b" route="); print_u64(admission.dispatch.route().badge());
@@ -1132,7 +1192,32 @@ fn trace_existing_provider_retry(work: &Work, error: i32, substage: AdmitRetrySu
     print_str(b" work-status=0x"); print_hex_u64(work.status as u64);
     print_str(b" expected-generation="); print_u64(admission.expected_generation);
     print_str(b" retry-100ns="); print_u64(RETRY_DELAY);
+    if persistence_busy {
+        print_str(b" persistence-boundary=");
+        print_str(work.persistence.last_admit_boundary.label());
+        if work.persistence.last_admit_boundary == PersistenceAdmitBoundary::EnsureMounted {
+            print_str(b" volume-owned=");
+            print_u64(u64::from(writable_fs::volume_owner::owns_volume()));
+        }
+    }
     print_str(b"\n");
+    if persistence_busy {
+        // Read only owners already retained at this serialized admission boundary. A holder's
+        // state is evidence for diagnosis, not authority to claim its physical command.
+        unsafe {
+            if work.persistence.last_admit_boundary == PersistenceAdmitBoundary::SnapshotCapacity {
+                if let Some(prepared) = work.prepared.as_ref() {
+                    writable_fs::system_snapshot_capacity::print_admit_holder(prepared);
+                }
+            }
+            if work.persistence.last_admit_boundary == PersistenceAdmitBoundary::NativeRecheckBegin {
+                writable_fs::print_quiesce_snapshot_owners();
+                writable_fs::snapshot_storage::print_quiesce_header_owner();
+            } else {
+                writable_fs::system_wal_batch_native::print_quiesce_owner();
+            }
+        }
+    }
 }
 
 /// Includes work retained across a failed CM exchange or a storage effect. The bootstrap
