@@ -68301,11 +68301,10 @@ unsafe fn reserve_active_hosted_irp_transfer_slot() -> Result<(), nt_status::NtS
         .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)
 }
 
-/// An unbound AddDevice owner still holds both pages. IRQ projection and ISR dispatch must
-/// defer before writing either page, while unrelated drivers retain their independent lanes.
-unsafe fn retained_hosted_irp_bank_conflicts(shared_va: u64) -> bool {
+/// An unbound transfer still holds its primary and secondary request banks.
+unsafe fn retained_hosted_irp_bank_owner(shared_va: u64) -> Option<(u64, u64, usize)> {
     let mut conflicting_owner = None;
-    let held = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS))
+    let _ = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS))
         .as_ref()
         .is_some_and(|transfers| transfers.any_held(|row| {
             let conflict = row.shared_va == shared_va || row.secondary_shared_va == Some(shared_va);
@@ -68314,6 +68313,12 @@ unsafe fn retained_hosted_irp_bank_conflicts(shared_va: u64) -> bool {
             }
             conflict
         }));
+    conflicting_owner
+}
+
+/// IRQ projection and ISR dispatch defer before writing a bank held by another transfer.
+unsafe fn retained_hosted_irp_bank_conflicts(shared_va: u64) -> bool {
+    let conflicting_owner = retained_hosted_irp_bank_owner(shared_va);
     if let Some((owner_bank, transfer_id, source_instance)) = conflicting_owner {
         if HOSTED_IRQ_BANK_CONFLICT_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
             print_str(b"[hosted-irq-bank-conflict] irq-bank/owner-bank/transfer/source-instance=");
@@ -68327,7 +68332,7 @@ unsafe fn retained_hosted_irp_bank_conflicts(shared_va: u64) -> bool {
             print_str(b"\n");
         }
     }
-    held
+    conflicting_owner.is_some()
 }
 
 #[must_use = "resume or retain this exact hosted IRP transfer"]
@@ -76062,6 +76067,21 @@ unsafe fn prepare_device_projection_control_for_instance(
         return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
     }
     let sh = inst.exec_shared_va;
+    let route = hosted_ingress_sources::primary_route(index)
+        .ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
+    match crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(route) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(nt_status::NtStatus::DEVICE_BUSY),
+        Err(_) => return Err(nt_status::NtStatus::INVALID_HANDLE),
+    }
+    // A parked IRP can retain this bank even while its lane is unbound. Do not
+    // write a projection request into that bank. Native admission still checks
+    // the exact physical Reply before entering the new component call.
+    if retained_hosted_irp_bank_owner(sh).is_some() {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
+    let exec_code_va = ExecVaWindow::try_for_instance(index)
+        .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?.code_va;
     write_volatile((sh + SH_DRVOBJ) as *mut u64, driver_object);
     write_volatile((sh + SH_REQ_MAJOR) as *mut u64, selector);
     write_volatile(
@@ -76090,12 +76110,10 @@ unsafe fn prepare_device_projection_control_for_instance(
         fault_ep: inst.fault_ep,
         pml4: inst.pml4,
         physical_domain: instance_domain_identity(inst),
-        ingress_route: hosted_ingress_sources::primary_route(index),
+        ingress_route: Some(route),
         code_va: 0,
         image_frames: 0,
-        exec_code_va: ExecVaWindow::try_for_instance(index)
-            .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?
-            .code_va,
+        exec_code_va,
         root_image_rights: 3,
         root_image_map_owner: inst.map_cap_bank.owner,
         shared_va: sh,
