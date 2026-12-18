@@ -431,14 +431,24 @@ fn reset() -> FixtureMemory {
 
 #[test]
 fn contended_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
+    assert_contended_put_sg(nt_hosted_runtime::HostedIrqDispatchKind::InterruptService);
+}
+
+#[test]
+fn contended_dpc_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
+    assert_contended_put_sg(nt_hosted_runtime::HostedIrqDispatchKind::DeferredProcedure);
+}
+
+fn assert_contended_put_sg(kind: nt_hosted_runtime::HostedIrqDispatchKind) {
     let _memory = reset();
     RETIRE_SUCCEEDS.store(true, Ordering::Release);
     // A different map-transfer lane holds the shared-record gate. The IRQ callback
     // may query its exact SG graph but must neither spin forever nor return void
     // before its local reservation and root retirement are complete.
     LOCKED.store(true, Ordering::Release);
-    let worker = std::thread::spawn(|| {
+    let worker = std::thread::spawn(move || {
         IRQ_CONTEXT.with(|active| active.set(true));
+        IRQ_KIND.with(|actual| actual.set(kind));
         s_dma_put_scatter_gather_list(7, 11, 0)
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);

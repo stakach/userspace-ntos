@@ -12767,12 +12767,32 @@ impl HostedDmaAllocationGuard {
                 }
                 AllocationWaitAdmission::Busy { waiter, .. } => {
                     waited = true;
-                    let (_, identity, _, depth, grant) = hosted_irq_lane_context()
+                    let (arena, identity, transaction, depth, grant) = hosted_irq_lane_context()
                         .unwrap_or_else(|| hosted_irq_lane_protocol_fault(list));
-                    if depth != 0 {
-                        // A nested dispatch has root-side post-processing on the C/Rust stack.
-                        // Until that continuation is durable, stop the worker so the broker
-                        // walls the whole transaction rather than popping an entered frame.
+                    let dispatch = nt_hosted_runtime::HostedIrqArenaToken {
+                        lane_generation: identity.lane_generation,
+                        transaction: transaction.transaction,
+                        sequence: hosted_irq_lane_gs_read(HOSTED_IRQ_LANE_KPCR_SEQUENCE_OFFSET),
+                        depth,
+                        direction: nt_hosted_runtime::HostedIrqLaneDirection::Dispatch,
+                    };
+                    let kind = match arena.dispatch[depth as usize]
+                        .running_kind(&arena.control, identity, dispatch)
+                    {
+                        Ok(kind) => kind,
+                        Err(_) => {
+                            drop(waiter);
+                            hosted_irq_lane_protocol_fault(list);
+                        }
+                    };
+                    if depth != 0 || !matches!(kind,
+                        nt_hosted_runtime::HostedIrqDispatchKind::InterruptService
+                            | nt_hosted_runtime::HostedIrqDispatchKind::DeferredProcedure)
+                    {
+                        // A fresh cross-lane nested dispatch starts at depth zero too. Its
+                        // provider/class/IRP continuation still owns root-side post-processing
+                        // on the native stack. Preserve the existing nonreturning nested wall
+                        // until that continuation can be moved across root turns.
                         HOSTED_DMA_GATE_WAIT_NESTED_WALLED.fetch_add(1, Ordering::Relaxed);
                         drop(waiter);
                         hosted_irq_lane_protocol_fault(list);
