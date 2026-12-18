@@ -23,6 +23,7 @@ pub(crate) mod physical_hold;
 #[path = "component_ingress_services.rs"]
 mod services;
 pub(crate) use services::{
+    trace_enclosed_service_wait_transfer,
     hosted_forward_wait_probe,
     service_wait_page_holder_witness,
     acknowledge_hosted_forward_source_continuation, acknowledge_retained_service_cancellation,
