@@ -807,6 +807,45 @@ pub(super) unsafe fn hosted_component_pump_with_caller_add_device_child_work(
     hosted_component_pump_inner(&channel, Some(caller), None)
 }
 
+/// Diagnose depth-one parked File waits whose root-yield capability was narrowed by an
+/// entry parent or a continuing service. Neither a copied ticket nor this receipt permits
+/// transfer; retain the original pump decisions until the actual owner is established.
+unsafe fn trace_nested_file_wait_retainer(
+    channel: &crate::spawn_hosts::PumpChannel,
+    route: Option<nt_component_suspension::peer_registry::PeerRoute>,
+    parent: Option<&crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
+    observed_srb: bool,
+) {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let Some(route) = route else { return; };
+    static PER_LANE: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    let lane = route.identity().lane;
+    let counter = &PER_LANE[usize::try_from(lane.index).unwrap_or(63).min(63)];
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    let dispatch = runtime::dispatch(route).ok();
+    let continuing = service_continuation::continuing_service_ticket();
+    print_str(b"[file-wait-retainer] n/route/tcb/lane/gen/epoch/reply/current-reply/root-cap/nested-cap/entry-parent/continuing/srb-observed=");
+    for value in [n, route.badge(), channel.tcb, u64::from(lane.index), lane.generation,
+        dispatch.map_or(0, |dispatch| dispatch.epoch()), channel.reply_cap,
+        runtime::current_reply(route).ok().unwrap_or(0),
+        u64::from(channel.caps.parked_dispatch_yield),
+        u64::from(channel.caps.nested_acknowledged_wait_yield),
+        u64::from(parent.is_some()), u64::from(continuing.is_some()), u64::from(observed_srb)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b" ticket=index/gen/route/endpoint/executor/lane/gen/epoch/scope/exact/reply/phase/restore/held/claimed/child/root-queued/service-await/intercept/drive/tail/settled");
+    if let Some(parent) = parent {
+        print_str(b" entry=");
+        runtime::nested::print_file_wait_retainer_ticket(parent.ticket());
+    }
+    if let Some(ticket) = continuing {
+        print_str(b" continuing=");
+        runtime::nested::print_file_wait_retainer_ticket(ticket);
+    }
+    print_str(b"\n");
+}
+
 unsafe fn hosted_component_pump_inner(
     channel: &crate::spawn_hosts::PumpChannel,
     caller: Option<nt_process::native_handle::NativeHandleCaller>,
@@ -861,6 +900,9 @@ unsafe fn hosted_component_pump_inner(
     channel.caps.nested_acknowledged_wait_yield = channel.caps.parked_dispatch_yield;
     let nested_owner = parent.is_some() || service_continuation::continuing_service();
     channel.caps.parked_dispatch_yield &= !nested_owner;
+    if channel.caps.nested_acknowledged_wait_yield && nested_owner {
+        trace_nested_file_wait_retainer(&channel, route, parent.as_ref(), observed_owner.is_some());
+    }
     let channel = &mut channel;
     // From here the dispatch is admitted but the component has not been entered. A refusal
     // leaves that dispatch fenced on its lane; its request is never published or replayed.
