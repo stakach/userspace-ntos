@@ -200,6 +200,22 @@ pub(super) unsafe fn attach_bank_ticket(
     Ok(())
 }
 
+/// A preparing rollback owns the exact target projection and the retained primary/provider
+/// bank ticket. Do not authorize a different target or reuse a retired ticket.
+pub(super) unsafe fn authorizes_projection(
+    reservation: &Reservation, index: usize, sh: u64,
+) -> bool {
+    let Some(row) = owners().iter().find(|row| row.id == reservation.0) else { return false; };
+    let Some(ticket) = row.bank_ticket.as_ref() else { return false; };
+    let Some((source_index, source)) = instance_by_driver_id(row.driver_id) else { return false; };
+    row.phase == Phase::Preparing
+        && row.instance == index
+        && instance(index).and_then(instance_domain_identity) == Some(row.domain)
+        && row.registry_shared == source.exec_shared_va
+        && (row.registry_shared == sh || row.provider_registry_shared == Some(sh))
+        && hosted_add_device_continuation::add_device_bank_authorizes(ticket, source_index, index, sh)
+}
+
 pub(super) unsafe fn record_registry(
     reservation: &Reservation,
     identity: HostedRegistryIdentityId,

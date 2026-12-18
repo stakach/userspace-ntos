@@ -76053,6 +76053,31 @@ unsafe fn dispatch_driver_unload_for_instance(
         component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller)))
 }
 
+enum ProjectionBankAuthority<'a> {
+    Independent,
+    AddDevice(&'a hosted_add_device_continuation::AddDeviceBanks),
+    Rollback(&'a hosted_add_device_rollback::Reservation),
+}
+
+impl ProjectionBankAuthority<'_> {
+    unsafe fn check(self, index: usize, sh: u64) -> Result<(), nt_status::NtStatus> {
+        match self {
+            Self::Independent => {
+                if retained_hosted_irp_bank_owner(sh).is_some() {
+                    Err(nt_status::NtStatus::DEVICE_BUSY)
+                } else {
+                    Ok(())
+                }
+            }
+            Self::AddDevice(banks) => banks.authorizes_projection(index, sh)
+                .then_some(()).ok_or(nt_status::NtStatus::INVALID_HANDLE),
+            Self::Rollback(reservation) => hosted_add_device_rollback::authorizes_projection(
+                reservation, index, sh,
+            ).then_some(()).ok_or(nt_status::NtStatus::INVALID_HANDLE),
+        }
+    }
+}
+
 unsafe fn prepare_device_projection_control_for_instance(
     index: usize,
     driver_object: u64,
@@ -76061,6 +76086,7 @@ unsafe fn prepare_device_projection_control_for_instance(
     previous_device_head: u64,
     delete_pdo: bool,
     class_projection: Option<hosted_upper_filter_projection::PreparedUpperFilterProjection>,
+    bank_authority: ProjectionBankAuthority<'_>,
 ) -> Result<(crate::spawn_hosts::PumpChannel, u64), nt_status::NtStatus> {
     let inst = instance(index).ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
     if inst.fault_ep == 0 || inst.pml4 == 0 || inst.reply_cap == 0 {
@@ -76077,9 +76103,7 @@ unsafe fn prepare_device_projection_control_for_instance(
     // A parked IRP can retain this bank even while its lane is unbound. Do not
     // write a projection request into that bank. Native admission still checks
     // the exact physical Reply before entering the new component call.
-    if retained_hosted_irp_bank_owner(sh).is_some() {
-        return Err(nt_status::NtStatus::DEVICE_BUSY);
-    }
+    bank_authority.check(index, sh)?;
     let exec_code_va = ExecVaWindow::try_for_instance(index)
         .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?.code_va;
     write_volatile((sh + SH_DRVOBJ) as *mut u64, driver_object);
@@ -76190,6 +76214,7 @@ pub(crate) unsafe fn begin_device_projection_control(
     use component_scheduler::service_continuation::ServicePump;
     let (ch, sh) = match prepare_device_projection_control_for_instance(
         index, driver_object, selector, pdo_object, previous_device_head, false, None,
+        ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return ProjectionDispatch::Done(Err(status)),
@@ -76278,6 +76303,7 @@ pub(crate) unsafe fn dispatch_device_projection_control_at_root(
     use component_scheduler::service_continuation::RootTurnProgress as Progress;
     let (ch, sh) = match prepare_device_projection_control_for_instance(
         index, driver_object, selector, pdo_object, previous_device_head, false, None,
+        ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return ProjectionControl::Done(Err(status)),
@@ -76305,6 +76331,7 @@ pub(crate) unsafe fn dispatch_device_projection_control_retained(
     use component_scheduler::service_continuation::ServicePump;
     let (ch, sh) = match prepare_device_projection_control_for_instance(
         index, driver_object, selector, pdo_object, previous_device_head, false, None,
+        ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return ProjectionControl::Done(Err(status)),
@@ -76344,6 +76371,7 @@ unsafe fn create_hosted_pdo_projection(
         .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     let (ch, sh) = prepare_device_projection_control_for_instance(
         projection_instance, 0, FSD_DISPATCH_CREATE_PDO_PROJECTION, 0, 0, false, None,
+        ProjectionBankAuthority::Independent,
     )?;
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
     match component_scheduler::service_continuation::settle_in_service(&service, pump) {
@@ -76394,6 +76422,7 @@ pub(crate) unsafe fn begin_pdo_projection(
     };
     let (ch, sh) = match prepare_device_projection_control_for_instance(
         projection_instance, 0, FSD_DISPATCH_CREATE_PDO_PROJECTION, 0, 0, false, None,
+        ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return PdoProjection::Done(Err(status)),
