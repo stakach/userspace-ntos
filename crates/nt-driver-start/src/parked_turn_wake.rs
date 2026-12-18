@@ -98,6 +98,8 @@ pub enum WakeSource {
     LocalChild,
     /// The queued-callback settlement spent its budget on progress with work left (#700).
     QueuedSettlement,
+    /// A typed pre-entry Ps PROCESS_EXIT refusal whose shared page is free.
+    PsExitRetry,
     /// A driver-turn pool member was released back to idle (#382 T3).
     MemberRelease,
 }
@@ -119,6 +121,7 @@ impl WakeSource {
             Self::DeferredStart => b"deferred-start",
             Self::LocalChild => b"local-child",
             Self::QueuedSettlement => b"queued-settlement",
+            Self::PsExitRetry => b"ps-exit-retry",
             Self::MemberRelease => b"member-release",
         }
     }
@@ -140,6 +143,8 @@ pub struct ReadyNow {
     /// The queued-callback settlement spent its budget with work left: the count of spent
     /// budgets. Each needs a full budget of progress, so a refusal never changes it (#700).
     pub queued_settlement: Option<u64>,
+    /// One exact no-effect Ps exit retry. Its sequence is stable across refusals.
+    pub ps_exit_retry: Option<u64>,
 }
 
 impl ReadyNow {
@@ -150,6 +155,7 @@ impl ReadyNow {
         add_device_child: None,
         deferred_start: None,
         queued_settlement: None,
+        ps_exit_retry: None,
     };
 
     /// The first kind of ready work, if any.
@@ -164,6 +170,8 @@ impl ReadyNow {
             Some(WakeSource::DeferredStart)
         } else if self.queued_settlement.is_some() {
             Some(WakeSource::QueuedSettlement)
+        } else if self.ps_exit_retry.is_some() {
+            Some(WakeSource::PsExitRetry)
         } else {
             None
         }
@@ -378,7 +386,7 @@ pub enum RootHold {
 /// nothing held, only a spent queued-callback settlement budget polls: that work belongs to no
 /// turn (#700).
 pub const fn wake_record_consulted(hold: Option<RootHold>, ready: ReadyNow) -> bool {
-    hold.is_some() || ready.queued_settlement.is_some()
+    hold.is_some() || ready.queued_settlement.is_some() || ready.ps_exit_retry.is_some()
 }
 
 /// Whether the root honours `wake` while `hold` holds it. An epoch is compared only by the wake
