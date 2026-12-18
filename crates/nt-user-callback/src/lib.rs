@@ -39,8 +39,10 @@ mod windowproc;
 pub use message_output::{
     message_dispatch_output_length, message_dispatch_output_length_matches_result,
     message_dispatch_returned_message, published_char_message, published_char_code_unit,
-    published_left_button_message,
-    staged_dispatch_char_message, PublishedCharMessage, PublishedMouseMessage, StagedCharMessage,
+    published_left_button_message, published_keyboard_message,
+    staged_dispatch_char_message, GuiKeyboardOwner, GuiKeyboardReceipt, GuiKeyboardTrace,
+    KeyboardSettlement, PublishedCharMessage, PublishedKeyboardMessage,
+    PublishedMouseMessage, StagedCharMessage, GUI_KEYBOARD_TRACE_CAP,
 };
 mod text_paint_trace;
 pub use text_paint_trace::{TextPaintTrace, TextTraceArm, TextTraceCaller, TextTraceFidelity,

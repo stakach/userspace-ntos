@@ -11,6 +11,140 @@ const WM_LBUTTONDBLCLK: u32 = 0x0203;
 const WM_NCLBUTTONDOWN: u32 = 0x00a1;
 const WM_NCLBUTTONUP: u32 = 0x00a2;
 const WM_NCLBUTTONDBLCLK: u32 = 0x00a3;
+const WM_KEYDOWN: u32 = 0x0100;
+const WM_KEYUP: u32 = 0x0101;
+const WM_SYSKEYDOWN: u32 = 0x0104;
+const WM_SYSKEYUP: u32 = 0x0105;
+const WM_SYSCHAR: u32 = 0x0106;
+
+/// Separate from the generic GUI sampler, which can be spent before desktop input.
+pub const GUI_KEYBOARD_TRACE_CAP: usize = 128;
+
+/// Exact lifetime captured before provider dispatch and rechecked at settlement.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuiKeyboardOwner {
+    pub pi: u32,
+    pub pid: u32,
+    pub process_generation: u64,
+    pub tid: u64,
+    pub thread_generation: u64,
+    pub badge: u64,
+    pub tcb: u64,
+}
+
+impl GuiKeyboardOwner {
+    const fn valid(self) -> bool {
+        self.pid != 0 && self.process_generation != 0 && self.tid != 0
+            && self.thread_generation != 0 && self.badge != 0 && self.tcb != 0
+    }
+}
+
+/// Peek can repeat or remove a message; it is only an observation here.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PublishedKeyboardMessage {
+    pub hwnd: u64,
+    pub message: u32,
+    pub time: u32,
+    pub consumed: bool,
+}
+
+/// Both copied states require successful client copyout and all output leases settled.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum KeyboardSettlement {
+    Provisional,
+    ImmediateCopied,
+    RetainedCopied,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct GuiKeyboardReceipt {
+    pub owner: GuiKeyboardOwner,
+    pub dispatch: u64,
+    pub message: PublishedKeyboardMessage,
+    pub settlement: KeyboardSettlement,
+    pub ordinal: usize,
+}
+
+/// Fixed-budget, value-only diagnostic. It does not grant GUI input ownership.
+pub struct GuiKeyboardTrace {
+    consumed_dispatches: [u64; GUI_KEYBOARD_TRACE_CAP],
+    peek_dispatches: [u64; GUI_KEYBOARD_TRACE_CAP],
+    consumed_emitted: usize,
+    peek_emitted: usize,
+    dropped: u64,
+}
+
+impl GuiKeyboardTrace {
+    pub const fn new() -> Self {
+        Self {
+            consumed_dispatches: [0; GUI_KEYBOARD_TRACE_CAP],
+            peek_dispatches: [0; GUI_KEYBOARD_TRACE_CAP],
+            consumed_emitted: 0, peek_emitted: 0, dropped: 0,
+        }
+    }
+
+    pub const fn dropped(&self) -> u64 { self.dropped }
+
+    pub fn record(
+        &mut self,
+        captured: GuiKeyboardOwner,
+        live: GuiKeyboardOwner,
+        dispatch: u64,
+        settlement: KeyboardSettlement,
+        message: PublishedKeyboardMessage,
+    ) -> Option<GuiKeyboardReceipt> {
+        if !captured.valid() || captured != live || dispatch == 0 || message.hwnd == 0
+            || settlement == KeyboardSettlement::Provisional
+            || self.consumed_dispatches[..self.consumed_emitted].contains(&dispatch)
+            || self.peek_dispatches[..self.peek_emitted].contains(&dispatch)
+        {
+            return None;
+        }
+        let (dispatches, emitted) = if message.consumed {
+            (&mut self.consumed_dispatches, &mut self.consumed_emitted)
+        } else {
+            (&mut self.peek_dispatches, &mut self.peek_emitted)
+        };
+        if *emitted == GUI_KEYBOARD_TRACE_CAP {
+            self.dropped = self.dropped.saturating_add(1);
+            return None;
+        }
+        dispatches[*emitted] = dispatch;
+        *emitted += 1;
+        Some(GuiKeyboardReceipt {
+            owner: captured, dispatch, message, settlement,
+            ordinal: self.consumed_emitted + self.peek_emitted,
+        })
+    }
+}
+
+/// Read only a complete MSG the root has copied back to the authenticated client.
+/// No wParam, virtual key, scan code, or character is retained for serial output.
+pub fn published_keyboard_message(
+    ssn: u64,
+    raw_result: u64,
+    published_length: u32,
+    bytes: &[u8],
+) -> Option<PublishedKeyboardMessage> {
+    if !message_dispatch_returned_message(ssn, raw_result)
+        || published_length != DISPATCH_MESSAGE_OUTPUT_BYTES
+        || bytes.len() != DISPATCH_MESSAGE_OUTPUT_BYTES as usize
+    {
+        return None;
+    }
+    let message = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
+    if !matches!(message, WM_KEYDOWN | WM_KEYUP | WM_CHAR
+        | WM_SYSKEYDOWN | WM_SYSKEYUP | WM_SYSCHAR)
+    {
+        return None;
+    }
+    let hwnd = u64::from_le_bytes(bytes[0..8].try_into().ok()?);
+    (hwnd != 0).then_some(PublishedKeyboardMessage {
+        hwnd, message,
+        time: u32::from_le_bytes(bytes[0x20..0x24].try_into().ok()?),
+        consumed: ssn == NTUSER_GET_MESSAGE_SSN,
+    })
+}
 
 /// One fully published mouse message returned to a USER message loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -413,5 +547,77 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn late_keyboard_delivery_has_its_own_bounded_settled_owner_receipt() {
+        // KVM 49868373912: the ordinary GUI sampler was exhausted before
+        // v/e/r/Return. A later completed GetMessage must still be attributable
+        // to one exact process and thread lifetime without printing WM_CHAR text.
+        let mut bytes = [0u8; DISPATCH_MESSAGE_OUTPUT_BYTES as usize];
+        bytes[0..8].copy_from_slice(&0x30100u64.to_le_bytes());
+        bytes[8..12].copy_from_slice(&WM_CHAR.to_le_bytes());
+        bytes[0x10..0x18].copy_from_slice(&('v' as u64).to_le_bytes());
+        bytes[0x20..0x24].copy_from_slice(&1680000u32.to_le_bytes());
+        let published = published_keyboard_message(
+            NTUSER_GET_MESSAGE_SSN, 0xfeed_beef_0000_0001,
+            DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes,
+        ).expect("complete copied-back keyboard message");
+        assert_eq!(published.hwnd, 0x30100);
+        assert_eq!(published.message, WM_CHAR);
+        assert_eq!(published.time, 1680000);
+        assert!(published.consumed);
+        let owner = GuiKeyboardOwner { pi: 25, pid: 916, process_generation: 35,
+            tid: 940, thread_generation: 37, badge: 0x1234, tcb: 0x5678 };
+        let mut trace = GuiKeyboardTrace::new();
+        let receipt = trace.record(owner, owner, 4777,
+            KeyboardSettlement::RetainedCopied, published)
+            .expect("settled exact owner recorded after ordinary sampler exhaustion");
+        assert_eq!(receipt.owner, owner);
+        assert_eq!(receipt.dispatch, 4777);
+        assert_eq!(receipt.message, published);
+        assert_eq!(trace.dropped(), 0);
+
+        let reused = GuiKeyboardOwner { process_generation: 36, ..owner };
+        assert!(trace.record(owner, reused, 4778,
+            KeyboardSettlement::ImmediateCopied, published).is_none());
+        assert!(trace.record(owner, owner, 4778,
+            KeyboardSettlement::Provisional, published).is_none());
+        assert!(trace.record(owner, owner, 4777,
+            KeyboardSettlement::RetainedCopied, published).is_none());
+    }
+
+    #[test]
+    fn keyboard_receipt_refuses_partial_failed_or_unconsumed_publication_and_caps_output() {
+        let mut bytes = [0u8; DISPATCH_MESSAGE_OUTPUT_BYTES as usize];
+        bytes[0..8].copy_from_slice(&0x30100u64.to_le_bytes());
+        bytes[8..12].copy_from_slice(&0x0100u32.to_le_bytes());
+        bytes[0x20..0x24].copy_from_slice(&123u32.to_le_bytes());
+        assert!(published_keyboard_message(NTUSER_GET_MESSAGE_SSN, 0,
+            DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes).is_none());
+        assert!(published_keyboard_message(NTUSER_GET_MESSAGE_SSN, 1,
+            DISPATCH_MESSAGE_OUTPUT_BYTES - 1, &bytes).is_none());
+        assert!(published_keyboard_message(NTUSER_GET_MESSAGE_SSN, 1,
+            DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes[..47]).is_none());
+        assert!(published_keyboard_message(NTUSER_DISPATCH_MESSAGE_SSN, 1,
+            DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes).is_none());
+        let peek = published_keyboard_message(NTUSER_PEEK_MESSAGE_SSN, 1,
+            DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes).expect("peek is observational");
+        assert!(!peek.consumed);
+        let owner = GuiKeyboardOwner { pi: 25, pid: 916, process_generation: 35,
+            tid: 940, thread_generation: 37, badge: 0x1234, tcb: 0x5678 };
+        let mut trace = GuiKeyboardTrace::new();
+        for dispatch in 1..=GUI_KEYBOARD_TRACE_CAP {
+            assert!(trace.record(owner, owner, dispatch as u64,
+                KeyboardSettlement::ImmediateCopied, peek).is_some());
+        }
+        assert!(trace.record(owner, owner, GUI_KEYBOARD_TRACE_CAP as u64 + 1,
+            KeyboardSettlement::ImmediateCopied, peek).is_none());
+        assert_eq!(trace.dropped(), 1);
+        let consumed = published_keyboard_message(NTUSER_GET_MESSAGE_SSN, 1,
+            DISPATCH_MESSAGE_OUTPUT_BYTES, &bytes).expect("GetMessage consumed");
+        assert!(trace.record(owner, owner, GUI_KEYBOARD_TRACE_CAP as u64 + 2,
+            KeyboardSettlement::ImmediateCopied, consumed).is_some());
+        assert_eq!(trace.dropped(), 1);
     }
 }

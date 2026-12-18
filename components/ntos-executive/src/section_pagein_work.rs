@@ -2,9 +2,11 @@
 
 use crate::*;
 use alloc::vec::Vec;
+use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_io_manager::{
     DeviceId, ExternalDispatchResult, FileId, InformationParameters, IoParameters, IrpId,
+    PagingReadCompletionTiming,
 };
 use nt_memory_manager::data_section::{
     plan_data_section_read_window, DataSectionReadWindow, DATA_PAGE_SIZE,
@@ -78,6 +80,14 @@ fn drive_boundary(phase: &Phase) -> DriveBoundary {
     }
 }
 
+struct ReadTiming {
+    irp: IrpId,
+    close_return_at: u64,
+    bound_at: Option<u64>,
+    observed_at: Option<u64>,
+    completion: Option<PagingReadCompletionTiming>,
+}
+
 struct Work {
     purpose: Purpose,
     pi: usize,
@@ -98,6 +108,8 @@ struct Work {
     capture: driver_launch::hosted_file_capture::Capture,
     origin_driver: u64,
     read_id: Option<PendingSectionPageReadId>,
+    ready_probe: Option<PendingSectionPageReadId>,
+    read_timing: Option<ReadTiming>,
     query_output: [u8; 24],
     query_status: u32,
     query_information: u64,
@@ -119,6 +131,8 @@ static EXECUTING_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
 static mut EXECUTING_PROBE: Option<(nt_hosted_runtime::SpanOwner, u64,
     crate::installer_child_span_census::PageInProbe)> = None;
 static NEXT: AtomicU64 = AtomicU64::new(0);
+static PUBLISHED_READ_WAKE: AtomicBool = AtomicBool::new(false);
+static TIMED_FAULT_READS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) unsafe fn submit(
     handler: &mut ExecNtHandler,
@@ -260,6 +274,8 @@ unsafe fn submit_owned(
         capture,
         origin_driver,
         read_id: None,
+        ready_probe: None,
+        read_timing: None,
         query_output: [0; 24],
         query_status: 0,
         query_information: 0,
@@ -349,7 +365,13 @@ pub(crate) fn has_process(pi: usize, preserve_tid: Option<u64>) -> bool {
 pub(crate) fn next_deadline() -> Option<u64> {
     (EXECUTING_TID.load(Ordering::Acquire) != 0
         || unsafe { (&*core::ptr::addr_of!(WORK)).iter().any(Option::is_some) })
-    .then(|| completion_retry::row_deadline(NEXT.load(Ordering::Acquire)))
+    .then(|| {
+        if PUBLISHED_READ_WAKE.load(Ordering::Acquire) {
+            0
+        } else {
+            completion_retry::row_deadline(NEXT.load(Ordering::Acquire))
+        }
+    })
 }
 
 pub(crate) fn wake_due(now: u64) -> u64 {
@@ -674,15 +696,30 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
             }
             output.resize(plan.length(), 0);
             // IoPageRead: paging I/O never moves the File's CurrentByteOffset.
-            let result = driver_launch::io_manager_mut().build_and_dispatch_paging_to_device(
-                nt_types::ClientId(driver_launch::IO_MANAGER_COMPONENT_ID),
-                DeviceId(work.capture.device_id()),
-                FileId(work.capture.file_id()),
-                work.tid,
-                nt_io_manager::irp_request_flags::PagingTransfer::Read,
-                plan.offset(),
-                &mut output,
-            );
+            let close_return_at = work.installer_fault_ticket.and_then(|ticket| {
+                crate::installer_child_span_census::long_close_return_for_fault(
+                    ticket, work.phase_entered_at_100ns,
+                )
+            }).filter(|_| {
+                let count = TIMED_FAULT_READS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+                count != 0 && (count <= 32 || count.is_power_of_two())
+            });
+            let client = nt_types::ClientId(driver_launch::IO_MANAGER_COMPONENT_ID);
+            let device = DeviceId(work.capture.device_id());
+            let file = FileId(work.capture.file_id());
+            let io = driver_launch::io_manager_mut();
+            let result = if close_return_at.is_some() {
+                io.build_and_dispatch_timed_paging_read(
+                    client, device, file, work.tid, plan.offset(), &mut output,
+                    diagnostic_time_100ns,
+                )
+            } else {
+                io.build_and_dispatch_paging_to_device(
+                    client, device, file, work.tid,
+                    nt_io_manager::irp_request_flags::PagingTransfer::Read,
+                    plan.offset(), &mut output,
+                )
+            };
             match result {
                 Ok(ExternalDispatchResult::Completed {
                     status,
@@ -708,6 +745,15 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
                 Ok(ExternalDispatchResult::Pending { irp_id }) => {
                     assert!((&mut *core::ptr::addr_of_mut!(READS))
                         .bind(work.read_id.unwrap(), irp_id.raw()));
+                    if let Some(close_return_at) = close_return_at {
+                        work.read_timing = Some(ReadTiming {
+                            irp: irp_id,
+                            close_return_at,
+                            bound_at: diagnostic_time_100ns(),
+                            observed_at: None,
+                            completion: None,
+                        });
+                    }
                     work.phase = Phase::Pending(irp_id);
                 }
                 Err(status) => {
@@ -742,6 +788,9 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
             {
                 work.phase = Phase::Indeterminate;
                 return false;
+            }
+            if let Some(timing) = &mut work.read_timing {
+                timing.observed_at = diagnostic_time_100ns();
             }
             work.phase = if (&*core::ptr::addr_of!(READS))
                 .failure(work.read_id.unwrap(), irp.raw())
@@ -808,10 +857,19 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
         Phase::AckPending(irp) => {
             let irp = *irp;
             work.phase = Phase::Indeterminate;
-            match completion_retry::step_status(
-                driver_launch::io_manager_mut().acknowledge_completed_irp_strict(irp),
-            ) {
-                CompletionStep::Done(_) => {}
+            let io = driver_launch::io_manager_mut();
+            let acknowledged = if work.read_timing.is_some() {
+                io.acknowledge_timed_paging_read_strict(irp)
+                    .map(|(_, timing)| timing)
+            } else {
+                io.acknowledge_completed_irp_strict(irp).map(|_| None)
+            };
+            match completion_retry::step_status(acknowledged) {
+                CompletionStep::Done(completion) => {
+                    if let Some(timing) = &mut work.read_timing {
+                        timing.completion = completion;
+                    }
+                }
                 CompletionStep::Retry => {
                     work.phase = Phase::AckPending(irp);
                     return false;
@@ -948,9 +1006,12 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
             thread_wait_state_clear_badge_ready(handler, work.badge);
             if matches!(work.purpose, Purpose::Fault) {
                 if let Some(ticket) = work.installer_fault_ticket.take() {
-                    crate::installer_child_span_census::complete_routed_fault(
+                    let settled_at = crate::installer_child_span_census::complete_routed_fault(
                         handler, work.logical, work.badge, work.reply, ticket,
                     );
+                    if let (Some(timing), Some(settled_at)) = (work.read_timing.take(), settled_at) {
+                        trace_installer_read_timing(ticket.owner(), work.reply, timing, settled_at);
+                    }
                 }
             }
             true
@@ -1032,10 +1093,76 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
     }
 }
 
-pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
-    if next_deadline().is_none_or(|deadline| monotonic_time_100ns() < deadline)
-        || ACTIVE.swap(true, Ordering::AcqRel)
+#[cold]
+#[inline(never)]
+fn trace_installer_read_timing(owner: nt_hosted_runtime::SpanOwner, reply: u64,
+    timing: ReadTiming, settled_at: u64,
+) {
+    let published_at = timing.completion.as_ref().and_then(|row| row.published_at);
+    let backend_acknowledged_at = timing.completion
+        .and_then(|row| row.backend_acknowledged_at);
+    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let _ = writeln!(record,
+        "[installer-child-data-page-read] pi/pgen/tid/tgen/close-return-at/reply/irp={}/{}/{}/{}/{}/{}/{} pending-bind-100ns={:?} published-100ns={published_at:?} observed-100ns={:?} backend-ack-100ns={backend_acknowledged_at:?} fault-reply-settled-100ns={settled_at}",
+        owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
+        timing.close_return_at, reply, timing.irp.raw(), timing.bound_at, timing.observed_at,
+    );
+    sel4_rt::print_record(if record.overflowed() {
+        b"[installer-child-data-page-read] record-overflow\n"
+    } else {
+        record.bytes()
+    });
+}
+
+/// A published terminal grants one early pass to its own retained data fault read.
+/// The normal drive still owns completion validation, copying and acknowledgement.
+unsafe fn published_fault_read(work: &Work) -> Option<PendingSectionPageReadId> {
+    if !matches!(work.purpose, Purpose::Fault) {
+        return None;
+    }
+    let Phase::Pending(irp) = &work.phase else { return None; };
+    let read = work.read_id?;
+    if work.ready_probe == Some(read)
+        || (&*core::ptr::addr_of!(READS)).bound_key_if(
+            read, work.section, work.lease, work.page_index,
+        ) != Some(irp.raw())
     {
+        return None;
+    }
+    // A retained File or CONNECT owner can reach ordinary Receive preparation while its
+    // foreign frame still owns the manager. Do not inspect the manager in that case.
+    let parked = service_sec_image::parked_turn_snapshot();
+    if parked.add_device_exclusive || parked.queued_callback_exclusive
+        || service_sec_image::held_settlement_owner().is_some()
+        || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+    {
+        return None;
+    }
+    driver_launch::io_manager_mut().completed_irp(*irp).map(|_| read)
+}
+
+unsafe fn has_published_fault_read() -> bool {
+    (&*core::ptr::addr_of!(WORK)).iter().flatten()
+        .any(|work| published_fault_read(work).is_some())
+}
+
+/// The ordinary root Receive boundary can observe completions published after maintenance.
+/// Latch their wake for the common timer arm without borrowing the manager in timer code.
+pub(crate) unsafe fn refresh_published_read_wake() {
+    if !ACTIVE.load(Ordering::Acquire) {
+        PUBLISHED_READ_WAKE.store(has_published_fault_read(), Ordering::Release);
+    }
+}
+
+pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
+    if next_deadline().is_none() || ACTIVE.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    PUBLISHED_READ_WAKE.store(false, Ordering::Release);
+    let retry_due = completion_retry::row_deadline(NEXT.load(Ordering::Acquire))
+        <= monotonic_time_100ns();
+    if !retry_due && !has_published_fault_read() {
+        ACTIVE.store(false, Ordering::Release);
         return;
     }
     let _durable = allocator::enter_durable();
@@ -1045,6 +1172,13 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
         let Some(mut work) = (&mut *core::ptr::addr_of_mut!(WORK))[index].take() else {
             continue;
         };
+        if !retry_due {
+            let Some(read) = published_fault_read(&work) else {
+                (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
+                continue;
+            };
+            work.ready_probe = Some(read);
+        }
         EXECUTING_INDEX.store(index as u64, Ordering::Release);
         EXECUTING_TID.store(work.tid, Ordering::Release);
         EXECUTING_PI.store(work.pi as u64, Ordering::Release);
@@ -1149,8 +1283,13 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
         EXECUTING_INDEX.store(u64::MAX, Ordering::Release);
     }
     let now = monotonic_time_100ns();
-    NEXT.store(if immediate_followup { now } else {
-        now.saturating_add(RETRY_DELAY)
-    }, Ordering::Release);
+    if retry_due {
+        NEXT.store(if immediate_followup { now } else {
+            now.saturating_add(RETRY_DELAY)
+        }, Ordering::Release);
+    } else if immediate_followup {
+        NEXT.fetch_min(now, Ordering::AcqRel);
+    }
+    // An early-only pass leaves other retry deadlines and any nested submission intact.
     ACTIVE.store(false, Ordering::Release);
 }

@@ -70,6 +70,7 @@ mod registry_key_targets;
 mod registry_security_audit;
 mod diagnostic_receipt_budget;
 mod explorer_text_paint_trace;
+mod gui_keyboard_trace;
 mod diagnostic_repeat_filter;
 mod registry_checkpoint_audit;
 mod registry_query_audit;
@@ -18915,40 +18916,6 @@ fn print_keyed_rendezvous_identity(
     print_u64(u64::from(hosted));
 }
 
-/// Bounded receipt at the parked keyed Reply boundary. The selected owner and physical shot
-/// must both be visible before an indefinite root Receive can strand a finite timeout.
-unsafe fn trace_keyed_timer_park(
-    handler: &ExecNtHandler,
-    deadline: nt_delay_execution::Deadline,
-    release: bool,
-) {
-    static SAMPLES: AtomicU64 = AtomicU64::new(0);
-    if deadline == nt_delay_execution::Deadline::Infinite
-        || SAMPLES.fetch_add(1, Ordering::Relaxed) >= 32
-    {
-        return;
-    }
-    let now = nt_time_snapshot();
-    let selected = delay_timer_next_deadline(handler, now);
-    print_str(b"[keyed-timer-park] side=");
-    print_str(if release { &b"release"[..] } else { &b"wait"[..] });
-    print_str(b" now/selected/source/shot/shot-source/irq/ticks=");
-    print_u64(now.monotonic_100ns);
-    print_str(b"/");
-    print_u64(selected.map_or(u64::MAX, |(value, _)| value));
-    print_str(b"/");
-    print_u64(selected.map_or(u64::MAX, |(_, source)| source));
-    print_str(b"/");
-    print_u64(LAST_REARM_AUTHORITY.physical_wake_100ns());
-    print_str(b"/");
-    print_u64(LAST_REARM_SOURCE.load(Ordering::Relaxed));
-    print_str(b"/");
-    print_u64(DELAY_TIMER_IRQ_STATE.load(Ordering::Acquire) as u64);
-    print_str(b"/");
-    print_u64(TIMER_TICKS_SEEN.load(Ordering::Relaxed));
-    print_str(b"\n");
-}
-
 /// PARK the current caller on a keyed-event key (`NtWaitForKeyedEvent`). This is the same
 /// reply-cap steal/rotate operation as `wait_park_multi`. The record owns the admitted object
 /// generation and process incarnation until a definite Reply or cancellation.
@@ -19644,36 +19611,90 @@ unsafe fn release_hosted_thread_win32_context(
     }
 
     if let Some(expected) = process_win32 {
-        if handler
-            .remove_process_win32_job_membership(pid, expected)
-            .is_err()
+        use nt_user_host::provider_ps_exit_retry::PsExitPhase;
+        use service_sec_image::kernel_provider_activation as ps_exit;
+        let Some(logical) = client.logical_caller else {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-no-caller", expected);
+            return false;
+        };
+        // Reserve exact ownership before the job callout. A second teardown finds the same
+        // phase; an independent caller in this process generation cannot take this exit.
+        let Ok(mut phase) = ps_exit::prepare_process_exit(logical, expected) else {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-owner", expected);
+            return false;
+        };
+        if matches!(phase,
+            PsExitPhase::MembershipPending | PsExitPhase::MembershipNoEffectBusy)
         {
-            trace_hosted_thread_retire_gate(tid, b"win32-job-membership", expected);
-            return false;
+            if phase == PsExitPhase::MembershipNoEffectBusy
+                && service_sec_image::component_shared_publication_is_busy()
+            {
+                trace_hosted_thread_retire_gate(tid, b"win32-job-page-busy", expected);
+                return false;
+            }
+            phase = match handler.remove_process_win32_job_membership_observed(pid, expected) {
+                Ok(None) => match ps_exit::process_exit_membership_result(
+                    logical, expected, true,
+                ) {
+                    Ok(()) => PsExitPhase::ProviderReady,
+                    Err(_) => return false,
+                },
+                Ok(Some(dispatch)) =>
+                    match ps_exit::observe_process_exit_membership(logical, expected, dispatch) {
+                        Ok(next) => next,
+                        Err(_) => return false,
+                    },
+                Err(_) => {
+                    let _ = ps_exit::process_exit_membership_result(logical, expected, false);
+                    PsExitPhase::MembershipUncertain
+                }
+            };
+            if phase != PsExitPhase::ProviderReady {
+                trace_hosted_thread_retire_gate(tid, b"win32-job-membership", expected);
+                return false;
+            }
         }
-        let win32k_glue::Win32kDispatchOutcome::Known { value: status, completed } = win32k_glue::win32k_dispatch_ps_provider_command(
-            win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT,
-            expected,
-            0,
-            client,
-        );
-        if !completed && status as u32 == nt_process::STATUS_PENDING {
-            trace_hosted_thread_retire_gate(tid, b"win32-process-pending", status);
-            return false;
+        if phase == PsExitPhase::ProviderEntered {
+            // The entered kernel job is held by the existing Ps callout owner. Query its
+            // exact result slot; absence or continued parking never permits re-entry.
+            phase = match ps_exit::settle_ps_callout(
+                win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT, logical,
+            ) {
+                ps_exit::PsCalloutState::Returned(status) =>
+                    match ps_exit::process_exit_returned(logical, expected, status) {
+                        Ok(next) => next,
+                        Err(_) => return false,
+                    },
+                ps_exit::PsCalloutState::Pending | ps_exit::PsCalloutState::Absent => {
+                    trace_hosted_thread_retire_gate(tid, b"win32-process-entered", expected);
+                    return false;
+                }
+            };
         }
-        if !completed || status as u32 != 0 {
-            trace_hosted_thread_retire_gate(tid, b"win32-process-refused", status);
-            print_str(b"[ps-win32-exit] process callout failed pid=");
-            print_u64(u64::from(pid));
-            print_str(b" status=0x");
-            print_hex(if completed { status as u32 } else { STATUS_DEVICE_NOT_READY });
-            print_str(b"\n");
+        if matches!(phase, PsExitPhase::ProviderReady | PsExitPhase::ProviderNoEffectBusy) {
+            if phase == PsExitPhase::ProviderNoEffectBusy
+                && service_sec_image::component_shared_publication_is_busy()
+            {
+                trace_hosted_thread_retire_gate(tid, b"win32-process-page-busy", expected);
+                return false;
+            }
+            let dispatch = win32k_glue::win32k_dispatch_ps_provider_command_observed(
+                win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT, expected, 0, client,
+            );
+            phase = match ps_exit::observe_process_exit_dispatch(logical, expected, dispatch) {
+                Ok(next) => next,
+                Err(_) => return false,
+            };
+        }
+        if phase != PsExitPhase::ClearProcessState {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-retained", expected);
             return false;
         }
         if !handler.pm.clear_process_win32_exact(pid, expected) {
             trace_hosted_thread_retire_gate(tid, b"win32-process-clear", expected);
             return false;
         }
+        let _ = ps_exit::retire_process_exit(logical, expected);
     }
 
     if final_mechanism {
@@ -25777,6 +25798,13 @@ enum OwnedPendingPnpOperation {
     Rebalance(OwnedHostedPnpRebalance),
     Removal(OwnedHostedPnpRemoval),
     RawStart(OwnedHostedRawPdoStart),
+    RawStartNoProvider,
+    /// Prepared provider ownership cannot be routed to a canonical direct IRP. Retry only its
+    /// proven discard; keep the caller and request until the owner is safely retired.
+    RawStartUnroutable {
+        owner: Option<driver_launch::HostedAcceptedPdoProviderOwner>,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+    },
 }
 
 enum OwnedPendingPnpOperationProgress {
@@ -25821,6 +25849,25 @@ impl OwnedPendingPnpOperation {
             Self::RawStart(start) => {
                 OwnedPendingPnpOperationProgress::RawStart(unsafe { start.drive(actions) })
             }
+            Self::RawStartNoProvider => OwnedPendingPnpOperationProgress::RawStart(
+                RawPdoStartProgress::Awaiting,
+            ),
+            Self::RawStartUnroutable { owner, request } => {
+                let Some(claim) = owner.take() else {
+                    return OwnedPendingPnpOperationProgress::RawStart(RawPdoStartProgress::Released);
+                };
+                match unsafe { driver_launch::discard_hosted_raw_pdo_start(claim) } {
+                    driver_launch::HostedRawPdoStartDiscard::Retired =>
+                        OwnedPendingPnpOperationProgress::RawStart(RawPdoStartProgress::NotEntered {
+                            request: request.take(),
+                            status: nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw() as u32,
+                        }),
+                    driver_launch::HostedRawPdoStartDiscard::Retained(claim) => {
+                        *owner = Some(claim);
+                        OwnedPendingPnpOperationProgress::RawStart(RawPdoStartProgress::Awaiting)
+                    }
+                }
+            }
         }
     }
 
@@ -25829,19 +25876,41 @@ impl OwnedPendingPnpOperation {
             Self::Rebalance(batch) => batch.needs_completion_redrive(),
             Self::Removal(batch) => batch.needs_completion_redrive(),
             Self::RawStart(start) => start.needs_completion_redrive(),
+            Self::RawStartNoProvider => false,
+            Self::RawStartUnroutable { owner, .. } => owner.is_some(),
         }
     }
+}
+
+enum RawStartSettlement {
+    Observed(RawPdoStartProgress),
+    LedgerRecorded {
+        request: nt_pnp_manager::StartDeviceRequestIdentity,
+        status: u32,
+        ownership_lost: bool,
+    },
+    /// A provider terminal arrived after an ownership-loss Reply. The ledger already retired
+    /// the caller, so this exact proof remains with the provider barrier for reconciliation.
+    LateReceipt(nt_pnp_manager::StartDeviceLifecycleReceipt),
+}
+
+struct PendingRawStart {
+    reply: Option<PendingStartSyscallReply>,
+    settlement: Option<RawStartSettlement>,
+    ledger_abandoned: bool,
 }
 
 struct PendingPnpOperationTransfer {
     operation: OwnedPendingPnpOperation,
     reservation: nt_driver_start::PendingOperationReservation,
+    raw_start: Option<PendingRawStart>,
 }
 
 struct PendingPnpOperation {
     operation: OwnedPendingPnpOperation,
     reservation: nt_driver_start::PendingOperationReservation,
     reply: Option<PendingPnpSyscallReply>,
+    raw_start: Option<PendingRawStart>,
 }
 
 static mut EXEC_NT_HANDLER_WORK: core::mem::MaybeUninit<ExecNtHandler> =

@@ -7521,6 +7521,48 @@ pub(crate) unsafe fn win32k_dispatch(ssn: u64, a0: u64, a1: u64, a2: u64, a3: u6
     )
 }
 
+/// The Win32 job REMOVE_PROCESS callout is a distinct provider effect before Ps
+/// PROCESS_EXIT. Preserve its own exact pre-publication refusal instead of reducing an
+/// incomplete dispatch to STATUS_DEVICE_NOT_READY and replaying the job callout.
+pub(crate) unsafe fn win32k_dispatch_job_remove_observed(
+    job: u64, callout: u64, w32process: u64,
+) -> Win32kDispatchEvidence {
+    let client = executive_win32k_client();
+    let provisional_for = |dispatch_id| nt_user_callback::SharedPageProvisionalIdentity {
+        dispatch_id,
+        client: shared_page_client_identity(client),
+        request_ssn: win32k_subsystem::SSN_WIN32_JOB_CALLOUT,
+        request_kind: win32k_subsystem::WIN32K_REQUEST_SSDT,
+    };
+    let Some(dispatch_id) = next_win32k_dispatch_id() else {
+        return Win32kDispatchEvidence {
+            observed: Win32kDispatchWithReceipt {
+                outcome: (0xC000_009Au64, false).into(),
+                dispatch_return: None, pre_entry_busy: None,
+            },
+            provisional: provisional_for(0), provider_entered: false,
+            dispatch_context_present: false,
+        };
+    };
+    let mut entered = false;
+    let mut context = None;
+    let mut pre_entry_busy = None;
+    let outcome = win32k_dispatch_wide_observed_inner(
+        dispatch_id, win32k_subsystem::SSN_WIN32_JOB_CALLOUT,
+        job, callout, w32process, 0, 0, &[], [job, callout, w32process, 0],
+        None, None, client, win32k_subsystem::WIN32K_REQUEST_SSDT, false,
+        Some(&mut entered), None, None, None, Some(&mut context),
+        Some(&mut pre_entry_busy), DispatchMode::Standard,
+    );
+    Win32kDispatchEvidence {
+        observed: Win32kDispatchWithReceipt {
+            outcome, dispatch_return: None, pre_entry_busy,
+        },
+        provisional: provisional_for(dispatch_id), provider_entered: entered,
+        dispatch_context_present: context.is_some(),
+    }
+}
+
 pub(crate) type SourcePnpTerminalDispatch =
     nt_io_manager::source_terminal::SourceTerminalDispatch<crate::win32k_pump_owner::SourcePumpRetained>;
 
@@ -7952,12 +7994,48 @@ pub(crate) unsafe fn completed_gdi_batch_records(
     )
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct Win32kDispatchEvidence {
+    pub(crate) observed: Win32kDispatchWithReceipt,
+    pub(crate) provisional: nt_user_callback::SharedPageProvisionalIdentity,
+    pub(crate) provider_entered: bool,
+    pub(crate) dispatch_context_present: bool,
+}
+
 pub(crate) unsafe fn win32k_dispatch_ps_provider_command(
     command: u64,
     expected_provider_state: u64,
     flags: u64,
     client: Win32kClientContext,
 ) -> Win32kDispatchOutcome {
+    win32k_dispatch_ps_provider_command_observed(
+        command, expected_provider_state, flags, client,
+    ).observed.outcome
+}
+
+/// PROCESS_EXIT uses the complete pre-entry observation. The physical dispatch and request
+/// identity are captured at this boundary, before its caller decides whether another entry
+/// can ever be attempted. Thread exit still consumes only the legacy outcome above.
+pub(crate) unsafe fn win32k_dispatch_ps_provider_command_observed(
+    command: u64,
+    expected_provider_state: u64,
+    flags: u64,
+    client: Win32kClientContext,
+) -> Win32kDispatchEvidence {
+    let provisional_for = |dispatch_id| nt_user_callback::SharedPageProvisionalIdentity {
+        dispatch_id,
+        client: shared_page_client_identity(client),
+        request_ssn: 0,
+        request_kind: win32k_subsystem::WIN32K_REQUEST_PS_RETIREMENT,
+    };
+    let unattempted = |outcome| Win32kDispatchEvidence {
+        observed: Win32kDispatchWithReceipt {
+            outcome, dispatch_return: None, pre_entry_busy: None,
+        },
+        provisional: provisional_for(0),
+        provider_entered: false,
+        dispatch_context_present: false,
+    };
     if matches!(
         command,
         win32k_subsystem::PS_WIN32_PROVIDER_THREAD_EXIT
@@ -7974,9 +8052,10 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command(
             match settle_ps_callout(command, logical) {
                 PsCalloutState::Absent => {}
                 PsCalloutState::Pending => {
-                    return (u64::from(nt_process::STATUS_PENDING), false).into();
+                    return unattempted((u64::from(nt_process::STATUS_PENDING), false).into());
                 }
-                PsCalloutState::Returned(status) => return (u64::from(status), true).into(),
+                PsCalloutState::Returned(status) =>
+                    return unattempted((u64::from(status), true).into()),
             }
         }
         let result = KernelJobResult::new();
@@ -8004,14 +8083,17 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command(
             Ok(run.outcome())
         };
         let Some(dispatch_id) = next_win32k_dispatch_id() else {
-            return (0xC000_009Au64, false).into();
+            return unattempted((0xC000_009Au64, false).into());
         };
         let mut pre_entry_busy = None;
+        let mut dispatch_context = None;
         let outcome = win32k_dispatch_wide_observed_inner(
             dispatch_id, 0, command, expected_provider_state, flags, 0, 0, &[],
             [command, expected_provider_state, flags, 0], None, None,
             client, win32k_subsystem::WIN32K_REQUEST_PS_RETIREMENT, true,
-            Some(&mut entered), Some(&mut execute), None, None, None,
+            Some(&mut entered), Some(&mut execute), None, None,
+            (command == win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT)
+                .then_some(&mut dispatch_context),
             Some(&mut pre_entry_busy), DispatchMode::Standard,
         );
         if command == win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT
@@ -8052,9 +8134,16 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command(
                 print_str(b"\n");
             }
         }
-        return outcome;
+        return Win32kDispatchEvidence {
+            observed: Win32kDispatchWithReceipt {
+                outcome, dispatch_return: None, pre_entry_busy,
+            },
+            provisional: provisional_for(dispatch_id),
+            provider_entered: entered,
+            dispatch_context_present: dispatch_context.is_some(),
+        };
     }
-    win32k_dispatch_wide_with_completion_args_and_kind(
+    unattempted(win32k_dispatch_wide_with_completion_args_and_kind(
         0,
         command,
         expected_provider_state,
@@ -8068,7 +8157,7 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command(
         client,
         win32k_subsystem::WIN32K_REQUEST_PS_PROVIDER,
         true,
-    )
+    ))
 }
 
 /// Process creation enters the real registered win32k callout before the initial user thread

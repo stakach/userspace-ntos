@@ -85,6 +85,15 @@ mod runtime {
     pub fn current_reply(route: PeerRoute) -> Result<u64, ()> {
         Ok(if route.0 == 7003 { 81829 } else { 81828 })
     }
+    thread_local! {
+        pub static TRANSFER_TRACE: std::cell::Cell<Option<win32k_glue::ServiceWaitYield>> =
+            const { std::cell::Cell::new(None) };
+    }
+    pub fn trace_enclosed_service_wait_transfer(route: PeerRoute, dispatch: Dispatch, reply: u64, token: u64) {
+        TRANSFER_TRACE.with(|trace| {
+            assert_eq!(trace.replace(Some(win32k_glue::ServiceWaitYield { route, dispatch, reply, token })), None);
+        });
+    }
 }
 mod nt_component_suspension {
     #[derive(Clone, Copy)]
@@ -114,21 +123,28 @@ fn nested_source_wait_transfers_before_ack() {
         ParkedDispatchWaitDecision::TransferEnclosed(win32k_glue::ServiceWaitYield {
             route: PeerRoute(7002), dispatch: Dispatch(7002), reply: 81828, token: 39,
         }));
+    assert_eq!(runtime::TRANSFER_TRACE.with(|trace| trace.take()),
+        Some(win32k_glue::ServiceWaitYield {
+            route: PeerRoute(7002), dispatch: Dispatch(7002), reply: 81828, token: 39,
+        }));
 }
 #[test]
 fn replacement_reply_cannot_take_wait() {
     assert_eq!(unsafe { parked_dispatch_wait_yield(&channel(true), PeerRoute(7003)) },
         ParkedDispatchWaitDecision::NoWait);
+    assert_eq!(runtime::TRANSFER_TRACE.with(|trace| trace.take()), None);
 }
 #[test]
 fn nested_source_without_retainer_cannot_transfer() {
     assert_eq!(unsafe { parked_dispatch_wait_yield(&channel(false), PeerRoute(7002)) },
         ParkedDispatchWaitDecision::NoWait);
+    assert_eq!(runtime::TRANSFER_TRACE.with(|trace| trace.take()), None);
 }
 #[test]
 fn no_parked_wait_cannot_transfer() {
     assert_eq!(unsafe { parked_dispatch_wait_yield(&channel(true), PeerRoute(7004)) },
         ParkedDispatchWaitDecision::NoWait);
+    assert_eq!(runtime::TRANSFER_TRACE.with(|trace| trace.take()), None);
 }
 "#;
 

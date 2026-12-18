@@ -49,11 +49,10 @@ impl OwnedHostedRawPdoStart {
     pub(crate) fn new(
         pdo: u64,
         owner: HostedAcceptedPdoProviderOwner,
+        provider_irp: nt_io_manager::IrpId,
         token: PnpDispatchToken,
         request: StartDeviceRequestIdentity,
     ) -> Self {
-        let provider_irp = owner.direct_provider_irp()
-            .expect("direct START owner lost its canonical IRP");
         Self { pdo, provider_irp, token: Some(token), request: Some(request),
             stage: Some(Stage::Provider(owner)), no_effect_status: 0 }
     }
@@ -61,19 +60,18 @@ impl OwnedHostedRawPdoStart {
     pub(crate) fn without_token(
         pdo: u64,
         owner: HostedAcceptedPdoProviderOwner,
+        provider_irp: nt_io_manager::IrpId,
         request: StartDeviceRequestIdentity,
         no_effect_status: u32,
     ) -> Self {
-        let provider_irp = owner.direct_provider_irp()
-            .expect("unentered direct START owner lost its canonical IRP");
         Self { pdo, provider_irp, token: None, request: Some(request),
             stage: Some(Stage::Unentered(owner)), no_effect_status }
     }
 
     pub(crate) fn provider_irp(&self) -> u64 { self.provider_irp.raw() }
 
-    pub(crate) fn abandon_request(&mut self) -> Option<StartDeviceRequestIdentity> {
-        self.request.take()
+    pub(crate) fn request_identity(&self) -> Option<StartDeviceRequestIdentity> {
+        self.request
     }
 
     pub(crate) fn needs_completion_redrive(&self) -> bool {
@@ -122,7 +120,10 @@ impl OwnedHostedRawPdoStart {
                     self.ownership_lost(status.raw() as u32)
                 }
                 HostedRawPdoStartProgress::NotEntered { status, owner } => {
-                    let token = self.token.as_ref().expect("direct START token vanished before abort");
+                    let Some(token) = self.token.as_ref() else {
+                        self.stage = Some(Stage::Provider(owner));
+                        return self.ownership_lost(nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw() as u32);
+                    };
                     if driver_launch::abort_hosted_raw_pdo_start_dispatch(token, self.provider_irp).is_ok() {
                         // Provider discard was proven; no canonical effect can arrive later.
                         drop(owner);
@@ -137,7 +138,10 @@ impl OwnedHostedRawPdoStart {
                 }
             },
             Stage::Terminal(terminal) => {
-                let token = self.token.as_ref().expect("direct terminal lost PnP token");
+                let Some(token) = self.token.as_ref() else {
+                    self.stage = Some(Stage::Terminal(terminal));
+                    return self.ownership_lost(nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw() as u32);
+                };
                 match terminal.complete(token, self.pdo) {
                     Ok((receipt, status)) => {
                         self.token = None;

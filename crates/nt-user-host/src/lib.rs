@@ -101,6 +101,7 @@ mod win32k_teb_tests;
 pub mod provider_kernel_activation;
 pub mod provider_ps_retirement;
 pub mod provider_ps_callout;
+pub mod provider_ps_exit_retry;
 pub mod provider_kernel_pump;
 pub mod provider_kernel_wait;
 pub mod provider_kernel_yield;

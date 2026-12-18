@@ -24,7 +24,7 @@ fn not_admitted_arm() -> &'static str {
 fn no_entry_witness_is_published_only_after_successful_discard() {
     let source = format!(
         "{SUPPORT}\nfn settle_not_admitted(id: u64, irp_id: IrpId, prepared: Prepared) \
-         -> Result<DispatchResult, ScsiDispatchRefusal> {{\n    match (ExternalFileIrpResult::NotAdmitted {{ prepared }}) {{\n        {}\n        _ => unreachable!(),\n    }}\n}}\n{CASES}",
+         -> Result<DispatchResult, ScsiDispatchRefusal> {{\n    let mut phase: Option<&mut FileRpcPhaseGuard> = None;\n    match (ExternalFileIrpResult::NotAdmitted {{ prepared }}) {{\n        {}\n        _ => unreachable!(),\n    }}\n}}\n{CASES}",
         not_admitted_arm(),
     );
     let directory = std::env::temp_dir().join(format!(
@@ -68,6 +68,13 @@ fn no_entry_witness_is_published_only_after_successful_discard() {
 const SUPPORT: &str = r#"
 use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+mod nt_hosted_runtime {
+    pub enum GapFileRpcRefusal { NoEntry }
+}
+struct FileRpcPhaseGuard {
+    gap_refusal: Option<nt_hosted_runtime::GapFileRpcRefusal>,
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct IrpId(u64);

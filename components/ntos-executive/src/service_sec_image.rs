@@ -27,7 +27,8 @@ pub(crate) use parked_turns::{
     StartAdmissionDrive,
 };
 use parked_turns::{
-    ensure_queued_callback_root_turn, prepare_parked_add_device_receive,
+    ensure_queued_callback_root_turn, queued_callback_notification_owner,
+    prepare_parked_add_device_receive,
     prepare_parked_queued_callback_receive, prepare_parked_retained_receive,
     queued_callback_turn_can_park, queued_callback_turn_wait,
     note_queued_callback_turn_admission, release_root_add_device_turn,
@@ -4382,6 +4383,37 @@ fn live_gui_caller_role(
     nt_handler.live_execution_role(pi)
 }
 
+/// Observe only a complete MSG after the caller's output copy has succeeded.
+pub(crate) fn observe_copied_left_button_message(
+    ssn: u64, result: u64, length: u32, bytes: &[u8],
+    pi: usize, tid: u64, badge: u64, dispatch_id: u64, stage: &[u8],
+) {
+    if crate::executor::local().gui_mouse_message_traces.load(Ordering::Relaxed) >= 128 {
+        return;
+    }
+    let Some(mouse) = nt_user_callback::published_left_button_message(ssn, result, length, bytes)
+    else { return; };
+    let sequence = crate::executor::local().gui_mouse_message_traces.fetch_add(1, Ordering::Relaxed);
+    if sequence >= 128 { return; }
+    print_str(b"[gui-left-button-message] sequence=");
+    print_u64(sequence + 1);
+    print_str(b" pi/tid/badge/dispatch/ssn/hwnd/message/wparam/lparam/time/pt=");
+    print_u64(pi as u64);
+    print_str(b"/"); print_u64(tid);
+    print_str(b"/"); print_hex_u64(badge);
+    print_str(b"/"); print_u64(dispatch_id);
+    print_str(b"/"); print_hex_u64(ssn);
+    print_str(b"/"); print_hex_u64(mouse.hwnd);
+    print_str(b"/"); print_hex(mouse.message);
+    print_str(b"/"); print_hex_u64(mouse.wparam);
+    print_str(b"/"); print_hex_u64(mouse.lparam);
+    print_str(b"/"); print_u64(mouse.time as u64);
+    print_str(b"/"); print_hex(mouse.x as u32);
+    print_str(b"/"); print_hex(mouse.y as u32);
+    print_str(b" stage="); print_str(stage);
+    print_str(b"\n");
+}
+
 unsafe fn process_completed_user_callback_outer_dispatch(
     nt_handler: &mut ExecNtHandler,
     completion_pi: usize,
@@ -4396,6 +4428,7 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     use nt_user_callback::CompletedEffect;
     let mut copied_char_output = None;
     let mut copied_char_unit = None;
+    let mut copied_keyboard_output = None;
     let winlogon_completion = live_gui_caller_role(
         nt_handler, dispatch.logical_caller, completion_pi,
     ) == Some(nt_exe_image::HostedProcessRole::InteractiveLogon);
@@ -4487,6 +4520,17 @@ unsafe fn process_completed_user_callback_outer_dispatch(
             return CompletedEffect::Uncertain;
         }
         if output_len == win32k_glue::COMPLETED_MSG_SNAPSHOT_BYTES {
+            if let Some(context) = dispatch.dispatch_context {
+                observe_copied_left_button_message(
+                    dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                    &dispatch.arg_snapshot[..output_len], completion_pi, completion_tid,
+                    completion_badge, context.dispatch_id, b"retained",
+                );
+            }
+            copied_keyboard_output = nt_user_callback::published_keyboard_message(
+                dispatch.ssn, dispatch.status, dispatch.provider_output_len,
+                &dispatch.arg_snapshot[..output_len],
+            );
             copied_char_output = nt_user_callback::published_char_message(
                 dispatch.ssn, dispatch.status, dispatch.provider_output_len,
                 &dispatch.arg_snapshot[..output_len],
@@ -4620,6 +4664,13 @@ unsafe fn process_completed_user_callback_outer_dispatch(
         dispatch.ssn, dispatch.args, dispatch.status, dispatch.dispatch_return);
     // The entire parked completion has settled, including all staged outputs.
     // A provider result or a copied snapshot alone cannot arm the edit epoch.
+    if let (Some(caller), Some(message), Some(context)) = (
+        dispatch.logical_caller, copied_keyboard_output, dispatch.dispatch_context,
+    ) {
+        crate::gui_keyboard_trace::retained(
+            nt_handler, caller, context.dispatch_id, message,
+        );
+    }
     if let (Some(caller), Some(message), Some(context)) = (
         dispatch.logical_caller, copied_char_output, dispatch.dispatch_context,
     ) {
@@ -5918,7 +5969,20 @@ fn redrive_service_loop_global_work(nt_handler: &mut ExecNtHandler) -> Option<u3
         // An admitted IRP's return frees its lane for the next queued one; settle that here,
         // before the root can block, until no queued IRP can move (bounded per pass).
         for _ in 0..64 {
-            if driver_launch::redrive_queued_hosted_dispatches() == 0 { break; }
+            let candidates = driver_launch::queued_hosted_redrive_candidates();
+            let mut progressed = 0;
+            for id in candidates {
+                // An earlier provider callback can reenter and change a later PI. Read this
+                // generation before this candidate's callback, without retaining a PM borrow.
+                let generation = if root_service_gap_census::has_active_file_route_gap() {
+                    driver_launch::queued_hosted_redrive_origin_pi(id)
+                        .and_then(|pi| nt_handler.hosted_process_generation(pi))
+                } else { None };
+                if driver_launch::redrive_queued_hosted_candidate(id, generation) {
+                    progressed += 1;
+                }
+            }
+            if progressed == 0 { break; }
             FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);
             if !driver_launch::queued_hosted_admission_due() { break; }
         }
@@ -9153,8 +9217,10 @@ unsafe fn prepare_service_receive(
 ) -> bool {
     loop {
         match component_resume::prepare_receive(handler) {
-            component_resume::ReceivePreparation::Ready =>
-                return arm_root_receive(handler, ReceiveArm::Idle),
+            component_resume::ReceivePreparation::Ready => {
+                crate::section_pagein_work::refresh_published_read_wake();
+                return arm_root_receive(handler, ReceiveArm::Idle);
+            }
             component_resume::ReceivePreparation::PendingDelivery => {
                 let ticks = DELAY_TIMER_TICKS_PENDING.swap(0, Ordering::AcqRel);
                 if ticks == 0 { continue; }
@@ -9242,6 +9308,7 @@ pub(crate) unsafe fn root_work_ready_now(
                     .then_some(bits)),
         deferred_start: parked_turns::deferred_start_ready().then_some(0),
         queued_settlement: queued_settlement_ready(),
+        ps_exit_retry: kernel_provider_activation::process_exit_retry_ready_identity(),
     }
 }
 
@@ -15556,11 +15623,31 @@ impl StartPublishedOwner {
 unsafe fn pending_pnp_operation_transfer(
     nt_handler: &mut ExecNtHandler,
     transfer: PendingPnpOperationTransfer,
-) {
+) -> bool {
     let PendingPnpOperationTransfer {
         operation,
         reservation,
+        raw_start,
     } = transfer;
+    if let Some(raw_start) = raw_start {
+        let mut owner = Some(PendingPnpOperation {
+            operation, reservation, reply: None, raw_start: Some(raw_start),
+        });
+        let slot = match nt_handler.pending_pnp_operations.publish_from(reservation, &mut owner) {
+            Ok(slot) => slot,
+            Err(_) => {
+                let Some(owner) = owner else { return false };
+                nt_handler.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
+                    operation: owner.operation, reservation, raw_start: owner.raw_start,
+                });
+                return false;
+            }
+        };
+        return nt_handler.pending_pnp_operations.get_mut(slot)
+            .and_then(|pending| pending.raw_start.as_mut())
+            .and_then(|raw| raw.reply.as_mut())
+            .is_some_and(|reply| reply.publish_selector());
+    }
     let stolen = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
     assert_ne!(
         stolen, 0,
@@ -15575,9 +15662,10 @@ unsafe fn pending_pnp_operation_transfer(
     });
     nt_handler
         .pending_pnp_operations
-        .publish(reservation, PendingPnpOperation { operation, reservation, reply })
+        .publish(reservation, PendingPnpOperation { operation, reservation, reply, raw_start: None })
         .expect("reserved PnP continuation rejected its exact operation");
     reply_park.commit();
+    true
 }
 
 unsafe fn pending_driver_start_reply_owner(
@@ -15675,15 +15763,9 @@ fn record_pending_start_reply(
     nt_handler: &mut ExecNtHandler,
     request: nt_pnp_manager::StartDeviceRequestIdentity,
     status: u32,
-    delivered: bool,
+    raw_reply_cap: Option<u64>,
 ) -> bool {
-    match nt_handler
-        .pnp_start_device_calls
-        .record_reply(request, status, delivered)
-    {
-        Ok(()) => true,
-        Err(_) => false,
-    }
+    nt_handler.pnp_record_start_device_reply(request, status, true, raw_reply_cap).is_ok()
 }
 
 fn trace_pending_driver_start_wait(
@@ -15835,6 +15917,46 @@ unsafe fn trace_queued_callback_root_failure(
     sel4_rt::print_record(record.bytes());
 }
 
+/// One terminal notification refusal ends the loop, so this fixed-shape receipt is bounded
+/// without sampling. Both identities are complete or explicitly absent; no formatting buffer
+/// can silently truncate the claim, physical dispatch epoch, or Reply that refused credit.
+unsafe fn trace_queued_callback_notification_refusal(
+    stage: &'static [u8], current: &[QueuedCallbackSelector],
+) {
+    use crate::driver_launch::QueuedCallbackRootAction as Action;
+    let selected = crate::driver_launch::queued_callback_root_action();
+    let (kind, selector) = match selected {
+        Some(Action::NeedsChild(selector)) => (b"needs-child".as_slice(), Some(selector)),
+        Some(Action::ResumeRecordedStep(selector)) => (b"resume-step".as_slice(), Some(selector)),
+        Some(Action::RetryRestore(selector)) => (b"retry-restore".as_slice(), Some(selector)),
+        Some(Action::ServiceOwnedWait(selector)) => (b"service-owned-wait".as_slice(), Some(selector)),
+        None => (b"none".as_slice(), None),
+    };
+    let print_identity = |owner: Option<QueuedCallbackSelector>| {
+        match owner {
+            Some(owner) => {
+                print_str(b"present");
+                for word in owner.diagnostic_identity() {
+                    print_str(b"/");
+                    print_u64(word);
+                }
+            }
+            None => print_str(b"none"),
+        }
+    };
+    print_str(b"[queued-callback-notification-refusal] stage=");
+    print_str(stage);
+    print_str(b" depth=");
+    print_u64(current.len() as u64);
+    print_str(b" top=");
+    print_identity(current.last().copied());
+    print_str(b" selected-kind=");
+    print_str(kind);
+    print_str(b" selected=");
+    print_identity(selector);
+    print_str(b" identity=index/sequence/domain/cookie/head/item/lane/lane-gen/epoch/reply missing=explicit truncated=0\n");
+}
+
 /// Census totals of asynchronous callers held while their dispatch was in flight (#427).
 pub(crate) fn print_inflight_caller_census() {
     file_dispatch_handoff::print_inflight_caller_census();
@@ -15892,7 +16014,9 @@ unsafe fn hang_parked_root_add_device(
                     .hang_add_device_on_quarantined_connect()
                     .map(|(devnode, connect)| (alloc::string::String::new(),
                         alloc::string::String::from(devnode), connect)),
-                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => None,
+                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_)
+                | OwnedPendingPnpOperation::RawStartNoProvider
+                | OwnedPendingPnpOperation::RawStartUnroutable { .. } => None,
             }),
     };
     let Some((service, devnode, connect)) = hung else { return Ok(false) };
@@ -16479,7 +16603,9 @@ fn ready_flat_root_add_device(
                 RootAddDeviceOwner::PnpRebalance(pending.reservation),
                 batch.flat_root_add_device_readiness(),
             )),
-            OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => None,
+            OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_)
+                | OwnedPendingPnpOperation::RawStartNoProvider
+                | OwnedPendingPnpOperation::RawStartUnroutable { .. } => None,
         });
     nt_driver_start::select_add_device_row(driver_starts.chain(rebalances))
 }
@@ -16523,7 +16649,9 @@ fn print_root_add_device_owner(handler: &ExecNtHandler, owner: RootAddDeviceOwne
                 .and_then(|pending| match &pending.operation {
                     OwnedPendingPnpOperation::Rebalance(batch) =>
                         Some(batch.next_devnode_identity()),
-                    OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => None,
+                    OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_)
+                | OwnedPendingPnpOperation::RawStartNoProvider
+                | OwnedPendingPnpOperation::RawStartUnroutable { .. } => None,
                 }),
         ),
     };
@@ -16546,7 +16674,9 @@ fn root_add_device_still_parked(handler: &ExecNtHandler, owner: RootAddDeviceOwn
         RootAddDeviceOwner::PnpRebalance(reservation) => handler.pending_pnp_operations
             .get_exact(reservation).is_some_and(|pending| match &pending.operation {
                 OwnedPendingPnpOperation::Rebalance(batch) => batch.add_device_wait_stage(),
-                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => false,
+                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_)
+                | OwnedPendingPnpOperation::RawStartNoProvider
+                | OwnedPendingPnpOperation::RawStartUnroutable { .. } => false,
             }),
     }
 }
@@ -16573,7 +16703,9 @@ fn root_add_device_disposition(handler: &ExecNtHandler, owner: RootAddDeviceOwne
         RootAddDeviceOwner::PnpRebalance(reservation) => handler.pending_pnp_operations
             .get_exact(reservation).and_then(|pending| match &pending.operation {
                 OwnedPendingPnpOperation::Rebalance(batch) => batch.root_add_device_observation(),
-                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => None,
+                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_)
+                | OwnedPendingPnpOperation::RawStartNoProvider
+                | OwnedPendingPnpOperation::RawStartUnroutable { .. } => None,
             }),
     }
 }
@@ -16589,7 +16721,9 @@ fn root_add_device_needs_child_step(
             .get_exact(reservation).is_some_and(|pending| match &pending.operation {
                 OwnedPendingPnpOperation::Rebalance(batch) =>
                     batch.needs_add_device_child_step(),
-                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => false,
+                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_)
+                | OwnedPendingPnpOperation::RawStartNoProvider
+                | OwnedPendingPnpOperation::RawStartUnroutable { .. } => false,
             }),
     }
 }
@@ -16610,7 +16744,9 @@ unsafe fn fail_uncertain_root_add_device(
             .and_then(|pending| match &mut pending.operation {
                 OwnedPendingPnpOperation::Rebalance(batch) =>
                     batch.fail_uncertain_add_device().map(alloc::string::String::from),
-                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) => None,
+                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_)
+                | OwnedPendingPnpOperation::RawStartNoProvider
+                | OwnedPendingPnpOperation::RawStartUnroutable { .. } => None,
             }),
     };
     let Some(instance) = instance else { return false };
@@ -16938,7 +17074,9 @@ unsafe fn run_one_pending_add_device_child_step(
             .filter(|pending| pending.reservation == reservation)
             .and_then(|pending| match &mut pending.operation {
                 OwnedPendingPnpOperation::Rebalance(batch) => batch.take_add_device_refusal(),
-                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) =>
+                OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_)
+                | OwnedPendingPnpOperation::RawStartNoProvider
+                | OwnedPendingPnpOperation::RawStartUnroutable { .. } =>
                     None,
             });
         return Some(ParkedAddDeviceStep { owner, ran_child: false, refused_prerequisite });
@@ -17985,7 +18123,7 @@ unsafe fn pending_start_driver_load_redrive_all(nt_handler: &mut ExecNtHandler) 
                     progressed = progressed.saturating_add(1);
                 } else if reply.send_succeeded || reply.send_once(nt_handler, status) {
                     if request.is_none_or(|request|
-                        record_pending_start_reply(nt_handler, request, status, true))
+                        record_pending_start_reply(nt_handler, request, status, None))
                     {
                         nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::Vacant;
                     drop(buffer);
@@ -18298,68 +18436,170 @@ unsafe fn settle_pending_raw_start(
     slot: usize,
     progress: RawPdoStartProgress,
 ) -> u64 {
-    match progress {
-        RawPdoStartProgress::Awaiting => 0,
-        RawPdoStartProgress::NotEntered { request, status } => {
-            let mut pending = nt_handler.pending_pnp_operations.take(slot)
-                .expect("proven unentered raw START lost its continuation");
-            if let Some(request) = request {
-                let result = if status == 0 {
-                    nt_handler.pnp_start_device_calls.complete_protocol_without_start_irp(request, status)
-                } else {
-                    nt_handler.pnp_start_device_calls.complete_without_start_irp(request, status)
-                };
-                result.expect("unentered raw START lost its exact request");
-                if let Some(reply) = pending.reply.take() {
-                    let delivered = pending_driver_start_reply_owner(
-                        nt_handler, reply.reply_cap, reply.badge, status,
-                    );
-                    record_pending_start_reply(nt_handler, request, status, delivered);
-                    return 1;
-                }
-            }
-            assert!(pending.reply.is_none(), "raw START reply survived its request");
-            0
-        }
-        RawPdoStartProgress::Complete { request, receipt, status } => {
-            let mut pending = nt_handler.pending_pnp_operations.take(slot)
-                .expect("completed raw START lost its continuation");
-            if let Some(request) = request {
-                nt_handler.pnp_start_device_calls.complete_lifecycle(request, receipt, status)
-                    .expect("raw START lifecycle lost its exact request");
-                if let Some(reply) = pending.reply.take() {
-                    let delivered = pending_driver_start_reply_owner(
-                        nt_handler, reply.reply_cap, reply.badge, status,
-                    );
-                    record_pending_start_reply(nt_handler, request, status, delivered);
-                    return 1;
-                }
-            }
-            assert!(pending.reply.is_none(), "raw START reply survived its request");
-            0
-        }
-        RawPdoStartProgress::OwnershipLost { request, irp_id, status } => {
-            nt_handler.pnp_start_device_calls
-                .complete_ownership_lost(request, irp_id, None, status)
-                .expect("uncertain raw START lost its exact request");
-            let reply = nt_handler.pending_pnp_operations.get_mut(slot)
-                .and_then(|pending| pending.reply.take());
-            if let Some(reply) = reply {
-                let delivered = pending_driver_start_reply_owner(
-                    nt_handler, reply.reply_cap, reply.badge, status,
-                );
-                record_pending_start_reply(nt_handler, request, status, delivered);
-                return 1;
-            }
-            0
-        }
-        RawPdoStartProgress::Released => {
-            let pending = nt_handler.pending_pnp_operations.take(slot)
-                .expect("released raw START lost its continuation");
-            assert!(pending.reply.is_none(), "released raw START retained a caller Reply");
-            0
-        }
+    let Some(raw) = nt_handler.pending_pnp_operations.get_mut(slot)
+        .and_then(|pending| pending.raw_start.as_mut()) else { return 0 };
+    if raw.settlement.is_none() && !matches!(progress, RawPdoStartProgress::Awaiting) {
+        raw.settlement = Some(RawStartSettlement::Observed(progress));
     }
+    let Some(settlement) = raw.settlement.take() else { return 0 };
+    let settlement = match settlement {
+        RawStartSettlement::Observed(RawPdoStartProgress::Awaiting) => return 0,
+        RawStartSettlement::Observed(RawPdoStartProgress::NotEntered { request, status }) => {
+            let Some(request) = request else {
+                raw.settlement = Some(RawStartSettlement::Observed(
+                    RawPdoStartProgress::NotEntered { request: None, status },
+                ));
+                return 0;
+            };
+            let result = if status == 0 {
+                nt_handler.pnp_start_device_calls.complete_protocol_without_start_irp(request, status)
+            } else {
+                nt_handler.pnp_start_device_calls.complete_without_start_irp(request, status)
+            };
+            if result.is_err() {
+                nt_handler.pending_pnp_operations.get_mut(slot)
+                    .and_then(|pending| pending.raw_start.as_mut())
+                    .map(|raw| raw.settlement = Some(RawStartSettlement::Observed(
+                        RawPdoStartProgress::NotEntered { request: Some(request), status },
+                    )));
+                return 0;
+            }
+            RawStartSettlement::LedgerRecorded { request, status, ownership_lost: false }
+        }
+        RawStartSettlement::Observed(RawPdoStartProgress::Complete { request, receipt, status }) => {
+            let Some(request) = request else {
+                nt_handler.pending_pnp_operations.get_mut(slot)
+                    .and_then(|pending| pending.raw_start.as_mut())
+                    .map(|raw| raw.settlement = Some(RawStartSettlement::LateReceipt(receipt)));
+                return 0;
+            };
+            match nt_handler.pnp_start_device_calls
+                .complete_lifecycle_retaining(request, receipt, status)
+            {
+                Ok(()) => RawStartSettlement::LedgerRecorded {
+                    request, status, ownership_lost: false,
+                },
+                Err((_, receipt)) => {
+                    nt_handler.pending_pnp_operations.get_mut(slot)
+                        .and_then(|pending| pending.raw_start.as_mut())
+                        .map(|raw| raw.settlement = Some(RawStartSettlement::Observed(
+                            RawPdoStartProgress::Complete { request: Some(request), receipt, status },
+                        )));
+                    return 0;
+                }
+            }
+        }
+        RawStartSettlement::Observed(RawPdoStartProgress::OwnershipLost { request, irp_id, status }) => {
+            if nt_handler.pnp_start_device_calls
+                .complete_ownership_lost(request, irp_id, None, status).is_err()
+            {
+                nt_handler.pending_pnp_operations.get_mut(slot)
+                    .and_then(|pending| pending.raw_start.as_mut())
+                    .map(|raw| raw.settlement = Some(RawStartSettlement::Observed(
+                        RawPdoStartProgress::OwnershipLost { request, irp_id, status },
+                    )));
+                return 0;
+            }
+            RawStartSettlement::LedgerRecorded { request, status, ownership_lost: true }
+        }
+        RawStartSettlement::Observed(RawPdoStartProgress::Released) => {
+            let has_reply = nt_handler.pending_pnp_operations.get(slot)
+                .and_then(|pending| pending.raw_start.as_ref())
+                .is_some_and(|raw| raw.reply.is_some());
+            if !has_reply {
+                nt_handler.pending_pnp_operations.take(slot);
+            } else {
+                nt_handler.pending_pnp_operations.get_mut(slot)
+                    .and_then(|pending| pending.raw_start.as_mut())
+                    .map(|raw| raw.settlement = Some(RawStartSettlement::Observed(
+                        RawPdoStartProgress::Released,
+                    )));
+            }
+            return 0;
+        }
+        RawStartSettlement::LateReceipt(receipt) => {
+            nt_handler.pending_pnp_operations.get_mut(slot)
+                .and_then(|pending| pending.raw_start.as_mut())
+                .map(|raw| raw.settlement = Some(RawStartSettlement::LateReceipt(receipt)));
+            return 0;
+        }
+        recorded @ RawStartSettlement::LedgerRecorded { .. } => recorded,
+    };
+    let RawStartSettlement::LedgerRecorded { request, status, ownership_lost } = settlement
+        else { return 0 };
+    let reply = nt_handler.pending_pnp_operations.get_mut(slot)
+        .and_then(|pending| pending.raw_start.as_mut())
+        .and_then(|raw| raw.reply.take());
+    let Some(mut reply) = reply else {
+        if let Some(raw) = nt_handler.pending_pnp_operations.get_mut(slot)
+            .and_then(|pending| pending.raw_start.as_mut()) {
+            raw.settlement = Some(RawStartSettlement::LedgerRecorded {
+                request, status, ownership_lost,
+            });
+        }
+        return 0;
+    };
+    if reply.abandoned {
+        reply.retire_delivery();
+        let ledger_abandoned = nt_handler.pending_pnp_operations.get(slot)
+            .and_then(|pending| pending.raw_start.as_ref())
+            .is_some_and(|raw| raw.ledger_abandoned);
+        let ledger_abandoned = if ledger_abandoned {
+            true
+        } else if nt_handler.pnp_start_device_calls.abandon(request).is_ok() {
+            if let Some(raw) = nt_handler.pending_pnp_operations.get_mut(slot)
+                .and_then(|pending| pending.raw_start.as_mut()) {
+                raw.ledger_abandoned = true;
+            }
+            true
+        } else {
+            false
+        };
+        if !ledger_abandoned || (!reply.delivery_retired && !reply.send_succeeded) {
+            if let Some(raw) = nt_handler.pending_pnp_operations.get_mut(slot)
+                .and_then(|pending| pending.raw_start.as_mut()) {
+                raw.reply = Some(reply);
+                raw.settlement = Some(RawStartSettlement::LedgerRecorded {
+                    request, status, ownership_lost,
+                });
+            }
+            return 0;
+        }
+        if ownership_lost {
+            if let Some(raw) = nt_handler.pending_pnp_operations.get_mut(slot)
+                .and_then(|pending| pending.raw_start.as_mut()) {
+                raw.settlement = None;
+            }
+        } else {
+            nt_handler.pending_pnp_operations.take(slot);
+        }
+        return 0;
+    }
+    if !reply.send_succeeded {
+        let _ = reply.send_once(nt_handler, status);
+    }
+    let sent = reply.send_succeeded;
+    let reply_cap = reply.reply_cap;
+    if let Some(raw) = nt_handler.pending_pnp_operations.get_mut(slot)
+        .and_then(|pending| pending.raw_start.as_mut()) {
+        raw.reply = Some(reply);
+        raw.settlement = Some(RawStartSettlement::LedgerRecorded {
+            request, status, ownership_lost,
+        });
+    }
+    if !sent || !record_pending_start_reply(nt_handler, request, status, Some(reply_cap)) {
+        return 0;
+    }
+    if ownership_lost {
+        if let Some(raw) = nt_handler.pending_pnp_operations.get_mut(slot)
+            .and_then(|pending| pending.raw_start.as_mut()) {
+            raw.reply = None;
+            raw.settlement = None;
+        }
+    } else {
+        nt_handler.pending_pnp_operations.take(slot);
+    }
+    1
 }
 
 unsafe fn pending_pnp_operation_redrive_selected(
@@ -18379,6 +18619,13 @@ unsafe fn pending_pnp_operation_redrive_selected(
             let Some(pending) = nt_handler.pending_pnp_operations.get_mut(slot) else {
                 continue;
             };
+            if let Some(reply) = pending.raw_start.as_mut()
+                .and_then(|raw| raw.reply.as_mut())
+            {
+                if !reply.receive_detached {
+                    let _ = reply.publish_selector();
+                }
+            }
             if flat_root_add_device_permit {
                 match &mut pending.operation {
                     OwnedPendingPnpOperation::Rebalance(batch) =>
@@ -18394,11 +18641,20 @@ unsafe fn pending_pnp_operation_redrive_selected(
                                 OwnedPendingPnpOperationProgress::OwnershipLost(
                                     failure.status.raw() as u32),
                         },
-                    OwnedPendingPnpOperation::Removal(_) | OwnedPendingPnpOperation::RawStart(_) =>
-                        unreachable!("flat root AddDevice selected removal"),
+                    OwnedPendingPnpOperation::Removal(_)
+                    | OwnedPendingPnpOperation::RawStart(_)
+                    | OwnedPendingPnpOperation::RawStartNoProvider
+                    | OwnedPendingPnpOperation::RawStartUnroutable { .. } =>
+                        OwnedPendingPnpOperationProgress::AwaitingCompletion,
                 }
             } else {
-                pending.operation.drive_after_completion_pump(actions)
+                if pending.raw_start.as_ref()
+                    .is_some_and(|raw| raw.settlement.is_some())
+                {
+                    OwnedPendingPnpOperationProgress::RawStart(RawPdoStartProgress::Awaiting)
+                } else {
+                    pending.operation.drive_after_completion_pump(actions)
+                }
             }
         };
         match progress {
@@ -18880,6 +19136,7 @@ unsafe fn pump_hosted_io_and_redrive_driver_starts(
         },
         driver_launch::mounted_native_physical_irp_pending,
     );
+    let overlay_probe = crate::mounted_volume_ingress_probe::redrive_overlay_probe_retirement();
     if crate::config_manager_take_device_action_wake() {
         nt_handler.pnp_signal_pending_action();
     }
@@ -18910,6 +19167,7 @@ unsafe fn pump_hosted_io_and_redrive_driver_starts(
         .saturating_add(serviced)
         .saturating_add(native_blocks)
         .saturating_add(pumped)
+        .saturating_add(overlay_probe)
         .saturating_add(boot_launch)
         .saturating_add(driver_starts)
         .saturating_add(critical_children)
@@ -18968,7 +19226,10 @@ fn pending_driver_start_redrive_needed(nt_handler: &ExecNtHandler) -> bool {
                 nt_handler
                     .pending_pnp_operations
                     .get(slot)
-                    .is_some_and(|pending| pending.operation.needs_completion_redrive())
+                    .is_some_and(|pending| pending.operation.needs_completion_redrive()
+                        || pending.raw_start.as_ref().is_some_and(|raw|
+                            raw.settlement.as_ref().is_some_and(|settlement|
+                                !matches!(settlement, RawStartSettlement::LateReceipt(_)))))
             })
 }
 
@@ -19062,6 +19323,37 @@ pub(crate) unsafe fn pending_driver_start_abandon_thread(
         abandoned += 1;
     }
     for slot in 0..nt_handler.pending_pnp_operations.slot_count() {
+        let raw_request = nt_handler.pending_pnp_operations.get_mut(slot)
+            .and_then(|pending| {
+                let raw = pending.raw_start.as_mut()?;
+                let reply = raw.reply.as_mut()?;
+                if reply.tid != tid || reply.abandoned { return None; }
+                reply.retire_delivery();
+                let request = match raw.settlement.as_ref() {
+                    Some(RawStartSettlement::Observed(RawPdoStartProgress::NotEntered { request, .. }))
+                    | Some(RawStartSettlement::Observed(RawPdoStartProgress::Complete { request, .. })) => *request,
+                    Some(RawStartSettlement::Observed(RawPdoStartProgress::OwnershipLost { request, .. }))
+                    | Some(RawStartSettlement::LedgerRecorded { request, .. }) => Some(*request),
+                    _ => match &pending.operation {
+                        OwnedPendingPnpOperation::RawStart(start) => start.request_identity(),
+                        OwnedPendingPnpOperation::RawStartUnroutable { request, .. } => *request,
+                        _ => None,
+                    },
+                };
+                Some(request)
+            });
+        if let Some(request) = raw_request {
+            if let Some(request) = request {
+                if nt_handler.pnp_start_device_calls.abandon(request).is_ok() {
+                    if let Some(raw) = nt_handler.pending_pnp_operations.get_mut(slot)
+                        .and_then(|pending| pending.raw_start.as_mut()) {
+                        raw.ledger_abandoned = true;
+                    }
+                }
+            }
+            abandoned = abandoned.saturating_add(1);
+            continue;
+        }
         let matches = nt_handler
             .pending_pnp_operations
             .get(slot)
@@ -19074,16 +19366,17 @@ pub(crate) unsafe fn pending_driver_start_abandon_thread(
             let pending = nt_handler.pending_pnp_operations.get_mut(slot)
                 .expect("PnP operation owner disappeared during abandonment");
             let request = match &mut pending.operation {
-                OwnedPendingPnpOperation::RawStart(start) => start.abandon_request(),
-                OwnedPendingPnpOperation::Rebalance(_) | OwnedPendingPnpOperation::Removal(_) => None,
+                OwnedPendingPnpOperation::RawStart(start) => start.request_identity(),
+                OwnedPendingPnpOperation::RawStartUnroutable { request, .. } => *request,
+                OwnedPendingPnpOperation::Rebalance(_) | OwnedPendingPnpOperation::Removal(_)
+                | OwnedPendingPnpOperation::RawStartNoProvider => None,
             };
             let reply = pending.reply.take()
                 .expect("PnP operation reply disappeared during abandonment");
             (reply, request)
         };
         if let Some(request) = raw_request {
-            nt_handler.pnp_start_device_calls.abandon(request)
-                .expect("abandoned raw START reply lost its exact request");
+            let _ = nt_handler.pnp_start_device_calls.abandon(request);
         }
         let cap = reply.reply_cap;
         let cancelled = cancel_parked_reply_transport(cap);

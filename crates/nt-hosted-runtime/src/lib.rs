@@ -41,6 +41,10 @@ mod start_thread_call_timing;
 mod usercrit_owner_probe;
 pub use usercrit_owner_probe::UserCritOwnerWitness;
 mod root_gap_route;
+mod root_gap_file_rpc;
+pub use root_gap_file_rpc::{GapFileRpcDispatch, GapFileRpcEntry, GapFileRpcGroup,
+    GapFileRpcIdentity, GapFileRpcRefusal, GapFileRpcRoute, GapFileRpcSnapshot,
+    GapFileRpcTickets, GapFileRpcWallMarks, RootGapFileRpcLedger};
 mod setup_owner_census;
 mod setup_registry_write_receipt;
 mod installer_fault_receipt;
@@ -102,7 +106,9 @@ pub use root_service_gap::{CounterDelta, HotIoCost, HotProcessCost, HotProcessDe
     top_counter_deltas};
 pub use start_menu_phase::{OPEN_START_MENU_MESSAGE, StartMenuPhase, StartMenuPositionCompletion,
     StartMenuPositionEvent, StartMenuPositionObservation, StartMenuRequest,
-    StartMenuWindowIdentity, StartMenuWindowRoles, StartMenuPositionWindow};
+    StartMenuWindowIdentity, StartMenuWindowRoles, StartMenuPositionWindow,
+    StartMenuGeometry, StartMenuGeometryCall, StartMenuGeometryResult,
+    StartMenuGeometryReceipt, StartMenuGeometryRefusal, StartMenuGeometryTrace};
 pub use start_thread_call_timing::{CallToken, HandlerState, OpenCallObservation, OpenCallPhase, ReplyKey, ReplyReceipt, ReplyToPositionGap, SettledState,
     StartCallEnvelope, StartThreadCallTiming, TimingInterval, TimingIntervalKind, TimingRefusal,
     TimingSnapshot};
@@ -202,6 +208,7 @@ pub use hosted_irq_arena::{
     HostedIrqArenaToken, HostedIrqDispatchCommand, HostedIrqDispatchKind, HostedIrqDispatchPage,
     HostedIrqFaultKind, HostedIrqFaultRecord, HostedIrqGrantIdentity, HostedIrqLaneDirection,
     HostedIrqLaneIdentity, HostedIrqServiceCommand, HostedIrqServiceCursor,
+    HostedIrqReadyService, HostedIrqServiceContinuation,
     HostedIrqServiceKind, HostedIrqServicePage,
     HostedIrqIrpBank, HostedIrqIrpBankError, HostedIrqIrpBankMapper,
     HostedIrqIrpBankTransfer, HostedIrqIrpPoolPin, HostedIrqRootBankMapper,

@@ -428,6 +428,14 @@ impl RetryRefusalOwner {
 }
 
 impl HostedPumpRestore {
+    /// Copied diagnostic identity of the nested wait held by this continuation.
+    pub(super) fn nested_wait_identity(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {
+        match self {
+            Self::NestedAcknowledgedWait(pending) => Some(pending.wait),
+            _ => None,
+        }
+    }
+
     /// Bounded read-only receipt when a resumed queued callback returns an undrivable pump.
     /// The returned wait can differ from the wait whose ACK authorized this resume.
     pub(crate) fn trace_queued_callback_returned(&self, sequence: u64) {

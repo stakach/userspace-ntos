@@ -17,6 +17,10 @@ pub(super) mod resume;
 mod ps_callout;
 pub(crate) use ps_callout::{redrive as redrive_ps_callouts, retain as retain_ps_callout,
     settle as settle_ps_callout, PsCalloutState};
+pub(crate) use ps_callout::{prepare_process_exit, process_exit_membership_result,
+    observe_process_exit_membership, observe_process_exit_dispatch,
+    process_exit_returned, retire_process_exit,
+    process_exit_retry_ready_identity};
 #[path = "kernel_provider_source_work.rs"]
 mod source_work;
 pub(crate) use source_work::{park_resumed, pending_resumed_wait, selected_inline_source_wait, redrive_resumed_waits,

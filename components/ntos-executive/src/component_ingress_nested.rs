@@ -905,10 +905,12 @@ unsafe fn restore_stages(
     };
     let index = ticket.index;
     let rows = &mut *core::ptr::addr_of_mut!(PARENTS);
-    let parent = rows
-        .get_mut(index)
-        .and_then(Option::as_mut)
-        .ok_or(Error::Admission)?;
+    if index >= rows.len() { return Err(Error::Admission); }
+    // Keep the other rows disjoint from the parent under restore. A sampled Busy receipt may
+    // inspect them without aliasing the mutable physical owner being restored.
+    let (before, at_and_after) = rows.split_at_mut(index);
+    let (slot, after) = at_and_after.split_first_mut().ok_or(Error::Admission)?;
+    let parent = slot.as_mut().ok_or(Error::Admission)?;
     if !row_matches(ticket, parent) || parent.phase != ParentPhase::RestoreAttempt {
         return Err(Error::Admission);
     }
@@ -954,7 +956,9 @@ unsafe fn restore_stages(
             );
         if let Err(ref error) = restored {
             let census = lanes().nested_restore_census(scope);
-            trace_canonical_restore_refusal(scope_identity, reply, census, error);
+            trace_canonical_restore_refusal(scope_identity, reply, census, error,
+                before.iter().enumerate().chain(after.iter().enumerate()
+                    .map(|(offset, row)| (index + offset + 1, row))));
         }
         restored.map_err(|_| Error::Admission)?;
         parent.physical.canonical_restored()?;
@@ -994,9 +998,10 @@ unsafe fn restore_stages(
 
 /// Bounded observation of canonical restore refusals for an exact parent.
 /// The error and nested lane census are evidence only; neither may grant a retry.
-fn trace_canonical_restore_refusal<E>(
+fn trace_canonical_restore_refusal<'a, E>(
     scope: NestedExecutionIdentity, reply: u64, census: NestedRestoreCensus,
     error: &NestedExecutionError<E>,
+    other_rows: impl Iterator<Item = (usize, &'a Option<Parent>)>,
 ) {
     static COUNT: AtomicU64 = AtomicU64::new(0);
     let n = COUNT.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1027,6 +1032,12 @@ fn trace_canonical_restore_refusal<E>(
         crate::print_u64(value); print_str(b"/");
     }
     print_str(b"\n");
+    if matches!(error, NestedExecutionError::Busy) {
+        if let Some((lane, sequence, binding)) = newer {
+            trace_nested_restore_owner_in_rows(other_rows, lane, sequence,
+                Some(binding.reply_object));
+        }
+    }
 }
 
 /// Persist recovery authority before a fallible restore. A stack handle can then disappear
@@ -1747,30 +1758,83 @@ pub(crate) fn claim_refused(handle: &mut Option<ParkedParentHandle>) -> Option<N
     handle.take().map(ParkedParentHandle::into_ticket)
 }
 
+/// A copied newer-scope witness is diagnostic, never a restore ticket. Count all exact rows so
+/// a duplicate cannot be mistaken for a unique owner. The census Reply is optional only for
+/// the older receive-page caller, whose snapshot does not carry it.
+fn newer_scope_owner_snapshot<'a>(
+    rows: impl Iterator<Item = (usize, &'a Option<Parent>)>,
+    lane: nt_component_suspension::LaneHandle, sequence: u64, reply: Option<u64>,
+) -> (u64, Option<(usize, &'a Parent)>) {
+    let mut count = 0u64;
+    let mut selected = None;
+    for (index, row) in rows {
+        let Some(row) = row.as_ref() else { continue };
+        let Some(scope) = row.scope.as_ref().map(NestedExecutionScope::identity) else { continue };
+        if scope.sequence() != sequence || scope.dispatch().lane() != lane
+            || reply.is_some_and(|reply| row.reply != reply)
+            || row.route != scope.route() || row.dispatch != scope.dispatch()
+            || !row.physical.held() || row.physical.route() != row.route
+        { continue; }
+        count = count.saturating_add(1);
+        selected = (count == 1).then_some((index, row));
+    }
+    (count, selected)
+}
+
+fn trace_nested_restore_owner_in_rows<'a>(
+    rows: impl Iterator<Item = (usize, &'a Option<Parent>)>,
+    lane: nt_component_suspension::LaneHandle, sequence: u64, reply: Option<u64>,
+) {
+    use core::fmt::Write as _;
+    let (count, selected) = newer_scope_owner_snapshot(rows, lane, sequence, reply);
+    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    if let Some((index, owner)) = selected {
+        let _ = writeln!(record,
+            "[receive-restore-owner] scope={sequence} lane={lane:?} expected-reply={reply:?} matches=1 row={index}/{} route={} dispatch-epoch={} reply={} phase={:?} root-queued={} child-work={} receive={} claimed={} source-ioctl={}",
+            owner.generation, owner.route.badge(), owner.dispatch.epoch(), owner.reply,
+            owner.phase, owner.root_queued, owner.child_work_retained, owner.receive_child,
+            owner.claimed_receive.is_some(), owner.source_ioctl.is_some());
+        sel4_rt::print_record(if record.overflowed() {
+            b"[receive-restore-owner] record-overflow\n"
+        } else { record.bytes() });
+        if reply.is_some() {
+            let ticket = NestedRestoreTicket { index, generation: owner.generation,
+                identity: owner.scope.as_ref().expect("matched scope").identity() };
+            let facts = pending_ticket_refusal_snapshot(ticket, Some(owner));
+            let service = crate::driver_launch::with_service_continuations(|services| [
+                u64::from(services.awaiting(ticket)),
+                u64::from(services.intercepted(ticket)),
+                u64::from(services.drivable().any(|key| key == ticket)),
+                u64::from(services.drivable_tails().any(|key| key == ticket)),
+                u64::from(services.settled(ticket)),
+            ]);
+            print_str(b"[receive-restore-owner-select] index/gen/phase/step/held/claimed/child/root-queued/service-await/intercept/drive/tail/settled=");
+            for value in [index as u64, owner.generation,
+                facts.map_or(0, |facts| facts[0]), facts.map_or(0, |facts| facts[1]),
+                facts.map_or(0, |facts| facts[2]), facts.map_or(0, |facts| facts[3]),
+                facts.map_or(0, |facts| facts[4]), facts.map_or(0, |facts| facts[5]),
+                service[0], service[1], service[2], service[3], service[4]] {
+                print_str(b"/"); crate::print_u64(value);
+            }
+            print_str(b"\n");
+        }
+    } else {
+        let _ = writeln!(record,
+            "[receive-restore-owner] scope={sequence} lane={lane:?} expected-reply={reply:?} matches={count} row={}",
+            if count == 0 { "absent" } else { "ambiguous" });
+        sel4_rt::print_record(if record.overflowed() {
+            b"[receive-restore-owner] record-overflow\n"
+        } else { record.bytes() });
+    }
+}
+
 /// Name the live row behind a blocked older restore without driving either owner.
 pub(crate) unsafe fn trace_nested_restore_owner(
     lane: nt_component_suspension::LaneHandle,
     sequence: u64,
 ) {
-    use core::fmt::Write as _;
-    let rows = &*core::ptr::addr_of!(PARENTS);
-    let mut record = nt_printf::record::RecordBuffer::<384>::new();
-    if let Some((index, owner)) = rows.iter().enumerate().find_map(|(index, row)| {
-        let row = row.as_ref()?;
-        let scope = row.scope.as_ref()?.identity();
-        (scope.sequence() == sequence && scope.dispatch().lane() == lane)
-            .then_some((index, row))
-    }) {
-        let _ = writeln!(record,
-            "[receive-restore-owner] scope={sequence} lane={lane:?} row={index}/{} dispatch-epoch={} reply={} phase={:?} root-queued={} child-work={} receive={} claimed={} source-ioctl={}",
-            owner.generation, owner.dispatch.epoch(), owner.reply, owner.phase,
-            owner.root_queued, owner.child_work_retained, owner.receive_child,
-            owner.claimed_receive.is_some(), owner.source_ioctl.is_some());
-    } else {
-        let _ = writeln!(record,
-            "[receive-restore-owner] scope={sequence} lane={lane:?} row=absent");
-    }
-    sel4_rt::print_record(record.bytes());
+    trace_nested_restore_owner_in_rows((&*core::ptr::addr_of!(PARENTS)).iter().enumerate(),
+        lane, sequence, None);
 }
 
 /// An ordinary row has no source-IOCTL or claimed Receive owner of its own.

@@ -19,6 +19,7 @@ pub(crate) enum ChildVspacePublicationObservation {
 
 static PNP_START_RESULT_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_START_FAILURE_TRACE_N: AtomicU64 = AtomicU64::new(0);
+static PNP_RAW_START_RESULT_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_START_LOOKUP_CONTEXT_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_DEVICE_STATUS_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PNP_DEVICE_STATUS_FAILURE_TRACE_N: AtomicU64 = AtomicU64::new(0);
@@ -19558,15 +19559,25 @@ impl ExecNtHandler {
         identity: nt_pnp_manager::StartDeviceRequestIdentity,
         status: u32,
         delivered: bool,
+        raw_reply_cap: Option<u64>,
     ) -> Result<(), nt_pnp_manager::StartDeviceLedgerError> {
         let result = self.pnp_start_device_calls.record_reply(identity, status, delivered);
+        // An old terminal row cannot authenticate this raw Reply if its record was refused.
+        if raw_reply_cap.is_some() && result.is_err() {
+            return result;
+        }
         // The terminal row is indexed by the manager-minted request identity. Never infer an
         // instance from the currently scheduled process when a pending START finally replies.
         if let Some(row) = self.pnp_start_device_calls.terminal_by_identity(identity) {
             let n = PNP_START_RESULT_TRACE_N.fetch_add(1, Ordering::Relaxed);
             let failure = row.status() != 0 || !delivered;
             let failure_n = failure.then(|| PNP_START_FAILURE_TRACE_N.fetch_add(1, Ordering::Relaxed));
-            if n < 32 || (n < 8192 && n % 128 == 0) || failure_n.is_some_and(|n| n < 32) {
+            let raw_sample = raw_reply_cap.is_some_and(|_| {
+                PNP_RAW_START_RESULT_TRACE_N.fetch_add(1, Ordering::Relaxed) < 32
+            });
+            if raw_sample || n < 32 || (n < 8192 && n % 128 == 0)
+                || failure_n.is_some_and(|n| n < 32)
+            {
                 print_str(b"[pnp-start-result] call=");
                 print_u64(identity.sequence());
                 print_str(b" instance=");
@@ -19592,6 +19603,14 @@ impl ExecNtHandler {
                 print_hex_u64(status as u64);
                 print_str(b" delivered=");
                 print_u64(delivered as u64);
+                if let Some(reply_cap) = raw_reply_cap {
+                    print_str(b" reply-cap=");
+                    print_u64(reply_cap);
+                }
+                if let Some(receipt) = row.lifecycle_receipt() {
+                    print_str(b" canonical-irp=");
+                    print_hex_u64(receipt.dispatch().canonical_irp_id);
+                }
                 print_str(b"\n");
             }
         }
@@ -19795,58 +19814,75 @@ impl ExecNtHandler {
             Ok(reservation) => reservation,
             Err(_) => return self.pnp_complete_start_without_irp(request, STATUS_INSUFFICIENT_RESOURCES),
         };
+        let Some(reply) = PendingStartSyscallReply::before_native(self, reservation.slot()) else {
+            let _ = self.pending_pnp_operations.cancel(reservation);
+            return self.pnp_complete_start_without_irp(request, STATUS_INSUFFICIENT_RESOURCES);
+        };
+        // The pending ledger path and physical Reply owner are established before the raw PDO
+        // provider can mutate PnP state or dispatch its canonical START IRP.
+        if self.pnp_start_device_calls.mark_pending(request).is_err() {
+            self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
+                operation: OwnedPendingPnpOperation::RawStartNoProvider,
+                reservation,
+                raw_start: Some(PendingRawStart {
+                    reply: Some(reply),
+                    ledger_abandoned: false,
+                    settlement: Some(RawStartSettlement::Observed(RawPdoStartProgress::NotEntered {
+                        request: Some(request), status: STATUS_INSUFFICIENT_RESOURCES,
+                    })),
+                }),
+            });
+            return nt_status::NtStatus::PENDING.raw() as u32;
+        }
         let (pdo, owner) = match driver_launch::prepare_hosted_raw_pdo_start_for_instance(instance) {
             Ok(prepared) => prepared,
             Err(status) => {
-                self.pending_pnp_operations.cancel(reservation)
-                    .expect("unentered raw START lost its reservation");
-                return self.pnp_complete_start_without_irp(request, status.raw() as u32);
+                self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
+                    operation: OwnedPendingPnpOperation::RawStartNoProvider,
+                    reservation,
+                    raw_start: Some(PendingRawStart {
+                        reply: Some(reply),
+                        ledger_abandoned: false,
+                        settlement: Some(RawStartSettlement::Observed(RawPdoStartProgress::NotEntered {
+                            request: Some(request), status: status.raw() as u32,
+                        })),
+                    }),
+                });
+                return nt_status::NtStatus::PENDING.raw() as u32;
             }
         };
-        let provider_irp = owner.direct_provider_irp()
-            .expect("prepared raw START lost its canonical provider IRP");
+        let Some(provider_irp) = owner.direct_provider_irp() else {
+            self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
+                operation: OwnedPendingPnpOperation::RawStartUnroutable {
+                    owner: Some(owner), request: Some(request),
+                },
+                reservation,
+                raw_start: Some(PendingRawStart {
+                    reply: Some(reply), settlement: None, ledger_abandoned: false,
+                }),
+            });
+            return nt_status::NtStatus::PENDING.raw() as u32;
+        };
         let mut start = match driver_launch::begin_hosted_raw_pdo_start_dispatch(pdo, provider_irp) {
-            Ok(token) => OwnedHostedRawPdoStart::new(pdo, owner, token, request),
+            Ok(token) => OwnedHostedRawPdoStart::new(pdo, owner, provider_irp, token, request),
             Err(status) => OwnedHostedRawPdoStart::without_token(
-                pdo, owner, request, status.raw() as u32,
+                pdo, owner, provider_irp, request, status.raw() as u32,
             ),
         };
-        match start.drive(PnpDeviceActions::of(&self.pnp_freeze)) {
-            RawPdoStartProgress::Awaiting => {
-                self.pnp_start_device_calls.mark_pending(request)
-                    .expect("parked raw START request lost its synchronous owner");
-                self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
-                    operation: OwnedPendingPnpOperation::RawStart(start),
-                    reservation,
-                });
-                nt_status::NtStatus::PENDING.raw() as u32
-            }
-            RawPdoStartProgress::NotEntered { request: ended, status } => {
-                self.pending_pnp_operations.cancel(reservation)
-                    .expect("proven unentered raw START lost its reservation");
-                assert_eq!(ended, Some(request), "raw START lost its exact request");
-                self.pnp_complete_start_without_irp(request, status)
-            }
-            RawPdoStartProgress::Complete { request: ended, receipt, status } => {
-                self.pending_pnp_operations.cancel(reservation)
-                    .expect("completed raw START lost its reservation");
-                assert_eq!(ended, Some(request), "raw START completed another request");
-                self.pnp_complete_start_lifecycle(request, receipt, status)
-            }
-            RawPdoStartProgress::OwnershipLost { request: lost, irp_id, status } => {
-                assert_eq!(lost, request, "uncertain raw START lost its exact request");
-                self.pnp_complete_start_ownership_lost(request, irp_id, None, status);
-                self.pending_pnp_operations.publish(reservation, PendingPnpOperation {
-                    operation: OwnedPendingPnpOperation::RawStart(start),
-                    reservation,
-                    reply: None,
-                }).expect("uncertain raw START lost its retained provider owner");
-                status
-            }
-            RawPdoStartProgress::Released => {
-                unreachable!("a new raw START cannot release before its first decision")
-            }
-        }
+        let progress = start.drive(PnpDeviceActions::of(&self.pnp_freeze));
+        self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
+            operation: OwnedPendingPnpOperation::RawStart(start),
+            reservation,
+            raw_start: Some(PendingRawStart {
+                reply: Some(reply),
+                ledger_abandoned: false,
+                settlement: match progress {
+                    RawPdoStartProgress::Awaiting => None,
+                    terminal => Some(RawStartSettlement::Observed(terminal)),
+                },
+            }),
+        });
+        nt_status::NtStatus::PENDING.raw() as u32
     }
 
     /// The slot is made visible as Reserved before native entry. A nested StartDevice cannot
@@ -20251,6 +20287,7 @@ impl ExecNtHandler {
                 self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                     operation: OwnedPendingPnpOperation::Rebalance(batch),
                     reservation,
+                    raw_start: None,
                 });
                 nt_status::NtStatus::PENDING.raw() as u32
             }
@@ -20273,6 +20310,7 @@ impl ExecNtHandler {
                             operation: OwnedPendingPnpOperation::Rebalance(batch),
                             reservation,
                             reply: None,
+                            raw_start: None,
                         },
                     )
                     .expect("indeterminate PnP rebalance rejected its barrier owner");
@@ -20333,6 +20371,7 @@ impl ExecNtHandler {
                 self.pending_pnp_operation_transfer = Some(PendingPnpOperationTransfer {
                     operation: OwnedPendingPnpOperation::Removal(removal),
                     reservation,
+                    raw_start: None,
                 });
                 nt_status::NtStatus::PENDING.raw() as u32
             }
@@ -20355,6 +20394,7 @@ impl ExecNtHandler {
                             operation: OwnedPendingPnpOperation::Removal(removal),
                             reservation,
                             reply: None,
+                            raw_start: None,
                         },
                     )
                     .expect("indeterminate PnP removal rejected its barrier owner");
@@ -26804,19 +26844,22 @@ impl ExecNtHandler {
         )
     }
 
-    pub(crate) fn remove_process_win32_job_membership(
+    /// Preserve the job callout's physical pre-entry receipt for Ps exit. `None` means the
+    /// process has no job, so no Win32 provider effect was attempted. A returned dispatch
+    /// still needs its completion/status classified by the exact Ps exit owner.
+    pub(crate) fn remove_process_win32_job_membership_observed(
         &mut self,
         pid: nt_process::ProcessId,
         w32process: u64,
-    ) -> Result<(), u32> {
-        let Some(job) = self.pm.process_job(pid) else {
-            return Ok(());
-        };
-        self.dispatch_win32_job_callout(
-            job,
-            win32k_subsystem::PS_W32_JOB_CONTROL_REMOVE_PROCESS,
+    ) -> Result<Option<win32k_glue::Win32kDispatchEvidence>, u32> {
+        let Some(job) = self.pm.process_job(pid) else { return Ok(None) };
+        let callouts = registered_win32_callouts_for_manager(&mut self.pm)?;
+        if callouts.job_callout == 0 { return Err(STATUS_DEVICE_NOT_READY); }
+        Ok(Some(unsafe { win32k_glue::win32k_dispatch_job_remove_observed(
+            job as u64,
+            win32k_subsystem::PS_W32_JOB_CONTROL_REMOVE_PROCESS as u64,
             w32process,
-        )
+        ) }))
     }
 
     fn drain_job_destructions(&mut self) {
@@ -29033,14 +29076,24 @@ impl ExecNtHandler {
         input: &[u8],
         output: &mut [u8],
     ) -> Result<(i32, u64, u64), u32> {
+        let caller = self.hosted_file_native_caller()?;
+        let origin = self.hosted_process_generation(self.pi)
+            .zip(self.pm_pid_for_pi(self.pi))
+            .filter(|(generation, pid)| *generation != 0
+                && *pid == caller.original_thread().process_id())
+            .map(|(process_generation, process_id)| driver_launch::FileRpcOrigin {
+                process_index: self.pi, process_generation, process_id,
+                file_id: route.file_id, device_id: route.device_id,
+            });
         let (status, information, pending_irp_id, _) =
-            driver_launch::dispatch_hosted_file_read_write_irp_result_exact(
+            driver_launch::dispatch_hosted_file_read_write_irp_result_exact_with_origin(
                 route.file_id,
                 major,
-                self.hosted_file_native_caller()?,
+                caller,
                 parameters,
                 input,
                 output,
+                origin,
             )?;
         if driver_launch::device_id_by_name("\\Device\\NamedPipe") == Some(route.device_id) {
             NPFS_ROUTED_IRPS.fetch_add(1, Ordering::Relaxed);
