@@ -19187,50 +19187,29 @@ unsafe fn keyed_release_wake_one(handler: &mut ExecNtHandler, rendezvous: nt_use
 }
 
 unsafe fn keyed_wait_wake_due(handler: &mut ExecNtHandler, now: nt_time::TimeSnapshot) -> u64 {
-    let mut woken = 0;
-    for slot in 0..keyed_waiter_len() {
-        let Some(record) = keyed_waiter_record(slot) else { continue; };
-        if record.owner.phase() == KeyedWaitReplyPhase::ObjectReferencePending {
-            let _ = keyed_wait_reconcile_object_slot(handler, slot, false, now.monotonic_100ns);
-            continue;
-        }
-        if record.owner.phase() == KeyedWaitReplyPhase::SendAcknowledged {
-            let _ = keyed_wait_reconcile_acknowledged_slot(
-                handler, slot, false, now.monotonic_100ns);
-            continue;
-        }
-        if matches!(record.owner.phase(), KeyedWaitReplyPhase::CancelAcknowledged
-            | KeyedWaitReplyPhase::PrivateDeleteReady
-            | KeyedWaitReplyPhase::PrivateDeleted
-            | KeyedWaitReplyPhase::PrivateRetypeEntered
-            | KeyedWaitReplyPhase::PrivateRetypeUncertain)
-        {
-            if now.monotonic_100ns >= record.reconcile_at_100ns {
-                let _ = keyed_wait_cancel_slot(handler, slot, false);
-            }
-            continue;
-        }
-        if record.owner.phase() == KeyedWaitReplyPhase::Parked
-            && record.deadline.is_due(now)
-            && keyed_wait_send_slot(handler, slot, false, 0x102)
-        {
-            woken += 1;
-        }
-    }
-    woken
+    keyed_wait_wake_due_side(handler, now, false)
 }
 
 unsafe fn keyed_release_wait_wake_due(handler: &mut ExecNtHandler, now: nt_time::TimeSnapshot) -> u64 {
+    keyed_wait_wake_due_side(handler, now, true)
+}
+
+unsafe fn keyed_wait_wake_due_side(
+    handler: &mut ExecNtHandler, now: nt_time::TimeSnapshot, release_side: bool,
+) -> u64 {
     let mut woken = 0;
-    for slot in 0..keyed_release_waiter_len() {
-        let Some(record) = keyed_release_waiter_record(slot) else { continue; };
+    let len = if release_side { keyed_release_waiter_len() } else { keyed_waiter_len() };
+    for slot in 0..len {
+        let record = if release_side { keyed_release_waiter_record(slot) }
+            else { keyed_waiter_record(slot) };
+        let Some(record) = record else { continue; };
         if record.owner.phase() == KeyedWaitReplyPhase::ObjectReferencePending {
-            let _ = keyed_wait_reconcile_object_slot(handler, slot, true, now.monotonic_100ns);
+            let _ = keyed_wait_reconcile_object_slot(handler, slot, release_side, now.monotonic_100ns);
             continue;
         }
         if record.owner.phase() == KeyedWaitReplyPhase::SendAcknowledged {
             let _ = keyed_wait_reconcile_acknowledged_slot(
-                handler, slot, true, now.monotonic_100ns);
+                handler, slot, release_side, now.monotonic_100ns);
             continue;
         }
         if matches!(record.owner.phase(), KeyedWaitReplyPhase::CancelAcknowledged
@@ -19240,13 +19219,13 @@ unsafe fn keyed_release_wait_wake_due(handler: &mut ExecNtHandler, now: nt_time:
             | KeyedWaitReplyPhase::PrivateRetypeUncertain)
         {
             if now.monotonic_100ns >= record.reconcile_at_100ns {
-                let _ = keyed_wait_cancel_slot(handler, slot, true);
+                let _ = keyed_wait_cancel_slot(handler, slot, release_side);
             }
             continue;
         }
         if record.owner.phase() == KeyedWaitReplyPhase::Parked
             && record.deadline.is_due(now)
-            && keyed_wait_send_slot(handler, slot, true, 0x102)
+            && keyed_wait_send_slot(handler, slot, release_side, 0x102)
         {
             woken += 1;
         }

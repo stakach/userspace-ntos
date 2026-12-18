@@ -78,6 +78,7 @@ fn checked_object_release_refusal_retries_without_replaying_freed_reply() {
         "unsafe fn keyed_release_wake_one(",
         "unsafe fn keyed_wait_wake_due(",
         "unsafe fn keyed_release_wait_wake_due(",
+        "unsafe fn keyed_wait_wake_due_side(",
         "unsafe fn keyed_wait_cancel_retry_later(",
         "unsafe fn keyed_wait_cancel_slot(",
     ] {
