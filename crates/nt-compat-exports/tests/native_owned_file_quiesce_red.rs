@@ -30,7 +30,9 @@ fn production_function(source: &'static str, signature: &str) -> &'static str {
 #[test]
 fn committed_owned_file_work_vetoes_terminal_quiescence_before_redrive() {
     let parked = production_function(FLOW, "pub(super) unsafe fn mark_wait_parked(");
-    assert!(parked.contains("defer_quiesce_for_root_continuations("));
+    assert!(parked.contains("quiesce_if_all_live_parked("));
+    let gate = production_function(FLOW, "pub(super) unsafe fn quiesce_if_all_live_parked(");
+    assert!(gate.contains("defer_quiesce_for_root_continuations("));
     let handoff = production_function(TAIL, "pub(super) unsafe fn syscall_tail(");
     let published = handoff.find("if let Some(published) = sc.published_file_io.take()")
         .expect("published File owner handoff");
@@ -63,6 +65,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static OWNED: AtomicBool = AtomicBool::new(false);
 static PARKED_TURN: AtomicBool = AtomicBool::new(false);
+static QUEUED_TURN: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CALLBACK: AtomicBool = AtomicBool::new(false);
 static INITIAL_REPLY: AtomicBool = AtomicBool::new(false);
 static OWNED_FILE_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
 static INITIAL_REPLY_QUIESCE_DEFER_TRACE: AtomicUsize = AtomicUsize::new(0);
@@ -70,7 +74,7 @@ static INITIAL_REPLY_QUIESCE_DEFER_TRACE: AtomicUsize = AtomicUsize::new(0);
 struct Turns { add_device_exclusive: bool, queued_callback_exclusive: bool }
 fn parked_turn_snapshot() -> Turns {
     Turns { add_device_exclusive: PARKED_TURN.load(Ordering::Relaxed),
-        queued_callback_exclusive: false }
+        queued_callback_exclusive: QUEUED_TURN.load(Ordering::Relaxed) }
 }
 mod exec_handler {
     pub mod initial_thread_creation {
@@ -80,7 +84,10 @@ mod exec_handler {
     }
 }
 fn print_str(_: &[u8]) {}
-fn defer_quiesce_for_active_user_callbacks(_: &[u8]) -> bool { false }
+fn defer_quiesce_for_active_user_callbacks(_: &[u8]) -> bool {
+    ACTIVE_CALLBACK.load(Ordering::Relaxed)
+}
+fn keyed_wait_reconciliation_outstanding() -> bool { false }
 fn pending_owned_file_work_outstanding() -> bool { OWNED.load(Ordering::Relaxed) }
 
 /* PRODUCTION_GATE */
@@ -97,7 +104,15 @@ fn only_exact_owned_work_or_an_existing_root_owner_defers() {
     PARKED_TURN.store(true, Ordering::Relaxed);
     assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
     PARKED_TURN.store(false, Ordering::Relaxed);
+    QUEUED_TURN.store(true, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    QUEUED_TURN.store(false, Ordering::Relaxed);
     INITIAL_REPLY.store(true, Ordering::Relaxed);
     assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    INITIAL_REPLY.store(false, Ordering::Relaxed);
+    ACTIVE_CALLBACK.store(true, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    ACTIVE_CALLBACK.store(false, Ordering::Relaxed);
+    assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"));
 }
 "#;
