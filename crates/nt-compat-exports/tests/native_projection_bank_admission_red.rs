@@ -4,6 +4,11 @@
 use std::process::Command;
 
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+const UPPER: &str = include_str!("../../../components/ntos-executive/src/hosted_upper_filter_add_device.rs");
+const ADD_DEVICE: &str = include_str!("../../../components/ntos-executive/src/hosted_add_device_continuation.rs");
+const PREPARATION: &str = include_str!("../../../components/ntos-executive/src/hosted_add_device_continuation/preparation.rs");
+const LEASES: &str = include_str!("../../nt-user-host/src/durable_context_lease.rs");
+const OWNER_TABLE: &str = include_str!("../../nt-user-host/src/retained_owner_table.rs");
 
 fn item<'a>(source: &'a str, marker: &str) -> &'a str {
     let start = source.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
@@ -46,8 +51,39 @@ fn actual_projection_preparation_refuses_before_overwriting_retained_bank() {
         fixture.push_str(statement(DRIVER, &format!("pub const {name}:")));
         fixture.push('\n');
     }
-    fixture.push_str(item(DRIVER, "unsafe fn prepare_device_projection_control_for_instance("));
+    fixture.push_str("extern crate alloc;\nmod retained_owner_table {\n");
+    fixture.push_str(OWNER_TABLE);
+    fixture.push_str("\n}\nmod durable_context_lease {\n");
+    fixture.push_str(LEASES);
+    fixture.push_str("\n}\n");
+    fixture.push_str(&item(DRIVER, "unsafe fn retained_hosted_irp_bank_owner(")
+        .replacen("retained_hosted_irp_bank_owner(", "actual_retained_hosted_irp_bank_owner(", 1));
     fixture.push('\n');
+    let prepare = item(DRIVER, "unsafe fn prepare_device_projection_control_for_instance(");
+    let call_tail = if prepare[..prepare.find('{').unwrap()].contains("ProjectionBankAuthority") {
+        fixture.push_str(item(DRIVER, "enum ProjectionBankAuthority"));
+        fixture.push('\n');
+        let implementation = if DRIVER.contains("impl ProjectionBankAuthority") {
+            "impl ProjectionBankAuthority"
+        } else {
+            "impl<'a> ProjectionBankAuthority"
+        };
+        fixture.push_str(item(DRIVER, implementation));
+        fixture.push('\n');
+        ", authority"
+    } else {
+        // The old preparation takes no authority. Execute the same real function
+        // with the old signature, so the owned-bank controls genuinely fail.
+        fixture.push_str("enum ProjectionBankAuthority<'a> { Independent, AddDevice(&'a hosted_add_device_continuation::AddDeviceBanks), Rollback(&'a hosted_add_device_rollback::Reservation) }\n");
+        ""
+    };
+    fixture.push_str(prepare);
+    fixture.push('\n');
+    fixture.push_str(&format!(
+        "fn prepare_with(authority: ProjectionBankAuthority<'_>) -> Result<(spawn_hosts::PumpChannel, u64), nt_status::NtStatus> {{\n\
+         let projection = hosted_upper_filter_projection::PreparedUpperFilterProjection {{ lower_stack_size: 3, lower_object: 0x4000, lower_type: 4, lower_flags: 5, lower_characteristics: 6 }};\n\
+         unsafe {{ prepare_device_projection_control_for_instance(INSTANCE, 0x3000, 0x10, 0x5000, 0x6000, false, Some(projection){call_tail}) }}\n}}\n"
+    ));
     fixture.push_str(CASES);
 
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
@@ -112,7 +148,7 @@ static ROUTE_EXISTS: AtomicBool = AtomicBool::new(true);
 static WINDOW_EXISTS: AtomicBool = AtomicBool::new(true);
 static READINESS: AtomicU64 = AtomicU64::new(0);
 static ADMISSION_QUERIES: AtomicU64 = AtomicU64::new(0);
-static BANK_OWNER: AtomicU64 = AtomicU64::new(0);
+
 static BANK_QUERIES: AtomicU64 = AtomicU64::new(0);
 static WRITES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
@@ -122,11 +158,21 @@ static WRITES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
     exec_shared_va: u64, map_cap_bank: MapCapBank,
 }
 fn instance(index: usize) -> Option<DriverInstance> {
-    (index == INSTANCE).then_some(DriverInstance { fault_ep: 9, pml4: PML4,
-        reply_cap: REPLY, tcb: TCB, exec_shared_va: SHARED, map_cap_bank: MapCapBank { owner: 8 } })
+    match index {
+        INSTANCE => Some(DriverInstance { fault_ep: 9, pml4: PML4,
+            reply_cap: REPLY, tcb: TCB, exec_shared_va: SHARED, map_cap_bank: MapCapBank { owner: 8 } }),
+        DEPENDENT if DEPENDENT_LIVE.load(Ordering::SeqCst) => Some(DriverInstance {
+            fault_ep: 10, pml4: PML4 + 1, reply_cap: REPLY + 1,
+            tcb: TCB + 1, exec_shared_va: DEPENDENT_BANK, map_cap_bank: MapCapBank { owner: 9 } }),
+        _ => None,
+    }
 }
 fn instance_domain_identity(inst: DriverInstance) -> Option<u64> {
-    (inst.tcb == TCB && inst.pml4 == PML4).then_some(DOMAIN)
+    match (inst.tcb, inst.pml4) {
+        (TCB, PML4) => Some(DOMAIN),
+        (tcb, pml4) if tcb == TCB + 1 && pml4 == PML4 + 1 => Some(DEPENDENT_DOMAIN),
+        _ => None,
+    }
 }
 struct ExecVaWindow { code_va: u64 }
 impl ExecVaWindow {
@@ -188,14 +234,82 @@ mod hosted_upper_filter_projection {
         pub lower_flags: u32, pub lower_characteristics: u32,
     }
 }
+// Minimal native adapter shapes. The canonical lease table and actual bank-owner
+// lookup are compiled below; the exact ticket's generation is never inferred
+// from the numeric bank or transfer ID.
+const DEPENDENT: usize = 17;
+const DEPENDENT_BANK: u64 = 0x9000;
+const DEPENDENT_DOMAIN: u64 = 1099511627795;
+static DEPENDENT_LIVE: AtomicBool = AtomicBool::new(true);
+struct ActiveHostedIrpTransfer {
+    shared_va: u64, secondary_shared_va: Option<u64>, transfer_id: u64,
+    source_instance: usize, source_domain: Option<u64>,
+}
+type ActiveHostedIrpTransferTicket = retained_owner_table::RetainedOwnerTicket<(u64, u64, usize)>;
+type ActiveHostedIrpTransferLeases =
+    durable_context_lease::DurableContextLeases<(u64, u64, usize), ActiveHostedIrpTransfer>;
+static mut ACTIVE_HOSTED_IRP_TRANSFERS: Option<ActiveHostedIrpTransferLeases> = None;
+struct SuspendedActiveHostedIrpTransfer { ticket: ActiveHostedIrpTransferTicket }
+mod hosted_add_device_continuation {
+    use super::*;
+    pub(super) struct AddDeviceBanks { pub ticket: Option<SuspendedActiveHostedIrpTransfer> }
+    impl AddDeviceBanks {
+        pub(super) unsafe fn authorizes_projection(&self, index: usize, sh: u64) -> bool {
+            self.ticket.as_ref().is_some_and(|ticket| {
+                ticket.ticket.key().2 == index && ticket.ticket.key().0 == sh
+                && owned_transfer(ticket, sh)
+            })
+        }
+    }
+}
+mod hosted_add_device_rollback {
+    use super::*;
+    pub(super) struct Reservation {
+        pub target: usize, pub domain: u64, pub preparing: bool,
+        pub ticket: Option<SuspendedActiveHostedIrpTransfer>,
+    }
+    pub(super) unsafe fn authorizes_projection(owner: &Reservation, index: usize, sh: u64) -> bool {
+        owner.preparing && owner.target == index
+            && instance(index).and_then(instance_domain_identity) == Some(owner.domain)
+            && owner.ticket.as_ref().is_some_and(|ticket| owned_transfer(ticket, sh))
+    }
+}
+unsafe fn owned_transfer(retained: &SuspendedActiveHostedIrpTransfer, sh: u64) -> bool {
+    let Some(transfers) = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS)).as_ref() else {
+        return false;
+    };
+    let Some(entry) = transfers.get(retained.ticket) else { return false; };
+    transfers.active_ticket().is_none()
+        && retained.ticket.key() == (entry.shared_va, entry.transfer_id, entry.source_instance)
+        && instance(entry.source_instance).and_then(instance_domain_identity) == entry.source_domain
+        && (entry.shared_va == sh || entry.secondary_shared_va == Some(sh))
+}
+fn retain_bank(primary: u64, secondary: Option<u64>, source_instance: usize)
+    -> ActiveHostedIrpTransferTicket {
+    unsafe {
+        let transfers = (*core::ptr::addr_of_mut!(ACTIVE_HOSTED_IRP_TRANSFERS)).as_mut().unwrap();
+        let reservation = transfers.reserve().unwrap();
+        let row = ActiveHostedIrpTransfer { shared_va: primary, secondary_shared_va: secondary,
+            transfer_id: 7, source_instance,
+            source_domain: instance(source_instance).and_then(instance_domain_identity) };
+        transfers.retain_exclusive_by(reservation, (primary, 7, source_instance), row,
+            |held| held.shared_va == primary || held.secondary_shared_va == Some(primary)
+                || secondary.is_some_and(|bank|
+                    held.shared_va == bank || held.secondary_shared_va == Some(bank)))
+            .map_err(|(error, _)| error).unwrap()
+    }
+}
+fn retire_bank(ticket: ActiveHostedIrpTransferTicket) {
+    unsafe {
+        (*core::ptr::addr_of_mut!(ACTIVE_HOSTED_IRP_TRANSFERS))
+            .as_mut().unwrap().retire(ticket).unwrap();
+    }
+}
 fn retained_hosted_irp_bank_owner(sh: u64) -> Option<(u64, u64, usize)> {
     assert_eq!(sh, SHARED, "test exact physical shared bank, not component identity alone");
     assert!(WRITES.lock().unwrap().is_empty(), "bank proof precedes shared writes");
     BANK_QUERIES.fetch_add(1, Ordering::SeqCst);
-    match BANK_OWNER.load(Ordering::SeqCst) {
-        bank if bank == sh => Some((bank, 7, INSTANCE)),
-        _ => None,
-    }
+    unsafe { actual_retained_hosted_irp_bank_owner(sh) }
 }
 fn retained_hosted_irp_bank_conflicts(sh: u64) -> bool {
     retained_hosted_irp_bank_owner(sh).is_some()
@@ -212,16 +326,13 @@ fn reset() {
     WINDOW_EXISTS.store(true, Ordering::SeqCst);
     READINESS.store(0, Ordering::SeqCst);
     ADMISSION_QUERIES.store(0, Ordering::SeqCst);
-    BANK_OWNER.store(0, Ordering::SeqCst);
+    DEPENDENT_LIVE.store(true, Ordering::SeqCst);
+    unsafe { *core::ptr::addr_of_mut!(ACTIVE_HOSTED_IRP_TRANSFERS)
+        = Some(ActiveHostedIrpTransferLeases::new()); }
     BANK_QUERIES.store(0, Ordering::SeqCst);
 }
 fn prepare() -> Result<(spawn_hosts::PumpChannel, u64), nt_status::NtStatus> {
-    let projection = hosted_upper_filter_projection::PreparedUpperFilterProjection {
-        lower_stack_size: 3, lower_object: 0x4000, lower_type: 4, lower_flags: 5,
-        lower_characteristics: 6,
-    };
-    unsafe { prepare_device_projection_control_for_instance(INSTANCE, 0x3000, 0x10,
-        0x5000, 0x6000, false, Some(projection)) }
+    prepare_with(ProjectionBankAuthority::Independent)
 }
 fn no_writes() {
     assert!(WRITES.lock().unwrap().is_empty(), "refusal must preserve the retained bank bytes");
@@ -260,7 +371,7 @@ fn physical_query_refusal_cannot_publish_the_projection() {
 
 #[test]
 fn retained_start_irp_bank_blocks_otherwise_ready_route() {
-    reset(); BANK_OWNER.store(SHARED, Ordering::SeqCst);
+    reset(); let _irp = retain_bank(SHARED, None, INSTANCE);
     let outcome = prepare();
     no_writes();
     assert_eq!(outcome.unwrap_err(), NtStatus::DEVICE_BUSY);
@@ -277,7 +388,7 @@ fn missing_exec_window_has_no_effect_on_shared_bank() {
 
 #[test]
 fn ready_route_with_unrelated_bank_owner_publishes_exact_request_and_channel() {
-    reset(); BANK_OWNER.store(SHARED + 0x1000, Ordering::SeqCst);
+    reset(); let _other = retain_bank(SHARED + 0x1000, None, INSTANCE);
     let (channel, shared) = prepare().unwrap();
     assert_eq!(channel.ingress_route, Some(TARGET));
     assert_eq!(channel.physical_domain, Some(DOMAIN));
@@ -299,4 +410,142 @@ fn ready_route_with_unrelated_bank_owner_publishes_exact_request_and_channel() {
         (SHARED + SH_REQ_INFO, 0),
     ]);
 }
+
+fn own_banks(ticket: ActiveHostedIrpTransferTicket) -> hosted_add_device_continuation::AddDeviceBanks {
+    hosted_add_device_continuation::AddDeviceBanks {
+        ticket: Some(SuspendedActiveHostedIrpTransfer { ticket }),
+    }
+}
+fn rollback(ticket: ActiveHostedIrpTransferTicket) -> hosted_add_device_rollback::Reservation {
+    hosted_add_device_rollback::Reservation {
+        target: INSTANCE, domain: DOMAIN, preparing: true,
+        ticket: Some(SuspendedActiveHostedIrpTransfer { ticket }),
+    }
+}
+
+#[test]
+fn upper_filter_own_unbound_bank_authorizes_projection() {
+    reset();
+    let ticket = retain_bank(SHARED, None, INSTANCE);
+    let banks = own_banks(ticket);
+    let (channel, sh) = prepare_with(ProjectionBankAuthority::AddDevice(&banks)).unwrap();
+    assert_eq!((channel.ingress_route, sh), (Some(TARGET), SHARED));
+    assert_eq!(WRITES.lock().unwrap().len(), 9);
+}
+
+#[test]
+fn rollback_own_primary_and_secondary_banks_authorize_exact_target() {
+    for (primary, secondary, source) in [
+        (SHARED, None, INSTANCE),
+        (DEPENDENT_BANK, Some(SHARED), DEPENDENT),
+    ] {
+        reset();
+        let ticket = retain_bank(primary, secondary, source);
+        let owner = rollback(ticket);
+        let (channel, sh) = prepare_with(ProjectionBankAuthority::Rollback(&owner)).unwrap();
+        assert_eq!((channel.ingress_route, sh), (Some(TARGET), SHARED));
+        assert_eq!(WRITES.lock().unwrap().len(), 9);
+    }
+}
+
+#[test]
+fn stale_generation_cannot_authorize_reused_bank_or_missing_row() {
+    for reused in [false, true] {
+        reset();
+        let stale = retain_bank(SHARED, None, INSTANCE);
+        retire_bank(stale);
+        if reused { let _new = retain_bank(SHARED, None, INSTANCE); }
+        let banks = own_banks(stale);
+        let result = prepare_with(ProjectionBankAuthority::AddDevice(&banks));
+        no_writes();
+        assert!(result.is_err());
+
+        let owner = rollback(stale);
+        let result = prepare_with(ProjectionBankAuthority::Rollback(&owner));
+        no_writes();
+        assert!(result.is_err());
+    }
+}
+
+#[test]
+fn foreign_unbound_lease_does_not_grant_own_bank_authority() {
+    reset();
+    let _foreign_conflict = retain_bank(SHARED, None, INSTANCE);
+    let other = retain_bank(DEPENDENT_BANK, None, DEPENDENT);
+    let banks = own_banks(other);
+    assert!(prepare_with(ProjectionBankAuthority::AddDevice(&banks)).is_err());
+    no_writes();
+
+    let owner = rollback(other);
+    assert!(prepare_with(ProjectionBankAuthority::Rollback(&owner)).is_err());
+    no_writes();
+}
+
+#[test]
+fn upper_filter_cannot_use_a_secondary_owned_by_another_source() {
+    reset();
+    let other = retain_bank(DEPENDENT_BANK, Some(SHARED), DEPENDENT);
+    let banks = own_banks(other);
+    assert!(prepare_with(ProjectionBankAuthority::AddDevice(&banks)).is_err());
+    no_writes();
+}
+
+#[test]
+fn rollback_wrong_target_phase_domain_or_dead_source_refuses_without_write() {
+    reset();
+    let ticket = retain_bank(DEPENDENT_BANK, Some(SHARED), DEPENDENT);
+    let mut owner = rollback(ticket);
+    owner.target = DEPENDENT;
+    assert!(prepare_with(ProjectionBankAuthority::Rollback(&owner)).is_err());
+    no_writes();
+    owner.target = INSTANCE;
+    owner.domain = DEPENDENT_DOMAIN;
+    assert!(prepare_with(ProjectionBankAuthority::Rollback(&owner)).is_err());
+    no_writes();
+    owner.domain = DOMAIN;
+    owner.preparing = false;
+    assert!(prepare_with(ProjectionBankAuthority::Rollback(&owner)).is_err());
+    no_writes();
+    owner.preparing = true;
+    DEPENDENT_LIVE.store(false, Ordering::SeqCst);
+    assert!(prepare_with(ProjectionBankAuthority::Rollback(&owner)).is_err());
+    no_writes();
+}
 "#;
+
+
+fn call_arguments<'a>(source: &'a str, marker: &str) -> &'a str {
+    let start = source.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
+    let open = start + source[start..].find('(').unwrap();
+    let mut depth = 0;
+    for (offset, byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 { return &source[open..=open + offset]; }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated {marker}")
+}
+
+#[test]
+fn all_three_add_device_projection_call_sites_carry_exact_bank_authority() {
+    let upper_pdo = call_arguments(UPPER, "dispatch_pdo_projection_progress(");
+    let upper_alias = call_arguments(UPPER, "dispatch_class_lower_alias_progress(");
+    let rollback_pdo = call_arguments(PREPARATION, "dispatch_pdo_projection_progress(");
+    for call in [upper_pdo, upper_alias] {
+        assert!(call.contains("ProjectionBankAuthority::AddDevice(") && call.contains("&active.banks"),
+            "upper-filter projection must carry its retained AddDeviceBanks: {call}");
+    }
+    assert!(rollback_pdo.contains("ProjectionBankAuthority::Rollback("),
+        "typed AddDevice projection must carry the rollback-owned bank: {rollback_pdo}");
+    for marker in ["unsafe fn dispatch_pdo_projection_progress(", "unsafe fn dispatch_class_lower_alias_progress("] {
+        let function = item(ADD_DEVICE, marker);
+        assert!(function[..function.find('{').unwrap()].contains("ProjectionBankAuthority"));
+        let call = call_arguments(function, "prepare_device_projection_control_for_instance(");
+        assert!(call.contains("bank_authority"), "exact authority must reach shared-write preparation");
+    }
+}
