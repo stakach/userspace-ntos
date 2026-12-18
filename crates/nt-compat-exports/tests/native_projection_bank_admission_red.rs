@@ -49,7 +49,10 @@ fn actual_projection_preparation_refuses_before_overwriting_retained_bank() {
     let mut fixture = SUPPORT
         .replace("ACTUAL_ADD_DEVICE_PROJECTION", item(ADD_DEVICE, "pub(super) unsafe fn authorizes_projection("))
         .replace("ACTUAL_BANK_AUTHORITY", item(ADD_DEVICE, "pub(super) unsafe fn add_device_bank_authorizes("))
-        .replace("ACTUAL_ROLLBACK_PROJECTION", item(ROLLBACK, "pub(super) unsafe fn authorizes_projection("));
+        .replace("ACTUAL_ROLLBACK_PROJECTION", item(ROLLBACK, "pub(super) unsafe fn authorizes_projection("))
+        .replace("ACTUAL_DXG_AUTHORITY", item(ROLLBACK, "pub(super) struct DxgProjectionAuthority"))
+        .replace("ACTUAL_DXG_CAPTURE", item(ROLLBACK, "pub(super) unsafe fn capture_dxg_projection_authority("))
+        .replace("ACTUAL_DXG_CHECK", item(ROLLBACK, "pub(super) unsafe fn authorizes_dxg_projection("));
     for name in ["SH_DRVOBJ", "SH_REQ_MAJOR", "SH_REQ_MINOR", "SH_REQ_FSCTL", "SH_REQ_INLEN",
         "SH_REQ_OUTLEN", "SH_REQ_FILEID", "SH_REQ_STATUS", "SH_REQ_INFO", "FSD_DISPATCH_LABEL"]
     {
@@ -286,6 +289,42 @@ type ActiveHostedIrpTransferLeases =
     durable_context_lease::DurableContextLeases<(u64, u64, usize), ActiveHostedIrpTransfer>;
 static mut ACTIVE_HOSTED_IRP_TRANSFERS: Option<ActiveHostedIrpTransferLeases> = None;
 struct SuspendedActiveHostedIrpTransfer { ticket: ActiveHostedIrpTransferTicket }
+type HostedDomainIdentity = u64;
+
+mod nt_io_manager {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct DeviceId(pub u64);
+    impl DeviceId {
+        pub fn raw(self) -> u64 { self.0 }
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostedDevicePointerRegistration {
+        pub manager: u64,
+        pub sequence: u64,
+        pub domain: u64,
+        pub address: u64,
+        pub device: DeviceId,
+    }
+    impl HostedDevicePointerRegistration {
+        pub fn address(self) -> u64 { self.address }
+        pub fn device_id(self) -> DeviceId { self.device }
+    }
+}
+use nt_io_manager::HostedDevicePointerRegistration;
+const PROVIDER_PDO: HostedDevicePointerRegistration = HostedDevicePointerRegistration {
+    manager: 1, sequence: 5, domain: DEPENDENT_DOMAIN,
+    address: 0x11000, device: nt_io_manager::DeviceId(91),
+};
+static PDO_REGISTRATION: Mutex<Option<HostedDevicePointerRegistration>> = Mutex::new(None);
+struct FixtureIoManager;
+impl FixtureIoManager {
+    fn hosted_device_pointer_registration(&mut self, domain: u64, address: u64)
+        -> Option<HostedDevicePointerRegistration> {
+        (*PDO_REGISTRATION.lock().unwrap())
+            .filter(|pdo| pdo.domain == domain && pdo.address == address)
+    }
+}
+fn io_manager_mut() -> FixtureIoManager { FixtureIoManager }
 mod hosted_add_device_continuation {
     use super::*;
     pub(super) struct AddDeviceBanks { pub ticket: Option<SuspendedActiveHostedIrpTransfer> }
@@ -308,31 +347,19 @@ mod hosted_add_device_rollback {
         pub domain: u64,
         pub registry_shared: u64,
         pub provider_registry_shared: Option<u64>,
+        pub dispatch_context_held: bool,
+        pub pdo_registration: Option<HostedDevicePointerRegistration>,
+        pub pdo: u64,
+        pub pdo_id: u64,
     }
     static mut OWNERS: Vec<Owner> = Vec::new();
     pub(super) unsafe fn owners() -> &'static mut Vec<Owner> {
         &mut *core::ptr::addr_of_mut!(OWNERS)
     }
     ACTUAL_ROLLBACK_PROJECTION
-    // Stub only the rollback row's active callback proof, backed by the actual
-    // generation-qualified transfer table. Production authority dispatch and
-    // preparation are extracted by the outer fixture.
-    pub(super) struct DxgProjectionAuthority {
-        pub provider: usize, pub provider_domain: u64, pub source: usize, pub source_domain: u64,
-        pub dispatching: bool, pub held: bool, pub pdo_generation: u64, pub live_pdo_generation: u64,
-        pub ticket: SuspendedActiveHostedIrpTransfer,
-    }
-    pub(super) unsafe fn authorizes_dxg_projection(
-        authority: &DxgProjectionAuthority, index: usize, sh: u64,
-    ) -> bool {
-        authority.dispatching && authority.held && authority.pdo_generation != 0
-            && authority.pdo_generation == authority.live_pdo_generation
-            && authority.source == index
-            && instance(index).and_then(instance_domain_identity) == Some(authority.source_domain)
-            && instance(authority.provider).and_then(instance_domain_identity) == Some(authority.provider_domain)
-            && authority.ticket.ticket.key().2 == index && authority.ticket.ticket.key().0 == sh
-            && hosted_add_device_continuation::add_device_bank_authorizes(&authority.ticket, index, index, sh)
-    }
+    ACTUAL_DXG_AUTHORITY
+    ACTUAL_DXG_CAPTURE
+    ACTUAL_DXG_CHECK
 }
 fn retain_bank(primary: u64, secondary: Option<u64>, source_instance: usize)
     -> ActiveHostedIrpTransferTicket {
@@ -385,6 +412,7 @@ fn reset() {
     TARGET_SHARED.store(SHARED, Ordering::SeqCst);
     TARGET_FAULTED.store(false, Ordering::SeqCst);
     unsafe { hosted_add_device_rollback::owners().clear(); }
+    *PDO_REGISTRATION.lock().unwrap() = None;
     unsafe { *core::ptr::addr_of_mut!(ACTIVE_HOSTED_IRP_TRANSFERS)
         = Some(ActiveHostedIrpTransferLeases::new()); }
     BANK_QUERIES.store(0, Ordering::SeqCst);
@@ -488,6 +516,7 @@ fn rollback(ticket: ActiveHostedIrpTransferTicket) -> hosted_add_device_rollback
             driver_id: if source == INSTANCE { DRIVER_ID } else { DEPENDENT_DRIVER_ID },
             instance: INSTANCE, domain: DOMAIN, registry_shared: primary,
             provider_registry_shared: secondary,
+            dispatch_context_held: false, pdo_registration: None, pdo: 0, pdo_id: 0,
         });
         Reservation(id)
     }
@@ -660,14 +689,26 @@ fn actual_rollback_authority_requires_current_source_target_and_exact_bank() {
     assert!(attempt().is_err()); no_writes();
 }
 
-fn dxg_callback(ticket: ActiveHostedIrpTransferTicket)
-    -> hosted_add_device_rollback::DxgProjectionAuthority {
-    hosted_add_device_rollback::DxgProjectionAuthority {
-        provider: DEPENDENT, provider_domain: DEPENDENT_DOMAIN,
-        source: INSTANCE, source_domain: DOMAIN, dispatching: true, held: true,
-        pdo_generation: 5, live_pdo_generation: 5,
-        ticket: SuspendedActiveHostedIrpTransfer { ticket },
-    }
+use hosted_add_device_rollback::{DxgProjectionAuthority, Reservation, Phase};
+
+fn dxg_row(ticket: ActiveHostedIrpTransferTicket) -> Reservation {
+    let owner = rollback(ticket);
+    let row = rollback_row(&owner);
+    row.instance = DEPENDENT;
+    row.domain = DEPENDENT_DOMAIN;
+    row.phase = Phase::Dispatching;
+    row.dispatch_context_held = true;
+    row.pdo_registration = Some(PROVIDER_PDO);
+    row.pdo = PROVIDER_PDO.address;
+    row.pdo_id = PROVIDER_PDO.device.0;
+    *PDO_REGISTRATION.lock().unwrap() = Some(PROVIDER_PDO);
+    owner
+}
+
+fn capture_dxg() -> Option<DxgProjectionAuthority> {
+    unsafe { hosted_add_device_rollback::capture_dxg_projection_authority(
+        DEPENDENT, DEPENDENT_DOMAIN, PROVIDER_PDO, INSTANCE, DOMAIN,
+    ) }
 }
 
 #[test]
@@ -676,7 +717,8 @@ fn dxg_add_device_callback_uses_its_own_dependent_primary_bank() {
     // The callback's target is the dependent driver's primary bank. The active
     // rollback remains the provider's transaction and owns both physical pages.
     let ticket = retain_bank(SHARED, Some(DEPENDENT_BANK), INSTANCE);
-    let authority = dxg_callback(ticket);
+    let _owner = dxg_row(ticket);
+    let authority = capture_dxg().unwrap();
     let (channel, sh) = prepare_dxg(&authority).unwrap();
     assert_eq!((channel.ingress_route, sh), (Some(TARGET), SHARED));
     assert_eq!(WRITES.lock().unwrap().len(), 9);
@@ -687,9 +729,18 @@ fn stale_dxg_callback_cannot_publish_into_reused_or_absent_primary_bank() {
     for reuse in [false, true] {
         reset();
         let stale = retain_bank(SHARED, Some(DEPENDENT_BANK), INSTANCE);
+        let owner = dxg_row(stale);
+        let authority = capture_dxg().unwrap();
         retire_bank(stale);
-        if reuse { let _new = retain_bank(SHARED, Some(DEPENDENT_BANK), INSTANCE); }
-        let authority = dxg_callback(stale);
+        if reuse {
+            let replacement = retain_bank(SHARED, Some(DEPENDENT_BANK), INSTANCE);
+            rollback_row(&owner).bank_ticket = Some(SuspendedActiveHostedIrpTransfer {
+                ticket: replacement,
+            });
+            assert!(capture_dxg().is_some(), "replacement may capture its own authority");
+        } else {
+            assert!(capture_dxg().is_none());
+        }
         assert!(prepare_dxg(&authority).is_err());
         no_writes();
     }
@@ -699,34 +750,97 @@ fn stale_dxg_callback_cannot_publish_into_reused_or_absent_primary_bank() {
 fn dxg_callback_requires_active_provider_target_and_exact_pdo_generation() {
     reset();
     let ticket = retain_bank(SHARED, Some(DEPENDENT_BANK), INSTANCE);
-    let mut authority = dxg_callback(ticket);
-    authority.dispatching = false;
-    assert!(prepare_dxg(&authority).is_err()); no_writes();
-    authority.dispatching = true;
-    authority.held = false;
-    assert!(prepare_dxg(&authority).is_err()); no_writes();
-    authority.held = true;
-    authority.live_pdo_generation += 1;
-    assert!(prepare_dxg(&authority).is_err()); no_writes();
-    authority.live_pdo_generation = authority.pdo_generation;
-    authority.source = DEPENDENT;
-    assert!(prepare_dxg(&authority).is_err()); no_writes();
-    authority.source = INSTANCE;
-    authority.source_domain = DEPENDENT_DOMAIN;
-    assert!(prepare_dxg(&authority).is_err()); no_writes();
-    authority.source_domain = DOMAIN;
-    authority.provider_domain = DOMAIN;
-    assert!(prepare_dxg(&authority).is_err()); no_writes();
-    authority.provider_domain = DEPENDENT_DOMAIN;
+    let owner = dxg_row(ticket);
+    let authority = capture_dxg().unwrap();
+    let refused = || {
+        assert!(capture_dxg().is_none());
+        assert!(prepare_dxg(&authority).is_err());
+        no_writes();
+    };
+
+    rollback_row(&owner).phase = Phase::Preparing;
+    refused();
+    rollback_row(&owner).phase = Phase::Dispatching;
+    rollback_row(&owner).dispatch_context_held = false;
+    refused();
+    rollback_row(&owner).dispatch_context_held = true;
+
+    let new_pdo = HostedDevicePointerRegistration {
+        sequence: PROVIDER_PDO.sequence + 1, ..PROVIDER_PDO
+    };
+    *PDO_REGISTRATION.lock().unwrap() = Some(new_pdo);
+    refused();
+    rollback_row(&owner).pdo_registration = Some(new_pdo);
+    refused();
+    *PDO_REGISTRATION.lock().unwrap() = Some(PROVIDER_PDO);
+    rollback_row(&owner).pdo_registration = Some(PROVIDER_PDO);
+    rollback_row(&owner).pdo_id += 1;
+    refused();
+    rollback_row(&owner).pdo_id = PROVIDER_PDO.device.0;
+    rollback_row(&owner).pdo += 0x1000;
+    refused();
+    rollback_row(&owner).pdo = PROVIDER_PDO.address;
+
+    rollback_row(&owner).driver_id = DEPENDENT_DRIVER_ID;
+    refused();
+    rollback_row(&owner).driver_id = DRIVER_ID;
+    TARGET_DOMAIN.store(DOMAIN + 10, Ordering::SeqCst);
+    refused();
+    TARGET_DOMAIN.store(DOMAIN, Ordering::SeqCst);
+    DEPENDENT_CURRENT_DOMAIN.store(DEPENDENT_DOMAIN + 10, Ordering::SeqCst);
+    refused();
+    DEPENDENT_CURRENT_DOMAIN.store(DEPENDENT_DOMAIN, Ordering::SeqCst);
+    DEPENDENT_SHARED.store(DEPENDENT_BANK + 0x1000, Ordering::SeqCst);
+    refused();
+    DEPENDENT_SHARED.store(DEPENDENT_BANK, Ordering::SeqCst);
+    rollback_row(&owner).provider_registry_shared = Some(SHARED);
+    refused();
+    rollback_row(&owner).provider_registry_shared = Some(DEPENDENT_BANK);
+    DEPENDENT_FAULTED.store(true, Ordering::SeqCst);
+    refused();
+    DEPENDENT_FAULTED.store(false, Ordering::SeqCst);
     DEPENDENT_LIVE.store(false, Ordering::SeqCst);
-    assert!(prepare_dxg(&authority).is_err()); no_writes();
+    refused();
 }
 
 #[test]
 fn dxg_callback_cannot_use_an_unrelated_or_secondary_ticket() {
     reset();
     let foreign = retain_bank(DEPENDENT_BANK, Some(SHARED), DEPENDENT);
-    let authority = dxg_callback(foreign);
+    let _owner = dxg_row(foreign);
+    assert!(capture_dxg().is_none());
+    no_writes();
+    reset();
+    let primary_only = retain_bank(SHARED, None, INSTANCE);
+    let owner = dxg_row(primary_only);
+    rollback_row(&owner).provider_registry_shared = Some(DEPENDENT_BANK);
+    assert!(capture_dxg().is_none(), "provider page must actually be retained");
+    no_writes();
+}
+
+#[test]
+fn dxg_callback_requires_unique_active_attempt_and_current_attempt_id() {
+    reset();
+    let ticket = retain_bank(SHARED, Some(DEPENDENT_BANK), INSTANCE);
+    let first = dxg_row(ticket);
+    let second = dxg_row(ticket);
+    assert!(capture_dxg().is_none(), "ambiguous provider PDO owner");
+    rollback_row(&second).phase = Phase::Preparing;
+    let authority = capture_dxg().unwrap();
+    rollback_row(&first).id += 10;
+    assert!(capture_dxg().is_some());
+    assert!(prepare_dxg(&authority).is_err(), "old attempt id must refuse");
+    no_writes();
+}
+
+#[test]
+fn dxg_callback_refuses_if_own_bank_is_still_bound_after_capture() {
+    reset();
+    let ticket = retain_bank(SHARED, Some(DEPENDENT_BANK), INSTANCE);
+    let _owner = dxg_row(ticket);
+    let authority = capture_dxg().unwrap();
+    bind_bank(ticket);
+    assert!(capture_dxg().is_none());
     assert!(prepare_dxg(&authority).is_err());
     no_writes();
 }
@@ -774,6 +888,11 @@ fn all_three_add_device_projection_call_sites_carry_exact_bank_authority() {
 #[test]
 fn dxg_projection_call_carries_active_callback_authority_into_shared_write_preparation() {
     let callback = item(DXG, "unsafe fn service_add_device_callback(");
+    let capture = call_arguments(callback, "capture_dxg_projection_authority(");
+    for proof in ["record.provider_instance", "record.provider_domain", "provider_pdo",
+        "record.dependent_instance", "record.dependent_domain"] {
+        assert!(capture.contains(proof), "callback capture requires {proof}: {capture}");
+    }
     let call = call_arguments(callback, "create_hosted_pdo_projection(");
     assert!(call.contains("record.dependent_instance") && call.contains("authority"),
         "DXG callback must convey the active rollback authority to its dependent projection: {call}");

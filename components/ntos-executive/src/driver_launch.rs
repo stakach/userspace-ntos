@@ -76057,6 +76057,7 @@ enum ProjectionBankAuthority<'a> {
     Independent,
     AddDevice(&'a hosted_add_device_continuation::AddDeviceBanks),
     Rollback(&'a hosted_add_device_rollback::Reservation),
+    DxgCallback(&'a hosted_add_device_rollback::DxgProjectionAuthority),
 }
 
 impl ProjectionBankAuthority<'_> {
@@ -76073,6 +76074,9 @@ impl ProjectionBankAuthority<'_> {
                 .then_some(()).ok_or(nt_status::NtStatus::INVALID_HANDLE),
             Self::Rollback(reservation) => hosted_add_device_rollback::authorizes_projection(
                 reservation, index, sh,
+            ).then_some(()).ok_or(nt_status::NtStatus::INVALID_HANDLE),
+            Self::DxgCallback(authority) => hosted_add_device_rollback::authorizes_dxg_projection(
+                authority, index, sh,
             ).then_some(()).ok_or(nt_status::NtStatus::INVALID_HANDLE),
         }
     }
@@ -76356,6 +76360,7 @@ pub(crate) unsafe fn dispatch_device_projection_control_retained(
 unsafe fn create_hosted_pdo_projection(
     projection_instance: usize,
     caller: nt_process::native_handle::NativeHandleCaller,
+    authority: &hosted_add_device_rollback::DxgProjectionAuthority,
 ) -> Result<u64, nt_status::NtStatus> {
     use component_scheduler::service_continuation::{InService, LaneService};
     // A DXG AddDevice alias is created only inside a provider callback service in keep mode,
@@ -76371,7 +76376,7 @@ unsafe fn create_hosted_pdo_projection(
         .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     let (ch, sh) = prepare_device_projection_control_for_instance(
         projection_instance, 0, FSD_DISPATCH_CREATE_PDO_PROJECTION, 0, 0, false, None,
-        ProjectionBankAuthority::Independent,
+        ProjectionBankAuthority::DxgCallback(authority),
     )?;
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
     match component_scheduler::service_continuation::settle_in_service(&service, pump) {
