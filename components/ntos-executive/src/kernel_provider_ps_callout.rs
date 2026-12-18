@@ -107,6 +107,19 @@ unsafe fn exact_process_exit_caller(
     ).is_ok()
 }
 
+unsafe fn reconcile_ps_exit_retirement(
+    handler: &mut ExecNtHandler, caller: ProviderLogicalCaller,
+) -> bool {
+    let retired = crate::hosted_termination::reconcile(handler, caller);
+    if retired {
+        // The initiating syscall has already left without a Reply; finish the process
+        // tail it would have run once its last mechanism was reclaimed.
+        let _ = handler.try_delete_hosted_process_object(caller.process().pid);
+        handler.refresh_process_manager_gates();
+    }
+    retired
+}
+
 unsafe fn redrive_pre_entry_process_exit(handler: &mut ExecNtHandler) {
     // Copy the selected identity before entering termination: that path may mutate this table.
     let count = (&*core::ptr::addr_of!(PRE_ENTRY_PROCESS_EXITS)).len();
@@ -122,7 +135,7 @@ unsafe fn redrive_pre_entry_process_exit(handler: &mut ExecNtHandler) {
             PsExitPhase::MembershipNoEffectBusy | PsExitPhase::ProviderNoEffectBusy)
             && !crate::service_sec_image::component_shared_publication_is_busy()
         {
-            let _ = crate::hosted_termination::reconcile(handler, row.caller);
+            let _ = reconcile_ps_exit_retirement(handler, row.caller);
             break; // One fresh provider attempt per flat maintenance pass.
         }
     }
@@ -254,13 +267,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
             break;
         };
         let before = (&*core::ptr::addr_of!(PENDING)).len();
-        let retired = crate::hosted_termination::reconcile(handler, key.logical);
-        if retired {
-            // The initiating syscall has already left without a Reply; finish the process
-            // tail it would have run once its last mechanism was reclaimed.
-            let _ = handler.try_delete_hosted_process_object(key.logical.process().pid);
-            handler.refresh_process_manager_gates();
-        }
+        let retired = reconcile_ps_exit_retirement(handler, key.logical);
         if (&*core::ptr::addr_of!(PENDING)).len() != before {
             continue;
         }
