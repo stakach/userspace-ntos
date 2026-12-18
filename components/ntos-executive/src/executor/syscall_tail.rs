@@ -734,18 +734,23 @@ pub(super) unsafe fn syscall_tail(
     // Keyed-event release park (`NtReleaseKeyedEvent`): if no wait side is already parked,
     // the release side waits for a future `NtWaitForKeyedEvent` on the same key.
     if sc.park_keyed_release_wait_key != u64::MAX && reply_main != 0 {
+        let keyed_tid = nt_handler.current_tid;
         let timed =
             sc.park_keyed_release_wait_deadline != nt_delay_execution::Deadline::Infinite;
         if timed && !delay_timer_init() {
             sc.result = 0xC000_009A;
         } else if keyed_release_wait_park(
-            sc.park_keyed_release_wait_key,
-            nt_handler.current_tid,
+            &mut nt_handler,
+            sc.park_keyed_release_rendezvous.expect("admitted keyed release"),
+            keyed_tid,
             sc.park_keyed_release_wait_deadline,
         ) {
             delay_timer_rearm_after_park(&mut nt_handler, timed);
-            print_str(b"[keyed] NtReleaseKeyedEvent key=0x");
+            print_str(b"[keyed] NtReleaseKeyedEvent key=");
             print_hex_u64(sc.park_keyed_release_wait_key);
+            print_keyed_rendezvous_identity(
+                sc.park_keyed_release_rendezvous.expect("admitted keyed release"),
+            );
             print_str(b" -> PARK releaser\n");
             if !timed {
                 trace_indefinite_wait_park(
@@ -781,17 +786,22 @@ pub(super) unsafe fn syscall_tail(
     // Keyed-event wait park (`NtWaitForKeyedEvent`): used by ReactOS condition variables and
     // run-once state. The matching `NtReleaseKeyedEvent` wakes via keyed_wait_wake_one.
     if sc.park_keyed_wait_key != u64::MAX && reply_main != 0 {
+        let keyed_tid = nt_handler.current_tid;
         let timed = sc.park_keyed_wait_deadline != nt_delay_execution::Deadline::Infinite;
         if timed && !delay_timer_init() {
             sc.result = 0xC000_009A;
         } else if keyed_wait_park(
-            sc.park_keyed_wait_key,
-            nt_handler.current_tid,
+            &mut nt_handler,
+            sc.park_keyed_wait_rendezvous.expect("admitted keyed wait"),
+            keyed_tid,
             sc.park_keyed_wait_deadline,
         ) {
             delay_timer_rearm_after_park(&mut nt_handler, timed);
-            print_str(b"[keyed] NtWaitForKeyedEvent key=0x");
+            print_str(b"[keyed] NtWaitForKeyedEvent key=");
             print_hex_u64(sc.park_keyed_wait_key);
+            print_keyed_rendezvous_identity(
+                sc.park_keyed_wait_rendezvous.expect("admitted keyed wait"),
+            );
             print_str(b" -> PARK caller\n");
             if !timed {
                 trace_indefinite_wait_park(

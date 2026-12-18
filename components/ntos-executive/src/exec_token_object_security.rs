@@ -6,10 +6,23 @@
 use super::*;
 use crate::access_denial_trace::DeniedObject;
 use nt_user_host::token_object_security::{
-    assign_inserted_token_security, assign_sub_process_token_security, authorize_token_object_open,
+    assign_inserted_token_security_with_parent, assign_sub_process_token_security,
+    authorize_token_object_open_with_check_mode, prepare_token_creation_handle_grant,
 };
 
 impl ExecNtHandler {
+    pub(super) fn grant_created_token_handle(
+        &mut self,
+        desired_access: u32,
+        previous_mode: nt_syscall::ProcessorMode,
+        force_access_check: bool,
+    ) -> Result<u32, u32> {
+        let caller = self.native_handle_caller(previous_mode)?;
+        prepare_token_creation_handle_grant(
+            &self.pm, &mut self.token_store, caller, desired_access, force_access_check,
+        )
+    }
+
     /// A token service's `ObInsertObject` as the calling thread at `previous_mode`. The service
     /// owns `token`; on failure it is released, so the service returns the status directly.
     pub(super) fn insert_service_token_security(
@@ -19,14 +32,31 @@ impl ExecNtHandler {
         as_self: bool,
         creator: Option<&[u8]>,
     ) -> Result<(), u32> {
+        self.insert_service_token_security_with_parent(
+            token, previous_mode, as_self, creator, None, false,
+        )
+    }
+
+    /// Named `NtCreateToken` additionally inherits from its exact parent Directory descriptor.
+    pub(super) fn insert_service_token_security_with_parent(
+        &mut self,
+        token: nt_security::TokenId,
+        previous_mode: nt_syscall::ProcessorMode,
+        as_self: bool,
+        creator: Option<&[u8]>,
+        parent: Option<&[u8]>,
+        force_access_check: bool,
+    ) -> Result<(), u32> {
         let result = self.native_handle_caller(previous_mode).and_then(|caller| {
-            assign_inserted_token_security(
+            assign_inserted_token_security_with_parent(
                 &self.pm,
                 &mut self.token_store,
                 caller,
                 as_self,
                 token,
                 creator,
+                parent,
+                force_access_check,
             )
         });
         if result.is_err() {
@@ -55,14 +85,28 @@ impl ExecNtHandler {
         previous_mode: nt_syscall::ProcessorMode,
         as_self: bool,
     ) -> Result<u32, u32> {
+        self.authorize_token_open_with_check_mode(
+            token, desired_access, previous_mode, as_self, false,
+        )
+    }
+
+    pub(super) fn authorize_token_open_with_check_mode(
+        &mut self,
+        token: nt_security::TokenId,
+        desired_access: u32,
+        previous_mode: nt_syscall::ProcessorMode,
+        as_self: bool,
+        force_access_check: bool,
+    ) -> Result<u32, u32> {
         let caller = self.native_handle_caller(previous_mode)?;
-        let result = authorize_token_object_open(
+        let result = authorize_token_object_open_with_check_mode(
             &self.pm,
             &mut self.token_store,
             caller,
             as_self,
             token,
             desired_access,
+            force_access_check,
         )?;
         if result.granted() {
             return Ok(result.granted_access);

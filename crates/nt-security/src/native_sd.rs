@@ -36,7 +36,7 @@ pub use object_directory_root_security::assign_object_directory_root_security;
 #[path = "token_object_security.rs"]
 mod token_object_security;
 pub use token_object_security::{
-    assign_token_security, authorize_token_open, impersonation_token_descriptor,
+    assign_token_security, assign_token_security_with_parent, authorize_token_open, impersonation_token_descriptor,
     TOKEN_GENERIC_MAPPING,
 };
 pub use registry_root_security::{

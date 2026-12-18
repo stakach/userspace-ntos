@@ -22,11 +22,13 @@ pub mod native_acl_inheritance;
 mod native_sd;
 mod object_security;
 mod object_creation_grant;
+mod permanent_object_creation;
 mod directory_security;
 mod file_object_security;
 mod port;
 mod ps_security;
 mod job_object_security;
+mod keyed_event_object_security;
 mod duplicate_access;
 pub mod raw_rtl;
 mod section_security;
@@ -42,6 +44,7 @@ mod token_info;
 mod token_set;
 
 pub use access_denial_ledger::{AccessDenialKey, AccessDenialLedger, AccessDenialReport};
+pub use permanent_object_creation::authorize_permanent_object_creation;
 pub use file_object_security::{file_query_security_descriptor, file_set_security_status};
 pub use access::{
     access_check, access_check_by_type, check_token_privileges, map_token_access, privilege_check,
@@ -84,7 +87,7 @@ pub use native_sd::{
     set_security_descriptor_bytes_ex,
     assign_registry_root_security, assign_object_directory_root_security, assign_security_directory_security,
     assign_dos_devices_directory_security, mounted_hive_root_security, KEY_GENERIC_MAPPING,
-    assign_token_security, authorize_token_open, impersonation_token_descriptor,
+    assign_token_security, assign_token_security_with_parent, authorize_token_open, impersonation_token_descriptor,
     TOKEN_GENERIC_MAPPING,
     assign_object_security, assign_object_security_with_audit, capture_object_type_list,
     capture_security_descriptor_bytes, capture_security_descriptor_for_access,
@@ -112,6 +115,8 @@ pub use duplicate_access::{
     DuplicateAccess, DuplicateSecurity, FILE_GENERIC_MAPPING,
 };
 pub use job_object_security::{assign_job_security, authorize_job_open, JOB_GENERIC_MAPPING};
+pub use keyed_event_object_security::{assign_keyed_event_security, authorize_keyed_event_open,
+    KEYED_EVENT_GENERIC_MAPPING};
 pub use ps_security::{
     assign_process_security, assign_thread_security, authorize_process_open, authorize_thread_open,
     PROCESS_GENERIC_MAPPING, THREAD_GENERIC_MAPPING,

@@ -25,6 +25,7 @@ pub enum DuplicateSecurity<D> {
     Section(D),
     Job(D),
     DebugObject(D),
+    KeyedEvent(D),
     /// A token's own descriptor; `None` for a token that was never inserted, which
     /// `ObCheckObjectAccess` grants.
     Token(Option<D>),
@@ -54,6 +55,7 @@ impl<D, E> DuplicateSecurity<Result<D, E>> {
             Self::Section(descriptor) => DuplicateSecurity::Section(descriptor?),
             Self::Job(descriptor) => DuplicateSecurity::Job(descriptor?),
             Self::DebugObject(descriptor) => DuplicateSecurity::DebugObject(descriptor?),
+            Self::KeyedEvent(descriptor) => DuplicateSecurity::KeyedEvent(descriptor?),
             Self::Token(descriptor) => DuplicateSecurity::Token(descriptor.transpose()?),
             Self::File => DuplicateSecurity::File,
             Self::Key => DuplicateSecurity::Key,
@@ -72,6 +74,7 @@ impl<D> DuplicateSecurity<D> {
             Self::Section(descriptor) => DuplicateSecurity::Section(convert(descriptor)),
             Self::Job(descriptor) => DuplicateSecurity::Job(convert(descriptor)),
             Self::DebugObject(descriptor) => DuplicateSecurity::DebugObject(convert(descriptor)),
+            Self::KeyedEvent(descriptor) => DuplicateSecurity::KeyedEvent(convert(descriptor)),
             Self::Token(descriptor) => DuplicateSecurity::Token(descriptor.map(convert)),
             Self::File => DuplicateSecurity::File,
             Self::Key => DuplicateSecurity::Key,
@@ -89,6 +92,7 @@ impl<D> DuplicateSecurity<D> {
             Self::Key => Some(&crate::KEY_GENERIC_MAPPING),
             Self::Job(_) => Some(&crate::JOB_GENERIC_MAPPING),
             Self::DebugObject(_) => Some(&crate::DEBUG_OBJECT_GENERIC_MAPPING),
+            Self::KeyedEvent(_) => Some(&crate::KEYED_EVENT_GENERIC_MAPPING),
             Self::Token(_) => Some(&crate::TOKEN_GENERIC_MAPPING),
             Self::Unassessed => None,
         }
@@ -170,6 +174,9 @@ pub fn authorize_duplicate_widening<D: AsRef<[u8]>>(
         }
         DuplicateSecurity::DebugObject(descriptor) => {
             crate::authorize_debug_object_open(subject, descriptor.as_ref(), target, mode)
+        }
+        DuplicateSecurity::KeyedEvent(descriptor) => {
+            crate::authorize_keyed_event_open(subject, descriptor.as_ref(), target, mode)
         }
         DuplicateSecurity::Token(Some(descriptor)) => crate::object_security::authorize(
             subject,

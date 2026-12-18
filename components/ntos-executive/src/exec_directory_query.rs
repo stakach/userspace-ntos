@@ -42,6 +42,7 @@ impl ExecNtHandler {
                 OBJ_KIND_IO_COMPLETION => "IoCompletion",
                 OBJ_KIND_JOB => "Job",
                 OBJ_KIND_DEBUG_OBJECT => "DebugObject",
+                OBJ_KIND_TOKEN => "Token",
                 _ => return Err(STATUS_OBJECT_TYPE_MISMATCH),
             };
             let mut name = alloc::vec::Vec::new();

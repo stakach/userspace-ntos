@@ -4635,6 +4635,23 @@ unsafe fn process_completed_user_callback_outer_dispatch(
         }
     }
     if winlogon_completion {
+        crate::winlogon_dialog_visibility_probe::trace(
+            crate::winlogon_dialog_visibility_probe::Phase::Settled,
+            nt_handler, dispatch.logical_caller,
+            dispatch.dispatch_context.map_or(0, |context| context.dispatch_id),
+            dispatch.ssn, dispatch.args, None, None,
+            Some(crate::winlogon_dialog_visibility_probe::ProviderResult {
+                value: dispatch.status,
+                value_known: dispatch.dispatch_return
+                    .and_then(nt_user_callback::DispatchReturn::handler_value)
+                    == Some(dispatch.status),
+                entered: dispatch.dispatch_context.is_some(),
+                provider_completed: true,
+                handler_known: dispatch.dispatch_return
+                    .and_then(nt_user_callback::DispatchReturn::handler_value)
+                    == Some(dispatch.status),
+            }),
+        );
         observe_winlogon_completed_dispatch(
             dispatch,
             completion_pi as u64,

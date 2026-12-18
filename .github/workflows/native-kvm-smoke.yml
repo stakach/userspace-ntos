@@ -17,7 +17,7 @@ on:
         description: Source-built acceptance fixture profile; production uses only the released userspace and our ntdll
         type: choice
         default: production
-        options: [production, win32k-seh-probe, processor-probe, class-output-probe, focus-observer]
+        options: [production, file-acceptance, win32k-seh-probe, processor-probe, class-output-probe, focus-observer]
       resume_run_id:
         description: Exact KVM workflow run whose published writable disk should continue (blank builds fresh)
         type: string
@@ -493,6 +493,16 @@ jobs:
           if [ "${{ inputs.boot_runs || '1' }}" = '2' ]; then serial=native-kvm-smoke-boot1.log; fi
           python3 tests/native/win32k_seh_probe/verify_log.py "$serial" \
             | tee native-kvm-win32k-seh-proof.txt
+      - name: Verify native file acceptance on every boot
+        if: always() && inputs.image_profile == 'file-acceptance'
+        run: |
+          set -euo pipefail
+          if [ "${{ inputs.boot_runs || '1' }}" = '2' ]; then
+            python3 tests/native/file_acceptance/verify_log.py native-kvm-smoke-boot1.log \
+              | tee native-kvm-file-acceptance-boot1.txt
+          fi
+          python3 tests/native/file_acceptance/verify_log.py native-kvm-smoke.log \
+            | tee native-kvm-file-acceptance.txt
       - name: Verify exact class output copyback on every boot
         if: always() && inputs.image_profile == 'class-output-probe'
         run: |
@@ -571,6 +581,8 @@ jobs:
             native-kvm-smoke-boot1.ppm
             native-kvm-installer-phase-boot1.json
             native-kvm-win32k-seh-proof.txt
+            native-kvm-file-acceptance.txt
+            native-kvm-file-acceptance-boot1.txt
             native-kvm-class-output-proof.txt
             native-kvm-class-output-proof-boot1.txt
             native-kvm-focus-observer.json

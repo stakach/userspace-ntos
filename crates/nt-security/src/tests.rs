@@ -2720,6 +2720,43 @@ fn token_store_records_expiration_and_source_and_duplicates_inherit_them() {
 }
 
 #[test]
+fn unnamed_permanent_token_does_not_keep_a_reference_after_close_or_rollback() {
+    let mut store = TokenStore::new();
+    let token = store.insert_created(AccessToken::user(MACHINE), -1, TokenSource::system());
+    assert_eq!(store.is_permanent(token), Some(false));
+    assert_eq!(store.set_permanent(token, true), Ok(()));
+    assert_eq!(store.set_permanent(token, true), Ok(()));
+    assert_eq!(store.is_permanent(token), Some(true));
+    assert_eq!(store.reference_count(token), Some(1));
+
+    // A failed handle publication releases its sole owned reference, even when the create
+    // attributes requested permanence. An unnamed object has no directory reference to keep.
+    assert_eq!(store.release(token), Ok(true));
+    assert_eq!(store.is_permanent(token), None);
+    assert_eq!(store.set_permanent(token, false), Err(STATUS_INVALID_HANDLE));
+}
+
+#[test]
+fn token_permanence_is_independent_of_references_and_new_object_identity() {
+    let mut store = TokenStore::new();
+    let token = store.insert(AccessToken::system());
+    store.retain(token).unwrap(); // One process owner and one open handle.
+    store.set_permanent(token, true).unwrap();
+    let duplicate = store
+        .duplicate(token, TokenType::Primary, SecurityImpersonationLevel::Anonymous, false)
+        .unwrap();
+    assert_eq!(store.is_permanent(duplicate), Some(false));
+    assert_eq!(store.release(token), Ok(false)); // Close the handle.
+    assert_eq!(store.is_permanent(token), Some(true));
+    assert_eq!(store.reference_count(token), Some(1));
+    store.set_permanent(token, false).unwrap(); // NtMakeTemporaryObject with a live owner.
+    assert_eq!(store.is_permanent(token), Some(false));
+    assert_eq!(store.reference_count(token), Some(1));
+    assert_eq!(store.release(token), Ok(true));
+    assert_eq!(store.release(duplicate), Ok(true));
+}
+
+#[test]
 fn create_token_insufficient_resources_is_reachable_only_by_allocation_failure() {
     // Sanity: the two bounded statuses are distinct values, so a bounds rejection can never be
     // mistaken for an allocation failure in the executive's status plumbing.

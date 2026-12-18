@@ -29,10 +29,22 @@ pub fn assign_token_security(
     mode: ProcessorMode,
     audit: &mut SecurityAssignmentAudit,
 ) -> Result<Vec<u8>, u32> {
+    assign_token_security_with_parent(subject, creator, None, mode, audit)
+}
+
+/// Named Token insertion includes the exact parent Directory descriptor in `SeAssignSecurity`.
+/// Anonymous callers use [`assign_token_security`] and retain its no-parent policy.
+pub fn assign_token_security_with_parent(
+    subject: &CapturedSubjectTokens<'_>,
+    creator: Option<&[u8]>,
+    parent: Option<&[u8]>,
+    mode: ProcessorMode,
+    audit: &mut SecurityAssignmentAudit,
+) -> Result<Vec<u8>, u32> {
     crate::object_security::assign(
         subject,
         creator,
-        None,
+        parent,
         mode,
         &TOKEN_GENERIC_MAPPING,
         false,

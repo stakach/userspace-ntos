@@ -849,6 +849,8 @@ impl AnonymousLogonTokenIds {
 struct TokenObject {
     token: AccessToken,
     references: u32,
+    /// Object-header permanence. An unnamed token gains no extra owning reference from this bit.
+    permanent: bool,
     token_luid: Luid,
     parent_token_luid: Option<Luid>,
     modified_luid: Luid,
@@ -992,6 +994,7 @@ impl TokenStore {
         self.objects.push(Some(TokenObject {
             token,
             references: 1,
+            permanent: false,
             token_luid,
             parent_token_luid: None,
             modified_luid,
@@ -1043,6 +1046,24 @@ impl TokenStore {
             .get(id.slot())?
             .as_ref()
             .map(|entry| entry.references)
+    }
+
+    /// The object-header permanent flag, independent of the token's owning references.
+    /// An unnamed permanent token is still destroyed when its final reference is released.
+    pub fn is_permanent(&self, id: TokenId) -> Option<bool> {
+        Some(self.objects.get(id.slot())?.as_ref()?.permanent)
+    }
+
+    /// Change the object-header permanent flag. A named-token namespace binding, if present,
+    /// owns its own reference and is responsible for retaining or unlinking the name.
+    pub fn set_permanent(&mut self, id: TokenId, permanent: bool) -> Result<(), u32> {
+        let entry = self
+            .objects
+            .get_mut(id.slot())
+            .and_then(Option::as_mut)
+            .ok_or(STATUS_INVALID_HANDLE)?;
+        entry.permanent = permanent;
+        Ok(())
     }
 
     /// Whether `candidate` carries `parent` as its native `ParentTokenId`. Filtering establishes
@@ -1133,6 +1154,7 @@ impl TokenStore {
         self.objects.push(Some(TokenObject {
             token: duplicate,
             references: 1,
+            permanent: false,
             token_luid,
             parent_token_luid: inherited_parent_token_luid,
             modified_luid,
@@ -1173,6 +1195,7 @@ impl TokenStore {
         self.objects.push(Some(TokenObject {
             token: filtered,
             references: 1,
+            permanent: false,
             token_luid,
             parent_token_luid: Some(parent_token_luid),
             modified_luid,

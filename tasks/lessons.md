@@ -1170,6 +1170,14 @@ diagnosis-free failure.
   `[ -z "$(git show HEAD:<file> | rustfmt --edition 2021 --check 2>&1)" ]`. After running rustfmt,
   run `git diff --stat` to confirm that only your own hunks changed.
 
+## Leave Room For Desktop Interaction After Seal
+- The KVM `boot_seconds` limit includes desktop interaction and the runner stops QEMU about
+  15 seconds before that limit. On run 49098470359, a 600-second bound left only about
+  55 seconds after seal and about 18 seconds of Start cursor observation. A genuine WAIT
+  cursor in that interval does not prove it persists for the normal 90-second gate.
+- Use the measured seal time plus the full interaction deadline when choosing a bounded
+  acceptance run. Classify the soft-limit QMP reset as a harness stop, not a guest crash.
+
 ## Resume Only An Exact Workflow Head
 - `resume_run_id` requires the source run's `head_sha` to equal the workflow head. After changing
   interaction or boot code, use `migrate_run_id` and its attempt instead; that route verifies

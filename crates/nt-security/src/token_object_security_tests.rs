@@ -92,6 +92,56 @@ fn an_explicit_creator_descriptor_replaces_the_defaults() {
 }
 
 #[test]
+fn named_token_inherits_parent_object_ace_but_explicit_creator_dacl_wins() {
+    use crate::native_sd::bootstrap_directory_security::{directory_template, SYSTEM, WORLD};
+
+    const OBJECT_INHERIT_ONLY: u8 = 0x01 | 0x08;
+    let parent = directory_template(&[(&WORLD, TOKEN_QUERY, OBJECT_INHERIT_ONLY)]).unwrap();
+    let subject = AccessToken::system();
+    let mut audit = SecurityAssignmentAudit::default();
+    let inherited = assign_token_security_with_parent(
+        &primary(&subject), None, Some(&parent), ProcessorMode::UserMode, &mut audit,
+    ).unwrap();
+    assert_eq!(open(&inherited, &AccessToken::user(3), TOKEN_QUERY), (0, TOKEN_QUERY));
+
+    let creator = directory_template(&[(&SYSTEM, TOKEN_QUERY, 0)]).unwrap();
+    let explicit = assign_token_security_with_parent(
+        &primary(&subject), Some(&creator), Some(&parent), ProcessorMode::UserMode,
+        &mut SecurityAssignmentAudit::default(),
+    ).unwrap();
+    assert_eq!(
+        open(&explicit, &AccessToken::user(3), TOKEN_QUERY),
+        (STATUS_ACCESS_DENIED, 0),
+    );
+    // Anonymous token assignment keeps the original no-parent contract.
+    assert_eq!(assigned(&subject, None), assign_token_security_with_parent(
+        &primary(&subject), None, None, ProcessorMode::UserMode,
+        &mut SecurityAssignmentAudit::default(),
+    ).unwrap());
+}
+
+#[test]
+fn directory_traverse_and_create_object_are_distinct_named_token_admissions() {
+    use crate::native_sd::bootstrap_directory_security::{directory_template, WORLD};
+
+    const TRAVERSE: u32 = 0x0002;
+    const CREATE_OBJECT: u32 = 0x0004;
+    let mut user = AccessToken::user(3);
+    user.privileges.clear(); // No SeChangeNotifyPrivilege traverse bypass.
+    let traversable = directory_template(&[(&WORLD, TRAVERSE, 0)]).unwrap();
+    let creatable = directory_template(&[(&WORLD, CREATE_OBJECT, 0)]).unwrap();
+    let check = |descriptor: &[u8], access| {
+        crate::authorize_directory_open(
+            &primary(&user), descriptor, access, ProcessorMode::UserMode,
+        ).unwrap().status
+    };
+    assert_eq!(check(&traversable, TRAVERSE), 0);
+    assert_eq!(check(&traversable, CREATE_OBJECT), STATUS_ACCESS_DENIED);
+    assert_eq!(check(&creatable, TRAVERSE), STATUS_ACCESS_DENIED);
+    assert_eq!(check(&creatable, CREATE_OBJECT), 0);
+}
+
+#[test]
 fn the_impersonation_dacl_matches_sep_create_impersonation_token_dacl() {
     let client = AccessToken::user(3);
     let server = AccessToken::user(4);

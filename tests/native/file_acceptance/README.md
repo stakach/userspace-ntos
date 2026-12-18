@@ -1,7 +1,7 @@
 # Native File Acceptance
 
 `file_acceptance.exe` is a freestanding AMD64 NT 5.2 native-subsystem executable.
-Its exact twenty imports resolve to our real ntdll. There are no private syscall
+Its exact twenty-five imports resolve to our real ntdll. There are no private syscall
 numbers, executive test endpoints, injected replies or driver-name routing rules.
 
 Build serially after our ntdll is built:
@@ -41,7 +41,7 @@ Every observation is `[file-acceptance] case=NAME field=FIELD actual=0xHEX
 expected=0xHEX` (one physical line).
 The actual NtDisplayString transport may prepend exactly `[smss] `; the parser
 accepts that framing, not arbitrary substring matches. The fixture emits LF only.
-Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Nineteen completed groups are required:
+Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-two completed groups are required:
 
 - Relative CREATE/reopen/read through a real absolute parent directory handle.
 - Read-only File write denial and nondirectory RootDirectory rejection.
@@ -75,6 +75,22 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Nineteen comp
   BUFFER_TOO_SMALL and the exact required length. A full query checks that length,
   canonical full name case-insensitively, and guard canaries. The main thread waits
   ten seconds at most on the real worker thread handle and reads its released result.
+- The source-built fixture disables SeCreatePermanentPrivilege in its own process token,
+  then calls real `NtCreateEvent` with an unnamed `OBJ_PERMANENT` attribute. The syscall
+  must return `STATUS_PRIVILEGE_NOT_HELD` without writing the output handle. A
+  nonpermanent event still creates and closes, and the original privilege state is restored.
+- The fixture enables SeCreateTokenPrivilege in its own SYSTEM process token and calls real
+  `NtCreateToken` with a named primary Token. `NtQueryObject` verifies the exact name. A
+  duplicate create collides, `OBJ_OPENIF` returns a distinct handle and `STATUS_OBJECT_NAME_EXISTS`,
+  and the name remains occupied until the second handle closes. A fresh create then succeeds.
+  A permanent Token survives zero handles and reopens through `OBJ_OPENIF`; the basic query
+  reports `OBJ_PERMANENT`. `NtMakeTemporaryObject` and `NtMakePermanentObject` are exercised
+  through typed Token handles, with query and fresh-create receipts proving each transition.
+  The fixture removes its permanent names and restores both privilege states before exiting.
+- A worker waits on keyed-event object A. The main thread releases distinct object B
+  with the same process and key; B must park and time out while A remains waiting.
+  Releasing A then wakes the worker. The verifier requires correlated native park
+  and wake receipts with distinct object identities and the fixture's process generation.
 
 ABI and fault precedence come from ReactOS `ntoskrnl/io/iomgr/iofunc.c`:
 `NtQueryInformationFile` validates class/length, probes IOSB/output, then resolves
@@ -98,7 +114,7 @@ every historical NT release has identical failed-call output contents.
 
 ## Evidence Limits
 
-`case=PASS field=cases actual=...0013 expected=...0013` and `EXIT-REQUEST` mean the
+`case=PASS field=cases actual=...0016 expected=...0016` and `EXIT-REQUEST` mean the
 assertions completed and termination was requested. They are NOT alone proof of
 process exit, completed SMSS wait, desktop or whole-OS acceptance. The parser
 requires every expected group, rejects every actual/expected mismatch and failure

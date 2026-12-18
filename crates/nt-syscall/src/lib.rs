@@ -244,6 +244,7 @@ pub enum NativeService {
     NtWaitForAlertByThreadId,
     NtFlushInstructionCache,
     NtCreateKeyedEvent,
+    NtOpenKeyedEvent,
     NtReleaseKeyedEvent,
     NtWaitForKeyedEvent,
     NtAdjustGroupsToken,
@@ -488,6 +489,7 @@ impl NativeService {
             NtWaitForAlertByThreadId => "NtWaitForAlertByThreadId",
             NtFlushInstructionCache => "NtFlushInstructionCache",
             NtCreateKeyedEvent => "NtCreateKeyedEvent",
+            NtOpenKeyedEvent => "NtOpenKeyedEvent",
             NtReleaseKeyedEvent => "NtReleaseKeyedEvent",
             NtWaitForKeyedEvent => "NtWaitForKeyedEvent",
             NtAdjustGroupsToken => "NtAdjustGroupsToken",
@@ -773,6 +775,7 @@ impl NativeService {
         NativeService::NtNotifyChangeKey,
         NativeService::NtNotifyChangeMultipleKeys,
         NativeService::NtQuerySystemInformationEx,
+        NativeService::NtOpenKeyedEvent,
     ];
 }
 

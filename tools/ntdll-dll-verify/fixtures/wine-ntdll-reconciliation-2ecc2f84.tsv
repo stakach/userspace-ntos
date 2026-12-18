@@ -59,7 +59,7 @@ NtNotifyChangeMultipleKeys	stdcall	long,long,ptr,long,ptr,ptr,ptr,long,long,ptr,
 NtOpenKeyEx	stdcall	ptr,long,ptr,long	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long	ntstatus	implemented	service:NtOpenKeyEx;test:crates/nt-syscall/src/tests.rs::extended_key_open_routes_the_released_kernelbase_syscall
 NtOpenKeyTransacted	stdcall	ptr,long,ptr,long	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
 NtOpenKeyTransactedEx	stdcall	ptr,long,ptr,long,long	syscall	-	K-config	kernel	wine-spec	ptr,long,ptr,long,long	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
-NtOpenKeyedEvent	stdcall	ptr,long,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
+NtOpenKeyedEvent	stdcall	ptr,long,ptr	syscall	-	K-thread	kernel	wine-spec	ptr,long,ptr	ntstatus	implemented	service:NtOpenKeyedEvent;test:crates/nt-compat-exports/tests/native_keyed_event_identity_red.rs::keyed_event_create_and_open_use_real_handles_without_a_synthetic_fallback
 NtQueryLicenseValue	stdcall	ptr,ptr,ptr,long,ptr	syscall	-	K-config	kernel	wine-spec	ptr,ptr,ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
 NtQueryMultipleValueKey	stdcall	long,ptr,long,ptr,long,ptr	syscall	-	K-config	kernel	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	no-executive-service:no executive NativeService; the trap returns STATUS_INVALID_SYSTEM_SERVICE
 NtQueryMutant	stdcall	long,long,ptr,long,ptr	syscall	-	K-thread	kernel	wine-spec	long,long,ptr,long,ptr	ntstatus	implemented	service:NtQueryMutant;test:crates/nt-syscall/src/tests.rs::mutant_family_uses_native_numbers_and_argument_contracts
@@ -281,7 +281,7 @@ ZwNotifyChangeMultipleKeys	stdcall	long,long,ptr,long,ptr,ptr,ptr,long,long,ptr,
 ZwOpenKeyEx	stdcall	ptr,long,ptr,long	private	NtOpenKeyEx	A-native	alias	wine-spec	ptr,long,ptr,long	ntstatus	alias	-
 ZwOpenKeyTransacted	stdcall	ptr,long,ptr,long	private	NtOpenKeyTransacted	A-native	alias	wine-spec	ptr,long,ptr,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
 ZwOpenKeyTransactedEx	stdcall	ptr,long,ptr,long,long	private	NtOpenKeyTransactedEx	A-native	alias	wine-spec	ptr,long,ptr,long,long	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
-ZwOpenKeyedEvent	stdcall	ptr,long,ptr	private	NtOpenKeyedEvent	A-native	alias	wine-spec	ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
+ZwOpenKeyedEvent	stdcall	ptr,long,ptr	private	NtOpenKeyedEvent	A-native	alias	wine-spec	ptr,long,ptr	ntstatus	alias	-
 ZwQueryLicenseValue	stdcall	ptr,ptr,ptr,long,ptr	private	NtQueryLicenseValue	A-native	alias	wine-spec	ptr,ptr,ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
 ZwQueryMultipleValueKey	stdcall	long,ptr,long,ptr,long,ptr	private	NtQueryMultipleValueKey	A-native	alias	wine-spec	long,ptr,long,ptr,long,ptr	ntstatus	exported-unsupported	alias-of-unsupported:Zw alias of an exported-unsupported Nt service
 ZwQueryMutant	stdcall	long,long,ptr,long,ptr	private	NtQueryMutant	A-native	alias	wine-spec	long,long,ptr,long,ptr	ntstatus	alias	-

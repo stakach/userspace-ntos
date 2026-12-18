@@ -4,7 +4,9 @@ use super::*;
 impl ExecNtHandler {
     /// NtCreateSymbolicLinkObject(*Handle[R10]=args[0], access, *OA[R8]=args[2],
     /// *LinkTarget[R9]=args[3]). SmpInit creates the \?? drive-letter and device links.
-    pub(super) unsafe fn nt_create_symbolic_link_object(&mut self, args: &[u64]) -> u32 {
+    pub(super) unsafe fn nt_create_symbolic_link_object(
+        &mut self, args: &[u64], previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         let out = args[0];
         let desired_access = nt_ulong_arg(args[1]);
         let oa = args[2];
@@ -22,6 +24,9 @@ impl ExecNtHandler {
             Ok(captured) => captured,
             Err(status) => return status,
         };
+        if let Err(status) = self.admit_created_object_attributes(&captured, previous_mode) {
+            return status;
+        }
         let pi = self.pi;
         let root = captured.root;
         // Every refusal from here names its site (#731).
