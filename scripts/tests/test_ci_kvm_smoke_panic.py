@@ -2,10 +2,101 @@
 
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 
 import scripts.ci_kvm_smoke as smoke
 from scripts.ci_kvm_smoke import SerialPanicDetector
+
+
+class BoundedInteractionTests(unittest.TestCase):
+    class Interaction:
+        def __init__(self, during=None, error=None):
+            self.calls = []
+            self.during = during
+            self.error = error
+            self.halted = False
+            self.finished = False
+
+        def advance(self, now):
+            self.calls.append(now)
+            if self.during is not None:
+                self.during()
+            if self.error is not None:
+                try:
+                    raise self.error
+                except ConnectionResetError:
+                    self.halted = True
+                    return []
+            return ["start-menu"]
+
+    def test_late_seal_does_not_start_a_click_inside_the_soft_stop_reserve(self):
+        stop = threading.Event()
+        interaction = self.Interaction()
+        names, incomplete = smoke.advance_interaction_within_bound(
+            interaction, 571, 600, stop)
+        self.assertEqual(names, ())
+        self.assertTrue(incomplete)
+        self.assertEqual(interaction.calls, [], "the next guest action must not be sent")
+        self.assertFalse(stop.is_set(), "preflight must not move the original stop timer")
+
+    def test_soft_stop_during_click_is_incomplete_even_when_click_halts(self):
+        stop = threading.Event()
+        interaction = self.Interaction(stop.set, ConnectionResetError(104, "QMP reset"))
+        names, incomplete = smoke.advance_interaction_within_bound(
+            interaction, 569, 600, stop)
+        self.assertEqual(names, ())
+        self.assertTrue(incomplete)
+        self.assertEqual(interaction.calls, [569])
+        self.assertTrue(interaction.halted)
+        self.assertFalse(interaction.finished)
+        self.assertEqual(smoke.interaction_stop_kind(
+            incomplete, interaction.halted, None, None), "bound")
+
+    def test_independent_checkpoint_failure_is_not_reclassified_as_timeout(self):
+        stop = threading.Event()
+        interaction = self.Interaction(error=ConnectionResetError(104, "QMP reset"))
+        names, incomplete = smoke.advance_interaction_within_bound(
+            interaction, 300, 600, stop)
+        self.assertEqual(names, ())
+        self.assertFalse(incomplete)
+        self.assertTrue(interaction.halted)
+        self.assertEqual(smoke.interaction_stop_kind(
+            incomplete, interaction.halted, None, None), "checkpoint")
+
+    def test_fatal_serial_receipt_wins_over_soft_stop_collision(self):
+        self.assertEqual(smoke.interaction_stop_kind(
+            True, True, "src/driver.rs:19", "reset"), "panic")
+        self.assertEqual(smoke.interaction_stop_kind(
+            True, True, None, "reset"), "terminal")
+
+    def test_already_stopped_guest_never_receives_another_action(self):
+        stop = threading.Event()
+        stop.set()
+        interaction = self.Interaction()
+        names, incomplete = smoke.advance_interaction_within_bound(
+            interaction, 300, 600, stop)
+        self.assertEqual(names, ())
+        self.assertTrue(incomplete)
+        self.assertEqual(interaction.calls, [])
+
+    def test_bounded_incomplete_disk_receipt_requires_clean_guest_evidence(self):
+        receipt = smoke.bound_reached_without_guest_failure
+        clean = dict(stopped=False, interaction_incomplete=True, panic_site=None,
+                     terminal_reason=None, stationary_reason=None,
+                     startup_seen=True, captured=True, runner_failures=[])
+        self.assertTrue(receipt(**clean))
+        for field, value in (("panic_site", "src/driver.rs:19"),
+                             ("terminal_reason", "reset"),
+                             ("stationary_reason", "all vCPUs halted"),
+                             ("startup_seen", False), ("captured", False)):
+            with self.subTest(field=field):
+                self.assertFalse(receipt(**{**clean, field: value}))
+        self.assertFalse(receipt(**{**clean, "interaction_incomplete": False}))
+        self.assertFalse(receipt(**{**clean, "runner_failures": ["unrelated runner error"]}))
+        self.assertTrue(receipt(**{**clean, "stopped": True,
+                                   "interaction_incomplete": False,
+                                   "captured": True}))
 
 
 def terminal_detector(log):

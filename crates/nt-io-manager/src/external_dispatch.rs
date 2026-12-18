@@ -25,7 +25,8 @@ mod detached;
 pub use detached::{ExternalPnpFinishRejection, ExternalPnpFinishResult, ExternalPnpInvocation,
     ExternalPnpReturn, RetainedExternalPnp};
 pub use detached::{ExternalPnpCompletionInvocation, ExternalPnpCompletionReturn,
-    ExternalPnpCompletionRejection, ExternalPnpFilterCompletionInvocation,
+    ExternalPnpCompletionRejection, ExternalPnpCompletionPrepareRefusalReason,
+    ExternalPnpFilterCompletionInvocation,
     ExternalPnpFilterCompletionReturn, ExternalPnpFilterOutput};
 
 pub(crate) fn validate_external_parameter_layout(
@@ -1108,6 +1109,7 @@ impl<P> IoManager<P> {
             output_len,
             initial_information,
             system_buffer,
+            None,
         )
     }
 
@@ -1142,6 +1144,7 @@ impl<P> IoManager<P> {
             output_len,
             0,
             system_buffer,
+            None,
         )
     }
 
@@ -1160,6 +1163,54 @@ impl<P> IoManager<P> {
         paging: crate::irp_request_flags::PagingTransfer,
         offset: u64,
         transfer: &mut [u8],
+    ) -> Result<ExternalDispatchResult, NtStatus> {
+        self.dispatch_paging_transfer(
+            client,
+            device_id,
+            file_id,
+            requestor_tid,
+            paging,
+            offset,
+            transfer,
+            None,
+        )
+    }
+
+    /// Opt a paging read into timing where a bounded watch slot is available. The clock uses
+    /// the caller's diagnostic time domain and must leave manager and provider state untouched.
+    /// Missing clock samples and exhausted watch slots do not affect dispatch.
+    pub fn build_and_dispatch_timed_paging_read(
+        &mut self,
+        client: ClientId,
+        device_id: DeviceId,
+        file_id: FileId,
+        requestor_tid: u64,
+        offset: u64,
+        transfer: &mut [u8],
+        clock: fn() -> Option<u64>,
+    ) -> Result<ExternalDispatchResult, NtStatus> {
+        self.dispatch_paging_transfer(
+            client,
+            device_id,
+            file_id,
+            requestor_tid,
+            crate::irp_request_flags::PagingTransfer::Read,
+            offset,
+            transfer,
+            Some(clock),
+        )
+    }
+
+    fn dispatch_paging_transfer(
+        &mut self,
+        client: ClientId,
+        device_id: DeviceId,
+        file_id: FileId,
+        requestor_tid: u64,
+        paging: crate::irp_request_flags::PagingTransfer,
+        offset: u64,
+        transfer: &mut [u8],
+        timing_clock: Option<fn() -> Option<u64>>,
     ) -> Result<ExternalDispatchResult, NtStatus> {
         let length = u32::try_from(transfer.len()).map_err(|_| NtStatus::INVALID_PARAMETER)?;
         if length == 0 || i64::try_from(offset).is_err() {
@@ -1194,6 +1245,7 @@ impl<P> IoManager<P> {
             output_len,
             0,
             transfer,
+            timing_clock,
         )
     }
 
@@ -1236,6 +1288,7 @@ impl<P> IoManager<P> {
             0,
             0,
             &mut information,
+            None,
         )
     }
 
@@ -1255,6 +1308,7 @@ impl<P> IoManager<P> {
         output_len: u32,
         initial_information: u64,
         system_buffer: &mut [u8],
+        timing_clock: Option<fn() -> Option<u64>>,
     ) -> Result<ExternalDispatchResult, NtStatus> {
         if !nt_io_abi::valid_initial_information(major, initial_information, input_len, output_len) {
             return Err(NtStatus::INVALID_PARAMETER);
@@ -1309,6 +1363,9 @@ impl<P> IoManager<P> {
             access: BufferAccess::ReadWrite,
         });
         let irp_id = self.allocate_irp(irp)?;
+        if let Some(clock) = timing_clock {
+            self.paging_read_watches.arm(irp_id, clock);
+        }
         if crate::is_create_major(major) {
             if let Some(file_id) = file_id {
                 self.file_mut(file_id)

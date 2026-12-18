@@ -10,6 +10,7 @@ use nt_io_manager::{
     CompletedIrp, CompletionAcknowledgement, DispatchContext, ExternalPnpCompletionInvocation,
     ExternalPnpCompletionReturn, ExternalPnpDispatchResult, ExternalPnpFinishResult,
     ExternalPnpInvocation, ExternalPnpReturn, ExternalPnpTerminalReceipt,
+    ExternalPnpCompletionPrepareRefusalReason,
     HostedDevicePointerRegistration, IoManager, IrpId, IrpProjection, ObjectManagerPort,
     PnpBackendDispatch, PnpParameters, PreparedExternalPnpIrp, RetainedExternalPnp,
 };
@@ -105,6 +106,10 @@ pub enum StartFdoForwardError {
     SameDomain,
     Upper(NtStatus),
     Lower(NtStatus),
+    LowerCompletionPrepare {
+        status: NtStatus,
+        reason: Option<ExternalPnpCompletionPrepareRefusalReason>,
+    },
     Prepare(NtStatus),
     Dispatch(NtStatus),
     WrongTerminal,
@@ -660,8 +665,9 @@ impl RetainedStartFdoForward {
             }),
             Err(rejection) => {
                 let status = rejection.status();
+                let reason = rejection.prepare_reason();
                 self.detached = Some(rejection.into_owner());
-                Err((StartFdoForwardError::Lower(status), self))
+                Err((StartFdoForwardError::LowerCompletionPrepare { status, reason }, self))
             }
         }
     }

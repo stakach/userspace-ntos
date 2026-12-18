@@ -324,6 +324,26 @@ pub(super) unsafe fn admit_irq_request(
     validate_binding(row, projected, class_domain, port_class_alias)
 }
 
+/// Resolve the exact published class lane for a class service that was refused before entry.
+/// This is only an identity witness; admission is retried before executing the callback.
+pub(super) unsafe fn published_irq_class_lane(
+    cookie: u64,
+    port_domain: HostedDomainIdentity,
+    class_domain: HostedDomainIdentity,
+) -> Option<(usize, usize, nt_hosted_runtime::HostedIrqLaneIdentity)> {
+    let row = record(cookie)?;
+    if row.phase != Phase::Published || row.port_domain != port_domain
+        || row.class_domain != class_domain
+    {
+        return None;
+    }
+    hosted_irq_lanes()?.iter().find(|lane| {
+        lane.projection_instance == row.class_instance
+            && lane.domain == class_domain
+            && lane.state == HostedIrqLaneState::Ready
+    }).map(|lane| (row.port_instance, row.class_instance, lane.identity))
+}
+
 /// Stop any new ingress when source completion or disconnect becomes uncertain.
 pub(super) fn block(cookie: u64) {
     if let Some(row) = records().iter_mut().find(|row| row.cookie == cookie) {

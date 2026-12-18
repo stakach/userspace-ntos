@@ -15,6 +15,7 @@ import time
 
 if __package__:
     from .ci_kvm_busy_pointer_probe import BusyPointerObservation
+    from .ci_kvm_console_click import prove_preexisting_console_click
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
@@ -38,9 +39,11 @@ if __package__:
                                       prove_hovered_command_prompt_search_result,
                                       prove_pointer_masked_command_prompt_search_result,
                                       prove_start_menu_search_box,
+                                      prove_ver_input,
                                       prove_ver_result)
 else:
     from ci_kvm_busy_pointer_probe import BusyPointerObservation
+    from ci_kvm_console_click import prove_preexisting_console_click
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
@@ -64,6 +67,7 @@ else:
                                     prove_hovered_command_prompt_search_result,
                                     prove_pointer_masked_command_prompt_search_result,
                                     prove_start_menu_search_box,
+                                    prove_ver_input,
                                     prove_ver_result)
 
 
@@ -86,12 +90,50 @@ POST_SETUP_IDLE_MARKER = ROOT / "native-kvm-post-setup-idle.txt"
 INTERACTION_LOG = ROOT / "native-kvm-interact.jsonl"
 PHASE_TIMING = ROOT / "native-kvm-phase-timing.jsonl"
 VERDICT = ROOT / "native-kvm-verdict.json"
-# The boot ran its whole bound without a fault or a desktop: a setup disk worth continuing.
+# The boot reached its bounded stop without a guest fault: a disk worth continuing.
 BOUND_REACHED_MARKER = ROOT / "native-kvm-bound-reached.txt"
+SOFT_STOP_GRACE_SECONDS = 15
+INTERACTION_ACTION_RESERVE_SECONDS = 15
 FILEBASIC_CHECKPOINTS = ("basicproof-baseline-readback", "basicproof-readback")
 KEYBOARD_RECEIPT_TIMEOUT = 10  # one missing event halts input; never replay uncertain effects
 MOUSE_RECEIPT_TIMEOUT = 10  # QMP ACK cannot authorize the next motion or button
 MOUSE_MOTION_TRAIN_TIMEOUT = 30  # bound a whole pin/aim train, not 10s per packet
+
+
+def advance_interaction_within_bound(interaction, now, deadline, bound_stop):
+    """Leave one action window before QEMU's soft stop and detect an in-flight stop.
+
+    A completed action can still be incomplete if the stop timer fired while it
+    was waiting on QMP. The caller checks guest fatal receipts before recording
+    that as a clean bounded stop.
+    """
+    if (bound_stop.is_set() or now >= deadline - SOFT_STOP_GRACE_SECONDS
+            - INTERACTION_ACTION_RESERVE_SECONDS):
+        return (), True
+    names = tuple(interaction.advance(now))
+    return names, bound_stop.is_set()
+
+
+def interaction_stop_kind(bound_collision, halted, panic_site, terminal_reason):
+    """Keep guest fatal evidence ahead of a timer collision or checkpoint error."""
+    if panic_site:
+        return "panic"
+    if terminal_reason:
+        return "terminal"
+    if bound_collision:
+        return "bound"
+    if halted:
+        return "checkpoint"
+    return None
+
+
+def bound_reached_without_guest_failure(*, stopped, interaction_incomplete, panic_site,
+                                        terminal_reason, stationary_reason, startup_seen,
+                                        captured, runner_failures):
+    """Allow a stopped disk only when a timer or interaction reserve ended a live boot."""
+    return ((stopped or interaction_incomplete)
+            and not any((panic_site, terminal_reason, stationary_reason))
+            and startup_seen and captured and not runner_failures)
 
 
 def prove_recorded_ver_result(interaction, script, log_path, root):
@@ -1283,6 +1325,7 @@ def main():
                 "search-focus": lambda name: prove_search_focus(ROOT / name),
                 "command-prompt-search": lambda name: prove_command_prompt_search_result(ROOT / name),
                 "command-prompt": lambda name: prove_ready_prompt(ROOT / name),
+                "ver-input": lambda name: prove_ver_input(ROOT / name),
                 "basicproof-create-input": lambda name: prove_basicproof_create_input(ROOT / name),
                 "basicproof-create": lambda name: prove_basicproof_create_completion(
                     ROOT / name, expect_existing=args.expect_persisted_basicproof),
@@ -1312,6 +1355,8 @@ def main():
                     prove_pointer_masked_command_prompt_search_result(
                         ROOT / before, digest, ROOT / after, prior, current),
                 serial_offset=lambda: LOG.stat().st_size,
+                command_prompt_click_receiver=lambda start, end, through, position:
+                    prove_preexisting_console_click(LOG, start, end, through, position),
                 focus_observer_ready=(None if focus_observer is None else
                                       lambda: focus_observer.poll(LOG)),
                 cursor_probe=lambda before, after, target: prove_cursor_position(
@@ -1362,13 +1407,14 @@ def main():
                 os.killpg(process.pid, sig)
             except ProcessLookupError:
                 pass
-        soft_stop = threading.Timer(max(1, args.seconds - 15), signal_guest,
+        soft_stop = threading.Timer(max(1, args.seconds - SOFT_STOP_GRACE_SECONDS), signal_guest,
                                     args=(signal.SIGTERM,))
         # A separate hard stop bounds guest execution even if QMP or the main loop stalls.
         hard_stop = threading.Timer(args.seconds, signal_guest,
                                     args=(signal.SIGKILL,))
         soft_stop.start()
         hard_stop.start()
+        interaction_bound_incomplete = False
         try:
             while time.monotonic() < deadline:
                 if not volume_dispatch_captured and QMP_SOCKET.exists() and LOG.exists():
@@ -1441,19 +1487,48 @@ def main():
                         print(f"Desktop sealed {time.monotonic() - started:.0f}s; interaction "
                               "waits for the guest to go idle", flush=True)
                 if interaction is not None and interaction.in_progress and QMP_SOCKET.exists():
-                    for name in interaction.advance(time.monotonic()):
+                    names, bound_collision = advance_interaction_within_bound(
+                        interaction, time.monotonic(), deadline, bound_stop)
+                    for name in names:
                         print(f"Interaction {time.monotonic() - started:.0f}s: {name}", flush=True)
+                    stop_kind = None
+                    if bound_collision or interaction.halted:
+                        # Serial fatal receipts outrank a timer that fired during QMP input.
+                        panic_site = panic_detector.poll()
+                        terminal_reason = terminal_detector.poll()
+                        if (bound_collision and not panic_site and not terminal_reason
+                                and QMP_SOCKET.exists()
+                                and guest_shutdown_paused(read_run_state(QMP_SOCKET))):
+                            terminal_reason = "reset (triple fault or reset request)"
+                        stop_kind = interaction_stop_kind(
+                            bound_collision, interaction.halted, panic_site, terminal_reason)
+                        if stop_kind == "panic":
+                            print(f"Executive panic at {panic_site}; stopping bounded boot",
+                                  flush=True)
+                            capture_terminal_evidence("panic")
+                            break
+                        if stop_kind == "terminal":
+                            print(f"Guest terminal {terminal_reason}; stopping bounded boot",
+                                  flush=True)
+                            capture_terminal_evidence(terminal_reason)
+                            break
+                        if stop_kind == "bound":
+                            interaction_bound_incomplete = True
+                            print("Interaction stopped inside the original boot bound; "
+                                  "acceptance incomplete", flush=True)
+                            capture_terminal_evidence("interaction-bound")
+                            break
                     if interaction.finished:
                         print(f"Interaction finished: {interaction.summary()}", flush=True)
-                    if interaction.halted:
+                    if stop_kind == "checkpoint":
                         remaining = max(0, deadline - time.monotonic() - 20)
                         busy_pointer_probe = BusyPointerObservation.from_failed_interaction(
                             interaction, lambda name: capture_framebuffer(ROOT / name),
                             sample_busy_pointer_owner, INTERACTION_LOG,
                             max_seconds=min(90, remaining))
                         if busy_pointer_probe is not None:
-                            print("Guest step-2 busy cursor refused; observing without input "
-                                  "for at most 90s", flush=True)
+                            print(f"Guest step-{busy_pointer_probe.step} busy cursor refused; "
+                                  "observing without input for at most 90s", flush=True)
                         else:
                             terminal_reason = INTERACTION_CHECKPOINT_STOP
                             print("Guest interaction checkpoint failed; stopping bounded boot",
@@ -1602,9 +1677,17 @@ def main():
         if evidence:
             POST_SETUP_IDLE_MARKER.write_text(evidence + "\n")
             print(f"Post-setup idle stop: {evidence}", flush=True)
-    elif (bound_stop.is_set() and not panic_site and not terminal_reason
-            and not runner_failures):
-        BOUND_REACHED_MARKER.write_text(f"ran the whole {args.seconds}s bound\n")
+    elif bound_reached_without_guest_failure(
+            stopped=bound_stop.is_set(), interaction_incomplete=interaction_bound_incomplete,
+            panic_site=panic_site, terminal_reason=terminal_reason,
+            stationary_reason=stationary_reason,
+            startup_seen=b"boot: reading Simpleboot memory map" in serial,
+            captured=captured, runner_failures=runner_failures):
+        BOUND_REACHED_MARKER.write_text(
+            f"stopped within the original {args.seconds}s bound; "
+            f"interaction incomplete={interaction_bound_incomplete}\n")
+    if interaction_bound_incomplete:
+        runner_failures.append("interaction incomplete at original boot bound")
     visual_proof = None
     if interaction is not None:
         visual_proof = prove_recorded_ver_result(

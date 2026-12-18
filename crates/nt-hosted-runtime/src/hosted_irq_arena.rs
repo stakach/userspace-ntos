@@ -816,6 +816,10 @@ impl HostedIrqServiceCommand {
     }
 }
 
+#[path = "hosted_irq_arena/service_continuation.rs"]
+mod service_continuation;
+pub use service_continuation::{HostedIrqReadyService, HostedIrqServiceContinuation};
+
 #[path = "hosted_irq_pool_retirement.rs"]
 mod pool_retirement;
 
@@ -3873,6 +3877,72 @@ mod tests {
         control
             .root_finish_transaction(identity(), transaction)
             .unwrap();
+    }
+
+    #[test]
+    fn class_admission_refusal_keeps_running_service_until_exact_resume() {
+        let class_pool = core::sync::atomic::AtomicU64::new(crate::HOSTED_POOL_LOCK_FREE);
+        let port_pool = core::sync::atomic::AtomicU64::new(crate::HOSTED_POOL_LOCK_FREE);
+        let class_holder = crate::HostedPoolLockHolder::Component { stack_pointer: 0x1000_1000 };
+        let port_holder = crate::HostedPoolLockHolder::Component { stack_pointer: 0x1000_2000 };
+        crate::try_acquire_hosted_pool_lock(&class_pool, class_holder).unwrap();
+        crate::try_acquire_hosted_pool_lock(&port_pool, port_holder).unwrap();
+        let control = active_control();
+        let dispatch_page = HostedIrqDispatchPage::new(identity());
+        let service_page = HostedIrqServicePage::new(identity());
+        let transaction = control
+            .root_begin_transaction(identity(), HostedIrqTransactionClass::Dpc)
+            .unwrap();
+        let dispatch = dispatch_page.root_publish(
+            &control, identity(), transaction, 0,
+            dispatch(HostedIrqDispatchKind::DeferredProcedure),
+        ).unwrap();
+        dispatch_page.worker_begin(&control, identity(), dispatch).unwrap();
+        let command = HostedIrqServiceCommand {
+            kind: HostedIrqServiceKind::ClassServiceRequest,
+            service_id: 2,
+            target_domain_id: 1099511627801,
+            target_domain_cookie: 37,
+            authority_cookie: 37,
+            grant: HostedIrqGrantIdentity::for_lane(identity(), 3).unwrap(),
+            argument_count: 4,
+            arguments: [0x1000, 0x2000, 0x2018, 0x3000, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let service = service_page.worker_publish(
+            &control, identity(), transaction, 0, command,
+        ).unwrap();
+        assert_eq!(service_page.root_begin(&control, identity(), service), Ok(command));
+        let cursor = HostedIrqServiceCursor::new(identity(), transaction, dispatch, service).unwrap();
+        let held = HostedIrqServiceContinuation::retain_no_effect(cursor, command, (7u64, 9u64))
+            .unwrap();
+        assert_eq!(
+            crate::try_acquire_hosted_pool_lock(&class_pool, crate::HostedPoolLockHolder::Root),
+            Err(class_holder),
+        );
+        assert_eq!(service_page.root_running_command(&control, identity(), service), Ok(command));
+        assert_eq!(service_page.root_acknowledged(identity(), service), Ok(false));
+        crate::release_hosted_pool_lock(&class_pool, class_holder).unwrap();
+        let ready = held.try_resume(cursor, command, (7u64, 9u64)).ok().unwrap();
+        assert_eq!(
+            crate::try_acquire_hosted_pool_lock(&port_pool, crate::HostedPoolLockHolder::Root),
+            Err(port_holder),
+        );
+        let held = ready.defer_no_effect();
+        assert_eq!(service_page.root_running_command(&control, identity(), service), Ok(command));
+        assert_eq!(service_page.root_acknowledged(identity(), service), Ok(false));
+        crate::release_hosted_pool_lock(&port_pool, port_holder).unwrap();
+        let ready = held.try_resume(cursor, command, (7u64, 9u64)).ok().unwrap();
+        assert_eq!(ready.into_parts(), (cursor, command, (7u64, 9u64)));
+        for pool in [&class_pool, &port_pool] {
+            crate::try_acquire_hosted_pool_lock(pool, crate::HostedPoolLockHolder::Root).unwrap();
+            crate::release_hosted_pool_lock(pool, crate::HostedPoolLockHolder::Root).unwrap();
+        }
+        service_page.root_complete(&control, identity(), service, success(0)).unwrap();
+        assert!(service_page.root_complete(&control, identity(), service, success(0)).is_err());
+        service_page.worker_acknowledge(&control, identity(), service).unwrap();
+        dispatch_page.worker_complete(&control, identity(), dispatch, success(0)).unwrap();
+        dispatch_page.root_acknowledge(&control, identity(), dispatch).unwrap();
+        control.root_finish_transaction(identity(), transaction).unwrap();
     }
 
     #[test]

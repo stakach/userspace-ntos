@@ -13,6 +13,11 @@ const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver
 const TIMER: &str = include_str!("../../../components/ntos-executive/src/timer_deadline.rs");
 const RECEIVE_ARM: &str =
     include_str!("../../../components/ntos-executive/src/executor/receive_arm.rs");
+const PARKED_TURNS: &str =
+    include_str!("../../../components/ntos-executive/src/executor/parked_turns.rs");
+const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor/flow.rs");
+const MAINTENANCE: &str =
+    include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
 
 fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
     source
@@ -127,6 +132,45 @@ fn queued_wait_acks_the_current_notification_and_arms_no_timer_before_receive() 
     let ack = function_body(MAIN, "unsafe fn ack_parked_queued_callback_timer(");
     assert!(ack.contains("delay_timer_ack_irq()") && !ack.contains("wake_due"));
     assert!(!MAIN.contains("DELAY_TIMER_SOURCE_ROOT_QUEUED_CALLBACK_RETRY"));
+}
+
+/// #818: ACKing a timer can resume the callback and park the same claim with a new Reply.
+/// Both paths that finish notification service must reselect that claim before using it.
+#[test]
+fn serviced_notification_refreshes_the_owned_turn_before_credit_or_scheduler_service() {
+    let refresh = function_body(
+        PARKED_TURNS,
+        "pub(super) unsafe fn refresh_queued_callback_after_notification(",
+    );
+    assert!(refresh.contains("queued_callback_top()")
+        && refresh.contains("ParkedRootQueuedCallbackPermit::retained()")
+        && refresh.contains("permit.is_exact()")
+        && refresh.contains("permit.0.refreshes(expected)"));
+
+    let maintenance = function_body(MAINTENANCE, "pub(super) unsafe fn maintain(");
+    let service = maintenance.find("service_parked_queued_callback_notification(lp.msg.badge)").unwrap();
+    let refreshed = maintenance.find("refresh_queued_callback_after_notification(selector)").unwrap();
+    let credited = maintenance.find("record_queued_callback_notification(").unwrap();
+    assert!(service < refreshed && refreshed < credited,
+        "credit the authenticated current Reply after service");
+    assert!(maintenance[service..refreshed].contains(".is_err()")
+        && maintenance[service..refreshed].contains("return ControlFlow::Break(Turn::Exit)"),
+        "uncertain notification ACK must never reach credit");
+    assert!(maintenance[credited..].starts_with("record_queued_callback_notification(permit.0)"),
+        "credit the refreshed permit, never the stale selector");
+
+    let flow = function_body(FLOW, "pub(super) unsafe fn park_queued_callback_root_receive(");
+    let service = flow.find("service_parked_queued_callback_notification(msg.badge)").unwrap();
+    let refreshed = flow.find("refresh_queued_callback_after_notification(permit.0)").unwrap();
+    let recorded = flow.find("record_queued_callback_notification(permit.0)").unwrap();
+    let scheduled = flow.find("service_parked_queued_callback_scheduler(&permit").unwrap();
+    assert!(service < refreshed && refreshed < recorded && recorded < scheduled,
+        "a completed ACK must retain exact credit through a refused scheduler service");
+    assert!(flow[service..refreshed].contains(".is_err()")
+        && flow[service..refreshed].contains("return QueuedCallbackPark::Turn(Turn::Exit)"),
+        "uncertain notification ACK must never reach scheduler service");
+    assert!(flow[refreshed..scheduled].contains("permit = current"),
+        "scheduler service must use the refreshed physical Reply");
 }
 
 #[test]

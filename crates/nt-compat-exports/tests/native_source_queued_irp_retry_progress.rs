@@ -7,7 +7,7 @@ fn queue_retries_only_after_owned_continuation_progress() {
     let source = include_str!("../../../components/ntos-executive/src/hosted_file_owners.rs");
     let queue = source.split_once("fn queue_unadmitted(id: u64, prepared: PreparedExternalFileIrp, reason: QueueReason) {")
         .unwrap().1.split_once("\n}\n\nfn queued_admissions").unwrap().0;
-    let redrive = source.split_once("fn redrive_queued(id: u64) -> QueuedReadRedriveOutcome {")
+    let redrive = source.split_once("fn redrive_queued(id: u64, current_generation: Option<u64>) -> QueuedReadRedriveOutcome {")
         .unwrap().1.split_once("let Some(irp_id)").unwrap().0;
     let fixture = format!("{SUPPORT}\nfn queue_unadmitted(id: u64, prepared: PreparedExternalFileIrp, reason: QueueReason) {{{queue}\n}}\n\
         fn consume_redrive_prefix(id: u64) -> QueuedReadRedriveOutcome {{{redrive}\n\

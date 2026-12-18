@@ -53,12 +53,91 @@ struct Work {
     source_released: bool,
     cancel_requested: bool,
     ack: Option<Ack>,
+    // One selected step's no-effect or owned-wait certificate. Reset before every advance;
+    // it is not a durable phase or a reason to replay a foreign ACK.
+    nested_step: Option<nt_component_suspension::NestedChildRedrive>,
+}
+
+/// The retained owner fields that prove an advance changed its phase. A selected
+/// Work is not progress by itself: a refused completion can restore the same
+/// retained owner while another exact nested wait is ready to resume.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WorkProgressSnapshot {
+    prepared: bool,
+    discarded: bool,
+    returned: bool,
+    retained: bool,
+    ack_return: bool,
+    terminal: bool,
+    initial_status: Option<i32>,
+    reply_entered: bool,
+    source_published: bool,
+    source_completion_witness: bool,
+    source_stop_witness: bool,
+    source_completion_marked: bool,
+    terminal_retired: bool,
+    source_released: bool,
+    cancel_requested: bool,
+    ack_reply_entered: Option<bool>,
+    actor_held: bool,
 }
 
 static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<(usize, DriverInstance, u64)> = Vec::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static START_FDO_TRACE_N: AtomicU64 = AtomicU64::new(0);
+static START_FDO_COMPLETION_REFUSAL_TRACE_N: AtomicU64 = AtomicU64::new(0);
+
+fn trace_start_fdo_completion_refusal(
+    work: &Work,
+    error: nt_pnp_manager::StartFdoForwardError,
+    provider_irp: IrpId,
+) {
+    if START_FDO_COMPLETION_REFUSAL_TRACE_N.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    use nt_pnp_manager::StartFdoForwardError as Error;
+    let (variant, status, reason): (&[u8], i32, Option<&'static str>) = match error {
+        Error::WrongIdentity => (b"WrongIdentity", 0, None),
+        Error::WrongSource => (b"WrongSource", 0, None),
+        Error::WrongLower => (b"WrongLower", 0, None),
+        Error::SameDomain => (b"SameDomain", 0, None),
+        Error::Upper(status) => (b"Upper", status.raw(), None),
+        Error::Lower(status) => (b"Lower", status.raw(), None),
+        Error::LowerCompletionPrepare { status, reason } => (
+            b"LowerCompletionPrepare",
+            status.raw(),
+            reason.map(|reason| reason.as_str()),
+        ),
+        Error::Prepare(status) => (b"Prepare", status.raw(), None),
+        Error::Dispatch(status) => (b"Dispatch", status.raw(), None),
+        Error::WrongTerminal => (b"WrongTerminal", 0, None),
+        Error::ProviderAckRequired => (b"ProviderAckRequired", 0, None),
+        Error::SourceCompletionRequired => (b"SourceCompletionRequired", 0, None),
+    };
+    print_str(b"[start-fdo-completion-refusal-494] variant/status/route/lane/generation/epoch/reply/token/provider/source=");
+    print_str(variant);
+    print_str(b"/");
+    print_hex(status as u32);
+    for value in [
+        work.route.badge(),
+        u64::from(work.dispatch.lane().index),
+        work.dispatch.lane().generation,
+        work.dispatch.epoch(),
+        work.reply,
+        work.token,
+        provider_irp.raw(),
+        work.source_irp.raw(),
+    ] {
+        print_str(b"/");
+        print_u64(value);
+    }
+    if let Some(reason) = reason {
+        print_str(b" reason=");
+        print_str(reason.as_bytes());
+    }
+    print_str(b"\n");
+}
 
 fn trace_start_fdo(work: &Work, phase: &[u8], provider_irp: IrpId) {
     if START_FDO_TRACE_N.fetch_add(1, Ordering::Relaxed) >= 128 {
@@ -307,6 +386,7 @@ pub(super) unsafe fn submit(
         source_released: false,
         cancel_requested: false,
         ack: None,
+        nested_step: None,
     };
     let index = if let Some(index) = index {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
@@ -339,6 +419,7 @@ fn status_for_forward(error: nt_pnp_manager::StartFdoForwardError) -> i32 {
     match error {
         nt_pnp_manager::StartFdoForwardError::Upper(status)
         | nt_pnp_manager::StartFdoForwardError::Lower(status)
+        | nt_pnp_manager::StartFdoForwardError::LowerCompletionPrepare { status, .. }
         | nt_pnp_manager::StartFdoForwardError::Prepare(status)
         | nt_pnp_manager::StartFdoForwardError::Dispatch(status) => status.raw(),
         _ => INVALID,
@@ -346,6 +427,28 @@ fn status_for_forward(error: nt_pnp_manager::StartFdoForwardError) -> i32 {
 }
 
 impl Work {
+    fn progress_snapshot(&self) -> WorkProgressSnapshot {
+        WorkProgressSnapshot {
+            prepared: self.prepared.is_some(),
+            discarded: self.discarded.is_some(),
+            returned: self.returned.is_some(),
+            retained: self.retained.is_some(),
+            ack_return: self.ack_return.is_some(),
+            terminal: self.terminal.is_some(),
+            initial_status: self.initial_status,
+            reply_entered: self.reply_entered,
+            source_published: self.source_published,
+            source_completion_witness: self.source_completion_witness.is_some(),
+            source_stop_witness: self.source_stop_witness.is_some(),
+            source_completion_marked: self.source_completion_marked,
+            terminal_retired: self.terminal_retired,
+            source_released: self.source_released,
+            cancel_requested: self.cancel_requested,
+            ack_reply_entered: self.ack.as_ref().map(|ack| ack.reply_entered),
+            actor_held: self.actor.is_held(),
+        }
+    }
+
     unsafe fn provider_dispatch_ready(&self) -> bool {
         let Some(route) = hosted_ingress_sources::primary_route(self.lower_instance) else {
             return true;
@@ -518,6 +621,7 @@ impl Work {
             .completed_irp(retained.provider_irp())
             .is_none()
         {
+            self.nested_step = Some(nt_component_suspension::NestedChildRedrive::OwnedPending);
             self.retained = Some(retained);
             return;
         }
@@ -527,7 +631,11 @@ impl Work {
             match retained.prepare_completion(hosted_pnp_manager_mut(), io_manager_mut(), identity)
             {
                 Ok(invocation) => invocation,
-                Err((_, retained)) => {
+                Err((error, retained)) => {
+                    trace_start_fdo_completion_refusal(self, error, retained.provider_irp());
+                    // Preparation validates before reserving the completion or invoking
+                    // its backend ACK. This exact owner therefore made no foreign effect.
+                    self.nested_step = Some(nt_component_suspension::NestedChildRedrive::Waiting);
                     self.retained = Some(retained);
                     return;
                 }
@@ -855,11 +963,12 @@ impl Work {
     }
 }
 
-unsafe fn redrive_one(nested_only: bool) -> bool {
+unsafe fn redrive_one(nested_only: bool) -> Option<nt_component_suspension::NestedChildRedrive> {
+    use nt_component_suspension::NestedChildRedrive as Outcome;
     let _durable = crate::allocator::enter_durable();
     let count = (&*core::ptr::addr_of!(WORK)).len();
     if count == 0 {
-        return false;
+        return None;
     }
     let start = CURSOR.load(Ordering::Relaxed) as usize % count;
     let Some((index, mut work)) = (0..count).find_map(|step| {
@@ -878,14 +987,14 @@ unsafe fn redrive_one(nested_only: bool) -> bool {
             .take()
             .map(|work| (index, work))
     }) else {
-        return false;
+        return None;
     };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING))
         .try_reserve(1)
         .is_err()
     {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
-        return false;
+        return Some(Outcome::Waiting);
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push((
         index,
@@ -893,7 +1002,14 @@ unsafe fn redrive_one(nested_only: bool) -> bool {
         work.source.source_irp_address(),
     ));
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+    work.nested_step = None;
+    let before = work.progress_snapshot();
     let done = work.advance();
+    let outcome = if done || work.progress_snapshot() != before {
+        Outcome::Progressed
+    } else {
+        work.nested_step.unwrap_or(Outcome::Uncertain)
+    };
     if !done {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
     }
@@ -903,7 +1019,7 @@ unsafe fn redrive_one(nested_only: bool) -> bool {
             .map(|row| row.0),
         Some(index)
     );
-    true
+    Some(outcome)
 }
 
 pub(super) unsafe fn redrive() {
@@ -924,7 +1040,8 @@ pub(super) unsafe fn nested_work_ready() -> bool {
         })
 }
 
-pub(super) unsafe fn redrive_nested_ready() -> bool {
+pub(super) unsafe fn redrive_nested_ready()
+    -> Option<nt_component_suspension::NestedChildRedrive> {
     redrive_one(true)
 }
 

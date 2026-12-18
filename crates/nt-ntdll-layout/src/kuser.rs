@@ -195,14 +195,22 @@ pub fn tick_count_to_milliseconds(tick_count: u64, multiplier: u32) -> u32 {
 /// `page.add(offset)` identifies a readable native `KSYSTEM_TIME`.
 pub unsafe fn read_ksystem_time(page: *const u8, offset: usize) -> u64 {
     loop {
-        let high1 = unsafe { core::ptr::read_volatile(page.add(offset + 4) as *const u32) };
-        let low = unsafe { core::ptr::read_volatile(page.add(offset) as *const u32) };
-        let high2 = unsafe { core::ptr::read_volatile(page.add(offset + 8) as *const u32) };
-        if high1 == high2 {
-            return (u64::from(high1) << 32) | u64::from(low);
+        if let Some(value) = unsafe { try_read_ksystem_time(page, offset) } {
+            return value;
         }
         core::hint::spin_loop();
     }
+}
+
+/// Sample one `KSYSTEM_TIME` without waiting on a concurrent publisher.
+///
+/// # Safety
+/// `page.add(offset)` identifies a readable native `KSYSTEM_TIME`.
+pub unsafe fn try_read_ksystem_time(page: *const u8, offset: usize) -> Option<u64> {
+    let high1 = unsafe { core::ptr::read_volatile(page.add(offset + 4) as *const u32) };
+    let low = unsafe { core::ptr::read_volatile(page.add(offset) as *const u32) };
+    let high2 = unsafe { core::ptr::read_volatile(page.add(offset + 8) as *const u32) };
+    (high1 == high2).then_some((u64::from(high1) << 32) | u64::from(low))
 }
 
 /// Read the shared tick counter and apply the page's fixed-point multiplier.
@@ -450,6 +458,23 @@ mod tests {
         for offset in [INTERRUPT_TIME, SYSTEM_TIME, TICK_COUNT] {
             assert_eq!(read_u32(&page.0, offset + 4), read_u32(&page.0, offset + 8));
         }
+    }
+
+    #[test]
+    fn single_sample_declines_a_clock_during_high_word_publication() {
+        #[repr(align(8))]
+        struct AlignedPage([u8; PAGE_SIZE]);
+
+        let mut page = AlignedPage([0; PAGE_SIZE]);
+        let sample = |page: &AlignedPage| unsafe {
+            try_read_ksystem_time(page.0.as_ptr(), INTERRUPT_TIME)
+        };
+        put_u32(&mut page.0, INTERRUPT_TIME + 4, 3);
+        put_u32(&mut page.0, INTERRUPT_TIME + 8, 4);
+        assert_eq!(sample(&page), None);
+        put_u32(&mut page.0, INTERRUPT_TIME, 11);
+        put_u32(&mut page.0, INTERRUPT_TIME + 4, 4);
+        assert_eq!(sample(&page), Some((4u64 << 32) | 11));
     }
 
     #[test]

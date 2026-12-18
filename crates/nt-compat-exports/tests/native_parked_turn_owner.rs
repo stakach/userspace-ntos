@@ -132,10 +132,18 @@ unsafe fn can_park_queued(p: &Parked) -> bool { queued_callback_turn_can_park(p)
 unsafe fn prepare_queued(p: &mut Parked) -> bool {
     prepare_parked_queued_callback_receive(p, &ExecNtHandler)
 }
+unsafe fn prepare_retained(p: &mut Parked) -> bool {
+    prepare_parked_retained_receive(p, &ExecNtHandler)
+}
 unsafe fn ensure_queued(p: &mut Parked, permit: &ParkedRootQueuedCallbackPermit) -> bool {
     ensure_queued_callback_root_turn(p, permit)
 }
 unsafe fn settle_queued(p: &mut Parked) -> bool { settle_parked_queued_callback_turn(p) }
+unsafe fn refresh_after_notification(
+    p: &mut Parked, expected: driver_launch::QueuedCallbackSelector,
+) -> Option<ParkedRootQueuedCallbackPermit> {
+    p.refresh_queued_callback_after_notification(expected)
+}
 /// What code outside the root loop reads: (AddDevice fence, queued fence).
 fn observed() -> (bool, bool) {
     let snapshot = parked_turn_snapshot();
@@ -199,7 +207,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 16 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 18 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -591,6 +599,44 @@ fn queued_callback_turn_follows_its_claim_and_programs_no_timer() {
 }
 
 #[test]
+fn serviced_notification_reselects_only_the_same_claims_current_reply() {
+    let _guard = begin();
+    let mut p = parked();
+    let original = Selector { claim: 1, reply: 70 };
+    unsafe {
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(original));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        let permit = ParkedRootQueuedCallbackPermit::retained().unwrap();
+        assert!(ensure_queued(&mut p, &permit));
+        take_log();
+
+        // The ACKed timer serviced the callback, and its own row parked a new Reply.
+        let refreshed = Selector { claim: 1, reply: 71 };
+        *driver_launch::REFRESHED.lock().unwrap() = Some(refreshed);
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(refreshed));
+        assert_eq!(refresh_after_notification(&mut p, original).unwrap().0, refreshed);
+        assert_eq!(queued_owners(&p), vec![refreshed]);
+        assert!(take_log().is_empty(), "refresh keeps one retirement watch");
+
+        // A stale arrival cannot claim the new Reply. A duplicate can observe it again,
+        // but this observation alone grants no scheduler credit.
+        assert!(refresh_after_notification(&mut p, original).is_none());
+        assert_eq!(refresh_after_notification(&mut p, refreshed).unwrap().0, refreshed);
+
+        // An action for another claim never changes this turn.
+        let foreign = Selector { claim: 2, reply: 80 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(foreign));
+        assert!(refresh_after_notification(&mut p, refreshed).is_none());
+        assert_eq!(queued_owners(&p), vec![refreshed]);
+
+        // An uncertain service with no authenticated current action grants no owner.
+        *driver_launch::ACTION.lock().unwrap() = None;
+        assert!(refresh_after_notification(&mut p, refreshed).is_none());
+        assert_eq!(queued_owners(&p), vec![refreshed]);
+    }
+}
+
+#[test]
 fn queued_callback_fence_outlives_its_turns_until_no_callback_is_unsettled() {
     let _guard = begin();
     let mut p = parked();
@@ -832,6 +878,44 @@ fn retained_class_startup_wakes_the_queued_turn_once_per_owned_phase() {
         assert!(!blocks_now(&mut p), "a changed exact restore phase gets one root poll");
         assert!(blocks_now(&mut p));
         assert!(queued_owners(&p).contains(&selector), "the callback still owns its Reply");
+    }
+}
+
+/// #831 (KVM 49946953218 boot 2): one callback claim moved from Reply 81990 to
+/// 81998 while its member remained parked on a root-owned service wait. The
+/// retained receive must follow that same claim before the next timer arrival;
+/// its old Reply cannot receive the new notification credit.
+#[test]
+fn retained_service_wait_refreshes_the_same_claims_reply() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        let first = Selector { claim: 18, reply: 81990 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(first));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact claim");
+        assert!(ensure_queued(&mut p, &permit));
+        assert_eq!(queued_owners(&p), vec![first]);
+
+        let refreshed = Selector { claim: 18, reply: 81998 };
+        *driver_launch::REFRESHED.lock().unwrap() = Some(refreshed);
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::ServiceOwnedWait(refreshed));
+        assert!(!can_park_queued(&p), "a service-owned wait uses the retained receive");
+        assert!(prepare_retained(&mut p));
+        assert_eq!(queued_owners(&p), vec![refreshed],
+            "a retained receive kept the old Reply after this claim moved");
+        assert_eq!(queued_callback_notification_owner(&mut p), Some(refreshed),
+            "the next notification must credit the refreshed physical owner");
+        assert_eq!(observed(), (false, true), "the same claim keeps its root fence");
+        assert_eq!(take_log(), vec!["watch:18".to_owned()],
+            "Reply rotation must not create a second retirement watch");
+
+        let other = Selector { claim: 19, reply: 82006 };
+        *driver_launch::REFRESHED.lock().unwrap() = Some(other);
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::ServiceOwnedWait(other));
+        assert_eq!(queued_callback_notification_owner(&mut p), None,
+            "a different claim cannot inherit the retained turn's notification");
+        assert_eq!(queued_owners(&p), vec![refreshed]);
     }
 }
 

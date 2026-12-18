@@ -15,7 +15,7 @@ from scripts.ci_kvm_interaction import load_script, screenshot_name
 
 
 ROOT = Path(__file__).resolve().parents[2]
-FRAME = "native-kvm-interact-07-ver-rearm-1.ppm"
+FRAME = "native-kvm-interact-08-ver-rearm-1.ppm"
 FRAME_SHA = "357165dde98a88b2b2c365db03bb41da54c6e397a62602b111d8a82726990a24"
 VER_OCR = ("C:\\Users\\User>ver\n"
            "Microsoft Windows [Version 10.0.26100.1]\n"
@@ -38,11 +38,11 @@ class RecordedVerCaptureTests(unittest.TestCase):
         return select(self.runner, self.script, log, root)
 
     @staticmethod
-    def receipt(log, frame=FRAME, *, step=7, name="ver", action=True):
+    def receipt(log, frame=FRAME, *, step=8, name="ver", action=True):
         rows = []
         if action:
             rows.append({"elapsed_seconds": 211.22, "event": "action", "step": step,
-                         "name": name, "action": 1, "kind": "type", "argument": "ver\n",
+                         "name": name, "action": 1, "kind": "key", "argument": ["ret"],
                          "serial_bytes": 8842719})
         rows.append({"elapsed_seconds": 231.38, "event": "screenshot", "step": step,
                      "name": name, "file": frame, "serial_bytes": 8924033})
@@ -73,7 +73,7 @@ class RecordedVerCaptureTests(unittest.TestCase):
             log = root / "native-kvm-interact.jsonl"
             with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                 ocr.return_value = subprocess.CompletedProcess([], 0, VER_OCR, "")
-                for kwargs in ({"step": 6}, {"name": "command-prompt"},
+                for kwargs in ({"step": 7}, {"name": "command-prompt"},
                                {"action": False}, {"frame": "../" + FRAME}):
                     with self.subTest(receipt=kwargs):
                         self.receipt(log, **kwargs)
@@ -87,11 +87,11 @@ class RecordedVerCaptureTests(unittest.TestCase):
             image.write_bytes(b"P6\n1 1\n255\n\0\0\0")
             log = root / "native-kvm-interact.jsonl"
             self.receipt(log)
-            self.runner.index = 6
+            self.runner.index = 7
             with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                 ocr.return_value = subprocess.CompletedProcess([], 0, VER_OCR, "")
                 self.assertFalse(self.prove(root, log).passed)
-                self.runner.index = 7
+                self.runner.index = 8
                 with patch("scripts.ci_kvm_smoke.prove_ver_result") as proof:
                     proof.return_value = SimpleNamespace(
                         passed=True, image_name=FRAME, image_sha256="wrong", error="")
@@ -104,9 +104,9 @@ class RecordedVerCaptureTests(unittest.TestCase):
             log = root / "native-kvm-interact.jsonl"
             self.receipt(log)
             with log.open("a") as output:
-                output.write(json.dumps({"event": "action", "step": 7, "name": "ver",
-                                         "action": 1, "kind": "type",
-                                         "argument": "ver\n"}) + "\n")
+                output.write(json.dumps({"event": "action", "step": 8, "name": "ver",
+                                         "action": 1, "kind": "key",
+                                         "argument": ["ret"]}) + "\n")
             with patch("scripts.ci_kvm_visual_proof.subprocess.run") as ocr:
                 ocr.return_value = subprocess.CompletedProcess([], 0, VER_OCR, "")
                 self.assertFalse(self.prove(root, log).passed)
