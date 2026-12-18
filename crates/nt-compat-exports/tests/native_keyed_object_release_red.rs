@@ -1,5 +1,6 @@
 //! Exercise the native keyed-event terminal lifetime after the Reply is Free. The object
 //! generation remains pinned until its independent checked reference release succeeds.
+//! A due timeout refused before native entry keeps that same owner and paces its next retry.
 
 use std::process::Command;
 
@@ -13,12 +14,19 @@ fn function<'a>(source: &'a str, signature: &str) -> &'a str {
 fn checked_object_release_refusal_retries_without_replaying_freed_reply() {
     let source = include_str!("../../../components/ntos-executive/src/main.rs");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let time = include_str!("../../../crates/nt-time/src/lib.rs");
+    let clock_start = time.find("#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct TimeSnapshot {").unwrap();
+    let clock_end = clock_start + time[clock_start..].find("\n}").unwrap() + 2;
+    let deadline_start = time.find("#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]\npub enum Deadline {").unwrap();
+    let deadline_end = deadline_start + time[deadline_start..].find("\n#[cfg(test)]").unwrap();
+    let support = SUPPORT.replace("/* PRODUCTION_TIME */", &format!("{}\n{}",
+        &time[clock_start..clock_end], &time[deadline_start..deadline_end]));
     let mut fixture = format!(
         "extern crate alloc;\n#[path={:?}] mod process_identity;\n#[path={:?}] mod keyed_event;\n#[path={:?}] mod reply_pool;\n{}\n",
         root.join("nt-types/src/process_identity.rs"),
         root.join("nt-user-host/src/keyed_event.rs"),
         root.join("nt-component-suspension/src/root_reply_replacement.rs"),
-        SUPPORT,
+        support,
     );
     let pure = include_str!("../../../crates/nt-user-host/src/keyed_wait.rs");
     let (implementation, _) = pure.split_once("\n#[cfg(test)]").expect("pure test boundary");
@@ -105,14 +113,7 @@ use keyed_wait::{KeyedWaitReplyOwner, KeyedWaitReplyPhase, KeyedWaiterRecord, Ke
 use reply_pool::{RootReplyIdentity, RootReplySlotState, RootReplySlotTable};
 mod nt_user_host { pub mod keyed_event { pub use crate::keyed_event::*; } }
 mod nt_delay_execution {
-    #[derive(Clone, Copy)]
-    pub struct TimeSnapshot { pub monotonic_100ns: u64 }
-    #[derive(Clone, Copy)]
-    pub enum Deadline { Infinite }
-    impl Deadline {
-        pub fn monotonic_target(self, _: TimeSnapshot) -> Option<u64> { None }
-        pub fn is_due(self, _: TimeSnapshot) -> bool { false }
-    }
+    /* PRODUCTION_TIME */
 }
 mod nt_time { pub use crate::nt_delay_execution::TimeSnapshot; }
 mod nt_component_suspension {
@@ -128,8 +129,11 @@ mod spawn_hosts {
     use crate::nt_component_suspension::ReplyBindingObservation;
     pub unsafe fn query_component_reply_binding(tcb: u64, _: u64)
         -> Result<ReplyBindingObservation, ()> {
-        Ok(if tcb == 1 { ReplyBindingObservation::Free }
-            else { ReplyBindingObservation::BoundToTarget })
+        use std::sync::atomic::Ordering;
+        crate::BINDING_QUERIES.fetch_add(1, Ordering::Relaxed);
+        Ok(if tcb == 1 || !crate::BINDING_READY.load(Ordering::Relaxed) {
+            ReplyBindingObservation::Free
+        } else { ReplyBindingObservation::BoundToTarget })
     }
     pub mod shared_ingress { pub mod owner { pub mod runtime {
         #[derive(Clone, Copy)]
@@ -188,11 +192,20 @@ impl ExecNtHandler {
         self.references = self.references.checked_sub(1).expect("object ref released once");
         true
     }
-    fn validate_provider_logical_caller(&self, caller: Caller) -> bool { self.caller == caller }
+    fn validate_provider_logical_caller(&self, caller: Caller) -> bool {
+        CALLER_QUERIES.fetch_add(1, Ordering::Relaxed);
+        self.caller == caller && INGRESS_ADMITTED.load(Ordering::Relaxed)
+    }
 }
 static mut REPLY_POOL: RootReplySlotTable = RootReplySlotTable::uninitialized();
 static REPLY_MAIN_SLOT: AtomicU64 = AtomicU64::new(0);
 static SENDS: AtomicU64 = AtomicU64::new(0);
+static SEND_ACK: AtomicBool = AtomicBool::new(true);
+static LAST_STATUS: AtomicU64 = AtomicU64::new(0);
+static INGRESS_ADMITTED: AtomicBool = AtomicBool::new(true);
+static BINDING_READY: AtomicBool = AtomicBool::new(true);
+static CALLER_QUERIES: AtomicU64 = AtomicU64::new(0);
+static BINDING_QUERIES: AtomicU64 = AtomicU64::new(0);
 static FREES: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicU64 = AtomicU64::new(0);
 static DELETES: AtomicU64 = AtomicU64::new(0);
@@ -236,13 +249,15 @@ mod root_reply_park {
 enum ClientReplyTimingObservation {
     NewlyAcknowledged(u64), AlreadyAcknowledged, UnverifiedDelivered, Refused,
 }
-unsafe fn client_reply_on_observed(cap: u64, _: u64, _: u64, _: u64, _: u64, _: u64)
+unsafe fn client_reply_on_observed(cap: u64, _: u64, status: u64, _: u64, _: u64, _: u64)
     -> ClientReplyTimingObservation {
     let pool = wait_reply_pool_ref();
     let identity = pool.find_cap(cap).expect("exact parked Reply");
     assert_eq!(pool.state(identity), Ok(RootReplySlotState::Used));
     SENDS.fetch_add(1, Ordering::Relaxed);
-    ClientReplyTimingObservation::UnverifiedDelivered
+    LAST_STATUS.store(status, Ordering::Relaxed);
+    if SEND_ACK.load(Ordering::Relaxed) { ClientReplyTimingObservation::UnverifiedDelivered }
+    else { ClientReplyTimingObservation::Refused }
 }
 fn thread_wait_state_clear_badge_ready(_: &mut ExecNtHandler, badge: u64) {
     assert_eq!(badge, 23);
@@ -259,6 +274,10 @@ unsafe fn untyped_retype_r(_: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
 "#;
 
 const CASES: &str = r#"
+fn snapshot(now: u64) -> nt_time::TimeSnapshot {
+    nt_time::TimeSnapshot { monotonic_100ns: now, system_time_100ns: now + 1000,
+        clock_generation: 1 }
+}
 fn rendezvous(object: u64, generation: u64, side: KeyedEventSide) -> KeyedEventRendezvous {
     KeyedEventRendezvous::admit(object, ProcessIdentity {
         pid: 23, generation: ProcessGeneration::Hosted(generation),
@@ -269,6 +288,12 @@ unsafe fn reset() -> RootReplyIdentity {
     *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) = KeyedWaiterTable::new();
     *core::ptr::addr_of_mut!(REPLY_POOL) = RootReplySlotTable::new(1).unwrap();
     SENDS.store(0, Ordering::Relaxed);
+    SEND_ACK.store(true, Ordering::Relaxed);
+    LAST_STATUS.store(0, Ordering::Relaxed);
+    INGRESS_ADMITTED.store(true, Ordering::Relaxed);
+    BINDING_READY.store(true, Ordering::Relaxed);
+    CALLER_QUERIES.store(0, Ordering::Relaxed);
+    BINDING_QUERIES.store(0, Ordering::Relaxed);
     FREES.store(0, Ordering::Relaxed);
     READY.store(0, Ordering::Relaxed);
     DELETES.store(0, Ordering::Relaxed);
@@ -338,7 +363,7 @@ unsafe fn exercise(release_side: bool, cancelled: bool) {
         assert_eq!(pool.state(free), Ok(RootReplySlotState::Free));
         pool.mark_used(free).unwrap()
     };
-    let now = nt_time::TimeSnapshot { monotonic_100ns: 100_000_000 };
+    let now = snapshot(100_000_000);
     NOW.store(now.monotonic_100ns, Ordering::Relaxed);
     if release_side { keyed_release_wait_wake_due(&mut handler, now); }
     else { keyed_wait_wake_due(&mut handler, now); }
@@ -376,7 +401,7 @@ fn native_keyed_pin_admission_rollback_retains_only_reference() { unsafe {
     assert_eq!(handler.references, 1);
     assert_eq!(handler.release_calls, 1);
     assert!(!keyed_wait_wake_one(&mut handler, rendezvous(71, 73, KeyedEventSide::Release), 0));
-    let now = nt_time::TimeSnapshot { monotonic_100ns: 100_000_000 };
+    let now = snapshot(100_000_000);
     NOW.store(now.monotonic_100ns, Ordering::Relaxed);
     keyed_wait_wake_due(&mut handler, now);
     assert!(keyed_waiter_record(0).is_none());
@@ -387,4 +412,179 @@ fn native_keyed_pin_admission_rollback_retains_only_reference() { unsafe {
     assert_eq!(FREES.load(Ordering::Relaxed), 0);
     assert_eq!(KEYED_WAIT_PARKED_COUNT.load(Ordering::Relaxed), 0);
 }}
+
+fn timeout_setup(release_side: bool, deadline: nt_delay_execution::Deadline)
+    -> (ExecNtHandler, KeyedWaitIdentity, KeyedEventRendezvous) {
+    unsafe {
+        let reply = reset();
+        let side = if release_side { KeyedEventSide::Release } else { KeyedEventSide::Wait };
+        let parked = rendezvous(71, 73, side);
+        let caller = Caller { process: parked.process() };
+        let handler = ExecNtHandler { object: 71, references: 1, refusal: false,
+            release_calls: 0, caller };
+        let identity = KeyedWaitIdentity { caller, reply, hosted: None };
+        let table = if release_side { &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS) }
+            else { &mut *core::ptr::addr_of_mut!(KEYED_WAITERS) };
+        assert!(table.park(KeyedWaiterRecord { rendezvous: parked, reply_cap: reply.cap(),
+            tid: 19, deadline, owner: KeyedWaitReplyOwner::new(identity), reconcile_at_100ns: 0 }));
+        (handler, identity, parked)
+    }
+}
+fn timeout_record(release_side: bool) -> Option<NativeKeyedWaiter> {
+    if release_side { keyed_release_waiter_record(0) } else { keyed_waiter_record(0) }
+}
+fn timeout_next(release_side: bool, now: nt_time::TimeSnapshot) -> Option<u64> {
+    unsafe {
+        let table = if release_side { &*core::ptr::addr_of!(KEYED_RELEASE_WAITERS) }
+            else { &*core::ptr::addr_of!(KEYED_WAITERS) };
+        table.next_deadline(now)
+    }
+}
+fn timeout_drain(handler: &mut ExecNtHandler, release_side: bool, now: nt_time::TimeSnapshot) -> u64 {
+    NOW.store(now.monotonic_100ns, Ordering::Relaxed);
+    unsafe {
+        if release_side { keyed_release_wait_wake_due(handler, now) }
+        else { keyed_wait_wake_due(handler, now) }
+    }
+}
+fn assert_exact_park(handler: &ExecNtHandler, release_side: bool, identity: KeyedWaitIdentity,
+    parked: KeyedEventRendezvous, deadline: nt_delay_execution::Deadline) {
+    let record = timeout_record(release_side).expect("exact timeout owner retained");
+    assert_eq!(record.owner.identity(), identity);
+    assert_eq!(record.owner.phase(), KeyedWaitReplyPhase::Parked);
+    assert_eq!(record.rendezvous, parked);
+    assert_eq!(record.deadline, deadline, "pacing cannot replace the original NT timeout");
+    assert_eq!(record.reply_cap, identity.reply.cap());
+    assert_eq!(unsafe { wait_reply_pool_ref().state(identity.reply) }, Ok(RootReplySlotState::Used));
+    assert_eq!(handler.references, 1);
+    assert_eq!(handler.release_calls, 0);
+    assert_eq!(SENDS.load(Ordering::Relaxed), 0);
+    assert_eq!(READY.load(Ordering::Relaxed), 0);
+    assert_eq!(FREES.load(Ordering::Relaxed), 0);
+}
+fn assert_exact_timeout(handler: &ExecNtHandler, release_side: bool, identity: KeyedWaitIdentity) {
+    assert!(timeout_record(release_side).is_none());
+    assert_eq!(SENDS.load(Ordering::Relaxed), 1);
+    assert_eq!(LAST_STATUS.load(Ordering::Relaxed), 0x102, "NT STATUS_TIMEOUT");
+    assert_eq!(READY.load(Ordering::Relaxed), 1);
+    assert_eq!(FREES.load(Ordering::Relaxed), 1);
+    assert_eq!(handler.references, 0);
+    assert_eq!(handler.release_calls, 1);
+    assert!(unsafe { wait_reply_pool_ref().state(identity.reply) }.is_err());
+    assert_eq!(timeout_next(release_side, snapshot(NOW.load(Ordering::Relaxed))), None);
+}
+fn preentry_timeout_pacing(release_side: bool, refuse_ingress: bool) {
+    use nt_delay_execution::Deadline;
+    let deadline = Deadline::Relative { monotonic_100ns: 50 };
+    let (mut handler, identity, parked) = timeout_setup(release_side, deadline);
+    let due = snapshot(100);
+    assert_eq!(timeout_next(release_side, due), Some(50));
+    INGRESS_ADMITTED.store(!refuse_ingress, Ordering::Relaxed);
+    BINDING_READY.store(refuse_ingress, Ordering::Relaxed);
+    assert_eq!(timeout_drain(&mut handler, release_side, due), 0);
+    assert_exact_park(&handler, release_side, identity, parked, deadline);
+    assert_eq!(CALLER_QUERIES.load(Ordering::Relaxed), 1);
+    assert_eq!(BINDING_QUERIES.load(Ordering::Relaxed), u64::from(!refuse_ingress));
+
+    let retry = timeout_next(release_side, due).expect("retained timed owner needs a retry");
+    assert!(retry > due.monotonic_100ns && retry < u64::MAX,
+        "pre-entry refusal must schedule a finite future retry: {retry}");
+    // Recovery before the paced boundary does not activate a timer retry early.
+    INGRESS_ADMITTED.store(true, Ordering::Relaxed);
+    BINDING_READY.store(true, Ordering::Relaxed);
+    let before = snapshot(retry - 1);
+    let probes = (CALLER_QUERIES.load(Ordering::Relaxed), BINDING_QUERIES.load(Ordering::Relaxed));
+    assert_eq!(timeout_drain(&mut handler, release_side, before), 0);
+    assert_exact_park(&handler, release_side, identity, parked, deadline);
+    assert_eq!((CALLER_QUERIES.load(Ordering::Relaxed), BINDING_QUERIES.load(Ordering::Relaxed)), probes);
+    assert_eq!(timeout_next(release_side, before), Some(retry));
+    assert_eq!(timeout_drain(&mut handler, release_side, snapshot(retry)), 1);
+    assert_exact_timeout(&handler, release_side, identity);
+    assert_eq!(timeout_drain(&mut handler, release_side, snapshot(retry + 1)), 0);
+    assert_eq!(SENDS.load(Ordering::Relaxed), 1);
+}
+#[test]
+fn native_keyed_pin_wait_timeout_paces_preentry_ingress_refusal() { preentry_timeout_pacing(false, true); }
+#[test]
+fn native_keyed_pin_wait_timeout_paces_preentry_binding_refusal() { preentry_timeout_pacing(false, false); }
+#[test]
+fn native_keyed_pin_release_timeout_paces_preentry_ingress_refusal() { preentry_timeout_pacing(true, true); }
+#[test]
+fn native_keyed_pin_release_timeout_paces_preentry_binding_refusal() { preentry_timeout_pacing(true, false); }
+
+#[test]
+fn native_keyed_pin_infinite_future_and_successful_timeout_controls() {
+    use nt_delay_execution::Deadline;
+    for release_side in [false, true] {
+        let (mut handler, identity, parked) = timeout_setup(release_side, Deadline::Infinite);
+        assert_eq!(timeout_next(release_side, snapshot(100)), None);
+        assert_eq!(timeout_drain(&mut handler, release_side, snapshot(100)), 0);
+        assert_exact_park(&handler, release_side, identity, parked, Deadline::Infinite);
+        assert_eq!(CALLER_QUERIES.load(Ordering::Relaxed), 0);
+        assert_eq!(BINDING_QUERIES.load(Ordering::Relaxed), 0);
+
+        let deadline = Deadline::Relative { monotonic_100ns: 50 };
+        let (mut handler, identity, parked) = timeout_setup(release_side, deadline);
+        assert_eq!(timeout_next(release_side, snapshot(49)), Some(50));
+        assert_eq!(timeout_drain(&mut handler, release_side, snapshot(49)), 0);
+        assert_exact_park(&handler, release_side, identity, parked, deadline);
+        assert_eq!(CALLER_QUERIES.load(Ordering::Relaxed), 0);
+        assert_eq!(BINDING_QUERIES.load(Ordering::Relaxed), 0);
+        assert_eq!(timeout_drain(&mut handler, release_side, snapshot(50)), 1);
+        assert_exact_timeout(&handler, release_side, identity);
+    }
+}
+
+#[test]
+fn native_keyed_pin_timeout_retry_does_not_delay_an_exact_rendezvous() {
+    use nt_delay_execution::Deadline;
+    for release_side in [false, true] {
+        let deadline = Deadline::Relative { monotonic_100ns: 50 };
+        let (mut handler, identity, parked) = timeout_setup(release_side, deadline);
+        INGRESS_ADMITTED.store(false, Ordering::Relaxed);
+        assert_eq!(timeout_drain(&mut handler, release_side, snapshot(100)), 0);
+        assert_exact_park(&handler, release_side, identity, parked, deadline);
+        INGRESS_ADMITTED.store(true, Ordering::Relaxed);
+        let partner = rendezvous(71, 73, if release_side { KeyedEventSide::Wait }
+            else { KeyedEventSide::Release });
+        let paired = unsafe {
+            if release_side { keyed_release_wake_one(&mut handler, partner, 0) }
+            else { keyed_wait_wake_one(&mut handler, partner, 0) }
+        };
+        assert!(paired, "timer retry pacing must not change exact opposite-side rendezvous");
+        assert!(timeout_record(release_side).is_none());
+        assert_eq!(SENDS.load(Ordering::Relaxed), 1);
+        assert_eq!(LAST_STATUS.load(Ordering::Relaxed), 0);
+        assert_eq!(handler.references, 0);
+        assert_eq!(handler.release_calls, 1);
+    }
+}
+
+#[test]
+fn native_keyed_pin_uncertain_entered_timeout_is_never_paced_or_replayed() {
+    use nt_delay_execution::Deadline;
+    for release_side in [false, true] {
+        let deadline = Deadline::Relative { monotonic_100ns: 50 };
+        let (mut handler, identity, parked) = timeout_setup(release_side, deadline);
+        SEND_ACK.store(false, Ordering::Relaxed);
+        assert_eq!(timeout_drain(&mut handler, release_side, snapshot(100)), 0);
+        let record = timeout_record(release_side).unwrap();
+        assert_eq!(record.owner.phase(), KeyedWaitReplyPhase::SendUncertain);
+        assert_eq!(record.owner.identity(), identity);
+        assert_eq!(record.rendezvous, parked);
+        assert_eq!(record.deadline, deadline);
+        assert_eq!(timeout_next(release_side, snapshot(100)), None,
+            "entered unknown send has no retry authority");
+        SEND_ACK.store(true, Ordering::Relaxed);
+        assert_eq!(timeout_drain(&mut handler, release_side, snapshot(10_000_000)), 0);
+        assert_eq!(SENDS.load(Ordering::Relaxed), 1);
+        assert_eq!(LAST_STATUS.load(Ordering::Relaxed), 0x102);
+        assert_eq!(READY.load(Ordering::Relaxed), 0);
+        assert_eq!(FREES.load(Ordering::Relaxed), 0);
+        assert_eq!(handler.references, 1);
+        assert_eq!(handler.release_calls, 0);
+        assert_eq!(unsafe { wait_reply_pool_ref().state(identity.reply) }, Ok(RootReplySlotState::Used));
+        assert_eq!(timeout_record(release_side).unwrap().owner.phase(), KeyedWaitReplyPhase::SendUncertain);
+    }
+}
 "#;
