@@ -261,6 +261,9 @@ static HELD: Mutex<Option<nt_driver_start::ParkedTurn>> = Mutex::new(None);
 unsafe fn held_settlement_owner() -> Option<nt_driver_start::ParkedTurn> { *HELD.lock().unwrap() }
 /// What `root_work_ready_now` would report (#656).
 static READY: Mutex<nt_driver_start::ReadyNow> = Mutex::new(nt_driver_start::ReadyNow::NONE);
+pub mod kernel_provider_activation {
+    pub fn process_exit_retry_ready_identity() -> Option<u64> { None }
+}
 /// The root's handler: the parked receive reads its owners only through the registry stub.
 struct ExecNtHandler;
 pub mod timer_deadline {

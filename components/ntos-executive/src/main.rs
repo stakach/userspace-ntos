@@ -19547,36 +19547,90 @@ unsafe fn release_hosted_thread_win32_context(
     }
 
     if let Some(expected) = process_win32 {
-        if handler
-            .remove_process_win32_job_membership(pid, expected)
-            .is_err()
+        use nt_user_host::provider_ps_exit_retry::PsExitPhase;
+        use service_sec_image::kernel_provider_activation as ps_exit;
+        let Some(logical) = client.logical_caller else {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-no-caller", expected);
+            return false;
+        };
+        // Reserve exact ownership before the job callout. A second teardown finds the same
+        // phase; an independent caller in this process generation cannot take this exit.
+        let Ok(mut phase) = ps_exit::prepare_process_exit(logical, expected) else {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-owner", expected);
+            return false;
+        };
+        if matches!(phase,
+            PsExitPhase::MembershipPending | PsExitPhase::MembershipNoEffectBusy)
         {
-            trace_hosted_thread_retire_gate(tid, b"win32-job-membership", expected);
-            return false;
+            if phase == PsExitPhase::MembershipNoEffectBusy
+                && service_sec_image::component_shared_publication_is_busy()
+            {
+                trace_hosted_thread_retire_gate(tid, b"win32-job-page-busy", expected);
+                return false;
+            }
+            phase = match handler.remove_process_win32_job_membership_observed(pid, expected) {
+                Ok(None) => match ps_exit::process_exit_membership_result(
+                    logical, expected, true,
+                ) {
+                    Ok(()) => PsExitPhase::ProviderReady,
+                    Err(_) => return false,
+                },
+                Ok(Some(dispatch)) =>
+                    match ps_exit::observe_process_exit_membership(logical, expected, dispatch) {
+                        Ok(next) => next,
+                        Err(_) => return false,
+                    },
+                Err(_) => {
+                    let _ = ps_exit::process_exit_membership_result(logical, expected, false);
+                    PsExitPhase::MembershipUncertain
+                }
+            };
+            if phase != PsExitPhase::ProviderReady {
+                trace_hosted_thread_retire_gate(tid, b"win32-job-membership", expected);
+                return false;
+            }
         }
-        let win32k_glue::Win32kDispatchOutcome::Known { value: status, completed } = win32k_glue::win32k_dispatch_ps_provider_command(
-            win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT,
-            expected,
-            0,
-            client,
-        );
-        if !completed && status as u32 == nt_process::STATUS_PENDING {
-            trace_hosted_thread_retire_gate(tid, b"win32-process-pending", status);
-            return false;
+        if phase == PsExitPhase::ProviderEntered {
+            // The entered kernel job is held by the existing Ps callout owner. Query its
+            // exact result slot; absence or continued parking never permits re-entry.
+            phase = match ps_exit::settle_ps_callout(
+                win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT, logical,
+            ) {
+                ps_exit::PsCalloutState::Returned(status) =>
+                    match ps_exit::process_exit_returned(logical, expected, status) {
+                        Ok(next) => next,
+                        Err(_) => return false,
+                    },
+                ps_exit::PsCalloutState::Pending | ps_exit::PsCalloutState::Absent => {
+                    trace_hosted_thread_retire_gate(tid, b"win32-process-entered", expected);
+                    return false;
+                }
+            };
         }
-        if !completed || status as u32 != 0 {
-            trace_hosted_thread_retire_gate(tid, b"win32-process-refused", status);
-            print_str(b"[ps-win32-exit] process callout failed pid=");
-            print_u64(u64::from(pid));
-            print_str(b" status=0x");
-            print_hex(if completed { status as u32 } else { STATUS_DEVICE_NOT_READY });
-            print_str(b"\n");
+        if matches!(phase, PsExitPhase::ProviderReady | PsExitPhase::ProviderNoEffectBusy) {
+            if phase == PsExitPhase::ProviderNoEffectBusy
+                && service_sec_image::component_shared_publication_is_busy()
+            {
+                trace_hosted_thread_retire_gate(tid, b"win32-process-page-busy", expected);
+                return false;
+            }
+            let dispatch = win32k_glue::win32k_dispatch_ps_provider_command_observed(
+                win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT, expected, 0, client,
+            );
+            phase = match ps_exit::observe_process_exit_dispatch(logical, expected, dispatch) {
+                Ok(next) => next,
+                Err(_) => return false,
+            };
+        }
+        if phase != PsExitPhase::ClearProcessState {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-retained", expected);
             return false;
         }
         if !handler.pm.clear_process_win32_exact(pid, expected) {
             trace_hosted_thread_retire_gate(tid, b"win32-process-clear", expected);
             return false;
         }
+        let _ = ps_exit::retire_process_exit(logical, expected);
     }
 
     if final_mechanism {

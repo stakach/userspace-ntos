@@ -10,6 +10,7 @@ use super::*;
 use nt_user_host::provider_kernel_wait::KernelProviderStoppedOutcome as Stop;
 use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 use nt_user_host::provider_ps_callout::{KernelJobWaitHeartbeat, PendingPsCallouts};
+use nt_user_host::provider_ps_exit_retry::{PsExitError, PsExitPhase, PsExitRetries};
 pub(crate) use nt_user_host::provider_ps_callout::PsCalloutState;
 use spawn_hosts::shared_ingress::owner::runtime as ingress;
 
@@ -22,9 +23,7 @@ struct PsCalloutKey {
 
 impl PartialEq for PsCalloutKey {
     fn eq(&self, other: &Self) -> bool {
-        self.command == other.command
-            && self.logical.process() == other.logical.process()
-            && self.logical.thread() == other.logical.thread()
+        self.command == other.command && self.logical == other.logical
     }
 }
 
@@ -38,9 +37,109 @@ fn returned(job: &ParkedPsCallout) -> Option<u32> {
 }
 
 static mut PENDING: PendingPsCallouts<PsCalloutKey, ParkedPsCallout> = PendingPsCallouts::new();
+static mut PRE_ENTRY_PROCESS_EXITS: PsExitRetries = PsExitRetries::new();
 static REDRIVE_ACTIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 static TRACES: AtomicU64 = AtomicU64::new(0);
 static HEARTBEATS: AtomicU64 = AtomicU64::new(0);
+
+/// Reserve a durable phase before the Win32 job removal or PROCESS_EXIT dispatch.
+pub(crate) unsafe fn prepare_process_exit(
+    caller: ProviderLogicalCaller, expected: u64,
+) -> Result<PsExitPhase, PsExitError> {
+    let _durable = allocator::enter_durable();
+    (&mut *core::ptr::addr_of_mut!(PRE_ENTRY_PROCESS_EXITS)).prepare(caller, expected)
+}
+
+pub(crate) unsafe fn process_exit_membership_result(
+    caller: ProviderLogicalCaller, expected: u64, completed: bool,
+) -> Result<(), PsExitError> {
+    (&mut *core::ptr::addr_of_mut!(PRE_ENTRY_PROCESS_EXITS))
+        .membership_result(caller, expected, completed)
+}
+
+pub(crate) unsafe fn observe_process_exit_membership(
+    caller: ProviderLogicalCaller, expected: u64, dispatch: crate::win32k_glue::Win32kDispatchEvidence,
+) -> Result<PsExitPhase, PsExitError> {
+    (&mut *core::ptr::addr_of_mut!(PRE_ENTRY_PROCESS_EXITS)).observe_membership_dispatch(
+        caller, expected, dispatch.provisional, dispatch.observed,
+        dispatch.provider_entered, dispatch.dispatch_context_present,
+    )
+}
+
+pub(crate) unsafe fn observe_process_exit_dispatch(
+    caller: ProviderLogicalCaller, expected: u64, dispatch: crate::win32k_glue::Win32kDispatchEvidence,
+) -> Result<PsExitPhase, PsExitError> {
+    (&mut *core::ptr::addr_of_mut!(PRE_ENTRY_PROCESS_EXITS)).observe_dispatch(
+        caller, expected, dispatch.provisional, dispatch.observed,
+        dispatch.provider_entered, dispatch.dispatch_context_present,
+    )
+}
+
+pub(crate) unsafe fn process_exit_returned(
+    caller: ProviderLogicalCaller, expected: u64, status: u32,
+) -> Result<PsExitPhase, PsExitError> {
+    (&mut *core::ptr::addr_of_mut!(PRE_ENTRY_PROCESS_EXITS))
+        .returned_from_entered(caller, expected, status)
+}
+
+pub(crate) unsafe fn retire_process_exit(caller: ProviderLogicalCaller, expected: u64) -> bool {
+    (&mut *core::ptr::addr_of_mut!(PRE_ENTRY_PROCESS_EXITS))
+        .retire(caller, expected).is_ok()
+}
+
+/// A stable identity for one typed no-effect retry whose physical shared page is free.
+pub(crate) unsafe fn process_exit_retry_ready_identity() -> Option<u64> {
+    (&*core::ptr::addr_of!(PRE_ENTRY_PROCESS_EXITS)).ready_identity(
+        !crate::service_sec_image::component_shared_publication_is_busy(),
+    )
+}
+
+unsafe fn exact_process_exit_caller(
+    handler: &ExecNtHandler, caller: ProviderLogicalCaller, expected: u64,
+) -> bool {
+    if handler.capture_process_identity(caller.pi()) != Some(caller.process())
+        || handler.pm.process_win32(caller.process().pid) != Some(expected)
+    { return false; }
+    caller.validate(
+        handler.thread_runtime.get_by_tid(u64::from(caller.thread().thread_id()))
+            .map(|runtime| runtime.binding()),
+        handler.pm.thread_lifetime(caller.thread().thread_id()),
+    ).is_ok()
+}
+
+unsafe fn reconcile_ps_exit_retirement(
+    handler: &mut ExecNtHandler, caller: ProviderLogicalCaller,
+) -> bool {
+    let retired = crate::hosted_termination::reconcile(handler, caller);
+    if retired {
+        // The initiating syscall has already left without a Reply; finish the process
+        // tail it would have run once its last mechanism was reclaimed.
+        let _ = handler.try_delete_hosted_process_object(caller.process().pid);
+        handler.refresh_process_manager_gates();
+    }
+    retired
+}
+
+unsafe fn redrive_pre_entry_process_exit(handler: &mut ExecNtHandler) {
+    // Copy the selected identity before entering termination: that path may mutate this table.
+    let count = (&*core::ptr::addr_of!(PRE_ENTRY_PROCESS_EXITS)).len();
+    for index in (0..count).rev() {
+        let Some(row) = (&*core::ptr::addr_of!(PRE_ENTRY_PROCESS_EXITS)).nth(index) else { continue };
+        if !exact_process_exit_caller(handler, row.caller, row.expected_w32process) {
+            // The exact mechanism or W32PROCESS is gone. Never transfer its old retry to
+            // a replacement thread or process generation.
+            let _ = retire_process_exit(row.caller, row.expected_w32process);
+            continue;
+        }
+        if matches!(row.phase,
+            PsExitPhase::MembershipNoEffectBusy | PsExitPhase::ProviderNoEffectBusy)
+            && !crate::service_sec_image::component_shared_publication_is_busy()
+        {
+            let _ = reconcile_ps_exit_retirement(handler, row.caller);
+            break; // One fresh provider attempt per flat maintenance pass.
+        }
+    }
+}
 
 /// Lifecycle lines are capped. Heartbeats have their own budget: the first eight, then
 /// power-of-two samples, so one stuck job cannot hide a later callout's lifecycle.
@@ -144,7 +243,8 @@ pub(crate) unsafe fn settle(command: u64, logical: ProviderLogicalCaller) -> PsC
 /// Service-loop pass. Bring each returned callout back to its retirement, which takes the
 /// result through `settle`, and report callouts that are still waiting.
 pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
-    if (&*core::ptr::addr_of!(PENDING)).is_empty()
+    if ((&*core::ptr::addr_of!(PENDING)).is_empty()
+        && (&*core::ptr::addr_of!(PRE_ENTRY_PROCESS_EXITS)).len() == 0)
         || REDRIVE_ACTIVE.swap(true, Ordering::AcqRel)
     {
         return;
@@ -167,13 +267,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
             break;
         };
         let before = (&*core::ptr::addr_of!(PENDING)).len();
-        let retired = crate::hosted_termination::reconcile(handler, key.logical);
-        if retired {
-            // The initiating syscall has already left without a Reply; finish the process
-            // tail it would have run once its last mechanism was reclaimed.
-            let _ = handler.try_delete_hosted_process_object(key.logical.process().pid);
-            handler.refresh_process_manager_gates();
-        }
+        let retired = reconcile_ps_exit_retirement(handler, key.logical);
         if (&*core::ptr::addr_of!(PENDING)).len() != before {
             continue;
         }
@@ -199,6 +293,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
         let Some(caller) = pending.job(&key).map(|job| job.caller) else { break };
         trace(b"waiting", key, caller, age / 10_000);
     }
+    redrive_pre_entry_process_exit(handler);
 }
 
 /// Root is receiving again on a job whose provider keeps yielding the processor without
