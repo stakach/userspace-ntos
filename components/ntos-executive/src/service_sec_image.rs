@@ -5129,6 +5129,11 @@ fn defer_quiesce_for_root_continuations(site: &[u8]) -> bool {
         }
         return true;
     }
+    // A keyed rendezvous can retain its Reply or object-release tail even without a
+    // reconciliation deadline. Every terminal gate must keep that exact owner alive.
+    if keyed_wait_reconciliation_outstanding() {
+        return true;
+    }
     defer_quiesce_for_active_user_callbacks(site)
 }
 
@@ -21575,30 +21580,6 @@ fn trace_indefinite_wait_park(
     print_str(b" wait=0x");
     print_hex_u64(wait_parked);
     print_str(b"\n");
-}
-
-#[inline]
-fn userinit_shell_frontier_pending(
-    nt_handler: &ExecNtHandler,
-    crash_parked: u64,
-    wait_parked: u64,
-) -> bool {
-    if USERINIT_SHELL_IMAGE_ATTEMPTS.load(Ordering::Relaxed) != 0 {
-        return false;
-    }
-    let Some(userinit_badge) = live_hosted_pi_for_execution_role(
-        nt_handler,
-        nt_exe_image::HostedProcessRole::InteractiveShellBootstrap,
-    )
-    .and_then(|pi| nt_handler.hosted_process_top_badge(pi))
-    else {
-        return false;
-    };
-    if userinit_badge >= 64 {
-        return false;
-    }
-    let userinit_bit = 1u64 << userinit_badge;
-    (crash_parked | wait_parked) & userinit_bit == 0
 }
 
 /// A top-level process badge is the process's main hosted thread, not a listener/worker sub-thread.

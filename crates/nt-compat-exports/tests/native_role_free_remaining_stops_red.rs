@@ -105,6 +105,7 @@ const ROOT_QUEUED_CALLBACK: u64 = 2;
 const ROOT_OWNED_FILE: u64 = 4;
 const ROOT_INITIAL_REPLY: u64 = 8;
 const ROOT_ACTIVE_CALLBACK: u64 = 16;
+const ROOT_KEYED: u64 = 32;
 static ROOT_OWNERS: AtomicU64 = AtomicU64::new(0);
 static OWNED_FILE_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
 static INITIAL_REPLY_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
@@ -126,9 +127,8 @@ mod exec_handler { pub mod initial_thread_creation {
 fn defer_quiesce_for_active_user_callbacks(_: &[u8]) -> bool {
     ROOT_OWNERS.load(Ordering::Relaxed) & ROOT_ACTIVE_CALLBACK != 0
 }
-// A future shared root keyed-reconciliation veto can use this boundary too.
 fn keyed_wait_reconciliation_outstanding() -> bool {
-    ROOT_OWNERS.load(Ordering::Relaxed) & 32 != 0
+    ROOT_OWNERS.load(Ordering::Relaxed) & ROOT_KEYED != 0
 }
 
 
@@ -268,7 +268,7 @@ fn fault_role_stop_does_not_hide_runnable_siblings() { runnable_siblings(product
 fn all_parked(branch: Branch) {
     scenario(branch, vec![State::Waiting { parked: true }, State::Inactive],
         false, 0, Turn::Exit, b"wait-all-live-parked");
-    for owner in [ROOT_ADD_DEVICE, ROOT_QUEUED_CALLBACK, ROOT_OWNED_FILE, ROOT_INITIAL_REPLY, ROOT_ACTIVE_CALLBACK] {
+    for owner in [ROOT_ADD_DEVICE, ROOT_QUEUED_CALLBACK, ROOT_OWNED_FILE, ROOT_INITIAL_REPLY, ROOT_ACTIVE_CALLBACK, ROOT_KEYED] {
         scenario(branch, vec![State::Waiting { parked: true }, State::Inactive],
             false, owner, Turn::Next, b"");
     }
