@@ -5,7 +5,8 @@ use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_io_manager::{CompletionAcknowledgement, HostedDevicePointerRegistration};
 use nt_pnp_manager::{
     DiscardedStartFdoForward, PreparedStartFdoForward, RetainedStartFdoForward,
-    StartFdoCompletionReturn, StartFdoDiscardResult, StartFdoForwardResult, StartFdoReturn,
+    StartFdoCompletionInvocation, StartFdoCompletionReturn, StartFdoDiscardResult,
+    StartFdoForwardResult, StartFdoReturn,
     StartFdoSourceCompletionWitness, StartFdoSourceStopWitness, TerminalStartFdoForward,
 };
 use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference};
@@ -427,6 +428,33 @@ fn status_for_forward(error: nt_pnp_manager::StartFdoForwardError) -> i32 {
 }
 
 impl Work {
+    unsafe fn invoke_completion_ack(
+        &self,
+        invocation: StartFdoCompletionInvocation,
+        retry: bool,
+    ) -> StartFdoCompletionReturn {
+        let provider_irp = invocation.completion().id;
+        let storage_instance = self.physical.storage_instance;
+        let provider_domain = self.physical.storage_domain;
+        let pre_entry: &[u8] = if retry { b"ack-retry-pre-entry" } else { b"ack-pre-entry" };
+        trace_start_fdo(self, pre_entry, provider_irp);
+        let returned = invocation.invoke(|_| {
+            hosted_file_dispatch::acknowledgement_result(
+                hosted_file_dispatch::control_exact_storage(
+                    storage_instance,
+                    provider_domain,
+                    provider_irp,
+                    FSD_DISPATCH_ACK_COMPLETION,
+                    0,
+                    &mut [],
+                ),
+            )
+        });
+        let post_return: &[u8] = if retry { b"ack-retry-returned" } else { b"ack-returned" };
+        trace_start_fdo(self, post_return, provider_irp);
+        returned
+    }
+
     fn progress_snapshot(&self) -> WorkProgressSnapshot {
         WorkProgressSnapshot {
             prepared: self.prepared.is_some(),
@@ -641,22 +669,7 @@ impl Work {
                 }
             };
         let provider_irp = invocation.completion().id;
-        let storage_instance = self.physical.storage_instance;
-        let provider_domain = self.physical.storage_domain;
-        trace_start_fdo(self, b"ack-pre-entry", provider_irp);
-        let returned = invocation.invoke(|_| {
-            hosted_file_dispatch::acknowledgement_result(
-                hosted_file_dispatch::control_exact_storage(
-                    storage_instance,
-                    provider_domain,
-                    provider_irp,
-                    FSD_DISPATCH_ACK_COMPLETION,
-                    0,
-                    &mut [],
-                ),
-            )
-        });
-        trace_start_fdo(self, b"ack-returned", provider_irp);
+        let returned = self.invoke_completion_ack(invocation, false);
         match returned.finish(io_manager_mut()) {
             Ok(StartFdoForwardResult::Terminal(terminal)) => {
                 trace_start_fdo(self, b"ack-terminal", terminal.provider_irp());
@@ -868,7 +881,22 @@ impl Work {
                 | Ok(StartFdoForwardResult::Rejected { retained, .. }) => {
                     self.retained = Some(retained)
                 }
-                Err((_, returned)) => self.ack_return = Some(returned),
+                Err((_, returned)) => {
+                    // A failed local settlement is not permission to repeat a provider
+                    // ACK. The typed retry admits only a certified no-entry return
+                    // whose exact I/O reservation is still current.
+                    if !hosted_pnp_physical_provider_current(self.physical) {
+                        self.ack_return = Some(returned);
+                    } else {
+                        match returned.retry(io_manager_mut()) {
+                            Ok(invocation) => {
+                                let returned = self.invoke_completion_ack(invocation, true);
+                                self.ack_return = Some(returned);
+                            }
+                            Err((_, returned)) => self.ack_return = Some(returned),
+                        }
+                    }
+                }
             }
         }
         if runtime::retained_service_cancelled(self.route, self.dispatch, self.reply, self.token) {

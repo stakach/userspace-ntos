@@ -117,6 +117,8 @@ static DELETE_PENDING: AtomicBool = AtomicBool::new(false);
 static RETIREMENTS: AtomicUsize = AtomicUsize::new(0);
 static FREES: AtomicUsize = AtomicUsize::new(0);
 static PARKED: AtomicBool = AtomicBool::new(false);
+static RESOURCE_COMPLETED: AtomicBool = AtomicBool::new(false);
+static RESOURCE_OBSERVED: AtomicBool = AtomicBool::new(false);
 static DEFERRED_STORAGE: Mutex<Option<Box<[u64; 3]>>> = Mutex::new(None);
 
 mod nt_kernel_exec {
@@ -154,6 +156,7 @@ impl MockResources {
     fn complete_wait(&mut self, _: *mut u8, _: u64, ticket: u64)
         -> Result<(), nt_kernel_exec::executive_sync::ExecutiveSyncError> {
         assert_eq!(ticket, 73);
+        RESOURCE_COMPLETED.store(true, Ordering::SeqCst);
         Ok(())
     }
     fn cancel_wait(&mut self, _: *mut u8, _: u64, _: u64)
@@ -211,10 +214,17 @@ impl TemporaryWaitEvent {
         true
     }
 }
-unsafe fn provider_wait_rendezvous(_: nt_provider_wait::ProviderWaitPrimitive,
+unsafe fn provider_wait_rendezvous(primitive: nt_provider_wait::ProviderWaitPrimitive,
     bodies: &[u64], _: nt_provider_wait::ProviderWaitType,
-    _: u8, _: u8, _: u64) -> i32 {
+    _: u8, _: u8, _: u64, observation: Option<&resource_wait_trace::Observation>) -> i32 {
     assert_eq!(bodies, &[EVENT_BODY.load(Ordering::SeqCst)]);
+    match primitive {
+        nt_provider_wait::ProviderWaitPrimitive::AcquireResource => {
+            assert_eq!(observation.unwrap().event_body, bodies[0]);
+            assert_eq!(observation.unwrap().ticket, 73);
+        }
+        nt_provider_wait::ProviderWaitPrimitive::AcquireFastMutex => assert!(observation.is_none()),
+    }
     // The Wait lease has settled but the signaler still owns exact access to this Event body.
     SIGNAL_LEASE.store(true, Ordering::SeqCst);
     0
@@ -238,12 +248,33 @@ fn reset() {
     RETIREMENTS.store(0, Ordering::SeqCst);
     FREES.store(0, Ordering::SeqCst);
     PARKED.store(false, Ordering::SeqCst);
+    RESOURCE_COMPLETED.store(false, Ordering::SeqCst);
+    RESOURCE_OBSERVED.store(false, Ordering::SeqCst);
 }
 fn s_ke_set_event(_: u64, _: u64, _: u64) -> i32 {
     panic!("successful wait must not signal cancellation")
 }
-fn trace_resource_queue(_: u64, _: u64,
-    _: nt_kernel_exec::executive_sync::ResourceMode) {}
+mod resource_wait_trace {
+    use super::*;
+
+    pub struct Observation { pub event_body: u64, pub ticket: u64 }
+    impl Observation {
+        pub unsafe fn queued(resource: u64, waiter: u64,
+            _: nt_kernel_exec::executive_sync::ResourceMode, event: &TemporaryWaitEvent,
+            ticket: u64) -> Option<Self> {
+            assert_eq!(resource, 0x1000);
+            assert_eq!(waiter, current_ethread());
+            Some(Self { event_body: event.body, ticket })
+        }
+        pub fn settled(self, status: i32) {
+            assert_eq!(status, 0);
+            assert!(RESOURCE_COMPLETED.load(Ordering::SeqCst));
+            assert_eq!(self.event_body, EVENT_BODY.load(Ordering::SeqCst));
+            assert_eq!(self.ticket, 73);
+            assert!(!RESOURCE_OBSERVED.swap(true, Ordering::SeqCst));
+        }
+    }
+}
 fn print_str(_: &[u8]) {}
 fn print_win32k_hex64(_: u64) {}
 fn print_hex(_: u32) {}
@@ -285,6 +316,7 @@ fn resumed_resource_waiter_transfers_owned_event() {
         b"ExAcquireResourceExclusiveLite",
     );
     assert_eq!(result, 1);
+    assert!(RESOURCE_OBSERVED.load(Ordering::SeqCst));
     check_deferred_signal();
 }
 #[test]

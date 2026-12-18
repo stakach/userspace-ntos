@@ -228,6 +228,9 @@ say "[4/5] building ntdll + ntos-executive + kernel + disk image..."
 ensure_no_qemu_lane_running
 ensure_boot_image_available "$BOOT_IMAGE"
 "$ROOT/scripts/build_ntdll_dll.sh"
+if [ "${NTOS_IMAGE_PROFILE:-production}" = file-acceptance ]; then
+  bash "$ROOT/tests/native/file_acceptance/build.sh"
+fi
 if [ "${NTOS_IMAGE_PROFILE:-production}" = processor-probe ]; then
   bash "$ROOT/tests/native/processor_probe/build.sh"
 fi

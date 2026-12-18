@@ -910,7 +910,7 @@ impl KeptPump {
         };
         match services().register_reserved(reservation, ticket, parent, step, pump) {
             Ok(()) => {
-                trace_kept_service(b"registered", ticket, step_kind, 0);
+                trace_kept_service(b"registered", ticket, step_kind, 0, 0);
                 trace(b"registered", ticket);
                 ServiceRegistration::Registered
             }
@@ -1139,15 +1139,24 @@ pub(super) unsafe fn settle_without_step(pump: HostedPumpRestore) -> crate::spaw
 
 /// Drive one kept pump once. Only a proven no-effect retry stays unfinished.
 unsafe fn retry(pump: HostedPumpRestore) -> PumpProgress<HostedPumpRestore, crate::spawn_hosts::PumpResult> {
+    retry_with_reason(pump).0
+}
+
+/// The reason is observation only: 1 waited for its own wake without a child retry;
+/// 2 retried a child and remained unfinished; 0 finished or fenced.
+unsafe fn retry_with_reason(
+    pump: HostedPumpRestore,
+) -> (PumpProgress<HostedPumpRestore, crate::spawn_hosts::PumpResult>, u64) {
     // A parked child waiting for its own wake is not a refused retry. Preserve the pump
     // unchanged until that physical wake arrives; entering it early could fence the row.
-    if pump.awaiting_own_wake() { return PumpProgress::Unfinished(pump); }
-    if !pump.retryable_continuation() { return PumpProgress::Fenced(pump); }
+    if pump.awaiting_own_wake() { return (PumpProgress::Unfinished(pump), 1); }
+    if !pump.retryable_continuation() { return (PumpProgress::Fenced(pump), 0); }
     match component_scheduler::retry_child_work(pump) {
         HostedPumpRestore::Restored(result) | HostedPumpRestore::Unattributed(result) =>
-            PumpProgress::Finished(result),
-        unfinished if unfinished.retryable_continuation() => PumpProgress::Unfinished(unfinished),
-        fenced => PumpProgress::Fenced(fenced),
+            (PumpProgress::Finished(result), 0),
+        unfinished if unfinished.retryable_continuation() =>
+            (PumpProgress::Unfinished(unfinished), 2),
+        fenced => (PumpProgress::Fenced(fenced), 0),
     }
 }
 
@@ -1212,10 +1221,12 @@ unsafe fn drive_kept_pumps() -> Option<usize> {
         keys.extend(services().drivable());
         for key in keys {
             let mut progress_kind = 0;
+            let mut retry_reason = 0;
             let settled = nt_component_suspension::drive_one(
                 &mut (), |_| services(), key,
                 |pump| {
-                    let progress = retry(pump);
+                    let (progress, reason) = retry_with_reason(pump);
+                    retry_reason = reason;
                     progress_kind = match &progress {
                         PumpProgress::Unfinished(_) => 1,
                         PumpProgress::Finished(_) => 2,
@@ -1225,7 +1236,8 @@ unsafe fn drive_kept_pumps() -> Option<usize> {
                 },
                 |step, result| finish_kept_service_step(key, step, result),
             );
-            trace_kept_service(b"drive", key, progress_kind, u64::from(settled.is_some()));
+            trace_kept_service(b"drive", key, progress_kind,
+                u64::from(settled.is_some()), retry_reason);
             let Some(SettledParent { key, parent }) = settled else { continue };
             finished += 1;
             if nested::finish_service_await(parent).is_err() {
@@ -1449,7 +1461,10 @@ fn trace(stage: &[u8], ticket: nested::NestedRestoreTicket) {
 /// Sample the exact service key, family at registration, and kept-pump result at root.
 /// A sampled drive is observation only: it cannot authorize a restore or Reply.
 static mut DRIVE_SAMPLES: [Option<(nested::NestedRestoreTicket, u64)>; 32] = [None; 32];
-fn trace_kept_service(stage: &[u8], ticket: nested::NestedRestoreTicket, value: u64, settled: u64) {
+fn trace_kept_service(
+    stage: &[u8], ticket: nested::NestedRestoreTicket, value: u64, settled: u64,
+    retry_reason: u64,
+) {
     // Keep a bounded count per exact live ticket. A global power-of-two counter could omit
     // the stalled row whenever another drivable service alternates with it.
     static OVERFLOW: AtomicU64 = AtomicU64::new(0);
@@ -1474,6 +1489,9 @@ fn trace_kept_service(stage: &[u8], ticket: nested::NestedRestoreTicket, value: 
         identity.dispatch().epoch(), identity.dispatch().lane().index as u64,
         identity.dispatch().lane().generation, value, settled] {
         print_str(b"/"); print_u64(word);
+    }
+    if stage == b"drive" {
+        print_str(b" retry-reason="); print_u64(retry_reason);
     }
     print_str(b"\n");
 }

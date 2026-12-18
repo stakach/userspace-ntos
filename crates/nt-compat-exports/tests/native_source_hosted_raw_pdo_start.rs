@@ -168,7 +168,7 @@ fn reset() {
 fn a_frozen_pnp_queue_leaves_the_start_owned_and_unadvanced() {
     reset();
     let mut start = OwnedHostedRawPdoStart::new(
-        17, owner(&[Step::Ready], 0), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
+        17, owner(&[Step::Ready], 0), IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
     assert!(matches!(unsafe { start.drive(HELD) }, RawPdoStartProgress::Awaiting));
     COMPLETIONS.with(|log| assert!(log.borrow().is_empty()));
@@ -183,7 +183,7 @@ fn a_frozen_pnp_queue_leaves_the_start_owned_and_unadvanced() {
 fn synchronous_terminal_commits_exact_token_and_pdo_before_success() {
     reset();
     let mut start = OwnedHostedRawPdoStart::new(
-        17, owner(&[Step::Ready], 0), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
+        17, owner(&[Step::Ready], 0), IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
     assert_eq!(start.provider_irp(), 61);
     match unsafe { start.drive(RUNNING) } {
@@ -204,7 +204,7 @@ fn pending_provider_retains_owner_until_terminal() {
     reset();
     let mut start = OwnedHostedRawPdoStart::new(
         17, owner(&[Step::Awaiting, Step::Ready], 0),
-        PnpDispatchToken(41), StartDeviceRequestIdentity(9),
+        IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
     assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::Awaiting));
     assert!(start.needs_completion_redrive());
@@ -220,7 +220,7 @@ fn proven_no_entry_aborts_exact_token_before_no_irp_failure() {
     reset();
     let mut start = OwnedHostedRawPdoStart::new(
         17, owner(&[Step::NotEntered], 0),
-        PnpDispatchToken(41), StartDeviceRequestIdentity(9),
+        IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
     assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::NotEntered {
         request: Some(StartDeviceRequestIdentity(9)), status: 0xc0000034,
@@ -235,7 +235,7 @@ fn uncertain_provider_and_rejected_ack_keep_owner_after_reply_is_consumed() {
     reset();
     let mut start = OwnedHostedRawPdoStart::new(
         17, owner(&[Step::Indeterminate, Step::Ready], 1),
-        PnpDispatchToken(41), StartDeviceRequestIdentity(9),
+        IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
     assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::OwnershipLost {
         request: StartDeviceRequestIdentity(9), irp_id: 61, status: 0xc0000001,
@@ -258,7 +258,7 @@ fn abort_rejection_retains_exact_token_without_second_caller_reply() {
     ABORT_FAIL.with(|flag| flag.set(true));
     let mut start = OwnedHostedRawPdoStart::new(
         17, owner(&[Step::NotEntered, Step::NotEntered], 0),
-        PnpDispatchToken(41), StartDeviceRequestIdentity(9),
+        IrpId(61), PnpDispatchToken(41), StartDeviceRequestIdentity(9),
     );
     assert!(matches!(unsafe { start.drive(RUNNING) }, RawPdoStartProgress::OwnershipLost {
         request: StartDeviceRequestIdentity(9), irp_id: 61, status: 0xc0000034,

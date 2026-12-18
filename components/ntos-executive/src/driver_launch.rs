@@ -551,6 +551,16 @@ pub(crate) use hosted_work_queue_owner::{
 };
 #[path = "hosted_file_owners.rs"]
 mod hosted_file_owners;
+/// Observation only: the syscall owner captured with the canonical READ/WRITE File route.
+/// The hosted File row retains this value across an ordinary queued admission.
+#[derive(Clone, Copy)]
+pub(crate) struct FileRpcOrigin {
+    pub process_index: usize,
+    pub process_generation: u64,
+    pub process_id: u32,
+    pub file_id: u64,
+    pub device_id: u64,
+}
 #[path = "settlement_fault.rs"]
 mod settlement_fault;
 pub(crate) use settlement_fault::SettlementFault;
@@ -18219,7 +18229,12 @@ pub(crate) unsafe fn hosted_driver_timer_wake_due(
 }
 
 pub(crate) fn hosted_driver_dpc_activation_pending() -> bool {
-    unsafe { (*core::ptr::addr_of!(HOSTED_DPCS)).as_ref().is_some_and(HostedDpcTable::has_queued) }
+    unsafe {
+        (*core::ptr::addr_of!(HOSTED_DPCS)).as_ref().is_some_and(HostedDpcTable::has_queued)
+            // An entered DPC retains its running service while class-pool admission is busy.
+            // ResumeWake paces refused passes from 1 to 16 ms; other owners still get scanned.
+            || hosted_irq_broker::retained_class_dpc_pending()
+    }
 }
 
 static CONNECT_DPC_PROBE_ARMED: AtomicBool = AtomicBool::new(false);
@@ -54771,6 +54786,33 @@ fn dispatch_external_irp_to_device_record_result_exact(
     stack_flags: StackFlags,
     initial_information: u64,
 ) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
+    dispatch_external_irp_to_device_record_result_exact_with_origin(
+        device_id, canonical_file_id, major, fsctl, file_id, caller, in_data, out,
+        create, set_information, query_ea, query_quota, volume_information, lock_control,
+        read_write, stack_flags, initial_information, None,
+    )
+}
+
+fn dispatch_external_irp_to_device_record_result_exact_with_origin(
+    device_id: u64,
+    canonical_file_id: Option<FileId>,
+    major: u64,
+    fsctl: u64,
+    file_id: u64,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    in_data: &[u8],
+    out: &mut [u8],
+    create: Option<CreateParameters>,
+    set_information: Option<SetInformationParameters>,
+    query_ea: Option<QueryEaParameters>,
+    query_quota: Option<QueryQuotaParameters>,
+    volume_information: Option<InformationParameters>,
+    lock_control: Option<LockControlParameters>,
+    read_write: Option<ReadWriteParameters>,
+    stack_flags: StackFlags,
+    initial_information: u64,
+    origin: Option<FileRpcOrigin>,
+) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
     let major = external_major(major).ok_or(STATUS_INVALID_PARAMETER as u32)?;
     let (input_len, output_len, _) =
         external_dispatch_buffer_lengths(in_data.len(), out.len())?;
@@ -54789,6 +54831,7 @@ fn dispatch_external_irp_to_device_record_result_exact(
     )
     .ok_or(STATUS_INVALID_PARAMETER as u32)?;
     if registered_file_target(device_id, major)? == RegisteredFileTarget::Kernel {
+        // Kernel-target READ/WRITE bypasses the hosted owner and has no File RPC receipt.
         if !nt_io_abi::valid_initial_information(major, initial_information, input_len, output_len) {
             return Err(nt_status::NtStatus::INVALID_PARAMETER.raw() as u32);
         }
@@ -54844,7 +54887,7 @@ fn dispatch_external_irp_to_device_record_result_exact(
             }
         });
     }
-    let result = hosted_file_owners::dispatch_deferring_queued(
+    let result = hosted_file_owners::dispatch_deferring_queued_with_origin(
         caller,
         nt_io_manager::detached_file_irp::ExternalFileIrpRequest {
             client: ClientId(IO_MANAGER_COMPONENT_ID),
@@ -54861,6 +54904,7 @@ fn dispatch_external_irp_to_device_record_result_exact(
         in_data,
         out,
         nt_io_manager::detached_file_irp::ExternalFileIrpDispatchPolicy::File,
+        origin,
     ).map_err(|status| status.raw() as u32)?;
     match result {
         hosted_file_owners::DispatchResult::Returned {
@@ -63934,9 +63978,19 @@ unsafe fn quarantine_active_dma_gate_irq(row: ActiveDmaGateIrq) -> nt_status::Nt
 }
 
 unsafe fn poll_active_dma_gate_irqs() -> u64 {
+    let _durable = crate::allocator::enter_durable();
     let budget = (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).len();
     let mut serviced = 0u64;
     for _ in 0..budget {
+        // Other retained deliveries may have consumed the originally reserved quarantine
+        // slots. Keep this scan and broker in their current table until both can be retained.
+        if !hosted_irq_broker::reserve_quarantined_session()
+            || (&mut *core::ptr::addr_of_mut!(QUARANTINED_IRQ_DELIVERIES)).try_reserve(1).is_err()
+        {
+            HOSTED_IRQ_RETRY_WAKE.publish(crate::monotonic_time_100ns()
+                .saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS));
+            break;
+        }
         let Some(mut row) = nt_kernel_exec::take_next_retained_interrupt_row(
             &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)) else { break; };
         let now = crate::monotonic_time_100ns();
@@ -82399,8 +82453,16 @@ pub(crate) fn queued_hosted_admission_due() -> bool {
 }
 
 /// Begin queued not-admitted ordinary IRPs again; see `hosted_file_owners`.
-pub(crate) fn redrive_queued_hosted_dispatches() -> usize {
-    hosted_file_owners::redrive_queued_dispatches()
+pub(crate) fn queued_hosted_redrive_candidates() -> Vec<u64> {
+    hosted_file_owners::queued_redrive_candidates()
+}
+
+pub(crate) fn queued_hosted_redrive_origin_pi(id: u64) -> Option<usize> {
+    hosted_file_owners::queued_redrive_origin_pi(id)
+}
+
+pub(crate) fn redrive_queued_hosted_candidate(id: u64, current_generation: Option<u64>) -> bool {
+    hosted_file_owners::redrive_queued_candidate(id, current_generation)
 }
 
 pub(crate) fn redrive_queued_hosted_file_read_exact(
@@ -82489,6 +82551,19 @@ pub(crate) unsafe fn dispatch_hosted_file_read_write_irp_result_exact(
     in_data: &[u8],
     out: &mut [u8],
 ) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
+    dispatch_hosted_file_read_write_irp_result_exact_with_origin(
+        file_id, major, caller, parameters, in_data, out, None)
+}
+
+pub(crate) unsafe fn dispatch_hosted_file_read_write_irp_result_exact_with_origin(
+    file_id: u64,
+    major: u8,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    parameters: ReadWriteParameters,
+    in_data: &[u8],
+    out: &mut [u8],
+    origin: Option<FileRpcOrigin>,
+) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
     let expected_length = match major {
         major::IRP_MJ_READ if in_data.is_empty() => out.len(),
         major::IRP_MJ_WRITE if out.is_empty() => in_data.len(),
@@ -82504,7 +82579,7 @@ pub(crate) unsafe fn dispatch_hosted_file_read_write_irp_result_exact(
         .map(|file| file.device_id.raw())
         .ok_or(STATUS_INVALID_HANDLE as u32)?;
     require_file_device_ready_for_dispatch(device_id)?;
-    dispatch_external_irp_to_device_record_result_exact(
+    dispatch_external_irp_to_device_record_result_exact_with_origin(
         device_id,
         Some(canonical_file_id),
         major as u64,
@@ -82522,6 +82597,7 @@ pub(crate) unsafe fn dispatch_hosted_file_read_write_irp_result_exact(
         Some(parameters),
         StackFlags::empty(),
         0,
+        origin,
     )
 }
 

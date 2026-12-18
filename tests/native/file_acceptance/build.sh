@@ -26,7 +26,17 @@ mkdir -p "$OUT"
 if command -v "${LLVM_DLLTOOL:-llvm-dlltool}" >/dev/null 2>&1; then
     "${LLVM_DLLTOOL:-llvm-dlltool}" -m i386:x86-64 -d "$HERE/imports.def" -l "$OUT/ntdll.lib"
 else
-    "$CLANG" --target=x86_64-pc-windows-msvc -c "$HERE/import_anchor.S" -o "$OUT/import_anchor.obj"
+    # The definition file is the sole import list. The fallback link needs matching
+    # dummy export bodies to produce an import library when llvm-dlltool is absent.
+    cp "$HERE/import_anchor.S" "$OUT/import_anchor.S"
+    awk '/^EXPORTS$/ { exports = 1; next }
+         exports && NF {
+             if ($1 !~ /^[A-Za-z_][A-Za-z0-9_]*$/) exit 1
+             print "IMPORT_ANCHOR " $1
+             count++
+         }
+         END { if (count == 0) exit 1 }' "$HERE/imports.def" >> "$OUT/import_anchor.S"
+    "$CLANG" --target=x86_64-pc-windows-msvc -c "$OUT/import_anchor.S" -o "$OUT/import_anchor.obj"
     "$RUST_LLD" -flavor link /machine:x64 /dll /noentry /nodefaultlib /timestamp:0 \
         "/def:$HERE/imports.def" "/implib:$OUT/ntdll.lib" \
         "/out:$OUT/import-only-ntdll.dll" "$OUT/import_anchor.obj"

@@ -233,6 +233,22 @@ impl ParkedTurns {
         self.queued_callbacks.last().copied()
     }
 
+    /// A serviced notification may resume this parent and park the same claim under a new
+    /// Reply. Reselect only that claim's exact current action before the caller grants any
+    /// notification credit or runs scheduler service. A different top or claim is a refusal.
+    pub(super) unsafe fn refresh_queued_callback_after_notification(
+        &mut self,
+        expected: QueuedCallbackSelector,
+    ) -> Option<ParkedRootQueuedCallbackPermit> {
+        if self.queued_callback_top() != Some(expected) { return None; }
+        let permit = ParkedRootQueuedCallbackPermit::retained()?;
+        if !permit.is_exact() || !(permit.0 == expected || permit.0.refreshes(expected)) {
+            return None;
+        }
+        *self.queued_callbacks.last_mut()? = permit.0;
+        Some(permit)
+    }
+
     /// Park the root on `owner`'s AddDevice. The caller has checked that no turn is held.
     pub(super) fn install_add_device(&mut self, owner: RootAddDeviceOwner) {
         self.add_device = Some(owner);
@@ -302,6 +318,14 @@ pub(super) unsafe fn prepare_parked_retained_receive(
     current: &mut ParkedTurns,
     handler: &ExecNtHandler,
 ) -> bool {
+    // A service-owned wait can return with a new physical Reply while its queue claim
+    // still owns this turn. The retained receive must not carry the old witness into
+    // the notification path; only that claim's authenticated replacement may follow it.
+    if current.queued_callbacks.last_mut()
+        .is_some_and(|turn| !refresh_queued_callback_turn_witness(turn))
+    {
+        return false;
+    }
     arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))
 }
 
@@ -317,6 +341,27 @@ unsafe fn refresh_queued_callback_turn_witness(turn: &mut QueuedCallbackSelector
     if !current.refreshes(retired) { return false; }
     *turn = current;
     true
+}
+
+/// The notification credit belongs to the queue claim and its current physical Reply.
+/// Refresh only that claim's authenticated witness before a timer or IRQ can credit it;
+/// a different claim, a resuming row, or a missing action is not permission to transfer
+/// the received notification.
+pub(super) unsafe fn queued_callback_notification_owner(
+    current: &mut ParkedTurns,
+) -> Option<QueuedCallbackSelector> {
+    let turn = current.queued_callbacks.last_mut()?;
+    if !refresh_queued_callback_turn_witness(turn) {
+        return None;
+    }
+    let owner = *turn;
+    use crate::driver_launch::QueuedCallbackRootAction as Action;
+    match crate::driver_launch::queued_callback_root_action() {
+        Some(Action::NeedsChild(selected) | Action::ResumeRecordedStep(selected)
+            | Action::RetryRestore(selected) | Action::ServiceOwnedWait(selected))
+            if selected == owner => Some(owner),
+        _ => None,
+    }
 }
 
 /// What the newest queued-callback turn parks on, if it owns a parkable root action: a child

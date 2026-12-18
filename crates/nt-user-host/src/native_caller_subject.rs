@@ -98,3 +98,26 @@ impl NativeCallerSubject {
         self.subject.release(tokens)
     }
 }
+
+/// Admit the captured create attributes before an anonymous allocation or an `OBJ_OPENIF`
+/// lookup. The native adapter supplies its authenticated caller; the caller's retained effective
+/// subject and PreviousMode decide `SeCreatePermanentPrivilege`. This does not authorize an open.
+pub fn admit_permanent_object_creation(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    attributes: u32,
+) -> Result<(), u32> {
+    const OBJ_PERMANENT: u32 = 0x0000_0010;
+    if attributes & OBJ_PERMANENT == 0 {
+        return Ok(());
+    }
+    let mut subject = NativeCallerSubject::capture(pm, tokens, caller)?;
+    let admission = (|| {
+        let effective = subject.resolve(tokens)?;
+        nt_security::authorize_permanent_object_creation(true, &effective, subject.mode())
+            .map(|_| ())
+    })();
+    subject.release(tokens)?;
+    admission
+}

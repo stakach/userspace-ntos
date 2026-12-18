@@ -35,10 +35,11 @@ fn dpc_wall_retains_the_entered_activation_before_normal_completion() {
     let source = include_str!("../../../components/ntos-executive/src/hosted_irq_broker.rs");
     let dispatch = "    let result = session.drive_dispatch(0, dispatch);";
     let start = source.rfind(dispatch).expect("DPC root dispatch");
+    let wall_exit = "        return Err(nt_status::NtStatus::UNSUCCESSFUL);\n    }\n";
     let end = source[start..]
-        .find("    let result = match result {")
-        .map(|offset| start + offset)
-        .expect("DPC terminal result");
+        .find(wall_exit)
+        .map(|offset| start + offset + wall_exit.len())
+        .expect("DPC wall exit before retained retry and terminal completion");
     let native = &source[start..end];
     let fixture = format!("{DPC_SUPPORT}\n{native}\n    Ok(result.unwrap())\n}}\n{DPC_CASE}");
     run_native_fixture(fixture);

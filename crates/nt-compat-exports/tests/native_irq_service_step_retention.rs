@@ -25,18 +25,27 @@ fn failed_wake_retains_the_exact_service_step() {
 }
 
 const SUPPORT: &str = r#"
-mod nt_hosted_runtime { pub type HostedIrqArenaToken = u64; }
+mod nt_hosted_runtime {
+    pub type HostedIrqArenaToken = u64;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum HostedIrqServiceKind { DmaGateWait }
+}
 mod nt_status {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct NtStatus(pub i32);
     impl NtStatus { pub const INVALID_DEVICE_REQUEST: Self = Self(-1); }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ServiceStep { lane_index: usize, route: u64, reply: u64 }
+struct Cursor(u64);
+impl Cursor { fn parent(self) -> u64 { self.0 } }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ServiceCommand { kind: nt_hosted_runtime::HostedIrqServiceKind }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ServiceStep { lane_index: usize, cursor: Cursor, route: u64, reply: u64, command: ServiceCommand }
 enum HostedIrqServiceDrive { Parked, Message(u64) }
 #[derive(Debug, PartialEq, Eq)]
 enum HostedIrqDispatchDrive { Parked, Complete(u64) }
-struct Session { dma_gate_wait: Option<ServiceStep>, fail: bool }
+struct Session { dma_gate_wait: Option<ServiceStep>, deferred_class_step: Option<ServiceStep>, fail: bool }
 impl Session {
     fn lane(&self, _: usize) -> Result<u64, nt_status::NtStatus> { Ok(1) }
     fn continue_service_step(&mut self, step: ServiceStep) -> Result<HostedIrqServiceDrive, nt_status::NtStatus> {
@@ -50,8 +59,9 @@ impl Session {
 const CASES: &str = r#"
 #[test]
 fn refusal_keeps_same_route_reply_and_lane() {
-    let step = ServiceStep { lane_index: 2, route: 41, reply: 43 };
-    let mut session = Session { dma_gate_wait: Some(step), fail: true };
+    let step = ServiceStep { lane_index: 0, cursor: Cursor(47), route: 41, reply: 43,
+        command: ServiceCommand { kind: nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait } };
+    let mut session = Session { dma_gate_wait: Some(step), deferred_class_step: None, fail: true };
     assert_eq!(unsafe { session.resume_parked_service(47) }, Err(nt_status::NtStatus(-5)));
     assert_eq!(session.dma_gate_wait, Some(step));
     session.fail = false;

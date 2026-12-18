@@ -211,7 +211,8 @@ fn security_and_lpc_service_captures_are_prepared() {
     }
     // NtCreateToken has written the handle before its receipt reads it back.
     let create = function(handler, "fn nt_create_token(");
-    let insert = create.find("self.insert_owned_token_handle(").expect("handle insert");
+    let insert = create.find("self.insert_granted_token_handle(caller_pid, token, granted, out)")
+        .expect("handle insert");
     let receipt = create.find("self.inspect_user::<8>(out)").expect("handle receipt inspect");
     assert!(insert < receipt, "a read after the handle write must not name a page-in");
     // NtSecureConnectPort captures the connection information before its first output.

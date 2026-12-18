@@ -62,6 +62,48 @@ fn owner(descriptor: &[u8]) -> Sid {
 }
 
 #[test]
+fn token_create_handle_security_privilege_uses_check_mode_not_handle_scope() {
+    let mut f = fixture();
+    let kernel_caller = caller(&f, AccessMode::KernelMode);
+    let desired = nt_security::ACCESS_SYSTEM_SECURITY | nt_security::TOKEN_QUERY;
+    assert_eq!(
+        prepare_token_creation_handle_grant(
+            &f.pm, &mut f.tokens, kernel_caller, desired, true,
+        ),
+        Err(nt_security::STATUS_PRIVILEGE_NOT_HELD),
+    );
+    assert_eq!(
+        prepare_token_creation_handle_grant(
+            &f.pm, &mut f.tokens, kernel_caller, desired, false,
+        ),
+        Ok(desired),
+    );
+    let user_caller = caller(&f, AccessMode::UserMode);
+    assert_eq!(
+        prepare_token_creation_handle_grant(
+            &f.pm, &mut f.tokens, user_caller, desired, false,
+        ),
+        Err(nt_security::STATUS_PRIVILEGE_NOT_HELD),
+    );
+
+    let mut privileged = AccessToken::user(5);
+    privileged.privileges.push(nt_security::TokenPrivilege {
+        name: nt_security::SE_SECURITY,
+        luid: nt_security::Luid::new(8),
+        enabled: true,
+        enabled_by_default: true,
+    });
+    let mut p = fixture_with(privileged);
+    let caller = caller(&p, AccessMode::UserMode);
+    assert_eq!(
+        prepare_token_creation_handle_grant(
+            &p.pm, &mut p.tokens, caller, desired, false,
+        ),
+        Ok(desired),
+    );
+}
+
+#[test]
 fn a_new_process_token_gets_the_creating_subject_defaults_and_references_are_released() {
     let mut f = fixture();
     let token = new_token(&mut f);

@@ -6,7 +6,7 @@ use std::process::Command;
 fn terminal_refusal_keeps_the_entered_dpc_owner() {
     let source = include_str!("../../../components/ntos-executive/src/hosted_irq_broker.rs");
     let start = source.find("unsafe fn finish_dpc_dispatch(").unwrap();
-    let end = source[start..].find("pub(super) unsafe fn drain_dpcs(").unwrap() + start;
+    let end = source[start..].find("\n}\n").unwrap() + start + "\n}".len();
     let native = source[start..end].replace("super::hosted_dpc_transition_trace", "hosted_dpc_transition_trace");
     let fixture = format!("{SUPPORT}\n{native}\n{CASES}");
     let directory = std::env::temp_dir().join(format!("nt-dpc-terminal-{}", std::process::id()));
@@ -32,6 +32,7 @@ static FINISHES: AtomicUsize = AtomicUsize::new(0);
 static COMPLETES: AtomicUsize = AtomicUsize::new(0);
 static FAIL_FINISH: AtomicUsize = AtomicUsize::new(0);
 static FAIL_COMPLETE: AtomicUsize = AtomicUsize::new(0);
+static STALE_ACTIVATION: AtomicUsize = AtomicUsize::new(0);
 const STATUS_SUCCESS: i32 = 0;
 const SH_DPC_DELIVERIES: u64 = 0;
 mod nt_status {
@@ -69,9 +70,10 @@ impl Control {
 impl Lane {
     fn arena(self) -> &'static Arena { static ARENA: Arena = Arena { control: Control }; &ARENA }
 }
-struct State { lane: Lane, transaction: u64 }
+struct State { lane: Lane, transaction: u64, parked_services: Vec<u64> }
 struct HostedIrqRootSession {
     lanes: Vec<State>, service_locks: Vec<u64>, call_frames: Vec<u64>,
+    wall: Option<()>, deferred_class_step: Option<u64>, dma_gate_wait: Option<u64>,
 }
 impl HostedIrqRootSession {
     fn quarantine_unacknowledged_class_callbacks(&mut self) -> bool { false }
@@ -79,6 +81,9 @@ impl HostedIrqRootSession {
 }
 struct DpcTable;
 impl DpcTable {
+    fn owns_activation(&self, _: HostedDpcActivation) -> bool {
+        STALE_ACTIVATION.load(Ordering::SeqCst) == 0
+    }
     fn complete(&mut self, _: HostedDpcActivation) -> Result<(), i32> {
         COMPLETES.fetch_add(1, Ordering::SeqCst);
         if FAIL_COMPLETE.load(Ordering::SeqCst) != 0 { Err(-4) } else { Ok(()) }
@@ -105,11 +110,16 @@ enum HostedDpcRootDispatchOutcome { Completed, DeferredBusy, Parked }
 
 const CASES: &str = r#"
 unsafe fn invoke() -> Result<HostedDpcRootDispatchOutcome, nt_status::NtStatus> {
+    invoke_with_running_service(false)
+}
+unsafe fn invoke_with_running_service(parked: bool) -> Result<HostedDpcRootDispatchOutcome, nt_status::NtStatus> {
     static mut DELIVERIES: u64 = 0;
     let session = HostedIrqRootSession {
         lanes: vec![State { lane: Lane { identity: LaneIdentity(7),
-            shared_va: std::ptr::addr_of_mut!(DELIVERIES) as u64 }, transaction: 11 }],
-        service_locks: vec![], call_frames: vec![],
+            shared_va: std::ptr::addr_of_mut!(DELIVERIES) as u64 }, transaction: 11,
+            parked_services: if parked { vec![23] } else { vec![] } }],
+        service_locks: vec![], call_frames: vec![], wall: None,
+        deferred_class_step: None, dma_gate_wait: None,
     };
     let activation = HostedDpcActivation {
         identity: Identity { owner: Owner(5), dpc_token: 17, generation: 19 }, sequence: 29,
@@ -129,6 +139,28 @@ fn refused_transaction_finish_retains_activation_and_skips_completion() {
     assert_eq!(RETAINED.load(Ordering::SeqCst), 1);
     assert_eq!(FINISHES.load(Ordering::SeqCst), 1);
     assert_eq!(COMPLETES.load(Ordering::SeqCst), 0);
+}
+fn assert_retains_without_terminal_effects(parked: bool, stale: bool) {
+    RETAINED.store(0, Ordering::SeqCst);
+    FINISHES.store(0, Ordering::SeqCst);
+    COMPLETES.store(0, Ordering::SeqCst);
+    FAIL_FINISH.store(0, Ordering::SeqCst);
+    FAIL_COMPLETE.store(0, Ordering::SeqCst);
+    STALE_ACTIVATION.store(usize::from(stale), Ordering::SeqCst);
+    let result = unsafe { invoke_with_running_service(parked) };
+    STALE_ACTIVATION.store(0, Ordering::SeqCst);
+    assert!(result.is_err());
+    assert_eq!(RETAINED.load(Ordering::SeqCst), 1);
+    assert_eq!(FINISHES.load(Ordering::SeqCst), 0);
+    assert_eq!(COMPLETES.load(Ordering::SeqCst), 0);
+}
+#[test]
+fn running_service_cannot_reach_terminal_effects() {
+    assert_retains_without_terminal_effects(true, false);
+}
+#[test]
+fn stale_activation_cannot_reach_terminal_effects() {
+    assert_retains_without_terminal_effects(false, true);
 }
 #[test]
 fn refused_activation_completion_retains_its_exact_owner() {

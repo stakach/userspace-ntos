@@ -147,18 +147,19 @@ static ARENA: Arena = Arena { control: (), service: [Service], dispatch: [Dispat
 struct Trace {
     command: Option<HostedIrqServiceCommand>, running: Option<HostedIrqArenaToken>,
     begins: Vec<HostedIrqArenaToken>, completes: Vec<HostedIrqArenaToken>,
-    exchanges: Vec<HostedIrqArenaToken>, dispatch_acks: Vec<HostedIrqArenaToken>,
-    recontend: bool,
+    exchanges: Vec<HostedIrqArenaToken>, service_acks: Vec<HostedIrqArenaToken>,
+    dispatch_acks: Vec<HostedIrqArenaToken>, recontend: bool, refuse_ack: bool,
 }
 static TRACE: Mutex<Trace> = Mutex::new(Trace {
     command: None, running: None, begins: Vec::new(), completes: Vec::new(),
-    exchanges: Vec::new(), dispatch_acks: Vec::new(), recontend: false,
+    exchanges: Vec::new(), service_acks: Vec::new(), dispatch_acks: Vec::new(),
+    recontend: false, refuse_ack: false,
 });
 fn gate_command(epoch: u64) -> HostedIrqServiceCommand {
     HostedIrqServiceCommand {
         kind: HostedIrqServiceKind::DmaGateWait, service_id: FSD_SERVICE_DMA_ADAPTER_LABEL,
         target_domain_id: IDENTITY.domain_id, target_domain_cookie: IDENTITY.domain_cookie,
-        arguments: [0x8000, 7, 9, epoch, 0, 0, 0, 0],
+        arguments: [1, 0x3000, 0x4000, epoch, 0, 0, 0, 0],
     }
 }
 impl Service {
@@ -187,8 +188,14 @@ impl Service {
         state.completes.push(token);
         Ok(())
     }
-    fn root_acknowledged(&self, _: HostedIrqLaneIdentity, _: HostedIrqArenaToken)
-        -> Result<bool, nt_status::NtStatus> { Ok(true) }
+    fn root_acknowledged(&self, identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken)
+        -> Result<bool, nt_status::NtStatus> {
+        assert_eq!(identity, IDENTITY);
+        let state = TRACE.lock().unwrap();
+        assert!(state.completes.contains(&token));
+        assert!(state.exchanges.contains(&token));
+        Ok(state.service_acks.contains(&token))
+    }
 }
 impl Dispatch {
     fn root_completion(&self, identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken)
@@ -260,6 +267,7 @@ impl Session {
         }
         assert_eq!(state.completes.last(), Some(&token));
         state.exchanges.push(token);
+        if !state.refuse_ack { state.service_acks.push(token); }
         if token == SERVICE_ONE && state.recontend {
             // Worker observed the release, attempted a real local gate admission, and entered
             // another service after a different holder acquired it. The new service owns a

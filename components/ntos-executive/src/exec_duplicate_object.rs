@@ -12,9 +12,8 @@ use nt_user_host::ps_object_security::authorize_duplicate_object_widening;
 const PROCESS_DUP_HANDLE: u32 = 0x0040;
 const WIDENED_TRACE_CAP: u64 = 32;
 
-/// Object types counted by the widened-duplicate census. Types other than the descriptor,
-/// File and Key types are unassessed until #753 assigns their descriptors.
-const WIDENED_TYPES: [&[u8]; 15] = [
+/// Object types counted by the widened-duplicate census. KeyedEvent has a stored descriptor.
+const WIDENED_TYPES: [&[u8]; 16] = [
     b"Process",
     b"Thread",
     b"Directory",
@@ -22,6 +21,7 @@ const WIDENED_TYPES: [&[u8]; 15] = [
     b"File",
     b"Key",
     b"Event",
+    b"KeyedEvent",
     b"IoCompletion",
     b"Job",
     b"Token",
@@ -31,7 +31,7 @@ const WIDENED_TYPES: [&[u8]; 15] = [
     b"DynamicObject",
     b"Opaque",
 ];
-static WIDENED: [AtomicU64; WIDENED_TYPES.len()] = [const { AtomicU64::new(0) }; 15];
+static WIDENED: [AtomicU64; WIDENED_TYPES.len()] = [const { AtomicU64::new(0) }; 16];
 static WIDENED_DENIED: AtomicU64 = AtomicU64::new(0);
 
 fn widened_type(object: HandleObject) -> usize {
@@ -46,6 +46,7 @@ fn widened_type(object: HandleObject) -> usize {
         | HandleObject::OverlayFile(_) => 4,
         HandleObject::RegistryKey(_) => 5,
         HandleObject::Event(_) => 6,
+        HandleObject::KeyedEvent(_) => 15,
         HandleObject::IoCompletion(_) => 7,
         HandleObject::Job(_) => 8,
         HandleObject::Token(_) | HandleObject::TokenObject(_) => 9,
@@ -322,6 +323,12 @@ impl ExecNtHandler {
             HandleObject::DebugObject(object) => DuplicateSecurity::DebugObject(
                 self.pm
                     .debug_object_security(object)
+                    .ok_or(nt_process::STATUS_INVALID_HANDLE),
+            ),
+            HandleObject::KeyedEvent(identity) => DuplicateSecurity::KeyedEvent(
+                self.keyed_event_security.iter()
+                    .find(|(owned, _)| *owned == identity)
+                    .map(|(_, descriptor)| descriptor.as_slice())
                     .ok_or(nt_process::STATUS_INVALID_HANDLE),
             ),
             HandleObject::TokenObject(token) => {

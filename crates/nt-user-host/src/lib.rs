@@ -11,6 +11,7 @@
 extern crate alloc;
 
 pub mod commit_release;
+pub mod named_token;
 pub mod object_wait;
 pub mod startup_wait_observation;
 pub mod service_wait_trace;
@@ -70,6 +71,7 @@ mod mechanism;
 mod ntdll;
 mod profile;
 pub mod process_identity;
+pub mod keyed_event;
 pub mod entered_spawn_abort;
 pub mod initial_creation_progress;
 pub mod process_observation;
@@ -99,6 +101,7 @@ mod win32k_teb_tests;
 pub mod provider_kernel_activation;
 pub mod provider_ps_retirement;
 pub mod provider_ps_callout;
+pub mod provider_ps_exit_retry;
 pub mod provider_kernel_pump;
 pub mod provider_kernel_wait;
 pub mod provider_kernel_yield;
@@ -111,6 +114,9 @@ pub mod yield_handoff;
 #[path = "yield_handoff_tests.rs"]
 mod yield_handoff_tests;
 pub mod native_caller_subject;
+pub mod keyed_event_security;
+#[cfg(test)]
+mod permanent_object_creation_tests;
 pub mod ps_object_security;
 pub mod token_object_security;
 pub mod win32k_subject_lease;

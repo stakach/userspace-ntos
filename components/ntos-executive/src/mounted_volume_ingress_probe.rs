@@ -2,9 +2,13 @@
 
 use alloc::vec::Vec;
 
+use nt_hosted_runtime::CompletionStep;
 use nt_io_abi::major;
-use nt_io_manager::{CreateParameters, ReadWriteParameters};
-use nt_types::UnicodeString;
+use nt_io_manager::{
+    CreateParameters, DeviceId, DriverId, FileId, IrpCompletionOrigin, IrpId, ReadWriteParameters,
+};
+use nt_status::NtStatus;
+use nt_types::{ClientId, UnicodeString};
 
 unsafe fn query_fat32_attributes(
     file: u64,
@@ -439,13 +443,111 @@ unsafe fn rename_overlay_file(
     renamed && retired
 }
 
+#[derive(Clone, Copy)]
+enum OverlaySetPhase {
+    Dispatching,
+    Inline(IrpId),
+    Deferred(IrpId),
+    Fenced(IrpId),
+    ReleaseFenced,
+}
+
+#[derive(Clone, Copy)]
+struct OverlaySetOwner {
+    file: FileId,
+    device: DeviceId,
+    driver: DriverId,
+    requestor_tid: u64,
+    phase: OverlaySetPhase,
+}
+
+// Only the flat boot probe and outer root completion pass touch this slot. Reserve it before
+// dispatch so even a bounded probe failure retains the File and the canonical IRP without allocation.
+static mut OVERLAY_SET_OWNER: Option<OverlaySetOwner> = None;
+
+fn probe_client() -> ClientId {
+    ClientId(crate::driver_launch::IO_MANAGER_COMPONENT_ID)
+}
+
+unsafe fn acknowledge_overlay_set(owner: OverlaySetOwner, irp: IrpId) -> Option<bool> {
+    let io = crate::driver_launch::io_manager_mut();
+    let completion = io.completed_irp(irp)?;
+    // Fence before the strict ACK. An uncertain result cannot authorize replay or File cleanup.
+    *core::ptr::addr_of_mut!(OVERLAY_SET_OWNER) = Some(OverlaySetOwner {
+        phase: OverlaySetPhase::Fenced(irp), ..owner
+    });
+    if completion.id != irp || completion.file_id != Some(owner.file)
+        || completion.client_id != probe_client() || completion.device_id != owner.device
+        || completion.driver_id != owner.driver || completion.requestor_tid != owner.requestor_tid
+        || completion.major != major::IRP_MJ_SET_INFORMATION
+        || completion.completion_origin != IrpCompletionOrigin::Driver
+    {
+        return None;
+    }
+    match crate::completion_retry::step_status(io.acknowledge_completed_irp_strict(irp)) {
+        CompletionStep::Done(_) => Some(completion.status == NtStatus::SUCCESS
+            && completion.information == 0 && completion.file_context.is_none()),
+        CompletionStep::Retry => {
+            *core::ptr::addr_of_mut!(OVERLAY_SET_OWNER) = Some(owner);
+            None
+        }
+        CompletionStep::Failed(_) => None,
+    }
+}
+
+/// Settle a boot probe that exhausted its bounded inline service. The outer pass has already
+/// advanced the backend and published completions. Do not restart the test after deferred ACK.
+pub(crate) unsafe fn redrive_overlay_probe_retirement() -> u64 {
+    let Some(owner) = *core::ptr::addr_of!(OVERLAY_SET_OWNER) else { return 0; };
+    let OverlaySetPhase::Deferred(irp) = owner.phase else { return 0; };
+    if acknowledge_overlay_set(owner, irp).is_none() {
+        return 0;
+    }
+    // The ordinary final-handle helper only queues manager-owned lifecycle work. Retain the
+    // exact File even if that transfer cannot be confirmed, without replaying the release.
+    *core::ptr::addr_of_mut!(OVERLAY_SET_OWNER) = Some(OverlaySetOwner {
+        phase: OverlaySetPhase::ReleaseFenced, ..owner
+    });
+    if let Err(status) = crate::driver_launch::release_hosted_file(owner.file.raw()) {
+        crate::print_str(b"[mounted-overlay-probe] unconfirmed release file=");
+        crate::print_u64(owner.file.raw());
+        crate::print_str(b" status=");
+        crate::print_u64(u64::from(status));
+        crate::print_str(b"\n");
+        return 0;
+    }
+    *core::ptr::addr_of_mut!(OVERLAY_SET_OWNER) = None;
+    1
+}
+
 unsafe fn set_file_information(
     file: u64,
     caller: nt_process::native_handle::NativeHandleCaller,
     info_class: u32,
     payload: &[u8],
 ) -> Result<bool, u32> {
-    let (status, _, pending, _) =
+    if (*core::ptr::addr_of!(OVERLAY_SET_OWNER)).is_some() {
+        return Ok(false);
+    }
+    let io = crate::driver_launch::io_manager_mut();
+    let file_record = io.file(FileId(file))
+        .filter(|record| record.client_id == probe_client() && record.state.is_open())
+        .ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
+    let device = file_record.device_id;
+    let driver = io.device(device).ok_or(nt_fs::STATUS_INVALID_HANDLE)?.driver_id;
+    // This probe only owns canonical requests, independently of the hosted File delivery path.
+    if !matches!(crate::driver_launch::registered_file_target(device.raw(), major::IRP_MJ_SET_INFORMATION)?,
+        crate::driver_launch::RegisteredFileTarget::Kernel)
+    {
+        return Ok(false);
+    }
+    let owner = OverlaySetOwner {
+        file: FileId(file), device, driver,
+        requestor_tid: u64::from(caller.original_thread().thread_id()),
+        phase: OverlaySetPhase::Dispatching,
+    };
+    *core::ptr::addr_of_mut!(OVERLAY_SET_OWNER) = Some(owner);
+    let outcome =
         crate::driver_launch::dispatch_hosted_file_set_information_irp_result_exact(
             file,
             caller,
@@ -456,8 +558,61 @@ unsafe fn set_file_information(
                 control: nt_io_manager::SetInformationControl::None,
             },
             payload,
-        )?;
-    Ok(status == 0 && pending.is_none())
+        );
+    let irp = match outcome {
+        Ok((_, _, Some(irp), _)) => irp,
+        terminal => {
+            *core::ptr::addr_of_mut!(OVERLAY_SET_OWNER) = None;
+            return terminal.map(|(status, _, _, _)| status == 0);
+        }
+    };
+    if !crate::driver_launch::io_manager_mut().irp(irp).is_some_and(|request| {
+        request.id == irp && request.file_id == Some(owner.file)
+            && request.client_id == probe_client() && request.origin_device_id == owner.device
+            && request.origin_driver_id == owner.driver && request.requestor_tid == owner.requestor_tid
+            && request.origin_major == major::IRP_MJ_SET_INFORMATION
+    }) {
+        *core::ptr::addr_of_mut!(OVERLAY_SET_OWNER) = Some(OverlaySetOwner {
+            phase: OverlaySetPhase::Fenced(irp), ..owner
+        });
+        trace_overlay_set_retained();
+        return Ok(false);
+    }
+    let owner = OverlaySetOwner { phase: OverlaySetPhase::Inline(irp), ..owner };
+    *core::ptr::addr_of_mut!(OVERLAY_SET_OWNER) = Some(owner);
+    // Mounted Basic prepares and applies in separate flat service passes. Never make a nested
+    // provider receive here. An unresolved IRP remains available to ordinary root maintenance.
+    for _ in 0..4 {
+        crate::driver_launch::service_pending_file_backends();
+        crate::driver_launch::io_manager_mut().publish_ready_completion_for(irp);
+        if let Some(passed) = acknowledge_overlay_set(owner, irp) {
+            *core::ptr::addr_of_mut!(OVERLAY_SET_OWNER) = None;
+            return Ok(passed);
+        }
+        if (*core::ptr::addr_of!(OVERLAY_SET_OWNER))
+            .is_some_and(|owner| matches!(owner.phase, OverlaySetPhase::Fenced(_)))
+        {
+            break;
+        }
+    }
+    trace_overlay_set_retained();
+    Ok(false)
+}
+
+unsafe fn trace_overlay_set_retained() {
+    let Some(owner) = *core::ptr::addr_of!(OVERLAY_SET_OWNER) else { return; };
+    let (phase, irp) = match owner.phase {
+        OverlaySetPhase::Inline(irp) => (&b"pending"[..], irp),
+        OverlaySetPhase::Fenced(irp) => (&b"fenced"[..], irp),
+        _ => return,
+    };
+    crate::print_str(b"[mounted-overlay-probe] retained phase=");
+    crate::print_str(phase);
+    crate::print_str(b" file=");
+    crate::print_u64(owner.file.raw());
+    crate::print_str(b" irp=");
+    crate::print_u64(irp.raw());
+    crate::print_str(b"\n");
 }
 
 unsafe fn query_file_information(
@@ -532,6 +687,9 @@ unsafe fn set_and_read_back_file_information(
 }
 
 pub(crate) unsafe fn run_overlay(device_id: u64) -> bool {
+    if (*core::ptr::addr_of!(OVERLAY_SET_OWNER)).is_some() {
+        return false;
+    }
     let caller = crate::initial_system_driver_caller();
     let name = UnicodeString::from_str("ntos-mount-probe.tmp");
     let access = nt_types::AccessMask::GENERIC_READ
@@ -681,22 +839,30 @@ pub(crate) unsafe fn run_overlay(device_id: u64) -> bool {
         Ok(rename_overlay_file(device_id, file, caller))
     })()
     .unwrap_or(false);
-    let released = crate::driver_launch::release_hosted_file(file).is_ok();
-    for _ in 0..4 {
-        crate::driver_launch::pump_registered_file_lifecycle();
-        if !crate::driver_launch::hosted_file_exists(file) {
-            break;
-        }
-    }
+    let retired = finish_overlay_probe_file(file);
     // The File was opened delete-on-close and this was its only handle: its entry, under the
     // name the rename gave it, left the namespace with it.
     tested
-        && released
-        && !crate::driver_launch::hosted_file_exists(file)
+        && retired
         && matches!(
             crate::writable_fs::query_metadata_relative(b"ntos-mount-probe.bak"),
             Ok(None)
         )
+}
+
+unsafe fn finish_overlay_probe_file(file: u64) -> bool {
+    if let Some(owner) = (*core::ptr::addr_of!(OVERLAY_SET_OWNER))
+        .filter(|owner| owner.file == FileId(file))
+    {
+        // The inline readback path has unwound. Only now can the outer pass retire this File.
+        if let OverlaySetPhase::Inline(irp) = owner.phase {
+            *core::ptr::addr_of_mut!(OVERLAY_SET_OWNER) = Some(OverlaySetOwner {
+                phase: OverlaySetPhase::Deferred(irp), ..owner
+            });
+        }
+        return false;
+    }
+    retire_probe_file(file, true)
 }
 
 pub(crate) unsafe fn run_copy_up(device_id: u64) -> bool {

@@ -25,6 +25,7 @@ mod hpet_read_observation;
 mod calibrated_tsc_clock;
 mod csrss_thread_probe;
 mod startup_readiness_probe;
+mod winlogon_dialog_visibility_probe;
 mod desktop_completion_marker;
 pub use serial_records::{debug_put_char, print_str, print_u64};
 pub use serial_records::yield_now;
@@ -69,6 +70,7 @@ mod registry_key_targets;
 mod registry_security_audit;
 mod diagnostic_receipt_budget;
 mod explorer_text_paint_trace;
+mod gui_keyboard_trace;
 mod diagnostic_repeat_filter;
 mod registry_checkpoint_audit;
 mod registry_query_audit;
@@ -1124,6 +1126,7 @@ pub const SSN_NT_FLUSH_INSTRUCTION_CACHE: u64 = 82;
 /// publish a non-NULL handle because ReactOS condition variables assert that their process-global
 /// keyed-event handle was initialized before wake/close.
 pub const SSN_NT_CREATE_KEYED_EVENT: u64 = 289;
+pub const SSN_NT_OPEN_KEYED_EVENT: u64 = (nt_syscall_abi::LIBERNT_FULL_EXPORT_SSN_BASE + 90) as u64;
 /// Keyed-event wait/release used by ReactOS condition variables, run-once, and the critical-section
 /// fallback path. These are real blocking syscalls over the executive's reply-cap parking model.
 pub const SSN_NT_RELEASE_KEYED_EVENT: u64 = 291;
@@ -2604,14 +2607,14 @@ static USER_TIMER_FIRED_COUNT: AtomicU64 = AtomicU64::new(0);
 static USER_TIMER_APC_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 
 /// Keyed-event waiters (`NtWaitForKeyedEvent`) use the same reply-cap parking model as object-event
-/// waits, but are keyed by an arbitrary user pointer instead of an object-namespace event index.
+/// waits, but pair on an exact object generation, process incarnation and user key.
 /// ReactOS condition variables pass the address of each stack wait-entry's `WaitKey` field and wake
 /// with `NtReleaseKeyedEvent(..., &Entry->WaitKey, ...)`.
 const KEYED_WAITER_INITIAL_RESERVE: usize = 16;
 
 #[derive(Clone, Copy)]
 struct KeyedWaiterRecord {
-    key: u64,
+    rendezvous: Option<nt_user_host::keyed_event::KeyedEventRendezvous>,
     reply_cap: u64,
     tid: u64,
     deadline: nt_delay_execution::Deadline,
@@ -2620,7 +2623,7 @@ struct KeyedWaiterRecord {
 impl KeyedWaiterRecord {
     const fn empty() -> Self {
         Self {
-            key: u64::MAX,
+            rendezvous: None,
             reply_cap: 0,
             tid: 0,
             deadline: nt_delay_execution::Deadline::Infinite,
@@ -2628,7 +2631,7 @@ impl KeyedWaiterRecord {
     }
 
     fn is_live(self) -> bool {
-        self.key != u64::MAX
+        self.rendezvous.is_some()
     }
 }
 
@@ -2674,17 +2677,22 @@ impl KeyedWaiterTable {
         Some(index)
     }
 
-    fn park(&mut self, record: KeyedWaiterRecord) -> bool {
-        let Some(index) = self.reserve_slot() else {
-            return false;
-        };
-        self.entries[index] = record;
-        true
+    fn commit_reserved(&mut self, slot: usize, record: KeyedWaiterRecord) {
+        self.entries[slot] = record;
     }
 
     fn clear_slot(&mut self, slot: usize) {
         if let Some(entry) = self.entries.get_mut(slot) {
             *entry = KeyedWaiterRecord::empty();
+        }
+    }
+
+    /// A failed ownership release must keep the object generation pinned. Remove the Reply
+    /// capability from scheduling and matching, but never reuse this record's slot.
+    fn quarantine_slot(&mut self, slot: usize) {
+        if let Some(entry) = self.entries.get_mut(slot) {
+            entry.reply_cap = 0;
+            entry.deadline = nt_delay_execution::Deadline::Infinite;
         }
     }
 
@@ -2695,17 +2703,17 @@ impl KeyedWaiterTable {
             .filter(|entry| entry.is_live())
     }
 
-    fn find_key(&self, key: u64) -> Option<usize> {
+    fn find_pair(&self, rendezvous: nt_user_host::keyed_event::KeyedEventRendezvous) -> Option<usize> {
         self.entries
             .iter()
-            .position(|entry| entry.is_live() && entry.key == key)
+            .position(|entry| entry.reply_cap != 0 && entry.rendezvous.is_some_and(|parked| parked.pairs_with(rendezvous)))
     }
 
     fn next_deadline(&self, now: nt_delay_execution::TimeSnapshot) -> Option<u64> {
         self.entries
             .iter()
             .copied()
-            .filter(|entry| entry.is_live())
+            .filter(|entry| entry.is_live() && entry.reply_cap != 0)
             .filter_map(|entry| entry.deadline.monotonic_target(now))
             .min()
     }
@@ -3106,7 +3114,7 @@ unsafe fn watchdog_report(messages: u64) {
         print_str(b"[deadman] keyed-waiter tid=");
         print_u64(record.tid);
         print_str(b" key=0x");
-        print_hex_u64(record.key);
+        print_hex_u64(record.rendezvous.unwrap().key());
         print_str(b" deadline=");
         print_tagged_deadline(record.deadline, now);
         print_str(b"\n");
@@ -3118,7 +3126,7 @@ unsafe fn watchdog_report(messages: u64) {
         print_str(b"[deadman] keyed-release-waiter tid=");
         print_u64(record.tid);
         print_str(b" key=0x");
-        print_hex_u64(record.key);
+        print_hex_u64(record.rendezvous.unwrap().key());
         print_str(b" deadline=");
         print_tagged_deadline(record.deadline, now);
         print_str(b"\n");
@@ -18861,20 +18869,20 @@ fn keyed_release_waiter_record(slot: usize) -> Option<KeyedWaiterRecord> {
     unsafe { (&*core::ptr::addr_of!(KEYED_RELEASE_WAITERS)).record(slot) }
 }
 
-fn keyed_waiter_find_key(key: u64) -> Option<usize> {
-    unsafe { (&*core::ptr::addr_of!(KEYED_WAITERS)).find_key(key) }
+fn keyed_waiter_find_pair(rendezvous: nt_user_host::keyed_event::KeyedEventRendezvous) -> Option<usize> {
+    unsafe { (&*core::ptr::addr_of!(KEYED_WAITERS)).find_pair(rendezvous) }
 }
 
-fn keyed_release_waiter_find_key(key: u64) -> Option<usize> {
-    unsafe { (&*core::ptr::addr_of!(KEYED_RELEASE_WAITERS)).find_key(key) }
+fn keyed_release_waiter_find_pair(rendezvous: nt_user_host::keyed_event::KeyedEventRendezvous) -> Option<usize> {
+    unsafe { (&*core::ptr::addr_of!(KEYED_RELEASE_WAITERS)).find_pair(rendezvous) }
 }
 
-fn keyed_waiter_park(record: KeyedWaiterRecord) -> bool {
-    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS)).park(record) }
+fn keyed_waiter_reserve_slot() -> Option<usize> {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS)).reserve_slot() }
 }
 
-fn keyed_release_waiter_park(record: KeyedWaiterRecord) -> bool {
-    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS)).park(record) }
+fn keyed_release_waiter_reserve_slot() -> Option<usize> {
+    unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS)).reserve_slot() }
 }
 
 fn keyed_wait_clear_slot(slot: usize) {
@@ -18883,11 +18891,49 @@ fn keyed_wait_clear_slot(slot: usize) {
     }
 }
 
+fn keyed_wait_release_or_quarantine(handler: &mut ExecNtHandler, slot: usize, identity: u64) -> bool {
+    let released = handler.release_keyed_event_wait_reference(identity);
+    unsafe {
+        let table = &mut *core::ptr::addr_of_mut!(KEYED_WAITERS);
+        if released { table.clear_slot(slot); } else { table.quarantine_slot(slot); }
+    }
+    released
+}
+
+fn keyed_release_wait_release_or_quarantine(handler: &mut ExecNtHandler, slot: usize, identity: u64) -> bool {
+    let released = handler.release_keyed_event_wait_reference(identity);
+    unsafe {
+        let table = &mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS);
+        if released { table.clear_slot(slot); } else { table.quarantine_slot(slot); }
+    }
+    released
+}
+
+/// Emit the admitted keyed-event identity alongside its rendezvous transition.
+fn print_keyed_rendezvous_identity(
+    rendezvous: nt_user_host::keyed_event::KeyedEventRendezvous,
+) {
+    let process = rendezvous.process();
+    let (hosted, generation) = match process.generation {
+        nt_types::ProcessGeneration::Hosted(generation) => (true, generation),
+        nt_types::ProcessGeneration::Temporary(generation) => (false, generation),
+    };
+    print_str(b" object=");
+    print_hex_u64(rendezvous.object_identity());
+    print_str(b" pid=");
+    print_u64(u64::from(process.pid));
+    print_str(b" generation=");
+    print_u64(generation);
+    print_str(b" hosted=");
+    print_u64(u64::from(hosted));
+}
+
 /// PARK the current caller on a keyed-event key (`NtWaitForKeyedEvent`). This is the same
-/// reply-cap steal/rotate operation as `wait_park_multi`, with the wait condition keyed by a raw
-/// user pointer instead of an executive event index.
+/// reply-cap steal/rotate operation as `wait_park_multi`. The record owns the admitted object
+/// generation and process incarnation until a definite Reply or cancellation.
 unsafe fn keyed_wait_park(
-    key: u64,
+    handler: &mut ExecNtHandler,
+    rendezvous: nt_user_host::keyed_event::KeyedEventRendezvous,
     tid: u64,
     deadline: nt_delay_execution::Deadline,
 ) -> bool {
@@ -18899,22 +18945,24 @@ unsafe fn keyed_wait_park(
         return false;
     };
 
-    if !keyed_waiter_park(KeyedWaiterRecord {
-        key,
+    let Some(slot) = keyed_waiter_reserve_slot() else { return false; };
+    if !handler.retain_keyed_event_wait_reference(rendezvous.object_identity()) {
+        return false;
+    }
+    (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS)).commit_reserved(slot, KeyedWaiterRecord {
+        rendezvous: Some(rendezvous),
         reply_cap: stolen,
         tid,
         deadline,
-    }) {
-        return false;
-    }
+    });
     reply_park.commit();
     KEYED_WAIT_PARKED_COUNT.fetch_add(1, Ordering::Relaxed);
     true
 }
 
 /// Wake one caller parked on `key`, returning `true` when a matching waiter was resumed.
-unsafe fn keyed_wait_wake_one(handler: &mut ExecNtHandler, key: u64, status: u64) -> bool {
-    let Some(slot) = keyed_waiter_find_key(key) else {
+unsafe fn keyed_wait_wake_one(handler: &mut ExecNtHandler, rendezvous: nt_user_host::keyed_event::KeyedEventRendezvous, status: u64) -> bool {
+    let Some(slot) = keyed_waiter_find_pair(rendezvous) else {
         return false;
     };
     let Some(record) = keyed_waiter_record(slot) else {
@@ -18923,13 +18971,13 @@ unsafe fn keyed_wait_wake_one(handler: &mut ExecNtHandler, key: u64, status: u64
     };
     let cap = record.reply_cap;
     if cap == 0 {
-        keyed_wait_clear_slot(slot);
+        unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_WAITERS)).quarantine_slot(slot); }
         return false;
     }
-    reply_parked_syscall(cap, status);
+    if !reply_parked_syscall(cap, status) { return false; }
     release_reply_pool_cap(cap);
     thread_wait_state_clear_tid_ready(handler, record.tid);
-    keyed_wait_clear_slot(slot);
+    keyed_wait_release_or_quarantine(handler, slot, record.rendezvous.unwrap().object_identity());
     KEYED_WAIT_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -18941,9 +18989,10 @@ fn keyed_release_wait_clear_slot(slot: usize) {
 }
 
 /// PARK the current caller on the release side of a keyed-event rendezvous. A later
-/// `NtWaitForKeyedEvent` on the same raw key wakes this parked releaser and itself returns success.
+/// `NtWaitForKeyedEvent` on the same object, process and key wakes this parked releaser.
 unsafe fn keyed_release_wait_park(
-    key: u64,
+    handler: &mut ExecNtHandler,
+    rendezvous: nt_user_host::keyed_event::KeyedEventRendezvous,
     tid: u64,
     deadline: nt_delay_execution::Deadline,
 ) -> bool {
@@ -18955,22 +19004,24 @@ unsafe fn keyed_release_wait_park(
         return false;
     };
 
-    if !keyed_release_waiter_park(KeyedWaiterRecord {
-        key,
+    let Some(slot) = keyed_release_waiter_reserve_slot() else { return false; };
+    if !handler.retain_keyed_event_wait_reference(rendezvous.object_identity()) {
+        return false;
+    }
+    (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS)).commit_reserved(slot, KeyedWaiterRecord {
+        rendezvous: Some(rendezvous),
         reply_cap: stolen,
         tid,
         deadline,
-    }) {
-        return false;
-    }
+    });
     reply_park.commit();
     KEYED_RELEASE_PARKED_COUNT.fetch_add(1, Ordering::Relaxed);
     true
 }
 
 /// Wake one caller parked by `NtReleaseKeyedEvent`, returning true when this wait pairs with it.
-unsafe fn keyed_release_wake_one(handler: &mut ExecNtHandler, key: u64, status: u64) -> bool {
-    let Some(slot) = keyed_release_waiter_find_key(key) else {
+unsafe fn keyed_release_wake_one(handler: &mut ExecNtHandler, rendezvous: nt_user_host::keyed_event::KeyedEventRendezvous, status: u64) -> bool {
+    let Some(slot) = keyed_release_waiter_find_pair(rendezvous) else {
         return false;
     };
     let Some(record) = keyed_release_waiter_record(slot) else {
@@ -18979,13 +19030,13 @@ unsafe fn keyed_release_wake_one(handler: &mut ExecNtHandler, key: u64, status: 
     };
     let cap = record.reply_cap;
     if cap == 0 {
-        keyed_release_wait_clear_slot(slot);
+        unsafe { (&mut *core::ptr::addr_of_mut!(KEYED_RELEASE_WAITERS)).quarantine_slot(slot); }
         return false;
     }
-    reply_parked_syscall(cap, status);
+    if !reply_parked_syscall(cap, status) { return false; }
     release_reply_pool_cap(cap);
     thread_wait_state_clear_tid_ready(handler, record.tid);
-    keyed_release_wait_clear_slot(slot);
+    keyed_release_wait_release_or_quarantine(handler, slot, record.rendezvous.unwrap().object_identity());
     KEYED_RELEASE_WOKEN_COUNT.fetch_add(1, Ordering::Relaxed);
     true
 }
@@ -18996,17 +19047,17 @@ unsafe fn keyed_wait_wake_due(handler: &mut ExecNtHandler, now: nt_time::TimeSna
         let Some(record) = keyed_waiter_record(slot) else {
             continue;
         };
-        if !record.deadline.is_due(now) {
+        if record.reply_cap == 0 || !record.deadline.is_due(now) {
             continue;
         }
         let cap = record.reply_cap;
         if cap != 0 {
-            reply_parked_syscall(cap, 0x102);
+            if !reply_parked_syscall(cap, 0x102) { continue; }
             release_reply_pool_cap(cap);
             thread_wait_state_clear_tid_ready(handler, record.tid);
             woken += 1;
         }
-        keyed_wait_clear_slot(slot);
+        keyed_wait_release_or_quarantine(handler, slot, record.rendezvous.unwrap().object_identity());
     }
     woken
 }
@@ -19017,22 +19068,23 @@ unsafe fn keyed_release_wait_wake_due(handler: &mut ExecNtHandler, now: nt_time:
         let Some(record) = keyed_release_waiter_record(slot) else {
             continue;
         };
-        if !record.deadline.is_due(now) {
+        if record.reply_cap == 0 || !record.deadline.is_due(now) {
             continue;
         }
         let cap = record.reply_cap;
         if cap != 0 {
-            reply_parked_syscall(cap, 0x102);
+            if !reply_parked_syscall(cap, 0x102) { continue; }
             release_reply_pool_cap(cap);
             thread_wait_state_clear_tid_ready(handler, record.tid);
             woken += 1;
         }
-        keyed_release_wait_clear_slot(slot);
+        keyed_release_wait_release_or_quarantine(handler, slot, record.rendezvous.unwrap().object_identity());
     }
     woken
 }
 
-unsafe fn keyed_wait_cancel_thread(handler: &ExecNtHandler, tid: u64) {
+unsafe fn keyed_wait_cancel_thread(handler: &mut ExecNtHandler, tid: u64) -> bool {
+    let mut all_cancelled = true;
     for slot in 0..keyed_waiter_len() {
         let Some(record) = keyed_waiter_record(slot) else {
             continue;
@@ -19040,18 +19092,25 @@ unsafe fn keyed_wait_cancel_thread(handler: &ExecNtHandler, tid: u64) {
         if record.tid != tid {
             continue;
         }
+        if record.reply_cap == 0 { all_cancelled = false; continue; }
         let cap = record.reply_cap;
         if cap != 0 {
-            if cancel_parked_reply_transport(cap) {
-                release_reply_pool_cap(cap);
+            if !cancel_parked_reply_transport(cap) {
+                all_cancelled = false;
+                continue;
             }
+            release_reply_pool_cap(cap);
         }
-        keyed_wait_clear_slot(slot);
+        if !keyed_wait_release_or_quarantine(handler, slot, record.rendezvous.unwrap().object_identity()) {
+            all_cancelled = false;
+        }
     }
-    thread_wait_state_clear_tid(handler, tid);
+    if all_cancelled { thread_wait_state_clear_tid(handler, tid); }
+    all_cancelled
 }
 
-unsafe fn keyed_release_wait_cancel_thread(handler: &ExecNtHandler, tid: u64) {
+unsafe fn keyed_release_wait_cancel_thread(handler: &mut ExecNtHandler, tid: u64) -> bool {
+    let mut all_cancelled = true;
     for slot in 0..keyed_release_waiter_len() {
         let Some(record) = keyed_release_waiter_record(slot) else {
             continue;
@@ -19059,15 +19118,21 @@ unsafe fn keyed_release_wait_cancel_thread(handler: &ExecNtHandler, tid: u64) {
         if record.tid != tid {
             continue;
         }
+        if record.reply_cap == 0 { all_cancelled = false; continue; }
         let cap = record.reply_cap;
         if cap != 0 {
-            if cancel_parked_reply_transport(cap) {
-                release_reply_pool_cap(cap);
+            if !cancel_parked_reply_transport(cap) {
+                all_cancelled = false;
+                continue;
             }
+            release_reply_pool_cap(cap);
         }
-        keyed_release_wait_clear_slot(slot);
+        if !keyed_release_wait_release_or_quarantine(handler, slot, record.rendezvous.unwrap().object_identity()) {
+            all_cancelled = false;
+        }
     }
-    thread_wait_state_clear_tid(handler, tid);
+    if all_cancelled { thread_wait_state_clear_tid(handler, tid); }
+    all_cancelled
 }
 
 /// Contain the current hosted fault/native Call without replying. Shared ingress records Stop
@@ -19558,36 +19623,90 @@ unsafe fn release_hosted_thread_win32_context(
     }
 
     if let Some(expected) = process_win32 {
-        if handler
-            .remove_process_win32_job_membership(pid, expected)
-            .is_err()
+        use nt_user_host::provider_ps_exit_retry::PsExitPhase;
+        use service_sec_image::kernel_provider_activation as ps_exit;
+        let Some(logical) = client.logical_caller else {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-no-caller", expected);
+            return false;
+        };
+        // Reserve exact ownership before the job callout. A second teardown finds the same
+        // phase; an independent caller in this process generation cannot take this exit.
+        let Ok(mut phase) = ps_exit::prepare_process_exit(logical, expected) else {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-owner", expected);
+            return false;
+        };
+        if matches!(phase,
+            PsExitPhase::MembershipPending | PsExitPhase::MembershipNoEffectBusy)
         {
-            trace_hosted_thread_retire_gate(tid, b"win32-job-membership", expected);
-            return false;
+            if phase == PsExitPhase::MembershipNoEffectBusy
+                && service_sec_image::component_shared_publication_is_busy()
+            {
+                trace_hosted_thread_retire_gate(tid, b"win32-job-page-busy", expected);
+                return false;
+            }
+            phase = match handler.remove_process_win32_job_membership_observed(pid, expected) {
+                Ok(None) => match ps_exit::process_exit_membership_result(
+                    logical, expected, true,
+                ) {
+                    Ok(()) => PsExitPhase::ProviderReady,
+                    Err(_) => return false,
+                },
+                Ok(Some(dispatch)) =>
+                    match ps_exit::observe_process_exit_membership(logical, expected, dispatch) {
+                        Ok(next) => next,
+                        Err(_) => return false,
+                    },
+                Err(_) => {
+                    let _ = ps_exit::process_exit_membership_result(logical, expected, false);
+                    PsExitPhase::MembershipUncertain
+                }
+            };
+            if phase != PsExitPhase::ProviderReady {
+                trace_hosted_thread_retire_gate(tid, b"win32-job-membership", expected);
+                return false;
+            }
         }
-        let win32k_glue::Win32kDispatchOutcome::Known { value: status, completed } = win32k_glue::win32k_dispatch_ps_provider_command(
-            win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT,
-            expected,
-            0,
-            client,
-        );
-        if !completed && status as u32 == nt_process::STATUS_PENDING {
-            trace_hosted_thread_retire_gate(tid, b"win32-process-pending", status);
-            return false;
+        if phase == PsExitPhase::ProviderEntered {
+            // The entered kernel job is held by the existing Ps callout owner. Query its
+            // exact result slot; absence or continued parking never permits re-entry.
+            phase = match ps_exit::settle_ps_callout(
+                win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT, logical,
+            ) {
+                ps_exit::PsCalloutState::Returned(status) =>
+                    match ps_exit::process_exit_returned(logical, expected, status) {
+                        Ok(next) => next,
+                        Err(_) => return false,
+                    },
+                ps_exit::PsCalloutState::Pending | ps_exit::PsCalloutState::Absent => {
+                    trace_hosted_thread_retire_gate(tid, b"win32-process-entered", expected);
+                    return false;
+                }
+            };
         }
-        if !completed || status as u32 != 0 {
-            trace_hosted_thread_retire_gate(tid, b"win32-process-refused", status);
-            print_str(b"[ps-win32-exit] process callout failed pid=");
-            print_u64(u64::from(pid));
-            print_str(b" status=0x");
-            print_hex(if completed { status as u32 } else { STATUS_DEVICE_NOT_READY });
-            print_str(b"\n");
+        if matches!(phase, PsExitPhase::ProviderReady | PsExitPhase::ProviderNoEffectBusy) {
+            if phase == PsExitPhase::ProviderNoEffectBusy
+                && service_sec_image::component_shared_publication_is_busy()
+            {
+                trace_hosted_thread_retire_gate(tid, b"win32-process-page-busy", expected);
+                return false;
+            }
+            let dispatch = win32k_glue::win32k_dispatch_ps_provider_command_observed(
+                win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT, expected, 0, client,
+            );
+            phase = match ps_exit::observe_process_exit_dispatch(logical, expected, dispatch) {
+                Ok(next) => next,
+                Err(_) => return false,
+            };
+        }
+        if phase != PsExitPhase::ClearProcessState {
+            trace_hosted_thread_retire_gate(tid, b"win32-process-retained", expected);
             return false;
         }
         if !handler.pm.clear_process_win32_exact(pid, expected) {
             trace_hosted_thread_retire_gate(tid, b"win32-process-clear", expected);
             return false;
         }
+        let _ = ps_exit::retire_process_exit(logical, expected);
     }
 
     if final_mechanism {
@@ -19730,8 +19849,14 @@ unsafe fn terminate_hosted_thread_mechanism(
     let _ = handler.user_timer_cancel_thread(tid);
     delay_timer_rearm(handler);
     wait_cancel_thread(handler, tid);
-    keyed_wait_cancel_thread(handler, tid);
-    keyed_release_wait_cancel_thread(handler, tid);
+    if !keyed_wait_cancel_thread(handler, tid) {
+        trace_hosted_thread_retire_gate(tid, b"keyed-wait-cancel", tcb);
+        return false;
+    }
+    if !keyed_release_wait_cancel_thread(handler, tid) {
+        trace_hosted_thread_retire_gate(tid, b"keyed-release-cancel", tcb);
+        return false;
+    }
     hosted_io_cancel_thread(tid, handler);
     let abandoned_mutants = handler.abandon_mutants_for_thread(tid);
     if abandoned_mutants != 0 {
@@ -24259,7 +24384,6 @@ const SEMAPHORE_HANDLE_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 const MUTANT_HANDLE_TAG: u64 = 0x4D55_544E_0000_0000;
 const MUTANT_HANDLE_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 const SYMBOLIC_LINK_HANDLE_TAG: u64 = 0x5359_4D4C_0000_0000;
-const KEYEDEVENT_HANDLE_TAG: u64 = 0x4B45_5956_0000_0000;
 const OBJECT_NAMESPACE_HANDLE_TAG_MASK: u64 = 0xFFFF_FFFF_0000_0000;
 const DIRECTORY_QUERY_ACCESS: u32 = 0x0001;
 const DIRECTORY_TRAVERSE_ACCESS: u32 = 0x0002;
@@ -24288,6 +24412,8 @@ const OBJ_KIND_IO_COMPLETION: u8 = 7;
 const OBJ_KIND_JOB: u8 = 8;
 const OBJ_KIND_SECTION: u8 = 9;
 const OBJ_KIND_DEBUG_OBJECT: u8 = 10;
+const OBJ_KIND_KEYED_EVENT: u8 = 11;
+const OBJ_KIND_TOKEN: u8 = 12;
 const OBJ_KIND_DELETED: u8 = 0xff;
 const OBJ_NAME_CAP: usize = 128;
 const OBJ_PARENT_ROOT: usize = usize::MAX;
@@ -24791,6 +24917,7 @@ struct ExecNtHandler {
     event_objects: nt_kernel_exec::EventObjectRegistry,
     /// Explicit native descriptors retained with exact named Event body identities.
     named_event_security: Vec<(u64, Vec<u8>)>,
+    keyed_event_security: Vec<(u64, Vec<u8>)>,
     /// Canonical dispatcher state for provider-owned kernel Timers. Component addresses never
     /// enter this table; provider-local identities resolve to generation-fenced Timer IDs.
     provider_timers: Option<nt_provider_wait::ProviderTimerTable>,
@@ -24929,9 +25056,11 @@ struct ExecNtHandler {
     /// `NtWaitForKeyedEvent` asks the loop to park this syscall on an arbitrary user-mode key.
     /// Finite waits reuse the shared delay timer.
     keyed_wait_key: u64,
+    keyed_wait_rendezvous: Option<nt_user_host::keyed_event::KeyedEventRendezvous>,
     keyed_wait_timeout: PendingWaitTimeout,
     /// `NtReleaseKeyedEvent` uses the same rendezvous transport when no wait side is already parked.
     keyed_release_wait_key: u64,
+    keyed_release_rendezvous: Option<nt_user_host::keyed_event::KeyedEventRendezvous>,
     keyed_release_wait_timeout: PendingWaitTimeout,
     /// NtDelayExecution asks the service loop to park this syscall's reply until this signed
     /// 100ns interval becomes due. The handler validates/copies the user pointer; the loop owns
@@ -25681,6 +25810,13 @@ enum OwnedPendingPnpOperation {
     Rebalance(OwnedHostedPnpRebalance),
     Removal(OwnedHostedPnpRemoval),
     RawStart(OwnedHostedRawPdoStart),
+    RawStartNoProvider,
+    /// Prepared provider ownership cannot be routed to a canonical direct IRP. Retry only its
+    /// proven discard; keep the caller and request until the owner is safely retired.
+    RawStartUnroutable {
+        owner: Option<driver_launch::HostedAcceptedPdoProviderOwner>,
+        request: Option<nt_pnp_manager::StartDeviceRequestIdentity>,
+    },
 }
 
 enum OwnedPendingPnpOperationProgress {
@@ -25725,6 +25861,25 @@ impl OwnedPendingPnpOperation {
             Self::RawStart(start) => {
                 OwnedPendingPnpOperationProgress::RawStart(unsafe { start.drive(actions) })
             }
+            Self::RawStartNoProvider => OwnedPendingPnpOperationProgress::RawStart(
+                RawPdoStartProgress::Awaiting,
+            ),
+            Self::RawStartUnroutable { owner, request } => {
+                let Some(claim) = owner.take() else {
+                    return OwnedPendingPnpOperationProgress::RawStart(RawPdoStartProgress::Released);
+                };
+                match unsafe { driver_launch::discard_hosted_raw_pdo_start(claim) } {
+                    driver_launch::HostedRawPdoStartDiscard::Retired =>
+                        OwnedPendingPnpOperationProgress::RawStart(RawPdoStartProgress::NotEntered {
+                            request: request.take(),
+                            status: nt_status::NtStatus::INVALID_DEVICE_REQUEST.raw() as u32,
+                        }),
+                    driver_launch::HostedRawPdoStartDiscard::Retained(claim) => {
+                        *owner = Some(claim);
+                        OwnedPendingPnpOperationProgress::RawStart(RawPdoStartProgress::Awaiting)
+                    }
+                }
+            }
         }
     }
 
@@ -25733,19 +25888,41 @@ impl OwnedPendingPnpOperation {
             Self::Rebalance(batch) => batch.needs_completion_redrive(),
             Self::Removal(batch) => batch.needs_completion_redrive(),
             Self::RawStart(start) => start.needs_completion_redrive(),
+            Self::RawStartNoProvider => false,
+            Self::RawStartUnroutable { owner, .. } => owner.is_some(),
         }
     }
+}
+
+enum RawStartSettlement {
+    Observed(RawPdoStartProgress),
+    LedgerRecorded {
+        request: nt_pnp_manager::StartDeviceRequestIdentity,
+        status: u32,
+        ownership_lost: bool,
+    },
+    /// A provider terminal arrived after an ownership-loss Reply. The ledger already retired
+    /// the caller, so this exact proof remains with the provider barrier for reconciliation.
+    LateReceipt(nt_pnp_manager::StartDeviceLifecycleReceipt),
+}
+
+struct PendingRawStart {
+    reply: Option<PendingStartSyscallReply>,
+    settlement: Option<RawStartSettlement>,
+    ledger_abandoned: bool,
 }
 
 struct PendingPnpOperationTransfer {
     operation: OwnedPendingPnpOperation,
     reservation: nt_driver_start::PendingOperationReservation,
+    raw_start: Option<PendingRawStart>,
 }
 
 struct PendingPnpOperation {
     operation: OwnedPendingPnpOperation,
     reservation: nt_driver_start::PendingOperationReservation,
     reply: Option<PendingPnpSyscallReply>,
+    raw_start: Option<PendingRawStart>,
 }
 
 static mut EXEC_NT_HANDLER_WORK: core::mem::MaybeUninit<ExecNtHandler> =
@@ -26879,6 +27056,7 @@ fn build_nt_table() -> NativeServiceTable {
                 NativeService::NtCreateKeyedEvent,
                 SSN_NT_CREATE_KEYED_EVENT as u32,
             ),
+            (NativeService::NtOpenKeyedEvent, SSN_NT_OPEN_KEYED_EVENT as u32),
             (
                 NativeService::NtReleaseKeyedEvent,
                 SSN_NT_RELEASE_KEYED_EVENT as u32,

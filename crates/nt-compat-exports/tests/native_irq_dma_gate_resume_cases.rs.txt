@@ -96,7 +96,7 @@ fn changed_running_command_does_not_authorize_a_wake() {
         let original = session.dma_gate_wait.clone();
         // Same generation, service token, route, and Reply, but a different actual running
         // service command. A release epoch is only a wake hint and cannot substitute for it.
-        TRACE.lock().unwrap().command.as_mut().unwrap().arguments[0] = 0x9000;
+        TRACE.lock().unwrap().command.as_mut().unwrap().arguments[0] = 2;
         drop(holder);
         assert_eq!(session.resume_parked_service(DISPATCH), Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
         assert_eq!(session.dma_gate_wait, original);
@@ -124,4 +124,70 @@ fn foreign_reply_is_refused_before_completion_and_keeps_an_exact_owner() {
     let state = TRACE.lock().unwrap();
     assert!(state.completes.is_empty() && state.dispatch_acks.is_empty());
     assert_eq!(state.exchanges, vec![DISPATCH]);
+}
+
+#[test]
+fn release_before_root_begins_the_service_needs_no_retained_turn() {
+    let holder = hold(0x1000);
+    let mut session = reset(false);
+    let allocation_gate::AllocationWaitAdmission::Busy { waiter, .. } =
+        HOSTED_DMA_ALLOCATION_GATE.try_acquire_or_register(AllocationOwnerStamp {
+            stack_page: 0x8000, source_line: 7,
+        }) else { panic!("worker must register against the live holder") };
+    assert_eq!(waiter.observed_epoch(), TRACE.lock().unwrap().command.unwrap().arguments[3]);
+    drop(holder);
+    assert!(waiter.release_observed());
+    // The worker gave root a service command, but its observed release is already newer.
+    unsafe {
+        assert_eq!(session.drive_dispatch(0, DISPATCH),
+            Ok(HostedIrqDispatchDrive::Complete(service_result(0, None))));
+    }
+    assert!(session.dma_gate_wait.is_none());
+    assert!(session.lanes[0].parked_services.is_empty());
+    assert_eq!(HOSTED_DMA_GATE_WAIT_NO_RELEASE_CHECKS.load(Ordering::SeqCst), 0);
+    let state = TRACE.lock().unwrap();
+    assert_eq!(state.begins, vec![SERVICE_ONE]);
+    assert_eq!(state.completes, vec![SERVICE_ONE]);
+    assert_eq!(state.exchanges, vec![DISPATCH, SERVICE_ONE]);
+    assert_eq!(state.dispatch_acks, vec![DISPATCH]);
+}
+
+#[test]
+fn a_stale_parent_dispatch_cannot_consume_the_retained_service() {
+    let holder = hold(0x1000);
+    let mut session = reset(false);
+    unsafe {
+        assert_eq!(session.drive_dispatch(0, DISPATCH), Ok(HostedIrqDispatchDrive::Parked));
+        let original = session.dma_gate_wait.clone();
+        let foreign = HostedIrqArenaToken { sequence: 101, ..DISPATCH };
+        drop(holder);
+        assert_eq!(session.resume_parked_service(foreign), Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+        assert_eq!(session.dma_gate_wait, original);
+    }
+    assert_parked(&session, SERVICE_ONE);
+    let state = TRACE.lock().unwrap();
+    assert!(state.completes.is_empty() && state.dispatch_acks.is_empty());
+    assert_eq!(state.exchanges, vec![DISPATCH]);
+}
+
+#[test]
+fn missing_service_ack_retains_the_consumed_but_uncertain_witness() {
+    let holder = hold(0x1000);
+    let mut session = reset(false);
+    unsafe {
+        assert_eq!(session.drive_dispatch(0, DISPATCH), Ok(HostedIrqDispatchDrive::Parked));
+        let original = session.dma_gate_wait.clone();
+        TRACE.lock().unwrap().refuse_ack = true;
+        drop(holder);
+        assert_eq!(session.resume_parked_service(DISPATCH), Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+        assert_eq!(session.dma_gate_wait, original);
+    }
+    // The service result and Reply were already exchanged. Failure to prove that exact ACK
+    // must retain the original witness for quarantine, without another begin or exchange.
+    let state = TRACE.lock().unwrap();
+    assert_eq!(state.begins, vec![SERVICE_ONE]);
+    assert_eq!(state.completes, vec![SERVICE_ONE]);
+    assert_eq!(state.exchanges, vec![DISPATCH, SERVICE_ONE]);
+    assert!(state.service_acks.is_empty() && state.dispatch_acks.is_empty());
+    assert_eq!(HOSTED_DMA_GATE_WAIT_SERVICE_COMPLETED.load(Ordering::SeqCst), 0);
 }

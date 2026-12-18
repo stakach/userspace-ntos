@@ -28,7 +28,12 @@ impl ExecNtHandler {
             .obj_ns
             .get(index)
             .map_or(0, |entry| entry.wait_references as usize);
+        let keyed_handles = self.obj_ns.get(index)
+            .filter(|entry| entry.is_live() && entry.kind == OBJ_KIND_KEYED_EVENT)
+            .map_or(0, |entry| self.pm.handle_object_reference_count(
+                nt_process::HandleObject::KeyedEvent(entry.identity)));
         handles
+            + keyed_handles
             + wait_records
             + usize::from(self.events.contains(key))
             + usize::from(self.semaphores.contains(key))

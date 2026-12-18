@@ -8,12 +8,15 @@ use nt_hosted_runtime::{
     CallToken, HandlerState, OpenCallPhase, ReplyKey, ReplyReceipt, RuntimeSample, SettledState, SpanOwner, StartMenuPhase,
     StartMenuPositionCompletion, StartMenuPositionEvent, StartMenuPositionObservation,
     StartMenuRequest, StartThreadCallTiming, TimingIntervalKind, TimingRefusal, TimingSnapshot,
+    StartMenuGeometry, StartMenuGeometryCall, StartMenuGeometryResult,
+    StartMenuGeometryRefusal, StartMenuGeometryTrace,
 };
 
 const RUNTIME_ROWS: usize = 4;
 const RUNTIME_READ_LIMIT: u64 = 2 * RUNTIME_ROWS as u64;
 const CALL_SLOTS: usize = 16;
 const CALL_TOP: usize = 8;
+const GEOMETRY_CALL_SLOTS: usize = 64;
 
 #[derive(Clone, Copy)]
 struct RuntimeStamp {
@@ -36,6 +39,7 @@ struct RuntimeRow {
 // The executive's root event loop is the sole owner. Neither observation invokes a
 // provider, retains a Reply, or holds a borrow across a nested callback.
 static mut PHASES: StartMenuPhase<RUNTIME_ROWS> = StartMenuPhase::new();
+static mut GEOMETRY: StartMenuGeometryTrace<RUNTIME_ROWS, GEOMETRY_CALL_SLOTS> = StartMenuGeometryTrace::new();
 static mut RUNTIME: [Option<RuntimeRow>; RUNTIME_ROWS] = [None; RUNTIME_ROWS];
 static mut CALL_TIMING: StartThreadCallTiming<CALL_SLOTS, CALL_TOP> = StartThreadCallTiming::new();
 // Root-owned diagnostic correlation only. A numeric Reply cap selects an observed
@@ -43,6 +47,9 @@ static mut CALL_TIMING: StartThreadCallTiming<CALL_SLOTS, CALL_TOP> = StartThrea
 static mut PARKED_CALL_TOKENS: [Option<StartCallTimingToken>; CALL_SLOTS] = [None; CALL_SLOTS];
 static RUNTIME_READS_USED: AtomicU64 = AtomicU64::new(0);
 static POSITION_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_REFUSALS: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_UNPAIRED: AtomicU64 = AtomicU64::new(0);
+static GEOMETRY_EXPIRED: AtomicU64 = AtomicU64::new(0);
 static CALL_ORDINALS: AtomicU64 = AtomicU64::new(0);
 static CALL_TIMING_REFUSALS: AtomicU64 = AtomicU64::new(0);
 static CALL_CAPACITY_CENSUS_PRINTED: AtomicU64 = AtomicU64::new(0);
@@ -879,6 +886,9 @@ pub(crate) fn copied_back_request(
     if !unsafe { (&mut *core::ptr::addr_of_mut!(PHASES)).arm(request) } {
         return;
     }
+    if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(GEOMETRY)).arm(request) } {
+        geometry_refusal(b"arm", refusal, dispatch_id);
+    }
     if let Some(slot) = unsafe {
         (&*core::ptr::addr_of!(RUNTIME))
             .iter()
@@ -925,6 +935,121 @@ pub(crate) fn copied_back_request(
         print_u64(value);
     }
     print_str(b"\n");
+}
+
+fn geometry_refusal(stage: &'static [u8], refusal: StartMenuGeometryRefusal, dispatch_id: u64) {
+    let reason_count = match refusal {
+        StartMenuGeometryRefusal::Unpaired =>
+            GEOMETRY_UNPAIRED.fetch_add(1, Ordering::Relaxed) + 1,
+        StartMenuGeometryRefusal::Expired =>
+            GEOMETRY_EXPIRED.fetch_add(1, Ordering::Relaxed) + 1,
+        _ => 0,
+    };
+    if GEOMETRY_REFUSALS.fetch_add(1, Ordering::Relaxed) >= 24 {
+        return;
+    }
+    print_str(b"[start-menu-geometry] refusal stage/dispatch/reason=");
+    print_str(stage);
+    print_str(b"/");
+    print_u64(dispatch_id);
+    print_str(b"/");
+    print_str(match refusal {
+        StartMenuGeometryRefusal::WrongOwner => b"wrong-owner",
+        StartMenuGeometryRefusal::StaleRequest => b"stale-request",
+        StartMenuGeometryRefusal::ClockRegression => b"clock-regression",
+        StartMenuGeometryRefusal::Expired => b"expired",
+        StartMenuGeometryRefusal::DuplicateDispatch => b"duplicate-dispatch",
+        StartMenuGeometryRefusal::Capacity => b"capacity",
+        StartMenuGeometryRefusal::Unpaired => b"unpaired",
+        StartMenuGeometryRefusal::Unsettled => b"unsettled",
+    });
+    print_str(b"/count=");
+    print_u64(reason_count);
+    print_str(b"\n");
+}
+
+fn print_geometry_coordinate(value: i32) {
+    if value < 0 {
+        print_str(b"-");
+    }
+    print_u64((value as i64).unsigned_abs());
+}
+
+/// Called only for Explorer's staged direct SetWindowPos, just before its dispatch.
+/// The saved arguments are diagnostic data; no native callback receives them.
+pub(crate) fn position_intent(
+    handler: &ExecNtHandler,
+    logical_caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
+    pi: usize,
+    tid: u64,
+    badge: u64,
+    hwnd: u64,
+    dispatch_id: u64,
+    geometry: StartMenuGeometry,
+) {
+    if !crate::serial_records::is_root_executor() { return; }
+    let Some(caller) = logical_caller else { return; };
+    if caller.pi() != pi || u64::from(caller.thread().thread_id()) != tid
+        || caller.badge() != badge || !handler.validate_provider_logical_caller(caller)
+        || handler.capture_process_identity(pi) != Some(caller.process())
+    { return; }
+    let Some(owner) = handler.observed_span_owner(pi, tid, badge) else { return; };
+    if caller.process().generation
+        != nt_user_host::process_identity::ProcessGeneration::Hosted(owner.process_generation)
+        || caller.thread().generation() != owner.thread_generation
+    { return; }
+    let call = StartMenuGeometryCall {
+        owner, hwnd, dispatch_id, at_100ns: monotonic_time_100ns(), geometry,
+    };
+    match unsafe { (&mut *core::ptr::addr_of_mut!(GEOMETRY)).record_call(call) } {
+        Ok(()) => {
+            print_str(b"[start-menu-geometry] intent pi/pgen/tid/tgen/hwnd/dispatch/now-100ns/x/y/cx/cy/flags=");
+            for value in [pi as u64, owner.process_generation, tid, owner.thread_generation,
+                hwnd, dispatch_id, call.at_100ns] {
+                print_u64(value); print_str(b"/");
+            }
+            for value in [geometry.x, geometry.y, geometry.cx, geometry.cy] {
+                print_geometry_coordinate(value); print_str(b"/");
+            }
+            print_hex(geometry.flags);
+            print_str(b"\n");
+        }
+        Err(StartMenuGeometryRefusal::WrongOwner) => {}
+        Err(refusal) => geometry_refusal(b"intent", refusal, dispatch_id),
+    }
+}
+
+fn geometry_position_result(owner: SpanOwner, hwnd: u64, dispatch_id: u64,
+    at_100ns: u64, completion: StartMenuPositionCompletion) {
+    match unsafe { (&mut *core::ptr::addr_of_mut!(GEOMETRY)).record_result(
+        StartMenuGeometryResult { owner, hwnd, dispatch_id, at_100ns, completion }) }
+    {
+        Ok(receipt) => {
+            print_str(b"[start-menu-geometry] settled request/dispatch/hwnd/call-100ns/result-100ns/x/y/cx/cy/flags/value=");
+            for value in [receipt.request_dispatch_id, dispatch_id, hwnd,
+                receipt.call.at_100ns, receipt.settled_at_100ns] {
+                print_u64(value); print_str(b"/");
+            }
+            for value in [receipt.call.geometry.x, receipt.call.geometry.y,
+                receipt.call.geometry.cx, receipt.call.geometry.cy] {
+                print_geometry_coordinate(value); print_str(b"/");
+            }
+            print_hex(receipt.call.geometry.flags);
+            print_str(b"/");
+            print_u64(receipt.value);
+            print_str(b"\n");
+        }
+        Err(StartMenuGeometryRefusal::Unsettled) => {}
+        Err(StartMenuGeometryRefusal::Unpaired) => {
+            if unsafe { (&*core::ptr::addr_of!(GEOMETRY)).tracks_owner_at(owner, at_100ns) }
+                && matches!(completion, StartMenuPositionCompletion::SettledImmediate { .. }
+                    | StartMenuPositionCompletion::SettledRetained { .. })
+            {
+                geometry_refusal(b"result", StartMenuGeometryRefusal::Unpaired, dispatch_id);
+            }
+        }
+        Err(refusal) => geometry_refusal(b"result", refusal, dispatch_id),
+    }
 }
 
 /// A refusal receipt is bounded and only names a currently admitted Start request.
@@ -999,6 +1124,7 @@ pub(crate) fn positioned_window(
         return;
     }
     let at_100ns = monotonic_time_100ns();
+    geometry_position_result(owner, positioned_hwnd, dispatch_id, at_100ns, completion);
     let Some(observation) = (unsafe {
         (&mut *core::ptr::addr_of_mut!(PHASES)).observe_position(StartMenuPositionEvent {
             owner,

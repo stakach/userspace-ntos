@@ -39,9 +39,24 @@ fn only_exact_unentered_busy_receipt_can_authorize_original_call_handback() {
     assert_eq!(busy.no_effect_busy_for(SharedPageProvisionalIdentity {
         client: SharedPageClientIdentity { badge: 48, ..identity.client }, ..identity
     }, false, false), None);
+    assert_eq!(busy.no_effect_busy_for(SharedPageProvisionalIdentity {
+        client: SharedPageClientIdentity { tid: 624, ..identity.client }, ..identity
+    }, false, false), None);
+    assert_eq!(busy.no_effect_busy_for(SharedPageProvisionalIdentity {
+        client: SharedPageClientIdentity { tcb: 0x1235, ..identity.client }, ..identity
+    }, false, false), None);
+    assert_eq!(busy.no_effect_busy_for(SharedPageProvisionalIdentity {
+        request_kind: 2, ..identity
+    }, false, false), None);
     assert_eq!(Win32kDispatchWithReceipt { pre_entry_busy: None, ..busy }
         .no_effect_busy_for(identity, false, false), None,
         "a numeric Busy without the branch receipt is not retry authority");
+    assert_eq!(Win32kDispatchWithReceipt {
+        dispatch_return: Some(nt_user_callback::DispatchReturn::Refused(
+            nt_process::STATUS_DEVICE_BUSY,
+        )), ..busy
+    }.no_effect_busy_for(identity, false, false), None,
+        "a dispatch return proves this is no longer a pre-entry refusal");
     assert_eq!(Win32kDispatchWithReceipt {
         outcome: Win32kDispatchOutcome::Known { value: 0x6011, completed: true }, ..busy
     }.no_effect_busy_for(identity, false, false), None);

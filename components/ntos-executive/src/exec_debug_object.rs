@@ -49,6 +49,11 @@ impl ExecNtHandler {
                 Err(status) => return status,
             },
         };
+        if let Some(captured) = captured.as_ref() {
+            if let Err(status) = self.admit_created_object_attributes(captured, previous_mode) {
+                return status;
+            }
+        }
 
         let mut namespace = None;
         let mut permanent = false;

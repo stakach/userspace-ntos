@@ -1,4 +1,4 @@
-"""Correlate FileBasic native ownership receipts from a bounded KVM boot."""
+"""Correlate exact mounted FileBasic ownership with one visible target path."""
 
 from dataclasses import dataclass
 import re
@@ -18,7 +18,12 @@ MOUNTED = re.compile(
     rb"overlay_file=(?P<overlay_file>\d+) status=(?P<status>\d+) "
     rb"stable=(?P<stable>\d+) attrs=(?P<attrs>\d+)"
 )
-STAGES = (b"basic-terminal", b"reply", b"file-released", b"retired")
+TARGET = re.compile(
+    rb"\[mounted-basic-target\] stage=park irp=(?P<irp>\d+) file=(?P<file>\d+) "
+    rb"context=(?P<context>\d+) mount=(?P<mount>\d+) "
+    rb"overlay_mount=(?P<overlay_mount>\d+) overlay_file=(?P<overlay_file>\d+) "
+    rb'exact=(?P<exact>[01]) path="(?P<path>[^"\r\n]*)"'
+)
 
 
 @dataclass(frozen=True)
@@ -27,85 +32,113 @@ class FileBasicProof:
     error: str = ""
 
 
-def prove_filebasic_receipts(serial: bytes) -> FileBasicProof:
-    """Find successful clear then set operations on one exact Overlay File.
+def _volume_relative(path: str) -> str | None:
+    """Accept a complete, unambiguous mounted-open name, not a basename match."""
+    if not path or path.startswith("\\\\") or "\x00" in path or ":" in path:
+        return None
+    # CREATE retains the caller's device-relative spelling, with zero or one
+    # leading separator. Neither spelling changes the selected volume path.
+    parts = path.removeprefix("\\").split("\\")
+    if any(not part or part in (".", "..") for part in parts):
+        return None
+    return "\\".join(parts).casefold()
 
-    Each operation must progress through the same pending table, slot, generation,
-    IRP, process, thread and open handle. The two operations must refer to the
-    same stable filesystem File ID, even when they opened separate handles.
+
+def prove_filebasic_receipts(serial: bytes, *, expected_path: str) -> FileBasicProof:
+    """Require clear then set on the exact mounted open and stable filesystem File.
+
+    A path receipt precedes each provider terminal. Terminal, owner Reply, provider
+    ACK, and owner retirement must settle in order with identical owner identities.
+    Two opens may use different Files, but must name the expected path and retain
+    the same mount, overlay namespace, and stable filesystem File ID.
     """
+    wanted = _volume_relative(expected_path)
+    if wanted is None:
+        return FileBasicProof(False, "invalid FileBasic target path")
+
+    targets = {}
+    target_seen = set()
+    terminal_seen = set()
+    invalid = set()
     active = {}
-    seen = set()
     complete = []
-    mounted = {}
-    mounted_seen = set()
     for line in serial.splitlines():
-        provider = MOUNTED.fullmatch(line.strip())
-        if provider is not None:
-            fields = provider.groupdict()
+        line = line.strip()
+        match = TARGET.fullmatch(line)
+        if match is not None:
+            fields = match.groupdict()
             key = (int(fields["irp"]), int(fields["file"]))
-            owner = tuple(int(fields[name]) for name in
-                          ("context", "mount", "overlay_mount", "overlay_file",
-                           "stable", "attrs"))
-            if fields["stage"] == b"terminal":
-                if key in mounted_seen:
-                    mounted.pop(key, None)
-                    continue
-                mounted_seen.add(key)
-                if int(fields["status"]) == 0 and owner[4] != 0:
-                    mounted[key] = (1, owner, None)
-            elif int(fields["status"]) == 0:
-                stage = mounted.get(key)
-                if stage is not None and stage[0] == 2 and stage[1] == owner:
-                    mounted[key] = (3, owner, stage[2])
-                else:
-                    mounted.pop(key, None)
+            if key in target_seen or key in terminal_seen:
+                invalid.add(key)
+                targets.pop(key, None)
+                active.pop(key, None)
+                continue
+            target_seen.add(key)
+            try:
+                path = fields["path"].decode("ascii")
+            except UnicodeDecodeError:
+                continue
+            if fields["exact"] != b"1" or _volume_relative(path) != wanted:
+                continue
+            identity = tuple(int(fields[name]) for name in
+                             ("context", "mount", "overlay_mount", "overlay_file"))
+            targets[key] = identity
             continue
-        match = OWNER.fullmatch(line.strip())
+
+        match = MOUNTED.fullmatch(line)
+        if match is not None:
+            fields = match.groupdict()
+            key = (int(fields["irp"]), int(fields["file"]))
+            identity = tuple(int(fields[name]) for name in
+                             ("context", "mount", "overlay_mount", "overlay_file"))
+            stable, attrs = int(fields["stable"]), int(fields["attrs"])
+            status = int(fields["status"])
+            if fields["stage"] == b"terminal":
+                if key in terminal_seen:
+                    invalid.add(key)
+                    active.pop(key, None)
+                    continue
+                terminal_seen.add(key)
+                if (key not in invalid and targets.pop(key, None) == identity and status == 0
+                        and stable != 0):
+                    active[key] = (1, identity, stable, attrs, None)
+            else:
+                state = active.get(key)
+                if (state is not None and state[0] == 2 and status == 0
+                        and state[1:4] == (identity, stable, attrs)):
+                    active[key] = (3, identity, stable, attrs, state[4])
+                else:
+                    active.pop(key, None)
+            continue
+
+        match = OWNER.fullmatch(line)
         if match is None:
             continue
         fields = match.groupdict()
-        key = tuple(int(fields[name]) for name in
-                    ("table", "slot", "generation", "irp", "pi", "tid", "file"))
-        stage = fields["stage"]
-        status = int(fields["status"])
-        mounted_key = (int(fields["irp"]), int(fields["file"]))
-        mounted_stage = mounted.get(mounted_key)
-        if mounted_stage is not None:
-            if stage == b"reply" and mounted_stage[0] == 1 and status == 0:
-                mounted[mounted_key] = (2, mounted_stage[1], key)
-            elif stage == b"retired" and mounted_stage[0] == 3 and status == 0:
-                if mounted_stage[2] == key:
-                    complete.append((mounted_stage[1][4], mounted_stage[1][5]))
-                mounted.pop(mounted_key, None)
-            else:
-                mounted.pop(mounted_key, None)
-        if stage == STAGES[0]:
-            if key in seen:
-                active.pop(key, None)
-                continue
-            seen.add(key)
-            attrs, stable = fields["attrs"], fields["stable"]
-            if status == 0 and attrs is not None and stable is not None and int(stable) != 0:
-                active[key] = (1, int(stable), int(attrs))
-            continue
+        key = (int(fields["irp"]), int(fields["file"]))
         state = active.get(key)
         if state is None:
             continue
-        next_stage, stable, attrs = state
-        if status != 0 or stage != STAGES[next_stage]:
-            active.pop(key)
-            continue
-        if next_stage == len(STAGES) - 1:
-            complete.append((stable, attrs))
+        owner = tuple(int(fields[name]) for name in
+                      ("table", "slot", "generation", "irp", "pi", "tid", "file"))
+        stage, identity, stable, attrs, reply_owner = state
+        if (fields["stage"] == b"reply" and stage == 1
+                and int(fields["status"]) == 0):
+            active[key] = (2, identity, stable, attrs, owner)
+        elif (fields["stage"] == b"retired" and stage == 3
+              and int(fields["status"]) == 0 and owner == reply_owner):
+            complete.append((key, identity[1], identity[2], stable, attrs))
             active.pop(key)
         else:
-            active[key] = (next_stage + 1, stable, attrs)
+            active.pop(key)
 
     cleared = set()
-    for file, attrs in complete:
+    for key, mount, overlay_mount, stable, attrs in complete:
+        if key in invalid:
+            continue
+        file = (mount, overlay_mount, stable)
         if attrs != 0 and not attrs & 1:
             cleared.add(file)
         elif attrs & 1 and file in cleared:
             return FileBasicProof(True)
-    return FileBasicProof(False, "no successful exact FileBasic clear/set ownership pair on one Overlay File")
+    return FileBasicProof(False, "no mounted FileBasic clear/set terminal and ACK pair on the visible target")
