@@ -15,6 +15,7 @@ import time
 
 if __package__:
     from .ci_kvm_busy_pointer_probe import BusyPointerObservation
+    from .ci_kvm_console_click import prove_preexisting_console_click
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
@@ -42,6 +43,7 @@ if __package__:
                                       prove_ver_result)
 else:
     from ci_kvm_busy_pointer_probe import BusyPointerObservation
+    from ci_kvm_console_click import prove_preexisting_console_click
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
@@ -1353,6 +1355,8 @@ def main():
                     prove_pointer_masked_command_prompt_search_result(
                         ROOT / before, digest, ROOT / after, prior, current),
                 serial_offset=lambda: LOG.stat().st_size,
+                command_prompt_click_receiver=lambda start, end, through, position:
+                    prove_preexisting_console_click(LOG, start, end, through, position),
                 focus_observer_ready=(None if focus_observer is None else
                                       lambda: focus_observer.poll(LOG)),
                 cursor_probe=lambda before, after, target: prove_cursor_position(
