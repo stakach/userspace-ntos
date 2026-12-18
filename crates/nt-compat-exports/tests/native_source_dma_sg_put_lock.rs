@@ -125,6 +125,13 @@ static HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED: AtomicU64 = AtomicU64::new(0);
 static HOSTED_DMA_GATE_WAIT_NESTED_WALLED: AtomicU64 = AtomicU64::new(0);
 thread_local! { static CURRENT_THREAD_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
 thread_local! { static IRQ_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static IRQ_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+thread_local! { static IRQ_SEQUENCE: std::cell::Cell<u64> = const { std::cell::Cell::new(31) }; }
+thread_local! { static IRQ_KIND: std::cell::Cell<nt_hosted_runtime::HostedIrqDispatchKind> = const {
+    std::cell::Cell::new(nt_hosted_runtime::HostedIrqDispatchKind::InterruptService)
+}; }
+static REFUSE_GATE_SERVICE: AtomicBool = AtomicBool::new(false);
+static IRQ_PROTOCOL_FAULTS: AtomicUsize = AtomicUsize::new(0);
 static RETIRE_SUCCEEDS: AtomicBool = AtomicBool::new(false);
 static INVALIDATE_ON_LAST_ALIAS: AtomicBool = AtomicBool::new(false);
 static RETIRED_ALIASES: AtomicUsize = AtomicUsize::new(0);
@@ -168,6 +175,20 @@ impl FixtureGate {
 mod nt_hosted_runtime {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum HostedIrqServiceKind { DmaGateWait }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HostedIrqDispatchKind {
+        InterruptService, DeferredProcedure, ProviderCallback, ClassServiceCallback, IrpDispatch,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HostedIrqLaneDirection { Dispatch, Service }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostedIrqArenaToken {
+        pub lane_generation: u64,
+        pub transaction: u64,
+        pub sequence: u64,
+        pub depth: u8,
+        pub direction: HostedIrqLaneDirection,
+    }
     pub const HOSTED_IRQ_ARENA_ARGUMENT_CAP: usize = 12;
     pub struct HostedIrqServiceCommand {
         pub kind: HostedIrqServiceKind,
@@ -185,13 +206,43 @@ mod nt_hosted_runtime {
         pub value_count: u8,
     }
 }
-struct Identity { domain_id: u64, domain_cookie: u64 }
-unsafe fn hosted_irq_lane_context() -> Option<((), Identity, (), u8, u64)> {
-    IRQ_CONTEXT.with(|active| active.get().then_some(((), Identity {
-        domain_id: 7, domain_cookie: 11,
-    }, (), 0, 13)))
+const HOSTED_IRQ_LANE_KPCR_SEQUENCE_OFFSET: u64 = 0x50;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Identity { domain_id: u64, domain_cookie: u64, lane_generation: u64 }
+#[derive(Clone, Copy)]
+struct Transaction { transaction: u64 }
+#[derive(Clone, Copy)]
+struct DispatchPage { depth: u8 }
+struct Arena { control: (), dispatch: [DispatchPage; 2] }
+static IRQ_ARENA: Arena = Arena { control: (), dispatch: [DispatchPage { depth: 0 }, DispatchPage { depth: 1 }] };
+impl DispatchPage {
+    fn running_kind(&self, _: &(), identity: Identity, token: nt_hosted_runtime::HostedIrqArenaToken)
+        -> Result<nt_hosted_runtime::HostedIrqDispatchKind, ()> {
+        let expected = nt_hosted_runtime::HostedIrqArenaToken {
+            lane_generation: 17, transaction: 23, sequence: 31, depth: self.depth,
+            direction: nt_hosted_runtime::HostedIrqLaneDirection::Dispatch,
+        };
+        if identity != (Identity { domain_id: 7, domain_cookie: 11, lane_generation: 17 })
+            || token != expected
+        {
+            return Err(());
+        }
+        Ok(IRQ_KIND.with(|kind| kind.get()))
+    }
 }
-fn hosted_irq_lane_protocol_fault(_: u64) -> ! { panic!("IRQ gate protocol fault") }
+unsafe fn hosted_irq_lane_context() -> Option<(&'static Arena, Identity, Transaction, u8, u64)> {
+    IRQ_CONTEXT.with(|active| active.get().then_some((&IRQ_ARENA, Identity {
+        domain_id: 7, domain_cookie: 11, lane_generation: 17,
+    }, Transaction { transaction: 23 }, IRQ_DEPTH.with(|depth| depth.get()), 13)))
+}
+unsafe fn hosted_irq_lane_gs_read(offset: u64) -> u64 {
+    assert_eq!(offset, HOSTED_IRQ_LANE_KPCR_SEQUENCE_OFFSET);
+    IRQ_SEQUENCE.with(|sequence| sequence.get())
+}
+fn hosted_irq_lane_protocol_fault(_: u64) -> ! {
+    IRQ_PROTOCOL_FAULTS.fetch_add(1, Ordering::SeqCst);
+    panic!("IRQ gate protocol fault")
+}
 unsafe fn hosted_irq_lane_service(
     command: nt_hosted_runtime::HostedIrqServiceCommand,
 ) -> nt_hosted_runtime::HostedIrqArenaResult {
@@ -202,6 +253,7 @@ unsafe fn hosted_irq_lane_service(
     assert_eq!((command.arguments[1], command.arguments[2]), (7, 11));
     assert!(matches!(command.arguments[0], 1 | 2));
     SERVICE_WAITS.fetch_add(1, Ordering::SeqCst);
+    assert!(!REFUSE_GATE_SERVICE.load(Ordering::Acquire), "unsupported gate wait reached broker");
     while LOCKED.load(Ordering::Acquire) { std::thread::yield_now(); }
     nt_hosted_runtime::HostedIrqArenaResult { status: 0, faulted: false, value_count: 0 }
 }
@@ -329,6 +381,11 @@ fn reset_with(kind: u64, write_to_device: u8) -> FixtureMemory {
     HOSTED_DMA_GATE_WAIT_NESTED_WALLED.store(0, Ordering::Relaxed);
     CURRENT_THREAD_GUARD.with(|held| held.set(false));
     IRQ_CONTEXT.with(|active| active.set(false));
+    IRQ_KIND.with(|kind| kind.set(nt_hosted_runtime::HostedIrqDispatchKind::InterruptService));
+    IRQ_DEPTH.with(|depth| depth.set(0));
+    IRQ_SEQUENCE.with(|sequence| sequence.set(31));
+    IRQ_PROTOCOL_FAULTS.store(0, Ordering::Relaxed);
+    REFUSE_GATE_SERVICE.store(false, Ordering::Relaxed);
     RETIRE_SUCCEEDS.store(false, Ordering::Release);
     INVALIDATE_ON_LAST_ALIAS.store(false, Ordering::Release);
     RETIRED_ALIASES.store(0, Ordering::Relaxed);
@@ -410,6 +467,56 @@ fn contended_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
     assert_eq!(HOSTED_DMA_RECORD_CLEARED_COUNT.load(Ordering::Acquire), 1);
     let row = unsafe { dma_allocation_record(FSD_SHARED_VADDR, 0).unwrap() };
     assert_eq!(unsafe { dma_record_load(row, SH_DMA_ALLOC_RECORD_LEN) }, 0);
+}
+
+fn assert_busy_dispatch_walls_without_gate_service(
+    kind: nt_hosted_runtime::HostedIrqDispatchKind, depth: u8, sequence: u64,
+) {
+    let _memory = reset();
+    LOCKED.store(true, Ordering::Release);
+    REFUSE_GATE_SERVICE.store(true, Ordering::Release);
+    IRQ_CONTEXT.with(|active| active.set(true));
+    IRQ_KIND.with(|actual| actual.set(kind));
+    IRQ_DEPTH.with(|actual| actual.set(depth));
+    IRQ_SEQUENCE.with(|actual| actual.set(sequence));
+
+    // Invoke the actual Rust admission helper so the fixture can observe the nonreturning
+    // worker wall as an unwind. Sending a DmaGateWait to the stub broker instead also
+    // unwinds, making the historical failure deterministic without hanging on a busy gate.
+    let result = std::panic::catch_unwind(|| unsafe {
+        HostedDmaAllocationGuard::acquire_for_put_sg(7, 11, 1)
+    });
+    assert!(result.is_err());
+    assert!(GATE_BUSY_OBSERVED.load(Ordering::Acquire));
+    assert_eq!(SERVICE_WAITS.load(Ordering::Acquire), 0,
+        "nested or stale dispatch {kind:?} at depth {depth} must not send a gate wait");
+    assert_eq!(IRQ_PROTOCOL_FAULTS.load(Ordering::Acquire), 1);
+    assert_eq!(HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.load(Ordering::Relaxed), 0);
+    assert_eq!(HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.load(Ordering::Relaxed), 0);
+    assert_eq!(RETIRES.load(Ordering::Acquire), 0);
+    assert!(LOCKED.load(Ordering::Acquire), "the contender must preserve the original holder");
+}
+
+#[test]
+fn freshly_entered_cross_lane_nested_dispatch_at_depth_zero_keeps_the_native_wall() {
+    use nt_hosted_runtime::HostedIrqDispatchKind::*;
+    for kind in [ProviderCallback, ClassServiceCallback, IrpDispatch] {
+        assert_busy_dispatch_walls_without_gate_service(kind, 0, 31);
+    }
+}
+
+#[test]
+fn same_lane_nested_dispatch_at_depth_one_keeps_the_native_wall() {
+    assert_busy_dispatch_walls_without_gate_service(
+        nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback, 1, 31,
+    );
+}
+
+#[test]
+fn stale_depth_zero_dispatch_sequence_cannot_publish_a_gate_wait() {
+    assert_busy_dispatch_walls_without_gate_service(
+        nt_hosted_runtime::HostedIrqDispatchKind::InterruptService, 0, 32,
+    );
 }
 
 #[test]
