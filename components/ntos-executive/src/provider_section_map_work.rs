@@ -71,6 +71,7 @@ struct Work {
     query_information: u64,
     read: Option<PendingSectionPageReadId>,
     ready_probe: Option<PendingSectionPageReadId>,
+    published_probe: Option<PendingSectionPageReadId>,
     read_trace: Option<ReadTrace>,
     plan: Option<DataSectionReadWindow>,
     bytes: Option<Vec<u8>>,
@@ -97,6 +98,7 @@ static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut READS: PendingSectionPageReads<(), u64> = PendingSectionPageReads::new();
 static EXECUTING: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(0);
+static PUBLISHED_READ_WAKE: AtomicBool = AtomicBool::new(false);
 static READ_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static PHASE_SAMPLE_COUNT: AtomicU64 = AtomicU64::new(0);
 
@@ -260,6 +262,7 @@ pub(crate) unsafe fn submit(
         query_information: 0,
         read: None,
         ready_probe: None,
+        published_probe: None,
         read_trace: None,
         plan: None,
         bytes: None,
@@ -1056,7 +1059,13 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
 pub(crate) fn next_deadline() -> Option<u64> {
     (EXECUTING.load(Ordering::Acquire)
         || unsafe { (&*core::ptr::addr_of!(WORK)).iter().any(Option::is_some) })
-    .then(|| completion_retry::row_deadline(NEXT.load(Ordering::Acquire)))
+    .then(|| {
+        if PUBLISHED_READ_WAKE.load(Ordering::Acquire) {
+            0
+        } else {
+            completion_retry::row_deadline(NEXT.load(Ordering::Acquire))
+        }
+    })
 }
 
 /// Read-only receipt for a root Receive with no armed timer. A redriver may
@@ -1087,21 +1096,51 @@ pub(crate) fn wake_due(now: u64) -> u64 {
     u64::from(next_deadline().is_some_and(|deadline| now >= deadline))
 }
 
-/// READY is only a hint to recheck this retained read. The authoritative
-/// terminal, File identity, copyback and backend ACK remain in `advance`.
-unsafe fn exact_pending_read_ready(work: &Work) -> bool {
-    let Phase::ReadPending(irp) = work.phase else { return false; };
+enum ReadWake {
+    NativeReady(PendingSectionPageReadId),
+    Published(PendingSectionPageReadId),
+}
+
+/// Each exact canonical publication grants one early pass independently of a
+/// speculative native READY hint. `advance` still validates and consumes it.
+unsafe fn exact_pending_read_ready(work: &Work, allow_native_hint: bool) -> Option<ReadWake> {
+    let Phase::ReadPending(irp) = work.phase else { return None; };
     let (Some(read), Some(prepared), Some(lease)) =
-        (work.read, work.prepared, work.lease) else { return false; };
-    if work.ready_probe == Some(read)
+        (work.read, work.prepared, work.lease) else { return None; };
+    if work.published_probe == Some(read)
         || (&*core::ptr::addr_of!(READS)).bound_key_if(
             read, prepared.section, lease, work.page as u64,
         ) != Some(irp.raw())
     {
-        return false;
+        return None;
+    }
+    // As for the retained data fault owner, a foreign File or CONNECT frame may
+    // still own the manager when ordinary Receive preparation is reached.
+    let parked = service_sec_image::parked_turn_snapshot();
+    if parked.add_device_exclusive || parked.queued_callback_exclusive
+        || service_sec_image::held_settlement_owner().is_some()
+        || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+    {
+        return None;
+    }
+    if driver_launch::io_manager_mut().completed_irp(irp).is_some() {
+        return Some(ReadWake::Published(read));
+    }
+    if !allow_native_hint || work.ready_probe == Some(read) {
+        return None;
     }
     driver_launch::nested_file_irp_completion_ready_exact(irp.raw())
-        || driver_launch::io_manager_mut().completed_irp(irp).is_some()
+        .then_some(ReadWake::NativeReady(read))
+}
+
+/// Observe late publications before ordinary root Receive arms the timer.
+/// The timer registry reads only this latch; no native READY scan or pump here.
+pub(crate) unsafe fn refresh_published_read_wake() {
+    if !EXECUTING.load(Ordering::Acquire) {
+        let published = (&*core::ptr::addr_of!(WORK)).iter().flatten()
+            .any(|work| exact_pending_read_ready(work, false).is_some());
+        PUBLISHED_READ_WAKE.store(published, Ordering::Release);
+    }
 }
 
 /// Observe only this admitted sampled read turn, before advance can pump or
@@ -1127,12 +1166,13 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     if next_deadline().is_none() || EXECUTING.swap(true, Ordering::AcqRel) {
         return;
     }
+    PUBLISHED_READ_WAKE.store(false, Ordering::Release);
     let now = monotonic_time_100ns();
     if completion_retry::row_deadline(NEXT.load(Ordering::Acquire)) > now
         && !(&*core::ptr::addr_of!(WORK))
             .iter()
             .flatten()
-            .any(|work| exact_pending_read_ready(work))
+            .any(|work| exact_pending_read_ready(work, true).is_some())
     {
         EXECUTING.store(false, Ordering::Release);
         return;
@@ -1143,13 +1183,15 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
         let Some(mut work) = (&mut *core::ptr::addr_of_mut!(WORK))[index].take() else {
             continue;
         };
-        let exact_ready = exact_pending_read_ready(&work);
-        if completion_retry::row_deadline(work.retry_at) > now && !exact_ready {
+        let exact_ready = exact_pending_read_ready(&work, true);
+        if completion_retry::row_deadline(work.retry_at) > now && exact_ready.is_none() {
             (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
             continue;
         }
-        if exact_ready {
-            work.ready_probe = work.read;
+        match exact_ready {
+            Some(ReadWake::NativeReady(read)) => work.ready_probe = Some(read),
+            Some(ReadWake::Published(read)) => work.published_probe = Some(read),
+            None => {}
         }
         // Bound inline page progress per owner so a large font never monopolizes
         // the service loop. Pending IRPs and uncertain effects wait for evidence.

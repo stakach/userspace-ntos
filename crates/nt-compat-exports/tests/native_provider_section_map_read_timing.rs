@@ -126,8 +126,8 @@ fn exact_pending_read_selection_and_terminal_consumption_use_the_same_clock() {
         && !eligibility.contains("first_post_publication_selection_tsc"),
         "observations must not alter eligibility or retry scheduling");
     ordered(redrive, &[
-        "let exact_ready = exact_pending_read_ready(&work)",
-        "if completion_retry::row_deadline(work.retry_at) > now && !exact_ready",
+        "let exact_ready = exact_pending_read_ready(&work, true)",
+        "if completion_retry::row_deadline(work.retry_at) > now && exact_ready.is_none()",
         "continue;",
         "for _ in 0..8",
         "Phase::ReadPending(irp)",
