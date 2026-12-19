@@ -4798,7 +4798,7 @@ pub(crate) mod directory_object;
 pub(crate) mod named_event;
 mod file_close;
 mod file_open;
-mod font_path_receipt;
+pub(crate) mod font_path_receipt;
 mod font_path_receipt_fields;
 mod section_create;
 mod mm_section;
@@ -15061,48 +15061,68 @@ extern "win64" fn s_zw_set_value_key(
             Ok(name) => name,
             Err(status) => return status,
         };
-        if !write_win32k_registry_bytes(
-            WIN32K_REGISTRY_VALUE_LEN,
-            WIN32K_REGISTRY_VALUE_OFF,
-            &name,
-        ) {
-            return STATUS_INVALID_PARAMETER_I32;
-        }
-        let (status, token, _) = win32k_registry_broker_call_with_params(
-            WIN32K_REGISTRY_OP_BEGIN_SET_VALUE,
-            hkey,
-            value_type,
-            data_size,
-        );
-        if status != 0 {
-            return status;
-        }
-        if token == 0 {
-            return STATUS_INVALID_PARAMETER_I32;
-        }
-
-        let mut offset = 0u64;
-        while offset < data_size {
-            let chunk_len = core::cmp::min(
-                data_size - offset,
-                WIN32K_REGISTRY_VALUE_CAP as u64,
-            ) as usize;
-            write_volatile(
-                (WIN32K_REGISTRY_VADDR + WIN32K_REGISTRY_DATA_LEN) as *mut u32,
-                chunk_len as u32,
-            );
-            for index in 0..chunk_len {
-                write_volatile(
-                    (WIN32K_REGISTRY_VADDR + WIN32K_REGISTRY_DATA_OFF + index as u64) as *mut u8,
-                    read_volatile((data + offset + index as u64) as *const u8),
-                );
+        // Observe the actual terminal status for this captured name, including
+        // failures before the completed upload reaches its mutation owner.
+        let status = (|| {
+            if !write_win32k_registry_bytes(
+                WIN32K_REGISTRY_VALUE_LEN,
+                WIN32K_REGISTRY_VALUE_OFF,
+                &name,
+            ) {
+                return STATUS_INVALID_PARAMETER_I32;
             }
-            let transfer_position = (data_size << 32) | offset;
+            let (status, token, _) = win32k_registry_broker_call_with_params(
+                WIN32K_REGISTRY_OP_BEGIN_SET_VALUE,
+                hkey,
+                value_type,
+                data_size,
+            );
+            if status != 0 {
+                return status;
+            }
+            if token == 0 {
+                return STATUS_INVALID_PARAMETER_I32;
+            }
+
+            let mut offset = 0u64;
+            while offset < data_size {
+                let chunk_len = core::cmp::min(
+                    data_size - offset,
+                    WIN32K_REGISTRY_VALUE_CAP as u64,
+                ) as usize;
+                write_volatile(
+                    (WIN32K_REGISTRY_VADDR + WIN32K_REGISTRY_DATA_LEN) as *mut u32,
+                    chunk_len as u32,
+                );
+                for index in 0..chunk_len {
+                    write_volatile(
+                        (WIN32K_REGISTRY_VADDR + WIN32K_REGISTRY_DATA_OFF + index as u64) as *mut u8,
+                        read_volatile((data + offset + index as u64) as *const u8),
+                    );
+                }
+                let transfer_position = (data_size << 32) | offset;
+                let (status, _, _) = win32k_registry_broker_call_with_params(
+                    WIN32K_REGISTRY_OP_APPEND_SET_VALUE,
+                    hkey,
+                    token,
+                    transfer_position,
+                );
+                if status != 0 {
+                    let _ = win32k_registry_broker_call_with_params(
+                        WIN32K_REGISTRY_OP_ABORT_SET_VALUE,
+                        hkey,
+                        token,
+                        data_size,
+                    );
+                    return status;
+                }
+                offset += chunk_len as u64;
+            }
             let (status, _, _) = win32k_registry_broker_call_with_params(
-                WIN32K_REGISTRY_OP_APPEND_SET_VALUE,
+                WIN32K_REGISTRY_OP_COMMIT_SET_VALUE,
                 hkey,
                 token,
-                transfer_position,
+                data_size,
             );
             if status != 0 {
                 let _ = win32k_registry_broker_call_with_params(
@@ -15111,24 +15131,10 @@ extern "win64" fn s_zw_set_value_key(
                     token,
                     data_size,
                 );
-                return status;
             }
-            offset += chunk_len as u64;
-        }
-        let (status, _, _) = win32k_registry_broker_call_with_params(
-            WIN32K_REGISTRY_OP_COMMIT_SET_VALUE,
-            hkey,
-            token,
-            data_size,
-        );
-        if status != 0 {
-            let _ = win32k_registry_broker_call_with_params(
-                WIN32K_REGISTRY_OP_ABORT_SET_VALUE,
-                hkey,
-                token,
-                data_size,
-            );
-        }
+            status
+        })();
+        font_path_receipt::local_set_result(&name, value_type, data_size, status);
         status
     }
 }

@@ -100,3 +100,51 @@ pub(super) fn is_likely_font_value(ty: u32, name: &[u8]) -> bool {
         .zip(SUFFIX)
         .all(|(pair, byte)| pair[1] == 0 && pair[0].eq_ignore_ascii_case(byte))
 }
+
+/// Local SET observes the already captured UTF-8 name, independently of any
+/// key identity. Match the same conventional TrueType suffix as copyout.
+pub(super) fn is_likely_font_set_name(ty: u64, name: &[u8]) -> bool {
+    const SUFFIX: &[u8] = b" (TrueType)";
+    ty == 1
+        && name.len() > SUFFIX.len()
+        && name[name.len() - SUFFIX.len()..].eq_ignore_ascii_case(SUFFIX)
+        && core::str::from_utf8(name).is_ok()
+        && !name.contains(&0)
+}
+
+/// Only display a bounded, complete REG_SZ that is shaped like a relative
+/// font filename. Other uploads still receive metadata, without raw content.
+pub(super) fn font_set_filename(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() > WIDE_SAMPLE_UNITS * 2 || bytes.len() % 2 != 0 {
+        return None;
+    }
+    let filename = bytes.strip_suffix(&[0, 0])?;
+    // All the fallback filename extensions are four WCHARs including the dot.
+    const EXTENSION_BYTES: usize = 8;
+    if filename.len() <= EXTENSION_BYTES {
+        return None;
+    }
+    let extension = &filename[filename.len() - EXTENSION_BYTES..];
+    let has_font_extension = [b".ttf", b".ttc", b".otf", b".otc", b".fon", b".fnt"]
+        .iter()
+        .any(|expected| {
+            extension
+                .chunks_exact(2)
+                .zip(expected.iter())
+                .all(|(pair, byte)| pair[1] == 0 && pair[0].eq_ignore_ascii_case(byte))
+        });
+    if !has_font_extension {
+        return None;
+    }
+    let units = filename
+        .chunks_exact(2)
+        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]));
+    if !core::char::decode_utf16(units).all(|character| {
+        character.is_ok_and(|ch| {
+            !ch.is_control() && !matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
+    }) {
+        return None;
+    }
+    Some(bytes)
+}

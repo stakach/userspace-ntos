@@ -6,12 +6,13 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nt_printf::record::RecordBuffer;
 
 use super::font_path_receipt_fields::{
-    full_value_fields, is_fonts_registry_key, is_likely_font_value, is_systemroot_fonts_path,
-    sample_utf16_le, WIDE_SAMPLE_UNITS,
+    font_set_filename, full_value_fields, is_fonts_registry_key, is_likely_font_set_name,
+    is_likely_font_value, is_systemroot_fonts_path, sample_utf16_le, WIDE_SAMPLE_UNITS,
 };
 use super::{STATUS_BUFFER_OVERFLOW, STATUS_BUFFER_TOO_SMALL_I32, WIN32K_REGISTRY_VALUE_CAP};
 use crate::driver_launch::{
     driver_registry_handles::RegistryPublicationDispatch, DriverRegistryHandleSlot,
+    DriverRegistryHandleTarget,
 };
 
 const LIMIT: u64 = 3;
@@ -19,6 +20,8 @@ const LIMIT: u64 = 3;
 // cap each observation without tracking a handle or a lane across a callout.
 static ROOT_QUERY: AtomicU64 = AtomicU64::new(0);
 static ROOT_ENUM: AtomicU64 = AtomicU64::new(0);
+static ROOT_SET: AtomicU64 = AtomicU64::new(0);
+static LOCAL_SET: AtomicU64 = AtomicU64::new(0);
 static LOCAL_QUERY: AtomicU64 = AtomicU64::new(0);
 static LOCAL_ENUM: AtomicU64 = AtomicU64::new(0);
 static CREATE: AtomicU64 = AtomicU64::new(0);
@@ -94,6 +97,68 @@ fn root_identity(record: &mut Record, dispatch: RegistryPublicationDispatch, han
         " scope=root key=fonts handle=0x{handle:x} endpoint={} badge={} domain={}/{} executor={} lane={}/{} epoch={}",
         route.endpoint(), route.badge(), peer.domain, peer.domain_generation, peer.executor,
         lane.index, lane.generation, dispatch.dispatch().epoch());
+}
+
+/// Root observes the complete authenticated upload before handing its bytes to
+/// the existing mutation owner. Completion of upload is not a commit result.
+pub(crate) fn root_set_complete(
+    deferred: bool,
+    target: DriverRegistryHandleTarget,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    token: u64,
+    name: &str,
+    ty: u32,
+    data: &[u8],
+) {
+    if ROOT_SET.load(Ordering::Relaxed) >= LIMIT
+        || ty != 1
+        || !is_fonts_registry_key(target.path().as_str())
+    {
+        return;
+    }
+    let Some(ordinal) = claim(&ROOT_SET) else {
+        return;
+    };
+    let mut record = Record::new();
+    let thread = caller.original_thread();
+    let route = if deferred { "deferred" } else { "inline" };
+    let _ = write!(record,
+        "[font-path-receipt] stage=set-upload-complete n={ordinal} scope=root key=fonts route={route} token={token} caller-tid={}/{} effective-pid={} type={ty} name-utf8-bytes={} name-utf8-hex=",
+        thread.thread_id(), thread.generation(), caller.effective_process(), name.len());
+    for &byte in name.as_bytes().iter().take(WIDE_SAMPLE_UNITS) {
+        let _ = write!(record, "{byte:02x},");
+    }
+    if let Some(filename) = font_set_filename(data) {
+        let _ = write!(record, " content=font-filename");
+        utf16_bytes(&mut record, "data", filename, data.len());
+    } else {
+        let (sample, nul) = sample_utf16_le(data);
+        let _ = write!(
+            record, " content=metadata-only data-bytes={} data-sample={}",
+            data.len(), sample.len(),
+        );
+        first_nul(&mut record, "data", nul);
+    }
+    emit(&mut record);
+}
+
+/// The component's actual returned status, independently qualified by the
+/// already captured title. No inspection of the caller's data buffer.
+pub(super) fn local_set_result(name: &[u8], ty: u64, data_size: u64, status: i32) {
+    if LOCAL_SET.load(Ordering::Relaxed) >= LIMIT || !is_likely_font_set_name(ty, name) {
+        return;
+    }
+    let Some(ordinal) = claim(&LOCAL_SET) else {
+        return;
+    };
+    let mut record = Record::new();
+    let _ = write!(record,
+        "[font-path-receipt] stage=local-set-return n={ordinal} scope=component-truetype-candidate type={ty} data-bytes={data_size} status=0x{:08x} name-utf8-bytes={} name-utf8-hex=",
+        status as u32, name.len());
+    for &byte in name.iter().take(WIDE_SAMPLE_UNITS) {
+        let _ = write!(record, "{byte:02x},");
+    }
+    emit(&mut record);
 }
 
 fn staging_size_status(required: usize) -> i32 {

@@ -67,6 +67,9 @@ pub(super) unsafe fn route(
             Ok(transfer) => transfer,
             Err(status) => return Some(ProviderRegistryResult::Ready((status, 0, 0))),
         };
+        font_path_receipt::root_set_complete(
+            true, transfer.target, caller, token, &transfer.name, transfer.value_type, &transfer.data,
+        );
         (
             ProviderValueMutation::Set {
                 name: transfer.name, value_type: transfer.value_type, data: transfer.data,
