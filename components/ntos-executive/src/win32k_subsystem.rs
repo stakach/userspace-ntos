@@ -4798,6 +4798,8 @@ pub(crate) mod directory_object;
 pub(crate) mod named_event;
 mod file_close;
 mod file_open;
+mod font_path_receipt;
+mod font_path_receipt_fields;
 mod section_create;
 mod mm_section;
 mod section_map;
@@ -13517,27 +13519,54 @@ extern "win64" fn s_rtl_create_unicode_string(dest: *mut u8, src: u64) -> u32 {
         return 0;
     }
     unsafe {
-        // wide length (chars) of Src.
+        // Observe only units read by the original scan, including its terminator.
+        let mut capture = None;
+        let mut nul_seen = false;
         let mut n = 0u64;
         if src != 0 {
-            while read_unaligned((src + n * 2) as *const u16) != 0 && n < 32768 {
+            loop {
+                let unit = read_unaligned((src + n * 2) as *const u16);
+                if unit == 0 {
+                    nul_seen = true;
+                    break;
+                }
+                if n >= 32768 {
+                    break;
+                }
+                if n == 0 && unit == u16::from(b'\\') {
+                    capture = font_path_receipt::CreateCapture::new();
+                }
+                if let Some(sample) = capture.as_mut() {
+                    sample.scan_unit(unit);
+                }
                 n += 1;
             }
+        }
+        if !capture.as_mut().is_some_and(|sample| sample.select()) {
+            capture = None;
         }
         let bytes = n * 2;
         let buf = reclaiming_pool_alloc(bytes + 2); // + NUL wchar
         if buf == 0 {
+            font_path_receipt::trace_create(capture.as_ref(), n, nul_seen, None);
             return 0;
         }
         let mut i = 0u64;
         while i < bytes {
-            write_volatile((buf + i) as *mut u8, read_volatile((src + i) as *const u8));
+            let byte = read_volatile((src + i) as *const u8);
+            write_volatile((buf + i) as *mut u8, byte);
+            if let Some(sample) = capture.as_mut() {
+                sample.copy_byte(byte);
+            }
             i += 1;
         }
         write_unaligned((buf + bytes) as *mut u16, 0);
         write_unaligned(dest as *mut u16, bytes as u16); // Length
         write_unaligned((dest as *mut u16).add(1), (bytes + 2) as u16); // MaximumLength
         write_unaligned(dest.add(8) as *mut u64, buf); // Buffer
+        font_path_receipt::trace_create(
+            capture.as_ref(), n, nul_seen, Some((bytes as u16, (bytes + 2) as u16)),
+        );
     }
     1
 }
@@ -14569,12 +14598,15 @@ unsafe fn service_win32k_registry_open(caller: nt_process::native_handle::Native
 
 unsafe fn service_win32k_registry_query(
     caller: nt_process::native_handle::NativeHandleCaller,
+    dispatch: crate::driver_launch::driver_registry_handles::RegistryPublicationDispatch,
     handle: u64,
     name: &[u8],
 ) -> Result<(u32, Vec<u8>), i32> {
     let slot = crate::driver_launch::driver_registry_handles::driver_registry_handle_slot(caller, handle, 1)?;
     let name = core::str::from_utf8(name).map_err(|_| STATUS_OBJECT_NAME_NOT_FOUND)?;
-    crate::driver_launch::driver_registry_operations::query_value(slot.target, name)
+    let result = crate::driver_launch::driver_registry_operations::query_value(slot.target, name);
+    font_path_receipt::root_query(dispatch, &slot, name, &result);
+    result
 }
 
 /// Service one pointer-free registry request from the win32k component. This is called only by the
@@ -14754,7 +14786,7 @@ unsafe fn service_registry_request_sync(
             else {
                 return (STATUS_INVALID_PARAMETER_I32, 0, 0);
             };
-            match service_win32k_registry_query(caller, arg, &name) {
+            match service_win32k_registry_query(caller, dispatch, arg, &name) {
                 Ok((value_type, data)) => {
                     write_volatile(
                         (WIN32K_REGISTRY_VADDR + WIN32K_REGISTRY_VALUE_TYPE) as *mut u32,
@@ -14821,11 +14853,14 @@ unsafe fn service_registry_request_sync(
                 Ok(index) => index,
                 Err(_) => return (STATUS_INVALID_PARAMETER_I32, 0, 0),
             };
-            let (bytes, minimum_length) =
-                match crate::driver_launch::driver_registry_operations::enumerate_value(slot.target, index, param2) {
-                    Ok(result) => result,
-                    Err(status) => return (status as i32, 0, 0),
-                };
+            let result = crate::driver_launch::driver_registry_operations::enumerate_value(
+                slot.target, index, param2,
+            );
+            font_path_receipt::root_enum(dispatch, &slot, index, param2, &result);
+            let (bytes, minimum_length) = match result {
+                Ok(result) => result,
+                Err(status) => return (status as i32, 0, 0),
+            };
             if bytes.len() > WIN32K_REGISTRY_VALUE_CAP {
                 return (STATUS_BUFFER_TOO_SMALL_I32, bytes.len() as u64, minimum_length as u64);
             }
@@ -15206,7 +15241,9 @@ unsafe fn query_win32k_registry_value(
             Ok(result) => result,
             Err(status) => return status as i32,
         };
-    copy_registry_information(&information, minimum_length, kvi, length, result_len)
+    let status = copy_registry_information(&information, minimum_length, kvi, length, result_len);
+    font_path_receipt::local_copyout(true, info_class, &information, length, status);
+    status
 }
 
 /// `NTSTATUS ZwQueryValueKey(HANDLE, PUNICODE_STRING ValueName, KEY_VALUE_INFORMATION_CLASS, PVOID
@@ -15306,7 +15343,9 @@ extern "win64" fn s_zw_enumerate_value_key(
             required as usize,
         )
     };
-    unsafe { copy_registry_information(bytes, minimum as usize, information, length, result_length) }
+    let status = unsafe { copy_registry_information(bytes, minimum as usize, information, length, result_length) };
+    font_path_receipt::local_copyout(false, info_class, bytes, length, status);
+    status
 }
 
 fn win32k_registry_value_owned(handle: u64, name: &[u8]) -> Result<Option<(u32, Vec<u8>)>, i32> {

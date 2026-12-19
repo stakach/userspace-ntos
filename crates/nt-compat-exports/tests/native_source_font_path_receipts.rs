@@ -30,19 +30,85 @@ fn ordered(body: &str, stages: &[&str]) {
 #[test]
 fn font_receipts_observe_actual_owned_boundaries() {
     let win32k = std::fs::read_to_string(executive("win32k_subsystem.rs")).unwrap();
-    let query = between(&win32k, "unsafe fn service_win32k_registry_query(", "\n/// Service one pointer-free");
-    ordered(query, &["driver_registry_handle_slot(", "query_value(", "font_path_receipt::root_query("]);
+    let query = between(
+        &win32k,
+        "unsafe fn service_win32k_registry_query(",
+        "\n/// Service one pointer-free",
+    );
+    ordered(
+        query,
+        &[
+            "driver_registry_handle_slot(",
+            "query_value(",
+            "font_path_receipt::root_query(",
+        ],
+    );
 
-    let enumerate = between(&win32k, "WIN32K_REGISTRY_OP_ENUMERATE_VALUE => {", "WIN32K_REGISTRY_OP_BEGIN_SET_VALUE =>");
-    ordered(enumerate, &["driver_registry_handle_slot(", "enumerate_value(", "font_path_receipt::root_enum(", "bytes.len() > WIN32K_REGISTRY_VALUE_CAP"]);
+    let enumerate = between(
+        &win32k,
+        "WIN32K_REGISTRY_OP_ENUMERATE_VALUE => {",
+        "WIN32K_REGISTRY_OP_BEGIN_SET_VALUE =>",
+    );
+    ordered(
+        enumerate,
+        &[
+            "driver_registry_handle_slot(",
+            "enumerate_value(",
+            "font_path_receipt::root_enum(",
+            "bytes.len() > WIN32K_REGISTRY_VALUE_CAP",
+        ],
+    );
+
+    let query_copyout = between(
+        &win32k,
+        "unsafe fn query_win32k_registry_value(",
+        "\n/// `NTSTATUS ZwQueryValueKey",
+    );
+    ordered(
+        query_copyout,
+        &[
+            "build_registry_value_query_info(",
+            "copy_registry_information(",
+            "font_path_receipt::local_copyout(",
+        ],
+    );
+    let enum_copyout = between(
+        &win32k,
+        "fn s_zw_enumerate_value_key(",
+        "\nfn win32k_registry_value_owned(",
+    );
+    ordered(
+        enum_copyout,
+        &[
+            "copy_registry_information(",
+            "font_path_receipt::local_copyout(",
+        ],
+    );
 
     let create = between(&win32k, "fn s_rtl_create_unicode_string(", "\n#[cold]");
-    assert!(create.contains("font_path_receipt::trace_create("), "observe existing scan/copy/descriptor and actual status");
-    assert!(!create.contains("from_raw_parts"), "no diagnostic source-pointer slice or second scan");
+    assert!(
+        create.contains("font_path_receipt::trace_create("),
+        "observe existing scan/copy/descriptor and actual status"
+    );
+    assert!(
+        !create.contains("from_raw_parts"),
+        "no diagnostic source-pointer slice or second scan"
+    );
 
     let file_open = std::fs::read_to_string(executive("win32k_subsystem/file_open.rs")).unwrap();
-    let open = file_open.split_once("fn open(").expect("actual Win32k ZwOpenFile").1;
-    ordered(open, &["capture_nt_open_file(", "font_path_receipt::capture_open(", "dispatch(captured)", "font_path_receipt::finish_open("]);
+    let open = file_open
+        .split_once("fn open(")
+        .expect("actual Win32k ZwOpenFile")
+        .1;
+    ordered(
+        open,
+        &[
+            "capture_nt_open_file(",
+            "font_path_receipt::capture_open(",
+            "dispatch(captured)",
+            "font_path_receipt::finish_open(",
+        ],
+    );
 }
 
 #[test]
@@ -50,14 +116,22 @@ fn bounded_font_fields_execute_actual_diagnostic_helpers() {
     // Keep the pure field selectors/parser in a small shared module. Compile
     // its actual body, not a copied model, without hosting the native PE image.
     let fields = executive("win32k_subsystem/font_path_receipt_fields.rs");
-    assert!(fields.is_file(), "bounded diagnostic field helpers are not implemented yet");
+    assert!(
+        fields.is_file(),
+        "bounded diagnostic field helpers are not implemented yet"
+    );
     let exec = std::fs::read_to_string(executive("exec_handler.rs")).unwrap();
-    let builder = between(&exec, "fn utf16le_byte_len(", "pub(crate) fn registry_value_query_information_size(");
+    let builder = between(
+        &exec,
+        "fn utf16le_byte_len(",
+        "pub(crate) fn registry_value_query_information_size(",
+    );
     let source = format!(
         "extern crate alloc;\nconst STATUS_INSUFFICIENT_RESOURCES: u32 = 0xc000009a;\nconst STATUS_INVALID_PARAMETER: u32 = 0xc000000d;\n#[path = {:?}] mod fields;\nfn utf16le_byte_len({}\n{}",
         fields, builder, CASES,
     );
-    let directory = std::env::temp_dir().join(format!("nt-font-path-receipts-{}", std::process::id()));
+    let directory =
+        std::env::temp_dir().join(format!("nt-font-path-receipts-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let input = directory.join("fixture.rs");
     let binary = directory.join("fixture-tests");
@@ -69,26 +143,38 @@ fn bounded_font_fields_execute_actual_diagnostic_helpers() {
         .arg(&binary)
         .output()
         .expect("compile actual observation helpers");
-    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
-    let result = Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    assert!(
+        compiled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let result = Command::new(&binary)
+        .arg("--test-threads=1")
+        .output()
+        .unwrap();
     let _ = std::fs::remove_dir_all(&directory);
-    assert!(result.status.success(), "{}{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
 }
 
 const CASES: &str = r#"
-use fields::{is_fonts_registry_key, is_systemroot_fonts_path, full_value_fields, sample_utf16_le};
+use fields::{is_fonts_registry_key, is_systemroot_fonts_path, full_value_fields, is_likely_font_value, sample_utf16_le};
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
 fn le(units: &[u16]) -> Vec<u8> { units.iter().flat_map(|v| v.to_le_bytes()).collect() }
 fn put(bytes: &mut [u8], offset: usize, value: u32) {
     bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
 }
-fn full_info(name: &[u8], data: &[u8], ty: u32) -> Vec<u8> {
+fn full_info(class: u64, name: &[u8], data: &[u8], ty: u32) -> Vec<u8> {
     // The actual executive builder supplies the representation. Poison only
     // alignment padding and capacity beyond the required record in the fixture.
     let units: Vec<u16> = name.chunks_exact(2).map(|x| u16::from_le_bytes([x[0], x[1]])).collect();
     let name = String::from_utf16(&units).unwrap();
-    let (mut bytes, minimum) = build_registry_value_query_info(1, &name, ty, data).unwrap();
+    let (mut bytes, minimum) = build_registry_value_query_info(class, &name, ty, data).unwrap();
     assert_eq!(minimum, 20);
     if !data.is_empty() {
         let data_offset = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
@@ -128,15 +214,15 @@ fn counted_file_selector_preserves_malformed_suffix_and_rejects_lookalikes() {
 fn full_info_fields_are_counted_not_padding_or_nul_trimmed() {
     let name = le(&wide("FreeSans (TrueType)"));
     let data = le(&[0x0066, 0x0072, 0, 0x0073, 0x0004]);
-    let packed = full_info(&name, &data, 1);
     for class in [1, 3] {
+        let packed = full_info(class, &name, &data, 1);
         let (ty, observed_name, observed_data) = full_value_fields(class, &packed).unwrap();
         assert_eq!(ty, 1);
         assert_eq!(observed_name, name);
         assert_eq!(observed_data, data);
     }
-    assert!(full_value_fields(0, &packed).is_none()); // Basic info contains no data descriptor
-    let empty = full_info(&name, &[], 1);
+    assert!(full_value_fields(0, &full_info(1, &name, &data, 1)).is_none()); // Basic info contains no data descriptor
+    let empty = full_info(1, &name, &[], 1);
     assert_eq!(full_value_fields(1, &empty).unwrap().2, &[]);
 }
 
@@ -144,7 +230,7 @@ fn full_info_fields_are_counted_not_padding_or_nul_trimmed() {
 fn invalid_or_partial_info_never_reads_an_unowned_extent() {
     let name = le(&wide("Font"));
     let data = [0x41, 0, 0xff]; // malformed odd length is still valid counted evidence
-    let packed = full_info(&name, &data, 1);
+    let packed = full_info(1, &name, &data, 1);
     assert_eq!(full_value_fields(1, &packed).unwrap().2, &data);
     let required = ((20 + name.len() + 7) & !7) + data.len();
     for end in [0, 19, 20 + name.len() - 1, required - 1] {
@@ -155,6 +241,20 @@ fn invalid_or_partial_info_never_reads_an_unowned_extent() {
         put(&mut invalid, offset, value);
         assert!(full_value_fields(1, &invalid).is_none(), "{offset}={value}");
     }
+}
+
+#[test]
+fn local_candidate_selection_uses_counted_truetype_title_and_string_type() {
+    let title = le(&wide("FreeSans (TrueType)"));
+    assert!(is_likely_font_value(1, &title));
+    assert!(is_likely_font_value(1, &le(&wide("freesans (truetype)"))));
+    assert!(!is_likely_font_value(2, &title));
+    for not_title in ["FreeSans", " (TrueType)", "FreeSans (TrueType)X", "FreeSans (TrueType)\0"] {
+        assert!(!is_likely_font_value(1, &le(&wide(not_title))));
+    }
+    let mut odd = title;
+    odd.push(0);
+    assert!(!is_likely_font_value(1, &odd));
 }
 
 #[test]

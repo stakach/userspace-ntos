@@ -174,7 +174,12 @@ pub(super) extern "win64" fn open(
         AccessMode::KernelMode,
     );
     match captured {
-        Ok(captured) => dispatch(captured),
+        Ok(captured) => {
+            let receipt = font_path_receipt::capture_open(&captured.request.name);
+            let status = dispatch(captured);
+            font_path_receipt::finish_open(receipt, status);
+            status
+        }
         Err(status) => status as i32,
     }
 }
