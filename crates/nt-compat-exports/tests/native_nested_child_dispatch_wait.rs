@@ -55,6 +55,12 @@ const ADAPTER_HARNESS: &str = r#"
 #[derive(Clone, Copy, Debug, Eq, PartialEq)] enum ReqKind { Irp, Other }
 #[derive(Clone, Copy)] struct Caps {
     parked_dispatch_yield: bool, nested_acknowledged_wait_yield: bool, kind: ReqKind,
+    entry_file_wait: Option<LegacyEntryWait>,
+}
+#[derive(Clone, Copy)] struct LegacyEntryWait;
+impl LegacyEntryWait {
+    fn current_child(self, _: PeerRoute, _: Dispatch) -> bool { unreachable!("legacy physical fixture never has an entry witness") }
+    fn trace_transfer(&self, _: u64, _: u64) { unreachable!("legacy physical fixture never emits a logical transfer") }
 }
 struct PumpChannel { caps: Caps, kernel_caller: Option<()>, reply_cap: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -114,7 +120,7 @@ mod nt_component_suspension {
 /* adapter */
 fn channel(retained: bool) -> PumpChannel {
     PumpChannel { caps: Caps { parked_dispatch_yield: false,
-        nested_acknowledged_wait_yield: retained, kind: ReqKind::Irp },
+        nested_acknowledged_wait_yield: retained, kind: ReqKind::Irp, entry_file_wait: None },
         kernel_caller: None, reply_cap: 81828 }
 }
 #[test]
@@ -176,6 +182,8 @@ fn resumed_child_service_wait_remains_owned_by_its_file_row() {
         .replace("&crate::spawn_hosts::PumpChannel", "&Channel")
         .replace("Option<nt_component_suspension::peer_registry::PeerRoute>", "Option<Route>")
         .replace("crate::win32k_glue::ServiceWaitYield", "ServiceWait")
+        .replace("crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle", "Parent")
+        .replace("unsafe fn entry_file_wait_current(", "fn entry_file_wait_current(")
         .replace("    use crate::spawn_hosts::shared_ingress::owner::runtime;\n", "");
     let fixture = format!(
         "{SUPPORT}\n{exact}\nfn classify(mut pending: PendingChildWorkRestore, mut result: PumpResult, mut channel: Channel, route: Route) -> HostedPumpRestore {{\n{classification}\n}}\n{CASES}"
@@ -223,7 +231,12 @@ impl Dispatch { fn lane(self) -> Lane { self.route.identity().lane } }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ServiceWait { route: Route, dispatch: Dispatch, reply: u64, token: u64 }
 #[derive(Clone, Copy, Debug)]
-struct Caps { parked_dispatch_yield: bool, nested_acknowledged_wait_yield: bool, kind: ReqKind }
+struct Caps { parked_dispatch_yield: bool, nested_acknowledged_wait_yield: bool, kind: ReqKind, entry_file_wait: Option<LegacyEntryWait> }
+#[derive(Clone, Copy, Debug)] struct LegacyEntryWait;
+impl LegacyEntryWait {
+    fn parent_is(self, _: u64) -> bool { unreachable!("post-child fixture has no entry witness") }
+    fn current_child(self, _: Route, _: Dispatch) -> bool { unreachable!("post-child fixture has no entry witness") }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReqKind { Irp }
 #[derive(Clone, Copy, Debug)]
@@ -232,6 +245,7 @@ struct Channel { caps: Caps, reply_cap: u64, ingress_route: Option<Route>, pml4:
 struct Caller(u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Parent(u64);
+impl Parent { fn ticket(&self) -> u64 { self.0 } }
 #[derive(Clone, Copy, Debug)]
 struct PumpResult {
     service_wait_yield: Option<ServiceWait>,
@@ -360,7 +374,7 @@ const CASES: &str = r#"
 fn dispatch() -> Dispatch { Dispatch { route: Route(7002), epoch: 756 } }
 fn channel() -> Channel {
     Channel { caps: Caps { parked_dispatch_yield: true,
-            nested_acknowledged_wait_yield: false, kind: ReqKind::Irp },
+            nested_acknowledged_wait_yield: false, kind: ReqKind::Irp, entry_file_wait: None },
         reply_cap: 79046, ingress_route: Some(Route(7002)), pml4: 0x1234 }
 }
 fn result(wait: ServiceWait) -> PumpResult {

@@ -26,6 +26,10 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
     let ticket = block(NESTED, "pub(crate) struct NestedRestoreTicket {", "\n/// Ownership rule");
     let handle_impl = block(NESTED, "impl Drop for ParkedParentHandle {", "\n/// Capture the exact semantic result key");
     let witness = block(NESTED, "pub(crate) unsafe fn result_key(", "\nstruct Parent {");
+    let ordinary = block(NESTED, "fn ordinary_row(", "\n/// The `Drop` half");
+    let file_owner = block(FILE_OWNERS, "/// Exact detached File row whose invocation", "\n/// Match only the executing retained File IRP");
+    let entry_wait = block(FILE, "/// The detached File invocation is retained", "\n/// How an owned File dispatch").replace("pub(super) ", "pub(crate) ");
+    let has_entry_wait = block(SCHEDULER, "    fn has_entry_file_wait(", "\n    fn ready(");
     let park_wrapper = block(NESTED, "fn row_matches(", "\n/// Park a service's current lane");
     let park = block(NESTED, "unsafe fn park_current_attempt(", "\n/// The exact parent row fences");
     let scope = block(SCOPE, "pub struct NestedExecutionScope {", "\nimpl<C, R, T> ComponentSuspensionLanes");
@@ -40,7 +44,9 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
     let settle = settle.replace("pub(in crate::driver_launch) ", "");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let fixture = format!(
-        "#[path={:?}] mod parked_dispatch;\n{SUPPORT}\n{scope}\n{handle}\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n{ticket}\n{handle_impl}\n{witness}\n{park_wrapper}\n{park}\n\
+        "#[path={:?}] mod parked_dispatch;\n{SUPPORT}\n{scope}\n{handle}\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n{ticket}\n{handle_impl}\n{witness}\n{ordinary}\n{park_wrapper}\n{park}\n{entry_wait}\n\
+         mod hosted_file_owners {{ use super::*; {FILE_ROW} {file_owner} }}\n\
+         impl PendingNestedAcknowledgedWait {{ {has_entry_wait} }}\n\
          unsafe fn enter_channel(mut channel: PumpChannel) -> Admission {{\n{scheduler_admission}\n{caps}\nAdmission::Admitted(channel, parent)\n}}\n\
          {adapter}\n{exact}\nunsafe fn retain_entered(mut channel_value: PumpChannel, route: Option<PeerRoute>, parent: Option<ParkedParentHandle>, mut result: PumpResult) -> HostedPumpRestore {{\n\
          let channel = &mut channel_value; let caller = None; let step = (); let ordinals = (None, None);\n{returned}\npanic!(\"fixture requires a yielded receive\")\n}}\n\
@@ -71,6 +77,8 @@ fn unfinished_file_invocation_has_a_distinct_retention_path() {
     let file_entry = block(FILE, "    let pump = match (mode, scsi_srb_pump_owner.as_ref())", "\n    drop(scsi_srb_pump_owner);");
     assert!(file_entry.contains("Some(FilePumpMode::ChildWork)") && file_entry.contains("Some(FilePumpMode::Retained)"));
     assert!(file_entry.contains("hosted_component_pump_with_caller_child_work") && file_entry.contains("settle_for_file_owner"));
+    assert_eq!(file_entry.matches("parked_dispatch_yield: true, entry_file_wait,").count(), 2);
+    assert!(FILE.contains("let entry_file_wait = mode.and_then(|_| EntryFileWait::capture("));
     let handoff = block(FILE, "    let mut continuation = FileIrpPumpContinuation {", "\n    Some(continuation.finish(out))");
     assert!(handoff.contains("pump: Some(pump)") && handoff.contains("*slot = Some(continuation)"));
     let backend = block(BACKEND, "pub(super) unsafe fn dispatch_exact_child_work(", "\n/// One authoritative predicate");
@@ -79,6 +87,7 @@ fn unfinished_file_invocation_has_a_distinct_retention_path() {
     assert!(row.contains("suspend_for_pump(key)") && row.contains("Payload::PumpSuspended"));
     let queue = block(FILE, "unsafe fn dispatch_queued_component_target(", "\nunsafe fn dispatch_dependent_provider_callback(");
     assert!(queue.contains("parked_dispatch_yield: true"), "generic capability also serves a different owner");
+    assert!(!queue.contains("EntryFileWait::capture"), "generic target cannot mint a File selector");
 }
 
 const SUPPORT: &str = r#"
@@ -86,9 +95,15 @@ use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)] struct PeerIdentity { executor: u64, lane: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub(crate) struct PeerRoute { badge: u64, endpoint: u64, identity: PeerIdentity }
-impl PeerRoute { fn identity(self) -> PeerIdentity { self.identity } fn endpoint(self) -> u64 { self.endpoint } }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)] struct LaneDispatchIdentity { lane: u64, generation: u64, epoch: u64 }
-impl LaneDispatchIdentity { fn lane(self) -> u64 { self.lane } }
+impl PeerRoute { fn identity(self) -> PeerIdentity { self.identity } fn endpoint(self) -> u64 { self.endpoint } fn badge(self) -> u64 { self.badge } }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)] pub(crate) struct LaneDispatchIdentity { lane: u64, generation: u64, epoch: u64 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)] struct IrpId(u64);
+impl IrpId { fn raw(self) -> u64 { self.0 } }
+struct ReceiptLane { index: u64, generation: u64 }
+impl LaneDispatchIdentity {
+    fn lane(self) -> ReceiptLane { ReceiptLane { index: self.lane, generation: self.generation } }
+    fn epoch(self) -> u64 { self.epoch }
+}
 const PARENT_ROUTE: PeerRoute = PeerRoute { badge: 1152921504606846996, endpoint: 82151, identity: PeerIdentity { executor: 211085, lane: 16 } };
 const PARENT_DISPATCH: LaneDispatchIdentity = LaneDispatchIdentity { lane: 16, generation: 1, epoch: 1835 };
 const PARENT_REPLY: u64 = 82318;
@@ -143,9 +158,29 @@ fn attempt_abort(_: &mut Parent) -> bool { false }
 unsafe fn queue_dropped_refusal(_: NestedRestoreTicket) { HANDLE_DROPS.with(|v| v.set(v.get() + 1)); }
 unsafe fn retain_parked_parent_for_restore(_: &ParkedParentHandle, _: bool) -> Result<(), Error> { unreachable!("no restore attempted") }
 mod allocator { pub fn enter_durable() {} }
+mod nt_printf { pub mod record {
+    pub struct RecordBuffer<const N: usize> { text: String, overflow: bool }
+    impl<const N: usize> RecordBuffer<N> {
+        pub fn new() -> Self { Self { text: String::new(), overflow: false } }
+        pub fn overflowed(&self) -> bool { self.overflow }
+        pub fn bytes(&self) -> &[u8] { self.text.as_bytes() }
+    }
+    impl<const N: usize> std::fmt::Write for RecordBuffer<N> {
+        fn write_str(&mut self, text: &str) -> std::fmt::Result {
+            if self.text.len() + text.len() > N { self.overflow = true; return Err(std::fmt::Error); }
+            self.text.push_str(text); Ok(())
+        }
+    }
+}}
+mod sel4_rt {
+    pub fn print_record(record: &[u8]) {
+        super::LOGICAL_TRANSFER_RECEIPTS.with(|rows| rows.borrow_mut().push(String::from_utf8(record.to_vec()).unwrap()));
+    }
+}
 mod ipc_message { pub struct SavedMessageBuffer; impl SavedMessageBuffer { pub fn capture() -> Self { Self } } }
 mod nt_component_suspension {
     pub use crate::parked_dispatch::*;
+    pub(crate) use crate::LaneDispatchIdentity;
     pub mod peer_registry { pub(crate) use crate::PeerRoute; }
     pub(crate) struct NestedRestoreResultKey { pub identity: crate::NestedExecutionIdentity, pub reply: u64 }
     impl NestedRestoreResultKey {
@@ -186,15 +221,14 @@ static mut OWNER: Owner = Owner { receiver: Some(Receiver), peers: Some(()) };
 unsafe fn owner() -> &'static mut Owner { &mut *core::ptr::addr_of_mut!(OWNER) }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)] enum ReqKind { Irp, Other }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub(crate) enum InitialAction { ReplyRequest }
-// An input obligation is distinct from the logical entry-parent witness that
-// production must eventually issue. No test populates a logical witness.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)] struct RetainedFileOwner { irp: u64, route: PeerRoute }
-#[derive(Clone, Copy)] struct Caps { parked_dispatch_yield: bool, nested_acknowledged_wait_yield: bool, kind: ReqKind, file_owner: Option<RetainedFileOwner> }
+// The actual File selector lookup below authenticates a modeled executing row.
+// The scheduler, not the fixture, binds that selector to its actual parent.
+#[derive(Clone, Copy)] struct Caps { parked_dispatch_yield: bool, nested_acknowledged_wait_yield: bool, kind: ReqKind, entry_file_wait: Option<EntryFileWait> }
 #[derive(Clone, Copy)] pub(crate) struct PumpChannel { caps: Caps, kernel_caller: Option<()>, initial: InitialAction, route: PeerRoute, reply_cap: u64 }
 struct FileReservation { irp: u64, route: PeerRoute }
 impl FileReservation {
     fn channel(&self) -> PumpChannel { PumpChannel { caps: Caps { parked_dispatch_yield: true, nested_acknowledged_wait_yield: false, kind: ReqKind::Irp,
-        file_owner: Some(RetainedFileOwner { irp: self.irp, route: self.route }) }, kernel_caller: None, initial: InitialAction::ReplyRequest, route: self.route, reply_cap: 0 } }
+        entry_file_wait: EntryFileWait::capture(IrpId(self.irp), 14, ()) }, kernel_caller: None, initial: InitialAction::ReplyRequest, route: self.route, reply_cap: 0 } }
 }
 thread_local! {
     static NEXT_SCOPE: Cell<u64> = const { Cell::new(1) };
@@ -207,6 +241,7 @@ thread_local! {
     static CHILD_CURRENT_DISPATCH: Cell<LaneDispatchIdentity> = const { Cell::new(CHILD_DISPATCH) };
     static PARKED_CHILD: Cell<Option<(u64,u64)>> = const { Cell::new(None) };
     static TRANSFER: Cell<Option<win32k_glue::ServiceWaitYield>> = const { Cell::new(None) };
+    static LOGICAL_TRANSFER_RECEIPTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static FENCES: Cell<u64> = const { Cell::new(0) };
 }
 pub(crate) unsafe fn dispatch(route: PeerRoute) -> Result<LaneDispatchIdentity, Error> {
@@ -235,7 +270,7 @@ mod spawn_hosts {
     pub mod shared_ingress { pub mod owner { pub mod runtime {
         pub(crate) use crate::{current_reply, dispatch};
         use crate::*;
-        pub mod nested { pub(crate) use crate::{park_current, with_receive_scope, ParkedParentHandle, NestedRestoreTicket}; }
+        pub mod nested { pub(crate) use crate::{park_current, with_receive_scope, entry_file_parent_reply, ParkedParentHandle, NestedRestoreTicket}; }
         pub fn channel_route(ch: &PumpChannel) -> Result<Option<PeerRoute>, Error> { Ok(Some(ch.route)) }
         pub unsafe fn admit_named(route: PeerRoute) -> Result<(), Error> {
             if route != CHILD_ROUTE || lanes().running.is_some() { return Err(Error::Admission); }
@@ -281,6 +316,21 @@ fn fence_nested_acknowledged_wait(mut pending: PendingNestedAcknowledgedWait) ->
 fn trace_file_owner(_: &[u8]) {}
 "#;
 
+const FILE_ROW: &str = r#"
+#[derive(Clone, Copy, Eq, PartialEq)] enum Flight { Dispatch, Suspended }
+struct Authority { instance: usize }
+struct Row { id: u64, irp_id: Option<IrpId>, caller: (), flight: Flight, payload: Option<()>, authorities: Vec<Authority>, live: bool }
+impl Row { fn live_route(&self) -> bool { self.live } }
+static mut ROWS: Vec<Row> = Vec::new();
+pub(super) fn install(irp: IrpId) {
+    unsafe { *core::ptr::addr_of_mut!(ROWS) = vec![Row { id: 7, irp_id: Some(irp), caller: (), flight: Flight::Dispatch, payload: None, authorities: vec![Authority { instance: 14 }], live: true }]; }
+}
+pub(super) fn invalidate(case: u64) {
+    let row = unsafe { &mut (&mut *core::ptr::addr_of_mut!(ROWS))[0] };
+    match case { 9 => row.id += 1, 10 => row.irp_id = None, 11 => row.flight = Flight::Suspended, 12 => row.payload = Some(()), 13 => row.live = false, 14 => row.authorities.clear(), _ => unreachable!() }
+}
+"#;
+
 const CASES: &str = r#"
 unsafe fn reset(parent_running: bool, depth: u64) {
     (&mut *core::ptr::addr_of_mut!(PARENTS)).clear();
@@ -290,9 +340,13 @@ unsafe fn reset(parent_running: bool, depth: u64) {
     CHILD_CURRENT_REPLY.with(|v| v.set(CHILD_REPLY));
     CHILD_CURRENT_DISPATCH.with(|v| v.set(CHILD_DISPATCH));
     PARKED_CHILD.with(|v| v.set(None)); TRANSFER.with(|v| v.set(None));
+    LOGICAL_TRANSFER_RECEIPTS.with(|rows| rows.borrow_mut().clear());
     for counter in [&ACQUIRES, &ADMISSIONS, &HANDLE_DROPS, &FENCES] { counter.with(|v| v.set(0)); }
 }
-fn reservation() -> FileReservation { FileReservation { irp: FILE_IRP, route: CHILD_ROUTE } }
+fn reservation() -> FileReservation {
+    hosted_file_owners::install(IrpId(FILE_IRP));
+    FileReservation { irp: FILE_IRP, route: CHILD_ROUTE }
+}
 unsafe fn admitted(channel: PumpChannel) -> (PumpChannel, Option<ParkedParentHandle>) {
     match enter_channel(channel) {
         Admission::Admitted(channel, parent) => (channel, parent),
@@ -348,6 +402,19 @@ fn real_entry_parent_at_depth_one_retains_exact_file_receive() {
         assert!(!PumpReceiveScope::enclosed());
         assert_transferred_parent(channel, parent, ticket);
         assert_eq!(RECEIVE_DEPTH.with(Cell::get), 1, "physical nesting is never fabricated");
+        LOGICAL_TRANSFER_RECEIPTS.with(|rows| {
+            let rows = rows.borrow();
+            assert_eq!(rows.len(), 1);
+            let record = &rows[0];
+            assert!(record.contains(&format!("owner=7/{}", FILE_IRP)));
+            let (index, generation) = ticket.trace_selector();
+            assert!(record.contains(&format!("parent-ticket={index}/{generation}")));
+            assert!(record.contains(&format!("parent-reply={PARENT_REPLY}")));
+            assert!(record.contains("parent-dispatch=16/1/1835"));
+            assert!(record.contains(&format!("child-route={}", CHILD_ROUTE.badge())));
+            assert!(record.contains("child-dispatch=28/1/1841"));
+            assert!(record.contains(&format!("child-reply={CHILD_REPLY} child-token={CHILD_TOKEN}")));
+        });
     }
 }
 #[test]
@@ -360,6 +427,7 @@ fn physically_enclosed_parent_still_retains_exact_file_receive() {
         mark_own_wait();
         assert_transferred_parent(channel, parent, ticket);
         assert_eq!(RECEIVE_DEPTH.with(Cell::get), 2);
+        LOGICAL_TRANSFER_RECEIPTS.with(|rows| assert!(rows.borrow().is_empty()));
     }
 }
 #[test]
@@ -377,11 +445,11 @@ fn ordinary_root_file_still_yields_without_a_parent() {
 #[test]
 fn stale_parent_or_foreign_file_capability_cannot_transfer_logically() {
     unsafe {
-        for case in 0..9 {
+        for case in 0..15 {
             reset(true, 1);
             let file = reservation();
             let mut original = file.channel();
-            if case == 0 { original.caps.file_owner = None; }
+            if case == 0 { original.caps.entry_file_wait = None; }
             let (channel, parent) = admitted(original);
             let handle = parent.as_ref().unwrap();
             let ticket = assert_parked_parent(handle);
@@ -396,10 +464,12 @@ fn stale_parent_or_foreign_file_capability_cannot_transfer_logically() {
                 6 => row.scope.as_mut().unwrap().consumed = true,
                 7 => row.physical.canonical_pending = false,
                 8 => row.receive_child = true,
+                9..=14 => hosted_file_owners::invalidate(case),
                 _ => {}
             }
             assert_eq!(parked_dispatch_wait_yield(&channel, CHILD_ROUTE), ParkedDispatchWaitDecision::NoWait);
             assert_eq!(TRANSFER.with(|v| v.take()), None);
+            LOGICAL_TRANSFER_RECEIPTS.with(|rows| assert!(rows.borrow().is_empty()));
             assert_eq!(ADMISSIONS.with(Cell::get), 1);
         }
     }
@@ -416,7 +486,7 @@ fn changed_child_wait_token_fences_retention_without_releasing_parent() {
         // copied result. The old token cannot authorize resuming its receive.
         PARKED_CHILD.with(|v| v.set(Some((CHILD_REPLY, CHILD_TOKEN + 1))));
         let result = PumpResult { nested_acknowledged_wait_yield: true, service_wait_yield: Some(wait), reply_cap: CHILD_REPLY };
-        let HostedPumpRestore::NestedAcknowledgedWait(pending) = retain_entered(channel, Some(CHILD_ROUTE), parent, result) else { panic!("the uncertain File transition must retain its parent") };
+        let HostedPumpRestore::NestedAcknowledgedWait(pending) = settle_for_file_owner(retain_entered(channel, Some(CHILD_ROUTE), parent, result)) else { panic!("the uncertain File transition must retain its parent") };
         assert!(!pending.retryable);
         assert_eq!(assert_parked_parent(pending.entered.parent.as_ref().unwrap()), ticket);
         assert_eq!(HANDLE_DROPS.with(Cell::get), 0);
