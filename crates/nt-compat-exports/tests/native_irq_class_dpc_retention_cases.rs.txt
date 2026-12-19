@@ -1,0 +1,164 @@
+#[test]
+fn retry_reparks_the_same_entered_dpc_then_finishes_once() {
+    unsafe {
+        reset();
+        let owner = HostedDpcOwner(24);
+        let activation = activation(owner);
+        retain_class(activation, 212, Plan::RefuseOnce);
+        assert_eq!(resume_retained_class_dpc(owner), Ok(Some(HostedDpcRootDispatchOutcome::DeferredBusy)));
+        assert_eq!(RETAINED_CLASS_DPCS.len(), 1);
+        assert_eq!(RETAINED_CLASS_DPCS[0].activation, activation);
+        assert_eq!(RETAINED_CLASS_DPCS[0].session.deferred_class_step.as_ref().unwrap().cursor.sequence, 212);
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1);
+        assert_eq!(FINALIZERS.load(Ordering::SeqCst), 0);
+        assert_eq!(QUARANTINES.load(Ordering::SeqCst), 0);
+        assert_eq!(resume_retained_class_dpc(owner), Ok(Some(HostedDpcRootDispatchOutcome::Completed)));
+        assert!(RETAINED_CLASS_DPCS.is_empty());
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
+        assert_eq!(DISPATCHES.load(Ordering::SeqCst), 1);
+        assert_eq!(FINALIZERS.load(Ordering::SeqCst), 1);
+        assert_eq!(QUARANTINES.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn entered_busy_or_uncertain_dispatch_quarantines_without_replay() {
+    unsafe {
+        reset();
+        for plan in [Plan::EnteredBusy, Plan::DispatchUncertain] {
+            let owner = HostedDpcOwner(25);
+            let activation = activation(owner);
+            retain_class(activation, 213, plan);
+            let before = ATTEMPTS.load(Ordering::SeqCst);
+            let completed = FINALIZERS.load(Ordering::SeqCst);
+            assert_eq!(resume_retained_class_dpc(owner), Err(match plan {
+                Plan::EnteredBusy => nt_status::NtStatus::DEVICE_BUSY,
+                _ => nt_status::NtStatus::UNSUCCESSFUL,
+            }));
+            assert!(RETAINED_CLASS_DPCS.is_empty());
+            assert_eq!(ATTEMPTS.load(Ordering::SeqCst), before + 1);
+            assert_eq!(FINALIZERS.load(Ordering::SeqCst), completed);
+            assert_eq!(QUARANTINED.last().unwrap().1, activation);
+            assert!(resume_retained_class_dpc(owner).unwrap().is_none());
+            assert_eq!(ATTEMPTS.load(Ordering::SeqCst), before + 1);
+        }
+    }
+}
+
+#[test]
+fn changed_physical_owner_quarantines_before_service_entry() {
+    unsafe {
+        reset();
+        let owner = HostedDpcOwner(26);
+        let activation = activation(owner);
+        retain_class(activation, 214, Plan::Terminal);
+        PHYSICAL.store(8, Ordering::SeqCst);
+        let before = ATTEMPTS.load(Ordering::SeqCst);
+        let completed = FINALIZERS.load(Ordering::SeqCst);
+        assert_eq!(resume_retained_class_dpc(owner), Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+        assert!(RETAINED_CLASS_DPCS.is_empty());
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), before);
+        assert_eq!(FINALIZERS.load(Ordering::SeqCst), completed);
+        assert_eq!(QUARANTINED.last().unwrap().1, activation);
+    }
+}
+
+#[test]
+fn retained_class_dpc_transfers_to_dma_gate_and_finishes_only_after_release() {
+    unsafe {
+        reset();
+        let hold = holder();
+        let owner = HostedDpcOwner(27);
+        let activation = activation(owner);
+        retain_class(activation, 214, Plan::ClassToDma);
+        assert_eq!(resume_retained_class_dpc(owner), Ok(Some(HostedDpcRootDispatchOutcome::Parked)));
+        assert!(RETAINED_CLASS_DPCS.is_empty());
+        assert_eq!(ACTIVE_DMA_GATE_DPCS.len(), 1);
+        assert_eq!(ACTIVE_DMA_GATE_DPCS[0].activation, activation);
+        assert_eq!(ACTIVE_DMA_GATE_DPCS[0].session.dma_gate_wait.as_ref().unwrap().cursor.sequence, 215);
+        assert_eq!(FINALIZERS.load(Ordering::SeqCst), 0);
+        let due = ACTIVE_DMA_GATE_DPCS[0].due_100ns;
+        assert_eq!(LAST_WAKE.load(Ordering::SeqCst), due);
+        assert_eq!(poll_active_dma_gate_dpcs(), 0);
+        NOW.store(due, Ordering::SeqCst);
+        assert_eq!(poll_active_dma_gate_dpcs(), 0);
+        assert_eq!(ACTIVE_DMA_GATE_DPCS[0].activation, activation);
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1);
+        assert_eq!(FINALIZERS.load(Ordering::SeqCst), 0);
+        assert_eq!(QUARANTINES.load(Ordering::SeqCst), 0);
+        drop(hold);
+        NOW.store(ACTIVE_DMA_GATE_DPCS[0].due_100ns, Ordering::SeqCst);
+        assert_eq!(poll_active_dma_gate_dpcs(), 1);
+        assert!(ACTIVE_DMA_GATE_DPCS.is_empty());
+        assert_eq!(poll_active_dma_gate_dpcs(), 0);
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
+        assert_eq!(DISPATCHES.load(Ordering::SeqCst), 2);
+        assert_eq!(FINALIZERS.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn retained_dma_dpc_transfers_to_class_without_a_second_activation() {
+    unsafe {
+        reset();
+        let hold = holder();
+        let owner = HostedDpcOwner(28);
+        let activation = activation(owner);
+        ACTIVE_DMA_GATE_DPCS.push(ActiveDmaGateDpc {
+            session: make_session(dma_step(217), Plan::DmaToClass),
+            activation, dispatch: DISPATCH, due_100ns: monotonic_time_100ns(),
+        });
+        drop(hold);
+        assert_eq!(poll_active_dma_gate_dpcs(), 0);
+        assert!(ACTIVE_DMA_GATE_DPCS.is_empty());
+        assert_eq!(RETAINED_CLASS_DPCS.len(), 1);
+        assert_eq!(RETAINED_CLASS_DPCS[0].activation, activation);
+        assert_eq!(RETAINED_CLASS_DPCS[0].session.deferred_class_step.as_ref().unwrap().cursor.sequence, 216);
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1);
+        assert_eq!(FINALIZERS.load(Ordering::SeqCst), 0);
+        assert_eq!(QUARANTINES.load(Ordering::SeqCst), 0);
+        assert_eq!(resume_retained_class_dpc(owner), Ok(Some(HostedDpcRootDispatchOutcome::Completed)));
+        assert!(RETAINED_CLASS_DPCS.is_empty());
+        assert!(resume_retained_class_dpc(owner).unwrap().is_none());
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
+        assert_eq!(DISPATCHES.load(Ordering::SeqCst), 2);
+        assert_eq!(FINALIZERS.load(Ordering::SeqCst), 1);
+    }
+}
+
+#[test]
+fn stale_dma_activation_quarantines_before_a_gate_wake() {
+    unsafe {
+        reset();
+        let hold = holder();
+        let activation = activation(HostedDpcOwner(29));
+        ACTIVE_DMA_GATE_DPCS.push(ActiveDmaGateDpc {
+            session: make_session(dma_step(218), Plan::Terminal),
+            activation, dispatch: DISPATCH, due_100ns: monotonic_time_100ns(),
+        });
+        OWNED.store(0, Ordering::SeqCst);
+        drop(hold);
+        assert_eq!(poll_active_dma_gate_dpcs(), 0);
+        assert!(ACTIVE_DMA_GATE_DPCS.is_empty());
+        assert_eq!(QUARANTINED.last().unwrap().1, activation);
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 0);
+        assert_eq!(FINALIZERS.load(Ordering::SeqCst), 0);
+    }
+}
+
+#[test]
+fn a_class_no_effect_permit_cannot_repark_a_different_service() {
+    unsafe {
+        reset();
+        let owner = HostedDpcOwner(30);
+        let activation = activation(owner);
+        retain_class(activation, 219, Plan::RefuseDifferent);
+        assert_eq!(resume_retained_class_dpc(owner), Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST));
+        assert!(RETAINED_CLASS_DPCS.is_empty());
+        assert!(ACTIVE_DMA_GATE_DPCS.is_empty());
+        assert_eq!(QUARANTINED.last().unwrap().1, activation);
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 1);
+        assert_eq!(DISPATCHES.load(Ordering::SeqCst), 0);
+        assert_eq!(FINALIZERS.load(Ordering::SeqCst), 0);
+    }
+}

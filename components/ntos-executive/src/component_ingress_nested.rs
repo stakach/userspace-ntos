@@ -1632,6 +1632,37 @@ fn pending_ticket_refusal_snapshot(
         u64::from(parent.child_work_retained), u64::from(parent.root_queued)])
 }
 
+/// Print the exact parent row observed by a sampled File-owner entry receipt. The ticket
+/// identifies the claimed scope even when its row has changed; only a matching row supplies
+/// phase, physical hold and Reply evidence. The caller owns the trace sampling.
+pub(crate) unsafe fn print_file_wait_retainer_ticket(ticket: NestedRestoreTicket) {
+    let row = (&*core::ptr::addr_of!(PARENTS))
+        .get(ticket.index).and_then(Option::as_ref);
+    let facts = pending_ticket_refusal_snapshot(ticket, row);
+    let exact = row.filter(|_| facts.is_some());
+    let identity = ticket.identity();
+    let route = identity.route();
+    let lane = identity.dispatch().lane();
+    let service = crate::driver_launch::with_service_continuations(|services| [
+        u64::from(services.awaiting(ticket)),
+        u64::from(services.intercepted(ticket)),
+        u64::from(services.drivable().any(|key| key == ticket)),
+        u64::from(services.drivable_tails().any(|key| key == ticket)),
+        u64::from(services.settled(ticket)),
+    ]);
+    // Match the refusal receipt's phase/restore/held/claimed/child/root-queued fields.
+    for word in [ticket.index as u64, ticket.generation, route.badge(), route.endpoint(),
+        route.identity().executor, u64::from(lane.index), lane.generation,
+        identity.dispatch().epoch(), identity.sequence(), u64::from(exact.is_some()),
+        exact.map_or(0, |row| row.reply),
+        facts.map_or(0, |facts| facts[0]), facts.map_or(0, |facts| facts[1]),
+        facts.map_or(0, |facts| facts[2]), facts.map_or(0, |facts| facts[3]),
+        facts.map_or(0, |facts| facts[4]), facts.map_or(0, |facts| facts[5]),
+        service[0], service[1], service[2], service[3], service[4]] {
+        print_str(b"/"); crate::print_u64(word);
+    }
+}
+
 /// A refused inner child restore can be ServiceAwait (no restore yet) or a retryable physical
 /// stage. Name the exact row and stage before assigning the next root wake cause.
 pub(crate) unsafe fn trace_pending_ticket_refusal(ticket: NestedRestoreTicket) {

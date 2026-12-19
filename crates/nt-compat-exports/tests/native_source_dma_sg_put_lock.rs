@@ -27,7 +27,7 @@ fn put_sg_preserves_copyback_and_releases_guard_before_provider_effects() {
     let claim_helpers = &source[claim_start..claim_start + claim_end];
     syn::parse_file(claim_helpers).expect("complete native claim and clear bodies");
     let helpers_start = source
-        .find("unsafe fn dma_reserve_sg_records(")
+        .find("unsafe fn dma_reserve_sg_records_under_gate(")
         .expect("short SG record transitions");
     let helpers_end = source[helpers_start..]
         .find("\nextern \"win64\" fn s_dma_allocate_adapter_channel(")
@@ -55,7 +55,16 @@ fn put_sg_preserves_copyback_and_releases_guard_before_provider_effects() {
         "fn s_dma_flush_adapter_buffers(",
         1,
     );
-    let fixture = format!("{PORTS}\n{copy}\n{flush}\n{claim_helpers}\n{helpers}\n{host_body}\n{CASES}");
+    let gate_start = source.find("    unsafe fn acquire_for_put_sg(")
+        .expect("native PutSG gate admission");
+    let gate_end = source[gate_start..].find("\n    }\n}\nconst HOSTED_DMA_RECORD_FLAG")
+        .map(|offset| gate_start + offset + "\n    }".len())
+        .expect("end of native PutSG gate admission");
+    let gate_method = &source[gate_start..gate_end];
+    syn::parse_str::<syn::ImplItemFn>(gate_method)
+        .expect("complete native PutSG gate admission body");
+    let ports = PORTS.replace("/* NATIVE_PUT_SG_GATE_ADMISSION */", gate_method);
+    let fixture = format!("{ports}\n{copy}\n{flush}\n{claim_helpers}\n{helpers}\n{host_body}\n{CASES}");
     let directory =
         std::env::temp_dir().join(format!("nt-native-dma-sg-put-lock-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -109,6 +118,20 @@ const HOSTED_SG_CONTEXT_CURRENT_VA: u64 = 0x18;
 const HOSTED_SG_CONTEXT_LENGTH: u64 = 0x20;
 const HOSTED_SG_CONTEXT_WRITE_TO_DEVICE: u64 = 0x28;
 static LOCKED: AtomicBool = AtomicBool::new(false);
+static GATE_BUSY_OBSERVED: AtomicBool = AtomicBool::new(false);
+static SERVICE_WAITS: AtomicUsize = AtomicUsize::new(0);
+static HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_NESTED_WALLED: AtomicU64 = AtomicU64::new(0);
+thread_local! { static CURRENT_THREAD_GUARD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static IRQ_CONTEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+thread_local! { static IRQ_DEPTH: std::cell::Cell<u8> = const { std::cell::Cell::new(0) }; }
+thread_local! { static IRQ_SEQUENCE: std::cell::Cell<u64> = const { std::cell::Cell::new(31) }; }
+thread_local! { static IRQ_KIND: std::cell::Cell<nt_hosted_runtime::HostedIrqDispatchKind> = const {
+    std::cell::Cell::new(nt_hosted_runtime::HostedIrqDispatchKind::InterruptService)
+}; }
+static REFUSE_GATE_SERVICE: AtomicBool = AtomicBool::new(false);
+static IRQ_PROTOCOL_FAULTS: AtomicUsize = AtomicUsize::new(0);
 static RETIRE_SUCCEEDS: AtomicBool = AtomicBool::new(false);
 static INVALIDATE_ON_LAST_ALIAS: AtomicBool = AtomicBool::new(false);
 static RETIRED_ALIASES: AtomicUsize = AtomicUsize::new(0);
@@ -122,15 +145,138 @@ static mut CONTEXT: [u64; 8] = [0; 8];
 static mut TOKEN: [u64; 4] = [0x4D41_5052_4547_3031, 1, 7, 0];
 static mut FSD_SHARED_VADDR: u64 = 0;
 
-struct HostedDmaAllocationGuard;
-impl HostedDmaAllocationGuard {
-    fn acquire() -> Self {
-        assert!(!LOCKED.swap(true, Ordering::AcqRel), "recursive spin guard");
-        Self
+const FSD_SERVICE_DMA_ADAPTER_LABEL: u64 = 19;
+const STATUS_SUCCESS: i32 = 0;
+struct FixtureGate;
+static HOSTED_DMA_ALLOCATION_GATE: FixtureGate = FixtureGate;
+mod nt_dma_manager {
+    pub mod allocation_gate {
+        pub struct AllocationWaiter;
+        impl AllocationWaiter { pub fn observed_epoch(&self) -> u64 { 0 } }
+        pub enum AllocationWaitAdmission {
+            Acquired(()),
+            Busy { waiter: AllocationWaiter, holder: u64 },
+            InvalidOwner,
+        }
     }
 }
+impl FixtureGate {
+    fn try_acquire_or_register(&self, _: u64) -> nt_dma_manager::allocation_gate::AllocationWaitAdmission {
+        use nt_dma_manager::allocation_gate::{AllocationWaitAdmission, AllocationWaiter};
+        if LOCKED.swap(true, Ordering::AcqRel) {
+            GATE_BUSY_OBSERVED.store(true, Ordering::Release);
+            AllocationWaitAdmission::Busy { waiter: AllocationWaiter, holder: 1 }
+        } else {
+            CURRENT_THREAD_GUARD.with(|held| assert!(!held.replace(true)));
+            AllocationWaitAdmission::Acquired(())
+        }
+    }
+}
+mod nt_hosted_runtime {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HostedIrqServiceKind { DmaGateWait }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HostedIrqDispatchKind {
+        InterruptService, DeferredProcedure, ProviderCallback, ClassServiceCallback, IrpDispatch,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HostedIrqLaneDirection { Dispatch, Service }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostedIrqArenaToken {
+        pub lane_generation: u64,
+        pub transaction: u64,
+        pub sequence: u64,
+        pub depth: u8,
+        pub direction: HostedIrqLaneDirection,
+    }
+    pub const HOSTED_IRQ_ARENA_ARGUMENT_CAP: usize = 12;
+    pub struct HostedIrqServiceCommand {
+        pub kind: HostedIrqServiceKind,
+        pub service_id: u64,
+        pub target_domain_id: u64,
+        pub target_domain_cookie: u64,
+        pub authority_cookie: u64,
+        pub grant: u64,
+        pub argument_count: u8,
+        pub arguments: [u64; HOSTED_IRQ_ARENA_ARGUMENT_CAP],
+    }
+    pub struct HostedIrqArenaResult {
+        pub status: i32,
+        pub faulted: bool,
+        pub value_count: u8,
+    }
+}
+const HOSTED_IRQ_LANE_KPCR_SEQUENCE_OFFSET: u64 = 0x50;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Identity { domain_id: u64, domain_cookie: u64, lane_generation: u64 }
+#[derive(Clone, Copy)]
+struct Transaction { transaction: u64 }
+#[derive(Clone, Copy)]
+struct DispatchPage { depth: u8 }
+struct Arena { control: (), dispatch: [DispatchPage; 2] }
+static IRQ_ARENA: Arena = Arena { control: (), dispatch: [DispatchPage { depth: 0 }, DispatchPage { depth: 1 }] };
+impl DispatchPage {
+    fn running_kind(&self, _: &(), identity: Identity, token: nt_hosted_runtime::HostedIrqArenaToken)
+        -> Result<nt_hosted_runtime::HostedIrqDispatchKind, ()> {
+        let expected = nt_hosted_runtime::HostedIrqArenaToken {
+            lane_generation: 17, transaction: 23, sequence: 31, depth: self.depth,
+            direction: nt_hosted_runtime::HostedIrqLaneDirection::Dispatch,
+        };
+        if identity != (Identity { domain_id: 7, domain_cookie: 11, lane_generation: 17 })
+            || token != expected
+        {
+            return Err(());
+        }
+        Ok(IRQ_KIND.with(|kind| kind.get()))
+    }
+}
+unsafe fn hosted_irq_lane_context() -> Option<(&'static Arena, Identity, Transaction, u8, u64)> {
+    IRQ_CONTEXT.with(|active| active.get().then_some((&IRQ_ARENA, Identity {
+        domain_id: 7, domain_cookie: 11, lane_generation: 17,
+    }, Transaction { transaction: 23 }, IRQ_DEPTH.with(|depth| depth.get()), 13)))
+}
+unsafe fn hosted_irq_lane_gs_read(offset: u64) -> u64 {
+    assert_eq!(offset, HOSTED_IRQ_LANE_KPCR_SEQUENCE_OFFSET);
+    IRQ_SEQUENCE.with(|sequence| sequence.get())
+}
+fn hosted_irq_lane_protocol_fault(_: u64) -> ! {
+    IRQ_PROTOCOL_FAULTS.fetch_add(1, Ordering::SeqCst);
+    panic!("IRQ gate protocol fault")
+}
+unsafe fn hosted_irq_lane_service(
+    command: nt_hosted_runtime::HostedIrqServiceCommand,
+) -> nt_hosted_runtime::HostedIrqArenaResult {
+    assert_eq!(command.kind, nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait);
+    assert_eq!((command.service_id, command.target_domain_id,
+        command.target_domain_cookie, command.authority_cookie, command.grant,
+        command.argument_count), (19, 7, 11, 0, 13, 4));
+    assert_eq!((command.arguments[1], command.arguments[2]), (7, 11));
+    assert!(matches!(command.arguments[0], 1 | 2));
+    SERVICE_WAITS.fetch_add(1, Ordering::SeqCst);
+    assert!(!REFUSE_GATE_SERVICE.load(Ordering::Acquire), "unsupported gate wait reached broker");
+    while LOCKED.load(Ordering::Acquire) { std::thread::yield_now(); }
+    nt_hosted_runtime::HostedIrqArenaResult { status: 0, faulted: false, value_count: 0 }
+}
+struct HostedDmaAllocationGuard { _lease: () }
+impl HostedDmaAllocationGuard {
+    fn stamp() -> u64 { 1 }
+    fn acquire() -> Self {
+        if LOCKED.load(Ordering::Acquire) {
+            GATE_BUSY_OBSERVED.store(true, Ordering::Release);
+        }
+        assert!(!LOCKED.swap(true, Ordering::AcqRel), "recursive spin guard");
+        CURRENT_THREAD_GUARD.with(|held| {
+            assert!(!held.replace(true), "recursive guard on the current lane");
+        });
+        Self { _lease: () }
+    }
+    /* NATIVE_PUT_SG_GATE_ADMISSION */
+}
 impl Drop for HostedDmaAllocationGuard {
-    fn drop(&mut self) { LOCKED.store(false, Ordering::Release); }
+    fn drop(&mut self) {
+        CURRENT_THREAD_GUARD.with(|held| held.set(false));
+        LOCKED.store(false, Ordering::Release);
+    }
 }
 fn token() -> u64 { core::ptr::addr_of!(TOKEN) as u64 }
 struct HostedDmaAdapterMetadata { adapter_id: u64 }
@@ -155,7 +301,7 @@ impl FixtureDmaRecord {
 }
 unsafe fn dma_shared_record(record: u64) -> FixtureDmaRecord { FixtureDmaRecord(record) }
 unsafe fn begin_dma_allocation_record(record: u64) {
-    assert!(LOCKED.load(Ordering::Acquire), "begin without allocation guard");
+    assert!(CURRENT_THREAD_GUARD.with(|held| held.get()), "begin without allocation guard");
     let previous = dma_record_load(record, SH_DMA_ALLOC_RECORD_LEN);
     dma_record_store(record, SH_DMA_ALLOC_RECORD_LEN, DMA_RECORD_RESERVED);
     if previous != DMA_RECORD_RESERVED {
@@ -163,14 +309,14 @@ unsafe fn begin_dma_allocation_record(record: u64) {
     }
 }
 unsafe fn begin_dma_record_retirement(record: u64, epoch: u64) {
-    assert!(LOCKED.load(Ordering::Acquire), "retirement without allocation guard");
+    assert!(CURRENT_THREAD_GUARD.with(|held| held.get()), "retirement without allocation guard");
     assert_ne!(epoch, 0);
     assert_eq!(dma_shared_record(record).retirement_epoch(), 0);
     begin_dma_allocation_record(record);
     dma_record_store(record, SH_DMA_ALLOC_RECORD_RETIREMENT_EPOCH, epoch);
 }
 unsafe fn clear_dma_allocation_record(record: u64) {
-    assert!(LOCKED.load(Ordering::Acquire), "clear without allocation guard");
+    assert!(CURRENT_THREAD_GUARD.with(|held| held.get()), "clear without allocation guard");
     for offset in [SH_DMA_ALLOC_RECORD_LOGICAL, SH_DMA_ALLOC_RECORD_LEN,
         SH_DMA_ALLOC_RECORD_VA, SH_DMA_ALLOC_RECORD_KIND, SH_DMA_ALLOC_RECORD_SOURCE_VA,
         SH_DMA_ALLOC_RECORD_MAP_REGISTER, SH_DMA_ALLOC_RECORD_ADAPTER_ID,
@@ -183,13 +329,13 @@ unsafe fn first_free_dma_allocation_record(sh: u64) -> Option<u64> {
         .find(|&record| dma_record_load(record, SH_DMA_ALLOC_RECORD_LEN) == 0)
 }
 unsafe fn dma_query_sg_members(adapter: u64, list: u64) -> Option<(u64, u64)> {
-    assert!(!LOCKED.load(Ordering::Acquire), "provider query under spin guard");
+    assert!(!CURRENT_THREAD_GUARD.with(|held| held.get()), "provider query under spin guard");
     assert_eq!((adapter, list), (7, 11));
     QUERIES.fetch_add(1, Ordering::Relaxed);
     Some((token(), core::ptr::addr_of!(CONTEXT) as u64))
 }
 unsafe fn dma_retire_sg_list(adapter: u64, list: u64) -> bool {
-    assert!(!LOCKED.load(Ordering::Acquire), "provider retirement under spin guard");
+    assert!(!CURRENT_THREAD_GUARD.with(|held| held.get()), "provider retirement under spin guard");
     assert_eq!((adapter, list), (7, 11));
     let old = dma_allocation_record(FSD_SHARED_VADDR, 0).unwrap();
     assert_eq!(dma_record_load(old, SH_DMA_ALLOC_RECORD_LEN), DMA_RECORD_RESERVED,
@@ -228,6 +374,18 @@ struct FixtureMemory {
 
 fn reset_with(kind: u64, write_to_device: u8) -> FixtureMemory {
     LOCKED.store(false, Ordering::Release);
+    GATE_BUSY_OBSERVED.store(false, Ordering::Release);
+    SERVICE_WAITS.store(0, Ordering::Release);
+    HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.store(0, Ordering::Relaxed);
+    HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.store(0, Ordering::Relaxed);
+    HOSTED_DMA_GATE_WAIT_NESTED_WALLED.store(0, Ordering::Relaxed);
+    CURRENT_THREAD_GUARD.with(|held| held.set(false));
+    IRQ_CONTEXT.with(|active| active.set(false));
+    IRQ_KIND.with(|kind| kind.set(nt_hosted_runtime::HostedIrqDispatchKind::InterruptService));
+    IRQ_DEPTH.with(|depth| depth.set(0));
+    IRQ_SEQUENCE.with(|sequence| sequence.set(31));
+    IRQ_PROTOCOL_FAULTS.store(0, Ordering::Relaxed);
+    REFUSE_GATE_SERVICE.store(false, Ordering::Relaxed);
     RETIRE_SUCCEEDS.store(false, Ordering::Release);
     INVALIDATE_ON_LAST_ALIAS.store(false, Ordering::Release);
     RETIRED_ALIASES.store(0, Ordering::Relaxed);
@@ -269,6 +427,106 @@ fn reset_with(kind: u64, write_to_device: u8) -> FixtureMemory {
 
 fn reset() -> FixtureMemory {
     reset_with(HOSTED_DMA_RECORD_KIND_MAP_TRANSFER, 1)
+}
+
+#[test]
+fn contended_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
+    assert_contended_put_sg(nt_hosted_runtime::HostedIrqDispatchKind::InterruptService);
+}
+
+#[test]
+fn contended_dpc_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
+    assert_contended_put_sg(nt_hosted_runtime::HostedIrqDispatchKind::DeferredProcedure);
+}
+
+fn assert_contended_put_sg(kind: nt_hosted_runtime::HostedIrqDispatchKind) {
+    let _memory = reset();
+    RETIRE_SUCCEEDS.store(true, Ordering::Release);
+    // A different map-transfer lane holds the shared-record gate. The IRQ callback
+    // may query its exact SG graph but must neither spin forever nor return void
+    // before its local reservation and root retirement are complete.
+    LOCKED.store(true, Ordering::Release);
+    let worker = std::thread::spawn(move || {
+        IRQ_CONTEXT.with(|active| active.set(true));
+        IRQ_KIND.with(|actual| actual.set(kind));
+        s_dma_put_scatter_gather_list(7, 11, 0)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while QUERIES.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(QUERIES.load(Ordering::Acquire), 1, "the exact SG query must enter");
+    while !GATE_BUSY_OBSERVED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert!(GATE_BUSY_OBSERVED.load(Ordering::Acquire), "PutSG must observe the busy local gate");
+    while SERVICE_WAITS.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+        std::thread::yield_now();
+    }
+    assert_eq!(SERVICE_WAITS.load(Ordering::Acquire), 1,
+        "one entered IRQ callback must publish a no-effect gate wait");
+    assert_eq!(HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.load(Ordering::Relaxed), 1);
+    assert_eq!(HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.load(Ordering::Relaxed), 0);
+    assert_eq!(RETIRES.load(Ordering::Acquire), 0, "no root effect before gate admission");
+    assert!(!worker.is_finished(), "void PutSG cannot lose the SG owner on Busy");
+    LOCKED.store(false, Ordering::Release);
+    worker.join().expect("the retained IRQ callback must complete after gate release");
+    assert_eq!(HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.load(Ordering::Relaxed), 1,
+        "worker admission is counted only after the gate CAS succeeds");
+    assert_eq!(RETIRES.load(Ordering::Acquire), 1, "root SG retirement enters exactly once");
+    assert_eq!(HOSTED_DMA_RECORD_CLEARED_COUNT.load(Ordering::Acquire), 1);
+    let row = unsafe { dma_allocation_record(FSD_SHARED_VADDR, 0).unwrap() };
+    assert_eq!(unsafe { dma_record_load(row, SH_DMA_ALLOC_RECORD_LEN) }, 0);
+}
+
+fn assert_busy_dispatch_walls_without_gate_service(
+    kind: nt_hosted_runtime::HostedIrqDispatchKind, depth: u8, sequence: u64,
+) {
+    let _memory = reset();
+    LOCKED.store(true, Ordering::Release);
+    REFUSE_GATE_SERVICE.store(true, Ordering::Release);
+    IRQ_CONTEXT.with(|active| active.set(true));
+    IRQ_KIND.with(|actual| actual.set(kind));
+    IRQ_DEPTH.with(|actual| actual.set(depth));
+    IRQ_SEQUENCE.with(|actual| actual.set(sequence));
+
+    // Invoke the actual Rust admission helper so the fixture can observe the nonreturning
+    // worker wall as an unwind. Sending a DmaGateWait to the stub broker instead also
+    // unwinds, making the historical failure deterministic without hanging on a busy gate.
+    let result = std::panic::catch_unwind(|| unsafe {
+        HostedDmaAllocationGuard::acquire_for_put_sg(7, 11, 1)
+    });
+    assert!(result.is_err());
+    assert!(GATE_BUSY_OBSERVED.load(Ordering::Acquire));
+    assert_eq!(SERVICE_WAITS.load(Ordering::Acquire), 0,
+        "nested or stale dispatch {kind:?} at depth {depth} must not send a gate wait");
+    assert_eq!(IRQ_PROTOCOL_FAULTS.load(Ordering::Acquire), 1);
+    assert_eq!(HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.load(Ordering::Relaxed), 0);
+    assert_eq!(HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.load(Ordering::Relaxed), 0);
+    assert_eq!(RETIRES.load(Ordering::Acquire), 0);
+    assert!(LOCKED.load(Ordering::Acquire), "the contender must preserve the original holder");
+}
+
+#[test]
+fn freshly_entered_cross_lane_nested_dispatch_at_depth_zero_keeps_the_native_wall() {
+    use nt_hosted_runtime::HostedIrqDispatchKind::*;
+    for kind in [ProviderCallback, ClassServiceCallback, IrpDispatch] {
+        assert_busy_dispatch_walls_without_gate_service(kind, 0, 31);
+    }
+}
+
+#[test]
+fn same_lane_nested_dispatch_at_depth_one_keeps_the_native_wall() {
+    assert_busy_dispatch_walls_without_gate_service(
+        nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback, 1, 31,
+    );
+}
+
+#[test]
+fn stale_depth_zero_dispatch_sequence_cannot_publish_a_gate_wait() {
+    assert_busy_dispatch_walls_without_gate_service(
+        nt_hosted_runtime::HostedIrqDispatchKind::InterruptService, 0, 32,
+    );
 }
 
 #[test]
