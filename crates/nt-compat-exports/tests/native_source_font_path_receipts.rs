@@ -112,6 +112,63 @@ fn font_receipts_observe_actual_owned_boundaries() {
 }
 
 #[test]
+fn font_set_receipts_observe_complete_upload_and_actual_local_return() {
+    let transfers = std::fs::read_to_string(executive("driver_registry_value_transfers.rs")).unwrap();
+    let commit = between(&transfers, "fn commit(", "\n/// Copy a complete upload");
+    ordered(
+        commit,
+        &[
+            "index(caller, handle, token, total)",
+            "complete_data()?",
+            "swap_remove(index)",
+            "font_path_receipt::root_set_complete(",
+            "driver_registry_operations::set_value(",
+        ],
+    );
+    let deferred = std::fs::read_to_string(executive("win32k_registry_deferred_value.rs")).unwrap();
+    ordered(
+        &deferred,
+        &[
+            "driver_registry_handle_slot(",
+            "snapshot_complete(",
+            "font_path_receipt::root_set_complete(",
+            "ProviderValueMutation::Set {",
+            "submit_provider_edit(",
+            "retire_completed(",
+        ],
+    );
+    let win32k = std::fs::read_to_string(executive("win32k_subsystem.rs")).unwrap();
+    let local = between(&win32k, "fn s_zw_set_value_key(", "\n}");
+    ordered(
+        local,
+        &[
+            "read_unicode_string_utf8(",
+            "WIN32K_REGISTRY_OP_BEGIN_SET_VALUE",
+            "WIN32K_REGISTRY_OP_APPEND_SET_VALUE",
+            "WIN32K_REGISTRY_OP_COMMIT_SET_VALUE",
+            "font_path_receipt::local_set_result(&name, value_type, data_size, status)",
+        ],
+    );
+    assert_eq!(local.matches("read_unicode_string_utf8(").count(), 1);
+    assert_eq!(local.matches("font_path_receipt::local_set_result(").count(), 1);
+
+    let receipt = std::fs::read_to_string(executive("win32k_subsystem/font_path_receipt.rs")).unwrap();
+    assert!(receipt.contains("const LIMIT: u64 = 3;"));
+    let root = between(&receipt, "fn root_set_complete(", "\n}");
+    let local = between(&receipt, "fn local_set_result(", "\n}");
+    assert!(root.contains("is_fonts_registry_key("));
+    assert!(root.contains("claim(&ROOT_SET)"));
+    assert!(root.contains("font_set_filename("));
+    assert!(local.contains("is_likely_font_set_name("));
+    assert!(local.contains("claim(&LOCAL_SET)"));
+    for receipt in [root, local] {
+        assert!(!receipt.contains("from_raw_parts"));
+        assert!(!receipt.contains("read_volatile"));
+        assert!(!receipt.contains("driver_registry_handle_slot("));
+    }
+}
+
+#[test]
 fn bounded_font_fields_execute_actual_diagnostic_helpers() {
     // Keep the pure field selectors/parser in a small shared module. Compile
     // its actual body, not a copied model, without hosting the native PE image.
@@ -162,7 +219,7 @@ fn bounded_font_fields_execute_actual_diagnostic_helpers() {
 }
 
 const CASES: &str = r#"
-use fields::{is_fonts_registry_key, is_systemroot_fonts_path, full_value_fields, is_likely_font_value, sample_utf16_le};
+use fields::{is_fonts_registry_key, is_systemroot_fonts_path, full_value_fields, is_likely_font_value, sample_utf16_le, is_likely_font_set_name, font_set_filename};
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().collect() }
 fn le(units: &[u16]) -> Vec<u8> { units.iter().flat_map(|v| v.to_le_bytes()).collect() }
@@ -255,6 +312,41 @@ fn local_candidate_selection_uses_counted_truetype_title_and_string_type() {
     let mut odd = title;
     odd.push(0);
     assert!(!is_likely_font_value(1, &odd));
+}
+
+#[test]
+fn local_set_candidate_uses_captured_utf8_title_and_string_type() {
+    for title in ["FreeSans (TrueType)", "freesans (TRUETYPE)", "Font ß (TrueType)"] {
+        assert!(is_likely_font_set_name(1, title.as_bytes()));
+        assert!(!is_likely_font_set_name(2, title.as_bytes()));
+    }
+    for title in ["FreeSans", " (TrueType)", "FreeSans (TrueType)X", "FreeSans (TrueType)\0", "Font\0 (TrueType)"] {
+        assert!(!is_likely_font_set_name(1, title.as_bytes()));
+    }
+    assert!(!is_likely_font_set_name(1, b"\xff (TrueType)"));
+}
+
+#[test]
+fn root_set_filename_display_requires_complete_clean_bounded_filename() {
+    for file in ["FreeSans.ttf", "UPPER.TTC", "Font Name.otf", "Font.otc", "Font.fon", "Font.fnt"] {
+        let mut units = wide(file);
+        units.push(0);
+        let data = le(&units);
+        assert_eq!(font_set_filename(&data), Some(data.as_slice()));
+    }
+    for units in [
+        vec![], vec![0], wide("Font.ttf"),
+        wide("Font.ttf\0tail\0"), wide("Font.ttf\x04\0"),
+        wide("Font\x04.ttf\0"), wide("Font.ttf.exe\0"),
+        wide("Folder\\Font.ttf\0"), wide("C:Font.ttf\0"),
+        wide("Font?.ttf\0"), vec![0xd800, 0x002e, 0x0074, 0x0074, 0x0066, 0],
+        wide(&format!("{}.ttf\0", "F".repeat(260))),
+    ] {
+        assert!(font_set_filename(&le(&units)).is_none());
+    }
+    let mut odd = le(&wide("Font.ttf\0"));
+    odd.push(0);
+    assert!(font_set_filename(&odd).is_none());
 }
 
 #[test]
