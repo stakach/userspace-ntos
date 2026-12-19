@@ -148,11 +148,12 @@ pub(crate) unsafe fn commit(
         .upload
         .complete_data()?;
     let row = (&mut *core::ptr::addr_of_mut!(TRANSFERS)).swap_remove(index);
-    let data = row.upload.complete_data()?;
-    crate::win32k_subsystem::font_path_receipt::root_set_complete(
-        false, row.target, row.caller, row.token, &row.name, row.value_type, data,
-    );
-    driver_registry_operations::set_value(row.target, &row.name, row.value_type, data)
+    driver_registry_operations::set_value(
+        row.target,
+        &row.name,
+        row.value_type,
+        row.upload.complete_data()?,
+    )
 }
 
 /// Copy a complete upload for deferred admission without consuming its retryable source row.
