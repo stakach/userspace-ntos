@@ -66,7 +66,6 @@ static mut DRIVEN: Vec<u64> = Vec::new();
 static mut PUBLISHED: Option<IrpId> = None;
 static mut NATIVE_READY: Option<IrpId> = None;
 fn monotonic_time_100ns() -> u64 { CLOCK.load(Ordering::Relaxed) }
-fn section_map_read_clock() -> Option<u64> { Some(monotonic_time_100ns()) }
 mod allocator { pub fn enter_durable() {} }
 mod completion_retry { pub fn row_deadline(deadline: u64) -> u64 { deadline } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] struct IrpId(u64);
@@ -85,16 +84,12 @@ const PAGE: usize = 3;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase { ReadPending(IrpId), QueryPending(IrpId), ReplyEntered, Indeterminate, Done }
 enum SectionMapPhase { PendingReadWait, PendingQueryWait, ReplyAckWait, Unattributed }
-struct ReadTrace {
-    last_selected_tsc: Option<u64>, first_post_publication_selection_tsc: Option<u64>,
-}
 struct ExecNtHandler;
 struct Work {
     phase: Phase, token: u64, retry_at: u64, read: Option<PendingSectionPageReadId>,
     ready_probe: Option<PendingSectionPageReadId>,
     published_probe: Option<PendingSectionPageReadId>,
     prepared: Option<Prepared>, lease: Option<u64>, page: usize,
-    read_trace: Option<ReadTrace>,
 }
 impl Work { fn sample_enter(&mut self, _: SectionMapPhase) {} }
 struct Reads;
@@ -118,9 +113,6 @@ mod driver_launch {
             LOOKUPS.fetch_add(1, Ordering::Relaxed);
             (unsafe { PUBLISHED } == Some(irp)).then_some(())
         }
-        pub fn paging_read_published_at(&self, irp: IrpId) -> Option<u64> {
-            (unsafe { PUBLISHED } == Some(irp)).then_some(EARLY)
-        }
     }
     pub fn io_manager_mut() -> Io { Io }
     pub unsafe fn nested_file_irp_completion_ready_exact(irp: u64) -> bool {
@@ -131,8 +123,7 @@ mod driver_launch {
 fn work(token: u64, read: u64, irp: IrpId) -> Work {
     Work { token, phase: Phase::ReadPending(irp), retry_at: FALLBACK,
         read: Some(read), ready_probe: None, published_probe: None,
-        prepared: Some(Prepared { section: SECTION }), lease: Some(LEASE), page: PAGE,
-        read_trace: None }
+        prepared: Some(Prepared { section: SECTION }), lease: Some(LEASE), page: PAGE }
 }
 unsafe fn advance(_: &mut ExecNtHandler, work: &mut Work) {
     (&mut *core::ptr::addr_of_mut!(DRIVEN)).push(work.token);
