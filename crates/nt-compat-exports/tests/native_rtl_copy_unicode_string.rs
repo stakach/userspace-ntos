@@ -7,6 +7,10 @@ use nt_kernel_abi::UnicodeString;
 
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const WIN32K: &str = include_str!("../../../components/ntos-executive/src/win32k_subsystem.rs");
+const WDF: &str = include_str!("../../../components/driver-host-wdf/src/main.rs");
+const WDFHW: &str = include_str!("../../../components/driver-host-wdfhw/src/main.rs");
+const LOADERCOMPAT: &str = include_str!("../../../components/driver-host-loadercompat/src/main.rs");
+const KMDF: &str = include_str!("../../nt-wdf-kmdf/src/lib.rs");
 const RTL: &str = include_str!("../src/rtl.rs");
 
 fn item<'a>(source: &'a str, marker: &str) -> &'a str {
@@ -46,6 +50,31 @@ fn actual_hosted_copy_imports_preserve_counted_destination_contract() {
     // The ARM64 host compiler cannot express win64; the function bodies are unchanged.
     let driver_copy = item(DRIVER, marker).replacen("extern \"win64\"", "extern \"C\"", 1);
     let win32k_copy = item(WIN32K, marker).replacen("extern \"win64\"", "extern \"C\"", 1);
+    let mut standalone_wrappers = String::new();
+    for (module, source) in [
+        ("wdf", WDF),
+        ("wdfhw", WDFHW),
+        ("loadercompat", LOADERCOMPAT),
+        ("kmdf", KMDF),
+    ] {
+        assert!(
+            source.contains("\"RtlCopyUnicodeString\" => ntos_rtl_copy_unicode_string as usize as u64"),
+            "exercise the bound {module} import"
+        );
+        let copy = item(source, "extern \"win64\" fn ntos_rtl_copy_unicode_string(")
+            .replacen("extern \"win64\"", "extern \"C\"", 1);
+        use std::fmt::Write;
+        writeln!(
+            standalone_wrappers,
+            "mod {module} {{
+                use crate::nt_compat_exports;
+                {copy}
+                pub(super) fn copy(dst: *mut u8, src: *const u8) {{
+                    ntos_rtl_copy_unicode_string(dst, src);
+                }}
+            }}"
+        ).unwrap();
+    }
     let shared_copy = item(RTL, "pub unsafe fn copy_unicode_string_native(");
     let fixture = format!(
         "const ABI_BYTES: usize = {};\n\
@@ -66,7 +95,7 @@ fn actual_hosted_copy_imports_preserve_counted_destination_contract() {
              pub(super) fn copy(dst: *mut u8, src: *const u8) {{\n\
                  s_rtl_copy_unicode_string(dst, src);\n\
              }}\n\
-         }}\n{CASES}\n",
+         }}\n{standalone_wrappers}\n{CASES}\n",
         size_of::<UnicodeString>(),
         offset_of!(UnicodeString, length),
         offset_of!(UnicodeString, maximum_length),
@@ -163,6 +192,48 @@ macro_rules! copy_contract {
                 assert_length_only(previous, dst, 0);
                 assert_eq!(storage, [SENTINEL, 0, SENTINEL, SENTINEL, SENTINEL, SENTINEL]);
                 assert_eq!(src_storage, [SENTINEL]);
+            }
+
+            #[test]
+            fn empty_wdf_registry_path_preserves_the_private_destination_buffer() {
+                // The real KMDF Fx stub supplies its own 0x208-byte destination
+                // buffer, while the WDF hosts pass an all-zero source descriptor.
+                let src = [0u8; ABI_BYTES];
+                let mut storage = [SENTINEL; 0x208 / 2 + 2];
+                let previous = descriptor(0, 0x208, storage[1..].as_mut_ptr());
+                let mut dst = previous;
+                $copy(dst.as_mut_ptr(), src.as_ptr());
+                assert_eq!(dst, previous, "an empty source must not replace the driver's buffer");
+                let mut expected = [SENTINEL; 0x208 / 2 + 2];
+                expected[1] = 0;
+                assert_eq!(storage, expected, "empty non-null descriptor must write one terminator");
+                assert_eq!(src, [0u8; ABI_BYTES]);
+            }
+
+            #[test]
+            fn loadercompat_registry_path_copies_into_the_private_destination_buffer() {
+                // The loadercompat host supplies a real counted service RegistryPath.
+                let path: Vec<u16> =
+                    r"\Registry\Machine\System\CurrentControlSet\Services\KmdfLoaderCompatTest"
+                        .encode_utf16().collect();
+                let mut source_storage = path.clone();
+                source_storage.push(0);
+                let length = (path.len() * 2) as u16;
+                let src = descriptor(length, length + 2, source_storage.as_ptr());
+                let mut storage = [SENTINEL; 0x208 / 2 + 2];
+                let previous = descriptor(0, 0x208, storage[1..].as_mut_ptr());
+                let mut dst = previous;
+                $copy(dst.as_mut_ptr(), src.as_ptr());
+                assert_length_only(previous, dst, length);
+                let mut expected_source = path.clone();
+                expected_source.push(0);
+                assert_eq!(source_storage, expected_source);
+                assert_eq!(src, descriptor(length, length + 2, source_storage.as_ptr()));
+                source_storage.fill(0x1111);
+                let mut expected = [SENTINEL; 0x208 / 2 + 2];
+                expected[1..1 + path.len()].copy_from_slice(&path);
+                expected[1 + path.len()] = 0;
+                assert_eq!(storage, expected, "the driver must own its copied RegistryPath");
             }
 
             #[test]
@@ -265,4 +336,8 @@ macro_rules! copy_contract {
 
 copy_contract!(hosted_driver, driver::copy);
 copy_contract!(hosted_win32k, win32k::copy);
+copy_contract!(standalone_wdf, wdf::copy);
+copy_contract!(standalone_wdfhw, wdfhw::copy);
+copy_contract!(standalone_loadercompat, loadercompat::copy);
+copy_contract!(standalone_kmdf, kmdf::copy);
 "#;
