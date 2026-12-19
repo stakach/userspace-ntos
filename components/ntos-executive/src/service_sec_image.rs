@@ -9259,6 +9259,7 @@ unsafe fn prepare_service_receive(
         match component_resume::prepare_receive(handler) {
             component_resume::ReceivePreparation::Ready => {
                 crate::section_pagein_work::refresh_published_read_wake();
+                crate::provider_section_map_work::refresh_published_read_wake();
                 return arm_root_receive(handler, ReceiveArm::Idle);
             }
             component_resume::ReceivePreparation::PendingDelivery => {
