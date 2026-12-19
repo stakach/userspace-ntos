@@ -81,7 +81,6 @@ impl PagingReadWatches {
     }
 }
 
-#[cfg(test)]
 impl<P> crate::IoManager<P> {
     /// Read the sampled publication timestamp without pumping providers.
     pub fn paging_read_published_at(&self, irp: IrpId) -> Option<u64> {

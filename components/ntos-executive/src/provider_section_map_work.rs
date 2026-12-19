@@ -11,6 +11,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
 use nt_io_manager::{
     DeviceId, ExternalDispatchResult, FileId, InformationParameters, IoParameters, IrpId,
+    PagingReadCompletionTiming,
 };
 use nt_memory_manager::data_section::{
     plan_data_section_read_window, DataSectionReadWindow, DATA_PAGE_SIZE, STATUS_IO_DEVICE_ERROR,
@@ -86,6 +87,10 @@ struct Work {
 struct ReadTrace {
     ordinal: u64,
     started_tsc: u64,
+    last_selected_tsc: Option<u64>,
+    first_post_publication_selection_tsc: Option<u64>,
+    consumed_tsc: Option<u64>,
+    completion: Option<PagingReadCompletionTiming>,
 }
 
 static mut WORK: Vec<Option<Work>> = Vec::new();
@@ -160,7 +165,15 @@ fn next_read_trace() -> Option<ReadTrace> {
     (ordinal <= 64 || ordinal.is_power_of_two()).then(|| ReadTrace {
         ordinal,
         started_tsc: driver_launch::read_ordered_tsc(),
+        last_selected_tsc: None,
+        first_post_publication_selection_tsc: None,
+        consumed_tsc: None,
+        completion: None,
     })
+}
+
+fn section_map_read_clock() -> Option<u64> {
+    Some(driver_launch::read_ordered_tsc())
 }
 
 fn trace_read(work: &Work, stage: &[u8], irp: u64, status: u32) {
@@ -168,21 +181,33 @@ fn trace_read(work: &Work, stage: &[u8], irp: u64, status: u32) {
     let Some(prepared) = work.prepared else { return; };
     let Some(plan) = work.plan else { return; };
     let Some(capture) = work.capture.as_ref() else { return; };
-    print_str(b"[section-map-read] stage="); print_str(stage);
-    print_str(b" ordinal="); print_u64(trace.ordinal);
-    print_str(b" token="); print_u64(work.token);
-    print_str(b" section-index="); print_u64(prepared.section.index() as u64);
-    print_str(b" lease="); print_u64(work.lease.map_or(0, |lease| lease.value()));
-    print_str(b" device="); print_u64(capture.device_id());
-    print_str(b" file="); print_u64(capture.file_id());
-    print_str(b" page="); print_u64(work.page as u64);
-    print_str(b" offset="); print_u64(plan.offset());
-    print_str(b" length="); print_u64(plan.length() as u64);
-    print_str(b" irp="); print_u64(irp);
-    print_str(b" status=0x"); print_hex(status);
-    print_str(b" start-tsc="); print_u64(trace.started_tsc);
-    print_str(b" now-tsc="); print_u64(driver_launch::read_ordered_tsc());
-    print_str(b"\n");
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<2048>::new();
+    let _ = write!(record,
+        "[section-map-read] stage={} ordinal={} token={} section-index={} lease={} device={} file={} page={} offset={} length={} irp={} status=0x{:08x} start-tsc={} now-tsc={}",
+        core::str::from_utf8(stage).unwrap_or("invalid-stage"), trace.ordinal, work.token,
+        prepared.section.index(), work.lease.map_or(0, |lease| lease.value()),
+        capture.device_id(), capture.file_id(), work.page, plan.offset(), plan.length(),
+        irp, status, trace.started_tsc, driver_launch::read_ordered_tsc());
+    if stage == b"acknowledged" {
+        let _ = write!(record,
+            " route={:?} dispatch={:?} reply={} read={:?} section={:?} last-selected-tsc={:?} first-post-publication-selection-tsc={:?} consumed-tsc={:?}",
+            work.route, work.dispatch, work.reply, work.read, prepared.section,
+            trace.last_selected_tsc, trace.first_post_publication_selection_tsc,
+            trace.consumed_tsc);
+        if let Some(completion) = trace.completion {
+            let _ = write!(record, " timing=watch published-tsc={:?} backend-acknowledged-tsc={:?}",
+                completion.published_at, completion.backend_acknowledged_at);
+        } else {
+            let _ = write!(record, " timing=missing");
+        }
+    } else if matches!(stage, b"inline-terminal" | b"inline-retired") {
+        let _ = write!(record, " timing=inline");
+    }
+    let _ = writeln!(record);
+    sel4_rt::print_record(if record.overflowed() {
+        b"[section-map-read] record-truncated\n"
+    } else { record.bytes() });
 }
 
 pub(crate) unsafe fn submit(
@@ -613,15 +638,28 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                 let capture = work.capture.as_ref().unwrap();
                 work.read_trace = next_read_trace();
                 // IoPageRead: paging I/O never moves the File's CurrentByteOffset.
-                let result = driver_launch::io_manager_mut().build_and_dispatch_paging_to_device(
-                    nt_types::ClientId(driver_launch::IO_MANAGER_COMPONENT_ID),
-                    DeviceId(capture.device_id()),
-                    FileId(capture.file_id()),
-                    0,
-                    nt_io_manager::irp_request_flags::PagingTransfer::Read,
-                    plan.offset(),
-                    &mut output,
-                );
+                let io = driver_launch::io_manager_mut();
+                let result = if work.read_trace.is_some() {
+                    io.build_and_dispatch_timed_paging_read(
+                        nt_types::ClientId(driver_launch::IO_MANAGER_COMPONENT_ID),
+                        DeviceId(capture.device_id()),
+                        FileId(capture.file_id()),
+                        0,
+                        plan.offset(),
+                        &mut output,
+                        section_map_read_clock,
+                    )
+                } else {
+                    io.build_and_dispatch_paging_to_device(
+                        nt_types::ClientId(driver_launch::IO_MANAGER_COMPONENT_ID),
+                        DeviceId(capture.device_id()),
+                        FileId(capture.file_id()),
+                        0,
+                        nt_io_manager::irp_request_flags::PagingTransfer::Read,
+                        plan.offset(),
+                        &mut output,
+                    )
+                };
                 match result {
                     Ok(ExternalDispatchResult::Completed {
                         status,
@@ -716,6 +754,9 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                 trace_read(work, b"terminal-mismatch", irp.raw(), done.status);
                 return;
             }
+            if let Some(trace) = &mut work.read_trace {
+                trace.consumed_tsc = section_map_read_clock();
+            }
             trace_read(work, b"terminal", irp.raw(), done.status);
             work.phase = if (&*core::ptr::addr_of!(READS))
                 .failure(work.read.unwrap(), irp.raw())
@@ -769,10 +810,15 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
         }
         Phase::ReadAck(irp) => {
             work.phase = Phase::Indeterminate;
-            match completion_retry::step_status(
-                driver_launch::io_manager_mut().acknowledge_completed_irp_strict(irp),
-            ) {
-                CompletionStep::Done(_) => {}
+            let io = driver_launch::io_manager_mut();
+            let acknowledged = if work.read_trace.is_some() {
+                io.acknowledge_timed_paging_read_strict(irp)
+                    .map(|(_, timing)| timing)
+            } else {
+                io.acknowledge_completed_irp_strict(irp).map(|_| None)
+            };
+            let timing = match completion_retry::step_status(acknowledged) {
+                CompletionStep::Done(timing) => timing,
                 CompletionStep::Retry => {
                     work.phase = Phase::ReadAck(irp);
                     return;
@@ -781,7 +827,7 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                     trace_read(work, b"ack-uncertain", irp.raw(), work.result.0);
                     return;
                 }
-            }
+            };
             assert!((&mut *core::ptr::addr_of_mut!(READS))
                 .acknowledge_backend(work.read.unwrap(), irp.raw()));
             let prepared = work.prepared.unwrap();
@@ -812,6 +858,10 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                     work.result.0 = CANCELLED;
                     work.phase = Phase::Abort;
                 }
+            }
+            // Seal the timing only after the exact local read is retired.
+            if let Some(trace) = &mut work.read_trace {
+                trace.completion = timing;
             }
             trace_read(work, b"acknowledged", irp.raw(), work.result.0);
             work.read_trace = None;
@@ -1054,6 +1104,25 @@ unsafe fn exact_pending_read_ready(work: &Work) -> bool {
         || driver_launch::io_manager_mut().completed_irp(irp).is_some()
 }
 
+/// Observe only this admitted sampled read turn, before advance can pump or
+/// consume its canonical completion. Keep the first selection after publication.
+unsafe fn observe_read_selection(work: &mut Work, irp: IrpId) {
+    let Some(trace) = &mut work.read_trace else { return; };
+    let (Some(read), Some(prepared), Some(lease)) =
+        (work.read, work.prepared, work.lease) else { return; };
+    if (&*core::ptr::addr_of!(READS)).bound_key_if(
+        read, prepared.section, lease, work.page as u64,
+    ) != Some(irp.raw()) {
+        return;
+    }
+    let published_at = driver_launch::io_manager_mut().paging_read_published_at(irp);
+    let selected = section_map_read_clock();
+    trace.last_selected_tsc = selected;
+    if published_at.is_some() && trace.first_post_publication_selection_tsc.is_none() {
+        trace.first_post_publication_selection_tsc = selected;
+    }
+}
+
 pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     if next_deadline().is_none() || EXECUTING.swap(true, Ordering::AcqRel) {
         return;
@@ -1086,6 +1155,9 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
         // the service loop. Pending IRPs and uncertain effects wait for evidence.
         for _ in 0..8 {
             let (phase, page) = (work.phase, work.page);
+            if let Phase::ReadPending(irp) = phase {
+                observe_read_selection(&mut work, irp);
+            }
             advance(handler, &mut work);
             if work.phase == phase && work.page == page {
                 work.retry_at = now.saturating_add(RETRY_DELAY);
