@@ -5134,6 +5134,11 @@ fn defer_quiesce_for_root_continuations(site: &[u8]) -> bool {
     if keyed_wait_reconciliation_outstanding() {
         return true;
     }
+    // A retained fold may be awaiting its capacity fence or a no-effect native
+    // header retry. Both keep the root receive loop alive for the next wake.
+    if crate::writable_fs::system_wal_fold_retry_pending() {
+        return true;
+    }
     defer_quiesce_for_active_user_callbacks(site)
 }
 
@@ -5728,6 +5733,15 @@ pub(crate) fn note_durable_system_wal_mutation(used_sectors: u64, capacity_secto
     unsafe { rearm_registered_active_delay_timer() };
 }
 
+/// A retained CM preparation needs the existing fold timer even when an explicit
+/// fold, rather than the background cadence, first reached capacity admission.
+pub(crate) fn note_system_wal_fold_retry(retry_after_100ns: u64) {
+    SYSTEM_WAL_FOLD_RETRY_100NS.store(retry_after_100ns, Ordering::Release);
+    SYSTEM_WAL_FOLD_READY.store(false, Ordering::Release);
+    SYSTEM_WAL_FOLD_DUE.store(true, Ordering::Release);
+    unsafe { rearm_registered_active_delay_timer() };
+}
+
 pub(crate) fn note_system_wal_fold_complete() {
     SYSTEM_WAL_FIRST_DIRTY_100NS.store(0, Ordering::Release);
     SYSTEM_WAL_USED_SECTORS.store(0, Ordering::Release);
@@ -5819,28 +5833,43 @@ pub(crate) fn service_due_system_wal_fold() -> Result<bool, u32> {
 /// the mounted volume and must reach the service loop as a durability refusal.
 fn maybe_fold_system_wal() -> Result<(), u32> {
     let trace_due = SYSTEM_WAL_FOLD_DUE.load(Ordering::Acquire);
-    if !unsafe { crate::writable_fs::writable_fs_mounted() }
-        || crate::writable_fs::legacy_snapshot_writes_allowed()
-    {
-        trace_system_wal_fold_boundary(b"unmounted-or-legacy", 0, trace_due);
-        retire_system_wal_fold_demand();
-        return Ok(());
-    }
-    let first_dirty = SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire);
-    if first_dirty == 0 {
-        // No epoch exists to fold. Retire stale timer demand without publishing a fold ACK.
-        trace_system_wal_fold_boundary(b"no-dirty-epoch", 0, trace_due);
-        retire_system_wal_fold_demand();
-        return Ok(());
-    }
-    let Some(now) = crate::wal_fold_cadence::background_fold_due_time_if_owned(
-        Some(first_dirty),
-        SYSTEM_WAL_USED_SECTORS.load(Ordering::Acquire),
-        SYSTEM_WAL_CAPACITY_SECTORS.load(Ordering::Acquire),
-        monotonic_time_100ns,
-    ) else {
-        trace_system_wal_fold_boundary(b"cadence-wait", 0, trace_due);
-        return Ok(());
+    let now = if let Some(deadline) = crate::writable_fs::pre_capacity_fold_retry_deadline() {
+        // A captured CM token owns its retry even if dirty/cadence observations
+        // no longer describe the original WAL epoch. Ordinary finalization may
+        // reach this path before the timer; do not slide the retained deadline.
+        let now = monotonic_time_100ns();
+        if now < deadline
+            || !crate::config_manager_channel_idle()
+            || crate::writable_fs::volume_owner::owns_volume()
+        {
+            return Ok(());
+        }
+        now
+    } else {
+        if !unsafe { crate::writable_fs::writable_fs_mounted() }
+            || crate::writable_fs::legacy_snapshot_writes_allowed()
+        {
+            trace_system_wal_fold_boundary(b"unmounted-or-legacy", 0, trace_due);
+            retire_system_wal_fold_demand();
+            return Ok(());
+        }
+        let first_dirty = SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire);
+        if first_dirty == 0 {
+            // No epoch exists to fold. Retire stale timer demand without publishing a fold ACK.
+            trace_system_wal_fold_boundary(b"no-dirty-epoch", 0, trace_due);
+            retire_system_wal_fold_demand();
+            return Ok(());
+        }
+        let Some(now) = crate::wal_fold_cadence::background_fold_due_time_if_owned(
+            Some(first_dirty),
+            SYSTEM_WAL_USED_SECTORS.load(Ordering::Acquire),
+            SYSTEM_WAL_CAPACITY_SECTORS.load(Ordering::Acquire),
+            monotonic_time_100ns,
+        ) else {
+            trace_system_wal_fold_boundary(b"cadence-wait", 0, trace_due);
+            return Ok(());
+        };
+        now
     };
     let _transient = allocator::enter_transient();
     let _alloc_ctx = allocator::enter_context(allocator::ALLOC_CTX_WRITABLE_SNAPSHOT);
@@ -5851,16 +5880,21 @@ fn maybe_fold_system_wal() -> Result<(), u32> {
         Err(_) => b"fold-refused",
     };
     trace_system_wal_fold_boundary(stage, result.err().unwrap_or(0), trace_due);
-    if result.is_ok() {
-        SYSTEM_WAL_FOLD_DUE.store(false, Ordering::Release);
-        SYSTEM_WAL_FOLD_RETRY_100NS.store(0, Ordering::Release);
-    } else if !crate::writable_fs::system_wal_fold_blocked() {
-        SYSTEM_WAL_FOLD_RETRY_100NS.store(
-            now.saturating_add(SYSTEM_WAL_FOLD_RETRY_INTERVAL_100NS), Ordering::Release,
-        );
-        SYSTEM_WAL_FOLD_DUE.store(true, Ordering::Release);
+    // The retained capacity owner publishes and rearms its own deadline after
+    // the refusal. Do not replace it with an earlier pre-attempt clock or rearm
+    // the same deferred work again from this generic boundary.
+    if crate::writable_fs::pre_capacity_fold_retry_deadline().is_none() {
+        if result.is_ok() {
+            SYSTEM_WAL_FOLD_DUE.store(false, Ordering::Release);
+            SYSTEM_WAL_FOLD_RETRY_100NS.store(0, Ordering::Release);
+        } else if !crate::writable_fs::system_wal_fold_blocked() {
+            SYSTEM_WAL_FOLD_RETRY_100NS.store(
+                now.saturating_add(SYSTEM_WAL_FOLD_RETRY_INTERVAL_100NS), Ordering::Release,
+            );
+            SYSTEM_WAL_FOLD_DUE.store(true, Ordering::Release);
+        }
+        unsafe { rearm_registered_active_delay_timer() };
     }
-    unsafe { rearm_registered_active_delay_timer() };
     match result {
         Ok(_) => Ok(()),
         Err(_status) if crate::writable_fs::system_wal_fold_ack_pending() => Ok(()),
@@ -6064,7 +6098,8 @@ fn checkpoint_service_loop_volume(nt_handler: &mut ExecNtHandler) -> u32 {
     // native fold has retained I/O. The checkpoint admission below independently rechecks the
     // physical manifest under its reserve before writing any slot.
     let fold_status = if nt_handler.writable_fs_commit_required
-        && SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire) != 0
+        && (SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire) != 0
+            || crate::writable_fs::pre_capacity_fold_retry_deadline().is_some())
         && !crate::writable_fs::legacy_snapshot_writes_allowed()
         && unsafe { crate::writable_fs::storage_path() }.serves_checkpoint()
     {

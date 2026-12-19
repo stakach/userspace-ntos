@@ -5,7 +5,9 @@
 //! the old folded slot until RESETTING is published.
 
 use super::*;
-use nt_fs::SnapshotBlockDevice;
+use nt_fs::{BlockSourceKind, SnapshotBlockDevice, WalSnapshotManifest};
+use nt_memory_manager::SectionMountId;
+use nt_config_client::PreparedSystemHiveCheckpoint;
 
 #[path = "system_wal_fold/native.rs"]
 pub(crate) mod native;
@@ -28,6 +30,41 @@ type Phase = nt_hosted_runtime::RetainedSystemFoldPhase;
 // An uncertain physical fold remains here until restart and boot recovery. CM retains the exact
 // ACK result, so an uncertain ACK may be retried with this preparation and without replaying I/O.
 static mut FOLD_WORK: Option<FoldWork> = None;
+
+/// CM BEGIN has returned its immutable image but capacity admission has not
+/// succeeded. Neither the physical reserve nor the admitted fold fence is owned
+/// while waiting, so the exact conflicting mutation can commit or abort.
+struct PreCapacityFold {
+    prepared: PreparedSystemHiveCheckpoint,
+    mount: SectionMountId,
+    manifest: WalSnapshotManifest,
+    phase: PreCapacityPhase,
+}
+
+enum PreCapacityPhase {
+    Waiting { retry_after_100ns: u64, last_status: Option<u32> },
+    Failed { status: u32, lease: Option<snapshot_storage::Lease> },
+}
+
+// A single move-only preparation spans Boot, Draining and Native. It is moved
+// into FOLD_WORK or native::WORK only after capacity grants its fold fence.
+static mut PRE_CAPACITY_FOLD: Option<PreCapacityFold> = None;
+const CAPACITY_RETRY_100NS: u64 = 5 * 10_000_000;
+
+pub(crate) fn pre_capacity_fold_retry_deadline() -> Option<u64> {
+    let work = unsafe { (&*core::ptr::addr_of!(PRE_CAPACITY_FOLD)).as_ref() }?;
+    match &work.phase {
+        PreCapacityPhase::Waiting { retry_after_100ns, .. } => Some(*retry_after_100ns),
+        PreCapacityPhase::Failed { .. } => None,
+    }
+}
+
+/// A prepared checkpoint needs the receive loop through either no-effect retry
+/// phase, before or after the capacity fence is granted.
+pub(crate) fn system_wal_fold_retry_pending() -> bool {
+    pre_capacity_fold_retry_deadline().is_some() || unsafe { native::admission_pending() }
+}
+
 static FOLD_SETTLEMENT_TRACES: AtomicU64 = AtomicU64::new(0);
 static FOLD_ADMISSION_TRACES: AtomicU64 = AtomicU64::new(0);
 
@@ -62,6 +99,31 @@ pub(crate) fn print_system_wal_fold_census() {
     if let Some(work) = work {
         print_fold_settlement(b"census", work, 0);
     }
+    print_pre_capacity_fold();
+}
+
+fn print_pre_capacity_fold() {
+    let work = unsafe { (&*core::ptr::addr_of!(PRE_CAPACITY_FOLD)).as_ref() };
+    let Some(work) = work else { return; };
+    let (phase, retry, status, lease): (&[u8], u64, Option<u32>, bool) = match &work.phase {
+        PreCapacityPhase::Waiting { retry_after_100ns, last_status } =>
+            (b"waiting", *retry_after_100ns, *last_status, false),
+        PreCapacityPhase::Failed { status, lease } =>
+            (b"failed", 0, Some(*status), lease.is_some()),
+    };
+    print_str(b"[system-wal-pre-capacity] phase="); print_str(phase);
+    print_str(b" mount/token/generation/base/high/retry/lease=");
+    for value in [work.mount.value(), work.prepared.transfer_token,
+        work.prepared.mount_generation, work.manifest.base_serial, work.manifest.high_water_serial,
+        retry, u64::from(lease)] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b" status=");
+    match status {
+        Some(status) => { print_str(b"0x"); print_hex(status); }
+        None => print_str(b"unattempted"),
+    }
+    print_str(b"\n");
 }
 
 fn print_fold_settlement(stage: &[u8], work: &FoldWork, status: u32) {
@@ -100,6 +162,7 @@ pub(crate) unsafe fn print_quiesce_owner() {
     print_u64(u64::from(work.is_some_and(|work| matches!(work.phase,
         Phase::Acknowledging | Phase::Installing))));
     print_str(b"\n");
+    print_pre_capacity_fold();
     native::print_quiesce_owner();
 }
 
@@ -171,6 +234,223 @@ fn report_fold_failure(stage: &[u8], status: u32) -> u32 {
     status
 }
 
+/// Both admission retries accept a monotonically extending suffix only within the
+/// same physical WAL incarnation and replay base.
+fn manifest_contradiction(observed: WalSnapshotManifest, manifest: WalSnapshotManifest) -> bool {
+    observed.incarnation != manifest.incarnation
+        || observed.base_serial != manifest.base_serial
+        || observed.high_water_serial < manifest.high_water_serial
+        || observed.high_water_end_lba < manifest.high_water_end_lba
+        || (observed.high_water_serial == manifest.high_water_serial
+            && observed.high_water_end_lba != manifest.high_water_end_lba)
+}
+
+unsafe fn defer_pre_capacity_fold(status: u32) -> Result<bool, u32> {
+    let retry_after_100ns = crate::monotonic_time_100ns().saturating_add(CAPACITY_RETRY_100NS);
+    let work = (&mut *core::ptr::addr_of_mut!(PRE_CAPACITY_FOLD)).as_mut()
+        .expect("retained pre-capacity fold");
+    work.phase = PreCapacityPhase::Waiting { retry_after_100ns, last_status: Some(status) };
+    crate::service_sec_image::note_system_wal_fold_retry(retry_after_100ns);
+    Err(status)
+}
+
+unsafe fn fail_pre_capacity_fold(
+    lease: Option<snapshot_storage::Lease>, stage: &'static [u8], status: u32,
+) -> Result<bool, u32> {
+    let work = (&mut *core::ptr::addr_of_mut!(PRE_CAPACITY_FOLD)).as_mut()
+        .expect("retained pre-capacity fold");
+    work.phase = PreCapacityPhase::Failed { status, lease };
+    let status = block(report_fold_failure(stage, status));
+    print_pre_capacity_fold();
+    Err(status)
+}
+
+/// The mounted route and CM generation must still identify the captured owner.
+/// The storage lease itself excludes WAL publication while we validate its proof.
+unsafe fn validate_pre_capacity_identity() -> bool {
+    let work = (&*core::ptr::addr_of!(PRE_CAPACITY_FOLD)).as_ref()
+        .expect("retained pre-capacity fold");
+    crate::fs_loader::exec_fs_mount_identity() == Some(work.mount)
+        && work.prepared.mount_generation != 0
+        && crate::LIVE_CONFIG_MANAGER_SYSTEM_GENERATION.load(Ordering::Acquire)
+            == work.prepared.mount_generation
+}
+
+unsafe fn admit_pre_capacity_fold(
+    lease: snapshot_storage::Lease, observed: WalSnapshotManifest, route: BlockSourceKind,
+) -> Result<bool, u32> {
+    let work = (&*core::ptr::addr_of!(PRE_CAPACITY_FOLD)).as_ref()
+        .expect("retained pre-capacity fold");
+    if *lease.identity() != work.mount || !validate_pre_capacity_identity() {
+        return fail_pre_capacity_fold(Some(lease), b"capacity-mount", nt_fs::STATUS_DATA_ERROR);
+    }
+    if legacy_snapshot_writes_allowed()
+        || WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.load(Ordering::Acquire)
+        || (*core::ptr::addr_of!(EXEC_WRITABLE_FS)).is_none()
+    {
+        return fail_pre_capacity_fold(Some(lease), b"capacity-blocked", nt_fs::STATUS_DEVICE_NOT_READY);
+    }
+    if manifest_contradiction(observed, work.manifest) {
+        return fail_pre_capacity_fold(Some(lease), b"capacity-manifest", nt_fs::STATUS_DATA_ERROR);
+    }
+    // Retain the most recent proven suffix even if capacity remains unavailable.
+    let work = (&mut *core::ptr::addr_of_mut!(PRE_CAPACITY_FOLD)).as_mut()
+        .expect("retained pre-capacity fold");
+    work.manifest = observed;
+    // CM BEGIN may have run the storage handoff while this reserve was held.
+    // No Boot header operation may enter after that cutover.
+    match crate::fs_loader::exec_block_route_kind(work.mount) {
+        Some(current) if current == route && current != BlockSourceKind::Draining => {}
+        Some(_) => {
+            drop(lease);
+            return defer_pre_capacity_fold(snapshot_storage::BUSY);
+        }
+        None => return fail_pre_capacity_fold(Some(lease), b"capacity-route", nt_fs::STATUS_DATA_ERROR),
+    }
+    match system_snapshot_capacity::begin_fold(Some(work.prepared.image.len())) {
+        Ok(()) => {}
+        Err(snapshot_storage::BUSY) => {
+            drop(lease);
+            return defer_pre_capacity_fold(snapshot_storage::BUSY);
+        }
+        Err(status) => return fail_pre_capacity_fold(Some(lease), b"capacity-admission", status),
+    }
+    let work = (&mut *core::ptr::addr_of_mut!(PRE_CAPACITY_FOLD)).take()
+        .expect("admitted pre-capacity fold");
+    enter_admitted_fold(lease, Some(work.prepared), observed, route)
+}
+
+unsafe fn retry_pre_capacity_fold() -> Result<bool, u32> {
+    let work = (&*core::ptr::addr_of!(PRE_CAPACITY_FOLD)).as_ref()
+        .expect("retained pre-capacity fold");
+    match &work.phase {
+        PreCapacityPhase::Failed { status, .. } => return Err(*status),
+        PreCapacityPhase::Waiting { retry_after_100ns, .. }
+            if crate::monotonic_time_100ns() < *retry_after_100ns =>
+                return Err(snapshot_storage::BUSY),
+        PreCapacityPhase::Waiting { .. } => {}
+    }
+    // A direct checkpoint can bypass the timer's CM-idle selector. Leave its
+    // exact preparation and existing scheduled wake in place while CM is busy.
+    if !crate::config_manager_channel_idle() {
+        return Err(snapshot_storage::BUSY);
+    }
+    if !validate_pre_capacity_identity() {
+        return fail_pre_capacity_fold(None, b"capacity-retry-mount", nt_fs::STATUS_DATA_ERROR);
+    }
+    if legacy_snapshot_writes_allowed()
+        || WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.load(Ordering::Acquire)
+        || (*core::ptr::addr_of!(EXEC_WRITABLE_FS)).is_none()
+    {
+        return fail_pre_capacity_fold(None, b"capacity-retry-blocked", nt_fs::STATUS_DEVICE_NOT_READY);
+    }
+    let mount = work.mount;
+    let route = match crate::fs_loader::exec_block_route_kind(mount) {
+        Some(BlockSourceKind::Draining) => return defer_pre_capacity_fold(snapshot_storage::BUSY),
+        Some(route) => route,
+        None => return fail_pre_capacity_fold(None, b"capacity-retry-route", nt_fs::STATUS_DATA_ERROR),
+    };
+    if route == BlockSourceKind::Native {
+        if let Err(status) = super::system_wal_batch_native::request_drain_if_active() {
+            // A batch's retained no-effect refusal can carry a non-Busy NTSTATUS.
+            // Its own retry/terminal owner decides whether that status blocks storage.
+            return defer_pre_capacity_fold(status);
+        }
+    }
+    let mut lease = match snapshot_storage::acquire() {
+        Ok(lease) => lease,
+        Err(snapshot_storage::BUSY) => return defer_pre_capacity_fold(snapshot_storage::BUSY),
+        Err(status) => return fail_pre_capacity_fold(None, b"capacity-retry-acquire", status),
+    };
+    if *lease.identity() != mount {
+        return fail_pre_capacity_fold(Some(lease), b"capacity-retry-lease", nt_fs::STATUS_DATA_ERROR);
+    }
+    // The route is rechecked before any synchronous Boot read.
+    match crate::fs_loader::exec_block_route_kind(mount) {
+        Some(current) if current == route => {}
+        Some(_) => {
+            drop(lease);
+            return defer_pre_capacity_fold(snapshot_storage::BUSY);
+        }
+        None => return fail_pre_capacity_fold(Some(lease), b"capacity-retry-route", nt_fs::STATUS_DATA_ERROR),
+    }
+    let observed = match observe_fold_manifest(&mut lease, route) {
+        Ok(observed) => observed,
+        Err(status) => return fail_pre_capacity_fold(Some(lease), b"capacity-retry-manifest", status),
+    };
+    admit_pre_capacity_fold(lease, observed, route)
+}
+
+fn observe_fold_manifest(
+    lease: &mut snapshot_storage::Lease, route: BlockSourceKind,
+) -> Result<WalSnapshotManifest, u32> {
+    match route {
+        BlockSourceKind::Boot => snapshot_storage::peek_wal_continuation(lease),
+        BlockSourceKind::Native => snapshot_storage::cached_wal_manifest(lease),
+        BlockSourceKind::Draining => Err(nt_fs::STATUS_DEVICE_NOT_READY),
+    }
+}
+
+unsafe fn prepare_fold_admission(route: BlockSourceKind) -> Result<bool, u32> {
+    if route == BlockSourceKind::Native {
+        super::system_wal_batch_native::request_drain_if_active()?;
+    }
+    let mut lease = snapshot_storage::acquire()?;
+    let mount = *lease.identity();
+    // There is no CM ownership yet; defer if the route changed before the read.
+    if crate::fs_loader::exec_block_route_kind(mount) != Some(route) {
+        return Err(snapshot_storage::BUSY);
+    }
+    let manifest = observe_fold_manifest(&mut lease, route).map_err(|status| {
+        if route == BlockSourceKind::Native {
+            block(report_fold_failure(b"cached-manifest-native", status))
+        } else {
+            WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.store(true, Ordering::Release);
+            report_fold_failure(b"cached-manifest", status)
+        }
+    })?;
+    let route_name: &[u8] = if route == BlockSourceKind::Native { b"native" } else { b"boot" };
+    let restored_required = SYSTEM_WAL_FOLD_REQUIRED.load(Ordering::Acquire);
+    let prepared_result = if restored_required {
+        crate::config_manager_prepare_system_hive_checkpoint_for_restored_wal().map(Some)
+    } else {
+        crate::config_manager_prepare_system_hive_checkpoint()
+    };
+    let prepared = prepared_result.map_err(|status| {
+        trace_fold_admission(route_name, &manifest, restored_required, None, status as u32);
+        status as u32
+    })?;
+    if let Some(prepared) = prepared {
+        // Keep the exact CM owner before any fallible local admission. This is
+        // the only pre-capacity slot; the lease prevents competing preparation.
+        *core::ptr::addr_of_mut!(PRE_CAPACITY_FOLD) = Some(PreCapacityFold {
+            prepared, mount, manifest,
+            phase: PreCapacityPhase::Waiting { retry_after_100ns: 0, last_status: None },
+        });
+        trace_fold_admission(route_name, &manifest, restored_required, Some(true), 0);
+        return admit_pre_capacity_fold(lease, manifest, route);
+    }
+    trace_fold_admission(route_name, &manifest, restored_required, Some(false), 0);
+    // A clean SYSTEM observation has no retained CM token and cannot exclude a new
+    // mutation. A refused capacity or changed route must obtain a fresh observation.
+    if crate::fs_loader::exec_fs_mount_identity() != Some(mount)
+        || crate::fs_loader::exec_block_route_kind(mount) != Some(route)
+    {
+        return Err(snapshot_storage::BUSY);
+    }
+    if legacy_snapshot_writes_allowed()
+        || WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.load(Ordering::Acquire)
+        || (*core::ptr::addr_of!(EXEC_WRITABLE_FS)).is_none()
+    {
+        return Err(nt_fs::STATUS_DEVICE_NOT_READY);
+    }
+    if manifest.base_serial == manifest.high_water_serial {
+        return Ok(false);
+    }
+    system_snapshot_capacity::begin_fold(None)?;
+    enter_admitted_fold(lease, None, manifest, route)
+}
+
 /// Background/shutdown checkpoint boundary. A clean CM observation has no image to fold.
 /// An ambiguous ACK may be retried; an uncertain physical fold refuses reentry.
 pub(crate) unsafe fn fold_system_wal_if_dirty() -> Result<bool, u32> {
@@ -186,65 +466,52 @@ pub(crate) unsafe fn fold_system_wal_if_dirty() -> Result<bool, u32> {
             Phase::Failed => Err(nt_fs::STATUS_DEVICE_NOT_READY),
         };
     }
+    if (&*core::ptr::addr_of!(PRE_CAPACITY_FOLD)).is_some() {
+        return retry_pre_capacity_fold();
+    }
     match crate::fs_loader::exec_fs_mount_identity()
         .and_then(crate::fs_loader::exec_block_route_kind) {
-        Some(nt_fs::BlockSourceKind::Native) => return native::fold_system_wal_native(),
-        // Boot I/O is fenced during handoff. Preserve fold demand for the timer to retry
-        // after the native route commits; probing a snapshot header here would poison mount.
-        Some(nt_fs::BlockSourceKind::Draining) => return Err(nt_fs::STATUS_DEVICE_NOT_READY),
-        Some(nt_fs::BlockSourceKind::Boot) | None => {}
+        Some(BlockSourceKind::Native) => return native::fold_system_wal_native(),
+        Some(BlockSourceKind::Draining) => return Err(nt_fs::STATUS_DEVICE_NOT_READY),
+        Some(BlockSourceKind::Boot) | None => {}
     }
     ensure_mounted()?;
     if legacy_snapshot_writes_allowed() || WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.load(Ordering::Acquire) {
         return Err(nt_fs::STATUS_INVALID_DEVICE_REQUEST);
     }
-    let mut lease = snapshot_storage::acquire()?;
-    let store = lease.store();
-    let manifest = snapshot_storage::peek_wal_continuation(&mut lease)
-        .map_err(|status| {
-            WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.store(true, Ordering::Release);
-            report_fold_failure(b"cached-manifest", status)
-        })?;
-    let restored_required = SYSTEM_WAL_FOLD_REQUIRED.load(Ordering::Acquire);
-    let prepared_result = if restored_required {
-        // The restored suffix is durable but CM mounted its composed image clean. Keep CM's
-        // exact generation and ACK token while both snapshot slots acquire that image.
-        crate::config_manager_prepare_system_hive_checkpoint_for_restored_wal().map(Some)
-    } else {
-        crate::config_manager_prepare_system_hive_checkpoint()
-    };
-    let prepared = prepared_result.map_err(|status| {
-        trace_fold_admission(b"boot", &manifest, restored_required, None, status as u32);
-        status as u32
-    })?;
-    trace_fold_admission(b"boot", &manifest, restored_required, Some(prepared.is_some()), 0);
-    // Other mutable hives share this physical WAL. Their records also need a two-slot fold
-    // before an image checkpoint truncates a sidecar or the epoch is reclaimed.
-    if prepared.is_none() && manifest.base_serial == manifest.high_water_serial {
-        return Ok(false);
+    // ensure_mounted may have published the mount, or storage may now be native.
+    match crate::fs_loader::exec_fs_mount_identity()
+        .and_then(crate::fs_loader::exec_block_route_kind) {
+        Some(BlockSourceKind::Native) => native::fold_system_wal_native(),
+        Some(BlockSourceKind::Boot) => prepare_fold_admission(BlockSourceKind::Boot),
+        _ => Err(nt_fs::STATUS_DEVICE_NOT_READY),
     }
-    system_snapshot_capacity::begin_fold(prepared.as_ref().map(|checkpoint| checkpoint.image.len()))?;
-    let old = snapshot_storage::take_wal_continuation(&mut lease);
-    let refused = old.as_ref().err().copied();
-    let (old_continuation, old_pair) = match old {
-        Ok((continuation, pair, observed)) if observed == manifest => (Some(continuation), Some(pair)),
-        Ok((continuation, pair, _)) => {
-            core::mem::forget(continuation);
-            core::mem::forget(pair);
-            WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.store(true, Ordering::Release);
-            core::mem::forget(lease);
-            return Err(nt_fs::STATUS_DATA_ERROR);
-        }
-        Err(_) => (None, None),
+}
+
+unsafe fn enter_admitted_fold(
+    mut lease: snapshot_storage::Lease,
+    prepared: Option<PreparedSystemHiveCheckpoint>,
+    manifest: WalSnapshotManifest,
+    route: BlockSourceKind,
+) -> Result<bool, u32> {
+    if route == BlockSourceKind::Native {
+        let mount = *lease.identity();
+        return Err(native::begin_recheck_with_prepared(lease, prepared, manifest, mount, None));
+    }
+    let store = lease.store();
+    let (old_continuation, old_pair, refused) = match snapshot_storage::take_wal_continuation(&mut lease) {
+        Ok((continuation, pair, observed)) => (Some(continuation), Some(pair),
+            (observed != manifest).then_some(nt_fs::STATUS_DATA_ERROR)),
+        Err(status) => (None, None, Some(status)),
     };
     *core::ptr::addr_of_mut!(FOLD_WORK) = Some(FoldWork {
         capture_epoch: None,
         prepared, lease, old_continuation, old_pair, next_continuation: None,
         next_pair: None, publish_prepared_after_ack: false,
-        phase: Phase::Folding,
+        phase: if refused.is_some() { Phase::Failed } else { Phase::Folding },
     });
     if let Some(status) = refused {
-        return Err(block(status));
+        return Err(block(report_fold_failure(b"take-fold-continuation", status)));
     }
     mark_runtime_dirty();
 
