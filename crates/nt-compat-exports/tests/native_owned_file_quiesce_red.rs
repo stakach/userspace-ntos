@@ -79,6 +79,14 @@ static PARKED_TURN: AtomicBool = AtomicBool::new(false);
 static QUEUED_TURN: AtomicBool = AtomicBool::new(false);
 static ACTIVE_CALLBACK: AtomicBool = AtomicBool::new(false);
 static INITIAL_REPLY: AtomicBool = AtomicBool::new(false);
+static PRE_CAPACITY: AtomicBool = AtomicBool::new(false);
+static NATIVE_ADMISSION: AtomicBool = AtomicBool::new(false);
+mod writable_fs {
+    pub fn system_wal_fold_retry_pending() -> bool {
+        crate::PRE_CAPACITY.load(std::sync::atomic::Ordering::Relaxed)
+            || crate::NATIVE_ADMISSION.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 static OWNED_FILE_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
 static INITIAL_REPLY_QUIESCE_DEFER_TRACE: AtomicUsize = AtomicUsize::new(0);
 
@@ -130,6 +138,18 @@ fn only_exact_owned_work_or_an_existing_root_owner_defers() {
     ACTIVE_CALLBACK.store(true, Ordering::Relaxed);
     assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
     ACTIVE_CALLBACK.store(false, Ordering::Relaxed);
+    assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"));
+}
+
+#[test]
+fn pending_fold_retry_vetoes_quiescence_until_its_owner_settles() {
+    assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    PRE_CAPACITY.store(true, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    NATIVE_ADMISSION.store(true, Ordering::Relaxed);
+    PRE_CAPACITY.store(false, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    NATIVE_ADMISSION.store(false, Ordering::Relaxed);
     assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"));
 }
 
