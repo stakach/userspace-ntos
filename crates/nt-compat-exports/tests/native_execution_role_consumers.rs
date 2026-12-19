@@ -296,7 +296,6 @@ fn shell_frontiers_and_completed_paint_use_committed_roles() {
         ("unsafe fn progress_stall_deferral_snapshot(", "unsafe fn trace_progress_stall_deferral("),
         ("unsafe fn interactive_shell_chrome_frontier_pending(", "unsafe fn defer_quiesce_for_interactive_shell_chrome("),
         ("unsafe fn pre_user_shell_frontier_pending(", "unsafe fn dump_shell_launch_quiesce("),
-        ("fn userinit_shell_frontier_pending(", "fn pi_is_top_level("),
     ] {
         let frontier = body(start, end);
         assert!(frontier.contains("live_hosted_pi_for_execution_role("),

@@ -5129,6 +5129,11 @@ fn defer_quiesce_for_root_continuations(site: &[u8]) -> bool {
         }
         return true;
     }
+    // A keyed rendezvous can retain its Reply or object-release tail even without a
+    // reconciliation deadline. Every terminal gate must keep that exact owner alive.
+    if keyed_wait_reconciliation_outstanding() {
+        return true;
+    }
     defer_quiesce_for_active_user_callbacks(site)
 }
 
@@ -21406,31 +21411,30 @@ fn hosted_process_wait_snapshot(
         return None;
     }
     let (count, overflow) = nt_handler.hosted_thread_quiesce_records_for_pi(pi, threads);
-    let mut relevant = 0usize;
-    let mut all_parked = true;
-    for thread in threads[..count].iter().copied() {
-        match thread.state {
-            Some(nt_process::ThreadState::Ready) | Some(nt_process::ThreadState::Running) => {
-                relevant += 1;
-                all_parked = false;
-            }
-            Some(nt_process::ThreadState::Waiting) => {
-                relevant += 1;
-                if !thread_wait_state_badge_parked(thread.badge) {
-                    all_parked = false;
+    use nt_hosted_runtime::HostedThreadParkState as ParkState;
+    let census = nt_hosted_runtime::hosted_thread_parked_census(
+        threads[..count]
+            .iter()
+            .copied()
+            .map(|thread| match thread.state {
+                Some(nt_process::ThreadState::Ready) | Some(nt_process::ThreadState::Running) => {
+                    ParkState::ReadyOrRunning
                 }
-            }
-            Some(nt_process::ThreadState::Initialized)
-            | Some(nt_process::ThreadState::Suspended)
-            | Some(nt_process::ThreadState::Terminated)
-            | None => {}
-        }
-    }
+                Some(nt_process::ThreadState::Waiting) => ParkState::Waiting {
+                    parked: thread_wait_state_exact_caller_parked(thread.caller),
+                },
+                Some(nt_process::ThreadState::Initialized)
+                | Some(nt_process::ThreadState::Suspended)
+                | Some(nt_process::ThreadState::Terminated) => ParkState::Inactive,
+                None => ParkState::Unknown,
+            }),
+        overflow,
+    );
     Some(HostedProcessWaitSnapshot {
         owner,
         count,
-        live: overflow || relevant != 0,
-        all_parked: !overflow && relevant != 0 && all_parked,
+        live: census.live,
+        all_parked: census.all_parked,
         overflow,
     })
 }
@@ -21576,30 +21580,6 @@ fn trace_indefinite_wait_park(
     print_str(b" wait=0x");
     print_hex_u64(wait_parked);
     print_str(b"\n");
-}
-
-#[inline]
-fn userinit_shell_frontier_pending(
-    nt_handler: &ExecNtHandler,
-    crash_parked: u64,
-    wait_parked: u64,
-) -> bool {
-    if USERINIT_SHELL_IMAGE_ATTEMPTS.load(Ordering::Relaxed) != 0 {
-        return false;
-    }
-    let Some(userinit_badge) = live_hosted_pi_for_execution_role(
-        nt_handler,
-        nt_exe_image::HostedProcessRole::InteractiveShellBootstrap,
-    )
-    .and_then(|pi| nt_handler.hosted_process_top_badge(pi))
-    else {
-        return false;
-    };
-    if userinit_badge >= 64 {
-        return false;
-    }
-    let userinit_bit = 1u64 << userinit_badge;
-    (crash_parked | wait_parked) & userinit_bit == 0
 }
 
 /// A top-level process badge is the process's main hosted thread, not a listener/worker sub-thread.

@@ -337,13 +337,6 @@ pub(super) unsafe fn admit<'a>(
     // other parked threads. The owner mask is derived from all live hosted threads below.
     thread_wait_state_clear_badge_running(&mut nt_handler, lp.msg.badge);
     lp.parks.wait_parked = wait_parked_owner_mask(&nt_handler);
-    if hosted_main_badge_has_role(
-        &nt_handler,
-        lp.msg.badge,
-        nt_exe_image::HostedProcessRole::InteractiveLogon,
-    ) {
-        WINLOGON_MAIN_EVENT_WAIT_PARKED.store(0, Ordering::Relaxed);
-    }
     if PM_TERMINATE_THREAD_NO_REPLY.load(Ordering::Relaxed) != 0 && lp.msg.badge < 64 {
         PM_POST_TERM_CONTINUED_BADGES.fetch_or(1u64 << lp.msg.badge, Ordering::Relaxed);
     }

@@ -9,6 +9,9 @@ use crate::executor::local;
 /// coordinates, the selected table entry and the trace state of this call.
 pub(super) struct Syscall {
     pub(super) native_call_transport: bool,
+    /// Original ingress envelope before adaptation and SSN normalization.
+    pub(super) wire_info: u64,
+    pub(super) raw_external_ssn: u64,
     pub(super) resume_ip: u64,
     pub(super) sp: u64,
     pub(super) flags: u64,
@@ -1057,7 +1060,7 @@ pub(super) unsafe fn syscall(
     // args (sized to the service's max) — pointer/stack args come with the copyin layer.
     let table_entry = nt_dispatcher.table().lookup(lp.msg.m0 as u32);
     let call = Syscall {
-        native_call_transport, resume_ip, sp, flags, lsa_logon_trace_seq,
+        native_call_transport, wire_info, raw_external_ssn, resume_ip, sp, flags, lsa_logon_trace_seq,
         syscall_reply_context, current_tid, caller, table_entry,
     };
     if let Some(route) = nt_syscall_abi::NativeIngressRoute::select(

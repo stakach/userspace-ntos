@@ -66,6 +66,33 @@ pub(super) unsafe fn retire_add_device_bank(
         .map_err(|_| (nt_status::NtStatus::INVALID_HANDLE, ticket))
 }
 
+/// Authorize only the exact unbound AddDevice lease and its live physical bank.
+/// The rollback owner authenticates a distinct provider instance before using the
+/// secondary bank. A raw shared address or transfer id never confers ownership.
+pub(super) unsafe fn add_device_bank_authorizes(
+    ticket: &SuspendedActiveHostedIrpTransfer,
+    source_index: usize,
+    projection_index: usize,
+    sh: u64,
+) -> bool {
+    let Some(transfers) = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS)).as_ref() else {
+        return false;
+    };
+    let Some(transfer) = transfers.get(ticket.ticket) else { return false; };
+    let Some(source) = instance(source_index) else { return false; };
+    let Some(projection) = instance(projection_index) else { return false; };
+    let Some(source_domain) = instance_domain_identity(source) else { return false; };
+    ticket.ticket.key() == (transfer.shared_va, transfer.transfer_id, transfer.source_instance)
+        && transfer.source_instance == source_index
+        && transfer.source_domain == Some(source_domain)
+        && transfer.shared_va == source.exec_shared_va
+        && matches!(transfer.requestor_provenance, ProjectedRequestorProvenance::ThreadlessKernel)
+        && !source.faulted && !projection.faulted
+        && projection.exec_shared_va == sh
+        && (transfer.shared_va == sh || transfer.secondary_shared_va == Some(sh))
+        && transfers.find_active(|active| core::ptr::eq(active, transfer)).is_none()
+}
+
 pub(super) struct AddDeviceBanks {
     ticket: Option<SuspendedActiveHostedIrpTransfer>,
 }
@@ -111,6 +138,11 @@ impl AddDeviceBanks {
     }
 
     pub(super) fn held(&self) -> bool { self.ticket.is_some() }
+
+    pub(super) unsafe fn authorizes_projection(&self, index: usize, sh: u64) -> bool {
+        self.ticket.as_ref().is_some_and(|ticket|
+            add_device_bank_authorizes(ticket, index, index, sh))
+    }
 }
 
 enum AddDeviceStepAdmission {
@@ -144,9 +176,11 @@ impl AddDevicePumpContinuation {
 pub(super) unsafe fn dispatch_pdo_projection_progress(
     projection_instance: usize,
     caller: nt_process::native_handle::NativeHandleCaller,
+    bank_authority: ProjectionBankAuthority<'_>,
 ) -> AddDevicePumpProgress {
     let (ch, sh) = match prepare_device_projection_control_for_instance(
         projection_instance, 0, FSD_DISPATCH_CREATE_PDO_PROJECTION, 0, 0, false, None,
+        bank_authority,
     ) {
         Ok(ready) => ready,
         Err(status) => return AddDevicePumpProgress::ProjectionCompleted(Err(status)),
@@ -359,10 +393,11 @@ pub(super) unsafe fn dispatch_class_lower_alias_progress(
     class_instance: usize,
     prepared: hosted_upper_filter_projection::PreparedUpperFilterProjection,
     caller: nt_process::native_handle::NativeHandleCaller,
+    bank_authority: ProjectionBankAuthority<'_>,
 ) -> AddDevicePumpProgress {
     let (ch, sh) = match prepare_device_projection_control_for_instance(
         class_instance, 0, FSD_DISPATCH_CLASS_LOWER_ALIAS,
-        prepared.pdo_object, 0, false, Some(prepared),
+        prepared.pdo_object, 0, false, Some(prepared), bank_authority,
     ) {
         Ok(ready) => ready,
         Err(status) => return AddDevicePumpProgress::ProjectionCompleted(Err(status)),

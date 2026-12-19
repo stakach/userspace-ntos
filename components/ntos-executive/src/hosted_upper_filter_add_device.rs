@@ -383,6 +383,7 @@ impl UpperFilterAttachContinuation {
                     }
                     let progress = dispatch_pdo_projection_progress(
                         active.class_instance, crate::initial_system_driver_caller(),
+                        ProjectionBankAuthority::AddDevice(&active.banks),
                     );
                     active.phase = match progress {
                         AddDevicePumpProgress::ProjectionCompleted(result) =>
@@ -437,6 +438,7 @@ impl UpperFilterAttachContinuation {
                 ActivePhase::AliasReady => {
                     let progress = dispatch_class_lower_alias_progress(
                         active.class_instance, active.prepared(), crate::initial_system_driver_caller(),
+                        ProjectionBankAuthority::AddDevice(&active.banks),
                     );
                     active.phase = match progress {
                         AddDevicePumpProgress::ProjectionCompleted(result) =>

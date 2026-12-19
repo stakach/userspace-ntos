@@ -59,6 +59,7 @@ mod returned_pump_owner_tests;
 mod retained_owner_table_tests;
 pub mod root_handoff_readmission;
 pub mod hosted_reply_owner_classification;
+pub mod hosted_thread_park;
 #[cfg(test)]
 #[path = "hosted_reply_owner_classification_tests.rs"]
 mod hosted_reply_owner_classification_tests;
@@ -72,6 +73,7 @@ mod ntdll;
 mod profile;
 pub mod process_identity;
 pub mod keyed_event;
+pub mod keyed_wait;
 pub mod entered_spawn_abort;
 pub mod initial_creation_progress;
 pub mod process_observation;
