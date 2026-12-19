@@ -8165,24 +8165,7 @@ extern "win64" fn s_rtl_string_from_guid(guid: u64, us: u64) -> i32 {
 
 /// `VOID RtlCopyUnicodeString(PUNICODE_STRING Destination, PCUNICODE_STRING Source)`.
 extern "win64" fn s_rtl_copy_unicode_string(dst: u64, src: u64) {
-    if dst == 0 {
-        return;
-    }
-    unsafe {
-        let dst_max =
-            read_unaligned((dst + UNICODE_STRING_MAXIMUM_LENGTH_OFFSET) as *const u16) & !1;
-        let dst_buf = read_unaligned((dst + UNICODE_STRING_BUFFER_OFFSET) as *const u64);
-        if src == 0 || dst_buf == 0 || dst_max == 0 {
-            write_unaligned((dst + UNICODE_STRING_LENGTH_OFFSET) as *mut u16, 0);
-            return;
-        }
-        let (src_len, _src_max, src_buf) = unicode_string_triplet(src).unwrap_or((0, 0, 0));
-        let copy_len = (src_len & !1).min(dst_max);
-        if src_buf != 0 && copy_len != 0 {
-            copy_bytes_unchecked(dst_buf, src_buf, copy_len as u64);
-        }
-        write_unaligned((dst + UNICODE_STRING_LENGTH_OFFSET) as *mut u16, copy_len);
-    }
+    unsafe { nt_compat_exports::rtl::copy_unicode_string_native(dst as *mut u8, src as *const u8) }
 }
 
 /// `LONG RtlCompareUnicodeString(PCUNICODE_STRING, PCUNICODE_STRING, BOOLEAN CaseInsensitive)`.

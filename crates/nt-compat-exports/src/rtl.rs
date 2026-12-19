@@ -166,6 +166,55 @@ impl UnicodeString {
     }
 }
 
+/// Copy an x64 `UNICODE_STRING` into its caller-owned destination buffer.
+///
+/// Lengths are byte counts. Copy only complete UTF-16 units and terminate when a
+/// complete unit remains in the destination's capacity. A null source or an
+/// inconsistent source descriptor clears only the destination Length.
+///
+/// # Safety
+/// Each non-null descriptor must be a readable 16-byte native descriptor, and the
+/// destination's Length field must be writable. For consistent descriptors the
+/// non-null buffers must be readable for the source Length and writable for the
+/// destination MaximumLength, respectively.
+pub unsafe fn copy_unicode_string_native(destination: *mut u8, source: *const u8) {
+    if destination.is_null() {
+        return;
+    }
+
+    // SAFETY: the descriptors and buffer extents are supplied by the native caller.
+    // Check the lengths and null pointers before accessing either buffer.
+    unsafe {
+        let destination_length = destination.cast::<u16>();
+        let destination_capacity =
+            core::ptr::read_unaligned(destination.add(2).cast::<u16>()) & !1;
+        let destination_buffer =
+            core::ptr::read_unaligned(destination.add(8).cast::<u64>()) as *mut u8;
+        if source.is_null() || destination_buffer.is_null() || destination_capacity == 0 {
+            core::ptr::write_unaligned(destination_length, 0);
+            return;
+        }
+
+        let source_length = core::ptr::read_unaligned(source.cast::<u16>());
+        let source_capacity = core::ptr::read_unaligned(source.add(2).cast::<u16>());
+        let source_buffer =
+            core::ptr::read_unaligned(source.add(8).cast::<u64>()) as *const u8;
+        if source_length > source_capacity || (source_length != 0 && source_buffer.is_null()) {
+            core::ptr::write_unaligned(destination_length, 0);
+            return;
+        }
+
+        let copied = (source_length & !1).min(destination_capacity);
+        if copied != 0 {
+            core::ptr::copy(source_buffer, destination_buffer, usize::from(copied));
+        }
+        if copied < destination_capacity {
+            core::ptr::write_unaligned(destination_buffer.add(usize::from(copied)).cast::<u16>(), 0);
+        }
+        core::ptr::write_unaligned(destination_length, copied);
+    }
+}
+
 /// `RtlCompareUnicodeString`: lexical comparison (`Less`/`Equal`/`Greater`).
 /// `case_insensitive` upper-cases ASCII before comparing.
 pub fn compare_unicode(a: &[u16], b: &[u16], case_insensitive: bool) -> core::cmp::Ordering {
