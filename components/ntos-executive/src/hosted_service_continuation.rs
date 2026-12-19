@@ -481,6 +481,11 @@ impl Drop for ContinuingScope {
 /// Whether a service step is running at this root boundary (its pumps are its own).
 pub(super) unsafe fn continuing_service() -> bool { continuing().is_some() }
 
+/// Read the exact service ticket before entering a child scheduler scope, for diagnostics.
+pub(super) unsafe fn continuing_service_ticket() -> Option<nested::NestedRestoreTicket> {
+    continuing()
+}
+
 unsafe fn continuing() -> Option<nested::NestedRestoreTicket> {
     // Only at the root boundary that runs the step; a nested scope has its own owner.
     if component_scheduler::is_active() { return None; }

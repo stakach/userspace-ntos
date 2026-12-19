@@ -44,6 +44,29 @@ fn mounted_identity() -> Result<SectionMountId, u32> {
     unsafe { *core::ptr::addr_of!(WRITABLE_MOUNT_ID) }.ok_or(nt_fs::STATUS_DEVICE_NOT_READY)
 }
 
+/// Observation for a sampled SYSTEM capacity-admission refusal. Copy the holder's fields
+/// before printing; neither a comparison nor a missing holder changes the retained claim.
+pub(crate) unsafe fn print_admit_holder(prepared: &PreparedSystemHiveMutation) {
+    let fold = *core::ptr::addr_of!(FOLDING);
+    let (owner_mount, reserved, accepted, pending) =
+        (&*core::ptr::addr_of!(OWNER)).as_ref().map_or((0, 0, None, None), |owner| {
+            (owner.mount.value(), owner.reserved_len, owner.accepted_len, owner.pending)
+        });
+    let binding = prepared.storage_binding();
+    let candidate = prepared.projected_checkpoint_image_len();
+    print_str(b"[system-capacity-admit-holder] fold/mount/image/owner-mount/reserved/accepted/pending/same-binding/pending-image/requested-image=");
+    print_u64(u64::from(fold.is_some())); print_str(b"/");
+    print_u64(fold.map_or(0, |fold| fold.mount.value())); print_str(b"/");
+    print_u64(fold.and_then(|fold| fold.image_len).unwrap_or(0) as u64); print_str(b"/");
+    print_u64(owner_mount); print_str(b"/");
+    print_u64(reserved as u64); print_str(b"/");
+    print_u64(accepted.unwrap_or(0) as u64); print_str(b"/");
+    print_u64(u64::from(pending.is_some())); print_str(b"/");
+    print_u64(u64::from(pending.is_some_and(|pending| pending.binding == binding))); print_str(b"/");
+    print_u64(pending.map_or(0, |pending| pending.candidate_len) as u64); print_str(b"/");
+    print_u64(candidate.unwrap_or(0) as u64); print_str(b"\n");
+}
+
 /// Admit the projected image before any batch slot, WAL header recheck, or CM COMMIT.
 /// Repeating this with the same preparation after `DEVICE_BUSY` reuses the exact charge.
 pub(crate) unsafe fn admit(prepared: &PreparedSystemHiveMutation) -> Result<bool, u32> {
