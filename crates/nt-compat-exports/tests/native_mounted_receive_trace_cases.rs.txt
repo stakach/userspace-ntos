@@ -1,0 +1,77 @@
+#[test]
+fn healthy_early_repeats_are_counted_without_extra_queries_and_long_waits_still_print() {
+    reset(Some(parked(29)), HEALTHY);
+    for sample in 1u64..=17 {
+        zero_queries();
+        native_trace::receive_boundary_snapshot();
+        let sampled = sample <= 4 || sample.is_power_of_two();
+        let early_repeat = (2..=4).contains(&sample) && !DEBUG_TRACE;
+        if sampled && !early_repeat {
+            assert_eq!(output(), expect_line(29, sample, HEALTHY));
+        } else {
+            assert_eq!(output(), "", "healthy repeated or unsampled record escaped");
+        }
+        if sampled {
+            // Only newly eligible early repeats need to inspect the physical wake; all other
+            // sampled observations preserve the original query counts.
+            assert_queries(Some(u64::from(early_repeat)));
+        } else {
+            assert_eq!(counts(), [0; 10], "unsampled ordinals must return before queries");
+        }
+    }
+    assert_eq!(SUPPRESSED.load(Ordering::Relaxed), if DEBUG_TRACE { 11 } else { 14 });
+}
+
+#[test]
+fn any_unknown_or_unhealthy_early_sample_preserves_the_full_receipt() {
+    let cases = [
+        Facts { physical: 0x55, ..HEALTHY },
+        Facts { claimable: None, ..HEALTHY },
+        Facts { claimable: Some(false), ..HEALTHY },
+        Facts { retry: None, ..HEALTHY },
+        Facts { retry: Some(HEALTHY.now), ..HEALTHY },
+        Facts { retry: Some(u64::MAX), ..HEALTHY },
+        Facts { rearm: true, ..HEALTHY },
+        Facts { armed: false, ..HEALTHY },
+        Facts { wake: HEALTHY.now, ..HEALTHY },
+        // Both print as 12ms. Inspect the real 100ns deadline, not rounded serial fields.
+        Facts { wake: HEALTHY.retry.unwrap() + 1, ..HEALTHY },
+        Facts { deadline: HEALTHY.now, ..HEALTHY },
+        Facts { deadline: HEALTHY.retry.unwrap() + 1, ..HEALTHY },
+        Facts { deadline: u64::MAX, ..HEALTHY },
+        Facts { source: 0, ..HEALTHY },
+        Facts { ticks: 1, ..HEALTHY },
+    ];
+    for facts in cases {
+        reset(Some(parked(29)), facts);
+        native_trace::receive_boundary_snapshot();
+        assert_eq!(output(), expect_line(29, 1, facts));
+        zero_queries();
+        native_trace::receive_boundary_snapshot();
+        assert_eq!(output(), expect_line(29, 2, facts));
+        assert_queries(None);
+        assert_eq!(SUPPRESSED.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn a_new_exact_irp_starts_its_own_first_sample_and_non_native_owners_do_not_query() {
+    reset(Some(parked(29)), HEALTHY);
+    for _ in 0..4 { native_trace::receive_boundary_snapshot(); }
+    let _ = output();
+    *OWNER.lock().unwrap() = Some(parked(31));
+    zero_queries();
+    native_trace::receive_boundary_snapshot();
+    assert_eq!(output(), expect_line(31, 1, HEALTHY));
+    assert_queries(Some(0));
+    for owner in [None, Some(Owner { route: 2, ..parked(31) }),
+        Some(Owner { phase: Phase::Terminal, ..parked(31) })] {
+        *OWNER.lock().unwrap() = owner;
+        zero_queries();
+        let previous = SUPPRESSED.load(Ordering::Relaxed);
+        native_trace::receive_boundary_snapshot();
+        assert_eq!(counts(), [0; 10]);
+        assert_eq!(output(), "");
+        assert_eq!(SUPPRESSED.load(Ordering::Relaxed), previous);
+    }
+}

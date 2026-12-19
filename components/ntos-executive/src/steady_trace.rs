@@ -19,7 +19,7 @@ pub(crate) enum Stream { UserCallback, Win32kInitPhase, CallbackPumpStage }
 const NAMES: [&str; 3] = ["user-callback", "win32k-init-phase", "callback-pump-stage"];
 
 static RECEIPTS: [RepeatReceipts; NAMES.len()] = [const { RepeatReceipts::new() }; NAMES.len()];
-/// `[mounted-receive]` samples beyond their per-IRP budget.
+/// `[mounted-receive]` samples omitted by their budget or healthy-repeat policy.
 static MOUNTED_RECEIVE_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether this success line, identified by its stable `shape`, should print.
@@ -33,6 +33,49 @@ pub(crate) fn admit(stream: Stream, shape: &[&[u8]]) -> bool {
     RECEIPTS[stream as usize]
         .admit(fingerprint(&fields[..=count]), crate::diagnostic_time_100ns)
         .is_some()
+}
+
+/// Facts captured for a sampled mounted receive record.
+#[derive(Clone, Copy)]
+pub(crate) struct MountedReceiveObservation {
+    pub physical_irp: u64,
+    pub claimable: Option<bool>,
+    pub now: u64,
+    pub retry: Option<u64>,
+    pub rearm_requested: bool,
+    pub pit_armed: bool,
+    pub pit_wake: u64,
+    pub pit_source: u64,
+    pub pit_deadline: u64,
+    pub tick_pending: u64,
+}
+
+impl MountedReceiveObservation {
+    /// Suppress only routine early repeats with a live timer covering the next retry. The
+    /// first sighting, prolonged samples and every sampled inconclusive observation still print.
+    pub(crate) const fn suppress_repeat(self, sample: u64, debug_trace: bool) -> bool {
+        let Some(retry) = self.retry else {
+            return false;
+        };
+        !debug_trace
+            && sample >= 2
+            && sample <= 4
+            && self.physical_irp == 0
+            && matches!(self.claimable, Some(true))
+            && self.now < retry
+            && retry != u64::MAX
+            && !self.rearm_requested
+            && self.tick_pending == 0
+            && self.pit_source != 0
+            && self.now < self.pit_deadline
+            && self.pit_deadline <= retry
+            && nt_kernel_exec::pit_oneshot_covers_deadline(
+                self.pit_armed,
+                self.pit_wake,
+                self.now,
+                retry,
+            )
+    }
 }
 
 pub(crate) fn note_mounted_receive_suppressed() {

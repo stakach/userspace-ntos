@@ -1,0 +1,92 @@
+use std::sync::{atomic::{AtomicU64, Ordering}, Mutex};
+
+const DEBUG_TRACE: bool = cfg!(mounted_receive_debug);
+
+#[derive(Clone, Copy)]
+struct Facts {
+    claimable: Option<bool>, now: u64, retry: Option<u64>, physical: u64,
+    rearm: bool, armed: bool, wake: u64, source: u64, deadline: u64, ticks: u64,
+}
+const HEALTHY: Facts = Facts {
+    claimable: Some(true), now: 100_001, retry: Some(120_003), physical: 0,
+    rearm: false, armed: true, wake: 120_002, source: 6, deadline: 110_002, ticks: 0,
+};
+const CLAIM: usize = 0; const NOW: usize = 1; const RETRY: usize = 2;
+const PHYSICAL: usize = 3; const REARM: usize = 4; const ARMED: usize = 5;
+const WAKE: usize = 6; const SOURCE: usize = 7; const DEADLINE: usize = 8;
+const TICKS: usize = 9;
+static FACTS: Mutex<Facts> = Mutex::new(HEALTHY);
+static QUERIES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
+static OUTPUT: Mutex<String> = Mutex::new(String::new());
+
+fn query<T>(which: usize, field: impl FnOnce(Facts) -> T) -> T {
+    QUERIES[which].fetch_add(1, Ordering::Relaxed);
+    field(*FACTS.lock().unwrap())
+}
+fn counts() -> [u64; 10] { core::array::from_fn(|i| QUERIES[i].load(Ordering::Relaxed)) }
+fn zero_queries() { for q in &QUERIES { q.store(0, Ordering::Relaxed); } }
+fn output() -> String { core::mem::take(&mut *OUTPUT.lock().unwrap()) }
+fn print_str(bytes: &[u8]) { OUTPUT.lock().unwrap().push_str(core::str::from_utf8(bytes).unwrap()); }
+fn print_u64(value: u64) { use std::fmt::Write; write!(OUTPUT.lock().unwrap(), "{value}").unwrap(); }
+fn print_hex_u64(value: u64) { use std::fmt::Write; write!(OUTPUT.lock().unwrap(), "0x{value:016x}").unwrap(); }
+fn monotonic_time_100ns() -> u64 { query(NOW, |f| f.now) }
+mod mounted_volume { use super::*; pub fn mounted_sector_claimable() -> Option<bool> { query(CLAIM, |f| f.claimable) } }
+mod driver_launch {
+    use super::*;
+    pub fn mounted_native_block_next_deadline(now: u64) -> Option<u64> { query(RETRY, |f| { assert_eq!(now, f.now); f.retry }) }
+    pub fn mounted_native_physical_irp_id() -> u64 { query(PHYSICAL, |f| f.physical) }
+}
+struct RearmDemand;
+impl RearmDemand { fn is_pending(&self) -> bool { query(REARM, |f| f.rearm) } }
+static MOUNTED_NATIVE_TIMER_REARM_DEMAND: RearmDemand = RearmDemand;
+struct PitAuthority;
+impl PitAuthority {
+    fn is_armed(&self) -> bool { query(ARMED, |f| f.armed) }
+    fn physical_wake_100ns(&self) -> u64 { query(WAKE, |f| f.wake) }
+}
+static LAST_REARM_AUTHORITY: PitAuthority = PitAuthority;
+struct ObservedAtomic(usize);
+impl ObservedAtomic {
+    fn load(&self, _: Ordering) -> u64 {
+        query(self.0, |f| match self.0 { SOURCE => f.source, DEADLINE => f.deadline, TICKS => f.ticks, _ => unreachable!() })
+    }
+}
+static LAST_REARM_SOURCE: ObservedAtomic = ObservedAtomic(SOURCE);
+static LAST_REARM_DEADLINE: ObservedAtomic = ObservedAtomic(DEADLINE);
+static DELAY_TIMER_TICKS_PENDING: ObservedAtomic = ObservedAtomic(TICKS);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase { Parked, Terminal }
+#[derive(Clone, Copy)]
+struct OwnerKey { irp: u64 }
+#[derive(Clone, Copy)]
+struct Owner { key: OwnerKey, phase: Phase, route: u64 }
+struct Snapshot;
+static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
+impl Snapshot { fn read(&self) -> Option<Owner> { *OWNER.lock().unwrap() } }
+fn parked(irp: u64) -> Owner { Owner { key: OwnerKey { irp }, phase: Phase::Parked, route: 3 } }
+fn reset(owner: Option<Owner>, facts: Facts) {
+    *OWNER.lock().unwrap() = owner;
+    *FACTS.lock().unwrap() = facts;
+    zero_queries();
+    SUPPRESSED.store(0, Ordering::Relaxed);
+    let _ = output();
+    native_trace::reset_ordinals();
+}
+
+fn assert_queries(physical_wake: Option<u64>) {
+    let observed = counts();
+    for (i, count) in observed.into_iter().enumerate() {
+        if i == WAKE {
+            if let Some(expected) = physical_wake { assert_eq!(count, expected, "physical wake read count"); }
+            else { assert!(count <= 1); }
+        } else { assert_eq!(count, 1, "sampled observation {i} must be read once"); }
+    }
+}
+fn expect_line(irp: u64, sample: u64, f: Facts) -> String {
+    let claim = f.claimable.map_or("?".to_owned(), |value| u64::from(value).to_string());
+    let retry = f.retry.map_or("-".to_owned(), |value| (value / 10_000).to_string());
+    format!("[mounted-receive] irp/sample/physical/claimable/retry-ms/rearm-requested/pit-armed/pit-source/pit-deadline-ms/tick-pending=0x{irp:016x}/{sample}/0x{:016x}/{claim}/{retry}/{}/{}/{}/{}/{}\n",
+        f.physical, u64::from(f.rearm), u64::from(f.armed), f.source, f.deadline / 10_000, f.ticks)
+}
