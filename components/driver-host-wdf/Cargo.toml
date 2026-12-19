@@ -17,6 +17,7 @@ path = "src/main.rs"
 [dependencies]
 sel4-rt = { path = "../../rust-micro/crates/sel4-rt" }
 nt-pe-loader = { path = "../../crates/nt-pe-loader" }
+nt-compat-exports = { path = "../../crates/nt-compat-exports" }
 nt-wdf-object = { path = "../../crates/nt-wdf-object" }
 nt-wdf-types = { path = "../../crates/nt-wdf-types" }
 nt-wdf-request = { path = "../../crates/nt-wdf-request" }

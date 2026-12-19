@@ -9,6 +9,7 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [dependencies]
+nt-compat-exports = { path = "../nt-compat-exports" }
 nt-wdf-runtime = { path = "../nt-wdf-runtime" }
 nt-wdf-types = { path = "../nt-wdf-types" }
 nt-wdf-object = { path = "../nt-wdf-object" }
