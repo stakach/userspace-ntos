@@ -13322,27 +13322,7 @@ extern "win64" fn s_rtl_init_empty_unicode_string(dest: *mut u8, buffer: u64, ma
 }
 /// `VOID RtlCopyUnicodeString(PUNICODE_STRING Dest, PCUNICODE_STRING Src)`.
 extern "win64" fn s_rtl_copy_unicode_string(dest: *mut u8, src: *const u8) {
-    if dest.is_null() || src.is_null() {
-        return;
-    }
-    unsafe {
-        let src_len = read_unaligned(src as *const u16);
-        let src_buf = read_unaligned(src.add(8) as *const u64);
-        let dst_max = read_unaligned((dest as *const u16).add(1));
-        let n = src_len.min(dst_max);
-        let dst_buf = read_unaligned(dest.add(8) as *const u64);
-        if src_buf != 0 && dst_buf != 0 {
-            let mut i = 0u64;
-            while i < n as u64 {
-                write_volatile(
-                    (dst_buf + i) as *mut u8,
-                    read_volatile((src_buf + i) as *const u8),
-                );
-                i += 1;
-            }
-        }
-        write_unaligned(dest as *mut u16, n); // Length
-    }
+    unsafe { nt_compat_exports::rtl::copy_unicode_string_native(dest, src) }
 }
 
 /// Borrow the used UTF-16 units from a native `UNICODE_STRING` descriptor.

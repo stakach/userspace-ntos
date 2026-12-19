@@ -7,6 +7,7 @@ use nt_kernel_abi::UnicodeString;
 
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const WIN32K: &str = include_str!("../../../components/ntos-executive/src/win32k_subsystem.rs");
+const RTL: &str = include_str!("../src/rtl.rs");
 
 fn item<'a>(source: &'a str, marker: &str) -> &'a str {
     let start = source.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
@@ -27,12 +28,6 @@ fn item<'a>(source: &'a str, marker: &str) -> &'a str {
     panic!("unterminated {marker}");
 }
 
-fn statement<'a>(source: &'a str, marker: &str) -> &'a str {
-    let start = source.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
-    let end = start + source[start..].find(';').unwrap();
-    &source[start..=end]
-}
-
 struct FixtureDirectory(std::path::PathBuf);
 impl Drop for FixtureDirectory {
     fn drop(&mut self) {
@@ -51,27 +46,22 @@ fn actual_hosted_copy_imports_preserve_counted_destination_contract() {
     // The ARM64 host compiler cannot express win64; the function bodies are unchanged.
     let driver_copy = item(DRIVER, marker).replacen("extern \"win64\"", "extern \"C\"", 1);
     let win32k_copy = item(WIN32K, marker).replacen("extern \"win64\"", "extern \"C\"", 1);
-    let offsets = [
-        "UNICODE_STRING_LENGTH_OFFSET",
-        "UNICODE_STRING_MAXIMUM_LENGTH_OFFSET",
-        "UNICODE_STRING_BUFFER_OFFSET",
-    ].map(|name| statement(DRIVER, &format!("const {name}:"))).join("\n");
-    let triplet = item(DRIVER, "unsafe fn unicode_string_triplet(");
-    let copy_bytes = item(DRIVER, "unsafe fn copy_bytes_unchecked(");
+    let shared_copy = item(RTL, "pub unsafe fn copy_unicode_string_native(");
     let fixture = format!(
         "const ABI_BYTES: usize = {};\n\
          const LENGTH_OFFSET: usize = {};\n\
          const MAXIMUM_OFFSET: usize = {};\n\
          const BUFFER_OFFSET: usize = {};\n\
+         mod nt_compat_exports {{ pub mod rtl {{ {shared_copy} }} }}\n\
          mod driver {{\n\
-             use std::ptr::{{read_unaligned, write_unaligned}};\n\
-             {offsets}\n{triplet}\n{copy_bytes}\n{driver_copy}\n\
+             use crate::nt_compat_exports;\n\
+             {driver_copy}\n\
              pub(super) fn copy(dst: *mut u8, src: *const u8) {{\n\
                  s_rtl_copy_unicode_string(dst as u64, src as u64);\n\
              }}\n\
          }}\n\
          mod win32k {{\n\
-             use std::ptr::{{read_unaligned, write_unaligned, read_volatile, write_volatile}};\n\
+             use crate::nt_compat_exports;\n\
              {win32k_copy}\n\
              pub(super) fn copy(dst: *mut u8, src: *const u8) {{\n\
                  s_rtl_copy_unicode_string(dst, src);\n\
@@ -209,6 +199,51 @@ macro_rules! copy_contract {
                 $copy(dst.as_mut_ptr(), short.as_ptr());
                 assert_length_only(previous, dst, 2);
                 assert_eq!(storage, [SENTINEL, 0x41, SENTINEL, SENTINEL, SENTINEL]);
+            }
+
+            #[test]
+            fn malformed_source_cannot_read_or_write_payload() {
+                let source_storage = [0x0041, SENTINEL];
+                for source in [
+                    descriptor(4, 2, source_storage.as_ptr()),
+                    descriptor(2, 2, std::ptr::null()),
+                ] {
+                    let mut storage = [SENTINEL; 4];
+                    let previous = descriptor(2, 4, storage[1..].as_mut_ptr());
+                    let mut dst = previous;
+                    $copy(dst.as_mut_ptr(), source.as_ptr());
+                    assert_length_only(previous, dst, 0);
+                    assert_eq!(storage, [SENTINEL; 4]);
+                }
+                let source = descriptor(2, 2, source_storage.as_ptr());
+                let previous = descriptor(2, 4, std::ptr::null());
+                let mut dst = previous;
+                $copy(dst.as_mut_ptr(), source.as_ptr());
+                assert_length_only(previous, dst, 0);
+                assert_eq!(source_storage, [0x41, SENTINEL]);
+            }
+
+            #[test]
+            fn odd_source_length_copies_complete_units_and_terminates() {
+                let source_storage = [0x0041, 0x0042, 0x0043];
+                let source = descriptor(5, 6, source_storage.as_ptr());
+                let mut storage = [SENTINEL; 6];
+                let previous = descriptor(0, 8, storage[1..].as_mut_ptr());
+                let mut dst = previous;
+                $copy(dst.as_mut_ptr(), source.as_ptr());
+                assert_length_only(previous, dst, 4);
+                assert_eq!(storage, [SENTINEL, 0x41, 0x42, 0, SENTINEL, SENTINEL]);
+            }
+
+            #[test]
+            fn in_place_copy_preserves_the_same_descriptor_and_terminates() {
+                let mut storage = [SENTINEL, 0x0041, 0x0042, SENTINEL, SENTINEL];
+                let previous = descriptor(4, 6, storage[1..].as_mut_ptr());
+                let mut dst = previous;
+                let address = dst.as_mut_ptr();
+                $copy(address, address.cast_const());
+                assert_eq!(dst, previous);
+                assert_eq!(storage, [SENTINEL, 0x41, 0x42, 0, SENTINEL]);
             }
 
             #[test]
