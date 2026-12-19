@@ -50,6 +50,11 @@ fn actual_hosted_copy_imports_preserve_counted_destination_contract() {
     // The ARM64 host compiler cannot express win64; the function bodies are unchanged.
     let driver_copy = item(DRIVER, marker).replacen("extern \"win64\"", "extern \"C\"", 1);
     let win32k_copy = item(WIN32K, marker).replacen("extern \"win64\"", "extern \"C\"", 1);
+    assert!(WIN32K.contains(
+        "\"RtlAppendUnicodeStringToString\",\n        s_rtl_append_unicode_string_to_string as *const () as usize as u64"
+    ), "exercise the bound Win32k append import");
+    let win32k_append = item(WIN32K, "extern \"win64\" fn s_rtl_append_unicode_string_to_string(")
+        .replacen("extern \"win64\"", "extern \"C\"", 1);
     let mut standalone_wrappers = String::new();
     for (module, source) in [
         ("wdf", WDF),
@@ -91,9 +96,17 @@ fn actual_hosted_copy_imports_preserve_counted_destination_contract() {
          }}\n\
          mod win32k {{\n\
              use crate::nt_compat_exports;\n\
+             use std::ptr::{{read_unaligned, read_volatile, write_unaligned, write_volatile}};\n\
+             const STATUS_INVALID_PARAMETER_I32: i32 = 0xc000000du32 as i32;\n\
+             const STATUS_BUFFER_TOO_SMALL_I32: i32 = 0xc0000023u32 as i32;\n\
+             const STATUS_ACCESS_VIOLATION_I32: i32 = 0xc0000005u32 as i32;\n\
              {win32k_copy}\n\
+             {win32k_append}\n\
              pub(super) fn copy(dst: *mut u8, src: *const u8) {{\n\
                  s_rtl_copy_unicode_string(dst, src);\n\
+             }}\n\
+             pub(super) fn append(dst: *mut u8, src: *const u8) -> i32 {{\n\
+                 s_rtl_append_unicode_string_to_string(dst, src)\n\
              }}\n\
          }}\n{standalone_wrappers}\n{CASES}\n",
         size_of::<UnicodeString>(),
@@ -139,6 +152,55 @@ fn assert_length_only(before: Descriptor, after: Descriptor, length: u16) {
     let mut expected = before;
     expected[LENGTH_OFFSET..LENGTH_OFFSET + 2].copy_from_slice(&length.to_ne_bytes());
     assert_eq!(after, expected, "only the destination Length may change");
+}
+
+// #806: mirror the pinned LiberNT fallback writer's counted path construction
+// and IntDuplicateUnicodeString contract using valid, fully owned buffers.
+#[test]
+fn fallback_font_writer_duplicate_terminates_within_declared_capacity() {
+    let mut directory: Vec<u16> = r"\SystemRoot\Fonts\".encode_utf16().collect();
+    let directory_length = (directory.len() * 2) as u16;
+    directory.push(0);
+    let directory_src = descriptor(directory_length, (directory.len() * 2) as u16, directory.as_ptr());
+    let mut storage = [SENTINEL; 262];
+    let mut path = descriptor(0, 520, storage[1..].as_mut_ptr());
+    for file in ["LongerFontName-Regular.ttf", "Short.ttf"] {
+        let file: Vec<u16> = file.encode_utf16().collect();
+        let file_length = (file.len() * 2) as u16;
+        let file_src = descriptor(file_length, file_length, file.as_ptr());
+
+        // IntLoadSystemFonts reuses FileName across directory entries.
+        win32k::copy(path.as_mut_ptr(), directory_src.as_ptr());
+        assert_eq!(win32k::append(path.as_mut_ptr(), file_src.as_ptr()), 0);
+        let length = directory_length + file_length;
+        assert_eq!(path, descriptor(length, 520, storage[1..].as_ptr()));
+        let mut expected = directory[..directory.len() - 1].to_vec();
+        expected.extend_from_slice(&file);
+        expected.push(0);
+        assert_eq!(&storage[1..1 + expected.len()], expected.as_slice());
+        assert_eq!((storage[0], storage[261]), (SENTINEL, SENTINEL));
+
+        // IntGdiAddFontResourceEx hands Single the exact counted length plus
+        // one WCHAR of capacity. IntDuplicateUnicodeString allocates just
+        // that capacity and invokes the bound Copy import on its own buffer.
+        let source = descriptor(length, length + 2, storage[1..].as_ptr());
+        let mut duplicate = vec![SENTINEL; expected.len() + 2];
+        let before = descriptor(0, length + 2, duplicate[1..].as_mut_ptr());
+        let mut destination = before;
+        win32k::copy(destination.as_mut_ptr(), source.as_ptr());
+        assert_length_only(before, destination, length);
+        let declared = &duplicate[1..1 + expected.len()];
+        assert_eq!(declared, expected.as_slice(), "duplicate must terminate within MaximumLength");
+        assert_eq!((duplicate[0], duplicate[expected.len() + 1]), (SENTINEL, SENTINEL));
+
+        // Validate exactly the writer's filename and terminating WCHAR via
+        // bounded slice operations. Never run a C-string scan past capacity.
+        let end = declared.iter().position(|&unit| unit == 0).expect("bounded terminator");
+        assert_eq!(end * 2, usize::from(length));
+        let start = declared[..end].iter().rposition(|&unit| unit == u16::from(b'\\')).unwrap() + 1;
+        assert_eq!(&declared[start..end], file.as_slice());
+        assert_eq!((end - start + 1) * 2, usize::from(file_length) + 2);
+    }
 }
 
 macro_rules! copy_contract {
