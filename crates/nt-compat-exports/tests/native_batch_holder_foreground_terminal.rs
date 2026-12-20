@@ -33,7 +33,7 @@ fn an_exact_entered_foreground_terminal_can_release_the_blocked_batch_slot() {
         fixture.push_str(block(DRIVER, marker));
         fixture.push('\n');
     }
-    for marker in ["fn pending_is_background(", "pub(super) unsafe fn background_holder_ready(",
+    for marker in ["unsafe fn pending_settleable_for_holder(", "pub(super) unsafe fn background_holder_ready(",
         "unsafe fn observe_holder_settle(", "unsafe fn poll_pending(",
         "pub(super) unsafe fn service_background_holder("] {
         fixture.push_str(&block(BLOCK, marker).replace("pub(super) ", ""));
@@ -331,7 +331,10 @@ fn wrong_published_identity_cannot_consume_the_slot_even_if_hint_is_ready() {
     PUBLISHED.store(IRP, Ordering::Release);
     BAD_IDENTITY.store(true, Ordering::Release);
     assert!(unsafe { nested_device_control_completion_ready_exact(IRP) });
+    assert!(unsafe { background_holder_ready() });
+    expect_idle_effects();
     assert_eq!(unsafe { service_background_holder() }, 0);
+    assert_eq!(IO_MANAGER_PUMPS.load(Ordering::Relaxed), 1);
     assert_eq!(pending().ticket, TICKET);
     assert!(pending().terminal.is_none());
     assert_eq!((COPIES.load(Ordering::Relaxed), ACKS.load(Ordering::Relaxed),
@@ -362,7 +365,7 @@ fn guard_or_absent_route_or_reserve_blocks_selection() {
         NODE_STATE.store(0x100 | HOSTED_IRP_READY, Ordering::Release);
         gate.store(std::ptr::eq(gate, &SERVICE_ACTIVE), Ordering::Release);
         assert!(!unsafe { background_holder_ready() });
-        if std::ptr::eq(gate, &SERVICE_ACTIVE) { assert_eq!(unsafe { service_background_holder() }, 0); }
+        assert_eq!(unsafe { service_background_holder() }, 0);
         expect_idle_effects();
         assert_eq!(pending().ticket, TICKET);
     }

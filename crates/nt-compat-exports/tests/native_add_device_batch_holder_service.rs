@@ -114,7 +114,7 @@ mod writable_fs { pub mod native_snapshot_io {
     pub unsafe fn background_owner_holds_reserve() -> bool { crate::RESERVE.load(crate::Ordering::Relaxed) }
     pub unsafe fn background_outer_io_queued() -> bool { crate::ENTERABLE.load(crate::Ordering::Relaxed) }
 }}
-fn pending_is_background() -> bool { false }
+unsafe fn pending_settleable_for_holder() -> bool { false }
 mod driver_launch {
     use super::*;
     pub struct ComponentSchedulerScope;

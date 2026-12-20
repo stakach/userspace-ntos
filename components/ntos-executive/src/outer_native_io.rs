@@ -19,25 +19,26 @@ pub(crate) struct OuterNativeIo {
 /// One step a nested frame may take for a background snapshot owner holding the reserve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum BackgroundHolderStep {
-    /// Nothing: no background work, or foreground work has the slot.
+    /// Nothing: no background work, or an unready foreground command has the slot.
     None,
-    /// Settle the background owner's entered command through its terminal.
+    /// Settle the entered slot through the physical owner's terminal and strict ACK.
     Settle,
     /// Enter the background owner's next command in the vacant slot.
     Enter,
 }
 
-/// Foreground work has priority over the one physical slot. A foreground command already
-/// entered is settled by its own owner, and a queued mounted sector is left for the outer owner
-/// so the nested frame's yield still fires (`nested_ready` requires a vacant slot).
+/// Foreground admission keeps priority over the one physical slot. The existing physical
+/// owner may settle an entered background command or a foreground command with a terminal
+/// readiness hint. A queued mounted sector is still left for the outer owner when the slot
+/// is vacant (`nested_ready` requires a vacant slot).
 pub(crate) const fn background_holder_step(
     slot_occupied: bool,
-    occupant_is_background: bool,
+    occupant_settleable: bool,
     sector_queued: bool,
     background_enterable: bool,
 ) -> BackgroundHolderStep {
     if slot_occupied {
-        if occupant_is_background { BackgroundHolderStep::Settle } else { BackgroundHolderStep::None }
+        if occupant_settleable { BackgroundHolderStep::Settle } else { BackgroundHolderStep::None }
     } else if !sector_queued && background_enterable {
         BackgroundHolderStep::Enter
     } else {

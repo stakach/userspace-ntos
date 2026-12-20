@@ -155,7 +155,7 @@ fn the_nested_frame_drives_the_background_holder_in_place() {
         .next()
         .unwrap();
     assert!(ready.contains("background_owner_holds_reserve()"),
-        "only a background owner that holds the reserve is driven");
+        "a holder pass requires the independent background reserve to be held");
 }
 
 #[test]
@@ -242,7 +242,7 @@ fn foreground_sectors_keep_priority_and_the_holder_still_completes() {
     assert!(checkpoint_done != usize::MAX, "the holder still completes");
     assert_eq!(background_holder_step(false, false, true, true), BackgroundHolderStep::None);
     assert_eq!(background_holder_step(true, false, false, true), BackgroundHolderStep::None,
-        "a foreground command is settled by its own owner");
+        "an unready foreground command keeps its exact occupied slot");
     assert_eq!(background_holder_step(true, true, true, true), BackgroundHolderStep::Settle);
     assert_eq!(background_holder_step(false, false, false, true), BackgroundHolderStep::Enter);
 }
