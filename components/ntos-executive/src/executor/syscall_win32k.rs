@@ -133,7 +133,7 @@ pub(super) unsafe fn syscall_win32k_route(
     lp: &mut LoopState<'_>,
     ev: &Event,
     call: &Syscall,
-    sc: &mut SyscallOutcome,
+    sc: &mut SyscallOutcome<'_>,
 ) -> ControlFlow<Turn> {
     let mut nt_handler = &mut *lp.handler;
     let procs = &mut *lp.procs.procs;

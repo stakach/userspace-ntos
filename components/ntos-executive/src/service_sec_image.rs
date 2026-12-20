@@ -12814,7 +12814,7 @@ unsafe fn capture_builtin_class_key(
 /// Initialize the live executive once and service its hosted processes, starting with the primary
 /// image and its ntdll. Generated SEC_IMAGE probes use `sec_image_diagnostic` instead.
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum PrimaryBootstrapStage { Runtime, ExecutionRole, Vspace }
+pub(crate) enum PrimaryBootstrapStage { Runtime, ExecutionRole, Vspace, SyscallScratch }
 
 #[derive(Clone, Copy)]
 pub(crate) struct PrimaryBootstrapOrigin {
@@ -12928,6 +12928,14 @@ pub(crate) unsafe fn service_sec_image(
         tid: primary_spawn.main_runtime.thread_id,
         tcb: primary_spawn.main_tcb,
         sched_context: primary_spawn.main_mechanism.sched_context,
+    };
+    let Some(start_driver_transfer_scratch) = loop_syscall::reserve_start_driver_transfer_scratch()
+    else {
+        return Err(primary_bootstrap_failure(
+            PrimaryBootstrapStage::SyscallScratch,
+            nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw() as u32,
+            None, primary_spawn, primary_origin,
+        ));
     };
     if let Some(runtime) = hosted_process_runtime_for_pi(primary_pi) {
         if let Some(spawned) = runtime.spawned {
@@ -13311,6 +13319,7 @@ pub(crate) unsafe fn service_sec_image(
         memory_context,
         handler: nt_handler,
         dispatcher: &nt_dispatcher,
+        start_driver_transfer_scratch: Some(start_driver_transfer_scratch),
         diag: Diag {
             ssn_ring,
             ssn_ring_badge,
