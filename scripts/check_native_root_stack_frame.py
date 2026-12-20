@@ -200,6 +200,7 @@ INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{2}\s+)+\s*([\w.]+)\s*(
 ROOT_STACK_BYTES = 1024 * 1024
 STATIC_DEPTH_TARGET = "ntos_executive::win32k_glue::win32k_dispatch_wide_observed_inner"
 STATIC_PATH_EDGE_BUDGET = 250_000
+STATIC_SEED_CANDIDATES = 256
 INSTRUCTION_PREFIXES = {"notrack", "bnd", "rep", "repz", "repe", "repnz", "repne",
                         "lock", "data16", "addr16", "addr32", "rex", "rex64",
                         "cs", "ds", "es", "fs", "gs", "ss"}
@@ -330,39 +331,82 @@ def resolved_calls(entries, call_sites):
     return edges, total, unresolved
 
 
+def weighted_shortest_links(entries, edges, origin):
+    """Shortest-distance paths, choosing the heaviest frame sum at each equal distance."""
+    distance = {origin: 0}
+    weight = {origin: entries[origin][1]}
+    link = {}
+    queue = deque([origin])
+    while queue:
+        node = queue.popleft()
+        for neighbor in sorted(edges.get(node, ())):
+            candidate_distance = distance[node] + 1
+            candidate_weight = weight[node] + entries[neighbor][1]
+            if neighbor not in distance:
+                distance[neighbor] = candidate_distance
+                weight[neighbor] = candidate_weight
+                link[neighbor] = node
+                queue.append(neighbor)
+            elif distance[neighbor] == candidate_distance and (
+                candidate_weight > weight[neighbor]
+                or (candidate_weight == weight[neighbor] and node < link[neighbor])
+            ):
+                # All previous-distance nodes are processed before this neighbor.
+                weight[neighbor] = candidate_weight
+                link[neighbor] = node
+    return distance, weight, link
+
+
 def deepest_resolved_path(entries, edges, start, target, budget=STATIC_PATH_EDGE_BUDGET):
     """Bounded search of simple call-graph paths. No repeated function/re-entry is counted."""
-    # Restrict exploration to nodes with a resolved path to the target. The reverse BFS also
-    # supplies an initial valid path, so a truncated search can always report a concrete one.
+    # Restrict exploration to nodes with a resolved path to the target. Reverse BFS also
+    # supplies a concrete initial path, independent of the bounded DFS.
     predecessors = defaultdict(list)
     for caller, callees in edges.items():
         for callee in callees:
             predecessors[callee].append(caller)
-    distance = {target: 0}
-    next_hop = {}
-    queue = deque([target])
-    while queue:
-        node = queue.popleft()
-        for parent in sorted(predecessors[node]):
-            if parent not in distance:
-                distance[parent] = distance[node] + 1
-                next_hop[parent] = node
-                queue.append(parent)
+    distance, suffix_bytes, next_hop = weighted_shortest_links(entries, predecessors, target)
     if start not in distance:
         return None, 0, False
-    first_path = [start]
-    while first_path[-1] != target:
-        first_path.append(next_hop[first_path[-1]])
-    best = first_path
-    best_bytes = sum(entries[node][1] for node in first_path)
+    best = [start]
+    while best[-1] != target:
+        best.append(next_hop[best[-1]])
+    best_bytes = suffix_bytes[start]
     if start == target:
         return best, 0, False
-    # Prefer large frames and then short routes to the target, with deterministic tie breaking.
+    # Enter the most promising weighted suffix first, while retaining deterministic ties.
     successors = {
         node: sorted((child for child in edges.get(node, ()) if child in distance),
-                     key=lambda child: (-entries[child][1], distance[child], child))
+                     key=lambda child: (-suffix_bytes[child], distance[child], child))
         for node in distance
     }
+    # A high-frame branch can have reverse reachability entirely through an ancestor.
+    # Such a branch may consume the DFS budget before another valid deep path is visited.
+    # Seed from weighted shortest prefixes and suffixes through reachable pivots. Both
+    # chains individually follow exact resolved edges; their combination is used only
+    # when disjoint except at the pivot. Bound the candidate reconstruction work.
+    _, prefix_bytes, previous = weighted_shortest_links(entries, successors, start)
+    candidates = sorted(
+        ((size + suffix_bytes[node] - entries[node][1], node)
+         for node, size in prefix_bytes.items()),
+        key=lambda candidate: (-candidate[0], candidate[1]),
+    )
+    for size, pivot in candidates[:STATIC_SEED_CANDIDATES]:
+        if size <= best_bytes:
+            break
+        prefix = [pivot]
+        while prefix[-1] != start:
+            prefix.append(previous[prefix[-1]])
+        prefix.reverse()
+        suffix = []
+        node = pivot
+        while node != target:
+            node = next_hop[node]
+            suffix.append(node)
+        if set(prefix).isdisjoint(suffix):
+            best, best_bytes = prefix + suffix, size
+            break
+
     path = [start]
     visited = {start}
     path_bytes = entries[start][1]
