@@ -122,6 +122,9 @@ pub enum HostedIrqDispatchKind {
     /// One root-owned target IRP dispatch. Its entry IRQL is copied from the authenticated
     /// source call (up to DISPATCH_LEVEL), never inferred from the target worker.
     IrpDispatch = 5,
+    /// A root-owned provider import on a separate private lane transaction. Its retained
+    /// import owner can settle an entered DMA gate wait without replaying the export.
+    ProviderImport = 6,
 }
 
 impl HostedIrqDispatchKind {
@@ -132,6 +135,7 @@ impl HostedIrqDispatchKind {
             3 => Some(Self::ProviderCallback),
             4 => Some(Self::ClassServiceCallback),
             5 => Some(Self::IrpDispatch),
+            6 => Some(Self::ProviderImport),
             _ => None,
         }
     }
@@ -570,8 +574,9 @@ impl HostedIrqDispatchCommand {
         match self.kind {
             HostedIrqDispatchKind::InterruptService => HostedIrqTransactionClass::Interrupt,
             HostedIrqDispatchKind::DeferredProcedure => HostedIrqTransactionClass::Dpc,
-            HostedIrqDispatchKind::ProviderCallback | HostedIrqDispatchKind::ClassServiceCallback
-            | HostedIrqDispatchKind::IrpDispatch => HostedIrqTransactionClass::Callback,
+            HostedIrqDispatchKind::ProviderCallback | HostedIrqDispatchKind::ProviderImport
+            | HostedIrqDispatchKind::ClassServiceCallback | HostedIrqDispatchKind::IrpDispatch =>
+                HostedIrqTransactionClass::Callback,
         }
     }
 
@@ -579,7 +584,7 @@ impl HostedIrqDispatchCommand {
         match self.kind {
             HostedIrqDispatchKind::InterruptService => self.synchronize_irql,
             HostedIrqDispatchKind::DeferredProcedure | HostedIrqDispatchKind::ProviderCallback
-                | HostedIrqDispatchKind::ClassServiceCallback
+                | HostedIrqDispatchKind::ProviderImport | HostedIrqDispatchKind::ClassServiceCallback
                 | HostedIrqDispatchKind::IrpDispatch => {
                 self.entry_irql
             }
@@ -601,6 +606,10 @@ impl HostedIrqDispatchCommand {
                 self.entry_irql == 2 && self.synchronize_irql == 2
             }
             HostedIrqDispatchKind::ProviderCallback => self.synchronize_irql == self.entry_irql,
+            HostedIrqDispatchKind::ProviderImport => {
+                self.synchronize_irql == self.entry_irql && self.object == 0 && self.context == 0
+                    && self.argument_count as usize == HOSTED_IRQ_ARENA_ARGUMENT_CAP
+            }
             HostedIrqDispatchKind::ClassServiceCallback => {
                 self.entry_irql == 2 && self.synchronize_irql == 2
                     && self.argument_count == 4
@@ -2143,6 +2152,7 @@ impl HostedIrqSlotPage {
                         || class == HostedIrqTransactionClass::Interrupt)
                     && (kind != HostedIrqDispatchKind::DeferredProcedure
                         || (class == HostedIrqTransactionClass::Dpc && token.depth == 0))
+                    && (kind != HostedIrqDispatchKind::ProviderImport || token.depth == 0)
                     && (kind != HostedIrqDispatchKind::ClassServiceCallback
                         || class == HostedIrqTransactionClass::Callback)
                     && (kind != HostedIrqDispatchKind::IrpDispatch
@@ -2387,6 +2397,7 @@ impl HostedIrqDispatchPage {
                 && transaction.class != HostedIrqTransactionClass::Interrupt)
             || (command.kind == HostedIrqDispatchKind::DeferredProcedure
                 && (transaction.class != HostedIrqTransactionClass::Dpc || depth != 0))
+            || (command.kind == HostedIrqDispatchKind::ProviderImport && depth != 0)
             || (command.kind == HostedIrqDispatchKind::ClassServiceCallback
                 && transaction.class != HostedIrqTransactionClass::Callback)
             || (command.kind == HostedIrqDispatchKind::IrpDispatch
@@ -2822,7 +2833,7 @@ mod tests {
         let (entry_irql, synchronize_irql) = match kind {
             HostedIrqDispatchKind::InterruptService => (5, 7),
             HostedIrqDispatchKind::DeferredProcedure => (2, 2),
-            HostedIrqDispatchKind::ProviderCallback
+            HostedIrqDispatchKind::ProviderCallback | HostedIrqDispatchKind::ProviderImport
             | HostedIrqDispatchKind::ClassServiceCallback
             | HostedIrqDispatchKind::IrpDispatch => (2, 2),
         };

@@ -12768,14 +12768,15 @@ impl HostedDmaAllocationGuard {
                             hosted_irq_lane_protocol_fault(list);
                         }
                     };
-                    if depth != 0 || !matches!(kind,
-                        nt_hosted_runtime::HostedIrqDispatchKind::InterruptService
-                            | nt_hosted_runtime::HostedIrqDispatchKind::DeferredProcedure)
-                    {
-                        // A fresh cross-lane nested dispatch starts at depth zero too. Its
-                        // provider/class/IRP continuation still owns root-side post-processing
-                        // on the native stack. Preserve the existing nonreturning nested wall
-                        // until that continuation can be moved across root turns.
+                    use nt_hosted_runtime::{HostedIrqDispatchKind as Kind,
+                        HostedIrqTransactionClass as Class};
+                    let gate_wait_owned = matches!(kind, Kind::InterruptService | Kind::DeferredProcedure)
+                        || (kind == Kind::ProviderImport
+                            && matches!(transaction.class, Class::Interrupt | Class::Dpc));
+                    if depth != 0 || !gate_wait_owned {
+                        // Only the typed import has a root-owned post-dispatch continuation.
+                        // Generic provider callbacks, class/IRP dispatches and same-lane
+                        // nesting still cannot yield this entered worker to the root retry.
                         HOSTED_DMA_GATE_WAIT_NESTED_WALLED.fetch_add(1, Ordering::Relaxed);
                         drop(waiter);
                         hosted_irq_lane_protocol_fault(list);
@@ -16693,7 +16694,8 @@ unsafe fn hosted_irq_lane_invoke(
                 values: [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_RESULT_CAP],
             }
         }
-        nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback => {
+        nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback
+        | nt_hosted_runtime::HostedIrqDispatchKind::ProviderImport => {
             let result = call_hosted_pe(command.routine, &[
                 command.arguments[0],
                 command.arguments[1],
