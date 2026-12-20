@@ -1,15 +1,24 @@
 """Parser checks for the native root-stack frame gate."""
 
+import contextlib
+import io
 import unittest
+from unittest import mock
 
 from scripts.check_native_root_stack_frame import (
     MAX_IMAGE_FRAME_BYTES,
     SERVICE_LOOP_FUNCTIONS,
     TOP_FRAMES_SUM_BYTES,
+    STATIC_DEPTH_TARGET,
+    deepest_resolved_path,
+    report_static_depth,
+    resolved_calls,
+    static_call_targets,
     check_image_budget,
     check_named_budget,
     frame_bytes_from_disassembly,
     image_frames,
+    measure_image,
 )
 
 
@@ -121,6 +130,136 @@ class NativeImageFrameBudgetTests(unittest.TestCase):
         self.assertEqual(check_image_budget(frames, top=2, max_frame=0x10568,
                                             top_sum=0x10568 + 0x88),
                          [f"top-2 frames total {0x10568 + 0x8000} bytes exceeds {0x10568 + 0x88}"])
+
+
+class StaticRootDepthTests(unittest.TestCase):
+    def test_direct_and_absolute_register_calls_with_clobber_controls(self):
+        asm = """
+ 1000: e8 00 00 00 00 call 2000 <direct>
+ 1005: 48 b8 00 30 00 00 00 00 00 00 movabs $0x3000,%rax
+ 100f: 48 89 df mov %rbx,%rdi
+ 1012: ff d0 call *%rax
+ 1014: ff d0 call *%rax
+ 1016: 48 b8 00 30 00 00 00 00 00 00 movabs $0x3000,%rax
+ 1020: b0 01 mov $0x1,%al
+ 1022: ff d0 call *%rax
+ 1024: 49 ba 00 40 00 00 00 00 00 00 movabs $0x4000,%r10
+ 102e: 45 89 c2 mov %r8d,%r10d
+ 1031: 41 ff d2 call *%r10
+ 1034: 48 b8 00 50 00 00 00 00 00 00 movabs $0x5000,%rax
+ 103e: 48 f7 e3 mul %rbx
+ 1041: ff d0 call *%rax
+ 1043: ff 50 08 call *0x8(%rax)
+ 1046: 48 b8 00 60 00 00 00 00 00 00 movabs $0x6000,%rax
+ 1050: 48 0f b1 d3 cmpxchg %rdx,%rbx
+ 1054: ff d0 call *%rax
+"""
+        self.assertEqual(static_call_targets(asm.splitlines()),
+                         [0x2000, 0x3000, None, None, None, None, None, None])
+
+    def test_prefixed_calls_count_as_unknown_and_prefixed_jumps_invalidate(self):
+        asm = """
+ 1000: 48 b8 00 20 00 00 00 00 00 00 movabs $0x2000,%rax
+ 100a: 3e ff d0 notrack call *%rax
+ 100d: f2 e8 00 00 00 00 bnd call 2000 <direct>
+ 1013: 48 ff d0 rex.W call *%rax
+ 1016: f2 eb 0a bnd jmp 1023 <example+0x23>
+ 1019: 48 b8 00 20 00 00 00 00 00 00 movabs $0x2000,%rax
+ 1023: ff d0 call *%rax
+ 1025: e8 00 00 00 00 call 2000 <direct>
+"""
+        self.assertEqual(static_call_targets(asm.splitlines()), [None, None, None, None, 0x2000])
+
+    def test_branch_targets_invalidate_a_linear_constant(self):
+        asm = """
+ 1000: 75 0a jne 100c <example+0xc>
+ 1002: 48 b8 00 20 00 00 00 00 00 00 movabs $0x2000,%rax
+ 100c: ff d0 call *%rax
+ 100e: 48 b8 00 30 00 00 00 00 00 00 movabs $0x3000,%rax
+ 1018: eb 02 jmp 101c <example+0x1c>
+ 101a: 90 nop
+ 101c: ff d0 call *%rax
+"""
+        self.assertEqual(static_call_targets(asm.splitlines()), [None, None])
+
+    def test_exact_symbol_entry_calls_and_frames_from_same_listing(self):
+        listing = IMAGE_LISTING
+        listing += """
+000001000085d500 <_start>:
+ 1000085d500: 48 81 ec 00 01 00 00  sub $0x100,%rsp
+ 1000085d507: 48 b8 38 d2 85 00 01  movabs $0x1000085d238,%rax
+ 1000085d50e: 00 00 00
+ 1000085d511: ff d0 call *%rax
+ 1000085d513: e8 00 00 00 00 call 1000085d301 <core::fmt::write+1>
+ 1000085d518: ff d0 call *%rax
+"""
+        entries, sites = {}, {}
+        frames = image_frames(listing.splitlines(True), sites, entries)
+        self.assertEqual(frames["_start"], 0x100)
+        self.assertEqual(frames[STATIC_DEPTH_TARGET], 0x10568)
+        edges, total, unresolved = resolved_calls(entries, sites)
+        self.assertEqual(edges[0x1000085d500], {0x1000085d238})
+        self.assertEqual((total, unresolved), (3, 2))
+        path, _, _ = deepest_resolved_path(entries, edges, 0x1000085d500, 0x1000085d238)
+        self.assertEqual(path, [0x1000085d500, 0x1000085d238])
+
+    def test_deeper_static_path_avoids_reentry_and_unreachable_branch(self):
+        entries = {1: ("_start", 10), 2: ("short", 20), 3: ("deep", 50),
+                   4: ("nested", 40), 5: (STATIC_DEPTH_TARGET, 30), 6: ("dead", 10000)}
+        edges = {1: {2, 3, 6}, 2: {5}, 3: {4}, 4: {1, 3, 5}, 6: {6}}
+        path, examined, truncated = deepest_resolved_path(entries, edges, 1, 5)
+        self.assertEqual(path, [1, 3, 4, 5])
+        self.assertGreater(examined, 0)
+        self.assertFalse(truncated)
+
+    def test_exhausted_budget_still_reports_a_concrete_resolved_path(self):
+        entries = {1: ("_start", 10), 2: ("middle", 20), 3: (STATIC_DEPTH_TARGET, 30)}
+        path, examined, truncated = deepest_resolved_path(entries, {1: {2}, 2: {3}}, 1, 3, budget=0)
+        self.assertEqual(path, [1, 2, 3])
+        self.assertEqual(examined, 0)
+        self.assertTrue(truncated)
+        self.assertEqual(deepest_resolved_path(entries, {1: {2}}, 1, 3), (None, 0, False))
+
+    def test_warning_reports_measured_uncertainty_and_headroom_without_gate_failure(self):
+        entries = {1: ("_start", 100), 2: (STATIC_DEPTH_TARGET, 200), 3: ("other", 10)}
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            report_static_depth(entries, {1: [2, None, 7]}, budget=0)
+        text = output.getvalue()
+        self.assertIn("2/3 parsed call sites unresolved (66.7%)", text)
+        self.assertIn("300 bytes of prologue reservations", text)
+        self.assertIn("1048276 bytes estimated headroom", text)
+        self.assertIn("search budget reached", text)
+        self.assertIn("may combine infeasible branches", text)
+        self.assertIn("_start (100) -> " + STATIC_DEPTH_TARGET + " (200)", text)
+        for incomplete, sites in [({1: entries[1]}, {}), (entries, {1: [3]})]:
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                report_static_depth(incomplete, sites)
+            self.assertIn("depth unavailable", output.getvalue())
+
+    def test_no_parsed_calls_reports_unavailable(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            report_static_depth({1: ("_start", 100), 2: (STATIC_DEPTH_TARGET, 200)}, {})
+        self.assertIn("no parsed call sites", output.getvalue())
+        self.assertNotIn("0.0%", output.getvalue())
+
+    def test_optional_parser_or_report_failure_does_not_fail_frame_measurement(self):
+        expected = image_frames(IMAGE_LISTING.splitlines(True))
+        for failing_function in ("static_call_targets", "report_static_depth"):
+            with self.subTest(failing_function=failing_function):
+                process = mock.MagicMock()
+                process.__enter__.return_value.stdout = IMAGE_LISTING.splitlines(True)
+                process.__enter__.return_value.returncode = 0
+                output = io.StringIO()
+                with mock.patch("scripts.check_native_root_stack_frame.subprocess.Popen",
+                                return_value=process), mock.patch(
+                    "scripts.check_native_root_stack_frame." + failing_function,
+                    side_effect=ValueError("optional analysis failed"),
+                ), contextlib.redirect_stdout(output):
+                    self.assertEqual(measure_image("image", "objdump"), expected)
+                self.assertIn("depth unavailable", output.getvalue())
 
 
 class ServiceLoopFrameBudgetTests(unittest.TestCase):
