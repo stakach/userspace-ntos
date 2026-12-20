@@ -4395,23 +4395,12 @@ pub(crate) fn observe_copied_left_button_message(
     else { return; };
     let sequence = crate::executor::local().gui_mouse_message_traces.fetch_add(1, Ordering::Relaxed);
     if sequence >= 128 { return; }
-    print_str(b"[gui-left-button-message] sequence=");
-    print_u64(sequence + 1);
-    print_str(b" pi/tid/badge/dispatch/ssn/hwnd/message/wparam/lparam/time/pt=");
-    print_u64(pi as u64);
-    print_str(b"/"); print_u64(tid);
-    print_str(b"/"); print_hex_u64(badge);
-    print_str(b"/"); print_u64(dispatch_id);
-    print_str(b"/"); print_hex_u64(ssn);
-    print_str(b"/"); print_hex_u64(mouse.hwnd);
-    print_str(b"/"); print_hex(mouse.message);
-    print_str(b"/"); print_hex_u64(mouse.wparam);
-    print_str(b"/"); print_hex_u64(mouse.lparam);
-    print_str(b"/"); print_u64(mouse.time as u64);
-    print_str(b"/"); print_hex(mouse.x as u32);
-    print_str(b"/"); print_hex(mouse.y as u32);
-    print_str(b" stage="); print_str(stage);
-    print_str(b"\n");
+    let stage = core::str::from_utf8(stage).unwrap_or("unknown");
+    crate::serial_records::print_exact_line(format_args!(
+        "[gui-left-button-message] sequence={} pi/tid/badge/dispatch/ssn/hwnd/message/wparam/lparam/time/pt={pi}/{tid}/0x{badge:016x}/{dispatch_id}/0x{ssn:016x}/0x{:016x}/0x{:08x}/0x{:016x}/0x{:016x}/{}/0x{:08x}/0x{:08x} stage={stage}",
+        sequence + 1, mouse.hwnd, mouse.message, mouse.wparam, mouse.lparam,
+        mouse.time, mouse.x as u32, mouse.y as u32,
+    ));
 }
 
 unsafe fn process_completed_user_callback_outer_dispatch(

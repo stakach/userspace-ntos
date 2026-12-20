@@ -5,7 +5,7 @@ use nt_printf::record::LineBuffer;
 
 static READY: AtomicBool = AtomicBool::new(false);
 static mut ROOT_LINES: LineBuffer<4096> = LineBuffer::new();
-/// Bytes Root fed to its serial framing; components and workers never reach the counter.
+/// Bytes Root supplied to serial output; components and workers never reach the counter.
 static ROOT_SERIAL_BYTES: AtomicU64 = AtomicU64::new(0);
 // Count only complete records emitted by Root. The syscall and kernel serial write are included.
 static ROOT_RECORD_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -50,13 +50,40 @@ pub fn print_str(bytes: &[u8]) {
         ROOT_SERIAL_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         // Only Root's private page contains a pointer. The record syscall is non-IPC and
         // cannot reenter the single Root executor while its framing buffer is borrowed.
-        (&mut *(anchor as *mut LineBuffer<4096>)).feed(bytes, |record| {
-            let started = crate::disk_census_ticks();
-            sel4_rt::print_record(record);
-            let elapsed = crate::disk_census_ticks().saturating_sub(started);
-            ROOT_RECORD_BYTES.fetch_add(record.len() as u64, Ordering::Relaxed);
-            ROOT_RECORD_TICKS.fetch_add(elapsed, Ordering::Relaxed);
-        });
+        (&mut *(anchor as *mut LineBuffer<4096>)).feed(bytes, emit_root_record);
+    }
+}
+
+fn emit_root_record(record: &[u8]) {
+    let started = crate::disk_census_ticks();
+    sel4_rt::print_record(record);
+    let elapsed = crate::disk_census_ticks().saturating_sub(started);
+    ROOT_RECORD_BYTES.fetch_add(record.len() as u64, Ordering::Relaxed);
+    ROOT_RECORD_TICKS.fetch_add(elapsed, Ordering::Relaxed);
+}
+
+/// Emit a standalone receipt even if another domain left the serial line incomplete.
+/// Both boundaries and the complete formatted body share one bounded debug syscall.
+/// Rejected formatting emits only a distinct diagnostic, never a partial receipt.
+#[cold]
+#[inline(never)]
+pub(crate) fn print_exact_line(args: core::fmt::Arguments<'_>) {
+    use core::fmt::Write;
+    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    let valid = record.push_bytes(b"\n")
+        && record.write_fmt(args).is_ok()
+        && !record.bytes()[1..].iter().any(|byte| matches!(*byte, b'\r' | b'\n'))
+        && record.push_bytes(b"\n");
+    let bytes = if valid && !record.overflowed() {
+        record.bytes()
+    } else {
+        b"\n[exact-line-rejected]\n"
+    };
+    if is_root_executor() {
+        ROOT_SERIAL_BYTES.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        emit_root_record(bytes);
+    } else {
+        sel4_rt::print_record(bytes);
     }
 }
 
