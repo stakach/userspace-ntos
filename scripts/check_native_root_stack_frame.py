@@ -35,15 +35,17 @@ MAX_FRAME_BYTES = 8192
 # acknowledged kernel job recipient through its readiness result: top 16 together 1,209,408.
 # Step 5 replaced privilege-check capture scratch with fallible count-sized allocations:
 # nt_privilege_check is 120 bytes, largest 87,368 bytes (pending_start_driver_load_redrive_all),
-# and top 16 together 1,094,048 bytes.
+# and top 16 together 1,094,048 bytes. Step 6 keeps unchanged START load owners in place:
+# redrive_all 40 bytes, transfer 28,904, consuming 58,200; largest 78,264 bytes
+# (admit_pending_win32k_dispatch), top 16 together 1,065,984 bytes.
 #
 # The ratchet is "measured + margin": each budget is the last measured value plus a fixed
 # margin for compiler drift across the nightly toolchains we track, not for new stack
 # scratch. The margin is 8 KiB on the largest frame and 4 pages on the top-16 sum. When a
 # step moves large frames off the stack, update the measured values; keep the margins.
 TOP_FRAMES = 16
-MEASURED_LARGEST_FRAME_BYTES = 87_368
-MEASURED_TOP_FRAMES_SUM_BYTES = 1_094_048
+MEASURED_LARGEST_FRAME_BYTES = 78_264
+MEASURED_TOP_FRAMES_SUM_BYTES = 1_065_984
 LARGEST_FRAME_MARGIN_BYTES = 8 * 1024
 TOP_FRAMES_SUM_MARGIN_BYTES = 4 * 4096
 MAX_IMAGE_FRAME_BYTES = MEASURED_LARGEST_FRAME_BYTES + LARGEST_FRAME_MARGIN_BYTES
@@ -89,6 +91,8 @@ SERVICE_LOOP_FUNCTIONS = (
     "::{closure#0}>",
     "<ntos_executive::ExecNtHandler>::nt_privilege_check",
     "ntos_executive::service_sec_image::pending_start_driver_load_redrive_all",
+    "ntos_executive::service_sec_image::redrive_start_load_transfer",
+    "ntos_executive::service_sec_image::redrive_start_load_consuming",
 )
 # A prologue is the first instructions of a function; later stack adjustments are not frames.
 PROLOGUE_LINES = 40
