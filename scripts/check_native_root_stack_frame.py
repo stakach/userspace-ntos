@@ -20,6 +20,7 @@ import argparse
 import re
 import shutil
 import subprocess
+from collections import defaultdict, deque
 from pathlib import Path
 
 
@@ -34,15 +35,17 @@ MAX_FRAME_BYTES = 8192
 # acknowledged kernel job recipient through its readiness result: top 16 together 1,209,408.
 # Step 5 replaced privilege-check capture scratch with fallible count-sized allocations:
 # nt_privilege_check is 120 bytes, largest 87,368 bytes (pending_start_driver_load_redrive_all),
-# and top 16 together 1,094,048 bytes.
+# and top 16 together 1,094,048 bytes. Step 6 keeps unchanged START load owners in place:
+# redrive_all 40 bytes, transfer 28,904, consuming 58,200; largest 78,264 bytes
+# (admit_pending_win32k_dispatch), top 16 together 1,065,984 bytes.
 #
 # The ratchet is "measured + margin": each budget is the last measured value plus a fixed
 # margin for compiler drift across the nightly toolchains we track, not for new stack
 # scratch. The margin is 8 KiB on the largest frame and 4 pages on the top-16 sum. When a
 # step moves large frames off the stack, update the measured values; keep the margins.
 TOP_FRAMES = 16
-MEASURED_LARGEST_FRAME_BYTES = 87_368
-MEASURED_TOP_FRAMES_SUM_BYTES = 1_094_048
+MEASURED_LARGEST_FRAME_BYTES = 78_264
+MEASURED_TOP_FRAMES_SUM_BYTES = 1_065_984
 LARGEST_FRAME_MARGIN_BYTES = 8 * 1024
 TOP_FRAMES_SUM_MARGIN_BYTES = 4 * 4096
 MAX_IMAGE_FRAME_BYTES = MEASURED_LARGEST_FRAME_BYTES + LARGEST_FRAME_MARGIN_BYTES
@@ -87,6 +90,9 @@ SERVICE_LOOP_FUNCTIONS = (
     "::<ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions"
     "::{closure#0}>",
     "<ntos_executive::ExecNtHandler>::nt_privilege_check",
+    "ntos_executive::service_sec_image::pending_start_driver_load_redrive_all",
+    "ntos_executive::service_sec_image::redrive_start_load_transfer",
+    "ntos_executive::service_sec_image::redrive_start_load_consuming",
 )
 # A prologue is the first instructions of a function; later stack adjustments are not frames.
 PROLOGUE_LINES = 40
@@ -189,31 +195,231 @@ def frame_bytes(elf, objdump, address):
     return frame_bytes_from_disassembly(asm)
 
 
-SYMBOL = re.compile(r"^[0-9a-f]+ <(.+)>:$")
+SYMBOL = re.compile(r"^([0-9a-f]+) <(.+)>:$")
+INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{2}\s+)+\s*([\w.]+)\s*(.*)$")
+ROOT_STACK_BYTES = 1024 * 1024
+STATIC_DEPTH_TARGET = "ntos_executive::win32k_glue::win32k_dispatch_wide_observed_inner"
+STATIC_PATH_EDGE_BUDGET = 250_000
+INSTRUCTION_PREFIXES = {"notrack", "bnd", "rep", "repz", "repe", "repnz", "repne",
+                        "lock", "data16", "addr16", "addr32", "rex", "rex64",
+                        "cs", "ds", "es", "fs", "gs", "ss"}
+
+# The production image normally calls absolute addresses loaded into registers.
+# Infer only simple constants within straight-line instruction sequences. Invalidate
+# a whole register family on a partial write; unknown instructions forget all facts.
+REGISTER_FAMILIES = {}
+for family in ("rax eax ax al ah", "rbx ebx bx bl bh", "rcx ecx cx cl ch",
+               "rdx edx dx dl dh", "rsi esi si sil", "rdi edi di dil", "rbp ebp bp bpl"):
+    names = family.split()
+    REGISTER_FAMILIES.update((name, names[0]) for name in names)
+for index in range(8, 16):
+    name = f"r{index}"
+    REGISTER_FAMILIES.update((name + suffix, name) for suffix in ("", "d", "w", "b"))
 
 
-def image_frames(lines):
-    """Frame bytes of every function in a full `objdump -d` listing, by symbol name."""
+def direct_address(operand):
+    match = re.match(r"^(?:0x)?([0-9a-f]+)(?:\s|$)", operand)
+    return int(match.group(1), 16) if match else None
+
+
+def branch(opcode):
+    return opcode.startswith(("j", "loop", "ret", "iret"))
+
+
+def static_call_targets(lines):
+    """One target per textual call; None means this syntactic inference did not resolve it."""
+    instructions = []
+    for line in lines:
+        # GNU objdump wraps long encodings onto byte-only continuation rows.
+        # They are not new instructions and cannot clobber a tracked constant.
+        if re.fullmatch(r"\s*[0-9a-f]+:\s*(?:[0-9a-f]{2}\s*)+", line):
+            continue
+        if match := INSTRUCTION.match(line):
+            address, opcode, operands = match.groups()
+            operands = operands.split("#", 1)[0].strip()
+            prefixed = False
+            while operands and (opcode in INSTRUCTION_PREFIXES or opcode.startswith("rex.")):
+                parts = operands.split(None, 1)
+                opcode, operands = parts[0], parts[1] if len(parts) > 1 else ""
+                prefixed = True
+            instructions.append((int(address, 16), opcode, operands, prefixed))
+    branch_targets = {direct_address(operands) for _, opcode, operands, _ in instructions
+                      if branch(opcode)}
+    registers = {}
+    targets = []
+    for address, opcode, operands, prefixed in instructions:
+        if address in branch_targets:
+            registers.clear()
+        if prefixed or opcode.startswith("lcall"):
+            # Count even calls whose prefixes or far-call encoding we do not infer.
+            if opcode.startswith(("call", "lcall")):
+                targets.append(None)
+            registers.clear()
+        elif opcode.startswith("call"):
+            target = direct_address(operands)
+            if match := re.fullmatch(r"\*%([a-z0-9]+)", operands):
+                target = registers.get(match.group(1))
+            targets.append(target)
+            registers.clear()
+        elif branch(opcode):
+            registers.clear()
+        elif opcode in ("mov", "movabs", "movq", "movl", "movw", "movb", "lea", "leaq", "leal"):
+            destination = operands.rsplit(",", 1)[-1].strip().removeprefix("%")
+            family = REGISTER_FAMILIES.get(destination)
+            if family is not None:
+                registers.pop(family, None)
+                immediate = re.fullmatch(r"\$0x([0-9a-f]+),\s*%[a-z0-9]+", operands)
+                if destination == family and immediate and opcode in ("mov", "movabs", "movq"):
+                    registers[family] = int(immediate.group(1), 16)
+        elif opcode not in ("cmp", "cmpq", "cmpl", "cmpw", "cmpb", "test", "testq",
+                             "testl", "testw", "testb", "nop", "nopl", "nopw", "push", "pushq",
+                             "pushf", "pushfq"):
+            registers.clear()
+    return targets
+
+
+def image_frames(lines, call_sites=None, entries=None, static_errors=None):
+    """Measure the existing frame gate and optionally collect call sites in the same listing."""
     frames = {}
-    name, prologue = None, []
+    address, name, body = None, None, []
+    collect_static = call_sites is not None and entries is not None
 
     def close():
+        nonlocal collect_static
         if name is None:
             return
         try:
-            frames[name] = max(frames.get(name, 0), frame_bytes_from_disassembly("\n".join(prologue)))
+            size = frame_bytes_from_disassembly("\n".join(body[:PROLOGUE_LINES]))
         except RuntimeError:
-            frames.setdefault(name, 0)
+            size = 0
+        frames[name] = max(frames.get(name, 0), size)
+        if collect_static:
+            try:
+                entries[address] = (name, size)
+                call_sites[address] = static_call_targets(body)
+            except Exception as error:
+                # Static depth is optional. Keep computing the original hard frame gate.
+                collect_static = False
+                entries.clear()
+                call_sites.clear()
+                if static_errors is not None:
+                    static_errors.append(type(error).__name__)
 
     for line in lines:
         symbol = SYMBOL.match(line.rstrip("\n"))
         if symbol:
             close()
-            name, prologue = symbol.group(1), []
-        elif name is not None and len(prologue) < PROLOGUE_LINES:
-            prologue.append(line.rstrip("\n"))
+            address, name, body = int(symbol.group(1), 16), symbol.group(2), []
+        elif name is not None and (collect_static or len(body) < PROLOGUE_LINES):
+            body.append(line.rstrip("\n"))
     close()
     return frames
+
+
+def resolved_calls(entries, call_sites):
+    """Resolve only exact function entry addresses, retaining uncertainty counts per call site."""
+    edges = defaultdict(set)
+    total = unresolved = 0
+    for caller, targets in call_sites.items():
+        for target in targets:
+            total += 1
+            if target in entries:
+                edges[caller].add(target)
+            else:
+                unresolved += 1
+    return edges, total, unresolved
+
+
+def deepest_resolved_path(entries, edges, start, target, budget=STATIC_PATH_EDGE_BUDGET):
+    """Bounded search of simple call-graph paths. No repeated function/re-entry is counted."""
+    # Restrict exploration to nodes with a resolved path to the target. The reverse BFS also
+    # supplies an initial valid path, so a truncated search can always report a concrete one.
+    predecessors = defaultdict(list)
+    for caller, callees in edges.items():
+        for callee in callees:
+            predecessors[callee].append(caller)
+    distance = {target: 0}
+    next_hop = {}
+    queue = deque([target])
+    while queue:
+        node = queue.popleft()
+        for parent in sorted(predecessors[node]):
+            if parent not in distance:
+                distance[parent] = distance[node] + 1
+                next_hop[parent] = node
+                queue.append(parent)
+    if start not in distance:
+        return None, 0, False
+    first_path = [start]
+    while first_path[-1] != target:
+        first_path.append(next_hop[first_path[-1]])
+    best = first_path
+    best_bytes = sum(entries[node][1] for node in first_path)
+    if start == target:
+        return best, 0, False
+    # Prefer large frames and then short routes to the target, with deterministic tie breaking.
+    successors = {
+        node: sorted((child for child in edges.get(node, ()) if child in distance),
+                     key=lambda child: (-entries[child][1], distance[child], child))
+        for node in distance
+    }
+    path = [start]
+    visited = {start}
+    path_bytes = entries[start][1]
+    stack = [iter(successors[start])]
+    examined = 0
+    while stack and examined < budget:
+        child = next(stack[-1], None)
+        if child is None:
+            stack.pop()
+            leaving = path.pop()
+            visited.remove(leaving)
+            path_bytes -= entries[leaving][1]
+            continue
+        examined += 1
+        if child in visited:
+            continue
+        total = path_bytes + entries[child][1]
+        if child == target:
+            if total > best_bytes:
+                best, best_bytes = path + [child], total
+            continue
+        visited.add(child)
+        path.append(child)
+        path_bytes = total
+        stack.append(iter(successors[child]))
+    return best, examined, bool(stack)
+
+
+def report_static_depth(entries, call_sites, budget=STATIC_PATH_EDGE_BUDGET):
+    """Warning only: a statically resolved path estimate is neither a bound nor a boot proof."""
+    edges, total, unresolved = resolved_calls(entries, call_sites)
+    if total == 0:
+        print("warning: native static root depth unavailable (no parsed call sites)")
+        return
+    fraction = 100 * unresolved / total
+    print(f"warning: native static root depth: {unresolved}/{total} parsed call sites unresolved "
+          f"({fraction:.1f}%); indirect calls, tail jumps and re-entry can hide deeper paths")
+    roots = [address for address, (name, _) in entries.items() if name == "_start"]
+    targets = [address for address, (name, _) in entries.items() if name == STATIC_DEPTH_TARGET]
+    if len(roots) != 1 or len(targets) != 1:
+        print("warning: native static root depth unavailable (missing or ambiguous entry/probe)")
+        return
+    path, examined, truncated = deepest_resolved_path(entries, edges, roots[0], targets[0], budget)
+    if path is None:
+        print("warning: native static root depth unavailable (no resolved entry-to-probe path)")
+        return
+    measured = sum(entries[node][1] for node in path)
+    print(f"warning: native static root depth: {measured} bytes of prologue reservations; "
+          f"{ROOT_STACK_BYTES - measured} bytes estimated headroom below {ROOT_STACK_BYTES} "
+          f"(examined {examined} edges, {'search budget reached' if truncated else 'resolved search complete'})")
+    print("warning: static path is syntactic (may combine infeasible branches); "
+          "pushes, call return addresses and other unmeasured stack use are excluded; "
+          "estimated headroom is reservation-only arithmetic")
+    names = [f"{entries[node][0]} ({entries[node][1]})" for node in path]
+    if len(names) > 64:
+        names = names[:32] + [f"... {len(names) - 64} functions omitted ..."] + names[-32:]
+    print("native static root path: " + " -> ".join(names))
 
 
 def check_image_budget(frames, top=TOP_FRAMES, max_frame=MAX_IMAGE_FRAME_BYTES,
@@ -249,11 +455,19 @@ def check_named_budget(frames, functions=SERVICE_LOOP_FUNCTIONS,
 
 
 def measure_image(elf, objdump):
+    entries, call_sites, static_errors = {}, {}, []
     with subprocess.Popen([objdump, "-d", "-C", str(elf)], stdout=subprocess.PIPE,
                           text=True) as listing:
-        frames = image_frames(listing.stdout)
+        frames = image_frames(listing.stdout, call_sites, entries, static_errors)
     if listing.returncode != 0:
         raise RuntimeError(f"objdump exited {listing.returncode}")
+    if static_errors:
+        print(f"warning: native static root depth unavailable (call parser: {static_errors[0]})")
+    else:
+        try:
+            report_static_depth(entries, call_sites)
+        except Exception as error:
+            print(f"warning: native static root depth unavailable (path report: {type(error).__name__})")
     return frames
 
 
