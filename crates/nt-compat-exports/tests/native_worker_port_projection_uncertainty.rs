@@ -26,8 +26,23 @@ fn uncertain_native_projection_never_replays_into_the_same_physical_cnode() {
         "unsafe fn restore_hosted_device_resource_state(",
         "\nunsafe fn project_provider_device_dispatch_state(",
     );
+    let provider_projection = section(
+        "unsafe fn project_provider_resource_state(",
+        "\nfn provider_export_result_success(",
+    );
+    // Execute the actual prepare error classification around the actual resource projection.
+    // Stop before any dispatch publication or unrelated success copyouts.
+    let classify = section(
+        "    if let Some(binding) = dependent_binding {\n        if let Err(status) = project_provider_resource_state(",
+        "\n    } else if marshal_state.resource_projection_required",
+    );
     let fixture = format!(
-        "{SUPPORT}\nmod hosted_port_projection {{\n{LEDGER}\n}}\n{projection}\n{restore}\n{CASES}"
+        "{SUPPORT}\nmod hosted_port_projection {{\n{LEDGER}\n}}\n{projection}\n{restore}\n{provider_projection}\n\
+         unsafe fn prepare_binding(binding: HostedDeviceBinding, provider_cnode: u64, private: bool) -> Result<(), ProviderExportService> {{\n\
+         let dependent_binding = Some(binding); let dependent_shared = 0x2000; let provider_shared = 0x4000;\n\
+         let irq_resources = private.then_some(()); let singleton = Singleton {{ provider: 0 }};\n\
+         let provider_publication_cookie = 17; let provider_export_rva = 0x500; let marshal_state = ();\n\
+         {classify}\n}}\nOk(())\n}}\n{CASES}"
     );
     let directory = std::env::temp_dir().join(format!(
         "nt-port-projection-uncertainty-{}",
@@ -98,11 +113,30 @@ mod nt_status {
         INVALID_DEVICE_REQUEST, OBJECT_NAME_NOT_FOUND, DEVICE_NOT_CONNECTED,
         DEVICE_BUSY, INSUFFICIENT_RESOURCES,
     }
+    impl NtStatus { pub fn raw(&self) -> i32 { -1 } }
 }
+const STATUS_INVALID_DEVICE_REQUEST: i32 = -1;
+#[derive(Debug, PartialEq, Eq)] enum ProviderExportService { Replied(u64), Fenced }
+struct Singleton { provider: u32 }
+fn hosted_provider_export_failure(status: i32) -> u64 { status as u32 as u64 }
+fn trace_hosted_provider_export_rejection(_: &u32, _: u64, _: u64, _: i32, _: &[u8]) {}
+static mut MARSHAL_ABORTS: usize = 0;
+static mut FAIL_DMA_REPLAY: bool = false;
+fn abort_provider_export_marshal_before_dispatch(_: &()) { unsafe { MARSHAL_ABORTS += 1; } }
+unsafe fn read_hosted_device_resource_state_from_shared(_: HostedDeviceBinding, _: u64) -> HostedDeviceResourceState {
+    panic!("fixture uses an exact canonical resource row")
+}
+unsafe fn copy_provider_mmio_mapping_state(_: u64, _: u64) {}
+unsafe fn copy_provider_interrupt_state(_: u64, _: u64) {}
+unsafe fn replay_hosted_dma_allocation_records(_: HostedDeviceBinding, _: u64) -> Result<(), nt_status::NtStatus> {
+    if FAIL_DMA_REPLAY { Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST) } else { Ok(()) }
+}
+unsafe fn project_provider_dma_state(_: HostedDeviceBinding, _: u64, _: u64) -> Result<(), i32> { Ok(()) }
 fn hosted_io_port_cap_effect_pending(_: HostedDeviceBinding, _: u64) -> bool { false }
-static mut CNODES: [[u64; 32]; 9] = [[0; 32]; 9];
-static mut PHYSICAL_GENERATION: [u64; 9] = [0, 1, 1, 1, 1, 1, 1, 1, 1];
-static mut PHYSICAL_DOMAIN: [u64; 9] = [0, 1, 1, 1, 1, 1, 1, 1, 1];
+const CNODE_COUNT: usize = 16;
+static mut CNODES: [[u64; 32]; CNODE_COUNT] = [[0; 32]; CNODE_COUNT];
+static mut PHYSICAL_GENERATION: [u64; CNODE_COUNT] = [1; CNODE_COUNT];
+static mut PHYSICAL_DOMAIN: [u64; CNODE_COUNT] = [1; CNODE_COUNT];
 static mut FAIL_TARGET_CNODE: u64 = 2;
 static mut DELETE_CALLS: u64 = 0;
 static mut COPY_CALLS: u64 = 0;
@@ -147,7 +181,7 @@ fn instance_by_driver_id(driver_id: u64) -> Option<(usize, DriverInstance)> {
     (driver_id == 11).then_some((0, DriverInstance { cnode: 1 }))
 }
 unsafe fn hosted_port_projection_owner(cnode: u64) -> Option<hosted_port_projection::PhysicalOwner> {
-    (cnode < 9 && PHYSICAL_GENERATION[cnode as usize] != 0).then(||
+    (cnode != 0 && cnode < CNODE_COUNT as u64 && PHYSICAL_GENERATION[cnode as usize] != 0).then(||
         hosted_port_projection::PhysicalOwner::Primary {
             instance: cnode as usize, domain_id: PHYSICAL_DOMAIN[cnode as usize],
             cookie: PHYSICAL_GENERATION[cnode as usize], tcb: cnode,
@@ -165,9 +199,11 @@ fn sibling_binding() -> HostedDeviceBinding {
     HostedDeviceBinding { device_id: 8, driver_id: 11, instance: 0 }
 }
 unsafe fn reset() {
-    CNODES = [[0; 32]; 9];
-    PHYSICAL_GENERATION = [0, 1, 1, 1, 1, 1, 1, 1, 1];
-    PHYSICAL_DOMAIN = [0, 1, 1, 1, 1, 1, 1, 1, 1];
+    CNODES = [[0; 32]; CNODE_COUNT];
+    PHYSICAL_GENERATION = [1; CNODE_COUNT];
+    PHYSICAL_DOMAIN = [1; CNODE_COUNT];
+    MARSHAL_ABORTS = 0;
+    FAIL_DMA_REPLAY = false;
     FAIL_TARGET_CNODE = 2;
     DELETE_CALLS = 0;
     COPY_CALLS = 0;
@@ -290,6 +326,80 @@ fn provider_projection_retains_both_dependent_bank_and_physical_owner_domains() 
         assert!(restore_hosted_device_resource_state(binding(), 100, 1, false).is_err());
         assert_eq!((DELETE_CALLS, COPY_CALLS), calls,
             "a cross-domain provider's uncertain native effect cannot replay");
+    }
+}
+#[test]
+fn private_irq_uncertain_delete_fences_unpublished_child() {
+    unsafe {
+        reset();
+        FAIL_TARGET_CNODE = 9;
+        CNODES[9][CT_IO_PORT_BASE as usize] = 0xB;
+        FAIL_DELETE_AFTER_EFFECT = true;
+        assert_eq!(prepare_binding(binding(), 9, true), Err(ProviderExportService::Fenced));
+        assert_eq!(CNODES[9][CT_IO_PORT_BASE as usize], 0);
+        assert_eq!((MARSHAL_ABORTS, PUBLISHED), (1, 0));
+        assert!(!hosted_port_projection::retirement_allowed(9, hosted_port_projection_owner(9).unwrap()));
+        let calls = (DELETE_CALLS, COPY_CALLS);
+        assert_eq!(prepare_binding(binding(), 9, true), Err(ProviderExportService::Fenced));
+        assert_eq!((DELETE_CALLS, COPY_CALLS), calls);
+    }
+}
+#[test]
+fn private_irq_uncertain_copy_fences_unpublished_child() {
+    unsafe {
+        reset();
+        FAIL_TARGET_CNODE = 10;
+        FAIL_COPY_AFTER_EFFECT = true;
+        assert_eq!(prepare_binding(binding(), 10, true), Err(ProviderExportService::Fenced));
+        assert_eq!(CNODES[10][CT_IO_PORT_BASE as usize], 0xA);
+        assert_eq!((MARSHAL_ABORTS, PUBLISHED), (1, 0));
+        assert!(!hosted_port_projection::retirement_allowed(10, hosted_port_projection_owner(10).unwrap()));
+    }
+}
+#[test]
+fn private_irq_definite_preflight_refusal_replies_without_cap_effect() {
+    unsafe {
+        reset();
+        let stale = HostedDeviceBinding { driver_id: 12, ..binding() };
+        assert_eq!(prepare_binding(stale, 11, true), Err(ProviderExportService::Replied(hosted_provider_export_failure(-1))));
+        assert_eq!((DELETE_CALLS, COPY_CALLS), (0, 0));
+        assert_eq!((MARSHAL_ABORTS, PUBLISHED), (1, 0));
+        assert!(hosted_port_projection::retirement_allowed(11, hosted_port_projection_owner(11).unwrap()));
+    }
+}
+#[test]
+fn private_irq_acknowledged_cap_projection_later_validation_failure_replies() {
+    unsafe {
+        reset();
+        FAIL_DMA_REPLAY = true;
+        assert_eq!(prepare_binding(binding(), 12, true), Err(ProviderExportService::Replied(hosted_provider_export_failure(-1))));
+        assert_eq!(CNODES[12][CT_IO_PORT_BASE as usize], 0xA);
+        assert_eq!((MARSHAL_ABORTS, PUBLISHED), (1, 1));
+        assert!(hosted_port_projection::retirement_allowed(12, hosted_port_projection_owner(12).unwrap()));
+    }
+}
+#[test]
+fn ordinary_projection_keeps_its_existing_preentry_reply_contract() {
+    unsafe {
+        reset();
+        FAIL_TARGET_CNODE = 13;
+        FAIL_COPY_AFTER_EFFECT = true;
+        assert_eq!(prepare_binding(binding(), 13, false), Err(ProviderExportService::Replied(hosted_provider_export_failure(-1))));
+        assert_eq!((MARSHAL_ABORTS, PUBLISHED), (1, 0));
+        assert!(!hosted_port_projection::retirement_allowed(13, hosted_port_projection_owner(13).unwrap()));
+    }
+}
+#[test]
+fn private_irq_independent_cnode_can_still_publish() {
+    unsafe {
+        reset();
+        FAIL_TARGET_CNODE = 15;
+        FAIL_COPY_AFTER_EFFECT = true;
+        assert!(restore_hosted_device_resource_state(binding(), 100, 15, false).is_err());
+        assert_eq!(prepare_binding(binding(), 14, true), Ok(()));
+        assert_eq!((MARSHAL_ABORTS, PUBLISHED), (0, 1));
+        assert!(hosted_port_projection::retirement_allowed(14, hosted_port_projection_owner(14).unwrap()));
+        assert!(!hosted_port_projection::retirement_allowed(15, hosted_port_projection_owner(15).unwrap()));
     }
 }
 #[test]
