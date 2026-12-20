@@ -1141,7 +1141,7 @@ fn trace_interface_retry(work: &Work, error: i32, substage: AdmitRetrySubstage) 
         _ => {}
     }
     print_str(b" retry-100ns="); print_u64(RETRY_DELAY);
-    print_str(b"\n");
+    finish_provider_retry_receipt(work, error, substage, admission.dispatch.dispatch());
 }
 
 /// Name a retained SYSTEM value mutation that repeatedly fails during a nested provider call.
@@ -1160,10 +1160,6 @@ fn trace_existing_provider_retry(work: &Work, error: i32, substage: AdmitRetrySu
         1
     };
     if !trace_interface_retry_at(count) { return; }
-    let persistence_busy = matches!(work.phase, Phase::Admit)
-        && matches!(substage, AdmitRetrySubstage::PersistenceAdmit)
-        && error == nt_status::NtStatus::DEVICE_BUSY.raw()
-        && matches!(&work.persistence.owner, PersistenceOwner::Unadmitted);
     print_str(b"[registry-existing-retry] id="); print_u64(work.id);
     print_str(b" count="); print_u64(count);
     print_str(b" route="); print_u64(admission.dispatch.route().badge());
@@ -1192,7 +1188,26 @@ fn trace_existing_provider_retry(work: &Work, error: i32, substage: AdmitRetrySu
     print_str(b" work-status=0x"); print_hex_u64(work.status as u64);
     print_str(b" expected-generation="); print_u64(admission.expected_generation);
     print_str(b" retry-100ns="); print_u64(RETRY_DELAY);
+    finish_provider_retry_receipt(work, error, substage, admission.dispatch.dispatch());
+}
+
+/// Append the sampled storage refusal and observe its holder for either provider admission.
+/// The dispatch is the retained publication's captured lane identity; no live route lookup or
+/// admission effect is needed for this receipt.
+#[cold]
+#[inline(never)]
+fn finish_provider_retry_receipt(
+    work: &Work, error: i32, substage: AdmitRetrySubstage,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+) {
+    let persistence_busy = matches!(work.phase, Phase::Admit)
+        && matches!(substage, AdmitRetrySubstage::PersistenceAdmit)
+        && error == nt_status::NtStatus::DEVICE_BUSY.raw()
+        && matches!(&work.persistence.owner, PersistenceOwner::Unadmitted);
     if persistence_busy {
+        let lane = dispatch.lane();
+        print_str(b" dispatch="); print_u64(u64::from(lane.index)); print_str(b"/");
+        print_u64(lane.generation); print_str(b"/"); print_u64(dispatch.epoch());
         print_str(b" persistence-boundary=");
         print_str(work.persistence.last_admit_boundary.label());
         if work.persistence.last_admit_boundary == PersistenceAdmitBoundary::EnsureMounted {
