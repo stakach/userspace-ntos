@@ -23,15 +23,14 @@ fn native_provider_import_projects_exact_irq_resource_bank() {
     let import = block(IRQ, "unsafe fn provider_import_service(", "unsafe fn provider_callback_service(");
     assert!(import.contains("provider_import_authority(source_lane, command, dpc_dispatch_grant)"));
     assert!(import.contains("target_marshal_window(source_lane, target, service.depth)"));
-    assert!(import.contains("service_hosted_provider_export_returning("));
+    assert!(import.contains("prepare_hosted_provider_export("));
     assert!(import.contains("&source_lane.channel"));
-    let returning = block(DRIVER, "unsafe fn service_hosted_provider_export_returning<F>(", "/// How a provider-export service ended");
-    assert!(returning.contains("marshal_window_source, false, false,"));
+    assert!(import.contains("marshal_window_source, false, false,"));
 
-    let export = block(DRIVER, "unsafe fn service_hosted_provider_export_with_dispatch<F>(", "/// A provider export whose dispatch always returns in place");
+    let export = block(DRIVER, "unsafe fn service_hosted_provider_export_with_dispatch<F>(", "/// How a provider-export service ended");
     let banks = block(export, "let (dependent_shared, provider_shared, provider_cnode) =", "let Some(marshal_window)");
     assert!(import.contains("self.provider_import_resource_binding(source_lane, command)"));
-    assert!(import.contains("self.lane(target.lane_index)"));
+    assert!(import.contains("self.lanes[target.lane_index].lane"));
     assert!(import.contains("source_shared: source_lane.shared_va"));
     assert!(import.contains("target_shared: selected_target.shared_va"));
     assert!(import.contains("target_cnode: selected_target.cnode"));

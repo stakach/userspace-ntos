@@ -26,7 +26,8 @@ fn block<'a>(source: &'a str, marker: &str) -> &'a str {
 
 #[test]
 fn provider_import_retains_dependency_with_its_exact_entered_child() {
-    let mut fixture = SUPPORT.to_owned();
+    let contexts = include_str!("../../nt-hosted-runtime/src/retained_dispatch_context.rs");
+    let mut fixture = format!("mod retained_dispatch_context {{\n{contexts}\n}}\n{SUPPORT}");
     for marker in [
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub struct HostedIrqLaneIdentity {",
         "impl HostedIrqLaneIdentity {",
@@ -64,10 +65,15 @@ fn provider_import_retains_dependency_with_its_exact_entered_child() {
         "#[derive(Clone, Copy)]\nstruct HostedIrqPreparedTarget {",
         "#[derive(Clone)]\nstruct HostedIrqServiceStep {",
         "enum HostedIrqDispatchDrive {",
+        "struct IrqImportContexts {",
+        "impl IrqImportContexts {",
+        "struct PendingIrqProviderImport {",
+        "enum IrqProviderImportProgress {",
     ] {
         fixture.push_str(block(IRQ, marker)); fixture.push('\n');
     }
-    fixture.push_str("impl Session {\n");
+    fixture.push_str(block(IRQ, "pub(super) unsafe fn provider_export_resources_live(" ).trim_start_matches("pub(super) "));
+    fixture.push_str("\nimpl Session {\n");
     for marker in [
         "fn lane(&self, lane_index:",
         "fn has_dpc_dispatch_grant(",
@@ -76,9 +82,15 @@ fn provider_import_retains_dependency_with_its_exact_entered_child() {
         "fn active_lane_index(",
         "unsafe fn prepare_target_lane(",
         "unsafe fn finish_target_lane(",
-        "unsafe fn drive_provider_dispatch(",
+        "unsafe fn provider_dispatch_command(",
         "unsafe fn provider_import_resource_binding(",
         "unsafe fn provider_import_service(",
+        "unsafe fn finish_unpublished_import(",
+        "fn suspend_provider_import(",
+        "unsafe fn import_live_lane(",
+        "unsafe fn provider_import_terminal_owned(",
+        "unsafe fn finish_provider_import(",
+        "unsafe fn acknowledge_provider_import(",
     ] {
         fixture.push_str(block(IRQ, marker)); fixture.push('\n');
     }
@@ -148,6 +160,19 @@ static ACKED: AtomicBool = AtomicBool::new(false);
 static FINISHED: AtomicU64 = AtomicU64::new(0);
 static PARK: AtomicBool = AtomicBool::new(false);
 static DRIVEN: AtomicU64 = AtomicU64::new(0);
+static OWNERS: AtomicU64 = AtomicU64::new(0);
+static ABORTS: AtomicU64 = AtomicU64::new(0);
+static TAIL_FINISH: AtomicU64 = AtomicU64::new(0);
+static SUSPENSIONS: AtomicU64 = AtomicU64::new(0);
+static SOURCE_ACK: AtomicBool = AtomicBool::new(false);
+static REFUSE_PREPARE: AtomicBool = AtomicBool::new(false);
+static REFUSE_PUBLISH: AtomicBool = AtomicBool::new(false);
+static REFUSE_FINISH: AtomicBool = AtomicBool::new(false);
+static REFUSE_TRANSPORT: AtomicBool = AtomicBool::new(false);
+static CHANGED_TARGET: AtomicBool = AtomicBool::new(false);
+static CHANGED_SOURCE: AtomicBool = AtomicBool::new(false);
+static REFUSE_SUSPEND: AtomicBool = AtomicBool::new(false);
+static FENCED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum HostedIrqDispatchKind { ProviderCallback }
@@ -182,11 +207,11 @@ fn fatal_service_result(status: i32) -> HostedIrqArenaResult {
 fn arena_status(status: nt_status::NtStatus) -> nt_status::NtStatus { status }
 
 #[derive(Clone, Copy)]
-struct Channel { ingress_route: Option<PeerRoute>, reply_cap: u64 }
+struct Channel { ingress_route: Option<PeerRoute>, reply_cap: u64, tcb: u64, pml4: u64, shared_va: u64, physical_domain: HostedDomainIdentity }
 #[derive(Clone, Copy)]
-struct HostedIrqLaneView { identity: HostedIrqLaneIdentity, channel: Channel, projection_instance: usize, shared_va: u64, cnode: u64 }
-const SOURCE: HostedIrqLaneView = HostedIrqLaneView { identity: SOURCE_ID, channel: Channel { ingress_route: Some(SOURCE_ROUTE), reply_cap: SOURCE_REPLY }, projection_instance: 1, shared_va: 0x3000, cnode: 101 };
-const TARGET: HostedIrqLaneView = HostedIrqLaneView { identity: TARGET_ID, channel: Channel { ingress_route: Some(TARGET_ROUTE), reply_cap: TARGET_REPLY }, projection_instance: 2, shared_va: 0x4000, cnode: 103 };
+struct HostedIrqLaneView { identity: HostedIrqLaneIdentity, channel: Channel, projection_instance: usize, shared_va: u64, cnode: u64, arena_va: u64, badge: u64 }
+const SOURCE: HostedIrqLaneView = HostedIrqLaneView { identity: SOURCE_ID, channel: Channel { ingress_route: Some(SOURCE_ROUTE), reply_cap: SOURCE_REPLY, tcb: 113, pml4: 127, shared_va: 0x3000, physical_domain: SOURCE_DOMAIN }, projection_instance: 1, shared_va: 0x3000, cnode: 101, arena_va: 0x5000, badge: 131 };
+const TARGET: HostedIrqLaneView = HostedIrqLaneView { identity: TARGET_ID, channel: Channel { ingress_route: Some(TARGET_ROUTE), reply_cap: TARGET_REPLY, tcb: 137, pml4: 139, shared_va: 0x4000, physical_domain: TARGET_DOMAIN }, projection_instance: 2, shared_va: 0x4000, cnode: 103, arena_va: 0x6000, badge: 149 };
 #[derive(Clone, Copy, Debug, Eq, PartialEq)] struct HostedDeviceBinding(u64);
 const BINDING: HostedDeviceBinding = HostedDeviceBinding(107);
 fn hosted_dpc_binding_for_resource(resource: u64, instance: usize) -> Option<HostedDeviceBinding> {
@@ -200,10 +225,24 @@ fn current_hosted_device_dispatch_binding_for_projection(_: usize, _: u64) -> Re
 struct HostedProviderMarshalWindowSource { irq_export_resources: Option<HostedIrqProviderExportResources> }
 struct Control;
 #[derive(Clone, Copy)] struct DispatchPage;
-struct Arena { control: Control, dispatch: [DispatchPage; HOSTED_IRQ_ARENA_DEPTH] }
-static ARENA: Arena = Arena { control: Control, dispatch: [DispatchPage; HOSTED_IRQ_ARENA_DEPTH] };
+#[derive(Clone, Copy)] struct ServicePage;
+struct Arena { control: Control, dispatch: [DispatchPage; HOSTED_IRQ_ARENA_DEPTH], service: [ServicePage; HOSTED_IRQ_ARENA_DEPTH] }
+static ARENA: Arena = Arena { control: Control, dispatch: [DispatchPage; HOSTED_IRQ_ARENA_DEPTH], service: [ServicePage; HOSTED_IRQ_ARENA_DEPTH] };
+impl ServicePage {
+    fn root_running_command(&self, _: &Control, identity: HostedIrqLaneIdentity, service: HostedIrqArenaToken) -> Result<HostedIrqServiceCommand, nt_status::NtStatus> {
+        assert_eq!((identity, service), (SOURCE_ID, SOURCE_SERVICE));
+        if CHANGED_SOURCE.load(Ordering::SeqCst) { Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED) } else { Ok(COMMAND) }
+    }
+    fn root_acknowledged(&self, identity: HostedIrqLaneIdentity, service: HostedIrqArenaToken) -> Result<bool, nt_status::NtStatus> {
+        assert_eq!((identity, service), (SOURCE_ID, SOURCE_SERVICE));
+        Ok(SOURCE_ACK.load(Ordering::SeqCst))
+    }
+}
 impl HostedIrqLaneView { unsafe fn arena(self) -> &'static Arena { &ARENA } }
 impl Control {
+    fn active_transaction(&self, identity: HostedIrqLaneIdentity, transaction: u64) -> Result<HostedIrqTransaction, nt_status::NtStatus> {
+        match (identity, transaction) { (SOURCE_ID, 67) => Ok(SOURCE_TX), (TARGET_ID, 71) => Ok(TARGET_TX), _ => Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED) }
+    }
     fn current_irql(&self, identity: HostedIrqLaneIdentity) -> Result<u8, nt_status::NtStatus> {
         assert_eq!(identity, SOURCE_ID); Ok(2)
     }
@@ -212,20 +251,26 @@ impl Control {
     }
     fn root_finish_transaction(&self, identity: HostedIrqLaneIdentity, transaction: HostedIrqTransaction) -> Result<(), nt_status::NtStatus> {
         assert_eq!((identity, transaction), (TARGET_ID, TARGET_TX));
-        assert!(ACKED.load(Ordering::SeqCst));
-        FINISHED.fetch_add(1, Ordering::SeqCst); Ok(())
+        if PUBLISHED.load(Ordering::SeqCst) { assert!(ACKED.load(Ordering::SeqCst)); }
+        FINISHED.fetch_add(1, Ordering::SeqCst);
+        if REFUSE_FINISH.load(Ordering::SeqCst) { Err(nt_status::NtStatus::DEVICE_BUSY) } else { Ok(()) }
     }
 }
 impl DispatchPage {
+    fn running_kind(&self, _: &Control, identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken) -> Result<HostedIrqDispatchKind, nt_status::NtStatus> {
+        assert_eq!((identity, token), (SOURCE_ID, SOURCE_DISPATCH)); Ok(HostedIrqDispatchKind::ProviderCallback)
+    }
     fn root_publish(&self, _: &Control, identity: HostedIrqLaneIdentity, transaction: HostedIrqTransaction,
         depth: u8, command: HostedIrqDispatchCommand) -> Result<HostedIrqArenaToken, nt_status::NtStatus> {
         assert_eq!((identity, transaction, depth), (TARGET_ID, TARGET_TX, 0));
         assert_eq!((command.kind, command.work_id, command.routine, command.grant), (HostedIrqDispatchKind::ProviderCallback, RVA, ROUTINE, TARGET_GRANT));
         assert_eq!(command.arguments, COMMAND.arguments);
         assert_eq!(command.argument_count, HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8);
+        // Actual session insertion and both dependency dispatch leases must precede publication.
+        assert_eq!(OWNERS.load(Ordering::SeqCst), 1);
+        assert_eq!(unsafe { DEPENDENCIES[0].in_flight }, 2);
+        if REFUSE_PUBLISH.load(Ordering::SeqCst) { return Err(nt_status::NtStatus::DEVICE_BUSY); }
         assert!(!PUBLISHED.swap(true, Ordering::SeqCst));
-        // A real dependency dispatch lease was acquired before this effect.
-        assert_eq!(unsafe { DEPENDENCIES[0].in_flight }, 1);
         Ok(TARGET_DISPATCH)
     }
 }
@@ -233,6 +278,7 @@ impl DispatchPage {
 struct HostedIrqActiveLane { lane: HostedIrqLaneView, transaction: HostedIrqTransaction, owns_transaction: bool, parked_services: Vec<HostedIrqArenaToken> }
 struct Session {
     lanes: Vec<HostedIrqActiveLane>, call_frames: Vec<HostedIrqCallFrame>,
+    pending_imports: PendingImports,
     dpc_grant: Option<(HostedIrqLaneIdentity, HostedIrqGrantIdentity)>,
     dpc_resource: Option<u64>,
 }
@@ -251,18 +297,51 @@ impl Session {
         assert_eq!(self.lanes[0].lane.channel.reply_cap, SOURCE_REPLY);
         assert_eq!(self.lanes[1].lane.channel.ingress_route, Some(TARGET_ROUTE));
         assert_eq!(self.lanes[1].lane.channel.reply_cap, TARGET_REPLY);
-        assert_eq!(DEPENDENCIES[0].in_flight, 1);
+        assert_eq!(DEPENDENCIES[0].in_flight, 2);
+        let row = self.pending_imports.last().unwrap();
+        assert_eq!((row.source.cursor.parent(), row.source.cursor.service(), row.source.route, row.source.reply),
+            (SOURCE_DISPATCH, SOURCE_SERVICE, SOURCE_ROUTE, SOURCE_REPLY));
+        assert_eq!((row.dispatch, row.frame), (Some(token), self.call_frames.last().copied()));
+        assert!(row.prepared.is_some());
         DRIVEN.fetch_add(1, Ordering::SeqCst);
+        if REFUSE_TRANSPORT.load(Ordering::SeqCst) { return Err(nt_status::NtStatus::DEVICE_BUSY); }
         if PARK.load(Ordering::SeqCst) { Ok(HostedIrqDispatchDrive::Parked) }
         else { ACKED.store(true, Ordering::SeqCst); Ok(HostedIrqDispatchDrive::Complete(service_result(STATUS_SUCCESS, Some(97)))) }
     }
     fn record_fault(&mut self, _: usize, _: HostedIrqArenaToken, _: HostedIrqFaultKind, _: u64, _: u64, _: u64, _: [u64;4]) { panic!("unexpected protocol fault") }
 }
 
-type HostedDomainIdentity = u64;
+mod nt_io_manager { #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub struct HostedDomainId(pub u64); }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)] struct HostedDomainIdentity { domain_id: nt_io_manager::HostedDomainId, cookie: u64 }
+const SOURCE_DOMAIN: HostedDomainIdentity = HostedDomainIdentity { domain_id: nt_io_manager::HostedDomainId(SOURCE_ID.domain_id), cookie: SOURCE_ID.domain_cookie };
+const TARGET_DOMAIN: HostedDomainIdentity = HostedDomainIdentity { domain_id: nt_io_manager::HostedDomainId(TARGET_ID.domain_id), cookie: TARGET_ID.domain_cookie };
+fn lane_view_for_domain(instance: usize, domain: HostedDomainIdentity, generation: u64) -> Result<HostedIrqLaneView, nt_status::NtStatus> {
+    match (instance, domain, generation) {
+        (1, SOURCE_DOMAIN, 17) => Ok(SOURCE),
+        (2, TARGET_DOMAIN, 29) if CHANGED_TARGET.load(Ordering::SeqCst) => Ok(HostedIrqLaneView { cnode: 151, ..TARGET }),
+        (2, TARGET_DOMAIN, 29) => Ok(TARGET),
+        _ => Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED),
+    }
+}
+mod spawn_hosts {
+    pub(super) type PumpChannel = super::Channel;
+    pub mod shared_ingress { pub mod owner { pub mod runtime {
+        use crate::*;
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub enum PhysicalDomain { Hosted(HostedDomainIdentity) }
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub enum PhysicalSourceKind { Interrupt(HostedIrqLaneIdentity) }
+        pub struct PhysicalSource { pub domain: PhysicalDomain, pub kind: PhysicalSourceKind, pub tcb: u64, pub pml4: u64 }
+        pub fn current_reply(route: PeerRoute) -> Result<u64, ()> {
+            match route { SOURCE_ROUTE => Ok(SOURCE_REPLY), TARGET_ROUTE => Ok(TARGET_REPLY), _ => Err(()) }
+        }
+        pub fn physical_source(route: PeerRoute) -> Result<PhysicalSource, ()> {
+            let lane = match route { SOURCE_ROUTE => SOURCE, TARGET_ROUTE => TARGET, _ => return Err(()) };
+            Ok(PhysicalSource { domain: PhysicalDomain::Hosted(lane.channel.physical_domain), kind: PhysicalSourceKind::Interrupt(lane.identity), tcb: lane.channel.tcb, pml4: lane.channel.pml4 })
+        }
+    } } }
+}
 const DEPENDENCY: HostedProviderDomainDependency = HostedProviderDomainDependency {
     present: true, retiring: false, in_flight: 0, dependent_instance: 1, provider_instance: 2,
-    dependent_domain: SOURCE_ID.domain_id, provider_domain: TARGET_ID.domain_id,
+    dependent_domain: SOURCE_DOMAIN, provider_domain: TARGET_DOMAIN,
     provider_publication_cookie: COOKIE, dependent_lane_generation: SOURCE_ID.lane_generation,
     provider_lane_generation: TARGET_ID.lane_generation, dependent_grant: SOURCE_GRANT, provider_grant: TARGET_GRANT,
 };
@@ -271,7 +350,7 @@ unsafe fn hosted_provider_domain_dependencies_mut() -> &'static mut [HostedProvi
     &mut *core::ptr::addr_of_mut!(DEPENDENCIES)
 }
 fn hosted_provider_domain_dependency_is_live(row: HostedProviderDomainDependency) -> bool {
-    row.present && !row.retiring && row.provider_domain == TARGET_ID.domain_id && row.dependent_domain == SOURCE_ID.domain_id
+    row.present && !row.retiring && row.provider_domain == TARGET_DOMAIN && row.dependent_domain == SOURCE_DOMAIN
 }
 // Isolate the accepted authority boundary, retaining the actual generation-keyed dependency lease.
 unsafe fn provider_import_authority(source: HostedIrqLaneView, command: HostedIrqServiceCommand, dpc: bool)
@@ -281,20 +360,73 @@ unsafe fn provider_import_authority(source: HostedIrqLaneView, command: HostedIr
     let lease = acquire_hosted_provider_dependency_dispatch_lease(2, 1, COOKIE).unwrap();
     Ok((DEPENDENCY, TARGET, lease))
 }
-#[derive(Clone, Copy)] struct HostedProviderSingleton { instance: usize, owner_domain: u64, image_len: usize, run_va: u64 }
-// The selected export's marshal preparation/effect is outside this test. Deliver
-// the validated routine to the *actual import callback*; do not model DMA cleanup
-// or claim ownership of the actual marshal tail from this sink.
-unsafe fn service_hosted_provider_export_returning<F>(channel: &Channel, rva: u64, cookie: u64, _: u64,
-    arguments: [u64; HOSTED_IRQ_ARENA_ARGUMENT_CAP], window: HostedProviderMarshalWindowSource, dispatch: F) -> u64
-where F: FnOnce(HostedProviderSingleton, (), u64, &[u64; HOSTED_IRQ_ARENA_ARGUMENT_CAP], u64, Option<()>) -> Result<u64,i32> {
+#[derive(Clone, Copy)] struct HostedProviderSingleton { instance: usize, owner_domain: HostedDomainIdentity, image_len: usize, run_va: u64 }
+// Accepted preparation supplies a selected tail and second real dependency lease.
+// The actual tail finish logic has its own fixture, so this sink only counts effects.
+struct Guard(u64);
+impl retained_dispatch_context::RetainedContextBinding for Guard {
+    type Suspended = u64;
+    type Error = nt_status::NtStatus;
+    fn suspend(self) -> Result<u64, (nt_status::NtStatus, Self)> {
+        if REFUSE_SUSPEND.load(Ordering::SeqCst) { return Err((nt_status::NtStatus::DEVICE_BUSY, self)); }
+        SUSPENSIONS.fetch_add(1, Ordering::SeqCst); Ok(self.0)
+    }
+    fn resume(bank: u64) -> Result<Self, (nt_status::NtStatus, u64)> { Ok(Self(bank)) }
+}
+impl Guard {
+    unsafe fn fence(self) -> u64 { FENCED.fetch_add(1, Ordering::SeqCst); self.0 }
+    fn projection_binding(&self, bank: u64) -> Result<HostedDeviceBinding, nt_status::NtStatus> {
+        assert_eq!(self.0, bank); Ok(BINDING)
+    }
+}
+type DeviceDispatchContextOwner = retained_dispatch_context::RetainedContextOwner<Guard>;
+struct ResourceContexts { _target: Option<Guard>, _source: Option<Guard> }
+struct Tail { singleton: HostedProviderSingleton, args: [u64; HOSTED_IRQ_ARENA_ARGUMENT_CAP], _device_dispatch_context: ResourceContexts, _lease: HostedProviderDependencyDispatchLease }
+impl Tail {
+    unsafe fn finish(self, result: Result<u64,i32>) -> u64 {
+        TAIL_FINISH.fetch_add(1, Ordering::SeqCst);
+        assert!(ACKED.load(Ordering::SeqCst));
+        assert_eq!(DEPENDENCIES[0].in_flight, 2);
+        result.unwrap_or(0)
+    }
+}
+struct PreparedProviderExport { tail: Tail, reentrant: Option<()> }
+impl PreparedProviderExport {
+    unsafe fn refuse_before_dispatch(self, _: i32) -> u64 {
+        assert!(!PUBLISHED.load(Ordering::SeqCst));
+        ABORTS.fetch_add(1, Ordering::SeqCst); 0
+    }
+}
+enum ProviderExportService { Replied(u64), Fenced }
+unsafe fn prepare_hosted_provider_export(channel: &Channel, rva: u64, cookie: u64, _: u64,
+    arguments: [u64; HOSTED_IRQ_ARENA_ARGUMENT_CAP], window: HostedProviderMarshalWindowSource,
+    worker_lane: bool, force_worker: bool) -> Result<PreparedProviderExport, ProviderExportService> {
     assert_eq!((channel.ingress_route, channel.reply_cap, rva, cookie), (Some(SOURCE_ROUTE), SOURCE_REPLY, RVA, COOKIE));
+    assert!(!worker_lane && !force_worker);
+    assert_eq!(OWNERS.load(Ordering::SeqCst), 1);
     let bank = window.irq_export_resources.expect("exact IRQ export resource identity");
     assert_eq!((bank.source_instance, bank.source_identity, bank.source_shared), (SOURCE.projection_instance, SOURCE_ID, SOURCE.shared_va));
     assert_eq!((bank.target_instance, bank.target_identity, bank.target_shared, bank.target_cnode), (TARGET.projection_instance, TARGET_ID, TARGET.shared_va, TARGET.cnode));
     assert_eq!(bank.binding, Some(BINDING));
-    dispatch(HostedProviderSingleton { instance: 2, owner_domain: TARGET_ID.domain_id, image_len: 0x1000, run_va: 0x1000 }, (), 0, &arguments, 0, None).unwrap_or(0)
+    assert!(bank.target_owns_transaction);
+    if REFUSE_PREPARE.load(Ordering::SeqCst) { return Err(ProviderExportService::Fenced); }
+    let lease = acquire_hosted_provider_dependency_dispatch_lease(2, 1, COOKIE).unwrap();
+    Ok(PreparedProviderExport { tail: Tail { singleton: HostedProviderSingleton { instance: 2, owner_domain: TARGET_DOMAIN, image_len: 0x1000, run_va: 0x1000 }, args: arguments,
+        _device_dispatch_context: ResourceContexts { _source: Some(Guard(SOURCE.shared_va)), _target: Some(Guard(TARGET.shared_va)) }, _lease: lease }, reentrant: None })
 }
+// Observe actual session insertion at the publication boundary.
+#[derive(Default)] struct PendingImports(Vec<PendingIrqProviderImport>);
+impl PendingImports {
+    fn push(&mut self, row: PendingIrqProviderImport) {
+        self.0.push(row); OWNERS.fetch_add(1, Ordering::SeqCst);
+    }
+    fn pop(&mut self) -> Option<PendingIrqProviderImport> {
+        let row = self.0.pop(); if row.is_some() { OWNERS.fetch_sub(1, Ordering::SeqCst); } row
+    }
+}
+impl std::ops::Deref for PendingImports { type Target = Vec<PendingIrqProviderImport>; fn deref(&self) -> &Self::Target { &self.0 } }
+impl std::ops::DerefMut for PendingImports { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 } }
+
 "#;
 
 const CASES: &str = r#"
@@ -302,30 +434,48 @@ unsafe fn setup(park: bool) -> (Session, HostedIrqServiceStep) {
     DEPENDENCIES[0] = DEPENDENCY;
     PUBLISHED.store(false, Ordering::SeqCst); ACKED.store(false, Ordering::SeqCst);
     FINISHED.store(0, Ordering::SeqCst); DRIVEN.store(0, Ordering::SeqCst);
+    OWNERS.store(0, Ordering::SeqCst); ABORTS.store(0, Ordering::SeqCst); TAIL_FINISH.store(0, Ordering::SeqCst);
+    SUSPENSIONS.store(0, Ordering::SeqCst); SOURCE_ACK.store(false, Ordering::SeqCst);
+    REFUSE_PREPARE.store(false, Ordering::SeqCst); REFUSE_PUBLISH.store(false, Ordering::SeqCst);
+    REFUSE_FINISH.store(false, Ordering::SeqCst); REFUSE_TRANSPORT.store(false, Ordering::SeqCst);
+    CHANGED_TARGET.store(false, Ordering::SeqCst); CHANGED_SOURCE.store(false, Ordering::SeqCst);
+    REFUSE_SUSPEND.store(false, Ordering::SeqCst); FENCED.store(0, Ordering::SeqCst);
     PARK.store(park, Ordering::SeqCst);
     let cursor = HostedIrqServiceCursor::new(SOURCE_ID, SOURCE_TX, SOURCE_DISPATCH, SOURCE_SERVICE).unwrap();
-    (Session { lanes: vec![HostedIrqActiveLane { lane: SOURCE, transaction: SOURCE_TX, owns_transaction: false, parked_services: vec![SOURCE_SERVICE] }], call_frames: Vec::new(), dpc_grant: Some((SOURCE_ID, SOURCE_GRANT)), dpc_resource: Some(109) },
+    (Session { lanes: vec![HostedIrqActiveLane { lane: SOURCE, transaction: SOURCE_TX, owns_transaction: false, parked_services: vec![SOURCE_SERVICE] }], call_frames: Vec::new(), pending_imports: PendingImports::default(), dpc_grant: Some((SOURCE_ID, SOURCE_GRANT)), dpc_resource: Some(109) },
      HostedIrqServiceStep { lane_index: 0, cursor, route: SOURCE_ROUTE, reply: SOURCE_REPLY, command: COMMAND })
 }
 #[test]
-fn synchronous_import_retires_the_frame_and_lease() {
+fn synchronous_import_retires_only_after_source_acknowledgement() {
     unsafe {
         let (mut session, step) = setup(false);
-        let result = session.provider_import_service(step.lane_index, step.cursor.service(), step.command);
+        let result = match session.provider_import_service(step.clone()).unwrap() {
+            IrqProviderImportProgress::Entered(result) => result,
+            IrqProviderImportProgress::Completed(_) | IrqProviderImportProgress::Parked => panic!("unexpected park"),
+        };
         assert_eq!(result, service_result(STATUS_SUCCESS, Some(97)));
         assert!(session.call_frames.is_empty());
         assert_eq!(session.lanes.len(), 1);
-        assert_eq!(session.lanes[0].parked_services.as_slice(), &[SOURCE_SERVICE]);
-        assert_eq!(DEPENDENCIES[0].in_flight, 0);
         assert_eq!(FINISHED.load(Ordering::SeqCst), 1);
         assert_eq!(DRIVEN.load(Ordering::SeqCst), 1);
+        assert_eq!(TAIL_FINISH.load(Ordering::SeqCst), 1);
+        assert_eq!(DEPENDENCIES[0].in_flight, 1);
+        assert!(session.acknowledge_provider_import(&step, SOURCE, result).is_err());
+        SOURCE_ACK.store(true, Ordering::SeqCst);
+        let mut stale = step.clone(); stale.reply += 1;
+        assert!(session.acknowledge_provider_import(&stale, SOURCE, result).is_err());
+        assert!(session.acknowledge_provider_import(&step, SOURCE, service_result(STATUS_SUCCESS, Some(99))).is_err());
+        assert_eq!(DEPENDENCIES[0].in_flight, 1);
+        session.acknowledge_provider_import(&step, SOURCE, result).unwrap();
+        assert!(session.pending_imports.is_empty());
+        assert_eq!(DEPENDENCIES[0].in_flight, 0);
     }
 }
 #[test]
 fn parked_child_must_keep_provider_dependency_owned() {
     unsafe {
         let (mut session, step) = setup(true);
-        let _result = session.provider_import_service(step.lane_index, step.cursor.service(), step.command);
+        assert!(matches!(session.provider_import_service(step.clone()), Ok(IrqProviderImportProgress::Parked)));
         assert_eq!(session.call_frames.as_slice(), &[HostedIrqCallFrame { source: SOURCE_ID, service: SOURCE_SERVICE, target: TARGET_ID, dispatch: TARGET_DISPATCH }]);
         assert_eq!(session.lanes.len(), 2);
         assert_eq!(session.lanes[0].parked_services.as_slice(), &[step.cursor.service()]);
@@ -336,7 +486,88 @@ fn parked_child_must_keep_provider_dependency_owned() {
         assert!(!ACKED.load(Ordering::SeqCst));
         assert_eq!(FINISHED.load(Ordering::SeqCst), 0);
         assert_eq!(DRIVEN.load(Ordering::SeqCst), 1);
-        assert_ne!(DEPENDENCIES[0].in_flight, 0, "entered child and parent service still live, but import dropped its provider dependency lease");
+        let row = session.pending_imports.last().unwrap();
+        assert_eq!(row.source.cursor, step.cursor);
+        assert_eq!((row.source.route, row.source.reply), (step.route, step.reply));
+        assert_eq!(row.dispatch, Some(TARGET_DISPATCH));
+        assert!(row.prepared.is_some() && row.terminal.is_none());
+        assert!(row.contexts.as_ref().unwrap().target.as_ref().unwrap().active_ref().is_none());
+        assert!(row.contexts.as_ref().unwrap().source.as_ref().unwrap().active_ref().is_none());
+        assert_eq!(TAIL_FINISH.load(Ordering::SeqCst), 0);
+        assert_eq!(ABORTS.load(Ordering::SeqCst), 0);
+        assert_eq!(SUSPENSIONS.load(Ordering::SeqCst), 2);
+        assert_eq!(DEPENDENCIES[0].in_flight, 2);
+    }
+}
+#[test]
+fn fenced_prepare_retains_target_and_authority_before_publication() {
+    unsafe {
+        let (mut session, step) = setup(false);
+        REFUSE_PREPARE.store(true, Ordering::SeqCst);
+        assert!(session.provider_import_service(step.clone()).is_err());
+        let row = session.pending_imports.last().unwrap();
+        assert_eq!(row.source.cursor, step.cursor);
+        assert!(row.prepared.is_none() && row.dispatch.is_none());
+        assert_eq!(session.lanes.len(), 2);
+        assert_eq!(DEPENDENCIES[0].in_flight, 1);
+        assert_eq!(FINISHED.load(Ordering::SeqCst), 0);
+    }
+}
+#[test]
+fn unpublished_refusal_aborts_once_and_refused_target_finish_keeps_authority() {
+    unsafe {
+        for refuse_finish in [false, true] {
+            let (mut session, step) = setup(false);
+            REFUSE_PUBLISH.store(true, Ordering::SeqCst);
+            REFUSE_FINISH.store(refuse_finish, Ordering::SeqCst);
+            let result = session.provider_import_service(step);
+            assert_eq!(result.is_err(), refuse_finish);
+            assert_eq!(ABORTS.load(Ordering::SeqCst), 1);
+            assert_eq!(DRIVEN.load(Ordering::SeqCst), 0);
+            assert_eq!(session.pending_imports.len(), usize::from(refuse_finish));
+            assert_eq!(DEPENDENCIES[0].in_flight, u64::from(refuse_finish));
+            assert!(!PUBLISHED.load(Ordering::SeqCst));
+        }
+    }
+}
+#[test]
+fn stale_source_or_target_after_child_ack_does_not_copyout() {
+    unsafe {
+        for changed_target in [false, true] {
+            let (mut session, step) = setup(false);
+            CHANGED_SOURCE.store(!changed_target, Ordering::SeqCst);
+            CHANGED_TARGET.store(changed_target, Ordering::SeqCst);
+            assert!(session.provider_import_service(step).is_err());
+            assert!(ACKED.load(Ordering::SeqCst));
+            assert_eq!(TAIL_FINISH.load(Ordering::SeqCst), 0);
+            assert_eq!(DEPENDENCIES[0].in_flight, 2);
+            assert!(session.pending_imports.last().unwrap().prepared.is_some());
+        }
+    }
+}
+#[test]
+fn refused_suspension_fences_both_ambient_selectors_without_retiring_import() {
+    unsafe {
+        let (mut session, step) = setup(true);
+        REFUSE_SUSPEND.store(true, Ordering::SeqCst);
+        assert!(session.provider_import_service(step).is_err());
+        let row = session.pending_imports.last().unwrap();
+        assert!(row.contexts.as_ref().unwrap().fenced);
+        assert!(row.prepared.is_some());
+        assert_eq!(FENCED.load(Ordering::SeqCst), 2);
+        assert_eq!(DEPENDENCIES[0].in_flight, 2);
+    }
+}
+#[test]
+fn uncertain_exchange_is_not_a_no_entry_cleanup() {
+    unsafe {
+        let (mut session, step) = setup(false);
+        REFUSE_TRANSPORT.store(true, Ordering::SeqCst);
+        assert!(session.provider_import_service(step).is_err());
+        assert_eq!(session.pending_imports.last().unwrap().dispatch, Some(TARGET_DISPATCH));
+        assert_eq!(ABORTS.load(Ordering::SeqCst), 0);
+        assert_eq!(TAIL_FINISH.load(Ordering::SeqCst), 0);
+        assert_eq!(DEPENDENCIES[0].in_flight, 2);
     }
 }
 "#;

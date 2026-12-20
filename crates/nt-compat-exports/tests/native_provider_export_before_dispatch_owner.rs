@@ -52,7 +52,7 @@ fn certified_worker_refusal_settles_only_the_unentered_prepared_owner() {
     let finish = between(DRIVER, "impl ProviderExportTail {",
         "\n        let provider_inst = instance(singleton.instance).unwrap_or(provider_inst);");
     let export = between(DRIVER, "unsafe fn service_hosted_provider_export_with_dispatch<F>(",
-        "\n/// A provider export whose dispatch always returns in place");
+        "\n/// How a provider-export service ended");
     let preparation = between(export, "    let _device_dispatch_context =",
         "\n/// Move-only owner of a prepared export.");
     let worker = between(WORKER, "pub(super) unsafe fn dispatch(",
@@ -124,7 +124,7 @@ fn refused_dispatch_is_certified_before_any_worker_request_publication() {
 #[test]
 fn complete_owned_tail_exists_before_the_dispatch_enters() {
     let export = between(DRIVER, "unsafe fn service_hosted_provider_export_with_dispatch<F>(",
-        "\n/// A provider export whose dispatch always returns in place");
+        "\n/// How a provider-export service ended");
     let tail = export.find("let tail = ProviderExportTail {").unwrap();
     let dispatch = export.find("let dispatched = dispatch(").unwrap();
     assert!(tail < dispatch, "marshal, device context and dependency must be in an owned tail before dispatch");

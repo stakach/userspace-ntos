@@ -36156,42 +36156,6 @@ impl PreparedProviderExport {
     }
 }
 
-/// A provider export whose dispatch always returns in place (it never runs a component
-/// pump that can stop unfinished), such as an IRQ arena's provider import.
-unsafe fn service_hosted_provider_export_returning<F>(
-    dependent_channel: &crate::spawn_hosts::PumpChannel,
-    provider_export_rva: u64,
-    provider_publication_cookie: u64,
-    caller_rsp: u64,
-    args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-    marshal_window_source: HostedProviderMarshalWindowSource,
-    dispatch: F,
-) -> u64
-where
-    F: FnOnce(
-        HostedProviderSingleton,
-        DriverInstance,
-        u64,
-        &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-        u64,
-        Option<hosted_provider_export_lane::Selection>,
-    ) -> Result<u64, i32>,
-{
-    match service_hosted_provider_export_with_dispatch(
-        dependent_channel, provider_export_rva, provider_publication_cookie, caller_rsp, args,
-        marshal_window_source, false, false,
-        |singleton, provider_inst, exec_code_va, args, caller_rsp, reentrant|
-            ExportDispatch::Returned(dispatch(singleton, provider_inst, exec_code_va, args,
-                caller_rsp, reentrant)),
-    ) {
-        ProviderExportService::Replied(value) => value,
-        // Only a Kept dispatch produces a kept service, and this dispatch never builds one.
-        ProviderExportService::Kept(_) | ProviderExportService::RootTurn { .. }
-            | ProviderExportService::WaitingWorker | ProviderExportService::Fenced =>
-            unreachable!("returning export dispatch was retained"),
-    }
-}
-
 /// How a provider-export service ended for its caller.
 enum ProviderExportService {
     Replied(u64),
@@ -55724,6 +55688,14 @@ struct HostedDeviceDispatchContextGuard {
 }
 
 impl HostedDeviceDispatchContextGuard {
+    /// Permanently remove this uncertain context's ambient selector while preserving its
+    /// exact durable ticket in the quarantined native owner.
+    unsafe fn fence(mut self) -> SuspendedHostedDeviceDispatchContext {
+        let ticket = self.ticket.take().expect("active device context missing ticket");
+        hosted_device_dispatch_contexts_mut().fence_binding(ticket);
+        SuspendedHostedDeviceDispatchContext { ticket }
+    }
+
     unsafe fn enter(
         instance: usize,
         binding: HostedDeviceBinding,

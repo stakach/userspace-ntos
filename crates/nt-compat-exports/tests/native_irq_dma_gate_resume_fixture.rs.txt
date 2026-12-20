@@ -61,7 +61,7 @@ mod nt_hosted_runtime {
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum HostedIrqServiceKind {
-        DmaGateWait, BindProjectedIrp, ProjectedIrpGraphControl, DeferredDereference, ClassServiceRequest,
+        DmaGateWait, BindProjectedIrp, ProjectedIrpGraphControl, DeferredDereference, ClassServiceRequest, ProviderImport,
     }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct HostedIrqServiceCommand {
@@ -225,6 +225,7 @@ mod hosted_driver_event_reference {
 }
 struct ClassAck { lane: HostedIrqLaneIdentity, token: HostedIrqArenaToken }
 enum ClassServiceOutcome { Completed(HostedIrqArenaResult), NoEffectBusy }
+enum IrqProviderImportProgress { Completed(HostedIrqArenaResult), Entered(HostedIrqArenaResult), Parked }
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct HostedIrqServiceStep {
     lane_index: usize, cursor: HostedIrqServiceCursor, route: PeerRoute, reply: u64,
@@ -251,6 +252,8 @@ impl Session {
         -> HostedIrqArenaResult { panic!("unexpected graph control") }
     fn class_callback_service(&mut self, _: usize, _: HostedIrqArenaToken, _: HostedIrqServiceCommand)
         -> ClassServiceOutcome { panic!("DMA is distinct from class admission") }
+    fn provider_import_service(&mut self, _: HostedIrqServiceStep) -> Result<IrqProviderImportProgress, nt_status::NtStatus> { panic!("unexpected import") }
+    fn acknowledge_provider_import(&mut self, _: &HostedIrqServiceStep, _: HostedIrqLaneView, _: HostedIrqArenaResult) -> Result<(), nt_status::NtStatus> { panic!("unexpected import acknowledgment") }
     fn execute_service(&mut self, _: usize, _: HostedIrqArenaToken, _: HostedIrqServiceCommand)
         -> HostedIrqArenaResult { panic!("unexpected service effect") }
     fn retire_class_ack(&mut self, _: usize, _: HostedIrqLaneView)

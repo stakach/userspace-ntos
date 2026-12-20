@@ -74,9 +74,6 @@ fn irq_arena_provider_services_settle_no_pump_without_an_owner() {
     // arena transaction, which keeps nothing. The pumps reachable under it (a DXG AddDevice
     // alias projection, a DXG worker lane's startup) refuse before entry there.
     let functions = executive_functions();
-    for start in ["service_hosted_provider_callback_with_dispatch",
-        "service_hosted_provider_export_returning"]
-    {
-        assert_owned(&functions, "driver_launch.rs", start);
-    }
+    assert_owned(&functions, "driver_launch.rs", "service_hosted_provider_callback_with_dispatch");
+    assert_owned(&functions, "driver_launch.rs", "prepare_hosted_provider_export");
 }
