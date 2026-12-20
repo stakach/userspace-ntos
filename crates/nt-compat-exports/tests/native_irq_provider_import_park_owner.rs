@@ -73,10 +73,13 @@ fn provider_import_retains_dependency_with_its_exact_entered_child() {
         fixture.push_str(block(IRQ, marker)); fixture.push('\n');
     }
     fixture.push_str(block(IRQ, "pub(super) unsafe fn provider_export_resources_live(" ).trim_start_matches("pub(super) "));
+    fixture.push_str(block(IRQ, "unsafe fn dpc_session_owned("));
+    fixture.push_str(&block(IRQ, "unsafe fn settle_dpc_dispatch(").replace("super::HOSTED_IRQ_RETRY_", "HOSTED_IRQ_RETRY_"));
     fixture.push_str("\nimpl Session {\n");
     for marker in [
         "fn lane(&self, lane_index:",
         "fn has_dpc_dispatch_grant(",
+        "fn parked_root_step_matches(",
         "fn push_call_frame(",
         "fn pop_call_frame(",
         "fn active_lane_index(",
@@ -152,6 +155,7 @@ const TARGET_TX: HostedIrqTransaction = HostedIrqTransaction { lane_generation: 
 const SOURCE_DISPATCH: HostedIrqArenaToken = HostedIrqArenaToken { lane_generation: 17, transaction: 67, sequence: 73, depth: 0, direction: HostedIrqLaneDirection::Dispatch };
 const SOURCE_SERVICE: HostedIrqArenaToken = HostedIrqArenaToken { lane_generation: 17, transaction: 67, sequence: 79, depth: 0, direction: HostedIrqLaneDirection::Service };
 const TARGET_DISPATCH: HostedIrqArenaToken = HostedIrqArenaToken { lane_generation: 29, transaction: 71, sequence: 83, depth: 0, direction: HostedIrqLaneDirection::Dispatch };
+const TARGET_SERVICE: HostedIrqArenaToken = HostedIrqArenaToken { lane_generation: 29, transaction: 71, sequence: 85, depth: 0, direction: HostedIrqLaneDirection::Service };
 const COOKIE: u64 = 89;
 const RVA: u64 = 0x100;
 const ROUTINE: u64 = 0x1100;
@@ -175,7 +179,7 @@ static REFUSE_SUSPEND: AtomicBool = AtomicBool::new(false);
 static FENCED: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostedIrqDispatchKind { ProviderCallback }
+pub enum HostedIrqDispatchKind { ProviderCallback, DeferredProcedure, InterruptService }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostedIrqDispatchCommand {
     kind: HostedIrqDispatchKind, work_id: u64, routine: u64, object: u64, context: u64,
@@ -183,13 +187,18 @@ pub struct HostedIrqDispatchCommand {
     arguments: [u64; HOSTED_IRQ_ARENA_ARGUMENT_CAP],
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostedIrqServiceKind { ProviderImport }
+pub enum HostedIrqServiceKind { ProviderImport, DmaGateWait, ClassServiceRequest }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostedIrqServiceCommand {
     kind: HostedIrqServiceKind, grant: HostedIrqGrantIdentity, service_id: u64,
     authority_cookie: u64, target_domain_id: u64, target_domain_cookie: u64,
     arguments: [u64; HOSTED_IRQ_ARENA_ARGUMENT_CAP],
 }
+const LEAF_COMMAND: HostedIrqServiceCommand = HostedIrqServiceCommand {
+    kind: HostedIrqServiceKind::DmaGateWait, grant: TARGET_GRANT, service_id: 53,
+    authority_cookie: 0, target_domain_id: TARGET_ID.domain_id,
+    target_domain_cookie: TARGET_ID.domain_cookie, arguments: [1, 0x3000, 0x4000, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+};
 const COMMAND: HostedIrqServiceCommand = HostedIrqServiceCommand {
     kind: HostedIrqServiceKind::ProviderImport, grant: SOURCE_GRANT, service_id: RVA,
     authority_cookie: COOKIE, target_domain_id: TARGET_ID.domain_id,
@@ -230,6 +239,7 @@ struct Arena { control: Control, dispatch: [DispatchPage; HOSTED_IRQ_ARENA_DEPTH
 static ARENA: Arena = Arena { control: Control, dispatch: [DispatchPage; HOSTED_IRQ_ARENA_DEPTH], service: [ServicePage; HOSTED_IRQ_ARENA_DEPTH] };
 impl ServicePage {
     fn root_running_command(&self, _: &Control, identity: HostedIrqLaneIdentity, service: HostedIrqArenaToken) -> Result<HostedIrqServiceCommand, nt_status::NtStatus> {
+        if (identity, service) == (TARGET_ID, TARGET_SERVICE) { return Ok(LEAF_COMMAND); }
         assert_eq!((identity, service), (SOURCE_ID, SOURCE_SERVICE));
         if CHANGED_SOURCE.load(Ordering::SeqCst) { Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED) } else { Ok(COMMAND) }
     }
@@ -258,7 +268,8 @@ impl Control {
 }
 impl DispatchPage {
     fn running_kind(&self, _: &Control, identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken) -> Result<HostedIrqDispatchKind, nt_status::NtStatus> {
-        assert_eq!((identity, token), (SOURCE_ID, SOURCE_DISPATCH)); Ok(HostedIrqDispatchKind::ProviderCallback)
+        if (identity, token) == (TARGET_ID, TARGET_DISPATCH) { return Ok(HostedIrqDispatchKind::ProviderCallback); }
+        assert_eq!((identity, token), (SOURCE_ID, SOURCE_DISPATCH)); Ok(HostedIrqDispatchKind::DeferredProcedure)
     }
     fn root_publish(&self, _: &Control, identity: HostedIrqLaneIdentity, transaction: HostedIrqTransaction,
         depth: u8, command: HostedIrqDispatchCommand) -> Result<HostedIrqArenaToken, nt_status::NtStatus> {
@@ -279,6 +290,7 @@ struct HostedIrqActiveLane { lane: HostedIrqLaneView, transaction: HostedIrqTran
 struct Session {
     lanes: Vec<HostedIrqActiveLane>, call_frames: Vec<HostedIrqCallFrame>,
     pending_imports: PendingImports,
+    dma_gate_wait: Option<HostedIrqServiceStep>, deferred_class_step: Option<HostedIrqServiceStep>, wall: Option<()>,
     dpc_grant: Option<(HostedIrqLaneIdentity, HostedIrqGrantIdentity)>,
     dpc_resource: Option<u64>,
 }
@@ -305,7 +317,12 @@ impl Session {
         assert!(row.prepared.is_some());
         DRIVEN.fetch_add(1, Ordering::SeqCst);
         if REFUSE_TRANSPORT.load(Ordering::SeqCst) { return Err(nt_status::NtStatus::DEVICE_BUSY); }
-        if PARK.load(Ordering::SeqCst) { Ok(HostedIrqDispatchDrive::Parked) }
+        if PARK.load(Ordering::SeqCst) {
+            let cursor = HostedIrqServiceCursor::new(TARGET_ID, TARGET_TX, TARGET_DISPATCH, TARGET_SERVICE).unwrap();
+            self.lanes[index].parked_services.push(TARGET_SERVICE);
+            self.dma_gate_wait = Some(HostedIrqServiceStep { lane_index: index, cursor, route: TARGET_ROUTE, reply: TARGET_REPLY, command: LEAF_COMMAND });
+            Ok(HostedIrqDispatchDrive::Parked)
+        }
         else { ACKED.store(true, Ordering::SeqCst); Ok(HostedIrqDispatchDrive::Complete(service_result(STATUS_SUCCESS, Some(97)))) }
     }
     fn record_fault(&mut self, _: usize, _: HostedIrqArenaToken, _: HostedIrqFaultKind, _: u64, _: u64, _: u64, _: [u64;4]) { panic!("unexpected protocol fault") }
@@ -427,10 +444,51 @@ impl PendingImports {
 impl std::ops::Deref for PendingImports { type Target = Vec<PendingIrqProviderImport>; fn deref(&self) -> &Self::Target { &self.0 } }
 impl std::ops::DerefMut for PendingImports { fn deref_mut(&mut self) -> &mut Self::Target { &mut self.0 } }
 
+// The root activation table and quarantine/retention stores are isolated sinks.
+// The classifier that transfers the real captured import owner is extracted above.
+type HostedIrqRootSession = Session;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)] struct DpcOwner(u64);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)] struct DpcIdentity { owner: DpcOwner }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)] struct HostedDpcActivation { identity: DpcIdentity, sequence: u64 }
+const ACTIVATION: HostedDpcActivation = HostedDpcActivation { identity: DpcIdentity { owner: DpcOwner(167) }, sequence: 173 };
+#[derive(Debug, Eq, PartialEq)] enum HostedDpcRootDispatchOutcome { Completed, DeferredBusy, Parked }
+struct DpcTable;
+fn hosted_dpcs_mut() -> DpcTable { DpcTable }
+impl DpcTable { fn owns_activation(&self, activation: HostedDpcActivation) -> bool { activation == ACTIVATION } }
+fn lane_view_for_dpc_owner(owner: DpcOwner) -> Result<HostedIrqLaneView, nt_status::NtStatus> {
+    if owner == ACTIVATION.identity.owner { Ok(SOURCE) } else { Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED) }
+}
+type ClassServicePhysicalOwner = u64;
+struct HostedIrqServiceContinuation<W>(W);
+struct Ready<W>(HostedIrqServiceContinuation<W>);
+impl<W> HostedIrqServiceContinuation<W> {
+    fn try_resume(self, _: HostedIrqServiceCursor, _: HostedIrqServiceCommand, _: W) -> Result<Ready<W>, Self> { panic!("not a class permit") }
+    fn retain_no_effect(_: HostedIrqServiceCursor, _: HostedIrqServiceCommand, _: W) -> Option<Self> { panic!("not class service") }
+}
+impl<W> Ready<W> { fn defer_no_effect(self) -> HostedIrqServiceContinuation<W> { self.0 } }
+struct RetainedClassDpcSession { session: Session, activation: HostedDpcActivation, dispatch: HostedIrqArenaToken, continuation: HostedIrqServiceContinuation<ClassServicePhysicalOwner> }
+struct ActiveDmaGateDpc { session: Session, activation: HostedDpcActivation, dispatch: HostedIrqArenaToken, due_100ns: u64 }
+static mut RETAINED_CLASS_DPCS: Vec<RetainedClassDpcSession> = Vec::new();
+static mut ACTIVE_DMA_GATE_DPCS: Vec<ActiveDmaGateDpc> = Vec::new();
+static mut QUARANTINED: Vec<(Session, HostedDpcActivation)> = Vec::new();
+fn reserve_retained_class_dpc() -> bool { panic!("not class service") }
+fn reserve_active_dma_gate_dpc() -> bool { true }
+fn class_service_physical_owner(_: &HostedIrqServiceStep, _: HostedDpcActivation) -> Option<ClassServicePhysicalOwner> { panic!("not class service") }
+fn trace_retained_class_dpc(_: u64, _: HostedDpcActivation, _: &HostedIrqServiceStep) { panic!("not class service") }
+fn trace_hosted_dpc_owner_failure_stage(_: DpcOwner, _: &[u8], _: nt_status::NtStatus) {}
+unsafe fn retain_quarantined_session(session: Session, activation: Option<HostedDpcActivation>) { QUARANTINED.push((session, activation.unwrap())); }
+unsafe fn finish_dpc_dispatch(_: Session, _: HostedDpcActivation, _: Result<HostedIrqArenaResult, nt_status::NtStatus>) -> Result<HostedDpcRootDispatchOutcome, nt_status::NtStatus> { panic!("parked DPC cannot finish") }
+const HOSTED_IRQ_RETRY_INTERVAL_100NS: u64 = 10;
+fn monotonic_time_100ns() -> u64 { 100 }
+struct Wake;
+static HOSTED_IRQ_RETRY_WAKE: Wake = Wake;
+impl Wake { fn publish(&self, due: u64) { assert_eq!(due, 110); } }
+
 "#;
 
 const CASES: &str = r#"
 unsafe fn setup(park: bool) -> (Session, HostedIrqServiceStep) {
+    ACTIVE_DMA_GATE_DPCS.clear(); QUARANTINED.clear();
     DEPENDENCIES[0] = DEPENDENCY;
     PUBLISHED.store(false, Ordering::SeqCst); ACKED.store(false, Ordering::SeqCst);
     FINISHED.store(0, Ordering::SeqCst); DRIVEN.store(0, Ordering::SeqCst);
@@ -442,7 +500,7 @@ unsafe fn setup(park: bool) -> (Session, HostedIrqServiceStep) {
     REFUSE_SUSPEND.store(false, Ordering::SeqCst); FENCED.store(0, Ordering::SeqCst);
     PARK.store(park, Ordering::SeqCst);
     let cursor = HostedIrqServiceCursor::new(SOURCE_ID, SOURCE_TX, SOURCE_DISPATCH, SOURCE_SERVICE).unwrap();
-    (Session { lanes: vec![HostedIrqActiveLane { lane: SOURCE, transaction: SOURCE_TX, owns_transaction: false, parked_services: vec![SOURCE_SERVICE] }], call_frames: Vec::new(), pending_imports: PendingImports::default(), dpc_grant: Some((SOURCE_ID, SOURCE_GRANT)), dpc_resource: Some(109) },
+    (Session { lanes: vec![HostedIrqActiveLane { lane: SOURCE, transaction: SOURCE_TX, owns_transaction: false, parked_services: vec![SOURCE_SERVICE] }], call_frames: Vec::new(), pending_imports: PendingImports::default(), dma_gate_wait: None, deferred_class_step: None, wall: None, dpc_grant: Some((SOURCE_ID, SOURCE_GRANT)), dpc_resource: Some(109) },
      HostedIrqServiceStep { lane_index: 0, cursor, route: SOURCE_ROUTE, reply: SOURCE_REPLY, command: COMMAND })
 }
 #[test]
@@ -570,4 +628,41 @@ fn uncertain_exchange_is_not_a_no_entry_cleanup() {
         assert_eq!(DEPENDENCIES[0].in_flight, 2);
     }
 }
+#[test]
+fn entered_distinct_import_dma_leaf_must_retain_the_original_dpc_activation() {
+    unsafe {
+        let (mut session, step) = setup(true);
+        assert!(matches!(session.provider_import_service(step.clone()), Ok(IrqProviderImportProgress::Parked)));
+        let row = session.pending_imports.last().unwrap();
+        assert_eq!(row.source.cursor, step.cursor);
+        assert_eq!(row.dispatch, Some(TARGET_DISPATCH));
+        assert!(row.prepared.is_some());
+        let leaf = session.dma_gate_wait.as_ref().unwrap();
+        assert_eq!((leaf.cursor.parent(), leaf.cursor.service(), leaf.route, leaf.reply),
+            (TARGET_DISPATCH, TARGET_SERVICE, TARGET_ROUTE, TARGET_REPLY));
+        assert_eq!(session.lanes[1].parked_services.as_slice(), &[TARGET_SERVICE]);
+        assert_eq!(DEPENDENCIES[0].in_flight, 2);
+        let outcome = settle_dpc_dispatch(session, ACTIVATION, SOURCE_DISPATCH, Ok(HostedIrqDispatchDrive::Parked), None);
+        assert_eq!(outcome, Ok(HostedDpcRootDispatchOutcome::Parked), "owned import and exact leaf must remain retryable under the original activation");
+        assert!(QUARANTINED.is_empty());
+        assert_eq!(ACTIVE_DMA_GATE_DPCS.len(), 1);
+        let retained = &ACTIVE_DMA_GATE_DPCS[0];
+        assert_eq!((retained.activation, retained.dispatch, retained.due_100ns), (ACTIVATION, SOURCE_DISPATCH, 110));
+        assert_eq!(retained.session.pending_imports.last().unwrap().dispatch, Some(TARGET_DISPATCH));
+        assert_eq!(DEPENDENCIES[0].in_flight, 2);
+    }
+}
+#[test]
+fn changed_leaf_reply_must_quarantine_without_releasing_entered_import() {
+    unsafe {
+        let (mut session, step) = setup(true);
+        assert!(matches!(session.provider_import_service(step), Ok(IrqProviderImportProgress::Parked)));
+        session.dma_gate_wait.as_mut().unwrap().reply += 1;
+        assert!(settle_dpc_dispatch(session, ACTIVATION, SOURCE_DISPATCH, Ok(HostedIrqDispatchDrive::Parked), None).is_err());
+        assert!(ACTIVE_DMA_GATE_DPCS.is_empty());
+        assert_eq!(QUARANTINED.len(), 1);
+        assert_eq!(DEPENDENCIES[0].in_flight, 2);
+    }
+}
+
 "#;
