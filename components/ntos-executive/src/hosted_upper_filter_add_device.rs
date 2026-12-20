@@ -43,6 +43,19 @@ enum ActivePhase {
     Blocked,
 }
 
+#[derive(Clone, Copy)]
+enum FilterPumpKind {
+    Projection(AliasKind),
+    Alias,
+    AddDevice,
+}
+
+enum FilterPumpDisposition {
+    Continue,
+    ChildWorkYield,
+    RetainedRefusal,
+}
+
 /// A claimed filter keeps its class-local aliases and shared bank until the exact native
 /// AddDevice has returned and its attachment, rollback, and ledger outcomes are committed.
 struct ActiveFilter {
@@ -97,20 +110,78 @@ pub(crate) enum UpperFilterAttachProgress {
 }
 
 impl UpperFilterAttachContinuation {
-    fn projection_pump_phase(kind: AliasKind, pump: AddDevicePumpContinuation) -> ActivePhase {
+    fn pump_phase(kind: FilterPumpKind, pump: AddDevicePumpContinuation) -> ActivePhase {
         match kind {
-            AliasKind::Pdo => ActivePhase::PdoProjectionPump(pump),
-            AliasKind::Lower => ActivePhase::LowerProjectionPump(pump),
+            FilterPumpKind::Projection(AliasKind::Pdo) => ActivePhase::PdoProjectionPump(pump),
+            FilterPumpKind::Projection(AliasKind::Lower) => ActivePhase::LowerProjectionPump(pump),
+            FilterPumpKind::Alias => ActivePhase::AliasPump(pump),
+            FilterPumpKind::AddDevice => ActivePhase::AddDevicePump(pump),
         }
     }
 
-    fn projection_terminal_phase(
-        kind: AliasKind, result: Result<u64, nt_status::NtStatus>,
-    ) -> ActivePhase {
-        match kind {
-            AliasKind::Pdo => ActivePhase::PdoProjectionTerminal(result),
-            AliasKind::Lower => ActivePhase::LowerProjectionTerminal(result),
+    /// All native entry/resume sites deposit the exact move-only continuation or
+    /// its authenticated terminal here. A terminal of the wrong kind stays blocked.
+    #[inline(never)]
+    fn store_pump_progress(
+        active: &mut ActiveFilter,
+        kind: FilterPumpKind,
+        progress: AddDevicePumpProgress,
+    ) -> FilterPumpDisposition {
+        active.phase = match (kind, progress) {
+            (FilterPumpKind::Projection(AliasKind::Pdo), AddDevicePumpProgress::ProjectionCompleted(result)) =>
+                ActivePhase::PdoProjectionTerminal(result),
+            (FilterPumpKind::Projection(AliasKind::Lower), AddDevicePumpProgress::ProjectionCompleted(result)) =>
+                ActivePhase::LowerProjectionTerminal(result),
+            (FilterPumpKind::Alias, AddDevicePumpProgress::ProjectionCompleted(result)) =>
+                ActivePhase::AliasTerminal(result),
+            (FilterPumpKind::AddDevice, AddDevicePumpProgress::Completed(result)) =>
+                ActivePhase::AddDeviceTerminal(result),
+            (_, AddDevicePumpProgress::ChildWorkYield(pump)
+                | AddDevicePumpProgress::RetainedRefusal(pump)) => Self::pump_phase(kind, pump),
+            _ => ActivePhase::Blocked,
+        };
+        match &active.phase {
+            ActivePhase::PdoProjectionPump(pump) | ActivePhase::LowerProjectionPump(pump)
+            | ActivePhase::AliasPump(pump) | ActivePhase::AddDevicePump(pump) =>
+                if pump.child_work_ready() {
+                    FilterPumpDisposition::ChildWorkYield
+                } else {
+                    FilterPumpDisposition::RetainedRefusal
+                },
+            ActivePhase::Blocked => FilterPumpDisposition::RetainedRefusal,
+            _ => FilterPumpDisposition::Continue,
         }
+    }
+
+    /// A retained pump may advance only after its existing exact retry admission.
+    /// Keep the large resume result and its phase conversion outside the ordered-plan frame.
+    #[inline(never)]
+    unsafe fn resume_pump_phase(
+        active: &mut ActiveFilter,
+        kind: FilterPumpKind,
+        pump: AddDevicePumpContinuation,
+    ) -> FilterPumpDisposition {
+        trace_add_device_resume_gate(40,
+            u64::from(matches!(kind, FilterPumpKind::Alias))
+                | (u64::from(matches!(kind, FilterPumpKind::Projection(_))) << 1)
+                | (u64::from(pump.child_work_ready()) << 2)
+                | (u64::from(pump.retry_without_new_child()) << 3));
+        if pump.child_work_ready() && !pump.retry_without_new_child() {
+            active.phase = Self::pump_phase(kind, pump);
+            return FilterPumpDisposition::ChildWorkYield;
+        }
+        if !pump.retry_without_new_child() {
+            active.phase = Self::pump_phase(kind, pump);
+            return FilterPumpDisposition::RetainedRefusal;
+        }
+        let progress = pump.resume();
+        trace_add_device_resume_gate(41, match &progress {
+            AddDevicePumpProgress::Completed(_) => 1,
+            AddDevicePumpProgress::ProjectionCompleted(_) => 2,
+            AddDevicePumpProgress::ChildWorkYield(_) => 3,
+            AddDevicePumpProgress::RetainedRefusal(_) => 4,
+        });
+        Self::store_pump_progress(active, kind, progress)
     }
 
     fn pump(&self) -> Option<&AddDevicePumpContinuation> {
@@ -237,6 +308,7 @@ impl UpperFilterAttachContinuation {
         active.phase = ActivePhase::Blocked;
     }
 
+    #[inline(never)]
     unsafe fn begin_next(&mut self) -> Result<bool, nt_status::NtStatus> {
         let mut storage = try_allocate_active_filter()?;
         let Some(claim) = ledger().claim_next(hosted_pnp_manager_mut(), self.key)
@@ -385,23 +457,15 @@ impl UpperFilterAttachContinuation {
                         active.class_instance, crate::initial_system_driver_caller(),
                         ProjectionBankAuthority::AddDevice(&active.banks),
                     );
-                    active.phase = match progress {
-                        AddDevicePumpProgress::ProjectionCompleted(result) =>
-                            Self::projection_terminal_phase(kind, result),
-                        AddDevicePumpProgress::ChildWorkYield(pump)
-                        | AddDevicePumpProgress::RetainedRefusal(pump) =>
-                            Self::projection_pump_phase(kind, pump),
-                        AddDevicePumpProgress::Completed(_) => ActivePhase::Blocked,
-                    };
-                    let yielded = matches!(&active.phase,
-                        ActivePhase::PdoProjectionPump(pump)
-                        | ActivePhase::LowerProjectionPump(pump) if pump.child_work_ready());
-                    let retained = matches!(&active.phase,
-                        ActivePhase::PdoProjectionPump(_) | ActivePhase::LowerProjectionPump(_)
-                        | ActivePhase::Blocked);
+                    let disposition = Self::store_pump_progress(&mut active, FilterPumpKind::Projection(kind), progress);
                     self.active = Some(active);
-                    if yielded { return UpperFilterAttachProgress::ChildWorkYield(self) }
-                    if retained { return UpperFilterAttachProgress::RetainedRefusal(self) }
+                    match disposition {
+                        FilterPumpDisposition::Continue => {}
+                        FilterPumpDisposition::ChildWorkYield =>
+                            return UpperFilterAttachProgress::ChildWorkYield(self),
+                        FilterPumpDisposition::RetainedRefusal =>
+                            return UpperFilterAttachProgress::RetainedRefusal(self),
+                    }
                 }
                 ActivePhase::PdoProjectionTerminal(result) |
                 ActivePhase::LowerProjectionTerminal(result) => {
@@ -440,81 +504,38 @@ impl UpperFilterAttachContinuation {
                         active.class_instance, active.prepared(), crate::initial_system_driver_caller(),
                         ProjectionBankAuthority::AddDevice(&active.banks),
                     );
-                    active.phase = match progress {
-                        AddDevicePumpProgress::ProjectionCompleted(result) =>
-                            ActivePhase::AliasTerminal(result),
-                        AddDevicePumpProgress::ChildWorkYield(pump) => ActivePhase::AliasPump(pump),
-                        AddDevicePumpProgress::RetainedRefusal(pump) => ActivePhase::AliasPump(pump),
-                        AddDevicePumpProgress::Completed(_) => ActivePhase::Blocked,
-                    };
-                    let yielded = matches!(&active.phase, ActivePhase::AliasPump(pump)
-                        if pump.child_work_ready());
-                    let retained = matches!(&active.phase, ActivePhase::AliasPump(_)
-                        | ActivePhase::Blocked);
+                    let disposition = Self::store_pump_progress(&mut active, FilterPumpKind::Alias, progress);
                     self.active = Some(active);
-                    if yielded { return UpperFilterAttachProgress::ChildWorkYield(self) }
-                    if retained { return UpperFilterAttachProgress::RetainedRefusal(self) }
+                    match disposition {
+                        FilterPumpDisposition::Continue => {}
+                        FilterPumpDisposition::ChildWorkYield =>
+                            return UpperFilterAttachProgress::ChildWorkYield(self),
+                        FilterPumpDisposition::RetainedRefusal =>
+                            return UpperFilterAttachProgress::RetainedRefusal(self),
+                    }
                 }
                 ActivePhase::PdoProjectionPump(pump)
                 | ActivePhase::LowerProjectionPump(pump)
                 | ActivePhase::AliasPump(pump)
                 | ActivePhase::AddDevicePump(pump) => {
-                    let alias = alias_pump;
-                    let projection_kind = if pdo_projection_pump { Some(AliasKind::Pdo) }
-                        else if lower_projection_pump { Some(AliasKind::Lower) }
-                        else { None };
-                    trace_add_device_resume_gate(40,
-                        u64::from(alias) | (u64::from(projection_kind.is_some()) << 1)
-                            | (u64::from(pump.child_work_ready()) << 2)
-                            | (u64::from(pump.retry_without_new_child()) << 3));
-                    let waiting = |pump| match projection_kind {
-                        Some(kind) => Self::projection_pump_phase(kind, pump),
-                        None if alias => ActivePhase::AliasPump(pump),
-                        None => ActivePhase::AddDevicePump(pump),
+                    let kind = if pdo_projection_pump {
+                        FilterPumpKind::Projection(AliasKind::Pdo)
+                    } else if lower_projection_pump {
+                        FilterPumpKind::Projection(AliasKind::Lower)
+                    } else if alias_pump {
+                        FilterPumpKind::Alias
+                    } else {
+                        FilterPumpKind::AddDevice
                     };
-                    if pump.child_work_ready() && !pump.retry_without_new_child() {
-                        active.phase = waiting(pump);
-                        self.active = Some(active);
-                        return UpperFilterAttachProgress::ChildWorkYield(self);
-                    }
-                    if !pump.retry_without_new_child() {
-                        active.phase = waiting(pump);
-                        self.active = Some(active);
-                        return UpperFilterAttachProgress::RetainedRefusal(self);
-                    }
-                    let progress = pump.resume();
-                    trace_add_device_resume_gate(41, match &progress {
-                        AddDevicePumpProgress::Completed(_) => 1,
-                        AddDevicePumpProgress::ProjectionCompleted(_) => 2,
-                        AddDevicePumpProgress::ChildWorkYield(_) => 3,
-                        AddDevicePumpProgress::RetainedRefusal(_) => 4,
-                    });
-                    active.phase = match progress {
-                        AddDevicePumpProgress::ProjectionCompleted(result)
-                            if projection_kind.is_some() =>
-                                Self::projection_terminal_phase(projection_kind.unwrap(), result),
-                        AddDevicePumpProgress::ProjectionCompleted(result) if alias =>
-                            ActivePhase::AliasTerminal(result),
-                        AddDevicePumpProgress::Completed(result)
-                            if !alias && projection_kind.is_none() =>
-                            ActivePhase::AddDeviceTerminal(result),
-                        AddDevicePumpProgress::ChildWorkYield(pump)
-                        | AddDevicePumpProgress::RetainedRefusal(pump) =>
-                            waiting(pump),
-                        _ => ActivePhase::Blocked,
-                    };
-                    let yielded = matches!(&active.phase,
-                        ActivePhase::PdoProjectionPump(pump)
-                        | ActivePhase::LowerProjectionPump(pump)
-                        | ActivePhase::AliasPump(pump)
-                        | ActivePhase::AddDevicePump(pump) if pump.child_work_ready());
-                    let retained = matches!(&active.phase,
-                        ActivePhase::PdoProjectionPump(_) | ActivePhase::LowerProjectionPump(_)
-                        | ActivePhase::AliasPump(_) | ActivePhase::AddDevicePump(_)
-                        | ActivePhase::Blocked);
+                    let disposition = Self::resume_pump_phase(&mut active, kind, pump);
                     self.active = Some(active);
-                    if yielded { return UpperFilterAttachProgress::ChildWorkYield(self) }
-                    if retained { return UpperFilterAttachProgress::RetainedRefusal(self) }
+                    match disposition {
+                        FilterPumpDisposition::Continue => {}
+                        FilterPumpDisposition::ChildWorkYield =>
+                            return UpperFilterAttachProgress::ChildWorkYield(self),
+                        FilterPumpDisposition::RetainedRefusal =>
+                            return UpperFilterAttachProgress::RetainedRefusal(self),
+                    }
                 }
                 ActivePhase::AliasTerminal(result) => {
                     match result.and_then(|observed_pdo| {
@@ -565,21 +586,15 @@ impl UpperFilterAttachContinuation {
                         active.driver_index, active.driver_inst, active.prepared().pdo_object,
                         crate::initial_system_driver_caller(),
                     );
-                    active.phase = match progress {
-                        AddDevicePumpProgress::Completed(result) =>
-                            ActivePhase::AddDeviceTerminal(result),
-                        AddDevicePumpProgress::ChildWorkYield(pump)
-                        | AddDevicePumpProgress::RetainedRefusal(pump) =>
-                            ActivePhase::AddDevicePump(pump),
-                        AddDevicePumpProgress::ProjectionCompleted(_) => ActivePhase::Blocked,
-                    };
-                    let yielded = matches!(&active.phase, ActivePhase::AddDevicePump(pump)
-                        if pump.child_work_ready());
-                    let retained = matches!(&active.phase, ActivePhase::AddDevicePump(_)
-                        | ActivePhase::Blocked);
+                    let disposition = Self::store_pump_progress(&mut active, FilterPumpKind::AddDevice, progress);
                     self.active = Some(active);
-                    if yielded { return UpperFilterAttachProgress::ChildWorkYield(self) }
-                    if retained { return UpperFilterAttachProgress::RetainedRefusal(self) }
+                    match disposition {
+                        FilterPumpDisposition::Continue => {}
+                        FilterPumpDisposition::ChildWorkYield =>
+                            return UpperFilterAttachProgress::ChildWorkYield(self),
+                        FilterPumpDisposition::RetainedRefusal =>
+                            return UpperFilterAttachProgress::RetainedRefusal(self),
+                    }
                 }
                 ActivePhase::AddDeviceTerminal(result) => {
                     match result {
