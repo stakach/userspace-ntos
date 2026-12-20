@@ -39,6 +39,8 @@ struct Row {
 
 static mut ROWS: Vec<Row> = Vec::new();
 static RETRY_READY: AtomicBool = AtomicBool::new(false);
+// Stable File identities, not vector positions, survive swap-removal of retired rows.
+static mut NEXT_PUMP_FILE_ID: u64 = 0;
 
 fn rows() -> &'static mut Vec<Row> {
     // Executive work is serialized. No row borrow spans a hosted invocation.
@@ -531,13 +533,25 @@ pub(super) fn pump(executor: NativeHandleCaller) -> usize {
     let _durable = crate::allocator::enter_durable();
     RETRY_READY.store(false, Ordering::Release);
     let mut progress = 0;
-    let mut ids = [FileId(0); 32];
-    let count = rows().len().min(ids.len());
-    for (slot, row) in ids[..count].iter_mut().zip(rows().iter()) {
-        *slot = row.file_id;
-    }
-    for file_id in ids[..count].iter().copied() {
-        progress += usize::from(drive_payload(file_id, executor));
+    let mut ids = [0u64; 32];
+    let now = monotonic_time_100ns();
+    let cursor = unsafe { NEXT_PUMP_FILE_ID };
+    let selection = nt_kernel_exec::select_cyclic_ids(
+        rows().iter()
+            .filter(|row| !row.executing && row.payload.is_some() && row.retry_after <= now)
+            .map(|row| row.file_id.raw()),
+        cursor,
+        &mut ids,
+    );
+    // Publish the next cursor before driving: nested effects can change the row table.
+    unsafe { NEXT_PUMP_FILE_ID = selection.next_cursor; }
+    for id in ids[..selection.count].iter().copied() {
+        let file_id = FileId(id);
+        // An earlier exact driver entry may retire another selected File. Revalidate its
+        // generational identity; drive_payload still checks execution and the retry gate.
+        if index(file_id).is_some() {
+            progress += usize::from(drive_payload(file_id, executor));
+        }
     }
     for _ in 0..32 {
         let prepared = match io_manager_mut().prepare_next_queued_peer_file_lifecycle(|file_id| {

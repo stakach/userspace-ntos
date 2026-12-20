@@ -3,6 +3,7 @@
 //! no physical driver dispatch, process reference release or queued preparation is modeled.
 
 const LIFECYCLE: &str = include_str!("../../../components/ntos-executive/src/hosted_file_lifecycle_owners.rs");
+const CYCLIC: &str = include_str!("../../nt-kernel-exec/src/cyclic_ids.rs");
 
 fn block<'a>(source: &'a str, marker: &str) -> &'a str {
     let start = source.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
@@ -31,7 +32,7 @@ fn retained_lifecycle_retry_wake_reaches_its_exact_bounded_pump_owner() {
         fixture.push_str(block(LIFECYCLE, marker));
         fixture.push('\n');
     }
-    for marker in ["static mut ROWS:", "static RETRY_READY:"] {
+    for marker in ["static mut ROWS:", "static RETRY_READY:", "static mut NEXT_PUMP_FILE_ID:"] {
         fixture.push_str(LIFECYCLE.lines().find(|line| line.starts_with(marker)).unwrap());
         fixture.push('\n');
     }
@@ -44,7 +45,8 @@ fn retained_lifecycle_retry_wake_reaches_its_exact_bounded_pump_owner() {
     let source = dir.join("fixture.rs");
     let binary = dir.join("fixture-tests");
     // Retain the production pub(super) visibility by placing the extraction in a module.
-    std::fs::write(&source, format!("mod allocator {{ pub fn enter_durable() {{}} }}\nmod service_sec_image {{ pub static FILE_IO_DELIVERY_RETRY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); }}\nmod lifecycle {{\n{fixture}\n}}")).unwrap();
+    let cyclic = CYCLIC.split("#[cfg(test)]").next().unwrap();
+    std::fs::write(&source, format!("mod allocator {{ pub fn enter_durable() {{}} }}\nmod service_sec_image {{ pub static FILE_IO_DELIVERY_RETRY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); }}\nmod nt_kernel_exec {{\n{cyclic}\n}}\nmod lifecycle {{\n{fixture}\n}}")).unwrap();
     let built = std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .args(["--edition=2021", "--test", "-Awarnings"]).arg(&source).arg("-o").arg(&binary)
         .output().unwrap();
@@ -56,6 +58,7 @@ fn retained_lifecycle_retry_wake_reaches_its_exact_bounded_pump_owner() {
 
 const SUPPORT: &str = r#"
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::nt_kernel_exec;
 static NOW: AtomicU64 = AtomicU64::new(0);
 fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Acquire) }
 fn set_now(now: u64) { NOW.store(now, Ordering::Release); }
@@ -66,6 +69,7 @@ mod nt_status {
 }
 use nt_status::NtStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] struct FileId(u64);
+impl FileId { fn raw(self) -> u64 { self.0 } }
 #[derive(Clone, Copy)] struct NativeHandleCaller;
 struct NativeThreadProcessReference(u32);
 impl NativeThreadProcessReference {
@@ -130,6 +134,7 @@ fn reset() {
     io_manager_mut().attempted.clear();
     io_manager_mut().reject = None;
     RETRY_READY.store(false, Ordering::Release);
+    unsafe { NEXT_PUMP_FILE_ID = 0; }
     crate::service_sec_image::FILE_IO_DELIVERY_RETRY_PENDING.store(false, Ordering::Release);
     set_now(100);
 }
