@@ -37,7 +37,11 @@ MAX_FRAME_BYTES = 8192
 # nt_privilege_check is 120 bytes, largest 87,368 bytes (pending_start_driver_load_redrive_all),
 # and top 16 together 1,094,048 bytes. Step 6 keeps unchanged START load owners in place:
 # redrive_all 40 bytes, transfer 28,904, consuming 58,200; largest 78,264 bytes
-# (admit_pending_win32k_dispatch), top 16 together 1,065,984 bytes.
+# (admit_pending_win32k_dispatch), top 16 together 1,065,984 bytes. Step 7 reserves
+# START-transfer scratch once per loop (syscall 0, inner 45,016, allocation helper 24)
+# and shares upper-filter pump progress (drive 27,112, begin 8,152, resume 13,112,
+# store 13,104). Five previously oversized functions are already under budget.
+# Largest remains 78,264 bytes; top 16 together 1,036,544 bytes.
 #
 # The ratchet is "measured + margin": each budget is the last measured value plus a fixed
 # margin for compiler drift across the nightly toolchains we track, not for new stack
@@ -45,7 +49,7 @@ MAX_FRAME_BYTES = 8192
 # step moves large frames off the stack, update the measured values; keep the margins.
 TOP_FRAMES = 16
 MEASURED_LARGEST_FRAME_BYTES = 78_264
-MEASURED_TOP_FRAMES_SUM_BYTES = 1_065_984
+MEASURED_TOP_FRAMES_SUM_BYTES = 1_036_544
 LARGEST_FRAME_MARGIN_BYTES = 8 * 1024
 TOP_FRAMES_SUM_MARGIN_BYTES = 4 * 4096
 MAX_IMAGE_FRAME_BYTES = MEASURED_LARGEST_FRAME_BYTES + LARGEST_FRAME_MARGIN_BYTES
@@ -90,6 +94,14 @@ SERVICE_LOOP_FUNCTIONS = (
     "::<ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions"
     "::{closure#0}>",
     "<ntos_executive::driver_launch::hosted_upper_filter_add_device::UpperFilterAttachContinuation>::drive",
+    "<ntos_executive::driver_launch::hosted_upper_filter_add_device::UpperFilterAttachContinuation>::begin_next",
+    "<ntos_executive::driver_launch::hosted_upper_filter_add_device::UpperFilterAttachContinuation>::resume_pump_phase",
+    "<ntos_executive::driver_launch::hosted_upper_filter_add_device::UpperFilterAttachContinuation>::store_pump_progress",
+    "ntos_executive::service_sec_image::pump_hosted_io_and_redrive_driver_starts",
+    "<ntos_executive::hosted_pnp_start::OwnedHostedPnpStartBatch>::drive_inner",
+    "ntos_executive::driver_launch::hosted_file_owners::resume_generic_file_pump",
+    "ntos_executive::win32k_glue::resume_suspended_provider_wait_component",
+    "ntos_executive::service_sec_image::drain_deferred_user_callback_returns",
     "<ntos_executive::ExecNtHandler>::nt_privilege_check",
     "ntos_executive::service_sec_image::loop_syscall::syscall",
     "ntos_executive::service_sec_image::loop_syscall::syscall_with_start_driver_transfer",
