@@ -249,12 +249,34 @@ struct ActiveDmaGateDpc {
     dispatch: nt_hosted_runtime::HostedIrqArenaToken,
     activation: HostedDpcActivation,
     due_100ns: u64,
+    retry_notified: bool,
 }
 
 static mut ACTIVE_DMA_GATE_DPCS: Vec<ActiveDmaGateDpc> = Vec::new();
 
 pub(super) unsafe fn active_dma_gate_dpc_pending() -> bool {
     !(&*core::ptr::addr_of!(ACTIVE_DMA_GATE_DPCS)).is_empty()
+}
+
+pub(super) unsafe fn active_dma_gate_dpc_due(now_100ns: u64) -> bool {
+    (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_DPCS)).iter()
+        .any(|row| row.due_100ns <= now_100ns)
+}
+
+pub(super) unsafe fn active_dma_gate_dpc_next_deadline() -> Option<u64> {
+    (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_DPCS)).iter()
+        .filter(|row| !row.retry_notified).map(|row| row.due_100ns).min()
+}
+
+pub(super) unsafe fn active_dma_gate_dpc_wake_due(now_100ns: u64) -> u64 {
+    let mut notified = 0;
+    for row in &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_DPCS) {
+        if row.due_100ns <= now_100ns && !row.retry_notified {
+            row.retry_notified = true;
+            notified += 1;
+        }
+    }
+    notified
 }
 
 pub(super) unsafe fn reserve_quarantined_session() -> bool {
@@ -5126,9 +5148,8 @@ unsafe fn settle_dpc_dispatch(
                         let due_100ns = crate::monotonic_time_100ns()
                             .saturating_add(super::HOSTED_IRQ_RETRY_INTERVAL_100NS);
                         (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_DPCS)).push(ActiveDmaGateDpc {
-                            session, dispatch, activation, due_100ns,
+                            session, dispatch, activation, due_100ns, retry_notified: false,
                         });
-                        super::HOSTED_IRQ_RETRY_WAKE.publish(due_100ns);
                         return Ok(HostedDpcRootDispatchOutcome::Parked);
                     }
                     trace_hosted_dpc_owner_failure_stage(owner, b"retain-capacity-quarantined",
@@ -5349,8 +5370,14 @@ pub(super) unsafe fn poll_active_dma_gate_dpcs() -> u64 {
     let mut completed = 0u64;
     for _ in 0..budget {
         if !reserve_quarantined_session() || !reserve_retained_class_dpc() {
-            super::HOSTED_IRQ_RETRY_WAKE.publish(crate::monotonic_time_100ns()
-                .saturating_add(super::HOSTED_IRQ_RETRY_INTERVAL_100NS));
+            let now = crate::monotonic_time_100ns();
+            let retry = now.saturating_add(super::HOSTED_IRQ_RETRY_INTERVAL_100NS);
+            for row in &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_DPCS) {
+                if row.due_100ns <= now {
+                    row.due_100ns = retry;
+                    row.retry_notified = false;
+                }
+            }
             break;
         }
         let Some(mut row) = nt_kernel_exec::take_next_retained_interrupt_row(
@@ -5367,7 +5394,6 @@ pub(super) unsafe fn poll_active_dma_gate_dpcs() -> u64 {
         }
         let now = crate::monotonic_time_100ns();
         if row.due_100ns > now {
-            super::HOSTED_IRQ_RETRY_WAKE.publish(row.due_100ns);
             (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_DPCS)).push(row);
             continue;
         }
@@ -5377,7 +5403,7 @@ pub(super) unsafe fn poll_active_dma_gate_dpcs() -> u64 {
         };
         if !HOSTED_DMA_ALLOCATION_GATE.release_observed_since(step.command.arguments[3]) {
             row.due_100ns = now.saturating_add(super::HOSTED_IRQ_RETRY_INTERVAL_100NS);
-            super::HOSTED_IRQ_RETRY_WAKE.publish(row.due_100ns);
+            row.retry_notified = false;
             (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_DPCS)).push(row);
             continue;
         }

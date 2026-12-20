@@ -18,6 +18,11 @@ fn deferred_actual_lock_irq_retries_on_timer_without_new_irq_badge() {
 
     let receive = RECEIVER.split("pub(super) unsafe fn receive(").nth(1).expect("shared receiver");
     assert!(receive.contains("pump_scheduler_work_bits(ch, irq)"));
+    let demand = DRIVER.split("pub(crate) fn hosted_irq_work_due()").nth(1)
+        .expect("physical IRQ due readiness").split("\n}\n").next().unwrap();
+    assert!(demand.contains("HOSTED_IRQ_BITMAP_RETRY_WAKE.due_for_outer("));
+    assert!(demand.contains("active_dma_gate_irq_due(now_100ns)"));
+    assert!(demand.contains("active_dma_gate_dpc_due(now_100ns)"));
     let drain = DRIVER.split("unsafe fn drain_pending_hosted_irqs_snapshot()").nth(1)
         .expect("physical IRQ drain");
     assert!(drain.contains("HOSTED_IRQ_PENDING_EVENTS.fetch_or(deferred"),
@@ -60,7 +65,7 @@ mod driver_launch {
     use super::*;
     pub static PENDING_IRQ: AtomicBool = AtomicBool::new(false);
     pub static MOUNTED_READY: AtomicBool = AtomicBool::new(false);
-    pub fn hosted_irq_work_pending() -> bool { PENDING_IRQ.load(Ordering::Relaxed) }
+    pub fn hosted_irq_work_due() -> bool { PENDING_IRQ.load(Ordering::Relaxed) }
     pub fn hosted_driver_dpc_activation_pending() -> bool { false }
     pub fn mounted_native_block_nested_ready() -> bool { MOUNTED_READY.load(Ordering::Relaxed) }
 }

@@ -1287,18 +1287,22 @@ unsafe fn service_registry_exact(
     dispatch_claim(route, WorkClaim::Snapshot(claim), None).progress()
 }
 
-fn pending_is_background() -> bool {
-    unsafe {
-        (&*core::ptr::addr_of!(PENDING)).as_ref().is_some_and(|pending| {
-            matches!(&pending.claim, WorkClaim::Snapshot(claim) if claim.is_background())
-        })
-    }
+/// A parked reserve holder may free the occupied slot through its existing physical owner.
+/// Background commands may be polled while pending. A foreground command needs its retained
+/// terminal or an exact, non-consuming READY hint before this pass may poll it. The hint alone
+/// authorizes no copy, ACK or reclamation: `poll_pending` authenticates the actual completion.
+unsafe fn pending_settleable_for_holder() -> bool {
+    (&*core::ptr::addr_of!(PENDING)).as_ref().is_some_and(|pending| {
+        matches!(&pending.claim, WorkClaim::Snapshot(claim) if claim.is_background())
+            || pending.terminal.is_some()
+            || nested_device_control_completion_ready_exact(pending.irp.raw())
+    })
 }
 
 /// What a nested frame may do for the background snapshot owner that holds the reserve.
-/// Foreground work keeps priority over the single physical slot: a queued mounted sector is
-/// left for the outer owner (and the nested yield it drives), and a foreground command already
-/// entered is settled by its own owner.
+/// Foreground admission keeps priority over the single physical slot. A terminal foreground
+/// command occupying it can be settled by its exact physical owner without claiming new work.
+/// Once vacant, a queued mounted sector is left for the outer owner and its nested yield.
 pub(super) unsafe fn background_holder_ready() -> bool {
     // A nested registry wait can run inside native dispatch or completion IPC.
     // That service guard already owns its slot; do not borrow PENDING across it.
@@ -1310,15 +1314,15 @@ pub(super) unsafe fn background_holder_ready() -> bool {
     }
     crate::outer_native_io::background_holder_step(
         (&*core::ptr::addr_of!(PENDING)).is_some(),
-        pending_is_background(),
+        pending_settleable_for_holder(),
         crate::mounted_volume::mounted_sector_claimable() == Some(true),
         crate::writable_fs::native_snapshot_io::background_outer_io_queued(),
     ) != crate::outer_native_io::BackgroundHolderStep::None
 }
 
 /// Under a parked nested parent, advance the background snapshot owner that holds the reserve:
-/// settle its one entered physical command through its exact completion/ACK, or enter the
-/// holder's next command. Foreground work waiting on that reserve can then be admitted.
+/// settle the existing physical command through its exact completion/ACK, or enter the holder's
+/// next command in the vacant slot. Foreground work waiting on that reserve can then be admitted.
 /// Background-holder settle polls (#348): how many found the pending command's completion
 /// already recorded before their own I/O-manager pump, and how many followed another pump
 /// pass since the previous poll. Decides whether a pump-owned edge can gate the poll.
@@ -1331,6 +1335,17 @@ static HOLDER_GUARD_BUSY: AtomicU64 = AtomicU64::new(0);
 static HOLDER_STEP_NONE: AtomicU64 = AtomicU64::new(0);
 static HOLDER_CLAIM_MISS: AtomicU64 = AtomicU64::new(0);
 static HOLDER_DISPATCH_ZERO: AtomicU64 = AtomicU64::new(0);
+static HOLDER_FOREGROUND_SETTLED_TRACE_N: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn trace_holder_foreground_settled(irp: u64, ticket: u64, kind: usize, progress: usize) {
+    if HOLDER_FOREGROUND_SETTLED_TRACE_N.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::serial_records::print_exact_line(format_args!(
+            "[native-holder-foreground-settled] irp={} ticket={} kind={} progress={}",
+            irp, ticket, kind, progress));
+    }
+}
 
 unsafe fn observe_holder_settle() {
     let pumps = IO_MANAGER_PUMPS.load(Ordering::Relaxed);
@@ -1372,17 +1387,17 @@ pub(super) unsafe fn print_batch_holder_gate(work_id: u64) {
     let route = native_disk_relation::native_storage_route();
     let sector = crate::mounted_volume::mounted_sector_claimable();
     let sector_label = match sector { Some(true) => "yes", Some(false) => "no", None => "unknown" };
-    let (present, kind, ticket, background, terminal) = if !active {
+    let (present, kind, ticket, terminal) = if !active {
         let pending = (&*core::ptr::addr_of!(PENDING)).as_ref();
         (pending.is_some(), pending.map_or(u64::MAX, |row| row.claim.census_kind() as u64),
-            pending.map_or(0, |row| row.ticket.sequence), pending_is_background(),
+            pending.map_or(0, |row| row.ticket.sequence),
             pending.is_some_and(|row| row.terminal.is_some()))
     } else {
-        (irp != 0, u64::MAX, 0, false, false)
+        (irp != 0, u64::MAX, 0, false)
     };
     let step = if active { "guard-active" }
         else if route.is_none() || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve() { "unavailable" }
-        else { match background_holder_step(present, background, sector == Some(true),
+        else { match background_holder_step(present, pending_settleable_for_holder(), sector == Some(true),
             crate::writable_fs::native_snapshot_io::background_outer_io_queued()) {
                 BackgroundHolderStep::None => "none",
                 BackgroundHolderStep::Settle => "settle",
@@ -1406,9 +1421,15 @@ pub(super) unsafe fn service_background_holder() -> usize {
         HOLDER_GUARD_BUSY.fetch_add(1, Ordering::Relaxed);
         return 0;
     };
+    // Revalidate the independent holder after guard acquisition and before borrowing its slot.
+    if native_disk_relation::native_storage_route().is_none()
+        || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve()
+    {
+        return 0;
+    }
     match background_holder_step(
         (&*core::ptr::addr_of!(PENDING)).is_some(),
-        pending_is_background(),
+        pending_settleable_for_holder(),
         crate::mounted_volume::mounted_sector_claimable() == Some(true),
         crate::writable_fs::native_snapshot_io::background_outer_io_queued(),
     ) {
@@ -1417,10 +1438,23 @@ pub(super) unsafe fn service_background_holder() -> usize {
             0
         }
         BackgroundHolderStep::Settle => {
+            // Keep only the exact entered foreground identifiers across the common settlement.
+            let foreground = (&*core::ptr::addr_of!(PENDING)).as_ref().and_then(|pending| {
+                if matches!(&pending.claim, WorkClaim::Snapshot(claim) if claim.is_background()) {
+                    None
+                } else {
+                    Some((pending.irp.raw(), pending.ticket.sequence, pending.claim.census_kind()))
+                }
+            });
             observe_holder_settle();
             let progress = poll_pending();
             HOLDER_LAST_PUMP.store(IO_MANAGER_PUMPS.load(Ordering::Relaxed), Ordering::Relaxed);
-            if progress != 0 { HOLDER_SETTLE_PROGRESS.fetch_add(1, Ordering::Relaxed); }
+            if progress != 0 {
+                HOLDER_SETTLE_PROGRESS.fetch_add(1, Ordering::Relaxed);
+                if let Some((irp, ticket, kind)) = foreground {
+                    trace_holder_foreground_settled(irp, ticket, kind, progress);
+                }
+            }
             progress
         }
         BackgroundHolderStep::Enter => {

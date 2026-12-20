@@ -104,10 +104,6 @@ static NOW: AtomicU64 = AtomicU64::new(100);
 static OWNED: AtomicU64 = AtomicU64::new(1);
 static HOSTED_DMA_ALLOCATION_GATE: AllocationGate = AllocationGate::new();
 const HOSTED_IRQ_RETRY_INTERVAL_100NS: u64 = 10;
-struct Wake;
-static HOSTED_IRQ_RETRY_WAKE: Wake = Wake;
-static LAST_WAKE: AtomicU64 = AtomicU64::new(0);
-impl Wake { fn publish(&self, due: u64) { LAST_WAKE.store(due, Ordering::SeqCst); } }
 fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::SeqCst) }
 static mut RETAINED_CLASS_DPCS: Vec<RetainedClassDpcSession> = Vec::new();
 static mut ACTIVE_DMA_GATE_DPCS: Vec<ActiveDmaGateDpc> = Vec::new();
@@ -196,6 +192,7 @@ struct RetainedClassDpcSession {
 }
 struct ActiveDmaGateDpc {
     session: HostedIrqRootSession, activation: HostedDpcActivation, dispatch: Cursor, due_100ns: u64,
+    retry_notified: bool,
 }
 fn class_service_physical_owner(_: &HostedIrqServiceStep, _: HostedDpcActivation) -> Option<u64> {
     Some(PHYSICAL.load(Ordering::SeqCst))
@@ -234,7 +231,7 @@ fn trace_hosted_dpc_owner_failure_stage(_: HostedDpcOwner, _: &[u8], _: nt_statu
 fn trace_hosted_dpc_failure_stage(_: HostedIrqLaneView, _: HostedDpcActivation, _: &[u8], _: nt_status::NtStatus) {}
 unsafe fn reset() {
     RETAINED_CLASS_DPCS.clear(); ACTIVE_DMA_GATE_DPCS.clear(); QUARANTINED.clear();
-    for counter in [&ATTEMPTS, &DISPATCHES, &FINALIZERS, &QUARANTINES, &LAST_WAKE] {
+    for counter in [&ATTEMPTS, &DISPATCHES, &FINALIZERS, &QUARANTINES] {
         counter.store(0, Ordering::SeqCst);
     }
     PHYSICAL.store(7, Ordering::SeqCst);

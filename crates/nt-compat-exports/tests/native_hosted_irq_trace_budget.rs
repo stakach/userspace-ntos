@@ -29,6 +29,6 @@ fn native_drain_and_census_use_the_same_authoritative_policy() {
     assert!(drain.contains("HOSTED_IRQ_SERVICE_TRACE.record(claimed)"));
     assert!(drain.contains("serviced += 1;"), "per-drain progress remains separate");
     let census = DRIVER.split("pub(crate) fn hosted_irq_delivery_census()").nth(1)
-        .expect("delivery census").split("\npub(crate) fn hosted_irq_work_pending()").next().unwrap();
+        .expect("delivery census").split("\npub(crate) fn hosted_irq_work_due()").next().unwrap();
     assert!(census.contains("HOSTED_IRQ_SERVICE_TRACE.total()"));
 }

@@ -656,7 +656,7 @@ impl<W> HostedIrqServiceContinuation<W> {
 }
 impl<W> Ready<W> { fn defer_no_effect(self) -> HostedIrqServiceContinuation<W> { self.0 } }
 struct RetainedClassDpcSession { session: Session, activation: HostedDpcActivation, dispatch: HostedIrqArenaToken, continuation: HostedIrqServiceContinuation<ClassServicePhysicalOwner> }
-struct ActiveDmaGateDpc { session: Session, activation: HostedDpcActivation, dispatch: HostedIrqArenaToken, due_100ns: u64 }
+struct ActiveDmaGateDpc { session: Session, activation: HostedDpcActivation, dispatch: HostedIrqArenaToken, due_100ns: u64, retry_notified: bool }
 static mut RETAINED_CLASS_DPCS: Vec<RetainedClassDpcSession> = Vec::new();
 static mut ACTIVE_DMA_GATE_DPCS: Vec<ActiveDmaGateDpc> = Vec::new();
 static mut QUARANTINED: Vec<(Session, HostedDpcActivation)> = Vec::new();
@@ -669,9 +669,6 @@ unsafe fn retain_quarantined_session(session: Session, activation: Option<Hosted
 unsafe fn finish_dpc_dispatch(_: Session, _: HostedDpcActivation, _: Result<HostedIrqArenaResult, nt_status::NtStatus>) -> Result<HostedDpcRootDispatchOutcome, nt_status::NtStatus> { panic!("parked DPC cannot finish") }
 const HOSTED_IRQ_RETRY_INTERVAL_100NS: u64 = 10;
 fn monotonic_time_100ns() -> u64 { 100 }
-struct Wake;
-static HOSTED_IRQ_RETRY_WAKE: Wake = Wake;
-impl Wake { fn publish(&self, due: u64) { assert_eq!(due, 110); } }
 
 "#;
 
@@ -841,6 +838,8 @@ fn entered_distinct_import_dma_leaf_must_retain_the_original_dpc_activation() {
         assert!(QUARANTINED.is_empty());
         assert_eq!(ACTIVE_DMA_GATE_DPCS.len(), 1);
         let retained = &ACTIVE_DMA_GATE_DPCS[0];
+        assert_eq!(retained.due_100ns, 110);
+        assert!(!retained.retry_notified);
         assert_eq!((retained.activation, retained.dispatch, retained.due_100ns), (ACTIVATION, SOURCE_DISPATCH, 110));
         assert_eq!(retained.session.pending_imports.last().unwrap().dispatch, Some(TARGET_DISPATCH));
         assert_eq!(DEPENDENCIES[0].in_flight, 2);
