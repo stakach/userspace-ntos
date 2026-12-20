@@ -20,7 +20,9 @@ fn deferred_actual_lock_irq_retries_on_timer_without_new_irq_badge() {
     assert!(receive.contains("pump_scheduler_work_bits(ch, irq)"));
     let demand = DRIVER.split("pub(crate) fn hosted_irq_work_due()").nth(1)
         .expect("physical IRQ due readiness").split("\n}\n").next().unwrap();
-    assert!(demand.contains("HOSTED_IRQ_BITMAP_RETRY_WAKE.due_for_outer_with_clock("));
+    assert!(demand.contains("HOSTED_IRQ_BITMAP_RETRY_WAKE.due_for_outer("));
+    assert!(demand.contains("active_dma_gate_irq_due(now_100ns)"));
+    assert!(demand.contains("active_dma_gate_dpc_due(now_100ns)"));
     let drain = DRIVER.split("unsafe fn drain_pending_hosted_irqs_snapshot()").nth(1)
         .expect("physical IRQ drain");
     assert!(drain.contains("HOSTED_IRQ_PENDING_EVENTS.fetch_or(deferred"),

@@ -14,11 +14,12 @@ fn native_retained_class_dpc_reparks_and_only_finalizes_a_terminal_dispatch() {
     let settle = section("unsafe fn settle_dpc_dispatch(", "\nunsafe fn finish_dpc_dispatch(");
     let resume = section("unsafe fn resume_retained_class_dpc(", "\npub(super) unsafe fn drain_dpcs(");
     let poll = section("pub(super) unsafe fn poll_active_dma_gate_dpcs(", "\n/// Reconcile a bounded snapshot");
+    let deadlines = section("pub(super) unsafe fn active_dma_gate_dpc_pending(", "\npub(super) unsafe fn reserve_quarantined_session(");
     let dma_resume = section("    unsafe fn resume_parked_service(", "    fn lane(");
     let match_step = section("    fn parked_root_step_matches(", "    fn has_dpc_dispatch_grant(");
     let gate = include_str!("../../nt-dma-manager/src/allocation_gate.rs");
     let gate = gate.split("\n#[cfg(test)]").next().unwrap();
-    let fixture = format!("mod allocation_gate {{\n{gate}\n}}\n{SUPPORT}\nimpl HostedIrqRootSession {{\n{dma_resume}\n{match_step}\n}}\nmod broker {{\nuse super::*;\n{dpc_owner}\n{settle}\n{resume}\n{poll}\n{CASES}\n}}");
+    let fixture = format!("mod allocation_gate {{\n{gate}\n}}\n{SUPPORT}\nimpl HostedIrqRootSession {{\n{dma_resume}\n{match_step}\n}}\nmod broker {{\nuse super::*;\n{dpc_owner}\n{settle}\n{resume}\n{poll}\n{deadlines}\n{CASES}\n}}");
     let directory = std::env::temp_dir().join(format!(
         "nt-class-dpc-retention-{}-{}",
         std::process::id(),

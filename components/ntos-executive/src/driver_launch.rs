@@ -56625,7 +56625,6 @@ static HOSTED_IRQ_PENDING_EVENTS: AtomicU64 = AtomicU64::new(0);
 // handler is acknowledged. Keep one timer deadline across scans until the next service attempt.
 // Fresh physical IRQ bits and deferred line scans own their own retry publication.
 static HOSTED_IRQ_BITMAP_RETRY_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
-static HOSTED_IRQ_RETRY_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
 const HOSTED_IRQ_RETRY_INTERVAL_100NS: u64 = 100_000;
 static HOSTED_IRQ_RETIRED_EVENT_BITS: AtomicU64 = AtomicU64::new(0);
 static HOSTED_IRQ_NOTIFICATION_EPOCH: AtomicU64 = AtomicU64::new(0);
@@ -63409,17 +63408,21 @@ fn hosted_irq_active_dma_gate_pending() -> bool {
         || hosted_irq_broker::active_dma_gate_dpc_pending() }
 }
 
-/// Work eligible for an outer physical IRQ scheduling turn. A future bitmap retry
-/// stays owned without repeatedly yielding its current provider before the deadline.
+/// Work eligible for an outer physical IRQ scheduling turn. A notified owner still
+/// owns its work, but future retries must not force repeated provider yields.
 pub(crate) fn hosted_irq_work_due() -> bool {
-    HOSTED_IRQ_BITMAP_RETRY_WAKE.due_for_outer_with_clock(
-        hosted_irq_bitmap_pending(), crate::monotonic_time_100ns,
-    ) || hosted_irq_active_dma_gate_pending()
+    let bitmap_pending = hosted_irq_bitmap_pending();
+    if !bitmap_pending && !hosted_irq_active_dma_gate_pending() { return false; }
+    let now_100ns = crate::monotonic_time_100ns();
+    HOSTED_IRQ_BITMAP_RETRY_WAKE.due_for_outer(now_100ns, bitmap_pending)
+        || unsafe { active_dma_gate_irq_due(now_100ns)
+            || hosted_irq_broker::active_dma_gate_dpc_due(now_100ns) }
 }
 
 pub(crate) fn hosted_irq_retry_next_deadline() -> Option<u64> {
     [HOSTED_IRQ_BITMAP_RETRY_WAKE.next_deadline(hosted_irq_bitmap_pending()),
-        HOSTED_IRQ_RETRY_WAKE.next_deadline(hosted_irq_active_dma_gate_pending())]
+        unsafe { active_dma_gate_irq_next_deadline() },
+        unsafe { hosted_irq_broker::active_dma_gate_dpc_next_deadline() }]
         .into_iter().flatten().min()
 }
 
@@ -63427,7 +63430,8 @@ pub(crate) fn hosted_irq_retry_next_deadline() -> Option<u64> {
 /// pending bitmap remain with the independent outer scheduling turn.
 pub(crate) fn hosted_irq_retry_wake_due(now_100ns: u64) -> u64 {
     u64::from(HOSTED_IRQ_BITMAP_RETRY_WAKE.wake_due(now_100ns, hosted_irq_bitmap_pending()))
-        + u64::from(HOSTED_IRQ_RETRY_WAKE.wake_due(now_100ns, hosted_irq_active_dma_gate_pending()))
+        + unsafe { active_dma_gate_irq_wake_due(now_100ns) }
+        + unsafe { hosted_irq_broker::active_dma_gate_dpc_wake_due(now_100ns) }
 }
 
 unsafe fn allocate_hosted_irq_event_bit() -> Option<u8> {
@@ -64175,9 +64179,31 @@ struct ActiveDmaGateIrq {
     claimed: u64,
     dispatched: u64,
     due_100ns: u64,
+    retry_notified: bool,
 }
 
 static mut ACTIVE_DMA_GATE_IRQS: Vec<ActiveDmaGateIrq> = Vec::new();
+
+unsafe fn active_dma_gate_irq_due(now_100ns: u64) -> bool {
+    (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter()
+        .any(|row| row.due_100ns <= now_100ns)
+}
+
+unsafe fn active_dma_gate_irq_next_deadline() -> Option<u64> {
+    (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter()
+        .filter(|row| !row.retry_notified).map(|row| row.due_100ns).min()
+}
+
+unsafe fn active_dma_gate_irq_wake_due(now_100ns: u64) -> u64 {
+    let mut notified = 0;
+    for row in &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS) {
+        if row.due_100ns <= now_100ns && !row.retry_notified {
+            row.retry_notified = true;
+            notified += 1;
+        }
+    }
+    notified
+}
 
 unsafe fn active_dma_gate_irq_still_owned(row: &ActiveDmaGateIrq) -> bool {
     let delivery = row.scan.delivery();
@@ -64220,8 +64246,14 @@ unsafe fn poll_active_dma_gate_irqs() -> u64 {
         if !hosted_irq_broker::reserve_quarantined_session()
             || (&mut *core::ptr::addr_of_mut!(QUARANTINED_IRQ_DELIVERIES)).try_reserve(1).is_err()
         {
-            HOSTED_IRQ_RETRY_WAKE.publish(crate::monotonic_time_100ns()
-                .saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS));
+            let now = crate::monotonic_time_100ns();
+            let retry = now.saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS);
+            for row in &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS) {
+                if row.due_100ns <= now {
+                    row.due_100ns = retry;
+                    row.retry_notified = false;
+                }
+            }
             break;
         }
         let Some(mut row) = nt_kernel_exec::take_next_retained_interrupt_row(
@@ -64232,13 +64264,12 @@ unsafe fn poll_active_dma_gate_irqs() -> u64 {
             continue;
         }
         if row.due_100ns > now {
-            HOSTED_IRQ_RETRY_WAKE.publish(row.due_100ns);
             (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).push(row);
             continue;
         }
         if row.broker.release_observed() == Some(false) {
             row.due_100ns = now.saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS);
-            HOSTED_IRQ_RETRY_WAKE.publish(row.due_100ns);
+            row.retry_notified = false;
             (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).push(row);
             continue;
         }
@@ -64269,9 +64300,8 @@ unsafe fn poll_active_dma_gate_irqs() -> u64 {
                     .saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS);
                 (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).push(ActiveDmaGateIrq {
                     line, scan, broker, claimed: claimed_before, dispatched: dispatched_before,
-                    due_100ns: due,
+                    due_100ns: due, retry_notified: false,
                 });
-                HOSTED_IRQ_RETRY_WAKE.publish(due);
             }
             Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Completed(result)) => {
                 let completed = hosted_device_binding_by_device_id(connection.binding.device_id)
@@ -64369,10 +64399,8 @@ unsafe fn retain_active_dma_gate_irq(
     rows.push(ActiveDmaGateIrq {
         line, scan: owner, broker, claimed, dispatched,
         due_100ns: crate::monotonic_time_100ns().saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS),
+        retry_notified: false,
     });
-    HOSTED_IRQ_RETRY_WAKE.publish(
-        crate::monotonic_time_100ns().saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS),
-    );
     Ok(HostedIrqServiceOutcome::Parked)
 }
 

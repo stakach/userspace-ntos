@@ -194,12 +194,8 @@ const SH_RESOURCE_INTERRUPT_ISR_CLAIMED: u64 = 8;
 const SH_RESOURCE_INTERRUPT_DELIVERIES: u64 = 16;
 static HOSTED_IRQ_EVENTS_ACKNOWLEDGED: AtomicU64 = AtomicU64::new(0);
 static HOSTED_IRQ_PENDING_EVENTS: AtomicU64 = AtomicU64::new(0);
-struct RetryWake;
-static HOSTED_IRQ_RETRY_WAKE: RetryWake = RetryWake;
-impl RetryWake { fn publish(&self, deadline: u64) { unsafe { WAKE_DUE = deadline; } } }
 static HOSTED_IRQ_BITMAP_RETRY_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
 mod allocator { pub fn enter_durable() {} }
-static mut WAKE_DUE: u64 = 0;
 static mut NOW: u64 = 0;
 static mut LINES: Vec<HostedIrqLine> = Vec::new();
 static mut CONNECTIONS: Vec<HostedIrqConnection> = Vec::new();
@@ -261,7 +257,7 @@ unsafe fn reset() {
         rundown: InterruptConnectionRundown::new(InterruptConnectionIdentity::new(7, 11, id, 3).unwrap()),
     }).collect();
     REFUSE_BROKER_CAPACITY = false;
-    NOW = 100; WAKE_DUE = 0; RESUMES = 0; ACKS = 0; MASKS = 0; SECOND_DISPATCHES = 0;
+    NOW = 100; RESUMES = 0; ACKS = 0; MASKS = 0; SECOND_DISPATCHES = 0;
     SHARED = [0; 3];
     HOSTED_IRQ_EVENTS_ACKNOWLEDGED.store(0, Ordering::Relaxed);
     HOSTED_IRQ_PENDING_EVENTS.store(0, Ordering::Relaxed);
@@ -290,6 +286,8 @@ unsafe fn park_first_isr() -> HostedIrqGateWaitKey {
     key
 }
 
+unsafe fn retained_irq_due() -> u64 { ACTIVE_DMA_GATE_IRQS[0].due_100ns }
+
 unsafe fn assert_held(key: HostedIrqGateWaitKey) {
     let rows = &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS);
     assert_eq!(rows.len(), 1);
@@ -312,24 +310,24 @@ fn root_line_release_recontend_then_continue_shared_scan_and_ack_once() {
         let first = park_first_isr();
         assert_eq!(poll_active_dma_gate_irqs(), 0); // before due
         assert_held(first);
-        NOW = WAKE_DUE;
+        NOW = retained_irq_due();
         assert_eq!(poll_active_dma_gate_irqs(), 0); // due, still held
         assert_eq!(RESUMES, 0);
         assert_held(first);
         drop(holder);
         // Release observed, but another owner wins admission before the waiter runs.
         let second_holder = GATE.try_acquire(stamp(0x2000)).ok().unwrap();
-        NOW = WAKE_DUE;
+        NOW = retained_irq_due();
         assert_eq!(poll_active_dma_gate_irqs(), 0);
         let second = HostedIrqGateWaitKey { sequence: first.sequence + 1, reply: first.reply + 1 };
         assert_eq!(RESUMES, 1);
         assert_held(second);
-        NOW = WAKE_DUE;
+        NOW = retained_irq_due();
         assert_eq!(poll_active_dma_gate_irqs(), 0);
         assert_eq!(RESUMES, 1);
         assert_held(second);
         drop(second_holder);
-        NOW = WAKE_DUE;
+        NOW = retained_irq_due();
         assert_eq!(poll_active_dma_gate_irqs(), 1);
         assert_eq!(RESUMES, 2);
         assert_eq!(SECOND_DISPATCHES, 1);
@@ -354,7 +352,7 @@ fn root_line_stale_projection_quarantines_exact_delivery_without_ack() {
         assert_held(first);
         hosted_irq_connections_mut()[0].lane_generation += 1;
         drop(holder);
-        NOW = WAKE_DUE;
+        NOW = retained_irq_due();
         assert_eq!(poll_active_dma_gate_irqs(), 0);
         assert_eq!(RESUMES, 0);
         assert_eq!(ACKS, 0);
@@ -379,24 +377,24 @@ fn root_line_capacity_refusal_keeps_the_move_only_row_for_retry() {
         let holder = GATE.try_acquire(stamp(0x1000)).ok().unwrap();
         let first = park_first_isr();
         drop(holder);
-        NOW = WAKE_DUE;
+        NOW = retained_irq_due();
         REFUSE_BROKER_CAPACITY = true;
         assert_eq!(poll_active_dma_gate_irqs(), 0);
-        assert_eq!(WAKE_DUE, NOW + HOSTED_IRQ_RETRY_INTERVAL_100NS);
+        assert_eq!(retained_irq_due(), NOW + HOSTED_IRQ_RETRY_INTERVAL_100NS);
         assert_eq!(RESUMES, 0);
         assert_held(first);
         REFUSE_BROKER_CAPACITY = false;
-        NOW = WAKE_DUE;
+        NOW = retained_irq_due();
         // The quarantine Vec is empty with no allocation; a fault in its actual try_reserve
         // must leave the scan in the active table even though release is already observed.
         REFUSE_NEXT_ALLOCATION.with(|flag| flag.set(true));
         let serviced = poll_active_dma_gate_irqs();
         assert!(!REFUSE_NEXT_ALLOCATION.with(|flag| flag.replace(false)));
         assert_eq!(serviced, 0);
-        assert_eq!(WAKE_DUE, NOW + HOSTED_IRQ_RETRY_INTERVAL_100NS);
+        assert_eq!(retained_irq_due(), NOW + HOSTED_IRQ_RETRY_INTERVAL_100NS);
         assert_eq!(RESUMES, 0);
         assert_held(first);
-        NOW = WAKE_DUE;
+        NOW = retained_irq_due();
         assert_eq!(poll_active_dma_gate_irqs(), 1);
         assert_eq!(ACKS, 1);
         assert_eq!(SECOND_DISPATCHES, 1);

@@ -78,7 +78,7 @@ fn retained_class_dpc_transfers_to_dma_gate_and_finishes_only_after_release() {
         assert_eq!(ACTIVE_DMA_GATE_DPCS[0].session.dma_gate_wait.as_ref().unwrap().cursor.sequence, 215);
         assert_eq!(FINALIZERS.load(Ordering::SeqCst), 0);
         let due = ACTIVE_DMA_GATE_DPCS[0].due_100ns;
-        assert_eq!(LAST_WAKE.load(Ordering::SeqCst), due);
+        assert_eq!(active_dma_gate_dpc_next_deadline(), Some(due));
         assert_eq!(poll_active_dma_gate_dpcs(), 0);
         NOW.store(due, Ordering::SeqCst);
         assert_eq!(poll_active_dma_gate_dpcs(), 0);
@@ -106,7 +106,7 @@ fn retained_dma_dpc_transfers_to_class_without_a_second_activation() {
         let activation = activation(owner);
         ACTIVE_DMA_GATE_DPCS.push(ActiveDmaGateDpc {
             session: make_session(dma_step(217), Plan::DmaToClass),
-            activation, dispatch: DISPATCH, due_100ns: monotonic_time_100ns(),
+            activation, dispatch: DISPATCH, due_100ns: monotonic_time_100ns(), retry_notified: false,
         });
         drop(hold);
         assert_eq!(poll_active_dma_gate_dpcs(), 0);
@@ -134,7 +134,7 @@ fn stale_dma_activation_quarantines_before_a_gate_wake() {
         let activation = activation(HostedDpcOwner(29));
         ACTIVE_DMA_GATE_DPCS.push(ActiveDmaGateDpc {
             session: make_session(dma_step(218), Plan::Terminal),
-            activation, dispatch: DISPATCH, due_100ns: monotonic_time_100ns(),
+            activation, dispatch: DISPATCH, due_100ns: monotonic_time_100ns(), retry_notified: false,
         });
         OWNED.store(0, Ordering::SeqCst);
         drop(hold);

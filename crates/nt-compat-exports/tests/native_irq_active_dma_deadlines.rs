@@ -30,9 +30,7 @@ fn source33_deadline_follows_all_live_irq_dma_gate_owners() {
     let retry = &RETRY[..RETRY.find("/// Diagnostic cohort only;").unwrap()];
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let isr_support = section(ISR_FIXTURE, "const SUPPORT: &str = r#\"", "\n\"#;")
-        .strip_prefix("const SUPPORT: &str = r#\"").unwrap()
-        .replace("struct RetryWake;\nstatic HOSTED_IRQ_RETRY_WAKE: RetryWake = RetryWake;\nimpl RetryWake { fn publish(&self, deadline: u64) { unsafe { WAKE_DUE = deadline; } } }",
-            "static HOSTED_IRQ_RETRY_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();");
+        .strip_prefix("const SUPPORT: &str = r#\"").unwrap();
     let isr_helpers = section(ISR_FIXTURE, "unsafe fn reset() {", "\n#[test]\nfn root_line_release_recontend");
 
     // Keep the real DPC table in a child of the ISR's broker stub. The shared global
@@ -42,10 +40,10 @@ fn source33_deadline_follows_all_live_irq_dma_gate_owners() {
         .replace("mod nt_kernel_exec {\n    pub fn take_next_retained_interrupt_row<T>(rows: &mut Vec<T>) -> Option<T> {\n        if rows.is_empty() { None } else { Some(rows.remove(0)) }\n    }\n}", "use crate::nt_kernel_exec;")
         .replace("static NOW: AtomicU64 = AtomicU64::new(100);", "")
         .replace("static HOSTED_DMA_ALLOCATION_GATE: AllocationGate = AllocationGate::new();", "use crate::GATE as HOSTED_DMA_ALLOCATION_GATE;")
-        .replace("struct Wake;\nstatic HOSTED_IRQ_RETRY_WAKE: Wake = Wake;\nstatic LAST_WAKE: AtomicU64 = AtomicU64::new(0);\nimpl Wake { fn publish(&self, due: u64) { LAST_WAKE.store(due, Ordering::SeqCst); } }\nfn monotonic_time_100ns() -> u64 { NOW.load(Ordering::SeqCst) }", "use crate::monotonic_time_100ns;")
+        .replace("fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::SeqCst) }", "use crate::monotonic_time_100ns;")
         .replace("static mut ACTIVE_DMA_GATE_DPCS: Vec<ActiveDmaGateDpc> = Vec::new();", "")
-        .replace("struct ActiveDmaGateDpc {\n    session: HostedIrqRootSession, activation: HostedDpcActivation, dispatch: Cursor, due_100ns: u64,\n}", "")
-        .replace("&QUARANTINES, &LAST_WAKE", "&QUARANTINES")
+        .replace("struct ActiveDmaGateDpc {\n    session: HostedIrqRootSession, activation: HostedDpcActivation, dispatch: Cursor, due_100ns: u64,\n    retry_notified: bool,\n}", "")
+        .replace("unsafe fn reserve_quarantined_session() -> bool { true }", "unsafe fn reserve_quarantined_session() -> bool { !REFUSE_DPC_CAPACITY }")
         .replace("    NOW.store(100, Ordering::SeqCst);", "")
         // The original fixture has one physical lane. Each independent active row
         // here needs a distinct canonical lane, arena, cursor and activation.
@@ -99,6 +97,7 @@ fn source33_deadline_follows_all_live_irq_dma_gate_owners() {
         "fn hosted_irq_active_dma_gate_pending(",
         "pub(crate) fn hosted_irq_work_due(",
         "pub(crate) fn hosted_irq_retry_next_deadline(",
+        "pub(crate) fn hosted_irq_retry_wake_due(",
     ] {
         fixture.push_str(function(DRIVER, signature));
         fixture.push('\n');
@@ -124,7 +123,11 @@ fn source33_deadline_follows_all_live_irq_dma_gate_owners() {
 
 const DPC_WRAPPERS: &str = r#"
     pub unsafe fn active_dma_gate_dpc_pending() -> bool { dma_owner::active_dma_gate_dpc_pending() }
+    pub unsafe fn active_dma_gate_dpc_due(now: u64) -> bool { dma_owner::active_dma_gate_dpc_due(now) }
+    pub unsafe fn active_dma_gate_dpc_next_deadline() -> Option<u64> { dma_owner::active_dma_gate_dpc_next_deadline() }
+    pub unsafe fn active_dma_gate_dpc_wake_due(now: u64) -> u64 { dma_owner::active_dma_gate_dpc_wake_due(now) }
     pub unsafe fn poll_active_dma_gate_dpcs() -> u64 { dma_owner::poll_active_dma_gate_dpcs() }
+    pub unsafe fn refuse_dpc_capacity(refuse: bool) { dma_owner::refuse_capacity(refuse); }
     pub unsafe fn park_dpc(sequence: u64) -> u64 { dma_owner::park_dpc(sequence) }
     pub unsafe fn dpc_deadlines() -> Vec<u64> { dma_owner::dpc_deadlines() }
     pub unsafe fn dpc_lanes() -> Vec<(u64, u64, u64)> { dma_owner::dpc_lanes() }
@@ -134,6 +137,7 @@ const DPC_WRAPPERS: &str = r#"
 
 const DPC_HELPERS: &str = r#"
 static mut LIVE_ACTIVATIONS: Vec<HostedDpcActivation> = Vec::new();
+static mut REFUSE_DPC_CAPACITY: bool = false;
 pub(super) unsafe fn park_dpc(sequence: u64) -> u64 {
     let activation = activation(HostedDpcOwner(sequence));
     assert!(!LIVE_ACTIVATIONS.contains(&activation));
@@ -152,7 +156,8 @@ pub(super) unsafe fn dpc_lanes() -> Vec<(u64, u64, u64)> {
         (row.activation.identity.owner.0, lane.identity, lane.arena_va)
     }).collect()
 }
-pub(super) unsafe fn reset_dpc() { reset(); LIVE_ACTIVATIONS.clear(); }
+pub(super) unsafe fn reset_dpc() { reset(); LIVE_ACTIVATIONS.clear(); REFUSE_DPC_CAPACITY = false; }
+pub(super) unsafe fn refuse_capacity(refuse: bool) { REFUSE_DPC_CAPACITY = refuse; }
 pub(super) fn dpc_terminals() -> u64 { FINALIZERS.load(Ordering::SeqCst) }
 "#;
 
@@ -160,7 +165,6 @@ const CASES: &str = r#"
 unsafe fn reset_owners() {
     reset();
     hosted_irq_broker::reset_dpc();
-    HOSTED_IRQ_RETRY_WAKE.publish(0);
     assert_eq!(hosted_irq_retry_next_deadline(), None);
 }
 unsafe fn irq_due() -> u64 { ACTIVE_DMA_GATE_IRQS.last().unwrap().due_100ns }
@@ -206,9 +210,8 @@ fn retry_owner_dpc_poll_preserves_earliest_due_without_entering_either_row() {
         let later = hosted_irq_broker::park_dpc(217);
         assert!(earlier < later);
         assert_eq!(hosted_irq_broker::dpc_lanes(), vec![(216, 216, 0x1000 * 216), (217, 217, 0x1000 * 217)]);
-        // Seed the correct selected authority to isolate the subsequent native poll's
-        // retention of future rows from the separate initial publication regression.
-        HOSTED_IRQ_RETRY_WAKE.publish(earlier);
+        // The independently retained rows expose the earliest deadline before polling.
+        assert_eq!(hosted_irq_retry_next_deadline(), Some(earlier));
         NOW = 105;
         assert_eq!(hosted_irq_broker::poll_active_dma_gate_dpcs(), 0);
         assert_eq!(hosted_irq_broker::dpc_deadlines(), vec![earlier, later]);
@@ -257,6 +260,73 @@ fn retry_owner_terminal_dpc_removal_exposes_remaining_isr_deadline() {
         assert_held(key);
         // At this owner boundary the removed DPC no longer has any retry authority.
         assert_eq!(hosted_irq_retry_next_deadline(), Some(later));
+    }
+}
+
+#[test]
+fn retry_owner_notifies_each_due_row_once_and_keeps_outer_readiness() {
+    unsafe {
+        reset_owners();
+        let _holder = GATE.try_acquire(stamp(0x1000)).ok().unwrap();
+        park_first_isr();
+        let due = irq_due();
+        assert_eq!(hosted_irq_broker::park_dpc(215), due);
+        assert_eq!(hosted_irq_broker::park_dpc(216), due);
+        NOW = due - 1;
+        assert!(!hosted_irq_work_due());
+        assert_eq!(hosted_irq_retry_wake_due(NOW), 0);
+        assert_eq!(hosted_irq_retry_next_deadline(), Some(due));
+        NOW = due;
+        assert_eq!(hosted_irq_retry_wake_due(NOW), 3);
+        assert_eq!(hosted_irq_retry_wake_due(NOW), 0);
+        assert_eq!(hosted_irq_retry_next_deadline(), None);
+        assert!(hosted_irq_work_due());
+        assert_eq!(RESUMES, 0);
+        assert_eq!(hosted_irq_broker::dpc_terminals(), 0);
+        assert_eq!(ACKS, 0);
+        assert_eq!(poll_active_dma_gate_irqs(), 0);
+        assert_eq!(hosted_irq_broker::poll_active_dma_gate_dpcs(), 0);
+        let retry = due + HOSTED_IRQ_RETRY_INTERVAL_100NS;
+        assert_eq!(irq_due(), retry);
+        assert_eq!(hosted_irq_broker::dpc_deadlines(), vec![retry, retry]);
+        assert!(!hosted_irq_work_due());
+        assert_eq!(hosted_irq_retry_next_deadline(), Some(retry));
+        NOW = retry;
+        assert_eq!(hosted_irq_retry_wake_due(NOW), 3);
+    }
+}
+
+#[test]
+fn retry_owner_capacity_refusal_preserves_future_rows_and_rearms_due_rows() {
+    unsafe {
+        reset_owners();
+        let _holder = GATE.try_acquire(stamp(0x1000)).ok().unwrap();
+        let key = park_first_isr();
+        let due = irq_due();
+        assert_eq!(hosted_irq_broker::park_dpc(215), due);
+        NOW = 104;
+        let future = hosted_irq_broker::park_dpc(216);
+        assert!(due < future);
+        REFUSE_BROKER_CAPACITY = true;
+        hosted_irq_broker::refuse_dpc_capacity(true);
+        assert_eq!(poll_active_dma_gate_irqs(), 0);
+        assert_eq!(hosted_irq_broker::poll_active_dma_gate_dpcs(), 0);
+        assert_eq!(irq_due(), due);
+        assert_eq!(hosted_irq_broker::dpc_deadlines(), vec![due, future]);
+        NOW = due;
+        assert_eq!(hosted_irq_retry_wake_due(NOW), 2);
+        assert_eq!(poll_active_dma_gate_irqs(), 0);
+        assert_eq!(hosted_irq_broker::poll_active_dma_gate_dpcs(), 0);
+        let retry = due + HOSTED_IRQ_RETRY_INTERVAL_100NS;
+        assert_eq!(irq_due(), retry);
+        assert_eq!(hosted_irq_broker::dpc_deadlines(), vec![retry, future]);
+        assert_eq!(hosted_irq_retry_next_deadline(), Some(future));
+        assert!(!hosted_irq_work_due());
+        assert_held(key);
+        assert_eq!(hosted_irq_broker::dpc_terminals(), 0);
+        NOW = future;
+        assert_eq!(hosted_irq_retry_wake_due(NOW), 1);
+        assert_eq!(hosted_irq_retry_next_deadline(), Some(retry));
     }
 }
 
