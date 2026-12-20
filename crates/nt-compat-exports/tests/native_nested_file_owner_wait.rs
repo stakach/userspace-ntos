@@ -42,7 +42,8 @@ const HARNESS: &str = r#"
 use std::sync::atomic::{AtomicBool, Ordering};
 
 #[derive(Debug, Eq, PartialEq)]
-struct Pending { retryable: bool, parent: bool }
+struct Pending { retryable: bool, parent: bool, entry_wait: bool }
+impl Pending { fn has_entry_file_wait(&self) -> bool { self.entry_wait } }
 #[derive(Debug, Eq, PartialEq)]
 enum HostedPumpRestore {
     Restored(u64), Unattributed(u64), Retained { value: u64 },
@@ -89,27 +90,35 @@ mod nt_component_suspension {
 /* settle */
 #[test]
 fn exact_retryable_nested_wait_keeps_parent() {
-    let pending = Pending { retryable: true, parent: true };
+    let pending = Pending { retryable: true, parent: true, entry_wait: false };
     let result = unsafe { settle_for_file_owner(HostedPumpRestore::NestedAcknowledgedWait(pending)) };
     assert_eq!(result, HostedPumpRestore::NestedAcknowledgedWait(Pending {
-        retryable: true, parent: true,
+        retryable: true, parent: true, entry_wait: false,
     }), "the File row owns both the ACKed wait and its enclosed parent");
 }
 #[test]
 fn continuing_service_does_not_fence_exact_file_wait() {
     CONTINUING.store(true, Ordering::Relaxed);
     let result = unsafe { settle_for_file_owner(HostedPumpRestore::NestedAcknowledgedWait(
-        Pending { retryable: true, parent: false },
+        Pending { retryable: true, parent: false, entry_wait: false },
     )) };
     CONTINUING.store(false, Ordering::Relaxed);
     assert_eq!(result, HostedPumpRestore::NestedAcknowledgedWait(Pending {
-        retryable: true, parent: false,
+        retryable: true, parent: false, entry_wait: false,
+    }));
+}
+#[test]
+fn refused_entry_parent_wait_stays_fenced_in_its_file_owner() {
+    let pending = Pending { retryable: false, parent: true, entry_wait: true };
+    let result = unsafe { settle_for_file_owner(HostedPumpRestore::NestedAcknowledgedWait(pending)) };
+    assert_eq!(result, HostedPumpRestore::NestedAcknowledgedWait(Pending {
+        retryable: false, parent: true, entry_wait: true,
     }));
 }
 #[test]
 fn unverified_nested_wait_is_not_promoted_to_retryable() {
     let result = unsafe { settle_for_file_owner(HostedPumpRestore::NestedAcknowledgedWait(
-        Pending { retryable: false, parent: true },
+        Pending { retryable: false, parent: true, entry_wait: false },
     )) };
     assert_eq!(result, HostedPumpRestore::Restored(999));
 }

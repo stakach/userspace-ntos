@@ -80655,6 +80655,96 @@ pub(super) unsafe fn dispatch_irp_for_instance_exact_retaining(
     }
 }
 
+/// The detached File invocation is retained by its real row. The scheduler may
+/// bind this witness to an ordinary move-only entry parent after child admission.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryFileWait {
+    owner: hosted_file_owners::EntryFileWaitOwner,
+    parent: Option<EntryFileWaitParent>,
+}
+
+#[derive(Clone, Copy)]
+struct EntryFileWaitParent {
+    ticket: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+    parent_reply: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+}
+
+impl EntryFileWait {
+    fn capture(
+        irp: IrpId, instance: usize, caller: nt_process::native_handle::NativeHandleCaller,
+    ) -> Option<Self> {
+        Some(Self { owner: hosted_file_owners::entry_file_wait_owner(irp, instance, caller)?, parent: None })
+    }
+
+    pub(super) unsafe fn bind(
+        mut self,
+        parent: &crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
+        route: nt_component_suspension::peer_registry::PeerRoute,
+        child_reply: u64,
+    ) -> Option<Self> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        if self.parent.is_some() || !self.owner.current() || child_reply == 0
+            || runtime::current_reply(route).ok() != Some(child_reply)
+        {
+            return None;
+        }
+        let ticket = parent.ticket();
+        let parent_reply = runtime::nested::entry_file_parent_reply(ticket)?;
+        let dispatch = runtime::dispatch(route).ok()?;
+        self.parent = Some(EntryFileWaitParent { ticket, parent_reply, route, dispatch });
+        Some(self)
+    }
+
+    pub(crate) unsafe fn current_child(
+        self, route: nt_component_suspension::peer_registry::PeerRoute,
+        dispatch: nt_component_suspension::LaneDispatchIdentity,
+    ) -> bool {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        self.parent.is_some_and(|parent| {
+            parent.route == route && parent.dispatch == dispatch
+                && runtime::dispatch(route).ok() == Some(dispatch)
+                && self.owner.current()
+                && runtime::nested::entry_file_parent_reply(parent.ticket) == Some(parent.parent_reply)
+        })
+    }
+
+    pub(super) fn parent_is(
+        self, ticket: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+    ) -> bool {
+        self.parent.is_some_and(|parent| parent.ticket == ticket)
+    }
+
+    /// Observe only the already authenticated logical transfer, using the sealed
+    /// entry-owner identities and the current child wait supplied by its caller.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn trace_transfer(&self, reply: u64, token: u64) {
+        use core::fmt::Write;
+        let Some(parent) = self.parent else { return; };
+        static TRACED: AtomicU64 = AtomicU64::new(0);
+        let ordinal = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+        if ordinal > 16 && !ordinal.is_power_of_two() { return; }
+        let (row, irp) = self.owner.trace_identity();
+        let (index, generation) = parent.ticket.trace_selector();
+        let identity = parent.ticket.identity();
+        let parent_dispatch = identity.dispatch();
+        let parent_lane = parent_dispatch.lane();
+        let child_lane = parent.dispatch.lane();
+        let mut record = nt_printf::record::RecordBuffer::<640>::new();
+        let _ = writeln!(record,
+            "[file-entry-parent-transfer] n={} owner={}/{} parent-ticket={}/{} parent-route={} parent-dispatch={}/{}/{} parent-scope={} parent-reply={} child-route={} child-dispatch={}/{}/{} child-reply={} child-token={}",
+            ordinal, row, irp, index, generation, identity.route().badge(),
+            parent_lane.index, parent_lane.generation, parent_dispatch.epoch(),
+            identity.sequence(), parent.parent_reply, parent.route.badge(),
+            child_lane.index, child_lane.generation, parent.dispatch.epoch(), reply, token);
+        sel4_rt::print_record(if record.overflowed() {
+            b"[file-entry-parent-transfer] record-overflow\n"
+        } else { record.bytes() });
+    }
+}
+
 /// How an owned File dispatch keeps a pump that stops before it returns.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum FilePumpMode {
@@ -81386,12 +81476,17 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         }));
     scsi_srb_pump_timing.enter_pump();
     let mode = yielded.as_ref().map(|(_, mode)| *mode);
+    let entry_file_wait = mode.and_then(|_| EntryFileWait::capture(
+        IrpId(canonical_irp_id), dispatch_index, caller,
+    ));
     let pump = match (mode, scsi_srb_pump_owner.as_ref()) {
         (Some(FilePumpMode::ChildWork), owner) => {
             // The File row owns this invocation across root child steps and an exact parked
             // service wait. The scheduler clears this capability under a physical parent.
             let ch = crate::spawn_hosts::PumpChannel {
-                caps: crate::spawn_hosts::HostCaps { parked_dispatch_yield: true, ..ch.caps },
+                caps: crate::spawn_hosts::HostCaps {
+                    parked_dispatch_yield: true, entry_file_wait, ..ch.caps
+                },
                 ..ch
             };
             match owner {
@@ -81405,7 +81500,9 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             // The File row keeps this pump, so a wait the provider parks inside the dispatch
             // may leave the root loop running (#420, #427 A).
             let ch = crate::spawn_hosts::PumpChannel {
-                caps: crate::spawn_hosts::HostCaps { parked_dispatch_yield: true, ..ch.caps },
+                caps: crate::spawn_hosts::HostCaps {
+                    parked_dispatch_yield: true, entry_file_wait, ..ch.caps
+                },
                 ..ch
             };
             component_scheduler::service_continuation::settle_for_file_owner(match owner {

@@ -158,6 +158,8 @@ pub(crate) struct HostCaps {
     /// A File owner retained this nested IRP invocation and its enclosing parent. An ACKed
     /// service wait may hand its receive half to that owner until the outer lane parks.
     pub nested_acknowledged_wait_yield: bool,
+    /// Exact detached File entry-parent witness; descriptor and non-File channels have none.
+    pub entry_file_wait: Option<crate::driver_launch::EntryFileWait>,
     /// win32k: carry wide (>4) stack args through caller RSP or explicit `SH_REQ_A4..` staging.
     // Capability-surface documentation (§2.3) — see `usermode_callback`; not read by the pump.
     #[allow(dead_code)]

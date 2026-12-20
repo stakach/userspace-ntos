@@ -781,7 +781,7 @@ pub(in crate::driver_launch) unsafe fn settle_for_file_owner(
     // settlement treats that parent as a reason to fence a Kept pump, but the ACKed wait
     // and parent must stay together until the scheduler sees its next physical Call.
     if matches!(pump, HostedPumpRestore::NestedAcknowledgedWait(ref pending)
-        if pending.retryable)
+        if pending.retryable || pending.has_entry_file_wait())
     {
         trace_file_owner(b"nested-wait-retained");
         return pump;
