@@ -1335,6 +1335,17 @@ static HOLDER_GUARD_BUSY: AtomicU64 = AtomicU64::new(0);
 static HOLDER_STEP_NONE: AtomicU64 = AtomicU64::new(0);
 static HOLDER_CLAIM_MISS: AtomicU64 = AtomicU64::new(0);
 static HOLDER_DISPATCH_ZERO: AtomicU64 = AtomicU64::new(0);
+static HOLDER_FOREGROUND_SETTLED_TRACE_N: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn trace_holder_foreground_settled(irp: u64, ticket: u64, kind: usize, progress: usize) {
+    if HOLDER_FOREGROUND_SETTLED_TRACE_N.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::serial_records::print_exact_line(format_args!(
+            "[native-holder-foreground-settled] irp={} ticket={} kind={} progress={}",
+            irp, ticket, kind, progress));
+    }
+}
 
 unsafe fn observe_holder_settle() {
     let pumps = IO_MANAGER_PUMPS.load(Ordering::Relaxed);
@@ -1427,10 +1438,23 @@ pub(super) unsafe fn service_background_holder() -> usize {
             0
         }
         BackgroundHolderStep::Settle => {
+            // Keep only the exact entered foreground identifiers across the common settlement.
+            let foreground = (&*core::ptr::addr_of!(PENDING)).as_ref().and_then(|pending| {
+                if matches!(&pending.claim, WorkClaim::Snapshot(claim) if claim.is_background()) {
+                    None
+                } else {
+                    Some((pending.irp.raw(), pending.ticket.sequence, pending.claim.census_kind()))
+                }
+            });
             observe_holder_settle();
             let progress = poll_pending();
             HOLDER_LAST_PUMP.store(IO_MANAGER_PUMPS.load(Ordering::Relaxed), Ordering::Relaxed);
-            if progress != 0 { HOLDER_SETTLE_PROGRESS.fetch_add(1, Ordering::Relaxed); }
+            if progress != 0 {
+                HOLDER_SETTLE_PROGRESS.fetch_add(1, Ordering::Relaxed);
+                if let Some((irp, ticket, kind)) = foreground {
+                    trace_holder_foreground_settled(irp, ticket, kind, progress);
+                }
+            }
             progress
         }
         BackgroundHolderStep::Enter => {

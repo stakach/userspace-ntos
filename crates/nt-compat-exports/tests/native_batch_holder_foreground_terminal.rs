@@ -35,7 +35,7 @@ fn an_exact_entered_foreground_terminal_can_release_the_blocked_batch_slot() {
     }
     for marker in ["unsafe fn pending_settleable_for_holder(", "pub(super) unsafe fn background_holder_ready(",
         "unsafe fn observe_holder_settle(", "unsafe fn poll_pending(",
-        "pub(super) unsafe fn service_background_holder("] {
+        "fn trace_holder_foreground_settled(", "pub(super) unsafe fn service_background_holder("] {
         fixture.push_str(&block(BLOCK, marker).replace("pub(super) ", ""));
         fixture.push('\n');
     }
@@ -45,7 +45,8 @@ fn an_exact_entered_foreground_terminal_can_release_the_blocked_batch_slot() {
     for marker in ["static HOLDER_SETTLE_POLLS:", "static HOLDER_SETTLE_PROGRESS:",
         "static HOLDER_VISIBLE_BEFORE_PUMP:", "static HOLDER_OTHER_PUMP_BETWEEN:",
         "static HOLDER_LAST_PUMP:", "static HOLDER_GUARD_BUSY:", "static HOLDER_STEP_NONE:",
-        "static HOLDER_CLAIM_MISS:", "static HOLDER_DISPATCH_ZERO:"] {
+        "static HOLDER_CLAIM_MISS:", "static HOLDER_DISPATCH_ZERO:",
+        "static HOLDER_FOREGROUND_SETTLED_TRACE_N:"] {
         fixture.push_str(BLOCK.lines().find(|line| line.starts_with(marker)).unwrap());
         fixture.push('\n');
     }
@@ -223,8 +224,9 @@ fn packet_capacity(_: &Command) -> Option<usize> { Some(512) }
 struct Terminal { status: nt_status::NtStatus, packet: Vec<u8> }
 struct Stage { terminal_at: Option<u64> }
 impl Stage { fn complete(self, _: Option<u64>, _: Option<u64>) -> Option<Self> { Some(self) } }
+struct Ticket { sequence: u64 }
 struct Pending {
-    claim: WorkClaim, ticket: u64, route: native_disk_relation::NativeStorageRoute,
+    claim: WorkClaim, ticket: Ticket, route: native_disk_relation::NativeStorageRoute,
     command: Command, irp: IrpId, requestor_tid: u64, terminal: Option<Terminal>,
     started_ticks: u64, dispatch_returned_ticks: u64, terminal_ticks: u64, stage: Option<Stage>,
 }
@@ -237,7 +239,7 @@ static NATIVE_DISPATCH_TERMINAL_PHASE: Phase = Phase;
 static NATIVE_DISPATCH_RETURN_TERMINAL_PHASE: Phase = Phase;
 fn observe_native_block_stage(_: Stage) {}
 fn settle(pending: Pending, terminal: Terminal) {
-    assert_eq!((pending.irp.raw(), pending.ticket, terminal.status.0), (IRP, TICKET, 0));
+    assert_eq!((pending.irp.raw(), pending.ticket.sequence, terminal.status.0), (IRP, TICKET, 0));
     assert_eq!(terminal.packet, vec![0xaa; 512]);
     SETTLED.fetch_add(1, Ordering::Relaxed);
 }
@@ -245,27 +247,44 @@ fn reset() {
     for counter in [&IO_MANAGER_PUMPS, &COPIES, &ACKS, &SETTLED, &DISPATCHED, &PUBLISHED,
         &HOLDER_SETTLE_POLLS, &HOLDER_SETTLE_PROGRESS, &HOLDER_VISIBLE_BEFORE_PUMP,
         &HOLDER_OTHER_PUMP_BETWEEN, &HOLDER_LAST_PUMP, &HOLDER_GUARD_BUSY,
-        &HOLDER_STEP_NONE, &HOLDER_CLAIM_MISS, &HOLDER_DISPATCH_ZERO] {
+        &HOLDER_STEP_NONE, &HOLDER_CLAIM_MISS, &HOLDER_DISPATCH_ZERO,
+        &HOLDER_FOREGROUND_SETTLED_TRACE_N] {
         counter.store(0, Ordering::Relaxed);
     }
+    serial_records::RECORDS.lock().unwrap().clear();
     for flag in [&SERVICE_ACTIVE, &SECTOR, &ACK_REFUSED, &BAD_IDENTITY] { flag.store(false, Ordering::Release); }
     for flag in [&ROUTE, &RESERVE, &ENTERABLE] { flag.store(true, Ordering::Release); }
     NODE_CANONICAL.store(IRP, Ordering::Release);
     NODE_STATE.store(0x100, Ordering::Release);
     // The actual recorded foreground class: source=Fat, WorkClaim::Sector(Create), ticket=7.
     unsafe { PENDING = Some(Pending {
-        claim: WorkClaim::Sector(SectorClaim::Create(())), ticket: TICKET,
+        claim: WorkClaim::Sector(SectorClaim::Create(())), ticket: Ticket { sequence: TICKET },
         route: native_disk_relation::native_storage_route().unwrap(), command: Command,
         irp: IrpId(IRP), requestor_tid: TID, terminal: None,
         started_ticks: 1, dispatch_returned_ticks: 1, terminal_ticks: 0, stage: None,
     }); }
     NATIVE_PENDING_IRP.store(IRP, Ordering::Release);
 }
+mod serial_records {
+    use super::*;
+    pub(super) static RECORDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    pub fn print_exact_line(args: std::fmt::Arguments<'_>) {
+        assert_eq!(NATIVE_PENDING_IRP.load(Ordering::Acquire), 0);
+        assert_eq!(SETTLED.load(Ordering::Relaxed), 1);
+        RECORDS.lock().unwrap().push(args.to_string());
+    }
+}
 fn pending() -> &'static Pending { unsafe { (&*core::ptr::addr_of!(PENDING)).as_ref().unwrap() } }
+fn foreground_receipts() -> Vec<String> { serial_records::RECORDS.lock().unwrap().clone() }
+fn expect_foreground_receipt() {
+    assert_eq!(foreground_receipts(), [format!(
+        "[native-holder-foreground-settled] irp={IRP} ticket={TICKET} kind=0 progress=1")]);
+}
 fn expect_idle_effects() {
     for counter in [&IO_MANAGER_PUMPS, &COPIES, &ACKS, &SETTLED, &DISPATCHED] {
         assert_eq!(counter.load(Ordering::Relaxed), 0);
     }
+    assert!(foreground_receipts().is_empty());
 }
 fn expect_settled_once() {
     assert!(unsafe { (&*core::ptr::addr_of!(PENDING)).is_none() });
@@ -291,6 +310,7 @@ fn exact_retained_ready_foreground_create_can_settle_before_manager_publication(
     let serviced = unsafe { service_background_holder() };
     assert_eq!((ready, serviced), (true, 1), "exact READY foreground Create strands the reserve holder");
     expect_settled_once();
+    expect_foreground_receipt();
     // The reserve owner may claim its own command on a later turn only.
     assert!(unsafe { background_holder_ready() });
     assert_eq!(unsafe { service_background_holder() }, 1);
@@ -306,6 +326,7 @@ fn exact_published_foreground_terminal_settles_even_with_a_queued_sector() {
     let serviced = unsafe { service_background_holder() };
     assert_eq!((ready, serviced), (true, 1));
     expect_settled_once();
+    expect_foreground_receipt();
     assert!(!unsafe { background_holder_ready() });
     assert_eq!(unsafe { service_background_holder() }, 0);
     assert_eq!(DISPATCHED.load(Ordering::Relaxed), 0);
@@ -322,7 +343,7 @@ fn nonterminal_or_foreign_ready_id_cannot_admit_foreground_settlement() {
         assert!(!unsafe { background_holder_ready() });
         assert_eq!(unsafe { service_background_holder() }, 0);
         expect_idle_effects();
-        assert_eq!(pending().ticket, TICKET);
+        assert_eq!(pending().ticket.sequence, TICKET);
     }
 }
 #[test]
@@ -335,10 +356,11 @@ fn wrong_published_identity_cannot_consume_the_slot_even_if_hint_is_ready() {
     expect_idle_effects();
     assert_eq!(unsafe { service_background_holder() }, 0);
     assert_eq!(IO_MANAGER_PUMPS.load(Ordering::Relaxed), 1);
-    assert_eq!(pending().ticket, TICKET);
+    assert_eq!(pending().ticket.sequence, TICKET);
     assert!(pending().terminal.is_none());
     assert_eq!((COPIES.load(Ordering::Relaxed), ACKS.load(Ordering::Relaxed),
         SETTLED.load(Ordering::Relaxed), DISPATCHED.load(Ordering::Relaxed)), (0,0,0,0));
+    assert!(foreground_receipts().is_empty());
 }
 #[test]
 fn cached_exact_terminal_retries_ack_without_recopy_or_new_dispatch() {
@@ -349,6 +371,7 @@ fn cached_exact_terminal_retries_ack_without_recopy_or_new_dispatch() {
     unsafe { let _guard = NativeServiceGuard::enter().unwrap(); assert_eq!(poll_pending(), 0); }
     assert!(pending().terminal.is_some());
     assert_eq!((COPIES.load(Ordering::Relaxed), ACKS.load(Ordering::Relaxed)), (1,1));
+    assert!(foreground_receipts().is_empty());
     PUBLISHED.store(0, Ordering::Release);
     ACK_REFUSED.store(false, Ordering::Release);
     assert!(!unsafe { nested_device_control_completion_ready_exact(IRP) });
@@ -357,6 +380,7 @@ fn cached_exact_terminal_retries_ack_without_recopy_or_new_dispatch() {
     assert_eq!((ready, serviced), (true, 1));
     assert_eq!((COPIES.load(Ordering::Relaxed), ACKS.load(Ordering::Relaxed),
         SETTLED.load(Ordering::Relaxed), DISPATCHED.load(Ordering::Relaxed)), (1,2,1,0));
+    expect_foreground_receipt();
 }
 #[test]
 fn guard_or_absent_route_or_reserve_blocks_selection() {
@@ -367,7 +391,7 @@ fn guard_or_absent_route_or_reserve_blocks_selection() {
         assert!(!unsafe { background_holder_ready() });
         assert_eq!(unsafe { service_background_holder() }, 0);
         expect_idle_effects();
-        assert_eq!(pending().ticket, TICKET);
+        assert_eq!(pending().ticket.sequence, TICKET);
     }
 }
 #[test]
@@ -378,5 +402,18 @@ fn existing_background_owner_can_settle_its_entered_slot() {
     assert!(unsafe { background_holder_ready() });
     assert_eq!(unsafe { service_background_holder() }, 1);
     expect_settled_once();
+    assert!(foreground_receipts().is_empty());
+}
+#[test]
+fn successful_foreground_receipt_is_bounded_without_changing_settlement() {
+    for previous_successes in [7, 8] {
+        reset();
+        HOLDER_FOREGROUND_SETTLED_TRACE_N.store(previous_successes, Ordering::Relaxed);
+        PUBLISHED.store(IRP, Ordering::Release);
+        assert_eq!(unsafe { service_background_holder() }, 1);
+        expect_settled_once();
+        if previous_successes == 7 { expect_foreground_receipt(); }
+        else { assert!(foreground_receipts().is_empty()); }
+    }
 }
 "#;
