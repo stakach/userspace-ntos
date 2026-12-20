@@ -32,7 +32,10 @@ fn native_irq_retry_publication_and_notification_are_not_reused() {
     let timer_badge = block(MAIN, "pub(crate) const fn badge_has_delay_timer(");
     let timer_fanout = block(MAIN, "unsafe fn timer_retry_wake_due(");
     let latch = block(DRIVER, "pub(crate) fn latch_hosted_irq_badge(");
-    let pending = block(DRIVER, "pub(crate) fn hosted_irq_work_pending(");
+    let latch_events = block(DRIVER, "fn latch_pending_hosted_irq_events(");
+    let bitmap_pending = block(DRIVER, "fn hosted_irq_bitmap_pending(");
+    let active_pending = block(DRIVER, "fn hosted_irq_active_dma_gate_pending(");
+    let pending = block(DRIVER, "pub(crate) fn hosted_irq_work_due(");
     let deadline = block(DRIVER, "pub(crate) fn hosted_irq_retry_next_deadline(");
     let drain = block(DRIVER, "unsafe fn drain_pending_hosted_irqs_snapshot(");
     let drain_entry = block(DRIVER, "pub(crate) unsafe fn drain_pending_hosted_irqs(");
@@ -45,7 +48,7 @@ fn native_irq_retry_publication_and_notification_are_not_reused() {
         .join("../nt-component-suspension/src/badge.rs");
     let fixture = format!("{SUPPORT}\n#[path={badge_path:?}] mod badge;\n\
         mod nt_time {{ {retry} }}\n{badge}\n{timer_badge}\n\
-        mod driver_launch {{ use super::*; {DRIVER_SUPPORT}\n{interval}\n{latch}\n{pending}\n{deadline}\n{wake}\n{drain}\n{drain_entry}\n}}\n\
+        mod driver_launch {{ use super::*; {DRIVER_SUPPORT}\n{interval}\n{latch}\n{latch_events}\n{bitmap_pending}\n{active_pending}\n{pending}\n{deadline}\n{wake}\n{drain}\n{drain_entry}\n}}\n\
         {timer_fanout}\n{CASES}");
     let dir = std::env::temp_dir().join(format!("nt-irq-retry-publication-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -92,6 +95,7 @@ static HOSTED_IRQ_PENDING_EVENTS: AtomicU64 = AtomicU64::new(0);
 static HOSTED_IRQ_EVENTS_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static HOSTED_IRQ_EVENTS_DEFERRED_BUSY: AtomicU64 = AtomicU64::new(0);
 static HOSTED_IRQ_RETRY_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
+static HOSTED_IRQ_BITMAP_RETRY_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
 static HOSTED_IRQ_SERVICE_TRACE: Trace = Trace;
 struct Trace;
 impl Trace { fn record(&self, _: u64) -> bool { false } }
@@ -126,7 +130,7 @@ pub fn pending_bits() -> u64 { HOSTED_IRQ_PENDING_EVENTS.load(Ordering::Acquire)
 pub fn calls() -> u64 { SERVICE_CALLS.load(Ordering::Relaxed) }
 pub fn retry_interval() -> u64 { HOSTED_IRQ_RETRY_INTERVAL_100NS }
 pub fn publication() -> Option<(u64, u64)> {
-    HOSTED_IRQ_RETRY_WAKE.pending_publication(hosted_irq_work_pending())
+    HOSTED_IRQ_BITMAP_RETRY_WAKE.pending_publication(hosted_irq_bitmap_pending())
 }
 pub fn busy(bits: u64) { BUSY_BITS.store(bits, Ordering::Relaxed); }
 pub fn inject_during_outer(badge: u64, now: u64) {
@@ -136,6 +140,7 @@ pub fn inject_during_outer(badge: u64, now: u64) {
 pub fn reset() {
     HOSTED_IRQ_PENDING_EVENTS.store(0, Ordering::Release);
     HOSTED_IRQ_RETRY_WAKE.publish(0);
+    HOSTED_IRQ_BITMAP_RETRY_WAKE.publish(0);
     SERVICE_CALLS.store(0, Ordering::Relaxed);
     BUSY_BITS.store(0, Ordering::Relaxed);
     NESTED_BADGE.store(0, Ordering::Release);
@@ -223,6 +228,24 @@ fn earlier_nested_irq_is_not_postponed_by_deferred_outer_retry() {
         assert_eq!(pending_bits(), FIRST | SECOND);
         assert_eq!(hosted_irq_retry_next_deadline(), Some(1001),
             "a later retry publication cannot replace a newly latched earlier IRQ");
+    }
+}
+#[test]
+fn future_bitmap_is_retained_without_yield_or_busy_scan_until_new_earlier_bit() {
+    unsafe {
+        let due = deferred(1000);
+        let before = calls();
+        set_now(due - 1);
+        assert!(!hosted_irq_work_due());
+        assert_eq!(drain_pending_hosted_irqs(), 0);
+        assert_eq!(calls(), before);
+        assert_eq!(pending_bits(), FIRST);
+        latch(SECOND, due - 1);
+        assert_eq!(hosted_irq_retry_next_deadline(), Some(due - 1));
+        assert!(hosted_irq_work_due());
+        assert_eq!(drain_pending_hosted_irqs(), 1);
+        assert_eq!(pending_bits(), FIRST);
+        assert_eq!(hosted_irq_retry_next_deadline(), Some(due - 1 + retry_interval()));
     }
 }
 #[test]

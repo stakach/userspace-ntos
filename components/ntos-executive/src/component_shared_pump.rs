@@ -878,7 +878,7 @@ unsafe fn service_inline_irq_checkpoint(
 
 /// A physical IRQ bit is independent of the ordinary request kind and kernel-yield capability.
 unsafe fn inline_irq_work_pending() -> bool {
-    crate::driver_launch::hosted_irq_work_pending()
+    crate::driver_launch::hosted_irq_work_due()
         || crate::driver_launch::hosted_driver_dpc_activation_pending()
         || crate::dispatcher_bootstrap::timer_work_pending()
 }

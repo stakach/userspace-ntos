@@ -17927,7 +17927,8 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
     let source_irp_probe = win32k_glue::source_irp_integration::wake_due(now_100ns);
     #[cfg(not(feature = "source-irp-integration"))]
     let source_irp_probe = 0;
-    source_irp_probe + subdrain!(25, driver_launch::mounted_native_block_wake_due(now_100ns))
+    source_irp_probe + subdrain!(29, driver_launch::hosted_irq_retry_wake_due(now_100ns))
+        + subdrain!(25, driver_launch::mounted_native_block_wake_due(now_100ns))
         + subdrain!(26, driver_launch::hosted_driver_dynamic_delete::wake_due(now_100ns))
         + subdrain!(27, driver_launch::hosted_provider_export_lane::wake_due(now_100ns))
         + subdrain!(28, spawn_hosts::shared_ingress::owner::runtime::nested::wake_abort_due(now_100ns))

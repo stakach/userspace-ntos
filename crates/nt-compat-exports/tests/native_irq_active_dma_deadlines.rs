@@ -94,7 +94,10 @@ fn source33_deadline_follows_all_live_irq_dma_gate_owners() {
         "unsafe fn drive_hosted_irq_scan(",
         "unsafe fn finish_hosted_irq_scan(",
         "fn hosted_irq_line_active(",
-        "pub(crate) fn hosted_irq_work_pending(",
+        "fn latch_pending_hosted_irq_events(",
+        "fn hosted_irq_bitmap_pending(",
+        "fn hosted_irq_active_dma_gate_pending(",
+        "pub(crate) fn hosted_irq_work_due(",
         "pub(crate) fn hosted_irq_retry_next_deadline(",
     ] {
         fixture.push_str(function(DRIVER, signature));
@@ -273,7 +276,7 @@ fn retry_owner_no_deadline_after_last_terminal_rows() {
         assert_eq!(hosted_irq_broker::poll_active_dma_gate_dpcs(), 1);
         assert_eq!(hosted_irq_broker::dpc_terminals(), 1);
         assert_eq!(ACKS, 1);
-        assert!(!hosted_irq_work_pending());
+        assert!(!hosted_irq_work_due());
         assert_eq!(hosted_irq_retry_next_deadline(), None);
     }
 }

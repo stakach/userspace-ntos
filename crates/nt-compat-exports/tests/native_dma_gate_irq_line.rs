@@ -13,8 +13,10 @@ fn function<'a>(source: &'a str, signature: &str) -> &'a str {
 fn native_dma_gate_wake_keeps_the_line_delivery_until_terminal_scan() {
     let source = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+    let retry = include_str!("../../nt-time/src/deferred_work.rs");
+    let retry = &retry[..retry.find("/// Diagnostic cohort only;").unwrap()];
     let mut fixture = format!(
-        "extern crate alloc;\n#[path={:?}] mod interrupt;\n#[path={:?}] mod interrupt_rundown;\n#[path={:?}] mod allocation_gate;\n{}\n",
+        "extern crate alloc;\n#[path={:?}] mod interrupt;\n#[path={:?}] mod interrupt_rundown;\n#[path={:?}] mod allocation_gate;\nmod nt_time {{\n{retry}\n}}\n{}\n",
         root.join("nt-kernel-exec/src/interrupt.rs"),
         root.join("nt-kernel-exec/src/interrupt_rundown.rs"),
         root.join("nt-dma-manager/src/allocation_gate.rs"),
@@ -42,6 +44,7 @@ fn native_dma_gate_wake_keeps_the_line_delivery_until_terminal_scan() {
         "unsafe fn quarantine_hosted_irq_delivery(",
         "unsafe fn drive_hosted_irq_scan(",
         "unsafe fn finish_hosted_irq_scan(",
+        "fn latch_pending_hosted_irq_events(",
         "fn hosted_irq_line_active(",
     ] {
         fixture.push_str(function(source, signature));
@@ -194,6 +197,7 @@ static HOSTED_IRQ_PENDING_EVENTS: AtomicU64 = AtomicU64::new(0);
 struct RetryWake;
 static HOSTED_IRQ_RETRY_WAKE: RetryWake = RetryWake;
 impl RetryWake { fn publish(&self, deadline: u64) { unsafe { WAKE_DUE = deadline; } } }
+static HOSTED_IRQ_BITMAP_RETRY_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
 mod allocator { pub fn enter_durable() {} }
 static mut WAKE_DUE: u64 = 0;
 static mut NOW: u64 = 0;

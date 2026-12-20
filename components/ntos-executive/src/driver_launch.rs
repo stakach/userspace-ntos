@@ -56623,6 +56623,8 @@ static HOSTED_IRQ_LANE_GENERATION_NEXT: AtomicU64 = AtomicU64::new(0);
 static HOSTED_IRQ_PENDING_EVENTS: AtomicU64 = AtomicU64::new(0);
 // A deferred level delivery cannot generate another physical notification until its exact
 // handler is acknowledged. Keep one timer deadline across scans until the next service attempt.
+// Fresh physical IRQ bits and deferred line scans own their own retry publication.
+static HOSTED_IRQ_BITMAP_RETRY_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
 static HOSTED_IRQ_RETRY_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
 const HOSTED_IRQ_RETRY_INTERVAL_100NS: u64 = 100_000;
 static HOSTED_IRQ_RETIRED_EVENT_BITS: AtomicU64 = AtomicU64::new(0);
@@ -63341,9 +63343,20 @@ pub(crate) fn latch_hosted_irq_badge(badge: u64) -> u64 {
     let events = crate::hosted_irq_lines_from_badge(badge);
     if events != 0 {
         HOSTED_IRQ_EVENTS_RECEIVED.fetch_add(events.count_ones() as u64, Ordering::Relaxed);
-        HOSTED_IRQ_PENDING_EVENTS.fetch_or(events, Ordering::AcqRel);
+        latch_pending_hosted_irq_events(events, crate::monotonic_time_100ns());
     }
     events
+}
+
+/// The root's serialized receive and rescan paths publish only new physical bits.
+/// An earlier pending deadline remains authoritative, even after its timer notified.
+fn latch_pending_hosted_irq_events(events: u64, now_100ns: u64) {
+    let previous = HOSTED_IRQ_PENDING_EVENTS.fetch_or(events, Ordering::AcqRel);
+    if previous == 0 || (events & !previous != 0
+        && !HOSTED_IRQ_BITMAP_RETRY_WAKE.due_for_outer(now_100ns, true))
+    {
+        HOSTED_IRQ_BITMAP_RETRY_WAKE.publish(now_100ns);
+    }
 }
 
 /// Root IRQ notification and completion state for the periodic native census. `pending` is a
@@ -63387,14 +63400,34 @@ pub(crate) fn hosted_retained_record_census() -> [Option<(usize, usize)>; 4] {
     ]
 }
 
-pub(crate) fn hosted_irq_work_pending() -> bool {
+fn hosted_irq_bitmap_pending() -> bool {
     HOSTED_IRQ_PENDING_EVENTS.load(Ordering::Acquire) != 0
-        || unsafe { !(&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).is_empty() }
-        || unsafe { hosted_irq_broker::active_dma_gate_dpc_pending() }
+}
+
+fn hosted_irq_active_dma_gate_pending() -> bool {
+    unsafe { !(&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).is_empty()
+        || hosted_irq_broker::active_dma_gate_dpc_pending() }
+}
+
+/// Work eligible for an outer physical IRQ scheduling turn. A future bitmap retry
+/// stays owned without repeatedly yielding its current provider before the deadline.
+pub(crate) fn hosted_irq_work_due() -> bool {
+    HOSTED_IRQ_BITMAP_RETRY_WAKE.due_for_outer_with_clock(
+        hosted_irq_bitmap_pending(), crate::monotonic_time_100ns,
+    ) || hosted_irq_active_dma_gate_pending()
 }
 
 pub(crate) fn hosted_irq_retry_next_deadline() -> Option<u64> {
-    HOSTED_IRQ_RETRY_WAKE.next_deadline(hosted_irq_work_pending())
+    [HOSTED_IRQ_BITMAP_RETRY_WAKE.next_deadline(hosted_irq_bitmap_pending()),
+        HOSTED_IRQ_RETRY_WAKE.next_deadline(hosted_irq_active_dma_gate_pending())]
+        .into_iter().flatten().min()
+}
+
+/// Timer delivery only announces readiness. Physical line/Reply ownership and the
+/// pending bitmap remain with the independent outer scheduling turn.
+pub(crate) fn hosted_irq_retry_wake_due(now_100ns: u64) -> u64 {
+    u64::from(HOSTED_IRQ_BITMAP_RETRY_WAKE.wake_due(now_100ns, hosted_irq_bitmap_pending()))
+        + u64::from(HOSTED_IRQ_RETRY_WAKE.wake_due(now_100ns, hosted_irq_active_dma_gate_pending()))
 }
 
 unsafe fn allocate_hosted_irq_event_bit() -> Option<u8> {
@@ -64820,8 +64853,7 @@ unsafe fn finish_hosted_irq_scan(
                 claimed != 0,
             );
             if rescan {
-                HOSTED_IRQ_PENDING_EVENTS.fetch_or(1u64 << line.event_bit, Ordering::AcqRel);
-                HOSTED_IRQ_RETRY_WAKE.publish(crate::monotonic_time_100ns());
+                latch_pending_hosted_irq_events(1u64 << line.event_bit, crate::monotonic_time_100ns());
             }
             trace_hosted_irq_line_outcome(line.event_bit, b"acknowledged", claimed, rescan);
             if complete_hosted_irq_connection_leases(&leased).is_err() {
@@ -64917,6 +64949,9 @@ unsafe fn drain_pending_hosted_irqs_snapshot() -> u64 {
     // unacknowledged and their rundown leases stay owned by the active rows above.
     let mut serviced = poll_active_dma_gate_irqs()
         .saturating_add(hosted_irq_broker::poll_active_dma_gate_dpcs());
+    let Some((retry, _)) = HOSTED_IRQ_BITMAP_RETRY_WAKE.begin_redrive_with_clock(
+        hosted_irq_bitmap_pending(), crate::monotonic_time_100ns,
+    ) else { return serviced; };
     let pending = HOSTED_IRQ_PENDING_EVENTS.swap(0, Ordering::AcqRel);
     let mut deferred = 0u64;
     let mut bits = pending;
@@ -64959,7 +64994,9 @@ unsafe fn drain_pending_hosted_irqs_snapshot() -> u64 {
     }
     if deferred != 0 {
         HOSTED_IRQ_PENDING_EVENTS.fetch_or(deferred, Ordering::AcqRel);
-        HOSTED_IRQ_RETRY_WAKE.publish(
+        // The exact outer attempt can publish its next bounded retry only if no
+        // nested native receive/rescan already published newer physical demand.
+        let _ = retry.retry_at(
             crate::monotonic_time_100ns().saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS),
         );
     }

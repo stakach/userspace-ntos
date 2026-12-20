@@ -9,11 +9,14 @@ const SCHEDULER: &str = include_str!("../../../components/ntos-executive/src/com
 fn deferred_level_irq_owns_a_stable_autonomous_retry_deadline() {
     let drain = DRIVER.split("unsafe fn drain_pending_hosted_irqs_snapshot()").nth(1)
         .expect("physical IRQ drain");
-    assert!(drain.contains("HOSTED_IRQ_RETRY_WAKE.publish("),
-        "an actual-lock refusal must publish a retained retry deadline");
+    assert!(drain.contains("retry.retry_at("),
+        "an exact actual-lock refusal must publish a retained retry deadline");
+    assert!(drain.find("HOSTED_IRQ_BITMAP_RETRY_WAKE.begin_redrive_with_clock(").unwrap()
+        < drain.find("HOSTED_IRQ_PENDING_EVENTS.swap(0").unwrap(),
+        "a future retry must not trigger physical line scans");
     assert!(drain.contains("HOSTED_IRQ_PENDING_EVENTS.fetch_or(deferred"),
         "the deferred event must keep its exact physical bit");
-    assert!(DRIVER.contains("HOSTED_IRQ_RETRY_WAKE.next_deadline(hosted_irq_work_pending())"),
+    assert!(DRIVER.contains("HOSTED_IRQ_BITMAP_RETRY_WAKE.next_deadline(hosted_irq_bitmap_pending())"),
         "deadline collection must read the published deadline, not slide now forward");
     assert!(TIMER.contains("driver_launch::hosted_irq_retry_next_deadline()"),
         "an idle shared PIT still needs the deferred IRQ as an owner");
