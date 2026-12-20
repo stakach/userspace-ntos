@@ -57,7 +57,7 @@ fn a_parked_add_device_arms_only_from_the_registry() {
     let parked = RECEIVE_ARM.split_once("ReceiveArm::Parked(due_owners) => {")
         .expect("parked arm").1;
     assert!(parked.contains("root_polled_owners(handler, now)"));
-    assert!(parked.contains("due_owners.select(now.monotonic_100ns, &owners)"));
+    assert!(parked.contains("due_owners.select_with_publication(now.monotonic_100ns, &owners, publication)"));
 }
 
 const SERVICE: &str =

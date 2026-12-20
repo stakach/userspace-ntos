@@ -5,6 +5,7 @@
 //! and acknowledgement. It never enters a completion pump from backend dispatch.
 
 use super::*;
+use crate::writable_fs::system_wal_batch_native as batch;
 use nt_io_manager::{
     detached_file_irp::{ExternalFileIrpDispatchPolicy, ExternalFileIrpRequest},
     scsi_block_command::ScsiBlockCommand,
@@ -909,16 +910,14 @@ fn next_sector_claim() -> Option<WorkClaim> {
         .map(WorkClaim::Sector)
 }
 
-/// Queued outer-only work (a mounted sector, or I/O of a background snapshot owner that holds
-/// the reserve) must wake the root Receive even when no unrelated IRQ arrives, and makes a
-/// nested frame yield to the outer owner ([`crate::outer_native_io`]). The entered physical
-/// command owns its completion; only a vacant slot can be redriven.
+/// Queued outer-only work sharing the mounted retry wake. The SYSTEM batch has its own
+/// wake but still shares the physical slot and the outer holder/claim policy.
 fn queued_timer_work() -> bool {
     native_disk_relation::native_storage_route().is_some()
         && crate::outer_native_io::OuterNativeIo {
             sector: crate::mounted_volume::mounted_sector_claimable() == Some(true),
             background_snapshot: unsafe {
-                crate::writable_fs::native_snapshot_io::background_outer_io_queued()
+                crate::writable_fs::native_snapshot_io::background_non_batch_io_queued()
             },
         }
         .queued()
@@ -926,6 +925,15 @@ fn queued_timer_work() -> bool {
 
 fn claimable_timer_work() -> bool {
     (unsafe { (&*core::ptr::addr_of!(PENDING)).is_none() }) && queued_timer_work()
+}
+
+fn batch_timer_slot_available() -> bool {
+    (unsafe { (&*core::ptr::addr_of!(PENDING)).is_none() })
+        && native_disk_relation::native_storage_route().is_some()
+}
+
+fn batch_timer_available() -> bool {
+    batch_timer_slot_available() && !SERVICE_ACTIVE.load(Ordering::Acquire)
 }
 
 pub(super) fn publish_wake(now_100ns: u64) {
@@ -939,25 +947,51 @@ pub(super) fn wake_due(now_100ns: u64) -> u64 {
     let epoch = WAKE_LATENCY.current_epoch();
     let due = WAKE.wake_due(now_100ns, claimable_timer_work());
     if due { if let Some(epoch) = epoch { WAKE_LATENCY.due(epoch, now_100ns); } }
-    u64::from(due)
+    let batch_due = batch_timer_available() && batch::timer_wake_due(now_100ns);
+    u64::from(due || batch_due)
 }
 
 /// A nested timer may have marked the queued sector notified while the physical caller keeps
 /// the root loop unavailable. Only the outer service owner can claim the sector; yielding the
 /// exact nested frame lets that owner resume without sending another timer notification.
 pub(super) fn nested_ready() -> bool {
-    if NATIVE_PENDING_IRP.load(Ordering::Acquire) != 0 || !queued_timer_work() {
+    if NATIVE_PENDING_IRP.load(Ordering::Acquire) != 0 {
         return false;
     }
-    WAKE.due_for_outer(monotonic_time_100ns(), true)
+    let shared = queued_timer_work();
+    let batch_ready = batch_timer_slot_available() && unsafe { batch::outer_io_queued() };
+    if !shared && !batch_ready {
+        return false;
+    }
+    let now = monotonic_time_100ns();
+    (shared && WAKE.due_for_outer(now, true))
+        || (batch_ready && batch::timer_due_for_outer(now))
 }
 
-pub(super) fn next_deadline(_now_100ns: u64) -> Option<u64> {
+pub(super) fn shared_timer_deadline(_now_100ns: u64) -> Option<u64> {
     let claimable = claimable_timer_work();
     if !claimable && crate::mounted_volume::mounted_sector_claimable() == Some(false) {
         if let Some(epoch) = WAKE_LATENCY.current_epoch() { WAKE_LATENCY.empty(epoch); }
     }
     WAKE.next_deadline(claimable)
+}
+
+pub(super) fn batch_timer_deadline(_now_100ns: u64) -> Option<u64> {
+    if batch_timer_available() { batch::timer_next_deadline() } else { None }
+}
+
+pub(super) fn batch_timer_publication(now_100ns: u64) -> Option<u64> {
+    if batch_timer_available() { batch::timer_due_publication(now_100ns) } else { None }
+}
+
+// Other consumers use the earliest mounted deadline. Root-polled owners must keep
+// both rows so a parked guard cannot hide new batch demand behind an old due sector.
+pub(super) fn next_deadline(now_100ns: u64) -> Option<u64> {
+    match (shared_timer_deadline(now_100ns), batch_timer_deadline(now_100ns)) {
+        (Some(shared), Some(batch)) => Some(shared.min(batch)),
+        (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
+        (None, None) => None,
+    }
 }
 
 unsafe fn next_claim() -> Option<WorkClaim> {
@@ -1105,6 +1139,7 @@ static SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 
 struct NativeServiceGuard {
     wake_attempt: Option<nt_time::RetryWakeAttempt<'static>>,
+    batch_attempt: Option<nt_time::RetryWakeAttempt<'static>>,
 }
 
 impl NativeServiceGuard {
@@ -1120,6 +1155,11 @@ impl NativeServiceGuard {
                     // Snapshot the published retry even while a physical command is pending.
                     // Settling it may expose another already-queued sector without a new publish.
                     wake_attempt: WAKE.begin_redrive(monotonic_time_100ns(), queued_timer_work()),
+                    batch_attempt: if native_disk_relation::native_storage_route().is_some() {
+                        batch::begin_timer_redrive(monotonic_time_100ns())
+                    } else {
+                        None
+                    },
                 }
             })
     }
@@ -1134,6 +1174,15 @@ impl Drop for NativeServiceGuard {
                 if let Some(epoch) = WAKE_LATENCY.current_epoch() {
                     WAKE_LATENCY.reschedule(epoch, deadline);
                 } else { WAKE_LATENCY.follow_on(now, deadline); }
+                crate::service_sec_image::request_mounted_native_timer_rearm_after_service();
+            }
+        }
+        if let Some(attempt) = self.batch_attempt.take() {
+            // An unchanged, due owner may need another attempt. A terminal ACK or a
+            // certified new refusal publishes its own wake and defeats the old attempt.
+            if batch_timer_slot_available() && unsafe { batch::outer_io_queued() }
+                && attempt.retry_at(monotonic_time_100ns().saturating_add(MOUNTED_RETRY_DELAY_100NS))
+            {
                 crate::service_sec_image::request_mounted_native_timer_rearm_after_service();
             }
         }

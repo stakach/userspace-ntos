@@ -3063,6 +3063,8 @@ const DELAY_TIMER_SOURCE_SECTION_EXTEND: u64 = 51;
 /// A kernel job's scheduler yield whose lane stayed held retries its parent restore (#333).
 const DELAY_TIMER_SOURCE_KERNEL_YIELD_RETRY: u64 = 52;
 const DELAY_TIMER_SOURCE_KERNEL_RESUMED_SOURCE: u64 = 70;
+/// The native SYSTEM WAL batch has an independent publication on the mounted timer.
+const DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH: u64 = 71;
 const DELAY_TIMER_SOURCE_ALPC_TIMEOUT: u64 = 53;
 /// A kept backend pump returned while a row's copy or ACK waited for it (#420).
 const DELAY_TIMER_SOURCE_COMPLETION_RETRY: u64 = 54;
@@ -7189,10 +7191,10 @@ fn print_timer_deadline_census() {
     print_u64(TIMER_SHOTS_RETAINED.load(Ordering::Relaxed));
     print_str(b"\n");
     delay_route_census::print_summary();
-    let census = unsafe { *core::ptr::addr_of!(TIMER_DEADLINE_CENSUS) };
     for bucket in 0..TimerDeadlineCensus::BUCKETS {
         let source = if bucket == 0 { None } else { Some(bucket as u64) };
-        let sample = census.sample(source);
+        // Copy one diagnostic bucket at a time, keeping the expanded census off the stack.
+        let sample = unsafe { (&*core::ptr::addr_of!(TIMER_DEADLINE_CENSUS)).sample(source) };
         if sample.scans == 0 { continue; }
         print_str(b"[census] timer-live-source=");
         if bucket == TimerDeadlineCensus::OVERFLOW { print_str(b"overflow"); }
@@ -7204,6 +7206,8 @@ fn print_timer_deadline_census() {
             if index != 0 { print_str(b"/"); }
             print_u64(value);
         }
+        print_str(b" immediate=");
+        print_u64(sample.immediate);
         print_str(b"\n");
     }
     // The timer-delivery owner copied this record before and after its due-work scan.

@@ -62,7 +62,8 @@ const IDLE_SOURCES: &[&str] = &[
     "SUBJECT_ASSIGN", "WIN32K_FILE_OBJECT_DEVICE_NAME", "SOURCE_PNP_CAPTURE",
     "SOURCE_IOCTL_CAPTURE", "SOURCE_FSD_CAPTURE", "WIN32K_IOCTL_CAPTURE", "WIN32K_READ_CAPTURE",
     "WIN32K_QUERY_CAPTURE", "WIN32K_CREATE_CAPTURE", "WIN32K_PROCESS_QUERY", "SOURCE_IRP_PROBE",
-    "PROVIDER_DIRECTORY", "HOSTED_FILE_RETRY", "MOUNTED_NATIVE_BLOCK", "COMPONENT_RESUME",
+    "PROVIDER_DIRECTORY", "HOSTED_FILE_RETRY", "MOUNTED_NATIVE_BLOCK", "SYSTEM_WAL_BATCH",
+    "COMPONENT_RESUME",
     "ROOT_RECEIVE_RESTORE_RETRY", "QUEUED_WORK_RECEIVE_POLL",
     "INSTALLER_CLOSE_GAP", "PRIMARY_ALIAS_RETRY", "HOSTED_SPAWN_ABORT", "SYSTEM_WAL_FOLD",
     "VOLUME_LAZY_FLUSH", "WATCHDOG", "HOSTED_DPC", "HOSTED_IRQ_RETRY",
@@ -140,6 +141,20 @@ fn every_next_deadline_call_in_the_root_owners_is_registered() {
                 && (source[at..].as_ptr() as usize) < composite.as_ptr() as usize + composite.len();
             if file == "component_resume.rs" && inside_composite { continue; }
             let path = normalized(path);
+            if path == "driver_launch::mounted_native_block_next_deadline" {
+                // Diagnostics retain the combined observation, while the root registry
+                // owns its two exact candidate rows independently.
+                assert!(registry.contains("driver_launch::mounted_native_block_timer_deadline("));
+                assert!(registry.contains("driver_launch::system_wal_batch_timer_deadline("));
+                let driver = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+                let block = include_str!("../../../components/ntos-executive/src/mounted_native_block.rs");
+                let combined = body_of(driver, "pub(crate) fn mounted_native_block_next_deadline(");
+                assert!(combined.contains("mounted_native_block::next_deadline("));
+                let next = body_of(block, "pub(super) fn next_deadline(");
+                assert!(next.contains("shared_timer_deadline(") && next.contains("batch_timer_deadline("));
+                checked += 1;
+                continue;
+            }
             assert!(registry.contains(&format!("{path}(")),
                 "{file}: `{path}()` is read but not registered in `timer_deadline::owners`");
             checked += 1;
@@ -147,4 +162,17 @@ fn every_next_deadline_call_in_the_root_owners_is_registered() {
     }
     assert!(registry.contains("component_resume::next_deadline("));
     assert!(checked >= 20, "the scan found the owners' deadline reads: {checked}");
+}
+
+/// These are distinct polled owners even though they share one physical native block slot.
+/// The parked due-owner guard must see both rows, not just their minimum.
+#[test]
+fn system_wal_batch_owns_an_independent_parked_deadline_and_publication() {
+    let owners = body_of(TIMER_DEADLINE, "pub(super) unsafe fn owners(");
+    assert!(owners.contains("driver_launch::mounted_native_block_timer_deadline(now.monotonic_100ns)"));
+    assert!(owners.contains("driver_launch::system_wal_batch_timer_deadline(now.monotonic_100ns)"));
+    assert!(MAIN.contains("const DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH: u64 = 71;"));
+    let arm = body_of(RECEIVE_ARM, "pub(super) unsafe fn arm_root_receive(");
+    assert!(arm.contains("system_wal_batch_timer_publication(now.monotonic_100ns)"));
+    assert!(arm.contains("due_owners.select_with_publication("));
 }

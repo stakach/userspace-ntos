@@ -7,6 +7,8 @@
 pub struct TimerDeadlineSample {
     pub scans: u64,
     pub due: u64,
+    /// Due observations with the immediate-work sentinel (included in due).
+    pub immediate: u64,
     pub early: u64,
     pub work_units: u64,
     pub lateness_total_100ns: u64,
@@ -19,14 +21,15 @@ pub struct TimerDeadlineCensus {
 }
 
 impl TimerDeadlineCensus {
-    /// Bucket 0 has no live deadline; 1..=28 are the executive's current sources; 29 is overflow.
-    pub const SOURCE_LIMIT: usize = 28;
+    /// Bucket 0 has no live deadline; 1..=71 preserve current executive source IDs.
+    /// Invalid source 0 and unknown higher IDs share the bounded overflow bucket.
+    pub const SOURCE_LIMIT: usize = 71;
     pub const OVERFLOW: usize = Self::SOURCE_LIMIT + 1;
     pub const BUCKETS: usize = Self::OVERFLOW + 1;
 
     pub const fn new() -> Self {
         Self { samples: [TimerDeadlineSample {
-            scans: 0, due: 0, early: 0, work_units: 0,
+            scans: 0, due: 0, immediate: 0, early: 0, work_units: 0,
             lateness_total_100ns: 0, lateness_max_100ns: 0,
         }; Self::BUCKETS] }
     }
@@ -34,7 +37,7 @@ impl TimerDeadlineCensus {
     pub const fn bucket(source: Option<u64>) -> usize {
         match source {
             None => 0,
-            Some(source) if source <= Self::SOURCE_LIMIT as u64 => source as usize,
+            Some(source) if source != 0 && source <= Self::SOURCE_LIMIT as u64 => source as usize,
             Some(_) => Self::OVERFLOW,
         }
     }
@@ -48,11 +51,15 @@ impl TimerDeadlineCensus {
         sample.work_units = sample.work_units.saturating_add(work_units);
         if let Some((deadline, _)) = selected {
             if now_100ns >= deadline {
-                let lateness = now_100ns - deadline;
                 sample.due = sample.due.saturating_add(1);
-                sample.lateness_total_100ns =
-                    sample.lateness_total_100ns.saturating_add(lateness);
-                sample.lateness_max_100ns = sample.lateness_max_100ns.max(lateness);
+                if deadline == 0 {
+                    sample.immediate = sample.immediate.saturating_add(1);
+                } else {
+                    let lateness = now_100ns - deadline;
+                    sample.lateness_total_100ns =
+                        sample.lateness_total_100ns.saturating_add(lateness);
+                    sample.lateness_max_100ns = sample.lateness_max_100ns.max(lateness);
+                }
             } else {
                 sample.early = sample.early.saturating_add(1);
             }
@@ -79,7 +86,7 @@ mod tests {
         census.observe(Some((150, 6)), 140, 0);
         census.observe(Some((140, 6)), 140, 3);
         assert_eq!(census.sample(Some(6)), TimerDeadlineSample {
-            scans: 3, due: 2, early: 1, work_units: 5,
+            scans: 3, due: 2, immediate: 0, early: 1, work_units: 5,
             lateness_total_100ns: 30, lateness_max_100ns: 30,
         });
     }
@@ -89,12 +96,67 @@ mod tests {
         let mut census = TimerDeadlineCensus::new();
         census.observe(None, 100, 0);
         census.observe(Some((80, u64::MAX)), 100, 1);
-        census.observe(Some((70, 29)), 100, 2);
+        census.observe(Some((70, 72)), 100, 2);
+        census.observe(Some((90, 0)), 100, 3);
         assert_eq!(census.sample(None).scans, 1);
         assert_eq!(census.sample(None).due, 0);
         assert_eq!(census.sample(Some(24)), TimerDeadlineSample::default());
-        assert_eq!(census.sample(Some(u64::MAX)).scans, 2);
-        assert_eq!(census.sample(Some(29)).lateness_total_100ns, 50);
+        assert_eq!(census.sample(Some(u64::MAX)).scans, 3);
+        assert_eq!(census.sample(Some(72)).lateness_total_100ns, 60);
+        assert_eq!(census.sample(Some(0)), census.sample(Some(72)));
+    }
+
+    #[test]
+    fn immediate_registry_retry_does_not_measure_lateness_from_clock_origin() {
+        let mut census = TimerDeadlineCensus::new();
+        // Source 20 (registry mutation) advertised deadline zero with a pending
+        // ready row in production KVM 50553389210, boot 2 at guest 440107 ms.
+        // Zero is an immediate-work selector, not its original enqueue time.
+        let now = 4_401_070_000;
+        census.observe(Some((0, 20)), now, 1);
+        // Keep finite overdue and early samples of the same owner distinct.
+        census.observe(Some((now - 250, 20)), now, 2);
+        census.observe(Some((now + 100, 20)), now, 0);
+        let sample = census.sample(Some(20));
+        assert_eq!(sample.scans, 3);
+        assert_eq!(sample.due, 2, "immediate work still counts as due");
+        assert_eq!(sample.immediate, 1);
+        assert_eq!(sample.early, 1);
+        assert_eq!(sample.work_units, 3);
+        assert_eq!(sample.lateness_total_100ns, 250);
+        assert_eq!(sample.lateness_max_100ns, 250);
+        assert_eq!(census.sample(Some(21)), TimerDeadlineSample::default());
+    }
+
+    #[test]
+    fn current_high_timer_source_ids_remain_distinct_from_the_overflow_bucket() {
+        // Native DELAY_TIMER_SOURCE_* values above 28 in executive main.rs:
+        // restore/abort, IRQ, section/MAP/image work, queued work, captures and
+        // kernel-resumed-source 70 and SYSTEM WAL batch 71. Unassigned IDs 34 and 45 are omitted.
+        let sources = [
+            29, 30, 31, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
+            46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
+            62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+        ];
+        let mut census = TimerDeadlineCensus::new();
+        for source in sources {
+            census.observe(Some((100, source)), 100 + source, source);
+        }
+        census.observe(Some((90, 72)), 100, 1);
+        census.observe(Some((80, u64::MAX)), 100, 2);
+        for source in sources {
+            let sample = census.sample(Some(source));
+            assert_eq!(sample.scans, 1, "live source {source} must not use overflow");
+            assert_eq!(sample.due, 1);
+            assert_eq!(sample.work_units, source);
+            assert_eq!(sample.lateness_total_100ns, source);
+            assert_eq!(sample.lateness_max_100ns, source);
+        }
+        let overflow = census.sample(Some(u64::MAX));
+        assert_eq!(overflow.scans, 2);
+        assert_eq!(overflow.lateness_total_100ns, 30);
+        assert_eq!(overflow.lateness_max_100ns, 20);
+        assert_eq!(census.sample(Some(28)), TimerDeadlineSample::default());
     }
 
     #[test]
@@ -114,13 +176,30 @@ mod tests {
     }
 
     #[test]
+    fn immediate_work_only_records_due_and_immediate_counts() {
+        let mut census = TimerDeadlineCensus::new();
+        census.observe(Some((0, 20)), 0, 2);
+        census.observe(Some((0, 20)), u64::MAX, 3);
+        assert_eq!(census.sample(Some(20)), TimerDeadlineSample {
+            scans: 2, due: 2, immediate: 2, early: 0, work_units: 5,
+            lateness_total_100ns: 0, lateness_max_100ns: 0,
+        });
+        let sample = &mut census.samples[TimerDeadlineCensus::bucket(Some(20))];
+        sample.due = u64::MAX;
+        sample.immediate = u64::MAX;
+        census.observe(Some((0, 20)), 100, 1);
+        assert_eq!(census.sample(Some(20)).due, u64::MAX);
+        assert_eq!(census.sample(Some(20)).immediate, u64::MAX);
+    }
+
+    #[test]
     fn counters_saturate_without_affecting_other_sources() {
         let mut census = TimerDeadlineCensus::new();
-        census.observe(Some((0, 1)), u64::MAX, u64::MAX);
-        census.observe(Some((0, 1)), 100, 5);
+        census.observe(Some((1, 1)), u64::MAX, u64::MAX);
+        census.observe(Some((1, 1)), 100, 5);
         assert_eq!(census.sample(Some(1)), TimerDeadlineSample {
-            scans: 2, due: 2, early: 0, work_units: u64::MAX,
-            lateness_total_100ns: u64::MAX, lateness_max_100ns: u64::MAX,
+            scans: 2, due: 2, immediate: 0, early: 0, work_units: u64::MAX,
+            lateness_total_100ns: u64::MAX, lateness_max_100ns: u64::MAX - 1,
         });
         assert_eq!(census.sample(Some(2)), TimerDeadlineSample::default());
     }

@@ -56,6 +56,7 @@ struct Active {
 
 static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static mut ACTIVE: Option<Active> = None;
+static BATCH_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
 /// At most one physical SYSTEM batch is active. This diagnostic never grants storage authority.
 static mut WATCHED_SETUP_GENERATION: Option<(u64, u64, u64)> = None;
 const NO_EFFECT_RETRY_DELAY_100NS: u64 = 5 * 10_000_000;
@@ -98,6 +99,56 @@ fn idle_drain_due(active: &Active) -> bool {
             >= IDLE_DRAIN_DELAY_100NS
 }
 
+/// Earliest eligibility of the retained batch, independent of mounted sector work.
+fn timer_eligibility(active: &Active) -> Option<u64> {
+    if active.claim.is_some() {
+        return None;
+    }
+    match active.state {
+        State::Collecting if !active.reservation_outstanding =>
+            active.last_publish_100ns.checked_add(IDLE_DRAIN_DELAY_100NS),
+        State::Draining | State::Finished { .. } => Some(0),
+        State::NoEffectRefused { retry_after_100ns, .. } => Some(retry_after_100ns),
+        _ => None,
+    }
+}
+
+/// Publish only when the retained owner acquires or exposes new work. The existing outer
+/// timer rearm demand is memory-only; it does not reenter the live executive handler.
+fn publish_wake(deadline: Option<u64>) {
+    if let Some(deadline) = deadline {
+        BATCH_WAKE.publish(deadline.max(crate::monotonic_time_100ns()));
+        crate::service_sec_image::request_mounted_native_timer_rearm_after_service();
+    }
+}
+
+fn timer_pending() -> bool {
+    unsafe { (&*core::ptr::addr_of!(ACTIVE)).as_ref() }
+        .and_then(timer_eligibility).is_some()
+}
+
+pub(crate) fn timer_next_deadline() -> Option<u64> {
+    BATCH_WAKE.next_deadline(timer_pending())
+}
+
+pub(crate) fn timer_due_publication(now: u64) -> Option<u64> {
+    BATCH_WAKE.pending_publication(timer_pending())
+        .filter(|&(deadline, _)| deadline <= now)
+        .map(|(_, publication)| publication)
+}
+
+pub(crate) fn timer_wake_due(now: u64) -> bool {
+    BATCH_WAKE.wake_due(now, timer_pending())
+}
+
+pub(crate) fn timer_due_for_outer(now: u64) -> bool {
+    BATCH_WAKE.due_for_outer(now, timer_pending())
+}
+
+pub(crate) fn begin_timer_redrive(now: u64) -> Option<nt_time::RetryWakeAttempt<'static>> {
+    BATCH_WAKE.begin_redrive(now, timer_pending())
+}
+
 /// Install a fully admitted batch. Failure returns the untouched move-only owner to its caller.
 ///
 /// # Safety
@@ -117,6 +168,7 @@ pub(crate) unsafe fn install(owner: BatchOwner) -> Result<u64, (u32, BatchOwner)
     let mount = owner.mount();
     let cm_mount = owner.cm_mount();
     let durable_floor = owner.published_generation();
+    let last_publish_100ns = crate::monotonic_time_100ns();
     *slot = Some(Active {
         epoch,
         mount,
@@ -126,9 +178,10 @@ pub(crate) unsafe fn install(owner: BatchOwner) -> Result<u64, (u32, BatchOwner)
         claim: None,
         reservation_outstanding: false,
         no_effect_retries: 0,
-        last_publish_100ns: crate::monotonic_time_100ns(),
+        last_publish_100ns,
         state: State::Collecting,
     });
+    publish_wake(last_publish_100ns.checked_add(IDLE_DRAIN_DELAY_100NS));
     Ok(epoch)
 }
 
@@ -243,6 +296,7 @@ pub(crate) unsafe fn append_committed(
     active.owner.append_committed(reservation, receipt)?;
     active.reservation_outstanding = false;
     active.last_publish_100ns = crate::monotonic_time_100ns();
+    publish_wake(timer_eligibility(active));
     Ok(())
 }
 
@@ -277,6 +331,7 @@ pub(crate) unsafe fn cancel(
     }
     let bytes = active.owner.cancel(reservation)?;
     active.reservation_outstanding = false;
+    publish_wake(timer_eligibility(active));
     Ok(bytes)
 }
 
@@ -292,6 +347,7 @@ pub(crate) unsafe fn request_drain(epoch: u64) -> Result<(), u32> {
         State::Collecting => {
             active.owner.request_drain().map_err(batch_error_status)?;
             active.state = State::Draining;
+            publish_wake(timer_eligibility(active));
             Ok(())
         }
         State::Draining | State::Finished { .. } => Ok(()),
@@ -433,6 +489,7 @@ pub(crate) unsafe fn retry_no_effect(epoch: u64) -> Result<(), u32> {
         return Err(nt_fs::STATUS_INVALID_DEVICE_REQUEST);
     }
     active.state = State::Draining;
+    publish_wake(timer_eligibility(active));
     Ok(())
 }
 
@@ -596,6 +653,7 @@ pub(crate) unsafe fn refuse_unentered(
                     retry_after_100ns: crate::monotonic_time_100ns()
                         .saturating_add(NO_EFFECT_RETRY_DELAY_100NS),
                 };
+                publish_wake(timer_eligibility(active));
             }
         }
         Ok(AsyncWalRefusal::RetainedEffects) | Err(_) => {
@@ -626,6 +684,7 @@ pub(crate) unsafe fn complete(
     match active.owner.complete_native_io(request, result) {
         Ok(SnapshotCompletion::Settled) => {
             active.claim = None;
+            publish_wake(timer_eligibility(active));
             Ok(SnapshotCompletion::Settled)
         }
         Ok(SnapshotCompletion::Failed(status)) | Err(status) => {

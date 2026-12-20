@@ -33,7 +33,9 @@ pub(super) unsafe fn arm_root_receive(handler: &ExecNtHandler, arm: ReceiveArm<'
         ReceiveArm::Parked(due_owners) => {
             let now = nt_time_snapshot();
             let owners = root_polled_owners(handler, now);
-            let selected = due_owners.select(now.monotonic_100ns, &owners);
+            let publication = crate::driver_launch::system_wal_batch_timer_publication(now.monotonic_100ns)
+                .map(|publication| (DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH, publication));
+            let selected = due_owners.select_with_publication(now.monotonic_100ns, &owners, publication);
             let shot_before = [
                 u64::from(LAST_REARM_AUTHORITY.is_armed()),
                 LAST_REARM_AUTHORITY.physical_wake_100ns(),
