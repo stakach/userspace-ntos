@@ -26,13 +26,15 @@ fn block<'a>(source: &'a str, marker: &str) -> &'a str {
 fn retained_lifecycle_retry_wake_reaches_its_exact_bounded_pump_owner() {
     let mut fixture = String::from(SUPPORT);
     for marker in ["enum Payload {", "struct Row {", "fn rows(", "fn index(",
-        "fn retain(", "pub(super) fn retry_deadline(", "pub(super) fn retry_wake_due(",
+        "fn retain(", "fn retry_candidate(", "pub(super) fn retry_deadline(",
+        "fn trace_overdue_retry(", "pub(super) fn retry_wake_due(", "fn payload_kind(",
         "fn finish_returned(", "fn collect_running(", "fn drive_payload(", "pub(super) fn pump(",
         "pub(super) fn retire("] {
         fixture.push_str(block(LIFECYCLE, marker));
         fixture.push('\n');
     }
-    for marker in ["static mut ROWS:", "static RETRY_READY:", "static mut NEXT_PUMP_FILE_ID:"] {
+    for marker in ["static mut ROWS:", "static RETRY_READY:", "static mut NEXT_PUMP_FILE_ID:",
+        "static LIFECYCLE_OVERDUE_TRACE_N:"] {
         fixture.push_str(LIFECYCLE.lines().find(|line| line.starts_with(marker)).unwrap());
         fixture.push('\n');
     }
@@ -46,7 +48,7 @@ fn retained_lifecycle_retry_wake_reaches_its_exact_bounded_pump_owner() {
     let binary = dir.join("fixture-tests");
     // Retain the production pub(super) visibility by placing the extraction in a module.
     let cyclic = CYCLIC.split("#[cfg(test)]").next().unwrap();
-    std::fs::write(&source, format!("mod allocator {{ pub fn enter_durable() {{}} }}\nmod service_sec_image {{ pub static FILE_IO_DELIVERY_RETRY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); }}\nmod nt_kernel_exec {{\n{cyclic}\n}}\nmod lifecycle {{\n{fixture}\n}}")).unwrap();
+    std::fs::write(&source, format!("{SERIAL_SUPPORT}\nmod allocator {{ pub fn enter_durable() {{}} }}\nmod service_sec_image {{ pub static FILE_IO_DELIVERY_RETRY_PENDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false); }}\nmod nt_kernel_exec {{\n{cyclic}\n}}\nmod lifecycle {{\n{fixture}\n}}")).unwrap();
     let built = std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .args(["--edition=2021", "--test", "-Awarnings"]).arg(&source).arg("-o").arg(&binary)
         .output().unwrap();
@@ -55,6 +57,15 @@ fn retained_lifecycle_retry_wake_reaches_its_exact_bounded_pump_owner() {
     assert!(ran.status.success(), "File lifecycle bounded pump fixture:\n{}{}",
         String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
 }
+
+const SERIAL_SUPPORT: &str = r#"
+mod serial_records {
+    pub(crate) static RECORDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    pub(crate) fn print_exact_line(args: std::fmt::Arguments<'_>) {
+        RECORDS.lock().unwrap().push(args.to_string());
+    }
+}
+"#;
 
 const SUPPORT: &str = r#"
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -65,7 +76,10 @@ fn set_now(now: u64) { NOW.store(now, Ordering::Release); }
 mod nt_status {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct NtStatus(pub i32);
-    impl NtStatus { pub const DEVICE_BUSY: Self = Self(-1); }
+    impl NtStatus {
+        pub const DEVICE_BUSY: Self = Self(-1);
+        pub fn raw(self) -> i32 { self.0 }
+    }
 }
 use nt_status::NtStatus;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)] struct FileId(u64);
@@ -135,6 +149,8 @@ fn reset() {
     io_manager_mut().reject = None;
     RETRY_READY.store(false, Ordering::Release);
     unsafe { NEXT_PUMP_FILE_ID = 0; }
+    LIFECYCLE_OVERDUE_TRACE_N.store(0, Ordering::Relaxed);
+    crate::serial_records::RECORDS.lock().unwrap().clear();
     crate::service_sec_image::FILE_IO_DELIVERY_RETRY_PENDING.store(false, Ordering::Release);
     set_now(100);
 }
@@ -255,6 +271,43 @@ fn thirty_two_still_pending_running_owners_cannot_starve_a_due_returned_owner() 
             _ => panic!("pending backend owner changed"),
         }
         assert!(!current.executing && current.retry_after == 0);
+    }
+}
+
+#[test]
+fn overdue_notification_receipt_names_the_exact_minimum_and_is_bounded() {
+    reset();
+    let early = insert_returned(1);
+    let early_due = row(early.file).retry_after;
+    set_now(early_due + 9_999_999);
+    assert_eq!(retry_wake_due(early_due + 9_999_999), 1);
+    assert!(crate::serial_records::RECORDS.lock().unwrap().is_empty());
+    reset();
+    for id in 1..=32 { insert_inert(id); }
+    let wanted = insert_returned(33);
+    let due = row(wanted.file).retry_after;
+    set_now(200);
+    let later = insert_returned(34);
+    assert!(row(later.file).retry_after > due);
+    // The timer scans before selecting, but neither selection nor a subsecond due wake logs.
+    let now = due + 10_000_000;
+    set_now(now);
+    assert_eq!(retry_deadline(), Some(due));
+    assert!(crate::serial_records::RECORDS.lock().unwrap().is_empty());
+    assert_eq!(retry_wake_due(now), 1);
+    assert_eq!(retry_wake_due(now), 0);
+    assert_eq!(*crate::serial_records::RECORDS.lock().unwrap(), [format!(
+        "[file-lifecycle-retry-overdue] file=33 row-index=32 rows=34 payload=2 blocked=4294967295 deadline-100ns={due} now-100ns={now}")]);
+    assert!(io_manager_mut().attempted.is_empty());
+    assert_eq!(payload_key(wanted.file), Some(wanted));
+    assert_eq!(payload_key(later.file), Some(later));
+    for previous in [7, 8] {
+        reset(); let key = insert_returned(1); let due = row(key.file).retry_after;
+        LIFECYCLE_OVERDUE_TRACE_N.store(previous, Ordering::Relaxed);
+        set_now(due + 10_000_000);
+        assert_eq!(retry_wake_due(due + 10_000_000), 1);
+        assert_eq!(crate::serial_records::RECORDS.lock().unwrap().len(), usize::from(previous == 7));
+        assert_eq!(payload_key(key.file), Some(key));
     }
 }
 

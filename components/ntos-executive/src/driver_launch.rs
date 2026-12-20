@@ -52871,13 +52871,33 @@ pub(crate) fn hosted_file_owner_stats() -> HostedFileOwnerStats {
     hosted_file_owners::stats()
 }
 
+// Timer source 17 is one minimum across these four independent owners. Count actual
+// notifications independently of the selected-deadline age census.
+static HOSTED_FILE_RETRY_WOKEN: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 pub(crate) fn hosted_file_retry_wake_due(now_100ns: u64) -> u64 {
-    hosted_file_owners::retry_wake_due(now_100ns)
-        .saturating_add(hosted_file_lifecycle_owners::retry_wake_due(now_100ns))
-        .saturating_add(hosted_file_retirements::retry_wake_due(now_100ns))
-        .saturating_add(crate::video_device::video_file_retirement_wake_due(
-            now_100ns,
-        ))
+    let wakes = [
+        hosted_file_owners::retry_wake_due(now_100ns),
+        hosted_file_lifecycle_owners::retry_wake_due(now_100ns),
+        hosted_file_retirements::retry_wake_due(now_100ns),
+        crate::video_device::video_file_retirement_wake_due(now_100ns),
+    ];
+    let mut total = 0u64;
+    for (counter, woken) in HOSTED_FILE_RETRY_WOKEN.iter().zip(wakes) {
+        if woken != 0 {
+            counter.fetch_add(woken, Ordering::Relaxed);
+            total = total.saturating_add(woken);
+        }
+    }
+    total
+}
+
+pub(crate) fn print_hosted_file_retry_wake_census() {
+    let [detached, lifecycle, hosted_retire, video_retire] =
+        core::array::from_fn(|index| HOSTED_FILE_RETRY_WOKEN[index].load(Ordering::Relaxed));
+    crate::serial_records::print_exact_line(format_args!(
+        "[census] hosted-file-retry-woken detached/lifecycle/hosted-retire/video-retire={}/{}/{}/{}",
+        detached, lifecycle, hosted_retire, video_retire));
 }
 
 pub(crate) fn hosted_bus_reported_device_id(instance_id: &str) -> Option<u64> {

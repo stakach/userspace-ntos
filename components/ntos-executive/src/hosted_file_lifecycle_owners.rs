@@ -120,24 +120,56 @@ fn retain(file_id: FileId, payload: Payload, status: nt_status::NtStatus) {
     rows()[index].retry_after = monotonic_time_100ns().saturating_add(1_000_000);
 }
 
+/// Use the same minimum for the timer and its due notification. The row index is
+/// diagnostic evidence, never authority to claim the generational File owner.
+fn retry_candidate(owners: &[Row]) -> Option<(usize, &Row)> {
+    owners.iter().enumerate()
+        .filter(|(_, row)| !row.executing && row.payload.is_some() && row.retry_after != 0)
+        .min_by_key(|(_, row)| row.retry_after)
+}
+
 /// A refused lifecycle operation retains its exact File and IRP owner until an
 /// outer pump can retry it. Timer delivery only requests that pump.
 pub(super) fn retry_deadline() -> Option<u64> {
     if RETRY_READY.load(Ordering::Acquire) {
         return None;
     }
-    rows()
-        .iter()
-        .filter(|row| !row.executing && row.payload.is_some() && row.retry_after != 0)
-        .map(|row| row.retry_after)
-        .min()
+    retry_candidate(rows()).map(|(_, row)| row.retry_after)
+}
+
+static LIFECYCLE_OVERDUE_TRACE_N: AtomicU64 = AtomicU64::new(0);
+
+#[cold]
+#[inline(never)]
+fn trace_overdue_retry(fields: [u64; 7]) {
+    crate::serial_records::print_exact_line(format_args!(
+        "[file-lifecycle-retry-overdue] file={} row-index={} rows={} payload={} blocked={} deadline-100ns={} now-100ns={}",
+        fields[0], fields[1], fields[2], fields[3], fields[4], fields[5], fields[6]));
 }
 
 pub(super) fn retry_wake_due(now: u64) -> u64 {
-    if retry_deadline().is_some_and(|deadline| deadline <= now) {
-        RETRY_READY.store(true, Ordering::Release);
-        crate::service_sec_image::FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);
-        return 1;
+    if RETRY_READY.load(Ordering::Acquire) {
+        return 0;
+    }
+    let owners = rows();
+    let count = owners.len();
+    if let Some((index, row)) = retry_candidate(owners) {
+        let deadline = row.retry_after;
+        if deadline <= now {
+            RETRY_READY.store(true, Ordering::Release);
+            crate::service_sec_image::FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);
+            // Only the first eight actual notifications overdue by at least one second.
+            // Capture scalars from this exact minimum; no row borrow crosses the receipt.
+            if now - deadline >= 10_000_000
+                && LIFECYCLE_OVERDUE_TRACE_N.fetch_update(Ordering::Relaxed, Ordering::Relaxed,
+                    |used| (used < 8).then_some(used + 1)).is_ok()
+            {
+                let fields = [row.file_id.raw(), index as u64, count as u64, payload_kind(row),
+                    row.blocked.map_or(0, |status| status.raw() as u32 as u64), deadline, now];
+                trace_overdue_retry(fields);
+            }
+            return 1;
+        }
     }
     0
 }
@@ -149,8 +181,8 @@ pub(super) fn receive_owner_snapshot() -> Option<[u64; 6]> {
     Some(receive_owner_fields(row, rows))
 }
 
-fn receive_owner_fields(row: &Row, rows: &[Row]) -> [u64; 6] {
-    let payload = match row.payload.as_ref() {
+fn payload_kind(row: &Row) -> u64 {
+    match row.payload.as_ref() {
         None => 0,
         Some(Payload::Prepared(_)) => 1,
         Some(Payload::Returned(_)) => 2,
@@ -158,9 +190,12 @@ fn receive_owner_fields(row: &Row, rows: &[Row]) -> [u64; 6] {
         Some(Payload::AckReturned(_)) => 4,
         Some(Payload::Running(..)) => 5,
         Some(Payload::AckRunning(..)) => 6,
-    };
+    }
+}
+
+fn receive_owner_fields(row: &Row, rows: &[Row]) -> [u64; 6] {
     [
-        row.file_id.raw(), payload,
+        row.file_id.raw(), payload_kind(row),
         row.blocked.map_or(0, |status| status.raw() as u64),
         row.retry_after, u64::from(row.executing),
         rows.iter().filter(|row| row.payload.is_some() || row.retry_after != 0).count() as u64,

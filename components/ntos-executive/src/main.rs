@@ -7546,6 +7546,7 @@ pub(crate) fn census_tick_static(now: u64) {
     service_sec_image::mounted_installer_file_trace::print_summary();
     print_add_device_rollback_census(b"periodic", false);
     print_hosted_file_owner_census(b"periodic", false);
+    driver_launch::print_hosted_file_retry_wake_census();
 }
 
 fn print_add_device_rollback_census(tag: &[u8], include_empty: bool) {
