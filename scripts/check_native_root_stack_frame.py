@@ -89,6 +89,7 @@ SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions_inner"
     "::<ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions"
     "::{closure#0}>",
+    "<ntos_executive::driver_launch::hosted_upper_filter_add_device::UpperFilterAttachContinuation>::drive",
     "<ntos_executive::ExecNtHandler>::nt_privilege_check",
     "ntos_executive::service_sec_image::loop_syscall::syscall",
     "ntos_executive::service_sec_image::loop_syscall::syscall_with_start_driver_transfer",
