@@ -15,6 +15,7 @@ const PARKED: &str =
 const RECEIVE_ARM: &str =
     include_str!("../../../components/ntos-executive/src/executor/receive_arm.rs");
 const WAKE: &str = include_str!("../../nt-driver-start/src/parked_turn_wake.rs");
+const RETRY_WAKE: &str = include_str!("../../nt-time/src/deferred_work.rs");
 const CALL: &str = include_str!("../../nt-driver-start/src/parked_turn_call.rs");
 const ADMISSION: &str = include_str!("../../nt-driver-start/src/start_device_admission.rs");
 
@@ -161,6 +162,13 @@ fn deferred_start_wake() -> bool { take_deferred_start_wake(&parked()) }
 #[test]
 fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let mut fixture = String::from(STUBS);
+    // The exact wake publication counter is private in the current crate. Give this
+    // fixture a read-only accessor while compiling the real retained wake policy.
+    let retry_wake = RETRY_WAKE.split_once("\n#[cfg(test)]").unwrap().0;
+    fixture.push_str(&model_module("retry_wake", &format!(
+        "{retry_wake}\nimpl CoalescedRetryWake {{\n \
+         pub fn publication_for_fixture(&self) -> u64 {{ self.publication.load(Ordering::Acquire) }}\n}}"
+    )));
     fixture.push_str(&model_module("start_device_admission_model", ADMISSION));
     fixture.push_str(&STUBS_DRIVER_START.replace(
         "WAKE_MODEL",
@@ -277,6 +285,10 @@ unsafe fn delay_timer_rearm(_: &ExecNtHandler) -> Rearm { log("rearm"); Rearm }
 static OWNERS: Mutex<Vec<(Option<u64>, u64)>> = Mutex::new(Vec::new());
 const DELAY_TIMER_SOURCE_PROVIDER_DIRECTORY: u64 = 24;
 const DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN: u64 = 42;
+const DELAY_TIMER_SOURCE_MOUNTED_NATIVE_BLOCK: u64 = 25;
+const DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH: u64 = 71;
+static BATCH_WAKE: retry_wake::CoalescedRetryWake = retry_wake::CoalescedRetryWake::new();
+static BATCH_AVAILABLE: AtomicBool = AtomicBool::new(false);
 pub mod nt_time {
     #[derive(Clone, Copy)]
     pub struct TimeSnapshot { pub monotonic_100ns: u64 }
@@ -298,7 +310,10 @@ fn nt_time_snapshot() -> nt_time::TimeSnapshot {
 }
 /// The registry: the test's owners. The parked turns publish no deadline of their own.
 unsafe fn root_polled_owners(_: &ExecNtHandler, _: nt_time::TimeSnapshot) -> Vec<(Option<u64>, u64)> {
-    OWNERS.lock().unwrap().clone()
+    let mut owners = OWNERS.lock().unwrap().clone();
+    owners.push((BATCH_WAKE.next_deadline(BATCH_AVAILABLE.load(Ordering::Relaxed)),
+        DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH));
+    owners
 }
 static PROGRAM_OK: AtomicBool = AtomicBool::new(true);
 unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
@@ -308,6 +323,11 @@ unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
 
 pub mod driver_launch {
     use super::*;
+    pub fn system_wal_batch_timer_publication(now: u64) -> Option<u64> {
+        BATCH_WAKE.next_deadline(BATCH_AVAILABLE.load(Ordering::Relaxed))
+            .filter(|&deadline| deadline <= now)
+            .map(|_| BATCH_WAKE.publication_for_fixture())
+    }
     /// No settlement fault arises in this fixture (#382 S3a).
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum SettlementFault {}
@@ -460,6 +480,7 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     driver_launch::RETIRED.lock().unwrap().clear();
     driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
     OWNERS.lock().unwrap().clear();
+    BATCH_AVAILABLE.store(false, Ordering::Relaxed);
     *READY.lock().unwrap() = nt_driver_start::ReadyNow::NONE;
     *LOCAL_CHILD.lock().unwrap() = nt_driver_start::LocalChildInputs::default();
     *HELD.lock().unwrap() = None;
@@ -933,6 +954,63 @@ fn a_parked_add_device_arms_an_outstanding_idle_only_owner() {
         assert!(prepare_add(&mut p));
         assert_eq!(take_log(), vec![format!("program:42:{deadline}")],
             "a parked AddDevice turn stranded an owner only the idle receive armed");
+    }
+}
+
+/// #865: while parked, the old due sector remains unnotified. It must not hide the
+/// batch's separate future deadline or a newly due batch owner at the same scan.
+#[test]
+fn parked_batch_future_deadline_survives_an_unchanged_due_sector() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        install_add(&mut p, DRIVER_START);
+        *OWNERS.lock().unwrap() = vec![(Some(900), DELAY_TIMER_SOURCE_MOUNTED_NATIVE_BLOCK)];
+        assert!(prepare_add(&mut p));
+        assert_eq!(take_log(), vec!["program:25:900".to_owned()]);
+        BATCH_AVAILABLE.store(true, Ordering::Relaxed);
+        BATCH_WAKE.publish(1_200);
+        assert!(prepare_add(&mut p));
+        assert_eq!(take_log(), vec!["program:71:1200".to_owned()],
+            "the earlier unchanged due sector hid a future batch deadline");
+        // A new publication still due in the future cannot rearm the old sector.
+        BATCH_WAKE.publish(1_200);
+        assert!(prepare_add(&mut p));
+        assert_eq!(take_log(), vec!["program:71:1200".to_owned()]);
+        NOW.store(1_200, Ordering::Relaxed);
+        assert!(prepare_add(&mut p));
+        assert_eq!(take_log(), vec!["program:25:900".to_owned()],
+            "the newly due batch changes the due set even before the sector runs");
+        assert!(prepare_add(&mut p));
+        assert!(take_log().is_empty(), "unchanged owners must not spin");
+    }
+}
+
+/// The real parked receiver ACKs a shot without consuming either retained owner.
+/// A new exact batch publication may keep its already-due deadline (e.g. cancel
+/// reopens an idle batch's original eligibility). The timestamp and source alone
+/// cannot identify the new publication. No other state or clock changes here.
+#[test]
+fn parked_batch_same_timestamp_republication_arms_once() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        install_add(&mut p, DRIVER_START);
+        *OWNERS.lock().unwrap() = vec![(Some(900), DELAY_TIMER_SOURCE_MOUNTED_NATIVE_BLOCK)];
+        BATCH_AVAILABLE.store(true, Ordering::Relaxed);
+        BATCH_WAKE.publish(900);
+        assert!(prepare_add(&mut p));
+        assert_eq!(take_log(), vec!["program:25:900".to_owned()]);
+        assert!(prepare_add(&mut p));
+        assert!(take_log().is_empty());
+        let old = BATCH_WAKE.publication_for_fixture();
+        BATCH_WAKE.publish(900);
+        assert_ne!(BATCH_WAKE.publication_for_fixture(), old);
+        assert!(prepare_add(&mut p));
+        assert_eq!(take_log(), vec!["program:25:900".to_owned()],
+            "the same timestamp belonged to a new exact batch publication");
+        assert!(prepare_add(&mut p));
+        assert!(take_log().is_empty(), "the new publication arms once");
     }
 }
 
