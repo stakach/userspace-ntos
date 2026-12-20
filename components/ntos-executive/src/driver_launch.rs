@@ -63112,7 +63112,10 @@ unsafe fn hosted_irq_lane_is_referenced(lane: &HostedIrqLaneRuntime) -> bool {
         })
         || hosted_provider_domain_dependencies().is_some_and(|dependencies| {
             dependencies.iter().copied().any(|dependency| {
-                hosted_provider_domain_dependency_is_live(dependency)
+                // An entered dependency lease still owns both exact lane generations
+                // while rundown refuses new dispatches, including during a stack-owned retry.
+                (hosted_provider_domain_dependency_is_live(dependency)
+                    || (dependency.present && dependency.in_flight != 0))
                     && (dependency.dependent_instance == lane.projection_instance
                         && dependency.dependent_domain == lane.domain
                         && dependency.dependent_lane_generation
