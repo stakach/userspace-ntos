@@ -2841,6 +2841,50 @@ mod tests {
     }
 
     #[test]
+    fn provider_import_has_a_distinct_exact_wire_kind_and_entry_shape() {
+        use HostedIrqDispatchKind as Kind;
+        use HostedIrqTransactionClass as Class;
+        // Type the new wire value only through the actual decoder, so this regression
+        // compiles before the discriminant exists. It must remain distinct from callback.
+        let kind = Kind::from_raw(6).expect("typed provider import wire discriminant");
+        assert_eq!(kind as u32, 6);
+        assert_ne!(kind, Kind::ProviderCallback);
+        for class in [Class::Interrupt, Class::Dpc, Class::Callback] {
+            let control = active_control();
+            let page = HostedIrqDispatchPage::new(identity());
+            let transaction = control.root_begin_transaction(identity(), class).unwrap();
+            let mut command = dispatch(kind);
+            command.object = 0;
+            command.context = 0;
+            command.argument_count = HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8;
+            assert_eq!(command.transaction_class(), Class::Callback);
+            assert_eq!(command.execution_irql(), command.entry_irql);
+            for malformed in [
+                HostedIrqDispatchCommand { object: 1, ..command },
+                HostedIrqDispatchCommand { context: 1, ..command },
+                HostedIrqDispatchCommand { argument_count: 3, ..command },
+                HostedIrqDispatchCommand { synchronize_irql: command.entry_irql + 1, ..command },
+            ] {
+                assert_eq!(page.root_publish(&control, identity(), transaction, 0, malformed),
+                    Err(HostedIrqArenaError::InvalidCommand));
+            }
+            assert_eq!(page.root_publish(&control, identity(), transaction, 1, command),
+                Err(HostedIrqArenaError::InvalidCommand));
+            let token = page.root_publish(&control, identity(), transaction, 0, command).unwrap();
+            assert_eq!(page.0.kind.load(Ordering::Relaxed), 6);
+            assert_eq!(page.worker_begin(&control, identity(), token), Ok(command));
+            assert_eq!(page.running_kind(&control, identity(), token), Ok(kind));
+            assert!(page.running_kind(&control, identity(), HostedIrqArenaToken {
+                sequence: token.sequence + 1, ..token
+            }).is_err());
+            page.worker_complete(&control, identity(), token, success(1)).unwrap();
+            assert_eq!(page.root_completion(identity(), token), Ok(success(1)));
+            page.root_acknowledge(&control, identity(), token).unwrap();
+            control.root_finish_transaction(identity(), transaction).unwrap();
+        }
+    }
+
+    #[test]
     fn running_dispatch_kind_requires_the_exact_entered_token_and_wire_command() {
         use HostedIrqDispatchKind as Kind;
         use HostedIrqTransactionClass as Class;

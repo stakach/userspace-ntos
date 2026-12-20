@@ -15,7 +15,8 @@ fn put_sg_preserves_copyback_and_releases_guard_before_provider_effects() {
     syn::parse_str::<syn::ItemFn>(body).expect("complete native PutScatterGatherList body");
     let host_body = body.replacen(
         "extern \"win64\" fn s_dma_put_scatter_gather_list(",
-        "extern \"C\" fn s_dma_put_scatter_gather_list(",
+        // Let the modeled native protocol wall unwind the test thread.
+        "fn s_dma_put_scatter_gather_list(",
         1,
     );
     let claim_start = source
@@ -92,6 +93,59 @@ fn put_sg_preserves_copyback_and_releases_guard_before_provider_effects() {
         String::from_utf8_lossy(&result.stderr)
     );
 }
+
+#[test]
+fn typed_provider_import_and_callback_share_native_argument_and_result_contract() {
+    let source = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+    let start = source.find("unsafe fn hosted_irq_lane_invoke(").unwrap();
+    let body = &source[start..];
+    let start = body.find("nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback").unwrap();
+    let end = body[start..].find("nt_hosted_runtime::HostedIrqDispatchKind::ClassServiceCallback").unwrap();
+    let provider_arm = &body[start..start + end];
+    let fixture = format!("{INVOKE_SUPPORT}\n\
+        unsafe fn invoke(command: nt_hosted_runtime::HostedIrqDispatchCommand) -> Option<nt_hosted_runtime::HostedIrqArenaResult> {{\n\
+            Some(match command.kind {{ {provider_arm} _ => return None, }})\n}}\n{INVOKE_CASES}");
+    let directory = std::env::temp_dir().join(format!("nt-irq-provider-invoke-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let input = directory.join("fixture.rs");
+    let binary = directory.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "native invoke fixture compile:\n{}", String::from_utf8_lossy(&compiled.stderr));
+    let ran = Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    let _ = std::fs::remove_dir_all(directory);
+    assert!(ran.status.success(), "native invoke fixture:\n{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+}
+
+const INVOKE_SUPPORT: &str = r#"
+const STATUS_SUCCESS: i32 = 0;
+mod nt_hosted_runtime {
+    #[derive(Clone, Copy)] pub enum HostedIrqDispatchKind { ProviderCallback, ProviderImport, ClassServiceCallback }
+    pub struct HostedIrqDispatchCommand { pub kind: HostedIrqDispatchKind, pub routine: u64, pub arguments: [u64; 12] }
+    #[derive(Debug, PartialEq, Eq)] pub struct HostedIrqArenaResult { pub status: i32, pub faulted: bool, pub value_count: u8, pub values: [u64; 4] }
+}
+fn call_hosted_pe(routine: u64, args: &[u64]) -> u64 {
+    assert_eq!(routine, 0x1234);
+    assert_eq!(args, &[1,2,3,4,5,6,7,8,9,10,11,12]);
+    0xabcdef
+}
+"#;
+const INVOKE_CASES: &str = r#"
+#[test]
+fn callback_uses_existing_native_abi() {
+    use nt_hosted_runtime::*;
+    let result = unsafe { invoke(HostedIrqDispatchCommand { kind: HostedIrqDispatchKind::ProviderCallback, routine: 0x1234, arguments: [1,2,3,4,5,6,7,8,9,10,11,12] }) };
+    assert_eq!(result, Some(HostedIrqArenaResult { status: 0, faulted: false, value_count: 1, values: [0xabcdef,0,0,0] }));
+}
+#[test]
+fn import_uses_same_native_abi() {
+    use nt_hosted_runtime::*;
+    let result = unsafe { invoke(HostedIrqDispatchCommand { kind: HostedIrqDispatchKind::ProviderImport, routine: 0x1234, arguments: [1,2,3,4,5,6,7,8,9,10,11,12] }) };
+    assert_eq!(result, Some(HostedIrqArenaResult { status: 0, faulted: false, value_count: 1, values: [0xabcdef,0,0,0] }));
+}
+"#;
 
 const PORTS: &str = r#"
 use std::ptr::{read_unaligned, read_volatile, write_volatile};
@@ -178,7 +232,10 @@ mod nt_hosted_runtime {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum HostedIrqDispatchKind {
         InterruptService, DeferredProcedure, ProviderCallback, ClassServiceCallback, IrpDispatch,
+        ProviderImport,
     }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HostedIrqTransactionClass { Interrupt, Dpc, Callback }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub enum HostedIrqLaneDirection { Dispatch, Service }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -206,11 +263,13 @@ mod nt_hosted_runtime {
         pub value_count: u8,
     }
 }
+thread_local! { static IRQ_CLASS: std::cell::Cell<nt_hosted_runtime::HostedIrqTransactionClass> =
+    std::cell::Cell::new(nt_hosted_runtime::HostedIrqTransactionClass::Interrupt); }
 const HOSTED_IRQ_LANE_KPCR_SEQUENCE_OFFSET: u64 = 0x50;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Identity { domain_id: u64, domain_cookie: u64, lane_generation: u64 }
 #[derive(Clone, Copy)]
-struct Transaction { transaction: u64 }
+struct Transaction { transaction: u64, class: nt_hosted_runtime::HostedIrqTransactionClass }
 #[derive(Clone, Copy)]
 struct DispatchPage { depth: u8 }
 struct Arena { control: (), dispatch: [DispatchPage; 2] }
@@ -233,7 +292,7 @@ impl DispatchPage {
 unsafe fn hosted_irq_lane_context() -> Option<(&'static Arena, Identity, Transaction, u8, u64)> {
     IRQ_CONTEXT.with(|active| active.get().then_some((&IRQ_ARENA, Identity {
         domain_id: 7, domain_cookie: 11, lane_generation: 17,
-    }, Transaction { transaction: 23 }, IRQ_DEPTH.with(|depth| depth.get()), 13)))
+    }, Transaction { transaction: 23, class: IRQ_CLASS.with(|class| class.get()) }, IRQ_DEPTH.with(|depth| depth.get()), 13)))
 }
 unsafe fn hosted_irq_lane_gs_read(offset: u64) -> u64 {
     assert_eq!(offset, HOSTED_IRQ_LANE_KPCR_SEQUENCE_OFFSET);
@@ -382,6 +441,7 @@ fn reset_with(kind: u64, write_to_device: u8) -> FixtureMemory {
     CURRENT_THREAD_GUARD.with(|held| held.set(false));
     IRQ_CONTEXT.with(|active| active.set(false));
     IRQ_KIND.with(|kind| kind.set(nt_hosted_runtime::HostedIrqDispatchKind::InterruptService));
+    IRQ_CLASS.with(|class| class.set(nt_hosted_runtime::HostedIrqTransactionClass::Interrupt));
     IRQ_DEPTH.with(|depth| depth.set(0));
     IRQ_SEQUENCE.with(|sequence| sequence.set(31));
     IRQ_PROTOCOL_FAULTS.store(0, Ordering::Relaxed);
@@ -431,15 +491,30 @@ fn reset() -> FixtureMemory {
 
 #[test]
 fn contended_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
-    assert_contended_put_sg(nt_hosted_runtime::HostedIrqDispatchKind::InterruptService);
+    assert_contended_put_sg(nt_hosted_runtime::HostedIrqDispatchKind::InterruptService,
+        nt_hosted_runtime::HostedIrqTransactionClass::Interrupt);
 }
 
 #[test]
 fn contended_dpc_put_sg_retains_its_graph_until_the_map_transfer_gate_releases() {
-    assert_contended_put_sg(nt_hosted_runtime::HostedIrqDispatchKind::DeferredProcedure);
+    assert_contended_put_sg(nt_hosted_runtime::HostedIrqDispatchKind::DeferredProcedure,
+        nt_hosted_runtime::HostedIrqTransactionClass::Dpc);
 }
 
-fn assert_contended_put_sg(kind: nt_hosted_runtime::HostedIrqDispatchKind) {
+#[test]
+fn contended_typed_provider_import_from_irq_retains_graph_until_gate_release() {
+    assert_contended_put_sg(nt_hosted_runtime::HostedIrqDispatchKind::ProviderImport,
+        nt_hosted_runtime::HostedIrqTransactionClass::Interrupt);
+}
+
+#[test]
+fn contended_typed_provider_import_from_dpc_retains_graph_until_gate_release() {
+    assert_contended_put_sg(nt_hosted_runtime::HostedIrqDispatchKind::ProviderImport,
+        nt_hosted_runtime::HostedIrqTransactionClass::Dpc);
+}
+
+fn assert_contended_put_sg(kind: nt_hosted_runtime::HostedIrqDispatchKind,
+    class: nt_hosted_runtime::HostedIrqTransactionClass) {
     let _memory = reset();
     RETIRE_SUCCEEDS.store(true, Ordering::Release);
     // A different map-transfer lane holds the shared-record gate. The IRQ callback
@@ -449,6 +524,7 @@ fn assert_contended_put_sg(kind: nt_hosted_runtime::HostedIrqDispatchKind) {
     let worker = std::thread::spawn(move || {
         IRQ_CONTEXT.with(|active| active.set(true));
         IRQ_KIND.with(|actual| actual.set(kind));
+        IRQ_CLASS.with(|actual| actual.set(class));
         s_dma_put_scatter_gather_list(7, 11, 0)
     });
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -460,8 +536,15 @@ fn assert_contended_put_sg(kind: nt_hosted_runtime::HostedIrqDispatchKind) {
         std::thread::yield_now();
     }
     assert!(GATE_BUSY_OBSERVED.load(Ordering::Acquire), "PutSG must observe the busy local gate");
-    while SERVICE_WAITS.load(Ordering::Acquire) == 0 && std::time::Instant::now() < deadline {
+    while SERVICE_WAITS.load(Ordering::Acquire) == 0
+        && !worker.is_finished() && std::time::Instant::now() < deadline {
         std::thread::yield_now();
+    }
+    if SERVICE_WAITS.load(Ordering::Acquire) == 0 {
+        LOCKED.store(false, Ordering::Release);
+        let result = worker.join();
+        panic!("{kind:?}/{class:?} failed to publish the exact gate wait; native wall={}, worker returned normally={}",
+            IRQ_PROTOCOL_FAULTS.load(Ordering::Acquire), result.is_ok());
     }
     assert_eq!(SERVICE_WAITS.load(Ordering::Acquire), 1,
         "one entered IRQ callback must publish a no-effect gate wait");
@@ -480,13 +563,15 @@ fn assert_contended_put_sg(kind: nt_hosted_runtime::HostedIrqDispatchKind) {
 }
 
 fn assert_busy_dispatch_walls_without_gate_service(
-    kind: nt_hosted_runtime::HostedIrqDispatchKind, depth: u8, sequence: u64,
+    kind: nt_hosted_runtime::HostedIrqDispatchKind,
+    class: nt_hosted_runtime::HostedIrqTransactionClass, depth: u8, sequence: u64,
 ) {
     let _memory = reset();
     LOCKED.store(true, Ordering::Release);
     REFUSE_GATE_SERVICE.store(true, Ordering::Release);
     IRQ_CONTEXT.with(|active| active.set(true));
     IRQ_KIND.with(|actual| actual.set(kind));
+    IRQ_CLASS.with(|actual| actual.set(class));
     IRQ_DEPTH.with(|actual| actual.set(depth));
     IRQ_SEQUENCE.with(|actual| actual.set(sequence));
 
@@ -511,21 +596,40 @@ fn assert_busy_dispatch_walls_without_gate_service(
 fn freshly_entered_cross_lane_nested_dispatch_at_depth_zero_keeps_the_native_wall() {
     use nt_hosted_runtime::HostedIrqDispatchKind::*;
     for kind in [ProviderCallback, ClassServiceCallback, IrpDispatch] {
-        assert_busy_dispatch_walls_without_gate_service(kind, 0, 31);
+        assert_busy_dispatch_walls_without_gate_service(kind,
+            nt_hosted_runtime::HostedIrqTransactionClass::Interrupt, 0, 31);
     }
 }
 
 #[test]
 fn same_lane_nested_dispatch_at_depth_one_keeps_the_native_wall() {
     assert_busy_dispatch_walls_without_gate_service(
-        nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback, 1, 31,
+        nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback,
+        nt_hosted_runtime::HostedIrqTransactionClass::Interrupt, 1, 31,
+    );
+    assert_busy_dispatch_walls_without_gate_service(
+        nt_hosted_runtime::HostedIrqDispatchKind::ProviderImport,
+        nt_hosted_runtime::HostedIrqTransactionClass::Interrupt, 1, 31,
+    );
+}
+
+#[test]
+fn typed_provider_import_in_callback_transaction_keeps_native_wall() {
+    assert_busy_dispatch_walls_without_gate_service(
+        nt_hosted_runtime::HostedIrqDispatchKind::ProviderImport,
+        nt_hosted_runtime::HostedIrqTransactionClass::Callback, 0, 31,
     );
 }
 
 #[test]
 fn stale_depth_zero_dispatch_sequence_cannot_publish_a_gate_wait() {
     assert_busy_dispatch_walls_without_gate_service(
-        nt_hosted_runtime::HostedIrqDispatchKind::InterruptService, 0, 32,
+        nt_hosted_runtime::HostedIrqDispatchKind::InterruptService,
+        nt_hosted_runtime::HostedIrqTransactionClass::Interrupt, 0, 32,
+    );
+    assert_busy_dispatch_walls_without_gate_service(
+        nt_hosted_runtime::HostedIrqDispatchKind::ProviderImport,
+        nt_hosted_runtime::HostedIrqTransactionClass::Interrupt, 0, 32,
     );
 }
 
