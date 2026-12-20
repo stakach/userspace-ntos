@@ -18066,135 +18066,127 @@ unsafe fn redrive_start_cancel_terminal(
     0
 }
 
-unsafe fn pending_start_driver_load_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
-    let mut progressed = 0u64;
-    if let Some(transfer) = nt_handler.pending_driver_start_transfer.take() {
-        let published = pending_driver_start_transfer(nt_handler, transfer);
-        if published.admit_receive(nt_handler) {
-            progressed = progressed.saturating_add(1);
+#[inline(never)]
+unsafe fn redrive_start_load_transfer(nt_handler: &mut ExecNtHandler) -> u64 {
+    let Some(transfer) = nt_handler.pending_driver_start_transfer.take() else { return 0; };
+    let published = pending_driver_start_transfer(nt_handler, transfer);
+    u64::from(published.admit_receive(nt_handler))
+}
+
+/// Consume only variants whose typed transition actually moves the large owner.
+/// The original allocation stays reserved until that transition returns.
+#[inline(never)]
+unsafe fn redrive_start_load_consuming(
+    nt_handler: &mut ExecNtHandler,
+    slot: usize,
+    boxed: alloc::boxed::Box<PendingStartDriverLoad>,
+) -> u64 {
+    let raw = alloc::boxed::Box::into_raw(boxed);
+    let owner = raw.read();
+    let buffer = alloc::boxed::Box::from_raw(
+        raw.cast::<core::mem::MaybeUninit<PendingStartDriverLoad>>(),
+    );
+    match owner {
+        PendingStartDriverLoad::BatchDriving { batch, reservation, request, reply } => {
+            redrive_start_batch_in_slot(nt_handler, slot, batch, reservation, request, reply, buffer)
         }
+        PendingStartDriverLoad::CancelTerminal { reservation, batch, status, request, reply } => {
+            redrive_start_cancel_terminal(
+                nt_handler, slot, reservation, batch, status, request, reply, buffer,
+            )
+        }
+        PendingStartDriverLoad::Loading { operation, spec, reservation, request, reply } => {
+            redrive_pending_start_driver_load(
+                nt_handler, slot, operation, spec, reservation, request, reply, buffer,
+            )
+        }
+        // The exact barrier owner was published in place. The caller's real terminal
+        // remains in its pre-reserved cell for the next reply pass.
+        PendingStartDriverLoad::BarrierTerminal { pending: None, status, request, reply } => {
+            nt_handler.pending_start_driver_loads[slot] =
+                StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
+                    status, request, reply,
+                });
+            1
+        }
+        _ => unreachable!("only a consuming START-load transition moves the owner"),
     }
+}
+
+unsafe fn pending_start_driver_load_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
+    let mut progressed = redrive_start_load_transfer(nt_handler);
     for slot in 0..nt_handler.pending_start_driver_loads.len() {
         let state = core::mem::replace(
             &mut nt_handler.pending_start_driver_loads[slot],
             StartDriverLoadSlot::Driving,
         );
-        let StartDriverLoadSlot::Pending(boxed) = state else {
+        let StartDriverLoadSlot::Pending(mut boxed) = state else {
             nt_handler.pending_start_driver_loads[slot] = state;
             continue;
         };
-        let raw = alloc::boxed::Box::into_raw(boxed);
-        let owner = raw.read();
-        let buffer = alloc::boxed::Box::from_raw(
-            raw.cast::<core::mem::MaybeUninit<PendingStartDriverLoad>>(),
-        );
-        match owner {
-            PendingStartDriverLoad::BatchDriving { batch, reservation, request, reply } => {
-                progressed = progressed.saturating_add(redrive_start_batch_in_slot(
-                    nt_handler, slot, batch, reservation, request, reply, buffer,
-                ));
-            }
+        // The row is Driving while it can enter a provider or publish a Reply, but
+        // all unchanged owners remain in their original heap allocation.
+        match boxed.as_mut() {
             PendingStartDriverLoad::Unpublished(pending) => {
-                let mut pending = pending;
-                let Some(reservation) = pending.as_ref().map(|pending| pending.reservation) else {
-                    nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
-                        buffer, PendingStartDriverLoad::Unpublished(pending));
+                let reservation = pending.as_ref().map(|pending| pending.reservation);
+                if reservation.is_some_and(|reservation|
+                    nt_handler.pending_driver_starts.publish_from(reservation, pending).is_ok())
+                {
+                    // Publication took the owner, leaving Unpublished(None). Drop the now
+                    // empty enum in place, then return the exact cell to the terminal spare.
+                    let raw = alloc::boxed::Box::into_raw(boxed);
+                    raw.drop_in_place();
+                    let buffer = alloc::boxed::Box::from_raw(
+                        raw.cast::<core::mem::MaybeUninit<PendingStartDriverLoad>>(),
+                    );
+                    nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::Reserved(buffer);
+                    progressed = progressed.saturating_add(1);
                     continue;
-                };
-                match nt_handler.pending_driver_starts.publish_from(reservation, &mut pending) {
-                    Ok(_) => {
-                        nt_handler.pending_start_driver_loads[slot] =
-                            StartDriverLoadSlot::Reserved(buffer);
-                        progressed = progressed.saturating_add(1);
-                    },
-                    Err(_) => nt_handler.pending_start_driver_loads[slot] =
-                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Unpublished(pending)),
                 }
             }
-            PendingStartDriverLoad::BarrierTerminal { pending, status, request, reply } => {
-                let mut pending = pending;
-                let Some(reservation) = pending.as_ref().map(|pending| pending.reservation) else {
-                    nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(
-                        buffer, PendingStartDriverLoad::BarrierTerminal {
-                            pending, status, request, reply,
-                        });
+            PendingStartDriverLoad::BarrierTerminal { pending, .. } => {
+                let reservation = pending.as_ref().map(|pending| pending.reservation);
+                if reservation.is_some_and(|reservation|
+                    nt_handler.pending_driver_starts.publish_from(reservation, pending).is_ok())
+                {
+                    progressed = progressed.saturating_add(redrive_start_load_consuming(
+                        nt_handler, slot, boxed,
+                    ));
                     continue;
-                };
-                match nt_handler.pending_driver_starts.publish_from(reservation, &mut pending) {
-                    Ok(_) => {
-                        nt_handler.pending_start_driver_loads[slot] =
-                            StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
-                                status, request, reply,
-                            });
-                        progressed = progressed.saturating_add(1);
-                    }
-                    Err(_) => nt_handler.pending_start_driver_loads[slot] =
-                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::BarrierTerminal {
-                            pending, status, request, reply,
-                        }),
                 }
             }
-            PendingStartDriverLoad::CancelTerminal {
-                reservation, batch, status, request, reply,
-            } => {
-                progressed = progressed.saturating_add(redrive_start_cancel_terminal(
-                    nt_handler, slot, reservation, batch, status, request, reply, buffer,
-                ));
+            PendingStartDriverLoad::InvalidLoadOutcome { .. }
+            | PendingStartDriverLoad::EvidenceMissing { .. } => {
+                // A fenced outcome keeps its exact reservation, batch and Reply.
             }
-            PendingStartDriverLoad::InvalidLoadOutcome { spec, reservation, request, reply } => {
-                nt_handler.pending_start_driver_loads[slot] =
-                    StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::InvalidLoadOutcome {
-                        spec, reservation, request, reply,
-                    });
-            }
-            PendingStartDriverLoad::EvidenceMissing {
-                reservation, batch, status, request, reply,
-            } => {
-                // The true native outcome exists but its canonical START evidence is absent.
-                // Keep the batch, exact reservation, caller, and Reply fenced for diagnosis.
-                nt_handler.pending_start_driver_loads[slot] =
-                    StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::EvidenceMissing {
-                        reservation, batch, status, request, reply,
-                    });
-            }
-            PendingStartDriverLoad::Loading {
-                operation, spec, reservation, request, reply,
-            } => {
-                progressed = progressed.saturating_add(redrive_pending_start_driver_load(
-                    nt_handler, slot, operation, spec, reservation, request, reply, buffer,
-                ));
-            }
-            PendingStartDriverLoad::Terminal { status, request, mut reply } => {
+            PendingStartDriverLoad::Terminal { status, request, reply } => {
                 if reply.abandoned {
                     if !reply.receive_detached { let _ = reply.publish_selector(); }
                     reply.retire_delivery();
                 }
-                if reply.abandoned && reply.delivery_retired {
+                let settled = (reply.abandoned && reply.delivery_retired)
+                    || ((reply.send_succeeded || reply.send_once(nt_handler, *status))
+                        && request.is_none_or(|request|
+                            record_pending_start_reply(nt_handler, request, *status, None)));
+                if settled {
                     nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::Vacant;
-                    drop(buffer);
+                    drop(boxed);
                     progressed = progressed.saturating_add(1);
-                } else if reply.send_succeeded || reply.send_once(nt_handler, status) {
-                    if request.is_none_or(|request|
-                        record_pending_start_reply(nt_handler, request, status, None))
-                    {
-                        nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::Vacant;
-                    drop(buffer);
-                        progressed = progressed.saturating_add(1);
-                    } else {
-                        // Physical send succeeded. Keep its one-shot receipt; never send again.
-                        nt_handler.pending_start_driver_loads[slot] =
-                            StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
-                                status, request, reply,
-                            });
-                    }
-                } else {
-                    nt_handler.pending_start_driver_loads[slot] =
-                        StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
-                            status, request, reply,
-                        });
+                    continue;
                 }
+                // Keep a successful send's one-shot receipt in-place if its canonical
+                // publication was refused. An uncertain send also remains fenced.
+            }
+            PendingStartDriverLoad::BatchDriving { .. }
+            | PendingStartDriverLoad::CancelTerminal { .. }
+            | PendingStartDriverLoad::Loading { .. } => {
+                progressed = progressed.saturating_add(redrive_start_load_consuming(
+                    nt_handler, slot, boxed,
+                ));
+                continue;
             }
         }
+        nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::Pending(boxed);
     }
     progressed
 }
