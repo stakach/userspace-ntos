@@ -9245,6 +9245,20 @@ pub(crate) unsafe fn drain_nested_pump_timer_delivery() -> bool {
     true
 }
 
+/// Reports queued by bootstrap or a provider belong to ordinary handler maintenance.
+/// The existing receive poll is the wake for that pass, but only after the root is free
+/// of physical parent/child fences. Keep this at the ordinary receive boundary so a
+/// nested provider cannot publish an unserviceable notification timer.
+unsafe fn request_committed_report_poll_at_ordinary_receive() {
+    if !crate::registry_mutation_work::committed_reports_pending() { return; }
+    let turns = parked_turn_snapshot();
+    if turns.add_device_exclusive || turns.queued_callback_exclusive
+        || held_settlement_owner().is_some()
+        || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+    { return; }
+    crate::timer_deadline::expedite_queued_work_receive_poll(monotonic_time_100ns());
+}
+
 /// A nested receive may ACK a one-shot while the root still owns the current
 /// hosted Reply. Settle that deferred tick in place before using the Reply for
 /// a new receive; the caller must not replay its current message or response.
@@ -9256,6 +9270,7 @@ unsafe fn prepare_service_receive(
             component_resume::ReceivePreparation::Ready => {
                 crate::section_pagein_work::refresh_published_read_wake();
                 crate::provider_section_map_work::refresh_published_read_wake();
+                request_committed_report_poll_at_ordinary_receive();
                 return arm_root_receive(handler, ReceiveArm::Idle);
             }
             component_resume::ReceivePreparation::PendingDelivery => {

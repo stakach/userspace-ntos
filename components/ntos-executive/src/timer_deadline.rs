@@ -16,6 +16,12 @@ pub(super) fn arm_queued_work_receive_poll(now_100ns: u64) {
     );
 }
 
+/// The ordinary receive owner has found work for the next root maintenance pass.
+/// Preserve an earlier shot; do not enter that work or publish a nested timer retry.
+pub(super) fn expedite_queued_work_receive_poll(now_100ns: u64) {
+    QUEUED_WORK_RECEIVE_POLL_DEADLINE.fetch_min(now_100ns.min(u64::MAX - 1), Ordering::AcqRel);
+}
+
 fn queued_work_receive_poll_deadline() -> Option<u64> {
     let deadline = QUEUED_WORK_RECEIVE_POLL_DEADLINE.load(Ordering::Acquire);
     (deadline != u64::MAX).then_some(deadline)
