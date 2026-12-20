@@ -80716,6 +80716,12 @@ impl EntryFileWait {
         self.parent.is_some_and(|parent| parent.ticket == ticket)
     }
 
+    /// The detached File row and IRP captured before the scheduler binds a parent.
+    /// The pair identifies the candidate only and grants no transfer authority.
+    pub(super) fn trace_candidate(&self) -> (u64, u64) {
+        self.owner.trace_identity()
+    }
+
     /// Observe only the already authenticated logical transfer, using the sealed
     /// entry-owner identities and the current child wait supplied by its caller.
     #[cold]

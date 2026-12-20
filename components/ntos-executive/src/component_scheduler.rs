@@ -807,6 +807,43 @@ pub(super) unsafe fn hosted_component_pump_with_caller_add_device_child_work(
     hosted_component_pump_inner(&channel, Some(caller), None)
 }
 
+/// Observe an external continuing-service owner before the child's scheduler scope
+/// hides it. The File candidate was captured at dispatch entry; this receipt
+/// does not establish that the child eventually parks or may transfer its wait.
+#[cold]
+#[inline(never)]
+unsafe fn trace_external_wait_retainer(
+    channel: &crate::spawn_hosts::PumpChannel,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    ticket: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+) {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    static PER_LANE: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+    let lane = route.identity().lane;
+    let counter = &PER_LANE[usize::try_from(lane.index).unwrap_or(63).min(63)];
+    let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 8 && !n.is_power_of_two() { return; }
+    let Ok(dispatch) = runtime::dispatch(route) else { return; };
+    let Ok(reply) = runtime::current_reply(route) else { return; };
+    if reply == 0 { return; }
+    let lane = dispatch.lane();
+    print_str(b"[external-wait-retainer] n/child-route/endpoint/executor/lane/gen/epoch/entry-reply/current-reply=");
+    for value in [n, route.badge(), route.endpoint(), route.identity().executor,
+        u64::from(lane.index), lane.generation, dispatch.epoch(), channel.reply_cap, reply] {
+        print_str(b"/"); print_u64(value);
+    }
+    print_str(b" file-candidate-at-entry=");
+    if let Some(candidate) = channel.caps.entry_file_wait.as_ref() {
+        let (row, irp) = candidate.trace_candidate();
+        print_u64(row); print_str(b"/"); print_u64(irp);
+    } else {
+        print_str(b"unknown");
+    }
+    print_str(b" continuing-ticket=index/gen/route/endpoint/executor/lane/gen/epoch/scope/exact/reply/phase/restore/held/claimed/child/root-queued/service-await/intercept/drive/tail/settled");
+    runtime::nested::print_file_wait_retainer_ticket(ticket);
+    print_str(b"\n");
+}
+
 unsafe fn hosted_component_pump_inner(
     channel: &crate::spawn_hosts::PumpChannel,
     caller: Option<nt_process::native_handle::NativeHandleCaller>,
@@ -861,6 +898,11 @@ unsafe fn hosted_component_pump_inner(
     channel.caps.nested_acknowledged_wait_yield = channel.caps.parked_dispatch_yield;
     let nested_owner = parent.is_some() || service_continuation::continuing_service();
     channel.caps.parked_dispatch_yield &= !nested_owner;
+    if channel.caps.nested_acknowledged_wait_yield && parent.is_none() {
+        if let (Some(route), Some(ticket)) = (route, service_continuation::continuing_service_ticket()) {
+            trace_external_wait_retainer(&channel, route, ticket);
+        }
+    }
     channel.caps.entry_file_wait = channel.caps.entry_file_wait.and_then(|owner| {
         if !channel.caps.nested_acknowledged_wait_yield { return None; }
         owner.bind(parent.as_ref()?, route?, channel.reply_cap)

@@ -1,19 +1,25 @@
+use syn::parse::Parser;
 use syn::visit::Visit;
 
 #[test]
-fn terminal_receipt_uses_the_hex_printers_single_prefix() {
+fn terminal_receipt_uses_one_fixed_width_hex_prefix_in_the_exact_line_writer() {
     let source = include_str!(
         "../../../../components/ntos-executive/src/process_terminal_receipt.rs"
     );
     let file = syn::parse_file(source).unwrap();
-    struct Labels(Vec<Vec<u8>>);
+    struct Labels(Vec<String>);
     impl<'ast> Visit<'ast> for Labels {
         fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
-            if matches!(&*call.func, syn::Expr::Path(path) if path.path.is_ident("print_str")) {
-                if let Some(syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::ByteStr(label), ..
-                })) = call.args.first() {
-                    self.0.push(label.value());
+            if matches!(&*call.func, syn::Expr::Path(path)
+                if path.path.segments.last().is_some_and(|name| name.ident == "print_exact_line"))
+            {
+                if let Some(syn::Expr::Macro(format)) = call.args.first() {
+                    assert!(format.mac.path.is_ident("format_args"));
+                    let args = syn::punctuated::Punctuated::<syn::Expr, syn::Token![,]>::parse_terminated
+                        .parse2(format.mac.tokens.clone()).unwrap();
+                    if let Some(syn::Expr::Lit(syn::ExprLit { lit: syn::Lit::Str(label), .. })) = args.first() {
+                        self.0.push(label.value());
+                    }
                 }
             }
             syn::visit::visit_expr_call(self, call);
@@ -21,9 +27,15 @@ fn terminal_receipt_uses_the_hex_printers_single_prefix() {
     }
     let mut labels = Labels(Vec::new());
     labels.visit_file(&file);
-    assert!(labels.0.iter().any(|label| label == b" exit-status="),
-        "print_hex already emits 0x; the actual receipt must match the parser framing");
-    assert!(!labels.0.iter().any(|label| label == b" exit-status=0x"));
+    let labels: Vec<_> = labels.0.iter()
+        .filter(|label| label.starts_with("[process-terminal-committed] "))
+        .collect();
+    assert_eq!(labels.len(), 1, "one standalone authoritative terminal receipt");
+    let label = labels[0];
+    assert!(label.contains(" exit-status=0x{status:08x} signaled=1"),
+        "terminal status must match the parser's single prefix and eight-digit hexadecimal field");
+    assert_eq!(label.matches("exit-status=").count(), 1);
+    assert_eq!(label.matches("0x").count(), 1);
 }
 
 #[test]

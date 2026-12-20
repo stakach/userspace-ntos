@@ -289,7 +289,13 @@ mod spawn_hosts {
     }}}
 }
 use crate::spawn_hosts::shared_ingress::owner::runtime;
-mod service_continuation { pub fn continuing_service() -> bool { false } }
+mod service_continuation {
+    pub fn continuing_service() -> bool { false }
+    pub fn continuing_service_ticket() -> Option<super::NestedRestoreTicket> { None }
+}
+fn trace_external_wait_retainer(_: &PumpChannel, _: PeerRoute, _: NestedRestoreTicket) {
+    panic!("this EntryParent fixture has no external continuing service");
+}
 mod writable_fs { pub mod volume_owner { pub fn owns_volume() -> bool { false } } }
 struct PumpReceiveScope;
 impl PumpReceiveScope { fn enclosed() -> bool { RECEIVE_DEPTH.with(|v| v.get() > 1) } }

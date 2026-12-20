@@ -112,6 +112,210 @@ fn retained_wal_files_and_checkpoint_images_escape_transient_request_scope() {
 }
 
 #[test]
+fn persistence_busy_holder_receipt_is_only_on_the_sampled_unadmitted_provider_retry() {
+    let source = include_str!("../../../components/ntos-executive/src/registry_mutation_work.rs");
+    for marker in ["fn trace_interface_retry(", "fn trace_existing_provider_retry("] {
+        let trace = source_block(source, marker);
+        let sample = trace.find("if !trace_interface_retry_at(count) { return; }").unwrap();
+        let receipt = trace.find("finish_provider_retry_receipt(")
+            .expect("both provider admissions must report storage Busy at their sampled boundary");
+        assert!(sample < receipt);
+        assert!(trace[receipt..].contains("admission.dispatch.dispatch()"));
+    }
+    let receipt = source_block(source, "fn finish_provider_retry_receipt(");
+    let predicate = receipt.find("let persistence_busy =").unwrap();
+    let holder = receipt.find("print_admit_holder(prepared)").unwrap();
+    assert!(predicate < holder);
+    assert!(receipt.contains("matches!(work.phase, Phase::Admit)"));
+    assert!(receipt.contains("matches!(substage, AdmitRetrySubstage::PersistenceAdmit)"));
+    assert!(receipt.contains("error == nt_status::NtStatus::DEVICE_BUSY.raw()"));
+    assert!(receipt.contains("matches!(&work.persistence.owner, PersistenceOwner::Unadmitted)"));
+    let capacity = include_str!("../../../components/ntos-executive/src/writable_fs/system_snapshot_capacity.rs");
+    let observation = source_block(capacity, "pub(crate) unsafe fn print_admit_holder(");
+    assert!(!observation.contains("addr_of_mut!"));
+    assert!(!observation.contains("begin_fold("));
+    assert!(!observation.contains("reserve_snapshot_replacement_by_path("));
+}
+
+#[test]
+fn actual_provider_retry_writers_sample_exact_interface_and_existing_busy_owner() {
+    // KVM 50568254094 reached InterfaceRegister id31, lane42/gen1/epoch1740,
+    // while the Existing writer already had a storage boundary receipt (#854).
+    // Execute both native writers, their sampling predicate and shared holder
+    // classifier. Replace only canonical row metadata and serial/holder sinks.
+    let source = include_str!("../../../components/ntos-executive/src/registry_mutation_work.rs");
+    let sample = source_block(source, "fn trace_interface_retry_at(");
+    let interface = source_block(source, "fn trace_interface_retry(");
+    let existing = source_block(source, "fn trace_existing_provider_retry(");
+    let boundary = source_block(source, "enum PersistenceAdmitBoundary {");
+    let label = source_block(source, "impl PersistenceAdmitBoundary {");
+    let substage = source_block(source, "enum AdmitRetrySubstage {");
+    let finish = if source.contains("fn finish_provider_retry_receipt(") {
+        source_block(source, "fn finish_provider_retry_receipt(")
+    } else { "" };
+    let fixture = format!(
+        "{RETRY_SUPPORT}\n#[derive(Clone, Copy, PartialEq, Eq)] {boundary}\n{label}\n\
+         #[derive(Clone, Copy)] {substage}\n{sample}\n{interface}\n{existing}\n{finish}\n{RETRY_CASES}");
+    let directory = std::env::temp_dir().join(format!("nt-provider-retry-owner-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _remove = Remove(directory.clone());
+    let input = directory.join("fixture.rs");
+    let binary = directory.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let built = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(built.status.success(), "provider retry fixture compile:\n{}", String::from_utf8_lossy(&built.stderr));
+    let ran = Command::new(binary).arg("--test-threads=1").output().unwrap();
+    assert!(ran.status.success(), "provider retry receipt:\n{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+}
+
+const RETRY_SUPPORT: &str = r#"
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
+static LAST_INTERFACE_RETRY_WORK_ID: AtomicU64 = AtomicU64::new(0);
+static LAST_INTERFACE_RETRY_PHASE: AtomicU64 = AtomicU64::new(0);
+static INTERFACE_RETRY_COUNT: AtomicU64 = AtomicU64::new(0);
+static LAST_EXISTING_RETRY_WORK_ID: AtomicU64 = AtomicU64::new(0);
+static LAST_EXISTING_RETRY_PHASE: AtomicU64 = AtomicU64::new(0);
+static EXISTING_RETRY_COUNT: AtomicU64 = AtomicU64::new(0);
+const RETRY_DELAY: u64 = 10_000_000;
+mod nt_status {
+    #[derive(Clone, Copy)] pub struct NtStatus(i32);
+    impl NtStatus {
+        pub const DEVICE_BUSY: Self = Self(0x8000_0011u32 as i32);
+        pub fn raw(self) -> i32 { self.0 }
+    }
+}
+mod nt_component_suspension {
+    #[derive(Clone, Copy)] pub struct Lane { pub index: u32, pub generation: u64 }
+    #[derive(Clone, Copy)] pub struct LaneDispatchIdentity { pub lane: Lane, pub epoch: u64 }
+    impl LaneDispatchIdentity {
+        pub fn lane(self) -> Lane { self.lane }
+        pub fn epoch(self) -> u64 { self.epoch }
+    }
+}
+#[derive(Clone, Copy)] struct Route(u64);
+impl Route { fn badge(self) -> u64 { self.0 } }
+#[derive(Clone, Copy)] struct Publication { route: Route, dispatch: nt_component_suspension::LaneDispatchIdentity }
+impl Publication {
+    fn route(self) -> Route { self.route }
+    fn dispatch(self) -> nt_component_suspension::LaneDispatchIdentity { self.dispatch }
+}
+struct Admission { dispatch: Publication, expected_generation: u64 }
+mod provider {
+    use super::*;
+    pub enum ProviderAdmission { InterfaceRegister(Admission), Existing(Admission) }
+    pub struct ProviderCaller { pub admission: ProviderAdmission }
+}
+enum Caller { Provider(provider::ProviderCaller), Hosted }
+enum Phase { Begin(Attempt), Prepare(Preparation), Admit, Complete }
+fn phase_name(phase: &Phase) -> &'static str {
+    match phase { Phase::Begin(_) => "begin", Phase::Prepare(_) => "prepare",
+        Phase::Admit => "admit", Phase::Complete => "complete" }
+}
+struct Attempt;
+impl Attempt {
+    fn server_nonce(&self) -> Option<u64> { None }
+    fn outcome_status(&self) -> Option<i32> { None }
+    fn is_acknowledged(&self) -> bool { false }
+}
+enum CmMutationPreparationPhase { Appending, Preparing, Allocating, Pulling, Prepared,
+    Cancelling, AcknowledgingCancellation, Cancelled, Taken }
+struct Preparation;
+impl Preparation {
+    fn phase(&self) -> CmMutationPreparationPhase { CmMutationPreparationPhase::Preparing }
+    fn uploaded_len(&self) -> usize { 0 }
+    fn collected_len(&self) -> usize { 0 }
+}
+enum PersistenceOwner { Unadmitted, CapacityOnly, NoStorage, Admitting { id: u64 },
+    BatchAdmissionPending {}, BatchSlot(()), Legacy(()), Wal(()) }
+struct Persistence { owner: PersistenceOwner, last_admit_boundary: PersistenceAdmitBoundary }
+impl Persistence {
+    fn admission_recheck_id(&self) -> Option<u64> {
+        if let PersistenceOwner::Admitting { id } = self.owner { Some(id) } else { None }
+    }
+}
+struct Work { id: u64, caller: Caller, phase: Phase, status: u32,
+    persistence: Persistence, prepared: Option<u64> }
+thread_local! { static OUTPUT: RefCell<String> = RefCell::new(String::new()); }
+fn print_str(bytes: &[u8]) { OUTPUT.with(|out| out.borrow_mut().push_str(std::str::from_utf8(bytes).unwrap())); }
+fn print_u64(value: u64) { print_str(value.to_string().as_bytes()); }
+fn print_hex_u64(value: u64) { print_str(format!("0x{value:016x}").as_bytes()); }
+fn output() -> String { OUTPUT.with(|out| std::mem::take(&mut *out.borrow_mut())) }
+mod writable_fs {
+    use super::*;
+    pub mod volume_owner { pub fn owns_volume() -> bool { false } }
+    pub mod system_snapshot_capacity {
+        pub unsafe fn print_admit_holder(prepared: &u64) { super::print_str(b"capacity-holder="); super::print_u64(*prepared); super::print_str(b"\n"); }
+    }
+    pub mod snapshot_storage { pub unsafe fn print_quiesce_header_owner() { super::print_str(b"header-holder\n"); } }
+    pub mod system_wal_batch_native { pub unsafe fn print_quiesce_owner() { super::print_str(b"batch-holder\n"); } }
+    pub unsafe fn print_quiesce_snapshot_owners() { print_str(b"snapshot-holder\n"); }
+}
+"#;
+const RETRY_CASES: &str = r#"
+fn work(interface: bool, id: u64) -> Work {
+    let admission = Admission { dispatch: Publication { route: Route(1152921504606847022),
+        dispatch: nt_component_suspension::LaneDispatchIdentity {
+            lane: nt_component_suspension::Lane { index: 42, generation: 1 }, epoch: 1740 } },
+        expected_generation: 31 };
+    Work { id, caller: Caller::Provider(provider::ProviderCaller { admission: if interface {
+        provider::ProviderAdmission::InterfaceRegister(admission)
+    } else { provider::ProviderAdmission::Existing(admission) } }),
+        phase: Phase::Admit, status: 0, persistence: Persistence {
+            owner: PersistenceOwner::Unadmitted, last_admit_boundary: PersistenceAdmitBoundary::BatchHoldsReserve },
+        prepared: Some(17) }
+}
+fn trace(work: &Work, error: i32, substage: AdmitRetrySubstage) {
+    trace_interface_retry(work, error, substage);
+    trace_existing_provider_retry(work, error, substage);
+}
+#[test]
+fn both_native_writers_sample_and_identify_the_exact_unadmitted_busy_owner() {
+    for interface in [true, false] {
+        let id = if interface { 31 } else { 33 };
+        let work = work(interface, id);
+        let busy = nt_status::NtStatus::DEVICE_BUSY.raw();
+        for count in 1..=4 {
+            trace(&work, busy, AdmitRetrySubstage::PersistenceAdmit);
+            let text = output();
+            if count == 3 {
+                assert!(text.is_empty(), "unsampled retry must not inspect or emit holder");
+                continue;
+            }
+            let prefix = if interface { "[registry-interface-retry]" } else { "[registry-existing-retry]" };
+            assert!(text.starts_with(&format!("{prefix} id={id} count={count} route=1152921504606847022")));
+            assert!(text.contains("persistence-boundary=batch-holds-reserve"), "{text}");
+            assert_eq!(text.matches("batch-holder").count(), 1, "{text}");
+            assert!(text.contains("dispatch=42/1/1740"), "{text}");
+        }
+    }
+}
+#[test]
+fn non_storage_busy_and_already_entered_rows_never_emit_holder() {
+    for interface in [true, false] {
+        let mut work = work(interface, if interface { 40 } else { 41 });
+        let busy = nt_status::NtStatus::DEVICE_BUSY.raw();
+        trace(&work, busy, AdmitRetrySubstage::ValidateStorage);
+        assert!(!output().contains("holder"));
+        trace(&work, -1, AdmitRetrySubstage::PersistenceAdmit);
+        assert!(!output().contains("holder"));
+        work.persistence.owner = PersistenceOwner::Admitting { id: 2 };
+        work.id += 10;
+        trace(&work, busy, AdmitRetrySubstage::PersistenceAdmit);
+        assert!(!output().contains("holder"));
+        work.phase = Phase::Complete;
+        work.persistence.owner = PersistenceOwner::Unadmitted;
+        trace(&work, busy, AdmitRetrySubstage::PersistenceAdmit);
+        assert!(!output().contains("holder"));
+    }
+}
+"#;
+
+#[test]
 fn non_system_wal_fold_fences_new_system_capacity_admission_until_install() {
     let capacity = include_str!("../../../components/ntos-executive/src/writable_fs/system_snapshot_capacity.rs");
     let fold = include_str!("../../../components/ntos-executive/src/writable_fs/system_wal_fold.rs");
@@ -306,6 +510,7 @@ fn cm_persistence_owner_retains_refused_release_for_exact_retry() {
         use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
         static LIVE_CONFIG_MANAGER_SYSTEM_GENERATION: AtomicU64 = AtomicU64::new(0);
         static ACTIVE_BATCH: AtomicBool = AtomicBool::new(false);
+        static HELD_BATCH: AtomicBool = AtomicBool::new(false);
         #[derive(Clone, Copy, PartialEq, Eq)] struct SystemHiveMutationStorageBinding(u8);
         struct PreparedSystemHiveMutation(SystemHiveMutationStorageBinding);
         impl PreparedSystemHiveMutation {
@@ -348,22 +553,39 @@ fn cm_persistence_owner_retains_refused_release_for_exact_retry() {
             }
         }
         mod fs_loader {
-            pub fn exec_fs_mount_identity() -> Option<crate::nt_memory_manager::SectionMountId> { None }
+            use super::*;
+            pub static ROUTE: AtomicUsize = AtomicUsize::new(0);
+            pub fn exec_fs_mount_identity() -> Option<crate::nt_memory_manager::SectionMountId> {
+                (ROUTE.load(Ordering::Relaxed) != 0).then_some(crate::nt_memory_manager::SectionMountId)
+            }
             pub fn exec_block_route_kind(_: crate::nt_memory_manager::SectionMountId)
-                -> Option<crate::nt_fs::BlockSourceKind> { None }
+                -> Option<crate::nt_fs::BlockSourceKind> {
+                match ROUTE.load(Ordering::Relaxed) {
+                    1 => Some(crate::nt_fs::BlockSourceKind::Draining),
+                    2 => Some(crate::nt_fs::BlockSourceKind::Native),
+                    _ => None,
+                }
+            }
         }
         mod writable_fs {
             use super::*;
-            pub fn ensure_mounted() -> Result<(), u32> { Ok(()) }
+            pub static MOUNT_BUSY: AtomicBool = AtomicBool::new(false);
+            pub fn ensure_mounted() -> Result<(), u32> {
+                if MOUNT_BUSY.load(Ordering::Relaxed) { Err(nt_status::NtStatus::DEVICE_BUSY.raw()) }
+                else { Ok(()) }
+            }
             pub fn block_uncertain_snapshot_reserve() {}
             pub static LEGACY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
             pub static CAPACITY_FULL: AtomicBool = AtomicBool::new(false);
+            pub static CAPACITY_BUSY: AtomicBool = AtomicBool::new(false);
             pub static CAPACITY_CHECKS: AtomicUsize = AtomicUsize::new(0);
             pub mod system_snapshot_capacity {
                 use super::*;
                 pub unsafe fn admit(prepared: &PreparedSystemHiveMutation) -> Result<bool, u32> {
                     CAPACITY_CHECKS.fetch_add(1, Ordering::Relaxed);
-                    if CAPACITY_FULL.load(Ordering::Relaxed) {
+                    if CAPACITY_BUSY.load(Ordering::Relaxed) {
+                        Err(nt_status::NtStatus::DEVICE_BUSY.raw())
+                    } else if CAPACITY_FULL.load(Ordering::Relaxed) {
                         Err(nt_fs::STATUS_DISK_FULL)
                     } else {
                         Ok(prepared.0.0 != 9)
@@ -404,10 +626,14 @@ fn cm_persistence_owner_retains_refused_release_for_exact_retry() {
                     let _ = (token, pair);
                     Ok(())
                 }
-                pub fn begin_wal_continuation_recheck() -> Result<u64, u32> { Ok(1) }
+                pub static RECHECK_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                pub fn begin_wal_continuation_recheck() -> Result<u64, u32> {
+                    if RECHECK_BUSY.load(Ordering::Relaxed) { Err(crate::nt_status::NtStatus::DEVICE_BUSY.raw()) }
+                    else { Ok(1) }
+                }
             }
             pub mod native_snapshot_io {
-                pub fn admission_busy(_: u32) -> bool { false }
+                pub fn admission_busy(status: u32) -> bool { status == crate::nt_status::NtStatus::DEVICE_BUSY.raw() }
             }
             pub mod registry_journal {
                 use super::*;
@@ -478,6 +704,7 @@ fn cm_persistence_owner_retains_refused_release_for_exact_retry() {
                 }
                 pub unsafe fn holds_reserve() -> bool {
                     super::super::ACTIVE_BATCH.load(std::sync::atomic::Ordering::Relaxed)
+                        || super::super::HELD_BATCH.load(std::sync::atomic::Ordering::Relaxed)
                 }
                 pub unsafe fn reserve(_: u64, _: &PreparedSystemHiveMutation, bytes: Vec<u8>)
                     -> Result<BatchReservation, (nt_fs::SystemWalBatchError, Vec<u8>)> {
@@ -598,6 +825,50 @@ fn cm_persistence_owner_retains_refused_release_for_exact_retry() {
             full.abort_after_receipt(abort).unwrap();
             full.release_rolled_back(SystemHiveMutationAbortAcknowledgement(abort)).unwrap();
             CAPACITY_FULL.store(false, Ordering::Release);
+
+            // The same unadmitted mutation may be refused at several boundaries. Its raw
+            // status and semantic owner do not change, but the sampled diagnostic must name
+            // the actual boundary from this attempt, never infer it from DEVICE_BUSY alone.
+            let mut refused = MutationPersistence::new();
+            let busy = nt_status::NtStatus::DEVICE_BUSY.raw();
+            writable_fs::MOUNT_BUSY.store(true, Ordering::Release);
+            let checks = CAPACITY_CHECKS.load(Ordering::Acquire);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::EnsureMounted);
+            assert_eq!(CAPACITY_CHECKS.load(Ordering::Acquire), checks);
+            assert!(refused.binding.is_none());
+            assert!(!refused.has_journal());
+            writable_fs::MOUNT_BUSY.store(false, Ordering::Release);
+
+            writable_fs::CAPACITY_BUSY.store(true, Ordering::Release);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::SnapshotCapacity);
+            assert!(refused.binding.is_none());
+            assert!(matches!(&refused.owner, PersistenceOwner::Unadmitted));
+            writable_fs::CAPACITY_BUSY.store(false, Ordering::Release);
+
+            HELD_BATCH.store(true, Ordering::Release);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::BatchHoldsReserve);
+            assert!(matches!(&refused.owner, PersistenceOwner::Unadmitted));
+            assert!(refused.binding == Some(prepared.storage_binding()));
+            HELD_BATCH.store(false, Ordering::Release);
+
+            fs_loader::ROUTE.store(1, Ordering::Release);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::MountDraining);
+            assert!(matches!(&refused.owner, PersistenceOwner::Unadmitted));
+
+            fs_loader::ROUTE.store(2, Ordering::Release);
+            writable_fs::snapshot_storage::RECHECK_BUSY.store(true, Ordering::Release);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::NativeRecheckBegin);
+            assert!(matches!(&refused.owner, PersistenceOwner::Unadmitted));
+            assert!(refused.commit_receipt.is_none());
+            writable_fs::snapshot_storage::RECHECK_BUSY.store(false, Ordering::Release);
+            assert_eq!(refused.admit(&prepared, vec![11]), Err(busy));
+            assert_eq!(refused.last_admit_boundary, PersistenceAdmitBoundary::NativeRecheckBegin);
+            assert!(refused.admitting(), "an entered recheck is distinct from unadmitted Busy");
         } }
     "#;
     let directory = std::env::temp_dir().join(format!(

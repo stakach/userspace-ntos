@@ -858,23 +858,11 @@ impl CapturedWork {
                     break;
                 }
                 mouse_trace = true;
-                print_str(b"[win32k-mouse-read] sequence=");
-                print_u64(sequence + 1);
-                print_str(b" token=");
-                print_u64(self.token);
-                print_str(b" file=");
-                print_u64(self.file.file_id());
-                print_str(b" device=");
-                print_u64(self.file.device_id());
-                print_str(b" index=");
-                print_u64(record.record_index as u64);
-                print_str(b" count=");
-                print_u64(record.record_count as u64);
-                print_str(b" flags=");
-                print_hex(record.flags as u32);
-                print_str(b" buttons=");
-                print_hex(record.buttons as u32);
-                print_str(b"\n");
+                crate::serial_records::print_exact_line(format_args!(
+                    "[win32k-mouse-read] sequence={} token={} file={} device={} index={} count={} flags=0x{:08x} buttons=0x{:08x}",
+                    sequence + 1, self.token, self.file.file_id(), self.file.device_id(),
+                    record.record_index, record.record_count, record.flags as u32, record.buttons as u32,
+                ));
             }
         }
         let input_trace = input_record.and_then(|(code, flags)| {
