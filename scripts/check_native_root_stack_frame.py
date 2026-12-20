@@ -90,6 +90,7 @@ SERVICE_LOOP_FUNCTIONS = (
     "::<ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions"
     "::{closure#0}>",
     "<ntos_executive::ExecNtHandler>::nt_privilege_check",
+    "ntos_executive::service_sec_image::loop_syscall::syscall",
     "ntos_executive::service_sec_image::pending_start_driver_load_redrive_all",
     "ntos_executive::service_sec_image::redrive_start_load_transfer",
     "ntos_executive::service_sec_image::redrive_start_load_consuming",
