@@ -593,15 +593,39 @@ fn a_due_owner_publication_moves_only_its_due_identity() {
     let mut guard = DueOwnerGuard::new();
     let sector = (Some(900), 25);
     let future = (Some(1_200), 71);
-    assert_eq!(guard.select_with_publication(1_000, &[sector], None), Some((900, 25)));
-    assert_eq!(guard.select_with_publication(1_000, &[sector, future], Some((71, 1))), Some((1_200, 71)));
-    assert_eq!(guard.select_with_publication(1_000, &[sector, future], Some((71, 2))), Some((1_200, 71)),
-        "a new future publication does not rearm an unchanged due sector");
-    assert_eq!(guard.select_with_publication(1_200, &[sector, future], Some((71, 2))), Some((900, 25)));
-    assert_eq!(guard.select_with_publication(1_200, &[sector, future], Some((71, 2))), None);
-    assert_eq!(guard.select_with_publication(1_200, &[sector, future], Some((71, 3))), Some((900, 25)));
-    assert_eq!(guard.select_with_publication(1_200, &[sector, future], Some((71, 3))), None);
-    assert_eq!(guard.select_with_publication(1_200, &[(None, 71)], Some((71, 4))), None);
+    assert_eq!(
+        guard.select_with_publication(1_000, &[sector], None),
+        Some((900, 25))
+    );
+    assert_eq!(
+        guard.select_with_publication(1_000, &[sector, future], Some((71, 1))),
+        Some((1_200, 71))
+    );
+    assert_eq!(
+        guard.select_with_publication(1_000, &[sector, future], Some((71, 2))),
+        Some((1_200, 71)),
+        "a new future publication does not rearm an unchanged due sector"
+    );
+    assert_eq!(
+        guard.select_with_publication(1_200, &[sector, future], Some((71, 2))),
+        Some((900, 25))
+    );
+    assert_eq!(
+        guard.select_with_publication(1_200, &[sector, future], Some((71, 2))),
+        None
+    );
+    assert_eq!(
+        guard.select_with_publication(1_200, &[sector, future], Some((71, 3))),
+        Some((900, 25))
+    );
+    assert_eq!(
+        guard.select_with_publication(1_200, &[sector, future], Some((71, 3))),
+        None
+    );
+    assert_eq!(
+        guard.select_with_publication(1_200, &[(None, 71)], Some((71, 4))),
+        None
+    );
 }
 
 /// #652: a CONNECT pump yielded a child its nested step could not run (`NoReady`): no retained

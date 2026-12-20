@@ -69,12 +69,16 @@ impl CoalescedRetryWake {
     /// The same unnotified publication's deadline and identity, captured together.
     /// A parked root can distinguish a replacement at an unchanged timestamp.
     pub fn pending_publication(&self, has_work: bool) -> Option<(u64, u64)> {
-        if !has_work { return None; }
+        if !has_work {
+            return None;
+        }
         let _writer = self.writer();
-        (!self.notified.load(Ordering::Acquire)).then(|| (
-            self.deadline.load(Ordering::Acquire),
-            self.publication.load(Ordering::Acquire),
-        ))
+        (!self.notified.load(Ordering::Acquire)).then(|| {
+            (
+                self.deadline.load(Ordering::Acquire),
+                self.publication.load(Ordering::Acquire),
+            )
+        })
     }
 
     /// Readiness for an independent outer owner. Timer notification suppresses another IRQ,

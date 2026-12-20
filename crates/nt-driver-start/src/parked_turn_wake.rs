@@ -482,13 +482,15 @@ impl DueOwnerGuard {
         let due = armed().filter(|&(deadline, _)| deadline <= now).fold(
             None,
             |identity: Option<u64>, (deadline, source)| {
-                let hash = [deadline, source].into_iter().fold(
-                    identity.unwrap_or(0xcbf2_9ce4_8422_2325),
-                    |hash, word| (hash ^ word).wrapping_mul(0x100_0000_01b3),
-                );
+                let hash = [deadline, source]
+                    .into_iter()
+                    .fold(identity.unwrap_or(0xcbf2_9ce4_8422_2325), |hash, word| {
+                        (hash ^ word).wrapping_mul(0x100_0000_01b3)
+                    });
                 Some(match publication {
-                    Some((owner_source, epoch)) if owner_source == source =>
-                        (hash ^ epoch).wrapping_mul(0x100_0000_01b3),
+                    Some((owner_source, epoch)) if owner_source == source => {
+                        (hash ^ epoch).wrapping_mul(0x100_0000_01b3)
+                    }
                     _ => hash,
                 })
             },
