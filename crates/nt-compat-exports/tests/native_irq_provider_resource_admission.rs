@@ -19,10 +19,20 @@ fn private_provider_import_admission_precedes_marshal_and_projection() {
     let admission = between(prepare, "let dependent_binding = match irq_resources", "let mut marshal_state = match prepare_provider_export_marshal(");
     let projection = between(prepare, "let _device_dispatch_context =", "let image_frames =");
     let resource_binding = between(DRIVER, "fn hosted_resource_binding_by_device_id(", "fn hosted_device_binding_by_device_object(");
-    let fixture = format!("{SUPPORT}\n{resource_binding}\n\
+    let clear = between(DRIVER, "unsafe fn prepare_hosted_dpc_resource_projection(", "unsafe fn queue_hosted_driver_dpc(");
+    let dma = between(DRIVER, "unsafe fn project_provider_dma_state(", "unsafe fn project_provider_resource_state(");
+    // Synthetic offsets identify each real field written by the extracted clear. The
+    // write sink below records destinations and values instead of dereferencing guest memory.
+    let offsets = [clear, dma].into_iter().flat_map(|source| source.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_'))
+        .filter(|word| word.starts_with("SH_"))
+        .chain(["SH_DMA_REQUESTED_LEN", "SH_DMA_ALLOCATED_VA", "SH_DMA_ALLOCATED_LOGICAL", "SH_DMA_FREED_LOGICAL"])
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter().enumerate().map(|(index, name)| format!("const {name}: u64 = {};\n", index * 8))
+        .collect::<String>();
+    let fixture = format!("{SUPPORT}\n{offsets}\n{resource_binding}\n{clear}\n{dma}\n\
         unsafe fn prepare(irq_resources: Option<Resources>, resource_required: bool) -> Result<(), ProviderExportService> {{\n\
         let dependent_index = 1; let dependent_shared = 0x2000; let provider_shared = 0x4000; let provider_cnode = 5;\n\
-        let singleton = Singleton {{ provider: 0 }}; let provider_publication_cookie = 17; let provider_export_rva = 0x500;\n\
+        let singleton = Singleton {{ provider: 0, instance: 2 }}; let provider_publication_cookie = 17; let provider_export_rva = 0x500;\n\
         {admission}\nPREPARES += 1; let marshal_state = MarshalState {{ resource_projection_required: resource_required }};\n\
         {projection}\nOk(())\n}}\n{CASES}");
     let dir = std::env::temp_dir().join(format!("nt-irq-provider-resource-admission-{}", std::process::id()));
@@ -58,11 +68,47 @@ struct HostedDeviceBinding { device_id: u64, instance: usize, pdo_object: u64 }
 const RESOURCE_BINDING: HostedDeviceBinding = HostedDeviceBinding { device_id: 9, instance: 1, pdo_object: 0x100 };
 const SCALAR_BINDING: HostedDeviceBinding = HostedDeviceBinding { pdo_object: 0, ..RESOURCE_BINDING };
 #[derive(Clone, Copy)] struct Resources { binding: Option<HostedDeviceBinding>, target_owns_transaction: bool }
-#[derive(Debug, PartialEq, Eq)] enum ProviderExportService { Replied(u64) }
-struct Singleton { provider: u32 }
+#[derive(Debug, PartialEq, Eq)] enum ProviderExportService { Replied(u64), Fenced }
+struct Singleton { provider: u32, instance: usize }
 struct MarshalState { resource_projection_required: bool }
-struct Status;
+#[derive(Debug)] struct Status;
 impl Status { fn raw(&self) -> i32 { STATUS_INVALID_DEVICE_REQUEST } }
+mod nt_status {
+    pub(super) type NtStatus = super::Status;
+}
+impl Status { const DEVICE_NOT_CONNECTED: Self = Self; }
+#[derive(Clone, Copy)] struct HostedDpcResourceIdentity;
+const HOSTED_INTERFACE_TYPE_INTERNAL: u32 = 0;
+static mut CLEAR_FAILS: bool = false;
+static mut CLEAR_ATTEMPTS: usize = 0;
+static mut ADDRESS_CLEARS: usize = 0;
+static mut WRITES: usize = 0;
+static mut DMA_FIELDS_CLEARED: u8 = 0;
+unsafe fn provider_dma_allocation_records_valid(_: HostedDeviceBinding, _: u64) -> Result<(), Status> {
+    panic!("resource-free import must not access canonical DMA allocation records")
+}
+unsafe fn hosted_dpc_binding_for_resource(_: HostedDpcResourceIdentity, _: usize) -> Option<HostedDeviceBinding> {
+    panic!("resource-free import must not resolve a DPC device")
+}
+unsafe fn restore_hosted_device_resource_state(_: HostedDeviceBinding, _: u64, _: u64, _: bool) -> Result<(), Status> {
+    panic!("resource-free import must not restore a device")
+}
+unsafe fn clear_hosted_io_port_caps(cnode: u64) -> Result<(), Status> {
+    assert_eq!(cnode, 5); CLEAR_ATTEMPTS += 1;
+    if CLEAR_FAILS { Err(Status) } else { Ok(()) }
+}
+unsafe fn clear_shared_address_resources(sh: u64) {
+    assert_eq!(sh, 0x4000); ADDRESS_CLEARS += 1;
+}
+unsafe fn write_volatile<T: Into<u64>>(ptr: *mut T, value: T) {
+    assert!((0x4000..0x5000).contains(&(ptr as u64)));
+    assert_eq!(value.into(), 0);
+    WRITES += 1;
+    for (bit, offset) in [SH_DMA_REQUESTED_LEN, SH_DMA_ALLOCATED_VA, SH_DMA_ALLOCATED_LOGICAL, SH_DMA_FREED_LOGICAL].into_iter().enumerate() {
+        if ptr as u64 == 0x4000 + offset { DMA_FIELDS_CLEARED |= 1 << bit; }
+    }
+}
+unsafe fn clear_counts() -> (usize, usize, usize) { (CLEAR_ATTEMPTS, ADDRESS_CLEARS, WRITES) }
 static mut CANONICAL: Option<HostedDeviceBinding> = None;
 static mut RESOURCE_ROW: bool = false;
 static mut AMBIENT: Option<HostedDeviceBinding> = None;
@@ -103,6 +149,7 @@ unsafe fn abort_provider_export_marshal_before_dispatch(_: &MarshalState) { ABOR
 unsafe fn reset(canonical: Option<HostedDeviceBinding>, row: bool, ambient: Option<HostedDeviceBinding>) {
     CANONICAL = canonical; RESOURCE_ROW = row; AMBIENT = ambient;
     PREPARES = 0; GUARDS = 0; PROJECTS = 0; ABORTS = 0;
+    CLEAR_FAILS = false; CLEAR_ATTEMPTS = 0; ADDRESS_CLEARS = 0; WRITES = 0; DMA_FIELDS_CLEARED = 0;
 }
 unsafe fn counts() -> (usize, usize, usize, usize) { (PREPARES, GUARDS, PROJECTS, ABORTS) }
 fn irq(binding: Option<HostedDeviceBinding>, fresh: bool) -> Option<Resources> {
@@ -127,6 +174,7 @@ fn required_resource_effect_cannot_enter_without_resource_row() {
         reset(Some(SCALAR_BINDING), false, None);
         assert_eq!(prepare(irq(Some(SCALAR_BINDING), true), true), failure(STATUS_INVALID_DEVICE_REQUEST));
         assert_eq!(counts(), (1, 0, 0, 1));
+        assert_eq!(clear_counts(), (0, 0, 0));
     }
 }
 #[test]
@@ -138,11 +186,16 @@ fn reused_physical_bank_refuses_resource_projection_before_marshal() {
     }
 }
 #[test]
-fn scalar_import_can_use_depth_local_marshal_in_reused_bank() {
+fn resource_free_reused_bank_refuses_unproved_physical_isolation() {
     unsafe {
-        reset(Some(SCALAR_BINDING), false, None);
-        assert_eq!(prepare(irq(Some(SCALAR_BINDING), false), false), Ok(()));
-        assert_eq!(counts(), (1, 0, 0, 0));
+        // A depth-local marshal window is insufficient: the entered parent still owns
+        // mutable common resource/DMA fields and may own physical port capabilities.
+        for binding in [Some(SCALAR_BINDING), None] {
+            reset(Some(SCALAR_BINDING), false, None);
+            assert_eq!(prepare(irq(binding, false), false), failure(STATUS_POSSIBLE_DEADLOCK));
+            assert_eq!(counts(), (0, 0, 0, 0));
+            assert_eq!(clear_counts(), (0, 0, 0));
+        }
     }
 }
 #[test]
@@ -167,6 +220,7 @@ fn fresh_exact_resource_bank_preserves_projection() {
         reset(Some(RESOURCE_BINDING), true, None);
         assert_eq!(prepare(irq(Some(RESOURCE_BINDING), true), true), Ok(()));
         assert_eq!(counts(), (1, 2, 1, 0));
+        assert_eq!(clear_counts(), (0, 0, 0));
     }
 }
 #[test]
@@ -175,6 +229,29 @@ fn ordinary_resource_bearing_primary_export_keeps_projection() {
         reset(Some(RESOURCE_BINDING), true, Some(RESOURCE_BINDING));
         assert_eq!(prepare(None, true), Ok(()));
         assert_eq!(counts(), (1, 1, 1, 0));
+        assert_eq!(clear_counts(), (0, 0, 0));
+    }
+}
+#[test]
+fn fresh_resource_free_bank_clears_prior_device_before_entry() {
+    unsafe {
+        reset(Some(SCALAR_BINDING), false, None);
+        assert_eq!(prepare(irq(Some(SCALAR_BINDING), true), false), Ok(()));
+        assert_eq!(counts(), (1, 0, 0, 0));
+        let (caps, addresses, writes) = clear_counts();
+        assert_eq!((caps, addresses), (1, 1));
+        assert!(writes >= 30, "fresh bank must clear device and transient DMA request/result fields");
+        assert_eq!(DMA_FIELDS_CLEARED, 0b1111);
+    }
+}
+#[test]
+fn uncertain_physical_clear_fences_and_aborts_unentered_marshal() {
+    unsafe {
+        reset(Some(SCALAR_BINDING), false, None);
+        CLEAR_FAILS = true;
+        assert_eq!(prepare(irq(Some(SCALAR_BINDING), true), false), Err(ProviderExportService::Fenced));
+        assert_eq!(counts(), (1, 0, 0, 1));
+        assert_eq!(clear_counts(), (1, 0, 0));
     }
 }
 #[test]
