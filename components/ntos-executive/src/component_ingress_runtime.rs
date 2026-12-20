@@ -32,7 +32,7 @@ pub(crate) use services::{
     resume_acknowledged_retained_services, resume_service, resume_service_exact,
     retained_service_resume_ready, retained_service_cancelled,
     parked_service_wait_identity, prepare_direct_service_reply, primary_dispatch_acknowledged_wait,
-    acknowledged_service_wait_identity,
+    acknowledged_service_wait_identity, autonomous_acknowledged_wait_identity,
     primary_dispatch_parked, service_wait_census,
     service_wait_resume_ready_exact,
     service_wait_resumed_for_receive_exact,
@@ -259,6 +259,8 @@ pub(crate) fn lane_receives() -> u64 {
     LANE_RECEIVES.load(core::sync::atomic::Ordering::Relaxed)
 }
 static mut NATIVE_PEERS: Vec<NativePeer> = Vec::new();
+// Root-serialized scheduling cursor only; the exact route includes its generation.
+static mut LAST_AUTONOMOUS_ATTEMPT: Option<PeerRoute> = None;
 static mut INITIAL_REPLIES: Vec<Option<ComponentIngress<ReceivedMessage>>> = Vec::new();
 
 #[derive(Clone, Copy, Debug)]
@@ -1352,8 +1354,7 @@ pub(crate) unsafe fn service_autonomous() -> Result<bool, Error> {
     let Some(route) = next_autonomous()? else {
         return Ok(false);
     };
-    crate::spawn_hosts::shared_pump::service_autonomous(route)?;
-    Ok(true)
+    crate::spawn_hosts::shared_pump::service_autonomous(route)
 }
 
 pub(crate) unsafe fn dispatch(route: PeerRoute) -> Result<LaneDispatchIdentity, Error> {
@@ -1414,8 +1415,20 @@ pub(crate) unsafe fn stored_current_message(route: PeerRoute) -> Result<Received
         .map_err(|_| Error::Receive)
 }
 
+/// Record the candidate once its service attempt begins. Certified refusals must also
+/// advance the selection cursor so another locally eligible peer can be tried.
+pub(crate) unsafe fn note_autonomous_attempt(route: PeerRoute) {
+    LAST_AUTONOMOUS_ATTEMPT = Some(route);
+}
+
 pub(crate) unsafe fn next_autonomous() -> Result<Option<PeerRoute>, Error> {
-    for row in &*core::ptr::addr_of!(NATIVE_PEERS) {
+    let peers = &*core::ptr::addr_of!(NATIVE_PEERS);
+    let start = LAST_AUTONOMOUS_ATTEMPT
+        .and_then(|route| peers.iter().position(|row| row.route == Some(route)))
+        .map_or(0, |index| index + 1);
+    // Keep this observation read-only. A retired route falls back to the start, and a
+    // surviving sole peer is still eligible on its next service turn.
+    for row in peers[start..].iter().chain(&peers[..start]) {
         if row.quarantined || !row.admission_fence.allows_admission()
             || !matches!(row.physical.kind, PhysicalSourceKind::SystemThread { .. })
         {
@@ -1424,8 +1437,18 @@ pub(crate) unsafe fn next_autonomous() -> Result<Option<PeerRoute>, Error> {
         let Some(route) = row.route else {
             continue;
         };
-        if next_message(route)?.is_some() {
-            return Ok(Some(route));
+        if next_message(route)?.is_none() {
+            continue;
+        }
+        match local_admission_readiness(route)? {
+            Ok(()) => return Ok(Some(route)),
+            Err(nt_component_suspension::AdmissionRefusal::LaneNotIdle)
+                if matches!(autonomous_acknowledged_wait_identity(route), Ok(Some(_))) =>
+            {
+                // This Call can enter after its exact acknowledged predecessor retires.
+                return Ok(Some(route));
+            }
+            Err(_) => {}
         }
     }
     Ok(None)

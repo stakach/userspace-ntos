@@ -1563,16 +1563,18 @@ pub(super) unsafe fn receive(
                         trace_ps_create_event(b"autonomous-message", sender, reply, info);
                     }
                     trace_ps_create_receive(ch, b"autonomous-found", Some(sender));
-                    {
+                    let progressed = {
                         let _stage = StageScope::enter(ch, Stage::AutonomousService);
                         service_autonomous(sender)
-                            .expect("autonomous failure retains its own source and parent scope");
-                    }
+                            .expect("autonomous failure retains its own source and parent scope")
+                    };
                     trace_ps_create_event(b"autonomous-return", sender, 0, 0);
                     trace_ps_create_receive(ch, b"autonomous-return", Some(sender));
-                    PS_CREATE_AFTER_AUTONOMOUS_TRACE.store(1, Ordering::Relaxed);
-                    PS_CREATE_AFTER_AUTONOMOUS_SELECT.store(0, Ordering::Relaxed);
-                    continue;
+                    if progressed {
+                        PS_CREATE_AFTER_AUTONOMOUS_TRACE.store(1, Ordering::Relaxed);
+                        PS_CREATE_AFTER_AUTONOMOUS_SELECT.store(0, Ordering::Relaxed);
+                        continue;
+                    }
                 }
                 Ok(None) => {}
                 Err(_) => {
@@ -1892,11 +1894,27 @@ pub(super) unsafe fn service_wait_yields(ch: &PumpChannel) -> bool {
     yields
 }
 
-pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<(), runtime::Error> {
+pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, runtime::Error> {
+    // A running autonomous lane (including an already-resumed wait) belongs to
+    // its current continuation. Do not park it to admit itself as a new Call.
+    if runtime::running_lane() == Some(route.identity().lane) {
+        return Ok(false);
+    }
+    runtime::note_autonomous_attempt(route);
     let mut parent = runtime::nested::park_current()?;
     let serviced = (|| {
-        runtime::resume_service(route)?;
-        runtime::admit(route)?;
+        let resumed = match runtime::autonomous_acknowledged_wait_identity(route)? {
+            Some((dispatch, reply, token)) =>
+                runtime::resume_service_exact(route, dispatch, reply, token)?,
+            None => false,
+        };
+        match runtime::admit_named(route) {
+            Ok(_) => {}
+            // The ledger certifies no entry. Leave the Call where it was retained,
+            // restore the exact parent, and report only actual predecessor progress.
+            Err(Some(_)) => return Ok(resumed),
+            Err(None) => return Err(runtime::Error::PhysicalIdentity),
+        }
         let channel = crate::driver_launch::autonomous_pump_channel(route)
             .ok_or(runtime::Error::PhysicalIdentity)?;
         let message = runtime::stored_current_message(route)?;
@@ -1926,27 +1944,32 @@ pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<(), runtime:
             && crate::service_sec_image::component_execution_lane_is_idle(route.identity().lane)
             || outcome.provider_wait_suspended
         {
-            Ok(())
+            Ok(true)
         } else {
             pump_wall_state_diag(&channel, outcome);
             Err(runtime::Error::Protocol)
         }
     })();
-    trace_ps_create_event(b"autonomous-serviced", route, 0, u64::from(serviced.is_ok()) << 12);
-    if serviced.is_err() {
-        autonomous_failure_diag(route, b"terminate/drain");
-        if !crate::driver_launch::terminate_failed_autonomous_service(route) {
-            autonomous_failure_diag(route, b"uncertain; parent retained");
-            return Err(runtime::Error::Retirement);
+    trace_ps_create_event(b"autonomous-serviced", route, 0,
+        u64::from(matches!(serviced, Ok(true))) << 12);
+    let progressed = match serviced {
+        Ok(progressed) => progressed,
+        Err(_) => {
+            autonomous_failure_diag(route, b"terminate/drain");
+            if !crate::driver_launch::terminate_failed_autonomous_service(route) {
+                autonomous_failure_diag(route, b"uncertain; parent retained");
+                return Err(runtime::Error::Retirement);
+            }
+            true
         }
-    }
+    };
     trace_ps_create_event(b"autonomous-restore-enter", route, 0, 0);
     if let Err(error) = runtime::nested::restore(&mut parent) {
         autonomous_failure_diag(route, b"parent restoration retained");
         return Err(error);
     }
     trace_ps_create_event(b"autonomous-restore-return", route, 0, 0);
-    Ok(())
+    Ok(progressed)
 }
 
 unsafe fn autonomous_failure_diag(route: PeerRoute, stage: &[u8]) {

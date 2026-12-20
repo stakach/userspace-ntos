@@ -1271,6 +1271,22 @@ pub(crate) unsafe fn acknowledged_service_wait_identity(
     Ok(Some((wait.reply, wait.token)))
 }
 
+/// Select only the acknowledged wait of the route's current autonomous dispatch.
+/// The enclosing lane may still be running here; the caller checks physical resume
+/// readiness after parking it. Resumed waits have their own retained retry owner.
+pub(crate) unsafe fn autonomous_acknowledged_wait_identity(
+    route: PeerRoute,
+) -> Result<Option<(LaneDispatchIdentity, u64, u64)>, Error> {
+    if !matches!(physical_source(route)?.kind, PhysicalSourceKind::SystemThread { .. }) {
+        return Err(Error::Protocol);
+    }
+    let Some(dispatch) = lanes().active_dispatch_identity(route.identity().lane)
+        .map_err(|_| Error::Admission)?
+    else { return Ok(None); };
+    Ok(acknowledged_service_wait_identity(route, dispatch)?
+        .map(|(reply, token)| (dispatch, reply, token)))
+}
+
 /// The route's lane is parked in its own current dispatch's service wait (#427). A waiter of a
 /// system thread or DPC on the same route is not.
 pub(crate) unsafe fn primary_dispatch_parked(route: PeerRoute) -> bool {
