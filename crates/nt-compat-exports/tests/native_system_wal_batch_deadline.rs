@@ -94,6 +94,8 @@ fn exact_batch_deadline_reaches_native_mounted_timer_selection() {
         "fn claimable_timer_work(",
         "fn batch_timer_slot_available(",
         "fn batch_timer_available(",
+        "pub(super) fn shared_timer_deadline(",
+        "pub(super) fn batch_timer_deadline(",
         "pub(super) fn next_deadline(",
         "pub(super) fn wake_due(",
         "pub(super) fn nested_ready(",
@@ -151,7 +153,8 @@ fn root_receive_uses_the_native_mounted_deadline() {
     let deadline = include_str!("../../../components/ntos-executive/src/timer_deadline.rs");
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive_arm.rs");
     let owners = source_block(deadline, "pub(super) unsafe fn owners(");
-    assert!(owners.contains("driver_launch::mounted_native_block_next_deadline(now.monotonic_100ns)"));
+    assert!(owners.contains("driver_launch::mounted_native_block_timer_deadline(now.monotonic_100ns)"));
+    assert!(owners.contains("driver_launch::system_wal_batch_timer_deadline(now.monotonic_100ns)"));
     let receive = source_block(receive, "pub(super) unsafe fn arm_root_receive(");
     assert!(receive.contains("ReceiveArm::Parked") && receive.contains("root_polled_owners(handler, now)"));
 }

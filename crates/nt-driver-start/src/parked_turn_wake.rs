@@ -462,6 +462,18 @@ impl DueOwnerGuard {
     /// The (deadline, source) a parked receive arms from `owners`, the registry's
     /// (next deadline, source) pairs at `now`, or `None` when it arms nothing.
     pub fn select(&mut self, now: u64, owners: &[(Option<u64>, u64)]) -> Option<(u64, u64)> {
+        self.select_with_publication(now, owners, None)
+    }
+
+    /// A root-polled owner may publish a replacement at the same deadline. Include
+    /// its publication in the due identity without changing the deadline or timer
+    /// source. A future or absent owner contributes no new due identity.
+    pub fn select_with_publication(
+        &mut self,
+        now: u64,
+        owners: &[(Option<u64>, u64)],
+        publication: Option<(u64, u64)>,
+    ) -> Option<(u64, u64)> {
         let armed = || {
             owners
                 .iter()
@@ -470,13 +482,15 @@ impl DueOwnerGuard {
         let due = armed().filter(|&(deadline, _)| deadline <= now).fold(
             None,
             |identity: Option<u64>, (deadline, source)| {
-                Some(
-                    [deadline, source]
-                        .into_iter()
-                        .fold(identity.unwrap_or(0xcbf2_9ce4_8422_2325), |hash, word| {
-                            (hash ^ word).wrapping_mul(0x100_0000_01b3)
-                        }),
-                )
+                let hash = [deadline, source].into_iter().fold(
+                    identity.unwrap_or(0xcbf2_9ce4_8422_2325),
+                    |hash, word| (hash ^ word).wrapping_mul(0x100_0000_01b3),
+                );
+                Some(match publication {
+                    Some((owner_source, epoch)) if owner_source == source =>
+                        (hash ^ epoch).wrapping_mul(0x100_0000_01b3),
+                    _ => hash,
+                })
             },
         );
         let fresh_due = due.is_some() && due != self.seen;

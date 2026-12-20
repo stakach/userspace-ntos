@@ -215,7 +215,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 18 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 20 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"

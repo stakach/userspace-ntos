@@ -968,14 +968,26 @@ pub(super) fn nested_ready() -> bool {
         || (batch_ready && batch::timer_due_for_outer(now))
 }
 
-pub(super) fn next_deadline(_now_100ns: u64) -> Option<u64> {
+pub(super) fn shared_timer_deadline(_now_100ns: u64) -> Option<u64> {
     let claimable = claimable_timer_work();
     if !claimable && crate::mounted_volume::mounted_sector_claimable() == Some(false) {
         if let Some(epoch) = WAKE_LATENCY.current_epoch() { WAKE_LATENCY.empty(epoch); }
     }
-    let shared = WAKE.next_deadline(claimable);
-    let batch = if batch_timer_available() { batch::timer_next_deadline() } else { None };
-    match (shared, batch) {
+    WAKE.next_deadline(claimable)
+}
+
+pub(super) fn batch_timer_deadline(_now_100ns: u64) -> Option<u64> {
+    if batch_timer_available() { batch::timer_next_deadline() } else { None }
+}
+
+pub(super) fn batch_timer_publication(now_100ns: u64) -> Option<u64> {
+    if batch_timer_available() { batch::timer_due_publication(now_100ns) } else { None }
+}
+
+// Other consumers use the earliest mounted deadline. Root-polled owners must keep
+// both rows so a parked guard cannot hide new batch demand behind an old due sector.
+pub(super) fn next_deadline(now_100ns: u64) -> Option<u64> {
+    match (shared_timer_deadline(now_100ns), batch_timer_deadline(now_100ns)) {
         (Some(shared), Some(batch)) => Some(shared.min(batch)),
         (Some(deadline), None) | (None, Some(deadline)) => Some(deadline),
         (None, None) => None,

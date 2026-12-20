@@ -18,7 +18,7 @@ fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
 
 #[test]
 fn mounted_sector_wake_keeps_one_deadline_until_a_service_attempt() {
-    let deadline = function_body(BLOCK, "pub(super) fn next_deadline(");
+    let deadline = function_body(BLOCK, "pub(super) fn shared_timer_deadline(");
     let publication = function_body(SERVICE, "pub(crate) fn request_mounted_native_timer_rearm()");
     let timer = function_body(MAIN, "unsafe fn timer_retry_wake_due(");
 
@@ -79,7 +79,7 @@ fn claimable_mounted_work_has_a_timer_source_without_incidental_irq() {
     }
 
     let timer = calls_in_function(TIMER, "owners");
-    assert!(timer.iter().any(|call| call.ends_with("driver_launch::mounted_native_block_next_deadline")),
+    assert!(timer.iter().any(|call| call.ends_with("driver_launch::mounted_native_block_timer_deadline")),
         "a claimable mounted CREATE/READ/overlay/directory needs a finite autonomous wake; \
          otherwise an idle root Receive can wait forever for an unrelated IRQ");
 }

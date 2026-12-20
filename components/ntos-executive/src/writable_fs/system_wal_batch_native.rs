@@ -131,6 +131,12 @@ pub(crate) fn timer_next_deadline() -> Option<u64> {
     BATCH_WAKE.next_deadline(timer_pending())
 }
 
+pub(crate) fn timer_due_publication(now: u64) -> Option<u64> {
+    BATCH_WAKE.pending_publication(timer_pending())
+        .filter(|&(deadline, _)| deadline <= now)
+        .map(|(_, publication)| publication)
+}
+
 pub(crate) fn timer_wake_due(now: u64) -> bool {
     BATCH_WAKE.wake_due(now, timer_pending())
 }

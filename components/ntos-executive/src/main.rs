@@ -3063,6 +3063,8 @@ const DELAY_TIMER_SOURCE_SECTION_EXTEND: u64 = 51;
 /// A kernel job's scheduler yield whose lane stayed held retries its parent restore (#333).
 const DELAY_TIMER_SOURCE_KERNEL_YIELD_RETRY: u64 = 52;
 const DELAY_TIMER_SOURCE_KERNEL_RESUMED_SOURCE: u64 = 70;
+/// The native SYSTEM WAL batch has an independent publication on the mounted timer.
+const DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH: u64 = 71;
 const DELAY_TIMER_SOURCE_ALPC_TIMEOUT: u64 = 53;
 /// A kept backend pump returned while a row's copy or ACK waited for it (#420).
 const DELAY_TIMER_SOURCE_COMPLETION_RETRY: u64 = 54;

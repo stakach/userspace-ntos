@@ -141,6 +141,20 @@ fn every_next_deadline_call_in_the_root_owners_is_registered() {
                 && (source[at..].as_ptr() as usize) < composite.as_ptr() as usize + composite.len();
             if file == "component_resume.rs" && inside_composite { continue; }
             let path = normalized(path);
+            if path == "driver_launch::mounted_native_block_next_deadline" {
+                // Diagnostics retain the combined observation, while the root registry
+                // owns its two exact candidate rows independently.
+                assert!(registry.contains("driver_launch::mounted_native_block_timer_deadline("));
+                assert!(registry.contains("driver_launch::system_wal_batch_timer_deadline("));
+                let driver = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+                let block = include_str!("../../../components/ntos-executive/src/mounted_native_block.rs");
+                let combined = body_of(driver, "pub(crate) fn mounted_native_block_next_deadline(");
+                assert!(combined.contains("mounted_native_block::next_deadline("));
+                let next = body_of(block, "pub(super) fn next_deadline(");
+                assert!(next.contains("shared_timer_deadline(") && next.contains("batch_timer_deadline("));
+                checked += 1;
+                continue;
+            }
             assert!(registry.contains(&format!("{path}(")),
                 "{file}: `{path}()` is read but not registered in `timer_deadline::owners`");
             checked += 1;

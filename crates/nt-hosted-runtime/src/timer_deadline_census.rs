@@ -21,9 +21,9 @@ pub struct TimerDeadlineCensus {
 }
 
 impl TimerDeadlineCensus {
-    /// Bucket 0 has no live deadline; 1..=70 preserve current executive source IDs.
+    /// Bucket 0 has no live deadline; 1..=71 preserve current executive source IDs.
     /// Invalid source 0 and unknown higher IDs share the bounded overflow bucket.
-    pub const SOURCE_LIMIT: usize = 70;
+    pub const SOURCE_LIMIT: usize = 71;
     pub const OVERFLOW: usize = Self::SOURCE_LIMIT + 1;
     pub const BUCKETS: usize = Self::OVERFLOW + 1;
 

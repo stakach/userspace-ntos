@@ -45,7 +45,7 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
 }
 
 /// How many owners the registry holds.
-pub(super) const OWNER_COUNT: usize = 67;
+pub(super) const OWNER_COUNT: usize = 68;
 
 /// The one registry of root-polled owners (#656): each owner's next deadline at this snapshot
 /// and the timer source it arms. The idle receive and every parked receive arm from it, so an
@@ -191,8 +191,12 @@ pub(super) unsafe fn owners(
             DELAY_TIMER_SOURCE_HOSTED_FILE_RETRY,
         ),
         (
-            driver_launch::mounted_native_block_next_deadline(now.monotonic_100ns),
+            driver_launch::mounted_native_block_timer_deadline(now.monotonic_100ns),
             DELAY_TIMER_SOURCE_MOUNTED_NATIVE_BLOCK,
+        ),
+        (
+            driver_launch::system_wal_batch_timer_deadline(now.monotonic_100ns),
+            DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH,
         ),
         (owner.component_resume, DELAY_TIMER_SOURCE_COMPONENT_RESUME),
         (owner.root_receive_restore, DELAY_TIMER_SOURCE_ROOT_RECEIVE_RESTORE_RETRY),
