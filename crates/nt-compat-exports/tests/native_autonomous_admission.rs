@@ -91,6 +91,9 @@ static mut PUMP_ENTRIES: usize = 0;
 static mut RESTORES: usize = 0;
 static mut PARKS: usize = 0;
 static mut ENTERED_FAILURE: bool = false;
+static mut REFUSED_ADMISSION: Option<(PeerRoute, u64)> = None;
+static mut ADMISSION_ATTEMPTS: Vec<PeerRoute> = Vec::new();
+static mut ADMISSION_REFUSALS: Vec<AdmissionRefusal> = Vec::new();
 static mut NATIVE_PEERS: Vec<NativePeer> = Vec::new();
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PhysicalSourceKind { SystemThread { id: u64 } }
@@ -187,10 +190,18 @@ const RUNTIME_SUPPORT: &str = r#"
     pub unsafe fn admit_named(route: PeerRoute) -> Result<LaneDispatchIdentity, Option<AdmissionRefusal>> {
         let state = owner();
         let old = lanes().binding(route.identity().lane).unwrap().reply_object;
+        (&mut *core::ptr::addr_of_mut!(ADMISSION_ATTEMPTS)).push(route);
         state.replacements.as_mut().unwrap().admit(state.receiver.as_mut().unwrap(), route,
             lanes(), state.peers.as_ref().unwrap(), 1, 2,
-            |_, reply| Ok::<_,u8>(if reply == old { ReplyBindingObservation::Free }
-                else { ReplyBindingObservation::BoundToTarget })).map_err(|e| Some(e.refusal()))
+            |_, reply| {
+                if REFUSED_ADMISSION == Some((route, reply)) { return Err(0xeeu8); }
+                Ok::<_,u8>(if reply == old { ReplyBindingObservation::Free }
+                    else { ReplyBindingObservation::BoundToTarget })
+            }).map_err(|e| {
+                let refusal = e.refusal();
+                (&mut *core::ptr::addr_of_mut!(ADMISSION_REFUSALS)).push(refusal);
+                Some(refusal)
+            })
     }
     pub unsafe fn stored_current_message(route: PeerRoute) -> Result<ReceivedMessage, Error> {
         let reply = current_reply(route)?;
@@ -250,6 +261,7 @@ unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
         replacements: Some(IngressReplyPool::new(20, 6).unwrap()), peers: Some(PeerRegistry::new(20, 2)) });
     LANES = Some(Lanes::new(3, 4));
     NATIVE_PEERS = Vec::new(); WAITS = Vec::new(); TERMINATIONS=0; PUMP_ENTRIES=0; RESTORES=0; PARKS=0; ENTERED_FAILURE=false;
+    REFUSED_ADMISSION = None; ADMISSION_ATTEMPTS = Vec::new(); ADMISSION_REFUSALS = Vec::new();
     let blocked = stage_route(10, 30);
     let other = stage_route(11, 31);
     for reply in [41,42,43] {
@@ -296,6 +308,64 @@ fn selector_skips_busy_lane_and_selects_second_retained_call() { unsafe {
     assert_eq!(runtime::local_admission_readiness(s.other), Ok(Ok(())));
     assert_eq!(runtime::next_autonomous().unwrap(), Some(s.other));
     assert_preserved(&s);
+} }
+#[test]
+fn physically_refused_first_idle_peer_does_not_starve_second_ready_peer() { unsafe {
+    let s = scenario(true, true);
+    // Retire the first peer's exact previous ACK so both Calls are locally admissible.
+    let mut parent = runtime::nested::park_current().unwrap();
+    assert!(runtime::resume_service_exact(s.blocked, s.old_dispatch, s.old_reply, 7).unwrap());
+    runtime::nested::restore(&mut parent).unwrap();
+    PARKS = 0; RESTORES = 0;
+    ADMISSION_ATTEMPTS = Vec::new(); ADMISSION_REFUSALS = Vec::new();
+    let blocked_lane = s.blocked.identity().lane;
+    let other_lane = s.other.identity().lane;
+    let canonical_reply = runtime::current_reply(s.blocked).unwrap();
+    let (other_reply, message) = runtime::next_message(s.other).unwrap().unwrap();
+    assert_eq!(message.word(0), Some(202));
+    // The live native query for the exact retained incoming Reply refuses repeatedly.
+    // Actual ReplyAdmissionError categorizes it, and the real pool never takes the Call.
+    REFUSED_ADMISSION = Some((s.blocked, s.next_reply));
+    for route in [s.blocked, s.other] {
+        assert_eq!(runtime::local_admission_readiness(route), Ok(Ok(())));
+    }
+    let pool_len = owner().replacements.as_ref().unwrap().len();
+    assert!(!runtime::service_autonomous().unwrap());
+    assert_eq!(&*core::ptr::addr_of!(ADMISSION_ATTEMPTS), &[s.blocked]);
+    assert_eq!(&*core::ptr::addr_of!(ADMISSION_REFUSALS), &[AdmissionRefusal::BindingQueryFailed]);
+    assert_eq!(owner().replacements.as_ref().unwrap().len(), pool_len);
+    assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES), (0,0,1,1));
+    assert_parent(&s);
+    assert_eq!(runtime::current_reply(s.blocked), Ok(canonical_reply));
+    assert_eq!(lanes().active_dispatch_identity(blocked_lane), Ok(None));
+    assert_eq!(runtime::next_message(s.blocked).unwrap().unwrap().0, s.next_reply);
+    assert_eq!(runtime::next_message(s.other).unwrap().unwrap().0, other_reply);
+
+    // The next bounded scheduler selection must reach the independent second Call.
+    let progressed = runtime::service_autonomous().unwrap();
+    assert!(progressed, "a certified physical refusal cannot monopolize autonomous selection");
+    assert_eq!(&*core::ptr::addr_of!(ADMISSION_ATTEMPTS), &[s.blocked, s.other]);
+    assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES), (0,1,2,2));
+    assert_parent(&s);
+    assert_eq!(lanes().phase(other_lane), Ok(LanePhase::Idle));
+    assert!(runtime::next_message(s.other).unwrap().is_none());
+    assert_eq!(lanes().active_dispatch_identity(blocked_lane), Ok(None));
+    assert_eq!(runtime::current_reply(s.blocked), Ok(canonical_reply));
+    let (reply, message) = runtime::next_message(s.blocked).unwrap().unwrap();
+    assert_eq!((reply, message.word(0)), (s.next_reply, Some(101)));
+
+    // Round-robin must leave the original retained Call retryable, including a sole peer.
+    assert!(!runtime::service_autonomous().unwrap());
+    assert_eq!(&*core::ptr::addr_of!(ADMISSION_REFUSALS),
+        &[AdmissionRefusal::BindingQueryFailed, AdmissionRefusal::BindingQueryFailed]);
+    assert_parent(&s);
+    REFUSED_ADMISSION = None;
+    assert!(runtime::service_autonomous().unwrap());
+    assert_eq!(&*core::ptr::addr_of!(ADMISSION_ATTEMPTS), &[s.blocked, s.other, s.blocked, s.blocked]);
+    assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES), (0,2,4,4));
+    assert_parent(&s);
+    assert_eq!(lanes().phase(blocked_lane), Ok(LanePhase::Idle));
+    assert!(runtime::next_message(s.blocked).unwrap().is_none());
 } }
 #[test]
 fn busy_only_is_not_progress_or_root_spin() { unsafe {
