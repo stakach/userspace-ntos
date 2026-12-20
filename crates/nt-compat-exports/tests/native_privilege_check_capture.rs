@@ -1,5 +1,6 @@
 //! #721: preserve the actual native NtPrivilegeCheck capture and output contract when
-//! removing large stack scratch. Only caller memory and handle resolution are fixture sinks.
+//! removing large stack scratch. Caller memory and handle resolution are fixture sinks;
+//! scratch allocation failure is injected through the real host Vec allocator.
 use std::{path::Path, process::Command};
 
 #[test]
@@ -32,6 +33,32 @@ fn native_privilege_check_full_capture_and_copyout() {
 
 const SUPPORT: &str = r#"
 use nt_security::{AccessToken, Luid, TokenStore, TokenId};
+use std::{alloc::{GlobalAlloc, Layout, System}, cell::Cell};
+
+// The source-extracted handler still uses real Vec. Fail only the requested
+// scratch layout on this fixture thread, without affecting the test harness or
+// unrelated allocator requests. Allocation failure is an ordinary null return.
+thread_local! {
+    static FAIL_LAYOUT: Cell<Option<Layout>> = const { Cell::new(None) };
+}
+struct ScratchFailureAllocator;
+#[global_allocator]
+static ALLOCATOR: ScratchFailureAllocator = ScratchFailureAllocator;
+unsafe impl GlobalAlloc for ScratchFailureAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let fail = FAIL_LAYOUT.try_with(|slot| {
+            if slot.get() == Some(layout) {
+                slot.set(None);
+                true
+            } else { false }
+        }).unwrap_or(false);
+        if fail { return std::ptr::null_mut(); }
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) }
+    }
+}
 mod nt_syscall { pub use nt_security::ProcessorMode; }
 struct NativeCallContext { previous_mode: nt_syscall::ProcessorMode }
 const SET: u64 = 16;
@@ -41,6 +68,7 @@ const OK: u32 = 0;
 const INVALID_PARAMETER: u32 = 0xc000000d;
 const ACCESS_VIOLATION: u32 = 0xc0000005;
 const ACCESS_DENIED: u32 = 0xc0000022;
+const INSUFFICIENT_RESOURCES: u32 = 0xc000009a;
 const USED: u32 = 0x80000000;
 struct ExecNtHandler {
     token_store: TokenStore, token: TokenId, memory: Vec<u8>,
@@ -147,6 +175,47 @@ fn invalid_count_and_denied_token_leave_output_unmodified() {
     assert_eq!(h.handle_checks,1);
     assert!(h.writes.is_empty());
     assert_eq!(h.memory,before);
+}
+#[test]
+fn first_scratch_allocation_failure_has_no_guest_output() {
+    const COUNT: usize = 37;
+    let mut h = ExecNtHandler::new(COUNT as u32, 1);
+    let before = h.memory.clone();
+    let layout = Layout::array::<nt_security::PrivilegeAdjustment>(COUNT).unwrap();
+    FAIL_LAYOUT.with(|slot| slot.set(Some(layout)));
+    let status = h.call();
+    assert_eq!(FAIL_LAYOUT.with(Cell::take), None, "exact typed scratch request must have failed");
+    assert_eq!(status, INSUFFICIENT_RESOURCES);
+    assert_eq!(h.reads, vec![(SET, 8)]);
+    assert_eq!(h.handle_checks, 0);
+    assert!(h.writes.is_empty());
+    assert_eq!(h.memory, before);
+}
+#[test]
+fn output_scratch_failure_preserves_capture_and_token_validation_order() {
+    const COUNT: usize = 37;
+    let mut h = ExecNtHandler::new(COUNT as u32, 1);
+    let luid = h.enabled_luid();
+    for i in 0..COUNT { h.entry(i, luid, 2); }
+    let before = h.memory.clone();
+    let layout = Layout::array::<u8>(COUNT * 12).unwrap();
+    FAIL_LAYOUT.with(|slot| slot.set(Some(layout)));
+    let status = h.call();
+    assert_eq!(FAIL_LAYOUT.with(Cell::take), None, "exact output scratch request must have failed");
+    assert_eq!(status, INSUFFICIENT_RESOURCES);
+    assert_eq!(h.reads.len(), COUNT + 1);
+    assert_eq!(h.handle_checks, 1);
+    assert!(h.writes.is_empty());
+    assert_eq!(h.memory, before);
+
+    // A denied token precedes even a potential output allocation failure.
+    h.denied = true;
+    FAIL_LAYOUT.with(|slot| slot.set(Some(layout)));
+    let status = h.call();
+    assert_eq!(FAIL_LAYOUT.with(Cell::take), Some(layout));
+    assert_eq!(status, ACCESS_DENIED);
+    assert!(h.writes.is_empty());
+    assert_eq!(h.memory, before);
 }
 #[test]
 fn any_privilege_preserves_unexamined_entries() {

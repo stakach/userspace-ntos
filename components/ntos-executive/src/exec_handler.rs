@@ -21131,6 +21131,7 @@ impl ExecNtHandler {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
         const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+        const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
         const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
         const TOKEN_QUERY: u32 = nt_security::TOKEN_QUERY;
         const HEADER_SIZE: usize = 8;
@@ -21170,8 +21171,14 @@ impl ExecNtHandler {
             return STATUS_ACCESS_VIOLATION;
         }
 
-        let mut required = [nt_security::PrivilegeAdjustment::default(); MAX_PRIVILEGES];
-        for (index, entry) in required[..count].iter_mut().enumerate() {
+        // The complete captured set must survive until the token check and copyout.
+        // Reserve only the validated entry count, before any entry capture.
+        let mut required = Vec::new();
+        if required.try_reserve_exact(count).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        required.resize(count, nt_security::PrivilegeAdjustment::default());
+        for (index, entry) in required.iter_mut().enumerate() {
             let encoded: [u8; ENTRY_SIZE] = match self.capture_user(
                 required_set + HEADER_SIZE as u64 + index as u64 * ENTRY_SIZE as u64,
             ) {
@@ -21203,17 +21210,23 @@ impl ExecNtHandler {
         };
         let all_necessary = control & nt_security::se_exports::PRIVILEGE_SET_ALL_NECESSARY != 0;
         let passed =
-            nt_security::check_token_privileges(token, &mut required[..count], all_necessary, mode);
+            nt_security::check_token_privileges(token, &mut required, all_necessary, mode);
 
-        let mut output = [0u8; MAX_PRIVILEGES * ENTRY_SIZE];
-        for (index, entry) in required[..count].iter().enumerate() {
+        // Keep the original all-at-once output and token-validation ordering.
+        // Acquire the remaining scratch before either guest write.
+        let mut output = Vec::new();
+        if output.try_reserve_exact(entries_size).is_err() {
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        output.resize(entries_size, 0);
+        for (index, entry) in required.iter().enumerate() {
             let offset = index * ENTRY_SIZE;
             output[offset..offset + 4].copy_from_slice(&entry.luid.low.to_le_bytes());
             output[offset + 4..offset + 8].copy_from_slice(&entry.luid.high.to_le_bytes());
             output[offset + 8..offset + 12].copy_from_slice(&entry.attributes.to_le_bytes());
         }
         if (entries_size != 0
-            && !self.xas_try_write_buf(required_set + HEADER_SIZE as u64, &output[..entries_size]))
+            && !self.xas_try_write_buf(required_set + HEADER_SIZE as u64, &output))
             || !self.xas_try_write_buf(result_out, &[u8::from(passed)])
         {
             return STATUS_ACCESS_VIOLATION;
