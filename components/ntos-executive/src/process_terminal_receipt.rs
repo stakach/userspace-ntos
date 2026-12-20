@@ -57,13 +57,8 @@ pub(crate) fn note_native_process_terminal(
     else {
         return;
     };
-    print_str(b"[process-terminal-committed] pi=");
-    print_u64(pi as u64);
-    print_str(b" pid=");
-    print_u64(u64::from(pid));
-    print_str(b" generation=");
-    print_u64(generation);
-    print_str(b" exit-status=");
-    print_hex(status);
-    print_str(b" signaled=1\n");
+    crate::serial_records::print_exact_line(format_args!(
+        "[process-terminal-committed] pi={pi} pid={} generation={generation} exit-status=0x{status:08x} signaled=1",
+        u64::from(pid),
+    ));
 }

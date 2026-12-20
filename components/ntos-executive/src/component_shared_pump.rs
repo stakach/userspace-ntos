@@ -1002,7 +1002,10 @@ unsafe fn parked_dispatch_wait_yield(
     trace_parked_dispatch_preflight(ch, route);
     let enclosed = PumpReceiveScope::enclosed();
     let enclosed_retainer = enclosed && ch.caps.nested_acknowledged_wait_yield;
-    if !(ch.caps.parked_dispatch_yield || enclosed_retainer) || ch.caps.kind != ReqKind::Irp
+    let entry_parent_retainer = !enclosed && ch.caps.nested_acknowledged_wait_yield
+        && ch.caps.entry_file_wait.is_some();
+    if !(ch.caps.parked_dispatch_yield || enclosed_retainer || entry_parent_retainer)
+        || ch.caps.kind != ReqKind::Irp
         || ch.kernel_caller.is_some()
         || crate::writable_fs::volume_owner::owns_volume()
     {
@@ -1012,6 +1015,19 @@ unsafe fn parked_dispatch_wait_yield(
         return ParkedDispatchWaitDecision::NoWait;
     };
     let parked = runtime::parked_service_wait_identity(route, dispatch).ok().flatten();
+    if entry_parent_retainer {
+        let Some((reply, token)) = parked else { return ParkedDispatchWaitDecision::NoWait; };
+        let Some(owner) = ch.caps.entry_file_wait else { return ParkedDispatchWaitDecision::NoWait; };
+        if owner.current_child(route, dispatch) && runtime::current_reply(route).ok() == Some(reply) {
+            // The physical receive is still depth one. Only this File's exact parked
+            // entry parent can keep it through the existing nested ACK continuation.
+            owner.trace_transfer(reply, token);
+            runtime::trace_enclosed_service_wait_transfer(route, dispatch, reply, token);
+            return ParkedDispatchWaitDecision::TransferEnclosed(
+                crate::win32k_glue::ServiceWaitYield { route, dispatch, reply, token });
+        }
+        return ParkedDispatchWaitDecision::NoWait;
+    }
     let decision = nt_component_suspension::parked_dispatch_receive(
         nt_component_suspension::ParkedDispatch {
             own_wait_parked: parked.is_some(),

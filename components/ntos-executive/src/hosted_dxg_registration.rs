@@ -801,6 +801,10 @@ pub(super) unsafe fn service_add_device_callback(
     {
         return Err(STATUS_INVALID_PARAMETER);
     }
+    let authority = hosted_add_device_rollback::capture_dxg_projection_authority(
+        record.provider_instance, record.provider_domain, provider_pdo,
+        record.dependent_instance, record.dependent_domain,
+    ).ok_or(STATUS_INVALID_HANDLE)?;
     let alias_index = {
         let aliases = pdo_aliases_mut();
         if aliases.iter().any(|alias| {
@@ -854,7 +858,7 @@ pub(super) unsafe fn service_add_device_callback(
     // The dependent's PDO projection may be kept unfinished: everything after it, including
     // the AddDevice callback's own dispatch, is its tail (#420).
     with_tail(dispatch, |_| create_hosted_pdo_projection(
-        record.dependent_instance, crate::initial_system_driver_caller())
+        record.dependent_instance, crate::initial_system_driver_caller(), &authority)
         .map_err(|status| status.raw()), move |dispatch, kept_result| {
         let dependent_pdo = kept_result?;
     let alias_allocation = hosted_device_allocations::capture_allocation(

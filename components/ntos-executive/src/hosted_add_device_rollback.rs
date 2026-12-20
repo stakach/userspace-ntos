@@ -200,6 +200,22 @@ pub(super) unsafe fn attach_bank_ticket(
     Ok(())
 }
 
+/// A preparing rollback owns the exact target projection and the retained primary/provider
+/// bank ticket. Do not authorize a different target or reuse a retired ticket.
+pub(super) unsafe fn authorizes_projection(
+    reservation: &Reservation, index: usize, sh: u64,
+) -> bool {
+    let Some(row) = owners().iter().find(|row| row.id == reservation.0) else { return false; };
+    let Some(ticket) = row.bank_ticket.as_ref() else { return false; };
+    let Some((source_index, source)) = instance_by_driver_id(row.driver_id) else { return false; };
+    row.phase == Phase::Preparing
+        && row.instance == index
+        && instance(index).and_then(instance_domain_identity) == Some(row.domain)
+        && row.registry_shared == source.exec_shared_va
+        && (row.registry_shared == sh || row.provider_registry_shared == Some(sh))
+        && hosted_add_device_continuation::add_device_bank_authorizes(ticket, source_index, index, sh)
+}
+
 pub(super) unsafe fn record_registry(
     reservation: &Reservation,
     identity: HostedRegistryIdentityId,
@@ -270,6 +286,67 @@ pub(super) unsafe fn active_pdo_registration(
         && io_manager_mut().hosted_device_pointer_registration(domain, address)
             == Some(registration))
         .then_some(registration)
+}
+
+/// The provider's active AddDevice can project its exact PDO into the dependent's
+/// primary bank. This authority is tied to the retained attempt and PDO generation.
+pub(super) struct DxgProjectionAuthority {
+    rollback_id: u64,
+    provider_instance: usize,
+    provider_domain: HostedDomainIdentity,
+    provider_pdo: nt_io_manager::HostedDevicePointerRegistration,
+    dependent_instance: usize,
+    dependent_domain: HostedDomainIdentity,
+    bank_ticket: ActiveHostedIrpTransferTicket,
+}
+
+pub(super) unsafe fn capture_dxg_projection_authority(
+    provider_instance: usize,
+    provider_domain: HostedDomainIdentity,
+    provider_pdo: nt_io_manager::HostedDevicePointerRegistration,
+    dependent_instance: usize,
+    dependent_domain: HostedDomainIdentity,
+) -> Option<DxgProjectionAuthority> {
+    let mut matches = owners().iter().filter(|row| {
+        row.phase == Phase::Dispatching && row.dispatch_context_held
+            && row.instance == provider_instance && row.domain == provider_domain
+            && row.pdo_registration == Some(provider_pdo)
+    });
+    let row = matches.next()?;
+    if matches.next().is_some() { return None; }
+    let authority = DxgProjectionAuthority {
+        rollback_id: row.id, provider_instance, provider_domain, provider_pdo,
+        dependent_instance, dependent_domain, bank_ticket: row.bank_ticket.as_ref()?.ticket,
+    };
+    let sh = instance(dependent_instance)?.exec_shared_va;
+    authorizes_dxg_projection(&authority, dependent_instance, sh).then_some(authority)
+}
+
+pub(super) unsafe fn authorizes_dxg_projection(
+    authority: &DxgProjectionAuthority, index: usize, sh: u64,
+) -> bool {
+    let Some(row) = owners().iter().find(|row| row.id == authority.rollback_id) else {
+        return false;
+    };
+    let Some(ticket) = row.bank_ticket.as_ref() else { return false; };
+    let Some((source_index, source)) = instance_by_driver_id(row.driver_id) else { return false; };
+    let Some(provider) = instance(authority.provider_instance) else { return false; };
+    row.phase == Phase::Dispatching && row.dispatch_context_held
+        && row.instance == authority.provider_instance && row.domain == authority.provider_domain
+        && row.pdo_registration == Some(authority.provider_pdo)
+        && row.pdo == authority.provider_pdo.address()
+        && row.pdo_id == authority.provider_pdo.device_id().raw()
+        && io_manager_mut().hosted_device_pointer_registration(row.domain, row.pdo)
+            == Some(authority.provider_pdo)
+        && instance_domain_identity(provider) == Some(authority.provider_domain)
+        && source_index == authority.dependent_instance && index == authority.dependent_instance
+        && instance_domain_identity(source) == Some(authority.dependent_domain)
+        && row.registry_shared == sh && row.provider_registry_shared == Some(provider.exec_shared_va)
+        && ticket.ticket == authority.bank_ticket && ticket.ticket.key().0 == sh
+        && hosted_add_device_continuation::add_device_bank_authorizes(ticket, index, index, sh)
+        && hosted_add_device_continuation::add_device_bank_authorizes(
+            ticket, index, authority.provider_instance, provider.exec_shared_va,
+        )
 }
 
 /// Validate DxgKrnl's AddDevice out cell against an FDO created by this same

@@ -95,18 +95,33 @@ fn all_waiting_quiesce_requires_both_root_turns_to_be_released() {
             _ => None,
         })
         .expect("wait-park quiesce site");
-    struct CallsGate(bool);
+    let gate = flow
+        .items
+        .iter()
+        .find_map(|item| match item {
+            syn::Item::Fn(function)
+                if function.sig.ident == "quiesce_if_all_live_parked" => Some(function),
+            _ => None,
+        })
+        .expect("ordinary all-live quiesce gate");
+    struct CallsGate {
+        target: &'static str,
+        found: bool,
+    }
     impl<'ast> Visit<'ast> for CallsGate {
         fn visit_expr_call(&mut self, call: &'ast syn::ExprCall) {
             if matches!(call.func.as_ref(), syn::Expr::Path(path)
-                if path.path.is_ident("defer_quiesce_for_root_continuations"))
+                if path.path.is_ident(self.target))
             {
-                self.0 = true;
+                self.found = true;
             }
             visit::visit_expr_call(self, call);
         }
     }
-    let mut calls = CallsGate(false);
+    let mut calls = CallsGate { target: "quiesce_if_all_live_parked", found: false };
     calls.visit_block(&mark.block);
-    assert!(calls.0, "wait-park must consult the shared root owner gate");
+    assert!(calls.found, "wait-park must enter the ordinary all-live gate");
+    let mut calls = CallsGate { target: "defer_quiesce_for_root_continuations", found: false };
+    calls.visit_block(&gate.block);
+    assert!(calls.found, "ordinary gate must consult the shared root owner gate");
 }

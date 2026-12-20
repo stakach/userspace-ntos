@@ -66,6 +66,21 @@ impl CoalescedRetryWake {
             .then(|| self.deadline.load(Ordering::Acquire))
     }
 
+    /// The same unnotified publication's deadline and identity, captured together.
+    /// A parked root can distinguish a replacement at an unchanged timestamp.
+    pub fn pending_publication(&self, has_work: bool) -> Option<(u64, u64)> {
+        if !has_work {
+            return None;
+        }
+        let _writer = self.writer();
+        (!self.notified.load(Ordering::Acquire)).then(|| {
+            (
+                self.deadline.load(Ordering::Acquire),
+                self.publication.load(Ordering::Acquire),
+            )
+        })
+    }
+
     /// Readiness for an independent outer owner. Timer notification suppresses another IRQ,
     /// but does not consume the retained work or its already-published deadline.
     pub fn due_for_outer(&self, now: u64, has_work: bool) -> bool {
@@ -494,6 +509,22 @@ mod tests {
         wake.publish(200);
         assert!(!wake.due_for_outer(199, true));
         assert!(wake.due_for_outer(200, true));
+    }
+
+    #[test]
+    fn pending_publication_distinguishes_replacement_at_the_same_deadline() {
+        let wake = CoalescedRetryWake::new();
+        wake.publish(100);
+        assert_eq!(wake.pending_publication(false), None);
+        let old = wake.pending_publication(true).unwrap();
+        assert_eq!(old.0, 100);
+        assert_eq!(wake.pending_publication(true), Some(old));
+        assert!(wake.wake_due(100, true));
+        assert_eq!(wake.pending_publication(true), None);
+        wake.publish(100);
+        let current = wake.pending_publication(true).unwrap();
+        assert_eq!(current.0, old.0);
+        assert_ne!(current.1, old.1);
     }
 
     #[test]

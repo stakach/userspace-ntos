@@ -8165,24 +8165,7 @@ extern "win64" fn s_rtl_string_from_guid(guid: u64, us: u64) -> i32 {
 
 /// `VOID RtlCopyUnicodeString(PUNICODE_STRING Destination, PCUNICODE_STRING Source)`.
 extern "win64" fn s_rtl_copy_unicode_string(dst: u64, src: u64) {
-    if dst == 0 {
-        return;
-    }
-    unsafe {
-        let dst_max =
-            read_unaligned((dst + UNICODE_STRING_MAXIMUM_LENGTH_OFFSET) as *const u16) & !1;
-        let dst_buf = read_unaligned((dst + UNICODE_STRING_BUFFER_OFFSET) as *const u64);
-        if src == 0 || dst_buf == 0 || dst_max == 0 {
-            write_unaligned((dst + UNICODE_STRING_LENGTH_OFFSET) as *mut u16, 0);
-            return;
-        }
-        let (src_len, _src_max, src_buf) = unicode_string_triplet(src).unwrap_or((0, 0, 0));
-        let copy_len = (src_len & !1).min(dst_max);
-        if src_buf != 0 && copy_len != 0 {
-            copy_bytes_unchecked(dst_buf, src_buf, copy_len as u64);
-        }
-        write_unaligned((dst + UNICODE_STRING_LENGTH_OFFSET) as *mut u16, copy_len);
-    }
+    unsafe { nt_compat_exports::rtl::copy_unicode_string_native(dst as *mut u8, src as *const u8) }
 }
 
 /// `LONG RtlCompareUnicodeString(PCUNICODE_STRING, PCUNICODE_STRING, BOOLEAN CaseInsensitive)`.
@@ -47307,6 +47290,18 @@ pub(crate) fn mounted_native_block_next_deadline(now_100ns: u64) -> Option<u64> 
     mounted_native_block::next_deadline(now_100ns)
 }
 
+pub(crate) fn mounted_native_block_timer_deadline(now_100ns: u64) -> Option<u64> {
+    mounted_native_block::shared_timer_deadline(now_100ns)
+}
+
+pub(crate) fn system_wal_batch_timer_deadline(now_100ns: u64) -> Option<u64> {
+    mounted_native_block::batch_timer_deadline(now_100ns)
+}
+
+pub(crate) fn system_wal_batch_timer_publication(now_100ns: u64) -> Option<u64> {
+    mounted_native_block::batch_timer_publication(now_100ns)
+}
+
 pub(crate) fn publish_mounted_native_block_wake(now_100ns: u64) {
     mounted_native_block::publish_wake(now_100ns);
 }
@@ -47350,6 +47345,10 @@ pub(crate) unsafe fn run_pending_boot_callbacks() -> Result<usize, nt_status::Nt
 
 pub(crate) unsafe fn run_pending_ordinary_callbacks() -> Result<usize, nt_status::NtStatus> {
     hosted_driver_reinitialization::run_pending_ordinary_callbacks()
+}
+
+pub(crate) unsafe fn print_mounted_batch_holder_gate(work_id: u64) {
+    mounted_native_block::print_batch_holder_gate(work_id);
 }
 
 pub(crate) fn print_mounted_native_block_quiesce_snapshot() {
@@ -68704,11 +68703,10 @@ unsafe fn reserve_active_hosted_irp_transfer_slot() -> Result<(), nt_status::NtS
         .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)
 }
 
-/// An unbound AddDevice owner still holds both pages. IRQ projection and ISR dispatch must
-/// defer before writing either page, while unrelated drivers retain their independent lanes.
-unsafe fn retained_hosted_irp_bank_conflicts(shared_va: u64) -> bool {
+/// An unbound transfer still holds its primary and secondary request banks.
+unsafe fn retained_hosted_irp_bank_owner(shared_va: u64) -> Option<(u64, u64, usize)> {
     let mut conflicting_owner = None;
-    let held = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS))
+    let _ = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS))
         .as_ref()
         .is_some_and(|transfers| transfers.any_held(|row| {
             let conflict = row.shared_va == shared_va || row.secondary_shared_va == Some(shared_va);
@@ -68717,6 +68715,12 @@ unsafe fn retained_hosted_irp_bank_conflicts(shared_va: u64) -> bool {
             }
             conflict
         }));
+    conflicting_owner
+}
+
+/// IRQ projection and ISR dispatch defer before writing a bank held by another transfer.
+unsafe fn retained_hosted_irp_bank_conflicts(shared_va: u64) -> bool {
+    let conflicting_owner = retained_hosted_irp_bank_owner(shared_va);
     if let Some((owner_bank, transfer_id, source_instance)) = conflicting_owner {
         if HOSTED_IRQ_BANK_CONFLICT_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 16 {
             print_str(b"[hosted-irq-bank-conflict] irq-bank/owner-bank/transfer/source-instance=");
@@ -68730,7 +68734,7 @@ unsafe fn retained_hosted_irp_bank_conflicts(shared_va: u64) -> bool {
             print_str(b"\n");
         }
     }
-    held
+    conflicting_owner.is_some()
 }
 
 #[must_use = "resume or retain this exact hosted IRP transfer"]
@@ -76451,6 +76455,35 @@ unsafe fn dispatch_driver_unload_for_instance(
         component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller)))
 }
 
+enum ProjectionBankAuthority<'a> {
+    Independent,
+    AddDevice(&'a hosted_add_device_continuation::AddDeviceBanks),
+    Rollback(&'a hosted_add_device_rollback::Reservation),
+    DxgCallback(&'a hosted_add_device_rollback::DxgProjectionAuthority),
+}
+
+impl ProjectionBankAuthority<'_> {
+    unsafe fn check(self, index: usize, sh: u64) -> Result<(), nt_status::NtStatus> {
+        match self {
+            Self::Independent => {
+                if retained_hosted_irp_bank_owner(sh).is_some() {
+                    Err(nt_status::NtStatus::DEVICE_BUSY)
+                } else {
+                    Ok(())
+                }
+            }
+            Self::AddDevice(banks) => banks.authorizes_projection(index, sh)
+                .then_some(()).ok_or(nt_status::NtStatus::INVALID_HANDLE),
+            Self::Rollback(reservation) => hosted_add_device_rollback::authorizes_projection(
+                reservation, index, sh,
+            ).then_some(()).ok_or(nt_status::NtStatus::INVALID_HANDLE),
+            Self::DxgCallback(authority) => hosted_add_device_rollback::authorizes_dxg_projection(
+                authority, index, sh,
+            ).then_some(()).ok_or(nt_status::NtStatus::INVALID_HANDLE),
+        }
+    }
+}
+
 unsafe fn prepare_device_projection_control_for_instance(
     index: usize,
     driver_object: u64,
@@ -76459,12 +76492,26 @@ unsafe fn prepare_device_projection_control_for_instance(
     previous_device_head: u64,
     delete_pdo: bool,
     class_projection: Option<hosted_upper_filter_projection::PreparedUpperFilterProjection>,
+    bank_authority: ProjectionBankAuthority<'_>,
 ) -> Result<(crate::spawn_hosts::PumpChannel, u64), nt_status::NtStatus> {
     let inst = instance(index).ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)?;
     if inst.fault_ep == 0 || inst.pml4 == 0 || inst.reply_cap == 0 {
         return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
     }
     let sh = inst.exec_shared_va;
+    let route = hosted_ingress_sources::primary_route(index)
+        .ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
+    match crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(route) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Err(nt_status::NtStatus::DEVICE_BUSY),
+        Err(_) => return Err(nt_status::NtStatus::INVALID_HANDLE),
+    }
+    // A parked IRP can retain this bank even while its lane is unbound. Do not
+    // write a projection request into that bank. Native admission still checks
+    // the exact physical Reply before entering the new component call.
+    bank_authority.check(index, sh)?;
+    let exec_code_va = ExecVaWindow::try_for_instance(index)
+        .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?.code_va;
     write_volatile((sh + SH_DRVOBJ) as *mut u64, driver_object);
     write_volatile((sh + SH_REQ_MAJOR) as *mut u64, selector);
     write_volatile(
@@ -76493,12 +76540,10 @@ unsafe fn prepare_device_projection_control_for_instance(
         fault_ep: inst.fault_ep,
         pml4: inst.pml4,
         physical_domain: instance_domain_identity(inst),
-        ingress_route: hosted_ingress_sources::primary_route(index),
+        ingress_route: Some(route),
         code_va: 0,
         image_frames: 0,
-        exec_code_va: ExecVaWindow::try_for_instance(index)
-            .ok_or(nt_status::NtStatus::INSUFFICIENT_RESOURCES)?
-            .code_va,
+        exec_code_va,
         root_image_rights: 3,
         root_image_map_owner: inst.map_cap_bank.owner,
         shared_va: sh,
@@ -76525,6 +76570,11 @@ unsafe fn prepare_device_projection_control_for_instance(
 unsafe fn finish_device_projection_control(
     index: usize, sh: u64, pr: crate::spawn_hosts::PumpResult,
 ) -> Result<u64, nt_status::NtStatus> {
+    if pr.refused_before_entry {
+        // An admission refusal cannot fault the backend owning other in-flight IRPs.
+        // Its output bank has not been entered, so only the original refusal is valid.
+        return Err(nt_status::NtStatus(pr.status));
+    }
     if !pr.completed {
         register_instance_ready(index, false);
         return Err(nt_status::NtStatus::UNSUCCESSFUL);
@@ -76570,6 +76620,7 @@ pub(crate) unsafe fn begin_device_projection_control(
     use component_scheduler::service_continuation::ServicePump;
     let (ch, sh) = match prepare_device_projection_control_for_instance(
         index, driver_object, selector, pdo_object, previous_device_head, false, None,
+        ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return ProjectionDispatch::Done(Err(status)),
@@ -76658,6 +76709,7 @@ pub(crate) unsafe fn dispatch_device_projection_control_at_root(
     use component_scheduler::service_continuation::RootTurnProgress as Progress;
     let (ch, sh) = match prepare_device_projection_control_for_instance(
         index, driver_object, selector, pdo_object, previous_device_head, false, None,
+        ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return ProjectionControl::Done(Err(status)),
@@ -76685,6 +76737,7 @@ pub(crate) unsafe fn dispatch_device_projection_control_retained(
     use component_scheduler::service_continuation::ServicePump;
     let (ch, sh) = match prepare_device_projection_control_for_instance(
         index, driver_object, selector, pdo_object, previous_device_head, false, None,
+        ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return ProjectionControl::Done(Err(status)),
@@ -76709,6 +76762,7 @@ pub(crate) unsafe fn dispatch_device_projection_control_retained(
 unsafe fn create_hosted_pdo_projection(
     projection_instance: usize,
     caller: nt_process::native_handle::NativeHandleCaller,
+    authority: &hosted_add_device_rollback::DxgProjectionAuthority,
 ) -> Result<u64, nt_status::NtStatus> {
     use component_scheduler::service_continuation::{InService, LaneService};
     // A DXG AddDevice alias is created only inside a provider callback service in keep mode,
@@ -76724,6 +76778,7 @@ unsafe fn create_hosted_pdo_projection(
         .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
     let (ch, sh) = prepare_device_projection_control_for_instance(
         projection_instance, 0, FSD_DISPATCH_CREATE_PDO_PROJECTION, 0, 0, false, None,
+        ProjectionBankAuthority::DxgCallback(authority),
     )?;
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
     match component_scheduler::service_continuation::settle_in_service(&service, pump) {
@@ -76774,6 +76829,7 @@ pub(crate) unsafe fn begin_pdo_projection(
     };
     let (ch, sh) = match prepare_device_projection_control_for_instance(
         projection_instance, 0, FSD_DISPATCH_CREATE_PDO_PROJECTION, 0, 0, false, None,
+        ProjectionBankAuthority::Independent,
     ) {
         Ok(prepared) => prepared,
         Err(status) => return PdoProjection::Done(Err(status)),
@@ -81018,6 +81074,102 @@ pub(super) unsafe fn dispatch_irp_for_instance_exact_retaining(
     }
 }
 
+/// The detached File invocation is retained by its real row. The scheduler may
+/// bind this witness to an ordinary move-only entry parent after child admission.
+#[derive(Clone, Copy)]
+pub(crate) struct EntryFileWait {
+    owner: hosted_file_owners::EntryFileWaitOwner,
+    parent: Option<EntryFileWaitParent>,
+}
+
+#[derive(Clone, Copy)]
+struct EntryFileWaitParent {
+    ticket: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+    parent_reply: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+}
+
+impl EntryFileWait {
+    fn capture(
+        irp: IrpId, instance: usize, caller: nt_process::native_handle::NativeHandleCaller,
+    ) -> Option<Self> {
+        Some(Self { owner: hosted_file_owners::entry_file_wait_owner(irp, instance, caller)?, parent: None })
+    }
+
+    pub(super) unsafe fn bind(
+        mut self,
+        parent: &crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
+        route: nt_component_suspension::peer_registry::PeerRoute,
+        child_reply: u64,
+    ) -> Option<Self> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        if self.parent.is_some() || !self.owner.current() || child_reply == 0
+            || runtime::current_reply(route).ok() != Some(child_reply)
+        {
+            return None;
+        }
+        let ticket = parent.ticket();
+        let parent_reply = runtime::nested::entry_file_parent_reply(ticket)?;
+        let dispatch = runtime::dispatch(route).ok()?;
+        self.parent = Some(EntryFileWaitParent { ticket, parent_reply, route, dispatch });
+        Some(self)
+    }
+
+    pub(crate) unsafe fn current_child(
+        self, route: nt_component_suspension::peer_registry::PeerRoute,
+        dispatch: nt_component_suspension::LaneDispatchIdentity,
+    ) -> bool {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        self.parent.is_some_and(|parent| {
+            parent.route == route && parent.dispatch == dispatch
+                && runtime::dispatch(route).ok() == Some(dispatch)
+                && self.owner.current()
+                && runtime::nested::entry_file_parent_reply(parent.ticket) == Some(parent.parent_reply)
+        })
+    }
+
+    pub(super) fn parent_is(
+        self, ticket: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+    ) -> bool {
+        self.parent.is_some_and(|parent| parent.ticket == ticket)
+    }
+
+    /// The detached File row and IRP captured before the scheduler binds a parent.
+    /// The pair identifies the candidate only and grants no transfer authority.
+    pub(super) fn trace_candidate(&self) -> (u64, u64) {
+        self.owner.trace_identity()
+    }
+
+    /// Observe only the already authenticated logical transfer, using the sealed
+    /// entry-owner identities and the current child wait supplied by its caller.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn trace_transfer(&self, reply: u64, token: u64) {
+        use core::fmt::Write;
+        let Some(parent) = self.parent else { return; };
+        static TRACED: AtomicU64 = AtomicU64::new(0);
+        let ordinal = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+        if ordinal > 16 && !ordinal.is_power_of_two() { return; }
+        let (row, irp) = self.owner.trace_identity();
+        let (index, generation) = parent.ticket.trace_selector();
+        let identity = parent.ticket.identity();
+        let parent_dispatch = identity.dispatch();
+        let parent_lane = parent_dispatch.lane();
+        let child_lane = parent.dispatch.lane();
+        let mut record = nt_printf::record::RecordBuffer::<640>::new();
+        let _ = writeln!(record,
+            "[file-entry-parent-transfer] n={} owner={}/{} parent-ticket={}/{} parent-route={} parent-dispatch={}/{}/{} parent-scope={} parent-reply={} child-route={} child-dispatch={}/{}/{} child-reply={} child-token={}",
+            ordinal, row, irp, index, generation, identity.route().badge(),
+            parent_lane.index, parent_lane.generation, parent_dispatch.epoch(),
+            identity.sequence(), parent.parent_reply, parent.route.badge(),
+            child_lane.index, child_lane.generation, parent.dispatch.epoch(), reply, token);
+        sel4_rt::print_record(if record.overflowed() {
+            b"[file-entry-parent-transfer] record-overflow\n"
+        } else { record.bytes() });
+    }
+}
+
 /// How an owned File dispatch keeps a pump that stops before it returns.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum FilePumpMode {
@@ -81749,12 +81901,17 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         }));
     scsi_srb_pump_timing.enter_pump();
     let mode = yielded.as_ref().map(|(_, mode)| *mode);
+    let entry_file_wait = mode.and_then(|_| EntryFileWait::capture(
+        IrpId(canonical_irp_id), dispatch_index, caller,
+    ));
     let pump = match (mode, scsi_srb_pump_owner.as_ref()) {
         (Some(FilePumpMode::ChildWork), owner) => {
             // The File row owns this invocation across root child steps and an exact parked
             // service wait. The scheduler clears this capability under a physical parent.
             let ch = crate::spawn_hosts::PumpChannel {
-                caps: crate::spawn_hosts::HostCaps { parked_dispatch_yield: true, ..ch.caps },
+                caps: crate::spawn_hosts::HostCaps {
+                    parked_dispatch_yield: true, entry_file_wait, ..ch.caps
+                },
                 ..ch
             };
             match owner {
@@ -81768,7 +81925,9 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             // The File row keeps this pump, so a wait the provider parks inside the dispatch
             // may leave the root loop running (#420, #427 A).
             let ch = crate::spawn_hosts::PumpChannel {
-                caps: crate::spawn_hosts::HostCaps { parked_dispatch_yield: true, ..ch.caps },
+                caps: crate::spawn_hosts::HostCaps {
+                    parked_dispatch_yield: true, entry_file_wait, ..ch.caps
+                },
                 ..ch
             };
             component_scheduler::service_continuation::settle_for_file_owner(match owner {

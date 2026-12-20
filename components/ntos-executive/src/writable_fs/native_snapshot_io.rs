@@ -135,9 +135,15 @@ static mut RELATION_WAL_FIRST: bool = false;
 /// A background snapshot owner (lazy checkpoint, SYSTEM fold or batch) holds the reserve and has
 /// I/O that only the outer owner claims. Foreground registry owners claim their own commands.
 pub(crate) unsafe fn background_outer_io_queued() -> bool {
+    background_non_batch_io_queued()
+        || super::system_wal_batch_native::outer_io_queued()
+}
+
+/// Other reserve holders still share the mounted retry wake. The SYSTEM batch owns its
+/// publication independently so its finite deadline cannot replace a sector deadline.
+pub(crate) unsafe fn background_non_batch_io_queued() -> bool {
     super::native_checkpoint::outer_io_queued()
         || super::system_wal_fold::native::outer_io_queued()
-        || super::system_wal_batch_native::outer_io_queued()
 }
 
 /// A background snapshot owner holds the snapshot reserve.

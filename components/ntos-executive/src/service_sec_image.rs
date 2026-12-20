@@ -4395,23 +4395,12 @@ pub(crate) fn observe_copied_left_button_message(
     else { return; };
     let sequence = crate::executor::local().gui_mouse_message_traces.fetch_add(1, Ordering::Relaxed);
     if sequence >= 128 { return; }
-    print_str(b"[gui-left-button-message] sequence=");
-    print_u64(sequence + 1);
-    print_str(b" pi/tid/badge/dispatch/ssn/hwnd/message/wparam/lparam/time/pt=");
-    print_u64(pi as u64);
-    print_str(b"/"); print_u64(tid);
-    print_str(b"/"); print_hex_u64(badge);
-    print_str(b"/"); print_u64(dispatch_id);
-    print_str(b"/"); print_hex_u64(ssn);
-    print_str(b"/"); print_hex_u64(mouse.hwnd);
-    print_str(b"/"); print_hex(mouse.message);
-    print_str(b"/"); print_hex_u64(mouse.wparam);
-    print_str(b"/"); print_hex_u64(mouse.lparam);
-    print_str(b"/"); print_u64(mouse.time as u64);
-    print_str(b"/"); print_hex(mouse.x as u32);
-    print_str(b"/"); print_hex(mouse.y as u32);
-    print_str(b" stage="); print_str(stage);
-    print_str(b"\n");
+    let stage = core::str::from_utf8(stage).unwrap_or("unknown");
+    crate::serial_records::print_exact_line(format_args!(
+        "[gui-left-button-message] sequence={} pi/tid/badge/dispatch/ssn/hwnd/message/wparam/lparam/time/pt={pi}/{tid}/0x{badge:016x}/{dispatch_id}/0x{ssn:016x}/0x{:016x}/0x{:08x}/0x{:016x}/0x{:016x}/{}/0x{:08x}/0x{:08x} stage={stage}",
+        sequence + 1, mouse.hwnd, mouse.message, mouse.wparam, mouse.lparam,
+        mouse.time, mouse.x as u32, mouse.y as u32,
+    ));
 }
 
 unsafe fn process_completed_user_callback_outer_dispatch(
@@ -5129,6 +5118,16 @@ fn defer_quiesce_for_root_continuations(site: &[u8]) -> bool {
         }
         return true;
     }
+    // A keyed rendezvous can retain its Reply or object-release tail even without a
+    // reconciliation deadline. Every terminal gate must keep that exact owner alive.
+    if keyed_wait_reconciliation_outstanding() {
+        return true;
+    }
+    // A retained fold may be awaiting its capacity fence or a no-effect native
+    // header retry. Both keep the root receive loop alive for the next wake.
+    if crate::writable_fs::system_wal_fold_retry_pending() {
+        return true;
+    }
     defer_quiesce_for_active_user_callbacks(site)
 }
 
@@ -5723,6 +5722,15 @@ pub(crate) fn note_durable_system_wal_mutation(used_sectors: u64, capacity_secto
     unsafe { rearm_registered_active_delay_timer() };
 }
 
+/// A retained CM preparation needs the existing fold timer even when an explicit
+/// fold, rather than the background cadence, first reached capacity admission.
+pub(crate) fn note_system_wal_fold_retry(retry_after_100ns: u64) {
+    SYSTEM_WAL_FOLD_RETRY_100NS.store(retry_after_100ns, Ordering::Release);
+    SYSTEM_WAL_FOLD_READY.store(false, Ordering::Release);
+    SYSTEM_WAL_FOLD_DUE.store(true, Ordering::Release);
+    unsafe { rearm_registered_active_delay_timer() };
+}
+
 pub(crate) fn note_system_wal_fold_complete() {
     SYSTEM_WAL_FIRST_DIRTY_100NS.store(0, Ordering::Release);
     SYSTEM_WAL_USED_SECTORS.store(0, Ordering::Release);
@@ -5814,28 +5822,43 @@ pub(crate) fn service_due_system_wal_fold() -> Result<bool, u32> {
 /// the mounted volume and must reach the service loop as a durability refusal.
 fn maybe_fold_system_wal() -> Result<(), u32> {
     let trace_due = SYSTEM_WAL_FOLD_DUE.load(Ordering::Acquire);
-    if !unsafe { crate::writable_fs::writable_fs_mounted() }
-        || crate::writable_fs::legacy_snapshot_writes_allowed()
-    {
-        trace_system_wal_fold_boundary(b"unmounted-or-legacy", 0, trace_due);
-        retire_system_wal_fold_demand();
-        return Ok(());
-    }
-    let first_dirty = SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire);
-    if first_dirty == 0 {
-        // No epoch exists to fold. Retire stale timer demand without publishing a fold ACK.
-        trace_system_wal_fold_boundary(b"no-dirty-epoch", 0, trace_due);
-        retire_system_wal_fold_demand();
-        return Ok(());
-    }
-    let Some(now) = crate::wal_fold_cadence::background_fold_due_time_if_owned(
-        Some(first_dirty),
-        SYSTEM_WAL_USED_SECTORS.load(Ordering::Acquire),
-        SYSTEM_WAL_CAPACITY_SECTORS.load(Ordering::Acquire),
-        monotonic_time_100ns,
-    ) else {
-        trace_system_wal_fold_boundary(b"cadence-wait", 0, trace_due);
-        return Ok(());
+    let now = if let Some(deadline) = crate::writable_fs::pre_capacity_fold_retry_deadline() {
+        // A captured CM token owns its retry even if dirty/cadence observations
+        // no longer describe the original WAL epoch. Ordinary finalization may
+        // reach this path before the timer; do not slide the retained deadline.
+        let now = monotonic_time_100ns();
+        if now < deadline
+            || !crate::config_manager_channel_idle()
+            || crate::writable_fs::volume_owner::owns_volume()
+        {
+            return Ok(());
+        }
+        now
+    } else {
+        if !unsafe { crate::writable_fs::writable_fs_mounted() }
+            || crate::writable_fs::legacy_snapshot_writes_allowed()
+        {
+            trace_system_wal_fold_boundary(b"unmounted-or-legacy", 0, trace_due);
+            retire_system_wal_fold_demand();
+            return Ok(());
+        }
+        let first_dirty = SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire);
+        if first_dirty == 0 {
+            // No epoch exists to fold. Retire stale timer demand without publishing a fold ACK.
+            trace_system_wal_fold_boundary(b"no-dirty-epoch", 0, trace_due);
+            retire_system_wal_fold_demand();
+            return Ok(());
+        }
+        let Some(now) = crate::wal_fold_cadence::background_fold_due_time_if_owned(
+            Some(first_dirty),
+            SYSTEM_WAL_USED_SECTORS.load(Ordering::Acquire),
+            SYSTEM_WAL_CAPACITY_SECTORS.load(Ordering::Acquire),
+            monotonic_time_100ns,
+        ) else {
+            trace_system_wal_fold_boundary(b"cadence-wait", 0, trace_due);
+            return Ok(());
+        };
+        now
     };
     let _transient = allocator::enter_transient();
     let _alloc_ctx = allocator::enter_context(allocator::ALLOC_CTX_WRITABLE_SNAPSHOT);
@@ -5846,16 +5869,21 @@ fn maybe_fold_system_wal() -> Result<(), u32> {
         Err(_) => b"fold-refused",
     };
     trace_system_wal_fold_boundary(stage, result.err().unwrap_or(0), trace_due);
-    if result.is_ok() {
-        SYSTEM_WAL_FOLD_DUE.store(false, Ordering::Release);
-        SYSTEM_WAL_FOLD_RETRY_100NS.store(0, Ordering::Release);
-    } else if !crate::writable_fs::system_wal_fold_blocked() {
-        SYSTEM_WAL_FOLD_RETRY_100NS.store(
-            now.saturating_add(SYSTEM_WAL_FOLD_RETRY_INTERVAL_100NS), Ordering::Release,
-        );
-        SYSTEM_WAL_FOLD_DUE.store(true, Ordering::Release);
+    // The retained capacity owner publishes and rearms its own deadline after
+    // the refusal. Do not replace it with an earlier pre-attempt clock or rearm
+    // the same deferred work again from this generic boundary.
+    if crate::writable_fs::pre_capacity_fold_retry_deadline().is_none() {
+        if result.is_ok() {
+            SYSTEM_WAL_FOLD_DUE.store(false, Ordering::Release);
+            SYSTEM_WAL_FOLD_RETRY_100NS.store(0, Ordering::Release);
+        } else if !crate::writable_fs::system_wal_fold_blocked() {
+            SYSTEM_WAL_FOLD_RETRY_100NS.store(
+                now.saturating_add(SYSTEM_WAL_FOLD_RETRY_INTERVAL_100NS), Ordering::Release,
+            );
+            SYSTEM_WAL_FOLD_DUE.store(true, Ordering::Release);
+        }
+        unsafe { rearm_registered_active_delay_timer() };
     }
-    unsafe { rearm_registered_active_delay_timer() };
     match result {
         Ok(_) => Ok(()),
         Err(_status) if crate::writable_fs::system_wal_fold_ack_pending() => Ok(()),
@@ -6059,7 +6087,8 @@ fn checkpoint_service_loop_volume(nt_handler: &mut ExecNtHandler) -> u32 {
     // native fold has retained I/O. The checkpoint admission below independently rechecks the
     // physical manifest under its reserve before writing any slot.
     let fold_status = if nt_handler.writable_fs_commit_required
-        && SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire) != 0
+        && (SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire) != 0
+            || crate::writable_fs::pre_capacity_fold_retry_deadline().is_some())
         && !crate::writable_fs::legacy_snapshot_writes_allowed()
         && unsafe { crate::writable_fs::storage_path() }.serves_checkpoint()
     {
@@ -7333,8 +7362,15 @@ unsafe fn rearm_requested_mounted_native_timer(handler: &ExecNtHandler) {
     {
         return;
     }
-    let Some(attempt) = MOUNTED_NATIVE_TIMER_REARM_DEMAND
-        .begin(crate::mounted_volume::mounted_sector_claimable()) else { return };
+    if !MOUNTED_NATIVE_TIMER_REARM_DEMAND.is_pending() {
+        return;
+    }
+    let claimable = if driver_launch::mounted_native_block_next_deadline(monotonic_time_100ns()).is_some() {
+        Some(true)
+    } else {
+        crate::mounted_volume::mounted_sector_claimable()
+    };
+    let Some(attempt) = MOUNTED_NATIVE_TIMER_REARM_DEMAND.begin(claimable) else { return };
     let outcome = delay_timer_rearm(handler);
     let _ = attempt.finish(outcome);
 }
@@ -9209,6 +9245,20 @@ pub(crate) unsafe fn drain_nested_pump_timer_delivery() -> bool {
     true
 }
 
+/// Reports queued by bootstrap or a provider belong to ordinary handler maintenance.
+/// The existing receive poll is the wake for that pass, but only after the root is free
+/// of physical parent/child fences. Keep this at the ordinary receive boundary so a
+/// nested provider cannot publish an unserviceable notification timer.
+unsafe fn request_committed_report_poll_at_ordinary_receive() {
+    if !crate::registry_mutation_work::committed_reports_pending() { return; }
+    let turns = parked_turn_snapshot();
+    if turns.add_device_exclusive || turns.queued_callback_exclusive
+        || held_settlement_owner().is_some()
+        || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+    { return; }
+    crate::timer_deadline::expedite_queued_work_receive_poll(monotonic_time_100ns());
+}
+
 /// A nested receive may ACK a one-shot while the root still owns the current
 /// hosted Reply. Settle that deferred tick in place before using the Reply for
 /// a new receive; the caller must not replay its current message or response.
@@ -9219,6 +9269,8 @@ unsafe fn prepare_service_receive(
         match component_resume::prepare_receive(handler) {
             component_resume::ReceivePreparation::Ready => {
                 crate::section_pagein_work::refresh_published_read_wake();
+                crate::provider_section_map_work::refresh_published_read_wake();
+                request_committed_report_poll_at_ordinary_receive();
                 return arm_root_receive(handler, ReceiveArm::Idle);
             }
             component_resume::ReceivePreparation::PendingDelivery => {
@@ -21406,31 +21458,30 @@ fn hosted_process_wait_snapshot(
         return None;
     }
     let (count, overflow) = nt_handler.hosted_thread_quiesce_records_for_pi(pi, threads);
-    let mut relevant = 0usize;
-    let mut all_parked = true;
-    for thread in threads[..count].iter().copied() {
-        match thread.state {
-            Some(nt_process::ThreadState::Ready) | Some(nt_process::ThreadState::Running) => {
-                relevant += 1;
-                all_parked = false;
-            }
-            Some(nt_process::ThreadState::Waiting) => {
-                relevant += 1;
-                if !thread_wait_state_badge_parked(thread.badge) {
-                    all_parked = false;
+    use nt_hosted_runtime::HostedThreadParkState as ParkState;
+    let census = nt_hosted_runtime::hosted_thread_parked_census(
+        threads[..count]
+            .iter()
+            .copied()
+            .map(|thread| match thread.state {
+                Some(nt_process::ThreadState::Ready) | Some(nt_process::ThreadState::Running) => {
+                    ParkState::ReadyOrRunning
                 }
-            }
-            Some(nt_process::ThreadState::Initialized)
-            | Some(nt_process::ThreadState::Suspended)
-            | Some(nt_process::ThreadState::Terminated)
-            | None => {}
-        }
-    }
+                Some(nt_process::ThreadState::Waiting) => ParkState::Waiting {
+                    parked: thread_wait_state_exact_caller_parked(thread.caller),
+                },
+                Some(nt_process::ThreadState::Initialized)
+                | Some(nt_process::ThreadState::Suspended)
+                | Some(nt_process::ThreadState::Terminated) => ParkState::Inactive,
+                None => ParkState::Unknown,
+            }),
+        overflow,
+    );
     Some(HostedProcessWaitSnapshot {
         owner,
         count,
-        live: overflow || relevant != 0,
-        all_parked: !overflow && relevant != 0 && all_parked,
+        live: census.live,
+        all_parked: census.all_parked,
         overflow,
     })
 }
@@ -21576,30 +21627,6 @@ fn trace_indefinite_wait_park(
     print_str(b" wait=0x");
     print_hex_u64(wait_parked);
     print_str(b"\n");
-}
-
-#[inline]
-fn userinit_shell_frontier_pending(
-    nt_handler: &ExecNtHandler,
-    crash_parked: u64,
-    wait_parked: u64,
-) -> bool {
-    if USERINIT_SHELL_IMAGE_ATTEMPTS.load(Ordering::Relaxed) != 0 {
-        return false;
-    }
-    let Some(userinit_badge) = live_hosted_pi_for_execution_role(
-        nt_handler,
-        nt_exe_image::HostedProcessRole::InteractiveShellBootstrap,
-    )
-    .and_then(|pi| nt_handler.hosted_process_top_badge(pi))
-    else {
-        return false;
-    };
-    if userinit_badge >= 64 {
-        return false;
-    }
-    let userinit_bit = 1u64 << userinit_badge;
-    (crash_parked | wait_parked) & userinit_bit == 0
 }
 
 /// A top-level process badge is the process's main hosted thread, not a listener/worker sub-thread.

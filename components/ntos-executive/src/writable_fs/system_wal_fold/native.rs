@@ -388,20 +388,14 @@ unsafe fn retry_pending_admission() -> Result<bool, u32> {
     // Non-SYSTEM hive records may have extended this same verified WAL while the reserve was
     // released. CM's retained preparation excludes new SYSTEM mutations; accept only a
     // monotonically extended suffix in the same incarnation and replay base.
-    if observed.incarnation != manifest.incarnation
-        || observed.base_serial != manifest.base_serial
-        || observed.high_water_serial < manifest.high_water_serial
-        || observed.high_water_end_lba < manifest.high_water_end_lba
-        || (observed.high_water_serial == manifest.high_water_serial
-            && observed.high_water_end_lba != manifest.high_water_end_lba)
-    {
+    if manifest_contradiction(observed, manifest) {
         return Err(stall_admission(slot, Some(lease), prepared, mount, manifest,
             source_recheck_id, b"retry-manifest-contradiction", nt_fs::STATUS_DATA_ERROR));
     }
     Err(begin_recheck_with_prepared(lease, prepared, observed, mount, source_recheck_id))
 }
 
-unsafe fn begin_recheck_with_prepared(
+pub(super) unsafe fn begin_recheck_with_prepared(
     lease: snapshot_storage::Lease,
     prepared: Option<nt_config_client::PreparedSystemHiveCheckpoint>,
     manifest: nt_fs::WalSnapshotManifest,
@@ -446,6 +440,9 @@ unsafe fn begin_recheck_with_prepared(
 
 pub(super) unsafe fn fold_system_wal_native() -> Result<bool, u32> {
     let _durable = crate::allocator::enter_durable();
+    if (&*core::ptr::addr_of!(PRE_CAPACITY_FOLD)).is_some() {
+        return retry_pre_capacity_fold();
+    }
     if (*core::ptr::addr_of!(EXEC_WRITABLE_FS)).is_none()
         || legacy_snapshot_writes_allowed()
         || WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.load(Ordering::Acquire) {
@@ -459,29 +456,13 @@ pub(super) unsafe fn fold_system_wal_native() -> Result<bool, u32> {
         advance_recheck()?;
         return Err(snapshot_storage::BUSY);
     }
-    // Preserve the fold demand while a live SYSTEM batch drains its exact WAL prefix.
-    super::super::system_wal_batch_native::request_drain_if_active()?;
-    let lease = snapshot_storage::acquire()?;
-    let manifest = snapshot_storage::cached_wal_manifest(&lease).map_err(|status| {
-        block(report_fold_failure(b"cached-manifest-native", status))
-    })?;
-    let restored_required = SYSTEM_WAL_FOLD_REQUIRED.load(Ordering::Acquire);
-    let prepared_result = if restored_required {
-        crate::config_manager_prepare_system_hive_checkpoint_for_restored_wal().map(Some)
-    } else {
-        crate::config_manager_prepare_system_hive_checkpoint()
-    };
-    let prepared = prepared_result.map_err(|status| {
-        trace_fold_admission(b"native", &manifest, restored_required, None, status as u32);
-        status as u32
-    })?;
-    trace_fold_admission(b"native", &manifest, restored_required, Some(prepared.is_some()), 0);
-    if prepared.is_none() && manifest.base_serial == manifest.high_water_serial {
-        return Ok(false);
-    }
-    system_snapshot_capacity::begin_fold(prepared.as_ref().map(|checkpoint| checkpoint.image.len()))?;
-    let mount = *lease.identity();
-    Err(begin_recheck_with_prepared(lease, prepared, manifest, mount, None))
+    prepare_fold_admission(BlockSourceKind::Native)
+}
+
+/// The admitted capacity fence still owns this fold while the no-effect
+/// header refusal waits for its existing retry timer without a physical lease.
+pub(super) unsafe fn admission_pending() -> bool {
+    matches!((&*core::ptr::addr_of!(WORK)).as_ref(), Some(Work::AdmissionPending { .. }))
 }
 
 /// The header recheck this fold is waiting on, while it is rechecking.

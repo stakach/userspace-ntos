@@ -9644,6 +9644,9 @@ impl ExecNtHandler {
                     .pm
                     .thread(runtime.tid as nt_process::ThreadId)
                     .map(|thread| thread.state),
+                caller: self.capture_provider_logical_caller(
+                    pi, runtime.tid, runtime.badge, runtime.tcb,
+                ),
             };
             count += 1;
         }
@@ -10346,25 +10349,17 @@ impl ExecNtHandler {
         self.refresh_process_manager_gates();
         unsafe {
             let at_100ns = monotonic_time_100ns();
-            print_str(b"[pm-dynamic] allocated hosted process pi=");
-            print_u64(child_pi as u64);
-            print_str(b" pid=");
-            print_u64(pid as u64);
-            print_str(b" parent=");
-            print_u64(parent as u64);
-            print_str(b" image=");
-            print_str(name.as_bytes());
-            print_str(b" token=");
-            print_u64(token.raw() as u64);
-            print_str(b" inherited pgen=");
             if let Some(generation) = self.hosted_process_generation(child_pi) {
-                print_u64(generation);
+                crate::serial_records::print_exact_line(format_args!(
+                    "[pm-dynamic] allocated hosted process pi={child_pi} pid={pid} parent={parent} image={name} token={} inherited pgen={generation} at_100ns={at_100ns}",
+                    token.raw(),
+                ));
             } else {
-                print_str(b"unknown");
+                crate::serial_records::print_exact_line(format_args!(
+                    "[pm-dynamic] allocated hosted process pi={child_pi} pid={pid} parent={parent} image={name} token={} inherited pgen=unknown at_100ns={at_100ns}",
+                    token.raw(),
+                ));
             }
-            print_str(b" at_100ns=");
-            print_u64(at_100ns);
-            print_str(b"\n");
         }
         Ok(child_pi)
     }

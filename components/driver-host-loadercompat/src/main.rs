@@ -144,19 +144,10 @@ extern "win64" fn ntos_rtl_init_unicode_string(dest: *mut u8, source: *const u16
     }
 }
 
-/// `RtlCopyUnicodeString(dest, src)` — copy the {Length, Buffer} shallowly (Buffer aliased).
+/// `RtlCopyUnicodeString(dest, src)` — copy into the destination-owned buffer.
 extern "win64" fn ntos_rtl_copy_unicode_string(dest: *mut u8, src: *const u8) {
-    // SAFETY: both are UNICODE_STRING projections.
-    unsafe {
-        if dest.is_null() || src.is_null() {
-            return;
-        }
-        let len = core::ptr::read_unaligned(src as *const u16);
-        let max = core::ptr::read_unaligned(dest as *const u16).max(len);
-        let buf = core::ptr::read_unaligned((src as *const u64).add(1));
-        core::ptr::write_unaligned(dest as *mut u16, len.min(max));
-        core::ptr::write_unaligned((dest as *mut u64).add(1), buf);
-    }
+    // SAFETY: the driver supplies the native counted descriptors and their buffer extents.
+    unsafe { nt_compat_exports::rtl::copy_unicode_string_native(dest, src) }
 }
 
 /// `wcslen(s)` — length in wchars of a NUL-terminated wide string.

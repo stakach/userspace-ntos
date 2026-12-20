@@ -158,6 +158,8 @@ pub(crate) struct HostCaps {
     /// A File owner retained this nested IRP invocation and its enclosing parent. An ACKed
     /// service wait may hand its receive half to that owner until the outer lane parks.
     pub nested_acknowledged_wait_yield: bool,
+    /// Exact detached File entry-parent witness; descriptor and non-File channels have none.
+    pub entry_file_wait: Option<crate::driver_launch::EntryFileWait>,
     /// win32k: carry wide (>4) stack args through caller RSP or explicit `SH_REQ_A4..` staging.
     // Capability-surface documentation (§2.3) — see `usermode_callback`; not read by the pump.
     #[allow(dead_code)]
@@ -3202,6 +3204,27 @@ pub(crate) unsafe fn service_root_for_parked_callback(
 /// the next receive, so root must progress registry and WAL work before that retry.
 pub(crate) unsafe fn service_parked_provider_progress() -> bool {
     match nested_root_progress::nested_root_progress_pass(
+        &nested_root_progress::NestedProgressHost::root(),
+    ) {
+        nested_root_progress::NestedRootProgress::Progressed => true,
+        nested_root_progress::NestedRootProgress::Idle => false,
+        nested_root_progress::NestedRootProgress::Stopped(stop) => {
+            trace_root_progress_stop(&stop);
+            false
+        }
+    }
+}
+
+/// A parked RetryParent can retain an independent reserve holder without owing the member
+/// scheduler service. Use the same exact bracket and report only actual holder progress.
+pub(crate) unsafe fn service_parked_background_holder() -> bool {
+    // A running lane has its own exact continuation, including ownership of a
+    // refused nested restore. The running-lane gate drives it before Receive.
+    // With no lane running, the common bracket has no parent ticket to transfer.
+    if shared_ingress::owner::runtime::running_lane().is_some() {
+        return false;
+    }
+    match nested_root_progress::nested_background_holder_pass(
         &nested_root_progress::NestedProgressHost::root(),
     ) {
         nested_root_progress::NestedRootProgress::Progressed => true,

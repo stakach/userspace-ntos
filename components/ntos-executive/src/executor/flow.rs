@@ -448,6 +448,20 @@ pub(super) unsafe fn mark_wait_parked(
         parks.crash_parked,
         parks.wait_parked,
     );
+    quiesce_if_all_live_parked(parks, nt_handler, exit, pi, ip)
+}
+
+/// Run the ordinary all-live and pending-work gate after a caller has published its
+/// parked state. Preserve the gate's short-circuit order and exit recording for
+/// the existing wait-park path.
+#[track_caller]
+pub(super) unsafe fn quiesce_if_all_live_parked(
+    parks: &Parks,
+    nt_handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+    pi: usize,
+    ip: u64,
+) -> ControlFlow<Turn> {
     // Only the validation profile compiles the retained source-probe owner.
     #[cfg(feature = "source-irp-integration")]
     let source_irp_probe_outstanding =
@@ -473,6 +487,8 @@ pub(super) unsafe fn mark_wait_parked(
         && !crate::mounted_volume::mounted_read_outstanding()
         && !crate::mounted_volume::mounted_directory_outstanding()
         && !driver_launch::mounted_native_physical_irp_pending()
+        && crate::registry_mutation_work::pending_count() == 0
+        && !crate::registry_mutation_work::committed_reports_pending()
         && crate::registry_mutation_work::next_deadline().is_none()
         && !installer_child_span_census::has_pending_gap_observation()
         && crate::mutable_hive_mutation_work::next_deadline(

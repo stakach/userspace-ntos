@@ -294,26 +294,14 @@ pub(super) unsafe fn vm_fault(
             print_str(b" addr=0x");
             print_hex(addr as u32);
             print_str(b" -> terminal thread containment (unrecoverable fault)\n");
-            if is_wl_worker
-                && WINLOGON_MAIN_EVENT_WAIT_PARKED.load(Ordering::Relaxed) != 0
-                && !pre_user_shell_frontier_pending(
-                    &nt_handler,
-                    lp.parks.crash_parked,
-                    lp.parks.wait_parked,
-                    b"winlogon-worker-terminal",
-                )
-                && !defer_quiesce_for_root_continuations(b"winlogon-worker-terminal")
-            {
-                print_str(b"[wl-worker] terminal wall while winlogon main waits for this worker -> run gate\n");
-                lp.exit.stop = lp.msg.m0;
-                lp.exit.record(b"winlogon-worker-terminal");
-                return ControlFlow::Break(Turn::Exit);
-            }
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
             pfilled[pi] = *filled_pages;
-            // Recv the next event WITHOUT replying to the listener (it stays blocked).
+            mark_wait_parked(
+                &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, lp.msg.m0,
+            )?;
+            // The Call is retired; receive with only this contained thread parked.
             let _ = finalize_service_loop_state(&mut nt_handler);
             let (nb, nmi, nm0, nm1, nm2, nm3) =
                 receive(

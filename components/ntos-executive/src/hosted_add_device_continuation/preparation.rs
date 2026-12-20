@@ -126,8 +126,14 @@ unsafe fn start_typed_add_device(
     if let Some(pdo_object) = existing {
         return continue_typed_after_projection(transaction, Ok(pdo_object), epoch, false);
     }
+    let Some(rollback) = transaction.rollback.as_ref() else {
+        return reject_typed_preentry(
+            transaction, nt_status::NtStatus::INVALID_HANDLE, epoch, true,
+        );
+    };
     match dispatch_pdo_projection_progress(
         transaction.projection_instance, crate::initial_system_driver_caller(),
+        ProjectionBankAuthority::Rollback(rollback),
     ) {
         AddDevicePumpProgress::ProjectionCompleted(projected) =>
             continue_typed_after_projection(transaction, projected, epoch, true),

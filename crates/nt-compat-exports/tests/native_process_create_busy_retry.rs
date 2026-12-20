@@ -116,13 +116,17 @@ fn retained_initial_reply_fences_all_parked_quiescence_before_redrive() {
         "one root-continuation predicate must cover initial Reply and callback ownership");
 
     let flow = source("executor/flow.rs");
-    for gate in ["park_and_log", "mark_wait_parked"] {
-        assert!(body(&flow, gate).contains("defer_quiesce_for_root_continuations"),
-            "{gate} must not quiesce while the last parked source has an initial Reply");
-    }
+    assert!(body(&flow, "park_and_log").contains("defer_quiesce_for_root_continuations"),
+        "crash containment must not quiesce while the last parked source has an initial Reply");
+    assert!(body(&flow, "mark_wait_parked").contains("quiesce_if_all_live_parked")
+        && body(&flow, "quiesce_if_all_live_parked")
+            .contains("defer_quiesce_for_root_continuations"),
+        "wait containment must enter the shared Reply-fenced quiescence gate");
     for (file, required) in [
-        ("executor/syscall_tail.rs", 3),
-        ("executor/vm_fault.rs", 3),
+        // Contained SAS and worker-fault paths now use mark_wait_parked's shared
+        // Reply-fenced gate instead of their former direct exits.
+        ("executor/syscall_tail.rs", 2),
+        ("executor/vm_fault.rs", 2),
         ("executor/exceptions.rs", 1),
     ] {
         let text = source(file);
