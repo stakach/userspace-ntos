@@ -12727,6 +12727,86 @@ impl HostedDmaAllocationGuard {
             }
         }
     }
+
+    /// A PutSG callback on an IRQ lane must yield its entered callback to the root when another
+    /// worker holds the allocation gate. The waiter stays on this stack across the service Call;
+    /// a Reply only retries local admission and never authorizes a provider effect.
+    #[track_caller]
+    unsafe fn acquire_for_put_sg(adapter: u64, list: u64, phase: u64) -> Self {
+        use nt_dma_manager::allocation_gate::AllocationWaitAdmission;
+
+        if hosted_irq_lane_context().is_none() {
+            return Self::acquire();
+        }
+        let stamp = Self::stamp();
+        let mut waited = false;
+        loop {
+            match HOSTED_DMA_ALLOCATION_GATE.try_acquire_or_register(stamp) {
+                AllocationWaitAdmission::Acquired(lease) => {
+                    if waited {
+                        HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.fetch_add(1, Ordering::Relaxed);
+                    }
+                    return Self { _lease: lease };
+                }
+                AllocationWaitAdmission::Busy { waiter, .. } => {
+                    waited = true;
+                    let (arena, identity, transaction, depth, grant) = hosted_irq_lane_context()
+                        .unwrap_or_else(|| hosted_irq_lane_protocol_fault(list));
+                    let dispatch = nt_hosted_runtime::HostedIrqArenaToken {
+                        lane_generation: identity.lane_generation,
+                        transaction: transaction.transaction,
+                        sequence: hosted_irq_lane_gs_read(HOSTED_IRQ_LANE_KPCR_SEQUENCE_OFFSET),
+                        depth,
+                        direction: nt_hosted_runtime::HostedIrqLaneDirection::Dispatch,
+                    };
+                    let kind = match arena.dispatch[depth as usize]
+                        .running_kind(&arena.control, identity, dispatch)
+                    {
+                        Ok(kind) => kind,
+                        Err(_) => {
+                            drop(waiter);
+                            hosted_irq_lane_protocol_fault(list);
+                        }
+                    };
+                    use nt_hosted_runtime::{HostedIrqDispatchKind as Kind,
+                        HostedIrqTransactionClass as Class};
+                    let gate_wait_owned = matches!(kind, Kind::InterruptService | Kind::DeferredProcedure)
+                        || (kind == Kind::ProviderImport
+                            && matches!(transaction.class, Class::Interrupt | Class::Dpc));
+                    if depth != 0 || !gate_wait_owned {
+                        // Only the typed import has a root-owned post-dispatch continuation.
+                        // Generic provider callbacks, class/IRP dispatches and same-lane
+                        // nesting still cannot yield this entered worker to the root retry.
+                        HOSTED_DMA_GATE_WAIT_NESTED_WALLED.fetch_add(1, Ordering::Relaxed);
+                        drop(waiter);
+                        hosted_irq_lane_protocol_fault(list);
+                    }
+                    HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.fetch_add(1, Ordering::Relaxed);
+                    let mut arguments = [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+                    arguments[..4].copy_from_slice(&[
+                        phase, adapter, list, waiter.observed_epoch(),
+                    ]);
+                    let result = hosted_irq_lane_service(nt_hosted_runtime::HostedIrqServiceCommand {
+                        kind: nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait,
+                        service_id: FSD_SERVICE_DMA_ADAPTER_LABEL,
+                        target_domain_id: identity.domain_id,
+                        target_domain_cookie: identity.domain_cookie,
+                        authority_cookie: 0,
+                        grant,
+                        argument_count: 4,
+                        arguments,
+                    });
+                    if result.faulted || result.status != STATUS_SUCCESS || result.value_count != 0 {
+                        hosted_irq_lane_protocol_fault(list);
+                    }
+                    drop(waiter);
+                }
+                AllocationWaitAdmission::InvalidOwner => {
+                    hosted_irq_lane_protocol_fault(list);
+                }
+            }
+        }
+    }
 }
 const HOSTED_DMA_RECORD_FLAG_WRITE_TO_DEVICE: u64 = 1;
 const HOSTED_DMA_MAP_REGISTER_SIGNATURE: u64 = 0x4D41_5052_4547_3031; // "MAPREG01"
@@ -13967,14 +14047,14 @@ unsafe fn dma_retire_claimed_map(adapter: u64, claim: DmaRetirementClaim) {
 
 // The spin guard protects only the local shared-record transition. A provider service can
 // suspend this lane and reenter DMA from another lane, so it must run after the guard drops.
-unsafe fn dma_reserve_sg_records(
+unsafe fn dma_reserve_sg_records_under_gate(
+    _allocation_guard: &HostedDmaAllocationGuard,
     adapter: u64,
     map_register_base: u64,
     current_va: u64,
     length: u32,
     write_to_device: u8,
 ) -> Option<DmaSgFlushPlan> {
-    let _allocation_guard = HostedDmaAllocationGuard::acquire();
     let metadata = dma_adapter_metadata(adapter)?;
     if map_register_base == 0 || current_va == 0 || length == 0 {
         return None;
@@ -14005,8 +14085,10 @@ struct DmaSgFlushPlan {
     copyback: Option<(u64, u64, u64)>,
 }
 
-unsafe fn dma_clear_retired_sg_records(claim: DmaRetirementClaim) {
-    let _allocation_guard = HostedDmaAllocationGuard::acquire();
+unsafe fn dma_clear_retired_sg_records_under_gate(
+    _allocation_guard: &HostedDmaAllocationGuard,
+    claim: DmaRetirementClaim,
+) {
     dma_clear_records_for_map(&claim);
 }
 
@@ -14970,9 +15052,20 @@ extern "win64" fn s_dma_put_scatter_gather_list(
         };
         // Mark every local mapping for this token before an external effect. A duplicate PutSG
         // sees the reservation and cannot replay an uncertain provider retirement.
-        let Some(plan) = dma_reserve_sg_records(
-            adapter, map_register, current_va, length, direction,
-        ) else {
+        let plan = {
+            let _allocation_guard = HostedDmaAllocationGuard::acquire_for_put_sg(
+                adapter, scatter_gather, 1,
+            );
+            dma_reserve_sg_records_under_gate(
+                &_allocation_guard,
+                adapter,
+                map_register,
+                current_va,
+                length,
+                direction,
+            )
+        };
+        let Some(plan) = plan else {
             HOSTED_DMA_PUT_SG_RESERVE_FAILED_COUNT.fetch_add(1, Ordering::Relaxed);
             return;
         };
@@ -14980,7 +15073,10 @@ extern "win64" fn s_dma_put_scatter_gather_list(
             dma_copy_bytes(source_va, bounce_va, copy_len);
         }
         if dma_retire_sg_list(adapter, scatter_gather) {
-            dma_clear_retired_sg_records(plan.claim);
+            let _allocation_guard = HostedDmaAllocationGuard::acquire_for_put_sg(
+                adapter, scatter_gather, 2,
+            );
+            dma_clear_retired_sg_records_under_gate(&_allocation_guard, plan.claim);
         }
     }
 }
@@ -16598,7 +16694,8 @@ unsafe fn hosted_irq_lane_invoke(
                 values: [0; nt_hosted_runtime::HOSTED_IRQ_ARENA_RESULT_CAP],
             }
         }
-        nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback => {
+        nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback
+        | nt_hosted_runtime::HostedIrqDispatchKind::ProviderImport => {
             let result = call_hosted_pe(command.routine, &[
                 command.arguments[0],
                 command.arguments[1],
@@ -34762,11 +34859,15 @@ unsafe fn project_provider_dma_state(
     // The provider and dependent own distinct local record arenas. The caller already
     // projected this device's canonical resource state, including its grant. Never
     // replace that grant with the dependent instance's mutable shared-slot contents.
+    clear_provider_dma_request_state(provider_shared);
+    Ok(())
+}
+
+unsafe fn clear_provider_dma_request_state(provider_shared: u64) {
     write_volatile((provider_shared + SH_DMA_REQUESTED_LEN) as *mut u64, 0);
     write_volatile((provider_shared + SH_DMA_ALLOCATED_VA) as *mut u64, 0);
     write_volatile((provider_shared + SH_DMA_ALLOCATED_LOGICAL) as *mut u64, 0);
     write_volatile((provider_shared + SH_DMA_FREED_LOGICAL) as *mut u64, 0);
-    Ok(())
 }
 
 unsafe fn project_provider_resource_state(
@@ -35588,13 +35689,30 @@ impl PrimaryExportFinish {
     }
 }
 
+unsafe fn resolve_provider_export_dependent(
+    dependent_channel: &crate::spawn_hosts::PumpChannel,
+    irq_resources: Option<HostedIrqProviderExportResources>,
+) -> Option<(usize, DriverInstance)> {
+    match irq_resources {
+        Some(resources) => {
+            if !hosted_irq_broker::provider_export_resources_live(resources, dependent_channel) {
+                return None;
+            }
+            instance(resources.source_instance)
+                .filter(|inst| inst.exec_shared_va == dependent_channel.shared_va)
+                .map(|inst| (resources.source_instance, inst))
+        }
+        None => instance_by_shared_va(dependent_channel.shared_va),
+    }
+}
+
 unsafe fn service_hosted_provider_export_with_dispatch<F>(
     dependent_channel: &crate::spawn_hosts::PumpChannel,
     provider_export_rva: u64,
     provider_publication_cookie: u64,
     caller_rsp: u64,
-    mut args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-    mut marshal_window_source: HostedProviderMarshalWindowSource,
+    args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    marshal_window_source: HostedProviderMarshalWindowSource,
     worker_lane: bool,
     force_worker: bool,
     dispatch: F,
@@ -35609,11 +35727,31 @@ where
         Option<hosted_provider_export_lane::Selection>,
     ) -> ExportDispatch,
 {
+    match prepare_hosted_provider_export(dependent_channel, provider_export_rva,
+        provider_publication_cookie, caller_rsp, args, marshal_window_source, worker_lane, force_worker)
+    {
+        Ok(prepared) => prepared.dispatch(dispatch),
+        Err(service) => service,
+    }
+}
+
+/// Prepare the exact marshal, device contexts and dependency lease before any provider
+/// request is published. A refusal owns only the existing preparation rollback.
+unsafe fn prepare_hosted_provider_export(
+    dependent_channel: &crate::spawn_hosts::PumpChannel,
+    provider_export_rva: u64,
+    provider_publication_cookie: u64,
+    caller_rsp: u64,
+    mut args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    mut marshal_window_source: HostedProviderMarshalWindowSource,
+    worker_lane: bool,
+    force_worker: bool,
+) -> Result<PreparedProviderExport, ProviderExportService> {
     HOSTED_PROVIDER_EXPORT_REQUESTS.fetch_add(1, Ordering::Relaxed);
     let Some((_singleton_index, singleton)) =
         find_hosted_provider_singleton_by_cookie(provider_publication_cookie)
     else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     let descriptor = hosted_provider_domain_descriptor(singleton);
     let internal_policy = hosted_provider_internal_rva_marshal_policy(singleton,
@@ -35628,7 +35766,7 @@ where
             .or(internal_policy)
     };
     let Some(policy) = policy else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_NOT_SUPPORTED));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_NOT_SUPPORTED)));
     };
     let packet_array_export = provider_policy_uses_packet_array(policy);
     if packet_array_export {
@@ -35652,17 +35790,18 @@ where
     match plan_hosted_provider_import_binding(Some(descriptor), provider_export_rva) {
         Ok(HostedProviderImportBinding::ProviderDomainCall(_plan)) => {}
         Ok(HostedProviderImportBinding::PrivateDependencyRequired) => {
-            return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY))
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)))
         }
-        Err(_) => return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)),
+        Err(_) => return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER))),
     }
+    let irq_resources = marshal_window_source.irq_export_resources;
     let Some((dependent_index, dependent_inst)) =
-        instance_by_shared_va(dependent_channel.shared_va)
+        resolve_provider_export_dependent(dependent_channel, irq_resources)
     else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     if dependent_index == singleton.instance {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)));
     }
     if policy.side_effect == HostedProviderExportSideEffect::DxgRegistration
         && !hosted_dxg_registration::validate_call(
@@ -35673,7 +35812,7 @@ where
             &args,
         )
     {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)));
     }
     if matches!(policy.side_effect,
         HostedProviderExportSideEffect::DxgInterfaceCallback
@@ -35691,17 +35830,17 @@ where
         print_str(b" cookie=");
         print_u64(provider_publication_cookie);
         print_str(b"\n");
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)));
     }
     let Some(provider_inst) = instance(singleton.instance) else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     if provider_inst.fault_ep == 0
         || provider_inst.pml4 == 0
         || provider_inst.reply_cap == 0
         || provider_inst.driver_object == 0
     {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     }
     match ensure_hosted_provider_domain_dependency(
         singleton.instance,
@@ -35714,56 +35853,61 @@ where
                 &singleton.provider, provider_publication_cookie, provider_export_rva,
                 status, b"dependency",
             );
-            return ProviderExportService::Replied(hosted_provider_export_failure(status));
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
         Err(HostedProviderDependencyError::RetainedUncertain) =>
-            return ProviderExportService::Fenced,
+            return Err(ProviderExportService::Fenced),
     }
     let Some(_dependency_lease) = acquire_hosted_provider_dependency_dispatch_lease(
         singleton.instance,
         dependent_index,
         singleton.provider_publication_cookie,
     ) else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     let dxg_callback = matches!(policy.side_effect,
         HostedProviderExportSideEffect::DxgInterfaceCallback
             | HostedProviderExportSideEffect::DxgVidPnInterfaceQuery
             | HostedProviderExportSideEffect::DxgVidPnMethod);
-    let primary_admits = hosted_ingress_sources::primary_route(singleton.instance)
-        .is_some_and(|route| matches!(
-            crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(route),
-            Ok(true)
-        ));
-    let reentrant = if force_worker || nt_hosted_runtime::hosted_provider_export_needs_worker(
-        dxg_callback, primary_admits,
-    ) {
+    let needs_worker = if irq_resources.is_some() {
+        // The exact IRQ dispatch lane has already been prepared independently of
+        // the ordinary primary route. DXG still explicitly requires its worker.
+        dxg_callback
+    } else {
+        let primary_admits = hosted_ingress_sources::primary_route(singleton.instance)
+            .is_some_and(|route| matches!(
+                crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(route),
+                Ok(true)
+            ));
+        nt_hosted_runtime::hosted_provider_export_needs_worker(dxg_callback, primary_admits)
+    };
+    let reentrant = if force_worker || needs_worker {
         // An in-place dispatch (an IRQ arena's) cannot run on a worker lane, so it starts
         // none: the worker's startup pump would have no owner here (#420).
         if !worker_lane {
             print_str(b"[provider-export] reject stage=dxg-worker-in-place\n");
-            return ProviderExportService::Replied(
-                hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST));
+            return Err(ProviderExportService::Replied(
+                hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
         }
         let Some(owner) = hosted_provider_object_owner_for_pair(singleton.instance, dependent_index)
         else {
             print_str(b"[provider-export] reject stage=dxg-worker-owner\n");
-            return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
         };
         let dependent = hosted_provider_export_lane::Dependent::Hosted(dependent_index);
         match hosted_provider_export_lane::prepare(
             singleton.instance, dependent, owner, provider_publication_cookie) {
             Ok(hosted_provider_export_lane::PrepareState::Ready) => {}
             Ok(hosted_provider_export_lane::PrepareState::Pending) =>
-                return ProviderExportService::WaitingWorker,
+                return Err(ProviderExportService::WaitingWorker),
             Ok(hosted_provider_export_lane::PrepareState::Fenced) =>
-                return ProviderExportService::Fenced,
+                return Err(ProviderExportService::Fenced),
             Err(status) => {
                 print_str(b"[provider-export] reject stage=dxg-worker-prepare status=0x");
                 print_hex(status.raw() as u32);
                 print_str(b"\n");
-                return ProviderExportService::Replied(
-                    hosted_provider_export_failure(status.raw() as i32));
+                return Err(ProviderExportService::Replied(
+                    hosted_provider_export_failure(status.raw() as i32)));
             }
         }
         let Some(selection) = hosted_provider_export_lane::select(
@@ -35771,12 +35915,12 @@ where
         else {
             // Admission may become Busy after the first Ready observation. Recheck the exact
             // row before deciding whether another tail attempt or a permanent fence is owed.
-            return match hosted_provider_export_lane::prepare(
+            return Err(match hosted_provider_export_lane::prepare(
                 singleton.instance, dependent, owner, provider_publication_cookie) {
                 Ok(hosted_provider_export_lane::PrepareState::Pending) =>
                     ProviderExportService::WaitingWorker,
                 _ => ProviderExportService::Fenced,
-            };
+            });
         };
         let Some(window) = HostedProviderMarshalWindow::new(
             selection.component_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE)
@@ -35784,19 +35928,32 @@ where
             selection.executive_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE)
                 .unwrap_or(0),
             SH_PROVIDER_EXPORT_MARSHAL_BYTES,
-        ) else { return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)); };
+        ) else { return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER))); };
         marshal_window_source.target_exact = Some(window);
         Some(selection)
     } else { None };
-    let provider_shared = reentrant.map_or(provider_inst.exec_shared_va, |row| row.executive_shared);
-    let provider_cnode = reentrant.map_or(provider_inst.cnode, |row| row.cnode);
+    if let Some(resources) = irq_resources {
+        if worker_lane || reentrant.is_some()
+            || resources.source_instance != dependent_index
+            || resources.target_instance != singleton.instance
+            || !hosted_irq_broker::provider_export_resources_live(resources, dependent_channel)
+        {
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
+        }
+    }
+    let (dependent_shared, provider_shared, provider_cnode) = match irq_resources {
+        Some(resources) => (resources.source_shared, resources.target_shared, resources.target_cnode),
+        None => (dependent_channel.shared_va,
+            reentrant.map_or(provider_inst.exec_shared_va, |row| row.executive_shared),
+            reentrant.map_or(provider_inst.cnode, |row| row.cnode)),
+    };
     let Some(marshal_window) = marshal_window_source.resolve(provider_shared) else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     let Some(exec_code_va) =
         ExecVaWindow::try_for_instance(singleton.instance).map(|win| win.code_va)
     else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     let original_args = args;
     trace_hosted_provider_export_frame(
@@ -35814,8 +35971,54 @@ where
         &args,
         0,
     );
-    let dependent_binding = current_hosted_device_dispatch_binding(dependent_index)
-        .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id));
+    let dependent_binding = match irq_resources {
+        Some(resources) => {
+            // The depth-local marshal slot does not isolate the mutable resource/DMA
+            // projection or port capabilities of a target's entered, suspended parent.
+            // Even a scalar export may modify that physical bank. Until the bank can
+            // be preserved across nesting, admit only a separately owned transaction.
+            if !resources.target_owns_transaction {
+                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_POSSIBLE_DEADLOCK)));
+            }
+            match resources.binding {
+                Some(binding) => {
+                    // Canonical identity and resource availability are separate. A
+                    // resource-free device must not acquire a DMA authority context.
+                    if hosted_device_binding_by_device_id(binding.device_id) != Some(binding) {
+                        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
+                    }
+                    hosted_resource_binding_by_device_id(binding.device_id)
+                }
+                None => None,
+            }
+        }
+        None => current_hosted_device_dispatch_binding(dependent_index)
+            .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id)),
+    };
+    // Existing marshal helpers consult the active device context. Bind the exact IRQ
+    // source bank first, so a primary context interrupted by this IRQ cannot lend its
+    // unrelated device authority. A resource-free IRQ must not inherit a context.
+    let _irq_source_context = if irq_resources.is_some() {
+        let ambient = current_hosted_device_dispatch_binding(dependent_index);
+        if let Some(binding) = dependent_binding {
+            if binding.instance != dependent_index && ambient.is_some() {
+                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
+            }
+            match HostedDeviceDispatchContextGuard::enter(binding.instance, binding)
+                .and_then(|mut guard| {
+                    guard.bind_projection_shared(dependent_shared)?;
+                    Ok(guard)
+                }) {
+                Ok(guard) => Some(guard),
+                Err(status) => return Err(ProviderExportService::Replied(hosted_provider_export_failure(status.raw()))),
+            }
+        } else {
+            if ambient.is_some() {
+                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
+            }
+            None
+        }
+    } else { None };
     let mut marshal_state = match prepare_provider_export_marshal(
         policy,
         singleton.instance,
@@ -35835,7 +36038,7 @@ where
                 status,
                 b"marshal",
             );
-            return ProviderExportService::Replied(hosted_provider_export_failure(status));
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
     };
 
@@ -35846,14 +36049,14 @@ where
             &mut marshal_state, &mut args)
         {
             abort_provider_export_marshal_before_dispatch(&marshal_state);
-            return ProviderExportService::Replied(hosted_provider_export_failure(status));
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
     }
 
     // Own the exact worker bank before projecting resources into it. A kept export retains this
     // context with its continuation until the provider really returns.
     let _device_dispatch_context = if let Some(binding) = dependent_binding {
-        let admitted = HostedDeviceDispatchContextGuard::enter(dependent_index, binding)
+        let admitted = HostedDeviceDispatchContextGuard::enter(binding.instance, binding)
             .and_then(|mut guard| {
                 guard.bind_projection_shared(provider_shared)?;
                 Ok(guard)
@@ -35862,8 +36065,8 @@ where
             Ok(guard) => Some(guard),
             Err(status) => {
                 abort_provider_export_marshal_before_dispatch(&marshal_state);
-                return ProviderExportService::Replied(
-                    hosted_provider_export_failure(status.raw()));
+                return Err(ProviderExportService::Replied(
+                    hosted_provider_export_failure(status.raw())));
             }
         }
     } else {
@@ -35872,7 +36075,7 @@ where
     if let Some(binding) = dependent_binding {
         if let Err(status) = project_provider_resource_state(
             binding,
-            dependent_channel.shared_va,
+            dependent_shared,
             provider_shared,
             provider_cnode,
         ) {
@@ -35884,7 +36087,17 @@ where
                 b"resource",
             );
             abort_provider_export_marshal_before_dispatch(&marshal_state);
-            return ProviderExportService::Replied(hosted_provider_export_failure(status));
+            if irq_resources.is_some()
+                && hosted_port_projection_owner(provider_cnode).is_none_or(|owner| {
+                    !hosted_port_projection::retirement_allowed(provider_cnode, owner)
+                })
+            {
+                // A provider child has not entered, but a failed native port-cap
+                // delete/copy may still own the exact target CNode. Preserve the
+                // broker's target transaction and authority lease until reconciled.
+                return Err(ProviderExportService::Fenced);
+            }
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
     } else if marshal_state.resource_projection_required {
         trace_hosted_provider_export_rejection(
@@ -35895,17 +36108,33 @@ where
             b"resource-required",
         );
         abort_provider_export_marshal_before_dispatch(&marshal_state);
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
+    } else if irq_resources.is_some() {
+        // A new private transaction can reuse the lane from an earlier resource-bearing
+        // call. Clear its physical port caps and previous device fields before entry.
+        // The earlier projection's canonical allocation/graph leases remain owned.
+        if let Err(status) = prepare_hosted_dpc_resource_projection(
+            None, singleton.instance, provider_shared, provider_cnode,
+        ) {
+            trace_hosted_provider_export_rejection(
+                &singleton.provider, provider_publication_cookie, provider_export_rva,
+                status.raw(), b"resource-clear",
+            );
+            abort_provider_export_marshal_before_dispatch(&marshal_state);
+            // The CNode ledger may own an uncertain delete. Retain the exact IRQ
+            // session and its target transaction; no normal service Reply is safe.
+            return Err(ProviderExportService::Fenced);
+        }
+        clear_provider_dma_request_state(provider_shared);
     }
     let image_frames = if provider_inst.image_frames == 0 {
         singleton.image_frames
     } else {
         provider_inst.image_frames
     };
-    let dispatched = dispatch(singleton, provider_inst, exec_code_va, &args, caller_rsp, reentrant);
     let tail = ProviderExportTail {
         policy, marshal_state, singleton, provider_inst, dependent_index, dependent_inst,
-        dependent_binding, dependent_shared: dependent_channel.shared_va, provider_shared,
+        dependent_binding, dependent_shared, provider_shared,
         original_args, args, packet_array_export,
         packet_before: [
             packet_array_protocol_receive_requests_before,
@@ -35914,50 +36143,50 @@ where
             packet_array_protocol_receive_packet_completions_before,
         ],
         provider_publication_cookie, provider_export_rva, caller_rsp, image_frames,
-        _device_dispatch_context, _dependency_lease,
+        _device_dispatch_context: ProviderExportResourceContexts {
+            _target: _device_dispatch_context, _source: _irq_source_context,
+        },
+        _dependency_lease,
     };
-    match dispatched {
-        ExportDispatch::Refused(status) => ProviderExportService::Replied(tail.finish(Err(status))),
-        ExportDispatch::Returned(result) => ProviderExportService::Replied(tail.finish(result)),
-        ExportDispatch::Kept(kept) => ProviderExportService::Kept(PendingProviderExport { kept, tail }),
-        ExportDispatch::RootTurn { finish, turn } =>
-            ProviderExportService::RootTurn { finish, turn, tail },
-    }
+    Ok(PreparedProviderExport { tail, exec_code_va, reentrant })
 }
 
-/// A provider export whose dispatch always returns in place (it never runs a component
-/// pump that can stop unfinished), such as an IRQ arena's provider import.
-unsafe fn service_hosted_provider_export_returning<F>(
-    dependent_channel: &crate::spawn_hosts::PumpChannel,
-    provider_export_rva: u64,
-    provider_publication_cookie: u64,
-    caller_rsp: u64,
-    args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-    marshal_window_source: HostedProviderMarshalWindowSource,
-    dispatch: F,
-) -> u64
-where
-    F: FnOnce(
-        HostedProviderSingleton,
-        DriverInstance,
-        u64,
-        &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-        u64,
-        Option<hosted_provider_export_lane::Selection>,
-    ) -> Result<u64, i32>,
-{
-    match service_hosted_provider_export_with_dispatch(
-        dependent_channel, provider_export_rva, provider_publication_cookie, caller_rsp, args,
-        marshal_window_source, false, false,
-        |singleton, provider_inst, exec_code_va, args, caller_rsp, reentrant|
-            ExportDispatch::Returned(dispatch(singleton, provider_inst, exec_code_va, args,
-                caller_rsp, reentrant)),
-    ) {
-        ProviderExportService::Replied(value) => value,
-        // Only a Kept dispatch produces a kept service, and this dispatch never builds one.
-        ProviderExportService::Kept(_) | ProviderExportService::RootTurn { .. }
-            | ProviderExportService::WaitingWorker | ProviderExportService::Fenced =>
-            unreachable!("returning export dispatch was retained"),
+/// Move-only owner of a prepared export. It must either enter the selected provider or
+/// settle a certified no-entry refusal. No provider result is owned during preparation.
+#[must_use = "enter or abort the exact prepared provider export"]
+struct PreparedProviderExport {
+    tail: ProviderExportTail,
+    exec_code_va: u64,
+    reentrant: Option<hosted_provider_export_lane::Selection>,
+}
+
+impl PreparedProviderExport {
+    unsafe fn refuse_before_dispatch(self, status: i32) -> u64 {
+        self.tail.refuse_before_dispatch(status)
+    }
+
+    unsafe fn dispatch<F>(self, dispatch: F) -> ProviderExportService
+    where
+        F: FnOnce(
+            HostedProviderSingleton,
+            DriverInstance,
+            u64,
+            &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+            u64,
+            Option<hosted_provider_export_lane::Selection>,
+        ) -> ExportDispatch,
+    {
+        let Self { tail, exec_code_va, reentrant } = self;
+        let dispatched = dispatch(tail.singleton, tail.provider_inst, exec_code_va, &tail.args,
+            tail.caller_rsp, reentrant);
+        match dispatched {
+            ExportDispatch::Refused(status) =>
+                ProviderExportService::Replied(tail.refuse_before_dispatch(status)),
+            ExportDispatch::Returned(result) => ProviderExportService::Replied(tail.finish(result)),
+            ExportDispatch::Kept(kept) => ProviderExportService::Kept(PendingProviderExport { kept, tail }),
+            ExportDispatch::RootTurn { finish, turn } =>
+                ProviderExportService::RootTurn { finish, turn, tail },
+        }
     }
 }
 
@@ -36013,6 +36242,13 @@ impl ProviderExportStep {
     }
 }
 
+/// The source IRQ context is entered first and the target projection second. Field drop
+/// order is their exact reverse stack order, including certified no-entry refusal.
+struct ProviderExportResourceContexts {
+    _target: Option<HostedDeviceDispatchContextGuard>,
+    _source: Option<HostedDeviceDispatchContextGuard>,
+}
+
 /// Everything after the dispatch: marshal write-back or abort, side effects, DMA and resource
 /// completion, and the dependency lease, which stays held until the export has returned.
 struct ProviderExportTail {
@@ -36033,11 +36269,22 @@ struct ProviderExportTail {
     provider_export_rva: u64,
     caller_rsp: u64,
     image_frames: u64,
-    _device_dispatch_context: Option<HostedDeviceDispatchContextGuard>,
+    _device_dispatch_context: ProviderExportResourceContexts,
     _dependency_lease: HostedProviderDependencyDispatchLease,
 }
 
 impl ProviderExportTail {
+    /// A typed dispatch refusal precedes native request publication. Existing allocations
+    /// scheduled for a provider free remain live until the provider really enters.
+    unsafe fn refuse_before_dispatch(self, status: i32) -> u64 {
+        trace_hosted_provider_export_rejection(
+            &self.singleton.provider, self.provider_publication_cookie,
+            self.provider_export_rva, status, b"dispatch",
+        );
+        abort_provider_export_marshal_before_dispatch(&self.marshal_state);
+        hosted_provider_export_failure(status)
+    }
+
     unsafe fn finish(self, dispatched: Result<u64, i32>) -> u64 {
         let Self {
             policy, marshal_state, singleton, provider_inst, dependent_index, dependent_inst,
@@ -36985,16 +37232,33 @@ impl HostedProviderMarshalWindow {
     }
 }
 
+/// Root-authenticated physical resource banks for an IRQ provider import. A marshal window
+/// by itself is not authority over a resource bank, CNode, or device.
+#[derive(Clone, Copy)]
+struct HostedIrqProviderExportResources {
+    source_instance: usize,
+    source_identity: nt_hosted_runtime::HostedIrqLaneIdentity,
+    source_shared: u64,
+    target_instance: usize,
+    target_identity: nt_hosted_runtime::HostedIrqLaneIdentity,
+    target_shared: u64,
+    target_cnode: u64,
+    target_owns_transaction: bool,
+    binding: Option<HostedDeviceBinding>,
+}
+
 #[derive(Clone, Copy)]
 struct HostedProviderMarshalWindowSource {
     target_exact: Option<HostedProviderMarshalWindow>,
     source_windows: [Option<HostedProviderMarshalWindow>; 2],
+    irq_export_resources: Option<HostedIrqProviderExportResources>,
 }
 
 impl HostedProviderMarshalWindowSource {
     const LEGACY_SHARED_BANK: Self = Self {
         target_exact: None,
         source_windows: [None; 2],
+        irq_export_resources: None,
     };
 
     fn exact(
@@ -37005,6 +37269,7 @@ impl HostedProviderMarshalWindowSource {
         Self {
             target_exact: Some(target),
             source_windows: [Some(source_primary), Some(source_secondary)],
+            irq_export_resources: None,
         }
     }
 
@@ -55457,6 +55722,14 @@ struct HostedDeviceDispatchContextGuard {
 }
 
 impl HostedDeviceDispatchContextGuard {
+    /// Permanently remove this uncertain context's ambient selector while preserving its
+    /// exact durable ticket in the quarantined native owner.
+    unsafe fn fence(mut self) -> SuspendedHostedDeviceDispatchContext {
+        let ticket = self.ticket.take().expect("active device context missing ticket");
+        hosted_device_dispatch_contexts_mut().fence_binding(ticket);
+        SuspendedHostedDeviceDispatchContext { ticket }
+    }
+
     unsafe fn enter(
         instance: usize,
         binding: HostedDeviceBinding,
@@ -56360,6 +56633,14 @@ static HOSTED_IRQ_EVENTS_RECEIVED: AtomicU64 = AtomicU64::new(0);
 static HOSTED_IRQ_SERVICE_TRACE: HostedIrqServiceTrace = HostedIrqServiceTrace::new();
 static HOSTED_IRQ_EVENTS_DEFERRED_BUSY: AtomicU64 = AtomicU64::new(0);
 static HOSTED_IRQ_EVENTS_ACKNOWLEDGED: AtomicU64 = AtomicU64::new(0);
+// Aggregate event counts only: retries can add multiple attempts/no-release checks, and a
+// service can complete without first parking if release precedes root receipt. Concurrent
+// PutSG waiters are not paired by these counters. Only the periodic root census prints them.
+static HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_NO_RELEASE_CHECKS: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_SERVICE_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_NESTED_WALLED: AtomicU64 = AtomicU64::new(0);
 static mut HOSTED_DEVICE_PROPERTY_TRANSFERS: Option<HostedDevicePropertyTransferTable> = None;
 static mut HOSTED_PNP_TRANSACTIONS: Option<Vec<HostedPnpTransaction>> = None;
 static mut HOSTED_PNP_PENDING_PROOFS: Option<nt_driver_start::PendingStartProofLedger> = None;
@@ -62796,6 +63077,13 @@ unsafe fn hosted_irq_cr8_fault_lane(
 }
 
 unsafe fn hosted_irq_lane_is_referenced(lane: &HostedIrqLaneRuntime) -> bool {
+    let active_dma_wait = (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter().any(|row| {
+        row.broker.references_lane(lane.identity) || row.scan.leases().iter().any(|held| {
+            held.connection.binding.projection_instance == lane.projection_instance
+                && held.connection.binding.projection_domain == lane.domain
+                && held.connection.lane_generation == lane.identity.lane_generation
+        })
+    });
     let connection = hosted_irq_connections().is_some_and(|connections| {
         connections.iter().any(|connection| {
             connection.rundown.disposition() == InterruptConnectionDisposition::Active
@@ -62810,6 +63098,7 @@ unsafe fn hosted_irq_lane_is_referenced(lane: &HostedIrqLaneRuntime) -> bool {
         lane.identity.lane_generation,
     );
     hosted_irq_broker::quarantine_blocks_lane_retirement(lane.identity)
+        || active_dma_wait
         || hosted_irq_stack_lease::blocks_lane_retirement(lane.identity)
         || hosted_class_callback_thunk::references_irq_lane(
             lane.projection_instance,
@@ -62823,7 +63112,10 @@ unsafe fn hosted_irq_lane_is_referenced(lane: &HostedIrqLaneRuntime) -> bool {
         })
         || hosted_provider_domain_dependencies().is_some_and(|dependencies| {
             dependencies.iter().copied().any(|dependency| {
-                hosted_provider_domain_dependency_is_live(dependency)
+                // An entered dependency lease still owns both exact lane generations
+                // while rundown refuses new dispatches, including during a stack-owned retry.
+                (hosted_provider_domain_dependency_is_live(dependency)
+                    || (dependency.present && dependency.in_flight != 0))
                     && (dependency.dependent_instance == lane.projection_instance
                         && dependency.dependent_domain == lane.domain
                         && dependency.dependent_lane_generation
@@ -63066,6 +63358,18 @@ pub(crate) fn hosted_irq_delivery_census() -> (u64, u64, u64, u64, u64) {
     )
 }
 
+/// Aggregate PutSG gate events, sampled only by the periodic root census. They identify a live
+/// path but do not correlate concurrent waiters or establish a particular wake's owner.
+pub(crate) fn hosted_dma_gate_wait_census() -> (u64, u64, u64, u64, u64) {
+    (
+        HOSTED_DMA_GATE_WAIT_WORKER_SERVICE_ATTEMPTS.load(Ordering::Relaxed),
+        HOSTED_DMA_GATE_WAIT_NO_RELEASE_CHECKS.load(Ordering::Relaxed),
+        HOSTED_DMA_GATE_WAIT_SERVICE_COMPLETED.load(Ordering::Relaxed),
+        HOSTED_DMA_GATE_WAIT_WORKER_ADMITTED.load(Ordering::Relaxed),
+        HOSTED_DMA_GATE_WAIT_NESTED_WALLED.load(Ordering::Relaxed),
+    )
+}
+
 /// Rows and heap bytes of the driver-host tables that keep one record per completed operation
 /// until instance teardown: caller IRP terminal ACKs, File storage ACKs, DMA private-graph
 /// tombstones and DMA adapter tombstones. A table whose owner is busy reports `None`.
@@ -63085,6 +63389,8 @@ pub(crate) fn hosted_retained_record_census() -> [Option<(usize, usize)>; 4] {
 
 pub(crate) fn hosted_irq_work_pending() -> bool {
     HOSTED_IRQ_PENDING_EVENTS.load(Ordering::Acquire) != 0
+        || unsafe { !(&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).is_empty() }
+        || unsafe { hosted_irq_broker::active_dma_gate_dpc_pending() }
 }
 
 pub(crate) fn hosted_irq_retry_next_deadline() -> Option<u64> {
@@ -63138,6 +63444,11 @@ unsafe fn release_hosted_irq_line_caps(
     line: &mut HostedIrqLine,
     connection_deliveries_drained: bool,
 ) -> u64 {
+    if (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter()
+        .any(|row| row.line.rundown.identity() == line.rundown.identity())
+    {
+        return 1;
+    }
     if (&*core::ptr::addr_of!(QUARANTINED_IRQ_DELIVERIES)).iter()
         .any(|row| row.delivery.identity == line.rundown.identity())
     {
@@ -63507,6 +63818,14 @@ unsafe fn retire_hosted_irq_connection(
         Err(error) => return Err(hosted_hal_status(error)),
     }
     let physical_line = connection.physical_line;
+    if (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter().any(|row| {
+        row.scan.leases().iter().any(|held| {
+            held.lease.identity == connection.rundown.identity()
+                && held.connection.route == connection.route
+        })
+    }) {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
     let last_on_line = hosted_irq_connections().is_none_or(|connections| {
         connections.iter().enumerate().all(|(index, candidate)| {
             index == connection_index
@@ -63675,6 +63994,7 @@ unsafe fn hosted_irq_projection_matches(connection: HostedIrqConnection) -> bool
 enum HostedIrqConnectionDispatchOutcome {
     Completed(bool),
     DeferredBusy,
+    Parked(hosted_irq_broker::HostedIrqParkedSession),
     Quarantined,
 }
 
@@ -63754,35 +64074,15 @@ unsafe fn dispatch_hosted_irq_connection_on_lane(
             Err(status)
         }
         Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Completed(result)) => {
-            if result.faulted || result.status != STATUS_SUCCESS || result.value_count != 1 {
-                refresh_hosted_device_resource_state(binding, irq_shared);
-                return Err(if result.status == STATUS_SUCCESS {
-                    nt_status::NtStatus::INVALID_DEVICE_REQUEST
-                } else {
-                    nt_status::NtStatus(result.status)
-                });
-            }
-            let claimed = result.claimed();
-            let deliveries =
-                read_volatile((irq_shared + SH_RESOURCE_INTERRUPT_DELIVERIES) as *const u64);
-            write_volatile(
-                (irq_shared + SH_RESOURCE_INTERRUPT_DELIVERED_VECTOR) as *mut u64,
-                route.tokens.vector as u64,
-            );
-            write_volatile(
-                (irq_shared + SH_RESOURCE_INTERRUPT_ISR_CLAIMED) as *mut u64,
-                claimed as u64,
-            );
-            write_volatile(
-                (irq_shared + SH_RESOURCE_INTERRUPT_DELIVERIES) as *mut u64,
-                deliveries.saturating_add(1),
-            );
-            refresh_hosted_device_resource_state(binding, irq_shared);
-            Ok(HostedIrqConnectionDispatchOutcome::Completed(claimed))
+            record_hosted_irq_completed(binding, route, irq_shared, result)
+                .map(HostedIrqConnectionDispatchOutcome::Completed)
         }
         Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::DeferredBusy) => {
             refresh_hosted_device_resource_state(binding, irq_shared);
             Ok(HostedIrqConnectionDispatchOutcome::DeferredBusy)
+        }
+        Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Parked(owner)) => {
+            Ok(HostedIrqConnectionDispatchOutcome::Parked(owner))
         }
         Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Quarantined) => {
             Ok(HostedIrqConnectionDispatchOutcome::Quarantined)
@@ -63790,15 +64090,257 @@ unsafe fn dispatch_hosted_irq_connection_on_lane(
     }
 }
 
+unsafe fn record_hosted_irq_completed(
+    binding: HostedDeviceBinding,
+    route: nt_resource_manager::ConnectedInterrupt,
+    irq_shared: u64,
+    result: nt_hosted_runtime::HostedIrqArenaResult,
+) -> Result<bool, nt_status::NtStatus> {
+    if result.faulted || result.status != STATUS_SUCCESS || result.value_count != 1 {
+        refresh_hosted_device_resource_state(binding, irq_shared);
+        return Err(if result.status == STATUS_SUCCESS {
+            nt_status::NtStatus::INVALID_DEVICE_REQUEST
+        } else {
+            nt_status::NtStatus(result.status)
+        });
+    }
+    let claimed = result.claimed();
+    let deliveries = read_volatile((irq_shared + SH_RESOURCE_INTERRUPT_DELIVERIES) as *const u64);
+    write_volatile((irq_shared + SH_RESOURCE_INTERRUPT_DELIVERED_VECTOR) as *mut u64,
+        route.tokens.vector as u64);
+    write_volatile((irq_shared + SH_RESOURCE_INTERRUPT_ISR_CLAIMED) as *mut u64,
+        claimed as u64);
+    write_volatile((irq_shared + SH_RESOURCE_INTERRUPT_DELIVERIES) as *mut u64,
+        deliveries.saturating_add(1));
+    refresh_hosted_device_resource_state(binding, irq_shared);
+    Ok(claimed)
+}
+
 enum HostedIrqServiceOutcome {
     Serviced(u64),
     DeferredBusy,
+    Parked,
 }
 
 #[derive(Clone, Copy)]
 struct HostedIrqLeasedConnection {
     connection: HostedIrqConnection,
     lease: InterruptConnectionLease,
+}
+
+impl core::borrow::Borrow<InterruptConnectionLease> for HostedIrqLeasedConnection {
+    fn borrow(&self) -> &InterruptConnectionLease { &self.lease }
+}
+
+struct ActiveDmaGateIrq {
+    line: HostedIrqLine,
+    scan: nt_kernel_exec::RetainedInterruptScanOwner<
+        hosted_irq_broker::HostedIrqGateWaitKey,
+        HostedIrqLeasedConnection,
+    >,
+    broker: hosted_irq_broker::HostedIrqParkedSession,
+    claimed: u64,
+    dispatched: u64,
+    due_100ns: u64,
+}
+
+static mut ACTIVE_DMA_GATE_IRQS: Vec<ActiveDmaGateIrq> = Vec::new();
+
+unsafe fn active_dma_gate_irq_still_owned(row: &ActiveDmaGateIrq) -> bool {
+    let delivery = row.scan.delivery();
+    let line_current = hosted_irq_lines().is_some_and(|lines| lines.iter().any(|line| {
+        line.rundown.identity() == delivery.identity
+            && line.physical_line == row.line.physical_line
+            && line.event_bit == row.line.event_bit
+            && line.handler_cap == row.line.handler_cap
+            && line.rundown.disposition() == nt_kernel_exec::InterruptLineDisposition::Active
+            && line.rundown.phase()
+                == nt_kernel_exec::InterruptLineDeliveryPhase::Scanning(delivery.sequence)
+            && !line.rundown.hardware_masked()
+    }));
+    line_current
+        && row.scan.leases().iter().all(|held| {
+            hosted_irq_connections().is_some_and(|connections| connections.iter().any(|live| {
+                *live == held.connection
+                    && live.rundown.has_delivery_lease()
+                    && hosted_physical_irq_lease_live(
+                        live.route.tokens.interrupt_id, live.route,
+                    )
+            }))
+        })
+        && row.scan.leases().iter().any(|held| held.connection == row.broker.connection())
+}
+
+unsafe fn quarantine_active_dma_gate_irq(row: ActiveDmaGateIrq) -> nt_status::NtStatus {
+    row.broker.quarantine();
+    let (delivery, leased) = row.scan.into_quarantine_parts();
+    retain_walled_irq_delivery(row.line, delivery, leased)
+}
+
+unsafe fn poll_active_dma_gate_irqs() -> u64 {
+    let _durable = crate::allocator::enter_durable();
+    let budget = (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).len();
+    let mut serviced = 0u64;
+    for _ in 0..budget {
+        // Other retained deliveries may have consumed the originally reserved quarantine
+        // slots. Keep this scan and broker in their current table until both can be retained.
+        if !hosted_irq_broker::reserve_quarantined_session()
+            || (&mut *core::ptr::addr_of_mut!(QUARANTINED_IRQ_DELIVERIES)).try_reserve(1).is_err()
+        {
+            HOSTED_IRQ_RETRY_WAKE.publish(crate::monotonic_time_100ns()
+                .saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS));
+            break;
+        }
+        let Some(mut row) = nt_kernel_exec::take_next_retained_interrupt_row(
+            &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)) else { break; };
+        let now = crate::monotonic_time_100ns();
+        if !active_dma_gate_irq_still_owned(&row) {
+            let _ = quarantine_active_dma_gate_irq(row);
+            continue;
+        }
+        if row.due_100ns > now {
+            HOSTED_IRQ_RETRY_WAKE.publish(row.due_100ns);
+            (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).push(row);
+            continue;
+        }
+        if row.broker.release_observed() == Some(false) {
+            row.due_100ns = now.saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS);
+            HOSTED_IRQ_RETRY_WAKE.publish(row.due_100ns);
+            (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).push(row);
+            continue;
+        }
+        let Some(key) = row.broker.key() else {
+            let _ = quarantine_active_dma_gate_irq(row);
+            continue;
+        };
+        let connection = row.broker.connection();
+        let line = row.line;
+        let claimed_before = row.claimed;
+        let dispatched_before = row.dispatched;
+        let mut scan = row.scan;
+        match row.broker.resume() {
+            Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Parked(broker)) => {
+                let Some(next_key) = broker.key() else {
+                    broker.quarantine();
+                    let (delivery, leased) = scan.into_quarantine_parts();
+                    let _ = retain_walled_irq_delivery(line, delivery, leased);
+                    continue;
+                };
+                if scan.rekey_parked(key, next_key).is_err() {
+                    broker.quarantine();
+                    let (delivery, leased) = scan.into_quarantine_parts();
+                    let _ = retain_walled_irq_delivery(line, delivery, leased);
+                    continue;
+                }
+                let due = crate::monotonic_time_100ns()
+                    .saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS);
+                (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).push(ActiveDmaGateIrq {
+                    line, scan, broker, claimed: claimed_before, dispatched: dispatched_before,
+                    due_100ns: due,
+                });
+                HOSTED_IRQ_RETRY_WAKE.publish(due);
+            }
+            Ok(hosted_irq_broker::HostedIrqRootDispatchOutcome::Completed(result)) => {
+                let completed = hosted_device_binding_by_device_id(connection.binding.device_id)
+                    .filter(|binding| *binding == connection.binding)
+                    .and_then(|binding| hosted_irq_private_projection(connection)
+                        .map(|(shared, _)| (binding, shared)))
+                    .ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED)
+                    .and_then(|(binding, shared)| {
+                        record_hosted_irq_completed(binding, connection.route, shared, result)
+                    });
+                let Ok(is_claimed) = completed else {
+                    let (delivery, leased) = scan.into_quarantine_parts();
+                    let _ = retain_walled_irq_delivery(line, delivery, leased);
+                    continue;
+                };
+                let Ok(progress) = scan.resume_current(key, is_claimed) else {
+                    let (delivery, leased) = scan.into_quarantine_parts();
+                    let _ = retain_walled_irq_delivery(line, delivery, leased);
+                    continue;
+                };
+                let claimed = claimed_before.saturating_add(u64::from(is_claimed));
+                let outcome = match progress {
+                    InterruptScanProgress::Complete { .. } => match scan.finish() {
+                        Ok((delivery, leased)) =>
+                            finish_hosted_irq_scan(line, delivery, leased, claimed, true),
+                        Err(owner) => {
+                            let (delivery, leased) = owner.into_quarantine_parts();
+                            Err(retain_walled_irq_delivery(line, delivery, leased))
+                        }
+                    },
+                    InterruptScanProgress::Continue => match scan.into_ready_parts() {
+                        Ok((delivery, leased, scan)) => {
+                            let line_index = hosted_irq_lines().and_then(|lines| lines.iter()
+                                .position(|live| live.rundown.identity() == line.rundown.identity()));
+                            match line_index {
+                                Some(index) => drive_hosted_irq_scan(index, line, delivery,
+                                    leased, scan, claimed, dispatched_before.saturating_add(1)),
+                                None => Err(retain_walled_irq_delivery(line, delivery, leased)),
+                            }
+                        }
+                        Err(owner) => {
+                            let (delivery, leased) = owner.into_quarantine_parts();
+                            Err(retain_walled_irq_delivery(line, delivery, leased))
+                        }
+                    },
+                };
+                if matches!(outcome, Ok(HostedIrqServiceOutcome::Serviced(_))) {
+                    serviced = serviced.saturating_add(1);
+                }
+            }
+            _ => {
+                // The broker already retains uncertain service ownership. Mask the line and
+                // retain every lease without acknowledging its hardware handler.
+                let (delivery, leased) = scan.into_quarantine_parts();
+                let _ = retain_walled_irq_delivery(line, delivery, leased);
+            }
+        }
+    }
+    serviced
+}
+
+unsafe fn retain_active_dma_gate_irq(
+    line: HostedIrqLine,
+    delivery: InterruptLineDelivery,
+    leased: Vec<HostedIrqLeasedConnection>,
+    scan: InterruptScan,
+    broker: hosted_irq_broker::HostedIrqParkedSession,
+    claimed: u64,
+    dispatched: u64,
+) -> Result<HostedIrqServiceOutcome, nt_status::NtStatus> {
+    let Some(key) = broker.key() else {
+        broker.quarantine();
+        return Err(retain_walled_irq_delivery(line, delivery, leased));
+    };
+    let mut owner = match nt_kernel_exec::RetainedInterruptScanOwner::new(
+        delivery, leased, scan,
+    ) {
+        Ok(owner) => owner,
+        Err((_, delivery, leased, _scan)) => {
+            broker.quarantine();
+            return Err(retain_walled_irq_delivery(line, delivery, leased));
+        }
+    };
+    if owner.park_current(key).is_err() {
+        broker.quarantine();
+        let (delivery, leased) = owner.into_quarantine_parts();
+        return Err(retain_walled_irq_delivery(line, delivery, leased));
+    }
+    let rows = &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS);
+    if rows.len() == rows.capacity() {
+        broker.quarantine();
+        let (delivery, leased) = owner.into_quarantine_parts();
+        return Err(retain_walled_irq_delivery(line, delivery, leased));
+    }
+    rows.push(ActiveDmaGateIrq {
+        line, scan: owner, broker, claimed, dispatched,
+        due_100ns: crate::monotonic_time_100ns().saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS),
+    });
+    HOSTED_IRQ_RETRY_WAKE.publish(
+        crate::monotonic_time_100ns().saturating_add(HOSTED_IRQ_RETRY_INTERVAL_100NS),
+    );
+    Ok(HostedIrqServiceOutcome::Parked)
 }
 
 struct QuarantinedIrqDelivery {
@@ -63993,11 +64535,24 @@ unsafe fn service_hosted_irq_event(
         // retried. Rearming a partially retired level line would reopen delivery into stale state.
         return Ok(HostedIrqServiceOutcome::Serviced(0));
     }
+    if (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter().any(|row| {
+        row.line.rundown.identity() == line.rundown.identity()
+    }) {
+        // The retained delivery is still Scanning and has not ACKed the handler.
+        return Ok(HostedIrqServiceOutcome::Parked);
+    }
     let retained_slot = {
         let _durable = crate::allocator::enter_durable();
         (&mut *core::ptr::addr_of_mut!(QUARANTINED_IRQ_DELIVERIES)).try_reserve(1)
     };
     if retained_slot.is_err() {
+        return Ok(HostedIrqServiceOutcome::DeferredBusy);
+    }
+    let active_slot = {
+        let _durable = crate::allocator::enter_durable();
+        (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_IRQS)).try_reserve(1)
+    };
+    if active_slot.is_err() {
         return Ok(HostedIrqServiceOutcome::DeferredBusy);
     }
     let delivery = match hosted_irq_lines_mut()[line_index].rundown.begin_delivery() {
@@ -64106,8 +64661,18 @@ unsafe fn service_hosted_irq_event(
             ));
         }
     };
-    let mut claimed = 0u64;
-    let mut dispatched = 0u64;
+    drive_hosted_irq_scan(line_index, line, delivery, leased, scan, 0, 0)
+}
+
+unsafe fn drive_hosted_irq_scan(
+    line_index: usize,
+    line: HostedIrqLine,
+    delivery: InterruptLineDelivery,
+    leased: Vec<HostedIrqLeasedConnection>,
+    mut scan: InterruptScan,
+    mut claimed: u64,
+    mut dispatched: u64,
+) -> Result<HostedIrqServiceOutcome, nt_status::NtStatus> {
     let mut scan_complete = false;
     while let Some(ready) = scan.next_isr() {
         let Some(connection) = leased
@@ -64130,6 +64695,11 @@ unsafe fn service_hosted_irq_event(
             }
             Ok(HostedIrqConnectionDispatchOutcome::Quarantined) => {
                 return Err(retain_walled_irq_delivery(line, delivery, leased));
+            }
+            Ok(HostedIrqConnectionDispatchOutcome::Parked(broker)) => {
+                return retain_active_dma_gate_irq(
+                    line, delivery, leased, scan, broker, claimed, dispatched,
+                );
             }
             Ok(HostedIrqConnectionDispatchOutcome::DeferredBusy) if dispatched == 0 => {
                 return defer_hosted_irq_line_delivery(line_index, delivery, &leased);
@@ -64171,6 +64741,16 @@ unsafe fn service_hosted_irq_event(
             break;
         }
     }
+    finish_hosted_irq_scan(line, delivery, leased, claimed, scan_complete)
+}
+
+unsafe fn finish_hosted_irq_scan(
+    line: HostedIrqLine,
+    delivery: InterruptLineDelivery,
+    leased: Vec<HostedIrqLeasedConnection>,
+    claimed: u64,
+    scan_complete: bool,
+) -> Result<HostedIrqServiceOutcome, nt_status::NtStatus> {
     let Some(line_index) = hosted_irq_lines().and_then(|lines| {
         lines
             .iter()
@@ -64333,7 +64913,10 @@ fn trace_hosted_irq_line_outcome(event_bit: u8, outcome: &[u8], claimed: u64, re
 }
 
 unsafe fn drain_pending_hosted_irqs_snapshot() -> u64 {
-    let mut serviced = 0u64;
+    // Resume entered gate waits before admitting any fresh line delivery. Their handlers remain
+    // unacknowledged and their rundown leases stay owned by the active rows above.
+    let mut serviced = poll_active_dma_gate_irqs()
+        .saturating_add(hosted_irq_broker::poll_active_dma_gate_dpcs());
     let pending = HOSTED_IRQ_PENDING_EVENTS.swap(0, Ordering::AcqRel);
     let mut deferred = 0u64;
     let mut bits = pending;
@@ -64363,6 +64946,7 @@ unsafe fn drain_pending_hosted_irqs_snapshot() -> u64 {
                     print_str(b"\n");
                 }
             }
+            Ok(HostedIrqServiceOutcome::Parked) => {}
             Err(status) => {
                 trace_hosted_irq_line_outcome(event_bit, b"failed", 0, false);
                 print_str(b"[hosted-irq] dispatch failed event=");

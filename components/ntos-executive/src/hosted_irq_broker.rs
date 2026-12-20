@@ -10,10 +10,10 @@ use super::hosted_forward_projection::ForwardProjection;
 #[path = "hosted_irq_forward_owners.rs"]
 mod forwarded_irps;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HostedIrqRootDispatchOutcome {
     Completed(nt_hosted_runtime::HostedIrqArenaResult),
     DeferredBusy,
+    Parked(HostedIrqParkedSession),
     Quarantined,
 }
 
@@ -48,9 +48,125 @@ struct HostedIrqPreparedTarget {
     owns_transaction: bool,
 }
 
+/// An import's device contexts are retained independently of its Rust call stack.
+/// Field order and suspend order are target then source; rebind is the reverse.
+struct IrqImportContexts {
+    target: Option<DeviceDispatchContextOwner>,
+    source: Option<DeviceDispatchContextOwner>,
+    binding: Option<HostedDeviceBinding>,
+    fenced: bool,
+}
+
+impl IrqImportContexts {
+    fn capture(prepared: &mut PreparedProviderExport) -> Self {
+        let contexts = &mut prepared.tail._device_dispatch_context;
+        Self {
+            target: contexts._target.take().map(DeviceDispatchContextOwner::active),
+            source: contexts._source.take().map(DeviceDispatchContextOwner::active),
+            binding: prepared.tail.dependent_binding,
+            fenced: false,
+        }
+    }
+
+    fn suspend(&mut self) -> Result<(), nt_status::NtStatus> {
+        let mut refusal = None;
+        for context in [&mut self.target, &mut self.source] {
+            if let Some(owner) = context.take() {
+                *context = Some(match owner.suspend() {
+                    Ok(owner) => owner,
+                    Err((status, owner)) => {
+                        // LIFO is normally exact. A refused transition must still hide its
+                        // ambient selector before root returns to unrelated work.
+                        self.fenced = true;
+                        refusal.get_or_insert(status);
+                        match owner {
+                            DeviceDispatchContextOwner::Active(guard) =>
+                                DeviceDispatchContextOwner::Suspended(unsafe { guard.fence() }),
+                            owner => owner,
+                        }
+                    }
+                });
+            }
+        }
+        refusal.map_or(Ok(()), Err)
+    }
+
+    unsafe fn rebind(&mut self, resources: HostedIrqProviderExportResources)
+        -> Result<(), nt_status::NtStatus>
+    {
+        if self.fenced { return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED); }
+        for (context, bank) in [(&mut self.source, resources.source_shared),
+            (&mut self.target, resources.target_shared)]
+        {
+            if let Some(owner) = context.take() {
+                *context = Some(match owner.resume() {
+                    Ok(owner) => owner,
+                    Err((status, owner)) => {
+                        *context = Some(owner);
+                        return Err(status);
+                    }
+                });
+            }
+            let binding = match context {
+                Some(owner) => Some(owner.active_ref().ok_or(nt_status::NtStatus::DEVICE_BUSY)?
+                    .projection_binding(bank)?),
+                None => None,
+            };
+            if binding != self.binding { return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED); }
+            if binding.is_some_and(|binding| hosted_resource_binding_by_device_id(binding.device_id) != Some(binding)) {
+                return Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED);
+            }
+        }
+        // The private arena transaction still owns the bank. Rebinding its context selector
+        // must never replay projection or zero a live DMA request/result.
+        Ok(())
+    }
+
+    unsafe fn matches_slice(&self, resources: HostedIrqProviderExportResources, parked: bool) -> bool {
+        if self.fenced { return false; }
+        for (context, bank) in [(&self.source, resources.source_shared), (&self.target, resources.target_shared)] {
+            match (context, self.binding) {
+                (None, None) => {},
+                (Some(owner), Some(_)) if parked && owner.active_ref().is_none() => {},
+                (Some(owner), Some(binding)) if !parked && owner.active_ref().is_some_and(|guard|
+                    guard.projection_binding(bank) == Ok(binding)) => {},
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// Installed before publishing the target dispatch. The source service remains in
+/// its arena's Running state until the acknowledged target and owned tail settle.
+/// An uncertain publication or Reply never releases either dependency lease early.
+struct PendingIrqProviderImport {
+    source: HostedIrqServiceStep,
+    current_source_reply: u64,
+    target: HostedIrqPreparedTarget,
+    target_lane: HostedIrqLaneView,
+    target_transaction: nt_hosted_runtime::HostedIrqTransaction,
+    target_grant: nt_hosted_runtime::HostedIrqGrantIdentity,
+    resources: HostedIrqProviderExportResources,
+    prepared: Option<PreparedProviderExport>,
+    contexts: Option<IrqImportContexts>,
+    _authority_lease: HostedProviderDependencyDispatchLease,
+    dispatch: Option<nt_hosted_runtime::HostedIrqArenaToken>,
+    frame: Option<nt_hosted_runtime::HostedIrqCallFrame>,
+    terminal: Option<nt_hosted_runtime::HostedIrqArenaResult>,
+    target_finished: bool,
+}
+
+enum IrqProviderImportProgress {
+    Completed(nt_hosted_runtime::HostedIrqArenaResult),
+    Entered(nt_hosted_runtime::HostedIrqArenaResult),
+    Parked,
+}
+
 struct HostedIrqRootSession {
     lanes: Vec<HostedIrqActiveLane>,
     call_frames: Vec<nt_hosted_runtime::HostedIrqCallFrame>,
+    pending_imports: Vec<PendingIrqProviderImport>,
     outer_lock: Option<InterruptActualLockLease>,
     dpc_grant: Option<(
         nt_hosted_runtime::HostedIrqLaneIdentity,
@@ -59,8 +175,24 @@ struct HostedIrqRootSession {
     dpc_resource: Option<HostedDpcResourceIdentity>,
     service_locks: Vec<InterruptActualLockLease>,
     class_acks: Vec<ClassCallbackAck>,
+    dma_gate_wait: Option<HostedIrqServiceStep>,
     deferred_class_step: Option<HostedIrqServiceStep>,
     wall: Option<RetainedIrqWall>,
+}
+
+/// Move-only root owner for an entered ISR whose worker is parked before a local PutSG gate
+/// transition. The exact service, route, Reply, transaction and ActualLock stay in `session`.
+pub(super) struct HostedIrqParkedSession {
+    session: HostedIrqRootSession,
+    dispatch: nt_hosted_runtime::HostedIrqArenaToken,
+    connection: HostedIrqConnection,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct HostedIrqGateWaitKey {
+    cursor: nt_hosted_runtime::HostedIrqServiceCursor,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    reply: u64,
 }
 
 struct RetainedIrqWall {
@@ -112,12 +244,29 @@ fn trace_retained_class_dpc(stage: u64, activation: HostedDpcActivation, step: &
     print_str(b"\n");
 }
 
-unsafe fn reserve_quarantined_session() -> bool {
+struct ActiveDmaGateDpc {
+    session: HostedIrqRootSession,
+    dispatch: nt_hosted_runtime::HostedIrqArenaToken,
+    activation: HostedDpcActivation,
+    due_100ns: u64,
+}
+
+static mut ACTIVE_DMA_GATE_DPCS: Vec<ActiveDmaGateDpc> = Vec::new();
+
+pub(super) unsafe fn active_dma_gate_dpc_pending() -> bool {
+    !(&*core::ptr::addr_of!(ACTIVE_DMA_GATE_DPCS)).is_empty()
+}
+
+pub(super) unsafe fn reserve_quarantined_session() -> bool {
     (&mut *core::ptr::addr_of_mut!(QUARANTINED_SESSIONS)).try_reserve(1).is_ok()
 }
 
 unsafe fn reserve_retained_class_dpc() -> bool {
     (&mut *core::ptr::addr_of_mut!(RETAINED_CLASS_DPCS)).try_reserve(1).is_ok()
+}
+
+unsafe fn reserve_active_dma_gate_dpc() -> bool {
+    (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_DPCS)).try_reserve(1).is_ok()
 }
 
 pub(super) unsafe fn retained_class_dpc_pending() -> bool {
@@ -151,7 +300,12 @@ unsafe fn retain_quarantined_session(
 pub(super) unsafe fn quarantine_blocks_lane_retirement(
     identity: nt_hosted_runtime::HostedIrqLaneIdentity,
 ) -> bool {
-    (&*core::ptr::addr_of!(QUARANTINED_SESSIONS)).iter().any(|row| {
+    (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_DPCS)).iter().any(|row| {
+        row.session.lanes.iter().any(|held| held.lane.identity == identity)
+            || row.activation.identity.owner.domain_id == identity.domain_id
+                && row.activation.identity.owner.domain_cookie == identity.domain_cookie
+                && row.activation.identity.owner.lane_generation == identity.lane_generation
+    }) || (&*core::ptr::addr_of!(QUARANTINED_SESSIONS)).iter().any(|row| {
         row.session.lanes.iter().any(|held| held.lane.identity == identity)
             || row.activation.is_some_and(|activation| {
                 let owner = activation.identity.owner;
@@ -168,13 +322,24 @@ pub(super) unsafe fn quarantine_blocks_lane_retirement(
 }
 
 /// One begun arena service and its exact parent dispatch. A certified no-effect class-pool
-/// refusal moves this owner across a root turn without completing the service token.
+/// refusal or entered DMA gate wait retains the service token, physical route and Reply.
+#[derive(Clone)]
 struct HostedIrqServiceStep {
     lane_index: usize,
     cursor: nt_hosted_runtime::HostedIrqServiceCursor,
     route: nt_component_suspension::peer_registry::PeerRoute,
     reply: u64,
     command: nt_hosted_runtime::HostedIrqServiceCommand,
+}
+
+enum HostedIrqServiceDrive {
+    Message(crate::spawn_hosts::HostedIrqExchangeMessage),
+    Parked,
+}
+
+enum HostedIrqDispatchDrive {
+    Complete(nt_hosted_runtime::HostedIrqArenaResult),
+    Parked,
 }
 
 /// Only `admit_irq_request` may produce this outcome, before any target callback or output
@@ -637,6 +802,30 @@ unsafe fn provider_import_authority(
     Ok((dependency, target_lane, lease))
 }
 
+/// Revalidate the two authenticated lane banks by exact live lane identity. The returned
+/// import projection cannot fall back to an ordinary instance bank.
+pub(super) unsafe fn provider_export_resources_live(
+    resources: HostedIrqProviderExportResources,
+    source_channel: &crate::spawn_hosts::PumpChannel,
+) -> bool {
+    let source = resources.source_identity;
+    let target = resources.target_identity;
+    let domain = |identity: nt_hosted_runtime::HostedIrqLaneIdentity| HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId(identity.domain_id), cookie: identity.domain_cookie,
+    };
+    lane_view_for_domain(resources.source_instance, domain(source), source.lane_generation)
+        .is_ok_and(|lane| lane.identity == source && lane.shared_va == resources.source_shared
+            && lane.channel.ingress_route == source_channel.ingress_route
+            && lane.channel.tcb == source_channel.tcb
+            && lane.channel.pml4 == source_channel.pml4
+            && lane.channel.reply_cap == source_channel.reply_cap
+            && lane.channel.shared_va == source_channel.shared_va
+            && lane.channel.physical_domain == source_channel.physical_domain)
+        && lane_view_for_domain(resources.target_instance, domain(target), target.lane_generation)
+            .is_ok_and(|lane| lane.identity == target && lane.shared_va == resources.target_shared
+                && lane.cnode == resources.target_cnode)
+}
+
 unsafe fn provider_callback_authority(
     source_lane: HostedIrqLaneView,
     command: nt_hosted_runtime::HostedIrqServiceCommand,
@@ -685,11 +874,61 @@ unsafe fn provider_callback_authority(
 }
 
 impl HostedIrqRootSession {
+    unsafe fn resume_parked_service(
+        &mut self,
+        dispatch: nt_hosted_runtime::HostedIrqArenaToken,
+    ) -> Result<HostedIrqDispatchDrive, nt_status::NtStatus> {
+        let step = self.dma_gate_wait.as_ref()
+            .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        if step.lane_index != 0 {
+            return self.resume_parked_import_chain(dispatch);
+        }
+        if step.cursor.parent() != dispatch
+            || step.command.kind != nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait
+            || self.deferred_class_step.is_some()
+        {
+            return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        }
+        let lane_index = step.lane_index;
+        let lane = self.lane(lane_index)?;
+        let step = self.dma_gate_wait.take()
+            .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        let retained = step.clone();
+        let outcome = match self.continue_service_step(step) {
+            Ok(outcome) => outcome,
+            Err(status) => {
+                // Even an uncertain post-service failure keeps the physical route and Reply
+                // in the quarantined owner; a stale attempt must never consume that witness.
+                self.dma_gate_wait = Some(retained);
+                return Err(status);
+            }
+        };
+        match outcome {
+            HostedIrqServiceDrive::Parked => Ok(HostedIrqDispatchDrive::Parked),
+            HostedIrqServiceDrive::Message(message) =>
+                self.continue_dispatch(lane_index, dispatch, lane, message),
+        }
+    }
+
     fn lane(&self, lane_index: usize) -> Result<HostedIrqLaneView, nt_status::NtStatus> {
         self.lanes
             .get(lane_index)
             .map(|state| state.lane)
             .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
+    }
+
+    fn parked_root_step_matches(
+        &self,
+        dispatch: nt_hosted_runtime::HostedIrqArenaToken,
+        step: &HostedIrqServiceStep,
+    ) -> bool {
+        self.lanes.len() == 1 && self.call_frames.is_empty() && self.pending_imports.is_empty()
+            && step.lane_index == 0 && step.cursor.parent() == dispatch
+            && self.lanes.first().is_some_and(|lane| {
+                lane.lane.identity == step.cursor.lane()
+                    && lane.transaction == step.cursor.transaction()
+                    && lane.parked_services.as_slice() == [step.cursor.service()]
+            })
     }
 
     fn has_dpc_dispatch_grant(
@@ -967,6 +1206,35 @@ impl HostedIrqRootSession {
         }
     }
 
+    unsafe fn provider_dispatch_command(
+        &self,
+        kind: nt_hosted_runtime::HostedIrqDispatchKind,
+        source_lane_index: usize,
+        work_id: u64,
+        routine: u64,
+        grant: nt_hosted_runtime::HostedIrqGrantIdentity,
+        arguments: [u64; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP],
+    ) -> Result<nt_hosted_runtime::HostedIrqDispatchCommand, nt_status::NtStatus> {
+        let source_lane = self.lane(source_lane_index)?;
+        let entry_irql = source_lane
+            .arena()
+            .control
+            .current_irql(source_lane.identity)
+            .map_err(arena_status)?;
+        Ok(nt_hosted_runtime::HostedIrqDispatchCommand {
+            kind,
+            work_id,
+            routine,
+            object: 0,
+            context: 0,
+            entry_irql,
+            synchronize_irql: entry_irql,
+            grant,
+            argument_count: nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8,
+            arguments,
+        })
+    }
+
     unsafe fn drive_provider_dispatch(
         &mut self,
         source_lane_index: usize,
@@ -977,26 +1245,12 @@ impl HostedIrqRootSession {
         grant: nt_hosted_runtime::HostedIrqGrantIdentity,
         arguments: [u64; nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP],
     ) -> Result<u64, nt_status::NtStatus> {
-        let source_lane = self.lane(source_lane_index)?;
         let target_lane = self.lane(target.lane_index)?;
-        let entry_irql = source_lane
-            .arena()
-            .control
-            .current_irql(source_lane.identity)
-            .map_err(arena_status)?;
         let transaction = self.lanes[target.lane_index].transaction;
-        let command = nt_hosted_runtime::HostedIrqDispatchCommand {
-            kind: nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback,
-            work_id,
-            routine,
-            object: 0,
-            context: 0,
-            entry_irql,
-            synchronize_irql: entry_irql,
-            grant,
-            argument_count: nt_hosted_runtime::HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8,
-            arguments,
-        };
+        let command = self.provider_dispatch_command(
+            nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback,
+            source_lane_index, work_id, routine, grant, arguments,
+        )?;
         self.call_frames
             .try_reserve(1)
             .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
@@ -1026,8 +1280,15 @@ impl HostedIrqRootSession {
             }
         };
         let result = self.drive_dispatch(target.lane_index, dispatch);
+        if matches!(&result, Ok(HostedIrqDispatchDrive::Parked)) {
+            // The outer service will retain the whole session without popping this frame.
+            return Err(nt_status::NtStatus::DEVICE_BUSY);
+        }
         let pop = self.pop_call_frame(frame);
-        let result = result?;
+        let result = match result? {
+            HostedIrqDispatchDrive::Complete(result) => result,
+            HostedIrqDispatchDrive::Parked => return Err(nt_status::NtStatus::DEVICE_BUSY),
+        };
         pop?;
         if result.faulted {
             return Err(if result.status == STATUS_SUCCESS {
@@ -1046,83 +1307,523 @@ impl HostedIrqRootSession {
         Ok(result.values[0])
     }
 
+    /// Only the running ISR/DPC grant or an already authenticated projected device context
+    /// in this exact private source bank can supply resource authority. A dependency grant
+    /// by itself identifies a provider pair, never a particular device.
+    unsafe fn provider_import_resource_binding(
+        &self, source: HostedIrqLaneView, command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> Result<Option<HostedDeviceBinding>, nt_status::NtStatus> {
+        if self.has_dpc_dispatch_grant(source, command.grant) {
+            return match self.dpc_resource {
+                Some(resource) => hosted_dpc_binding_for_resource(resource, source.projection_instance)
+                    .map(Some).ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED),
+                None => Ok(None),
+            };
+        }
+        if lane_has_connection_grant(source, command.grant) {
+            return connection_for_service(source, command).map(|connection| Some(connection.binding));
+        }
+        match current_hosted_device_dispatch_binding_for_projection(
+            source.projection_instance, source.shared_va) {
+            Ok(binding) => Ok(Some(binding)),
+            Err(HostedProjectionBindingRejection::ContextTable | HostedProjectionBindingRejection::Context) => Ok(None),
+            Err(_) => Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED),
+        }
+    }
+
     unsafe fn provider_import_service(
         &mut self,
-        lane_index: usize,
-        service: nt_hosted_runtime::HostedIrqArenaToken,
-        command: nt_hosted_runtime::HostedIrqServiceCommand,
-    ) -> nt_hosted_runtime::HostedIrqArenaResult {
+        step: HostedIrqServiceStep,
+    ) -> Result<IrqProviderImportProgress, nt_status::NtStatus> {
+        let lane_index = step.lane_index;
+        let service = step.cursor.service();
+        let command = step.command;
+        let completed = IrqProviderImportProgress::Completed;
         let source_lane = match self.lane(lane_index) {
             Ok(lane) => lane,
-            Err(status) => return fatal_service_result(status.raw()),
+            Err(status) => return Ok(completed(fatal_service_result(status.raw()))),
         };
         let dpc_dispatch_grant = self.has_dpc_dispatch_grant(source_lane, command.grant);
-        let (dependency, target_lane, _authority_lease) =
+        let (dependency, target_lane, authority_lease) =
             match provider_import_authority(source_lane, command, dpc_dispatch_grant) {
                 Ok(authority) => authority,
-                Err(status) => return fatal_service_result(status.raw()),
+                Err(status) => return Ok(completed(fatal_service_result(status.raw()))),
             };
+        let resource_binding = match self.provider_import_resource_binding(source_lane, command) {
+            Ok(binding) => binding,
+            Err(status) => return Ok(completed(fatal_service_result(status.raw()))),
+        };
+        if self.pending_imports.try_reserve(1).is_err() || self.call_frames.try_reserve(1).is_err() {
+            return Ok(completed(fatal_service_result(nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw())));
+        }
         let target = match self.prepare_target_lane(target_lane, self.lanes[lane_index].transaction.class) {
             Ok(target) => target,
-            Err(status) => return fatal_service_result(status.raw()),
+            Err(status) => return Ok(completed(fatal_service_result(status.raw()))),
         };
-        let marshal_window_source =
-            match self.target_marshal_window(source_lane, target, service.depth) {
+        let selected_target = self.lanes[target.lane_index].lane;
+        let resources = HostedIrqProviderExportResources {
+            source_instance: source_lane.projection_instance, source_identity: source_lane.identity,
+            source_shared: source_lane.shared_va,
+            target_instance: selected_target.projection_instance, target_identity: selected_target.identity,
+            target_shared: selected_target.shared_va, target_cnode: selected_target.cnode,
+            target_owns_transaction: target.owns_transaction,
+            binding: resource_binding,
+        };
+        let transaction = self.lanes[target.lane_index].transaction;
+        self.pending_imports.push(PendingIrqProviderImport {
+            current_source_reply: step.reply, source: step, target,
+            target_lane: selected_target, target_transaction: transaction,
+            target_grant: dependency.provider_grant,
+            resources, prepared: None, contexts: None, _authority_lease: authority_lease,
+            dispatch: None, frame: None, terminal: None, target_finished: false,
+        });
+        let mut marshal_window_source = match self.target_marshal_window(source_lane, target, service.depth) {
             Ok(window) => window,
             Err(status) => {
-                let _ = self.finish_target_lane(target);
-                return fatal_service_result(status.raw());
+                self.finish_unpublished_import(status.raw())?;
+                return Ok(completed(fatal_service_result(status.raw())));
             }
         };
-        let mut dispatch_error = None;
-        let value = service_hosted_provider_export_returning(
-            &source_lane.channel,
-            command.service_id,
-            command.authority_cookie,
-            0,
-            command.arguments,
-            marshal_window_source,
-            |singleton, _provider_inst, _exec_code_va, arguments, _caller_rsp, reentrant| {
-                if reentrant.is_some() {
-                    dispatch_error = Some(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
-                    return Err(STATUS_INVALID_DEVICE_REQUEST);
+        marshal_window_source.irq_export_resources = Some(resources);
+        let mut prepared = match prepare_hosted_provider_export(
+            &source_lane.channel, command.service_id, command.authority_cookie, 0,
+            command.arguments, marshal_window_source, false, false,
+        ) {
+            Ok(prepared) => prepared,
+            Err(ProviderExportService::Replied(value)) => {
+                self.finish_unpublished_import(STATUS_INVALID_DEVICE_REQUEST)?;
+                return Ok(completed(service_result(STATUS_SUCCESS, Some(value))));
+            }
+            // Dependency preparation may retain uncertain work. The target transaction and
+            // authority lease remain owned by this row even though no child was published.
+            Err(_) => return Err(nt_status::NtStatus::DEVICE_BUSY),
+        };
+        let singleton = prepared.tail.singleton;
+        let routine = singleton.run_va.checked_add(command.service_id).filter(|_| {
+            prepared.reentrant.is_none() && singleton.instance == dependency.provider_instance
+                && singleton.owner_domain == dependency.provider_domain
+                && command.service_id < singleton.image_len as u64
+        });
+        let Some(routine) = routine else {
+            prepared.refuse_before_dispatch(STATUS_INVALID_DEVICE_REQUEST);
+            self.finish_unpublished_import(STATUS_INVALID_DEVICE_REQUEST)?;
+            return Ok(completed(fatal_service_result(STATUS_INVALID_DEVICE_REQUEST)));
+        };
+        let dispatch_command = match self.provider_dispatch_command(
+            nt_hosted_runtime::HostedIrqDispatchKind::ProviderImport,
+            lane_index, command.service_id, routine, dependency.provider_grant, prepared.tail.args,
+        ) {
+            Ok(command) => command,
+            Err(status) => {
+                prepared.refuse_before_dispatch(status.raw());
+                self.finish_unpublished_import(status.raw())?;
+                return Ok(completed(fatal_service_result(status.raw())));
+            }
+        };
+        // The active contexts, both dependency leases, and marshal tail now belong to the
+        // session regardless of how the child exchange stops. No borrow spans the exchange.
+        let contexts = IrqImportContexts::capture(&mut prepared);
+        let row = self.pending_imports.last_mut().expect("prepared import owner");
+        row.prepared = Some(prepared);
+        row.contexts = Some(contexts);
+        let arena = selected_target.arena();
+        let dispatch = match arena.dispatch[target.depth as usize].root_publish(
+            &arena.control, selected_target.identity, transaction, target.depth, dispatch_command,
+        ) {
+            Ok(dispatch) => dispatch,
+            Err(error) => {
+                // root_publish errors precede SLOT_PENDING and do not publish this child.
+                let status = arena_status(error);
+                self.finish_unpublished_import(status.raw())?;
+                return Ok(completed(fatal_service_result(status.raw())));
+            }
+        };
+        // Bind the exact published token before any fallible frame or transport operation.
+        self.pending_imports.last_mut().expect("published import owner").dispatch = Some(dispatch);
+        let frame = match self.push_call_frame(lane_index, service, target.lane_index, dispatch) {
+            Ok(frame) => frame,
+            Err(status) => {
+                self.pending_imports.last_mut().expect("published import owner")
+                    .contexts.as_mut().expect("entered contexts").suspend()?;
+                return Err(status);
+            }
+        };
+        self.pending_imports.last_mut().expect("published import owner").frame = Some(frame);
+        match self.drive_dispatch(target.lane_index, dispatch) {
+            Ok(HostedIrqDispatchDrive::Complete(result)) =>
+                self.finish_provider_import(frame, result).map(IrqProviderImportProgress::Entered),
+            result => {
+                // The exact child may still be running or the transport effect uncertain.
+                // Keep all owners; neither finish nor no-entry rollback is legal here.
+                self.suspend_provider_import(frame)?;
+                match result {
+                    Ok(HostedIrqDispatchDrive::Parked) => Ok(IrqProviderImportProgress::Parked),
+                    Err(status) => Err(status),
+                    Ok(HostedIrqDispatchDrive::Complete(_)) => unreachable!(),
                 }
-                if singleton.instance != dependency.provider_instance
-                    || singleton.owner_domain != dependency.provider_domain
-                    || command.service_id >= singleton.image_len as u64
-                {
-                    dispatch_error = Some(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
-                    return Err(STATUS_INVALID_DEVICE_REQUEST);
-                }
-                let Some(routine) = singleton.run_va.checked_add(command.service_id) else {
-                    dispatch_error = Some(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
-                    return Err(STATUS_INVALID_DEVICE_REQUEST);
-                };
-                match self.drive_provider_dispatch(
-                    lane_index,
-                    service,
-                    target,
-                    command.service_id,
-                    routine,
-                    dependency.provider_grant,
-                    *arguments,
-                ) {
-                    Ok(value) => Ok(value),
-                    Err(status) => {
-                        dispatch_error = Some(status);
-                        Err(status.raw())
-                    }
-                }
-            },
-        );
-        let finish = self.finish_target_lane(target);
-        if let Some(status) = dispatch_error {
-            return fatal_service_result(status.raw());
+            }
         }
-        if let Err(status) = finish {
-            return fatal_service_result(status.raw());
+    }
+
+    unsafe fn finish_unpublished_import(&mut self, status: i32) -> Result<(), nt_status::NtStatus> {
+        let row = self.pending_imports.last_mut().filter(|row| row.dispatch.is_none())
+            .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        let target = row.target;
+        if let Some(prepared) = row.prepared.take() { prepared.refuse_before_dispatch(status); }
+        drop(row.contexts.take());
+        // Refused target finish retains the exact transaction and authority lease.
+        self.finish_target_lane(target)?;
+        self.pending_imports.pop();
+        Ok(())
+    }
+
+    fn suspend_provider_import(
+        &mut self, frame: nt_hosted_runtime::HostedIrqCallFrame,
+    ) -> Result<(), nt_status::NtStatus> {
+        let row = self.pending_imports.iter_mut().rev()
+            .find(|row| row.frame == Some(frame) && row.prepared.is_some())
+            .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        row.contexts.as_mut().ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?.suspend()
+    }
+
+    /// Resolve only the still-authenticated physical lane of this exact session transaction.
+    unsafe fn import_live_lane(&self, lane_index: usize) -> Option<HostedIrqLaneView> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalDomain, PhysicalSourceKind};
+        let state = self.lanes.get(lane_index)?;
+        let lane = state.lane;
+        let identity = lane.identity;
+        let domain = HostedDomainIdentity {
+            domain_id: nt_io_manager::HostedDomainId(identity.domain_id), cookie: identity.domain_cookie,
+        };
+        let live = lane_view_for_domain(lane.projection_instance, domain, identity.lane_generation).ok()?;
+        let route = lane.channel.ingress_route?;
+        if live.identity != identity || live.projection_instance != lane.projection_instance
+            || live.arena_va != lane.arena_va || live.shared_va != lane.shared_va || live.cnode != lane.cnode
+            || live.badge != lane.badge || live.channel.ingress_route != Some(route)
+            || live.channel.tcb != lane.channel.tcb || live.channel.pml4 != lane.channel.pml4
+            || live.channel.reply_cap != lane.channel.reply_cap || lane.channel.reply_cap == 0
+            || runtime::current_reply(route).ok() != Some(lane.channel.reply_cap)
+            || !runtime::physical_source(route).is_ok_and(|source| {
+                source.kind == PhysicalSourceKind::Interrupt(identity)
+                    && source.domain == PhysicalDomain::Hosted(domain)
+                    && source.tcb == lane.channel.tcb && source.pml4 == lane.channel.pml4
+            })
+            || lane.arena().control.active_transaction(identity, state.transaction.transaction) != Ok(state.transaction)
+        {
+            return None;
         }
-        service_result(STATUS_SUCCESS, Some(value))
+        Some(lane)
+    }
+
+    unsafe fn provider_import_terminal_owned(&self, frame: nt_hosted_runtime::HostedIrqCallFrame) -> bool {
+        let Some(row) = self.pending_imports.last().filter(|row| row.frame == Some(frame))
+            else { return false; };
+        self.call_frames.last() == Some(&frame) && self.provider_import_frame_owned(row, frame)
+    }
+
+    unsafe fn provider_import_frame_owned(&self, row: &PendingIrqProviderImport,
+        frame: nt_hosted_runtime::HostedIrqCallFrame) -> bool
+    {
+        let Some(source) = self.import_live_lane(row.source.lane_index) else { return false; };
+        let Some(target) = self.import_live_lane(row.target.lane_index) else { return false; };
+        let source_arena = source.arena();
+        let service = row.source.cursor.service();
+        row.frame == Some(frame) && frame.service == service
+            && row.dispatch == Some(frame.dispatch) && row.terminal.is_none() && !row.target_finished
+            && source.identity == row.source.cursor.lane() && frame.source == source.identity
+            && self.lanes[row.source.lane_index].transaction == row.source.cursor.transaction()
+            && self.lanes[row.source.lane_index].parked_services.last() == Some(&service)
+            && source.channel.ingress_route == Some(row.source.route)
+            && source.channel.reply_cap == row.current_source_reply
+            && source_arena.dispatch[row.source.cursor.parent().depth as usize]
+                .running_kind(&source_arena.control, source.identity, row.source.cursor.parent()).is_ok()
+            && source_arena.service[service.depth as usize]
+                .root_running_command(&source_arena.control, source.identity, service) == Ok(row.source.command)
+            && target.identity == frame.target && target.identity == row.target_lane.identity
+            && target.arena_va == row.target_lane.arena_va && target.shared_va == row.target_lane.shared_va
+            && target.cnode == row.target_lane.cnode && target.channel.ingress_route == row.target_lane.channel.ingress_route
+            && target.channel.tcb == row.target_lane.channel.tcb && target.channel.pml4 == row.target_lane.channel.pml4
+            && self.lanes[row.target.lane_index].transaction == row.target_transaction
+            && provider_export_resources_live(row.resources, &source.channel)
+    }
+
+    /// The entered provider dependency remains held even if shutdown is waiting for its
+    /// rundown. Check the original publication and both exact lane generations.
+    unsafe fn import_dependency_held(row: &PendingIrqProviderImport) -> bool {
+        let lease = &row._authority_lease;
+        hosted_provider_domain_dependencies().is_some_and(|dependencies| {
+            dependencies.iter().any(|dependency| dependency.present && dependency.in_flight != 0
+                && dependency.provider_domain == lease.provider_domain
+                && dependency.dependent_domain == lease.dependent_domain
+                && dependency.provider_publication_cookie == lease.provider_publication_cookie
+                && dependency.provider_instance == row.resources.target_instance
+                && dependency.dependent_instance == row.resources.source_instance
+                && dependency.provider_lane_generation == row.resources.target_identity.lane_generation
+                && dependency.dependent_lane_generation == row.resources.source_identity.lane_generation
+                && dependency.provider_grant == row.target_grant)
+        })
+    }
+
+    // Validate the target consumer's already published adapter lease and PCI window.
+    // The import source's canonical resource binding can belong to another projection;
+    // the DMA lease is authenticated independently, as for the ordinary free service.
+    unsafe fn import_dma_gate_adapter_live(lane: HostedIrqLaneView,
+        command: nt_hosted_runtime::HostedIrqServiceCommand) -> bool
+    {
+        let domain = HostedDomainIdentity {
+            domain_id: nt_io_manager::HostedDomainId(lane.identity.domain_id), cookie: lane.identity.domain_cookie,
+        };
+        let Some(leases) = (&*core::ptr::addr_of!(HOSTED_DMA_ADAPTER_LEASES)).as_ref() else { return false; };
+        let mut matching = leases.iter().copied().filter(|lease| {
+            lease.adapter_address == Some(command.arguments[1]) && lease.consumer_domain == domain
+        });
+        let Some(lease) = matching.next() else { return false; };
+        if matching.next().is_some() || hosted_dma_owner_is_quarantined(lease.owner)
+            || io_manager_mut().hosted_device_pointer_registration(lease.pdo_registration.domain(), lease.pdo_registration.address()) != Some(lease.pdo_registration)
+            || !hosted_dma_pdo_generation_is_live(lease.pdo_registration.device_id().raw(), lease.pdo_generation)
+        { return false; }
+        let Some(binding) = hosted_device_bindings().and_then(|bindings| bindings.iter().copied().find(|binding| {
+            binding.used && binding.projection_instance == lane.projection_instance
+                && binding.projection_domain == domain && hosted_dma_owner(*binding) == lease.owner
+                && binding.pdo_device_id == lease.pdo_registration.device_id().raw()
+        })) else { return false; };
+        let Some(state) = hosted_device_resource_state_by_device_id(binding.device_id) else { return false; };
+        let Some(context) = state.pnp_context_lease else { return false; };
+        if state.interface_type != HOSTED_INTERFACE_TYPE_PCIBUS || state.bus_number > u8::MAX as u32
+            || state.address & !0x001F_0007 != 0
+        { return false; }
+        let Ok((_, window)) = crate::hosted_pnp_context::hosted_pnp_pci_window_by_lease(
+            context, state.bus_number as u8, (state.address >> 16) as u8, state.address as u8,
+        ) else { return false; };
+        window.dma_grant_valid() && lease.grant == Some((window.dma_va, window.dma_len, window.dma_logical))
+            && state.dma_frame_base == window.dma_frame_base && state.dma_pages == window.dma_pages
+            && state.dma_broker_va == window.dma_seed_va
+            // Phase one was preceded by the authenticated SG query. Phase two follows
+            // list retirement. The gate relay never dereferences either opaque list token.
+            && matches!(command.arguments[0], 1 | 2) && command.arguments[2] != 0
+    }
+
+    /// Only distinct private target transactions whose entire call stack belongs to the
+    /// retained import rows can transfer a nested DMA leaf to the root's retry owner.
+    unsafe fn parked_dma_step_matches(
+        &self, root: nt_hosted_runtime::HostedIrqArenaToken, leaf: &HostedIrqServiceStep,
+    ) -> bool {
+        self.owned_dma_step_matches(root, leaf, true)
+    }
+
+    unsafe fn owned_dma_step_matches(
+        &self, root: nt_hosted_runtime::HostedIrqArenaToken, leaf: &HostedIrqServiceStep,
+        parked: bool,
+    ) -> bool {
+        use nt_hosted_runtime::{HostedIrqDispatchKind as Kind, HostedIrqServiceKind as Service,
+            HostedIrqTransactionClass as Class};
+        if self.parked_root_step_matches(root, leaf) { return true; }
+        let count = self.pending_imports.len();
+        if count == 0 || count != self.call_frames.len() || self.lanes.len() != count + 1
+            || self.wall.is_some() || self.deferred_class_step.is_some()
+            || leaf.command.kind != Service::DmaGateWait || leaf.lane_index != count
+        {
+            return false;
+        }
+        let Some(root_lane) = self.import_live_lane(0) else { return false; };
+        let kind = match self.lanes[0].transaction.class {
+            Class::Interrupt => Kind::InterruptService,
+            Class::Dpc => Kind::DeferredProcedure,
+            Class::Callback => return false,
+        };
+        let arena = root_lane.arena();
+        if root.depth != 0 || arena.dispatch[0].running_kind(&arena.control, root_lane.identity, root) != Ok(kind) {
+            return false;
+        }
+        let mut parent = root;
+        for (index, (row, frame)) in self.pending_imports.iter().zip(&self.call_frames).enumerate() {
+            let source = &self.lanes[index];
+            let target = &self.lanes[index + 1];
+            if row.source.lane_index != index || row.source.cursor.parent() != parent
+                || row.source.command.kind != Service::ProviderImport
+                || row.source.reply != row.current_source_reply
+                || source.parked_services.as_slice() != [row.source.cursor.service()]
+                || row.target.lane_index != index + 1 || row.target.depth != 0
+                || !row.target.owns_transaction || !target.owns_transaction
+                || frame.dispatch.depth != 0
+                || self.lanes[..index + 1].iter().any(|lane| lane.lane.identity == target.lane.identity)
+                || row.prepared.is_none() || !row.contexts.as_ref().is_some_and(|contexts|
+                    contexts.matches_slice(row.resources, parked))
+                || !Self::import_dependency_held(row) || !self.provider_import_frame_owned(row, *frame)
+            {
+                return false;
+            }
+            if index != 0 {
+                let lane = source.lane;
+                let arena = lane.arena();
+                if arena.dispatch[parent.depth as usize].running_kind(&arena.control, lane.identity, parent)
+                    != Ok(Kind::ProviderImport)
+                { return false; }
+            }
+            parent = frame.dispatch;
+        }
+        let Some(row) = self.pending_imports.last() else { return false; };
+        if row.contexts.as_ref().is_none_or(|contexts| contexts.binding.is_none()) {
+            return false;
+        }
+        let Some(lane) = self.import_live_lane(count) else { return false; };
+        let service = leaf.cursor.service();
+        let arena = lane.arena();
+        leaf.cursor.parent() == parent && leaf.cursor.lane() == lane.identity
+            && leaf.cursor.transaction() == self.lanes[count].transaction
+            && self.lanes[count].parked_services.as_slice() == [service]
+            && lane.channel.ingress_route == Some(leaf.route) && lane.channel.reply_cap == leaf.reply
+            && leaf.command.grant == row.target_grant
+            && leaf.command.service_id == FSD_SERVICE_DMA_ADAPTER_LABEL
+            && leaf.command.target_domain_id == lane.identity.domain_id
+            && leaf.command.target_domain_cookie == lane.identity.domain_cookie
+            && leaf.command.authority_cookie == 0 && leaf.command.argument_count == 4
+            && leaf.command.arguments[4..].iter().all(|argument| *argument == 0)
+            && Self::import_dma_gate_adapter_live(lane, leaf.command)
+            && arena.dispatch[parent.depth as usize].running_kind(&arena.control, lane.identity, parent) == Ok(Kind::ProviderImport)
+            && arena.service[service.depth as usize].root_running_command(&arena.control, lane.identity, service) == Ok(leaf.command)
+    }
+
+    fn suspend_import_chain_contexts(&mut self) -> Result<(), nt_status::NtStatus> {
+        let mut refusal = None;
+        for row in self.pending_imports.iter_mut().rev() {
+            if let Some(contexts) = row.contexts.as_mut() {
+                if let Err(status) = contexts.suspend() { refusal.get_or_insert(status); }
+            }
+        }
+        refusal.map_or(Ok(()), Err)
+    }
+
+    unsafe fn rebind_import_chain_contexts(&mut self) -> Result<(), nt_status::NtStatus> {
+        for row in &mut self.pending_imports {
+            row.contexts.as_mut().ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?
+                .rebind(row.resources)?;
+        }
+        Ok(())
+    }
+
+    /// Consume the retained leaf, then unwind acknowledged child dispatches through their
+    /// exact owners. A renewed wait retains the same rows, rather than replaying a provider
+    /// import or its initial marshal preparation.
+    unsafe fn resume_parked_import_chain(
+        &mut self, root: nt_hosted_runtime::HostedIrqArenaToken,
+    ) -> Result<HostedIrqDispatchDrive, nt_status::NtStatus> {
+        let leaf = self.dma_gate_wait.as_ref().ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        if !self.parked_dma_step_matches(root, leaf) {
+            return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        }
+        let result = self.resume_import_chain_inner();
+        if !matches!(&result, Ok(HostedIrqDispatchDrive::Complete(_))) {
+            self.suspend_import_chain_contexts()?;
+        }
+        result
+    }
+
+    unsafe fn resume_import_chain_inner(&mut self)
+        -> Result<HostedIrqDispatchDrive, nt_status::NtStatus>
+    {
+        self.rebind_import_chain_contexts()?;
+        let leaf = self.dma_gate_wait.as_ref().ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        let mut lane_index = leaf.lane_index;
+        let mut dispatch = leaf.cursor.parent();
+        let mut lane = self.lane(lane_index)?;
+        let leaf = self.dma_gate_wait.take().ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        let retained = leaf.clone();
+        let mut message = match self.continue_service_step(leaf) {
+            Ok(HostedIrqServiceDrive::Message(message)) => message,
+            Ok(HostedIrqServiceDrive::Parked) => return Ok(HostedIrqDispatchDrive::Parked),
+            Err(status) => {
+                self.dma_gate_wait = Some(retained);
+                return Err(status);
+            }
+        };
+        loop {
+            let result = match self.continue_dispatch(lane_index, dispatch, lane, message)? {
+                HostedIrqDispatchDrive::Complete(result) => result,
+                HostedIrqDispatchDrive::Parked => return Ok(HostedIrqDispatchDrive::Parked),
+            };
+            let Some(row) = self.pending_imports.last() else {
+                return if lane_index == 0 { Ok(HostedIrqDispatchDrive::Complete(result)) }
+                    else { Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST) };
+            };
+            let frame = row.frame.ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+            if row.target.lane_index != lane_index || frame.dispatch != dispatch {
+                return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+            }
+            let source = row.source.clone();
+            let source_result = self.finish_provider_import(frame, result)?;
+            lane_index = source.lane_index;
+            dispatch = source.cursor.parent();
+            lane = self.lane(lane_index)?;
+            message = match self.complete_service_step(source, source_result, true)? {
+                HostedIrqServiceDrive::Message(message) => message,
+                HostedIrqServiceDrive::Parked => return Ok(HostedIrqDispatchDrive::Parked),
+            };
+        }
+    }
+
+    /// A component request to await the local DMA gate is a claim, not authority to retain
+    /// an arbitrary nested dispatch. Validate the import chain before any leaf service effect.
+    unsafe fn dma_service_owner_admitted(&self, step: &HostedIrqServiceStep) -> bool {
+        if self.call_frames.is_empty() && self.pending_imports.is_empty() { return step.lane_index == 0; }
+        self.pending_imports.first().is_some_and(|row| {
+            self.owned_dma_step_matches(row.source.cursor.parent(), step, false)
+        })
+    }
+
+    /// The child dispatch was acknowledged by continue_dispatch. Its bank remains reserved by
+    /// the target transaction while the prepared marshal tail consumes the result exactly once.
+    /// Keep the authority lease until the source acknowledges its service terminal.
+    unsafe fn finish_provider_import(
+        &mut self, frame: nt_hosted_runtime::HostedIrqCallFrame,
+        result: nt_hosted_runtime::HostedIrqArenaResult,
+    ) -> Result<nt_hosted_runtime::HostedIrqArenaResult, nt_status::NtStatus> {
+        if !self.provider_import_terminal_owned(frame) {
+            self.suspend_provider_import(frame)?;
+            return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        }
+        let row = self.pending_imports.last_mut().filter(|row| {
+            row.frame == Some(frame) && row.dispatch == Some(frame.dispatch)
+                && row.terminal.is_none() && !row.target_finished
+        }).ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        let target = row.target;
+        let prepared = row.prepared.take().ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        let dispatched = if result.faulted {
+            Err(if result.status == STATUS_SUCCESS { nt_status::NtStatus::UNSUCCESSFUL.raw() } else { result.status })
+        } else if result.status != STATUS_SUCCESS || result.value_count != 1 {
+            Err(if result.status == STATUS_SUCCESS { STATUS_INVALID_DEVICE_REQUEST } else { result.status })
+        } else { Ok(result.values[0]) };
+        let value = prepared.tail.finish(dispatched);
+        let result = match dispatched {
+            Ok(_) => service_result(STATUS_SUCCESS, Some(value)),
+            Err(status) => fatal_service_result(status),
+        };
+        row.terminal = Some(result);
+        drop(row.contexts.take());
+        self.pop_call_frame(frame)?;
+        self.finish_target_lane(target)?;
+        self.pending_imports.last_mut().expect("terminal import owner").target_finished = true;
+        Ok(result)
+    }
+
+    unsafe fn acknowledge_provider_import(
+        &mut self, step: &HostedIrqServiceStep, lane: HostedIrqLaneView,
+        result: nt_hosted_runtime::HostedIrqArenaResult,
+    ) -> Result<(), nt_status::NtStatus> {
+        let row = self.pending_imports.last().filter(|row| row.source.cursor == step.cursor)
+            .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?;
+        if row.source.lane_index != step.lane_index || row.source.command != step.command
+            || row.source.route != step.route || row.source.reply != step.reply
+            || lane.identity != step.cursor.lane() || lane.channel.ingress_route != Some(step.route)
+            || self.lane(step.lane_index)?.channel.reply_cap != row.current_source_reply
+            || row.terminal != Some(result) || !row.target_finished || row.prepared.is_some()
+            || lane.arena().service[step.cursor.service().depth as usize]
+                .root_acknowledged(lane.identity, step.cursor.service()) != Ok(true)
+        {
+            return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        }
+        self.pending_imports.pop();
+        Ok(())
     }
 
     unsafe fn provider_callback_service(
@@ -1497,8 +2198,14 @@ impl HostedIrqRootSession {
             .map_err(arena_status)?;
         let frame = self.push_call_frame(source_index, service, target.lane_index, dispatch)?;
         let result = self.drive_dispatch(target.lane_index, dispatch);
+        if matches!(&result, Ok(HostedIrqDispatchDrive::Parked)) {
+            return Err(nt_status::NtStatus::DEVICE_BUSY);
+        }
         let pop = self.pop_call_frame(frame);
-        let result = result?;
+        let result = match result? {
+            HostedIrqDispatchDrive::Complete(result) => result,
+            HostedIrqDispatchDrive::Parked => return Err(nt_status::NtStatus::DEVICE_BUSY),
+        };
         pop?;
         if result.faulted || result.status != STATUS_SUCCESS || result.value_count != 0 {
             return Err(if result.status == STATUS_SUCCESS {
@@ -1741,6 +2448,17 @@ impl HostedIrqRootSession {
             return Err(nt_status::NtStatus::UNSUCCESSFUL);
         };
         self.lanes[lane_index].lane.channel.reply_cap = advanced_reply;
+        // Only this authenticated physical succession may refresh a retained import's
+        // current source Reply. The original source cursor/Reply remain its identity.
+        for row in &mut self.pending_imports {
+            if row.source.lane_index == lane_index
+                && row.source.cursor.lane() == retained.identity
+                && Some(row.source.route) == retained.channel.ingress_route
+                && row.current_source_reply == retained.channel.reply_cap
+            {
+                row.current_source_reply = advanced_reply;
+            }
+        }
         Ok(result.message)
     }
 
@@ -2512,6 +3230,10 @@ impl HostedIrqRootSession {
             }
         };
         let result = self.drive_dispatch(target.lane_index, dispatch);
+        if matches!(&result, Ok(HostedIrqDispatchDrive::Parked)) {
+            // The already-published forwarded owner and call frame remain in the session.
+            return fatal_service_result(STATUS_POSSIBLE_DEADLOCK);
+        }
         let popped = self.pop_call_frame(frame);
         if result.is_err() || popped.is_err() {
             self.quarantine_forwarded_irp(slot);
@@ -2522,7 +3244,10 @@ impl HostedIrqRootSession {
             self.quarantine_forwarded_irp(slot);
             return fatal_service_result(status.raw());
         }
-        let reply = nt_hosted_runtime::HostedIrqIrpTargetReply::decode(result.unwrap());
+        let reply = nt_hosted_runtime::HostedIrqIrpTargetReply::decode(match result.unwrap() {
+            HostedIrqDispatchDrive::Complete(result) => result,
+            HostedIrqDispatchDrive::Parked => return fatal_service_result(STATUS_POSSIBLE_DEADLOCK),
+        });
         let Some(mut row) = forwarded_irps::take(slot) else {
             return fatal_service_result(STATUS_INVALID_HANDLE);
         };
@@ -3156,9 +3881,9 @@ impl HostedIrqRootSession {
             nt_hosted_runtime::HostedIrqServiceKind::PoolRetirement => {
                 self.pool_retirement_service(lane_index, command)
             }
-            nt_hosted_runtime::HostedIrqServiceKind::ProviderImport => {
-                self.provider_import_service(lane_index, service, command)
-            }
+            // The full source cursor and physical Reply are required for an import.
+            nt_hosted_runtime::HostedIrqServiceKind::ProviderImport =>
+                fatal_service_result(STATUS_INVALID_DEVICE_REQUEST),
             nt_hosted_runtime::HostedIrqServiceKind::ProviderCallbackRequest => {
                 self.provider_callback_service(lane_index, service, command)
             }
@@ -3170,6 +3895,10 @@ impl HostedIrqRootSession {
             }
             nt_hosted_runtime::HostedIrqServiceKind::DmaPutSg => {
                 self.dma_put_sg_service(lane_index, command)
+            }
+            // A gate wait is handled before the common terminal service path.
+            nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait => {
+                fatal_service_result(STATUS_INVALID_DEVICE_REQUEST)
             }
             nt_hosted_runtime::HostedIrqServiceKind::SetEvent => {
                 self.set_event_service(lane_index, command)
@@ -3241,7 +3970,7 @@ impl HostedIrqRootSession {
         lane_index: usize,
         parent: nt_hosted_runtime::HostedIrqArenaToken,
         service: nt_hosted_runtime::HostedIrqArenaToken,
-    ) -> Result<crate::spawn_hosts::HostedIrqExchangeMessage, nt_status::NtStatus> {
+    ) -> Result<HostedIrqServiceDrive, nt_status::NtStatus> {
         use crate::spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalSourceKind};
         let lane = self.lane(lane_index)?;
         let transaction = self
@@ -3274,26 +4003,43 @@ impl HostedIrqRootSession {
         {
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
-        let arena = lane.arena();
-        let command = arena.service[service.depth as usize]
-            .root_begin(&arena.control, lane.identity, service)
-            .map_err(arena_status)?;
         self.lanes
             .get_mut(lane_index)
             .ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)?
             .parked_services
             .try_reserve(1)
             .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
+        let arena = lane.arena();
+        let command = arena.service[service.depth as usize]
+            .root_begin(&arena.control, lane.identity, service)
+            .map_err(arena_status)?;
         self.lanes[lane_index].parked_services.push(service);
-        self.continue_service_step(HostedIrqServiceStep {
-            lane_index, cursor, route, reply, command,
-        })
+        let step = HostedIrqServiceStep { lane_index, cursor, route, reply, command };
+        let retained = matches!(command.kind,
+            nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait
+                | nt_hosted_runtime::HostedIrqServiceKind::ClassServiceRequest)
+            .then(|| step.clone());
+        match self.continue_service_step(step) {
+            Err(status) => {
+                if let Some(retained) = retained {
+                    // An error quarantines the session. Keep the exact witness even when
+                    // completion or Reply may already have had an effect; never retry it.
+                    if retained.command.kind == nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait {
+                        self.dma_gate_wait = Some(retained);
+                    } else {
+                        self.deferred_class_step = Some(retained);
+                    }
+                }
+                Err(status)
+            }
+            result => result,
+        }
     }
 
     unsafe fn continue_service_step(
         &mut self,
         step: HostedIrqServiceStep,
-    ) -> Result<crate::spawn_hosts::HostedIrqExchangeMessage, nt_status::NtStatus> {
+    ) -> Result<HostedIrqServiceDrive, nt_status::NtStatus> {
         use crate::spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalDomain, PhysicalSourceKind};
         let lane = self.lane(step.lane_index)?;
         let service = step.cursor.service();
@@ -3329,7 +4075,10 @@ impl HostedIrqRootSession {
                     && source.tcb == lane.channel.tcb
                     && source.pml4 == lane.channel.pml4
             })
-            && (command.kind != nt_hosted_runtime::HostedIrqServiceKind::ClassServiceRequest
+            && (!matches!(command.kind,
+                nt_hosted_runtime::HostedIrqServiceKind::ClassServiceRequest
+                    | nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait
+                    | nt_hosted_runtime::HostedIrqServiceKind::ProviderImport)
                 || lane.arena().service[service.depth as usize]
                     .root_running_command(&lane.arena().control, identity, service)
                     == Ok(command));
@@ -3345,8 +4094,33 @@ impl HostedIrqRootSession {
             }
             return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         }
-        let arena = lane.arena();
+        if command.kind == nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait {
+            if command.service_id != FSD_SERVICE_DMA_ADAPTER_LABEL
+                || command.target_domain_id != identity.domain_id
+                || command.target_domain_cookie != identity.domain_cookie
+                || !self.dma_service_owner_admitted(&step)
+            {
+                return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+            }
+            // A release can precede the root's receipt of this service. Its epoch is a hint,
+            // never effect authority: the resumed worker still retries the gate CAS. Keep the
+            // exact begun service and physical Reply if the holder has not released yet.
+            if !HOSTED_DMA_ALLOCATION_GATE.release_observed_since(command.arguments[3]) {
+                HOSTED_DMA_GATE_WAIT_NO_RELEASE_CHECKS.fetch_add(1, Ordering::Relaxed);
+                self.dma_gate_wait = Some(step);
+                return Ok(HostedIrqServiceDrive::Parked);
+            }
+        }
         let result = match command.kind {
+            nt_hosted_runtime::HostedIrqServiceKind::ProviderImport =>
+                match self.provider_import_service(step.clone())? {
+                    IrqProviderImportProgress::Completed(result) => result,
+                    IrqProviderImportProgress::Entered(result) =>
+                        return self.complete_service_step(step, result, true),
+                    IrqProviderImportProgress::Parked => return Ok(HostedIrqServiceDrive::Parked),
+                },
+            nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait =>
+                service_result(STATUS_SUCCESS, None),
             nt_hosted_runtime::HostedIrqServiceKind::BindProjectedIrp =>
                 self.bind_projected_irp_service(step.cursor, step.lane_index, command),
             nt_hosted_runtime::HostedIrqServiceKind::ProjectedIrpGraphControl =>
@@ -3356,11 +4130,28 @@ impl HostedIrqRootSession {
                     ClassServiceOutcome::Completed(result) => result,
                     ClassServiceOutcome::NoEffectBusy => {
                         self.deferred_class_step = Some(step);
-                        return Err(nt_status::NtStatus::DEVICE_BUSY);
+                        return Ok(HostedIrqServiceDrive::Parked);
                     }
                 },
             _ => self.execute_service(step.lane_index, service, command),
         };
+        self.complete_service_step(step, result, false)
+    }
+
+    unsafe fn complete_service_step(
+        &mut self, step: HostedIrqServiceStep,
+        result: nt_hosted_runtime::HostedIrqArenaResult,
+        entered_import: bool,
+    ) -> Result<HostedIrqServiceDrive, nt_status::NtStatus> {
+        let command = step.command;
+        let service = step.cursor.service();
+        let lane = self.lane(step.lane_index)?;
+        let arena = lane.arena();
+        if self.dma_gate_wait.is_some() || self.deferred_class_step.is_some() {
+            // A nested dispatch parked while this outer service was executing. Neither arena
+            // service may complete. Retain the whole session until its caller can quarantine it.
+            return Ok(HostedIrqServiceDrive::Parked);
+        }
         if self.lanes[step.lane_index].parked_services.last() != Some(&service) {
             self.record_fault(
                 step.lane_index,
@@ -3408,7 +4199,7 @@ impl HostedIrqRootSession {
         }
         let exchange = self.exchange(step.lane_index, service);
         if self.wall.is_some() {
-            return exchange;
+            return exchange.map(HostedIrqServiceDrive::Message);
         }
         if command.kind == nt_hosted_runtime::HostedIrqServiceKind::DeferredDereference {
             // Only the worker's acknowledgement of this exact service releases a deferred final
@@ -3435,25 +4226,38 @@ impl HostedIrqRootSession {
                 return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
             }
         }
-        exchange
+        let message = exchange?;
+        if entered_import {
+            self.acknowledge_provider_import(&step, lane, result)?;
+        }
+        if command.kind == nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait {
+            if arena.service[service.depth as usize].root_acknowledged(lane.identity, service)
+                != Ok(true)
+            {
+                return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+            }
+            HOSTED_DMA_GATE_WAIT_SERVICE_COMPLETED.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(HostedIrqServiceDrive::Message(message))
     }
 
     unsafe fn drive_dispatch(
         &mut self,
         lane_index: usize,
         dispatch: nt_hosted_runtime::HostedIrqArenaToken,
-    ) -> Result<nt_hosted_runtime::HostedIrqArenaResult, nt_status::NtStatus> {
+    ) -> Result<HostedIrqDispatchDrive, nt_status::NtStatus> {
+        let lane = self.lane(lane_index)?;
         let message = self.exchange(lane_index, dispatch)?;
-        self.drive_dispatch_from(lane_index, dispatch, message)
+        self.continue_dispatch(lane_index, dispatch, lane, message)
     }
 
-    unsafe fn drive_dispatch_from(
+    unsafe fn continue_dispatch(
         &mut self,
         lane_index: usize,
         dispatch: nt_hosted_runtime::HostedIrqArenaToken,
+        lane: HostedIrqLaneView,
         mut message: crate::spawn_hosts::HostedIrqExchangeMessage,
-    ) -> Result<nt_hosted_runtime::HostedIrqArenaResult, nt_status::NtStatus> {
-        let lane = self.lane(lane_index)?;
+    ) -> Result<HostedIrqDispatchDrive, nt_status::NtStatus> {
         loop {
             let token = match message {
                 crate::spawn_hosts::HostedIrqExchangeMessage::Token(token) => token,
@@ -3479,7 +4283,7 @@ impl HostedIrqRootSession {
                 arena.dispatch[dispatch.depth as usize]
                     .root_acknowledge(&arena.control, lane.identity, dispatch)
                     .map_err(arena_status)?;
-                return Ok(result);
+                return Ok(HostedIrqDispatchDrive::Complete(result));
             }
             if token.direction != nt_hosted_runtime::HostedIrqLaneDirection::Service {
                 self.record_fault(
@@ -3493,20 +4297,19 @@ impl HostedIrqRootSession {
                 );
                 return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
             }
-            message = self.service_and_resume(lane_index, dispatch, token)?;
+            match self.service_and_resume(lane_index, dispatch, token)? {
+                HostedIrqServiceDrive::Message(next) => message = next,
+                HostedIrqServiceDrive::Parked => return Ok(HostedIrqDispatchDrive::Parked),
+            }
         }
     }
 
     unsafe fn release_service_locks(&mut self) -> Result<(), nt_status::NtStatus> {
-        let mut first_error = None;
-        while let Some(lease) = self.service_locks.pop() {
-            if let Err(status) = release_hosted_irq_actual_lock_lease(lease) {
-                if first_error.is_none() {
-                    first_error = Some(status);
-                }
-            }
+        while let Some(lease) = self.service_locks.last().copied() {
+            release_hosted_irq_actual_lock_lease(lease)?;
+            self.service_locks.pop();
         }
-        first_error.map_or(Ok(()), Err)
+        Ok(())
     }
 }
 
@@ -3657,11 +4460,13 @@ pub(super) unsafe fn dispatch_interrupt(
     let mut session = HostedIrqRootSession {
         lanes,
         call_frames: Vec::new(),
+        pending_imports: Vec::new(),
         outer_lock: Some(outer_lock),
         dpc_grant: None,
         dpc_resource: None,
         service_locks: Vec::new(),
         class_acks: Vec::new(),
+        dma_gate_wait: None,
         deferred_class_step: None,
         wall: None,
     };
@@ -3670,6 +4475,48 @@ pub(super) unsafe fn dispatch_interrupt(
         retain_quarantined_session(session, None);
         return Ok(HostedIrqRootDispatchOutcome::Quarantined);
     }
+    if matches!(&result, Ok(HostedIrqDispatchDrive::Parked)) {
+        if session.deferred_class_step.is_some()
+            || !session.dma_gate_wait.as_ref().is_some_and(|step| {
+                step.command.kind == nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait
+                    && session.parked_dma_step_matches(dispatch, step)
+            })
+        {
+            session.record_fault(0, dispatch,
+                nt_hosted_runtime::HostedIrqFaultKind::Protocol,
+                0x444d_4157, 0, 0, [0; 4]);
+            retain_quarantined_session(session, None);
+            return Ok(HostedIrqRootDispatchOutcome::Quarantined);
+        }
+        return Ok(HostedIrqRootDispatchOutcome::Parked(HostedIrqParkedSession {
+            session, dispatch, connection,
+        }));
+    }
+    if session.dma_gate_wait.is_some() || session.deferred_class_step.is_some() {
+        retain_quarantined_session(session, None);
+        return Ok(HostedIrqRootDispatchOutcome::Quarantined);
+    }
+    let result = match result {
+        Ok(HostedIrqDispatchDrive::Complete(result)) => Ok(result),
+        Ok(HostedIrqDispatchDrive::Parked) => Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST),
+        Err(status) => Err(status),
+    };
+    finish_interrupt_dispatch(session, connection, dispatch, result)
+}
+
+unsafe fn finish_interrupt_dispatch(
+    mut session: HostedIrqRootSession,
+    connection: HostedIrqConnection,
+    dispatch: nt_hosted_runtime::HostedIrqArenaToken,
+    result: Result<nt_hosted_runtime::HostedIrqArenaResult, nt_status::NtStatus>,
+) -> Result<HostedIrqRootDispatchOutcome, nt_status::NtStatus> {
+    let Some(state) = session.lanes.first() else {
+        retain_quarantined_session(session, None);
+        return Ok(HostedIrqRootDispatchOutcome::Quarantined);
+    };
+    let lane = state.lane;
+    let transaction = state.transaction;
+    let arena = lane.arena();
     let dispatch_faulted = result
         .as_ref()
         .is_ok_and(|result| result.faulted || result.status != STATUS_SUCCESS);
@@ -3686,9 +4533,11 @@ pub(super) unsafe fn dispatch_interrupt(
         );
     }
     let leaked_service_lock = !session.service_locks.is_empty();
-    let leaked_recursive_state = !session.call_frames.is_empty() || session.lanes.len() != 1;
+    let leaked_recursive_state = !session.call_frames.is_empty() || session.lanes.len() != 1
+        || !session.pending_imports.is_empty()
+        || session.deferred_class_step.is_some() || session.dma_gate_wait.is_some()
+        || session.lanes.iter().any(|lane| !lane.parked_services.is_empty());
     let leaked_class_callback = session.quarantine_unacknowledged_class_callbacks();
-    let service_release = session.release_service_locks();
     if leaked_service_lock {
         session.record_fault(
             0,
@@ -3716,28 +4565,110 @@ pub(super) unsafe fn dispatch_interrupt(
             ],
         );
     }
-    let finish = arena
-        .control
-        .root_finish_transaction(lane.identity, transaction)
-        .map_err(arena_status);
-    let outer_release = session
-        .outer_lock
-        .take()
-        .map_or(Ok(()), |lease| release_hosted_irq_actual_lock_lease(lease));
-    let result = result?;
-    service_release?;
-    finish?;
-    outer_release?;
+    let result = match result {
+        Ok(result) => result,
+        Err(status) => {
+            retain_quarantined_session(session, None);
+            return Err(status);
+        }
+    };
     if leaked_service_lock || leaked_recursive_state || leaked_class_callback || dispatch_faulted {
+        retain_quarantined_session(session, None);
         return Err(nt_status::NtStatus::UNSUCCESSFUL);
     }
+    if let Err(status) = session.release_service_locks() {
+        retain_quarantined_session(session, None);
+        return Err(status);
+    }
+    if let Err(error) = arena.control.root_finish_transaction(lane.identity, transaction) {
+        let status = arena_status(error);
+        retain_quarantined_session(session, None);
+        return Err(status);
+    }
+    if let Some(lease) = session.outer_lock {
+        if let Err(status) = release_hosted_irq_actual_lock_lease(lease) {
+            retain_quarantined_session(session, None);
+            return Err(status);
+        }
+        session.outer_lock = None;
+    }
     Ok(HostedIrqRootDispatchOutcome::Completed(result))
+}
+
+impl HostedIrqParkedSession {
+    /// Every physical lane in this retained native transaction remains owned by the session.
+    pub(super) fn references_lane(&self, identity: nt_hosted_runtime::HostedIrqLaneIdentity) -> bool {
+        self.session.lanes.iter().any(|lane| lane.lane.identity == identity)
+    }
+
+    pub(super) fn connection(&self) -> HostedIrqConnection { self.connection }
+
+    pub(super) unsafe fn quarantine(mut self) {
+        self.session.record_fault(0, self.dispatch,
+            nt_hosted_runtime::HostedIrqFaultKind::Protocol,
+            0x444d_4151, 0, 0, [0; 4]);
+        retain_quarantined_session(self.session, None);
+    }
+
+    pub(super) fn key(&self) -> Option<HostedIrqGateWaitKey> {
+        let step = self.session.dma_gate_wait.as_ref()?;
+        Some(HostedIrqGateWaitKey {
+            cursor: step.cursor,
+            route: step.route,
+            reply: step.reply,
+        })
+    }
+
+    pub(super) fn release_observed(&self) -> Option<bool> {
+        let step = self.session.dma_gate_wait.as_ref()?;
+        Some(HOSTED_DMA_ALLOCATION_GATE.release_observed_since(step.command.arguments[3]))
+    }
+
+    /// Consume one exact wake attempt. A still-held gate returns this same move-only owner;
+    /// neither the arena service nor its physical Reply is completed in that case.
+    pub(super) unsafe fn resume(mut self) -> Result<HostedIrqRootDispatchOutcome, nt_status::NtStatus> {
+        let owned = self.session.deferred_class_step.is_none()
+            && self.session.dma_gate_wait.as_ref().is_some_and(|step| {
+                step.command.kind == nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait
+                    && self.session.parked_dma_step_matches(self.dispatch, step)
+            });
+        if !owned {
+            retain_quarantined_session(self.session, None);
+            return Ok(HostedIrqRootDispatchOutcome::Quarantined);
+        }
+        let result = self.session.resume_parked_service(self.dispatch);
+        if self.session.wall.is_some() || result.is_err() {
+            retain_quarantined_session(self.session, None);
+            return Ok(HostedIrqRootDispatchOutcome::Quarantined);
+        }
+        match result.unwrap() {
+            HostedIrqDispatchDrive::Parked
+                if self.session.deferred_class_step.is_none()
+                    && self.session.dma_gate_wait.as_ref().is_some_and(|step| {
+                        step.command.kind == nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait
+                            && self.session.parked_dma_step_matches(self.dispatch, step)
+                    }) =>
+            {
+                Ok(HostedIrqRootDispatchOutcome::Parked(self))
+            }
+            HostedIrqDispatchDrive::Complete(result)
+                if self.session.dma_gate_wait.is_none() && self.session.deferred_class_step.is_none() =>
+            {
+                finish_interrupt_dispatch(self.session, self.connection, self.dispatch, Ok(result))
+            }
+            _ => {
+                retain_quarantined_session(self.session, None);
+                Ok(HostedIrqRootDispatchOutcome::Quarantined)
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum HostedDpcRootDispatchOutcome {
     Completed,
     DeferredBusy,
+    Parked,
 }
 
 static HOSTED_DPC_FAILURE_TRACE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -3926,7 +4857,9 @@ unsafe fn dispatch_next_dpc(
         }
     };
     let _durable = crate::allocator::enter_durable();
-    if !reserve_quarantined_session() || !reserve_retained_class_dpc() {
+    if !reserve_quarantined_session() || !reserve_retained_class_dpc()
+        || !reserve_active_dma_gate_dpc()
+    {
         return Ok(HostedDpcRootDispatchOutcome::DeferredBusy);
     }
     let mut lanes = Vec::new();
@@ -4109,11 +5042,13 @@ unsafe fn dispatch_next_dpc(
     let mut session = HostedIrqRootSession {
         lanes,
         call_frames: Vec::new(),
+        pending_imports: Vec::new(),
         outer_lock: None,
         dpc_grant: Some((lane.identity, grant)),
         dpc_resource: activation.resource,
         service_locks: Vec::new(),
         class_acks: Vec::new(),
+        dma_gate_wait: None,
         deferred_class_step: None,
         wall: None,
     };
@@ -4122,86 +5057,141 @@ unsafe fn dispatch_next_dpc(
         retain_quarantined_session(session, Some(activation));
         return Err(nt_status::NtStatus::UNSUCCESSFUL);
     }
-    if let Some(step) = session.deferred_class_step.as_ref() {
-        trace_retained_class_dpc(1, activation, step);
-        let continuation = class_service_physical_owner(step, activation).and_then(|physical| {
-            nt_hosted_runtime::HostedIrqServiceContinuation::retain_no_effect(
-                step.cursor, step.command, physical,
-            )
-        });
-        if let Some(continuation) = continuation {
-            if !reserve_retained_class_dpc() {
-                trace_hosted_dpc_owner_failure_stage(owner, b"retain-capacity-quarantined",
-                    nt_status::NtStatus::INSUFFICIENT_RESOURCES);
-                retain_quarantined_session(session, Some(activation));
-                return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
-            }
-            (&mut *core::ptr::addr_of_mut!(RETAINED_CLASS_DPCS)).push(
-                RetainedClassDpcSession { session, activation, dispatch, continuation },
-            );
-            return Ok(HostedDpcRootDispatchOutcome::DeferredBusy);
-        }
-        trace_hosted_dpc_owner_failure_stage(owner, b"retain-owner-quarantined",
-            nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+    settle_dpc_dispatch(session, activation, dispatch, result, None)
+}
+
+/// An exact activation remains the DPC owner while its root service moves between the two
+/// retry tables. The lane view must still identify the same active arena on every attempt.
+unsafe fn dpc_session_owned(
+    session: &HostedIrqRootSession,
+    activation: HostedDpcActivation,
+) -> bool {
+    lane_view_for_dpc_owner(activation.identity.owner).ok().is_some_and(|lane| {
+        session.lanes.first().is_some_and(|held| {
+            held.lane.identity == lane.identity && held.lane.arena_va == lane.arena_va
+        })
+    }) && hosted_dpcs_mut().owns_activation(activation)
+}
+
+/// Route only a declared parked result to the matching retry table. The same entered DPC
+/// can encounter either service after resuming the previous one; it must never begin a new
+/// activation or enter the finalizer while a running service still has its Reply.
+unsafe fn settle_dpc_dispatch(
+    session: HostedIrqRootSession,
+    activation: HostedDpcActivation,
+    dispatch: nt_hosted_runtime::HostedIrqArenaToken,
+    result: Result<HostedIrqDispatchDrive, nt_status::NtStatus>,
+    same_class: Option<nt_hosted_runtime::HostedIrqServiceContinuation<ClassServicePhysicalOwner>>,
+) -> Result<HostedDpcRootDispatchOutcome, nt_status::NtStatus> {
+    let owner = activation.identity.owner;
+    if session.wall.is_some() || !dpc_session_owned(&session, activation) {
         retain_quarantined_session(session, Some(activation));
-        return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        return Err(nt_status::NtStatus::UNSUCCESSFUL);
     }
-    let result = match result {
-        Ok(result) => result,
+    match result {
+        Ok(HostedIrqDispatchDrive::Complete(result)) if same_class.is_none() => {
+            return finish_dpc_dispatch(session, activation, Ok(result));
+        }
+        Ok(HostedIrqDispatchDrive::Parked) => {
+            match (&session.deferred_class_step, &session.dma_gate_wait) {
+                (Some(step), None) if step.command.kind == nt_hosted_runtime::HostedIrqServiceKind::ClassServiceRequest
+                    && session.parked_root_step_matches(dispatch, step) => {
+                    trace_retained_class_dpc(if same_class.is_some() { 3 } else { 1 }, activation, step);
+                    let continuation = class_service_physical_owner(step, activation).and_then(|physical| {
+                        match same_class {
+                            Some(continuation) => continuation.try_resume(step.cursor, step.command, physical)
+                                .ok().map(|ready| ready.defer_no_effect()),
+                            None => nt_hosted_runtime::HostedIrqServiceContinuation::retain_no_effect(
+                                step.cursor, step.command, physical,
+                            ),
+                        }
+                    });
+                    if let Some(continuation) = continuation {
+                        if reserve_retained_class_dpc() {
+                            (&mut *core::ptr::addr_of_mut!(RETAINED_CLASS_DPCS)).push(
+                                RetainedClassDpcSession { session, activation, dispatch, continuation },
+                            );
+                            return Ok(HostedDpcRootDispatchOutcome::DeferredBusy);
+                        }
+                        trace_hosted_dpc_owner_failure_stage(owner, b"retain-capacity-quarantined",
+                            nt_status::NtStatus::INSUFFICIENT_RESOURCES);
+                        retain_quarantined_session(session, Some(activation));
+                        return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
+                    }
+                }
+                (None, Some(step)) if same_class.is_none()
+                    && step.command.kind == nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait
+                    && session.parked_dma_step_matches(dispatch, step) => {
+                    if reserve_active_dma_gate_dpc() {
+                        let due_100ns = crate::monotonic_time_100ns()
+                            .saturating_add(super::HOSTED_IRQ_RETRY_INTERVAL_100NS);
+                        (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_DPCS)).push(ActiveDmaGateDpc {
+                            session, dispatch, activation, due_100ns,
+                        });
+                        super::HOSTED_IRQ_RETRY_WAKE.publish(due_100ns);
+                        return Ok(HostedDpcRootDispatchOutcome::Parked);
+                    }
+                    trace_hosted_dpc_owner_failure_stage(owner, b"retain-capacity-quarantined",
+                        nt_status::NtStatus::INSUFFICIENT_RESOURCES);
+                    retain_quarantined_session(session, Some(activation));
+                    return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
+                }
+                _ => {}
+            }
+        }
         Err(status) => {
-            trace_hosted_dpc_failure_stage(lane, activation, b"dispatch-quarantined", status);
+            trace_hosted_dpc_owner_failure_stage(owner, b"dispatch-quarantined", status);
             retain_quarantined_session(session, Some(activation));
             return Err(status);
         }
-    };
-    finish_dpc_dispatch(session, activation, result)
+        _ => {}
+    }
+    trace_hosted_dpc_owner_failure_stage(owner, b"retain-owner-quarantined",
+        nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+    retain_quarantined_session(session, Some(activation));
+    Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
 }
 
 unsafe fn finish_dpc_dispatch(
     mut session: HostedIrqRootSession,
     activation: HostedDpcActivation,
-    result: nt_hosted_runtime::HostedIrqArenaResult,
+    result: Result<nt_hosted_runtime::HostedIrqArenaResult, nt_status::NtStatus>,
 ) -> Result<HostedDpcRootDispatchOutcome, nt_status::NtStatus> {
-    let lane = session.lane(0)?;
-    if session.deferred_class_step.is_some()
+    let Some(state) = session.lanes.first() else {
+        retain_quarantined_session(session, Some(activation));
+        return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+    };
+    let lane = state.lane;
+    let transaction = state.transaction;
+    if session.wall.is_some() || session.deferred_class_step.is_some()
+        || session.dma_gate_wait.is_some()
         || session.lanes.iter().any(|lane| !lane.parked_services.is_empty())
+        || !hosted_dpcs_mut().owns_activation(activation)
     {
         trace_hosted_dpc_failure_stage(lane, activation, b"running-service-quarantined",
             nt_status::NtStatus::INVALID_DEVICE_REQUEST);
         retain_quarantined_session(session, Some(activation));
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
     }
-    let transaction = session.lanes[0].transaction;
     let arena = lane.arena();
     super::hosted_dpc_transition_trace::record(
         8, Some(activation.identity.owner), activation.identity.dpc_token, activation.identity.generation,
         activation.sequence,
-        result.status,
+        match &result { Ok(result) => result.status, Err(status) => status.raw() },
         0, 0,
     );
     let leaked_service_lock = !session.service_locks.is_empty();
-    let leaked_recursive_state = !session.call_frames.is_empty() || session.lanes.len() != 1;
+    let leaked_recursive_state = !session.call_frames.is_empty() || session.lanes.len() != 1
+        || !session.pending_imports.is_empty();
     let leaked_class_callback = session.quarantine_unacknowledged_class_callbacks();
-    let service_release = session.release_service_locks();
-    let finish = arena
-        .control
-        .root_finish_transaction(lane.identity, transaction)
-        .map_err(arena_status);
-    let complete = hosted_dpcs_mut()
-        .complete(activation)
-        .map_err(hosted_dpc_status);
-    if let Err(status) = service_release {
-        trace_hosted_dpc_failure_stage(lane, activation, b"service-release", status);
-        return Err(status);
-    }
-    if let Err(status) = finish {
-        trace_hosted_dpc_failure_stage(lane, activation, b"finish", status);
-        return Err(status);
-    }
-    if let Err(status) = complete {
-        trace_hosted_dpc_failure_stage(lane, activation, b"complete", status);
-        return Err(status);
-    }
+    let result = match result {
+        Ok(result) => result,
+        Err(status) => {
+            trace_hosted_dpc_failure_stage(lane, activation, b"dispatch", status);
+            retain_quarantined_session(session, Some(activation));
+            return Err(status);
+        }
+    };
     if leaked_service_lock
         || leaked_recursive_state
         || leaked_class_callback
@@ -4215,6 +5205,24 @@ unsafe fn finish_dpc_dispatch(
             nt_status::NtStatus(result.status)
         };
         trace_hosted_dpc_failure_stage(lane, activation, b"result", status);
+        retain_quarantined_session(session, Some(activation));
+        return Err(status);
+    }
+    if let Err(status) = session.release_service_locks() {
+        trace_hosted_dpc_failure_stage(lane, activation, b"service-release", status);
+        retain_quarantined_session(session, Some(activation));
+        return Err(status);
+    }
+    if let Err(error) = arena.control.root_finish_transaction(lane.identity, transaction) {
+        let status = arena_status(error);
+        trace_hosted_dpc_failure_stage(lane, activation, b"finish", status);
+        retain_quarantined_session(session, Some(activation));
+        return Err(status);
+    }
+    if let Err(error) = hosted_dpcs_mut().complete(activation) {
+        let status = hosted_dpc_status(error);
+        trace_hosted_dpc_failure_stage(lane, activation, b"complete", status);
+        retain_quarantined_session(session, Some(activation));
         return Err(status);
     }
     let deliveries = read_volatile((lane.shared_va + SH_DPC_DELIVERIES) as *const u64);
@@ -4238,14 +5246,26 @@ unsafe fn resume_retained_class_dpc(
         let Some(index) = rows.iter().position(|row| row.activation.identity.owner == owner) else {
             return Ok(None);
         };
-        if !reserve_quarantined_session() {
+        // A class service may advance directly to a new DMA gate wait. Reserve both the other
+        // destination and quarantine before consuming this row's ownership.
+        if !reserve_quarantined_session() || !reserve_active_dma_gate_dpc() {
             return Ok(Some(HostedDpcRootDispatchOutcome::DeferredBusy));
         }
         rows.swap_remove(index)
     };
-    let Some(step) = row.session.deferred_class_step.take() else {
-        trace_hosted_dpc_owner_failure_stage(owner, b"resume-token-quarantined",
+    let owned = dpc_session_owned(&row.session, row.activation)
+        && row.session.wall.is_none() && row.session.dma_gate_wait.is_none()
+        && row.session.deferred_class_step.as_ref().is_some_and(|step| {
+            step.command.kind == nt_hosted_runtime::HostedIrqServiceKind::ClassServiceRequest
+                && row.session.parked_root_step_matches(row.dispatch, step)
+        });
+    if !owned {
+        trace_hosted_dpc_owner_failure_stage(owner, b"resume-owner-quarantined",
             nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+        retain_quarantined_session(row.session, Some(row.activation));
+        return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
+    }
+    let Some(step) = row.session.deferred_class_step.take() else {
         retain_quarantined_session(row.session, Some(row.activation));
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
     };
@@ -4267,74 +5287,44 @@ unsafe fn resume_retained_class_dpc(
         }
     };
     trace_retained_class_dpc(2, row.activation, &step);
-    let result = match row.session.continue_service_step(step) {
-        Ok(message) => {
+    let retained = step.clone();
+    let service_result = row.session.continue_service_step(step);
+    let (result, same_class) = match service_result {
+        Ok(HostedIrqServiceDrive::Message(message)) => {
             let _ = ready.into_parts();
-            row.session.drive_dispatch_from(0, row.dispatch, message)
+            let result = row.session.lane(0).and_then(|lane|
+                row.session.continue_dispatch(0, row.dispatch, lane, message));
+            (result, None)
         }
-        Err(nt_status::NtStatus::DEVICE_BUSY) if row.session.deferred_class_step.is_some() => {
-            if let Some(step) = row.session.deferred_class_step.as_ref() {
-                trace_retained_class_dpc(3, row.activation, step);
-            }
-            row.continuation = ready.defer_no_effect();
-            if !reserve_retained_class_dpc() {
-                trace_hosted_dpc_owner_failure_stage(owner, b"repark-capacity-quarantined",
-                    nt_status::NtStatus::INSUFFICIENT_RESOURCES);
-                retain_quarantined_session(row.session, Some(row.activation));
-                return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
-            }
-            (&mut *core::ptr::addr_of_mut!(RETAINED_CLASS_DPCS)).push(row);
-            return Ok(Some(HostedDpcRootDispatchOutcome::DeferredBusy));
+        Ok(HostedIrqServiceDrive::Parked) => {
+            // Only the exact same certified no-effect class service may reuse this permit.
+            // Nested callback state cannot cross a root turn and will be quarantined below.
+            let same_class = if row.session.deferred_class_step.is_some() {
+                Some(ready.defer_no_effect())
+            } else {
+                let _ = ready.into_parts();
+                None
+            };
+            (Ok(HostedIrqDispatchDrive::Parked), same_class)
         }
         Err(status) => {
             let _ = ready.into_parts();
-            trace_hosted_dpc_owner_failure_stage(owner, b"resume-quarantined", status);
-            retain_quarantined_session(row.session, Some(row.activation));
-            return Err(status);
+            row.session.deferred_class_step = Some(retained);
+            (Err(status), None)
         }
     };
-    if row.session.wall.is_some() {
-        retain_quarantined_session(row.session, Some(row.activation));
-        return Err(nt_status::NtStatus::UNSUCCESSFUL);
-    }
-    if let Some(step) = row.session.deferred_class_step.as_ref() {
-        trace_retained_class_dpc(4, row.activation, step);
-        let continuation = class_service_physical_owner(step, row.activation).and_then(|physical| {
-            nt_hosted_runtime::HostedIrqServiceContinuation::retain_no_effect(
-                step.cursor, step.command, physical,
-            )
-        });
-        if let Some(continuation) = continuation {
-            row.continuation = continuation;
-            if !reserve_retained_class_dpc() {
-                trace_hosted_dpc_owner_failure_stage(owner, b"next-service-capacity-quarantined",
-                    nt_status::NtStatus::INSUFFICIENT_RESOURCES);
-                retain_quarantined_session(row.session, Some(row.activation));
-                return Err(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
-            }
-            (&mut *core::ptr::addr_of_mut!(RETAINED_CLASS_DPCS)).push(row);
-            return Ok(Some(HostedDpcRootDispatchOutcome::DeferredBusy));
-        }
-        trace_hosted_dpc_owner_failure_stage(owner, b"next-service-owner-quarantined",
-            nt_status::NtStatus::INVALID_DEVICE_REQUEST);
-        retain_quarantined_session(row.session, Some(row.activation));
-        return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
-    }
-    let result = match result {
-        Ok(result) => result,
-        Err(status) => {
-            trace_hosted_dpc_owner_failure_stage(owner, b"resume-dispatch-quarantined", status);
-            retain_quarantined_session(row.session, Some(row.activation));
-            return Err(status);
-        }
-    };
-    finish_dpc_dispatch(row.session, row.activation, result).map(Some)
+    settle_dpc_dispatch(row.session, row.activation, row.dispatch, result, same_class).map(Some)
 }
 
 pub(super) unsafe fn drain_dpcs(owner: HostedDpcOwner) -> Result<u64, nt_status::NtStatus> {
+    if (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_DPCS)).iter()
+        .any(|row| row.activation.identity.owner == owner)
+    {
+        return Ok(0);
+    }
     let mut delivered = 0u64;
     match resume_retained_class_dpc(owner)? {
-        Some(HostedDpcRootDispatchOutcome::DeferredBusy) => return Ok(0),
+        Some(HostedDpcRootDispatchOutcome::DeferredBusy | HostedDpcRootDispatchOutcome::Parked) => return Ok(0),
         Some(HostedDpcRootDispatchOutcome::Completed) => delivered = 1,
         None => {}
     }
@@ -4345,9 +5335,60 @@ pub(super) unsafe fn drain_dpcs(owner: HostedDpcOwner) -> Result<u64, nt_status:
                 delivered = delivered.saturating_add(1);
             }
             HostedDpcRootDispatchOutcome::DeferredBusy => break,
+            HostedDpcRootDispatchOutcome::Parked => break,
         }
     }
     Ok(delivered)
+}
+
+/// Retry entered DPCs before admitting fresh work. Each row retains its physical arena
+/// transaction and exact service Reply until the worker's PutSG gate actually advances.
+pub(super) unsafe fn poll_active_dma_gate_dpcs() -> u64 {
+    let _durable = crate::allocator::enter_durable();
+    let budget = (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_DPCS)).len();
+    let mut completed = 0u64;
+    for _ in 0..budget {
+        if !reserve_quarantined_session() || !reserve_retained_class_dpc() {
+            super::HOSTED_IRQ_RETRY_WAKE.publish(crate::monotonic_time_100ns()
+                .saturating_add(super::HOSTED_IRQ_RETRY_INTERVAL_100NS));
+            break;
+        }
+        let Some(mut row) = nt_kernel_exec::take_next_retained_interrupt_row(
+            &mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_DPCS)) else { break; };
+        let owned = dpc_session_owned(&row.session, row.activation)
+            && row.session.wall.is_none() && row.session.deferred_class_step.is_none()
+            && row.session.dma_gate_wait.as_ref().is_some_and(|step| {
+                step.command.kind == nt_hosted_runtime::HostedIrqServiceKind::DmaGateWait
+                    && row.session.parked_dma_step_matches(row.dispatch, step)
+            });
+        if !owned {
+            retain_quarantined_session(row.session, Some(row.activation));
+            continue;
+        }
+        let now = crate::monotonic_time_100ns();
+        if row.due_100ns > now {
+            super::HOSTED_IRQ_RETRY_WAKE.publish(row.due_100ns);
+            (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_DPCS)).push(row);
+            continue;
+        }
+        let Some(step) = row.session.dma_gate_wait.as_ref() else {
+            retain_quarantined_session(row.session, Some(row.activation));
+            continue;
+        };
+        if !HOSTED_DMA_ALLOCATION_GATE.release_observed_since(step.command.arguments[3]) {
+            row.due_100ns = now.saturating_add(super::HOSTED_IRQ_RETRY_INTERVAL_100NS);
+            super::HOSTED_IRQ_RETRY_WAKE.publish(row.due_100ns);
+            (&mut *core::ptr::addr_of_mut!(ACTIVE_DMA_GATE_DPCS)).push(row);
+            continue;
+        }
+        let outcome = row.session.resume_parked_service(row.dispatch);
+        if matches!(settle_dpc_dispatch(row.session, row.activation, row.dispatch, outcome, None),
+            Ok(HostedDpcRootDispatchOutcome::Completed))
+        {
+            completed = completed.saturating_add(1);
+        }
+    }
+    completed
 }
 
 /// Reconcile a bounded snapshot of durable Pending forwards after the ordinary

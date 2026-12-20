@@ -122,6 +122,9 @@ pub enum HostedIrqDispatchKind {
     /// One root-owned target IRP dispatch. Its entry IRQL is copied from the authenticated
     /// source call (up to DISPATCH_LEVEL), never inferred from the target worker.
     IrpDispatch = 5,
+    /// A root-owned provider import on a separate private lane transaction. Its retained
+    /// import owner can settle an entered DMA gate wait without replaying the export.
+    ProviderImport = 6,
 }
 
 impl HostedIrqDispatchKind {
@@ -132,6 +135,7 @@ impl HostedIrqDispatchKind {
             3 => Some(Self::ProviderCallback),
             4 => Some(Self::ClassServiceCallback),
             5 => Some(Self::IrpDispatch),
+            6 => Some(Self::ProviderImport),
             _ => None,
         }
     }
@@ -207,6 +211,11 @@ pub enum HostedIrqServiceKind {
     /// After local copyback, root atomically checks and frees the exact source
     /// SystemBuffer. Arguments are `(IRP, SystemBuffer, pool generation)`.
     FreeCompletedSystemBuffer = 34,
+    /// The worker has registered a local DMA gate waiter before reserving or clearing a PutSG
+    /// record. This service is a no-effect scheduling yield; its Reply only permits a new local
+    /// gate admission attempt. Arguments are `(phase, adapter, SG list, observed release epoch)`;
+    /// the last word is a scheduling hint, never a DMA authorization.
+    DmaGateWait = 35,
 }
 
 impl HostedIrqServiceKind {
@@ -246,6 +255,7 @@ impl HostedIrqServiceKind {
             32 => Some(Self::ProjectedIrpGraphControl),
             33 => Some(Self::FinishLocalIrpCompletion),
             34 => Some(Self::FreeCompletedSystemBuffer),
+            35 => Some(Self::DmaGateWait),
             _ => None,
         }
     }
@@ -564,8 +574,9 @@ impl HostedIrqDispatchCommand {
         match self.kind {
             HostedIrqDispatchKind::InterruptService => HostedIrqTransactionClass::Interrupt,
             HostedIrqDispatchKind::DeferredProcedure => HostedIrqTransactionClass::Dpc,
-            HostedIrqDispatchKind::ProviderCallback | HostedIrqDispatchKind::ClassServiceCallback
-            | HostedIrqDispatchKind::IrpDispatch => HostedIrqTransactionClass::Callback,
+            HostedIrqDispatchKind::ProviderCallback | HostedIrqDispatchKind::ProviderImport
+            | HostedIrqDispatchKind::ClassServiceCallback | HostedIrqDispatchKind::IrpDispatch =>
+                HostedIrqTransactionClass::Callback,
         }
     }
 
@@ -573,7 +584,7 @@ impl HostedIrqDispatchCommand {
         match self.kind {
             HostedIrqDispatchKind::InterruptService => self.synchronize_irql,
             HostedIrqDispatchKind::DeferredProcedure | HostedIrqDispatchKind::ProviderCallback
-                | HostedIrqDispatchKind::ClassServiceCallback
+                | HostedIrqDispatchKind::ProviderImport | HostedIrqDispatchKind::ClassServiceCallback
                 | HostedIrqDispatchKind::IrpDispatch => {
                 self.entry_irql
             }
@@ -595,6 +606,10 @@ impl HostedIrqDispatchCommand {
                 self.entry_irql == 2 && self.synchronize_irql == 2
             }
             HostedIrqDispatchKind::ProviderCallback => self.synchronize_irql == self.entry_irql,
+            HostedIrqDispatchKind::ProviderImport => {
+                self.synchronize_irql == self.entry_irql && self.object == 0 && self.context == 0
+                    && self.argument_count as usize == HOSTED_IRQ_ARENA_ARGUMENT_CAP
+            }
             HostedIrqDispatchKind::ClassServiceCallback => {
                 self.entry_irql == 2 && self.synchronize_irql == 2
                     && self.argument_count == 4
@@ -659,6 +674,14 @@ impl HostedIrqServiceCommand {
                     self.authority_cookie == 0
                         && self.argument_count == 4
                         && self.arguments[..4].iter().all(|argument| *argument != 0)
+                        && self.arguments[4..].iter().all(|argument| *argument == 0)
+                }
+                HostedIrqServiceKind::DmaGateWait => {
+                    self.authority_cookie == 0
+                        && self.argument_count == 4
+                        && matches!(self.arguments[0], 1 | 2)
+                        && self.arguments[1] != 0
+                        && self.arguments[2] != 0
                         && self.arguments[4..].iter().all(|argument| *argument == 0)
                 }
                 HostedIrqServiceKind::SetEvent
@@ -1983,20 +2006,8 @@ impl HostedIrqSlotPage {
         Ok(())
     }
 
-    fn begin(
-        &self,
-        control: &HostedIrqArenaControl,
-        identity: HostedIrqLaneIdentity,
-        token: HostedIrqArenaToken,
-        direction: HostedIrqLaneDirection,
-    ) -> Result<HostedIrqWireCommand, HostedIrqArenaError> {
-        self.check(control, identity, direction)?;
-        control.token_is_active(identity, token)?;
-        self.validate_token(identity, token, direction)?;
-        if self.state.load(Ordering::Acquire) != SLOT_PENDING {
-            return Err(HostedIrqArenaError::NotPending);
-        }
-        let command = HostedIrqWireCommand {
+    fn read_wire_command(&self) -> HostedIrqWireCommand {
+        HostedIrqWireCommand {
             kind: self.kind.load(Ordering::Relaxed),
             argument_count: self.argument_count.load(Ordering::Relaxed),
             operation: self.operation.load(Ordering::Relaxed),
@@ -2011,7 +2022,23 @@ impl HostedIrqSlotPage {
                 grant_generation: self.grant_generation.load(Ordering::Relaxed),
             },
             arguments: core::array::from_fn(|index| self.arguments[index].load(Ordering::Relaxed)),
-        };
+        }
+    }
+
+    fn begin(
+        &self,
+        control: &HostedIrqArenaControl,
+        identity: HostedIrqLaneIdentity,
+        token: HostedIrqArenaToken,
+        direction: HostedIrqLaneDirection,
+    ) -> Result<HostedIrqWireCommand, HostedIrqArenaError> {
+        self.check(control, identity, direction)?;
+        control.token_is_active(identity, token)?;
+        self.validate_token(identity, token, direction)?;
+        if self.state.load(Ordering::Acquire) != SLOT_PENDING {
+            return Err(HostedIrqArenaError::NotPending);
+        }
+        let command = self.read_wire_command();
         if !Self::wire_command_valid(control, identity, token, direction, command) {
             let fault_kind = if direction == HostedIrqLaneDirection::Service {
                 HostedIrqFaultKind::ServiceFault
@@ -2125,6 +2152,7 @@ impl HostedIrqSlotPage {
                         || class == HostedIrqTransactionClass::Interrupt)
                     && (kind != HostedIrqDispatchKind::DeferredProcedure
                         || (class == HostedIrqTransactionClass::Dpc && token.depth == 0))
+                    && (kind != HostedIrqDispatchKind::ProviderImport || token.depth == 0)
                     && (kind != HostedIrqDispatchKind::ClassServiceCallback
                         || class == HostedIrqTransactionClass::Callback)
                     && (kind != HostedIrqDispatchKind::IrpDispatch
@@ -2369,6 +2397,7 @@ impl HostedIrqDispatchPage {
                 && transaction.class != HostedIrqTransactionClass::Interrupt)
             || (command.kind == HostedIrqDispatchKind::DeferredProcedure
                 && (transaction.class != HostedIrqTransactionClass::Dpc || depth != 0))
+            || (command.kind == HostedIrqDispatchKind::ProviderImport && depth != 0)
             || (command.kind == HostedIrqDispatchKind::ClassServiceCallback
                 && transaction.class != HostedIrqTransactionClass::Callback)
             || (command.kind == HostedIrqDispatchKind::IrpDispatch
@@ -2433,6 +2462,31 @@ impl HostedIrqDispatchPage {
         } else {
             Err(HostedIrqArenaError::InvalidCommand)
         }
+    }
+
+    /// Read the kind of the exact entered dispatch without consuming or completing it.
+    /// A stale context or a pending/completed slot cannot authorize an entered service wait.
+    pub fn running_kind(
+        &self,
+        control: &HostedIrqArenaControl,
+        identity: HostedIrqLaneIdentity,
+        token: HostedIrqArenaToken,
+    ) -> Result<HostedIrqDispatchKind, HostedIrqArenaError> {
+        self.0.check(control, identity, HostedIrqLaneDirection::Dispatch)?;
+        control.token_is_active(identity, token)?;
+        self.0.validate_token(identity, token, HostedIrqLaneDirection::Dispatch)?;
+        if self.0.state.load(Ordering::Acquire) != SLOT_RUNNING
+            || control.dispatch_running_mask.load(Ordering::Acquire) & (1u32 << token.depth) == 0
+        {
+            return Err(HostedIrqArenaError::NotRunning);
+        }
+        let wire = self.0.read_wire_command();
+        if !HostedIrqSlotPage::wire_command_valid(
+            control, identity, token, HostedIrqLaneDirection::Dispatch, wire,
+        ) {
+            return Err(HostedIrqArenaError::InvalidCommand);
+        }
+        HostedIrqDispatchKind::from_raw(wire.kind).ok_or(HostedIrqArenaError::InvalidCommand)
     }
 
     pub fn worker_complete(
@@ -2779,7 +2833,7 @@ mod tests {
         let (entry_irql, synchronize_irql) = match kind {
             HostedIrqDispatchKind::InterruptService => (5, 7),
             HostedIrqDispatchKind::DeferredProcedure => (2, 2),
-            HostedIrqDispatchKind::ProviderCallback
+            HostedIrqDispatchKind::ProviderCallback | HostedIrqDispatchKind::ProviderImport
             | HostedIrqDispatchKind::ClassServiceCallback
             | HostedIrqDispatchKind::IrpDispatch => (2, 2),
         };
@@ -2794,6 +2848,119 @@ mod tests {
             grant: grant(),
             argument_count: 3,
             arguments: [1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        }
+    }
+
+    #[test]
+    fn provider_import_has_a_distinct_exact_wire_kind_and_entry_shape() {
+        use HostedIrqDispatchKind as Kind;
+        use HostedIrqTransactionClass as Class;
+        // Type the new wire value only through the actual decoder, so this regression
+        // compiles before the discriminant exists. It must remain distinct from callback.
+        let kind = Kind::from_raw(6).expect("typed provider import wire discriminant");
+        assert_eq!(kind as u32, 6);
+        assert_ne!(kind, Kind::ProviderCallback);
+        for class in [Class::Interrupt, Class::Dpc, Class::Callback] {
+            let control = active_control();
+            let page = HostedIrqDispatchPage::new(identity());
+            let transaction = control.root_begin_transaction(identity(), class).unwrap();
+            let mut command = dispatch(kind);
+            command.object = 0;
+            command.context = 0;
+            command.argument_count = HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8;
+            assert_eq!(command.transaction_class(), Class::Callback);
+            assert_eq!(command.execution_irql(), command.entry_irql);
+            for malformed in [
+                HostedIrqDispatchCommand { object: 1, ..command },
+                HostedIrqDispatchCommand { context: 1, ..command },
+                HostedIrqDispatchCommand { argument_count: 3, ..command },
+                HostedIrqDispatchCommand { synchronize_irql: command.entry_irql + 1, ..command },
+            ] {
+                assert_eq!(page.root_publish(&control, identity(), transaction, 0, malformed),
+                    Err(HostedIrqArenaError::InvalidCommand));
+            }
+            assert_eq!(page.root_publish(&control, identity(), transaction, 1, command),
+                Err(HostedIrqArenaError::InvalidCommand));
+            let token = page.root_publish(&control, identity(), transaction, 0, command).unwrap();
+            assert_eq!(page.0.kind.load(Ordering::Relaxed), 6);
+            assert_eq!(page.worker_begin(&control, identity(), token), Ok(command));
+            assert_eq!(page.running_kind(&control, identity(), token), Ok(kind));
+            assert!(page.running_kind(&control, identity(), HostedIrqArenaToken {
+                sequence: token.sequence + 1, ..token
+            }).is_err());
+            page.worker_complete(&control, identity(), token, success(1)).unwrap();
+            assert_eq!(page.root_completion(identity(), token), Ok(success(1)));
+            page.root_acknowledge(&control, identity(), token).unwrap();
+            control.root_finish_transaction(identity(), transaction).unwrap();
+        }
+    }
+
+    #[test]
+    fn running_dispatch_kind_requires_the_exact_entered_token_and_wire_command() {
+        use HostedIrqDispatchKind as Kind;
+        use HostedIrqTransactionClass as Class;
+
+        // Cross-lane provider dispatches inherit the source transaction class but enter a
+        // fresh target lane at depth zero. The exact running command identifies those children.
+        for (kind, class) in [
+            (Kind::InterruptService, Class::Interrupt),
+            (Kind::DeferredProcedure, Class::Dpc),
+            (Kind::ProviderCallback, Class::Interrupt),
+            (Kind::ProviderCallback, Class::Dpc),
+            (Kind::ProviderCallback, Class::Callback),
+            (Kind::ClassServiceCallback, Class::Callback),
+            (Kind::IrpDispatch, Class::Callback),
+        ] {
+            let control = active_control();
+            let page = HostedIrqDispatchPage::new(identity());
+            let transaction = control.root_begin_transaction(identity(), class).unwrap();
+            let mut command = dispatch(kind);
+            let mut _irp_owner = None;
+            let token = match kind {
+                Kind::ClassServiceCallback => {
+                    command.argument_count = 4;
+                    command.arguments = [0x1000, 0x2000, 0x2018, 0x3000, 0, 0, 0, 0, 0, 0, 0, 0];
+                    page.root_publish(&control, identity(), transaction, 0, command).unwrap()
+                }
+                Kind::IrpDispatch => {
+                    command.context = 0;
+                    command.argument_count = 0;
+                    command.arguments = [0; HOSTED_IRQ_ARENA_ARGUMENT_CAP];
+                    let owner = page.root_publish_irp(
+                        &control, identity(), transaction, 0, command,
+                        HostedIrqIrpSourceIdentity::new(13, 17, 19, 23, 0x7000).unwrap(),
+                        command.work_id, command.entry_irql,
+                    ).unwrap();
+                    let token = owner.dispatch();
+                    _irp_owner = Some(owner);
+                    token
+                }
+                _ => page.root_publish(&control, identity(), transaction, 0, command).unwrap(),
+            };
+            assert_eq!(page.running_kind(&control, identity(), token), Err(HostedIrqArenaError::NotRunning));
+            assert_eq!(page.worker_begin(&control, identity(), token), Ok(command));
+            assert_eq!(page.running_kind(&control, identity(), token), Ok(kind));
+            assert!(page.running_kind(&control, HostedIrqLaneIdentity {
+                domain_cookie: identity().domain_cookie + 1, ..identity()
+            }, token).is_err());
+            for stale in [
+                HostedIrqArenaToken { lane_generation: token.lane_generation + 1, ..token },
+                HostedIrqArenaToken { transaction: token.transaction + 1, ..token },
+                HostedIrqArenaToken { sequence: token.sequence + 1, ..token },
+                HostedIrqArenaToken { depth: 1, ..token },
+                HostedIrqArenaToken { direction: HostedIrqLaneDirection::Service, ..token },
+            ] {
+                assert!(page.running_kind(&control, identity(), stale).is_err());
+            }
+            page.0.grant_owner_domain_cookie.store(0, Ordering::Relaxed);
+            assert_eq!(page.running_kind(&control, identity(), token), Err(HostedIrqArenaError::InvalidCommand));
+            page.0.grant_owner_domain_cookie.store(command.grant.owner_domain_cookie, Ordering::Relaxed);
+            assert_eq!(page.running_kind(&control, identity(), token), Ok(kind), "lookup must be read-only");
+            page.worker_complete(&control, identity(), token, success(0)).unwrap();
+            assert!(page.running_kind(&control, identity(), token).is_err());
+            page.root_acknowledge(&control, identity(), token).unwrap();
+            assert!(page.running_kind(&control, identity(), token).is_err());
+            control.root_finish_transaction(identity(), transaction).unwrap();
         }
     }
 
@@ -2878,7 +3045,9 @@ mod tests {
             Some(HostedIrqServiceKind::FinishLocalIrpCompletion));
         assert_eq!(HostedIrqServiceKind::from_raw(34),
             Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
-        assert_eq!(HostedIrqServiceKind::from_raw(35), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(35),
+            Some(HostedIrqServiceKind::DmaGateWait));
+        assert_eq!(HostedIrqServiceKind::from_raw(36), None);
         assert!(HostedIrqServiceKind::ProviderCallbackRequest.may_request_nested_dispatch());
         assert!(HostedIrqServiceKind::ClassServiceRequest.may_request_nested_dispatch());
         assert!(!HostedIrqServiceKind::ProviderImport.may_request_nested_dispatch());
@@ -3000,6 +3169,33 @@ mod tests {
             command.argument_count = 3;
             assert!(!command.valid(), "truncated proof for {kind:?}");
         }
+    }
+
+    #[test]
+    fn dma_gate_wait_is_a_distinct_no_effect_service_with_an_advisory_epoch() {
+        let mut command = service();
+        command.kind = HostedIrqServiceKind::DmaGateWait;
+        command.authority_cookie = 0;
+        command.argument_count = 4;
+        command.arguments = [1, 17, 19, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        assert!(command.valid(), "the first release epoch may be zero");
+        command.arguments[3] = 42;
+        assert!(command.valid());
+        command.arguments[0] = 2;
+        assert!(command.valid(), "verified clear uses the same gate service");
+        for phase in [0, 3] {
+            command.arguments[0] = phase;
+            assert!(!command.valid());
+        }
+        command.arguments[0] = 1;
+        command.arguments[1] = 0;
+        assert!(!command.valid());
+        command.arguments[1] = 17;
+        command.arguments[4] = 1;
+        assert!(!command.valid());
+        command.arguments[4] = 0;
+        command.authority_cookie = 1;
+        assert!(!command.valid());
     }
 
     #[test]
@@ -3383,7 +3579,9 @@ mod tests {
             Some(HostedIrqServiceKind::FinishLocalIrpCompletion));
         assert_eq!(HostedIrqServiceKind::from_raw(34),
             Some(HostedIrqServiceKind::FreeCompletedSystemBuffer));
-        assert_eq!(HostedIrqServiceKind::from_raw(35), None);
+        assert_eq!(HostedIrqServiceKind::from_raw(35),
+            Some(HostedIrqServiceKind::DmaGateWait));
+        assert_eq!(HostedIrqServiceKind::from_raw(36), None);
         assert!(!HostedIrqServiceKind::ProjectedIrpGraphControl.may_request_nested_dispatch());
         let mut control = service();
         control.kind = HostedIrqServiceKind::ProjectedIrpGraphControl;
@@ -3994,6 +4192,9 @@ mod tests {
         dispatch1
             .worker_begin(&control, identity(), token1)
             .unwrap();
+        assert_eq!(dispatch1.running_kind(&control, identity(), token1),
+            Ok(HostedIrqDispatchKind::ProviderCallback));
+        assert!(dispatch1.running_kind(&control, identity(), token0).is_err());
         dispatch1
             .worker_complete(&control, identity(), token1, success(0))
             .unwrap();

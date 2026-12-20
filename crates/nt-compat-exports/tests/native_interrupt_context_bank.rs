@@ -118,7 +118,7 @@ fn provider_export_worker_retains_its_exact_bank_context() {
         .split("unsafe fn service_hosted_provider_export_with_dispatch<F>(")
         .nth(1)
         .expect("provider export service")
-        .split("unsafe fn service_hosted_provider_export_returning<F>(")
+        .split("/// How a provider-export service ended")
         .next()
         .unwrap();
     let projection = export

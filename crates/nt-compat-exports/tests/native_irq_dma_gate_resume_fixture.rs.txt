@@ -1,0 +1,288 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use allocation_gate::{AllocationGate, AllocationOwnerStamp};
+
+mod nt_status {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct NtStatus(pub i32);
+    impl NtStatus {
+        pub const INVALID_DEVICE_REQUEST: Self = Self(-1);
+        pub const INSUFFICIENT_RESOURCES: Self = Self(-2);
+        pub const DEVICE_BUSY: Self = Self(-3);
+    }
+}
+mod nt_io_manager {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostedDomainId(pub u64);
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HostedDomainIdentity { domain_id: nt_io_manager::HostedDomainId, cookie: u64 }
+mod nt_component_suspension {
+    pub mod peer_registry {
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub struct PeerRoute;
+        impl PeerRoute {
+            pub fn badge(self) -> u64 { 19 }
+            pub fn endpoint(self) -> u64 { 23 }
+        }
+    }
+}
+use nt_component_suspension::peer_registry::PeerRoute;
+mod nt_hosted_runtime {
+    use super::*;
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostedIrqLaneIdentity {
+        pub domain_id: u64, pub domain_cookie: u64, pub lane_generation: u64,
+    }
+    pub type HostedIrqTransaction = u64;
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HostedIrqLaneDirection { Dispatch, Service }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostedIrqArenaToken { pub sequence: u64, pub depth: u8, pub direction: HostedIrqLaneDirection }
+    impl HostedIrqArenaToken {
+        pub fn transport_words(self) -> [u64; 4] { [IDENTITY.lane_generation, TRANSACTION, self.sequence, 0] }
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostedIrqServiceCursor {
+        lane: HostedIrqLaneIdentity, transaction: HostedIrqTransaction,
+        parent: HostedIrqArenaToken, service: HostedIrqArenaToken,
+    }
+    impl HostedIrqServiceCursor {
+        pub fn new(lane: HostedIrqLaneIdentity, transaction: HostedIrqTransaction,
+            parent: HostedIrqArenaToken, service: HostedIrqArenaToken) -> Option<Self> {
+            assert_eq!((lane, transaction, parent), (IDENTITY, TRANSACTION, DISPATCH));
+            assert!(service == SERVICE_ONE || service == SERVICE_TWO);
+            Some(Self { lane, transaction, parent, service })
+        }
+        pub fn lane(self) -> HostedIrqLaneIdentity { self.lane }
+        pub fn transaction(self) -> HostedIrqTransaction { self.transaction }
+        pub fn parent(self) -> HostedIrqArenaToken { self.parent }
+        pub fn service(self) -> HostedIrqArenaToken { self.service }
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HostedIrqServiceKind {
+        DmaGateWait, BindProjectedIrp, ProjectedIrpGraphControl, DeferredDereference, ClassServiceRequest, ProviderImport,
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostedIrqServiceCommand {
+        pub kind: HostedIrqServiceKind, pub service_id: u64, pub target_domain_id: u64,
+        pub target_domain_cookie: u64, pub arguments: [u64; 8],
+    }
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostedIrqArenaResult { pub status: i32, pub faulted: bool }
+    pub enum HostedIrqFaultKind { Protocol, ServiceFault }
+}
+use nt_hosted_runtime::*;
+mod spawn_hosts {
+    use super::*;
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub enum HostedIrqExchangeMessage { Token(HostedIrqArenaToken), Ready, Wall }
+    pub mod shared_ingress { pub mod owner { pub mod runtime {
+        use super::super::super::super::*;
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum PhysicalSourceKind { Interrupt(HostedIrqLaneIdentity) }
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum PhysicalDomain { Hosted(HostedDomainIdentity) }
+        pub struct Source { pub kind: PhysicalSourceKind, pub domain: PhysicalDomain, pub tcb: u64, pub pml4: u64 }
+        pub fn current_reply(_: PeerRoute) -> Result<u64, ()> { Ok(REPLY.load(Ordering::SeqCst)) }
+        pub fn physical_source(_: PeerRoute) -> Result<Source, ()> {
+            Ok(Source { kind: PhysicalSourceKind::Interrupt(IDENTITY),
+                domain: PhysicalDomain::Hosted(DOMAIN), tcb: 29, pml4: 31 })
+        }
+    } } }
+}
+use spawn_hosts::HostedIrqExchangeMessage;
+
+const FSD_SERVICE_DMA_ADAPTER_LABEL: u64 = 53;
+const STATUS_SUCCESS: i32 = 0;
+const IDENTITY: HostedIrqLaneIdentity = HostedIrqLaneIdentity {
+    domain_id: 11, domain_cookie: 13, lane_generation: 17,
+};
+const DOMAIN: HostedDomainIdentity = HostedDomainIdentity {
+    domain_id: nt_io_manager::HostedDomainId(11), cookie: 13,
+};
+const TRANSACTION: u64 = 37;
+const DISPATCH: HostedIrqArenaToken = HostedIrqArenaToken {
+    sequence: 41, depth: 0, direction: HostedIrqLaneDirection::Dispatch,
+};
+const SERVICE_ONE: HostedIrqArenaToken = HostedIrqArenaToken {
+    sequence: 43, depth: 0, direction: HostedIrqLaneDirection::Service,
+};
+const SERVICE_TWO: HostedIrqArenaToken = HostedIrqArenaToken {
+    sequence: 47, depth: 0, direction: HostedIrqLaneDirection::Service,
+};
+static HOSTED_DMA_ALLOCATION_GATE: AllocationGate = AllocationGate::new();
+static HOSTED_DMA_GATE_WAIT_NO_RELEASE_CHECKS: AtomicU64 = AtomicU64::new(0);
+static HOSTED_DMA_GATE_WAIT_SERVICE_COMPLETED: AtomicU64 = AtomicU64::new(0);
+static REPLY: AtomicU64 = AtomicU64::new(59);
+static FAULTS: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+struct Channel { ingress_route: Option<PeerRoute>, reply_cap: u64, fault_ep: u64, tcb: u64, pml4: u64 }
+#[derive(Clone, Copy)]
+struct HostedIrqLaneView {
+    identity: HostedIrqLaneIdentity, projection_instance: usize, arena_va: u64, channel: Channel, badge: u64,
+}
+impl HostedIrqLaneView { fn arena(self) -> &'static Arena { &ARENA } }
+const LANE: HostedIrqLaneView = HostedIrqLaneView {
+    identity: IDENTITY, projection_instance: 1, arena_va: 0x1000, badge: 19,
+    channel: Channel { ingress_route: Some(PeerRoute), reply_cap: 59, fault_ep: 23, tcb: 29, pml4: 31 },
+};
+fn lane_view_for_domain(_: usize, domain: HostedDomainIdentity, generation: u64)
+    -> Result<HostedIrqLaneView, nt_status::NtStatus> {
+    assert_eq!((domain, generation), (DOMAIN, IDENTITY.lane_generation));
+    Ok(LANE)
+}
+enum HostedIrqLaneState { Quarantined }
+struct LaneRow { identity: HostedIrqLaneIdentity, state: HostedIrqLaneState }
+fn hosted_irq_lanes_mut() -> &'static mut [LaneRow] { panic!("fixture retains the arena") }
+
+// This is the transport/arena side of the fixture. The broker methods below are extracted
+// verbatim; these effects record the exact service, its running command and acknowledgements.
+struct Arena { control: (), service: [Service; 1], dispatch: [Dispatch; 1] }
+struct Service;
+struct Dispatch;
+static ARENA: Arena = Arena { control: (), service: [Service], dispatch: [Dispatch] };
+#[derive(Default)]
+struct Trace {
+    command: Option<HostedIrqServiceCommand>, running: Option<HostedIrqArenaToken>,
+    begins: Vec<HostedIrqArenaToken>, completes: Vec<HostedIrqArenaToken>,
+    exchanges: Vec<HostedIrqArenaToken>, service_acks: Vec<HostedIrqArenaToken>,
+    dispatch_acks: Vec<HostedIrqArenaToken>, recontend: bool, refuse_ack: bool,
+}
+static TRACE: Mutex<Trace> = Mutex::new(Trace {
+    command: None, running: None, begins: Vec::new(), completes: Vec::new(),
+    exchanges: Vec::new(), service_acks: Vec::new(), dispatch_acks: Vec::new(),
+    recontend: false, refuse_ack: false,
+});
+fn gate_command(epoch: u64) -> HostedIrqServiceCommand {
+    HostedIrqServiceCommand {
+        kind: HostedIrqServiceKind::DmaGateWait, service_id: FSD_SERVICE_DMA_ADAPTER_LABEL,
+        target_domain_id: IDENTITY.domain_id, target_domain_cookie: IDENTITY.domain_cookie,
+        arguments: [1, 0x3000, 0x4000, epoch, 0, 0, 0, 0],
+    }
+}
+impl Service {
+    fn root_begin(&self, _: &(), identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken)
+        -> Result<HostedIrqServiceCommand, nt_status::NtStatus> {
+        assert_eq!(identity, IDENTITY);
+        let mut state = TRACE.lock().unwrap();
+        assert!(state.running.is_none());
+        state.running = Some(token);
+        state.begins.push(token);
+        Ok(state.command.unwrap())
+    }
+    fn root_running_command(&self, _: &(), identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken)
+        -> Result<HostedIrqServiceCommand, nt_status::NtStatus> {
+        assert_eq!(identity, IDENTITY);
+        let state = TRACE.lock().unwrap();
+        assert_eq!(state.running, Some(token));
+        Ok(state.command.unwrap())
+    }
+    fn root_complete(&self, _: &(), identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken,
+        result: HostedIrqArenaResult) -> Result<(), nt_status::NtStatus> {
+        assert_eq!(identity, IDENTITY);
+        assert_eq!(result, service_result(STATUS_SUCCESS, None));
+        let mut state = TRACE.lock().unwrap();
+        assert_eq!(state.running.take(), Some(token));
+        state.completes.push(token);
+        Ok(())
+    }
+    fn root_acknowledged(&self, identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken)
+        -> Result<bool, nt_status::NtStatus> {
+        assert_eq!(identity, IDENTITY);
+        let state = TRACE.lock().unwrap();
+        assert!(state.completes.contains(&token));
+        assert!(state.exchanges.contains(&token));
+        Ok(state.service_acks.contains(&token))
+    }
+}
+impl Dispatch {
+    fn root_completion(&self, identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken)
+        -> Result<HostedIrqArenaResult, nt_status::NtStatus> {
+        assert_eq!((identity, token), (IDENTITY, DISPATCH));
+        Ok(service_result(STATUS_SUCCESS, None))
+    }
+    fn root_acknowledge(&self, _: &(), identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken)
+        -> Result<(), nt_status::NtStatus> {
+        assert_eq!((identity, token), (IDENTITY, DISPATCH));
+        TRACE.lock().unwrap().dispatch_acks.push(token);
+        Ok(())
+    }
+}
+fn service_result(status: i32, _: Option<u64>) -> HostedIrqArenaResult {
+    HostedIrqArenaResult { status, faulted: false }
+}
+fn arena_status(status: nt_status::NtStatus) -> nt_status::NtStatus { status }
+fn trace_hosted_irq_service_failure(_: HostedIrqLaneView, _: HostedIrqServiceCommand, _: i32) {
+    panic!("unexpected service fault")
+}
+mod hosted_driver_event_reference {
+    use super::*;
+    pub fn observe_lane_acknowledgement(_: HostedIrqLaneIdentity, _: HostedIrqArenaToken, _: bool) {
+        panic!("not a deferred dereference")
+    }
+}
+struct ClassAck { lane: HostedIrqLaneIdentity, token: HostedIrqArenaToken }
+enum ClassServiceOutcome { Completed(HostedIrqArenaResult), NoEffectBusy }
+enum IrqProviderImportProgress { Completed(HostedIrqArenaResult), Entered(HostedIrqArenaResult), Parked }
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct HostedIrqServiceStep {
+    lane_index: usize, cursor: HostedIrqServiceCursor, route: PeerRoute, reply: u64,
+    command: HostedIrqServiceCommand,
+}
+#[derive(Debug, Eq, PartialEq)]
+enum HostedIrqServiceDrive { Message(HostedIrqExchangeMessage), Parked }
+#[derive(Debug, Eq, PartialEq)]
+enum HostedIrqDispatchDrive { Complete(HostedIrqArenaResult), Parked }
+struct LaneState { transaction: HostedIrqTransaction, parked_services: Vec<HostedIrqArenaToken> }
+struct Session {
+    lanes: Vec<LaneState>, class_acks: Vec<ClassAck>, dma_gate_wait: Option<HostedIrqServiceStep>,
+    deferred_class_step: Option<HostedIrqServiceStep>, wall: Option<()>,
+}
+impl Session {
+    fn lane(&self, index: usize) -> Result<HostedIrqLaneView, nt_status::NtStatus> {
+        assert_eq!(index, 0); Ok(LANE)
+    }
+    fn record_fault(&self, _: usize, _: HostedIrqArenaToken, _: HostedIrqFaultKind,
+        _: u64, _: u64, _: u64, _: [u64; 4]) { FAULTS.fetch_add(1, Ordering::SeqCst); }
+    fn bind_projected_irp_service(&mut self, _: HostedIrqServiceCursor, _: usize, _: HostedIrqServiceCommand)
+        -> HostedIrqArenaResult { panic!("unexpected binding") }
+    fn projected_irp_graph_control_service(&mut self, _: HostedIrqServiceCursor, _: usize, _: HostedIrqServiceCommand)
+        -> HostedIrqArenaResult { panic!("unexpected graph control") }
+    fn class_callback_service(&mut self, _: usize, _: HostedIrqArenaToken, _: HostedIrqServiceCommand)
+        -> ClassServiceOutcome { panic!("DMA is distinct from class admission") }
+    fn dma_service_owner_admitted(&self, step: &HostedIrqServiceStep) -> bool { step.lane_index == 0 }
+    fn resume_parked_import_chain(&mut self, _: HostedIrqArenaToken) -> Result<HostedIrqDispatchDrive, nt_status::NtStatus> { panic!("unexpected nested import chain") }
+    fn provider_import_service(&mut self, _: HostedIrqServiceStep) -> Result<IrqProviderImportProgress, nt_status::NtStatus> { panic!("unexpected import") }
+    fn acknowledge_provider_import(&mut self, _: &HostedIrqServiceStep, _: HostedIrqLaneView, _: HostedIrqArenaResult) -> Result<(), nt_status::NtStatus> { panic!("unexpected import acknowledgment") }
+    fn execute_service(&mut self, _: usize, _: HostedIrqArenaToken, _: HostedIrqServiceCommand)
+        -> HostedIrqArenaResult { panic!("unexpected service effect") }
+    fn retire_class_ack(&mut self, _: usize, _: HostedIrqLaneView)
+        -> Result<(), nt_status::NtStatus> { panic!("not a class acknowledgement") }
+    fn quarantine_class_ack(&mut self, _: usize) { panic!("not a class acknowledgement") }
+    fn exchange(&mut self, index: usize, token: HostedIrqArenaToken)
+        -> Result<HostedIrqExchangeMessage, nt_status::NtStatus> {
+        assert_eq!(index, 0);
+        let mut state = TRACE.lock().unwrap();
+        if token == DISPATCH {
+            assert!(state.exchanges.is_empty());
+            state.exchanges.push(token);
+            return Ok(HostedIrqExchangeMessage::Token(SERVICE_ONE));
+        }
+        assert_eq!(state.completes.last(), Some(&token));
+        state.exchanges.push(token);
+        if !state.refuse_ack { state.service_acks.push(token); }
+        if token == SERVICE_ONE && state.recontend {
+            // Worker observed the release, attempted a real local gate admission, and entered
+            // another service after a different holder acquired it. The new service owns a
+            // distinct token and observes the new release epoch.
+            assert!(HOSTED_DMA_ALLOCATION_GATE.try_acquire(AllocationOwnerStamp {
+                stack_page: 0x8000, source_line: 7,
+            }).is_err());
+            state.command = Some(gate_command(HOSTED_DMA_ALLOCATION_GATE.release_epoch()));
+            Ok(HostedIrqExchangeMessage::Token(SERVICE_TWO))
+        } else {
+            Ok(HostedIrqExchangeMessage::Token(DISPATCH))
+        }
+    }

@@ -7330,6 +7330,18 @@ fn print_periodic_census_heartbeat(n: u64, now: u64) {
         print_u64(deferred);
         print_str(b" acked/");
         print_u64(acknowledged);
+        let (attempts, no_release, completed, admitted, nested_walled) =
+            driver_launch::hosted_dma_gate_wait_census();
+        print_str(b" dma-gate-events=worker-service-attempts/");
+        print_u64(attempts);
+        print_str(b" no-release-checks/");
+        print_u64(no_release);
+        print_str(b" service-completed/");
+        print_u64(completed);
+        print_str(b" worker-admitted/");
+        print_u64(admitted);
+        print_str(b" nested-walled/");
+        print_u64(nested_walled);
         let (active_irp, active_syscall, active_seh, irq_irp, irq_syscall, irq_seh) =
             spawn_hosts::pump_receive_census();
         print_str(b" pump-active=irp/");

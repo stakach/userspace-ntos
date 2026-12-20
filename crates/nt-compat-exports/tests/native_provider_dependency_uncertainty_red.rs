@@ -42,7 +42,7 @@ fn dependency_error_api_separates_pre_effect_refusal_from_retained_uncertainty()
 #[test]
 fn retained_export_maps_uncertain_dependency_to_fence_without_reply() {
     let export = between(DRIVER, "unsafe fn service_hosted_provider_export_with_dispatch<F>(",
-        "/// A provider export whose dispatch always returns in place");
+        "/// How a provider-export service ended");
     let ensure = export.find("ensure_hosted_provider_domain_dependency(")
         .expect("effectful dependency preparation");
     let owner = &export[ensure..];
