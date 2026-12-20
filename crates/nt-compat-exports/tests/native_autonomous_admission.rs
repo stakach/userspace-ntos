@@ -43,10 +43,13 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
     let runtime = ["pub(crate) unsafe fn admit(", "pub(crate) unsafe fn next_message(",
         "pub(crate) unsafe fn next_autonomous(", "pub(crate) unsafe fn service_autonomous(",
         "pub(crate) unsafe fn dispatch(", "pub(crate) unsafe fn current_reply(",
+        "pub(crate) unsafe fn running_lane(",
         "pub(crate) unsafe fn local_admission_readiness(", "pub(crate) unsafe fn ready_for_admission("]
         .map(|marker| body(RUNTIME, marker)).join("\n");
     let services = ["pub(crate) unsafe fn resume_service(", "unsafe fn resume_service_identified(",
-        "pub(crate) unsafe fn finish_autonomous(", "pub(crate) unsafe fn acknowledged_service_wait_identity("]
+        "pub(crate) unsafe fn resume_service_exact(", "pub(crate) unsafe fn finish_autonomous(",
+        "pub(crate) unsafe fn acknowledged_service_wait_identity(",
+        "pub(crate) unsafe fn autonomous_acknowledged_wait_identity("]
         .map(|marker| body(SERVICES, marker)).join("\n");
     let pump = body(PUMP, "pub(super) unsafe fn service_autonomous(");
     let source = format!("{SUPPORT}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n{runtime}\n{services} }}\nmod pump {{ use super::*; {pump} }}\n{CASES}");
@@ -59,6 +62,18 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(result.status.success(), "autonomous fixture:\n{}\n{}",
         String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn refusal_does_not_repeat_the_off_member_receive_selection() {
+    let start = PUMP.find("let autonomous = {").unwrap();
+    let end = start + PUMP[start..].find("let timer_irq_stage").unwrap();
+    let selected = &PUMP[start..end];
+    let progressed = selected.find("if progressed {").expect("actual progress gate");
+    let retry = selected.find("continue;").expect("progress retry");
+    assert!(progressed < retry);
+    assert_eq!(selected.matches("continue;").count(), 1);
+    assert!(selected[progressed..].trim_start().starts_with("if progressed {"));
 }
 
 const SUPPORT: &str = r#"
@@ -163,7 +178,7 @@ mod spawn_hosts {
     use super::*;
     pub fn query_component_reply_binding(_: u64, _: u64) -> Result<ReplyBindingObservation, u8> { free(0) }
     pub mod shared_pump { use super::*;
-        pub unsafe fn service_autonomous(route: PeerRoute) -> Result<(), Error> { crate::pump::service_autonomous(route) }
+        pub unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, Error> { crate::pump::service_autonomous(route) }
     }
 }
 "#;
@@ -293,7 +308,7 @@ fn busy_only_is_not_progress_or_root_spin() { unsafe {
 #[test]
 fn direct_race_refusal_restores_exact_parent_without_terminating() { unsafe {
     let s = scenario(false, false);
-    assert!(pump::service_autonomous(s.blocked).is_ok());
+    assert_eq!(pump::service_autonomous(s.blocked), Ok(false));
     assert_preserved(&s);
     assert_eq!(PARKS, RESTORES);
     assert_eq!((TERMINATIONS, PUMP_ENTRIES), (0,0), "no-effect refusal cannot terminate a worker");
@@ -311,10 +326,53 @@ fn acknowledged_wait_before_admit_remains_selectable() { unsafe {
     assert_parent(&s);
 } }
 #[test]
+fn stale_acknowledged_epoch_cannot_authorize_a_new_call() { unsafe {
+    let s = scenario(false, true);
+    (&mut *core::ptr::addr_of_mut!(WAITS)).push(Wait { route: s.blocked,
+        dispatch: s.parent_dispatch, reply: s.old_reply, token: 7,
+        phase: WaitPhase::Acknowledged, kind: WaitKind::Service, semantic_retired: false });
+    assert_eq!(runtime::next_autonomous().unwrap(), Some(s.other));
+    assert_eq!(pump::service_autonomous(s.blocked), Ok(false));
+    assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES), (0,0,1,1));
+    assert_preserved(&s);
+} }
+#[test]
+fn prior_exact_ack_retirement_counts_as_progress_when_next_admission_refuses() { unsafe {
+    let s = scenario(true, false);
+    let state = owner();
+    let pool = state.replacements.as_mut().unwrap();
+    let mut cap = 60;
+    while pool.len() < pool.capacity() {
+        pool.insert(ComponentIngress::new(20, cap).unwrap(), state.receiver.as_ref().unwrap(),
+            lanes(), free).ok().unwrap();
+        cap += 1;
+    }
+    assert_eq!(pump::service_autonomous(s.blocked), Ok(true));
+    assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES),(0,0,1,1));
+    assert_eq!(lanes().phase(s.blocked.identity().lane), Ok(LanePhase::Idle));
+    assert_eq!(runtime::next_message(s.blocked).unwrap().unwrap().0, s.next_reply);
+    assert_parent(&s);
+} }
+#[test]
+fn running_resumed_wait_is_owned_by_its_existing_retry() { unsafe {
+    let s = scenario(true, false);
+    lanes().finish_dispatch(s.parent, 32).unwrap();
+    let lane = s.blocked.identity().lane;
+    lanes().resume_external(lane, s.old_reply, 7).unwrap();
+    lanes().retire_external_running(lane, s.old_reply, 7).unwrap();
+    wait_exact(s.blocked,s.old_dispatch,s.old_reply,7).unwrap().phase=WaitPhase::Resumed;
+    assert_eq!(runtime::next_autonomous().unwrap(), None);
+    assert_eq!(pump::service_autonomous(s.blocked), Ok(false));
+    assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES), (0,0,0,0));
+    assert_eq!(lanes().running(), Some(lane));
+    assert_eq!(lanes().active_dispatch_identity(lane), Ok(Some(s.old_dispatch)));
+    assert_eq!(runtime::next_message(s.blocked).unwrap().unwrap().0, s.next_reply);
+} }
+#[test]
 fn idle_other_executes_and_entered_failure_containment_is_preserved() { unsafe {
     let s = scenario(false, true);
     ENTERED_FAILURE = true;
-    assert!(pump::service_autonomous(s.other).is_ok());
+    assert_eq!(pump::service_autonomous(s.other), Ok(true));
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES),(1,1,1,1));
     assert_preserved(&s);
 } }

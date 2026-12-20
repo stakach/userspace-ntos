@@ -32,7 +32,7 @@ pub(crate) use services::{
     resume_acknowledged_retained_services, resume_service, resume_service_exact,
     retained_service_resume_ready, retained_service_cancelled,
     parked_service_wait_identity, prepare_direct_service_reply, primary_dispatch_acknowledged_wait,
-    acknowledged_service_wait_identity,
+    acknowledged_service_wait_identity, autonomous_acknowledged_wait_identity,
     primary_dispatch_parked, service_wait_census,
     service_wait_resume_ready_exact,
     service_wait_resumed_for_receive_exact,
@@ -1352,8 +1352,7 @@ pub(crate) unsafe fn service_autonomous() -> Result<bool, Error> {
     let Some(route) = next_autonomous()? else {
         return Ok(false);
     };
-    crate::spawn_hosts::shared_pump::service_autonomous(route)?;
-    Ok(true)
+    crate::spawn_hosts::shared_pump::service_autonomous(route)
 }
 
 pub(crate) unsafe fn dispatch(route: PeerRoute) -> Result<LaneDispatchIdentity, Error> {
@@ -1424,8 +1423,18 @@ pub(crate) unsafe fn next_autonomous() -> Result<Option<PeerRoute>, Error> {
         let Some(route) = row.route else {
             continue;
         };
-        if next_message(route)?.is_some() {
-            return Ok(Some(route));
+        if next_message(route)?.is_none() {
+            continue;
+        }
+        match local_admission_readiness(route)? {
+            Ok(()) => return Ok(Some(route)),
+            Err(nt_component_suspension::AdmissionRefusal::LaneNotIdle)
+                if matches!(autonomous_acknowledged_wait_identity(route), Ok(Some(_))) =>
+            {
+                // This Call can enter after its exact acknowledged predecessor retires.
+                return Ok(Some(route));
+            }
+            Err(_) => {}
         }
     }
     Ok(None)
