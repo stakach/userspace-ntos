@@ -404,6 +404,13 @@ fn disk_census_ticks() -> u64 { 1 }
 fn reserve_trace() -> bool { false }
 fn trace_started(_: u64, _: Manifest, _: bool) {}
 fn mark_runtime_dirty() {}
+// This fixture focuses on exact fold admission; the mounted wake policy is exercised
+// by the separate source25 fixture. Only the successful retained row may publish it.
+mod driver_launch { pub fn mounted_native_background_needs_new_wake() -> bool { true } }
+fn request_mounted_native_timer_rearm() {
+    assert!(matches!(unsafe { (&*core::ptr::addr_of!(WORK)).as_ref() }, Some(Work::Rechecking { .. })));
+}
+fn request_mounted_native_timer_rearm_after_service() { request_mounted_native_timer_rearm(); }
 fn monotonic_time_100ns() -> u64 { NOW_100NS.load(Ordering::Acquire) }
 unsafe fn fold_retained(_: (), observed: Manifest) -> Result<(), u32> {
     let work = (&*core::ptr::addr_of!(FOLD_WORK)).as_ref().expect("exact pre-effect owner");

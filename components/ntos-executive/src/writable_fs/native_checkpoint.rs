@@ -226,8 +226,16 @@ pub(super) unsafe fn checkpoint_dirty_native() -> Result<bool, u32> {
     let started_ticks = crate::disk_census_ticks();
     let epoch = super::checkpoint_epochs().0;
     let trace = reserve_trace();
-    *slot = Some(Work::Rechecking { id, started_ticks, start_after_print: false, trace,
+    // The earlier WORK borrow is finished. A new header owner needs a fresh wake only
+    // when no existing queued sector or background owner already owns that demand.
+    let new_wake = crate::driver_launch::mounted_native_background_needs_new_wake();
+    *core::ptr::addr_of_mut!(WORK) = Some(Work::Rechecking { id, started_ticks, start_after_print: false, trace,
         capture_epoch });
+    if new_wake {
+        crate::service_sec_image::request_mounted_native_timer_rearm();
+    } else {
+        crate::service_sec_image::request_mounted_native_timer_rearm_after_service();
+    }
     trace_started(id, epoch, trace);
     if let Some(Work::Rechecking { id: retained_id, started_ticks,
         start_after_print, .. }) = (&mut *core::ptr::addr_of_mut!(WORK)).as_mut()

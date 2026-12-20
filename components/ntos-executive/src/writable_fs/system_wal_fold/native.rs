@@ -422,9 +422,17 @@ pub(super) unsafe fn begin_recheck_with_prepared(
     };
     let started_ticks = crate::disk_census_ticks();
     let trace = reserve_trace();
-    *slot = Some(Work::Rechecking {
+    // The lower admission succeeded. End the earlier WORK borrow before observing the
+    // existing shared backlog, then publish this exact new owner without another effect.
+    let new_wake = crate::driver_launch::mounted_native_background_needs_new_wake();
+    *core::ptr::addr_of_mut!(WORK) = Some(Work::Rechecking {
         id, prepared, manifest, mount, started_ticks, start_after_print: false, trace,
     });
+    if new_wake {
+        crate::service_sec_image::request_mounted_native_timer_rearm();
+    } else {
+        crate::service_sec_image::request_mounted_native_timer_rearm_after_service();
+    }
     trace_started(id, manifest, trace);
     if let Some(Work::Rechecking { id: retained_id, started_ticks,
         start_after_print, .. }) = (&mut *core::ptr::addr_of_mut!(WORK)).as_mut()

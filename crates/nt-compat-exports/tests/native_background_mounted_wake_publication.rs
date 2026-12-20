@@ -93,10 +93,11 @@ fn independent_fold_admission_has_its_own_current_mounted_wake() {
     append_declarations(&mut fixture, BLOCK, &["static WAKE:", "static WAKE_LATENCY:", "static WAKE_UNSAMPLED:",
         "static SERVICE_ACTIVE:", "static NATIVE_PENDING_IRP:", "const MOUNTED_RETRY_DELAY_100NS:"]);
     append_blocks(&mut fixture, BLOCK, &["fn queued_timer_work(", "fn claimable_timer_work(",
-        "fn batch_timer_slot_available(", "fn batch_timer_available(", "pub(super) fn publish_wake(",
+        "fn batch_timer_slot_available(", "fn batch_timer_available(", "pub(super) fn background_needs_new_wake(",
+        "pub(super) fn publish_wake(",
         "pub(super) fn wake_due(", "pub(super) fn shared_timer_deadline(", "pub(super) fn nested_ready("]);
     fixture.push_str(BLOCK_SUPPORT);
-    fixture.push_str("\n}\nmod driver_launch {\n    pub fn publish_mounted_native_block_wake(now: u64) { crate::mounted_native_block::publish_wake(now); }\n}\n");
+    fixture.push_str("\n}\nmod driver_launch {\n    pub fn publish_mounted_native_block_wake(now: u64) { crate::mounted_native_block::publish_wake(now); }\n    pub fn mounted_native_background_needs_new_wake() -> bool { crate::mounted_native_block::background_needs_new_wake() }\n}\n");
     fixture.push_str(CASES);
     let dir = std::env::temp_dir().join(format!("nt-source25-fold-publication-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
