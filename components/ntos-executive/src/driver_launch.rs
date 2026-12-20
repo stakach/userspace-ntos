@@ -47472,6 +47472,10 @@ pub(crate) fn system_wal_batch_timer_publication(now_100ns: u64) -> Option<u64> 
     mounted_native_block::batch_timer_publication(now_100ns)
 }
 
+pub(crate) fn mounted_native_background_needs_new_wake() -> bool {
+    mounted_native_block::background_needs_new_wake()
+}
+
 pub(crate) fn publish_mounted_native_block_wake(now_100ns: u64) {
     mounted_native_block::publish_wake(now_100ns);
 }

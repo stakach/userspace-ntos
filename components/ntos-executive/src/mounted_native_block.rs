@@ -927,6 +927,15 @@ fn claimable_timer_work() -> bool {
     (unsafe { (&*core::ptr::addr_of!(PENDING)).is_none() }) && queued_timer_work()
 }
 
+/// Called just before a newly admitted nonbatch background owner publishes its Work row.
+/// Only a conclusive empty shared backlog permits replacing the old coalesced wake.
+/// An unknown sector borrow, an existing owner or an already-notified live demand keeps
+/// its publication. The physical slot does not determine whether queued work is new.
+pub(super) fn background_needs_new_wake() -> bool {
+    crate::mounted_volume::mounted_sector_claimable() == Some(false)
+        && !unsafe { crate::writable_fs::native_snapshot_io::background_non_batch_io_queued() }
+}
+
 fn batch_timer_slot_available() -> bool {
     (unsafe { (&*core::ptr::addr_of!(PENDING)).is_none() })
         && native_disk_relation::native_storage_route().is_some()
@@ -938,8 +947,12 @@ fn batch_timer_available() -> bool {
 
 pub(super) fn publish_wake(now_100ns: u64) {
     let deadline = now_100ns.saturating_add(MOUNTED_RETRY_DELAY_100NS);
-    if claimable_timer_work() { WAKE_LATENCY.publish(now_100ns, deadline); }
-    else { WAKE_UNSAMPLED.fetch_add(1, Ordering::Relaxed); }
+    // Publishing demand is legal during an entered service, but its slot may be borrowed.
+    if !SERVICE_ACTIVE.load(Ordering::Acquire) && claimable_timer_work() {
+        WAKE_LATENCY.publish(now_100ns, deadline);
+    } else {
+        WAKE_UNSAMPLED.fetch_add(1, Ordering::Relaxed);
+    }
     WAKE.publish(deadline);
 }
 
