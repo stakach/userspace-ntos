@@ -34857,11 +34857,15 @@ unsafe fn project_provider_dma_state(
     // The provider and dependent own distinct local record arenas. The caller already
     // projected this device's canonical resource state, including its grant. Never
     // replace that grant with the dependent instance's mutable shared-slot contents.
+    clear_provider_dma_request_state(provider_shared);
+    Ok(())
+}
+
+unsafe fn clear_provider_dma_request_state(provider_shared: u64) {
     write_volatile((provider_shared + SH_DMA_REQUESTED_LEN) as *mut u64, 0);
     write_volatile((provider_shared + SH_DMA_ALLOCATED_VA) as *mut u64, 0);
     write_volatile((provider_shared + SH_DMA_ALLOCATED_LOGICAL) as *mut u64, 0);
     write_volatile((provider_shared + SH_DMA_FREED_LOGICAL) as *mut u64, 0);
-    Ok(())
 }
 
 unsafe fn project_provider_resource_state(
@@ -35966,25 +35970,26 @@ unsafe fn prepare_hosted_provider_export(
         0,
     );
     let dependent_binding = match irq_resources {
-        Some(resources) => match resources.binding {
-            Some(binding) => {
-                // Canonical identity and an available resource projection are separate.
-                // A resource-free device must not acquire a new resource context, since
-                // marshal helpers treat an active context as potential DMA authority.
-                if hosted_device_binding_by_device_id(binding.device_id) != Some(binding) {
-                    return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
-                }
-                let resource_binding = hosted_resource_binding_by_device_id(binding.device_id);
-                if resource_binding.is_some() && !resources.target_owns_transaction {
-                    // The depth-local marshal slot is separate, but the physical projection
-                    // is still owned by the target's suspended parent. Refuse before any
-                    // marshal or resource mutation until that projection can be preserved.
-                    return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_POSSIBLE_DEADLOCK)));
-                }
-                resource_binding
+        Some(resources) => {
+            // The depth-local marshal slot does not isolate the mutable resource/DMA
+            // projection or port capabilities of a target's entered, suspended parent.
+            // Even a scalar export may modify that physical bank. Until the bank can
+            // be preserved across nesting, admit only a separately owned transaction.
+            if !resources.target_owns_transaction {
+                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_POSSIBLE_DEADLOCK)));
             }
-            None => None,
-        },
+            match resources.binding {
+                Some(binding) => {
+                    // Canonical identity and resource availability are separate. A
+                    // resource-free device must not acquire a DMA authority context.
+                    if hosted_device_binding_by_device_id(binding.device_id) != Some(binding) {
+                        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
+                    }
+                    hosted_resource_binding_by_device_id(binding.device_id)
+                }
+                None => None,
+            }
+        }
         None => current_hosted_device_dispatch_binding(dependent_index)
             .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id)),
     };
@@ -36092,6 +36097,23 @@ unsafe fn prepare_hosted_provider_export(
         );
         abort_provider_export_marshal_before_dispatch(&marshal_state);
         return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
+    } else if irq_resources.is_some() {
+        // A new private transaction can reuse the lane from an earlier resource-bearing
+        // call. Clear its physical port caps and previous device fields before entry.
+        // The earlier projection's canonical allocation/graph leases remain owned.
+        if let Err(status) = prepare_hosted_dpc_resource_projection(
+            None, singleton.instance, provider_shared, provider_cnode,
+        ) {
+            trace_hosted_provider_export_rejection(
+                &singleton.provider, provider_publication_cookie, provider_export_rva,
+                status.raw(), b"resource-clear",
+            );
+            abort_provider_export_marshal_before_dispatch(&marshal_state);
+            // The CNode ledger may own an uncertain delete. Retain the exact IRQ
+            // session and its target transaction; no normal service Reply is safe.
+            return Err(ProviderExportService::Fenced);
+        }
+        clear_provider_dma_request_state(provider_shared);
     }
     let image_frames = if provider_inst.image_frames == 0 {
         singleton.image_frames

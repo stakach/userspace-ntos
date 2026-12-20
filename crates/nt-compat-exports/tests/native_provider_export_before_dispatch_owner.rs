@@ -307,10 +307,14 @@ struct ExportFinish;
 struct KeptExport;
 struct PendingProviderExport { kept: KeptExport, tail: ProviderExportTail }
 enum ProviderExportService {
-    Replied(u64), Kept(PendingProviderExport),
+    Replied(u64), Fenced, Kept(PendingProviderExport),
     RootTurn { finish: ExportFinish, turn: component_scheduler::service_continuation::RootTurnPump, tail: ProviderExportTail },
 }
 struct DependentChannel { shared_va: u64 }
+fn prepare_hosted_dpc_resource_projection(_: Option<()>, _: usize, _: u64, _: u64) -> Result<(), nt_status::NtStatus> {
+    panic!("resource-bearing fixture must not clear the authorized bank")
+}
+fn clear_provider_dma_request_state(_: u64) { panic!("resource-bearing fixture must not clear an empty bank") }
 
 unsafe fn assert_live_owners() {
     assert_eq!((&*core::ptr::addr_of!(DEPENDENCIES))[0].in_flight, 1);
@@ -333,6 +337,7 @@ unsafe fn prepare(pointer_free: bool, irq_source: bool) -> Result<PreparedProvid
     let exec_code_va = 0x5000;
     let reentrant = Some(SELECTION);
     let dependent_binding = Some(BINDING);
+    let irq_resources = None::<()>;
     let policy = POLICY;
     let provider_publication_cookie = COOKIE;
     let provider_export_rva = 0x6000;
