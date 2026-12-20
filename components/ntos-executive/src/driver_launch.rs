@@ -35705,8 +35705,8 @@ unsafe fn service_hosted_provider_export_with_dispatch<F>(
     provider_export_rva: u64,
     provider_publication_cookie: u64,
     caller_rsp: u64,
-    mut args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
-    mut marshal_window_source: HostedProviderMarshalWindowSource,
+    args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    marshal_window_source: HostedProviderMarshalWindowSource,
     worker_lane: bool,
     force_worker: bool,
     dispatch: F,
@@ -35721,11 +35721,31 @@ where
         Option<hosted_provider_export_lane::Selection>,
     ) -> ExportDispatch,
 {
+    match prepare_hosted_provider_export(dependent_channel, provider_export_rva,
+        provider_publication_cookie, caller_rsp, args, marshal_window_source, worker_lane, force_worker)
+    {
+        Ok(prepared) => prepared.dispatch(dispatch),
+        Err(service) => service,
+    }
+}
+
+/// Prepare the exact marshal, device contexts and dependency lease before any provider
+/// request is published. A refusal owns only the existing preparation rollback.
+unsafe fn prepare_hosted_provider_export(
+    dependent_channel: &crate::spawn_hosts::PumpChannel,
+    provider_export_rva: u64,
+    provider_publication_cookie: u64,
+    caller_rsp: u64,
+    mut args: [u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+    mut marshal_window_source: HostedProviderMarshalWindowSource,
+    worker_lane: bool,
+    force_worker: bool,
+) -> Result<PreparedProviderExport, ProviderExportService> {
     HOSTED_PROVIDER_EXPORT_REQUESTS.fetch_add(1, Ordering::Relaxed);
     let Some((_singleton_index, singleton)) =
         find_hosted_provider_singleton_by_cookie(provider_publication_cookie)
     else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     let descriptor = hosted_provider_domain_descriptor(singleton);
     let internal_policy = hosted_provider_internal_rva_marshal_policy(singleton,
@@ -35740,7 +35760,7 @@ where
             .or(internal_policy)
     };
     let Some(policy) = policy else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_NOT_SUPPORTED));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_NOT_SUPPORTED)));
     };
     let packet_array_export = provider_policy_uses_packet_array(policy);
     if packet_array_export {
@@ -35764,18 +35784,18 @@ where
     match plan_hosted_provider_import_binding(Some(descriptor), provider_export_rva) {
         Ok(HostedProviderImportBinding::ProviderDomainCall(_plan)) => {}
         Ok(HostedProviderImportBinding::PrivateDependencyRequired) => {
-            return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY))
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)))
         }
-        Err(_) => return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)),
+        Err(_) => return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER))),
     }
     let irq_resources = marshal_window_source.irq_export_resources;
     let Some((dependent_index, dependent_inst)) =
         resolve_provider_export_dependent(dependent_channel, irq_resources)
     else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     if dependent_index == singleton.instance {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)));
     }
     if policy.side_effect == HostedProviderExportSideEffect::DxgRegistration
         && !hosted_dxg_registration::validate_call(
@@ -35786,7 +35806,7 @@ where
             &args,
         )
     {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)));
     }
     if matches!(policy.side_effect,
         HostedProviderExportSideEffect::DxgInterfaceCallback
@@ -35804,17 +35824,17 @@ where
         print_str(b" cookie=");
         print_u64(provider_publication_cookie);
         print_str(b"\n");
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)));
     }
     let Some(provider_inst) = instance(singleton.instance) else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     if provider_inst.fault_ep == 0
         || provider_inst.pml4 == 0
         || provider_inst.reply_cap == 0
         || provider_inst.driver_object == 0
     {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     }
     match ensure_hosted_provider_domain_dependency(
         singleton.instance,
@@ -35827,17 +35847,17 @@ where
                 &singleton.provider, provider_publication_cookie, provider_export_rva,
                 status, b"dependency",
             );
-            return ProviderExportService::Replied(hosted_provider_export_failure(status));
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
         Err(HostedProviderDependencyError::RetainedUncertain) =>
-            return ProviderExportService::Fenced,
+            return Err(ProviderExportService::Fenced),
     }
     let Some(_dependency_lease) = acquire_hosted_provider_dependency_dispatch_lease(
         singleton.instance,
         dependent_index,
         singleton.provider_publication_cookie,
     ) else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     let dxg_callback = matches!(policy.side_effect,
         HostedProviderExportSideEffect::DxgInterfaceCallback
@@ -35860,28 +35880,28 @@ where
         // none: the worker's startup pump would have no owner here (#420).
         if !worker_lane {
             print_str(b"[provider-export] reject stage=dxg-worker-in-place\n");
-            return ProviderExportService::Replied(
-                hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST));
+            return Err(ProviderExportService::Replied(
+                hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
         }
         let Some(owner) = hosted_provider_object_owner_for_pair(singleton.instance, dependent_index)
         else {
             print_str(b"[provider-export] reject stage=dxg-worker-owner\n");
-            return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
         };
         let dependent = hosted_provider_export_lane::Dependent::Hosted(dependent_index);
         match hosted_provider_export_lane::prepare(
             singleton.instance, dependent, owner, provider_publication_cookie) {
             Ok(hosted_provider_export_lane::PrepareState::Ready) => {}
             Ok(hosted_provider_export_lane::PrepareState::Pending) =>
-                return ProviderExportService::WaitingWorker,
+                return Err(ProviderExportService::WaitingWorker),
             Ok(hosted_provider_export_lane::PrepareState::Fenced) =>
-                return ProviderExportService::Fenced,
+                return Err(ProviderExportService::Fenced),
             Err(status) => {
                 print_str(b"[provider-export] reject stage=dxg-worker-prepare status=0x");
                 print_hex(status.raw() as u32);
                 print_str(b"\n");
-                return ProviderExportService::Replied(
-                    hosted_provider_export_failure(status.raw() as i32));
+                return Err(ProviderExportService::Replied(
+                    hosted_provider_export_failure(status.raw() as i32)));
             }
         }
         let Some(selection) = hosted_provider_export_lane::select(
@@ -35889,12 +35909,12 @@ where
         else {
             // Admission may become Busy after the first Ready observation. Recheck the exact
             // row before deciding whether another tail attempt or a permanent fence is owed.
-            return match hosted_provider_export_lane::prepare(
+            return Err(match hosted_provider_export_lane::prepare(
                 singleton.instance, dependent, owner, provider_publication_cookie) {
                 Ok(hosted_provider_export_lane::PrepareState::Pending) =>
                     ProviderExportService::WaitingWorker,
                 _ => ProviderExportService::Fenced,
-            };
+            });
         };
         let Some(window) = HostedProviderMarshalWindow::new(
             selection.component_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE)
@@ -35902,7 +35922,7 @@ where
             selection.executive_shared.checked_add(SH_PROVIDER_EXPORT_MARSHAL_BASE)
                 .unwrap_or(0),
             SH_PROVIDER_EXPORT_MARSHAL_BYTES,
-        ) else { return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)); };
+        ) else { return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER))); };
         marshal_window_source.target_exact = Some(window);
         Some(selection)
     } else { None };
@@ -35912,7 +35932,7 @@ where
             || resources.target_instance != singleton.instance
             || !hosted_irq_broker::provider_export_resources_live(resources, dependent_channel)
         {
-            return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST));
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
         }
     }
     let (dependent_shared, provider_shared, provider_cnode) = match irq_resources {
@@ -35922,12 +35942,12 @@ where
             reentrant.map_or(provider_inst.cnode, |row| row.cnode)),
     };
     let Some(marshal_window) = marshal_window_source.resolve(provider_shared) else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     let Some(exec_code_va) =
         ExecVaWindow::try_for_instance(singleton.instance).map(|win| win.code_va)
     else {
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY)));
     };
     let original_args = args;
     trace_hosted_provider_export_frame(
@@ -35959,7 +35979,7 @@ where
             if hosted_resource_binding_by_device_id(binding.device_id) != Some(binding)
                 || (binding.instance != dependent_index && ambient.is_some())
             {
-                return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST));
+                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
             }
             match HostedDeviceDispatchContextGuard::enter(binding.instance, binding)
                 .and_then(|mut guard| {
@@ -35967,11 +35987,11 @@ where
                     Ok(guard)
                 }) {
                 Ok(guard) => Some(guard),
-                Err(status) => return ProviderExportService::Replied(hosted_provider_export_failure(status.raw())),
+                Err(status) => return Err(ProviderExportService::Replied(hosted_provider_export_failure(status.raw()))),
             }
         } else {
             if ambient.is_some() {
-                return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST));
+                return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
             }
             None
         }
@@ -35995,7 +36015,7 @@ where
                 status,
                 b"marshal",
             );
-            return ProviderExportService::Replied(hosted_provider_export_failure(status));
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
     };
 
@@ -36006,7 +36026,7 @@ where
             &mut marshal_state, &mut args)
         {
             abort_provider_export_marshal_before_dispatch(&marshal_state);
-            return ProviderExportService::Replied(hosted_provider_export_failure(status));
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
     }
 
@@ -36022,8 +36042,8 @@ where
             Ok(guard) => Some(guard),
             Err(status) => {
                 abort_provider_export_marshal_before_dispatch(&marshal_state);
-                return ProviderExportService::Replied(
-                    hosted_provider_export_failure(status.raw()));
+                return Err(ProviderExportService::Replied(
+                    hosted_provider_export_failure(status.raw())));
             }
         }
     } else {
@@ -36044,7 +36064,7 @@ where
                 b"resource",
             );
             abort_provider_export_marshal_before_dispatch(&marshal_state);
-            return ProviderExportService::Replied(hosted_provider_export_failure(status));
+            return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
     } else if marshal_state.resource_projection_required {
         trace_hosted_provider_export_rejection(
@@ -36055,14 +36075,13 @@ where
             b"resource-required",
         );
         abort_provider_export_marshal_before_dispatch(&marshal_state);
-        return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST));
+        return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
     }
     let image_frames = if provider_inst.image_frames == 0 {
         singleton.image_frames
     } else {
         provider_inst.image_frames
     };
-    let dispatched = dispatch(singleton, provider_inst, exec_code_va, &args, caller_rsp, reentrant);
     let tail = ProviderExportTail {
         policy, marshal_state, singleton, provider_inst, dependent_index, dependent_inst,
         dependent_binding, dependent_shared, provider_shared,
@@ -36074,14 +36093,50 @@ where
             packet_array_protocol_receive_packet_completions_before,
         ],
         provider_publication_cookie, provider_export_rva, caller_rsp, image_frames,
-        _device_dispatch_context, _dependency_lease,
+        _device_dispatch_context: ProviderExportResourceContexts {
+            _target: _device_dispatch_context, _source: _irq_source_context,
+        },
+        _dependency_lease,
     };
-    match dispatched {
-        ExportDispatch::Refused(status) => ProviderExportService::Replied(tail.finish(Err(status))),
-        ExportDispatch::Returned(result) => ProviderExportService::Replied(tail.finish(result)),
-        ExportDispatch::Kept(kept) => ProviderExportService::Kept(PendingProviderExport { kept, tail }),
-        ExportDispatch::RootTurn { finish, turn } =>
-            ProviderExportService::RootTurn { finish, turn, tail },
+    Ok(PreparedProviderExport { tail, exec_code_va, reentrant })
+}
+
+/// Move-only owner of a prepared export. It must either enter the selected provider or
+/// settle a certified no-entry refusal. No provider result is owned during preparation.
+#[must_use = "enter or abort the exact prepared provider export"]
+struct PreparedProviderExport {
+    tail: ProviderExportTail,
+    exec_code_va: u64,
+    reentrant: Option<hosted_provider_export_lane::Selection>,
+}
+
+impl PreparedProviderExport {
+    unsafe fn refuse_before_dispatch(self, status: i32) -> u64 {
+        self.tail.refuse_before_dispatch(status)
+    }
+
+    unsafe fn dispatch<F>(self, dispatch: F) -> ProviderExportService
+    where
+        F: FnOnce(
+            HostedProviderSingleton,
+            DriverInstance,
+            u64,
+            &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP],
+            u64,
+            Option<hosted_provider_export_lane::Selection>,
+        ) -> ExportDispatch,
+    {
+        let Self { tail, exec_code_va, reentrant } = self;
+        let dispatched = dispatch(tail.singleton, tail.provider_inst, exec_code_va, &tail.args,
+            tail.caller_rsp, reentrant);
+        match dispatched {
+            ExportDispatch::Refused(status) =>
+                ProviderExportService::Replied(tail.refuse_before_dispatch(status)),
+            ExportDispatch::Returned(result) => ProviderExportService::Replied(tail.finish(result)),
+            ExportDispatch::Kept(kept) => ProviderExportService::Kept(PendingProviderExport { kept, tail }),
+            ExportDispatch::RootTurn { finish, turn } =>
+                ProviderExportService::RootTurn { finish, turn, tail },
+        }
     }
 }
 
@@ -36173,6 +36228,13 @@ impl ProviderExportStep {
     }
 }
 
+/// The source IRQ context is entered first and the target projection second. Field drop
+/// order is their exact reverse stack order, including certified no-entry refusal.
+struct ProviderExportResourceContexts {
+    _target: Option<HostedDeviceDispatchContextGuard>,
+    _source: Option<HostedDeviceDispatchContextGuard>,
+}
+
 /// Everything after the dispatch: marshal write-back or abort, side effects, DMA and resource
 /// completion, and the dependency lease, which stays held until the export has returned.
 struct ProviderExportTail {
@@ -36193,11 +36255,22 @@ struct ProviderExportTail {
     provider_export_rva: u64,
     caller_rsp: u64,
     image_frames: u64,
-    _device_dispatch_context: Option<HostedDeviceDispatchContextGuard>,
+    _device_dispatch_context: ProviderExportResourceContexts,
     _dependency_lease: HostedProviderDependencyDispatchLease,
 }
 
 impl ProviderExportTail {
+    /// A typed dispatch refusal precedes native request publication. Existing allocations
+    /// scheduled for a provider free remain live until the provider really enters.
+    unsafe fn refuse_before_dispatch(self, status: i32) -> u64 {
+        trace_hosted_provider_export_rejection(
+            &self.singleton.provider, self.provider_publication_cookie,
+            self.provider_export_rva, status, b"dispatch",
+        );
+        abort_provider_export_marshal_before_dispatch(&self.marshal_state);
+        hosted_provider_export_failure(status)
+    }
+
     unsafe fn finish(self, dispatched: Result<u64, i32>) -> u64 {
         let Self {
             policy, marshal_state, singleton, provider_inst, dependent_index, dependent_inst,

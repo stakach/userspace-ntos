@@ -44,13 +44,17 @@ fn certified_worker_refusal_settles_only_the_unentered_prepared_owner() {
     let guard_storage = block(DRIVER, "unsafe fn hosted_device_dispatch_contexts_mut(");
     let dependency = block(DRIVER, "#[derive(Clone, Copy)]\nstruct HostedProviderDomainDependency {");
     let tail = block(DRIVER, "struct ProviderExportTail {");
+    let contexts = block(DRIVER, "struct ProviderExportResourceContexts {");
+    let prepared_struct = block(DRIVER, "struct PreparedProviderExport {");
+    let prepared_impl = block(DRIVER, "impl PreparedProviderExport {");
     // Only the actual error settlement prefix is exercised. Stop before unrelated success
     // copyouts; the fixture never supplies a successful provider export terminal.
     let finish = between(DRIVER, "impl ProviderExportTail {",
         "\n        let provider_inst = instance(singleton.instance).unwrap_or(provider_inst);");
     let export = between(DRIVER, "unsafe fn service_hosted_provider_export_with_dispatch<F>(",
         "\n/// A provider export whose dispatch always returns in place");
-    let dispatch = &export[export.find("    let _device_dispatch_context =").unwrap()..];
+    let preparation = between(export, "    let _device_dispatch_context =",
+        "\n/// Move-only owner of a prepared export.");
     let worker = between(WORKER, "pub(super) unsafe fn dispatch(",
         "\n    let shared = selection.executive_shared;");
     let preflight = &worker[worker.find("    let row =").unwrap()..];
@@ -64,7 +68,7 @@ fn certified_worker_refusal_settles_only_the_unentered_prepared_owner() {
         "extern crate alloc;\nextern crate self as nt_user_host;\n\
          #[path={retained_path:?}] mod retained_owner_table;\n\
          #[path={context_path:?}] mod durable_context_lease;\n{SUPPORT}\n\
-         {pointer}\n{lease}\n{guard}\n{guard_storage}\n{dependency}\n{tail}\n\
+         {pointer}\n{lease}\n{guard}\n{guard_storage}\n{dependency}\n{contexts}\n{tail}\n{prepared_struct}\n{prepared_impl}\n\
          {export_dispatch}\n{finish}\nresult\n}}\n}}\n\
          unsafe fn refused_worker(selection: Selection) -> ExportDispatch {{\n\
          {preflight}\npanic!(\"fixture must stop before publishing a provider request\")\n}}\n"
@@ -81,7 +85,7 @@ fn certified_worker_refusal_settles_only_the_unentered_prepared_owner() {
         source.push('\n');
     }
     source.push_str(PREPARE_FIXTURE);
-    source.push_str(dispatch);
+    source.push_str(preparation);
     source.push_str(CASES);
 
     let dir = std::env::temp_dir().join(format!("nt-provider-before-dispatch-{}", std::process::id()));
@@ -317,8 +321,7 @@ unsafe fn assert_live_owners() {
 "#;
 
 const PREPARE_FIXTURE: &str = r#"
-unsafe fn run<F>(pointer_free: bool, dispatch: F) -> ProviderExportService
-where F: FnOnce(HostedProviderSingleton, DriverInstance, u64, &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP], u64, Option<Selection>) -> ExportDispatch {
+unsafe fn prepare(pointer_free: bool, irq_source: bool) -> Result<PreparedProviderExport, ProviderExportService> {
     let singleton = SINGLETON;
     let provider_inst = INSTANCE;
     let dependent_index = BINDING.instance;
@@ -342,6 +345,11 @@ where F: FnOnce(HostedProviderSingleton, DriverInstance, u64, &[u64; HOSTED_PROV
     let mut args = [0u64; HOSTED_PROVIDER_EXPORT_ARG_CAP];
     let original_args = args;
     let _dependency_lease = acquire_hosted_provider_dependency_dispatch_lease(singleton.instance, dependent_index, COOKIE).unwrap();
+    let _irq_source_context = if irq_source {
+        let mut guard = HostedDeviceDispatchContextGuard::enter(BINDING.instance, BINDING).unwrap();
+        guard.bind_projection_shared(dependent_shared).unwrap();
+        Some(guard)
+    } else { None };
     let mut marshal_state = marshal_state();
     if pointer_free {
         args[0] = provider_marshal_owned_allocation(&mut marshal_state, singleton.instance,
@@ -356,6 +364,13 @@ where F: FnOnce(HostedProviderSingleton, DriverInstance, u64, &[u64; HOSTED_PROV
 "#;
 
 const CASES: &str = r#"
+unsafe fn run<F>(pointer_free: bool, dispatch: F) -> ProviderExportService
+where F: FnOnce(HostedProviderSingleton, DriverInstance, u64, &[u64; HOSTED_PROVIDER_EXPORT_ARG_CAP], u64, Option<Selection>) -> ExportDispatch {
+    match prepare(pointer_free, false) {
+        Ok(prepared) => prepared.dispatch(dispatch),
+        Err(service) => service,
+    }
+}
 unsafe fn reset() {
     HOSTED_DEVICE_DISPATCH_CONTEXTS = None;
     RECORDS[0] = HostedProviderPointerAllocation {
@@ -429,6 +444,22 @@ fn returned_possible_entry_error_keeps_the_existing_uncertain_cleanup() {
         assert_replied(returned);
         assert_eq!(TIMER_UNCERTAIN.load(Ordering::Relaxed), 1);
         assert_eq!(TIMER_ROLLBACK.load(Ordering::Relaxed), 0);
+    }
+}
+#[test]
+fn prepared_owner_retains_both_irq_contexts_and_refuses_in_reverse_order() {
+    unsafe {
+        reset();
+        let prepared = match prepare(true, true) {
+            Ok(prepared) => prepared,
+            Err(_) => panic!("preparation did not produce the owned tail"),
+        };
+        assert_live_owners();
+        assert_eq!(hosted_device_dispatch_contexts_mut().active_len(), 2);
+        let result = prepared.refuse_before_dispatch(STATUS_INVALID_HANDLE);
+        assert_replied(ProviderExportService::Replied(result));
+        assert!(RECORDS[0].present);
+        assert_eq!(RELEASES.load(Ordering::Relaxed), 0);
     }
 }
 #[test]
