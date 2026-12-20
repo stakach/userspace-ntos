@@ -58,7 +58,7 @@ fn nested_readiness_and_wakes_count_background_snapshot_owners() {
     assert!(queued.contains(".queued()"));
     let io = include_str!("../../../components/ntos-executive/src/writable_fs/native_snapshot_io.rs");
     let background = io
-        .split("pub(crate) unsafe fn background_outer_io_queued() -> bool {")
+        .split("pub(crate) unsafe fn background_non_batch_io_queued() -> bool {")
         .nth(1)
         .expect("background predicate")
         .split("\n}\n")
@@ -67,6 +67,10 @@ fn nested_readiness_and_wakes_count_background_snapshot_owners() {
     for owner in ["native_checkpoint::outer_io_queued()", "system_wal_fold::native::outer_io_queued()"] {
         assert!(background.contains(owner), "{owner}");
     }
+    let all = io.split("pub(crate) unsafe fn background_outer_io_queued() -> bool {")
+        .nth(1).unwrap().split("\n}\n").next().unwrap();
+    assert!(all.contains("background_non_batch_io_queued()")
+        && all.contains("system_wal_batch_native::outer_io_queued()"));
 }
 
 // Boot 44455362107 (e3f7a3bc): the same cycle recurred through a frame the yield cannot leave.

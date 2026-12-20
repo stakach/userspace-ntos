@@ -46,7 +46,7 @@ fn exact_batch_deadline_reaches_native_mounted_timer_selection() {
     fixture.push_str(WAKE.split("\n#[cfg(test)]").next().unwrap());
     fixture.push_str("\n}\nmod outer_native_io {\n");
     fixture.push_str(OUTER);
-    fixture.push_str("\n}\nmod writable_fs {\nuse super::*;\nmod system_wal_batch_native {\nuse super::*;\n");
+    fixture.push_str("\n}\nmod writable_fs {\nuse super::*;\npub(crate) mod system_wal_batch_native {\nuse super::*;\n");
     // Retain the actual native row layout and state/readiness policy. No WAL or guest I/O is
     // performed: the fixture installs an exact batch in each legal tested scheduling phase.
     for marker in [
@@ -54,6 +54,13 @@ fn exact_batch_deadline_reaches_native_mounted_timer_selection() {
         "#[derive(Clone, Copy)]\nenum State {",
         "struct Active {",
         "fn idle_drain_due(",
+        "fn timer_eligibility(",
+        "fn publish_wake(",
+        "fn timer_pending(",
+        "pub(crate) fn timer_next_deadline(",
+        "pub(crate) fn timer_wake_due(",
+        "pub(crate) fn timer_due_for_outer(",
+        "pub(crate) fn begin_timer_redrive(",
         "pub(crate) unsafe fn outer_io_queued(",
     ] {
         fixture.push_str(source_block(BATCH, marker));
@@ -61,6 +68,7 @@ fn exact_batch_deadline_reaches_native_mounted_timer_selection() {
     }
     for marker in [
         "static mut ACTIVE:",
+        "static BATCH_WAKE:",
         "const IDLE_DRAIN_DELAY_100NS:",
         "const NO_EFFECT_RETRY_DELAY_100NS:",
     ] {
@@ -72,16 +80,26 @@ fn exact_batch_deadline_reaches_native_mounted_timer_selection() {
     fixture.push_str("mod system_wal_fold { pub(crate) mod native { pub(crate) unsafe fn outer_io_queued() -> bool { false } } }\n");
     fixture.push_str("pub(crate) mod native_snapshot_io {\n");
     fixture.push_str(source_block(SNAPSHOT, "pub(crate) unsafe fn background_outer_io_queued("));
+    fixture.push('\n');
+    fixture.push_str(source_block(SNAPSHOT, "pub(crate) unsafe fn background_non_batch_io_queued("));
     fixture.push_str("\n}\npub(crate) use system_wal_batch_native::install_fixture;\n}\n");
-    for marker in ["static WAKE:", "static WAKE_LATENCY:"] {
+    fixture.push_str("\nuse writable_fs::system_wal_batch_native as batch;\n");
+    for marker in ["static WAKE:", "static WAKE_LATENCY:", "static SERVICE_ACTIVE:",
+        "static NATIVE_PENDING_IRP:", "const MOUNTED_RETRY_DELAY_100NS:"] {
         fixture.push_str(source_line(BLOCK, marker));
         fixture.push('\n');
     }
     for marker in [
         "fn queued_timer_work(",
         "fn claimable_timer_work(",
+        "fn batch_timer_slot_available(",
+        "fn batch_timer_available(",
         "pub(super) fn next_deadline(",
         "pub(super) fn wake_due(",
+        "pub(super) fn nested_ready(",
+        "struct NativeServiceGuard {",
+        "impl NativeServiceGuard {",
+        "impl Drop for NativeServiceGuard {",
     ] {
         fixture.push_str(&source_block(BLOCK, marker).replace("pub(super) ", ""));
         fixture.push('\n');
@@ -107,6 +125,28 @@ fn exact_batch_deadline_reaches_native_mounted_timer_selection() {
 }
 
 #[test]
+fn native_batch_transitions_publish_and_retained_attempts_do_not_republish() {
+    for (name, transition) in [
+        ("install", "*slot = Some(Active"),
+        ("append_committed", "active.last_publish_100ns ="),
+        ("cancel", "active.reservation_outstanding = false"),
+        ("request_drain", "active.state = State::Draining"),
+        ("retry_no_effect", "active.state = State::Draining"),
+        ("refuse_unentered", "active.state = State::NoEffectRefused"),
+        ("complete", "active.claim = None"),
+    ] {
+        let body = source_block(BATCH, &format!("pub(crate) unsafe fn {name}("));
+        assert!(body.find(transition).unwrap() < body.find("publish_wake(").unwrap(),
+            "only a settled transition in {name} publishes the batch's next demand");
+    }
+    for name in ["reserve", "release_unentered", "claim_next"] {
+        let body = source_block(BATCH, &format!("pub(crate) unsafe fn {name}("));
+        assert!(!body.contains("publish_wake("),
+            "an attempt at the same retained demand must keep its exact publication");
+    }
+}
+
+#[test]
 fn root_receive_uses_the_native_mounted_deadline() {
     let deadline = include_str!("../../../components/ntos-executive/src/timer_deadline.rs");
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive_arm.rs");
@@ -122,6 +162,9 @@ static NOW: AtomicU64 = AtomicU64::new(0);
 static ROUTE: AtomicBool = AtomicBool::new(true);
 static SECTOR: AtomicBool = AtomicBool::new(false);
 static mut PENDING: Option<()> = None;
+mod service_sec_image {
+    pub(crate) fn request_mounted_native_timer_rearm_after_service() {}
+}
 fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
 mod native_disk_relation {
     pub(crate) fn native_storage_route() -> Option<()> {
@@ -161,6 +204,10 @@ pub(crate) fn install_fixture(phase: u8, reservation: bool, claim: bool) {
             reservation_outstanding: reservation, no_effect_retries: 0,
             last_publish_100ns: PUBLISHED, state,
         });
+        // The native transition publishers use this same eligibility and publication
+        // helper after installing/settling the exact owner. Fixture state is synthetic.
+        let deadline = (&*core::ptr::addr_of!(ACTIVE)).as_ref().and_then(timer_eligibility);
+        publish_wake(deadline);
     }
 }
 "#;
@@ -171,6 +218,7 @@ fn reset(phase: u8, reservation: bool, claim: bool) {
     SECTOR.store(false, Ordering::Relaxed);
     unsafe { PENDING = None; }
     WAKE.publish(0);
+    SERVICE_ACTIVE.store(false, Ordering::Relaxed);
     writable_fs::install_fixture(phase, reservation, claim);
 }
 fn selected() -> Option<u64> { next_deadline(monotonic_time_100ns()) }
@@ -184,7 +232,7 @@ fn collecting_idle_deadline_arms_before_work_is_claimable() {
     assert_eq!(selected(), Some(IDLE_DEADLINE));
     assert_eq!(wake_due(IDLE_DEADLINE - 1), 0);
     NOW.store(IDLE_DEADLINE, Ordering::Relaxed);
-    assert!(claimable_timer_work());
+    assert!(nested_ready());
 }
 
 #[test]
@@ -195,7 +243,7 @@ fn certified_no_effect_retry_arms_before_it_is_eligible() {
     NOW.store(REFUSAL_DEADLINE - 1, Ordering::Relaxed);
     assert_eq!(wake_due(REFUSAL_DEADLINE - 1), 0);
     NOW.store(REFUSAL_DEADLINE, Ordering::Relaxed);
-    assert!(claimable_timer_work());
+    assert!(nested_ready());
 }
 
 #[test]
@@ -233,6 +281,7 @@ fn unclaimable_batch_or_physical_slot_has_no_batch_deadline() {
         reset(phase, reservation, claim);
         assert_eq!(selected(), None);
         assert!(!queued_timer_work());
+        assert!(!nested_ready());
     }
     reset(0, false, false);
     ROUTE.store(false, Ordering::Relaxed);
@@ -245,11 +294,55 @@ fn unclaimable_batch_or_physical_slot_has_no_batch_deadline() {
 #[test]
 fn due_drain_announces_once_without_claiming_any_owner() {
     reset(1, false, false);
-    assert!(claimable_timer_work());
+    assert!(nested_ready());
     assert!(selected().is_some_and(|deadline| deadline <= PUBLISHED));
     assert_eq!(wake_due(PUBLISHED), 1);
     assert_eq!(wake_due(PUBLISHED), 0);
     assert_eq!(selected(), None);
-    assert!(claimable_timer_work());
+    assert!(nested_ready());
+}
+
+#[test]
+fn unchanged_due_attempt_retries_without_republishing_immediate_work() {
+    reset(1, false, false);
+    assert_eq!(wake_due(PUBLISHED), 1);
+    let guard = NativeServiceGuard::enter().expect("vacant native service guard");
+    assert_eq!(selected(), None);
+    assert_eq!(wake_due(PUBLISHED), 0);
+    drop(guard);
+    let retry = PUBLISHED + MOUNTED_RETRY_DELAY_100NS;
+    assert_eq!(selected(), Some(retry));
+    assert!(!nested_ready());
+    NOW.store(retry, Ordering::Relaxed);
+    assert!(nested_ready());
+    assert_eq!(wake_due(retry), 1);
+    assert_eq!(wake_due(retry), 0);
+}
+
+#[test]
+fn newer_exact_publication_wins_against_old_service_attempt() {
+    reset(1, false, false);
+    assert_eq!(wake_due(PUBLISHED), 1);
+    let guard = NativeServiceGuard::enter().expect("vacant native service guard");
+    // Simulate the actual publish helper on a newer exact batch owner during the
+    // outer attempt. No guest effects or fabricated terminal ACK are involved.
+    NOW.store(PUBLISHED + 1, Ordering::Relaxed);
+    writable_fs::install_fixture(1, false, false);
+    assert_eq!(wake_due(PUBLISHED + 1), 0, "owner is still in its dispatch");
+    drop(guard);
+    assert_eq!(selected(), Some(PUBLISHED + 1));
+    assert_eq!(wake_due(PUBLISHED + 1), 1);
+}
+
+#[test]
+fn pending_foreground_slot_keeps_batch_demand_until_outer_settlement() {
+    reset(1, false, false);
+    unsafe { PENDING = Some(()); }
+    assert_eq!(selected(), None);
+    assert_eq!(wake_due(PUBLISHED), 0);
+    let guard = NativeServiceGuard::enter().expect("vacant native service guard");
+    unsafe { PENDING = None; }
+    drop(guard);
+    assert_eq!(selected(), Some(PUBLISHED + MOUNTED_RETRY_DELAY_100NS));
 }
 "#;

@@ -7362,8 +7362,15 @@ unsafe fn rearm_requested_mounted_native_timer(handler: &ExecNtHandler) {
     {
         return;
     }
-    let Some(attempt) = MOUNTED_NATIVE_TIMER_REARM_DEMAND
-        .begin(crate::mounted_volume::mounted_sector_claimable()) else { return };
+    if !MOUNTED_NATIVE_TIMER_REARM_DEMAND.is_pending() {
+        return;
+    }
+    let claimable = if driver_launch::mounted_native_block_next_deadline(monotonic_time_100ns()).is_some() {
+        Some(true)
+    } else {
+        crate::mounted_volume::mounted_sector_claimable()
+    };
+    let Some(attempt) = MOUNTED_NATIVE_TIMER_REARM_DEMAND.begin(claimable) else { return };
     let outcome = delay_timer_rearm(handler);
     let _ = attempt.finish(outcome);
 }
