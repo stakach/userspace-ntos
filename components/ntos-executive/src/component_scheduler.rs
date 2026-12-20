@@ -807,42 +807,40 @@ pub(super) unsafe fn hosted_component_pump_with_caller_add_device_child_work(
     hosted_component_pump_inner(&channel, Some(caller), None)
 }
 
-/// Diagnose depth-one parked File waits whose root-yield capability was narrowed by an
-/// entry parent or a continuing service. Neither a copied ticket nor this receipt permits
-/// transfer; retain the original pump decisions until the actual owner is established.
-unsafe fn trace_nested_file_wait_retainer(
+/// Observe an external continuing-service owner before the child's scheduler scope
+/// hides it. The File candidate was captured at dispatch entry; this receipt
+/// does not establish that the child eventually parks or may transfer its wait.
+#[cold]
+#[inline(never)]
+unsafe fn trace_external_wait_retainer(
     channel: &crate::spawn_hosts::PumpChannel,
-    route: Option<nt_component_suspension::peer_registry::PeerRoute>,
-    parent: Option<&crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
-    observed_srb: bool,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    ticket: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
 ) {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
-    let Some(route) = route else { return; };
     static PER_LANE: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
     let lane = route.identity().lane;
     let counter = &PER_LANE[usize::try_from(lane.index).unwrap_or(63).min(63)];
     let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
     if n > 8 && !n.is_power_of_two() { return; }
-    let dispatch = runtime::dispatch(route).ok();
-    let continuing = service_continuation::continuing_service_ticket();
-    print_str(b"[file-wait-retainer] n/route/tcb/lane/gen/epoch/reply/current-reply/root-cap/nested-cap/entry-parent/continuing/srb-observed=");
-    for value in [n, route.badge(), channel.tcb, u64::from(lane.index), lane.generation,
-        dispatch.map_or(0, |dispatch| dispatch.epoch()), channel.reply_cap,
-        runtime::current_reply(route).ok().unwrap_or(0),
-        u64::from(channel.caps.parked_dispatch_yield),
-        u64::from(channel.caps.nested_acknowledged_wait_yield),
-        u64::from(parent.is_some()), u64::from(continuing.is_some()), u64::from(observed_srb)] {
+    let Ok(dispatch) = runtime::dispatch(route) else { return; };
+    let Ok(reply) = runtime::current_reply(route) else { return; };
+    if reply == 0 { return; }
+    let lane = dispatch.lane();
+    print_str(b"[external-wait-retainer] n/child-route/endpoint/executor/lane/gen/epoch/entry-reply/current-reply=");
+    for value in [n, route.badge(), route.endpoint(), route.identity().executor,
+        u64::from(lane.index), lane.generation, dispatch.epoch(), channel.reply_cap, reply] {
         print_str(b"/"); print_u64(value);
     }
-    print_str(b" ticket=index/gen/route/endpoint/executor/lane/gen/epoch/scope/exact/reply/phase/restore/held/claimed/child/root-queued/service-await/intercept/drive/tail/settled");
-    if let Some(parent) = parent {
-        print_str(b" entry=");
-        runtime::nested::print_file_wait_retainer_ticket(parent.ticket());
+    print_str(b" file-candidate-at-entry=");
+    if let Some(candidate) = channel.caps.entry_file_wait.as_ref() {
+        let (row, irp) = candidate.trace_candidate();
+        print_u64(row); print_str(b"/"); print_u64(irp);
+    } else {
+        print_str(b"unknown");
     }
-    if let Some(ticket) = continuing {
-        print_str(b" continuing=");
-        runtime::nested::print_file_wait_retainer_ticket(ticket);
-    }
+    print_str(b" continuing-ticket=index/gen/route/endpoint/executor/lane/gen/epoch/scope/exact/reply/phase/restore/held/claimed/child/root-queued/service-await/intercept/drive/tail/settled");
+    runtime::nested::print_file_wait_retainer_ticket(ticket);
     print_str(b"\n");
 }
 
@@ -900,9 +898,15 @@ unsafe fn hosted_component_pump_inner(
     channel.caps.nested_acknowledged_wait_yield = channel.caps.parked_dispatch_yield;
     let nested_owner = parent.is_some() || service_continuation::continuing_service();
     channel.caps.parked_dispatch_yield &= !nested_owner;
-    if channel.caps.nested_acknowledged_wait_yield && nested_owner {
-        trace_nested_file_wait_retainer(&channel, route, parent.as_ref(), observed_owner.is_some());
+    if channel.caps.nested_acknowledged_wait_yield && parent.is_none() {
+        if let (Some(route), Some(ticket)) = (route, service_continuation::continuing_service_ticket()) {
+            trace_external_wait_retainer(&channel, route, ticket);
+        }
     }
+    channel.caps.entry_file_wait = channel.caps.entry_file_wait.and_then(|owner| {
+        if !channel.caps.nested_acknowledged_wait_yield { return None; }
+        owner.bind(parent.as_ref()?, route?, channel.reply_cap)
+    });
     let channel = &mut channel;
     // From here the dispatch is admitted but the component has not been entered. A refusal
     // leaves that dispatch fenced on its lane; its request is never published or replayed.
@@ -1285,7 +1289,8 @@ unsafe fn drive_entered_pump(
                 result, parent, channel: *channel, caller,
             };
         };
-        let exact = nested_acknowledged_wait_exact(&result, channel, route, wait);
+        let exact = nested_acknowledged_wait_exact(&result, channel, route, wait)
+            && entry_file_wait_current(channel, parent.as_ref(), wait);
         if exact { channel.reply_cap = wait.reply; }
         let pending = PendingNestedAcknowledgedWait {
             entered: EnteredPump {
@@ -1666,7 +1671,24 @@ unsafe fn nested_acknowledged_wait_exact(
                 .ok().flatten() == Some((wait.reply, wait.token)))
 }
 
+/// A File entry-parent transfer keeps the real parent with the copied selector.
+/// Legacy physical enclosed waits do not carry this additional selector.
+unsafe fn entry_file_wait_current(
+    channel: &crate::spawn_hosts::PumpChannel,
+    parent: Option<&crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle>,
+    wait: crate::win32k_glue::ServiceWaitYield,
+) -> bool {
+    channel.caps.entry_file_wait.is_none_or(|owner| {
+        parent.is_some_and(|parent| owner.parent_is(parent.ticket()))
+            && owner.current_child(wait.route, wait.dispatch)
+    })
+}
+
 impl PendingNestedAcknowledgedWait {
+    fn has_entry_file_wait(&self) -> bool {
+        self.entered.channel.caps.entry_file_wait.is_some()
+    }
+
     fn ready(&self) -> bool {
         use crate::spawn_hosts::shared_ingress::owner::runtime;
         let wait = self.wait;
@@ -1796,7 +1818,8 @@ pub(super) unsafe fn resume_nested_acknowledged_wait(
     }
     trace_nested_ack_wait(b"resume-enter", &pending, 1, None);
     let PendingNestedAcknowledgedWait { mut entered, wait, retryable: _ } = pending;
-    let authentic = runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
+    let authentic = entry_file_wait_current(&entered.channel, entered.parent.as_ref(), wait)
+        && runtime::dispatch(wait.route).ok() == Some(wait.dispatch)
         && entered.caller.is_none_or(|caller| crate::provider_registry_caller::resolve_retained(
             wait.route, wait.dispatch, entered.channel.pml4).ok() == Some(caller))
         && crate::driver_launch::driver_thread_projection::enter(
@@ -2293,6 +2316,13 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             trace_child_pending_reason(3, &pending);
             return HostedPumpRestore::ChildWorkPending(pending);
         }
+        if pending.channel.caps.entry_file_wait.is_some_and(|owner|
+            ticket.is_some_and(|ticket| owner.parent_is(ticket)))
+        {
+            // The exact outer parent's restoration acknowledged; it cannot authorize a
+            // later depth-one wait on this resumed child receive.
+            pending.channel.caps.entry_file_wait = None;
+        }
         pending.outer_restored = true;
     }
     if runtime::current_reply(route).ok() != Some(pending.result.reply_cap) {
@@ -2559,7 +2589,8 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             // nested ACK continuation; the ordinary parked-wait path cannot own it.
             let exact = pending.inner_restored && pending.outer_restored
                 && pending.parent.is_none() && wait.dispatch == pending.dispatch
-                && nested_acknowledged_wait_exact(&result, &channel, Some(route), wait);
+                && nested_acknowledged_wait_exact(&result, &channel, Some(route), wait)
+                && entry_file_wait_current(&channel, pending.parent.as_ref(), wait);
             if exact { channel.reply_cap = wait.reply; }
             let nested = PendingNestedAcknowledgedWait {
                 entered: EnteredPump {

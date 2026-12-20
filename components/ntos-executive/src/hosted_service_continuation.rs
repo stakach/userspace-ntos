@@ -481,7 +481,7 @@ impl Drop for ContinuingScope {
 /// Whether a service step is running at this root boundary (its pumps are its own).
 pub(super) unsafe fn continuing_service() -> bool { continuing().is_some() }
 
-/// Read the exact service ticket before entering a child scheduler scope, for diagnostics.
+/// Read the exact external service ticket before entering a child scheduler scope.
 pub(super) unsafe fn continuing_service_ticket() -> Option<nested::NestedRestoreTicket> {
     continuing()
 }
@@ -786,7 +786,7 @@ pub(in crate::driver_launch) unsafe fn settle_for_file_owner(
     // settlement treats that parent as a reason to fence a Kept pump, but the ACKed wait
     // and parent must stay together until the scheduler sees its next physical Call.
     if matches!(pump, HostedPumpRestore::NestedAcknowledgedWait(ref pending)
-        if pending.retryable)
+        if pending.retryable || pending.has_entry_file_wait())
     {
         trace_file_owner(b"nested-wait-retained");
         return pump;

@@ -7,6 +7,7 @@ const SERVICE: &str =
     include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor/flow.rs");
 const TAIL: &str = include_str!("../../../components/ntos-executive/src/executor/syscall_tail.rs");
+const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
 
 fn production_function(source: &'static str, signature: &str) -> &'static str {
     let start = source.find(signature).expect("production function");
@@ -30,7 +31,12 @@ fn production_function(source: &'static str, signature: &str) -> &'static str {
 #[test]
 fn committed_owned_file_work_vetoes_terminal_quiescence_before_redrive() {
     let parked = production_function(FLOW, "pub(super) unsafe fn mark_wait_parked(");
-    assert!(parked.contains("defer_quiesce_for_root_continuations("));
+    assert!(parked.contains("quiesce_if_all_live_parked("));
+    let gate = production_function(FLOW, "pub(super) unsafe fn quiesce_if_all_live_parked(");
+    assert!(gate.contains("defer_quiesce_for_root_continuations("));
+    let crash = production_function(FLOW, "pub(super) unsafe fn park_and_log(");
+    assert!(crash.contains("defer_quiesce_for_root_continuations("),
+        "a crashed last process must not strand a retained keyed owner");
     let handoff = production_function(TAIL, "pub(super) unsafe fn syscall_tail(");
     let published = handoff.find("if let Some(published) = sc.published_file_io.take()")
         .expect("published File owner handoff");
@@ -40,8 +46,15 @@ fn committed_owned_file_work_vetoes_terminal_quiescence_before_redrive() {
     assert!(park < redrive,
         "the post-park redrive needs the retained owner to veto the gate first");
 
-    let fixture = FIXTURE.replace("/* PRODUCTION_GATE */", production_function(
-        SERVICE, "fn defer_quiesce_for_root_continuations(site: &[u8])"));
+    let root = production_function(SERVICE, "fn defer_quiesce_for_root_continuations(site: &[u8])");
+    assert!(root.contains("keyed_wait_reconciliation_outstanding()"));
+    let keyed = production_function(MAIN, "fn keyed_wait_reconciliation_outstanding(");
+    assert!(keyed.contains("KEYED_WAITERS") && keyed.contains("KEYED_RELEASE_WAITERS"));
+    assert_eq!(keyed.matches(".has_retained()").count(), 2,
+        "both complete retained-owner tables must veto quiescence independent of deadline");
+    assert!(!keyed.contains("addr_of_mut!"));
+    let fixture = FIXTURE.replace("/* PRODUCTION_GATE */", root)
+        .replace("/* PRODUCTION_KEYED_GATE */", keyed);
     let directory = std::env::temp_dir().join(format!("nt-owned-file-quiesce-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let source = directory.join("fixture.rs");
@@ -63,14 +76,24 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 static OWNED: AtomicBool = AtomicBool::new(false);
 static PARKED_TURN: AtomicBool = AtomicBool::new(false);
+static QUEUED_TURN: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CALLBACK: AtomicBool = AtomicBool::new(false);
 static INITIAL_REPLY: AtomicBool = AtomicBool::new(false);
+static PRE_CAPACITY: AtomicBool = AtomicBool::new(false);
+static NATIVE_ADMISSION: AtomicBool = AtomicBool::new(false);
+mod writable_fs {
+    pub fn system_wal_fold_retry_pending() -> bool {
+        crate::PRE_CAPACITY.load(std::sync::atomic::Ordering::Relaxed)
+            || crate::NATIVE_ADMISSION.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
 static OWNED_FILE_QUIESCE_DEFER_TRACE: AtomicU64 = AtomicU64::new(0);
 static INITIAL_REPLY_QUIESCE_DEFER_TRACE: AtomicUsize = AtomicUsize::new(0);
 
 struct Turns { add_device_exclusive: bool, queued_callback_exclusive: bool }
 fn parked_turn_snapshot() -> Turns {
     Turns { add_device_exclusive: PARKED_TURN.load(Ordering::Relaxed),
-        queued_callback_exclusive: false }
+        queued_callback_exclusive: QUEUED_TURN.load(Ordering::Relaxed) }
 }
 mod exec_handler {
     pub mod initial_thread_creation {
@@ -80,7 +103,16 @@ mod exec_handler {
     }
 }
 fn print_str(_: &[u8]) {}
-fn defer_quiesce_for_active_user_callbacks(_: &[u8]) -> bool { false }
+fn defer_quiesce_for_active_user_callbacks(_: &[u8]) -> bool {
+    ACTIVE_CALLBACK.load(Ordering::Relaxed)
+}
+struct KeyedTable { retained: AtomicBool }
+impl KeyedTable {
+    fn has_retained(&self) -> bool { self.retained.load(Ordering::Relaxed) }
+}
+static KEYED_WAITERS: KeyedTable = KeyedTable { retained: AtomicBool::new(false) };
+static KEYED_RELEASE_WAITERS: KeyedTable = KeyedTable { retained: AtomicBool::new(false) };
+/* PRODUCTION_KEYED_GATE */
 fn pending_owned_file_work_outstanding() -> bool { OWNED.load(Ordering::Relaxed) }
 
 /* PRODUCTION_GATE */
@@ -97,7 +129,41 @@ fn only_exact_owned_work_or_an_existing_root_owner_defers() {
     PARKED_TURN.store(true, Ordering::Relaxed);
     assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
     PARKED_TURN.store(false, Ordering::Relaxed);
+    QUEUED_TURN.store(true, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    QUEUED_TURN.store(false, Ordering::Relaxed);
     INITIAL_REPLY.store(true, Ordering::Relaxed);
     assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    INITIAL_REPLY.store(false, Ordering::Relaxed);
+    ACTIVE_CALLBACK.store(true, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    ACTIVE_CALLBACK.store(false, Ordering::Relaxed);
+    assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"));
+}
+
+#[test]
+fn pending_fold_retry_vetoes_quiescence_until_its_owner_settles() {
+    assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    PRE_CAPACITY.store(true, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    NATIVE_ADMISSION.store(true, Ordering::Relaxed);
+    PRE_CAPACITY.store(false, Ordering::Relaxed);
+    assert!(defer_quiesce_for_root_continuations(b"all-live-waiting"));
+    NATIVE_ADMISSION.store(false, Ordering::Relaxed);
+    assert!(!defer_quiesce_for_root_continuations(b"all-live-waiting"));
+}
+
+#[test]
+fn exact_keyed_owners_veto_wait_and_crash_quiescence_without_a_deadline() {
+    for site in [b"all-live-waiting".as_slice(), b"all-live-parked".as_slice()] {
+        assert!(!defer_quiesce_for_root_continuations(site));
+        KEYED_WAITERS.retained.store(true, Ordering::Relaxed);
+        assert!(defer_quiesce_for_root_continuations(site));
+        KEYED_RELEASE_WAITERS.retained.store(true, Ordering::Relaxed);
+        KEYED_WAITERS.retained.store(false, Ordering::Relaxed);
+        assert!(defer_quiesce_for_root_continuations(site));
+        KEYED_RELEASE_WAITERS.retained.store(false, Ordering::Relaxed);
+        assert!(!defer_quiesce_for_root_continuations(site));
+    }
 }
 "#;

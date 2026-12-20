@@ -172,6 +172,19 @@ pub(crate) unsafe fn with_receive_scope<T>(
     use_scope(scope)
 }
 
+/// The ordinary entry parent must still own the same unconsumed, physically held
+/// nested scope. This lookup does not restore, transfer, or acquire that parent.
+pub(crate) unsafe fn entry_file_parent_reply(ticket: NestedRestoreTicket) -> Option<u64> {
+    let parent = (&*core::ptr::addr_of!(PARENTS)).get(ticket.index)?.as_ref()?;
+    let scope = parent.scope.as_ref()?;
+    (ticket_matches(ticket, parent) && parent.phase == ParentPhase::Parked
+        && ordinary_row(parent) && !parent.receive_child && !parent.root_queued
+        && !parent.child_work_retained && parent.physical.held()
+        && parent.physical.canonical_pending() && !scope.is_consumed()
+        && lanes().nested_restore_census(scope).scope_current && parent.reply != 0)
+        .then_some(parent.reply)
+}
+
 struct Parent {
     generation: u64,
     route: PeerRoute,
@@ -1632,9 +1645,9 @@ fn pending_ticket_refusal_snapshot(
         u64::from(parent.child_work_retained), u64::from(parent.root_queued)])
 }
 
-/// Print the exact parent row observed by a sampled File-owner entry receipt. The ticket
-/// identifies the claimed scope even when its row has changed; only a matching row supplies
-/// phase, physical hold and Reply evidence. The caller owns the trace sampling.
+/// Sample the exact continuing service row and retained service census.
+#[cold]
+#[inline(never)]
 pub(crate) unsafe fn print_file_wait_retainer_ticket(ticket: NestedRestoreTicket) {
     let row = (&*core::ptr::addr_of!(PARENTS))
         .get(ticket.index).and_then(Option::as_ref);

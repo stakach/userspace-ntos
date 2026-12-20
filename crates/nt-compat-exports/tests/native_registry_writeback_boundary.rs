@@ -95,10 +95,17 @@ fn retained_wal_files_and_checkpoint_images_escape_transient_request_scope() {
     let commit = include_str!("../../../components/ntos-executive/src/writable_fs/hive_wal_native.rs");
     let fold_entry = source_block(fold, "pub(crate) unsafe fn fold_system_wal_if_dirty(");
     let commit_entry = source_block(commit, "pub(crate) unsafe fn begin_native_hive_journal(");
-    assert!(fold_entry.find("allocator::enter_durable()").expect("durable fold admission")
-        < fold_entry.find("config_manager_prepare_system_hive_checkpoint()")
-            .expect("CM checkpoint transfer"),
-        "CM image transferred into the mounted filesystem must outlive the transient timer scope");
+    let native_fold = include_str!("../../../components/ntos-executive/src/writable_fs/system_wal_fold/native.rs");
+    let native_entry = source_block(native_fold, "pub(super) unsafe fn fold_system_wal_native(");
+    let admission = source_block(fold, "unsafe fn prepare_fold_admission(");
+    for entry in [fold_entry, native_entry] {
+        assert!(entry.find("allocator::enter_durable()").expect("durable fold entry")
+            < entry.find("prepare_fold_admission(").expect("shared checkpoint transfer"),
+            "both routes enter durable allocation scope before owning a CM checkpoint");
+    }
+    assert!(admission.find("config_manager_prepare_system_hive_checkpoint()").unwrap()
+        < admission.find("addr_of_mut!(PRE_CAPACITY_FOLD)").unwrap(),
+        "the exact CM preparation must be published in the retained admission before local effects");
     assert!(commit_entry.find("allocator::enter_durable()").expect("durable log admission")
         < commit_entry.find("inspect_baseline_with_reservation(").expect("log baseline"),
         "retained log catalog and WAL replay bytes must be allocated durably");

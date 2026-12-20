@@ -654,6 +654,41 @@ impl Drop for FileRpcPhaseGuard {
     }
 }
 
+/// Exact detached File row whose invocation is currently executing. A copy is a
+/// lookup witness only; the row and its move-only invocation retain authority.
+#[derive(Clone, Copy)]
+pub(super) struct EntryFileWaitOwner {
+    row: u64,
+    irp: IrpId,
+    instance: usize,
+}
+
+impl EntryFileWaitOwner {
+    fn matches(self, row: &Row) -> bool {
+        row.id == self.row && row.irp_id == Some(self.irp)
+            && row.flight == Flight::Dispatch && row.payload.is_none()
+            && row.authorities.iter().any(|authority| authority.instance == self.instance)
+            && row.live_route()
+    }
+
+    pub(super) fn current(self) -> bool {
+        unsafe { (&*core::ptr::addr_of!(ROWS)).iter().any(|row| self.matches(row)) }
+    }
+
+    pub(super) fn trace_identity(self) -> (u64, u64) {
+        (self.row, self.irp.raw())
+    }
+}
+
+pub(super) fn entry_file_wait_owner(
+    irp: IrpId, instance: usize, caller: nt_process::native_handle::NativeHandleCaller,
+) -> Option<EntryFileWaitOwner> {
+    let rows = unsafe { &*core::ptr::addr_of!(ROWS) };
+    let row = rows.iter().find(|row| row.irp_id == Some(irp) && row.caller == caller)?;
+    let owner = EntryFileWaitOwner { row: row.id, irp, instance };
+    owner.matches(row).then_some(owner)
+}
+
 /// Match only the executing retained File IRP; a numeric ID without its live owner is ignored.
 pub(super) fn record_dispatch_pump(
     irp_id: IrpId, major: u8, pump_ticks: u64, bank_ticks: u64,

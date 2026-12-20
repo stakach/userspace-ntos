@@ -693,6 +693,7 @@ unsafe fn win32k_lane_channel(
             nested_service_wait_yield: false,
             parked_dispatch_yield: false,
             nested_acknowledged_wait_yield: false,
+            entry_file_wait: None,
             wide_arg_marshal: true,
             assert_skip: true,
             sparse_vspace: true,

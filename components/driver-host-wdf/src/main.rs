@@ -176,16 +176,8 @@ extern "win64" fn ntos_rtl_init_unicode_string(dest: *mut u8, source: *const u16
 }
 
 extern "win64" fn ntos_rtl_copy_unicode_string(dest: *mut u8, src: *const u8) {
-    if dest.is_null() || src.is_null() {
-        return;
-    }
-    // SAFETY: both are UNICODE_STRING projections we/the driver own.
-    unsafe {
-        let len = core::ptr::read_unaligned(src as *const u16);
-        let sbuf = core::ptr::read_unaligned((src as *const u64).byte_add(8));
-        core::ptr::write_unaligned(dest as *mut u16, len);
-        core::ptr::write_unaligned((dest as *mut u64).byte_add(8), sbuf);
-    }
+    // SAFETY: the driver supplies the native counted descriptors and their buffer extents.
+    unsafe { nt_compat_exports::rtl::copy_unicode_string_native(dest, src) }
 }
 
 extern "win64" fn ntos_dbg_print_ex(_a: u32, _b: u32, _fmt: *const u8, _args: u64) -> u32 {

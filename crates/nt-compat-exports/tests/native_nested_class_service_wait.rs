@@ -51,6 +51,7 @@ fn class_child_deferred_service_gets_exact_wait_owner() {
     let fixture = format!(
         "{SUPPORT}\nimpl PumpResult {{\n{promotion}\n{service_wait_authority}\n}}\n\
          fn file_child(mode: Option<FilePumpMode>, owner: Option<Owner>, caller: Caller, ch: Channel) -> HostedPumpRestore {{\n\
+             let entry_file_wait = None;\n\
              match (mode, owner.as_ref()) {{\n{child_arms}\n\
                  _ => panic!(\"unexpected File mode\")\n}}\n}}\n\
          fn drive(channel: &mut Channel, mut result: PumpResult, parent: Option<Parent>, route: Option<Route>) -> HostedPumpRestore {{\n\
@@ -112,7 +113,7 @@ struct Parent(u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct ServiceWait { route: Route, dispatch: Dispatch, reply: u64, token: u64 }
 #[derive(Clone, Copy, Debug)]
-struct Caps { parked_dispatch_yield: bool }
+struct Caps { parked_dispatch_yield: bool, entry_file_wait: Option<()> }
 #[derive(Clone, Copy, Debug)]
 struct Channel {
     caps: Caps,
@@ -210,7 +211,7 @@ mod refusal {
 const CASES: &str = r#"
 fn channel(reply: u64) -> Channel {
     Channel {
-        caps: Caps { parked_dispatch_yield: false },
+        caps: Caps { parked_dispatch_yield: false, entry_file_wait: None },
         reply_cap: reply,
         ingress_route: Some(Route(78601)),
         child_work_capable: true,

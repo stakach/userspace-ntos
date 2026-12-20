@@ -9644,6 +9644,9 @@ impl ExecNtHandler {
                     .pm
                     .thread(runtime.tid as nt_process::ThreadId)
                     .map(|thread| thread.state),
+                caller: self.capture_provider_logical_caller(
+                    pi, runtime.tid, runtime.badge, runtime.tcb,
+                ),
             };
             count += 1;
         }

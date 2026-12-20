@@ -28,20 +28,39 @@ pub(crate) fn receive_boundary_snapshot() {
     let claimable = crate::mounted_volume::mounted_sector_claimable();
     let now = crate::monotonic_time_100ns();
     let retry = crate::driver_launch::mounted_native_block_next_deadline(now);
+    let observation = crate::steady_trace::MountedReceiveObservation {
+        claimable,
+        now,
+        retry,
+        physical_irp: crate::driver_launch::mounted_native_physical_irp_id(),
+        rearm_requested: super::MOUNTED_NATIVE_TIMER_REARM_DEMAND.is_pending(),
+        pit_armed: crate::LAST_REARM_AUTHORITY.is_armed(),
+        // Only early repeats in a normal build are candidates for the new policy.
+        pit_wake: if (2..=4).contains(&sample) && !crate::DEBUG_TRACE {
+            crate::LAST_REARM_AUTHORITY.physical_wake_100ns()
+        } else { 0 },
+        pit_source: crate::LAST_REARM_SOURCE.load(Ordering::Relaxed),
+        pit_deadline: crate::LAST_REARM_DEADLINE.load(Ordering::Relaxed),
+        tick_pending: crate::DELAY_TIMER_TICKS_PENDING.load(Ordering::Acquire),
+    };
+    if observation.suppress_repeat(sample, crate::DEBUG_TRACE) {
+        crate::steady_trace::note_mounted_receive_suppressed();
+        return;
+    }
     crate::print_str(b"[mounted-receive] irp/sample/physical/claimable/retry-ms/rearm-requested/pit-armed/pit-source/pit-deadline-ms/tick-pending=");
     crate::print_hex_u64(owner.key.irp);
     crate::print_str(b"/"); crate::print_u64(sample);
-    crate::print_str(b"/"); crate::print_hex_u64(crate::driver_launch::mounted_native_physical_irp_id());
+    crate::print_str(b"/"); crate::print_hex_u64(observation.physical_irp);
     crate::print_str(b"/");
-    match claimable { Some(value) => crate::print_u64(u64::from(value)), None => crate::print_str(b"?") }
+    match observation.claimable { Some(value) => crate::print_u64(u64::from(value)), None => crate::print_str(b"?") }
     crate::print_str(b"/");
-    match retry { Some(deadline) => crate::print_u64(deadline / 10_000), None => crate::print_str(b"-") }
+    match observation.retry { Some(deadline) => crate::print_u64(deadline / 10_000), None => crate::print_str(b"-") }
     crate::print_str(b"/");
-    crate::print_u64(u64::from(super::MOUNTED_NATIVE_TIMER_REARM_DEMAND.is_pending()));
-    crate::print_str(b"/"); crate::print_u64(u64::from(crate::LAST_REARM_AUTHORITY.is_armed()));
-    crate::print_str(b"/"); crate::print_u64(crate::LAST_REARM_SOURCE.load(Ordering::Relaxed));
-    crate::print_str(b"/"); crate::print_u64(crate::LAST_REARM_DEADLINE.load(Ordering::Relaxed) / 10_000);
-    crate::print_str(b"/"); crate::print_u64(crate::DELAY_TIMER_TICKS_PENDING.load(Ordering::Relaxed));
+    crate::print_u64(u64::from(observation.rearm_requested));
+    crate::print_str(b"/"); crate::print_u64(u64::from(observation.pit_armed));
+    crate::print_str(b"/"); crate::print_u64(observation.pit_source);
+    crate::print_str(b"/"); crate::print_u64(observation.pit_deadline / 10_000);
+    crate::print_str(b"/"); crate::print_u64(observation.tick_pending);
     crate::print_str(b"\n");
 }
 

@@ -150,6 +150,7 @@ pub(crate) struct HostedThreadQuiesceRecord {
     pub(crate) badge: u64,
     pub(crate) tid: u64,
     pub(crate) state: Option<nt_process::ThreadState>,
+    pub(crate) caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
 }
 
 impl HostedThreadQuiesceRecord {
@@ -158,6 +159,7 @@ impl HostedThreadQuiesceRecord {
             badge: 0,
             tid: 0,
             state: None,
+            caller: None,
         }
     }
 }

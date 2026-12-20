@@ -340,6 +340,28 @@ fn detached_pnp_completion_requires_actual_driver_terminal_before_ack_entry() {
 }
 
 #[test]
+fn detached_pending_start_transport_fault_is_not_a_driver_completion() {
+    let mut io = io();
+    let (retained, _release) = pending(&mut io);
+    let id = retained.irp_id();
+    let driver = io.irp(id).unwrap().current_stack().unwrap().driver_id;
+    let payload = retained.payload().as_ptr();
+
+    assert_eq!(io.fault_driver(driver), 1);
+    let completion = io.completed_irp(id).unwrap();
+    assert_eq!(completion.status, NtStatus::DEVICE_NOT_CONNECTED);
+    assert_eq!(completion.completion_origin, IrpCompletionOrigin::TransportFault);
+
+    let refusal = io.prepare_external_pnp_completion(retained).unwrap_err();
+    assert_eq!(refusal.status(), NtStatus::INVALID_PARAMETER);
+    assert_eq!(refusal.prepare_reason(), Some(ExternalPnpCompletionPrepareRefusalReason::CompletionOrigin));
+    assert_eq!(refusal.owner().irp_id(), id);
+    assert_eq!(refusal.owner().payload().as_ptr(), payload);
+    assert_eq!(io.completed_irp(id), Some(completion));
+    assert!(io.irp(id).unwrap().completion_ack_reservation.is_none());
+}
+
+#[test]
 fn detached_pnp_completion_identifies_invalid_parameter_refusal_without_losing_owner() {
     let mut io = io();
     let (retained, release) = pending(&mut io);
