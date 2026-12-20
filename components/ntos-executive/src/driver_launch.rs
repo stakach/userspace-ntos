@@ -35683,6 +35683,23 @@ impl PrimaryExportFinish {
     }
 }
 
+unsafe fn resolve_provider_export_dependent(
+    dependent_channel: &crate::spawn_hosts::PumpChannel,
+    irq_resources: Option<HostedIrqProviderExportResources>,
+) -> Option<(usize, DriverInstance)> {
+    match irq_resources {
+        Some(resources) => {
+            if !hosted_irq_broker::provider_export_resources_live(resources, dependent_channel) {
+                return None;
+            }
+            instance(resources.source_instance)
+                .filter(|inst| inst.exec_shared_va == dependent_channel.shared_va)
+                .map(|inst| (resources.source_instance, inst))
+        }
+        None => instance_by_shared_va(dependent_channel.shared_va),
+    }
+}
+
 unsafe fn service_hosted_provider_export_with_dispatch<F>(
     dependent_channel: &crate::spawn_hosts::PumpChannel,
     provider_export_rva: u64,
@@ -35751,8 +35768,9 @@ where
         }
         Err(_) => return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_PARAMETER)),
     }
+    let irq_resources = marshal_window_source.irq_export_resources;
     let Some((dependent_index, dependent_inst)) =
-        instance_by_shared_va(dependent_channel.shared_va)
+        resolve_provider_export_dependent(dependent_channel, irq_resources)
     else {
         return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
     };
@@ -35825,14 +35843,19 @@ where
         HostedProviderExportSideEffect::DxgInterfaceCallback
             | HostedProviderExportSideEffect::DxgVidPnInterfaceQuery
             | HostedProviderExportSideEffect::DxgVidPnMethod);
-    let primary_admits = hosted_ingress_sources::primary_route(singleton.instance)
-        .is_some_and(|route| matches!(
-            crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(route),
-            Ok(true)
-        ));
-    let reentrant = if force_worker || nt_hosted_runtime::hosted_provider_export_needs_worker(
-        dxg_callback, primary_admits,
-    ) {
+    let needs_worker = if irq_resources.is_some() {
+        // The exact IRQ dispatch lane has already been prepared independently of
+        // the ordinary primary route. DXG still explicitly requires its worker.
+        dxg_callback
+    } else {
+        let primary_admits = hosted_ingress_sources::primary_route(singleton.instance)
+            .is_some_and(|route| matches!(
+                crate::spawn_hosts::shared_ingress::owner::runtime::ready_for_admission(route),
+                Ok(true)
+            ));
+        nt_hosted_runtime::hosted_provider_export_needs_worker(dxg_callback, primary_admits)
+    };
+    let reentrant = if force_worker || needs_worker {
         // An in-place dispatch (an IRQ arena's) cannot run on a worker lane, so it starts
         // none: the worker's startup pump would have no owner here (#420).
         if !worker_lane {
@@ -35883,8 +35906,21 @@ where
         marshal_window_source.target_exact = Some(window);
         Some(selection)
     } else { None };
-    let provider_shared = reentrant.map_or(provider_inst.exec_shared_va, |row| row.executive_shared);
-    let provider_cnode = reentrant.map_or(provider_inst.cnode, |row| row.cnode);
+    if let Some(resources) = irq_resources {
+        if worker_lane || reentrant.is_some()
+            || resources.source_instance != dependent_index
+            || resources.target_instance != singleton.instance
+            || !hosted_irq_broker::provider_export_resources_live(resources, dependent_channel)
+        {
+            return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST));
+        }
+    }
+    let (dependent_shared, provider_shared, provider_cnode) = match irq_resources {
+        Some(resources) => (resources.source_shared, resources.target_shared, resources.target_cnode),
+        None => (dependent_channel.shared_va,
+            reentrant.map_or(provider_inst.exec_shared_va, |row| row.executive_shared),
+            reentrant.map_or(provider_inst.cnode, |row| row.cnode)),
+    };
     let Some(marshal_window) = marshal_window_source.resolve(provider_shared) else {
         return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_DEVICE_NOT_READY));
     };
@@ -35909,8 +35945,37 @@ where
         &args,
         0,
     );
-    let dependent_binding = current_hosted_device_dispatch_binding(dependent_index)
-        .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id));
+    let dependent_binding = match irq_resources {
+        Some(resources) => resources.binding,
+        None => current_hosted_device_dispatch_binding(dependent_index)
+            .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id)),
+    };
+    // Existing marshal helpers consult the active device context. Bind the exact IRQ
+    // source bank first, so a primary context interrupted by this IRQ cannot lend its
+    // unrelated device authority. A resource-free IRQ has no device to bind.
+    let _irq_source_context = if irq_resources.is_some() {
+        let ambient = current_hosted_device_dispatch_binding(dependent_index);
+        if let Some(binding) = dependent_binding {
+            if hosted_resource_binding_by_device_id(binding.device_id) != Some(binding)
+                || (binding.instance != dependent_index && ambient.is_some())
+            {
+                return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST));
+            }
+            match HostedDeviceDispatchContextGuard::enter(binding.instance, binding)
+                .and_then(|mut guard| {
+                    guard.bind_projection_shared(dependent_shared)?;
+                    Ok(guard)
+                }) {
+                Ok(guard) => Some(guard),
+                Err(status) => return ProviderExportService::Replied(hosted_provider_export_failure(status.raw())),
+            }
+        } else {
+            if ambient.is_some() {
+                return ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST));
+            }
+            None
+        }
+    } else { None };
     let mut marshal_state = match prepare_provider_export_marshal(
         policy,
         singleton.instance,
@@ -35948,7 +36013,7 @@ where
     // Own the exact worker bank before projecting resources into it. A kept export retains this
     // context with its continuation until the provider really returns.
     let _device_dispatch_context = if let Some(binding) = dependent_binding {
-        let admitted = HostedDeviceDispatchContextGuard::enter(dependent_index, binding)
+        let admitted = HostedDeviceDispatchContextGuard::enter(binding.instance, binding)
             .and_then(|mut guard| {
                 guard.bind_projection_shared(provider_shared)?;
                 Ok(guard)
@@ -35967,7 +36032,7 @@ where
     if let Some(binding) = dependent_binding {
         if let Err(status) = project_provider_resource_state(
             binding,
-            dependent_channel.shared_va,
+            dependent_shared,
             provider_shared,
             provider_cnode,
         ) {
@@ -36000,7 +36065,7 @@ where
     let dispatched = dispatch(singleton, provider_inst, exec_code_va, &args, caller_rsp, reentrant);
     let tail = ProviderExportTail {
         policy, marshal_state, singleton, provider_inst, dependent_index, dependent_inst,
-        dependent_binding, dependent_shared: dependent_channel.shared_va, provider_shared,
+        dependent_binding, dependent_shared, provider_shared,
         original_args, args, packet_array_export,
         packet_before: [
             packet_array_protocol_receive_requests_before,
@@ -37080,16 +37145,32 @@ impl HostedProviderMarshalWindow {
     }
 }
 
+/// Root-authenticated physical resource banks for an IRQ provider import. A marshal window
+/// by itself is not authority over a resource bank, CNode, or device.
+#[derive(Clone, Copy)]
+struct HostedIrqProviderExportResources {
+    source_instance: usize,
+    source_identity: nt_hosted_runtime::HostedIrqLaneIdentity,
+    source_shared: u64,
+    target_instance: usize,
+    target_identity: nt_hosted_runtime::HostedIrqLaneIdentity,
+    target_shared: u64,
+    target_cnode: u64,
+    binding: Option<HostedDeviceBinding>,
+}
+
 #[derive(Clone, Copy)]
 struct HostedProviderMarshalWindowSource {
     target_exact: Option<HostedProviderMarshalWindow>,
     source_windows: [Option<HostedProviderMarshalWindow>; 2],
+    irq_export_resources: Option<HostedIrqProviderExportResources>,
 }
 
 impl HostedProviderMarshalWindowSource {
     const LEGACY_SHARED_BANK: Self = Self {
         target_exact: None,
         source_windows: [None; 2],
+        irq_export_resources: None,
     };
 
     fn exact(
@@ -37100,6 +37181,7 @@ impl HostedProviderMarshalWindowSource {
         Self {
             target_exact: Some(target),
             source_windows: [Some(source_primary), Some(source_secondary)],
+            irq_export_resources: None,
         }
     }
 

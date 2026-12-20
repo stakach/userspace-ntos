@@ -325,6 +325,7 @@ where F: FnOnce(HostedProviderSingleton, DriverInstance, u64, &[u64; HOSTED_PROV
     let dependent_inst = INSTANCE;
     let dependent_channel = DependentChannel { shared_va: 0x3000 };
     let provider_shared = SELECTION.executive_shared;
+    let dependent_shared = dependent_channel.shared_va;
     let provider_cnode = 80;
     let exec_code_va = 0x5000;
     let reentrant = Some(SELECTION);

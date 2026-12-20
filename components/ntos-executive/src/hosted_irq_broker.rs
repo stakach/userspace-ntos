@@ -686,6 +686,30 @@ unsafe fn provider_import_authority(
     Ok((dependency, target_lane, lease))
 }
 
+/// Revalidate the two authenticated lane banks by exact live lane identity. The returned
+/// import projection cannot fall back to an ordinary instance bank.
+pub(super) unsafe fn provider_export_resources_live(
+    resources: HostedIrqProviderExportResources,
+    source_channel: &crate::spawn_hosts::PumpChannel,
+) -> bool {
+    let source = resources.source_identity;
+    let target = resources.target_identity;
+    let domain = |identity: nt_hosted_runtime::HostedIrqLaneIdentity| HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId(identity.domain_id), cookie: identity.domain_cookie,
+    };
+    lane_view_for_domain(resources.source_instance, domain(source), source.lane_generation)
+        .is_ok_and(|lane| lane.identity == source && lane.shared_va == resources.source_shared
+            && lane.channel.ingress_route == source_channel.ingress_route
+            && lane.channel.tcb == source_channel.tcb
+            && lane.channel.pml4 == source_channel.pml4
+            && lane.channel.reply_cap == source_channel.reply_cap
+            && lane.channel.shared_va == source_channel.shared_va
+            && lane.channel.physical_domain == source_channel.physical_domain)
+        && lane_view_for_domain(resources.target_instance, domain(target), target.lane_generation)
+            .is_ok_and(|lane| lane.identity == target && lane.shared_va == resources.target_shared
+                && lane.cnode == resources.target_cnode)
+}
+
 unsafe fn provider_callback_authority(
     source_lane: HostedIrqLaneView,
     command: nt_hosted_runtime::HostedIrqServiceCommand,
@@ -1149,6 +1173,30 @@ impl HostedIrqRootSession {
         Ok(result.values[0])
     }
 
+    /// Only the running ISR/DPC grant or an already authenticated projected device context
+    /// in this exact private source bank can supply resource authority. A dependency grant
+    /// by itself identifies a provider pair, never a particular device.
+    unsafe fn provider_import_resource_binding(
+        &self, source: HostedIrqLaneView, command: nt_hosted_runtime::HostedIrqServiceCommand,
+    ) -> Result<Option<HostedDeviceBinding>, nt_status::NtStatus> {
+        if self.has_dpc_dispatch_grant(source, command.grant) {
+            return match self.dpc_resource {
+                Some(resource) => hosted_dpc_binding_for_resource(resource, source.projection_instance)
+                    .map(Some).ok_or(nt_status::NtStatus::DEVICE_NOT_CONNECTED),
+                None => Ok(None),
+            };
+        }
+        if lane_has_connection_grant(source, command.grant) {
+            return connection_for_service(source, command).map(|connection| Some(connection.binding));
+        }
+        match current_hosted_device_dispatch_binding_for_projection(
+            source.projection_instance, source.shared_va) {
+            Ok(binding) => Ok(Some(binding)),
+            Err(HostedProjectionBindingRejection::ContextTable | HostedProjectionBindingRejection::Context) => Ok(None),
+            Err(_) => Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED),
+        }
+    }
+
     unsafe fn provider_import_service(
         &mut self,
         lane_index: usize,
@@ -1165,11 +1213,15 @@ impl HostedIrqRootSession {
                 Ok(authority) => authority,
                 Err(status) => return fatal_service_result(status.raw()),
             };
+        let resource_binding = match self.provider_import_resource_binding(source_lane, command) {
+            Ok(binding) => binding,
+            Err(status) => return fatal_service_result(status.raw()),
+        };
         let target = match self.prepare_target_lane(target_lane, self.lanes[lane_index].transaction.class) {
             Ok(target) => target,
             Err(status) => return fatal_service_result(status.raw()),
         };
-        let marshal_window_source =
+        let mut marshal_window_source =
             match self.target_marshal_window(source_lane, target, service.depth) {
             Ok(window) => window,
             Err(status) => {
@@ -1177,6 +1229,20 @@ impl HostedIrqRootSession {
                 return fatal_service_result(status.raw());
             }
         };
+        let selected_target = match self.lane(target.lane_index) {
+            Ok(lane) => lane,
+            Err(status) => {
+                let _ = self.finish_target_lane(target);
+                return fatal_service_result(status.raw());
+            }
+        };
+        marshal_window_source.irq_export_resources = Some(HostedIrqProviderExportResources {
+            source_instance: source_lane.projection_instance, source_identity: source_lane.identity,
+            source_shared: source_lane.shared_va,
+            target_instance: selected_target.projection_instance, target_identity: selected_target.identity,
+            target_shared: selected_target.shared_va, target_cnode: selected_target.cnode,
+            binding: resource_binding,
+        });
         let mut dispatch_error = None;
         let value = service_hosted_provider_export_returning(
             &source_lane.channel,
