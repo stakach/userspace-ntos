@@ -93,7 +93,7 @@ struct HostedIrqRootSession {
     wall: Option<()>,
     plan: Plan,
     lanes: Vec<LaneState>,
-    call_frames: Vec<()>,
+    call_frames: Vec<()>, pending_imports: Vec<()>,
 }
 static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 static DISPATCHES: AtomicU64 = AtomicU64::new(0);
@@ -132,9 +132,11 @@ fn make_session(step: HostedIrqServiceStep, plan: Plan) -> HostedIrqRootSession 
     };
     HostedIrqRootSession { deferred_class_step, dma_gate_wait, wall: None, plan,
         lanes: vec![LaneState { lane: LANE, transaction: cursor.transaction(), parked_services: vec![cursor] }],
-        call_frames: vec![] }
+        call_frames: vec![], pending_imports: vec![] }
 }
 impl HostedIrqRootSession {
+    fn resume_parked_import_chain(&mut self, _: Cursor) -> Result<HostedIrqDispatchDrive, nt_status::NtStatus> { panic!("unexpected nested import chain") }
+    fn parked_dma_step_matches(&self, dispatch: Cursor, step: &HostedIrqServiceStep) -> bool { self.parked_root_step_matches(dispatch, step) }
     fn lane(&self, index: usize) -> Result<HostedIrqLaneView, nt_status::NtStatus> {
         self.lanes.get(index).map(|state| state.lane).ok_or(nt_status::NtStatus::INVALID_DEVICE_REQUEST)
     }

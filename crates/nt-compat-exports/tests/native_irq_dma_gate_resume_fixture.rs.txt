@@ -252,6 +252,8 @@ impl Session {
         -> HostedIrqArenaResult { panic!("unexpected graph control") }
     fn class_callback_service(&mut self, _: usize, _: HostedIrqArenaToken, _: HostedIrqServiceCommand)
         -> ClassServiceOutcome { panic!("DMA is distinct from class admission") }
+    fn dma_service_owner_admitted(&self, step: &HostedIrqServiceStep) -> bool { step.lane_index == 0 }
+    fn resume_parked_import_chain(&mut self, _: HostedIrqArenaToken) -> Result<HostedIrqDispatchDrive, nt_status::NtStatus> { panic!("unexpected nested import chain") }
     fn provider_import_service(&mut self, _: HostedIrqServiceStep) -> Result<IrqProviderImportProgress, nt_status::NtStatus> { panic!("unexpected import") }
     fn acknowledge_provider_import(&mut self, _: &HostedIrqServiceStep, _: HostedIrqLaneView, _: HostedIrqArenaResult) -> Result<(), nt_status::NtStatus> { panic!("unexpected import acknowledgment") }
     fn execute_service(&mut self, _: usize, _: HostedIrqArenaToken, _: HostedIrqServiceCommand)

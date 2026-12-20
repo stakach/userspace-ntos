@@ -48,6 +48,7 @@ enum HostedIrqDispatchDrive { Parked, Complete(u64) }
 struct Session { dma_gate_wait: Option<ServiceStep>, deferred_class_step: Option<ServiceStep>, fail: bool }
 impl Session {
     fn lane(&self, _: usize) -> Result<u64, nt_status::NtStatus> { Ok(1) }
+    fn resume_parked_import_chain(&mut self, _: u64) -> Result<HostedIrqDispatchDrive, nt_status::NtStatus> { panic!("unexpected nested import chain") }
     fn continue_service_step(&mut self, step: ServiceStep) -> Result<HostedIrqServiceDrive, nt_status::NtStatus> {
         if self.fail { Err(nt_status::NtStatus(-5)) }
         else { self.dma_gate_wait = Some(step); Ok(HostedIrqServiceDrive::Parked) }

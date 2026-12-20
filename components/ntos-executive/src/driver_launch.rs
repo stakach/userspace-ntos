@@ -63076,7 +63076,7 @@ unsafe fn hosted_irq_cr8_fault_lane(
 
 unsafe fn hosted_irq_lane_is_referenced(lane: &HostedIrqLaneRuntime) -> bool {
     let active_dma_wait = (&*core::ptr::addr_of!(ACTIVE_DMA_GATE_IRQS)).iter().any(|row| {
-        row.scan.leases().iter().any(|held| {
+        row.broker.references_lane(lane.identity) || row.scan.leases().iter().any(|held| {
             held.connection.binding.projection_instance == lane.projection_instance
                 && held.connection.binding.projection_domain == lane.domain
                 && held.connection.lane_generation == lane.identity.lane_generation
