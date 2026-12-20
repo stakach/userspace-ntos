@@ -88,6 +88,7 @@ SERVICE_LOOP_FUNCTIONS = (
     "::<ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions"
     "::{closure#0}>",
     "<ntos_executive::ExecNtHandler>::nt_privilege_check",
+    "ntos_executive::service_sec_image::pending_start_driver_load_redrive_all",
 )
 # A prologue is the first instructions of a function; later stack adjustments are not frames.
 PROLOGUE_LINES = 40
