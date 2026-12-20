@@ -8,6 +8,7 @@ use std::process::Command;
 const MAINT: &str = include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
 const BLOCK: &str = include_str!("../../../components/ntos-executive/src/mounted_native_block.rs");
 const PROGRESS: &str = include_str!("../../../components/ntos-executive/src/nested_root_progress.rs");
+const SPAWN: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
 const EPOCH: &str = include_str!("../../nt-component-suspension/src/queued_callback_continuation.rs");
 
 fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
@@ -39,6 +40,7 @@ fn retry_parent_has_an_independent_root_holder_attempt() {
         "if crate::driver_launch::mounted_native_background_holder_ready() {",
         "\n    NestedRootProgress::Idle");
     let epoch = block(EPOCH, "pub const fn queued_callback_service_epoch_advances(");
+    let wrapper = block(SPAWN, "pub(crate) unsafe fn service_parked_background_holder(");
     let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
     let policy = crates.join("nt-driver-start/src/add_device_root_policy.rs");
     let outer = crates.join("../components/ntos-executive/src/outer_native_io.rs");
@@ -49,9 +51,10 @@ fn retry_parent_has_an_independent_root_holder_attempt() {
          unsafe fn run_pass(nt_handler: Handler, awaiting_connect_child: bool,\n\
             mut add_device_service_steps: usize) -> bool {{\n\
          let reservation = 7; let mut lp = LoopState::default(); let still_parked = nt_handler.exact;\n\
-         let ran_child = false;\n'queued_callback_settlement: loop {{\n{branch}\n\
+         let ran_child = false; let mut add_device_scheduler_attempted = false;\n'queued_callback_settlement: loop {{\n{branch}\n\
          return false;\n}}\n}}\n{CASES}"
-    ).replace("continue 'queued_callback_settlement;", "return true;");
+    ).replace("continue 'queued_callback_settlement;", "return true;")
+        .replace("// ROOT_HOLDER_WRAPPER", wrapper);
     let dir = std::env::temp_dir().join(format!("nt-add-device-batch-holder-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     struct Remove(std::path::PathBuf);
@@ -86,6 +89,7 @@ static RESERVE: AtomicBool = AtomicBool::new(true);
 static ENTERABLE: AtomicBool = AtomicBool::new(true);
 static SECTOR: AtomicBool = AtomicBool::new(false);
 static SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
+static RUNNING_LANE: AtomicBool = AtomicBool::new(false);
 static mut PENDING: Option<()> = None;
 static HOLDER: AtomicU64 = AtomicU64::new(0);
 static SCHEDULER: AtomicU64 = AtomicU64::new(0);
@@ -136,11 +140,26 @@ mod spawn_hosts {
     pub unsafe fn service_parked_provider_progress() -> bool {
         matches!(super::nested_holder_pass(&super::Host), super::NestedRootProgress::Progressed)
     }
-    pub unsafe fn service_parked_background_holder() -> bool { service_parked_provider_progress() }
+    use super::{nested_root_progress, shared_ingress};
+    fn trace_root_progress_stop(_: &()) {}
+    // ROOT_HOLDER_WRAPPER
 }
+mod shared_ingress { pub mod owner { pub mod runtime {
+    pub unsafe fn running_lane() -> Option<()> {
+        crate::RUNNING_LANE.load(crate::Ordering::Relaxed).then_some(())
+    }
+}}}
+mod nested_root_progress {
+    pub(super) struct NestedProgressHost;
+    impl NestedProgressHost { pub(super) fn root() -> Self { Self } }
+    pub(super) enum NestedRootProgress { Progressed, Idle, Stopped(()) }
+    pub(super) unsafe fn nested_background_holder_pass(_: &NestedProgressHost) -> NestedRootProgress {
+        super::nested_holder_pass(&super::Host)
+    }
+}
+use nested_root_progress::NestedRootProgress;
 struct Host;
 enum Stage { NestedBackgroundHolder }
-enum NestedRootProgress { Progressed, Idle, Stopped(()) }
 impl Host {
     fn enter_stage(&self, _: Stage) -> Option<()> { None }
     fn scheduler_work_pending(&self) -> bool { false }
@@ -154,6 +173,7 @@ fn reset() {
     ROUTE.store(true, Ordering::Relaxed); RESERVE.store(true, Ordering::Relaxed);
     ENTERABLE.store(true, Ordering::Relaxed); SECTOR.store(false, Ordering::Relaxed);
     SERVICE_ACTIVE.store(false, Ordering::Relaxed); unsafe { PENDING = None; }
+    RUNNING_LANE.store(false, Ordering::Relaxed);
     HOLDER.store(0, Ordering::Relaxed); SCHEDULER.store(0, Ordering::Relaxed);
     EPOCH_ADVANCE.store(0, Ordering::Relaxed);
 }
@@ -204,6 +224,27 @@ fn foreground_sector_or_unavailable_slot_preserves_existing_priority() {
         assert!(!unsafe { run_pass(retry_parent(true), false, 0) });
         assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
     }
+}
+#[test]
+fn pre_return_native_service_guard_excludes_the_holder_observation() {
+    reset();
+    SERVICE_ACTIVE.store(true, Ordering::Relaxed);
+    assert!(!unsafe { background_holder_ready() });
+    assert!(!unsafe { run_pass(retry_parent(true), false, 0) });
+    assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
+}
+#[test]
+fn running_lane_keeps_its_own_exact_continuation() {
+    reset();
+    RUNNING_LANE.store(true, Ordering::Relaxed);
+    assert!(unsafe { background_holder_ready() });
+    assert!(!unsafe { run_pass(retry_parent(true), false, 0) });
+    assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
+    assert_eq!(SCHEDULER.load(Ordering::Relaxed), 0);
+    assert_eq!(EPOCH_ADVANCE.load(Ordering::Relaxed), 0);
+    RUNNING_LANE.store(false, Ordering::Relaxed);
+    assert!(unsafe { run_pass(retry_parent(true), false, 0) });
+    assert_eq!(HOLDER.load(Ordering::Relaxed), 1);
 }
 #[test]
 fn exhausted_root_service_budget_does_not_reenter() {

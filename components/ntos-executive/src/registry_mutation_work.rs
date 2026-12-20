@@ -1228,6 +1228,9 @@ fn finish_provider_retry_receipt(
                 writable_fs::snapshot_storage::print_quiesce_header_owner();
             } else {
                 writable_fs::system_wal_batch_native::print_quiesce_owner();
+                if work.persistence.last_admit_boundary == PersistenceAdmitBoundary::BatchHoldsReserve {
+                    crate::driver_launch::print_mounted_batch_holder_gate(work.id);
+                }
             }
         }
     }

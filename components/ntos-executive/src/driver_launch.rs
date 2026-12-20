@@ -47252,6 +47252,10 @@ pub(crate) unsafe fn run_pending_ordinary_callbacks() -> Result<usize, nt_status
     hosted_driver_reinitialization::run_pending_ordinary_callbacks()
 }
 
+pub(crate) unsafe fn print_mounted_batch_holder_gate(work_id: u64) {
+    mounted_native_block::print_batch_holder_gate(work_id);
+}
+
 pub(crate) fn print_mounted_native_block_quiesce_snapshot() {
     mounted_native_block::print_quiesce_snapshot();
 }

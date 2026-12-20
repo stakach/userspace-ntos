@@ -448,6 +448,7 @@ pub(super) unsafe fn maintain(
     // The sealed child step is deposited before any subsequent batch borrow.
     let mut root_event_consumed = rescan;
     let mut add_device_service_steps = 0;
+    let mut add_device_scheduler_attempted = false;
     if !root_event_consumed && parked_turn_snapshot().queued_callback_exclusive
         && (badge_has_delay_timer(lp.msg.badge) || hosted_irq_lines_from_badge(lp.msg.badge) != 0)
     {
@@ -976,11 +977,29 @@ pub(super) unsafe fn maintain(
                     && crate::spawn_hosts::service_parked_provider_progress();
                 let worked = provider_progress || sample.is_some_and(|sample| !sample.is_empty());
                 let advanced = nt_component_suspension::queued_callback_service_epoch_advances(
-                    sample.is_some(), false, worked, add_device_service_steps == 0,
+                    sample.is_some(), false, worked, !add_device_scheduler_attempted,
                 );
+                add_device_scheduler_attempted = true;
                 add_device_service_steps += 1;
                 if advanced {
                     crate::driver_launch::note_root_scheduler_service();
+                    continue 'queued_callback_settlement;
+                }
+            }
+        }
+        // A member can retain its own RetryParent receive without owing scheduler
+        // service. Its parked turn still excludes the ordinary storage owner.
+        if still_parked && !awaiting_connect_child && matches!(add_device_decision,
+            Some((nt_driver_start::ParkedAddDeviceDisposition::RetryParent, _)))
+            && crate::driver_launch::mounted_native_background_holder_ready()
+        {
+            if add_device_service_steps == 8 {
+                lp.ingress.parked_turns.note_budget_remaining();
+            } else {
+                add_device_service_steps += 1;
+                // Only the independently authenticated reserve holder may progress.
+                // This pass does not pay a member's scheduler debt or replay its parent.
+                if crate::spawn_hosts::service_parked_background_holder() {
                     continue 'queued_callback_settlement;
                 }
             }

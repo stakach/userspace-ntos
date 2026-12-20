@@ -933,7 +933,7 @@ fn batch_timer_slot_available() -> bool {
 }
 
 fn batch_timer_available() -> bool {
-    batch_timer_slot_available() && !SERVICE_ACTIVE.load(Ordering::Acquire)
+    !SERVICE_ACTIVE.load(Ordering::Acquire) && batch_timer_slot_available()
 }
 
 pub(super) fn publish_wake(now_100ns: u64) {
@@ -1300,7 +1300,10 @@ fn pending_is_background() -> bool {
 /// left for the outer owner (and the nested yield it drives), and a foreground command already
 /// entered is settled by its own owner.
 pub(super) unsafe fn background_holder_ready() -> bool {
-    if native_disk_relation::native_storage_route().is_none()
+    // A nested registry wait can run inside native dispatch or completion IPC.
+    // That service guard already owns its slot; do not borrow PENDING across it.
+    if SERVICE_ACTIVE.load(Ordering::Acquire)
+        || native_disk_relation::native_storage_route().is_none()
         || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve()
     {
         return false;
@@ -1356,6 +1359,45 @@ pub(super) fn print_background_holder_census() {
         print_u64(counter.load(Ordering::Relaxed));
     }
     print_str(b"\n");
+}
+
+/// Read-only sampled refusal evidence. When the native service is executing, its own
+/// stack may hold the physical slot mutably; only the existing atomic receipt is safe.
+#[cold]
+#[inline(never)]
+pub(super) unsafe fn print_batch_holder_gate(work_id: u64) {
+    use crate::outer_native_io::{background_holder_step, BackgroundHolderStep};
+    let active = SERVICE_ACTIVE.load(Ordering::Acquire);
+    let irp = NATIVE_PENDING_IRP.load(Ordering::Acquire);
+    let route = native_disk_relation::native_storage_route();
+    let sector = crate::mounted_volume::mounted_sector_claimable();
+    let sector_label = match sector { Some(true) => "yes", Some(false) => "no", None => "unknown" };
+    let (present, kind, ticket, background, terminal) = if !active {
+        let pending = (&*core::ptr::addr_of!(PENDING)).as_ref();
+        (pending.is_some(), pending.map_or(u64::MAX, |row| row.claim.census_kind() as u64),
+            pending.map_or(0, |row| row.ticket.sequence), pending_is_background(),
+            pending.is_some_and(|row| row.terminal.is_some()))
+    } else {
+        (irp != 0, u64::MAX, 0, false, false)
+    };
+    let step = if active { "guard-active" }
+        else if route.is_none() || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve() { "unavailable" }
+        else { match background_holder_step(present, background, sector == Some(true),
+            crate::writable_fs::native_snapshot_io::background_outer_io_queued()) {
+                BackgroundHolderStep::None => "none",
+                BackgroundHolderStep::Settle => "settle",
+                BackgroundHolderStep::Enter => "enter",
+            }
+        };
+    crate::serial_records::print_exact_line(format_args!(
+        "[registry-batch-holder] id={} guard={} route/mount/pdo/gen={}/{}/{}/{} sector={} pending-known/irp/source/kind/ticket/terminal={}/{}/{}/{}/{}/{} step={} guard-busy/step-none/claim-miss/dispatch-zero={}/{}/{}/{}",
+        work_id, u64::from(active), u64::from(route.is_some()),
+        route.map_or(0, |row| row.mount.value()), route.map_or(0, |row| row.scsi.pdo.raw()),
+        route.map_or(0, |row| row.scsi.relation_generation), sector_label,
+        u64::from(!active), irp, NATIVE_PENDING_SOURCE.load(Ordering::Relaxed), kind, ticket,
+        u64::from(terminal), step, HOLDER_GUARD_BUSY.load(Ordering::Relaxed),
+        HOLDER_STEP_NONE.load(Ordering::Relaxed), HOLDER_CLAIM_MISS.load(Ordering::Relaxed),
+        HOLDER_DISPATCH_ZERO.load(Ordering::Relaxed)));
 }
 
 pub(super) unsafe fn service_background_holder() -> usize {
