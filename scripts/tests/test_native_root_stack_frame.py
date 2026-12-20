@@ -106,12 +106,13 @@ class NativeImageFrameBudgetTests(unittest.TestCase):
         frames = {"run_ordinary_gui_copyout": 233_544, "rest_of_top_16": 2_603_072 - 233_544}
         self.assertEqual(len(check_image_budget(frames)), 2)
 
-    def test_the_step3_image_fails_the_ratcheted_sum(self):
+    def test_the_step3_image_fails_both_ratcheted_budgets(self):
         # RED: the #703 step 3 image kept its largest frame but summed 1,304,800 bytes.
         rest = [80_428] * 14 + [1_304_800 - 98_376 - 14 * 80_428]
         frames = {"nt_privilege_check": 98_376} | {f"top_{i}": size for i, size in enumerate(rest)}
         failures = check_image_budget(frames)
-        self.assertEqual(len(failures), 1)
+        self.assertEqual(len(failures), 2)
+        self.assertGreater(98_376, MAX_IMAGE_FRAME_BYTES)
         self.assertGreater(1_304_800, TOP_FRAMES_SUM_BYTES)
 
     def test_a_new_large_frame_entering_the_top_fails_the_sum(self):
