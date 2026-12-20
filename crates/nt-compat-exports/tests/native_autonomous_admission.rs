@@ -41,7 +41,8 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
         &format!("nt_types={}", types.display()), "-o", suspension.to_str().unwrap()],
         &crates.join("nt-component-suspension/src/lib.rs"));
     let runtime = ["pub(crate) unsafe fn admit(", "pub(crate) unsafe fn next_message(",
-        "pub(crate) unsafe fn next_autonomous(", "pub(crate) unsafe fn service_autonomous(",
+        "pub(crate) unsafe fn note_autonomous_attempt(", "pub(crate) unsafe fn next_autonomous(",
+        "pub(crate) unsafe fn service_autonomous(",
         "pub(crate) unsafe fn dispatch(", "pub(crate) unsafe fn current_reply(",
         "pub(crate) unsafe fn running_lane(",
         "pub(crate) unsafe fn local_admission_readiness(", "pub(crate) unsafe fn ready_for_admission("]
@@ -52,7 +53,8 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
         "pub(crate) unsafe fn autonomous_acknowledged_wait_identity("]
         .map(|marker| body(SERVICES, marker)).join("\n");
     let pump = body(PUMP, "pub(super) unsafe fn service_autonomous(");
-    let source = format!("{SUPPORT}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n{runtime}\n{services} }}\nmod pump {{ use super::*; {pump} }}\n{CASES}");
+    let cursor = RUNTIME.lines().find(|line| line.starts_with("static mut LAST_AUTONOMOUS_ATTEMPT:")).unwrap();
+    let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n{runtime}\n{services} }}\nmod pump {{ use super::*; {pump} }}\n{CASES}");
     let input = dir.join("fixture.rs");
     let binary = dir.join("fixture-tests");
     std::fs::write(&input, source).unwrap();
@@ -262,6 +264,7 @@ unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
     LANES = Some(Lanes::new(3, 4));
     NATIVE_PEERS = Vec::new(); WAITS = Vec::new(); TERMINATIONS=0; PUMP_ENTRIES=0; RESTORES=0; PARKS=0; ENTERED_FAILURE=false;
     REFUSED_ADMISSION = None; ADMISSION_ATTEMPTS = Vec::new(); ADMISSION_REFUSALS = Vec::new();
+    LAST_AUTONOMOUS_ATTEMPT = None;
     let blocked = stage_route(10, 30);
     let other = stage_route(11, 31);
     for reply in [41,42,43] {
@@ -366,6 +369,25 @@ fn physically_refused_first_idle_peer_does_not_starve_second_ready_peer() { unsa
     assert_parent(&s);
     assert_eq!(lanes().phase(blocked_lane), Ok(LanePhase::Idle));
     assert!(runtime::next_message(s.blocked).unwrap().is_none());
+} }
+#[test]
+fn removed_last_attempt_falls_back_without_changing_the_retained_peer() { unsafe {
+    let s = scenario(true, true);
+    // The direct (off-member) pump records the same exact cursor as the root adapter.
+    assert!(pump::service_autonomous(s.other).unwrap());
+    assert_eq!(LAST_AUTONOMOUS_ATTEMPT, Some(s.other));
+    assert!(runtime::next_message(s.other).unwrap().is_none());
+    assert_parent(&s);
+    // Model only the peer-list removal after terminal retirement; no pending Call is removed.
+    (&mut *core::ptr::addr_of_mut!(NATIVE_PEERS)).retain(|row| row.route != Some(s.other));
+    assert_eq!(runtime::next_autonomous().unwrap(), Some(s.blocked));
+    assert_eq!(runtime::next_autonomous().unwrap(), Some(s.blocked), "selection is read-only");
+    assert_eq!(LAST_AUTONOMOUS_ATTEMPT, Some(s.other));
+    assert_preserved(&s);
+    assert!(runtime::service_autonomous().unwrap());
+    assert_eq!(LAST_AUTONOMOUS_ATTEMPT, Some(s.blocked));
+    assert_eq!((PUMP_ENTRIES, TERMINATIONS, PARKS, RESTORES), (2,0,2,2));
+    assert_parent(&s);
 } }
 #[test]
 fn busy_only_is_not_progress_or_root_spin() { unsafe {

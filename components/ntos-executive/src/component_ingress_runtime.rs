@@ -259,6 +259,8 @@ pub(crate) fn lane_receives() -> u64 {
     LANE_RECEIVES.load(core::sync::atomic::Ordering::Relaxed)
 }
 static mut NATIVE_PEERS: Vec<NativePeer> = Vec::new();
+// Root-serialized scheduling cursor only; the exact route includes its generation.
+static mut LAST_AUTONOMOUS_ATTEMPT: Option<PeerRoute> = None;
 static mut INITIAL_REPLIES: Vec<Option<ComponentIngress<ReceivedMessage>>> = Vec::new();
 
 #[derive(Clone, Copy, Debug)]
@@ -1413,8 +1415,20 @@ pub(crate) unsafe fn stored_current_message(route: PeerRoute) -> Result<Received
         .map_err(|_| Error::Receive)
 }
 
+/// Record the candidate once its service attempt begins. Certified refusals must also
+/// advance the selection cursor so another locally eligible peer can be tried.
+pub(crate) unsafe fn note_autonomous_attempt(route: PeerRoute) {
+    LAST_AUTONOMOUS_ATTEMPT = Some(route);
+}
+
 pub(crate) unsafe fn next_autonomous() -> Result<Option<PeerRoute>, Error> {
-    for row in &*core::ptr::addr_of!(NATIVE_PEERS) {
+    let peers = &*core::ptr::addr_of!(NATIVE_PEERS);
+    let start = LAST_AUTONOMOUS_ATTEMPT
+        .and_then(|route| peers.iter().position(|row| row.route == Some(route)))
+        .map_or(0, |index| index + 1);
+    // Keep this observation read-only. A retired route falls back to the start, and a
+    // surviving sole peer is still eligible on its next service turn.
+    for row in peers[start..].iter().chain(&peers[..start]) {
         if row.quarantined || !row.admission_fence.allows_admission()
             || !matches!(row.physical.kind, PhysicalSourceKind::SystemThread { .. })
         {

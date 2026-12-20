@@ -1900,6 +1900,7 @@ pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, runtim
     if runtime::running_lane() == Some(route.identity().lane) {
         return Ok(false);
     }
+    runtime::note_autonomous_attempt(route);
     let mut parent = runtime::nested::park_current()?;
     let serviced = (|| {
         let resumed = match runtime::autonomous_acknowledged_wait_identity(route)? {
