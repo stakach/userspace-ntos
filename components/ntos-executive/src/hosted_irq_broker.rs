@@ -1208,6 +1208,7 @@ impl HostedIrqRootSession {
 
     unsafe fn provider_dispatch_command(
         &self,
+        kind: nt_hosted_runtime::HostedIrqDispatchKind,
         source_lane_index: usize,
         work_id: u64,
         routine: u64,
@@ -1221,7 +1222,7 @@ impl HostedIrqRootSession {
             .current_irql(source_lane.identity)
             .map_err(arena_status)?;
         Ok(nt_hosted_runtime::HostedIrqDispatchCommand {
-            kind: nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback,
+            kind,
             work_id,
             routine,
             object: 0,
@@ -1246,7 +1247,10 @@ impl HostedIrqRootSession {
     ) -> Result<u64, nt_status::NtStatus> {
         let target_lane = self.lane(target.lane_index)?;
         let transaction = self.lanes[target.lane_index].transaction;
-        let command = self.provider_dispatch_command(source_lane_index, work_id, routine, grant, arguments)?;
+        let command = self.provider_dispatch_command(
+            nt_hosted_runtime::HostedIrqDispatchKind::ProviderCallback,
+            source_lane_index, work_id, routine, grant, arguments,
+        )?;
         self.call_frames
             .try_reserve(1)
             .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
@@ -1406,6 +1410,7 @@ impl HostedIrqRootSession {
             return Ok(completed(fatal_service_result(STATUS_INVALID_DEVICE_REQUEST)));
         };
         let dispatch_command = match self.provider_dispatch_command(
+            nt_hosted_runtime::HostedIrqDispatchKind::ProviderImport,
             lane_index, command.service_id, routine, dependency.provider_grant, prepared.tail.args,
         ) {
             Ok(command) => command,
@@ -1652,7 +1657,7 @@ impl HostedIrqRootSession {
                 let lane = source.lane;
                 let arena = lane.arena();
                 if arena.dispatch[parent.depth as usize].running_kind(&arena.control, lane.identity, parent)
-                    != Ok(Kind::ProviderCallback)
+                    != Ok(Kind::ProviderImport)
                 { return false; }
             }
             parent = frame.dispatch;
@@ -1675,7 +1680,7 @@ impl HostedIrqRootSession {
             && leaf.command.authority_cookie == 0 && leaf.command.argument_count == 4
             && leaf.command.arguments[4..].iter().all(|argument| *argument == 0)
             && Self::import_dma_gate_adapter_live(lane, leaf.command)
-            && arena.dispatch[parent.depth as usize].running_kind(&arena.control, lane.identity, parent) == Ok(Kind::ProviderCallback)
+            && arena.dispatch[parent.depth as usize].running_kind(&arena.control, lane.identity, parent) == Ok(Kind::ProviderImport)
             && arena.service[service.depth as usize].root_running_command(&arena.control, lane.identity, service) == Ok(leaf.command)
     }
 

@@ -203,6 +203,7 @@ static REFUSE_FINISH: AtomicBool = AtomicBool::new(false);
 static REFUSE_TRANSPORT: AtomicBool = AtomicBool::new(false);
 static CHANGED_TARGET: AtomicBool = AtomicBool::new(false);
 static CHANGED_SOURCE: AtomicBool = AtomicBool::new(false);
+static FOREIGN_DISPATCH_KIND: AtomicBool = AtomicBool::new(false);
 static REFUSE_SUSPEND: AtomicBool = AtomicBool::new(false);
 static FENCED: AtomicU64 = AtomicU64::new(0);
 static REBINDS: AtomicU64 = AtomicU64::new(0);
@@ -213,7 +214,7 @@ static LEAF_TERMINALS: AtomicU64 = AtomicU64::new(0);
 static ROOT_ACK: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HostedIrqDispatchKind { ProviderCallback, DeferredProcedure, InterruptService }
+pub enum HostedIrqDispatchKind { ProviderCallback, ProviderImport, DeferredProcedure, InterruptService }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct HostedIrqDispatchCommand {
     kind: HostedIrqDispatchKind, work_id: u64, routine: u64, object: u64, context: u64,
@@ -344,13 +345,15 @@ impl DispatchPage {
         Ok(())
     }
     fn running_kind(&self, _: &Control, identity: HostedIrqLaneIdentity, token: HostedIrqArenaToken) -> Result<HostedIrqDispatchKind, nt_status::NtStatus> {
-        if (identity, token) == (TARGET_ID, TARGET_DISPATCH) { return Ok(HostedIrqDispatchKind::ProviderCallback); }
+        if (identity, token) == (TARGET_ID, TARGET_DISPATCH) {
+            return Ok(if FOREIGN_DISPATCH_KIND.load(Ordering::SeqCst) { HostedIrqDispatchKind::ProviderCallback } else { HostedIrqDispatchKind::ProviderImport });
+        }
         assert_eq!((identity, token), (SOURCE_ID, SOURCE_DISPATCH)); Ok(HostedIrqDispatchKind::DeferredProcedure)
     }
     fn root_publish(&self, _: &Control, identity: HostedIrqLaneIdentity, transaction: HostedIrqTransaction,
         depth: u8, command: HostedIrqDispatchCommand) -> Result<HostedIrqArenaToken, nt_status::NtStatus> {
         assert_eq!((identity, transaction, depth), (TARGET_ID, TARGET_TX, 0));
-        assert_eq!((command.kind, command.work_id, command.routine, command.grant), (HostedIrqDispatchKind::ProviderCallback, RVA, ROUTINE, TARGET_GRANT));
+        assert_eq!((command.kind, command.work_id, command.routine, command.grant), (HostedIrqDispatchKind::ProviderImport, RVA, ROUTINE, TARGET_GRANT));
         assert_eq!(command.arguments, COMMAND.arguments);
         assert_eq!(command.argument_count, HOSTED_IRQ_ARENA_ARGUMENT_CAP as u8);
         // Actual session insertion and both dependency dispatch leases must precede publication.
@@ -395,11 +398,27 @@ impl Session {
         DRIVEN.fetch_add(1, Ordering::SeqCst);
         if REFUSE_TRANSPORT.load(Ordering::SeqCst) { return Err(nt_status::NtStatus::DEVICE_BUSY); }
         if PARK.load(Ordering::SeqCst) {
-            LEAF_EPOCH.store(HOSTED_DMA_ALLOCATION_GATE.release_epoch(), Ordering::SeqCst);
-            let cursor = HostedIrqServiceCursor::new(TARGET_ID, TARGET_TX, TARGET_DISPATCH, TARGET_SERVICE).unwrap();
-            self.lanes[index].parked_services.push(TARGET_SERVICE);
-            self.dma_gate_wait = Some(HostedIrqServiceStep { lane_index: index, cursor, route: TARGET_ROUTE, reply: TARGET_REPLY, command: leaf_command() });
-            Ok(HostedIrqDispatchDrive::Parked)
+            // The physical effect sink represents a worker that actually observed Busy.
+            // Reuse the test's retained gate holder when supplied; otherwise hold it for
+            // the initial service and release only after that service has parked.
+            let physical_hold = match HOSTED_DMA_ALLOCATION_GATE.try_acquire(AllocationOwnerStamp {
+                stack_page: 0x2000, source_line: 42,
+            }) {
+                Ok(hold) => Some(hold),
+                Err(allocation_gate::AllocationGateError::Busy { .. }) => None,
+                Err(error) => panic!("invalid fixture gate owner: {error:?}"),
+            };
+            let epoch = HOSTED_DMA_ALLOCATION_GATE.release_epoch();
+            assert!(!HOSTED_DMA_ALLOCATION_GATE.release_observed_since(epoch));
+            LEAF_EPOCH.store(epoch, Ordering::SeqCst);
+            // Enter the exact leaf through native service admission after this physical
+            // effect sink observed the published target dispatch token.
+            let service = self.service_and_resume(index, token, TARGET_SERVICE)?;
+            drop(physical_hold);
+            match service {
+                HostedIrqServiceDrive::Parked => Ok(HostedIrqDispatchDrive::Parked),
+                HostedIrqServiceDrive::Message(_) => panic!("no gate release was observed"),
+            }
         }
         else { ACKED.store(true, Ordering::SeqCst); Ok(HostedIrqDispatchDrive::Complete(service_result(STATUS_SUCCESS, Some(97)))) }
     }
@@ -671,6 +690,7 @@ unsafe fn setup(park: bool) -> (Session, HostedIrqServiceStep) {
     REFUSE_PREPARE.store(false, Ordering::SeqCst); REFUSE_PUBLISH.store(false, Ordering::SeqCst);
     REFUSE_FINISH.store(false, Ordering::SeqCst); REFUSE_TRANSPORT.store(false, Ordering::SeqCst);
     CHANGED_TARGET.store(false, Ordering::SeqCst); CHANGED_SOURCE.store(false, Ordering::SeqCst);
+    FOREIGN_DISPATCH_KIND.store(false, Ordering::SeqCst);
     REFUSE_SUSPEND.store(false, Ordering::SeqCst); FENCED.store(0, Ordering::SeqCst);
     PARK.store(park, Ordering::SeqCst);
     let cursor = HostedIrqServiceCursor::new(SOURCE_ID, SOURCE_TX, SOURCE_DISPATCH, SOURCE_SERVICE).unwrap();
@@ -897,6 +917,20 @@ fn retained_irq_session_excludes_child_lane_generation_from_retirement() {
         assert!(parked.references_lane(SOURCE_ID));
         assert!(parked.references_lane(TARGET_ID));
         assert!(!parked.references_lane(HostedIrqLaneIdentity { lane_generation: TARGET_ID.lane_generation + 1, ..TARGET_ID }));
+    }
+}
+
+#[test]
+fn provider_callback_kind_cannot_retain_a_nested_dma_gate_leaf() {
+    unsafe {
+        let (mut session, step) = setup(true);
+        assert!(matches!(session.provider_import_service(step), Ok(IrqProviderImportProgress::Parked)));
+        FOREIGN_DISPATCH_KIND.store(true, Ordering::SeqCst);
+        assert!(settle_dpc_dispatch(session, ACTIVATION, SOURCE_DISPATCH,
+            Ok(HostedIrqDispatchDrive::Parked), None).is_err());
+        assert!(ACTIVE_DMA_GATE_DPCS.is_empty());
+        assert_eq!(QUARANTINED.len(), 1);
+        assert_eq!(DEPENDENCIES[0].in_flight, 2);
     }
 }
 
