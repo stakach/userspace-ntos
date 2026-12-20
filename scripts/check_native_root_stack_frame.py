@@ -32,14 +32,17 @@ MAX_FRAME_BYTES = 8192
 # frames: largest 98,376 bytes (nt_privilege_check), top 16 together 1,304,800 bytes. Step 4
 # moved a prepared thread spawn's committed-range table to the heap and stopped moving the
 # acknowledged kernel job recipient through its readiness result: top 16 together 1,209,408.
+# Step 5 replaced privilege-check capture scratch with fallible count-sized allocations:
+# nt_privilege_check is 120 bytes, largest 87,368 bytes (pending_start_driver_load_redrive_all),
+# and top 16 together 1,094,048 bytes.
 #
 # The ratchet is "measured + margin": each budget is the last measured value plus a fixed
 # margin for compiler drift across the nightly toolchains we track, not for new stack
 # scratch. The margin is 8 KiB on the largest frame and 4 pages on the top-16 sum. When a
 # step moves large frames off the stack, update the measured values; keep the margins.
 TOP_FRAMES = 16
-MEASURED_LARGEST_FRAME_BYTES = 98_376
-MEASURED_TOP_FRAMES_SUM_BYTES = 1_209_408
+MEASURED_LARGEST_FRAME_BYTES = 87_368
+MEASURED_TOP_FRAMES_SUM_BYTES = 1_094_048
 LARGEST_FRAME_MARGIN_BYTES = 8 * 1024
 TOP_FRAMES_SUM_MARGIN_BYTES = 4 * 4096
 MAX_IMAGE_FRAME_BYTES = MEASURED_LARGEST_FRAME_BYTES + LARGEST_FRAME_MARGIN_BYTES
