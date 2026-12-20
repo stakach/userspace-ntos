@@ -282,21 +282,10 @@ unsafe fn trace_mouse_class_records(
         if sequence >= TRACE_LIMIT {
             break;
         }
-        print_str(b"[mouse-class-record] sequence=");
-        print_u64(sequence + 1);
-        print_str(b" buttons=");
-        print_hex(buttons as u32);
-        print_str(b" last-x=");
-        print_hex(last_x);
-        print_str(b" last-y=");
-        print_hex(last_y);
-        print_str(b" index=");
-        print_u64(index as u64);
-        print_str(b" batch=");
-        print_u64((bytes / RECORD_BYTES) as u64);
-        print_str(b" consumed=");
-        print_u64(consumed as u64);
-        print_str(b"\n");
+        crate::serial_records::print_exact_line(format_args!(
+            "[mouse-class-record] sequence={} buttons=0x{:08x} last-x=0x{last_x:08x} last-y=0x{last_y:08x} index={index} batch={} consumed={consumed}",
+            sequence + 1, buttons as u32, bytes / RECORD_BYTES,
+        ));
     }
 }
 

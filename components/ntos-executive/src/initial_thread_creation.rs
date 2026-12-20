@@ -1179,13 +1179,9 @@ impl ExecNtHandler {
 }
 
 fn trace_created(lifetime: nt_process::ThreadLifetime, create_suspended: bool) {
-    print_str(b"[initial-thread-created] pid=");
-    print_u64(u64::from(lifetime.process_id()));
-    print_str(b" tid=");
-    print_u64(u64::from(lifetime.thread_id()));
-    print_str(b" thread-generation=");
-    print_u64(lifetime.generation());
-    print_str(b" suspended=");
-    print_u64(create_suspended as u64);
-    print_str(b"\n");
+    crate::serial_records::print_exact_line(format_args!(
+        "[initial-thread-created] pid={} tid={} thread-generation={} suspended={}",
+        u64::from(lifetime.process_id()), u64::from(lifetime.thread_id()),
+        lifetime.generation(), u64::from(create_suspended),
+    ));
 }
