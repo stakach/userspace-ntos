@@ -139,6 +139,14 @@ impl HostedDeviceDispatchContextGuard {
         assert!(shared == 0x2000 || shared == 0x4000); Ok(())
     }
 }
+fn hosted_port_projection_owner(_: u64) -> Option<()> {
+    panic!("a successful resource projection cannot query an uncertain CNode")
+}
+mod hosted_port_projection {
+    pub(super) fn retirement_allowed(_: u64, _: ()) -> bool {
+        panic!("a successful resource projection cannot own an uncertain CNode")
+    }
+}
 unsafe fn project_provider_resource_state(binding: HostedDeviceBinding, source: u64, target: u64, cnode: u64) -> Result<(), i32> {
     assert_eq!(binding, RESOURCE_BINDING); assert_eq!((source, target, cnode), (0x2000, 0x4000, 5));
     PROJECTS += 1;

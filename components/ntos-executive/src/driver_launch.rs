@@ -36085,6 +36085,16 @@ unsafe fn prepare_hosted_provider_export(
                 b"resource",
             );
             abort_provider_export_marshal_before_dispatch(&marshal_state);
+            if irq_resources.is_some()
+                && hosted_port_projection_owner(provider_cnode).is_none_or(|owner| {
+                    !hosted_port_projection::retirement_allowed(provider_cnode, owner)
+                })
+            {
+                // A provider child has not entered, but a failed native port-cap
+                // delete/copy may still own the exact target CNode. Preserve the
+                // broker's target transaction and authority lease until reconciled.
+                return Err(ProviderExportService::Fenced);
+            }
             return Err(ProviderExportService::Replied(hosted_provider_export_failure(status)));
         }
     } else if marshal_state.resource_projection_required {

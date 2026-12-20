@@ -279,6 +279,14 @@ fn hosted_provider_export_failure(status: i32) -> u64 { status as u32 as u64 }
 mod hosted_dxg_registration { pub mod vidpn {
     pub fn retain_uncertain_method(_: &super::super::ProviderMarshalState) { panic!("unexpected VidPn state"); }
 }}
+fn hosted_port_projection_owner(_: u64) -> Option<()> {
+    panic!("a successful resource projection cannot query an uncertain CNode")
+}
+mod hosted_port_projection {
+    pub(super) fn retirement_allowed(_: u64, _: ()) -> bool {
+        panic!("a successful resource projection cannot own an uncertain CNode")
+    }
+}
 fn project_provider_resource_state(binding: HostedDeviceBinding, source: u64, target: u64, cnode: u64) -> Result<(), i32> {
     assert_eq!((binding, source, target, cnode), (BINDING, 0x3000, 0x4000, 80));
     unsafe { assert_live_owners(); }
