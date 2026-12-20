@@ -152,7 +152,7 @@ fn retained_file_lifecycle_refusal_has_a_root_timer_and_outer_pump_demand() {
         "../../../components/ntos-executive/src/hosted_file_lifecycle_owners.rs"
     );
     let driver = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
-    let deadline = lifecycle.split("fn retry_deadline(").nth(1).unwrap()
+    let deadline = lifecycle.split("fn retry_candidate(").nth(1).unwrap()
         .split("fn retry_wake_due(").next().unwrap();
     let due = lifecycle.split("fn retry_wake_due(").nth(1).unwrap()
         .split("fn route_live(").next().unwrap();
@@ -183,7 +183,8 @@ fn retained_file_lifecycle_refusal_has_a_root_timer_and_outer_pump_demand() {
     assert!(deadline.contains("row.payload.is_some()")
         && deadline.contains("row.retry_after != 0")
         && deadline.contains("RETRY_READY.load")
-        && deadline.contains(".min()"),
+        && deadline.contains(".min_by_key(|(_, row)| row.retry_after)")
+        && deadline.contains("retry_candidate(rows()).map(|(_, row)| row.retry_after)"),
         "the earliest retained refusal must define the lifecycle timer deadline");
     assert!(due.contains("deadline <= now")
         && due.contains("RETRY_READY.store(true")
