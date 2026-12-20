@@ -41,11 +41,14 @@ fn ordered(body: &str, steps: &[&str]) {
 
 #[test]
 fn the_pass_runs_every_root_global_step_in_order() {
-    let pass = body_of(PASS, "pub(super) unsafe fn nested_root_progress_pass(");
-    ordered(pass, &SERVICES);
+    let root_pass = body_of(PASS, "pub(super) unsafe fn nested_root_progress_pass(");
+    assert!(root_pass.trim_end().ends_with("nested_background_holder_pass(host)"));
+    let holder = body_of(PASS, "pub(super) unsafe fn nested_background_holder_pass(");
+    let pass = format!("{root_pass}\n{holder}");
+    ordered(&pass, &SERVICES);
     // Each step keeps its readiness predicate ahead of its service call.
     ordered(
-        pass,
+        &pass,
         &[
             "crate::writable_fs::system_wal_fold_ack_pending()",
             "redrive_retained_system_wal_fold_after_native_completion(",

@@ -107,7 +107,6 @@ unsafe fn note_committed(context: &mut HostedContext<'_>, change: Option<(String
             if queue.try_reserve(1).is_ok() {
                 queue.push((path, change));
                 COMMITTED_CHANGES_READY.store(true, Ordering::Release);
-                NEXT.store(monotonic_time_100ns(), Ordering::Release);
             }
         }
     }
@@ -130,7 +129,6 @@ pub(crate) unsafe fn queue_path_committed_change(path: &str, change: CommittedCh
     if queue.try_reserve(1).is_ok() {
         queue.push((physical, change));
         COMMITTED_CHANGES_READY.store(true, Ordering::Release);
-        NEXT.store(monotonic_time_100ns(), Ordering::Release);
     }
 }
 
@@ -1230,6 +1228,9 @@ fn finish_provider_retry_receipt(
                 writable_fs::snapshot_storage::print_quiesce_header_owner();
             } else {
                 writable_fs::system_wal_batch_native::print_quiesce_owner();
+                if work.persistence.last_admit_boundary == PersistenceAdmitBoundary::BatchHoldsReserve {
+                    crate::driver_launch::print_mounted_batch_holder_gate(work.id);
+                }
             }
         }
     }
@@ -1869,9 +1870,15 @@ fn has_matching(predicate: impl Fn(ProviderLogicalCaller) -> bool) -> bool {
     }
 }
 
+/// Committed notifications are ordinary handler work, not provider mutation retries.
+/// They survive bootstrap and parked provider turns until the live handler can report them.
+pub(crate) fn committed_reports_pending() -> bool {
+    COMMITTED_CHANGES_READY.load(Ordering::Acquire)
+}
+
 pub(crate) fn next_deadline() -> Option<u64> {
-    let work = (PENDING.load(Ordering::Acquire) != 0
-        || COMMITTED_CHANGES_READY.load(Ordering::Acquire)).then(|| NEXT.load(Ordering::Acquire));
+    let work = (PENDING.load(Ordering::Acquire) != 0 && !ACTIVE.load(Ordering::Acquire))
+        .then(|| NEXT.load(Ordering::Acquire));
     let service = unsafe {
         spawn_hosts::shared_ingress::owner::runtime::retained_service_resume_next_deadline()
     };

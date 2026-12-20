@@ -3215,6 +3215,27 @@ pub(crate) unsafe fn service_parked_provider_progress() -> bool {
     }
 }
 
+/// A parked RetryParent can retain an independent reserve holder without owing the member
+/// scheduler service. Use the same exact bracket and report only actual holder progress.
+pub(crate) unsafe fn service_parked_background_holder() -> bool {
+    // A running lane has its own exact continuation, including ownership of a
+    // refused nested restore. The running-lane gate drives it before Receive.
+    // With no lane running, the common bracket has no parent ticket to transfer.
+    if shared_ingress::owner::runtime::running_lane().is_some() {
+        return false;
+    }
+    match nested_root_progress::nested_background_holder_pass(
+        &nested_root_progress::NestedProgressHost::root(),
+    ) {
+        nested_root_progress::NestedRootProgress::Progressed => true,
+        nested_root_progress::NestedRootProgress::Idle => false,
+        nested_root_progress::NestedRootProgress::Stopped(stop) => {
+            trace_root_progress_stop(&stop);
+            false
+        }
+    }
+}
+
 /// Bounded evidence that a driver-turn member's pump reached an idle receive with no yield of
 /// its own to return the receive to its owner (#382 T3 C'): its park refused it before any
 /// post or Reply. The first eight, then powers of two.

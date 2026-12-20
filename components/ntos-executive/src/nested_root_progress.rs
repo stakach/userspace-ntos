@@ -204,6 +204,14 @@ pub(super) unsafe fn nested_root_progress_pass(
         };
         if serviced != 0 { return NestedRootProgress::Progressed; }
     }
+    nested_background_holder_pass(host)
+}
+
+/// Advance only the independently authenticated background reserve holder under the
+/// same physical parent park/restore bracket. No scheduler credit is issued here.
+pub(super) unsafe fn nested_background_holder_pass(
+    host: &NestedProgressHost<'_>,
+) -> NestedRootProgress {
     // A background snapshot owner (lazy checkpoint or SYSTEM fold) holding the reserve can
     // only otherwise progress from the outer loop, while foreground work in this frame (a
     // provider registry write) waits on that reserve. Drive the holder here, with the exact

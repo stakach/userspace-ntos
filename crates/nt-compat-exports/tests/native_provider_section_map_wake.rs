@@ -152,6 +152,8 @@ static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
 static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
 static ARMED_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
 fn delay_timer_interrupt(_: &mut ExecNtHandler) {}
+// Registry reports belong to a separate ordinary root receive regression.
+unsafe fn request_committed_report_poll_at_ordinary_receive() {}
 enum ReceiveArm { Idle }
 fn arm_root_receive(_: &mut ExecNtHandler, _: ReceiveArm) -> bool {
     ARMED_DEADLINE.store(next_deadline().unwrap_or(u64::MAX), Ordering::Release);

@@ -251,6 +251,20 @@ pub(crate) unsafe fn print_quiesce_owner() {
         _ => 0,
     };
     print_hex(refusal);
+    print_str(b" claim-present=");
+    print_u64(u64::from(active.claim.is_some()));
+    if let Some(claim) = active.claim.as_ref() {
+        print_str(b" request-seq/kind/lba/bytes=");
+        print_u64(claim.request.sequence); print_str(b"/");
+        print_str(match claim.request.kind {
+            nt_fs::AsyncWalIoKind::Write => b"write",
+            nt_fs::AsyncWalIoKind::Flush => b"flush",
+        });
+        print_str(b"/"); print_u64(claim.request.lba);
+        print_str(b"/"); print_u64(claim.request.bytes as u64);
+    }
+    print_str(b" native-io-active=");
+    print_u64(u64::from(active.owner.native_io_active()));
     print_str(b"\n");
 }
 

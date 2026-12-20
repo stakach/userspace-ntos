@@ -122,6 +122,8 @@ fn work(id: u64, lease: u64) -> Work {
 mod section_pagein_work { pub(crate) use super::refresh_published_read_wake; }
 // The MAP wake has its own independently extracted fixture.
 mod provider_section_map_work { pub unsafe fn refresh_published_read_wake() {} }
+// Committed registry report readiness has its own extracted fixture.
+unsafe fn request_committed_report_poll_at_ordinary_receive() {}
 mod component_resume {
     use super::*;
     pub enum ReceivePreparation { Ready, PendingDelivery }

@@ -130,6 +130,12 @@ fn persistence_busy_holder_receipt_is_only_on_the_sampled_unadmitted_provider_re
     assert!(receipt.contains("matches!(substage, AdmitRetrySubstage::PersistenceAdmit)"));
     assert!(receipt.contains("error == nt_status::NtStatus::DEVICE_BUSY.raw()"));
     assert!(receipt.contains("matches!(&work.persistence.owner, PersistenceOwner::Unadmitted)"));
+    let gate = receipt.find("print_mounted_batch_holder_gate(work.id)").unwrap();
+    assert!(receipt[..gate].contains("PersistenceAdmitBoundary::BatchHoldsReserve"));
+    let block = include_str!("../../../components/ntos-executive/src/mounted_native_block.rs");
+    let observer = source_block(block, "pub(super) unsafe fn print_batch_holder_gate(");
+    assert!(observer.find("if !active {").unwrap() < observer.find("addr_of!(PENDING)").unwrap());
+    assert!(!observer.contains("addr_of_mut!"));
     let capacity = include_str!("../../../components/ntos-executive/src/writable_fs/system_snapshot_capacity.rs");
     let observation = source_block(capacity, "pub(crate) unsafe fn print_admit_holder(");
     assert!(!observation.contains("addr_of_mut!"));
@@ -245,6 +251,11 @@ fn print_str(bytes: &[u8]) { OUTPUT.with(|out| out.borrow_mut().push_str(std::st
 fn print_u64(value: u64) { print_str(value.to_string().as_bytes()); }
 fn print_hex_u64(value: u64) { print_str(format!("0x{value:016x}").as_bytes()); }
 fn output() -> String { OUTPUT.with(|out| std::mem::take(&mut *out.borrow_mut())) }
+mod driver_launch {
+    pub unsafe fn print_mounted_batch_holder_gate(id: u64) {
+        super::print_str(b"native-holder="); super::print_u64(id); super::print_str(b"\n");
+    }
+}
 mod writable_fs {
     use super::*;
     pub mod volume_owner { pub fn owns_volume() -> bool { false } }
@@ -290,6 +301,7 @@ fn both_native_writers_sample_and_identify_the_exact_unadmitted_busy_owner() {
             assert!(text.starts_with(&format!("{prefix} id={id} count={count} route=1152921504606847022")));
             assert!(text.contains("persistence-boundary=batch-holds-reserve"), "{text}");
             assert_eq!(text.matches("batch-holder").count(), 1, "{text}");
+            assert!(text.contains(&format!("native-holder={id}")), "{text}");
             assert!(text.contains("dispatch=42/1/1740"), "{text}");
         }
     }
