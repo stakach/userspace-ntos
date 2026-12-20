@@ -35966,19 +35966,35 @@ unsafe fn prepare_hosted_provider_export(
         0,
     );
     let dependent_binding = match irq_resources {
-        Some(resources) => resources.binding,
+        Some(resources) => match resources.binding {
+            Some(binding) => {
+                // Canonical identity and an available resource projection are separate.
+                // A resource-free device must not acquire a new resource context, since
+                // marshal helpers treat an active context as potential DMA authority.
+                if hosted_device_binding_by_device_id(binding.device_id) != Some(binding) {
+                    return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
+                }
+                let resource_binding = hosted_resource_binding_by_device_id(binding.device_id);
+                if resource_binding.is_some() && !resources.target_owns_transaction {
+                    // The depth-local marshal slot is separate, but the physical projection
+                    // is still owned by the target's suspended parent. Refuse before any
+                    // marshal or resource mutation until that projection can be preserved.
+                    return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_POSSIBLE_DEADLOCK)));
+                }
+                resource_binding
+            }
+            None => None,
+        },
         None => current_hosted_device_dispatch_binding(dependent_index)
             .and_then(|binding| hosted_resource_binding_by_device_id(binding.device_id)),
     };
     // Existing marshal helpers consult the active device context. Bind the exact IRQ
     // source bank first, so a primary context interrupted by this IRQ cannot lend its
-    // unrelated device authority. A resource-free IRQ has no device to bind.
+    // unrelated device authority. A resource-free IRQ must not inherit a context.
     let _irq_source_context = if irq_resources.is_some() {
         let ambient = current_hosted_device_dispatch_binding(dependent_index);
         if let Some(binding) = dependent_binding {
-            if hosted_resource_binding_by_device_id(binding.device_id) != Some(binding)
-                || (binding.instance != dependent_index && ambient.is_some())
-            {
+            if binding.instance != dependent_index && ambient.is_some() {
                 return Err(ProviderExportService::Replied(hosted_provider_export_failure(STATUS_INVALID_DEVICE_REQUEST)));
             }
             match HostedDeviceDispatchContextGuard::enter(binding.instance, binding)
@@ -37229,6 +37245,7 @@ struct HostedIrqProviderExportResources {
     target_identity: nt_hosted_runtime::HostedIrqLaneIdentity,
     target_shared: u64,
     target_cnode: u64,
+    target_owns_transaction: bool,
     binding: Option<HostedDeviceBinding>,
 }
 

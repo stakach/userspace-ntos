@@ -43,7 +43,9 @@ fn native_provider_import_projects_exact_irq_resource_bank() {
     assert!(authority.contains("source.projection_instance, source.shared_va"));
     assert!(!authority.contains("current_hosted_device_dispatch_binding("));
     let binding = block(export, "let dependent_binding = match irq_resources", "let mut marshal_state");
-    assert!(binding.contains("Some(resources) => resources.binding"));
+    assert!(binding.contains("Some(resources) => match resources.binding"));
+    assert!(binding.contains("hosted_device_binding_by_device_id(binding.device_id)"));
+    assert!(binding.contains("hosted_resource_binding_by_device_id(binding.device_id)"));
     assert!(binding.contains("guard.bind_projection_shared(dependent_shared)"));
     let target_guard = block(export, "let _device_dispatch_context =", "if let Some(binding) = dependent_binding {\n        if let Err(status) = project_provider_resource_state(");
     let bind = block(target_guard, "guard.bind_projection_shared(", ")?;");

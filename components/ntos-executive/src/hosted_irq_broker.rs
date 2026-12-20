@@ -1241,6 +1241,7 @@ impl HostedIrqRootSession {
             source_shared: source_lane.shared_va,
             target_instance: selected_target.projection_instance, target_identity: selected_target.identity,
             target_shared: selected_target.shared_va, target_cnode: selected_target.cnode,
+            target_owns_transaction: target.owns_transaction,
             binding: resource_binding,
         });
         let mut dispatch_error = None;
