@@ -2908,6 +2908,33 @@ fn take_plain_refusal(irp_id: IrpId) -> Option<nt_status::NtStatus> {
     Some(refusals.swap_remove(index).1)
 }
 
+/// The exact plain File restores a subsequent root pass can retry. A service tail may
+/// release a ticket after this pass drove the plain rows; observe its live phase here.
+/// The ready-set digest is only a wake identity. Its members still own all native effects.
+#[inline(never)]
+pub(super) unsafe fn plain_restore_ready_identity() -> Option<u64> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    if plain_pump_fault().is_some() || !plain_child_step_orphans().is_empty()
+        || pending_scsi_proof_slot().is_some() || runtime::running_lane().is_some()
+    {
+        return None;
+    }
+    rows().iter().filter_map(|owner| {
+        if owner.flight != Flight::PumpSuspended { return None; }
+        let Some(Payload::PumpSuspended(pump)) = owner.payload.as_ref() else { return None };
+        owner.plain_pump.as_ref()?.resume_key(pump.invocation.key())?;
+        let irp = owner.irp_id?;
+        if !owner.live_route() || pump.continuation.child_work_ready()
+            || pump.continuation.awaiting_own_wake()
+        { return None; }
+        let generation = pump.continuation.ready_scheduler_restore_generation()?;
+        // Mix the retained row and ticket without depending on the Vec's swap-remove order.
+        // A no-effect resume retains the same ticket; neither its retry count nor time is a wake.
+        Some([owner.id, irp.raw(), generation].into_iter().fold(0xcbf2_9ce4_8422_2325u64,
+            |hash, value| (hash ^ value).wrapping_mul(0x100_0000_01b3)))
+    }).reduce(u64::wrapping_add)
+}
+
 /// Root boundary only: continue each ordinary row's kept pump once (#420). A return stays in
 /// the row for its caller; a no-effect refusal keeps the pump; an uncertain one is fenced.
 pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {

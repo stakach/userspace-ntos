@@ -619,6 +619,33 @@ impl HostedPumpRestore {
         })
     }
 
+    /// Observe an exact, already-entered scheduler restore that its owner may retry.
+    /// A ServiceAwait still needs its service tail; channel authentication grants no effect.
+    #[inline(never)]
+    pub(super) unsafe fn ready_scheduler_restore(&self) -> Option<(
+        crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+        ChildWorkPhysicalIdentity,
+    )> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let HostedPumpRestore::SchedulerYieldRetained(pending) = self else { return None; };
+        let PendingSchedulerProgress::Restore(ticket) = pending.retry_progress()? else { return None; };
+        let physical = self.child_work_identity()?;
+        // The retained channel, not its copied numeric route, must authenticate the provider.
+        if pending.entered.route != Some(physical.route)
+            || runtime::channel_route(&pending.entered.channel).ok() != Some(Some(physical.route))
+            || runtime::dispatch(physical.route).ok() != Some(physical.dispatch)
+            || runtime::current_reply(physical.route).ok() != Some(physical.reply_cap)
+            || ticket.identity().dispatch() != physical.dispatch
+            // Only a ready restore is independently selected by the File root redrive. A held
+            // ServiceAwait still needs its existing service settlement and keeps the legacy path.
+            || !runtime::nested::restore_ready_ticket(ticket)
+            || !runtime::nested::ticket_matches_channel(ticket, physical.route, physical.reply_cap)
+        {
+            return None;
+        }
+        Some((ticket, physical))
+    }
+
     /// A retained scheduler yield still owed root's scheduler service (#382 C'): its retry
     /// turn would only retain it again, so its owner waits for root's next service.
     pub(crate) fn awaits_root_service(&self) -> bool {

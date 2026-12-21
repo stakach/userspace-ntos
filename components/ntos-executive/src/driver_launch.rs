@@ -232,6 +232,11 @@ pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
         .saturating_add(hosted_backend_pumps::redrive())
 }
 
+/// An exact plain File restore ready for the next outer root pass.
+pub(crate) unsafe fn plain_file_restore_ready_identity() -> Option<u64> {
+    hosted_file_owners::plain_restore_ready_identity()
+}
+
 /// Run one nested File child of an exact retained START at the flat root. A refusal that
 /// entered no lane waits for the admission epoch to change; an entered child deposits its
 /// move-only observation before the START parent becomes resumable.
@@ -81086,6 +81091,12 @@ impl FileIrpPumpContinuation {
     /// Retry a saved child observation or a scheduler refusal without selecting another child.
     pub(super) fn retry_without_new_child(&self) -> bool {
         self.child_step.is_some() || self.restore_retryable()
+    }
+
+    /// The exact ready restore's generation, for the root's one-shot readiness observation.
+    pub(super) unsafe fn ready_scheduler_restore_generation(&self) -> Option<u64> {
+        let (ticket, _) = self.pump.as_ref()?.ready_scheduler_restore()?;
+        Some(ticket.trace_selector().1)
     }
 
     /// Read-only phase of the native pump retained by this File dispatch.

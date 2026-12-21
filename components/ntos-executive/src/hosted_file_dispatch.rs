@@ -306,6 +306,10 @@ impl FileDispatchContinuation {
         self.native.retry_without_new_child()
     }
 
+    pub(super) unsafe fn ready_scheduler_restore_generation(&self) -> Option<u64> {
+        self.native.ready_scheduler_restore_generation()
+    }
+
     pub(super) fn pump_kind_for_census(&self) -> u64 {
         self.native.pump_kind_for_census()
     }

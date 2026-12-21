@@ -401,6 +401,7 @@ pub mod driver_launch {
         static mut IO: IoManager = IoManager;
         &mut *core::ptr::addr_of_mut!(IO)
     }
+    pub fn plain_file_restore_ready_identity() -> Option<u64> { None }
     pub struct Services;
     impl Services {
         pub fn ready_identity(&self) -> Option<u64> { None }
@@ -738,6 +739,7 @@ fn a_parked_receive_polls_for_work_ready_now_and_blocks_once_it_is_unchanged() {
         (ReadyNow { nested_runner: Some(9), ..ReadyNow::NONE }, "nested-runner"),
         (ReadyNow { add_device_child: Some(81), ..ReadyNow::NONE }, "add-device-child"),
         (ReadyNow { deferred_start: Some(0), ..ReadyNow::NONE }, "deferred-start"),
+        (ReadyNow { plain_file_restore: Some(11), ..ReadyNow::NONE }, "plain-file-restore"),
     ];
     for install_queued in [false, true] {
         for (ready, source) in kinds {

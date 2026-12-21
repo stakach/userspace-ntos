@@ -8,6 +8,8 @@ const SERVICE: &str = include_str!("../../../components/ntos-executive/src/hoste
 const FILE: &str = include_str!("../../../components/ntos-executive/src/hosted_file_owners.rs");
 const NESTED: &str = include_str!("../../../components/ntos-executive/src/component_ingress_nested.rs");
 const SCHEDULER: &str = include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
+const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
+const DISPATCH: &str = include_str!("../../../components/ntos-executive/src/hosted_file_dispatch.rs");
 const WAKE: &str = include_str!("../../nt-driver-start/src/parked_turn_wake.rs");
 const KEPT: &str = include_str!("../../nt-hosted-runtime/src/file_pump_return.rs");
 const SERVICES: &str = include_str!("../../nt-component-suspension/src/service_continuation.rs");
@@ -35,7 +37,10 @@ fn actual_plain_file_restore_ready_now_after_service_settlement() {
         (NESTED, "fn restore_refusal_is_retryable("),
         (NESTED, "unsafe fn pending_ticket_phase("),
         (NESTED, "pub(crate) unsafe fn pending_ticket("),
-        (NESTED, "unsafe fn restore_ready_ticket("),
+        (NESTED, "pub(crate) unsafe fn restore_ready_ticket("),
+        (NESTED, "pub(crate) unsafe fn ticket_matches_channel("),
+        (FILE, "pub(super) unsafe fn plain_restore_ready_identity("),
+        (DRIVER, "pub(crate) unsafe fn plain_file_restore_ready_identity("),
         (NESTED, "pub(crate) unsafe fn finish_service_await("),
         (NESTED, "pub(crate) unsafe fn restore_pending_ticket("),
         (NESTED, "fn claim_refused("),
@@ -50,7 +55,16 @@ fn actual_plain_file_restore_ready_now_after_service_settlement() {
             signature, "\n    }\n"));
         fixture.push('\n');
     }
-    fixture.push_str("}\n");
+    fixture.push_str("}\nimpl HostedPumpRestore {\n");
+    for signature in ["pub(super) fn child_work_identity(", "pub(super) unsafe fn ready_scheduler_restore("] {
+        fixture.push_str(&item(SCHEDULER, signature, "\n    }\n"));
+        fixture.push('\n');
+    }
+    fixture.push_str("}\nimpl NativeContinuation {\n");
+    fixture.push_str(&item(DRIVER, "pub(super) unsafe fn ready_scheduler_restore_generation(", "\n    }\n"));
+    fixture.push_str("\n}\nimpl Continuation {\n");
+    fixture.push_str(&item(DISPATCH, "pub(super) unsafe fn ready_scheduler_restore_generation(", "\n    }\n"));
+    fixture.push_str("\n}\n");
     fixture.push_str(CASES);
     let dir = std::env::temp_dir().join(format!("ntos-plain-restore-ready-{}-{}",std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -84,6 +98,10 @@ static SERVICE_EFFECTS:AtomicU64=AtomicU64::new(0);
 static REFUSE:AtomicU64=AtomicU64::new(0);
 static ACTIVE_SCOPE:AtomicU64=AtomicU64::new(0);
 static MODE:AtomicU64=AtomicU64::new(0);
+static AUTH_ROUTE:AtomicU64=AtomicU64::new(0);
+static AUTH_DISPATCH:AtomicU64=AtomicU64::new(0);
+static AUTH_REPLY:AtomicU64=AtomicU64::new(0);
+static RUNNING_LANE:AtomicU64=AtomicU64::new(0);
 
 #[derive(Clone,Copy,Eq,PartialEq,Debug)]
 struct Identity {route:u64,dispatch:u64}
@@ -93,10 +111,15 @@ impl Identity {
     fn dispatch(self)->u64{self.dispatch}
 }
 type NestedExecutionScope=Identity;
+type PeerRoute=u64;
 #[derive(Clone,Copy,Eq,PartialEq,Debug)]
 pub(crate) struct NestedRestoreTicket {index:usize,generation:u64,identity:Identity}
 #[derive(Debug)]
 struct ParkedParentHandle {index:usize,generation:u64,identity:Identity}
+impl NestedRestoreTicket {
+    fn identity(self)->Identity{self.identity}
+    fn trace_selector(self)->(usize,u64){(self.index,self.generation)}
+}
 impl ParkedParentHandle {fn into_ticket(self)->NestedRestoreTicket{
     NestedRestoreTicket {index:self.index,generation:self.generation,identity:self.identity}
 }}
@@ -110,7 +133,7 @@ impl Physical {
     fn restore_step(&self)->Result<RestoreStep,()>{Ok(self.step)}
 }
 struct Parent {generation:u64,scope:Option<Identity>,route:u64,dispatch:u64,
-    phase:ParentPhase,physical:Physical,claimed_receive:Option<u64>}
+    phase:ParentPhase,physical:Physical,claimed_receive:Option<u64>,reply:u64}
 static mut PARENTS:Vec<Option<Parent>>=Vec::new();
 #[derive(Debug)] enum Error {Admission}
 type Ticket = NestedRestoreTicket;
@@ -119,15 +142,44 @@ const OTHER:Ticket=Ticket{index:1,generation:9,identity:Identity{route:72,dispat
 fn parent(ticket:Ticket,phase:ParentPhase)->Parent{
     Parent{generation:ticket.generation,scope:Some(ticket.identity),route:ticket.identity.route,
         dispatch:ticket.identity.dispatch,phase,physical:Physical{held:true,step:RestoreStep::Canonical},
-        claimed_receive:None}
+        claimed_receive:None,reply:ticket.identity.route+1000}
 }
 fn handle(t:Ticket)->ParkedParentHandle{ParkedParentHandle{index:t.index,generation:t.generation,identity:t.identity}}
-mod spawn_hosts {pub mod shared_ingress {pub mod owner {pub mod runtime {
-    pub mod nested {
-        pub(crate) use crate::{NestedRestoreTicket,restore_pending_ticket,pending_ticket};
-    }
-}}}}
+mod spawn_hosts {
+    pub mod shared_ingress {pub mod owner {pub mod runtime {
+        use crate::{PumpChannel,AUTH_ROUTE,AUTH_DISPATCH,AUTH_REPLY,RUNNING_LANE};
+        use std::sync::atomic::Ordering;
+        // The native receiver/catalog is a physical source sink. Its independent route,
+        // dispatch and Reply can drift from the retained channel without changing the row.
+        pub fn channel_route(channel:&PumpChannel)->Result<Option<u64>,()>{
+            let Some(route)=channel.ingress_route else{return Ok(None)};
+            if channel.tcb!=route+2000 || channel.pml4!=route+3000 || channel.shared_va!=route+4000
+                || AUTH_ROUTE.load(Ordering::Relaxed)==route {return Err(());}
+            Ok(Some(route))
+        }
+        pub fn dispatch(route:u64)->Result<u64,()>{
+            if AUTH_DISPATCH.load(Ordering::Relaxed)==route {Err(())} else {Ok(route+10)}
+        }
+        pub fn current_reply(route:u64)->Result<u64,()>{
+            Ok(route+1000+u64::from(AUTH_REPLY.load(Ordering::Relaxed)==route))
+        }
+        pub fn running_lane()->Option<u64>{
+            let lane=RUNNING_LANE.load(Ordering::Relaxed);(lane!=0).then_some(lane)
+        }
+        pub mod nested {
+            pub(crate) use crate::{NestedRestoreTicket,restore_pending_ticket,pending_ticket,
+                restore_ready_ticket,ticket_matches_channel};
+        }
+    }}}
+}
 mod nested { pub(crate) use crate::finish_service_await; }
+unsafe fn retained_ticket_matches_channel(ticket:Ticket,route:u64,reply:u64)->bool{
+    route==ticket.identity.route && reply!=0
+        && (&*core::ptr::addr_of!(PARENTS)).get(ticket.index).and_then(Option::as_ref)
+            .is_some_and(|row| ticket_matches(ticket,row) && row.reply==reply)
+        && spawn_hosts::shared_ingress::owner::runtime::dispatch(route).ok()==Some(ticket.identity.dispatch)
+        && spawn_hosts::shared_ingress::owner::runtime::current_reply(route).ok()==Some(reply)
+}
 // This is the physical-effect sink behind the actual restore_pending_ticket selector.
 // ServiceAwait cannot enter. A certified no-effect refusal preserves the exact row.
 unsafe fn restore_or_retain(owner:&mut Option<ParkedParentHandle>)->Result<(),Error>{
@@ -143,23 +195,65 @@ type SchedulerYieldStep=nt_component_suspension::SchedulerYieldStep<Ticket>;
 #[derive(Clone,Copy,Eq,PartialEq)]
 enum SchedulerYieldOrigin{NestedRestore,PhysicalParkRetained}
 #[derive(Clone,Copy)]
-struct Entered{step:SchedulerYieldStep}
+struct Entered{step:SchedulerYieldStep,route:Option<u64>,channel:PumpChannel,result:PumpResult}
 #[derive(Clone,Copy)]
-struct PendingSchedulerYield{entered:Entered,origin:SchedulerYieldOrigin,waiting_for_projection:bool,waiting_for_page:bool}
+struct PumpChannel{ingress_route:Option<u64>,reply_cap:u64,tcb:u64,pml4:u64,shared_va:u64}
+#[derive(Clone,Copy)]
+struct Wait{route:u64,dispatch:u64,reply:u64,token:u64}
+#[derive(Clone,Copy)]
+struct PumpResult{reply_cap:u64,service_wait_yield:Option<Wait>}
+impl PumpResult{
+    fn is_nested_acknowledged_wait_yield(&self)->bool{false}
+    fn is_service_wait_yield(&self)->bool{false}
+}
+#[derive(Clone,Copy)]
+struct PendingSchedulerYield{entered:Entered,dispatch:Option<u64>,origin:SchedulerYieldOrigin,
+    waiting_for_projection:bool,waiting_for_page:bool}
 #[derive(Clone,Copy)]
 enum PendingSchedulerProgress{Service,Restore(Ticket)}
 impl PendingSchedulerYield{
-    fn new(ticket:Ticket)->Self{Self{entered:Entered{step:SchedulerYieldStep::Restore(ticket)},
-        origin:SchedulerYieldOrigin::NestedRestore,waiting_for_projection:false,waiting_for_page:false}}
+    fn new(ticket:Ticket)->Self{
+        let route=ticket.identity.route;
+        let channel=PumpChannel{ingress_route:Some(route),reply_cap:route+1000,
+            tcb:route+2000,pml4:route+3000,shared_va:route+4000};
+        Self{entered:Entered{step:SchedulerYieldStep::Restore(ticket),route:Some(route),
+            channel,result:PumpResult{reply_cap:channel.reply_cap,service_wait_yield:None}},
+            dispatch:Some(ticket.identity.dispatch),origin:SchedulerYieldOrigin::NestedRestore,
+            waiting_for_projection:false,waiting_for_page:false}
+    }
 }
-// The native continuation owns only SchedulerYieldRetained in this fixture. Its retryable
-// predicate is the actual PendingSchedulerYield policy, with no new child/wake kind.
-struct Continuation{pending:PendingSchedulerYield}
+#[derive(Clone,Copy)]
+struct ChildWorkPhysicalIdentity{route:u64,dispatch:u64,reply_cap:u64,tcb:u64,pml4:u64,shared_va:u64}
+struct PendingChild{channel:PumpChannel,dispatch:u64,result:PumpResult}
+struct PendingWait{entered:Entered,wait:Wait,retryable:bool}
+enum HostedPumpRestore{
+    SchedulerYieldRetained(PendingSchedulerYield),
+    ChildWorkReady{result:PumpResult,channel:PumpChannel,dispatch:u64},
+    ChildWorkPending(PendingChild),
+    ParkedDispatchWait(PendingWait),
+    NestedAcknowledgedWait(PendingWait),
+    Other,
+}
+// The native continuation owns only SchedulerYieldRetained in this fixture. Other
+// variants exist for the actual shared channel selector, never as fictitious ready work.
+struct NativeContinuation{pump:Option<HostedPumpRestore>}
+impl NativeContinuation{
+    fn pending(&self)->&PendingSchedulerYield{
+        let Some(HostedPumpRestore::SchedulerYieldRetained(pending))=self.pump.as_ref() else{panic!()};
+        pending
+    }
+    fn pending_mut(&mut self)->&mut PendingSchedulerYield{
+        let Some(HostedPumpRestore::SchedulerYieldRetained(pending))=self.pump.as_mut() else{panic!()};
+        pending
+    }
+}
+struct Continuation{native:NativeContinuation}
 impl Continuation{
-    fn retry_without_new_child(&self)->bool{self.pending.retryable()}
+    fn retry_without_new_child(&self)->bool{self.native.pending().retryable()}
     fn child_work_ready(&self)->bool{false}
     fn awaiting_own_wake(&self)->bool{false}
 }
+
 struct Invocation{key:u64}
 impl Invocation{fn key(&self)->u64{self.key}}
 struct Pump{invocation:Invocation,continuation:Continuation}
@@ -168,6 +262,10 @@ enum Payload{PumpSuspended(Pump)}
 enum Flight{PumpSuspended,PumpReturned,Blocked}
 struct Row{id:u64,irp_id:Option<u64>,flight:Flight,plain_pump:Option<KeptFilePump<u64,u64>>,
     payload:Option<Payload>,proof_scope:Option<u64>,live:bool}
+impl Row{fn live_route(&self)->bool{self.live}}
+trait RawIrp{fn raw(self)->u64;}
+impl RawIrp for u64{fn raw(self)->u64{self}}
+mod hosted_file_owners{pub(crate) use crate::plain_restore_ready_identity;}
 static mut ROWS:Vec<Row>=Vec::new();
 static mut ORPHANS:Vec<(u64,u64,())>=Vec::new();
 static mut PLAIN_REFUSALS:Vec<()>=Vec::new();
@@ -191,9 +289,11 @@ unsafe fn resume_suspended_port_connect_pump(irp:u64,key:u64)->Drive{
     if !owner.live || owner.flight!=Flight::PumpSuspended{return Drive::Blocked;}
     let Some(Payload::PumpSuspended(pump))=owner.payload.as_mut() else{return Drive::Blocked;};
     if pump.invocation.key()!=key{return Drive::Blocked;}
+    // The actual scheduler refuses a foreign running lane before retrying the ticket.
+    if spawn_hosts::shared_ingress::owner::runtime::running_lane().is_some(){return Drive::Retained;}
     inc(&ATTEMPTS);
-    let step=retry_scheduler_yield_restore(pump.continuation.pending.entered.step);
-    pump.continuation.pending.entered.step=step;
+    let step=retry_scheduler_yield_restore(pump.continuation.native.pending().entered.step);
+    pump.continuation.native.pending_mut().entered.step=step;
     match step{
         SchedulerYieldStep::Receive=>{
             let ticket=if id==101{TICKET}else{OTHER};
@@ -226,6 +326,7 @@ mod driver_launch{
     pub fn nested_hosted_hook_class_startup_retry_identity()->Option<u64>{None}
     pub fn with_service_continuations<T>(f:impl FnOnce(&mut Svc)->T)->T{f(services())}
     pub unsafe fn redrive_plain_file_pumps()->usize{redrive_plain_suspended_pumps()}
+    pub(crate) use crate::plain_file_restore_ready_identity;
 }
 struct ExecNtHandler;
 struct ParkedTurns;
@@ -245,7 +346,8 @@ fn install_file(id:u64,ticket:Ticket){
     rows().push(Row{id,irp_id:Some(id+1000),flight:Flight::PumpSuspended,
         plain_pump:Some(KeptFilePump::Suspended(id+1)),
         payload:Some(Payload::PumpSuspended(Pump{invocation:Invocation{key:id+2},
-            continuation:Continuation{pending:PendingSchedulerYield::new(ticket)}})),
+            continuation:Continuation{native:NativeContinuation{pump:Some(
+                HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield::new(ticket)))}}})),
         proof_scope:None,live:true});
 }
 fn install_service(id:u64,ticket:Ticket){
@@ -257,7 +359,8 @@ unsafe fn reset(){
     (&mut *core::ptr::addr_of_mut!(PARENTS)).extend([Some(parent(TICKET,ParentPhase::ServiceAwait)),None]);
     *core::ptr::addr_of_mut!(SERVICES)=Some(Svc::new());
     rows().clear();plain_child_step_orphans().clear();
-    for counter in [&ATTEMPTS,&ENTERED,&REPLIES,&SERVICE_EFFECTS,&REFUSE,&ACTIVE_SCOPE,&MODE]{set(counter,0);}
+    for counter in [&ATTEMPTS,&ENTERED,&REPLIES,&SERVICE_EFFECTS,&REFUSE,&ACTIVE_SCOPE,&MODE,
+        &AUTH_ROUTE,&AUTH_DISPATCH,&AUTH_REPLY,&RUNNING_LANE]{set(counter,0);}
 }
 unsafe fn ready()->ReadyNow{root_work_ready_now(&ExecNtHandler,&ParkedTurns)}
 unsafe fn after_same_pass(){
@@ -271,6 +374,62 @@ unsafe fn after_same_pass(){
     assert!(restore_ready_ticket(TICKET),"real service completion hands back the exact ticket");
     assert!(services().settled(TICKET));assert_eq!(services().ready_identity(),None);
 }
+fn pending_mut(id:u64)->&'static mut PendingSchedulerYield{
+    let Some(Payload::PumpSuspended(pump))=row(id).payload.as_mut() else{panic!()};
+    pump.continuation.native.pending_mut()
+}
+#[test]
+fn older_late_ready_and_removal_change_the_exact_set_identity(){unsafe{
+    reset();
+    (&mut *core::ptr::addr_of_mut!(PARENTS))[1]=Some(parent(OTHER,ParentPhase::ServiceAwait));
+    install_file(102,OTHER);install_service(102,OTHER);
+    assert_eq!(drive_unguarded(),1);
+    let newer=ready();assert!(newer.plain_file_restore.is_some());
+    let epoch=WakeEpochs::default();let mut wake=ParkedTurnWake::new();wake.observe_park(epoch);
+    assert!(matches!(wake.before_receive(epoch,newer),ParkedReceive::Poll(_)));
+    assert_eq!(wake.before_receive(epoch,newer),ParkedReceive::Block);
+
+    // The newer owner refuses without effect while the older service settles on the same pass.
+    set(&REFUSE,1);install_file(101,TICKET);install_service(101,TICKET);
+    assert_eq!(drive_unguarded(),1);assert!(restore_ready_ticket(TICKET));
+    assert!(restore_ready_ticket(OTHER));assert_eq!(services().ready_identity(),None);
+    let both=ready();assert_ne!(both.plain_file_restore,newer.plain_file_restore);
+    assert!(matches!(wake.before_receive(epoch,both),ParkedReceive::Poll(_)));
+    rows().swap(0,1);
+    assert_eq!(ready(),both,"Vec order cannot create a wake");
+    assert_eq!(wake.before_receive(epoch,both),ParkedReceive::Block);
+
+    // The older owner is removed from the ready set while the newer one remains.
+    row(101).flight=Flight::PumpReturned;
+    let remaining=ready();assert_eq!(remaining,newer);
+    assert!(matches!(wake.before_receive(epoch,remaining),ParkedReceive::Poll(_)));
+    assert_eq!(wake.before_receive(epoch,remaining),ParkedReceive::Block);
+}}
+
+#[test]
+fn stale_physical_channel_dispatch_and_reply_do_not_publish_a_ready_identity(){unsafe{
+    for case in 0..10{
+        after_same_pass();assert!(ready().plain_file_restore.is_some());
+        let pending=pending_mut(101);
+        match case{
+            0=>set(&AUTH_ROUTE,TICKET.identity.route),
+            1=>set(&AUTH_DISPATCH,TICKET.identity.route),
+            2=>set(&AUTH_REPLY,TICKET.identity.route),
+            3=>pending.entered.route=Some(OTHER.identity.route),
+            4=>pending.entered.channel.ingress_route=Some(OTHER.identity.route),
+            5=>pending.entered.channel.tcb+=1,
+            6=>pending.entered.channel.pml4+=1,
+            7=>pending.dispatch=Some(OTHER.identity.dispatch),
+            8=>pending.entered.result.reply_cap+=1,
+            9=>pending.entered.channel.reply_cap+=1,
+            _=>unreachable!(),
+        }
+        assert_eq!(ready(),ReadyNow::NONE,"stale physical case {case}");
+        assert_eq!(load(&ENTERED),0,"readiness must not enter a restore");
+        assert_eq!(load(&REPLIES),0);
+    }
+}}
+
 #[test]
 fn same_pass_service_settlement_requests_a_root_poll_for_the_exact_plain_restore(){unsafe{
     after_same_pass();
@@ -314,23 +473,44 @@ fn other_ready_service_stays_visible_while_a_foreign_plain_row_is_ineligible(){u
     assert_eq!(load(&ENTERED),0);
 }}
 #[test]
+fn a_saved_scope_refusal_does_not_republish_the_same_restore(){unsafe{
+    after_same_pass();
+    set(&ACTIVE_SCOPE,10);
+    assert_eq!(ready(),ReadyNow::NONE,"a live scope excludes the root resume");
+    set(&ACTIVE_SCOPE,0);
+    row(101).proof_scope=Some(11);
+    let mut wake=ParkedTurnWake::new();let epoch=WakeEpochs::default();wake.observe_park(epoch);
+    let first=ready();assert!(first.plain_file_restore.is_some());
+    assert!(matches!(wake.before_receive(epoch,first),ParkedReceive::Poll(_)));
+    // The real scoped_resume policy attempts to restore the exact saved scope; our
+    // scope-effect sink certifies no effect. No File restore is attempted or consumed.
+    assert_eq!(drive_unguarded(),0);assert_eq!(load(&ATTEMPTS),1);
+    assert_eq!(load(&ENTERED),0);assert!(restore_ready_ticket(TICKET));
+    assert_eq!(ready(),first);
+    assert_eq!(wake.before_receive(epoch,ready()),ParkedReceive::Block);
+}}
+#[test]
 fn ineligible_and_uncertain_plain_rows_do_not_publish_ready_work(){unsafe{
-    for case in 0..7{
+    for case in 0..10{
         after_same_pass();
         match case{
             0=>row(101).flight=Flight::Blocked,
             1=>row(101).plain_pump=Some(KeptFilePump::Returned(102,5)),
             2=>row(101).live=false,
             3=>{let Some(Payload::PumpSuspended(pump))=row(101).payload.as_mut() else{panic!()};
-                pump.continuation.pending.entered.step=SchedulerYieldStep::Quarantined(TICKET);}
+                pump.continuation.native.pending_mut().entered.step=SchedulerYieldStep::Quarantined(TICKET);}
             4=>(&mut *core::ptr::addr_of_mut!(PARENTS))[0].as_mut().unwrap().generation+=1,
             5=>set(&ACTIVE_SCOPE,10),
             6=>(&mut *core::ptr::addr_of_mut!(PARENTS))[0].as_mut().unwrap().physical.step=RestoreStep::UncertainRelease,
+            7=>set(&RUNNING_LANE,1),
+            8=>set(&MODE,1),
+            9=>plain_child_step_orphans().push((1101,103,())),
             _=>unreachable!(),
         }
         assert_eq!(ready(),ReadyNow::NONE,"ineligible case {case}");
         let entered=load(&ENTERED);
-        let _=drive_unguarded();assert_eq!(load(&ENTERED),entered);
+        let _=drive_unguarded();
+        assert_eq!(load(&ENTERED),entered);
     }
 }}
 "#;
