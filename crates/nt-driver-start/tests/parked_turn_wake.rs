@@ -531,6 +531,44 @@ fn ready_work_that_was_consumed_polls_again() {
     );
 }
 
+#[test]
+fn skipped_unheld_receive_forgets_ready_coverage_but_preserves_budget_and_epochs() {
+    let epochs = WakeEpochs::default();
+    let mut wake = ParkedTurnWake::new();
+    let ready = ReadyNow {
+        plain_file_restore: Some(10),
+        ..ReadyNow::NONE
+    };
+    wake.observe_park(epochs);
+    assert_eq!(
+        wake.before_receive(epochs, ready),
+        ParkedReceive::Poll(WakeSource::PlainFileRestore)
+    );
+    assert_eq!(wake.before_receive(epochs, ready), ParkedReceive::Block);
+    wake.forget_ready();
+    assert_eq!(
+        wake.before_receive(epochs, ready),
+        ParkedReceive::Poll(WakeSource::PlainFileRestore)
+    );
+    assert_eq!(wake.before_receive(epochs, ready), ParkedReceive::Block);
+
+    wake.note_budget_remaining();
+    wake.forget_ready();
+    assert_eq!(
+        wake.before_receive(epochs, ReadyNow::NONE),
+        ParkedReceive::Poll(WakeSource::Budget)
+    );
+    wake.forget_ready();
+    let advanced = WakeEpochs {
+        lane_idle: 1,
+        ..epochs
+    };
+    assert_eq!(
+        wake.before_receive(advanced, ReadyNow::NONE),
+        ParkedReceive::Poll(WakeSource::LaneIdle)
+    );
+}
+
 /// Root-polled owners with outstanding work (#656), by their executive timer source: work that
 /// completes with no root event, so its deadline is its only wake.
 const OWNERS_WITH_WORK: [(&str, u64); 6] = [

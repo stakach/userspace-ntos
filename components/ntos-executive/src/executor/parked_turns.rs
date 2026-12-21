@@ -191,7 +191,10 @@ impl ParkedTurns {
         } else {
             held_settlement_owner().map(nt_driver_start::RootHold::Owner)
         };
-        if !nt_driver_start::wake_record_consulted(hold, ready) { return true; }
+        if !nt_driver_start::wake_record_consulted(hold, ready) {
+            self.wake.forget_ready();
+            return true;
+        }
         match self.wake.before_receive(wake_epochs(), ready) {
             nt_driver_start::ParkedReceive::Block => true,
             nt_driver_start::ParkedReceive::Poll(source) => {

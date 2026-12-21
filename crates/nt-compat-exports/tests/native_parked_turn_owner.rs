@@ -215,7 +215,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 20 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 22 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -795,6 +795,37 @@ fn a_plain_file_restore_reappearing_without_a_holder_gets_a_new_poll() {
             "the same ticket becoming eligible again after an absent observation needs a new poll");
         assert!(blocks(&mut p), "the renewed eligible interval still gets only one poll");
         assert_eq!(take_log().iter().filter(|line| **line == "print:plain-file-restore").count(), 1);
+    }
+}
+
+/// Other root-owned settlement readiness enjoys the same reset, even if an unheld
+/// service-registry pump remains ready but cannot consult the parked wake record alone.
+#[test]
+fn unheld_root_owned_readiness_can_reappear_while_other_work_stays_ready() {
+    let _guard = begin();
+    use nt_driver_start::ReadyNow;
+    let other = ReadyNow { kept_pumps: Some(41), ..ReadyNow::NONE };
+    let kinds = [
+        ReadyNow { plain_file_restore: Some(73), ..other },
+        ReadyNow { queued_settlement: Some(2), ..other },
+        ReadyNow { ps_exit_retry: Some(4), ..other },
+    ];
+    unsafe {
+        assert_eq!(observed(), (false, false));
+        assert!(HELD.lock().unwrap().is_none());
+        for ready in kinds {
+            let mut p = parked();
+            *READY.lock().unwrap() = ready;
+            assert!(!blocks(&mut p));
+            assert!(blocks(&mut p));
+
+            *READY.lock().unwrap() = other;
+            assert!(blocks(&mut p), "the kept pump alone has no held owner");
+
+            *READY.lock().unwrap() = ready;
+            assert!(!blocks(&mut p), "root-owned ready work can poll again");
+            assert!(blocks(&mut p));
+        }
     }
 }
 

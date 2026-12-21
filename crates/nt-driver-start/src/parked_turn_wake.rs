@@ -226,6 +226,13 @@ impl ParkedTurnWake {
         self.budget_remaining = true;
     }
 
+    /// The unheld root did not consult the wake record because no root-owned settlement
+    /// was ready. Forget only the previously covered ready work, so a later eligible interval
+    /// can poll again. The parked turn's progress epochs and spent budget remain untouched.
+    pub fn forget_ready(&mut self) {
+        self.ready_polled = None;
+    }
+
     /// Decide the receive a parked turn is about to make. A poll consumes what caused it, so
     /// every further poll needs a distinct advance, a newly spent budget or ready work with a
     /// new identity: no busy loop.
@@ -393,7 +400,9 @@ pub enum RootHold {
 /// an epoch too (a pump's empty child observation, [`ParkedWait::PumpChild`]; #382 S3d). With
 /// nothing held, root-owned settlement work may still poll: that work belongs to no turn.
 pub const fn wake_record_consulted(hold: Option<RootHold>, ready: ReadyNow) -> bool {
-    hold.is_some() || ready.queued_settlement.is_some() || ready.ps_exit_retry.is_some()
+    hold.is_some()
+        || ready.queued_settlement.is_some()
+        || ready.ps_exit_retry.is_some()
         || ready.plain_file_restore.is_some()
 }
 
