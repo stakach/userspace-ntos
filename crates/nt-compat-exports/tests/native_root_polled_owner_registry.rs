@@ -51,6 +51,7 @@ const IDLE_SOURCES: &[&str] = &[
     "DELAY_QUEUE", "EVENT_WAIT", "KEYED_WAIT", "KEYED_RELEASE", "IO_COMPLETION", "USER_TIMER",
     "THREAD_ALERT", "PROVIDER_WAIT", "PROVIDER_TIMER", "HOSTED_KERNEL_TIMER", "HOSTED_DRIVER",
     "HOSTED_DYNAMIC_DELETE", "HOSTED_PROVIDER_STARTUP_RESTORE", "NESTED_ACQUIRE_ABORT",
+    "AUTONOMOUS_RETIREMENT",
     "WIN32K_STARTUP_RESTORE", "KERNEL_YIELD_RETRY", "KERNEL_RESUMED_SOURCE",
     "ACPI_PCI_ROUTE_RECOVERY", "JOB_TIME",
     "CM_KEY_CLEANUP", "CM_SNAPSHOT_CLEANUP", "REGISTRY_MUTATION", "MUTABLE_HIVE_WORK",
@@ -176,3 +177,151 @@ fn system_wal_batch_owns_an_independent_parked_deadline_and_publication() {
     assert!(arm.contains("system_wal_batch_timer_publication(now.monotonic_100ns)"));
     assert!(arm.contains("due_owners.select_with_publication("));
 }
+
+#[test]
+fn autonomous_retirement_wake_has_a_distinct_registry_source() {
+    let owners = body_of(TIMER_DEADLINE, "pub(super) unsafe fn owners(");
+    assert!(owners.contains("runtime::autonomous_retirement_next_deadline()"));
+    assert!(MAIN.contains("const DELAY_TIMER_SOURCE_AUTONOMOUS_RETIREMENT: u64 = 72;"));
+}
+
+/// Exercise the actual notification fanout and ordinary receive preparation. Native
+/// retirement is a controlled effect here: its own fixture tests the exact Stop and
+/// drain proof. A real CoalescedRetryWake retains timing across a closed root gate.
+#[test]
+fn autonomous_retirement_notification_waits_for_the_ordinary_receive_owner() {
+    let timer = body_of(MAIN, "unsafe fn timer_retry_wake_due(");
+    let receive = body_of(SERVICE, "unsafe fn prepare_service_receive(");
+    let retry = include_str!("../../nt-time/src/deferred_work.rs");
+    let retry = &retry[..retry.find("/// Diagnostic cohort only;").unwrap()];
+    let source = format!("{AUTONOMOUS_WAKE_SUPPORT}\nmod nt_time {{ {retry} }}\n{timer}\n{receive}\n{AUTONOMOUS_WAKE_CASE}");
+    let directory = std::env::temp_dir().join(format!("ntos-autonomous-retirement-wake-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _remove = Remove(directory.clone());
+    let input = directory.join("fixture.rs");
+    let binary = directory.join("fixture-tests");
+    std::fs::write(&input, source).unwrap();
+    let built = std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(built.status.success(), "fixture compilation: {}", String::from_utf8_lossy(&built.stderr));
+    let ran = std::process::Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    assert!(ran.status.success(), "autonomous retirement wake fixture:\n{}{}",
+        String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+}
+
+const AUTONOMOUS_WAKE_SUPPORT: &str = r#"
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+static NOW: AtomicU64 = AtomicU64::new(0);
+static SCOPE: AtomicBool = AtomicBool::new(false);
+static WORK: AtomicBool = AtomicBool::new(false);
+static COMPLETE: AtomicBool = AtomicBool::new(false);
+static REDRIVES: AtomicU64 = AtomicU64::new(0);
+static CAPTURES: AtomicU64 = AtomicU64::new(0);
+static IPC: AtomicU64 = AtomicU64::new(17);
+static ARMS: AtomicU64 = AtomicU64::new(0);
+static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
+static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
+static WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
+struct ExecNtHandler;
+enum ReceiveArm { Idle }
+fn arm_root_receive(_: &ExecNtHandler, _: ReceiveArm) -> bool {
+    assert_eq!(IPC.load(Ordering::Acquire), 17);
+    ARMS.fetch_add(1, Ordering::Relaxed);
+    true
+}
+fn delay_timer_interrupt(_: &mut ExecNtHandler) { unreachable!() }
+fn request_committed_report_poll_at_ordinary_receive() {}
+mod section_pagein_work { pub fn refresh_published_read_wake() {} }
+mod provider_section_map_work { pub fn refresh_published_read_wake() {} }
+mod component_resume {
+    pub enum ReceivePreparation { Ready, PendingDelivery }
+    pub unsafe fn prepare_receive(_: &mut super::ExecNtHandler) -> ReceivePreparation {
+        assert_eq!(super::IPC.load(super::Ordering::Acquire), 17);
+        ReceivePreparation::Ready
+    }
+}
+mod executive_ingress {
+    pub unsafe fn ordinary_autonomous_retirement_scope() -> bool {
+        super::SCOPE.load(super::Ordering::Acquire)
+    }
+}
+mod ipc_message {
+    pub struct SavedMessageBuffer(u64);
+    impl SavedMessageBuffer {
+        pub unsafe fn capture() -> Self {
+            super::CAPTURES.fetch_add(1, super::Ordering::Relaxed);
+            Self(super::IPC.load(super::Ordering::Acquire))
+        }
+    }
+    impl Drop for SavedMessageBuffer {
+        fn drop(&mut self) { super::IPC.store(self.0, super::Ordering::Release); }
+    }
+}
+mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+    use crate::*;
+    pub fn autonomous_retirement_due() -> bool {
+        WAKE.due_for_outer_with_clock(WORK.load(Ordering::Acquire), || NOW.load(Ordering::Acquire))
+    }
+    pub fn autonomous_retirement_wake_due(now: u64) -> u64 {
+        u64::from(WAKE.wake_due(now, WORK.load(Ordering::Acquire)))
+    }
+    pub unsafe fn redrive_autonomous_retirements() -> usize {
+        assert!(SCOPE.load(Ordering::Acquire));
+        let Some((attempt, now)) = WAKE.begin_redrive_with_clock(
+            WORK.load(Ordering::Acquire), || NOW.load(Ordering::Acquire)) else { return 0; };
+        REDRIVES.fetch_add(1, Ordering::Relaxed);
+        IPC.store(99, Ordering::Release);
+        if COMPLETE.load(Ordering::Acquire) { WORK.store(false, Ordering::Release); }
+        else { assert!(attempt.retry_at(now + 100)); }
+        1
+    }
+}}}}
+// Preserve the actual timer fanout but execute only this exact notification owner.
+macro_rules! subdrain {
+    ($slot:expr, spawn_hosts::shared_ingress::owner::runtime::autonomous_retirement_wake_due($now:expr)) => {
+        spawn_hosts::shared_ingress::owner::runtime::autonomous_retirement_wake_due($now)
+    };
+    ($slot:expr, $body:expr) => { 0u64 };
+}
+"#;
+
+const AUTONOMOUS_WAKE_CASE: &str = r#"
+#[test]
+fn root_wakes_once_and_runs_only_at_an_eligible_outer_boundary() { unsafe {
+    let mut handler = ExecNtHandler;
+    WORK.store(true, Ordering::Release);
+    WAKE.publish(100);
+    NOW.store(99, Ordering::Release);
+    assert_eq!(timer_retry_wake_due(99), 0);
+    assert!(prepare_service_receive(&mut handler));
+    assert_eq!(CAPTURES.load(Ordering::Relaxed), 0);
+    NOW.store(100, Ordering::Release);
+    assert_eq!(timer_retry_wake_due(100), 1, "real fanout must wake the retained owner once");
+    assert_eq!(timer_retry_wake_due(100), 0);
+    assert_eq!(REDRIVES.load(Ordering::Relaxed), 0, "timer may not run retirement");
+    assert!(prepare_service_receive(&mut handler));
+    assert_eq!(REDRIVES.load(Ordering::Relaxed), 0, "held scope keeps all retained work");
+    assert_eq!(WAKE.next_deadline(true), None);
+    SCOPE.store(true, Ordering::Release);
+    assert!(prepare_service_receive(&mut handler));
+    assert_eq!(REDRIVES.load(Ordering::Relaxed), 1, "gate release redrives despite spent notification");
+    assert_eq!(IPC.load(Ordering::Acquire), 17);
+    assert_eq!(WAKE.next_deadline(true), Some(200));
+    assert!(prepare_service_receive(&mut handler));
+    assert_eq!(REDRIVES.load(Ordering::Relaxed), 1, "repeat receives must not spin on refusal");
+    assert_eq!(CAPTURES.load(Ordering::Relaxed), 1);
+    NOW.store(200, Ordering::Release);
+    assert_eq!(timer_retry_wake_due(200), 1);
+    COMPLETE.store(true, Ordering::Release);
+    assert!(prepare_service_receive(&mut handler));
+    assert_eq!(REDRIVES.load(Ordering::Relaxed), 2);
+    assert_eq!(WAKE.next_deadline(WORK.load(Ordering::Acquire)), None);
+    assert!(prepare_service_receive(&mut handler));
+    assert_eq!(CAPTURES.load(Ordering::Relaxed), 2, "no capture cost after owner completes");
+    assert_eq!(IPC.load(Ordering::Acquire), 17);
+    assert_eq!(ARMS.load(Ordering::Relaxed), 6);
+} }
+"#;
