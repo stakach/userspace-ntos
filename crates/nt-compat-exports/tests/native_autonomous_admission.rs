@@ -89,7 +89,8 @@ type Lanes = ComponentSuspensionLanes<(), (), ()>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Error { Initialization, PhysicalIdentity, Admission, Retirement, Protocol, Receive }
 struct Owner { receiver: Option<IngressReceiver<ReceivedMessage>>,
-    replacements: Option<IngressReplyPool<ReceivedMessage>>, peers: Option<PeerRegistry> }
+    replacements: Option<IngressReplyPool<ReceivedMessage>>, peers: Option<PeerRegistry>,
+    installations: Vec<PeerInstallation> }
 static mut OWNER: Option<Owner> = None;
 static mut LANES: Option<Lanes> = None;
 static mut TERMINATIONS: usize = 0;
@@ -98,6 +99,10 @@ static mut RESTORES: usize = 0;
 static mut PARKS: usize = 0;
 static mut ENTERED_FAILURE: bool = false;
 static mut TERMINATION_RETAINED: bool = false;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StopMode { AckExact, AckAlreadyExcluded, UncertainExact, UncertainNoRunning, AckForeign }
+static mut STOP_MODE: Option<StopMode> = None;
+static mut STOP_EFFECTS: Vec<(PeerRoute, u64)> = Vec::new();
 static mut DROPPED_UNRESTORED_PARENTS: usize = 0;
 static mut REFUSED_ADMISSION: Option<(PeerRoute, u64)> = None;
 static mut ADMISSION_ATTEMPTS: Vec<PeerRoute> = Vec::new();
@@ -107,9 +112,11 @@ static mut NATIVE_PEERS: Vec<NativePeer> = Vec::new();
 enum PhysicalSourceKind { SystemThread { id: u64 } }
 #[derive(Clone, Copy)]
 struct PhysicalSource { kind: PhysicalSourceKind }
-struct Fence;
-impl Fence { fn allows_admission(&self) -> bool { true } }
-struct NativePeer { route: Option<PeerRoute>, physical: PhysicalSource, admission_fence: Fence, quarantined: bool }
+struct NativePeer { route: Option<PeerRoute>, physical: PhysicalSource,
+    admission_fence: PeerAdmissionFence, quarantined: bool }
+unsafe fn installation_phase(route: PeerRoute) -> PeerInstallationPhase {
+    owner().installations.iter().find(|inst| inst.route() == route).unwrap().phase()
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WaitPhase { Acknowledged, Resumed, Finished, CompletedAcknowledged }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -188,6 +195,42 @@ mod driver_launch {
     }
     pub unsafe fn terminate_failed_autonomous_service(route: PeerRoute) -> bool {
         TERMINATIONS += 1;
+        if let Some(mode) = STOP_MODE {
+            // Real installation retirement ledger. Only the synchronous native Stop
+            // invocation itself is the fixture boundary, including unresolved return.
+            let requested = route;
+            let stopping = if mode == StopMode::AckForeign {
+                owner().installations.iter().find(|inst| inst.route() != requested).unwrap().route()
+            } else { requested };
+            let row = (&mut *core::ptr::addr_of_mut!(NATIVE_PEERS)).iter_mut()
+                .find(|row| row.route == Some(stopping)).unwrap();
+            let state = owner();
+            let peers = state.peers.as_mut().unwrap();
+            let installation = state.installations.iter_mut()
+                .find(|inst| inst.route() == stopping).unwrap();
+            row.admission_fence.attempt_retirement(|| installation.begin_retirement(
+                peers, stopping.identity().domain, stopping.identity().domain_generation, lanes(),
+            )).unwrap();
+            row.quarantined = true;
+            let acknowledged = !matches!(mode, StopMode::UncertainExact | StopMode::UncertainNoRunning);
+            let stop = installation.retire_effect(peers, lanes(), |effect| {
+                assert_eq!(effect, PeerRetirementEffect::StopExecutor(stopping.identity().executor));
+                STOP_EFFECTS.push((stopping, stopping.identity().executor));
+                if acknowledged { Ok(()) } else { Err(9u8) }
+            });
+            assert_eq!(stop.is_ok(), acknowledged);
+            if mode == StopMode::AckAlreadyExcluded {
+                let dispatch = lanes().active_dispatch_identity(requested.identity().lane).unwrap().unwrap();
+                let reply = lanes().binding(requested.identity().lane).unwrap().reply_object;
+                installation.quarantine_stopped_dispatch(peers, lanes(), dispatch, reply).unwrap();
+            }
+            if mode == StopMode::UncertainNoRunning {
+                // An unrelated already-parked execution witness does not prove native Stop.
+                let reply = lanes().binding(requested.identity().lane).unwrap().reply_object;
+                lanes().suspend_running(requested.identity().lane, reply, 999).unwrap();
+            }
+            return false; // Shared Call/Reply retirement remains incomplete in every mode.
+        }
         // Physical containment sink, no fabricated successful ACK.
         if lanes().running() == Some(route.identity().lane) {
             lanes().suspend_running(route.identity().lane, runtime::current_reply(route).unwrap(), 999).unwrap();
@@ -271,14 +314,22 @@ struct Scenario { blocked: PeerRoute, other: PeerRoute, old_dispatch: LaneDispat
     old_reply: u64, next_reply: u64, parent: LaneHandle, parent_dispatch: LaneDispatchIdentity }
 unsafe fn stage_route(executor: u64, reply: u64) -> PeerRoute {
     let peers = owner().peers.as_mut().unwrap();
-    let (lane, mut registration) = lanes().allocate_shared_staged(peers, 1, 2,
-        LaneBinding { executor_id: executor, receive_endpoint: 20, reply_object: reply }).unwrap();
-    let route = peers.publish_lane(&mut registration, 1, 2, lanes()).unwrap();
-    lanes().begin_startup(lane, reply, |_,_| free(0)).unwrap();
-    lanes().complete_startup(lane, reply, bound).unwrap();
+    let binding = LaneBinding { executor_id: executor, receive_endpoint: 20, reply_object: reply };
+    let (_, registration) = lanes().allocate_shared_staged(peers, 1, 2, binding).unwrap();
+    // Same installation sequence used by peer_retirement_tests; native cap effects are sinks.
+    let mut installation = PeerInstallation::new(registration, executor + 100).ok().unwrap();
+    installation.install(|_, _| Ok::<_, u8>(())).unwrap();
+    let route = installation.publish(peers, 1, 2, lanes()).unwrap();
+    installation.export(peers, 1, 2, lanes(),
+        PeerCapabilityDestination { cnode: executor + 200, slot: 6 }, |_, _| Ok::<_, u8>(())).unwrap();
+    installation.bind_space(executor + 300, |_| Ok::<_, u8>(())).unwrap();
+    let space = installation.space_binding().unwrap();
+    installation.start_autonomous(peers, 1, 2, lanes(), binding, space, |_,_| free(0),
+        |tcb| { assert_eq!(tcb, executor); Ok::<_, u8>(()) }).unwrap();
+    owner().installations.push(installation);
     (&mut *core::ptr::addr_of_mut!(NATIVE_PEERS)).push(NativePeer { route: Some(route),
         physical: PhysicalSource { kind: PhysicalSourceKind::SystemThread { id: executor } },
-        admission_fence: Fence, quarantined: false });
+        admission_fence: PeerAdmissionFence::new(), quarantined: false });
     route
 }
 unsafe fn queue(route: PeerRoute, value: u64) -> u64 {
@@ -294,11 +345,13 @@ unsafe fn queue(route: PeerRoute, value: u64) -> u64 {
 }
 unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
     OWNER = Some(Owner { receiver: Some(IngressReceiver::new(20, 40, 6).unwrap()),
-        replacements: Some(IngressReplyPool::new(20, 6).unwrap()), peers: Some(PeerRegistry::new(20, 2)) });
+        replacements: Some(IngressReplyPool::new(20, 6).unwrap()), peers: Some(PeerRegistry::new(20, 2)),
+        installations: Vec::new() });
     LANES = Some(Lanes::new(3, 4));
     NATIVE_PEERS = Vec::new(); WAITS = Vec::new(); TERMINATIONS=0; PUMP_ENTRIES=0; RESTORES=0; PARKS=0; ENTERED_FAILURE=false;
     REFUSED_ADMISSION = None; ADMISSION_ATTEMPTS = Vec::new(); ADMISSION_REFUSALS = Vec::new();
     TERMINATION_RETAINED=false; DROPPED_UNRESTORED_PARENTS=0;
+    STOP_MODE=None; STOP_EFFECTS=Vec::new();
     LAST_AUTONOMOUS_ATTEMPT = None;
     let blocked = stage_route(10, 30);
     let other = stage_route(11, 31);
@@ -520,6 +573,55 @@ fn refused_autonomous_wall_retirement_retains_the_exact_parked_parent() { unsafe
     assert_eq!(lanes().running(),None);
     assert_eq!(DROPPED_UNRESTORED_PARENTS,0,
         "a still-Parked parent is not transferred to root by Drop; retain the exact handle");
+} }
+#[test]
+fn root_no_held_acknowledged_stop_may_release_only_the_exact_execution_witness() { unsafe {
+    for mode in [StopMode::AckExact, StopMode::AckAlreadyExcluded] {
+        let s = scenario(false, true);
+        lanes().finish_dispatch(s.parent,32).unwrap();
+        ENTERED_FAILURE=true;
+        STOP_MODE=Some(mode);
+        let result=std::panic::catch_unwind(||root_autonomous_receive_boundary());
+        assert!(result.is_ok(), "a proven stopped and excluded root-origin route is recoverable");
+        assert_eq!(result.unwrap(), ReceiveOutcome::Empty,
+            "the actual root gate may continue once the exact stopped execution is excluded");
+        assert_eq!((&*core::ptr::addr_of!(STOP_EFFECTS)).as_slice(),
+                   &[(s.other, s.other.identity().executor)]);
+        assert_eq!(installation_phase(s.other),
+                   PeerInstallationPhase::Retiring(PeerRetirementPhase::Stopped));
+        assert!(!lanes().execution_busy());
+        let lane=s.other.identity().lane;
+        assert_eq!(lanes().phase(lane),Ok(LanePhase::Quarantined));
+        let dispatch=lanes().active_dispatch_identity(lane).unwrap().unwrap();
+        let reply=lanes().binding(lane).unwrap().reply_object;
+        assert_eq!(owner().receiver.as_ref().unwrap().stored_reply_acknowledged(s.other,dispatch,reply),Ok(false));
+        assert_eq!(owner().peers.as_ref().unwrap().resolve(s.other.badge()), None);
+        assert_eq!((TERMINATIONS,PUMP_ENTRIES,PARKS,RESTORES),(1,1,0,0));
+        assert_eq!(lanes().active_dispatch_identity(s.blocked.identity().lane),Ok(Some(s.old_dispatch)));
+    }
+} }
+#[test]
+fn root_no_held_uncertain_or_foreign_stop_never_allows_fresh_receive() { unsafe {
+    for mode in [StopMode::UncertainExact, StopMode::UncertainNoRunning, StopMode::AckForeign] {
+        let s = scenario(false, true);
+        lanes().finish_dispatch(s.parent,32).unwrap();
+        ENTERED_FAILURE=true;
+        STOP_MODE=Some(mode);
+        let result=std::panic::catch_unwind(||root_autonomous_receive_boundary());
+        assert!(result.is_ok(), "retained root-origin failure is a typed containment boundary");
+        assert_eq!(result.unwrap(), ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement));
+        let stopped=if mode==StopMode::AckForeign {s.blocked} else {s.other};
+        assert_eq!((&*core::ptr::addr_of!(STOP_EFFECTS)).as_slice(),
+                   &[(stopped, stopped.identity().executor)]);
+        assert_eq!(installation_phase(stopped), PeerInstallationPhase::Retiring(
+            if mode==StopMode::AckForeign {PeerRetirementPhase::Stopped} else {PeerRetirementPhase::Stopping}));
+        let lane=s.other.identity().lane;
+        let dispatch=lanes().active_dispatch_identity(lane).unwrap().unwrap();
+        let reply=lanes().binding(lane).unwrap().reply_object;
+        assert_eq!(owner().receiver.as_ref().unwrap().stored_reply_acknowledged(s.other,dispatch,reply),Ok(false));
+        assert_eq!(lanes().running(), if mode==StopMode::UncertainNoRunning {None} else {Some(lane)});
+        assert_eq!((TERMINATIONS,PUMP_ENTRIES,PARKS,RESTORES),(1,1,0,0));
+    }
 } }
 #[test]
 fn retained_autonomous_wall_at_the_root_is_not_a_panic_or_receive() { unsafe {

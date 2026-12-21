@@ -102,6 +102,33 @@ impl Fixture {
             .ok()
             .unwrap();
     }
+    fn autonomous_admitted(&mut self) -> (LaneDispatchIdentity, crate::IngressReplyPool<u64>) {
+        // Actual acknowledged autonomous startup, with no bootstrap dispatch or ready message.
+        self.owner.start_autonomous(
+            &self.peers, 7, 8, &mut self.lanes, binding(), space(), free,
+            |tcb| { assert_eq!(tcb, 11); Ok::<_, u8>(()) },
+        ).unwrap();
+        assert_eq!(self.owner.phase(), PeerInstallationPhase::ResumeAcknowledged);
+        assert_eq!(self.lanes.running(), None);
+        let route = self.owner.route();
+        self.receiver.begin_receive(&self.lanes).unwrap();
+        self.receiver.capture(100).ok().unwrap();
+        self.receiver.resolve(IngressReceiveDisposition::Call).ok().unwrap();
+        self.receiver.retain(
+            &self.lanes, ComponentIngress::new(22, 41).unwrap(),
+            &mut self.peers, route.badge(), bound,
+        ).ok().unwrap();
+        let mut pool = crate::IngressReplyPool::new(22, 2).unwrap();
+        let dispatch = pool.admit(
+            &mut self.receiver, route, &mut self.lanes, &self.peers, 7, 8,
+            |_, reply| Ok::<_, u8>(if reply == 33 {
+                ReplyBindingObservation::Free
+            } else { ReplyBindingObservation::BoundToTarget }),
+        ).unwrap();
+        assert!(pool.excludes_reply(33));
+        assert_eq!(self.lanes.binding(dispatch.lane()).unwrap().reply_object, 40);
+        (dispatch, pool)
+    }
     fn admitted(&mut self) -> LaneDispatchIdentity {
         let dispatch = self.bootstrap();
         self.capture(dispatch, 100);
@@ -259,6 +286,97 @@ fn failed_final_query_keeps_all_calls_and_uncertain_reply_attempt() {
         .cancel_stopped_route(&f.owner, &mut f.lanes, &mut f.peers, &mut output, free)
         .unwrap();
     assert_eq!(output.len(), 2);
+}
+
+// RED: the only currently available stopped-route drainage API leaves an exact,
+// acknowledged autonomous containment fence permanently quarantined. GREEN must
+// replace this case's generic quarantine/drain calls with the new sealed scoped
+// autonomous token path. Keep the independent generic rejection controls below.
+#[test]
+fn exact_autonomous_stop_then_execution_exclusion_can_later_drain_retained_transport() {
+    let mut f = Fixture::new();
+    let (dispatch, mut pool) = f.autonomous_admitted();
+    f.capture(dispatch, 200);
+    let route = f.owner.route();
+    let reply = f.lanes.binding(dispatch.lane()).unwrap().reply_object;
+    f.stop();
+    assert_eq!(f.owner.phase(), PeerInstallationPhase::Retiring(PeerRetirementPhase::Stopped));
+    let mut output = Vec::new();
+    // A read-only binding query failed. No cancellation, retirement or Reply effect occurred.
+    assert_eq!(
+        f.receiver.cancel_stopped_route(&f.owner, &mut f.lanes, &mut f.peers,
+            &mut output, |_, queried| if queried == 41 { Err(8u8) } else { free(11, queried) }),
+        Err(StoppedRouteError::Query(8))
+    );
+    assert!(output.is_empty());
+    assert_eq!(f.lanes.running(), Some(dispatch.lane()));
+    assert_eq!(f.peers.state(route), Ok((PeerPhase::Retiring, 2)));
+    f.owner.quarantine_stopped_dispatch(&f.peers, &mut f.lanes, dispatch, reply).unwrap();
+    assert_eq!(f.lanes.phase(dispatch.lane()), Ok(LanePhase::Quarantined));
+    assert_eq!(f.lanes.running(), None);
+    assert_eq!(f.lanes.active_dispatch_identity(dispatch.lane()), Ok(Some(dispatch)));
+    assert_eq!(f.receiver.stored_reply_acknowledged(route, dispatch, reply), Ok(false));
+    assert_eq!(f.peers.resolve(route.badge()), None);
+    assert_eq!(f.peers.state(route), Ok((PeerPhase::Retiring, 2)));
+    let independent = f.lanes.allocate(LaneBinding {
+        executor_id: 99, receive_endpoint: 100, reply_object: 101,
+    }).unwrap();
+    f.lanes.begin_dispatch(independent, 101).unwrap();
+    // Current generic API returns Busy here, despite real Stop ACK, exact
+    // admission/dispatch/Reply and no semantic owners. The specialized API
+    // must permit the same exact owner to retry without stopping again.
+    let retried = f.receiver.cancel_stopped_route(&f.owner, &mut f.lanes,
+        &mut f.peers, &mut output, free);
+    assert_eq!(retried, Ok(()), "exact stopped autonomous transport needs a scoped drain after execution exclusion");
+    assert_eq!(output.len(), 2);
+    assert!(output[0].reply.is_none());
+    assert_eq!(output[0].message, 100);
+    assert_eq!(output[1].reply.as_ref().unwrap().reply(), 41);
+    assert_eq!(output[1].message, 200);
+    assert_eq!(f.lanes.phase(dispatch.lane()), Ok(LanePhase::Idle));
+    assert_eq!(f.lanes.active_dispatch_identity(dispatch.lane()), Ok(None));
+    assert_eq!(f.lanes.running(), Some(independent));
+    assert_eq!(f.peers.state(route), Ok((PeerPhase::Retiring, 0)));
+    pool.insert_pending(&mut output[1].reply, &f.receiver, &f.lanes,
+        |_| Ok::<_, u8>(ReplyBindingObservation::Free)).unwrap();
+    assert!(pool.excludes_reply(33) && pool.excludes_reply(41));
+    f.owner.prove_retirement_drain(&f.peers, &f.lanes, |_| Ok::<_, u8>(true)).unwrap();
+}
+
+#[test]
+fn generic_quarantined_dispatch_stays_excluded_without_transport_drain() {
+    let mut f = Fixture::new();
+    let dispatch = f.admitted(); // Bootstrap provider, not autonomous.
+    let route = f.owner.route();
+    f.capture(dispatch, 200);
+    f.stop();
+    f.owner.quarantine_stopped_dispatch(&f.peers, &mut f.lanes, dispatch, 40).unwrap();
+    let mut output = Vec::new();
+    assert_eq!(f.receiver.cancel_stopped_route(&f.owner, &mut f.lanes,
+        &mut f.peers, &mut output, no_query), Err(StoppedRouteError::Busy));
+    assert!(output.is_empty());
+    assert_eq!(f.peers.state(route), Ok((PeerPhase::Retiring, 2)));
+    assert_eq!(f.lanes.active_dispatch_identity(dispatch.lane()), Ok(Some(dispatch)));
+    assert_eq!(f.lanes.phase(dispatch.lane()), Ok(LanePhase::Quarantined));
+    assert_eq!(f.receiver.stored_reply_acknowledged(route, dispatch, 40), Ok(false));
+}
+
+#[test]
+fn quarantined_autonomous_transport_does_not_cancel_a_live_semantic_owner() {
+    let mut f = Fixture::new();
+    let (dispatch, _pool) = f.autonomous_admitted();
+    let route = f.owner.route();
+    f.lanes.suspend_running(dispatch.lane(), 40, 9).unwrap();
+    f.lanes.resume_external(dispatch.lane(), 40, 9).unwrap();
+    f.stop();
+    f.owner.quarantine_stopped_dispatch(&f.peers, &mut f.lanes, dispatch, 40).unwrap();
+    let mut output = Vec::new();
+    assert_eq!(f.receiver.cancel_stopped_route(&f.owner, &mut f.lanes,
+        &mut f.peers, &mut output, no_query), Err(StoppedRouteError::SemanticOwners));
+    assert!(output.is_empty());
+    assert_eq!(f.peers.state(route), Ok((PeerPhase::Retiring, 1)));
+    assert_eq!(f.lanes.external_top(dispatch.lane()), Ok(Some(9)));
+    assert_eq!(f.lanes.active_dispatch_identity(dispatch.lane()), Ok(Some(dispatch)));
 }
 
 #[test]
