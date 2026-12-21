@@ -152,6 +152,33 @@ impl SourceIoctlPageObservation {
             self.holder_kind, self.holder_dispatch,
             self.holder_lane_generation, self.holder_client_generation]
     }
+
+    fn has_no_holder(self) -> bool {
+        self.holder_kind == 0 && self.holder_dispatch == 0
+            && self.holder_lane_generation == 0 && self.holder_client_generation == 0
+    }
+
+    pub(crate) fn is_active_user_page(self) -> bool {
+        self.request_kind == win32k_subsystem::WIN32K_REQUEST_USER_ORIGIN
+            && self.request_ssn != 0 && self.client_tid != 0 && self.client_badge != 0
+            && self.holder_kind == 2 && self.header_dispatch != 0
+            && self.header_dispatch == self.holder_dispatch
+            && self.holder_lane_generation != 0 && self.holder_client_generation != 0
+    }
+
+    /// Preserve stable page and owner shape, excluding the per-dispatch receipt ids.
+    pub(crate) fn steady_shape(self) -> [u8; 64] {
+        let fields = [
+            self.request_kind, self.request_ssn, self.client_pi, self.client_tid,
+            self.client_badge, self.holder_kind, self.holder_lane_generation,
+            self.holder_client_generation,
+        ];
+        let mut shape = [0; 64];
+        for (bytes, value) in shape.chunks_exact_mut(8).zip(fields) {
+            bytes.copy_from_slice(&value.to_le_bytes());
+        }
+        shape
+    }
 }
 
 pub(crate) unsafe fn source_ioctl_page_observation() -> SourceIoctlPageObservation {
@@ -197,6 +224,27 @@ unsafe fn trace_source_ioctl_handoff(
     before: SourceIoctlPageObservation, after: SourceIoctlPageObservation,
 ) {
     let Some(sample) = source_ioctl_handoff_sample() else { return; };
+    // Only ordinary completed handoffs without displaced page authority are repeatable
+    // diagnostics. Keep the original sample budget, rare receipts and representative powers.
+    let source_terminal = win32k_subsystem::WIN32K_REQUEST_SOURCE_IOCTL_TERMINAL;
+    if crate::serial_records::is_root_executor()
+        && stage == b"return" && dispatch_id != 0 && packet != 0 && length != 0
+        && prior_dispatch == 0 && !parent_selected && !parent_restored && completed
+        && before.has_no_holder() && after.has_no_holder()
+        && before.header_dispatch != 0 && before.header_dispatch != dispatch_id
+        && ((before.request_kind == win32k_subsystem::WIN32K_REQUEST_USER_ORIGIN
+                && before.request_ssn != 0 && before.client_tid != 0 && before.client_badge != 0)
+            || (before.request_kind == source_terminal && before.request_ssn == 0
+                && before.client_tid == 0 && before.client_badge == 0))
+        && after.header_dispatch == dispatch_id && after.request_kind == source_terminal
+        && after.request_ssn == 0 && after.client_tid == 0 && after.client_badge == 0
+        && !crate::steady_trace::admit(crate::steady_trace::Stream::SourceIoctlHandoff, &[
+            &length.to_le_bytes(), &before.steady_shape(), &after.steady_shape(),
+        ])
+        && !sample.is_power_of_two()
+    {
+        return;
+    }
     print_str(b"[source-ioctl-handoff] stage/sample/child-dispatch/packet/length/prior/parent-selected/parent-restored/completed=");
     print_str(stage);
     for value in [sample, dispatch_id, packet, length, prior_dispatch,
