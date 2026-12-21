@@ -20,8 +20,12 @@ fn checked_root_reply_park_validates_before_mutating_pool_or_main_slot() {
 
 #[test]
 fn maintenance_admission_retains_owner_if_root_reply_park_refuses() {
-    let admit = ROOT.split("unsafe fn admit_pending_win32k_dispatch(").nth(1).unwrap()
+    let admit = ROOT.split("unsafe fn admit_pending_root_maintenance_dispatch(").nth(1).unwrap()
+        .split("unsafe fn finish_root_maintenance_admission(").next().unwrap();
+    let finish = ROOT.split("unsafe fn finish_root_maintenance_admission(").nth(1).unwrap()
         .split("unsafe fn component_suspension_cancel_scope(").next().unwrap();
-    assert!(admit.contains("reply_park.try_commit()"));
+    assert!(finish.contains("if reply_park.try_commit().is_err() {\n        return false;"));
     assert!(admit.contains("retained_failure: true"));
+    assert!(admit.contains("if finish_root_maintenance_admission(ticket, yielded, reply_park) {"));
+    assert!(admit.contains("handoff.maintenance_ticket = Some(ticket);"));
 }

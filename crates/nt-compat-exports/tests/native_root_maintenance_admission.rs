@@ -5,29 +5,65 @@ const OWNER: &str = include_str!("../../../components/ntos-executive/src/root_ma
 
 #[test]
 fn maintenance_snapshot_is_durable_before_any_physical_hold_effect() {
-    let admit = ROOT.split("unsafe fn admit_pending_win32k_dispatch(").nth(1)
-        .expect("win32k handoff").split("unsafe fn component_suspension_cancel_scope(")
-        .next().unwrap();
-    let maintenance = admit.split("if win32k_glue::pending_root_maintenance_dispatch_is_some() {")
+    let maintenance = ROOT.split("unsafe fn admit_pending_root_maintenance_dispatch(")
         .nth(1).expect("root maintenance branch")
-        .split("// One native yield carries one suspension").next().unwrap();
+        .split("unsafe fn finish_root_maintenance_admission(").next().unwrap();
+    let finish = ROOT.split("unsafe fn finish_root_maintenance_admission(")
+        .nth(1).expect("root maintenance effect stage")
+        .split("unsafe fn component_suspension_cancel_scope(").next().unwrap();
     for required in [
         "root_maintenance_owner::reserve_capacity",
         "take_pending_root_maintenance_dispatch",
         "RootReplyPark::prepare",
         "root_maintenance_owner::retain",
-        "physical.acquire()",
-        "admit_root_maintenance_owned",
-        "reply_park.try_commit()",
+        "root_maintenance_owner::store_continuation",
+        "finish_root_maintenance_admission(ticket, yielded, reply_park)",
     ] {
         assert!(maintenance.contains(required), "missing retained maintenance admission step: {required}");
     }
+    for required in [
+        "physical.acquire()",
+        "take_continuation(ticket)",
+        "admit_root_maintenance_owned",
+        "restore_continuation(ticket, continuation)",
+        "mark_admitted(ticket, key)",
+        "reply_park.try_commit()",
+    ] {
+        assert!(finish.contains(required), "missing physical maintenance admission step: {required}");
+    }
     assert!(maintenance.find("root_maintenance_owner::retain").unwrap()
-        < maintenance.find("physical.acquire()").unwrap(),
+        < maintenance.find("root_maintenance_owner::store_continuation").unwrap());
+    assert!(maintenance.find("root_maintenance_owner::store_continuation").unwrap()
+        < maintenance.find("finish_root_maintenance_admission(ticket, yielded, reply_park)").unwrap(),
         "the physical effect must follow the durable owner record");
-    assert!(maintenance.find("admit_root_maintenance_owned").unwrap()
-        < maintenance.find("reply_park.try_commit()").unwrap(),
+    assert!(finish.find("physical.acquire()").unwrap()
+        < finish.find("take_continuation(ticket)").unwrap());
+    assert!(finish.find("admit_root_maintenance_owned").unwrap()
+        < finish.find("reply_park.try_commit()").unwrap(),
         "the root Reply must park only after the typed continuation owns it");
+}
+
+#[test]
+fn maintenance_handoff_keeps_existing_dispatch_priority_and_exact_failure_ticket() {
+    let admit = ROOT.split("unsafe fn admit_pending_win32k_dispatch(").nth(1).unwrap()
+        .split("unsafe fn admit_pending_root_maintenance_dispatch(").next().unwrap();
+    let nested = admit.find("pending_nested_restore_dispatch_is_some").unwrap();
+    let ordinary = admit.find("ordinary_gui_copyout_owner::next_unparked()").unwrap();
+    let maintenance = admit.find("pending_root_maintenance_dispatch_is_some").unwrap();
+    let yield_plan = admit.find("yield_handoff::plan(").unwrap();
+    assert!(nested < ordinary && ordinary < maintenance && maintenance < yield_plan);
+    assert!(admit[maintenance..yield_plan].contains(
+        "return admit_pending_root_maintenance_dispatch(callback_suspended, destination);"));
+    let stage = ROOT.split("unsafe fn admit_pending_root_maintenance_dispatch(").nth(1).unwrap()
+        .split("unsafe fn finish_root_maintenance_admission(").next().unwrap();
+    assert!(stage.find("destination != HostedContinuationDestination::Win32k || callback_suspended").unwrap()
+        < stage.find("root_maintenance_owner::reserve_capacity").unwrap());
+    assert!(stage.contains("handoff.maintenance_ticket = Some(ticket);"));
+    assert!(stage.contains("handoff.admitted_dispatch_id = pending.snapshot.dispatch.dispatch_id;"));
+    assert!(stage.contains("retained_failure: true"));
+    assert!(stage.contains("if finish_root_maintenance_admission(ticket, yielded, reply_park) {"));
+    assert!(stage.contains("handoff.parked = true;"));
+    assert!(stage.contains("handoff.retained_failure = false;"));
 }
 
 #[test]

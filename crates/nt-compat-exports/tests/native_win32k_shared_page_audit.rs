@@ -81,6 +81,14 @@ fn every_win32k_pump_return_settles_the_page_once() {
                 "{pump} settles the shared page exactly once after it returns");
             continue;
         }
+        if pump == "component_pump_continue_receive(&channel" {
+            assert_eq!(after.matches("classify_resumed_receive(").count(), 1,
+                "{pump} hands its returned pump to the classifier exactly once");
+            let classify = enclosing_fn(source, "classify_resumed_receive(\n    pending:");
+            assert_eq!(classify.matches("settle_pump_page(").count(), 1,
+                "{pump} settles the shared page exactly once after it returns");
+            continue;
+        }
         assert_eq!(after.matches("settle_pump_page(").count(), 1,
             "{pump} settles the shared page exactly once after it returns");
     }

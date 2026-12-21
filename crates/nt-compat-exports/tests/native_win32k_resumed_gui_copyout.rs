@@ -54,7 +54,7 @@ const OWNED: [(&str, &str, &str, &str); 4] = [
     // plain Resuming frame.
     (
         RECEIVE,
-        "pub(crate) unsafe fn resume_suspended_receive_component(",
+        "unsafe fn classify_resumed_receive(",
         "settle_pump_page(",
         "ReceivePumpCompletion::GuiCopyoutPending(pump, channel, callback_transfer)",
     ),

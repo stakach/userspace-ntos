@@ -3701,7 +3701,7 @@ unsafe fn admit_pending_win32k_dispatch(
     let mut admitted_dispatch_id = 0;
     let mut parked = false;
     let mut provider_wait_admitted = false;
-    let mut maintenance_ticket = None;
+    let maintenance_ticket = None;
     let mut retained_failure = false;
     if win32k_glue::pending_nested_restore_dispatch_is_some() {
         if callback_suspended {
@@ -3777,152 +3777,7 @@ unsafe fn admit_pending_win32k_dispatch(
         };
     }
     if win32k_glue::pending_root_maintenance_dispatch_is_some() {
-        // Initial-thread callouts cannot transfer this ordinary hosted syscall checkpoint.
-        // Leave the pending snapshot in its global cell on every pre-effect refusal.
-        if destination != HostedContinuationDestination::Win32k || callback_suspended {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        }
-        let root_reply = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
-        if root_reply == 0 {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        }
-        let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        };
-        let Some(reservation) = root_maintenance_owner::reserve_capacity() else {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        };
-        let Some(pending) = win32k_glue::take_pending_root_maintenance_dispatch() else {
-            root_maintenance_owner::cancel_reservation(reservation);
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        };
-        trace_cursor_lookup_owner("handoff-kind:maintenance", pending.snapshot.client,
-            pending.snapshot.dispatch.ssn, pending.snapshot.dispatch.dispatch_id,
-            Some(pending.snapshot.dispatch.lane), true, true, false);
-        // The reservation makes this memory-only transfer allocation free. A defensive refusal
-        // returns the snapshot to its pending cell before any physical effect can enter.
-        let ticket = match root_maintenance_owner::retain(reservation, pending, root_reply) {
-            Ok(ticket) => ticket,
-            Err(pending) => {
-                let _ = win32k_glue::restore_pending_root_maintenance_dispatch(pending);
-                root_maintenance_owner::cancel_reservation(reservation);
-                return PendingWin32kHandoff {
-                    callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                    maintenance_ticket, retained_failure: true, fenced: false,
-                };
-            }
-        };
-        maintenance_ticket = Some(ticket);
-        admitted_dispatch_id = pending.snapshot.dispatch.dispatch_id;
-        let yielded = pending.yielded;
-        let lane = yielded.dispatch.lane();
-        let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
-        let exact = root_reply != 0
-            && pending.snapshot.callback_token.is_none()
-            && pending.snapshot.pump.reply_cap == yielded.reply
-            && pending.snapshot.dispatch.lane == lane
-            && pending.snapshot.dispatch.dispatch_id == yielded.owner.dispatch_id
-            && yielded.route.identity().lane == lane
-            && lanes.is_dispatch_identity_active(yielded.dispatch)
-            && lanes.phase(lane) == Ok(nt_component_suspension::LanePhase::Running)
-            && lanes.binding(lane).is_ok_and(|binding| {
-                binding.reply_object == yielded.reply
-                    && binding.executor_id == pending.snapshot.channel.tcb
-                    && binding.receive_endpoint == pending.snapshot.channel.fault_ep
-            })
-            && crate::spawn_hosts::shared_ingress::owner::runtime::dispatch(yielded.route)
-                .is_ok_and(|dispatch| dispatch == yielded.dispatch)
-            && crate::spawn_hosts::shared_ingress::owner::runtime::current_reply(yielded.route)
-                .is_ok_and(|reply| reply == yielded.reply)
-            && crate::spawn_hosts::shared_ingress::owner::runtime::channel_route(&pending.snapshot.channel)
-                .is_ok_and(|route| route == Some(yielded.route))
-            && win32k_glue::win32k_client_context_is_admitted(pending.snapshot.client)
-            && crate::current_win32k_provider_domain().is_some_and(|provider| {
-                provider.domain == yielded.owner.provider_domain
-                    && provider.generation == yielded.owner.provider_generation
-            });
-        if !exact {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        }
-        let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        };
-        let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
-            pending: PendingComponentDispatch::RootMaintenance(pending),
-            return_target,
-            destination,
-        });
-        if !root_maintenance_owner::store_continuation(ticket, continuation) {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        }
-        let acquired = root_maintenance_owner::with_physical(ticket, |physical| physical.acquire())
-            .is_some_and(|result| result.is_ok());
-        if !acquired {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        }
-        let key = nt_component_suspension::SuspensionKey::root_maintenance(yielded.dispatch.epoch());
-        let sequence = next_dispatcher_wait_sequence();
-        let Some(continuation) = root_maintenance_owner::take_continuation(ticket) else {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        };
-        let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
-        if let Err((_, continuation)) = lanes.admit_root_maintenance_owned(
-            lane, yielded.reply, yielded.dispatch, key, sequence, yielded.owner,
-            yielded.captured_pass, continuation,
-        ) {
-            let _ = root_maintenance_owner::restore_continuation(ticket, continuation);
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        }
-        if !root_maintenance_owner::mark_admitted(ticket, key) {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        }
-        if reply_park.try_commit().is_err() {
-            return PendingWin32kHandoff {
-                callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-                maintenance_ticket, retained_failure: true, fenced: false,
-            };
-        }
-        parked = true;
-        return PendingWin32kHandoff {
-            callback_suspended, admitted_dispatch_id, parked, provider_wait_admitted,
-            maintenance_ticket, retained_failure, fenced: false,
-        };
+        return admit_pending_root_maintenance_dispatch(callback_suspended, destination);
     }
     // One native yield carries one suspension, and it belongs to the dispatch that just ran.
     // Every pending record is admitted here or fenced; none outlives the handoff that saw it.
@@ -4018,6 +3873,134 @@ unsafe fn admit_pending_win32k_dispatch(
         callback_suspended: plan.callback, admitted_dispatch_id, parked, provider_wait_admitted,
         maintenance_ticket, retained_failure, fenced: false,
     }
+}
+
+// The retained maintenance snapshot and continuation transfer have independent scratch
+// lifetimes. Keep them out of the ordinary dispatcher frame and out of each other's frame.
+#[inline(never)]
+unsafe fn admit_pending_root_maintenance_dispatch(
+    callback_suspended: bool,
+    destination: HostedContinuationDestination,
+) -> PendingWin32kHandoff {
+    let mut handoff = PendingWin32kHandoff {
+        callback_suspended, admitted_dispatch_id: 0, parked: false, provider_wait_admitted: false,
+        maintenance_ticket: None, retained_failure: true, fenced: false,
+    };
+    // Initial-thread callouts cannot transfer this ordinary hosted syscall checkpoint.
+    // Leave the pending snapshot in its global cell on every pre-effect refusal.
+    if destination != HostedContinuationDestination::Win32k || callback_suspended {
+        return handoff;
+    }
+    let root_reply = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
+    if root_reply == 0 {
+        return handoff;
+    }
+    let Some(reply_park) = root_reply_park::RootReplyPark::prepare() else {
+        return handoff;
+    };
+    let Some(reservation) = root_maintenance_owner::reserve_capacity() else {
+        return handoff;
+    };
+    let Some(pending) = win32k_glue::take_pending_root_maintenance_dispatch() else {
+        root_maintenance_owner::cancel_reservation(reservation);
+        return handoff;
+    };
+    trace_cursor_lookup_owner("handoff-kind:maintenance", pending.snapshot.client,
+        pending.snapshot.dispatch.ssn, pending.snapshot.dispatch.dispatch_id,
+        Some(pending.snapshot.dispatch.lane), true, true, false);
+    // The reservation makes this memory-only transfer allocation free. A defensive refusal
+    // returns the snapshot to its pending cell before any physical effect can enter.
+    let ticket = match root_maintenance_owner::retain(reservation, pending, root_reply) {
+        Ok(ticket) => ticket,
+        Err(pending) => {
+            let _ = win32k_glue::restore_pending_root_maintenance_dispatch(pending);
+            root_maintenance_owner::cancel_reservation(reservation);
+            return handoff;
+        }
+    };
+    handoff.maintenance_ticket = Some(ticket);
+    handoff.admitted_dispatch_id = pending.snapshot.dispatch.dispatch_id;
+    let yielded = pending.yielded;
+    let lane = yielded.dispatch.lane();
+    let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+    let exact = root_reply != 0
+        && pending.snapshot.callback_token.is_none()
+        && pending.snapshot.pump.reply_cap == yielded.reply
+        && pending.snapshot.dispatch.lane == lane
+        && pending.snapshot.dispatch.dispatch_id == yielded.owner.dispatch_id
+        && yielded.route.identity().lane == lane
+        && lanes.is_dispatch_identity_active(yielded.dispatch)
+        && lanes.phase(lane) == Ok(nt_component_suspension::LanePhase::Running)
+        && lanes.binding(lane).is_ok_and(|binding| {
+            binding.reply_object == yielded.reply
+                && binding.executor_id == pending.snapshot.channel.tcb
+                && binding.receive_endpoint == pending.snapshot.channel.fault_ep
+        })
+        && crate::spawn_hosts::shared_ingress::owner::runtime::dispatch(yielded.route)
+            .is_ok_and(|dispatch| dispatch == yielded.dispatch)
+        && crate::spawn_hosts::shared_ingress::owner::runtime::current_reply(yielded.route)
+            .is_ok_and(|reply| reply == yielded.reply)
+        && crate::spawn_hosts::shared_ingress::owner::runtime::channel_route(&pending.snapshot.channel)
+            .is_ok_and(|route| route == Some(yielded.route))
+        && win32k_glue::win32k_client_context_is_admitted(pending.snapshot.client)
+        && crate::current_win32k_provider_domain().is_some_and(|provider| {
+            provider.domain == yielded.owner.provider_domain
+                && provider.generation == yielded.owner.provider_generation
+        });
+    if !exact {
+        return handoff;
+    }
+    let Ok(return_target) = HostedReturnTarget::new(root_reply, None) else {
+        return handoff;
+    };
+    let continuation = ComponentNativeContinuation::Hosted(HostedNativeContinuation {
+        pending: PendingComponentDispatch::RootMaintenance(pending),
+        return_target,
+        destination,
+    });
+    if !root_maintenance_owner::store_continuation(ticket, continuation) {
+        return handoff;
+    }
+    if finish_root_maintenance_admission(ticket, yielded, reply_park) {
+        handoff.parked = true;
+        handoff.retained_failure = false;
+    }
+    handoff
+}
+
+// Only the exact stored continuation crosses the physical acquire/admit/park boundary.
+#[inline(never)]
+unsafe fn finish_root_maintenance_admission(
+    ticket: root_maintenance_owner::RootMaintenanceTicket,
+    yielded: win32k_glue::RootMaintenanceYield,
+    reply_park: root_reply_park::RootReplyPark,
+) -> bool {
+    let lane = yielded.dispatch.lane();
+    let acquired = root_maintenance_owner::with_physical(ticket, |physical| physical.acquire())
+        .is_some_and(|result| result.is_ok());
+    if !acquired {
+        return false;
+    }
+    let key = nt_component_suspension::SuspensionKey::root_maintenance(yielded.dispatch.epoch());
+    let sequence = next_dispatcher_wait_sequence();
+    let Some(continuation) = root_maintenance_owner::take_continuation(ticket) else {
+        return false;
+    };
+    let lanes = &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS);
+    if let Err((_, continuation)) = lanes.admit_root_maintenance_owned(
+        lane, yielded.reply, yielded.dispatch, key, sequence, yielded.owner,
+        yielded.captured_pass, continuation,
+    ) {
+        let _ = root_maintenance_owner::restore_continuation(ticket, continuation);
+        return false;
+    }
+    if !root_maintenance_owner::mark_admitted(ticket, key) {
+        return false;
+    }
+    if reply_park.try_commit().is_err() {
+        return false;
+    }
+    true
 }
 
 unsafe fn component_suspension_cancel_scope(

@@ -288,19 +288,45 @@ class StaticRootDepthTests(unittest.TestCase):
 
 
 class ServiceLoopFrameBudgetTests(unittest.TestCase):
+    # Historical measurements use exact symbols: adding a newly gated function must not
+    # silently reassign the old measurements to different functions.
     # #703 step 1 measured these frames on the CI-identical build of the faulting image.
-    STEP1_FRAMES = dict(zip(SERVICE_LOOP_FUNCTIONS, (343_608, 337_416, 297_448, 249_384)))
-    # #703 step 2 left these in-loop frames over the budget; the rest of the list was within.
-    STEP2_FRAMES = dict.fromkeys(SERVICE_LOOP_FUNCTIONS, 0x1000) | dict(zip(SERVICE_LOOP_FUNCTIONS, (
-        51_880, 1_320, 44_088, 17_336, 233_544, 174_584, 176_008, 136_744, 122_936, 86_296,
-        146_744, 119_880, 103_704, 219_064, 232_072,
-    )))
-    # #703 step 3 left these loop-reachable frames over the budget (initialize_accepted_completion
-    # did not exist yet; its work was inlined into deliver).
-    STEP3_FRAMES = dict.fromkeys(SERVICE_LOOP_FUNCTIONS, 0x1000) | dict(zip(
-        SERVICE_LOOP_FUNCTIONS[15:],
-        (86_120, 0x1000, 76_808, 75_640, 69_496, 66_920, 66_296),
-    ))
+    STEP1_FRAMES = {
+        "ntos_executive::service_sec_image::component_resume::maintenance::run_root_maintenance": 343_608,
+        "ntos_executive::service_sec_image::component_terminal::drain_for": 337_416,
+        "ntos_executive::service_sec_image::component_resume::execute::run_receive": 297_448,
+        "ntos_executive::service_sec_image::component_resume::execute::finish_hosted_resume": 249_384,
+    }
+    # #703 step 2 left these in-loop frames over the budget; the rest were within.
+    STEP2_FRAMES = dict.fromkeys(SERVICE_LOOP_FUNCTIONS, 0x1000) | {
+        "ntos_executive::service_sec_image::component_resume::maintenance::run_root_maintenance": 51_880,
+        "ntos_executive::service_sec_image::component_terminal::drain_for": 1_320,
+        "ntos_executive::service_sec_image::component_resume::execute::run_receive": 44_088,
+        "ntos_executive::service_sec_image::component_resume::execute::finish_hosted_resume": 17_336,
+        "ntos_executive::service_sec_image::run_ordinary_gui_copyout": 233_544,
+        "ntos_executive::service_sec_image::component_terminal::retain_callback_transfer": 174_584,
+        "ntos_executive::service_sec_image::component_resume::maintenance::transfer_callback_terminal": 176_008,
+        "ntos_executive::service_sec_image::component_terminal::retire_acknowledged": 136_744,
+        "ntos_executive::service_sec_image::component_terminal::deliver_output_stage": 122_936,
+        "ntos_executive::service_sec_image::component_resume::execute::rearm_reparked": 86_296,
+        "ntos_executive::service_sec_image::component_resume::execute::run_hosted": 146_744,
+        "ntos_executive::service_sec_image::component_resume::execute::resume_gui_copyout": 119_880,
+        "ntos_executive::service_sec_image::nested_restore_owner::run_one": 103_704,
+        "ntos_executive::service_sec_image::nested_restore_owner::retain": 219_064,
+        "ntos_executive::service_sec_image::nested_restore_owner::transfer_nested_repark": 232_072,
+    }
+    # #703 step 3 left these loop-reachable frames over the budget. The completion
+    # initializer did not exist yet; its work was inlined into deliver.
+    STEP3_FRAMES = dict.fromkeys(SERVICE_LOOP_FUNCTIONS, 0x1000) | {
+        "<ntos_executive::service_sec_image::kernel_provider_activation::CompletionDeliveryPass>::deliver": 86_120,
+        "ntos_executive::service_sec_image::kernel_provider_activation::initialize_accepted_completion": 4_096,
+        "ntos_executive::service_sec_image::spawn_requested_tp_worker": 76_808,
+        "ntos_executive::spawn_hosted_thread": 75_640,
+        "ntos_executive::spawn_hosted_thread_mechanism": 69_496,
+        "ntos_executive::win32k_glue::win32k_dispatch_wide_observed_inner": 66_920,
+        "ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions_inner"
+        "::<ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions::{closure#0}>": 66_296,
+    }
 
     def test_the_step1_service_loop_frames_fail_the_budget(self):
         # RED: every frame of the KVM 47996601776 chain is over the per-function budget.

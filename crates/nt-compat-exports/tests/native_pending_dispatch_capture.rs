@@ -206,8 +206,13 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
         Item::Fn(function) if function.sig.ident == "resume_suspended_receive_component" => Some(function),
         _ => None,
     }).expect("actual Receive repark bridge");
+    let classifier = receive.items.iter().find_map(|item| match item {
+        Item::Fn(function) if function.sig.ident == "classify_resumed_receive" => Some(function),
+        _ => None,
+    }).expect("actual Receive returned-pump classifier");
     let mut calls = Calls(Vec::new());
     calls.visit_block(&resume.block);
+    calls.visit_block(&classifier.block);
     assert!(!calls.0.iter().any(|call| call == "capture_initial_arg_snapshot" || call == "copy_nonoverlapping"),
         "Receive reparks must not reread original client aliases");
     fn saved_field(expression: &syn::Expr, name: &str) -> bool {
@@ -255,7 +260,7 @@ fn initial_wait_snapshot_capture_has_one_policy_and_reparks_keep_saved_bytes() {
         }
     }
     let mut reparks = ReceiveReparks::default();
-    reparks.visit_block(&resume.block);
+    reparks.visit_block(&classifier.block);
     assert!(reparks.receive && reparks.provider && reparks.lpc,
         "actual Receive, Provider and LPC reparks must preserve the saved original snapshot bytes");
 }
