@@ -82200,12 +82200,15 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
                 },
                 ..ch
             };
-            component_scheduler::service_continuation::settle_for_file_owner(match owner {
+            let pump = match owner {
                 Some(owner) => component_scheduler::hosted_component_pump_observed_retained(
                     &ch, Some(caller), owner),
                 None => component_scheduler::hosted_component_pump_with_caller_retained(
                     &ch, caller),
-            })
+            };
+            component_scheduler::service_continuation::settle_for_retained_file_owner(
+                pump, entry_file_wait,
+            )
         }
         (None, Some(owner)) => {
             let pump = component_scheduler::hosted_component_pump_observed_retained(

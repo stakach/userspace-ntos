@@ -830,6 +830,82 @@ fn trace_file_owner(stage: &[u8]) {
     print_str(b"\n");
 }
 
+/// An explicit detached File invocation can keep this exact already-entered scheduler restore.
+/// Check the row again after the pump returned; a copied capability is only a lookup witness.
+/// This decision does not restore a ticket, enter a component or send a Reply.
+#[inline(never)]
+unsafe fn retained_root_restore_exact(
+    pump: &HostedPumpRestore,
+    owner: &crate::driver_launch::EntryFileWait,
+) -> Option<(nested::NestedRestoreTicket, ChildWorkPhysicalIdentity)> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    if !(owner.parent.is_none() && owner.owner.current()
+        && crate::serial_records::is_root_executor()
+        && !crate::dispatcher_bootstrap::is_owned()
+        && runtime::running_lane().is_none())
+    {
+        return None;
+    }
+    let HostedPumpRestore::SchedulerYieldRetained(pending) = pump else { return None; };
+    let PendingSchedulerProgress::Restore(ticket) = pending.retry_progress()? else { return None; };
+    let physical = pump.child_work_identity()?;
+    // The retained channel, not its copied numeric route, must authenticate the provider.
+    if pending.entered.route != Some(physical.route)
+        || runtime::channel_route(&pending.entered.channel).ok() != Some(Some(physical.route))
+        || runtime::dispatch(physical.route).ok() != Some(physical.dispatch)
+        || runtime::current_reply(physical.route).ok() != Some(physical.reply_cap)
+        || ticket.identity().dispatch() != physical.dispatch
+        || !runtime::nested::ticket_matches_channel(ticket, physical.route, physical.reply_cap)
+    {
+        return None;
+    }
+    Some((ticket, physical))
+}
+
+/// Where the runtime root could block, let this real File owner deposit its already-entered
+/// receive-half restore instead. All other File and legacy settlement paths stay as before.
+pub(in crate::driver_launch) unsafe fn settle_for_retained_file_owner(
+    pump: HostedPumpRestore,
+    owner: Option<crate::driver_launch::EntryFileWait>,
+) -> HostedPumpRestore {
+    if let Some(owner) = owner.filter(|_| matches!(&pump, HostedPumpRestore::SchedulerYieldRetained(_))) {
+        let root_may_block = crate::service_sec_image::root_wait_may_block();
+        let scheduler_active = component_scheduler::is_active();
+        if root_may_block && !scheduler_active {
+            if let Some((ticket, physical)) = retained_root_restore_exact(&pump, &owner) {
+                if nt_component_suspension::settle_unfinished_with_root_retry(
+                    false, pump.has_outer_parent(), continuing().is_some(),
+                    scheduler_active, root_may_block, true,
+                ) == nt_component_suspension::UnfinishedSettle::Keep
+                {
+                    trace_retained_root_restore(&owner, ticket, &physical);
+                    return pump;
+                }
+            }
+        }
+    }
+    settle_for_file_owner(pump)
+}
+
+#[cold]
+#[inline(never)]
+fn trace_retained_root_restore(
+    owner: &crate::driver_launch::EntryFileWait,
+    ticket: nested::NestedRestoreTicket,
+    physical: &ChildWorkPhysicalIdentity,
+) {
+    static TRACED: AtomicU64 = AtomicU64::new(0);
+    let n = TRACED.fetch_add(1, Ordering::Relaxed) + 1;
+    if n > 16 && !n.is_power_of_two() { return; }
+    let (row, irp) = owner.trace_candidate();
+    let (index, generation) = ticket.trace_selector();
+    let lane = physical.dispatch.lane();
+    crate::serial_records::print_exact_line(format_args!(
+        "[file-root-restore-retained] n={} owner={}/{} ticket={}/{} scope={} route={} dispatch={}/{}/{} reply={}",
+        n, row, irp, index, generation, ticket.identity().sequence(), physical.route.badge(),
+        lane.index, lane.generation, physical.dispatch.epoch(), physical.reply_cap));
+}
+
 /// No lane X and no continuing step: root level waits; a nested scope has no owner yet.
 unsafe fn settle_parentless(unfinished: HostedPumpRestore) -> ServicePump {
     if component_scheduler::is_active() {

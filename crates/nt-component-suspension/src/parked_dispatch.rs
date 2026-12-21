@@ -134,13 +134,8 @@ pub const fn settle_unfinished(
     scheduler_active: bool,
     root_may_block: bool,
 ) -> UnfinishedSettle {
-    if outer_parent || continuing_service {
-        UnfinishedSettle::Settle
-    } else if awaiting_own_wake || scheduler_active || !root_may_block {
-        UnfinishedSettle::Keep
-    } else {
-        UnfinishedSettle::Settle
-    }
+    settle_unfinished_with_root_retry(awaiting_own_wake, outer_parent, continuing_service,
+        scheduler_active, root_may_block, false)
 }
 
 /// The native caller may supply an exact retained File owner and parentless
@@ -154,11 +149,15 @@ pub const fn settle_unfinished_with_root_retry(
     continuing_service: bool,
     scheduler_active: bool,
     root_may_block: bool,
-    _exact_retained_restore: bool,
+    exact_retained_restore: bool,
 ) -> UnfinishedSettle {
-    // RED: expose the new decision input without changing the existing policy.
-    settle_unfinished(awaiting_own_wake, outer_parent, continuing_service,
-        scheduler_active, root_may_block)
+    if outer_parent || continuing_service {
+        UnfinishedSettle::Settle
+    } else if exact_retained_restore || awaiting_own_wake || scheduler_active || !root_may_block {
+        UnfinishedSettle::Keep
+    } else {
+        UnfinishedSettle::Settle
+    }
 }
 
 /// A kept dispatch pump as its owner sees it at a root boundary.

@@ -76,7 +76,7 @@ fn unfinished_file_invocation_has_a_distinct_retention_path() {
     // at these callers, not from the generic parked-yield bit on queued targets.
     let file_entry = block(FILE, "    let pump = match (mode, scsi_srb_pump_owner.as_ref())", "\n    drop(scsi_srb_pump_owner);");
     assert!(file_entry.contains("Some(FilePumpMode::ChildWork)") && file_entry.contains("Some(FilePumpMode::Retained)"));
-    assert!(file_entry.contains("hosted_component_pump_with_caller_child_work") && file_entry.contains("settle_for_file_owner"));
+    assert!(file_entry.contains("hosted_component_pump_with_caller_child_work") && file_entry.contains("settle_for_retained_file_owner"));
     assert_eq!(file_entry.matches("parked_dispatch_yield: true, entry_file_wait,").count(), 2);
     assert!(FILE.contains("let entry_file_wait = mode.and_then(|_| EntryFileWait::capture("));
     let handoff = block(FILE, "    let mut continuation = FileIrpPumpContinuation {", "\n    Some(continuation.finish(out))");
