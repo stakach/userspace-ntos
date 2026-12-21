@@ -159,6 +159,9 @@ struct Owner {
 }
 static mut OWNER: Option<Owner> = None;
 static mut PM_ACCESS: Option<u32> = None;
+// Model the visible insertion contract of open_thread_by_client_id. The real
+// PM tests independently exercise Bound invisibility and exact publication.
+static mut PM_VISIBLE: bool = false;
 static mut WIRE: Option<(usize,Option<u64>)> = None;
 static mut IPC_BUFFER: [u64;nt_component_suspension::IPC_BUFFER_WORDS] = [0;nt_component_suspension::IPC_BUFFER_WORDS];
 static mut EXPECTED_GRANT: Option<(u32,u32)> = None;
@@ -174,6 +177,7 @@ fn reset() { unsafe {
         pml4:RUNTIME.pml4, tcb:RUNTIME.tcb, ready:true, shared_entered:false,
         thread:Some(Lifetime), object:None, stopped:false, finished:false, unreturned_public_handle:None });
     PM_ACCESS = None;
+    PM_VISIBLE = false;
     WIRE = None;
     IPC_BUFFER = [u64::MAX;nt_component_suspension::IPC_BUFFER_WORDS];
     EXPECTED_GRANT = None;
@@ -187,11 +191,15 @@ impl Pm {
     fn thread_kernel_object(&self, tid:u32) -> Option<u64> { (tid==WORKER_TID).then_some(BODY) }
     fn open_thread_by_client_id(&mut self, pid:u32, target:nt_process::ClientId, access:u32) -> Result<u32,u32> {
         assert_eq!((pid,target.unique_process,target.unique_thread),(CREATOR,WORKER_PID,WORKER_TID));
-        unsafe { assert!((*std::ptr::addr_of!(PM_ACCESS)).is_none()); PM_ACCESS=Some(access); }
+        unsafe {
+            assert!((*std::ptr::addr_of!(PM_ACCESS)).is_none());
+            PM_ACCESS=Some(access);
+            PM_VISIBLE=true;
+        }
         Ok(PUBLIC)
     }
     fn close_handle(&mut self, pid:u32, handle:u32) -> Result<(),u32> {
-        assert_eq!((pid,handle),(CREATOR,PUBLIC)); unsafe { PM_ACCESS=None; } Ok(())
+        assert_eq!((pid,handle),(CREATOR,PUBLIC)); unsafe { PM_ACCESS=None; PM_VISIBLE=false; } Ok(())
     }
 }
 mod service_sec_image {
@@ -263,6 +271,37 @@ fn assert_published(access:u32) {
         assert_eq!(object.key().body(),BODY);
         assert_eq!(row.unreturned_public_handle,Some((CREATOR,PUBLIC)));
         assert_eq!(*std::ptr::addr_of!(PM_ACCESS),Some(access));
+    }
+}
+#[test]
+fn native_create_prepares_invisible_handle_before_any_reply_or_copyout() {
+    reset();
+    // Execute the actual root publish_object before any transport sink can
+    // issue a Reply. The creator has not written its output or sent PUBLISH.
+    let creator=nt_process::native_handle::NativeHandleCaller(CREATOR);
+    let value=publish(RUNTIME, creator, REQUESTED_ACCESS).unwrap();
+    assert_eq!(value,u64::from(PUBLIC));
+    unsafe {
+        let row=owner(RUNTIME.construction);
+        assert!(row.object.is_some(), "canonical worker object must stay retained");
+        assert_eq!(row.unreturned_public_handle,Some((CREATOR,PUBLIC)));
+        assert_eq!(*std::ptr::addr_of!(PM_ACCESS),Some(REQUESTED_ACCESS));
+        assert!(!*std::ptr::addr_of!(PM_VISIBLE),
+            "native preparation must not invoke visible open before provider publication");
+    }
+}
+#[test]
+fn native_create_refuses_foreign_runtime_before_any_table_effect() {
+    reset();
+    let creator=nt_process::native_handle::NativeHandleCaller(CREATOR);
+    let foreign=HostedDriverThreadRuntime { handle:RUNTIME.handle+1,..RUNTIME };
+    assert_eq!(publish(foreign,creator,REQUESTED_ACCESS),Err(nt_process::STATUS_INVALID_HANDLE));
+    unsafe {
+        let row=owner(RUNTIME.construction);
+        assert!(row.object.is_none());
+        assert!(row.unreturned_public_handle.is_none());
+        assert_eq!(*std::ptr::addr_of!(PM_ACCESS),None);
+        assert!(!*std::ptr::addr_of!(PM_VISIBLE));
     }
 }
 #[test]
