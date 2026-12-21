@@ -9,7 +9,7 @@ use nt_hosted_runtime::{
     StartMenuPositionCompletion, StartMenuPositionEvent, StartMenuPositionObservation,
     StartMenuRequest, StartThreadCallTiming, TimingIntervalKind, TimingRefusal, TimingSnapshot,
     StartMenuGeometry, StartMenuGeometryCall, StartMenuGeometryResult,
-    StartMenuGeometryRefusal, StartMenuGeometryTrace,
+    StartMenuGeometryRefusal, StartMenuGeometryTrace, CONFIRMED_CALL_AGGREGATE_CAPACITY,
 };
 
 const RUNTIME_ROWS: usize = 4;
@@ -653,6 +653,7 @@ fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
         }
     }
     print_last_reply_to_position(&snapshot, positioned_hwnd);
+    print_confirmed_call_summary(&snapshot);
     print_str(b"[start-menu-call-timing] cutoff pi/pgen/tid/tgen/badge/request-dispatch/positioned-hwnd/menu-role-verified/observed/handler-returns/confirmed-replies/open/coverage-lost/no-ingress-ms/missing-exact-admissions/early-exits=");
     for value in [
         owner.process_index as u64,
@@ -710,6 +711,31 @@ fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
             Some(SettledState::Uncertain) => b"uncertain\n",
             None => b"unclassified\n",
         });
+    }
+}
+
+#[inline(never)]
+fn print_confirmed_call_summary(snapshot: &TimingSnapshot<CALL_TOP>) {
+    let owner = snapshot.owner;
+    let summary = &snapshot.confirmed_calls;
+    crate::serial_records::print_exact_line(format_args!(
+        "[start-menu-confirmed-call-summary] pi={} pgen={} tid={} tgen={} badge={} request={} replies={} pending={} total-100ns={} max-100ns={} ssns={}/{} coverage-lost={} open={} overlap=possible",
+        owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
+        snapshot.badge, snapshot.request_dispatch_id, summary.total.replies,
+        summary.total.pending_replies, summary.total.total_100ns, summary.total.max_100ns,
+        summary.represented_ssns, CONFIRMED_CALL_AGGREGATE_CAPACITY,
+        u64::from(snapshot.coverage_lost), snapshot.open_calls));
+    crate::serial_records::print_exact_line(format_args!(
+        "[start-menu-confirmed-call-overflow] pi={} pgen={} tid={} tgen={} badge={} request={} replies={} pending={} total-100ns={} max-100ns={}",
+        owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
+        snapshot.badge, snapshot.request_dispatch_id, summary.overflow.replies,
+        summary.overflow.pending_replies, summary.overflow.total_100ns, summary.overflow.max_100ns));
+    for (rank, row) in summary.top.iter().flatten().enumerate() {
+        crate::serial_records::print_exact_line(format_args!(
+            "[start-menu-confirmed-call-ssn] pi={} pgen={} tid={} tgen={} badge={} request={} rank={} ssn=0x{:08x} replies={} pending={} total-100ns={} max-100ns={}",
+            owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
+            snapshot.badge, snapshot.request_dispatch_id, rank, row.ssn, row.durations.replies,
+            row.durations.pending_replies, row.durations.total_100ns, row.durations.max_100ns));
     }
 }
 
