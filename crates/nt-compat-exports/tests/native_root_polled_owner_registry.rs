@@ -51,7 +51,7 @@ const IDLE_SOURCES: &[&str] = &[
     "DELAY_QUEUE", "EVENT_WAIT", "KEYED_WAIT", "KEYED_RELEASE", "IO_COMPLETION", "USER_TIMER",
     "THREAD_ALERT", "PROVIDER_WAIT", "PROVIDER_TIMER", "HOSTED_KERNEL_TIMER", "HOSTED_DRIVER",
     "HOSTED_DYNAMIC_DELETE", "HOSTED_PROVIDER_STARTUP_RESTORE", "NESTED_ACQUIRE_ABORT",
-    "AUTONOMOUS_RETIREMENT",
+    "AUTONOMOUS_RETIREMENT", "AUTONOMOUS_CONTINUATION",
     "WIN32K_STARTUP_RESTORE", "KERNEL_YIELD_RETRY", "KERNEL_RESUMED_SOURCE",
     "ACPI_PCI_ROUTE_RECOVERY", "JOB_TIME",
     "CM_KEY_CLEANUP", "CM_SNAPSHOT_CLEANUP", "REGISTRY_MUTATION", "MUTABLE_HIVE_WORK",
@@ -183,6 +183,8 @@ fn autonomous_retirement_wake_has_a_distinct_registry_source() {
     let owners = body_of(TIMER_DEADLINE, "pub(super) unsafe fn owners(");
     assert!(owners.contains("runtime::autonomous_retirement_next_deadline()"));
     assert!(MAIN.contains("const DELAY_TIMER_SOURCE_AUTONOMOUS_RETIREMENT: u64 = 72;"));
+    assert!(owners.contains("spawn_hosts::autonomous_continuation_next_deadline()"));
+    assert!(MAIN.contains("const DELAY_TIMER_SOURCE_AUTONOMOUS_CONTINUATION: u64 = 73;"));
 }
 
 /// Exercise the actual notification fanout and ordinary receive preparation. Native
@@ -225,6 +227,8 @@ static ARMS: AtomicU64 = AtomicU64::new(0);
 static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
 static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
 static WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
+static CONTINUATION_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
+static CONTINUATION_WORK: AtomicBool = AtomicBool::new(false);
 struct ExecNtHandler;
 enum ReceiveArm { Idle }
 fn arm_root_receive(_: &ExecNtHandler, _: ReceiveArm) -> bool {
@@ -260,7 +264,12 @@ mod ipc_message {
         fn drop(&mut self) { super::IPC.store(self.0, super::Ordering::Release); }
     }
 }
-mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+mod spawn_hosts {
+    pub fn autonomous_continuation_wake_due(now: u64) -> u64 {
+        use crate::*;
+        u64::from(CONTINUATION_WAKE.wake_due(now, CONTINUATION_WORK.load(Ordering::Acquire)))
+    }
+    pub mod shared_ingress { pub mod owner { pub mod runtime {
     use crate::*;
     pub fn autonomous_retirement_due() -> bool {
         WAKE.due_for_outer_with_clock(WORK.load(Ordering::Acquire), || NOW.load(Ordering::Acquire))
@@ -283,6 +292,9 @@ mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
 macro_rules! subdrain {
     ($slot:expr, spawn_hosts::shared_ingress::owner::runtime::autonomous_retirement_wake_due($now:expr)) => {
         spawn_hosts::shared_ingress::owner::runtime::autonomous_retirement_wake_due($now)
+    };
+    ($slot:expr, spawn_hosts::autonomous_continuation_wake_due($now:expr)) => {
+        spawn_hosts::autonomous_continuation_wake_due($now)
     };
     ($slot:expr, $body:expr) => { 0u64 };
 }
@@ -323,5 +335,20 @@ fn root_wakes_once_and_runs_only_at_an_eligible_outer_boundary() { unsafe {
     assert_eq!(CAPTURES.load(Ordering::Relaxed), 2, "no capture cost after owner completes");
     assert_eq!(IPC.load(Ordering::Acquire), 17);
     assert_eq!(ARMS.load(Ordering::Relaxed), 6);
+
+    // A held continuation has an independent wake. Even a free ordinary root boundary
+    // cannot claim it without its own exact continuation selector.
+    CONTINUATION_WORK.store(true, Ordering::Release);
+    CONTINUATION_WAKE.publish(300);
+    NOW.store(299, Ordering::Release);
+    assert_eq!(timer_retry_wake_due(299), 0);
+    NOW.store(300, Ordering::Release);
+    assert_eq!(timer_retry_wake_due(300), 1, "real fanout must announce the held continuation");
+    assert_eq!(timer_retry_wake_due(300), 0);
+    assert_eq!(CONTINUATION_WAKE.next_deadline(true), None);
+    assert!(prepare_service_receive(&mut handler));
+    assert!(CONTINUATION_WAKE.due_for_outer(300, true), "ordinary retirement cannot consume the held wake");
+    assert_eq!(REDRIVES.load(Ordering::Relaxed), 2);
+    assert_eq!(CAPTURES.load(Ordering::Relaxed), 2);
 } }
 "#;
