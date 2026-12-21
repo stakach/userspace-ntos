@@ -20282,7 +20282,7 @@ extern "win64" fn s_ps_get_current_thread_teb() -> u64 {
 /// `NTSTATUS PsCreateSystemThread(...)`.
 extern "win64" fn s_ps_create_system_thread(
     handle_out: u64,
-    _desired_access: u32,
+    desired_access: u32,
     object_attributes: u64,
     process_handle: u64,
     client_id: u64,
@@ -20293,13 +20293,14 @@ extern "win64" fn s_ps_create_system_thread(
         return STATUS_INVALID_PARAMETER;
     }
     let (_label, status, handle, _, _) = unsafe {
-        call_on5(
-            (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 5,
+        call_on6(
+            (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 6,
             start_routine,
             start_context,
             object_attributes,
             process_handle,
             client_id,
+            u64::from(desired_access),
         )
     };
     unsafe {
@@ -41961,7 +41962,7 @@ unsafe fn fsd_dispatch_inner(req: &crate::spawn_hosts::DispatchReq) -> (i32, u64
 /// Returns `(label, mr0..mr3)` of the executive's reply — the label distinguishes a dispatch request
 /// from win32k's callback-resume signal. Outgoing message length is whatever `msginfo` encodes; the
 /// completion path sends a bare label, while component-service requests carry their arguments in
-/// MR0..MR4.
+/// MR0..MR5.
 #[inline(never)]
 pub(crate) unsafe fn call_on(msginfo: u64) -> (u64, u64, u64, u64, u64) {
     call_on4(msginfo, 0, 0, 0, 0)
@@ -42088,6 +42089,31 @@ pub(crate) unsafe fn call_on5_raw(
     arg3: u64,
     arg4: u64,
 ) -> (u64, u64, u64, u64, u64) {
+    let ipc_buffer_va = component_call_ipc_buffer();
+    core::ptr::write_volatile((ipc_buffer_va + 8 + 4 * 8) as *mut u64, arg4);
+    call_on4_raw(msginfo, arg0, arg1, arg2, arg3)
+}
+
+/// Use the same stack-specific message bank as the five-word call.
+#[inline(never)]
+unsafe fn call_on6(
+    msginfo: u64,
+    arg0: u64,
+    arg1: u64,
+    arg2: u64,
+    arg3: u64,
+    arg4: u64,
+    arg5: u64,
+) -> (u64, u64, u64, u64, u64) {
+    let ipc_buffer_va = component_call_ipc_buffer();
+    core::ptr::write_volatile((ipc_buffer_va + 8 + 4 * 8) as *mut u64, arg4);
+    core::ptr::write_volatile((ipc_buffer_va + 8 + 5 * 8) as *mut u64, arg5);
+    let (reply_info, m0, m1, m2, m3) = call_on4_raw(msginfo, arg0, arg1, arg2, arg3);
+    (reply_info >> 12, m0, m1, m2, m3)
+}
+
+#[inline(always)]
+unsafe fn component_call_ipc_buffer() -> u64 {
     let rsp: u64;
     core::arch::asm!(
         "mov {}, rsp",
@@ -42101,15 +42127,13 @@ pub(crate) unsafe fn call_on5_raw(
         ipc_buffer_offset: crate::win32k_subsystem::WIN32K_LANE_IPCBUF_OFFSET,
         capacity: crate::win32k_subsystem::WIN32K_LANE_CAPACITY,
     };
-    let ipc_buffer_va = win32k_lanes
+    win32k_lanes
         .ipc_buffer_for_stack_pointer(rsp)
         .or_else(|| {
             hosted_worker_component_base_from_rsp(rsp)
                 .and_then(|base| base.checked_add(FSD_WORKER_IPCBUF_OFFSET))
         })
-        .unwrap_or(crate::IPCBUF_VADDR);
-    core::ptr::write_volatile((ipc_buffer_va + 8 + 4 * 8) as *mut u64, arg4);
-    call_on4_raw(msginfo, arg0, arg1, arg2, arg3)
+        .unwrap_or(crate::IPCBUF_VADDR)
 }
 
 core::arch::global_asm!(
@@ -76324,6 +76348,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
     object_attributes: u64,
     process_handle: u64,
     client_id: u64,
+    desired_access: u32,
     caller_badge: u64,
     active_reply_cap: u64,
 ) -> (i32, u64) {
@@ -76369,6 +76394,22 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         }
         return (STATUS_NOT_IMPLEMENTED, 0);
     }
+
+    // The new Thread's descriptor is assigned separately from the target System
+    // process. Handle grant preparation uses the authenticated creator and mode.
+    let granted_access = match unsafe {
+        crate::service_sec_image::with_provider_security_managers(|pm, tokens| {
+            nt_user_host::ps_object_security::prepare_thread_creation_handle_grant(
+                pm, tokens, creator, desired_access,
+            )
+        })
+    } {
+        Ok(granted_access) => granted_access,
+        Err(status) => {
+            HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
+            return (status as i32, 0);
+        }
+    };
 
     let (component_slot, handle) = unsafe {
         let _durable = crate::allocator::enter_durable();
@@ -76454,7 +76495,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         *hosted_driver_thread_runtimes_mut().last()
             .expect("newly retained system thread runtime")
     };
-    let public_handle = match unsafe { hosted_thread_resources::publish_object(runtime, creator) } {
+    let public_handle = match unsafe { hosted_thread_resources::publish_object(runtime, creator, granted_access) } {
         Ok(handle) => handle,
         Err(status) => {
             unsafe {
@@ -76522,26 +76563,14 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
     unsafe { retry_exited_hosted_system_thread_after_publication(instance, handle); }
     HOSTED_DRIVER_SYSTEM_THREAD_SPAWNS.fetch_add(1, Ordering::Relaxed);
     if request <= 8 {
-        print_str(b"[driver-thread] PsCreateSystemThread request inst=");
-        print_u64(instance as u64);
-        if caller_badge != 0 {
-            print_str(b" badge=");
-            print_u64(caller_badge);
-        }
-        print_str(b" start=0x");
-        print_hex((start_routine >> 32) as u32);
-        print_hex(start_routine as u32);
-        print_str(b" ctx=0x");
-        print_hex((start_context >> 32) as u32);
-        print_hex(start_context as u32);
-        print_str(b" handle=0x");
-        print_hex((handle >> 32) as u32);
-        print_hex(handle as u32);
-        print_str(b" tcb=0x");
-        print_hex(spawn.tcb as u32);
-        print_str(b" worker-badge=");
-        print_u64(route.badge());
-        print_str(b"\n");
+        let caller_thread = creator.original_thread();
+        crate::serial_records::print_exact_line(format_args!(
+            "[driver-thread] PsCreateSystemThread request inst={} badge={} start=0x{:x} ctx=0x{:x} handle=0x{:x} tcb=0x{:x} worker-badge={} requested-access=0x{:x} granted-access=0x{:x} creator-pid={} creator-thread-pid={} creator-tid={} creator-tgen={} public-handle=0x{:x}",
+            instance, caller_badge, start_routine, start_context, handle, spawn.tcb,
+            route.badge(), desired_access, granted_access, creator.effective_process(),
+            caller_thread.process_id(), caller_thread.thread_id(), caller_thread.generation(),
+            public_handle,
+        ));
     }
     (STATUS_SUCCESS, public_handle)
 }

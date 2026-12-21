@@ -18,6 +18,17 @@ fn item<'a>(source: &'a str, signature: &str) -> &'a str {
 fn actual_hosted_system_thread_path_preserves_requested_access() {
     let service = item(DRIVER, "pub(crate) fn service_hosted_driver_ps_create_system_thread(");
     assert!(service.contains("if object_attributes != 0 || process_handle != 0 || client_id != 0"));
+    let grant = service.split_once("let granted_access = match unsafe {").unwrap().1
+        .split_once("\n    } {").unwrap().0;
+    assert!(grant.contains("prepare_thread_creation_handle_grant("));
+    assert!(service.find("let granted_access =").unwrap() < service.find("try_reserve(1)").unwrap());
+    for signature in ["pub(crate) unsafe fn call_on5_raw(", "unsafe fn call_on6("] {
+        assert!(item(DRIVER, signature).contains("component_call_ipc_buffer()"));
+    }
+    let resolver = item(DRIVER, "unsafe fn component_call_ipc_buffer(");
+    for selector in ["ipc_buffer_for_stack_pointer", "hosted_worker_component_base_from_rsp", "FSD_WORKER_IPCBUF_OFFSET"] {
+        assert!(resolver.contains(selector));
+    }
     let publication = service.split_once("match unsafe { hosted_thread_resources::publish_object(")
         .expect("actual canonical publication").1.split_once(" } {").unwrap().0;
     let pump = PUMP.split_once("} else if label == crate::driver_launch::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL")
@@ -28,12 +39,15 @@ fn actual_hosted_system_thread_path_preserves_requested_access() {
     fixture.push_str("\nmod hosted_thread_resources { use super::*;\n");
     fixture.push_str(item(RESOURCES, "pub(super) unsafe fn publish_object("));
     fixture.push_str("\n}\n");
+    fixture.push_str(item(DRIVER, "unsafe fn call_on6("));
+    fixture.push('\n');
     // The host fixture is portable. Native code retains its Win64 calling convention.
     fixture.push_str(&item(DRIVER, "extern \"win64\" fn s_ps_create_system_thread(")
         .replace("extern \"win64\"", "extern \"C\""));
     fixture.push_str(&format!("\nfn dispatch(ch: &PumpChannel, mut msg: PumpMessage, reply_cap: &mut u64) -> PumpMessage {{ {} }}\n",
         pump_body.replace("continue;", "return msg;")));
-    fixture.push_str(&format!("\nfn publish(runtime: HostedDriverThreadRuntime, creator: nt_process::native_handle::NativeHandleCaller) -> Result<u64, u32> {{ unsafe {{ hosted_thread_resources::publish_object({publication} }} }}\n"));
+    fixture.push_str(&format!("\nfn grant(creator: nt_process::native_handle::NativeHandleCaller, desired_access: u32) -> Result<u32,u32> {{ unsafe {{ {grant} }} }}\n"));
+    fixture.push_str(&format!("\nfn publish(runtime: HostedDriverThreadRuntime, creator: nt_process::native_handle::NativeHandleCaller, granted_access:u32) -> Result<u64, u32> {{ unsafe {{ hosted_thread_resources::publish_object({publication} }} }}\n"));
     fixture.push_str(CASES);
     let dir = std::env::temp_dir().join(format!("ntos-system-thread-access-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -87,6 +101,14 @@ use nt_component_suspension::{ReceivedMessage, IpcBufferSnapshot};
 const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL: u64 = 0x772;
 const STATUS_SUCCESS: i32 = 0;
 const STATUS_INVALID_PARAMETER: i32 = 0xc000000du32 as i32;
+mod nt_status {
+    pub struct NtStatus(i32);
+    impl NtStatus {
+        pub const INVALID_PARAMETER: Self=Self(super::STATUS_INVALID_PARAMETER);
+        pub fn raw(self) -> i32 { self.0 }
+    }
+}
+
 const REQUESTED_ACCESS: u32 = 0x40;
 const CREATOR: u32 = 41;
 const WORKER_PID: u32 = 42;
@@ -138,6 +160,11 @@ struct Owner {
 static mut OWNER: Option<Owner> = None;
 static mut PM_ACCESS: Option<u32> = None;
 static mut WIRE: Option<(usize,Option<u64>)> = None;
+static mut IPC_BUFFER: [u64;nt_component_suspension::IPC_BUFFER_WORDS] = [0;nt_component_suspension::IPC_BUFFER_WORDS];
+static mut EXPECTED_GRANT: Option<(u32,u32)> = None;
+static mut GRANT_CALLS: u32=0;
+fn expect_grant(desired:u32,granted:u32) { unsafe { EXPECTED_GRANT=Some((desired,granted)); } }
+
 unsafe fn owner(construction: u64) -> &'static mut Owner {
     assert_eq!(construction, RUNTIME.construction);
     (&mut *std::ptr::addr_of_mut!(OWNER)).as_mut().unwrap()
@@ -148,6 +175,9 @@ fn reset() { unsafe {
         thread:Some(Lifetime), object:None, stopped:false, finished:false, unreturned_public_handle:None });
     PM_ACCESS = None;
     WIRE = None;
+    IPC_BUFFER = [u64::MAX;nt_component_suspension::IPC_BUFFER_WORDS];
+    EXPECTED_GRANT = None;
+    GRANT_CALLS = 0;
 } }
 struct Pm;
 impl Pm {
@@ -167,9 +197,23 @@ impl Pm {
 mod service_sec_image {
     use super::*;
     pub fn with_provider_process_manager<T>(f:impl FnOnce(&mut Pm)->Result<T,u32>)->Result<T,u32> { f(&mut Pm) }
+    pub fn with_provider_security_managers<T>(f:impl FnOnce(&mut Pm,&mut ())->Result<T,u32>)->Result<T,u32> { f(&mut Pm,&mut ()) }
 }
+mod nt_user_host { pub mod ps_object_security {
+    use super::super::*;
+    // These are the admitted policy inputs and its expected output for each fixture.
+    // The real caller/mode/access decision has independent nt-user-host tests.
+    pub fn prepare_thread_creation_handle_grant(pm:&Pm,_:&mut (),creator:nt_process::native_handle::NativeHandleCaller,desired:u32)->Result<u32,u32> {
+        pm.validate_native_handle_caller(creator)?;
+        let (expected,grant)=unsafe { (&mut *std::ptr::addr_of_mut!(EXPECTED_GRANT)).take().expect("exact grant preparation") };
+        assert_eq!(desired,expected);
+        unsafe { GRANT_CALLS+=1; }
+        Ok(grant)
+    }
+} }
+
 struct PumpChannel;
-struct PumpMessage { received: Option<ReceivedMessage>, badge:u64, m0:u64,m1:u64,m2:u64,m3:u64,m4:u64 }
+struct PumpMessage { received: Option<ReceivedMessage>, badge:u64, mi:u64, m0:u64,m1:u64,m2:u64,m3:u64,m4:u64 }
 fn captured(info:u64, args:[u64;6]) -> PumpMessage {
     let mut buffer = [0; nt_component_suspension::IPC_BUFFER_WORDS];
     buffer[5]=args[4];
@@ -178,16 +222,19 @@ fn captured(info:u64, args:[u64;6]) -> PumpMessage {
     // A subsequent IPC buffer use cannot change the owned message's access word.
     buffer.fill(u64::MAX);
     let [m0,m1,m2,m3]=received.registers();
-    PumpMessage { badge:received.badge(), m0,m1,m2,m3,m4:received.word(4).unwrap_or(0), received:Some(received) }
+    PumpMessage { badge:received.badge(), mi:received.info(), m0,m1,m2,m3,m4:received.word(4).unwrap_or(0), received:Some(received) }
 }
 mod driver_launch {
     use super::*;
+    pub const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL:u64=super::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL;
     pub fn service_hosted_driver_ps_create_system_thread(_: &PumpChannel, start:u64, context:u64, attrs:u64,
-        process:u64, client:u64, badge:u64, reply:u64) -> (i32,u64) {
+        process:u64, client:u64, desired_access:u32, badge:u64, reply:u64) -> (i32,u64) {
         assert_eq!((start,context,attrs,process,client,badge,reply),(0x1000,0x2000,0,0,0,BADGE,REPLY));
         // Physical worker creation is replaced by the already-ready owner;
         // the actual service's publication expression is inserted by the harness.
-        match publish(RUNTIME, nt_process::native_handle::NativeHandleCaller(CREATOR)) {
+        let creator=nt_process::native_handle::NativeHandleCaller(CREATOR);
+        let granted_access=match grant(creator,desired_access) { Ok(value)=>value,Err(status)=>return (status as i32,0) };
+        match publish(RUNTIME, creator, granted_access) {
             Ok(handle)=>(0,handle), Err(status)=>(status as i32,0),
         }
     }
@@ -195,10 +242,14 @@ mod driver_launch {
 fn pump_reply_recv4_traced(_: &PumpChannel, reply:u64, n:u64, status:u64, handle:u64,
     _:u64,_:u64,_:Option<()>,_:bool,_:Option<()>,_:Option<()>) -> PumpMessage {
     assert_eq!((reply,n),(REPLY,2));
-    PumpMessage{received:None,badge:BADGE,m0:status,m1:handle,m2:0,m3:0,m4:0}
+    PumpMessage{received:None,badge:BADGE,mi:0,m0:status,m1:handle,m2:0,m3:0,m4:0}
 }
-unsafe fn call_on5(info:u64,start:u64,context:u64,attrs:u64,process:u64,client:u64) -> (u64,u64,u64,u64,u64) {
-    let msg=captured(info,[start,context,attrs,process,client,0]);
+unsafe fn component_call_ipc_buffer()->u64 { std::ptr::addr_of_mut!(IPC_BUFFER) as u64 }
+unsafe fn call_on4_raw(info:u64,start:u64,context:u64,attrs:u64,process:u64) -> (u64,u64,u64,u64,u64) {
+    let base=component_call_ipc_buffer();
+    let client=core::ptr::read_volatile((base+8+4*8) as *const u64);
+    let desired=core::ptr::read_volatile((base+8+5*8) as *const u64);
+    let msg=captured(info,[start,context,attrs,process,client,desired]);
     let received=msg.received.as_ref().unwrap();
     WIRE=Some((received.message_len().unwrap(),received.word(5)));
     let result=dispatch(&PumpChannel,msg,&mut {REPLY});
@@ -217,6 +268,7 @@ fn assert_published(access:u32) {
 #[test]
 fn caller_transports_desired_access_as_owned_sixth_word() {
     reset();
+    expect_grant(REQUESTED_ACCESS,REQUESTED_ACCESS);
     let mut output=0u64;
     let status=s_ps_create_system_thread(&mut output as *mut u64 as u64,REQUESTED_ACCESS,0,0,0,0x1000,0x2000);
     assert_eq!((status,output),(STATUS_SUCCESS,u64::from(PUBLIC)));
@@ -225,6 +277,7 @@ fn caller_transports_desired_access_as_owned_sixth_word() {
 #[test]
 fn owned_requested_mask_reaches_canonical_record_and_pm() {
     reset();
+    expect_grant(REQUESTED_ACCESS,REQUESTED_ACCESS);
     let msg=captured((FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL<<12)|6,[0x1000,0x2000,0,0,0,u64::from(REQUESTED_ACCESS)]);
     assert_eq!(msg.received.as_ref().unwrap().word(5),Some(u64::from(REQUESTED_ACCESS)));
     let result=dispatch(&PumpChannel,msg,&mut {REPLY});
@@ -234,6 +287,7 @@ fn owned_requested_mask_reaches_canonical_record_and_pm() {
 #[test]
 fn explicit_full_grant_legacy_control() {
     reset();
+    expect_grant(nt_process::THREAD_ALL_ACCESS,nt_process::THREAD_ALL_ACCESS);
     let msg=captured((FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL<<12)|6,[0x1000,0x2000,0,0,0,u64::from(nt_process::THREAD_ALL_ACCESS)]);
     let result=dispatch(&PumpChannel,msg,&mut {REPLY});
     assert_eq!((result.m0,result.m1),(0,u64::from(PUBLIC)));
@@ -245,4 +299,52 @@ fn zero_output_rejected_without_owner_or_ipc() {
     assert_eq!(s_ps_create_system_thread(0,REQUESTED_ACCESS,0,0,0,0x1000,0x2000),STATUS_INVALID_PARAMETER);
     unsafe { assert_eq!(*std::ptr::addr_of!(WIRE),None); assert_eq!(*std::ptr::addr_of!(PM_ACCESS),None); assert!(owner(RUNTIME.construction).object.is_none()); }
 }
+#[test]
+fn malformed_owned_access_never_prepares_grant_or_publishes_handle() {
+    for (length,access,owned) in [(5,0x40,true),(7,0x40,true),(0,0x40,true),(6,0x1_0000_0040,true),(6,0x40,false)] {
+        reset();
+        let mut msg=captured((FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL<<12)|length,[0x1000,0x2000,0,0,0,access]);
+        if !owned { msg.received=None; }
+        let result=dispatch(&PumpChannel,msg,&mut {REPLY});
+        assert_eq!((result.m0,result.m1),(u64::from(STATUS_INVALID_PARAMETER as u32),0));
+        unsafe {
+            assert_eq!(*std::ptr::addr_of!(GRANT_CALLS),0);
+            assert_eq!(*std::ptr::addr_of!(PM_ACCESS),None);
+            assert!(owner(RUNTIME.construction).object.is_none());
+        }
+    }
+}
+#[test]
+fn mismatched_owned_access_identity_never_prepares_a_grant() {
+    let info=(FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL<<12)|6;
+    for mismatch_badge in [false,true] {
+        reset();
+        let mut msg=captured(info,[0x1000,0x2000,0,0,0,0x40]);
+        if mismatch_badge { msg.badge+=1; } else {
+            msg.received=Some(ReceivedMessage::new(BADGE,info|0x80,[0x1000,0x2000,0,0],
+                IpcBufferSnapshot::capture(|_|0x40)));
+        }
+        let result=dispatch(&PumpChannel,msg,&mut {REPLY});
+        assert_eq!((result.m0,result.m1),(u64::from(STATUS_INVALID_PARAMETER as u32),0));
+        unsafe {
+            assert_eq!(*std::ptr::addr_of!(GRANT_CALLS),0);
+            assert_eq!(*std::ptr::addr_of!(PM_ACCESS),None);
+            assert!(owner(RUNTIME.construction).object.is_none());
+        }
+    }
+}
+#[test]
+fn canonical_publication_stores_exact_prepared_grant_including_zero() {
+    for (desired,granted) in [(0,0),(0x8000_0000,0x0002_0048),(0x0200_0000,nt_process::THREAD_ALL_ACCESS),
+        (0x0800_0040,REQUESTED_ACCESS),(0x0100_0040,0x0100_0040)] {
+        reset();
+        expect_grant(desired,granted);
+        let mut output=0u64;
+        assert_eq!(s_ps_create_system_thread(&mut output as *mut u64 as u64,desired,0,0,0,0x1000,0x2000),STATUS_SUCCESS);
+        assert_eq!(output,u64::from(PUBLIC));
+        assert_published(granted);
+        unsafe { assert_eq!(*std::ptr::addr_of!(GRANT_CALLS),1); }
+    }
+}
+
 "#;

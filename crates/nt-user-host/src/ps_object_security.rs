@@ -64,6 +64,28 @@ pub fn assign_thread_object_security(
     )
 }
 
+/// ObInsertObject's new Thread handle grant uses the current caller for the
+/// privilege decision, independently of the target process's assigned descriptor.
+pub fn prepare_thread_creation_handle_grant(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    desired_access: u32,
+) -> Result<u32, u32> {
+    let mut subject = NativeCallerSubject::capture(pm, tokens, caller)?;
+    let grant = subject.resolve(tokens).and_then(|resolved| {
+        nt_security::prepare_object_creation_grant(
+            &resolved,
+            desired_access,
+            &nt_security::THREAD_GENERIC_MAPPING,
+            subject.mode(),
+            &mut None,
+        )
+    });
+    subject.release(tokens)?;
+    grant
+}
+
 /// SeCaptureSubjectContextEx followed by SeAssignSecurity. The captured references are always
 /// released, including when assignment fails.
 pub(crate) fn assign_from_subject(

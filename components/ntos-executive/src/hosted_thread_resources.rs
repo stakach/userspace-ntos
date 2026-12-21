@@ -136,6 +136,7 @@ pub(super) unsafe fn registry_caller(
 pub(super) unsafe fn publish_object(
     runtime: HostedDriverThreadRuntime,
     creator: nt_process::native_handle::NativeHandleCaller,
+    granted_access: u32,
 ) -> Result<u64, u32> {
     let row = owner(runtime.construction);
     if row.instance != runtime.instance || row.handle != runtime.handle
@@ -160,14 +161,14 @@ pub(super) unsafe fn publish_object(
                 unique_process: lifetime.process_id(),
                 unique_thread: lifetime.thread_id(),
             },
-            nt_process::THREAD_ALL_ACCESS,
+            granted_access,
         )?;
         Ok((key, public))
     })?;
     let mut object = nt_hosted_runtime::HostedDriverThreadObjectRecord::new(key);
     if !object.publish_canonical(
         key, u64::from(lifetime.process_id()), u64::from(lifetime.thread_id()),
-        u64::from(public), nt_process::THREAD_ALL_ACCESS,
+        u64::from(public), granted_access,
     ) {
         crate::service_sec_image::with_provider_process_manager(|pm| {
             pm.close_handle(creator.effective_process(), public)
