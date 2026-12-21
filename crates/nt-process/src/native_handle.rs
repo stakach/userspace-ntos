@@ -1211,6 +1211,18 @@ impl ProcessManager {
         })
     }
 
+    /// Prepare a local Thread handle from an already retained canonical thread/process
+    /// reference. The existing reference remains owned by the caller, including on failure.
+    pub fn prepare_authorized_native_thread_handle(
+        &mut self,
+        caller: NativeHandleCaller,
+        reference: &NativeThreadProcessReference,
+        granted_access: u32,
+    ) -> Result<NativePsHandlePublication, u32> {
+        reference.validate(self)?;
+        self.prepare_authorized_native_ps_handle(caller, &reference.thread, granted_access, 0)
+    }
+
     /// Synchronous convenience for already-authorized internal callers. Provider IPC output
     /// delivery must instead retain the prepare result until its explicit publish/abort decision.
     pub fn insert_authorized_native_ps_handle(

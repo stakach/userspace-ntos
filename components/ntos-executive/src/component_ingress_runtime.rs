@@ -1416,6 +1416,32 @@ pub(crate) unsafe fn current_reply(route: PeerRoute) -> Result<u64, Error> {
         .reply_object)
 }
 
+/// Exact current admitted Reply observation. Uncertainty is neither a fresh held
+/// Call nor an acknowledged one and cannot authorize a publication transition.
+pub(crate) unsafe fn stored_reply_acknowledged(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64,
+) -> Result<bool, Error> {
+    if self::dispatch(route)? != dispatch || current_reply(route)? != reply
+        || running_lane() != Some(dispatch.lane())
+        || lanes().peer_route(dispatch.lane()).ok() != Some(Some(route))
+        || lanes().phase(dispatch.lane()).ok() != Some(nt_component_suspension::LanePhase::Running)
+        || !lanes().binding(dispatch.lane()).is_ok_and(|binding|
+            binding.executor_id == route.identity().executor
+                && binding.receive_endpoint == route.endpoint()
+                && binding.reply_object == reply)
+    {
+        return Err(Error::PhysicalIdentity);
+    }
+    let receiver = owner().receiver.as_ref().ok_or(Error::Initialization)?;
+    let acknowledged = receiver.stored_reply_acknowledged(route, dispatch, reply)
+        .map_err(|_| Error::Reply)?;
+    if acknowledged || receiver.stored_reply_admitted_held(route, dispatch, reply) == Ok(true) {
+        Ok(acknowledged)
+    } else {
+        Err(Error::Reply)
+    }
+}
+
 pub(crate) unsafe fn next_message(
     route: PeerRoute,
 ) -> Result<Option<(u64, ReceivedMessage)>, Error> {

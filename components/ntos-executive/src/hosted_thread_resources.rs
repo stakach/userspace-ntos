@@ -1,6 +1,31 @@
 //! One-shot construction/retirement receipts for hosted arbitrary-entry thread resources.
 
 use super::*;
+use crate::spawn_hosts::shared_ingress::owner::runtime::{PhysicalSource, PhysicalSourceKind};
+use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
+use nt_process::native_handle::{NativeHandleCaller, NativePsHandlePublication};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SystemThreadHandlePublicationOrigin {
+    pub(super) creator: NativeHandleCaller,
+    pub(super) route: PeerRoute,
+    pub(super) source: PhysicalSource,
+    pub(super) dispatch: LaneDispatchIdentity,
+    pub(super) reply: u64,
+}
+
+struct PendingPublicHandlePublication {
+    origin: SystemThreadHandlePublicationOrigin,
+    publication: NativePsHandlePublication,
+    prepared_reply_acknowledged: bool,
+    publication_attempted: bool,
+}
+
+pub(super) enum PublicHandlePublicationResult {
+    Published { instance: usize, handle: u64 },
+    Refused { status: u32, instance: usize, handle: u64 },
+    Uncertain,
+}
 
 #[derive(Clone, Copy)]
 enum Resource {
@@ -38,7 +63,7 @@ struct Construction {
     finished: bool,
     thread: Option<nt_process::ThreadLifetime>,
     object: Option<nt_hosted_runtime::HostedDriverThreadObjectRecord>,
-    unreturned_public_handle: Option<(nt_process::ProcessId, nt_process::Handle)>,
+    pending_publication: Option<PendingPublicHandlePublication>,
     caller: Option<nt_process::native_handle::NativeHandleCaller>,
     reference: Option<nt_process::native_handle::NativeThreadProcessReference>,
     priority_plan: Option<nt_process::KernelThreadPriorityPlan>,
@@ -47,6 +72,8 @@ struct Construction {
 }
 
 static mut OWNERS: Vec<Construction> = Vec::new();
+// Serialized with the Construction rows; zero bypasses scans on ordinary Replies.
+static mut PENDING_PUBLICATIONS: usize = 0;
 
 unsafe fn owner(id: usize) -> &'static mut Construction {
     (&mut *core::ptr::addr_of_mut!(OWNERS))
@@ -88,7 +115,7 @@ pub(super) unsafe fn begin(
         finished: false,
         thread: None,
         object: None,
-        unreturned_public_handle: None,
+        pending_publication: None,
         caller: None,
         reference: None,
         priority_plan: None,
@@ -138,96 +165,196 @@ pub(super) unsafe fn registry_caller(
     })
 }
 
-/// Publish the already constructed System ETHREAD under a typed handle in the
-/// creating caller's table. The private hosted handle remains transport-only.
+/// Prepare a still-invisible Thread handle in the creator's table. The worker's
+/// canonical reference and the bound handle remain separate owners until the
+/// provider acknowledges its own output copyout.
 pub(super) unsafe fn publish_object(
     runtime: HostedDriverThreadRuntime,
-    creator: nt_process::native_handle::NativeHandleCaller,
+    origin: SystemThreadHandlePublicationOrigin,
     granted_access: u32,
-) -> Result<u64, u32> {
+) -> Result<(u64, u64), u32> {
+    let selector = u64::try_from(runtime.construction).ok()
+        .and_then(|id| id.checked_add(1)).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
     let row = owner(runtime.construction);
     if row.instance != runtime.instance || row.handle != runtime.handle
         || row.domain != runtime.domain || row.pml4 != runtime.pml4
         || row.tcb != runtime.tcb || !row.ready || row.shared_entered
     { return Err(nt_process::STATUS_INVALID_HANDLE); }
     let lifetime = row.thread.ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-    if row.object.is_some() || row.stopped || row.finished || row.tcb != runtime.tcb {
-        return Err(nt_process::STATUS_INVALID_HANDLE);
-    }
-    let (key, public) = crate::service_sec_image::with_provider_process_manager(|pm| {
-        pm.validate_native_handle_caller(creator)?;
+    let reference = row.reference.as_ref().ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    if row.object.is_some() || row.pending_publication.is_some() || row.stopped || row.finished
+        || reference.thread_lifetime() != lifetime || origin.reply == 0
+    { return Err(nt_process::STATUS_INVALID_HANDLE); }
+    let next_count = PENDING_PUBLICATIONS.checked_add(1).ok_or(nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
+    let (key, publication) = crate::service_sec_image::with_provider_process_manager(|pm| {
+        pm.validate_native_handle_caller(origin.creator)?;
         let body = pm.thread_kernel_object(lifetime.thread_id())
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        if reference.thread_body() != Some(body) {
+            return Err(nt_process::STATUS_INVALID_HANDLE);
+        }
         let key = nt_hosted_runtime::HostedDriverThreadObjectKey::new(
             runtime.instance, runtime.domain.domain_id.raw(), runtime.domain.cookie,
             runtime.handle, runtime.tcb, body,
         ).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-        let public = pm.open_thread_by_client_id(
-            creator.effective_process(),
-            nt_process::ClientId {
-                unique_process: lifetime.process_id(),
-                unique_thread: lifetime.thread_id(),
-            },
-            granted_access,
+        let publication = pm.prepare_authorized_native_thread_handle(
+            origin.creator, reference, granted_access,
         )?;
-        Ok((key, public))
+        Ok((key, publication))
     })?;
+    let public = publication.value();
+    // Retain the move-only bound generation before any subsequent fallible operation.
+    row.pending_publication = Some(PendingPublicHandlePublication {
+        origin, publication, prepared_reply_acknowledged: false, publication_attempted: false,
+    });
+    PENDING_PUBLICATIONS = next_count;
     let mut object = nt_hosted_runtime::HostedDriverThreadObjectRecord::new(key);
     if !object.publish_canonical(
         key, u64::from(lifetime.process_id()), u64::from(lifetime.thread_id()),
-        u64::from(public), granted_access,
+        public, granted_access,
     ) {
-        crate::service_sec_image::with_provider_process_manager(|pm| {
-            pm.close_handle(creator.effective_process(), public)
-        })?;
+        abort_publication(row)?;
         return Err(nt_process::STATUS_INVALID_HANDLE);
     }
-    owner(runtime.construction).object = Some(object);
-    owner(runtime.construction).unreturned_public_handle = Some((creator.effective_process(), public));
-    Ok(u64::from(public))
+    row.object = Some(object);
+    Ok((public, selector))
 }
 
-/// The creator has not received a failing PsCreateSystemThread result's handle.
-/// Remove exactly that table entry; the construction's internal PM reference
-/// still keeps its ETHREAD alive until acknowledged worker retirement.
+/// Abort the exact bound generation. On any refusal the original Construction
+/// retains its transaction; a numeric handle cannot authorize a replacement close.
+unsafe fn abort_publication(row: &mut Construction) -> Result<(), u32> {
+    let pending = row.pending_publication.as_mut().ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    crate::service_sec_image::with_provider_process_manager(|pm| pending.publication.abort(pm))?;
+    row.pending_publication = None;
+    PENDING_PUBLICATIONS -= 1;
+    Ok(())
+}
+
+/// Creation failed before its prepared Reply was acknowledged. No provider can
+/// publish an output for this exact origin once its bound generation is aborted.
 pub(super) unsafe fn withdraw_unreturned_public_handle(
     runtime: HostedDriverThreadRuntime,
-    creator: nt_process::native_handle::NativeHandleCaller,
+    origin: SystemThreadHandlePublicationOrigin,
     public: u64,
 ) -> Result<(), u32> {
     let row = owner(runtime.construction);
     if row.instance != runtime.instance || row.handle != runtime.handle
-        || row.domain != runtime.domain || row.tcb != runtime.tcb
+        || row.domain != runtime.domain || row.pml4 != runtime.pml4 || row.tcb != runtime.tcb
+        || !row.pending_publication.as_ref().is_some_and(|pending| {
+            pending.origin == origin && pending.publication.value() == public
+                && !pending.prepared_reply_acknowledged
+        })
     { return Err(nt_process::STATUS_INVALID_HANDLE); }
-    let lifetime = row.thread.ok_or(nt_process::STATUS_INVALID_HANDLE)?;
-    let handle = nt_process::Handle::try_from(public)
-        .map_err(|_| nt_process::STATUS_INVALID_HANDLE)?;
-    if row.unreturned_public_handle != Some((creator.effective_process(), handle))
-        || !row.object.is_some_and(|object| object.matches_public(
-            object.key(), u64::from(lifetime.process_id()),
-            u64::from(lifetime.thread_id()), public,
-        ))
-    { return Err(nt_process::STATUS_INVALID_HANDLE); }
-    crate::service_sec_image::with_provider_process_manager(|pm| {
-        pm.validate_native_handle_caller(creator)?;
-        let target = pm.inspect_native_close_target(creator, public)?;
-        if target.table_owner() != creator.effective_process()
-            || target.object() != nt_process::HandleObject::Thread(lifetime.thread_id())
-        { return Err(nt_process::STATUS_INVALID_HANDLE); }
-        pm.close_handle(creator.effective_process(), handle)
-    })?;
-    owner(runtime.construction).unreturned_public_handle = None;
-    Ok(())
+    abort_publication(row)
 }
 
-pub(super) unsafe fn deliver_public_handle(runtime: HostedDriverThreadRuntime, public: u64) -> bool {
-    let row = owner(runtime.construction);
-    if row.instance != runtime.instance || row.handle != runtime.handle
-        || row.domain != runtime.domain || row.tcb != runtime.tcb
-        || row.unreturned_public_handle.map(|(_, handle)| u64::from(handle)) != Some(public)
+/// Locate the exact unacknowledged prepared Reply before the pump enters its
+/// physical send. The driver adapter authenticates the current admitted Call.
+pub(super) unsafe fn prepared_reply_for(
+    route: PeerRoute,
+    reply: u64,
+) -> Result<Option<(SystemThreadHandlePublicationOrigin, u64, u64)>, ()> {
+    if PENDING_PUBLICATIONS == 0 { return Ok(None); }
+    let mut rows = (&*core::ptr::addr_of!(OWNERS)).iter().enumerate().filter_map(|(id, row)| {
+        let pending = row.pending_publication.as_ref()?;
+        if pending.origin.route != route || pending.origin.reply != reply
+            || pending.prepared_reply_acknowledged
+        { return None; }
+        let selector = u64::try_from(id).ok()?.checked_add(1)?;
+        Some((pending.origin, pending.publication.value(), selector))
+    });
+    let first = rows.next();
+    if rows.next().is_some() { return Err(()); }
+    Ok(first)
+}
+
+unsafe fn publication_owner(selector: u64) -> Option<&'static mut Construction> {
+    let id = usize::try_from(selector.checked_sub(1)?).ok()?;
+    (&mut *core::ptr::addr_of_mut!(OWNERS)).get_mut(id)
+}
+
+/// Called only on the exact acknowledged prepare Reply, before retiring its
+/// admission or accepting an interim Call on the physical source.
+pub(super) unsafe fn acknowledge_prepared_reply(
+    origin: SystemThreadHandlePublicationOrigin,
+    public: u64,
+    selector: u64,
+) -> bool {
+    let Some(pending) = publication_owner(selector).and_then(|row| row.pending_publication.as_mut())
+    else { return false; };
+    if pending.origin != origin || pending.publication.value() != public
+        || pending.prepared_reply_acknowledged
     { return false; }
-    row.unreturned_public_handle = None;
+    pending.prepared_reply_acknowledged = true;
     true
+}
+
+/// The current Call and Reply have been independently authenticated by the
+/// driver adapter. Ordinary providers continue within their job; an autonomous
+/// source can issue a later admitted epoch after its acknowledged predecessor.
+/// Global epoch allocation means intervening lanes may also advance the counter.
+pub(super) unsafe fn finish_public_handle_publication(
+    current: SystemThreadHandlePublicationOrigin,
+    public: u64,
+    selector: u64,
+    origin_epoch: u64,
+) -> PublicHandlePublicationResult {
+    let Some(row) = publication_owner(selector) else { return PublicHandlePublicationResult::Uncertain; };
+    let Some(pending) = row.pending_publication.as_mut() else { return PublicHandlePublicationResult::Uncertain; };
+    let origin = pending.origin;
+    if !pending.prepared_reply_acknowledged || pending.publication_attempted
+        || pending.publication.value() != public
+        || origin.dispatch.epoch() != origin_epoch || current.creator != origin.creator
+        || current.route != origin.route || current.source != origin.source || current.reply == 0
+        || current.dispatch.lane() != origin.dispatch.lane()
+        || !(current.dispatch == origin.dispatch && current.reply != origin.reply
+            || matches!(origin.source.kind, PhysicalSourceKind::SystemThread { .. })
+                && current.dispatch.epoch() > origin_epoch)
+    { return PublicHandlePublicationResult::Uncertain; }
+    let (instance, handle) = (row.instance, row.handle);
+    pending.publication_attempted = true;
+    let result = crate::service_sec_image::with_provider_process_manager(|pm| {
+        pm.validate_native_handle_caller(current.creator)?;
+        pending.publication.publish(pm)
+    });
+    match result {
+        Ok(_) => {
+            // Copyout has committed. A lost ACK Reply can never authorize an abort.
+            row.pending_publication = None;
+            PENDING_PUBLICATIONS -= 1;
+            PublicHandlePublicationResult::Published { instance, handle }
+        }
+        Err(status) => {
+            if abort_publication(row).is_ok() {
+                PublicHandlePublicationResult::Refused { status, instance, handle }
+            } else {
+                PublicHandlePublicationResult::Uncertain
+            }
+        }
+    }
+}
+
+/// Only confirmed creator transport retirement (not worker termination) may
+/// reclaim a still-bound output. Keep failed aborts in their exact durable rows.
+pub(super) unsafe fn retire_confirmed_publications(route: PeerRoute, physical: PhysicalSource) {
+    if PENDING_PUBLICATIONS == 0 { return; }
+    let count = (&*core::ptr::addr_of!(OWNERS)).len();
+    for id in 0..count {
+        let cleanup = {
+            let row = owner(id);
+            if !row.pending_publication.as_ref().is_some_and(|pending| {
+                pending.origin.route == route && pending.origin.source == physical
+            }) || abort_publication(row).is_err() {
+                continue;
+            }
+            // The final source retirement callback may not enter a new native
+            // Stop. Only resume independent semantic cleanup after shared proof.
+            row.shared_retired.then_some((row.instance, row.handle))
+        };
+        if let Some((instance, handle)) = cleanup {
+            retry_exited_hosted_system_thread_after_publication(instance, handle);
+        }
+    }
 }
 
 /// Admit only an exact ETHREAD belonging to a retained worker of this instance.
@@ -466,7 +593,7 @@ pub(super) unsafe fn retire(id: usize, shared_retired: bool) -> bool {
     if owner(id).priority_plan.is_some() {
         return false;
     }
-    if owner(id).unreturned_public_handle.is_some() { return false; }
+    if owner(id).pending_publication.is_some() { return false; }
     if hosted_source_stack_lease::blocks_worker_retirement(id) {
         return false;
     }

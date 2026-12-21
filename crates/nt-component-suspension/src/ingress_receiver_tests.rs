@@ -62,12 +62,14 @@ fn publication_successor_requires_the_exact_acknowledged_predecessor_epoch() {
     let (mut lanes, mut peers, route, mut owner, checkout) = canonical_completion_with_capacity(2);
     let origin = lanes.active_dispatch_identity(route.identity().lane).unwrap().unwrap();
     assert!(owner.restore(checkout).is_ok());
+    assert_eq!(owner.stored_reply_admitted_held(route, origin, 40), Ok(true));
     assert_eq!(owner.reply_stored(
         route, origin, &lanes,
         |_, _| Ok::<_, u8>(ReplyBindingObservation::BoundToTarget),
         |_| IngressReplyObservation::NoEffects,
     ), Ok(IngressReplyObservation::NoEffects));
     assert_eq!(owner.stored_reply_acknowledged(route, origin, 40), Ok(false));
+    assert_eq!(owner.stored_reply_admitted_held(route, origin, 40), Ok(true));
     assert_eq!(owner.complete_stored(
         route, origin, &mut lanes, &mut peers,
         |_, _| -> Result<ReplyBindingObservation, u8> { panic!("no predecessor ACK") },
@@ -80,6 +82,7 @@ fn publication_successor_requires_the_exact_acknowledged_predecessor_epoch() {
         |_| IngressReplyObservation::Acknowledged,
     ).unwrap();
     assert_eq!(owner.stored_reply_acknowledged(route, origin, 40), Ok(true));
+    assert_eq!(owner.stored_reply_admitted_held(route, origin, 40), Ok(false));
     owner.begin_receive_for_owner(&lanes, IngressExecutionOwner::Dispatch(origin)).unwrap();
     owner.capture(456).unwrap();
     owner.resolve(IngressReceiveDisposition::Call).unwrap();
@@ -116,6 +119,8 @@ fn publication_successor_requires_the_exact_acknowledged_predecessor_epoch() {
     assert_eq!(successor.call().reply(), 41);
     assert!(owner.restore(successor).is_ok());
     assert_eq!(owner.stored_reply_acknowledged(route, current, 41), Ok(false));
+    assert_eq!(owner.stored_reply_admitted_held(route, current, 41), Ok(true));
+    assert!(owner.stored_reply_admitted_held(route, origin, 41).is_err());
     assert!(owner.stored_reply_acknowledged(route, origin, 41).is_err());
 }
 
@@ -130,6 +135,7 @@ fn uncertain_predecessor_cannot_authorize_a_new_publication_epoch() {
         |_| IngressReplyObservation::Indeterminate,
     ), Ok(IngressReplyObservation::Indeterminate));
     assert_eq!(owner.stored_reply_acknowledged(route, origin, 40), Ok(false));
+    assert_eq!(owner.stored_reply_admitted_held(route, origin, 40), Ok(false));
     assert_eq!(owner.complete_stored(
         route, origin, &mut lanes, &mut peers,
         |_, _| -> Result<ReplyBindingObservation, u8> { panic!("uncertain predecessor") },

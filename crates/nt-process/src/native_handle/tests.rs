@@ -608,6 +608,62 @@ fn prepared_handle_is_invisible_but_keeps_terminated_target_alive_without_pointe
 }
 
 #[test]
+fn retained_worker_thread_publication_is_invisible_and_survives_target_exit() {
+    for grant in [0, 0x40] {
+        let (mut pm, _, creator, owner, _) = fixture();
+        let system = pm.initial_system_identity().unwrap().process_id();
+        let worker = pm.create_thread(system, 0x1000, 0, true).unwrap();
+        assert!(pm.publish_thread_kernel_object(worker, 0x5000));
+        let worker_caller = pm.capture_native_handle_caller(
+            pm.thread_lifetime(worker).unwrap(), AccessMode::KernelMode,
+        ).unwrap();
+        let mut reference = pm.reference_native_requestor(worker_caller).unwrap();
+        let mut publication = pm.prepare_authorized_native_thread_handle(
+            creator, &reference, grant,
+        ).unwrap();
+        let handle = Handle::try_from(publication.value()).unwrap();
+        assert_eq!(publication.phase(), NativePsHandlePublicationPhase::Bound);
+        assert_eq!(pm.lookup_handle(owner, handle), None);
+        assert_eq!(pm.handle_reservation_count(owner), 1);
+        pm.terminate_thread(worker, 0).unwrap();
+        reference.validate(&pm).unwrap();
+        assert_eq!(publication.publish(&mut pm), Ok(u64::from(handle)));
+        assert_eq!(pm.lookup_handle(owner, handle), Some(HandleObject::Thread(worker)));
+        assert_eq!(pm.handle_access(owner, handle), Some(grant));
+        assert_eq!(pm.handle_reservation_count(owner), 0);
+        reference.release(&mut pm).unwrap();
+        pm.close_handle(owner, handle).unwrap();
+    }
+}
+
+#[test]
+fn retained_worker_thread_publication_rejects_foreign_reference_and_stale_abort() {
+    let (mut pm, _, creator, owner, tid) = fixture();
+    let (mut foreign, _, foreign_creator, foreign_owner, _) = fixture();
+    let mut reference = pm.reference_native_requestor(creator).unwrap();
+    let mut foreign_reference = foreign.reference_native_requestor(foreign_creator).unwrap();
+    assert_eq!(pm.prepare_authorized_native_thread_handle(creator, &foreign_reference, 0)
+        .unwrap_err(), STATUS_INVALID_HANDLE);
+    assert_eq!(pm.handle_reservation_count(owner), 0);
+    assert_eq!(foreign.handle_reservation_count(foreign_owner), 0);
+    let mut first = pm.prepare_authorized_native_thread_handle(creator, &reference, 0x40).unwrap();
+    let value = first.value();
+    first.abort(&mut pm).unwrap();
+    let mut second = pm.prepare_authorized_native_thread_handle(creator, &reference, 0).unwrap();
+    assert_eq!(second.value(), value);
+    assert_eq!(first.abort(&mut pm), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(pm.handle_reservation_count(owner), 1);
+    assert_eq!(second.publish(&mut pm), Ok(value));
+    let handle = Handle::try_from(value).unwrap();
+    assert_eq!(first.abort(&mut pm), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(pm.lookup_handle(owner, handle), Some(HandleObject::Thread(tid)));
+    assert_eq!(pm.handle_access(owner, handle), Some(0));
+    reference.release(&mut pm).unwrap();
+    foreign_reference.release(&mut foreign).unwrap();
+    pm.close_handle(owner, handle).unwrap();
+}
+
+#[test]
 fn terminated_table_owner_requires_abort_and_cannot_be_deleted_while_bound() {
     let (mut pm, user, _, pid, tid) = fixture();
     let mut reference = pm
