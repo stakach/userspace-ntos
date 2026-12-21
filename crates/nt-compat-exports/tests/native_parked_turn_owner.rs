@@ -769,6 +769,35 @@ fn a_parked_receive_polls_for_work_ready_now_and_blocks_once_it_is_unchanged() {
     }
 }
 
+/// A root-owned File restore may become temporarily ineligible without a parked turn.
+#[test]
+fn a_plain_file_restore_reappearing_without_a_holder_gets_a_new_poll() {
+    let _guard = begin();
+    let mut p = parked();
+    let ready = nt_driver_start::ReadyNow {
+        plain_file_restore: Some(73), ..nt_driver_start::ReadyNow::NONE
+    };
+    unsafe {
+        assert_eq!(observed(), (false, false));
+        assert!(HELD.lock().unwrap().is_none());
+
+        *READY.lock().unwrap() = ready;
+        take_log();
+        assert!(!blocks(&mut p), "the initial exact File restore gets one poll");
+        assert!(blocks(&mut p), "unchanged readiness does not spin");
+
+        *READY.lock().unwrap() = nt_driver_start::ReadyNow::NONE;
+        assert!(blocks(&mut p), "no ready work or holder permits a blocking receive");
+        assert_eq!(take_log().iter().filter(|line| **line == "print:plain-file-restore").count(), 1);
+
+        *READY.lock().unwrap() = ready;
+        assert!(!blocks(&mut p),
+            "the same ticket becoming eligible again after an absent observation needs a new poll");
+        assert!(blocks(&mut p), "the renewed eligible interval still gets only one poll");
+        assert_eq!(take_log().iter().filter(|line| **line == "print:plain-file-restore").count(), 1);
+    }
+}
+
 #[test]
 fn a_parked_receive_polls_once_per_advance_after_its_park_and_blocks_otherwise() {
     let _guard = begin();
