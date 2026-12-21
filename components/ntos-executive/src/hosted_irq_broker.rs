@@ -4058,12 +4058,15 @@ impl HostedIrqRootSession {
         }
     }
 
-    unsafe fn continue_service_step(
-        &mut self,
-        step: HostedIrqServiceStep,
-    ) -> Result<HostedIrqServiceDrive, nt_status::NtStatus> {
+    /// Revalidate the saved service's physical route and running command without
+    /// consuming its token or moving any ownership. The caller supplies the current lane.
+    unsafe fn service_step_owned(
+        &self,
+        step: &HostedIrqServiceStep,
+        lane: HostedIrqLaneView,
+        current: Option<HostedIrqLaneView>,
+    ) -> bool {
         use crate::spawn_hosts::shared_ingress::owner::runtime::{self, PhysicalDomain, PhysicalSourceKind};
-        let lane = self.lane(step.lane_index)?;
         let service = step.cursor.service();
         let command = step.command;
         let identity = step.cursor.lane();
@@ -4071,9 +4074,7 @@ impl HostedIrqRootSession {
             domain_id: nt_io_manager::HostedDomainId(identity.domain_id),
             cookie: identity.domain_cookie,
         };
-        let current = lane_view_for_domain(lane.projection_instance, domain,
-            identity.lane_generation).ok();
-        let owned = self.lanes.get(step.lane_index).is_some_and(|state| {
+        self.lanes.get(step.lane_index).is_some_and(|state| {
                 state.transaction == step.cursor.transaction()
                     && state.parked_services.last() == Some(&service)
             })
@@ -4103,7 +4104,24 @@ impl HostedIrqRootSession {
                     | nt_hosted_runtime::HostedIrqServiceKind::ProviderImport)
                 || lane.arena().service[service.depth as usize]
                     .root_running_command(&lane.arena().control, identity, service)
-                    == Ok(command));
+                    == Ok(command))
+    }
+
+    unsafe fn continue_service_step(
+        &mut self,
+        step: HostedIrqServiceStep,
+    ) -> Result<HostedIrqServiceDrive, nt_status::NtStatus> {
+        let lane = self.lane(step.lane_index)?;
+        let service = step.cursor.service();
+        let command = step.command;
+        let identity = step.cursor.lane();
+        let domain = HostedDomainIdentity {
+            domain_id: nt_io_manager::HostedDomainId(identity.domain_id),
+            cookie: identity.domain_cookie,
+        };
+        let current = lane_view_for_domain(lane.projection_instance, domain,
+            identity.lane_generation).ok();
+        let owned = self.service_step_owned(&step, lane, current);
         if !owned {
             if current.is_some_and(|live| live.arena_va == lane.arena_va) {
                 self.record_fault(step.lane_index, service,
@@ -5092,7 +5110,48 @@ unsafe fn dpc_session_owned(
         session.lanes.first().is_some_and(|held| {
             held.lane.identity == lane.identity && held.lane.arena_va == lane.arena_va
         })
-    }) && hosted_dpcs_mut().owns_activation(activation)
+    }) && hosted_dpc_activation_owned(activation)
+}
+
+/// A fresh ISR must not enter a private lane held by a certified no-effect class
+/// service refusal. Validate the exact live owner before the line starts any ISR;
+/// foreign or uncertain rows are left to their existing failure handling.
+pub(super) unsafe fn retained_class_dpc_blocks_interrupt(connection: HostedIrqConnection) -> bool {
+    if !hosted_irq_connection_active(connection) { return false; }
+    let binding = connection.binding;
+    (&*core::ptr::addr_of!(RETAINED_CLASS_DPCS)).iter().any(|row| {
+        let owner = row.activation.identity.owner;
+        if owner.domain_id != binding.projection_domain.domain_id.raw()
+            || owner.domain_cookie != binding.projection_domain.cookie
+            || owner.lane_generation != connection.lane_generation
+            || row.session.wall.is_some() || row.session.dma_gate_wait.is_some()
+        {
+            return false;
+        }
+        let Some(step) = row.session.deferred_class_step.as_ref() else { return false; };
+        let Ok(held) = row.session.lane(0) else { return false; };
+        if held.projection_instance != binding.projection_instance
+            || step.command.kind != nt_hosted_runtime::HostedIrqServiceKind::ClassServiceRequest
+            || !row.session.parked_root_step_matches(row.dispatch, step)
+            || !row.session.has_dpc_dispatch_grant(held, step.command.grant)
+            || !dpc_session_owned(&row.session, row.activation)
+        {
+            return false;
+        }
+        let Ok(live) = lane_view(connection) else { return false; };
+        if live.projection_instance != held.projection_instance || live.identity != held.identity
+            || live.arena_va != held.arena_va || live.shared_va != held.shared_va
+            || live.cnode != held.cnode
+            || live.arena().control.root_validate_active_transaction(live.identity,
+                step.cursor.transaction()).is_err()
+            || !row.session.service_step_owned(step, held, Some(live))
+        {
+            return false;
+        }
+        class_service_physical_owner(step, row.activation).is_some_and(|physical| {
+            row.continuation.matches(step.cursor, step.command, &physical)
+        })
+    })
 }
 
 /// Route only a declared parked result to the matching retry table. The same entered DPC

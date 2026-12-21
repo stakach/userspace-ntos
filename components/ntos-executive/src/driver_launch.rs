@@ -62039,6 +62039,11 @@ unsafe fn hosted_dpcs_mut() -> &'static mut HostedDpcTable {
     slot.as_mut().unwrap()
 }
 
+unsafe fn hosted_dpc_activation_owned(activation: HostedDpcActivation) -> bool {
+    (&*core::ptr::addr_of!(HOSTED_DPCS)).as_ref()
+        .is_some_and(|table| table.owns_activation(activation))
+}
+
 fn hosted_dpc_status(error: HostedDpcError) -> nt_status::NtStatus {
     match error {
         HostedDpcError::Busy => nt_status::NtStatus::DEVICE_BUSY,
@@ -64630,6 +64635,19 @@ unsafe fn service_hosted_irq_event(
     }) {
         // The retained delivery is still Scanning and has not ACKed the handler.
         return Ok(HostedIrqServiceOutcome::Parked);
+    }
+    // A retained class DPC owns its private bank across root turns (#827). Defer
+    // the whole line before any delivery lease or earlier shared-line ISR enters;
+    // a partial scan cannot be retried without replaying its entered prefix.
+    if hosted_irq_broker::retained_class_dpc_pending()
+        && hosted_irq_connections().is_some_and(|connections| {
+            connections.iter().copied().any(|connection| {
+                hosted_irq_connection_active(connection)
+                    && hosted_irq_connection_owns_line(connection, line.physical_line)
+                    && hosted_irq_broker::retained_class_dpc_blocks_interrupt(connection)
+            })
+        }) {
+        return Ok(HostedIrqServiceOutcome::DeferredBusy);
     }
     let retained_slot = {
         let _durable = crate::allocator::enter_durable();

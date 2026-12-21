@@ -1187,6 +1187,16 @@ impl HostedIrqArenaControl {
         self.check_lane_active()
     }
 
+    /// Read-only validation of an entered transaction on a still-active lane. An
+    /// observed running command can remain in a poisoned arena for reconciliation.
+    pub fn root_validate_active_transaction(
+        &self,
+        identity: HostedIrqLaneIdentity,
+        transaction: HostedIrqTransaction,
+    ) -> Result<(), HostedIrqArenaError> {
+        self.check_transaction(identity, transaction)
+    }
+
     pub fn root_finish_transaction(
         &self,
         identity: HostedIrqLaneIdentity,
@@ -4183,6 +4193,9 @@ mod tests {
         let before = control.root_contention_snapshot(identity()).unwrap();
         assert_eq!(before.active, Some(transaction));
         assert_eq!(before.current_irql, 2);
+        assert_eq!(control.root_validate_active_transaction(identity(), transaction), Ok(()));
+        assert!(retained.matches(cursor, command, &(7u64, 9u64)));
+        assert!(!retained.matches(cursor, command, &(7u64, 10u64)));
         let competing = control.root_begin_transaction(identity(), HostedIrqTransactionClass::Interrupt);
         assert_eq!(control.root_contention_snapshot(identity()), Ok(before));
         assert_eq!(service_page.root_running_command(&control, identity(), service), Ok(command));
@@ -4197,6 +4210,8 @@ mod tests {
         dispatch_page.worker_complete(&control, identity(), dpc, success(0)).unwrap();
         dispatch_page.root_acknowledge(&control, identity(), dpc).unwrap();
         control.root_finish_transaction(identity(), transaction).unwrap();
+        assert_eq!(control.root_validate_active_transaction(identity(), transaction),
+            Err(HostedIrqArenaError::StaleTransaction));
         let next = control.root_begin_transaction(identity(), HostedIrqTransactionClass::Interrupt)
             .unwrap();
         assert_eq!(next.transaction, transaction.transaction + 1);
@@ -4244,6 +4259,8 @@ mod tests {
             parameters: [0; 4],
         }), Ok(true));
         let poisoned = control.root_contention_snapshot(identity()).unwrap();
+        assert_eq!(control.root_validate_active_transaction(identity(), current),
+            Err(HostedIrqArenaError::Poisoned));
         assert_eq!(control.root_begin_transaction(identity(), HostedIrqTransactionClass::Interrupt),
             Err(HostedIrqArenaError::Poisoned));
         assert_eq!(control.root_contention_snapshot(identity()), Ok(poisoned));

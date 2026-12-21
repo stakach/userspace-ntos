@@ -211,6 +211,7 @@ impl Dpcs {
         activation.sequence == 21115 && OWNED.load(Ordering::SeqCst) == 1
     }
 }
+fn hosted_dpc_activation_owned(activation: HostedDpcActivation) -> bool { hosted_dpcs_mut().owns_activation(activation) }
 unsafe fn retain_quarantined_session(session: HostedIrqRootSession, activation: Option<HostedDpcActivation>) {
     QUARANTINES.fetch_add(1, Ordering::SeqCst);
     QUARANTINED.push((session, activation.unwrap()));

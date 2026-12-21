@@ -59,7 +59,8 @@ fn source33_deadline_follows_all_live_irq_dma_gate_owners() {
     dpc.push_str(section(BROKER, "    unsafe fn resume_parked_service(", "    fn lane("));
     dpc.push_str(section(BROKER, "    fn parked_root_step_matches(", "    fn has_dpc_dispatch_grant("));
     dpc.push_str("\n}\n");
-    dpc.push_str(section(BROKER, "unsafe fn dpc_session_owned(", "\nunsafe fn finish_dpc_dispatch("));
+    dpc.push_str(section(BROKER, "unsafe fn dpc_session_owned(", "\n/// A fresh ISR"));
+    dpc.push_str(section(BROKER, "unsafe fn settle_dpc_dispatch(", "\nunsafe fn finish_dpc_dispatch("));
     dpc.push_str(section(BROKER, "pub(super) unsafe fn poll_active_dma_gate_dpcs(", "\n/// Reconcile a bounded snapshot"));
     dpc.push_str(DPC_HELPERS);
     let isr_support = isr_support.replace(
@@ -92,6 +93,7 @@ fn source33_deadline_follows_all_live_irq_dma_gate_owners() {
         "unsafe fn drive_hosted_irq_scan(",
         "unsafe fn finish_hosted_irq_scan(",
         "fn hosted_irq_line_active(",
+        "fn hosted_irq_connection_active(",
         "fn latch_pending_hosted_irq_events(",
         "fn hosted_irq_bitmap_pending(",
         "fn hosted_irq_active_dma_gate_pending(",

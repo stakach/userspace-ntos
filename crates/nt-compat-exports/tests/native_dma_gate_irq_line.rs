@@ -169,6 +169,7 @@ mod hosted_irq_broker {
     pub unsafe fn drain_dpcs(_: HostedDpcOwner) -> Result<u64, nt_status::NtStatus> { Ok(0) }
     // Physical broker boundary. The separate retained-DPC fixture exercises the real
     // continuation; here the exact live lane witness is supplied by that boundary.
+    pub unsafe fn retained_class_dpc_pending() -> bool { CLASS_OWNER.is_some() }
     pub unsafe fn retained_class_dpc_blocks_interrupt(connection: HostedIrqConnection) -> bool {
         CLASS_OWNER == Some(ClassLane::from_connection(connection))
     }

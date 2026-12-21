@@ -37,6 +37,17 @@ impl<W> HostedIrqServiceContinuation<W> {
 }
 
 impl<W: Eq> HostedIrqServiceContinuation<W> {
+    /// Observe whether the retained owner names this exact live service witness. This
+    /// check neither consumes the owner nor permits the caller to execute the service.
+    pub fn matches(
+        &self,
+        cursor: HostedIrqServiceCursor,
+        command: HostedIrqServiceCommand,
+        physical: &W,
+    ) -> bool {
+        self.cursor == cursor && self.command == command && &self.physical == physical
+    }
+
     /// A mismatch returns the move-only owner intact. The executive separately revalidates
     /// the live arena command, route and Reply before using the returned execution permit.
     pub fn try_resume(
@@ -45,7 +56,7 @@ impl<W: Eq> HostedIrqServiceContinuation<W> {
         command: HostedIrqServiceCommand,
         physical: W,
     ) -> Result<HostedIrqReadyService<W>, Self> {
-        if self.cursor == cursor && self.command == command && self.physical == physical {
+        if self.matches(cursor, command, &physical) {
             Ok(HostedIrqReadyService(self))
         } else {
             Err(self)
