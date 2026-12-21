@@ -1505,7 +1505,7 @@ pub(crate) unsafe fn resume_suspended_receive_component(
         core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH),
         previous,
     );
-    let mut pump = match result {
+    let pump = match result {
         Ok(pump) => pump,
         Err(status) => {
             return ReceivePumpCompletion::Restored(ProviderWaitPumpCompletion::Failed(
@@ -1513,6 +1513,18 @@ pub(crate) unsafe fn resume_suspended_receive_component(
             ), callback_transfer)
         }
     };
+    classify_resumed_receive(pending, pump, channel, callback_transfer)
+}
+
+/// Classify the one returned Receive pump in its own frame. The callback transfer remains
+/// move-only and the page and dispatch-return handling have the same order as the pump return.
+#[inline(never)]
+unsafe fn classify_resumed_receive(
+    pending: &PendingReceiveDispatch,
+    mut pump: crate::spawn_hosts::PumpResult,
+    channel: crate::spawn_hosts::PumpChannel,
+    callback_transfer: crate::service_sec_image::GuiCallbackTransfer,
+) -> ReceivePumpCompletion {
     use nt_user_host::pump_pause::ResumePumpPause;
     let pause = pump.pause().resumed();
     // #671: the receive parent row was taken before this pump, so the frame is a plain

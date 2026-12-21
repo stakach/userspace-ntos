@@ -648,7 +648,7 @@ fn repeated_receive_uses_exact_scope_rearm_without_disabling_the_live_invocation
         &audit(function(&source, "prepare_receive_yield")),
         "reserve_receive_rearm_capacity",
     );
-    let resumed = audit(function(&source, "resume_suspended_receive_component"));
+    let resumed = audit(function(&source, "classify_resumed_receive"));
     assert!(resumed.variants.iter().any(|variant| variant == "Reparked"));
     let executor = syn::parse_file(RESUME).unwrap();
     call_position(

@@ -142,7 +142,7 @@ const PATHS: [Path; 7] = [
     },
     Path {
         source: RECEIVE,
-        signature: "pub(crate) unsafe fn resume_suspended_receive_component(",
+        signature: "unsafe fn classify_resumed_receive(",
         owned: &[
             "Completed",
             "CaptureRefused",
@@ -263,6 +263,26 @@ fn a_resumed_pump_cannot_yield_root_maintenance() {
     ));
 }
 
+#[test]
+fn the_receive_resume_classifies_only_after_the_exact_restored_parent_returns() {
+    let runner = body(RECEIVE, "pub(crate) unsafe fn resume_suspended_receive_component(");
+    let restore = runner.find("restore_claimed_receive_page(pending, boundary)").unwrap();
+    let deferred = runner.find("return ReceivePumpCompletion::Deferred(boundary)").unwrap();
+    let fenced = runner.find("return ReceivePumpCompletion::Fenced").unwrap();
+    let receive = runner.find("component_pump_continue_receive(&channel, &pending.snapshot.pump)").unwrap();
+    let restored_dispatch = runner.rfind("core::ptr::write(").unwrap();
+    let failure = runner.find("ProviderWaitPumpCompletion::Failed(").unwrap();
+    let classify = runner.find("classify_resumed_receive(pending, pump, channel, callback_transfer)").unwrap();
+    assert!(restore < deferred && deferred < receive && restore < fenced && fenced < receive);
+    assert!(receive < restored_dispatch && restored_dispatch < failure && failure < classify);
+    assert_eq!(runner.matches("component_pump_continue_receive(").count(), 1);
+    assert_eq!(runner.matches("classify_resumed_receive(").count(), 1);
+    assert!(!runner.contains("settle_pump_page("));
+    let classifier = body(RECEIVE, "unsafe fn classify_resumed_receive(");
+    assert!(!classifier.contains("restore_claimed_receive_page("));
+    assert!(!classifier.contains("component_pump_continue_receive("));
+}
+
 /// A deferred service has no labelled request to repark: a service-wait or receive resume
 /// keeps its raw pump and Reply for good. #703 classifies the returned ServiceWait pump in
 /// its own frame, so the service-wait resume must hand every pump to that classifier.
@@ -275,7 +295,7 @@ fn a_resumed_deferred_service_is_retained() {
     );
     for signature in [
         "unsafe fn classify_resumed_service_wait(",
-        "pub(crate) unsafe fn resume_suspended_receive_component(",
+        "unsafe fn classify_resumed_receive(",
     ] {
         let body = body(RECEIVE, signature);
         let arm = body
