@@ -7613,7 +7613,7 @@ unsafe fn pump_suspend_walled_component(ch: &PumpChannel, outcome: PumpLoopOutco
         {
             assert!(crate::driver_launch::terminate_failed_autonomous_service(route),
                 "walled system thread retains uncertain cancellation and its parent");
-            crate::print_str(b" -> terminated and drained exact system thread\n");
+            crate::print_str(b" -> exact system thread shared transport retired; semantic cleanup may remain\n");
             return;
         }
         let stopped = runtime::quarantine(route).is_ok();

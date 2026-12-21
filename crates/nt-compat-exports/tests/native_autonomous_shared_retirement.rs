@@ -11,8 +11,11 @@ fn item<'a>(source:&'a str,signature:&str)->&'a str{
 }
 #[test]
 fn actual_autonomous_parent_restore_is_distinct_from_thread_cleanup(){
-    let fixture=format!("{SUPPORT}\nmod driver_launch {{use super::*; pub fn autonomous_pump_channel(route:Route)->Option<PumpChannel>{{ (route==CHILD).then_some(PumpChannel{{reply_cap:92}}) }} {}\nmod hosted_thread_resources {{use super::*; {RESOURCE_SUPPORT}\n{} }} }}\n{}\n{CASES}",
+    let retry = item(DRIVER,"unsafe fn retry_exited_hosted_system_thread_after_publication(")
+        .replacen("unsafe fn", "pub(super) unsafe fn", 1);
+    let fixture=format!("{SUPPORT}\nmod driver_launch {{use super::*; pub fn autonomous_pump_channel(route:Route)->Option<PumpChannel>{{ (route==CHILD).then_some(PumpChannel{{reply_cap:92}}) }} {}\n{retry}\nmod hosted_thread_resources {{use super::*; {RESOURCE_SUPPORT}\n{}\n{} }} }}\n{}\n{CASES}",
         item(DRIVER,"pub(crate) unsafe fn terminate_failed_autonomous_service("),
+        item(RESOURCES,"pub(super) unsafe fn retire_failed_autonomous_thread("),
         item(RESOURCES,"pub(super) unsafe fn retire_thread("),
         item(PUMP,"pub(super) unsafe fn service_autonomous(").replace("pub(super)","pub(crate)"));
     let directory=std::env::temp_dir().join(format!("ntos-autonomous-shared-retirement-{}",std::process::id()));
@@ -75,8 +78,13 @@ unsafe fn hosted_driver_thread_table_mut(instance:usize)->Option<&'static mut Ta
 unsafe fn hosted_driver_thread_runtimes_mut()->&'static mut Vec<HostedDriverThreadRuntime>{
     (&mut *core::ptr::addr_of_mut!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_mut().unwrap()
 }
-struct Construction{shared_retired:bool}
-static mut CONSTRUCTION:Construction=Construction{shared_retired:false};
+struct Construction{
+    shared_retired:bool,finished:bool,
+    autonomous_retirement:Option<hosted_ingress_sources::Enrollment>,
+}
+static mut CONSTRUCTION:Construction=Construction{shared_retired:false,finished:false,autonomous_retirement:None};
+static mut ENROLLMENT_DRIFT:bool=false;
+static mut RETIRE_WAKE:usize=0;
 static mut TRANSPORT_REFUSAL:bool=false;
 static mut SEMANTIC_PENDING:bool=false;
 static mut TRANSPORT_RETIRED:bool=false;
@@ -90,16 +98,31 @@ mod nt_status{
     pub struct NtStatus(i32);
     impl NtStatus{pub const UNSUCCESSFUL:Self=Self(-1);pub fn raw(self)->i32{self.0}}
 }
+unsafe fn wake_hosted_driver_waiters_for_instance(instance:usize,reason:&[u8])->u64{
+    assert_eq!(instance,EXACT.instance);assert_eq!(reason,b"thread-retire");
+    RETIRE_WAKE+=1;1
+}
 unsafe fn cancel_hosted_driver_waits_for_thread(instance:usize,handle:u64)->u64{
     assert_eq!((instance,handle),(EXACT.instance,EXACT.handle));0
 }
 mod hosted_ingress_sources{use super::*;
-    pub struct Enrollment{pub route:Option<Route>,pub physical:u64}
-    pub fn thread_enrollment(instance:usize,handle:u64)->Option<Enrollment>{
-        (instance==EXACT.instance&&handle==EXACT.handle).then_some(Enrollment{route:Some(CHILD),physical:EXACT.tcb})
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub enum EnrollmentPhase{Published,Retired}
+    #[derive(Clone,Copy)]
+    pub struct Enrollment{
+        pub route:Option<Route>,pub physical:runtime::PhysicalSource,
+        pub cnode:u64,pub reply:u64,pub phase:EnrollmentPhase,
     }
-    pub unsafe fn finish_physical_retirement(physical:u64)->bool{
-        assert_eq!(physical,EXACT.tcb);
+    pub fn thread_enrollment(instance:usize,handle:u64)->Option<Enrollment>{
+        if instance!=EXACT.instance||handle!=EXACT.handle{return None}
+        Some(Enrollment{
+            route:Some(CHILD),physical:unsafe{runtime::PhysicalSource{
+                tcb:EXACT.tcb+u64::from(ENROLLMENT_DRIFT),..runtime::EXACT_SOURCE}},
+            cnode:91,reply:92,phase:EnrollmentPhase::Published,
+        })
+    }
+    pub unsafe fn finish_physical_retirement(physical:runtime::PhysicalSource)->bool{
+        assert_eq!(physical,runtime::EXACT_SOURCE);
         assert!(TRANSPORT_RETIRED);
         FINISHED_PHYSICAL+=1;true
     }
@@ -107,12 +130,18 @@ mod hosted_ingress_sources{use super::*;
 pub mod runtime{
     use super::*;
     pub use super::Error;
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub enum PhysicalDomain{Hosted(u64),Other}
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub enum PhysicalSourceKind{SystemThread{handle:u64},Primary}
-    pub struct Source{pub domain:PhysicalDomain,pub kind:PhysicalSourceKind,pub tcb:u64,pub pml4:u64}
-    pub unsafe fn physical_source(route:Route)->Result<Source,Error>{
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub struct PhysicalSource{pub domain:PhysicalDomain,pub kind:PhysicalSourceKind,pub tcb:u64,pub pml4:u64}
+    pub const EXACT_SOURCE:PhysicalSource=PhysicalSource{
+        domain:PhysicalDomain::Hosted(EXACT.domain),kind:PhysicalSourceKind::SystemThread{handle:EXACT.handle},tcb:EXACT.tcb,pml4:EXACT.pml4,
+    };
+    pub unsafe fn physical_source(route:Route)->Result<PhysicalSource,Error>{
         if route!=CHILD||TRANSPORT_RETIRED{return Err(Error::PhysicalIdentity)}
-        Ok(Source{domain:PhysicalDomain::Hosted(EXACT.domain),kind:PhysicalSourceKind::SystemThread{handle:EXACT.handle},tcb:EXACT.tcb,pml4:EXACT.pml4})
+        Ok(EXACT_SOURCE)
     }
     pub unsafe fn running_lane()->Option<u64>{RUNNING}
     pub fn note_autonomous_attempt(route:Route){assert_eq!(route,CHILD)}
@@ -173,7 +202,8 @@ unsafe fn reset(transport_refusal:bool,semantic_pending:bool){
     HOSTED_DRIVER_THREAD_RUNTIMES=Some(vec![EXACT]);
     HOSTED_DRIVER_WAITERS=Some(vec![]);
     HOSTED_DRIVER_THREAD_TABLES=Some(vec![Table{thread:None},Table{thread:None},Table{thread:Some(Thread{exit_status:None})}]);
-    CONSTRUCTION=Construction{shared_retired:false};
+    CONSTRUCTION=Construction{shared_retired:false,finished:false,autonomous_retirement:None};
+    ENROLLMENT_DRIFT=false;RETIRE_WAKE=0;
     TRANSPORT_REFUSAL=transport_refusal;SEMANTIC_PENDING=semantic_pending;
     TRANSPORT_RETIRED=false;STOP_ATTEMPTS=0;DRAIN_ATTEMPTS=0;
     CLEANUP_ATTEMPTS=0;FINISHED_PHYSICAL=0;RESTORES=0;RUNNING=Some(PARENT);
@@ -182,7 +212,10 @@ unsafe fn reset(transport_refusal:bool,semantic_pending:bool){
 
 const RESOURCE_SUPPORT:&str=r#"
     unsafe fn matches(id:usize,runtime:HostedDriverThreadRuntime)->bool{
-        id==EXACT.construction&&runtime==EXACT
+        // Construction matching already authenticates these immutable fields; the
+        // autonomous capture must additionally validate the enrollment and route.
+        id==EXACT.construction&&runtime.instance==EXACT.instance&&runtime.handle==EXACT.handle
+            &&runtime.domain==EXACT.domain&&runtime.tcb==EXACT.tcb&&runtime.pml4==EXACT.pml4
     }
     unsafe fn owner(id:usize)->&'static mut Construction{
         assert_eq!(id,EXACT.construction);&mut *core::ptr::addr_of_mut!(CONSTRUCTION)
@@ -192,7 +225,9 @@ const RESOURCE_SUPPORT:&str=r#"
     unsafe fn retire(id:usize,shared_retired:bool)->bool{
         assert_eq!(id,EXACT.construction);
         assert!(shared_retired&&owner(id).shared_retired);
-        CLEANUP_ATTEMPTS+=1;!SEMANTIC_PENDING
+        CLEANUP_ATTEMPTS+=1;
+        if SEMANTIC_PENDING{return false}
+        owner(id).finished=true;true
     }
 "#;
 
@@ -207,6 +242,14 @@ fn confirmed_transport_retirement_restores_parent_while_semantic_cleanup_is_pend
     assert_eq!(result,Ok(true),"transport retirement progressed without claiming resource cleanup");
     assert_eq!(RESTORES,1,"a creator may own the outstanding publication that blocks cleanup");
     assert_eq!(RUNNING,Some(PARENT));
+    let captured=CONSTRUCTION.autonomous_retirement.unwrap();
+    assert_eq!((captured.physical,captured.route),(runtime::EXACT_SOURCE,Some(CHILD)));
+    assert!(runtime::physical_source(CHILD).is_err(),"transport no longer resolves after retirement");
+    SEMANTIC_PENDING=false;
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RESTORES,RETIRE_WAKE),(1,1,2,1,1,1));
+    assert!(CONSTRUCTION.finished);
+    assert!((&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_ref().unwrap().is_empty());
 }}
 #[test]
 fn retained_transport_does_not_permit_parent_restore_or_semantic_cleanup(){unsafe{
@@ -215,6 +258,30 @@ fn retained_transport_does_not_permit_parent_restore_or_semantic_cleanup(){unsaf
     assert!(!CONSTRUCTION.shared_retired);
     assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RESTORES),(1,1,0,0,0));
     assert_eq!((&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_ref().unwrap().as_slice(),&[EXACT]);
+}}
+#[test]
+fn captured_transport_cannot_authorize_a_replacement_route_or_enrollment(){unsafe{
+    reset(false,true);
+    assert_eq!(service_autonomous(CHILD),Ok(true));
+    SEMANTIC_PENDING=false;
+    hosted_driver_thread_runtimes_mut()[0].ingress_route=Some(Route(99));
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RETIRE_WAKE),(1,1,1,0,0));
+    hosted_driver_thread_runtimes_mut()[0].ingress_route=Some(CHILD);
+    ENROLLMENT_DRIFT=true;
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RETIRE_WAKE),(1,1,1,0,0));
+    ENROLLMENT_DRIFT=false;
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RETIRE_WAKE),(1,1,2,1,1));
+}}
+#[test]
+fn foreign_enrollment_cannot_start_autonomous_retirement(){unsafe{
+    reset(false,false);
+    ENROLLMENT_DRIFT=true;
+    assert_eq!(service_autonomous(CHILD),Err(Error::Retirement));
+    assert!(CONSTRUCTION.autonomous_retirement.is_none());
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,RESTORES),(0,0,0,0));
 }}
 #[test]
 fn fully_retired_worker_restores_exact_parent_and_removes_its_owner(){unsafe{

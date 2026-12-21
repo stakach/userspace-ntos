@@ -26,6 +26,9 @@ struct Construction {
     ready: bool,
     shared_entered: bool,
     shared_retired: bool,
+    /// An authenticated autonomous failure retains its exact transport enrollment
+    /// even after shared ingress no longer resolves the route.
+    autonomous_retirement: Option<hosted_ingress_sources::Enrollment>,
     stopped: bool,
     entered: bool,
     cursor: usize,
@@ -74,6 +77,7 @@ pub(super) unsafe fn begin(
         ready: false,
         shared_entered: false,
         shared_retired: false,
+        autonomous_retirement: None,
         stopped: false,
         entered: false,
         cursor: 0,
@@ -579,6 +583,37 @@ pub(super) unsafe fn retained(instance: usize, handle: u64) -> bool {
         .any(|row| row.instance == instance && row.handle == handle && !row.finished)
 }
 
+/// End the exact failed autonomous thread and report only confirmed shared transport
+/// retirement. Semantic resource retirement may still depend on the creator's retained
+/// public handle or another independent owner. Its Construction remains durable.
+pub(super) unsafe fn retire_failed_autonomous_thread(
+    runtime: HostedDriverThreadRuntime,
+    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> bool {
+    if !matches(runtime.construction, runtime) || runtime.ingress_route != Some(route) {
+        return false;
+    }
+    let id = runtime.construction;
+    if owner(id).finished || owner(id).shared_retired || owner(id).autonomous_retirement.is_some() {
+        return false;
+    }
+    let Some(enrollment) = hosted_ingress_sources::thread_enrollment(runtime.instance, runtime.handle)
+        .filter(|enrollment| enrollment.physical == source && enrollment.route == Some(route)
+            && enrollment.phase == hosted_ingress_sources::EnrollmentPhase::Published)
+    else { return false; };
+    let Some(table) = hosted_driver_thread_table_mut(runtime.instance) else { return false; };
+    let Some(state) = table.get(runtime.handle) else { return false; };
+    // Publish this one-shot authority before semantic termination or native Stop can enter.
+    owner(id).autonomous_retirement = Some(enrollment);
+    if state.exit_status.is_none()
+        && table.terminate(runtime.handle, nt_status::NtStatus::UNSUCCESSFUL.raw() as i32).is_err()
+    { return false; }
+    let _ = retire_thread(runtime.instance, runtime.handle);
+    // The append-only construction outlives the runtime row even on full retirement.
+    owner(id).shared_retired
+}
+
 /// Semantic termination precedes transport cancellation; the physical source remains resolvable
 /// until shared ingress has acknowledged stop, drained Calls and removed endpoint aliases.
 pub(super) unsafe fn retire_thread(instance_index: usize, handle: u64) -> bool {
@@ -611,6 +646,17 @@ pub(super) unsafe fn retire_thread(instance_index: usize, handle: u64) -> bool {
     let Some(route) = enrollment.route else {
         return false;
     };
+    if let Some(captured) = owner(runtime.construction).autonomous_retirement {
+        // Subsequent existing cleanup callers select by instance/handle. Reauthenticate
+        // the saved enrollment instead of treating a reused numeric selector as authority.
+        // Shared retirement may already have removed the route from the ingress resolver.
+        if captured.route != Some(route) || runtime.ingress_route != Some(route)
+            || captured.physical != enrollment.physical || captured.phase != enrollment.phase
+            || captured.cnode != enrollment.cnode || captured.reply != enrollment.reply
+        {
+            return false;
+        }
+    }
     if !owner(runtime.construction).shared_retired {
         let _ = cancel_hosted_driver_waits_for_thread(instance_index, handle);
         let _ = crate::spawn_hosts::shared_ingress::owner::runtime::quarantine(route);
@@ -643,6 +689,9 @@ pub(super) unsafe fn retire_thread(instance_index: usize, handle: u64) -> bool {
                 && row.handle == handle
                 && row.domain == runtime.domain
                 && row.tcb == runtime.tcb
+                && row.pml4 == runtime.pml4
+                && row.construction == runtime.construction
+                && row.ingress_route == runtime.ingress_route
         })
         .expect("retiring physical thread");
     rows.remove(index);

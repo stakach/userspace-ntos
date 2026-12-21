@@ -71086,8 +71086,8 @@ fn physical_cnode_for_pump_channel(
         .then_some(enrollment.cnode)
 }
 
-/// A fatal autonomous service ends the actual thread, never its unrelated parked pump parent.
-/// Retirement keeps the source and all resources until stopped transport cancellation is proved.
+/// A fatal autonomous service ends the actual thread and permits parent restoration only
+/// after its exact shared transport is retired. Its separate semantic cleanup remains owned.
 pub(crate) unsafe fn terminate_failed_autonomous_service(
     route: nt_component_suspension::peer_registry::PeerRoute,
 ) -> bool {
@@ -71116,16 +71116,7 @@ pub(crate) unsafe fn terminate_failed_autonomous_service(
     else {
         return false;
     };
-    let Some(table) = hosted_driver_thread_table_mut(thread.instance) else {
-        return false;
-    };
-    let Some(state) = table.get(handle) else {
-        return false;
-    };
-    if state.exit_status.is_none()
-        && table.terminate(handle, nt_status::NtStatus::UNSUCCESSFUL.raw() as i32).is_err()
-    { return false; }
-    hosted_thread_resources::retire_thread(thread.instance, handle)
+    hosted_thread_resources::retire_failed_autonomous_thread(thread, source, route)
 }
 
 pub(crate) unsafe fn autonomous_pump_channel(
