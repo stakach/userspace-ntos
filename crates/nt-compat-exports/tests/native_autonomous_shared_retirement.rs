@@ -95,13 +95,19 @@ struct Construction{
 static mut OWNERS:Vec<Construction>=Vec::new();
 static mut HELD_PARENT:Option<runtime::nested::Parent>=None;
 static mut HELD_KEY:Option<runtime::AutonomousRetirementKey>=None;
+static mut ROOT_KEY:Option<runtime::AutonomousRetirementKey>=None;
 static mut CONTAINMENT_REFUSAL:bool=false;
 static mut HELD_DUE:bool=false;
 static mut ENROLLMENT_DRIFT:bool=false;
 static mut RETIRE_WAKE:usize=0;
 static mut TRANSPORT_REFUSAL:bool=false;
 static mut SEMANTIC_PENDING:bool=false;
+static mut PENDING_OUTPUT_PUBLICATION:bool=false;
 static mut TRANSPORT_RETIRED:bool=false;
+static mut SOURCE_ACKED:bool=false;
+static mut HEAP_CONTRADICTION:bool=false;
+static mut SERVICE_CANCEL_ATTEMPTS:usize=0;
+static mut HEAP_TAIL_ATTEMPTS:usize=0;
 static mut STOP_ATTEMPTS:usize=0;
 static mut DRAIN_ATTEMPTS:usize=0;
 static mut CLEANUP_ATTEMPTS:usize=0;
@@ -147,23 +153,32 @@ pub mod runtime{
     pub enum AutonomousRetirementOrigin { OrdinaryRoot, HeldParent(nested::NestedRestoreTicket) }
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub struct AutonomousRetirementKey { pub origin:AutonomousRetirementOrigin, pub construction:usize,pub route:Route,pub source:PhysicalSource }
-    pub fn prepare_root_autonomous_retirement(_:Route,_:PhysicalSource,_:usize)->Result<AutonomousRetirementKey,Error>{
-        panic!("held-parent service cannot use root-only containment")
+    pub unsafe fn prepare_root_autonomous_retirement(route:Route,source:PhysicalSource,construction:usize)->Result<AutonomousRetirementKey,Error>{
+        assert_eq!(RUNNING,Some(CHILD.0));assert!(HELD_PARENT.is_none());
+        let key=AutonomousRetirementKey{origin:AutonomousRetirementOrigin::OrdinaryRoot,construction,route,source};
+        ROOT_KEY=Some(key);Ok(key)
     }
     pub unsafe fn prepare_held_autonomous_retirement(route:Route,source:PhysicalSource,construction:usize,parent:nested::NestedRestoreTicket)->Result<AutonomousRetirementKey,Error>{
         assert!(nested::held_autonomous_parent(parent));
         let key=AutonomousRetirementKey{origin:AutonomousRetirementOrigin::HeldParent(parent),construction,route,source};
         HELD_KEY=Some(key);Ok(key)
     }
-    pub fn contain_root_autonomous_retirement(_:AutonomousRetirementKey)->bool{unreachable!()}
+    pub unsafe fn contain_root_autonomous_retirement(key:AutonomousRetirementKey)->bool{
+        ROOT_KEY==Some(key)&&SOURCE_ACKED&&RUNNING.is_none()
+    }
     pub unsafe fn contain_held_autonomous_retirement(key:AutonomousRetirementKey,parent:nested::NestedRestoreTicket)->bool{
         assert_eq!(HELD_KEY,Some(key));assert!(nested::held_autonomous_parent(parent));
-        if CONTAINMENT_REFUSAL{return false} RUNNING=None;true
+        if CONTAINMENT_REFUSAL{return false} RUNNING=None;
+        !(SOURCE_ACKED&&HEAP_CONTRADICTION)
     }
-    pub fn root_autonomous_transport_stopped(_:Route,_:usize,_:PhysicalSource)->bool{false}
+    pub unsafe fn root_autonomous_transport_stopped(route:Route,construction:usize,source:PhysicalSource)->bool{
+        ROOT_KEY==Some(AutonomousRetirementKey{origin:AutonomousRetirementOrigin::OrdinaryRoot,construction,route,source})
+            &&SOURCE_ACKED&&RUNNING.is_none()
+    }
     pub unsafe fn held_autonomous_transport_stopped(key:AutonomousRetirementKey)->bool{HELD_KEY==Some(key)&&RUNNING.is_none()&&!CONTAINMENT_REFUSAL}
     pub unsafe fn held_autonomous_retirement_next_deadline(key:AutonomousRetirementKey,parent:nested::NestedRestoreTicket)->Option<u64>{
-        (HELD_KEY==Some(key)&&key.origin==AutonomousRetirementOrigin::HeldParent(parent)&&nested::held_autonomous_parent(parent)).then_some(1)
+        (HELD_KEY==Some(key)&&key.origin==AutonomousRetirementOrigin::HeldParent(parent)&&nested::held_autonomous_parent(parent)
+            &&!(SOURCE_ACKED&&HEAP_CONTRADICTION)).then_some(1)
     }
     pub unsafe fn held_autonomous_retirement_due(key:AutonomousRetirementKey,parent:nested::NestedRestoreTicket)->bool{
         held_autonomous_retirement_next_deadline(key,parent).is_some()&&HELD_DUE
@@ -181,7 +196,7 @@ pub mod runtime{
         domain:PhysicalDomain::Hosted(EXACT.domain),kind:PhysicalSourceKind::SystemThread{handle:EXACT.handle},tcb:EXACT.tcb,pml4:EXACT.pml4,
     };
     pub unsafe fn physical_source(route:Route)->Result<PhysicalSource,Error>{
-        if route!=CHILD||TRANSPORT_RETIRED{return Err(Error::PhysicalIdentity)}
+        if route!=CHILD||TRANSPORT_RETIRED||SOURCE_ACKED{return Err(Error::PhysicalIdentity)}
         Ok(EXACT_SOURCE)
     }
     pub unsafe fn running_lane()->Option<u64>{RUNNING}
@@ -197,11 +212,31 @@ pub mod runtime{
     pub unsafe fn quarantine(route:Route)->Result<(),Error>{
         assert_eq!(route,CHILD);STOP_ATTEMPTS+=1;Ok(())
     }
-    pub unsafe fn cancel_parked_service(route:Route)->Result<(),Error>{assert_eq!(route,CHILD);Ok(())}
+    pub unsafe fn cancel_parked_service(route:Route)->Result<(),Error>{
+        assert_eq!(route,CHILD);SERVICE_CANCEL_ATTEMPTS+=1;
+        // Native cancel_parked_service begins with resolve(route,true). The tombstone
+        // cannot authenticate a fresh cancellation once SourceRegistry completed.
+        if SOURCE_ACKED {return Err(Error::PhysicalIdentity)}
+        Ok(())
+    }
     pub unsafe fn retire(route:Route)->Result<(),Error>{
         assert_eq!(route,CHILD);DRAIN_ATTEMPTS+=1;
         if TRANSPORT_REFUSAL{return Err(Error::Retirement)}
+        if HEAP_CONTRADICTION||SOURCE_ACKED {
+            SOURCE_ACKED=true;
+            RUNNING=None;
+            HEAP_TAIL_ATTEMPTS+=1;
+            if HEAP_CONTRADICTION{return Err(Error::Retirement)}
+        }
         TRANSPORT_RETIRED=true;RUNNING=None;Ok(())
+    }
+    // Expected later native exact receipt boundary. The separate native DRAIN fixture
+    // verifies actual source-generation/physical identity and ledger settlement.
+    pub unsafe fn source_retirement_acknowledged(route:Route,source:PhysicalSource)->Result<bool,Error>{
+        if !SOURCE_ACKED{return Ok(false)}
+        if route!=CHILD||source!=EXACT_SOURCE{return Err(Error::PhysicalIdentity)}
+        if HEAP_CONTRADICTION{return Err(Error::Retirement)}
+        Ok(true)
     }
     pub unsafe fn retire_held_autonomous_transport(key:AutonomousRetirementKey)->Result<(),Error>{
         assert_eq!(HELD_KEY,Some(key));retire(key.route)
@@ -239,10 +274,11 @@ unsafe fn reset(transport_refusal:bool,semantic_pending:bool){
     HOSTED_DRIVER_WAITERS=Some(vec![]);
     HOSTED_DRIVER_THREAD_TABLES=Some(vec![Table{thread:None},Table{thread:None},Table{thread:Some(Thread{exit_status:None})}]);
     OWNERS=vec![Construction{instance:EXACT.instance,handle:EXACT.handle,shared_retired:false,finished:false,autonomous_retirement:None,held_autonomous_retirement:None};EXACT.construction+1];
-    HELD_PARENT=None;HELD_KEY=None;CONTAINMENT_REFUSAL=false;HELD_DUE=false;
+    HELD_PARENT=None;HELD_KEY=None;ROOT_KEY=None;CONTAINMENT_REFUSAL=false;HELD_DUE=false;
     ENROLLMENT_DRIFT=false;RETIRE_WAKE=0;
-    TRANSPORT_REFUSAL=transport_refusal;SEMANTIC_PENDING=semantic_pending;
-    TRANSPORT_RETIRED=false;STOP_ATTEMPTS=0;DRAIN_ATTEMPTS=0;
+    TRANSPORT_REFUSAL=transport_refusal;SEMANTIC_PENDING=semantic_pending;PENDING_OUTPUT_PUBLICATION=false;
+    TRANSPORT_RETIRED=false;SOURCE_ACKED=false;HEAP_CONTRADICTION=false;STOP_ATTEMPTS=0;DRAIN_ATTEMPTS=0;
+    SERVICE_CANCEL_ATTEMPTS=0;HEAP_TAIL_ATTEMPTS=0;
     CLEANUP_ATTEMPTS=0;FINISHED_PHYSICAL=0;RESTORES=0;RUNNING=Some(PARENT);
 }
 "#;
@@ -263,7 +299,7 @@ const RESOURCE_SUPPORT:&str=r#"
         assert_eq!(id,EXACT.construction);
         assert!(shared_retired&&owner(id).shared_retired);
         CLEANUP_ATTEMPTS+=1;
-        if SEMANTIC_PENDING{return false}
+        if SEMANTIC_PENDING||PENDING_OUTPUT_PUBLICATION{return false}
         owner(id).finished=true;true
     }
 "#;
@@ -318,6 +354,75 @@ fn held_retry_refuses_ordinary_cleanup_and_foreign_parent_before_exact_due(){uns
     SEMANTIC_PENDING=false;
     driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
     assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,RESTORES,FINISHED_PHYSICAL),(1,2,2,1,1));
+}}
+#[test]
+fn exact_ordinary_construction_resumes_only_after_eligible_heap_proof_changes(){unsafe{
+    use driver_launch::AutonomousRetirementOutcome;
+    reset(false,false);RUNNING=Some(CHILD.0);
+    HEAP_CONTRADICTION=true;
+    assert_eq!(driver_launch::terminate_failed_autonomous_service_scoped(CHILD,true),AutonomousRetirementOutcome::RootContained);
+    assert!(SOURCE_ACKED&&!TRANSPORT_RETIRED);
+    assert!(runtime::physical_source(CHILD).is_err());
+    assert!(!OWNERS[EXACT.construction].shared_retired);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,SERVICE_CANCEL_ATTEMPTS,HEAP_TAIL_ATTEMPTS,CLEANUP_ATTEMPTS),(1,1,1,1,0));
+    // The exact Construction cannot retry while the independent heap proof contradicts
+    // the retained source receipt. This is a controlled proof gate, not a transient error.
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert_eq!((DRAIN_ATTEMPTS,HEAP_TAIL_ATTEMPTS,CLEANUP_ATTEMPTS),(1,1,0));
+    HEAP_CONTRADICTION=false;
+    // Independent exact ledger proof has changed. Existing authenticated lifecycle
+    // cleanup may now resume the heap tail without another cancellation/Stop.
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert!(TRANSPORT_RETIRED&&OWNERS[EXACT.construction].shared_retired);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,SERVICE_CANCEL_ATTEMPTS,HEAP_TAIL_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RESTORES),(1,2,1,2,1,1,0));
+    assert!(OWNERS[EXACT.construction].finished);
+    assert_eq!((&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_ref().unwrap().len(),0);
+}}
+#[test]
+fn completed_heap_tail_cannot_discard_the_workers_independent_output_publication(){unsafe{
+    use driver_launch::AutonomousRetirementOutcome;
+    reset(false,false);RUNNING=Some(CHILD.0);
+    PENDING_OUTPUT_PUBLICATION=true;
+    HEAP_CONTRADICTION=true;
+    assert_eq!(driver_launch::terminate_failed_autonomous_service_scoped(CHILD,true),AutonomousRetirementOutcome::RootContained);
+    HEAP_CONTRADICTION=false;
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert!(OWNERS[EXACT.construction].shared_retired);
+    assert!(!OWNERS[EXACT.construction].finished);
+    assert!(PENDING_OUTPUT_PUBLICATION);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,SERVICE_CANCEL_ATTEMPTS,HEAP_TAIL_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RESTORES),
+        (1,2,1,2,1,0,0));
+    PENDING_OUTPUT_PUBLICATION=false;
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert!(OWNERS[EXACT.construction].finished);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,SERVICE_CANCEL_ATTEMPTS,HEAP_TAIL_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RESTORES),
+        (1,2,1,2,2,1,0));
+}}
+#[test]
+fn held_contradiction_has_no_retry_or_generic_parent_admission(){unsafe{
+    use driver_launch::HeldAutonomousRetirement;
+    use runtime::nested::NestedRestoreTicket;
+    reset(false,false);
+    HEAP_CONTRADICTION=true;
+    assert_eq!(service_autonomous(CHILD),Err(Error::Retirement));
+    let key=HELD_KEY.unwrap();
+    let ticket=NestedRestoreTicket(PARENT);
+    assert!(HELD_PARENT.is_some()&&SOURCE_ACKED&&!TRANSPORT_RETIRED);
+    assert_eq!(driver_launch::retry_held_autonomous_retirement(key,ticket),HeldAutonomousRetirement::Quarantined(key));
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,SERVICE_CANCEL_ATTEMPTS,HEAP_TAIL_ATTEMPTS,CLEANUP_ATTEMPTS,RESTORES),(1,1,1,1,0,0));
+}}
+#[test]
+fn stale_construction_cannot_take_an_exact_source_acknowledged_heap_tail(){unsafe{
+    use driver_launch::AutonomousRetirementOutcome;
+    reset(false,false);RUNNING=Some(CHILD.0);
+    HEAP_CONTRADICTION=true;
+    assert_eq!(driver_launch::terminate_failed_autonomous_service_scoped(CHILD,true),AutonomousRetirementOutcome::RootContained);
+    HEAP_CONTRADICTION=false;ENROLLMENT_DRIFT=true;
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,SERVICE_CANCEL_ATTEMPTS,HEAP_TAIL_ATTEMPTS,CLEANUP_ATTEMPTS,RESTORES),(1,1,1,1,0,0));
+    assert!(SOURCE_ACKED&&!TRANSPORT_RETIRED);
+    assert!(!OWNERS[EXACT.construction].shared_retired);
 }}
 #[test]
 fn captured_transport_cannot_authorize_a_replacement_route_or_enrollment(){unsafe{

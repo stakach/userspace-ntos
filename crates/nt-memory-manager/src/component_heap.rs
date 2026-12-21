@@ -54,6 +54,11 @@ impl HeapPageState {
     }
 }
 
+/// Read-only retirement evidence for one exact worker identity. Missing and
+/// contradictory owners grant no retirement authority.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HeapWorkerRetirement { Missing, WrongOwner, OwnerRetired, Live, Retired }
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HeapBindingError { WrongOwner, Retired, NoCapacity }
 
@@ -90,6 +95,17 @@ impl<Owner: Copy + Eq, Worker: Copy + Eq> HeapOwnerLedger<Owner, Worker> {
             && self.workers.iter().any(|row| row.identity == worker && !row.retired)
     }
 
+    pub fn worker_retirement_state(&self, owner: Owner, worker: Worker, vspace: u64) -> HeapWorkerRetirement {
+        let Some(row) = self.workers.iter().find(|row| row.identity == worker)
+            else { return HeapWorkerRetirement::Missing; };
+        if owner != self.owner || vspace == 0 || vspace != self.vspace {
+            return HeapWorkerRetirement::WrongOwner;
+        }
+        if row.retired { HeapWorkerRetirement::Retired }
+        else if self.retired { HeapWorkerRetirement::OwnerRetired }
+        else { HeapWorkerRetirement::Live }
+    }
+
     pub fn retire_worker(&mut self, owner: Owner, worker: Worker) -> bool {
         if owner != self.owner { return false; }
         let Some(row) = self.workers.iter_mut().find(|row| row.identity == worker && !row.retired) else { return false; };
@@ -104,6 +120,23 @@ impl<Owner: Copy + Eq, Worker: Copy + Eq> HeapOwnerLedger<Owner, Worker> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retirement_observation_distinguishes_exact_tombstone_from_missing_or_wrong_owner() {
+        let mut ledger = HeapOwnerLedger::new(7u64, 0x9000);
+        ledger.bind_worker(7, 31u64, 0x9000).unwrap();
+        ledger.bind_worker(7, 32u64, 0x9000).unwrap();
+        assert_eq!(ledger.worker_retirement_state(7, 31, 0x9000), HeapWorkerRetirement::Live);
+        assert_eq!(ledger.worker_retirement_state(8, 31, 0x9000), HeapWorkerRetirement::WrongOwner);
+        assert_eq!(ledger.worker_retirement_state(7, 31, 0x8000), HeapWorkerRetirement::WrongOwner);
+        assert_eq!(ledger.worker_retirement_state(7, 33, 0x9000), HeapWorkerRetirement::Missing);
+        assert!(ledger.retire_worker(7, 31));
+        assert_eq!(ledger.worker_retirement_state(7, 31, 0x9000), HeapWorkerRetirement::Retired);
+        assert!(!ledger.retire_worker(7, 31));
+        ledger.retire_owner();
+        assert_eq!(ledger.worker_retirement_state(7, 31, 0x9000), HeapWorkerRetirement::Retired);
+        assert_eq!(ledger.worker_retirement_state(7, 32, 0x9000), HeapWorkerRetirement::OwnerRetired);
+    }
 
     #[test]
     fn component_heap_reserves_without_committing_and_checks_exact_fault_permissions() {

@@ -38,12 +38,22 @@ static AUTONOMOUS_PENDING: AtomicBool = AtomicBool::new(false);
 // Root-owned publication selector; timer readers observe only the atomic wake.
 static mut AUTONOMOUS_PUBLISHED: Option<(u64, AutonomousRetirementKey)> = None;
 
+/// The SourceRegistry's exact acknowledged tombstone. It conveys no admission
+/// authority and exists only to finish the retained heap ledger tail.
+#[derive(Clone, Copy)]
+struct SourceRetirementReceipt {
+    identity: IngressSourceIdentity,
+    physical: PhysicalSource,
+    expected_heap: bool,
+}
+
 struct RetirementDrain {
     route: PeerRoute,
     calls: Vec<CancelledStoppedCall<ReceivedMessage>>,
     cancelled: bool,
     lane_released: bool,
     final_reply: Option<nt_component_suspension::ComponentIngress<ReceivedMessage>>,
+    source_completed: Option<SourceRetirementReceipt>,
     finished: bool,
     autonomous: Option<AutonomousDrain>,
 }
@@ -92,6 +102,7 @@ unsafe fn ensure_drain(route: PeerRoute) -> Result<usize, Error> {
         cancelled: false,
         lane_released: false,
         final_reply: None,
+        source_completed: None,
         finished: false,
         autonomous: None,
     });
@@ -178,10 +189,59 @@ pub(crate) unsafe fn held_autonomous_transport_stopped(key: AutonomousRetirement
     })
 }
 
+/// Revalidate a source-completed, unfinished drain without reopening source
+/// resolution. The peer and installation remain the same retained physical
+/// owner until the heap ledger positively acknowledges its remaining operation.
+unsafe fn source_heap_tail_current(drain: &RetirementDrain) -> Option<(SourceRetirementReceipt, usize)> {
+    let receipt = drain.source_completed?;
+    if drain.finished || !drain.cancelled || !drain.lane_released || drain.final_reply.is_some()
+        || drain.calls.iter().any(|call| call.reply.is_some())
+    { return None; }
+    let route = drain.route;
+    let mut peers = (&*core::ptr::addr_of!(NATIVE_PEERS)).iter()
+        .filter(|peer| peer.route == Some(route));
+    let peer = peers.next()?;
+    if peers.next().is_some() || !peer.quarantined || peer.source != receipt.identity
+        || peer.physical != receipt.physical
+        || receipt.identity.domain() != route.identity().domain
+        || receipt.identity.generation() != route.identity().domain_generation
+        || receipt.physical.tcb != route.identity().executor
+        || !(peer.verify)(receipt.physical)
+    { return None; }
+    let installation = owner().installations.iter().position(|installation|
+        installation.route() == route && installation.phase() == PeerInstallationPhase::Retired)?;
+    Some((receipt, installation))
+}
+
+/// The host Construction may skip earlier semantic/Stop effects only when
+/// this exact route+physical receipt exists. A stale receipt is a fence, not
+/// absence; a finished receipt needs no remaining native physical owner.
+pub(crate) unsafe fn source_retirement_acknowledged(
+    route: PeerRoute, physical: PhysicalSource,
+) -> Result<bool, Error> {
+    let Some(drain) = (&*core::ptr::addr_of!(DRAINS)).iter().find(|drain| drain.route == route)
+        else { return Ok(false); };
+    let Some(receipt) = drain.source_completed else { return Ok(false); };
+    if receipt.physical != physical { return Err(Error::PhysicalIdentity); }
+    if drain.finished { return Ok(true); }
+    if source_heap_tail_current(drain).is_none() { return Err(Error::PhysicalIdentity); }
+    // The source tombstone remains owned even when its heap evidence is
+    // contradictory. Only current eligible ledger evidence grants the tail.
+    if !crate::component_heap::source_retirement_ready(physical, receipt.expected_heap) { return Err(Error::Source); }
+    Ok(true)
+}
+
 unsafe fn retryable_autonomous_phase(key: AutonomousRetirementKey) -> bool {
-    // In particular, Retired alone is insufficient if source retirement already
-    // completed but a subsequent component-heap/alias tail was refused. That
-    // contradiction stays fenced; the canonical retire path cannot replay it.
+    // Source completion is a distinct receipt. Never fall back to live phase
+    // checks if the retained tail has lost its exact physical owner.
+    if let Some(drain) = (&*core::ptr::addr_of!(DRAINS)).iter()
+        .find(|drain| drain.route == key.route && drain.source_completed.is_some())
+    {
+        return drain.autonomous.as_ref().is_some_and(|row| row.key == key)
+            && source_heap_tail_current(drain).is_some_and(|(receipt, _)|
+                receipt.physical == key.source
+                    && crate::component_heap::source_retirement_ready(receipt.physical, receipt.expected_heap));
+    }
     if resolve(key.route, true) != Some(key.source.tcb)
         || !(&*core::ptr::addr_of!(NATIVE_PEERS)).iter().any(|peer|
             peer.route == Some(key.route) && peer.physical == key.source && peer.quarantined)
@@ -398,13 +458,37 @@ pub(crate) unsafe fn retire_held_autonomous_transport(key: AutonomousRetirementK
     retire_exact(key.route)
 }
 
+/// This tail has no remaining physical sender or alias effect. A failed heap
+/// ledger operation preserves the receipt and the installation. Contradictory
+/// memory-only evidence is ineligible for periodic retry; only exact eligible
+/// ledger evidence permits completion and callbacks.
+unsafe fn finish_source_heap_tail(drain_index: usize) -> Result<(), Error> {
+    let drain = (&*core::ptr::addr_of!(DRAINS)).get(drain_index).ok_or(Error::UnknownPeer)?;
+    let route = drain.route;
+    let (receipt, installation_index) = source_heap_tail_current(drain).ok_or(Error::PhysicalIdentity)?;
+    let physical = receipt.physical;
+    if !crate::component_heap::source_retirement_ready(physical, receipt.expected_heap) { return Err(Error::Source); }
+    crate::component_heap::retire_source(physical).map_err(|_| Error::Source)?;
+    (&mut *core::ptr::addr_of_mut!(DRAINS))[drain_index].finished = true;
+    // Release this installation only after both source and heap receipts.
+    let _retired = owner().installations.swap_remove(installation_index);
+    // Only confirmed physical retirement permits reclaiming invisible publications.
+    // Published handles have already left this dispatch journal, even if ACK was lost.
+    crate::driver_launch::retire_confirmed_system_thread_publications(route, physical);
+    crate::driver_launch::driver_registry_handles::retire_confirmed_dispatches(route);
+    Ok(())
+}
+
 unsafe fn retire_exact(route: PeerRoute) -> Result<(), Error> {
     // A finished receipt outlives both its physical owner and its reusable installation slot.
-    if (&*core::ptr::addr_of!(DRAINS))
-        .iter()
-        .any(|drain| drain.route == route && drain.finished)
+    if let Some((index, drain)) = (&*core::ptr::addr_of!(DRAINS)).iter().enumerate()
+        .find(|(_, drain)| drain.route == route)
     {
-        return Ok(());
+        if drain.finished { return Ok(()); }
+        if drain.source_completed.is_some() {
+            let _saved = crate::ipc_message::SavedMessageBuffer::capture();
+            return finish_source_heap_tail(index);
+        }
     }
     let index = (&*core::ptr::addr_of!(NATIVE_PEERS))
         .iter()
@@ -564,24 +648,20 @@ unsafe fn retire_exact(route: PeerRoute) -> Result<(), Error> {
                         .map_err(|_| Error::Reply)?;
                 }
                 let row = &(&*core::ptr::addr_of!(NATIVE_PEERS))[index];
+                let receipt = SourceRetirementReceipt {
+                    identity: row.source, physical: row.physical,
+                    expected_heap: crate::component_heap::source_retirement_expects_heap(row.physical),
+                };
                 (&mut *core::ptr::addr_of_mut!(SOURCES))
-                    .finish_retirement(row.source, |physical| {
-                        physical == row.physical && (row.verify)(physical)
+                    .finish_retirement(receipt.identity, |physical| {
+                        physical == receipt.physical && (row.verify)(physical)
                     })
                     .map_err(|error| failure("finish-source", error))?;
-                let physical = row.physical;
-                crate::component_heap::retire_source(physical).map_err(|_| Error::Source)?;
-                (&mut *core::ptr::addr_of_mut!(DRAINS))[drain_index].finished = true;
-                // Only the final receipt releases bounded installation capacity. Retired alone
-                // is insufficient: lane release, Reply return or source retirement may still fail.
-                // Fresh routes and source tombstones remain in their independent durable owners.
-                let _retired = owner.installations.swap_remove(installation_index);
-                // Only confirmed physical retirement permits reclaiming invisible publications.
-                // Published handles have already left this dispatch journal, even if ACK was lost.
+                // Record the acknowledged tombstone before the fallible heap operation.
+                // Neither the source ledger nor any preceding physical effect can replay.
+                drain.source_completed = Some(receipt);
                 let _ = owner;
-                crate::driver_launch::retire_confirmed_system_thread_publications(route, physical);
-                crate::driver_launch::driver_registry_handles::retire_confirmed_dispatches(route);
-                return Ok(());
+                return finish_source_heap_tail(drain_index);
             }
             // Entered uncertain effects are deliberately not replayed.
             _ => return Err(Error::Retirement),

@@ -902,20 +902,29 @@ unsafe fn retire_thread_scoped(
             let ingress::AutonomousRetirementOrigin::HeldParent(parent) = key.origin else { return false; };
             if !ingress::nested::held_autonomous_parent(parent) { return false; }
         }
-        let _ = cancel_hosted_driver_waits_for_thread(instance_index, handle);
-        let stopped = if let Some(key) = held {
-            ingress::held_autonomous_transport_stopped(key)
-        } else {
-            owner(runtime.construction).autonomous_retirement.is_some_and(|captured|
-                ingress::root_autonomous_transport_stopped(route, runtime.construction, captured.physical))
+        // Once the exact source tombstone is acknowledged, live route resolution
+        // must refuse. The remaining shared operation is the retained heap tail;
+        // a stale receipt cannot authorize repeating earlier cancellation or Stop.
+        let source_acknowledged = match ingress::source_retirement_acknowledged(route, enrollment.physical) {
+            Ok(acknowledged) => acknowledged,
+            Err(_) => return false,
         };
-        if !stopped {
-            let _ = ingress::quarantine(route);
+        if !source_acknowledged {
+            let _ = cancel_hosted_driver_waits_for_thread(instance_index, handle);
+            let stopped = if let Some(key) = held {
+                ingress::held_autonomous_transport_stopped(key)
+            } else {
+                owner(runtime.construction).autonomous_retirement.is_some_and(|captured|
+                    ingress::root_autonomous_transport_stopped(route, runtime.construction, captured.physical))
+            };
+            if !stopped {
+                let _ = ingress::quarantine(route);
+            }
+            if ingress::cancel_parked_service(route).is_err() {
+                return false;
+            }
+            ingress::note_autonomous_service_cancelled(route, runtime.construction);
         }
-        if ingress::cancel_parked_service(route).is_err() {
-            return false;
-        }
-        ingress::note_autonomous_service_cancelled(route, runtime.construction);
         let retired = if let Some(key) = held { ingress::retire_held_autonomous_transport(key) }
             else { ingress::retire(route) };
         if retired.is_err() { return false; }
