@@ -90,6 +90,15 @@ fn refusal_does_not_repeat_the_off_member_receive_selection() {
     assert!(selected[progressed..].trim_start().starts_with("if progressed {"));
 }
 
+#[test]
+fn off_member_autonomous_receive_retention_is_not_unwrapped() {
+    let start = PUMP.find("let autonomous = {").unwrap();
+    let end = start + PUMP[start..].find("let timer_irq_stage").unwrap();
+    let selected = &PUMP[start..end];
+    assert!(!selected.contains(".expect(\"autonomous failure retains"),
+        "an exact retained failure must return a typed held-parent outcome before Receive");
+}
+
 const SUPPORT: &str = r#"
 use nt_component_suspension::*;
 use nt_component_suspension::peer_registry::{PeerRegistry, PeerRoute};
@@ -103,6 +112,16 @@ struct Owner { receiver: Option<IngressReceiver<ReceivedMessage>>,
 static mut OWNER: Option<Owner> = None;
 static mut LANES: Option<Lanes> = None;
 static mut TERMINATIONS: usize = 0;
+static mut TERMINATED_ROUTES: Vec<PeerRoute> = Vec::new();
+// The real autonomous adapter is under test. Inject an already-entered nested
+// receive outcome at its component_pump_loop boundary; all lane, dispatch and
+// retained Reply data below come from the actual suspension crate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NestedPumpMode { RestorePending, Quarantined }
+static mut NESTED_PUMP_MODE: Option<NestedPumpMode> = None;
+static mut INNER_PARENT: Option<runtime::nested::Parent> = None;
+static mut INNER_TICKET: Option<runtime::nested::NestedRestoreTicket> = None;
+static mut SEH_RETAINED: Option<(PeerRoute, LaneDispatchIdentity, u64)> = None;
 static mut PUMP_ENTRIES: usize = 0;
 static mut RESTORES: usize = 0;
 static mut PARKS: usize = 0;
@@ -231,22 +250,65 @@ struct PumpMessage;
 impl PumpMessage { fn from_received(_: ReceivedMessage) -> Self { Self } }
 #[derive(Clone, Copy)]
 struct PumpLoopOutcome { callback_suspended: bool, provider_wait_suspended: bool,
-    lpc_wait_suspended: bool, completed: bool }
+    lpc_wait_suspended: bool, completed: bool,
+    nested_restore_yield: Option<runtime::nested::NestedRestoreTicket>,
+    nested_restore_quarantined: Option<runtime::nested::NestedRestoreTicket>,
+    nested_restore_seh_retained: bool }
 mod nt_user_host { pub mod component_pump {
     pub struct ComponentPumpAccounting;
     impl ComponentPumpAccounting { pub fn new(_: bool) -> Self { Self } }
 } }
 mod hosted_seh_pump {
     use super::*;
-    pub struct SehLease { pub pump: () }
+    pub struct SehPump { retained: bool }
+    impl SehPump {
+        pub fn retained(&self) -> bool { self.retained }
+        pub fn mark_retained(&mut self) { self.retained = true; }
+    }
+    pub struct SehLease { pub pump: SehPump, route: PeerRoute, dispatch: LaneDispatchIdentity }
     impl SehLease {
-        pub fn claim(_: &PumpChannel, _: u64, _: bool) -> Option<Self> { Some(Self { pump: () }) }
-        pub fn finish(self, _: &PumpChannel, _: u64, _: bool) -> bool { true }
+        pub fn claim(ch: &PumpChannel, reply: u64, _: bool) -> Option<Self> {
+            unsafe {
+                if runtime::current_reply(ch.route).ok()? != reply { return None; }
+                let dispatch = runtime::dispatch(ch.route).ok()?;
+                Some(Self { pump: SehPump { retained: false }, route: ch.route, dispatch })
+            }
+        }
+        pub fn finish(&mut self, ch: &PumpChannel, reply: u64, _: bool) -> bool {
+            unsafe {
+                if self.pump.retained() {
+                    assert_eq!(ch.route, self.route);
+                    // Mirror only the exact retained exception ownership at this native boundary.
+                    // Actual SehLease::finish retains an active pump even for a fenced wall.
+                    SEH_RETAINED = Some((self.route, self.dispatch, reply));
+                }
+                true
+            }
+        }
     }
 }
-unsafe fn component_pump_loop(ch: &PumpChannel, _: PumpMessage, _: &mut u64,
-    _: nt_user_host::component_pump::ComponentPumpAccounting, _: &mut (), _: bool) -> PumpLoopOutcome {
+unsafe fn component_pump_loop(ch: &PumpChannel, _: PumpMessage, reply: &mut u64,
+    _: nt_user_host::component_pump::ComponentPumpAccounting,
+    seh: &mut hosted_seh_pump::SehPump, _: bool) -> PumpLoopOutcome {
     PUMP_ENTRIES += 1;
+    if let Some(mode) = NESTED_PUMP_MODE {
+        // The enclosing autonomous worker has itself parked inside its receive.
+        // The inner row already owns the exact worker dispatch and Reply. The
+        // inner child has returned a typed nested outcome, not a terminal wall.
+        assert_eq!(lanes().running(), Some(ch.route.identity().lane));
+        let inner = runtime::nested::park_current().unwrap().unwrap();
+        let ticket = inner.ticket();
+        assert_eq!(ticket.reply, *reply);
+        assert_eq!(ticket.dispatch, runtime::dispatch(ch.route).unwrap());
+        INNER_TICKET = Some(ticket);
+        INNER_PARENT = Some(inner);
+        seh.mark_retained();
+        return PumpLoopOutcome { callback_suspended: false, provider_wait_suspended: false,
+            lpc_wait_suspended: false, completed: false,
+            nested_restore_yield: (mode == NestedPumpMode::RestorePending).then_some(ticket),
+            nested_restore_quarantined: (mode == NestedPumpMode::Quarantined).then_some(ticket),
+            nested_restore_seh_retained: mode == NestedPumpMode::RestorePending };
+    }
     let successful = !ENTERED_FAILURE;
     if successful {
         owner().receiver.as_mut().unwrap().reply_stored(ch.route, runtime::dispatch(ch.route).unwrap(),
@@ -254,7 +316,8 @@ unsafe fn component_pump_loop(ch: &PumpChannel, _: PumpMessage, _: &mut u64,
         runtime::finish_autonomous(ch.route).unwrap();
     }
     PumpLoopOutcome { callback_suspended: false, provider_wait_suspended: false,
-        lpc_wait_suspended: false, completed: successful }
+        lpc_wait_suspended: false, completed: successful, nested_restore_yield: None,
+        nested_restore_quarantined: None, nested_restore_seh_retained: false }
 }
 mod ipc_message { pub struct SavedMessageBuffer; impl SavedMessageBuffer { pub fn capture() -> Self { Self } } }
 mod service_sec_image {
@@ -276,6 +339,7 @@ mod driver_launch {
     ) -> AutonomousRetirementOutcome {
         use AutonomousRetirementOutcome::*;
         TERMINATIONS += 1;
+        TERMINATED_ROUTES.push(route);
         if root_containment { ROOT_CONTAINMENT_ATTEMPTS += 1; }
         if let Some(mode) = STOP_MODE {
             // Real installation retirement ledger. Only the synchronous native Stop
@@ -377,7 +441,15 @@ const RUNTIME_SUPPORT: &str = r#"
     pub mod nested {
         use super::*;
         pub unsafe fn any_retained_parent() -> bool { HELD_PARENT }
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct NestedRestoreTicket { pub lane: LaneHandle, pub reply: u64,
+            pub dispatch: LaneDispatchIdentity }
         pub struct Parent { lane: LaneHandle, reply: u64, dispatch: LaneDispatchIdentity, restored: bool }
+        impl Parent {
+            pub fn ticket(&self) -> NestedRestoreTicket {
+                NestedRestoreTicket { lane: self.lane, reply: self.reply, dispatch: self.dispatch }
+            }
+        }
         impl Drop for Parent {
             fn drop(&mut self) {
                 if !self.restored {
@@ -449,7 +521,11 @@ unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
     LANES = Some(Lanes::new(3, 4));
     NATIVE_PEERS = Vec::new(); WAITS = Vec::new(); TERMINATIONS=0; PUMP_ENTRIES=0; RESTORES=0; PARKS=0; ENTERED_FAILURE=false;
     REFUSED_ADMISSION = None; ADMISSION_ATTEMPTS = Vec::new(); ADMISSION_REFUSALS = Vec::new();
+    // A completed fixture can discard its synthetic inner physical hold only after assertions.
+    // This reset occurs before the next scenario's counters and ownership are observed.
+    if let Some(inner) = INNER_PARENT.take() { drop(inner); }
     TERMINATION_RETAINED=false; DROPPED_UNRESTORED_PARENTS=0;
+    TERMINATED_ROUTES=Vec::new(); NESTED_PUMP_MODE=None; INNER_TICKET=None; SEH_RETAINED=None;
     STOP_MODE=None; STOP_EFFECTS=Vec::new(); STOPPED_TRANSPORT=None;
     ROOT_MEMBER=false; HELD_PARENT=false; POST_HELD=false; POST_SELECTOR_CHANGE=false;
     ROOT_SELECTOR=1; ROOT_CONTAINMENT_ATTEMPTS=0; RECEIVES=0;
@@ -657,6 +733,40 @@ fn idle_other_executes_and_entered_failure_containment_is_preserved() { unsafe {
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES),(1,1,1,1));
     assert_preserved(&s);
     assert_eq!(DROPPED_UNRESTORED_PARENTS,0);
+} }
+#[test]
+fn typed_inner_restore_does_not_retire_the_enclosing_autonomous_worker() { unsafe {
+    for mode in [NestedPumpMode::RestorePending, NestedPumpMode::Quarantined] {
+        let s = scenario(false, true);
+        NESTED_PUMP_MODE = Some(mode);
+        // If implementation incorrectly invokes retirement, retain the Call rather than hide
+        // the bug by granting synthetic completion in the terminal sink.
+        TERMINATION_RETAINED = true;
+        let result = std::panic::catch_unwind(|| pump::service_autonomous(s.other));
+        assert!(result.is_ok(), "typed inner restore must retain the entered outer continuation");
+        // This current bool/Err adapter has no retained-result variant. The enclosing caller
+        // must receive a distinct retained outcome in the production GREEN (update this boundary
+        // to assert that variant when introduced); Idle/Progressed both authorize further work.
+        assert!(result.unwrap().is_err(), "unfinished nested work must fence ordinary receive");
+        let inner = INNER_TICKET.expect("entered exact nested restore");
+        assert_eq!(inner.lane, s.other.identity().lane);
+        assert_eq!(runtime::dispatch(s.other), Ok(inner.dispatch));
+        assert_eq!(runtime::current_reply(s.other), Ok(inner.reply));
+        assert_eq!(SEH_RETAINED, Some((s.other, inner.dispatch, inner.reply)));
+        assert_eq!(&*core::ptr::addr_of!(TERMINATED_ROUTES), &[],
+            "a typed held-child continuation must not Stop the enclosing autonomous worker");
+        assert_eq!((PUMP_ENTRIES, PARKS, RESTORES), (1,2,0));
+        assert_eq!(lanes().active_dispatch_identity(s.parent), Ok(Some(s.parent_dispatch)));
+        assert_eq!(lanes().binding(s.parent).unwrap().reply_object,32);
+        assert_eq!(lanes().external_top(s.parent), Ok(Some(55)));
+        assert_eq!(lanes().external_top(inner.lane), Ok(Some(55)));
+        assert_eq!(lanes().running(), None);
+        assert_eq!(owner().receiver.as_ref().unwrap().stored_reply_acknowledged(
+            s.other, inner.dispatch, inner.reply), Ok(false));
+        assert_eq!(installation_phase(s.other), PeerInstallationPhase::ResumeAcknowledged);
+        assert_eq!(DROPPED_UNRESTORED_PARENTS,0,
+            "the enclosing continuation still owes its own original parent restore");
+    }
 } }
 #[test]
 fn refused_autonomous_wall_retirement_retains_the_exact_parked_parent() { unsafe {
