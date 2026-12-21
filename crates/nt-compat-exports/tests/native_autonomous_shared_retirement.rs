@@ -232,8 +232,11 @@ pub mod runtime{
     }
     // Expected later native exact receipt boundary. The separate native DRAIN fixture
     // verifies actual source-generation/physical identity and ledger settlement.
-    pub unsafe fn source_retirement_tail_pending(route:Route,source:PhysicalSource)->bool{
-        route==CHILD && source==EXACT_SOURCE && SOURCE_ACKED && !TRANSPORT_RETIRED
+    pub unsafe fn source_retirement_acknowledged(route:Route,source:PhysicalSource)->Result<bool,Error>{
+        if !SOURCE_ACKED{return Ok(false)}
+        if route!=CHILD||source!=EXACT_SOURCE{return Err(Error::PhysicalIdentity)}
+        if HEAP_CONTRADICTION{return Err(Error::Retirement)}
+        Ok(true)
     }
     pub unsafe fn retire_held_autonomous_transport(key:AutonomousRetirementKey)->Result<(),Error>{
         assert_eq!(HELD_KEY,Some(key));retire(key.route)

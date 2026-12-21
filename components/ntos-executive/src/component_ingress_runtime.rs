@@ -56,7 +56,7 @@ pub(crate) use services::{
 #[path = "component_ingress_retirement.rs"]
 mod retirement;
 pub(crate) use retirement::{
-    retire, prepare_root_autonomous_retirement, contain_root_autonomous_retirement,
+    retire, source_retirement_acknowledged, prepare_root_autonomous_retirement, contain_root_autonomous_retirement,
     note_autonomous_service_cancelled, root_autonomous_transport_stopped,
     AutonomousRetirementKey, AutonomousRetirementOrigin,
     autonomous_retirement_next_deadline, autonomous_retirement_due,

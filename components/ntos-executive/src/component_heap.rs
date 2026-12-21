@@ -3,7 +3,7 @@
 use crate::*;
 use alloc::{boxed::Box, vec::Vec};
 use crate::spawn_hosts::shared_ingress::owner::runtime::{PhysicalDomain, PhysicalSource, PhysicalSourceKind};
-use nt_memory_manager::component_heap::{HeapOwnerLedger, HeapPageState, HeapReservation};
+use nt_memory_manager::component_heap::{HeapOwnerLedger, HeapPageState, HeapReservation, HeapWorkerRetirement};
 
 struct Page { state: HeapPageState, cap: u64 }
 struct Worker { source: PhysicalSource, verify: unsafe fn(PhysicalSource) -> bool }
@@ -62,14 +62,66 @@ pub(crate) unsafe fn bind_source(source: PhysicalSource, verify: unsafe fn(Physi
     Ok(())
 }
 
-pub(crate) unsafe fn retire_source(source: PhysicalSource) -> Result<(), ()> {
-    for heap in (&mut *core::ptr::addr_of_mut!(HEAPS)).iter_mut() {
-        if !heap.workers.iter().any(|worker| worker.source == source) { continue; }
-        if !heap.ledger.as_mut().is_some_and(|ledger| ledger.retire_worker(source.domain, source)) {
-            return Err(());
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceHeapRetirement { Untracked, Live, Retired, Contradictory }
+
+/// Select the exact source's heap and reconcile the adapter row with its ledger.
+/// Only an exact live worker or its exact ledger tombstone grants retirement.
+unsafe fn source_retirement_state(source: PhysicalSource) -> SourceHeapRetirement {
+    let mut selected = None;
+    for heap in (&*core::ptr::addr_of!(HEAPS)).iter() {
+        let workers = heap.workers.iter().filter(|worker| worker.source == source).count();
+        let state = heap.ledger.as_ref().map(|ledger|
+            ledger.worker_retirement_state(source.domain, source, source.pml4))
+            .unwrap_or(HeapWorkerRetirement::Missing);
+        if heap.pml4 != source.pml4 {
+            if workers != 0 || state != HeapWorkerRetirement::Missing {
+                return SourceHeapRetirement::Contradictory;
+            }
+            continue;
         }
-        heap.workers.retain(|worker| worker.source != source);
+        if selected.is_some() || workers > 1 {
+            return SourceHeapRetirement::Contradictory;
+        }
+        selected = Some(match state {
+            HeapWorkerRetirement::Live if workers == 1 && !heap.retiring => SourceHeapRetirement::Live,
+            HeapWorkerRetirement::Retired => SourceHeapRetirement::Retired,
+            _ => SourceHeapRetirement::Contradictory,
+        });
     }
+    selected.unwrap_or(SourceHeapRetirement::Untracked)
+}
+
+/// Capture this source's heap participation before its source retirement ACK.
+/// Contradictory evidence is retained as a required heap, never as Untracked.
+pub(crate) unsafe fn source_retirement_expects_heap(source: PhysicalSource) -> bool {
+    source_retirement_state(source) != SourceHeapRetirement::Untracked
+}
+
+/// A missing formerly expected heap cannot turn into an untracked success.
+pub(crate) unsafe fn source_retirement_ready(source: PhysicalSource, expected_heap: bool) -> bool {
+    match source_retirement_state(source) {
+        SourceHeapRetirement::Untracked => !expected_heap,
+        SourceHeapRetirement::Live | SourceHeapRetirement::Retired => expected_heap,
+        SourceHeapRetirement::Contradictory => false,
+    }
+}
+
+pub(crate) unsafe fn retire_source(source: PhysicalSource) -> Result<(), ()> {
+    let state = source_retirement_state(source);
+    match state {
+        SourceHeapRetirement::Untracked => return Ok(()),
+        SourceHeapRetirement::Contradictory => return Err(()),
+        SourceHeapRetirement::Live | SourceHeapRetirement::Retired => {}
+    }
+    let heap = (&mut *core::ptr::addr_of_mut!(HEAPS)).iter_mut()
+        .find(|heap| heap.pml4 == source.pml4).ok_or(())?;
+    if state == SourceHeapRetirement::Live
+        && !heap.ledger.as_mut().is_some_and(|ledger| ledger.retire_worker(source.domain, source))
+    { return Err(()); }
+    // A retired exact ledger already owns the retirement receipt. Reconcile
+    // its remaining adapter row without repeating ledger retirement.
+    heap.workers.retain(|worker| worker.source != source);
     Ok(())
 }
 
@@ -77,7 +129,8 @@ pub(crate) unsafe fn release_bank(bank: u16) -> bool {
     let heaps = &mut *core::ptr::addr_of_mut!(HEAPS);
     let Some(index) = heaps.iter().position(|heap| heap.bank == bank) else { return true; };
     let heap = &mut heaps[index];
-    if heap.ledger.as_ref().is_some_and(|ledger| ledger.has_workers())
+    if !heap.workers.is_empty()
+        || heap.ledger.as_ref().is_some_and(|ledger| ledger.has_workers())
         || heap.pages.iter().any(|page| matches!(page.state, HeapPageState::Entered | HeapPageState::Indeterminate)) {
         return false;
     }

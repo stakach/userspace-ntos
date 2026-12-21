@@ -7,8 +7,9 @@ const LEDGER: &str = include_str!("../../nt-memory-manager/src/component_heap.rs
 
 #[test]
 fn actual_heap_retirement_is_exact_and_no_effect_refusal_retains_the_worker() {
-    let begin = HEAP.find("pub(crate) unsafe fn retire_source(").unwrap();
-    let end = begin + HEAP[begin..].find("\n}\n").unwrap() + 2;
+    let begin = HEAP.find("#[derive(Clone, Copy, Debug, PartialEq, Eq)]\nenum SourceHeapRetirement").unwrap();
+    let retire = HEAP.find("pub(crate) unsafe fn retire_source(").unwrap();
+    let end = retire + HEAP[retire..].find("\n}\n").unwrap() + 2;
     let release = HEAP.find("pub(crate) unsafe fn release_bank(").unwrap();
     let release_end = release + HEAP[release..].find("\n}\n").unwrap() + 2;
     let ledger = LEDGER.split("\n#[cfg(test)]").next().unwrap();
@@ -33,7 +34,7 @@ fn actual_heap_retirement_is_exact_and_no_effect_refusal_retains_the_worker() {
 }
 
 const SUPPORT: &str = r#"
-use ledger::{HeapOwnerLedger, HeapPageState};
+use ledger::{HeapOwnerLedger, HeapPageState, HeapWorkerRetirement};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PhysicalSource { domain: u64, pml4: u64, tcb: u64, generation: u64 }
 const EXACT: PhysicalSource = PhysicalSource { domain: 7, pml4: 90, tcb: 30, generation: 3 };
@@ -159,5 +160,17 @@ fn bank_release_cannot_erase_a_worker_with_missing_ledger_proof() { unsafe {
     assert!(!HEAPS[0].retiring && worker(EXACT));
     HEAPS[0].ledger=missing;
     assert!(live(EXACT) && live(SIBLING));
+}}
+#[test]
+fn expected_heap_retirement_evidence_cannot_disappear_into_untracked() { unsafe {
+    reset();
+    assert!(source_retirement_expects_heap(EXACT));
+    assert!(source_retirement_ready(EXACT,true));
+    let lost=HEAPS.remove(0);
+    assert!(!source_retirement_ready(EXACT,true));
+    assert!(source_retirement_ready(EXACT,false));
+    HEAPS.push(lost);
+    assert!(source_retirement_ready(EXACT,true));
+    assert!(!source_retirement_ready(EXACT,false));
 }}
 "#;

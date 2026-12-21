@@ -6,7 +6,7 @@
 use nt_component_suspension::*;
 use nt_component_suspension::peer_registry::{PeerRegistry, PeerRoute};
 use nt_component_suspension::source_registry::{IngressSource, IngressSourceIdentity, IngressSourceRegistry, SourceError};
-use nt_memory_manager::component_heap::HeapOwnerLedger;
+use nt_memory_manager::component_heap::{HeapOwnerLedger, HeapWorkerRetirement};
 use core::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "../../nt-time/src/deferred_work.rs"]
@@ -187,18 +187,74 @@ mod spawn_hosts {
 }
 mod component_heap {
     use super::*;
-    // The original native adapter's exact memory-only operation, on a real
-    // HeapOwnerLedger. The separate source-extracted heap fixture tests that
-    // operation directly, including tombstone and contradiction reconciliation.
+    // Same native heap decision, with fixture PhysicalSource accessors and
+    // adapter-row shape; the separate source-extracted test executes its
+    // production implementation against the actual HeapOwnerLedger.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SourceHeapRetirement { Untracked, Live, Retired, Contradictory }
+
+    /// Select the exact source's heap and reconcile the adapter row with its ledger.
+    /// Only an exact live worker or its exact ledger tombstone grants retirement.
+    unsafe fn source_retirement_state(source: PhysicalSource) -> SourceHeapRetirement {
+        let mut selected = None;
+        for heap in (&*core::ptr::addr_of!(HEAPS)).iter() {
+            let workers = heap.workers.iter().filter(|worker| **worker == source).count();
+            let state = heap.ledger.as_ref().map(|ledger|
+                ledger.worker_retirement_state(source.domain(), source, source.vspace()))
+                .unwrap_or(HeapWorkerRetirement::Missing);
+            if heap.pml4 != source.vspace() {
+                if workers != 0 || state != HeapWorkerRetirement::Missing {
+                    return SourceHeapRetirement::Contradictory;
+                }
+                continue;
+            }
+            if selected.is_some() || workers > 1 {
+                return SourceHeapRetirement::Contradictory;
+            }
+            selected = Some(match state {
+                HeapWorkerRetirement::Live if workers == 1 && !heap.retiring => SourceHeapRetirement::Live,
+                HeapWorkerRetirement::Retired => SourceHeapRetirement::Retired,
+                _ => SourceHeapRetirement::Contradictory,
+            });
+        }
+        selected.unwrap_or(SourceHeapRetirement::Untracked)
+    }
+
+    /// Capture this source's heap participation before its source retirement ACK.
+    /// Contradictory evidence is retained as a required heap, never as Untracked.
+    pub(crate) unsafe fn source_retirement_expects_heap(source: PhysicalSource) -> bool {
+        source_retirement_state(source) != SourceHeapRetirement::Untracked
+    }
+
+    /// A missing formerly expected heap cannot turn into an untracked success.
+    pub(crate) unsafe fn source_retirement_ready(source: PhysicalSource, expected_heap: bool) -> bool {
+        match source_retirement_state(source) {
+            SourceHeapRetirement::Untracked => !expected_heap,
+            SourceHeapRetirement::Live | SourceHeapRetirement::Retired => expected_heap,
+            SourceHeapRetirement::Contradictory => false,
+        }
+    }
+
+    unsafe fn retire_source_inner(source: PhysicalSource) -> Result<(), ()> {
+        let state = source_retirement_state(source);
+        match state {
+            SourceHeapRetirement::Untracked => return Ok(()),
+            SourceHeapRetirement::Contradictory => return Err(()),
+            SourceHeapRetirement::Live | SourceHeapRetirement::Retired => {}
+        }
+        let heap = (&mut *core::ptr::addr_of_mut!(HEAPS)).iter_mut()
+            .find(|heap| heap.pml4 == source.vspace()).ok_or(())?;
+        if state == SourceHeapRetirement::Live
+            && !heap.ledger.as_mut().is_some_and(|ledger| ledger.retire_worker(source.domain(), source))
+        { return Err(()); }
+        // A retired exact ledger already owns the retirement receipt. Reconcile
+        // its remaining adapter row without repeating ledger retirement.
+        heap.workers.retain(|worker| *worker != source);
+        Ok(())
+    }
     pub unsafe fn retire_source(source: PhysicalSource) -> Result<(), ()> {
         HEAP_ATTEMPTS += 1;
-        for heap in HEAPS.iter_mut() {
-            if !heap.workers.contains(&source) { continue; }
-            if !heap.ledger.as_mut().is_some_and(|ledger| ledger.retire_worker(source.domain(), source)) {
-                return Err(());
-            }
-            heap.workers.retain(|worker| *worker != source);
-        }
+        retire_source_inner(source)?;
         HEAP_SUCCESSES += 1;
         Ok(())
     }
@@ -424,6 +480,7 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         // ledger is contradictory, so it never publishes a periodic retry.
         let (route, source) = scenario(23, 12);
         let key = retirement::prepare_root_autonomous_retirement(route, source, 9).unwrap();
+        assert_eq!(retirement::source_retirement_acknowledged(route, source), Ok(false));
         quarantine(route).unwrap();
         retirement::note_autonomous_service_cancelled(route, 9);
         let ledger = take_heap_ledger(source);
@@ -431,6 +488,10 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         assert!(RETIRED_PUBLICATION_SOURCES.is_empty());
         assert!(retirement::contain_root_autonomous_retirement(key));
         assert!(SOURCE_FINISHED);
+        assert_eq!(retirement::source_retirement_acknowledged(route, source), Err(Error::Source));
+        assert_eq!(retirement::source_retirement_acknowledged(route,
+            PhysicalSource { kind: PhysicalSourceKind::SystemThread { handle: 99 }, ..source }),
+            Err(Error::PhysicalIdentity));
         let identity = NATIVE_PEERS[0].source;
         assert_eq!(SOURCES.registry.resolve_retiring(identity, |_| true), Err(SourceError::InvalidPhase));
         assert_eq!(SOURCES.registry.resolve(identity, |_| true), Err(SourceError::InvalidPhase));
@@ -458,6 +519,7 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         // not a fabricated transient result. The explicit existing owner may retry.
         restore_heap_ledger(source, ledger);
         assert!(heap_live(source));
+        assert_eq!(retirement::source_retirement_acknowledged(route, source), Ok(true));
         assert_eq!(retirement::retire(route), Ok(()), "source tombstone owns only the now-eligible heap tail");
         assert_eq!((SOURCE_FINISH_ATTEMPTS, HEAP_ATTEMPTS, HEAP_SUCCESSES), (1,attempts+1,1));
         assert_eq!((STOP_EFFECTS, ALIAS_EFFECTS, RETRY_CALLS), (1,aliases,0));
@@ -467,6 +529,7 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         assert!(resolve(route, true).is_none());
         assert_eq!(RETIRED_PUBLICATION_SOURCES.as_slice(), &[(route, source)]);
         assert_eq!(retirement::retire(route), Ok(()), "durable completed drain is idempotent");
+        assert_eq!(retirement::source_retirement_acknowledged(route, source), Ok(true));
         assert_eq!(RETIRED_PUBLICATION_SOURCES.as_slice(), &[(route, source)]);
         assert_eq!((SOURCE_FINISH_ATTEMPTS, HEAP_ATTEMPTS, HEAP_SUCCESSES), (1,attempts+1,1));
         assert_eq!(retirement::autonomous_retirement_next_deadline(), None);
@@ -517,6 +580,7 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         retirement::note_autonomous_service_cancelled(route, 14);
         assert_eq!(retirement::retire(route), Ok(()));
         assert_eq!(RETIRED_PUBLICATION_SOURCES.as_slice(), &[(route, untracked)]);
+        assert_eq!(retirement::source_retirement_acknowledged(route, untracked), Ok(true));
 
         // A receipt that observed a required heap at source ACK cannot
         // reinterpret later loss of that heap as the legitimate untracked case.
@@ -529,6 +593,7 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         assert!(retirement::contain_root_autonomous_retirement(key));
         assert_eq!(retirement::autonomous_retirement_next_deadline(), None);
         HEAPS.clear(); // controlled lost owner; normal bank release must refuse
+        assert_eq!(retirement::source_retirement_acknowledged(route, source), Err(Error::Source));
         let attempts = HEAP_ATTEMPTS;
         assert!(retirement::retire(route).is_err());
         assert_eq!((SOURCE_FINISH_ATTEMPTS, HEAP_ATTEMPTS, HEAP_SUCCESSES), (1,attempts,0));
@@ -553,6 +618,7 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         assert_eq!(foreign_identity.generation(), original_identity.generation());
         assert_ne!(foreign_identity, original_identity);
         NATIVE_PEERS[0].source = foreign_identity;
+        assert_eq!(retirement::source_retirement_acknowledged(route, source), Err(Error::PhysicalIdentity));
         let attempts = HEAP_ATTEMPTS;
         assert!(retirement::retire(route).is_err());
         assert_eq!((SOURCE_FINISH_ATTEMPTS, HEAP_ATTEMPTS, HEAP_SUCCESSES, STOP_EFFECTS), (1,attempts,0,1));
