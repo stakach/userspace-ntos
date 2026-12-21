@@ -352,3 +352,94 @@ fn root_wakes_once_and_runs_only_at_an_eligible_outer_boundary() { unsafe {
     assert_eq!(CAPTURES.load(Ordering::Relaxed), 2);
 } }
 "#;
+
+/// The held-root notification path must acknowledge its physical shot before publishing
+/// this continuation's readiness; the existing Receive-parent ACK has a different owner.
+#[test]
+fn parked_autonomous_notification_acknowledges_only_its_continuation() {
+    let ack = if MAIN.contains("unsafe fn ack_parked_autonomous_continuation_timer(") {
+        body_of(MAIN, "unsafe fn ack_parked_autonomous_continuation_timer(").to_owned()
+    } else {
+        body_of(MAIN, "unsafe fn ack_parked_receive_restore_retry_timer(")
+            .replacen("ack_parked_receive_restore_retry_timer", "ack_parked_autonomous_continuation_timer", 1)
+    };
+    let retry = include_str!("../../nt-time/src/deferred_work.rs");
+    let retry = &retry[..retry.find("/// Diagnostic cohort only;").unwrap()];
+    let fixture = format!("{CONTINUATION_ACK_SUPPORT}\nmod nt_time {{ {retry} }}\n{ack}\n{CONTINUATION_ACK_CASE}");
+    let directory = std::env::temp_dir().join(format!("ntos-autonomous-continuation-ack-{}", std::process::id()));
+    std::fs::create_dir_all(&directory).unwrap();
+    struct Remove(std::path::PathBuf);
+    impl Drop for Remove { fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); } }
+    let _remove = Remove(directory.clone());
+    let input = directory.join("fixture.rs");
+    let binary = directory.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let built = std::process::Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(built.status.success(), "fixture compilation: {}", String::from_utf8_lossy(&built.stderr));
+    let ran = std::process::Command::new(&binary).arg("--test-threads=1").output().unwrap();
+    assert!(ran.status.success(), "held autonomous notification ACK fixture:\n{}{}",
+        String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
+}
+
+const CONTINUATION_ACK_SUPPORT: &str = r#"
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+static NOW: AtomicU64 = AtomicU64::new(100);
+static GATE_BUSY: AtomicBool = AtomicBool::new(false);
+static ACK_FAIL: AtomicBool = AtomicBool::new(false);
+static ACKS: AtomicU64 = AtomicU64::new(0);
+static INVALIDATIONS: AtomicU64 = AtomicU64::new(0);
+static FOREIGN_WAKES: AtomicU64 = AtomicU64::new(0);
+static TIMER_TICKS_SEEN: AtomicU64 = AtomicU64::new(0);
+static WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
+struct Gate;
+static TIMER_DELIVERY_GATE: Gate = Gate;
+impl Gate { fn try_enter(&self) -> Option<()> { (!GATE_BUSY.load(Ordering::Acquire)).then_some(()) } }
+struct Rearm;
+static LAST_REARM_AUTHORITY: Rearm = Rearm;
+impl Rearm { fn invalidate(&self) { INVALIDATIONS.fetch_add(1, Ordering::Relaxed); } }
+mod nt_status {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)] pub struct NtStatus(pub u32);
+    impl NtStatus { pub const DEVICE_BUSY: Self = Self(1); }
+}
+fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Acquire) }
+fn delay_timer_ack_irq() -> Result<(), nt_status::NtStatus> {
+    ACKS.fetch_add(1, Ordering::Relaxed);
+    if ACK_FAIL.load(Ordering::Acquire) { Err(nt_status::NtStatus(2)) } else { Ok(()) }
+}
+mod service_sec_image {
+    pub fn root_receive_restore_retry_wake_due(_: u64) -> u64 {
+        super::FOREIGN_WAKES.fetch_add(1, super::Ordering::Relaxed);
+        1
+    }
+}
+mod spawn_hosts {
+    pub fn autonomous_continuation_wake_due(now: u64) -> u64 {
+        u64::from(super::WAKE.wake_due(now, true))
+    }
+}
+"#;
+
+const CONTINUATION_ACK_CASE: &str = r#"
+#[test]
+fn only_acknowledged_autonomous_notification_publishes_its_wake() { unsafe {
+    WAKE.publish(100);
+    GATE_BUSY.store(true, Ordering::Release);
+    assert_eq!(ack_parked_autonomous_continuation_timer(), Err(nt_status::NtStatus::DEVICE_BUSY));
+    assert_eq!(ACKS.load(Ordering::Relaxed), 0);
+    assert_eq!(INVALIDATIONS.load(Ordering::Relaxed), 0);
+    GATE_BUSY.store(false, Ordering::Release);
+    ACK_FAIL.store(true, Ordering::Release);
+    assert_eq!(ack_parked_autonomous_continuation_timer(), Err(nt_status::NtStatus(2)));
+    assert_eq!(FOREIGN_WAKES.load(Ordering::Relaxed), 0, "foreign Receive restore owner must stay untouched");
+    assert_eq!(WAKE.next_deadline(true), Some(100), "refused ACK cannot consume continuation wake");
+    ACK_FAIL.store(false, Ordering::Release);
+    assert_eq!(ack_parked_autonomous_continuation_timer(), Ok(()));
+    assert_eq!(ACKS.load(Ordering::Relaxed), 2);
+    assert_eq!(INVALIDATIONS.load(Ordering::Relaxed), 2);
+    assert_eq!(FOREIGN_WAKES.load(Ordering::Relaxed), 0);
+    assert_eq!(WAKE.next_deadline(true), None);
+    assert!(WAKE.due_for_outer(100, true));
+} }
+"#;
