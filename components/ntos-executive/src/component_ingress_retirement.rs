@@ -4,18 +4,27 @@ use super::*;
 use nt_component_suspension::{CancelledStoppedCall, PeerRetirementPhase, ReplyBindingObservation, StoppedAutonomousTransport};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-/// Original authenticated owner for a root-origin autonomous failure, captured
-/// before Stop changes the route's live resolution or its dispatch/Reply state.
+/// The captured child belongs either to an ordinary root receive or the exact
+/// continuation holding its nested physical parent. Only the former may wake root.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutonomousRetirementOrigin {
+    OrdinaryRoot,
+    HeldParent(nested::NestedRestoreTicket),
+}
+
+/// Original authenticated autonomous failure owner, captured before Stop changes
+/// the route's live resolution or its dispatch/Reply state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct AutonomousRetirementKey {
     pub(crate) route: PeerRoute,
     pub(crate) source: PhysicalSource,
     pub(crate) construction: usize,
+    pub(crate) origin: AutonomousRetirementOrigin,
     dispatch: LaneDispatchIdentity,
     reply: u64,
 }
 
-struct RootAutonomousDrain {
+struct AutonomousDrain {
     key: AutonomousRetirementKey,
     service_cancelled: bool,
     transport: Option<StoppedAutonomousTransport>,
@@ -36,7 +45,7 @@ struct RetirementDrain {
     lane_released: bool,
     final_reply: Option<nt_component_suspension::ComponentIngress<ReceivedMessage>>,
     finished: bool,
-    autonomous: Option<RootAutonomousDrain>,
+    autonomous: Option<AutonomousDrain>,
 }
 
 // Payloads and spare Replies remain durable even if recycling or later alias removal fails.
@@ -94,11 +103,27 @@ unsafe fn ensure_drain(route: PeerRoute) -> Result<usize, Error> {
 pub(crate) unsafe fn prepare_root_autonomous_retirement(
     route: PeerRoute, source: PhysicalSource, construction: usize,
 ) -> Result<AutonomousRetirementKey, Error> {
-    if physical_source(route)? != source
+    prepare_autonomous_retirement(route, source, construction, AutonomousRetirementOrigin::OrdinaryRoot)
+}
+
+pub(crate) unsafe fn prepare_held_autonomous_retirement(
+    route: PeerRoute, source: PhysicalSource, construction: usize, parent: nested::NestedRestoreTicket,
+) -> Result<AutonomousRetirementKey, Error> {
+    prepare_autonomous_retirement(route, source, construction, AutonomousRetirementOrigin::HeldParent(parent))
+}
+
+unsafe fn prepare_autonomous_retirement(
+    route: PeerRoute, source: PhysicalSource, construction: usize, origin: AutonomousRetirementOrigin,
+) -> Result<AutonomousRetirementKey, Error> {
+    let origin_valid = match origin {
+        AutonomousRetirementOrigin::OrdinaryRoot => !nested::any_retained_parent(),
+        AutonomousRetirementOrigin::HeldParent(parent) => parent.identity().route() != route
+            && nested::held_autonomous_parent(parent),
+    };
+    if !origin_valid || physical_source(route)? != source
         || !matches!(source.kind, PhysicalSourceKind::SystemThread { .. })
         || running_lane() != Some(route.identity().lane)
-        || nested::any_retained_parent() || receive_child_pending()
-        || crate::executor::root_scheduling_witness().is_none()
+        || receive_child_pending() || crate::executor::root_scheduling_witness().is_none()
     {
         return Err(Error::PhysicalIdentity);
     }
@@ -108,13 +133,13 @@ pub(crate) unsafe fn prepare_root_autonomous_retirement(
     root.receiver.as_ref().ok_or(Error::Initialization)?
         .stored_reply_acknowledged(route, dispatch, reply).map_err(|_| Error::PhysicalIdentity)?;
     let _ = root;
-    let key = AutonomousRetirementKey { route, source, construction, dispatch, reply };
+    let key = AutonomousRetirementKey { route, source, construction, origin, dispatch, reply };
     let index = ensure_drain(route)?;
     let drain = &mut (&mut *core::ptr::addr_of_mut!(DRAINS))[index];
     if drain.finished || drain.cancelled || drain.autonomous.is_some() {
         return Err(Error::Retirement);
     }
-    drain.autonomous = Some(RootAutonomousDrain {
+    drain.autonomous = Some(AutonomousDrain {
         key, service_cancelled: false, transport: None, contained: false, retry_after: None,
     });
     Ok(key)
@@ -138,8 +163,18 @@ pub(crate) unsafe fn root_autonomous_transport_stopped(
     (&*core::ptr::addr_of!(DRAINS)).iter().any(|drain| {
         drain.route == route && drain.autonomous.as_ref().is_some_and(|autonomous|
             autonomous.key.construction == construction && autonomous.key.source == source
-                && autonomous.contained
+                && autonomous.key.origin == AutonomousRetirementOrigin::OrdinaryRoot && autonomous.contained
                 && (autonomous.transport.is_some() || drain.cancelled))
+    })
+}
+
+/// Exact held owner, distinct from root's scheduler standing. The continuation
+/// still owns its parent ticket; no arbitrary matching route can adopt the Stop.
+pub(crate) unsafe fn held_autonomous_transport_stopped(key: AutonomousRetirementKey) -> bool {
+    let AutonomousRetirementOrigin::HeldParent(parent) = key.origin else { return false; };
+    nested::held_autonomous_parent(parent) && (&*core::ptr::addr_of!(DRAINS)).iter().any(|drain| {
+        drain.route == key.route && drain.autonomous.as_ref().is_some_and(|autonomous|
+            autonomous.key == key && autonomous.contained && (autonomous.transport.is_some() || drain.cancelled))
     })
 }
 
@@ -164,6 +199,7 @@ unsafe fn retryable_autonomous_phase(key: AutonomousRetirementKey) -> bool {
 unsafe fn publish_autonomous_retry() {
     let earliest = (&*core::ptr::addr_of!(DRAINS)).iter().filter_map(|drain| {
         let autonomous = drain.autonomous.as_ref()?;
+        if autonomous.key.origin != AutonomousRetirementOrigin::OrdinaryRoot { return None; }
         Some((autonomous.retry_after?, autonomous.key))
     }).min_by_key(|(deadline, _)| *deadline);
     let publication = &mut *core::ptr::addr_of_mut!(AUTONOMOUS_PUBLISHED);
@@ -180,42 +216,98 @@ unsafe fn publish_autonomous_retry() {
 /// Scoped execution exclusion, separate from successful cancellation or shared
 /// retirement. Keep the move-only proof in the previously reserved drain row.
 pub(crate) unsafe fn contain_root_autonomous_retirement(key: AutonomousRetirementKey) -> bool {
-    let Some(index) = (&*core::ptr::addr_of!(DRAINS)).iter().position(|drain|
-        drain.route == key.route && drain.autonomous.as_ref().is_some_and(|autonomous|
-            autonomous.key == key && autonomous.service_cancelled)) else { return false; };
-    if crate::executor::root_scheduling_witness().is_none() || nested::any_retained_parent()
-        || receive_child_pending()
+    if key.origin != AutonomousRetirementOrigin::OrdinaryRoot
+        || nested::any_retained_parent() || receive_child_pending()
     { return false; }
+    let Some(index) = exclude_autonomous_transport(key) else { return false; };
+    if !autonomous_root_execution_clear() { return false; }
+    record_autonomous_containment(key, index);
+    true
+}
+
+/// Child execution is excluded only while the exact enclosing parent is still
+/// physically held. Unlike the root result, this grants no unrelated admission.
+pub(crate) unsafe fn contain_held_autonomous_retirement(
+    key: AutonomousRetirementKey, parent: nested::NestedRestoreTicket,
+) -> bool {
+    if key.origin != AutonomousRetirementOrigin::HeldParent(parent)
+        || !nested::held_autonomous_parent(parent) || receive_child_pending()
+    { return false; }
+    let Some(index) = exclude_autonomous_transport(key) else { return false; };
+    if lanes().execution_busy() || !nested::held_autonomous_parent(parent) { return false; }
+    record_autonomous_containment(key, index);
+    held_autonomous_retirement_next_deadline(key, parent).is_some()
+}
+
+unsafe fn exclude_autonomous_transport(key: AutonomousRetirementKey) -> Option<usize> {
+    let index = (&*core::ptr::addr_of!(DRAINS)).iter().position(|drain|
+        drain.route == key.route && drain.autonomous.as_ref().is_some_and(|autonomous|
+            autonomous.key == key && autonomous.service_cancelled))?;
+    crate::executor::root_scheduling_witness()?;
     let drain = &mut (&mut *core::ptr::addr_of_mut!(DRAINS))[index];
-    let autonomous = drain.autonomous.as_mut().expect("exact autonomous drain");
+    let autonomous = drain.autonomous.as_mut()?;
     if !drain.cancelled && autonomous.transport.is_none() {
-        // The live route resolver refuses after quarantine. Authenticate the retiring
-        // native source and exact installation retained under the pre-Stop identity.
         if resolve(key.route, true) != Some(key.source.tcb)
             || !(&*core::ptr::addr_of!(NATIVE_PEERS)).iter().any(|peer|
                 peer.route == Some(key.route) && peer.physical == key.source && peer.quarantined)
-        { return false; }
+        { return None; }
         let root = owner();
-        let Some(installation) = root.installations.iter_mut()
-            .find(|installation| installation.route() == key.route) else { return false; };
-        let Some(peers) = root.peers.as_ref() else { return false; };
-        let Ok(transport) = installation.quarantine_stopped_autonomous_dispatch(
+        let installation = root.installations.iter_mut().find(|installation| installation.route() == key.route)?;
+        let peers = root.peers.as_ref()?;
+        let transport = installation.quarantine_stopped_autonomous_dispatch(
             peers, lanes(), key.dispatch, key.reply,
-        ) else { return false; };
+        ).ok()?;
         autonomous.transport = Some(transport);
     }
-    if !autonomous_root_execution_clear() { return false; }
-    if !autonomous.contained {
-        autonomous.contained = true;
-        let _ = drain;
-        if retryable_autonomous_phase(key) {
-            let autonomous = (&mut *core::ptr::addr_of_mut!(DRAINS))[index]
-                .autonomous.as_mut().expect("exact autonomous drain");
-            autonomous.retry_after = Some(crate::monotonic_time_100ns().saturating_add(AUTONOMOUS_RETRY_100NS));
-            publish_autonomous_retry();
-        }
+    Some(index)
+}
+
+unsafe fn record_autonomous_containment(key: AutonomousRetirementKey, index: usize) {
+    let retryable = retryable_autonomous_phase(key);
+    let autonomous = (&mut *core::ptr::addr_of_mut!(DRAINS))[index]
+        .autonomous.as_mut().expect("exact autonomous drain");
+    if autonomous.contained { return; }
+    autonomous.contained = true;
+    if retryable {
+        autonomous.retry_after = Some(crate::monotonic_time_100ns().saturating_add(AUTONOMOUS_RETRY_100NS));
+        if key.origin == AutonomousRetirementOrigin::OrdinaryRoot { publish_autonomous_retry(); }
     }
-    true
+}
+
+/// A held retry has its own deadline. A newer parent scope may temporarily keep
+/// it from being the selectable leaf, but never hands it to the ordinary root.
+pub(crate) unsafe fn held_autonomous_retirement_next_deadline(
+    key: AutonomousRetirementKey, parent: nested::NestedRestoreTicket,
+) -> Option<u64> {
+    if key.origin != AutonomousRetirementOrigin::HeldParent(parent)
+        || !nested::retained_autonomous_parent(parent) || !retryable_autonomous_phase(key)
+    { return None; }
+    let drain = (&*core::ptr::addr_of!(DRAINS)).iter().find(|drain| drain.route == key.route)?;
+    let autonomous = drain.autonomous.as_ref().filter(|row| row.key == key && row.contained)?;
+    autonomous.retry_after
+}
+
+pub(crate) unsafe fn held_autonomous_retirement_due(
+    key: AutonomousRetirementKey, parent: nested::NestedRestoreTicket,
+) -> bool {
+    let Some(deadline) = held_autonomous_retirement_next_deadline(key, parent) else { return false; };
+    crate::executor::root_scheduling_witness().is_some() && !lanes().execution_busy()
+        && !receive_child_pending() && nested::held_autonomous_parent(parent)
+        && crate::monotonic_time_100ns() >= deadline
+}
+
+/// Called only by the exact held continuation after a bounded child retry.
+pub(crate) unsafe fn finish_held_autonomous_retry(
+    key: AutonomousRetirementKey, parent: nested::NestedRestoreTicket, result: Option<bool>,
+) -> bool {
+    if key.origin != AutonomousRetirementOrigin::HeldParent(parent) { return false; }
+    let retry = result == Some(false) && retryable_autonomous_phase(key)
+        && nested::held_autonomous_parent(parent);
+    let Some(autonomous) = (&mut *core::ptr::addr_of_mut!(DRAINS)).iter_mut()
+        .find(|drain| drain.route == key.route).and_then(|drain| drain.autonomous.as_mut())
+        .filter(|row| row.key == key && row.contained) else { return false; };
+    autonomous.retry_after = retry.then(|| crate::monotonic_time_100ns().saturating_add(AUTONOMOUS_RETRY_100NS));
+    retry
 }
 
 pub(crate) fn autonomous_retirement_next_deadline() -> Option<u64> {
@@ -236,7 +328,8 @@ pub(crate) fn autonomous_retirement_wake_due(now: u64) -> u64 {
 /// stale timer standing for a completed drain or an uncertain entered native effect.
 unsafe fn clear_ineligible_autonomous_retry(route: PeerRoute) {
     let Some(index) = (&*core::ptr::addr_of!(DRAINS)).iter().position(|drain|
-        drain.route == route && drain.autonomous.as_ref().is_some_and(|row| row.retry_after.is_some()))
+        drain.route == route && drain.autonomous.as_ref().is_some_and(|row|
+            row.key.origin == AutonomousRetirementOrigin::OrdinaryRoot && row.retry_after.is_some()))
     else { return; };
     let key = (&*core::ptr::addr_of!(DRAINS))[index].autonomous.as_ref()
         .expect("exact queued autonomous retry").key;
@@ -261,7 +354,8 @@ pub(crate) unsafe fn redrive_autonomous_retirements() -> usize {
     let selected = (&*core::ptr::addr_of!(DRAINS)).iter().filter_map(|drain| {
         let autonomous = drain.autonomous.as_ref()?;
         let deadline = autonomous.retry_after?;
-        (deadline <= now).then_some((deadline, autonomous.key))
+        (deadline <= now && autonomous.key.origin == AutonomousRetirementOrigin::OrdinaryRoot)
+            .then_some((deadline, autonomous.key))
     }).min_by_key(|(deadline, _)| *deadline);
     let Some((_, key)) = selected else { return 0; };
     let result = if retryable_autonomous_phase(key) {
@@ -281,11 +375,27 @@ pub(crate) unsafe fn redrive_autonomous_retirements() -> usize {
 /// Retire only this exact physical source. Frames, callbacks, waits and terminal ownership must
 /// already have been discharged by their owners; a stopped executor cannot erase NT obligations.
 pub(crate) unsafe fn retire(route: PeerRoute) -> Result<(), Error> {
+    if (&*core::ptr::addr_of!(DRAINS)).iter().any(|drain| drain.route == route && !drain.finished
+        && drain.autonomous.as_ref().is_some_and(|autonomous|
+            matches!(autonomous.key.origin, AutonomousRetirementOrigin::HeldParent(_))))
+    { return Err(Error::Retirement); }
     let result = retire_exact(route);
     if AUTONOMOUS_PENDING.load(Ordering::Acquire) {
         clear_ineligible_autonomous_retry(route);
     }
     result
+}
+
+/// Exact held transport drain, used by the captured child's initial operation
+/// and its later leaf-only scoped retry. Generic retirement may not adopt it.
+pub(crate) unsafe fn retire_held_autonomous_transport(key: AutonomousRetirementKey) -> Result<(), Error> {
+    let AutonomousRetirementOrigin::HeldParent(parent) = key.origin else { return Err(Error::Retirement); };
+    if !nested::held_autonomous_parent(parent) { return Err(Error::Retirement); }
+    let Some(autonomous) = (&*core::ptr::addr_of!(DRAINS)).iter().find(|drain| drain.route == key.route)
+        .and_then(|drain| drain.autonomous.as_ref()).filter(|row| row.key == key && row.service_cancelled)
+    else { return Err(Error::Retirement); };
+    if autonomous.contained && !held_autonomous_retirement_due(key, parent) { return Err(Error::Retirement); }
+    retire_exact(key.route)
 }
 
 unsafe fn retire_exact(route: PeerRoute) -> Result<(), Error> {

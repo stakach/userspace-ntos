@@ -21,6 +21,9 @@ pub(super) unsafe fn turn(lp: &mut LoopState<'_>) -> ControlFlow<()> {
 }
 
 unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infallible> {
+    if lp.ingress.autonomous_root_continuation.is_some() {
+        return ControlFlow::Break(super::loop_receive::drive_root_autonomous_continuation(lp));
+    }
     if let Some(blocker) = lp.ingress.pending_page_busy.take() {
         use crate::executive_ingress::PageBusyRetry as Retry;
         use nt_user_host::receive_stop_receipt::{PageBoundaryStop, ReceiveStopReceipt};

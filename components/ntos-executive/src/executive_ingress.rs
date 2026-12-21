@@ -15,7 +15,15 @@ pub(crate) const ROOT_THREAD_CAP: u64 = 1;
 pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained }
+pub(crate) enum AutonomousServiceProgress {
+    Idle,
+    Progressed,
+    RootContained,
+    ParentRetained(runtime::nested::NestedRestoreTicket),
+    ParentQuarantined(runtime::nested::NestedRestoreTicket),
+    ParentAcquireRetained,
+    RootRetained(crate::spawn_hosts::AutonomousContinuationTicket),
+}
 
 pub(crate) enum ReceiveOutcome {
     Message((u64, u64, u64, u64, u64, u64)),
@@ -27,6 +35,9 @@ pub(crate) enum ReceiveOutcome {
     /// A stopped autonomous dispatch has retained its exact retirement owner and released
     /// root execution. Return once to ordinary maintenance without receiving a new message.
     AutonomousContained,
+    /// Only this ordinary root boundary owns the no-message continuation until its exact
+    /// retained autonomous chain settles. No ordinary Receive is authorized meanwhile.
+    AutonomousRootRetained(crate::spawn_hosts::AutonomousContinuationTicket),
     /// A polling receive found no message (#382). Only a parked turn's poll yields it.
     Empty,
 }
@@ -163,7 +174,8 @@ impl ReceiveOutcome {
                 panic!("page-blocked receive requires the outer service boundary")
             }
             Self::Empty => panic!("only a parked turn's poll can find no message"),
-            Self::AutonomousContained => panic!("autonomous containment requires the outer executor"),
+            Self::AutonomousContained | Self::AutonomousRootRetained(_) =>
+                panic!("autonomous containment requires the outer executor"),
             Self::RetainedFailure(_) => {
                 panic!("retained ingress requires the outer service boundary")
             }
@@ -349,6 +361,12 @@ pub(crate) unsafe fn receive_waiting(
         REPLY_MAIN_SLOT.load(Ordering::Relaxed),
         "shared root receive must own the current hosted Reply"
     );
+    // A parentless retained autonomous continuation may have originated outside the
+    // ordinary executor and have no live root-turn selector. Its pending row still
+    // excludes all unrelated root imports and Receive; only its exact owner can drive it.
+    if crate::spawn_hosts::autonomous_root_continuation_pending() {
+        return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement);
+    }
     if !(&*core::ptr::addr_of!(HANDOFF_GATE)).admits_unrelated_work() {
         print_str(b"[ingress-handoff] refused handoff still lacks proof; root stays excluded\n");
         return ReceiveOutcome::RetainedFailure(ReceiveRetention::HandoffExcluded);
@@ -469,13 +487,15 @@ pub(crate) unsafe fn receive_waiting(
                     Ok(AutonomousServiceProgress::Idle) => {}
                     Ok(AutonomousServiceProgress::RootContained) =>
                         return ReceiveOutcome::AutonomousContained,
-                    Err(_) => return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement),
+                    Ok(AutonomousServiceProgress::RootRetained(ticket)) =>
+                        return ReceiveOutcome::AutonomousRootRetained(ticket),
+                    _ => return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement),
                 }
             } else {
                 match runtime::service_autonomous() {
-                    Ok(true) => continue,
-                    Ok(false) => {}
-                    Err(_) => panic!("autonomous ingress remains retained on failure"),
+                    Ok(AutonomousServiceProgress::Progressed) => continue,
+                    Ok(AutonomousServiceProgress::Idle) => {}
+                    _ => return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement),
                 }
             }
         }
@@ -537,6 +557,7 @@ pub(crate) unsafe fn ordinary_autonomous_retirement_scope() -> bool {
         && !crate::service_sec_image::component_execution_is_busy()
         && !runtime::receive_child_pending()
         && runtime::autonomous_root_execution_clear()
+        && !crate::spawn_hosts::autonomous_root_continuation_pending()
         && !crate::writable_fs::volume_owner::owns_volume()
         && !parked.add_device_exclusive
         && !parked.queued_callback_exclusive

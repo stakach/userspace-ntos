@@ -1721,6 +1721,67 @@ pub(crate) unsafe fn trace_pending_ticket_refusal(ticket: NestedRestoreTicket) {
     print_str(b"\n");
 }
 
+/// Exact retained autonomous parent. Ancestors may remain held while a newer scope
+/// owns the leaf child; only the leaf predicate below grants a child retry.
+pub(crate) unsafe fn retained_autonomous_parent(ticket: NestedRestoreTicket) -> bool {
+    let Some(parent) = (&*core::ptr::addr_of!(PARENTS)).get(ticket.index).and_then(Option::as_ref)
+    else { return false; };
+    if !ticket_matches(ticket, parent) || !ordinary_row(parent) || parent.receive_child
+        || parent.receive_restore.is_some() || parent.child_work_retained || parent.root_queued
+        || !matches!(parent.phase, ParentPhase::Parked | ParentPhase::ServiceAwait)
+        || !parent.physical.held() || !parent.physical.canonical_pending()
+        || parent.physical.route() != parent.route || parent.reply == 0
+    { return false; }
+    parent.scope.as_ref().is_some_and(|scope| lanes().nested_restore_census(scope).scope_current)
+}
+
+pub(crate) unsafe fn held_autonomous_parent(ticket: NestedRestoreTicket) -> bool {
+    if !retained_autonomous_parent(ticket) { return false; }
+    (&*core::ptr::addr_of!(PARENTS))[ticket.index].as_ref().and_then(|parent| parent.scope.as_ref())
+        .is_some_and(|scope| lanes().nested_restore_census(scope).newest_nested_execution.is_none())
+}
+
+/// Preserve the continuation owner's actual handle while fencing an unresolved child.
+/// This transition never transfers the parent to ordinary root restore or releases it.
+pub(crate) unsafe fn quarantine_held_autonomous_parent(handle: &ParkedParentHandle) -> Result<(), Error> {
+    let ticket = handle.ticket();
+    if !retained_autonomous_parent(ticket) { return Err(Error::Admission); }
+    let parent = (&mut *core::ptr::addr_of_mut!(PARENTS))[ticket.index].as_mut().ok_or(Error::Admission)?;
+    parent.phase = ParentPhase::Quarantined;
+    Ok(())
+}
+
+/// Observational retained park failure selector. A physical acquire may be uncertain
+/// before any canonical scope exists; such a row has no restore ticket to manufacture.
+pub(crate) unsafe fn retained_autonomous_park_failure(
+    route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64,
+) -> Option<NestedRestoreTicket> {
+    let mut matching = (&*core::ptr::addr_of!(PARENTS)).iter().enumerate().filter_map(|(index, row)| {
+        let parent = row.as_ref()?;
+        if parent.route != route || parent.dispatch != dispatch || parent.reply != reply
+            || parent.phase != ParentPhase::Quarantined || !ordinary_row(parent) || parent.root_queued
+        { return None; }
+        let scope = parent.scope.as_ref()?;
+        let ticket = NestedRestoreTicket { index, generation: parent.generation, identity: scope.identity() };
+        (ticket_matches(ticket, parent) && !scope.is_consumed()).then_some(ticket)
+    });
+    let ticket = matching.next()?;
+    matching.next().is_none().then_some(ticket)
+}
+
+/// Transfer the held autonomous parent only after its exact leaf child settled.
+/// A pure refusal leaves the original move-only handle with its continuation.
+pub(crate) unsafe fn finish_autonomous_service_await(
+    handle: ParkedParentHandle,
+) -> Result<NestedRestoreTicket, ParkedParentHandle> {
+    let ticket = handle.ticket();
+    if lanes().execution_busy() || !held_autonomous_parent(ticket) { return Err(handle); }
+    let Some(parent) = (&mut *core::ptr::addr_of_mut!(PARENTS))[ticket.index].as_mut() else { return Err(handle); };
+    if parent.phase != ParentPhase::ServiceAwait { return Err(handle); }
+    parent.phase = ParentPhase::RestorePending;
+    Ok(handle.into_ticket())
+}
+
 /// Keep a parked parent for a service continuation (#420). No physical effect: the row keeps
 /// the Reply, scope and hold, and every restore is refused until [`finish_service_await`].
 pub(crate) unsafe fn await_service(handle: &ParkedParentHandle) -> Result<(), Error> {

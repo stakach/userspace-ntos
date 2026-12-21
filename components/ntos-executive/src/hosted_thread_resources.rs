@@ -29,6 +29,8 @@ struct Construction {
     /// An authenticated autonomous failure retains its exact transport enrollment
     /// even after shared ingress no longer resolves the route.
     autonomous_retirement: Option<hosted_ingress_sources::Enrollment>,
+    /// Only the continuation retaining this exact ticket may retry its child transport.
+    held_autonomous_retirement: Option<crate::spawn_hosts::shared_ingress::owner::runtime::AutonomousRetirementKey>,
     stopped: bool,
     entered: bool,
     cursor: usize,
@@ -78,6 +80,7 @@ pub(super) unsafe fn begin(
         shared_entered: false,
         shared_retired: false,
         autonomous_retirement: None,
+        held_autonomous_retirement: None,
         stopped: false,
         entered: false,
         cursor: 0,
@@ -593,39 +596,76 @@ pub(super) unsafe fn retire_failed_autonomous_thread(
     root_containment: bool,
 ) -> AutonomousRetirementOutcome {
     use crate::spawn_hosts::shared_ingress::owner::runtime as ingress;
-    if !matches(runtime.construction, runtime) || runtime.ingress_route != Some(route) {
+    let origin = root_containment.then_some(ingress::AutonomousRetirementOrigin::OrdinaryRoot);
+    let Ok(key) = start_failed_autonomous_thread(runtime, source, route, origin) else {
         return AutonomousRetirementOutcome::Retained;
-    }
-    let id = runtime.construction;
-    if owner(id).finished || owner(id).shared_retired || owner(id).autonomous_retirement.is_some() {
-        return AutonomousRetirementOutcome::Retained;
-    }
-    let Some(enrollment) = hosted_ingress_sources::thread_enrollment(runtime.instance, runtime.handle)
-        .filter(|enrollment| enrollment.physical == source && enrollment.route == Some(route)
-            && enrollment.phase == hosted_ingress_sources::EnrollmentPhase::Published)
-    else { return AutonomousRetirementOutcome::Retained; };
-    let Some(table) = hosted_driver_thread_table_mut(runtime.instance) else { return AutonomousRetirementOutcome::Retained; };
-    let Some(state) = table.get(runtime.handle) else { return AutonomousRetirementOutcome::Retained; };
-    let key = if root_containment {
-        let Ok(key) = ingress::prepare_root_autonomous_retirement(route, source, id) else {
-            return AutonomousRetirementOutcome::Retained;
-        };
-        Some(key)
-    } else { None };
-    // Publish this one-shot authority before semantic termination or native Stop can enter.
-    owner(id).autonomous_retirement = Some(enrollment);
-    if state.exit_status.is_none()
-        && table.terminate(runtime.handle, nt_status::NtStatus::UNSUCCESSFUL.raw() as i32).is_err()
-    { return AutonomousRetirementOutcome::Retained; }
-    let _ = retire_thread(runtime.instance, runtime.handle);
-    // The append-only construction outlives the runtime row even on full retirement.
-    if owner(id).shared_retired {
+    };
+    if owner(runtime.construction).shared_retired {
         AutonomousRetirementOutcome::SharedRetired
     } else if key.is_some_and(|key| ingress::contain_root_autonomous_retirement(key)) {
         AutonomousRetirementOutcome::RootContained
     } else {
         AutonomousRetirementOutcome::Retained
     }
+}
+
+pub(super) unsafe fn retire_failed_held_autonomous_thread(
+    runtime: HostedDriverThreadRuntime,
+    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    parent: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+) -> HeldAutonomousRetirement {
+    use crate::spawn_hosts::shared_ingress::owner::runtime as ingress;
+    let Ok(Some(key)) = start_failed_autonomous_thread(runtime, source, route,
+        Some(ingress::AutonomousRetirementOrigin::HeldParent(parent))) else {
+        return HeldAutonomousRetirement::RefusedNoEffect;
+    };
+    if owner(runtime.construction).shared_retired {
+        HeldAutonomousRetirement::SharedRetired
+    } else if ingress::contain_held_autonomous_retirement(key, parent) {
+        HeldAutonomousRetirement::Retryable(key)
+    } else {
+        HeldAutonomousRetirement::Quarantined(key)
+    }
+}
+
+/// Reserve the exact child drain and publish Construction authority before the
+/// first semantic termination or native Stop. Once a key is published, even a
+/// subsequent refusal returns that exact owner to its caller.
+unsafe fn start_failed_autonomous_thread(
+    runtime: HostedDriverThreadRuntime,
+    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    origin: Option<crate::spawn_hosts::shared_ingress::owner::runtime::AutonomousRetirementOrigin>,
+) -> Result<Option<crate::spawn_hosts::shared_ingress::owner::runtime::AutonomousRetirementKey>, ()> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime as ingress;
+    if !matches(runtime.construction, runtime) || runtime.ingress_route != Some(route) {
+        return Err(());
+    }
+    let id = runtime.construction;
+    if owner(id).finished || owner(id).shared_retired || owner(id).autonomous_retirement.is_some() {
+        return Err(());
+    }
+    let enrollment = hosted_ingress_sources::thread_enrollment(runtime.instance, runtime.handle)
+        .filter(|enrollment| enrollment.physical == source && enrollment.route == Some(route)
+            && enrollment.phase == hosted_ingress_sources::EnrollmentPhase::Published).ok_or(())?;
+    let table = hosted_driver_thread_table_mut(runtime.instance).ok_or(())?;
+    let state = table.get(runtime.handle).ok_or(())?;
+    let key = match origin {
+        Some(ingress::AutonomousRetirementOrigin::OrdinaryRoot) => Some(
+            ingress::prepare_root_autonomous_retirement(route, source, id).map_err(|_| ())?),
+        Some(ingress::AutonomousRetirementOrigin::HeldParent(parent)) => Some(
+            ingress::prepare_held_autonomous_retirement(route, source, id, parent).map_err(|_| ())?),
+        None => None,
+    };
+    owner(id).autonomous_retirement = Some(enrollment);
+    let held = key.filter(|key| matches!(key.origin, ingress::AutonomousRetirementOrigin::HeldParent(_)));
+    owner(id).held_autonomous_retirement = held;
+    if state.exit_status.is_none()
+        && table.terminate(runtime.handle, nt_status::NtStatus::UNSUCCESSFUL.raw() as i32).is_err()
+    { return Ok(key); }
+    let _ = retire_thread_scoped(runtime.instance, runtime.handle, held);
+    Ok(key)
 }
 
 /// Use the retained Construction/enrollment and the exact original physical
@@ -637,9 +677,19 @@ pub(super) unsafe fn retry_stopped_autonomous_retirement(
     let id = key.construction;
     let row = (&*core::ptr::addr_of!(OWNERS)).get(id)?;
     let captured = row.autonomous_retirement?;
-    if captured.route != Some(key.route) || captured.physical != key.source
-        || !ingress::root_autonomous_transport_stopped(key.route, id, key.source)
-    { return None; }
+    if captured.route != Some(key.route) || captured.physical != key.source { return None; }
+    let held = match key.origin {
+        ingress::AutonomousRetirementOrigin::OrdinaryRoot => {
+            if row.held_autonomous_retirement.is_some()
+                || !ingress::root_autonomous_transport_stopped(key.route, id, key.source) { return None; }
+            None
+        }
+        ingress::AutonomousRetirementOrigin::HeldParent(_) => {
+            if row.held_autonomous_retirement != Some(key)
+                || !ingress::held_autonomous_transport_stopped(key) { return None; }
+            Some(key)
+        }
+    };
     if row.shared_retired { return Some(true); }
     let (instance, handle) = (row.instance, row.handle);
     let runtime = (&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_ref()
@@ -652,7 +702,7 @@ pub(super) unsafe fn retry_stopped_autonomous_retirement(
     let thread = (&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_TABLES)).as_ref()
         .and_then(|tables| tables.get(instance)).and_then(|table| table.get(handle))?;
     if thread.exit_status.is_none() { return None; }
-    let _ = retire_thread(instance, handle);
+    let _ = retire_thread_scoped(instance, handle, held);
     Some(owner(id).shared_retired)
 }
 
@@ -671,6 +721,14 @@ fn autonomous_enrollment_matches(
 /// Semantic termination precedes transport cancellation; the physical source remains resolvable
 /// until shared ingress has acknowledged stop, drained Calls and removed endpoint aliases.
 pub(super) unsafe fn retire_thread(instance_index: usize, handle: u64) -> bool {
+    retire_thread_scoped(instance_index, handle, None)
+}
+
+unsafe fn retire_thread_scoped(
+    instance_index: usize, handle: u64,
+    held: Option<crate::spawn_hosts::shared_ingress::owner::runtime::AutonomousRetirementKey>,
+) -> bool {
+    use crate::spawn_hosts::shared_ingress::owner::runtime as ingress;
     let Some(runtime) = (&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES))
         .as_ref()
         .and_then(|rows| {
@@ -709,10 +767,21 @@ pub(super) unsafe fn retire_thread(instance_index: usize, handle: u64) -> bool {
         }
     }
     if !owner(runtime.construction).shared_retired {
+        // A live held child belongs only to its exact parent continuation. The
+        // ordinary publication/rundown callers can still reclaim semantic resources
+        // once that owner confirms shared retirement.
+        if owner(runtime.construction).held_autonomous_retirement != held { return false; }
+        if let Some(key) = held {
+            let ingress::AutonomousRetirementOrigin::HeldParent(parent) = key.origin else { return false; };
+            if !ingress::nested::held_autonomous_parent(parent) { return false; }
+        }
         let _ = cancel_hosted_driver_waits_for_thread(instance_index, handle);
-        use crate::spawn_hosts::shared_ingress::owner::runtime as ingress;
-        let stopped = owner(runtime.construction).autonomous_retirement.is_some_and(|captured|
-            ingress::root_autonomous_transport_stopped(route, runtime.construction, captured.physical));
+        let stopped = if let Some(key) = held {
+            ingress::held_autonomous_transport_stopped(key)
+        } else {
+            owner(runtime.construction).autonomous_retirement.is_some_and(|captured|
+                ingress::root_autonomous_transport_stopped(route, runtime.construction, captured.physical))
+        };
         if !stopped {
             let _ = ingress::quarantine(route);
         }
@@ -720,9 +789,9 @@ pub(super) unsafe fn retire_thread(instance_index: usize, handle: u64) -> bool {
             return false;
         }
         ingress::note_autonomous_service_cancelled(route, runtime.construction);
-        if ingress::retire(route).is_err() {
-            return false;
-        }
+        let retired = if let Some(key) = held { ingress::retire_held_autonomous_transport(key) }
+            else { ingress::retire(route) };
+        if retired.is_err() { return false; }
         owner(runtime.construction).shared_retired = true;
     }
     if !retire(runtime.construction, true) {

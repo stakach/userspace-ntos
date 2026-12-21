@@ -195,7 +195,8 @@ pub(super) unsafe fn admit<'a>(
             }
             crate::executive_ingress::ReceiveOutcome::Message(_)
             | crate::executive_ingress::ReceiveOutcome::Empty
-            | crate::executive_ingress::ReceiveOutcome::AutonomousContained =>
+            | crate::executive_ingress::ReceiveOutcome::AutonomousContained
+            | crate::executive_ingress::ReceiveOutcome::AutonomousRootRetained(_) =>
                 panic!("Receive ACK requires exact settlement boundary"),
         }
     }

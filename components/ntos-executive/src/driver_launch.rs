@@ -71106,32 +71106,67 @@ pub(crate) unsafe fn terminate_failed_autonomous_service_scoped(
     route: nt_component_suspension::peer_registry::PeerRoute,
     root_containment: bool,
 ) -> AutonomousRetirementOutcome {
-    use crate::spawn_hosts::shared_ingress::owner::runtime;
-    let Ok(source) = runtime::physical_source(route) else {
-        return AutonomousRetirementOutcome::Retained;
-    };
-    let runtime::PhysicalDomain::Hosted(domain) = source.domain else {
-        return AutonomousRetirementOutcome::Retained;
-    };
-    let runtime::PhysicalSourceKind::SystemThread { handle } = source.kind else {
-        return AutonomousRetirementOutcome::Retained;
-    };
-    let Some(thread) = (&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES))
-        .as_ref()
-        .and_then(|rows| {
-            rows.iter().find(|row| {
-                row.domain == domain
-                    && row.handle == handle
-                    && row.tcb == source.tcb
-                    && row.pml4 == source.pml4
-                    && row.ingress_route == Some(route)
-            })
-        })
-        .copied()
-    else {
+    let Some((thread, source)) = failed_autonomous_thread(route) else {
         return AutonomousRetirementOutcome::Retained;
     };
     hosted_thread_resources::retire_failed_autonomous_thread(thread, source, route, root_containment)
+}
+
+unsafe fn failed_autonomous_thread(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> Option<(HostedDriverThreadRuntime, crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource)> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let source = runtime::physical_source(route).ok()?;
+    let runtime::PhysicalDomain::Hosted(domain) = source.domain else { return None; };
+    let runtime::PhysicalSourceKind::SystemThread { handle } = source.kind else { return None; };
+    let thread = (&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_ref()
+        .and_then(|rows| rows.iter().find(|row|
+            row.domain == domain && row.handle == handle && row.tcb == source.tcb
+                && row.pml4 == source.pml4 && row.ingress_route == Some(route)))
+        .copied()?;
+    Some((thread, source))
+}
+
+/// A held child's failure is retained by its exact parent continuation. A
+/// refusal before retirement admits no new effect and does not release either.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldAutonomousRetirement {
+    SharedRetired,
+    Retryable(crate::spawn_hosts::shared_ingress::owner::runtime::AutonomousRetirementKey),
+    Quarantined(crate::spawn_hosts::shared_ingress::owner::runtime::AutonomousRetirementKey),
+    RefusedNoEffect,
+}
+
+pub(crate) unsafe fn terminate_failed_autonomous_service_held(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    parent: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+) -> HeldAutonomousRetirement {
+    let Some((thread, source)) = failed_autonomous_thread(route) else {
+        return HeldAutonomousRetirement::RefusedNoEffect;
+    };
+    hosted_thread_resources::retire_failed_held_autonomous_thread(thread, source, route, parent)
+}
+
+pub(crate) unsafe fn retry_held_autonomous_retirement(
+    key: crate::spawn_hosts::shared_ingress::owner::runtime::AutonomousRetirementKey,
+    parent: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+) -> HeldAutonomousRetirement {
+    use crate::spawn_hosts::shared_ingress::owner::runtime as ingress;
+    if ingress::held_autonomous_retirement_next_deadline(key, parent).is_none() {
+        return HeldAutonomousRetirement::Quarantined(key);
+    }
+    if !ingress::held_autonomous_retirement_due(key, parent) {
+        return HeldAutonomousRetirement::Retryable(key);
+    }
+    let result = hosted_thread_resources::retry_stopped_autonomous_retirement(key);
+    let retry = ingress::finish_held_autonomous_retry(key, parent, result);
+    if result == Some(true) {
+        HeldAutonomousRetirement::SharedRetired
+    } else if retry {
+        HeldAutonomousRetirement::Retryable(key)
+    } else {
+        HeldAutonomousRetirement::Quarantined(key)
+    }
 }
 
 /// Redrive only the exact retained autonomous Construction selected by the root's
@@ -71139,6 +71174,8 @@ pub(crate) unsafe fn terminate_failed_autonomous_service_scoped(
 pub(crate) unsafe fn retry_stopped_autonomous_retirement(
     key: crate::spawn_hosts::shared_ingress::owner::runtime::AutonomousRetirementKey,
 ) -> Option<bool> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime::AutonomousRetirementOrigin;
+    if key.origin != AutonomousRetirementOrigin::OrdinaryRoot { return None; }
     hosted_thread_resources::retry_stopped_autonomous_retirement(key)
 }
 

@@ -110,6 +110,8 @@ fn completed_or_retained_wait_outcomes_do_not_invoke_termination(){unsafe{
         PumpLoopOutcome{completed:true,..wall()},
         PumpLoopOutcome{provider_wait_suspended:true,..wall()},
         PumpLoopOutcome{nested_restore_yield:Some(()),..wall()},
+        PumpLoopOutcome{nested_restore_quarantined:Some(()),..wall()},
+        PumpLoopOutcome{nested_child_work:Some(()),..wall()},
     ]{
         reset(true,false);
         pump_suspend_walled_component(&PumpChannel{route:EXACT_ROUTE},outcome);

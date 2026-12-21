@@ -54,8 +54,8 @@ fn retained_root_restore_requires_a_current_row_and_exact_physical_restore() {
     assert!(settle.contains("settle_unfinished_with_root_retry("));
     assert!(settle.contains("settle_for_file_owner(pump)"),
         "every other pump keeps its existing wait/wall/terminal settlement");
-    assert!(proof.contains("pump.ready_scheduler_restore()"));
-    let restore = body(SCHEDULER, "unsafe fn ready_scheduler_restore(");
+    assert!(proof.contains("pump.retained_scheduler_restore()"));
+    let restore = body(SCHEDULER, "unsafe fn retained_scheduler_restore(");
     let both = format!("{settle}
 {proof}
 {restore}");

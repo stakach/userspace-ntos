@@ -1,7 +1,6 @@
 //! The actual autonomous owner must restore its parent once transport retirement
 //! is confirmed, even when the worker's independent semantic cleanup is retained.
 use std::process::Command;
-const PUMP:&str=include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
 const DRIVER:&str=include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const RESOURCES:&str=include_str!("../../../components/ntos-executive/src/hosted_thread_resources.rs");
 fn item<'a>(source:&'a str,signature:&str)->&'a str{
@@ -13,14 +12,20 @@ fn item<'a>(source:&'a str,signature:&str)->&'a str{
 fn actual_autonomous_parent_restore_is_distinct_from_thread_cleanup(){
     let retry = item(DRIVER,"unsafe fn retry_exited_hosted_system_thread_after_publication(")
         .replacen("unsafe fn", "pub(super) unsafe fn", 1);
-    let driver_outcome = item(DRIVER,"pub(crate) enum AutonomousRetirementOutcome {");
-    let driver_scoped = item(DRIVER,"pub(crate) unsafe fn terminate_failed_autonomous_service_scoped(");
-    let match_enrollment = item(RESOURCES,"fn autonomous_enrollment_matches(");
-    let failed = item(RESOURCES,"pub(super) unsafe fn retire_failed_autonomous_thread(");
-    let retire = item(RESOURCES,"pub(super) unsafe fn retire_thread(");
-    let pump_scoped = item(PUMP,"unsafe fn service_autonomous_scoped(");
-    let pump = item(PUMP,"pub(super) unsafe fn service_autonomous(").replace("pub(super)","pub(crate)");
-    let fixture=format!("{SUPPORT}\nmod driver_launch {{use super::*; pub fn autonomous_pump_channel(route:Route)->Option<PumpChannel>{{ (route==CHILD).then_some(PumpChannel{{reply_cap:92}}) }} #[derive(Clone,Copy,Debug,PartialEq,Eq)] {driver_outcome}\n{driver_scoped}\n{retry}\nmod hosted_thread_resources {{use super::*; {RESOURCE_SUPPORT}\n{failed}\n{match_enrollment}\n{retire} }} }}\n{pump_scoped}\n{pump}\n{CASES}");
+    let driver = ["pub(crate) enum AutonomousRetirementOutcome {", "pub(crate) enum HeldAutonomousRetirement {",
+        "unsafe fn failed_autonomous_thread(", "pub(crate) unsafe fn terminate_failed_autonomous_service_scoped(",
+        "pub(crate) unsafe fn terminate_failed_autonomous_service_held(", "pub(crate) unsafe fn retry_held_autonomous_retirement("]
+        .into_iter().map(|signature| {
+            let item = item(DRIVER,signature);
+            if signature.starts_with("pub(crate) enum") { format!("#[derive(Clone,Copy,Debug,PartialEq,Eq)] {item}") }
+            else { item.to_owned() }
+        }).collect::<Vec<_>>().join("\n");
+    let resources = ["pub(super) unsafe fn retire_failed_autonomous_thread(",
+        "pub(super) unsafe fn retire_failed_held_autonomous_thread(", "unsafe fn start_failed_autonomous_thread(",
+        "pub(super) unsafe fn retry_stopped_autonomous_retirement(", "fn autonomous_enrollment_matches(",
+        "pub(super) unsafe fn retire_thread(", "unsafe fn retire_thread_scoped("]
+        .into_iter().map(|signature| item(RESOURCES,signature)).collect::<Vec<_>>().join("\n");
+    let fixture=format!("{SUPPORT}\nmod driver_launch {{use super::*; {driver}\n{retry}\nmod hosted_thread_resources {{use super::*; {RESOURCE_SUPPORT}\n{resources} }} }}\n{CASES}");
     let directory=std::env::temp_dir().join(format!("ntos-autonomous-shared-retirement-{}",std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let source=directory.join("fixture.rs");
@@ -81,11 +86,17 @@ unsafe fn hosted_driver_thread_table_mut(instance:usize)->Option<&'static mut Ta
 unsafe fn hosted_driver_thread_runtimes_mut()->&'static mut Vec<HostedDriverThreadRuntime>{
     (&mut *core::ptr::addr_of_mut!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_mut().unwrap()
 }
+#[derive(Clone,Copy)]
 struct Construction{
-    shared_retired:bool,finished:bool,
+    instance:usize,handle:u64,shared_retired:bool,finished:bool,
     autonomous_retirement:Option<hosted_ingress_sources::Enrollment>,
+    held_autonomous_retirement:Option<runtime::AutonomousRetirementKey>,
 }
-static mut CONSTRUCTION:Construction=Construction{shared_retired:false,finished:false,autonomous_retirement:None};
+static mut OWNERS:Vec<Construction>=Vec::new();
+static mut HELD_PARENT:Option<runtime::nested::Parent>=None;
+static mut HELD_KEY:Option<runtime::AutonomousRetirementKey>=None;
+static mut CONTAINMENT_REFUSAL:bool=false;
+static mut HELD_DUE:bool=false;
 static mut ENROLLMENT_DRIFT:bool=false;
 static mut RETIRE_WAKE:usize=0;
 static mut TRANSPORT_REFUSAL:bool=false;
@@ -130,19 +141,34 @@ mod hosted_ingress_sources{use super::*;
         FINISHED_PHYSICAL+=1;true
     }
 }
-mod executive_ingress {
-    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-    pub enum AutonomousServiceProgress { Idle, Progressed, RootContained }
-    pub fn ordinary_autonomous_retirement_scope() -> bool { false }
-}
 pub mod runtime{
     use super::*;
-    #[derive(Clone,Copy)] pub struct AutonomousRetirementKey;
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub enum AutonomousRetirementOrigin { OrdinaryRoot, HeldParent(nested::NestedRestoreTicket) }
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub struct AutonomousRetirementKey { pub origin:AutonomousRetirementOrigin, pub construction:usize,pub route:Route,pub source:PhysicalSource }
     pub fn prepare_root_autonomous_retirement(_:Route,_:PhysicalSource,_:usize)->Result<AutonomousRetirementKey,Error>{
         panic!("held-parent service cannot use root-only containment")
     }
+    pub unsafe fn prepare_held_autonomous_retirement(route:Route,source:PhysicalSource,construction:usize,parent:nested::NestedRestoreTicket)->Result<AutonomousRetirementKey,Error>{
+        assert!(nested::held_autonomous_parent(parent));
+        let key=AutonomousRetirementKey{origin:AutonomousRetirementOrigin::HeldParent(parent),construction,route,source};
+        HELD_KEY=Some(key);Ok(key)
+    }
     pub fn contain_root_autonomous_retirement(_:AutonomousRetirementKey)->bool{unreachable!()}
+    pub unsafe fn contain_held_autonomous_retirement(key:AutonomousRetirementKey,parent:nested::NestedRestoreTicket)->bool{
+        assert_eq!(HELD_KEY,Some(key));assert!(nested::held_autonomous_parent(parent));
+        if CONTAINMENT_REFUSAL{return false} RUNNING=None;true
+    }
     pub fn root_autonomous_transport_stopped(_:Route,_:usize,_:PhysicalSource)->bool{false}
+    pub unsafe fn held_autonomous_transport_stopped(key:AutonomousRetirementKey)->bool{HELD_KEY==Some(key)&&RUNNING.is_none()&&!CONTAINMENT_REFUSAL}
+    pub unsafe fn held_autonomous_retirement_next_deadline(key:AutonomousRetirementKey,parent:nested::NestedRestoreTicket)->Option<u64>{
+        (HELD_KEY==Some(key)&&key.origin==AutonomousRetirementOrigin::HeldParent(parent)&&nested::held_autonomous_parent(parent)).then_some(1)
+    }
+    pub unsafe fn held_autonomous_retirement_due(key:AutonomousRetirementKey,parent:nested::NestedRestoreTicket)->bool{
+        held_autonomous_retirement_next_deadline(key,parent).is_some()&&HELD_DUE
+    }
+    pub unsafe fn finish_held_autonomous_retry(_:AutonomousRetirementKey,_:nested::NestedRestoreTicket,result:Option<bool>)->bool{result==Some(false)}
     pub fn note_autonomous_service_cancelled(_:Route,_:usize){}
     pub use super::Error;
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
@@ -177,9 +203,15 @@ pub mod runtime{
         if TRANSPORT_REFUSAL{return Err(Error::Retirement)}
         TRANSPORT_RETIRED=true;RUNNING=None;Ok(())
     }
+    pub unsafe fn retire_held_autonomous_transport(key:AutonomousRetirementKey)->Result<(),Error>{
+        assert_eq!(HELD_KEY,Some(key));retire(key.route)
+    }
     pub mod nested{
         use super::*;
+        #[derive(Clone,Copy,Debug,PartialEq,Eq)] pub struct NestedRestoreTicket(pub u64);
         pub struct Parent(u64);
+        impl Parent{pub fn ticket(&self)->NestedRestoreTicket{NestedRestoreTicket(self.0)}}
+        pub unsafe fn held_autonomous_parent(ticket:NestedRestoreTicket)->bool{ticket==NestedRestoreTicket(PARENT)}
         pub unsafe fn park_current()->Result<Option<Parent>,Error>{
             let saved=RUNNING;RUNNING=None;Ok(saved.map(Parent))
         }
@@ -191,33 +223,23 @@ pub mod runtime{
     }
 }
 mod spawn_hosts{pub mod shared_ingress{pub mod owner{pub use super::super::super::runtime;}}}
-struct PumpChannel{reply_cap:u64}
-struct PumpMessage;
-impl PumpMessage{fn from_received(_:u64)->Self{Self}}
-struct PumpLoopOutcome{callback_suspended:bool,provider_wait_suspended:bool,lpc_wait_suspended:bool,completed:bool}
-mod hosted_seh_pump{use super::*;
-    pub struct SehLease{pub pump:()}
-    impl SehLease{
-        pub fn claim(_: &PumpChannel,_:u64,_:bool)->Option<Self>{Some(Self{pump:()})}
-        pub fn finish(self,_:&PumpChannel,_:u64,_:bool)->bool{true}
+// Physical parent park/restore is a fixture boundary. The actual autonomous pump
+// continuation dispatch and retained-owner mapping run in native_autonomous_admission.
+unsafe fn service_autonomous(route:Route)->Result<bool,Error>{
+    let mut parent=runtime::nested::park_current()?;
+    runtime::admit_named(route).map_err(|_|Error::PhysicalIdentity)?;
+    let ticket=parent.as_ref().unwrap().ticket();
+    match driver_launch::terminate_failed_autonomous_service_held(route,ticket){
+        driver_launch::HeldAutonomousRetirement::SharedRetired=>{runtime::nested::restore(&mut parent)?;Ok(true)}
+        _=>{HELD_PARENT=parent;Err(Error::Retirement)}
     }
 }
-mod nt_user_host{pub mod component_pump{
-    pub struct ComponentPumpAccounting;
-    impl ComponentPumpAccounting{pub fn new(_:bool)->Self{Self}}
-}}
-fn component_pump_loop(_:&PumpChannel,_:PumpMessage,_:&mut u64,_:nt_user_host::component_pump::ComponentPumpAccounting,_:&mut (),_:bool)->PumpLoopOutcome{
-    PumpLoopOutcome{callback_suspended:false,provider_wait_suspended:false,lpc_wait_suspended:false,completed:false}
-}
-fn trace_ps_create_event(_: &[u8],_:Route,_:u64,_:u64){}
-fn autonomous_failure_diag(_:Route,_:&[u8]){}
-fn pump_wall_state_diag(_:&PumpChannel,_:PumpLoopOutcome){}
-mod service_sec_image{pub fn component_execution_lane_is_idle(_:u64)->bool{false}}
 unsafe fn reset(transport_refusal:bool,semantic_pending:bool){
     HOSTED_DRIVER_THREAD_RUNTIMES=Some(vec![EXACT]);
     HOSTED_DRIVER_WAITERS=Some(vec![]);
     HOSTED_DRIVER_THREAD_TABLES=Some(vec![Table{thread:None},Table{thread:None},Table{thread:Some(Thread{exit_status:None})}]);
-    CONSTRUCTION=Construction{shared_retired:false,finished:false,autonomous_retirement:None};
+    OWNERS=vec![Construction{instance:EXACT.instance,handle:EXACT.handle,shared_retired:false,finished:false,autonomous_retirement:None,held_autonomous_retirement:None};EXACT.construction+1];
+    HELD_PARENT=None;HELD_KEY=None;CONTAINMENT_REFUSAL=false;HELD_DUE=false;
     ENROLLMENT_DRIFT=false;RETIRE_WAKE=0;
     TRANSPORT_REFUSAL=transport_refusal;SEMANTIC_PENDING=semantic_pending;
     TRANSPORT_RETIRED=false;STOP_ATTEMPTS=0;DRAIN_ATTEMPTS=0;
@@ -233,7 +255,7 @@ const RESOURCE_SUPPORT:&str=r#"
             &&runtime.domain==EXACT.domain&&runtime.tcb==EXACT.tcb&&runtime.pml4==EXACT.pml4
     }
     unsafe fn owner(id:usize)->&'static mut Construction{
-        assert_eq!(id,EXACT.construction);&mut *core::ptr::addr_of_mut!(CONSTRUCTION)
+        assert_eq!(id,EXACT.construction);&mut (&mut *core::ptr::addr_of_mut!(OWNERS))[id]
     }
     // A pending publication prevents semantic resource retirement. This is a
     // controlled cleanup refusal, not a fabricated transport success.
@@ -251,28 +273,51 @@ const CASES:&str=r#"
 fn confirmed_transport_retirement_restores_parent_while_semantic_cleanup_is_pending(){unsafe{
     reset(false,true);
     let result=service_autonomous(CHILD);
-    assert!(CONSTRUCTION.shared_retired,"actual retire_thread recorded the transport receipt");
+    assert!(OWNERS[EXACT.construction].shared_retired,"actual retire_thread recorded the transport receipt");
     assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL),(1,1,1,0));
     assert_eq!((&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_ref().unwrap().as_slice(),&[EXACT]);
     assert_eq!(result,Ok(true),"transport retirement progressed without claiming resource cleanup");
     assert_eq!(RESTORES,1,"a creator may own the outstanding publication that blocks cleanup");
     assert_eq!(RUNNING,Some(PARENT));
-    let captured=CONSTRUCTION.autonomous_retirement.unwrap();
+    let captured=OWNERS[EXACT.construction].autonomous_retirement.unwrap();
     assert_eq!((captured.physical,captured.route),(runtime::EXACT_SOURCE,Some(CHILD)));
     assert!(runtime::physical_source(CHILD).is_err(),"transport no longer resolves after retirement");
     SEMANTIC_PENDING=false;
     driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
     assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RESTORES,RETIRE_WAKE),(1,1,2,1,1,1));
-    assert!(CONSTRUCTION.finished);
+    assert!(OWNERS[EXACT.construction].finished);
     assert!((&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_ref().unwrap().is_empty());
 }}
 #[test]
 fn retained_transport_does_not_permit_parent_restore_or_semantic_cleanup(){unsafe{
     reset(true,true);
+    CONTAINMENT_REFUSAL=true;
     assert_eq!(service_autonomous(CHILD),Err(Error::Retirement));
-    assert!(!CONSTRUCTION.shared_retired);
+    assert!(!OWNERS[EXACT.construction].shared_retired);
     assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RESTORES),(1,1,0,0,0));
     assert_eq!((&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_ref().unwrap().as_slice(),&[EXACT]);
+}}
+#[test]
+fn held_retry_refuses_ordinary_cleanup_and_foreign_parent_before_exact_due(){unsafe{
+    use driver_launch::HeldAutonomousRetirement;
+    use runtime::nested::NestedRestoreTicket;
+    reset(true,true);
+    assert_eq!(service_autonomous(CHILD),Err(Error::Retirement));
+    let key=HELD_KEY.unwrap();
+    let ticket=NestedRestoreTicket(PARENT);
+    assert!(HELD_PARENT.is_some());
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS),(1,1,0));
+    assert_eq!(driver_launch::retry_held_autonomous_retirement(key,NestedRestoreTicket(PARENT+1)),HeldAutonomousRetirement::Quarantined(key));
+    assert_eq!(driver_launch::retry_held_autonomous_retirement(key,ticket),HeldAutonomousRetirement::Retryable(key));
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS),(1,1,0));
+    TRANSPORT_REFUSAL=false;HELD_DUE=true;
+    assert_eq!(driver_launch::retry_held_autonomous_retirement(key,ticket),HeldAutonomousRetirement::SharedRetired);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,RESTORES),(1,2,1,0));
+    runtime::nested::restore(&mut HELD_PARENT).unwrap();
+    SEMANTIC_PENDING=false;
+    driver_launch::retry_exited_hosted_system_thread_after_publication(EXACT.instance,EXACT.handle);
+    assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,RESTORES,FINISHED_PHYSICAL),(1,2,2,1,1));
 }}
 #[test]
 fn captured_transport_cannot_authorize_a_replacement_route_or_enrollment(){unsafe{
@@ -295,14 +340,14 @@ fn foreign_enrollment_cannot_start_autonomous_retirement(){unsafe{
     reset(false,false);
     ENROLLMENT_DRIFT=true;
     assert_eq!(service_autonomous(CHILD),Err(Error::Retirement));
-    assert!(CONSTRUCTION.autonomous_retirement.is_none());
+    assert!(OWNERS[EXACT.construction].autonomous_retirement.is_none());
     assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,RESTORES),(0,0,0,0));
 }}
 #[test]
 fn fully_retired_worker_restores_exact_parent_and_removes_its_owner(){unsafe{
     reset(false,false);
     assert_eq!(service_autonomous(CHILD),Ok(true));
-    assert!(CONSTRUCTION.shared_retired);
+    assert!(OWNERS[EXACT.construction].shared_retired);
     assert_eq!((STOP_ATTEMPTS,DRAIN_ATTEMPTS,CLEANUP_ATTEMPTS,FINISHED_PHYSICAL,RESTORES),(1,1,1,1,1));
     assert!((&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES)).as_ref().unwrap().is_empty());
     assert_eq!(RUNNING,Some(PARENT));

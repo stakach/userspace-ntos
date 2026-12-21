@@ -4,6 +4,7 @@ use std::{path::Path, process::Command};
 
 const RUNTIME: &str = include_str!("../../../components/ntos-executive/src/component_ingress_runtime.rs");
 const SERVICES: &str = include_str!("../../../components/ntos-executive/src/component_ingress_services.rs");
+const AUTO_OWNER: &str = include_str!("../../../components/ntos-executive/src/autonomous_continuation.rs");
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
 const ROOT_RECEIVE: &str = include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
 const EXECUTOR_RECEIVE: &str = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
@@ -58,7 +59,7 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
         "pub(crate) unsafe fn autonomous_acknowledged_wait_identity("]
         .map(|marker| body(SERVICES, marker)).join("\n");
     let pump = ["pub(super) unsafe fn service_autonomous(", "pub(super) unsafe fn service_autonomous_at_root(",
-        "unsafe fn service_autonomous_scoped("].map(|marker| body(PUMP, marker)).join("\n");
+        "unsafe fn service_autonomous_scoped(", "unsafe fn autonomous_result_finished(", "fn autonomous_result_retained("].map(|marker| body(PUMP, marker)).join("\n");
     let scope = body(ROOT_RECEIVE, "pub(crate) unsafe fn ordinary_autonomous_retirement_scope(");
     let settle = body(EXECUTOR_RECEIVE, "fn settle(");
     let rescan = body(MAINTENANCE, "if root_event_consumed {");
@@ -66,7 +67,11 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
     let root_start = ROOT_RECEIVE.find("// The snapshot journal owns the mounted volume through").unwrap();
     let root = &ROOT_RECEIVE[root_start..];
     let root = &root[root.find("if !runtime::receive_child_pending()").unwrap()..root.find("runtime::trace_ifeo_root_receive();").unwrap()];
-    let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n{runtime}\n{services} }}\nmod pump {{ use super::*; {pump} }}\n{scope}\n{settle}\nunsafe fn root_autonomous_receive_boundary(scope: ReceiveScope) -> ReceiveOutcome {{ loop {{ {root} return ReceiveOutcome::Empty; }} }}\nunsafe fn no_message_maintenance(root_event_consumed: bool, lp: &mut LoopState, nt_handler: &mut ExecNtHandler) -> ControlFlow<Turn, ()> {{ let fault_ep=20; {rescan} ControlFlow::Continue(()) }}\n{CASES}");
+    let auto_owner = AUTO_OWNER.lines().filter(|line| !line.starts_with("//!"))
+        .collect::<Vec<_>>().join("\n");
+    let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n{runtime}\n{services} }}\nmod pump {{ use super::*; mod autonomous_continuation {{ {auto_owner}
+    pub(crate) unsafe fn reset_fixture() {{ ROWS.clear(); PUBLISHED=None; PENDING.store(false, Ordering::Release); }} }}
+    pub(crate) use autonomous_continuation::*; {pump} }}\n{scope}\n{settle}\nunsafe fn root_autonomous_receive_boundary(scope: ReceiveScope) -> ReceiveOutcome {{ loop {{ {root} return ReceiveOutcome::Empty; }} }}\nunsafe fn no_message_maintenance(root_event_consumed: bool, lp: &mut LoopState, nt_handler: &mut ExecNtHandler) -> ControlFlow<Turn, ()> {{ let fault_ep=20; {rescan} ControlFlow::Continue(()) }}\n{CASES}");
     let input = dir.join("fixture.rs");
     let binary = dir.join("fixture-tests");
     std::fs::write(&input, source).unwrap();
@@ -100,12 +105,13 @@ fn off_member_autonomous_receive_retention_is_not_unwrapped() {
 }
 
 const SUPPORT: &str = r#"
+extern crate alloc;
 use nt_component_suspension::*;
 use nt_component_suspension::peer_registry::{PeerRegistry, PeerRoute};
 use std::ops::ControlFlow;
 type Lanes = ComponentSuspensionLanes<(), (), ()>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Error { Initialization, PhysicalIdentity, Admission, Retirement, Protocol, Receive }
+enum Error { Initialization, PhysicalIdentity, Admission, Retirement, Protocol, Receive, Capacity }
 struct Owner { receiver: Option<IngressReceiver<ReceivedMessage>>,
     replacements: Option<IngressReplyPool<ReceivedMessage>>, peers: Option<PeerRegistry>,
     installations: Vec<PeerInstallation> }
@@ -123,6 +129,9 @@ static mut INNER_PARENT: Option<runtime::nested::Parent> = None;
 static mut INNER_TICKET: Option<runtime::nested::NestedRestoreTicket> = None;
 static mut SEH_RETAINED: Option<(PeerRoute, LaneDispatchIdentity, u64)> = None;
 static mut PUMP_ENTRIES: usize = 0;
+static mut RESUMED_RECEIVES: usize = 0;
+static mut ADOPT_DURING_PUMP: bool = false;
+static mut PRE_ADOPTION_REPLY: u64 = 0;
 static mut RESTORES: usize = 0;
 static mut PARKS: usize = 0;
 static mut ENTERED_FAILURE: bool = false;
@@ -179,16 +188,17 @@ fn autonomous_failure_diag(_: PeerRoute, _: &[u8]) {}
 fn pump_wall_state_diag(_: &PumpChannel, _: PumpLoopOutcome) {}
 fn free(_: u64) -> Result<ReplyBindingObservation, u8> { Ok(ReplyBindingObservation::Free) }
 fn bound(_: u64, _: u64) -> Result<ReplyBindingObservation, u8> { Ok(ReplyBindingObservation::BoundToTarget) }
+#[derive(Clone, Copy)]
 struct PumpChannel { route: PeerRoute, reply_cap: u64 }
 // Exact root scheduling/selector/held-owner witnesses are controlled fixture boundaries.
 // The real ordinary scope, root receive gate, executor settle and consumed rescan branch run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained }
+pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained, ParentRetained(runtime::nested::NestedRestoreTicket), ParentQuarantined(runtime::nested::NestedRestoreTicket), ParentAcquireRetained, RootRetained(pump::AutonomousContinuationTicket) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveOutcome {
-    Empty, RetainedFailure(ReceiveRetention), AutonomousContained,
+    Empty, RetainedFailure(ReceiveRetention), AutonomousContained, AutonomousRootRetained(pump::AutonomousContinuationTicket),
     Message(Received), OuterBoundary(()), PageBusy(()),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,16 +213,19 @@ struct HandoffGate;
 impl HandoffGate { fn admits_unrelated_work(&self) -> bool { true } }
 static mut HANDOFF_GATE: HandoffGate = HandoffGate;
 mod root_reply_park {
+    pub type RootSelectorObservation = u64;
     pub unsafe fn observe_root_selector() -> u64 { super::ROOT_SELECTOR }
 }
 type Received = (u64,u64,u64,u64,u64,u64);
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Turn { Rescan, Next, Exit }
+struct RootAutonomousContinuation { ticket: pump::AutonomousContinuationTicket, selector: u64 }
 #[derive(Default)] struct Gate;
 impl Gate { fn clear(&mut self) {} }
 #[derive(Default)] struct Ingress {
     receive_page_progress: Gate, receive_page_holder_ingress: Gate,
     pending_page_busy: Option<()>, receive_boundary: Option<()>,
+    autonomous_root_continuation: Option<RootAutonomousContinuation>,
 }
 struct ExecNtHandler;
 #[derive(Default)] struct LoopExit { stop: u64, stop_ssn: u64, receipt: Option<&'static [u8]> }
@@ -238,7 +251,7 @@ fn local() -> &'static Local {
     static LOCAL: Local = Local { reply_main_slot: std::sync::atomic::AtomicU64::new(0) };
     &LOCAL
 }
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{Ordering, AtomicBool, AtomicU64};
 unsafe fn receive(_: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit, _:u64,
                  reply: impl FnOnce()->u64) -> ControlFlow<Turn, Received> {
     assert_eq!(reply(), 0);
@@ -248,12 +261,55 @@ unsafe fn receive(_: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit, _:u6
 mod writable_fs { pub mod volume_owner { pub fn owns_volume() -> bool { false } } }
 struct PumpMessage;
 impl PumpMessage { fn from_received(_: ReceivedMessage) -> Self { Self } }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct PumpLoopOutcome { callback_suspended: bool, provider_wait_suspended: bool,
-    lpc_wait_suspended: bool, completed: bool,
+    lpc_wait_suspended: bool, completed: bool, reply_cap: u64,
     nested_restore_yield: Option<runtime::nested::NestedRestoreTicket>,
     nested_restore_quarantined: Option<runtime::nested::NestedRestoreTicket>,
-    nested_restore_seh_retained: bool }
+    nested_restore_seh_retained: bool, nested_child_work: Option<()>,
+    provider_wait_capture_refusal: Option<()>, scheduler_yielded: bool,
+    service_wait_yield: Option<()>, maintenance_yield: Option<()>,
+    gui_copyout_reply: Option<()>, gui_copyout_pending: Option<()> }
+impl PumpLoopOutcome { fn receive_yield(&self)->Option<()> { None } fn provider_wait_suspended(&self)->bool { self.provider_wait_suspended } }
+type PumpResult = PumpLoopOutcome;
+fn pump_result_from_outcome_scoped(_: &PumpChannel, mut result: PumpLoopOutcome, reply:u64, autonomous_owner:bool)->PumpResult { assert!(autonomous_owner); result.reply_cap=reply; result }
+#[derive(Clone,Copy)] enum NestedParentRestoreOutcome { Restored, Retryable, Quarantined }
+#[derive(Clone,Copy)] enum ReceiveContinueError { BusyNoEffect, Refused(u32) }
+static mut CLOCK_100NS:u64=1;
+fn monotonic_time_100ns()->u64 { unsafe { CLOCK_100NS } }
+mod allocator { pub fn enter_durable() {} }
+mod nt_time {
+    use super::*;
+    pub struct CoalescedRetryWake { deadline:AtomicU64, notified:AtomicBool }
+    impl CoalescedRetryWake {
+        pub const fn new()->Self { Self{deadline:AtomicU64::new(0),notified:AtomicBool::new(false)} }
+        pub fn publish(&self, deadline:u64) { self.deadline.store(deadline,Ordering::Release); self.notified.store(false,Ordering::Release); }
+        pub fn next_deadline(&self, pending:bool)->Option<u64> { (pending&&!self.notified.load(Ordering::Acquire)).then(||self.deadline.load(Ordering::Acquire)) }
+        pub fn due_for_outer_with_clock(&self,pending:bool,clock:impl FnOnce()->u64)->bool { pending && clock()>=self.deadline.load(Ordering::Acquire) }
+        pub fn wake_due(&self,now:u64,pending:bool)->bool { pending && now>=self.deadline.load(Ordering::Acquire) && !self.notified.swap(true,Ordering::AcqRel) }
+    }
+}
+unsafe fn component_pump_restore_nested_parent(ch:&PumpChannel,result:&PumpResult)->Result<NestedParentRestoreOutcome,u32> {
+    let ticket=result.nested_restore_yield.ok_or(1u32)?;
+    assert!(runtime::nested::ticket_matches_channel(ticket,ch.route,result.reply_cap));
+    let mut parent=INNER_PARENT.take();
+    assert_eq!(parent.as_ref().map(runtime::nested::Parent::ticket),Some(ticket));
+    runtime::nested::restore(&mut parent).map_err(|_|1u32)?;
+    Ok(NestedParentRestoreOutcome::Restored)
+}
+unsafe fn component_pump_continue_autonomous_restore_receive(ch:&PumpChannel,result:&PumpResult)->Result<PumpResult,ReceiveContinueError> {
+    let dispatch=runtime::dispatch(ch.route).unwrap();
+    assert_eq!(lanes().running(),Some(ch.route.identity().lane));
+    assert_eq!(runtime::current_reply(ch.route),Ok(result.reply_cap));
+    assert_eq!(ch.reply_cap,result.reply_cap,
+        "the retained channel must carry the adopted Reply, not its entry Reply");
+    assert_eq!(SEH_RETAINED,Some((ch.route,dispatch,result.reply_cap)));
+    RESUMED_RECEIVES+=1;
+    owner().receiver.as_mut().unwrap().reply_stored(ch.route,dispatch,lanes(),bound,
+        |_|IngressReplyObservation::Acknowledged).unwrap();
+    runtime::finish_autonomous(ch.route).unwrap();
+    Ok(PumpResult{completed:true,reply_cap:result.reply_cap,..Default::default()})
+}
 mod nt_user_host { pub mod component_pump {
     pub struct ComponentPumpAccounting;
     impl ComponentPumpAccounting { pub fn new(_: bool) -> Self { Self } }
@@ -296,10 +352,44 @@ unsafe fn component_pump_loop(ch: &PumpChannel, _: PumpMessage, reply: &mut u64,
         // The inner row already owns the exact worker dispatch and Reply. The
         // inner child has returned a typed nested outcome, not a terminal wall.
         assert_eq!(lanes().running(), Some(ch.route.identity().lane));
+        if ADOPT_DURING_PUMP {
+            // Same real retained Call/Reply handoff as production interim adoption: ACK old
+            // Call, capture and retain new physical Call, then adopt its bound Reply under
+            // the unchanged dispatch epoch before entering the inner physical park.
+            let dispatch=runtime::dispatch(ch.route).unwrap();
+            let old=*reply;
+            PRE_ADOPTION_REPLY=old;
+            let state=owner();
+            let receiver=state.receiver.as_mut().unwrap();
+            receiver.reply_stored(ch.route,dispatch,lanes(),bound,
+                |_|IngressReplyObservation::Acknowledged).unwrap();
+            let incoming=receiver.reply();
+            assert_ne!(incoming,old);
+            receiver.begin_receive_for_owner(lanes(),IngressExecutionOwner::Dispatch(dispatch)).unwrap();
+            receiver.capture(ReceivedMessage::new(ch.route.badge(),1,[303,0,0,0],
+                IpcBufferSnapshot::capture(|_|0))).ok().unwrap();
+            receiver.resolve(IngressReceiveDisposition::Call).ok().unwrap();
+            let pool=state.replacements.as_mut().unwrap();
+            pool.insert(ComponentIngress::new(20,45).unwrap(),receiver,lanes(),free).ok().unwrap();
+            pool.retain(receiver,lanes(),state.peers.as_mut().unwrap(),ch.route.badge(),free,bound).unwrap();
+            let mut displaced=None;
+            receiver.adopt_interim_call(ch.route,dispatch,incoming,lanes(),state.peers.as_mut().unwrap(),
+                &mut displaced, |_,candidate| Ok::<_,u8>(if candidate==old {
+                    ReplyBindingObservation::Free
+                } else {
+                    assert_eq!(candidate,incoming);
+                    ReplyBindingObservation::BoundToTarget
+                })).unwrap();
+            pool.insert(displaced.unwrap(),receiver,lanes(),free).ok().unwrap();
+            *reply=incoming;
+            assert_eq!(runtime::dispatch(ch.route),Ok(dispatch));
+            assert_eq!(runtime::current_reply(ch.route),Ok(incoming));
+        }
         let inner = runtime::nested::park_current().unwrap().unwrap();
         let ticket = inner.ticket();
         assert_eq!(ticket.reply, *reply);
         assert_eq!(ticket.dispatch, runtime::dispatch(ch.route).unwrap());
+        runtime::nested::set_phase(ticket, if mode==NestedPumpMode::RestorePending {2}else{3});
         INNER_TICKET = Some(ticket);
         INNER_PARENT = Some(inner);
         seh.mark_retained();
@@ -307,7 +397,7 @@ unsafe fn component_pump_loop(ch: &PumpChannel, _: PumpMessage, reply: &mut u64,
             lpc_wait_suspended: false, completed: false,
             nested_restore_yield: (mode == NestedPumpMode::RestorePending).then_some(ticket),
             nested_restore_quarantined: (mode == NestedPumpMode::Quarantined).then_some(ticket),
-            nested_restore_seh_retained: mode == NestedPumpMode::RestorePending };
+            nested_restore_seh_retained: mode == NestedPumpMode::RestorePending, ..Default::default() };
     }
     let successful = !ENTERED_FAILURE;
     if successful {
@@ -317,7 +407,7 @@ unsafe fn component_pump_loop(ch: &PumpChannel, _: PumpMessage, reply: &mut u64,
     }
     PumpLoopOutcome { callback_suspended: false, provider_wait_suspended: false,
         lpc_wait_suspended: false, completed: successful, nested_restore_yield: None,
-        nested_restore_quarantined: None, nested_restore_seh_retained: false }
+        nested_restore_quarantined: None, nested_restore_seh_retained: false, ..Default::default() }
 }
 mod ipc_message { pub struct SavedMessageBuffer; impl SavedMessageBuffer { pub fn capture() -> Self { Self } } }
 mod service_sec_image {
@@ -333,6 +423,14 @@ mod driver_launch {
     pub unsafe fn autonomous_pump_channel(route: PeerRoute) -> Option<PumpChannel> {
         Some(PumpChannel { route, reply_cap: runtime::current_reply(route).ok()? })
     }
+    pub enum HeldAutonomousRetirement { SharedRetired, Retryable(runtime::AutonomousRetirementKey), Quarantined(runtime::AutonomousRetirementKey), RefusedNoEffect }
+    pub unsafe fn terminate_failed_autonomous_service_held(route:PeerRoute,_:runtime::nested::NestedRestoreTicket)->HeldAutonomousRetirement {
+        match terminate_failed_autonomous_service_scoped(route,false) {
+            AutonomousRetirementOutcome::SharedRetired=>HeldAutonomousRetirement::SharedRetired,
+            _=>HeldAutonomousRetirement::Quarantined(runtime::AutonomousRetirementKey{route}),
+        }
+    }
+    pub unsafe fn retry_held_autonomous_retirement(key:runtime::AutonomousRetirementKey,_:runtime::nested::NestedRestoreTicket)->HeldAutonomousRetirement {HeldAutonomousRetirement::Quarantined(key)}
     pub enum AutonomousRetirementOutcome { SharedRetired, RootContained, Retained }
     pub unsafe fn terminate_failed_autonomous_service_scoped(
         route: PeerRoute, root_containment: bool,
@@ -406,9 +504,10 @@ mod driver_launch {
 }
 mod spawn_hosts {
     use super::*;
+    pub(crate) use crate::pump::{AutonomousContinuationTicket, AutonomousRootContinuationProgress, autonomous_continuation_parent_current, autonomous_continuation_parent_due, redrive_autonomous_continuation, redrive_autonomous_root, autonomous_continuation_next_deadline_for_root, autonomous_root_continuation_current, autonomous_root_continuation_wait_permitted, autonomous_root_continuation_pending, autonomous_continuation_due, autonomous_continuation_wake_due};
     pub fn query_component_reply_binding(_: u64, _: u64) -> Result<ReplyBindingObservation, u8> { free(0) }
     pub mod shared_pump { use super::*;
-        pub unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, Error> { crate::pump::service_autonomous(route) }
+        pub unsafe fn service_autonomous(route: PeerRoute) -> Result<AutonomousServiceProgress, Error> { crate::pump::service_autonomous(route) }
         pub unsafe fn service_autonomous_at_root(route: PeerRoute) -> Result<AutonomousServiceProgress, Error> {
             crate::pump::service_autonomous_at_root(route)
         }
@@ -417,6 +516,7 @@ mod spawn_hosts {
 "#;
 const RUNTIME_SUPPORT: &str = r#"
     pub fn receive_child_pending() -> bool { false }
+    pub fn channel_route(channel:&PumpChannel)->Result<Option<PeerRoute>,Error>{Ok(Some(channel.route))}
     // The actual pool determines typed refusal; only binding queries are simulated.
     pub unsafe fn admit_named(route: PeerRoute) -> Result<LaneDispatchIdentity, Option<AdmissionRefusal>> {
         let state = owner();
@@ -438,45 +538,65 @@ const RUNTIME_SUPPORT: &str = r#"
         let reply = current_reply(route)?;
         owner().receiver.as_ref().unwrap().stored_message(route, reply).cloned().map_err(|_| Error::Receive)
     }
+    #[derive(Clone,Copy)] pub struct AutonomousRetirementKey { pub route:PeerRoute }
+    pub unsafe fn held_autonomous_retirement_next_deadline(_:AutonomousRetirementKey,_:nested::NestedRestoreTicket)->Option<u64>{None}
+    pub unsafe fn held_autonomous_retirement_due(_:AutonomousRetirementKey,_:nested::NestedRestoreTicket)->bool{false}
     pub mod nested {
         use super::*;
-        pub unsafe fn any_retained_parent() -> bool { HELD_PARENT }
+        static mut PHASES: Vec<(NestedRestoreTicket,u8)> = Vec::new();
+        static mut LOST_PARENT_PROOF: Option<NestedRestoreTicket> = None;
+        pub unsafe fn lose_parent_proof(ticket:NestedRestoreTicket){LOST_PARENT_PROOF=Some(ticket);}
+        static mut READY: Vec<Parent> = Vec::new();
+        pub unsafe fn reset_fixture(){READY.clear(); PHASES.clear(); LOST_PARENT_PROOF=None;}
+        pub unsafe fn any_retained_parent() -> bool { HELD_PARENT || !PHASES.is_empty() }
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct NestedRestoreTicket { pub lane: LaneHandle, pub reply: u64,
-            pub dispatch: LaneDispatchIdentity }
-        pub struct Parent { lane: LaneHandle, reply: u64, dispatch: LaneDispatchIdentity, restored: bool }
+            pub dispatch: LaneDispatchIdentity, route:Option<PeerRoute> }
+        impl NestedRestoreTicket { pub fn identity(&self)->Self{*self} pub fn route(&self)->PeerRoute{self.route.unwrap()} pub fn dispatch(&self)->LaneDispatchIdentity{self.dispatch} }
+        pub struct Parent { lane: LaneHandle, reply: u64, dispatch: LaneDispatchIdentity, route:Option<PeerRoute>, restored: bool }
+        pub type ParkedParentHandle=Parent;
         impl Parent {
             pub fn ticket(&self) -> NestedRestoreTicket {
-                NestedRestoreTicket { lane: self.lane, reply: self.reply, dispatch: self.dispatch }
+                NestedRestoreTicket { lane: self.lane, reply: self.reply, dispatch: self.dispatch, route:self.route }
             }
         }
-        impl Drop for Parent {
-            fn drop(&mut self) {
-                if !self.restored {
-                    // Real ParkedParentHandle::Drop does not enqueue a still
-                    // Parked row; an outer continuation must retain its handle.
-                    unsafe { DROPPED_UNRESTORED_PARENTS += 1; }
-                }
-            }
-        }
+        impl Drop for Parent { fn drop(&mut self) { if !self.restored { unsafe { DROPPED_UNRESTORED_PARENTS += 1; } } } }
+        pub enum ServiceParkOutcome { NoRunningLane, Parked(Parent), RefusedNoEffect(Error), Retained(Error) }
+        pub unsafe fn park_current_service()->ServiceParkOutcome { match park_current(){Ok(Some(parent))=>ServiceParkOutcome::Parked(parent),Ok(None)=>ServiceParkOutcome::NoRunningLane,Err(error)=>ServiceParkOutcome::Retained(error)} }
         pub unsafe fn park_current() -> Result<Option<Parent>, Error> {
             let Some(lane) = lanes().running() else { return Ok(None) };
             let reply = lanes().binding(lane).unwrap().reply_object;
             let dispatch = lanes().active_dispatch_identity(lane).unwrap().unwrap();
+            let route=lanes().peer_route(lane).ok().flatten();
             lanes().suspend_running(lane, reply, 55).unwrap();
             PARKS += 1;
-            Ok(Some(Parent { lane, reply, dispatch, restored: false }))
+            let parent=Parent { lane, reply, dispatch, route, restored: false };
+            PHASES.push((parent.ticket(),0));
+            Ok(Some(parent))
         }
+        pub unsafe fn phase(ticket:NestedRestoreTicket)->Option<u8>{PHASES.iter().find(|row|row.0==ticket).map(|row|row.1)}
+        pub unsafe fn set_phase(ticket:NestedRestoreTicket,phase:u8){PHASES.iter_mut().find(|row|row.0==ticket).unwrap().1=phase;}
+        pub unsafe fn retained_autonomous_parent(ticket:NestedRestoreTicket)->bool{LOST_PARENT_PROOF!=Some(ticket)&&matches!(phase(ticket),Some(0|1))}
+        pub unsafe fn held_autonomous_parent(ticket:NestedRestoreTicket)->bool{retained_autonomous_parent(ticket) && PHASES.last().is_some_and(|row|row.0==ticket)}
+        pub unsafe fn await_service(handle:&Parent)->Result<(),Error>{if phase(handle.ticket())!=Some(0){return Err(Error::Admission)}set_phase(handle.ticket(),1);Ok(())}
+        pub unsafe fn quarantine_held_autonomous_parent(handle:&Parent)->Result<(),Error>{set_phase(handle.ticket(),3);Ok(())}
+        pub unsafe fn finish_autonomous_service_await(handle:Parent)->Result<NestedRestoreTicket,Parent>{let ticket=handle.ticket(); if phase(ticket)!=Some(1){return Err(handle)} set_phase(ticket,2);READY.push(handle);Ok(ticket)}
+        pub unsafe fn retained_autonomous_park_failure(_:PeerRoute,_:LaneDispatchIdentity,_:u64)->Option<NestedRestoreTicket>{None}
+        pub unsafe fn pending_ticket(ticket:NestedRestoreTicket)->bool{matches!(phase(ticket),Some(1|2))}
+        pub unsafe fn ticket_matches_channel(ticket:NestedRestoreTicket,route:PeerRoute,reply:u64)->bool{pending_ticket(ticket)&&ticket.route==Some(route)&&ticket.reply==reply&&runtime::dispatch(route)==Ok(ticket.dispatch)}
+        pub fn claim_refused(parent:&mut Option<Parent>)->Option<NestedRestoreTicket>{unsafe{let parent=parent.take()?;let ticket=parent.ticket();READY.push(parent);Some(ticket)}}
         pub unsafe fn restore(parent: &mut Option<Parent>) -> Result<(), Error> {
             if let Some(mut parent) = parent.take() {
                 assert_eq!(lanes().active_dispatch_identity(parent.lane), Ok(Some(parent.dispatch)));
                 lanes().resume_external(parent.lane, parent.reply, 55).unwrap();
                 lanes().retire_external_running(parent.lane, parent.reply, 55).unwrap();
+                PHASES.retain(|row|row.0!=parent.ticket());
                 parent.restored = true;
                 RESTORES += 1;
             }
             Ok(())
         }
+        pub unsafe fn restore_ready(ticket:NestedRestoreTicket)->Result<(),Error>{let index=READY.iter().position(|parent|parent.ticket()==ticket).ok_or(Error::Admission)?;let mut parent=Some(READY.remove(index));restore(&mut parent)}
     }
 "#;
 
@@ -515,6 +635,8 @@ unsafe fn queue(route: PeerRoute, value: u64) -> u64 {
     reply
 }
 unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
+    pump::reset_fixture(); runtime::nested::reset_fixture();
+    CLOCK_100NS=1; RESUMED_RECEIVES=0; ADOPT_DURING_PUMP=false; PRE_ADOPTION_REPLY=0;
     OWNER = Some(Owner { receiver: Some(IngressReceiver::new(20, 40, 6).unwrap()),
         replacements: Some(IngressReplyPool::new(20, 6).unwrap()), peers: Some(PeerRegistry::new(20, 2)),
         installations: Vec::new() });
@@ -598,7 +720,7 @@ fn physically_refused_first_idle_peer_does_not_starve_second_ready_peer() { unsa
         assert_eq!(runtime::local_admission_readiness(route), Ok(Ok(())));
     }
     let pool_len = owner().replacements.as_ref().unwrap().len();
-    assert!(!runtime::service_autonomous().unwrap());
+    assert_eq!(runtime::service_autonomous(), Ok(AutonomousServiceProgress::Idle));
     assert_eq!(&*core::ptr::addr_of!(ADMISSION_ATTEMPTS), &[s.blocked]);
     assert_eq!(&*core::ptr::addr_of!(ADMISSION_REFUSALS), &[AdmissionRefusal::BindingQueryFailed]);
     assert_eq!(owner().replacements.as_ref().unwrap().len(), pool_len);
@@ -610,7 +732,7 @@ fn physically_refused_first_idle_peer_does_not_starve_second_ready_peer() { unsa
     assert_eq!(runtime::next_message(s.other).unwrap().unwrap().0, other_reply);
 
     // The next bounded scheduler selection must reach the independent second Call.
-    let progressed = runtime::service_autonomous().unwrap();
+    let progressed = runtime::service_autonomous().unwrap() == AutonomousServiceProgress::Progressed;
     assert!(progressed, "a certified physical refusal cannot monopolize autonomous selection");
     assert_eq!(&*core::ptr::addr_of!(ADMISSION_ATTEMPTS), &[s.blocked, s.other]);
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES), (0,1,2,2));
@@ -623,12 +745,12 @@ fn physically_refused_first_idle_peer_does_not_starve_second_ready_peer() { unsa
     assert_eq!((reply, message.word(0)), (s.next_reply, Some(101)));
 
     // Round-robin must leave the original retained Call retryable, including a sole peer.
-    assert!(!runtime::service_autonomous().unwrap());
+    assert_eq!(runtime::service_autonomous(), Ok(AutonomousServiceProgress::Idle));
     assert_eq!(&*core::ptr::addr_of!(ADMISSION_REFUSALS),
         &[AdmissionRefusal::BindingQueryFailed, AdmissionRefusal::BindingQueryFailed]);
     assert_parent(&s);
     REFUSED_ADMISSION = None;
-    assert!(runtime::service_autonomous().unwrap());
+    assert_eq!(runtime::service_autonomous(), Ok(AutonomousServiceProgress::Progressed));
     assert_eq!(&*core::ptr::addr_of!(ADMISSION_ATTEMPTS), &[s.blocked, s.other, s.blocked, s.blocked]);
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES), (0,2,4,4));
     assert_parent(&s);
@@ -639,7 +761,7 @@ fn physically_refused_first_idle_peer_does_not_starve_second_ready_peer() { unsa
 fn removed_last_attempt_falls_back_without_changing_the_retained_peer() { unsafe {
     let s = scenario(true, true);
     // The direct (off-member) pump records the same exact cursor as the root adapter.
-    assert!(pump::service_autonomous(s.other).unwrap());
+    assert_eq!(pump::service_autonomous(s.other), Ok(AutonomousServiceProgress::Progressed));
     assert_eq!(LAST_AUTONOMOUS_ATTEMPT, Some(s.other));
     assert!(runtime::next_message(s.other).unwrap().is_none());
     assert_parent(&s);
@@ -649,7 +771,7 @@ fn removed_last_attempt_falls_back_without_changing_the_retained_peer() { unsafe
     assert_eq!(runtime::next_autonomous().unwrap(), Some(s.blocked), "selection is read-only");
     assert_eq!(LAST_AUTONOMOUS_ATTEMPT, Some(s.other));
     assert_preserved(&s);
-    assert!(runtime::service_autonomous().unwrap());
+    assert_eq!(runtime::service_autonomous(), Ok(AutonomousServiceProgress::Progressed));
     assert_eq!(LAST_AUTONOMOUS_ATTEMPT, Some(s.blocked));
     assert_eq!((PUMP_ENTRIES, TERMINATIONS, PARKS, RESTORES), (2,0,2,2));
     assert_parent(&s);
@@ -658,14 +780,14 @@ fn removed_last_attempt_falls_back_without_changing_the_retained_peer() { unsafe
 fn busy_only_is_not_progress_or_root_spin() { unsafe {
     let s = scenario(false, false);
     assert_eq!(runtime::next_autonomous().unwrap(), None);
-    assert!(!runtime::service_autonomous().unwrap());
+    assert_eq!(runtime::service_autonomous(), Ok(AutonomousServiceProgress::Idle));
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES), (0,0,0,0));
     assert_preserved(&s);
 } }
 #[test]
 fn direct_race_refusal_restores_exact_parent_without_terminating() { unsafe {
     let s = scenario(false, false);
-    assert_eq!(pump::service_autonomous(s.blocked), Ok(false));
+    assert_eq!(pump::service_autonomous(s.blocked), Ok(AutonomousServiceProgress::Idle));
     assert_preserved(&s);
     assert_eq!(PARKS, RESTORES);
     assert_eq!((TERMINATIONS, PUMP_ENTRIES), (0,0), "no-effect refusal cannot terminate a worker");
@@ -676,7 +798,7 @@ fn acknowledged_wait_before_admit_remains_selectable() { unsafe {
     assert_eq!(runtime::local_admission_readiness(s.blocked), Ok(Err(AdmissionRefusal::LaneNotIdle)));
     assert_eq!(runtime::acknowledged_service_wait_identity(s.blocked, s.old_dispatch), Ok(Some((s.old_reply,7))));
     assert_eq!(runtime::next_autonomous().unwrap(), Some(s.blocked));
-    assert!(runtime::service_autonomous().unwrap());
+    assert_eq!(runtime::service_autonomous(), Ok(AutonomousServiceProgress::Progressed));
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES),(0,1,1,1));
     assert_eq!(lanes().phase(s.blocked.identity().lane), Ok(LanePhase::Idle));
     assert!(runtime::next_message(s.blocked).unwrap().is_none());
@@ -689,7 +811,7 @@ fn stale_acknowledged_epoch_cannot_authorize_a_new_call() { unsafe {
         dispatch: s.parent_dispatch, reply: s.old_reply, token: 7,
         phase: WaitPhase::Acknowledged, kind: WaitKind::Service, semantic_retired: false });
     assert_eq!(runtime::next_autonomous().unwrap(), Some(s.other));
-    assert_eq!(pump::service_autonomous(s.blocked), Ok(false));
+    assert_eq!(pump::service_autonomous(s.blocked), Ok(AutonomousServiceProgress::Idle));
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES), (0,0,1,1));
     assert_preserved(&s);
 } }
@@ -704,7 +826,7 @@ fn prior_exact_ack_retirement_counts_as_progress_when_next_admission_refuses() {
             lanes(), free).ok().unwrap();
         cap += 1;
     }
-    assert_eq!(pump::service_autonomous(s.blocked), Ok(true));
+    assert_eq!(pump::service_autonomous(s.blocked), Ok(AutonomousServiceProgress::Progressed));
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES),(0,0,1,1));
     assert_eq!(lanes().phase(s.blocked.identity().lane), Ok(LanePhase::Idle));
     assert_eq!(runtime::next_message(s.blocked).unwrap().unwrap().0, s.next_reply);
@@ -719,7 +841,7 @@ fn running_resumed_wait_is_owned_by_its_existing_retry() { unsafe {
     lanes().retire_external_running(lane, s.old_reply, 7).unwrap();
     wait_exact(s.blocked,s.old_dispatch,s.old_reply,7).unwrap().phase=WaitPhase::Resumed;
     assert_eq!(runtime::next_autonomous().unwrap(), None);
-    assert_eq!(pump::service_autonomous(s.blocked), Ok(false));
+    assert_eq!(pump::service_autonomous(s.blocked), Ok(AutonomousServiceProgress::Idle));
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES), (0,0,0,0));
     assert_eq!(lanes().running(), Some(lane));
     assert_eq!(lanes().active_dispatch_identity(lane), Ok(Some(s.old_dispatch)));
@@ -729,7 +851,7 @@ fn running_resumed_wait_is_owned_by_its_existing_retry() { unsafe {
 fn idle_other_executes_and_entered_failure_containment_is_preserved() { unsafe {
     let s = scenario(false, true);
     ENTERED_FAILURE = true;
-    assert_eq!(pump::service_autonomous(s.other), Ok(true));
+    assert_eq!(pump::service_autonomous(s.other), Ok(AutonomousServiceProgress::Progressed));
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES),(1,1,1,1));
     assert_preserved(&s);
     assert_eq!(DROPPED_UNRESTORED_PARENTS,0);
@@ -744,10 +866,13 @@ fn typed_inner_restore_does_not_retire_the_enclosing_autonomous_worker() { unsaf
         TERMINATION_RETAINED = true;
         let result = std::panic::catch_unwind(|| pump::service_autonomous(s.other));
         assert!(result.is_ok(), "typed inner restore must retain the entered outer continuation");
-        // This current bool/Err adapter has no retained-result variant. The enclosing caller
-        // must receive a distinct retained outcome in the production GREEN (update this boundary
-        // to assert that variant when introduced); Idle/Progressed both authorize further work.
-        assert!(result.unwrap().is_err(), "unfinished nested work must fence ordinary receive");
+        let progress=result.unwrap().unwrap();
+        let outer=match (mode,progress) {
+            (NestedPumpMode::RestorePending,AutonomousServiceProgress::ParentRetained(ticket))=>ticket,
+            (NestedPumpMode::Quarantined,AutonomousServiceProgress::ParentQuarantined(ticket))=>ticket,
+            _=>panic!("unexpected nested progress: {progress:?}"),
+        };
+        assert_eq!(outer.lane,s.parent);
         let inner = INNER_TICKET.expect("entered exact nested restore");
         assert_eq!(inner.lane, s.other.identity().lane);
         assert_eq!(runtime::dispatch(s.other), Ok(inner.dispatch));
@@ -766,7 +891,53 @@ fn typed_inner_restore_does_not_retire_the_enclosing_autonomous_worker() { unsaf
         assert_eq!(installation_phase(s.other), PeerInstallationPhase::ResumeAcknowledged);
         assert_eq!(DROPPED_UNRESTORED_PARENTS,0,
             "the enclosing continuation still owes its own original parent restore");
+        if mode == NestedPumpMode::RestorePending {
+            assert!(pump::autonomous_continuation_parent_due(outer));
+            assert!(pump::redrive_autonomous_continuation(Some(outer)));
+            assert_eq!((RESTORES,RESUMED_RECEIVES),(1,0));
+            assert!(pump::redrive_autonomous_continuation(Some(outer)));
+            assert_eq!((RESTORES,RESUMED_RECEIVES),(1,1));
+            assert_eq!(runtime::nested::phase(outer),Some(2));
+            assert!(!pump::autonomous_continuation_parent_due(outer));
+            runtime::nested::restore_ready(outer).unwrap();
+            assert_parent(&s);
+            assert_eq!((TERMINATIONS,PUMP_ENTRIES,RESTORES),(0,1,2));
+        } else {
+            assert!(!pump::autonomous_continuation_parent_due(outer));
+            assert!(!pump::redrive_autonomous_continuation(Some(outer)));
+            assert_eq!((RESTORES,RESUMED_RECEIVES),(0,0));
+        }
     }
+} }
+#[test]
+fn continued_autonomous_channel_uses_actual_adopted_reply() { unsafe {
+    let s=scenario(false,true);
+    NESTED_PUMP_MODE=Some(NestedPumpMode::RestorePending);
+    ADOPT_DURING_PUMP=true;
+    let AutonomousServiceProgress::ParentRetained(outer)=pump::service_autonomous(s.other).unwrap() else {panic!("expected exact retained parent")};
+    let inner=INNER_TICKET.unwrap();
+    assert_ne!(inner.reply,PRE_ADOPTION_REPLY);
+    assert_eq!(runtime::current_reply(s.other),Ok(inner.reply));
+    assert!(pump::redrive_autonomous_continuation(Some(outer)));
+    assert_eq!((RESTORES,RESUMED_RECEIVES),(1,0));
+    assert!(pump::redrive_autonomous_continuation(Some(outer)));
+    assert_eq!((RESTORES,RESUMED_RECEIVES,TERMINATIONS),(1,1,0));
+    runtime::nested::restore_ready(outer).unwrap();
+    assert_parent(&s);
+} }
+#[test]
+fn lost_canonical_parent_proof_fences_owned_service_await() { unsafe {
+    let s=scenario(false,true);
+    NESTED_PUMP_MODE=Some(NestedPumpMode::RestorePending);
+    let AutonomousServiceProgress::ParentRetained(outer)=pump::service_autonomous(s.other).unwrap() else {panic!("expected exact retained parent")};
+    assert!(pump::autonomous_continuation_parent_current(outer));
+    runtime::nested::lose_parent_proof(outer);
+    assert!(runtime::nested::pending_ticket(outer), "legacy ServiceAwait row remains observable");
+    assert!(!pump::autonomous_continuation_parent_current(outer));
+    assert!(pump::autonomous_continuation_parent_fenced(outer),
+        "the exact continuation still owns the lost parent proof; generic restore is forbidden");
+    assert!(!pump::redrive_autonomous_continuation(Some(outer)));
+    assert_eq!((RESTORES,RESUMED_RECEIVES,TERMINATIONS),(0,0,0));
 } }
 #[test]
 fn refused_autonomous_wall_retirement_retains_the_exact_parked_parent() { unsafe {
@@ -774,7 +945,7 @@ fn refused_autonomous_wall_retirement_retains_the_exact_parked_parent() { unsafe
     ENTERED_FAILURE = true;
     TERMINATION_RETAINED = true;
     let result = pump::service_autonomous(s.other);
-    assert!(result.is_err(), "unfinished child is not a successful service or idle receive");
+    assert!(matches!(result,Ok(AutonomousServiceProgress::ParentQuarantined(_))), "unfinished child retains exact parent");
     assert_eq!((TERMINATIONS,PUMP_ENTRIES,PARKS,RESTORES),(1,1,1,0));
     let lane=s.other.identity().lane;
     let reply=lanes().binding(lane).unwrap().reply_object;
@@ -883,11 +1054,7 @@ fn isolated_and_nonroot_paths_do_not_authorize_root_containment() { unsafe {
         ROOT_MEMBER = !isolated;
         let scope = if isolated { ReceiveScope::Isolated } else { ReceiveScope::OrdinaryExecutor };
         let result = std::panic::catch_unwind(||root_autonomous_receive_boundary(scope));
-        if isolated {
-            assert!(result.is_err(), "the nonordinary receiver keeps its existing policy");
-        } else {
-            assert_eq!(result.unwrap(), ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement));
-        }
+        assert_eq!(result.unwrap(), ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement));
         assert_eq!(ROOT_CONTAINMENT_ATTEMPTS, 0);
         assert!(STOPPED_TRANSPORT.is_none());
         assert_eq!(RECEIVES, 0);

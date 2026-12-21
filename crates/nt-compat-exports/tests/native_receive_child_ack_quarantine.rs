@@ -43,6 +43,7 @@ thread_local! {
     /// The selected Receive child is delivered and not acknowledged.
     pub static CHILD_PENDING: Cell<bool> = const { Cell::new(true) };
     pub static BLOCKING_RECEIVES: Cell<u32> = const { Cell::new(0) };
+    pub static PARENTLESS_AUTONOMOUS_PENDING: Cell<bool> = const { Cell::new(false) };
     /// Whether the child's ACK was sent and acknowledged (C1): such a child is not quarantined.
     pub static ACK_ACKNOWLEDGED: Cell<bool> = const { Cell::new(false) };
     /// The slot the root held when it quarantined the child's settlement.
@@ -73,7 +74,7 @@ pub static mut HANDOFF_GATE: Gate = Gate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReceiveScope { Isolated, OrdinaryExecutor }
-pub enum AutonomousServiceProgress { Idle, Progressed, RootContained }
+pub enum AutonomousServiceProgress { Idle, Progressed, RootContained, RootRetained(u64) }
 pub fn ordinary_autonomous_retirement_scope() -> bool { false }
 
 #[derive(Debug)]
@@ -83,6 +84,7 @@ pub enum ReceiveOutcome {
     PageBusy(runtime::ReceivePageBlocker),
     RetainedFailure(ReceiveRetention),
     AutonomousContained,
+    AutonomousRootRetained(u64),
     Empty,
 }
 
@@ -177,7 +179,7 @@ pub mod runtime {
         CHILD_PENDING.with(|pending| pending.set(false));
         Ok(Some(Cause::AckNotSent))
     }
-    pub unsafe fn service_autonomous() -> Result<bool, Error> { Ok(false) }
+    pub unsafe fn service_autonomous() -> Result<AutonomousServiceProgress, Error> { Ok(AutonomousServiceProgress::Idle) }
     pub unsafe fn service_autonomous_at_root() -> Result<AutonomousServiceProgress, Error> {
         panic!("isolated child ACK may not authorize root containment")
     }
@@ -205,6 +207,9 @@ pub mod crate_paths {
         }
     }
     pub mod spawn_hosts {
+        pub fn autonomous_root_continuation_pending() -> bool {
+            super::super::PARENTLESS_AUTONOMOUS_PENDING.with(std::cell::Cell::get)
+        }
         pub unsafe fn query_component_reply_binding(_: u64, _: u64)
             -> Result<super::super::ReplyBindingObservation, ()>
         { Ok(super::super::ReplyBindingObservation::Free) }
@@ -279,6 +284,19 @@ fn with_no_pending_child_the_root_receives_again() {
     assert!(matches!(outcome, ReceiveOutcome::Message((7, ..))), "{outcome:?}");
     assert_eq!(QUARANTINED_AT_SLOT.with(Cell::get), None);
 }
+
+/// An isolated source can leave a retained autonomous row without an executor turn.
+/// It still fences unrelated ordinary root admission before a Reply or Call is imported.
+#[test]
+fn parentless_unowned_autonomous_row_excludes_root_receive() {
+    CHILD_PENDING.with(|pending| pending.set(false));
+    PARENTLESS_AUTONOMOUS_PENDING.with(|pending| pending.set(true));
+    REPLY_MAIN_SLOT.store(CHILD_REPLY, Ordering::Relaxed);
+    let outcome = unsafe { receive_waiting(CHILD_REPLY, true, ReceiveScope::OrdinaryExecutor) };
+    assert!(matches!(outcome, ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement)));
+    assert_eq!(REPLY_MAIN_SLOT.load(Ordering::Relaxed), CHILD_REPLY);
+    assert_eq!(BLOCKING_RECEIVES.with(Cell::get), 0);
+}
 "##;
 
 #[test]
@@ -309,5 +327,5 @@ fn a_refused_receive_child_ack_is_contained() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "receive after a refused child ACK:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 3 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 4 passed"), "every case ran:\n{stdout}");
 }

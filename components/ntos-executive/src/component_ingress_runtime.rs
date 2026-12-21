@@ -58,8 +58,12 @@ mod retirement;
 pub(crate) use retirement::{
     retire, prepare_root_autonomous_retirement, contain_root_autonomous_retirement,
     note_autonomous_service_cancelled, root_autonomous_transport_stopped,
-    AutonomousRetirementKey, autonomous_retirement_next_deadline, autonomous_retirement_due,
+    AutonomousRetirementKey, AutonomousRetirementOrigin,
+    autonomous_retirement_next_deadline, autonomous_retirement_due,
     autonomous_retirement_wake_due, redrive_autonomous_retirements,
+    prepare_held_autonomous_retirement, contain_held_autonomous_retirement,
+    held_autonomous_transport_stopped, held_autonomous_retirement_due,
+    held_autonomous_retirement_next_deadline, finish_held_autonomous_retry, retire_held_autonomous_transport,
 };
 
 #[path = "component_ingress_hosted.rs"]
@@ -914,6 +918,14 @@ pub(crate) unsafe fn receive(
     blocking: bool,
     trace_enclosed: bool,
 ) -> Result<Arrival, Error> {
+    // Direct root/bootstrap receives must not bypass a retained parentless
+    // autonomous chain. Its exact notification-only continuation is separate.
+    if execution == IngressExecutionOwner::Idle
+        && probe_tcb == crate::executive_ingress::ROOT_THREAD_CAP
+        && crate::spawn_hosts::autonomous_root_continuation_pending()
+    {
+        return Err(Error::Retirement);
+    }
     // `recycle_completed` borrows this same ingress owner and lane table. Inspect the journal
     // without retaining a reference, then finish recycling before taking either mutable borrow.
     // Recheck the journal below: a nested effect during recycling may have published an arrival.
@@ -1361,15 +1373,25 @@ pub(crate) unsafe fn autonomous_root_execution_clear() -> bool {
 }
 
 pub(crate) unsafe fn service_autonomous_at_root() -> Result<crate::executive_ingress::AutonomousServiceProgress, Error> {
+    // The exact retained parentless chain has its own continuation owner. Even
+    // when its physical lane is momentarily excluded, do not select a sibling.
+    if crate::spawn_hosts::autonomous_root_continuation_pending() {
+        return Err(Error::Retirement);
+    }
     let Some(route) = next_autonomous()? else {
         return Ok(crate::executive_ingress::AutonomousServiceProgress::Idle);
     };
     crate::spawn_hosts::shared_pump::service_autonomous_at_root(route)
 }
 
-pub(crate) unsafe fn service_autonomous() -> Result<bool, Error> {
+pub(crate) unsafe fn service_autonomous() -> Result<crate::executive_ingress::AutonomousServiceProgress, Error> {
+    // The exact retained parentless chain has its own continuation owner. Even
+    // when its physical lane is momentarily excluded, do not select a sibling.
+    if crate::spawn_hosts::autonomous_root_continuation_pending() {
+        return Err(Error::Retirement);
+    }
     let Some(route) = next_autonomous()? else {
-        return Ok(false);
+        return Ok(crate::executive_ingress::AutonomousServiceProgress::Idle);
     };
     crate::spawn_hosts::shared_pump::service_autonomous(route)
 }

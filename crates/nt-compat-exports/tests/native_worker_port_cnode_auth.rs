@@ -11,7 +11,7 @@ fn port_claim_cnode_requires_exact_physical_lane_and_reply() {
         .expect("production CNode selector");
     let tail = &SOURCE[start..];
     let end = tail
-        .find("\n/// A fatal autonomous service")
+        .find("\n}\n").map(|end| end + 2)
         .expect("production selector end");
     let fixture = format!("{SUPPORT}\n{}\n{CASES}", &tail[..end]);
     let directory = std::env::temp_dir().join(format!("nt-port-cnode-auth-{}", std::process::id()));

@@ -22,6 +22,14 @@ pub(crate) mod shared_ingress;
 
 #[path = "component_shared_pump.rs"]
 mod shared_pump;
+pub(crate) use shared_pump::{
+    AutonomousContinuationTicket, AutonomousRootContinuationProgress,
+    autonomous_continuation_next_deadline, autonomous_continuation_wake_due,
+    autonomous_continuation_due, autonomous_continuation_parent_current,
+    autonomous_continuation_parent_due, autonomous_continuation_parent_fenced, autonomous_root_continuation_pending,
+    autonomous_root_continuation_current, autonomous_root_continuation_wait_permitted, autonomous_continuation_next_deadline_for_root,
+    redrive_autonomous_continuation, redrive_autonomous_root,
+};
 #[path = "hosted_file_pump_diagnostic.rs"]
 mod file_pump_diagnostic;
 #[path = "nested_root_progress.rs"]
@@ -1958,6 +1966,13 @@ impl PumpMessage {
         message
     }
 
+    fn nested_child_work_quarantined() -> Self {
+        let mut message = Self::transport_wall();
+        message.mi = 0;
+        message.nested_child_work = Some(NestedChildWorkState::Quarantined(NestedChildWorkYield { parent: None }));
+        message
+    }
+
     fn nested_restore_quarantined(ticket: shared_ingress::owner::runtime::nested::NestedRestoreTicket) -> Self {
         let mut message = Self::transport_wall();
         message.mi = 0;
@@ -3188,7 +3203,12 @@ pub(crate) unsafe fn service_root_for_parked_callback(
     let autonomous = if crate::writable_fs::volume_owner::owns_volume() {
         Ok(false)
     } else {
-        runtime::service_autonomous().map_err(|_| ())
+        use crate::executive_ingress::AutonomousServiceProgress as Progress;
+        match runtime::service_autonomous() {
+            Ok(Progress::Progressed) => Ok(true),
+            Ok(Progress::Idle) => Ok(false),
+            _ => Err(()),
+        }
     };
     trace_parked_callback_root_service(selector, scheduler_end, timer_work, irq_lines, dpcs,
         owned_wait, passed, autonomous);
@@ -3310,7 +3330,7 @@ pub(crate) unsafe fn component_pump_continue_retained_scheduler_receive(
         return Err(ReceiveContinueError::Refused(nt_process::STATUS_INVALID_PARAMETER));
     }
     component_pump_continue_receive_half_scoped(
-        ch, previous, true, false, true, None, false, None, true,
+        ch, previous, true, false, true, None, false, None, true, false,
     )
 }
 
@@ -3493,6 +3513,18 @@ pub(crate) unsafe fn component_pump_restore_nested_parent(
     {
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
+    if autonomous_continuation_parent_fenced(ticket) { return Ok(NestedParentRestoreOutcome::Quarantined); }
+    if autonomous_continuation_parent_current(ticket) {
+        if autonomous_continuation_parent_due(ticket) {
+            let _ = redrive_autonomous_continuation(Some(ticket));
+        }
+        if autonomous_continuation_parent_fenced(ticket) { return Ok(NestedParentRestoreOutcome::Quarantined); }
+        if !runtime::nested::restore_ready_ticket(ticket) {
+            return Ok(if runtime::nested::pending_ticket(ticket) {
+                NestedParentRestoreOutcome::Retryable
+            } else { NestedParentRestoreOutcome::Quarantined });
+        }
+    }
     if runtime::nested::restore_pending_ticket(ticket).is_err() {
         if runtime::nested::pending_ticket(ticket) {
             // Pure preflight refusal: the same owner row still has exact retry authority.
@@ -3523,8 +3555,29 @@ pub(crate) unsafe fn component_pump_continue_nested_restore_receive(
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
     component_pump_continue_receive_half_scoped(
-        ch, previous, false, previous.nested_restore_seh_retained, true, None, true, None, false,
+        ch, previous, false, previous.nested_restore_seh_retained, true, None, true, None, false, false,
     ).map_err(ReceiveContinueError::status)
+}
+
+/// Autonomous owners retain their own terminal retirement. Continue the exact restored
+/// receive half through the existing deferred-Reply and SEH machinery without the common
+/// dispatch wall finalizer (which would retire the same worker before its owner sees it).
+unsafe fn component_pump_continue_autonomous_restore_receive(
+    ch: &PumpChannel, previous: &PumpResult,
+) -> Result<PumpResult, ReceiveContinueError> {
+    use shared_ingress::owner::runtime;
+    let invalid = ReceiveContinueError::Refused(nt_process::STATUS_INVALID_PARAMETER);
+    let ticket = previous.nested_restore_yield.ok_or(invalid)?;
+    let route = runtime::channel_route(ch).ok().flatten().ok_or(invalid)?;
+    if route != ticket.identity().route()
+        || runtime::dispatch(route).ok() != Some(ticket.identity().dispatch())
+        || runtime::current_reply(route).ok() != Some(previous.reply_cap)
+        || runtime::running_lane() != Some(route.identity().lane)
+    { return Err(invalid); }
+    component_pump_continue_receive_half_scoped(
+        ch, previous, false, previous.nested_restore_seh_retained, true, None, false,
+        None, false, true,
+    )
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3643,7 +3696,7 @@ pub(crate) unsafe fn component_pump_continue_claimed_gui_copyout_reply(
     }
     let seh = claim.seh.take().ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
     component_pump_continue_receive_half_scoped(
-        ch, previous, false, false, true, Some(reply), retain_for_nested_parent, Some(seh), false,
+        ch, previous, false, false, true, Some(reply), retain_for_nested_parent, Some(seh), false, false,
     ).map_err(ReceiveContinueError::status)
 }
 
@@ -3729,7 +3782,7 @@ pub(crate) unsafe fn component_pump_continue_nested_child_work_receive(
     }
     component_pump_continue_receive_half_scoped(
         ch, previous, false, previous.nested_restore_seh_retained, true,
-        None, false, None, true,
+        None, false, None, true, false,
     ).map_err(|status| (status, restored))
 }
 
@@ -3741,7 +3794,7 @@ unsafe fn component_pump_continue_receive_half(
 ) -> Result<PumpResult, u32> {
     component_pump_continue_receive_half_scoped(
         ch, previous, serviced_scheduler_yield, resume_retained_seh,
-        false, None, false, None, false,
+        false, None, false, None, false, false,
     ).map_err(ReceiveContinueError::status)
 }
 
@@ -3812,6 +3865,7 @@ unsafe fn component_pump_continue_receive_half_scoped(
     retain_gui_copyout_for_nested_parent: bool,
     claimed_seh: Option<hosted_seh_pump::SehLease>,
     retain_busy: bool,
+    autonomous_owner: bool,
 ) -> Result<PumpResult, ReceiveContinueError> {
     trace_member_pump_rsp(b"receive-half");
     if let Some(yielded) = previous.receive_yield() {
@@ -3823,6 +3877,7 @@ unsafe fn component_pump_continue_receive_half_scoped(
     let mut reply_cap = previous.reply_cap;
     let Some(mut seh) = claimed_seh.or_else(||
         hosted_seh_pump::SehLease::claim(ch, reply_cap, resume_retained_seh)) else {
+        if autonomous_owner { return Err(ReceiveContinueError::BusyNoEffect); }
         if return_on_seh_refusal {
             return Err(ReceiveContinueError::Refused(nt_process::STATUS_INSUFFICIENT_RESOURCES));
         }
@@ -3900,6 +3955,21 @@ unsafe fn component_pump_continue_receive_half_scoped(
     let suspended = outcome.callback_suspended || outcome.provider_wait_suspended
         || outcome.provider_wait_capture_refusal.is_some() || outcome.lpc_wait_suspended;
     if !seh.finish(ch, reply_cap, suspended) {
+        if autonomous_owner {
+            // The receive has already entered. Preserve its exact fields and fence this
+            // owner's result even when an exception lease could not be acknowledged.
+            if let Some(ticket) = outcome.nested_restore_yield.take() {
+                outcome.nested_restore_quarantined = Some(ticket);
+                outcome.nested_restore_seh_retained = false;
+            } else if outcome.nested_restore_quarantined.is_none() {
+                let parent = match outcome.nested_child_work {
+                    Some(NestedChildWorkState::Ready(yielded) | NestedChildWorkState::Quarantined(yielded)) => yielded.parent,
+                    None => None,
+                };
+                outcome.nested_child_work = Some(NestedChildWorkState::Quarantined(NestedChildWorkYield { parent }));
+            }
+            return Ok(pump_result_from_outcome_scoped(ch, outcome, reply_cap, true));
+        }
         assert!(outcome.receive_yield().is_none()
             && outcome.service_wait_yield.is_none()
             && outcome.maintenance_yield.is_none(),
@@ -3918,7 +3988,9 @@ unsafe fn component_pump_continue_receive_half_scoped(
         outcome.lpc_wait_suspended = false;
         outcome.wall_label = nt_unwind::seh_transport::RAISE_LABEL;
     }
-    Ok(pump_finish_slice(ch, outcome, reply_cap))
+    Ok(if autonomous_owner {
+        pump_result_from_outcome_scoped(ch, outcome, reply_cap, true)
+    } else { pump_finish_slice(ch, outcome, reply_cap) })
 }
 
 pub(crate) unsafe fn component_pump_resume_user_callback(ch: &PumpChannel) -> PumpResult {
@@ -7611,9 +7683,12 @@ unsafe fn pump_suspend_walled_component(ch: &PumpChannel, outcome: PumpLoopOutco
         if matches!(source, Ok(source)
             if matches!(source.kind, runtime::PhysicalSourceKind::SystemThread { .. }))
         {
-            assert!(crate::driver_launch::terminate_failed_autonomous_service(route),
-                "walled system thread retains uncertain cancellation and its parent");
-            crate::print_str(b" -> exact system thread shared transport retired; semantic cleanup may remain\n");
+            let retired = crate::driver_launch::terminate_failed_autonomous_service(route);
+            crate::print_str(if retired {
+                b" -> exact system thread shared transport retired; semantic cleanup may remain\n"
+            } else {
+                b" -> system thread retirement unresolved; exact source and parent retained\n"
+            });
             return;
         }
         let stopped = runtime::quarantine(route).is_ok();
@@ -7726,7 +7801,16 @@ unsafe fn pump_result_from_outcome(
     outcome: PumpLoopOutcome,
     reply_cap: u64,
 ) -> PumpResult {
-    let (status, result) = if outcome.completed {
+    pump_result_from_outcome_scoped(ch, outcome, reply_cap, false)
+}
+
+#[inline(never)]
+unsafe fn pump_result_from_outcome_scoped(
+    ch: &PumpChannel, outcome: PumpLoopOutcome, reply_cap: u64, autonomous_owner: bool,
+) -> PumpResult {
+    let (status, result) = if outcome.completed && autonomous_owner {
+        (0, 0)
+    } else if outcome.completed {
         // Proof-of-wiring: count each serviced dispatch by kind.
         match ch.caps.kind {
             ReqKind::Irp => HARNESS_IRP_DISPATCHES.fetch_add(1, Ordering::Relaxed),
@@ -7764,7 +7848,7 @@ unsafe fn pump_result_from_outcome(
     };
     PumpResult {
         dispatch_return: None,
-        dispatch_return_receipt: if outcome.completed && ch.caps.kind == ReqKind::Syscall {
+        dispatch_return_receipt: if outcome.completed && !autonomous_owner && ch.caps.kind == ReqKind::Syscall {
             let address = ch.shared_va + crate::win32k_subsystem::SH_DISPATCH_RETURN;
             Some(nt_user_callback::DispatchReturnReceipt::from_words([
                 core::ptr::read_volatile(address as *const u64),

@@ -45,6 +45,7 @@ impl Sources {
             let peer = NATIVE_PEERS.iter().find(|peer| peer.source == source).ok_or(Error::Source)?;
             assert!(verify(peer.physical));
             SOURCE_FINISHED = true;
+            FINISHED_SOURCE = Some(source);
         }
         Ok(())
     }
@@ -54,6 +55,7 @@ static mut OWNER: Option<Owner> = None;
 static mut NATIVE_PEERS: Vec<NativePeer> = Vec::new();
 static mut SOURCES: Sources = Sources;
 static mut SOURCE_FINISHED: bool = false;
+static mut FINISHED_SOURCE: Option<u64> = None;
 static mut FAIL_QUERY: bool = false;
 static mut FAIL_HEAP: bool = false;
 static mut STOP_EFFECTS: usize = 0;
@@ -64,10 +66,10 @@ unsafe fn owner() -> &'static mut Owner { OWNER.as_mut().unwrap() }
 unsafe fn lanes() -> &'static mut Lanes { &mut *core::ptr::addr_of_mut!(COMPONENT_SUSPENSIONS) }
 unsafe fn running_lane() -> Option<LaneHandle> { lanes().running() }
 unsafe fn receive_child_pending() -> bool { false }
-unsafe fn autonomous_root_execution_clear() -> bool { !lanes().execution_busy() }
+unsafe fn autonomous_root_execution_clear() -> bool { !lanes().execution_busy() && !nested::any_retained_parent() }
 unsafe fn resolve(route: PeerRoute, retiring: bool) -> Option<u64> {
     NATIVE_PEERS.iter().find(|peer| peer.route == Some(route)
-        && (!peer.quarantined || retiring) && !SOURCE_FINISHED).map(|peer| peer.physical.tcb)
+        && (!peer.quarantined || retiring) && FINISHED_SOURCE != Some(peer.source)).map(|peer| peer.physical.tcb)
 }
 unsafe fn physical_source(route: PeerRoute) -> Result<PhysicalSource, Error> {
     resolve(route, false).ok_or(Error::PhysicalIdentity)?;
@@ -104,7 +106,45 @@ fn cnode_delete_recycle_r(_: u64) -> u64 { 0 }
 mod allocator { pub fn enter_durable() {} }
 mod ipc_message { pub struct SavedMessageBuffer; impl SavedMessageBuffer { pub fn capture() -> Self { Self } } }
 mod executor { pub fn root_scheduling_witness() -> Option<()> { Some(()) } }
-mod nested { pub fn any_retained_parent() -> bool { false } }
+mod nested {
+    use super::*;
+    // The real canonical nested scope is retained; a physical parent hold is
+    // modeled at this fixture boundary. The runtime's identity and leaf checks
+    // still exercise the actual component-suspension scope state.
+    static mut HELD: Option<NestedExecutionScope> = None;
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct NestedRestoreTicket { identity: NestedExecutionIdentity, generation: u64 }
+    impl NestedRestoreTicket {
+        pub fn identity(self) -> NestedExecutionIdentity { self.identity }
+        pub fn foreign(self) -> Self { Self { generation: self.generation + 1, ..self } }
+    }
+    pub unsafe fn reset() { HELD = None; }
+    pub unsafe fn park(route: PeerRoute) -> NestedRestoreTicket {
+        let dispatch = dispatch(route).unwrap();
+        let root = owner();
+        let scope = root.receiver.as_mut().unwrap().suspend_for_nested_execution(
+            route, dispatch, lanes(), root.peers.as_ref().unwrap(),
+            |_, _| Ok::<_, u8>(ReplyBindingObservation::BoundToTarget)).unwrap();
+        let ticket = NestedRestoreTicket { identity: scope.identity(), generation: 1 };
+        HELD = Some(scope); ticket
+    }
+    pub unsafe fn restore(ticket: NestedRestoreTicket) {
+        assert!(held_autonomous_parent(ticket));
+        let mut scope = HELD.take().unwrap();
+        let root = owner();
+        root.receiver.as_mut().unwrap().resume_nested_execution(&mut scope, lanes(), root.peers.as_ref().unwrap(),
+            |_, _| Ok::<_, u8>(ReplyBindingObservation::BoundToTarget)).unwrap();
+    }
+    pub unsafe fn any_retained_parent() -> bool { HELD.is_some() }
+    pub unsafe fn retained_autonomous_parent(ticket: NestedRestoreTicket) -> bool {
+        HELD.as_ref().is_some_and(|scope| ticket.generation == 1 && scope.identity() == ticket.identity
+            && lanes().nested_restore_census(scope).scope_current)
+    }
+    pub unsafe fn held_autonomous_parent(ticket: NestedRestoreTicket) -> bool {
+        retained_autonomous_parent(ticket) && HELD.as_ref().is_some_and(|scope|
+            lanes().nested_restore_census(scope).newest_nested_execution.is_none())
+    }
+}
 mod writable_fs { pub mod volume_owner { pub fn owns_volume() -> bool { false } } }
 mod service_sec_image {
     pub struct Parked { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
@@ -153,7 +193,7 @@ unsafe fn scenario(endpoint: u64, executor: u64) -> (PeerRoute, PhysicalSource) 
     receiver.resolve(IngressReceiveDisposition::Call).ok().unwrap();
     receiver.retain(lanes(), ComponentIngress::new(endpoint, 41).unwrap(), &mut peers,
         route.badge(), |_, _| Ok::<_, u8>(ReplyBindingObservation::BoundToTarget)).ok().unwrap();
-    let mut pool = IngressReplyPool::new(endpoint, 2).unwrap();
+    let mut pool = IngressReplyPool::new(endpoint, 8).unwrap();
     pool.admit(&mut receiver, route, lanes(), &peers, 7, 8, |_, reply|
         Ok::<_, u8>(if reply == 33 { ReplyBindingObservation::Free } else { ReplyBindingObservation::BoundToTarget }))
         .unwrap();
@@ -162,9 +202,78 @@ unsafe fn scenario(endpoint: u64, executor: u64) -> (PeerRoute, PhysicalSource) 
     let source = PhysicalSource { tcb: executor, kind: PhysicalSourceKind::SystemThread { handle: executor } };
     NATIVE_PEERS = vec![NativePeer { route: Some(route), physical: source, quarantined: false,
         source: executor, verify: |_| true }];
-    SOURCE_FINISHED = false; FAIL_QUERY = false; FAIL_HEAP = false;
+    SOURCE_FINISHED = false; FINISHED_SOURCE = None; FAIL_QUERY = false; FAIL_HEAP = false; nested::reset();
     STOP_EFFECTS = 0; RETRY_CALLS = 0; NOW.store(0, Ordering::Relaxed);
     (route, source)
+}
+
+unsafe fn held_child(endpoint: u64, executor: u64) -> (PeerRoute, PhysicalSource) {
+    let root = owner();
+    let peers = root.peers.as_mut().unwrap();
+    let binding = LaneBinding { executor_id: executor, receive_endpoint: endpoint, reply_object: 35 };
+    let (_, registration) = lanes().allocate_shared_staged(peers, 9, 10, binding).unwrap();
+    let mut installation = PeerInstallation::new(registration, 45).ok().unwrap();
+    installation.install(|_, _| Ok::<_, u8>(())).unwrap();
+    let route = installation.publish(peers, 9, 10, lanes()).unwrap();
+    installation.export(peers, 9, 10, lanes(), PeerCapabilityDestination { cnode: 56, slot: 6 },
+        |_, _| Ok::<_, u8>(())).unwrap();
+    installation.bind_space(67, |_| Ok::<_, u8>(())).unwrap();
+    let space = installation.space_binding().unwrap();
+    installation.start_autonomous(peers, 9, 10, lanes(), binding, space,
+        |_, _| Ok::<_, u8>(ReplyBindingObservation::Free), |_| Ok::<_, u8>(())).unwrap();
+    let receiver = root.receiver.as_mut().unwrap();
+    receiver.begin_receive(lanes()).unwrap();
+    receiver.capture(200).ok().unwrap();
+    receiver.resolve(IngressReceiveDisposition::Call).ok().unwrap();
+    receiver.retain(lanes(), ComponentIngress::new(endpoint, 42).unwrap(), peers,
+        route.badge(), |_, _| Ok::<_, u8>(ReplyBindingObservation::BoundToTarget)).ok().unwrap();
+    root.replacements.as_mut().unwrap().admit(receiver, route, lanes(), peers, 9, 10, |_, reply|
+        Ok::<_, u8>(if reply == 35 { ReplyBindingObservation::Free } else { ReplyBindingObservation::BoundToTarget }))
+        .unwrap();
+    root.installations.push(installation);
+    let source = PhysicalSource { tcb: executor, kind: PhysicalSourceKind::SystemThread { handle: executor } };
+    NATIVE_PEERS.push(NativePeer { route: Some(route), physical: source, quarantined: false,
+        source: executor, verify: |_| true });
+    (route, source)
+}
+
+/// Runs after the root cases in the same serialized global-owner fixture.
+unsafe fn held_retry_never_becomes_ordinary_root_work() {
+    let (parent_route, _) = scenario(24, 13);
+    let ticket = nested::park(parent_route);
+    let (child, source) = held_child(24, 14);
+    let dispatch = dispatch(child).unwrap();
+    let reply = current_reply(child).unwrap();
+    assert!(retirement::prepare_root_autonomous_retirement(child, source, 10).is_err());
+    assert!(retirement::prepare_held_autonomous_retirement(child, source, 10, ticket.foreign()).is_err());
+    let key = retirement::prepare_held_autonomous_retirement(child, source, 10, ticket).unwrap();
+    quarantine(child).unwrap();
+    retirement::note_autonomous_service_cancelled(child, 10);
+    FAIL_QUERY = true;
+    assert_eq!(retirement::retire_held_autonomous_transport(key), Err(Error::Retirement));
+    assert!(retirement::contain_held_autonomous_retirement(key, ticket));
+    assert!(nested::held_autonomous_parent(ticket));
+    assert_eq!(lanes().phase(dispatch.lane()), Ok(LanePhase::Quarantined));
+    assert_eq!(owner().receiver.as_ref().unwrap().stored_reply_acknowledged(child, dispatch, reply), Ok(false));
+    assert_eq!(retirement::autonomous_retirement_next_deadline(), None);
+    assert!(!retirement::root_autonomous_transport_stopped(child, 10, source));
+    assert_eq!(retirement::retire(child), Err(Error::Retirement));
+    assert_eq!(retirement::held_autonomous_retirement_next_deadline(key, ticket.foreign()), None);
+    let due = retirement::held_autonomous_retirement_next_deadline(key, ticket).unwrap();
+    assert!(!retirement::held_autonomous_retirement_due(key, ticket));
+    assert_eq!(retirement::retire_held_autonomous_transport(key), Err(Error::Retirement));
+    NOW.store(due, Ordering::Relaxed);
+    assert!(retirement::held_autonomous_retirement_due(key, ticket));
+    assert!(!retirement::autonomous_retirement_due());
+    assert_eq!(retirement::redrive_autonomous_retirements(), 0);
+    assert_eq!(retirement::retire(child), Err(Error::Retirement));
+    FAIL_QUERY = false;
+    assert_eq!(retirement::retire_held_autonomous_transport(key), Ok(()));
+    assert!(!retirement::finish_held_autonomous_retry(key, ticket, Some(true)));
+    assert_eq!((STOP_EFFECTS, RETRY_CALLS), (1, 0));
+    assert!(nested::held_autonomous_parent(ticket), "transport retirement does not restore the parent");
+    nested::restore(ticket);
+    assert_eq!(lanes().running(), Some(parent_route.identity().lane));
 }
 
 #[test]
@@ -225,5 +334,6 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         assert!(!retirement::autonomous_retirement_due());
         assert_eq!(retirement::redrive_autonomous_retirements(), 0);
         assert_eq!((STOP_EFFECTS, RETRY_CALLS), (1, 0));
+        held_retry_never_becomes_ordinary_root_work();
     }
 }

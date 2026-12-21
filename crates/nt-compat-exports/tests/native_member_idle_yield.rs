@@ -104,7 +104,7 @@ fn one_progress_pass_runs_on_the_pump_off_members_and_on_roots_callback_park() {
         "redrive_nested_hosted_file_work()",
         "resume_acknowledged_retained_services()",
         "next_autonomous()",
-        "service_autonomous(",
+        "service_autonomous_scoped(",
         "arm_nested_registry_retry_before_receive()",
     ] {
         assert_eq!(receive.matches(step).count(), 1, "`{step}` has one gated site");

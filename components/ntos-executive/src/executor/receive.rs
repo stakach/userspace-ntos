@@ -46,11 +46,117 @@ fn settle(
             exit.record(b"ingress-retained");
             ControlFlow::Break(Turn::Exit)
         }
+        crate::executive_ingress::ReceiveOutcome::AutonomousRootRetained(ticket) => {
+            if ingress.autonomous_root_continuation.is_some() {
+                exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                exit.record(b"autonomous-root-duplicate");
+                return ControlFlow::Break(Turn::Exit);
+            }
+            ingress.autonomous_root_continuation = Some(RootAutonomousContinuation {
+                ticket, selector: unsafe { crate::root_reply_park::observe_root_selector() },
+            });
+            ControlFlow::Break(Turn::Next)
+        }
         // The exact contained autonomous owner returns to a no-message maintenance turn.
         crate::executive_ingress::ReceiveOutcome::AutonomousContained =>
             ControlFlow::Break(Turn::Rescan),
         // A parked turn's poll found nothing: its next turn is a selection pass alone.
         crate::executive_ingress::ReceiveOutcome::Empty => ControlFlow::Break(Turn::Rescan),
+    }
+}
+
+/// The root takes only its own exact parentless autonomous chain on this dedicated turn.
+#[derive(Clone, Copy)]
+pub(super) struct RootAutonomousContinuation {
+    ticket: crate::spawn_hosts::AutonomousContinuationTicket,
+    selector: crate::root_reply_park::RootSelectorObservation,
+}
+
+/// No Call or unrelated provider work is admitted while a chain holds the root. A timer
+/// notification may wake its next exact leaf; source uncertainty stays fenced in its owner.
+pub(super) unsafe fn drive_root_autonomous_continuation(lp: &mut LoopState<'_>) -> Turn {
+    use crate::spawn_hosts::{self, AutonomousRootContinuationProgress as Progress};
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let Some(owner) = lp.ingress.autonomous_root_continuation else { return Turn::Exit; };
+    let stop = |exit: &mut LoopExit, reason: &'static [u8]| {
+        exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+        exit.stop_ssn = 0;
+        exit.record(reason);
+        Turn::Exit
+    };
+    let exact_root = || {
+        let parked = parked_turn_snapshot();
+        crate::executor::root_scheduling_witness().is_some()
+            && crate::root_reply_park::observe_root_selector() == owner.selector
+            && !runtime::receive_child_pending()
+            && !crate::writable_fs::volume_owner::owns_volume()
+            && !parked.add_device_exclusive && !parked.queued_callback_exclusive
+            && held_settlement_owner().is_none()
+    };
+    if !exact_root() || !spawn_hosts::autonomous_root_continuation_current(owner.ticket) {
+        return stop(&mut lp.exit, b"autonomous-root-owner");
+    }
+    let before = monotonic_time_100ns();
+    let progress = {
+        let _message = crate::ipc_message::SavedMessageBuffer::capture();
+        spawn_hosts::redrive_autonomous_root(owner.ticket)
+    };
+    if !exact_root() {
+        return stop(&mut lp.exit, b"autonomous-root-selector-changed");
+    }
+    match progress {
+        Progress::Settled => {
+            if !crate::executive_ingress::ordinary_autonomous_retirement_scope() {
+                return stop(&mut lp.exit, b"autonomous-root-settlement-retained");
+            }
+            lp.ingress.autonomous_root_continuation = None;
+            // There was no received event during this turn. Do not re-admit lp.msg or
+            // resend its previous Reply: take the next real message through the normal gate.
+            let fault_ep = lp.ingress.fault_ep;
+            match receive(&mut lp.ingress, &mut *lp.handler, &mut lp.exit, fault_ep,
+                || crate::executor::local().reply_main_slot.load(Ordering::Relaxed))
+            {
+                ControlFlow::Continue(received) => {
+                    (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
+                    Turn::Next
+                }
+                ControlFlow::Break(turn) => turn,
+            }
+        }
+        Progress::Progressed => Turn::Next,
+        Progress::Fenced => stop(&mut lp.exit, b"autonomous-root-retirement-fenced"),
+        Progress::Pending => {
+            if !spawn_hosts::autonomous_root_continuation_wait_permitted(owner.ticket) {
+                return stop(&mut lp.exit, b"autonomous-root-execution-not-excluded");
+            }
+            let Some(deadline) = spawn_hosts::autonomous_continuation_next_deadline_for_root(owner.ticket)
+            else { return stop(&mut lp.exit, b"autonomous-root-retry-unavailable"); };
+            // A due, unchanged attempt may not spin. A finite deadline that elapsed
+            // while taking the observations can be reconsidered on the next exact turn.
+            if deadline <= before {
+                return stop(&mut lp.exit, b"autonomous-root-retry-stationary");
+            }
+            if deadline <= monotonic_time_100ns() { return Turn::Next; }
+            if !delay_timer_program(deadline, DELAY_TIMER_SOURCE_AUTONOMOUS_CONTINUATION) {
+                return stop(&mut lp.exit, b"autonomous-root-retry-timer");
+            }
+            let Ok(badge) = receive_parked_receive_restore_notification() else {
+                return stop(&mut lp.exit, b"autonomous-root-notification");
+            };
+            if badge == COMPOSITE_SEND_ERROR_BADGE
+                || (!badge_has_delay_timer(badge) && hosted_irq_lines_from_badge(badge) == 0)
+            {
+                return stop(&mut lp.exit, b"autonomous-root-notification-invalid");
+            }
+            let _ = driver_launch::latch_hosted_irq_badge(badge);
+            if badge_has_delay_timer(badge) {
+                if ack_parked_autonomous_continuation_timer().is_err() {
+                    return stop(&mut lp.exit, b"autonomous-root-timer-ack");
+                }
+                DELAY_TIMER_TICKS_PENDING.fetch_add(1, Ordering::AcqRel);
+            }
+            Turn::Next
+        }
     }
 }
 

@@ -846,7 +846,7 @@ unsafe fn retained_root_restore_exact(
     {
         return None;
     }
-    pump.ready_scheduler_restore()
+    pump.retained_scheduler_restore()
 }
 
 /// Where the runtime root could block, let this real File owner deposit its already-entered

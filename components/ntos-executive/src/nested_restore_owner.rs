@@ -393,12 +393,25 @@ pub(crate) unsafe fn retry_unparked_root(
     park_root(ticket, park).is_ok()
 }
 
+/// A ServiceAwait whose exact child is not due belongs to the autonomous owner deadline,
+/// not another generic nested-restore poll. All other rows retain their existing due policy.
+unsafe fn autonomous_restore_waiting(row: &Row) -> bool {
+    row.frame.phase() == NestedRestorePhase::Retained
+        && row.frame.continuation_ref(row.frame.key()).ok()
+            .and_then(|pending| pending.snapshot.pump.nested_restore_yield)
+            .is_some_and(|ticket| {
+                crate::spawn_hosts::autonomous_continuation_parent_current(ticket)
+                    && !crate::spawn_hosts::autonomous_continuation_parent_due(ticket)
+            })
+}
+
 /// Read-only selection. A quarantined parent retains both Replies but is never retried.
 pub(crate) unsafe fn next_retry() -> Option<NestedRestoreOwnerTicket> {
     let now = monotonic_time_100ns();
     (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, row)| {
         let row = row.as_ref()?;
         (row.root_parked && row.due_at <= now && !row.gui_copyout_in_flight
+            && !autonomous_restore_waiting(row)
             && row.callback_failure.is_none()
             && (!row.result_entered || row.result.is_some())
             && (row.frame.phase() != NestedRestorePhase::Receiving
@@ -492,6 +505,7 @@ pub(crate) unsafe fn trace_running_lane_owner(
 pub(crate) unsafe fn next_deadline() -> Option<u64> {
     (&*core::ptr::addr_of!(ROWS)).iter().flatten()
         .filter(|row| row.root_parked && !row.gui_copyout_in_flight
+            && !autonomous_restore_waiting(row)
             && row.callback_failure.is_none()
             && (!row.result_entered || row.result.is_some())
             && (row.frame.phase() != NestedRestorePhase::Receiving

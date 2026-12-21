@@ -311,9 +311,14 @@ unsafe fn drive_kernel_job(
         crate::mutable_hive_mutation_work::redrive_nested();
         if ingress::resume_acknowledged_retained_services()
             .map_err(|_| nt_process::STATUS_UNSUCCESSFUL)? { continue; }
-        if !crate::writable_fs::volume_owner::owns_volume()
-            && ingress::service_autonomous().map_err(|_| nt_process::STATUS_UNSUCCESSFUL)?
-        { continue; }
+        if !crate::writable_fs::volume_owner::owns_volume() {
+            use crate::executive_ingress::AutonomousServiceProgress as Progress;
+            match ingress::service_autonomous().map_err(|_| nt_process::STATUS_UNSUCCESSFUL)? {
+                Progress::Progressed => continue,
+                Progress::Idle => {}
+                _ => return Err(nt_process::STATUS_UNSUCCESSFUL),
+            }
+        }
         // Re-evaluate actual ready work after IRQ/autonomous effects, then sleep on the root
         // receiver with a fresh Free Reply. Never receive on or retransmit the parked job.
         component_resume::run_outer(handler);
