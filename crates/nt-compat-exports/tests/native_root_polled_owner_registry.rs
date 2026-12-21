@@ -357,12 +357,7 @@ fn root_wakes_once_and_runs_only_at_an_eligible_outer_boundary() { unsafe {
 /// this continuation's readiness; the existing Receive-parent ACK has a different owner.
 #[test]
 fn parked_autonomous_notification_acknowledges_only_its_continuation() {
-    let ack = if MAIN.contains("unsafe fn ack_parked_autonomous_continuation_timer(") {
-        body_of(MAIN, "unsafe fn ack_parked_autonomous_continuation_timer(").to_owned()
-    } else {
-        body_of(MAIN, "unsafe fn ack_parked_receive_restore_retry_timer(")
-            .replacen("ack_parked_receive_restore_retry_timer", "ack_parked_autonomous_continuation_timer", 1)
-    };
+    let ack = body_of(MAIN, "unsafe fn ack_parked_autonomous_continuation_timer(");
     let retry = include_str!("../../nt-time/src/deferred_work.rs");
     let retry = &retry[..retry.find("/// Diagnostic cohort only;").unwrap()];
     let fixture = format!("{CONTINUATION_ACK_SUPPORT}\nmod nt_time {{ {retry} }}\n{ack}\n{CONTINUATION_ACK_CASE}");

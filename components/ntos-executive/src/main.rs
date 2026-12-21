@@ -18347,6 +18347,18 @@ unsafe fn ack_parked_receive_restore_retry_timer() -> Result<(), nt_status::NtSt
     delay_timer_ack_irq()
 }
 
+/// A held autonomous continuation owns this notification. Acknowledge the physical
+/// one-shot before announcing due work; the unrelated Receive-parent owner stays held.
+unsafe fn ack_parked_autonomous_continuation_timer() -> Result<(), nt_status::NtStatus> {
+    let _delivery = TIMER_DELIVERY_GATE.try_enter()
+        .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
+    LAST_REARM_AUTHORITY.invalidate();
+    TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
+    delay_timer_ack_irq()?;
+    let _ = spawn_hosts::autonomous_continuation_wake_due(monotonic_time_100ns());
+    Ok(())
+}
+
 /// The notification cap has no hosted endpoint Calls or physical Reply to admit.
 unsafe fn receive_parked_receive_restore_notification()
     -> Result<u64, nt_status::NtStatus>
