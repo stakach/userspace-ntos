@@ -330,11 +330,30 @@ pub(super) fn object_waiter_park(
 pub(super) fn object_waiter_next_after_sequence(
     sequence: u64,
 ) -> Option<(ObjectWaiterIdentity, ObjectWaiterRecord)> {
+    object_waiter_next_after_sequence_matching(sequence, |_| true)
+}
+
+/// Copy the next exact Event candidate before probing readiness. Mixed wait sets can
+/// invoke other object owners, so readiness must run outside the table borrow.
+pub(super) fn object_waiter_next_event_candidate_after_sequence(
+    sequence: u64,
+    target: WaitObject,
+) -> Option<(ObjectWaiterIdentity, ObjectWaiterRecord)> {
+    object_waiter_next_after_sequence_matching(sequence, |record| {
+        record.objects.get(..record.count as usize)
+            .is_some_and(|objects| objects.contains(&target))
+    })
+}
+
+fn object_waiter_next_after_sequence_matching(
+    sequence: u64,
+    matches: impl Fn(&ObjectWaiterRecord) -> bool,
+) -> Option<(ObjectWaiterIdentity, ObjectWaiterRecord)> {
     unsafe {
-        (&*core::ptr::addr_of!(OBJECT_WAITERS))
-            .iter()
-            .filter(|(identity, _)| !(&*core::ptr::addr_of!(OBJECT_WAITERS)).is_claimed(*identity))
-            .filter(|(_, record)| record.sequence > sequence)
+        let table = &*core::ptr::addr_of!(OBJECT_WAITERS);
+        table.iter()
+            .filter(|(identity, _)| !table.is_claimed(*identity))
+            .filter(|(_, record)| record.sequence > sequence && matches(record))
             .min_by_key(|(_, record)| record.sequence)
             .map(|(identity, record)| (identity, *record))
     }

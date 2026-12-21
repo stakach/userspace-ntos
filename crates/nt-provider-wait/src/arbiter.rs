@@ -439,10 +439,11 @@ impl<L: Copy> ProviderDispatcherWaitArbiter<L> {
         self.waiters
             .iter()
             .enumerate()
+            .filter(|(_, waiter)| waiter.objects.contains(&object))
             .filter_map(|(slot, waiter)| {
                 let selected = Self::ready_selection(backend, waiter.wait_type, &waiter.leases)?;
                 let consumes = match waiter.wait_type {
-                    ProviderWaitType::All => waiter.objects.contains(&object),
+                    ProviderWaitType::All => true,
                     ProviderWaitType::Any => waiter.objects[selected] == object,
                 };
                 consumes.then_some((slot, selected, waiter.admission_sequence))

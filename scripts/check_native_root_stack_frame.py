@@ -135,6 +135,9 @@ SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::driver_launch::hosted_backend_pumps::ordinary_start_fences",
     "ntos_executive::service_sec_image::loop_receive::parked_receive_blocks",
     "ntos_executive::hosted_pnp_start::try_publish_hosted_video_route",
+    "ntos_executive::object_waiter_oldest_event_consumer_sequence",
+    "ntos_executive::object_waiter_ready_selection",
+    "<nt_provider_wait::arbiter::ProviderDispatcherWaitArbiter<nt_user_host::provider_dispatcher_backend::ProviderDispatcherLease>>::oldest_event_consumer::<ntos_executive::ExecNtHandler>",
 )
 # A prologue is the first instructions of a function; later stack adjustments are not frames.
 PROLOGUE_LINES = 40
