@@ -46,6 +46,7 @@ fn confirmed_registry_retirement_retains_no_effect_refusals_without_panicking() 
     for marker in ["pub(crate) struct RegistryPublicationDispatch {",
         "struct Pending {", "unsafe fn pending_index(",
         "pub(crate) unsafe fn abort_driver_registry_publication(",
+        "unsafe fn abort_pending_publication(",
         "pub(crate) unsafe fn retire_confirmed_dispatches("] {
         fixture.push_str(item(DRIVER, marker));
         fixture.push('\n');
@@ -72,14 +73,23 @@ fn confirmed_registry_retirement_retains_no_effect_refusals_without_panicking() 
 const SUPPORT: &str = r#"
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Route(u64);
+impl Route { fn badge(self)->u64{self.0} }
 const RETIRED:Route=Route(71);
 const FOREIGN:Route=Route(72);
 type NativeHandleCaller=u64;
 mod nt_component_suspension {
-    pub type LaneDispatchIdentity=u64;
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub struct LaneDispatchIdentity(pub u64);
+    impl LaneDispatchIdentity { pub fn epoch(self)->u64{self.0} }
     pub mod peer_registry { pub type PeerRoute=crate::Route; }
 }
 const STATUS_INVALID_HANDLE:i32=0xc0000008u32 as i32;
+mod nt_process { pub const STATUS_INVALID_HANDLE:u32=super::STATUS_INVALID_HANDLE as u32; }
+mod serial_records {
+    pub fn print_exact_line(args:core::fmt::Arguments<'_>){
+        unsafe{crate::REFUSAL_RECEIPTS.push(args.to_string());}
+    }
+}
 
 // Controlled canonical PM effect boundary. REAL_PM_REFUSAL is obtained from
 // the separately exercised actual manager, including its unchanged ownership.
@@ -100,14 +110,24 @@ impl RegistryKeyHandlePublication {
 static mut PENDING:Vec<Option<Pending>>=Vec::new();
 static mut ATTEMPTS:Vec<u64>=Vec::new();
 static mut RELEASED:Vec<u32>=Vec::new();
+static mut REFUSAL_RECEIPTS:Vec<String>=Vec::new();
+static mut REENTER_RELEASE:bool=false;
 unsafe fn with_provider_process_manager<R>(f:impl FnOnce(&mut ())->Result<R,u32>)->Result<R,u32>{f(&mut ())}
-unsafe fn release_target(target:u32){RELEASED.push(target);}
+unsafe fn release_target(target:u32){
+    RELEASED.push(target);
+    if REENTER_RELEASE {
+        REENTER_RELEASE=false;
+        assert!(PENDING[0].is_none(),"target release follows exact slot removal");
+        PENDING[0]=pending(FOREIGN,201,21,101,0x88,151,false);
+        PENDING.push(pending(FOREIGN,202,22,102,0x89,152,false));
+    }
+}
 fn pending(route:Route,dispatch:u64,caller:u64,id:u64,value:u64,target:u32,refuse:bool)->Option<Pending>{
-    Some(Pending{dispatch:RegistryPublicationDispatch{route,dispatch},caller,
+    Some(Pending{dispatch:RegistryPublicationDispatch{route,dispatch:nt_component_suspension::LaneDispatchIdentity(dispatch)},caller,
         publication:RegistryKeyHandlePublication{identity:id,value,target:Some(target),refuse}})
 }
 unsafe fn reset(rows:Vec<Option<Pending>>){
-    PENDING=rows;ATTEMPTS.clear();RELEASED.clear();
+    PENDING=rows;ATTEMPTS.clear();RELEASED.clear();REFUSAL_RECEIPTS.clear();REENTER_RELEASE=false;
 }
 unsafe fn remaining(index:usize)->Option<(u64,u32)>{
     PENDING[index].as_ref().and_then(|row|row.publication.target.map(|target|(row.publication.identity,target)))
@@ -129,6 +149,7 @@ fn refused_owner_does_not_panic_or_starve_another_exact_retired_row(){unsafe{
     assert_eq!(remaining(1),Some((2,52)));
     assert_eq!(remaining(2),None);
     assert_eq!(RELEASED.as_slice(),&[53]);
+    assert!(REFUSAL_RECEIPTS.iter().any(|line|line.contains("route=71 epoch=101 value=0x44 slot=0 status=")));
 }}
 #[test]
 fn stale_numeric_selector_cannot_replace_the_exact_later_publication_row(){unsafe{
@@ -174,10 +195,24 @@ fn successful_exact_rows_retire_and_foreign_route_remains_untouched(){unsafe{
 #[test]
 fn canonical_abort_refusal_keeps_the_bound_owner_before_retirement_policy(){unsafe{
     reset(vec![pending(RETIRED,101,11,1,0x44,51,true)]);
-    let dispatch=RegistryPublicationDispatch{route:RETIRED,dispatch:101};
+    let dispatch=RegistryPublicationDispatch{route:RETIRED,dispatch:nt_component_suspension::LaneDispatchIdentity(101)};
     assert_eq!(abort_driver_registry_publication(dispatch,11,0x44),Err(REAL_PM_REFUSAL as i32));
     assert_eq!(ATTEMPTS.as_slice(),&[1]);
     assert_eq!(remaining(0),Some((1,51)));
     assert!(RELEASED.is_empty());
+}}
+#[test]
+fn target_release_can_reenter_without_borrowing_or_adopting_foreign_slots(){unsafe{
+    reset(vec![
+        pending(RETIRED,101,11,1,0x44,51,false),
+        pending(RETIRED,102,11,2,0x48,52,false),
+    ]);
+    REENTER_RELEASE=true;
+    retire_confirmed_dispatches(RETIRED);
+    assert_eq!(ATTEMPTS.as_slice(),&[1,2]);
+    assert_eq!(RELEASED.as_slice(),&[51,52]);
+    assert_eq!(remaining(0),Some((101,151)));
+    assert_eq!(remaining(1),None);
+    assert_eq!(remaining(2),Some((102,152)));
 }}
 "#;
