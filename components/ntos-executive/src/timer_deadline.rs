@@ -51,7 +51,7 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
 }
 
 /// How many owners the registry holds.
-pub(super) const OWNER_COUNT: usize = 69;
+pub(super) const OWNER_COUNT: usize = 70;
 
 /// The one registry of root-polled owners (#656): each owner's next deadline at this snapshot
 /// and the timer source it arms. The idle receive and every parked receive arm from it, so an
@@ -119,6 +119,10 @@ pub(super) unsafe fn owners(
         (
             spawn_hosts::shared_ingress::owner::runtime::autonomous_retirement_next_deadline(),
             DELAY_TIMER_SOURCE_AUTONOMOUS_RETIREMENT,
+        ),
+        (
+            spawn_hosts::autonomous_continuation_next_deadline(),
+            DELAY_TIMER_SOURCE_AUTONOMOUS_CONTINUATION,
         ),
         (
             win32k_glue::win32k_startup_restore_next_deadline(),
