@@ -3929,7 +3929,8 @@ fn hosted_display_service_registry_path(service_name: &str) -> Option<Vec<u8>> {
 
 // Observation only: periodic census can run inside the native video callback, so it reads
 // atomics instead of the mutable start batch or video route state. Stage 1 entered, 2 provider
-// present, 3 VideoPort initialized, 4 route and registry path ready, 5 publish returned.
+// present, 3 VideoPort initialized, 4 route and registry path ready, 5 publish returned,
+// 6 fresh CREATE deferred from a nested-only owner.
 static VIDEO_ROUTE_ENTRIES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static VIDEO_ROUTE_EXITS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static VIDEO_ROUTE_DEVICE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -3982,6 +3983,13 @@ unsafe fn try_publish_hosted_video_route(
         let progress = crate::video_device::resume_hosted_video_device_route(device_id);
         record_video_route_publication(progress, device_id, service_name, instance_id, report);
         return progress;
+    }
+    // A new CREATE may park on a registry persistence wait. Leave it with the
+    // exact deferred video owner before any provider or projection effects if
+    // this invocation would lose its ordinary root parked-dispatch capability.
+    if !driver_launch::hosted_video_create_root_ready() {
+        VIDEO_ROUTE_STAGE.store(6, core::sync::atomic::Ordering::Release);
+        return crate::video_device::VideoPublicationProgress::Pending;
     }
     if crate::current_win32k_provider_domain().is_none() {
         return crate::video_device::VideoPublicationProgress::Failed;

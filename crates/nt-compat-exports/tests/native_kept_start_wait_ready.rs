@@ -33,6 +33,12 @@ fn exact_kept_start_acknowledged_wait_can_wake_an_ordinary_root_pass() {
     for (source, signature) in [
         (ROOT, "pub(crate) unsafe fn root_work_ready_now("),
         (LEDGER, "pub(crate) unsafe fn service_wait_resume_ready_exact("),
+        (BACKEND, "unsafe fn backend_resume_scope_available("),
+        (BACKEND, "unsafe fn ordinary_start_fences("),
+        (BACKEND, "pub(super) unsafe fn ready_start_receive_identity("),
+        (DRIVER, "pub(crate) unsafe fn kept_start_receive_ready_identity("),
+        (LEDGER, "pub(crate) unsafe fn acknowledged_service_wait_identity("),
+        (SCHED, "unsafe fn entry_file_wait_current("),
         (BACKEND, "pub(super) unsafe fn redrive()"),
         (BACKEND, "unsafe fn resume_claimed_backend("),
     ] {
@@ -42,7 +48,7 @@ fn exact_kept_start_acknowledged_wait_can_wake_an_ordinary_root_pass() {
     for (ty, source, signatures) in [
         ("PendingNestedAcknowledgedWait", SCHED.split("impl PendingNestedAcknowledgedWait {").nth(1).unwrap(),
             &["fn ready("][..]),
-        ("HostedPumpRestore", SCHED, &["pub(super) fn nested_wait_identity(", "pub(crate) fn retryable_continuation("][..]),
+        ("HostedPumpRestore", SCHED, &["pub(super) fn nested_wait_identity(", "pub(super) unsafe fn ready_nested_acknowledged_wait(", "pub(crate) fn retryable_continuation("][..]),
         ("FileIrpPumpContinuation", DRIVER, &["pub(super) fn restore_retryable(", "pub(super) fn retry_without_new_child("][..]),
         ("Continuation", BACKEND, &["fn nested_wait_identity(", "fn retryable(", "unsafe fn resume(self, output:"][..]),
         ("ParkedTurns", TURNS, &["pub(super) unsafe fn receive_blocks("][..]),
@@ -77,52 +83,103 @@ use nt_driver_start::{ReadyNow,ParkedTurnWake,WakeEpochs};
 use nt_hosted_runtime::{KeptBackendPumps,BackendTicket,BackendCollect};
 use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-struct PhysicalIdentity { domain:u64, generation:u64, lane:u64, executor:u64 }
+struct LaneHandle { index:u32, generation:u64 }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+struct PhysicalIdentity { domain:u64, domain_generation:u64, lane:LaneHandle, executor:u64 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 pub(crate) struct PeerRoute { badge:u64, owner:PhysicalIdentity }
-impl PeerRoute { fn identity(self)->PhysicalIdentity { self.owner } fn badge(self)->u64{self.badge} }
-type LaneDispatchIdentity = u64;
+impl PeerRoute { fn identity(self)->PhysicalIdentity { self.owner } fn badge(self)->u64{self.badge}
+    fn endpoint(self)->u64{82545} }
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub(crate) struct LaneDispatchIdentity { lane:LaneHandle, epoch:u64 }
+impl LaneDispatchIdentity { fn epoch(self)->u64{self.epoch} }
+mod nt_component_suspension {
+    pub(crate) use crate::LaneDispatchIdentity;
+    #[derive(Clone,Copy,Debug,Eq,PartialEq)] pub enum LanePhase{Suspended}
+    pub mod peer_registry { pub(crate) use crate::PeerRoute; }
+}
 mod win32k_glue {
     use super::*;
     #[derive(Clone,Copy,Debug,Eq,PartialEq)]
-    pub struct ServiceWaitYield { pub route:PeerRoute, pub dispatch:u64, pub reply:u64, pub token:u64 }
+    pub struct ServiceWaitYield { pub route:PeerRoute, pub dispatch:LaneDispatchIdentity, pub reply:u64, pub token:u64 }
 }
 use win32k_glue::ServiceWaitYield;
-const ROUTE:PeerRoute = PeerRoute { badge:1152921504606846997, owner:PhysicalIdentity {domain:58,generation:59,lane:17,executor:220146} };
-const WAIT:ServiceWaitYield = ServiceWaitYield { route:ROUTE, dispatch:1849, reply:82768, token:144 };
+const ROUTE:PeerRoute = PeerRoute { badge:1152921504606846997, owner:PhysicalIdentity {
+    domain:58,domain_generation:59,lane:LaneHandle{index:17,generation:1},executor:220146} };
+const WAIT:ServiceWaitYield = ServiceWaitYield { route:ROUTE,
+    dispatch:LaneDispatchIdentity{lane:ROUTE.owner.lane,epoch:1849}, reply:82768, token:144 };
+const OTHER_ROUTE:PeerRoute = PeerRoute {badge:1152921504606846996,owner:PhysicalIdentity {
+    domain:55,domain_generation:56,lane:LaneHandle{index:16,generation:1},executor:212570}};
+const OTHER_WAIT:ServiceWaitYield = ServiceWaitYield {route:OTHER_ROUTE,
+    dispatch:LaneDispatchIdentity{lane:OTHER_ROUTE.owner.lane,epoch:1856},reply:82773,token:145};
 const IRP:u64 = 8796093022211;
+const OTHER_IRP:u64 = 8796093022212;
 #[derive(Clone,Copy,Debug,Eq,PartialEq)] enum WaitPhase { Parked, Acknowledged }
-struct WaitRow { route:PeerRoute, dispatch:u64, reply:u64, token:u64, phase:WaitPhase }
-static mut WAITS:Vec<WaitRow> = Vec::new();
+struct WaitRow { route:PeerRoute, dispatch:LaneDispatchIdentity, reply:u64, token:u64, phase:WaitPhase }
+impl WaitRow { fn new(wait:ServiceWaitYield)->Self{Self{route:wait.route,dispatch:wait.dispatch,
+    reply:wait.reply,token:wait.token,phase:WaitPhase::Acknowledged}} }
 #[derive(Clone,Copy)]
-struct Physical { route:PeerRoute, dispatch:u64, reply:u64, token:u64,
+struct Physical { route:PeerRoute, dispatch:LaneDispatchIdentity, reply:u64, token:u64,
     successor:Option<PeerRoute>, running:bool }
-static mut PHYSICAL:Physical = Physical {route:ROUTE,dispatch:WAIT.dispatch,reply:WAIT.reply,token:WAIT.token,successor:None,running:false};
+impl Physical {const fn new(wait:ServiceWaitYield)->Self{Self{route:wait.route,dispatch:wait.dispatch,
+    reply:wait.reply,token:wait.token,successor:None,running:false}}}
+static mut PHYSICAL:Physical = Physical::new(WAIT);
+static mut OTHER_PHYSICAL:Option<Physical>=None;
+static mut WAITS:Vec<WaitRow> = Vec::new();
 #[derive(Debug,Eq,PartialEq)] enum Error { Admission }
-fn dispatch(route:PeerRoute)->Result<u64,Error>{unsafe{
-    if PHYSICAL.route==route { Ok(PHYSICAL.dispatch) } else { Err(Error::Admission) }
+fn physical(route:PeerRoute)->Option<Physical>{unsafe{
+    if PHYSICAL.route==route {Some(PHYSICAL)} else {OTHER_PHYSICAL.filter(|row|row.route==route)}
 }}
-fn current_reply(route:PeerRoute)->Result<u64,Error>{unsafe{
-    if PHYSICAL.route==route { Ok(PHYSICAL.reply) } else { Err(Error::Admission) }
-}}
+pub(crate) fn dispatch(route:PeerRoute)->Result<LaneDispatchIdentity,Error>{physical(route).map(|row|row.dispatch).ok_or(Error::Admission)}
+pub(crate) fn current_reply(route:PeerRoute)->Result<u64,Error>{physical(route).map(|row|row.reply).ok_or(Error::Admission)}
 // Physical receiver/route/lane sinks. The exact ledger predicate selecting a held
 // successor is extracted unchanged; neither an arbitrary route nor stale Reply is ready.
-fn next_message(route:PeerRoute)->Result<Option<()>,Error>{unsafe{
-    if PHYSICAL.route!=route { return Err(Error::Admission); }
-    Ok((PHYSICAL.successor==Some(route)).then_some(()))
-}}
+fn next_message(route:PeerRoute)->Result<Option<()>,Error>{
+    Ok((physical(route).ok_or(Error::Admission)?.successor==Some(route)).then_some(()))
+}
 struct Lanes;
-impl Lanes { fn can_resume_external(&self,lane:u64,reply:u64,token:u64)->Result<bool,()>{unsafe{
-    Ok(!PHYSICAL.running && PHYSICAL.route.identity().lane==lane
-        && PHYSICAL.reply==reply && PHYSICAL.token==token)
+impl Lanes {
+    fn phase(&self,lane:LaneHandle)->Result<nt_component_suspension::LanePhase,()>{unsafe{
+        [Some(PHYSICAL),OTHER_PHYSICAL].into_iter().flatten().find(|row|row.route.identity().lane==lane)
+            .map(|_|nt_component_suspension::LanePhase::Suspended).ok_or(())
+    }}
+    fn external_top(&self,lane:LaneHandle)->Result<Option<u64>,()>{unsafe{
+        Ok([Some(PHYSICAL),OTHER_PHYSICAL].into_iter().flatten().find(|row|row.route.identity().lane==lane).map(|row|row.token))
+    }}
+    fn can_resume_external(&self,lane:LaneHandle,reply:u64,token:u64)->Result<bool,()>{unsafe{
+    Ok([Some(PHYSICAL),OTHER_PHYSICAL].into_iter().flatten().any(|row| !row.running
+        && row.route.identity().lane==lane && row.reply==reply && row.token==token))
 }} }
 fn lanes()->Lanes{Lanes}
-mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
-    pub(crate) use crate::service_wait_resume_ready_exact;
-    pub fn running_lane()->Option<u64>{unsafe{crate::PHYSICAL.running.then_some(crate::PHYSICAL.route.identity().lane)}}
-}}}}
-struct PendingNestedAcknowledgedWait { wait:ServiceWaitYield, retryable:bool }
-fn trace_nested_ack_wait(_: &[u8],_:&PendingNestedAcknowledgedWait,_:u64,_:Option<Option<u64>>){}
+#[derive(Clone,Copy)] struct EntryFileWaitOwner;
+impl EntryFileWaitOwner {fn parent_is(self,_:u64)->bool{false}
+    fn current_child(self,_:PeerRoute,_:LaneDispatchIdentity)->bool{false}}
+#[derive(Clone,Copy)] struct Caps{nested_acknowledged_wait_yield:bool,entry_file_wait:Option<EntryFileWaitOwner>}
+#[derive(Clone,Copy)] pub(crate) struct PumpChannel{ingress_route:PeerRoute,reply_cap:u64,tcb:u64,caps:Caps}
+#[derive(Clone,Copy)] pub(crate) struct PumpResult{reply_cap:u64,service_wait_yield:Option<ServiceWaitYield>,nested:bool}
+impl PumpResult{fn is_nested_acknowledged_wait_yield(&self)->bool{self.nested}}
+#[derive(Clone,Copy)] pub(crate) struct ParkedParentHandle;
+impl ParkedParentHandle {fn ticket(self)->u64{1}}
+#[derive(Clone,Copy)] struct Entered{channel:PumpChannel,result:PumpResult,route:Option<PeerRoute>,parent:Option<ParkedParentHandle>}
+pub(crate) fn channel_route(channel:&PumpChannel)->Result<Option<PeerRoute>,Error>{
+    let row=physical(channel.ingress_route).ok_or(Error::Admission)?;
+    if row.route.identity().executor!=channel.tcb{return Err(Error::Admission);}
+    Ok(Some(row.route))
+}
+mod spawn_hosts {
+    pub(crate) use crate::{PumpChannel,PumpResult};
+    pub mod shared_ingress { pub mod owner { pub mod runtime {
+        pub(crate) use crate::{service_wait_resume_ready_exact,channel_route,dispatch,current_reply,
+            acknowledged_service_wait_identity};
+        pub fn running_lane()->Option<crate::LaneHandle>{unsafe{
+            [Some(crate::PHYSICAL),crate::OTHER_PHYSICAL].into_iter().flatten()
+                .find(|row|row.running).map(|row|row.route.identity().lane)
+        }}
+        pub mod nested {pub(crate) use crate::ParkedParentHandle;}
+    }}}
+}
+struct PendingNestedAcknowledgedWait { wait:ServiceWaitYield, retryable:bool, entered:Entered }
+fn trace_nested_ack_wait(_: &[u8],_:&PendingNestedAcknowledgedWait,_:u64,_:Option<Option<LaneHandle>>){}
 struct NoWork;
 impl NoWork { fn retryable(&self)->bool{false} fn ready(&self)->bool{false} }
 pub(crate) enum HostedPumpRestore { NestedAcknowledgedWait(PendingNestedAcknowledgedWait), ChildWorkPending(NoWork),
@@ -130,7 +187,7 @@ pub(crate) enum HostedPumpRestore { NestedAcknowledgedWait(PendingNestedAcknowle
 mod component_scheduler { pub(crate) use crate::HostedPumpRestore; }
 
 type HostedIrpTransportResult = u64;
-struct FileIrpPumpContinuation { pump:Option<HostedPumpRestore>, child_step:Option<()> }
+struct FileIrpPumpContinuation { pump:Option<HostedPumpRestore>, child_step:Option<()>, ingress_route:PeerRoute, canonical_irp_id:u64 }
 enum FileIrpResumeProgress { Completed(HostedIrpTransportResult), ChildWorkYield(FileIrpPumpContinuation) }
 impl FileIrpPumpContinuation {
     unsafe fn resume_after_child(self,_:&mut[u8])->Result<FileIrpResumeProgress,Self>{
@@ -138,10 +195,12 @@ impl FileIrpPumpContinuation {
         assert!(pending.ready(),"only its exact retained receive may enter");
         ATTEMPTS.fetch_add(1,Ordering::SeqCst);
         if REFUSE.load(Ordering::SeqCst) {return Err(self);}
-        assert_eq!(pending.wait,WAIT);
-        PHYSICAL.successor=None;
+        assert_eq!(pending.wait.route,self.ingress_route);
+        if pending.wait==WAIT{PHYSICAL.successor=None;}
+        else if pending.wait==OTHER_WAIT{OTHER_PHYSICAL.as_mut().unwrap().successor=None;}
+        else{panic!("foreign wait entered");}
         RESUMES.fetch_add(1,Ordering::SeqCst);
-        Ok(FileIrpResumeProgress::Completed(IRP))
+        Ok(FileIrpResumeProgress::Completed(self.canonical_irp_id))
     }
 }
 mod hosted_video_find_adapter { pub struct Kept; impl Kept {pub fn retryable(&self)->bool{false} pub unsafe fn resume(self)->Result<u64,Self>{panic!("video entered")} } }
@@ -167,8 +226,10 @@ mod service_sec_image {
     pub struct Turns {pub queued_callback_exclusive:bool,pub add_device_exclusive:bool}
     pub fn parked_turn_snapshot()->Turns{let f=FENCE.load(Ordering::SeqCst);Turns{queued_callback_exclusive:f==3,add_device_exclusive:f==5}}
 }
+mod hosted_backend_pumps {pub(crate) use crate::ready_start_receive_identity;}
 mod driver_launch {
     use super::*;
+    pub(crate) use crate::kept_start_receive_ready_identity;
     pub fn unsettled_queued_callback()->bool{FENCE.load(Ordering::SeqCst)==2}
     pub fn generic_file_pump_unsettled_after(_:u64)->bool{FENCE.load(Ordering::SeqCst)==4}
     pub fn nested_hosted_hook_class_startup_retry_identity()->Option<u64>{None}
@@ -194,19 +255,24 @@ mod kernel_provider_activation{pub fn process_exit_retry_ready_identity()->Optio
 
 const CASES:&str=r#"
 fn parked(wait:ServiceWaitYield,retryable:bool)->HostedPumpRestore{
-    HostedPumpRestore::NestedAcknowledgedWait(PendingNestedAcknowledgedWait{wait,retryable})
+    HostedPumpRestore::NestedAcknowledgedWait(PendingNestedAcknowledgedWait{wait,retryable,
+        entered:Entered{channel:PumpChannel{ingress_route:wait.route,reply_cap:wait.reply,
+            tcb:wait.route.identity().executor,caps:Caps{nested_acknowledged_wait_yield:true,entry_file_wait:None}},
+            result:PumpResult{reply_cap:wait.reply,service_wait_yield:Some(wait),nested:true},route:Some(wait.route),parent:None}})
+}
+unsafe fn install(wait:ServiceWaitYield,irp:u64,retryable:bool)->BackendTicket{
+    kept().reserve().unwrap();
+    kept().keep(KeptBackend{continuation:Continuation::File(FileIrpPumpContinuation {
+        pump:Some(parked(wait,retryable)),child_step:None,ingress_route:wait.route,canonical_irp_id:irp
+    }),output:Vec::new(),tail:BackendTail,start_irp_id:Some(irp),refused_child_epoch:None})
 }
 unsafe fn reset(retryable:bool)->BackendTicket{
     KEPT=KeptBackendPumps::new();
-    PHYSICAL=Physical{route:ROUTE,dispatch:WAIT.dispatch,reply:WAIT.reply,token:WAIT.token,successor:None,running:false};
-    WAITS=vec![WaitRow{route:ROUTE,dispatch:WAIT.dispatch,reply:WAIT.reply,token:WAIT.token,phase:WaitPhase::Acknowledged}];
+    PHYSICAL=Physical::new(WAIT);OTHER_PHYSICAL=None;WAITS=vec![WaitRow::new(WAIT)];
     ATTEMPTS.store(0,Ordering::SeqCst);RESUMES.store(0,Ordering::SeqCst);
     REFUSE.store(false,Ordering::SeqCst);FENCE.store(0,Ordering::SeqCst);
     service_sec_image::FILE_IO_DELIVERY_RETRY_PENDING.store(false,Ordering::SeqCst);
-    kept().reserve().unwrap();
-    kept().keep(KeptBackend{continuation:Continuation::File(FileIrpPumpContinuation {
-        pump:Some(parked(WAIT,retryable)),child_step:None
-    }),output:Vec::new(),tail:BackendTail,start_irp_id:Some(IRP),refused_child_epoch:None})
+    install(WAIT,IRP,retryable)
 }
 unsafe fn ready(turns:&ParkedTurns)->ReadyNow{root_work_ready_now(&ExecNtHandler,turns)}
 fn count(counter:&AtomicU64)->u64{counter.load(Ordering::SeqCst)}
@@ -243,7 +309,7 @@ fn stale_uncertain_foreign_held_call_and_scope_fences_do_not_poll_or_enter(){uns
     for case in 0..13 {
         let ticket=reset(case!=0);let mut turns=ParkedTurns::new();PHYSICAL.successor=Some(ROUTE);
         match case {
-            0=>{},1=>PHYSICAL.route.owner.generation+=1,2=>PHYSICAL.dispatch+=1,
+            0=>{},1=>PHYSICAL.route.owner.domain_generation+=1,2=>PHYSICAL.dispatch.epoch+=1,
             3=>PHYSICAL.reply+=1,4=>PHYSICAL.token+=1,5=>PHYSICAL.running=true,
             6=>PHYSICAL.successor=Some(PeerRoute{badge:ROUTE.badge+1,..ROUTE}),
             7=>WAITS[0].phase=WaitPhase::Parked,
@@ -255,4 +321,53 @@ fn stale_uncertain_foreign_held_call_and_scope_fences_do_not_poll_or_enter(){uns
         assert!(!kept().collectable(&ticket));
     }
 }}
+#[test]
+fn exact_saved_wait_and_channel_are_required_for_a_ready_observation(){unsafe{
+    for case in 0..11 {
+        let ticket=reset(true);let mut turns=ParkedTurns::new();PHYSICAL.successor=Some(ROUTE);
+        let id=ticket.id();let mut owner=kept().take_pump(id).unwrap();
+        let Continuation::File(file)=&mut owner.continuation else{panic!()};
+        let Some(HostedPumpRestore::NestedAcknowledgedWait(pending))=file.pump.as_mut() else{panic!()};
+        match case {
+            0=>pending.entered.result.service_wait_yield.as_mut().unwrap().token+=1,
+            1=>pending.entered.channel.reply_cap+=1,
+            2=>pending.entered.channel.tcb+=1,
+            3=>pending.entered.route=Some(OTHER_ROUTE),
+            4=>pending.entered.result.reply_cap+=1,
+            5=>pending.entered.result.nested=false,
+            6=>pending.entered.channel.caps.nested_acknowledged_wait_yield=false,
+            7=>pending.entered.channel.caps.entry_file_wait=Some(EntryFileWaitOwner),
+            8=>file.ingress_route=OTHER_ROUTE,
+            9=>file.canonical_irp_id=OTHER_IRP,
+            10=>WAITS.push(WaitRow::new(WAIT)),
+            _=>unreachable!(),
+        }
+        assert!(kept().unfinished(id,owner).is_ok());
+        assert!(turns.receive_blocks(ready(&turns)),"stale retained evidence {case} cannot wake root");
+        assert_eq!(count(&ATTEMPTS),0);assert_eq!(count(&RESUMES),0);
+    }
+}}
+#[test]
+fn ready_set_changes_and_reappears_without_counting_an_unchanged_refusal_twice(){unsafe{
+    let first=reset(true); let mut turns=ParkedTurns::new();
+    PHYSICAL.successor=Some(ROUTE);REFUSE.store(true,Ordering::SeqCst);
+    let one=ready(&turns);assert!(one.kept_start_receive.is_some());
+    assert!(!turns.receive_blocks(one));assert!(turns.receive_blocks(one));
+    assert_eq!(redrive(),0);assert_eq!(count(&ATTEMPTS),1);
+    OTHER_PHYSICAL=Some(Physical{successor:Some(OTHER_ROUTE),..Physical::new(OTHER_WAIT)});
+    WAITS.push(WaitRow::new(OTHER_WAIT));let second=install(OTHER_WAIT,OTHER_IRP,true);
+    let both=ready(&turns);assert_ne!(both,one);assert!(!turns.receive_blocks(both));
+    assert!(turns.receive_blocks(both));
+    // A removed member changes the set, even with the older eligible row unchanged.
+    OTHER_PHYSICAL.as_mut().unwrap().successor=None;
+    assert_eq!(ready(&turns),one);assert!(!turns.receive_blocks(one));assert!(turns.receive_blocks(one));
+    PHYSICAL.successor=None;assert_eq!(ready(&turns),ReadyNow::NONE);
+    assert!(turns.receive_blocks(ready(&turns)));
+    PHYSICAL.successor=Some(ROUTE);assert_eq!(ready(&turns),one);
+    assert!(!turns.receive_blocks(one));assert!(turns.receive_blocks(one));
+    REFUSE.store(false,Ordering::SeqCst);assert_eq!(redrive(),1);
+    assert!(kept().collectable(&first));assert!(!kept().collectable(&second));
+    assert_eq!(count(&RESUMES),1);
+}}
+
 "#;

@@ -9345,6 +9345,7 @@ pub(crate) unsafe fn root_work_ready_now(
         queued_settlement: queued_settlement_ready(),
         ps_exit_retry: kernel_provider_activation::process_exit_retry_ready_identity(),
         plain_file_restore: crate::driver_launch::plain_file_restore_ready_identity(),
+        kept_start_receive: crate::driver_launch::kept_start_receive_ready_identity(),
     }
 }
 

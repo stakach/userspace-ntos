@@ -2,6 +2,7 @@
 //! Native context, route identity and physical entry are fixture boundaries.
 use std::process::Command;
 const START: &str = include_str!("../../../components/ntos-executive/src/hosted_pnp_start.rs");
+const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const CUTOVER: &str = include_str!("../../nt-pnp-context/src/native_cutover_admission.rs");
 const VIDEO: &str = include_str!("../../../components/ntos-executive/src/video_device.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
@@ -15,7 +16,9 @@ fn item<'a>(source: &'a str, signature: &str, end: &str) -> &'a str {
 #[test]
 fn actual_video_route_deferred_owner_preserves_new_create_until_root() {
     let cutover = CUTOVER.split_once("\n#[cfg(test)]").unwrap().0;
-    let mut fixture = format!("mod native_cutover {{ {cutover} }}\n{SUPPORT}");
+    let root_gate = item(DRIVER, "pub(crate) unsafe fn hosted_video_create_root_ready(", "\n}");
+    let support = SUPPORT.replace("VIDEO_ROOT_READY_HELPER", root_gate);
+    let mut fixture = format!("mod native_cutover {{ {cutover} }}\n{support}");
     for signature in ["fn hosted_display_service_registry_path(",
         "fn hosted_video_route_candidate(", "unsafe fn try_publish_hosted_video_route(",
         "fn record_video_route_publication("] {
@@ -77,8 +80,19 @@ fn current_win32k_provider_domain() -> Option<u64> { Some(1) }
 mod boot_storage_dma_handoff {
     pub fn native_storage_cutover_phase() -> super::CutoverPhase { *super::CUTOVER.lock().unwrap() }
 }
+mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+    pub unsafe fn running_lane() -> Option<u64> {
+        crate::RUNNING_PARENT.load(crate::Ordering::Relaxed).then_some(7)
+    }
+} } } }
 mod driver_launch {
     use super::*;
+    mod component_scheduler { pub mod service_continuation {
+        pub unsafe fn continuing_service() -> bool {
+            crate::CONTINUING.load(crate::Ordering::Relaxed)
+        }
+    } }
+    VIDEO_ROOT_READY_HELPER
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct HostedVideoPublicationIdentity { pub device_id: u64, generation: u64 }
     pub fn hosted_device_video_port_initialized(device_id: u64) -> bool { device_id == DEVICE }
@@ -182,6 +196,7 @@ fn nested_fresh_create_waits_and_advances_on_root(parent: bool, continuing: bool
         OwnedHostedPnpStartProgress::AwaitingCompletion);
     assert_deferred(&batch, identity, true);
     assert_eq!(count(&PUBLISHES), 0, "fresh CREATE reached native entry under nested-only owner");
+    assert_eq!(count(&VIDEO_ROUTE_STAGE), 6);
     assert_eq!(batch.report.video_route_attempted_count, 0);
     assert_eq!(batch.relations, 0);
     assert_eq!(unsafe { batch.drive_pending_video() }, OwnedHostedPnpStartProgress::AwaitingCompletion);
@@ -252,6 +267,7 @@ fn cutover_deferred_route_waits_for_root_without_replaying_relations() {
     assert_eq!(unsafe { batch.drive_pending_video() }, OwnedHostedPnpStartProgress::AwaitingCompletion);
     assert_deferred(&batch, identity, false);
     assert_eq!(count(&PUBLISHES), 0, "deferred callback must not enter from nested owner");
+    assert_eq!(count(&VIDEO_ROUTE_STAGE), 6);
     CONTINUING.store(false, Ordering::Relaxed);
     MAKE_PENDING.store(false, Ordering::Relaxed);
     assert_eq!(unsafe { batch.drive_pending_video() }, OwnedHostedPnpStartProgress::OtherWork);

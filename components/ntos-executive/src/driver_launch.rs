@@ -232,6 +232,11 @@ pub(crate) unsafe fn redrive_plain_file_pumps() -> usize {
         .saturating_add(hosted_backend_pumps::redrive())
 }
 
+/// An exact already-held successor of an acknowledged backend START wait.
+pub(crate) unsafe fn kept_start_receive_ready_identity() -> Option<u64> {
+    hosted_backend_pumps::ready_start_receive_identity()
+}
+
 /// An exact plain File restore ready for the next outer root pass.
 pub(crate) unsafe fn plain_file_restore_ready_identity() -> Option<u64> {
     hosted_file_owners::plain_restore_ready_identity()
@@ -80369,6 +80374,14 @@ pub(crate) fn device_id_by_name(path: &str) -> Option<u64> {
     io_manager_mut()
         .device_id_by_name(&path)
         .map(|device_id| device_id.raw())
+}
+
+/// A fresh video CREATE must retain the ordinary root wait capability. The
+/// scheduler narrows it when the child takes a running parent or runs inside
+/// an already continuing service step. Physical admission remains authoritative.
+pub(crate) unsafe fn hosted_video_create_root_ready() -> bool {
+    crate::spawn_hosts::shared_ingress::owner::runtime::running_lane().is_none()
+        && !component_scheduler::service_continuation::continuing_service()
 }
 
 pub(crate) fn hosted_video_route_info(device_id: u64) -> Option<HostedVideoRouteInfo> {

@@ -479,7 +479,7 @@ impl Drop for ContinuingScope {
 }
 
 /// Whether a service step is running at this root boundary (its pumps are its own).
-pub(super) unsafe fn continuing_service() -> bool { continuing().is_some() }
+pub(in crate::driver_launch) unsafe fn continuing_service() -> bool { continuing().is_some() }
 
 /// Read the exact external service ticket before entering a child scheduler scope.
 pub(super) unsafe fn continuing_service_ticket() -> Option<nested::NestedRestoreTicket> {

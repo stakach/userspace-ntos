@@ -159,6 +159,61 @@ pub(super) fn trace_start_owners_for_lifecycle_irp(irp_id: u64) {
     let sample = SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
     if sample <= 16 || sample.is_power_of_two() {
         let _ = trace_start_owners(sample, None, Some(irp_id));
+        // A nested provider can own a different START IRP from this lifecycle row.
+        // Preserve its own wait/Call receipt instead of attributing it to the parent.
+        unsafe { trace_nested_start_receives(sample); }
+    }
+}
+
+unsafe fn trace_nested_start_receives(sample: u64) {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    #[derive(Clone, Copy)]
+    struct Receipt {
+        ticket: u64,
+        irp: u64,
+        wait: crate::win32k_glue::ServiceWaitYield,
+        phase: u64,
+        rows: u64,
+        readiness: u64,
+        held: u64,
+        held_reply: u64,
+        held_info: u64,
+        exact_ready: bool,
+    }
+    let mut receipts = [None; 8];
+    let mut total = 0usize;
+    kept().inspect_kept(|ticket, row| {
+        let Some(irp) = row.start_irp_id else { return; };
+        let Continuation::File(continuation) = &row.continuation else { return; };
+        let Some(wait) = continuation.pump.as_ref()
+            .and_then(component_scheduler::HostedPumpRestore::nested_wait_identity) else { return; };
+        let slot = total;
+        total += 1;
+        if slot >= receipts.len() { return; }
+        let witness = runtime::service_wait_page_holder_witness(wait.route, wait.dispatch, wait.reply, wait.token);
+        let (held, held_reply, held_info) = match runtime::pending_route_snapshot(wait.route) {
+            Ok(Some((reply, info))) => (1, reply, info),
+            Ok(None) => (0, 0, 0),
+            Err(_) => (2, 0, 0),
+        };
+        let exact_ready = continuation.canonical_irp_id == irp && continuation.ingress_route == wait.route
+            && continuation.pump.as_ref().is_some_and(|pump| pump.ready_nested_acknowledged_wait().is_some());
+        receipts[slot] = Some(Receipt { ticket, irp, wait, phase: witness.phase, rows: witness.exact_rows,
+            readiness: u64::from(witness.readiness as u8), held, held_reply, held_info, exact_ready });
+    });
+    if total == 0 { return; }
+    let fences = ordinary_start_fences();
+    let scoped = !backend_resume_scope_available();
+    let running = runtime::running_lane().is_some();
+    for row in receipts.into_iter().flatten() {
+        let wait = row.wait;
+        let route = wait.route.identity();
+        crate::serial_records::print_exact_line(format_args!(
+            "[kept-start-receive] sample={} ticket={} irp={} route={} domain={} dgen={} executor={} lane={} lgen={} epoch={} reply={} token={} rows={} phase={} readiness={} held={} hreply={} hinfo=0x{:x} exact-ready={} scope={} fences=0x{:x} running={} total={}",
+            sample, row.ticket, row.irp, wait.route.badge(), route.domain, route.domain_generation,
+            route.executor, u64::from(route.lane.index), route.lane.generation, wait.dispatch.epoch(),
+            wait.reply, wait.token, row.rows, row.phase, row.readiness, row.held, row.held_reply,
+            row.held_info, u64::from(row.exact_ready), u64::from(scoped), fences, u64::from(running), total));
     }
 }
 
@@ -689,27 +744,58 @@ pub(super) fn collectable(ticket: &BackendTicket) -> bool {
     kept().collectable(ticket)
 }
 
+/// Both ordinary readiness and redrive must respect the same scoped proof owner.
+unsafe fn backend_resume_scope_available() -> bool {
+    let unscoped: Option<ActivePendingScsiProofAuthority> = None;
+    matches!(nt_hosted_runtime::scoped_resume(pending_scsi_proof_slot(), unscoped),
+        nt_hosted_runtime::ScopedResume::Resume)
+}
+
+/// Ordinary START redrive waits behind younger physical owners and a parked AddDevice.
+/// That turn may resume only its independently checked START prerequisite.
+unsafe fn ordinary_start_fences() -> u64 {
+    let turns = crate::service_sec_image::parked_turn_snapshot();
+    u64::from(crate::driver_launch::unsettled_queued_callback())
+        | (u64::from(turns.queued_callback_exclusive) << 1)
+        | (u64::from(crate::driver_launch::generic_file_pump_unsettled_after(0)) << 2)
+        | (u64::from(turns.add_device_exclusive) << 3)
+}
+
+/// The ordinary root pass may have seen this exact wait before its successor was
+/// stored. Publish the eligible set as a stable observation, without claiming a
+/// kept row. Other backend continuations keep their existing wake paths.
+pub(super) unsafe fn ready_start_receive_identity() -> Option<u64> {
+    if kept().is_empty() || !backend_resume_scope_available() || ordinary_start_fences() != 0 {
+        return None;
+    }
+    let mut count = 0u64;
+    let mut identity = 0u64;
+    kept().inspect_kept(|ticket, row| {
+        let Some(irp) = row.start_irp_id else { return; };
+        let Continuation::File(continuation) = &row.continuation else { return; };
+        let Some(wait) = continuation.pump.as_ref()
+            .and_then(|pump| pump.ready_nested_acknowledged_wait()) else { return; };
+        if continuation.ingress_route != wait.route || continuation.canonical_irp_id != irp {
+            return;
+        }
+        let route = wait.route.identity();
+        let hash = [ticket, irp, wait.route.badge(), wait.route.endpoint(), route.domain,
+            route.domain_generation, route.executor, u64::from(route.lane.index),
+            route.lane.generation, wait.dispatch.epoch(), wait.reply, wait.token]
+            .into_iter().fold(0xcbf2_9ce4_8422_2325u64, |hash, value|
+                (hash ^ value).wrapping_mul(0x100_0000_01b3));
+        count += 1;
+        identity = identity.wrapping_add(hash);
+    });
+    (count != 0).then_some((identity ^ count).wrapping_mul(0x100_0000_01b3))
+}
+
 /// Root boundary only: resume each kept backend pump once. A return is held for its caller; a
 /// pump that stops again, or refuses with no effect, stays kept and is never replayed.
 pub(super) unsafe fn redrive() -> usize {
-    if kept().is_empty() { return 0; }
-    // No kept pump runs inside another dispatch's scoped SCSI authority.
-    let unscoped: Option<ActivePendingScsiProofAuthority> = None;
-    match nt_hosted_runtime::scoped_resume(pending_scsi_proof_slot(), unscoped) {
-        nt_hosted_runtime::ScopedResume::Resume => {}
-        _ => return 0,
-    }
+    if kept().is_empty() || !backend_resume_scope_available() { return 0; }
     let mut ids = Vec::new();
-    // A child may have entered a reverse callback or another physical File parent.
-    // Settle those younger owners at the flat root before restoring START.
-    let younger_owner = crate::driver_launch::unsettled_queued_callback()
-        || crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
-        || crate::driver_launch::generic_file_pump_unsettled_after(0);
-    // The parked AddDevice turn may have one recorded START prerequisite. Generic
-    // root restores cannot return that START behind the retained chain or enter
-    // an unrelated START; only the route-checked exact redrive below may do so.
-    let start_fenced = younger_owner
-        || crate::service_sec_image::parked_turn_snapshot().add_device_exclusive;
+    let start_fenced = ordinary_start_fences() != 0;
     let ready = |kept: &KeptBackend| kept.continuation.retryable()
         && (kept.start_irp_id.is_none() || !start_fenced);
     let count = kept().resumable(ready).count();
@@ -798,11 +884,7 @@ fn trace_exact_start_redrive(stage: u64, id: u64, returned: bool) {
 }
 
 pub(super) unsafe fn exact_start_resume_allowed() -> bool {
-    let unscoped: Option<ActivePendingScsiProofAuthority> = None;
-    if !matches!(
-        nt_hosted_runtime::scoped_resume(pending_scsi_proof_slot(), unscoped),
-        nt_hosted_runtime::ScopedResume::Resume,
-    ) { return false; }
+    if !backend_resume_scope_available() { return false; }
     if crate::driver_launch::unsettled_queued_callback()
         || crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
         || crate::driver_launch::generic_file_pump_unsettled_after(0)
