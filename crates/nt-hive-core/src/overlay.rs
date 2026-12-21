@@ -517,56 +517,25 @@ impl RegistryOverlay {
 
     /// The immediate child key-name components (already canonical/folded) of `parent_canon`.
     pub fn subkeys(&self, parent_canon: &str) -> Vec<&str> {
-        let mut out: Vec<&str> = Vec::new();
-        for k in self.keys.iter().filter(|k| !k.detached) {
-            if let Some(child) = immediate_child(&k.path, parent_canon) {
-                if !out.contains(&child) {
-                    out.push(child);
-                }
-            }
-        }
-        out
+        self.keys.iter().filter(|key| !key.detached)
+            .filter_map(|key| immediate_child(&key.path, parent_canon))
+            .collect()
     }
 
     /// Number of unique immediate child key-name components under `parent_canon`.
     pub fn subkeys_len(&self, parent_canon: &str) -> usize {
-        let mut count = 0;
-        for (idx, key) in self.keys.iter().enumerate().filter(|(_, k)| !k.detached) {
-            let Some(child) = immediate_child(&key.path, parent_canon) else {
-                continue;
-            };
-            if !self.subkey_seen_before(parent_canon, idx, child) {
-                count += 1;
-            }
-        }
-        count
+        // Each direct leaf identifies one exact path under this parent. Both creation
+        // paths enforce a single live slot per path, and detached slots are excluded.
+        self.keys.iter().filter(|key| !key.detached)
+            .filter_map(|key| immediate_child(&key.path, parent_canon))
+            .count()
     }
 
     /// Borrow the `index`th unique immediate child key-name component under `parent_canon`.
     pub fn subkey_by_index(&self, parent_canon: &str, index: usize) -> Option<&str> {
-        let mut visible = 0;
-        for (idx, key) in self.keys.iter().enumerate().filter(|(_, k)| !k.detached) {
-            let Some(child) = immediate_child(&key.path, parent_canon) else {
-                continue;
-            };
-            if self.subkey_seen_before(parent_canon, idx, child) {
-                continue;
-            }
-            if visible == index {
-                return Some(child);
-            }
-            visible += 1;
-        }
-        None
-    }
-
-    fn subkey_seen_before(&self, parent_canon: &str, before: usize, child: &str) -> bool {
-        self.keys
-            .iter()
-            .take(before)
-            .filter(|k| !k.detached)
-            .filter_map(|k| immediate_child(&k.path, parent_canon))
-            .any(|prior| prior == child)
+        self.keys.iter().filter(|key| !key.detached)
+            .filter_map(|key| immediate_child(&key.path, parent_canon))
+            .nth(index)
     }
 }
 
