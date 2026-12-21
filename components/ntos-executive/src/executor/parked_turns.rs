@@ -184,15 +184,17 @@ impl ParkedTurns {
     /// Whether the root's next receive may block. A parked turn, or a settlement owner held
     /// with no turn parked (#382 S3d), polls instead when an epoch advanced since its pass
     /// parked, its budget left work, or `ready` holds work it has not polled for (#656); each
-    /// poll consumes its cause. With nothing held, only a spent queued-callback settlement
-    /// budget polls: that work belongs to no turn (#700).
+    /// poll consumes its cause. With nothing held, root-owned settlement work may still poll.
     pub(super) unsafe fn receive_blocks(&mut self, ready: nt_driver_start::ReadyNow) -> bool {
         let hold = if self.add_device.is_some() || !self.queued_callbacks.is_empty() {
             Some(nt_driver_start::RootHold::Turn)
         } else {
             held_settlement_owner().map(nt_driver_start::RootHold::Owner)
         };
-        if !nt_driver_start::wake_record_consulted(hold, ready) { return true; }
+        if !nt_driver_start::wake_record_consulted(hold, ready) {
+            self.wake.forget_ready();
+            return true;
+        }
         match self.wake.before_receive(wake_epochs(), ready) {
             nt_driver_start::ParkedReceive::Block => true,
             nt_driver_start::ParkedReceive::Poll(source) => {

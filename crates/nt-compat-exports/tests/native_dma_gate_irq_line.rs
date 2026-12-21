@@ -42,10 +42,12 @@ fn native_dma_gate_wake_keeps_the_line_delivery_until_terminal_scan() {
         "unsafe fn mask_hosted_irq_line_terminal(",
         "unsafe fn abort_hosted_irq_line_delivery(",
         "unsafe fn quarantine_hosted_irq_delivery(",
+        "unsafe fn service_hosted_irq_event(",
         "unsafe fn drive_hosted_irq_scan(",
         "unsafe fn finish_hosted_irq_scan(",
         "fn latch_pending_hosted_irq_events(",
         "fn hosted_irq_line_active(",
+        "fn hosted_irq_connection_active(",
     ] {
         fixture.push_str(function(source, signature));
         fixture.push('\n');
@@ -74,7 +76,7 @@ use std::ptr::{read_volatile, write_volatile};
 use allocation_gate::{AllocationGate, AllocationWaiter, AllocationWaitAdmission, AllocationOwnerStamp};
 mod nt_kernel_exec { pub use crate::{interrupt::*, interrupt_rundown::*}; }
 use nt_kernel_exec::*;
-use nt_kernel_exec::InterruptMode as KernelInterruptMode;
+use nt_kernel_exec::{InterruptConnection as KernelInterruptConnection, InterruptMode as KernelInterruptMode};
 
 // Refuse exactly one allocation of the root line quarantine Vec in the capacity test.
 struct TestAllocator;
@@ -102,13 +104,19 @@ mod nt_status {
         pub const DEVICE_NOT_CONNECTED: Self = Self(-2);
         pub const UNSUCCESSFUL: Self = Self(-3);
         pub const DEVICE_BUSY: Self = Self(-4);
+        pub const INSUFFICIENT_RESOURCES: Self = Self(-6);
     }
 }
 mod nt_interrupt_authority { pub type PhysicalInterruptLineId = u64; }
-mod nt_hal_abi { pub const INT_MODE_LATCHED: u8 = 1; }
+mod nt_hal_abi { pub const INT_MODE_LATCHED: u8 = 1; pub const SHARE_SHARED: u16 = 1; }
 mod nt_resource_manager {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub struct Tokens { pub interrupt_id: u64, pub vector: u32, pub mode: u8 }
+    pub struct Tokens {
+        pub interrupt_id: u64, pub vector: u32, pub mode: u8,
+        pub service_routine_token: u64, pub service_context_token: u64,
+        pub actual_lock_token: u64, pub irql: u8, pub synchronize_irql: u8,
+        pub share: u16, pub affinity: u64,
+    }
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct ConnectedInterrupt { pub tokens: Tokens }
 }
@@ -122,7 +130,7 @@ impl DomainId { fn raw(self) -> u64 { self.0 } }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Domain { domain_id: DomainId, cookie: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct HostedDeviceBinding { device_id: u64, projection_domain: Domain }
+struct HostedDeviceBinding { device_id: u64, projection_instance: usize, projection_domain: Domain }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct HostedIrqConnection {
     binding: HostedDeviceBinding,
@@ -159,6 +167,12 @@ mod hosted_irq_broker {
     }
     pub unsafe fn reserve_quarantined_session() -> bool { !REFUSE_BROKER_CAPACITY }
     pub unsafe fn drain_dpcs(_: HostedDpcOwner) -> Result<u64, nt_status::NtStatus> { Ok(0) }
+    // Physical broker boundary. The separate retained-DPC fixture exercises the real
+    // continuation; here the exact live lane witness is supplied by that boundary.
+    pub unsafe fn retained_class_dpc_pending() -> bool { CLASS_OWNER.is_some() }
+    pub unsafe fn retained_class_dpc_blocks_interrupt(connection: HostedIrqConnection) -> bool {
+        CLASS_OWNER == Some(ClassLane::from_connection(connection))
+    }
     impl HostedIrqParkedSession {
         pub fn connection(&self) -> HostedIrqConnection { self.connection }
         pub fn key(&self) -> Option<HostedIrqGateWaitKey> { Some(self.key) }
@@ -205,6 +219,18 @@ static mut RESUMES: u64 = 0;
 static mut ACKS: u64 = 0;
 static mut MASKS: u64 = 0;
 static mut SECOND_DISPATCHES: u64 = 0;
+// Only the new line-admission cases opt into this physical-dispatch plan.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ClassLane { projection_instance: usize, domain: Domain, generation: u64 }
+impl ClassLane {
+    fn from_connection(connection: HostedIrqConnection) -> Self {
+        Self { projection_instance: connection.binding.projection_instance,
+            domain: connection.binding.projection_domain, generation: connection.lane_generation }
+    }
+}
+static mut CLASS_OWNER: Option<ClassLane> = None;
+static mut CLASS_LINE_CASE: bool = false;
+static mut PREFLIGHT_DISPATCHES: u64 = 0;
 static mut SHARED: [u64; 3] = [0; 3];
 fn monotonic_time_100ns() -> u64 { unsafe { NOW } }
 unsafe fn hosted_irq_lines() -> Option<&'static Vec<HostedIrqLine>> { Some(&*core::ptr::addr_of!(LINES)) }
@@ -212,6 +238,7 @@ unsafe fn hosted_irq_lines_mut() -> &'static mut Vec<HostedIrqLine> { &mut *core
 unsafe fn hosted_irq_connections() -> Option<&'static Vec<HostedIrqConnection>> { Some(&*core::ptr::addr_of!(CONNECTIONS)) }
 unsafe fn hosted_irq_connections_mut() -> &'static mut Vec<HostedIrqConnection> { &mut *core::ptr::addr_of_mut!(CONNECTIONS) }
 unsafe fn hosted_irq_connection_owns_line(connection: HostedIrqConnection, line: u64) -> bool { connection.physical_line == line }
+unsafe fn retained_hosted_irq_line_bank_conflict(_: &[HostedIrqLeasedConnection]) -> bool { false }
 unsafe fn hosted_physical_irq_lease_live(id: u64, route: nt_resource_manager::ConnectedInterrupt) -> bool { id == route.tokens.interrupt_id }
 unsafe fn hosted_device_binding_by_device_id(id: u64) -> Option<HostedDeviceBinding> {
     hosted_irq_connections()?.iter().find(|row| row.binding.device_id == id).map(|row| row.binding)
@@ -226,6 +253,17 @@ unsafe fn mask_ioapic_irq_handler_checked(cap: u64) -> Result<(), nt_status::NtS
 unsafe fn delete_ioapic_irq_handler_cap_checked(_: u64) -> Result<(), nt_status::NtStatus> { Ok(()) }
 unsafe fn acknowledge_ioapic_irq_handler_checked(cap: u64) -> Result<(), nt_status::NtStatus> { assert_eq!(cap, 99); ACKS += 1; Ok(()) }
 unsafe fn dispatch_hosted_irq_connection(connection: HostedIrqConnection) -> Result<HostedIrqConnectionDispatchOutcome, nt_status::NtStatus> {
+    if CLASS_LINE_CASE {
+        PREFLIGHT_DISPATCHES += 1;
+        assert!(hosted_irq_connections().unwrap().iter().filter(|row| {
+            hosted_irq_connection_active(**row) && row.physical_line == connection.physical_line
+        }).all(|row| row.rundown.has_delivery_lease()));
+        if hosted_irq_broker::retained_class_dpc_blocks_interrupt(connection) {
+            // A Busy at this boundary is too late to avoid prior line/lease/ISR effects.
+            return Ok(HostedIrqConnectionDispatchOutcome::DeferredBusy);
+        }
+        return Ok(HostedIrqConnectionDispatchOutcome::Completed(false));
+    }
     assert_eq!(connection.route.tokens.interrupt_id, 0x200, "the entered first ISR must never be redispatched");
     assert_eq!(ACKS, 0);
     assert!(hosted_irq_connections().unwrap().iter().all(|row| row.rundown.has_delivery_lease()));
@@ -248,15 +286,20 @@ unsafe fn reset() {
     }];
     *core::ptr::addr_of_mut!(CONNECTIONS) = [0x100, 0x200].into_iter().map(|id| HostedIrqConnection {
         binding: HostedDeviceBinding {
-            device_id: id, projection_domain: Domain { domain_id: DomainId(7), cookie: 11 },
+            device_id: id, projection_instance: id as usize, projection_domain: Domain { domain_id: DomainId(7), cookie: 11 },
         },
         route: nt_resource_manager::ConnectedInterrupt {
-            tokens: nt_resource_manager::Tokens { interrupt_id: id, vector: 0x31, mode: 0 },
+            tokens: nt_resource_manager::Tokens { interrupt_id: id, vector: 0x31, mode: 0,
+                service_routine_token: id + 0x1000, service_context_token: 1,
+                actual_lock_token: 2, irql: 5, synchronize_irql: 5,
+                share: nt_hal_abi::SHARE_SHARED, affinity: 1,
+            },
         },
         physical_line: 5, lane_generation: 13,
         rundown: InterruptConnectionRundown::new(InterruptConnectionIdentity::new(7, 11, id, 3).unwrap()),
     }).collect();
     REFUSE_BROKER_CAPACITY = false;
+    CLASS_OWNER = None; CLASS_LINE_CASE = false; PREFLIGHT_DISPATCHES = 0;
     NOW = 100; RESUMES = 0; ACKS = 0; MASKS = 0; SECOND_DISPATCHES = 0;
     SHARED = [0; 3];
     HOSTED_IRQ_EVENTS_ACKNOWLEDGED.store(0, Ordering::Relaxed);
@@ -398,6 +441,79 @@ fn root_line_capacity_refusal_keeps_the_move_only_row_for_retry() {
         assert_eq!(poll_active_dma_gate_irqs(), 1);
         assert_eq!(ACKS, 1);
         assert_eq!(SECOND_DISPATCHES, 1);
+    }
+}
+
+/// A retained class DPC owns a private IRQ bank; the line must not start a scan,
+/// consume the delivery sequence, take a connection lease, or dispatch another ISR.
+unsafe fn class_line_still_unentered(held_connection: usize) {
+    reset();
+    CLASS_LINE_CASE = true;
+    CLASS_OWNER = Some(ClassLane::from_connection(hosted_irq_connections().unwrap()[held_connection]));
+    let before_line = hosted_irq_lines().unwrap()[0].rundown;
+    let before_connections: Vec<_> = hosted_irq_connections().unwrap().iter()
+        .map(|row| row.rundown).collect();
+    let outcome = service_hosted_irq_event(7);
+    assert!(matches!(outcome, Ok(HostedIrqServiceOutcome::DeferredBusy)));
+    assert_eq!(PREFLIGHT_DISPATCHES, 0, "no physical ISR entry or bank projection");
+    assert_eq!(hosted_irq_lines().unwrap()[0].rundown, before_line);
+    assert_eq!(hosted_irq_connections().unwrap().iter().map(|row| row.rundown)
+        .collect::<Vec<_>>(), before_connections);
+    assert_eq!((ACKS, MASKS), (0, 0));
+
+    CLASS_OWNER = None;
+    assert!(matches!(service_hosted_irq_event(7), Ok(HostedIrqServiceOutcome::Serviced(0))));
+    assert_eq!(PREFLIGHT_DISPATCHES, 2);
+    assert_eq!((ACKS, MASKS), (1, 0));
+}
+
+#[test]
+fn root_line_class_owner_first_refuses_before_delivery_or_bank_effects() {
+    unsafe { class_line_still_unentered(0); }
+}
+
+#[test]
+fn root_line_class_owner_later_refuses_before_an_earlier_isr() {
+    unsafe { class_line_still_unentered(1); }
+}
+
+#[test]
+fn root_line_stale_class_generation_does_not_defer_live_connection() {
+    unsafe {
+        reset();
+        CLASS_LINE_CASE = true;
+        let mut stale = ClassLane::from_connection(hosted_irq_connections().unwrap()[1]);
+        stale.generation -= 1;
+        CLASS_OWNER = Some(stale);
+        assert!(matches!(service_hosted_irq_event(7), Ok(HostedIrqServiceOutcome::Serviced(0))));
+        assert_eq!(PREFLIGHT_DISPATCHES, 2);
+        assert_eq!((ACKS, MASKS), (1, 0));
+    }
+}
+
+#[test]
+fn root_line_class_owner_other_physical_line_does_not_defer() {
+    unsafe {
+        reset();
+        CLASS_LINE_CASE = true;
+        CLASS_OWNER = Some(ClassLane::from_connection(hosted_irq_connections().unwrap()[1]));
+        hosted_irq_connections_mut()[1].physical_line = 6;
+        assert!(matches!(service_hosted_irq_event(7), Ok(HostedIrqServiceOutcome::Serviced(0))));
+        assert_eq!(PREFLIGHT_DISPATCHES, 1);
+        assert_eq!((ACKS, MASKS), (1, 0));
+    }
+}
+
+#[test]
+fn root_line_quarantined_connection_does_not_hide_eligible_isr() {
+    unsafe {
+        reset();
+        CLASS_LINE_CASE = true;
+        CLASS_OWNER = Some(ClassLane::from_connection(hosted_irq_connections().unwrap()[1]));
+        hosted_irq_connections_mut()[1].rundown.quarantine();
+        assert!(matches!(service_hosted_irq_event(7), Ok(HostedIrqServiceOutcome::Serviced(0))));
+        assert_eq!(PREFLIGHT_DISPATCHES, 1);
+        assert_eq!((ACKS, MASKS), (1, 0));
     }
 }
 "#;

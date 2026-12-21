@@ -88,6 +88,8 @@ pub enum WakeSource {
     Budget,
     /// A kept service pump or tail its lane replied to is drivable.
     KeptPump,
+    /// An exact retained plain File restore is ready for its next root pass.
+    PlainFileRestore,
     /// A time-gated nested runner's deadline is due.
     NestedRunner,
     /// The parked AddDevice's child at the cursor is ready to run.
@@ -116,6 +118,7 @@ impl WakeSource {
             Self::ConnectQuarantine => b"connect-quarantine",
             Self::Budget => b"budget",
             Self::KeptPump => b"kept-pump",
+            Self::PlainFileRestore => b"plain-file-restore",
             Self::NestedRunner => b"nested-runner",
             Self::AddDeviceChild => b"add-device-child",
             Self::DeferredStart => b"deferred-start",
@@ -145,6 +148,8 @@ pub struct ReadyNow {
     pub queued_settlement: Option<u64>,
     /// One exact no-effect Ps exit retry. Its sequence is stable across refusals.
     pub ps_exit_retry: Option<u64>,
+    /// The live ordinary File rows with exact ready scheduler restore tickets.
+    pub plain_file_restore: Option<u64>,
 }
 
 impl ReadyNow {
@@ -156,6 +161,7 @@ impl ReadyNow {
         deferred_start: None,
         queued_settlement: None,
         ps_exit_retry: None,
+        plain_file_restore: None,
     };
 
     /// The first kind of ready work, if any.
@@ -172,6 +178,8 @@ impl ReadyNow {
             Some(WakeSource::QueuedSettlement)
         } else if self.ps_exit_retry.is_some() {
             Some(WakeSource::PsExitRetry)
+        } else if self.plain_file_restore.is_some() {
+            Some(WakeSource::PlainFileRestore)
         } else {
             None
         }
@@ -216,6 +224,13 @@ impl ParkedTurnWake {
     /// The pass spent its START budget with ready work left.
     pub fn note_budget_remaining(&mut self) {
         self.budget_remaining = true;
+    }
+
+    /// The unheld root did not consult the wake record because no root-owned settlement
+    /// was ready. Forget only the previously covered ready work, so a later eligible interval
+    /// can poll again. The parked turn's progress epochs and spent budget remain untouched.
+    pub fn forget_ready(&mut self) {
+        self.ready_polled = None;
     }
 
     /// Decide the receive a parked turn is about to make. A poll consumes what caused it, so
@@ -383,10 +398,12 @@ pub enum RootHold {
 /// Whether the root's next receive consults the parked-turn wake record. Whatever holds the
 /// root does: a parked turn, or a held settlement owner with no turn parked, whose wait can be
 /// an epoch too (a pump's empty child observation, [`ParkedWait::PumpChild`]; #382 S3d). With
-/// nothing held, only a spent queued-callback settlement budget polls: that work belongs to no
-/// turn (#700).
+/// nothing held, root-owned settlement work may still poll: that work belongs to no turn.
 pub const fn wake_record_consulted(hold: Option<RootHold>, ready: ReadyNow) -> bool {
-    hold.is_some() || ready.queued_settlement.is_some() || ready.ps_exit_retry.is_some()
+    hold.is_some()
+        || ready.queued_settlement.is_some()
+        || ready.ps_exit_retry.is_some()
+        || ready.plain_file_restore.is_some()
 }
 
 /// Whether the root honours `wake` while `hold` holds it. An epoch is compared only by the wake

@@ -5,6 +5,7 @@
 
 const FILE: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/hosted_service_continuation.rs");
+const SCHEDULER: &str = include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
 const OWNERS: &str = include_str!("../../../components/ntos-executive/src/hosted_file_owners.rs");
 const DISPATCH: &str = include_str!("../../../components/ntos-executive/src/hosted_file_dispatch.rs");
 
@@ -53,8 +54,11 @@ fn retained_root_restore_requires_a_current_row_and_exact_physical_restore() {
     assert!(settle.contains("settle_unfinished_with_root_retry("));
     assert!(settle.contains("settle_for_file_owner(pump)"),
         "every other pump keeps its existing wait/wall/terminal settlement");
+    assert!(proof.contains("pump.ready_scheduler_restore()"));
+    let restore = body(SCHEDULER, "unsafe fn ready_scheduler_restore(");
     let both = format!("{settle}
-{proof}");
+{proof}
+{restore}");
     for required in [".owner.current()", ".parent.is_none()", "SchedulerYieldRetained",
         "retry_progress()", "PendingSchedulerProgress::Restore", "child_work_identity()",
         "ticket.identity().dispatch()", "restore_ready_ticket(ticket)",
@@ -67,7 +71,8 @@ fn retained_root_restore_requires_a_current_row_and_exact_physical_restore() {
     }
     for effect in ["retry_child_work(", "resume_scheduler_yield(", "restore_pending_ticket(",
         "reply_parked_syscall(", "root_progress_pass("] {
-        assert!(!proof.contains(effect), "the witness must not execute the retained owner: {effect}");
+        assert!(!proof.contains(effect) && !restore.contains(effect),
+            "the witness must not execute the retained owner: {effect}");
     }
 }
 

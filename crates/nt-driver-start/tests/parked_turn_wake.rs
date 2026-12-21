@@ -104,15 +104,21 @@ fn a_start_childs_file_pump_awaiting_its_child_wakes_with_no_turn_parked() {
     ));
 }
 
-/// Nothing held: the root's receive blocks unless a spent queued-callback settlement budget
-/// left work (#700).
+/// Nothing held: the root's receive still polls for ready root-owned settlement work.
 #[test]
-fn with_nothing_held_only_a_spent_settlement_budget_consults_the_record() {
+fn with_nothing_held_root_owned_settlement_work_consults_the_record() {
     assert!(!wake_record_consulted(None, ReadyNow::NONE));
     assert!(wake_record_consulted(
         None,
         ReadyNow {
             queued_settlement: Some(1),
+            ..ReadyNow::NONE
+        }
+    ));
+    assert!(wake_record_consulted(
+        None,
+        ReadyNow {
+            plain_file_restore: Some(2),
             ..ReadyNow::NONE
         }
     ));
@@ -380,7 +386,7 @@ fn a_pending_call_is_admitted_between_two_budget_slices() {
 }
 
 /// Every kind of work the root can run now, each alone with its identity.
-fn ready_now_states() -> [(ReadyNow, WakeSource); 6] {
+fn ready_now_states() -> [(ReadyNow, WakeSource); 7] {
     [
         (
             ReadyNow {
@@ -423,6 +429,13 @@ fn ready_now_states() -> [(ReadyNow, WakeSource); 6] {
                 ..ReadyNow::NONE
             },
             WakeSource::PsExitRetry,
+        ),
+        (
+            ReadyNow {
+                plain_file_restore: Some(10),
+                ..ReadyNow::NONE
+            },
+            WakeSource::PlainFileRestore,
         ),
     ]
 }
@@ -488,6 +501,7 @@ fn ready_work_polls_once_per_identity() {
             deferred_start: ready.deferred_start.map(|identity| identity + 1),
             queued_settlement: ready.queued_settlement.map(|identity| identity + 1),
             ps_exit_retry: ready.ps_exit_retry.map(|identity| identity + 1),
+            plain_file_restore: ready.plain_file_restore.map(|identity| identity + 1),
         };
         assert_eq!(
             wake.before_receive(epochs, progressed),
@@ -514,6 +528,44 @@ fn ready_work_that_was_consumed_polls_again() {
     assert_eq!(
         wake.before_receive(epochs, ready),
         ParkedReceive::Poll(source)
+    );
+}
+
+#[test]
+fn skipped_unheld_receive_forgets_ready_coverage_but_preserves_budget_and_epochs() {
+    let epochs = WakeEpochs::default();
+    let mut wake = ParkedTurnWake::new();
+    let ready = ReadyNow {
+        plain_file_restore: Some(10),
+        ..ReadyNow::NONE
+    };
+    wake.observe_park(epochs);
+    assert_eq!(
+        wake.before_receive(epochs, ready),
+        ParkedReceive::Poll(WakeSource::PlainFileRestore)
+    );
+    assert_eq!(wake.before_receive(epochs, ready), ParkedReceive::Block);
+    wake.forget_ready();
+    assert_eq!(
+        wake.before_receive(epochs, ready),
+        ParkedReceive::Poll(WakeSource::PlainFileRestore)
+    );
+    assert_eq!(wake.before_receive(epochs, ready), ParkedReceive::Block);
+
+    wake.note_budget_remaining();
+    wake.forget_ready();
+    assert_eq!(
+        wake.before_receive(epochs, ReadyNow::NONE),
+        ParkedReceive::Poll(WakeSource::Budget)
+    );
+    wake.forget_ready();
+    let advanced = WakeEpochs {
+        lane_idle: 1,
+        ..epochs
+    };
+    assert_eq!(
+        wake.before_receive(advanced, ReadyNow::NONE),
+        ParkedReceive::Poll(WakeSource::LaneIdle)
     );
 }
 

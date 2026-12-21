@@ -95,6 +95,7 @@ fn provider_import_retains_dependency_with_its_exact_entered_child() {
         "unsafe fn rebind_import_chain_contexts(",
         "unsafe fn dma_service_owner_admitted(",
         "unsafe fn service_and_resume(",
+        "unsafe fn service_step_owned(",
         "unsafe fn continue_service_step(",
         "unsafe fn complete_service_step(",
         "unsafe fn continue_dispatch(",
@@ -643,6 +644,7 @@ const ACTIVATION: HostedDpcActivation = HostedDpcActivation { identity: DpcIdent
 #[derive(Debug, Eq, PartialEq)] enum HostedDpcRootDispatchOutcome { Completed, DeferredBusy, Parked }
 struct DpcTable;
 fn hosted_dpcs_mut() -> DpcTable { DpcTable }
+fn hosted_dpc_activation_owned(activation: HostedDpcActivation) -> bool { DpcTable.owns_activation(activation) }
 impl DpcTable { fn owns_activation(&self, activation: HostedDpcActivation) -> bool { activation == ACTIVATION } }
 fn lane_view_for_dpc_owner(owner: DpcOwner) -> Result<HostedIrqLaneView, nt_status::NtStatus> {
     if owner == ACTIVATION.identity.owner { Ok(SOURCE) } else { Err(nt_status::NtStatus::DEVICE_NOT_CONNECTED) }

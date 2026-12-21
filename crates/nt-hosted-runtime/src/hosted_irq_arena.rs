@@ -1104,9 +1104,9 @@ impl HostedIrqArenaControl {
     ) -> Result<HostedIrqTransaction, HostedIrqArenaError> {
         self.check_identity(identity)?;
         self.check_lane_active()?;
-        if self.current_irql.load(Ordering::Acquire) != 0 {
-            return Err(HostedIrqArenaError::InvalidIrql);
-        }
+        // An entered transaction may own raised IRQL across a retained service. A
+        // competing admission must see Busy; only the claimant of the idle arena
+        // can diagnose its nonzero IRQL as invalid (#827).
         self.active_transaction
             .compare_exchange(
                 0,
@@ -1118,6 +1118,10 @@ impl HostedIrqArenaControl {
         if let Err(error) = self.check_lane_active() {
             self.active_transaction.store(0, Ordering::Release);
             return Err(error);
+        }
+        if self.current_irql.load(Ordering::Acquire) != 0 {
+            self.active_transaction.store(0, Ordering::Release);
+            return Err(HostedIrqArenaError::InvalidIrql);
         }
         let transaction = match self
             .transaction_next
@@ -1181,6 +1185,16 @@ impl HostedIrqArenaControl {
     ) -> Result<(), HostedIrqArenaError> {
         self.check_transaction_present(identity, transaction)?;
         self.check_lane_active()
+    }
+
+    /// Read-only validation of an entered transaction on a still-active lane. An
+    /// observed running command can remain in a poisoned arena for reconciliation.
+    pub fn root_validate_active_transaction(
+        &self,
+        identity: HostedIrqLaneIdentity,
+        transaction: HostedIrqTransaction,
+    ) -> Result<(), HostedIrqArenaError> {
+        self.check_transaction(identity, transaction)
     }
 
     pub fn root_finish_transaction(
@@ -4141,6 +4155,115 @@ mod tests {
         dispatch_page.worker_complete(&control, identity(), dispatch, success(0)).unwrap();
         dispatch_page.root_acknowledge(&control, identity(), dispatch).unwrap();
         control.root_finish_transaction(identity(), transaction).unwrap();
+    }
+
+    /// #827: a retained class-pool refusal leaves the DPC's entered transaction and
+    /// DISPATCH_LEVEL service live while a fresh hardware interrupt reaches root.
+    #[test]
+    fn competing_irq_defers_while_raised_dpc_owns_running_class_service() {
+        let control = active_control();
+        let dispatch_page = HostedIrqDispatchPage::new(identity());
+        let service_page = HostedIrqServicePage::new(identity());
+        let transaction = control
+            .root_begin_transaction(identity(), HostedIrqTransactionClass::Dpc)
+            .unwrap();
+        let dpc = dispatch_page.root_publish(
+            &control, identity(), transaction, 0,
+            dispatch(HostedIrqDispatchKind::DeferredProcedure),
+        ).unwrap();
+        dispatch_page.worker_begin(&control, identity(), dpc).unwrap();
+        control.worker_raise_irql(identity(), transaction, 0, 2).unwrap();
+        let command = HostedIrqServiceCommand {
+            kind: HostedIrqServiceKind::ClassServiceRequest,
+            service_id: 2,
+            target_domain_id: 1099511627801,
+            target_domain_cookie: 37,
+            authority_cookie: 37,
+            grant: HostedIrqGrantIdentity::for_lane(identity(), 3).unwrap(),
+            argument_count: 4,
+            arguments: [0x1000, 0x2000, 0x2018, 0x3000, 0, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let service = service_page.worker_publish(
+            &control, identity(), transaction, 0, command,
+        ).unwrap();
+        assert_eq!(service_page.root_begin(&control, identity(), service), Ok(command));
+        let cursor = HostedIrqServiceCursor::new(identity(), transaction, dpc, service).unwrap();
+        let retained = HostedIrqServiceContinuation::retain_no_effect(cursor, command, (7u64, 9u64))
+            .unwrap();
+        let before = control.root_contention_snapshot(identity()).unwrap();
+        assert_eq!(before.active, Some(transaction));
+        assert_eq!(before.current_irql, 2);
+        assert_eq!(control.root_validate_active_transaction(identity(), transaction), Ok(()));
+        assert!(retained.matches(cursor, command, &(7u64, 9u64)));
+        assert!(!retained.matches(cursor, command, &(7u64, 10u64)));
+        let competing = control.root_begin_transaction(identity(), HostedIrqTransactionClass::Interrupt);
+        assert_eq!(control.root_contention_snapshot(identity()), Ok(before));
+        assert_eq!(service_page.root_running_command(&control, identity(), service), Ok(command));
+        assert_eq!(service_page.root_acknowledged(identity(), service), Ok(false));
+
+        let ready = retained.try_resume(cursor, command, (7u64, 9u64)).ok().unwrap();
+        assert_eq!(ready.into_parts(), (cursor, command, (7u64, 9u64)));
+        service_page.root_complete(&control, identity(), service, success(0)).unwrap();
+        service_page.worker_acknowledge(&control, identity(), service).unwrap();
+        assert_eq!(service_page.root_acknowledged(identity(), service), Ok(true));
+        control.worker_lower_irql(identity(), transaction, 2, 0).unwrap();
+        dispatch_page.worker_complete(&control, identity(), dpc, success(0)).unwrap();
+        dispatch_page.root_acknowledge(&control, identity(), dpc).unwrap();
+        control.root_finish_transaction(identity(), transaction).unwrap();
+        assert_eq!(control.root_validate_active_transaction(identity(), transaction),
+            Err(HostedIrqArenaError::StaleTransaction));
+        let next = control.root_begin_transaction(identity(), HostedIrqTransactionClass::Interrupt)
+            .unwrap();
+        assert_eq!(next.transaction, transaction.transaction + 1);
+        let irq = dispatch_page.root_publish(
+            &control, identity(), next, 0, dispatch(HostedIrqDispatchKind::InterruptService),
+        ).unwrap();
+        dispatch_page.worker_begin(&control, identity(), irq).unwrap();
+        dispatch_page.worker_complete(&control, identity(), irq, success(1)).unwrap();
+        dispatch_page.root_acknowledge(&control, identity(), irq).unwrap();
+        control.root_finish_transaction(identity(), next).unwrap();
+        assert_eq!(competing, Err(HostedIrqArenaError::Busy),
+            "an entered DPC owns raised IRQL until its own service and dispatch retire");
+    }
+
+    #[test]
+    fn competing_irq_rejects_stale_poisoned_and_idle_invalid_irql() {
+        let control = active_control();
+        // No public worker transition can leave raised IRQL in an idle arena. Seed that
+        // invalid state explicitly to ensure a real idle protocol fault stays rejected.
+        control.current_irql.store(2, Ordering::Release);
+        let bad_idle = control.root_contention_snapshot(identity()).unwrap();
+        assert_eq!(bad_idle.active, None);
+        assert_eq!(control.root_begin_transaction(identity(), HostedIrqTransactionClass::Interrupt),
+            Err(HostedIrqArenaError::InvalidIrql));
+        assert_eq!(control.root_contention_snapshot(identity()), Ok(bad_idle));
+        control.current_irql.store(0, Ordering::Release);
+        let current = control.root_begin_transaction(identity(), HostedIrqTransactionClass::Dpc)
+            .unwrap();
+        assert_eq!(current.transaction, 1);
+        control.worker_raise_irql(identity(), current, 0, 2).unwrap();
+        let live = control.root_contention_snapshot(identity()).unwrap();
+        let foreign = HostedIrqLaneIdentity::new(7, 9, 12).unwrap();
+        assert_eq!(control.root_begin_transaction(foreign, HostedIrqTransactionClass::Interrupt),
+            Err(HostedIrqArenaError::InvalidIdentity));
+        assert_eq!(control.root_contention_snapshot(identity()), Ok(live));
+        assert_eq!(control.record_first_fault(identity(), HostedIrqFaultRecord {
+            kind: HostedIrqFaultKind::WorkerFault,
+            transaction: current.transaction,
+            sequence: 1,
+            depth: 0,
+            direction: HostedIrqLaneDirection::Dispatch,
+            code: 0xc000_0005,
+            instruction_pointer: 0x1000,
+            address: 0x2000,
+            parameters: [0; 4],
+        }), Ok(true));
+        let poisoned = control.root_contention_snapshot(identity()).unwrap();
+        assert_eq!(control.root_validate_active_transaction(identity(), current),
+            Err(HostedIrqArenaError::Poisoned));
+        assert_eq!(control.root_begin_transaction(identity(), HostedIrqTransactionClass::Interrupt),
+            Err(HostedIrqArenaError::Poisoned));
+        assert_eq!(control.root_contention_snapshot(identity()), Ok(poisoned));
     }
 
     #[test]

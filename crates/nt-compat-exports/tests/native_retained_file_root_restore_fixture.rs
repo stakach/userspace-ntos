@@ -44,7 +44,7 @@ fn actual_retained_file_root_restore_requires_the_exact_live_owner() {
         fixture.push('\n'); fixture.push_str(block(POLICY, marker));
     }
     fixture.push_str("\n}\nimpl HostedPumpRestore {\n");
-    for marker in ["fn child_work_identity(", "fn has_outer_parent("] {
+    for marker in ["fn child_work_identity(", "unsafe fn ready_scheduler_restore(", "fn has_outer_parent("] {
         fixture.push_str(block(SCHEDULER, marker)); fixture.push('\n');
     }
     fixture.push_str("\n}\nimpl PendingSchedulerYield {\n");

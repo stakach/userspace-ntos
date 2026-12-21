@@ -1,0 +1,219 @@
+// Only physical owner, arena state, and activation-table boundaries are modeled here.
+// The broker's selector, service ownership predicate, physical witness construction,
+// and typed move-only continuation are all extracted from production.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HostedDpcOwner { domain_id: u64, domain_cookie: u64, lane_generation: u64 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct DpcIdentity { owner: HostedDpcOwner }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HostedDpcActivation { identity: DpcIdentity, sequence: u64 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct LaneIdentity { domain_id: u64, domain_cookie: u64, lane_generation: u64 }
+const SOURCE: LaneIdentity = LaneIdentity { domain_id: 24, domain_cookie: 37, lane_generation: 43 };
+const CLASS: LaneIdentity = LaneIdentity { domain_id: 25, domain_cookie: 38, lane_generation: 44 };
+const ACTIVATION: HostedDpcActivation = HostedDpcActivation { identity: DpcIdentity { owner: HostedDpcOwner {
+    domain_id: SOURCE.domain_id, domain_cookie: SOURCE.domain_cookie, lane_generation: SOURCE.lane_generation,
+} }, sequence: 21115 };
+mod nt_io_manager {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct HostedDomainId(pub u64);
+    impl HostedDomainId { pub fn raw(self) -> u64 { self.0 } }
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HostedDomainIdentity { domain_id: nt_io_manager::HostedDomainId, cookie: u64 }
+const SOURCE_DOMAIN: HostedDomainIdentity = HostedDomainIdentity { domain_id: nt_io_manager::HostedDomainId(24), cookie: 37 };
+const CLASS_DOMAIN: HostedDomainIdentity = HostedDomainIdentity { domain_id: nt_io_manager::HostedDomainId(25), cookie: 38 };
+mod nt_component_suspension { pub mod peer_registry {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct PeerRoute { pub badge: u64, pub endpoint: u64 }
+    impl PeerRoute { pub fn badge(self) -> u64 { self.badge } pub fn endpoint(self) -> u64 { self.endpoint } }
+} }
+use nt_component_suspension::peer_registry::PeerRoute;
+const ROUTE: PeerRoute = PeerRoute { badge: 51, endpoint: 53 };
+const REPLY: u64 = 59;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransactionClass { Dpc }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Transaction { id: u64, class: TransactionClass }
+const TRANSACTION: Transaction = Transaction { id: 47, class: TransactionClass::Dpc };
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Cursor { sequence: u64, depth: u8 }
+impl Cursor {
+    fn service(self) -> Self { self }
+    fn parent(self) -> Self { DISPATCH }
+    fn lane(self) -> LaneIdentity { SOURCE }
+    fn transaction(self) -> Transaction { TRANSACTION }
+}
+const DISPATCH: Cursor = Cursor { sequence: 21115, depth: 0 };
+const SERVICE: Cursor = Cursor { sequence: 212, depth: 0 };
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Kind { ClassServiceRequest, DmaGateWait, ProviderImport }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Grant { owner_domain_id: u64, owner_domain_cookie: u64, grant_generation: u64 }
+const GRANT: Grant = Grant { owner_domain_id: 24, owner_domain_cookie: 37, grant_generation: 43 };
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct ServiceCommand { kind: Kind, service_id: u64, target_domain_id: u64, target_domain_cookie: u64,
+    authority_cookie: u64, grant: Grant, arguments: [u64; 4] }
+impl ServiceCommand { fn valid(self) -> bool { self.service_id != 0 } }
+const COMMAND: ServiceCommand = ServiceCommand { kind: Kind::ClassServiceRequest, service_id: 2,
+    target_domain_id: 25, target_domain_cookie: 38, authority_cookie: 38, grant: GRANT, arguments: [0; 4] };
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HostedIrqServiceStep { lane_index: usize, cursor: Cursor, route: PeerRoute, reply: u64, command: ServiceCommand }
+const STEP: HostedIrqServiceStep = HostedIrqServiceStep { lane_index: 0, cursor: SERVICE, route: ROUTE, reply: REPLY, command: COMMAND };
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Channel { ingress_route: Option<PeerRoute>, reply_cap: u64, tcb: u64, pml4: u64, fault_ep: u64 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct HostedIrqLaneView { projection_instance: usize, identity: LaneIdentity, arena_va: u64,
+    shared_va: u64, cnode: u64, channel: Channel, badge: u64 }
+const LANE: HostedIrqLaneView = HostedIrqLaneView { projection_instance: 7, identity: SOURCE,
+    arena_va: 0x1000, shared_va: 0x2000, cnode: 61, badge: ROUTE.badge,
+    channel: Channel { ingress_route: Some(ROUTE), reply_cap: REPLY, tcb: 67, pml4: 71, fault_ep: ROUTE.endpoint } };
+const CLASS_LANE: HostedIrqLaneView = HostedIrqLaneView { projection_instance: 8, identity: CLASS,
+    arena_va: 0x3000, shared_va: 0x4000, cnode: 73, badge: 79,
+    channel: Channel { ingress_route: None, reply_cap: 0, tcb: 83, pml4: 89, fault_ep: 97 } };
+#[derive(Clone, Copy)]
+struct Binding { projection_instance: usize, projection_domain: HostedDomainIdentity }
+#[derive(Clone, Copy)]
+struct HostedIrqConnection { binding: Binding, lane_generation: u64, active: bool }
+const CONNECTION: HostedIrqConnection = HostedIrqConnection { binding: Binding {
+    projection_instance: LANE.projection_instance, projection_domain: SOURCE_DOMAIN }, lane_generation: SOURCE.lane_generation, active: true };
+fn hosted_irq_connection_active(connection: HostedIrqConnection) -> bool { connection.active }
+static mut LIVE_LANES: [HostedIrqLaneView; 2] = [LANE, CLASS_LANE];
+static mut ARENA_ACTIVE: bool = true;
+static mut ARENA_TRANSACTION: Transaction = TRANSACTION;
+static mut RUNNING: Option<(Cursor, ServiceCommand)> = Some((SERVICE, COMMAND));
+struct Control;
+impl Control {
+    fn root_validate_active_transaction(&self, identity: LaneIdentity, transaction: Transaction) -> Result<(), ()> {
+        unsafe { (ARENA_ACTIVE && identity == SOURCE && transaction == ARENA_TRANSACTION).then_some(()).ok_or(()) }
+    }
+}
+struct ServicePage;
+impl ServicePage {
+    fn root_running_command(&self, _: &Control, identity: LaneIdentity, token: Cursor) -> Result<ServiceCommand, ()> {
+        unsafe { RUNNING.filter(|(cursor, _)| identity == SOURCE && *cursor == token).map(|(_, command)| command).ok_or(()) }
+    }
+}
+struct Arena { control: Control, service: [ServicePage; 1] }
+static ARENA: Arena = Arena { control: Control, service: [ServicePage] };
+impl HostedIrqLaneView { unsafe fn arena(self) -> &'static Arena { &ARENA } }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhysicalSourceKind { Interrupt(LaneIdentity) }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PhysicalDomain { Hosted(HostedDomainIdentity) }
+#[derive(Clone, Copy)]
+struct PhysicalSource { kind: PhysicalSourceKind, domain: PhysicalDomain, tcb: u64, pml4: u64 }
+const SOURCE_PHYSICAL: PhysicalSource = PhysicalSource { kind: PhysicalSourceKind::Interrupt(SOURCE),
+    domain: PhysicalDomain::Hosted(SOURCE_DOMAIN), tcb: LANE.channel.tcb, pml4: LANE.channel.pml4 };
+static mut CURRENT_REPLY: u64 = REPLY;
+static mut PHYSICAL_SOURCE: PhysicalSource = SOURCE_PHYSICAL;
+pub mod runtime {
+    pub use super::{PhysicalDomain, PhysicalSourceKind};
+    use super::*;
+    pub fn current_reply(route: PeerRoute) -> Result<u64, ()> { unsafe {
+        (route == ROUTE).then_some(CURRENT_REPLY).ok_or(())
+    } }
+    pub fn physical_source(route: PeerRoute) -> Result<PhysicalSource, ()> { unsafe {
+        (route == ROUTE).then_some(PHYSICAL_SOURCE).ok_or(())
+    } }
+}
+mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub use crate::runtime; } } }
+unsafe fn hosted_irq_lanes() -> Option<&'static [HostedIrqLaneView]> { Some(&*core::ptr::addr_of!(LIVE_LANES)) }
+unsafe fn lane_view_for_domain(projection: usize, domain: HostedDomainIdentity, generation: u64) -> Result<HostedIrqLaneView, ()> {
+    hosted_irq_lanes().unwrap().iter().copied().find(|lane| lane.projection_instance == projection
+        && lane.identity.domain_id == domain.domain_id.raw() && lane.identity.domain_cookie == domain.cookie
+        && lane.identity.lane_generation == generation).ok_or(())
+}
+unsafe fn lane_view(connection: HostedIrqConnection) -> Result<HostedIrqLaneView, ()> {
+    lane_view_for_domain(connection.binding.projection_instance, connection.binding.projection_domain,
+        connection.lane_generation)
+}
+unsafe fn lane_view_for_dpc_owner(owner: HostedDpcOwner) -> Result<HostedIrqLaneView, ()> {
+    hosted_irq_lanes().unwrap().iter().copied().find(|lane| lane.identity.domain_id == owner.domain_id
+        && lane.identity.domain_cookie == owner.domain_cookie && lane.identity.lane_generation == owner.lane_generation).ok_or(())
+}
+static mut OWNED_ACTIVATION: Option<HostedDpcActivation> = Some(ACTIVATION);
+fn hosted_dpc_activation_owned(activation: HostedDpcActivation) -> bool { unsafe { OWNED_ACTIVATION == Some(activation) } }
+mod hosted_class_callback_thunk {
+    use super::*;
+    pub fn published_irq_class_lane(id: u64, source: HostedDomainIdentity, target: HostedDomainIdentity)
+        -> Option<(usize, usize, LaneIdentity)> { unsafe {
+        (id == COMMAND.service_id && source == SOURCE_DOMAIN && target == CLASS_DOMAIN)
+            .then_some((LANE.projection_instance, CLASS_LANE.projection_instance, LIVE_LANES[1].identity))
+    } }
+}
+struct ActiveLane { lane: HostedIrqLaneView, transaction: Transaction, parked_services: Vec<Cursor> }
+struct HostedIrqRootSession {
+    lanes: Vec<ActiveLane>, call_frames: Vec<()>, pending_imports: Vec<()>, wall: Option<()>,
+    dma_gate_wait: Option<HostedIrqServiceStep>, deferred_class_step: Option<HostedIrqServiceStep>,
+    dpc_grant: Option<(LaneIdentity, Grant)>,
+}
+impl HostedIrqRootSession {
+    fn lane(&self, index: usize) -> Result<HostedIrqLaneView, ()> { self.lanes.get(index).map(|state| state.lane).ok_or(()) }
+}
+static mut RETAINED_CLASS_DPCS: Vec<RetainedClassDpcSession> = Vec::new();
+unsafe fn select(connection: HostedIrqConnection) -> bool { broker::retained_class_dpc_blocks_interrupt(connection) }
+fn witness() -> ClassServicePhysicalOwner { ClassServicePhysicalOwner { route: ROUTE, reply: REPLY,
+    activation: ACTIVATION, port_instance: LANE.projection_instance, class_instance: CLASS_LANE.projection_instance, class_lane: CLASS } }
+unsafe fn reset() {
+    LIVE_LANES = [LANE, CLASS_LANE]; ARENA_ACTIVE = true; ARENA_TRANSACTION = TRANSACTION;
+    RUNNING = Some((SERVICE, COMMAND)); CURRENT_REPLY = REPLY; PHYSICAL_SOURCE = SOURCE_PHYSICAL;
+    OWNED_ACTIVATION = Some(ACTIVATION);
+    RETAINED_CLASS_DPCS = vec![RetainedClassDpcSession {
+        session: HostedIrqRootSession { lanes: vec![ActiveLane { lane: LANE, transaction: TRANSACTION,
+            parked_services: vec![SERVICE] }], call_frames: vec![], pending_imports: vec![], wall: None,
+            dma_gate_wait: None, deferred_class_step: Some(STEP), dpc_grant: Some((SOURCE, GRANT)) },
+        activation: ACTIVATION, dispatch: DISPATCH,
+        continuation: nt_hosted_runtime::HostedIrqServiceContinuation::retain_no_effect(SERVICE, COMMAND, witness()).unwrap(),
+    }];
+}
+unsafe fn assert_retained() {
+    assert_eq!(RETAINED_CLASS_DPCS.len(), 1);
+    let row = &RETAINED_CLASS_DPCS[0];
+    assert_eq!(row.activation, ACTIVATION);
+    assert_eq!(row.dispatch, DISPATCH);
+    assert_eq!(row.session.lanes[0].parked_services, [SERVICE]);
+    assert_eq!(row.session.deferred_class_step, Some(STEP));
+    assert!(row.continuation.matches(SERVICE, COMMAND, &witness()));
+}
+#[test]
+fn exact_retained_source_only_blocks_without_consuming_the_continuation() { unsafe {
+    reset();
+    assert!(select(CONNECTION));
+    assert!(select(CONNECTION));
+    assert_retained();
+    let class_connection = HostedIrqConnection { binding: Binding { projection_instance: CLASS_LANE.projection_instance,
+        projection_domain: CLASS_DOMAIN }, lane_generation: CLASS.lane_generation, active: true };
+    assert!(!select(class_connection));
+    assert!(!select(HostedIrqConnection { lane_generation: SOURCE.lane_generation + 1, ..CONNECTION }));
+    assert!(!select(HostedIrqConnection { active: false, ..CONNECTION }));
+    let wrong_projection = HostedIrqConnection { binding: Binding { projection_instance: 99,
+        ..CONNECTION.binding }, ..CONNECTION };
+    assert!(!select(wrong_projection));
+    assert_retained();
+    assert!(select(CONNECTION));
+    RETAINED_CLASS_DPCS.clear();
+    assert!(!select(CONNECTION));
+} }
+#[test]
+fn stale_private_bank_channel_or_reply_is_not_certified_busy() { unsafe {
+    reset(); LIVE_LANES[0].arena_va += 0x1000; assert!(!select(CONNECTION)); assert_retained();
+    reset(); LIVE_LANES[0].shared_va += 0x1000; assert!(!select(CONNECTION)); assert_retained();
+    reset(); LIVE_LANES[0].cnode += 1; assert!(!select(CONNECTION)); assert_retained();
+    reset(); LIVE_LANES[0].channel.tcb += 1; assert!(!select(CONNECTION)); assert_retained();
+    reset(); LIVE_LANES[0].channel.pml4 += 1; assert!(!select(CONNECTION)); assert_retained();
+    reset(); LIVE_LANES[0].channel.ingress_route = None; assert!(!select(CONNECTION)); assert_retained();
+    reset(); LIVE_LANES[0].channel.reply_cap += 1; assert!(!select(CONNECTION)); assert_retained();
+    reset(); CURRENT_REPLY += 1; assert!(!select(CONNECTION)); assert_retained();
+    reset(); PHYSICAL_SOURCE.tcb += 1; assert!(!select(CONNECTION)); assert_retained();
+} }
+#[test]
+fn stale_activation_arena_grant_or_class_witness_is_not_certified_busy() { unsafe {
+    reset(); OWNED_ACTIVATION = None; assert!(!select(CONNECTION)); assert_retained();
+    reset(); ARENA_ACTIVE = false; assert!(!select(CONNECTION)); assert_retained();
+    reset(); ARENA_TRANSACTION.id += 1; assert!(!select(CONNECTION)); assert_retained();
+    reset(); RUNNING = None; assert!(!select(CONNECTION)); assert_retained();
+    reset(); RUNNING.as_mut().unwrap().1.arguments[0] = 1; assert!(!select(CONNECTION)); assert_retained();
+    reset(); RETAINED_CLASS_DPCS[0].session.dpc_grant = None; assert!(!select(CONNECTION)); assert_retained();
+    reset(); LIVE_LANES[1].identity.lane_generation += 1; assert!(!select(CONNECTION)); assert_retained();
+} }
