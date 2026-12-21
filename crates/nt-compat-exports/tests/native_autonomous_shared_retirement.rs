@@ -13,11 +13,14 @@ fn item<'a>(source:&'a str,signature:&str)->&'a str{
 fn actual_autonomous_parent_restore_is_distinct_from_thread_cleanup(){
     let retry = item(DRIVER,"unsafe fn retry_exited_hosted_system_thread_after_publication(")
         .replacen("unsafe fn", "pub(super) unsafe fn", 1);
-    let fixture=format!("{SUPPORT}\nmod driver_launch {{use super::*; pub fn autonomous_pump_channel(route:Route)->Option<PumpChannel>{{ (route==CHILD).then_some(PumpChannel{{reply_cap:92}}) }} {}\n{retry}\nmod hosted_thread_resources {{use super::*; {RESOURCE_SUPPORT}\n{}\n{} }} }}\n{}\n{CASES}",
-        item(DRIVER,"pub(crate) unsafe fn terminate_failed_autonomous_service("),
-        item(RESOURCES,"pub(super) unsafe fn retire_failed_autonomous_thread("),
-        item(RESOURCES,"pub(super) unsafe fn retire_thread("),
-        item(PUMP,"pub(super) unsafe fn service_autonomous(").replace("pub(super)","pub(crate)"));
+    let driver_outcome = item(DRIVER,"pub(crate) enum AutonomousRetirementOutcome {");
+    let driver_scoped = item(DRIVER,"pub(crate) unsafe fn terminate_failed_autonomous_service_scoped(");
+    let match_enrollment = item(RESOURCES,"fn autonomous_enrollment_matches(");
+    let failed = item(RESOURCES,"pub(super) unsafe fn retire_failed_autonomous_thread(");
+    let retire = item(RESOURCES,"pub(super) unsafe fn retire_thread(");
+    let pump_scoped = item(PUMP,"unsafe fn service_autonomous_scoped(");
+    let pump = item(PUMP,"pub(super) unsafe fn service_autonomous(").replace("pub(super)","pub(crate)");
+    let fixture=format!("{SUPPORT}\nmod driver_launch {{use super::*; pub fn autonomous_pump_channel(route:Route)->Option<PumpChannel>{{ (route==CHILD).then_some(PumpChannel{{reply_cap:92}}) }} #[derive(Clone,Copy,Debug,PartialEq,Eq)] {driver_outcome}\n{driver_scoped}\n{retry}\nmod hosted_thread_resources {{use super::*; {RESOURCE_SUPPORT}\n{failed}\n{match_enrollment}\n{retire} }} }}\n{pump_scoped}\n{pump}\n{CASES}");
     let directory=std::env::temp_dir().join(format!("ntos-autonomous-shared-retirement-{}",std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let source=directory.join("fixture.rs");
@@ -127,8 +130,20 @@ mod hosted_ingress_sources{use super::*;
         FINISHED_PHYSICAL+=1;true
     }
 }
+mod executive_ingress {
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]
+    pub enum AutonomousServiceProgress { Idle, Progressed, RootContained }
+    pub fn ordinary_autonomous_retirement_scope() -> bool { false }
+}
 pub mod runtime{
     use super::*;
+    #[derive(Clone,Copy)] pub struct AutonomousRetirementKey;
+    pub fn prepare_root_autonomous_retirement(_:Route,_:PhysicalSource,_:usize)->Result<AutonomousRetirementKey,Error>{
+        panic!("held-parent service cannot use root-only containment")
+    }
+    pub fn contain_root_autonomous_retirement(_:AutonomousRetirementKey)->bool{unreachable!()}
+    pub fn root_autonomous_transport_stopped(_:Route,_:usize,_:PhysicalSource)->bool{false}
+    pub fn note_autonomous_service_cancelled(_:Route,_:usize){}
     pub use super::Error;
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]
     pub enum PhysicalDomain{Hosted(u64),Other}

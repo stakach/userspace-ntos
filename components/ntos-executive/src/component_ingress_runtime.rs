@@ -55,7 +55,12 @@ pub(crate) use services::{
 
 #[path = "component_ingress_retirement.rs"]
 mod retirement;
-pub(crate) use retirement::retire;
+pub(crate) use retirement::{
+    retire, prepare_root_autonomous_retirement, contain_root_autonomous_retirement,
+    note_autonomous_service_cancelled, root_autonomous_transport_stopped,
+    AutonomousRetirementKey, autonomous_retirement_next_deadline, autonomous_retirement_due,
+    autonomous_retirement_wake_due, redrive_autonomous_retirements,
+};
 
 #[path = "component_ingress_hosted.rs"]
 mod hosted;
@@ -1348,6 +1353,18 @@ pub(crate) unsafe fn owns_ingress_reply(reply: u64) -> bool {
                     .binding(route.identity().lane)
                     .is_ok_and(|binding| binding.reply_object == reply)
             })
+}
+
+/// No other physical execution or nested parent is eligible for root-only containment.
+pub(crate) unsafe fn autonomous_root_execution_clear() -> bool {
+    !lanes().execution_busy() && !receive_child_pending() && !nested::any_retained_parent()
+}
+
+pub(crate) unsafe fn service_autonomous_at_root() -> Result<crate::executive_ingress::AutonomousServiceProgress, Error> {
+    let Some(route) = next_autonomous()? else {
+        return Ok(crate::executive_ingress::AutonomousServiceProgress::Idle);
+    };
+    crate::spawn_hosts::shared_pump::service_autonomous_at_root(route)
 }
 
 pub(crate) unsafe fn service_autonomous() -> Result<bool, Error> {

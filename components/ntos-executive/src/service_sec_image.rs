@@ -9248,6 +9248,14 @@ unsafe fn request_committed_report_poll_at_ordinary_receive() {
 unsafe fn prepare_service_receive(
     handler: &mut ExecNtHandler,
 ) -> bool {
+    // A timer only announces the retained retry. Its exact owner may enter retirement once
+    // the ordinary root scope is free, even if a parked turn already consumed the wake.
+    if crate::spawn_hosts::shared_ingress::owner::runtime::autonomous_retirement_due()
+        && crate::executive_ingress::ordinary_autonomous_retirement_scope()
+    {
+        let _message = crate::ipc_message::SavedMessageBuffer::capture();
+        let _ = crate::spawn_hosts::shared_ingress::owner::runtime::redrive_autonomous_retirements();
+    }
     loop {
         match component_resume::prepare_receive(handler) {
             component_resume::ReceivePreparation::Ready => {

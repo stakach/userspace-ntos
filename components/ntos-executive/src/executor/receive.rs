@@ -10,6 +10,7 @@
 
 use super::*;
 use super::loop_flow::queued_child_yield_owns_dispatch;
+use crate::executive_ingress::ReceiveScope;
 
 /// The badge and message registers of one received event.
 pub(super) type Received = (u64, u64, u64, u64, u64, u64);
@@ -45,6 +46,9 @@ fn settle(
             exit.record(b"ingress-retained");
             ControlFlow::Break(Turn::Exit)
         }
+        // The exact contained autonomous owner returns to a no-message maintenance turn.
+        crate::executive_ingress::ReceiveOutcome::AutonomousContained =>
+            ControlFlow::Break(Turn::Rescan),
         // A parked turn's poll found nothing: its next turn is a selection pass alone.
         crate::executive_ingress::ReceiveOutcome::Empty => ControlFlow::Break(Turn::Rescan),
     }
@@ -182,8 +186,8 @@ pub(super) unsafe fn receive(
     reply: impl FnOnce() -> u64,
 ) -> ControlFlow<Turn, Received> {
     assert!(crate::executive_ingress::handles(ep));
-    let blocking = prepare_receive(ingress, nt_handler, exit, false)?;
-    settle(ingress, nt_handler, exit, crate::executive_ingress::receive_waiting(reply(), blocking))
+    let (blocking, scope) = prepare_receive(ingress, nt_handler, exit, false)?;
+    settle(ingress, nt_handler, exit, crate::executive_ingress::receive_waiting(reply(), blocking, scope))
 }
 
 /// Was `component_client_reply_recv!`. `reply_message` yields the Reply slot, the message
@@ -198,10 +202,10 @@ pub(super) unsafe fn reply_receive(
 ) -> ControlFlow<Turn, Received> {
     assert!(crate::executive_ingress::handles(ep));
     crate::hot_service_latency_census::reply_preparing();
-    let blocking = prepare_receive(ingress, nt_handler, exit, true)?;
+    let (blocking, scope) = prepare_receive(ingress, nt_handler, exit, true)?;
     let (reply, len, r0, r1, r2, r3) = reply_message();
     settle(ingress, nt_handler, exit,
-        crate::executive_ingress::reply_receive_waiting(reply, len, r0, r1, r2, r3, blocking))
+        crate::executive_ingress::reply_receive_waiting(reply, len, r0, r1, r2, r3, blocking, scope))
 }
 
 /// The value-only send result is observed before the next receive. The normal
@@ -217,10 +221,10 @@ pub(super) unsafe fn reply_receive_observed(
 ) -> ControlFlow<Turn, Received> {
     assert!(crate::executive_ingress::handles(ep));
     crate::hot_service_latency_census::reply_preparing();
-    let blocking = prepare_receive(ingress, nt_handler, exit, true)?;
+    let (blocking, scope) = prepare_receive(ingress, nt_handler, exit, true)?;
     let (reply, len, r0, r1, r2, r3) = reply_message();
     settle(ingress, nt_handler, exit, crate::executive_ingress::reply_receive_observed(
-        reply, len, r0, r1, r2, r3, on_send, blocking))
+        reply, len, r0, r1, r2, r3, on_send, blocking, scope))
 }
 
 /// What the root's next receive does under a raised queued-callback fence.
@@ -331,7 +335,7 @@ unsafe fn prepare_receive(
     nt_handler: &mut ExecNtHandler,
     exit: &mut LoopExit,
     reply: bool,
-) -> ControlFlow<Turn, bool> {
+) -> ControlFlow<Turn, (bool, ReceiveScope)> {
     let fail = |exit: &mut LoopExit, receipt: &'static [u8]| {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         exit.stop_ssn = 0;
@@ -351,8 +355,9 @@ unsafe fn prepare_receive(
         }
         // Direct root work cannot make progress while the child owns this receive. The armed
         // storage/page-in shot or an IRQ wakes the exact continuation.
-        return ControlFlow::Continue(true);
+        return ControlFlow::Continue((true, ReceiveScope::Isolated));
     }
+    let mut scope = ReceiveScope::Isolated;
     let add_device = parked_turn_snapshot().add_device_exclusive;
     let queued_fence = if add_device || !parked_turn_snapshot().queued_callback_exclusive {
         QueuedFenceReceive::Ordinary
@@ -379,8 +384,9 @@ unsafe fn prepare_receive(
         if !prepare_service_receive(nt_handler) {
             return fail(exit, receipt(b"queued-work-receive-poll", b"queued-work-reply-poll"));
         }
+        scope = ReceiveScope::OrdinaryExecutor;
     }
-    ControlFlow::Continue(parked_receive_blocks(ingress, nt_handler))
+    ControlFlow::Continue((parked_receive_blocks(ingress, nt_handler), scope))
 }
 
 /// The root's one decision whether its receive may block. A parked turn's receive never

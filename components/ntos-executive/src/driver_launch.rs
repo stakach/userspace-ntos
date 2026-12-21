@@ -71086,20 +71086,35 @@ fn physical_cnode_for_pump_channel(
         .then_some(enrollment.cnode)
 }
 
-/// A fatal autonomous service ends the actual thread and permits parent restoration only
-/// after its exact shared transport is retired. Its separate semantic cleanup remains owned.
+/// SharedRetired permits restoring the actual parent. RootContained only certifies
+/// execution exclusion at an ordinary, parentless root receive boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutonomousRetirementOutcome {
+    SharedRetired,
+    RootContained,
+    Retained,
+}
+
+/// The existing nested wall path may progress only after full shared retirement.
 pub(crate) unsafe fn terminate_failed_autonomous_service(
     route: nt_component_suspension::peer_registry::PeerRoute,
 ) -> bool {
+    terminate_failed_autonomous_service_scoped(route, false) == AutonomousRetirementOutcome::SharedRetired
+}
+
+pub(crate) unsafe fn terminate_failed_autonomous_service_scoped(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    root_containment: bool,
+) -> AutonomousRetirementOutcome {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     let Ok(source) = runtime::physical_source(route) else {
-        return false;
+        return AutonomousRetirementOutcome::Retained;
     };
     let runtime::PhysicalDomain::Hosted(domain) = source.domain else {
-        return false;
+        return AutonomousRetirementOutcome::Retained;
     };
     let runtime::PhysicalSourceKind::SystemThread { handle } = source.kind else {
-        return false;
+        return AutonomousRetirementOutcome::Retained;
     };
     let Some(thread) = (&*core::ptr::addr_of!(HOSTED_DRIVER_THREAD_RUNTIMES))
         .as_ref()
@@ -71114,9 +71129,17 @@ pub(crate) unsafe fn terminate_failed_autonomous_service(
         })
         .copied()
     else {
-        return false;
+        return AutonomousRetirementOutcome::Retained;
     };
-    hosted_thread_resources::retire_failed_autonomous_thread(thread, source, route)
+    hosted_thread_resources::retire_failed_autonomous_thread(thread, source, route, root_containment)
+}
+
+/// Redrive only the exact retained autonomous Construction selected by the root's
+/// scoped transport drain. Live route resolution is no longer required or valid.
+pub(crate) unsafe fn retry_stopped_autonomous_retirement(
+    key: crate::spawn_hosts::shared_ingress::owner::runtime::AutonomousRetirementKey,
+) -> Option<bool> {
+    hosted_thread_resources::retry_stopped_autonomous_retirement(key)
 }
 
 pub(crate) unsafe fn autonomous_pump_channel(

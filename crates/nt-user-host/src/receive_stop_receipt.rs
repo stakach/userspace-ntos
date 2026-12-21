@@ -40,6 +40,8 @@ pub enum ReceiveRetention {
     UnsettledChild,
     /// The shared receive or its classification failed.
     ReceiveError,
+    /// A root-origin autonomous retirement still owns unresolved physical custody.
+    AutonomousRetirement,
     /// A Reply that was not delivered could not be quarantined.
     UndeliveredReply,
 }

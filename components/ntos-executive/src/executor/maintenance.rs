@@ -338,7 +338,7 @@ pub(super) unsafe fn maintain(
         }
         let blocking = super::loop_receive::parked_receive_blocks(&mut lp.ingress, nt_handler);
         let received = crate::executive_ingress::receive_waiting(
-            local().reply_main_slot.load(Ordering::Relaxed), blocking);
+            local().reply_main_slot.load(Ordering::Relaxed), blocking, crate::executive_ingress::ReceiveScope::Isolated);
         let received = match received {
             crate::executive_ingress::ReceiveOutcome::Empty => return ControlFlow::Break(Turn::Rescan),
             crate::executive_ingress::ReceiveOutcome::Message(received) => {
@@ -346,7 +346,8 @@ pub(super) unsafe fn maintain(
                 lp.ingress.receive_page_holder_ingress.clear();
                 received
             }
-            crate::executive_ingress::ReceiveOutcome::RetainedFailure(_) => {
+            crate::executive_ingress::ReceiveOutcome::RetainedFailure(_)
+            | crate::executive_ingress::ReceiveOutcome::AutonomousContained => {
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 lp.exit.stop_ssn = 0;
                 lp.exit.record(b"restored-ingress-retained");

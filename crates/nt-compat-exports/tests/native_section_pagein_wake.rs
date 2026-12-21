@@ -157,7 +157,17 @@ mod service_sec_image {
         HELD_OWNER.load(Ordering::Acquire).then_some(())
     }
 }
+// No autonomous retirement is pending in this independent wake fixture.
+mod executive_ingress {
+    pub fn ordinary_autonomous_retirement_scope() -> bool { unreachable!() }
+}
+mod ipc_message {
+    pub struct SavedMessageBuffer;
+    impl SavedMessageBuffer { pub fn capture() -> Self { unreachable!() } }
+}
 mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+    pub fn autonomous_retirement_due() -> bool { false }
+    pub unsafe fn redrive_autonomous_retirements() -> usize { unreachable!() }
     pub fn receive_child_pending() -> bool { false }
 }}}}
 "#;

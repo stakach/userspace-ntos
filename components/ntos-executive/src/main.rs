@@ -3065,6 +3065,8 @@ const DELAY_TIMER_SOURCE_KERNEL_YIELD_RETRY: u64 = 52;
 const DELAY_TIMER_SOURCE_KERNEL_RESUMED_SOURCE: u64 = 70;
 /// The native SYSTEM WAL batch has an independent publication on the mounted timer.
 const DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH: u64 = 71;
+/// A contained autonomous transport has its own finite retirement retry.
+const DELAY_TIMER_SOURCE_AUTONOMOUS_RETIREMENT: u64 = 72;
 const DELAY_TIMER_SOURCE_ALPC_TIMEOUT: u64 = 53;
 /// A kept backend pump returned while a row's copy or ACK waited for it (#420).
 const DELAY_TIMER_SOURCE_COMPLETION_RETRY: u64 = 54;
@@ -6670,7 +6672,7 @@ pub(crate) static DRAIN_DUE_HITS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SCHED_RUNTIME_READ_FAILURES: AtomicU64 = AtomicU64::new(0);
 /// Per-sub-drain cost. `delay_timer_drain_due_work` fans out to independently timed wake paths;
 /// one of them owns the whole boot, so they are timed individually.
-pub(crate) const SUBDRAIN_N: usize = 30;
+pub(crate) const SUBDRAIN_N: usize = 31;
 pub(crate) static SUBDRAIN_TICKS: [AtomicU64; SUBDRAIN_N] =
     [const { AtomicU64::new(0) }; SUBDRAIN_N];
 pub(crate) static SUBDRAIN_WOKEN: [AtomicU64; SUBDRAIN_N] =
@@ -17933,6 +17935,7 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
         + subdrain!(26, driver_launch::hosted_driver_dynamic_delete::wake_due(now_100ns))
         + subdrain!(27, driver_launch::hosted_provider_export_lane::wake_due(now_100ns))
         + subdrain!(28, spawn_hosts::shared_ingress::owner::runtime::nested::wake_abort_due(now_100ns))
+        + subdrain!(30, spawn_hosts::shared_ingress::owner::runtime::autonomous_retirement_wake_due(now_100ns))
         + subdrain!(29, unsafe { win32k_glue::win32k_startup_restore_wake_due(now_100ns) })
         + subdrain!(29, unsafe {
             service_sec_image::kernel_provider_activation::yield_retry::wake_due(now_100ns) })

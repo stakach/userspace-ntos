@@ -617,6 +617,7 @@ pub(crate) fn trace_hook_root_receive_outcome(outcome: &crate::executive_ingress
         crate::executive_ingress::ReceiveOutcome::PageBusy(_) => (3, 0, 0),
         crate::executive_ingress::ReceiveOutcome::RetainedFailure(_) => (4, 0, 0),
         crate::executive_ingress::ReceiveOutcome::Empty => (5, 0, 0),
+        crate::executive_ingress::ReceiveOutcome::AutonomousContained => (6, 0, 0),
     };
     print_str(b"[hook-root-return] sample/now/kind/badge/info/irq/pending/ticks/shot-armed/shot-wake/source=");
     for value in [sample, monotonic_time_100ns(), kind, badge, info,

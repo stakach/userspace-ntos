@@ -1895,13 +1895,46 @@ pub(super) unsafe fn service_wait_yields(ch: &PumpChannel) -> bool {
 }
 
 pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, runtime::Error> {
+    use crate::executive_ingress::AutonomousServiceProgress as Progress;
+    match service_autonomous_scoped(route, false)? {
+        Progress::Idle => Ok(false),
+        Progress::Progressed => Ok(true),
+        Progress::RootContained => Err(runtime::Error::Retirement),
+    }
+}
+
+pub(super) unsafe fn service_autonomous_at_root(
+    route: PeerRoute,
+) -> Result<crate::executive_ingress::AutonomousServiceProgress, runtime::Error> {
+    use crate::executive_ingress::{ordinary_autonomous_retirement_scope, AutonomousServiceProgress as Progress};
+    // The caller has selected a real autonomous candidate. Only this attempt needs a
+    // strict root-scope/Reply witness; an ordinary receive with no candidate does not.
+    if !ordinary_autonomous_retirement_scope() {
+        return service_autonomous_scoped(route, false);
+    }
+    let selector = crate::root_reply_park::observe_root_selector();
+    let result = service_autonomous_scoped(route, true)?;
+    if result == Progress::RootContained
+        && (!ordinary_autonomous_retirement_scope()
+            || crate::root_reply_park::observe_root_selector() != selector)
+    {
+        return Err(runtime::Error::Retirement);
+    }
+    Ok(result)
+}
+
+unsafe fn service_autonomous_scoped(
+    route: PeerRoute, root_origin: bool,
+) -> Result<crate::executive_ingress::AutonomousServiceProgress, runtime::Error> {
+    use crate::executive_ingress::AutonomousServiceProgress as Progress;
     // A running autonomous lane (including an already-resumed wait) belongs to
     // its current continuation. Do not park it to admit itself as a new Call.
     if runtime::running_lane() == Some(route.identity().lane) {
-        return Ok(false);
+        return Ok(Progress::Idle);
     }
     runtime::note_autonomous_attempt(route);
     let mut parent = runtime::nested::park_current()?;
+    let root_containment = root_origin && parent.is_none();
     let serviced = (|| {
         let resumed = match runtime::autonomous_acknowledged_wait_identity(route)? {
             Some((dispatch, reply, token)) =>
@@ -1956,11 +1989,19 @@ pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, runtim
         Ok(progressed) => progressed,
         Err(_) => {
             autonomous_failure_diag(route, b"terminate/drain");
-            if !crate::driver_launch::terminate_failed_autonomous_service(route) {
-                autonomous_failure_diag(route, b"uncertain; parent retained");
-                return Err(runtime::Error::Retirement);
+            use crate::driver_launch::AutonomousRetirementOutcome;
+            match crate::driver_launch::terminate_failed_autonomous_service_scoped(
+                route, root_containment,
+            ) {
+                AutonomousRetirementOutcome::SharedRetired => true,
+                AutonomousRetirementOutcome::RootContained if root_containment
+                    && parent.is_none() =>
+                    return Ok(Progress::RootContained),
+                _ => {
+                    autonomous_failure_diag(route, b"uncertain; parent retained");
+                    return Err(runtime::Error::Retirement);
+                }
             }
-            true
         }
     };
     trace_ps_create_event(b"autonomous-restore-enter", route, 0, 0);
@@ -1969,7 +2010,7 @@ pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, runtim
         return Err(error);
     }
     trace_ps_create_event(b"autonomous-restore-return", route, 0, 0);
-    Ok(progressed)
+    Ok(if progressed { Progress::Progressed } else { Progress::Idle })
 }
 
 unsafe fn autonomous_failure_diag(route: PeerRoute, stage: &[u8]) {

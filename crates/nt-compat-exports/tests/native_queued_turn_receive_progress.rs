@@ -69,6 +69,8 @@ use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Turn { Next, Exit }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReceiveScope { Isolated, OrdinaryExecutor }
 
 /// What the queue owner selects for the root now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -248,7 +250,7 @@ static TEST_LOCK: Mutex<()> = Mutex::new(());
 fn prepare(
     action: Action,
     script: &[(Action, ConnectPumpSettlement)],
-) -> [(ControlFlow<Turn, bool>, Option<&'static [u8]>, Vec<&'static str>); 2] {
+) -> [(ControlFlow<Turn, (bool, ReceiveScope)>, Option<&'static [u8]>, Vec<&'static str>); 2] {
     [false, true].map(|reply| {
         {
             let mut state = state();
@@ -263,11 +265,20 @@ fn prepare(
         let mut exit = LoopExit::default();
         let flow = unsafe { prepare_receive(&mut ingress, &mut ExecNtHandler, &mut exit, reply) };
         assert!(state().script.is_empty(), "every scripted settlement ran");
-        (flow, exit.reason, std::mem::take(&mut state().effects))
+        let effects = std::mem::take(&mut state().effects);
+        if let ControlFlow::Continue((_, scope)) = &flow {
+            let expected = if effects.contains(&"service-receive") {
+                ReceiveScope::OrdinaryExecutor
+            } else {
+                ReceiveScope::Isolated
+            };
+            assert_eq!(*scope, expected);
+        }
+        (flow, exit.reason, effects)
     })
 }
 
-fn proceeds(flow: &ControlFlow<Turn, bool>) -> bool { matches!(flow, ControlFlow::Continue(_)) }
+fn proceeds(flow: &ControlFlow<Turn, (bool, ReceiveScope)>) -> bool { matches!(flow, ControlFlow::Continue(_)) }
 
 // #780. The selected child has already parked its Reply with the page-in row. The
 // callback needs the child and the storage timer must wake it before any callback retry.
@@ -287,7 +298,7 @@ fn owned_pagein_arms_its_shot_with_the_callback_still_parked() {
             state.effects.clear();
         }
         let flow = unsafe { prepare_receive(&mut ingress, &mut ExecNtHandler, &mut exit, false) };
-        assert_eq!(flow, ControlFlow::Continue(true));
+        assert_eq!(flow, ControlFlow::Continue((true, ReceiveScope::Isolated)));
         assert_eq!(state().effects, ["gate", "pagein-shot"]);
         state().pagein = false;
     }

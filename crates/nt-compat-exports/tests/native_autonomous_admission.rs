@@ -6,6 +6,8 @@ const RUNTIME: &str = include_str!("../../../components/ntos-executive/src/compo
 const SERVICES: &str = include_str!("../../../components/ntos-executive/src/component_ingress_services.rs");
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
 const ROOT_RECEIVE: &str = include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
+const EXECUTOR_RECEIVE: &str = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
+const MAINTENANCE: &str = include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
 fn body(source: &str, marker: &str) -> String {
     let start = source.find(marker).expect(marker);
     let open = start + source[start..].find('{').unwrap();
@@ -44,6 +46,8 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
     let runtime = ["pub(crate) unsafe fn admit(", "pub(crate) unsafe fn next_message(",
         "pub(crate) unsafe fn note_autonomous_attempt(", "pub(crate) unsafe fn next_autonomous(",
         "pub(crate) unsafe fn service_autonomous(",
+        "pub(crate) unsafe fn service_autonomous_at_root(",
+        "pub(crate) unsafe fn autonomous_root_execution_clear(",
         "pub(crate) unsafe fn dispatch(", "pub(crate) unsafe fn current_reply(",
         "pub(crate) unsafe fn running_lane(",
         "pub(crate) unsafe fn local_admission_readiness(", "pub(crate) unsafe fn ready_for_admission("]
@@ -53,12 +57,16 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
         "pub(crate) unsafe fn acknowledged_service_wait_identity(",
         "pub(crate) unsafe fn autonomous_acknowledged_wait_identity("]
         .map(|marker| body(SERVICES, marker)).join("\n");
-    let pump = body(PUMP, "pub(super) unsafe fn service_autonomous(");
+    let pump = ["pub(super) unsafe fn service_autonomous(", "pub(super) unsafe fn service_autonomous_at_root(",
+        "unsafe fn service_autonomous_scoped("].map(|marker| body(PUMP, marker)).join("\n");
+    let scope = body(ROOT_RECEIVE, "pub(crate) unsafe fn ordinary_autonomous_retirement_scope(");
+    let settle = body(EXECUTOR_RECEIVE, "fn settle(");
+    let rescan = body(MAINTENANCE, "if root_event_consumed {");
     let cursor = RUNTIME.lines().find(|line| line.starts_with("static mut LAST_AUTONOMOUS_ATTEMPT:")).unwrap();
     let root_start = ROOT_RECEIVE.find("// The snapshot journal owns the mounted volume through").unwrap();
     let root = &ROOT_RECEIVE[root_start..];
     let root = &root[root.find("if !runtime::receive_child_pending()").unwrap()..root.find("runtime::trace_ifeo_root_receive();").unwrap()];
-    let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n{runtime}\n{services} }}\nmod pump {{ use super::*; {pump} }}\nunsafe fn root_autonomous_receive_boundary() -> ReceiveOutcome {{ loop {{ {root} return ReceiveOutcome::Empty; }} }}\n{CASES}");
+    let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n{runtime}\n{services} }}\nmod pump {{ use super::*; {pump} }}\n{scope}\n{settle}\nunsafe fn root_autonomous_receive_boundary(scope: ReceiveScope) -> ReceiveOutcome {{ loop {{ {root} return ReceiveOutcome::Empty; }} }}\nunsafe fn no_message_maintenance(root_event_consumed: bool, lp: &mut LoopState, nt_handler: &mut ExecNtHandler) -> ControlFlow<Turn, ()> {{ let fault_ep=20; {rescan} ControlFlow::Continue(()) }}\n{CASES}");
     let input = dir.join("fixture.rs");
     let binary = dir.join("fixture-tests");
     std::fs::write(&input, source).unwrap();
@@ -85,6 +93,7 @@ fn refusal_does_not_repeat_the_off_member_receive_selection() {
 const SUPPORT: &str = r#"
 use nt_component_suspension::*;
 use nt_component_suspension::peer_registry::{PeerRegistry, PeerRoute};
+use std::ops::ControlFlow;
 type Lanes = ComponentSuspensionLanes<(), (), ()>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Error { Initialization, PhysicalIdentity, Admission, Retirement, Protocol, Receive }
@@ -103,6 +112,14 @@ static mut TERMINATION_RETAINED: bool = false;
 enum StopMode { AckExact, AckAlreadyExcluded, UncertainExact, UncertainNoRunning, AckForeign }
 static mut STOP_MODE: Option<StopMode> = None;
 static mut STOP_EFFECTS: Vec<(PeerRoute, u64)> = Vec::new();
+static mut STOPPED_TRANSPORT: Option<StoppedAutonomousTransport> = None;
+static mut ROOT_MEMBER: bool = false;
+static mut HELD_PARENT: bool = false;
+static mut POST_HELD: bool = false;
+static mut POST_SELECTOR_CHANGE: bool = false;
+static mut ROOT_SELECTOR: u64 = 1;
+static mut ROOT_CONTAINMENT_ATTEMPTS: usize = 0;
+static mut RECEIVES: usize = 0;
 static mut DROPPED_UNRESTORED_PARENTS: usize = 0;
 static mut REFUSED_ADMISSION: Option<(PeerRoute, u64)> = None;
 static mut ADMISSION_ATTEMPTS: Vec<PeerRoute> = Vec::new();
@@ -144,12 +161,71 @@ fn pump_wall_state_diag(_: &PumpChannel, _: PumpLoopOutcome) {}
 fn free(_: u64) -> Result<ReplyBindingObservation, u8> { Ok(ReplyBindingObservation::Free) }
 fn bound(_: u64, _: u64) -> Result<ReplyBindingObservation, u8> { Ok(ReplyBindingObservation::BoundToTarget) }
 struct PumpChannel { route: PeerRoute, reply_cap: u64 }
-// A root boundary must not enter a new Receive when the failed child still owns
-// its stop/retirement. These are only observations at the extracted root gate.
+// Exact root scheduling/selector/held-owner witnesses are controlled fixture boundaries.
+// The real ordinary scope, root receive gate, executor settle and consumed rescan branch run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReceiveOutcome { Empty, RetainedFailure(ReceiveRetention) }
+pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ReceiveRetention { AutonomousRetirement }
+pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceiveOutcome {
+    Empty, RetainedFailure(ReceiveRetention), AutonomousContained,
+    Message(Received), OuterBoundary(()), PageBusy(()),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReceiveRetention { AutonomousRetirement }
+mod executive_ingress {
+    pub(crate) use super::{AutonomousServiceProgress, ordinary_autonomous_retirement_scope, ReceiveOutcome};
+}
+mod executor {
+    pub fn root_scheduling_witness() -> Option<()> { unsafe { (!super::ROOT_MEMBER).then_some(()) } }
+}
+struct HandoffGate;
+impl HandoffGate { fn admits_unrelated_work(&self) -> bool { true } }
+static mut HANDOFF_GATE: HandoffGate = HandoffGate;
+mod root_reply_park {
+    pub unsafe fn observe_root_selector() -> u64 { super::ROOT_SELECTOR }
+}
+type Received = (u64,u64,u64,u64,u64,u64);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn { Rescan, Next, Exit }
+#[derive(Default)] struct Gate;
+impl Gate { fn clear(&mut self) {} }
+#[derive(Default)] struct Ingress {
+    receive_page_progress: Gate, receive_page_holder_ingress: Gate,
+    pending_page_busy: Option<()>, receive_boundary: Option<()>,
+}
+struct ExecNtHandler;
+#[derive(Default)] struct LoopExit { stop: u64, stop_ssn: u64, receipt: Option<&'static [u8]> }
+impl LoopExit { fn record(&mut self, receipt: &'static [u8]) { self.receipt = Some(receipt); } }
+struct Msg { badge:u64, mi:u64, m0:u64, m1:u64, m2:u64, m3:u64 }
+struct LoopState { ingress: Ingress, exit: LoopExit, msg: Msg }
+mod component_resume {
+    pub fn trace_hook_root_receive_outcome(_: &super::ReceiveOutcome) {}
+}
+mod nt_status {
+    pub struct NtStatus(pub i32);
+    impl NtStatus {
+        pub const DEVICE_BUSY: Self = Self(-1);
+        pub fn raw(self) -> i32 { self.0 }
+    }
+}
+unsafe fn page_busy_turn(_: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit, _: ()) -> Turn { unreachable!() }
+struct TimerArm;
+impl TimerArm { fn owner_available(&self) -> bool { true } }
+fn delay_timer_rearm(_: &ExecNtHandler) -> TimerArm { TimerArm }
+struct Local { reply_main_slot: std::sync::atomic::AtomicU64 }
+fn local() -> &'static Local {
+    static LOCAL: Local = Local { reply_main_slot: std::sync::atomic::AtomicU64::new(0) };
+    &LOCAL
+}
+use std::sync::atomic::Ordering;
+unsafe fn receive(_: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit, _:u64,
+                 reply: impl FnOnce()->u64) -> ControlFlow<Turn, Received> {
+    assert_eq!(reply(), 0);
+    RECEIVES += 1;
+    ControlFlow::Continue((101,102,103,104,105,106))
+}
 mod writable_fs { pub mod volume_owner { pub fn owns_volume() -> bool { false } } }
 struct PumpMessage;
 impl PumpMessage { fn from_received(_: ReceivedMessage) -> Self { Self } }
@@ -186,15 +262,21 @@ mod service_sec_image {
     pub unsafe fn component_execution_lane_is_idle(lane: LaneHandle) -> bool { lanes().phase(lane) == Ok(LanePhase::Idle) }
     pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
     pub fn parked_turn_snapshot() -> Snapshot { Snapshot { add_device_exclusive: false, queued_callback_exclusive: false } }
-    pub fn held_settlement_owner() -> Option<()> { None }
+    pub unsafe fn component_execution_is_busy() -> bool { lanes().execution_busy() }
+    pub fn held_settlement_owner() -> Option<()> { unsafe { HELD_PARENT.then_some(()) } }
 }
 mod driver_launch {
     use super::*;
     pub unsafe fn autonomous_pump_channel(route: PeerRoute) -> Option<PumpChannel> {
         Some(PumpChannel { route, reply_cap: runtime::current_reply(route).ok()? })
     }
-    pub unsafe fn terminate_failed_autonomous_service(route: PeerRoute) -> bool {
+    pub enum AutonomousRetirementOutcome { SharedRetired, RootContained, Retained }
+    pub unsafe fn terminate_failed_autonomous_service_scoped(
+        route: PeerRoute, root_containment: bool,
+    ) -> AutonomousRetirementOutcome {
+        use AutonomousRetirementOutcome::*;
         TERMINATIONS += 1;
+        if root_containment { ROOT_CONTAINMENT_ATTEMPTS += 1; }
         if let Some(mode) = STOP_MODE {
             // Real installation retirement ledger. Only the synchronous native Stop
             // invocation itself is the fixture boundary, including unresolved return.
@@ -219,17 +301,30 @@ mod driver_launch {
                 if acknowledged { Ok(()) } else { Err(9u8) }
             });
             assert_eq!(stop.is_ok(), acknowledged);
-            if mode == StopMode::AckAlreadyExcluded {
+            if mode == StopMode::AckAlreadyExcluded && root_containment {
                 let dispatch = lanes().active_dispatch_identity(requested.identity().lane).unwrap().unwrap();
                 let reply = lanes().binding(requested.identity().lane).unwrap().reply_object;
-                installation.quarantine_stopped_dispatch(peers, lanes(), dispatch, reply).unwrap();
+                STOPPED_TRANSPORT = Some(installation.quarantine_stopped_autonomous_dispatch(
+                    peers, lanes(), dispatch, reply).unwrap());
             }
             if mode == StopMode::UncertainNoRunning {
                 // An unrelated already-parked execution witness does not prove native Stop.
                 let reply = lanes().binding(requested.identity().lane).unwrap().reply_object;
                 lanes().suspend_running(requested.identity().lane, reply, 999).unwrap();
             }
-            return false; // Shared Call/Reply retirement remains incomplete in every mode.
+            if root_containment && acknowledged && stopping == requested {
+                if STOPPED_TRANSPORT.is_none() {
+                    let dispatch = lanes().active_dispatch_identity(requested.identity().lane).unwrap().unwrap();
+                    let reply = lanes().binding(requested.identity().lane).unwrap().reply_object;
+                    STOPPED_TRANSPORT = Some(installation.quarantine_stopped_autonomous_dispatch(
+                        peers, lanes(), dispatch, reply).unwrap());
+                }
+                assert!(!lanes().execution_busy());
+                if POST_HELD { HELD_PARENT = true; }
+                if POST_SELECTOR_CHANGE { ROOT_SELECTOR += 1; }
+                return RootContained;
+            }
+            return Retained; // Shared Call/Reply retirement remains incomplete in every mode.
         }
         // Physical containment sink, no fabricated successful ACK.
         if lanes().running() == Some(route.identity().lane) {
@@ -240,9 +335,9 @@ mod driver_launch {
             // semantic retirement are still retained, and cannot be re-admitted.
             (&mut *core::ptr::addr_of_mut!(NATIVE_PEERS)).iter_mut()
                 .find(|row| row.route == Some(route)).unwrap().quarantined = true;
-            return false;
+            return Retained;
         }
-        true
+        SharedRetired
     }
 }
 mod spawn_hosts {
@@ -250,6 +345,9 @@ mod spawn_hosts {
     pub fn query_component_reply_binding(_: u64, _: u64) -> Result<ReplyBindingObservation, u8> { free(0) }
     pub mod shared_pump { use super::*;
         pub unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, Error> { crate::pump::service_autonomous(route) }
+        pub unsafe fn service_autonomous_at_root(route: PeerRoute) -> Result<AutonomousServiceProgress, Error> {
+            crate::pump::service_autonomous_at_root(route)
+        }
     }
 }
 "#;
@@ -278,6 +376,7 @@ const RUNTIME_SUPPORT: &str = r#"
     }
     pub mod nested {
         use super::*;
+        pub unsafe fn any_retained_parent() -> bool { HELD_PARENT }
         pub struct Parent { lane: LaneHandle, reply: u64, dispatch: LaneDispatchIdentity, restored: bool }
         impl Drop for Parent {
             fn drop(&mut self) {
@@ -351,7 +450,9 @@ unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
     NATIVE_PEERS = Vec::new(); WAITS = Vec::new(); TERMINATIONS=0; PUMP_ENTRIES=0; RESTORES=0; PARKS=0; ENTERED_FAILURE=false;
     REFUSED_ADMISSION = None; ADMISSION_ATTEMPTS = Vec::new(); ADMISSION_REFUSALS = Vec::new();
     TERMINATION_RETAINED=false; DROPPED_UNRESTORED_PARENTS=0;
-    STOP_MODE=None; STOP_EFFECTS=Vec::new();
+    STOP_MODE=None; STOP_EFFECTS=Vec::new(); STOPPED_TRANSPORT=None;
+    ROOT_MEMBER=false; HELD_PARENT=false; POST_HELD=false; POST_SELECTOR_CHANGE=false;
+    ROOT_SELECTOR=1; ROOT_CONTAINMENT_ATTEMPTS=0; RECEIVES=0;
     LAST_AUTONOMOUS_ATTEMPT = None;
     let blocked = stage_route(10, 30);
     let other = stage_route(11, 31);
@@ -581,10 +682,26 @@ fn root_no_held_acknowledged_stop_may_release_only_the_exact_execution_witness()
         lanes().finish_dispatch(s.parent,32).unwrap();
         ENTERED_FAILURE=true;
         STOP_MODE=Some(mode);
-        let result=std::panic::catch_unwind(||root_autonomous_receive_boundary());
+        let result=std::panic::catch_unwind(||root_autonomous_receive_boundary(ReceiveScope::OrdinaryExecutor));
         assert!(result.is_ok(), "a proven stopped and excluded root-origin route is recoverable");
-        assert_eq!(result.unwrap(), ReceiveOutcome::Empty,
-            "the actual root gate may continue once the exact stopped execution is excluded");
+        let outcome = result.unwrap();
+        assert_eq!(outcome, ReceiveOutcome::AutonomousContained,
+            "the actual root gate returns containment once, before another Receive");
+        assert_eq!(ROOT_CONTAINMENT_ATTEMPTS, 1);
+        assert!(STOPPED_TRANSPORT.is_some());
+        let mut lp = LoopState {
+            ingress: Ingress::default(), exit: LoopExit::default(),
+            msg: Msg { badge: 1, mi: 2, m0: 3, m1: 4, m2: 5, m3: 6 },
+        };
+        let mut handler = ExecNtHandler;
+        assert_eq!(settle(&mut lp.ingress, &mut handler, &mut lp.exit, outcome),
+                   ControlFlow::Break(Turn::Rescan));
+        assert_eq!(RECEIVES, 0);
+        assert_eq!(no_message_maintenance(true, &mut lp, &mut handler), ControlFlow::Break(Turn::Next));
+        assert_eq!(RECEIVES, 1);
+        assert_eq!((lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3),
+                   (101,102,103,104,105,106));
+        assert_eq!(lp.exit.receipt, None);
         assert_eq!((&*core::ptr::addr_of!(STOP_EFFECTS)).as_slice(),
                    &[(s.other, s.other.identity().executor)]);
         assert_eq!(installation_phase(s.other),
@@ -607,9 +724,16 @@ fn root_no_held_uncertain_or_foreign_stop_never_allows_fresh_receive() { unsafe 
         lanes().finish_dispatch(s.parent,32).unwrap();
         ENTERED_FAILURE=true;
         STOP_MODE=Some(mode);
-        let result=std::panic::catch_unwind(||root_autonomous_receive_boundary());
+        let result=std::panic::catch_unwind(||root_autonomous_receive_boundary(ReceiveScope::OrdinaryExecutor));
         assert!(result.is_ok(), "retained root-origin failure is a typed containment boundary");
-        assert_eq!(result.unwrap(), ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement));
+        let outcome = result.unwrap();
+        assert_eq!(outcome, ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement));
+        assert!(STOPPED_TRANSPORT.is_none());
+        let mut ingress = Ingress::default();
+        let mut exit = LoopExit::default();
+        assert_eq!(settle(&mut ingress, &mut ExecNtHandler, &mut exit, outcome),
+                   ControlFlow::Break(Turn::Exit));
+        assert_eq!(RECEIVES, 0);
         let stopped=if mode==StopMode::AckForeign {s.blocked} else {s.other};
         assert_eq!((&*core::ptr::addr_of!(STOP_EFFECTS)).as_slice(),
                    &[(stopped, stopped.identity().executor)]);
@@ -624,12 +748,48 @@ fn root_no_held_uncertain_or_foreign_stop_never_allows_fresh_receive() { unsafe 
     }
 } }
 #[test]
+fn ordinary_containment_requires_same_root_selector_and_scope_after_stop() { unsafe {
+    for change_selector in [false, true] {
+        let s = scenario(false, true);
+        lanes().finish_dispatch(s.parent,32).unwrap();
+        ENTERED_FAILURE = true;
+        STOP_MODE = Some(StopMode::AckExact);
+        POST_HELD = !change_selector;
+        POST_SELECTOR_CHANGE = change_selector;
+        assert_eq!(root_autonomous_receive_boundary(ReceiveScope::OrdinaryExecutor),
+                   ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement));
+        assert!(STOPPED_TRANSPORT.is_some());
+        assert_eq!(ROOT_CONTAINMENT_ATTEMPTS, 1);
+        assert_eq!(RECEIVES, 0);
+    }
+} }
+#[test]
+fn isolated_and_nonroot_paths_do_not_authorize_root_containment() { unsafe {
+    for isolated in [false,true] {
+        let s = scenario(false, true);
+        lanes().finish_dispatch(s.parent,32).unwrap();
+        ENTERED_FAILURE = true;
+        STOP_MODE = Some(StopMode::AckExact);
+        ROOT_MEMBER = !isolated;
+        let scope = if isolated { ReceiveScope::Isolated } else { ReceiveScope::OrdinaryExecutor };
+        let result = std::panic::catch_unwind(||root_autonomous_receive_boundary(scope));
+        if isolated {
+            assert!(result.is_err(), "the nonordinary receiver keeps its existing policy");
+        } else {
+            assert_eq!(result.unwrap(), ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement));
+        }
+        assert_eq!(ROOT_CONTAINMENT_ATTEMPTS, 0);
+        assert!(STOPPED_TRANSPORT.is_none());
+        assert_eq!(RECEIVES, 0);
+    }
+} }
+#[test]
 fn retained_autonomous_wall_at_the_root_is_not_a_panic_or_receive() { unsafe {
     let s = scenario(false, true);
     lanes().finish_dispatch(s.parent,32).unwrap();
     ENTERED_FAILURE=true;
     TERMINATION_RETAINED=true;
-    let result=std::panic::catch_unwind(||root_autonomous_receive_boundary());
+    let result=std::panic::catch_unwind(||root_autonomous_receive_boundary(ReceiveScope::OrdinaryExecutor));
     assert!(result.is_ok(), "actual root receive gate must contain the retained retirement");
     assert!(matches!(result.unwrap(),ReceiveOutcome::RetainedFailure(_)),
         "no new Receive is safe while the exact entered retirement is retained");
