@@ -4,6 +4,7 @@
 use std::process::Command;
 
 const TRACE: &str = include_str!("../../../components/ntos-executive/src/start_menu_latency_trace.rs");
+const PHASE: &str = include_str!("../../nt-hosted-runtime/src/start_menu_phase.rs");
 
 fn block<'a>(source: &'a str, marker: &str) -> &'a str {
     let start = source.find(marker).unwrap_or_else(|| panic!("missing {marker}"));
@@ -50,9 +51,24 @@ fn native_serial_window_samples_the_exact_request_and_position_before_cutoff_dia
         "one accepted-position receipt and one definition; no per-call log");
 }
 
+/// The pure timing snapshot's finish is the actual settlement cutoff. Both summaries must
+/// explicitly name that endpoint; the position timestamp in a retained phase is its candidate.
+#[test]
+fn both_aggregate_and_serial_receipts_name_request_and_settlement_cutoff() {
+    let aggregate = block(TRACE, "fn print_confirmed_call_summary(");
+    for field in ["request-100ns={}", "cutoff-100ns={}", "snapshot.request_at_100ns", "snapshot.finish_at_100ns"] {
+        assert!(aggregate.contains(field), "aggregate must expose exact cutoff: {field}");
+    }
+    let serial = block(TRACE, "fn print_root_serial_window(");
+    for field in ["request-100ns={}", "position-100ns={}", "cutoff-100ns={}"] {
+        assert!(serial.contains(field), "serial receipt must expose candidate and cutoff: {field}");
+    }
+}
+
 #[test]
 fn actual_serial_window_classifies_only_exact_monotonic_root_counter_samples() {
     let mut fixture = SUPPORT.to_string();
+    fixture.push_str(&format!("\nmod phase {{\n{PHASE}\n}}\nuse phase::*;\n"));
     for name in ["struct RootSerialStamp {", "struct RootSerialDelta {"] {
         fixture.push_str("\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n");
         fixture.push_str(block(TRACE, name));
@@ -87,11 +103,6 @@ const SUPPORT: &str = r#"
 use std::sync::{Mutex,atomic::{AtomicBool, AtomicU64, Ordering}};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct SpanOwner { process_index: usize, process_generation: u64, thread_id: u64, thread_generation: u64 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct StartMenuPositionObservation {
-    owner: SpanOwner, request_dispatch_id: u64, position_dispatch_id: u64,
-    request_at_100ns: u64, position_at_100ns: u64,
-}
 #[derive(Clone, Copy)]
 struct RuntimeRow {
     owner: SpanOwner, badge: u64, request_dispatch_id: u64,
@@ -122,7 +133,8 @@ mod serial_records {
 const CASES: &str = r#"
 const OWNER: SpanOwner = SpanOwner { process_index: 24, process_generation: 21, thread_id: 616, thread_generation: 1 };
 const OBS: StartMenuPositionObservation = StartMenuPositionObservation { owner: OWNER,
-    request_dispatch_id: 73, position_dispatch_id: 81, request_at_100ns: 100, position_at_100ns: 200 };
+    source_hwnd: 12, positioned_hwnd: 19, request_dispatch_id: 73, position_dispatch_id: 81,
+    request_at_100ns: 100, position_at_100ns: 200, elapsed_100ns: 100 };
 const START: RootSerialStamp = RootSerialStamp { at_100ns: 100, at_tsc: 1000, supplied_bytes: 110,
     record_bytes: 100, record_ticks: 10 };
 const END: RootSerialStamp = RootSerialStamp { at_100ns: 200, at_tsc: 3000, supplied_bytes: 210,
@@ -146,6 +158,28 @@ fn capture_uses_only_root_counters_and_keeps_supplied_and_emitted_bytes_distinct
     // Framing may carry bytes across the sample boundary. Emitted and supplied deltas
     // need not match and neither may be relabelled as another domain's serial output.
     assert_eq!(row().root_serial_delta(46,OBS,END),Some(EXPECTED));
+}
+
+/// Same shape as a real retained native position: phase keeps the provisional timestamp;
+/// its exact later settlement is the endpoint used by the aggregate and Root counters.
+#[test]
+fn actual_retained_position_measures_through_the_later_settlement() {
+    let mut phase = StartMenuPhase::<1>::new();
+    let request = StartMenuRequest::from_copied_back_message(OWNER, OBS.source_hwnd,
+        OPEN_START_MENU_MESSAGE, OBS.request_dispatch_id, OBS.request_at_100ns, true).unwrap();
+    assert!(phase.arm(request));
+    let provisional = StartMenuPositionEvent { owner: OWNER, positioned_hwnd: OBS.positioned_hwnd,
+        position_dispatch_id: OBS.position_dispatch_id, at_100ns: OBS.position_at_100ns,
+        completion: StartMenuPositionCompletion::Provisional { value: 1 } };
+    assert!(phase.observe_position(provisional).is_none());
+    let cutoff = 275;
+    let settlement = StartMenuPositionEvent { at_100ns: cutoff,
+        completion: StartMenuPositionCompletion::SettledRetained { value: 1 }, ..provisional };
+    let observation = phase.observe_position(settlement).expect("exact retained settlement");
+    assert_eq!(observation, OBS, "phase preserves the provisional candidate time");
+    let end = RootSerialStamp { at_100ns: cutoff, ..END };
+    assert_eq!(row().root_serial_delta(46,observation,end), Some(EXPECTED),
+        "Root counters must cover through actual settlement, not the earlier positioning candidate");
 }
 
 #[test]
@@ -174,6 +208,25 @@ fn missing_stale_done_or_regressed_windows_do_not_report_measured_cost() {
 }
 
 #[test]
+fn actual_phase_refuses_foreign_or_earlier_retained_settlement() {
+    let mut phase = StartMenuPhase::<1>::new();
+    assert!(phase.arm(StartMenuRequest::from_copied_back_message(OWNER, OBS.source_hwnd,
+        OPEN_START_MENU_MESSAGE, OBS.request_dispatch_id, OBS.request_at_100ns, true).unwrap()));
+    let provisional = StartMenuPositionEvent { owner: OWNER, positioned_hwnd: OBS.positioned_hwnd,
+        position_dispatch_id: OBS.position_dispatch_id, at_100ns: OBS.position_at_100ns,
+        completion: StartMenuPositionCompletion::Provisional { value: 1 } };
+    assert!(phase.observe_position(provisional).is_none());
+    let settled = StartMenuPositionEvent { at_100ns: 275,
+        completion: StartMenuPositionCompletion::SettledRetained { value: 1 }, ..provisional };
+    for foreign in [
+        StartMenuPositionEvent { position_dispatch_id: OBS.position_dispatch_id+1, ..settled },
+        StartMenuPositionEvent { positioned_hwnd: OBS.positioned_hwnd+1, ..settled },
+        StartMenuPositionEvent { at_100ns: OBS.position_at_100ns-1, ..settled },
+    ] { assert!(phase.observe_position(foreign).is_none()); }
+    assert_eq!(phase.observe_position(settled), Some(OBS));
+}
+
+#[test]
 fn one_bounded_root_wide_receipt_preserves_exact_span_and_unavailability() {
     RECEIPTS.lock().unwrap().clear();
     print_root_serial_window(46,OBS,Some(EXPECTED));
@@ -194,4 +247,20 @@ fn one_bounded_root_wide_receipt_preserves_exact_span_and_unavailability() {
         assert!(!receipts[1].contains(fictitious),"unavailable is not measured zero");
     }
 }
+
+#[test]
+fn maximal_counter_values_fit_a_single_bounded_receipt() {
+    RECEIPTS.lock().unwrap().clear();
+    let largest = StartMenuPositionObservation {
+        owner: SpanOwner { process_index: usize::MAX, process_generation: u64::MAX,
+            thread_id: u64::MAX, thread_generation: u64::MAX },
+        request_dispatch_id: u64::MAX, position_dispatch_id: u64::MAX,
+        request_at_100ns: u64::MAX, position_at_100ns: u64::MAX, ..OBS
+    };
+    let largest_delta = RootSerialDelta { elapsed_tsc: u64::MAX, supplied_bytes: u64::MAX,
+        record_bytes: u64::MAX, record_ticks: u64::MAX };
+    print_root_serial_window(u64::MAX,largest,Some(largest_delta));
+    assert_eq!(RECEIPTS.lock().unwrap().len(),1);
+}
+
 "#;
