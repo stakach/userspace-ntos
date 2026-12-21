@@ -182,4 +182,6 @@ pub(super) struct LoopState<'a> {
     pub(super) memory_context: ExecLoopCtx,
     pub(super) handler: &'static mut ExecNtHandler,
     pub(super) dispatcher: &'a NativeSyscallDispatcher,
+    /// Checked out by one syscall turn while its route and tail preserve the exact START owner.
+    pub(super) start_driver_transfer_scratch: Option<alloc::boxed::Box<Option<PendingDriverStartTransfer>>>,
 }

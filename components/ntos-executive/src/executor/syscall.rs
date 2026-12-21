@@ -93,7 +93,7 @@ pub(super) fn trace_syscall_caller_refused(
 /// What one syscall decides: its result, whether the NT or win32k route handled it, and the
 /// park or transfer it asks the reply-or-park tail to perform. These were the mutable locals
 /// the syscall prelude declared and the tail consumed.
-pub(super) struct SyscallOutcome {
+pub(super) struct SyscallOutcome<'a> {
     pub(super) result: u64,
     pub(super) handled: bool,
     /// Value-only Start timing correlation. The Reply remains owned by ingress.
@@ -147,7 +147,7 @@ pub(super) struct SyscallOutcome {
     pub(super) published_file_io: Option<file_dispatch_handoff::PublishedFileIo>,
     /// #421: this NtCreateFile/NtOpenFile staged a pended CREATE; trace its caller handoff.
     pub(super) pended_create: Option<crate::native_device_path_trace::StagedCreate>,
-    pub(super) transfer_pending_driver_start: Option<PendingDriverStartTransfer>,
+    pub(super) transfer_pending_driver_start: &'a mut Option<PendingDriverStartTransfer>,
     pub(super) transfer_native_driver_wall: Option<native_driver_wall_transfer::PendingNativeDriverWallTransfer>,
     pub(super) transfer_native_directory_open: Option<crate::native_directory_open_work::PendingNativeDirectoryOpen>,
     pub(super) transfer_native_file_target: Option<crate::native_file_target_open_work::PendingNativeFileTargetOpen>,
@@ -166,8 +166,10 @@ pub(super) struct SyscallOutcome {
     pub(super) park_dbgk_reporter: bool,
 }
 
-impl SyscallOutcome {
-    pub(super) unsafe fn new() -> Self {
+impl<'a> SyscallOutcome<'a> {
+    pub(super) unsafe fn new(
+        transfer_pending_driver_start: &'a mut Option<PendingDriverStartTransfer>,
+    ) -> Self {
         Self {
             result: 0,
             handled: true,
@@ -206,7 +208,7 @@ impl SyscallOutcome {
             park_io_completion_deadline: nt_delay_execution::Deadline::Infinite,
             published_file_io: None,
             pended_create: None,
-            transfer_pending_driver_start: None,
+            transfer_pending_driver_start,
             transfer_native_driver_wall: None,
             transfer_native_directory_open: None,
             transfer_native_file_target: None,
@@ -223,7 +225,7 @@ impl SyscallOutcome {
     }
 }
 
-impl Drop for SyscallOutcome {
+impl Drop for SyscallOutcome<'_> {
     fn drop(&mut self) {
         if !self.start_timing_tail_entered {
             if let Some(token) = self.start_timing_token.take() {
@@ -570,11 +572,54 @@ unsafe fn complete_ready_user_callback_return(
     ControlFlow::Continue(())
 }
 
+/// Reserve the START-load transfer cell before the root publishes the primary
+/// runtime. Its allocation must survive all per-turn transient allocator scopes.
+#[inline(never)]
+pub(super) fn reserve_start_driver_transfer_scratch()
+    -> Option<alloc::boxed::Box<Option<PendingDriverStartTransfer>>>
+{
+    let _durable = crate::allocator::enter_durable();
+    let layout = alloc::alloc::Layout::new::<Option<PendingDriverStartTransfer>>();
+    let ptr = core::ptr::NonNull::new(unsafe { alloc::alloc::alloc(layout) })?
+        .cast::<Option<PendingDriverStartTransfer>>();
+    unsafe {
+        ptr.as_ptr().write(None);
+        Some(alloc::boxed::Box::from_raw(ptr.as_ptr()))
+    }
+}
+
 #[inline(never)]
 pub(super) unsafe fn syscall(
     lp: &mut LoopState<'_>,
     ev: &Event,
     native_call_transport: bool,
+) -> ControlFlow<Turn, core::convert::Infallible> {
+    let mut scratch = match lp.start_driver_transfer_scratch.take() {
+        Some(scratch) if scratch.is_none() => scratch,
+        unexpected => {
+            // An occupied or checked-out cell still belongs to its earlier turn.
+            // Preserve that owner and the current Reply; another receive is unsafe.
+            lp.start_driver_transfer_scratch = unexpected;
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = lp.msg.m0;
+            lp.exit.record(b"syscall-start-driver-scratch-held");
+            return ControlFlow::Break(Turn::Exit);
+        }
+    };
+    let result = syscall_with_start_driver_transfer(lp, ev, native_call_transport, &mut scratch);
+    // The outcome and its timing guard have left scope, including routed early exits.
+    // Drop an unconsumed transfer in place, as the old inline outcome field did.
+    *scratch = None;
+    lp.start_driver_transfer_scratch = Some(scratch);
+    result
+}
+
+#[inline(never)]
+unsafe fn syscall_with_start_driver_transfer(
+    lp: &mut LoopState<'_>,
+    ev: &Event,
+    native_call_transport: bool,
+    transfer_pending_driver_start: &mut Option<PendingDriverStartTransfer>,
 ) -> ControlFlow<Turn, core::convert::Infallible> {
     let mut nt_handler = &mut *lp.handler;
     let nt_dispatcher = lp.dispatcher;
@@ -1004,7 +1049,7 @@ pub(super) unsafe fn syscall(
     } else {
         None
     };
-    let mut sc = SyscallOutcome::new();
+    let mut sc = SyscallOutcome::new(transfer_pending_driver_start);
     // Every syscall path, including the still hand-wired ladder below, resolves process-local
     // handles through ExecNtHandler. Refresh caller identity before choosing table vs ladder;
     // doing this only inside table dispatch left a runtime worker using whichever process ran

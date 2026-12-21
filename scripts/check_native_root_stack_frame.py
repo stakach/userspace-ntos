@@ -37,7 +37,11 @@ MAX_FRAME_BYTES = 8192
 # nt_privilege_check is 120 bytes, largest 87,368 bytes (pending_start_driver_load_redrive_all),
 # and top 16 together 1,094,048 bytes. Step 6 keeps unchanged START load owners in place:
 # redrive_all 40 bytes, transfer 28,904, consuming 58,200; largest 78,264 bytes
-# (admit_pending_win32k_dispatch), top 16 together 1,065,984 bytes.
+# (admit_pending_win32k_dispatch), top 16 together 1,065,984 bytes. Step 7 reserves
+# START-transfer scratch once per loop (syscall 0, inner 45,016, allocation helper 24)
+# and shares upper-filter pump progress (drive 27,112, begin 8,152, resume 13,112,
+# store 13,104). Five previously oversized functions are already under budget.
+# Largest remains 78,264 bytes; top 16 together 1,036,544 bytes.
 #
 # The ratchet is "measured + margin": each budget is the last measured value plus a fixed
 # margin for compiler drift across the nightly toolchains we track, not for new stack
@@ -45,7 +49,7 @@ MAX_FRAME_BYTES = 8192
 # step moves large frames off the stack, update the measured values; keep the margins.
 TOP_FRAMES = 16
 MEASURED_LARGEST_FRAME_BYTES = 78_264
-MEASURED_TOP_FRAMES_SUM_BYTES = 1_065_984
+MEASURED_TOP_FRAMES_SUM_BYTES = 1_036_544
 LARGEST_FRAME_MARGIN_BYTES = 8 * 1024
 TOP_FRAMES_SUM_MARGIN_BYTES = 4 * 4096
 MAX_IMAGE_FRAME_BYTES = MEASURED_LARGEST_FRAME_BYTES + LARGEST_FRAME_MARGIN_BYTES
@@ -89,7 +93,19 @@ SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions_inner"
     "::<ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions"
     "::{closure#0}>",
+    "<ntos_executive::driver_launch::hosted_upper_filter_add_device::UpperFilterAttachContinuation>::drive",
+    "<ntos_executive::driver_launch::hosted_upper_filter_add_device::UpperFilterAttachContinuation>::begin_next",
+    "<ntos_executive::driver_launch::hosted_upper_filter_add_device::UpperFilterAttachContinuation>::resume_pump_phase",
+    "<ntos_executive::driver_launch::hosted_upper_filter_add_device::UpperFilterAttachContinuation>::store_pump_progress",
+    "ntos_executive::service_sec_image::pump_hosted_io_and_redrive_driver_starts",
+    "<ntos_executive::hosted_pnp_start::OwnedHostedPnpStartBatch>::drive_inner",
+    "ntos_executive::driver_launch::hosted_file_owners::resume_generic_file_pump",
+    "ntos_executive::win32k_glue::resume_suspended_provider_wait_component",
+    "ntos_executive::service_sec_image::drain_deferred_user_callback_returns",
     "<ntos_executive::ExecNtHandler>::nt_privilege_check",
+    "ntos_executive::service_sec_image::loop_syscall::syscall",
+    "ntos_executive::service_sec_image::loop_syscall::syscall_with_start_driver_transfer",
+    "ntos_executive::service_sec_image::loop_syscall::reserve_start_driver_transfer_scratch",
     "ntos_executive::service_sec_image::pending_start_driver_load_redrive_all",
     "ntos_executive::service_sec_image::redrive_start_load_transfer",
     "ntos_executive::service_sec_image::redrive_start_load_consuming",
@@ -200,6 +216,7 @@ INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(?:[0-9a-f]{2}\s+)+\s*([\w.]+)\s*(
 ROOT_STACK_BYTES = 1024 * 1024
 STATIC_DEPTH_TARGET = "ntos_executive::win32k_glue::win32k_dispatch_wide_observed_inner"
 STATIC_PATH_EDGE_BUDGET = 250_000
+STATIC_SEED_CANDIDATES = 256
 INSTRUCTION_PREFIXES = {"notrack", "bnd", "rep", "repz", "repe", "repnz", "repne",
                         "lock", "data16", "addr16", "addr32", "rex", "rex64",
                         "cs", "ds", "es", "fs", "gs", "ss"}
@@ -330,39 +347,82 @@ def resolved_calls(entries, call_sites):
     return edges, total, unresolved
 
 
+def weighted_shortest_links(entries, edges, origin):
+    """Shortest-distance paths, choosing the heaviest frame sum at each equal distance."""
+    distance = {origin: 0}
+    weight = {origin: entries[origin][1]}
+    link = {}
+    queue = deque([origin])
+    while queue:
+        node = queue.popleft()
+        for neighbor in sorted(edges.get(node, ())):
+            candidate_distance = distance[node] + 1
+            candidate_weight = weight[node] + entries[neighbor][1]
+            if neighbor not in distance:
+                distance[neighbor] = candidate_distance
+                weight[neighbor] = candidate_weight
+                link[neighbor] = node
+                queue.append(neighbor)
+            elif distance[neighbor] == candidate_distance and (
+                candidate_weight > weight[neighbor]
+                or (candidate_weight == weight[neighbor] and node < link[neighbor])
+            ):
+                # All previous-distance nodes are processed before this neighbor.
+                weight[neighbor] = candidate_weight
+                link[neighbor] = node
+    return distance, weight, link
+
+
 def deepest_resolved_path(entries, edges, start, target, budget=STATIC_PATH_EDGE_BUDGET):
     """Bounded search of simple call-graph paths. No repeated function/re-entry is counted."""
-    # Restrict exploration to nodes with a resolved path to the target. The reverse BFS also
-    # supplies an initial valid path, so a truncated search can always report a concrete one.
+    # Restrict exploration to nodes with a resolved path to the target. Reverse BFS also
+    # supplies a concrete initial path, independent of the bounded DFS.
     predecessors = defaultdict(list)
     for caller, callees in edges.items():
         for callee in callees:
             predecessors[callee].append(caller)
-    distance = {target: 0}
-    next_hop = {}
-    queue = deque([target])
-    while queue:
-        node = queue.popleft()
-        for parent in sorted(predecessors[node]):
-            if parent not in distance:
-                distance[parent] = distance[node] + 1
-                next_hop[parent] = node
-                queue.append(parent)
+    distance, suffix_bytes, next_hop = weighted_shortest_links(entries, predecessors, target)
     if start not in distance:
         return None, 0, False
-    first_path = [start]
-    while first_path[-1] != target:
-        first_path.append(next_hop[first_path[-1]])
-    best = first_path
-    best_bytes = sum(entries[node][1] for node in first_path)
+    best = [start]
+    while best[-1] != target:
+        best.append(next_hop[best[-1]])
+    best_bytes = suffix_bytes[start]
     if start == target:
         return best, 0, False
-    # Prefer large frames and then short routes to the target, with deterministic tie breaking.
+    # Enter the most promising weighted suffix first, while retaining deterministic ties.
     successors = {
         node: sorted((child for child in edges.get(node, ()) if child in distance),
-                     key=lambda child: (-entries[child][1], distance[child], child))
+                     key=lambda child: (-suffix_bytes[child], distance[child], child))
         for node in distance
     }
+    # A high-frame branch can have reverse reachability entirely through an ancestor.
+    # Such a branch may consume the DFS budget before another valid deep path is visited.
+    # Seed from weighted shortest prefixes and suffixes through reachable pivots. Both
+    # chains individually follow exact resolved edges; their combination is used only
+    # when disjoint except at the pivot. Bound the candidate reconstruction work.
+    _, prefix_bytes, previous = weighted_shortest_links(entries, successors, start)
+    candidates = sorted(
+        ((size + suffix_bytes[node] - entries[node][1], node)
+         for node, size in prefix_bytes.items()),
+        key=lambda candidate: (-candidate[0], candidate[1]),
+    )
+    for size, pivot in candidates[:STATIC_SEED_CANDIDATES]:
+        if size <= best_bytes:
+            break
+        prefix = [pivot]
+        while prefix[-1] != start:
+            prefix.append(previous[prefix[-1]])
+        prefix.reverse()
+        suffix = []
+        node = pivot
+        while node != target:
+            node = next_hop[node]
+            suffix.append(node)
+        if set(prefix).isdisjoint(suffix):
+            best, best_bytes = prefix + suffix, size
+            break
+
     path = [start]
     visited = {start}
     path_bytes = entries[start][1]

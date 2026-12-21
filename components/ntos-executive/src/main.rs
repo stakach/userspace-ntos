@@ -35390,6 +35390,7 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
                             service_sec_image::PrimaryBootstrapStage::Runtime => b"runtime",
                             service_sec_image::PrimaryBootstrapStage::ExecutionRole => b"role",
                             service_sec_image::PrimaryBootstrapStage::Vspace => b"vspace",
+                            service_sec_image::PrimaryBootstrapStage::SyscallScratch => b"syscall-scratch",
                         };
                         print_str(b"[sec-init] primary publication refused stage=");
                         print_str(stage);

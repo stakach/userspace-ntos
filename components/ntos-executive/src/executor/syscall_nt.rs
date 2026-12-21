@@ -18,7 +18,7 @@ pub(super) unsafe fn syscall_nt_route(
     lp: &mut LoopState<'_>,
     ev: &Event,
     call: &Syscall,
-    sc: &mut SyscallOutcome,
+    sc: &mut SyscallOutcome<'_>,
     route: nt_syscall_abi::NativeIngressRoute,
 ) -> ControlFlow<Turn> {
     let mut nt_handler = &mut *lp.handler;
@@ -1285,7 +1285,7 @@ pub(super) unsafe fn syscall_nt_route(
         let _ = wait_wake_dispatcher_set(&mut nt_handler);
     }
     if let Some(transfer) = nt_handler.pending_driver_start_transfer.take() {
-        sc.transfer_pending_driver_start = Some(transfer);
+        *sc.transfer_pending_driver_start = Some(transfer);
     }
     sc.transfer_native_driver_wall = nt_handler.pending_native_driver_wall_transfer.take();
     sc.transfer_native_directory_open = nt_handler.pending_native_directory_open_transfer.take();

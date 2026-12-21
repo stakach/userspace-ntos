@@ -17,7 +17,7 @@ pub(super) unsafe fn syscall_tail(
     lp: &mut LoopState<'_>,
     ev: &Event,
     call: &Syscall,
-    sc: &mut SyscallOutcome,
+    sc: &mut SyscallOutcome<'_>,
 ) -> ControlFlow<Turn, core::convert::Infallible> {
     crate::hot_service_latency_census::tail_entered();
     sc.start_timing_tail_entered = true;

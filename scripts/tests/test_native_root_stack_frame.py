@@ -212,6 +212,31 @@ class StaticRootDepthTests(unittest.TestCase):
         self.assertGreater(examined, 0)
         self.assertFalse(truncated)
 
+    def test_weighted_seed_finds_a_deep_path_despite_a_reentrant_dfs_trap(self):
+        entries = {1: ("_start", 10), 2: ("trap", 1000), 3: ("trap_inner", 900),
+                   4: ("short", 5), 5: ("deep", 30), 6: ("deeper", 40),
+                   7: ("deepest", 50), 8: (STATIC_DEPTH_TARGET, 20)}
+        # The trap has reverse reachability through _start, but combining its
+        # prefix/suffix would re-enter _start. The longer disjoint path must win
+        # even before bounded DFS can escape that high-weight branch.
+        edges = {1: {2, 4, 5}, 2: {3, 1}, 3: {2}, 4: {8}, 5: {6}, 6: {7}, 7: {8}}
+        path, examined, truncated = deepest_resolved_path(entries, edges, 1, 8, budget=0)
+        self.assertEqual(path, [1, 5, 6, 7, 8])
+        self.assertEqual(examined, 0)
+        self.assertTrue(truncated)
+        self.assertEqual(len(path), len(set(path)))
+        self.assertTrue(all(child in edges[parent] for parent, child in zip(path, path[1:])))
+
+    def test_weighted_seed_prefers_heavier_equal_distance_prefixes_and_suffixes(self):
+        entries = {1: ("_start", 10), 2: ("small_prefix", 1), 3: ("large_prefix", 20),
+                   4: ("pivot", 10), 5: (STATIC_DEPTH_TARGET, 10),
+                   6: ("small_suffix", 1), 7: ("large_suffix", 30)}
+        edges = {1: {2, 3}, 2: {4}, 3: {4}, 4: {6, 7}, 6: {5}, 7: {5}}
+        path, examined, truncated = deepest_resolved_path(entries, edges, 1, 5, budget=0)
+        self.assertEqual(path, [1, 3, 4, 7, 5])
+        self.assertEqual(examined, 0)
+        self.assertTrue(truncated)
+
     def test_exhausted_budget_still_reports_a_concrete_resolved_path(self):
         entries = {1: ("_start", 10), 2: ("middle", 20), 3: (STATIC_DEPTH_TARGET, 30)}
         path, examined, truncated = deepest_resolved_path(entries, {1: {2}, 2: {3}}, 1, 3, budget=0)
