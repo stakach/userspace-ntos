@@ -66,6 +66,18 @@ fn exact_published_file_reply_during_global_work_keeps_one_confirmed_observation
         fixture.push_str(function(TRACE, signature));
         fixture.push('\n');
     }
+    // The absent field is an unobserved metric in the pre-implementation fixture.
+    // Once implemented, the accessor reads the actual finished span, never mock accounting.
+    let observed_early_parks = if TIMING.contains("pub early_published_file_parks: u64") {
+        "Some(snapshot.early_published_file_parks)"
+    } else {
+        "None"
+    };
+    fixture.push_str(&format!("\nfn observed_early_parks(snapshot: &TimingSnapshot<CALL_TOP>) -> Option<u64> {{ {observed_early_parks} }}\n"));
+    if TRACE.contains("fn register_file_park(") {
+        fixture.push_str(function(TRACE, "fn register_file_park("));
+        fixture.push('\n');
+    }
     fixture.push_str("\nmod pending_file_caller {\nuse super::*;\n");
     fixture.push_str(function(CALLER_SOURCE, "fn matches_caller("));
     fixture.push('\n');
@@ -95,6 +107,27 @@ fn exact_published_file_reply_during_global_work_keeps_one_confirmed_observation
     let result = result.unwrap();
     assert!(result.status.success(), "actual Start File timing observer fixture:\n{}\n{}",
         String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn published_file_parks_emit_one_exact_span_receipt_at_successful_cutoff() {
+    let finish = function(TRACE, "fn finish_call_timing(");
+    let checked_finish = finish.find("let snapshot = match snapshot {")
+        .expect("checked timing cutoff");
+    let print = finish.find("print_published_file_parks(&snapshot)")
+        .expect("publish the early-park census only for a finished timing span");
+    assert!(checked_finish < print);
+    assert_eq!(TRACE.matches("[start-menu-published-file-parks]").count(), 1);
+    let emitter = function(TRACE, "fn print_published_file_parks(");
+    assert!(emitter.contains("serial_records::print_exact_line("));
+    for field in ["pi=", "pgen=", "tid=", "tgen=", "badge=", "request=",
+                  "cutoff-100ns=", "early-published-file-parks="] {
+        assert!(emitter.contains(field), "missing exact receipt field {field}");
+    }
+    for coordinate in ["snapshot.owner", "snapshot.badge", "snapshot.request_dispatch_id",
+                       "snapshot.finish_at_100ns", "snapshot.early_published_file_parks"] {
+        assert!(emitter.contains(coordinate), "missing measured coordinate {coordinate}");
+    }
 }
 
 const SUPPORT: &str = r#"
@@ -304,6 +337,7 @@ fn actual_observer_later_exact_ack_is_a_control_and_cannot_confirm_twice() {
     assert_eq!(snapshot.confirmed_replies, 1);
     assert_eq!(snapshot.open_calls, 0);
     assert_eq!(parked_rows(), 0);
+    assert_eq!(observed_early_parks(&snapshot).unwrap_or(0), 0, "legacy tail registration is not early");
 }
 
 #[test]
@@ -359,6 +393,7 @@ fn assert_early_refused(mut sc: SyscallOutcome, token: StartCallTimingToken) {
     assert_eq!(snapshot.open_calls, 0);
     assert!(snapshot.coverage_lost);
     assert_eq!(parked_rows(), 0);
+    assert_eq!(observed_early_parks(&snapshot).unwrap_or(0), 0, "refused owners never count");
 }
 
 #[test]
@@ -460,9 +495,100 @@ fn direct_return_without_published_waiting_owner_stays_on_normal_timing_path() {
         let snapshot = finish();
         assert_eq!(snapshot.confirmed_replies, 1);
         assert_eq!(snapshot.confirmed_calls.total.total_100ns, 600);
+        assert_eq!(observed_early_parks(&snapshot).unwrap_or(0), 0);
         assert_eq!(snapshot.open_calls, 0);
         assert_eq!(parked_rows(), 0);
     }
+}
+
+
+#[test]
+fn successful_early_registration_remains_one_after_ack_and_duplicate_syscall_helper() {
+    let current = token();
+    let mut sc = published_outcome(current);
+    set_time(300);
+    unsafe {
+        sc.observe_published_file_timing();
+        sc.observe_published_file_timing();
+    }
+    assert!(sc.start_timing_token.is_none());
+    assert_eq!(parked_rows(), 1);
+    send_exact(current);
+    assert_eq!(parked_rows(), 0);
+    let snapshot = finish();
+    assert_eq!(snapshot.confirmed_replies, 1);
+    assert_eq!(observed_early_parks(&snapshot), Some(1),
+        "the actual fresh early registration must survive token retirement in the span census");
+}
+
+#[test]
+fn duplicate_admission_with_an_existing_legacy_registration_is_not_a_fresh_early_park() {
+    let existing = token();
+    register_exact_park(existing);
+    let another = unsafe { CALL_TIMING.enter(OWNER, BADGE, 2, SSN,
+        ReplyKey::new(71, 93).unwrap(), 350).unwrap() };
+    let mut sc = published_outcome(StartCallTimingToken { call: another, key: existing.key });
+    set_time(400);
+    unsafe { sc.observe_published_file_timing(); }
+    assert!(sc.start_timing_token.is_none());
+    assert_eq!(parked_rows(), 1, "the previous exact association is preserved");
+    send_exact(existing);
+    let snapshot = finish();
+    assert_eq!(snapshot.confirmed_replies, 1);
+    assert!(snapshot.coverage_lost);
+    assert_eq!(observed_early_parks(&snapshot).unwrap_or(0), 0,
+        "file_parked success also includes handled duplicate abandonment");
+}
+
+#[test]
+fn exhausted_parked_correlation_storage_is_not_a_fresh_early_park() {
+    let current = token();
+    // Defensive storage-capacity fixture: all slots already hold other diagnostic
+    // admission keys. No real physical Call or guest state is changed.
+    unsafe {
+        for index in 0..CALL_SLOTS {
+            PARKED_CALL_TOKENS[index] = Some(StartCallTimingToken {
+                call: current.call, key: HandoffKey::new(100 + index as u64, 200 + index as u64),
+            });
+        }
+    }
+    let mut sc = published_outcome(current);
+    set_time(300);
+    unsafe { sc.observe_published_file_timing(); }
+    assert!(sc.start_timing_token.is_none());
+    assert_eq!(parked_rows(), CALL_SLOTS);
+    send_exact(current);
+    let snapshot = finish();
+    assert_eq!(snapshot.confirmed_replies, 0);
+    assert_eq!(snapshot.open_calls, 0);
+    assert!(snapshot.coverage_lost);
+    assert_eq!(observed_early_parks(&snapshot).unwrap_or(0), 0,
+        "file_parked success also includes handled capacity abandonment");
+}
+
+#[test]
+fn span_rearm_and_stale_previous_span_token_cannot_inherit_early_park_count() {
+    let first = token();
+    let mut sc = published_outcome(first);
+    set_time(300);
+    unsafe { sc.observe_published_file_timing(); }
+    send_exact(first);
+    // Wrong cutoff may not consume the active measured span.
+    assert_eq!(unsafe { CALL_TIMING.finish(OWNER, BADGE, REQUEST + 1, 700).err() },
+        Some(TimingRefusal::WrongSpan));
+    let first_snapshot = finish();
+    assert_eq!(first_snapshot.confirmed_replies, 1);
+    // Arm a successor on the same timing object; do not reset the fixture's ledger.
+    unsafe {
+        CALL_TIMING.arm(OWNER, BADGE, REQUEST + 1, 900).unwrap();
+        PHYSICAL_OWNER = PhysicalOwner::Retained { delivered: true, acknowledged: false, can_park: true };
+    }
+    set_time(1000);
+    observe_published_file_park(first, 93, CALLER);
+    assert_eq!(parked_rows(), 0);
+    let second = unsafe { CALL_TIMING.finish(OWNER, BADGE, REQUEST + 1, 1100).unwrap() };
+    assert_eq!(second.confirmed_replies, 0);
+    assert_eq!(observed_early_parks(&second).unwrap_or(0), 0);
 }
 
 "#;
