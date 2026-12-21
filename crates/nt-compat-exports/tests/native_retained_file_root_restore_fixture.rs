@@ -146,13 +146,16 @@ struct ChildWorkPhysicalIdentity {
 pub(crate) struct EntryFileWait { owner: hosted_file_owners::EntryFileWaitOwner, parent: Option<()> }
 mod driver_launch { pub(crate) use super::EntryFileWait; }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TicketPhase { RestorePending, ServiceAwait, Invalid }
 #[derive(Clone, Copy)]
 struct State {
     root: bool, bootstrap: bool, may_block: bool, scheduler: bool, continuing: bool,
-    running: bool, current_dispatch: Dispatch, current_reply: u64, ticket_pending: bool,
+    running: bool, current_dispatch: Dispatch, current_reply: u64, ticket_phase: TicketPhase,
 }
 const NORMAL: State = State { root: true, bootstrap: false, may_block: true, scheduler: false,
-    continuing: false, running: false, current_dispatch: DISPATCH, current_reply: REPLY, ticket_pending: true };
+    continuing: false, running: false, current_dispatch: DISPATCH, current_reply: REPLY,
+    ticket_phase: TicketPhase::RestorePending };
 thread_local! {
     static STATE: Cell<State> = const { Cell::new(NORMAL) };
     static FALLBACK: Cell<usize> = const { Cell::new(0) };
@@ -188,10 +191,14 @@ mod spawn_hosts {
                     if route == ROUTE { Ok(state().current_reply) } else { Err(()) }
                 }
                 pub mod nested {
-                    use crate::{state, Ticket, PeerRoute, ROUTE, REPLY, TICKET};
+                    use crate::{state, Ticket, TicketPhase, PeerRoute, ROUTE, REPLY, TICKET};
                     pub(crate) type NestedRestoreTicket = Ticket;
                     pub fn ticket_matches_channel(ticket: Ticket, route: PeerRoute, reply: u64) -> bool {
-                        state().ticket_pending && ticket == TICKET && route == ROUTE && reply == REPLY
+                        state().ticket_phase != TicketPhase::Invalid && ticket == TICKET
+                            && route == ROUTE && reply == REPLY
+                    }
+                    pub fn restore_ready_ticket(ticket: Ticket) -> bool {
+                        state().ticket_phase == TicketPhase::RestorePending && ticket == TICKET
                     }
                 }
             }
@@ -322,7 +329,7 @@ fn stale_ticket_route_dispatch_reply_or_channel_cannot_transfer() {
             5 => change(|s| s.current_dispatch.generation += 1),
             6 => change(|s| s.current_reply += 1),
             7 => pending.entered.result.reply_cap += 1,
-            8 => change(|s| s.ticket_pending = false),
+            8 => change(|s| s.ticket_phase = TicketPhase::Invalid),
             9 => pending.dispatch = None,
             10 => pending.entered.step = SchedulerYieldStep::Restore(Ticket { identity: TicketIdentity { route: PeerRoute(18), ..TICKET.identity }, ..TICKET }),
             11 => pending.entered.channel.reply_cap += 1,
@@ -331,6 +338,18 @@ fn stale_ticket_route_dispatch_reply_or_channel_cannot_transfer() {
         assert_falls_back(pump, Some(owner));
         if matches!(case, 3 | 4) { assert_eq!(CHANNEL_QUERIES.with(Cell::get), 1); }
     }
+}
+#[test]
+fn a_held_service_await_ticket_remains_on_the_legacy_path() {
+    let (owner, pump) = setup();
+    change(|s| s.ticket_phase = TicketPhase::ServiceAwait);
+    // It is still authenticated as a pending channel; only its restore eligibility differs.
+    assert!(nested::ticket_matches_channel(TICKET, ROUTE, REPLY));
+    assert!(!nested::restore_ready_ticket(TICKET));
+    let result = unsafe { settle_for_retained_file_owner(pump, Some(owner)) };
+    assert!(matches!(result, HostedPumpRestore::Restored(999)),
+        "ServiceAwait is still service-owned and must use legacy settlement");
+    assert_eq!(counts(), (1, 1, 0));
 }
 #[test]
 fn only_the_runtime_parentless_root_restore_can_take_the_new_path() {
