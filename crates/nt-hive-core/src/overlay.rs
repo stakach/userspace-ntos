@@ -18,6 +18,8 @@
 //! instance for the mounted hive's lifetime.
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -568,8 +570,17 @@ impl RegistryOverlay {
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    // Per-test-thread accounting keeps parallel tests independent and does not
+    // allocate or measure host wall time.
+    static IMMEDIATE_CHILD_PROBES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// If `path` is an immediate child of `parent` (both canonical), return the leaf component.
 fn immediate_child<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
+    #[cfg(test)]
+    IMMEDIATE_CHILD_PROBES.with(|probes| probes.set(probes.get() + 1));
     // Both start with '\'. A child of "\" is any single-component path; a child of "\a\b" is
     // "\a\b\c" with exactly one more component.
     let rest = if parent == "\\" {
@@ -979,6 +990,82 @@ mod tests {
         assert!(created_again);
         assert_eq!(ov.values_len(idx), 0);
         assert_eq!(ov.path(idx), Some(r"\registry\user\s-1-5-21-1"));
+    }
+
+    const DENSE_PARENT: &str = r"\registry\machine\dense";
+    const DENSE_CHILDREN: usize = 48;
+
+    fn dense_overlay() -> RegistryOverlay {
+        let mut overlay = RegistryOverlay::new();
+        overlay.create(DENSE_PARENT);
+        overlay.create(r"\registry\machine\other");
+        for index in 0..DENSE_CHILDREN {
+            overlay.create(&alloc::format!(r"{DENSE_PARENT}\child{index:02}"));
+        }
+        overlay.create(r"\registry\machine\dense\child00\grandchild");
+        let hidden = r"\registry\machine\dense\detached";
+        overlay.create(hidden);
+        assert_eq!(overlay.detach_subtree(hidden), 1);
+        overlay
+    }
+
+    fn child_probes<T>(operation: impl FnOnce() -> T) -> (T, usize) {
+        IMMEDIATE_CHILD_PROBES.with(|probes| probes.set(0));
+        let result = operation();
+        (result, IMMEDIATE_CHILD_PROBES.with(core::cell::Cell::get))
+    }
+
+    #[test]
+    fn direct_child_count_probes_each_live_slot_at_most_once() {
+        let overlay = dense_overlay();
+        let (count, probes) = child_probes(|| overlay.subkeys_len(DENSE_PARENT));
+        assert_eq!(count, DENSE_CHILDREN);
+        assert!(probes <= overlay.live_len(),
+            "count made {probes} immediate-child tests for {} live slots", overlay.live_len());
+    }
+
+    #[test]
+    fn indexed_direct_children_do_not_rescan_the_prefix() {
+        let overlay = dense_overlay();
+        let (last, last_probes) = child_probes(|| {
+            overlay.subkey_by_index(DENSE_PARENT, DENSE_CHILDREN - 1)
+        });
+        let (missing, missing_probes) = child_probes(|| {
+            overlay.subkey_by_index(DENSE_PARENT, DENSE_CHILDREN)
+        });
+        assert_eq!((last, missing), (Some("child47"), None));
+        assert!(last_probes <= overlay.live_len() && missing_probes <= overlay.live_len(),
+            "last/missing made {last_probes}/{missing_probes} immediate-child tests for {} live slots", overlay.live_len());
+    }
+
+    #[test]
+    fn direct_child_enumeration_keeps_order_and_excludes_detached_generations() {
+        let parent = r"\registry\machine\parent";
+        let a = r"\registry\machine\parent\a";
+        let b = r"\registry\machine\parent\b";
+        let c = r"\registry\machine\parent\c";
+        let mut overlay = RegistryOverlay::new();
+        overlay.create(parent);
+        let a_slot = overlay.create(a).0;
+        let old_b = overlay.create_secured_owned(b.into(), true, Some("old".into()), b"sd".to_vec()).unwrap();
+        let c_slot = overlay.create(c).0;
+        overlay.create(r"\registry\machine\parent\a\grandchild");
+        overlay.create(r"\registry\machine\parent-other\a");
+        assert_eq!(overlay.create(a), (a_slot, false));
+        assert_eq!(overlay.create_secured_owned(a.into(), true, None, b"sd".to_vec()), Err(0xC000_0035));
+        assert_eq!(overlay.detach_subtree(b), 1);
+        let new_b = overlay.create_secured_owned(b.into(), true, Some("new".into()), b"sd".to_vec()).unwrap();
+        assert_ne!(old_b, new_b);
+        assert_eq!(overlay.path(old_b), None);
+        assert_eq!(overlay.key_class(new_b), Some("new"));
+        assert_eq!(overlay.detach_subtree(c), 1);
+        assert_eq!(overlay.create(c), (c_slot, true));
+        assert_eq!(overlay.subkeys(parent), alloc::vec!["a", "c", "b"]);
+        assert_eq!(overlay.subkeys_len(parent), 3);
+        for (index, child) in ["a", "c", "b"].into_iter().enumerate() {
+            assert_eq!(overlay.subkey_by_index(parent, index), Some(child));
+        }
+        assert_eq!(overlay.subkey_by_index(parent, 3), None);
     }
 
     #[test]
