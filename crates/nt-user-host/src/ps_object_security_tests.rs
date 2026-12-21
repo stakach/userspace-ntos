@@ -408,3 +408,38 @@ fn a_job_without_a_descriptor_cannot_be_opened() {
     let user = caller(&f, f.user_thread, nt_types::AccessMode::UserMode);
     assert!(authorize_job_object_open(&f.pm, &mut f.tokens, user, job, JOB_OBJECT_QUERY).is_err());
 }
+
+#[test]
+fn new_thread_grant_maps_and_masks_the_request_without_reopening_the_object() {
+    let mut f = fixture();
+    let creator = caller(&f, f.user_thread, nt_types::AccessMode::KernelMode);
+    let before = references(&f.tokens, &[f.user_token]);
+    for (desired, expected) in [
+        (0, 0),
+        (THREAD_QUERY_INFORMATION, THREAD_QUERY_INFORMATION),
+        (nt_security::GENERIC_READ, nt_security::THREAD_GENERIC_MAPPING.generic_read),
+        (nt_security::GENERIC_EXECUTE, nt_security::THREAD_GENERIC_MAPPING.generic_execute),
+        (MAXIMUM_ALLOWED, ALL_ACCESS),
+        (0x0800_0000, 0),
+        (0x0800_0000 | THREAD_QUERY_INFORMATION, THREAD_QUERY_INFORMATION),
+        (nt_security::ACCESS_SYSTEM_SECURITY | THREAD_QUERY_INFORMATION,
+            nt_security::ACCESS_SYSTEM_SECURITY | THREAD_QUERY_INFORMATION),
+    ] {
+        assert_eq!(prepare_thread_creation_handle_grant(&f.pm, &mut f.tokens, creator, desired), Ok(expected));
+        assert_eq!(references(&f.tokens, &[f.user_token]), before);
+    }
+}
+
+#[test]
+fn new_thread_grant_checks_security_privilege_in_exact_creator_mode() {
+    let mut f = fixture();
+    let creator = caller(&f, f.user_thread, nt_types::AccessMode::UserMode);
+    let system_token = f.pm.process_primary_token(f.system).unwrap();
+    let before = references(&f.tokens, &[f.user_token, system_token]);
+    // The target System token cannot supply the current creator's privilege.
+    assert_eq!(prepare_thread_creation_handle_grant(&f.pm, &mut f.tokens, creator,
+        nt_security::ACCESS_SYSTEM_SECURITY), Err(nt_security::STATUS_PRIVILEGE_NOT_HELD));
+    assert_eq!(prepare_thread_creation_handle_grant(&f.pm, &mut f.tokens, creator,
+        THREAD_QUERY_INFORMATION), Ok(THREAD_QUERY_INFORMATION));
+    assert_eq!(references(&f.tokens, &[f.user_token, system_token]), before);
+}

@@ -9,6 +9,7 @@ from scripts import ci_kvm_smoke
 from scripts.ci_kvm_interaction import (InteractionRunner, action_batches,
                                         chord_batches, load_script)
 from scripts.ci_kvm_keyboard_receipt import KeyboardClassReceipt, SCAN_CODES
+from scripts.ci_kvm_visual_proof import prove_start_menu_dismissed
 
 
 class KeyboardClassReceiptTests(unittest.TestCase):
@@ -71,7 +72,8 @@ class KeyboardClassReceiptTests(unittest.TestCase):
 
         runner = InteractionRunner(
             script, perform, lambda _name: None,
-            self.serial.parent / "interaction.jsonl", clock=lambda: 0.0)
+            self.serial.parent / "interaction.jsonl", clock=lambda: 0.0,
+            checks={"start-menu-dismissed": prove_start_menu_dismissed})
         runner.index = next(index for index, step in enumerate(script.steps)
                             if step.name == "command-prompt")
         runner._rearm_command_prompt_search("step-6-neutral.ppm")

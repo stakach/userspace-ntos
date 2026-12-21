@@ -31,7 +31,7 @@ from scripts.ci_kvm_visual_proof import (VisualProof, contains_search_focus_care
                                          prove_pointer_masked_command_prompt_search_result,
                                          prove_ready_prompt, prove_search_focus,
                                          prove_same_start_search_surface,
-                                         prove_start_menu_search_box)
+                                         prove_start_menu_dismissed, prove_start_menu_search_box)
 
 
 OCCLUSION_CROP_SHA256 = {
@@ -93,6 +93,15 @@ def recorded_foreground_console_frames(root):
             raise AssertionError(f"recorded {label} frame changed")
         frames[label] = frame
     return frames
+
+
+def recorded_dismissed_start_frame():
+    path = (Path(__file__).parent / "fixtures" /
+            "foreground_console_48726361502" / "desktop.ppm.gz")
+    data = gzip.decompress(path.read_bytes())
+    if hashlib.sha256(data).hexdigest() != "b68694dda0cd5d0a10d09252f26d8eff9dfd02a977a475f33858cbce162355aa":
+        raise AssertionError("recorded desktop frame changed")
+    return data
 
 
 def recorded_start_search_edit_proof(path, visible_frame):
@@ -1271,6 +1280,7 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
             clock=lambda: clock[0],
             checks={"start-menu": lambda name: recorded_start_search_edit_proof(
                         root / name, frames["start-visible"]),
+                    "start-menu-dismissed": lambda name: prove_start_menu_dismissed(root / name),
                     "search-focus": no_caret},
             cursor_probe=cursor,
             text_cursor_probe=lambda _before, _first, after, target: cursor(None, after, target),
@@ -1322,7 +1332,9 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
             def capture(name):
                 source = frames["search-occluded" if runner.search_result_rearms == 0
                                 else "start-visible"]
-                (root / name).write_bytes(source.read_bytes())
+                data = (recorded_dismissed_start_frame() if "-dismissal-" in name
+                        else source.read_bytes())
+                (root / name).write_bytes(data)
                 clock[0] += 0.1
             def proof(name):
                 data = (root / name).read_bytes()
@@ -1343,6 +1355,7 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
                 clock=lambda: clock[0],
                 checks={"start-menu": lambda name: recorded_start_search_edit_proof(
                             root / name, frames["start-visible"]),
+                        "start-menu-dismissed": lambda name: prove_start_menu_dismissed(root / name),
                         "search-focus": proof},
                 cursor_probe=cursor,
                 text_cursor_probe=lambda _before, _first, after, target:
@@ -1356,7 +1369,7 @@ class RecordedStartSearchOcclusionTests(unittest.TestCase):
             runner.advance(0.0)
             self.assertEqual(script.steps[runner.index].name, "start-menu")
             self.assertFalse(any(event["type"] == "btn" for _index, event in inputs))
-            for _ in range(5):
+            for _ in range(6):
                 if any(index == 3 and event["type"] == "btn"
                        for index, event in inputs):
                     break
@@ -1486,6 +1499,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                 runner = InteractionRunner(
                     script, perform, capture, root / "interaction.jsonl", clock=lambda: clock[0],
                     checks={"start-menu": lambda name: prove_start_menu_search_box(root / name),
+                            "start-menu-dismissed": lambda name: prove_start_menu_dismissed(root / name),
                             "search-focus": lambda name: prove_search_focus(root / name),
                             "foreground-console-cleared": lambda *_args: self.fail(
                                 "clearance polling must start on the next advance")},
@@ -1586,6 +1600,7 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                 script, perform, capture, root / "interaction.jsonl",
                 clock=lambda: clock[0],
                 checks={"command-prompt-search": result_visible,
+                        "start-menu-dismissed": lambda name: prove_start_menu_dismissed(root / name),
                         "command-prompt": lambda _name: VisualProof(False)},
                 cursor_probe=lambda before, after, target: prove_cursor_position(
                     root / before, root / after, target))
@@ -1657,7 +1672,9 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
                     label = "aim"
                 else:
                     label = "search"
-                (root / name).write_bytes(frames[label].read_bytes())
+                data = (recorded_dismissed_start_frame() if "-dismissal-" in name
+                        else frames[label].read_bytes())
+                (root / name).write_bytes(data)
                 clock[0] += 0.1
             def proof(name, gate):
                 checks.append((runner.index, gate, name))
@@ -1689,10 +1706,11 @@ class RecordedCommandPromptOcclusionTests(unittest.TestCase):
             runner = InteractionRunner(
                 script, perform, capture, root / "interaction.jsonl",
                 clock=lambda: clock[0], checks={
-                    gate: (lambda name, gate=gate: proof(name, gate))
+                    "start-menu-dismissed": lambda name: prove_start_menu_dismissed(root / name),
+                    **{gate: (lambda name, gate=gate: proof(name, gate))
                     for gate in ("start-menu", "search-focus",
                                  "command-prompt-search", "command-prompt",
-                                 "ver-input", "ver")},
+                                 "ver-input", "ver")}},
                 cursor_probe=lambda _before, after, target:
                     CursorProof(target, after, "fresh-arrow-sha", (11, 21), 110),
                 text_cursor_probe=lambda before, prior, after, target:
@@ -3967,6 +3985,8 @@ class InteractionRunnerTests(unittest.TestCase):
             script, self.performed.append, self.captured.append,
             self.log, self.clock,
             checks={"start-menu": lambda name: visible(name, old),
+                    "start-menu-dismissed": lambda name: VisualProof(
+                        False, image_name=name, image_sha256="exact-frame-sha"),
                     "search-focus": lambda name: VisualProof(
                         False, image_name=name, image_sha256="exact-frame-sha")},
             cursor_probe=lambda _before, name, target:
@@ -3980,6 +4000,7 @@ class InteractionRunnerTests(unittest.TestCase):
         runner.advance(0)
         self.assertFalse(runner.halted)
         self.assertEqual(runner.script.steps[runner.index].name, "start-menu")
+        self.assertIsNotNone(runner._pending_start_dismissal)
         self.assertFalse(any(event["type"] == "btn"
                              for batches in self.performed for events, _ in batches
                              for event in events))

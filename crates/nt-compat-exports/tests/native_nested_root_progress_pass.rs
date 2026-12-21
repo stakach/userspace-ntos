@@ -42,7 +42,7 @@ fn ordered(body: &str, steps: &[&str]) {
 #[test]
 fn the_pass_runs_every_root_global_step_in_order() {
     let root_pass = body_of(PASS, "pub(super) unsafe fn nested_root_progress_pass(");
-    assert!(root_pass.trim_end().ends_with("nested_background_holder_pass(host)"));
+    assert!(root_pass.trim_end().ends_with("nested_background_holder_pass(host, BackgroundHolderScope::YieldToOuter)"));
     let holder = body_of(PASS, "pub(super) unsafe fn nested_background_holder_pass(");
     let pass = format!("{root_pass}\n{holder}");
     ordered(&pass, &SERVICES);
@@ -62,7 +62,7 @@ fn the_pass_runs_every_root_global_step_in_order() {
             "service_mounted_native_registry_wal(",
             "crate::mutable_hive_mutation_work::pending_nested_hive_wal_io()",
             "service_mounted_native_mutable_hive_wal(",
-            "crate::driver_launch::mounted_native_background_holder_ready()",
+            "crate::driver_launch::mounted_native_background_holder_ready(scope)",
             "service_mounted_native_background_holder(",
         ],
     );

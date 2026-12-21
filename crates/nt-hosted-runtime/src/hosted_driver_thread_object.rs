@@ -48,7 +48,7 @@ impl HostedDriverThreadObjectRecord {
         process_id: u64, thread_id: u64, public_handle: u64, access: u32) -> bool
     {
         if key != self.key || self.canonical.is_some() || process_id == 0
-            || thread_id == 0 || public_handle == 0 || access == 0
+            || thread_id == 0 || public_handle == 0
         { return false; }
         self.canonical = Some((process_id, thread_id, public_handle, access));
         true

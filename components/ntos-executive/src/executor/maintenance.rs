@@ -989,9 +989,10 @@ pub(super) unsafe fn maintain(
         }
         // A member can retain its own RetryParent receive without owing scheduler
         // service. Its parked turn still excludes the ordinary storage owner.
+        let holder_scope = crate::outer_native_io::BackgroundHolderScope::ParkedRetryParent;
         if still_parked && !awaiting_connect_child && matches!(add_device_decision,
             Some((nt_driver_start::ParkedAddDeviceDisposition::RetryParent, _)))
-            && crate::driver_launch::mounted_native_background_holder_ready()
+            && crate::driver_launch::mounted_native_background_holder_ready(holder_scope)
         {
             if add_device_service_steps == 8 {
                 lp.ingress.parked_turns.note_budget_remaining();
@@ -999,7 +1000,7 @@ pub(super) unsafe fn maintain(
                 add_device_service_steps += 1;
                 // Only the independently authenticated reserve holder may progress.
                 // This pass does not pay a member's scheduler debt or replay its parent.
-                if crate::spawn_hosts::service_parked_background_holder() {
+                if crate::spawn_hosts::service_parked_background_holder(holder_scope) {
                     continue 'queued_callback_settlement;
                 }
             }

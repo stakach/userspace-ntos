@@ -46,6 +46,30 @@ pub(crate) const fn background_holder_step(
     }
 }
 
+/// The exact parked RetryParent root turn excludes the outer sector owner. Its
+/// independent reserve holder can progress with the queued sector still retained.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackgroundHolderScope {
+    YieldToOuter,
+    ParkedRetryParent,
+}
+
+impl BackgroundHolderScope {
+    pub(crate) const fn step(
+        self,
+        slot_occupied: bool,
+        occupant_settleable: bool,
+        sector: Option<bool>,
+        background_enterable: bool,
+    ) -> BackgroundHolderStep {
+        let sector_blocks = match self {
+            Self::YieldToOuter => matches!(sector, Some(true)),
+            Self::ParkedRetryParent => sector.is_none(),
+        };
+        background_holder_step(slot_occupied, occupant_settleable, sector_blocks, background_enterable)
+    }
+}
+
 impl OuterNativeIo {
     /// Work is queued for the outer owner.
     pub(crate) const fn queued(self) -> bool {

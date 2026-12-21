@@ -451,6 +451,7 @@ class InteractionRunner:
         self._search_focus_absent = 0
         self._search_focus_retry_deadline = None
         self._pending_foreground_transient = None
+        self._pending_start_dismissal = None
         self._foreground_transient_used = False
         self._foreground_transient_probes = 0
         self.query_focus_absent = 0
@@ -486,6 +487,11 @@ class InteractionRunner:
                 break
             if self._pending_foreground_transient is not None:
                 shot = self._probe_pending_foreground_transient(step)
+                if shot is not None:
+                    shots.append(shot)
+                break
+            if self._pending_start_dismissal is not None:
+                shot = self._probe_pending_start_dismissal(step)
                 if shot is not None:
                     shots.append(shot)
                 break
@@ -806,7 +812,7 @@ class InteractionRunner:
             raise RuntimeError(proof.error or "search-edit proof failed")
         return visible, proof.image_sha256, proof.search_rect
 
-    def _settle_search_edit_reflow(self, frame, prefix, deadline):
+    def _settle_search_edit_reflow(self, frame, prefix, deadline, *, expected_sha256=None):
         """Reprove the recorded 16-pixel Start reflow before aiming at its edit."""
         prior = self.checkpoints.get("start-menu")
         check = self.checks.get("start-menu")
@@ -816,6 +822,8 @@ class InteractionRunner:
             return None
         current = check(frame)
         self._require_exact_target_frame(current, frame, "search edit reflow")
+        if expected_sha256 is not None and current.image_sha256 != expected_sha256:
+            raise RuntimeError("search edit reflow proof changed captured frame")
         if current.fatal:
             raise RuntimeError(current.error or "search edit reflow proof failed")
         old_rect, new_rect = prior.search_rect, current.search_rect
@@ -915,6 +923,21 @@ class InteractionRunner:
                 or surface.image_sha256 != proof.image_sha256):
             raise RuntimeError("search focus surface proof changed captured frame")
         same_edit = surface.passed and surface.search_rect == prior_rect
+        deadline = (self.step_deadline if self._search_focus_retry_deadline is None
+                    else min(self.step_deadline, self._search_focus_retry_deadline))
+        reflow = None
+        start = self.checkpoints.get("start-menu")
+        if (not same_edit and start is not None and start.search_rect == prior_rect
+                and proof.search_rect == (prior_rect[0], prior_rect[1] - 16,
+                                          prior_rect[2], prior_rect[3] - 16)):
+            # The menu can finish its known move after a skipped focus click.
+            # Confirm the shifted edit exactly as before aiming, retaining Start.
+            reflow = self._settle_search_edit_reflow(
+                frame, f"{self._step_capture_prefix(step)}-postskip", deadline,
+                expected_sha256=proof.image_sha256)
+            if reflow is not None:
+                frame = reflow[0]
+                same_edit = True
         if same_edit and self._search_focus_retry_deadline is not None:
             return False  # The one retry on this edit has already run.
         if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
@@ -924,15 +947,14 @@ class InteractionRunner:
             if same_edit:
                 return False
             raise RuntimeError("search focus lost after bounded rearm")
-        deadline = (self.step_deadline if self._search_focus_retry_deadline is None
-                    else min(self.step_deadline, self._search_focus_retry_deadline))
-        if completed_at + SEARCH_RESULT_REARM_PAUSE >= deadline:
+        if max(completed_at, self.clock()) + SEARCH_RESULT_REARM_PAUSE >= deadline:
             raise RuntimeError("search focus retry exceeded original deadline")
         self._search_focus_retry_deadline = deadline
         if same_edit:
             self._record({"event": "rearm", "step": self.index + 1,
                           "from": step.name, "to": step.name, "file": frame,
-                          "reason": "search caret absent on unchanged edit"})
+                          "reason": ("search caret absent after verified edit reflow"
+                                     if reflow is not None else "search caret absent on unchanged edit")})
             self._restart_at(self.index, frame,
                              ("search-focus", "command-prompt-search", "command-prompt"))
         else:
@@ -1126,6 +1148,41 @@ class InteractionRunner:
         self._rearmed = True
         return True
 
+    def _probe_pending_start_dismissal(self, step):
+        """Observe a fresh, positively cleared desktop before sending Start again."""
+        deadline, attempt = self._pending_start_dismissal
+        if step.name != "start-menu" or self.clock() >= deadline:
+            self._fail(step, "Start dismissal",
+                       RuntimeError("Start dismissal exceeded original deadline"))
+            self.halted = True
+            return None
+        frame = f"{self._step_capture_prefix(step)}-dismissal-{attempt:02d}.ppm"
+        try:
+            self.capture(frame)
+            self._record({"event": "screenshot", "step": self.index + 1,
+                          "name": "start-menu-dismissal", "file": frame})
+            proof = self.checks["start-menu-dismissed"](frame)
+            self._require_exact_target_frame(proof, frame, "Start dismissal")
+            if proof.fatal:
+                raise RuntimeError(proof.error or "Start dismissal proof failed")
+            completed_at = self.clock()
+            if completed_at >= deadline:
+                raise RuntimeError("Start dismissal exceeded original deadline")
+            self._record({"event": "start-menu-dismissal", "step": self.index + 1,
+                          "file": frame, "image_sha256": proof.image_sha256,
+                          "passed": proof.passed, "error": proof.error})
+            if proof.passed:
+                self._pending_start_dismissal = None
+                self.last_capture = frame
+                self.next_at = completed_at
+            else:
+                self._pending_start_dismissal = (deadline, attempt + 1)
+                self.next_at = min(deadline, completed_at + FOREGROUND_TRANSIENT_POLL_SECONDS)
+        except (OSError, RuntimeError, ValueError, KeyError) as error:
+            self._fail(step, "Start dismissal", error)
+            self.halted = True
+        return frame
+
     def _rearm_search_sequence(self, frame, restart_at, reason, *, close_menu,
                                foreground_clearance=False):
         # Only the single independently proved console clearance can follow
@@ -1137,11 +1194,26 @@ class InteractionRunner:
         if start is None or start > self.index:
             raise RuntimeError(f"search result has no earlier {restart_at} step to rearm")
         if close_menu:
-            # The result was occluded before its click. Close any partly visible
-            # menu and repeat all ordinary visual gates from the Start button.
-            if self._command_prompt_retry_expired():
-                raise RuntimeError("Command Prompt recovery exceeded original deadline")
-            self.perform(chord_batches(("esc",)))
+            if restart_at != "start-menu" or "start-menu-dismissed" not in self.checks:
+                raise RuntimeError("Start rearm has no visual dismissal check")
+            step = self.script.steps[self.index]
+            current_deadline = self.step_deadline if self.acted else None
+            deadlines = [value for value in (current_deadline,
+                                             self._search_focus_retry_deadline,
+                                             self._command_prompt_retry_deadline)
+                         if value is not None]
+            deadline = min(deadlines) if deadlines else self.clock() + step.wait_seconds
+            escape = chord_batches(("esc",))
+            if self.clock() + sum(pause for _events, pause in escape) >= deadline:
+                raise RuntimeError("Start dismissal exceeded original deadline")
+            if step.name in ("command-prompt", "command-prompt-search"):
+                self._command_prompt_retry_deadline = deadline
+            else:
+                self._search_focus_retry_deadline = deadline
+            # Escape is sent once. A fresh image must prove that the old menu
+            # was dismissed before another Start click can enter the queue.
+            self.perform(escape)
+            self._pending_start_dismissal = (deadline, 1)
         self.search_result_rearms += 1
         self._record({"event": "rearm", "step": self.index + 1,
                       "from": self.script.steps[self.index].name,

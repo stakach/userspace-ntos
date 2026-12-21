@@ -5,6 +5,7 @@
 //! and acknowledgement. It never enters a completion pump from backend dispatch.
 
 use super::*;
+use crate::outer_native_io::BackgroundHolderScope;
 use crate::writable_fs::system_wal_batch_native as batch;
 use nt_io_manager::{
     detached_file_irp::{ExternalFileIrpDispatchPolicy, ExternalFileIrpRequest},
@@ -1315,20 +1316,23 @@ unsafe fn pending_settleable_for_holder() -> bool {
 /// What a nested frame may do for the background snapshot owner that holds the reserve.
 /// Foreground admission keeps priority over the single physical slot. A terminal foreground
 /// command occupying it can be settled by its exact physical owner without claiming new work.
-/// Once vacant, a queued mounted sector is left for the outer owner and its nested yield.
-pub(super) unsafe fn background_holder_ready() -> bool {
+/// Once vacant, a queued mounted sector keeps priority while the outer owner can run.
+/// The exclusive parked RetryParent turn instead lets its reserve dependency progress.
+pub(super) unsafe fn background_holder_ready(scope: BackgroundHolderScope) -> bool {
     // A nested registry wait can run inside native dispatch or completion IPC.
     // That service guard already owns its slot; do not borrow PENDING across it.
     if SERVICE_ACTIVE.load(Ordering::Acquire)
+        || (scope == BackgroundHolderScope::ParkedRetryParent
+            && crate::spawn_hosts::shared_ingress::owner::runtime::running_lane().is_some())
         || native_disk_relation::native_storage_route().is_none()
         || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve()
     {
         return false;
     }
-    crate::outer_native_io::background_holder_step(
+    scope.step(
         (&*core::ptr::addr_of!(PENDING)).is_some(),
         pending_settleable_for_holder(),
-        crate::mounted_volume::mounted_sector_claimable() == Some(true),
+        crate::mounted_volume::mounted_sector_claimable(),
         crate::writable_fs::native_snapshot_io::background_outer_io_queued(),
     ) != crate::outer_native_io::BackgroundHolderStep::None
 }
@@ -1357,6 +1361,16 @@ fn trace_holder_foreground_settled(irp: u64, ticket: u64, kind: usize, progress:
         crate::serial_records::print_exact_line(format_args!(
             "[native-holder-foreground-settled] irp={} ticket={} kind={} progress={}",
             irp, ticket, kind, progress));
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn trace_holder_parked_retry_parent(progress: usize) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    if SAMPLES.fetch_add(1, Ordering::Relaxed) < 8 {
+        crate::serial_records::print_exact_line(format_args!(
+            "[native-holder-parked-retry-parent] queued-sector=1 progress={}", progress));
     }
 }
 
@@ -1428,22 +1442,25 @@ pub(super) unsafe fn print_batch_holder_gate(work_id: u64) {
         HOLDER_DISPATCH_ZERO.load(Ordering::Relaxed)));
 }
 
-pub(super) unsafe fn service_background_holder() -> usize {
-    use crate::outer_native_io::{background_holder_step, BackgroundHolderStep};
+pub(super) unsafe fn service_background_holder(scope: BackgroundHolderScope) -> usize {
+    use crate::outer_native_io::BackgroundHolderStep;
     let Some(_guard) = NativeServiceGuard::enter() else {
         HOLDER_GUARD_BUSY.fetch_add(1, Ordering::Relaxed);
         return 0;
     };
-    // Revalidate the independent holder after guard acquisition and before borrowing its slot.
-    if native_disk_relation::native_storage_route().is_none()
+    // Revalidate the independent holder and root scope before borrowing its slot.
+    if (scope == BackgroundHolderScope::ParkedRetryParent
+            && crate::spawn_hosts::shared_ingress::owner::runtime::running_lane().is_some())
+        || native_disk_relation::native_storage_route().is_none()
         || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve()
     {
         return 0;
     }
-    match background_holder_step(
+    let sector = crate::mounted_volume::mounted_sector_claimable();
+    match scope.step(
         (&*core::ptr::addr_of!(PENDING)).is_some(),
         pending_settleable_for_holder(),
-        crate::mounted_volume::mounted_sector_claimable() == Some(true),
+        sector,
         crate::writable_fs::native_snapshot_io::background_outer_io_queued(),
     ) {
         BackgroundHolderStep::None => {
@@ -1479,6 +1496,11 @@ pub(super) unsafe fn service_background_holder() -> usize {
             };
             let progress = dispatch_claim(route, WorkClaim::Snapshot(claim), None).progress();
             if progress == 0 { HOLDER_DISPATCH_ZERO.fetch_add(1, Ordering::Relaxed); }
+            if progress != 0 && scope == BackgroundHolderScope::ParkedRetryParent
+                && sector == Some(true)
+            {
+                trace_holder_parked_retry_parent(progress);
+            }
             progress
         }
     }

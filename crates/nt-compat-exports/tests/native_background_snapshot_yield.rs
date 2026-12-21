@@ -128,13 +128,13 @@ fn the_nested_frame_drives_the_background_holder_in_place() {
     assert!(pass_call < receive.find("let nested_file_ready").unwrap());
     let wal = PASS.find("service_mounted_native_registry_wal(id)").expect("registry WAL section");
     let holder = PASS
-        .find("if crate::driver_launch::mounted_native_background_holder_ready() {")
+        .find("if crate::driver_launch::mounted_native_background_holder_ready(scope) {")
         .expect("in-frame background holder service");
     assert!(wal < holder, "serviced in the same nested loop as the provider registry write");
     let section = &PASS[holder..];
     let section = &section[..section.find("NestedRootProgress::Idle").unwrap()];
     let bracket = section.find("host.bracket(").unwrap();
-    let service = section.find("service_mounted_native_background_holder()").unwrap();
+    let service = section.find("service_mounted_native_background_holder(scope)").unwrap();
     assert!(bracket < service, "the service runs inside the host's park/restore bracket");
     // The host's bracket keeps the exact parent parked across the service.
     let host = &PASS[PASS.find("    unsafe fn bracket<R>(").unwrap()..];
@@ -148,7 +148,7 @@ fn the_nested_frame_drives_the_background_holder_in_place() {
         "the three gate values are logged");
     let block = include_str!("../../../components/ntos-executive/src/mounted_native_block.rs");
     let ready = block
-        .split("pub(super) unsafe fn background_holder_ready() -> bool {")
+        .split("pub(super) unsafe fn background_holder_ready(scope: BackgroundHolderScope) -> bool {")
         .nth(1)
         .unwrap()
         .split("\n}\n")
@@ -165,7 +165,7 @@ fn kernel_job_and_bootstrap_frames_drive_the_holder_through_their_scheduler_pass
     let scheduler = include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
     let pass = scheduler.split("pub(crate) unsafe fn service_irq_yield(").nth(1).unwrap();
     let park = pass.find("nested::park_current()").unwrap();
-    let holder = pass.find("service_mounted_native_background_holder()").expect("holder serviced");
+    let holder = pass.find("service_mounted_native_background_holder(holder_scope)").expect("holder serviced");
     let restore = pass.find("nested::restore(&mut parent)").unwrap();
     assert!(park < holder && holder < restore);
     for (file, source) in [

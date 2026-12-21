@@ -3217,7 +3217,9 @@ pub(crate) unsafe fn service_parked_provider_progress() -> bool {
 
 /// A parked RetryParent can retain an independent reserve holder without owing the member
 /// scheduler service. Use the same exact bracket and report only actual holder progress.
-pub(crate) unsafe fn service_parked_background_holder() -> bool {
+pub(crate) unsafe fn service_parked_background_holder(
+    scope: crate::outer_native_io::BackgroundHolderScope,
+) -> bool {
     // A running lane has its own exact continuation, including ownership of a
     // refused nested restore. The running-lane gate drives it before Receive.
     // With no lane running, the common bracket has no parent ticket to transfer.
@@ -3225,7 +3227,7 @@ pub(crate) unsafe fn service_parked_background_holder() -> bool {
         return false;
     }
     match nested_root_progress::nested_background_holder_pass(
-        &nested_root_progress::NestedProgressHost::root(),
+        &nested_root_progress::NestedProgressHost::root(), scope,
     ) {
         nested_root_progress::NestedRootProgress::Progressed => true,
         nested_root_progress::NestedRootProgress::Idle => false,
@@ -5371,10 +5373,21 @@ unsafe fn component_pump_loop(
         } else if label == crate::driver_launch::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL
             && ch.caps.kind == ReqKind::Irp
         {
-            let (status, handle) =
-                crate::driver_launch::service_hosted_driver_ps_create_system_thread(
-                    ch, msg.m0, msg.m1, msg.m2, msg.m3, msg.m4, msg.badge, *reply_cap,
-                );
+            let desired_access = msg.received.as_ref()
+                .filter(|received| {
+                    received.info() == msg.mi
+                        && received.badge() == msg.badge
+                        && msg.mi == ((crate::driver_launch::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 6)
+                        && received.message_len() == Some(6)
+                })
+                .and_then(|received| received.word(5))
+                .and_then(|access| u32::try_from(access).ok());
+            let (status, handle) = match desired_access {
+                Some(access) => crate::driver_launch::service_hosted_driver_ps_create_system_thread(
+                    ch, msg.m0, msg.m1, msg.m2, msg.m3, msg.m4, access, msg.badge, *reply_cap,
+                ),
+                None => (nt_status::NtStatus::INVALID_PARAMETER.raw(), 0),
+            };
             msg = pump_reply_recv4_traced(
                 ch, *reply_cap, 2, status as u32 as u64, handle, 0, 0, None, true, None, None,
             );

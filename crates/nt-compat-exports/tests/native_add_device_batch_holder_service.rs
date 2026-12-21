@@ -37,7 +37,7 @@ fn retry_parent_has_an_independent_root_holder_attempt() {
         "trace_connect_add_device_boundary(5,");
     let ready = block(BLOCK, "pub(super) unsafe fn background_holder_ready(").replace("pub(super) ", "");
     let holder = between(PROGRESS,
-        "if crate::driver_launch::mounted_native_background_holder_ready() {",
+        "if crate::driver_launch::mounted_native_background_holder_ready(scope) {",
         "\n    NestedRootProgress::Idle");
     let epoch = block(EPOCH, "pub const fn queued_callback_service_epoch_advances(");
     let wrapper = block(SPAWN, "pub(crate) unsafe fn service_parked_background_holder(");
@@ -47,7 +47,7 @@ fn retry_parent_has_an_independent_root_holder_attempt() {
     let fixture = format!(
         "#[path={policy:?}] mod nt_driver_start;\n#[path={outer:?}] mod outer_native_io;\n\
          mod nt_component_suspension {{ {epoch} }}\n{SUPPORT}\n{ready}\n\
-         unsafe fn nested_holder_pass(host: &Host) -> NestedRootProgress {{\n{holder}\nNestedRootProgress::Idle\n}}\n\
+         unsafe fn nested_holder_pass(host: &Host, scope: BackgroundHolderScope) -> NestedRootProgress {{\n{holder}\nNestedRootProgress::Idle\n}}\n\
          unsafe fn run_pass(nt_handler: Handler, awaiting_connect_child: bool,\n\
             mut add_device_service_steps: usize) -> bool {{\n\
          let reservation = 7; let mut lp = LoopState::default(); let still_parked = nt_handler.exact;\n\
@@ -83,11 +83,12 @@ fn turn_member_has_no_independent_root_storage_pass() {
 const SUPPORT: &str = r#"
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_driver_start::{ParkedAddDeviceReadiness, ParkedAddDeviceDisposition};
-use outer_native_io::{background_holder_step, BackgroundHolderStep};
+use outer_native_io::{BackgroundHolderScope, BackgroundHolderStep};
 static ROUTE: AtomicBool = AtomicBool::new(true);
 static RESERVE: AtomicBool = AtomicBool::new(true);
 static ENTERABLE: AtomicBool = AtomicBool::new(true);
 static SECTOR: AtomicBool = AtomicBool::new(false);
+static SECTOR_KNOWN: AtomicBool = AtomicBool::new(true);
 static SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RUNNING_LANE: AtomicBool = AtomicBool::new(false);
 static mut PENDING: Option<()> = None;
@@ -108,7 +109,10 @@ mod native_disk_relation {
     pub fn native_storage_route() -> Option<()> { super::ROUTE.load(super::Ordering::Relaxed).then_some(()) }
 }
 mod mounted_volume {
-    pub fn mounted_sector_claimable() -> Option<bool> { Some(super::SECTOR.load(super::Ordering::Relaxed)) }
+    pub fn mounted_sector_claimable() -> Option<bool> {
+        use super::*;
+        SECTOR_KNOWN.load(Ordering::Relaxed).then(|| SECTOR.load(Ordering::Relaxed))
+    }
 }
 mod writable_fs { pub mod native_snapshot_io {
     pub unsafe fn background_owner_holds_reserve() -> bool { crate::RESERVE.load(crate::Ordering::Relaxed) }
@@ -128,19 +132,20 @@ mod driver_launch {
         }
     }
     pub fn note_root_scheduler_service() { EPOCH_ADVANCE.fetch_add(1, Ordering::Relaxed); }
-    pub unsafe fn mounted_native_background_holder_ready() -> bool { background_holder_ready() }
+    pub unsafe fn mounted_native_background_holder_ready(scope: BackgroundHolderScope) -> bool { background_holder_ready(scope) }
     pub fn mounted_native_block_nested_ready() -> bool { false }
-    pub unsafe fn service_mounted_native_background_holder() -> usize {
-        assert_eq!(background_holder_step(PENDING.is_some(), false,
-            SECTOR.load(Ordering::Relaxed), ENTERABLE.load(Ordering::Relaxed)), BackgroundHolderStep::Enter);
+    pub unsafe fn service_mounted_native_background_holder(scope: BackgroundHolderScope) -> usize {
+        assert_eq!(scope.step(PENDING.is_some(), false,
+            mounted_volume::mounted_sector_claimable(), ENTERABLE.load(Ordering::Relaxed)), BackgroundHolderStep::Enter);
         HOLDER.fetch_add(1, Ordering::Relaxed); 1
     }
 }
 mod spawn_hosts {
     pub unsafe fn service_parked_provider_progress() -> bool {
-        matches!(super::nested_holder_pass(&super::Host), super::NestedRootProgress::Progressed)
+        matches!(super::nested_holder_pass(&super::Host, super::BackgroundHolderScope::YieldToOuter), super::NestedRootProgress::Progressed)
     }
-    use super::{nested_root_progress, shared_ingress};
+    use super::nested_root_progress;
+    pub(super) use super::shared_ingress;
     fn trace_root_progress_stop(_: &()) {}
     // ROOT_HOLDER_WRAPPER
 }
@@ -153,8 +158,8 @@ mod nested_root_progress {
     pub(super) struct NestedProgressHost;
     impl NestedProgressHost { pub(super) fn root() -> Self { Self } }
     pub(super) enum NestedRootProgress { Progressed, Idle, Stopped(()) }
-    pub(super) unsafe fn nested_background_holder_pass(_: &NestedProgressHost) -> NestedRootProgress {
-        super::nested_holder_pass(&super::Host)
+    pub(super) unsafe fn nested_background_holder_pass(_: &NestedProgressHost, scope: super::BackgroundHolderScope) -> NestedRootProgress {
+        super::nested_holder_pass(&super::Host, scope)
     }
 }
 use nested_root_progress::NestedRootProgress;
@@ -172,6 +177,7 @@ const CASES: &str = r#"
 fn reset() {
     ROUTE.store(true, Ordering::Relaxed); RESERVE.store(true, Ordering::Relaxed);
     ENTERABLE.store(true, Ordering::Relaxed); SECTOR.store(false, Ordering::Relaxed);
+    SECTOR_KNOWN.store(true, Ordering::Relaxed);
     SERVICE_ACTIVE.store(false, Ordering::Relaxed); unsafe { PENDING = None; }
     RUNNING_LANE.store(false, Ordering::Relaxed);
     HOLDER.store(0, Ordering::Relaxed); SCHEDULER.store(0, Ordering::Relaxed);
@@ -184,7 +190,7 @@ fn retry_parent(exact: bool) -> Handler {
 fn retry_parent_must_not_strand_an_enterable_exact_holder() {
     reset();
     unsafe {
-        assert!(background_holder_ready());
+        assert!(background_holder_ready(BackgroundHolderScope::YieldToOuter));
         let progressed = run_pass(retry_parent(true), false, 0);
         assert_eq!(HOLDER.load(Ordering::Relaxed), 1, "RetryParent strands enterable holder");
         assert!(progressed);
@@ -212,24 +218,60 @@ fn absent_parent_or_awaiting_connect_preserves_the_fence() {
     }
 }
 #[test]
-fn foreground_sector_or_unavailable_slot_preserves_existing_priority() {
+fn queued_sector_cannot_strand_the_independent_reserve_in_exact_retry_parent() {
+    reset();
+    SECTOR.store(true, Ordering::Relaxed);
+    // An ordinary or nested pass still leaves a queued foreground sector to the
+    // outer service owner. This parked root RetryParent excludes that owner.
+    assert!(!unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
+    assert!(matches!(unsafe { nested_holder_pass(&Host, BackgroundHolderScope::YieldToOuter) }, NestedRootProgress::Idle));
+    assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
+    let progressed = unsafe { run_pass(retry_parent(true), false, 0) };
+    assert_eq!(HOLDER.load(Ordering::Relaxed), 1,
+        "exact parked root RetryParent strands the independently enterable reserve holder behind an unadmittable queued sector");
+    assert!(progressed);
+    assert!(SECTOR.load(Ordering::Relaxed), "the existing foreground owner stays queued");
+    assert_eq!(SCHEDULER.load(Ordering::Relaxed), 0);
+    assert_eq!(EPOCH_ADVANCE.load(Ordering::Relaxed), 0);
+}
+#[test]
+fn queued_sector_without_exact_retry_parent_scope_preserves_foreground_priority() {
     for case in 0..4 {
-        reset();
-        match case {
-            0 => SECTOR.store(true, Ordering::Relaxed),
-            1 => unsafe { PENDING = Some(()); },
-            2 => ROUTE.store(false, Ordering::Relaxed),
-            _ => ENTERABLE.store(false, Ordering::Relaxed),
-        }
-        assert!(!unsafe { run_pass(retry_parent(true), false, 0) });
+        reset(); SECTOR.store(true, Ordering::Relaxed);
+        let handler = if case == 0 { retry_parent(false) }
+            else if case == 1 { Handler { exact: true, readiness: ParkedAddDeviceReadiness {
+                awaits_root_scheduler_service: true, ..Default::default() } } }
+            else { retry_parent(true) };
+        let awaiting_connect = case == 2;
+        let budget = if case == 3 { 8 } else { 0 };
+        let _ = unsafe { run_pass(handler, awaiting_connect, budget) };
         assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
+    }
+}
+#[test]
+fn unavailable_slot_reserve_or_route_never_admits_even_with_queued_sector() {
+    for sector in [false, true] {
+        for case in 0..6 {
+            reset(); SECTOR.store(sector, Ordering::Relaxed);
+            match case {
+                0 => unsafe { PENDING = Some(()); },
+                1 => ROUTE.store(false, Ordering::Relaxed),
+                2 => ENTERABLE.store(false, Ordering::Relaxed),
+                3 => RESERVE.store(false, Ordering::Relaxed),
+                4 => RUNNING_LANE.store(true, Ordering::Relaxed),
+                _ => SECTOR_KNOWN.store(false, Ordering::Relaxed),
+            }
+            assert!(!unsafe { run_pass(retry_parent(true), false, 0) });
+            assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
+            assert_eq!(EPOCH_ADVANCE.load(Ordering::Relaxed), 0);
+        }
     }
 }
 #[test]
 fn pre_return_native_service_guard_excludes_the_holder_observation() {
     reset();
     SERVICE_ACTIVE.store(true, Ordering::Relaxed);
-    assert!(!unsafe { background_holder_ready() });
+    assert!(!unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
     assert!(!unsafe { run_pass(retry_parent(true), false, 0) });
     assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
 }
@@ -237,7 +279,7 @@ fn pre_return_native_service_guard_excludes_the_holder_observation() {
 fn running_lane_keeps_its_own_exact_continuation() {
     reset();
     RUNNING_LANE.store(true, Ordering::Relaxed);
-    assert!(unsafe { background_holder_ready() });
+    assert!(unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
     assert!(!unsafe { run_pass(retry_parent(true), false, 0) });
     assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
     assert_eq!(SCHEDULER.load(Ordering::Relaxed), 0);
