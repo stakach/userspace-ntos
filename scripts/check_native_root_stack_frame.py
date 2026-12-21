@@ -142,6 +142,11 @@ SERVICE_LOOP_FUNCTIONS = (
     "nt_user_host::ps_object_security::prepare_thread_creation_handle_grant",
     "ntos_executive::driver_launch::call_on6",
     "ntos_executive::driver_launch::call_on5_raw",
+    "ntos_executive::spawn_hosts::service_parked_background_holder",
+    "ntos_executive::driver_launch::mounted_native_background_holder_ready",
+    "ntos_executive::spawn_hosts::nested_root_progress::nested_background_holder_pass",
+    "ntos_executive::driver_launch::mounted_native_block::service_background_holder",
+    "ntos_executive::driver_launch::mounted_native_block::trace_holder_parked_retry_parent",
     "<nt_provider_wait::arbiter::ProviderDispatcherWaitArbiter<nt_user_host::provider_dispatcher_backend::ProviderDispatcherLease>>::oldest_event_consumer::<ntos_executive::ExecNtHandler>",
 )
 # A prologue is the first instructions of a function; later stack adjustments are not frames.

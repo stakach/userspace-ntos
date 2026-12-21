@@ -35,7 +35,8 @@ fn an_exact_entered_foreground_terminal_can_release_the_blocked_batch_slot() {
     }
     for marker in ["unsafe fn pending_settleable_for_holder(", "pub(super) unsafe fn background_holder_ready(",
         "unsafe fn observe_holder_settle(", "unsafe fn poll_pending(",
-        "fn trace_holder_foreground_settled(", "pub(super) unsafe fn service_background_holder("] {
+        "fn trace_holder_foreground_settled(", "fn trace_holder_parked_retry_parent(",
+        "pub(super) unsafe fn service_background_holder("] {
         fixture.push_str(&block(BLOCK, marker).replace("pub(super) ", ""));
         fixture.push('\n');
     }
@@ -70,6 +71,7 @@ fn an_exact_entered_foreground_terminal_can_release_the_blocked_batch_slot() {
 
 const SUPPORT: &str = r#"
 use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
+use outer_native_io::BackgroundHolderScope;
 const IO_MANAGER_COMPONENT_ID: u64 = 9;
 const IRP: u64 = 702587930148864;
 const TICKET: u64 = 7;
@@ -81,6 +83,8 @@ static ROUTE: AtomicBool = AtomicBool::new(true);
 static RESERVE: AtomicBool = AtomicBool::new(true);
 static ENTERABLE: AtomicBool = AtomicBool::new(true);
 static SECTOR: AtomicBool = AtomicBool::new(false);
+static SECTOR_KNOWN: AtomicBool = AtomicBool::new(true);
+static RUNNING_LANE: AtomicBool = AtomicBool::new(false);
 static NATIVE_PENDING_IRP: AtomicU64 = AtomicU64::new(0);
 static IO_MANAGER_PUMPS: AtomicU64 = AtomicU64::new(0);
 static COPIES: AtomicU64 = AtomicU64::new(0);
@@ -197,8 +201,16 @@ mod native_disk_relation {
     }
 }
 mod mounted_volume {
-    pub fn mounted_sector_claimable() -> Option<bool> { Some(super::SECTOR.load(super::Ordering::Acquire)) }
+    pub fn mounted_sector_claimable() -> Option<bool> {
+        use super::*;
+        SECTOR_KNOWN.load(Ordering::Acquire).then(|| SECTOR.load(Ordering::Acquire))
+    }
 }
+mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+    pub fn running_lane() -> Option<()> {
+        crate::RUNNING_LANE.load(crate::Ordering::Acquire).then_some(())
+    }
+}}}}
 mod writable_fs { pub mod native_snapshot_io {
     use super::super::*;
     pub fn background_owner_holds_reserve() -> bool { RESERVE.load(Ordering::Acquire) }
@@ -252,8 +264,8 @@ fn reset() {
         counter.store(0, Ordering::Relaxed);
     }
     serial_records::RECORDS.lock().unwrap().clear();
-    for flag in [&SERVICE_ACTIVE, &SECTOR, &ACK_REFUSED, &BAD_IDENTITY] { flag.store(false, Ordering::Release); }
-    for flag in [&ROUTE, &RESERVE, &ENTERABLE] { flag.store(true, Ordering::Release); }
+    for flag in [&SERVICE_ACTIVE, &SECTOR, &ACK_REFUSED, &BAD_IDENTITY, &RUNNING_LANE] { flag.store(false, Ordering::Release); }
+    for flag in [&ROUTE, &RESERVE, &ENTERABLE, &SECTOR_KNOWN] { flag.store(true, Ordering::Release); }
     NODE_CANONICAL.store(IRP, Ordering::Release);
     NODE_STATE.store(0x100, Ordering::Release);
     // The actual recorded foreground class: source=Fat, WorkClaim::Sector(Create), ticket=7.
@@ -270,8 +282,13 @@ mod serial_records {
     pub(super) static RECORDS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
     pub fn print_exact_line(args: std::fmt::Arguments<'_>) {
         assert_eq!(NATIVE_PENDING_IRP.load(Ordering::Acquire), 0);
-        assert_eq!(SETTLED.load(Ordering::Relaxed), 1);
-        RECORDS.lock().unwrap().push(args.to_string());
+        let record = args.to_string();
+        if record.starts_with("[native-holder-parked-retry-parent]") {
+            assert_eq!(DISPATCHED.load(Ordering::Relaxed), 1);
+        } else {
+            assert_eq!(SETTLED.load(Ordering::Relaxed), 1);
+        }
+        RECORDS.lock().unwrap().push(record);
     }
 }
 fn pending() -> &'static Pending { unsafe { (&*core::ptr::addr_of!(PENDING)).as_ref().unwrap() } }
@@ -305,15 +322,15 @@ fn exact_retained_ready_foreground_create_can_settle_before_manager_publication(
     assert_eq!(PUBLISHED.load(Ordering::Acquire), 0);
     assert!(unsafe { nested_device_control_completion_ready_exact(IRP) });
     expect_idle_effects();
-    let ready = unsafe { background_holder_ready() };
+    let ready = unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) };
     expect_idle_effects();
-    let serviced = unsafe { service_background_holder() };
+    let serviced = unsafe { service_background_holder(BackgroundHolderScope::YieldToOuter) };
     assert_eq!((ready, serviced), (true, 1), "exact READY foreground Create strands the reserve holder");
     expect_settled_once();
     expect_foreground_receipt();
     // The reserve owner may claim its own command on a later turn only.
-    assert!(unsafe { background_holder_ready() });
-    assert_eq!(unsafe { service_background_holder() }, 1);
+    assert!(unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
+    assert_eq!(unsafe { service_background_holder(BackgroundHolderScope::YieldToOuter) }, 1);
     assert_eq!(DISPATCHED.load(Ordering::Relaxed), 1);
 }
 #[test]
@@ -322,13 +339,13 @@ fn exact_published_foreground_terminal_settles_even_with_a_queued_sector() {
     PUBLISHED.store(IRP, Ordering::Release);
     SECTOR.store(true, Ordering::Release);
     assert!(unsafe { nested_device_control_completion_ready_exact(IRP) });
-    let ready = unsafe { background_holder_ready() };
-    let serviced = unsafe { service_background_holder() };
+    let ready = unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) };
+    let serviced = unsafe { service_background_holder(BackgroundHolderScope::YieldToOuter) };
     assert_eq!((ready, serviced), (true, 1));
     expect_settled_once();
     expect_foreground_receipt();
-    assert!(!unsafe { background_holder_ready() });
-    assert_eq!(unsafe { service_background_holder() }, 0);
+    assert!(!unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
+    assert_eq!(unsafe { service_background_holder(BackgroundHolderScope::YieldToOuter) }, 0);
     assert_eq!(DISPATCHED.load(Ordering::Relaxed), 0);
 }
 #[test]
@@ -340,10 +357,52 @@ fn nonterminal_or_foreign_ready_id_cannot_admit_foreground_settlement() {
             NODE_CANONICAL.store(IRP + 1, Ordering::Release);
         }
         assert!(!unsafe { nested_device_control_completion_ready_exact(IRP) });
-        assert!(!unsafe { background_holder_ready() });
-        assert_eq!(unsafe { service_background_holder() }, 0);
+        assert!(!unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
+        assert_eq!(unsafe { service_background_holder(BackgroundHolderScope::YieldToOuter) }, 0);
         expect_idle_effects();
         assert_eq!(pending().ticket.sequence, TICKET);
+    }
+}
+#[test]
+fn scoped_root_holder_enters_only_after_vacancy_and_known_sector() {
+    reset();
+    let scope = BackgroundHolderScope::ParkedRetryParent;
+    SECTOR.store(true, Ordering::Release);
+    assert!(!unsafe { background_holder_ready(scope) });
+    assert_eq!(unsafe { service_background_holder(scope) }, 0);
+    expect_idle_effects();
+    PUBLISHED.store(IRP, Ordering::Release);
+    assert!(unsafe { background_holder_ready(scope) });
+    assert_eq!(unsafe { service_background_holder(scope) }, 1);
+    expect_settled_once();
+    expect_foreground_receipt();
+    assert!(!unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
+    assert!(unsafe { background_holder_ready(scope) });
+    assert_eq!(unsafe { service_background_holder(scope) }, 1);
+    assert_eq!(DISPATCHED.load(Ordering::Relaxed), 1);
+    assert!(SECTOR.load(Ordering::Acquire));
+    assert_eq!(foreground_receipts().last().unwrap(),
+        "[native-holder-parked-retry-parent] queued-sector=1 progress=1");
+}
+#[test]
+fn scoped_root_holder_rechecks_known_sector_running_lane_and_reserve() {
+    let scope = BackgroundHolderScope::ParkedRetryParent;
+    for case in 0..6 {
+        reset();
+        unsafe { PENDING = None; }
+        NATIVE_PENDING_IRP.store(0, Ordering::Release);
+        SECTOR.store(true, Ordering::Release);
+        match case {
+            0 => SECTOR_KNOWN.store(false, Ordering::Release),
+            1 => RUNNING_LANE.store(true, Ordering::Release),
+            2 => RESERVE.store(false, Ordering::Release),
+            3 => ROUTE.store(false, Ordering::Release),
+            4 => ENTERABLE.store(false, Ordering::Release),
+            _ => SERVICE_ACTIVE.store(true, Ordering::Release),
+        }
+        assert!(!unsafe { background_holder_ready(scope) });
+        assert_eq!(unsafe { service_background_holder(scope) }, 0);
+        expect_idle_effects();
     }
 }
 #[test]
@@ -352,9 +411,9 @@ fn wrong_published_identity_cannot_consume_the_slot_even_if_hint_is_ready() {
     PUBLISHED.store(IRP, Ordering::Release);
     BAD_IDENTITY.store(true, Ordering::Release);
     assert!(unsafe { nested_device_control_completion_ready_exact(IRP) });
-    assert!(unsafe { background_holder_ready() });
+    assert!(unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
     expect_idle_effects();
-    assert_eq!(unsafe { service_background_holder() }, 0);
+    assert_eq!(unsafe { service_background_holder(BackgroundHolderScope::YieldToOuter) }, 0);
     assert_eq!(IO_MANAGER_PUMPS.load(Ordering::Relaxed), 1);
     assert_eq!(pending().ticket.sequence, TICKET);
     assert!(pending().terminal.is_none());
@@ -375,8 +434,8 @@ fn cached_exact_terminal_retries_ack_without_recopy_or_new_dispatch() {
     PUBLISHED.store(0, Ordering::Release);
     ACK_REFUSED.store(false, Ordering::Release);
     assert!(!unsafe { nested_device_control_completion_ready_exact(IRP) });
-    let ready = unsafe { background_holder_ready() };
-    let serviced = unsafe { service_background_holder() };
+    let ready = unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) };
+    let serviced = unsafe { service_background_holder(BackgroundHolderScope::YieldToOuter) };
     assert_eq!((ready, serviced), (true, 1));
     assert_eq!((COPIES.load(Ordering::Relaxed), ACKS.load(Ordering::Relaxed),
         SETTLED.load(Ordering::Relaxed), DISPATCHED.load(Ordering::Relaxed)), (1,2,1,0));
@@ -388,8 +447,8 @@ fn guard_or_absent_route_or_reserve_blocks_selection() {
         reset();
         NODE_STATE.store(0x100 | HOSTED_IRP_READY, Ordering::Release);
         gate.store(std::ptr::eq(gate, &SERVICE_ACTIVE), Ordering::Release);
-        assert!(!unsafe { background_holder_ready() });
-        assert_eq!(unsafe { service_background_holder() }, 0);
+        assert!(!unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
+        assert_eq!(unsafe { service_background_holder(BackgroundHolderScope::YieldToOuter) }, 0);
         expect_idle_effects();
         assert_eq!(pending().ticket.sequence, TICKET);
     }
@@ -399,8 +458,8 @@ fn existing_background_owner_can_settle_its_entered_slot() {
     reset();
     unsafe { (&mut *core::ptr::addr_of_mut!(PENDING)).as_mut().unwrap().claim = WorkClaim::Snapshot(SnapshotClaim(6)); }
     PUBLISHED.store(IRP, Ordering::Release);
-    assert!(unsafe { background_holder_ready() });
-    assert_eq!(unsafe { service_background_holder() }, 1);
+    assert!(unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
+    assert_eq!(unsafe { service_background_holder(BackgroundHolderScope::YieldToOuter) }, 1);
     expect_settled_once();
     assert!(foreground_receipts().is_empty());
 }
@@ -410,7 +469,7 @@ fn successful_foreground_receipt_is_bounded_without_changing_settlement() {
         reset();
         HOLDER_FOREGROUND_SETTLED_TRACE_N.store(previous_successes, Ordering::Relaxed);
         PUBLISHED.store(IRP, Ordering::Release);
-        assert_eq!(unsafe { service_background_holder() }, 1);
+        assert_eq!(unsafe { service_background_holder(BackgroundHolderScope::YieldToOuter) }, 1);
         expect_settled_once();
         if previous_successes == 7 { expect_foreground_receipt(); }
         else { assert!(foreground_receipts().is_empty()); }

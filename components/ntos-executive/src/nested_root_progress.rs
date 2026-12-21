@@ -10,6 +10,7 @@ use super::file_pump_diagnostic::{note_nested_progress, Stage, StageScope};
 use super::shared_ingress::owner::runtime;
 use super::shared_ingress::owner::runtime::nested::NestedRestoreTicket;
 use super::PumpChannel;
+use crate::outer_native_io::BackgroundHolderScope;
 use nt_component_suspension::peer_registry::PeerRoute;
 
 /// What one nested root progress pass did.
@@ -204,19 +205,20 @@ pub(super) unsafe fn nested_root_progress_pass(
         };
         if serviced != 0 { return NestedRootProgress::Progressed; }
     }
-    nested_background_holder_pass(host)
+    nested_background_holder_pass(host, BackgroundHolderScope::YieldToOuter)
 }
 
 /// Advance only the independently authenticated background reserve holder under the
 /// same physical parent park/restore bracket. No scheduler credit is issued here.
 pub(super) unsafe fn nested_background_holder_pass(
     host: &NestedProgressHost<'_>,
+    scope: BackgroundHolderScope,
 ) -> NestedRootProgress {
     // A background snapshot owner (lazy checkpoint or SYSTEM fold) holding the reserve can
     // only otherwise progress from the outer loop, while foreground work in this frame (a
     // provider registry write) waits on that reserve. Drive the holder here, with the exact
     // parent parked, exactly as the registry recheck and WAL commands above are driven.
-    if crate::driver_launch::mounted_native_background_holder_ready() {
+    if crate::driver_launch::mounted_native_background_holder_ready(scope) {
         let _stage = host.enter_stage(Stage::NestedBackgroundHolder);
         let _message = crate::ipc_message::SavedMessageBuffer::capture();
         let gates = (
@@ -226,7 +228,7 @@ pub(super) unsafe fn nested_background_holder_pass(
             crate::mounted_volume::mounted_sector_claimable() == Some(true),
         );
         let serviced = match host.bracket(|| {
-            let serviced = crate::driver_launch::service_mounted_native_background_holder();
+            let serviced = crate::driver_launch::service_mounted_native_background_holder(scope);
             host.note_progress(Stage::NestedBackgroundHolder, serviced != 0);
             serviced
         }) {

@@ -119,8 +119,9 @@ impl ComponentSchedulerScope {
         // outer loop, which this frame is keeping out. Drive it here, with the parent parked,
         // so a foreground registry write in this frame is never waiting on an owner that cannot
         // move (#412).
-        if crate::driver_launch::mounted_native_background_holder_ready() {
-            let _ = crate::driver_launch::service_mounted_native_background_holder();
+        let holder_scope = crate::outer_native_io::BackgroundHolderScope::YieldToOuter;
+        if crate::driver_launch::mounted_native_background_holder_ready(holder_scope) {
+            let _ = crate::driver_launch::service_mounted_native_background_holder(holder_scope);
         }
         clock.transition(SchedulerServicePhase::ReceivePrepare, crate::disk_census_ticks());
         // Nested exchanges may reconcile earlier requests before these effects publish new demand.

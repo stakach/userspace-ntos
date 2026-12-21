@@ -47522,12 +47522,16 @@ pub(crate) fn mounted_native_block_nested_ready() -> bool {
     mounted_native_block::nested_ready()
 }
 
-pub(crate) fn mounted_native_background_holder_ready() -> bool {
-    unsafe { mounted_native_block::background_holder_ready() }
+pub(crate) fn mounted_native_background_holder_ready(
+    scope: crate::outer_native_io::BackgroundHolderScope,
+) -> bool {
+    unsafe { mounted_native_block::background_holder_ready(scope) }
 }
 
-pub(crate) fn service_mounted_native_background_holder() -> usize {
-    unsafe { mounted_native_block::service_background_holder() }
+pub(crate) fn service_mounted_native_background_holder(
+    scope: crate::outer_native_io::BackgroundHolderScope,
+) -> usize {
+    unsafe { mounted_native_block::service_background_holder(scope) }
 }
 
 pub(crate) fn service_mounted_native_registry_recheck(id: u64) -> usize {
