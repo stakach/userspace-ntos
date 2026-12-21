@@ -10,7 +10,8 @@ import unittest
 from scripts.ci_kvm_cursor import CursorProof
 from scripts.ci_kvm_interaction import InteractionRunner, parse_script
 from scripts.ci_kvm_visual_proof import (VisualProof, prove_search_focus,
-                                         prove_same_start_search_surface)
+                                         prove_same_start_search_surface,
+                                         prove_start_menu_dismissed)
 
 
 FIXTURE = Path(__file__).parent / "fixtures" / "search_focus_takeover_47515118501"
@@ -88,6 +89,7 @@ class SearchFocusTakeoverTests(unittest.TestCase):
             script, perform, capture, root / "interaction.jsonl",
             clock=lambda: clock[0],
             checks={"start-menu": start_proof,
+                    "start-menu-dismissed": lambda name: prove_start_menu_dismissed(root / name),
                     "search-focus": lambda name: prove_search_focus(root / name)},
             search_surface=lambda before, digest, after:
                 prove_same_start_search_surface(root / before, digest, root / after),
@@ -261,6 +263,19 @@ class SearchFocusTakeoverTests(unittest.TestCase):
             self.assertEqual(sum(event["type"] == "btn" for event in events), 2)
             self.assertTrue(any(passed for _, passed, _ in observed),
                             "rearm must consume an exact positive dismissal proof")
+
+    def test_missing_dismissal_proof_refuses_rearm_without_escape(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner, clock, events = self.runner(Path(directory))
+            del runner.checks["start-menu-dismissed"]
+            runner.advance(clock[0])
+            for moment in (93.31, 95.32):
+                clock[0] = moment
+                runner.advance(moment)
+            self.assertTrue(runner.halted)
+            self.assertEqual(runner.search_result_rearms, 0)
+            self.assertFalse(any(event["type"] in ("btn", "key") for event in events))
+            self.assertIn("no visual dismissal check", runner.last_failure["error"])
 
     def test_uncertain_prior_click_cannot_replay_focus_input(self):
         with tempfile.TemporaryDirectory() as directory:

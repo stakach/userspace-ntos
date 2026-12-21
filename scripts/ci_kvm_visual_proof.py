@@ -972,6 +972,32 @@ def prove_start_menu_search_box(image):
                        proof.image_name, proof.image_sha256, search_rect=search_rect)
 
 
+def _desktop_wallpaper_pixel(rgb):
+    red, green, blue = rgb
+    return blue >= 75 and blue >= green + 25 and green >= red + 15
+
+
+def prove_start_menu_dismissed(image):
+    """Prove the pinned desktop is visible across both former Start panels."""
+    image = Path(image)
+    try:
+        digest = hashlib.sha256(image.read_bytes()).hexdigest()
+        width, height, pixels = read_ppm(image)
+    except (OSError, ValueError) as error:
+        return VisualProof(False, error=f"Start dismissal framebuffer unavailable: {error}",
+                           image_name=image.name, fatal=True)
+    if (width, height) != (1024, 768):
+        return VisualProof(False, error="Start dismissal has no exact frame geometry",
+                           image_name=image.name, image_sha256=digest, fatal=True)
+    # Interior desktop points avoid icon rows and cover both halves of every
+    # observed menu position, including the clipped upper-menu failure.
+    samples = [(y * width + x) * 3 for x in (150, 200, 300, 380)
+               for y in (300, 400, 500, 600, 650, 706)]
+    passed = all(_desktop_wallpaper_pixel(pixels[offset:offset + 3]) for offset in samples)
+    return VisualProof(passed, error="" if passed else "Start menu dismissal unproved",
+                       image_name=image.name, image_sha256=digest)
+
+
 def prove_foreground_console_cleared(before, expected_before_sha256, image):
     """Require fresh desktop pixels where the proved startup console was painted.
 
@@ -1003,13 +1029,10 @@ def prove_foreground_console_cleared(before, expected_before_sha256, image):
         return VisualProof(False, error="proved console title geometry unavailable",
                            image_name=image.name, image_sha256=current_sha, fatal=True)
 
-    def wallpaper(offset):
-        red, green, blue = current_pixels[offset:offset + 3]
-        return blue >= 75 and blue >= green + 25 and green >= red + 15
-
     title, client = surface
     passed = (_black_console_client(source_pixels, client)
-              and all(wallpaper(offset) for offset in (*title, *client)))
+              and all(_desktop_wallpaper_pixel(current_pixels[offset:offset + 3])
+                      for offset in (*title, *client)))
     return VisualProof(passed, error="" if passed else "console window still covers desktop",
                        image_name=image.name, image_sha256=current_sha)
 

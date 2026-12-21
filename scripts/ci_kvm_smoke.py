@@ -38,7 +38,7 @@ if __package__:
                                       prove_search_focus, prove_same_start_search_surface,
                                       prove_hovered_command_prompt_search_result,
                                       prove_pointer_masked_command_prompt_search_result,
-                                      prove_start_menu_search_box,
+                                      prove_start_menu_dismissed, prove_start_menu_search_box,
                                       prove_ver_input,
                                       prove_ver_result)
 else:
@@ -66,7 +66,7 @@ else:
                                     prove_search_focus, prove_same_start_search_surface,
                                     prove_hovered_command_prompt_search_result,
                                     prove_pointer_masked_command_prompt_search_result,
-                                    prove_start_menu_search_box,
+                                    prove_start_menu_dismissed, prove_start_menu_search_box,
                                     prove_ver_input,
                                     prove_ver_result)
 
@@ -1318,6 +1318,7 @@ def main():
         if interaction_script is not None:
             checks = {
                 "start-menu": lambda name: prove_start_menu_search_box(ROOT / name),
+                "start-menu-dismissed": lambda name: prove_start_menu_dismissed(ROOT / name),
                 "foreground-console-present": lambda name:
                     prove_foreground_console_present(ROOT / name),
                 "foreground-console-cleared": lambda before, digest, after:

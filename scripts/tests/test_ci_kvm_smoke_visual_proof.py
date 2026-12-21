@@ -22,9 +22,63 @@ from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
                                          prove_command_prompt_search_result,
                                          prove_pointer_masked_command_prompt_search_result,
                                          prove_readonly_attribute, prove_ready_prompt,
-                                         prove_start_menu_search_box,
+                                         prove_start_menu_dismissed, prove_start_menu_search_box,
                                          prove_same_start_search_surface,
                                          prove_ver_result)
+
+
+class StartDismissalProofTests(unittest.TestCase):
+    def test_archived_full_and_clipped_menu_refuse_dismissal(self):
+        # KVM 50849479031 boot 2: full stale menu
+        # 814308fc8a8eb7b028f08527bade2f1eecf56855cf52b7526c8c023157c3e6e6,
+        # then clipped upper menu
+        # 2ab78ebcf46149c3e7c61184179f7c83fdf57c61f40827ee70e4e826b78d9df9.
+        # Preserve every pixel of the sampled panel rectangle; outside it,
+        # reconstruct the unchanged desktop from the exact archived clear frame.
+        fixtures = Path(__file__).parent / "fixtures"
+        source = gzip.decompress((fixtures / "foreground_console_48726361502" /
+                                  "desktop.ppm.gz").read_bytes())
+        self.assertEqual(hashlib.sha256(source).hexdigest(),
+                         "b68694dda0cd5d0a10d09252f26d8eff9dfd02a977a475f33858cbce162355aa")
+        source_pixels = source.split(b"\n", 3)[3]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            cleared = root / "cleared.ppm"
+            cleared.write_bytes(source)
+            proof = prove_start_menu_dismissed(cleared)
+            self.assertTrue(proof.passed)
+            self.assertEqual(proof.image_sha256, hashlib.sha256(source).hexdigest())
+            self.assertEqual(proof.image_name, cleared.name)
+            for label, digest in (
+                ("full", "6b2d0c39ea2db17e62b226d95cfdf1b7bc25e1a36dc564aaf28b0dec352781b5"),
+                ("clipped", "454e69d6e91ab31c41b661bba0067b4c3dc6ccb734b5470256ca9fa1def31381"),
+            ):
+                crop = gzip.decompress((fixtures / "start_dismissal_50849479031" /
+                                        f"{label}-panel.ppm.gz").read_bytes())
+                self.assertEqual(hashlib.sha256(crop).hexdigest(), digest)
+                header = crop.split(b"\n", 3)
+                self.assertEqual(header[:3], [b"P6", b"250 426", b"255"])
+                pixels = bytearray(source_pixels)
+                for row in range(426):
+                    target = ((290 + row) * 1024 + 140) * 3
+                    pixels[target:target + 250 * 3] = header[3][row * 250 * 3:(row + 1) * 250 * 3]
+                frame = root / f"{label}.ppm"
+                frame.write_bytes(b"P6\n1024 768\n255\n" + bytes(pixels))
+                proof = prove_start_menu_dismissed(frame)
+                self.assertFalse(proof.passed, label)
+                self.assertFalse(proof.fatal)
+                self.assertEqual(proof.image_sha256, hashlib.sha256(frame.read_bytes()).hexdigest())
+
+            # The old search cursor may remain at the click point after Escape.
+            # Its known footprint must not prevent proof of a cleared menu.
+            pixels = bytearray(source_pixels)
+            for y in range(690, 708):
+                for x in range(100, 111):
+                    offset = (y * 1024 + x) * 3
+                    pixels[offset:offset + 3] = b"\xff\xff\xff"
+            pointer = root / "desktop-with-search-pointer.ppm"
+            pointer.write_bytes(b"P6\n1024 768\n255\n" + bytes(pixels))
+            self.assertTrue(prove_start_menu_dismissed(pointer).passed)
 
 
 class ResultPanelPointerTests(unittest.TestCase):
