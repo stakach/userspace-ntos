@@ -143,6 +143,24 @@ pub const fn settle_unfinished(
     }
 }
 
+/// The native caller may supply an exact retained File owner and parentless
+/// retryable restore witness. This is a settlement decision only: the physical
+/// ticket, invocation, receive and Reply remain with their current owners.
+/// Neither an enclosing parent nor a continuing service may be displaced.
+/// The legacy settlement remains available to callers without that witness.
+pub const fn settle_unfinished_with_root_retry(
+    awaiting_own_wake: bool,
+    outer_parent: bool,
+    continuing_service: bool,
+    scheduler_active: bool,
+    root_may_block: bool,
+    _exact_retained_restore: bool,
+) -> UnfinishedSettle {
+    // RED: expose the new decision input without changing the existing policy.
+    settle_unfinished(awaiting_own_wake, outer_parent, continuing_service,
+        scheduler_active, root_may_block)
+}
+
 /// A kept dispatch pump as its owner sees it at a root boundary.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum KeptDispatchTurn {

@@ -5,7 +5,8 @@
 //! those only from its own loop, never from inside the parked dispatch's pump.
 
 use nt_component_suspension::{
-    kept_dispatch_turn, parked_dispatch_receive, settle_unfinished, IngressExecutionOwner,
+    kept_dispatch_turn, parked_dispatch_receive, settle_unfinished,
+    settle_unfinished_with_root_retry, IngressExecutionOwner,
     KeptDispatchTurn, ParkedDispatch, ParkedDispatchReceive, UnfinishedSettle,
 };
 
@@ -148,4 +149,25 @@ fn a_nested_or_unowned_dispatch_keeps_receiving() {
     assert_eq!(settle_unfinished(false, false, false, false, true), UnfinishedSettle::Settle);
     assert_eq!(settle_unfinished(false, false, false, true, true), UnfinishedSettle::Keep);
     assert_eq!(settle_unfinished(true, true, false, false, true), UnfinishedSettle::Settle);
+}
+
+
+#[test]
+fn exact_retained_file_root_restore_yields_instead_of_awaiting_on_the_root_stack() {
+    // The native adapter has authenticated the currently executing detached File
+    // row and exact scheduler restore. No enclosing parent or continuing service
+    // needs settlement here. The root's own runtime can block, but this caller
+    // already owns the unfinished invocation and can return it for redrive.
+    assert_eq!(settle_unfinished_with_root_retry(false, false, false, false, true, true),
+        UnfinishedSettle::Keep);
+}
+
+#[test]
+fn root_retry_handoff_requires_the_exact_witness_and_preserves_existing_parent_precedence() {
+    assert_eq!(settle_unfinished_with_root_retry(false, false, false, false, true, false),
+        UnfinishedSettle::Settle, "unproved owner does not gain an asynchronous handoff");
+    assert_eq!(settle_unfinished_with_root_retry(false, true, false, false, true, true),
+        UnfinishedSettle::Settle, "the enclosing parent still owns the service settlement");
+    assert_eq!(settle_unfinished_with_root_retry(false, false, true, false, true, true),
+        UnfinishedSettle::Settle, "the continuing service still owns the settlement");
 }
