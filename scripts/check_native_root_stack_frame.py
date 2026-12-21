@@ -93,6 +93,7 @@ SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::spawn_hosted_thread",
     "ntos_executive::spawn_hosted_thread_mechanism",
     "ntos_executive::win32k_glue::win32k_dispatch_wide_observed_inner",
+    "ntos_executive::win32k_glue::receive::resume_suspended_receive_component",
     "ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions_inner"
     "::<ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions"
     "::{closure#0}>",
