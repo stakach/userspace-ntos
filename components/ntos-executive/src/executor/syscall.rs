@@ -223,6 +223,16 @@ impl<'a> SyscallOutcome<'a> {
             park_dbgk_reporter: false,
         }
     }
+
+    /// A waiting File publishes the original Reply before the common syscall tail. Transfer
+    /// this event-local diagnostic token once, before a post-work pump can complete that Reply.
+    pub(super) unsafe fn observe_published_file_timing(&mut self) {
+        let Some(published) = self.published_file_io.as_ref()
+            .filter(|published| published.wait_for_completion) else { return; };
+        if let Some(token) = self.start_timing_token.take() {
+            published.observe_start_timing(token);
+        }
+    }
 }
 
 impl Drop for SyscallOutcome<'_> {

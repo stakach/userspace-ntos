@@ -1159,8 +1159,10 @@ pub(super) unsafe fn syscall_tail(
             )?;
         }
         if wait_for_completion {
-            if let Some(token) = sc.start_timing_token {
-                start_menu_latency_trace::file_parked(token);
+            // Publication already transferred this event's timing token. A residual token
+            // cannot prove the original park or an earlier physical send.
+            if let Some(token) = sc.start_timing_token.take() {
+                start_menu_latency_trace::abandon_unobserved(token);
             }
         }
         // The manager may already hold the terminal result (for example a completion

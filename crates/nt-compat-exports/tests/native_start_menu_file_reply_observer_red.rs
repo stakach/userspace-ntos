@@ -4,6 +4,8 @@
 
 const TAIL: &str = include_str!("../../../components/ntos-executive/src/executor/syscall_tail.rs");
 const NT: &str = include_str!("../../../components/ntos-executive/src/executor/syscall_nt.rs");
+const SYSCALL: &str = include_str!("../../../components/ntos-executive/src/executor/syscall.rs");
+const FILE: &str = include_str!("../../../components/ntos-executive/src/file_dispatch_handoff.rs");
 const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
 const TRACE: &str = include_str!("../../../components/ntos-executive/src/start_menu_latency_trace.rs");
 const HOSTED: &str = include_str!("../../../components/ntos-executive/src/component_ingress_hosted.rs");
@@ -70,9 +72,28 @@ fn every_file_tail_handoff_classifies_the_exact_park_before_a_possible_reply() {
     let (before_redrive, after_redrive) = published.split_once("pending_file_io_redrive_all(")
         .expect("published File must redrive its completion owner");
     let classify = braced_body(before_redrive, "if wait_for_completion {");
-    assert!(classify.contains("if let Some(token) = sc.start_timing_token")
-        && classify.contains("start_menu_latency_trace::file_parked(token)"),
-        "only a waiting published File may park the exact admitted Start token before redrive");
+    assert!(classify.contains("sc.start_timing_token.take()")
+        && classify.contains("start_menu_latency_trace::abandon_unobserved(token)")
+        && !published.contains("start_menu_latency_trace::file_parked(token)"),
+        "a residual timing token at the tail must never recreate an earlier File park");
+    let publication = NT.find("sc.published_file_io = file_dispatch_handoff::finish_after_inline_retirement(")
+        .expect("File publication");
+    let post_publication = &NT[publication..];
+    must_precede(post_publication, "sc.observe_published_file_timing();",
+        "redrive_global_post_syscall_work(", "register the observed File before post-work");
+    let observe = function(SYSCALL, "unsafe fn observe_published_file_timing(");
+    assert!(observe.contains("published.wait_for_completion")
+        && observe.contains("self.start_timing_token.take()")
+        && observe.contains("published.observe_start_timing(token)"),
+        "only a waiting published File transfers the event-local token once");
+    let exact_file = function(FILE, "unsafe fn observe_start_timing(");
+    must_precede(exact_file, "self.waiting_pending()", "observe_published_file_park(",
+        "revalidate the published File before observing its park");
+    must_precede(exact_file, "pending_file_caller::caller(", "observe_published_file_park(",
+        "use the original caller provenance");
+    let exact_park = function(TRACE, "pub(crate) fn observe_published_file_park(");
+    must_precede(exact_park, "hosted_file_reply_owner_snapshot(token.key)",
+        "file_parked(token)", "observe only the exact retained physical admission");
     assert!(after_redrive.contains("if wait_for_completion {")
         && after_redrive.contains("receive("),
         "the parked File caller must receive another event after redrive");

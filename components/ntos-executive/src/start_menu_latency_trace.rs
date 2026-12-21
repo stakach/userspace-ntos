@@ -262,10 +262,11 @@ pub(crate) fn entered_syscall(
     }
 }
 
-/// The selected handler returned to the root tail, but no Reply has been sent.
-pub(crate) fn handler_returned(token: StartCallTimingToken) {
+/// The selected handler returned to the root tail or committed its waiting File handoff.
+/// This records a returned handler, with no assertion about its later Reply status.
+pub(crate) fn handler_returned(token: StartCallTimingToken) -> bool {
     if !crate::serial_records::is_root_executor() {
-        return;
+        return false;
     }
     if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).handler_return(
         token.call, HandlerState::Returned, monotonic_time_100ns(),
@@ -273,7 +274,9 @@ pub(crate) fn handler_returned(token: StartCallTimingToken) {
         if refusal != TimingRefusal::Unarmed {
             timing_refusal(b"handler-return", refusal);
         }
+        return false;
     }
+    true
 }
 
 /// The callback redirect retains the original Reply for a later continuation.
@@ -310,9 +313,10 @@ pub(crate) fn wait_parked(token: StartCallTimingToken) -> bool {
 
 /// File completions use the shared hosted Reply path. Register only a File
 /// whose exact timing row successfully crossed into HandlerParked.
-pub(crate) fn file_parked(token: StartCallTimingToken) {
+/// Returns false if the park transition refused before this observer handled the token.
+pub(crate) fn file_parked(token: StartCallTimingToken) -> bool {
     if !wait_parked(token) {
-        return;
+        return false;
     }
     let existing = unsafe { (&*core::ptr::addr_of!(PARKED_CALL_TOKENS)).iter().flatten()
         .find(|candidate| candidate.key == token.key).copied() };
@@ -322,7 +326,7 @@ pub(crate) fn file_parked(token: StartCallTimingToken) {
             abandon_unobserved(token);
             timing_refusal(b"file-park-duplicate", TimingRefusal::InvalidIdentity);
         }
-        return;
+        return true;
     }
     let slot = unsafe { (&*core::ptr::addr_of!(PARKED_CALL_TOKENS))
         .iter().position(Option::is_none) };
@@ -331,9 +335,47 @@ pub(crate) fn file_parked(token: StartCallTimingToken) {
         // send. Retire only its timing row; the native Reply remains untouched.
         abandon_unobserved(token);
         timing_refusal(b"file-park-map", TimingRefusal::Capacity);
-        return;
+        return true;
     };
     unsafe { (&mut *core::ptr::addr_of_mut!(PARKED_CALL_TOKENS))[slot] = Some(token); }
+    true
+}
+
+/// Associate a committed waiting File with this event's timing row only while its original
+/// caller and physical Call are still exact. A lookup never changes the native owner.
+pub(crate) fn observe_published_file_park(
+    token: StartCallTimingToken,
+    reply: u64,
+    caller: nt_user_host::provider_logical_caller::ProviderLogicalCaller,
+) {
+    if !crate::serial_records::is_root_executor() { return; }
+    use crate::spawn_hosts::shared_ingress::owner::runtime::{
+        hosted_file_reply_owner_snapshot, HostedFileReplyOwnerSnapshot,
+    };
+    use nt_user_host::process_identity::ProcessGeneration;
+    let binding = token.key.binding();
+    let admission = token.key.admission();
+    let owner = token.call.owner();
+    let reply_key = token.call.reply_key();
+    let thread = caller.thread();
+    let exact = reply != 0 && reply == admission.reply() && reply == reply_key.reply()
+        && admission.admission_sequence() == reply_key.admission_sequence()
+        && caller.pi() == binding.pi && binding.pi == owner.process_index
+        && caller.process() == binding.process
+        && binding.process.generation == ProcessGeneration::Hosted(owner.process_generation)
+        && u64::from(thread.thread_id()) == binding.tid && binding.tid == owner.thread_id
+        && thread.process_id() == binding.process.pid && thread.generation() == owner.thread_generation
+        && caller.badge() == binding.badge && binding.badge == token.call.badge()
+        && caller.tcb() == binding.tcb;
+    if !exact || !matches!(unsafe { hosted_file_reply_owner_snapshot(token.key) },
+        HostedFileReplyOwnerSnapshot::Retained { delivered: true, acknowledged: false, can_park: true }
+    ) {
+        abandon_unobserved(token);
+        return;
+    }
+    if !handler_returned(token) || !file_parked(token) {
+        abandon_unobserved(token);
+    }
 }
 
 /// Cap comparison only decides whether to request a typed native receipt. It
