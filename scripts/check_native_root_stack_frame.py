@@ -129,6 +129,12 @@ SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::service_sec_image::start_menu_latency_trace::print_root_serial_window",
     "ntos_executive::win32k_glue::trace_source_ioctl_handoff",
     "ntos_executive::driver_launch::hosted_kernel_win32k_source_ioctl::trace_direct_terminal_done",
+    "ntos_executive::service_sec_image::start_menu_latency_trace::register_file_park",
+    "ntos_executive::service_sec_image::start_menu_latency_trace::print_published_file_parks",
+    "<ntos_executive::driver_launch::component_scheduler::HostedPumpRestore>::ready_nested_acknowledged_wait",
+    "ntos_executive::driver_launch::hosted_backend_pumps::ordinary_start_fences",
+    "ntos_executive::service_sec_image::loop_receive::parked_receive_blocks",
+    "ntos_executive::hosted_pnp_start::try_publish_hosted_video_route",
 )
 # A prologue is the first instructions of a function; later stack adjustments are not frames.
 PROLOGUE_LINES = 40

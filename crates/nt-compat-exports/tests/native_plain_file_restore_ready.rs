@@ -327,6 +327,7 @@ mod driver_launch{
     pub fn with_service_continuations<T>(f:impl FnOnce(&mut Svc)->T)->T{f(services())}
     pub unsafe fn redrive_plain_file_pumps()->usize{redrive_plain_suspended_pumps()}
     pub(crate) use crate::plain_file_restore_ready_identity;
+    pub fn kept_start_receive_ready_identity()->Option<u64>{None}
 }
 struct ExecNtHandler;
 struct ParkedTurns;

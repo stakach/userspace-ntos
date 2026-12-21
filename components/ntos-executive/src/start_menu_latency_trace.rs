@@ -262,10 +262,11 @@ pub(crate) fn entered_syscall(
     }
 }
 
-/// The selected handler returned to the root tail, but no Reply has been sent.
-pub(crate) fn handler_returned(token: StartCallTimingToken) {
+/// The selected handler returned to the root tail or committed its waiting File handoff.
+/// This records a returned handler, with no assertion about its later Reply status.
+pub(crate) fn handler_returned(token: StartCallTimingToken) -> bool {
     if !crate::serial_records::is_root_executor() {
-        return;
+        return false;
     }
     if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).handler_return(
         token.call, HandlerState::Returned, monotonic_time_100ns(),
@@ -273,7 +274,9 @@ pub(crate) fn handler_returned(token: StartCallTimingToken) {
         if refusal != TimingRefusal::Unarmed {
             timing_refusal(b"handler-return", refusal);
         }
+        return false;
     }
+    true
 }
 
 /// The callback redirect retains the original Reply for a later continuation.
@@ -314,6 +317,10 @@ pub(crate) fn file_parked(token: StartCallTimingToken) {
     if !wait_parked(token) {
         return;
     }
+    register_file_park(token, false);
+}
+
+fn register_file_park(token: StartCallTimingToken, early_published: bool) {
     let existing = unsafe { (&*core::ptr::addr_of!(PARKED_CALL_TOKENS)).iter().flatten()
         .find(|candidate| candidate.key == token.key).copied() };
     if let Some(existing) = existing {
@@ -334,6 +341,54 @@ pub(crate) fn file_parked(token: StartCallTimingToken) {
         return;
     };
     unsafe { (&mut *core::ptr::addr_of_mut!(PARKED_CALL_TOKENS))[slot] = Some(token); }
+    if early_published {
+        if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING))
+            .note_early_published_file_park(token.call) }
+        {
+            if refusal != TimingRefusal::Unarmed {
+                timing_refusal(b"early-file-park", refusal);
+            }
+        }
+    }
+}
+
+/// Associate a committed waiting File with this event's timing row only while its original
+/// caller and physical Call are still exact. A lookup never changes the native owner.
+pub(crate) fn observe_published_file_park(
+    token: StartCallTimingToken,
+    reply: u64,
+    caller: nt_user_host::provider_logical_caller::ProviderLogicalCaller,
+) {
+    if !crate::serial_records::is_root_executor() { return; }
+    use crate::spawn_hosts::shared_ingress::owner::runtime::{
+        hosted_file_reply_owner_snapshot, HostedFileReplyOwnerSnapshot,
+    };
+    use nt_user_host::process_identity::ProcessGeneration;
+    let binding = token.key.binding();
+    let admission = token.key.admission();
+    let owner = token.call.owner();
+    let reply_key = token.call.reply_key();
+    let thread = caller.thread();
+    let exact = reply != 0 && reply == admission.reply() && reply == reply_key.reply()
+        && admission.admission_sequence() == reply_key.admission_sequence()
+        && caller.pi() == binding.pi && binding.pi == owner.process_index
+        && caller.process() == binding.process
+        && binding.process.generation == ProcessGeneration::Hosted(owner.process_generation)
+        && u64::from(thread.thread_id()) == binding.tid && binding.tid == owner.thread_id
+        && thread.process_id() == binding.process.pid && thread.generation() == owner.thread_generation
+        && caller.badge() == binding.badge && binding.badge == token.call.badge()
+        && caller.tcb() == binding.tcb;
+    if !exact || !matches!(unsafe { hosted_file_reply_owner_snapshot(token.key) },
+        HostedFileReplyOwnerSnapshot::Retained { delivered: true, acknowledged: false, can_park: true }
+    ) {
+        abandon_unobserved(token);
+        return;
+    }
+    if !handler_returned(token) || !wait_parked(token) {
+        abandon_unobserved(token);
+        return;
+    }
+    register_file_park(token, true);
 }
 
 /// Cap comparison only decides whether to request a typed native receipt. It
@@ -712,6 +767,7 @@ fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
     }
     print_last_reply_to_position(&snapshot, positioned_hwnd);
     print_confirmed_call_summary(&snapshot);
+    print_published_file_parks(&snapshot);
     print_str(b"[start-menu-call-timing] cutoff pi/pgen/tid/tgen/badge/request-dispatch/positioned-hwnd/menu-role-verified/observed/handler-returns/confirmed-replies/open/coverage-lost/no-ingress-ms/missing-exact-admissions/early-exits=");
     for value in [
         owner.process_index as u64,
@@ -796,6 +852,16 @@ fn print_confirmed_call_summary(snapshot: &TimingSnapshot<CALL_TOP>) {
             snapshot.badge, snapshot.request_dispatch_id, rank, row.ssn, row.durations.replies,
             row.durations.pending_replies, row.durations.total_100ns, row.durations.max_100ns));
     }
+}
+
+#[inline(never)]
+fn print_published_file_parks(snapshot: &TimingSnapshot<CALL_TOP>) {
+    let owner = snapshot.owner;
+    crate::serial_records::print_exact_line(format_args!(
+        "[start-menu-published-file-parks] pi={} pgen={} tid={} tgen={} badge={} request={} cutoff-100ns={} early-published-file-parks={}",
+        owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
+        snapshot.badge, snapshot.request_dispatch_id, snapshot.finish_at_100ns,
+        snapshot.early_published_file_parks));
 }
 
 /// Only outer root maintenance calls this: a native debug IPC inside a win32k

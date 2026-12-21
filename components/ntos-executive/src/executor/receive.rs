@@ -388,6 +388,7 @@ unsafe fn prepare_receive(
 pub(super) unsafe fn parked_receive_blocks(ingress: &mut Ingress, handler: &ExecNtHandler) -> bool {
     let ready = root_work_ready_now(handler, &ingress.parked_turns);
     let blocks = ingress.parked_turns.receive_blocks(ready);
+    crate::component_resume::trace_kept_start_root_receive(blocks, ready.kept_start_receive);
     crate::component_resume::trace_hook_root_receive(blocks, ready);
     blocks
 }

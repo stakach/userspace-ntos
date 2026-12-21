@@ -1002,6 +1002,7 @@ pub(super) unsafe fn syscall_nt_route(
     sc.published_file_io = file_dispatch_handoff::finish_after_inline_retirement(
         &mut nt_handler, handoff,
     );
+    sc.observe_published_file_timing();
     if let Some(staged) = sc.pended_create {
         crate::native_device_path_trace::pended_create_step(
             b"published", pi, staged,

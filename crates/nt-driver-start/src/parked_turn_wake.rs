@@ -90,6 +90,8 @@ pub enum WakeSource {
     KeptPump,
     /// An exact retained plain File restore is ready for its next root pass.
     PlainFileRestore,
+    /// An exact acknowledged backend START wait with its next Call already held.
+    KeptStartReceive,
     /// A time-gated nested runner's deadline is due.
     NestedRunner,
     /// The parked AddDevice's child at the cursor is ready to run.
@@ -119,6 +121,7 @@ impl WakeSource {
             Self::Budget => b"budget",
             Self::KeptPump => b"kept-pump",
             Self::PlainFileRestore => b"plain-file-restore",
+            Self::KeptStartReceive => b"kept-start-receive",
             Self::NestedRunner => b"nested-runner",
             Self::AddDeviceChild => b"add-device-child",
             Self::DeferredStart => b"deferred-start",
@@ -150,6 +153,8 @@ pub struct ReadyNow {
     pub ps_exit_retry: Option<u64>,
     /// The live ordinary File rows with exact ready scheduler restore tickets.
     pub plain_file_restore: Option<u64>,
+    /// Ready backend START receive owners, keyed by their exact retained identity.
+    pub kept_start_receive: Option<u64>,
 }
 
 impl ReadyNow {
@@ -162,6 +167,7 @@ impl ReadyNow {
         queued_settlement: None,
         ps_exit_retry: None,
         plain_file_restore: None,
+        kept_start_receive: None,
     };
 
     /// The first kind of ready work, if any.
@@ -180,6 +186,8 @@ impl ReadyNow {
             Some(WakeSource::PsExitRetry)
         } else if self.plain_file_restore.is_some() {
             Some(WakeSource::PlainFileRestore)
+        } else if self.kept_start_receive.is_some() {
+            Some(WakeSource::KeptStartReceive)
         } else {
             None
         }
@@ -404,6 +412,7 @@ pub const fn wake_record_consulted(hold: Option<RootHold>, ready: ReadyNow) -> b
         || ready.queued_settlement.is_some()
         || ready.ps_exit_retry.is_some()
         || ready.plain_file_restore.is_some()
+        || ready.kept_start_receive.is_some()
 }
 
 /// Whether the root honours `wake` while `hold` holds it. An epoch is compared only by the wake

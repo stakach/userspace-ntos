@@ -181,19 +181,37 @@ impl PublishedFileIo {
         super::mounted_create_owner_trace::park_exact(self.identity, self.irp_id);
     }
 
+    unsafe fn waiting_pending(&self) -> Option<nt_io_manager::PendingFileIo> {
+        if !self.wait_for_completion || !thread_wait_state_badge_parked(self.badge) {
+            return None;
+        }
+        (&*core::ptr::addr_of!(PENDING_FILE_IO)).get_exact(self.identity)
+            .filter(|pending| {
+                pending.irp_id == self.irp_id
+                    && pending.tid == self.tid
+                    && pending.badge == self.badge
+                    && !pending.consumer_abandoned
+                    && pending.reply_required
+                    && pending.reply_cap != 0
+            })
+    }
+
     pub(super) unsafe fn still_waiting(&self) -> bool {
-        self.wait_for_completion
-            && thread_wait_state_badge_parked(self.badge)
-            && (&*core::ptr::addr_of!(PENDING_FILE_IO))
-                .get_exact(self.identity)
-                .is_some_and(|pending| {
-                    pending.irp_id == self.irp_id
-                        && pending.tid == self.tid
-                        && pending.badge == self.badge
-                        && !pending.consumer_abandoned
-                        && pending.reply_required
-                        && pending.reply_cap != 0
-                })
+        self.waiting_pending().is_some()
+    }
+
+    /// The exact File row and its original caller were published before any post-work redrive.
+    /// Observe only this live owner, never a stale or recycled File/Reply.
+    pub(super) unsafe fn observe_start_timing(&self, token: crate::start_menu_latency_trace::StartCallTimingToken) {
+        let Some(pending) = self.waiting_pending() else {
+            crate::start_menu_latency_trace::abandon_unobserved(token);
+            return;
+        };
+        let Some(caller) = crate::pending_file_caller::caller(self.identity, pending) else {
+            crate::start_menu_latency_trace::abandon_unobserved(token);
+            return;
+        };
+        crate::start_menu_latency_trace::observe_published_file_park(token, pending.reply_cap, caller);
     }
 }
 

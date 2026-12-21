@@ -436,6 +436,35 @@ impl HostedPumpRestore {
         }
     }
 
+    /// A root-owned START may poll for its already held receive only while the saved
+    /// channel and complete wait identity remain exact. The actual resume still
+    /// owns all projection and service-wait effects.
+    pub(super) unsafe fn ready_nested_acknowledged_wait(&self)
+        -> Option<crate::win32k_glue::ServiceWaitYield> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let Self::NestedAcknowledgedWait(pending) = self else { return None; };
+        let wait = pending.wait;
+        let entered = &pending.entered;
+        let saved = entered.result.service_wait_yield?;
+        if !pending.retryable
+            || entered.channel.reply_cap != wait.reply
+            || saved.route != wait.route || saved.dispatch != wait.dispatch
+            || saved.reply != wait.reply || saved.token != wait.token
+            || entered.route != Some(wait.route)
+            || entered.result.reply_cap != wait.reply
+            || !entered.result.is_nested_acknowledged_wait_yield()
+            || !entered.channel.caps.nested_acknowledged_wait_yield
+            || runtime::channel_route(&entered.channel).ok() != Some(Some(wait.route))
+            || runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch)
+                .ok().flatten() != Some((wait.reply, wait.token))
+            || !entry_file_wait_current(&entered.channel, entered.parent.as_ref(), wait)
+            || !pending.ready()
+        {
+            return None;
+        }
+        Some(wait)
+    }
+
     /// Bounded read-only receipt when a resumed queued callback returns an undrivable pump.
     /// The returned wait can differ from the wait whose ACK authorized this resume.
     pub(crate) fn trace_queued_callback_returned(&self, sequence: u64) {
