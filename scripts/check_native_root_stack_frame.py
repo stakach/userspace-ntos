@@ -41,15 +41,18 @@ MAX_FRAME_BYTES = 8192
 # START-transfer scratch once per loop (syscall 0, inner 45,016, allocation helper 24)
 # and shares upper-filter pump progress (drive 27,112, begin 8,152, resume 13,112,
 # store 13,104). Five previously oversized functions are already under budget.
-# Largest remains 78,264 bytes; top 16 together 1,036,544 bytes.
+# Largest remains 78,264 bytes; top 16 together 1,036,544 bytes. Step 8 splits the GUI
+# admission, capture/Reply and Receive stages: admission 39,000 (maintenance 23,624,
+# commit 31,224), capture 41,624, Reply 59,096 (shared finish 46,344), Receive 12,840
+# (classifier 58,264). Largest is 64,760 bytes (provider wait), top 16 together 967,472.
 #
 # The ratchet is "measured + margin": each budget is the last measured value plus a fixed
 # margin for compiler drift across the nightly toolchains we track, not for new stack
 # scratch. The margin is 8 KiB on the largest frame and 4 pages on the top-16 sum. When a
 # step moves large frames off the stack, update the measured values; keep the margins.
 TOP_FRAMES = 16
-MEASURED_LARGEST_FRAME_BYTES = 78_264
-MEASURED_TOP_FRAMES_SUM_BYTES = 1_036_544
+MEASURED_LARGEST_FRAME_BYTES = 64_760
+MEASURED_TOP_FRAMES_SUM_BYTES = 967_472
 LARGEST_FRAME_MARGIN_BYTES = 8 * 1024
 TOP_FRAMES_SUM_MARGIN_BYTES = 4 * 4096
 MAX_IMAGE_FRAME_BYTES = MEASURED_LARGEST_FRAME_BYTES + LARGEST_FRAME_MARGIN_BYTES
@@ -94,6 +97,7 @@ SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::spawn_hosted_thread_mechanism",
     "ntos_executive::win32k_glue::win32k_dispatch_wide_observed_inner",
     "ntos_executive::win32k_glue::receive::resume_suspended_receive_component",
+    "ntos_executive::win32k_glue::receive::classify_resumed_receive",
     "ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions_inner"
     "::<ntos_executive::service_sec_image::kernel_provider_activation::redrive_ready_completions"
     "::{closure#0}>",
