@@ -1594,23 +1594,30 @@ pub(crate) unsafe fn restore(handle: &mut Option<ParkedParentHandle>) -> Result<
     restore_or_retain(handle)
 }
 
+/// The exact unclaimed parent owner's retryable phase, without any state change.
+unsafe fn pending_ticket_phase(ticket: NestedRestoreTicket) -> Option<ParentPhase> {
+    let parent = (&*core::ptr::addr_of!(PARENTS)).get(ticket.index).and_then(Option::as_ref)?;
+    if parent.claimed_receive.is_some() || !ticket_matches(ticket, parent) { return None; }
+    match parent.phase {
+        ParentPhase::RestorePending if restore_refusal_is_retryable(parent) => Some(parent.phase),
+        // The service still owns the held parent. Retry changes nothing until that service
+        // settles and hands the row back as RestorePending.
+        ParentPhase::ServiceAwait if parent.physical.held() => Some(parent.phase),
+        _ => None,
+    }
+}
+
 /// Look up an exact retained refusal without transferring ownership or changing state.
 /// Recycled slots, active restores, and quarantined effects are never pending tickets.
 pub(crate) unsafe fn pending_ticket(ticket: NestedRestoreTicket) -> bool {
-    (&*core::ptr::addr_of!(PARENTS))
-        .get(ticket.index)
-        .and_then(Option::as_ref)
-        .is_some_and(|parent| {
-            parent.claimed_receive.is_none()
-                && ticket_matches(ticket, parent)
-                && match parent.phase {
-                    ParentPhase::RestorePending => restore_refusal_is_retryable(parent),
-                    // Its owner retries later; the attempt changes nothing until the service
-                    // settles and hands the row back as RestorePending.
-                    ParentPhase::ServiceAwait => parent.physical.held(),
-                    _ => false,
-                }
-        })
+    pending_ticket_phase(ticket).is_some()
+}
+
+/// For an owner that may hand a restore to a later root turn, require an actual retryable
+/// RestorePending row. A held ServiceAwait row is still pending but has no restore yet.
+/// This observation grants no permission to enter a physical effect.
+pub(crate) unsafe fn restore_ready_ticket(ticket: NestedRestoreTicket) -> bool {
+    pending_ticket_phase(ticket) == Some(ParentPhase::RestorePending)
 }
 
 /// Diagnostic facts for one authenticated refused restore. Zero is reserved for an absent or
