@@ -2129,6 +2129,30 @@ unsafe fn trace_direct_terminal_done(
     if sample > 2048 && !sample.is_power_of_two() { return; }
     let route = work.route.identity();
     let after = crate::win32k_glue::source_ioctl_page_observation();
+    // Sample the existing page only within the original budget. A successful nested
+    // present with no exceptional terminal ownership has a repeatable diagnostic shape.
+    if crate::serial_records::is_root_executor()
+        && nested_ready_only && work.code == nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT
+        && work.terminal == Some((0, 0)) && work.origin_committed
+        && work.terminal_packet.as_ref().is_some_and(|packet| packet.committed_and_retired())
+        && work.terminal_acknowledged && work.terminal_ack_receipt.is_none()
+        && work.reply_acked && work.resources_committed
+        && !work.indeterminate && !work.pending && !work.discarding && !work.cancel_requested
+        && !work.cancellation_terminal && !work.awaiting_page_handoff && work.kernel_job_owner.is_none()
+        && after.is_active_user_page()
+        && route.domain != 0 && route.domain_generation != 0 && route.executor != 0
+        && work.dispatch.lane().generation != 0 && work.dispatch.epoch() != 0
+        && work.reply != 0 && work.nonce != 0 && work.token != 0 && work.source_address != 0
+        && work.source_ticket != 0 && work.source_generation != 0
+        && !crate::steady_trace::admit(crate::steady_trace::Stream::SourceIoctlDirectDone, &[
+            &route.domain.to_le_bytes(), &route.domain_generation.to_le_bytes(),
+            &route.executor.to_le_bytes(), &(work.dispatch.lane().index as u64).to_le_bytes(),
+            &work.dispatch.lane().generation.to_le_bytes(), &after.steady_shape(),
+        ])
+        && !sample.is_power_of_two()
+    {
+        return;
+    }
     print_str(b"[source-ioctl-direct-done] sample/route-domain/route-gen/executor/lane/lane-gen/epoch/reply/nonce/token/source/ticket/source-gen/code/packet/terminal-ack/ack-receipt/reply-acked/resources-committed/indeterminate/nested-ready=");
     for value in [sample, route.domain, route.domain_generation, route.executor,
         work.dispatch.lane().index as u64, work.dispatch.lane().generation,

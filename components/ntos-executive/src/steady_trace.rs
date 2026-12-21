@@ -14,15 +14,25 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
-pub(crate) enum Stream { UserCallback, Win32kInitPhase, CallbackPumpStage }
+pub(crate) enum Stream {
+    UserCallback,
+    Win32kInitPhase,
+    CallbackPumpStage,
+    SourceIoctlHandoff,
+    SourceIoctlDirectDone,
+}
 
-const NAMES: [&str; 3] = ["user-callback", "win32k-init-phase", "callback-pump-stage"];
+const NAMES: [&str; 5] = [
+    "user-callback", "win32k-init-phase", "callback-pump-stage",
+    "source-ioctl-handoff", "source-ioctl-direct-done",
+];
 
 static RECEIPTS: [RepeatReceipts; NAMES.len()] = [const { RepeatReceipts::new() }; NAMES.len()];
 /// `[mounted-receive]` samples omitted by their budget or healthy-repeat policy.
 static MOUNTED_RECEIVE_SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether this success line, identified by its stable `shape`, should print.
+/// A caller retaining independent representative samples may also print a repeat.
 pub(crate) fn admit(stream: Stream, shape: &[&[u8]]) -> bool {
     if !crate::serial_records::is_root_executor() { return true; }
     let mut fields = [&[][..]; 8];
@@ -86,7 +96,7 @@ pub(crate) fn note_mounted_receive_suppressed() {
 pub(crate) fn print_census() {
     if !crate::serial_records::is_root_executor() { return; }
     use core::fmt::Write;
-    let mut record = nt_printf::record::RecordBuffer::<256>::new();
+    let mut record = nt_printf::record::RecordBuffer::<768>::new();
     let _ = write!(record, "[census] steady-trace first/repeats/untracked/untracked-suppressed:");
     for (name, receipts) in NAMES.iter().zip(&RECEIPTS) {
         let _ = write!(record, " {name}=");

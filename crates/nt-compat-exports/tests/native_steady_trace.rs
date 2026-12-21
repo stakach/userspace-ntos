@@ -38,12 +38,18 @@ fn each_shape_prints_once_and_repeats_are_counted() {
     assert!(admit(Stream::Win32kInitPhase, &[b"parked"]));
     assert!(admit(Stream::CallbackPumpStage, &[b"enter"]));
     assert!(!admit(Stream::CallbackPumpStage, &[b"enter"]));
+
+    assert!(admit(Stream::SourceIoctlHandoff, &[b"completed"]));
+    assert!(!admit(Stream::SourceIoctlHandoff, &[b"completed"]));
+    assert!(admit(Stream::SourceIoctlDirectDone, &[b"completed"]));
+    assert!(!admit(Stream::SourceIoctlDirectDone, &[b"completed"]));
     steady_trace::note_mounted_receive_suppressed();
 
     steady_trace::print_census();
     let output = std::mem::take(&mut *OUTPUT.lock().unwrap());
     assert_eq!(output, "[census] steady-trace first/repeats/untracked/untracked-suppressed: \
         user-callback=5/2998/0/0 win32k-init-phase=1/0/0/0 callback-pump-stage=1/1/0/0 \
+        source-ioctl-handoff=1/1/0/0 source-ioctl-direct-done=1/1/0/0 \
         mounted-receive-suppressed=1\n");
 }
 
