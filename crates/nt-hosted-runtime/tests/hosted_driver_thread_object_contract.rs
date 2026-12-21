@@ -39,3 +39,15 @@ fn system_thread_object_rejects_cross_generation_and_repeated_effects() {
     assert!(object.terminate(identity));
     assert!(object.terminate(identity));
 }
+
+#[test]
+fn zero_access_system_thread_handle_is_a_canonical_object() {
+    let identity = key(9);
+    let mut object = HostedDriverThreadObjectRecord::new(identity);
+    assert!(object.publish_canonical(identity, 4, 96, 0x44, 0));
+    assert_eq!(object.canonical(), Some((4, 96, 0x44, 0)));
+    assert!(object.matches_public(identity, 4, 96, 0x44));
+    assert!(!object.wait_ready(identity));
+    assert!(object.terminate(identity));
+    assert!(object.wait_ready(identity));
+}

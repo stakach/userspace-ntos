@@ -65,6 +65,22 @@ fn real_pm_stores_the_requested_thread_handle_grant() {
     assert_eq!(pm.lookup_handle(caller, handle), Some(nt_process::HandleObject::Thread(tid)));
 }
 
+#[test]
+fn real_pm_stores_zero_access_thread_handle() {
+    let mut pm = nt_process::ProcessManager::new();
+    let caller = pm.create_process("creator.exe", None, None);
+    let target = pm.create_process("worker.exe", None, None);
+    let tid = pm.create_thread(target, 0x1000, 0, true).unwrap();
+    let grant = nt_process::map_thread_access(0);
+    assert_eq!(grant, 0);
+    let handle = pm.open_thread_by_client_id(caller, nt_process::ClientId {
+        unique_process: target, unique_thread: tid,
+    }, grant).unwrap();
+    assert_eq!(pm.handle_access(caller, handle), Some(0));
+    assert_eq!(pm.lookup_handle(caller, handle), Some(nt_process::HandleObject::Thread(tid)));
+    pm.close_handle(caller, handle).unwrap();
+}
+
 const SUPPORT: &str = r#"
 use std::ptr::write_unaligned;
 use nt_component_suspension::{ReceivedMessage, IpcBufferSnapshot};
