@@ -1104,9 +1104,9 @@ impl HostedIrqArenaControl {
     ) -> Result<HostedIrqTransaction, HostedIrqArenaError> {
         self.check_identity(identity)?;
         self.check_lane_active()?;
-        if self.current_irql.load(Ordering::Acquire) != 0 {
-            return Err(HostedIrqArenaError::InvalidIrql);
-        }
+        // An entered transaction may own raised IRQL across a retained service. A
+        // competing admission must see Busy; only the claimant of the idle arena
+        // can diagnose its nonzero IRQL as invalid (#827).
         self.active_transaction
             .compare_exchange(
                 0,
@@ -1118,6 +1118,10 @@ impl HostedIrqArenaControl {
         if let Err(error) = self.check_lane_active() {
             self.active_transaction.store(0, Ordering::Release);
             return Err(error);
+        }
+        if self.current_irql.load(Ordering::Acquire) != 0 {
+            self.active_transaction.store(0, Ordering::Release);
+            return Err(HostedIrqArenaError::InvalidIrql);
         }
         let transaction = match self
             .transaction_next
