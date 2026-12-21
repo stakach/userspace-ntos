@@ -2133,9 +2133,10 @@ unsafe fn trace_direct_terminal_done(
     // present with no exceptional terminal ownership has a repeatable diagnostic shape.
     if crate::serial_records::is_root_executor()
         && nested_ready_only && work.code == nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT
-        && work.terminal.is_some_and(|(status, _)| status == 0)
-        && work.terminal_packet.is_none() && work.terminal_acknowledged
-        && work.terminal_ack_receipt.is_none() && work.reply_acked && work.resources_committed
+        && work.terminal == Some((0, 0)) && work.origin_committed
+        && work.terminal_packet.as_ref().is_some_and(|packet| packet.committed_and_retired())
+        && work.terminal_acknowledged && work.terminal_ack_receipt.is_none()
+        && work.reply_acked && work.resources_committed
         && !work.indeterminate && !work.pending && !work.discarding && !work.cancel_requested
         && !work.cancellation_terminal && !work.awaiting_page_handoff && work.kernel_job_owner.is_none()
         && after.is_active_user_page()

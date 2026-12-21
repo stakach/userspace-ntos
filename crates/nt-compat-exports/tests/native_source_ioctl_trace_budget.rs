@@ -62,11 +62,9 @@ fn actual_source_ioctl_producers_bound_healthy_repeats_and_keep_rare_receipts() 
         fixture.push_str(&packet_method(signature).replace("pub(super)", "pub(crate)"));
         fixture.push('\n');
     }
-    if PACKET.contains("pub(super) fn committed_and_retired(") {
-        fixture.push_str(&packet_method("pub(super) fn committed_and_retired(")
-            .replace("pub(super)", "pub(crate)"));
-        fixture.push('\n');
-    }
+    fixture.push_str(&packet_method("pub(super) fn committed_and_retired(")
+        .replace("pub(super)", "pub(crate)"));
+    fixture.push('\n');
     fixture.push_str("}\n");
     fixture.push_str(CASES);
 
@@ -170,13 +168,14 @@ impl Packet {
 
     fn finished(address: u64) -> Self {
         let mut packet = Self::origin_acked(address);
-        // The actual RetainTerminalPacket::finish clears only its inner allocation
+        // The actual RetainedTerminalPacket::finish clears only its inner allocation
         // on successful physical retirement, and consumes the PacketRetired event.
         packet.allocation = None;
         packet.commit = packet.commit.observe(OriginCommitObservation::PacketRetired).unwrap();
         assert_eq!(packet.commit, Phase::Complete);
         assert_eq!(packet.packet_address(), None);
         assert!(!packet.indeterminate());
+        assert!(packet.committed_and_retired());
         packet
     }
 }
@@ -185,7 +184,7 @@ struct Work {
     route: Route, dispatch: Dispatch, reply: u64, nonce: u64, token: u64,
     source_address: u64, source_ticket: u64, source_generation: u64, code: u32,
     terminal_packet: Option<Packet>, terminal_acknowledged: bool,
-    terminal_ack_receipt: Option<()>, reply_acked: bool, resources_committed: bool,
+    terminal_ack_receipt: Option<()>, reply_acked: bool, resources_committed: bool, origin_committed: bool,
     indeterminate: bool, pending: bool, discarding: bool, cancel_requested: bool,
     cancellation_terminal: bool, awaiting_page_handoff: bool, terminal: Option<(u32, u64)>,
     kernel_job_owner: Option<()>,
@@ -208,7 +207,7 @@ fn work(shape: u64, id: u64) -> Work {
         source_ticket: id + 20, source_generation: id + 21,
         code: nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT,
         terminal_packet: Some(Packet::finished(0x2000 + id * 8)), terminal_acknowledged: true, terminal_ack_receipt: None,
-        reply_acked: true, resources_committed: true, indeterminate: false,
+        reply_acked: true, resources_committed: true, origin_committed: true, indeterminate: false,
         pending: false, discarding: false, cancel_requested: false,
         cancellation_terminal: false, awaiting_page_handoff: false,
         terminal: Some((0, 0)), kernel_job_owner: None,
@@ -309,9 +308,14 @@ fn changed_present_and_explicit_ack_and_unusual_terminal_keep_previously_admitte
         done(&present, mismatch, true);
         present.terminal = Some((0xc0000001, 0));
         done(&present, active_page(10, 108), true);
+        present.terminal = Some((0, 1));
+        done(&present, active_page(10, 109), true);
+        present.terminal = Some((0, 0));
+        present.origin_committed = false;
+        done(&present, active_page(10, 110), true);
     }
     let records = lines();
-    for sample in 2001..=2008 {
+    for sample in 2001..=2010 {
         assert!(has_sample(&records, sample), "missing changed or unusual terminal {sample}");
     }
 }

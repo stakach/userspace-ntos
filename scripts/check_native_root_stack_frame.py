@@ -127,6 +127,8 @@ SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::service_sec_image::start_menu_latency_trace::finish_call_timing",
     "ntos_executive::service_sec_image::start_menu_latency_trace::print_confirmed_call_summary",
     "ntos_executive::service_sec_image::start_menu_latency_trace::print_root_serial_window",
+    "ntos_executive::win32k_glue::trace_source_ioctl_handoff",
+    "ntos_executive::driver_launch::hosted_kernel_win32k_source_ioctl::trace_direct_terminal_done",
 )
 # A prologue is the first instructions of a function; later stack adjustments are not frames.
 PROLOGUE_LINES = 40

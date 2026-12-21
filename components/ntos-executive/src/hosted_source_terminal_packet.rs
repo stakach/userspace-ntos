@@ -48,6 +48,12 @@ impl RetainedTerminalPacket {
         self.allocation.map(|allocation| allocation.packet_lease().address())
     }
 
+    /// The retained transport has validated preparation and completed origin retirement.
+    /// A missing packet address alone cannot distinguish this from an unpublished packet.
+    pub(super) fn committed_and_retired(&self) -> bool {
+        self.commit == Phase::Complete && self.allocation.is_none() && self.prepare.can_retire()
+    }
+
     pub(super) fn dispatch_observation(&self) -> (u64, NestedSourceDispatchEffect) {
         (self.dispatch_attempts, self.last_dispatch)
     }
