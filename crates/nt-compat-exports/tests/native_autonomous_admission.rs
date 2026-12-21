@@ -5,6 +5,7 @@ use std::{path::Path, process::Command};
 const RUNTIME: &str = include_str!("../../../components/ntos-executive/src/component_ingress_runtime.rs");
 const SERVICES: &str = include_str!("../../../components/ntos-executive/src/component_ingress_services.rs");
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
+const ROOT_RECEIVE: &str = include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
 fn body(source: &str, marker: &str) -> String {
     let start = source.find(marker).expect(marker);
     let open = start + source[start..].find('{').unwrap();
@@ -54,7 +55,10 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
         .map(|marker| body(SERVICES, marker)).join("\n");
     let pump = body(PUMP, "pub(super) unsafe fn service_autonomous(");
     let cursor = RUNTIME.lines().find(|line| line.starts_with("static mut LAST_AUTONOMOUS_ATTEMPT:")).unwrap();
-    let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n{runtime}\n{services} }}\nmod pump {{ use super::*; {pump} }}\n{CASES}");
+    let root_start = ROOT_RECEIVE.find("// The snapshot journal owns the mounted volume through").unwrap();
+    let root = &ROOT_RECEIVE[root_start..];
+    let root = &root[root.find("if !runtime::receive_child_pending()").unwrap()..root.find("runtime::trace_ifeo_root_receive();").unwrap()];
+    let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n{runtime}\n{services} }}\nmod pump {{ use super::*; {pump} }}\nunsafe fn root_autonomous_receive_boundary() -> ReceiveOutcome {{ loop {{ {root} return ReceiveOutcome::Empty; }} }}\n{CASES}");
     let input = dir.join("fixture.rs");
     let binary = dir.join("fixture-tests");
     std::fs::write(&input, source).unwrap();
@@ -93,6 +97,8 @@ static mut PUMP_ENTRIES: usize = 0;
 static mut RESTORES: usize = 0;
 static mut PARKS: usize = 0;
 static mut ENTERED_FAILURE: bool = false;
+static mut TERMINATION_RETAINED: bool = false;
+static mut DROPPED_UNRESTORED_PARENTS: usize = 0;
 static mut REFUSED_ADMISSION: Option<(PeerRoute, u64)> = None;
 static mut ADMISSION_ATTEMPTS: Vec<PeerRoute> = Vec::new();
 static mut ADMISSION_REFUSALS: Vec<AdmissionRefusal> = Vec::new();
@@ -131,6 +137,13 @@ fn pump_wall_state_diag(_: &PumpChannel, _: PumpLoopOutcome) {}
 fn free(_: u64) -> Result<ReplyBindingObservation, u8> { Ok(ReplyBindingObservation::Free) }
 fn bound(_: u64, _: u64) -> Result<ReplyBindingObservation, u8> { Ok(ReplyBindingObservation::BoundToTarget) }
 struct PumpChannel { route: PeerRoute, reply_cap: u64 }
+// A root boundary must not enter a new Receive when the failed child still owns
+// its stop/retirement. These are only observations at the extracted root gate.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiveOutcome { Empty, RetainedFailure(ReceiveRetention) }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReceiveRetention { AutonomousRetirement }
+mod writable_fs { pub mod volume_owner { pub fn owns_volume() -> bool { false } } }
 struct PumpMessage;
 impl PumpMessage { fn from_received(_: ReceivedMessage) -> Self { Self } }
 #[derive(Clone, Copy)]
@@ -164,6 +177,9 @@ mod ipc_message { pub struct SavedMessageBuffer; impl SavedMessageBuffer { pub f
 mod service_sec_image {
     use super::*;
     pub unsafe fn component_execution_lane_is_idle(lane: LaneHandle) -> bool { lanes().phase(lane) == Ok(LanePhase::Idle) }
+    pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
+    pub fn parked_turn_snapshot() -> Snapshot { Snapshot { add_device_exclusive: false, queued_callback_exclusive: false } }
+    pub fn held_settlement_owner() -> Option<()> { None }
 }
 mod driver_launch {
     use super::*;
@@ -175,6 +191,13 @@ mod driver_launch {
         // Physical containment sink, no fabricated successful ACK.
         if lanes().running() == Some(route.identity().lane) {
             lanes().suspend_running(route.identity().lane, runtime::current_reply(route).unwrap(), 999).unwrap();
+        }
+        if TERMINATION_RETAINED {
+            // Exact physical stop is an explicit sink. The Call/Reply and native
+            // semantic retirement are still retained, and cannot be re-admitted.
+            (&mut *core::ptr::addr_of_mut!(NATIVE_PEERS)).iter_mut()
+                .find(|row| row.route == Some(route)).unwrap().quarantined = true;
+            return false;
         }
         true
     }
@@ -188,6 +211,7 @@ mod spawn_hosts {
 }
 "#;
 const RUNTIME_SUPPORT: &str = r#"
+    pub fn receive_child_pending() -> bool { false }
     // The actual pool determines typed refusal; only binding queries are simulated.
     pub unsafe fn admit_named(route: PeerRoute) -> Result<LaneDispatchIdentity, Option<AdmissionRefusal>> {
         let state = owner();
@@ -211,20 +235,30 @@ const RUNTIME_SUPPORT: &str = r#"
     }
     pub mod nested {
         use super::*;
-        pub struct Parent { lane: LaneHandle, reply: u64, dispatch: LaneDispatchIdentity }
+        pub struct Parent { lane: LaneHandle, reply: u64, dispatch: LaneDispatchIdentity, restored: bool }
+        impl Drop for Parent {
+            fn drop(&mut self) {
+                if !self.restored {
+                    // Real ParkedParentHandle::Drop does not enqueue a still
+                    // Parked row; an outer continuation must retain its handle.
+                    unsafe { DROPPED_UNRESTORED_PARENTS += 1; }
+                }
+            }
+        }
         pub unsafe fn park_current() -> Result<Option<Parent>, Error> {
             let Some(lane) = lanes().running() else { return Ok(None) };
             let reply = lanes().binding(lane).unwrap().reply_object;
             let dispatch = lanes().active_dispatch_identity(lane).unwrap().unwrap();
             lanes().suspend_running(lane, reply, 55).unwrap();
             PARKS += 1;
-            Ok(Some(Parent { lane, reply, dispatch }))
+            Ok(Some(Parent { lane, reply, dispatch, restored: false }))
         }
         pub unsafe fn restore(parent: &mut Option<Parent>) -> Result<(), Error> {
-            if let Some(parent) = parent.take() {
+            if let Some(mut parent) = parent.take() {
                 assert_eq!(lanes().active_dispatch_identity(parent.lane), Ok(Some(parent.dispatch)));
                 lanes().resume_external(parent.lane, parent.reply, 55).unwrap();
                 lanes().retire_external_running(parent.lane, parent.reply, 55).unwrap();
+                parent.restored = true;
                 RESTORES += 1;
             }
             Ok(())
@@ -264,6 +298,7 @@ unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
     LANES = Some(Lanes::new(3, 4));
     NATIVE_PEERS = Vec::new(); WAITS = Vec::new(); TERMINATIONS=0; PUMP_ENTRIES=0; RESTORES=0; PARKS=0; ENTERED_FAILURE=false;
     REFUSED_ADMISSION = None; ADMISSION_ATTEMPTS = Vec::new(); ADMISSION_REFUSALS = Vec::new();
+    TERMINATION_RETAINED=false; DROPPED_UNRESTORED_PARENTS=0;
     LAST_AUTONOMOUS_ATTEMPT = None;
     let blocked = stage_route(10, 30);
     let other = stage_route(11, 31);
@@ -467,5 +502,35 @@ fn idle_other_executes_and_entered_failure_containment_is_preserved() { unsafe {
     assert_eq!(pump::service_autonomous(s.other), Ok(true));
     assert_eq!((TERMINATIONS, PUMP_ENTRIES, PARKS, RESTORES),(1,1,1,1));
     assert_preserved(&s);
+    assert_eq!(DROPPED_UNRESTORED_PARENTS,0);
+} }
+#[test]
+fn refused_autonomous_wall_retirement_retains_the_exact_parked_parent() { unsafe {
+    let s = scenario(false, true);
+    ENTERED_FAILURE = true;
+    TERMINATION_RETAINED = true;
+    let result = pump::service_autonomous(s.other);
+    assert!(result.is_err(), "unfinished child is not a successful service or idle receive");
+    assert_eq!((TERMINATIONS,PUMP_ENTRIES,PARKS,RESTORES),(1,1,1,0));
+    let lane=s.other.identity().lane;
+    let reply=lanes().binding(lane).unwrap().reply_object;
+    let dispatch=lanes().active_dispatch_identity(lane).unwrap().unwrap();
+    assert_eq!(owner().receiver.as_ref().unwrap().stored_reply_acknowledged(s.other,dispatch,reply),Ok(false));
+    assert_eq!(lanes().active_dispatch_identity(s.parent),Ok(Some(s.parent_dispatch)));
+    assert_eq!(lanes().running(),None);
+    assert_eq!(DROPPED_UNRESTORED_PARENTS,0,
+        "a still-Parked parent is not transferred to root by Drop; retain the exact handle");
+} }
+#[test]
+fn retained_autonomous_wall_at_the_root_is_not_a_panic_or_receive() { unsafe {
+    let s = scenario(false, true);
+    lanes().finish_dispatch(s.parent,32).unwrap();
+    ENTERED_FAILURE=true;
+    TERMINATION_RETAINED=true;
+    let result=std::panic::catch_unwind(||root_autonomous_receive_boundary());
+    assert!(result.is_ok(), "actual root receive gate must contain the retained retirement");
+    assert!(matches!(result.unwrap(),ReceiveOutcome::RetainedFailure(_)),
+        "no new Receive is safe while the exact entered retirement is retained");
+    assert_eq!((TERMINATIONS,PUMP_ENTRIES,PARKS,RESTORES),(1,1,0,0));
 } }
 "#;
