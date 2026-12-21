@@ -57,7 +57,8 @@ fn retained_root_restore_requires_a_current_row_and_exact_physical_restore() {
 {proof}");
     for required in [".owner.current()", ".parent.is_none()", "SchedulerYieldRetained",
         "retry_progress()", "PendingSchedulerProgress::Restore", "child_work_identity()",
-        "ticket.identity().dispatch()", "ticket_matches_channel(", "runtime::dispatch(",
+        "ticket.identity().dispatch()", "restore_ready_ticket(ticket)",
+        "ticket_matches_channel(", "runtime::dispatch(",
         "pending.entered.route", "runtime::channel_route(&pending.entered.channel)",
         "runtime::current_reply(", "running_lane().is_none()", "is_root_executor()",
         "dispatcher_bootstrap::is_owned()", "root_wait_may_block()", "has_outer_parent()",

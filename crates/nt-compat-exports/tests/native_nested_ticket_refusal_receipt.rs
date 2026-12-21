@@ -19,7 +19,16 @@ fn refused_ticket_receipt_extracts_exact_phase_and_physical_step() {
         .expect("native refusal snapshot");
     let end = NESTED[start..].find("\n}\n").expect("end of snapshot") + start + 3;
     let snapshot = &NESTED[start..end];
-    let fixture = format!("{SUPPORT}\n{snapshot}\n{CASES}");
+    let mut policy = String::new();
+    for marker in ["fn ticket_matches(", "fn restore_refusal_is_retryable(",
+        "unsafe fn pending_ticket_phase(", "unsafe fn pending_ticket(",
+        "unsafe fn restore_ready_ticket("] {
+        let start = NESTED.find(marker).expect(marker);
+        let end = NESTED[start..].find("\n}\n").expect("policy function end") + start + 2;
+        policy.push_str(&NESTED[start..end]);
+        policy.push('\n');
+    }
+    let fixture = format!("{SUPPORT}\n{snapshot}\n{policy}\n{CASES}");
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-nested-ticket-refusal-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
@@ -87,11 +96,17 @@ fn receipt_is_at_refusal_and_names_the_held_add_device_reservation() {
 }
 
 const SUPPORT: &str = r#"
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Identity { route: u64, dispatch: u64 }
+impl Identity {
+    fn identity(&self) -> Self { *self }
+    fn route(self) -> u64 { self.route }
+    fn dispatch(self) -> u64 { self.dispatch }
+}
+type NestedExecutionScope = Identity;
 #[derive(Clone, Copy)]
 struct NestedRestoreTicket { index: usize, generation: u64, identity: Identity }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 enum ParentPhase {
     Acquiring, Parked, RestorePending, ServiceAwait, RestoreAttempt, AbortPending,
     AbortAttempt, Quarantined, ReceiveParentRestored,
@@ -110,13 +125,7 @@ struct Parent {
     phase: ParentPhase, physical: Physical,
     claimed_receive: Option<u64>, child_work_retained: bool, root_queued: bool,
 }
-fn ticket_matches(ticket: NestedRestoreTicket, parent: &Parent) -> bool {
-    ticket.generation == parent.generation
-        && parent.scope.is_some_and(|scope| scope.route == ticket.identity.route
-            && scope.dispatch == ticket.identity.dispatch)
-        && parent.route == ticket.identity.route
-        && parent.dispatch == ticket.identity.dispatch
-}
+static mut PARENTS: Vec<Option<Parent>> = Vec::new();
 "#;
 
 const CASES: &str = r#"
@@ -131,6 +140,60 @@ fn ticket() -> NestedRestoreTicket {
     NestedRestoreTicket { index: 20, generation: 1776,
         identity: Identity { route: 1152921504606847000, dispatch: 633 } }
 }
+fn install(row: Parent) {
+    let rows = unsafe { &mut *core::ptr::addr_of_mut!(PARENTS) };
+    rows.clear();
+    rows.resize_with(ticket().index + 1, || None);
+    rows[ticket().index] = Some(row);
+}
+#[test]
+fn only_the_exact_retryable_restore_pending_phase_is_ready() { unsafe {
+    for step in [RestoreStep::Canonical, RestoreStep::Projection, RestoreStep::ProjectionEntered,
+        RestoreStep::Release, RestoreStep::UncertainRelease, RestoreStep::Finalize, RestoreStep::Done] {
+        let ready = matches!(step, RestoreStep::Canonical | RestoreStep::Projection | RestoreStep::Finalize);
+        install(parent(ParentPhase::RestorePending, Ok(step)));
+        assert_eq!(pending_ticket(ticket()), ready);
+        assert_eq!(restore_ready_ticket(ticket()), ready);
+        install(parent(ParentPhase::ServiceAwait, Ok(step)));
+        assert!(pending_ticket(ticket()));
+        assert!(!restore_ready_ticket(ticket()));
+    }
+    install(parent(ParentPhase::RestorePending, Err(())));
+    assert!(!pending_ticket(ticket()) && !restore_ready_ticket(ticket()));
+    for phase in [ParentPhase::Acquiring, ParentPhase::Parked, ParentPhase::RestoreAttempt,
+        ParentPhase::AbortPending, ParentPhase::AbortAttempt, ParentPhase::Quarantined,
+        ParentPhase::ReceiveParentRestored] {
+        install(parent(phase, Ok(RestoreStep::Canonical)));
+        assert!(!pending_ticket(ticket()) && !restore_ready_ticket(ticket()));
+    }
+    // The same held service ticket becomes ready only after its owner changes the phase.
+    install(parent(ParentPhase::ServiceAwait, Ok(RestoreStep::Canonical)));
+    assert!(pending_ticket(ticket()) && !restore_ready_ticket(ticket()));
+    (&mut *core::ptr::addr_of_mut!(PARENTS))[ticket().index].as_mut().unwrap().phase = ParentPhase::RestorePending;
+    assert!(pending_ticket(ticket()) && restore_ready_ticket(ticket()));
+} }
+#[test]
+fn claimed_stale_unheld_or_unowned_ticket_is_never_ready() { unsafe {
+    for case in 0..6 {
+        let mut row = parent(ParentPhase::RestorePending, Ok(RestoreStep::Canonical));
+        match case {
+            0 => row.claimed_receive = Some(4),
+            1 => row.generation += 1,
+            2 => row.scope = None,
+            3 => row.route += 1,
+            4 => row.dispatch += 1,
+            5 => row.physical.held = false,
+            _ => unreachable!(),
+        }
+        install(row);
+        assert!(!pending_ticket(ticket()) && !restore_ready_ticket(ticket()));
+    }
+    install(parent(ParentPhase::ServiceAwait, Ok(RestoreStep::Canonical)));
+    (&mut *core::ptr::addr_of_mut!(PARENTS))[ticket().index].as_mut().unwrap().claimed_receive = Some(4);
+    assert!(!pending_ticket(ticket()) && !restore_ready_ticket(ticket()));
+    (&mut *core::ptr::addr_of_mut!(PARENTS)).clear();
+    assert!(!pending_ticket(ticket()) && !restore_ready_ticket(ticket()));
+} }
 #[test]
 fn service_await_is_not_a_physical_restore_retry() {
     let row = parent(ParentPhase::ServiceAwait, Ok(RestoreStep::Canonical));

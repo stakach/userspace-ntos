@@ -855,6 +855,9 @@ unsafe fn retained_root_restore_exact(
         || runtime::dispatch(physical.route).ok() != Some(physical.dispatch)
         || runtime::current_reply(physical.route).ok() != Some(physical.reply_cap)
         || ticket.identity().dispatch() != physical.dispatch
+        // Only a ready restore is independently selected by the File root redrive. A held
+        // ServiceAwait still needs its existing service settlement and keeps the legacy path.
+        || !runtime::nested::restore_ready_ticket(ticket)
         || !runtime::nested::ticket_matches_channel(ticket, physical.route, physical.reply_cap)
     {
         return None;
