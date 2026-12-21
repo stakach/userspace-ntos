@@ -3,7 +3,7 @@
 use core::convert::Infallible;
 
 use crate::peer_registry::{PeerError, PeerRegistration, PeerRegistry, PeerRoute};
-use crate::{ComponentSuspensionLanes, PeerLaneError};
+use crate::{ComponentSuspensionLanes, LaneDispatchIdentity, PeerLaneError};
 
 #[cfg(test)]
 #[path = "peer_installation_tests.rs"]
@@ -21,7 +21,7 @@ mod autonomous;
 
 #[path = "peer_retirement.rs"]
 mod retirement;
-pub use retirement::{PeerAdmissionFence, PeerRetirementEffect, PeerRetirementError, PeerRetirementPhase};
+pub use retirement::{PeerAdmissionFence, PeerRetirementEffect, PeerRetirementError, PeerRetirementPhase, StoppedAutonomousTransport};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PeerInstallationPhase {
@@ -88,6 +88,8 @@ pub struct PeerInstallation {
     exported_destination: Option<PeerCapabilityDestination>,
     space_binding: Option<PeerSpaceBinding>,
     phase: PeerInstallationPhase,
+    autonomous_started: bool,
+    stopped_autonomous_transport: Option<(LaneDispatchIdentity, u64)>,
 }
 
 impl PeerInstallation {
@@ -114,6 +116,8 @@ impl PeerInstallation {
             exported_destination: None,
             space_binding: None,
             phase: PeerInstallationPhase::Reserved,
+            autonomous_started: false,
+            stopped_autonomous_transport: None,
         })
     }
 

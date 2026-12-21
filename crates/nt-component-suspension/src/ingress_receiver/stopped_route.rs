@@ -2,7 +2,10 @@
 
 use super::*;
 use crate::peer_registry::PeerPhase;
-use crate::{LanePhase, PeerInstallation, PeerInstallationPhase, PeerRetirementPhase};
+use crate::{
+    LaneDispatchIdentity, LanePhase, PeerInstallation, PeerInstallationPhase, PeerRetirementPhase,
+    StoppedAutonomousTransport,
+};
 use alloc::vec::Vec;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -36,6 +39,38 @@ impl<M> IngressReceiver<M> {
     pub fn cancel_stopped_route<C, R, T, E>(
         &mut self,
         installation: &PeerInstallation,
+        lanes: &mut ComponentSuspensionLanes<C, R, T>,
+        peers: &mut PeerRegistry,
+        output: &mut Vec<CancelledStoppedCall<M>>,
+        query: impl FnMut(u64, u64) -> Result<ReplyBindingObservation, E>,
+    ) -> Result<(), StoppedRouteError<E>> {
+        self.cancel_stopped_route_inner(installation, None, lanes, peers, output, query)
+    }
+
+    /// Drain the transport of an explicitly excluded autonomous dispatch. A refusal retains
+    /// the move-only proof and the exact Calls; successful transfer consumes the proof once.
+    pub fn cancel_stopped_autonomous_route<C, R, T, E>(
+        &mut self,
+        installation: &mut PeerInstallation,
+        transport: &mut Option<StoppedAutonomousTransport>,
+        lanes: &mut ComponentSuspensionLanes<C, R, T>,
+        peers: &mut PeerRegistry,
+        output: &mut Vec<CancelledStoppedCall<M>>,
+        query: impl FnMut(u64, u64) -> Result<ReplyBindingObservation, E>,
+    ) -> Result<(), StoppedRouteError<E>> {
+        let selector = transport.as_ref()
+            .and_then(|transport| installation.stopped_autonomous_selector(transport))
+            .ok_or(StoppedRouteError::WrongOwner)?;
+        self.cancel_stopped_route_inner(installation, Some(selector), lanes, peers, output, query)?;
+        installation.finish_stopped_autonomous_transport();
+        let _completed = transport.take();
+        Ok(())
+    }
+
+    fn cancel_stopped_route_inner<C, R, T, E>(
+        &mut self,
+        installation: &PeerInstallation,
+        autonomous: Option<(LaneDispatchIdentity, u64)>,
         lanes: &mut ComponentSuspensionLanes<C, R, T>,
         peers: &mut PeerRegistry,
         output: &mut Vec<CancelledStoppedCall<M>>,
@@ -75,7 +110,18 @@ impl<M> IngressReceiver<M> {
         {
             return Err(StoppedRouteError::SemanticOwners);
         }
-        if !matches!(
+        if let Some((dispatch, reply)) = autonomous {
+            if lane.phase != LanePhase::Quarantined || lanes.running == Some(route.identity().lane) {
+                return Err(StoppedRouteError::Busy);
+            }
+            if lane.dispatch != Some(dispatch)
+                || lane.bootstrap_dispatch.is_some()
+                || lane.binding.reply_object != reply
+                || self.stored_reply_acknowledged(route, dispatch, reply).is_err()
+            {
+                return Err(StoppedRouteError::WrongOwner);
+            }
+        } else if !matches!(
             lane.phase,
             LanePhase::Staged
                 | LanePhase::Idle
