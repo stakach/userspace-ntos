@@ -52,3 +52,19 @@ fn native_position_cutoff_prints_only_the_exact_confirmed_reply_gap() {
         assert!(!printer.contains(effect), "diagnostic cannot alter the guest Reply: {effect}");
     }
 }
+
+
+#[test]
+fn native_cutoff_reports_bounded_confirmed_call_aggregates_after_exact_finish() {
+    let cutoff = function(TRACE, "fn finish_call_timing(");
+    let print = cutoff.find("print_confirmed_call_summary(&snapshot)").expect("summary at cutoff");
+    assert!(cutoff[..print].contains("let snapshot = match snapshot"));
+    let printer = function(TRACE, "fn print_confirmed_call_summary(");
+    for field in ["snapshot.confirmed_calls", "snapshot.owner", "snapshot.badge",
+        "snapshot.request_dispatch_id", "snapshot.coverage_lost", "snapshot.open_calls",
+        "summary.overflow", "summary.top", "overlap=possible", "print_exact_line"] {
+        assert!(printer.contains(field), "missing aggregate evidence: {field}");
+    }
+    let confirmation = function(TRACE, "pub(crate) fn entered_syscall(");
+    assert!(!confirmation.contains("print_confirmed_call_summary"));
+}

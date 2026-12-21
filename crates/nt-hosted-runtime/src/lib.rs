@@ -115,7 +115,8 @@ pub use start_menu_phase::{OPEN_START_MENU_MESSAGE, StartMenuPhase, StartMenuPos
     StartMenuGeometryReceipt, StartMenuGeometryRefusal, StartMenuGeometryTrace};
 pub use start_thread_call_timing::{CallToken, HandlerState, OpenCallObservation, OpenCallPhase, ReplyKey, ReplyReceipt, ReplyToPositionGap, SettledState,
     StartCallEnvelope, StartThreadCallTiming, TimingInterval, TimingIntervalKind, TimingRefusal,
-    TimingSnapshot};
+    TimingSnapshot, ConfirmedCallBySsn, ConfirmedCallDurations, ConfirmedCallSummary,
+    CONFIRMED_CALL_AGGREGATE_CAPACITY};
 pub use root_gap_route::{GapFileRoute, GapIoDisposition, GapIoKind, GapIoObservation,
     GapRouteEntry, GapRouteKey, GapRouteSnapshot, GapRouteStats, RootGapRouteLedger};
 pub use setup_owner_census::{OwnerTableCost, SetupOwnerCensusGate, SetupOwnerIdentity,

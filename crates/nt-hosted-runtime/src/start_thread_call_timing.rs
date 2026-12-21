@@ -170,6 +170,55 @@ impl ReplyToPositionGap {
     }
 }
 
+/// The number of distinct SSNs the bounded span ledger can retain separately.
+pub const CONFIRMED_CALL_AGGREGATE_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfirmedCallDurations {
+    pub replies: u64,
+    pub pending_replies: u64,
+    pub total_100ns: u64,
+    pub max_100ns: u64,
+}
+
+impl ConfirmedCallDurations {
+    const EMPTY: Self = Self {
+        replies: 0,
+        pending_replies: 0,
+        total_100ns: 0,
+        max_100ns: 0,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfirmedCallBySsn {
+    pub ssn: u32,
+    pub durations: ConfirmedCallDurations,
+}
+
+/// Confirmed physical Reply intervals on the exact observed thread and span.
+/// Intervals may overlap. Totals do not establish exclusive CPU time or a
+/// complete partition of wall time. A Pending outcome is a confirmed Call
+/// Reply, not proof of completion of its later I/O.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfirmedCallSummary<const TOP: usize> {
+    pub total: ConfirmedCallDurations,
+    pub represented_ssns: usize,
+    /// Calls whose SSN could not obtain a separate row, included in `total`.
+    pub overflow: ConfirmedCallDurations,
+    /// Retained SSNs ranked by descending cumulative duration.
+    pub top: [Option<ConfirmedCallBySsn>; TOP],
+}
+
+impl<const TOP: usize> ConfirmedCallSummary<TOP> {
+    const EMPTY: Self = Self {
+        total: ConfirmedCallDurations::EMPTY,
+        represented_ssns: 0,
+        overflow: ConfirmedCallDurations::EMPTY,
+        top: [None; TOP],
+    };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimingSnapshot<const TOP: usize> {
     pub owner: SpanOwner,
@@ -193,6 +242,7 @@ pub struct TimingSnapshot<const TOP: usize> {
     /// Absent if an ingress, open Call, or uncertain observation breaks proof.
     pub last_confirmed_reply_to_position: Option<ReplyToPositionGap>,
     pub top: [Option<TimingInterval>; TOP],
+    pub confirmed_calls: ConfirmedCallSummary<TOP>,
 }
 
 /// Read-only state of a retained timing row. It describes observation only;
@@ -793,6 +843,7 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
                 None
             },
             top: self.top,
+            confirmed_calls: ConfirmedCallSummary::EMPTY,
         };
         self.span = None;
         self.calls = [None; CALLS];
