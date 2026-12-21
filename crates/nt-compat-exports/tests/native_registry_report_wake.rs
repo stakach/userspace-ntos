@@ -97,9 +97,15 @@ fn actual_registry_report_retry_and_ordinary_receive_owners_are_independent() {
 #[test]
 fn registry_reports_wake_only_the_ordinary_handler_receive() {
     let initial = SERVICE.find("register_service_delay_drain_context(&mut nt_handler);").unwrap();
-    let initial_receive = SERVICE[initial..].find("prepare_service_receive(&mut nt_handler)").unwrap() + initial;
-    let first_recv = SERVICE[initial_receive..].find("recv_full_r12(").unwrap() + initial_receive;
-    assert!(initial < initial_receive && initial_receive < first_recv);
+    let state = SERVICE[initial..].find("let mut lp = LoopState {").unwrap() + initial;
+    let first_recv = SERVICE[state..].find("loop_receive::receive(").unwrap() + state;
+    assert!(!SERVICE[initial..state].contains("recv_full_r12(fault_ep"));
+    let first_turn = &SERVICE[first_recv..SERVICE[first_recv..].find("while loop_body::turn(").unwrap() + first_recv];
+    assert!(first_turn.contains("ControlFlow::Continue(received)"));
+    assert!(first_turn.contains("ControlFlow::Break(Turn::Rescan)"));
+    assert!(first_turn.contains("ControlFlow::Break(Turn::Next)"));
+    assert!(first_turn.contains("ControlFlow::Break(Turn::Exit)"));
+    assert!(first_turn.contains("lp.ingress.parked_turns.begin_rescan()"));
     let prepare = block(SERVICE, "unsafe fn prepare_service_receive(").unwrap();
     assert!(prepare.contains("request_committed_report_poll_at_ordinary_receive()"));
     assert!(prepare.contains("return arm_root_receive(handler, ReceiveArm::Idle)"));
