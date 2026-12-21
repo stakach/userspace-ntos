@@ -8,11 +8,19 @@ const IOCTL: &str = include_str!("../../../components/ntos-executive/src/hosted_
 const STEADY: &str = include_str!("../../../components/ntos-executive/src/steady_trace.rs");
 const FILTER: &str = include_str!("../../../components/ntos-executive/src/diagnostic_repeat_filter.rs");
 const BUDGET: &str = include_str!("../../../components/ntos-executive/src/diagnostic_receipt_budget.rs");
+const PACKET: &str = include_str!("../../../components/ntos-executive/src/hosted_source_terminal_packet.rs");
+const TERMINAL: &str = include_str!("../../nt-io-manager/src/source_terminal.rs");
 
 fn item<'a>(source: &'a str, signature: &str) -> &'a str {
     let start = source.find(signature).expect(signature);
     let end = source[start..].find("\n}").expect(signature) + start + 2;
     &source[start..end]
+}
+
+fn packet_method(signature: &str) -> &str {
+    let start = PACKET.find(signature).expect(signature);
+    let end = PACKET[start..].find("\n    }").expect(signature) + start + 6;
+    &PACKET[start..end]
 }
 
 #[test]
@@ -34,6 +42,32 @@ fn actual_source_ioctl_producers_bound_healthy_repeats_and_keep_rare_receipts() 
         fixture.push('\n');
         fixture.push_str(item(source, signature));
     }
+    // Use the actual prepare/commit states and read-only packet methods. Only the
+    // physical allocation retirement is modeled; the committed state is advanced
+    // by the real OriginCommitPhase transition contract in the fixture below.
+    for signature in [
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum OriginCommitPhase",
+        "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub enum OriginCommitObservation",
+        "impl OriginCommitPhase",
+        "pub enum TerminalPreparePhase<Owner>",
+        "impl<Owner> TerminalPreparePhase<Owner>",
+    ] {
+        fixture.push('\n');
+        fixture.push_str(item(TERMINAL, signature));
+    }
+    fixture.push_str("\nimpl Packet {\n");
+    for signature in ["pub(super) fn indeterminate(", "pub(super) fn packet_address(", "pub(super) fn progress("] {
+        // The real packet lives in a module, so lower pub(super) visibility for
+        // our root-level extraction without changing the observation body.
+        fixture.push_str(&packet_method(signature).replace("pub(super)", "pub(crate)"));
+        fixture.push('\n');
+    }
+    if PACKET.contains("pub(super) fn committed_and_retired(") {
+        fixture.push_str(&packet_method("pub(super) fn committed_and_retired(")
+            .replace("pub(super)", "pub(crate)"));
+        fixture.push('\n');
+    }
+    fixture.push_str("}\n");
     fixture.push_str(CASES);
 
     let dir = std::env::temp_dir().join(format!(
@@ -110,8 +144,42 @@ impl Dispatch {
     fn lane(self) -> Lane { self.lane }
     fn epoch(self) -> u64 { self.epoch }
 }
-struct Packet(u64);
-impl Packet { fn packet_address(&self) -> Option<u64> { Some(self.0) } }
+type Phase = OriginCommitPhase;
+#[derive(Clone, Copy)]
+struct Allocation(u64);
+impl Allocation {
+    fn packet_lease(self) -> Self { self }
+    fn address(self) -> u64 { self.0 }
+}
+struct Packet {
+    allocation: Option<Allocation>,
+    prepare: TerminalPreparePhase<()>,
+    commit: Phase,
+}
+impl Packet {
+    fn origin_acked(address: u64) -> Self {
+        use OriginCommitObservation as Event;
+        let mut packet = Self { allocation: Some(Allocation(address)),
+            prepare: TerminalPreparePhase::Published, commit: Phase::CaptureBefore };
+        for event in [Event::CapturedBefore, Event::CommandPublished, Event::ReturnedSuccess, Event::AckValidated] {
+            packet.commit = packet.commit.observe(event).unwrap();
+        }
+        assert_eq!(packet.commit, Phase::RetirePacket);
+        packet
+    }
+
+    fn finished(address: u64) -> Self {
+        let mut packet = Self::origin_acked(address);
+        // The actual RetainTerminalPacket::finish clears only its inner allocation
+        // on successful physical retirement, and consumes the PacketRetired event.
+        packet.allocation = None;
+        packet.commit = packet.commit.observe(OriginCommitObservation::PacketRetired).unwrap();
+        assert_eq!(packet.commit, Phase::Complete);
+        assert_eq!(packet.packet_address(), None);
+        assert!(!packet.indeterminate());
+        packet
+    }
+}
 
 struct Work {
     route: Route, dispatch: Dispatch, reply: u64, nonce: u64, token: u64,
@@ -139,7 +207,7 @@ fn work(shape: u64, id: u64) -> Work {
         reply: id + 17, nonce: id + 18, token: id + 19, source_address: 0x1000 + id * 8,
         source_ticket: id + 20, source_generation: id + 21,
         code: nt_video_miniport::dirty_rect::IOCTL_PRESENT_DIRTY_RECT,
-        terminal_packet: None, terminal_acknowledged: true, terminal_ack_receipt: None,
+        terminal_packet: Some(Packet::finished(0x2000 + id * 8)), terminal_acknowledged: true, terminal_ack_receipt: None,
         reply_acked: true, resources_committed: true, indeterminate: false,
         pending: false, discarding: false, cancel_requested: false,
         cancellation_terminal: false, awaiting_page_handoff: false,
@@ -245,6 +313,35 @@ fn changed_present_and_explicit_ack_and_unusual_terminal_keep_previously_admitte
     let records = lines();
     for sample in 2001..=2008 {
         assert!(has_sample(&records, sample), "missing changed or unusual terminal {sample}");
+    }
+}
+
+#[test]
+fn absent_unretired_and_uncertain_packet_wrappers_remain_exceptional() {
+    reset(&DIRECT_TERMINAL_DONE_TRACES);
+    DIRECT_TERMINAL_DONE_TRACES.store(2000, Ordering::Relaxed);
+    let mut present = work(14, 1);
+    unsafe {
+        // Only the real finished wrapper, not an absent outer option, is ordinary.
+        done(&present, active_page(14, 101), true);
+        present.terminal_packet = None;
+        done(&present, active_page(14, 102), true);
+        done(&present, active_page(14, 103), true);
+        present.terminal_packet = Some(Packet::origin_acked(0x3010));
+        done(&present, active_page(14, 104), true);
+        present.terminal_packet = Some(Packet { allocation: None,
+            prepare: TerminalPreparePhase::Publish, commit: Phase::CaptureBefore });
+        done(&present, active_page(14, 105), true);
+        present.terminal_packet = Some(Packet { allocation: None,
+            prepare: TerminalPreparePhase::Indeterminate, commit: Phase::Indeterminate });
+        done(&present, active_page(14, 106), true);
+        present.terminal_packet = Some(Packet { allocation: Some(Allocation(0x3020)),
+            prepare: TerminalPreparePhase::Published, commit: Phase::Complete });
+        done(&present, active_page(14, 107), true);
+    }
+    let records = lines();
+    for sample in 2001..=2007 {
+        assert!(has_sample(&records, sample), "missing exceptional or changed packet state {sample}");
     }
 }
 
