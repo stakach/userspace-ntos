@@ -93,7 +93,7 @@ fn every_file_tail_handoff_classifies_the_exact_park_before_a_possible_reply() {
         "use the original caller provenance");
     let exact_park = function(TRACE, "pub(crate) fn observe_published_file_park(");
     must_precede(exact_park, "hosted_file_reply_owner_snapshot(token.key)",
-        "file_parked(token)", "observe only the exact retained physical admission");
+        "register_file_park(token, true)", "observe only the exact retained physical admission");
     assert!(after_redrive.contains("if wait_for_completion {")
         && after_redrive.contains("receive("),
         "the parked File caller must receive another event after redrive");

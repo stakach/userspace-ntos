@@ -66,18 +66,8 @@ fn exact_published_file_reply_during_global_work_keeps_one_confirmed_observation
         fixture.push_str(function(TRACE, signature));
         fixture.push('\n');
     }
-    // The absent field is an unobserved metric in the pre-implementation fixture.
-    // Once implemented, the accessor reads the actual finished span, never mock accounting.
-    let observed_early_parks = if TIMING.contains("pub early_published_file_parks: u64") {
-        "Some(snapshot.early_published_file_parks)"
-    } else {
-        "None"
-    };
-    fixture.push_str(&format!("\nfn observed_early_parks(snapshot: &TimingSnapshot<CALL_TOP>) -> Option<u64> {{ {observed_early_parks} }}\n"));
-    if TRACE.contains("fn register_file_park(") {
-        fixture.push_str(function(TRACE, "fn register_file_park("));
-        fixture.push('\n');
-    }
+    fixture.push_str(function(TRACE, "fn register_file_park("));
+    fixture.push('\n');
     fixture.push_str("\nmod pending_file_caller {\nuse super::*;\n");
     fixture.push_str(function(CALLER_SOURCE, "fn matches_caller("));
     fixture.push('\n');
@@ -337,7 +327,7 @@ fn actual_observer_later_exact_ack_is_a_control_and_cannot_confirm_twice() {
     assert_eq!(snapshot.confirmed_replies, 1);
     assert_eq!(snapshot.open_calls, 0);
     assert_eq!(parked_rows(), 0);
-    assert_eq!(observed_early_parks(&snapshot).unwrap_or(0), 0, "legacy tail registration is not early");
+    assert_eq!(snapshot.early_published_file_parks, 0, "legacy tail registration is not early");
 }
 
 #[test]
@@ -393,7 +383,7 @@ fn assert_early_refused(mut sc: SyscallOutcome, token: StartCallTimingToken) {
     assert_eq!(snapshot.open_calls, 0);
     assert!(snapshot.coverage_lost);
     assert_eq!(parked_rows(), 0);
-    assert_eq!(observed_early_parks(&snapshot).unwrap_or(0), 0, "refused owners never count");
+    assert_eq!(snapshot.early_published_file_parks, 0, "refused owners never count");
 }
 
 #[test]
@@ -495,7 +485,7 @@ fn direct_return_without_published_waiting_owner_stays_on_normal_timing_path() {
         let snapshot = finish();
         assert_eq!(snapshot.confirmed_replies, 1);
         assert_eq!(snapshot.confirmed_calls.total.total_100ns, 600);
-        assert_eq!(observed_early_parks(&snapshot).unwrap_or(0), 0);
+        assert_eq!(snapshot.early_published_file_parks, 0);
         assert_eq!(snapshot.open_calls, 0);
         assert_eq!(parked_rows(), 0);
     }
@@ -517,7 +507,7 @@ fn successful_early_registration_remains_one_after_ack_and_duplicate_syscall_hel
     assert_eq!(parked_rows(), 0);
     let snapshot = finish();
     assert_eq!(snapshot.confirmed_replies, 1);
-    assert_eq!(observed_early_parks(&snapshot), Some(1),
+    assert_eq!(snapshot.early_published_file_parks, 1,
         "the actual fresh early registration must survive token retirement in the span census");
 }
 
@@ -536,7 +526,7 @@ fn duplicate_admission_with_an_existing_legacy_registration_is_not_a_fresh_early
     let snapshot = finish();
     assert_eq!(snapshot.confirmed_replies, 1);
     assert!(snapshot.coverage_lost);
-    assert_eq!(observed_early_parks(&snapshot).unwrap_or(0), 0,
+    assert_eq!(snapshot.early_published_file_parks, 0,
         "file_parked success also includes handled duplicate abandonment");
 }
 
@@ -562,7 +552,7 @@ fn exhausted_parked_correlation_storage_is_not_a_fresh_early_park() {
     assert_eq!(snapshot.confirmed_replies, 0);
     assert_eq!(snapshot.open_calls, 0);
     assert!(snapshot.coverage_lost);
-    assert_eq!(observed_early_parks(&snapshot).unwrap_or(0), 0,
+    assert_eq!(snapshot.early_published_file_parks, 0,
         "file_parked success also includes handled capacity abandonment");
 }
 
@@ -578,6 +568,7 @@ fn span_rearm_and_stale_previous_span_token_cannot_inherit_early_park_count() {
         Some(TimingRefusal::WrongSpan));
     let first_snapshot = finish();
     assert_eq!(first_snapshot.confirmed_replies, 1);
+    assert_eq!(first_snapshot.early_published_file_parks, 1);
     // Arm a successor on the same timing object; do not reset the fixture's ledger.
     unsafe {
         CALL_TIMING.arm(OWNER, BADGE, REQUEST + 1, 900).unwrap();
@@ -588,7 +579,7 @@ fn span_rearm_and_stale_previous_span_token_cannot_inherit_early_park_count() {
     assert_eq!(parked_rows(), 0);
     let second = unsafe { CALL_TIMING.finish(OWNER, BADGE, REQUEST + 1, 1100).unwrap() };
     assert_eq!(second.confirmed_replies, 0);
-    assert_eq!(observed_early_parks(&second).unwrap_or(0), 0);
+    assert_eq!(second.early_published_file_parks, 0);
 }
 
 "#;

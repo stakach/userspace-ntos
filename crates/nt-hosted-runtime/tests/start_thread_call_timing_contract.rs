@@ -986,3 +986,43 @@ fn confirmed_call_aggregate_preserves_overlapping_intervals_and_resets_on_new_sp
     assert_eq!((next.confirmed_calls.total.replies, next.confirmed_calls.total.pending_replies,
         next.confirmed_calls.total.total_100ns, next.confirmed_calls.represented_ssns), (1, 1, 10, 1));
 }
+
+#[test]
+fn early_published_file_park_note_accepts_only_one_exact_parked_call_per_row() {
+    let mut timing = StartThreadCallTiming::<1, 2>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let first = timing.enter(OWNER, BADGE, 1, 0xbf, ReplyKey::new(1, 0x220).unwrap(), 110).unwrap();
+    assert_eq!(timing.note_early_published_file_park(first), Err(TimingRefusal::InvalidTransition));
+    timing.handler_return(first, HandlerState::Returned, 120).unwrap();
+    assert_eq!(timing.note_early_published_file_park(first), Err(TimingRefusal::InvalidTransition));
+    timing.park_returned(first, 130).unwrap();
+    timing.note_early_published_file_park(first).unwrap();
+    assert_eq!(timing.note_early_published_file_park(first), Err(TimingRefusal::InvalidTransition));
+    timing.settle_parked(first, SettledState::Terminal, 140).unwrap();
+    assert_eq!(timing.note_early_published_file_park(first), Err(TimingRefusal::InvalidTransition));
+    timing.confirm_reply(first, ReplyReceipt::NewlyAcknowledged(first.reply_key()), 150).unwrap();
+    assert_eq!(timing.note_early_published_file_park(first), Err(TimingRefusal::UnknownCall));
+
+    let successor = timing.enter(OWNER, BADGE, 2, 0xbf, ReplyKey::new(2, 0x220).unwrap(), 160).unwrap();
+    timing.handler_return(successor, HandlerState::Returned, 170).unwrap();
+    timing.park_returned(successor, 180).unwrap();
+    // A reused row and numeric Reply identify a different exact Call.
+    assert_eq!(timing.note_early_published_file_park(first), Err(TimingRefusal::UnknownCall));
+    timing.note_early_published_file_park(successor).unwrap();
+    timing.abandon_unobserved(successor, 190).unwrap();
+
+    let ordinary = timing.enter(OWNER, BADGE, 3, 0xbf, ReplyKey::new(3, 0x220).unwrap(), 200).unwrap();
+    timing.handler_return(ordinary, HandlerState::Returned, 210).unwrap();
+    timing.park_returned(ordinary, 220).unwrap();
+    timing.settle_parked(ordinary, SettledState::Terminal, 230).unwrap();
+    timing.confirm_reply(ordinary, ReplyReceipt::NewlyAcknowledged(ordinary.reply_key()), 240).unwrap();
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 250).unwrap();
+    assert_eq!(snapshot.early_published_file_parks, 2);
+    assert_eq!(snapshot.confirmed_replies, 2);
+    assert!(snapshot.coverage_lost);
+
+    timing.arm(OWNER, BADGE, REQUEST + 1, 300).unwrap();
+    assert_eq!(timing.note_early_published_file_park(first), Err(TimingRefusal::WrongSpan));
+    let next = timing.finish(OWNER, BADGE, REQUEST + 1, 310).unwrap();
+    assert_eq!(next.early_published_file_parks, 0);
+}

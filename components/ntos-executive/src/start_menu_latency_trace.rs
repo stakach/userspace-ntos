@@ -313,11 +313,14 @@ pub(crate) fn wait_parked(token: StartCallTimingToken) -> bool {
 
 /// File completions use the shared hosted Reply path. Register only a File
 /// whose exact timing row successfully crossed into HandlerParked.
-/// Returns false if the park transition refused before this observer handled the token.
-pub(crate) fn file_parked(token: StartCallTimingToken) -> bool {
+pub(crate) fn file_parked(token: StartCallTimingToken) {
     if !wait_parked(token) {
-        return false;
+        return;
     }
+    register_file_park(token, false);
+}
+
+fn register_file_park(token: StartCallTimingToken, early_published: bool) {
     let existing = unsafe { (&*core::ptr::addr_of!(PARKED_CALL_TOKENS)).iter().flatten()
         .find(|candidate| candidate.key == token.key).copied() };
     if let Some(existing) = existing {
@@ -326,7 +329,7 @@ pub(crate) fn file_parked(token: StartCallTimingToken) -> bool {
             abandon_unobserved(token);
             timing_refusal(b"file-park-duplicate", TimingRefusal::InvalidIdentity);
         }
-        return true;
+        return;
     }
     let slot = unsafe { (&*core::ptr::addr_of!(PARKED_CALL_TOKENS))
         .iter().position(Option::is_none) };
@@ -335,10 +338,18 @@ pub(crate) fn file_parked(token: StartCallTimingToken) -> bool {
         // send. Retire only its timing row; the native Reply remains untouched.
         abandon_unobserved(token);
         timing_refusal(b"file-park-map", TimingRefusal::Capacity);
-        return true;
+        return;
     };
     unsafe { (&mut *core::ptr::addr_of_mut!(PARKED_CALL_TOKENS))[slot] = Some(token); }
-    true
+    if early_published {
+        if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING))
+            .note_early_published_file_park(token.call) }
+        {
+            if refusal != TimingRefusal::Unarmed {
+                timing_refusal(b"early-file-park", refusal);
+            }
+        }
+    }
 }
 
 /// Associate a committed waiting File with this event's timing row only while its original
@@ -373,9 +384,11 @@ pub(crate) fn observe_published_file_park(
         abandon_unobserved(token);
         return;
     }
-    if !handler_returned(token) || !file_parked(token) {
+    if !handler_returned(token) || !wait_parked(token) {
         abandon_unobserved(token);
+        return;
     }
+    register_file_park(token, true);
 }
 
 /// Cap comparison only decides whether to request a typed native receipt. It
@@ -754,6 +767,7 @@ fn finish_call_timing(owner: SpanOwner, badge: u64, request_dispatch_id: u64,
     }
     print_last_reply_to_position(&snapshot, positioned_hwnd);
     print_confirmed_call_summary(&snapshot);
+    print_published_file_parks(&snapshot);
     print_str(b"[start-menu-call-timing] cutoff pi/pgen/tid/tgen/badge/request-dispatch/positioned-hwnd/menu-role-verified/observed/handler-returns/confirmed-replies/open/coverage-lost/no-ingress-ms/missing-exact-admissions/early-exits=");
     for value in [
         owner.process_index as u64,
@@ -838,6 +852,16 @@ fn print_confirmed_call_summary(snapshot: &TimingSnapshot<CALL_TOP>) {
             snapshot.badge, snapshot.request_dispatch_id, rank, row.ssn, row.durations.replies,
             row.durations.pending_replies, row.durations.total_100ns, row.durations.max_100ns));
     }
+}
+
+#[inline(never)]
+fn print_published_file_parks(snapshot: &TimingSnapshot<CALL_TOP>) {
+    let owner = snapshot.owner;
+    crate::serial_records::print_exact_line(format_args!(
+        "[start-menu-published-file-parks] pi={} pgen={} tid={} tgen={} badge={} request={} cutoff-100ns={} early-published-file-parks={}",
+        owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
+        snapshot.badge, snapshot.request_dispatch_id, snapshot.finish_at_100ns,
+        snapshot.early_published_file_parks));
 }
 
 /// Only outer root maintenance calls this: a native debug IPC inside a win32k

@@ -246,6 +246,8 @@ pub struct TimingSnapshot<const TOP: usize> {
     /// observed or admission failed, so the interval must not be attributed.
     pub request_without_ingress_100ns: Option<u64>,
     pub handler_returns: u64,
+    /// Exact waiting File timing owners registered before the post-syscall work pump.
+    pub early_published_file_parks: u64,
     pub confirmed_replies: u64,
     pub open_calls: usize,
     pub coverage_lost: bool,
@@ -324,6 +326,7 @@ struct CallRow {
     token: CallToken,
     entered_at_100ns: u64,
     state: CallState,
+    early_published_file_park_noted: bool,
 }
 
 /// Holds at most `CALLS` overlapping calls and `TOP` longest intervals. A
@@ -337,6 +340,7 @@ pub struct StartThreadCallTiming<const CALLS: usize, const TOP: usize> {
     missing_exact_admissions: u64,
     early_exits: u64,
     handler_returns: u64,
+    early_published_file_parks: u64,
     confirmed_replies: u64,
     coverage_lost: bool,
     confirmed_total: ConfirmedCallDurations,
@@ -354,6 +358,7 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
             missing_exact_admissions: 0,
             early_exits: 0,
             handler_returns: 0,
+            early_published_file_parks: 0,
             confirmed_replies: 0,
             coverage_lost: false,
             confirmed_total: ConfirmedCallDurations::EMPTY,
@@ -427,6 +432,7 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
         self.missing_exact_admissions = 0;
         self.early_exits = 0;
         self.handler_returns = 0;
+        self.early_published_file_parks = 0;
         self.confirmed_replies = 0;
         self.coverage_lost = false;
         self.confirmed_total = ConfirmedCallDurations::EMPTY;
@@ -516,6 +522,7 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
             token,
             entered_at_100ns: at_100ns,
             state: CallState::Entered,
+            early_published_file_park_noted: false,
         });
         let current = self.span.as_mut().expect("checked armed");
         current.max_ordinal = ordinal;
@@ -660,6 +667,21 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
         self.calls[slot].as_mut().expect("checked row").state =
             CallState::HandlerParked { at_100ns };
         self.span.as_mut().expect("checked armed").last_at_100ns = at_100ns;
+        Ok(())
+    }
+
+    /// Count a fresh, explicitly registered early File park once per exact Call row.
+    /// This observation does not advance the clock or assert a physical Reply.
+    pub fn note_early_published_file_park(&mut self, token: CallToken) -> Result<(), TimingRefusal> {
+        let slot = self.row_slot(token)?;
+        let row = self.calls[slot].as_mut().ok_or(TimingRefusal::UnknownCall)?;
+        if !matches!(row.state, CallState::HandlerParked { .. })
+            || row.early_published_file_park_noted
+        {
+            return Err(TimingRefusal::InvalidTransition);
+        }
+        row.early_published_file_park_noted = true;
+        self.early_published_file_parks = self.early_published_file_parks.saturating_add(1);
         Ok(())
     }
 
@@ -855,6 +877,7 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
                 None
             },
             handler_returns: self.handler_returns,
+            early_published_file_parks: self.early_published_file_parks,
             confirmed_replies: self.confirmed_replies,
             open_calls,
             coverage_lost: self.coverage_lost,
