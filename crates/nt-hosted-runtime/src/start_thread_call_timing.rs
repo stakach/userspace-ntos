@@ -170,6 +170,66 @@ impl ReplyToPositionGap {
     }
 }
 
+/// The number of distinct SSNs the bounded span ledger can retain separately.
+pub const CONFIRMED_CALL_AGGREGATE_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfirmedCallDurations {
+    pub replies: u64,
+    pub pending_replies: u64,
+    pub total_100ns: u64,
+    pub max_100ns: u64,
+}
+
+impl ConfirmedCallDurations {
+    const EMPTY: Self = Self {
+        replies: 0,
+        pending_replies: 0,
+        total_100ns: 0,
+        max_100ns: 0,
+    };
+
+    fn record(&mut self, outcome: SettledState, duration_100ns: u64) {
+        self.replies = self.replies.saturating_add(1);
+        self.pending_replies = self.pending_replies.saturating_add(u64::from(outcome == SettledState::Pending));
+        self.total_100ns = self.total_100ns.saturating_add(duration_100ns);
+        self.max_100ns = self.max_100ns.max(duration_100ns);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfirmedCallBySsn {
+    pub ssn: u32,
+    pub durations: ConfirmedCallDurations,
+}
+
+impl ConfirmedCallBySsn {
+    const EMPTY: Self = Self { ssn: 0, durations: ConfirmedCallDurations::EMPTY };
+}
+
+/// Confirmed physical Reply intervals on the exact observed thread and span.
+/// Intervals may overlap. Totals do not establish exclusive CPU time or a
+/// complete partition of wall time. A Pending outcome is a confirmed Call
+/// Reply, not proof of completion of its later I/O.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ConfirmedCallSummary<const TOP: usize> {
+    pub total: ConfirmedCallDurations,
+    pub represented_ssns: usize,
+    /// Calls whose SSN could not obtain a separate row, included in `total`.
+    pub overflow: ConfirmedCallDurations,
+    /// Retained SSNs ranked by descending cumulative duration.
+    pub top: [Option<ConfirmedCallBySsn>; TOP],
+}
+
+impl<const TOP: usize> ConfirmedCallSummary<TOP> {
+    const EMPTY: Self = Self {
+        total: ConfirmedCallDurations::EMPTY,
+        represented_ssns: 0,
+        overflow: ConfirmedCallDurations::EMPTY,
+        top: [None; TOP],
+    };
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TimingSnapshot<const TOP: usize> {
     pub owner: SpanOwner,
@@ -193,6 +253,7 @@ pub struct TimingSnapshot<const TOP: usize> {
     /// Absent if an ingress, open Call, or uncertain observation breaks proof.
     pub last_confirmed_reply_to_position: Option<ReplyToPositionGap>,
     pub top: [Option<TimingInterval>; TOP],
+    pub confirmed_calls: ConfirmedCallSummary<TOP>,
 }
 
 /// Read-only state of a retained timing row. It describes observation only;
@@ -278,6 +339,9 @@ pub struct StartThreadCallTiming<const CALLS: usize, const TOP: usize> {
     handler_returns: u64,
     confirmed_replies: u64,
     coverage_lost: bool,
+    confirmed_total: ConfirmedCallDurations,
+    confirmed_overflow: ConfirmedCallDurations,
+    confirmed_by_ssn: [ConfirmedCallBySsn; CONFIRMED_CALL_AGGREGATE_CAPACITY],
 }
 
 impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
@@ -292,6 +356,9 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
             handler_returns: 0,
             confirmed_replies: 0,
             coverage_lost: false,
+            confirmed_total: ConfirmedCallDurations::EMPTY,
+            confirmed_overflow: ConfirmedCallDurations::EMPTY,
+            confirmed_by_ssn: [ConfirmedCallBySsn::EMPTY; CONFIRMED_CALL_AGGREGATE_CAPACITY],
         }
     }
 
@@ -362,6 +429,9 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
         self.handler_returns = 0;
         self.confirmed_replies = 0;
         self.coverage_lost = false;
+        self.confirmed_total = ConfirmedCallDurations::EMPTY;
+        self.confirmed_overflow = ConfirmedCallDurations::EMPTY;
+        self.confirmed_by_ssn.fill(ConfirmedCallBySsn::EMPTY);
         self.span = Some(Span {
             owner,
             badge,
@@ -678,6 +748,7 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
             None
         };
         self.confirmed_replies = self.confirmed_replies.saturating_add(1);
+        self.record_confirmed_call(token.ssn, outcome, at_100ns - row.entered_at_100ns);
         Ok(())
     }
 
@@ -793,6 +864,7 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
                 None
             },
             top: self.top,
+            confirmed_calls: self.confirmed_summary(),
         };
         self.span = None;
         self.calls = [None; CALLS];
@@ -820,6 +892,41 @@ impl<const CALLS: usize, const TOP: usize> StartThreadCallTiming<CALLS, TOP> {
             return Err(TimingRefusal::ClockRegression);
         }
         Ok(())
+    }
+
+    fn record_confirmed_call(&mut self, ssn: u32, outcome: SettledState, duration_100ns: u64) {
+        self.confirmed_total.record(outcome, duration_100ns);
+        // Rows are never removed within a span. The first empty row cannot hide
+        // a later match; if capacity is reached, existing SSNs still accumulate.
+        if let Some(row) = self.confirmed_by_ssn.iter_mut()
+            .find(|row| row.ssn == ssn || row.durations.replies == 0)
+        {
+            row.ssn = ssn;
+            row.durations.record(outcome, duration_100ns);
+        } else {
+            self.confirmed_overflow.record(outcome, duration_100ns);
+        }
+    }
+
+    fn confirmed_summary(&self) -> ConfirmedCallSummary<TOP> {
+        let mut summary = ConfirmedCallSummary::EMPTY;
+        summary.total = self.confirmed_total;
+        summary.overflow = self.confirmed_overflow;
+        // Keep only the existing TOP-sized result on the stack. The per-SSN
+        // table stays with its owner and is never copied into a cutoff snapshot.
+        for row in self.confirmed_by_ssn.iter().take_while(|row| row.durations.replies != 0) {
+            summary.represented_ssns += 1;
+            if let Some(rank) = summary.top.iter().position(|saved| saved.is_none_or(|saved| {
+                row.durations.total_100ns > saved.durations.total_100ns
+                    || (row.durations.total_100ns == saved.durations.total_100ns && row.ssn < saved.ssn)
+            })) {
+                for index in (rank + 1..TOP).rev() {
+                    summary.top[index] = summary.top[index - 1];
+                }
+                summary.top[rank] = Some(*row);
+            }
+        }
+        summary
     }
 
     fn record(&mut self, interval: TimingInterval) {

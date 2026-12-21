@@ -864,3 +864,125 @@ fn capacity_snapshot_identifies_exact_open_calls_without_consuming_or_acknowledg
     assert_eq!(final_snapshot.open_calls, 15);
     assert!(final_snapshot.coverage_lost);
 }
+
+
+fn confirm_timed_call<const CALLS: usize, const TOP: usize>(
+    timing: &mut StartThreadCallTiming<CALLS, TOP>,
+    ordinal: u64,
+    ssn: u32,
+    entered: u64,
+    replied: u64,
+    result: HandlerState,
+) {
+    let key = ReplyKey::new(ordinal, 0x220).unwrap();
+    let call = timing.enter(OWNER, BADGE, ordinal, ssn, key, entered).unwrap();
+    timing.handler_return(call, result, entered + 1).unwrap();
+    timing.confirm_reply(call, ReplyReceipt::NewlyAcknowledged(key), replied).unwrap();
+}
+
+#[test]
+fn confirmed_call_aggregates_rank_cumulative_time_and_count_pending_replies() {
+    let mut timing = StartThreadCallTiming::<1, 2>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    confirm_timed_call(&mut timing, 1, 0, 110, 150, HandlerState::Terminal);
+    confirm_timed_call(&mut timing, 2, 0, 160, 190, HandlerState::Pending);
+    confirm_timed_call(&mut timing, 3, 0x55, 200, 260, HandlerState::Terminal);
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 270).unwrap();
+    let summary = snapshot.confirmed_calls;
+    assert_eq!(summary.total.replies, snapshot.confirmed_replies);
+    assert_eq!((summary.total.replies, summary.total.pending_replies,
+        summary.total.total_100ns, summary.total.max_100ns), (3, 1, 130, 60));
+    assert_eq!(summary.represented_ssns, 2);
+    assert_eq!(summary.overflow.replies, 0);
+    let first = summary.top[0].unwrap();
+    let second = summary.top[1].unwrap();
+    assert_eq!((first.ssn, first.durations.replies, first.durations.pending_replies,
+        first.durations.total_100ns, first.durations.max_100ns), (0, 2, 1, 70, 40));
+    assert_eq!((second.ssn, second.durations.replies, second.durations.total_100ns), (0x55, 1, 60));
+}
+
+#[test]
+fn confirmed_call_aggregate_excludes_unproven_uncertain_abandoned_and_open_calls() {
+    let mut timing = StartThreadCallTiming::<5, 4>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let key = ReplyKey::new(1, 0x220).unwrap();
+    let first = timing.enter(OWNER, BADGE, 1, 0x55, key, 110).unwrap();
+    timing.handler_return(first, HandlerState::Terminal, 120).unwrap();
+    timing.confirm_reply(first, ReplyReceipt::NewlyAcknowledged(key), 130).unwrap();
+    let current_key = ReplyKey::new(2, 0x220).unwrap();
+    let stale = timing.enter(OWNER, BADGE, 2, 0x66, current_key, 140).unwrap();
+    timing.handler_return(stale, HandlerState::Terminal, 150).unwrap();
+    assert_eq!(timing.confirm_reply(first, ReplyReceipt::NewlyAcknowledged(key), 151),
+        Err(TimingRefusal::UnknownCall));
+    assert_eq!(timing.confirm_reply(stale, ReplyReceipt::NewlyAcknowledged(key), 152),
+        Err(TimingRefusal::UnprovenReply));
+    assert_eq!(timing.confirm_reply(stale, ReplyReceipt::AlreadyAcknowledged, 153),
+        Err(TimingRefusal::UnprovenReply));
+    let uncertain = timing.enter(OWNER, BADGE, 3, 0x77, ReplyKey::new(3, 0x221).unwrap(), 160).unwrap();
+    timing.handler_return(uncertain, HandlerState::Terminal, 170).unwrap();
+    timing.mark_uncertain_reply(uncertain, 180).unwrap();
+    assert_eq!(timing.confirm_reply(uncertain, ReplyReceipt::NewlyAcknowledged(uncertain.reply_key()), 181),
+        Err(TimingRefusal::NotReplyable));
+    let abandoned = timing.enter(OWNER, BADGE, 4, 0x88, ReplyKey::new(4, 0x222).unwrap(), 190).unwrap();
+    timing.abandon_unobserved(abandoned, 200).unwrap();
+    let open = timing.enter(OWNER, BADGE, 5, 0x99, ReplyKey::new(5, 0x223).unwrap(), 210).unwrap();
+    assert_eq!(timing.confirm_reply(open, ReplyReceipt::NewlyAcknowledged(open.reply_key()), 211),
+        Err(TimingRefusal::NotReplyable));
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 220).unwrap();
+    assert!(snapshot.coverage_lost);
+    assert_eq!(snapshot.confirmed_replies, 1);
+    assert_eq!(snapshot.open_calls, 3);
+    assert_eq!(snapshot.confirmed_calls.total.replies, 1);
+    assert_eq!(snapshot.confirmed_calls.total.total_100ns, 20);
+    assert_eq!(snapshot.confirmed_calls.represented_ssns, 1);
+    assert_eq!(snapshot.confirmed_calls.top[0].unwrap().ssn, 0x55);
+    assert!(snapshot.confirmed_calls.top[1..].iter().all(Option::is_none));
+}
+
+#[test]
+fn confirmed_call_aggregate_preserves_known_ssns_and_reports_capacity_overflow() {
+    use nt_hosted_runtime::CONFIRMED_CALL_AGGREGATE_CAPACITY as CAPACITY;
+    let mut timing = StartThreadCallTiming::<1, 2>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let mut now = 110;
+    for index in 0..CAPACITY + 2 {
+        confirm_timed_call(&mut timing, index as u64 + 1, index as u32,
+            now, now + 10, HandlerState::Terminal);
+        now += 20;
+    }
+    confirm_timed_call(&mut timing, CAPACITY as u64 + 3, 0, now, now + 15, HandlerState::Pending);
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, now + 20).unwrap();
+    let summary = snapshot.confirmed_calls;
+    assert_eq!(summary.represented_ssns, CAPACITY);
+    assert_eq!(summary.total.replies, (CAPACITY + 3) as u64);
+    assert_eq!(summary.total.replies, snapshot.confirmed_replies);
+    assert_eq!((summary.overflow.replies, summary.overflow.total_100ns, summary.overflow.max_100ns),
+        (2, 20, 10));
+    assert_eq!(summary.total.total_100ns, ((CAPACITY + 2) * 10 + 15) as u64);
+    assert_eq!(summary.top[0].unwrap().ssn, 0);
+    assert_eq!(summary.top[0].unwrap().durations.total_100ns, 25);
+    assert_eq!(summary.top[1].unwrap().ssn, 1); // stable equal-duration ranking
+    assert!(!snapshot.coverage_lost); // aggregate overflow is separate from Call evidence loss
+}
+
+#[test]
+fn confirmed_call_aggregate_preserves_overlapping_intervals_and_resets_on_new_span() {
+    let mut timing = StartThreadCallTiming::<2, 0>::new();
+    timing.arm(OWNER, BADGE, REQUEST, 100).unwrap();
+    let outer = timing.enter(OWNER, BADGE, 1, 0x55, ReplyKey::new(1, 0x220).unwrap(), 110).unwrap();
+    timing.handler_return(outer, HandlerState::Parked, 120).unwrap();
+    confirm_timed_call(&mut timing, 2, 0x66, 130, 180, HandlerState::Terminal);
+    timing.settle_parked(outer, SettledState::Terminal, 190).unwrap();
+    timing.confirm_reply(outer, ReplyReceipt::NewlyAcknowledged(outer.reply_key()), 210).unwrap();
+    let snapshot = timing.finish(OWNER, BADGE, REQUEST, 220).unwrap();
+    assert_eq!(snapshot.confirmed_calls.total.replies, 2);
+    assert_eq!(snapshot.confirmed_calls.total.total_100ns, 150);
+    assert!(snapshot.confirmed_calls.total.total_100ns > snapshot.finish_at_100ns - snapshot.request_at_100ns);
+    assert_eq!(snapshot.confirmed_calls.represented_ssns, 2);
+    assert!(snapshot.confirmed_calls.top.is_empty());
+    timing.arm(OWNER, BADGE, REQUEST + 1, 300).unwrap();
+    confirm_timed_call(&mut timing, 3, 0x77, 310, 320, HandlerState::Pending);
+    let next = timing.finish(OWNER, BADGE, REQUEST + 1, 330).unwrap();
+    assert_eq!((next.confirmed_calls.total.replies, next.confirmed_calls.total.pending_replies,
+        next.confirmed_calls.total.total_100ns, next.confirmed_calls.represented_ssns), (1, 1, 10, 1));
+}
