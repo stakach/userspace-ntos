@@ -9,6 +9,22 @@ use nt_user_host::root_handoff_readmission::{HandoffAdmissionGate, HandoffRefusa
 // seL4 boot-cap slot for the executive's own TCB; used only as a live Reply-query probe.
 pub(crate) const ROOT_THREAD_CAP: u64 = 1;
 
+/// Only the ordinary outer executor receive can hand a contained autonomous exit back
+/// to its no-message maintenance turn. Isolated and held receivers keep their own policy.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AutonomousServiceProgress {
+    Idle,
+    Progressed,
+    RootContained,
+    ParentRetained(runtime::nested::NestedRestoreTicket),
+    ParentQuarantined(runtime::nested::NestedRestoreTicket),
+    ParentAcquireRetained,
+    RootRetained(crate::spawn_hosts::AutonomousContinuationTicket),
+}
+
 pub(crate) enum ReceiveOutcome {
     Message((u64, u64, u64, u64, u64, u64)),
     OuterBoundary(runtime::ReceiveSettlementBoundary),
@@ -16,6 +32,12 @@ pub(crate) enum ReceiveOutcome {
     PageBusy(runtime::ReceivePageBlocker),
     /// The current Reply remains owned after a refused or uncertain release.
     RetainedFailure(ReceiveRetention),
+    /// A stopped autonomous dispatch has retained its exact retirement owner and released
+    /// root execution. Return once to ordinary maintenance without receiving a new message.
+    AutonomousContained,
+    /// Only this ordinary root boundary owns the no-message continuation until its exact
+    /// retained autonomous chain settles. No ordinary Receive is authorized meanwhile.
+    AutonomousRootRetained(crate::spawn_hosts::AutonomousContinuationTicket),
     /// A polling receive found no message (#382). Only a parked turn's poll yields it.
     Empty,
 }
@@ -152,6 +174,8 @@ impl ReceiveOutcome {
                 panic!("page-blocked receive requires the outer service boundary")
             }
             Self::Empty => panic!("only a parked turn's poll can find no message"),
+            Self::AutonomousContained | Self::AutonomousRootRetained(_) =>
+                panic!("autonomous containment requires the outer executor"),
             Self::RetainedFailure(_) => {
                 panic!("retained ingress requires the outer service boundary")
             }
@@ -324,17 +348,25 @@ unsafe fn readmit_after_refused_handoff(
 /// This runs only at a root event boundary. Nested pumps enqueue hosted Calls without touching
 /// REPLY_MAIN_SLOT, which may still be the Reply of their outer blocked syscall.
 pub(crate) unsafe fn receive(reply_cptr: u64) -> ReceiveOutcome {
-    receive_waiting(reply_cptr, true)
+    receive_waiting(reply_cptr, true, ReceiveScope::Isolated)
 }
 
 /// Like `receive`; with `blocking` unset it polls the endpoint once, and an empty endpoint
 /// yields `ReceiveOutcome::Empty` (#382).
-pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> ReceiveOutcome {
+pub(crate) unsafe fn receive_waiting(
+    reply_cptr: u64, blocking: bool, scope: ReceiveScope,
+) -> ReceiveOutcome {
     assert_eq!(
         reply_cptr,
         REPLY_MAIN_SLOT.load(Ordering::Relaxed),
         "shared root receive must own the current hosted Reply"
     );
+    // A parentless retained autonomous continuation may have originated outside the
+    // ordinary executor and have no live root-turn selector. Its pending row still
+    // excludes all unrelated root imports and Receive; only its exact owner can drive it.
+    if crate::spawn_hosts::autonomous_root_continuation_pending() {
+        return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement);
+    }
     if !(&*core::ptr::addr_of!(HANDOFF_GATE)).admits_unrelated_work() {
         print_str(b"[ingress-handoff] refused handoff still lacks proof; root stays excluded\n");
         return ReceiveOutcome::RetainedFailure(ReceiveRetention::HandoffExcluded);
@@ -449,10 +481,22 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
             && !crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
             && crate::service_sec_image::held_settlement_owner().is_none()
         {
-            if runtime::service_autonomous()
-                .expect("autonomous ingress remains retained on failure")
-            {
-                continue;
+            if scope == ReceiveScope::OrdinaryExecutor {
+                match runtime::service_autonomous_at_root() {
+                    Ok(AutonomousServiceProgress::Progressed) => continue,
+                    Ok(AutonomousServiceProgress::Idle) => {}
+                    Ok(AutonomousServiceProgress::RootContained) =>
+                        return ReceiveOutcome::AutonomousContained,
+                    Ok(AutonomousServiceProgress::RootRetained(ticket)) =>
+                        return ReceiveOutcome::AutonomousRootRetained(ticket),
+                    _ => return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement),
+                }
+            } else {
+                match runtime::service_autonomous() {
+                    Ok(AutonomousServiceProgress::Progressed) => continue,
+                    Ok(AutonomousServiceProgress::Idle) => {}
+                    _ => return ReceiveOutcome::RetainedFailure(ReceiveRetention::AutonomousRetirement),
+                }
             }
         }
         runtime::trace_ifeo_root_receive();
@@ -504,6 +548,22 @@ pub(crate) unsafe fn receive_waiting(reply_cptr: u64, blocking: bool) -> Receive
     }
 }
 
+/// Gate both ordinary root containment and its later finite retirement retry. A parked
+/// parent or another executor must retain its own continuation and cannot use this path.
+pub(crate) unsafe fn ordinary_autonomous_retirement_scope() -> bool {
+    let parked = crate::service_sec_image::parked_turn_snapshot();
+    crate::executor::root_scheduling_witness().is_some()
+        && (&*core::ptr::addr_of!(HANDOFF_GATE)).admits_unrelated_work()
+        && !crate::service_sec_image::component_execution_is_busy()
+        && !runtime::receive_child_pending()
+        && runtime::autonomous_root_execution_clear()
+        && !crate::spawn_hosts::autonomous_root_continuation_pending()
+        && !crate::writable_fs::volume_owner::owns_volume()
+        && !parked.add_device_exclusive
+        && !parked.queued_callback_exclusive
+        && crate::service_sec_image::held_settlement_owner().is_none()
+}
+
 pub(crate) unsafe fn reply_receive(
     reply_cptr: u64,
     info: u64,
@@ -512,7 +572,7 @@ pub(crate) unsafe fn reply_receive(
     r2: u64,
     r3: u64,
 ) -> ReceiveOutcome {
-    reply_receive_waiting(reply_cptr, info, r0, r1, r2, r3, true)
+    reply_receive_waiting(reply_cptr, info, r0, r1, r2, r3, true, ReceiveScope::Isolated)
 }
 
 /// `reply_receive`, then `receive_waiting`.
@@ -524,9 +584,10 @@ pub(crate) unsafe fn reply_receive_waiting(
     r2: u64,
     r3: u64,
     blocking: bool,
+    scope: ReceiveScope,
 ) -> ReceiveOutcome {
     let delivered = client_reply_on(reply_cptr, info, r0, r1, r2, r3);
-    receive_after_reply(reply_cptr, delivered, blocking)
+    receive_after_reply(reply_cptr, delivered, blocking, scope)
 }
 
 /// The observer receives a typed Reply result immediately after the native
@@ -541,16 +602,17 @@ pub(crate) unsafe fn reply_receive_observed(
     r3: u64,
     on_send: impl FnOnce(crate::ClientReplyTimingObservation),
     blocking: bool,
+    scope: ReceiveScope,
 ) -> ReceiveOutcome {
     // One-way acknowledged reply separates outgoing ownership from receive admission. The
     // unified receiver retains arrivals between these operations, including hosted reentry.
     let observation = client_reply_on_observed(reply_cptr, info, r0, r1, r2, r3);
     on_send(observation);
-    receive_after_reply(reply_cptr, observation.delivered(), blocking)
+    receive_after_reply(reply_cptr, observation.delivered(), blocking, scope)
 }
 
 #[inline(always)]
-unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool, blocking: bool) -> ReceiveOutcome {
+unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool, blocking: bool, scope: ReceiveScope) -> ReceiveOutcome {
     if !delivered {
         // The retained hosted Call still owns its exact Reply after a refused or
         // indeterminate send. Quarantine that pool slot before accepting another Call;
@@ -570,9 +632,9 @@ unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool, blocking: bool) 
                 print_str(cause.name());
                 print_str(b"\n");
             }
-            return receive_waiting(0, blocking);
+            return receive_waiting(0, blocking, ReceiveScope::Isolated);
         }
         return ReceiveOutcome::RetainedFailure(ReceiveRetention::UndeliveredReply);
     }
-    receive_waiting(REPLY_MAIN_SLOT.load(Ordering::Relaxed), blocking)
+    receive_waiting(REPLY_MAIN_SLOT.load(Ordering::Relaxed), blocking, scope)
 }

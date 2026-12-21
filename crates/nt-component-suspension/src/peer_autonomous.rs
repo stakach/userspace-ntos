@@ -60,6 +60,7 @@ impl PeerInstallation {
             .phase = LanePhase::Idle;
         lanes.lane_became_idle(route.identity().lane);
         self.phase = PeerInstallationPhase::ResumeAcknowledged;
+        self.autonomous_started = true;
         Ok(())
     }
 }

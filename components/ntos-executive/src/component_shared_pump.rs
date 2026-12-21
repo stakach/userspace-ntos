@@ -13,6 +13,17 @@ use nt_component_suspension::{
 };
 use nt_component_suspension::peer_registry::PeerRoute;
 
+#[path = "autonomous_continuation.rs"]
+mod autonomous_continuation;
+pub(crate) use autonomous_continuation::{
+    AutonomousContinuationTicket, AutonomousRootContinuationProgress,
+    autonomous_continuation_next_deadline, autonomous_continuation_wake_due,
+    autonomous_continuation_due, autonomous_continuation_parent_current,
+    autonomous_continuation_parent_due, autonomous_continuation_parent_fenced, autonomous_root_continuation_pending,
+    autonomous_root_continuation_current, autonomous_root_continuation_wait_permitted, autonomous_continuation_next_deadline_for_root,
+    redrive_autonomous_continuation, redrive_autonomous_root,
+};
+
 // Counts only entered receive scopes and observed IRQ notifications. Periodic census reads these
 // atomics without walking the hosted ingress table or changing receive ownership.
 static ACTIVE_IRP_RECEIVES: AtomicU64 = AtomicU64::new(0);
@@ -1564,9 +1575,22 @@ pub(super) unsafe fn receive(
                     }
                     trace_ps_create_receive(ch, b"autonomous-found", Some(sender));
                     let progressed = {
+                        use crate::executive_ingress::AutonomousServiceProgress as Progress;
                         let _stage = StageScope::enter(ch, Stage::AutonomousService);
-                        service_autonomous(sender)
-                            .expect("autonomous failure retains its own source and parent scope")
+                        let parent_hint = runtime::dispatch(route).ok().and_then(|dispatch|
+                            runtime::current_reply(route).ok().map(|reply| (route, dispatch, reply)));
+                        match service_autonomous_scoped(sender, false, parent_hint) {
+                            Ok(Progress::Progressed) => true,
+                            Ok(Progress::Idle) => false,
+                            Ok(Progress::ParentRetained(ticket)) =>
+                                return PumpMessage::nested_restore_yield(ticket),
+                            Ok(Progress::ParentQuarantined(ticket)) =>
+                                return PumpMessage::nested_restore_quarantined(ticket),
+                            // Retained acquisition may have no canonical restore ticket. Keep
+                            // the enclosing pump's exact channel/Reply through its existing
+                            // quarantined child-work outcome; do not finalize a parent wall.
+                            _ => return PumpMessage::nested_child_work_quarantined(),
+                        }
                     };
                     trace_ps_create_event(b"autonomous-return", sender, 0, 0);
                     trace_ps_create_receive(ch, b"autonomous-return", Some(sender));
@@ -1894,14 +1918,77 @@ pub(super) unsafe fn service_wait_yields(ch: &PumpChannel) -> bool {
     yields
 }
 
-pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, runtime::Error> {
+pub(super) unsafe fn service_autonomous(route: PeerRoute)
+    -> Result<crate::executive_ingress::AutonomousServiceProgress, runtime::Error> {
+    service_autonomous_scoped(route, false, None)
+}
+
+pub(super) unsafe fn service_autonomous_at_root(
+    route: PeerRoute,
+) -> Result<crate::executive_ingress::AutonomousServiceProgress, runtime::Error> {
+    use crate::executive_ingress::{ordinary_autonomous_retirement_scope, AutonomousServiceProgress as Progress};
+    if !ordinary_autonomous_retirement_scope() {
+        let result = service_autonomous_scoped(route, false, None)?;
+        return if matches!(result, Progress::RootRetained(_)) {
+            Err(runtime::Error::Retirement)
+        } else { Ok(result) };
+    }
+    let selector = crate::root_reply_park::observe_root_selector();
+    let result = service_autonomous_scoped(route, true, None)?;
+    if (result == Progress::RootContained && !ordinary_autonomous_retirement_scope())
+        || (matches!(result, Progress::RootContained | Progress::RootRetained(_))
+            && crate::root_reply_park::observe_root_selector() != selector)
+    {
+        return Err(runtime::Error::Retirement);
+    }
+    Ok(result)
+}
+
+unsafe fn autonomous_result_finished(route: PeerRoute, result: &PumpResult) -> bool {
+    (result.completed && crate::service_sec_image::component_execution_lane_is_idle(route.identity().lane))
+        || result.provider_wait_suspended()
+}
+
+fn autonomous_result_retained(result: &PumpResult) -> bool {
+    result.nested_restore_yield.is_some() || result.nested_restore_quarantined.is_some()
+        || result.nested_child_work.is_some() || result.callback_suspended
+        || result.provider_wait_capture_refusal.is_some() || result.lpc_wait_suspended
+        || result.scheduler_yielded || result.receive_yield().is_some()
+        || result.service_wait_yield.is_some() || result.maintenance_yield.is_some()
+        || result.gui_copyout_reply.is_some() || result.gui_copyout_pending.is_some()
+}
+
+unsafe fn service_autonomous_scoped(
+    route: PeerRoute, root_origin: bool,
+    parent_hint: Option<(PeerRoute, nt_component_suspension::LaneDispatchIdentity, u64)>,
+) -> Result<crate::executive_ingress::AutonomousServiceProgress, runtime::Error> {
+    use crate::executive_ingress::AutonomousServiceProgress as Progress;
+    use crate::driver_launch::{AutonomousRetirementOutcome, HeldAutonomousRetirement};
+    use autonomous_continuation as retained;
     // A running autonomous lane (including an already-resumed wait) belongs to
     // its current continuation. Do not park it to admit itself as a new Call.
     if runtime::running_lane() == Some(route.identity().lane) {
-        return Ok(false);
+        return Ok(Progress::Idle);
     }
+    let Ok(owner) = retained::reserve(route, root_origin) else { return Ok(Progress::Idle); };
     runtime::note_autonomous_attempt(route);
-    let mut parent = runtime::nested::park_current()?;
+    use runtime::nested::ServiceParkOutcome;
+    match runtime::nested::park_current_service() {
+        ServiceParkOutcome::NoRunningLane => retained::attach_parent(owner, None),
+        ServiceParkOutcome::Parked(parent) => retained::attach_parent(owner, Some(parent)),
+        ServiceParkOutcome::RefusedNoEffect(_) => {
+            let _ = retained::release(owner);
+            return Ok(Progress::Idle);
+        }
+        ServiceParkOutcome::Retained(_) => {
+            let parent = parent_hint.and_then(|(route, dispatch, reply)|
+                runtime::nested::retained_autonomous_park_failure(route, dispatch, reply));
+            return Ok(retained::fence_acquisition(owner, parent));
+        }
+    }
+    let parent_ticket = retained::parent_ticket(owner);
+    let root_containment = root_origin && parent_ticket.is_none();
+    let mut retained_progress = None;
     let serviced = (|| {
         let resumed = match runtime::autonomous_acknowledged_wait_identity(route)? {
             Some((dispatch, reply, token)) =>
@@ -1935,11 +2022,22 @@ pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, runtim
         trace_ps_create_event(b"autonomous-pump-exit", route, reply, u64::from(suspended) << 12);
         let seh_finished = seh.finish(&channel, reply, suspended);
         trace_ps_create_event(b"autonomous-seh-finish", route, reply, u64::from(seh_finished) << 12);
-        if !seh_finished {
-            return Err(runtime::Error::PhysicalIdentity);
+        // A typed nested exit is never a wall of the enclosing autonomous thread. Capture
+        // every exact retained field before unwinding its pump frame, even if SEH settlement
+        // refused. The admission slot was reserved before the child could enter.
+        if outcome.nested_restore_yield.is_some() || outcome.nested_restore_quarantined.is_some()
+            || outcome.nested_child_work.is_some() || outcome.callback_suspended
+            || outcome.provider_wait_capture_refusal.is_some() || outcome.lpc_wait_suspended
+            || outcome.scheduler_yielded || outcome.receive_yield().is_some()
+            || outcome.service_wait_yield.is_some() || outcome.maintenance_yield.is_some()
+            || outcome.gui_copyout_reply.is_some() || outcome.gui_copyout_pending.is_some()
+        {
+            let result = pump_result_from_outcome_scoped(&channel, outcome, reply, true);
+            retained_progress = Some(retained::retain_result(owner, channel, result, seh_finished));
+            return Ok(false);
         }
-        // An autonomous thread does not speak the dispatch-worker completion protocol. Only
-        // the acknowledged service Reply can complete its invocation and return this lane idle.
+        if !seh_finished { return Err(runtime::Error::PhysicalIdentity); }
+        // The autonomous thread does not speak the dispatch-worker completion protocol.
         if outcome.completed
             && crate::service_sec_image::component_execution_lane_is_idle(route.identity().lane)
             || outcome.provider_wait_suspended
@@ -1950,26 +2048,47 @@ pub(super) unsafe fn service_autonomous(route: PeerRoute) -> Result<bool, runtim
             Err(runtime::Error::Protocol)
         }
     })();
+    if let Some(progress) = retained_progress { return Ok(progress); }
     trace_ps_create_event(b"autonomous-serviced", route, 0,
         u64::from(matches!(serviced, Ok(true))) << 12);
     let progressed = match serviced {
         Ok(progressed) => progressed,
         Err(_) => {
             autonomous_failure_diag(route, b"terminate/drain");
-            if !crate::driver_launch::terminate_failed_autonomous_service(route) {
-                autonomous_failure_diag(route, b"uncertain; parent retained");
-                return Err(runtime::Error::Retirement);
+            if let Some(parent) = parent_ticket {
+                match crate::driver_launch::terminate_failed_autonomous_service_held(route, parent) {
+                    HeldAutonomousRetirement::SharedRetired => true,
+                    retirement => return Ok(retained::retain_retirement(owner, retirement)),
+                }
+            } else {
+                match crate::driver_launch::terminate_failed_autonomous_service_scoped(route, root_containment) {
+                    AutonomousRetirementOutcome::SharedRetired => true,
+                    AutonomousRetirementOutcome::RootContained if root_containment => {
+                        let _ = retained::release(owner);
+                        return Ok(Progress::RootContained);
+                    }
+                    _ => {
+                        autonomous_failure_diag(route, b"uncertain; parent retained");
+                        let _ = retained::fence(owner);
+                        return Err(runtime::Error::Retirement);
+                    }
+                }
             }
-            true
         }
     };
     trace_ps_create_event(b"autonomous-restore-enter", route, 0, 0);
+    let mut parent = retained::release(owner);
     if let Err(error) = runtime::nested::restore(&mut parent) {
         autonomous_failure_diag(route, b"parent restoration retained");
+        if let Some(ticket) = runtime::nested::claim_refused(&mut parent) {
+            return Ok(if runtime::nested::pending_ticket(ticket) {
+                Progress::ParentRetained(ticket)
+            } else { Progress::ParentQuarantined(ticket) });
+        }
         return Err(error);
     }
     trace_ps_create_event(b"autonomous-restore-return", route, 0, 0);
-    Ok(progressed)
+    Ok(if progressed { Progress::Progressed } else { Progress::Idle })
 }
 
 unsafe fn autonomous_failure_diag(route: PeerRoute, stage: &[u8]) {

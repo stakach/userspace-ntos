@@ -46,8 +46,11 @@ pub(crate) unsafe fn drive<T: Copy + Eq>(
         // The registry journal owns the mounted volume until its terminal ACK. Incoming
         // autonomous Calls remain in the shared receiver while that ownership is live.
         if !writable_fs::volume_owner::owns_volume() {
-            if ingress::service_autonomous().map_err(|_| nt_process::STATUS_UNSUCCESSFUL)? {
-                continue;
+            use crate::executive_ingress::AutonomousServiceProgress as Progress;
+            match ingress::service_autonomous().map_err(|_| nt_process::STATUS_UNSUCCESSFUL)? {
+                Progress::Progressed => continue,
+                Progress::Idle => {}
+                _ => return Err(nt_process::STATUS_UNSUCCESSFUL),
             }
         }
         // Timer/IRQ service can select a continuation. Run another bounded pass before sleep;

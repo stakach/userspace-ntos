@@ -44,7 +44,7 @@ fn actual_retained_file_root_restore_requires_the_exact_live_owner() {
         fixture.push('\n'); fixture.push_str(block(POLICY, marker));
     }
     fixture.push_str("\n}\nimpl HostedPumpRestore {\n");
-    for marker in ["fn child_work_identity(", "unsafe fn ready_scheduler_restore(", "fn has_outer_parent("] {
+    for marker in ["fn child_work_identity(", "unsafe fn retained_scheduler_restore(", "unsafe fn ready_scheduler_restore(", "fn has_outer_parent("] {
         fixture.push_str(block(SCHEDULER, marker)); fixture.push('\n');
     }
     fixture.push_str("\n}\nimpl PendingSchedulerYield {\n");
@@ -171,6 +171,9 @@ mod service_sec_image { pub unsafe fn root_wait_may_block() -> bool { super::sta
 mod component_scheduler { pub fn is_active() -> bool { super::state().scheduler } }
 fn continuing() -> Option<()> { state().continuing.then_some(()) }
 mod spawn_hosts {
+    pub fn autonomous_continuation_parent_fenced(_: super::Ticket) -> bool { false }
+    pub fn autonomous_continuation_parent_current(_: super::Ticket) -> bool { false }
+    pub fn autonomous_continuation_parent_due(_: super::Ticket) -> bool { false }
     pub mod shared_ingress {
         pub mod owner {
             pub mod runtime {

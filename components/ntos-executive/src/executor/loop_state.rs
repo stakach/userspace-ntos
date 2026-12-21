@@ -131,6 +131,8 @@ pub(super) struct Ingress {
     pub(super) receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate,
     /// A held child must retry its settlement before the old event reaches maintenance again.
     pub(super) pending_page_busy: Option<nt_user_host::receive_page_progress::ReceivePageProgressKey>,
+    /// The exact root-origin autonomous continuation while no ordinary event is admitted.
+    pub(super) autonomous_root_continuation: Option<super::loop_receive::RootAutonomousContinuation>,
     /// The parked AddDevice and queued-callback turns, deleted by the later turn conversion.
     pub(super) parked_turns: ParkedTurns,
     /// Exact START selected by one certified AddDevice no-entry refusal. This is

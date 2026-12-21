@@ -191,15 +191,47 @@ pub(crate) fn scheduler_yield_step(
     })
 }
 
+/// An autonomous child's exact ServiceAwait parent is a live owner wait until its leaf
+/// deadline. Other retained service tails preserve their existing scheduling.
+fn autonomous_parent_waiting(
+    ticket: Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket>,
+) -> bool {
+    ticket.is_some_and(|ticket| unsafe {
+        crate::spawn_hosts::autonomous_continuation_parent_current(ticket)
+            && !crate::spawn_hosts::autonomous_continuation_parent_due(ticket)
+    })
+}
+
+/// Drive only the dependency of this already-authenticated retained parent. The parent's
+/// restore remains independently owned and is eligible only after the child shared retired.
+unsafe fn redrive_autonomous_restore_dependency(
+    ticket: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+) -> bool {
+    use crate::spawn_hosts::shared_ingress::owner::runtime::nested;
+    if crate::spawn_hosts::autonomous_continuation_parent_fenced(ticket) {
+        return false;
+    }
+    if !crate::spawn_hosts::autonomous_continuation_parent_current(ticket) {
+        return true;
+    }
+    if crate::spawn_hosts::autonomous_continuation_parent_due(ticket) {
+        let _ = crate::spawn_hosts::redrive_autonomous_continuation(Some(ticket));
+    }
+    !crate::spawn_hosts::autonomous_continuation_parent_fenced(ticket)
+        && nested::restore_ready_ticket(ticket)
+}
+
 /// Retry the owed restore of a scheduler-yield continuation once. Only a proven no-effect
 /// refusal stays retryable; an uncertain one is fenced and never replayed.
 pub(crate) unsafe fn retry_scheduler_yield_restore(step: SchedulerYieldStep) -> SchedulerYieldStep {
     use crate::spawn_hosts::shared_ingress::owner::runtime::nested;
     use nt_component_suspension::RestoreRetry;
     step.retry_restore(|ticket| {
-        if nested::restore_pending_ticket(ticket).is_ok() {
+        if redrive_autonomous_restore_dependency(ticket) && nested::restore_pending_ticket(ticket).is_ok() {
             RestoreRetry::Restored
-        } else if nested::pending_ticket(ticket) {
+        } else if !crate::spawn_hosts::autonomous_continuation_parent_fenced(ticket)
+            && nested::pending_ticket(ticket)
+        {
             RestoreRetry::RefusedNoEffect
         } else {
             RestoreRetry::Uncertain
@@ -649,10 +681,11 @@ impl HostedPumpRestore {
         })
     }
 
-    /// Observe an exact, already-entered scheduler restore that its owner may retry.
-    /// A ServiceAwait still needs its service tail; channel authentication grants no effect.
+    /// Observe the exact already-entered scheduler restore retained by this physical owner.
+    /// An autonomous ServiceAwait names its independent chain; other service tails keep their
+    /// existing settlement path. This witness performs no retry.
     #[inline(never)]
-    pub(super) unsafe fn ready_scheduler_restore(&self) -> Option<(
+    pub(super) unsafe fn retained_scheduler_restore(&self) -> Option<(
         crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
         ChildWorkPhysicalIdentity,
     )> {
@@ -666,14 +699,28 @@ impl HostedPumpRestore {
             || runtime::dispatch(physical.route).ok() != Some(physical.dispatch)
             || runtime::current_reply(physical.route).ok() != Some(physical.reply_cap)
             || ticket.identity().dispatch() != physical.dispatch
-            // Only a ready restore is independently selected by the File root redrive. A held
-            // ServiceAwait still needs its existing service settlement and keeps the legacy path.
-            || !runtime::nested::restore_ready_ticket(ticket)
+            || crate::spawn_hosts::autonomous_continuation_parent_fenced(ticket)
+            || !(runtime::nested::restore_ready_ticket(ticket)
+                || crate::spawn_hosts::autonomous_continuation_parent_current(ticket))
             || !runtime::nested::ticket_matches_channel(ticket, physical.route, physical.reply_cap)
         {
             return None;
         }
         Some((ticket, physical))
+    }
+
+    /// A due autonomous dependency may be selected by its exact File owner, but the
+    /// actual restore is still refused until that child has shared retired.
+    #[inline(never)]
+    pub(super) unsafe fn ready_scheduler_restore(&self) -> Option<(
+        crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+        ChildWorkPhysicalIdentity,
+    )> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let (ticket, physical) = self.retained_scheduler_restore()?;
+        (runtime::nested::restore_ready_ticket(ticket)
+            || crate::spawn_hosts::autonomous_continuation_parent_due(ticket))
+            .then_some((ticket, physical))
     }
 
     /// A retained scheduler yield still owed root's scheduler service (#382 C'): its retry
@@ -704,7 +751,10 @@ impl HostedPumpRestore {
         matches!(self, Self::ParkedDispatchWait(pending) if !pending.ready())
             || matches!(self, Self::NestedAcknowledgedWait(pending) if pending.retryable && !pending.ready())
             || matches!(self, Self::ChildWorkPending(pending)
-                if pending.waiting_on_projection() || pending.waiting_on_execution())
+                if pending.waiting_on_projection() || pending.waiting_on_execution()
+                    || autonomous_parent_waiting(if pending.inner_restored { None } else { pending.inner_ticket }))
+            || matches!(self, Self::SchedulerYieldRetained(pending)
+                if autonomous_parent_waiting(pending.entered.step.parent()))
     }
 
     /// A typed service wait still owns its receive half. Projection and execution waits use
@@ -1574,6 +1624,32 @@ unsafe fn resume_scheduler_yield_with_page(
     if pending.origin == SchedulerYieldOrigin::PhysicalParkRetained {
         return HostedPumpRestore::SchedulerYieldRetained(pending);
     }
+    if let SchedulerYieldStep::Restore(ticket) = pending.entered.step {
+        if crate::spawn_hosts::autonomous_continuation_parent_fenced(ticket) {
+            pending.entered.step = SchedulerYieldStep::Quarantined(ticket);
+            return HostedPumpRestore::SchedulerYieldRetained(pending);
+        }
+        if crate::spawn_hosts::autonomous_continuation_parent_current(ticket) {
+            let route = ticket.identity().route();
+            if pending.entered.route != Some(route)
+                || runtime::channel_route(&pending.entered.channel).ok() != Some(Some(route))
+                || pending.dispatch != Some(ticket.identity().dispatch())
+                || pending.entered.channel.reply_cap != pending.entered.result.reply_cap
+                || !runtime::nested::ticket_matches_channel(ticket, route, pending.entered.result.reply_cap)
+            {
+                pending.entered.step = SchedulerYieldStep::Quarantined(ticket);
+                return HostedPumpRestore::SchedulerYieldRetained(pending);
+            }
+            if !redrive_autonomous_restore_dependency(ticket) {
+                if crate::spawn_hosts::autonomous_continuation_parent_fenced(ticket)
+                    || !runtime::nested::pending_ticket(ticket)
+                {
+                    pending.entered.step = SchedulerYieldStep::Quarantined(ticket);
+                }
+                return HostedPumpRestore::SchedulerYieldRetained(pending);
+            }
+        }
+    }
     // A post-receive turn may still own its own running lane: its next scheduler service
     // parks that lane before the receive. The old refused-service and nested-restore paths
     // have no such witness, and a foreign running lane always keeps this owner retained.
@@ -2108,14 +2184,22 @@ pub(super) unsafe fn retry_retained_add_device_restore(
             if retryable && key.scope() == ticket.identity() =>
         {
             trace_connect_retained_restore(0);
-            if runtime::nested::restore_pending_ticket(ticket).is_ok() {
+            // The retained result belongs to the completed child. Only its separately
+            // captured outer parent key names the held parent Reply.
+            let same_parent = !crate::spawn_hosts::autonomous_continuation_parent_current(ticket)
+                || runtime::nested::ticket_matches_channel(ticket, key.scope().route(), key.parent_reply());
+            if same_parent && redrive_autonomous_restore_dependency(ticket)
+                && runtime::nested::restore_pending_ticket(ticket).is_ok()
+            {
                 trace_connect_retained_restore(1);
                 HostedPumpRestore::Restored(result)
             } else {
                 trace_connect_retained_restore(2);
                 HostedPumpRestore::Retained {
                     result, key, ticket,
-                    retryable: runtime::nested::pending_ticket(ticket),
+                    retryable: same_parent
+                        && !crate::spawn_hosts::autonomous_continuation_parent_fenced(ticket)
+                        && runtime::nested::pending_ticket(ticket),
                 }
             }
         }
@@ -2339,6 +2423,21 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             trace_connect_child_restore(2, &pending);
             return HostedPumpRestore::ChildWorkPending(pending);
         };
+        if crate::spawn_hosts::autonomous_continuation_parent_fenced(ticket) {
+            pending.retryable = false;
+            return HostedPumpRestore::ChildWorkPending(pending);
+        }
+        if crate::spawn_hosts::autonomous_continuation_parent_current(ticket) {
+            if !runtime::nested::ticket_matches_channel(ticket, route, pending.result.reply_cap) {
+                pending.retryable = false;
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+            if !redrive_autonomous_restore_dependency(ticket) {
+                pending.retryable = !crate::spawn_hosts::autonomous_continuation_parent_fenced(ticket)
+                    && runtime::nested::pending_ticket(ticket);
+                return HostedPumpRestore::ChildWorkPending(pending);
+            }
+        }
         let restored = match pending.mode {
             PendingReceiveMode::ChildWork =>
                 runtime::nested::restore_child_work_parent(ticket).map(Some),

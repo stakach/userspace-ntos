@@ -46,6 +46,7 @@ static WAKE_CALLS: AtomicU64 = AtomicU64::new(0);
 static COMPLETE: AtomicBool = AtomicBool::new(true);
 static OWNS_VOLUME: AtomicBool = AtomicBool::new(false);
 static AUTONOMOUS_CALLS: AtomicU64 = AtomicU64::new(0);
+static AUTONOMOUS_RETAINED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) struct ParkedCallbackRootService {{
     pub(crate) scheduler_completed: bool,
@@ -97,10 +98,14 @@ fn trace_parked_callback_root_service(
 mod writable_fs {{ pub mod volume_owner {{
     pub fn owns_volume() -> bool {{ crate::OWNS_VOLUME.load(crate::Ordering::SeqCst) }}
 }} }}
+mod executive_ingress {{
+    pub enum AutonomousServiceProgress {{ Idle, Progressed, ParentRetained(u64) }}
+}}
 mod shared_ingress {{ pub mod owner {{ pub mod runtime {{
-    pub unsafe fn service_autonomous() -> Result<bool, ()> {{
+    pub unsafe fn service_autonomous() -> Result<crate::executive_ingress::AutonomousServiceProgress, ()> {{
+        use crate::executive_ingress::AutonomousServiceProgress as Progress;
         crate::AUTONOMOUS_CALLS.fetch_add(1, crate::Ordering::SeqCst);
-        Ok(false)
+        Ok(if crate::AUTONOMOUS_RETAINED.load(crate::Ordering::SeqCst) {{ Progress::ParentRetained(17) }} else {{ Progress::Idle }})
     }}
 }} }} }}
 
@@ -151,6 +156,16 @@ fn root_autonomous_service_respects_volume_ownership() {{
     OWNS_VOLUME.store(false, Ordering::SeqCst);
     unsafe {{ service_root_for_parked_callback(42, 7) }}.unwrap();
     assert_eq!(AUTONOMOUS_CALLS.load(Ordering::SeqCst), 1);
+}}
+
+#[test]
+fn retained_autonomous_child_does_not_report_callback_progress() {{
+    COMPLETE.store(true, Ordering::SeqCst);
+    DUE.store(false, Ordering::SeqCst);
+    AUTONOMOUS_RETAINED.store(true, Ordering::SeqCst);
+    OWNS_VOLUME.store(false, Ordering::SeqCst);
+    assert!(unsafe {{ service_root_for_parked_callback(42, 7) }}.is_err());
+    AUTONOMOUS_RETAINED.store(false, Ordering::SeqCst);
 }}
 "#
     );

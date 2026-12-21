@@ -44,6 +44,7 @@ fn actual_plain_file_restore_ready_now_after_service_settlement() {
         (NESTED, "pub(crate) unsafe fn finish_service_await("),
         (NESTED, "pub(crate) unsafe fn restore_pending_ticket("),
         (NESTED, "fn claim_refused("),
+        (SCHEDULER, "unsafe fn redrive_autonomous_restore_dependency("),
         (SCHEDULER, "unsafe fn retry_scheduler_yield_restore("),
     ] {
         fixture.push_str("\n");
@@ -56,7 +57,7 @@ fn actual_plain_file_restore_ready_now_after_service_settlement() {
         fixture.push('\n');
     }
     fixture.push_str("}\nimpl HostedPumpRestore {\n");
-    for signature in ["pub(super) fn child_work_identity(", "pub(super) unsafe fn ready_scheduler_restore("] {
+    for signature in ["pub(super) fn child_work_identity(", "pub(super) unsafe fn retained_scheduler_restore(", "pub(super) unsafe fn ready_scheduler_restore("] {
         fixture.push_str(&item(SCHEDULER, signature, "\n    }\n"));
         fixture.push('\n');
     }
@@ -146,6 +147,10 @@ fn parent(ticket:Ticket,phase:ParentPhase)->Parent{
 }
 fn handle(t:Ticket)->ParkedParentHandle{ParkedParentHandle{index:t.index,generation:t.generation,identity:t.identity}}
 mod spawn_hosts {
+    pub fn autonomous_continuation_parent_fenced(_: super::Ticket) -> bool { false }
+    pub fn autonomous_continuation_parent_current(_: super::Ticket) -> bool { false }
+    pub fn autonomous_continuation_parent_due(_: super::Ticket) -> bool { false }
+    pub fn redrive_autonomous_continuation(_: Option<super::Ticket>) -> bool { panic!("legacy wait cannot redrive an autonomous child") }
     pub mod shared_ingress {pub mod owner {pub mod runtime {
         use crate::{PumpChannel,AUTH_ROUTE,AUTH_DISPATCH,AUTH_REPLY,RUNNING_LANE};
         use std::sync::atomic::Ordering;

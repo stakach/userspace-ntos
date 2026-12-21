@@ -57,6 +57,16 @@ pub enum PeerRetirementError<E> {
     Invoke(E),
 }
 
+/// The exact transport-only dispatch excluded after an acknowledged autonomous Stop.
+/// This move-only proof keeps the quarantined dispatch drainable by its own owner.
+#[must_use = "retain through exact stopped autonomous transport cancellation"]
+#[derive(Debug)]
+pub struct StoppedAutonomousTransport {
+    route: PeerRoute,
+    dispatch: LaneDispatchIdentity,
+    reply_object: u64,
+}
+
 impl PeerInstallation {
     /// Block new route admission, without cancelling or dropping outstanding work. The adapter
     /// authenticates the live physical domain and retains all worker resources. This covers peers
@@ -128,7 +138,8 @@ impl PeerInstallation {
         {
             return Err(PeerRetirementError::WrongOwner);
         }
-        if lanes.running == Some(handle)
+        if self.stopped_autonomous_transport.is_some()
+            || lanes.running == Some(handle)
             || !matches!(
                 lane.phase,
                 crate::LanePhase::Staged | crate::LanePhase::Idle
@@ -225,6 +236,50 @@ impl PeerInstallation {
         lane.phase = LanePhase::Quarantined;
         lanes.set_running(None, RunningOp::QuarantineStoppedDispatch);
         Ok(())
+    }
+
+    /// Exclude the exact stopped dispatch of a previously started autonomous peer, retaining
+    /// a separate proof for its later transport-only cancellation. The native owner must have
+    /// authenticated the autonomous source and discharged any semantic owners outside the lane.
+    /// No terminal, suspension, external service token or bootstrap dispatch may be retained.
+    pub fn quarantine_stopped_autonomous_dispatch<C, R, T>(
+        &mut self,
+        peers: &PeerRegistry,
+        lanes: &mut ComponentSuspensionLanes<C, R, T>,
+        dispatch: LaneDispatchIdentity,
+        reply_object: u64,
+    ) -> Result<StoppedAutonomousTransport, PeerRetirementError<Infallible>> {
+        if !self.autonomous_started || self.stopped_autonomous_transport.is_some() {
+            return Err(PeerRetirementError::InvalidPhase);
+        }
+        let lane = lanes.lane(self.route.identity().lane)
+            .map_err(|error| PeerRetirementError::Lane(PeerLaneError::Lane(error)))?;
+        if lane.bootstrap_dispatch.is_some()
+            || lane.terminal.is_some()
+            || !lane.suspensions.is_empty()
+            || !lane.external_tokens.is_empty()
+        {
+            return Err(PeerRetirementError::NotDrained);
+        }
+        self.quarantine_stopped_dispatch(peers, lanes, dispatch, reply_object)?;
+        self.stopped_autonomous_transport = Some((dispatch, reply_object));
+        Ok(StoppedAutonomousTransport { route: self.route, dispatch, reply_object })
+    }
+
+    pub(crate) fn stopped_autonomous_selector(
+        &self,
+        transport: &StoppedAutonomousTransport,
+    ) -> Option<(LaneDispatchIdentity, u64)> {
+        let selector = (transport.dispatch, transport.reply_object);
+        (self.autonomous_started
+            && self.route == transport.route
+            && self.stopped_autonomous_transport == Some(selector))
+            .then_some(selector)
+    }
+
+    /// The receiver has completed the shared cancellation with the exact selector.
+    pub(crate) fn finish_stopped_autonomous_transport(&mut self) {
+        self.stopped_autonomous_transport = None;
     }
 
     /// The observational proof must establish all senders are stopped, queued arrivals and native

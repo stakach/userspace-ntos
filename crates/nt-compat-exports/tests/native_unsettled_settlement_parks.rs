@@ -133,8 +133,8 @@ fn a_deferred_receive_child_is_re_offered_by_the_very_next_receive() {
 #[test]
 fn autonomous_calls_stay_retained_while_a_settlement_owner_is_held() {
     let gate = EXECUTIVE_INGRESS
-        .find("if runtime::service_autonomous()")
-        .expect("autonomous servicing");
+        .find("match runtime::service_autonomous_at_root()")
+        .expect("ordinary autonomous servicing");
     let opened = EXECUTIVE_INGRESS[..gate]
         .rfind("if !runtime::receive_child_pending()")
         .unwrap();
@@ -143,6 +143,10 @@ fn autonomous_calls_stay_retained_while_a_settlement_owner_is_held() {
             .contains("crate::service_sec_image::held_settlement_owner().is_none()"),
         "a held CONNECT or File pump leaves autonomous servicing open"
     );
+    let legacy = EXECUTIVE_INGRESS[gate..].find("match runtime::service_autonomous()")
+        .expect("isolated servicing");
+    let receive = EXECUTIVE_INGRESS[gate..].find("runtime::trace_ifeo_root_receive();").unwrap();
+    assert!(legacy < receive, "isolated servicing remains within the same receive gate");
 }
 
 /// One item, from its doc comment and attributes to its closing brace.

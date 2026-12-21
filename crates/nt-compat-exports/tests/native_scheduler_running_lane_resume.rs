@@ -114,7 +114,14 @@ struct Channel { tcb: u64, pml4: u64, reply_cap: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PumpResult { scheduler_yielded: bool, reply_cap: u64, nested_restore_yield: Option<u64> }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum SchedulerYieldStep { Service, Receive, Restore, Quarantined }
+enum SchedulerYieldStep { Service, Receive, Restore(Ticket), Quarantined(Ticket) }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct Ticket;
+impl Ticket {
+    fn identity(self) -> Self { self }
+    fn route(self) -> Route { ROUTE }
+    fn dispatch(self) -> Dispatch { DISPATCH }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ReceiveResume { SchedulerService, NestedRestore }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -149,12 +156,21 @@ mod win32k_glue {
 }
 struct ComponentSchedulerScope;
 impl ComponentSchedulerScope { fn enter() -> Self { Self } }
+fn redrive_autonomous_restore_dependency(_: Ticket) -> bool { panic!("no autonomous chain in running-lane fixture") }
 fn retry_scheduler_yield_restore(step: SchedulerYieldStep) -> SchedulerYieldStep { step }
 
 mod spawn_hosts {
     use super::*;
+    pub fn autonomous_continuation_parent_fenced(_: Ticket) -> bool { false }
+    pub fn autonomous_continuation_parent_current(_: Ticket) -> bool { false }
     pub mod shared_ingress { pub mod owner { pub mod runtime {
         use super::super::super::super::*;
+        pub fn channel_route(_: &Channel) -> Result<Option<Route>, ()> { Ok(Some(ROUTE)) }
+        pub mod nested {
+            use super::*;
+            pub fn ticket_matches_channel(_: Ticket, _: Route, _: u64) -> bool { false }
+            pub fn pending_ticket(_: Ticket) -> bool { false }
+        }
         pub fn running_lane() -> Option<u64> {
             let lane = RUNNING.load(Ordering::SeqCst);
             (lane != 0).then_some(lane)

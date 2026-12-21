@@ -9248,6 +9248,14 @@ unsafe fn request_committed_report_poll_at_ordinary_receive() {
 unsafe fn prepare_service_receive(
     handler: &mut ExecNtHandler,
 ) -> bool {
+    // A timer only announces the retained retry. Its exact owner may enter retirement once
+    // the ordinary root scope is free, even if a parked turn already consumed the wake.
+    if crate::spawn_hosts::shared_ingress::owner::runtime::autonomous_retirement_due()
+        && crate::executive_ingress::ordinary_autonomous_retirement_scope()
+    {
+        let _message = crate::ipc_message::SavedMessageBuffer::capture();
+        let _ = crate::spawn_hosts::shared_ingress::owner::runtime::redrive_autonomous_retirements();
+    }
     loop {
         match component_resume::prepare_receive(handler) {
             component_resume::ReceivePreparation::Ready => {
@@ -13181,18 +13189,7 @@ pub(crate) unsafe fn service_sec_image(
     };
     #[cfg(feature = "mup-provider-kernel-only")]
     print_str(b"[mup-provider-gate] SMSS remains suspended during native driver proof\n");
-    // Fix (B): the INITIAL recv also binds REPLY_MAIN (r12) so the first caller's Call is captured
-    // as a reply cap, matching every reply_recv_badge recv in the loop body.
-    // The first blocking ingress rechecks retained work like every later one. This barrier
-    // only programs wake demand; provider execution stays at the outer loop top.
     SERVICE_FAULT_EP.store(fault_ep, Ordering::Release);
-    let msg = {
-        assert!(prepare_service_receive(&mut nt_handler),
-            "initial root receive lost its physical timer owner");
-        let (badge, mi, m0, m1, m2, m3) =
-            recv_full_r12(fault_ep, REPLY_MAIN_SLOT.load(Ordering::Relaxed));
-        Message { badge, mi, m0, m1, m2, m3 }
-    };
     // ★★ PARK + QUIESCE CONTRACT — see docs/n-threads-multiplex.md §1a for the authoritative catalog
     // of every park site + the quiesce predicate. Load-bearing: moving a park's location/condition or
     // changing the quiesce logic can hang the boot (never quiesce) or quiesce EARLY (miss specs / skip
@@ -13267,13 +13264,14 @@ pub(crate) unsafe fn service_sec_image(
     let mut lp = LoopState {
         exit: LoopExit::new(),
         parks: Parks { crash_parked, crash_logged: 0, wait_parked: 0 },
-        msg,
+        msg: Message { badge: 0, mi: 0, m0: 0, m1: 0, m2: 0, m3: 0 },
         ingress: Ingress {
             fault_ep, receive_boundary: None,
             receive_restore_step: None,
             receive_page_progress: nt_user_host::receive_page_progress::ReceivePageProgressGate::new(),
             receive_page_holder_ingress: nt_user_host::receive_page_progress::ReceivePageHolderIngressGate::new(),
             pending_page_busy: None,
+            autonomous_root_continuation: None,
             parked_turns: ParkedTurns::new(executor::ParkedTurnPublisher::for_root(
                 &require_root(b"service-loop"),
             )),
@@ -13323,7 +13321,26 @@ pub(crate) unsafe fn service_sec_image(
             alpc_create_ingress_trace: AtomicU64::new(0),
         },
     };
-    while loop_body::turn(&mut lp).is_continue() {}
+    // Bind the first caller's Reply and retain any continuation through the same
+    // preparation and settlement gate used by the subsequent service receives.
+    let first_ready = match loop_receive::receive(
+        &mut lp.ingress, &mut *lp.handler, &mut lp.exit, fault_ep,
+        || REPLY_MAIN_SLOT.load(Ordering::Relaxed),
+    ) {
+        ControlFlow::Continue(received) => {
+            (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
+            true
+        }
+        ControlFlow::Break(Turn::Rescan) => {
+            lp.ingress.parked_turns.begin_rescan();
+            true
+        }
+        ControlFlow::Break(Turn::Next) => true,
+        ControlFlow::Break(Turn::Exit) => false,
+    };
+    if first_ready {
+        while loop_body::turn(&mut lp).is_continue() {}
+    }
     Ok(post_loop::report(&mut lp, csrss_pi))
 }
 
@@ -16432,10 +16449,13 @@ pub(crate) unsafe fn root_progress_pass() -> Result<(), RootPassError> {
     if ingress::resume_acknowledged_retained_services().map_err(|_| RootPassError::Transport)? {
         return Ok(());
     }
-    if !crate::writable_fs::volume_owner::owns_volume()
-        && ingress::service_autonomous().map_err(|_| RootPassError::Transport)?
-    {
-        return Ok(());
+    if !crate::writable_fs::volume_owner::owns_volume() {
+        use crate::executive_ingress::AutonomousServiceProgress as Progress;
+        match ingress::service_autonomous().map_err(|_| RootPassError::Transport)? {
+            Progress::Progressed => return Ok(()),
+            Progress::Idle => {}
+            _ => return Err(RootPassError::Transport),
+        }
     }
     let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
     let _ = crate::native_driver_wall_transfer::redrive(&mut *handler);

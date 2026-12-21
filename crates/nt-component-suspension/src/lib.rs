@@ -89,7 +89,7 @@ mod receive_probe;
 pub mod peer_registry;
 mod lane_peer;
 mod peer_installation;
-pub use peer_installation::{PeerAdmissionFence, PeerCapabilityDestination, PeerSpaceBinding, PeerInstallation, PeerInstallationError, PeerInstallationPhase, PeerStartupError, PeerRetirementEffect, PeerRetirementError, PeerRetirementPhase};
+pub use peer_installation::{PeerAdmissionFence, PeerCapabilityDestination, PeerSpaceBinding, PeerInstallation, PeerInstallationError, PeerInstallationPhase, PeerStartupError, PeerRetirementEffect, PeerRetirementError, PeerRetirementPhase, StoppedAutonomousTransport};
 mod retained_ingress;
 mod retained_dispatch;
 mod retained_child_dispatch;
