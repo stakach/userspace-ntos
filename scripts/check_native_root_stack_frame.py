@@ -70,6 +70,8 @@ TOP_FRAMES_SUM_BYTES = MEASURED_TOP_FRAMES_SUM_BYTES + TOP_FRAMES_SUM_MARGIN_BYT
 SERVICE_LOOP_FRAME_BYTES = 64 * 1024
 SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::service_sec_image::component_resume::maintenance::run_root_maintenance",
+    "ntos_executive::service_sec_image::component_resume::maintenance::resume_gui_capture",
+    "ntos_executive::service_sec_image::component_resume::maintenance::resume_gui_reply",
     "ntos_executive::service_sec_image::component_terminal::drain_for",
     "ntos_executive::service_sec_image::component_resume::execute::run_receive",
     "ntos_executive::service_sec_image::component_resume::execute::finish_hosted_resume",
