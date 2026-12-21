@@ -439,10 +439,11 @@ impl<L: Copy> ProviderDispatcherWaitArbiter<L> {
         self.waiters
             .iter()
             .enumerate()
+            .filter(|(_, waiter)| waiter.objects.contains(&object))
             .filter_map(|(slot, waiter)| {
                 let selected = Self::ready_selection(backend, waiter.wait_type, &waiter.leases)?;
                 let consumes = match waiter.wait_type {
-                    ProviderWaitType::All => waiter.objects.contains(&object),
+                    ProviderWaitType::All => true,
                     ProviderWaitType::Any => waiter.objects[selected] == object,
                 };
                 consumes.then_some((slot, selected, waiter.admission_sequence))
@@ -741,6 +742,7 @@ mod tests {
         leases: BTreeMap<u64, (u64, u64)>,
         next_lease: u64,
         fail_object: Option<(u64, u64)>,
+        readiness_probes: core::cell::Cell<usize>,
     }
 
     impl Backend {
@@ -798,6 +800,7 @@ mod tests {
         }
 
         fn dispatcher_is_ready(&self, lease: Self::Lease) -> bool {
+            self.readiness_probes.set(self.readiness_probes.get() + 1);
             self.events[&self.leases[&lease]].signaled
         }
 
@@ -1623,6 +1626,33 @@ mod tests {
             arbiter.admit(backend, &wait, identity, sequence, now(0, 0)),
             Ok(ProviderDispatcherWaitAdmission::Parked { wait_id: sequence })
         );
+    }
+
+    #[test]
+    fn targeted_event_consumer_does_not_probe_unrelated_objects_or_generations() {
+        let mut backend = Backend::default();
+        let target = event(1);
+        let replacement = ProviderWaitObject::new(ProviderWaitObjectType::Event, 1, 2);
+        let mut arbiter = ProviderDispatcherWaitArbiter::new();
+        for id in 2..=33 {
+            let unrelated = event(id);
+            backend.insert(owner(1), unrelated, false, false);
+            park(&mut arbiter, &mut backend, id, ProviderWaitType::Any, &[unrelated]);
+            backend.set(unrelated);
+        }
+        backend.insert(owner(1), replacement, false, false);
+        park(&mut arbiter, &mut backend, 34, ProviderWaitType::Any, &[replacement]);
+        backend.set(replacement);
+        backend.insert(owner(1), target, false, false);
+        park(&mut arbiter, &mut backend, 35, ProviderWaitType::Any, &[target]);
+        backend.set(target);
+        backend.readiness_probes.set(0);
+        let leases = backend.lease_count();
+        assert_eq!(arbiter.oldest_event_consumer_sequence(&backend, target), Some(35));
+        assert_eq!(backend.lease_count(), leases);
+        assert!(backend.events[&(1, 2)].signaled);
+        assert_eq!(backend.readiness_probes.get(), 1,
+            "only the exact potentially consuming row requires a readiness probe");
     }
 
     #[test]

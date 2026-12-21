@@ -20629,19 +20629,12 @@ fn object_waiter_oldest_event_consumer_sequence(
 ) -> Option<u64> {
     let target = WaitObject::dispatcher(event_index);
     let mut sequence = 0;
-    while let Some((_, record)) = object_waiter_next_after_sequence(sequence) {
+    while let Some((_, record)) = object_waiter_next_event_candidate_after_sequence(sequence, target) {
         sequence = record.sequence;
         let Some((selected_slot, _)) = object_waiter_ready_selection(handler, record) else {
             continue;
         };
-        let consumes_target = if record.wait_all {
-            record.objects[..record.count as usize]
-                .iter()
-                .any(|object| object.raw() == target.raw())
-        } else {
-            record.objects[selected_slot].raw() == target.raw()
-        };
-        if consumes_target {
+        if record.wait_all || record.objects[selected_slot] == target {
             return Some(record.sequence);
         }
     }
