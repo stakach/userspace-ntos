@@ -2445,6 +2445,20 @@ pub(crate) unsafe fn defer_reply_until_ticket_restored(
     print_str(b"[deferred-reply] reply waits for its parent restore\n");
 }
 
+/// Only an exact prepared generation authorizes the create Reply. A known failure may
+/// leave the pump only after its invisible bound owner has actually been withdrawn.
+fn system_thread_create_reply_ready(
+    status: i32, handle: u64, selector: u64, origin_epoch: u64,
+    prepared: Result<Option<(u64, u64, u64)>, ()>,
+) -> bool {
+    if status == 0 {
+        handle != 0 && selector != 0 && origin_epoch != 0
+            && prepared == Ok(Some((handle, selector, origin_epoch)))
+    } else {
+        status < 0 && [handle, selector, origin_epoch] == [0; 3] && prepared == Ok(None)
+    }
+}
+
 unsafe fn pump_reply_recv4_traced(
     ch: &PumpChannel,
     reply_cap: u64,
@@ -5454,14 +5468,42 @@ unsafe fn component_pump_loop(
                 })
                 .and_then(|received| received.word(5))
                 .and_then(|access| u32::try_from(access).ok());
-            let (status, handle) = match desired_access {
+            let (status, handle, selector, origin_epoch) = match desired_access {
                 Some(access) => crate::driver_launch::service_hosted_driver_ps_create_system_thread(
                     ch, msg.m0, msg.m1, msg.m2, msg.m3, msg.m4, access, msg.badge, *reply_cap,
                 ),
-                None => (nt_status::NtStatus::INVALID_PARAMETER.raw(), 0),
+                None => (nt_status::NtStatus::INVALID_PARAMETER.raw(), 0, 0, 0),
+            };
+            if !system_thread_create_reply_ready(status, handle, selector, origin_epoch,
+                crate::driver_launch::prepared_system_thread_reply_at(ch, *reply_cap))
+            {
+                outcome.wall(msg);
+                break;
+            }
+            msg = pump_reply_recv4_traced(
+                ch, *reply_cap, 4, status as u32 as u64, handle, selector, origin_epoch,
+                None, true, None, None,
+            );
+            continue;
+        } else if label == crate::driver_launch::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL
+            && ch.caps.kind == ReqKind::Irp
+        {
+            let valid = msg.received.as_ref().is_some_and(|received|
+                received.info() == msg.mi && received.badge() == msg.badge
+                    && msg.mi == ((label << 12) | 4) && received.message_len() == Some(4));
+            let publication = if valid {
+                crate::driver_launch::service_hosted_driver_ps_publish_system_thread_handle(
+                    ch, msg.m0, msg.m1, msg.m2, msg.m3, msg.badge, *reply_cap,
+                )
+            } else { None };
+            let Some((status, r1, r2, r3)) = publication else {
+                // The exact publication owner is retained. No canonical success or failure
+                // may be fabricated for a malformed/uncertain acknowledgement.
+                outcome.wall(msg);
+                break;
             };
             msg = pump_reply_recv4_traced(
-                ch, *reply_cap, 2, status as u32 as u64, handle, 0, 0, None, true, None, None,
+                ch, *reply_cap, 4, status as u32 as u64, r1, r2, r3, None, false, None, None,
             );
             continue;
         } else if label == crate::driver_launch::FSD_SERVICE_PS_GET_CURRENT_THREAD_ID_LABEL

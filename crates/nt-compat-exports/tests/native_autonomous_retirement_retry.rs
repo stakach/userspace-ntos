@@ -60,6 +60,7 @@ static mut FAIL_QUERY: bool = false;
 static mut FAIL_HEAP: bool = false;
 static mut STOP_EFFECTS: usize = 0;
 static mut RETRY_CALLS: usize = 0;
+static mut RETIRED_PUBLICATION_SOURCES: Vec<(PeerRoute, PhysicalSource)> = Vec::new();
 static NOW: AtomicU64 = AtomicU64::new(0);
 
 unsafe fn owner() -> &'static mut Owner { OWNER.as_mut().unwrap() }
@@ -171,6 +172,11 @@ mod driver_launch {
         Some(retirement::retire(key.route).is_ok())
     }
     pub mod driver_registry_handles { pub fn retire_confirmed_dispatches(_: super::PeerRoute) {} }
+    pub unsafe fn retire_confirmed_system_thread_publications(route: PeerRoute, physical: PhysicalSource) {
+        assert!(SOURCE_FINISHED && !FAIL_HEAP);
+        assert!(NATIVE_PEERS.iter().any(|peer| peer.route == Some(route) && peer.physical == physical));
+        RETIRED_PUBLICATION_SOURCES.push((route, physical));
+    }
 }
 
 unsafe fn scenario(endpoint: u64, executor: u64) -> (PeerRoute, PhysicalSource) {
@@ -203,7 +209,7 @@ unsafe fn scenario(endpoint: u64, executor: u64) -> (PeerRoute, PhysicalSource) 
     NATIVE_PEERS = vec![NativePeer { route: Some(route), physical: source, quarantined: false,
         source: executor, verify: |_| true }];
     SOURCE_FINISHED = false; FINISHED_SOURCE = None; FAIL_QUERY = false; FAIL_HEAP = false; nested::reset();
-    STOP_EFFECTS = 0; RETRY_CALLS = 0; NOW.store(0, Ordering::Relaxed);
+    STOP_EFFECTS = 0; RETRY_CALLS = 0; RETIRED_PUBLICATION_SOURCES.clear(); NOW.store(0, Ordering::Relaxed);
     (route, source)
 }
 
@@ -251,6 +257,7 @@ unsafe fn held_retry_never_becomes_ordinary_root_work() {
     retirement::note_autonomous_service_cancelled(child, 10);
     FAIL_QUERY = true;
     assert_eq!(retirement::retire_held_autonomous_transport(key), Err(Error::Retirement));
+    assert!(RETIRED_PUBLICATION_SOURCES.is_empty());
     assert!(retirement::contain_held_autonomous_retirement(key, ticket));
     assert!(nested::held_autonomous_parent(ticket));
     assert_eq!(lanes().phase(dispatch.lane()), Ok(LanePhase::Quarantined));
@@ -269,6 +276,7 @@ unsafe fn held_retry_never_becomes_ordinary_root_work() {
     assert_eq!(retirement::retire(child), Err(Error::Retirement));
     FAIL_QUERY = false;
     assert_eq!(retirement::retire_held_autonomous_transport(key), Ok(()));
+    assert_eq!(RETIRED_PUBLICATION_SOURCES.as_slice(), &[(child, source)]);
     assert!(!retirement::finish_held_autonomous_retry(key, ticket, Some(true)));
     assert_eq!((STOP_EFFECTS, RETRY_CALLS), (1, 0));
     assert!(nested::held_autonomous_parent(ticket), "transport retirement does not restore the parent");
@@ -291,6 +299,7 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         retirement::note_autonomous_service_cancelled(route, construction);
         FAIL_QUERY = true;
         assert_eq!(retirement::retire(route), Err(Error::Retirement));
+        assert!(RETIRED_PUBLICATION_SOURCES.is_empty());
         assert!(retirement::contain_root_autonomous_retirement(key));
         assert_eq!(lanes().phase(dispatch.lane()), Ok(LanePhase::Quarantined));
         assert_eq!(owner().receiver.as_ref().unwrap().stored_reply_acknowledged(route, dispatch, reply), Ok(false));
@@ -317,6 +326,9 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         assert_eq!((STOP_EFFECTS, RETRY_CALLS), (1, 2));
         assert!(SOURCE_FINISHED);
         assert!(owner().installations.is_empty());
+        assert_eq!(RETIRED_PUBLICATION_SOURCES.as_slice(), &[(route, source)]);
+        assert_eq!(retirement::retire(route), Ok(()));
+        assert_eq!(RETIRED_PUBLICATION_SOURCES.as_slice(), &[(route, source)]);
         assert_eq!(retirement::autonomous_retirement_next_deadline(), None);
         assert!(!retirement::autonomous_retirement_due());
 
@@ -328,6 +340,7 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         retirement::note_autonomous_service_cancelled(route, 9);
         FAIL_HEAP = true;
         assert_eq!(retirement::retire(route), Err(Error::Source));
+        assert!(RETIRED_PUBLICATION_SOURCES.is_empty());
         assert!(retirement::contain_root_autonomous_retirement(key));
         assert!(SOURCE_FINISHED);
         assert_eq!(retirement::autonomous_retirement_next_deadline(), None);

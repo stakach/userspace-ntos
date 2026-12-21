@@ -318,6 +318,21 @@ impl<M> IngressReceiver<M> {
         Ok(call.is_acknowledged())
     }
 
+    /// An admitted Call whose Reply has not been attempted or has a certified no-effect
+    /// observation is distinct from an indeterminate Reply. Authentication grants no replay.
+    pub fn stored_reply_admitted_held(
+        &self,
+        route: PeerRoute,
+        dispatch: crate::LaneDispatchIdentity,
+        reply: u64,
+    ) -> Result<bool, RetainedWorkError> {
+        let call = self.store.stored_reply(route, reply)?;
+        if call.admitted != Some(dispatch) {
+            return Err(RetainedWorkError::WrongOwner);
+        }
+        Ok(call.is_admitted_held())
+    }
+
     /// Held arrivals only; acknowledged or already admitted Calls are not dispatch candidates.
     pub fn next_unadmitted(&self, route: PeerRoute) -> Option<(u64, &M)> {
         self.store

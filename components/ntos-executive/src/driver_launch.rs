@@ -1737,6 +1737,7 @@ const PROVIDER_CALLBACK_STACK_QWORDS: usize = SH_PROVIDER_EXPORT_STACK_QWORDS as
 /// Distinct from the small fault labels (VMFault=6, …), so the executive tells them apart.
 pub const FSD_DISPATCH_LABEL: u64 = 0x771;
 pub const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL: u64 = 0x772;
+pub const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL: u64 = 0x7F3;
 pub const FSD_SERVICE_KE_WAIT_SINGLE_LABEL: u64 = 0x773;
 pub const FSD_SERVICE_KE_SET_EVENT_LABEL: u64 = 0x774;
 pub const FSD_SERVICE_KE_RELEASE_SEMAPHORE_LABEL: u64 = 0x775;
@@ -20279,6 +20280,40 @@ extern "win64" fn s_ps_get_current_thread_teb() -> u64 {
     current_ps_value(5)
 }
 
+/// A malformed or uncertain system-thread publication cannot safely return to its caller.
+/// Use the existing provider PARK Call, which retains the exact lane's Reply at root.
+#[track_caller]
+unsafe fn park_system_thread_output_uncertain() -> ! {
+    let site = core::panic::Location::caller();
+    let file = site.file().bytes().fold(0xcbf2_9ce4_8422_2325u64, |hash, byte|
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    loop {
+        call_on4_raw(nt_kernel_exec::provider_park::PARK_MESSAGE_INFO,
+            u64::from(site.line()), file, 0, 0);
+    }
+}
+
+/// Only the canonical follow-up status acknowledges the exact provider copyout. A malformed
+/// reply may have entered publication: retain the caller lane and its output, never replay.
+unsafe fn acknowledge_system_thread_handle_output(
+    handle_out: u64, handle: u64, selector: u64, origin_epoch: u64,
+) -> i32 {
+    let (info, status, r1, r2, r3) = call_on4_raw(
+        (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL << 12) | 4,
+        handle, selector, origin_epoch, 0,
+    );
+    if info != 4 || status > u64::from(u32::MAX) || [r1, r2, r3] != [0; 3] {
+        park_system_thread_output_uncertain();
+    }
+    let status = status as u32 as i32;
+    if status == STATUS_SUCCESS { return status; }
+    if status >= 0 { park_system_thread_output_uncertain(); }
+    // The exact root owner has acknowledged an understood abort. Only then is clearing the
+    // copied output safe; a malformed or uncertain publication must preserve it.
+    write_unaligned(handle_out as *mut u64, 0);
+    status
+}
+
 /// `NTSTATUS PsCreateSystemThread(...)`.
 extern "win64" fn s_ps_create_system_thread(
     handle_out: u64,
@@ -20289,11 +20324,9 @@ extern "win64" fn s_ps_create_system_thread(
     start_routine: u64,
     start_context: u64,
 ) -> i32 {
-    if handle_out == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    let (_label, status, handle, _, _) = unsafe {
-        call_on6(
+    if handle_out == 0 { return STATUS_INVALID_PARAMETER; }
+    let (info, status, handle, selector, origin_epoch) = unsafe {
+        call_on6_raw(
             (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 6,
             start_routine,
             start_context,
@@ -20304,13 +20337,25 @@ extern "win64" fn s_ps_create_system_thread(
         )
     };
     unsafe {
-        if status as i32 == STATUS_SUCCESS {
-            write_unaligned(handle_out as *mut u64, handle);
-        } else {
-            write_unaligned(handle_out as *mut u64, 0);
+        if info != 4 || status > u64::from(u32::MAX) {
+            park_system_thread_output_uncertain();
         }
+        let status = status as u32 as i32;
+        if status != STATUS_SUCCESS {
+            if status >= 0 || [handle, selector, origin_epoch] != [0; 3] {
+                park_system_thread_output_uncertain();
+            }
+            write_unaligned(handle_out as *mut u64, 0);
+            return status;
+        }
+        if handle == 0 || selector == 0 || origin_epoch == 0 {
+            park_system_thread_output_uncertain();
+        }
+        // A successful first Reply only prepared an opaque, still-invisible handle. Copy the
+        // value to the provider's output before the exact publication request.
+        write_unaligned(handle_out as *mut u64, handle);
+        acknowledge_system_thread_handle_output(handle_out, handle, selector, origin_epoch)
     }
-    status as u32 as i32
 }
 
 /// `VOID PsTerminateSystemThread(NTSTATUS)`.
@@ -42096,7 +42141,7 @@ pub(crate) unsafe fn call_on5_raw(
 
 /// Use the same stack-specific message bank as the five-word call.
 #[inline(never)]
-unsafe fn call_on6(
+unsafe fn call_on6_raw(
     msginfo: u64,
     arg0: u64,
     arg1: u64,
@@ -42108,8 +42153,7 @@ unsafe fn call_on6(
     let ipc_buffer_va = component_call_ipc_buffer();
     core::ptr::write_volatile((ipc_buffer_va + 8 + 4 * 8) as *mut u64, arg4);
     core::ptr::write_volatile((ipc_buffer_va + 8 + 5 * 8) as *mut u64, arg5);
-    let (reply_info, m0, m1, m2, m3) = call_on4_raw(msginfo, arg0, arg1, arg2, arg3);
-    (reply_info >> 12, m0, m1, m2, m3)
+    call_on4_raw(msginfo, arg0, arg1, arg2, arg3)
 }
 
 #[inline(always)]
@@ -76396,6 +76440,128 @@ unsafe fn retry_exited_hosted_system_thread_after_publication(instance: usize, h
     }
 }
 
+/// Authenticate the actual current admitted Call, including its physical source and
+/// creator. The IPC message is the receiver-owned snapshot.
+unsafe fn capture_system_thread_publication_call(
+    ch: &crate::spawn_hosts::PumpChannel,
+    caller_badge: u64,
+    reply: u64,
+    info: u64,
+    expected_words: Option<&[u64]>,
+    acknowledged: bool,
+) -> Result<(usize, DriverInstance, hosted_thread_resources::SystemThreadHandlePublicationOrigin), u32> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let (instance, inst) = instance_for_pump_channel(ch, reply)
+        .ok_or(STATUS_INVALID_PARAMETER as u32)?;
+    let caller = hosted_driver_caller(instance, inst, caller_badge)
+        .ok_or(STATUS_INVALID_HANDLE as u32)?;
+    let route = runtime::channel_route(ch).ok().flatten().ok_or(STATUS_INVALID_HANDLE as u32)?;
+    let source = runtime::physical_source(route).map_err(|_| STATUS_INVALID_HANDLE as u32)?;
+    let dispatch = runtime::dispatch(route).map_err(|_| STATUS_INVALID_HANDLE as u32)?;
+    if caller.route != route || route.badge() != caller_badge || source.tcb != ch.tcb
+        || source.pml4 != ch.pml4 || dispatch.lane() != route.identity().lane
+        || runtime::stored_reply_acknowledged(route, dispatch, reply).ok() != Some(acknowledged)
+    {
+        return Err(STATUS_INVALID_HANDLE as u32);
+    }
+    let message = runtime::stored_current_message(route).map_err(|_| STATUS_INVALID_HANDLE as u32)?;
+    if message.badge() != caller_badge || message.info() != info
+        || expected_words.is_some_and(|words| message.message_len() != Some(words.len())
+            || words.iter().enumerate().any(|(index, word)| message.word(index) != Some(*word)))
+    {
+        return Err(STATUS_INVALID_PARAMETER as u32);
+    }
+    let creator = crate::provider_registry_caller::resolve(ch)?;
+    Ok((instance, inst, hosted_thread_resources::SystemThreadHandlePublicationOrigin {
+        creator, route, source, dispatch, reply,
+    }))
+}
+
+/// A second semantic invocation of a still-owned create Call cannot prepare another worker.
+unsafe fn capture_new_system_thread_create_call(
+    ch: &crate::spawn_hosts::PumpChannel, caller_badge: u64, reply: u64, words: &[u64; 6],
+) -> Result<(usize, DriverInstance, hosted_thread_resources::SystemThreadHandlePublicationOrigin), u32> {
+    let captured = capture_system_thread_publication_call(ch, caller_badge, reply,
+        (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 6, Some(words), false)?;
+    // A previously prepared response may be retained before its physical send. The
+    // pump fences a conflicting success/failure envelope for that same Call.
+    if !matches!(hosted_thread_resources::prepared_reply_for(captured.2.route, captured.2.reply), Ok(None)) {
+        return Err(STATUS_INVALID_HANDLE as u32);
+    }
+    Ok(captured)
+}
+
+/// Select only an unacknowledged exact prepared-create Reply for the shared pump.
+/// Unrelated Replies must not infer publication authority from numeric words.
+pub(crate) unsafe fn prepared_system_thread_reply_at(
+    ch: &crate::spawn_hosts::PumpChannel, reply: u64,
+) -> Result<Option<(u64, u64, u64)>, ()> {
+    let Some(route) = ch.ingress_route else { return Ok(None); };
+    let Some((origin, value, selector)) = hosted_thread_resources::prepared_reply_for(route, reply)?
+        else { return Ok(None); };
+    let (_, _, current) = capture_system_thread_publication_call(ch, route.badge(), reply,
+        (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 6, None, false).map_err(|_| ())?;
+    if current != origin { return Err(()); }
+    Ok(Some((value, selector, origin.dispatch.epoch())))
+}
+
+/// Called only immediately after a positively acknowledged native create Reply, while the
+/// same stored Call and exact admitted dispatch still own its original response.
+pub(crate) unsafe fn acknowledge_prepared_system_thread_reply(
+    ch: &crate::spawn_hosts::PumpChannel, reply: u64, value: u64, selector: u64, origin_epoch: u64,
+) -> bool {
+    let Some(route) = ch.ingress_route else { return false; };
+    let Ok((_, _, origin)) = capture_system_thread_publication_call(ch, route.badge(), reply,
+        (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 6, None, true)
+        else { return false; };
+    origin.dispatch.epoch() == origin_epoch
+        && hosted_thread_resources::acknowledge_prepared_reply(origin, value, selector)
+}
+
+/// A provider can acknowledge copyout only through a fresh admitted Call. A definitive
+/// refusal means that the exact bound generation has already been withdrawn; uncertainty
+/// leaves its publication owner intact and grants no status Reply.
+pub(crate) fn service_hosted_driver_ps_publish_system_thread_handle(
+    ch: &crate::spawn_hosts::PumpChannel,
+    value: u64, selector: u64, origin_epoch: u64, op: u64,
+    caller_badge: u64, active_reply_cap: u64,
+) -> Option<(i32, u64, u64, u64)> {
+    use hosted_thread_resources::PublicHandlePublicationResult as Result;
+    if value == 0 || selector == 0 || origin_epoch == 0 || op != 0 { return None; }
+    let (_, _, current) = unsafe {
+        capture_system_thread_publication_call(ch, caller_badge, active_reply_cap,
+            (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL << 12) | 4,
+            Some(&[value, selector, origin_epoch, op]), false)
+    }.ok()?;
+    match unsafe { hosted_thread_resources::finish_public_handle_publication(current, value, selector, origin_epoch) } {
+        Result::Published { instance, handle } => {
+            unsafe { retry_exited_hosted_system_thread_after_publication(instance, handle); }
+            static RECEIPTS: AtomicU64 = AtomicU64::new(0);
+            if RECEIPTS.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::serial_records::print_exact_line(format_args!(
+                    "[driver-thread-publication] route={} epoch={} origin={} reply={} selector={} value=0x{:x} worker={} committed=1",
+                    current.route.badge(), current.dispatch.epoch(), origin_epoch, current.reply,
+                    selector, value, handle,
+                ));
+            }
+            Some((STATUS_SUCCESS, 0, 0, 0))
+        }
+        Result::Refused { status, instance, handle } => {
+            unsafe { retry_exited_hosted_system_thread_after_publication(instance, handle); }
+            Some((status as i32, 0, 0, 0))
+        }
+        Result::Uncertain => None,
+    }
+}
+
+/// Confirmed source retirement is independent of the newly created worker's lifetime.
+pub(crate) unsafe fn retire_confirmed_system_thread_publications(
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    physical: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource,
+) {
+    hosted_thread_resources::retire_confirmed_publications(route, physical);
+}
+
 pub(crate) fn service_hosted_driver_ps_create_system_thread(
     ch: &crate::spawn_hosts::PumpChannel,
     start_routine: u64,
@@ -76406,30 +76572,27 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
     desired_access: u32,
     caller_badge: u64,
     active_reply_cap: u64,
-) -> (i32, u64) {
+) -> (i32, u64, u64, u64) {
     let request = HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REQUESTS.fetch_add(1, Ordering::Relaxed) + 1;
-    let Some((instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
-        HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        return (STATUS_INVALID_PARAMETER, 0);
-    };
-    if hosted_driver_caller(instance, inst, caller_badge).is_none() {
-        HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        return (STATUS_INVALID_HANDLE, 0);
-    }
-    let creator = match unsafe { crate::provider_registry_caller::resolve(ch) } {
-        Ok(caller) => caller,
+    let (instance, inst, origin) = match unsafe {
+        capture_new_system_thread_create_call(ch, caller_badge, active_reply_cap,
+            &[start_routine, start_context, object_attributes, process_handle,
+                client_id, u64::from(desired_access)])
+    } {
+        Ok(captured) => captured,
         Err(status) => {
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-            return (status as i32, 0);
+            return (status as i32, 0, 0, 0);
         }
     };
+    let creator = origin.creator;
     let Some(domain) = instance_domain_identity(inst) else {
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        return (STATUS_INVALID_HANDLE, 0);
+        return (STATUS_INVALID_HANDLE, 0, 0, 0);
     };
     if start_routine == 0 {
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        return (STATUS_INVALID_PARAMETER, 0);
+        return (STATUS_INVALID_PARAMETER, 0, 0, 0);
     }
     if object_attributes != 0 || process_handle != 0 || client_id != 0 {
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
@@ -76447,7 +76610,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
             print_hex(client_id as u32);
             print_str(b"\n");
         }
-        return (STATUS_NOT_IMPLEMENTED, 0);
+        return (STATUS_NOT_IMPLEMENTED, 0, 0, 0);
     }
 
     // The new Thread's descriptor is assigned separately from the target System
@@ -76462,7 +76625,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         Ok(granted_access) => granted_access,
         Err(status) => {
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-            return (status as i32, 0);
+            return (status as i32, 0, 0, 0);
         }
     };
 
@@ -76470,21 +76633,21 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         let _durable = crate::allocator::enter_durable();
         if hosted_driver_thread_runtimes_mut().try_reserve(1).is_err() {
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-            return (STATUS_INSUFFICIENT_RESOURCES, 0);
+            return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
         }
         let Some(table) = hosted_driver_thread_table_mut(instance) else {
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-            return (STATUS_INSUFFICIENT_RESOURCES, 0);
+            return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
         };
         let Some(component_slot) = allocate_hosted_driver_component_slot(instance) else {
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-            return (STATUS_INSUFFICIENT_RESOURCES, 0);
+            return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
         };
         let handle = match table.create(start_routine, start_context) {
             Ok(handle) => handle,
             Err(error) => {
                 HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-                return (hosted_driver_thread_error_status(error), 0);
+                return (hosted_driver_thread_error_status(error), 0, 0, 0);
             }
         };
         (component_slot, handle)
@@ -76508,7 +76671,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         }
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
         HOSTED_DRIVER_SYSTEM_THREAD_SPAWN_FAILURES.fetch_add(1, Ordering::Relaxed);
-        return (STATUS_INSUFFICIENT_RESOURCES, 0);
+        return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
     };
 
     let attach = unsafe {
@@ -76523,7 +76686,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
             }
         }
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        return (hosted_driver_thread_error_status(error), 0);
+        return (hosted_driver_thread_error_status(error), 0, 0, 0);
     }
 
     unsafe {
@@ -76550,8 +76713,8 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         *hosted_driver_thread_runtimes_mut().last()
             .expect("newly retained system thread runtime")
     };
-    let public_handle = match unsafe { hosted_thread_resources::publish_object(runtime, creator, granted_access) } {
-        Ok(handle) => handle,
+    let (public_handle, selector) = match unsafe { hosted_thread_resources::publish_object(runtime, origin, granted_access) } {
+        Ok(prepared) => prepared,
         Err(status) => {
             unsafe {
                 if hosted_thread_resources::retire(spawn.construction, false) {
@@ -76562,7 +76725,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
                 }
             }
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-            return (status as i32, 0);
+            return (status as i32, 0, 0, 0);
         }
     };
     unsafe { hosted_thread_resources::enter_shared(spawn.construction, spawn.reply_cap); }
@@ -76571,7 +76734,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         Err(_) => {
             // Partial aliases, Reply and physical worker stay with their retained owners.
             if let Err(status) = unsafe {
-                hosted_thread_resources::withdraw_unreturned_public_handle(runtime, creator, public_handle)
+                hosted_thread_resources::withdraw_unreturned_public_handle(runtime, origin, public_handle)
             } {
                 print_str(b"[driver-thread] retained undelivered handle after enrollment failure status=0x");
                 print_hex(status);
@@ -76579,7 +76742,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
             }
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
             HOSTED_DRIVER_SYSTEM_THREAD_SPAWN_FAILURES.fetch_add(1, Ordering::Relaxed);
-            return (STATUS_INSUFFICIENT_RESOURCES, 0);
+            return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
         }
     };
     unsafe {
@@ -76592,7 +76755,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
     ) }.is_err() {
         // Resume may have entered. No replay, deletion or Reply reuse is permitted here.
         if let Err(status) = unsafe {
-            hosted_thread_resources::withdraw_unreturned_public_handle(runtime, creator, public_handle)
+            hosted_thread_resources::withdraw_unreturned_public_handle(runtime, origin, public_handle)
         } {
             print_str(b"[driver-thread] retained undelivered handle after uncertain start status=0x");
             print_hex(status);
@@ -76602,32 +76765,22 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         }
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
         HOSTED_DRIVER_SYSTEM_THREAD_SPAWN_FAILURES.fetch_add(1, Ordering::Relaxed);
-        return (STATUS_INSUFFICIENT_RESOURCES, 0);
+        return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
     }
-    if !unsafe { hosted_thread_resources::deliver_public_handle(runtime, public_handle) } {
-        if let Err(status) = unsafe {
-            hosted_thread_resources::withdraw_unreturned_public_handle(runtime, creator, public_handle)
-        } {
-            print_str(b"[driver-thread] retained undelivered handle after publication mismatch status=0x");
-            print_hex(status);
-            print_str(b"\n");
-        }
-        HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        return (STATUS_INVALID_HANDLE, 0);
-    }
-    unsafe { retry_exited_hosted_system_thread_after_publication(instance, handle); }
+    // The bound PM handle remains invisible and owned by the exact Construction.
+    // The caller may publish it only after the create Reply and its own output copy.
     HOSTED_DRIVER_SYSTEM_THREAD_SPAWNS.fetch_add(1, Ordering::Relaxed);
     if request <= 8 {
         let caller_thread = creator.original_thread();
         crate::serial_records::print_exact_line(format_args!(
-            "[driver-thread] PsCreateSystemThread request inst={} badge={} start=0x{:x} ctx=0x{:x} handle=0x{:x} tcb=0x{:x} worker-badge={} requested-access=0x{:x} granted-access=0x{:x} creator-pid={} creator-thread-pid={} creator-tid={} creator-tgen={} public-handle=0x{:x}",
+            "[driver-thread] PsCreateSystemThread request inst={} badge={} start=0x{:x} ctx=0x{:x} handle=0x{:x} tcb=0x{:x} worker-badge={} requested-access=0x{:x} granted-access=0x{:x} creator-pid={} creator-thread-pid={} creator-tid={} creator-tgen={} public-handle=0x{:x} prepared=1 selector={} origin={}",
             instance, caller_badge, start_routine, start_context, handle, spawn.tcb,
             route.badge(), desired_access, granted_access, creator.effective_process(),
             caller_thread.process_id(), caller_thread.thread_id(), caller_thread.generation(),
-            public_handle,
+            public_handle, selector, origin.dispatch.epoch(),
         ));
     }
-    (STATUS_SUCCESS, public_handle)
+    (STATUS_SUCCESS, public_handle, selector, origin.dispatch.epoch())
 }
 
 pub(crate) fn service_hosted_source_irp_lifetime(

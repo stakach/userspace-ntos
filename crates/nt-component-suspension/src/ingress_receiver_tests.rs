@@ -58,6 +58,97 @@ fn stored_completion_releases_only_old_call_and_preserves_new_continuation() {
 }
 
 #[test]
+fn publication_successor_requires_the_exact_acknowledged_predecessor_epoch() {
+    let (mut lanes, mut peers, route, mut owner, checkout) = canonical_completion_with_capacity(2);
+    let origin = lanes.active_dispatch_identity(route.identity().lane).unwrap().unwrap();
+    assert!(owner.restore(checkout).is_ok());
+    assert_eq!(owner.stored_reply_admitted_held(route, origin, 40), Ok(true));
+    assert_eq!(owner.reply_stored(
+        route, origin, &lanes,
+        |_, _| Ok::<_, u8>(ReplyBindingObservation::BoundToTarget),
+        |_| IngressReplyObservation::NoEffects,
+    ), Ok(IngressReplyObservation::NoEffects));
+    assert_eq!(owner.stored_reply_acknowledged(route, origin, 40), Ok(false));
+    assert_eq!(owner.stored_reply_admitted_held(route, origin, 40), Ok(true));
+    assert_eq!(owner.complete_stored(
+        route, origin, &mut lanes, &mut peers,
+        |_, _| -> Result<ReplyBindingObservation, u8> { panic!("no predecessor ACK") },
+    ), Err(StoredCompletionError::NotAcknowledged));
+    assert_eq!(lanes.active_dispatch_identity(origin.lane), Ok(Some(origin)));
+
+    owner.reply_stored(
+        route, origin, &lanes,
+        |_, _| Ok::<_, u8>(ReplyBindingObservation::BoundToTarget),
+        |_| IngressReplyObservation::Acknowledged,
+    ).unwrap();
+    assert_eq!(owner.stored_reply_acknowledged(route, origin, 40), Ok(true));
+    assert_eq!(owner.stored_reply_admitted_held(route, origin, 40), Ok(false));
+    owner.begin_receive_for_owner(&lanes, IngressExecutionOwner::Dispatch(origin)).unwrap();
+    owner.capture(456).unwrap();
+    owner.resolve(IngressReceiveDisposition::Call).unwrap();
+    owner.retain(
+        &lanes, ComponentIngress::new(20, 42).unwrap(), &mut peers, route.badge(),
+        |_, reply| {
+            assert_eq!(reply, 41);
+            Ok::<_, u8>(ReplyBindingObservation::BoundToTarget)
+        },
+    ).ok().unwrap();
+    // This is the canonical primitive used by finish_autonomous: only the old
+    // exact Reply can retire, while the new Call remains for the same source.
+    assert_eq!(owner.complete_stored(
+        route, origin, &mut lanes, &mut peers,
+        |_, reply| {
+            assert_eq!(reply, 40);
+            Ok::<_, u8>(ReplyBindingObservation::Free)
+        },
+    ), Ok(123));
+    let mut successor = owner.checkout(route).unwrap();
+    assert_eq!(*successor.call().message(), 456);
+    let receipt = successor.begin_dispatch(&mut lanes, &peers, 1, 2, |_, reply| {
+        Ok::<_, u8>(if reply == 40 {
+            ReplyBindingObservation::Free
+        } else {
+            ReplyBindingObservation::BoundToTarget
+        })
+    }).unwrap();
+    let current = lanes.active_dispatch_identity(route.identity().lane).unwrap().unwrap();
+    assert_eq!(receipt.dispatch, current);
+    assert_eq!(receipt.displaced_reply, 40);
+    assert_eq!(origin.lane, current.lane);
+    assert_ne!(origin.epoch(), current.epoch());
+    assert_eq!(successor.call().reply(), 41);
+    assert!(owner.restore(successor).is_ok());
+    assert_eq!(owner.stored_reply_acknowledged(route, current, 41), Ok(false));
+    assert_eq!(owner.stored_reply_admitted_held(route, current, 41), Ok(true));
+    assert!(owner.stored_reply_admitted_held(route, origin, 41).is_err());
+    assert!(owner.stored_reply_acknowledged(route, origin, 41).is_err());
+}
+
+#[test]
+fn uncertain_predecessor_cannot_authorize_a_new_publication_epoch() {
+    let (mut lanes, mut peers, route, mut owner, checkout) = canonical_completion();
+    let origin = lanes.active_dispatch_identity(route.identity().lane).unwrap().unwrap();
+    assert!(owner.restore(checkout).is_ok());
+    assert_eq!(owner.reply_stored(
+        route, origin, &lanes,
+        |_, _| Ok::<_, u8>(ReplyBindingObservation::BoundToTarget),
+        |_| IngressReplyObservation::Indeterminate,
+    ), Ok(IngressReplyObservation::Indeterminate));
+    assert_eq!(owner.stored_reply_acknowledged(route, origin, 40), Ok(false));
+    assert_eq!(owner.stored_reply_admitted_held(route, origin, 40), Ok(false));
+    assert_eq!(owner.complete_stored(
+        route, origin, &mut lanes, &mut peers,
+        |_, _| -> Result<ReplyBindingObservation, u8> { panic!("uncertain predecessor") },
+    ), Err(StoredCompletionError::NotAcknowledged));
+    assert_eq!(owner.reply_stored(
+        route, origin, &lanes,
+        |_, _| Ok::<_, u8>(ReplyBindingObservation::BoundToTarget),
+        |_| panic!("uncertain predecessor must not be replayed"),
+    ), Err(StoredReplyError::Ingress(IngressError::NotReady)));
+    assert_eq!(lanes.active_dispatch_identity(origin.lane), Ok(Some(origin)));
+}
+
+#[test]
 fn stored_completion_failures_preserve_dispatch_payload_and_peer() {
     let (mut lanes, mut peers, route, mut owner, checkout) = canonical_completion();
     let dispatch = lanes

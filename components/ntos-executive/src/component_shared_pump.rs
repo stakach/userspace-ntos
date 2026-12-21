@@ -2130,9 +2130,29 @@ unsafe fn reply_with_info(ch: &PumpChannel, reply: u64, info: u64, words: [u64; 
     }
     match runtime::channel_route(ch) {
         Ok(Some(route)) => {
+            // The durable Construction and its actual owned create Call name this receipt.
+            // Numeric Reply words alone can never infer a prepared system-thread owner. The
+            // same check runs when a deferred Reply finally reaches the shared transport.
+            let prepared = match crate::driver_launch::prepared_system_thread_reply_at(ch, reply) {
+                Ok(prepared) => prepared,
+                Err(()) => return false,
+            };
+            if let Some((value, selector, origin_epoch)) = prepared {
+                if info != 4 || payload[..len] != [0, value, selector, origin_epoch] {
+                    return false;
+                }
+            }
             let result = runtime::reply_with_info(route, reply, info, &payload[..len]);
             if labeled && result.is_err() { crate::print_str(b"[fsd-seh] retained reply refused\n"); }
-            result.is_ok()
+            if result.is_err() { return false; }
+            if let Some((value, selector, origin_epoch)) = prepared {
+                // The actual shared Reply has acknowledged. Record the exact owner before
+                // autonomous completion or adoption can replace its dispatch/Reply witness.
+                return crate::driver_launch::acknowledge_prepared_system_thread_reply(
+                    ch, reply, value, selector, origin_epoch,
+                );
+            }
+            true
         }
         Ok(None) | Err(_) => {
             if labeled { crate::print_str(b"[fsd-seh] reply route refused\n"); }
