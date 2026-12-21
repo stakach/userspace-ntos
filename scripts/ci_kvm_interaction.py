@@ -806,7 +806,7 @@ class InteractionRunner:
             raise RuntimeError(proof.error or "search-edit proof failed")
         return visible, proof.image_sha256, proof.search_rect
 
-    def _settle_search_edit_reflow(self, frame, prefix, deadline):
+    def _settle_search_edit_reflow(self, frame, prefix, deadline, *, expected_sha256=None):
         """Reprove the recorded 16-pixel Start reflow before aiming at its edit."""
         prior = self.checkpoints.get("start-menu")
         check = self.checks.get("start-menu")
@@ -816,6 +816,8 @@ class InteractionRunner:
             return None
         current = check(frame)
         self._require_exact_target_frame(current, frame, "search edit reflow")
+        if expected_sha256 is not None and current.image_sha256 != expected_sha256:
+            raise RuntimeError("search edit reflow proof changed captured frame")
         if current.fatal:
             raise RuntimeError(current.error or "search edit reflow proof failed")
         old_rect, new_rect = prior.search_rect, current.search_rect
@@ -915,6 +917,21 @@ class InteractionRunner:
                 or surface.image_sha256 != proof.image_sha256):
             raise RuntimeError("search focus surface proof changed captured frame")
         same_edit = surface.passed and surface.search_rect == prior_rect
+        deadline = (self.step_deadline if self._search_focus_retry_deadline is None
+                    else min(self.step_deadline, self._search_focus_retry_deadline))
+        reflow = None
+        start = self.checkpoints.get("start-menu")
+        if (not same_edit and start is not None and start.search_rect == prior_rect
+                and proof.search_rect == (prior_rect[0], prior_rect[1] - 16,
+                                          prior_rect[2], prior_rect[3] - 16)):
+            # The menu can finish its known move after a skipped focus click.
+            # Confirm the shifted edit exactly as before aiming, retaining Start.
+            reflow = self._settle_search_edit_reflow(
+                frame, f"{self._step_capture_prefix(step)}-postskip", deadline,
+                expected_sha256=proof.image_sha256)
+            if reflow is not None:
+                frame = reflow[0]
+                same_edit = True
         if same_edit and self._search_focus_retry_deadline is not None:
             return False  # The one retry on this edit has already run.
         if self.search_result_rearms >= MAX_SEARCH_RESULT_REARMS:
@@ -924,15 +941,14 @@ class InteractionRunner:
             if same_edit:
                 return False
             raise RuntimeError("search focus lost after bounded rearm")
-        deadline = (self.step_deadline if self._search_focus_retry_deadline is None
-                    else min(self.step_deadline, self._search_focus_retry_deadline))
-        if completed_at + SEARCH_RESULT_REARM_PAUSE >= deadline:
+        if max(completed_at, self.clock()) + SEARCH_RESULT_REARM_PAUSE >= deadline:
             raise RuntimeError("search focus retry exceeded original deadline")
         self._search_focus_retry_deadline = deadline
         if same_edit:
             self._record({"event": "rearm", "step": self.index + 1,
                           "from": step.name, "to": step.name, "file": frame,
-                          "reason": "search caret absent on unchanged edit"})
+                          "reason": ("search caret absent after verified edit reflow"
+                                     if reflow is not None else "search caret absent on unchanged edit")})
             self._restart_at(self.index, frame,
                              ("search-focus", "command-prompt-search", "command-prompt"))
         else:
