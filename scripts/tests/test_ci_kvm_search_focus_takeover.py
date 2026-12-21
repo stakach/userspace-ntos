@@ -165,29 +165,102 @@ class SearchFocusTakeoverTests(unittest.TestCase):
             self.assertEqual(runner.index, 1)
             self.assertFalse(runner.checkpoints["search-focus"].passed)
 
-    def test_replayed_start_keeps_original_focus_deadline(self):
+    def _rearmed_start(self, root):
+        runner, clock, events = self.runner(root)
+        runner.advance(clock[0])
+        for moment in (93.31, 95.32):
+            clock[0] = moment
+            runner.advance(moment)
+        self.assertEqual(runner.index, 0)
+        self.assertEqual(runner.search_result_rearms, 1)
+        self.assertFalse(runner.acted)
+        self.assertEqual(runner._search_focus_retry_deadline, 151.25)
+        self.assertFalse(any(event["type"] == "btn" for event in events))
+        return runner, clock, events
+
+    def _install_dismissal_proof(self, runner, root):
+        # The runner's new gate must consume a positively proved fresh frame.
+        # These are exact archived pixels, not a heuristic that any digest
+        # change, missing caret, or covered edit means the menu was dismissed.
+        desktop = (Path(__file__).parent / "fixtures" /
+                   "foreground_console_48726361502" / "desktop.ppm.gz")
+        cleared = gzip.decompress(desktop.read_bytes())
+        self.assertEqual(hashlib.sha256(cleared).hexdigest(),
+                         "b68694dda0cd5d0a10d09252f26d8eff9dfd02a977a475f33858cbce162355aa")
+        observed = []
+
+        def check(name):
+            frame = (root / name).read_bytes()
+            passed = frame == cleared
+            observed.append((name, passed, hashlib.sha256(frame).hexdigest()))
+            return VisualProof(passed,
+                               error="" if passed else "Start menu dismissal unproved",
+                               image_name=name, image_sha256=observed[-1][2])
+
+        runner.checks["start-menu-dismissed"] = check
+        return cleared, observed
+
+    def test_stale_visible_menu_after_escape_cannot_authorize_a_rearm_click(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            runner, clock, events = self.runner(root)
-            runner.advance(clock[0])
-            for moment in (93.31, 95.32):
-                clock[0] = moment
-                runner.advance(moment)
-            self.assertEqual(runner.index, 0)
-            original_deadline = runner._search_focus_retry_deadline
-            source = (root / "precheck3.ppm").read_bytes()
+            runner, clock, events = self._rearmed_start(root)
+            deadline = runner._search_focus_retry_deadline
+            # Both real frames show the very same menu surface, in different
+            # caret phases. A fresh filename or different SHA is not proof of
+            # the intervening Escape dismissal.
+            visible = [(root / name).read_bytes()
+                       for name in ("precheck3.ppm", "probe1.ppm")]
+            self.assertNotEqual(visible[0], visible[1])
+            self._install_dismissal_proof(runner, root)
+            captures = []
 
             def capture(name):
-                (root / name).write_bytes(source)
+                (root / name).write_bytes(visible[len(captures) % 2])
+                captures.append(name)
                 clock[0] += 0.6
 
             runner.capture = capture
-            clock[0] = runner.next_at
+            for _ in range(2):
+                clock[0] = max(clock[0], runner.next_at)
+                runner.advance(clock[0])
+                self.assertFalse(any(event["type"] == "btn" for event in events),
+                                 "old visible menu must not admit a fresh Start/search click")
+                self.assertFalse(runner.acted)
+                self.assertFalse(runner.halted)
+                self.assertEqual(runner.index, 0)
+                self.assertEqual(runner._search_focus_retry_deadline, deadline)
+            before_deadline = list(events)
+            clock[0] = deadline + 0.01
+            runner.next_at = clock[0]
             runner.advance(clock[0])
+            self.assertTrue(runner.halted)
+            self.assertEqual(events, before_deadline,
+                             "expired dismissal wait cannot send another chord or click")
+
+    def test_observed_dismissal_allows_one_rearm_with_original_focus_deadline(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner, clock, events = self._rearmed_start(root)
+            original_deadline = runner._search_focus_retry_deadline
+            cleared, observed = self._install_dismissal_proof(runner, root)
+
+            def capture(name):
+                (root / name).write_bytes(cleared)
+                clock[0] += 0.6
+
+            runner.capture = capture
+            for _ in range(4):
+                if runner.acted:
+                    break
+                clock[0] = max(clock[0], runner.next_at)
+                runner.advance(clock[0])
             self.assertEqual(runner.index, 0)
+            self.assertFalse(runner.halted)
             self.assertTrue(runner.acted)
             self.assertEqual(runner.step_deadline, original_deadline)
             self.assertEqual(sum(event["type"] == "btn" for event in events), 2)
+            self.assertTrue(any(passed for _, passed, _ in observed),
+                            "rearm must consume an exact positive dismissal proof")
 
     def test_uncertain_prior_click_cannot_replay_focus_input(self):
         with tempfile.TemporaryDirectory() as directory:
