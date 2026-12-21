@@ -25,6 +25,32 @@ struct RuntimeStamp {
     at_100ns: u64,
 }
 
+/// Root-accounted serial output sampled beside an existing phase timestamp. Supplied
+/// and emitted bytes may differ where a framed record crosses the observation boundary.
+#[derive(Clone, Copy)]
+struct RootSerialStamp {
+    at_100ns: u64,
+    at_tsc: u64,
+    supplied_bytes: u64,
+    record_bytes: u64,
+    record_ticks: u64,
+}
+
+struct RootSerialDelta {
+    elapsed_tsc: u64,
+    supplied_bytes: u64,
+    record_bytes: u64,
+    record_ticks: u64,
+}
+
+fn capture_root_serial(at_100ns: u64) -> Option<RootSerialStamp> {
+    if !crate::serial_records::is_root_executor() { return None; }
+    let at_tsc = crate::disk_census_ticks();
+    let supplied_bytes = crate::serial_records::root_serial_bytes();
+    let (record_bytes, record_ticks) = crate::serial_records::root_record_cost();
+    Some(RootSerialStamp { at_100ns, at_tsc, supplied_bytes, record_bytes, record_ticks })
+}
+
 #[derive(Clone, Copy)]
 struct RuntimeRow {
     owner: SpanOwner,
@@ -34,6 +60,35 @@ struct RuntimeRow {
     baseline_sample: Option<RuntimeStamp>,
     baseline_failure: Option<&'static [u8]>,
     completion: Option<StartMenuPositionObservation>,
+    serial_start: Option<RootSerialStamp>,
+}
+
+impl RuntimeRow {
+    fn root_serial_delta(&self, badge: u64, observation: StartMenuPositionObservation,
+        end: RootSerialStamp) -> Option<RootSerialDelta> {
+        if self.owner != observation.owner || self.badge != badge
+            || self.request_dispatch_id != observation.request_dispatch_id
+            || self.completion.is_some()
+        {
+            return None;
+        }
+        let start = self.serial_start?;
+        if start.at_100ns != observation.request_at_100ns
+            || end.at_100ns != observation.position_at_100ns
+            || end.at_100ns < start.at_100ns
+        {
+            return None;
+        }
+        let elapsed_tsc = end.at_tsc.checked_sub(start.at_tsc)?;
+        let record_ticks = end.record_ticks.checked_sub(start.record_ticks)?;
+        if record_ticks > elapsed_tsc { return None; }
+        Some(RootSerialDelta {
+            elapsed_tsc,
+            supplied_bytes: end.supplied_bytes.checked_sub(start.supplied_bytes)?,
+            record_bytes: end.record_bytes.checked_sub(start.record_bytes)?,
+            record_ticks,
+        })
+    }
 }
 
 // The executive's root event loop is the sole owner. Neither observation invokes a
@@ -899,6 +954,7 @@ pub(crate) fn copied_back_request(
         return;
     };
     let now = monotonic_time_100ns();
+    let serial_start = capture_root_serial(now);
     let Some(request) = StartMenuRequest::from_copied_back_message(
         owner,
         source_hwnd,
@@ -929,6 +985,7 @@ pub(crate) fn copied_back_request(
                 baseline_sample: None,
                 baseline_failure: None,
                 completion: None,
+                serial_start,
             });
         }
         if let Err(refusal) = unsafe { (&mut *core::ptr::addr_of_mut!(CALL_TIMING)).arm(
@@ -1112,6 +1169,29 @@ pub(crate) fn position_refusal(
     print_str(b"\n");
 }
 
+/// The measured counter interval is root-wide and includes the record syscall and
+/// kernel output cost. It may overlap observed Call intervals and excludes unaccounted output.
+#[cold]
+#[inline(never)]
+fn print_root_serial_window(badge: u64, observation: StartMenuPositionObservation,
+    delta: Option<RootSerialDelta>) {
+    let owner = observation.owner;
+    if let Some(delta) = delta {
+        crate::serial_records::print_exact_line(format_args!(
+            "[start-menu-root-serial-window] pi={} pgen={} tid={} tgen={} badge={} request={} position={} request-100ns={} position-100ns={} elapsed-tsc={} supplied-bytes={} record-bytes={} record-ticks={} scope=root-wide-inclusive classification=measured",
+            owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
+            badge, observation.request_dispatch_id, observation.position_dispatch_id,
+            observation.request_at_100ns, observation.position_at_100ns, delta.elapsed_tsc,
+            delta.supplied_bytes, delta.record_bytes, delta.record_ticks));
+    } else {
+        crate::serial_records::print_exact_line(format_args!(
+            "[start-menu-root-serial-window] pi={} pgen={} tid={} tgen={} badge={} request={} position={} request-100ns={} position-100ns={} scope=root-wide-inclusive classification=unavailable",
+            owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
+            badge, observation.request_dispatch_id, observation.position_dispatch_id,
+            observation.request_at_100ns, observation.position_at_100ns));
+    }
+}
+
 pub(crate) fn positioned_window(
     handler: &ExecNtHandler,
     logical_caller: Option<nt_user_host::provider_logical_caller::ProviderLogicalCaller>,
@@ -1150,6 +1230,7 @@ pub(crate) fn positioned_window(
         return;
     }
     let at_100ns = monotonic_time_100ns();
+    let serial_end = capture_root_serial(at_100ns);
     geometry_position_result(owner, positioned_hwnd, dispatch_id, at_100ns, completion);
     let Some(observation) = (unsafe {
         (&mut *core::ptr::addr_of_mut!(PHASES)).observe_position(StartMenuPositionEvent {
@@ -1173,7 +1254,7 @@ pub(crate) fn positioned_window(
         }
         return;
     };
-    if let Some(row) = unsafe {
+    let serial_delta = if let Some(row) = unsafe {
         (&mut *core::ptr::addr_of_mut!(RUNTIME))
             .iter_mut()
             .flatten()
@@ -1181,8 +1262,10 @@ pub(crate) fn positioned_window(
                 row.owner == owner && row.request_dispatch_id == observation.request_dispatch_id
             })
     } {
+        let delta = serial_end.and_then(|end| row.root_serial_delta(badge, observation, end));
         row.completion = Some(observation);
-    }
+        delta
+    } else { None };
     print_str(b"[start-menu-phase] position pi/pgen/tid/tgen/source-hwnd/positioned-hwnd/request-dispatch/position-dispatch/request-100ns/position-100ns/elapsed-ms=");
     for (index, value) in [
         pi as u64,
@@ -1206,6 +1289,7 @@ pub(crate) fn positioned_window(
         print_u64(value);
     }
     print_str(b"\n");
+    print_root_serial_window(badge, observation, serial_delta);
     finish_call_timing(owner, badge, observation.request_dispatch_id,
         positioned_hwnd, at_100ns);
 }
