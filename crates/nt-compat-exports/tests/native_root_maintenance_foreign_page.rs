@@ -156,7 +156,7 @@ fn nested_redrive_retains_gui_copyout_reply_as_a_typed_root_result() {
         && REDRIVE.contains("claim_gui_copyout_reply(")
         && REDRIVE.contains("fence_gui_reply(ticket)"),
         "claim, renewed nested tail, and physical Reply must stay under the durable root owner");
-    assert!(REDRIVE.contains("resume_root_maintenance_gui_copyout_capture(snapshot)")
+    assert!(REDRIVE.contains("resume_root_maintenance_gui_copyout_capture(*snapshot)")
         && REDRIVE.contains("return_gui_capture_no_effect(ticket)")
         && REDRIVE.contains("fence_gui_capture(ticket)"),
         "pending copyout capture must retry only on certified no effect");

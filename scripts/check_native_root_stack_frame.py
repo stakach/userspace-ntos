@@ -72,6 +72,7 @@ SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::service_sec_image::component_resume::maintenance::run_root_maintenance",
     "ntos_executive::service_sec_image::component_resume::maintenance::resume_gui_capture",
     "ntos_executive::service_sec_image::component_resume::maintenance::resume_gui_reply",
+    "ntos_executive::service_sec_image::component_resume::maintenance::finish_gui_pump",
     "ntos_executive::service_sec_image::component_terminal::drain_for",
     "ntos_executive::service_sec_image::component_resume::execute::run_receive",
     "ntos_executive::service_sec_image::component_resume::execute::finish_hosted_resume",

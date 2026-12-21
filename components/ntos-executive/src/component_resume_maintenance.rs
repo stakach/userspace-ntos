@@ -662,12 +662,14 @@ unsafe fn resume_gui_capture(
     ticket: root_maintenance_owner::RootMaintenanceTicket,
     pending: &win32k_glue::PendingRootMaintenanceDispatch,
 ) -> RootMaintenanceResumeOutcome {
-    let Some(snapshot) = root_maintenance_owner::begin_gui_capture(ticket) else {
+    let snapshot = root_maintenance_owner::begin_gui_capture(ticket);
+    let Some(snapshot) = &snapshot else {
         let _ = root_maintenance_owner::quarantine_gui_result(ticket);
         trace_root_refusal(ticket, b"gui-capture-owner", 0);
         return RootMaintenanceResumeOutcome::RetainedFailure;
     };
-    let pump = match win32k_glue::resume_root_maintenance_gui_copyout_capture(snapshot) {
+    let captured = win32k_glue::resume_root_maintenance_gui_copyout_capture(*snapshot);
+    let pump = match &captured {
         Ok(None) => {
             let _ = root_maintenance_owner::return_gui_capture_no_effect(ticket);
             return RootMaintenanceResumeOutcome::DeferredRetry;
@@ -684,16 +686,7 @@ unsafe fn resume_gui_capture(
             return RootMaintenanceResumeOutcome::RetainedFailure;
         }
     };
-    let returned = win32k_glue::classify_root_maintenance_returned_pump(
-        *pending, pump, snapshot.channel, win32k_glue::RootMaintenancePagePhase::Active,
-    );
-    match root_maintenance_owner::finish_gui_capture(ticket, returned) {
-        Ok(_) => RootMaintenanceResumeOutcome::DeferredRetry,
-        Err(returned) => {
-            let _ = root_maintenance_owner::retain_refused_result(ticket, returned);
-            RootMaintenanceResumeOutcome::RetainedFailure
-        }
-    }
+    finish_gui_pump(GuiReturnKind::Capture, ticket, pending, pump, &snapshot.channel)
 }
 
 /// Claim and continue a GUI copyout Reply. Its pump temporaries are paid only here (#703).
@@ -702,7 +695,8 @@ unsafe fn resume_gui_reply(
     ticket: root_maintenance_owner::RootMaintenanceTicket,
     pending: &win32k_glue::PendingRootMaintenanceDispatch,
 ) -> RootMaintenanceResumeOutcome {
-    let Some(snapshot) = root_maintenance_owner::begin_gui_reply(ticket) else {
+    let snapshot = root_maintenance_owner::begin_gui_reply(ticket);
+    let Some(snapshot) = &snapshot else {
         let _ = root_maintenance_owner::quarantine_gui_result(ticket);
         trace_root_refusal(ticket, b"gui-reply-owner", 0);
         return RootMaintenanceResumeOutcome::RetainedFailure;
@@ -721,9 +715,8 @@ unsafe fn resume_gui_reply(
             return RootMaintenanceResumeOutcome::RetainedFailure;
         }
     };
-    let next = match win32k_glue::resume_root_maintenance_gui_copyout_reply(
-        snapshot, claim,
-    ) {
+    let resumed = win32k_glue::resume_root_maintenance_gui_copyout_reply(*snapshot, claim);
+    let next = match &resumed {
         Ok(next) => next,
         Err(win32k_glue::RootGuiReplyError::ForeignPage) => {
             let _ = root_maintenance_owner::fence_gui_reply(ticket);
@@ -738,10 +731,32 @@ unsafe fn resume_gui_reply(
     };
     let mut channel = snapshot.channel;
     channel.reply_cap = next.reply_cap;
+    finish_gui_pump(GuiReturnKind::Reply, ticket, pending, next, &channel)
+}
+
+enum GuiReturnKind {
+    Capture,
+    Reply,
+}
+
+/// Classify the entered GUI return once, then give its complete result to the exact in-flight
+/// owner. Keep classification and owner-transfer scratch outside the native resume frames.
+#[inline(never)]
+unsafe fn finish_gui_pump(
+    kind: GuiReturnKind,
+    ticket: root_maintenance_owner::RootMaintenanceTicket,
+    pending: &win32k_glue::PendingRootMaintenanceDispatch,
+    pump: &crate::spawn_hosts::PumpResult,
+    channel: &crate::spawn_hosts::PumpChannel,
+) -> RootMaintenanceResumeOutcome {
     let returned = win32k_glue::classify_root_maintenance_returned_pump(
-        *pending, next, channel, win32k_glue::RootMaintenancePagePhase::Active,
+        *pending, *pump, *channel, win32k_glue::RootMaintenancePagePhase::Active,
     );
-    match root_maintenance_owner::finish_gui_reply(ticket, returned) {
+    let stored = match kind {
+        GuiReturnKind::Capture => root_maintenance_owner::finish_gui_capture(ticket, returned),
+        GuiReturnKind::Reply => root_maintenance_owner::finish_gui_reply(ticket, returned),
+    };
+    match stored {
         Ok(_) => RootMaintenanceResumeOutcome::DeferredRetry,
         Err(returned) => {
             let _ = root_maintenance_owner::retain_refused_result(ticket, returned);
