@@ -212,17 +212,52 @@ fn absent_parent_or_awaiting_connect_preserves_the_fence() {
     }
 }
 #[test]
-fn foreground_sector_or_unavailable_slot_preserves_existing_priority() {
+fn queued_sector_cannot_strand_the_independent_reserve_in_exact_retry_parent() {
+    reset();
+    SECTOR.store(true, Ordering::Relaxed);
+    // An ordinary or nested pass still leaves a queued foreground sector to the
+    // outer service owner. This parked root RetryParent excludes that owner.
+    assert!(!unsafe { background_holder_ready() });
+    assert!(matches!(unsafe { nested_holder_pass(&Host) }, NestedRootProgress::Idle));
+    assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
+    let progressed = unsafe { run_pass(retry_parent(true), false, 0) };
+    assert_eq!(HOLDER.load(Ordering::Relaxed), 1,
+        "exact parked root RetryParent strands the independently enterable reserve holder behind an unadmittable queued sector");
+    assert!(progressed);
+    assert!(SECTOR.load(Ordering::Relaxed), "the existing foreground owner stays queued");
+    assert_eq!(SCHEDULER.load(Ordering::Relaxed), 0);
+    assert_eq!(EPOCH_ADVANCE.load(Ordering::Relaxed), 0);
+}
+#[test]
+fn queued_sector_without_exact_retry_parent_scope_preserves_foreground_priority() {
     for case in 0..4 {
-        reset();
-        match case {
-            0 => SECTOR.store(true, Ordering::Relaxed),
-            1 => unsafe { PENDING = Some(()); },
-            2 => ROUTE.store(false, Ordering::Relaxed),
-            _ => ENTERABLE.store(false, Ordering::Relaxed),
-        }
-        assert!(!unsafe { run_pass(retry_parent(true), false, 0) });
+        reset(); SECTOR.store(true, Ordering::Relaxed);
+        let handler = if case == 0 { retry_parent(false) }
+            else if case == 1 { Handler { exact: true, readiness: ParkedAddDeviceReadiness {
+                awaits_root_scheduler_service: true, ..Default::default() } } }
+            else { retry_parent(true) };
+        let awaiting_connect = case == 2;
+        let budget = if case == 3 { 8 } else { 0 };
+        let _ = unsafe { run_pass(handler, awaiting_connect, budget) };
         assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
+    }
+}
+#[test]
+fn unavailable_slot_reserve_or_route_never_admits_even_with_queued_sector() {
+    for sector in [false, true] {
+        for case in 0..5 {
+            reset(); SECTOR.store(sector, Ordering::Relaxed);
+            match case {
+                0 => unsafe { PENDING = Some(()); },
+                1 => ROUTE.store(false, Ordering::Relaxed),
+                2 => ENTERABLE.store(false, Ordering::Relaxed),
+                3 => RESERVE.store(false, Ordering::Relaxed),
+                _ => RUNNING_LANE.store(true, Ordering::Relaxed),
+            }
+            assert!(!unsafe { run_pass(retry_parent(true), false, 0) });
+            assert_eq!(HOLDER.load(Ordering::Relaxed), 0);
+            assert_eq!(EPOCH_ADVANCE.load(Ordering::Relaxed), 0);
+        }
     }
 }
 #[test]
