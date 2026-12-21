@@ -43,8 +43,8 @@ fn native_serial_window_samples_the_exact_request_and_position_before_cutoff_dia
     let receipt = position.find("print_root_serial_window(").expect("one accepted-window receipt");
     assert!(position_clock < capture && capture < geometry && geometry < accepted);
     assert!(accepted < delta && delta < complete && complete < receipt);
-    assert!(position[delta..complete].contains("badge, observation, end"));
-    assert!(position[receipt..].contains("badge, observation, serial_delta"));
+    assert!(position[delta..complete].contains("badge, observation, at_100ns, end"));
+    assert!(position[receipt..].contains("badge, observation, at_100ns, serial_delta"));
     assert_eq!(TRACE.matches("capture_root_serial(").count(), 3,
         "two endpoint samples and one definition; no per-call sampling");
     assert_eq!(TRACE.matches("print_root_serial_window(").count(), 2,
@@ -157,7 +157,7 @@ fn capture_uses_only_root_counters_and_keeps_supplied_and_emitted_bytes_distinct
     ROOT.store(true,Ordering::Relaxed);
     // Framing may carry bytes across the sample boundary. Emitted and supplied deltas
     // need not match and neither may be relabelled as another domain's serial output.
-    assert_eq!(row().root_serial_delta(46,OBS,END),Some(EXPECTED));
+    assert_eq!(row().root_serial_delta(46,OBS,OBS.position_at_100ns,END),Some(EXPECTED));
 }
 
 /// Same shape as a real retained native position: phase keeps the provisional timestamp;
@@ -178,14 +178,15 @@ fn actual_retained_position_measures_through_the_later_settlement() {
     let observation = phase.observe_position(settlement).expect("exact retained settlement");
     assert_eq!(observation, OBS, "phase preserves the provisional candidate time");
     let end = RootSerialStamp { at_100ns: cutoff, ..END };
-    assert_eq!(row().root_serial_delta(46,observation,end), Some(EXPECTED),
+    assert_eq!(row().root_serial_delta(46,observation,cutoff,end), Some(EXPECTED),
         "Root counters must cover through actual settlement, not the earlier positioning candidate");
 }
 
 #[test]
 fn missing_stale_done_or_regressed_windows_do_not_report_measured_cost() {
-    for case in 0..14 {
+    for case in 0..16 {
         let mut row = row(); let mut observation = OBS; let mut end = END; let mut badge = 46;
+        let mut cutoff = OBS.position_at_100ns;
         match case {
             0 => observation.owner.process_generation += 1,
             1 => observation.owner.thread_generation += 1,
@@ -200,10 +201,12 @@ fn missing_stale_done_or_regressed_windows_do_not_report_measured_cost() {
             10 => end.record_bytes = START.record_bytes - 1,
             11 => end.record_ticks = START.record_ticks - 1,
             12 => end.record_ticks = START.record_ticks + (END.at_tsc-START.at_tsc) + 1,
-            13 => { observation.position_at_100ns = START.at_100ns-1; end.at_100ns = observation.position_at_100ns; },
+            13 => observation.position_at_100ns = START.at_100ns-1,
+            14 => end.at_100ns = cutoff+1,
+            15 => { cutoff = OBS.position_at_100ns-1; end.at_100ns = cutoff; },
             _ => unreachable!(),
         }
-        assert_eq!(row.root_serial_delta(badge,observation,end),None,"invalid sample {case}");
+        assert_eq!(row.root_serial_delta(badge,observation,cutoff,end),None,"invalid sample {case}");
     }
 }
 
@@ -229,13 +232,14 @@ fn actual_phase_refuses_foreign_or_earlier_retained_settlement() {
 #[test]
 fn one_bounded_root_wide_receipt_preserves_exact_span_and_unavailability() {
     RECEIPTS.lock().unwrap().clear();
-    print_root_serial_window(46,OBS,Some(EXPECTED));
-    print_root_serial_window(46,OBS,None);
+    // A later cutoff still reports the original phase candidate's timestamp.
+    print_root_serial_window(46,OBS,275,Some(EXPECTED));
+    print_root_serial_window(46,OBS,275,None);
     let receipts=RECEIPTS.lock().unwrap();
     assert_eq!(receipts.len(),2);
     for receipt in receipts.iter() {
         for fact in ["[start-menu-root-serial-window]", "pi=24", "pgen=21", "tid=616", "tgen=1", "badge=46",
-            "request=73", "position=81", "request-100ns=100", "position-100ns=200", "scope=root-wide-inclusive"] {
+            "request=73", "position=81", "request-100ns=100", "position-100ns=200", "cutoff-100ns=275", "scope=root-wide-inclusive"] {
             assert!(receipt.contains(fact),"missing {fact}: {receipt}");
         }
     }
@@ -259,7 +263,7 @@ fn maximal_counter_values_fit_a_single_bounded_receipt() {
     };
     let largest_delta = RootSerialDelta { elapsed_tsc: u64::MAX, supplied_bytes: u64::MAX,
         record_bytes: u64::MAX, record_ticks: u64::MAX };
-    print_root_serial_window(u64::MAX,largest,Some(largest_delta));
+    print_root_serial_window(u64::MAX,largest,u64::MAX,Some(largest_delta));
     assert_eq!(RECEIPTS.lock().unwrap().len(),1);
 }
 

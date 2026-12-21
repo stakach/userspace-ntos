@@ -65,7 +65,7 @@ struct RuntimeRow {
 
 impl RuntimeRow {
     fn root_serial_delta(&self, badge: u64, observation: StartMenuPositionObservation,
-        end: RootSerialStamp) -> Option<RootSerialDelta> {
+        cutoff_100ns: u64, end: RootSerialStamp) -> Option<RootSerialDelta> {
         if self.owner != observation.owner || self.badge != badge
             || self.request_dispatch_id != observation.request_dispatch_id
             || self.completion.is_some()
@@ -73,9 +73,12 @@ impl RuntimeRow {
             return None;
         }
         let start = self.serial_start?;
+        // A retained position's phase timestamp is its provisional candidate. The actual
+        // settlement is the cutoff of both the confirmed Call and root serial windows.
         if start.at_100ns != observation.request_at_100ns
-            || end.at_100ns != observation.position_at_100ns
-            || end.at_100ns < start.at_100ns
+            || observation.position_at_100ns < start.at_100ns
+            || observation.position_at_100ns > cutoff_100ns
+            || end.at_100ns != cutoff_100ns
         {
             return None;
         }
@@ -774,10 +777,11 @@ fn print_confirmed_call_summary(snapshot: &TimingSnapshot<CALL_TOP>) {
     let owner = snapshot.owner;
     let summary = &snapshot.confirmed_calls;
     crate::serial_records::print_exact_line(format_args!(
-        "[start-menu-confirmed-call-summary] pi={} pgen={} tid={} tgen={} badge={} request={} replies={} pending={} total-100ns={} max-100ns={} ssns={}/{} coverage-lost={} open={} overlap=possible",
+        "[start-menu-confirmed-call-summary] pi={} pgen={} tid={} tgen={} badge={} request={} request-100ns={} cutoff-100ns={} replies={} pending={} total-100ns={} max-100ns={} ssns={}/{} coverage-lost={} open={} overlap=possible",
         owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
-        snapshot.badge, snapshot.request_dispatch_id, summary.total.replies,
-        summary.total.pending_replies, summary.total.total_100ns, summary.total.max_100ns,
+        snapshot.badge, snapshot.request_dispatch_id, snapshot.request_at_100ns,
+        snapshot.finish_at_100ns, summary.total.replies, summary.total.pending_replies,
+        summary.total.total_100ns, summary.total.max_100ns,
         summary.represented_ssns, CONFIRMED_CALL_AGGREGATE_CAPACITY,
         u64::from(snapshot.coverage_lost), snapshot.open_calls));
     crate::serial_records::print_exact_line(format_args!(
@@ -1171,24 +1175,25 @@ pub(crate) fn position_refusal(
 
 /// The measured counter interval is root-wide and includes the record syscall and
 /// kernel output cost. It may overlap observed Call intervals and excludes unaccounted output.
+/// The phase's position timestamp remains its candidate; cutoff names the actual settlement.
 #[cold]
 #[inline(never)]
 fn print_root_serial_window(badge: u64, observation: StartMenuPositionObservation,
-    delta: Option<RootSerialDelta>) {
+    cutoff_100ns: u64, delta: Option<RootSerialDelta>) {
     let owner = observation.owner;
     if let Some(delta) = delta {
         crate::serial_records::print_exact_line(format_args!(
-            "[start-menu-root-serial-window] pi={} pgen={} tid={} tgen={} badge={} request={} position={} request-100ns={} position-100ns={} elapsed-tsc={} supplied-bytes={} record-bytes={} record-ticks={} scope=root-wide-inclusive classification=measured",
+            "[start-menu-root-serial-window] pi={} pgen={} tid={} tgen={} badge={} request={} position={} request-100ns={} position-100ns={} cutoff-100ns={} elapsed-tsc={} supplied-bytes={} record-bytes={} record-ticks={} scope=root-wide-inclusive classification=measured",
             owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
             badge, observation.request_dispatch_id, observation.position_dispatch_id,
-            observation.request_at_100ns, observation.position_at_100ns, delta.elapsed_tsc,
+            observation.request_at_100ns, observation.position_at_100ns, cutoff_100ns, delta.elapsed_tsc,
             delta.supplied_bytes, delta.record_bytes, delta.record_ticks));
     } else {
         crate::serial_records::print_exact_line(format_args!(
-            "[start-menu-root-serial-window] pi={} pgen={} tid={} tgen={} badge={} request={} position={} request-100ns={} position-100ns={} scope=root-wide-inclusive classification=unavailable",
+            "[start-menu-root-serial-window] pi={} pgen={} tid={} tgen={} badge={} request={} position={} request-100ns={} position-100ns={} cutoff-100ns={} scope=root-wide-inclusive classification=unavailable",
             owner.process_index, owner.process_generation, owner.thread_id, owner.thread_generation,
             badge, observation.request_dispatch_id, observation.position_dispatch_id,
-            observation.request_at_100ns, observation.position_at_100ns));
+            observation.request_at_100ns, observation.position_at_100ns, cutoff_100ns));
     }
 }
 
@@ -1262,7 +1267,7 @@ pub(crate) fn positioned_window(
                 row.owner == owner && row.request_dispatch_id == observation.request_dispatch_id
             })
     } {
-        let delta = serial_end.and_then(|end| row.root_serial_delta(badge, observation, end));
+        let delta = serial_end.and_then(|end| row.root_serial_delta(badge, observation, at_100ns, end));
         row.completion = Some(observation);
         delta
     } else { None };
@@ -1289,7 +1294,7 @@ pub(crate) fn positioned_window(
         print_u64(value);
     }
     print_str(b"\n");
-    print_root_serial_window(badge, observation, serial_delta);
+    print_root_serial_window(badge, observation, at_100ns, serial_delta);
     finish_call_timing(owner, badge, observation.request_dispatch_id,
         positioned_hwnd, at_100ns);
 }

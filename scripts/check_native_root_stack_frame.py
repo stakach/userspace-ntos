@@ -124,6 +124,9 @@ SERVICE_LOOP_FUNCTIONS = (
     "ntos_executive::driver_launch::component_scheduler::service_continuation::retained_root_restore_exact",
     "ntos_executive::driver_launch::hosted_file_owners::plain_restore_ready_identity",
     "<ntos_executive::driver_launch::component_scheduler::HostedPumpRestore>::ready_scheduler_restore",
+    "ntos_executive::service_sec_image::start_menu_latency_trace::finish_call_timing",
+    "ntos_executive::service_sec_image::start_menu_latency_trace::print_confirmed_call_summary",
+    "ntos_executive::service_sec_image::start_menu_latency_trace::print_root_serial_window",
 )
 # A prologue is the first instructions of a function; later stack adjustments are not frames.
 PROLOGUE_LINES = 40
