@@ -491,6 +491,8 @@ struct WaitWork {
     selected_status: Option<i32>,
     retry_at_100ns: Option<u64>,
     reply_entered: bool,
+    #[cfg(feature = "mup-provider-kernel-only")]
+    fixture_receipt: bool,
 }
 
 // A certified refusal can retry at an ordinary root maintenance opportunity.
@@ -572,9 +574,19 @@ pub(crate) unsafe fn submit_wait(
             return Some(STATUS_INSUFFICIENT_RESOURCES);
         }
     };
+    // Kernel-only fixture proof. Capture the exact typed wait and admit at
+    // most sixteen rows, including their later semantic ACK retirement.
+    #[cfg(feature = "mup-provider-kernel-only")]
+    let fixture_receipt = {
+        static RECEIPTS: AtomicU64 = AtomicU64::new(0);
+        matches!(&target, WaitTarget::Thread(_)) && timeout_code == 2
+            && RECEIPTS.fetch_add(1, Ordering::Relaxed) < 16
+    };
     let work = WaitWork {
         route, dispatch, reply, token, actor, target, deadline,
         selected_status: None, retry_at_100ns: None, reply_entered: false,
+        #[cfg(feature = "mup-provider-kernel-only")]
+        fixture_receipt,
     };
     let index = if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WAITS))[index] = Some(work);
@@ -589,6 +601,13 @@ pub(crate) unsafe fn submit_wait(
         crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut work.actor, &mut work.target))
             .expect("unparked hosted wait owners");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    #[cfg(feature = "mup-provider-kernel-only")]
+    if fixture_receipt {
+        crate::serial_records::print_exact_line(format_args!(
+            "[native-thread-wait-park] handle=0x{handle:016x} token={token} route={} epoch={} reply={reply} timeout={}",
+            route.badge(), dispatch.epoch(), timeout_arg as i64,
+        ));
     }
     None
 }
@@ -628,6 +647,17 @@ impl WaitWork {
                 runtime::retire_stopped_acknowledged_retained_service(
                     self.route, self.dispatch, self.reply, self.token,
                 ).expect("hosted wait Reply retirement");
+                #[cfg(feature = "mup-provider-kernel-only")]
+                if self.fixture_receipt {
+                    // Reconciliation and exact semantic retirement proved the
+                    // actual ACK; a refused or uncertain send cannot emit it.
+                    if let Some(status) = self.selected_status {
+                        crate::serial_records::print_exact_line(format_args!(
+                            "[native-thread-wait-ack] token={} route={} epoch={} reply={} status=0x{:08x}",
+                            self.token, self.route.badge(), self.dispatch.epoch(), self.reply, status as u32,
+                        ));
+                    }
+                }
             }
             release_wait_owners(&mut handler.pm, &mut self.actor, &mut self.target)
                 .expect("hosted wait owner identity");
