@@ -63,6 +63,7 @@ static ATTEMPTS:AtomicU64=AtomicU64::new(0);
 static ENTERED_SENDS:AtomicU64=AtomicU64::new(0);
 static LAST_STATUS:AtomicU64=AtomicU64::new(u64::MAX);
 static RETIRES:AtomicU64=AtomicU64::new(0);
+mod nt_time { pub use crate::nt_kernel_exec::TimeSnapshot; }
 mod nt_component_suspension { pub mod peer_registry { pub type PeerRoute=u64; } pub type LaneDispatchIdentity=u64; }
 fn nt_time_snapshot()->nt_kernel_exec::TimeSnapshot {
     let now=NOW.load(Ordering::Relaxed);

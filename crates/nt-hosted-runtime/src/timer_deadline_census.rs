@@ -21,9 +21,9 @@ pub struct TimerDeadlineCensus {
 }
 
 impl TimerDeadlineCensus {
-    /// Bucket 0 has no live deadline; 1..=71 preserve current executive source IDs.
+    /// Bucket 0 has no live deadline; 1..=74 preserve current executive source IDs.
     /// Invalid source 0 and unknown higher IDs share the bounded overflow bucket.
-    pub const SOURCE_LIMIT: usize = 71;
+    pub const SOURCE_LIMIT: usize = 74;
     pub const OVERFLOW: usize = Self::SOURCE_LIMIT + 1;
     pub const BUCKETS: usize = Self::OVERFLOW + 1;
 
@@ -96,14 +96,17 @@ mod tests {
         let mut census = TimerDeadlineCensus::new();
         census.observe(None, 100, 0);
         census.observe(Some((80, u64::MAX)), 100, 1);
-        census.observe(Some((70, 72)), 100, 2);
+        census.observe(Some((70, 75)), 100, 2);
+        census.observe(Some((90, 74)), 100, 4);
         census.observe(Some((90, 0)), 100, 3);
         assert_eq!(census.sample(None).scans, 1);
         assert_eq!(census.sample(None).due, 0);
         assert_eq!(census.sample(Some(24)), TimerDeadlineSample::default());
         assert_eq!(census.sample(Some(u64::MAX)).scans, 3);
-        assert_eq!(census.sample(Some(72)).lateness_total_100ns, 60);
-        assert_eq!(census.sample(Some(0)), census.sample(Some(72)));
+        assert_eq!(census.sample(Some(75)).lateness_total_100ns, 60);
+        assert_eq!(census.sample(Some(0)), census.sample(Some(75)));
+        assert_eq!(census.sample(Some(74)).lateness_total_100ns, 10);
+        assert_eq!(census.sample(Some(74)).work_units, 4);
     }
 
     #[test]

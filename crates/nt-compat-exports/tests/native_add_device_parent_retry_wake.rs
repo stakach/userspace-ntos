@@ -56,8 +56,8 @@ fn a_parked_add_device_arms_only_from_the_registry() {
         .contains("local_child: nt_driver_start::local_child_identity(local_child_inputs())"));
     let parked = RECEIVE_ARM.split_once("ReceiveArm::Parked(due_owners) => {")
         .expect("parked arm").1;
-    assert!(parked.contains("root_polled_owners(handler, now)"));
-    assert!(parked.contains("due_owners.select_with_publication(now.monotonic_100ns, &owners, publication)"));
+    assert!(parked.contains("root_polled_owners(handler, now,"));
+    assert!(parked.contains("due_owners.select_with_publications("));
 }
 
 const SERVICE: &str =

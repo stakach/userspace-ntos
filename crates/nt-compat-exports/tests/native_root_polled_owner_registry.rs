@@ -49,7 +49,7 @@ fn normalized(text: &str) -> String {
 /// declares its metadata and capture deadlines as two owners of one source.
 const IDLE_SOURCES: &[&str] = &[
     "DELAY_QUEUE", "EVENT_WAIT", "KEYED_WAIT", "KEYED_RELEASE", "IO_COMPLETION", "USER_TIMER",
-    "THREAD_ALERT", "PROVIDER_WAIT", "PROVIDER_TIMER", "HOSTED_KERNEL_TIMER", "HOSTED_DRIVER",
+    "THREAD_ALERT", "PROVIDER_WAIT", "PROVIDER_TIMER", "HOSTED_KERNEL_TIMER", "HOSTED_DRIVER", "HOSTED_ZW_WAIT",
     "HOSTED_DYNAMIC_DELETE", "HOSTED_PROVIDER_STARTUP_RESTORE", "NESTED_ACQUIRE_ABORT",
     "AUTONOMOUS_RETIREMENT", "AUTONOMOUS_CONTINUATION",
     "WIN32K_STARTUP_RESTORE", "KERNEL_YIELD_RETRY", "KERNEL_RESUMED_SOURCE",
@@ -85,7 +85,7 @@ fn the_registry_is_exactly_the_idle_deadline_set() {
     assert!(body_of(TIMER_DEADLINE, "pub(super) unsafe fn next(")
         .contains("nt_time::earliest_deadline(owners(now, owner))"));
     assert!(body_of(MAIN, "unsafe fn delay_timer_next_deadline(")
-        .contains("nt_time::earliest_deadline(root_polled_owners(handler, now))"));
+        .contains("nt_time::earliest_deadline(root_polled_owners(handler, now, None))"));
 }
 
 /// The idle receive and every parked turn's receive arm through `arm_root_receive`.
@@ -105,7 +105,7 @@ fn every_receive_arms_through_the_one_function() {
     // Every parked receive arms the whole registry; the idle receive selects from it too.
     let parked = RECEIVE_ARM.split_once("ReceiveArm::Parked(due_owners) => {")
         .expect("parked arm").1;
-    assert!(parked.contains("root_polled_owners(handler, now)"));
+    assert!(parked.contains("root_polled_owners(handler, now,"));
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
     let preparation = body_of(receive, "unsafe fn prepare_receive(");
     for prepare in ["prepare_parked_add_device_receive(", "prepare_parked_queued_callback_receive(",
@@ -175,7 +175,7 @@ fn system_wal_batch_owns_an_independent_parked_deadline_and_publication() {
     assert!(MAIN.contains("const DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH: u64 = 71;"));
     let arm = body_of(RECEIVE_ARM, "pub(super) unsafe fn arm_root_receive(");
     assert!(arm.contains("system_wal_batch_timer_publication(now.monotonic_100ns)"));
-    assert!(arm.contains("due_owners.select_with_publication("));
+    assert!(arm.contains("due_owners.select_with_publications("));
 }
 
 #[test]
@@ -445,7 +445,10 @@ fn only_acknowledged_autonomous_notification_publishes_its_wake() { unsafe {
 #[test]
 fn hosted_zw_wait_has_one_registry_source_and_scoped_parked_selection() {
     let owners=body_of(TIMER_DEADLINE, "pub(super) unsafe fn owners(");
-    assert!(owners.contains("driver_launch::hosted_zw_wait_next_deadline(now)"));
+    assert!(owners.contains("owner.hosted_zw_wait"));
+    let root=body_of(MAIN, "unsafe fn root_polled_owners(");
+    assert!(root.contains("scoped_zw_wait.unwrap_or_else("));
+    assert!(root.contains("driver_launch::hosted_zw_wait_next_deadline(now)"));
     assert_eq!(owners.matches("DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT").count(),1);
     assert!(MAIN.contains("const DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT: u64 = 74;"));
     let arm=body_of(RECEIVE_ARM, "pub(super) unsafe fn arm_root_receive(");

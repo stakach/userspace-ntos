@@ -44,7 +44,8 @@ fn actual_scoped_file_wait_does_not_drive_foreign_rows() {
     if CONTROL.contains("pub(crate) unsafe fn wait_next_deadline(")
         && CONTROL.contains("pub(crate) unsafe fn wait_deadline_for_owner(")
     {
-        for declaration in ["pub(crate) unsafe fn wait_next_deadline(",
+        for declaration in ["unsafe fn wait_index_for_owner(",
+            "pub(crate) unsafe fn wait_next_deadline(",
             "pub(crate) unsafe fn wait_deadline_for_owner("] {
             fixture.push_str(item(CONTROL,declaration));
             fixture.push('\n');
@@ -210,6 +211,8 @@ fn future_absolute_timeout_uses_the_same_clock_conversion_as_waitwork() { unsafe
     assert_eq!(global_deadline(),Some(5100));
     NOW.store(5100,Ordering::Relaxed);
     assert_eq!(exact_deadline(SELECTED),Some(5100));
+    NOW.store(5200,Ordering::Relaxed);
+    assert_eq!(exact_deadline(SELECTED),Some(5100),"unchanged overdue absolute owner stays stable");
     assert!(attempts().is_empty());
 } }
 #[test]

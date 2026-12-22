@@ -3069,6 +3069,8 @@ const DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH: u64 = 71;
 const DELAY_TIMER_SOURCE_AUTONOMOUS_RETIREMENT: u64 = 72;
 /// Held autonomous pump continuations wake only their exact retained owner.
 const DELAY_TIMER_SOURCE_AUTONOMOUS_CONTINUATION: u64 = 73;
+/// A retained hosted Zw wait is a separate semantic owner from KeWait.
+const DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT: u64 = 74;
 const DELAY_TIMER_SOURCE_ALPC_TIMEOUT: u64 = 53;
 /// A kept backend pump returned while a row's copy or ACK waited for it (#420).
 const DELAY_TIMER_SOURCE_COMPLETION_RETRY: u64 = 54;
@@ -17579,7 +17581,7 @@ unsafe fn delay_timer_next_deadline(
     handler: &ExecNtHandler,
     now: nt_time::TimeSnapshot,
 ) -> Option<(u64, u64)> {
-    nt_time::earliest_deadline(root_polled_owners(handler, now))
+    nt_time::earliest_deadline(root_polled_owners(handler, now, None))
 }
 
 /// The root's registry of polled owners (`timer_deadline::owners`) at `now`, with the owners
@@ -17587,6 +17589,7 @@ unsafe fn delay_timer_next_deadline(
 unsafe fn root_polled_owners(
     handler: &ExecNtHandler,
     now: nt_time::TimeSnapshot,
+    scoped_zw_wait: Option<Option<u64>>,
 ) -> [(Option<u64>, u64); timer_deadline::OWNER_COUNT] {
     timer_deadline::owners(now, timer_deadline::OwnerDeadlines {
         dispatcher: nt_user_host::dispatcher_deadlines::DispatcherDeadlines::collect(
@@ -17594,6 +17597,8 @@ unsafe fn root_polled_owners(
             handler.provider_timers.as_ref(),
             now,
         ),
+        hosted_zw_wait: scoped_zw_wait.unwrap_or_else(||
+            driver_launch::hosted_zw_wait_next_deadline(now)),
         user_timer: handler.user_timer_next_deadline(now),
         job_time: handler.job_time_sample_next_deadline(),
         component_resume: service_sec_image::component_resume::next_deadline(&handler.pm),

@@ -37,6 +37,7 @@ pub(super) fn queued_work_receive_poll_wake_due(now_100ns: u64) -> u64 {
 
 pub(super) struct OwnerDeadlines {
     pub dispatcher: nt_user_host::dispatcher_deadlines::DispatcherDeadlines,
+    pub hosted_zw_wait: Option<u64>,
     pub user_timer: Option<u64>,
     pub job_time: Option<u64>,
     pub component_resume: Option<u64>,
@@ -51,7 +52,7 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
 }
 
 /// How many owners the registry holds.
-pub(super) const OWNER_COUNT: usize = 70;
+pub(super) const OWNER_COUNT: usize = 71;
 
 /// The one registry of root-polled owners (#656): each owner's next deadline at this snapshot
 /// and the timer source it arms. The idle receive and every parked receive arm from it, so an
@@ -104,6 +105,7 @@ pub(super) unsafe fn owners(
             driver_launch::hosted_driver_wait_next_deadline(now),
             DELAY_TIMER_SOURCE_HOSTED_DRIVER,
         ),
+        (owner.hosted_zw_wait, DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT),
         (
             driver_launch::hosted_driver_dynamic_delete::next_deadline(),
             DELAY_TIMER_SOURCE_HOSTED_DYNAMIC_DELETE,

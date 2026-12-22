@@ -18433,6 +18433,24 @@ pub(crate) unsafe fn service_queued_callback_owner_due_wait(
     hosted_kernel_file_control::redrive_wait_for_owner(&mut *handler, wait)
 }
 
+/// The ordinary live root can redrive retained Zw waits independently of KeWait.
+pub(crate) unsafe fn hosted_zw_wait_next_deadline(now: nt_time::TimeSnapshot) -> Option<u64> {
+    hosted_kernel_file_control::wait_next_deadline(now)
+}
+
+/// Some denotes the selected queued ServiceOwnedWait scope even if its Zw wait
+/// is absent, already entered, or infinite. Only that saved token can publish
+/// a finite deadline for this held receive. Revalidate the claim before use.
+pub(crate) unsafe fn queued_callback_zw_wait_timer(
+    now: nt_time::TimeSnapshot,
+) -> Option<Option<(u64, u64)>> {
+    let Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)) = queued_callback_root_action()
+        else { return None; };
+    Some(hosted_work_queue_owner::queued_callback_parked_service_wait(selector)
+        .and_then(|wait| hosted_kernel_file_control::wait_deadline_for_owner(wait, now)
+            .map(|deadline| (deadline, wait.token))))
+}
+
 pub(crate) unsafe fn hosted_driver_wait_wake_due(now: nt_time::TimeSnapshot) -> u64 {
     hosted_driver_wait_wake_due_inner(now, None)
 }

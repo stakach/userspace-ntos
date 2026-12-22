@@ -533,6 +533,17 @@ enum WaitAdvance {
 }
 
 impl WaitWork {
+    fn next_deadline(&self, now: nt_time::TimeSnapshot) -> Option<u64> {
+        if self.reply_entered { return None; }
+        if self.selected_status.is_some() { return self.retry_at_100ns; }
+        let target = self.deadline.monotonic_target(now)?;
+        // An overdue absolute comparator projects to now, which would republish
+        // the same due owner at each receive. Preserve its actual ordered target.
+        Some(if self.deadline.is_due(now) {
+            self.deadline.ordering_key(now).clamp(0, u64::MAX as i128) as u64
+        } else { target })
+    }
+
     unsafe fn advance(&mut self, handler: &mut ExecNtHandler) -> WaitAdvance {
         let cancelled = runtime::retained_service_cancelled(
             self.route, self.dispatch, self.reply, self.token,
@@ -636,6 +647,28 @@ pub(crate) unsafe fn redrive_waits(handler: &mut ExecNtHandler) {
     let _ = drive_wait_at(handler, index, true);
 }
 
+/// A unique unentered WaitWork whose canonical parked token is still live.
+unsafe fn wait_index_for_owner(wait: crate::win32k_glue::ServiceWaitYield) -> Option<usize> {
+    if runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+        != Some((wait.reply, wait.token))
+    {
+        return None;
+    }
+    let rows = &*core::ptr::addr_of!(WAITS);
+    let mut matches = rows.iter().enumerate().filter_map(|(index, row)| {
+        let row = row.as_ref()?;
+        ((row.route, row.dispatch, row.reply, row.token)
+            == (wait.route, wait.dispatch, wait.reply, wait.token)).then_some((index, row))
+    });
+    let (index, row) = matches.next()?;
+    if row.reply_entered || matches.next().is_some()
+        || (&*core::ptr::addr_of!(WAIT_EXECUTING)).contains(&index)
+    {
+        return None;
+    }
+    Some(index)
+}
+
 /// An independently authenticated held receive can wake only its own WaitWork.
 /// The canonical parked token must still be exact; a foreign or entered row
 /// remains with its existing semantic retirement owner.
@@ -644,24 +677,38 @@ pub(crate) unsafe fn redrive_wait_for_owner(
     wait: crate::win32k_glue::ServiceWaitYield,
 ) -> u64 {
     let _durable = crate::allocator::enter_durable();
-    if runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
-        != Some((wait.reply, wait.token))
-    {
-        return 0;
-    }
-    let index = {
-        let rows = &*core::ptr::addr_of!(WAITS);
-        let mut matches = rows.iter().enumerate().filter_map(|(index, row)| {
-            let row = row.as_ref()?;
-            ((row.route, row.dispatch, row.reply, row.token)
-                == (wait.route, wait.dispatch, wait.reply, wait.token)).then_some((index, row))
-        });
-        let Some((index, row)) = matches.next() else { return 0; };
-        if row.reply_entered || matches.next().is_some() { return 0; }
-        index
-    };
+    let Some(index) = wait_index_for_owner(wait) else { return 0; };
     u64::from(matches!(drive_wait_at(handler, index, false),
         WaitAdvance::Acknowledged | WaitAdvance::Finished))
+}
+
+/// The selected held wait's finite target. No Reply, projection or retirement
+/// is authorized by reading a deadline.
+pub(crate) unsafe fn wait_deadline_for_owner(
+    wait: crate::win32k_glue::ServiceWaitYield,
+    now: nt_time::TimeSnapshot,
+) -> Option<u64> {
+    let index = wait_index_for_owner(wait)?;
+    (&*core::ptr::addr_of!(WAITS))[index].as_ref()?.next_deadline(now)
+}
+
+/// The ordinary root's next eligible finite wait, independent of the cyclic
+/// semantic-service cursor. A held receive supplies its exact owner instead.
+pub(crate) unsafe fn wait_next_deadline(now: nt_time::TimeSnapshot) -> Option<u64> {
+    let rows = &*core::ptr::addr_of!(WAITS);
+    let mut next = None;
+    for (index, row) in rows.iter().enumerate() {
+        let Some(row) = row.as_ref() else { continue; };
+        let Some(deadline) = row.next_deadline(now) else { continue; };
+        if next.is_some_and(|earlier| earlier <= deadline) { continue; }
+        let wait = crate::win32k_glue::ServiceWaitYield {
+            route: row.route, dispatch: row.dispatch, reply: row.reply, token: row.token,
+        };
+        if wait_index_for_owner(wait) == Some(index) {
+            next = Some(deadline);
+        }
+    }
+    next
 }
 
 pub(super) extern "win64" fn s_zw_wait_for_single_object(

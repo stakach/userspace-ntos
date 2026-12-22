@@ -130,6 +130,8 @@ unsafe fn collect_owned_deadline(now: nt_time::TimeSnapshot) -> Result<Option<(u
                     seed.dispatcher.provider_timers.as_ref(),
                     now,
                 ),
+                // WaitWork settlement needs the installed live root handler.
+                hosted_zw_wait: None,
                 // These stores are created only after take() transfers the dispatcher to runtime.
                 user_timer: None,
                 job_time: None,
