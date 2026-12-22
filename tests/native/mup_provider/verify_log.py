@@ -146,6 +146,48 @@ def verify(text):
 
 
 
+def is_kernel_handle(value):
+    tag = 0xffffffff80000000
+    return value & tag == tag and value != tag and value & 3 == 0
+
+
+def verify_system_thread_target(lines, thread, table, target_pid, wait_position):
+    """The explicit Process slot is closed independently before waiting on the child."""
+    created = []
+    closed = []
+    removals = []
+    for at, line in enumerate(lines):
+        if "[thread-target-" in line:
+            match = re.fullmatch(
+                r"\[thread-target-created\] process=(0x[0-9a-f]{16}) "
+                r"thread=(0x[0-9a-f]{16}) status=0x00000000", line)
+            if match:
+                created.append((at, int(match[1], 16), int(match[2], 16)))
+                continue
+            match = re.fullmatch(
+                r"\[thread-target-closed\] process=(0x[0-9a-f]{16}) close=0x00000000", line)
+            if match is None:
+                raise ValueError("invalid explicit System Thread target receipt")
+            closed.append((at, int(match[1], 16)))
+        if "[native-process-close]" in line:
+            match = re.fullmatch(
+                r"\[native-process-close\] handle=(0x[0-9a-f]{16}) "
+                r"table=([1-9][0-9]*) target-pid=([1-9][0-9]*) removed=([01])", line)
+            if match is None:
+                raise ValueError("invalid native Process close receipt")
+            removals.append((at, int(match[1], 16), match.group(2, 3, 4)))
+    if len(created) != 1 or len(closed) != 1:
+        raise ValueError("missing or duplicate explicit System Thread target receipt")
+    begin, process, child = created[0]
+    end, returned = closed[0]
+    if not is_kernel_handle(process) or process == thread or child != thread or returned != process:
+        raise ValueError("wrong Process or Thread handle in explicit target proof")
+    exact = [(at, fields) for at, value, fields in removals if value == process]
+    if (len(exact) != 1 or exact[0][1] != (table, target_pid, "1")
+            or not begin < exact[0][0] < end < wait_position):
+        raise ValueError("missing or incorrect canonical System Process close")
+
+
 def verify_system_thread_wait(text, *, focused=False):
     """Require the exact same handle across the source-built wait/close proof."""
     lines = text.splitlines()
@@ -165,9 +207,7 @@ def verify_system_thread_wait(text, *, focused=False):
         if match is None:
             raise ValueError(f"malformed or misordered system thread wait receipt: {line}")
         current = int(match[1], 16)
-        kernel_tag = 0xffffffff80000000
-        if (current & kernel_tag != kernel_tag or current == kernel_tag or current & 3
-                or handle is not None and current != handle):
+        if not is_kernel_handle(current) or handle is not None and current != handle:
             raise ValueError("invalid, untagged or foreign system thread wait handle")
         handle = current
     # The worker must finish this probe before beginning its existing File work.
@@ -224,6 +264,7 @@ def verify_system_thread_wait(text, *, focused=False):
     table, _, _, _, target_pid, _, _ = lifetime
     if table != target_pid:
         raise ValueError("tagged Thread wait table differs from System worker process")
+    verify_system_thread_target(lines, handle, table, target_pid, position)
     matched = [(at, status) for at, key, status in acks if key == identity]
     if len(matched) != 1 or matched[0][0] <= position or matched[0][1] != 0x102:
         raise ValueError("missing or incorrect exact finite Thread wait ACK")
@@ -267,6 +308,7 @@ def verify_thread_registration(text):
     if not separator:
         raise ValueError("no complete native receipts")
     if any(marker in trailing for marker in ("[thread-wait-", "[native-thread-",
+            "[thread-target-", "[native-process-close]",
             "[native-mup-registration-", "[mup-registration-proof]", "[mup-provider-register]")):
         raise ValueError("incomplete focused receipt")
     text = complete + "\n"
