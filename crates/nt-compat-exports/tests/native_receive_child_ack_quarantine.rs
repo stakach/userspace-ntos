@@ -77,7 +77,7 @@ impl Gate {
 pub static mut HANDOFF_GATE: Gate = Gate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64) }
+pub enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim: u64, file:u64, queued:Option<u64> } }
 pub enum AutonomousServiceProgress { Idle, Progressed, RootContained, RootRetained(u64) }
 pub fn ordinary_autonomous_retirement_scope() -> bool { false }
 
@@ -251,6 +251,7 @@ pub mod crate_paths {
             if EXPECTED_ZW_SCOPE.with(Cell::get)!=Some(scope){return Err(());}
             let token=match scope{
                 ReceiveScope::FileEntryZwWait(token)|ReceiveScope::QueuedZwWait(token)=>token,
+                ReceiveScope::QueuedFileEntryZwWait{file,..}=>file,
                 _=>return Err(()),
             };
             Ok(READY_ZW_TOKEN.with(Cell::get)==Some(token))
@@ -365,6 +366,33 @@ fn quarantined_independent_reply_preserves_exact_held_receive_scope(){
     }
 }
 #[test]
+fn queued_file_child_successor_returns_exact_scoped_selection(){
+    for queued in [None,Some(36)]{
+        let scope=ReceiveScope::QueuedFileEntryZwWait{claim:9,file:35,queued};
+        held_zw(scope,None,Some(35));
+        let outcome=unsafe{receive_waiting(0,true,scope)};
+        assert!(matches!(outcome,ReceiveOutcome::RetainedZwWaitReady(s) if s==scope));
+        assert_eq!(BLOCKING_RECEIVES.with(Cell::get),1);
+    }
+}
+#[test]
+fn queued_file_child_foreign_arrival_cannot_spend_the_scope(){
+    let scope=ReceiveScope::QueuedFileEntryZwWait{claim:9,file:35,queued:Some(36)};
+    held_zw(scope,None,Some(99));
+    let outcome=unsafe{receive_waiting(0,true,scope)};
+    assert!(matches!(outcome,ReceiveOutcome::Message((7,..))));
+    assert_eq!(BLOCKING_RECEIVES.with(Cell::get),2);
+}
+#[test]
+fn changed_queue_claim_fences_the_child_scope(){
+    let selected=ReceiveScope::QueuedFileEntryZwWait{claim:9,file:35,queued:None};
+    let stale=ReceiveScope::QueuedFileEntryZwWait{claim:8,file:35,queued:None};
+    held_zw(selected,Some(35),None);
+    let outcome=unsafe{receive_waiting(0,true,stale)};
+    assert!(matches!(outcome,ReceiveOutcome::RetainedFailure(ReceiveRetention::RetainedZwWait)));
+    assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
+}
+#[test]
 fn parentless_autonomous_gate_still_excludes_held_zw_wait_receive(){
     let scope=ReceiveScope::FileEntryZwWait(35);
     held_zw(scope,Some(35),None);
@@ -415,7 +443,7 @@ fn a_refused_receive_child_ack_is_contained() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "receive after a refused child ACK:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 10 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 13 passed"), "every case ran:\n{stdout}");
 }
 
 #[test]
