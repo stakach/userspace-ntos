@@ -12,7 +12,12 @@ pub(crate) const ROOT_THREAD_CAP: u64 = 1;
 /// Only the ordinary outer executor receive can hand a contained autonomous exit back
 /// to its no-message maintenance turn. Isolated and held receivers keep their own policy.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor }
+pub(crate) enum ReceiveScope {
+    Isolated,
+    OrdinaryExecutor,
+    FileEntryZwWait(u64),
+    QueuedZwWait(u64),
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum AutonomousServiceProgress {
@@ -40,6 +45,9 @@ pub(crate) enum ReceiveOutcome {
     AutonomousRootRetained(crate::spawn_hosts::AutonomousContinuationTicket),
     /// A polling receive found no message (#382). Only a parked turn's poll yields it.
     Empty,
+    /// The selected held owner's exact next Call (or late ACK) is now ready.
+    /// No new root message was delivered and no provider was entered.
+    RetainedZwWaitReady(ReceiveScope),
 }
 
 /// What the retained page-busy boundary retry found. It never polls, so it has no message.
@@ -173,6 +181,8 @@ impl ReceiveOutcome {
             Self::PageBusy(_) => {
                 panic!("page-blocked receive requires the outer service boundary")
             }
+            Self::RetainedZwWaitReady(_) =>
+                panic!("retained Zw wait requires the outer service boundary"),
             Self::Empty => panic!("only a parked turn's poll can find no message"),
             Self::AutonomousContained | Self::AutonomousRootRetained(_) =>
                 panic!("autonomous containment requires the outer executor"),
@@ -414,6 +424,13 @@ pub(crate) unsafe fn receive_waiting(
                 return ReceiveOutcome::RetainedFailure(ReceiveRetention::Boundary(refusal));
             }
         }
+        if matches!(scope, ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)) {
+            match crate::driver_launch::retained_zw_wait_receive_ready(scope) {
+                Ok(true) => return ReceiveOutcome::RetainedZwWaitReady(scope),
+                Ok(false) => {}
+                Err(()) => return ReceiveOutcome::RetainedFailure(ReceiveRetention::RetainedZwWait),
+            }
+        }
         let mut import_outcome = HostedReplyImport::RefusedNoEffect;
         let mut import_entry = None;
         let delivered = match runtime::take_hosted_with(|reply, _message| {
@@ -632,7 +649,11 @@ unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool, blocking: bool, 
                 print_str(cause.name());
                 print_str(b"\n");
             }
-            return receive_waiting(0, blocking, ReceiveScope::Isolated);
+            let retry_scope = match scope {
+                ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_) => scope,
+                _ => ReceiveScope::Isolated,
+            };
+            return receive_waiting(0, blocking, retry_scope);
         }
         return ReceiveOutcome::RetainedFailure(ReceiveRetention::UndeliveredReply);
     }

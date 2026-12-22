@@ -680,6 +680,35 @@ pub(crate) unsafe fn retains_wait_for_owner(wait: crate::win32k_glue::ServiceWai
         && wait_index_for_exact_key(wait).is_some()
 }
 
+/// A held receive may return to its exact owner for a retained successor or
+/// the first observable late ACK. Neither observation permits another send.
+pub(super) unsafe fn wait_receive_ready_for_owner(
+    wait: crate::win32k_glue::ServiceWaitYield,
+) -> Result<bool, ()> {
+    if !runtime::retained_service_wait_current_exact(
+        wait.route, wait.dispatch, wait.reply, wait.token).map_err(|_| ())?
+    {
+        return Err(());
+    }
+    let index = wait_index_for_exact_key(wait).ok_or(())?;
+    if runtime::running_lane().is_some() { return Ok(false); }
+    if runtime::service_wait_resume_ready_exact(
+        wait.route, wait.dispatch, wait.reply, wait.token).map_err(|_| ())?
+    {
+        return Ok(true);
+    }
+    if !(&*core::ptr::addr_of!(WAITS))[index].as_ref().is_some_and(|row| row.reply_entered)
+        || runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch)
+            .map_err(|_| ())?.is_some()
+    {
+        return Ok(false);
+    }
+    use nt_component_suspension::NestedRetainedReplyPhase as Phase;
+    Ok(runtime::retained_service_reply_owned_phase(
+        wait.route, wait.dispatch, wait.reply, wait.token).map_err(|_| ())?
+        == Phase::Acknowledged)
+}
+
 /// Reconcile an entered Reply only when its actual stored ACK has become
 /// observable. Keep the local semantic row and its actor/File ownership until
 /// the normal retirement pass; no scoped receive may send this Reply again.

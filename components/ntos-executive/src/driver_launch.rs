@@ -81280,6 +81280,41 @@ pub(crate) unsafe fn generic_file_entry_receive_scope() -> GenericFileEntryRecei
     Scope::Exact(receipt)
 }
 
+/// The selected queued claim may keep its exact Zw wait across the ACK and
+/// subsequent receive. The globally issued wait token identifies this wake.
+pub(crate) unsafe fn queued_zw_wait_receive_token(selector: QueuedCallbackSelector) -> Option<u64> {
+    let wait = hosted_work_queue_owner::queued_callback_retained_service_wait(selector)?;
+    hosted_kernel_file_control::retains_wait_for_owner(wait).then_some(wait.token)
+}
+
+/// Read-only readiness at the same receive boundary, including after a native
+/// arrival was retained. Revalidate the complete owner, not just its token.
+pub(crate) unsafe fn retained_zw_wait_receive_ready(
+    scope: crate::executive_ingress::ReceiveScope,
+) -> Result<bool, ()> {
+    use crate::executive_ingress::ReceiveScope;
+    let (wait, token) = match scope {
+        ReceiveScope::FileEntryZwWait(token) => {
+            let GenericFileEntryReceiveScope::Exact(selector) = generic_file_entry_receive_scope()
+                else { return Err(()); };
+            (selector.wait(), token)
+        }
+        ReceiveScope::QueuedZwWait(token) => {
+            let selector = match queued_callback_root_action() {
+                Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)
+                    | QueuedCallbackRootAction::RetryRestore(selector)) => selector,
+                _ => return Err(()),
+            };
+            let wait = hosted_work_queue_owner::queued_callback_retained_service_wait(selector)
+                .ok_or(())?;
+            (wait, token)
+        }
+        _ => return Err(()),
+    };
+    if wait.token != token { return Err(()); }
+    hosted_kernel_file_control::wait_receive_ready_for_owner(wait)
+}
+
 /// The newest exact suspended Hook File invocation may ACK its own Zw wait,
 /// while keeping the File IRP and parked entry parent in their existing row.
 pub(crate) unsafe fn service_generic_file_entry_wait_after(floor: u64) -> u64 {

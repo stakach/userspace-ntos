@@ -70,7 +70,7 @@ use std::sync::Mutex;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Turn { Next, Exit }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReceiveScope { Isolated, OrdinaryExecutor }
+enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64) }
 
 /// What the queue owner selects for the root now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -128,6 +128,10 @@ unsafe fn prepare_parked_file_entry_receive(_: &mut ParkedTurns, _: &ExecNtHandl
 struct ParkedTurns;
 impl ParkedTurns {
     fn file_entry_receive_pending(&self)->bool { false }
+    fn file_entry_receive_token(&self)->Option<u64> {
+        (*FILE_ENTRY_SCOPE.lock().unwrap()==Some(true)).then_some(73)
+    }
+    unsafe fn queued_zw_wait_receive_token(&self)->Option<u64> { None }
     /// The wake record (#382 step D) is not under test: a parked receive may block.
     unsafe fn receive_blocks(&mut self) -> bool { true }
     unsafe fn observe_park(&mut self) { effect("observe-park"); }
@@ -313,7 +317,7 @@ fn owned_pagein_arms_its_shot_with_the_callback_still_parked() {
 }
 
 #[test]
-fn exact_nonqueued_file_entry_wait_receives_in_isolated_scope() {
+fn exact_nonqueued_file_entry_wait_receives_in_scoped_hold() {
     let _guard=TEST_LOCK.lock().unwrap_or_else(|poison|poison.into_inner());
     {
         let mut s=state();s.pagein=false;s.fence=false;s.turns=0;s.effects.clear();
@@ -323,7 +327,7 @@ fn exact_nonqueued_file_entry_wait_receives_in_isolated_scope() {
     *FILE_ENTRY_SCOPE.lock().unwrap()=Some(true);
     let ready=unsafe{prepare_receive(&mut ingress,&mut ExecNtHandler,&mut exit,false)};
     *FILE_ENTRY_SCOPE.lock().unwrap()=None;
-    assert_eq!(ready,ControlFlow::Continue((true,ReceiveScope::Isolated)),
+    assert_eq!(ready,ControlFlow::Continue((true,ReceiveScope::FileEntryZwWait(73))),
         "a retained File entry parent must not fall through ordinary root receive");
     assert_eq!(state().effects,["gate","file-entry-arm"]);
 }

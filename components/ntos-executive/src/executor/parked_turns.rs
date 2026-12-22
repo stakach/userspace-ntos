@@ -184,6 +184,39 @@ impl ParkedTurns {
         self.file_entry_receive.is_some()
     }
 
+    pub(super) fn file_entry_receive_token(&self) -> Option<u64> {
+        match self.file_entry_receive {
+            Some(FileEntryReceiveState::Armed(selector)) => Some(selector.token()),
+            _ => None,
+        }
+    }
+
+    pub(super) unsafe fn queued_zw_wait_receive_token(&self) -> Option<u64> {
+        if self.add_device.is_some() { return None; }
+        crate::driver_launch::queued_zw_wait_receive_token(self.queued_callback_top()?)
+    }
+
+    /// A no-message readiness result keeps the same root owner; the normal
+    /// selection pass still owns all Reply reconciliation/restore effects.
+    pub(super) unsafe fn retained_zw_wait_receipt_exact(
+        &self, scope: crate::executive_ingress::ReceiveScope,
+    ) -> bool {
+        use crate::executive_ingress::ReceiveScope;
+        use crate::driver_launch::GenericFileEntryReceiveScope as Scope;
+        match scope {
+            ReceiveScope::FileEntryZwWait(token) =>
+                self.add_device.is_none() && self.queued_callbacks.is_empty()
+                    && matches!(self.file_entry_receive,
+                        Some(FileEntryReceiveState::Armed(selector))
+                            if selector.token() == token
+                                && crate::driver_launch::generic_file_entry_receive_scope()
+                                    == Scope::Exact(selector)),
+            ReceiveScope::QueuedZwWait(token) =>
+                self.file_entry_receive.is_none() && self.queued_zw_wait_receive_token() == Some(token),
+            _ => false,
+        }
+    }
+
     /// Consume one received event against the exact File-owned receipt. A
     /// changed owner, or a failed physical ACK, keeps an explicit fence; a
     /// later invocation cannot mistake it for a new unconsumed notification.

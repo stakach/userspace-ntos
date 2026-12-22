@@ -2049,6 +2049,8 @@ pub(crate) struct GenericFileEntryWaitSelector {
 }
 
 impl GenericFileEntryWaitSelector {
+    pub(crate) fn token(self) -> u64 { self.token }
+
     pub(super) fn wait(self) -> crate::win32k_glue::ServiceWaitYield {
         crate::win32k_glue::ServiceWaitYield {
             route: self.route, dispatch: self.dispatch, reply: self.reply, token: self.token,

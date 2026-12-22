@@ -42,6 +42,8 @@ pub enum ReceiveRetention {
     ReceiveError,
     /// A root-origin autonomous retirement still owns unresolved physical custody.
     AutonomousRetirement,
+    /// The selected held Zw wait no longer owns this exact receive scope.
+    RetainedZwWait,
     /// A Reply that was not delivered could not be quarantined.
     UndeliveredReply,
 }
