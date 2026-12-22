@@ -17,7 +17,7 @@ fn actual_hosted_thread_wait_and_file_custody() {
     fixture.push_str("\nmod hosted_kernel_file_control { use super::*;\n");
     fixture.push_str(item(CONTROL,"fn lookup_file("));
     fixture.push('\n');
-    let start=CONTROL.find("struct WaitWork {").unwrap();
+    let start=CONTROL.find("enum WaitTarget {").unwrap();
     let end=CONTROL[start..].find("pub(super) extern \"win64\" fn s_zw_wait_for_single_object(").unwrap()+start;
     fixture.push_str(&CONTROL[start..end]);
     fixture.push_str(&item(CONTROL,"pub(super) extern \"win64\" fn s_zw_wait_for_single_object(").replace("extern \"win64\"","extern \"C\""));
@@ -69,7 +69,11 @@ fn real_pm_thread_reference_survives_handle_close_and_observes_termination() {
     let public=pm.insert_handle(creator,HandleObject::Thread(thread),SYNCHRONIZE).unwrap();
     let mut reference=pm.reference_native_ps_handle(kernel,u64::from(public),Some(PsHandleType::Thread),SYNCHRONIZE).unwrap();
     assert_eq!((reference.object(),reference.body()),(HandleObject::Thread(thread),0x6000));
-    assert!(!pm.is_thread_signaled(thread));
+    assert!(!reference.thread_wait_signaled(&pm).unwrap());
+    let mut process_reference=pm.reference_native_ps_handle(kernel,u64::MAX,Some(PsHandleType::Process),0).unwrap();
+    assert_eq!(process_reference.thread_wait_signaled(&pm).unwrap_err(),
+        nt_process::native_handle::STATUS_OBJECT_TYPE_MISMATCH);
+    process_reference.release(&mut pm).unwrap();
     let tagged=pm.insert_authorized_native_ps_handle(kernel,&reference,SYNCHRONIZE,
         nt_process::native_handle::OBJ_KERNEL_HANDLE).unwrap();
     assert_eq!(tagged & nt_process::native_handle::KERNEL_HANDLE_TAG,
@@ -85,12 +89,14 @@ fn real_pm_thread_reference_survives_handle_close_and_observes_termination() {
     assert_eq!(reused,public,"fixture reuses the closed handle-table slot");
     assert_eq!(pm.lookup_handle(creator,reused),Some(HandleObject::Thread(creator_tid)));
     assert_eq!(reference.object(),HandleObject::Thread(thread));
+    assert!(!reference.thread_wait_signaled(&pm).unwrap());
     assert!(!pm.is_thread_signaled(creator_tid));
     pm.terminate_thread(thread,0).unwrap();
-    assert!(pm.is_thread_signaled(thread));
+    assert!(reference.thread_wait_signaled(&pm).unwrap());
     assert!(pm.validate_thread_lifetime(lifetime));
     reference.release(&mut pm).unwrap();
     assert!(!reference.is_held());
+    assert_eq!(reference.thread_wait_signaled(&pm).unwrap_err(),nt_process::STATUS_INVALID_HANDLE);
     assert_eq!(pm.lookup_handle(creator,reused),Some(HandleObject::Thread(creator_tid)));
     pm.close_handle(creator,reused).unwrap();
 }
@@ -175,6 +181,7 @@ mod nt_process {
         pub struct NativeThreadProcessReference(bool);
         impl NativeThreadProcessReference {
             pub fn new()->Self{ACTORS.fetch_add(1,Ordering::Relaxed);Self(true)}
+            pub fn validate(&self,_:&Pm)->Result<(),u32>{assert!(self.0);Ok(())}
             pub fn release(&mut self,_:&mut Pm)->Result<(),u32>{assert!(self.0);self.0=false;ACTORS.fetch_sub(1,Ordering::Relaxed);Ok(())}
         }
         pub struct NativeObjectReference(bool);
@@ -183,6 +190,7 @@ mod nt_process {
             pub fn object(&self)->HandleObject{HandleObject::Thread(THREAD)}
             pub fn body(&self)->u64{0x6000}
             pub fn information(&self)->Info{Info{granted_access:Some(GRANT.load(Ordering::Relaxed) as u32)}}
+            pub fn thread_wait_signaled(&self,pm:&Pm)->Result<bool,u32>{assert!(self.0);Ok(pm.is_thread_signaled(THREAD))}
             pub fn release(&mut self,_:&mut Pm)->Result<(),u32>{assert!(self.0);self.0=false;THREAD_REFS.fetch_sub(1,Ordering::Relaxed);Ok(())}
         }
     }

@@ -15,6 +15,10 @@ fn actual_scoped_file_wait_does_not_drive_foreign_rows() {
         item(TIME,"pub struct TimeSnapshot {"), item(TIME,"pub enum Deadline {").replace("    #[default]\n", ""),
         item(TIME,"impl Deadline {"));
     fixture.push_str("\nmod hosted_kernel_file_control { use super::*;\n");
+    fixture.push_str(item(CONTROL, "enum WaitTarget {"));
+    fixture.push('\n');
+    fixture.push_str(item(CONTROL, "fn release_wait_owners("));
+    fixture.push('\n');
     fixture.push_str(item(CONTROL, "struct WaitWork {"));
     let start = CONTROL.find("const WAIT_REPLY_RETRY_100NS:").unwrap();
     let end = CONTROL.find("pub(crate) unsafe fn submit_wait(").unwrap();
@@ -145,10 +149,17 @@ fn nt_time_snapshot()->nt_kernel_exec::TimeSnapshot {
     nt_kernel_exec::TimeSnapshot{monotonic_100ns:now,system_time_100ns:now,clock_generation:1}
 }
 fn monotonic_time_100ns()->u64 { NOW.load(Ordering::Relaxed) }
-struct Pm;
+pub(crate) struct Pm;
+mod nt_process { pub(crate) type ProcessManager = super::Pm; }
+struct NativeObjectReference;
+impl NativeObjectReference {
+    fn thread_wait_signaled(&self,_:&Pm)->Result<bool,u32>{unreachable!("File fixture has no Thread owner")}
+    fn release(&mut self,_:&mut Pm)->Result<(),u32>{unreachable!("File fixture has no Thread owner")}
+}
 struct NativeThreadProcessReference(u64);
 impl NativeThreadProcessReference {
-    fn release(&mut self,_:&mut Pm)->Result<(),()> {
+    fn validate(&self,_:&Pm)->Result<(),u32> { Ok(()) }
+    fn release(&mut self,_:&mut Pm)->Result<(),u32> {
         RELEASES.lock().unwrap().push(self.0); Ok(())
     }
 }
@@ -213,7 +224,7 @@ mod runtime {
 const CASES: &str = r#"
 fn new_work(w:Wait)->WaitWork {
     WaitWork{route:w.route,dispatch:w.dispatch,reply:w.reply,token:w.token,
-        actor:NativeThreadProcessReference(w.token),file:crate::hosted_file_capture::Capture(w.token),
+        actor:NativeThreadProcessReference(w.token),target:WaitTarget::File(crate::hosted_file_capture::Capture(w.token)),
         deadline:nt_kernel_exec::Deadline::Infinite, selected_status:None,
         retry_at_100ns:None,reply_entered:false}
 }

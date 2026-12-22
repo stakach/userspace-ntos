@@ -1,9 +1,9 @@
-//! Hosted ZwFsControlFile and file-handle wait, using canonical RoutedFile ownership.
+//! Hosted ZwFsControlFile and typed File/Thread waits over canonical retained objects.
 
 use nt_hosted_runtime::CompletionStep;
 use super::*;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
-use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference};
+use nt_process::native_handle::{NativeHandleCaller, NativeObjectReference, NativeThreadProcessReference, PsHandleType};
 
 const HEADER_BYTES: usize = 32;
 const STATUS_CANCELLED_LOCAL: u32 = 0xc000_0120;
@@ -421,13 +421,72 @@ pub(super) extern "win64" fn s_zw_fs_control_file(
     final_status
 }
 
+enum WaitTarget {
+    File(super::hosted_file_capture::Capture),
+    Thread(NativeObjectReference),
+}
+
+fn release_wait_owners(
+    pm: &mut nt_process::ProcessManager,
+    actor: &mut NativeThreadProcessReference,
+    target: &mut WaitTarget,
+) -> Result<(), u32> {
+    if let WaitTarget::Thread(reference) = target {
+        // Preflight the actor before changing the second pointer count. Both
+        // references prevent reclaim/reactivation of their exact generations.
+        actor.validate(pm)?;
+        reference.release(pm)?;
+    }
+    actor.release(pm)
+}
+
+unsafe fn lookup_wait_target(
+    caller: NativeHandleCaller,
+    handle: u64,
+) -> Result<(WaitTarget, NativeThreadProcessReference), u32> {
+    match lookup_file(caller, handle, None) {
+        Ok((file_id, device_id, grant, mut actor)) => {
+            match super::hosted_file_capture::capture(file_id, device_id, grant) {
+                Ok(file) => Ok((WaitTarget::File(file), actor)),
+                Err(status) => {
+                    crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+                        .expect("unadmitted hosted File wait actor");
+                    Err(status)
+                }
+            }
+        }
+        Err(status) if status == nt_process::native_handle::STATUS_OBJECT_TYPE_MISMATCH => {
+            // Preserve the File lookup's refusal for other object types and pseudo
+            // handles. Admit only a visible canonical native Thread table entry.
+            crate::service_sec_image::with_provider_process_manager(|pm| {
+                if !matches!(pm.inspect_native_close_target(caller, handle),
+                    Ok(target) if matches!(target.object(), nt_process::HandleObject::Thread(_)))
+                {
+                    return Err(status);
+                }
+                let mut actor = pm.reference_native_requestor(caller)?;
+                match pm.reference_native_ps_handle(
+                    caller, handle, Some(PsHandleType::Thread), SYNCHRONIZE_ACCESS,
+                ) {
+                    Ok(reference) => Ok((WaitTarget::Thread(reference), actor)),
+                    Err(status) => {
+                        actor.release(pm).expect("unadmitted hosted Thread wait actor");
+                        Err(status)
+                    }
+                }
+            })
+        }
+        Err(status) => Err(status),
+    }
+}
+
 struct WaitWork {
     route: nt_component_suspension::peer_registry::PeerRoute,
     dispatch: nt_component_suspension::LaneDispatchIdentity,
     reply: u64,
     token: u64,
     actor: NativeThreadProcessReference,
-    file: super::hosted_file_capture::Capture,
+    target: WaitTarget,
     deadline: nt_kernel_exec::Deadline,
     selected_status: Option<i32>,
     retry_at_100ns: Option<u64>,
@@ -467,46 +526,54 @@ pub(crate) unsafe fn submit_wait(
         Ok(reply) => reply,
         _ => return Some(STATUS_INVALID_HANDLE),
     };
-    let (file_id, device_id, grant, mut actor) = match lookup_file(caller, handle, None) {
-        Ok(file) => file,
+    let (mut target, mut actor) = match lookup_wait_target(caller, handle) {
+        Ok(owned) => owned,
         Err(status) => return Some(status as i32),
-    };
-    let file = match super::hosted_file_capture::capture(file_id, device_id, grant) {
-        Ok(file) => file,
-        Err(status) => {
-            crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
-                .expect("unadmitted hosted File wait actor");
-            return Some(status as i32);
-        }
     };
     let deadline = match timeout_code {
         0 => nt_kernel_exec::Deadline::Infinite,
         1 => nt_kernel_exec::Deadline::from_nt_timeout(Some(0), crate::nt_time_snapshot()),
         2 => nt_kernel_exec::Deadline::from_nt_timeout(Some(timeout_arg as i64), crate::nt_time_snapshot()),
         _ => {
-            crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
-                .expect("invalid hosted File wait actor");
+            crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
+                .expect("invalid hosted wait owners");
             return Some(STATUS_INVALID_PARAMETER);
         }
     };
+    if let WaitTarget::Thread(reference) = &target {
+        let signaled = crate::service_sec_image::with_provider_process_manager(|pm| {
+            reference.thread_wait_signaled(pm)
+        });
+        let status = match signaled {
+            Ok(true) => Some(STATUS_SUCCESS),
+            Ok(false) if deadline.is_due(crate::nt_time_snapshot()) => Some(STATUS_TIMEOUT_LOCAL as i32),
+            Ok(false) => None,
+            Err(status) => Some(status as i32),
+        };
+        if let Some(status) = status {
+            crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
+                .expect("immediate hosted Thread wait owners");
+            return Some(status);
+        }
+    }
     let slot = (&*core::ptr::addr_of!(WAITS)).iter().enumerate().find_map(|(i, row)| {
         (row.is_none() && !(&*core::ptr::addr_of!(WAIT_EXECUTING)).contains(&i)).then_some(i)
     });
     if slot.is_none() && (&mut *core::ptr::addr_of_mut!(WAITS)).try_reserve(1).is_err() {
-        crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
-            .expect("unadmitted hosted File wait actor");
+        crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
+            .expect("unadmitted hosted wait owners");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
     let token = match runtime::next_service_wait_token() {
         Ok(token) => token,
         Err(_) => {
-            crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
-                .expect("unadmitted hosted File wait actor");
+            crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
+                .expect("unadmitted hosted wait owners");
             return Some(STATUS_INSUFFICIENT_RESOURCES);
         }
     };
     let work = WaitWork {
-        route, dispatch, reply, token, actor, file, deadline,
+        route, dispatch, reply, token, actor, target, deadline,
         selected_status: None, retry_at_100ns: None, reply_entered: false,
     };
     let index = if let Some(index) = slot {
@@ -518,9 +585,9 @@ pub(crate) unsafe fn submit_wait(
         rows.len() - 1
     };
     if runtime::park_retained_service(route, token).is_err() {
-        let mut work = (&mut *core::ptr::addr_of_mut!(WAITS))[index].take().expect("unparked File wait");
-        crate::service_sec_image::with_provider_process_manager(|pm| work.actor.release(pm))
-            .expect("unparked File wait actor");
+        let mut work = (&mut *core::ptr::addr_of_mut!(WAITS))[index].take().expect("unparked hosted wait");
+        crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut work.actor, &mut work.target))
+            .expect("unparked hosted wait owners");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
     None
@@ -551,25 +618,27 @@ impl WaitWork {
         if self.reply_entered {
             let acked = runtime::reconcile_retained_service_reply(
                 self.route, self.dispatch, self.reply, self.token,
-            ).expect("hosted File wait Reply identity");
+            ).expect("hosted wait Reply identity");
             if !acked {
                 if !cancelled { return WaitAdvance::Pending; }
                 runtime::acknowledge_retained_service_cancellation(
                     self.route, self.dispatch, self.reply, self.token,
-                ).expect("sealed hosted File wait cancellation");
+                ).expect("sealed hosted wait cancellation");
             } else {
                 runtime::retire_stopped_acknowledged_retained_service(
                     self.route, self.dispatch, self.reply, self.token,
-                ).expect("hosted File wait Reply retirement");
+                ).expect("hosted wait Reply retirement");
             }
-            self.actor.release(&mut handler.pm).expect("hosted File wait actor identity");
+            release_wait_owners(&mut handler.pm, &mut self.actor, &mut self.target)
+                .expect("hosted wait owner identity");
             return WaitAdvance::Finished;
         }
         if cancelled {
             runtime::acknowledge_retained_service_cancellation(
                 self.route, self.dispatch, self.reply, self.token,
-            ).expect("sealed hosted File wait cancellation");
-            self.actor.release(&mut handler.pm).expect("hosted File wait actor identity");
+            ).expect("sealed hosted wait cancellation");
+            release_wait_owners(&mut handler.pm, &mut self.actor, &mut self.target)
+                .expect("hosted wait owner identity");
             return WaitAdvance::Finished;
         }
         let status = if let Some(status) = self.selected_status {
@@ -582,7 +651,11 @@ impl WaitWork {
             { return WaitAdvance::Pending; }
             status
         } else {
-            let status = match handler.file_completion.is_signaled(self.file.file_id()) {
+            let signaled = match &self.target {
+                WaitTarget::File(file) => handler.file_completion.is_signaled(file.file_id()),
+                WaitTarget::Thread(reference) => reference.thread_wait_signaled(&handler.pm),
+            };
+            let status = match signaled {
                 Ok(true) => Some(STATUS_SUCCESS),
                 Ok(false) if self.deadline.is_due(crate::nt_time_snapshot()) => Some(STATUS_TIMEOUT_LOCAL as i32),
                 Ok(false) => None,
