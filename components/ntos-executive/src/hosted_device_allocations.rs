@@ -360,6 +360,14 @@ impl TemporaryPoolPin {
 }
 // FILE_OBJECT storage has the same pool exclusion requirement as Device projections. Its
 // constructor name is captured before the driver's CREATE callback can mutate FileName.Buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CreateNameOwner {
+    pub(super) file_id: u64,
+    pub(super) binding_generation: u64,
+    pub(super) file_address: u64,
+    pub(super) canonical_irp: u64,
+}
+
 struct FileStorageRow {
     instance: DriverInstance,
     domain: HostedDomainIdentity,
@@ -371,6 +379,7 @@ struct FileStorageRow {
     canonical_unbound: bool,
     name_freed: bool,
     file_freed: bool,
+    deferred_name_owner: Option<CreateNameOwner>,
 }
 static mut FILE_ROWS: Vec<FileStorageRow> = Vec::new();
 #[derive(Clone, Copy)]
@@ -911,14 +920,13 @@ pub(super) unsafe fn retire_unpublished_transferred_monitor_array(
     retire_owned_temporary_pool_allocation(pin)
 }
 
-/// The returned lock spans the subsequent generic free, preventing publication in between.
-pub(super) fn generic_free_admission(
+fn projection_protects_address(
     inst: DriverInstance,
+    domain: HostedDomainIdentity,
     address: u64,
-) -> Result<Guard, nt_status::NtStatus> {
-    let guard = lock();
-    let domain = validate_arena(inst)?;
-    if ledger().protects_address(domain, address)
+    exempt_file_name: Option<usize>,
+) -> bool {
+    ledger().protects_address(domain, address)
         || dma_adapter_pair::protects(inst, address)
         || dma_private_graph::protects(inst, address)
         || interrupt_projection::protects(inst, address)
@@ -927,19 +935,92 @@ pub(super) fn generic_free_admission(
                 && (contains_allocation(row.allocation, address)
                     || row.owned_vpb.is_some_and(|vpb| contains_allocation(vpb, address)))
         })
-        || file_rows()
-            .iter()
-            .any(|row| same_pool(row.instance, inst) && protects_file_member(row, address))
+        || file_rows().iter().enumerate().any(|(index, row)| {
+            same_pool(row.instance, inst)
+                && if Some(index) == exempt_file_name {
+                    !row.file_freed && contains_allocation(row.file, address)
+                } else {
+                    protects_file_member(row, address)
+                }
+        })
         || temporary_pins().iter().any(|row| {
             same_pool(row.instance, inst) && contains_allocation(row.allocation, address)
         })
         || video_pins().iter().any(|row| {
             same_pool(row.instance, inst) && contains_allocation(row.allocation, address)
         })
-    {
+}
+
+fn create_name_row(
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    owner: CreateNameOwner,
+    address: u64,
+) -> Option<usize> {
+    if owner.canonical_irp == 0 || owner.binding_generation == 0 {
+        return None;
+    }
+    file_rows().iter().position(|row| {
+        same_arena(row.instance, inst) && row.domain == domain
+            && row.file_id == owner.file_id && row.file.component_address == owner.file_address
+            && row.binding_generation == owner.binding_generation
+            && !row.publishing && !row.canonical_unbound && !row.file_freed && !row.name_freed
+            && row.name.component_address == address
+            && row.deferred_name_owner.is_none_or(|current| current == owner)
+    })
+}
+
+/// The returned lock spans the subsequent generic free, preventing publication in between.
+pub(super) fn generic_free_admission(
+    inst: DriverInstance,
+    address: u64,
+) -> Result<Guard, nt_status::NtStatus> {
+    source_create_name_free_admission(inst, address, None).map(|(guard, _)| guard)
+}
+
+/// Only an authenticated CREATE source can select the old name, and only the selected
+/// File name exclusion may be skipped. The caller must still check all source pool owners.
+/// True requires deferred retirement under this guard; it never permits physical free.
+pub(super) fn source_create_name_free_admission(
+    inst: DriverInstance,
+    address: u64,
+    owner: Option<CreateNameOwner>,
+) -> Result<(Guard, bool), nt_status::NtStatus> {
+    let guard = lock();
+    let domain = validate_arena(inst)?;
+    let selected = owner.and_then(|owner| create_name_row(inst, domain, owner, address));
+    if projection_protects_address(inst, domain, address, selected) {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
-    Ok(guard)
+    Ok((guard, selected.is_some()))
+}
+
+/// Commit a deferred old-name retirement after the source admission and pool lock.
+/// Retain the original physical generation until an authenticated terminal reconciliation.
+pub(super) unsafe fn defer_create_name_free_unlocked(
+    _guard: &Guard,
+    inst: DriverInstance,
+    owner: CreateNameOwner,
+    expected: SourcePoolAllocationIdentity,
+) -> Result<(), nt_status::NtStatus> {
+    let domain = validate_arena(inst)?;
+    let index = create_name_row(inst, domain, owner, expected.component_address)
+        .ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
+    if projection_protects_address(inst, domain, expected.component_address, Some(index)) {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
+    let row = &mut file_rows()[index];
+    if expected != row.name || allocation(inst, row.name.component_address)? != row.name
+        || allocation(inst, row.file.component_address)? != row.file
+    {
+        return Err(nt_status::NtStatus::INVALID_HANDLE);
+    }
+    let file_exec = inst.exec_pool_va + row.file.component_address - FSD_POOL_VADDR;
+    if read_unaligned((file_exec + 0x60) as *const u64) != row.name.component_address {
+        return Err(nt_status::NtStatus::INVALID_PARAMETER);
+    }
+    row.deferred_name_owner = Some(owner);
+    Ok(())
 }
 
 /// Capture both exact physical allocations while CREATE still owns the unentered driver call.
@@ -999,6 +1080,7 @@ pub(super) unsafe fn protect_file_storage(
             instance: inst, domain, file_id, file, name,
             publishing: true, binding_generation: 0,
             canonical_unbound: false, name_freed: false, file_freed: false,
+            deferred_name_owner: None,
         });
         Ok(())
     })();
@@ -1037,6 +1119,7 @@ pub(super) fn mark_file_unbound_exact(
         same_arena(row.instance, inst) && row.file_id == file_id
             && row.file.component_address == address
             && !row.publishing && row.binding_generation == generation && generation != 0
+            && row.deferred_name_owner.is_none()
     }) else { return false; };
     row.canonical_unbound = true;
     true
@@ -1104,7 +1187,7 @@ pub(super) unsafe fn retire_file_storage(
             && row.file_id == file_id && row.file.component_address == address
     }).ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
     let row = &mut file_rows()[index];
-    if row.publishing || !row.canonical_unbound {
+    if row.publishing || !row.canonical_unbound || row.deferred_name_owner.is_some() {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
     if !row.name_freed {
@@ -1151,7 +1234,7 @@ pub(super) fn acknowledge_file_storage_retirement(
         same_arena(row.instance, inst) && row.domain == domain
             && row.file_id == file_id && row.file.component_address == address
             && row.file.pool_generation == file_generation && row.canonical_unbound
-            && row.name_freed && row.file_freed
+            && row.name_freed && row.file_freed && row.deferred_name_owner.is_none()
     }) else {
         return if file_acks().iter().any(|ack| {
             same_arena(ack.instance, inst) && ack.domain == domain

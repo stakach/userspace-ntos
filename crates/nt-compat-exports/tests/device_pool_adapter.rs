@@ -981,20 +981,37 @@ unsafe fn populate_create_name_fixture(pool: &Pool, file_id: u64) -> (CreateName
     }, replacement)
 }
 
-// The current ordinary ExFreePool path reaches this real protection gate.
-// For GREEN replace the adapter with the dedicated CREATE-authorized native
-// deferred name-retirement receipt. Generic free must remain strict; the
-// ExFreePool wrapper already accepts STATUS_PENDING without a second send.
+fn create_name_owner(owner: CreateNameFixtureOwner) -> native::CreateNameOwner {
+    native::CreateNameOwner {
+        file_id: owner.file_id,
+        binding_generation: owner.binding,
+        file_address: owner.file,
+        canonical_irp: owner.canonical_irp,
+    }
+}
+
 unsafe fn active_create_name_free(
-    inst: DriverInstance, _owner: CreateNameFixtureOwner, address: u64,
+    inst: DriverInstance, owner: CreateNameFixtureOwner, address: u64,
 ) -> nt_status::NtStatus {
-    let _projection = match native::generic_free_admission(inst, address) {
-        Ok(guard) => guard,
+    let proof = create_name_owner(owner);
+    let (projection, selected) = match native::source_create_name_free_admission(inst, address, Some(proof)) {
+        Ok(admission) => admission,
         Err(status) => return status,
     };
     let Some(_pool) = hosted_instance_pool_lock(inst.exec_pool_va) else {
         return nt_status::NtStatus::DEVICE_BUSY;
     };
+    if selected {
+        let expected = nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity {
+            component_address: address,
+            pool_generation: owner.name_generation,
+            capacity: 0x100,
+        };
+        return match native::defer_create_name_free_unlocked(&projection, inst, proof, expected) {
+            Ok(()) => nt_status::NtStatus::PENDING,
+            Err(status) => status,
+        };
+    }
     if hosted_instance_pool_free_unlocked(inst, address) { nt_status::NtStatus::SUCCESS }
     else { nt_status::NtStatus::INVALID_HANDLE }
 }
@@ -1021,6 +1038,17 @@ fn exact_bound_create_defers_constructor_name_retirement_until_replacement_is_ow
             let (owner, replacement) = populate_create_name_fixture(&pool, 910);
             assert_eq!(native::file_storage_bound_generation(pool.inst, owner.file_id, owner.file), Some(3));
             let result = active_create_name_free(pool.inst, owner, owner.name);
+            if result == nt_status::NtStatus::PENDING {
+                assert_eq!(active_create_name_free(pool.inst, owner, owner.name), result);
+                let mut foreign_irp = owner;
+                foreign_irp.canonical_irp += 1;
+                assert_eq!(active_create_name_free(pool.inst, foreign_irp, owner.name),
+                    nt_status::NtStatus::DEVICE_BUSY);
+                assert!(native::generic_free_admission(pool.inst, owner.name).is_err());
+                assert!(!native::mark_file_unbound_exact(pool.inst, owner.file_id, owner.file, owner.binding));
+                assert_eq!(native::retire_file_storage(pool.inst, owner.file_id, owner.file),
+                    Err(nt_status::NtStatus::DEVICE_BUSY));
+            }
             let (old_free, file_free) = {
                 let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
                 (hosted_instance_pool_allocation_is_free_unlocked(pool.inst, owner.name),
