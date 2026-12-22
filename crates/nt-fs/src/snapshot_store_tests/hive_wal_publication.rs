@@ -449,6 +449,39 @@ fn anchor_named_log_record(
     disk
 }
 
+fn try_anchor_named_log_record_with_capacity(
+    store: SnapshotBlockStore,
+    mut disk: CachedDisk,
+    file_id: u64,
+    expected_len: u64,
+    record: &[u8],
+) -> (CachedDisk, Result<(), u32>) {
+    let pair = store.verify_paired_volume_snapshot(&mut disk).unwrap();
+    let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();
+    let wal = RegistryWal::recover(range, 77).unwrap();
+    let (range, continuation) = wal.into_continuation().ok().unwrap();
+    let disk = range.into_device();
+    if let Err(status) = pair.check_named_hive_replay_capacity(&disk, &continuation, record.len()) {
+        return (disk, Err(status));
+    }
+    let payload = crate::encode_hive_log_wal_payload(HiveLogWalPayload {
+        file_id, expected_log_len: expected_len, path: SOFTWARE_LOG, record,
+    }).unwrap();
+    let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();
+    let mut wal = unsafe { RegistryWal::resume_from_continuation(range, continuation, pair.anchor()) }
+        .ok().unwrap();
+    wal.begin(payload).unwrap();
+    wal.prepare().unwrap();
+    wal.commit().unwrap();
+    let verified = wal.into_verified_device().unwrap().into_full_device();
+    let mut update = WalSnapshotAnchorUpdate::admit_verified_wal_pair(store, verified, pair)
+        .ok().unwrap();
+    update.advance().unwrap();
+    let (disk, receipt) = update.into_anchored_publication().ok().unwrap();
+    let _ = receipt.into_parts();
+    (disk, Ok(()))
+}
+
 #[test]
 fn named_hive_log_fold_and_next_wal_record_recover_from_durable_pair() {
     let store = SnapshotBlockStore::new(0, 32);
@@ -609,6 +642,163 @@ fn clean_folded_volume_recovers_later_anchored_suffix_from_either_snapshot() {
         assert_eq!(nt_hive_core::try_replay_log_complete(&mut hive, &log, 0), Ok(2));
         assert!(hive.open_key("EarlierEdit").is_some());
         assert!(hive.open_key("LaterEdit").is_some());
+    }
+}
+
+#[test]
+fn anchored_hive_suffix_recovery_remains_within_durable_capacity_after_unpublished_shrink() {
+    const ORDINARY_FILE: &str = r"\??\C:\Windows\ordinary-checkpoint.bin";
+    let store = SnapshotBlockStore::new(0, 32);
+    let mut disk = CachedDisk::with_sectors(64);
+    let capacity = store.payload_capacity(&disk).unwrap();
+    let mut volume = crate::FileSystem::new(crate::MemFs::new());
+    assert!(volume.provision_file(SOFTWARE_LOG, b""));
+    assert!(volume.provision_file(ORDINARY_FILE, b"x"));
+    let file_id = volume.existing_file_id(SOFTWARE_LOG).unwrap();
+    let first = nt_hive_core::encode_log_record(&nt_hive_core::HiveLogOp::CreateKey {
+        path: "FirstEdit",
+    }, 1);
+    let second = nt_hive_core::encode_log_record(&nt_hive_core::HiveLogOp::CreateKey {
+        path: "SecondEdit",
+    }, 2);
+    let first_payload = HiveLogWalPayload {
+        file_id, expected_log_len: 0, path: SOFTWARE_LOG, record: &first,
+    };
+    let second_payload = HiveLogWalPayload {
+        file_id, expected_log_len: first.len() as u64, path: SOFTWARE_LOG, record: &second,
+    };
+
+    // Measure the exact first-record growth using the real snapshot serializer rather
+    // than assuming a format overhead. Leave room for precisely that first append.
+    let small = volume.export_volume_snapshot().unwrap();
+    let mut sized = crate::FileSystem::from_volume_snapshot(&small).unwrap();
+    assert_eq!(sized.replay_hive_log_wal_payload(first_payload),
+        Ok(crate::HiveLogWalReplay::Appended));
+    let after_first = sized.export_volume_snapshot().unwrap().len();
+    let extra = capacity.checked_sub(after_first).unwrap();
+    assert!(volume.provision_file(ORDINARY_FILE, &alloc::vec![b'x'; 1 + extra]));
+    let snapshot = volume.export_volume_snapshot().unwrap();
+    assert_eq!(snapshot.len() + after_first - small.len(), capacity);
+    volume.set_snapshot_payload_capacity(capacity).unwrap();
+    let manifest = WalSnapshotManifest {
+        incarnation: 77, base_serial: 0, high_water_serial: 0, high_water_end_lba: 0,
+    };
+    store.commit_next_with_wal_manifest(&mut disk, &snapshot, manifest).unwrap();
+    store.commit_next_with_wal_manifest(&mut disk, &snapshot, manifest).unwrap();
+
+    let first_reservation = volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, first.len()).unwrap();
+    volume.protect_wal_log(SOFTWARE_LOG, file_id).unwrap();
+    let (next_disk, first_admission) = try_anchor_named_log_record_with_capacity(
+        store, disk, file_id, 0, &first,
+    );
+    disk = next_disk;
+    assert_eq!(first_admission, Ok(()));
+    assert_eq!(volume.replay_hive_log_wal_payload_reserved(first_reservation, first_payload).unwrap(),
+        crate::HiveLogWalReplay::Appended);
+    assert_eq!(volume.snapshot_payload_encoded_len().unwrap(), capacity);
+    assert_eq!(volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, second.len()).err(),
+        Some(crate::STATUS_DISK_FULL));
+
+    // An unrelated, unjournaled EOF change frees capacity in the live volume.
+    // The durable pair still contains the previous file and exactly one WAL append fits it.
+    let opened = volume.zw_create_file(ORDINARY_FILE, crate::FILE_WRITE_DATA,
+        0, 0, crate::FILE_OPEN, crate::FILE_NON_DIRECTORY_FILE);
+    assert_eq!(opened.status, crate::STATUS_SUCCESS);
+    assert_eq!(volume.zw_set_information_file(opened.handle, crate::FILE_END_OF_FILE_INFORMATION,
+        &0u64.to_le_bytes()), crate::STATUS_SUCCESS);
+    assert_eq!(volume.zw_close(opened.handle), crate::STATUS_SUCCESS);
+    assert_eq!(volume.file_len(ORDINARY_FILE), Some(0));
+    let publication = crate::SnapshotPublicationState::new();
+    publication.mark_dirty();
+
+    // The exact anchored log is still a valid baseline. Live capacity alone no
+    // longer authorizes another physical append against that baseline.
+    let needs_checkpoint = crate::HiveLogBaselineAuthority::AnchoredSuffix.needs_checkpoint(
+        true, volume.file_len(SOFTWARE_LOG), first.len() as u64, &publication).unwrap();
+    assert!(!needs_checkpoint);
+    let reservation = volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, second.len()).unwrap();
+    let (next_disk, admission) = try_anchor_named_log_record_with_capacity(
+        store, disk, file_id, first.len() as u64, &second,
+    );
+    disk = next_disk;
+    assert_eq!(admission, Err(crate::STATUS_DISK_FULL));
+    volume.cancel_snapshot_reservation(reservation).unwrap();
+    let expected_serial = 1;
+
+    let mut refreshed_disk = CachedDisk::with_sectors(64);
+    refreshed_disk.stable.copy_from_slice(&disk.stable);
+    refreshed_disk.power_cut();
+    disk.power_cut();
+    let selected = store.read_latest_wal(&mut disk).unwrap().unwrap();
+    assert_eq!(selected.snapshot.payload, snapshot);
+    assert_eq!(selected.selected_base_serial, 0);
+    assert_eq!(selected.anchor.serial, expected_serial);
+    let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();
+    let wal = RegistryWal::recover(range, 77).unwrap();
+    assert_eq!(selected.verify_recovered_wal(&wal), Ok(()));
+    let mut restored = crate::FileSystem::from_volume_snapshot(&selected.snapshot.payload).unwrap();
+    restored.set_snapshot_payload_capacity(capacity).unwrap();
+    let mut pre_read = crate::BootSystemPreRead::new(
+        &restored, r"\??\C:\Windows\System32\Config\SYSTEM",
+        r"\??\C:\Windows\System32\Config\SYSTEM.LOG",
+    );
+    for entry in &wal.records()[..expected_serial as usize] {
+        let crate::VolumeWalPayload::HiveLog(payload) =
+            crate::decode_volume_wal_payload(&entry.payload).unwrap() else { panic!("named log") };
+        assert_eq!(pre_read.replay_hive_log(&mut restored, payload),
+            Ok(crate::HiveLogWalReplay::Appended),
+            "a physically acknowledged named-hive append must fit the durable recovery image");
+        restored.protect_wal_log(payload.path, payload.file_id).unwrap();
+    }
+    assert!(restored.reconcile_unpublished_replay_snapshot().unwrap() <= capacity);
+    let restored_log = restored.file_bytes_owned(SOFTWARE_LOG).unwrap();
+    let mut hive = Hive::new(HiveKind::Software);
+    assert_eq!(nt_hive_core::try_replay_log_complete(&mut hive, &restored_log, 0), Ok(expected_serial));
+    assert!(hive.open_key("FirstEdit").is_some());
+    assert_eq!(hive.open_key("SecondEdit").is_some(), expected_serial == 2);
+
+    // Publishing only the newer, smaller image must not borrow headroom from its
+    // still-recoverable larger companion with an older replay base.
+    let folded_image = volume.export_volume_snapshot().unwrap();
+    let manifest = store.current_wal_checkpoint_manifest(&mut refreshed_disk).unwrap();
+    let folded = WalSnapshotManifest { base_serial: manifest.high_water_serial, ..manifest };
+    let first_generation = store.commit_next_with_wal_manifest(&mut refreshed_disk, &folded_image, folded).unwrap();
+    let (next_disk, admission) = try_anchor_named_log_record_with_capacity(
+        store, refreshed_disk, file_id, first.len() as u64, &second,
+    );
+    refreshed_disk = next_disk;
+    assert_eq!(admission, Err(crate::STATUS_DISK_FULL));
+    assert_eq!(store.current_wal_checkpoint_manifest(&mut refreshed_disk).unwrap().high_water_serial, 1);
+
+    // Once both durable images cover the shrink, use their genuine headroom.
+    let second_generation = store.commit_next_with_wal_manifest(&mut refreshed_disk, &folded_image, folded).unwrap();
+    let reservation = volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, second.len()).unwrap();
+    let (next_disk, admission) = try_anchor_named_log_record_with_capacity(
+        store, refreshed_disk, file_id, first.len() as u64, &second,
+    );
+    refreshed_disk = next_disk;
+    assert_eq!(admission, Ok(()));
+    assert_eq!(volume.replay_hive_log_wal_payload_reserved(reservation, second_payload).unwrap(),
+        crate::HiveLogWalReplay::Appended);
+    refreshed_disk.power_cut();
+    for (corrupt_payload, expected_generation) in [(1, second_generation), (17, first_generation)] {
+        let mut reboot = CachedDisk::with_sectors(64);
+        reboot.stable.copy_from_slice(&refreshed_disk.stable);
+        reboot.power_cut();
+        reboot.corrupt(corrupt_payload);
+        let selected = store.read_latest_wal(&mut reboot).unwrap().unwrap();
+        assert_eq!(selected.snapshot.generation, expected_generation);
+        assert_eq!(selected.selected_base_serial, 1);
+        assert_eq!(selected.anchor.serial, 2);
+        let range = OwnedBoundedBlockRange::new(reboot, 32, 32).ok().unwrap();
+        let wal = RegistryWal::recover(range, 77).unwrap();
+        assert_eq!(selected.verify_recovered_wal(&wal), Ok(()));
+        let mut restored = crate::FileSystem::from_volume_snapshot(&selected.snapshot.payload).unwrap();
+        restored.set_snapshot_payload_capacity(capacity).unwrap();
+        assert_eq!(restored.replay_hive_log_wal_payload(second_payload), Ok(crate::HiveLogWalReplay::Appended));
+        assert_eq!(restored.file_len(ORDINARY_FILE), Some(0));
+        assert_eq!(restored.file_bytes_owned(SOFTWARE_LOG).unwrap(), [first.as_slice(), second.as_slice()].concat());
+        assert!(restored.reconcile_unpublished_replay_snapshot().unwrap() <= capacity);
     }
 }
 

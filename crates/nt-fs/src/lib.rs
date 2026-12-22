@@ -108,7 +108,7 @@ pub use fs::{
     FileObjectInformation, FileOpenPrivileges, FileRenameRoot, FileShareAccess, FileSystem,
     InstalledFileOpenAction, LayeredFileOpenDecision, MemFs, MemFsBlobCompactError,
     MemFsBlobCompaction, MemFsSnapshotError, SnapshotCapacityReservation,
-    MemFsSnapshotInfo, MoveClusterInformation, PreparedBasicInformation,
+    MemFsSnapshotInfo, MoveClusterInformation, PreparedBasicInformation, VolumeSnapshotCaptureProof,
     SetFileNameInformation, SetInformationEffect,
     StandardInformation,
     INVALID_HANDLE, SnapshotJournal, SnapshotJournalDurability, SnapshotJournalError,

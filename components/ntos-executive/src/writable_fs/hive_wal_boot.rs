@@ -198,6 +198,18 @@ pub(crate) unsafe fn prepare_boot_hive_journal(id: u64) -> Result<(), u32> {
     let mut lease = snapshot_storage::acquire()?;
     let (token, pair, manifest) =
         snapshot_storage::take_wal_continuation(&mut lease).map_err(block)?;
+    if let Err(status) = pair.check_named_hive_replay_capacity(
+        &lease, &token, journal.record.len(),
+    ) {
+        let (status, restored) = restore_unentered(lease, token, pair, status);
+        journal.phase = if restored {
+            Phase::Released
+        } else {
+            Phase::Failed
+        };
+        journal.failed = Some(status);
+        return Err(status);
+    }
     let store = lease.store();
     let range = match snapshot_storage::owned_wal_region(lease) {
         Ok(range) => range,

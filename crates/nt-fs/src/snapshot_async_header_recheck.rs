@@ -15,6 +15,9 @@ pub struct RecheckedPairedWalSnapshot {
 impl RecheckedPairedWalSnapshot {
     pub fn anchor(&self) -> WalSnapshotAnchor { self.pair.anchor() }
     pub fn manifest(&self) -> WalSnapshotManifest { self.pair.manifest() }
+    pub fn normalized_replay_bases(&self) -> [(u64, Option<usize>); 2] {
+        self.pair.normalized_replay_bases()
+    }
     /// Return an untouched proof if admission failed before any anchor write entered.
     pub fn into_pair(self) -> VerifiedPairedWalSnapshot { self.pair }
 }

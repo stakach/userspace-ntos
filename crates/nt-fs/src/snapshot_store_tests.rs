@@ -31,6 +31,9 @@ mod hive_wal_publication;
 #[path = "snapshot_store_tests/large_slot_powercuts.rs"]
 mod large_slot_powercuts;
 
+#[path = "snapshot_store_tests/normalized_capacity.rs"]
+mod normalized_capacity;
+
 fn two_generations() -> (SnapshotBlockStore, CachedDisk) {
     let store = SnapshotBlockStore::new(0, 16);
     let mut dev = CachedDisk::new();

@@ -27,7 +27,7 @@ fn only_newly_committed_frame_moves_payload_into_anchor_owner() {
     assert_eq!(committed, None, "recovery does not mint a new publication receipt");
 }
 
-fn settle_async_step(wal: &mut RegistryWal<CachedDisk>, request: AsyncWalIoRequest) {
+fn settle_async_step<D: SnapshotBlockDevice>(wal: &mut RegistryWal<D>, request: AsyncWalIoRequest) {
     match request.kind {
         AsyncWalIoKind::Write => {
             let bytes = wal.async_write_bytes(request).unwrap().to_vec();
@@ -36,6 +36,146 @@ fn settle_async_step(wal: &mut RegistryWal<CachedDisk>, request: AsyncWalIoReque
         AsyncWalIoKind::Flush => wal.device_mut_for_test().flush().unwrap(),
     }
     wal.complete_async(request, Ok(())).unwrap();
+}
+
+fn named_growth_record(sequence: u64, expected_log_len: u64) -> (Vec<u8>, u64) {
+    let record = nt_hive_core::encode_log_record(&nt_hive_core::HiveLogOp::CreateKey {
+        path: "NamedEdit",
+    }, sequence);
+    let growth = record.len() as u64 + 9;
+    let encoded = crate::encode_hive_log_wal_payload(crate::HiveLogWalPayload {
+        file_id: 3,
+        expected_log_len,
+        path: r"\??\C:\Config\SOFTWARE.LOG",
+        record: &record,
+    }).unwrap();
+    (encoded, growth)
+}
+
+#[test]
+fn named_replay_growth_recovers_ordered_suffix_and_unknown_fence() {
+    let (first, first_growth) = named_growth_record(1, 0);
+    let (second, second_growth) = named_growth_record(2, first_growth - 9);
+    let system = nt_hive_core::encode_log_record(&nt_hive_core::HiveLogOp::CreateKey {
+        path: "SystemEdit",
+    }, 1);
+    let mut wal = RegistryWal::recover(disk(), 77).unwrap();
+    for record in [first, system.clone(), b"unknown record".to_vec(), second, system] {
+        wal.begin(record).unwrap();
+        wal.prepare().unwrap();
+        wal.commit().unwrap();
+    }
+    let anchor = wal.settled_anchor().unwrap();
+    let mut device = wal.into_device().unwrap();
+    device.power_cut();
+    let recovered = RegistryWal::recover(device, 77).unwrap();
+    assert_eq!(recovered.settled_anchor(), Some(anchor));
+    for (index, boundary) in recovered.record_boundaries.entries.iter().enumerate() {
+        assert_eq!(recovered.verified_record_end_lba(index as u64 + 1), Some(boundary.end_lba));
+    }
+    let (_, continuation) = recovered.into_continuation().unwrap();
+    assert_eq!(continuation.anchor().serial, 5);
+    assert_eq!(continuation.named_hive_replay_growth_after(0), None);
+    assert_eq!(continuation.named_hive_replay_growth_after(2), None);
+    assert_eq!(continuation.named_hive_replay_growth_after(3), Some(second_growth));
+    assert_eq!(continuation.named_hive_replay_growth_after(4), Some(0));
+    assert_eq!(continuation.named_hive_replay_growth_after(5), Some(0));
+    assert_eq!(continuation.named_hive_replay_growth_after(6), None);
+    assert_eq!(continuation.named_hive_replay_growth_after(u64::MAX), None);
+}
+
+#[test]
+fn named_replay_growth_resumes_async_anchors_and_resets_with_physical_rollover() {
+    use crate::{WalSnapshotAnchorUpdate, WalSnapshotEpochRollover, WalSnapshotManifest};
+
+    let store = SnapshotBlockStore::new(0, 32);
+    let mut disk = CachedDisk::with_sectors(64);
+    let initial = WalSnapshotManifest {
+        incarnation: 77, base_serial: 0, high_water_serial: 0, high_water_end_lba: 0,
+    };
+    store.commit_next_with_wal_manifest(&mut disk, b"old", initial).unwrap();
+    store.commit_next_with_wal_manifest(&mut disk, b"old", initial).unwrap();
+    let (first, first_growth) = named_growth_record(1, 0);
+    let (second, second_growth) = named_growth_record(2, first_growth - 9);
+    let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();
+    let mut wal = RegistryWal::recover(range, 77).unwrap();
+    wal.begin(first).unwrap();
+    wal.prepare().unwrap();
+    wal.commit().unwrap();
+    let verified = wal.into_verified_device().unwrap().into_full_device();
+    let mut update = WalSnapshotAnchorUpdate::admit_verified_wal(store, verified).ok().unwrap();
+    update.advance().unwrap();
+    let (disk, continuation) = update.into_continuation().ok().unwrap();
+    let anchor = continuation.anchor();
+    assert_eq!(anchor.serial, 1);
+    assert_eq!(continuation.named_hive_replay_growth_after(0), Some(first_growth));
+    assert_eq!(continuation.named_hive_replay_growth_after(1), Some(0));
+
+    let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();
+    let mut wal = unsafe { RegistryWal::resume_from_continuation(range, continuation, anchor) }
+        .ok().unwrap();
+    // An unentered candidate must never change the committed growth.
+    wal.begin(b"cancelled unknown record".to_vec()).unwrap();
+    wal.cancel_pending().unwrap();
+    wal.begin(second).unwrap();
+    wal.start_async_prepare().unwrap();
+    while let Some(request) = wal.enter_next_async().unwrap() {
+        wal.mark_entered_async(request).unwrap();
+        settle_async_step(&mut wal, request);
+    }
+    assert_eq!(wal.state(), RegistryWalState::Prepared);
+    wal.start_async_commit().unwrap();
+    while let Some(request) = wal.enter_next_async().unwrap() {
+        wal.mark_entered_async(request).unwrap();
+        settle_async_step(&mut wal, request);
+    }
+    let verified = wal.into_verified_device().unwrap().into_full_device();
+    let mut update = WalSnapshotAnchorUpdate::admit_verified_wal(store, verified).ok().unwrap();
+    update.advance().unwrap();
+    let (mut disk, continuation) = update.into_continuation().ok().unwrap();
+    let anchor = continuation.anchor();
+    assert_eq!(anchor.serial, 2);
+    assert_eq!(continuation.named_hive_replay_growth_after(0), Some(first_growth + second_growth));
+    assert_eq!(continuation.named_hive_replay_growth_after(1), Some(second_growth));
+    assert_eq!(continuation.named_hive_replay_growth_after(2), Some(0));
+
+    disk.power_cut();
+    let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();
+    let recovered = RegistryWal::recover(range, 77).unwrap();
+    let (range, recovered_continuation) = recovered.into_continuation().unwrap();
+    assert_eq!(recovered_continuation.anchor(), anchor);
+    assert_eq!(recovered_continuation.named_hive_replay_growth_after(0), Some(first_growth + second_growth));
+    let mut disk = range.into_device();
+    let folded = WalSnapshotManifest {
+        incarnation: anchor.incarnation, base_serial: anchor.serial,
+        high_water_serial: anchor.serial, high_water_end_lba: anchor.end_lba,
+    };
+    store.commit_next_with_wal_manifest(&mut disk, b"folded", folded).unwrap();
+    store.commit_next_with_wal_manifest(&mut disk, b"folded", folded).unwrap();
+    let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();
+    let wal = RegistryWal::recover(range, 77).unwrap();
+    let verified = wal.into_verified_device().unwrap();
+    let mut rollover = WalSnapshotEpochRollover::admit(store, verified, 88).ok().unwrap();
+    rollover.publish_resetting().unwrap();
+    rollover.finish().unwrap();
+    let (_disk, next) = rollover.into_continuation().ok().unwrap();
+    assert_eq!(next.anchor(), WalSnapshotAnchor { incarnation: 88, serial: 0, end_lba: 0 });
+    assert_eq!(next.named_hive_replay_growth_after(0), Some(0));
+    assert_eq!(next.named_hive_replay_growth_after(1), None);
+}
+
+#[test]
+fn named_replay_growth_overflow_refuses_before_reserving_boundary() {
+    let (payload, _) = named_growth_record(2, 0);
+    let mut boundaries = VerifiedWalRecordBoundaries {
+        entries: alloc::vec![VerifiedWalRecordBoundary {
+            end_lba: 3, named_replay_growth: u64::MAX, last_unknown_serial: 0,
+        }],
+    };
+    let before = boundaries.entries.capacity();
+    assert_eq!(boundaries.prepare(2, 6, &payload).err(), Some(RegistryWalError::OutOfSpace));
+    assert_eq!(boundaries.entries.len(), 1);
+    assert_eq!(boundaries.entries.capacity(), before);
 }
 
 #[test]

@@ -48,3 +48,46 @@ fn mounted_hive_log_capacity_is_reserved_before_baseline_and_consumed_after_anch
     assert!(source.contains("if journal.capacity_reservation.is_some()"),
         "a retained charge cannot be discarded by successful publication");
 }
+
+#[test]
+fn named_hive_replay_capacity_is_checked_before_wal_entry_on_both_routes() {
+    let native = include_str!("../../../components/ntos-executive/src/writable_fs/hive_wal_native.rs");
+    let boot = include_str!("../../../components/ntos-executive/src/writable_fs/hive_wal_boot.rs");
+    let native_poll = native.split_once("pub(crate) unsafe fn poll_native_hive_journal(")
+        .expect("native journal poll").1
+        .split_once("pub(crate) unsafe fn native_hive_journal_has_entered_wal(")
+        .expect("end of native journal poll").0;
+    let boot_prepare = boot.split_once("pub(crate) unsafe fn prepare_boot_hive_journal(")
+        .expect("Boot journal prepare").1
+        .split_once("pub(crate) unsafe fn enter_boot_hive_journal(")
+        .expect("end of Boot journal prepare").0;
+
+    for (route, source, take, restore) in [
+        ("native", native_poll, "take_rechecked_wal_continuation(",
+            "restore_unentered_recheck(lease,continuation,proof,status)"),
+        ("Boot", boot_prepare, "take_wal_continuation(",
+            "restore_unentered(lease,token,pair,status)"),
+    ] {
+        let take = source.find(take).expect("take the exact paired WAL authority");
+        let check = source.find(".check_named_hive_replay_capacity(")
+            .expect("check the proposed named-hive replay against both durable slots");
+        let region = source.find("snapshot_storage::owned_wal_region(")
+            .expect("transfer the lease into the WAL range");
+        let begin = source.find("wal.begin(").expect("reserve the proposed WAL record");
+        assert!(take < check && check < region && region < begin,
+            "{route}: the replay check must use the exact taken authority before WAL entry");
+
+        let failure = &source[check..region];
+        let end = failure.find("return Err(status);")
+            .expect("known pre-entry refusal returns its restored status");
+        let refusal: String = failure[..end].chars()
+            .filter(|character| !character.is_whitespace()).collect();
+        assert!(refusal.contains(restore),
+            "{route}: return the unentered lease, WAL continuation and paired proof on refusal");
+        assert!(refusal.contains("Phase::Released") && refusal.contains("Phase::Failed")
+            && refusal.contains("journal.failed=Some(status);"),
+            "{route}: distinguish released no-effect refusal from uncertain restoration");
+        assert!(!refusal.contains("block(status)"),
+            "{route}: a restored replay-capacity refusal must not block the volume");
+    }
+}
