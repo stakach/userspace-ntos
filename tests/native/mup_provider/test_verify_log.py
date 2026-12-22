@@ -151,5 +151,63 @@ class MupFailureLogTests(unittest.TestCase):
                 verify(altered)
 
 
+    def test_kernel_gate_requires_ordered_real_thread_wait_and_close_receipts(self):
+        # Drive the same CLI as run_kernel_only.sh, retaining its existing MUP
+        # primary-execution proof for every case.
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        thread = "handle=0x000000000000012c"
+        exact = [
+            f"[thread-wait-probe] {thread} poll=0x00000102 timeout=0x00000102",
+            f"[thread-wait-child] {thread} event=0x00000000",
+            f"[thread-wait-joined] {thread} wait=0x00000000 poll=0x00000000",
+            f"[thread-wait-closed] {thread} close=0x00000000 rewait=0xc0000008",
+        ]
+        legacy = primary_lines()
+
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "native.log"
+            def gate(lines):
+                log.write_text("\n".join(lines))
+                return subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name("verify_log.py")),
+                     "--verify-log", str(log)], capture_output=True, text=True)
+
+            result = gate([*exact, *legacy])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            invalid = [
+                legacy,
+                [*legacy, *exact],
+                [exact[1], exact[0], *exact[2:], *legacy],
+                [exact[0], *exact[2:], exact[1], *legacy],
+                [*exact, *legacy, "[read-forward-fail] status=0xc0000001"],
+            ]
+            for index in range(len(exact)):
+                invalid.append([*exact[:index], *exact[index + 1:], *legacy])
+                invalid.append([*exact, exact[index], *legacy])
+            for index, before, after in [
+                (0, "timeout=0x00000102", "timeout=0x00000000"),
+                (0, "poll=0x00000102", "poll=0x00000000"),
+                (0, thread, "handle=0x0000000000000000"),
+                (1, "event=0x00000000", "event=0xc0000001"),
+                (2, thread, "handle=0x000000000000012d"),
+                (2, "wait=0x00000000", "wait=0x00000102"),
+                (2, "poll=0x00000000", "poll=0x00000102"),
+                (3, "close=0x00000000", "close=0xc0000008"),
+                (3, "rewait=0xc0000008", "rewait=0x00000000"),
+                (3, "[thread-wait-closed]", "junk [thread-wait-closed]"),
+            ]:
+                altered = exact.copy()
+                altered[index] = altered[index].replace(before, after)
+                invalid.append([*altered, *legacy])
+            for lines in invalid:
+                with self.subTest(lines=lines[:4]):
+                    result = gate(lines)
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()
