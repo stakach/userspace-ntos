@@ -117,10 +117,11 @@ class LaggedNeutralFrameTests(unittest.TestCase):
             parked = parked_neutral(root, frames["neutral"], frames["arrow"],
                                     (135, 691 - CROP_TOP, 22, 22))
             proof = prove_cursor_position(parked, frames["arrow"], CROP_TARGET)
-            # The same dark-tile arrow shape that KVM 47788536203 clicked at (28,745).
-            self.assertEqual(proof.position, (28, 745 - CROP_TOP))
+            # The dark-tile compact difference starts two pixels below the
+            # authenticated pointer tip. Require the exact tip and shape.
+            self.assertEqual(proof.position, (28, 743 - CROP_TOP))
             self.assertTrue(cursor_is_at_target(proof.position, CROP_TARGET))
-            self.assertEqual(proof.footprint, (9, 18))
+            self.assertEqual(proof.footprint, (11, 20))
             self.assertEqual(proof.achromatic_pixels, 82)
 
     def test_recorded_lagged_neutral_hides_target_ring_until_parked(self):

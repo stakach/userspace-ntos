@@ -88,6 +88,12 @@ class DarkStartArrowTests(unittest.TestCase):
         self.assertIsNone(cursor.prove_stable_hover_arrow(
             self.frames["neutral"], self.frames["aim-1"], frame,
             (TARGET[0] + 10, TARGET[1]), prior).position)
+        self.assertIsNone(cursor.prove_stable_hover_arrow(
+            self.frames["neutral"], self.frames["aim-1"], frame, TARGET,
+            replace(prior, achromatic_pixels=prior.achromatic_pixels + 1)).position)
+        self.assertIsNone(cursor.prove_moved_hover_arrow(
+            self.frames["neutral"], self.frames["aim-1"], frame, TARGET, prior).position,
+            "low contrast only proves a stable target, never motion")
 
     def test_runner_requires_two_fresh_actual_measured_frames_before_button(self):
         # Put the verified crop back at its original coordinates in a constant
