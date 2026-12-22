@@ -81347,6 +81347,8 @@ pub(crate) unsafe fn retained_zw_wait_receive_ready(
                 else { return Err(()); };
             let wait = selector.wait();
             if wait.token != token { return Err(()); }
+            // The normal File pass first publishes returned Hook terminals.
+            if returned_hook_pump_ready_after(0) { return Ok(false); }
             hosted_kernel_file_control::wait_receive_ready_for_owner(wait, true)
         }
         ReceiveScope::QueuedZwWait(_) | ReceiveScope::QueuedFileEntryZwWait { .. } => {
@@ -81359,15 +81361,20 @@ pub(crate) unsafe fn retained_zw_wait_receive_ready(
             };
             let selected = select_queued_zw_wait_receive(selector)?.ok_or(())?;
             if selected.scope != scope { return Err(()); }
+            let returned_hook = returned_hook_pump_ready_after(selected.floor);
             if let Some(wait) = selected.callback {
                 // Root settlement may reconcile this ACK before the child,
                 // but an acknowledged callback cannot restore over that child.
-                let allow_restore = !generic_file_pump_unsettled_after(selected.floor);
+                let allow_restore = !returned_hook
+                    && !generic_file_pump_unsettled_after(selected.floor);
                 if hosted_kernel_file_control::wait_receive_ready_for_owner(wait, allow_restore)? {
                     return Ok(true);
                 }
             }
             if let Some(wait) = selected.file {
+                // Returned source publication precedes even File late-ACK
+                // reconciliation in the selected inner settlement pass.
+                if returned_hook { return Ok(false); }
                 return hosted_kernel_file_control::wait_receive_ready_for_owner(wait, true);
             }
             Ok(false)
