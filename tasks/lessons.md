@@ -8,6 +8,7 @@
 - Descriptor inheritance needs the resolved parent Directory, not an ASCII conversion of the final object leaf. Keep the leaf in UTF-16, convert only supported parent components, and validate absolute versus relative names against the supplied root.
 
 ## Clean Worktrees Without Losing Shared Git Objects
+- On finishing each worktree, reclaim its disk space as part of closeout. Verify the merge and preserve unique edits, commits and active validation evidence before removal. Recheck the worktree list and free space afterwards.
 - Classify every dirty source file against its issue, PR, and current reproduction before preserving it. Remove abandoned edits after confirming their intended behavior is obsolete; retain a relevant uncommitted regression with its exact owner and next validation step.
 - Before deleting an inactive worktree, check its source status, submodule status, open file handles, and whether any surviving submodule object store names it in `objects/info/alternates`. A clean checkout can still be an object source for another checkout.
 - Audit every dirty path before cleanup. Keep a reference link or edit only when its purpose and current owner are known; remove obsolete generated or local edits after confirming they are unused. Check the parent and submodule status again after switching branches so a stale gitlink does not masquerade as a source edit.
