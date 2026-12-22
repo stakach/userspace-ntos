@@ -173,6 +173,34 @@ def verify_system_thread_wait(text):
                          if line == "[inline-mpr-begin]")
     if records[-1][0] >= first_primary:
         raise ValueError("system thread wait proof did not precede the existing Mup probe")
+    # A source timeout alone cannot prove that the actual retained wait
+    # entered. Require the authenticated native park and its later exact ACK.
+    parks = []
+    acks = []
+    for position, line in enumerate(lines):
+        if "[native-thread-wait-park]" in line:
+            match = re.fullmatch(
+                r"\[native-thread-wait-park\] handle=(0x[0-9a-f]{16}) "
+                r"token=([1-9][0-9]*) route=([1-9][0-9]*) epoch=([1-9][0-9]*) "
+                r"reply=([1-9][0-9]*) timeout=(-?[0-9]+)", line)
+            if match is None:
+                raise ValueError("malformed native Thread wait park")
+            if int(match[1], 16) == handle and int(match[6]) == -1000000:
+                parks.append((position, match.group(2, 3, 4, 5)))
+        if "[native-thread-wait-ack]" in line:
+            match = re.fullmatch(
+                r"\[native-thread-wait-ack\] token=([1-9][0-9]*) "
+                r"route=([1-9][0-9]*) epoch=([1-9][0-9]*) reply=([1-9][0-9]*) "
+                r"status=(0x[0-9a-f]{8})", line)
+            if match is None:
+                raise ValueError("malformed native Thread wait ACK")
+            acks.append((position, match.group(1, 2, 3, 4), int(match[5], 16)))
+    if len(parks) != 1 or parks[0][0] >= records[0][0]:
+        raise ValueError("missing or duplicate exact finite Thread wait park")
+    position, identity = parks[0]
+    matched = [(at, status) for at, key, status in acks if key == identity]
+    if len(matched) != 1 or matched[0][0] <= position or matched[0][1] != 0x102:
+        raise ValueError("missing or incorrect exact finite Thread wait ACK")
     return handle
 
 
