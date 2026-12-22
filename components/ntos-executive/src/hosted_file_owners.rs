@@ -4769,8 +4769,10 @@ pub(super) fn drain() -> usize {
         if !entry.work_ready
             && entry.retry_after != 0
             && entry.retry_after <= now
-            && matches!(entry.payload, Some(Payload::Copy(_)
+            && (matches!(entry.payload, Some(Payload::Copy(_)
                 | Payload::Acknowledgement(_) | Payload::NoEntry(_)))
+                || entry.completion.is_none() && matches!(entry.payload,
+                    Some(Payload::Terminal(_) | Payload::Completion(_))))
         {
             // Transfer a due retry to its delivery owner once, rather than rearming
             // an overdue timer while that owner is waiting for the outer loop.
