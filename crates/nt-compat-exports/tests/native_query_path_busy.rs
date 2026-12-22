@@ -29,6 +29,12 @@ fn actual_query_path_busy_and_kept_dispatch_preserve_owner() {
             fixture.push('\n');
         }
     }
+    if NATIVE.contains("unsafe fn busy_observation(") {
+        for sig in ["unsafe fn busy_observation(", "fn busy_provider_retired("] {
+            fixture.push_str(item(sig));
+            fixture.push('\n');
+        }
+    }
     fixture.push_str("}\n");
     fixture.push_str(CASES);
     let dir = std::env::temp_dir().join(format!("ntos-query-path-busy-{}", std::process::id()));
@@ -62,7 +68,7 @@ fn actual_query_path_busy_and_kept_dispatch_preserve_owner() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(stdout.contains("test result: ok. 7 passed"), "{stdout}");
+    assert!(stdout.contains("test result: ok. 11 passed"), "{stdout}");
 }
 const SUPPORT: &str = r#"
 use std::num::NonZeroU64;
@@ -86,6 +92,11 @@ impl Caller {
 struct Actor;
 impl Actor {fn validate(&self,_:&())->Result<(),u32>{Ok(())}}
 struct ExecNtHandler{pm:()}
+#[derive(Clone,Copy)]struct Provider{pml4:u64,tcb:u64}
+const PROVIDER:Provider=Provider{pml4:53,tcb:73};
+fn instance_domain_identity(provider:Provider)->Option<u64>{
+    assert_eq!((provider.pml4,provider.tcb),(53,73));Some(8)
+}
 #[derive(Clone,Copy)]struct Source;
 #[derive(Clone,Copy)]struct TargetRequest;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]struct IrpId(u64);
@@ -94,7 +105,11 @@ impl IrpId{fn raw(self)->u64{self.0}}
 thread_local!{
     static MODE:Cell<DispatchMode>=Cell::new(DispatchMode::Busy);
     static TARGET_READY:Cell<bool>=Cell::new(false);
-    static TARGET_EPOCH:Cell<u64>=Cell::new(1);
+    static TARGET_EPOCH:Cell<Option<u64>>=Cell::new(Some(1));
+    static TARGET_ROUTE:Cell<Option<u64>>=Cell::new(Some(80));
+    static TARGET_RETIRED:Cell<bool>=Cell::new(false);
+    static TARGET_DIVERTIBLE:Cell<bool>=Cell::new(false);
+    static WORKER_READY:Cell<bool>=Cell::new(false);
     static EXACT_PROVIDER:Cell<bool>=Cell::new(true);
     static ABORT_REFUSE:Cell<bool>=Cell::new(false);
     static KEPT_READY:Cell<bool>=Cell::new(false);
@@ -150,17 +165,30 @@ mod hosted_file_owners {
             Err(status)=>Some(Err(status)),
         }
     }
-    pub fn current_admission_epoch_for_provider(provider:u64,route:u64)->Option<u64>{
-        assert_eq!((provider,route),(8,80));Some(TARGET_EPOCH.with(Cell::get))
+    pub fn current_admission_observation_for_provider(provider:Provider,route:u64)->Option<(Option<u64>,bool)>{
+        assert_eq!((provider.pml4,provider.tcb,route),(53,73,80));
+        Some((TARGET_EPOCH.with(Cell::get), TARGET_READY.with(Cell::get)
+            || (TARGET_DIVERTIBLE.with(Cell::get)&&WORKER_READY.with(Cell::get))))
     }
 }
 mod hosted_forward_projection {
     use super::*;
-    pub fn target_provider_is(device:u64,provider:u64)->Option<usize>{
-        assert_eq!((device,provider),(33,8));EXACT_PROVIDER.with(Cell::get).then_some(8)
+    pub fn target_provider_is(device:u64,provider:Provider)->Option<usize>{
+        assert_eq!((device,provider.pml4,provider.tcb),(33,53,73));EXACT_PROVIDER.with(Cell::get).then_some(8)
     }
 }
-mod hosted_ingress_sources {pub fn primary_route(index:usize)->Option<u64>{assert_eq!(index,8);Some(80)}}
+mod hosted_ingress_sources {
+    use super::*;
+    #[derive(PartialEq,Eq)] pub enum EnrollmentPhase{Retired,Published}
+    pub struct Enrollment{pub phase:EnrollmentPhase}
+    pub fn primary_route(index:usize)->Option<u64>{assert_eq!(index,8);TARGET_ROUTE.with(Cell::get)}
+    pub fn enrollment(source:runtime::PhysicalSource)->Option<Enrollment>{
+        assert_eq!((source.pml4,source.tcb),(53,73));
+        assert!(matches!(source.domain,runtime::PhysicalDomain::Hosted(8))
+            && matches!(source.kind,runtime::PhysicalSourceKind::Primary));
+        Some(Enrollment{phase:if TARGET_RETIRED.with(Cell::get){EnrollmentPhase::Retired}else{EnrollmentPhase::Published}})
+    }
+}
 struct Graph(u64);
 impl Graph {
     fn io_security_context_address(&self)->u64{self.0}
@@ -171,8 +199,8 @@ impl Graph {
 }
 mod hosted_create_security_graph{
     use super::*;
-    pub fn materialize(source:u64,security:u64,provider:u64)->Result<Graph,i32>{
-        assert_eq!((source,security,provider),(2,7,8));bump(&MATERIALIZED);
+    pub fn materialize(source:u64,security:u64,provider:Provider)->Result<Graph,i32>{
+        assert_eq!((source,security,provider.pml4,provider.tcb),(2,7,53,73));bump(&MATERIALIZED);
         Ok(Graph(100+count(&MATERIALIZED)))
     }
 }
@@ -205,7 +233,7 @@ fn completed_irp_exact(_:u64)->Option<()>{None}
 #[derive(Clone,Copy)]struct Ack{reply_entered:bool}
 #[derive(Clone,Copy)]struct BusyRetry{route:Option<u64>,epoch:Option<u64>,ready:bool}
 struct Work{
-    ack:Option<Ack>,kept_pump:Option<u64>,source:Source, source_instance:u64,security:u64,provider_instance:u64,
+    ack:Option<Ack>,kept_pump:Option<u64>,source:Source, source_instance:u64,security:u64,provider_instance:Provider,
     caller:Caller,actor:Actor,route:u64,dispatch:u64,reply:u64,token:u64,
     graph:Option<Graph>,retained:Option<u64>,terminal:Option<u64>,canonical_irp:Option<IrpId>,
     had_canonical_irp:bool,source_released:bool,initial_status:Option<i32>,response:[u8;4],
@@ -223,6 +251,9 @@ impl Work {
 }
 mod runtime{
     use super::*;
+    pub enum PhysicalDomain{Hosted(u64)}
+    pub enum PhysicalSourceKind{Primary}
+    pub struct PhysicalSource{pub domain:PhysicalDomain,pub kind:PhysicalSourceKind,pub pml4:u64,pub tcb:u64}
     pub fn ready_for_admission(route:u64)->Result<bool,()>{assert_eq!(route,80);Ok(TARGET_READY.with(Cell::get))}
     pub fn reconcile_retained_service_reply(_:u64,_:u64,_:u64,_:u64)->Result<bool,()>{Ok(true)}
     pub fn retire_stopped_acknowledged_retained_service(_:u64,_:u64,_:u64,_:u64)->Result<(),()>{Ok(())}
@@ -240,12 +271,14 @@ mod runtime{
 const CASES: &str = r#"
 fn work()->Work{
     MODE.with(|v|v.set(DispatchMode::Busy));TARGET_READY.with(|v|v.set(false));
-    TARGET_EPOCH.with(|v|v.set(1));EXACT_PROVIDER.with(|v|v.set(true));ABORT_REFUSE.with(|v|v.set(false));
+    TARGET_EPOCH.with(|v|v.set(Some(1)));TARGET_ROUTE.with(|v|v.set(Some(80)));
+    TARGET_RETIRED.with(|v|v.set(false));TARGET_DIVERTIBLE.with(|v|v.set(false));WORKER_READY.with(|v|v.set(false));
+    EXACT_PROVIDER.with(|v|v.set(true));ABORT_REFUSE.with(|v|v.set(false));
     KEPT_READY.with(|v|v.set(false));CANCELLED.with(|v|v.set(false));
     for counter in [&MATERIALIZED,&GRAPH_ABORTS,&ATTEMPTS,&SOURCE_PUBLISH,&WAKE_ACCEPTED,&WAKE_REJECTED,&CANCEL_ACK,&RELEASES]{
         counter.with(|v|v.set(0));
     }
-    Work{ack:None,kept_pump:None,source:Source,source_instance:2,security:7,provider_instance:8,
+    Work{ack:None,kept_pump:None,source:Source,source_instance:2,security:7,provider_instance:PROVIDER,
         caller:Caller,actor:Actor,route:1,dispatch:2,reply:3,token:4,
         graph:None,retained:None,terminal:None,canonical_irp:None,had_canonical_irp:false,
         source_released:false,initial_status:None,response:[0;4],abort_pending:false,reply_entered:false,
@@ -266,7 +299,7 @@ fn assert_retained(w:&Work){
     assert_eq!(count(&GRAPH_ABORTS),1);assert_eq!(count(&ATTEMPTS),1);
     assert!(!ready(&w));
     assert!(!advance(&mut w));assert_eq!(count(&ATTEMPTS),1);assert_eq!(count(&MATERIALIZED),1);
-    TARGET_READY.with(|v|v.set(true));TARGET_EPOCH.with(|v|v.set(2));
+    TARGET_READY.with(|v|v.set(true));TARGET_EPOCH.with(|v|v.set(Some(2)));
     MODE.with(|v|v.set(DispatchMode::Terminal));
     assert!(ready(&w));assert!(!advance(&mut w));
     assert_eq!(count(&ATTEMPTS),2);assert_eq!(count(&MATERIALIZED),2);
@@ -277,7 +310,7 @@ fn assert_retained(w:&Work){
     let mut w=work();TARGET_READY.with(|v|v.set(true));
     assert!(!advance(&mut w));assert_retained(&w);
     assert!(!ready(&w));assert!(!advance(&mut w));assert_eq!(count(&ATTEMPTS),1);
-    TARGET_EPOCH.with(|v|v.set(2));MODE.with(|v|v.set(DispatchMode::Terminal));
+    TARGET_EPOCH.with(|v|v.set(Some(2)));MODE.with(|v|v.set(DispatchMode::Terminal));
     assert!(ready(&w));assert!(!advance(&mut w));assert_eq!(count(&WAKE_ACCEPTED),1);
 }
 #[test]fn busy_graph_abort_refusal_preserves_graph_and_never_redispatches(){
@@ -290,6 +323,36 @@ fn assert_retained(w:&Work){
     ABORT_REFUSE.with(|v|v.set(false));
     assert!(!advance(&mut w));assert_retained(&w);assert!(w.graph.is_none()&&!w.abort_pending);
     assert_eq!(count(&ATTEMPTS),1);assert!(!ready(&w));
+}
+#[test]fn exact_divertible_primary_and_ready_worker_can_retry(){
+    let mut w=work();assert!(!advance(&mut w));assert_retained(&w);
+    TARGET_DIVERTIBLE.with(|v|v.set(true));assert!(!ready(&w));
+    WORKER_READY.with(|v|v.set(true));MODE.with(|v|v.set(DispatchMode::Terminal));
+    assert!(ready(&w));assert!(!advance(&mut w));assert_eq!(count(&WAKE_ACCEPTED),1);
+}
+#[test]fn changed_missing_route_gets_one_revalidation_not_repeated_retry(){
+    let mut w=work();assert!(!advance(&mut w));assert_retained(&w);
+    TARGET_ROUTE.with(|v|v.set(None));
+    assert!(ready(&w));assert!(!advance(&mut w));assert_retained(&w);
+    assert_eq!(count(&ATTEMPTS),2);assert!(!ready(&w));assert!(!advance(&mut w));
+    assert_eq!(count(&ATTEMPTS),2);
+}
+#[test]fn missing_epoch_change_is_one_retry_without_spin(){
+    let mut w=work();TARGET_READY.with(|v|v.set(true));
+    assert!(!advance(&mut w));assert_retained(&w);
+    TARGET_EPOCH.with(|v|v.set(None));
+    assert!(ready(&w));assert!(!advance(&mut w));assert_retained(&w);
+    assert_eq!(count(&ATTEMPTS),2);assert!(!ready(&w));assert!(!advance(&mut w));
+    TARGET_EPOCH.with(|v|v.set(Some(2)));MODE.with(|v|v.set(DispatchMode::Terminal));
+    assert!(ready(&w));assert!(!advance(&mut w));assert_eq!(count(&WAKE_ACCEPTED),1);
+}
+#[test]fn exact_retired_primary_rejects_without_new_provider_entry(){
+    let mut w=work();assert!(!advance(&mut w));assert_retained(&w);
+    TARGET_ROUTE.with(|v|v.set(None));TARGET_RETIRED.with(|v|v.set(true));
+    assert!(ready(&w));assert!(!advance(&mut w));
+    assert_eq!(w.initial_status,Some(STATUS_INVALID_DEVICE_REQUEST_LOCAL));
+    assert_eq!(count(&ATTEMPTS),1);assert_eq!(count(&WAKE_REJECTED),1);
+    assert!(advance(&mut w));assert_eq!(count(&RELEASES),1);
 }
 #[test]fn entered_kept_query_preserves_same_graph_until_real_collection(){
     let mut w=work();MODE.with(|v|v.set(DispatchMode::Keep));
