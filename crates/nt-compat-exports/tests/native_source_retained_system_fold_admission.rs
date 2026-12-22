@@ -12,16 +12,17 @@ const CASES: &str = r#"
 #[test]
 fn capacity_success_passes_exact_preparation_to_existing_header_retainer() {
     reset();
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"required-checkpoint") }, Err(snapshot_storage::BUSY));
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 1);
     assert_eq!(CAPACITY_IMAGE_LEN.load(Ordering::Acquire), CHECKPOINT_IMAGE.len());
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 1);
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
-    let Some(Work::AdmissionPending { prepared: Some(checkpoint), mount: MOUNT, .. }) =
+    let Some(Work::AdmissionPending { prepared: Some(checkpoint), mount: MOUNT, trigger, .. }) =
         (unsafe { &*core::ptr::addr_of!(WORK) }) else {
         panic!("existing header refusal must retain checkpoint");
     };
+    assert_eq!(*trigger, b"required-checkpoint");
     assert_eq!(checkpoint.transfer_token, CHECKPOINT_TOKEN);
     assert_eq!(checkpoint.image.as_slice(), CHECKPOINT_IMAGE);
 }
@@ -29,7 +30,7 @@ fn capacity_success_passes_exact_preparation_to_existing_header_retainer() {
 fn capacity_refusal_keeps_prepared_checkpoint_without_entering_header_io() {
     reset();
     CAPACITY_STATUS.store(snapshot_storage::BUSY, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_eq!(CM_TOKEN.load(Ordering::Acquire), CHECKPOINT_TOKEN);
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 1);
@@ -44,17 +45,17 @@ fn repeated_capacity_refusal_redrives_one_prepared_checkpoint_into_header_admiss
     reset();
     SYSTEM_WAL_FOLD_REQUIRED.store(false, Ordering::Release);
     CAPACITY_STATUS.store(snapshot_storage::BUSY, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 1);
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
     // An ordinary service pass prior to the paced retry must not enter either boundary.
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 1);
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 0);
 
     NOW_100NS.store(200_000_000, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(CM_TOKEN.load(Ordering::Acquire), CHECKPOINT_TOKEN);
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 0);
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1,
@@ -70,7 +71,7 @@ fn repeated_capacity_refusal_redrives_one_prepared_checkpoint_into_header_admiss
     // its header owner is still busy. The next retry must reuse the already-held fence.
     CAPACITY_STATUS.store(0, Ordering::Release);
     NOW_100NS.store(300_000_000, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 3);
     assert!(CAPACITY_FENCED.load(Ordering::Acquire));
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 1);
@@ -83,7 +84,7 @@ fn repeated_capacity_refusal_redrives_one_prepared_checkpoint_into_header_admiss
     assert_no_pre_capacity_owner();
 
     NOW_100NS.store(400_000_000, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 3,
         "header retry must reuse its exact existing capacity fence");
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 2);
@@ -100,7 +101,7 @@ fn repeated_capacity_refusal_redrives_one_prepared_checkpoint_into_header_admiss
 fn retain_capacity_refusal() {
     reset();
     CAPACITY_STATUS.store(snapshot_storage::BUSY, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
     assert_eq!(LEASE_DROPS.load(Ordering::Acquire), 1,
         "an unentered lease must not block an independently retained capacity owner");
@@ -112,7 +113,7 @@ fn retain_capacity_refusal() {
 fn capacity_retry_refuses_changed_mount_before_capacity_or_header_entry() {
     retain_capacity_refusal();
     CURRENT_MOUNT.store(MOUNT + 1, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(nt_fs::STATUS_DATA_ERROR));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(nt_fs::STATUS_DATA_ERROR));
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_eq!(CM_TOKEN.load(Ordering::Acquire), CHECKPOINT_TOKEN);
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
@@ -132,7 +133,7 @@ fn capacity_retry_refuses_nonmonotonic_or_foreign_wal_before_any_effect() {
     ] {
         retain_capacity_refusal();
         *OBSERVED_MANIFEST.lock().unwrap() = changed;
-        assert_eq!(unsafe { fold_system_wal_native() }, Err(nt_fs::STATUS_DATA_ERROR));
+        assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(nt_fs::STATUS_DATA_ERROR));
         assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
         assert_eq!(CM_TOKEN.load(Ordering::Acquire), CHECKPOINT_TOKEN);
         assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
@@ -147,7 +148,7 @@ fn capacity_retry_admits_same_mount_monotonic_suffix_with_original_checkpoint() 
     retain_capacity_refusal();
     let extended = Manifest { high_water_serial: 8, high_water_end_lba: 21, ..manifest() };
     *OBSERVED_MANIFEST.lock().unwrap() = extended;
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 2);
@@ -165,7 +166,7 @@ fn capacity_retry_admits_same_mount_monotonic_suffix_with_original_checkpoint() 
 fn a_contradictory_capacity_refusal_cannot_lose_the_prepared_checkpoint() {
     reset();
     CAPACITY_STATUS.store(nt_fs::STATUS_DATA_ERROR, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(nt_fs::STATUS_DATA_ERROR));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(nt_fs::STATUS_DATA_ERROR));
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_eq!(CM_TOKEN.load(Ordering::Acquire), CHECKPOINT_TOKEN);
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
@@ -178,14 +179,14 @@ fn capacity_refusal_uses_completion_clock_for_the_retained_retry() {
     let start = NOW_100NS.load(Ordering::Acquire);
     CAPACITY_ELAPSED_100NS.store(20_000_000, Ordering::Release);
     CAPACITY_STATUS.store(snapshot_storage::BUSY, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_retained_pre_capacity(MOUNT, manifest(), false);
     let completion = NOW_100NS.load(Ordering::Acquire);
     assert_eq!(completion, start + 20_000_000);
     assert_eq!(pre_capacity_fold_retry_deadline(), Some(completion + CAPACITY_RETRY_100NS));
     // A wake at the old pre-attempt deadline must not reacquire the lease.
     NOW_100NS.store(start + CAPACITY_RETRY_100NS, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(LEASE_ACQUIRES.load(Ordering::Acquire), 1);
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 1);
 }
@@ -195,14 +196,14 @@ fn capacity_retry_leaves_exact_owner_and_deadline_while_cm_is_busy() {
     retain_capacity_refusal();
     let deadline = pre_capacity_fold_retry_deadline().unwrap();
     CM_IDLE.store(false, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_retained_pre_capacity(MOUNT, manifest(), false);
     assert_eq!(pre_capacity_fold_retry_deadline(), Some(deadline));
     assert_eq!(LEASE_ACQUIRES.load(Ordering::Acquire), 1);
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 1);
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 0);
     CM_IDLE.store(true, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 1);
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_no_pre_capacity_owner();
@@ -212,7 +213,7 @@ fn capacity_retry_leaves_exact_owner_and_deadline_while_cm_is_busy() {
 fn retained_batch_refusal_defers_capacity_without_losing_checkpoint() {
     retain_capacity_refusal();
     BATCH_DRAIN_STATUS.store(nt_fs::STATUS_INSUFFICIENT_RESOURCES, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(nt_fs::STATUS_INSUFFICIENT_RESOURCES));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(nt_fs::STATUS_INSUFFICIENT_RESOURCES));
     assert_retained_pre_capacity(MOUNT, manifest(), false);
     let owner = unsafe { (&*core::ptr::addr_of!(PRE_CAPACITY_FOLD)).as_ref().unwrap() };
     assert!(matches!(&owner.phase, PreCapacityPhase::Waiting {
@@ -223,7 +224,7 @@ fn retained_batch_refusal_defers_capacity_without_losing_checkpoint() {
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 0);
     BATCH_DRAIN_STATUS.store(0, Ordering::Release);
     NOW_100NS.store(300_000_000, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 1);
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_no_pre_capacity_owner();
@@ -233,7 +234,7 @@ fn retained_batch_refusal_defers_capacity_without_losing_checkpoint() {
 fn capacity_retry_refuses_changed_cm_mount_generation_before_any_effect() {
     retain_capacity_refusal();
     LIVE_CONFIG_MANAGER_SYSTEM_GENERATION.store(CM_GENERATION + 1, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(nt_fs::STATUS_DATA_ERROR));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(nt_fs::STATUS_DATA_ERROR));
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_eq!(CM_TOKEN.load(Ordering::Acquire), CHECKPOINT_TOKEN);
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
@@ -248,7 +249,7 @@ fn clean_non_system_suffix_retries_capacity_without_inventing_a_checkpoint_token
     SYSTEM_WAL_FOLD_REQUIRED.store(false, Ordering::Release);
     CM_CLEAN.store(true, Ordering::Release);
     CAPACITY_STATUS.store(snapshot_storage::BUSY, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_no_pre_capacity_owner();
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_eq!(CM_TOKEN.load(Ordering::Acquire), 0);
@@ -257,7 +258,7 @@ fn clean_non_system_suffix_retries_capacity_without_inventing_a_checkpoint_token
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 0);
     CAPACITY_STATUS.store(0, Ordering::Release);
     NOW_100NS.store(200_000_000, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 2);
     assert_eq!(CM_TOKEN.load(Ordering::Acquire), 0);
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 2);
@@ -265,7 +266,7 @@ fn clean_non_system_suffix_retries_capacity_without_inventing_a_checkpoint_token
     assert!(matches!(unsafe { &*core::ptr::addr_of!(WORK) },
         Some(Work::AdmissionPending { prepared: None, mount: MOUNT, .. })));
     NOW_100NS.store(300_000_000, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_native() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Err(snapshot_storage::BUSY));
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 2);
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 2);
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 2);
@@ -278,7 +279,7 @@ fn clean_empty_wal_does_not_claim_capacity_or_enter_header() {
     SYSTEM_WAL_FOLD_REQUIRED.store(false, Ordering::Release);
     CM_CLEAN.store(true, Ordering::Release);
     *OBSERVED_MANIFEST.lock().unwrap() = Manifest { high_water_serial: 3, ..manifest() };
-    assert_eq!(unsafe { fold_system_wal_native() }, Ok(false));
+    assert_eq!(unsafe { fold_system_wal_native(b"fixture") }, Ok(false));
     assert_eq!(CM_PREPARES.load(Ordering::Acquire), 1);
     assert_eq!(CM_TOKEN.load(Ordering::Acquire), 0);
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 0);
@@ -289,7 +290,7 @@ fn clean_empty_wal_does_not_claim_capacity_or_enter_header() {
 #[test]
 fn preentry_refusal_retains_cm_preparation_and_releases_only_the_unentered_lease() {
     reset();
-    let status = unsafe { begin_recheck_with_prepared(Lease(MOUNT), Some(prepared()), manifest(), MOUNT, None) };
+    let status = unsafe { begin_recheck_with_prepared(Lease(MOUNT), Some(prepared()), manifest(), MOUNT, None, b"fixture") };
     assert_eq!(status, snapshot_storage::BUSY);
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
     assert_eq!(LEASE_DROPS.load(Ordering::Acquire), 1);
@@ -301,7 +302,7 @@ fn proven_no_effect_recheck_abort_keeps_preparation_for_timer_retry() {
     reset();
     unsafe { WORK = Some(Work::Rechecking { id: 7, prepared: Some(prepared()),
         manifest: manifest(), mount: MOUNT, started_ticks: 1,
-        start_after_print: true, trace: false }); }
+        start_after_print: true, trace: false, trigger: b"fixture" }); }
     assert_eq!(failed_recheck(0xc000_00a3), Err(snapshot_storage::BUSY));
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
     assert!(matches!(unsafe { &*core::ptr::addr_of!(WORK) },
@@ -312,7 +313,7 @@ fn failed_timer_reacquire_retains_preparation_without_claiming_a_lease() {
     reset();
     unsafe { WORK = Some(Work::Rechecking { id: 7, prepared: Some(prepared()),
         manifest: manifest(), mount: MOUNT, started_ticks: 1,
-        start_after_print: true, trace: false }); }
+        start_after_print: true, trace: false, trigger: b"fixture" }); }
     assert_eq!(failed_recheck(nt_fs::STATUS_DEVICE_NOT_READY), Err(snapshot_storage::BUSY));
     NOW_100NS.store(200_000_000, Ordering::Release);
     ACQUIRE_STATUS.store(nt_fs::STATUS_DEVICE_NOT_READY, Ordering::Release);
@@ -333,7 +334,7 @@ fn failed_cached_fence_retains_exact_lease_and_preparation() {
     reset();
     unsafe { WORK = Some(Work::Rechecking { id: 7, prepared: Some(prepared()),
         manifest: manifest(), mount: MOUNT, started_ticks: 1,
-        start_after_print: true, trace: false }); }
+        start_after_print: true, trace: false, trigger: b"fixture" }); }
     assert_eq!(failed_recheck(nt_fs::STATUS_DEVICE_NOT_READY), Err(snapshot_storage::BUSY));
     NOW_100NS.store(200_000_000, Ordering::Release);
     CACHED_STATUS.store(nt_fs::STATUS_DEVICE_NOT_READY, Ordering::Release);
@@ -353,7 +354,7 @@ fn failed_cached_fence_retains_exact_lease_and_preparation() {
 fn contradictory_preentry_refusal_stalls_with_both_owners_retained() {
     reset();
     BEGIN_STATUS.store(nt_fs::STATUS_DATA_ERROR, Ordering::Release);
-    let status = unsafe { begin_recheck_with_prepared(Lease(MOUNT), Some(prepared()), manifest(), MOUNT, None) };
+    let status = unsafe { begin_recheck_with_prepared(Lease(MOUNT), Some(prepared()), manifest(), MOUNT, None, b"fixture") };
     assert_eq!(status, nt_fs::STATUS_DATA_ERROR);
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
     assert_eq!(LEASE_DROPS.load(Ordering::Acquire), 0);
@@ -367,7 +368,7 @@ fn uncertain_recheck_error_cannot_release_the_cm_preparation() {
     NO_EFFECT_ABORT.store(false, Ordering::Release);
     unsafe { WORK = Some(Work::Rechecking { id: 7, prepared: Some(prepared()),
         manifest: manifest(), mount: MOUNT, started_ticks: 1,
-        start_after_print: true, trace: false }); }
+        start_after_print: true, trace: false, trigger: b"fixture" }); }
     assert_eq!(failed_recheck(nt_fs::STATUS_DATA_ERROR), Err(nt_fs::STATUS_DATA_ERROR));
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);
     assert!(matches!(unsafe { &*core::ptr::addr_of!(WORK) },
@@ -396,7 +397,7 @@ fn retain_from_explicit_fold_without_dirty_cadence() -> u64 {
     reset();
     SYSTEM_WAL_FOLD_REQUIRED.store(false, Ordering::Release);
     CAPACITY_STATUS.store(snapshot_storage::BUSY, Ordering::Release);
-    assert_eq!(unsafe { fold_system_wal_if_dirty() }, Err(snapshot_storage::BUSY));
+    assert_eq!(unsafe { fold_system_wal_if_dirty(b"required-checkpoint") }, Err(snapshot_storage::BUSY));
     assert_eq!(SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire), 0);
     let deadline = pre_capacity_fold_retry_deadline().unwrap();
     assert_eq!(system_wal_fold_next_deadline(), Some(deadline));
@@ -463,10 +464,11 @@ fn due_timer_redrives_exact_preparation_even_without_dirty_cadence() {
     assert_eq!(CAPACITY_ATTEMPTS.load(Ordering::Acquire), 2);
     assert_eq!(HEADER_BEGINS.load(Ordering::Acquire), 1);
     let Some(Work::AdmissionPending { prepared: Some(checkpoint), mount: MOUNT,
-        manifest: admitted, .. }) = (unsafe { &*core::ptr::addr_of!(WORK) }) else {
+        manifest: admitted, trigger, .. }) = (unsafe { &*core::ptr::addr_of!(WORK) }) else {
         panic!("the actual due timer must enter native header admission");
     };
     assert_eq!(*admitted, manifest());
+    assert_eq!(*trigger, b"required-checkpoint", "a timer retry must not relabel the original owner");
     assert_eq!(checkpoint.transfer_token, CHECKPOINT_TOKEN);
     assert_eq!(checkpoint.image.as_slice(), CHECKPOINT_IMAGE);
     assert_eq!(PREPARED_DROPS.load(Ordering::Acquire), 0);

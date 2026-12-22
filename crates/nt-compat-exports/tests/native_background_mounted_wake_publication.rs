@@ -235,7 +235,7 @@ pub(crate) fn begin_fixture() -> u32 {
     unsafe { begin_recheck_with_prepared(snapshot_storage::Lease { mount: MOUNT, owner: PREPARED },
         Some(nt_config_client::PreparedSystemHiveCheckpoint(PREPARED)),
         nt_fs::WalSnapshotManifest { base_serial: PREPARED - 1, high_water_serial: PREPARED },
-        MOUNT, None) }
+        MOUNT, None, b"fixture") }
 }
 pub(crate) fn reset() { unsafe { WORK = None; } }
 pub(crate) fn retained_fixture() -> (u64, u64, bool) {

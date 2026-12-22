@@ -5846,7 +5846,7 @@ fn maybe_fold_system_wal() -> Result<(), u32> {
     };
     let _transient = allocator::enter_transient();
     let _alloc_ctx = allocator::enter_context(allocator::ALLOC_CTX_WRITABLE_SNAPSHOT);
-    let result = unsafe { crate::writable_fs::fold_system_wal_if_dirty() };
+    let result = unsafe { crate::writable_fs::fold_system_wal_if_dirty(b"cadence") };
     let stage: &[u8] = match result {
         Ok(true) => b"fold-complete",
         Ok(false) => b"fold-clean",
@@ -5942,7 +5942,7 @@ fn redrive_service_loop_global_work(nt_handler: &mut ExecNtHandler) -> Option<u3
     // A completed physical fold can be waiting only for its exact CM ACK. It still owns the
     // reserve, so redrive that receipt before any ordinary snapshot tries to acquire it.
     if crate::writable_fs::system_wal_fold_ack_pending() {
-        if unsafe { crate::writable_fs::fold_system_wal_if_dirty() }.is_err() {
+        if unsafe { crate::writable_fs::fold_system_wal_if_dirty(b"ack-redrive") }.is_err() {
             // The completed fold is durable, but the CM ACK result is uncertain. Keep its
             // physical reserve and token, and let the next timer wake retry this exact ACK.
             // An ordinary checkpoint cannot acquire the reserve until that proof arrives.
@@ -6078,7 +6078,7 @@ fn checkpoint_service_loop_volume(nt_handler: &mut ExecNtHandler) -> u32 {
     {
         let _transient = allocator::enter_transient();
         let _alloc_ctx = allocator::enter_context(allocator::ALLOC_CTX_WRITABLE_SNAPSHOT);
-        unsafe { crate::writable_fs::fold_system_wal_if_dirty() }.err()
+        unsafe { crate::writable_fs::fold_system_wal_if_dirty(b"required-checkpoint") }.err()
     } else {
         None
     };

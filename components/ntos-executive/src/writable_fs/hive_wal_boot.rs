@@ -87,7 +87,7 @@ pub(crate) unsafe fn begin_boot_hive_journal(path: &str, record: &[u8]) -> Resul
         let manifest = snapshot_storage::peek_wal_continuation(&mut lease)?;
         drop(lease);
         if !manifest.ordinary_checkpoint_ready() {
-            fold_system_wal_if_dirty()?;
+            fold_system_wal_if_dirty(b"boot-hive-baseline")?;
         }
     }
     // The fold may have retired cached WAL records. Inspect and protect the exact current

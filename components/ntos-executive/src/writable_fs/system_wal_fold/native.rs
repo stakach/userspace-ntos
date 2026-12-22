@@ -109,10 +109,11 @@ enum Work {
         retry_after_100ns: u64,
         last_status: u32,
         source_recheck_id: Option<u64>,
+        trigger: &'static [u8],
     },
     Rechecking { id: u64, prepared: Option<nt_config_client::PreparedSystemHiveCheckpoint>,
         manifest: nt_fs::WalSnapshotManifest, mount: SectionMountId, started_ticks: u64,
-        start_after_print: bool, trace: bool },
+        start_after_print: bool, trace: bool, trigger: &'static [u8] },
     Active(Active),
     // A local contradiction retains every move-only owner until boot recovery.
     Stalled(StalledState),
@@ -248,19 +249,19 @@ unsafe fn advance_recheck() -> Result<(), u32> {
         Ok(None) => return Err(snapshot_storage::BUSY),
         Err(status) => {
             if snapshot_storage::recheck_was_aborted_no_effect(id) {
-                let Some(Work::Rechecking { prepared, manifest, mount, .. }) = slot.take()
+                let Some(Work::Rechecking { prepared, manifest, mount, trigger, .. }) = slot.take()
                     else { unreachable!() };
                 *slot = Some(Work::AdmissionPending { prepared, manifest, mount,
                     retry_after_100ns: crate::monotonic_time_100ns()
                         .saturating_add(ADMISSION_RETRY_100NS),
-                    last_status: status, source_recheck_id: Some(id) });
+                    last_status: status, source_recheck_id: Some(id), trigger });
                 return Err(snapshot_storage::BUSY);
             }
             return Err(status);
         }
     };
     let Some(Work::Rechecking { prepared, manifest, started_ticks,
-        start_after_print, trace, .. }) = slot.take()
+        start_after_print, trace, trigger, .. }) = slot.take()
         else { unreachable!() };
     if proof.manifest() != manifest || proof.anchor() != token.anchor() {
         return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
@@ -295,6 +296,7 @@ unsafe fn advance_recheck() -> Result<(), u32> {
         return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
             b"prepared-checkpoint", status));
     }
+    let dirty_at_capture = SNAPSHOT_PUBLICATION.is_dirty();
     let capture_epoch = match SNAPSHOT_PUBLICATION.begin_fold_capture() {
         Ok(capture) => capture,
         Err(_) => return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
@@ -320,10 +322,20 @@ unsafe fn advance_recheck() -> Result<(), u32> {
     };
     commit.set_max_batch_sectors(crate::driver_launch::native_storage_transfer_sectors())
         .expect("a fresh snapshot commit has no request in flight");
+    let epoch = capture_epoch.epoch();
+    let prior_clean_epoch = capture_epoch.prior_clean_published_epoch();
+    let prepared_cm = prepared.is_some();
     *slot = Some(Work::Active(Active { capture_epoch, id, started_ticks, start_after_print,
         trace, write_sectors: 0,
         prepared, lease, token, old_pair: None, manifest, bytes,
         cursor: Some(Cursor::First(commit)), entered: false, failed: false }));
+    if trace {
+        let trigger = core::str::from_utf8(trigger).unwrap_or("unknown");
+        crate::serial_records::print_exact_line(format_args!(
+            "[writable-fs-fold-capture] id/epoch/dirty-at-capture/prior-clean-known/prior-clean-epoch/cm-prepared=/{}/{}/{}/{}/{}/{} trigger={}",
+            id, epoch, u64::from(dirty_at_capture), u64::from(prior_clean_epoch.is_some()),
+            prior_clean_epoch.unwrap_or(0), u64::from(prepared_cm), trigger));
+    }
     Ok(())
 }
 
@@ -358,7 +370,7 @@ unsafe fn retry_pending_admission() -> Result<bool, u32> {
     // the fold so its marker and anchors can settle through the native claim pump.
     super::super::system_wal_batch_native::request_drain_if_active()?;
     let Some(Work::AdmissionPending { prepared, manifest, mount,
-        source_recheck_id, .. }) = slot.take()
+        source_recheck_id, trigger, .. }) = slot.take()
         else { unreachable!() };
     let lease = match snapshot_storage::acquire() {
         Ok(lease) => lease,
@@ -366,7 +378,7 @@ unsafe fn retry_pending_admission() -> Result<bool, u32> {
             *slot = Some(Work::AdmissionPending { prepared, manifest, mount,
                 retry_after_100ns: crate::monotonic_time_100ns()
                     .saturating_add(ADMISSION_RETRY_100NS), last_status: status,
-                source_recheck_id });
+                source_recheck_id, trigger });
             return Err(snapshot_storage::BUSY);
         }
         Err(status) => {
@@ -392,7 +404,7 @@ unsafe fn retry_pending_admission() -> Result<bool, u32> {
         return Err(stall_admission(slot, Some(lease), prepared, mount, manifest,
             source_recheck_id, b"retry-manifest-contradiction", nt_fs::STATUS_DATA_ERROR));
     }
-    Err(begin_recheck_with_prepared(lease, prepared, observed, mount, source_recheck_id))
+    Err(begin_recheck_with_prepared(lease, prepared, observed, mount, source_recheck_id, trigger))
 }
 
 pub(super) unsafe fn begin_recheck_with_prepared(
@@ -400,7 +412,7 @@ pub(super) unsafe fn begin_recheck_with_prepared(
     prepared: Option<nt_config_client::PreparedSystemHiveCheckpoint>,
     manifest: nt_fs::WalSnapshotManifest,
     mount: SectionMountId,
-    source_recheck_id: Option<u64>,
+    source_recheck_id: Option<u64>, trigger: &'static [u8],
 ) -> u32 {
     let slot = &mut *core::ptr::addr_of_mut!(WORK);
     let id = match snapshot_storage::begin_wal_continuation_recheck_returning_lease(lease) {
@@ -412,7 +424,7 @@ pub(super) unsafe fn begin_recheck_with_prepared(
             *slot = Some(Work::AdmissionPending { prepared, manifest, mount,
                 retry_after_100ns: crate::monotonic_time_100ns()
                     .saturating_add(ADMISSION_RETRY_100NS), last_status: status,
-                source_recheck_id });
+                source_recheck_id, trigger });
             return snapshot_storage::BUSY;
         }
         Err((status, lease)) => {
@@ -426,7 +438,7 @@ pub(super) unsafe fn begin_recheck_with_prepared(
     // existing shared backlog, then publish this exact new owner without another effect.
     let new_wake = crate::driver_launch::mounted_native_background_needs_new_wake();
     *core::ptr::addr_of_mut!(WORK) = Some(Work::Rechecking {
-        id, prepared, manifest, mount, started_ticks, start_after_print: false, trace,
+        id, prepared, manifest, mount, started_ticks, start_after_print: false, trace, trigger,
     });
     if new_wake {
         crate::service_sec_image::request_mounted_native_timer_rearm();
@@ -446,7 +458,7 @@ pub(super) unsafe fn begin_recheck_with_prepared(
     snapshot_storage::BUSY
 }
 
-pub(super) unsafe fn fold_system_wal_native() -> Result<bool, u32> {
+pub(super) unsafe fn fold_system_wal_native(trigger: &'static [u8]) -> Result<bool, u32> {
     let _durable = crate::allocator::enter_durable();
     if (&*core::ptr::addr_of!(PRE_CAPACITY_FOLD)).is_some() {
         return retry_pre_capacity_fold();
@@ -464,7 +476,7 @@ pub(super) unsafe fn fold_system_wal_native() -> Result<bool, u32> {
         advance_recheck()?;
         return Err(snapshot_storage::BUSY);
     }
-    prepare_fold_admission(BlockSourceKind::Native)
+    prepare_fold_admission(BlockSourceKind::Native, trigger)
 }
 
 /// The admitted capacity fence still owns this fold while the no-effect

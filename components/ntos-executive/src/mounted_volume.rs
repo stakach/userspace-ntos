@@ -234,6 +234,25 @@ pub(crate) fn print_mounted_create_census() {
     }
 }
 
+/// Observation only after the queue accepted the exact claim. An unattributed
+/// terminal refusal can still report earlier accepted cache/physical work.
+fn trace_mounted_create_lookup(
+    queue: &MountedCreateQueue,
+    claim: crate::mounted_volume_backend::mounted_create_lookup::CreateSectorClaim,
+    completed: &crate::mounted_volume_backend::mounted_create_lookup::CreateSectorCompletion,
+    include_pending: bool,
+) {
+    let Ok(progress) = completed else { return; };
+    let terminal = !matches!(progress, Ok(nt_fs::FatPathProgress::Pending));
+    if terminal || include_pending {
+        let attribution = queue.borrow().attribution(claim.irp, claim.mount);
+        if let Some(attribution) = attribution {
+            crate::service_sec_image::mounted_create_owner_trace::lookup_progress(
+                claim.irp, claim.mount, attribution, terminal);
+        }
+    }
+}
+
 pub(crate) fn complete_mounted_create_sector(
     claim: crate::mounted_volume_backend::mounted_create_lookup::CreateSectorClaim,
     sector: Result<&[u8; 512], nt_fs::MountedSectorError>,
@@ -241,6 +260,7 @@ pub(crate) fn complete_mounted_create_sector(
     let queue = unsafe { (&*core::ptr::addr_of!(MOUNT_CREATE_QUEUE)).as_ref().cloned() }
         .ok_or(crate::mounted_volume_backend::mounted_create_lookup::CreateLookupError::Invalid)?;
     let completed = queue.borrow_mut().complete(claim, sector);
+    trace_mounted_create_lookup(&queue, claim, &completed, false);
     completed
 }
 
@@ -254,13 +274,7 @@ pub(crate) fn complete_cached_mounted_create_sector(
     if completed.is_ok() {
         crate::service_sec_image::mounted_installer_file_trace::sector(claim.irp, claim.mount, true);
     }
-    if !matches!(&completed, Err(crate::mounted_volume_backend::mounted_create_lookup::CreateLookupError::WrongClaim)) {
-        let attribution = queue.borrow().attribution(claim.irp, claim.mount);
-        if let Some(attribution) = attribution {
-            crate::service_sec_image::mounted_create_owner_trace::lookup_progress(
-                claim.irp, claim.mount, attribution);
-        }
-    }
+    trace_mounted_create_lookup(&queue, claim, &completed, true);
     completed
 }
 
@@ -274,13 +288,7 @@ pub(crate) fn complete_physical_mounted_create_sector(
     if completed.is_ok() {
         crate::service_sec_image::mounted_installer_file_trace::sector(claim.irp, claim.mount, false);
     }
-    if !matches!(&completed, Err(crate::mounted_volume_backend::mounted_create_lookup::CreateLookupError::WrongClaim)) {
-        let attribution = queue.borrow().attribution(claim.irp, claim.mount);
-        if let Some(attribution) = attribution {
-            crate::service_sec_image::mounted_create_owner_trace::lookup_progress(
-                claim.irp, claim.mount, attribution);
-        }
-    }
+    trace_mounted_create_lookup(&queue, claim, &completed, true);
     completed
 }
 

@@ -350,7 +350,7 @@ fn boot_hive_log_baseline_folds_an_older_wal_suffix_before_ordinary_checkpoint()
     let prepare = source_block(boot, "pub(crate) unsafe fn prepare_boot_hive_journal(");
     let classify = admission.find("if baseline_needs_checkpoint(&path)? {")
         .expect("read-only baseline preflight");
-    let fold = admission.find("fold_system_wal_if_dirty()")
+    let fold = admission.find("fold_system_wal_if_dirty(")
         .expect("older shared WAL suffix must be folded before a fresh baseline");
     let inspect = admission.find("inspect_baseline(&path, &owned)")
         .expect("re-inspect the exact log after folding");

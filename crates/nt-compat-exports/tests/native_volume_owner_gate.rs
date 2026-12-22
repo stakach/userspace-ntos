@@ -32,7 +32,7 @@ fn generic_volume_owner_fences_public_and_direct_filesystem_access() {
         .contains("volume_owner::owns_volume()"));
     assert!(function(CHECKPOINT, "unsafe fn advance_recheck()")
         .contains("volume_owner::owns_volume()"));
-    assert!(function(FOLD, "pub(crate) unsafe fn fold_system_wal_if_dirty()")
+    assert!(function(FOLD, "pub(crate) unsafe fn fold_system_wal_if_dirty(")
         .contains("volume_owner::owns_volume()"));
     for signature in ["unsafe fn fold_retained(", "unsafe fn install_retained()"] {
         assert!(function(FOLD, signature).contains("volume_owner::owns_volume()"));

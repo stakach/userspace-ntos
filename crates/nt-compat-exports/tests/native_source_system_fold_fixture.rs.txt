@@ -225,9 +225,9 @@ enum StalledState { Admission { _lease: Option<Lease>, _prepared: Option<Prepare
 struct FailureReceipt { stage: &'static [u8], status: u32 }
 enum Work {
     AdmissionPending { prepared: Option<Prepared>, manifest: Manifest, mount: SectionMountId,
-        retry_after_100ns: u64, last_status: u32, source_recheck_id: Option<u64> },
+        retry_after_100ns: u64, last_status: u32, source_recheck_id: Option<u64>, trigger: &'static [u8] },
     Rechecking { id: u64, prepared: Option<Prepared>, manifest: Manifest, mount: SectionMountId,
-        started_ticks: u64, start_after_print: bool, trace: bool },
+        started_ticks: u64, start_after_print: bool, trace: bool, trigger: &'static [u8] },
     Stalled(StalledState),
 }
 mod nt_config_client { pub(super) type PreparedSystemHiveCheckpoint = super::Prepared; }

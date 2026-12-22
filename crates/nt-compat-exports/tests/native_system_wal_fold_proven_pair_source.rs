@@ -7,7 +7,7 @@ const NATIVE: &str = include_str!(
 #[test]
 fn native_fold_uses_the_rechecked_pair_before_the_first_preflush() {
     let stage = NATIVE.split("unsafe fn advance_recheck()").nth(1).unwrap()
-        .split("pub(super) unsafe fn fold_system_wal_native()").next().unwrap();
+        .split("pub(super) unsafe fn fold_system_wal_native(").next().unwrap();
     assert!(stage.contains("take_rechecked_wal_continuation(id)"));
     assert!(stage.contains("new_from_rechecked_pair("),
         "RED: the first fold pass must consume the exact same-lease rechecked pair");
