@@ -1024,55 +1024,174 @@ unsafe fn finish_legacy_fixture(pool: &Pool, owner: CreateNameFixtureOwner) {
     ).unwrap();
 }
 
+// Until reconciliation is implemented, the actual native unbind boundary has no
+// path beyond its pending-owner refusal. Exercise that existing boundary in RED.
+unsafe fn reconcile_create_name_fixture(
+    pool: &Pool, owner: CreateNameFixtureOwner, retiring: bool,
+    _allow: impl FnMut(nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity) -> bool,
+) -> Result<(), nt_status::NtStatus> {
+    let _ = retiring;
+    if native::mark_file_unbound_exact(pool.inst, owner.file_id, owner.file, owner.binding) {
+        Ok(())
+    } else {
+        Err(nt_status::NtStatus::DEVICE_BUSY)
+    }
+}
+
+fn free_state(pool: &Pool, address: u64) -> Option<bool> {
+    let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
+    unsafe { hosted_instance_pool_allocation_is_free_unlocked(pool.inst, address) }
+}
+
+fn run_name_reconciliation_case(name: &str) -> bool {
+    if std::env::var_os("NTOS_CREATE_NAME_RED_CHILD").is_some() {
+        return true;
+    }
+    // The missing reconciler leaves an exact pending row in RED. Isolate its pool
+    // from other native fixture cases; GREEN completes ordinary row teardown.
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env("NTOS_CREATE_NAME_RED_CHILD", "1")
+        .status().unwrap();
+    assert!(status.success());
+    false
+}
+
 #[test]
 fn exact_bound_create_defers_constructor_name_retirement_until_replacement_is_owned() {
-    // This is the real #910 physical owner shape, with exact old-name and File
-    // identities. The ordinary gate currently returns Busy for this valid case.
-    let (result, old_free, file_free) = {
-        let _serial = TEST_LOCK.lock().unwrap();
-        let domain = HostedDomainIdentity {
-            domain_id: nt_io_manager::HostedDomainId::new(910, 1), cookie: 910,
-        };
-        let pool = Pool::new(domain, 24, 0x910000);
-        unsafe {
-            let (owner, replacement) = populate_create_name_fixture(&pool, 910);
-            assert_eq!(native::file_storage_bound_generation(pool.inst, owner.file_id, owner.file), Some(3));
-            let result = active_create_name_free(pool.inst, owner, owner.name);
-            if result == nt_status::NtStatus::PENDING {
-                assert_eq!(active_create_name_free(pool.inst, owner, owner.name), result);
-                let mut foreign_irp = owner;
-                foreign_irp.canonical_irp += 1;
-                assert_eq!(active_create_name_free(pool.inst, foreign_irp, owner.name),
-                    nt_status::NtStatus::DEVICE_BUSY);
-                assert!(native::generic_free_admission(pool.inst, owner.name).is_err());
-                assert!(!native::mark_file_unbound_exact(pool.inst, owner.file_id, owner.file, owner.binding));
-                assert_eq!(native::retire_file_storage(pool.inst, owner.file_id, owner.file),
-                    Err(nt_status::NtStatus::DEVICE_BUSY));
-            }
-            let (old_free, file_free) = {
-                let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
-                (hosted_instance_pool_allocation_is_free_unlocked(pool.inst, owner.name),
-                    hosted_instance_pool_allocation_is_free_unlocked(pool.inst, owner.file))
-            };
-            if result != nt_status::NtStatus::PENDING && old_free == Some(false) {
-                // Retire the still-original row through its known legacy path so
-                // the intentional RED cannot poison the shared native fixture.
-                finish_legacy_fixture(&pool, owner);
-            } else {
-                // The first GREEN is an unconsumed retirement request, not a
-                // physical allocation release. Driver can now install replacement.
-                write_unaligned((pool.inst.exec_pool_va + PAYLOAD + 0x60) as *mut u64, replacement);
-                // The second adoption slice replaces this isolated fixture tail
-                // with exact replacement reconciliation and full teardown.
-                core::mem::forget(pool);
-            }
-            (result, old_free, file_free)
-        }
+    if !run_name_reconciliation_case("exact_bound_create_defers_constructor_name_retirement_until_replacement_is_owned") { return; }
+    let _serial = TEST_LOCK.lock().unwrap();
+    let domain = HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId::new(910, 1), cookie: 910,
     };
-    assert_eq!(result, nt_status::NtStatus::PENDING,
-        "exact CREATE name retirement must establish deferred ownership");
-    assert_eq!(old_free, Some(false), "old allocation stays pinned until replacement adoption");
-    assert_eq!(file_free, Some(false), "FILE_OBJECT itself must remain owned");
+    let pool = Pool::new(domain, 24, 0x910000);
+    unsafe {
+        let (owner, replacement) = populate_create_name_fixture(&pool, 910);
+        assert_eq!(native::file_storage_bound_generation(pool.inst, owner.file_id, owner.file), Some(3));
+        assert_eq!(active_create_name_free(pool.inst, owner, owner.name), nt_status::NtStatus::PENDING);
+        assert_eq!(active_create_name_free(pool.inst, owner, owner.name), nt_status::NtStatus::PENDING);
+        let mut foreign_irp = owner;
+        foreign_irp.canonical_irp += 1;
+        assert_eq!(active_create_name_free(pool.inst, foreign_irp, owner.name), nt_status::NtStatus::DEVICE_BUSY);
+        assert!(native::generic_free_admission(pool.inst, owner.name).is_err());
+        assert!(!native::mark_file_unbound_exact(pool.inst, owner.file_id, owner.file, owner.binding));
+        assert_eq!(native::retire_file_storage(pool.inst, owner.file_id, owner.file), Err(nt_status::NtStatus::DEVICE_BUSY));
+        assert_eq!(free_state(&pool, owner.name), Some(false));
+        assert_eq!(free_state(&pool, owner.file), Some(false));
+        write_unaligned((pool.inst.exec_pool_va + PAYLOAD + 0x60) as *mut u64, replacement);
+        assert_eq!(reconcile_create_name_fixture(&pool, owner, false, |_| true), Ok(()), "valid exact replacement must reconcile before terminal delivery");
+        assert_eq!(free_state(&pool, owner.name), Some(true));
+        assert_eq!(free_state(&pool, replacement), Some(false));
+        assert!(native::generic_free_admission(pool.inst, replacement).is_err());
+        assert_eq!(native::file_storage_bound_generation(pool.inst, owner.file_id, owner.file), Some(3));
+        assert_eq!(reconcile_create_name_fixture(&pool, owner, false, |_| true), Ok(()));
+        finish_legacy_fixture(&pool, owner);
+        assert_eq!(free_state(&pool, replacement), Some(true));
+        assert_eq!(free_state(&pool, owner.file), Some(true));
+        assert_eq!(free_state(&pool, owner.name), Some(true));
+        native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+    }
+}
+
+#[test]
+fn create_name_replacement_is_retained_across_old_free_refusal() {
+    if !run_name_reconciliation_case("create_name_replacement_is_retained_across_old_free_refusal") { return; }
+    let _serial = TEST_LOCK.lock().unwrap();
+    let domain = HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId::new(913, 1), cookie: 913,
+    };
+    let pool = Pool::new(domain, 24, 0x913000);
+    unsafe {
+        let (owner, replacement) = populate_create_name_fixture(&pool, 913);
+        assert_eq!(active_create_name_free(pool.inst, owner, owner.name), nt_status::NtStatus::PENDING);
+        write_unaligned((pool.inst.exec_pool_va + PAYLOAD + 0x60) as *mut u64, replacement);
+        REFUSE_DMA_FREE.with(|refuse| refuse.set(Some(owner.name)));
+        let refused = reconcile_create_name_fixture(&pool, owner, false, |_| true);
+        REFUSE_DMA_FREE.with(|refuse| refuse.set(None));
+        assert!(refused.is_err());
+        assert_eq!(free_state(&pool, owner.name), Some(false));
+        assert_eq!(free_state(&pool, replacement), Some(false));
+        assert!(native::generic_free_admission(pool.inst, owner.name).is_err());
+        assert!(native::generic_free_admission(pool.inst, replacement).is_err(), "staged replacement stays protected on refused old free");
+        assert!(!native::mark_file_unbound_exact(pool.inst, owner.file_id, owner.file, owner.binding));
+        // A stale generation at the same new address cannot complete a retained adoption.
+        {
+            let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
+            write_volatile((pool.inst.exec_pool_va + replacement - FSD_POOL_VADDR - 8) as *mut u64, 92);
+        }
+        assert!(reconcile_create_name_fixture(&pool, owner, false, |_| true).is_err());
+        assert_eq!(free_state(&pool, owner.name), Some(false));
+        {
+            let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
+            write_volatile((pool.inst.exec_pool_va + replacement - FSD_POOL_VADDR - 8) as *mut u64, 26);
+        }
+        assert_eq!(reconcile_create_name_fixture(&pool, owner, false, |_| true), Ok(()));
+        finish_legacy_fixture(&pool, owner);
+        assert_eq!(free_state(&pool, owner.name), Some(true));
+        assert_eq!(free_state(&pool, replacement), Some(true));
+        assert_eq!(free_state(&pool, owner.file), Some(true));
+        native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+    }
+}
+
+#[test]
+fn create_name_reconciliation_rejects_malformed_or_foreign_replacement() {
+    if !run_name_reconciliation_case("create_name_reconciliation_rejects_malformed_or_foreign_replacement") { return; }
+    let _serial = TEST_LOCK.lock().unwrap();
+    let domain = HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId::new(914, 1), cookie: 914,
+    };
+    let pool = Pool::new(domain, 24, 0x914000);
+    unsafe {
+        let (owner, replacement) = populate_create_name_fixture(&pool, 914);
+        assert_eq!(active_create_name_free(pool.inst, owner, owner.name), nt_status::NtStatus::PENDING);
+        let exec = pool.inst.exec_pool_va + PAYLOAD;
+        for address in [owner.file, owner.name, replacement + 2, 0] {
+            write_unaligned((exec + 0x60) as *mut u64, address);
+            assert!(reconcile_create_name_fixture(&pool, owner, false, |_| true).is_err());
+            assert_eq!(free_state(&pool, owner.name), Some(false));
+        }
+        write_unaligned((exec + 0x60) as *mut u64, replacement);
+        write_unaligned((exec + 0x5a) as *mut u16, 0x102);
+        assert!(reconcile_create_name_fixture(&pool, owner, false, |_| true).is_err());
+        write_unaligned((exec + 0x5a) as *mut u16, 4);
+        write_unaligned((exec + 0x58) as *mut u16, 3);
+        assert!(reconcile_create_name_fixture(&pool, owner, false, |_| true).is_err());
+        write_unaligned((exec + 0x58) as *mut u16, 4);
+        let mut foreign_irp = owner; foreign_irp.canonical_irp += 1;
+        assert!(reconcile_create_name_fixture(&pool, foreign_irp, false, |_| true).is_err());
+        assert!(reconcile_create_name_fixture(&pool, owner, false, |identity| identity.component_address != replacement).is_err());
+        assert_eq!(free_state(&pool, owner.name), Some(false));
+        assert_eq!(free_state(&pool, replacement), Some(false));
+        assert!(!native::mark_file_unbound_exact(pool.inst, owner.file_id, owner.file, owner.binding));
+        // In RED the actual unbind also refuses valid adoption, so the isolated
+        // process ends with the row retained. GREEN retires the exact owners.
+        if reconcile_create_name_fixture(&pool, owner, false, |_| true).is_ok() {
+            finish_legacy_fixture(&pool, owner);
+            native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+        }
+    }
+}
+
+#[test]
+fn failed_create_retires_original_name_without_replacement() {
+    if !run_name_reconciliation_case("failed_create_retires_original_name_without_replacement") { return; }
+    let _serial = TEST_LOCK.lock().unwrap();
+    let domain = HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId::new(915, 1), cookie: 915,
+    };
+    let pool = Pool::new(domain, 24, 0x915000);
+    unsafe {
+        let (owner, replacement) = populate_create_name_fixture(&pool, 915);
+        assert_eq!(active_create_name_free(pool.inst, owner, owner.name), nt_status::NtStatus::PENDING);
+        assert!(reconcile_create_name_fixture(&pool, owner, false, |_| true).is_err());
+        assert_eq!(reconcile_create_name_fixture(&pool, owner, true, |_| true), Ok(()));
+        finish_legacy_fixture(&pool, owner);
+        assert_eq!(free_state(&pool, owner.name), Some(true));
+        assert_eq!(free_state(&pool, owner.file), Some(true));
+        assert_eq!(free_state(&pool, replacement), Some(false));
+        native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+    }
 }
 
 #[test]
