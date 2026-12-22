@@ -331,7 +331,13 @@ class BootProgressWatchdog:
     def observe_phase(self, line, now, start_offset, end_offset):
         """Receipt only complete, successful stage records from the live serial stream."""
         identity = None
-        if match := SCM_START_EVENT_SET.fullmatch(line):
+        # SCM/seal may carry an optional clock suffix. Preserve the exact legacy
+        # identity and existing installer/process schemas.
+        phase_line, separator, clock = line.rpartition(b" at_100ns=")
+        has_timestamp = bool(separator) and clock.isdigit()
+        if not has_timestamp:
+            phase_line = line
+        if match := SCM_START_EVENT_SET.fullmatch(phase_line):
             phase = "scm-event"
             identity = (match.group(1), match.group(2))
         elif match := INSTALL_CHILD_BIRTH.fullmatch(line):
@@ -343,16 +349,22 @@ class BootProgressWatchdog:
         elif match := DESKTOP_PROCESS_BIRTH.fullmatch(line):
             phase = match.group(3).decode("ascii") + "-spawn"
             identity = (match.group(1), match.group(2), match.group(4))
-        elif DESKTOP_EPOCH_SEALED.fullmatch(line):
+        elif DESKTOP_EPOCH_SEALED.fullmatch(phase_line):
             phase = "desktop-seal"
             identity = ()
         if identity is None or (phase, identity) in self.seen_phases:
             return
         self.seen_phases.add((phase, identity))
+        guest_time = None
+        if has_timestamp and len(clock) <= 20:
+            value = int(clock)
+            if value <= (1 << 64) - 1:
+                guest_time = value
         self.phase_receipts.append({
             "phase": phase,
             "observed_monotonic_seconds": now,
             "elapsed_seconds": now - self.started,
+            "guest_monotonic_100ns": guest_time,
             "serial_start_offset": start_offset,
             "serial_end_offset": end_offset,
             "identity": [part.decode("ascii") for part in identity],

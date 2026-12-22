@@ -4,7 +4,10 @@ use syn::visit::Visit;
 #[path = "../../../components/ntos-executive/src/boot_progress.rs"]
 mod boot_progress;
 fn explorer_chrome_runtime_milestones_reached() -> bool { false }
-fn print_str(_: &[u8]) {}
+fn monotonic_time_100ns() -> u64 { 0 }
+mod serial_records {
+    pub(crate) fn print_exact_line(_: core::fmt::Arguments<'_>) {}
+}
 mod driver_launch {
     pub(crate) fn print_connect_dispatch_census() {}
 }

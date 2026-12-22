@@ -148,6 +148,8 @@ struct Work {
     reserved: Option<ReservedSection>,
     published_handle: Option<u64>,
     phase: Phase,
+    // An exact published HeaderPending IRP gets at most one early context attempt.
+    header_ready_probe: Option<IrpId>,
     status: u32,
     cancelled: bool,
     cancel_requested: bool,
@@ -162,6 +164,9 @@ static EXECUTING_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
 static EXECUTING_ADMISSION_RELEASED: AtomicBool = AtomicBool::new(false);
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
+// An observational wake only. Actual selection revalidates a canonical HeaderPending
+// owner at the ordinary root boundary. Notification does not claim or retire a row.
+static PUBLISHED_HEADER_WAKE: AtomicU64 = AtomicU64::new(0);
 static ROUTED_OBSERVATION_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static IMAGE_NOT_SUPPORTED_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static IMAGE_TIMING_TRACE_N: AtomicU64 = AtomicU64::new(0);
@@ -512,6 +517,7 @@ unsafe fn retain_work(
             .map(ReservedSection::Data),
         published_handle: None,
         phase: submission.phase,
+        header_ready_probe: None,
         status: 0,
         cancelled: false,
         cancel_requested: false,
@@ -560,7 +566,12 @@ fn has_work() -> bool {
 }
 
 pub(crate) fn next_deadline() -> Option<u64> {
-    WAKE.next_deadline(has_work())
+    let has_work = has_work();
+    if has_work && PUBLISHED_HEADER_WAKE.load(Ordering::Acquire) == HEADER_WAKE_PENDING {
+        Some(0)
+    } else {
+        WAKE.next_deadline(has_work)
+    }
 }
 
 /// Periodic read-only census at the serialized service-loop boundary.
@@ -621,7 +632,66 @@ pub(crate) fn trace_receive_owner_rows() {
 }
 
 pub(crate) fn wake_due(now: u64) -> u64 {
-    u64::from(WAKE.wake_due(now, has_work()))
+    let has_work = has_work();
+    let ordinary = WAKE.wake_due(now, has_work);
+    let header = has_work && PUBLISHED_HEADER_WAKE.compare_exchange(
+        HEADER_WAKE_PENDING, HEADER_WAKE_NOTIFIED, Ordering::AcqRel, Ordering::Acquire,
+    ).is_ok();
+    // Both demands belong to the same timer source, but neither spends the other.
+    u64::from(ordinary || header)
+}
+
+const HEADER_WAKE_NONE: u64 = 0;
+const HEADER_WAKE_PENDING: u64 = 1;
+const HEADER_WAKE_NOTIFIED: u64 = 2;
+
+fn header_completion_matches(
+    work: &Work,
+    capture: &driver_launch::hosted_file_capture::Capture,
+    completion: &driver_launch::HostedCompletedIrp,
+) -> bool {
+    completion.client_id == driver_launch::IO_MANAGER_COMPONENT_ID
+        && Some(completion.driver_id) == work.origin_driver
+        && completion.file_id == capture.file_id()
+        && completion.device_id == capture.device_id()
+        && completion.requestor_tid == work.tid
+        && completion.major == nt_io_abi::major::IRP_MJ_READ
+}
+
+/// This observation can run only where the same canonical manager snapshot as
+/// the Section fault/MAP probes is safe. It never materializes a detached File owner.
+unsafe fn published_header_read(work: &Work) -> Option<IrpId> {
+    let Phase::HeaderPending { irp, .. } = work.phase else { return None; };
+    if work.header_ready_probe == Some(irp) {
+        return None;
+    }
+    let capture = work.capture.as_ref()?;
+    let parked = service_sec_image::parked_turn_snapshot();
+    if parked.add_device_exclusive || parked.queued_callback_exclusive
+        || service_sec_image::held_settlement_owner().is_some()
+        || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+    {
+        return None;
+    }
+    let completion = driver_launch::published_canonical_completed_irp_exact(irp.raw())?;
+    header_completion_matches(work, capture, &completion).then_some(irp)
+}
+
+/// Ordinary Receive may follow a manager publication after the metadata pass.
+/// Latch one notification, without replacing the independent fallback publication.
+pub(crate) unsafe fn refresh_published_header_wake() {
+    if ACTIVE.load(Ordering::Acquire) {
+        return;
+    }
+    let ready = (&*core::ptr::addr_of!(WORK)).iter().flatten()
+        .any(|work| published_header_read(work).is_some());
+    if ready {
+        let _ = PUBLISHED_HEADER_WAKE.compare_exchange(
+            HEADER_WAKE_NONE, HEADER_WAKE_PENDING, Ordering::AcqRel, Ordering::Acquire,
+        );
+    } else {
+        PUBLISHED_HEADER_WAKE.store(HEADER_WAKE_NONE, Ordering::Release);
+    }
 }
 
 enum Step {
@@ -632,28 +702,47 @@ enum Step {
 
 pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     // No retained row means no due decision to make, so the clock is not read.
-    if has_work() && completion_retry::due() {
+    if !has_work() {
+        return;
+    }
+    if completion_retry::due() {
         // A kept pump returned while a row's copy or ACK waited for it (#420).
         WAKE.publish(monotonic_time_100ns());
     }
-    let Some((wake_attempt, _)) =
-        WAKE.begin_redrive_with_clock(has_work(), || monotonic_time_100ns()) else {
-        return;
-    };
+    let wake_attempt = WAKE.begin_redrive_with_clock(true, monotonic_time_100ns)
+        .map(|(attempt, _)| attempt);
     if ACTIVE.swap(true, Ordering::AcqRel) {
         return;
     }
-    let _durable = allocator::enter_durable();
     let selected = {
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
-        let start = CURSOR.load(Ordering::Relaxed) as usize % rows.len();
-        (0..rows.len()).find_map(|step| {
-            let index = (start + step) % rows.len();
-            rows[index].take().map(|work| (index, work))
-        })
+        if wake_attempt.is_some() {
+            // Ordinary retry selection and its publication are unchanged.
+            let start = CURSOR.load(Ordering::Relaxed) as usize % rows.len();
+            (0..rows.len()).find_map(|step| {
+                let index = (start + step) % rows.len();
+                rows[index].take().map(|work| (index, work))
+            })
+        } else {
+            let exact = rows.iter().enumerate().find_map(|(index, row)| {
+                let irp = published_header_read(row.as_ref()?)?;
+                Some((index, irp))
+            });
+            exact.map(|(index, irp)| {
+                let mut work = rows[index].take().expect("selected HeaderPending owner");
+                work.header_ready_probe = Some(irp);
+                (index, work)
+            })
+        }
     };
+    // An owner attempt or a fresh refusal has consumed the hint. Receive can
+    // latch another exact publication, including one left by an ordinary turn.
+    PUBLISHED_HEADER_WAKE.store(HEADER_WAKE_NONE, Ordering::Release);
     if let Some((index, mut work)) = selected {
-        CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+        let _durable = allocator::enter_durable();
+        if wake_attempt.is_some() {
+            CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+        }
         EXECUTING_INDEX.store(index as u64, Ordering::Release);
         EXECUTING_TID.store(work.tid, Ordering::Release);
         EXECUTING_PI.store(work.pi as u64, Ordering::Release);
@@ -710,7 +799,9 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
         EXECUTING_ADMISSION_RELEASED.store(false, Ordering::Release);
         EXECUTING_INDEX.store(u64::MAX, Ordering::Release);
     }
-    wake_attempt.retry_at(monotonic_time_100ns().saturating_add(RETRY_DELAY));
+    if let Some(wake_attempt) = wake_attempt {
+        wake_attempt.retry_at(monotonic_time_100ns().saturating_add(RETRY_DELAY));
+    }
     ACTIVE.store(false, Ordering::Release);
 }
 
@@ -1377,13 +1468,7 @@ unsafe fn advance(
                 .capture
                 .as_ref()
                 .expect("pending image header File capture");
-            if completion.client_id != driver_launch::IO_MANAGER_COMPONENT_ID
-                || Some(completion.driver_id) != work.origin_driver
-                || completion.file_id != capture.file_id()
-                || completion.device_id != capture.device_id()
-                || completion.requestor_tid != work.tid
-                || completion.major != nt_io_abi::major::IRP_MJ_READ
-            {
+            if !header_completion_matches(work, capture, &completion) {
                 work.phase = Phase::Indeterminate;
                 return Step::Wait;
             }

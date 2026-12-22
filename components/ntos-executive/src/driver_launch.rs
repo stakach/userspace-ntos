@@ -47777,6 +47777,21 @@ pub(crate) fn published_completed_irp_exact(irp_id: u64) -> Option<HostedComplet
     published_irp_snapshot_exact(irp_id).and_then(hosted_completed_irp)
 }
 
+/// Observe only an already published canonical manager terminal. Detached File
+/// completion access can prepare or replace its durable payload and belongs to
+/// the entered completion owner, not a Receive/timer readiness probe.
+pub(crate) fn published_canonical_completed_irp_exact(irp_id: u64) -> Option<HostedCompletedIrp> {
+    if irp_id == 0 {
+        return None;
+    }
+    let irp = IrpId(irp_id);
+    let completion = io_manager_mut().completed_irp(irp)?;
+    if hosted_file_owners::contains(irp) {
+        return None;
+    }
+    hosted_completed_irp(completion)
+}
+
 fn hosted_completed_irp(completion: nt_io_manager::CompletedIrp) -> Option<HostedCompletedIrp> {
     Some(HostedCompletedIrp {
         client_id: completion.client_id.0,

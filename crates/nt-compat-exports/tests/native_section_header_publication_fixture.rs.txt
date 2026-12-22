@@ -1,0 +1,201 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+const FALLBACK: u64 = 1_000_000;
+const RETRY_DELAY: u64 = 1_000_000;
+const EARLY: u64 = 600_000;
+const LENGTH: usize = 4096;
+const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xc000_007b;
+const DRIVER: u64 = 0x1_0000_0002;
+const DEVICE: u64 = 0x1_0000_0003;
+const FILE_A: u64 = 0x1_0000_0004;
+const FILE_B: u64 = 0x1_0000_0005;
+pub(crate) const IO_MANAGER_COMPONENT_ID: u64 = 0x494F_0000;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)] struct IrpId(u64);
+impl IrpId { fn raw(self) -> u64 { self.0 } }
+const IRP_A: IrpId = IrpId(0x1_0000_0006);
+const IRP_B: IrpId = IrpId(0x1_0000_0007);
+const IRP_C: IrpId = IrpId(0x1_0000_0008);
+#[derive(Clone, Copy)] struct ClientId(u64);
+#[derive(Clone, Copy)] struct Status(i32);
+impl Status { fn raw(self) -> i32 { self.0 } }
+mod nt_io_manager {
+    use super::*;
+    #[derive(Clone, Copy)]
+    pub struct CompletedIrp {
+        pub client_id: ClientId, pub driver_id: IrpId, pub file_id: Option<IrpId>,
+        pub device_id: IrpId, pub completion_driver_id: IrpId,
+        pub completion_device_id: IrpId, pub requestor_tid: u64,
+        pub major: u8, pub status: Status, pub information: u64, pub file_context: Option<u64>,
+    }
+}
+mod nt_io_abi { pub mod major { pub const IRP_MJ_READ: u8 = 3; } }
+fn terminal(tid: u64) -> nt_io_manager::CompletedIrp {
+    nt_io_manager::CompletedIrp {
+        client_id: ClientId(IO_MANAGER_COMPONENT_ID), driver_id: IrpId(DRIVER),
+        file_id: Some(IrpId(if tid == 1 { FILE_A } else { FILE_B })),
+        device_id: IrpId(DEVICE), completion_driver_id: IrpId(DRIVER),
+        completion_device_id: IrpId(DEVICE), requestor_tid: tid,
+        major: nt_io_abi::major::IRP_MJ_READ, status: Status(0),
+        information: LENGTH as u64, file_context: None,
+    }
+}
+static mut PUBLISHED: Option<(IrpId, nt_io_manager::CompletedIrp)> = None;
+static mut DETACHED: Option<IrpId> = None;
+static MATERIALIZATIONS: AtomicU64 = AtomicU64::new(0);
+static PUMPS: AtomicU64 = AtomicU64::new(0);
+static LOOKUPS: AtomicU64 = AtomicU64::new(0);
+fn pump_io_manager() -> usize {
+    PUMPS.fetch_add(1, Ordering::AcqRel);
+    0
+}
+struct IoManager;
+impl IoManager {
+    fn completed_irp(&self, irp: IrpId) -> Option<nt_io_manager::CompletedIrp> {
+        LOOKUPS.fetch_add(1, Ordering::AcqRel);
+        unsafe { PUBLISHED.filter(|(key, _)| *key == irp).map(|(_, value)| value) }
+    }
+}
+fn io_manager_mut() -> IoManager { IoManager }
+// Canonical snapshot and detached owner materialization are distinct controlled source sinks.
+mod hosted_file_owners {
+    use super::*;
+    pub fn contains(irp: IrpId) -> bool { unsafe { DETACHED == Some(irp) } }
+    pub fn completion(_: IrpId) -> Result<nt_io_manager::CompletedIrp, ()> {
+        MATERIALIZATIONS.fetch_add(1, Ordering::AcqRel);
+        Err(())
+    }
+}
+pub(crate) fn cancel_irp_if_pending(_: u64) -> Result<(), ()> { unreachable!() }
+fn trace_image_not_supported(_: &Work, _: &[u8], _: u32) { unreachable!() }
+static mut WORK: Vec<Option<Work>> = Vec::new();
+static mut ATTEMPTED: Vec<u64> = Vec::new();
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+static EXECUTING_TID: AtomicU64 = AtomicU64::new(0);
+static EXECUTING_PI: AtomicU64 = AtomicU64::new(u64::MAX);
+static EXECUTING_INDEX: AtomicU64 = AtomicU64::new(u64::MAX);
+static EXECUTING_ADMISSION_RELEASED: AtomicBool = AtomicBool::new(false);
+static CURSOR: AtomicU64 = AtomicU64::new(0);
+static WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
+static CLOCK: AtomicU64 = AtomicU64::new(EARLY);
+static HELD_OWNER: AtomicBool = AtomicBool::new(false);
+static ADD_DEVICE: AtomicBool = AtomicBool::new(false);
+static QUEUED_CALLBACK: AtomicBool = AtomicBool::new(false);
+static RECEIVE_CHILD: AtomicBool = AtomicBool::new(false);
+static CONTEXT_ALLOWED: AtomicBool = AtomicBool::new(true);
+static PUBLISHED_HEADER_WAKE: AtomicU64 = AtomicU64::new(0);
+fn monotonic_time_100ns() -> u64 { CLOCK.load(Ordering::Acquire) }
+mod allocator { pub fn enter_durable() {} }
+mod completion_retry { pub fn due() -> bool { false } }
+mod nt_process {
+    #[derive(PartialEq, Eq)] pub enum ThreadState { Terminated }
+    #[derive(PartialEq, Eq)] pub enum ProcessState { Terminated }
+}
+struct Thread { state: nt_process::ThreadState }
+struct Process { state: nt_process::ProcessState, pid: u64 }
+struct Pm;
+impl Pm {
+    fn thread(&self, _: u64) -> Option<Thread> { None }
+    fn process(&self, _: u64) -> Option<Process> { None }
+}
+struct ExecNtHandler { pm: Pm }
+struct Logical;
+impl Logical {
+    fn thread(&self) -> &Self { self }
+    fn thread_id(&self) -> u64 { 1 }
+    fn process(&self) -> Process { Process { state: nt_process::ProcessState::Terminated, pid: 1 } }
+}
+pub(crate) struct Capture { file: u64 }
+impl Capture {
+    fn file_id(&self) -> u64 { self.file }
+    fn device_id(&self) -> u64 { DEVICE }
+}
+enum Phase {
+    Pending { irp: IrpId, length: usize },
+    HeaderPending { irp: IrpId, length: usize },
+    HeaderCopying { irp: IrpId, length: usize, offset: usize },
+    HeaderAckPending { irp: IrpId },
+    Indeterminate,
+}
+struct Work {
+    logical: Logical, pi: usize, tid: u64, badge: u64, reply: u64,
+    resume_ip: u64, sp: u64, flags: u64, native_call_transport: bool, service_number: u32,
+    capture: Option<Capture>, origin_driver: Option<u64>, phase: Phase,
+    status: u32, cancelled: bool, cancel_requested: bool,
+    header_ready_probe: Option<IrpId>,
+}
+fn work(tid: u64, irp: IrpId) -> Work {
+    Work { logical: Logical, pi: 1, tid, badge: 10 + tid, reply: 20 + tid,
+        resume_ip: 1, sp: 1, flags: 0, native_call_transport: true, service_number: 1,
+        capture: Some(Capture { file: if tid == 1 { FILE_A } else { FILE_B } }),
+        origin_driver: Some(DRIVER), phase: Phase::HeaderPending { irp, length: LENGTH },
+        status: 0, cancelled: false, cancel_requested: false, header_ready_probe: None }
+}
+mod service_sec_image {
+    use super::*;
+    pub struct ParkedTurns {
+        pub add_device_exclusive: bool, pub queued_callback_exclusive: bool,
+    }
+    pub fn parked_turn_snapshot() -> ParkedTurns {
+        ParkedTurns { add_device_exclusive: ADD_DEVICE.load(Ordering::Acquire),
+            queued_callback_exclusive: QUEUED_CALLBACK.load(Ordering::Acquire) }
+    }
+    pub fn held_settlement_owner() -> Option<()> { HELD_OWNER.load(Ordering::Acquire).then_some(()) }
+    pub fn with_section_metadata_context(
+        handler: &mut ExecNtHandler, _: usize, tid: u64, _: u64, _: u64, _: u64, _: u64,
+        _: bool, _: u32, next: impl FnOnce(&mut ExecNtHandler) -> Step,
+    ) -> Option<Step> {
+        unsafe { (&mut *core::ptr::addr_of_mut!(ATTEMPTED)).push(tid) };
+        CONTEXT_ALLOWED.load(Ordering::Acquire).then(|| next(handler))
+    }
+}
+mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
+    pub fn autonomous_retirement_due() -> bool { false }
+    pub unsafe fn redrive_autonomous_retirements() -> usize { unreachable!() }
+    pub fn receive_child_pending() -> bool { crate::RECEIVE_CHILD.load(crate::Ordering::Acquire) }
+    pub fn hosted_reply_cancelled(_: u64) -> bool { false }
+}}}}
+mod executive_ingress {
+    pub fn ordinary_autonomous_retirement_scope() -> bool { unreachable!() }
+}
+mod ipc_message {
+    pub struct SavedMessageBuffer;
+    impl SavedMessageBuffer { pub fn capture() -> Self { unreachable!() } }
+}
+mod section_pagein_work { pub unsafe fn refresh_published_read_wake() {} }
+mod provider_section_map_work { pub unsafe fn refresh_published_read_wake() {} }
+mod component_resume {
+    use super::*;
+    pub enum ReceivePreparation { Ready, PendingDelivery }
+    pub fn prepare_receive(_: &mut ExecNtHandler) -> ReceivePreparation { ReceivePreparation::Ready }
+}
+static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
+static PUMP_TIMER_TICKS_DRAINED: AtomicU64 = AtomicU64::new(0);
+static ARMED_DEADLINE: AtomicU64 = AtomicU64::new(u64::MAX);
+fn delay_timer_interrupt(_: &mut ExecNtHandler) { unreachable!() }
+unsafe fn request_committed_report_poll_at_ordinary_receive() {}
+enum ReceiveArm { Idle }
+fn arm_root_receive(_: &mut ExecNtHandler, _: ReceiveArm) -> bool {
+    ARMED_DEADLINE.store(next_deadline().unwrap_or(u64::MAX), Ordering::Release);
+    true
+}
+unsafe fn row(index: usize) -> &'static Work {
+    (&*core::ptr::addr_of!(WORK))[index].as_ref().unwrap()
+}
+unsafe fn row_mut(index: usize) -> &'static mut Work {
+    (&mut *core::ptr::addr_of_mut!(WORK))[index].as_mut().unwrap()
+}
+unsafe fn attempted() -> Vec<u64> { (&*core::ptr::addr_of!(ATTEMPTED)).clone() }
+unsafe fn reset() {
+    *core::ptr::addr_of_mut!(WORK) = vec![Some(work(1, IRP_A)), Some(work(2, IRP_B)), Some(work(3, IRP_C))];
+    (&mut *core::ptr::addr_of_mut!(ATTEMPTED)).clear();
+    PUBLISHED = None;
+    DETACHED = None;
+    WAKE.publish(FALLBACK);
+    CLOCK.store(EARLY, Ordering::Release);
+    for count in [&PUMPS, &LOOKUPS, &MATERIALIZATIONS, &CURSOR, &EXECUTING_TID, &PUBLISHED_HEADER_WAKE] { count.store(0, Ordering::Release); }
+    ARMED_DEADLINE.store(u64::MAX, Ordering::Release);
+    EXECUTING_PI.store(u64::MAX, Ordering::Release);
+    EXECUTING_INDEX.store(u64::MAX, Ordering::Release);
+    for flag in [&ACTIVE, &HELD_OWNER, &ADD_DEVICE, &QUEUED_CALLBACK, &RECEIVE_CHILD,
+        &EXECUTING_ADMISSION_RELEASED] { flag.store(false, Ordering::Release); }
+    CONTEXT_ALLOWED.store(true, Ordering::Release);
+}
