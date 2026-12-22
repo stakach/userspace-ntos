@@ -16413,10 +16413,12 @@ fn trace_cross_lane_running_start_refusal(
 
 /// Retry the root-owned restores (#333). Only a root-level boundary calls this: the service
 /// loop before it admits work, and a root-level loop before it services or receives again.
-pub(crate) unsafe fn drain_root_restores() {
-    trace_root_restore_drain(
-        crate::spawn_hosts::shared_ingress::owner::runtime::nested::drain_root_restore_queue());
-    let _ = crate::driver_launch::drive_kept_pumps();
+/// Report new progress so a root waiter can retry its own retained pump before sleeping.
+pub(crate) unsafe fn drain_root_restores() -> bool {
+    let drain = crate::spawn_hosts::shared_ingress::owner::runtime::nested::drain_root_restore_queue();
+    trace_root_restore_drain(drain);
+    let finished = crate::driver_launch::drive_kept_pumps();
+    drain.restored != 0 || finished != 0
 }
 
 /// Whether a root-level owner may block in the root progress loop here (#420): the live
@@ -16447,7 +16449,7 @@ pub(crate) unsafe fn root_progress_pass() -> Result<(), RootPassError> {
         let scope = crate::driver_launch::ComponentSchedulerScope::enter();
         drop(scope.service_irq_yield(0));
     }
-    drain_root_restores();
+    let restored_or_settled = drain_root_restores();
     crate::registry_mutation_work::redrive_provider();
     crate::mutable_hive_mutation_work::redrive_nested();
     if ingress::resume_acknowledged_retained_services().map_err(|_| RootPassError::Transport)? {
@@ -16465,6 +16467,9 @@ pub(crate) unsafe fn root_progress_pass() -> Result<(), RootPassError> {
     let _ = crate::native_driver_wall_transfer::redrive(&mut *handler);
     component_resume::run_outer(handler);
     let _ = kernel_provider_activation::redrive_ready_completions();
+    // A settled service may have handed the parent back to this waiter's retained pump.
+    // Give it a retry before entering a receive that has no outstanding wake.
+    if restored_or_settled { return Ok(()); }
     match component_resume::prepare_receive(&mut *handler) {
         component_resume::ReceivePreparation::Ready => {}
         // No delivery is running above this frame, so this owner can drain the tick itself;

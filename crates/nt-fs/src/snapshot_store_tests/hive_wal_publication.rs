@@ -802,6 +802,178 @@ fn anchored_hive_suffix_recovery_remains_within_durable_capacity_after_unpublish
     }
 }
 
+// The opposite of the unpublished-shrink replay problem: an ordinary live file
+// consumes quota that is still free in the paired durable payloads.
+const BOOT_LIVE_GROWTH_FILE: &str = r"\??\C:\Windows\boot-live-growth.bin";
+
+struct BootLiveGrowthFixture {
+    store: SnapshotBlockStore,
+    disk: CachedDisk,
+    volume: crate::FileSystem,
+    capacity: usize,
+    ordinary_len: usize,
+    file_id: u64,
+    first: alloc::vec::Vec<u8>,
+    second: alloc::vec::Vec<u8>,
+}
+
+fn boot_live_growth_fixture() -> BootLiveGrowthFixture {
+    let store = SnapshotBlockStore::new(0, 32);
+    let mut disk = CachedDisk::with_sectors(64);
+    let capacity = store.payload_capacity(&disk).unwrap();
+    let mut volume = crate::FileSystem::new(crate::MemFs::new());
+    assert!(volume.provision_file(SOFTWARE_LOG, b""));
+    assert!(volume.provision_file(BOOT_LIVE_GROWTH_FILE, b"x"));
+    let file_id = volume.existing_file_id(SOFTWARE_LOG).unwrap();
+    let first = nt_hive_core::encode_log_record(&nt_hive_core::HiveLogOp::CreateKey {
+        path: "FirstBootEdit",
+    }, 1);
+    let second = nt_hive_core::encode_log_record(&nt_hive_core::HiveLogOp::CreateKey {
+        path: "SecondBootEdit",
+    }, 2);
+    let first_payload = HiveLogWalPayload {
+        file_id, expected_log_len: 0, path: SOFTWARE_LOG, record: &first,
+    };
+    let second_payload = HiveLogWalPayload {
+        file_id, expected_log_len: first.len() as u64, path: SOFTWARE_LOG, record: &second,
+    };
+    let small = volume.export_volume_snapshot().unwrap();
+    let mut sized = crate::FileSystem::from_volume_snapshot(&small).unwrap();
+    assert_eq!(sized.replay_hive_log_wal_payload(first_payload), Ok(crate::HiveLogWalReplay::Appended));
+    assert_eq!(sized.replay_hive_log_wal_payload(second_payload), Ok(crate::HiveLogWalReplay::Appended));
+    let both_size = sized.snapshot_payload_encoded_len().unwrap();
+    let extra = capacity.checked_sub(both_size).unwrap();
+    let ordinary_len = 1 + extra;
+    assert!(volume.provision_file(BOOT_LIVE_GROWTH_FILE, &alloc::vec![b'x'; ordinary_len]));
+    let snapshot = volume.export_volume_snapshot().unwrap();
+    assert_eq!(snapshot.len() + both_size - small.len(), capacity);
+    volume.set_snapshot_payload_capacity(capacity).unwrap();
+    let manifest = WalSnapshotManifest {
+        incarnation: 77, base_serial: 0, high_water_serial: 0, high_water_end_lba: 0,
+    };
+    store.commit_next_with_wal_manifest(&mut disk, &snapshot, manifest).unwrap();
+    store.commit_next_with_wal_manifest(&mut disk, &snapshot, manifest).unwrap();
+    let reservation = volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, first.len()).unwrap();
+    volume.protect_wal_log(SOFTWARE_LOG, file_id).unwrap();
+    let (disk, admission) = try_anchor_named_log_record_with_capacity(store, disk, file_id, 0, &first);
+    assert_eq!(admission, Ok(()));
+    assert_eq!(volume.replay_hive_log_wal_payload_reserved(reservation, first_payload).unwrap(),
+        crate::HiveLogWalReplay::Appended);
+    assert_eq!(capacity - volume.snapshot_payload_encoded_len().unwrap(),
+        second.len() + crate::fs::SNAP_EXTENT_HEADER_LEN);
+    BootLiveGrowthFixture { store, disk, volume, capacity, ordinary_len, file_id, first, second }
+}
+
+fn replace_boot_live_growth_file(volume: &mut crate::FileSystem, new_len: usize) -> u32 {
+    let opened = volume.zw_create_file(BOOT_LIVE_GROWTH_FILE, crate::FILE_WRITE_DATA,
+        0, 0, crate::FILE_OPEN, crate::FILE_NON_DIRECTORY_FILE);
+    assert_eq!(opened.status, crate::STATUS_SUCCESS);
+    let status = volume.replace_file_data_owned(opened.handle, alloc::vec![b'x'; new_len]);
+    assert_eq!(volume.zw_close(opened.handle), crate::STATUS_SUCCESS);
+    status
+}
+
+fn verify_boot_live_growth_recovery(store: SnapshotBlockStore, mut disk: CachedDisk,
+    capacity: usize, ordinary_len: usize, expected_serial: u64,
+    first: &[u8], second: &[u8])
+{
+    disk.power_cut();
+    let selected = store.read_latest_wal(&mut disk).unwrap().unwrap();
+    assert_eq!(selected.selected_base_serial, 0);
+    assert_eq!(selected.anchor.serial, expected_serial);
+    let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();
+    let wal = RegistryWal::recover(range, 77).unwrap();
+    assert_eq!(selected.verify_recovered_wal(&wal), Ok(()));
+    let mut restored = crate::FileSystem::from_volume_snapshot(&selected.snapshot.payload).unwrap();
+    restored.set_snapshot_payload_capacity(capacity).unwrap();
+    let mut pre_read = crate::BootSystemPreRead::new(&restored,
+        r"\??\C:\Windows\System32\Config\SYSTEM",
+        r"\??\C:\Windows\System32\Config\SYSTEM.LOG");
+    for entry in wal.records() {
+        let crate::VolumeWalPayload::HiveLog(payload) =
+            crate::decode_volume_wal_payload(&entry.payload).unwrap() else { panic!("named log") };
+        assert_eq!(pre_read.replay_hive_log(&mut restored, payload), Ok(crate::HiveLogWalReplay::Appended));
+        restored.protect_wal_log(payload.path, payload.file_id).unwrap();
+    }
+    assert!(restored.reconcile_unpublished_replay_snapshot().unwrap() <= capacity);
+    assert_eq!(restored.file_len(BOOT_LIVE_GROWTH_FILE), Some(ordinary_len as u64));
+    let expected = if expected_serial == 2 { [first, second].concat() } else { first.to_vec() };
+    let log = restored.file_bytes_owned(SOFTWARE_LOG).unwrap();
+    assert_eq!(log, expected);
+    let mut hive = Hive::new(HiveKind::Software);
+    assert_eq!(nt_hive_core::try_replay_log_complete(&mut hive, &log, 0), Ok(expected_serial));
+    assert!(hive.open_key("FirstBootEdit").is_some());
+    assert_eq!(hive.open_key("SecondBootEdit").is_some(), expected_serial == 2);
+}
+
+#[test]
+fn boot_named_hive_append_retains_live_capacity_after_unpublished_growth() {
+    let BootLiveGrowthFixture { store, mut disk, mut volume, capacity, ordinary_len, file_id, first, second } =
+        boot_live_growth_fixture();
+    let headroom = capacity - volume.snapshot_payload_encoded_len().unwrap();
+    assert_eq!(replace_boot_live_growth_file(&mut volume, ordinary_len + headroom), crate::STATUS_SUCCESS);
+    assert_eq!(volume.snapshot_payload_encoded_len().unwrap(), capacity);
+    assert_eq!(volume.file_len(BOOT_LIVE_GROWTH_FILE), Some((ordinary_len + headroom) as u64));
+    let publication = crate::SnapshotPublicationState::new();
+    publication.mark_dirty();
+    assert!(!crate::HiveLogBaselineAuthority::AnchoredSuffix.needs_checkpoint(
+        true, volume.file_len(SOFTWARE_LOG), first.len() as u64, &publication).unwrap());
+    let events_before = disk.events.len();
+    let pair = store.verify_paired_volume_snapshot(&mut disk).unwrap();
+    let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();
+    let wal = RegistryWal::recover(range, 77).unwrap();
+    let (range, continuation) = wal.into_continuation().ok().unwrap();
+    let disk = range.into_device();
+    assert_eq!(pair.check_named_hive_replay_capacity(&disk, &continuation, second.len()),
+        Ok(()), "the old durable pair genuinely has room for both edits");
+
+    // Boot must obtain the live reservation before it can enter any physical WAL effect.
+    assert_eq!(volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, second.len()).err(),
+        Some(crate::STATUS_DISK_FULL), "the exact live append charge cannot fit");
+    assert_eq!(volume.existing_file_id(SOFTWARE_LOG), Some(file_id));
+    assert_eq!(volume.file_bytes_owned(SOFTWARE_LOG).unwrap(), first);
+    assert_eq!(disk.events.len(), events_before, "admission refusal writes no marker or anchor");
+    verify_boot_live_growth_recovery(store, disk, capacity, ordinary_len, 1, &first, &second);
+}
+
+#[test]
+fn boot_named_hive_append_uses_genuine_live_and_durable_headroom() {
+    let BootLiveGrowthFixture { store, disk, mut volume, capacity, ordinary_len, file_id, first, second } =
+        boot_live_growth_fixture();
+    let reservation = volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, second.len()).unwrap();
+    let (disk, admission) = try_anchor_named_log_record_with_capacity(store, disk,
+        file_id, first.len() as u64, &second);
+    assert_eq!(admission, Ok(()));
+    assert_eq!(volume.replay_hive_log_wal_payload_reserved(reservation, HiveLogWalPayload {
+        file_id, expected_log_len: first.len() as u64, path: SOFTWARE_LOG, record: &second,
+    }).unwrap(), crate::HiveLogWalReplay::Appended);
+    assert_eq!(volume.snapshot_payload_encoded_len().unwrap(), capacity);
+    verify_boot_live_growth_recovery(store, disk, capacity, ordinary_len, 2, &first, &second);
+}
+
+#[test]
+fn reserved_named_hive_append_excludes_unpublished_ordinary_growth() {
+    let BootLiveGrowthFixture { store, disk, mut volume, capacity, ordinary_len, file_id, first, second } =
+        boot_live_growth_fixture();
+    let headroom = capacity - volume.snapshot_payload_encoded_len().unwrap();
+    let reservation = volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, second.len()).unwrap();
+    assert_eq!(replace_boot_live_growth_file(&mut volume, ordinary_len + headroom), crate::STATUS_DISK_FULL);
+    assert_eq!(volume.file_len(BOOT_LIVE_GROWTH_FILE), Some(ordinary_len as u64));
+    volume.cancel_snapshot_reservation(reservation).unwrap();
+    assert!(replace_boot_live_growth_file(&mut volume, ordinary_len + headroom) == crate::STATUS_SUCCESS);
+    assert_eq!(replace_boot_live_growth_file(&mut volume, ordinary_len), crate::STATUS_SUCCESS);
+    let reservation = volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, second.len()).unwrap();
+    assert_eq!(replace_boot_live_growth_file(&mut volume, ordinary_len + headroom), crate::STATUS_DISK_FULL);
+    let (disk, admission) = try_anchor_named_log_record_with_capacity(store, disk,
+        file_id, first.len() as u64, &second);
+    assert_eq!(admission, Ok(()));
+    assert_eq!(volume.replay_hive_log_wal_payload_reserved(reservation, HiveLogWalPayload {
+        file_id, expected_log_len: first.len() as u64, path: SOFTWARE_LOG, record: &second,
+    }).unwrap(), crate::HiveLogWalReplay::Appended);
+    assert_eq!(volume.snapshot_payload_encoded_len().unwrap(), capacity);
+    verify_boot_live_growth_recovery(store, disk, capacity, ordinary_len, 2, &first, &second);
+}
+
 // #424: a kernel driver's `ZwSetValueKey` and win32k's writes reach the same hive log as a
 // hosted caller's, and a delete made on the Boot route of a WAL volume is anchored as an exact
 // record too. Both must survive the volume reload and hive log replay of the next boot.

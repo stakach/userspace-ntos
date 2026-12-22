@@ -352,12 +352,14 @@ fn boot_hive_log_baseline_folds_an_older_wal_suffix_before_ordinary_checkpoint()
         .expect("read-only baseline preflight");
     let fold = admission.find("fold_system_wal_if_dirty(")
         .expect("older shared WAL suffix must be folded before a fresh baseline");
-    let inspect = admission.find("inspect_baseline(&path, &owned)")
-        .expect("re-inspect the exact log after folding");
+    let reserve = admission.find("reserve_snapshot_append_by_path(")
+        .expect("reserve live log growth after folding");
+    let inspect = admission.find("inspect_baseline_with_reservation(&path, &owned,")
+        .expect("re-inspect the exact log after folding with its live reservation");
     let protect = admission.find("protect_wal_log(&path, baseline.file_id)")
         .expect("protect the exact post-fold log");
-    assert!(classify < fold && fold < inspect && inspect < protect,
-        "a fold must run before provisional journal or log protection, then recheck the baseline");
+    assert!(classify < fold && fold < reserve && reserve < inspect && inspect < protect,
+        "a fold must run before reservation, provisional journal or log protection, then recheck the baseline");
     assert!(admission.contains("if !manifest.ordinary_checkpoint_ready() {")
         && cache.contains("unsafe fn baseline_needs_checkpoint("),
         "only a new/changed log with an older shared WAL suffix needs a fold");

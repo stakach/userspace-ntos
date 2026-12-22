@@ -1267,7 +1267,7 @@ unsafe fn drive_unguarded() -> usize {
     // Ordinary File rows own their kept pumps; their callers collect each return (#420).
     let mut finished = crate::driver_launch::redrive_plain_file_pumps();
     if services().has_drivable() {
-        let Some(settled) = drive_kept_pumps() else { return 0; };
+        let Some(settled) = drive_kept_pumps() else { return finished; };
         finished += settled;
     }
     if services().drivable_tails().next().is_some() {

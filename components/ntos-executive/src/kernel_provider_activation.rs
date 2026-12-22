@@ -306,7 +306,7 @@ unsafe fn drive_kernel_job(
             let scope = driver_launch::ComponentSchedulerScope::enter();
             drop(scope.service_irq_yield(0));
         }
-        crate::service_sec_image::drain_root_restores();
+        let restored_or_settled = crate::service_sec_image::drain_root_restores();
         crate::registry_mutation_work::redrive_provider();
         crate::mutable_hive_mutation_work::redrive_nested();
         if ingress::resume_acknowledged_retained_services()
@@ -324,6 +324,9 @@ unsafe fn drive_kernel_job(
         component_resume::run_outer(handler);
         redrive_ready_completions();
         if let Some(status) = result.returned() { return Ok(KernelJobRun::Returned(status)); }
+        // This pass may have released the runner's exact retained yield or source work.
+        // Reconsider that owner before entering a blocking receive.
+        if restored_or_settled { continue; }
         match component_resume::prepare_receive(&mut *handler) {
             component_resume::ReceivePreparation::Ready => {}
             component_resume::ReceivePreparation::PendingDelivery => {
