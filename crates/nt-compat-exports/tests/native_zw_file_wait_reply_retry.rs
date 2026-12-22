@@ -15,6 +15,9 @@ fn actual_file_wait_retries_only_certified_no_effect() {
         item(TIME,"impl Deadline {"));
     fixture.push_str("\nmod hosted_kernel_file_control { use super::*;\n");
     fixture.push_str(item(CONTROL,"struct WaitWork {"));
+    let start=CONTROL.find("const WAIT_REPLY_RETRY_100NS:").unwrap();
+    let end=start+CONTROL[start..].find(';').unwrap()+1;
+    fixture.push('\n'); fixture.push_str(&CONTROL[start..end]);
     fixture.push('\n');
     fixture.push_str(item(CONTROL,"impl WaitWork {"));
     fixture.push('\n');
@@ -51,6 +54,7 @@ static FILE_HELD:AtomicBool=AtomicBool::new(false);
 static CANCEL:AtomicBool=AtomicBool::new(false);
 static ACK:AtomicBool=AtomicBool::new(false);
 static ENTERED:AtomicBool=AtomicBool::new(false);
+static CURRENT_TOKEN:AtomicU64=AtomicU64::new(TOKEN);
 // 0 acknowledged/native send entered; 1 certified no-entry; 2 unknown after entry.
 static REFUSAL:AtomicU64=AtomicU64::new(0);
 static ATTEMPTS:AtomicU64=AtomicU64::new(0);
@@ -89,6 +93,11 @@ mod runtime {
     pub fn retained_service_cancelled(r:u64,d:u64,p:u64,t:u64)->bool {
         check(r,d,p,t); CANCEL.load(Ordering::Relaxed)
     }
+    pub fn parked_service_wait_identity(r:u64,d:u64)->Result<Option<(u64,u64)>,()> {
+        assert_eq!((r,d),(ROUTE,DISPATCH));
+        let token=CURRENT_TOKEN.load(Ordering::Relaxed);
+        Ok((!ENTERED.load(Ordering::Relaxed) && token!=0).then_some((REPLY,token)))
+    }
     pub fn retained_service_reply_not_entered(r:u64,d:u64,p:u64,t:u64)->Result<bool,()> {
         check(r,d,p,t); Ok(!ENTERED.load(Ordering::Relaxed))
     }
@@ -121,10 +130,12 @@ fn work(deadline:nt_kernel_exec::Deadline)->(WaitWork,ExecNtHandler) {
     ACTOR_HELD.store(true,Ordering::Relaxed); FILE_HELD.store(true,Ordering::Relaxed);
     CANCEL.store(false,Ordering::Relaxed); ACK.store(false,Ordering::Relaxed);
     ENTERED.store(false,Ordering::Relaxed); REFUSAL.store(0,Ordering::Relaxed);
+    CURRENT_TOKEN.store(TOKEN,Ordering::Relaxed);
     ATTEMPTS.store(0,Ordering::Relaxed); ENTERED_SENDS.store(0,Ordering::Relaxed);
     LAST_STATUS.store(u64::MAX,Ordering::Relaxed); RETIRES.store(0,Ordering::Relaxed);
     (WaitWork{route:ROUTE,dispatch:DISPATCH,reply:REPLY,token:TOKEN,
-        actor:NativeThreadProcessReference,file:crate::hosted_file_capture::Capture,deadline,reply_entered:false},
+        actor:NativeThreadProcessReference,file:crate::hosted_file_capture::Capture,deadline,
+        selected_status:None,retry_at_100ns:None,reply_entered:false},
         ExecNtHandler{pm:Pm,file_completion:Completion})
 }
 fn owners_held(){assert!(ACTOR_HELD.load(Ordering::Relaxed)&&FILE_HELD.load(Ordering::Relaxed));}
@@ -140,6 +151,13 @@ fn certified_no_entry_preserves_selected_terminal_and_retries_exact_reply(){
     // A new File operation can change readiness, but the selected successful wait is already owned.
     FILE_SIGNALED.store(false,Ordering::Relaxed); REFUSAL.store(0,Ordering::Relaxed);
     NOW.store(10_001_000,Ordering::Relaxed);
+    for token in [0,TOKEN+1] {
+        CURRENT_TOKEN.store(token,Ordering::Relaxed);
+        assert!(!unsafe{w.advance(&mut handler)});
+        assert_eq!(ATTEMPTS.load(Ordering::Relaxed),1,"absent or foreign current owner cannot send");
+        owners_held();
+    }
+    CURRENT_TOKEN.store(TOKEN,Ordering::Relaxed);
     assert!(!unsafe{w.advance(&mut handler)});
     assert_eq!((ATTEMPTS.load(Ordering::Relaxed),ENTERED_SENDS.load(Ordering::Relaxed),LAST_STATUS.load(Ordering::Relaxed)),(2,1,0));
     owners_held(); ACK.store(true,Ordering::Relaxed);
