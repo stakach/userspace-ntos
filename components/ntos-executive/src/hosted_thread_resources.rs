@@ -12,6 +12,9 @@ pub(super) struct SystemThreadHandlePublicationOrigin {
     pub(super) source: PhysicalSource,
     pub(super) dispatch: LaneDispatchIdentity,
     pub(super) reply: u64,
+    // Derived from the authenticated stored Call. A Reply slot can be reused
+    // after CREATE is acknowledged, even inside the same lane dispatch.
+    pub(super) is_publish: bool,
 }
 
 struct PendingPublicHandlePublication {
@@ -198,7 +201,7 @@ pub(super) unsafe fn publish_object(
     let lifetime = row.thread.ok_or(nt_process::STATUS_INVALID_HANDLE)?;
     let reference = row.reference.as_ref().ok_or(nt_process::STATUS_INVALID_HANDLE)?;
     if row.object.is_some() || row.pending_publication.is_some() || row.stopped || row.finished
-        || reference.thread_lifetime() != lifetime || origin.reply == 0
+        || reference.thread_lifetime() != lifetime || origin.reply == 0 || origin.is_publish
     { return Err(nt_process::STATUS_INVALID_HANDLE); }
     let client_id_word = if wants_client_id {
         nt_process::native_handle::system_thread_client_id_word(lifetime.process_id(), lifetime.thread_id())
@@ -327,11 +330,12 @@ pub(super) unsafe fn finish_public_handle_publication(
     let Some(pending) = row.pending_publication.as_mut() else { return PublicHandlePublicationResult::Uncertain; };
     let origin = pending.origin;
     if !pending.prepared_reply_acknowledged || pending.publication_attempted
+        || origin.is_publish || !current.is_publish
         || pending.publication.value() != public || pending.client_id_word != client_id_word
         || origin.dispatch.epoch() != origin_epoch || current.creator != origin.creator
         || current.route != origin.route || current.source != origin.source || current.reply == 0
         || current.dispatch.lane() != origin.dispatch.lane()
-        || !(current.dispatch == origin.dispatch && current.reply != origin.reply
+        || !(current.dispatch == origin.dispatch
             || matches!(origin.source.kind, PhysicalSourceKind::SystemThread { .. })
                 && current.dispatch.epoch() > origin_epoch)
     { return PublicHandlePublicationResult::Uncertain; }

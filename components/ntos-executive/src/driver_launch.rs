@@ -76739,6 +76739,7 @@ unsafe fn capture_system_thread_publication_call(
     let creator = crate::provider_registry_caller::resolve(ch)?;
     Ok((instance, inst, hosted_thread_resources::SystemThreadHandlePublicationOrigin {
         creator, route, source, dispatch, reply,
+        is_publish: message.info() == ((FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL << 12) | 4),
     }))
 }
 

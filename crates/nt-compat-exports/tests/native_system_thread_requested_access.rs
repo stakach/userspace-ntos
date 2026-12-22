@@ -228,10 +228,10 @@ struct PhysicalSource { kind:PhysicalSourceKind, tcb:u64 }
 const ORIGIN:SystemThreadHandlePublicationOrigin=SystemThreadHandlePublicationOrigin{
     creator:NativeHandleCaller(CREATOR), route:PeerRoute(10),
     source:PhysicalSource{kind:PhysicalSourceKind::SystemThread{handle:11},tcb:12},
-    dispatch:LaneDispatchIdentity(13,29), reply:REPLY,
+    dispatch:LaneDispatchIdentity(13,29), reply:REPLY, is_publish:false,
 };
 const CURRENT:SystemThreadHandlePublicationOrigin=SystemThreadHandlePublicationOrigin{
-    dispatch:LaneDispatchIdentity(13,32),reply:PUBLISH_REPLY,..ORIGIN
+    dispatch:LaneDispatchIdentity(13,32),reply:PUBLISH_REPLY,is_publish:true,..ORIGIN
 };
 const SELECTOR:u64=1;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -527,9 +527,9 @@ fn ordinary_interim_publication_requires_same_dispatch_new_reply() {
     let (value,selector)=publish(RUNTIME,origin,REQUESTED_ACCESS,0).unwrap();
     unsafe {
         assert!(hosted_thread_resources::acknowledge_prepared_reply(origin,[0,value,selector,origin.dispatch.epoch()]));
-        let later=SystemThreadHandlePublicationOrigin{dispatch:CURRENT.dispatch,reply:PUBLISH_REPLY,..origin};
+        let later=SystemThreadHandlePublicationOrigin{dispatch:CURRENT.dispatch,reply:PUBLISH_REPLY,is_publish:true,..origin};
         assert!(matches!(hosted_thread_resources::finish_public_handle_publication(later,value,selector,origin.dispatch.epoch(),0),PublicHandlePublicationResult::Uncertain));
-        let interim=SystemThreadHandlePublicationOrigin{reply:PUBLISH_REPLY,..origin};
+        let interim=SystemThreadHandlePublicationOrigin{reply:PUBLISH_REPLY,is_publish:true,..origin};
         assert!(matches!(hosted_thread_resources::finish_public_handle_publication(interim,value,selector,origin.dispatch.epoch(),0),PublicHandlePublicationResult::Published{..}));
     }
 }
