@@ -59,6 +59,11 @@ fn actual_ordinary_create_name_source_authority_and_pool_gates() {
     let (prefix,_)=inner.split_once("    if allocation_unlocked(instance_index, inst, component_address, owner.bytes, owner.stack_count)").unwrap();
     fixture.push_str(prefix);
     fixture.push_str("panic!(\"registered driver IRP retirement is outside this fixture\")\n}\n");
+    fixture.push_str(&item(SOURCE, "pub(super) unsafe fn reconcile_file_create_name(")
+        .replace("pub(super) ", "pub(crate) "));
+    fixture.push('\n');
+    fixture.push_str(item(SOURCE, "unsafe fn create_name_source_allocation_unowned("));
+    fixture.push('\n');
     fixture.push_str(CASES);
     let dir = std::env::temp_dir().join(format!(
         "ntos-create-name-source-{}-{}",
@@ -129,8 +134,9 @@ mod nt_status {
 }
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub struct HostedDomainIdentity(u64);
 const DOMAIN:HostedDomainIdentity=HostedDomainIdentity(5);
-#[derive(Clone,Copy,Debug,Eq,PartialEq)]pub struct DriverInstance {used:bool,exec_pool_va:u64,domain:HostedDomainIdentity}
-const INST:DriverInstance=DriverInstance{used:true,exec_pool_va:1,domain:DOMAIN};
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]pub struct DriverInstance {used:bool,exec_pool_va:u64,domain:HostedDomainIdentity,pml4:u64,pool_frame_base:u64}
+const INST:DriverInstance=DriverInstance{used:true,exec_pool_va:1,domain:DOMAIN,pml4:9,pool_frame_base:10};
+fn instance(index:usize)->Option<DriverInstance>{(index==2).then_some(INST)}
 fn instance_domain_identity(inst:DriverInstance)->Option<HostedDomainIdentity>{inst.used.then_some(inst.domain)}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub struct FileId(pub u64);
 impl FileId {fn raw(self)->u64{self.0}}
@@ -251,6 +257,16 @@ mod hosted_device_allocations {
         if address==NAME&&owner==Some(EXACT)&&GATE.load(Ordering::Relaxed)!=7{Ok((Guard,true))}
         else{generic_free_admission(inst,address).map(|g|(g,false))}
     }
+    // The physical adoption/free is tested by device_pool_adapter.
+    pub fn reconcile_create_name(_:DriverInstance,file:u64,address:u64,generation:u64,canonical:Option<u64>,retiring:bool,
+        mut can_retire:impl FnMut(SourcePoolAllocationIdentity)->bool)->Result<(),nt_status::NtStatus>{
+        assert_eq!((file,address,generation),(77,FILE,BIND));
+        assert!(canonical==Some(IRP)||canonical.is_none()&&retiring);
+        let replacement=SourcePoolAllocationIdentity{component_address:NAME+0x900,
+            pool_generation:NAME_ALLOCATION.pool_generation+u64::from(GATE.load(Ordering::Relaxed)==11),..NAME_ALLOCATION};
+        if !can_retire(replacement)||!can_retire(NAME_ALLOCATION){return Err(nt_status::NtStatus::DEVICE_BUSY);}
+        FREED.fetch_add(1,Ordering::Relaxed);Ok(())
+    }
     pub fn defer_create_name_free_unlocked(_: &Guard,_:DriverInstance,owner:CreateNameOwner,expected:SourcePoolAllocationIdentity)->Result<(),nt_status::NtStatus>{
         assert_eq!(owner,EXACT);assert_eq!(expected,NAME_ALLOCATION);
         DEFERRED.fetch_add(1,Ordering::Relaxed);Ok(())
@@ -272,9 +288,11 @@ unsafe fn exact_pool_identity_unlocked(_:DriverInstance,address:u64,_:u64)->Opti
             pool_generation:if GATE.load(Ordering::Relaxed)==8{REGISTERED.pool_generation+1}else{REGISTERED.pool_generation}})
     } else { Some(SourcePoolAllocationIdentity{component_address:address,..NAME_ALLOCATION}) }
 }
-mod hosted_driver_kmutex{use super::*;pub fn pool_free_admission(_:HostedDomainIdentity,_:(u64,u64))->bool{GATE.load(Ordering::Relaxed)!=5}
+mod hosted_driver_kmutex{use super::*;pub fn has_pool_registration(_:HostedDomainIdentity,_:(u64,u64))->bool{matches!(GATE.load(Ordering::Relaxed),5|9)}
+    pub fn pool_free_admission(_:HostedDomainIdentity,_:(u64,u64))->bool{GATE.load(Ordering::Relaxed)!=5}
     pub fn pool_freed(_:HostedDomainIdentity,_:(u64,u64)){}}
-mod hosted_driver_guarded_mutex{use super::*;pub fn pool_free_admission(_:HostedDomainIdentity,_:(u64,u64))->bool{true}
+mod hosted_driver_guarded_mutex{use super::*;pub fn has_pool_registration(_:HostedDomainIdentity,_:(u64,u64))->bool{GATE.load(Ordering::Relaxed)==10}
+    pub fn pool_free_admission(_:HostedDomainIdentity,_:(u64,u64))->bool{true}
     pub fn pool_freed(_:HostedDomainIdentity,_:(u64,u64)){}}
 unsafe fn hosted_instance_pool_allocation_is_free_unlocked(_:DriverInstance,_:u64)->Option<bool>{Some(false)}
 unsafe fn hosted_instance_pool_free_unlocked(_:DriverInstance,_:u64)->bool{FREED.fetch_add(1,Ordering::Relaxed);true}
@@ -393,5 +411,30 @@ fn capture_registration_call_is_exact_and_read_only(){unsafe{
     CURRENT.acked=true;
     assert_eq!(capture_create_source_call(&CHANNEL,2,INST,DOMAIN,ROUTE.0,REPLY,[6,100,IRP,RAW]),None);
     assert_no_effect();
+}}
+#[test]
+fn terminal_reconciliation_keeps_all_other_source_owners_excluded(){unsafe{
+    reset(NAME);
+    assert_eq!(reconcile_file_create_name(2,INST,77,FILE,BIND,Some(IRP),false),Ok(()));
+    assert_eq!(FREED.load(Ordering::Relaxed),1);
+    for gate in [1,2,3,4,5,6,9,10,11] {
+        reset(NAME);GATE.store(gate,Ordering::Relaxed);
+        assert_eq!(reconcile_file_create_name(2,INST,77,FILE,BIND,Some(IRP),false),Err(nt_status::NtStatus::DEVICE_BUSY),"gate {gate}");
+        assert_no_effect();
+    }
+    reset(NAME);
+    assert_eq!(reconcile_file_create_name(2,INST,77,FILE,BIND,None,true),Ok(()));
+    assert_eq!(FREED.load(Ordering::Relaxed),1);
+}}
+#[test]
+fn terminal_reconciliation_refuses_stale_physical_instance_without_entry(){unsafe{
+    for (index,inst) in [(3,INST),(2,DriverInstance{used:false,..INST}),
+        (2,DriverInstance{domain:HostedDomainIdentity(6),..INST}),
+        (2,DriverInstance{pml4:12,..INST}),(2,DriverInstance{exec_pool_va:2,..INST}),
+        (2,DriverInstance{pool_frame_base:11,..INST})] {
+        reset(NAME);
+        assert_eq!(reconcile_file_create_name(index,inst,77,FILE,BIND,Some(IRP),false),Err(nt_status::NtStatus::INVALID_HANDLE));
+        assert_no_effect();
+    }
 }}
 "#;
