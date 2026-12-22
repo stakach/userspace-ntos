@@ -693,6 +693,44 @@ impl ProcessManager {
         Ok(ClosedNativeHandle { target })
     }
 
+    fn ps_close_process(&self, object: HandleObject) -> Result<ProcessId, u32> {
+        match object {
+            HandleObject::Process(pid) => self.process(pid).map(|_| pid),
+            HandleObject::Thread(tid) => self
+                .thread(tid)
+                .and_then(|thread| self.process(thread.process_id).map(|_| thread.process_id)),
+            _ => return Err(STATUS_OBJECT_TYPE_MISMATCH),
+        }
+        .ok_or(STATUS_INVALID_HANDLE)
+    }
+
+    /// Before the live executive owns close effects, only a pinned, running System
+    /// process can rule out process abandonment and deletion. A worker thread may
+    /// already have exited, but its owning process must still satisfy that proof.
+    pub fn close_bootstrap_ps_handle(
+        &mut self,
+        caller: NativeHandleCaller,
+        value: u64,
+    ) -> Result<ClosedNativeHandle, NativeCloseError> {
+        const STATUS_DEVICE_NOT_READY: u32 = 0xc000_00a3;
+        let target = self.inspect_native_close_target(caller, value)
+            .map_err(NativeCloseError::Status)?;
+        if !self.validate_initial_system_caller(caller.system) {
+            return Err(NativeCloseError::Status(STATUS_INVALID_HANDLE));
+        }
+        let pid = self.ps_close_process(target.object).map_err(|status| {
+            NativeCloseError::Status(if status == STATUS_OBJECT_TYPE_MISMATCH {
+                STATUS_DEVICE_NOT_READY
+            } else {
+                status
+            })
+        })?;
+        if caller.mode() != AccessMode::KernelMode || pid != caller.system.process_id() {
+            return Err(NativeCloseError::Status(STATUS_DEVICE_NOT_READY));
+        }
+        self.close_native_handle(caller, value)
+    }
+
     /// Close only a Process/Thread handle in its single canonical native scope. Reserved and
     /// Bound entries are never visible to this operation; exact publication abort owns them.
     /// Caller admission is required even in KernelMode, so this is not a teardown bypass.
@@ -708,14 +746,8 @@ impl ProcessManager {
         let target = self
             .inspect_native_close_target(caller, value)
             .map_err(NativePsCloseError::Status)?;
-        let target_process = match target.object {
-            HandleObject::Process(pid) => self.process(pid).map(|_| pid),
-            HandleObject::Thread(tid) => self
-                .thread(tid)
-                .and_then(|thread| self.process(thread.process_id).map(|_| thread.process_id)),
-            _ => return Err(NativePsCloseError::Status(STATUS_OBJECT_TYPE_MISMATCH)),
-        }
-        .ok_or(NativePsCloseError::Status(STATUS_INVALID_HANDLE))?;
+        let target_process = self.ps_close_process(target.object)
+            .map_err(NativePsCloseError::Status)?;
         let completion = self.close_native_handle(caller, value)?;
         debug_assert_eq!(completion.object(), target.object);
         Ok(ClosedNativePsHandle {
