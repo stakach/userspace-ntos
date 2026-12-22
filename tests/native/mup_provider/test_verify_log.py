@@ -164,13 +164,15 @@ class MupFailureLogTests(unittest.TestCase):
             f"[thread-wait-probe] {thread} poll=0x00000102 timeout=0x00000102",
             f"[thread-wait-child] {thread} event=0x00000000",
             f"[thread-wait-joined] {thread} wait=0x00000000 poll=0x00000000",
-            f"[thread-wait-closed] {thread} close=0x00000000 rewait=0xc0000008",
+            f"[thread-wait-closed] {thread} close=0x00000000",
         ]
         legacy = primary_lines()
+        identity = "table=4 caller-pid=4 caller-tid=20 caller-gen=2 target-pid=4 target-tid=21 target-gen=3"
         kernel_park = (
             f"[native-thread-wait-park] {thread} token=17 route=21 epoch=30 "
-            "reply=40 timeout=-1000000"
+            f"reply=40 timeout=-1000000 {identity}"
         )
+        kernel_close = f"[native-thread-close] {thread} {identity} removed=1"
         kernel_ack = ("[native-thread-wait-ack] token=17 route=21 epoch=30 "
                       "reply=40 status=0x00000102")
 
@@ -182,8 +184,13 @@ class MupFailureLogTests(unittest.TestCase):
                     [sys.executable, str(Path(__file__).with_name("verify_log.py")),
                      "--verify-log", str(log)], capture_output=True, text=True)
 
-            result = gate([kernel_park, *exact, kernel_ack, *legacy])
-            self.assertEqual(result.returncode, 0, result.stderr)
+            def insert_close(lines, receipt=kernel_close):
+                at = next((i for i, line in enumerate(lines) if "[thread-wait-closed]" in line), len(lines))
+                return [*lines[:at], receipt, *lines[at:]]
+
+            result = gate([kernel_park, *insert_close(exact), kernel_ack, *legacy])
+            with self.subTest(proof="exact canonical close"):
+                self.assertEqual(result.returncode, 0, result.stderr)
             invalid = [
                 legacy,
                 [*legacy, *exact],
@@ -203,7 +210,6 @@ class MupFailureLogTests(unittest.TestCase):
                 (2, "wait=0x00000000", "wait=0x00000102"),
                 (2, "poll=0x00000000", "poll=0x00000102"),
                 (3, "close=0x00000000", "close=0xc0000008"),
-                (3, "rewait=0xc0000008", "rewait=0x00000000"),
                 (3, "[thread-wait-closed]", "junk [thread-wait-closed]"),
             ]:
                 altered = exact.copy()
@@ -211,7 +217,7 @@ class MupFailureLogTests(unittest.TestCase):
                 invalid.append([*altered, *legacy])
             for lines in invalid:
                 with self.subTest(lines=lines[:4]):
-                    result = gate([kernel_park, *lines, kernel_ack])
+                    result = gate([kernel_park, *insert_close(lines), kernel_ack])
                     self.assertNotEqual(result.returncode, 0, result.stdout)
             for park, ack in [
                 ([], [kernel_ack]),
@@ -227,18 +233,47 @@ class MupFailureLogTests(unittest.TestCase):
                 ([kernel_park], [kernel_ack.replace("status=0x00000102", "status=0x00000000")]),
             ]:
                 with self.subTest(park=park, ack=ack):
-                    result = gate([*park, *exact, *ack, *legacy])
+                    result = gate([*park, *insert_close(exact), *ack, *legacy])
                     self.assertNotEqual(result.returncode, 0, result.stdout)
-            result = gate([*exact, kernel_park, kernel_ack, *legacy])
+            result = gate([*insert_close(exact), kernel_park, kernel_ack, *legacy])
             self.assertNotEqual(result.returncode, 0, result.stdout)
-            result = gate([kernel_ack, kernel_park, *exact, *legacy])
+            result = gate([kernel_ack, kernel_park, *insert_close(exact), *legacy])
             self.assertNotEqual(result.returncode, 0, result.stdout)
             # Unrelated well-formed root records are not a second proof of
             # this selected handle's finite wait.
             unrelated_park = kernel_park.replace(thread, "handle=0x0000000000000180").replace("token=17", "token=18")
             unrelated_ack = kernel_ack.replace("token=17", "token=18")
-            result = gate([unrelated_park, kernel_park, *exact, kernel_ack, unrelated_ack, *legacy])
-            self.assertEqual(result.returncode, 0, result.stderr)
+            result = gate([unrelated_park, kernel_park, *insert_close(exact), kernel_ack, unrelated_ack, *legacy])
+            with self.subTest(proof="unrelated records"):
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            invalid_close = [
+                exact,
+                [*insert_close(exact), kernel_close],
+                [kernel_close, *exact],
+                [*exact, kernel_close],
+            ]
+            for before, after in [
+                ("removed=1", "removed=0"),
+                ("table=4", "table=5"),
+                ("caller-tid=20", "caller-tid=22"),
+                ("caller-gen=2", "caller-gen=3"),
+                ("target-pid=4", "target-pid=5"),
+                ("target-tid=21", "target-tid=22"),
+                ("target-gen=3", "target-gen=4"),
+                (thread, "handle=0x000000000000012d"),
+            ]:
+                invalid_close.append(insert_close(exact, kernel_close.replace(before, after)))
+            for lines in invalid_close:
+                with self.subTest(close=lines):
+                    result = gate([kernel_park, *lines, kernel_ack, *legacy])
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+            # The previous log format could claim invalid rewait without a
+            # canonical closure witness or a matching retained Thread lifetime.
+            previous_park = kernel_park.removesuffix(" " + identity)
+            previous_exact = [*exact[:3], exact[3] + " rewait=0xc0000008"]
+            result = gate([previous_park, *previous_exact, kernel_ack, *legacy])
+            self.assertNotEqual(result.returncode, 0, result.stdout)
 
 
 if __name__ == "__main__":
