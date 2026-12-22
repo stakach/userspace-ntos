@@ -167,6 +167,12 @@ class MupFailureLogTests(unittest.TestCase):
             f"[thread-wait-closed] {thread} close=0x00000000 rewait=0xc0000008",
         ]
         legacy = primary_lines()
+        kernel_park = (
+            f"[native-thread-wait-park] {thread} token=17 route=21 epoch=30 "
+            "reply=40 timeout=-1000000"
+        )
+        kernel_ack = ("[native-thread-wait-ack] token=17 route=21 epoch=30 "
+                      "reply=40 status=0x00000102")
 
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "native.log"
@@ -176,7 +182,7 @@ class MupFailureLogTests(unittest.TestCase):
                     [sys.executable, str(Path(__file__).with_name("verify_log.py")),
                      "--verify-log", str(log)], capture_output=True, text=True)
 
-            result = gate([*exact, *legacy])
+            result = gate([kernel_park, *exact, kernel_ack, *legacy])
             self.assertEqual(result.returncode, 0, result.stderr)
             invalid = [
                 legacy,
@@ -205,8 +211,34 @@ class MupFailureLogTests(unittest.TestCase):
                 invalid.append([*altered, *legacy])
             for lines in invalid:
                 with self.subTest(lines=lines[:4]):
-                    result = gate(lines)
+                    result = gate([kernel_park, *lines, kernel_ack])
                     self.assertNotEqual(result.returncode, 0, result.stdout)
+            for park, ack in [
+                ([], [kernel_ack]),
+                ([kernel_park], []),
+                ([kernel_park, kernel_park], [kernel_ack]),
+                ([kernel_park], [kernel_ack, kernel_ack]),
+                ([kernel_park.replace(thread, "handle=0x000000000000012d")], [kernel_ack]),
+                ([kernel_park.replace("timeout=-1000000", "timeout=-100000000")], [kernel_ack]),
+                ([kernel_park], [kernel_ack.replace("token=17", "token=18")]),
+                ([kernel_park], [kernel_ack.replace("route=21", "route=22")]),
+                ([kernel_park], [kernel_ack.replace("epoch=30", "epoch=31")]),
+                ([kernel_park], [kernel_ack.replace("reply=40", "reply=41")]),
+                ([kernel_park], [kernel_ack.replace("status=0x00000102", "status=0x00000000")]),
+            ]:
+                with self.subTest(park=park, ack=ack):
+                    result = gate([*park, *exact, *ack, *legacy])
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+            result = gate([*exact, kernel_park, kernel_ack, *legacy])
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            result = gate([kernel_ack, kernel_park, *exact, *legacy])
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            # Unrelated well-formed root records are not a second proof of
+            # this selected handle's finite wait.
+            unrelated_park = kernel_park.replace(thread, "handle=0x0000000000000180").replace("token=17", "token=18")
+            unrelated_ack = kernel_ack.replace("token=17", "token=18")
+            result = gate([unrelated_park, kernel_park, *exact, kernel_ack, unrelated_ack, *legacy])
+            self.assertEqual(result.returncode, 0, result.stderr)
 
 
 if __name__ == "__main__":
