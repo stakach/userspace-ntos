@@ -11,6 +11,7 @@ fn canonical_create_terminal_waits_for_exact_name_reconciliation() {
         ("publish_terminal", "/* publish */"),
         ("retire_returned_terminal", "/* retire */"),
         ("ensure_completion", "/* ensure */"),
+        ("retain_create_name_refusal", "/* retain */"),
     ] {
         let start = format!("fn {name}(");
         let body = SOURCE
@@ -90,18 +91,16 @@ fn retry_later(id: u64, payload: Payload, status: NtStatus) { keep(id, payload);
 static NOW: AtomicU64 = AtomicU64::new(0);
 fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
 static ALLOW: AtomicBool = AtomicBool::new(false);
+static INVALID: AtomicBool = AtomicBool::new(false);
 static RECONCILE: AtomicU64 = AtomicU64::new(0);
 static PREPARE: AtomicU64 = AtomicU64::new(0);
 static QUEUE: AtomicU64 = AtomicU64::new(0);
 static RETIRE: AtomicU64 = AtomicU64::new(0);
 fn reconcile_terminal_create_name(_: u64, completion: &CompletedIrp) -> Result<(), NtStatus> {
     assert_eq!(*completion, exact()); RECONCILE.fetch_add(1, Ordering::Relaxed);
-    if ALLOW.load(Ordering::Relaxed) { Ok(()) } else { Err(NtStatus::DEVICE_BUSY) }
+    if ALLOW.load(Ordering::Relaxed) { Ok(()) } else if INVALID.load(Ordering::Relaxed) { Err(NtStatus::INVALID_PARAMETER) } else { Err(NtStatus::DEVICE_BUSY) }
 }
-fn retain_create_name_refusal(id: u64, payload: Payload, status: NtStatus) {
-    if matches!(status, NtStatus::DEVICE_BUSY | NtStatus::INSUFFICIENT_RESOURCES) { retry_later(id, payload, status); }
-    else { block(id, payload, status); }
-}
+/* retain */
 struct Reject<T>(T);
 impl<T> Reject<T> { fn into_parts(self) -> (NtStatus, T) { (NtStatus::INVALID_PARAMETER, self.0) } }
 struct Io;
@@ -132,6 +131,7 @@ fn init(payload: Option<Payload>) {
         terminal_receipt: None, settled_buffers: None, retry_after: 0 }); }
     for count in [&RECONCILE, &PREPARE, &QUEUE, &RETIRE, &NOW] { count.store(0, Ordering::Relaxed); }
     ALLOW.store(false, Ordering::Relaxed);
+    INVALID.store(false, Ordering::Relaxed);
 }
 fn counter(x: &AtomicU64) -> u64 { x.load(Ordering::Relaxed) }
 fn allow_after_deadline() { NOW.store(10, Ordering::Relaxed); ALLOW.store(true, Ordering::Relaxed); }
@@ -161,6 +161,16 @@ fn allow_after_deadline() { NOW.store(10, Ordering::Relaxed); ALLOW.store(true, 
     allow_after_deadline(); assert!(ensure_completion(1).is_ok());
     assert_eq!(row(1).completion, Some(exact())); assert_eq!(counter(&PREPARE), 1);
     assert!(ensure_completion(1).is_ok()); assert_eq!(counter(&RECONCILE), 2);
+}
+#[test] fn malformed_identity_remains_blocked_and_exact() {
+    init(Some(Payload::Retained(exact())));
+    INVALID.store(true, Ordering::Relaxed);
+    assert_eq!(ensure_completion(1), Err(NtStatus::INVALID_PARAMETER));
+    assert_eq!(counter(&PREPARE), 1); assert!(row(1).completion.is_none());
+    assert!(matches!(row(1).payload.as_ref(), Some(Payload::Completion(c)) if c.0 == exact()));
+    assert!(row(1).flight == Flight::Blocked);
+    allow_after_deadline(); assert_eq!(ensure_completion(1), Err(NtStatus::INVALID_PARAMETER));
+    assert_eq!(counter(&PREPARE), 1); assert_eq!(counter(&RECONCILE), 1);
 }
 #[test] fn inline_success_reconciles_before_retiring() {
     init(None); ALLOW.store(true, Ordering::Relaxed);
