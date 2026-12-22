@@ -172,7 +172,7 @@ fn retain_orphan<T>(value: T) {
     core::mem::forget(value);
 }
 
-static mut PLAIN_REFUSALS: Vec<(IrpId, nt_status::NtStatus)> = Vec::new();
+static mut PLAIN_REFUSALS: Vec<(IrpId, Option<ExternalFileIrpPumpKey>, nt_status::NtStatus)> = Vec::new();
 
 fn print_str(text: &[u8]) { world(|w| w.log.push(String::from_utf8_lossy(text).into_owned())); }
 fn print_u64(_: u64) {}
@@ -194,7 +194,7 @@ fn retained() -> usize { world(|w| w.retained) }
 #[test]
 fn an_unowned_return_is_kept_and_stops_the_loop_by_name() {
     reset();
-    let progressed = settle_plain_drive(IrpId(0x41),
+    let progressed = settle_plain_drive(IrpId(0x41), Some(17),
         PortConnectPumpDrive::UnownedReturned(ExternalFileIrpReturn));
     assert!(dropped().is_empty(), "the manager's return and its buffers are never dropped: {:?}",
         dropped());
@@ -207,7 +207,7 @@ fn an_unowned_return_is_kept_and_stops_the_loop_by_name() {
 #[test]
 fn an_orphaned_pump_keeps_both_owners_without_allocating() {
     reset();
-    let settled = settle_plain_drive(IrpId(0x40), PortConnectPumpDrive::UnownedYield(
+    let settled = settle_plain_drive(IrpId(0x40), Some(18), PortConnectPumpDrive::UnownedYield(
         PortConnectDispatchFailure::UnownedYield {
             status: nt_status::NtStatus::INVALID_PARAMETER,
             invocation: ExternalFileIrpInvocation,
@@ -224,9 +224,9 @@ fn an_orphaned_pump_keeps_both_owners_without_allocating() {
 fn a_refusal_is_recorded_for_its_caller() {
     reset();
     unsafe { (*core::ptr::addr_of_mut!(PLAIN_REFUSALS)).reserve(1); }
-    assert!(settle_plain_drive(IrpId(0x40),
+    assert!(settle_plain_drive(IrpId(0x40), Some(19),
         PortConnectPumpDrive::Rejected(nt_status::NtStatus::UNSUCCESSFUL)));
     let refusals = unsafe { &*core::ptr::addr_of!(PLAIN_REFUSALS) };
-    assert_eq!(refusals.as_slice(), &[(IrpId(0x40), nt_status::NtStatus::UNSUCCESSFUL)]);
+    assert_eq!(refusals.as_slice(), &[(IrpId(0x40), Some(19), nt_status::NtStatus::UNSUCCESSFUL)]);
 }
 "#;

@@ -310,7 +310,11 @@ unsafe fn resume_suspended_port_connect_pump(irp:u64,key:u64)->Drive{
         _=>Drive::Retained,
     }
 }
-fn settle_plain_drive(_irp:u64,result:Drive)->bool{!matches!(result,Drive::Retained)}
+fn settle_plain_drive(irp:u64,caller_key:Option<u64>,result:Drive)->bool{
+    // install_file deliberately distinguishes the original selector (id+1)
+    // from the current native continuation (id+2). Forward the original pair.
+    assert_eq!(caller_key,Some(irp-1000+1));!matches!(result,Drive::Retained)
+}
 
 type Svc = ServiceContinuations<Ticket,ParkedParentHandle,u64,u64,u64,u64>;
 static mut SERVICES:Option<Svc>=None;

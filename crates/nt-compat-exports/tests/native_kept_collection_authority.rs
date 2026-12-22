@@ -59,13 +59,9 @@ fn actual_kept_collection_never_consumes_unknown_or_running_owner() {
     } else {
         support.push_str("\nfn record_refusal(){unsafe{(*core::ptr::addr_of_mut!(PLAIN_REFUSALS)).push((IrpId(7),nt_status::NtStatus::DEVICE_BUSY));}}\n");
     }
-    if OWNERS.contains("pub(super) fn kept_pump_ready(") {
+    for signature in ["fn kept_row_ready(", "pub(super) fn kept_pump_ready("] {
         support.push('\n');
-        support.push_str(
-            item(OWNERS, "pub(super) fn kept_pump_ready(")
-                .replace("pub(super) ", "")
-                .as_str(),
-        );
+        support.push_str(item(OWNERS, signature).replace("pub(super) ", "").as_str());
     }
     support.push_str(CASES);
     let dir = std::env::temp_dir().join(format!(
@@ -134,40 +130,42 @@ fn selector(key:u64)->Option<KeptPumpSelector>{Some(KeptPumpSelector{irp_id:IrpI
 const CASES: &str = r#"
 use nt_hosted_runtime::KeptFilePump;
 fn retained(selector:&Option<KeptPumpSelector>,key:u64){assert_eq!(selector.as_ref().map(|s|s.key),Some(key));}
+fn ready(selector:&Option<KeptPumpSelector>)->bool{kept_pump_ready(selector.expect("exact selector"))}
 #[test]fn suspended_exact_waits_until_owned_return(){
     reset(Some(Row{flight:Flight::PumpSuspended,plain_pump:Some(KeptFilePump::Suspended(17))}));
-    let mut s=selector(17);assert!(matches!(collect_kept(&mut s),KeptCollect::Pending));retained(&s,17);
+    let mut s=selector(17);assert!(!ready(&s));assert!(matches!(collect_kept(&mut s),KeptCollect::Pending));retained(&s,17);
     row(7).flight=Flight::PumpReturned;row(7).plain_pump=Some(KeptFilePump::Returned(17,42));
+    assert!(ready(&s));
     assert!(matches!(collect_kept(&mut s),KeptCollect::Collected(Ok(DispatchResult::Returned(42)))));
     assert!(s.is_none());assert_eq!(unsafe{*core::ptr::addr_of!(RETIRED)},1);
 }
 #[test]fn running_dispatch_cannot_look_like_settled_pending(){
     reset(Some(Row{flight:Flight::Dispatch,plain_pump:Some(KeptFilePump::Suspended(17))}));
-    let mut s=selector(17);assert!(matches!(collect_kept(&mut s),KeptCollect::Pending));retained(&s,17);
+    let mut s=selector(17);assert!(!ready(&s));assert!(matches!(collect_kept(&mut s),KeptCollect::Pending));retained(&s,17);
     assert!(matches!(row(7).plain_pump,Some(KeptFilePump::Suspended(17))));
-    row(7).flight=Flight::Idle;
+    row(7).flight=Flight::Idle;assert!(ready(&s));
     assert!(matches!(collect_kept(&mut s),KeptCollect::Collected(Ok(DispatchResult::Outstanding{irp_id:IrpId(7)}))));
     assert!(s.is_none()&&row(7).plain_pump.is_none());
 }
 #[test]fn fenced_exact_owner_is_outstanding_and_not_an_imaginary_terminal(){
     reset(Some(Row{flight:Flight::Blocked,plain_pump:Some(KeptFilePump::Suspended(17))}));
-    let mut s=selector(17);
+    let mut s=selector(17);assert!(ready(&s));
     assert!(matches!(collect_kept(&mut s),KeptCollect::Collected(Ok(DispatchResult::Outstanding{irp_id:IrpId(7)}))));
     assert!(s.is_none()&&row(7).plain_pump.is_none());assert_eq!(unsafe{*core::ptr::addr_of!(RETIRED)},0);
 }
 #[test]fn mismatch_cannot_erase_caller_or_take_return(){
     reset(Some(Row{flight:Flight::PumpReturned,plain_pump:Some(KeptFilePump::Returned(17,42))}));
-    let mut s=selector(18);assert!(matches!(collect_kept(&mut s),KeptCollect::Pending));retained(&s,18);
+    let mut s=selector(18);assert!(!ready(&s));assert!(matches!(collect_kept(&mut s),KeptCollect::Pending));retained(&s,18);
     assert!(matches!(row(7).plain_pump,Some(KeptFilePump::Returned(17,42))));
     assert_eq!(unsafe{*core::ptr::addr_of!(RETIRED)},0);
 }
 #[test]fn absent_unknown_row_is_not_certified_unentered(){
-    reset(None);let mut s=selector(17);assert!(matches!(collect_kept(&mut s),KeptCollect::Pending));retained(&s,17);
+    reset(None);let mut s=selector(17);assert!(!ready(&s));assert!(matches!(collect_kept(&mut s),KeptCollect::Pending));retained(&s,17);
 }
 #[test]fn certified_no_entry_belongs_to_its_original_selector(){
-    reset(None);record_refusal();let mut foreign=selector(18);
+    reset(None);record_refusal();let mut foreign=selector(18);assert!(!ready(&foreign));
     assert!(matches!(collect_kept(&mut foreign),KeptCollect::Pending));retained(&foreign,18);
-    let mut exact=selector(17);assert!(matches!(collect_kept(&mut exact),KeptCollect::Collected(Err(nt_status::NtStatus::DEVICE_BUSY))));
+    let mut exact=selector(17);assert!(ready(&exact));assert!(matches!(collect_kept(&mut exact),KeptCollect::Collected(Err(nt_status::NtStatus::DEVICE_BUSY))));
     assert!(exact.is_none());let mut stale=selector(17);assert!(matches!(collect_kept(&mut stale),KeptCollect::Pending));retained(&stale,17);
 }
 "#;
