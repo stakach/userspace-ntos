@@ -120,14 +120,25 @@ fn exact_stats_preserve_borrowed_metadata_and_count_traversals(){
     let children=overlay::child_probes(); let values=VALUE_PROBES.load(Ordering::Relaxed);
     let lookups=FIND_CALLS.load(Ordering::Relaxed);
     assert_eq!(counts(stats),[48,18,12,33,14,17]);
-    assert!(children<=live && values<=34 && lookups==0,
-        "actual child/value probes and path lookups {children}/{values}/{lookups}; one-pass bounds {live}/34/0");
+    assert_eq!((children,values,lookups),(live,34,0),
+        "the copied actual metadata iterators must account for each visited slot exactly once");
 }
 #[test]
 fn detached_and_unknown_exact_keys_remain_invalid(){
     let (handler,_,stale)=fixture();
     assert_eq!(handler.registry_key_stats(stale).err(),Some(STATUS_INVALID_HANDLE));
     assert_eq!(handler.registry_key_stats(OVERLAY_KEY_TAG+1000).err(),Some(STATUS_INVALID_HANDLE));
+}
+#[test]
+fn literal_overlay_root_keeps_preexisting_path_based_behavior(){
+    let mut handler=ExecNtHandler{overlay:overlay::RegistryOverlay::new()};
+    let index=handler.overlay.create("\\").0;
+    let target=OVERLAY_KEY_TAG|index as u32;
+    assert_eq!(counts(handler.registry_key_stats(target).unwrap()),[0;6]);
+    handler.overlay.create(r"\leaf");
+    // The old overlay enumerator reconstructs a doubled separator at a literal root.
+    // Keep the optimization scoped to ordinary exact overlay paths.
+    assert_eq!(handler.registry_key_stats(target).err(),Some(STATUS_INVALID_HANDLE));
 }
 #[test]
 fn empty_live_overlay_key_returns_zero_metadata(){

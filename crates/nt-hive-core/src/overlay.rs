@@ -515,6 +515,28 @@ impl RegistryOverlay {
         })
     }
 
+    /// Borrow the immediate live children of this exact overlay key, with their class metadata.
+    /// Each direct child has one live canonical slot. No child name or path is reconstructed.
+    pub fn direct_subkey_metadata(&self, index: usize)
+        -> Option<impl Iterator<Item = (&str, Option<&str>)> + '_>
+    {
+        let parent = self.path(index)?;
+        Some(self.keys.iter().filter(|key| !key.detached).filter_map(move |key| {
+            let name = immediate_child(&key.path, parent)?;
+            Some((name, key.class_name.as_deref()))
+        }))
+    }
+
+    /// Borrow the original-case names and stored byte lengths of this exact live key's values.
+    /// Deleted values are excluded; an inconsistent missing blob ends enumeration just as the
+    /// indexed value reader does. No value bytes or security metadata are copied.
+    pub fn value_metadata(&self, index: usize) -> Option<impl Iterator<Item = (&str, usize)> + '_> {
+        let key = self.keys.get(index).filter(|key| !key.detached)?;
+        Some(key.values.iter().filter(|value| !value.deleted).map_while(move |value| {
+            Some((value.name_raw.as_str(), self.blobs.get(value.data?)?.len()))
+        }))
+    }
+
     /// The immediate child key-name components (already canonical/folded) of `parent_canon`.
     pub fn subkeys(&self, parent_canon: &str) -> Vec<&str> {
         self.keys.iter().filter(|key| !key.detached)
