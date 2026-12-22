@@ -215,7 +215,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 22 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 25 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -287,6 +287,7 @@ const DELAY_TIMER_SOURCE_PROVIDER_DIRECTORY: u64 = 24;
 const DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN: u64 = 42;
 const DELAY_TIMER_SOURCE_MOUNTED_NATIVE_BLOCK: u64 = 25;
 const DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH: u64 = 71;
+const DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT: u64 = 74;
 static BATCH_WAKE: retry_wake::CoalescedRetryWake = retry_wake::CoalescedRetryWake::new();
 static BATCH_AVAILABLE: AtomicBool = AtomicBool::new(false);
 pub mod nt_time {
@@ -352,6 +353,16 @@ pub mod driver_launch {
     }
     pub static ACTION: Mutex<Option<QueuedCallbackRootAction>> = Mutex::new(None);
     pub static REFRESHED: Mutex<Option<QueuedCallbackSelector>> = Mutex::new(None);
+    // Independent exact WaitWork deadline result for the selected callback. Outer Some
+    // is a ServiceOwnedWait scope; inner Some is an eligible deadline and saved token.
+    pub static ZW_TIMER: Mutex<Option<(QueuedCallbackSelector, Option<(u64,u64)>)>> = Mutex::new(None);
+    pub unsafe fn queued_callback_zw_wait_timer(_: nt_time::TimeSnapshot) -> Option<Option<(u64,u64)>> {
+        let Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)) = *ACTION.lock().unwrap()
+            else { return None; };
+        Some(ZW_TIMER.lock().unwrap().filter(|(owner,_)| *owner==selector)
+            .and_then(|(_,deadline)| deadline))
+    }
+
     pub static RETIRED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     pub static UNSETTLED: AtomicBool = AtomicBool::new(false);
     pub unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootAction> {
@@ -479,6 +490,7 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     PROGRAM_OK.store(true, Ordering::Relaxed);
     *driver_launch::ACTION.lock().unwrap() = None;
     *driver_launch::REFRESHED.lock().unwrap() = None;
+    *driver_launch::ZW_TIMER.lock().unwrap() = None;
     driver_launch::RETIRED.lock().unwrap().clear();
     driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
     OWNERS.lock().unwrap().clear();
@@ -964,6 +976,87 @@ fn retained_class_startup_wakes_the_queued_turn_once_per_owned_phase() {
         assert!(!blocks_now(&mut p), "a changed exact restore phase gets one root poll");
         assert!(blocks_now(&mut p));
         assert!(queued_owners(&p).contains(&selector), "the callback still owns its Reply");
+    }
+}
+
+/// #895: the retained ServiceOwnedWait's exact timer owner is independent of the
+/// ordinary Zw wait table's minimum. The selected future deadline must survive
+/// an older unrelated waiter and this receive keeps its callback retirement watch.
+#[test]
+fn queued_service_wait_arms_its_exact_future_deadline() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        let selector = Selector { claim: 27, reply: 81955 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::ServiceOwnedWait(selector));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact permit");
+        assert!(ensure_queued(&mut p,&permit));
+        take_effect_log();
+        *OWNERS.lock().unwrap()=vec![(Some(900),DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT)];
+        *driver_launch::ZW_TIMER.lock().unwrap()=Some((selector,Some((5000,24))));
+        assert!(!can_park_queued(&p));
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:74:5000".to_owned()]);
+        assert_eq!(queued_owners(&p),vec![selector]);
+        assert_eq!(queued_callback_notification_owner(&mut p),Some(selector));
+    }
+}
+
+/// A new exact token can replace the old wait at an identical already-due time.
+/// The existing due-owner guard must distinguish one fresh publication from an
+/// unchanged refusal, without changing another timer's publication identity.
+#[test]
+fn queued_service_wait_same_timestamp_new_token_arms_once() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        let selector = Selector { claim: 27, reply: 81955 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::ServiceOwnedWait(selector));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        assert!(ensure_queued(&mut p,&ParkedRootQueuedCallbackPermit::retained().unwrap()));
+        take_effect_log();
+        *OWNERS.lock().unwrap()=vec![(Some(900),DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT)];
+        *driver_launch::ZW_TIMER.lock().unwrap()=Some((selector,Some((900,24))));
+        BATCH_AVAILABLE.store(true, Ordering::Relaxed);
+        BATCH_WAKE.publish(950);
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:74:900".to_owned()]);
+        assert!(prepare_retained(&mut p));
+        assert!(take_effect_log().is_empty());
+        *driver_launch::ZW_TIMER.lock().unwrap()=Some((selector,Some((900,25))));
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:74:900".to_owned()],
+            "a changed token is a new exact due owner, even at the same timestamp");
+        assert!(prepare_retained(&mut p));
+        assert!(take_effect_log().is_empty(),"the same selected token cannot spin");
+        BATCH_WAKE.publish(950);
+        assert!(prepare_retained(&mut p));
+        assert!(!take_effect_log().is_empty(),"the independent WAL publication still wakes");
+    }
+}
+
+/// An ACKed, uncertain, absent or foreign selected Zw row has no authority to
+/// arm a new send. Keep the actual root hold and ordinary unrelated registry rows.
+#[test]
+fn queued_service_wait_without_eligible_timer_does_not_arm_foreign_zw_row() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        let selector = Selector { claim: 27, reply: 81955 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::ServiceOwnedWait(selector));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        assert!(ensure_queued(&mut p,&ParkedRootQueuedCallbackPermit::retained().unwrap()));
+        take_effect_log();
+        *OWNERS.lock().unwrap()=vec![(Some(900),DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT),
+            (Some(6000),DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN)];
+        for observation in [None,Some((selector,None)),
+            Some((Selector {claim:28,reply:81955},Some((900,24))))] {
+            *driver_launch::ZW_TIMER.lock().unwrap()=observation;
+            assert!(prepare_retained(&mut p));
+            assert_eq!(take_effect_log(),vec!["program:42:6000".to_owned()]);
+            assert_eq!(queued_owners(&p),vec![selector]);
+        }
     }
 }
 

@@ -439,3 +439,21 @@ fn only_acknowledged_autonomous_notification_publishes_its_wake() { unsafe {
     assert!(WAKE.due_for_outer(100, true));
 } }
 "#;
+
+/// #895: register the ordinary retained Zw WaitWork deadline once and select
+/// the current queued owner at the existing parked receive boundary.
+#[test]
+fn hosted_zw_wait_has_one_registry_source_and_scoped_parked_selection() {
+    let owners=body_of(TIMER_DEADLINE, "pub(super) unsafe fn owners(");
+    assert!(owners.contains("driver_launch::hosted_zw_wait_next_deadline(now)"));
+    assert_eq!(owners.matches("DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT").count(),1);
+    assert!(MAIN.contains("const DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT: u64 = 74;"));
+    let arm=body_of(RECEIVE_ARM, "pub(super) unsafe fn arm_root_receive(");
+    assert!(arm.contains("queued_callback_zw_wait_timer("));
+    assert!(arm.contains("DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT"));
+    let ack=body_of(MAIN, "unsafe fn ack_parked_queued_callback_timer(");
+    assert!(ack.contains("delay_timer_ack_irq()"));
+    for forbidden in ["wake_due", "delay_timer_interrupt", "redrive_wait", "resume_"] {
+        assert!(!ack.contains(forbidden),"physical ACK must not run a wait or unrelated owner");
+    }
+}

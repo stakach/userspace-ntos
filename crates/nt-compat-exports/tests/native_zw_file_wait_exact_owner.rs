@@ -40,6 +40,26 @@ fn actual_scoped_file_wait_does_not_drive_foreign_rows() {
         // ordinary cursor as an exact-owner admission or invent a Reply result.
         fixture.push_str("\nunsafe fn scoped(_: &mut ExecNtHandler, _: Wait) -> u64 { 0 }\n");
     }
+    // The deadline entry points are independently testable before any root timer wiring.
+    if CONTROL.contains("pub(crate) unsafe fn wait_next_deadline(")
+        && CONTROL.contains("pub(crate) unsafe fn wait_deadline_for_owner(")
+    {
+        for declaration in ["pub(crate) unsafe fn wait_next_deadline(",
+            "pub(crate) unsafe fn wait_deadline_for_owner("] {
+            fixture.push_str(item(CONTROL,declaration));
+            fixture.push('\n');
+        }
+        fixture.push_str(r#"
+fn global_deadline() -> Option<u64> { unsafe { wait_next_deadline(nt_time_snapshot()) } }
+fn exact_deadline(wait: Wait) -> Option<u64> { unsafe { wait_deadline_for_owner(wait, nt_time_snapshot()) } }
+"#);
+    } else {
+        // No current retained Zw wait deadline is visible to the timer registry.
+        fixture.push_str(r#"
+fn global_deadline() -> Option<u64> { None }
+fn exact_deadline(_: Wait) -> Option<u64> { None }
+"#);
+    }
     fixture.push_str(CASES);
     fixture.push_str("\n}\n");
     let dir=std::env::temp_dir().join(format!("ntos-zw-file-wait-exact-owner-{}-{}",std::process::id(),
@@ -76,6 +96,7 @@ static ACKS:std::sync::Mutex<Vec<Wait>>=std::sync::Mutex::new(Vec::new());
 static OUTCOME:AtomicU64=AtomicU64::new(0);
 static RELEASES:std::sync::Mutex<Vec<u64>>=std::sync::Mutex::new(Vec::new());
 mod allocator { pub fn enter_durable() {} }
+mod nt_time { pub use crate::nt_kernel_exec::TimeSnapshot; }
 mod nt_component_suspension { pub mod peer_registry { pub type PeerRoute=u64; } pub type LaneDispatchIdentity=u64; }
 fn nt_time_snapshot()->nt_kernel_exec::TimeSnapshot {
     let now=NOW.load(Ordering::Relaxed);
@@ -150,6 +171,75 @@ unsafe fn init()->ExecNtHandler {
     ExecNtHandler{pm:Pm,file_completion:Completion}
 }
 fn attempts()->Vec<(Wait,i32)> { ATTEMPTS.lock().unwrap().clone() }
+#[test]
+fn global_and_scoped_deadlines_select_independent_live_owners() { unsafe {
+    let _h=init();
+    WAITS[0].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:1100};
+    WAITS[1].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
+    WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:5000};
+    assert_eq!(global_deadline(),Some(1100),"ordinary owner must not pick a stale retained token");
+    assert_eq!(exact_deadline(SELECTED),Some(5000),"foreign earlier deadline cannot mask held owner");
+    assert_eq!(exact_deadline(FOREIGN),Some(1100));
+    assert_eq!(exact_deadline(STALE),None);
+    for wait in [Wait{route:99,..SELECTED},Wait{dispatch:99,..SELECTED},
+        Wait{reply:99,..SELECTED},Wait{token:99,..SELECTED}] {
+        assert_eq!(exact_deadline(wait),None);
+    }
+    assert!(attempts().is_empty());
+    assert_eq!(WAIT_CURSOR.load(Ordering::Relaxed),0);
+} }
+#[test]
+fn canonical_selected_retry_deadline_replaces_the_spent_object_timeout() { unsafe {
+    let mut h=init();
+    WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
+    OUTCOME.store(1,Ordering::Relaxed);
+    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(attempts().len(),1);
+    assert_eq!(exact_deadline(SELECTED),Some(1000+WAIT_REPLY_RETRY_100NS),
+        "certified refusal retains the selected result, not its expired original timeout");
+    assert_eq!(global_deadline(),Some(1000+WAIT_REPLY_RETRY_100NS));
+    WAITS[2].as_mut().unwrap().retry_at_100ns=None;
+    assert_eq!(exact_deadline(SELECTED),None,"no finite retry is published");
+    assert_eq!(global_deadline(),None);
+} }
+#[test]
+fn future_absolute_timeout_uses_the_same_clock_conversion_as_waitwork() { unsafe {
+    let _h=init();
+    WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Absolute{system_time_100ns:5100};
+    assert_eq!(exact_deadline(SELECTED),Some(5100));
+    assert_eq!(global_deadline(),Some(5100));
+    NOW.store(5100,Ordering::Relaxed);
+    assert_eq!(exact_deadline(SELECTED),Some(5100));
+    assert!(attempts().is_empty());
+} }
+#[test]
+fn entered_stale_executing_and_duplicate_waits_are_not_timer_owners() { unsafe {
+    let mut h=init();
+    WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
+    for outcome in [0,2] {
+        h=init();
+        WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
+        OUTCOME.store(outcome,Ordering::Relaxed);
+        assert_eq!(scoped(&mut h,SELECTED),u64::from(outcome==0));
+        assert_eq!(attempts().len(),1);
+        assert_eq!(exact_deadline(SELECTED),None);
+        assert_eq!(global_deadline(),None);
+    }
+    h=init();
+    WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
+    WAIT_EXECUTING.push(2);
+    assert_eq!(exact_deadline(SELECTED),None);
+    assert_eq!(global_deadline(),None);
+    WAIT_EXECUTING.clear();
+    WAITS.push(Some(new_work(SELECTED)));
+    assert_eq!(exact_deadline(SELECTED),None);
+    assert_eq!(global_deadline(),None);
+    WAITS.pop();
+    LIVE.lock().unwrap().retain(|w|*w!=SELECTED);
+    assert_eq!(exact_deadline(SELECTED),None);
+    assert_eq!(global_deadline(),None);
+    assert!(attempts().is_empty());
+} }
 #[test]
 fn ordinary_cursor_is_independent_of_held_owner() { unsafe {
     let mut h=init();
