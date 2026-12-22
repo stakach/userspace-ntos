@@ -804,6 +804,25 @@ impl ProcessManager {
         Ok(())
     }
 
+    /// Admit the anonymous PsCreateSystemThread handle scope before native construction.
+    /// An implicitly scoped handle belongs to the effective process, which must be System;
+    /// an explicitly tagged handle belongs to the designated System table in either context.
+    pub fn validate_native_system_thread_handle_scope(
+        &self,
+        caller: NativeHandleCaller,
+        attributes: u64,
+    ) -> Result<u32, u32> {
+        self.validate_native_handle_caller(caller)?;
+        let attributes = u32::try_from(attributes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        if caller.mode() != AccessMode::KernelMode
+            || attributes & !OBJ_KERNEL_HANDLE != 0
+            || attributes == 0 && caller.effective_process() != caller.system.process_id()
+        {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        Ok(attributes)
+    }
+
     /// Resolve scope without truncating native values. -1/-2 are pseudo handles, never entries
     /// in System's table. Untagged handles use the current effective process even in KernelMode.
     pub fn decode_native_handle(
@@ -1221,16 +1240,18 @@ impl ProcessManager {
         })
     }
 
-    /// Prepare a local Thread handle from an already retained canonical thread/process
-    /// reference. The existing reference remains owned by the caller, including on failure.
+    /// Prepare a Thread handle with an already authorized grant and attributes from a retained
+    /// canonical thread/process reference. The reference remains owned by the caller, including
+    /// on failure.
     pub fn prepare_authorized_native_thread_handle(
         &mut self,
         caller: NativeHandleCaller,
         reference: &NativeThreadProcessReference,
         granted_access: u32,
+        attributes: u32,
     ) -> Result<NativePsHandlePublication, u32> {
         reference.validate(self)?;
-        self.prepare_authorized_native_ps_handle(caller, &reference.thread, granted_access, 0)
+        self.prepare_authorized_native_ps_handle(caller, &reference.thread, granted_access, attributes)
     }
 
     /// Synchronous convenience for already-authorized internal callers. Provider IPC output

@@ -5,6 +5,7 @@ use std::process::Command;
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const SHARED: &str = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
+const LAYOUT: &str = include_str!("../../nt-ntdll-layout/src/lib.rs");
 
 fn item<'a>(source: &'a str, signature: &str) -> &'a str {
     let start = source.find(signature).expect(signature);
@@ -14,7 +15,7 @@ fn item<'a>(source: &'a str, signature: &str) -> &'a str {
 
 #[test]
 fn actual_system_thread_output_needs_exact_known_publication_ack() {
-    let mut fixture = String::from(SUPPORT);
+    let mut fixture = format!("mod nt_ntdll_layout {{\n#[repr(C)]\n#[derive(Copy, Clone, Debug, Default)]\n{}\n}}\n{SUPPORT}", item(LAYOUT, "pub struct ObjectAttributes {"));
     fixture.push_str(DRIVER.lines().find(|line|
         line.starts_with("pub const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL:"))
         .expect("actual publication label"));
@@ -200,7 +201,12 @@ fn acknowledged_transport_with_unsettled_owner_fences_caller(){
 "#;
 
 const SUPPORT: &str = r#"
-use std::ptr::write_unaligned;
+use std::ptr::{read_unaligned, write_unaligned};
+use nt_ntdll_layout::ObjectAttributes;
+mod nt_process { pub mod native_handle {
+    pub const OBJ_KERNEL_HANDLE:u32=0x200;
+    pub const KERNEL_HANDLE_TAG:u64=0xffff_ffff_8000_0000;
+} }
 const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL:u64=0x772;
 const STATUS_SUCCESS:i32=0;
 const STATUS_INVALID_PARAMETER:i32=0xc000000du32 as i32;
@@ -251,13 +257,16 @@ unsafe fn call_on4(info:u64,a:u64,b:u64,c:u64,d:u64)->Reply{
     (raw>>12,x,y,z,w)
 }
 fn run(output:&mut u64,first:Reply,ack:Reply)->Result<i32,Box<dyn std::any::Any+Send>>{
+    run_attributes(output,0,first,ack)
+}
+fn run_attributes(output:&mut u64,attributes:u64,first:Reply,ack:Reply)->Result<i32,Box<dyn std::any::Any+Send>>{
     unsafe {
         (&mut *std::ptr::addr_of_mut!(CALLS)).clear();
         FIRST=first; ACK=ack; CONTAINED=false; OUTPUT=output;
         IPC=[u64::MAX;128];
     }
     std::panic::catch_unwind(||s_ps_create_system_thread(
-        unsafe {OUTPUT as u64},0x40,0,0,0,0x1000,0x2000))
+        unsafe {OUTPUT as u64},0x40,attributes,0,0,0x1000,0x2000))
 }
 fn calls()->Vec<Call>{unsafe{(&*std::ptr::addr_of!(CALLS)).clone()}}
 fn contained()->bool{unsafe{CONTAINED}}
@@ -269,6 +278,110 @@ fn assert_publication_call(call:Call){
 "#;
 
 const CASES: &str = r#"
+fn anonymous_oa(flags:u32)->ObjectAttributes {
+    let mut attributes=ObjectAttributes::default();
+    attributes.length=core::mem::size_of::<ObjectAttributes>() as u32;
+    attributes.attributes=flags;
+    attributes
+}
+#[test]
+fn anonymous_oa_transports_flags_and_preserves_exact_copyout_ack(){
+    // Use the actual x64 structure and real wrapper. The transport owns only
+    // scalar flags; a local native driver address must never enter the broker.
+    assert_eq!(core::mem::size_of::<ObjectAttributes>(),0x30);
+    for flags in [0, OBJ_KERNEL_HANDLE] {
+        let oa=anonymous_oa(flags);
+        let mut output=0;
+        let value=if flags==OBJ_KERNEL_HANDLE { 0xffff_ffff_8000_0044 } else { VALUE };
+        let first=(4,0,value,SELECTOR,ORIGIN_EPOCH);
+        assert_eq!(run_attributes(&mut output,&oa as *const _ as u64,first,PUBLISHED).unwrap(),STATUS_SUCCESS);
+        assert_eq!(output,value);
+        let wire=calls();
+        assert_eq!(wire.len(),2);
+        assert_eq!(wire[0].info,(FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL<<12)|6);
+        assert_eq!(wire[0].words,[0x1000,0x2000,u64::from(flags),0,0,0x40]);
+        assert_eq!(wire[0].output_at_entry,0);
+        assert_eq!(wire[1].info,(FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL<<12)|4);
+        assert_eq!(wire[1].words,[value,SELECTOR,ORIGIN_EPOCH,0,0,0]);
+        assert_eq!(wire[1].output_at_entry,value);
+    }
+}
+#[test]
+fn malformed_or_unimplemented_oa_has_no_broker_or_publication_effect(){
+    let mut wrong_length=anonymous_oa(0); wrong_length.length-=1;
+    let mut named=anonymous_oa(0); named.object_name=0x1000;
+    let mut rooted=anonymous_oa(0); rooted.root_directory=0x20;
+    let mut secured=anonymous_oa(0); secured.security_descriptor=0x1000;
+    let mut qos=anonymous_oa(0); qos.security_quality_of_service=0x1000;
+    for (oa,status) in [
+        (wrong_length,STATUS_INVALID_PARAMETER),
+        (anonymous_oa(OBJ_INHERIT),STATUS_INVALID_PARAMETER),
+        (anonymous_oa(OBJ_KERNEL_HANDLE|OBJ_INHERIT),STATUS_INVALID_PARAMETER),
+        (anonymous_oa(0x10),STATUS_INVALID_PARAMETER),
+        (named,STATUS_NOT_SUPPORTED),(rooted,STATUS_NOT_SUPPORTED),
+        (secured,STATUS_NOT_SUPPORTED),(qos,STATUS_NOT_SUPPORTED),
+    ] {
+        let mut output=u64::MAX;
+        assert_eq!(run_attributes(&mut output,&oa as *const _ as u64,PREPARED,PUBLISHED).unwrap(),status);
+        assert_eq!(output,0);
+        assert!(calls().is_empty());
+        assert!(!contained());
+    }
+}
+#[test]
+fn overflowing_oa_range_clears_output_without_entering_the_broker(){
+    let mut output=u64::MAX;
+    assert_eq!(run_attributes(&mut output,u64::MAX,PREPARED,PUBLISHED).unwrap(),STATUS_INVALID_PARAMETER);
+    assert_eq!(output,0);
+    assert!(calls().is_empty());
+    assert!(!contained());
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn short_oa_length_is_rejected_before_reading_body() {
+    use core::ffi::{c_int, c_void};
+    unsafe extern "C" {
+        fn getpagesize() -> c_int;
+        fn mmap(address: *mut c_void, len: usize, prot: c_int, flags: c_int,
+            fd: c_int, offset: i64) -> *mut c_void;
+        fn mprotect(address: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn munmap(address: *mut c_void, len: usize) -> c_int;
+    }
+    #[cfg(target_os = "linux")]
+    const MAP_ANON: c_int = 0x20;
+    #[cfg(target_os = "macos")]
+    const MAP_ANON: c_int = 0x1000;
+    unsafe {
+        let page = getpagesize() as usize;
+        let address = mmap(core::ptr::null_mut(), 2 * page, 3, 2 | MAP_ANON, -1, 0);
+        assert_ne!(address as usize, usize::MAX);
+        let end = address.cast::<u8>().add(page);
+        assert_eq!(mprotect(end.cast(), page, 0), 0);
+        let length = end.sub(core::mem::size_of::<u32>()).cast::<u32>();
+        write_unaligned(length, 4);
+        let mut output = u64::MAX;
+        assert_eq!(run_attributes(&mut output,length as u64,PREPARED,PUBLISHED).unwrap(),
+            STATUS_INVALID_PARAMETER);
+        assert_eq!(munmap(address, 2 * page), 0);
+        assert_eq!(output,0);
+        assert!(calls().is_empty());
+    }
+}
+#[test]
+fn unaligned_anonymous_oa_transports_only_the_captured_flags(){
+    let mut storage=[0u64;7];
+    let pointer=unsafe{storage.as_mut_ptr().cast::<u8>().add(1).cast::<ObjectAttributes>()};
+    unsafe{write_unaligned(pointer,anonymous_oa(OBJ_KERNEL_HANDLE));}
+    let mut output=0;
+    let value=0xffff_ffff_8000_0044;
+    assert_eq!(run_attributes(&mut output,pointer as u64,(4,0,value,SELECTOR,ORIGIN_EPOCH),PUBLISHED).unwrap(),STATUS_SUCCESS);
+    assert_eq!(output,value);
+    let wire=calls();
+    assert_eq!(wire.len(),2);
+    assert_eq!(wire[0].words[2],u64::from(OBJ_KERNEL_HANDLE));
+    assert_eq!(wire[1].words,[value,SELECTOR,ORIGIN_EPOCH,0,0,0]);
+    assert_eq!(wire[1].output_at_entry,value);
+}
 #[test]
 fn returned_success_requires_exact_after_copyout_publication_call(){
     let mut output=0;
@@ -310,6 +423,25 @@ fn malformed_ack_is_uncertain_and_never_replays_or_clears_published_value(){
     let wire=calls();
     assert_eq!(wire.len(),2);
     assert_publication_call(wire[1]);
+}
+#[test]
+fn prepared_handle_must_match_requested_table_and_canonical_slot_before_copyout(){
+    let tag=0xffff_ffff_8000_0000u64;
+    for (flags, value) in [
+        (0,tag|VALUE), (0,VALUE|(1<<32)), (0,VALUE|1),
+        (OBJ_KERNEL_HANDLE,VALUE), (OBJ_KERNEL_HANDLE,tag),
+        (OBJ_KERNEL_HANDLE,u64::MAX), (OBJ_KERNEL_HANDLE,u64::MAX-1),
+        (OBJ_KERNEL_HANDLE,tag|VALUE|2),
+    ] {
+        let oa=anonymous_oa(flags);
+        let mut output=0x77;
+        let first=(4,0,value,SELECTOR,ORIGIN_EPOCH);
+        assert!(run_attributes(&mut output,&oa as *const _ as u64,first,PUBLISHED).is_err(),
+                "flags={flags:#x} handle={value:#x}");
+        assert_eq!(output,0x77);
+        assert_eq!(calls().len(),1);
+        assert!(contained());
+    }
 }
 #[test]
 fn malformed_prepared_reply_never_touches_output_or_publishes(){
