@@ -91,3 +91,30 @@ fn named_hive_replay_capacity_is_checked_before_wal_entry_on_both_routes() {
             "{route}: a restored replay-capacity refusal must not block the volume");
     }
 }
+
+#[test]
+fn boot_named_hive_live_capacity_is_retained_before_wal_and_consumed_after_anchor() {
+    let source = include_str!("../../../components/ntos-executive/src/writable_fs/hive_wal_boot.rs");
+    let begin = source.split_once("pub(crate) unsafe fn begin_boot_hive_journal(")
+        .expect("Boot admission").1.split_once("fn restore_unentered(")
+        .expect("end of Boot admission").0;
+    let reserve = begin.find("reserve_snapshot_append_by_path(")
+        .expect("Boot must reserve live CREATE and append capacity before provisional effects");
+    let baseline = begin.find("inspect_baseline_with_reservation(")
+        .expect("Boot baseline must consume the exact reserved CREATE portion");
+    assert!(reserve < baseline && begin.contains("capacity_reservation"));
+    let entered = source.split_once("pub(crate) unsafe fn enter_boot_hive_journal(")
+        .expect("Boot entry").1.split_once("pub(crate) unsafe fn abort_unentered_boot_hive_journal(")
+        .expect("end of Boot entry").0;
+    let anchor = entered.find("into_anchored_publication()")
+        .expect("exact durable anchor receipt");
+    let replay = entered.find("replay_anchored_record_reserved(")
+        .expect("Boot live replay must consume its retained append reservation");
+    assert!(anchor < replay);
+    let normalized: String = entered[replay..].chars().filter(|character| !character.is_whitespace()).collect();
+    assert!(normalized.contains("&mutjournal.capacity_reservation"));
+    assert!(!entered.contains("replay_anchored_record("), "unreserved live replay must not follow a physical marker");
+    let install = source.split_once("pub(crate) unsafe fn install_boot_hive_publication(")
+        .expect("Boot install").1;
+    assert!(install.contains("capacity_reservation.is_some()"), "successful publication cannot discard a live charge");
+}
