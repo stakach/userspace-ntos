@@ -20,6 +20,13 @@ const OBJ_INHERIT: u32 = 2;
 const OBJ_PROTECT_CLOSE: u32 = 1;
 const MAX_RAW_HANDLE: u64 = 0x7fff_fffc;
 
+/// A prepared PsCreateSystemThread result with requested CLIENT_ID. The nonzero
+/// high half distinguishes it from every zero-extended NTSTATUS and null success.
+pub fn system_thread_client_id_word(pid: u32, tid: u32) -> Option<u64> {
+    let valid = |id: u32| id != 0 && id.is_multiple_of(crate::CLIENT_ID_GRANULARITY);
+    (pid != tid && valid(pid) && valid(tid)).then_some((u64::from(pid) << 32) | u64::from(tid))
+}
+
 /// Exact original thread plus a separately represented effective process. Neither is supplied
 /// by an untrusted request; only ProcessManager can create this context.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
