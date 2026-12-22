@@ -68,12 +68,30 @@ fn actual_query_path_busy_and_kept_dispatch_preserve_owner() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(stdout.contains("test result: ok. 11 passed"), "{stdout}");
+    assert!(stdout.contains("test result: ok. 13 passed"), "{stdout}");
 }
 const SUPPORT: &str = r#"
 use std::num::NonZeroU64;
 use std::sync::Mutex;
 use std::cell::Cell;
+use std::alloc::{GlobalAlloc,Layout,System};
+use std::sync::atomic::{AtomicBool,Ordering};
+static FAIL_QUERY_RESPONSE:AtomicBool=AtomicBool::new(false);
+struct QueryResponseAllocator;
+unsafe impl GlobalAlloc for QueryResponseAllocator {
+    unsafe fn alloc(&self,layout:Layout)->*mut u8{
+        // The actual query-path reserve is Vec<u8>::try_reserve_exact(4).
+        // Only the next exact-size reservation is refused, with no allocation.
+        if layout.size()==4 && layout.align()==1
+            && FAIL_QUERY_RESPONSE.swap(false,Ordering::SeqCst){
+            return std::ptr::null_mut();
+        }
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self,ptr:*mut u8,layout:Layout){System.dealloc(ptr,layout)}
+}
+#[global_allocator] static QUERY_ALLOC:QueryResponseAllocator=QueryResponseAllocator;
+
 mod nt_status {
     #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct NtStatus(pub i32);
     impl NtStatus{pub const DEVICE_BUSY:Self=Self(0x80000011u32 as i32);
@@ -353,6 +371,26 @@ fn assert_retained(w:&Work){
     assert_eq!(w.initial_status,Some(STATUS_INVALID_DEVICE_REQUEST_LOCAL));
     assert_eq!(count(&ATTEMPTS),1);assert_eq!(count(&WAKE_REJECTED),1);
     assert!(advance(&mut w));assert_eq!(count(&RELEASES),1);
+}
+#[test]fn terminal_response_reservation_failure_before_graph_has_no_graph_abort(){
+    let mut w=work();
+    FAIL_QUERY_RESPONSE.store(true,Ordering::SeqCst);
+    assert!(!advance(&mut w));
+    assert!(!FAIL_QUERY_RESPONSE.load(Ordering::SeqCst));
+    assert_eq!(w.initial_status,Some(STATUS_INSUFFICIENT_RESOURCES_LOCAL));
+    assert!(w.reply_entered&&w.graph.is_none()&&!w.abort_pending);
+    assert_eq!(count(&GRAPH_ABORTS),0);assert_eq!(count(&MATERIALIZED),0);assert_eq!(count(&ATTEMPTS),0);
+    assert_eq!(count(&WAKE_REJECTED),1);assert!(advance(&mut w));assert_eq!(count(&RELEASES),1);
+}
+#[test]fn terminal_response_reservation_failure_keeps_entered_graph_and_pump(){
+    let mut w=work();MODE.with(|v|v.set(DispatchMode::Keep));
+    assert!(!advance(&mut w));
+    let graph=w.graph.as_ref().expect("entered graph").0;
+    KEPT_READY.with(|v|v.set(true));FAIL_QUERY_RESPONSE.store(true,Ordering::SeqCst);
+    assert!(!advance(&mut w));assert!(!FAIL_QUERY_RESPONSE.load(Ordering::SeqCst));
+    assert_retained(&w);assert_eq!(w.graph.as_ref().unwrap().0,graph);assert!(w.kept_pump.is_some());
+    assert_eq!(count(&ATTEMPTS),1);assert_eq!(count(&GRAPH_ABORTS),0);
+    assert!(!advance(&mut w));assert_eq!(count(&WAKE_ACCEPTED),1);assert_eq!(count(&ATTEMPTS),1);
 }
 #[test]fn entered_kept_query_preserves_same_graph_until_real_collection(){
     let mut w=work();MODE.with(|v|v.set(DispatchMode::Keep));
