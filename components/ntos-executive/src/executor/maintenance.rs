@@ -361,42 +361,20 @@ pub(super) unsafe fn maintain(
         let restored_outer = !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending();
         if restored_outer {
             component_resume::run_outer(core::ptr::from_mut(&mut *nt_handler));
+            // The completed child released this boundary. Use the same exact
+            // owner preparation and outcome handling as every outer receive.
+            let received = super::loop_receive::receive(
+                &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep,
+                || local().reply_main_slot.load(Ordering::Relaxed),
+            )?;
+            (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
+            // This receive may have armed a File-owned receipt. Begin a fresh
+            // maintenance turn so it consumes that receipt before other work.
+            return ControlFlow::Break(Turn::Next);
         }
-        // The gate runs before the receive preparation, as on every other receive, so the
-        // preparation sees what the gate settled (#382).
+        // An unresolved Receive child still owns this isolated boundary. Its
+        // existing armed shot and pending parent remain unchanged.
         super::loop_receive::drive_running_lane(&mut lp.ingress, nt_handler, &mut lp.exit)?;
-        if restored_outer {
-            let restored_fail = |exit: &mut LoopExit, receipt: &'static [u8]| {
-                exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                exit.stop_ssn = 0;
-                exit.record(receipt);
-                ControlFlow::Break(Turn::Exit)
-            };
-            let add_device = parked_turn_snapshot().add_device_exclusive;
-            let queued_fence = if add_device || !parked_turn_snapshot().queued_callback_exclusive {
-                super::loop_receive::QueuedFenceReceive::Ordinary
-            } else {
-                match super::loop_receive::settle_queued_fence_before_receive(&mut lp.ingress) {
-                    Ok(queued_fence) => queued_fence,
-                    Err(reason) => return restored_fail(&mut lp.exit, reason),
-                }
-            };
-            if add_device {
-                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler) {
-                    return restored_fail(&mut lp.exit, b"restored-add-device-receive");
-                }
-            } else if queued_fence == super::loop_receive::QueuedFenceReceive::Parked {
-                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns, nt_handler) {
-                    return restored_fail(&mut lp.exit, b"restored-queued-callback-receive");
-                }
-            } else if queued_fence == super::loop_receive::QueuedFenceReceive::Ordinary {
-                if !prepare_service_receive(&mut nt_handler) {
-                    return restored_fail(&mut lp.exit, b"restored-queued-work-poll");
-                }
-            } else if !prepare_parked_retained_receive(&mut lp.ingress.parked_turns, nt_handler) {
-                return restored_fail(&mut lp.exit, b"restored-retained-receive");
-            }
-        }
         let blocking = super::loop_receive::parked_receive_blocks(&mut lp.ingress, nt_handler);
         let received = crate::executive_ingress::receive_waiting(
             local().reply_main_slot.load(Ordering::Relaxed), blocking, crate::executive_ingress::ReceiveScope::Isolated);

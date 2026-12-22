@@ -567,9 +567,17 @@ fn the_restored_receive_settles_queued_progress_after_its_gate() {
     let maintenance =
         include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
     let restored = maintenance.split_once("let restored_outer =").expect("restored receive").1;
-    let gate = restored.find("drive_running_lane(").expect("gate");
-    let settle = restored.find("settle_queued_fence_before_receive(").expect("fence settlement");
-    let receive = restored.find("crate::executive_ingress::receive").expect("receive");
-    assert!(gate < settle && settle < receive,
-        "the restored receive must settle the gate's queued progress before it receives");
+    let outer = restored.find("super::loop_receive::receive(").expect("outer receive");
+    let next = restored.find("return ControlFlow::Break(Turn::Next)").expect("fresh event turn");
+    let isolated_gate = restored.find("drive_running_lane(").expect("unresolved child gate");
+    let isolated_receive = restored.find("crate::executive_ingress::receive_waiting(").expect("isolated receive");
+    assert!(outer < next && next < isolated_gate && isolated_gate < isolated_receive);
+    let preparation = item("unsafe fn prepare_receive(");
+    let gate = preparation.find("drive_running_lane(").expect("gate");
+    let settle = preparation.find("settle_queued_fence_before_receive(").expect("fence settlement");
+    assert!(gate < settle);
+    let receive = item("pub(super) unsafe fn receive(");
+    assert!(receive.find("prepare_receive(").unwrap() < receive.find("receive_waiting(").unwrap());
+    assert!(receive.contains("settle(ingress, nt_handler, exit"),
+        "the restored outer turn shares the ordinary exact owner receipt settlement");
 }
