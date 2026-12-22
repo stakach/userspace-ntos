@@ -597,6 +597,101 @@ mod tests {
         }
     }
 
+    fn chain_lookup(start: u32) -> FatPathLookup {
+        FatPathLookup::new(FatPathGeometry {
+            fat_start_sector: 1, data_start_sector: 10,
+            total_sectors: 1000, sectors_per_cluster: 1,
+        }, start, b"missing").unwrap()
+    }
+
+    fn fat_link(start: u32, next: u32) -> [u8; 512] {
+        let mut bytes = [0u8; 512];
+        let offset = (start as usize % 128) * 4;
+        bytes[offset..offset + 4].copy_from_slice(&next.to_le_bytes());
+        bytes
+    }
+
+    fn chain_walk(start: u32, next: u32, cached: bool) -> CreateLookupAttribution {
+        let mut queue = CreateLookupQueue::new();
+        queue.capture(71, 9, (), chain_lookup(start)).unwrap();
+        let first = queue.claim_next().unwrap();
+        assert_eq!(first.request.kind, nt_fs::FatPathRequestKind::Directory);
+        assert_eq!(first.request.sector, 10 + start - 2);
+        assert_eq!(queue.complete_physical(first, Ok(&[0xe5; 512])), Ok(Ok(FatPathProgress::Pending)));
+        let fat = queue.claim_next().unwrap();
+        assert_eq!(fat.request.kind, nt_fs::FatPathRequestKind::Fat);
+        assert_eq!(fat.request.sector, 1 + start / 128);
+        let bytes = fat_link(start, next);
+        let before = queue.attribution(71, 9).unwrap();
+        assert_eq!(queue.complete_cached(CreateSectorClaim { mount: 10, ..fat }, Ok(&bytes)),
+            Err(CreateLookupError::WrongClaim));
+        assert_eq!(queue.attribution(71, 9), Some(before));
+        let completed = if cached {
+            queue.complete_cached(fat, Ok(&bytes))
+        } else {
+            queue.complete_physical(fat, Ok(&bytes))
+        };
+        assert_eq!(completed, Ok(Ok(FatPathProgress::Pending)));
+        assert_eq!(queue.complete_cached(fat, Ok(&bytes)), Err(CreateLookupError::WrongClaim));
+        let directory = queue.claim_next().unwrap();
+        assert_eq!(directory.request.kind, nt_fs::FatPathRequestKind::Directory);
+        assert_eq!(directory.request.sector, 10 + next - 2);
+        assert_eq!(queue.complete_physical(directory, Ok(&[0; 512])), Ok(Ok(FatPathProgress::NotFound)));
+        let resolved = queue.take_resolved().unwrap();
+        assert_eq!(resolved.result, Ok(CreateLookupFound::Path(None)));
+        let attribution = resolved.attribution;
+        queue.restore_resolved(resolved).unwrap();
+        assert!(queue.claim_next().is_none());
+        assert_eq!(queue.take_resolved().unwrap().attribution, attribution);
+        attribution
+    }
+
+    #[test]
+    fn cached_fat_link_attribution_distinguishes_contiguous_from_fragmented_directory() {
+        let contiguous = chain_walk(2, 3, true);
+        let fragmented = chain_walk(2, 4, true);
+        for attribution in [contiguous, fragmented] {
+            assert_eq!((attribution.fat_cache_copies, attribution.directory_physical_settlements), (1, 2));
+        }
+        assert_ne!(contiguous, fragmented,
+            "accepted cached FAT link to an adjacent cluster permits only measured contiguity");
+    }
+
+    #[test]
+    fn contiguous_cached_link_attribution_distinguishes_fat_sector_boundary() {
+        let same = chain_walk(2, 3, true);
+        let crossing = chain_walk(127, 128, true);
+        for attribution in [same, crossing] {
+            assert_eq!((attribution.fat_cache_copies, attribution.directory_physical_settlements), (1, 2));
+        }
+        assert_ne!(same, crossing,
+            "adjacent clusters do not imply the next FAT entry lies in the same cached sector");
+    }
+
+    #[test]
+    fn cached_eoc_corrupt_cycle_and_physical_links_are_not_cached_contiguous_evidence() {
+        for (next, expected) in [
+            (0x0fff_ffff, Ok(FatPathProgress::NotFound)),
+            (2, Err(FatPathError::Corrupt.into())),
+        ] {
+            let mut queue = CreateLookupQueue::new();
+            queue.capture(72, 9, (), chain_lookup(2)).unwrap();
+            let first = queue.claim_next().unwrap();
+            assert_eq!(queue.complete_physical(first, Ok(&[0xe5; 512])), Ok(Ok(FatPathProgress::Pending)));
+            let fat = queue.claim_next().unwrap();
+            assert_eq!(queue.complete_cached(fat, Ok(&fat_link(2, next))), Ok(expected));
+            let resolved = queue.take_resolved().unwrap();
+            assert_eq!(resolved.attribution, CreateLookupAttribution {
+                directory_physical_settlements: 1, fat_cache_copies: 1,
+                ..CreateLookupAttribution::default()
+            });
+        }
+        assert_eq!(chain_walk(2, 3, false), CreateLookupAttribution {
+            directory_physical_settlements: 2, fat_physical_settlements: 1,
+            ..CreateLookupAttribution::default()
+        });
+    }
+
     #[test]
     fn authenticated_physical_failure_retains_provider_status_and_exact_claim() {
         let mut queue = CreateLookupQueue::new();

@@ -16,3 +16,11 @@ fn actual_lookup_receipt_retains_request_kind_and_bounded_terminal_sample() {
     assert!(progress.contains("LOOKUP_TERMINAL_SAMPLES"),
         "an accepted terminal needs its own finite receipt budget");
 }
+
+#[test]
+fn actual_lookup_receipt_discloses_contiguous_cached_link_evidence() {
+    let trace = include_str!("../../../components/ntos-executive/src/mounted_create_owner_trace.rs");
+    let progress = trace.split_once("pub(crate) fn lookup_progress(").unwrap().1
+        .split_once("fn print_elapsed_ms(").unwrap().0;
+    assert!(progress.contains("cached-contiguous-fat-links/same-fat-sector="));
+}
