@@ -273,6 +273,14 @@ fn pre_capacity_owner_keeps_its_retry_deadline_and_required_checkpoint() {
     let required = &service[service.find("fn checkpoint_service_loop_volume(").unwrap()..];
     let fold_gate = required.split("let fold_status = if").nth(1).unwrap()
         .split("fold_system_wal_if_dirty(").next().unwrap();
-    assert!(fold_gate.contains("|| crate::writable_fs::pre_capacity_fold_retry_deadline().is_some()"),
+    assert!(fold_gate.contains("crate::writable_fs::system_wal_fold_owner_retained()")
+        && fold_gate.contains("|| (crate::writable_fs::snapshot_publication_owed()"),
         "an owned preparation must keep explicit checkpoint admission owed after dirty cadence clears");
+    let fold = source("writable_fs/system_wal_fold.rs");
+    let retained = fold.split("pub(crate) fn system_wal_fold_owner_retained(").nth(1).unwrap()
+        .split("\n}\n").next().unwrap();
+    assert!(retained.contains("addr_of!(PRE_CAPACITY_FOLD)")
+        && retained.contains("addr_of!(FOLD_WORK)")
+        && retained.contains("native::owner_retained()"),
+        "every retained preparation, fold and native continuation must keep its owner");
 }

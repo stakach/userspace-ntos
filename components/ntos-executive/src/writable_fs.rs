@@ -67,7 +67,7 @@ pub(crate) mod hive_wal;
 mod system_wal_fold;
 pub(crate) use system_wal_fold::{fold_system_wal_if_dirty, print_system_wal_fold_census,
     redrive_retained_system_wal_fold_after_native_completion, system_wal_fold_ack_pending,
-    pre_capacity_fold_retry_deadline, system_wal_fold_retry_pending};
+    pre_capacity_fold_retry_deadline, system_wal_fold_retry_pending, system_wal_fold_owner_retained};
 
 /// Inspect only; terminal quiesce cannot start a new snapshot or CM operation.
 pub(crate) unsafe fn print_quiesce_snapshot_owners() {

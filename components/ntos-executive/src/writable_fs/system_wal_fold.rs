@@ -67,6 +67,16 @@ pub(crate) fn system_wal_fold_retry_pending() -> bool {
     pre_capacity_fold_retry_deadline().is_some() || unsafe { native::admission_pending() }
 }
 
+/// An existing fold must redrive its exact owner even after the captured volume
+/// became clean. Failed owners retain their refusal until recovery as well.
+pub(crate) fn system_wal_fold_owner_retained() -> bool {
+    unsafe {
+        (&*core::ptr::addr_of!(FOLD_WORK)).is_some()
+            || (&*core::ptr::addr_of!(PRE_CAPACITY_FOLD)).is_some()
+            || native::owner_retained()
+    }
+}
+
 static FOLD_SETTLEMENT_TRACES: AtomicU64 = AtomicU64::new(0);
 static FOLD_ADMISSION_TRACES: AtomicU64 = AtomicU64::new(0);
 

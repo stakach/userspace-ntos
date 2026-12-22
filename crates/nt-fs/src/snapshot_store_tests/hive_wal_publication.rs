@@ -529,6 +529,89 @@ fn named_hive_log_fold_and_next_wal_record_recover_from_durable_pair() {
         [first.as_slice(), second.as_slice()].concat());
 }
 
+#[test]
+fn clean_folded_volume_recovers_later_anchored_suffix_from_either_snapshot() {
+    const ORDINARY_FILE: &str = r"\??\C:\Windows\ordinary-checkpoint.bin";
+    let store = SnapshotBlockStore::new(0, 32);
+    let mut disk = CachedDisk::with_sectors(64);
+    let mut volume = crate::FileSystem::new(crate::MemFs::new());
+    assert!(volume.provision_file(SOFTWARE_LOG, b""));
+    let file_id = volume.existing_file_id(SOFTWARE_LOG).unwrap();
+    let empty_manifest = WalSnapshotManifest {
+        incarnation: 77, base_serial: 0, high_water_serial: 0, high_water_end_lba: 0,
+    };
+    let initial_image = volume.export_volume_snapshot().unwrap();
+    store.commit_next_with_wal_manifest(&mut disk, &initial_image, empty_manifest).unwrap();
+    store.commit_next_with_wal_manifest(&mut disk, &initial_image, empty_manifest).unwrap();
+
+    let first = nt_hive_core::encode_log_record(&nt_hive_core::HiveLogOp::CreateKey {
+        path: "EarlierEdit",
+    }, 1);
+    disk = anchor_named_log_record(store, disk, file_id, 0, &first);
+    assert_eq!(volume.replay_hive_log_wal_payload(HiveLogWalPayload {
+        file_id, expected_log_len: 0, path: SOFTWARE_LOG, record: &first,
+    }), Ok(crate::HiveLogWalReplay::Appended));
+    assert!(volume.provision_file(ORDINARY_FILE, b"durable ordinary bytes"));
+    let publication = crate::SnapshotPublicationState::new();
+    publication.mark_dirty();
+    let capture = publication.begin_fold_capture().unwrap();
+    let folded_image = volume.export_volume_snapshot().unwrap();
+    let manifest = store.current_wal_checkpoint_manifest(&mut disk).unwrap();
+    assert_eq!((manifest.base_serial, manifest.high_water_serial), (0, 1));
+    let folded = WalSnapshotManifest { base_serial: manifest.high_water_serial, ..manifest };
+    let first_generation = store.commit_next_with_wal_manifest(&mut disk, &folded_image, folded).unwrap();
+    let second_generation = store.commit_next_with_wal_manifest(&mut disk, &folded_image, folded).unwrap();
+    assert_eq!(store.verify_paired_wal_snapshot(&mut disk).unwrap().anchor().serial, 1);
+    capture.publish().unwrap();
+    assert!(!publication.is_dirty());
+
+    // A later acknowledged WAL edit does not owe a new ordinary volume image.
+    let second = nt_hive_core::encode_log_record(&nt_hive_core::HiveLogOp::CreateKey {
+        path: "LaterEdit",
+    }, 2);
+    disk = anchor_named_log_record(store, disk, file_id, first.len() as u64, &second);
+    assert!(!publication.is_dirty());
+    let manifest = store.current_wal_checkpoint_manifest(&mut disk).unwrap();
+    assert_eq!((manifest.base_serial, manifest.high_water_serial), (1, 2));
+    assert!(!manifest.ordinary_checkpoint_ready());
+    let anchor = store.verify_paired_wal_snapshot(&mut disk).unwrap().anchor();
+    assert_eq!(anchor.serial, 2);
+    disk.power_cut();
+
+    // Keep both durable header anchors intact, but make each slot's payload unusable in turn.
+    // Each surviving image must contain the ordinary bytes and replay the very same WAL suffix.
+    for (corrupt_payload, expected_generation) in [(None, second_generation),
+        (Some(1), second_generation), (Some(17), first_generation)] {
+        let mut reboot = CachedDisk::with_sectors(64);
+        reboot.stable.copy_from_slice(&disk.stable);
+        reboot.power_cut();
+        if let Some(lba) = corrupt_payload {
+            reboot.corrupt(lba);
+        }
+        let selected = store.read_latest_wal(&mut reboot).unwrap().unwrap();
+        assert_eq!(selected.snapshot.generation, expected_generation);
+        assert_eq!(selected.snapshot.payload, folded_image);
+        assert_eq!(selected.selected_base_serial, 1);
+        assert_eq!(selected.anchor, anchor);
+        let range = OwnedBoundedBlockRange::new(reboot, 32, 32).ok().unwrap();
+        let wal = RegistryWal::recover(range, 77).unwrap();
+        assert_eq!(selected.verify_recovered_wal(&wal), Ok(()));
+        let mut restored = crate::FileSystem::from_volume_snapshot(&selected.snapshot.payload).unwrap();
+        assert_eq!(restored.file_bytes_owned(ORDINARY_FILE).as_deref(), Some(&b"durable ordinary bytes"[..]));
+        let suffix = &wal.records()[selected.selected_base_serial as usize..];
+        assert_eq!(suffix.len(), 1);
+        let crate::VolumeWalPayload::HiveLog(payload) =
+            crate::decode_volume_wal_payload(&suffix[0].payload).unwrap() else { panic!("named log") };
+        assert_eq!(restored.replay_hive_log_wal_payload(payload), Ok(crate::HiveLogWalReplay::Appended));
+        let log = restored.file_bytes_owned(SOFTWARE_LOG).unwrap();
+        assert_eq!(log, [first.as_slice(), second.as_slice()].concat());
+        let mut hive = Hive::new(HiveKind::Software);
+        assert_eq!(nt_hive_core::try_replay_log_complete(&mut hive, &log, 0), Ok(2));
+        assert!(hive.open_key("EarlierEdit").is_some());
+        assert!(hive.open_key("LaterEdit").is_some());
+    }
+}
+
 // #424: a kernel driver's `ZwSetValueKey` and win32k's writes reach the same hive log as a
 // hosted caller's, and a delete made on the Boot route of a WAL volume is anchored as an exact
 // record too. Both must survive the volume reload and hive log replay of the next boot.
