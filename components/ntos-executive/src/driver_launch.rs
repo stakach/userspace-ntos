@@ -70951,29 +70951,36 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
         print_str(b" (published or in-progress raw callback address remains)\n");
     }
     let inst = instance(i);
-    if !teardown_blocked {
-        if let Some(inst) = inst.filter(|inst| inst.driver_id != 0 && inst.driver_object != 0) {
-            let Some(domain) = instance_domain_identity(inst) else {
-                return Err(nt_status::NtStatus::INVALID_PARAMETER);
+    if teardown_blocked {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
+    // IoCreateDevice can bind the pre-entry DriverObject before DriverEntry returns.
+    // Only the root's authenticated claim may authorize removal of that binding.
+    let driver_address = inst.map_or(0, |inst| inst.provisional_driver_object);
+    if let Some(inst) = inst {
+        if inst.driver_object != 0 && inst.driver_object != driver_address
+            || driver_address != 0 && inst.driver_id == 0
+        {
+            return Err(nt_status::NtStatus::DEVICE_BUSY);
+        }
+        if inst.driver_id != 0 {
+            let domain = instance_domain_identity(inst).ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
+            let preflight = if driver_address == 0 {
+                io_manager_mut().can_unregister_hosted_domain(domain)
+            } else {
+                io_manager_mut().can_unregister_hosted_domain_after_unbind_driver(
+                    domain, driver_address, DriverId(inst.driver_id),
+                )
             };
-            if let Err(status) = io_manager_mut().can_unregister_hosted_domain_after_unbind_driver(
-                domain,
-                inst.driver_object,
-                DriverId(inst.driver_id),
-            ) {
+            if let Err(status) = preflight {
                 print_str(b"[driver-launch] hosted domain preflight rejected inst=");
                 print_u64(i as u64);
                 print_str(b" status=0x");
                 print_hex(status.raw() as u32);
                 print_str(b"\n");
-                teardown_blocked = true;
+                return Err(nt_status::NtStatus::DEVICE_BUSY);
             }
         }
-    }
-    if teardown_blocked {
-        return Err(nt_status::NtStatus::DEVICE_BUSY);
-    }
-    if let Some(inst) = inst {
         if !hosted_device_allocations::instance_ready_to_drain_dma_tombstones(inst) {
             return Err(nt_status::NtStatus::DEVICE_BUSY);
         }
@@ -70989,12 +70996,12 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
             let Some(domain) = instance_domain_identity(inst) else {
                 return Err(nt_status::NtStatus::INVALID_PARAMETER);
             };
-            if inst.driver_object != 0 {
-                match io_manager_mut().hosted_driver_by_identity(domain, inst.driver_object) {
+            if driver_address != 0 {
+                match io_manager_mut().hosted_driver_by_identity(domain, driver_address) {
                     Some(driver) if driver == DriverId(inst.driver_id) => {
                         if !io_manager_mut().unbind_hosted_driver_identity(
                             domain,
-                            inst.driver_object,
+                            driver_address,
                             driver,
                         ) {
                             teardown_blocked = true;
@@ -71041,6 +71048,11 @@ fn finish_instance_physical_release(
         )
     }) {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
+    // Recheck all domain leases before committing any primary mapping release.
+    // This also covers failed loads without a DriverObject and physical cleanup retries.
+    if let Some(domain) = instance_domain_identity(inst) {
+        io_manager_mut().can_unregister_hosted_domain(domain)?;
     }
     if !unsafe { release_driver_component_mechanism(i, inst) } {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
