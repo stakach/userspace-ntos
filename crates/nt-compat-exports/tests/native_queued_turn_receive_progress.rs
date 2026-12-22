@@ -60,7 +60,7 @@ fn queued_turn_progress_is_settled_before_the_receive_not_an_exit() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued turn receive regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 9 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 11 passed"), "every case ran:\n{stdout}");
 }
 
 const SUPPORT: &str = r#"
@@ -117,6 +117,13 @@ fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
 }
 fn effect(name: &'static str) { state().effects.push(name); }
+static FILE_ENTRY_SCOPE: Mutex<Option<bool>>=Mutex::new(None);
+unsafe fn prepare_parked_file_entry_receive(_: &mut ParkedTurns, _: &ExecNtHandler)->Option<bool> {
+    let selected=*FILE_ENTRY_SCOPE.lock().unwrap();
+    if selected.is_some(){effect("file-entry-arm");}
+    selected
+}
+
 
 struct ParkedTurns;
 impl ParkedTurns {
@@ -304,6 +311,35 @@ fn owned_pagein_arms_its_shot_with_the_callback_still_parked() {
     }
 }
 
+#[test]
+fn exact_nonqueued_file_entry_wait_receives_in_isolated_scope() {
+    let _guard=TEST_LOCK.lock().unwrap_or_else(|poison|poison.into_inner());
+    {
+        let mut s=state();s.pagein=false;s.fence=false;s.turns=0;s.effects.clear();
+    }
+    let mut ingress=Ingress{parked_turns:ParkedTurns};
+    let mut exit=LoopExit::default();
+    *FILE_ENTRY_SCOPE.lock().unwrap()=Some(true);
+    let ready=unsafe{prepare_receive(&mut ingress,&mut ExecNtHandler,&mut exit,false)};
+    *FILE_ENTRY_SCOPE.lock().unwrap()=None;
+    assert_eq!(ready,ControlFlow::Continue((true,ReceiveScope::Isolated)),
+        "a retained File entry parent must not fall through ordinary root receive");
+    assert_eq!(state().effects,["gate","file-entry-arm"]);
+}
+#[test]
+fn stale_held_file_receipt_cannot_fall_through_ordinary_receive() {
+    let _guard=TEST_LOCK.lock().unwrap_or_else(|poison|poison.into_inner());
+    {
+        let mut s=state();s.pagein=false;s.fence=false;s.turns=0;s.effects.clear();
+    }
+    let mut ingress=Ingress{parked_turns:ParkedTurns};
+    let mut exit=LoopExit::default();
+    *FILE_ENTRY_SCOPE.lock().unwrap()=Some(false);
+    let ready=unsafe{prepare_receive(&mut ingress,&mut ExecNtHandler,&mut exit,false)};
+    *FILE_ENTRY_SCOPE.lock().unwrap()=None;
+    assert_eq!(ready,ControlFlow::Break(Turn::Exit),"a refused exact hold cannot authorize ordinary receive");
+    assert_eq!(state().effects,["gate","file-entry-arm"]);
+}
 #[test]
 fn a_parkable_turn_parks_without_settling() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());

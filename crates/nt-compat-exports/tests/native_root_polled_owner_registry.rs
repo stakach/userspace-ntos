@@ -460,3 +460,25 @@ fn hosted_zw_wait_has_one_registry_source_and_scoped_parked_selection() {
         assert!(!ack.contains(forbidden),"physical ACK must not run a wait or unrelated owner");
     }
 }
+
+/// The independently selected File child must use the same physical registry,
+/// without letting an earlier unrelated callback source consume its deadline.
+#[test]
+fn held_file_entry_has_scoped_registry_and_ack_before_provider_maintenance() {
+    let owners=body_of(TIMER_DEADLINE,"pub(super) unsafe fn owners(");
+    assert_eq!(owners.matches("DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT").count(),1);
+    let arm=body_of(RECEIVE_ARM,"pub(super) unsafe fn arm_root_receive(");
+    assert!(arm.contains("generic_file_entry_wait_timer("));
+    assert!(arm.contains("DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT"));
+    let receive=include_str!("../../../components/ntos-executive/src/executor/receive.rs");
+    assert!(body_of(receive,"unsafe fn prepare_receive(").contains("prepare_parked_file_entry_receive("));
+    let maintenance=include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
+    let maintain=body_of(maintenance,"pub(super) unsafe fn maintain(");
+    let ack=maintain.find("service_parked_file_entry_notification(").expect("exact File-held ACK boundary");
+    let providers=maintain.find("drain_root_restores()").unwrap();
+    assert!(ack<providers,"the received File-owned notification must settle before ordinary provider work");
+    let notification=body_of(SERVICE,"unsafe fn service_parked_file_entry_notification(");
+    for forbidden in ["delay_timer_interrupt", "wake_due", "redrive_waits", "resume_"] {
+        assert!(!notification.contains(forbidden),"File notification is physical ACK only");
+    }
+}
