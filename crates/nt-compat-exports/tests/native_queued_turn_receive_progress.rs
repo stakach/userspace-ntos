@@ -22,6 +22,7 @@ const ITEMS: &[&str] = &[
     "enum QueuedFenceReceive",
     "unsafe fn settle_queued_fence_before_receive(",
     "unsafe fn prepare_receive(",
+    "pub(super) unsafe fn receive(",
 ];
 
 fn item(declaration: &str) -> String {
@@ -35,7 +36,11 @@ fn item(declaration: &str) -> String {
 #[test]
 fn queued_turn_progress_is_settled_before_the_receive_not_an_exit() {
     let items: String = ITEMS.iter().map(|declaration| item(declaration) + "\n").collect();
-    let fixture = format!("{SUPPORT}\n{items}\n{CASES}");
+    let maintenance = include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
+    let restored = maintenance.split_once("let restored_outer =").expect("restored receive").1;
+    let restored = restored.split_once("\n    }\n    // Receive ownership").expect("restored block end").0;
+    let restored = restored.replace("super::loop_receive::", "");
+    let fixture = format!("{SUPPORT}\n{items}\nunsafe fn restored_receive(lp: &mut RestoreLoop, mut nt_handler: &mut ExecNtHandler) -> ControlFlow<Turn, ()> {{ let fault_ep=1; let restored_outer ={restored} ControlFlow::Continue(()) }}\n{CASES}");
     let directory = std::env::temp_dir().join(format!(
         "nt-queued-turn-receive-progress-{}-{}",
         std::process::id(),
@@ -60,7 +65,7 @@ fn queued_turn_progress_is_settled_before_the_receive_not_an_exit() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "queued turn receive regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 11 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 16 passed"), "every case ran:\n{stdout}");
 }
 
 const SUPPORT: &str = r#"
@@ -68,9 +73,9 @@ use std::ops::ControlFlow;
 use std::sync::Mutex;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Turn { Next, Exit }
+enum Turn { Next, Exit, Rescan }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim:u64, file:u64, queued:Option<u64> } }
+pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim:u64, file:u64, queued:Option<u64> } }
 
 /// What the queue owner selects for the root now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -118,6 +123,9 @@ fn state() -> std::sync::MutexGuard<'static, State> {
 }
 fn effect(name: &'static str) { state().effects.push(name); }
 static FILE_ENTRY_SCOPE: Mutex<Option<bool>>=Mutex::new(None);
+static QUEUED_ZW_SCOPE: Mutex<Option<ReceiveScope>>=Mutex::new(None);
+static RETAINED_READY: Mutex<bool>=Mutex::new(false);
+static LAST_SCOPE: Mutex<Option<ReceiveScope>>=Mutex::new(None);
 unsafe fn prepare_parked_file_entry_receive(_: &mut ParkedTurns, _: &ExecNtHandler)->Option<bool> {
     let selected=*FILE_ENTRY_SCOPE.lock().unwrap();
     if selected.is_some(){effect("file-entry-arm");}
@@ -125,18 +133,57 @@ unsafe fn prepare_parked_file_entry_receive(_: &mut ParkedTurns, _: &ExecNtHandl
 }
 
 
-struct ParkedTurns;
+#[derive(Default)] struct ParkedTurns;
 impl ParkedTurns {
     fn file_entry_receive_pending(&self)->bool { false }
     fn file_entry_receive_token(&self)->Option<u64> {
         (*FILE_ENTRY_SCOPE.lock().unwrap()==Some(true)).then_some(73)
     }
-    unsafe fn queued_zw_wait_receive_scope(&self)->Result<Option<ReceiveScope>,()> { Ok(None) }
+    unsafe fn queued_zw_wait_receive_scope(&self)->Result<Option<ReceiveScope>,()> { Ok(*QUEUED_ZW_SCOPE.lock().unwrap()) }
     /// The wake record (#382 step D) is not under test: a parked receive may block.
     unsafe fn receive_blocks(&mut self) -> bool { true }
     unsafe fn observe_park(&mut self) { effect("observe-park"); }
 }
-struct Ingress { parked_turns: ParkedTurns }
+#[derive(Default)] struct Gate;
+impl Gate { fn clear(&mut self) {} }
+#[derive(Default)] struct Ingress { parked_turns: ParkedTurns, receive_page_progress: Gate, receive_page_holder_ingress: Gate }
+#[derive(Default)] struct Msg { badge:u64,mi:u64,m0:u64,m1:u64,m2:u64,m3:u64 }
+#[derive(Default)] struct RestoreLoop { ingress:Ingress, exit:LoopExit, msg:Msg }
+type Received = (u64,u64,u64,u64,u64,u64);
+use std::sync::atomic::{AtomicU64, Ordering};
+struct Local { reply_main_slot: AtomicU64 }
+static LOCAL: Local = Local { reply_main_slot:AtomicU64::new(0) };
+fn local()->&'static Local { &LOCAL }
+mod component_resume {
+    pub fn run_outer(_: *mut super::ExecNtHandler) { super::effect("outer"); }
+}
+mod executive_ingress {
+    use super::*;
+    pub(crate) use super::ReceiveScope;
+    pub enum ReceiveOutcome { Empty, Message(Received), RetainedFailure(()),
+        AutonomousContained, RetainedZwWaitReady(ReceiveScope), AutonomousRootRetained(()),
+        PageBusy(()), OuterBoundary(()) }
+    pub fn handles(_:u64)->bool{true}
+    pub unsafe fn receive_waiting(_:u64,_:bool,scope:ReceiveScope)->ReceiveOutcome{
+        *LAST_SCOPE.lock().unwrap()=Some(scope);
+        effect("physical-receive");
+        if *RETAINED_READY.lock().unwrap()
+            && matches!(scope,ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)
+                | ReceiveScope::QueuedFileEntryZwWait{..})
+        { ReceiveOutcome::RetainedZwWaitReady(scope) }
+        else{ReceiveOutcome::Message((7,8,9,10,11,12))}
+    }
+}
+fn settle(_: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit,
+    outcome:executive_ingress::ReceiveOutcome)->ControlFlow<Turn,Received>{
+    match outcome{
+        executive_ingress::ReceiveOutcome::Message(m)=>ControlFlow::Continue(m),
+        executive_ingress::ReceiveOutcome::RetainedZwWaitReady(_)=>ControlFlow::Break(Turn::Rescan),
+        _=>ControlFlow::Break(Turn::Exit),
+    }
+}
+unsafe fn page_busy_turn(_: &mut Ingress,_:&mut ExecNtHandler,_:&mut LoopExit,_:())->Turn{Turn::Exit}
+
 struct ExecNtHandler;
 #[derive(Default)]
 struct LoopExit { stop: u64, stop_ssn: u64, reason: Option<&'static [u8]> }
@@ -273,7 +320,7 @@ fn prepare(
             state.script = script.to_vec();
             state.effects.clear();
         }
-        let mut ingress = Ingress { parked_turns: ParkedTurns };
+        let mut ingress = Ingress::default();
         let mut exit = LoopExit::default();
         let flow = unsafe { prepare_receive(&mut ingress, &mut ExecNtHandler, &mut exit, reply) };
         assert!(state().script.is_empty(), "every scripted settlement ran");
@@ -297,7 +344,7 @@ fn proceeds(flow: &ControlFlow<Turn, (bool, ReceiveScope)>) -> bool { matches!(f
 #[test]
 fn owned_pagein_arms_its_shot_with_the_callback_still_parked() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
-    let mut ingress = Ingress { parked_turns: ParkedTurns };
+    let mut ingress = Ingress::default();
     let mut exit = LoopExit::default();
     for action in [Action::NeedsChild, Action::RetryRestore] {
         {
@@ -322,7 +369,7 @@ fn exact_nonqueued_file_entry_wait_receives_in_scoped_hold() {
     {
         let mut s=state();s.pagein=false;s.fence=false;s.turns=0;s.effects.clear();
     }
-    let mut ingress=Ingress{parked_turns:ParkedTurns};
+    let mut ingress=Ingress::default();
     let mut exit=LoopExit::default();
     *FILE_ENTRY_SCOPE.lock().unwrap()=Some(true);
     let ready=unsafe{prepare_receive(&mut ingress,&mut ExecNtHandler,&mut exit,false)};
@@ -337,7 +384,7 @@ fn stale_held_file_receipt_cannot_fall_through_ordinary_receive() {
     {
         let mut s=state();s.pagein=false;s.fence=false;s.turns=0;s.effects.clear();
     }
-    let mut ingress=Ingress{parked_turns:ParkedTurns};
+    let mut ingress=Ingress::default();
     let mut exit=LoopExit::default();
     *FILE_ENTRY_SCOPE.lock().unwrap()=Some(false);
     let ready=unsafe{prepare_receive(&mut ingress,&mut ExecNtHandler,&mut exit,false)};
@@ -345,6 +392,69 @@ fn stale_held_file_receipt_cannot_fall_through_ordinary_receive() {
     assert_eq!(ready,ControlFlow::Break(Turn::Exit),"a refused exact hold cannot authorize ordinary receive");
     assert_eq!(state().effects,["gate","file-entry-arm"]);
 }
+fn restored_case(file:Option<bool>,queued:Option<ReceiveScope>,ready:bool,child:bool)
+    -> (ControlFlow<Turn,()>,Option<ReceiveScope>,u64,Vec<&'static str>)
+{
+    let _guard=TEST_LOCK.lock().unwrap_or_else(|poison|poison.into_inner());
+    {
+        let mut s=state();
+        s.pagein=child;s.fence=queued.is_some();s.turns=usize::from(queued.is_some());
+        s.action=Action::InnerFilePending;s.script.clear();s.effects.clear();
+        if queued.is_some(){s.script.push((Action::InnerFilePending,ConnectPumpSettlement::Retained));}
+    }
+    *FILE_ENTRY_SCOPE.lock().unwrap()=file;
+    *QUEUED_ZW_SCOPE.lock().unwrap()=queued;
+    *RETAINED_READY.lock().unwrap()=ready;
+    *LAST_SCOPE.lock().unwrap()=None;
+    let mut lp=RestoreLoop::default();
+    let flow=unsafe{restored_receive(&mut lp,&mut ExecNtHandler)};
+    let scope=*LAST_SCOPE.lock().unwrap();
+    *FILE_ENTRY_SCOPE.lock().unwrap()=None;
+    *QUEUED_ZW_SCOPE.lock().unwrap()=None;
+    *RETAINED_READY.lock().unwrap()=false;
+    state().pagein=false;
+    let effects=state().effects.clone();
+    (flow,scope,lp.msg.badge,effects)
+}
+#[test]
+fn restored_outer_file_successor_keeps_exact_receipt(){
+    let (flow,scope,_,effects)=restored_case(Some(true),None,true,false);
+    assert_eq!(scope,Some(ReceiveScope::FileEntryZwWait(73)));
+    assert_eq!(flow,ControlFlow::Break(Turn::Rescan));
+    assert_eq!(effects,["outer","gate","file-entry-arm","physical-receive"]);
+}
+#[test]
+fn restored_outer_queued_child_keeps_exact_dual_scope(){
+    let expected=ReceiveScope::QueuedFileEntryZwWait{claim:9,file:73,queued:Some(74)};
+    let (flow,scope,_,effects)=restored_case(None,Some(expected),true,false);
+    assert_eq!(scope,Some(expected));
+    assert_eq!(flow,ControlFlow::Break(Turn::Rescan));
+    assert!(effects.contains(&"prepare-retained"));
+    assert!(!effects.contains(&"service-receive"));
+}
+#[test]
+fn restored_outer_refused_file_scope_must_not_receive(){
+    let (flow,scope,_,_)=restored_case(Some(false),None,true,false);
+    assert_eq!(scope,None);
+    assert_eq!(flow,ControlFlow::Break(Turn::Exit));
+}
+#[test]
+fn restored_outer_fresh_file_message_starts_new_maintenance(){
+    let (flow,scope,badge,_)=restored_case(Some(true),None,false,false);
+    assert_eq!(scope,Some(ReceiveScope::FileEntryZwWait(73)));
+    assert_eq!(badge,7);
+    assert_eq!(flow,ControlFlow::Break(Turn::Next),
+        "new File-owned event must consume its receipt at the next maintenance entry");
+}
+#[test]
+fn unresolved_receive_child_keeps_existing_isolated_boundary(){
+    let (flow,scope,badge,effects)=restored_case(Some(true),None,true,true);
+    assert_eq!(scope,Some(ReceiveScope::Isolated));
+    assert_eq!(badge,7);
+    assert_eq!(flow,ControlFlow::Continue(()));
+    assert_eq!(effects,["gate","physical-receive"]);
+}
+
 #[test]
 fn a_parkable_turn_parks_without_settling() {
     let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
