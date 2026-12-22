@@ -1203,6 +1203,58 @@ class VisualProofTests(unittest.TestCase):
                     self.assertFalse(prove_same_start_search_surface(
                         before, before_sha, fake).passed)
 
+    def test_saved_focus_neutral_left_edge_cursor_masks_only_one_anchor(self):
+        # KVM 51070244903 boot 1: a lagging neutral arrow covers (2,650),
+        # but the Start edit remains complete at the same shifted rectangle.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_search_left_edge_cursor_51070244903")
+        before_bytes = gzip.decompress((fixture / "start.ppm.gz").read_bytes())
+        after_bytes = gzip.decompress((fixture / "neutral.ppm.gz").read_bytes())
+        before_sha = "2f4dac88d96a7604758cea07706013ac7566b7eb0a5a7242749d79cfa8952144"
+        after_sha = "e394b06b4b116040b73257bfd8390f7119b20f496d0b4195e424476529d8809b"
+        self.assertEqual(hashlib.sha256(before_bytes).hexdigest(), before_sha)
+        self.assertEqual(hashlib.sha256(after_bytes).hexdigest(), after_sha)
+        rect = (12, 694, 239, 724)
+        for frame in (before_bytes, after_bytes):
+            self.assertEqual(ci_kvm_visual_proof.locate_start_search_edit(
+                1024, 768, frame.split(b"\n", 3)[3]), rect)
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "start.ppm"
+            after = Path(directory) / "neutral.ppm"
+            before.write_bytes(before_bytes)
+            after.write_bytes(after_bytes)
+            cursor = prove_cursor_position(before, after, (2, 650))
+            self.assertEqual(cursor.position, (0, 647))
+            self.assertEqual(cursor.footprint, (11, 20))
+            self.assertEqual(cursor.image_sha256, after_sha)
+            proof = prove_same_start_search_surface(before, before_sha, after)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.search_rect, rect)
+            self.assertEqual(proof.image_sha256, after_sha)
+            self.assertFalse(prove_same_start_search_surface(
+                before, "stale SHA", after).passed)
+
+            def changed(frame, point, color):
+                header = frame.split(b"\n", 3)
+                pixels = bytearray(header[3])
+                x, y = point
+                offset = (y * 1024 + x) * 3
+                pixels[offset:offset + 3] = bytes(color)
+                return b"\n".join(header[:3]) + b"\n" + pixels
+
+            for label, frame, point, color in (
+                ("fake-anchor", before_bytes, (2, 650), (190, 190, 190)),
+                ("other-anchor", after_bytes, (263, 690), (0, 0, 0)),
+                ("unrelated-menu-paint", after_bytes, (45, 500), (218, 0, 0)),
+                ("edit-changed", after_bytes, (180, 710), (218, 0, 0)),
+                ("click-covered", after_bytes, (95, 706), (218, 0, 0)),
+            ):
+                with self.subTest(label=label):
+                    candidate = Path(directory) / f"{label}.ppm"
+                    candidate.write_bytes(changed(frame, point, color))
+                    self.assertFalse(prove_same_start_search_surface(
+                        before, before_sha, candidate).passed)
+
     def test_query_repaint_keeps_border_mask_without_placeholder_ink(self):
         # Genuine boot 1 query frame from KVM 47657222346. The exact edit
         # rectangle is present, but query repaint lowers the old placeholder
