@@ -21,6 +21,9 @@ pub use async_commit::{AsyncSnapshotCommit, AsyncSnapshotCommitError, AsyncSnaps
 mod async_header_recheck;
 pub use async_header_recheck::{AsyncSnapshotHeaderRecheck, RecheckedPairedWalSnapshot};
 
+#[path = "snapshot_replay_capacity.rs"]
+mod replay_capacity;
+
 #[path = "snapshot_async_wal_anchor.rs"]
 mod async_wal_anchor;
 pub use async_wal_anchor::{AnchoredWalPublication, AsyncWalSnapshotAnchorUpdate};
@@ -201,6 +204,9 @@ pub struct VerifiedPairedWalSnapshot {
     store: SnapshotBlockStore,
     plans: [SlotReadPlan; 2],
     manifest: WalSnapshotManifest,
+    // Semantic measurements are independent of the exact physical header
+    // identity used for rechecks. Opaque raw payload proofs have no such size.
+    normalized_payload_lengths: [Option<usize>; 2],
 }
 
 impl VerifiedPairedWalSnapshot {
@@ -217,6 +223,51 @@ impl VerifiedPairedWalSnapshot {
 
     pub fn anchor(&self) -> WalSnapshotAnchor {
         self.manifest.anchor()
+    }
+
+    /// The replay base and normalized filesystem payload length for each
+    /// physical slot. A CRC-valid raw payload is not a normalized volume proof.
+    pub fn normalized_replay_bases(&self) -> [(u64, Option<usize>); 2] {
+        core::array::from_fn(|slot| (
+            self.plans[slot].wal.expect("paired WAL proof").base_serial,
+            self.normalized_payload_lengths[slot],
+        ))
+    }
+
+    /// Associate an exact source-serialized volume capture with the generation
+    /// whose payload passed its physical commit barriers. The opaque capture
+    /// proof establishes semantic provenance as well as the payload identity.
+    pub fn certify_canonical_volume_capture(
+        &mut self, generation: u64, capture: &crate::VolumeSnapshotCaptureProof,
+    ) -> Result<(), SnapshotBlockStoreError> {
+        let (slot, plan) = self.plans.iter().enumerate()
+            .find(|(_, plan)| plan.generation == generation)
+            .ok_or(SnapshotBlockStoreError::Corrupt)?;
+        if !capture.matches(plan.payload_len, plan.payload_crc) {
+            return Err(SnapshotBlockStoreError::Corrupt);
+        }
+        self.normalized_payload_lengths[slot] = Some(plan.payload_len);
+        Ok(())
+    }
+
+    /// Transfer measurements for exactly unchanged payloads after a synchronous
+    /// commit or anchor publication revalidates the same physical reserve.
+    pub fn retain_matching_normalized_slots(
+        &mut self, previous: &VerifiedPairedWalSnapshot,
+    ) -> Result<(), SnapshotBlockStoreError> {
+        if self.store != previous.store { return Err(SnapshotBlockStoreError::Corrupt); }
+        for slot in 0..2 {
+            let (current, old) = (self.plans[slot], previous.plans[slot]);
+            if current.generation == old.generation && current.payload_len == old.payload_len
+                && current.payload_crc == old.payload_crc
+                && current.payload_sectors == old.payload_sectors
+            {
+                if let Some(len) = previous.normalized_payload_lengths[slot] {
+                    self.normalized_payload_lengths[slot] = Some(len);
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -987,7 +1038,29 @@ impl SnapshotBlockStore {
             .ok_or(SnapshotBlockStoreError::Corrupt)?;
         let plans = [first, second];
         let manifest = Self::paired_manifest(plans)?;
-        Ok(VerifiedPairedWalSnapshot { store: *self, plans, manifest })
+        Ok(VerifiedPairedWalSnapshot { store: *self, plans, manifest,
+            normalized_payload_lengths: [None; 2] })
+    }
+
+    /// Mint a paired proof with normalized filesystem measurements. Decode one
+    /// slot at a time through the same streaming reader used by boot, which
+    /// validates the physical payload CRC as it goes. The decoded tree is dropped
+    /// before reading the companion.
+    pub fn verify_paired_volume_snapshot<D: SnapshotBlockDevice>(
+        &self, dev: &mut D,
+    ) -> Result<VerifiedPairedWalSnapshot, SnapshotBlockStoreError> {
+        let first = self.read_slot_plan(dev, 0)?.ok_or(SnapshotBlockStoreError::Corrupt)?;
+        let second = self.read_slot_plan(dev, 1)?.ok_or(SnapshotBlockStoreError::Corrupt)?;
+        let plans = [first, second];
+        let manifest = Self::paired_manifest(plans)?;
+        let mut normalized_payload_lengths = [None; 2];
+        for (slot, plan) in plans.into_iter().enumerate() {
+            let (_, _, size) = self.read_selected_streaming(dev, plan, |reader|
+                crate::FileSystem::normalized_snapshot_reader_len(reader))?;
+            normalized_payload_lengths[slot] = Some(size);
+        }
+        Ok(VerifiedPairedWalSnapshot { store: *self, plans, manifest,
+            normalized_payload_lengths })
     }
 
     /// Check exact slot headers under the proof's original exclusive reserve. Payload bytes

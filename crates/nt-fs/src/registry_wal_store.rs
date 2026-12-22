@@ -62,13 +62,84 @@ pub struct RegistryWalVerifiedPrefix {
     end_lba: u64,
 }
 
+/// Settled physical record boundary plus the ordered, conservative size of named hive
+/// appends that boot replay adds to a volume snapshot. Other record kinds do not have
+/// this replay-size proof; their last serial fences use of an older replay base.
+#[derive(Clone, Copy)]
+struct VerifiedWalRecordBoundary {
+    end_lba: u64,
+    named_replay_growth: u64,
+    last_unknown_serial: u64,
+}
+
+#[derive(Default)]
+pub(crate) struct VerifiedWalRecordBoundaries {
+    entries: Vec<VerifiedWalRecordBoundary>,
+}
+
+impl VerifiedWalRecordBoundaries {
+    /// Existing exact physical endpoint lookup used by snapshot anchor admission.
+    pub(crate) fn get(&self, index: usize) -> Option<&u64> {
+        self.entries.get(index).map(|boundary| &boundary.end_lba)
+    }
+
+    /// Reserve a boundary and compute its next cumulative values before physical entry.
+    /// Recovery uses the same calculation after verifying the committed payload.
+    fn prepare(&mut self, serial: u64, end_lba: u64, payload: &[u8])
+        -> Result<VerifiedWalRecordBoundary, RegistryWalError>
+    {
+        use crate::VolumeWalPayload;
+
+        let previous = self.entries.last();
+        let mut named_replay_growth = previous.map_or(0, |record| record.named_replay_growth);
+        let mut last_unknown_serial = previous.map_or(0, |record| record.last_unknown_serial);
+        match crate::decode_volume_wal_payload(payload) {
+            Ok(VolumeWalPayload::System(_)) => {
+                // Boot accumulates SYSTEM records separately, without appending them
+                // to a file in the restored volume snapshot.
+            }
+            Ok(VolumeWalPayload::HiveLog(record)) => {
+                // MemFs appends at most one serialized extent (kind and u64 length)
+                // on replay, matching its snapshot-capacity admission charge.
+                named_replay_growth = u64::try_from(record.record.len()).ok()
+                    .and_then(|bytes| bytes.checked_add(crate::fs::SNAP_EXTENT_HEADER_LEN as u64))
+                    .and_then(|bytes| named_replay_growth.checked_add(bytes))
+                    .ok_or(RegistryWalError::OutOfSpace)?;
+            }
+            _ => last_unknown_serial = serial,
+        }
+        self.entries.try_reserve(1).map_err(|_| RegistryWalError::OutOfMemory)?;
+        Ok(VerifiedWalRecordBoundary { end_lba, named_replay_growth, last_unknown_serial })
+    }
+
+    fn named_hive_replay_growth_after(&self, anchor: WalSnapshotAnchor, base_serial: u64)
+        -> Option<u64>
+    {
+        if base_serial > anchor.serial || usize::try_from(anchor.serial).ok()? != self.entries.len() {
+            return None;
+        }
+        let Some(last) = self.entries.last() else {
+            return (anchor.end_lba == 0).then_some(0);
+        };
+        if last.end_lba != anchor.end_lba || last.last_unknown_serial > base_serial {
+            return None;
+        }
+        let before = if base_serial == 0 {
+            0
+        } else {
+            self.entries.get(usize::try_from(base_serial - 1).ok()?)?.named_replay_growth
+        };
+        last.named_replay_growth.checked_sub(before)
+    }
+}
+
 /// Carries a verified committed prefix with the exact device that supplied it. Native
 /// recovery and publication pass this owner directly to the snapshot anchor update.
 #[must_use = "retain the verified WAL device until its anchor is published or recovery is resolved"]
 pub struct RegistryWalVerifiedDevice<D> {
     device: D,
     prefix: RegistryWalVerifiedPrefix,
-    record_end_lbas: Vec<u64>,
+    record_boundaries: VerifiedWalRecordBoundaries,
     newly_committed_payload: Option<Vec<u8>>,
 }
 
@@ -77,26 +148,33 @@ pub struct RegistryWalVerifiedDevice<D> {
 #[must_use = "bind this continuation to the same reserve and paired snapshot anchor"]
 pub struct RegistryWalContinuation {
     prefix: RegistryWalVerifiedPrefix,
-    record_end_lbas: Vec<u64>,
+    record_boundaries: VerifiedWalRecordBoundaries,
 }
 
 impl RegistryWalContinuation {
     pub fn anchor(&self) -> WalSnapshotAnchor { self.prefix.anchor() }
 
-    pub(crate) fn from_parts(prefix: RegistryWalVerifiedPrefix, record_end_lbas: Vec<u64>) -> Self {
-        Self { prefix, record_end_lbas }
+    /// Upper bound on named hive append growth beyond a verified replay base. None
+    /// means the prefix cannot prove the requested suffix's replay capacity.
+    pub(crate) fn named_hive_replay_growth_after(&self, base_serial: u64) -> Option<u64> {
+        self.record_boundaries.named_hive_replay_growth_after(self.anchor(), base_serial)
+    }
+
+    pub(crate) fn from_parts(prefix: RegistryWalVerifiedPrefix,
+        record_boundaries: VerifiedWalRecordBoundaries) -> Self {
+        Self { prefix, record_boundaries }
     }
 
     pub(crate) fn empty(incarnation: u64) -> Self {
         Self {
             prefix: RegistryWalVerifiedPrefix { incarnation, serial: 0, end_lba: 0 },
-            record_end_lbas: Vec::new(),
+            record_boundaries: VerifiedWalRecordBoundaries::default(),
         }
     }
 
     pub(crate) fn from_verified<D>(verified: RegistryWalVerifiedDevice<D>) -> (D, Self) {
-        let (device, prefix, record_end_lbas, _) = verified.into_parts();
-        (device, Self { prefix, record_end_lbas })
+        let (device, prefix, record_boundaries, _) = verified.into_parts();
+        (device, Self { prefix, record_boundaries })
     }
 }
 
@@ -106,21 +184,22 @@ impl<D> RegistryWalVerifiedDevice<D> {
 
     pub(crate) fn device_mut(&mut self) -> &mut D { &mut self.device }
 
-    pub(crate) fn into_parts(self) -> (D, RegistryWalVerifiedPrefix, Vec<u64>, Option<Vec<u8>>) {
-        (self.device, self.prefix, self.record_end_lbas, self.newly_committed_payload)
+    pub(crate) fn into_parts(self) -> (D, RegistryWalVerifiedPrefix,
+        VerifiedWalRecordBoundaries, Option<Vec<u8>>) {
+        (self.device, self.prefix, self.record_boundaries, self.newly_committed_payload)
     }
 
     pub(crate) fn from_parts(device: D, prefix: RegistryWalVerifiedPrefix,
-        record_end_lbas: Vec<u64>, newly_committed_payload: Option<Vec<u8>>) -> Self {
-        Self { device, prefix, record_end_lbas, newly_committed_payload }
+        record_boundaries: VerifiedWalRecordBoundaries, newly_committed_payload: Option<Vec<u8>>) -> Self {
+        Self { device, prefix, record_boundaries, newly_committed_payload }
     }
 }
 
 impl<D: SnapshotBlockDevice> RegistryWalVerifiedDevice<OwnedBoundedBlockRange<D>> {
     /// Move from the bounded WAL view to its full parent without releasing the exact lease.
     pub fn into_full_device(self) -> RegistryWalVerifiedDevice<D> {
-        let (device, prefix, record_end_lbas, newly_committed_payload) = self.into_parts();
-        RegistryWalVerifiedDevice::from_parts(device.into_device(), prefix, record_end_lbas,
+        let (device, prefix, record_boundaries, newly_committed_payload) = self.into_parts();
+        RegistryWalVerifiedDevice::from_parts(device.into_device(), prefix, record_boundaries,
             newly_committed_payload)
     }
 }
@@ -139,6 +218,7 @@ struct Pending {
     serial: u64,
     sectors: u64,
     payload: Vec<u8>,
+    boundary: VerifiedWalRecordBoundary,
 }
 
 #[derive(Clone, Copy)]
@@ -155,7 +235,7 @@ pub struct RegistryWal<D: SnapshotBlockDevice> {
     cursor: u64,
     next_serial: u64,
     records: Vec<RegistryWalRecord>,
-    record_end_lbas: Vec<u64>,
+    record_boundaries: VerifiedWalRecordBoundaries,
     pending: Option<Pending>,
     recovered_tail: Option<RecoveredTail>,
     state: RegistryWalState,
@@ -318,15 +398,15 @@ impl<D: SnapshotBlockDevice> RegistryWal<D> {
         let prefix = continuation.prefix;
         let serial_count = usize::try_from(prefix.serial).ok();
         let mut previous = 0u64;
-        let boundaries_valid = continuation.record_end_lbas.iter().all(|&end| {
-            let valid = end >= previous.saturating_add(3) && end <= count;
-            previous = end;
+        let boundaries_valid = continuation.record_boundaries.entries.iter().all(|boundary| {
+            let valid = boundary.end_lba >= previous.saturating_add(3) && boundary.end_lba <= count;
+            previous = boundary.end_lba;
             valid
         });
         let valid = size >= HEADER_BYTES && count >= 3
             && prefix.incarnation != 0
             && prefix.anchor() == anchored
-            && serial_count == Some(continuation.record_end_lbas.len())
+            && serial_count == Some(continuation.record_boundaries.entries.len())
             && boundaries_valid
             && previous == prefix.end_lba
             && prefix.serial.checked_add(1).is_some();
@@ -339,7 +419,7 @@ impl<D: SnapshotBlockDevice> RegistryWal<D> {
             cursor: prefix.end_lba,
             next_serial: prefix.serial + 1,
             records: Vec::new(),
-            record_end_lbas: continuation.record_end_lbas,
+            record_boundaries: continuation.record_boundaries,
             pending: None,
             recovered_tail: None,
             state: RegistryWalState::Ready,
@@ -382,7 +462,7 @@ impl<D: SnapshotBlockDevice> RegistryWal<D> {
         let mut cursor = 0u64;
         let mut serial = 1u64;
         let mut records = Vec::new();
-        let mut record_end_lbas = Vec::new();
+        let mut record_boundaries = VerifiedWalRecordBoundaries::default();
         let mut recovered_tail = None;
         let mut floor_verified = floor.is_some_and(|anchor| anchor.serial == 0);
         while cursor < device.sector_count() {
@@ -482,11 +562,9 @@ impl<D: SnapshotBlockDevice> RegistryWal<D> {
             records
                 .try_reserve(1)
                 .map_err(|_| RegistryWalError::OutOfMemory)?;
-            record_end_lbas
-                .try_reserve(1)
-                .map_err(|_| RegistryWalError::OutOfMemory)?;
+            let boundary = record_boundaries.prepare(serial, marker_lba + 1, &payload)?;
             records.push(RegistryWalRecord { serial, payload });
-            record_end_lbas.push(marker_lba + 1);
+            record_boundaries.entries.push(boundary);
             serial = serial
                 .checked_add(1)
                 .ok_or(RegistryWalError::GenerationExhausted)?;
@@ -511,7 +589,7 @@ impl<D: SnapshotBlockDevice> RegistryWal<D> {
             cursor,
             next_serial: serial,
             records,
-            record_end_lbas,
+            record_boundaries,
             pending: None,
             recovered_tail,
             state: if recovered_tail.is_some() {
@@ -590,7 +668,7 @@ impl<D: SnapshotBlockDevice> RegistryWal<D> {
             return Some(0);
         }
         let index = usize::try_from(serial.checked_sub(1)?).ok()?;
-        self.record_end_lbas.get(index).copied()
+        self.record_boundaries.get(index).copied()
     }
 
     /// Discard a verified but unmarked tail after reboot. This may write after recovery,
@@ -657,13 +735,11 @@ impl<D: SnapshotBlockDevice> RegistryWal<D> {
             self.records
                 .try_reserve(1)
                 .map_err(|_| RegistryWalError::OutOfMemory)?;
-            self.record_end_lbas
-                .try_reserve(1)
-                .map_err(|_| RegistryWalError::OutOfMemory)?;
-            Ok(count)
+            let boundary = self.record_boundaries.prepare(self.next_serial, end, &payload)?;
+            Ok((count, boundary))
         })();
-        let count = match admission {
-            Ok(count) => count,
+        let (count, boundary) = match admission {
+            Ok(parts) => parts,
             Err(error) => return Err((error, payload)),
         };
         self.newly_committed_serial = None;
@@ -671,6 +747,7 @@ impl<D: SnapshotBlockDevice> RegistryWal<D> {
             serial: self.next_serial,
             sectors: count,
             payload,
+            boundary,
         });
         self.state = RegistryWalState::PendingPrepare;
         Ok(())
@@ -793,7 +870,7 @@ impl<D: SnapshotBlockDevice> RegistryWal<D> {
             serial: pending.serial,
             payload: pending.payload,
         });
-        self.record_end_lbas.push(marker_lba + 1);
+        self.record_boundaries.entries.push(pending.boundary);
         self.next_serial += 1;
         self.cursor = marker_lba + 1;
         self.state = RegistryWalState::Ready;
@@ -850,7 +927,7 @@ impl<D: SnapshotBlockDevice> RegistryWal<D> {
         Ok(RegistryWalVerifiedDevice::from_parts(
             self.device.take().expect("retained WAL device"),
             prefix,
-            core::mem::take(&mut self.record_end_lbas),
+            core::mem::take(&mut self.record_boundaries),
             newly_committed_payload,
         ))
     }

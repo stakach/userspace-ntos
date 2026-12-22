@@ -718,7 +718,15 @@ impl<P: AsRef<[u8]>> AsyncSnapshotCommit<P> {
         let plans = if self.target_slot == 0 { [published, unchanged] }
             else { [unchanged, published] };
         let Ok(manifest) = SnapshotBlockStore::paired_manifest(plans) else { return Err(self); };
-        let proof = VerifiedPairedWalSnapshot { store: self.store, plans, manifest };
+        let mut normalized_payload_lengths = [None; 2];
+        if let Some(initial) = self.initial_proof.as_ref() {
+            // Only the unchanged slot keeps its semantic measurement. The
+            // newly published opaque payload requires a source capture proof
+            // or actual normalization before it can authorize replay capacity.
+            normalized_payload_lengths[other as usize] = initial.normalized_payload_lengths[other as usize];
+        }
+        let proof = VerifiedPairedWalSnapshot { store: self.store, plans, manifest,
+            normalized_payload_lengths };
         Ok((self.payload, self.generation, proof))
     }
 

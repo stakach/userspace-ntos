@@ -102,7 +102,7 @@ const MEMFS_SNAPSHOT_VERSION: u16 = 7;
 const MEMFS_SNAPSHOT_HEADER_LEN: usize = 32;
 const SNAP_SHORT_NAME_STORAGE_LEN: usize = 1 + MAX_SHORT_NAME * 2;
 const SNAP_RECORD_FIXED_LEN: usize = 77 + SNAP_SHORT_NAME_STORAGE_LEN;
-const SNAP_EXTENT_HEADER_LEN: usize = 1 + 8;
+pub(crate) const SNAP_EXTENT_HEADER_LEN: usize = 1 + 8;
 const MEMFS_ALLOCATION_UNIT: u64 = 0x1000;
 const SNAP_REC_DIR: u8 = 1;
 const SNAP_REC_FILE: u8 = 2;
@@ -4204,6 +4204,19 @@ pub struct FileSystem {
     create_fail_at: Option<usize>,
 }
 
+/// Evidence that the exact payload came from the current volume serializer and
+/// passed the mounted snapshot budget's size reconciliation.
+pub struct VolumeSnapshotCaptureProof {
+    payload_len: usize,
+    payload_crc: u32,
+}
+
+impl VolumeSnapshotCaptureProof {
+    pub(crate) fn matches(&self, payload_len: usize, payload_crc: u32) -> bool {
+        self.payload_len == payload_len && self.payload_crc == payload_crc
+    }
+}
+
 /// The result of `ZwCreateFile`: `(status, handle, information)` (spec §8.1).
 pub struct CreateResult {
     pub status: u32,
@@ -4367,7 +4380,7 @@ impl FileSystem {
         if self.snapshot_budget.is_none() || bytes == 0 { return Ok(None); }
         let old = self.volume.live_file_data_encoded_len(id)
             .map_err(|_| STATUS_DATA_ERROR)?;
-        let next = old.checked_add(9).and_then(|n| n.checked_add(bytes))
+        let next = old.checked_add(SNAP_EXTENT_HEADER_LEN).and_then(|n| n.checked_add(bytes))
             .ok_or(STATUS_DATA_ERROR)?;
         self.project_snapshot_data_cost(id, next)
     }
@@ -4652,9 +4665,20 @@ impl FileSystem {
     pub fn export_volume_snapshot_into(
         &self,
         out: &mut Vec<u8>,
-    ) -> Result<(), MemFsSnapshotError> {
+    ) -> Result<VolumeSnapshotCaptureProof, MemFsSnapshotError> {
         self.volume.write_snapshot_into(out)?;
-        self.check_snapshot_capture_len(out.len())
+        self.check_snapshot_capture_len(out.len())?;
+        // The serializer has already calculated the inner payload CRC. Combine
+        // it with the fixed header, as the streaming store writer does, without
+        // another pass over the complete filesystem image.
+        let header = &out[..MEMFS_SNAPSHOT_HEADER_LEN];
+        let payload_len = u64::try_from(out.len() - MEMFS_SNAPSHOT_HEADER_LEN)
+            .map_err(|_| MemFsSnapshotError::InvalidRecord)?;
+        let payload_crc = u32::from_le_bytes(header[24..28].try_into().unwrap());
+        Ok(VolumeSnapshotCaptureProof {
+            payload_len: out.len(),
+            payload_crc: crc32c_combine(crc32c(header), payload_crc, payload_len),
+        })
     }
 
     /// Reconcile the exact serialized result before a checkpoint may start physical I/O.
@@ -4768,6 +4792,15 @@ impl FileSystem {
     /// standard v0.1 mount manager.
     pub fn from_volume_snapshot(bytes: &[u8]) -> Result<Self, MemFsSnapshotError> {
         Ok(Self::new(MemFs::from_snapshot(bytes)?))
+    }
+
+    /// Measure the decoded tree, including all normalization of historical
+    /// records and names, using the same streaming decoder as boot recovery.
+    pub(crate) fn normalized_snapshot_reader_len<S: SnapshotPayloadReader>(
+        source: &mut S,
+    ) -> Result<usize, SnapshotBlockStoreError> {
+        let volume = MemFs::from_snapshot_reader(source)?;
+        volume.snapshot_encoded_len().map_err(snapshot_error_to_store_error)
     }
 
     pub fn mounts_mut(&mut self) -> &mut MountManager {
