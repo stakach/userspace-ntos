@@ -5,6 +5,12 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
 cd "$ROOT"
 
+THREAD_REGISTRATION_ONLY=0
+if [ "${1:-}" = --thread-registration ]; then
+  THREAD_REGISTRATION_ONLY=1
+  shift
+fi
+
 BOOT_TIMEOUT_SECONDS="${BOOT_TIMEOUT_SECONDS:-180}"
 if ! [[ "$BOOT_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] \
    || [ "$BOOT_TIMEOUT_SECONDS" -lt 1 ] \
@@ -21,6 +27,28 @@ mkdir -p .tmp
 RUN_LOG="${RUN_LOG:-$ROOT/.tmp/mup-provider-kernel-only-$(date +%Y%m%d-%H%M%S).log}"
 : > "$RUN_LOG"
 echo "Native Mup provider log: $RUN_LOG"
+COMPLETION_FILE="$RUN_LOG"
+COMPLETION_TEXT='[section-read-verified]'
+COMPLETION_GRACE=15
+if [ "$THREAD_REGISTRATION_ONLY" = 1 ]; then
+  # Only the exact focused verifier can publish this private readiness marker.
+  # The default Mup gate still waits for the section-read proof below.
+  FOCUSED_READY=$(mktemp "$ROOT/.tmp/mup-thread-registration-ready.XXXXXX")
+  python3 tests/native/mup_provider/verify_log.py --verify-log "$RUN_LOG" \
+    --thread-registration --await-ready-file "$FOCUSED_READY" &
+  FOCUSED_OBSERVER=$!
+  cleanup_focused_observer() {
+    if jobs -pr | grep -Fxq "$FOCUSED_OBSERVER"; then
+      kill "$FOCUSED_OBSERVER" 2>/dev/null || true
+    fi
+    wait "$FOCUSED_OBSERVER" 2>/dev/null || true
+    rm -f -- "$FOCUSED_READY"
+  }
+  trap cleanup_focused_observer EXIT
+  COMPLETION_FILE="$FOCUSED_READY"
+  COMPLETION_TEXT='thread-registration-ready'
+  COMPLETION_GRACE=0
+fi
 set +e
 python3 scripts/run_with_timeout.py \
   --seconds "$BOOT_TIMEOUT_SECONDS" \
@@ -29,9 +57,9 @@ python3 scripts/run_with_timeout.py \
   --failure-text '[provider-bugcheck] terminal' \
   --failure-text '[mup-provider-gate] terminal service-loop failure' \
   --failure-text '[read-forward-fail]' \
-  --completion-file "$RUN_LOG" \
-  --completion-text '[section-read-verified]' \
-  --completion-grace-seconds 15 \
+  --completion-file "$COMPLETION_FILE" \
+  --completion-text "$COMPLETION_TEXT" \
+  --completion-grace-seconds "$COMPLETION_GRACE" \
   -- ./scripts/run_specs.sh "$@" 2>&1 | tee -a "$RUN_LOG"
 rc=${PIPESTATUS[0]}
 set -e
@@ -39,6 +67,11 @@ set -e
 if [ "$rc" != 0 ] && [ "$rc" != 3 ]; then
   echo "Mup provider boot did not complete (runner status $rc): $RUN_LOG" >&2
   exit 1
+fi
+if [ "$THREAD_REGISTRATION_ONLY" = 1 ]; then
+  python3 tests/native/mup_provider/verify_log.py --verify-log "$RUN_LOG" --thread-registration
+  echo "Focused kernel-only system thread wait/close and Mup registration verified: $RUN_LOG"
+  exit 0
 fi
 # An accepted MUP query requires completed provider registration and a non-null security
 # context. The final probe counters certify the complete query, not just an intermediate trace.

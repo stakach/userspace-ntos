@@ -826,10 +826,13 @@ static void __stdcall RegistrationWorker(void *context)
     }
     if (NT_SUCCESS(status)) status = iosb.Status;
     MupProviderEvidence.registration_status = (uint32_t)status;
-    DbgPrint("[mup-provider-register] status=0x%08x device=%u open=%u sent=%u\n",
+    DbgPrint("\n[mup-provider-register] status=0x%08x device=%u open=%u sent=%u\n",
              (uint32_t)status, MupProviderEvidence.device_created,
              MupProviderEvidence.mup_opened,
              MupProviderEvidence.registration_sent);
+    DbgPrint("\n[mup-registration-proof] handle=0x%08x%08x status=0x%08x iosb=0x%08x\n",
+             (uint32_t)((uintptr_t)MupRegistrationHandle >> 32),
+             (uint32_t)(uintptr_t)MupRegistrationHandle, (uint32_t)status, (uint32_t)iosb.Status);
     if (NT_SUCCESS(status)) {
         UNICODE_STRING probe_name = {
             (uint16_t)(sizeof(ProbeName) - sizeof(WCHAR)),

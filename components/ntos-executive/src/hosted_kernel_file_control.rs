@@ -41,6 +41,8 @@ struct FileWork {
     copied: usize,
     cancelled_after_entry: bool,
     reply_entered: bool,
+    #[cfg(feature = "mup-provider-kernel-only")]
+    fixture_registration_handle: Option<u64>,
 }
 
 static mut WORK: Vec<Option<FileWork>> = Vec::new();
@@ -172,6 +174,13 @@ pub(crate) unsafe fn submit(
             return Some(STATUS_INSUFFICIENT_RESOURCES);
         }
     };
+    #[cfg(feature = "mup-provider-kernel-only")]
+    let fixture_registration_handle = {
+        static RECEIPTS: AtomicU64 = AtomicU64::new(0);
+        // FSCTL_MUP_REGISTER_PROVIDER: CTL_CODE(0x10, 1, METHOD_BUFFERED, FILE_ANY_ACCESS).
+        (code == 0x0010_0004 && RECEIPTS.fetch_add(1, Ordering::Relaxed) < 8)
+            .then_some(handle)
+    };
     let work = FileWork {
         route, dispatch, reply, token, caller, actor, file, instance,
         domain: nt_io_manager::HostedTransportIdentity {
@@ -182,6 +191,8 @@ pub(crate) unsafe fn submit(
         component_packet, packet_length, control_code: code, input, output,
         entered: false, pending_irp: None, terminal: None, copied: 0,
         cancelled_after_entry: false, reply_entered: false,
+        #[cfg(feature = "mup-provider-kernel-only")]
+        fixture_registration_handle,
     };
     let index = if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
@@ -196,6 +207,13 @@ pub(crate) unsafe fn submit(
         crate::service_sec_image::with_provider_process_manager(|pm| work.actor.release(pm))
             .expect("unparked FSCTL actor");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    #[cfg(feature = "mup-provider-kernel-only")]
+    if let Some(handle) = fixture_registration_handle {
+        crate::serial_records::print_exact_line(format_args!(
+            "[native-mup-registration-park] handle=0x{handle:016x} code=0x{code:08x} file={file_id} token={token} route={} epoch={} reply={reply}",
+            route.badge(), dispatch.epoch(),
+        ));
     }
     None
 }
@@ -246,6 +264,18 @@ impl FileWork {
                 self.route, self.dispatch, self.reply, self.token,
             ).expect("hosted FSCTL Reply retirement");
             self.release(handler);
+            #[cfg(feature = "mup-provider-kernel-only")]
+            if let (Some(handle), Some((status, information))) =
+                (self.fixture_registration_handle, self.terminal)
+            {
+                // The exact returned Reply and any pending backend IRP have
+                // both acknowledged; the semantic owner has been retired.
+                crate::serial_records::print_exact_line(format_args!(
+                    "[native-mup-registration-ack] handle=0x{handle:016x} code=0x{:08x} file={} token={} route={} epoch={} reply={} status=0x{status:08x} info={information}",
+                    self.control_code, self.file.file_id(), self.token,
+                    self.route.badge(), self.dispatch.epoch(), self.reply,
+                ));
+            }
             return true;
         }
         if !self.entered {

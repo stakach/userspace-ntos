@@ -921,7 +921,7 @@ static void __stdcall ThreadWaitChild(void *context)
     (void)context;
     NTSTATUS status = KeWaitForSingleObject(ThreadWaitEvent, 0, 0, 0, NULL);
     HANDLE handle = __atomic_load_n(&ThreadWaitHandle, __ATOMIC_ACQUIRE);
-    DbgPrint("[thread-wait-child] handle=0x%08x%08x event=0x%08x\n",
+    DbgPrint("\n[thread-wait-child] handle=0x%08x%08x event=0x%08x\n",
              (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
              (uint32_t)status);
     PsTerminateSystemThread(status);
@@ -935,7 +935,7 @@ static NTSTATUS CheckThreadWaitAndClose(void)
     int64_t finite_wait = -1000000; /* 100 ms; the child remains event-held. */
     NTSTATUS poll = ZwWaitForSingleObject(handle, 0, &zero);
     NTSTATUS timeout = ZwWaitForSingleObject(handle, 0, &finite_wait);
-    DbgPrint("[thread-wait-probe] handle=0x%08x%08x poll=0x%08x timeout=0x%08x\n",
+    DbgPrint("\n[thread-wait-probe] handle=0x%08x%08x poll=0x%08x timeout=0x%08x\n",
              (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
              (uint32_t)poll, (uint32_t)timeout);
 
@@ -944,7 +944,7 @@ static NTSTATUS CheckThreadWaitAndClose(void)
     int64_t join_limit = -100000000; /* 10 seconds, bounded. */
     NTSTATUS joined = ZwWaitForSingleObject(handle, 0, &join_limit);
     NTSTATUS signaled = ZwWaitForSingleObject(handle, 0, &zero);
-    DbgPrint("[thread-wait-joined] handle=0x%08x%08x wait=0x%08x poll=0x%08x\n",
+    DbgPrint("\n[thread-wait-joined] handle=0x%08x%08x wait=0x%08x poll=0x%08x\n",
              (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
              (uint32_t)joined, (uint32_t)signaled);
 
@@ -953,7 +953,7 @@ static NTSTATUS CheckThreadWaitAndClose(void)
         __atomic_store_n(&ThreadWaitHandle, NULL, __ATOMIC_RELEASE);
     /* The shared System handle slot can be reused by another provider as
      * soon as ZwClose returns. The root records the exact removed Thread. */
-    DbgPrint("[thread-wait-closed] handle=0x%08x%08x close=0x%08x\n",
+    DbgPrint("\n[thread-wait-closed] handle=0x%08x%08x close=0x%08x\n",
              (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
              (uint32_t)close);
     return poll == STATUS_TIMEOUT && timeout == STATUS_TIMEOUT && previous == 0 &&
