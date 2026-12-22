@@ -137,6 +137,14 @@ pub(super) fn take_deferred_start_wake(turns: &ParkedTurns) -> bool {
     !local().parked_turns.add_device_exclusive() && turns.publisher.take_start_deferred()
 }
 
+/// One prepared receive belongs to this exact File entry parent. Fence the
+/// receipt before an uncertain physical notification ACK can enter.
+#[derive(Clone, Copy)]
+enum FileEntryReceiveState {
+    Armed(crate::driver_launch::GenericFileEntryWaitSelector),
+    Fenced(crate::driver_launch::GenericFileEntryWaitSelector),
+}
+
 /// The root's parked turns. Every change to a turn, its wake record or a fence goes through
 /// here.
 pub(super) struct ParkedTurns {
@@ -145,6 +153,7 @@ pub(super) struct ParkedTurns {
     add_device: Option<RootAddDeviceOwner>,
     /// Newest last. Each turn is one queue claim's exact physical parent.
     queued_callbacks: Vec<QueuedCallbackSelector>,
+    file_entry_receive: Option<FileEntryReceiveState>,
     wake: nt_driver_start::ParkedTurnWake,
     /// The last parked receive polled and found nothing: the next turn is a selection pass
     /// with no message.
@@ -163,11 +172,84 @@ impl ParkedTurns {
             publisher,
             add_device: None,
             queued_callbacks: Vec::new(),
+            file_entry_receive: None,
             wake: nt_driver_start::ParkedTurnWake::new(),
             rescan: false,
             wakes: 0,
             due_owners: nt_driver_start::DueOwnerGuard::new(),
         }
+    }
+
+    pub(super) fn file_entry_receive_pending(&self) -> bool {
+        self.file_entry_receive.is_some()
+    }
+
+    pub(super) fn file_entry_receive_token(&self) -> Option<u64> {
+        match self.file_entry_receive {
+            Some(FileEntryReceiveState::Armed(selector)) => Some(selector.token()),
+            _ => None,
+        }
+    }
+
+    pub(super) unsafe fn queued_zw_wait_receive_scope(&self)
+        -> Result<Option<crate::executive_ingress::ReceiveScope>, ()>
+    {
+        if self.add_device.is_some() { return Ok(None); }
+        let Some(selector) = self.queued_callback_top() else { return Ok(None); };
+        crate::driver_launch::queued_zw_wait_receive_scope(selector)
+    }
+
+    /// A no-message readiness result keeps the same root owner; the normal
+    /// selection pass still owns all Reply reconciliation/restore effects.
+    pub(super) unsafe fn retained_zw_wait_receipt_exact(
+        &self, scope: crate::executive_ingress::ReceiveScope,
+    ) -> bool {
+        use crate::executive_ingress::ReceiveScope;
+        use crate::driver_launch::GenericFileEntryReceiveScope as Scope;
+        match scope {
+            ReceiveScope::FileEntryZwWait(token) =>
+                self.add_device.is_none() && self.queued_callbacks.is_empty()
+                    && matches!(self.file_entry_receive,
+                        Some(FileEntryReceiveState::Armed(selector))
+                            if selector.token() == token
+                                && crate::driver_launch::generic_file_entry_receive_scope()
+                                    == Scope::Exact(selector)),
+            ReceiveScope::QueuedZwWait(_) | ReceiveScope::QueuedFileEntryZwWait { .. } =>
+                self.file_entry_receive.is_none() && self.queued_zw_wait_receive_scope() == Ok(Some(scope)),
+            _ => false,
+        }
+    }
+
+    /// Consume one received event against the exact File-owned receipt. A
+    /// changed owner, or a failed physical ACK, keeps an explicit fence; a
+    /// later invocation cannot mistake it for a new unconsumed notification.
+    pub(super) unsafe fn consume_file_entry_receive_event(
+        &mut self, badge: u64, rescan: bool,
+    ) -> Result<Option<bool>, nt_status::NtStatus> {
+        use crate::driver_launch::GenericFileEntryReceiveScope as Scope;
+        let Some(receipt) = self.file_entry_receive else { return Ok(None); };
+        let FileEntryReceiveState::Armed(selector) = receipt else {
+            return Err(nt_status::NtStatus::DEVICE_BUSY);
+        };
+        if self.add_device.is_some() || !self.queued_callbacks.is_empty()
+            || crate::driver_launch::generic_file_entry_receive_scope() != Scope::Exact(selector)
+        {
+            self.file_entry_receive = Some(FileEntryReceiveState::Fenced(selector));
+            return Err(nt_status::NtStatus::DEVICE_BUSY);
+        }
+        let notification = !rescan &&
+            (badge_has_delay_timer(badge) || hosted_irq_lines_from_badge(badge) != 0);
+        if notification {
+            self.file_entry_receive = Some(FileEntryReceiveState::Fenced(selector));
+            ack_parked_file_entry_notification(badge)?;
+            // IRQ handling may have changed a physical owner. Do not turn a
+            // consumed notification into permission for a foreign File receive.
+            if crate::driver_launch::generic_file_entry_receive_scope() != Scope::Exact(selector) {
+                return Err(nt_status::NtStatus::DEVICE_BUSY);
+            }
+        }
+        self.file_entry_receive = None;
+        Ok(Some(notification))
     }
 
     /// The pass parks its turn here: what it decided is current as of the epochs now. Its own
@@ -329,6 +411,31 @@ pub(super) unsafe fn prepare_parked_retained_receive(
         return false;
     }
     arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners))
+}
+
+/// A nonqueued Hook File with an exact retained Zw wait owns this receive
+/// boundary. Keep that owner even after the child's Reply is ACKed, when no
+/// Parked-only timer remains. A candidate with unproved custody fences ingress.
+pub(super) unsafe fn prepare_parked_file_entry_receive(
+    current: &mut ParkedTurns,
+    handler: &ExecNtHandler,
+) -> Option<bool> {
+    use crate::driver_launch::GenericFileEntryReceiveScope as Scope;
+    if current.file_entry_receive.is_some() { return Some(false); }
+    if current.add_device.is_some() || !current.queued_callbacks.is_empty() {
+        return None;
+    }
+    let selector = match crate::driver_launch::generic_file_entry_receive_scope() {
+        Scope::Absent => return None,
+        Scope::Fenced => return Some(false),
+        Scope::Exact(selector) => selector,
+    };
+    current.file_entry_receive = Some(FileEntryReceiveState::Armed(selector));
+    let prepared = arm_root_receive(handler, ReceiveArm::FileEntry(&mut current.due_owners));
+    if !prepared {
+        current.file_entry_receive = Some(FileEntryReceiveState::Fenced(selector));
+    }
+    Some(prepared)
 }
 
 /// A queue claim owns its root turn across every Reply its resumed parent refreshes. Follow

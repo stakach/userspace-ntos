@@ -156,7 +156,7 @@ fn root_receive_uses_the_native_mounted_deadline() {
     assert!(owners.contains("driver_launch::mounted_native_block_timer_deadline(now.monotonic_100ns)"));
     assert!(owners.contains("driver_launch::system_wal_batch_timer_deadline(now.monotonic_100ns)"));
     let receive = source_block(receive, "pub(super) unsafe fn arm_root_receive(");
-    assert!(receive.contains("ReceiveArm::Parked") && receive.contains("root_polled_owners(handler, now)"));
+    assert!(receive.contains("ReceiveArm::Parked") && receive.contains("root_polled_owners(handler, now,"));
 }
 
 const SUPPORT: &str = r#"

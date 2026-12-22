@@ -242,8 +242,9 @@ fn trace_retained_root_restore(owner: &EntryFileWait, ticket: Ticket, physical: 
 const ROW_SUPPORT: &str = r#"
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Flight { Dispatch, PumpSuspended }
+enum Payload { PumpSuspended(()) }
 struct Authority { instance: usize }
-struct Row { id: u64, irp_id: Option<IrpId>, flight: Flight, payload: Option<()>,
+struct Row { id: u64, irp_id: Option<IrpId>, flight: Flight, payload: Option<Payload>,
     authorities: Vec<Authority>, caller: u64, live: bool }
 impl Row { fn live_route(&self) -> bool { self.live } }
 static mut ROWS: Vec<Row> = Vec::new();
@@ -258,7 +259,7 @@ pub(super) fn invalidate(case: u8) { unsafe {
         0 => row.id += 1,
         1 => row.irp_id = Some(IrpId(IRP.0 + 1)),
         2 => row.flight = Flight::PumpSuspended,
-        3 => row.payload = Some(()),
+        3 => row.payload = Some(Payload::PumpSuspended(())),
         4 => row.authorities[0].instance += 1,
         5 => row.live = false,
         _ => unreachable!(),

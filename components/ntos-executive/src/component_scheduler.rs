@@ -681,6 +681,105 @@ impl HostedPumpRestore {
         })
     }
 
+    /// The exact still-Parked service wait whose saved receive this continuation owns.
+    /// This is a selector only: its owning row and the retained service owner must each
+    /// authenticate the same wait again before any Reply.
+    pub(super) unsafe fn parked_service_wait_for_owner(&self)
+        -> Option<crate::win32k_glue::ServiceWaitYield>
+    {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let (entered, wait) = match self {
+            Self::ParkedDispatchWait(pending) => (&pending.entered, pending.wait),
+            Self::NestedAcknowledgedWait(pending) if pending.retryable =>
+                (&pending.entered, pending.wait),
+            _ => return None,
+        };
+        let physical = self.child_work_identity()?;
+        if (physical.route, physical.dispatch, physical.reply_cap)
+            != (wait.route, wait.dispatch, wait.reply)
+            || runtime::channel_route(&entered.channel).ok() != Some(Some(wait.route))
+            || runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+                != Some((wait.reply, wait.token))
+        {
+            return None;
+        }
+        Some(wait)
+    }
+
+    /// The exact service receive half remains owned after Reply entry or ACK.
+    /// This witness only permits selection of the retained semantic owner.
+    pub(super) unsafe fn retained_service_wait_for_owner(&self)
+        -> Option<crate::win32k_glue::ServiceWaitYield>
+    {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let (entered, wait) = match self {
+            Self::ParkedDispatchWait(pending) => (&pending.entered, pending.wait),
+            Self::NestedAcknowledgedWait(pending) if pending.retryable =>
+                (&pending.entered, pending.wait),
+            _ => return None,
+        };
+        let physical = self.child_work_identity()?;
+        if (physical.route, physical.dispatch, physical.reply_cap)
+            != (wait.route, wait.dispatch, wait.reply)
+            || runtime::channel_route(&entered.channel).ok() != Some(Some(wait.route))
+            || runtime::retained_service_wait_current_exact(
+                wait.route, wait.dispatch, wait.reply, wait.token).ok() != Some(true)
+        {
+            return None;
+        }
+        Some(wait)
+    }
+
+    /// A candidate for matching a local Zw WaitWork row. This does not prove
+    /// the copied wait still owns the child or its entry parent.
+    pub(super) fn entry_file_wait_candidate(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {
+        let Self::NestedAcknowledgedWait(pending) = self else { return None; };
+        pending.entered.channel.caps.entry_file_wait?;
+        pending.entered.parent.as_ref()?;
+        Some(pending.wait)
+    }
+
+    /// Exact retained entry-parent custody, including after Reply entry or ACK.
+    /// Unlike the parked-only selector, this can only retain a root receive.
+    pub(super) unsafe fn retained_entry_file_service_wait(&self)
+        -> Option<(super::hosted_file_owners::EntryFileWaitOwner,
+            crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+            u64, crate::win32k_glue::ServiceWaitYield)>
+    {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let Self::NestedAcknowledgedWait(pending) = self else { return None; };
+        if !pending.retryable { return None; }
+        let entered = &pending.entered;
+        let wait = pending.wait;
+        let physical = self.child_work_identity()?;
+        if !entered.channel.caps.nested_acknowledged_wait_yield
+            || (physical.route, physical.dispatch, physical.reply_cap)
+                != (wait.route, wait.dispatch, wait.reply)
+            || runtime::channel_route(&entered.channel).ok() != Some(Some(wait.route))
+        {
+            return None;
+        }
+        let parent = entered.parent.as_ref()?;
+        let owner = entered.channel.caps.entry_file_wait?.retained_child_owner(parent, wait)?;
+        let ticket = parent.ticket();
+        let parent_reply = runtime::nested::entry_file_parent_reply(ticket)?;
+        Some((owner, ticket, parent_reply, wait))
+    }
+
+    /// The retained logical File entry parent and exact parked child wait.
+    /// A generic physical wait does not carry this sealed File owner.
+    pub(super) unsafe fn parked_entry_file_service_wait(&self)
+        -> Option<(super::hosted_file_owners::EntryFileWaitOwner, crate::win32k_glue::ServiceWaitYield)>
+    {
+        let Self::NestedAcknowledgedWait(pending) = self else { return None; };
+        let wait = self.parked_service_wait_for_owner()?;
+        let entered = &pending.entered;
+        if !entered.channel.caps.nested_acknowledged_wait_yield { return None; }
+        let owner = entered.channel.caps.entry_file_wait?
+            .parked_child_owner(entered.parent.as_ref()?, wait)?;
+        Some((owner, wait))
+    }
+
     /// Observe the exact already-entered scheduler restore retained by this physical owner.
     /// An autonomous ServiceAwait names its independent chain; other service tails keep their
     /// existing settlement path. This witness performs no retry.

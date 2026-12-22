@@ -92,7 +92,7 @@ fn held_parent_skips_provider_maintenance_before_exact_restore() {
     let before_restore = section(MAINTENANCE,
         "// The claimed Receive Parent must restore before any other root work",
         "if let Some(boundary) = lp.ingress.receive_boundary.take()");
-    assert!(before_restore.contains("if lp.ingress.receive_boundary.is_none() {"),
+    assert!(before_restore.contains("if lp.ingress.receive_boundary.is_none() && file_entry_event.is_none() {"),
         "root restores, alias retries, spawn redrives, and process teardown must all wait for the claimed Parent");
     assert!(before_restore.contains("drain_root_restores()"));
     assert!(before_restore.contains("hosted_spawn_uncertainty::redrive"));

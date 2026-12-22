@@ -82,7 +82,9 @@ fn the_childs_reply_is_quarantined_before_its_settlement() {
         "crate::root_reply_park::quarantine_current_hosted_reply()",
         "runtime::quarantine_unacknowledged_receive_child(reply_cptr)",
         "[receive-child-quarantine] reply=",
-        "return receive_waiting(0, blocking, ReceiveScope::Isolated);",
+        "let retry_scope = match scope",
+        "_ => ReceiveScope::Isolated,",
+        "return receive_waiting(0, blocking, retry_scope);",
     ]);
 }
 

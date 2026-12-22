@@ -29,7 +29,7 @@ fn between<'a>(source: &'a str, start: &str, end: &str) -> &'a str {
 /// The callback-return drain's gate and the queued work-item drain's gate, as maintenance
 /// writes them.
 fn drain_gates() -> (String, String) {
-    let callback = between(MAINTENANCE, "    if lp.ingress.receive_boundary.is_none()\n",
+    let callback = between(MAINTENANCE, "    if file_entry_event.is_none() && lp.ingress.receive_boundary.is_none()\n",
         "    {\n        // A parked queued-callback turn admits the NtCallbackReturn Call itself");
     assert!(MAINTENANCE.contains(&format!("{callback}    {{\n        // A parked queued-callback turn admits the NtCallbackReturn Call itself (#382), so it\n        // no longer holds back the same return deferred earlier.\n        let _message = crate::ipc_message::SavedMessageBuffer::capture();\n        drain_deferred_user_callback_returns(")),
         "the gate guards the deferred callback-return drain");
@@ -37,7 +37,7 @@ fn drain_gates() -> (String, String) {
         " {\n            let queued_admission = {");
     assert!(MAINTENANCE.contains(&format!("if {work} {{\n            let queued_admission = {{\n                let _message = crate::ipc_message::SavedMessageBuffer::capture();\n                crate::driver_launch::drain_hosted_queued_callbacks_at_root()")),
         "the gate guards the queued work-item drain");
-    (format!("lp.ingress.receive_boundary.is_none()\n{callback}"), work.to_owned())
+    (format!("file_entry_event.is_none() && lp.ingress.receive_boundary.is_none()\n{callback}"), work.to_owned())
 }
 
 #[test]
@@ -56,7 +56,7 @@ pub struct Ingress {{ pub receive_boundary: Option<u32>, pub parked_turns: Turns
 pub struct Lp {{ pub ingress: Ingress }}
 mod crate_paths {{ pub mod spawn_hosts {{ pub mod shared_ingress {{ pub mod owner {{ pub mod runtime {{
     pub fn receive_child_pending() -> bool {{ false }} }} }} }} }} }}
-fn callback_drain_runs(lp: &Lp) -> bool {{ {callback} }}
+fn callback_drain_runs(lp: &Lp, file_entry_event: Option<bool>) -> bool {{ {callback} }}
 fn work_drain_runs(lp: &Lp) -> bool {{ {work} }}
 fn lp(owner: Option<u32>) -> Lp {{
     Lp {{ ingress: Ingress {{ receive_boundary: None, parked_turns: Turns {{ owner }} }} }}
@@ -64,7 +64,7 @@ fn lp(owner: Option<u32>) -> Lp {{
 #[test]
 fn a_parked_turn_holds_both_drains() {{
     unsafe {{ EXCLUSIVE = true; }}
-    assert!(!callback_drain_runs(&lp(Some(5))), "GUI callback return held by the turn");
+    assert!(!callback_drain_runs(&lp(Some(5)), None), "GUI callback return held by the turn");
     assert!(!work_drain_runs(&lp(Some(5))), "driver work item held by the turn");
 }}
 #[test]
@@ -72,8 +72,9 @@ fn a_released_turn_frees_both_drains_while_pnp_stays_frozen() {{
     // hang_parked_root_add_device: the batch records the hang and PnP freezes; then
     // release_root_add_device_turn clears the turn and its exclusive fence.
     unsafe {{ EXCLUSIVE = false; }}
-    assert!(callback_drain_runs(&lp(None)), "the GUI callback return completes");
+    assert!(callback_drain_runs(&lp(None), None), "the GUI callback return completes");
     assert!(work_drain_runs(&lp(None)), "another driver's work item completes");
+    assert!(!callback_drain_runs(&lp(None), Some(true)), "exact File receive keeps its own settlement turn");
 }}
 "#).replace("crate::spawn_hosts", "crate_paths::spawn_hosts");
     let directory = std::env::temp_dir().join(format!(

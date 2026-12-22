@@ -15,43 +15,55 @@ pub(super) enum ReceiveArm<'a> {
     /// A parked turn's receive, with the due owners its last parked receive saw. Its timer
     /// arrivals are ACKed into the turn, not delivered to the owners.
     Parked(&'a mut nt_driver_start::DueOwnerGuard),
+    /// An exact nonqueued File entry parent holds root even after its child ACK.
+    FileEntry(&'a mut nt_driver_start::DueOwnerGuard),
 }
 
 /// Program the receive's wake from the registry. False when a timer program failed.
 pub(super) unsafe fn arm_root_receive(handler: &ExecNtHandler, arm: ReceiveArm<'_>) -> bool {
-    match arm {
+    let (due_owners, exact_file_entry) = match arm {
         // Keep an independent physical wake armed while the root may block in Receive. A
         // work-item producer can publish just after the last queue scan without sending an
         // endpoint message. The poll deadline is stable across unrelated timer rearms and is
         // consumed only when due.
         ReceiveArm::Idle => {
             crate::timer_deadline::arm_queued_work_receive_poll(monotonic_time_100ns());
-            delay_timer_rearm(handler).deadline_programmed()
+            return delay_timer_rearm(handler).deadline_programmed();
         }
-        // The same registry, so a parked turn strands no owner the idle receive would wake
-        // for. A due owner the turn's pass could not run arms once per identity, not a spin.
-        ReceiveArm::Parked(due_owners) => {
-            let now = nt_time_snapshot();
-            let owners = root_polled_owners(handler, now);
-            let publication = crate::driver_launch::system_wal_batch_timer_publication(now.monotonic_100ns)
-                .map(|publication| (DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH, publication));
-            let selected = due_owners.select_with_publication(now.monotonic_100ns, &owners, publication);
-            let shot_before = [
-                u64::from(LAST_REARM_AUTHORITY.is_armed()),
-                LAST_REARM_AUTHORITY.physical_wake_100ns(),
-                LAST_REARM_SOURCE.load(Ordering::Relaxed),
-                TIMER_SHOTS_PROGRAMMED.load(Ordering::Relaxed),
-            ];
-            let programmed = match selected {
-                Some((deadline, source)) => delay_timer_program(deadline, source),
-                None => true,
-            };
-            if crate::driver_launch::unsettled_queued_callback() {
-                trace_queued_root_receive_arm(now, selected, programmed, shot_before);
-            }
-            programmed
-        }
+        ReceiveArm::Parked(due_owners) => (due_owners, false),
+        ReceiveArm::FileEntry(due_owners) => (due_owners, true),
+    };
+    // The same registry, so a parked turn strands no owner the idle receive would wake
+    // for. A due owner the turn's pass could not run arms once per identity, not a spin.
+    let now = nt_time_snapshot();
+    let zw_wait = crate::driver_launch::queued_callback_zw_wait_timer(now);
+    let file_wait = crate::driver_launch::generic_file_entry_wait_timer(now);
+    let scoped_zw = zw_wait.map(|wait| wait.map(|(deadline, _)| deadline))
+        .or_else(|| (exact_file_entry || file_wait.is_some()).then_some(None));
+    let file_deadline = file_wait.flatten().map(|(deadline, _)| deadline);
+    let owners = root_polled_owners(handler, now, scoped_zw, file_deadline);
+    let publication = crate::driver_launch::system_wal_batch_timer_publication(now.monotonic_100ns)
+        .map(|publication| (DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH, publication));
+    let zw_publication = zw_wait.flatten()
+        .map(|(_, token)| (DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT, token));
+    let file_publication = file_wait.flatten()
+        .map(|(_, token)| (DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT, token));
+    let selected = due_owners.select_with_publications(
+        now.monotonic_100ns, &owners, &[publication, zw_publication, file_publication]);
+    let shot_before = [
+        u64::from(LAST_REARM_AUTHORITY.is_armed()),
+        LAST_REARM_AUTHORITY.physical_wake_100ns(),
+        LAST_REARM_SOURCE.load(Ordering::Relaxed),
+        TIMER_SHOTS_PROGRAMMED.load(Ordering::Relaxed),
+    ];
+    let programmed = match selected {
+        Some((deadline, source)) => delay_timer_program(deadline, source),
+        None => true,
+    };
+    if crate::driver_launch::unsettled_queued_callback() {
+        trace_queued_root_receive_arm(now, selected, programmed, shot_before);
     }
+    programmed
 }
 
 /// The queued callback's parked receive may have no new due owner to arm. Record that

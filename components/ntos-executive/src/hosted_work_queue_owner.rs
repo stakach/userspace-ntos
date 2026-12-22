@@ -212,6 +212,9 @@ pub(crate) struct QueuedCallbackSelector {
 }
 
 impl QueuedCallbackSelector {
+    /// Globally issued claim identity; used only with revalidated current custody.
+    pub(crate) fn sequence(self) -> u64 { self.claim.sequence }
+
     /// Whether `self` is a refreshed witness of `retired`'s own claim: the same queue row
     /// generation under a changed physical identity. A reused slot or another key is not.
     pub(crate) fn refreshes(self, retired: Self) -> bool {
@@ -745,6 +748,40 @@ pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootA
                 Some(QueuedCallbackRootAction::RetryRestore(selector)),
         _ => None,
     }
+}
+
+/// Only the selected newest callback's saved, still-Parked service wait may receive
+/// a scoped semantic wake. The root action authenticates the complete claim and
+/// its physical invocation; the continuation supplies the independent exact token.
+pub(crate) unsafe fn queued_callback_parked_service_wait(
+    selector: QueuedCallbackSelector,
+) -> Option<crate::win32k_glue::ServiceWaitYield> {
+    if queued_callback_root_action() != Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)) {
+        return None;
+    }
+    let rows = &*core::ptr::addr_of!(CLAIMS);
+    let row = rows.get(selector.claim.index)?.as_ref()?;
+    if !selector.claim.owns(row) { return None; }
+    let wait = row.continuation.parked()?.parked_service_wait_for_owner()?;
+    ((wait.route, wait.dispatch, wait.reply) == selector.wait_owner()).then_some(wait)
+}
+
+/// The current selected callback may retain a service Reply even after its
+/// entry. Neither that observation nor an ACK authorizes another send.
+pub(crate) unsafe fn queued_callback_retained_service_wait(
+    selector: QueuedCallbackSelector,
+) -> Option<crate::win32k_glue::ServiceWaitYield> {
+    if !matches!(queued_callback_root_action(),
+        Some(QueuedCallbackRootAction::ServiceOwnedWait(current)
+            | QueuedCallbackRootAction::RetryRestore(current)) if current == selector)
+    {
+        return None;
+    }
+    let rows = &*core::ptr::addr_of!(CLAIMS);
+    let row = rows.get(selector.claim.index)?.as_ref()?;
+    if !selector.claim.owns(row) { return None; }
+    let wait = row.continuation.parked()?.retained_service_wait_for_owner()?;
+    ((wait.route, wait.dispatch, wait.reply) == selector.wait_owner()).then_some(wait)
 }
 
 /// Observation only: the newest parked claim's recorded physical wait owner. This does not

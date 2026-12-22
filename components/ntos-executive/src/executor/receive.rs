@@ -60,6 +60,16 @@ fn settle(
         // The exact contained autonomous owner returns to a no-message maintenance turn.
         crate::executive_ingress::ReceiveOutcome::AutonomousContained =>
             ControlFlow::Break(Turn::Rescan),
+        crate::executive_ingress::ReceiveOutcome::RetainedZwWaitReady(scope) => {
+            if unsafe { ingress.parked_turns.retained_zw_wait_receipt_exact(scope) } {
+                ControlFlow::Break(Turn::Rescan)
+            } else {
+                exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                exit.stop_ssn = 0;
+                exit.record(b"retained-zw-wait-receipt");
+                ControlFlow::Break(Turn::Exit)
+            }
+        }
         // A parked turn's poll found nothing: its next turn is a selection pass alone.
         crate::executive_ingress::ReceiveOutcome::Empty => ControlFlow::Break(Turn::Rescan),
     }
@@ -450,6 +460,9 @@ unsafe fn prepare_receive(
     };
     let receipt = |receive: &'static [u8], reply_receive: &'static [u8]|
         if reply { reply_receive } else { receive };
+    if ingress.parked_turns.file_entry_receive_pending() {
+        return fail(exit, receipt(b"file-entry-receive-unconsumed", b"file-entry-reply-receive-unconsumed"));
+    }
     drive_running_lane(ingress, nt_handler, exit)?;
     if crate::native_image_pagein_work::owns_receive_child() {
         if let Err(refusal) = crate::receive_child_pagein::prepare_receive() {
@@ -487,10 +500,27 @@ unsafe fn prepare_receive(
             return fail(exit, receipt(b"retained-receive", b"retained-reply-receive"));
         }
     } else if !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
-        if !prepare_service_receive(nt_handler) {
-            return fail(exit, receipt(b"queued-work-receive-poll", b"queued-work-reply-poll"));
+        if let Some(prepared) = prepare_parked_file_entry_receive(&mut ingress.parked_turns, nt_handler) {
+            if !prepared {
+                return fail(exit, receipt(b"file-entry-receive", b"file-entry-reply-receive"));
+            }
+            let Some(token) = ingress.parked_turns.file_entry_receive_token() else {
+                return fail(exit, b"file-entry-receive-token");
+            };
+            scope = ReceiveScope::FileEntryZwWait(token);
+        } else {
+            if !prepare_service_receive(nt_handler) {
+                return fail(exit, receipt(b"queued-work-receive-poll", b"queued-work-reply-poll"));
+            }
+            scope = ReceiveScope::OrdinaryExecutor;
         }
-        scope = ReceiveScope::OrdinaryExecutor;
+    }
+    if scope == ReceiveScope::Isolated && !add_device {
+        match ingress.parked_turns.queued_zw_wait_receive_scope() {
+            Ok(Some(selected)) => scope = selected,
+            Ok(None) => {}
+            Err(()) => return fail(exit, b"queued-zw-wait-receive-scope"),
+        }
     }
     ControlFlow::Continue((parked_receive_blocks(ingress, nt_handler), scope))
 }

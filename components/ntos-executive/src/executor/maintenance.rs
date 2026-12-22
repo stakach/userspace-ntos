@@ -118,6 +118,35 @@ unsafe fn park_unsettled(
     }
 }
 
+/// The independently received hosted Call (if any) must retain its exact
+/// root delivery while the selected File owner advances. A physical timer
+/// notification or a rescan carries no such Call.
+#[inline(never)]
+unsafe fn settle_file_entry_receive_owner(
+    badge: u64, consumed: bool,
+) -> Result<ConnectPumpSettlement, &'static [u8]> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime::{
+        current_unexecuted_hosted_delivery, delivered_call_left_untouched,
+        witness_delivered_badge, CurrentUnexecutedHostedDelivery as Delivery,
+    };
+    let witness = if consumed {
+        None
+    } else {
+        let reply = local().reply_main_slot.load(Ordering::Relaxed);
+        match current_unexecuted_hosted_delivery(reply, badge) {
+            Delivery::Exact => Some(witness_delivered_badge(badge)
+                .ok_or(b"file-entry-call-witness" as &'static [u8])?),
+            Delivery::None => None,
+            Delivery::ChangedReply | Delivery::Refused => return Err(b"file-entry-call-owner"),
+        }
+    };
+    let settlement = crate::ipc_message::preserving_received(|| settle_suspended_file_pumps());
+    if witness.as_ref().is_some_and(|witness| !delivered_call_left_untouched(witness)) {
+        return Err(b"file-entry-call-changed");
+    }
+    Ok(settlement)
+}
+
 /// `rescan` is a no-message selection pass for a parked turn whose poll found nothing (#382):
 /// `lp.msg` still holds the previous turn's event, which is treated as consumed throughout.
 #[inline(never)]
@@ -136,9 +165,41 @@ pub(super) unsafe fn maintain(
     let hosted_loaded_images_ptr = lp.images.hosted_loaded_images_ptr;
     let reg = &mut *lp.images.reg;
     let ntdll = lp.images.ntdll;
+    // A File-owned receive is an explicit one-use receipt. ACK only the
+    // physical notification before any ordinary root provider redrive, and
+    // keep a changed or uncertain receipt fenced.
+    let file_entry_event = if lp.ingress.parked_turns.file_entry_receive_pending() {
+        if lp.ingress.receive_boundary.is_some()
+            || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+        {
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = 0;
+            lp.exit.record(b"file-entry-receive-child-conflict");
+            return ControlFlow::Break(Turn::Exit);
+        }
+        let badge = lp.msg.badge;
+        let event = match crate::ipc_message::preserving_received(||
+            service_parked_file_entry_notification(&mut lp.ingress.parked_turns, badge, rescan))
+        {
+            Ok(event) => event,
+            Err(status) => {
+                lp.exit.stop = status.raw() as u32 as u64;
+                lp.exit.stop_ssn = 0;
+                lp.exit.record(b"file-entry-receive-fenced");
+                return ControlFlow::Break(Turn::Exit);
+            }
+        };
+        if event.is_none() || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
+            lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+            lp.exit.stop_ssn = 0;
+            lp.exit.record(b"file-entry-receive-owner-changed");
+            return ControlFlow::Break(Turn::Exit);
+        }
+        event
+    } else { None };
     // The claimed Receive Parent must restore before any other root work can enter a provider.
     // Its notification-only wait retains every other maintenance receipt for the next turn.
-    if lp.ingress.receive_boundary.is_none() {
+    if lp.ingress.receive_boundary.is_none() && file_entry_event.is_none() {
         // The previous turn's receive is still in the root IPC buffer, and its native tail is
         // captured only below. Restores, alias retries, spawn redrives and teardowns can all invoke
         // capabilities on this TCB (a kept dispatch's resume really receives), so they run with that
@@ -300,42 +361,20 @@ pub(super) unsafe fn maintain(
         let restored_outer = !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending();
         if restored_outer {
             component_resume::run_outer(core::ptr::from_mut(&mut *nt_handler));
+            // The completed child released this boundary. Use the same exact
+            // owner preparation and outcome handling as every outer receive.
+            let received = super::loop_receive::receive(
+                &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep,
+                || local().reply_main_slot.load(Ordering::Relaxed),
+            )?;
+            (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
+            // This receive may have armed a File-owned receipt. Begin a fresh
+            // maintenance turn so it consumes that receipt before other work.
+            return ControlFlow::Break(Turn::Next);
         }
-        // The gate runs before the receive preparation, as on every other receive, so the
-        // preparation sees what the gate settled (#382).
+        // An unresolved Receive child still owns this isolated boundary. Its
+        // existing armed shot and pending parent remain unchanged.
         super::loop_receive::drive_running_lane(&mut lp.ingress, nt_handler, &mut lp.exit)?;
-        if restored_outer {
-            let restored_fail = |exit: &mut LoopExit, receipt: &'static [u8]| {
-                exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                exit.stop_ssn = 0;
-                exit.record(receipt);
-                ControlFlow::Break(Turn::Exit)
-            };
-            let add_device = parked_turn_snapshot().add_device_exclusive;
-            let queued_fence = if add_device || !parked_turn_snapshot().queued_callback_exclusive {
-                super::loop_receive::QueuedFenceReceive::Ordinary
-            } else {
-                match super::loop_receive::settle_queued_fence_before_receive(&mut lp.ingress) {
-                    Ok(queued_fence) => queued_fence,
-                    Err(reason) => return restored_fail(&mut lp.exit, reason),
-                }
-            };
-            if add_device {
-                if !prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler) {
-                    return restored_fail(&mut lp.exit, b"restored-add-device-receive");
-                }
-            } else if queued_fence == super::loop_receive::QueuedFenceReceive::Parked {
-                if !prepare_parked_queued_callback_receive(&mut lp.ingress.parked_turns, nt_handler) {
-                    return restored_fail(&mut lp.exit, b"restored-queued-callback-receive");
-                }
-            } else if queued_fence == super::loop_receive::QueuedFenceReceive::Ordinary {
-                if !prepare_service_receive(&mut nt_handler) {
-                    return restored_fail(&mut lp.exit, b"restored-queued-work-poll");
-                }
-            } else if !prepare_parked_retained_receive(&mut lp.ingress.parked_turns, nt_handler) {
-                return restored_fail(&mut lp.exit, b"restored-retained-receive");
-            }
-        }
         let blocking = super::loop_receive::parked_receive_blocks(&mut lp.ingress, nt_handler);
         let received = crate::executive_ingress::receive_waiting(
             local().reply_main_slot.load(Ordering::Relaxed), blocking, crate::executive_ingress::ReceiveScope::Isolated);
@@ -348,6 +387,7 @@ pub(super) unsafe fn maintain(
             }
             crate::executive_ingress::ReceiveOutcome::RetainedFailure(_)
             | crate::executive_ingress::ReceiveOutcome::AutonomousContained
+            | crate::executive_ingress::ReceiveOutcome::RetainedZwWaitReady(_)
             | crate::executive_ingress::ReceiveOutcome::AutonomousRootRetained(_) => {
                 lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                 lp.exit.stop_ssn = 0;
@@ -374,7 +414,7 @@ pub(super) unsafe fn maintain(
     );
     // Checkpoint the previous admitted process before canonical callback completion.
     nt_handler.loop_ctx = nt_handler.loop_ctx.map(|ctx| ctx.checkpoint_live());
-    if lp.ingress.receive_boundary.is_none()
+    if file_entry_event.is_none() && lp.ingress.receive_boundary.is_none()
         && !crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
         && lp.ingress.parked_turns.add_device().is_none()
         && !parked_turn_snapshot().add_device_exclusive
@@ -385,7 +425,7 @@ pub(super) unsafe fn maintain(
         drain_deferred_user_callback_returns(&mut nt_handler, None, procs, pfilled);
     }
     #[cfg(feature = "executor-processor-number-route")]
-    {
+    if file_entry_event.is_none() {
         let _ = unsafe { crate::spawn_hosts::shared_ingress::owner::runtime
             ::reconcile_prepared_processor_query() };
         let owner = NATIVE_WORKER_PROBE_OWNER.load(Ordering::Acquire);
@@ -413,7 +453,7 @@ pub(super) unsafe fn maintain(
     // selector change committed without activation is finished first, on a detached selector.
     // A settled or activated row lets a termination that refused on it retry.
     #[cfg(feature = "executor-processor-number-route")]
-    {
+    if file_entry_event.is_none() {
         let activated = crate::ipc_message::preserving_received(|| unsafe {
             crate::spawn_hosts::shared_ingress::owner::runtime::reconcile_committed_timer_park()
         });
@@ -448,7 +488,25 @@ pub(super) unsafe fn maintain(
     // The batch cursor owns an entered AddDevice Reply. Run only its selected child,
     // settle any inner CONNECT, then resume that same batch before general redrives.
     // The sealed child step is deposited before any subsequent batch borrow.
-    let mut root_event_consumed = rescan;
+    let mut root_event_consumed = rescan || file_entry_event == Some(true);
+    // A consumed parked notification would otherwise reach the rearm/receive
+    // boundary before the ordinary File pass below. Settle the selected File
+    // owner here, before any AddDevice or unrelated provider admission.
+    if file_entry_event.is_some() {
+        match settle_file_entry_receive_owner(lp.msg.badge, root_event_consumed) {
+            Ok(ConnectPumpSettlement::Settled) => {}
+            Ok(other) => return park_unsettled(
+                lp, &mut root_event_consumed, native_ingress_request, other,
+                nt_driver_start::ParkedTurn::FilePump,
+            ),
+            Err(reason) => {
+                lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+                lp.exit.stop_ssn = 0;
+                lp.exit.record(reason);
+                return ControlFlow::Break(Turn::Exit);
+            }
+        }
+    }
     let mut add_device_service_steps = 0;
     let mut add_device_scheduler_attempted = false;
     if !root_event_consumed && parked_turn_snapshot().queued_callback_exclusive

@@ -8,6 +8,7 @@
 
 use std::process::Command;
 
+const INGRESS: &str = include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executor/local.rs");
 const PARKED: &str =
@@ -187,6 +188,9 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
         fixture.push_str(&item(LOCAL, declaration));
         fixture.push('\n');
     }
+    fixture.push_str("pub mod executive_ingress {\n");
+    fixture.push_str(&item(INGRESS, "pub(crate) enum ReceiveScope"));
+    fixture.push_str("\n}\n");
     fixture.push_str(&hoisted(PARKED));
     fixture.push_str(&hoisted(RECEIVE_ARM));
     fixture.push_str(HARNESS);
@@ -215,7 +219,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 22 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 28 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -287,6 +291,8 @@ const DELAY_TIMER_SOURCE_PROVIDER_DIRECTORY: u64 = 24;
 const DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN: u64 = 42;
 const DELAY_TIMER_SOURCE_MOUNTED_NATIVE_BLOCK: u64 = 25;
 const DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH: u64 = 71;
+const DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT: u64 = 74;
+const DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT: u64 = 75;
 static BATCH_WAKE: retry_wake::CoalescedRetryWake = retry_wake::CoalescedRetryWake::new();
 static BATCH_AVAILABLE: AtomicBool = AtomicBool::new(false);
 pub mod nt_time {
@@ -309,8 +315,21 @@ fn nt_time_snapshot() -> nt_time::TimeSnapshot {
     nt_time::TimeSnapshot { monotonic_100ns: monotonic_time_100ns() }
 }
 /// The registry: the test's owners. The parked turns publish no deadline of their own.
-unsafe fn root_polled_owners(_: &ExecNtHandler, _: nt_time::TimeSnapshot) -> Vec<(Option<u64>, u64)> {
+unsafe fn root_polled_owners(_: &ExecNtHandler, _: nt_time::TimeSnapshot,
+    scoped_zw_wait: Option<Option<u64>>, file_deadline: Option<u64>) -> Vec<(Option<u64>, u64)> {
     let mut owners = OWNERS.lock().unwrap().clone();
+    if let Some(deadline) = scoped_zw_wait {
+        if let Some(row) = owners.iter_mut().find(|row| row.1 == DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT) {
+            row.0 = deadline;
+        } else {
+            owners.push((deadline, DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT));
+        }
+    }
+    if let Some(row)=owners.iter_mut().find(|row| row.1==DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT) {
+        row.0=file_deadline;
+    } else {
+        owners.push((file_deadline, DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT));
+    }
     owners.push((BATCH_WAKE.next_deadline(BATCH_AVAILABLE.load(Ordering::Relaxed)),
         DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH));
     owners
@@ -323,6 +342,17 @@ unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
 
 pub mod driver_launch {
     use super::*;
+    #[derive(Clone,Copy,Debug,Eq,PartialEq)]
+    pub struct GenericFileEntryWaitSelector(pub u64);
+    impl GenericFileEntryWaitSelector {
+        pub fn token(self) -> u64 { self.0 }
+    }
+    #[derive(Clone,Copy,Eq,PartialEq)]
+    pub enum GenericFileEntryReceiveScope { Absent, Exact(GenericFileEntryWaitSelector), Fenced }
+    pub static FILE_ENTRY_SCOPE:Mutex<GenericFileEntryReceiveScope>=Mutex::new(GenericFileEntryReceiveScope::Absent);
+    pub unsafe fn generic_file_entry_receive_scope()->GenericFileEntryReceiveScope {
+        *FILE_ENTRY_SCOPE.lock().unwrap()
+    }
     pub fn system_wal_batch_timer_publication(now: u64) -> Option<u64> {
         BATCH_WAKE.next_deadline(BATCH_AVAILABLE.load(Ordering::Relaxed))
             .filter(|&deadline| deadline <= now)
@@ -352,6 +382,35 @@ pub mod driver_launch {
     }
     pub static ACTION: Mutex<Option<QueuedCallbackRootAction>> = Mutex::new(None);
     pub static REFRESHED: Mutex<Option<QueuedCallbackSelector>> = Mutex::new(None);
+    // Independently supplied retained-receive receipt, keyed by the physical
+    // callback selector. A timer deadline alone is not receive authority.
+    pub static QUEUED_RECEIVE_SCOPE: Mutex<Option<(QueuedCallbackSelector, executive_ingress::ReceiveScope)>> =
+        Mutex::new(None);
+    pub unsafe fn queued_zw_wait_receive_scope(selector: QueuedCallbackSelector)
+        -> Result<Option<executive_ingress::ReceiveScope>, ()>
+    {
+        Ok(QUEUED_RECEIVE_SCOPE.lock().unwrap()
+            .filter(|(owner, _)| *owner == selector)
+            .map(|(_, scope)| scope))
+    }
+    // Independent exact WaitWork deadline result for the selected callback. Outer Some
+    // is a ServiceOwnedWait scope; inner Some is an eligible deadline and saved token.
+    pub static ZW_TIMER: Mutex<Option<(QueuedCallbackSelector, Option<(u64,u64)>)>> = Mutex::new(None);
+    // None means no exact File-entry owner; Some(None) means retained owner without
+    // an eligible Parked wait deadline (ACKed, uncertain or infinite). The row and
+    // exact parent/token admission are independently tested in entry-parent fixture.
+    pub static FILE_ENTRY_TIMER: Mutex<Option<Option<(u64,u64)>>> = Mutex::new(None);
+    pub unsafe fn generic_file_entry_wait_timer(_: nt_time::TimeSnapshot) -> Option<Option<(u64,u64)>> {
+        *FILE_ENTRY_TIMER.lock().unwrap()
+    }
+
+    pub unsafe fn queued_callback_zw_wait_timer(_: nt_time::TimeSnapshot) -> Option<Option<(u64,u64)>> {
+        let Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)) = *ACTION.lock().unwrap()
+            else { return None; };
+        Some(ZW_TIMER.lock().unwrap().filter(|(owner,_)| *owner==selector)
+            .and_then(|(_,deadline)| deadline))
+    }
+
     pub static RETIRED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
     pub static UNSETTLED: AtomicBool = AtomicBool::new(false);
     pub unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootAction> {
@@ -430,6 +489,10 @@ pub mod executor {
     pub fn member_release_epoch() -> u64 { MEMBER_RELEASES.load(Ordering::Relaxed) }
 }
 
+mod nt_status { #[derive(Clone,Copy)]pub struct NtStatus; impl NtStatus {pub const DEVICE_BUSY:Self=Self;} }
+fn badge_has_delay_timer(badge:u64)->bool {badge&1!=0}
+fn hosted_irq_lines_from_badge(badge:u64)->u64 {badge&2}
+unsafe fn ack_parked_file_entry_notification(_:u64)->Result<(),nt_status::NtStatus> {log("file-ack");Ok(())}
 fn print_str(bytes: &[u8]) { log(format!("print:{}", std::str::from_utf8(bytes).unwrap())); }
 fn print_u64(value: u64) { log(format!("print:{value}")); }
 
@@ -479,6 +542,10 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     PROGRAM_OK.store(true, Ordering::Relaxed);
     *driver_launch::ACTION.lock().unwrap() = None;
     *driver_launch::REFRESHED.lock().unwrap() = None;
+    *driver_launch::QUEUED_RECEIVE_SCOPE.lock().unwrap() = None;
+    *driver_launch::ZW_TIMER.lock().unwrap() = None;
+    *driver_launch::FILE_ENTRY_TIMER.lock().unwrap() = None;
+    *driver_launch::FILE_ENTRY_SCOPE.lock().unwrap()=driver_launch::GenericFileEntryReceiveScope::Absent;
     driver_launch::RETIRED.lock().unwrap().clear();
     driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
     OWNERS.lock().unwrap().clear();
@@ -967,6 +1034,167 @@ fn retained_class_startup_wakes_the_queued_turn_once_per_owned_phase() {
     }
 }
 
+/// #895: the retained ServiceOwnedWait's exact timer owner is independent of the
+/// ordinary Zw wait table's minimum. The selected future deadline must survive
+/// an older unrelated waiter and this receive keeps its callback retirement watch.
+#[test]
+fn queued_service_wait_arms_its_exact_future_deadline() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        let selector = Selector { claim: 27, reply: 81955 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::ServiceOwnedWait(selector));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact permit");
+        assert!(ensure_queued(&mut p,&permit));
+        take_effect_log();
+        *OWNERS.lock().unwrap()=vec![(Some(900),DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT)];
+        *driver_launch::ZW_TIMER.lock().unwrap()=Some((selector,Some((5000,24))));
+        assert!(!can_park_queued(&p));
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:74:5000".to_owned()]);
+        assert_eq!(queued_owners(&p),vec![selector]);
+        assert_eq!(queued_callback_notification_owner(&mut p),Some(selector));
+    }
+}
+
+/// A new exact token can replace the old wait at an identical already-due time.
+/// The existing due-owner guard must distinguish one fresh publication from an
+/// unchanged refusal, without changing another timer's publication identity.
+#[test]
+fn queued_service_wait_same_timestamp_new_token_arms_once() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        let selector = Selector { claim: 27, reply: 81955 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::ServiceOwnedWait(selector));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        assert!(ensure_queued(&mut p,&ParkedRootQueuedCallbackPermit::retained().unwrap()));
+        take_effect_log();
+        *OWNERS.lock().unwrap()=vec![(Some(900),DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT)];
+        *driver_launch::ZW_TIMER.lock().unwrap()=Some((selector,Some((900,24))));
+        BATCH_AVAILABLE.store(true, Ordering::Relaxed);
+        BATCH_WAKE.publish(950);
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:74:900".to_owned()]);
+        assert!(prepare_retained(&mut p));
+        assert!(take_effect_log().is_empty());
+        *driver_launch::ZW_TIMER.lock().unwrap()=Some((selector,Some((900,25))));
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:74:900".to_owned()],
+            "a changed token is a new exact due owner, even at the same timestamp");
+        assert!(prepare_retained(&mut p));
+        assert!(take_effect_log().is_empty(),"the same selected token cannot spin");
+        BATCH_WAKE.publish(950);
+        assert!(prepare_retained(&mut p));
+        assert!(!take_effect_log().is_empty(),"the independent WAL publication still wakes");
+    }
+}
+
+/// An ACKed, uncertain, absent or foreign selected Zw row has no authority to
+/// arm a new send. Keep the actual root hold and ordinary unrelated registry rows.
+#[test]
+fn queued_service_wait_without_eligible_timer_does_not_arm_foreign_zw_row() {
+    let _guard = begin();
+    let mut p = parked();
+    unsafe {
+        let selector = Selector { claim: 27, reply: 81955 };
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::ServiceOwnedWait(selector));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        assert!(ensure_queued(&mut p,&ParkedRootQueuedCallbackPermit::retained().unwrap()));
+        take_effect_log();
+        *OWNERS.lock().unwrap()=vec![(Some(900),DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT),
+            (Some(6000),DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN)];
+        for observation in [None,Some((selector,None)),
+            Some((Selector {claim:28,reply:81955},Some((900,24))))] {
+            *driver_launch::ZW_TIMER.lock().unwrap()=observation;
+            assert!(prepare_retained(&mut p));
+            assert_eq!(take_effect_log(),vec!["program:42:6000".to_owned()]);
+            assert_eq!(queued_owners(&p),vec![selector]);
+        }
+    }
+}
+
+/// #895: a queued ServiceOwnedWait may own one exact Zw wait while its newer
+/// Hook File entry parent above the claim's floor owns a distinct exact wait.
+/// A spent earlier callback timer cannot mask the File child's future deadline.
+#[test]
+fn held_file_entry_wait_has_an_independent_deadline_below_queue_claim() {
+    let _guard = begin();
+    let mut p=parked();
+    unsafe {
+        let selector=Selector{claim:27,reply:81955};
+        *driver_launch::ACTION.lock().unwrap()=Some(Action::ServiceOwnedWait(selector));
+        driver_launch::UNSETTLED.store(true,Ordering::Relaxed);
+        assert!(ensure_queued(&mut p,&ParkedRootQueuedCallbackPermit::retained().unwrap()));
+        take_effect_log();
+        *OWNERS.lock().unwrap()=vec![(Some(900),DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT),
+            (None,DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT)];
+        *driver_launch::ZW_TIMER.lock().unwrap()=Some((selector,Some((900,24))));
+        *driver_launch::FILE_ENTRY_TIMER.lock().unwrap()=Some(Some((5000,25)));
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:74:900".to_owned()]);
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:75:5000".to_owned()],
+            "unchanged earlier due callback cannot hide the independently eligible File child");
+        assert_eq!(queued_owners(&p),vec![selector]);
+    }
+}
+#[test]
+fn same_timestamp_file_token_changes_independently_of_queue_and_wal() {
+    let _guard=begin();
+    let mut p=parked();
+    unsafe {
+        let selector=Selector{claim:27,reply:81955};
+        *driver_launch::ACTION.lock().unwrap()=Some(Action::ServiceOwnedWait(selector));
+        driver_launch::UNSETTLED.store(true,Ordering::Relaxed);
+        assert!(ensure_queued(&mut p,&ParkedRootQueuedCallbackPermit::retained().unwrap()));
+        take_effect_log();
+        *OWNERS.lock().unwrap()=vec![(Some(950),DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT),
+            (None,DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT)];
+        *driver_launch::ZW_TIMER.lock().unwrap()=Some((selector,Some((950,24))));
+        *driver_launch::FILE_ENTRY_TIMER.lock().unwrap()=Some(Some((900,25)));
+        BATCH_AVAILABLE.store(true,Ordering::Relaxed);
+        BATCH_WAKE.publish(1000);
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:75:900".to_owned()]);
+        assert!(prepare_retained(&mut p));
+        assert!(take_effect_log().is_empty());
+        *driver_launch::FILE_ENTRY_TIMER.lock().unwrap()=Some(Some((900,26)));
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:75:900".to_owned()]);
+        assert!(prepare_retained(&mut p));
+        assert!(take_effect_log().is_empty());
+        *driver_launch::FILE_ENTRY_TIMER.lock().unwrap()=Some(None);
+        assert!(prepare_retained(&mut p));
+        assert_eq!(take_effect_log(),vec!["program:74:950".to_owned()],
+            "removing the File owner leaves the independent callback candidate");
+    }
+}
+/// A genuine retained File scope still arms isolated after the send-only
+/// deadline disappears. It must not expose an unrelated ordinary Zw timer.
+#[test]
+fn exact_file_entry_receipt_keeps_parked_scope_after_ack() {
+    let _guard=begin();
+    let mut p=parked();
+    unsafe {
+        let selector=driver_launch::GenericFileEntryWaitSelector(25);
+        *driver_launch::FILE_ENTRY_SCOPE.lock().unwrap()=driver_launch::GenericFileEntryReceiveScope::Exact(selector);
+        *driver_launch::FILE_ENTRY_TIMER.lock().unwrap()=None;
+        *OWNERS.lock().unwrap()=vec![(Some(900),DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT),
+            (Some(6000),DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN)];
+        assert_eq!(prepare_parked_file_entry_receive(&mut p,&ExecNtHandler),Some(true));
+        assert_eq!(take_effect_log(),vec!["program:42:6000".to_owned()]);
+        assert!(p.file_entry_receive_pending());
+        let scope = executive_ingress::ReceiveScope::FileEntryZwWait(25);
+        assert_eq!(p.file_entry_receive_token(), Some(25));
+        assert!(p.retained_zw_wait_receipt_exact(scope));
+        assert!(!p.retained_zw_wait_receipt_exact(
+            executive_ingress::ReceiveScope::FileEntryZwWait(26)));
+        assert_eq!(prepare_parked_file_entry_receive(&mut p,&ExecNtHandler),Some(false));
+    }
+}
+
 /// #831 (KVM 49946953218 boot 2): one callback claim moved from Reply 81990 to
 /// 81998 while its member remained parked on a root-owned service wait. The
 /// retained receive must follow that same claim before the next timer arrival;
@@ -990,6 +1218,12 @@ fn retained_service_wait_refreshes_the_same_claims_reply() {
         assert!(prepare_retained(&mut p));
         assert_eq!(queued_owners(&p), vec![refreshed],
             "a retained receive kept the old Reply after this claim moved");
+        let scope = executive_ingress::ReceiveScope::QueuedZwWait(24);
+        *driver_launch::QUEUED_RECEIVE_SCOPE.lock().unwrap() = Some((first, scope));
+        assert!(!p.retained_zw_wait_receipt_exact(scope),
+            "the former physical Reply cannot still authorize a receive");
+        *driver_launch::QUEUED_RECEIVE_SCOPE.lock().unwrap() = Some((refreshed, scope));
+        assert!(p.retained_zw_wait_receipt_exact(scope));
         assert_eq!(queued_callback_notification_owner(&mut p), Some(refreshed),
             "the next notification must credit the refreshed physical owner");
         assert_eq!(observed(), (false, true), "the same claim keeps its root fence");

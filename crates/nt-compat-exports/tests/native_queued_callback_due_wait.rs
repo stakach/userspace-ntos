@@ -240,6 +240,23 @@ enum QueuedCallbackRootAction {{
     NeedsChild(QueuedCallbackSelector), ResumeRecordedStep(QueuedCallbackSelector),
     RetryRestore(QueuedCallbackSelector), ServiceOwnedWait(QueuedCallbackSelector), Done,
 }}
+mod hosted_work_queue_owner {{
+    use super::*;
+    pub unsafe fn queued_callback_retained_service_wait(_: QueuedCallbackSelector)
+        -> Option<HostedDriverWaitOwner> {{ panic!("KeWait test cannot select a Zw owner") }}
+}}
+mod service_sec_image {{
+    pub fn registry_live_handler_pointer() -> Result<*mut u64, ()> {{ Err(()) }}
+}}
+mod hosted_kernel_file_control {{
+    use super::*;
+    pub unsafe fn reconcile_wait_for_owner(_: HostedDriverWaitOwner)->u64 {{
+        panic!("KeWait test cannot reconcile a Zw owner")
+    }}
+    pub unsafe fn redrive_wait_for_owner(_: &mut u64, _: HostedDriverWaitOwner)->u64 {{
+        panic!("KeWait test cannot drive a Zw owner")
+    }}
+}}
 #[derive(Clone, Copy)]
 struct Shared {{ route: Route, dispatch: u64 }}
 #[derive(Clone, Copy)]

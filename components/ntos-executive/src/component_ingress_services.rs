@@ -1271,6 +1271,32 @@ pub(crate) unsafe fn acknowledged_service_wait_identity(
     Ok(Some((wait.reply, wait.token)))
 }
 
+/// A retained semantic wait may still own its suspended receive after a Reply
+/// entered or was acknowledged. This is custody only, never authority to send
+/// or resume the Reply. Require the same live lane's exact external token.
+pub(crate) unsafe fn retained_service_wait_current_exact(
+    route: PeerRoute,
+    expected_dispatch: LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+) -> Result<bool, Error> {
+    if dispatch(route)? != expected_dispatch
+        || lanes().phase(route.identity().lane) != Ok(nt_component_suspension::LanePhase::Suspended)
+        || current_reply(route)? != reply
+        || lanes().external_top(route.identity().lane).map_err(|_| Error::Admission)?
+            != Some(token)
+    {
+        return Ok(false);
+    }
+    let mut waits = (&*core::ptr::addr_of!(WAITS)).iter().filter(|wait|
+        wait.route == route && wait.dispatch == expected_dispatch
+            && matches!(wait.phase, WaitPhase::Parked | WaitPhase::ReplyEntered
+                | WaitPhase::Acknowledged));
+    let Some(wait) = waits.next() else { return Ok(false); };
+    Ok(waits.next().is_none() && wait.kind == WaitKind::RetainedSemantic
+        && (wait.reply, wait.token) == (reply, token))
+}
+
 /// Select only the acknowledged wait of the route's current autonomous dispatch.
 /// The enclosing lane may still be running here; the caller checks physical resume
 /// readiness after parking it. Resumed waits have their own retained retry owner.

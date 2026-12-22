@@ -18418,7 +18418,61 @@ pub(crate) unsafe fn service_queued_callback_owner_due_wait(
         | QueuedCallbackRootAction::ServiceOwnedWait(current) if current == selector)
         || queued_callback_root_action() != Some(expected_action)
     { return 0; }
-    hosted_driver_wait_wake_due_inner(crate::nt_time_snapshot(), Some(selector.wait_owner()))
+    let woken = hosted_driver_wait_wake_due_inner(crate::nt_time_snapshot(), Some(selector.wait_owner()));
+    if woken != 0 || !matches!(expected_action, QueuedCallbackRootAction::ServiceOwnedWait(_)) {
+        return woken;
+    }
+    // KeWait and ZwWait have different retained semantic owners. Re-select the
+    // callback after the dispatcher wait pass and use its saved canonical token.
+    let Some(wait) = hosted_work_queue_owner::queued_callback_retained_service_wait(selector) else {
+        return 0;
+    };
+    let reconciled = hosted_kernel_file_control::reconcile_wait_for_owner(wait);
+    if reconciled != 0 { return reconciled; }
+    let Ok(handler) = crate::service_sec_image::registry_live_handler_pointer() else {
+        return 0;
+    };
+    hosted_kernel_file_control::redrive_wait_for_owner(&mut *handler, wait)
+}
+
+/// The ordinary live root can redrive retained Zw waits independently of KeWait.
+pub(crate) unsafe fn hosted_zw_wait_next_deadline(now: nt_time::TimeSnapshot) -> Option<u64> {
+    hosted_kernel_file_control::wait_next_deadline(now)
+}
+
+/// Some denotes the selected queued ServiceOwnedWait scope even if its Zw wait
+/// is absent, already entered, or infinite. Only that saved token can publish
+/// a finite deadline for this held receive. Revalidate the claim before use.
+pub(crate) unsafe fn queued_callback_zw_wait_timer(
+    now: nt_time::TimeSnapshot,
+) -> Option<Option<(u64, u64)>> {
+    let Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)) = queued_callback_root_action()
+        else { return None; };
+    Some(hosted_work_queue_owner::queued_callback_parked_service_wait(selector)
+        .and_then(|wait| hosted_kernel_file_control::wait_deadline_for_owner(wait, now)
+            .map(|deadline| (deadline, wait.token))))
+}
+
+/// A selected Hook File child above the current exact callback floor has its
+/// own independently eligible Zw wait. The queued callback's earlier due row
+/// must not mask this child's future wake. No provider is run by the selector.
+pub(crate) unsafe fn generic_file_entry_wait_timer(
+    now: nt_time::TimeSnapshot,
+) -> Option<Option<(u64, u64)>> {
+    let floor = if unsettled_queued_callback() {
+        let selector = match queued_callback_root_action()? {
+            QueuedCallbackRootAction::NeedsChild(selector)
+            | QueuedCallbackRootAction::ResumeRecordedStep(selector)
+            | QueuedCallbackRootAction::RetryRestore(selector)
+            | QueuedCallbackRootAction::ServiceOwnedWait(selector) => selector,
+        };
+        queued_callback_file_floor(selector)?
+    } else {
+        0
+    };
+    let wait = hosted_file_owners::parked_entry_file_wait_after(floor)?;
+    Some(hosted_kernel_file_control::wait_deadline_for_owner(wait, now)
+        .map(|deadline| (deadline, wait.token)))
 }
 
 pub(crate) unsafe fn hosted_driver_wait_wake_due(now: nt_time::TimeSnapshot) -> u64 {
@@ -81200,6 +81254,146 @@ pub(crate) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
     hosted_file_owners::generic_file_pump_unsettled_after(floor)
 }
 
+pub(crate) use hosted_file_owners::GenericFileEntryWaitSelector;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum GenericFileEntryReceiveScope {
+    Absent,
+    Exact(GenericFileEntryWaitSelector),
+    Fenced,
+}
+
+/// The nonqueued root may retain only a selected Hook File's own Zw wait.
+/// Presence of the local candidate selects the scope, never its authority;
+/// other service kinds keep their existing root handling.
+pub(crate) unsafe fn generic_file_entry_receive_scope() -> GenericFileEntryReceiveScope {
+    use GenericFileEntryReceiveScope as Scope;
+    if unsettled_queued_callback() { return Scope::Absent; }
+    let Some(candidate) = hosted_file_owners::entry_file_wait_candidate_after(0)
+        else { return Scope::Absent; };
+    if !hosted_kernel_file_control::has_wait_owner(candidate) { return Scope::Absent; }
+    let Some(receipt) = hosted_file_owners::retained_entry_file_wait_after(0)
+        else { return Scope::Fenced; };
+    if !hosted_kernel_file_control::retains_wait_for_owner(receipt.wait()) {
+        return Scope::Fenced;
+    }
+    Scope::Exact(receipt)
+}
+
+/// A queued claim and its newer Hook File can independently own waits. Keep
+/// both wake identities without opening a different queue claim or File row.
+struct QueuedZwWaitReceiveSelection {
+    scope: crate::executive_ingress::ReceiveScope,
+    callback: Option<crate::win32k_glue::ServiceWaitYield>,
+    file: Option<crate::win32k_glue::ServiceWaitYield>,
+    floor: u64,
+}
+
+unsafe fn select_queued_zw_wait_receive(
+    selector: QueuedCallbackSelector,
+) -> Result<Option<QueuedZwWaitReceiveSelection>, ()> {
+    use crate::executive_ingress::ReceiveScope;
+    if !matches!(queued_callback_root_action(),
+        Some(QueuedCallbackRootAction::NeedsChild(current)
+            | QueuedCallbackRootAction::ResumeRecordedStep(current)
+            | QueuedCallbackRootAction::RetryRestore(current)
+            | QueuedCallbackRootAction::ServiceOwnedWait(current)) if current == selector)
+    {
+        return Ok(None);
+    }
+    let floor = queued_callback_file_floor(selector).ok_or(())?;
+    let callback = hosted_work_queue_owner::queued_callback_retained_service_wait(selector)
+        .filter(|wait| hosted_kernel_file_control::has_wait_owner(*wait));
+    if callback.is_some_and(|wait| !hosted_kernel_file_control::retains_wait_for_owner(wait)) {
+        return Err(());
+    }
+    let file = if hosted_file_owners::entry_file_wait_candidate_after(floor)
+        .is_some_and(|wait| hosted_kernel_file_control::has_wait_owner(wait))
+    {
+        let wait = hosted_file_owners::retained_entry_file_wait_after(floor)
+            .ok_or(())?.wait();
+        if !hosted_kernel_file_control::retains_wait_for_owner(wait) { return Err(()); }
+        Some(wait)
+    } else {
+        None
+    };
+    let scope = if let Some(file) = file {
+        ReceiveScope::QueuedFileEntryZwWait {
+            claim: selector.sequence(), file: file.token, queued: callback.map(|wait| wait.token),
+        }
+    } else if let Some(callback) = callback {
+        ReceiveScope::QueuedZwWait(callback.token)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(QueuedZwWaitReceiveSelection { scope, callback, file, floor }))
+}
+
+pub(crate) unsafe fn queued_zw_wait_receive_scope(
+    selector: QueuedCallbackSelector,
+) -> Result<Option<crate::executive_ingress::ReceiveScope>, ()> {
+    Ok(select_queued_zw_wait_receive(selector)?.map(|selection| selection.scope))
+}
+
+/// Read-only readiness at the same receive boundary, including after a native
+/// arrival was retained. Revalidate the complete owner, not just its token.
+pub(crate) unsafe fn retained_zw_wait_receive_ready(
+    scope: crate::executive_ingress::ReceiveScope,
+) -> Result<bool, ()> {
+    use crate::executive_ingress::ReceiveScope;
+    match scope {
+        ReceiveScope::FileEntryZwWait(token) => {
+            let GenericFileEntryReceiveScope::Exact(selector) = generic_file_entry_receive_scope()
+                else { return Err(()); };
+            let wait = selector.wait();
+            if wait.token != token { return Err(()); }
+            // The normal File pass first publishes returned Hook terminals.
+            if returned_hook_pump_ready_after(0) { return Ok(false); }
+            hosted_kernel_file_control::wait_receive_ready_for_owner(wait, true)
+        }
+        ReceiveScope::QueuedZwWait(_) | ReceiveScope::QueuedFileEntryZwWait { .. } => {
+            let selector = match queued_callback_root_action() {
+                Some(QueuedCallbackRootAction::NeedsChild(selector)
+                    | QueuedCallbackRootAction::ResumeRecordedStep(selector)
+                    | QueuedCallbackRootAction::RetryRestore(selector)
+                    | QueuedCallbackRootAction::ServiceOwnedWait(selector)) => selector,
+                _ => return Err(()),
+            };
+            let selected = select_queued_zw_wait_receive(selector)?.ok_or(())?;
+            if selected.scope != scope { return Err(()); }
+            let returned_hook = returned_hook_pump_ready_after(selected.floor);
+            if let Some(wait) = selected.callback {
+                // Root settlement may reconcile this ACK before the child,
+                // but an acknowledged callback cannot restore over that child.
+                let allow_restore = !returned_hook
+                    && !generic_file_pump_unsettled_after(selected.floor);
+                if hosted_kernel_file_control::wait_receive_ready_for_owner(wait, allow_restore)? {
+                    return Ok(true);
+                }
+            }
+            if let Some(wait) = selected.file {
+                // Returned source publication precedes even File late-ACK
+                // reconciliation in the selected inner settlement pass.
+                if returned_hook { return Ok(false); }
+                return hosted_kernel_file_control::wait_receive_ready_for_owner(wait, true);
+            }
+            Ok(false)
+        }
+        _ => Err(()),
+    }
+}
+
+/// The newest exact suspended Hook File invocation may ACK its own Zw wait,
+/// while keeping the File IRP and parked entry parent in their existing row.
+pub(crate) unsafe fn service_generic_file_entry_wait_after(floor: u64) -> u64 {
+    let Some(receipt) = hosted_file_owners::retained_entry_file_wait_after(floor) else { return 0; };
+    let wait = receipt.wait();
+    let reconciled = hosted_kernel_file_control::reconcile_wait_for_owner(wait);
+    if reconciled != 0 { return reconciled; }
+    let Ok(handler) = crate::service_sec_image::registry_live_handler_pointer() else { return 0; };
+    hosted_kernel_file_control::redrive_wait_for_owner(&mut *handler, wait)
+}
+
 pub(crate) fn top_generic_file_waiting_for_child_after(floor: u64) -> Option<u64> {
     hosted_file_owners::top_generic_file_waiting_for_child_after(floor)
 }
@@ -81403,6 +81597,34 @@ impl FileIrpPumpContinuation {
 
     pub(super) fn deferred_running_lane(&self) -> Option<component_scheduler::DeferredRunningLane> {
         self.pump.as_ref().and_then(component_scheduler::HostedPumpRestore::deferred_running_lane)
+    }
+
+    pub(super) fn entry_file_wait_candidate(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {
+        self.pump.as_ref()?.entry_file_wait_candidate()
+    }
+
+    pub(super) unsafe fn retained_entry_file_service_wait(&self)
+        -> Option<(hosted_file_owners::EntryFileWaitOwner,
+            crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+            u64, crate::win32k_glue::ServiceWaitYield)>
+    {
+        if self.ready_for_child || self.child_step.is_some() { return None; }
+        let (owner, parent, parent_reply, wait) = self.pump.as_ref()?.retained_entry_file_service_wait()?;
+        (self.ingress_route == wait.route
+            && self.executor_tcb == wait.route.identity().executor
+            && owner.matches_dispatch(self.canonical_irp_id, self.dispatch_index))
+            .then_some((owner, parent, parent_reply, wait))
+    }
+
+    pub(super) unsafe fn parked_entry_file_service_wait(&self)
+        -> Option<(hosted_file_owners::EntryFileWaitOwner, crate::win32k_glue::ServiceWaitYield)>
+    {
+        if self.ready_for_child || self.child_step.is_some() { return None; }
+        let (owner, wait) = self.pump.as_ref()?.parked_entry_file_service_wait()?;
+        (self.ingress_route == wait.route
+            && self.executor_tcb == wait.route.identity().executor
+            && owner.matches_dispatch(self.canonical_irp_id, self.dispatch_index))
+            .then_some((owner, wait))
     }
 
     /// This dispatch retains a live owner wait, including an exact physical projection hold.
@@ -81691,6 +81913,39 @@ impl EntryFileWait {
                 && self.owner.current()
                 && runtime::nested::entry_file_parent_reply(parent.ticket) == Some(parent.parent_reply)
         })
+    }
+
+    /// Validate the parent's live exact hold and the child wait's canonical
+    /// retained custody. Neither an ACKed nor an uncertain Reply may send anew.
+    pub(super) unsafe fn retained_child_owner(
+        self,
+        handle: &crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
+        wait: crate::win32k_glue::ServiceWaitYield,
+    ) -> Option<hosted_file_owners::EntryFileWaitOwner> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let parent = self.parent?;
+        if handle.ticket() != parent.ticket || parent.route != wait.route
+            || parent.dispatch != wait.dispatch
+            || runtime::nested::entry_file_parent_reply(parent.ticket) != Some(parent.parent_reply)
+            || runtime::retained_service_wait_current_exact(
+                wait.route, wait.dispatch, wait.reply, wait.token).ok() != Some(true)
+        {
+            return None;
+        }
+        Some(self.owner)
+    }
+
+    /// The File invocation is parked now; authenticate the sealed child and
+    /// actual held parent without pretending its row is actively Dispatch.
+    pub(super) unsafe fn parked_child_owner(
+        self,
+        handle: &crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
+        wait: crate::win32k_glue::ServiceWaitYield,
+    ) -> Option<hosted_file_owners::EntryFileWaitOwner> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let owner = self.retained_child_owner(handle, wait)?;
+        (runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+            == Some((wait.reply, wait.token))).then_some(owner)
     }
 
     pub(super) fn parent_is(

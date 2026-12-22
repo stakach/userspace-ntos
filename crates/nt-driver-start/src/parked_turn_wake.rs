@@ -500,6 +500,17 @@ impl DueOwnerGuard {
         owners: &[(Option<u64>, u64)],
         publication: Option<(u64, u64)>,
     ) -> Option<(u64, u64)> {
+        self.select_with_publications(now, owners, &[publication])
+    }
+
+    /// Independent due owners may each replace their publication without
+    /// changing their timestamp. Only the corresponding due source contributes.
+    pub fn select_with_publications(
+        &mut self,
+        now: u64,
+        owners: &[(Option<u64>, u64)],
+        publications: &[Option<(u64, u64)>],
+    ) -> Option<(u64, u64)> {
         let armed = || {
             owners
                 .iter()
@@ -513,12 +524,17 @@ impl DueOwnerGuard {
                     .fold(identity.unwrap_or(0xcbf2_9ce4_8422_2325), |hash, word| {
                         (hash ^ word).wrapping_mul(0x100_0000_01b3)
                     });
-                Some(match publication {
-                    Some((owner_source, epoch)) if owner_source == source => {
-                        (hash ^ epoch).wrapping_mul(0x100_0000_01b3)
-                    }
-                    _ => hash,
-                })
+                Some(
+                    match publications
+                        .iter()
+                        .flatten()
+                        .find_map(|&(owner_source, epoch)| {
+                            (owner_source == source).then_some(epoch)
+                        }) {
+                        Some(epoch) => (hash ^ epoch).wrapping_mul(0x100_0000_01b3),
+                        None => hash,
+                    },
+                )
             },
         );
         let fresh_due = due.is_some() && due != self.seen;

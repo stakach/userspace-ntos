@@ -193,13 +193,13 @@ struct PumpChannel { route: PeerRoute, reply_cap: u64 }
 // Exact root scheduling/selector/held-owner witnesses are controlled fixture boundaries.
 // The real ordinary scope, root receive gate, executor settle and consumed rescan branch run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor }
+pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim:u64, file:u64, queued:Option<u64> } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained, ParentRetained(runtime::nested::NestedRestoreTicket), ParentQuarantined(runtime::nested::NestedRestoreTicket), ParentAcquireRetained, RootRetained(pump::AutonomousContinuationTicket) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveOutcome {
     Empty, RetainedFailure(ReceiveRetention), AutonomousContained, AutonomousRootRetained(pump::AutonomousContinuationTicket),
-    Message(Received), OuterBoundary(()), PageBusy(()),
+    Message(Received), OuterBoundary(()), PageBusy(()), RetainedZwWaitReady(ReceiveScope),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveRetention { AutonomousRetirement }
@@ -222,7 +222,12 @@ enum Turn { Rescan, Next, Exit }
 struct RootAutonomousContinuation { ticket: pump::AutonomousContinuationTicket, selector: u64 }
 #[derive(Default)] struct Gate;
 impl Gate { fn clear(&mut self) {} }
+#[derive(Default)] struct ParkedTurns;
+impl ParkedTurns {
+    unsafe fn retained_zw_wait_receipt_exact(&self, _: ReceiveScope) -> bool { false }
+}
 #[derive(Default)] struct Ingress {
+    parked_turns: ParkedTurns,
     receive_page_progress: Gate, receive_page_holder_ingress: Gate,
     pending_page_busy: Option<()>, receive_boundary: Option<()>,
     autonomous_root_continuation: Option<RootAutonomousContinuation>,
