@@ -1522,6 +1522,58 @@ fn registered_create_name_source(
             == Some((row.ticket, row.allocation))).then_some(row.allocation)
 }
 
+/// Reconcile an already authenticated CREATE terminal or retiring File binding under
+/// the same source -> catalog -> pool ownership order as ordinary source retirement.
+/// The storage catalog owns adoption and the actual old-name physical free.
+pub(super) unsafe fn reconcile_file_create_name(
+    instance_index: usize,
+    inst: DriverInstance,
+    file_id: u64,
+    file_address: u64,
+    binding_generation: u64,
+    canonical_irp: Option<u64>,
+    retiring: bool,
+) -> Result<(), nt_status::NtStatus> {
+    let domain = instance_domain_identity(inst).ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
+    if !inst.used || instance(instance_index).is_none_or(|current| {
+        instance_domain_identity(current) != Some(domain) || current.pml4 != inst.pml4
+            || current.exec_pool_va != inst.exec_pool_va || current.pool_frame_base != inst.pool_frame_base
+    }) {
+        return Err(nt_status::NtStatus::INVALID_HANDLE);
+    }
+    let _guard = lock();
+    hosted_device_allocations::reconcile_create_name(
+        inst, file_id, file_address, binding_generation, canonical_irp, retiring,
+        |identity| create_name_source_allocation_unowned(instance_index, inst, domain, identity),
+    )
+}
+
+/// Called only under the source and pool locks. Both the original and replacement
+/// must remain outside all other source ownership. File teardown does not retire mutex
+/// registrations, so even idle registrations are ineligible for adoption as a name.
+unsafe fn create_name_source_allocation_unowned(
+    instance_index: usize,
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    identity: SourcePoolAllocationIdentity,
+) -> bool {
+    let address = identity.component_address;
+    let pool = (address, identity.pool_generation);
+    exact_pool_identity_unlocked(inst, address, 1) == Some(identity)
+        && matches!(ledger().pool_free_admission(instance_index, domain, address),
+            Ok(SourcePoolFreeAdmission::Unregistered))
+        && !caller_graph_protects_current_member_unlocked(inst, domain, address)
+        && [SourceIrpOwner::HostedDriver(instance_index), SourceIrpOwner::HostedCaller(instance_index)]
+            .iter().all(|owner| !auxiliary().protected_pool_child(*owner, domain, address)
+                && !scsi_children().protects_pool(*owner, domain, address))
+        && !hosted_driver_dynamic_type::owns_type_allocation(instance_index, address)
+        && !hosted_driver_dynamic_type::owns_object_allocation(instance_index, address)
+        && !hosted_mmio_broker::hosted_pool_owned_mmio::has_source_rows(inst, address)
+        && !hosted_driver_kmutex::has_pool_registration(domain, pool)
+        && !hosted_driver_guarded_mutex::has_pool_registration(domain, pool)
+
+}
+
 /// Allocation lifetime effects shared by authenticated ordinary and IRQ arena ingress.
 /// This does not admit IRPs or construct a logical caller on behalf of an interrupt lane.
 pub(super) fn retire_allocation(

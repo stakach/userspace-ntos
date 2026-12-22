@@ -172,6 +172,10 @@ pub(super) fn retire_domain(domain: HostedDomainIdentity) {
         .expect("hosted mutex owner survived quiesced domain retirement");
 }
 
+pub(super) fn has_pool_registration(domain: HostedDomainIdentity, pool: (u64, u64)) -> bool {
+    manager().has_pool_registration(domain_key(domain), pool)
+}
+
 pub(super) fn pool_free_admission(
     domain: HostedDomainIdentity,
     allocation: (u64, u64),

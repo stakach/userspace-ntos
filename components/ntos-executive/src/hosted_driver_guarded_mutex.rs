@@ -251,6 +251,10 @@ pub(super) fn retire_domain(domain: HostedDomainIdentity) {
     }
 }
 
+pub(super) fn has_pool_registration(domain: HostedDomainIdentity, pool: (u64, u64)) -> bool {
+    registrations().iter().any(|row| row.domain == domain && row.pool == Some(pool))
+}
+
 pub(super) fn pool_free_admission(domain: HostedDomainIdentity, pool: (u64, u64)) -> bool {
     registrations().iter().filter(|row| row.domain == domain && row.pool == Some(pool))
         .all(|row| store().idle(row.exec as *mut u8) == Ok(true))

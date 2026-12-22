@@ -47,10 +47,15 @@ fn pool_free_waits_for_owner_and_revokes_the_exact_allocation_generation() {
     let pool = (0x2000, 9);
     let key = manager.initialize_with_pool(domain, 0x2010, Some(pool)).unwrap();
     assert_eq!(manager.wait(key, 21).unwrap(), KmutexWait::Acquired { count: 0 });
+    assert!(manager.has_pool_registration(domain, pool));
+    assert!(!manager.has_pool_registration(domain, (0x2000, 10)));
+    assert!(!manager.has_pool_registration((7, 12), pool));
     assert!(!manager.pool_free_admission(domain, pool));
     assert_eq!(manager.release(key, 21).unwrap(), 0);
     assert!(manager.pool_free_admission(domain, pool));
+    assert!(manager.has_pool_registration(domain, pool));
     manager.retire_pool(domain, pool).unwrap();
+    assert!(!manager.has_pool_registration(domain, pool));
     assert_eq!(manager.wait(key, 21), Err(KmutexError::Stale));
     assert!(manager.pool_free_admission(domain, (0x2000, 10)));
 }
