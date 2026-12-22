@@ -485,6 +485,11 @@ pub(super) unsafe fn admission_pending() -> bool {
     matches!((&*core::ptr::addr_of!(WORK)).as_ref(), Some(Work::AdmissionPending { .. }))
 }
 
+/// Includes admission retries and stalled owners which may not hold the reserve.
+pub(super) unsafe fn owner_retained() -> bool {
+    (&*core::ptr::addr_of!(WORK)).is_some()
+}
+
 /// The header recheck this fold is waiting on, while it is rechecking.
 pub(crate) unsafe fn recheck_id() -> Option<u64> {
     match (&*core::ptr::addr_of!(WORK)).as_ref() {

@@ -6067,12 +6067,14 @@ fn checkpoint_service_loop_volume(nt_handler: &mut ExecNtHandler) -> u32 {
     owe_lazy_volume_checkpoint(nt_handler);
     // An ordinary snapshot must not capture post-WAL namespace or CM state while preserving
     // the old replay base. The fold owns both snapshot slots and stages CM's SYSTEM image.
-    // Required publication bypasses the background cadence; its Reply remains owed while a
-    // native fold has retained I/O. The checkpoint admission below independently rechecks the
-    // physical manifest under its reserve before writing any slot.
+    // Required publication bypasses the background cadence only for dirty volume bytes or a
+    // retained fold. A newly durable WAL suffix after a clean capture does not require another
+    // fold for this checkpoint episode. The checkpoint below still acquires the exact reserve
+    // to settle its clean publication, and rechecks the physical manifest before any slot write.
     let fold_status = if nt_handler.writable_fs_commit_required
-        && (SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire) != 0
-            || crate::writable_fs::pre_capacity_fold_retry_deadline().is_some())
+        && (crate::writable_fs::system_wal_fold_owner_retained()
+            || (crate::writable_fs::snapshot_publication_owed()
+                && SYSTEM_WAL_FIRST_DIRTY_100NS.load(Ordering::Acquire) != 0))
         && !crate::writable_fs::legacy_snapshot_writes_allowed()
         && unsafe { crate::writable_fs::storage_path() }.serves_checkpoint()
     {
