@@ -3886,11 +3886,78 @@ fn take_deferred(id: u64) -> bool {
     deferred
 }
 
+/// Reconcile only the exact physical File storage owner retained by this canonical CREATE.
+/// Ordinary CREATEs with no deferred constructor retirement need no additional authority.
+fn reconcile_terminal_create_name(
+    id: u64, completion: &nt_io_manager::CompletedIrp,
+) -> Result<(), nt_status::NtStatus> {
+    use nt_status::NtStatus;
+    if !major::is_create_major(completion.major) {
+        return Ok(());
+    }
+    let owner_irp = row(id).irp_id;
+    if !hosted_device_allocations::has_pending_create_name_for_terminal(
+        completion.file_id.map(|file| file.raw()), owner_irp.unwrap_or(completion.id).raw(),
+    ) {
+        return Ok(());
+    }
+    if owner_irp != Some(completion.id)
+        || completion.completion_origin != nt_io_manager::IrpCompletionOrigin::Driver
+        || completion.status == NtStatus::PENDING
+    {
+        return Err(NtStatus::INVALID_HANDLE);
+    }
+    let file = completion.file_id.ok_or(NtStatus::INVALID_PARAMETER)?;
+    // The original dispatch may have forwarded through a different physical provider.
+    // Use only the per-stack authorities captured before entry, not a fresh route lookup.
+    for index in 0..row(id).authorities.len() {
+        let authority = row(id).authorities[index];
+        let Some(inst) = instance(authority.instance).filter(|inst| {
+            authority.live() && instance_domain_identity(*inst) == Some(authority.domain)
+        }) else { continue; };
+        let Some((address, generation)) = hosted_device_allocations::pending_create_name_for_file(
+            inst, file.raw(), completion.id.raw(),
+        )? else { continue; };
+        if io_manager_mut().hosted_file_identity_at(authority.domain, file, address)?
+            .is_none_or(|identity| identity.binding_generation() != generation)
+        {
+            return Err(NtStatus::INVALID_HANDLE);
+        }
+        // REPARSE preserves the replacement for advance_reparse's pre-ACK capture.
+        unsafe {
+            hosted_source_irp_ledger::reconcile_file_create_name(
+                authority.instance, inst, file.raw(), address, generation,
+                Some(completion.id.raw()), !completion.status.is_success(),
+            )?;
+        }
+    }
+    // A pending owner outside the retained physical stack, or with stale authority, must
+    // remain protected. Never turn failure to observe its binding into absence.
+    if hosted_device_allocations::has_pending_create_name_for_terminal(
+        Some(file.raw()), completion.id.raw(),
+    ) {
+        return Err(NtStatus::INVALID_HANDLE);
+    }
+    Ok(())
+}
+
+fn retain_create_name_refusal(id: u64, payload: Payload, status: nt_status::NtStatus) {
+    if matches!(status, nt_status::NtStatus::DEVICE_BUSY | nt_status::NtStatus::INSUFFICIENT_RESOURCES) {
+        retry_later(id, payload, status);
+    } else {
+        block(id, payload, status);
+    }
+}
+
 /// Publish a returned terminal as the IRP's ordinary completion, for a caller that was told
 /// `STATUS_PENDING` (#420). Its pending owner reads it as it reads a pended IRP's completion.
 fn publish_terminal(
     id: u64, irp_id: IrpId, terminal: ExternalFileIrpTerminal,
 ) -> Result<(), nt_status::NtStatus> {
+    if let Err(status) = reconcile_terminal_create_name(id, terminal.completion()) {
+        retain_create_name_refusal(id, Payload::Terminal(terminal), status);
+        return Err(status);
+    }
     trace_file_terminal_ack(1, id, irp_id, None);
     match io_manager_mut().queue_external_file_irp_terminal(terminal, row(id).output_capture) {
         Ok(completion) => {
@@ -3916,6 +3983,10 @@ fn retire_returned_terminal(
     id: u64, irp_id: IrpId, terminal: ExternalFileIrpTerminal,
 ) -> DispatchResult {
     let completion = *terminal.completion();
+    if let Err(status) = reconcile_terminal_create_name(id, &completion) {
+        retain_create_name_refusal(id, Payload::Terminal(terminal), status);
+        return DispatchResult::Outstanding { irp_id };
+    }
     match io_manager_mut().retire_external_file_irp_terminal(terminal) {
         Ok((receipt, buffers)) => {
             trace_file_return_probe(78, irp_id);
@@ -4289,6 +4360,12 @@ fn ensure_completion(id: u64) -> Result<(), nt_status::NtStatus> {
             .blocked_status
             .unwrap_or(nt_status::NtStatus::DEVICE_BUSY));
     }
+    if row(id).completion.is_none()
+        && matches!(row(id).payload.as_ref(), Some(Payload::Terminal(_) | Payload::Completion(_)))
+        && monotonic_time_100ns() < row(id).retry_after
+    {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
     let payload = row(id)
         .payload
         .take()
@@ -4300,6 +4377,10 @@ fn ensure_completion(id: u64) -> Result<(), nt_status::NtStatus> {
                 .prepare_external_file_irp_completion_with_capture(retained, capture)
             {
                 Ok(completion) => {
+                    if let Err(status) = reconcile_terminal_create_name(id, completion.completion()) {
+                        retain_create_name_refusal(id, Payload::Completion(completion), status);
+                        return Err(status);
+                    }
                     row(id).completion = Some(*completion.completion());
                     keep(id, Payload::Completion(completion));
                     Ok(())
@@ -4315,6 +4396,19 @@ fn ensure_completion(id: u64) -> Result<(), nt_status::NtStatus> {
         Payload::NoEntry(receipt) => {
             row(id).payload = Some(Payload::NoEntry(receipt));
             Err(nt_status::NtStatus::DEVICE_BUSY)
+        }
+        Payload::Terminal(terminal) => {
+            let irp_id = terminal.completion().id;
+            publish_terminal(id, irp_id, terminal)
+        }
+        Payload::Completion(completion) if row(id).completion.is_none() => {
+            if let Err(status) = reconcile_terminal_create_name(id, completion.completion()) {
+                retain_create_name_refusal(id, Payload::Completion(completion), status);
+                return Err(status);
+            }
+            row(id).completion = Some(*completion.completion());
+            keep(id, Payload::Completion(completion));
+            Ok(())
         }
         payload @ (Payload::Completion(_) | Payload::Copy(_) | Payload::Acknowledgement(_)) => {
             row(id).payload = Some(payload);
