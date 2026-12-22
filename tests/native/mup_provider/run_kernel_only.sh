@@ -96,4 +96,4 @@ fi
 
 python3 tests/native/mup_provider/verify_log.py --verify-log "$RUN_LOG"
 
-echo "Mup/provider registration, File WRITE, immediate/pending cross-domain READ, FLUSH and QUERY_INFORMATION, controlled pending failures, section-shaped class 5/class 6 metadata and pending page READ, Zw READ/QUERY, and CREATE/CLEANUP/CLOSE verified (IRP-level only): $RUN_LOG"
+echo "Mup/provider registration, File WRITE, immediate/pending cross-domain READ, FLUSH and QUERY_INFORMATION, controlled pending failures, section-shaped class 5/class 6 metadata and pending page READ, Zw READ/QUERY, and CREATE/CLEANUP/CLOSE verified (IRP-level only), plus native system thread wait/close: $RUN_LOG"

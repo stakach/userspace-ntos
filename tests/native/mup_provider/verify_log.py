@@ -145,14 +145,48 @@ def verify(text):
     return source["file"], provider["file"], source["generation"]
 
 
+
+def verify_system_thread_wait(text):
+    """Require the exact same handle across the source-built wait/close proof."""
+    lines = text.splitlines()
+    records = [(position, line) for position, line in enumerate(lines)
+               if "[thread-wait-" in line]
+    expected = (
+        ("probe", "poll=0x00000102 timeout=0x00000102"),
+        ("child", "event=0x00000000"),
+        ("joined", "wait=0x00000000 poll=0x00000000"),
+        ("closed", "close=0x00000000 rewait=0xc0000008"),
+    )
+    if len(records) != len(expected):
+        raise ValueError("missing or duplicate system thread wait receipt")
+    handle = None
+    for (_, line), (stage, result) in zip(records, expected):
+        match = re.fullmatch(rf"\[thread-wait-{stage}\] handle=(0x[0-9a-f]{{16}}) {result}", line)
+        if match is None:
+            raise ValueError(f"malformed or misordered system thread wait receipt: {line}")
+        current = int(match[1], 16)
+        if current == 0 or handle is not None and current != handle:
+            raise ValueError("invalid or foreign system thread wait handle")
+        handle = current
+    # The worker must finish this probe before beginning its existing File work.
+    first_primary = next(position for position, line in enumerate(lines)
+                         if line == "[inline-mpr-begin]")
+    if records[-1][0] >= first_primary:
+        raise ValueError("system thread wait proof did not precede the existing Mup probe")
+    return handle
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify-log", required=True, type=Path)
     args = parser.parse_args()
     try:
-        source, provider, generation = verify_primary_execution(args.verify_log.read_text())
+        text = args.verify_log.read_text()
+        source, provider, generation = verify_primary_execution(text)
+        handle = verify_system_thread_wait(text)
     except (ValueError, OSError) as error:
         parser.exit(1, f"Mup pending failure proof rejected: {error}\n")
+    print(f"System thread wait/close proof: handle=0x{handle:016x}")
     print(f"Mup pending failure delivery/File reference proof: source=0x{source:016x} "
           f"provider=0x{provider:016x} generation=0x{generation:016x}")
 
