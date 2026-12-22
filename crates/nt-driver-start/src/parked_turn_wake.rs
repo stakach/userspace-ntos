@@ -524,11 +524,17 @@ impl DueOwnerGuard {
                     .fold(identity.unwrap_or(0xcbf2_9ce4_8422_2325), |hash, word| {
                         (hash ^ word).wrapping_mul(0x100_0000_01b3)
                     });
-                Some(match publications.iter().flatten().find_map(|&(owner_source, epoch)|
-                    (owner_source == source).then_some(epoch)) {
-                    Some(epoch) => (hash ^ epoch).wrapping_mul(0x100_0000_01b3),
-                    None => hash,
-                })
+                Some(
+                    match publications
+                        .iter()
+                        .flatten()
+                        .find_map(|&(owner_source, epoch)| {
+                            (owner_source == source).then_some(epoch)
+                        }) {
+                        Some(epoch) => (hash ^ epoch).wrapping_mul(0x100_0000_01b3),
+                        None => hash,
+                    },
+                )
             },
         );
         let fresh_due = due.is_some() && due != self.seen;
