@@ -80,6 +80,25 @@ unsafe fn local_candidate(_:Wait)->bool{false}
 unsafe fn local_retained(_:Wait)->bool{false}
 "#);
     }
+    if CONTROL.contains("pub(crate) unsafe fn reconcile_wait_for_owner(") {
+        fixture.push_str(item(CONTROL,"pub(crate) unsafe fn reconcile_wait_for_owner("));
+        fixture.push_str(r#"
+unsafe fn scoped_reconcile(_: &mut ExecNtHandler,wait:Wait)->u64 { reconcile_wait_for_owner(wait) }
+"#);
+    } else {
+        // The current actual scoped entry is Parked-only and leaves an entered
+        // Reply with its ordinary semantic retirement owner, even when ACK is known.
+        fixture.push_str(r#"
+unsafe fn scoped_reconcile(h:&mut ExecNtHandler,wait:Wait)->u64 {
+    if WAITS.iter().filter_map(Option::as_ref).any(|row|
+        (row.route,row.dispatch,row.reply,row.token)==(wait.route,wait.dispatch,wait.reply,wait.token)
+        && row.reply_entered)
+    {
+        redrive_wait_for_owner(h,wait)
+    } else { 0 }
+}
+"#);
+    }
     fixture.push_str(CASES);
     fixture.push_str("\n}\n");
     let dir=std::env::temp_dir().join(format!("ntos-zw-file-wait-exact-owner-{}-{}",std::process::id(),
@@ -113,6 +132,8 @@ static RETAINED:std::sync::Mutex<Vec<Wait>>=std::sync::Mutex::new(Vec::new());
 static SIGNALS:std::sync::Mutex<Vec<u64>>=std::sync::Mutex::new(Vec::new());
 static ATTEMPTS:std::sync::Mutex<Vec<(Wait,i32)>>=std::sync::Mutex::new(Vec::new());
 static ACKS:std::sync::Mutex<Vec<Wait>>=std::sync::Mutex::new(Vec::new());
+static CANON_ACKS:std::sync::Mutex<Vec<Wait>>=std::sync::Mutex::new(Vec::new());
+static RECONCILIATIONS:AtomicU64=AtomicU64::new(0);
 // 0 ACK; 1 certified no effect; 2 uncertain entry.
 static OUTCOME:AtomicU64=AtomicU64::new(0);
 static RELEASES:std::sync::Mutex<Vec<u64>>=std::sync::Mutex::new(Vec::new());
@@ -154,8 +175,19 @@ mod runtime {
         Ok(LIVE.lock().unwrap().contains(&identity(r,d,p,t)))
     }
     pub fn retained_service_cancelled(_:u64,_:u64,_:u64,_:u64)->bool { false }
+    pub fn acknowledged_service_wait_identity(r:u64,d:u64)->Result<Option<(u64,u64)>,()>{
+        Ok(CANON_ACKS.lock().unwrap().iter().find(|w|(w.route,w.dispatch)==(r,d))
+            .map(|w|(w.reply,w.token)))
+    }
     pub fn reconcile_retained_service_reply(r:u64,d:u64,p:u64,t:u64)->Result<bool,()> {
-        Ok(ACKS.lock().unwrap().contains(&identity(r,d,p,t)))
+        let wait=identity(r,d,p,t);
+        RECONCILIATIONS.fetch_add(1,Ordering::Relaxed);
+        let acknowledged=ACKS.lock().unwrap().contains(&wait);
+        if acknowledged {
+            let mut rows=CANON_ACKS.lock().unwrap();
+            if !rows.contains(&wait){rows.push(wait);}
+        }
+        Ok(acknowledged)
     }
     pub fn acknowledge_retained_service_cancellation(_:u64,_:u64,_:u64,_:u64)->Result<(),()> {
         panic!("no source cancellation in this fixture")
@@ -169,7 +201,7 @@ mod runtime {
         let mut live=LIVE.lock().unwrap();
         if !live.contains(&wait) { return Err(()); }
         match OUTCOME.load(Ordering::Relaxed) {
-            0=>{live.retain(|w|*w!=wait);ACKS.lock().unwrap().push(wait);Ok(())}
+            0=>{live.retain(|w|*w!=wait);ACKS.lock().unwrap().push(wait);CANON_ACKS.lock().unwrap().push(wait);Ok(())}
             1=>Err(()),
             2=>{live.retain(|w|*w!=wait);Err(())}
             _=>unreachable!(),
@@ -192,6 +224,7 @@ unsafe fn init()->ExecNtHandler {
     *RETAINED.lock().unwrap()=vec![FOREIGN,SELECTED];
     *SIGNALS.lock().unwrap()=vec![FOREIGN.token,STALE.token,SELECTED.token];
     ATTEMPTS.lock().unwrap().clear(); ACKS.lock().unwrap().clear(); RELEASES.lock().unwrap().clear();
+    CANON_ACKS.lock().unwrap().clear();RECONCILIATIONS.store(0,Ordering::Relaxed);
     NOW.store(1000,Ordering::Relaxed);OUTCOME.store(0,Ordering::Relaxed);
     ExecNtHandler{pm:Pm,file_completion:Completion}
 }
@@ -370,6 +403,61 @@ fn certified_no_effect_preserves_selection_and_only_actual_ack_counts_progress()
     assert_eq!(attempts(),vec![(SELECTED,STATUS_SUCCESS);2]);
     assert_eq!(WAIT_CURSOR.load(Ordering::Relaxed),0);
 } }
+#[test]
+fn exact_held_late_ack_reconciles_without_releasing_the_waitwork_row(){unsafe{
+    let mut h=init();
+    OUTCOME.store(2,Ordering::Relaxed);
+    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(attempts(),vec![(SELECTED,STATUS_SUCCESS)]);
+    assert!(WAITS[2].as_ref().unwrap().reply_entered);
+    assert_eq!(scoped_reconcile(&mut h,SELECTED),0,"unknown ACK is not progress");
+    assert!(!CANON_ACKS.lock().unwrap().contains(&SELECTED));
+    assert!(local_retained(SELECTED));
+    assert!(RELEASES.lock().unwrap().is_empty());
+    // Independent exact canonical receiver ACK becomes observable after refusal.
+    ACKS.lock().unwrap().push(SELECTED);
+    assert_eq!(scoped_reconcile(&mut h,SELECTED),1);
+    assert!(CANON_ACKS.lock().unwrap().contains(&SELECTED));
+    assert!(local_retained(SELECTED),"File and actor stay owned until normal semantic retirement");
+    assert!(WAITS[2].as_ref().unwrap().reply_entered);
+    assert!(RELEASES.lock().unwrap().is_empty());
+    let observations=RECONCILIATIONS.load(Ordering::Relaxed);
+    assert_eq!(scoped_reconcile(&mut h,SELECTED),0,"already acknowledged is not new progress");
+    assert_eq!(RECONCILIATIONS.load(Ordering::Relaxed),observations);
+    assert_eq!(attempts().len(),1,"never send the old Reply again");
+    assert_eq!(WAIT_CURSOR.load(Ordering::Relaxed),0);
+    assert_eq!(exact_deadline(SELECTED),None);
+    WAIT_CURSOR.store(2,Ordering::Relaxed);
+    redrive_waits(&mut h);
+    assert!(WAITS[2].is_none());
+    assert_eq!(*RELEASES.lock().unwrap(),vec![SELECTED.token]);
+    assert_eq!(attempts().len(),1);
+}}
+#[test]
+fn stale_foreign_executing_or_unentered_has_no_held_ack_reconciliation(){unsafe{
+    let mut h=init();
+    assert_eq!(scoped_reconcile(&mut h,SELECTED),0,"unentered row cannot reconcile ACK");
+    assert_eq!(RECONCILIATIONS.load(Ordering::Relaxed),0);
+    OUTCOME.store(2,Ordering::Relaxed);
+    assert_eq!(scoped(&mut h,SELECTED),0);
+    ACKS.lock().unwrap().push(SELECTED);
+    for wait in [Wait{route:99,..SELECTED},Wait{dispatch:99,..SELECTED},
+        Wait{reply:99,..SELECTED},STALE,Wait{token:99,..SELECTED}]{
+        assert_eq!(scoped_reconcile(&mut h,wait),0);
+    }
+    WAIT_EXECUTING.push(2);
+    assert_eq!(scoped_reconcile(&mut h,SELECTED),0);
+    WAIT_EXECUTING.clear();
+    WAITS.push(Some(new_work(SELECTED)));
+    assert_eq!(scoped_reconcile(&mut h,SELECTED),0);
+    WAITS.pop();
+    RETAINED.lock().unwrap().retain(|w|*w!=SELECTED);
+    assert_eq!(scoped_reconcile(&mut h,SELECTED),0);
+    assert_eq!(RECONCILIATIONS.load(Ordering::Relaxed),0);
+    assert!(CANON_ACKS.lock().unwrap().is_empty());
+    assert_eq!(attempts().len(),1);
+    assert!(RELEASES.lock().unwrap().is_empty());
+}}
 #[test]
 fn uncertain_entry_never_counts_as_ack_or_replays() { unsafe {
     let mut h=init();
