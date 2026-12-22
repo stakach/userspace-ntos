@@ -7,6 +7,12 @@ typedef int32_t NTSTATUS;
 typedef uint16_t WCHAR;
 typedef void *HANDLE;
 
+typedef struct {
+    HANDLE UniqueProcess;
+    HANDLE UniqueThread;
+} CLIENT_ID;
+_Static_assert(sizeof(CLIENT_ID) == 16 && offsetof(CLIENT_ID, UniqueThread) == 8, "CLIENT_ID x64 ABI");
+
 #define STATUS_SUCCESS ((NTSTATUS)0)
 #define STATUS_PENDING ((NTSTATUS)0x103)
 #define STATUS_UNSUCCESSFUL ((NTSTATUS)0xc0000001u)
@@ -192,7 +198,7 @@ __declspec(dllimport) int32_t __stdcall KeSetEvent(void *, int32_t, uint8_t);
 __declspec(dllimport) NTSTATUS __stdcall KeWaitForSingleObject(void *, uint32_t, uint32_t,
     uint8_t, int64_t *);
 __declspec(dllimport) NTSTATUS __stdcall PsCreateSystemThread(HANDLE *, uint32_t,
-    OBJECT_ATTRIBUTES *, HANDLE, void *, void (__stdcall *)(void *), void *);
+    OBJECT_ATTRIBUTES *, HANDLE, CLIENT_ID *, void (__stdcall *)(void *), void *);
 __declspec(dllimport) void __stdcall PsTerminateSystemThread(NTSTATUS);
 __declspec(dllimport) int __cdecl DbgPrint(const char *, ...);
 
@@ -1055,10 +1061,15 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
 
     HANDLE probe = NULL;
     OBJECT_ATTRIBUTES thread_attrs = {sizeof(thread_attrs), NULL, NULL, OBJ_KERNEL_HANDLE, NULL, NULL};
-    status = PsCreateSystemThread(&probe, SYNCHRONIZE, &thread_attrs, process, NULL, ThreadWaitChild, NULL);
-    DbgPrint("\n[thread-target-created] process=0x%08x%08x thread=0x%08x%08x status=0x%08x\n",
+    /* Poison both upper halves so a partial-width copyout cannot pass. */
+    CLIENT_ID client = {(HANDLE)UINTPTR_MAX, (HANDLE)UINTPTR_MAX};
+    status = PsCreateSystemThread(&probe, SYNCHRONIZE, &thread_attrs, process, &client, ThreadWaitChild, NULL);
+    DbgPrint("\n[thread-target-created] process=0x%08x%08x thread=0x%08x%08x status=0x%08x "
+             "pid=0x%08x%08x tid=0x%08x%08x\n",
              (uint32_t)((uintptr_t)process >> 32), (uint32_t)(uintptr_t)process,
-             (uint32_t)((uintptr_t)probe >> 32), (uint32_t)(uintptr_t)probe, (uint32_t)status);
+             (uint32_t)((uintptr_t)probe >> 32), (uint32_t)(uintptr_t)probe, (uint32_t)status,
+             (uint32_t)((uintptr_t)client.UniqueProcess >> 32), (uint32_t)(uintptr_t)client.UniqueProcess,
+             (uint32_t)((uintptr_t)client.UniqueThread >> 32), (uint32_t)(uintptr_t)client.UniqueThread);
     NTSTATUS process_close = ZwClose(process);
     DbgPrint("\n[thread-target-closed] process=0x%08x%08x close=0x%08x\n",
              (uint32_t)((uintptr_t)process >> 32), (uint32_t)(uintptr_t)process,
@@ -1074,7 +1085,7 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
         IoDeleteDevice(PrimaryProbeDevice);
         return process_close;
     }
-    /* This second worker still exercises the default null process target. */
+    /* This worker still requests the default process and no CLIENT_ID output. */
     HANDLE worker = NULL;
     status = PsCreateSystemThread(&worker, 0, NULL, NULL, NULL, ReadWorker, NULL);
     if (NT_SUCCESS(status) && worker != NULL) ZwClose(worker);
