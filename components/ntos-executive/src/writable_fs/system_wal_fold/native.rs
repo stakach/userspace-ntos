@@ -623,7 +623,7 @@ pub(crate) unsafe fn complete(ticket: FoldTicket, result: Result<&[u8], nt_statu
     match active.cursor.take().expect("completed fold cursor") {
         Cursor::First(commit) => {
             // Every request above was completed by the native executor after terminal + ACK.
-            let (image, generation, pair) = match unsafe { commit.finish_with_payload_and_paired_proof() } {
+            let (image, generation, mut pair) = match unsafe { commit.finish_with_payload_and_paired_proof() } {
                 Ok(parts) => parts,
                 Err(commit) => {
                     active.cursor = Some(Cursor::First(commit));
@@ -636,6 +636,10 @@ pub(crate) unsafe fn complete(ticket: FoldTicket, result: Result<&[u8], nt_statu
                 return Ok(SnapshotCompletion::Failed(stall_second_admission(slot, active, image, pair,
                     b"first-pair-anchor",
                     nt_fs::STATUS_DATA_ERROR)));
+            }
+            if pair.certify_canonical_volume_capture(generation, image.proof()).is_err() {
+                return Ok(SnapshotCompletion::Failed(stall_second_admission(slot, active, image, pair,
+                    b"first-replay-capacity-proof", nt_fs::STATUS_DATA_ERROR)));
             }
             WRITABLE_FS_SNAPSHOT_COMMITS.fetch_add(1, Ordering::Relaxed);
             WRITABLE_FS_SNAPSHOT_COMMIT_GENERATION.store(generation, Ordering::Relaxed);
@@ -655,7 +659,7 @@ pub(crate) unsafe fn complete(ticket: FoldTicket, result: Result<&[u8], nt_statu
             *slot = Some(Work::Active(active));
         }
         Cursor::Second(commit) => {
-            let (_image, generation, pair) = match unsafe { commit.finish_with_payload_and_paired_proof() } {
+            let (image, generation, mut pair) = match unsafe { commit.finish_with_payload_and_paired_proof() } {
                 Ok(parts) => parts,
                 Err(commit) => {
                     active.cursor = Some(Cursor::Second(commit));
@@ -668,10 +672,14 @@ pub(crate) unsafe fn complete(ticket: FoldTicket, result: Result<&[u8], nt_statu
             WRITABLE_FS_SNAPSHOT_COMMIT_GENERATION.store(generation, Ordering::Relaxed);
             WRITABLE_FS_SNAPSHOT_COMMIT_BYTES.store(active.bytes as u64, Ordering::Relaxed);
             if pair.anchor() != active.token.anchor() {
-                active.old_pair = Some(pair);
-                return Ok(SnapshotCompletion::Failed(stall(slot, active,
+                return Ok(SnapshotCompletion::Failed(stall_second_admission(slot, active, image, pair,
                     b"second-pair-anchor", nt_fs::STATUS_DATA_ERROR)));
             }
+            if pair.certify_canonical_volume_capture(generation, image.proof()).is_err() {
+                return Ok(SnapshotCompletion::Failed(stall_second_admission(slot, active, image, pair,
+                    b"second-replay-capacity-proof", nt_fs::STATUS_DATA_ERROR)));
+            }
+            drop(image);
             active.old_pair = Some(pair);
             let (start, sectors) = match snapshot_storage::wal_bounds(&active.lease) {
                 Ok(bounds) => bounds,

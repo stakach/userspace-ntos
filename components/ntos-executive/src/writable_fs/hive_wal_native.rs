@@ -271,6 +271,15 @@ pub(crate) unsafe fn poll_native_hive_journal(id: u64)
                     return Err(status);
                 }
             };
+            if let Err(status) = proof.check_named_hive_replay_capacity(
+                &lease, &continuation, journal.record.len(),
+            ) {
+                let (status, restored) = restore_unentered_recheck(
+                    lease, continuation, proof, status);
+                journal.phase = if restored { Phase::Released } else { Phase::Failed };
+                journal.failed = Some(status);
+                return Err(status);
+            }
             let mount = *lease.identity();
             let store = lease.store();
             // Anchor requests already carry store-relative-to-reserve LBAs.

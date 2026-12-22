@@ -997,7 +997,7 @@ pub(crate) unsafe fn checkpoint_dirty_volume() -> Result<bool, u32> {
     ) {
         Ok((generation, bytes)) => {
             if let Some((token, old_pair)) = authority {
-                let pair = match dev.store().verify_paired_wal_snapshot(&mut dev) {
+                let mut pair = match dev.store().verify_paired_wal_snapshot(&mut dev) {
                     Ok(pair) if pair.anchor() == token.anchor() => pair,
                     Ok(_) => {
                         SNAPSHOT_PUBLICATION.mark_dirty();
@@ -1016,6 +1016,19 @@ pub(crate) unsafe fn checkpoint_dirty_volume() -> Result<bool, u32> {
                         return Err(snapshot_store_error_status(error));
                     }
                 };
+                if pair.retain_matching_normalized_slots(&old_pair).is_err()
+                    || captured_image.as_ref().is_none_or(|image| {
+                        pair.certify_canonical_volume_capture(generation, image.proof()).is_err()
+                    })
+                {
+                    SNAPSHOT_PUBLICATION.mark_dirty();
+                    WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.store(true, Ordering::Release);
+                    core::mem::forget(token);
+                    core::mem::forget(old_pair);
+                    core::mem::forget(pair);
+                    core::mem::forget(dev);
+                    return Err(nt_fs::STATUS_DATA_ERROR);
+                }
                 drop(old_pair);
                 if let Err((status, token, pair)) = snapshot_storage::install_wal_continuation(&dev, token, pair) {
                     SNAPSHOT_PUBLICATION.mark_dirty();
@@ -1466,7 +1479,7 @@ fn publish_boot_wal_continuation(
     mut lease: snapshot_storage::Lease,
     token: nt_fs::RegistryWalContinuation,
 ) -> Result<(), BootSystemRestoreError> {
-    let pair = match lease.store().verify_paired_wal_snapshot(&mut lease) {
+    let pair = match lease.store().verify_paired_volume_snapshot(&mut lease) {
         Ok(pair) if pair.anchor() == token.anchor() => pair,
         Ok(_) => {
             WRITABLE_FS_SNAPSHOT_MOUNT_BLOCKED.store(true, Ordering::Release);

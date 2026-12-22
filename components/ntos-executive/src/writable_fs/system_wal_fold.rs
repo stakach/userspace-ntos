@@ -564,10 +564,10 @@ unsafe fn fold_retained(
         .map_err(|status| report_fold_failure(b"capture", status))?;
     let snapshot_bytes = snapshot.as_slice();
     let bytes = snapshot_bytes.len();
-    let generation = store.commit_next_with_wal_manifest(&mut work.lease, snapshot_bytes, folded)
+    let first_generation = store.commit_next_with_wal_manifest(&mut work.lease, snapshot_bytes, folded)
         .map_err(|error| report_fold_failure(b"first-snapshot", snapshot_store_error_status(error)))?;
     WRITABLE_FS_SNAPSHOT_COMMITS.fetch_add(1, Ordering::Relaxed);
-    WRITABLE_FS_SNAPSHOT_COMMIT_GENERATION.store(generation, Ordering::Relaxed);
+    WRITABLE_FS_SNAPSHOT_COMMIT_GENERATION.store(first_generation, Ordering::Relaxed);
     WRITABLE_FS_SNAPSHOT_COMMIT_BYTES.store(bytes as u64, Ordering::Relaxed);
     // The second commit replaces the other slot. Both must carry the folded base before the
     // rollover can publish a RESETTING header or erase any old WAL sectors.
@@ -577,7 +577,6 @@ unsafe fn fold_retained(
     WRITABLE_FS_SNAPSHOT_COMMIT_GENERATION.store(generation, Ordering::Relaxed);
     WRITABLE_FS_SNAPSHOT_COMMIT_BYTES.store(bytes as u64, Ordering::Relaxed);
 
-    drop(snapshot);
     let (start, sectors) = snapshot_storage::wal_bounds(&work.lease)?;
     if needs_epoch_rollover(manifest.high_water_end_lba, sectors) {
         let expected = nt_fs::WalSnapshotAnchor {
@@ -624,8 +623,14 @@ unsafe fn fold_retained(
         // It stays private until the exact CM checkpoint ACK has been observed.
         work.next_continuation = Some(token);
     }
-    let pair = store.verify_paired_wal_snapshot(&mut work.lease)
+    let mut pair = store.verify_paired_wal_snapshot(&mut work.lease)
         .map_err(snapshot_store_error_status)?;
+    if pair.certify_canonical_volume_capture(first_generation, snapshot.proof()).is_err()
+        || pair.certify_canonical_volume_capture(generation, snapshot.proof()).is_err()
+    {
+        return Err(nt_fs::STATUS_DATA_ERROR);
+    }
+    drop(snapshot);
     let token = work.next_continuation.as_ref().or(work.old_continuation.as_ref())
         .ok_or(nt_fs::STATUS_DEVICE_NOT_READY)?;
     if pair.anchor() != token.anchor() {

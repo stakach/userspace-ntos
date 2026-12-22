@@ -379,7 +379,7 @@ pub(super) unsafe fn complete(ticket: CheckpointTicket,
         write_sectors, .. }) = slot.take()
         else { unreachable!() };
     // Every cursor completion above came from exact native provider terminal + ACK.
-    let (generation, pair) = match unsafe { commit.finish_with_paired_proof() } {
+    let (image, generation, mut pair) = match unsafe { commit.finish_with_payload_and_paired_proof() } {
         Ok(result) => result,
         Err(commit) => {
             core::mem::forget(commit);
@@ -388,12 +388,16 @@ pub(super) unsafe fn complete(ticket: CheckpointTicket,
             return Ok(SnapshotCompletion::Failed(block(nt_fs::STATUS_DATA_ERROR)));
         }
     };
-    if pair.anchor() != token.anchor() {
+    if pair.anchor() != token.anchor()
+        || pair.certify_canonical_volume_capture(generation, image.proof()).is_err()
+    {
+        core::mem::forget(image);
         core::mem::forget(lease);
         core::mem::forget(token);
         core::mem::forget(pair);
         return Ok(SnapshotCompletion::Failed(block(nt_fs::STATUS_DATA_ERROR)));
     }
+    drop(image);
     if let Err((status, token, pair)) = snapshot_storage::install_wal_continuation(&lease, token, pair) {
         core::mem::forget(lease);
         core::mem::forget(token);
