@@ -16,6 +16,8 @@ fn actual_query_path_busy_and_kept_dispatch_preserve_owner() {
         "unsafe fn ready_for_nested_step(",
         "unsafe fn dispatch(",
         "unsafe fn advance(",
+        "unsafe fn advance_stopped_source(",
+        "unsafe fn release_unentered_owners(",
     ] {
         fixture.push_str(item(sig));
         fixture.push('\n');
@@ -68,7 +70,7 @@ fn actual_query_path_busy_and_kept_dispatch_preserve_owner() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&result.stderr)
     );
-    assert!(stdout.contains("test result: ok. 13 passed"), "{stdout}");
+    assert!(stdout.contains("test result: ok. 19 passed"), "{stdout}");
 }
 const SUPPORT: &str = r#"
 use std::num::NonZeroU64;
@@ -108,7 +110,10 @@ impl Caller {
     fn thread_id(self)->u32{11}
 }
 struct Actor;
-impl Actor {fn validate(&self,_:&())->Result<(),u32>{Ok(())}}
+impl Actor {
+    fn validate(&self,_:&())->Result<(),u32>{Ok(())}
+    fn is_held(&self)->bool{ACTOR_HELD.with(Cell::get)}
+}
 struct ExecNtHandler{pm:()}
 #[derive(Clone,Copy)]struct Provider{pml4:u64,tcb:u64}
 const PROVIDER:Provider=Provider{pml4:53,tcb:73};
@@ -131,6 +136,16 @@ thread_local!{
     static EXACT_PROVIDER:Cell<bool>=Cell::new(true);
     static ABORT_REFUSE:Cell<bool>=Cell::new(false);
     static KEPT_READY:Cell<bool>=Cell::new(false);
+    static KEPT_RESULT:Cell<DispatchMode>=Cell::new(DispatchMode::Terminal);
+    static TARGET_TERMINAL_READY:Cell<bool>=Cell::new(false);
+    static RETIRE_REFUSE:Cell<bool>=Cell::new(false);
+    static ACTOR_HELD:Cell<bool>=Cell::new(true);
+    static COLLECTS:Cell<u64>=Cell::new(0);
+    static TARGET_RETIRES:Cell<u64>=Cell::new(0);
+    static GRAPH_RETIRES:Cell<u64>=Cell::new(0);
+    static IRP_CANCELS:Cell<u64>=Cell::new(0);
+    static IRP_ACKS:Cell<u64>=Cell::new(0);
+    static ACTOR_RELEASES:Cell<u64>=Cell::new(0);
     static CANCELLED:Cell<bool>=Cell::new(false);
     static MATERIALIZED:Cell<u64>=Cell::new(0);
     static GRAPH_ABORTS:Cell<u64>=Cell::new(0);
@@ -149,6 +164,10 @@ impl Source{
     fn device_id(self)->u64{33}
     fn target_request(self,_:&[u8],tid:u64)->TargetRequest{assert_eq!(tid,11);TargetRequest}
     fn prepare(self)->Result<Prepared,()>{Ok(Prepared)}
+    fn retire_target_after_source_stop(&mut self,terminal:u64)->Result<u64,((),u64)>{
+        assert_eq!(terminal,71);bump(&TARGET_RETIRES);Ok(71)
+    }
+    fn release(&mut self)->Result<(),()>{bump(&RELEASES);Ok(())}
 }
 impl TargetRequest{
     fn dispatch_primary(self,_:Caller)->Result<hosted_file_owners::PlainDispatch,NtStatus>{
@@ -170,11 +189,23 @@ mod hosted_file_owners {
     pub enum DispatchResult{Returned{status:NtStatus,information:u64,buffers:Buffers},Outstanding{irp_id:IrpId}}
     pub enum PlainDispatch{Ready(DispatchResult),Keep}
     pub enum KeptCollect{Pending,Collected(Result<DispatchResult,NtStatus>),Absent}
+    // Controlled File-row sink. Actual readiness/collection predicate is tested
+    // independently at the File owner; mismatched selectors must not reach it.
+    pub fn kept_pump_ready(selector:u64)->bool{selector==17 && KEPT_READY.with(Cell::get)}
     pub fn collect_kept(kept:&mut Option<u64>)->KeptCollect{
-        if kept.is_none(){return KeptCollect::Absent;}
+        let Some(selector)=*kept else{return KeptCollect::Absent;};
+        bump(&COLLECTS);
+        if selector!=17 {
+            kept.take();return KeptCollect::Collected(Err(NtStatus(0xc0000008u32 as i32)));
+        }
         if !KEPT_READY.with(Cell::get){return KeptCollect::Pending;}
         kept.take();
-        KeptCollect::Collected(Ok(DispatchResult::Returned{status:NtStatus(0),information:4,buffers:Buffers}))
+        KeptCollect::Collected(match KEPT_RESULT.with(Cell::get){
+            DispatchMode::Terminal=>Ok(DispatchResult::Returned{status:NtStatus(0),information:4,buffers:Buffers}),
+            DispatchMode::Outstanding=>Ok(DispatchResult::Outstanding{irp_id:IrpId(91)}),
+            DispatchMode::Error=>Err(NtStatus(STATUS_INSUFFICIENT_RESOURCES_LOCAL)),
+            _=>panic!("unexpected collected result"),
+        })
     }
     pub fn keep_or_ready(kept:&mut Option<u64>,result:Result<PlainDispatch,NtStatus>)->Option<Result<DispatchResult,NtStatus>>{
         match result{
@@ -214,6 +245,10 @@ impl Graph {
         bump(&GRAPH_ABORTS);
         if ABORT_REFUSE.with(Cell::get){Err((STATUS_DEVICE_BUSY_LOCAL,self))}else{Ok(())}
     }
+    fn retire(self)->Result<(),(i32,Self)>{
+        bump(&GRAPH_RETIRES);
+        if RETIRE_REFUSE.with(Cell::get){Err((STATUS_DEVICE_BUSY_LOCAL,self))}else{Ok(())}
+    }
 }
 mod hosted_create_security_graph{
     use super::*;
@@ -247,7 +282,12 @@ impl Returned{
     }
 }
 fn io_manager_mut(){}
-fn completed_irp_exact(_:u64)->Option<()>{None}
+fn completed_irp_exact(irp:u64)->Option<()>{
+    assert_eq!(irp,91);TARGET_TERMINAL_READY.with(Cell::get).then_some(())
+}
+fn cancel_irp_if_pending(irp:u64)->Result<(),()>{assert_eq!(irp,91);bump(&IRP_CANCELS);Ok(())}
+fn acknowledge_completed_irp(irp:u64)->Result<(),()>{assert_eq!(irp,91);bump(&IRP_ACKS);Ok(())}
+mod completion_retry{pub fn retried(result:Result<(),()>)->Result<(),()>{result}}
 #[derive(Clone,Copy)]struct Ack{reply_entered:bool}
 #[derive(Clone,Copy)]struct BusyRetry{route:Option<u64>,epoch:Option<u64>,ready:bool}
 struct Work{
@@ -255,15 +295,22 @@ struct Work{
     caller:Caller,actor:Actor,route:u64,dispatch:u64,reply:u64,token:u64,
     graph:Option<Graph>,retained:Option<u64>,terminal:Option<u64>,canonical_irp:Option<IrpId>,
     had_canonical_irp:bool,source_released:bool,initial_status:Option<i32>,response:[u8;4],
+    cancel_requested:bool,completion:Option<u64>,
     abort_pending:bool,reply_entered:bool,busy_retry:Option<BusyRetry>,
 }
 impl Work {
     fn provider_still_exact(&self)->bool{EXACT_PROVIDER.with(Cell::get)}
     fn cancelled(&self)->bool{CANCELLED.with(Cell::get)}
     fn advance_ack(&mut self)->bool{panic!("unexpected new ACK")}
-    fn advance_stopped_source(&mut self)->bool{panic!("unexpected entered stop")}
-    fn release_unentered_owners(&mut self)->bool{self.source_released=true;bump(&RELEASES);true}
-    fn poll_provider(&mut self){}
+    fn actor_release(&mut self)->Result<(),u32>{
+        assert!(ACTOR_HELD.with(|held|held.replace(false)));bump(&ACTOR_RELEASES);Ok(())
+    }
+    fn poll_provider(&mut self){
+        if TARGET_TERMINAL_READY.with(Cell::get){
+            assert_eq!(self.canonical_irp,Some(IrpId(91)));
+            assert_eq!(self.retained.take(),Some(71));self.terminal=Some(71);
+        }
+    }
     fn publish_source(&mut self){assert!(self.terminal.is_some());bump(&SOURCE_PUBLISH)}
     fn reconcile_rejected_completion(&mut self,_:(),_:u64){panic!("not modeled")}
 }
@@ -293,6 +340,12 @@ fn work()->Work{
     TARGET_RETIRED.with(|v|v.set(false));TARGET_DIVERTIBLE.with(|v|v.set(false));WORKER_READY.with(|v|v.set(false));
     EXACT_PROVIDER.with(|v|v.set(true));ABORT_REFUSE.with(|v|v.set(false));
     KEPT_READY.with(|v|v.set(false));CANCELLED.with(|v|v.set(false));
+    KEPT_RESULT.with(|v|v.set(DispatchMode::Terminal));
+    TARGET_TERMINAL_READY.with(|v|v.set(false));RETIRE_REFUSE.with(|v|v.set(false));
+    ACTOR_HELD.with(|v|v.set(true));
+    for counter in [&COLLECTS,&TARGET_RETIRES,&GRAPH_RETIRES,&IRP_CANCELS,&IRP_ACKS,&ACTOR_RELEASES]{
+        counter.with(|v|v.set(0));
+    }
     for counter in [&MATERIALIZED,&GRAPH_ABORTS,&ATTEMPTS,&SOURCE_PUBLISH,&WAKE_ACCEPTED,&WAKE_REJECTED,&CANCEL_ACK,&RELEASES]{
         counter.with(|v|v.set(0));
     }
@@ -300,6 +353,7 @@ fn work()->Work{
         caller:Caller,actor:Actor,route:1,dispatch:2,reply:3,token:4,
         graph:None,retained:None,terminal:None,canonical_irp:None,had_canonical_irp:false,
         source_released:false,initial_status:None,response:[0;4],abort_pending:false,reply_entered:false,
+        cancel_requested:false,completion:None,
         busy_retry:None}
 }
 fn advance(w:&mut Work)->bool{unsafe{w.advance(&mut ExecNtHandler{pm:()})}}
@@ -424,5 +478,72 @@ fn assert_retained(w:&Work){
     assert!(!advance(&mut w));assert_retained(&w);
     assert_eq!(w.canonical_irp,Some(IrpId(91)));assert!(w.retained.is_some()&&w.graph.is_some());
     assert!(!advance(&mut w));assert_eq!(count(&ATTEMPTS),1);assert_eq!(count(&GRAPH_ABORTS),0);
+}
+
+fn kept_work()->Work{
+    let mut w=work();MODE.with(|v|v.set(DispatchMode::Keep));
+    assert!(!advance(&mut w));assert!(w.kept_pump.is_some());assert_retained(&w);
+    w
+}
+fn assert_canceled_cleanup(w:&Work){
+    assert!(!w.reply_entered);assert!(w.source_released);
+    assert!(w.kept_pump.is_none() && w.graph.is_none() && w.canonical_irp.is_none());
+    assert_eq!(count(&CANCEL_ACK),1);assert_eq!(count(&RELEASES),1);
+    assert_eq!(count(&ACTOR_RELEASES),1);assert_eq!(count(&ATTEMPTS),1);
+    assert_eq!(count(&MATERIALIZED),1);assert_eq!(count(&SOURCE_PUBLISH),0);
+    assert_eq!(count(&WAKE_ACCEPTED),0);assert_eq!(count(&WAKE_REJECTED),0);
+}
+#[test]fn suspended_kept_query_is_not_nested_ready_until_exact_return(){
+    let mut w=kept_work();let before=count(&COLLECTS);
+    assert!(!ready(&w));assert!(!advance(&mut w));assert_eq!(count(&COLLECTS),before);
+    KEPT_READY.with(|v|v.set(true));assert!(ready(&w));
+    assert!(!advance(&mut w));assert_eq!(count(&WAKE_ACCEPTED),1);
+    assert_eq!(count(&ATTEMPTS),1);assert_eq!(count(&MATERIALIZED),1);
+}
+#[test]fn stopped_query_collects_terminal_then_retires_exact_existing_owners(){
+    let mut w=kept_work();let graph=w.graph.as_ref().unwrap().0;
+    CANCELLED.with(|v|v.set(true));
+    assert!(!advance(&mut w));assert_retained(&w);assert_eq!(w.graph.as_ref().unwrap().0,graph);
+    KEPT_READY.with(|v|v.set(true));
+    assert!(ready(&w));assert!(advance(&mut w));assert_canceled_cleanup(&w);
+    assert_eq!(count(&TARGET_RETIRES),1);assert_eq!(count(&GRAPH_RETIRES),1);
+    assert_eq!(count(&GRAPH_ABORTS),0);assert_eq!(count(&IRP_CANCELS),0);
+}
+#[test]fn stopped_query_collects_outstanding_then_waits_for_real_pending_terminal(){
+    let mut w=kept_work();let graph=w.graph.as_ref().unwrap().0;
+    CANCELLED.with(|v|v.set(true));KEPT_READY.with(|v|v.set(true));
+    KEPT_RESULT.with(|v|v.set(DispatchMode::Outstanding));
+    assert!(!advance(&mut w));assert_retained(&w);
+    assert_eq!(w.graph.as_ref().unwrap().0,graph);assert!(w.kept_pump.is_none());
+    assert_eq!(w.canonical_irp,Some(IrpId(91)));assert!(w.retained.is_some());
+    assert_eq!(count(&IRP_CANCELS),1);assert_eq!(count(&TARGET_RETIRES),0);
+    assert!(!advance(&mut w));assert_eq!(count(&IRP_CANCELS),1);assert_eq!(count(&IRP_ACKS),0);
+    TARGET_TERMINAL_READY.with(|v|v.set(true));assert!(ready(&w));
+    assert!(advance(&mut w));assert_canceled_cleanup(&w);assert_eq!(count(&IRP_ACKS),1);
+    assert_eq!(count(&TARGET_RETIRES),1);assert_eq!(count(&GRAPH_RETIRES),1);
+}
+#[test]fn stopped_query_mismatched_kept_selector_never_aborts_or_releases(){
+    let mut w=kept_work();let graph=w.graph.as_ref().unwrap().0;let before=count(&COLLECTS);
+    w.kept_pump=Some(18);CANCELLED.with(|v|v.set(true));KEPT_READY.with(|v|v.set(true));
+    assert!(!ready(&w));assert!(!advance(&mut w));assert_retained(&w);
+    assert_eq!(w.kept_pump,Some(18));assert_eq!(w.graph.as_ref().unwrap().0,graph);
+    assert_eq!(count(&COLLECTS),before);assert_eq!(count(&GRAPH_ABORTS),0);
+}
+#[test]fn stopped_query_certified_no_entry_aborts_one_unentered_graph(){
+    let mut w=kept_work();CANCELLED.with(|v|v.set(true));KEPT_READY.with(|v|v.set(true));
+    KEPT_RESULT.with(|v|v.set(DispatchMode::Error));
+    let done=advance(&mut w);if !done {assert!(advance(&mut w));}
+    assert_canceled_cleanup(&w);assert_eq!(count(&GRAPH_ABORTS),1);
+    assert_eq!(count(&GRAPH_RETIRES),0);assert_eq!(count(&TARGET_RETIRES),0);
+}
+#[test]fn stopped_query_retains_graph_across_exact_terminal_cleanup_refusal(){
+    let mut w=kept_work();let graph=w.graph.as_ref().unwrap().0;
+    CANCELLED.with(|v|v.set(true));KEPT_READY.with(|v|v.set(true));
+    RETIRE_REFUSE.with(|v|v.set(true));assert!(!advance(&mut w));assert_retained(&w);
+    assert!(w.kept_pump.is_none());assert_eq!(w.graph.as_ref().unwrap().0,graph);
+    assert_eq!(w.completion,Some(71));assert_eq!(count(&TARGET_RETIRES),1);
+    assert_eq!(count(&GRAPH_RETIRES),1);assert_eq!(count(&CANCEL_ACK),0);
+    RETIRE_REFUSE.with(|v|v.set(false));assert!(advance(&mut w));assert_canceled_cleanup(&w);
+    assert_eq!(count(&TARGET_RETIRES),1);assert_eq!(count(&GRAPH_RETIRES),2);
 }
 "#;
