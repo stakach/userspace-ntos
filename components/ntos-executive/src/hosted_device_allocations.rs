@@ -1026,6 +1026,22 @@ pub(super) unsafe fn defer_create_name_free_unlocked(
     Ok(())
 }
 
+/// Conservative presence check before ordinary CREATE terminal handling. Either identity
+/// is enough to require exact reconciliation; contradictory completion fields must not
+/// hide a pending owner. This observation grants no retirement authority.
+pub(super) fn has_pending_create_name_for_terminal(
+    file_id: Option<u64>,
+    canonical_irp: u64,
+) -> bool {
+    let _guard = lock();
+    file_rows().iter().any(|row| {
+        row.deferred_name_owner.is_some_and(|owner| {
+            file_id == Some(row.file_id) || file_id == Some(owner.file_id)
+                || canonical_irp != 0 && canonical_irp == owner.canonical_irp
+        })
+    })
+}
+
 /// Find the pending owner of the actual canonical CREATE before terminal publication.
 /// The terminal caller authenticates this instance and canonical File/IRP; the selector
 /// is read-only and reconciliation rechecks the returned binding under both locks.

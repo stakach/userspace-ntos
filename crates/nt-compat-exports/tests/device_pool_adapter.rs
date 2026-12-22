@@ -1049,6 +1049,7 @@ fn exact_bound_create_defers_constructor_name_retirement_until_replacement_is_ow
     unsafe {
         let (owner, replacement) = populate_create_name_fixture(&pool, 910);
         assert_eq!(native::file_storage_bound_generation(pool.inst, owner.file_id, owner.file), Some(3));
+        assert!(!native::has_pending_create_name_for_terminal(Some(owner.file_id), owner.canonical_irp));
         assert_eq!(active_create_name_free(pool.inst, owner, owner.name), nt_status::NtStatus::PENDING);
         assert_eq!(active_create_name_free(pool.inst, owner, owner.name), nt_status::NtStatus::PENDING);
         let mut foreign_irp = owner;
@@ -1061,6 +1062,12 @@ fn exact_bound_create_defers_constructor_name_retirement_until_replacement_is_ow
         assert_eq!(free_state(&pool, owner.file), Some(false));
         assert_eq!(native::pending_create_name_for_file(pool.inst, owner.file_id, owner.canonical_irp), Ok(Some((owner.file, owner.binding))));
         assert!(native::pending_create_name_for_file(pool.inst, owner.file_id, foreign_irp.canonical_irp).is_err());
+        assert!(native::has_pending_create_name_for_terminal(Some(owner.file_id), owner.canonical_irp));
+        assert!(native::has_pending_create_name_for_terminal(Some(owner.file_id), foreign_irp.canonical_irp));
+        assert!(native::has_pending_create_name_for_terminal(Some(owner.file_id + 1), owner.canonical_irp));
+        assert!(native::has_pending_create_name_for_terminal(None, owner.canonical_irp));
+        assert!(!native::has_pending_create_name_for_terminal(Some(owner.file_id + 1), foreign_irp.canonical_irp));
+        assert!(!native::has_pending_create_name_for_terminal(None, 0));
         write_unaligned((pool.inst.exec_pool_va + PAYLOAD + 0x60) as *mut u64, replacement);
         assert_eq!(reconcile_create_name_fixture(&pool, owner, false, |_| true), Ok(()), "valid exact replacement must reconcile before terminal delivery");
         assert_eq!(free_state(&pool, owner.name), Some(true));
@@ -1068,6 +1075,8 @@ fn exact_bound_create_defers_constructor_name_retirement_until_replacement_is_ow
         assert!(native::generic_free_admission(pool.inst, replacement).is_err());
         assert_eq!(native::file_storage_bound_generation(pool.inst, owner.file_id, owner.file), Some(3));
         assert_eq!(native::pending_create_name_for_file(pool.inst, owner.file_id, owner.canonical_irp), Ok(None));
+        assert!(!native::has_pending_create_name_for_terminal(Some(owner.file_id), owner.canonical_irp));
+        assert!(!native::has_pending_create_name_for_terminal(None, owner.canonical_irp));
         assert_eq!(reconcile_create_name_fixture(&pool, owner, false, |_| true), Ok(()));
         finish_legacy_fixture(&pool, owner);
         assert_eq!(free_state(&pool, replacement), Some(true));
@@ -1096,6 +1105,8 @@ fn create_name_replacement_is_retained_across_old_free_refusal() {
         assert_eq!(free_state(&pool, replacement), Some(false));
         assert!(native::generic_free_admission(pool.inst, owner.name).is_err());
         assert!(native::generic_free_admission(pool.inst, replacement).is_err(), "staged replacement stays protected on refused old free");
+        assert!(native::has_pending_create_name_for_terminal(Some(owner.file_id), owner.canonical_irp));
+        assert!(native::has_pending_create_name_for_terminal(None, owner.canonical_irp));
         assert!(!native::mark_file_unbound_exact(pool.inst, owner.file_id, owner.file, owner.binding));
         // A stale generation at the same new address cannot complete a retained adoption.
         {
