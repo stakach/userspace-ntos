@@ -155,7 +155,7 @@ def verify_system_thread_wait(text):
         ("probe", "poll=0x00000102 timeout=0x00000102"),
         ("child", "event=0x00000000"),
         ("joined", "wait=0x00000000 poll=0x00000000"),
-        ("closed", "close=0x00000000 rewait=0xc0000008"),
+        ("closed", "close=0x00000000"),
     )
     if len(records) != len(expected):
         raise ValueError("missing or duplicate system thread wait receipt")
@@ -177,16 +177,30 @@ def verify_system_thread_wait(text):
     # entered. Require the authenticated native park and its later exact ACK.
     parks = []
     acks = []
+    closes = []
+    lifetime_fields = (
+        r"table=([1-9][0-9]*) caller-pid=([1-9][0-9]*) caller-tid=([1-9][0-9]*) "
+        r"caller-gen=([1-9][0-9]*) target-pid=([1-9][0-9]*) target-tid=([1-9][0-9]*) "
+        r"target-gen=([1-9][0-9]*)"
+    )
     for position, line in enumerate(lines):
         if "[native-thread-wait-park]" in line:
             match = re.fullmatch(
                 r"\[native-thread-wait-park\] handle=(0x[0-9a-f]{16}) "
                 r"token=([1-9][0-9]*) route=([1-9][0-9]*) epoch=([1-9][0-9]*) "
-                r"reply=([1-9][0-9]*) timeout=(-?[0-9]+)", line)
+                r"reply=([1-9][0-9]*) timeout=(-?[0-9]+) " + lifetime_fields, line)
             if match is None:
                 raise ValueError("malformed native Thread wait park")
             if int(match[1], 16) == handle and int(match[6]) == -1000000:
-                parks.append((position, match.group(2, 3, 4, 5)))
+                parks.append((position, match.group(2, 3, 4, 5), match.groups()[6:]))
+        if "[native-thread-close]" in line:
+            match = re.fullmatch(
+                r"\[native-thread-close\] handle=(0x[0-9a-f]{16}) " +
+                lifetime_fields + r" removed=([01])", line)
+            if match is None:
+                raise ValueError("malformed native Thread close receipt")
+            if int(match[1], 16) == handle:
+                closes.append((position, match.groups()[1:-1], int(match[9])))
         if "[native-thread-wait-ack]" in line:
             match = re.fullmatch(
                 r"\[native-thread-wait-ack\] token=([1-9][0-9]*) "
@@ -197,10 +211,14 @@ def verify_system_thread_wait(text):
             acks.append((position, match.group(1, 2, 3, 4), int(match[5], 16)))
     if len(parks) != 1 or parks[0][0] >= records[0][0]:
         raise ValueError("missing or duplicate exact finite Thread wait park")
-    position, identity = parks[0]
+    position, identity, lifetime = parks[0]
     matched = [(at, status) for at, key, status in acks if key == identity]
     if len(matched) != 1 or matched[0][0] <= position or matched[0][1] != 0x102:
         raise ValueError("missing or incorrect exact finite Thread wait ACK")
+    retired = [(at, removed) for at, owner, removed in closes if owner == lifetime]
+    if (len(retired) != 1 or retired[0][1] != 1
+            or not records[2][0] < retired[0][0] < records[3][0]):
+        raise ValueError("missing or incorrect exact canonical Thread close")
     return handle
 
 
