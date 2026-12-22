@@ -380,6 +380,7 @@ struct FileStorageRow {
     name_freed: bool,
     file_freed: bool,
     deferred_name_owner: Option<CreateNameOwner>,
+    deferred_name_replacement: Option<SourcePoolAllocationIdentity>,
 }
 static mut FILE_ROWS: Vec<FileStorageRow> = Vec::new();
 #[derive(Clone, Copy)]
@@ -404,6 +405,7 @@ fn contains_allocation(identity: SourcePoolAllocationIdentity, address: u64) -> 
 fn protects_file_member(row: &FileStorageRow, address: u64) -> bool {
     (!row.file_freed && contains_allocation(row.file, address))
         || (!row.name_freed && contains_allocation(row.name, address))
+        || row.deferred_name_replacement.is_some_and(|replacement| contains_allocation(replacement, address))
 }
 
 pub(super) struct Guard;
@@ -967,6 +969,7 @@ fn create_name_row(
             && !row.publishing && !row.canonical_unbound && !row.file_freed && !row.name_freed
             && row.name.component_address == address
             && row.deferred_name_owner.is_none_or(|current| current == owner)
+            && row.deferred_name_replacement.is_none()
     })
 }
 
@@ -1020,6 +1023,122 @@ pub(super) unsafe fn defer_create_name_free_unlocked(
         return Err(nt_status::NtStatus::INVALID_PARAMETER);
     }
     row.deferred_name_owner = Some(owner);
+    Ok(())
+}
+
+/// Find the pending owner of the actual canonical CREATE before terminal publication.
+/// The terminal caller authenticates this instance and canonical File/IRP; the selector
+/// is read-only and reconciliation rechecks the returned binding under both locks.
+pub(super) fn pending_create_name_for_file(
+    inst: DriverInstance,
+    file_id: u64,
+    canonical_irp: u64,
+) -> Result<Option<(u64, u64)>, nt_status::NtStatus> {
+    let _guard = lock();
+    let domain = validate_arena(inst)?;
+    let mut candidates = file_rows().iter().filter(|row| {
+        row.file_id == file_id && row.deferred_name_owner.is_some()
+            && (same_arena(row.instance, inst) || same_pool(row.instance, inst))
+    });
+    let Some(row) = candidates.next() else { return Ok(None); };
+    let owner = row.deferred_name_owner.ok_or(nt_status::NtStatus::INVALID_HANDLE)?;
+    if candidates.next().is_some() || !same_arena(row.instance, inst) || row.domain != domain
+        || row.publishing || row.canonical_unbound || row.file_freed || row.name_freed
+        || owner.canonical_irp != canonical_irp || owner.file_id != file_id
+        || owner.file_address != row.file.component_address
+        || owner.binding_generation != row.binding_generation || row.binding_generation == 0
+    {
+        return Err(nt_status::NtStatus::INVALID_HANDLE);
+    }
+    Ok(Some((row.file.component_address, row.binding_generation)))
+}
+
+/// Reconcile only a name retirement previously requested by the exact CREATE owner.
+/// The caller owns source admission; these callbacks check other source ownership under the
+/// existing source -> catalog -> pool order and acknowledge the committed old-name free.
+/// A binding-only request is restricted to the authenticated retiring File path.
+pub(super) unsafe fn reconcile_create_name(
+    inst: DriverInstance,
+    file_id: u64,
+    file_address: u64,
+    binding_generation: u64,
+    canonical_irp: Option<u64>,
+    retiring: bool,
+    mut source_can_retire: impl FnMut(SourcePoolAllocationIdentity) -> bool,
+    old_released: impl FnOnce(SourcePoolAllocationIdentity),
+) -> Result<(), nt_status::NtStatus> {
+    let _guard = lock();
+    let domain = validate_arena(inst)?;
+    let Some(index) = file_rows().iter().position(|row| {
+        same_arena(row.instance, inst) && row.domain == domain && row.file_id == file_id
+            && row.file.component_address == file_address && row.binding_generation == binding_generation
+            && binding_generation != 0 && !row.publishing
+    }) else { return Err(nt_status::NtStatus::INVALID_HANDLE); };
+    let Some(owner) = file_rows()[index].deferred_name_owner else { return Ok(()); };
+    if canonical_irp.is_some_and(|irp| irp != owner.canonical_irp)
+        || canonical_irp.is_none() && !retiring
+    {
+        return Err(nt_status::NtStatus::INVALID_HANDLE);
+    }
+    let _pool = hosted_instance_pool_lock(inst.exec_pool_va)
+        .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
+    let row = &file_rows()[index];
+    let (file, old_name, staged) = (row.file, row.name, row.deferred_name_replacement);
+    if row.file_freed || row.name_freed || row.canonical_unbound
+        || allocation(inst, file_address)? != file
+        || allocation(inst, old_name.component_address)? != old_name
+    {
+        return Err(nt_status::NtStatus::INVALID_HANDLE);
+    }
+    let file_exec = inst.exec_pool_va + file_address - FSD_POOL_VADDR;
+    let length = read_unaligned((file_exec + 0x58) as *const u16) as u64;
+    let maximum = read_unaligned((file_exec + 0x5a) as *const u16) as u64;
+    let address = read_unaligned((file_exec + 0x60) as *const u64);
+    if address == old_name.component_address || address == 0 {
+        // An unsuccessful CREATE can still leave the original name or an empty
+        // descriptor. Keep the original allocation owned until exact teardown.
+        // Never discard an already-staged replacement on descriptor changes.
+        if !retiring || staged.is_some() || address == 0 && (length != 0 || maximum != 0) {
+            return Err(nt_status::NtStatus::INVALID_PARAMETER);
+        }
+        if projection_protects_address(inst, domain, old_name.component_address, Some(index))
+            || !source_can_retire(old_name)
+        {
+            return Err(nt_status::NtStatus::DEVICE_BUSY);
+        }
+        file_rows()[index].deferred_name_owner = None;
+        return Ok(());
+    }
+    if length > maximum || maximum == 0 || length & 1 != 0 || maximum & 1 != 0
+        || length == 0 && !retiring
+    {
+        return Err(nt_status::NtStatus::INVALID_PARAMETER);
+    }
+    let replacement = allocation(inst, address)?;
+    if maximum > replacement.capacity || staged.is_some_and(|expected| replacement != expected) {
+        return Err(nt_status::NtStatus::INVALID_HANDLE);
+    }
+    // The selected row may retain this exact candidate from a previous attempt;
+    // every other projection and this row's File body still exclude ownership.
+    if projection_protects_address(inst, domain, address, Some(index))
+        || !source_can_retire(replacement)
+    {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
+    // Protect the new generation before attempting the original free. Both remain
+    // catalog-owned on a no-effect refusal; retry cannot adopt another generation.
+    file_rows()[index].deferred_name_replacement = Some(replacement);
+    if projection_protects_address(inst, domain, old_name.component_address, Some(index))
+        || !source_can_retire(old_name)
+        || !hosted_instance_pool_free_unlocked(inst, old_name.component_address)
+    {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
+    let row = &mut file_rows()[index];
+    row.name = replacement;
+    row.deferred_name_replacement = None;
+    row.deferred_name_owner = None;
+    old_released(old_name);
     Ok(())
 }
 
@@ -1080,7 +1199,7 @@ pub(super) unsafe fn protect_file_storage(
             instance: inst, domain, file_id, file, name,
             publishing: true, binding_generation: 0,
             canonical_unbound: false, name_freed: false, file_freed: false,
-            deferred_name_owner: None,
+            deferred_name_owner: None, deferred_name_replacement: None,
         });
         Ok(())
     })();
