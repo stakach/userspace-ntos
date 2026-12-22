@@ -191,7 +191,7 @@ class MupFailureLogTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        thread = "handle=0x000000000000012c"
+        thread = "handle=0xffffffff8000012c"
         exact = [
             f"[thread-wait-probe] {thread} poll=0x00000102 timeout=0x00000102",
             f"[thread-wait-child] {thread} event=0x00000000",
@@ -223,6 +223,11 @@ class MupFailureLogTests(unittest.TestCase):
             result = gate([kernel_park, *insert_close(exact), kernel_ack, *legacy])
             with self.subTest(proof="exact canonical close"):
                 self.assertEqual(result.returncode, 0, result.stderr)
+            for wrong in ("handle=0x000000000000012c", "handle=0xffffffff80000000"):
+                with self.subTest(proof="uniformly incorrect scope", handle=wrong):
+                    result = gate([line.replace(thread, wrong)
+                                   for line in [kernel_park, *insert_close(exact), kernel_ack, *legacy]])
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
             invalid = [
                 legacy,
                 [*legacy, *exact],
@@ -238,7 +243,7 @@ class MupFailureLogTests(unittest.TestCase):
                 (0, "poll=0x00000102", "poll=0x00000000"),
                 (0, thread, "handle=0x0000000000000000"),
                 (1, "event=0x00000000", "event=0xc0000001"),
-                (2, thread, "handle=0x000000000000012d"),
+                (2, thread, "handle=0xffffffff8000012d"),
                 (2, "wait=0x00000000", "wait=0x00000102"),
                 (2, "poll=0x00000000", "poll=0x00000102"),
                 (3, "close=0x00000000", "close=0xc0000008"),
@@ -256,7 +261,7 @@ class MupFailureLogTests(unittest.TestCase):
                 ([kernel_park], []),
                 ([kernel_park, kernel_park], [kernel_ack]),
                 ([kernel_park], [kernel_ack, kernel_ack]),
-                ([kernel_park.replace(thread, "handle=0x000000000000012d")], [kernel_ack]),
+                ([kernel_park.replace(thread, "handle=0xffffffff8000012d")], [kernel_ack]),
                 ([kernel_park.replace("timeout=-1000000", "timeout=-100000000")], [kernel_ack]),
                 ([kernel_park], [kernel_ack.replace("token=17", "token=18")]),
                 ([kernel_park], [kernel_ack.replace("route=21", "route=22")]),
@@ -293,7 +298,7 @@ class MupFailureLogTests(unittest.TestCase):
                 ("target-pid=4", "target-pid=5"),
                 ("target-tid=21", "target-tid=22"),
                 ("target-gen=3", "target-gen=4"),
-                (thread, "handle=0x000000000000012d"),
+                (thread, "handle=0xffffffff8000012d"),
             ]:
                 invalid_close.append(insert_close(exact, kernel_close.replace(before, after)))
             for lines in invalid_close:
@@ -314,7 +319,7 @@ class MupFailureLogTests(unittest.TestCase):
         import tempfile
         from pathlib import Path
 
-        thread = "handle=0x000000000000012c"
+        thread = "handle=0xffffffff8000012c"
         identity = "table=4 caller-pid=4 caller-tid=20 caller-gen=2 target-pid=4 target-tid=21 target-gen=3"
         kernel_only = "[mup-provider-gate] kernel-only native service loop; win32k admission deferred"
         probe = f"[thread-wait-probe] {thread} poll=0x00000102 timeout=0x00000102"
