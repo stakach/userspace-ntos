@@ -165,8 +165,10 @@ def verify_system_thread_wait(text, *, focused=False):
         if match is None:
             raise ValueError(f"malformed or misordered system thread wait receipt: {line}")
         current = int(match[1], 16)
-        if current == 0 or handle is not None and current != handle:
-            raise ValueError("invalid or foreign system thread wait handle")
+        kernel_tag = 0xffffffff80000000
+        if (current & kernel_tag != kernel_tag or current == kernel_tag or current & 3
+                or handle is not None and current != handle):
+            raise ValueError("invalid, untagged or foreign system thread wait handle")
         handle = current
     # The worker must finish this probe before beginning its existing File work.
     first_primary = next((position for position, line in enumerate(lines)
@@ -218,6 +220,10 @@ def verify_system_thread_wait(text, *, focused=False):
     if len(parks) != 1 or parks[0][0] >= records[0][0]:
         raise ValueError("missing or duplicate exact finite Thread wait park")
     position, identity, lifetime = parks[0]
+    # This probe creates a System worker with an explicit kernel-table handle.
+    table, _, _, _, target_pid, _, _ = lifetime
+    if table != target_pid:
+        raise ValueError("tagged Thread wait table differs from System worker process")
     matched = [(at, status) for at, key, status in acks if key == identity]
     if len(matched) != 1 or matched[0][0] <= position or matched[0][1] != 0x102:
         raise ValueError("missing or incorrect exact finite Thread wait ACK")

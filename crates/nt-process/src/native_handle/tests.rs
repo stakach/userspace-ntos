@@ -162,6 +162,55 @@ fn initial_system_kernel_event_create_has_identity_without_hosted_process_index(
         Err(STATUS_INVALID_PARAMETER));
 }
 
+#[test]
+fn anonymous_system_thread_scope_uses_authenticated_effective_process_and_explicit_tag() {
+    let (mut pm, user, kernel, pid, tid) = fixture();
+    let system = pm.initial_system_identity().unwrap();
+    let system_kernel = pm.capture_native_handle_caller(
+        system.thread(), AccessMode::KernelMode,
+    ).unwrap();
+    let attached_system = pm.attach_native_handle_caller(kernel, system.process_id()).unwrap();
+    let attached_client = pm.attach_native_handle_caller(system_kernel, pid).unwrap();
+    let before_system = counts(&pm, system.process_id(), system.thread_id());
+    let before_client = counts(&pm, pid, tid);
+
+    for caller in [system_kernel, attached_system] {
+        assert_eq!(pm.validate_native_system_thread_handle_scope(caller, 0), Ok(0));
+    }
+    for caller in [kernel, attached_client] {
+        assert_eq!(pm.validate_native_system_thread_handle_scope(caller, 0),
+            Err(STATUS_INVALID_PARAMETER));
+    }
+    for caller in [system_kernel, attached_system, kernel, attached_client] {
+        assert_eq!(pm.validate_native_system_thread_handle_scope(caller, u64::from(OBJ_KERNEL_HANDLE)),
+            Ok(OBJ_KERNEL_HANDLE));
+        for attributes in [u64::from(OBJ_INHERIT), u64::from(OBJ_KERNEL_HANDLE | OBJ_INHERIT),
+            0x10, 0x1_0000_0200] {
+            assert_eq!(pm.validate_native_system_thread_handle_scope(caller, attributes),
+                Err(STATUS_INVALID_PARAMETER));
+        }
+    }
+    for caller in [user, system_kernel.restricted_to(AccessMode::UserMode)] {
+        for attributes in [0, u64::from(OBJ_KERNEL_HANDLE)] {
+            assert_eq!(pm.validate_native_system_thread_handle_scope(caller, attributes),
+                Err(STATUS_INVALID_PARAMETER));
+        }
+    }
+    let (_foreign_pm, _, foreign_kernel, _, _) = fixture();
+    assert_eq!(pm.validate_native_system_thread_handle_scope(foreign_kernel, u64::from(OBJ_KERNEL_HANDLE)),
+        Err(STATUS_INVALID_HANDLE));
+    for owner in [system.process_id(), pid] {
+        assert_eq!(pm.handle_count(owner), 0);
+        assert_eq!(pm.handle_reservation_count(owner), 0);
+    }
+    assert_eq!(counts(&pm, system.process_id(), system.thread_id()), before_system);
+    assert_eq!(counts(&pm, pid, tid), before_client);
+
+    pm.terminate_thread(tid, 0).unwrap();
+    assert_eq!(pm.validate_native_system_thread_handle_scope(kernel, u64::from(OBJ_KERNEL_HANDLE)),
+        Err(STATUS_INVALID_HANDLE));
+}
+
 fn counts(pm: &ProcessManager, pid: ProcessId, tid: crate::ThreadId) -> (u32, u32) {
     (
         pm.process(pid).unwrap().kernel_pointer_references,
@@ -619,7 +668,7 @@ fn retained_worker_thread_publication_is_invisible_and_survives_target_exit() {
         ).unwrap();
         let mut reference = pm.reference_native_requestor(worker_caller).unwrap();
         let mut publication = pm.prepare_authorized_native_thread_handle(
-            creator, &reference, grant,
+            creator, &reference, grant, 0,
         ).unwrap();
         let handle = Handle::try_from(publication.value()).unwrap();
         assert_eq!(publication.phase(), NativePsHandlePublicationPhase::Bound);
@@ -637,19 +686,79 @@ fn retained_worker_thread_publication_is_invisible_and_survives_target_exit() {
 }
 
 #[test]
+fn tagged_worker_thread_publication_is_invisible_survives_exit_and_closes_exact_owner() {
+    for grant in [0, 0x40, nt_types::AccessMask::SYNCHRONIZE.bits()] {
+        let (mut pm, user, creator, owner, caller_tid) = fixture();
+        let system = pm.initial_system_identity().unwrap().process_id();
+        let worker = pm.create_thread(system, 0x1000, 0, true).unwrap();
+        assert!(pm.publish_thread_kernel_object(worker, 0x5000));
+        let worker_caller = pm.capture_native_handle_caller(
+            pm.thread_lifetime(worker).unwrap(), AccessMode::KernelMode,
+        ).unwrap();
+        let mut reference = pm.reference_native_requestor(worker_caller).unwrap();
+        let local = pm.insert_handle(owner, HandleObject::Thread(caller_tid), grant).unwrap();
+        let attributes = pm.validate_native_system_thread_handle_scope(creator, u64::from(OBJ_KERNEL_HANDLE)).unwrap();
+
+        assert_eq!(pm.prepare_authorized_native_thread_handle(user, &reference, grant, attributes)
+            .unwrap_err(), STATUS_INVALID_PARAMETER);
+        assert_eq!(pm.handle_reservation_count(system), 0);
+        let mut publication = pm.prepare_authorized_native_thread_handle(
+            creator, &reference, grant, attributes,
+        ).unwrap();
+        let tagged = KERNEL_HANDLE_TAG | u64::from(local);
+        assert_eq!(publication.value(), tagged);
+        assert_eq!(publication.phase(), NativePsHandlePublicationPhase::Bound);
+        assert_eq!(pm.lookup_handle(system, local), None);
+        assert_eq!(pm.handle_reservation_count(system), 1);
+        assert_eq!(pm.handle_reservation_count(owner), 0);
+        assert_eq!(pm.reference_native_ps_handle(creator, tagged, Some(PsHandleType::Thread), 0)
+            .unwrap_err(), STATUS_INVALID_HANDLE);
+        assert_eq!(pm.lookup_handle(owner, local), Some(HandleObject::Thread(caller_tid)));
+
+        // The publication must keep the real worker alive even after the worker exits.
+        pm.terminate_thread(worker, 0).unwrap();
+        reference.validate(&pm).unwrap();
+        assert_eq!(publication.publish(&mut pm), Ok(tagged));
+        assert_eq!(pm.lookup_handle(system, local), Some(HandleObject::Thread(worker)));
+        assert_eq!(pm.handle_access(system, local), Some(grant));
+        assert_eq!(pm.handle_reservation_count(system), 0);
+        assert_eq!(pm.reference_native_ps_handle(user, tagged, Some(PsHandleType::Thread), 0)
+            .unwrap_err(), STATUS_INVALID_HANDLE);
+        let mut wait = pm.reference_native_ps_handle(creator, tagged, Some(PsHandleType::Thread), grant).unwrap();
+        assert_eq!(wait.object(), HandleObject::Thread(worker));
+        assert_eq!(wait.information().granted_access, Some(grant));
+        assert_eq!(wait.thread_wait_signaled(&pm), Ok(true));
+        reference.release(&mut pm).unwrap();
+
+        let closed = pm.close_native_ps_handle(creator, tagged).unwrap();
+        assert_eq!(closed.table_owner(), system);
+        assert_eq!(closed.object(), HandleObject::Thread(worker));
+        assert_eq!(closed.target_process(), system);
+        assert_eq!(pm.lookup_handle(owner, local), Some(HandleObject::Thread(caller_tid)));
+        assert_eq!(pm.insert_handle(system, HandleObject::Opaque(900), 0), Ok(local));
+        assert_eq!(publication.abort(&mut pm), Err(STATUS_INVALID_HANDLE));
+        assert_eq!(pm.lookup_handle(system, local), Some(HandleObject::Opaque(900)));
+        assert_eq!(wait.thread_wait_signaled(&pm), Ok(true));
+        wait.release(&mut pm).unwrap();
+        pm.close_handle(system, local).unwrap();
+        pm.close_handle(owner, local).unwrap();
+    }
+}
+
+#[test]
 fn retained_worker_thread_publication_rejects_foreign_reference_and_stale_abort() {
     let (mut pm, _, creator, owner, tid) = fixture();
     let (mut foreign, _, foreign_creator, foreign_owner, _) = fixture();
     let mut reference = pm.reference_native_requestor(creator).unwrap();
     let mut foreign_reference = foreign.reference_native_requestor(foreign_creator).unwrap();
-    assert_eq!(pm.prepare_authorized_native_thread_handle(creator, &foreign_reference, 0)
+    assert_eq!(pm.prepare_authorized_native_thread_handle(creator, &foreign_reference, 0, 0)
         .unwrap_err(), STATUS_INVALID_HANDLE);
     assert_eq!(pm.handle_reservation_count(owner), 0);
     assert_eq!(foreign.handle_reservation_count(foreign_owner), 0);
-    let mut first = pm.prepare_authorized_native_thread_handle(creator, &reference, 0x40).unwrap();
+    let mut first = pm.prepare_authorized_native_thread_handle(creator, &reference, 0x40, 0).unwrap();
     let value = first.value();
     first.abort(&mut pm).unwrap();
-    let mut second = pm.prepare_authorized_native_thread_handle(creator, &reference, 0).unwrap();
+    let mut second = pm.prepare_authorized_native_thread_handle(creator, &reference, 0, 0).unwrap();
     assert_eq!(second.value(), value);
     assert_eq!(first.abort(&mut pm), Err(STATUS_INVALID_HANDLE));
     assert_eq!(pm.handle_reservation_count(owner), 1);

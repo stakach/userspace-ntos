@@ -39,6 +39,8 @@ typedef void *HANDLE;
 #define FILE_SHARE_WRITE 0x02
 #define FILE_OPEN 0x01
 #define OBJ_CASE_INSENSITIVE 0x40
+#define OBJ_KERNEL_HANDLE 0x200
+#define KERNEL_HANDLE_TAG UINT64_C(0xffffffff80000000)
 #define PagedPool 1
 
 typedef struct {
@@ -956,7 +958,9 @@ static NTSTATUS CheckThreadWaitAndClose(void)
     DbgPrint("\n[thread-wait-closed] handle=0x%08x%08x close=0x%08x\n",
              (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
              (uint32_t)close);
-    return poll == STATUS_TIMEOUT && timeout == STATUS_TIMEOUT && previous == 0 &&
+    return ((uintptr_t)handle & KERNEL_HANDLE_TAG) == KERNEL_HANDLE_TAG &&
+        (uintptr_t)handle != KERNEL_HANDLE_TAG && ((uintptr_t)handle & 3u) == 0 &&
+        poll == STATUS_TIMEOUT && timeout == STATUS_TIMEOUT && previous == 0 &&
         joined == STATUS_SUCCESS && signaled == STATUS_SUCCESS &&
         close == STATUS_SUCCESS
         ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
@@ -1035,7 +1039,8 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
     PrimaryProbeDevice->Flags = (PrimaryProbeDevice->Flags | DO_BUFFERED_IO) & ~DO_DEVICE_INITIALIZING;
     KeInitializeEvent(ThreadWaitEvent, 0, 0);
     HANDLE probe = NULL;
-    status = PsCreateSystemThread(&probe, SYNCHRONIZE, NULL, NULL, NULL, ThreadWaitChild, NULL);
+    OBJECT_ATTRIBUTES thread_attrs = {sizeof(thread_attrs), NULL, NULL, OBJ_KERNEL_HANDLE, NULL, NULL};
+    status = PsCreateSystemThread(&probe, SYNCHRONIZE, &thread_attrs, NULL, NULL, ThreadWaitChild, NULL);
     if (status != STATUS_SUCCESS || probe == NULL) {
         IoDeleteDevice(PrimaryProbeDevice);
         return status == STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : status;

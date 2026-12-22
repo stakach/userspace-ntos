@@ -7,6 +7,8 @@ const PUMP: &str = include_str!("../../../components/ntos-executive/src/spawn_ho
 const RESOURCES: &str = include_str!("../../../components/ntos-executive/src/hosted_thread_resources.rs");
 const MESSAGE: &str = include_str!("../../nt-component-suspension/src/message.rs");
 const OBJECT: &str = include_str!("../../nt-hosted-runtime/src/hosted_driver_thread_object.rs");
+const LAYOUT: &str = include_str!("../../nt-ntdll-layout/src/lib.rs");
+const NATIVE_HANDLE: &str = include_str!("../../nt-process/src/native_handle.rs");
 
 fn item<'a>(source: &'a str, signature: &str) -> &'a str {
     let start = source.find(signature).expect(signature);
@@ -17,10 +19,14 @@ fn item<'a>(source: &'a str, signature: &str) -> &'a str {
 #[test]
 fn actual_hosted_system_thread_path_preserves_requested_access() {
     let service = item(DRIVER, "pub(crate) fn service_hosted_driver_ps_create_system_thread(");
-    assert!(service.contains("if object_attributes != 0 || process_handle != 0 || client_id != 0"));
+    assert!(service.contains("if process_handle != 0 || client_id != 0"));
+    let scope = service.split_once("let handle_attributes = match unsafe {").unwrap().1
+        .split_once("\n    } {").unwrap().0;
+    assert!(scope.contains("validate_native_system_thread_handle_scope("));
     let grant = service.split_once("let granted_access = match unsafe {").unwrap().1
         .split_once("\n    } {").unwrap().0;
     assert!(grant.contains("prepare_thread_creation_handle_grant("));
+    assert!(service.find("let handle_attributes =").unwrap() < service.find("let granted_access =").unwrap());
     assert!(service.find("let granted_access =").unwrap() < service.find("try_reserve(1)").unwrap());
     for signature in ["pub(crate) unsafe fn call_on5_raw(", "unsafe fn call_on6_raw("] {
         assert!(item(DRIVER, signature).contains("component_call_ipc_buffer()"));
@@ -35,8 +41,10 @@ fn actual_hosted_system_thread_path_preserves_requested_access() {
         .unwrap().1.split_once("\n        } else if label").unwrap().0;
     let publish = PUMP.split_once("} else if label == crate::driver_launch::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL")
         .unwrap().1.split_once("\n        } else if label").unwrap().0;
-    let mut fixture = format!("mod nt_component_suspension {{ {} }}\nmod nt_hosted_runtime {{ {OBJECT} }}\n{SUPPORT}",
-        MESSAGE.split("\n#[cfg(test)]").next().unwrap());
+    let kernel_flag = NATIVE_HANDLE.lines().find(|line| line.starts_with("pub const OBJ_KERNEL_HANDLE:")).unwrap();
+    let kernel_tag = NATIVE_HANDLE.lines().find(|line| line.starts_with("pub const KERNEL_HANDLE_TAG:")).unwrap();
+    let mut fixture = format!("mod nt_component_suspension {{ {} }}\nmod nt_hosted_runtime {{ {OBJECT} }}\nmod nt_ntdll_layout {{\n#[repr(C)]\n#[derive(Copy, Clone, Debug, Default)]\n{}\n}}\n{kernel_flag}\n{kernel_tag}\n{SUPPORT}",
+        MESSAGE.split("\n#[cfg(test)]").next().unwrap(), item(LAYOUT, "pub struct ObjectAttributes {"));
     fixture.push_str("\nmod hosted_thread_resources { use super::*;\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n");
     fixture.push_str(item(RESOURCES, "pub(super) struct SystemThreadHandlePublicationOrigin"));
     fixture.push('\n');
@@ -60,7 +68,8 @@ fn actual_hosted_system_thread_path_preserves_requested_access() {
         fixture.push('\n');
     }
     fixture.push_str("\n}\n");
-    for signature in ["unsafe fn call_on6_raw(", "unsafe fn park_system_thread_output_uncertain(", "unsafe fn acknowledge_system_thread_handle_output("] {
+    for signature in ["unsafe fn capture_system_thread_object_attributes(", "unsafe fn call_on6_raw(",
+        "unsafe fn park_system_thread_output_uncertain(", "unsafe fn acknowledge_system_thread_handle_output("] {
         fixture.push_str(item(DRIVER, signature));
         fixture.push('\n');
     }
@@ -75,8 +84,9 @@ fn actual_hosted_system_thread_path_preserves_requested_access() {
             body.replace("outcome.wall(msg);\n                break;", "return wall(msg);")
                 .replace("continue;", "return msg;")));
     }
+    fixture.push_str(&format!("\nfn scope(creator: nt_process::native_handle::NativeHandleCaller, object_attributes: u64) -> Result<u32,u32> {{ unsafe {{ {scope} }} }}\n"));
     fixture.push_str(&format!("\nfn grant(creator: nt_process::native_handle::NativeHandleCaller, desired_access: u32) -> Result<u32,u32> {{ unsafe {{ {grant} }} }}\n"));
-    fixture.push_str(&format!("\nfn publish(runtime: HostedDriverThreadRuntime, origin: SystemThreadHandlePublicationOrigin, granted_access:u32) -> Result<(u64,u64), u32> {{ unsafe {{ hosted_thread_resources::publish_object({publication} }} }}\n"));
+    fixture.push_str(&format!("\nfn publish(runtime: HostedDriverThreadRuntime, origin: SystemThreadHandlePublicationOrigin, granted_access:u32, handle_attributes:u32) -> Result<(u64,u64), u32> {{ unsafe {{ hosted_thread_resources::publish_object({publication} }} }}\n"));
     fixture.push_str(CASES);
     let dir = std::env::temp_dir().join(format!("ntos-system-thread-access-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -125,7 +135,8 @@ fn real_pm_stores_zero_access_thread_handle() {
 }
 
 const SUPPORT: &str = r#"
-use std::ptr::write_unaligned;
+use std::ptr::{read_unaligned, write_unaligned};
+use nt_ntdll_layout::ObjectAttributes;
 use nt_component_suspension::{ReceivedMessage, IpcBufferSnapshot};
 const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL: u64 = 0x772;
 const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL: u64 = 0x7f3;
@@ -134,6 +145,7 @@ const STATUS_SUCCESS_I32: i32 = 0;
 const PUBLISH_REPLY: u64 = 18;
 mod nt_kernel_exec { pub mod provider_park { pub const PARK_MESSAGE_INFO:u64=0xffff_ffff_ffff_f000; } }
 const STATUS_INVALID_PARAMETER: i32 = 0xc000000du32 as i32;
+const STATUS_NOT_SUPPORTED: i32 = 0xc00000bbu32 as i32;
 mod nt_status {
     pub struct NtStatus(i32);
     impl NtStatus {
@@ -159,6 +171,7 @@ mod nt_process {
     pub struct ClientId { pub unique_process: u32, pub unique_thread: u32 }
     pub mod native_handle {
         use super::super::*;
+        pub use super::super::{KERNEL_HANDLE_TAG, OBJ_KERNEL_HANDLE};
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct NativeHandleCaller(pub u32);
         impl NativeHandleCaller { pub fn effective_process(self) -> u32 { self.0 } }
@@ -167,9 +180,9 @@ mod nt_process {
             pub fn thread_lifetime(&self)->Lifetime { Lifetime }
             pub fn thread_body(&self)->Option<u64> { Some(BODY) }
         }
-        pub struct NativePsHandlePublication { pub bound:bool }
+        pub struct NativePsHandlePublication { pub bound:bool, pub value:u64 }
         impl NativePsHandlePublication {
-            pub fn value(&self)->u64 { u64::from(PUBLIC) }
+            pub fn value(&self)->u64 { self.value }
             pub fn publish(&mut self,_:&mut Pm)->Result<u64,u32> {
                 unsafe {
                     assert!(self.bound && !PM_VISIBLE && PM_ACCESS.is_some());
@@ -183,7 +196,7 @@ mod nt_process {
                     assert!(self.bound && !PM_VISIBLE && PM_ACCESS.is_some());
                     PM_ABORT_CALLS+=1;
                     if PM_REFUSE_ABORT { return Err(nt_process::STATUS_INVALID_HANDLE); }
-                    self.bound=false; PM_ACCESS=None; Ok(())
+                    self.bound=false; PM_ACCESS=None; PM_ATTRIBUTES=None; Ok(())
                 }
             }
         }
@@ -243,6 +256,7 @@ struct Construction {
 static mut OWNERS:Vec<Construction>=Vec::new();
 static mut PENDING_PUBLICATIONS:usize=0;
 static mut PM_ACCESS: Option<u32> = None;
+static mut PM_ATTRIBUTES: Option<u32> = None;
 // The actual PM helper's independence, invisible bound generation and grants are
 // separately exercised with the real ProcessManager below.
 static mut PM_VISIBLE: bool = false;
@@ -251,7 +265,7 @@ static mut PM_REFUSE_ABORT:bool=false;
 static mut PM_PUBLISH_CALLS:usize=0;
 static mut PM_ABORT_CALLS:usize=0;
 static mut CLEANUPS:usize=0;
-static mut WIRE: Option<(usize,Option<u64>)> = None;
+static mut WIRE: Option<(usize,Option<u64>,Option<u64>)> = None;
 static mut IPC_BUFFER: [u64;nt_component_suspension::IPC_BUFFER_WORDS] = [0;nt_component_suspension::IPC_BUFFER_WORDS];
 static mut EXPECTED_GRANT: Option<(u32,u32)> = None;
 static mut GRANT_CALLS: u32=0;
@@ -267,6 +281,7 @@ fn reset() { unsafe {
         stopped:false, finished:false, pending_publication:None }];
     PENDING_PUBLICATIONS=0;
     PM_ACCESS=None;
+    PM_ATTRIBUTES=None;
     PM_VISIBLE=false;
     PM_REFUSE_PUBLISH=false;
     PM_REFUSE_ABORT=false;
@@ -283,13 +298,25 @@ impl Pm {
     fn validate_native_handle_caller(&self, caller:NativeHandleCaller) -> Result<(),u32> {
         assert_eq!(caller.effective_process(),CREATOR); Ok(())
     }
+    // The real caller/mode/scope policy is independently exercised against ProcessManager.
+    // This adapter accepts both supported values and preserves the exact admitted flags.
+    fn validate_native_system_thread_handle_scope(&self,caller:NativeHandleCaller,attributes:u64)->Result<u32,u32> {
+        self.validate_native_handle_caller(caller)?;
+        if attributes==0 || attributes==u64::from(OBJ_KERNEL_HANDLE) { Ok(attributes as u32) }
+        else { Err(STATUS_INVALID_PARAMETER as u32) }
+    }
     fn thread_kernel_object(&self, tid:u32) -> Option<u64> { (tid==WORKER_TID).then_some(BODY) }
     fn prepare_authorized_native_thread_handle(&mut self,caller:NativeHandleCaller,
-        reference:&NativeThreadProcessReference,access:u32)->Result<NativePsHandlePublication,u32> {
+        reference:&NativeThreadProcessReference,access:u32,attributes:u32)->Result<NativePsHandlePublication,u32> {
         assert_eq!(caller.effective_process(),CREATOR);
         assert_eq!(reference.thread_body(),Some(BODY));
-        unsafe { assert!(PM_ACCESS.is_none() && !PM_VISIBLE); PM_ACCESS=Some(access); }
-        Ok(NativePsHandlePublication{bound:true})
+        assert!(attributes==0 || attributes==OBJ_KERNEL_HANDLE);
+        unsafe {
+            assert!(PM_ACCESS.is_none() && PM_ATTRIBUTES.is_none() && !PM_VISIBLE);
+            PM_ACCESS=Some(access); PM_ATTRIBUTES=Some(attributes);
+        }
+        let value=u64::from(PUBLIC) | if attributes==OBJ_KERNEL_HANDLE { KERNEL_HANDLE_TAG } else { 0 };
+        Ok(NativePsHandlePublication{bound:true,value})
     }
 }
 // A semantic retry sink proves an already-shared-retired worker can be handed
@@ -335,11 +362,14 @@ mod driver_launch {
     pub const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL:u64=super::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL;
     pub fn service_hosted_driver_ps_create_system_thread(_: &PumpChannel, start:u64, context:u64, attrs:u64,
         process:u64, client:u64, desired_access:u32, badge:u64, reply:u64) -> (i32,u64,u64,u64) {
-        assert_eq!((start,context,attrs,process,client,badge,reply),(0x1000,0x2000,0,0,0,BADGE,REPLY));
+        assert_eq!((start,context,process,client,badge,reply),(0x1000,0x2000,0,0,BADGE,REPLY));
+        let handle_attributes=match scope(ORIGIN.creator,attrs) {
+            Ok(value)=>value,Err(status)=>return (status as i32,0,0,0),
+        };
         let granted_access=match grant(ORIGIN.creator,desired_access) {
             Ok(value)=>value,Err(status)=>return (status as i32,0,0,0),
         };
-        match publish(RUNTIME, ORIGIN, granted_access) {
+        match publish(RUNTIME, ORIGIN, granted_access, handle_attributes) {
             Ok((value,selector))=>(0,value,selector,ORIGIN.dispatch.epoch()),
             Err(status)=>(status as i32,0,0,0),
         }
@@ -386,7 +416,7 @@ unsafe fn call_on4_raw(info:u64,a:u64,b:u64,c:u64,d:u64)->(u64,u64,u64,u64,u64) 
             let desired=core::ptr::read_volatile((base+8+5*8) as *const u64);
             let msg=captured(info,[a,b,c,d,client,desired]);
             let received=msg.received.as_ref().unwrap();
-            WIRE=Some((received.message_len().unwrap(),received.word(5)));
+            WIRE=Some((received.message_len().unwrap(),received.word(2),received.word(5)));
             dispatch(&PumpChannel,msg,&mut {REPLY})
         }
         FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL=>{
@@ -397,13 +427,14 @@ unsafe fn call_on4_raw(info:u64,a:u64,b:u64,c:u64,d:u64)->(u64,u64,u64,u64,u64) 
     };
     (result.mi,result.m0,result.m1,result.m2,result.m3)
 }
-fn assert_published(access:u32) {
+fn assert_published(access:u32, attributes:u32, value:u64) {
     unsafe {
         let row=owner(RUNTIME.construction);
         let object=row.object.expect("canonical Thread record");
-        assert_eq!(object.canonical(),Some((u64::from(WORKER_PID),u64::from(WORKER_TID),u64::from(PUBLIC),access)));
+        assert_eq!(object.canonical(),Some((u64::from(WORKER_PID),u64::from(WORKER_TID),value,access)));
         assert_eq!(object.key().body(),BODY);
         assert_eq!(*std::ptr::addr_of!(PM_ACCESS),Some(access));
+        assert_eq!(*std::ptr::addr_of!(PM_ATTRIBUTES),Some(attributes));
     }
 }
 #[test]
@@ -411,7 +442,7 @@ fn native_create_prepares_invisible_handle_before_any_reply_or_copyout() {
     reset();
     // Execute the actual root publish_object before any transport sink can
     // issue a Reply. The creator has not written its output or sent PUBLISH.
-    let value=publish(RUNTIME, ORIGIN, REQUESTED_ACCESS).unwrap();
+    let value=publish(RUNTIME, ORIGIN, REQUESTED_ACCESS,0).unwrap();
     assert_eq!(value,(u64::from(PUBLIC),SELECTOR));
     unsafe {
         let row=owner(RUNTIME.construction);
@@ -428,7 +459,7 @@ fn native_create_prepares_invisible_handle_before_any_reply_or_copyout() {
 fn native_create_refuses_foreign_runtime_before_any_table_effect() {
     reset();
     let foreign=HostedDriverThreadRuntime { handle:RUNTIME.handle+1,..RUNTIME };
-    assert_eq!(publish(foreign,ORIGIN,REQUESTED_ACCESS),Err(nt_process::STATUS_INVALID_HANDLE));
+    assert_eq!(publish(foreign,ORIGIN,REQUESTED_ACCESS,0),Err(nt_process::STATUS_INVALID_HANDLE));
     unsafe {
         let row=owner(RUNTIME.construction);
         assert!(row.object.is_none());
@@ -440,7 +471,7 @@ fn native_create_refuses_foreign_runtime_before_any_table_effect() {
 #[test]
 fn exact_owner_requires_ack_current_source_and_origin_epoch() {
     reset();
-    let (value,selector)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS).unwrap();
+    let (value,selector)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS,0).unwrap();
     let epoch=ORIGIN.dispatch.epoch();
     unsafe {
         assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),1);
@@ -481,7 +512,7 @@ fn exact_owner_requires_ack_current_source_and_origin_epoch() {
 fn ordinary_interim_publication_requires_same_dispatch_new_reply() {
     reset();
     let origin=SystemThreadHandlePublicationOrigin{source:PhysicalSource{kind:PhysicalSourceKind::Primary,..ORIGIN.source},..ORIGIN};
-    let (value,selector)=publish(RUNTIME,origin,REQUESTED_ACCESS).unwrap();
+    let (value,selector)=publish(RUNTIME,origin,REQUESTED_ACCESS,0).unwrap();
     unsafe {
         assert!(hosted_thread_resources::acknowledge_prepared_reply(origin,value,selector));
         let later=SystemThreadHandlePublicationOrigin{dispatch:CURRENT.dispatch,reply:PUBLISH_REPLY,..origin};
@@ -494,7 +525,7 @@ fn ordinary_interim_publication_requires_same_dispatch_new_reply() {
 fn refusal_needs_exact_abort_and_uncertain_attempt_is_not_replayed() {
     for refuse_abort in [false,true] {
         reset();
-        let (value,selector)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS).unwrap();
+        let (value,selector)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS,0).unwrap();
         unsafe {
             assert!(hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,value,selector));
             PM_REFUSE_PUBLISH=true;
@@ -521,7 +552,7 @@ fn refusal_needs_exact_abort_and_uncertain_attempt_is_not_replayed() {
 #[test]
 fn retirement_reclaims_only_creator_exact_bound_owner_and_retries_shared_target_cleanup() {
     reset();
-    let (value,selector)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS).unwrap();
+    let (value,selector)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS,0).unwrap();
     unsafe {
         owner(RUNTIME.construction).shared_retired=true;
         hosted_thread_resources::retire_confirmed_publications(PeerRoute(99),ORIGIN.source);
@@ -542,7 +573,7 @@ fn retirement_reclaims_only_creator_exact_bound_owner_and_retries_shared_target_
 #[test]
 fn pre_reply_withdrawal_requires_same_origin_and_preserves_failed_abort() {
     reset();
-    let (value,_)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS).unwrap();
+    let (value,_)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS,0).unwrap();
     unsafe {
         assert!(hosted_thread_resources::withdraw_unreturned_public_handle(RUNTIME,CURRENT,value).is_err());
         assert_eq!(*std::ptr::addr_of!(PM_ABORT_CALLS),0);
@@ -566,7 +597,30 @@ fn caller_transports_desired_access_as_owned_sixth_word() {
     let mut output=0u64;
     let status=s_ps_create_system_thread(&mut output as *mut u64 as u64,REQUESTED_ACCESS,0,0,0,0x1000,0x2000);
     assert_eq!((status,output),(STATUS_SUCCESS,u64::from(PUBLIC)));
-    unsafe { assert_eq!(*std::ptr::addr_of!(WIRE),Some((6,Some(u64::from(REQUESTED_ACCESS))))); assert!(PM_VISIBLE); }
+    unsafe { assert_eq!(*std::ptr::addr_of!(WIRE),Some((6,Some(0),Some(u64::from(REQUESTED_ACCESS))))); assert!(PM_VISIBLE); }
+}
+#[test]
+fn caller_transports_anonymous_kernel_attributes_to_exact_tagged_publication() {
+    reset();
+    expect_grant(REQUESTED_ACCESS,REQUESTED_ACCESS);
+    let mut attributes=ObjectAttributes::default();
+    attributes.length=core::mem::size_of::<ObjectAttributes>() as u32;
+    attributes.attributes=OBJ_KERNEL_HANDLE;
+    let mut output=0u64;
+    let status=s_ps_create_system_thread(&mut output as *mut u64 as u64,REQUESTED_ACCESS,
+        &attributes as *const ObjectAttributes as u64,0,0,0x1000,0x2000);
+    let expected=KERNEL_HANDLE_TAG | u64::from(PUBLIC);
+    assert_eq!((status,output),(STATUS_SUCCESS,expected));
+    assert_published(REQUESTED_ACCESS,OBJ_KERNEL_HANDLE,expected);
+    unsafe {
+        assert_eq!(*std::ptr::addr_of!(WIRE),Some((6,Some(u64::from(OBJ_KERNEL_HANDLE)),Some(u64::from(REQUESTED_ACCESS)))));
+        assert_eq!(*std::ptr::addr_of!(GRANT_CALLS),1);
+        assert_eq!(*std::ptr::addr_of!(PM_PUBLISH_CALLS),1);
+        assert_eq!(*std::ptr::addr_of!(PM_ABORT_CALLS),0);
+        assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),0);
+        assert!(PM_VISIBLE);
+        assert!(owner(RUNTIME.construction).pending_publication.is_none());
+    }
 }
 #[test]
 fn owned_requested_mask_reaches_canonical_record_and_pm() {
@@ -576,7 +630,7 @@ fn owned_requested_mask_reaches_canonical_record_and_pm() {
     assert_eq!(msg.received.as_ref().unwrap().word(5),Some(u64::from(REQUESTED_ACCESS)));
     let result=dispatch(&PumpChannel,msg,&mut {REPLY});
     assert_eq!((result.m0,result.m1),(0,u64::from(PUBLIC)));
-    assert_published(REQUESTED_ACCESS);
+    assert_published(REQUESTED_ACCESS,0,u64::from(PUBLIC));
     unsafe { assert!(!PM_VISIBLE); assert!(owner(RUNTIME.construction).pending_publication.as_ref().unwrap().prepared_reply_acknowledged); }
 }
 #[test]
@@ -586,7 +640,7 @@ fn explicit_full_grant_legacy_control() {
     let msg=captured((FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL<<12)|6,[0x1000,0x2000,0,0,0,u64::from(nt_process::THREAD_ALL_ACCESS)]);
     let result=dispatch(&PumpChannel,msg,&mut {REPLY});
     assert_eq!((result.m0,result.m1),(0,u64::from(PUBLIC)));
-    assert_published(nt_process::THREAD_ALL_ACCESS);
+    assert_published(nt_process::THREAD_ALL_ACCESS,0,u64::from(PUBLIC));
     unsafe { assert!(!PM_VISIBLE); }
 }
 #[test]
@@ -638,7 +692,7 @@ fn canonical_publication_stores_exact_prepared_grant_including_zero() {
         let mut output=0u64;
         assert_eq!(s_ps_create_system_thread(&mut output as *mut u64 as u64,desired,0,0,0,0x1000,0x2000),STATUS_SUCCESS);
         assert_eq!(output,u64::from(PUBLIC));
-        assert_published(granted);
+        assert_published(granted,0,u64::from(PUBLIC));
         unsafe { assert_eq!(*std::ptr::addr_of!(GRANT_CALLS),1); assert!(PM_VISIBLE); assert!(owner(RUNTIME.construction).pending_publication.is_none()); }
     }
 }

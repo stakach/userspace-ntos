@@ -203,7 +203,10 @@ fn acknowledged_transport_with_unsettled_owner_fences_caller(){
 const SUPPORT: &str = r#"
 use std::ptr::{read_unaligned, write_unaligned};
 use nt_ntdll_layout::ObjectAttributes;
-mod nt_process { pub mod native_handle { pub const OBJ_KERNEL_HANDLE:u32=0x200; } }
+mod nt_process { pub mod native_handle {
+    pub const OBJ_KERNEL_HANDLE:u32=0x200;
+    pub const KERNEL_HANDLE_TAG:u64=0xffff_ffff_8000_0000;
+} }
 const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL:u64=0x772;
 const STATUS_SUCCESS:i32=0;
 const STATUS_INVALID_PARAMETER:i32=0xc000000du32 as i32;

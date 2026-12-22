@@ -165,13 +165,14 @@ pub(super) unsafe fn registry_caller(
     })
 }
 
-/// Prepare a still-invisible Thread handle in the creator's table. The worker's
+/// Prepare a still-invisible Thread handle in the admitted handle table. The worker's
 /// canonical reference and the bound handle remain separate owners until the
 /// provider acknowledges its own output copyout.
 pub(super) unsafe fn publish_object(
     runtime: HostedDriverThreadRuntime,
     origin: SystemThreadHandlePublicationOrigin,
     granted_access: u32,
+    handle_attributes: u32,
 ) -> Result<(u64, u64), u32> {
     let selector = u64::try_from(runtime.construction).ok()
         .and_then(|id| id.checked_add(1)).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
@@ -198,7 +199,7 @@ pub(super) unsafe fn publish_object(
             runtime.handle, runtime.tcb, body,
         ).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         let publication = pm.prepare_authorized_native_thread_handle(
-            origin.creator, reference, granted_access,
+            origin.creator, reference, granted_access, handle_attributes,
         )?;
         Ok((key, publication))
     })?;

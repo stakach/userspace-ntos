@@ -20363,6 +20363,35 @@ unsafe fn acknowledge_system_thread_handle_output(
     status
 }
 
+/// Capture anonymous ObjectAttributes in the native driver's own address space.
+/// Only the admitted scalar flags cross the executive service boundary.
+unsafe fn capture_system_thread_object_attributes(pointer: u64) -> Result<u32, i32> {
+    use nt_ntdll_layout::ObjectAttributes;
+    if pointer == 0 { return Ok(0); }
+    let bytes = core::mem::size_of::<ObjectAttributes>();
+    if pointer.checked_add(bytes as u64).is_none() {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if read_unaligned(pointer as *const u32) as usize != bytes {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    // Length is the first field. Only read the named fields of a complete
+    // structure so a malformed short caller buffer and C padding stay untouched.
+    let attributes = pointer as *const ObjectAttributes;
+    if read_unaligned(core::ptr::addr_of!((*attributes).object_name)) != 0
+        || read_unaligned(core::ptr::addr_of!((*attributes).root_directory)) != 0
+        || read_unaligned(core::ptr::addr_of!((*attributes).security_descriptor)) != 0
+        || read_unaligned(core::ptr::addr_of!((*attributes).security_quality_of_service)) != 0
+    {
+        return Err(STATUS_NOT_SUPPORTED);
+    }
+    let flags = read_unaligned(core::ptr::addr_of!((*attributes).attributes));
+    if flags & !nt_process::native_handle::OBJ_KERNEL_HANDLE != 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok(flags)
+}
+
 /// `NTSTATUS PsCreateSystemThread(...)`.
 extern "win64" fn s_ps_create_system_thread(
     handle_out: u64,
@@ -20374,12 +20403,19 @@ extern "win64" fn s_ps_create_system_thread(
     start_context: u64,
 ) -> i32 {
     if handle_out == 0 { return STATUS_INVALID_PARAMETER; }
+    let attributes = match unsafe { capture_system_thread_object_attributes(object_attributes) } {
+        Ok(attributes) => attributes,
+        Err(status) => {
+            unsafe { write_unaligned(handle_out as *mut u64, 0); }
+            return status;
+        }
+    };
     let (info, status, handle, selector, origin_epoch) = unsafe {
         call_on6_raw(
             (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 6,
             start_routine,
             start_context,
-            object_attributes,
+            u64::from(attributes),
             process_handle,
             client_id,
             u64::from(desired_access),
@@ -20397,7 +20433,13 @@ extern "win64" fn s_ps_create_system_thread(
             write_unaligned(handle_out as *mut u64, 0);
             return status;
         }
-        if handle == 0 || selector == 0 || origin_epoch == 0 {
+        // A prepared value is newly issued. Only the requested table tag and
+        // a nonzero, aligned slot are valid before the first provider write.
+        use nt_process::native_handle::{KERNEL_HANDLE_TAG, OBJ_KERNEL_HANDLE};
+        let expected_tag = if attributes & OBJ_KERNEL_HANDLE != 0 { KERNEL_HANDLE_TAG } else { 0 };
+        if handle & KERNEL_HANDLE_TAG != expected_tag || handle == expected_tag
+            || handle & 3 != 0 || selector == 0 || origin_epoch == 0
+        {
             park_system_thread_output_uncertain();
         }
         // A successful first Reply only prepared an opaque, still-invisible handle. Copy the
@@ -76767,7 +76809,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
         return (STATUS_INVALID_PARAMETER, 0, 0, 0);
     }
-    if object_attributes != 0 || process_handle != 0 || client_id != 0 {
+    if process_handle != 0 || client_id != 0 {
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
         if request <= 8 {
             print_str(b"[driver-thread] PsCreateSystemThread unsupported shape inst=");
@@ -76785,6 +76827,20 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         }
         return (STATUS_NOT_IMPLEMENTED, 0, 0, 0);
     }
+
+    // MR2 contains driver-captured anonymous attributes, never an address in the
+    // provider domain. Authenticate the handle scope before granting or spawning.
+    let handle_attributes = match unsafe {
+        crate::service_sec_image::with_provider_process_manager(|pm| {
+            pm.validate_native_system_thread_handle_scope(creator, object_attributes)
+        })
+    } {
+        Ok(attributes) => attributes,
+        Err(status) => {
+            HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
+            return (status as i32, 0, 0, 0);
+        }
+    };
 
     // The new Thread's descriptor is assigned separately from the target System
     // process. Handle grant preparation uses the authenticated creator and mode.
@@ -76886,7 +76942,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         *hosted_driver_thread_runtimes_mut().last()
             .expect("newly retained system thread runtime")
     };
-    let (public_handle, selector) = match unsafe { hosted_thread_resources::publish_object(runtime, origin, granted_access) } {
+    let (public_handle, selector) = match unsafe { hosted_thread_resources::publish_object(runtime, origin, granted_access, handle_attributes) } {
         Ok(prepared) => prepared,
         Err(status) => {
             unsafe {
