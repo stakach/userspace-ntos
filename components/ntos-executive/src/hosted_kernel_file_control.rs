@@ -870,25 +870,6 @@ pub(crate) unsafe fn wait_deadline_for_owner(
     (&*core::ptr::addr_of!(WAITS))[index].as_ref()?.next_deadline(now)
 }
 
-/// The ordinary root's next eligible finite wait, independent of the cyclic
-/// semantic-service cursor. A held receive supplies its exact owner instead.
-pub(crate) unsafe fn wait_next_deadline(now: nt_time::TimeSnapshot) -> Option<u64> {
-    let rows = &*core::ptr::addr_of!(WAITS);
-    let mut next = None;
-    for (index, row) in rows.iter().enumerate() {
-        let Some(row) = row.as_ref() else { continue; };
-        let Some(deadline) = row.next_deadline(now) else { continue; };
-        if next.is_some_and(|earlier| earlier <= deadline) { continue; }
-        let wait = crate::win32k_glue::ServiceWaitYield {
-            route: row.route, dispatch: row.dispatch, reply: row.reply, token: row.token,
-        };
-        if wait_index_for_owner(wait) == Some(index) {
-            next = Some(deadline);
-        }
-    }
-    next
-}
-
 pub(super) extern "win64" fn s_zw_wait_for_single_object(
     handle: u64,
     alertable: u8,

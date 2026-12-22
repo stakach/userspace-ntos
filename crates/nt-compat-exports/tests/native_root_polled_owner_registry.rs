@@ -439,15 +439,15 @@ fn only_acknowledged_autonomous_notification_publishes_its_wake() { unsafe {
 } }
 "#;
 
-/// #895: register the ordinary retained Zw WaitWork deadline once and select
-/// the current queued owner at the existing parked receive boundary.
+/// Retained Zw timers belong to their exact held receive, while the ordinary
+/// finite poll remains the independent opportunity for semantic maintenance.
 #[test]
 fn hosted_zw_wait_has_one_registry_source_and_scoped_parked_selection() {
     let owners=body_of(TIMER_DEADLINE, "pub(super) unsafe fn owners(");
     assert!(owners.contains("owner.hosted_zw_wait"));
     let root=body_of(MAIN, "unsafe fn root_polled_owners(");
-    assert!(root.contains("scoped_zw_wait.unwrap_or_else("));
-    assert!(root.contains("driver_launch::hosted_zw_wait_next_deadline(now)"));
+    assert!(root.contains("hosted_zw_wait: scoped_zw_wait"));
+    assert!(!root.contains("hosted_zw_wait_next_deadline("));
     assert_eq!(owners.matches("DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT").count(),1);
     assert!(MAIN.contains("const DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT: u64 = 74;"));
     let arm=body_of(RECEIVE_ARM, "pub(super) unsafe fn arm_root_receive(");

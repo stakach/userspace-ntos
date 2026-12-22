@@ -316,14 +316,12 @@ fn nt_time_snapshot() -> nt_time::TimeSnapshot {
 }
 /// The registry: the test's owners. The parked turns publish no deadline of their own.
 unsafe fn root_polled_owners(_: &ExecNtHandler, _: nt_time::TimeSnapshot,
-    scoped_zw_wait: Option<Option<u64>>, file_deadline: Option<u64>) -> Vec<(Option<u64>, u64)> {
+    scoped_zw_wait: Option<u64>, file_deadline: Option<u64>) -> Vec<(Option<u64>, u64)> {
     let mut owners = OWNERS.lock().unwrap().clone();
-    if let Some(deadline) = scoped_zw_wait {
-        if let Some(row) = owners.iter_mut().find(|row| row.1 == DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT) {
-            row.0 = deadline;
-        } else {
-            owners.push((deadline, DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT));
-        }
+    if let Some(row) = owners.iter_mut().find(|row| row.1 == DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT) {
+        row.0 = scoped_zw_wait;
+    } else {
+        owners.push((scoped_zw_wait, DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT));
     }
     if let Some(row)=owners.iter_mut().find(|row| row.1==DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT) {
         row.0=file_deadline;

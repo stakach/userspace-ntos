@@ -45,23 +45,19 @@ fn actual_scoped_file_wait_does_not_drive_foreign_rows() {
         fixture.push_str("\nunsafe fn scoped(_: &mut ExecNtHandler, _: Wait) -> u64 { 0 }\n");
     }
     // The deadline entry points are independently testable before any root timer wiring.
-    if CONTROL.contains("pub(crate) unsafe fn wait_next_deadline(")
-        && CONTROL.contains("pub(crate) unsafe fn wait_deadline_for_owner(")
+    if CONTROL.contains("pub(crate) unsafe fn wait_deadline_for_owner(")
     {
         for declaration in ["unsafe fn wait_index_for_owner(",
-            "pub(crate) unsafe fn wait_next_deadline(",
             "pub(crate) unsafe fn wait_deadline_for_owner("] {
             fixture.push_str(item(CONTROL,declaration));
             fixture.push('\n');
         }
         fixture.push_str(r#"
-fn global_deadline() -> Option<u64> { unsafe { wait_next_deadline(nt_time_snapshot()) } }
 fn exact_deadline(wait: Wait) -> Option<u64> { unsafe { wait_deadline_for_owner(wait, nt_time_snapshot()) } }
 "#);
     } else {
         // No current retained Zw wait deadline is visible to the timer registry.
         fixture.push_str(r#"
-fn global_deadline() -> Option<u64> { None }
 fn exact_deadline(_: Wait) -> Option<u64> { None }
 "#);
     }
@@ -246,7 +242,6 @@ fn global_and_scoped_deadlines_select_independent_live_owners() { unsafe {
     WAITS[0].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:1100};
     WAITS[1].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
     WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:5000};
-    assert_eq!(global_deadline(),Some(1100),"ordinary owner must not pick a stale retained token");
     assert_eq!(exact_deadline(SELECTED),Some(5000),"foreign earlier deadline cannot mask held owner");
     assert_eq!(exact_deadline(FOREIGN),Some(1100));
     assert_eq!(exact_deadline(STALE),None);
@@ -266,17 +261,14 @@ fn canonical_selected_retry_deadline_replaces_the_spent_object_timeout() { unsaf
     assert_eq!(attempts().len(),1);
     assert_eq!(exact_deadline(SELECTED),Some(1000+WAIT_REPLY_RETRY_100NS),
         "certified refusal retains the selected result, not its expired original timeout");
-    assert_eq!(global_deadline(),Some(1000+WAIT_REPLY_RETRY_100NS));
     WAITS[2].as_mut().unwrap().retry_at_100ns=None;
     assert_eq!(exact_deadline(SELECTED),None,"no finite retry is published");
-    assert_eq!(global_deadline(),None);
 } }
 #[test]
 fn future_absolute_timeout_uses_the_same_clock_conversion_as_waitwork() { unsafe {
     let _h=init();
     WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Absolute{system_time_100ns:5100};
     assert_eq!(exact_deadline(SELECTED),Some(5100));
-    assert_eq!(global_deadline(),Some(5100));
     NOW.store(5100,Ordering::Relaxed);
     assert_eq!(exact_deadline(SELECTED),Some(5100));
     NOW.store(5200,Ordering::Relaxed);
@@ -294,21 +286,17 @@ fn entered_stale_executing_and_duplicate_waits_are_not_timer_owners() { unsafe {
         assert_eq!(scoped(&mut h,SELECTED),u64::from(outcome==0));
         assert_eq!(attempts().len(),1);
         assert_eq!(exact_deadline(SELECTED),None);
-        assert_eq!(global_deadline(),None);
     }
     h=init();
     WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
     WAIT_EXECUTING.push(2);
     assert_eq!(exact_deadline(SELECTED),None);
-    assert_eq!(global_deadline(),None);
     WAIT_EXECUTING.clear();
     WAITS.push(Some(new_work(SELECTED)));
     assert_eq!(exact_deadline(SELECTED),None);
-    assert_eq!(global_deadline(),None);
     WAITS.pop();
     LIVE.lock().unwrap().retain(|w|*w!=SELECTED);
     assert_eq!(exact_deadline(SELECTED),None);
-    assert_eq!(global_deadline(),None);
     assert!(attempts().is_empty());
 } }
 #[test]

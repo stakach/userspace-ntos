@@ -471,7 +471,7 @@ fn blocking_thread_prepark_refusal_releases_exact_owned_reference_and_actor(){
 #[test]
 fn held_thread_wait_deadline_and_late_ack_keep_local_owner_until_ordinary_retirement(){
     use hosted_kernel_file_control::{redrive_wait_for_owner, reconcile_wait_for_owner,
-        retains_wait_for_owner, wait_deadline_for_owner, wait_next_deadline, receive_ready};
+        retains_wait_for_owner, wait_deadline_for_owner, receive_ready};
     let exact=win32k_glue::ServiceWaitYield {route:ROUTE,dispatch:DISPATCH,reply:REPLY,token:TOKEN};
     let stale=win32k_glue::ServiceWaitYield {token:TOKEN+1,..exact};
     let mut handler=ExecNtHandler{pm:Pm,file_completion:FileCompletion};
@@ -479,7 +479,6 @@ fn held_thread_wait_deadline_and_late_ack_keep_local_owner_until_ordinary_retire
     assert_eq!(wait(HANDLE,2,(-100i64) as u64),None);
     thread_wait_owned();
     unsafe{
-        assert_eq!(wait_next_deadline(nt_time_snapshot()),Some(1100));
         assert_eq!(wait_deadline_for_owner(exact,nt_time_snapshot()),Some(1100));
         assert_eq!(wait_deadline_for_owner(stale,nt_time_snapshot()),None);
         NOW.store(1100,Ordering::Relaxed);
