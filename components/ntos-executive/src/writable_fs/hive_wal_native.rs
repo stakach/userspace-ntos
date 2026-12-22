@@ -42,10 +42,6 @@ struct Journal {
 }
 
 static mut JOURNAL: Option<Journal> = None;
-// A refused pre-WAL cancellation retains its exact claim for a later no-effect retry. Dropping
-// the token would leave its FileSystem-owned charge unreachable, although it cannot be reused.
-static mut UNADMITTED_CAPACITY: Option<nt_fs::SnapshotCapacityReservation> = None;
-
 pub(crate) unsafe fn has_retained_native_hive_journal() -> bool {
     (&*core::ptr::addr_of!(JOURNAL)).is_some()
 }
@@ -84,36 +80,6 @@ fn clone_owned(bytes: &[u8]) -> Result<Vec<u8>, u32> {
     result.try_reserve_exact(bytes.len()).map_err(|_| nt_fs::STATUS_INSUFFICIENT_RESOURCES)?;
     result.extend_from_slice(bytes);
     Ok(result)
-}
-
-unsafe fn cancel_unadmitted_capacity(
-    token: nt_fs::SnapshotCapacityReservation, status: u32,
-) -> u32 {
-    let cancellation = match writable_fs() {
-        Ok(fs) => fs.cancel_snapshot_reservation(token),
-        Err(error) => Err((error, token)),
-    };
-    match cancellation {
-        Ok(()) => status,
-        Err((error, token)) => {
-            *core::ptr::addr_of_mut!(UNADMITTED_CAPACITY) = Some(token);
-            error
-        }
-    }
-}
-
-unsafe fn retry_unadmitted_capacity_cancel() -> Result<(), u32> {
-    let slot = &mut *core::ptr::addr_of_mut!(UNADMITTED_CAPACITY);
-    let Some(token) = slot.take() else { return Ok(()); };
-    let cancellation = match writable_fs() {
-        Ok(fs) => fs.cancel_snapshot_reservation(token),
-        Err(error) => Err((error, token)),
-    };
-    if let Err((error, token)) = cancellation {
-        *slot = Some(token);
-        return Err(error);
-    }
-    Ok(())
 }
 
 unsafe fn restore_unentered_wal(
@@ -190,7 +156,7 @@ pub(crate) unsafe fn begin_native_hive_journal(path: &str, record: &[u8]) -> Res
     let mut capacity_reservation = writable_fs()?
         .reserve_snapshot_append_by_path(&path, record.len())?;
     let baseline = match inspect_baseline_with_reservation(
-        &path, &record, Some(&mut capacity_reservation)) {
+        &path, &record, &mut capacity_reservation) {
         Ok(baseline) => baseline,
         Err(status) => return Err(cancel_unadmitted_capacity(capacity_reservation, status)),
     };
@@ -373,16 +339,7 @@ pub(crate) unsafe fn abort_unentered_native_hive_journal(id: u64) -> Result<(), 
     if !matches!(journal.phase, Phase::Baseline { .. } | Phase::Released) {
         return Err(snapshot_storage::BUSY);
     }
-    let token = journal.capacity_reservation.take()
-        .ok_or(nt_fs::STATUS_DATA_ERROR)?;
-    let cancellation = match writable_fs() {
-        Ok(fs) => fs.cancel_snapshot_reservation(token),
-        Err(status) => Err((status, token)),
-    };
-    if let Err((status, token)) = cancellation {
-        journal.capacity_reservation = Some(token);
-        return Err(status);
-    }
+    cancel_unentered_capacity(&mut journal.capacity_reservation)?;
     *slot = None;
     Ok(())
 }

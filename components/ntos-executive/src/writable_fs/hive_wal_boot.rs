@@ -45,6 +45,7 @@ struct Journal {
     encoded: Vec<u8>,
     new_log_len: u64,
     baseline: Baseline,
+    capacity_reservation: Option<nt_fs::SnapshotCapacityReservation>,
     phase: Phase,
     failed: Option<u32>,
 }
@@ -72,6 +73,7 @@ pub(crate) unsafe fn begin_boot_hive_journal(path: &str, record: &[u8]) -> Resul
     {
         return Err(nt_fs::STATUS_INVALID_DEVICE_REQUEST);
     }
+    retry_unadmitted_capacity_cancel()?;
     let path = clone_path(path)?;
     let mut owned = Vec::new();
     owned
@@ -90,13 +92,22 @@ pub(crate) unsafe fn begin_boot_hive_journal(path: &str, record: &[u8]) -> Resul
             fold_system_wal_if_dirty(b"boot-hive-baseline")?;
         }
     }
-    // The fold may have retired cached WAL records. Inspect and protect the exact current
-    // log only afterward, before publishing a JOURNAL owner or entering any new WAL effect.
-    let baseline = inspect_baseline(&path, &owned)?;
-    let new_log_len = baseline
-        .length
-        .checked_add(u64::try_from(owned.len()).map_err(|_| nt_fs::STATUS_INVALID_PARAMETER)?)
-        .ok_or(nt_fs::STATUS_INVALID_PARAMETER)?;
+    // The fold may have retired cached WAL records. Reserve before inspecting or creating
+    // the exact current log, and retain the charge through the eventual anchored append.
+    let id = *core::ptr::addr_of!(NEXT_ID);
+    let next = id
+        .checked_add(1)
+        .ok_or(nt_fs::STATUS_INSUFFICIENT_RESOURCES)?;
+    let record_len = u64::try_from(owned.len()).map_err(|_| nt_fs::STATUS_INVALID_PARAMETER)?;
+    let mut capacity_reservation = writable_fs()?
+        .reserve_snapshot_append_by_path(&path, owned.len())?;
+    let baseline = match inspect_baseline_with_reservation(&path, &owned, &mut capacity_reservation) {
+        Ok(baseline) => baseline,
+        Err(status) => return Err(cancel_unadmitted_capacity(capacity_reservation, status)),
+    };
+    let Some(new_log_len) = baseline.length.checked_add(record_len) else {
+        return Err(cancel_unadmitted_capacity(capacity_reservation, nt_fs::STATUS_INVALID_PARAMETER));
+    };
     let encoded = nt_fs::encode_hive_log_wal_payload(HiveLogWalPayload {
         file_id: baseline.file_id,
         expected_log_len: baseline.length,
@@ -106,12 +117,15 @@ pub(crate) unsafe fn begin_boot_hive_journal(path: &str, record: &[u8]) -> Resul
     .map_err(|error| match error {
         nt_fs::VolumeWalPayloadError::OutOfMemory => nt_fs::STATUS_INSUFFICIENT_RESOURCES,
         _ => nt_fs::STATUS_INVALID_PARAMETER,
-    })?;
-    let id = *core::ptr::addr_of!(NEXT_ID);
-    let next = id
-        .checked_add(1)
-        .ok_or(nt_fs::STATUS_INSUFFICIENT_RESOURCES)?;
-    writable_fs()?.protect_wal_log(&path, baseline.file_id)?;
+    });
+    let encoded = match encoded {
+        Ok(encoded) => encoded,
+        Err(status) => return Err(cancel_unadmitted_capacity(capacity_reservation, status)),
+    };
+    let protected = writable_fs().and_then(|fs| fs.protect_wal_log(&path, baseline.file_id));
+    if let Err(status) = protected {
+        return Err(cancel_unadmitted_capacity(capacity_reservation, status));
+    }
     *core::ptr::addr_of_mut!(NEXT_ID) = next;
     *core::ptr::addr_of_mut!(JOURNAL) = Some(Journal {
         id,
@@ -120,6 +134,7 @@ pub(crate) unsafe fn begin_boot_hive_journal(path: &str, record: &[u8]) -> Resul
         encoded,
         new_log_len,
         baseline,
+        capacity_reservation: Some(capacity_reservation),
         phase: Phase::Baseline,
         failed: None,
     });
@@ -351,11 +366,12 @@ pub(crate) unsafe fn enter_boot_hive_journal(id: u64) -> Result<NativeHiveJourna
         lease,
         publication: Some(publication),
     };
-    if let Err(status) = replay_anchored_record(
+    if let Err(status) = replay_anchored_record_reserved(
         &journal.path,
         &journal.record,
         &journal.baseline,
         journal.new_log_len,
+        &mut journal.capacity_reservation,
     ) {
         journal.failed = Some(status);
         return Err(status);
@@ -378,29 +394,39 @@ pub(crate) unsafe fn enter_boot_hive_journal(id: u64) -> Result<NativeHiveJourna
 
 pub(crate) unsafe fn abort_unentered_boot_hive_journal(id: u64) -> Result<(), u32> {
     let slot = &mut *core::ptr::addr_of_mut!(JOURNAL);
-    let journal = slot.as_ref().ok_or(nt_fs::STATUS_INVALID_DEVICE_REQUEST)?;
+    let journal = slot.as_mut().ok_or(nt_fs::STATUS_INVALID_DEVICE_REQUEST)?;
     if journal.id != id {
         return Err(nt_fs::STATUS_INVALID_DEVICE_REQUEST);
     }
-    match &journal.phase {
-        Phase::Baseline | Phase::Released => {
-            *slot = None;
-            Ok(())
+    if matches!(journal.phase, Phase::ReadyToEnter { .. }) {
+        let Phase::ReadyToEnter { wal, pair, .. } =
+            core::mem::replace(&mut journal.phase, Phase::Failed)
+        else {
+            unreachable!()
+        };
+        let (status, restored) = restore_unentered_wal(wal, pair, 0);
+        if !restored {
+            journal.failed = Some(status);
+            return Err(status);
         }
-        Phase::ReadyToEnter { .. } => {
-            let journal = slot.take().expect("checked Boot hive journal");
-            let Phase::ReadyToEnter { wal, pair, .. } = journal.phase else {
-                unreachable!()
-            };
-            let (status, restored) = restore_unentered_wal(wal, pair, 0);
-            if restored {
-                Ok(())
-            } else {
-                Err(status)
-            }
-        }
-        _ => Err(snapshot_storage::BUSY),
+        // The exact unentered physical authority is restored.
+        journal.phase = Phase::Released;
     }
+    if !matches!(journal.phase, Phase::Baseline | Phase::Released) {
+        return Err(snapshot_storage::BUSY);
+    }
+    // A no-effect abort may return its original CM status even when live cancellation is
+    // temporarily refused. The shared pre-entry retry owner retains the exact charge and
+    // fences subsequent admissions on either route until cancellation succeeds.
+    match cancel_unentered_capacity(&mut journal.capacity_reservation) {
+        Ok(()) => {}
+        Err(status) if status == snapshot_storage::BUSY => {
+            defer_unadmitted_capacity(&mut journal.capacity_reservation)?;
+        }
+        Err(status) => return Err(status),
+    }
+    *slot = None;
+    Ok(())
 }
 
 /// Install the move-only continuation only after the matching CM edit was published.
@@ -426,6 +452,9 @@ pub(crate) unsafe fn install_boot_hive_publication(
     let Phase::AwaitInstall(lease) = &journal.phase else {
         return Err((nt_fs::STATUS_INVALID_DEVICE_REQUEST, token, pair));
     };
+    if journal.capacity_reservation.is_some() {
+        return Err((block(nt_fs::STATUS_DATA_ERROR), token, pair));
+    }
     if let Err((status, token, pair)) =
         snapshot_storage::install_wal_continuation(lease, token, pair)
     {
