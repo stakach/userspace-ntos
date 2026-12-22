@@ -455,6 +455,118 @@ mod tests {
     }
 
     #[test]
+    fn equal_aggregate_counts_distinguish_directory_and_fat_settlements() {
+        // A full deleted directory sector forces the exact FAT-chain request.
+        // Cluster 2 links to cluster 3, whose directory ends without the name.
+        let deleted = [0xe5; 512];
+        let mut fat = [0u8; 512];
+        fat[8..12].copy_from_slice(&3u32.to_le_bytes());
+        let end = [0u8; 512];
+        let mut observations = Vec::new();
+
+        for cached_fat in [false, true] {
+            let mut queue = CreateLookupQueue::new();
+            queue.capture(41, 7, (), lookup()).unwrap();
+            let directory = queue.claim_next().unwrap();
+            assert_eq!(directory.request.kind, nt_fs::FatPathRequestKind::Directory);
+            let before = queue.attribution(41, 7).unwrap();
+            let wrong_kind = CreateSectorClaim {
+                request: FatPathRequest { kind: nt_fs::FatPathRequestKind::Fat, ..directory.request },
+                ..directory
+            };
+            assert_eq!(queue.complete_physical(wrong_kind, Ok(&deleted)), Err(CreateLookupError::WrongClaim));
+            assert_eq!(queue.attribution(41, 7), Some(before));
+            queue.release_unentered(directory).unwrap();
+            assert_eq!(queue.attribution(41, 7), Some(before));
+            let directory = queue.claim_next().unwrap();
+            let result = if cached_fat {
+                queue.complete_physical(directory, Ok(&deleted))
+            } else {
+                queue.complete_cached(directory, Ok(&deleted))
+            };
+            assert_eq!(result, Ok(Ok(FatPathProgress::Pending)));
+
+            let chain = queue.claim_next().unwrap();
+            assert_eq!(chain.request.kind, nt_fs::FatPathRequestKind::Fat);
+            let before = queue.attribution(41, 7).unwrap();
+            assert_eq!(queue.complete_cached(CreateSectorClaim { mount: 8, ..chain }, Ok(&fat)),
+                Err(CreateLookupError::WrongClaim));
+            assert_eq!(queue.complete_physical(CreateSectorClaim { irp: 42, ..chain }, Ok(&fat)),
+                Err(CreateLookupError::WrongClaim));
+            assert_eq!(queue.attribution(41, 7), Some(before));
+            let result = if cached_fat {
+                queue.complete_cached(chain, Ok(&fat))
+            } else {
+                queue.complete_physical(chain, Ok(&fat))
+            };
+            assert_eq!(result, Ok(Ok(FatPathProgress::Pending)));
+            assert_eq!(queue.complete_cached(chain, Ok(&fat)), Err(CreateLookupError::WrongClaim));
+
+            let last = queue.claim_next().unwrap();
+            assert_eq!(last.request.kind, nt_fs::FatPathRequestKind::Directory);
+            assert_eq!(last.request.sector, 11);
+            assert_eq!(queue.complete_physical(last, Ok(&end)), Ok(Ok(FatPathProgress::NotFound)));
+            let resolved = queue.take_resolved().unwrap();
+            assert_eq!(resolved.result, Ok(CreateLookupFound::Path(None)));
+            let attribution = resolved.attribution;
+            assert_eq!((attribution.copied_cache_completions, attribution.physical_settlements), (1, 2));
+            queue.restore_resolved(resolved).unwrap();
+            assert!(queue.claim_next().is_none());
+            assert_eq!(queue.take_resolved().unwrap().attribution, attribution);
+            observations.push(attribution);
+        }
+        assert_ne!(observations[0], observations[1],
+            "cache/physical aggregate alone loses the exact Directory vs FAT cost split");
+    }
+
+    #[test]
+    fn attributed_failed_fat_and_directory_settlements_remain_distinct() {
+        let mut observed = Vec::new();
+        let error = nt_fs::MountedSectorError::Provider(nt_status::NtStatus::INSUFFICIENT_RESOURCES);
+        for fail_fat in [false, true] {
+            let mut queue = CreateLookupQueue::new();
+            queue.capture(51, 7, (), lookup()).unwrap();
+            let mut claim = queue.claim_next().unwrap();
+            if fail_fat {
+                // An unattributed Directory completion advances the walk but
+                // must not claim any cache hit or physical provider settlement.
+                assert_eq!(queue.complete(claim, Ok(&[0xe5; 512])), Ok(Ok(FatPathProgress::Pending)));
+                claim = queue.claim_next().unwrap();
+                assert_eq!(claim.request.kind, nt_fs::FatPathRequestKind::Fat);
+            }
+            assert_eq!(queue.complete_physical(claim, Err(error)), Ok(Err(error)));
+            assert_eq!(queue.complete_physical(claim, Err(error)), Err(CreateLookupError::WrongClaim));
+            let resolved = queue.take_resolved().unwrap();
+            assert_eq!(resolved.result, Err(error));
+            assert_eq!((resolved.attribution.copied_cache_completions,
+                resolved.attribution.physical_settlements), (0, 1));
+            observed.push(resolved.attribution);
+        }
+        assert_ne!(observed[0], observed[1],
+            "an entered terminal provider error is attributed to its actual request kind");
+    }
+
+    #[test]
+    fn cached_error_and_unentered_refusal_do_not_claim_sector_counts() {
+        let error = nt_fs::MountedSectorError::Fat(FatPathError::Corrupt);
+        for cached in [false, true] {
+            let mut queue = CreateLookupQueue::new();
+            queue.capture(61, 7, (), lookup()).unwrap();
+            let directory = queue.claim_next().unwrap();
+            assert_eq!(queue.complete(directory, Ok(&[0xe5; 512])), Ok(Ok(FatPathProgress::Pending)));
+            let fat = queue.claim_next().unwrap();
+            assert_eq!(fat.request.kind, nt_fs::FatPathRequestKind::Fat);
+            let result = if cached {
+                queue.complete_cached(fat, Err(error))
+            } else {
+                queue.complete(fat, Err(error))
+            };
+            assert_eq!(result, Ok(Err(error)));
+            assert_eq!(queue.take_resolved().unwrap().attribution, CreateLookupAttribution::default());
+        }
+    }
+
+    #[test]
     fn authenticated_physical_failure_retains_provider_status_and_exact_claim() {
         let mut queue = CreateLookupQueue::new();
         queue.capture(35, 7, 92, lookup()).unwrap();

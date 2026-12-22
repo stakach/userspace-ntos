@@ -4,3 +4,15 @@ extern crate alloc;
 
 #[path = "../../../components/ntos-executive/src/mounted_create_lookup.rs"]
 mod mounted_create_lookup;
+
+#[test]
+fn actual_lookup_receipt_retains_request_kind_and_bounded_terminal_sample() {
+    let trace = include_str!("../../../components/ntos-executive/src/mounted_create_owner_trace.rs");
+    let progress = trace.split_once("pub(crate) fn lookup_progress(").unwrap().1
+        .split_once("fn print_elapsed_ms(").unwrap().0;
+    assert!(progress.contains("directory-cache/fat-cache/directory-physical/fat-physical="),
+        "the real exact mounted CREATE receipt must identify what the aggregate counts mean");
+    assert!(progress.contains("terminal="), "distinguish final counts from progress samples");
+    assert!(progress.contains("LOOKUP_TERMINAL_SAMPLES"),
+        "an accepted terminal needs its own finite receipt budget");
+}
