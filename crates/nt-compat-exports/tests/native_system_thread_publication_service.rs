@@ -338,11 +338,65 @@ fn prior_ack_and_exact_successor_classification_are_required(){unsafe{
     prepare(PhysicalSourceKind::SystemThread{handle:88});
     publish_call(EPOCH+4,NEXT_REPLY);assert_eq!(publish(),None); unchanged();
     for (kind,epoch,reply) in [(PhysicalSourceKind::Primary,EPOCH+1,NEXT_REPLY),
-        (PhysicalSourceKind::SystemThread{handle:88},EPOCH-1,NEXT_REPLY),
-        (PhysicalSourceKind::Primary,EPOCH,FIRST_REPLY)]{
+        (PhysicalSourceKind::SystemThread{handle:88},EPOCH-1,NEXT_REPLY)]{
         prepare(kind);acknowledge();publish_call(epoch,reply);
         assert_eq!(publish(),None); unchanged();
     }
+}}
+#[test]
+fn reused_primary_reply_requires_a_new_held_publish_after_create_ack(){unsafe{
+    // The same physical Reply can be returned to the pool during one dispatch.
+    // Its slot neither establishes nor disproves that another Call is now admitted.
+    prepare(PhysicalSourceKind::Primary);
+    publish_call(EPOCH,FIRST_REPLY);
+    assert_eq!(publish(),None,"CREATE was never acknowledged");
+    unchanged();
+
+    prepare(PhysicalSourceKind::Primary);
+    acknowledge();
+    assert_eq!(publish(),None,"old acknowledged CREATE");
+    unchanged();
+    change(|s|s.phase=ReplyPhase::Held);
+    assert_eq!(publish(),None,"held CREATE is not a PUBLISH");
+    unchanged();
+
+    publish_call(EPOCH,FIRST_REPLY);
+    for phase in [ReplyPhase::Acknowledged,ReplyPhase::Uncertain] {
+        change(|s|s.phase=phase);
+        assert_eq!(publish(),None);
+        unchanged();
+    }
+    publish_call(EPOCH,FIRST_REPLY);
+    change(|s|s.message.words[2]+=1);
+    assert_eq!(publish(),None,"foreign origin epoch in stored PUBLISH");
+    unchanged();
+}}
+#[test]
+fn primary_can_publish_on_a_recycled_reply_in_the_same_dispatch(){unsafe{
+    let word=(4u64<<32)|32;
+    prepare_result(PhysicalSourceKind::Primary,word);
+    let words=[word,VALUE,SELECTOR,EPOCH];
+    assert_eq!(prepared_system_thread_reply_at(&channel(),FIRST_REPLY),Ok(Some(words)));
+    change(|s|s.phase=ReplyPhase::Acknowledged);
+    assert!(acknowledge_prepared_system_thread_reply(&channel(),FIRST_REPLY,words));
+    // An intervening service Call temporarily occupies a different Reply.
+    change(|s|{
+        s.reply=NEXT_REPLY;
+        s.phase=ReplyPhase::Held;
+        s.message=Message{badge:BADGE,info:1,words:[0;6]};
+    });
+    assert_eq!(publish(),None);
+    unchanged();
+    change(|s|s.phase=ReplyPhase::Acknowledged);
+    publish_call(EPOCH,FIRST_REPLY);
+    change(|s|s.message.words[3]=word);
+    let exact=||service_hosted_driver_ps_publish_system_thread_handle(
+        &channel(),VALUE,SELECTOR,EPOCH,word,BADGE,FIRST_REPLY);
+    assert_eq!(exact(),Some((STATUS_SUCCESS,0,0,0)));
+    assert_eq!(exact(),None,"consumed preparation cannot publish twice");
+    let e=EFFECTS.get();
+    assert_eq!((e.publishes,e.aborts,e.retries,e.visible),(1,0,1,true));
+    assert!(!hosted_thread_resources::pending());
 }}
 #[test]
 fn malformed_foreign_stale_or_unowned_current_call_cannot_publish(){unsafe{
