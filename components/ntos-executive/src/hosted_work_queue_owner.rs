@@ -747,6 +747,22 @@ pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootA
     }
 }
 
+/// Only the selected newest callback's saved, still-Parked service wait may receive
+/// a scoped semantic wake. The root action authenticates the complete claim and
+/// its physical invocation; the continuation supplies the independent exact token.
+pub(crate) unsafe fn queued_callback_parked_service_wait(
+    selector: QueuedCallbackSelector,
+) -> Option<crate::win32k_glue::ServiceWaitYield> {
+    if queued_callback_root_action() != Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)) {
+        return None;
+    }
+    let rows = &*core::ptr::addr_of!(CLAIMS);
+    let row = rows.get(selector.claim.index)?.as_ref()?;
+    if !selector.claim.owns(row) { return None; }
+    let wait = row.continuation.parked()?.parked_service_wait_for_owner()?;
+    ((wait.route, wait.dispatch, wait.reply) == selector.wait_owner()).then_some(wait)
+}
+
 /// Observation only: the newest parked claim's recorded physical wait owner. This does not
 /// authenticate that owner or select a callback for execution.
 pub(crate) unsafe fn queued_callback_recorded_wait_owner() -> Option<(

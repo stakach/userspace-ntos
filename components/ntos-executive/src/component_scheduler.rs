@@ -681,6 +681,31 @@ impl HostedPumpRestore {
         })
     }
 
+    /// The exact still-Parked service wait whose saved receive this continuation owns.
+    /// This is a selector only: its owning row and the retained service owner must each
+    /// authenticate the same wait again before any Reply.
+    pub(super) unsafe fn parked_service_wait_for_owner(&self)
+        -> Option<crate::win32k_glue::ServiceWaitYield>
+    {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let (entered, wait) = match self {
+            Self::ParkedDispatchWait(pending) => (&pending.entered, pending.wait),
+            Self::NestedAcknowledgedWait(pending) if pending.retryable =>
+                (&pending.entered, pending.wait),
+            _ => return None,
+        };
+        let physical = self.child_work_identity()?;
+        if (physical.route, physical.dispatch, physical.reply_cap)
+            != (wait.route, wait.dispatch, wait.reply)
+            || runtime::channel_route(&entered.channel).ok() != Some(Some(wait.route))
+            || runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+                != Some((wait.reply, wait.token))
+        {
+            return None;
+        }
+        Some(wait)
+    }
+
     /// Observe the exact already-entered scheduler restore retained by this physical owner.
     /// An autonomous ServiceAwait names its independent chain; other service tails keep their
     /// existing settlement path. This witness performs no retry.

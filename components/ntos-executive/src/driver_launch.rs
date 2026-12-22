@@ -18418,7 +18418,19 @@ pub(crate) unsafe fn service_queued_callback_owner_due_wait(
         | QueuedCallbackRootAction::ServiceOwnedWait(current) if current == selector)
         || queued_callback_root_action() != Some(expected_action)
     { return 0; }
-    hosted_driver_wait_wake_due_inner(crate::nt_time_snapshot(), Some(selector.wait_owner()))
+    let woken = hosted_driver_wait_wake_due_inner(crate::nt_time_snapshot(), Some(selector.wait_owner()));
+    if woken != 0 || !matches!(expected_action, QueuedCallbackRootAction::ServiceOwnedWait(_)) {
+        return woken;
+    }
+    // KeWait and ZwWait have different retained semantic owners. Re-select the
+    // callback after the dispatcher wait pass and use its saved canonical token.
+    let Some(wait) = hosted_work_queue_owner::queued_callback_parked_service_wait(selector) else {
+        return 0;
+    };
+    let Ok(handler) = crate::service_sec_image::registry_live_handler_pointer() else {
+        return 0;
+    };
+    hosted_kernel_file_control::redrive_wait_for_owner(&mut *handler, wait)
 }
 
 pub(crate) unsafe fn hosted_driver_wait_wake_due(now: nt_time::TimeSnapshot) -> u64 {

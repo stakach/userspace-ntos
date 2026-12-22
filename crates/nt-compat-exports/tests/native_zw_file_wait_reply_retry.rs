@@ -19,6 +19,8 @@ fn actual_file_wait_retries_only_certified_no_effect() {
     let end=start+CONTROL[start..].find(';').unwrap()+1;
     fixture.push('\n'); fixture.push_str(&CONTROL[start..end]);
     fixture.push('\n');
+    fixture.push_str(item(CONTROL,"enum WaitAdvance {"));
+    fixture.push('\n');
     fixture.push_str(item(CONTROL,"impl WaitWork {"));
     fixture.push('\n');
     fixture.push_str(CASES);
@@ -144,44 +146,44 @@ fn settled(w:WaitWork){drop(w); assert!(!ACTOR_HELD.load(Ordering::Relaxed)&&!FI
 fn certified_no_entry_preserves_selected_terminal_and_retries_exact_reply(){
     let (mut w,mut handler)=work(nt_kernel_exec::Deadline::Infinite);
     FILE_SIGNALED.store(true,Ordering::Relaxed); REFUSAL.store(1,Ordering::Relaxed);
-    assert!(!unsafe{w.advance(&mut handler)});
+    assert!(!matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished));
     owners_held(); assert_eq!((ATTEMPTS.load(Ordering::Relaxed),ENTERED_SENDS.load(Ordering::Relaxed)),(1,0));
-    assert!(!unsafe{w.advance(&mut handler)});
+    assert!(!matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished));
     assert_eq!(ATTEMPTS.load(Ordering::Relaxed),1,"unchanged time must not spin on refusal");
     // A new File operation can change readiness, but the selected successful wait is already owned.
     FILE_SIGNALED.store(false,Ordering::Relaxed); REFUSAL.store(0,Ordering::Relaxed);
     NOW.store(10_001_000,Ordering::Relaxed);
     for token in [0,TOKEN+1] {
         CURRENT_TOKEN.store(token,Ordering::Relaxed);
-        assert!(!unsafe{w.advance(&mut handler)});
+        assert!(!matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished));
         assert_eq!(ATTEMPTS.load(Ordering::Relaxed),1,"absent or foreign current owner cannot send");
         owners_held();
     }
     CURRENT_TOKEN.store(TOKEN,Ordering::Relaxed);
-    assert!(!unsafe{w.advance(&mut handler)});
+    assert!(!matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished));
     assert_eq!((ATTEMPTS.load(Ordering::Relaxed),ENTERED_SENDS.load(Ordering::Relaxed),LAST_STATUS.load(Ordering::Relaxed)),(2,1,0));
     owners_held(); ACK.store(true,Ordering::Relaxed);
-    assert!(unsafe{w.advance(&mut handler)}); settled(w);
+    assert!(matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished)); settled(w);
 }
 #[test]
 fn uncertain_entered_reply_cannot_send_again_until_ack(){
     let (mut w,mut handler)=work(nt_kernel_exec::Deadline::Infinite);
     FILE_SIGNALED.store(true,Ordering::Relaxed); REFUSAL.store(2,Ordering::Relaxed);
-    assert!(!unsafe{w.advance(&mut handler)}); owners_held();
+    assert!(!matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished)); owners_held();
     REFUSAL.store(0,Ordering::Relaxed); NOW.store(10_001_000,Ordering::Relaxed);
-    assert!(!unsafe{w.advance(&mut handler)});
+    assert!(!matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished));
     assert_eq!((ATTEMPTS.load(Ordering::Relaxed),ENTERED_SENDS.load(Ordering::Relaxed)),(1,1));
-    ACK.store(true,Ordering::Relaxed); assert!(unsafe{w.advance(&mut handler)}); settled(w);
+    ACK.store(true,Ordering::Relaxed); assert!(matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished)); settled(w);
 }
 #[test]
 fn timeout_and_cancellation_preserve_exact_custody(){
     let (mut w,mut handler)=work(nt_kernel_exec::Deadline::Relative{monotonic_100ns:1001});
-    assert!(!unsafe{w.advance(&mut handler)}); assert_eq!(ATTEMPTS.load(Ordering::Relaxed),0);
-    NOW.store(1001,Ordering::Relaxed); assert!(!unsafe{w.advance(&mut handler)});
+    assert!(!matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished)); assert_eq!(ATTEMPTS.load(Ordering::Relaxed),0);
+    NOW.store(1001,Ordering::Relaxed); assert!(!matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished));
     assert_eq!(LAST_STATUS.load(Ordering::Relaxed),u64::from(STATUS_TIMEOUT_LOCAL)); owners_held();
-    ACK.store(true,Ordering::Relaxed); assert!(unsafe{w.advance(&mut handler)}); settled(w);
+    ACK.store(true,Ordering::Relaxed); assert!(matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished)); settled(w);
     let (mut w,mut handler)=work(nt_kernel_exec::Deadline::Infinite);
-    CANCEL.store(true,Ordering::Relaxed); assert!(unsafe{w.advance(&mut handler)});
+    CANCEL.store(true,Ordering::Relaxed); assert!(matches!(unsafe{w.advance(&mut handler)}, WaitAdvance::Finished));
     assert_eq!(ATTEMPTS.load(Ordering::Relaxed),0); settled(w);
 }
 "#;

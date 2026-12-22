@@ -526,8 +526,14 @@ pub(crate) unsafe fn submit_wait(
     None
 }
 
+enum WaitAdvance {
+    Pending,
+    Acknowledged,
+    Finished,
+}
+
 impl WaitWork {
-    unsafe fn advance(&mut self, handler: &mut ExecNtHandler) -> bool {
+    unsafe fn advance(&mut self, handler: &mut ExecNtHandler) -> WaitAdvance {
         let cancelled = runtime::retained_service_cancelled(
             self.route, self.dispatch, self.reply, self.token,
         );
@@ -536,7 +542,7 @@ impl WaitWork {
                 self.route, self.dispatch, self.reply, self.token,
             ).expect("hosted File wait Reply identity");
             if !acked {
-                if !cancelled { return false; }
+                if !cancelled { return WaitAdvance::Pending; }
                 runtime::acknowledge_retained_service_cancellation(
                     self.route, self.dispatch, self.reply, self.token,
                 ).expect("sealed hosted File wait cancellation");
@@ -546,23 +552,23 @@ impl WaitWork {
                 ).expect("hosted File wait Reply retirement");
             }
             self.actor.release(&mut handler.pm).expect("hosted File wait actor identity");
-            return true;
+            return WaitAdvance::Finished;
         }
         if cancelled {
             runtime::acknowledge_retained_service_cancellation(
                 self.route, self.dispatch, self.reply, self.token,
             ).expect("sealed hosted File wait cancellation");
             self.actor.release(&mut handler.pm).expect("hosted File wait actor identity");
-            return true;
+            return WaitAdvance::Finished;
         }
         let status = if let Some(status) = self.selected_status {
             // Preserve the selected terminal result. A Parked observation alone
             // certifies no entry, not that this source is currently admissible.
-            let Some(deadline) = self.retry_at_100ns else { return false; };
+            let Some(deadline) = self.retry_at_100ns else { return WaitAdvance::Pending; };
             if crate::monotonic_time_100ns() < deadline
                 || !matches!(runtime::parked_service_wait_identity(self.route, self.dispatch),
                     Ok(Some((reply, token))) if (reply, token) == (self.reply, self.token))
-            { return false; }
+            { return WaitAdvance::Pending; }
             status
         } else {
             let status = match handler.file_completion.is_signaled(self.file.file_id()) {
@@ -571,14 +577,16 @@ impl WaitWork {
                 Ok(false) => None,
                 Err(status) => Some(status as i32),
             };
-            let Some(status) = status else { return false; };
+            let Some(status) = status else { return WaitAdvance::Pending; };
             self.selected_status = Some(status);
             status
         };
         self.retry_at_100ns = None;
         self.reply_entered = true;
-        if runtime::wake_service(self.route, self.dispatch, self.reply, self.token, status).is_err()
-            && matches!(runtime::retained_service_reply_not_entered(
+        if runtime::wake_service(self.route, self.dispatch, self.reply, self.token, status).is_ok() {
+            return WaitAdvance::Acknowledged;
+        }
+        if matches!(runtime::retained_service_reply_not_entered(
                 self.route, self.dispatch, self.reply, self.token,
             ), Ok(true))
         {
@@ -586,8 +594,33 @@ impl WaitWork {
             // An overflowing clock cannot supply a later retry opportunity.
             self.retry_at_100ns = crate::monotonic_time_100ns().checked_add(WAIT_REPLY_RETRY_100NS);
         }
-        false
+        WaitAdvance::Pending
     }
+}
+
+/// Drive a single row after selection, without lending its committed or retained
+/// state to a different caller while its native Reply may enter.
+unsafe fn drive_wait_at(handler: &mut ExecNtHandler, index: usize, ordinary: bool) -> WaitAdvance {
+    if (&*core::ptr::addr_of!(WAIT_EXECUTING)).contains(&index) {
+        return WaitAdvance::Pending;
+    }
+    let Some(mut work) = (&mut *core::ptr::addr_of_mut!(WAITS))[index].take() else {
+        return WaitAdvance::Pending;
+    };
+    if (&mut *core::ptr::addr_of_mut!(WAIT_EXECUTING)).try_reserve(1).is_err() {
+        (&mut *core::ptr::addr_of_mut!(WAITS))[index] = Some(work);
+        return WaitAdvance::Pending;
+    }
+    (&mut *core::ptr::addr_of_mut!(WAIT_EXECUTING)).push(index);
+    if ordinary {
+        WAIT_CURSOR.store(index as u64 + 1, Ordering::Relaxed);
+    }
+    let advance = work.advance(handler);
+    if !matches!(advance, WaitAdvance::Finished) {
+        (&mut *core::ptr::addr_of_mut!(WAITS))[index] = Some(work);
+    }
+    assert_eq!((&mut *core::ptr::addr_of_mut!(WAIT_EXECUTING)).pop(), Some(index));
+    advance
 }
 
 pub(crate) unsafe fn redrive_waits(handler: &mut ExecNtHandler) {
@@ -595,20 +628,40 @@ pub(crate) unsafe fn redrive_waits(handler: &mut ExecNtHandler) {
     let count = (&*core::ptr::addr_of!(WAITS)).len();
     if count == 0 { return; }
     let start = WAIT_CURSOR.load(Ordering::Relaxed) as usize % count;
-    let Some((index, mut work)) = (0..count).find_map(|step| {
+    let Some(index) = (0..count).find_map(|step| {
         let index = (start + step) % count;
         if (&*core::ptr::addr_of!(WAIT_EXECUTING)).contains(&index) { return None; }
-        (&mut *core::ptr::addr_of_mut!(WAITS))[index].take().map(|work| (index, work))
+        (&*core::ptr::addr_of!(WAITS))[index].is_some().then_some(index)
     }) else { return; };
-    if (&mut *core::ptr::addr_of_mut!(WAIT_EXECUTING)).try_reserve(1).is_err() {
-        (&mut *core::ptr::addr_of_mut!(WAITS))[index] = Some(work);
-        return;
+    let _ = drive_wait_at(handler, index, true);
+}
+
+/// An independently authenticated held receive can wake only its own WaitWork.
+/// The canonical parked token must still be exact; a foreign or entered row
+/// remains with its existing semantic retirement owner.
+pub(crate) unsafe fn redrive_wait_for_owner(
+    handler: &mut ExecNtHandler,
+    wait: crate::win32k_glue::ServiceWaitYield,
+) -> u64 {
+    let _durable = crate::allocator::enter_durable();
+    if runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+        != Some((wait.reply, wait.token))
+    {
+        return 0;
     }
-    (&mut *core::ptr::addr_of_mut!(WAIT_EXECUTING)).push(index);
-    WAIT_CURSOR.store(index as u64 + 1, Ordering::Relaxed);
-    let done = work.advance(handler);
-    if !done { (&mut *core::ptr::addr_of_mut!(WAITS))[index] = Some(work); }
-    assert_eq!((&mut *core::ptr::addr_of_mut!(WAIT_EXECUTING)).pop(), Some(index));
+    let index = {
+        let rows = &*core::ptr::addr_of!(WAITS);
+        let mut matches = rows.iter().enumerate().filter_map(|(index, row)| {
+            let row = row.as_ref()?;
+            ((row.route, row.dispatch, row.reply, row.token)
+                == (wait.route, wait.dispatch, wait.reply, wait.token)).then_some((index, row))
+        });
+        let Some((index, row)) = matches.next() else { return 0; };
+        if row.reply_entered || matches.next().is_some() { return 0; }
+        index
+    };
+    u64::from(matches!(drive_wait_at(handler, index, false),
+        WaitAdvance::Acknowledged | WaitAdvance::Finished))
 }
 
 pub(super) extern "win64" fn s_zw_wait_for_single_object(
