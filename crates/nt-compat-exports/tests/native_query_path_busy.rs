@@ -1,0 +1,327 @@
+//! #908: query-path direct admission refusal retains the exact source and renews
+//! its provider graph only after readiness changes. A kept dispatch owns its graph.
+use std::process::Command;
+const NATIVE: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_query_path_work.rs");
+fn item<'a>(sig: &str) -> &'a str {
+    let start = NATIVE.find(sig).expect(sig);
+    let end = start + NATIVE[start..].find("\n    }").expect(sig) + 6;
+    &NATIVE[start..end]
+}
+#[test]
+fn actual_query_path_busy_and_kept_dispatch_preserve_owner() {
+    let mut fixture = SUPPORT.to_owned();
+    fixture.push_str("\nimpl Work {\n");
+    for sig in [
+        "unsafe fn ready_for_nested_step(",
+        "unsafe fn dispatch(",
+        "unsafe fn advance(",
+    ] {
+        fixture.push_str(item(sig));
+        fixture.push('\n');
+    }
+    if NATIVE.contains("unsafe fn busy_retry_ready(") {
+        for sig in [
+            "unsafe fn observe_busy_retry(",
+            "unsafe fn busy_retry_ready(",
+        ] {
+            fixture.push_str(item(sig));
+            fixture.push('\n');
+        }
+    }
+    fixture.push_str("}\n");
+    fixture.push_str(CASES);
+    let dir = std::env::temp_dir().join(format!("ntos-query-path-busy-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(dir.clone());
+    let src = dir.join("fixture.rs");
+    let bin = dir.join("tests");
+    std::fs::write(&src, fixture).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(src)
+        .arg("-o")
+        .arg(&bin)
+        .output()
+        .unwrap();
+    assert!(
+        compiled.status.success(),
+        "fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
+    let result = Command::new(bin).arg("--test-threads=1").output().unwrap();
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    assert!(
+        result.status.success(),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(stdout.contains("test result: ok. 7 passed"), "{stdout}");
+}
+const SUPPORT: &str = r#"
+use std::num::NonZeroU64;
+use std::sync::Mutex;
+use std::cell::Cell;
+mod nt_status {
+    #[derive(Clone,Copy,Debug,PartialEq,Eq)]pub struct NtStatus(pub i32);
+    impl NtStatus{pub const DEVICE_BUSY:Self=Self(0x80000011u32 as i32);
+        pub fn raw(self)->i32{self.0} pub fn is_success(self)->bool{self.0>=0}}
+}
+use nt_status::NtStatus;
+const STATUS_INSUFFICIENT_RESOURCES_LOCAL:i32=0xc000009au32 as i32;
+const STATUS_INVALID_DEVICE_REQUEST_LOCAL:i32=0xc0000010u32 as i32;
+const STATUS_DEVICE_BUSY_LOCAL:i32=0x80000011u32 as i32;
+const STATUS_PENDING:u32=0x103;
+#[derive(Clone,Copy)]struct Caller;
+impl Caller {
+    fn original_thread(self)->Self{self}
+    fn thread_id(self)->u32{11}
+}
+struct Actor;
+impl Actor {fn validate(&self,_:&())->Result<(),u32>{Ok(())}}
+struct ExecNtHandler{pm:()}
+#[derive(Clone,Copy)]struct Source;
+#[derive(Clone,Copy)]struct TargetRequest;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]struct IrpId(u64);
+impl IrpId{fn raw(self)->u64{self.0}}
+#[derive(Clone,Copy)]enum DispatchMode{Busy,Error,Terminal,Keep,Outstanding}
+thread_local!{
+    static MODE:Cell<DispatchMode>=Cell::new(DispatchMode::Busy);
+    static TARGET_READY:Cell<bool>=Cell::new(false);
+    static TARGET_EPOCH:Cell<u64>=Cell::new(1);
+    static EXACT_PROVIDER:Cell<bool>=Cell::new(true);
+    static ABORT_REFUSE:Cell<bool>=Cell::new(false);
+    static KEPT_READY:Cell<bool>=Cell::new(false);
+    static CANCELLED:Cell<bool>=Cell::new(false);
+    static MATERIALIZED:Cell<u64>=Cell::new(0);
+    static GRAPH_ABORTS:Cell<u64>=Cell::new(0);
+    static ATTEMPTS:Cell<u64>=Cell::new(0);
+    static SOURCE_PUBLISH:Cell<u64>=Cell::new(0);
+    static WAKE_ACCEPTED:Cell<u64>=Cell::new(0);
+    static WAKE_REJECTED:Cell<u64>=Cell::new(0);
+    static CANCEL_ACK:Cell<u64>=Cell::new(0);
+    static RELEASES:Cell<u64>=Cell::new(0);
+}
+fn bump(counter:&'static std::thread::LocalKey<Cell<u64>>){counter.with(|v|v.set(v.get()+1));}
+fn count(counter:&'static std::thread::LocalKey<Cell<u64>>)->u64{counter.with(Cell::get)}
+impl Source{
+    fn validate_source(self)->Result<(),()>{Ok(())}
+    fn request(self){}
+    fn device_id(self)->u64{33}
+    fn target_request(self,_:&[u8],tid:u64)->TargetRequest{assert_eq!(tid,11);TargetRequest}
+    fn prepare(self)->Result<Prepared,()>{Ok(Prepared)}
+}
+impl TargetRequest{
+    fn dispatch_primary(self,_:Caller)->Result<hosted_file_owners::PlainDispatch,NtStatus>{
+        use hosted_file_owners::{PlainDispatch as P,DispatchResult as D};
+        bump(&ATTEMPTS);
+        match MODE.with(Cell::get){
+            DispatchMode::Busy=>Err(NtStatus::DEVICE_BUSY),
+            DispatchMode::Error=>Err(NtStatus(STATUS_INSUFFICIENT_RESOURCES_LOCAL)),
+            DispatchMode::Terminal=>Ok(P::Ready(D::Returned{status:NtStatus(0),information:4,buffers:Buffers})),
+            DispatchMode::Keep=>Ok(P::Keep),
+            DispatchMode::Outstanding=>Ok(P::Ready(D::Outstanding{irp_id:IrpId(91)})),
+        }
+    }
+}
+struct Buffers;
+impl Buffers{fn output(&self)->&[u8]{&[4,0,0,0]}}
+mod hosted_file_owners {
+    use super::*;
+    pub enum DispatchResult{Returned{status:NtStatus,information:u64,buffers:Buffers},Outstanding{irp_id:IrpId}}
+    pub enum PlainDispatch{Ready(DispatchResult),Keep}
+    pub enum KeptCollect{Pending,Collected(Result<DispatchResult,NtStatus>),Absent}
+    pub fn collect_kept(kept:&mut Option<u64>)->KeptCollect{
+        if kept.is_none(){return KeptCollect::Absent;}
+        if !KEPT_READY.with(Cell::get){return KeptCollect::Pending;}
+        kept.take();
+        KeptCollect::Collected(Ok(DispatchResult::Returned{status:NtStatus(0),information:4,buffers:Buffers}))
+    }
+    pub fn keep_or_ready(kept:&mut Option<u64>,result:Result<PlainDispatch,NtStatus>)->Option<Result<DispatchResult,NtStatus>>{
+        match result{
+            Ok(PlainDispatch::Keep)=>{*kept=Some(17);None},
+            Ok(PlainDispatch::Ready(result))=>Some(Ok(result)),
+            Err(status)=>Some(Err(status)),
+        }
+    }
+    pub fn current_admission_epoch_for_provider(provider:u64,route:u64)->Option<u64>{
+        assert_eq!((provider,route),(8,80));Some(TARGET_EPOCH.with(Cell::get))
+    }
+}
+mod hosted_forward_projection {
+    use super::*;
+    pub fn target_provider_is(device:u64,provider:u64)->Option<usize>{
+        assert_eq!((device,provider),(33,8));EXACT_PROVIDER.with(Cell::get).then_some(8)
+    }
+}
+mod hosted_ingress_sources {pub fn primary_route(index:usize)->Option<u64>{assert_eq!(index,8);Some(80)}}
+struct Graph(u64);
+impl Graph {
+    fn io_security_context_address(&self)->u64{self.0}
+    fn abort_unentered(self)->Result<(),(i32,Self)>{
+        bump(&GRAPH_ABORTS);
+        if ABORT_REFUSE.with(Cell::get){Err((STATUS_DEVICE_BUSY_LOCAL,self))}else{Ok(())}
+    }
+}
+mod hosted_create_security_graph{
+    use super::*;
+    pub fn materialize(source:u64,security:u64,provider:u64)->Result<Graph,i32>{
+        assert_eq!((source,security,provider),(2,7,8));bump(&MATERIALIZED);
+        Ok(Graph(100+count(&MATERIALIZED)))
+    }
+}
+mod nt_io_manager{pub mod query_path_wire{
+    use super::super::*;
+    pub fn materialize_provider_input(_:(),address:NonZeroU64)->Result<Vec<u8>,()>{Ok(vec![address.get() as u8])}
+}}
+struct Prepared;struct Invocation;struct Returned(QueryPathForwardOutcome);
+enum QueryPathForwardOutcome{Returned{status:u32,information:u64,response:Vec<u8>},Pending}
+enum QueryPathForwardResult{Terminal(u64),Retained(u64),Rejected{error:(),retained:u64}}
+impl Prepared{
+    fn identity(&self)->u64{71}
+    fn begin(self,_:(),id:u64)->Result<Invocation,()>{assert_eq!(id,71);Ok(Invocation)}
+}
+impl Invocation{fn returned(self,outcome:QueryPathForwardOutcome)->Returned{Returned(outcome)}}
+impl Returned{
+    fn finish(self,_:(),id:u64)->QueryPathForwardResult{
+        assert_eq!(id,71);
+        match self.0{
+            QueryPathForwardOutcome::Returned{status,information,response}=>{
+                assert_eq!((status,information),(0,4));assert_eq!(response,[4,0,0,0]);
+                QueryPathForwardResult::Terminal(71)
+            }
+            QueryPathForwardOutcome::Pending=>QueryPathForwardResult::Retained(71),
+        }
+    }
+}
+fn io_manager_mut(){}
+fn completed_irp_exact(_:u64)->Option<()>{None}
+#[derive(Clone,Copy)]struct Ack{reply_entered:bool}
+#[derive(Clone,Copy)]struct BusyRetry{route:Option<u64>,epoch:Option<u64>,ready:bool}
+struct Work{
+    ack:Option<Ack>,kept_pump:Option<u64>,source:Source, source_instance:u64,security:u64,provider_instance:u64,
+    caller:Caller,actor:Actor,route:u64,dispatch:u64,reply:u64,token:u64,
+    graph:Option<Graph>,retained:Option<u64>,terminal:Option<u64>,canonical_irp:Option<IrpId>,
+    had_canonical_irp:bool,source_released:bool,initial_status:Option<i32>,response:[u8;4],
+    abort_pending:bool,reply_entered:bool,busy_retry:Option<BusyRetry>,
+}
+impl Work {
+    fn provider_still_exact(&self)->bool{EXACT_PROVIDER.with(Cell::get)}
+    fn cancelled(&self)->bool{CANCELLED.with(Cell::get)}
+    fn advance_ack(&mut self)->bool{panic!("unexpected new ACK")}
+    fn advance_stopped_source(&mut self)->bool{panic!("unexpected entered stop")}
+    fn release_unentered_owners(&mut self)->bool{self.source_released=true;bump(&RELEASES);true}
+    fn poll_provider(&mut self){}
+    fn publish_source(&mut self){assert!(self.terminal.is_some());bump(&SOURCE_PUBLISH)}
+    fn reconcile_rejected_completion(&mut self,_:(),_:u64){panic!("not modeled")}
+}
+mod runtime{
+    use super::*;
+    pub fn ready_for_admission(route:u64)->Result<bool,()>{assert_eq!(route,80);Ok(TARGET_READY.with(Cell::get))}
+    pub fn reconcile_retained_service_reply(_:u64,_:u64,_:u64,_:u64)->Result<bool,()>{Ok(true)}
+    pub fn retire_stopped_acknowledged_retained_service(_:u64,_:u64,_:u64,_:u64)->Result<(),()>{Ok(())}
+    pub fn acknowledge_retained_service_cancellation(r:u64,d:u64,p:u64,t:u64)->Result<(),()>{
+        assert_eq!((r,d,p,t),(1,2,3,4));bump(&CANCEL_ACK);Ok(())
+    }
+    pub fn wake_query_path_service(r:u64,d:u64,p:u64,t:u64,s:i32)->Result<(),()>{
+        assert_eq!((r,d,p,t,s),(1,2,3,4,0));bump(&WAKE_ACCEPTED);Ok(())
+    }
+    pub fn wake_query_path_rejected_service(r:u64,d:u64,p:u64,t:u64,_:i32)->Result<(),()>{
+        assert_eq!((r,d,p,t),(1,2,3,4));bump(&WAKE_REJECTED);Ok(())
+    }
+}
+"#;
+const CASES: &str = r#"
+fn work()->Work{
+    MODE.with(|v|v.set(DispatchMode::Busy));TARGET_READY.with(|v|v.set(false));
+    TARGET_EPOCH.with(|v|v.set(1));EXACT_PROVIDER.with(|v|v.set(true));ABORT_REFUSE.with(|v|v.set(false));
+    KEPT_READY.with(|v|v.set(false));CANCELLED.with(|v|v.set(false));
+    for counter in [&MATERIALIZED,&GRAPH_ABORTS,&ATTEMPTS,&SOURCE_PUBLISH,&WAKE_ACCEPTED,&WAKE_REJECTED,&CANCEL_ACK,&RELEASES]{
+        counter.with(|v|v.set(0));
+    }
+    Work{ack:None,kept_pump:None,source:Source,source_instance:2,security:7,provider_instance:8,
+        caller:Caller,actor:Actor,route:1,dispatch:2,reply:3,token:4,
+        graph:None,retained:None,terminal:None,canonical_irp:None,had_canonical_irp:false,
+        source_released:false,initial_status:None,response:[0;4],abort_pending:false,reply_entered:false,
+        busy_retry:None}
+}
+fn advance(w:&mut Work)->bool{unsafe{w.advance(&mut ExecNtHandler{pm:()})}}
+fn ready(w:&Work)->bool{unsafe{w.ready_for_nested_step()}}
+fn assert_retained(w:&Work){
+    assert!(!w.reply_entered && !w.source_released);
+    assert_eq!(count(&WAKE_REJECTED),0);assert_eq!(count(&WAKE_ACCEPTED),0);
+    assert_eq!(count(&RELEASES),0);assert_eq!(count(&SOURCE_PUBLISH),0);
+}
+#[test]fn direct_busy_keeps_source_and_retries_after_exact_lane_ready(){
+    let mut w=work();
+    assert!(!advance(&mut w));
+    assert_retained(&w);
+    assert!(w.graph.is_none()&&!w.abort_pending);
+    assert_eq!(count(&GRAPH_ABORTS),1);assert_eq!(count(&ATTEMPTS),1);
+    assert!(!ready(&w));
+    assert!(!advance(&mut w));assert_eq!(count(&ATTEMPTS),1);assert_eq!(count(&MATERIALIZED),1);
+    TARGET_READY.with(|v|v.set(true));TARGET_EPOCH.with(|v|v.set(2));
+    MODE.with(|v|v.set(DispatchMode::Terminal));
+    assert!(ready(&w));assert!(!advance(&mut w));
+    assert_eq!(count(&ATTEMPTS),2);assert_eq!(count(&MATERIALIZED),2);
+    assert_eq!(count(&WAKE_ACCEPTED),1);assert_eq!(count(&SOURCE_PUBLISH),1);
+    assert_eq!(count(&WAKE_REJECTED),0);assert!(w.reply_entered);
+}
+#[test]fn locally_ready_native_refusal_requires_new_exact_provider_epoch(){
+    let mut w=work();TARGET_READY.with(|v|v.set(true));
+    assert!(!advance(&mut w));assert_retained(&w);
+    assert!(!ready(&w));assert!(!advance(&mut w));assert_eq!(count(&ATTEMPTS),1);
+    TARGET_EPOCH.with(|v|v.set(2));MODE.with(|v|v.set(DispatchMode::Terminal));
+    assert!(ready(&w));assert!(!advance(&mut w));assert_eq!(count(&WAKE_ACCEPTED),1);
+}
+#[test]fn busy_graph_abort_refusal_preserves_graph_and_never_redispatches(){
+    let mut w=work();ABORT_REFUSE.with(|v|v.set(true));
+    assert!(!advance(&mut w));assert_retained(&w);
+    assert!(w.abort_pending&&w.graph.is_some());
+    let graph=w.graph.as_ref().unwrap().0;
+    assert!(ready(&w));assert!(!advance(&mut w));
+    assert_eq!(w.graph.as_ref().unwrap().0,graph);assert_eq!(count(&ATTEMPTS),1);
+    ABORT_REFUSE.with(|v|v.set(false));
+    assert!(!advance(&mut w));assert_retained(&w);assert!(w.graph.is_none()&&!w.abort_pending);
+    assert_eq!(count(&ATTEMPTS),1);assert!(!ready(&w));
+}
+#[test]fn entered_kept_query_preserves_same_graph_until_real_collection(){
+    let mut w=work();MODE.with(|v|v.set(DispatchMode::Keep));
+    assert!(!advance(&mut w));
+    let graph=w.graph.as_ref().expect("entered kept graph").0;
+    assert!(w.kept_pump.is_some());assert_retained(&w);
+    assert!(!advance(&mut w));
+    assert_eq!(w.graph.as_ref().unwrap().0,graph);assert_eq!(count(&ATTEMPTS),1);
+    assert_eq!(count(&MATERIALIZED),1);assert_eq!(count(&GRAPH_ABORTS),0);
+    KEPT_READY.with(|v|v.set(true));
+    assert!(!advance(&mut w));
+    assert_eq!(count(&WAKE_ACCEPTED),1);assert_eq!(count(&SOURCE_PUBLISH),1);
+    assert_eq!(w.graph.as_ref().unwrap().0,graph);assert_eq!(count(&ATTEMPTS),1);
+}
+#[test]fn nonbusy_direct_rejection_preserves_old_terminal_policy(){
+    let mut w=work();MODE.with(|v|v.set(DispatchMode::Error));
+    assert!(!advance(&mut w));assert_eq!(w.initial_status,Some(STATUS_INSUFFICIENT_RESOURCES_LOCAL));
+    assert!(w.reply_entered&&w.graph.is_none());
+    assert_eq!(count(&WAKE_REJECTED),1);assert_eq!(count(&GRAPH_ABORTS),1);assert_eq!(count(&ATTEMPTS),1);
+    assert!(advance(&mut w));assert_eq!(count(&RELEASES),1);
+}
+#[test]fn cancellation_after_busy_retires_retained_source_without_reply(){
+    let mut w=work();assert!(!advance(&mut w));assert_retained(&w);
+    CANCELLED.with(|v|v.set(true));
+    assert!(ready(&w));assert!(advance(&mut w));
+    assert_eq!(count(&CANCEL_ACK),1);assert_eq!(count(&RELEASES),1);assert_eq!(count(&ATTEMPTS),1);
+    assert_eq!(count(&WAKE_REJECTED),0);assert_eq!(count(&WAKE_ACCEPTED),0);
+}
+#[test]fn entered_outstanding_query_keeps_canonical_irp_and_graph(){
+    let mut w=work();MODE.with(|v|v.set(DispatchMode::Outstanding));
+    assert!(!advance(&mut w));assert_retained(&w);
+    assert_eq!(w.canonical_irp,Some(IrpId(91)));assert!(w.retained.is_some()&&w.graph.is_some());
+    assert!(!advance(&mut w));assert_eq!(count(&ATTEMPTS),1);assert_eq!(count(&GRAPH_ABORTS),0);
+}
+"#;
