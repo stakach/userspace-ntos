@@ -24,3 +24,13 @@ fn actual_lookup_receipt_discloses_contiguous_cached_link_evidence() {
         .split_once("fn print_elapsed_ms(").unwrap().0;
     assert!(progress.contains("cached-contiguous-fat-links/same-fat-sector="));
 }
+
+#[test]
+fn actual_lookup_receipt_is_one_standalone_serial_record() {
+    let trace = include_str!("../../../components/ntos-executive/src/mounted_create_owner_trace.rs");
+    let progress = trace.split_once("pub(crate) fn lookup_progress(").unwrap().1
+        .split_once("fn print_elapsed_ms(").unwrap().0;
+    assert_eq!(progress.matches("print_exact_line(format_args!(").count(), 1);
+    assert!(!progress.contains("crate::print_str(") && !progress.contains("crate::print_u64("),
+        "the complete measurement must survive unrelated partial serial output");
+}
