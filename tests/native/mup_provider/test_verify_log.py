@@ -276,5 +276,108 @@ class MupFailureLogTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, result.stdout)
 
 
+    def test_focused_kernel_gate_requires_thread_and_exact_registration_proof(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        thread = "handle=0x000000000000012c"
+        identity = "table=4 caller-pid=4 caller-tid=20 caller-gen=2 target-pid=4 target-tid=21 target-gen=3"
+        kernel_only = "[mup-provider-gate] kernel-only native service loop; win32k admission deferred"
+        probe = f"[thread-wait-probe] {thread} poll=0x00000102 timeout=0x00000102"
+        child = f"[thread-wait-child] {thread} event=0x00000000"
+        joined = f"[thread-wait-joined] {thread} wait=0x00000000 poll=0x00000000"
+        closed = f"[thread-wait-closed] {thread} close=0x00000000"
+        park = (f"[native-thread-wait-park] {thread} token=17 route=21 epoch=30 "
+                f"reply=40 timeout=-1000000 {identity}")
+        ack = "[native-thread-wait-ack] token=17 route=21 epoch=30 reply=40 status=0x00000102"
+        join_park = (f"[native-thread-wait-park] {thread} token=18 route=21 epoch=31 "
+                     f"reply=41 timeout=-100000000 {identity}")
+        join_ack = "[native-thread-wait-ack] token=18 route=21 epoch=31 reply=41 status=0x00000000"
+        close = f"[native-thread-close] {thread} {identity} removed=1"
+        reg_identity = ("handle=0x0000000000000180 code=0x00100004 file=90 "
+                        "token=19 route=22 epoch=33 reply=42")
+        reg_park = f"[native-mup-registration-park] {reg_identity}"
+        reg_ack = f"[native-mup-registration-ack] {reg_identity} status=0x00000000 info=0"
+        reg_result = "[mup-provider-register] status=0x00000000 device=1 open=1 sent=1"
+        reg_source = "[mup-registration-proof] handle=0x0000000000000180 status=0x00000000 iosb=0x00000000"
+        complete = [kernel_only, park, probe, ack, join_park, child, reg_park,
+                    joined, close, closed, join_ack, reg_result, reg_source, reg_ack]
+
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "native.log"
+            verifier = Path(__file__).with_name("verify_log.py")
+            def gate(lines, focused=True):
+                log.write_text("\n".join(lines) + "\n")
+                args = [sys.executable, str(verifier), "--verify-log", str(log)]
+                if focused:
+                    args.append("--thread-registration")
+                return subprocess.run(args, capture_output=True, text=True)
+
+            result = gate(complete)
+            with self.subTest(proof="focused acceptance"):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Thread wait/close and Mup registration", result.stdout)
+                self.assertNotIn("Mup pending failure delivery/File reference proof", result.stdout)
+            self.assertNotEqual(gate(complete, focused=False).returncode, 0,
+                                "the default full gate still requires all File/IRP receipts")
+            for index in range(len(complete)):
+                # A join that really parked requires its ACK; an immediate join
+                # may instead have neither root park nor root ACK.
+                with self.subTest(missing=complete[index]):
+                    self.assertNotEqual(gate(complete[:index] + complete[index + 1:]).returncode, 0)
+                with self.subTest(duplicate=complete[index]):
+                    self.assertNotEqual(gate([*complete, complete[index]]).returncode, 0)
+            immediate = [line for line in complete if line not in (join_park, join_ack)]
+            with self.subTest(proof="immediate join"):
+                result = gate(immediate)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            for bad in [
+                reg_ack.replace("route=22", "route=23"),
+                reg_ack.replace("token=19", "token=20"),
+                reg_ack.replace("file=90", "file=91"),
+                reg_ack.replace("reply=42", "reply=43"),
+                reg_ack.replace("epoch=33", "epoch=34"),
+                reg_ack.replace("handle=0x0000000000000180", "handle=0x0000000000000184"),
+                reg_ack.replace("status=0x00000000", "status=0xc0000001"),
+                reg_ack.replace("code=0x00100004", "code=0x00100008"),
+                "junk " + reg_ack,
+            ]:
+                with self.subTest(wrong_registration_ack=bad):
+                    self.assertNotEqual(gate([*complete[:-1], bad]).returncode, 0)
+            for marker in ["[read-forward-fail] status=0xc0000001",
+                           "[mup-provider-stage] registration-failed status=0xc0000001",
+                           "[provider-bugcheck] terminal",
+                           "[mup-provider-gate] terminal service-loop failure",
+                           "[win32k-import] reject image",
+                           "!@src/component_scheduler.rs:"]:
+                self.assertNotEqual(gate([*complete, marker]).returncode, 0)
+            for before, after in [(reg_park, reg_ack), (reg_park, reg_source)]:
+                swapped = complete.copy()
+                first, second = swapped.index(before), swapped.index(after)
+                swapped[first], swapped[second] = swapped[second], swapped[first]
+                self.assertNotEqual(gate(swapped).returncode, 0)
+            self.assertNotEqual(gate([line if line != probe else "partial " + probe
+                                      for line in complete]).returncode, 0)
+
+            # Exercise the actual strict observer used by the runner. A final
+            # exact ACK without its line terminator is still incomplete.
+            ready = Path(directory) / "ready"
+            args = [sys.executable, str(verifier), "--verify-log", str(log),
+                    "--thread-registration", "--await-ready-file", str(ready)]
+            log.write_text("\n".join(complete))
+            with self.subTest(proof="partial final line"):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    subprocess.run(args, capture_output=True, timeout=0.5)
+                self.assertFalse(ready.exists())
+            log.write_text("\n".join(complete) + "\n")
+            with self.subTest(proof="observer ready"):
+                result = subprocess.run(args, capture_output=True, text=True, timeout=3)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(ready.read_text(), "thread-registration-ready\n")
+
+
+
 if __name__ == "__main__":
     unittest.main()
