@@ -372,6 +372,16 @@ impl NativeObjectReference {
         self.held
     }
 
+    /// Observe a retained Thread's real termination signal through its exact counted
+    /// object reference. Handle close/reuse or caller exit cannot select another thread.
+    pub fn thread_wait_signaled(&self, pm: &ProcessManager) -> Result<bool, u32> {
+        self.validate(pm)?;
+        let HandleObject::Thread(tid) = self.object else {
+            return Err(STATUS_OBJECT_TYPE_MISMATCH);
+        };
+        Ok(pm.is_thread_signaled(tid))
+    }
+
     /// Consume the owner only after its body has been delivered successfully. The receiver must
     /// eventually invoke the existing counted Ob/Ps dereference path exactly once.
     pub fn into_body(self) -> Result<u64, u32> {

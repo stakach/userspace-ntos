@@ -151,5 +151,233 @@ class MupFailureLogTests(unittest.TestCase):
                 verify(altered)
 
 
+    def test_kernel_gate_requires_ordered_real_thread_wait_and_close_receipts(self):
+        # Drive the same CLI as run_kernel_only.sh, retaining its existing MUP
+        # primary-execution proof for every case.
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        thread = "handle=0x000000000000012c"
+        exact = [
+            f"[thread-wait-probe] {thread} poll=0x00000102 timeout=0x00000102",
+            f"[thread-wait-child] {thread} event=0x00000000",
+            f"[thread-wait-joined] {thread} wait=0x00000000 poll=0x00000000",
+            f"[thread-wait-closed] {thread} close=0x00000000",
+        ]
+        legacy = primary_lines()
+        identity = "table=4 caller-pid=4 caller-tid=20 caller-gen=2 target-pid=4 target-tid=21 target-gen=3"
+        kernel_park = (
+            f"[native-thread-wait-park] {thread} token=17 route=21 epoch=30 "
+            f"reply=40 timeout=-1000000 {identity}"
+        )
+        kernel_close = f"[native-thread-close] {thread} {identity} removed=1"
+        kernel_ack = ("[native-thread-wait-ack] token=17 route=21 epoch=30 "
+                      "reply=40 status=0x00000102")
+
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "native.log"
+            def gate(lines):
+                log.write_text("\n".join(lines))
+                return subprocess.run(
+                    [sys.executable, str(Path(__file__).with_name("verify_log.py")),
+                     "--verify-log", str(log)], capture_output=True, text=True)
+
+            def insert_close(lines, receipt=kernel_close):
+                at = next((i for i, line in enumerate(lines) if "[thread-wait-closed]" in line), len(lines))
+                return [*lines[:at], receipt, *lines[at:]]
+
+            result = gate([kernel_park, *insert_close(exact), kernel_ack, *legacy])
+            with self.subTest(proof="exact canonical close"):
+                self.assertEqual(result.returncode, 0, result.stderr)
+            invalid = [
+                legacy,
+                [*legacy, *exact],
+                [exact[1], exact[0], *exact[2:], *legacy],
+                [exact[0], *exact[2:], exact[1], *legacy],
+                [*exact, *legacy, "[read-forward-fail] status=0xc0000001"],
+            ]
+            for index in range(len(exact)):
+                invalid.append([*exact[:index], *exact[index + 1:], *legacy])
+                invalid.append([*exact, exact[index], *legacy])
+            for index, before, after in [
+                (0, "timeout=0x00000102", "timeout=0x00000000"),
+                (0, "poll=0x00000102", "poll=0x00000000"),
+                (0, thread, "handle=0x0000000000000000"),
+                (1, "event=0x00000000", "event=0xc0000001"),
+                (2, thread, "handle=0x000000000000012d"),
+                (2, "wait=0x00000000", "wait=0x00000102"),
+                (2, "poll=0x00000000", "poll=0x00000102"),
+                (3, "close=0x00000000", "close=0xc0000008"),
+                (3, "[thread-wait-closed]", "junk [thread-wait-closed]"),
+            ]:
+                altered = exact.copy()
+                altered[index] = altered[index].replace(before, after)
+                invalid.append([*altered, *legacy])
+            for lines in invalid:
+                with self.subTest(lines=lines[:4]):
+                    result = gate([kernel_park, *insert_close(lines), kernel_ack])
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+            for park, ack in [
+                ([], [kernel_ack]),
+                ([kernel_park], []),
+                ([kernel_park, kernel_park], [kernel_ack]),
+                ([kernel_park], [kernel_ack, kernel_ack]),
+                ([kernel_park.replace(thread, "handle=0x000000000000012d")], [kernel_ack]),
+                ([kernel_park.replace("timeout=-1000000", "timeout=-100000000")], [kernel_ack]),
+                ([kernel_park], [kernel_ack.replace("token=17", "token=18")]),
+                ([kernel_park], [kernel_ack.replace("route=21", "route=22")]),
+                ([kernel_park], [kernel_ack.replace("epoch=30", "epoch=31")]),
+                ([kernel_park], [kernel_ack.replace("reply=40", "reply=41")]),
+                ([kernel_park], [kernel_ack.replace("status=0x00000102", "status=0x00000000")]),
+            ]:
+                with self.subTest(park=park, ack=ack):
+                    result = gate([*park, *insert_close(exact), *ack, *legacy])
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+            result = gate([*insert_close(exact), kernel_park, kernel_ack, *legacy])
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            result = gate([kernel_ack, kernel_park, *insert_close(exact), *legacy])
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+            # Unrelated well-formed root records are not a second proof of
+            # this selected handle's finite wait.
+            unrelated_park = kernel_park.replace(thread, "handle=0x0000000000000180").replace("token=17", "token=18")
+            unrelated_ack = kernel_ack.replace("token=17", "token=18")
+            result = gate([unrelated_park, kernel_park, *insert_close(exact), kernel_ack, unrelated_ack, *legacy])
+            with self.subTest(proof="unrelated records"):
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            invalid_close = [
+                exact,
+                [*insert_close(exact), kernel_close],
+                [kernel_close, *exact],
+                [*exact, kernel_close],
+            ]
+            for before, after in [
+                ("removed=1", "removed=0"),
+                ("table=4", "table=5"),
+                ("caller-tid=20", "caller-tid=22"),
+                ("caller-gen=2", "caller-gen=3"),
+                ("target-pid=4", "target-pid=5"),
+                ("target-tid=21", "target-tid=22"),
+                ("target-gen=3", "target-gen=4"),
+                (thread, "handle=0x000000000000012d"),
+            ]:
+                invalid_close.append(insert_close(exact, kernel_close.replace(before, after)))
+            for lines in invalid_close:
+                with self.subTest(close=lines):
+                    result = gate([kernel_park, *lines, kernel_ack, *legacy])
+                    self.assertNotEqual(result.returncode, 0, result.stdout)
+            # The previous log format could claim invalid rewait without a
+            # canonical closure witness or a matching retained Thread lifetime.
+            previous_park = kernel_park.removesuffix(" " + identity)
+            previous_exact = [*exact[:3], exact[3] + " rewait=0xc0000008"]
+            result = gate([previous_park, *previous_exact, kernel_ack, *legacy])
+            self.assertNotEqual(result.returncode, 0, result.stdout)
+
+
+    def test_focused_kernel_gate_requires_thread_and_exact_registration_proof(self):
+        import subprocess
+        import sys
+        import tempfile
+        from pathlib import Path
+
+        thread = "handle=0x000000000000012c"
+        identity = "table=4 caller-pid=4 caller-tid=20 caller-gen=2 target-pid=4 target-tid=21 target-gen=3"
+        kernel_only = "[mup-provider-gate] kernel-only native service loop; win32k admission deferred"
+        probe = f"[thread-wait-probe] {thread} poll=0x00000102 timeout=0x00000102"
+        child = f"[thread-wait-child] {thread} event=0x00000000"
+        joined = f"[thread-wait-joined] {thread} wait=0x00000000 poll=0x00000000"
+        closed = f"[thread-wait-closed] {thread} close=0x00000000"
+        park = (f"[native-thread-wait-park] {thread} token=17 route=21 epoch=30 "
+                f"reply=40 timeout=-1000000 {identity}")
+        ack = "[native-thread-wait-ack] token=17 route=21 epoch=30 reply=40 status=0x00000102"
+        join_park = (f"[native-thread-wait-park] {thread} token=18 route=21 epoch=31 "
+                     f"reply=41 timeout=-100000000 {identity}")
+        join_ack = "[native-thread-wait-ack] token=18 route=21 epoch=31 reply=41 status=0x00000000"
+        close = f"[native-thread-close] {thread} {identity} removed=1"
+        reg_identity = ("handle=0x0000000000000180 code=0x00100004 file=90 "
+                        "token=19 route=22 epoch=33 reply=42")
+        reg_park = f"[native-mup-registration-park] {reg_identity}"
+        reg_ack = f"[native-mup-registration-ack] {reg_identity} status=0x00000000 info=0"
+        reg_result = "[mup-provider-register] status=0x00000000 device=1 open=1 sent=1"
+        reg_source = "[mup-registration-proof] handle=0x0000000000000180 status=0x00000000 iosb=0x00000000"
+        complete = [kernel_only, park, probe, ack, join_park, child, reg_park,
+                    joined, close, closed, join_ack, reg_result, reg_source, reg_ack]
+
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "native.log"
+            verifier = Path(__file__).with_name("verify_log.py")
+            def gate(lines, focused=True):
+                log.write_text("\n".join(lines) + "\n")
+                args = [sys.executable, str(verifier), "--verify-log", str(log)]
+                if focused:
+                    args.append("--thread-registration")
+                return subprocess.run(args, capture_output=True, text=True)
+
+            result = gate(complete)
+            with self.subTest(proof="focused acceptance"):
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("Thread wait/close and Mup registration", result.stdout)
+                self.assertNotIn("Mup pending failure delivery/File reference proof", result.stdout)
+            self.assertNotEqual(gate(complete, focused=False).returncode, 0,
+                                "the default full gate still requires all File/IRP receipts")
+            for index in range(len(complete)):
+                # A join that really parked requires its ACK; an immediate join
+                # may instead have neither root park nor root ACK.
+                with self.subTest(missing=complete[index]):
+                    self.assertNotEqual(gate(complete[:index] + complete[index + 1:]).returncode, 0)
+                with self.subTest(duplicate=complete[index]):
+                    self.assertNotEqual(gate([*complete, complete[index]]).returncode, 0)
+            immediate = [line for line in complete if line not in (join_park, join_ack)]
+            with self.subTest(proof="immediate join"):
+                result = gate(immediate)
+                self.assertEqual(result.returncode, 0, result.stderr)
+            for bad in [
+                reg_ack.replace("route=22", "route=23"),
+                reg_ack.replace("token=19", "token=20"),
+                reg_ack.replace("file=90", "file=91"),
+                reg_ack.replace("reply=42", "reply=43"),
+                reg_ack.replace("epoch=33", "epoch=34"),
+                reg_ack.replace("handle=0x0000000000000180", "handle=0x0000000000000184"),
+                reg_ack.replace("status=0x00000000", "status=0xc0000001"),
+                reg_ack.replace("code=0x00100004", "code=0x00100008"),
+                "junk " + reg_ack,
+            ]:
+                with self.subTest(wrong_registration_ack=bad):
+                    self.assertNotEqual(gate([*complete[:-1], bad]).returncode, 0)
+            for marker in ["[read-forward-fail] status=0xc0000001",
+                           "[mup-provider-stage] registration-failed status=0xc0000001",
+                           "[provider-bugcheck] terminal",
+                           "[mup-provider-gate] terminal service-loop failure",
+                           "[win32k-import] reject image",
+                           "!@src/component_scheduler.rs:"]:
+                self.assertNotEqual(gate([*complete, marker]).returncode, 0)
+            for before, after in [(reg_park, reg_ack), (reg_park, reg_source)]:
+                swapped = complete.copy()
+                first, second = swapped.index(before), swapped.index(after)
+                swapped[first], swapped[second] = swapped[second], swapped[first]
+                self.assertNotEqual(gate(swapped).returncode, 0)
+            self.assertNotEqual(gate([line if line != probe else "partial " + probe
+                                      for line in complete]).returncode, 0)
+
+            # Exercise the actual strict observer used by the runner. A final
+            # exact ACK without its line terminator is still incomplete.
+            ready = Path(directory) / "ready"
+            args = [sys.executable, str(verifier), "--verify-log", str(log),
+                    "--thread-registration", "--await-ready-file", str(ready)]
+            log.write_text("\n".join(complete))
+            with self.subTest(proof="partial final line"):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    subprocess.run(args, capture_output=True, timeout=0.5)
+                self.assertFalse(ready.exists())
+            log.write_text("\n".join(complete) + "\n")
+            with self.subTest(proof="observer ready"):
+                result = subprocess.run(args, capture_output=True, text=True, timeout=3)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(ready.read_text(), "thread-registration-ready\n")
+
+
+
 if __name__ == "__main__":
     unittest.main()

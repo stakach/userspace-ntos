@@ -15,6 +15,7 @@ typedef void *HANDLE;
 #define STATUS_OBJECT_PATH_NOT_FOUND ((NTSTATUS)0xc000003au)
 #define STATUS_IO_DEVICE_ERROR ((NTSTATUS)0xc0000185u)
 #define STATUS_TIMEOUT ((NTSTATUS)0x102)
+#define SYNCHRONIZE 0x00100000u
 #define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xc0000016u)
 #define NT_SUCCESS(status) ((status) >= 0)
 #define IRP_MJ_CREATE 0x00
@@ -164,6 +165,7 @@ __declspec(dllimport) NTSTATUS __stdcall ZwQueryInformationFile(HANDLE, IO_STATU
 __declspec(dllimport) NTSTATUS __stdcall ZwReadFile(HANDLE, HANDLE, void *, void *,
     IO_STATUS_BLOCK *, void *, uint32_t, int64_t *, uint32_t *);
 __declspec(dllimport) NTSTATUS __stdcall ZwClose(HANDLE);
+__declspec(dllimport) NTSTATUS __stdcall ZwWaitForSingleObject(HANDLE, uint8_t, int64_t *);
 __declspec(dllimport) NTSTATUS __stdcall ObReferenceObjectByHandle(HANDLE, uint32_t,
     void *, uint8_t, void **, void *);
 __declspec(dllimport) void __stdcall ObfDereferenceObject(void *);
@@ -180,6 +182,7 @@ __declspec(dllimport) void *__stdcall ExAllocatePoolWithTag(uint32_t, size_t, ui
 __declspec(dllimport) void __stdcall ExFreePoolWithTag(void *, uint32_t);
 __declspec(dllimport) NTSTATUS __stdcall KeDelayExecutionThread(uint8_t, uint8_t, int64_t *);
 __declspec(dllimport) void __stdcall KeInitializeEvent(void *, uint32_t, uint8_t);
+__declspec(dllimport) int32_t __stdcall KeSetEvent(void *, int32_t, uint8_t);
 __declspec(dllimport) NTSTATUS __stdcall KeWaitForSingleObject(void *, uint32_t, uint32_t,
     uint8_t, int64_t *);
 __declspec(dllimport) NTSTATUS __stdcall PsCreateSystemThread(HANDLE *, uint32_t,
@@ -907,9 +910,67 @@ static NTSTATUS CheckPrimaryTerminalFailures(void)
         ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
+
+/* Fixture-only Thread handle proof. The child cannot terminate successfully
+ * until the parent releases its static event after a genuine finite wait. */
+static uint64_t ThreadWaitEvent[3];
+static HANDLE ThreadWaitHandle;
+
+static void __stdcall ThreadWaitChild(void *context)
+{
+    (void)context;
+    NTSTATUS status = KeWaitForSingleObject(ThreadWaitEvent, 0, 0, 0, NULL);
+    HANDLE handle = __atomic_load_n(&ThreadWaitHandle, __ATOMIC_ACQUIRE);
+    DbgPrint("\n[thread-wait-child] handle=0x%08x%08x event=0x%08x\n",
+             (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
+             (uint32_t)status);
+    PsTerminateSystemThread(status);
+}
+
+static NTSTATUS CheckThreadWaitAndClose(void)
+{
+    HANDLE handle = __atomic_load_n(&ThreadWaitHandle, __ATOMIC_ACQUIRE);
+    if (handle == NULL) return STATUS_UNSUCCESSFUL;
+    int64_t zero = 0;
+    int64_t finite_wait = -1000000; /* 100 ms; the child remains event-held. */
+    NTSTATUS poll = ZwWaitForSingleObject(handle, 0, &zero);
+    NTSTATUS timeout = ZwWaitForSingleObject(handle, 0, &finite_wait);
+    DbgPrint("\n[thread-wait-probe] handle=0x%08x%08x poll=0x%08x timeout=0x%08x\n",
+             (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
+             (uint32_t)poll, (uint32_t)timeout);
+
+    /* Release even after a failed timeout proof. The backing remains static. */
+    int32_t previous = KeSetEvent(ThreadWaitEvent, 0, 0);
+    int64_t join_limit = -100000000; /* 10 seconds, bounded. */
+    NTSTATUS joined = ZwWaitForSingleObject(handle, 0, &join_limit);
+    NTSTATUS signaled = ZwWaitForSingleObject(handle, 0, &zero);
+    DbgPrint("\n[thread-wait-joined] handle=0x%08x%08x wait=0x%08x poll=0x%08x\n",
+             (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
+             (uint32_t)joined, (uint32_t)signaled);
+
+    NTSTATUS close = ZwClose(handle);
+    if (close == STATUS_SUCCESS)
+        __atomic_store_n(&ThreadWaitHandle, NULL, __ATOMIC_RELEASE);
+    /* The shared System handle slot can be reused by another provider as
+     * soon as ZwClose returns. The root records the exact removed Thread. */
+    DbgPrint("\n[thread-wait-closed] handle=0x%08x%08x close=0x%08x\n",
+             (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
+             (uint32_t)close);
+    return poll == STATUS_TIMEOUT && timeout == STATUS_TIMEOUT && previous == 0 &&
+        joined == STATUS_SUCCESS && signaled == STATUS_SUCCESS &&
+        close == STATUS_SUCCESS
+        ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+}
+
 static void __stdcall ReadWorker(void *context)
 {
     (void)context;
+    NTSTATUS thread_status = CheckThreadWaitAndClose();
+    if (thread_status != STATUS_SUCCESS) {
+        DbgPrint("[read-forward-fail] status=0x%08x\n", (uint32_t)thread_status);
+        PsTerminateSystemThread(thread_status);
+        return;
+    }
     UNICODE_STRING name = {
         (uint16_t)(sizeof(ProviderName) - sizeof(WCHAR)),
         (uint16_t)sizeof(ProviderName), ProviderName
@@ -972,10 +1033,25 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
     driver->MajorFunction[IRP_MJ_CLOSE] = PrimaryProbeLifecycle;
     driver->MajorFunction[IRP_MJ_READ] = PrimaryProbeRead;
     PrimaryProbeDevice->Flags = (PrimaryProbeDevice->Flags | DO_BUFFERED_IO) & ~DO_DEVICE_INITIALIZING;
+    KeInitializeEvent(ThreadWaitEvent, 0, 0);
+    HANDLE probe = NULL;
+    status = PsCreateSystemThread(&probe, SYNCHRONIZE, NULL, NULL, NULL, ThreadWaitChild, NULL);
+    if (status != STATUS_SUCCESS || probe == NULL) {
+        IoDeleteDevice(PrimaryProbeDevice);
+        return status == STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : status;
+    }
+    __atomic_store_n(&ThreadWaitHandle, probe, __ATOMIC_RELEASE);
     HANDLE worker = NULL;
     status = PsCreateSystemThread(&worker, 0, NULL, NULL, NULL, ReadWorker, NULL);
     if (NT_SUCCESS(status) && worker != NULL) ZwClose(worker);
-    if (!NT_SUCCESS(status)) IoDeleteDevice(PrimaryProbeDevice);
+    if (!NT_SUCCESS(status) || worker == NULL) {
+        /* No ReadWorker will release the child. Driver rollback owns any
+         * remaining worker transport; do not attempt a retained join in DriverEntry. */
+        KeSetEvent(ThreadWaitEvent, 0, 0);
+        ZwClose(probe);
+        IoDeleteDevice(PrimaryProbeDevice);
+        return status == STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : status;
+    }
     DbgPrint("[read-forward-entry] worker=0x%08x\n", (uint32_t)status);
     return status;
 }

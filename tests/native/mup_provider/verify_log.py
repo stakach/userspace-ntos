@@ -145,14 +145,204 @@ def verify(text):
     return source["file"], provider["file"], source["generation"]
 
 
+
+def verify_system_thread_wait(text, *, focused=False):
+    """Require the exact same handle across the source-built wait/close proof."""
+    lines = text.splitlines()
+    records = [(position, line) for position, line in enumerate(lines)
+               if "[thread-wait-" in line]
+    expected = (
+        ("probe", "poll=0x00000102 timeout=0x00000102"),
+        ("child", "event=0x00000000"),
+        ("joined", "wait=0x00000000 poll=0x00000000"),
+        ("closed", "close=0x00000000"),
+    )
+    if len(records) != len(expected):
+        raise ValueError("missing or duplicate system thread wait receipt")
+    handle = None
+    for (_, line), (stage, result) in zip(records, expected):
+        match = re.fullmatch(rf"\[thread-wait-{stage}\] handle=(0x[0-9a-f]{{16}}) {result}", line)
+        if match is None:
+            raise ValueError(f"malformed or misordered system thread wait receipt: {line}")
+        current = int(match[1], 16)
+        if current == 0 or handle is not None and current != handle:
+            raise ValueError("invalid or foreign system thread wait handle")
+        handle = current
+    # The worker must finish this probe before beginning its existing File work.
+    first_primary = next((position for position, line in enumerate(lines)
+                          if line == "[inline-mpr-begin]"), None)
+    if (first_primary is None and not focused
+            or first_primary is not None and records[-1][0] >= first_primary):
+        raise ValueError("system thread wait proof did not precede the existing Mup probe")
+    # A source timeout alone cannot prove that the actual retained wait
+    # entered. Require the authenticated native park and its later exact ACK.
+    parks = []
+    join_parks = []
+    acks = []
+    closes = []
+    lifetime_fields = (
+        r"table=([1-9][0-9]*) caller-pid=([1-9][0-9]*) caller-tid=([1-9][0-9]*) "
+        r"caller-gen=([1-9][0-9]*) target-pid=([1-9][0-9]*) target-tid=([1-9][0-9]*) "
+        r"target-gen=([1-9][0-9]*)"
+    )
+    for position, line in enumerate(lines):
+        if "[native-thread-wait-park]" in line:
+            match = re.fullmatch(
+                r"\[native-thread-wait-park\] handle=(0x[0-9a-f]{16}) "
+                r"token=([1-9][0-9]*) route=([1-9][0-9]*) epoch=([1-9][0-9]*) "
+                r"reply=([1-9][0-9]*) timeout=(-?[0-9]+) " + lifetime_fields, line)
+            if match is None:
+                raise ValueError("malformed native Thread wait park")
+            if int(match[1], 16) == handle:
+                receipt = (position, match.group(2, 3, 4, 5), match.groups()[6:])
+                if int(match[6]) == -1000000:
+                    parks.append(receipt)
+                elif int(match[6]) == -100000000:
+                    join_parks.append(receipt)
+        if "[native-thread-close]" in line:
+            match = re.fullmatch(
+                r"\[native-thread-close\] handle=(0x[0-9a-f]{16}) " +
+                lifetime_fields + r" removed=([01])", line)
+            if match is None:
+                raise ValueError("malformed native Thread close receipt")
+            if int(match[1], 16) == handle:
+                closes.append((position, match.groups()[1:-1], int(match[9])))
+        if "[native-thread-wait-ack]" in line:
+            match = re.fullmatch(
+                r"\[native-thread-wait-ack\] token=([1-9][0-9]*) "
+                r"route=([1-9][0-9]*) epoch=([1-9][0-9]*) reply=([1-9][0-9]*) "
+                r"status=(0x[0-9a-f]{8})", line)
+            if match is None:
+                raise ValueError("malformed native Thread wait ACK")
+            acks.append((position, match.group(1, 2, 3, 4), int(match[5], 16)))
+    if len(parks) != 1 or parks[0][0] >= records[0][0]:
+        raise ValueError("missing or duplicate exact finite Thread wait park")
+    position, identity, lifetime = parks[0]
+    matched = [(at, status) for at, key, status in acks if key == identity]
+    if len(matched) != 1 or matched[0][0] <= position or matched[0][1] != 0x102:
+        raise ValueError("missing or incorrect exact finite Thread wait ACK")
+    if focused:
+        # The event-release join may be immediate. If it really parked, require
+        # the same exact target and a successful retained ACK. A second ACK
+        # belonging to this source route without its park is incomplete proof.
+        same_source_acks = [(at, key, status) for at, key, status in acks
+                            if key[1] == identity[1] and key != identity]
+        if join_parks:
+            if len(join_parks) != 1:
+                raise ValueError("duplicate native Thread join park")
+            join_at, join_identity, join_lifetime = join_parks[0]
+            if (join_lifetime != lifetime or join_identity[1] != identity[1]
+                    or not records[0][0] < join_at < records[2][0]
+                    or len(same_source_acks) != 1):
+                raise ValueError("missing exact retained Thread join")
+            ack_at, ack_identity, status = same_source_acks[0]
+            if ack_identity != join_identity or ack_at <= join_at or status != 0:
+                raise ValueError("missing successful Thread join ACK")
+        elif same_source_acks:
+            raise ValueError("Thread join ACK without its exact park")
+    retired = [(at, removed) for at, owner, removed in closes if owner == lifetime]
+    if (len(retired) != 1 or retired[0][1] != 1
+            or not records[2][0] < retired[0][0] < records[3][0]):
+        raise ValueError("missing or incorrect exact canonical Thread close")
+    return handle
+
+
+def verify_thread_registration(text):
+    """Focused kernel-only proof, before the separate full native File/IRP gate."""
+    failures = ("[read-forward-fail]", "[provider-bugcheck] terminal",
+                "[mup-provider-gate] terminal service-loop failure",
+                "[mup-provider-stage] registration-failed", "[win32k-import] reject image",
+                "!@src/component_scheduler.rs:")
+    if any(marker in text for marker in failures):
+        raise ValueError("native fixture or provider failed")
+    # Serial delivery can end with a partial line. No incomplete receipt can
+    # authorize the ready marker, even if all its fields have arrived.
+    complete, separator, trailing = text.rpartition("\n")
+    if not separator:
+        raise ValueError("no complete native receipts")
+    if any(marker in trailing for marker in ("[thread-wait-", "[native-thread-",
+            "[native-mup-registration-", "[mup-registration-proof]", "[mup-provider-register]")):
+        raise ValueError("incomplete focused receipt")
+    text = complete + "\n"
+    lines = text.splitlines()
+    gate = "[mup-provider-gate] kernel-only native service loop; win32k admission deferred"
+    if [line for line in lines if "[mup-provider-gate] kernel-only" in line] != [gate]:
+        raise ValueError("missing or malformed kernel-only service receipt")
+    handle = verify_system_thread_wait(text, focused=True)
+
+    def unique(marker, pattern):
+        selected = [(at, line) for at, line in enumerate(lines) if marker in line]
+        if len(selected) != 1:
+            raise ValueError(f"missing or duplicate {marker}")
+        at, line = selected[0]
+        match = re.fullmatch(pattern, line)
+        if match is None:
+            raise ValueError(f"malformed or failed {marker}")
+        return at, match
+
+    count_at, _ = unique("[mup-provider-register]",
+        r"\[mup-provider-register\] status=0x00000000 device=1 open=1 sent=1")
+    source_at, source = unique("[mup-registration-proof]",
+        r"\[mup-registration-proof\] handle=(0x[0-9a-f]{16}) status=0x00000000 iosb=0x00000000")
+    registration_handle = int(source[1], 16)
+    if not registration_handle:
+        raise ValueError("missing registration handle")
+    fields = (r"handle=(0x[0-9a-f]{16}) code=0x00100004 file=([1-9][0-9]*) "
+              r"token=([1-9][0-9]*) route=([1-9][0-9]*) epoch=([1-9][0-9]*) reply=([1-9][0-9]*)")
+    park_at, park = unique("[native-mup-registration-park]",
+        r"\[native-mup-registration-park\] " + fields)
+    ack_at, ack = unique("[native-mup-registration-ack]",
+        r"\[native-mup-registration-ack\] " + fields + r" status=0x00000000 info=[0-9]+")
+    if (int(park[1], 16) != registration_handle or park.groups() != ack.groups()
+            or not park_at < count_at < source_at or ack_at <= park_at):
+        raise ValueError("missing exact successful Mup registration ACK")
+    return handle, registration_handle
+
+
+def await_thread_registration(log, ready):
+    """Publish completion only after the actual strict focused verifier accepts."""
+    import time
+    previous_size = None
+    while True:
+        try:
+            size = log.stat().st_size
+            if size != previous_size:
+                text = log.read_text()
+                previous_size = size
+                if "[native-mup-registration-ack]" in text and "[thread-wait-closed]" in text:
+                    verify_thread_registration(text)
+                    ready.write_text("thread-registration-ready\n")
+                    return
+        except (ValueError, OSError):
+            # A running native log is normally incomplete until both owners
+            # finish. The bounded runner independently handles fatal markers.
+            pass
+        time.sleep(0.1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify-log", required=True, type=Path)
+    parser.add_argument("--thread-registration", action="store_true")
+    parser.add_argument("--await-ready-file", type=Path)
     args = parser.parse_args()
+    if args.await_ready_file:
+        if not args.thread_registration:
+            parser.error("--await-ready-file requires --thread-registration")
+        await_thread_registration(args.verify_log, args.await_ready_file)
+        return
     try:
-        source, provider, generation = verify_primary_execution(args.verify_log.read_text())
+        text = args.verify_log.read_text()
+        if args.thread_registration:
+            thread, registration = verify_thread_registration(text)
+            print("Thread wait/close and Mup registration proof: "
+                  f"thread=0x{thread:016x} registration=0x{registration:016x}")
+            return
+        source, provider, generation = verify_primary_execution(text)
+        handle = verify_system_thread_wait(text)
     except (ValueError, OSError) as error:
         parser.exit(1, f"Mup pending failure proof rejected: {error}\n")
+    print(f"System thread wait/close proof: handle=0x{handle:016x}")
     print(f"Mup pending failure delivery/File reference proof: source=0x{source:016x} "
           f"provider=0x{provider:016x} generation=0x{generation:016x}")
 

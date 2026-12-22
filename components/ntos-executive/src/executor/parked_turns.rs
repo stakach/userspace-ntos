@@ -431,7 +431,7 @@ pub(super) unsafe fn prepare_parked_file_entry_receive(
         Scope::Exact(selector) => selector,
     };
     current.file_entry_receive = Some(FileEntryReceiveState::Armed(selector));
-    let prepared = arm_root_receive(handler, ReceiveArm::FileEntry(&mut current.due_owners));
+    let prepared = arm_root_receive(handler, ReceiveArm::Parked(&mut current.due_owners));
     if !prepared {
         current.file_entry_receive = Some(FileEntryReceiveState::Fenced(selector));
     }

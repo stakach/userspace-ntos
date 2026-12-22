@@ -20,6 +20,15 @@ const STATUS_INVALID_DEVICE_REQUEST_LOCAL: i32 = 0xc000_0010u32 as i32;
 const STATUS_INSUFFICIENT_RESOURCES_LOCAL: i32 = 0xc000_009au32 as i32;
 const STATUS_DEVICE_BUSY_LOCAL: i32 = nt_status::NtStatus::DEVICE_BUSY.raw();
 
+/// Direct pre-entry Busy owns no target IRP after the canonical discard. Only
+/// the captured provider's next admissible observation may reselect the source.
+#[derive(Clone, Copy)]
+struct BusyRetry {
+    route: Option<nt_component_suspension::peer_registry::PeerRoute>,
+    epoch: Option<u64>,
+    ready: bool,
+}
+
 struct Work {
     /// The dispatch's pump kept in its File row (#420); collected before anything else.
     kept_pump: Option<hosted_file_owners::KeptPumpSelector>,
@@ -45,6 +54,7 @@ struct Work {
     initial_status: Option<i32>,
     response: [u8; 4],
     abort_pending: bool,
+    busy_retry: Option<BusyRetry>,
     cancel_requested: bool,
     reply_entered: bool,
 }
@@ -233,6 +243,7 @@ pub(super) unsafe fn submit(
         initial_status: None,
         response: [0; 4],
         abort_pending: false,
+        busy_retry: None,
         cancel_requested: false,
         reply_entered: false,
     };
@@ -259,9 +270,8 @@ impl Work {
     unsafe fn ready_for_nested_step(&self) -> bool {
         if let Some(ack) = &self.ack { return !ack.reply_entered; }
         if self.reply_entered { return false; }
-        if self.abort_pending || self.initial_status.is_none() || self.terminal.is_some() {
-            return true;
-        }
+        if self.abort_pending || self.terminal.is_some() { return true; }
+        if self.initial_status.is_none() { return self.busy_retry_ready(); }
         if self.retained.is_some() {
             return self.canonical_irp
                 .is_some_and(|irp| completed_irp_exact(irp.raw()).is_some());
@@ -297,15 +307,63 @@ impl Work {
             .is_some()
     }
 
+    /// A route and provider epoch are observations only. A divertible primary
+    /// with an already-ready ordinary worker has the same existing admission hint.
+    unsafe fn busy_observation(&self) -> Option<BusyRetry> {
+        let index = hosted_forward_projection::target_provider_is(
+            self.source.device_id(), self.provider_instance,
+        )?;
+        let route = hosted_ingress_sources::primary_route(index);
+        let (epoch, ready) = route.and_then(|route|
+            hosted_file_owners::current_admission_observation_for_provider(
+                self.provider_instance, route,
+            )).unwrap_or((None, false));
+        Some(BusyRetry { route, epoch, ready })
+    }
+
+    fn busy_provider_retired(&self) -> bool {
+        let Some(domain) = instance_domain_identity(self.provider_instance) else { return false; };
+        let source = runtime::PhysicalSource {
+            domain: runtime::PhysicalDomain::Hosted(domain),
+            kind: runtime::PhysicalSourceKind::Primary,
+            pml4: self.provider_instance.pml4,
+            tcb: self.provider_instance.tcb,
+        };
+        hosted_ingress_sources::enrollment(source).is_some_and(|row|
+            row.phase == hosted_ingress_sources::EnrollmentPhase::Retired)
+    }
+
+    /// The direct dispatch's certified pre-entry refusal is the only producer.
+    unsafe fn observe_busy_retry(&mut self) {
+        self.busy_retry = Some(self.busy_observation().unwrap_or(BusyRetry {
+            route: None, epoch: None, ready: false,
+        }));
+    }
+
+    unsafe fn busy_retry_ready(&self) -> bool {
+        let Some(retry) = self.busy_retry else { return true; };
+        if self.cancelled() || self.busy_provider_retired() { return true; }
+        let Some(current) = self.busy_observation() else {
+            // Re-enter only the existing exact provider validation/rejection path.
+            return true;
+        };
+        // A lost/replaced route or epoch gives one new real validation attempt,
+        // not repeated entry against an unchanged missing observation.
+        if current.route != retry.route || (retry.epoch.is_some() && current.epoch.is_none()) {
+            return true;
+        }
+        current.ready && (!retry.ready || current.epoch != retry.epoch)
+    }
+
     unsafe fn dispatch(&mut self, handler: *mut ExecNtHandler) {
-        assert!(self.graph.is_none() && self.retained.is_none());
+        assert!(self.retained.is_none() && self.graph.is_some() == self.kept_pump.is_some());
         // The terminal response is reserved before the kept pump is collected, so a refusal
         // here has no effect and the pump stays kept for the next turn.
         let mut terminal_response = Vec::new();
         if terminal_response.try_reserve_exact(4).is_err() {
             if self.kept_pump.is_none() {
+                // No graph was materialized in this attempt.
                 self.initial_status = Some(STATUS_INSUFFICIENT_RESOURCES_LOCAL);
-                self.abort_pending = true;
             }
             return;
         }
@@ -358,6 +416,13 @@ impl Work {
                 // source target is still owned here, so that path can roll back without Mup.
                 let result = self.source.target_request(&input, requestor_tid)
                     .dispatch_primary(self.caller);
+                if matches!(&result, Err(status) if *status == nt_status::NtStatus::DEVICE_BUSY) {
+                    // The canonical dispatch discarded its unentered IRP. Keep the
+                    // original source Call; retire this attempt's graph before retry.
+                    self.observe_busy_retry();
+                    self.abort_pending = true;
+                    return;
+                }
                 match hosted_file_owners::keep_or_ready(&mut self.kept_pump, result) {
                     Some(result) => result,
                     None => return,
@@ -694,7 +759,12 @@ impl Work {
             return self.advance_stopped_source();
         }
         if self.initial_status.is_none() {
-            self.dispatch(handler);
+            if !self.busy_retry_ready() { return false; }
+            if self.busy_retry.take().is_some() && self.busy_provider_retired() {
+                self.initial_status = Some(STATUS_INVALID_DEVICE_REQUEST_LOCAL);
+            } else {
+                self.dispatch(handler);
+            }
         }
         // A kept pump waits for its own turn (#420).
         if self.kept_pump.is_some() { return false; }
@@ -706,6 +776,7 @@ impl Work {
             }
             self.abort_pending = false;
         }
+        if self.initial_status.is_none() { return false; }
         if self.retained.is_some() {
             self.poll_provider();
         }

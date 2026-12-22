@@ -18435,11 +18435,6 @@ pub(crate) unsafe fn service_queued_callback_owner_due_wait(
     hosted_kernel_file_control::redrive_wait_for_owner(&mut *handler, wait)
 }
 
-/// The ordinary live root can redrive retained Zw waits independently of KeWait.
-pub(crate) unsafe fn hosted_zw_wait_next_deadline(now: nt_time::TimeSnapshot) -> Option<u64> {
-    hosted_kernel_file_control::wait_next_deadline(now)
-}
-
 /// Some denotes the selected queued ServiceOwnedWait scope even if its Zw wait
 /// is absent, already entered, or infinite. Only that saved token can publish
 /// a finite deadline for this held receive. Revalidate the claim before use.

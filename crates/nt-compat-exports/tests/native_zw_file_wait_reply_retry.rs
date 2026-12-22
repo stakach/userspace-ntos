@@ -14,6 +14,10 @@ fn actual_file_wait_retries_only_certified_no_effect() {
         item(TIME,"pub struct TimeSnapshot {"), item(TIME,"pub enum Deadline {").replace("    #[default]\n", ""),
         item(TIME,"impl Deadline {"));
     fixture.push_str("\nmod hosted_kernel_file_control { use super::*;\n");
+    fixture.push_str(item(CONTROL,"enum WaitTarget {"));
+    fixture.push('\n');
+    fixture.push_str(item(CONTROL,"fn release_wait_owners("));
+    fixture.push('\n');
     fixture.push_str(item(CONTROL,"struct WaitWork {"));
     let start=CONTROL.find("const WAIT_REPLY_RETRY_100NS:").unwrap();
     let end=start+CONTROL[start..].find(';').unwrap()+1;
@@ -70,10 +74,19 @@ fn nt_time_snapshot()->nt_kernel_exec::TimeSnapshot {
     nt_kernel_exec::TimeSnapshot{monotonic_100ns:now,system_time_100ns:now,clock_generation:1}
 }
 fn monotonic_time_100ns()->u64 { NOW.load(Ordering::Relaxed) }
-struct Pm;
+pub(crate) struct Pm;
+mod nt_process { pub(crate) type ProcessManager = super::Pm; }
+struct NativeObjectReference;
+impl NativeObjectReference {
+    fn thread_wait_signaled(&self,_:&Pm)->Result<bool,u32>{unreachable!("File fixture has no Thread owner")}
+    fn release(&mut self,_:&mut Pm)->Result<(),u32>{unreachable!("File fixture has no Thread owner")}
+}
 struct NativeThreadProcessReference;
 impl NativeThreadProcessReference {
-    fn release(&mut self,_:&mut Pm)->Result<(),()> {
+    fn validate(&self,_:&Pm)->Result<(),u32> {
+        assert!(ACTOR_HELD.load(Ordering::Relaxed)); Ok(())
+    }
+    fn release(&mut self,_:&mut Pm)->Result<(),u32> {
         assert!(ACTOR_HELD.swap(false,Ordering::Relaxed)); Ok(())
     }
 }
@@ -137,7 +150,7 @@ fn work(deadline:nt_kernel_exec::Deadline)->(WaitWork,ExecNtHandler) {
     ATTEMPTS.store(0,Ordering::Relaxed); ENTERED_SENDS.store(0,Ordering::Relaxed);
     LAST_STATUS.store(u64::MAX,Ordering::Relaxed); RETIRES.store(0,Ordering::Relaxed);
     (WaitWork{route:ROUTE,dispatch:DISPATCH,reply:REPLY,token:TOKEN,
-        actor:NativeThreadProcessReference,file:crate::hosted_file_capture::Capture,deadline,
+        actor:NativeThreadProcessReference,target:WaitTarget::File(crate::hosted_file_capture::Capture),deadline,
         selected_status:None,retry_at_100ns:None,reply_entered:false},
         ExecNtHandler{pm:Pm,file_completion:Completion})
 }

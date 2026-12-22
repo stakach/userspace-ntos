@@ -319,21 +319,43 @@ fn authority_matches_provider(authority: Authority, provider: DriverInstance) ->
         && authority.shared_va == provider.exec_shared_va
 }
 
+/// The current exact physical provider behind a retained no-entry observation.
+fn admission_authority_for_provider(
+    provider: DriverInstance,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> Option<Authority> {
+    let (index, _) = instance_by_driver_id(provider.driver_id)?;
+    let authority = Authority::capture(index)?;
+    if !authority_matches_provider(authority, provider)
+        || hosted_ingress_sources::primary_route(index) != Some(route)
+    { return None; }
+    Some(authority)
+}
+
+fn admission_epoch_for_authority(authority: Authority) -> Option<u64> {
+    match AdmissionReceipt::epoch_for(Some(authority)) {
+        AdmissionEpoch::Ready(epoch) => Some(epoch),
+        AdmissionEpoch::Retired | AdmissionEpoch::MissingDomain => None,
+    }
+}
+
 /// A live provider's own admission epoch. The route and full physical lifetime are checked
 /// before asking for its worker and lane-idle epoch; a foreign lane cannot wake this row.
 pub(super) fn current_admission_epoch_for_provider(
     provider: DriverInstance,
     route: nt_component_suspension::peer_registry::PeerRoute,
 ) -> Option<u64> {
-    let (index, _) = instance_by_driver_id(provider.driver_id)?;
-    let authority = Authority::capture(index)?;
-    if !authority_matches_provider(authority, provider)
-        || hosted_ingress_sources::primary_route(index) != Some(route)
-    { return None; }
-    match AdmissionReceipt::epoch_for(Some(authority)) {
-        AdmissionEpoch::Ready(epoch) => Some(epoch),
-        AdmissionEpoch::Retired | AdmissionEpoch::MissingDomain => None,
-    }
+    admission_epoch_for_authority(admission_authority_for_provider(provider, route)?)
+}
+
+/// The same admission hint as retained queued File work, with one exact
+/// authority lookup and an independent observation of epoch availability.
+pub(super) fn current_admission_observation_for_provider(
+    provider: DriverInstance,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> Option<(Option<u64>, bool)> {
+    let authority = admission_authority_for_provider(provider, route)?;
+    Some((admission_epoch_for_authority(authority), AdmissionReceipt::ready_for(authority)))
 }
 
 static DISCARDED_NO_ENTRY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
