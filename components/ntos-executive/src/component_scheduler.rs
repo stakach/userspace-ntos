@@ -706,6 +706,42 @@ impl HostedPumpRestore {
         Some(wait)
     }
 
+    /// A candidate for matching a local Zw WaitWork row. This does not prove
+    /// the copied wait still owns the child or its entry parent.
+    pub(super) fn entry_file_wait_candidate(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {
+        let Self::NestedAcknowledgedWait(pending) = self else { return None; };
+        pending.entered.channel.caps.entry_file_wait?;
+        pending.entered.parent.as_ref()?;
+        Some(pending.wait)
+    }
+
+    /// Exact retained entry-parent custody, including after Reply entry or ACK.
+    /// Unlike the parked-only selector, this can only retain a root receive.
+    pub(super) unsafe fn retained_entry_file_service_wait(&self)
+        -> Option<(super::hosted_file_owners::EntryFileWaitOwner,
+            crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+            u64, crate::win32k_glue::ServiceWaitYield)>
+    {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let Self::NestedAcknowledgedWait(pending) = self else { return None; };
+        if !pending.retryable { return None; }
+        let entered = &pending.entered;
+        let wait = pending.wait;
+        let physical = self.child_work_identity()?;
+        if !entered.channel.caps.nested_acknowledged_wait_yield
+            || (physical.route, physical.dispatch, physical.reply_cap)
+                != (wait.route, wait.dispatch, wait.reply)
+            || runtime::channel_route(&entered.channel).ok() != Some(Some(wait.route))
+        {
+            return None;
+        }
+        let parent = entered.parent.as_ref()?;
+        let owner = entered.channel.caps.entry_file_wait?.retained_child_owner(parent, wait)?;
+        let ticket = parent.ticket();
+        let parent_reply = runtime::nested::entry_file_parent_reply(ticket)?;
+        Some((owner, ticket, parent_reply, wait))
+    }
+
     /// The retained logical File entry parent and exact parked child wait.
     /// A generic physical wait does not carry this sealed File owner.
     pub(super) unsafe fn parked_entry_file_service_wait(&self)

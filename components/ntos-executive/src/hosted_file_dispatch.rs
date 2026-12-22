@@ -322,6 +322,24 @@ impl FileDispatchContinuation {
         self.native.deferred_running_lane()
     }
 
+    pub(super) fn entry_file_wait_candidate(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {
+        if !matches!(&self.stage, FileStage::Dispatch(_)) || self.mode != FilePumpMode::ChildWork {
+            return None;
+        }
+        self.native.entry_file_wait_candidate()
+    }
+
+    pub(super) unsafe fn retained_entry_file_service_wait(&self)
+        -> Option<(super::hosted_file_owners::EntryFileWaitOwner,
+            crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+            u64, crate::win32k_glue::ServiceWaitYield)>
+    {
+        if !matches!(&self.stage, FileStage::Dispatch(_)) || self.mode != FilePumpMode::ChildWork {
+            return None;
+        }
+        self.native.retained_entry_file_service_wait()
+    }
+
     pub(super) unsafe fn parked_entry_file_service_wait(&self)
         -> Option<(super::hosted_file_owners::EntryFileWaitOwner, crate::win32k_glue::ServiceWaitYield)>
     {

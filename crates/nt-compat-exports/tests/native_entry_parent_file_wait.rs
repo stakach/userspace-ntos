@@ -58,6 +58,7 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
     let settle = settle.replace("pub(in crate::driver_launch) ", "");
     let occupies=item(FILE_OWNERS,"fn pump_occupies(");
     let newest=item(FILE_OWNERS,"pub(super) fn newest_generic_file_pump_after(");
+    let selected=item(FILE_OWNERS,"fn selected_suspended_entry_file_after(");
     let parked_owner=if FILE.contains("fn parked_child_owner(") {
         r#"unsafe fn entry_owner(cap: EntryFileWait, parent: &ParkedParentHandle,
             wait: win32k_glue::ServiceWaitYield) -> Option<hosted_file_owners::EntryFileWaitOwner> {
@@ -105,7 +106,7 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let fixture = format!(
         "#[path={:?}] mod parked_dispatch;\n{SUPPORT}\n{scope}\n{handle}\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n{ticket}\n{handle_impl}\n{witness}\n{ordinary}\n{park_wrapper}\n{park}\n{entry_wait}\n\
-         mod hosted_file_owners {{ use super::*; {FILE_ROW} {file_owner} {occupies} {newest} {scoped_row} {retained_row} }}\n\
+         mod hosted_file_owners {{ use super::*; {FILE_ROW} {file_owner} {occupies} {newest} {selected} {scoped_row} {retained_row} }}\n\
          {parked_owner}\n{retained_owner}\n{scoped_service}\n\
          impl PendingNestedAcknowledgedWait {{ {has_entry_wait} }}\n\
          unsafe fn enter_channel(mut channel: PumpChannel) -> Admission {{\n{scheduler_admission}\n{caps}\nAdmission::Admitted(channel, parent)\n}}\n\
@@ -164,7 +165,9 @@ fn held_file_wake_uses_the_sealed_suspended_owner_before_child_selection() {
     let adapter=item(continuation,"pub(super) unsafe fn parked_entry_file_service_wait(");
     assert!(adapter.contains("self.native.parked_entry_file_service_wait("));
     let row=item(FILE_OWNERS,"pub(super) unsafe fn parked_entry_file_wait_after(");
-    assert!(row.contains("newest_generic_file_pump_after(floor)") && row.contains("parked_entry_file_service_wait("));
+    assert!(row.contains("selected_suspended_entry_file_after(floor)") && row.contains("parked_entry_file_service_wait("));
+    let selected=item(FILE_OWNERS,"fn selected_suspended_entry_file_after(");
+    assert!(selected.contains("newest_generic_file_pump_after(floor)"));
     let root=item(root_service,"unsafe fn settle_one_generic_file_pump_after(");
     let service=root.find("service_generic_file_entry_wait_after(floor)").expect("exact File wake");
     let returned=root.find("returned_hook_pump_ready_after(floor)").unwrap();
@@ -437,7 +440,7 @@ impl FileDispatchContinuation {
         Some((owner,wait))
     }
     unsafe fn retained_entry_file_service_wait(&self)
-        -> Option<(EntryFileWaitOwner,NestedRestoreTicket,win32k_glue::ServiceWaitYield)>
+        -> Option<(EntryFileWaitOwner,NestedRestoreTicket,u64,win32k_glue::ServiceWaitYield)>
     {
         let HostedPumpRestore::NestedAcknowledgedWait(pending)=&self.pump else{return None;};
         let entered=&pending.entered;
@@ -450,7 +453,7 @@ impl FileDispatchContinuation {
         {return None;}
         let parent=entered.parent.as_ref()?;
         let owner=retained_entry_owner(entered.channel.caps.entry_file_wait?,parent,wait)?;
-        Some((owner,parent.ticket(),wait))
+        Some((owner,parent.ticket(),entry_file_parent_reply(parent.ticket())?,wait))
     }
 }
 struct SuspendedFilePumpOwner { invocation:Invocation,continuation:FileDispatchContinuation }

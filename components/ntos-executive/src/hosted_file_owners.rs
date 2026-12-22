@@ -2033,11 +2033,47 @@ pub(super) fn newest_generic_file_pump_after(floor: u64) -> Option<u64> {
         .map(|owner| owner.id).max()
 }
 
+/// A root receive receipt names only this actual suspended File invocation
+/// and its sealed physical parent/child identities. It authorizes no effect.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct GenericFileEntryWaitSelector {
+    row_id: u64,
+    irp_id: IrpId,
+    key: ExternalFileIrpPumpKey,
+    parent: crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+    parent_reply: u64,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+}
+
+impl GenericFileEntryWaitSelector {
+    pub(super) fn wait(self) -> crate::win32k_glue::ServiceWaitYield {
+        crate::win32k_glue::ServiceWaitYield {
+            route: self.route, dispatch: self.dispatch, reply: self.reply, token: self.token,
+        }
+    }
+}
+
+/// A candidate on the physical newest root-owning Hook row, even if its saved
+/// wait now fails the exact retained proof. It selects no native effect.
+pub(super) fn entry_file_wait_candidate_after(floor: u64)
+    -> Option<crate::win32k_glue::ServiceWaitYield>
+{
+    let id = newest_generic_file_pump_after(floor)?;
+    let row = rows().iter().find(|row| row.id == id)?;
+    if !pump_owns_root(row) { return None; }
+    let Some(Payload::PumpSuspended(pump)) = row.payload.as_ref() else { return None; };
+    pump.continuation.entry_file_wait_candidate()
+}
+
 /// Select only the newest occupied Hook File row above this callback's floor.
-/// An unselectable or quarantined newer row fences older work.
-pub(super) unsafe fn parked_entry_file_wait_after(
-    floor: u64,
-) -> Option<crate::win32k_glue::ServiceWaitYield> {
+/// An unselectable or quarantined newer row fences older work. All borrowers
+/// of this read-only row complete before a native effect.
+fn selected_suspended_entry_file_after(floor: u64)
+    -> Option<(&'static Row, &'static SuspendedFilePumpOwner, ExternalFileIrpPumpKey)>
+{
     let id = newest_generic_file_pump_after(floor)?;
     let row = rows().iter().find(|row| row.id == id)?;
     let identity = row.hook_pump?;
@@ -2050,8 +2086,29 @@ pub(super) unsafe fn parked_entry_file_wait_after(
     {
         return None;
     }
+    Some((row, pump, identity.current_key))
+}
+
+pub(super) unsafe fn parked_entry_file_wait_after(
+    floor: u64,
+) -> Option<crate::win32k_glue::ServiceWaitYield> {
+    let (row, pump, _) = selected_suspended_entry_file_after(floor)?;
     let (owner, wait) = pump.continuation.parked_entry_file_service_wait()?;
     owner.matches_suspended(row).then_some(wait)
+}
+
+/// Keep the exact File receive scope even after its retained child's Reply
+/// entered or was ACKed. This receipt cannot authorize sending another Reply.
+pub(super) unsafe fn retained_entry_file_wait_after(
+    floor: u64,
+) -> Option<GenericFileEntryWaitSelector> {
+    let (row, pump, key) = selected_suspended_entry_file_after(floor)?;
+    let (owner, parent, parent_reply, wait) = pump.continuation.retained_entry_file_service_wait()?;
+    if !owner.matches_suspended(row) { return None; }
+    Some(GenericFileEntryWaitSelector {
+        row_id: row.id, irp_id: row.irp_id?, key, parent, parent_reply,
+        route: wait.route, dispatch: wait.dispatch, reply: wait.reply, token: wait.token,
+    })
 }
 
 /// The top Hook File pump is waiting for its first child, with no sealed child

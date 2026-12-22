@@ -81252,6 +81252,32 @@ pub(crate) fn generic_file_pump_unsettled_after(floor: u64) -> bool {
     hosted_file_owners::generic_file_pump_unsettled_after(floor)
 }
 
+pub(crate) use hosted_file_owners::GenericFileEntryWaitSelector;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(crate) enum GenericFileEntryReceiveScope {
+    Absent,
+    Exact(GenericFileEntryWaitSelector),
+    Fenced,
+}
+
+/// The nonqueued root may retain only a selected Hook File's own Zw wait.
+/// Presence of the local candidate selects the scope, never its authority;
+/// other service kinds keep their existing root handling.
+pub(crate) unsafe fn generic_file_entry_receive_scope() -> GenericFileEntryReceiveScope {
+    use GenericFileEntryReceiveScope as Scope;
+    if unsettled_queued_callback() { return Scope::Absent; }
+    let Some(candidate) = hosted_file_owners::entry_file_wait_candidate_after(0)
+        else { return Scope::Absent; };
+    if !hosted_kernel_file_control::has_wait_owner(candidate) { return Scope::Absent; }
+    let Some(receipt) = hosted_file_owners::retained_entry_file_wait_after(0)
+        else { return Scope::Fenced; };
+    if !hosted_kernel_file_control::retains_wait_for_owner(receipt.wait()) {
+        return Scope::Fenced;
+    }
+    Scope::Exact(receipt)
+}
+
 /// The newest exact suspended Hook File invocation may ACK its own Zw wait,
 /// while keeping the File IRP and parked entry parent in their existing row.
 pub(crate) unsafe fn service_generic_file_entry_wait_after(floor: u64) -> u64 {
@@ -81463,6 +81489,23 @@ impl FileIrpPumpContinuation {
 
     pub(super) fn deferred_running_lane(&self) -> Option<component_scheduler::DeferredRunningLane> {
         self.pump.as_ref().and_then(component_scheduler::HostedPumpRestore::deferred_running_lane)
+    }
+
+    pub(super) fn entry_file_wait_candidate(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {
+        self.pump.as_ref()?.entry_file_wait_candidate()
+    }
+
+    pub(super) unsafe fn retained_entry_file_service_wait(&self)
+        -> Option<(hosted_file_owners::EntryFileWaitOwner,
+            crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket,
+            u64, crate::win32k_glue::ServiceWaitYield)>
+    {
+        if self.ready_for_child || self.child_step.is_some() { return None; }
+        let (owner, parent, parent_reply, wait) = self.pump.as_ref()?.retained_entry_file_service_wait()?;
+        (self.ingress_route == wait.route
+            && self.executor_tcb == wait.route.identity().executor
+            && owner.matches_dispatch(self.canonical_irp_id, self.dispatch_index))
+            .then_some((owner, parent, parent_reply, wait))
     }
 
     pub(super) unsafe fn parked_entry_file_service_wait(&self)
@@ -81764,9 +81807,9 @@ impl EntryFileWait {
         })
     }
 
-    /// The File invocation is parked now; authenticate the sealed child and
-    /// actual held parent without pretending its row is actively Dispatch.
-    pub(super) unsafe fn parked_child_owner(
+    /// Validate the parent's live exact hold and the child wait's canonical
+    /// retained custody. Neither an ACKed nor an uncertain Reply may send anew.
+    pub(super) unsafe fn retained_child_owner(
         self,
         handle: &crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
         wait: crate::win32k_glue::ServiceWaitYield,
@@ -81776,12 +81819,25 @@ impl EntryFileWait {
         if handle.ticket() != parent.ticket || parent.route != wait.route
             || parent.dispatch != wait.dispatch
             || runtime::nested::entry_file_parent_reply(parent.ticket) != Some(parent.parent_reply)
-            || runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
-                != Some((wait.reply, wait.token))
+            || runtime::retained_service_wait_current_exact(
+                wait.route, wait.dispatch, wait.reply, wait.token).ok() != Some(true)
         {
             return None;
         }
         Some(self.owner)
+    }
+
+    /// The File invocation is parked now; authenticate the sealed child and
+    /// actual held parent without pretending its row is actively Dispatch.
+    pub(super) unsafe fn parked_child_owner(
+        self,
+        handle: &crate::spawn_hosts::shared_ingress::owner::runtime::nested::ParkedParentHandle,
+        wait: crate::win32k_glue::ServiceWaitYield,
+    ) -> Option<hosted_file_owners::EntryFileWaitOwner> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let owner = self.retained_child_owner(handle, wait)?;
+        (runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+            == Some((wait.reply, wait.token))).then_some(owner)
     }
 
     pub(super) fn parent_is(

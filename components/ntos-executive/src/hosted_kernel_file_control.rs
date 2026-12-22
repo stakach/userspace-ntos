@@ -647,6 +647,39 @@ pub(crate) unsafe fn redrive_waits(handler: &mut ExecNtHandler) {
     let _ = drive_wait_at(handler, index, true);
 }
 
+/// Presence of a saved local Zw row distinguishes a candidate from another
+/// service kind. It grants no wake or retained-receive authority.
+pub(crate) unsafe fn has_wait_owner(wait: crate::win32k_glue::ServiceWaitYield) -> bool {
+    (&*core::ptr::addr_of!(WAITS)).iter().filter_map(Option::as_ref).any(|row|
+        (row.route, row.dispatch, row.reply, row.token)
+            == (wait.route, wait.dispatch, wait.reply, wait.token))
+}
+
+/// The unique local semantic owner, independent of whether its Reply entered.
+unsafe fn wait_index_for_exact_key(wait: crate::win32k_glue::ServiceWaitYield) -> Option<usize> {
+    let rows = &*core::ptr::addr_of!(WAITS);
+    let mut matches = rows.iter().enumerate().filter_map(|(index, row)| {
+        let row = row.as_ref()?;
+        ((row.route, row.dispatch, row.reply, row.token)
+            == (wait.route, wait.dispatch, wait.reply, wait.token)).then_some(index)
+    });
+    let index = matches.next()?;
+    if matches.next().is_some()
+        || (&*core::ptr::addr_of!(WAIT_EXECUTING)).contains(&index)
+    {
+        return None;
+    }
+    Some(index)
+}
+
+/// The exact local owner can retain its File's root receive after ACK or
+/// uncertain entry. It cannot deliver a second Reply through this proof.
+pub(crate) unsafe fn retains_wait_for_owner(wait: crate::win32k_glue::ServiceWaitYield) -> bool {
+    runtime::retained_service_wait_current_exact(
+        wait.route, wait.dispatch, wait.reply, wait.token).ok() == Some(true)
+        && wait_index_for_exact_key(wait).is_some()
+}
+
 /// A unique unentered WaitWork whose canonical parked token is still live.
 unsafe fn wait_index_for_owner(wait: crate::win32k_glue::ServiceWaitYield) -> Option<usize> {
     if runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
@@ -654,19 +687,8 @@ unsafe fn wait_index_for_owner(wait: crate::win32k_glue::ServiceWaitYield) -> Op
     {
         return None;
     }
-    let rows = &*core::ptr::addr_of!(WAITS);
-    let mut matches = rows.iter().enumerate().filter_map(|(index, row)| {
-        let row = row.as_ref()?;
-        ((row.route, row.dispatch, row.reply, row.token)
-            == (wait.route, wait.dispatch, wait.reply, wait.token)).then_some((index, row))
-    });
-    let (index, row) = matches.next()?;
-    if row.reply_entered || matches.next().is_some()
-        || (&*core::ptr::addr_of!(WAIT_EXECUTING)).contains(&index)
-    {
-        return None;
-    }
-    Some(index)
+    let index = wait_index_for_exact_key(wait)?;
+    (!(&*core::ptr::addr_of!(WAITS))[index].as_ref()?.reply_entered).then_some(index)
 }
 
 /// An independently authenticated held receive can wake only its own WaitWork.
