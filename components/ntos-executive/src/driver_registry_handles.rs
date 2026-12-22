@@ -183,15 +183,20 @@ pub(crate) unsafe fn abort_driver_registry_publication(
     value: u64,
 ) -> Result<(), i32> {
     let index = pending_index(dispatch, caller, value)?;
+    abort_pending_publication(index)
+}
+
+/// Abort only the selected retained transaction. The PM validates its exact
+/// generation; a refused abort keeps this slot and its Key ownership intact.
+unsafe fn abort_pending_publication(index: usize) -> Result<(), i32> {
     let retired = crate::with_provider_process_manager(|pm| {
-        let target = (&mut *core::ptr::addr_of_mut!(PENDING))[index]
-            .as_mut()
-            .unwrap()
-            .publication
-            .abort(pm)?;
-        Ok(target)
+        let row = (&mut *core::ptr::addr_of_mut!(PENDING))
+            .get_mut(index).and_then(Option::as_mut).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        row.publication.abort(pm)
     })
     .map_err(|status| status as i32)?;
+    // The manager operation cannot enter IPC or change the retained table.
+    // Release the slot before releasing its exact target, which may reenter.
     (&mut *core::ptr::addr_of_mut!(PENDING))[index] = None;
     if let Some(retired) = retired {
         release_target(retired);
@@ -446,16 +451,27 @@ pub(crate) unsafe fn retire_driver_registry_handle(
 pub(crate) unsafe fn retire_confirmed_dispatches(
     route: nt_component_suspension::peer_registry::PeerRoute,
 ) {
-    loop {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    // The physical source is retired, so it cannot publish another row. The
+    // final transport receipt invokes this callback once. Give every retained
+    // slot one attempt, without holding a table borrow across target release.
+    let count = (&*core::ptr::addr_of!(PENDING)).len();
+    for index in 0..count {
         let next = (&*core::ptr::addr_of!(PENDING))
-            .iter()
-            .flatten()
-            .find(|row| row.dispatch.route == route)
-            .map(|row| (row.dispatch, row.caller, row.publication.value()));
-        let Some((dispatch, caller, value)) = next else {
-            break;
-        };
-        abort_driver_registry_publication(dispatch, caller, value)
-            .expect("confirmed retired provider retains exact unpublished Key ownership");
+            .get(index).and_then(Option::as_ref)
+            .filter(|row| row.dispatch.route == route)
+            .map(|row| (row.dispatch.dispatch.epoch(), row.publication.value()));
+        let Some((epoch, value)) = next else { continue; };
+        // Numeric handle values may coincide after a contradictory old
+        // reservation. Select the actual retained row, not another lookup.
+        if let Err(status) = abort_pending_publication(index) {
+            if REFUSALS.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::serial_records::print_exact_line(format_args!(
+                    "[driver-registry-retirement-retained] route={} epoch={} value=0x{:x} slot={} status=0x{:08x}",
+                    route.badge(), epoch, value, index, status as u32,
+                ));
+            }
+        }
     }
 }
