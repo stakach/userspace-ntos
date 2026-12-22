@@ -69088,6 +69088,13 @@ static mut DRIVER_INSTANCE_THUNK_SLOTS: Option<
 #[path = "hosted_irp_banks.rs"]
 mod hosted_irp_banks;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HostedCreateSourceProof {
+    route: nt_component_suspension::peer_registry::PeerRoute,
+    source: crate::spawn_hosts::shared_ingress::owner::runtime::PhysicalSource,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+}
+
 struct ActiveHostedIrpTransfer {
     shared_va: u64,
     secondary_shared_va: Option<u64>,
@@ -69100,6 +69107,9 @@ struct ActiveHostedIrpTransfer {
     /// Set only by the root after exact op6 source registration succeeds. The component calls
     /// that service immediately before entering the MajorFunction handler.
     source_registered: bool,
+    /// Exact physical source of the committed ordinary CREATE registration.
+    /// Other source registrations keep their existing registration semantics.
+    create_registration: Option<HostedCreateSourceProof>,
     /// Executive-validated CREATE File and physical provider address space.
     file_create: Option<(FileId, HostedDomainIdentity)>,
     banks: hosted_irp_banks::HostedIrpBanks,
@@ -69267,6 +69277,7 @@ unsafe fn enter_active_hosted_irp_transfer(
         requestor_thread,
         create_subject: None,
         source_registered: false,
+        create_registration: None,
         file_create,
         banks,
         input_cursor: BankedTransferCursor::new(input.len() as u64),
@@ -69306,6 +69317,83 @@ unsafe fn active_hosted_irp_transfer_mut(
     let transfers = (*core::ptr::addr_of_mut!(ACTIVE_HOSTED_IRP_TRANSFERS)).as_mut()?;
     let active = transfers.active_mut()?;
     (active.shared_va == shared_va && active.transfer_id == transfer_id).then_some(active)
+}
+
+
+/// Capture a currently admitted physical source Call before entering any source
+/// registration or name retirement effect. A borrowed shared bank is insufficient.
+unsafe fn capture_create_source_call(
+    ch: &crate::spawn_hosts::PumpChannel,
+    instance_index: usize,
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    caller_badge: u64,
+    reply: u64,
+    words: [u64; 4],
+) -> Option<HostedCreateSourceProof> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let caller = hosted_driver_caller(instance_index, inst, caller_badge)?;
+    let route = runtime::channel_route(ch).ok().flatten()?;
+    let source = runtime::physical_source(route).ok()?;
+    let dispatch = runtime::dispatch(route).ok()?;
+    if caller.route != route || route.badge() != caller_badge || route.endpoint() != ch.fault_ep
+        || source.tcb != ch.tcb || source.pml4 != ch.pml4
+        || source.domain != runtime::PhysicalDomain::Hosted(domain)
+        || dispatch.lane() != route.identity().lane
+        || runtime::stored_reply_acknowledged(route, dispatch, reply).ok() != Some(false)
+    {
+        return None;
+    }
+    let message = runtime::stored_current_message(route).ok()?;
+    if message.badge() != caller_badge || message.info() != ((FSD_SERVICE_SOURCE_IRP_LABEL << 12) | 4)
+        || message.message_len() != Some(words.len())
+        || words.iter().enumerate().any(|(at, word)| message.word(at) != Some(*word))
+    {
+        return None;
+    }
+    Some(HostedCreateSourceProof { route, source, dispatch })
+}
+
+/// The registered ordinary CREATE can request retirement of only its own
+/// constructor name. The source ledger and allocation catalog independently
+/// validate the exact registered graph and physical name before recording it.
+unsafe fn active_hosted_create_name_owner(
+    ch: &crate::spawn_hosts::PumpChannel,
+    instance_index: usize,
+    inst: DriverInstance,
+    domain: HostedDomainIdentity,
+    address: u64,
+    caller_badge: u64,
+    reply: u64,
+) -> Option<hosted_device_allocations::CreateNameOwner> {
+    let active = (*core::ptr::addr_of!(ACTIVE_HOSTED_IRP_TRANSFERS)).as_ref()?.active()?;
+    let (file, create_domain) = active.file_create?;
+    if active.shared_va != ch.shared_va || active.source_instance != instance_index
+        || active.source_domain != Some(domain) || create_domain != domain
+        || !active.source_registered
+    {
+        return None;
+    }
+    let canonical_irp = active.transfer_id;
+    let origin = active.create_registration?;
+    let current = capture_create_source_call(ch, instance_index, inst, domain,
+        caller_badge, reply, [3, address, 0, 0])?;
+    if current != origin { return None; }
+    let manager = io_manager_mut();
+    let irp = manager.irp(IrpId(canonical_irp))?;
+    if irp.state != nt_io_manager::IrpState::Dispatched
+        || irp.origin_major != major::IRP_MJ_CREATE || irp.file_id != Some(file)
+        || irp.client_id != ClientId(IO_MANAGER_COMPONENT_ID)
+        || manager.file(file)?.client_id != ClientId(IO_MANAGER_COMPONENT_ID)
+    {
+        return None;
+    }
+    let file_address = manager.owned_hosted_file_address(domain, file).ok().flatten()?;
+    let identity = manager.hosted_file_identity_at(domain, file, file_address).ok().flatten()?;
+    Some(hosted_device_allocations::CreateNameOwner {
+        file_id: file.raw(), binding_generation: identity.binding_generation(),
+        file_address, canonical_irp,
+    })
 }
 
 /// Tag receive diagnostics only while the currently entered physical transport belongs to an
@@ -71423,7 +71511,7 @@ pub(crate) fn service_hosted_file(
     {
         return (STATUS_INVALID_PARAMETER, 0, 0, 0);
     }
-    let Some((_, instance)) = instance_for_pump_channel(ch, active_reply_cap) else {
+    let Some((instance_index, instance)) = instance_for_pump_channel(ch, active_reply_cap) else {
         return (STATUS_ACCESS_DENIED, 0, 0, 0);
     };
     let Some(domain) = instance_domain_identity(instance) else {
@@ -71494,8 +71582,19 @@ pub(crate) fn service_hosted_file(
         ) != Some(request_id) => {
             Err(nt_status::NtStatus::DEVICE_BUSY)
         }
-        2 => io_manager_mut()
-            .unbind_authenticated_hosted_file(domain, file, address, request_id)
+        2 => {
+            let reconciled = if hosted_device_allocations::has_pending_create_name_for_terminal(
+                Some(file_id), 0,
+            ) {
+                unsafe {
+                    hosted_source_irp_ledger::reconcile_file_create_name(
+                        instance_index, instance, file_id, address, request_id, None, true,
+                    )
+                }
+            } else { Ok(()) };
+            reconciled.and_then(|_| io_manager_mut()
+                .unbind_authenticated_hosted_file(domain, file, address, request_id))
+        }
             .and_then(|_| {
                 if !io_manager_mut()
                     .hosted_file_identity_at_address(domain, address)?
@@ -71519,25 +71618,35 @@ pub(crate) fn service_hosted_file(
             io_manager_mut()
                 .hosted_file_identity_at(domain, file, address)
                 .and_then(|identity| {
-                    let address_vacant = identity.is_none()
-                        && io_manager_mut()
-                            .hosted_file_identity_at_address(domain, address)?
-                            .is_none();
-                    if identity.is_some_and(|identity| {
-                        identity.binding_generation() != physical_generation
-                    }) || identity.is_none() && !address_vacant
+                    if let Some(identity) = identity {
+                        return (identity.binding_generation() == physical_generation)
+                            .then_some(physical_generation)
+                            .ok_or(nt_status::NtStatus::DEVICE_BUSY);
+                    }
+                    if io_manager_mut()
+                        .hosted_file_identity_at_address(domain, address)?
+                        .is_some()
                     {
                         return Err(nt_status::NtStatus::DEVICE_BUSY);
                     }
-                    Ok((identity, address_vacant))
-                })
-                .and_then(|(identity, address_vacant)| {
-                    if address_vacant && !hosted_device_allocations::mark_file_unbound_exact(
+                    // The canonical binding is gone. Its physical generation still owns
+                    // any deferred CREATE name until reconciliation succeeds.
+                    if hosted_device_allocations::has_pending_create_name_for_terminal(
+                        Some(file_id), 0,
+                    ) {
+                        unsafe {
+                            hosted_source_irp_ledger::reconcile_file_create_name(
+                                instance_index, instance, file_id, address,
+                                physical_generation, None, true,
+                            )?;
+                        }
+                    }
+                    if !hosted_device_allocations::mark_file_unbound_exact(
                         instance, file_id, address, physical_generation,
                     ) {
                         return Err(nt_status::NtStatus::DEVICE_BUSY);
                     }
-                    Ok(identity.map_or(0, |identity| identity.binding_generation()))
+                    Ok(0)
                 })
         }
         9 => unsafe {
@@ -72679,7 +72788,7 @@ pub(crate) unsafe fn service_hosted_irq_lane_pool_retirement(
     else {
         return STATUS_INVALID_HANDLE;
     };
-    hosted_source_irp_ledger::retire_allocation(instance_index, inst, domain, operation, address).0
+    hosted_source_irp_ledger::retire_allocation(instance_index, inst, domain, operation, address, None).0
 }
 
 pub(crate) unsafe fn service_hosted_irq_lane_mdl(

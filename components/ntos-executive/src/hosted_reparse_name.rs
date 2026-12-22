@@ -16,12 +16,14 @@ struct UnicodeString64 {
 
 const _: () = assert!(core::mem::size_of::<UnicodeString64>() == 16);
 
+/// Called under the catalog and pool locks. Use only unlocked pool accessors here.
 unsafe fn copy_live_name(
     instance: DriverInstance,
     file_object: u64,
+    adopted: Option<nt_io_manager::source_irp_auxiliary::SourcePoolAllocationIdentity>,
 ) -> Result<Vec<u16>, u32> {
-    let object = hosted_instance_pool_allocation_exec_if_live(
-        instance,
+    let object = hosted_pool_allocation_exec_va(
+        instance.exec_pool_va,
         file_object,
         WDM_X64_FILE_OBJECT_SIZE as u64,
     )
@@ -38,11 +40,16 @@ unsafe fn copy_live_name(
         || name.length > name.maximum_length
         || name.buffer == 0
         || name.buffer & 1 != 0
+        || adopted.is_some_and(|allocation| {
+            name.buffer != allocation.component_address
+                || u64::from(name.maximum_length) > allocation.capacity
+        })
+        || hosted_instance_pool_allocation_is_free_unlocked(instance, name.buffer) != Some(false)
     {
         return Err(STATUS_IO_REPARSE_DATA_INVALID);
     }
-    let buffer = hosted_instance_pool_allocation_exec_if_live(
-        instance,
+    let buffer = hosted_pool_allocation_exec_va(
+        instance.exec_pool_va,
         name.buffer,
         u64::from(name.length),
     )
@@ -89,7 +96,13 @@ pub(super) unsafe fn capture(file_id: u64, device_id: u64) -> Result<Vec<u16>, u
     let mut lease = io_manager_mut()
         .lease_hosted_file_identity(identity)
         .map_err(|status| status.raw() as u32)?;
-    let result = copy_live_name(instance, identity.address());
+    let result = hosted_device_allocations::with_reparse_file_storage(
+        instance,
+        file_id,
+        identity.address(),
+        identity.binding_generation(),
+        |object, adopted| copy_live_name(instance, object.component_address, adopted),
+    );
     io_manager_mut()
         .release_hosted_file_publication(&mut lease)
         .expect("reparse capture lost its exact File projection lease");

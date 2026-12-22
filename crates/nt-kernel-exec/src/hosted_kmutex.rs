@@ -87,6 +87,10 @@ impl HostedKmutexManager {
         self.rows.iter().any(|row| row.key == key && row.domain == domain)
     }
 
+    pub fn has_pool_registration(&self, domain: (u64, u64), pool: (u64, u64)) -> bool {
+        self.rows.iter().any(|row| row.domain == domain && row.pool == Some(pool))
+    }
+
     pub fn pool_free_admission(&self, domain: (u64, u64), pool: (u64, u64)) -> bool {
         self.rows.iter().filter(|row| row.domain == domain && row.pool == Some(pool))
             .all(|row| self.count(row.key) == Ok(1))
