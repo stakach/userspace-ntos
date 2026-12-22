@@ -102,6 +102,17 @@ impl FatPathLookup {
         })
     }
 
+    /// Value-only location of the selected directory cluster's FAT entry.
+    /// An observation cannot advance the lookup or authorize any sector read.
+    pub fn current_cluster_fat_location(&self) -> Option<(u32, u32)> {
+        if matches!(self.phase, Phase::Found | Phase::NotFound) {
+            return None;
+        }
+        let byte = self.cluster.checked_mul(4)?;
+        let sector = self.geometry.fat_start_sector.checked_add(byte / 512)?;
+        (sector < self.geometry.data_start_sector).then_some((self.cluster, sector))
+    }
+
     pub fn request(&self) -> Option<FatPathRequest> {
         let (sector, kind) = match self.phase {
             Phase::Directory => {
@@ -111,8 +122,8 @@ impl FatPathLookup {
                 (base.checked_add(self.sector_in_cluster)?, FatPathRequestKind::Directory)
             }
             Phase::Fat => {
-                let byte = self.cluster.checked_mul(4)?;
-                (self.geometry.fat_start_sector.checked_add(byte / 512)?, FatPathRequestKind::Fat)
+                let (_, sector) = self.current_cluster_fat_location()?;
+                (sector, FatPathRequestKind::Fat)
             }
             Phase::Found | Phase::NotFound => return None,
         };

@@ -41,6 +41,10 @@ pub(crate) struct CreateLookupAttribution {
     pub fat_cache_copies: u64,
     pub directory_physical_settlements: u64,
     pub fat_physical_settlements: u64,
+    /// Exact accepted cached FAT links to the numerically next directory cluster.
+    pub cached_contiguous_fat_links: u64,
+    /// Subset whose next cluster's FAT entry lies in the same supplied sector.
+    pub cached_contiguous_same_fat_sector_links: u64,
 }
 
 impl CreateLookupAttribution {
@@ -237,8 +241,38 @@ impl<P> CreateLookupQueue<P> {
             *counter = counter.saturating_add(1);
         }
         let result = match sector {
-            Ok(bytes) => entry.lookup.as_mut().ok_or(CreateLookupError::WrongClaim)?
-                .feed(claim.request, bytes).map_err(MountedSectorError::Fat),
+            Ok(bytes) => {
+                let lookup = entry.lookup.as_mut().ok_or(CreateLookupError::WrongClaim)?;
+                let before = if matches!(source, CompletionSource::Cached)
+                    && claim.request.kind == FatPathRequestKind::Fat
+                {
+                    lookup.current_cluster_fat_location()
+                } else {
+                    None
+                };
+                let result = lookup.feed(claim.request, bytes).map_err(MountedSectorError::Fat);
+                // Only an accepted valid link changes the selected cluster. EOC,
+                // corruption, physical/unattributed input and claims that never
+                // entered this function contribute no cached-contiguity evidence.
+                let contiguous = before.and_then(|(cluster, sector)| {
+                    if !matches!(result, Ok(FatPathProgress::Pending))
+                        || sector != claim.request.sector
+                    {
+                        return None;
+                    }
+                    let (next, next_sector) = lookup.current_cluster_fat_location()?;
+                    (cluster.checked_add(1) == Some(next)).then_some(sector == next_sector)
+                });
+                if let Some(same_sector) = contiguous {
+                    entry.attribution.cached_contiguous_fat_links =
+                        entry.attribution.cached_contiguous_fat_links.saturating_add(1);
+                    if same_sector {
+                        entry.attribution.cached_contiguous_same_fat_sector_links =
+                            entry.attribution.cached_contiguous_same_fat_sector_links.saturating_add(1);
+                    }
+                }
+                result
+            }
             Err(error) => Err(error),
         };
         entry.claimed = None;
@@ -528,6 +562,7 @@ mod tests {
             assert_eq!((attribution.copied_cache_completions(), attribution.physical_settlements()), (1, 2));
             assert_eq!(attribution, if cached_fat {
                 CreateLookupAttribution { fat_cache_copies: 1, directory_physical_settlements: 2,
+                    cached_contiguous_fat_links: 1, cached_contiguous_same_fat_sector_links: 1,
                     ..CreateLookupAttribution::default() }
             } else {
                 CreateLookupAttribution { directory_cache_copies: 1,
@@ -655,6 +690,10 @@ mod tests {
         }
         assert_ne!(contiguous, fragmented,
             "accepted cached FAT link to an adjacent cluster permits only measured contiguity");
+        assert_eq!((contiguous.cached_contiguous_fat_links,
+            contiguous.cached_contiguous_same_fat_sector_links), (1, 1));
+        assert_eq!((fragmented.cached_contiguous_fat_links,
+            fragmented.cached_contiguous_same_fat_sector_links), (0, 0));
     }
 
     #[test]
@@ -666,6 +705,10 @@ mod tests {
         }
         assert_ne!(same, crossing,
             "adjacent clusters do not imply the next FAT entry lies in the same cached sector");
+        assert_eq!((same.cached_contiguous_fat_links,
+            same.cached_contiguous_same_fat_sector_links), (1, 1));
+        assert_eq!((crossing.cached_contiguous_fat_links,
+            crossing.cached_contiguous_same_fat_sector_links), (1, 0));
     }
 
     #[test]

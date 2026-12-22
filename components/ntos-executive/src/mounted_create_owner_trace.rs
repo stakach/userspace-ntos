@@ -111,6 +111,10 @@ pub(crate) fn lookup_progress(
         if index != 0 { crate::print_str(b"/"); }
         crate::print_u64(value);
     }
+    crate::print_str(b" cached-contiguous-fat-links/same-fat-sector=");
+    crate::print_u64(attribution.cached_contiguous_fat_links);
+    crate::print_str(b"/");
+    crate::print_u64(attribution.cached_contiguous_same_fat_sector_links);
     crate::print_str(b" terminal=");
     crate::print_u64(u64::from(terminal));
     crate::print_str(b"\n");
