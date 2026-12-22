@@ -132,6 +132,11 @@ mod win32k_subsystem {
 }
 mod service_sec_image { pub fn provider_wait_select_ready(_: &mut Vec<()>) {} }
 static PRIMARY_BANK: AtomicU64=AtomicU64::new(0); static WORKER_BANK: AtomicU64=AtomicU64::new(0);
+// 0 ordinary class/primary fixture; 1 enrolled SystemThread; 2 foreign
+// non-worker physical kind sharing the same transport geometry.
+static SOURCE_KIND:AtomicU64=AtomicU64::new(0);
+static SYSTEM_HANDLE:AtomicU64=AtomicU64::new(17);
+static SYSTEM_ENROLLED_ROUTE:AtomicU64=AtomicU64::new(81);
 static LIVE_GENERATION: AtomicU64=AtomicU64::new(1); static LIVE_ROUTE: AtomicU64=AtomicU64::new(81);
 static LIVE_DISPATCH: AtomicU64=AtomicU64::new(82); static LIVE_REPLY: AtomicU64=AtomicU64::new(83);
 static WAKE: AtomicBool=AtomicBool::new(false);
@@ -151,7 +156,8 @@ mod hosted_class_irp_lane {
         (shared == WORKER_BANK.load(Ordering::Relaxed)).then_some((0, live()))
     }
     pub unsafe fn matches_channel(index: usize, inst: DriverInstance, ch: &PumpChannel) -> bool {
-        index == 0 && inst.domain == ch.physical_domain.unwrap() && ch.shared_va == WORKER_BANK.load(Ordering::Relaxed)
+        SOURCE_KIND.load(Ordering::Relaxed)==0
+            && index == 0 && inst.domain == ch.physical_domain.unwrap() && ch.shared_va == WORKER_BANK.load(Ordering::Relaxed)
             && ch.ingress_route == Some(LIVE_ROUTE.load(Ordering::Relaxed)) && ch.tcb == 99 && ch.pml4 == inst.pml4 && ch.fault_ep == inst.fault_ep
     }
 }
@@ -165,13 +171,40 @@ mod hosted_provider_export_lane {
     pub unsafe fn instance_for_shared(_: u64) -> Option<(usize, DriverInstance)> { None }
     pub unsafe fn matches_channel(_: usize, _: DriverInstance, _: &PumpChannel) -> bool { false }
 }
+mod hosted_ingress_sources {
+    use super::*;
+    // Controlled published enrollment lookup: exact instance, handle and live
+    // route are independently selected by the production terminal helper.
+    pub fn system_thread_route(instance:usize,handle:u64)->Option<u64>{
+        let route=SYSTEM_ENROLLED_ROUTE.load(Ordering::Relaxed);
+        (instance==0 && handle==17 && route!=0).then_some(route)
+    }
+}
 pub mod runtime {
     use super::*;
+    #[derive(Clone,Copy)] pub enum PhysicalSourceKind { SystemThread{handle:u64}, DispatchWorker }
+    #[derive(Clone,Copy,PartialEq,Eq)] pub enum PhysicalDomain { Hosted(Domain) }
+    #[derive(Clone,Copy)] pub struct PhysicalSource { pub kind:PhysicalSourceKind,pub tcb:u64,pub pml4:u64,pub domain:PhysicalDomain }
+    pub unsafe fn physical_source(route:u64)->Result<PhysicalSource,()>{
+        if route!=LIVE_ROUTE.load(Ordering::Relaxed){return Err(());}
+        Ok(PhysicalSource{
+            kind:if SOURCE_KIND.load(Ordering::Relaxed)==1{
+                PhysicalSourceKind::SystemThread{handle:SYSTEM_HANDLE.load(Ordering::Relaxed)}
+            }else{PhysicalSourceKind::DispatchWorker},
+            tcb:99,pml4:live().pml4,domain:PhysicalDomain::Hosted(live().domain),
+        })
+    }
     pub unsafe fn channel_route(ch: &PumpChannel) -> Result<Option<u64>, ()> {
         if ch.ingress_route == Some(LIVE_ROUTE.load(Ordering::Relaxed)) && ch.physical_domain == Some(live().domain)
             && ch.pml4 == live().pml4 && ch.fault_ep == live().fault_ep
-            && ((ch.tcb == 99 && ch.shared_va == WORKER_BANK.load(Ordering::Relaxed))
-                || (ch.tcb == 73 && ch.shared_va == PRIMARY_BANK.load(Ordering::Relaxed)))
+            && if SOURCE_KIND.load(Ordering::Relaxed)!=0 {
+                // The actual channel_route authenticates the physical source
+                // but not shared bank VA. The terminal adapter owns that check.
+                ch.tcb==99
+            } else {
+                (ch.tcb == 99 && ch.shared_va == WORKER_BANK.load(Ordering::Relaxed))
+                    || (ch.tcb == 73 && ch.shared_va == PRIMARY_BANK.load(Ordering::Relaxed))
+            }
         { Ok(ch.ingress_route) } else { Err(()) }
     }
     pub unsafe fn dispatch(_: u64) -> Result<u64, ()> { Ok(LIVE_DISPATCH.load(Ordering::Relaxed)) }
@@ -260,6 +293,99 @@ fn make_transport(channel: PumpChannel) -> Transport {
     unsafe { assert!(!read.terminal(&mut handler,0,2)); }
     assert_eq!(u32::from_ne_bytes(read_packet[24..28].try_into().unwrap()), 0);
     assert!(!handler.file_completion.signaled && !read.reply_entered && !WAKE.load(Ordering::Relaxed));
+}
+struct SystemMode;
+impl Drop for SystemMode {
+    fn drop(&mut self){
+        SOURCE_KIND.store(0,Ordering::Relaxed);
+        SYSTEM_HANDLE.store(17,Ordering::Relaxed);SYSTEM_ENROLLED_ROUTE.store(81,Ordering::Relaxed);
+        LIVE_GENERATION.store(1,Ordering::Relaxed);LIVE_ROUTE.store(81,Ordering::Relaxed);
+        LIVE_DISPATCH.store(82,Ordering::Relaxed);LIVE_REPLY.store(83,Ordering::Relaxed);
+    }
+}
+fn system_mode()->SystemMode{
+    PRIMARY_BANK.store(100,Ordering::Relaxed);WORKER_BANK.store(200,Ordering::Relaxed);
+    LIVE_GENERATION.store(1,Ordering::Relaxed);LIVE_ROUTE.store(81,Ordering::Relaxed);
+    LIVE_DISPATCH.store(82,Ordering::Relaxed);LIVE_REPLY.store(83,Ordering::Relaxed);
+    SOURCE_KIND.store(1,Ordering::Relaxed);
+    SYSTEM_HANDLE.store(17,Ordering::Relaxed);SYSTEM_ENROLLED_ROUTE.store(81,Ordering::Relaxed);
+    SystemMode
+}
+fn check_system_fsctl(channel:PumpChannel,expected:bool){
+    let mut packet=[0u8;64];
+    let mut control=ControlWork { terminal:Some((0,2)),domain:make_transport(channel),channel,
+        instance:live(),component_packet:packet.as_mut_ptr() as u64,packet_length:packet.len() as u64,
+        file:File{id:17},input:vec![],output:vec![9,8],copied:2,reply_entered:false,
+        route:81,dispatch:82,reply:83,token:84 };
+    let mut handler=Handler { file_completion:Completion{signaled:false} };
+    WAKE.store(false,Ordering::Relaxed);
+    unsafe{assert!(!control.terminal(&mut handler));}
+    assert_eq!(u32::from_ne_bytes(packet[12..16].try_into().unwrap()),u32::from(expected));
+    assert_eq!(&packet[32..34],if expected{&[9,8]}else{&[0,0]});
+    assert_eq!(handler.file_completion.signaled,expected);
+    assert_eq!(control.reply_entered,expected);
+    assert_eq!(WAKE.load(Ordering::Relaxed),expected);
+}
+#[test] fn enrolled_system_thread_fsctl_terminal_in_shared_primary_bank_publishes(){
+    let _mode=system_mode();
+    check_system_fsctl(make_channel(100),true);
+}
+#[test] fn enrolled_system_thread_write_terminal_in_shared_primary_bank_publishes(){
+    let _mode=system_mode();
+    WAKE.store(false,Ordering::Relaxed);
+    let mut packet=[0u8;32];let mut work=make_work(&mut packet,100);
+    let mut handler=Handler{file_completion:Completion{signaled:false}};
+    unsafe{assert!(!work.terminal(&mut handler));}
+    assert_eq!(u32::from_ne_bytes(packet[0..4].try_into().unwrap()),1);
+    assert!(handler.file_completion.signaled && work.reply_entered && WAKE.load(Ordering::Relaxed));
+}
+#[test] fn enrolled_system_thread_read_terminal_in_shared_primary_bank_publishes(){
+    let _mode=system_mode();
+    let channel=make_channel(100);
+    let mut packet=[0u8;64];
+    let mut read=ReadWork{source:PacketSource::Fsd{instance:live(),domain:make_transport(channel),channel},
+        packet:packet.as_mut_ptr() as u64,packet_length:packet.len() as u64,file:File{id:17},
+        output:vec![1,2],operation:Operation::Read,delivery_required:false,reply_entered:false,
+        terminal_prepared:false,retry_100ns:0,uncertain:false,route:81,dispatch:82,reply:83,token:84};
+    let mut handler=Handler{file_completion:Completion{signaled:false}};
+    WAKE.store(false,Ordering::Relaxed);
+    unsafe{assert!(!read.terminal(&mut handler,0,2));}
+    assert_eq!(u32::from_ne_bytes(packet[24..28].try_into().unwrap()),1);
+    assert_eq!(&packet[40..42],&[1,2]);
+    assert!(handler.file_completion.signaled && read.reply_entered && WAKE.load(Ordering::Relaxed));
+}
+#[test] fn system_thread_terminal_rejects_wrong_bank_source_and_enrollment(){
+    let _mode=system_mode();
+    check_system_fsctl(make_channel(200),false);
+    check_system_fsctl(make_channel(201),false);
+    SYSTEM_ENROLLED_ROUTE.store(0,Ordering::Relaxed);
+    check_system_fsctl(make_channel(100),false);
+    SYSTEM_ENROLLED_ROUTE.store(91,Ordering::Relaxed);
+    check_system_fsctl(make_channel(100),false);
+    SYSTEM_ENROLLED_ROUTE.store(81,Ordering::Relaxed);
+    SYSTEM_HANDLE.store(18,Ordering::Relaxed);
+    check_system_fsctl(make_channel(100),false);
+    SYSTEM_HANDLE.store(17,Ordering::Relaxed);
+    SOURCE_KIND.store(2,Ordering::Relaxed);
+    check_system_fsctl(make_channel(100),false);
+}
+#[test] fn system_thread_terminal_rejects_stale_physical_and_call_identity(){
+    let _mode=system_mode();
+    let channel=make_channel(100);
+    for tcb in [73,100] {
+        let mut wrong=channel;wrong.tcb=tcb;check_system_fsctl(wrong,false);
+    }
+    LIVE_GENERATION.store(2,Ordering::Relaxed);
+    check_system_fsctl(channel,false);
+    LIVE_GENERATION.store(1,Ordering::Relaxed);
+    LIVE_ROUTE.store(91,Ordering::Relaxed);
+    check_system_fsctl(channel,false);
+    LIVE_ROUTE.store(81,Ordering::Relaxed);
+    LIVE_DISPATCH.store(93,Ordering::Relaxed);
+    check_system_fsctl(channel,false);
+    LIVE_DISPATCH.store(82,Ordering::Relaxed);
+    LIVE_REPLY.store(94,Ordering::Relaxed);
+    check_system_fsctl(channel,false);
 }
 #[test] fn win32k_terminal_busy_retains_prepared_bytes_without_reply_or_reencoding() {
     let mut read = ReadWork {
