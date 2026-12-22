@@ -91,9 +91,10 @@ pub(crate) fn note_boot_progress(progress: BootProgress) {
         progress,
         crate::explorer_chrome_runtime_milestones_reached(),
     ) {
-        crate::print_str(
-            b"[quiesce] Explorer runtime paint milestones complete; boot-progress epoch sealed\n",
-        );
+        let at_100ns = crate::monotonic_time_100ns();
+        crate::serial_records::print_exact_line(format_args!(
+            "[quiesce] Explorer runtime paint milestones complete; boot-progress epoch sealed at_100ns={at_100ns}",
+        ));
         crate::driver_launch::print_connect_dispatch_census();
     }
 }

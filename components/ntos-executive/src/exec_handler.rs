@@ -2121,6 +2121,17 @@ fn trace_named_event_object(
             });
             print_str(b" signaled=");
             print_u64(signaled as u64);
+            // Timestamp just the successful SCM start signal already represented
+            // by this bounded exact event receipt, using existing captured names.
+            if op == b"set" && status == 0 && handle != 0 && existed && signaled
+                && matches!(kind, EventKind::Notification)
+                && requested_path == b"svcctrlstartevent_a3752dx"
+                && root_path.get(..root_len) == Some(&b"\\BaseNamedObjects"[..])
+                && full.get(..full_len) == Some(&b"\\BaseNamedObjects\\svcctrlstartevent_a3752dx"[..])
+            {
+                print_str(b" at_100ns=");
+                print_u64(crate::monotonic_time_100ns());
+            }
         }
     }
     print_str(b"\n");
