@@ -54,8 +54,7 @@ fn a_parked_add_device_arms_only_from_the_registry() {
         1, "one exit");
     assert!(body_of(PARKED, "unsafe fn wake_epochs(")
         .contains("local_child: nt_driver_start::local_child_identity(local_child_inputs())"));
-    let parked = RECEIVE_ARM.split_once("ReceiveArm::Parked(due_owners) => {")
-        .expect("parked arm").1;
+    let parked = body_of(RECEIVE_ARM,"pub(super) unsafe fn arm_root_receive(");
     assert!(parked.contains("root_polled_owners(handler, now,"));
     assert!(parked.contains("due_owners.select_with_publications("));
 }

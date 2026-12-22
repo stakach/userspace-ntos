@@ -30,6 +30,7 @@ use parked_turns::{
     ensure_queued_callback_root_turn, queued_callback_notification_owner,
     prepare_parked_add_device_receive,
     prepare_parked_queued_callback_receive, prepare_parked_retained_receive,
+    prepare_parked_file_entry_receive,
     queued_callback_turn_can_park, queued_callback_turn_wait,
     note_queued_callback_turn_admission, release_root_add_device_turn,
     settle_parked_queued_callback_turn, take_deferred_start_wake, ParkedTurns,
@@ -16553,6 +16554,26 @@ unsafe fn service_parked_queued_callback_notification(
     let _ = driver_launch::drain_pending_hosted_irqs();
     if badge_has_delay_timer(badge) {
         ack_parked_queued_callback_timer(badge)?;
+    }
+    Ok(())
+}
+
+/// Only the File-owned receipt can consume this notification. There is no
+/// callback credit, provider redrive or ordinary timer fanout here.
+unsafe fn service_parked_file_entry_notification(
+    current: &mut ParkedTurns, badge: u64, rescan: bool,
+) -> Result<Option<bool>, nt_status::NtStatus> {
+    current.consume_file_entry_receive_event(badge, rescan)
+}
+
+unsafe fn ack_parked_file_entry_notification(badge: u64) -> Result<(), nt_status::NtStatus> {
+    let _ = driver_launch::latch_hosted_irq_badge(badge);
+    let _ = driver_launch::drain_pending_hosted_irqs();
+    if badge_has_delay_timer(badge) {
+        let _delivery = TIMER_DELIVERY_GATE.try_enter().ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
+        LAST_REARM_AUTHORITY.invalidate();
+        TIMER_TICKS_SEEN.fetch_add(1, Ordering::Relaxed);
+        delay_timer_ack_irq()?;
     }
     Ok(())
 }

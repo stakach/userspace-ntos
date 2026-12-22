@@ -138,17 +138,18 @@ mod tests {
     fn current_high_timer_source_ids_remain_distinct_from_the_overflow_bucket() {
         // Native DELAY_TIMER_SOURCE_* values above 28 in executive main.rs:
         // restore/abort, IRQ, section/MAP/image work, queued work, captures and
-        // kernel-resumed-source 70 and SYSTEM WAL batch 71. Unassigned IDs 34 and 45 are omitted.
+        // kernel-resumed-source 70, SYSTEM WAL batch 71, autonomous owners 72–73,
+        // and the two provider wait owners 74–75. Unassigned IDs 34 and 45 are omitted.
         let sources = [
             29, 30, 31, 32, 33, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44,
             46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61,
-            62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+            62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75,
         ];
         let mut census = TimerDeadlineCensus::new();
         for source in sources {
             census.observe(Some((100, source)), 100 + source, source);
         }
-        census.observe(Some((90, 72)), 100, 1);
+        census.observe(Some((90, 76)), 100, 1);
         census.observe(Some((80, u64::MAX)), 100, 2);
         for source in sources {
             let sample = census.sample(Some(source));

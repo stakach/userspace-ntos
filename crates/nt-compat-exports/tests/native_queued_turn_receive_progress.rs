@@ -127,6 +127,7 @@ unsafe fn prepare_parked_file_entry_receive(_: &mut ParkedTurns, _: &ExecNtHandl
 
 struct ParkedTurns;
 impl ParkedTurns {
+    fn file_entry_receive_pending(&self)->bool { false }
     /// The wake record (#382 step D) is not under test: a parked receive may block.
     unsafe fn receive_blocks(&mut self) -> bool { true }
     unsafe fn observe_park(&mut self) { effect("observe-park"); }

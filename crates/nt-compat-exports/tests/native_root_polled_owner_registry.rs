@@ -103,8 +103,7 @@ fn every_receive_arms_through_the_one_function() {
             "{prepare}");
     }
     // Every parked receive arms the whole registry; the idle receive selects from it too.
-    let parked = RECEIVE_ARM.split_once("ReceiveArm::Parked(due_owners) => {")
-        .expect("parked arm").1;
+    let parked = body_of(RECEIVE_ARM,"pub(super) unsafe fn arm_root_receive(");
     assert!(parked.contains("root_polled_owners(handler, now,"));
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
     let preparation = body_of(receive, "unsafe fn prepare_receive(");

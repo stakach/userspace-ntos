@@ -215,7 +215,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 27 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 28 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -338,6 +338,14 @@ unsafe fn delay_timer_program(deadline: u64, source: u64) -> bool {
 
 pub mod driver_launch {
     use super::*;
+    #[derive(Clone,Copy,Debug,Eq,PartialEq)]
+    pub struct GenericFileEntryWaitSelector(pub u64);
+    #[derive(Clone,Copy,Eq,PartialEq)]
+    pub enum GenericFileEntryReceiveScope { Absent, Exact(GenericFileEntryWaitSelector), Fenced }
+    pub static FILE_ENTRY_SCOPE:Mutex<GenericFileEntryReceiveScope>=Mutex::new(GenericFileEntryReceiveScope::Absent);
+    pub unsafe fn generic_file_entry_receive_scope()->GenericFileEntryReceiveScope {
+        *FILE_ENTRY_SCOPE.lock().unwrap()
+    }
     pub fn system_wal_batch_timer_publication(now: u64) -> Option<u64> {
         BATCH_WAKE.next_deadline(BATCH_AVAILABLE.load(Ordering::Relaxed))
             .filter(|&deadline| deadline <= now)
@@ -463,6 +471,10 @@ pub mod executor {
     pub fn member_release_epoch() -> u64 { MEMBER_RELEASES.load(Ordering::Relaxed) }
 }
 
+mod nt_status { #[derive(Clone,Copy)]pub struct NtStatus; impl NtStatus {pub const DEVICE_BUSY:Self=Self;} }
+fn badge_has_delay_timer(badge:u64)->bool {badge&1!=0}
+fn hosted_irq_lines_from_badge(badge:u64)->u64 {badge&2}
+unsafe fn ack_parked_file_entry_notification(_:u64)->Result<(),nt_status::NtStatus> {log("file-ack");Ok(())}
 fn print_str(bytes: &[u8]) { log(format!("print:{}", std::str::from_utf8(bytes).unwrap())); }
 fn print_u64(value: u64) { log(format!("print:{value}")); }
 
@@ -514,6 +526,7 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     *driver_launch::REFRESHED.lock().unwrap() = None;
     *driver_launch::ZW_TIMER.lock().unwrap() = None;
     *driver_launch::FILE_ENTRY_TIMER.lock().unwrap() = None;
+    *driver_launch::FILE_ENTRY_SCOPE.lock().unwrap()=driver_launch::GenericFileEntryReceiveScope::Absent;
     driver_launch::RETIRED.lock().unwrap().clear();
     driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
     OWNERS.lock().unwrap().clear();
@@ -1139,6 +1152,25 @@ fn same_timestamp_file_token_changes_independently_of_queue_and_wal() {
             "removing the File owner leaves the independent callback candidate");
     }
 }
+/// A genuine retained File scope still arms isolated after the send-only
+/// deadline disappears. It must not expose an unrelated ordinary Zw timer.
+#[test]
+fn exact_file_entry_receipt_keeps_parked_scope_after_ack() {
+    let _guard=begin();
+    let mut p=parked();
+    unsafe {
+        let selector=driver_launch::GenericFileEntryWaitSelector(25);
+        *driver_launch::FILE_ENTRY_SCOPE.lock().unwrap()=driver_launch::GenericFileEntryReceiveScope::Exact(selector);
+        *driver_launch::FILE_ENTRY_TIMER.lock().unwrap()=None;
+        *OWNERS.lock().unwrap()=vec![(Some(900),DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT),
+            (Some(6000),DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN)];
+        assert_eq!(prepare_parked_file_entry_receive(&mut p,&ExecNtHandler),Some(true));
+        assert_eq!(take_effect_log(),vec!["program:42:6000".to_owned()]);
+        assert!(p.file_entry_receive_pending());
+        assert_eq!(prepare_parked_file_entry_receive(&mut p,&ExecNtHandler),Some(false));
+    }
+}
+
 /// #831 (KVM 49946953218 boot 2): one callback claim moved from Reply 81990 to
 /// 81998 while its member remained parked on a root-owned service wait. The
 /// retained receive must follow that same claim before the next timer arrival;

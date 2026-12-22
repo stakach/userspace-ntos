@@ -119,7 +119,7 @@ fn registry_reports_wake_only_the_ordinary_handler_receive() {
     // Receive before redrive. The existing physical queued-work poll, not an NB spin,
     // is the report's ordinary service demand.
     assert!(RECEIVE.contains("ReceiveOutcome::Empty => ControlFlow::Break(Turn::Rescan)"));
-    assert!(MAINTAIN.contains("let mut root_event_consumed = rescan;"));
+    assert!(MAINTAIN.contains("let mut root_event_consumed = rescan || file_entry_event == Some(true);"));
     assert!(FLOW.contains("!crate::registry_mutation_work::committed_reports_pending()"));
     assert!(FLOW.contains("crate::registry_mutation_work::pending_count() == 0"));
 }

@@ -82,6 +82,7 @@ static TIMER_DELIVERY_GATE:gate::TimerDeliveryGate=gate::TimerDeliveryGate::new(
 static LAST_REARM_AUTHORITY:PitOneShotAuthority=PitOneShotAuthority::new();
 static TIMER_TICKS_SEEN:AtomicU64=AtomicU64::new(0);
 static ACK_FAIL:AtomicBool=AtomicBool::new(false);
+static CHANGE_ON_IRQ:AtomicBool=AtomicBool::new(false);
 const DELAY_TIMER_BADGE:u64=TIMER_BADGE;
 const HOSTED_IRQ_EVENT_BADGE:u64=IRQ_BADGE;
 const HOSTED_IRQ_EVENT_BADGE_MASK:u64=IRQ_BADGE-1;
@@ -100,18 +101,26 @@ enum GenericFileEntryReceiveScope{Absent,Exact(GenericFileEntryWaitSelector),Fen
 static SCOPE:std::sync::Mutex<GenericFileEntryReceiveScope>=std::sync::Mutex::new(GenericFileEntryReceiveScope::Absent);
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]
 enum FileEntryReceiveState{Armed(GenericFileEntryWaitSelector),Fenced(GenericFileEntryWaitSelector)}
-struct ParkedTurns{file_entry_receive:Option<FileEntryReceiveState>}
+struct ParkedTurns{file_entry_receive:Option<FileEntryReceiveState>,add_device:Option<()>,queued_callbacks:Vec<()>}
 mod nt_status{
     #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub struct NtStatus(pub u32);
     impl NtStatus{pub const DEVICE_BUSY:Self=Self(1);}
 }
 mod driver_launch{
     use super::*;
+    pub(super) use super::GenericFileEntryReceiveScope;
     pub unsafe fn generic_file_entry_receive_scope()->GenericFileEntryReceiveScope{
         EVENTS.lock().unwrap().push("scope");*SCOPE.lock().unwrap()
     }
     pub fn latch_hosted_irq_badge(_:u64)->u64{EVENTS.lock().unwrap().push("latch");0}
-    pub fn drain_pending_hosted_irqs()->u64{EVENTS.lock().unwrap().push("irq");0}
+    pub fn drain_pending_hosted_irqs()->u64{
+        EVENTS.lock().unwrap().push("irq");
+        if CHANGE_ON_IRQ.load(Ordering::Relaxed){
+            *SCOPE.lock().unwrap()=GenericFileEntryReceiveScope::Exact(
+                GenericFileEntryWaitSelector{token:EXACT.token+1,..EXACT});
+        }
+        0
+    }
 }
 fn delay_timer_ack_irq()->Result<(),nt_status::NtStatus>{
     assert!(TIMER_DELIVERY_GATE.is_active());
@@ -121,9 +130,10 @@ fn delay_timer_ack_irq()->Result<(),nt_status::NtStatus>{
 }
 fn init()->ParkedTurns{
     LAST_REARM_AUTHORITY.publish(1500);TIMER_TICKS_SEEN.store(0,Ordering::Relaxed);
-    ACK_FAIL.store(false,Ordering::Relaxed);EVENTS.lock().unwrap().clear();
+    ACK_FAIL.store(false,Ordering::Relaxed);CHANGE_ON_IRQ.store(false,Ordering::Relaxed);
+    EVENTS.lock().unwrap().clear();
     *SCOPE.lock().unwrap()=GenericFileEntryReceiveScope::Exact(EXACT);
-    ParkedTurns{file_entry_receive:Some(FileEntryReceiveState::Armed(EXACT))}
+    ParkedTurns{file_entry_receive:Some(FileEntryReceiveState::Armed(EXACT)),add_device:None,queued_callbacks:Vec::new()}
 }
 fn events()->Vec<&'static str>{EVENTS.lock().unwrap().clone()}
 "#;
@@ -132,11 +142,11 @@ const CASES:&str=r#"
 fn only_the_exact_receipt_consumes_one_notification(){unsafe{
     let mut turn=init();
     assert_eq!(service_parked_file_entry_notification(&mut turn,TIMER_BADGE|IRQ_BADGE|1,false),Ok(Some(true)));
-    assert_eq!(events(),vec!["scope","latch","irq","ack"]);
+    assert_eq!(events(),vec!["scope","latch","irq","ack","scope"]);
     assert_eq!(turn.file_entry_receive,None);
     assert_eq!(TIMER_TICKS_SEEN.load(Ordering::Relaxed),1);
     assert_eq!(service_parked_file_entry_notification(&mut turn,TIMER_BADGE,false),Ok(None));
-    assert_eq!(events(),vec!["scope","latch","irq","ack"],"the consumed receipt cannot ACK twice");
+    assert_eq!(events(),vec!["scope","latch","irq","ack","scope"],"the consumed receipt cannot ACK twice");
 }}
 #[test]
 fn exact_retained_call_or_rescan_has_no_notification_effect(){unsafe{
@@ -190,10 +200,20 @@ fn refused_physical_ack_retains_fence_and_never_reissues(){unsafe{
 fn irq_only_receipt_keeps_timer_authority(){unsafe{
     let mut turn=init();
     assert_eq!(service_parked_file_entry_notification(&mut turn,IRQ_BADGE|1,false),Ok(Some(true)));
-    assert_eq!(events(),vec!["scope","latch","irq"]);
+    assert_eq!(events(),vec!["scope","latch","irq","scope"]);
     assert!(LAST_REARM_AUTHORITY.is_armed());
     assert_eq!(TIMER_TICKS_SEEN.load(Ordering::Relaxed),0);
     assert_eq!(turn.file_entry_receive,None);
+}}
+#[test]
+fn owner_changed_during_irq_keeps_consumed_notification_fenced(){unsafe{
+    let mut turn=init();CHANGE_ON_IRQ.store(true,Ordering::Relaxed);
+    assert!(service_parked_file_entry_notification(&mut turn,TIMER_BADGE|IRQ_BADGE|1,false).is_err());
+    assert_eq!(events(),vec!["scope","latch","irq","ack","scope"]);
+    assert_eq!(turn.file_entry_receive,Some(FileEntryReceiveState::Fenced(EXACT)));
+    assert!(service_parked_file_entry_notification(&mut turn,TIMER_BADGE,false).is_err());
+    assert_eq!(events(),vec!["scope","latch","irq","ack","scope"]);
+    assert_eq!(TIMER_TICKS_SEEN.load(Ordering::Relaxed),1);
 }}
 #[test]
 fn no_receipt_never_borrows_an_unrelated_event(){unsafe{
