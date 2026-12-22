@@ -193,6 +193,25 @@ impl ExecNtHandler {
             return self.base_key_stats_exact(target);
         }
         let mut stats = RegistryKeyStats::default();
+        if let Some(index) = overlay_key_idx(target) {
+            let path = self.overlay.path(index).ok_or(STATUS_INVALID_HANDLE)?;
+            // A literal overlay root uses the old path-based enumeration. The native
+            // virtual roots and all non-overlay authorities retain their existing behavior.
+            if path != "\\" {
+                for (name, class) in self.overlay.direct_subkey_metadata(index)
+                    .ok_or(STATUS_INVALID_HANDLE)?
+                {
+                    stats.add_subkey(utf16le_byte_len(name),
+                        class.map(utf16le_byte_len).unwrap_or(0));
+                }
+                for (name, data_len) in self.overlay.value_metadata(index)
+                    .ok_or(STATUS_INVALID_HANDLE)?
+                {
+                    stats.add_value(utf16le_byte_len(name), data_len);
+                }
+                return Ok(stats);
+            }
+        }
         for index in 0.. {
             let Some(child) = self.registry_subkey_by_index(target, index, false)? else {
                 break;
