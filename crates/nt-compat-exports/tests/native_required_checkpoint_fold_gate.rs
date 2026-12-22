@@ -56,26 +56,11 @@ fn actual_checkpoint_boundary_and_native_clean_reserve_do_not_chase_anchored_wal
     fixture.push_str("\n}\nmod system_wal_fold { use super::*;\n");
     fixture.push_str(FOLD_SUPPORT);
     append_item(&mut fixture, FOLD, "pub(crate) fn pre_capacity_fold_retry_deadline(");
-    // Before the fix these two predicates are absent and unused. After it, compile the
-    // actual retained-owner observations against explicit slot states rather than a
-    // guessed bool. An accidental call to the fallback is a fixture failure.
-    let retained = "pub(crate) fn system_wal_fold_owner_retained(";
-    if FOLD.contains(retained) {
-        append_item(&mut fixture, FOLD, retained);
-    } else {
-        fixture.push_str("pub(crate) fn system_wal_fold_owner_retained() -> bool { panic!(\"retained owner selector absent\") }\n");
-    }
+    // Compile the actual retained-owner observations against explicit slot states.
+    append_item(&mut fixture, FOLD, "pub(crate) fn system_wal_fold_owner_retained(");
     fixture.push_str("mod native { use super::*;\n");
     fixture.push_str(NATIVE_FOLD_SUPPORT);
-    let native_retained = "fn owner_retained(";
-    if NATIVE_FOLD.contains(native_retained) {
-        // Include the original visibility/unsafe qualifiers before `fn`.
-        let start = NATIVE_FOLD.find(native_retained).unwrap();
-        let line = NATIVE_FOLD[..start].rfind('\n').map_or(0, |offset| offset + 1);
-        append_item(&mut fixture, &NATIVE_FOLD[line..], "pub");
-    } else {
-        fixture.push_str("pub(super) unsafe fn owner_retained() -> bool { panic!(\"native retained owner selector absent\") }\n");
-    }
+    append_item(&mut fixture, NATIVE_FOLD, "pub(super) unsafe fn owner_retained(");
     fixture.push_str("\n}\n}\n}\n");
     fixture.push_str(CASES);
     let directory = std::env::temp_dir().join(format!("nt-required-fold-gate-{}-{}",
