@@ -14,6 +14,7 @@ fn early_ps_close_uses_bootstrap_owner_only_until_live_handoff() {
 const HARNESS: &str = r#"
 use std::sync::atomic::{AtomicBool,AtomicU64,Ordering};
 const STATUS_SUCCESS:i32=0;
+const STATUS_DEVICE_NOT_READY:i32=0xc00000a3u32 as i32;
 const STATUS_INVALID_HANDLE:i32=-2;
 static LIVE:AtomicBool=AtomicBool::new(false);
 static EFFECT:AtomicU64=AtomicU64::new(0);
@@ -28,7 +29,7 @@ fn close_driver_registry_handle(_:u64,v:u64)->Result<(),NativePsCloseError>{
 fn finish_driver_registry_close(_:(),res:Result<(),NativePsCloseError>)->(i32,u64,u64){
     (match res {Ok(())=>0, Err(NativePsCloseError::Status(s))=>s as i32, Err(_)=>-3},0,0)
 }
-mod driver_registry_handles {
+mod ps_bootstrap {
     use super::*;
     pub fn close_bootstrap_ps_handle(caller:u64,value:u64)->Result<(),NativePsCloseError>{
         assert_eq!(caller,9);

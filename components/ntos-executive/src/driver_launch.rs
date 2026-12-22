@@ -75150,6 +75150,10 @@ fn service_hosted_driver_registry_sync(
                 ) {
                     let handler = match crate::service_sec_image::registry_live_handler_pointer() {
                         Ok(handler) => handler,
+                        Err(status) if status as i32 == STATUS_DEVICE_NOT_READY => {
+                            let closed = crate::ps_bootstrap::close_bootstrap_ps_handle(caller, a1);
+                            return finish_driver_registry_close(ch, closed);
+                        }
                         Err(status) => return (status as i32, 0, 0),
                     };
                     return match (&mut *handler).close_native_table_handle(caller, a1) {
