@@ -33,7 +33,7 @@ fn exact_header_publication_before_fallback() {
     // canonical completion lookup and ordinary root receive preparation.
     // Context entry, backend pump/snapshot and HeaderCopying are controlled sinks.
     let fixture = format!(
-        "mod nt_time {{ {wake} }}\n{SUPPORT}\n         mod driver_launch {{ use super::*; pub(crate) use super::{{cancel_irp_if_pending, IO_MANAGER_COMPONENT_ID}}; #[derive(Clone, Copy)] pub(crate) struct HostedCompletedIrp {{ {completed}\n         unsafe fn completed_irp_snapshot_exact({lookup}\n}}\n         fn has_work(){owners}\npub(crate) fn wake_due({drive}\n         unsafe fn advance(_: &mut ExecNtHandler, work: &mut Work) -> Step {{\n             match work.phase {{ Phase::HeaderPending {{ irp, length }} => {{{header}\n             _ => Step::Wait }} }}\n         {refresh}\nunsafe fn prepare_service_receive({prepare}\n{CASES}"
+        "mod nt_time {{ {wake} }}\n{SUPPORT}\n         mod driver_launch {{ use super::*; pub(crate) use super::{{cancel_irp_if_pending, IO_MANAGER_COMPONENT_ID}}; pub(crate) mod hosted_file_capture {{ pub(crate) use super::super::Capture; }} #[derive(Clone, Copy)] pub(crate) struct HostedCompletedIrp {{ {completed}\n         unsafe fn completed_irp_snapshot_exact({lookup}\n}}\n         fn has_work(){owners}\npub(crate) fn wake_due({drive}\n         unsafe fn advance(_: &mut ExecNtHandler, work: &mut Work) -> Step {{\n             match work.phase {{ Phase::HeaderPending {{ irp, length }} => {{{header}\n             _ => Step::Wait }} }}\n         {refresh}\nunsafe fn prepare_service_receive({prepare}\n{CASES}"
     );
     let directory = std::env::temp_dir().join(format!("nt-header-published-wake-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -48,6 +48,14 @@ fn exact_header_publication_before_fallback() {
     std::fs::remove_dir_all(&directory).unwrap();
     assert!(result.status.success(), "native Section Header wake:\n{}{}",
         String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+}
+
+#[test]
+fn same_timer_source_fans_out_both_exact_header_and_ordinary_demands() {
+    let timer = include_str!("../../../components/ntos-executive/src/timer_deadline.rs");
+    let main = include_str!("../../../components/ntos-executive/src/main.rs");
+    assert!(timer.contains("(section_metadata_work::next_deadline(), DELAY_TIMER_SOURCE_SECTION_METADATA)"));
+    assert!(main.contains("subdrain!(18, section_metadata_work::wake_due(now_100ns))"));
 }
 
 const SUPPORT: &str = include_str!("native_section_header_publication_fixture.rs.txt");
@@ -72,6 +80,8 @@ fn exact_late_publication_arms_receive_and_selects_only_its_owner() {
         assert_eq!(PUMPS.load(Ordering::Acquire), 0);
         assert_eq!(wake_due(EARLY), 1);
         assert_eq!(wake_due(EARLY), 0);
+        assert!(prepare_service_receive(&mut handler));
+        assert_eq!(wake_due(EARLY), 0, "refresh cannot re-notify an unchanged unclaimed publication");
         assert_eq!(WAKE.pending_publication(true), fallback, "early notification cannot consume ordinary fallback");
         redrive(&mut handler);
         assert_eq!(attempted(), vec![2, 2], "one exact turn observes terminal; next step reaches copy boundary");
@@ -174,6 +184,64 @@ fn no_effect_early_context_refusal_must_not_spin_or_move_other_deadline() {
         assert_eq!(wake_due(FALLBACK), 1);
         redrive(&mut handler);
         assert_eq!(attempted(), vec![2, 1], "older ordinary fallback owner still runs first");
+    }
+}
+
+#[test]
+fn detached_completion_payload_cannot_be_materialized_by_readiness() {
+    unsafe {
+        reset();
+        let mut handler = ExecNtHandler { pm: Pm };
+        PUBLISHED = Some((IRP_B, terminal(2)));
+        DETACHED = Some(IRP_B);
+        assert!(prepare_service_receive(&mut handler));
+        redrive(&mut handler);
+        assert_eq!(next_deadline(), Some(FALLBACK));
+        assert!(attempted().is_empty(), "canonical early path requires canonical owner");
+        assert_eq!(MATERIALIZATIONS.load(Ordering::Acquire), 0);
+    }
+}
+
+#[test]
+fn late_held_scope_revalidates_before_entering_latched_header() {
+    unsafe {
+        reset();
+        let mut handler = ExecNtHandler { pm: Pm };
+        PUBLISHED = Some((IRP_B, terminal(2)));
+        assert!(prepare_service_receive(&mut handler));
+        assert_eq!(wake_due(EARLY), 1);
+        HELD_OWNER.store(true, Ordering::Release);
+        let before = LOOKUPS.load(Ordering::Acquire);
+        redrive(&mut handler);
+        assert!(attempted().is_empty());
+        assert_eq!(LOOKUPS.load(Ordering::Acquire), before);
+        assert_eq!(next_deadline(), Some(FALLBACK));
+        HELD_OWNER.store(false, Ordering::Release);
+        assert!(prepare_service_receive(&mut handler));
+        assert_eq!(wake_due(EARLY), 1, "newly eligible exact owner was not entered while held");
+        redrive(&mut handler);
+        assert_eq!(attempted(), vec![2, 2]);
+    }
+}
+
+#[test]
+fn simultaneous_due_fallback_and_header_keep_both_owner_turns() {
+    unsafe {
+        reset();
+        let mut handler = ExecNtHandler { pm: Pm };
+        CLOCK.store(FALLBACK, Ordering::Release);
+        PUBLISHED = Some((IRP_B, terminal(2)));
+        assert!(prepare_service_receive(&mut handler));
+        assert_eq!(wake_due(FALLBACK), 1);
+        assert_eq!(wake_due(FALLBACK), 0, "existing timer fanout receives one combined notification");
+        redrive(&mut handler);
+        assert_eq!(attempted(), vec![1], "ordinary due owner keeps its existing priority");
+        let fallback = WAKE.pending_publication(true);
+        assert!(prepare_service_receive(&mut handler));
+        assert_eq!(wake_due(FALLBACK), 1, "header remains eligible after ordinary owner settles its turn");
+        redrive(&mut handler);
+        assert_eq!(attempted(), vec![1, 2, 2]);
+        assert_eq!(WAKE.pending_publication(true), fallback);
     }
 }
 

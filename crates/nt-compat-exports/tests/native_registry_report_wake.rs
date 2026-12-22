@@ -170,6 +170,7 @@ mod component_resume {
     pub enum ReceivePreparation { Ready, PendingDelivery }
     pub fn prepare_receive(_: &mut super::ExecNtHandler) -> ReceivePreparation { ReceivePreparation::Ready }
 }
+mod section_metadata_work { pub unsafe fn refresh_published_header_wake() {} }
 mod section_pagein_work { pub fn refresh_published_read_wake() {} }
 mod provider_section_map_work { pub fn refresh_published_read_wake() {} }
 static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);

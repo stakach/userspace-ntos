@@ -238,6 +238,7 @@ fn arm_root_receive(_: &ExecNtHandler, _: ReceiveArm) -> bool {
 }
 fn delay_timer_interrupt(_: &mut ExecNtHandler) { unreachable!() }
 fn request_committed_report_poll_at_ordinary_receive() {}
+mod section_metadata_work { pub unsafe fn refresh_published_header_wake() {} }
 mod section_pagein_work { pub fn refresh_published_read_wake() {} }
 mod provider_section_map_work { pub fn refresh_published_read_wake() {} }
 mod component_resume {

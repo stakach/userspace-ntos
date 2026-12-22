@@ -191,7 +191,17 @@ fn full_image_capture_keeps_exact_pending_identity_and_ack_before_next_read() {
         }
     }
     let mut fields = Fields(Vec::new());
-    fields.visit_arm(&phase("HeaderPending"));
+    let pending = phase("HeaderPending");
+    fields.visit_arm(&pending);
+    let mut calls = Calls::default();
+    calls.visit_arm(&pending);
+    assert!(calls.0.iter().any(|name| name == "header_completion_matches"));
+    let file = source("section_metadata_work.rs");
+    let identity = file.items.iter().find_map(|item| match item {
+        Item::Fn(value) if value.sig.ident == "header_completion_matches" => Some(value),
+        _ => None,
+    }).expect("shared exact header completion predicate");
+    fields.visit_block(&identity.block);
     for identity in ["client_id", "driver_id", "file_id", "device_id", "requestor_tid", "major", "information"] {
         assert!(fields.0.iter().any(|field| field == identity), "pending full-image read retains exact {identity}");
     }

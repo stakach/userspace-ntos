@@ -136,6 +136,7 @@ unsafe fn advance(_: &mut ExecNtHandler, work: &mut Work) {
         }
     }
 }
+mod section_metadata_work { pub unsafe fn refresh_published_header_wake() {} }
 mod section_pagein_work { pub unsafe fn refresh_published_read_wake() {} }
 mod component_resume {
     use super::*;

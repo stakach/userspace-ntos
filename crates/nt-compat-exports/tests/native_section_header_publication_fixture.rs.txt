@@ -39,6 +39,8 @@ fn terminal(tid: u64) -> nt_io_manager::CompletedIrp {
     }
 }
 static mut PUBLISHED: Option<(IrpId, nt_io_manager::CompletedIrp)> = None;
+static mut DETACHED: Option<IrpId> = None;
+static MATERIALIZATIONS: AtomicU64 = AtomicU64::new(0);
 static PUMPS: AtomicU64 = AtomicU64::new(0);
 static LOOKUPS: AtomicU64 = AtomicU64::new(0);
 fn pump_io_manager() -> usize {
@@ -53,11 +55,14 @@ impl IoManager {
     }
 }
 fn io_manager_mut() -> IoManager { IoManager }
-// Route source is the canonical I/O table in this fixture; never manufacture a detached owner.
+// Canonical snapshot and detached owner materialization are distinct controlled source sinks.
 mod hosted_file_owners {
     use super::*;
-    pub fn contains(_: IrpId) -> bool { false }
-    pub fn completion(_: IrpId) -> Result<nt_io_manager::CompletedIrp, ()> { unreachable!() }
+    pub fn contains(irp: IrpId) -> bool { unsafe { DETACHED == Some(irp) } }
+    pub fn completion(_: IrpId) -> Result<nt_io_manager::CompletedIrp, ()> {
+        MATERIALIZATIONS.fetch_add(1, Ordering::AcqRel);
+        Err(())
+    }
 }
 pub(crate) fn cancel_irp_if_pending(_: u64) -> Result<(), ()> { unreachable!() }
 fn trace_image_not_supported(_: &Work, _: &[u8], _: u32) { unreachable!() }
@@ -76,7 +81,7 @@ static ADD_DEVICE: AtomicBool = AtomicBool::new(false);
 static QUEUED_CALLBACK: AtomicBool = AtomicBool::new(false);
 static RECEIVE_CHILD: AtomicBool = AtomicBool::new(false);
 static CONTEXT_ALLOWED: AtomicBool = AtomicBool::new(true);
-static PUBLISHED_HEADER_WAKE: AtomicBool = AtomicBool::new(false);
+static PUBLISHED_HEADER_WAKE: AtomicU64 = AtomicU64::new(0);
 fn monotonic_time_100ns() -> u64 { CLOCK.load(Ordering::Acquire) }
 mod allocator { pub fn enter_durable() {} }
 mod completion_retry { pub fn due() -> bool { false } }
@@ -98,7 +103,7 @@ impl Logical {
     fn thread_id(&self) -> u64 { 1 }
     fn process(&self) -> Process { Process { state: nt_process::ProcessState::Terminated, pid: 1 } }
 }
-struct Capture { file: u64 }
+pub(crate) struct Capture { file: u64 }
 impl Capture {
     fn file_id(&self) -> u64 { self.file }
     fn device_id(&self) -> u64 { DEVICE }
@@ -183,13 +188,14 @@ unsafe fn reset() {
     *core::ptr::addr_of_mut!(WORK) = vec![Some(work(1, IRP_A)), Some(work(2, IRP_B)), Some(work(3, IRP_C))];
     (&mut *core::ptr::addr_of_mut!(ATTEMPTED)).clear();
     PUBLISHED = None;
+    DETACHED = None;
     WAKE.publish(FALLBACK);
     CLOCK.store(EARLY, Ordering::Release);
-    for count in [&PUMPS, &LOOKUPS, &CURSOR, &EXECUTING_TID] { count.store(0, Ordering::Release); }
+    for count in [&PUMPS, &LOOKUPS, &MATERIALIZATIONS, &CURSOR, &EXECUTING_TID, &PUBLISHED_HEADER_WAKE] { count.store(0, Ordering::Release); }
     ARMED_DEADLINE.store(u64::MAX, Ordering::Release);
     EXECUTING_PI.store(u64::MAX, Ordering::Release);
     EXECUTING_INDEX.store(u64::MAX, Ordering::Release);
     for flag in [&ACTIVE, &HELD_OWNER, &ADD_DEVICE, &QUEUED_CALLBACK, &RECEIVE_CHILD,
-        &PUBLISHED_HEADER_WAKE, &EXECUTING_ADMISSION_RELEASED] { flag.store(false, Ordering::Release); }
+        &EXECUTING_ADMISSION_RELEASED] { flag.store(false, Ordering::Release); }
     CONTEXT_ALLOWED.store(true, Ordering::Release);
 }
