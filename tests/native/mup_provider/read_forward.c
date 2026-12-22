@@ -233,7 +233,7 @@ static NTSTATUS __stdcall HoldInlineRead(DEVICE_OBJECT *device, IRP *irp, void *
     (void)irp;
     INLINE_MPR_CONTEXT *held = context;
     uint32_t count = __atomic_add_fetch(&held->Count, 1, __ATOMIC_ACQ_REL);
-    DbgPrint("[inline-mpr-held] count=%u\n", count);
+    DbgPrint("\n[inline-mpr-held] count=%u\n", count);
     return count == 1 ? STATUS_MORE_PROCESSING_REQUIRED : STATUS_SUCCESS;
 }
 
@@ -273,27 +273,27 @@ static NTSTATUS CheckInlineMpr(void *file, DEVICE_OBJECT *device)
     stack->CompletionRoutine = (void *)HoldInlineRead;
     stack->Context = &context;
     stack->Control = SL_INVOKE_ON_SUCCESS;
-    DbgPrint("[inline-mpr-begin]\n");
+    DbgPrint("\n[inline-mpr-begin]\n");
     NTSTATUS call = IofCallDriver(device, irp);
     int64_t zero_timeout = 0;
     NTSTATUS event_status = KeWaitForSingleObject(event, 0, 0, 0, &zero_timeout);
     uint32_t count = __atomic_load_n(&context.Count, __ATOMIC_ACQUIRE);
     uint32_t unchanged = iosb.Status == STATUS_UNSUCCESSFUL && iosb.Information == 0x12345678;
     for (uint32_t i = 0; i < sizeof(output); ++i) unchanged &= output[i] == 0xcc;
-    DbgPrint("[inline-mpr-dispatch-return] call=0x%08x event=0x%08x iosb-and-output-unchanged=%u count=%u\n",
+    DbgPrint("\n[inline-mpr-dispatch-return] call=0x%08x event=0x%08x iosb-and-output-unchanged=%u count=%u\n",
              (uint32_t)call, (uint32_t)event_status, unchanged, count);
     // ReactOS IofCompleteRequest advances the cursor before an MPR callback (irp.c:1442).
     // Only the witnessed held IRP may be completed again; unknown outcomes are not replayed.
     if (call != STATUS_SUCCESS || count != 1 || event_status != STATUS_TIMEOUT || !unchanged)
         ParkUnknownInlineMpr();
     uint32_t held_valid = event_status == STATUS_TIMEOUT && unchanged;
-    DbgPrint("[inline-mpr-resume] count=%u\n", count);
+    DbgPrint("\n[inline-mpr-resume] count=%u\n", count);
     IofCompleteRequest(irp, 0);
     NTSTATUS wait = KeWaitForSingleObject(event, 0, 0, 0, NULL);
     uint32_t bytes_match = 1;
     for (uint32_t i = 0; i < sizeof(output); ++i) bytes_match &= output[i] == ExpectedBytes[i];
     count = __atomic_load_n(&context.Count, __ATOMIC_ACQUIRE);
-    DbgPrint("[inline-mpr-terminal] wait=0x%08x iosb=0x%08x info=%u bytes-match=%u count=%u\n",
+    DbgPrint("\n[inline-mpr-terminal] wait=0x%08x iosb=0x%08x info=%u bytes-match=%u count=%u\n",
              (uint32_t)wait, (uint32_t)iosb.Status, (uint32_t)iosb.Information, bytes_match, count);
     // Real terminal completion owns buffer and IRP reclamation, not this caller.
     return held_valid && wait == STATUS_SUCCESS && iosb.Status == STATUS_SUCCESS &&
@@ -687,7 +687,7 @@ static NTSTATUS QueryFailureIdentity(void *file, DEVICE_OBJECT *device, uint64_t
         iosb.Information != sizeof(output) || output == 0)
         return STATUS_UNSUCCESSFUL;
     *generation = output;
-    DbgPrint("[terminal-failure-identity] " FAILURE_ID_FORMAT
+    DbgPrint("\n[terminal-failure-identity] " FAILURE_ID_FORMAT
              " call=0x%08x wait=0x%08x iosb=0x%08x info=%u\n",
              FAILURE_ID_ARGS(file, output), (uint32_t)call, (uint32_t)wait,
              (uint32_t)iosb.Status, (uint32_t)iosb.Information);
@@ -783,7 +783,7 @@ static NTSTATUS TerminalFailureOnce(void *file, DEVICE_OBJECT *device, uint64_t 
     int64_t zero = 0;
     NTSTATUS pending_event = call == STATUS_PENDING
         ? KeWaitForSingleObject(event, 0, 0, 0, &zero) : STATUS_UNSUCCESSFUL;
-    DbgPrint("[terminal-failure-retained] operation=%u " FAILURE_ID_FORMAT
+    DbgPrint("\n[terminal-failure-retained] operation=%u " FAILURE_ID_FORMAT
              " event=0x%08x iosb-and-output-unchanged=%u\n",
              operation, FAILURE_ID_ARGS(file, generation), (uint32_t)pending_event, before_unchanged);
     // Release even after an assertion mismatch: a live pending IRP still owns stack storage.
@@ -798,13 +798,13 @@ static NTSTATUS TerminalFailureOnce(void *file, DEVICE_OBJECT *device, uint64_t 
         release == STATUS_SUCCESS && pending_event == STATUS_TIMEOUT && before_unchanged &&
         iosb.Status == STATUS_IO_DEVICE_ERROR && iosb.Information == 0 && untouched
         ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
-    DbgPrint("[terminal-failure-result] operation=%u " FAILURE_ID_FORMAT
+    DbgPrint("\n[terminal-failure-result] operation=%u " FAILURE_ID_FORMAT
              " call=0x%08x release=0x%08x wait=0x%08x iosb=0x%08x info=%u output-unchanged=%u\n",
              operation, FAILURE_ID_ARGS(file, generation), (uint32_t)call, (uint32_t)release,
              (uint32_t)wait, (uint32_t)iosb.Status,
              (uint32_t)iosb.Information, untouched);
     if (result == STATUS_SUCCESS)
-        DbgPrint("[terminal-failure-verified] operation=%u " FAILURE_ID_FORMAT "\n",
+        DbgPrint("\n[terminal-failure-verified] operation=%u " FAILURE_ID_FORMAT "\n",
                  operation, FAILURE_ID_ARGS(file, generation));
     return result;
 }
@@ -837,20 +837,20 @@ static NTSTATUS CheckTerminalFailures(void)
         }
         // Closing the handle must deliver CLEANUP but not CLOSE while this pointer is retained.
         if (generation != 0)
-            DbgPrint("[terminal-failure-handle-close-begin] " FAILURE_ID_FORMAT "\n",
+            DbgPrint("\n[terminal-failure-handle-close-begin] " FAILURE_ID_FORMAT "\n",
                      FAILURE_ID_ARGS(file, generation));
         NTSTATUS close = ZwClose(handle);
         handle = NULL;
         if (generation != 0)
-            DbgPrint("[terminal-failure-handle-close-return] " FAILURE_ID_FORMAT " status=0x%08x\n",
+            DbgPrint("\n[terminal-failure-handle-close-return] " FAILURE_ID_FORMAT " status=0x%08x\n",
                      FAILURE_ID_ARGS(file, generation), (uint32_t)close);
         if (!NT_SUCCESS(close)) result = close;
         if (generation != 0)
-            DbgPrint("[terminal-failure-pointer-release-begin] " FAILURE_ID_FORMAT "\n",
+            DbgPrint("\n[terminal-failure-pointer-release-begin] " FAILURE_ID_FORMAT "\n",
                      FAILURE_ID_ARGS(file, generation));
         ObfDereferenceObject(file);
         if (generation != 0)
-            DbgPrint("[terminal-failure-pointer-release-return] " FAILURE_ID_FORMAT "\n",
+            DbgPrint("\n[terminal-failure-pointer-release-return] " FAILURE_ID_FORMAT "\n",
                      FAILURE_ID_ARGS(file, generation));
     } else result = STATUS_UNSUCCESSFUL;
     if (handle != NULL) {
@@ -879,10 +879,10 @@ static NTSTATUS __stdcall PrimaryProbeRead(DEVICE_OBJECT *device, IRP *irp)
     (void)device;
     if (__atomic_exchange_n(&PrimaryProbeEntered, 1, __ATOMIC_ACQ_REL) != 0)
         return CompletePrimaryProbe(irp, STATUS_UNSUCCESSFUL);
-    DbgPrint("[source-primary-probe] entered\n");
+    DbgPrint("\n[source-primary-probe] entered\n");
     // A real primary dispatch waits on lower completions. Its own lane cannot deliver them.
     NTSTATUS status = CheckTerminalFailures();
-    DbgPrint("[source-primary-probe] terminal-intent status=0x%08x\n", (uint32_t)status);
+    DbgPrint("\n[source-primary-probe] terminal-intent status=0x%08x\n", (uint32_t)status);
     return CompletePrimaryProbe(irp, status);
 }
 
@@ -902,7 +902,7 @@ static NTSTATUS CheckPrimaryTerminalFailures(void)
     iosb.Status = STATUS_UNSUCCESSFUL;
     iosb.Information = 0x12345678;
     NTSTATUS call = ZwReadFile(handle, NULL, NULL, NULL, &iosb, &output, 1, &offset, NULL);
-    DbgPrint("[source-primary-probe] delivered call=0x%08x iosb=0x%08x info=%u output-unchanged=%u\n",
+    DbgPrint("\n[source-primary-probe] delivered call=0x%08x iosb=0x%08x info=%u output-unchanged=%u\n",
              (uint32_t)call, (uint32_t)iosb.Status, (uint32_t)iosb.Information, output == 0xcc);
     NTSTATUS close = ZwClose(handle);
     return call == STATUS_SUCCESS && iosb.Status == STATUS_SUCCESS &&
