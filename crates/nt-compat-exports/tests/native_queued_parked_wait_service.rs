@@ -59,6 +59,9 @@ mod component_scheduler {
         ChildWorkReady { result: (), channel: (), dispatch: () }, Other,
     }
     impl HostedPumpRestore {
+        pub fn retained_service_wait_for_owner(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {
+            self.parked_service_wait_for_owner()
+        }
         pub fn parked_service_wait_for_owner(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {
             use std::sync::atomic::Ordering;
             (self.retained_service_wait() && !self.retryable_continuation()
@@ -100,6 +103,7 @@ static LAST_OWNER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 // A controlled sink for the independent retained Zw WaitWork service. The
 // actual wait row/token selection must be exercised separately in its owner.
 static ZW_DUE:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+static ZW_LATE_ACK:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
 static ZW_CURRENT_TOKEN:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(314);
 static ZW_EFFECTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 static LAST_ZW_OWNER:std::sync::Mutex<Option<(u64,u64,u64,u64)>>=std::sync::Mutex::new(None);
@@ -111,6 +115,11 @@ mod service_sec_image {
 }
 mod hosted_kernel_file_control {
     use super::*;
+    pub(super) unsafe fn reconcile_wait_for_owner(wait:crate::win32k_glue::ServiceWaitYield)->u64 {
+        use std::sync::atomic::Ordering;
+        u64::from((wait.route,wait.dispatch,wait.reply,wait.token)==(7,107,207,314)
+            && ZW_LATE_ACK.swap(false,Ordering::SeqCst))
+    }
     pub(super) unsafe fn redrive_wait_for_owner(_: &mut u64, wait: crate::win32k_glue::ServiceWaitYield)->u64 {
         use std::sync::atomic::Ordering;
         let owner=(wait.route,wait.dispatch,wait.reply,wait.token);
@@ -133,8 +142,8 @@ unsafe fn hosted_driver_wait_wake_due_inner(_: u64, owner: Option<(u64,u64,u64)>
         "pub(crate) unsafe fn queued_callback_root_action() -> Option<QueuedCallbackRootAction>"));
     fixture.push_str("\nmod hosted_work_queue_owner { use super::*;\n");
     fixture.push_str(&function(OWNER,
-        "pub(crate) unsafe fn queued_callback_parked_service_wait(").replace(
-            "unsafe fn queued_callback_parked_service_wait(", "pub(super) unsafe fn queued_callback_parked_service_wait("));
+        "pub(crate) unsafe fn queued_callback_retained_service_wait(").replace(
+            "unsafe fn queued_callback_retained_service_wait(", "pub(super) unsafe fn queued_callback_retained_service_wait("));
     fixture.push_str("\n}\n");
     fixture.push_str(&function(DRIVER,
         "pub(crate) unsafe fn service_queued_callback_owner_due_wait("));
@@ -201,6 +210,11 @@ fn exact_parked_wait_has_service_action_without_restore_authority() {
         assert_eq!(ZW_EFFECTS.load(Ordering::SeqCst),1);
         ZW_DUE.store(false,Ordering::SeqCst);
         assert_eq!(service_queued_callback_owner_due_wait(exact,action),0);
+        *LAST_ZW_OWNER.lock().unwrap()=None;
+        ZW_LATE_ACK.store(true,Ordering::SeqCst);
+        assert_eq!(service_queued_callback_owner_due_wait(exact,action),1,
+            "late exact stored ACK makes progress without another send");
+        assert_eq!(*LAST_ZW_OWNER.lock().unwrap(),None);
         ZW_DUE.store(true,Ordering::SeqCst);
         ZW_CURRENT_TOKEN.store(315,Ordering::SeqCst);
         *LAST_ZW_OWNER.lock().unwrap()=None;

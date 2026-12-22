@@ -18424,9 +18424,11 @@ pub(crate) unsafe fn service_queued_callback_owner_due_wait(
     }
     // KeWait and ZwWait have different retained semantic owners. Re-select the
     // callback after the dispatcher wait pass and use its saved canonical token.
-    let Some(wait) = hosted_work_queue_owner::queued_callback_parked_service_wait(selector) else {
+    let Some(wait) = hosted_work_queue_owner::queued_callback_retained_service_wait(selector) else {
         return 0;
     };
+    let reconciled = hosted_kernel_file_control::reconcile_wait_for_owner(wait);
+    if reconciled != 0 { return reconciled; }
     let Ok(handler) = crate::service_sec_image::registry_live_handler_pointer() else {
         return 0;
     };
@@ -81281,7 +81283,10 @@ pub(crate) unsafe fn generic_file_entry_receive_scope() -> GenericFileEntryRecei
 /// The newest exact suspended Hook File invocation may ACK its own Zw wait,
 /// while keeping the File IRP and parked entry parent in their existing row.
 pub(crate) unsafe fn service_generic_file_entry_wait_after(floor: u64) -> u64 {
-    let Some(wait) = hosted_file_owners::parked_entry_file_wait_after(floor) else { return 0; };
+    let Some(receipt) = hosted_file_owners::retained_entry_file_wait_after(floor) else { return 0; };
+    let wait = receipt.wait();
+    let reconciled = hosted_kernel_file_control::reconcile_wait_for_owner(wait);
+    if reconciled != 0 { return reconciled; }
     let Ok(handler) = crate::service_sec_image::registry_live_handler_pointer() else { return 0; };
     hosted_kernel_file_control::redrive_wait_for_owner(&mut *handler, wait)
 }

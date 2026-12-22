@@ -680,6 +680,29 @@ pub(crate) unsafe fn retains_wait_for_owner(wait: crate::win32k_glue::ServiceWai
         && wait_index_for_exact_key(wait).is_some()
 }
 
+/// Reconcile an entered Reply only when its actual stored ACK has become
+/// observable. Keep the local semantic row and its actor/File ownership until
+/// the normal retirement pass; no scoped receive may send this Reply again.
+pub(crate) unsafe fn reconcile_wait_for_owner(wait: crate::win32k_glue::ServiceWaitYield) -> u64 {
+    let Some(index) = wait_index_for_exact_key(wait) else { return 0; };
+    if !(&*core::ptr::addr_of!(WAITS))[index].as_ref().is_some_and(|row| row.reply_entered)
+        || runtime::retained_service_wait_current_exact(
+            wait.route, wait.dispatch, wait.reply, wait.token).ok() != Some(true)
+        || runtime::retained_service_reply_not_entered(
+            wait.route, wait.dispatch, wait.reply, wait.token).ok() != Some(false)
+        || !matches!(runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch), Ok(None))
+    {
+        return 0;
+    }
+    if runtime::reconcile_retained_service_reply(
+        wait.route, wait.dispatch, wait.reply, wait.token).ok() != Some(true)
+    {
+        return 0;
+    }
+    u64::from(runtime::acknowledged_service_wait_identity(wait.route, wait.dispatch).ok().flatten()
+        == Some((wait.reply, wait.token)))
+}
+
 /// A unique unentered WaitWork whose canonical parked token is still live.
 unsafe fn wait_index_for_owner(wait: crate::win32k_glue::ServiceWaitYield) -> Option<usize> {
     if runtime::parked_service_wait_identity(wait.route, wait.dispatch).ok().flatten()

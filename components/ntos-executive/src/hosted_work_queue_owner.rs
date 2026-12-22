@@ -763,6 +763,24 @@ pub(crate) unsafe fn queued_callback_parked_service_wait(
     ((wait.route, wait.dispatch, wait.reply) == selector.wait_owner()).then_some(wait)
 }
 
+/// The current selected callback may retain a service Reply even after its
+/// entry. Neither that observation nor an ACK authorizes another send.
+pub(crate) unsafe fn queued_callback_retained_service_wait(
+    selector: QueuedCallbackSelector,
+) -> Option<crate::win32k_glue::ServiceWaitYield> {
+    if !matches!(queued_callback_root_action(),
+        Some(QueuedCallbackRootAction::ServiceOwnedWait(current)
+            | QueuedCallbackRootAction::RetryRestore(current)) if current == selector)
+    {
+        return None;
+    }
+    let rows = &*core::ptr::addr_of!(CLAIMS);
+    let row = rows.get(selector.claim.index)?.as_ref()?;
+    if !selector.claim.owns(row) { return None; }
+    let wait = row.continuation.parked()?.retained_service_wait_for_owner()?;
+    ((wait.route, wait.dispatch, wait.reply) == selector.wait_owner()).then_some(wait)
+}
+
 /// Observation only: the newest parked claim's recorded physical wait owner. This does not
 /// authenticate that owner or select a callback for execution.
 pub(crate) unsafe fn queued_callback_recorded_wait_owner() -> Option<(

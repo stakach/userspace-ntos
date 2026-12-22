@@ -706,6 +706,30 @@ impl HostedPumpRestore {
         Some(wait)
     }
 
+    /// The exact service receive half remains owned after Reply entry or ACK.
+    /// This witness only permits selection of the retained semantic owner.
+    pub(super) unsafe fn retained_service_wait_for_owner(&self)
+        -> Option<crate::win32k_glue::ServiceWaitYield>
+    {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let (entered, wait) = match self {
+            Self::ParkedDispatchWait(pending) => (&pending.entered, pending.wait),
+            Self::NestedAcknowledgedWait(pending) if pending.retryable =>
+                (&pending.entered, pending.wait),
+            _ => return None,
+        };
+        let physical = self.child_work_identity()?;
+        if (physical.route, physical.dispatch, physical.reply_cap)
+            != (wait.route, wait.dispatch, wait.reply)
+            || runtime::channel_route(&entered.channel).ok() != Some(Some(wait.route))
+            || runtime::retained_service_wait_current_exact(
+                wait.route, wait.dispatch, wait.reply, wait.token).ok() != Some(true)
+        {
+            return None;
+        }
+        Some(wait)
+    }
+
     /// A candidate for matching a local Zw WaitWork row. This does not prove
     /// the copied wait still owns the child or its entry parent.
     pub(super) fn entry_file_wait_candidate(&self) -> Option<crate::win32k_glue::ServiceWaitYield> {

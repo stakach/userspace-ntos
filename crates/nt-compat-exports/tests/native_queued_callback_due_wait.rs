@@ -242,7 +242,7 @@ enum QueuedCallbackRootAction {{
 }}
 mod hosted_work_queue_owner {{
     use super::*;
-    pub unsafe fn queued_callback_parked_service_wait(_: QueuedCallbackSelector)
+    pub unsafe fn queued_callback_retained_service_wait(_: QueuedCallbackSelector)
         -> Option<HostedDriverWaitOwner> {{ panic!("KeWait test cannot select a Zw owner") }}
 }}
 mod service_sec_image {{
@@ -250,6 +250,9 @@ mod service_sec_image {{
 }}
 mod hosted_kernel_file_control {{
     use super::*;
+    pub unsafe fn reconcile_wait_for_owner(_: HostedDriverWaitOwner)->u64 {{
+        panic!("KeWait test cannot reconcile a Zw owner")
+    }}
     pub unsafe fn redrive_wait_for_owner(_: &mut u64, _: HostedDriverWaitOwner)->u64 {{
         panic!("KeWait test cannot drive a Zw owner")
     }}

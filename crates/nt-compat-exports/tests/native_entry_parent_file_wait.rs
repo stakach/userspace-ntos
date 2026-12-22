@@ -92,8 +92,9 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
             _: win32k_glue::ServiceWaitYield) -> Option<hosted_file_owners::EntryFileWaitOwner>{None}"#
     };
     let retained_row=if FILE_OWNERS.contains("pub(super) unsafe fn retained_entry_file_wait_after(") {
-        format!("#[derive(Clone,Copy,Debug,Eq,PartialEq)]\n{}\n{}",
+        format!("#[derive(Clone,Copy,Debug,Eq,PartialEq)]\n{}\n{}\n{}",
             item(FILE_OWNERS,"pub(crate) struct GenericFileEntryWaitSelector {"),
+            item(FILE_OWNERS,"impl GenericFileEntryWaitSelector {"),
             item(FILE_OWNERS,"pub(super) unsafe fn retained_entry_file_wait_after("))
     } else {
         r#"#[derive(Clone,Copy,Debug,Eq,PartialEq)]
@@ -517,8 +518,10 @@ mod service_sec_image {
 }
 mod hosted_kernel_file_control {
     use super::*;
+    pub unsafe fn reconcile_wait_for_owner(_:win32k_glue::ServiceWaitYield)->u64 {0}
     pub unsafe fn redrive_wait_for_owner(_: &mut u64,wait:win32k_glue::ServiceWaitYield)->u64 {
         assert_eq!(wait,expected_wait());
+        if PARKED_CHILD.with(Cell::get)!=Some((wait.reply,wait.token)){return 0;}
         SCOPED_SENDS.with(|v|v.set(v.get()+1));
         PARKED_CHILD.with(|v|v.set(None));1
     }
