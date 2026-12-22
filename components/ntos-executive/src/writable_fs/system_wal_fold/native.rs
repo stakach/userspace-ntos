@@ -330,12 +330,11 @@ unsafe fn advance_recheck() -> Result<(), u32> {
         prepared, lease, token, old_pair: None, manifest, bytes,
         cursor: Some(Cursor::First(commit)), entered: false, failed: false }));
     if trace {
-        print_str(b"[writable-fs-fold-capture] id/epoch/dirty-at-capture/prior-clean-known/prior-clean-epoch/cm-prepared=");
-        for value in [id, epoch, u64::from(dirty_at_capture), u64::from(prior_clean_epoch.is_some()),
-            prior_clean_epoch.unwrap_or(0), u64::from(prepared_cm)] {
-            print_str(b"/"); print_u64(value);
-        }
-        print_str(b" trigger="); print_str(trigger); print_str(b"\n");
+        let trigger = core::str::from_utf8(trigger).unwrap_or("unknown");
+        crate::serial_records::print_exact_line(format_args!(
+            "[writable-fs-fold-capture] id/epoch/dirty-at-capture/prior-clean-known/prior-clean-epoch/cm-prepared=/{}/{}/{}/{}/{}/{} trigger={}",
+            id, epoch, u64::from(dirty_at_capture), u64::from(prior_clean_epoch.is_some()),
+            prior_clean_epoch.unwrap_or(0), u64::from(prepared_cm), trigger));
     }
     Ok(())
 }
