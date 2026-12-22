@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-use nt_fs::{FatDirectoryRecord, FatPathLookup, FatPathProgress, FatPathRequest, MountedSectorError};
+use nt_fs::{FatDirectoryRecord, FatPathLookup, FatPathProgress, FatPathRequest, FatPathRequestKind, MountedSectorError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CreateLookupError { Invalid, Duplicate, NoCapacity, WrongClaim }
@@ -37,8 +37,20 @@ impl<P> ResolvedCreate<P> {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CreateLookupAttribution {
-    pub copied_cache_completions: u64,
-    pub physical_settlements: u64,
+    pub directory_cache_copies: u64,
+    pub fat_cache_copies: u64,
+    pub directory_physical_settlements: u64,
+    pub fat_physical_settlements: u64,
+}
+
+impl CreateLookupAttribution {
+    pub fn copied_cache_completions(&self) -> u64 {
+        self.directory_cache_copies.saturating_add(self.fat_cache_copies)
+    }
+
+    pub fn physical_settlements(&self) -> u64 {
+        self.directory_physical_settlements.saturating_add(self.fat_physical_settlements)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -209,16 +221,20 @@ impl<P> CreateLookupQueue<P> {
         if entry.claimed != Some(claim.request) || entry.result.is_some() {
             return Err(CreateLookupError::WrongClaim);
         }
-        match source {
-            CompletionSource::Cached if sector.is_ok() => {
-                entry.attribution.copied_cache_completions =
-                    entry.attribution.copied_cache_completions.saturating_add(1);
-            }
-            CompletionSource::Physical => {
-                entry.attribution.physical_settlements =
-                    entry.attribution.physical_settlements.saturating_add(1);
-            }
-            CompletionSource::Cached | CompletionSource::Unattributed => {}
+        let attribution = &mut entry.attribution;
+        let counter = match (claim.request.kind, source) {
+            (FatPathRequestKind::Directory, CompletionSource::Cached) if sector.is_ok() =>
+                Some(&mut attribution.directory_cache_copies),
+            (FatPathRequestKind::Fat, CompletionSource::Cached) if sector.is_ok() =>
+                Some(&mut attribution.fat_cache_copies),
+            (FatPathRequestKind::Directory, CompletionSource::Physical) =>
+                Some(&mut attribution.directory_physical_settlements),
+            (FatPathRequestKind::Fat, CompletionSource::Physical) =>
+                Some(&mut attribution.fat_physical_settlements),
+            _ => None,
+        };
+        if let Some(counter) = counter {
+            *counter = counter.saturating_add(1);
         }
         let result = match sector {
             Ok(bytes) => entry.lookup.as_mut().ok_or(CreateLookupError::WrongClaim)?
@@ -401,7 +417,7 @@ mod tests {
         root[26..28].copy_from_slice(&3u16.to_le_bytes());
         assert_eq!(queue.complete_cached(first, Ok(&root)), Ok(Ok(FatPathProgress::Pending)));
         assert_eq!(queue.attribution(31, 7), Some(CreateLookupAttribution {
-            copied_cache_completions: 1, physical_settlements: 0,
+            directory_cache_copies: 1, ..CreateLookupAttribution::default()
         }));
         let second = queue.claim_next().unwrap();
         assert_eq!(second.request.sector, 11);
@@ -410,10 +426,10 @@ mod tests {
         assert_eq!(queue.complete_physical(second, Ok(&[0; 512])), Ok(Ok(FatPathProgress::NotFound)));
         let resolved = queue.take_resolved().unwrap();
         assert_eq!(resolved.attribution,
-            CreateLookupAttribution { copied_cache_completions: 1, physical_settlements: 1 });
+            CreateLookupAttribution { directory_cache_copies: 1, directory_physical_settlements: 1, ..CreateLookupAttribution::default() });
         queue.restore_resolved(resolved).unwrap();
         assert_eq!(queue.take_resolved().unwrap().attribution,
-            CreateLookupAttribution { copied_cache_completions: 1, physical_settlements: 1 },
+            CreateLookupAttribution { directory_cache_copies: 1, directory_physical_settlements: 1, ..CreateLookupAttribution::default() },
             "resident retry cannot reattribute a settled physical command");
     }
 
@@ -445,13 +461,13 @@ mod tests {
         assert_eq!((resolved.irp, resolved.mount, resolved.payload), (33, 7, 91));
         assert_eq!(resolved.result, Err(FatPathError::Corrupt.into()));
         assert_eq!(resolved.attribution, CreateLookupAttribution {
-            copied_cache_completions: 0, physical_settlements: 1,
+            directory_physical_settlements: 1, ..CreateLookupAttribution::default()
         });
         queue.restore_resolved(resolved).unwrap();
         assert!(queue.claim_next().is_none());
         let retried = queue.take_resolved().unwrap();
         assert_eq!(retried.result, Err(FatPathError::Corrupt.into()));
-        assert_eq!(retried.attribution.physical_settlements, 1);
+        assert_eq!(retried.attribution.physical_settlements(), 1);
     }
 
     #[test]
@@ -509,7 +525,15 @@ mod tests {
             let resolved = queue.take_resolved().unwrap();
             assert_eq!(resolved.result, Ok(CreateLookupFound::Path(None)));
             let attribution = resolved.attribution;
-            assert_eq!((attribution.copied_cache_completions, attribution.physical_settlements), (1, 2));
+            assert_eq!((attribution.copied_cache_completions(), attribution.physical_settlements()), (1, 2));
+            assert_eq!(attribution, if cached_fat {
+                CreateLookupAttribution { fat_cache_copies: 1, directory_physical_settlements: 2,
+                    ..CreateLookupAttribution::default() }
+            } else {
+                CreateLookupAttribution { directory_cache_copies: 1,
+                    directory_physical_settlements: 1, fat_physical_settlements: 1,
+                    ..CreateLookupAttribution::default() }
+            });
             queue.restore_resolved(resolved).unwrap();
             assert!(queue.claim_next().is_none());
             assert_eq!(queue.take_resolved().unwrap().attribution, attribution);
@@ -538,8 +562,15 @@ mod tests {
             assert_eq!(queue.complete_physical(claim, Err(error)), Err(CreateLookupError::WrongClaim));
             let resolved = queue.take_resolved().unwrap();
             assert_eq!(resolved.result, Err(error));
-            assert_eq!((resolved.attribution.copied_cache_completions,
-                resolved.attribution.physical_settlements), (0, 1));
+            assert_eq!((resolved.attribution.copied_cache_completions(),
+                resolved.attribution.physical_settlements()), (0, 1));
+            assert_eq!(resolved.attribution, if fail_fat {
+                CreateLookupAttribution { fat_physical_settlements: 1,
+                    ..CreateLookupAttribution::default() }
+            } else {
+                CreateLookupAttribution { directory_physical_settlements: 1,
+                    ..CreateLookupAttribution::default() }
+            });
             observed.push(resolved.attribution);
         }
         assert_ne!(observed[0], observed[1],
@@ -580,7 +611,7 @@ mod tests {
             Err(CreateLookupError::WrongClaim));
         let resolved = queue.take_resolved().unwrap();
         assert_eq!(resolved.result, Err(failure));
-        assert_eq!(resolved.attribution.physical_settlements, 1);
+        assert_eq!(resolved.attribution.physical_settlements(), 1);
         queue.restore_resolved(resolved).unwrap();
         assert_eq!(queue.take_resolved().unwrap().result, Err(failure));
         assert!(queue.claim_next().is_none());

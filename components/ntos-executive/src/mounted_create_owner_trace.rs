@@ -7,6 +7,7 @@ static LAST: OwnerSnapshot = OwnerSnapshot::new();
 static PARK_SAMPLES: AtomicU64 = AtomicU64::new(0);
 static ACK_TIMING_SAMPLES: AtomicU64 = AtomicU64::new(0);
 static LOOKUP_PROGRESS_SAMPLES: AtomicU64 = AtomicU64::new(0);
+static LOOKUP_TERMINAL_SAMPLES: AtomicU64 = AtomicU64::new(0);
 static RECEIVE_OWNER_IRP: AtomicU64 = AtomicU64::new(0);
 static RECEIVE_OWNER_SAMPLES: AtomicU64 = AtomicU64::new(0);
 const ACK_TIMING_SAMPLE_LIMIT: u64 = 64;
@@ -70,21 +71,28 @@ pub(crate) fn receive_boundary_snapshot() {
 pub(crate) fn lookup_progress(
     irp: u64, physical_mount: u64,
     attribution: crate::mounted_volume_backend::mounted_create_lookup::CreateLookupAttribution,
+    terminal: bool,
 ) {
     let owner = LAST.read().filter(|owner| {
         owner.key.irp == irp && owner.key.physical == physical_mount
     });
     let ordinal = LOOKUP_PROGRESS_SAMPLES.fetch_add(1, Ordering::Relaxed) + 1;
-    if ordinal > ACK_TIMING_SAMPLE_LIMIT && !ordinal.is_power_of_two() { return; }
+    // A final accepted lookup transition has its own bounded budget. Restoring
+    // the resolved CREATE for a busy dependency cannot emit another terminal.
+    let terminal_sample = terminal
+        && LOOKUP_TERMINAL_SAMPLES.fetch_add(1, Ordering::Relaxed) < ACK_TIMING_SAMPLE_LIMIT;
+    if !terminal_sample && ordinal > ACK_TIMING_SAMPLE_LIMIT && !ordinal.is_power_of_two() {
+        return;
+    }
     let now = crate::monotonic_time_100ns();
     crate::print_str(b"[mounted-create-lookup] irp/mount/cache-copies/physical-settlements/park-elapsed-ms/owner-phase/t_ms=");
     crate::print_hex_u64(irp);
     crate::print_str(b"/");
     crate::print_u64(physical_mount);
     crate::print_str(b"/");
-    crate::print_u64(attribution.copied_cache_completions);
+    crate::print_u64(attribution.copied_cache_completions());
     crate::print_str(b"/");
-    crate::print_u64(attribution.physical_settlements);
+    crate::print_u64(attribution.physical_settlements());
     crate::print_str(b"/");
     print_elapsed_ms(owner.map(|owner| owner.parked_100ns), Some(now));
     crate::print_str(b"/");
@@ -95,6 +103,16 @@ pub(crate) fn lookup_progress(
     }
     crate::print_str(b"/");
     crate::print_u64(now / 10_000);
+    crate::print_str(b" directory-cache/fat-cache/directory-physical/fat-physical=");
+    for (index, value) in [
+        attribution.directory_cache_copies, attribution.fat_cache_copies,
+        attribution.directory_physical_settlements, attribution.fat_physical_settlements,
+    ].into_iter().enumerate() {
+        if index != 0 { crate::print_str(b"/"); }
+        crate::print_u64(value);
+    }
+    crate::print_str(b" terminal=");
+    crate::print_u64(u64::from(terminal));
     crate::print_str(b"\n");
 }
 
