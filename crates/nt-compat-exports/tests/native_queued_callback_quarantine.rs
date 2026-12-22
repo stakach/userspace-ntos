@@ -12,6 +12,7 @@ use std::process::Command;
 
 const QUEUE: &str =
     include_str!("../../../components/ntos-executive/src/hosted_work_queue_owner.rs");
+const INGRESS: &str = include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const SCHEDULER: &str =
     include_str!("../../../components/ntos-executive/src/component_scheduler.rs");
@@ -180,6 +181,7 @@ const PARKED_ITEMS: &[&str] = &[
     // The alias `QueuedCallbackSelector` is the queue owner's own type, compiled above.
     "pub(crate) struct ParkedTurnSnapshot",
     "pub(crate) fn parked_turn_snapshot(",
+    "enum FileEntryReceiveState",
     "pub(super) struct ParkedTurns",
     "unsafe fn wake_epochs(",
     "impl ParkedTurns",
@@ -250,6 +252,9 @@ fn indeterminate_queued_callback_child_quarantines_locally() {
         fixture.push_str(&item(LOCAL, declaration));
         fixture.push('\n');
     }
+    fixture.push_str("pub mod executive_ingress {\n");
+    fixture.push_str(&item(INGRESS, "pub(crate) enum ReceiveScope"));
+    fixture.push_str("\n}\n");
     for declaration in PARKED_ITEMS {
         fixture.push_str(&item(PARKED, declaration));
         fixture.push('\n');
@@ -612,6 +617,23 @@ unsafe fn held_settlement_owner() -> Option<nt_driver_start::ParkedTurn> {
 }
 
 pub mod driver_launch {
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    pub struct GenericFileEntryWaitSelector(pub u64);
+    impl GenericFileEntryWaitSelector {
+        pub fn token(self) -> u64 { self.0 }
+    }
+    #[derive(Clone, Copy, Eq, PartialEq)]
+    pub enum GenericFileEntryReceiveScope { Absent, Exact(GenericFileEntryWaitSelector), Fenced }
+    // These cases exercise callback settlement, not an authenticated File
+    // entry or queued Zw receive. No such receipt is supplied by their sinks.
+    pub unsafe fn generic_file_entry_receive_scope() -> GenericFileEntryReceiveScope {
+        GenericFileEntryReceiveScope::Absent
+    }
+    pub unsafe fn queued_zw_wait_receive_scope(_: QueuedCallbackSelector)
+        -> Result<Option<executive_ingress::ReceiveScope>, ()>
+    {
+        Ok(None)
+    }
     pub(crate) unsafe fn service_queued_callback_owner_due_wait(
         _: QueuedCallbackSelector, _: QueuedCallbackRootAction,
     ) -> u64 { 0 }
@@ -661,6 +683,16 @@ pub mod driver_launch {
         static mut IO: IoManager = IoManager;
         &mut *core::ptr::addr_of_mut!(IO)
     }
+}
+mod nt_status {
+    #[derive(Clone, Copy)]
+    pub struct NtStatus;
+    impl NtStatus { pub const DEVICE_BUSY: Self = Self; }
+}
+fn badge_has_delay_timer(_: u64) -> bool { unreachable!("no File entry receive in this fixture") }
+fn hosted_irq_lines_from_badge(_: u64) -> u64 { unreachable!("no File entry receive in this fixture") }
+unsafe fn ack_parked_file_entry_notification(_: u64) -> Result<(), nt_status::NtStatus> {
+    unreachable!("no File entry notification ACK in this fixture")
 }
 pub mod spawn_hosts {
     pub use crate::component_scheduler::PumpResult;

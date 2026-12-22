@@ -8,6 +8,7 @@
 
 use std::process::Command;
 
+const INGRESS: &str = include_str!("../../../components/ntos-executive/src/executive_ingress.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const LOCAL: &str = include_str!("../../../components/ntos-executive/src/executor/local.rs");
 const PARKED: &str =
@@ -187,6 +188,9 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
         fixture.push_str(&item(LOCAL, declaration));
         fixture.push('\n');
     }
+    fixture.push_str("pub mod executive_ingress {\n");
+    fixture.push_str(&item(INGRESS, "pub(crate) enum ReceiveScope"));
+    fixture.push_str("\n}\n");
     fixture.push_str(&hoisted(PARKED));
     fixture.push_str(&hoisted(RECEIVE_ARM));
     fixture.push_str(HARNESS);
@@ -340,6 +344,9 @@ pub mod driver_launch {
     use super::*;
     #[derive(Clone,Copy,Debug,Eq,PartialEq)]
     pub struct GenericFileEntryWaitSelector(pub u64);
+    impl GenericFileEntryWaitSelector {
+        pub fn token(self) -> u64 { self.0 }
+    }
     #[derive(Clone,Copy,Eq,PartialEq)]
     pub enum GenericFileEntryReceiveScope { Absent, Exact(GenericFileEntryWaitSelector), Fenced }
     pub static FILE_ENTRY_SCOPE:Mutex<GenericFileEntryReceiveScope>=Mutex::new(GenericFileEntryReceiveScope::Absent);
@@ -375,6 +382,17 @@ pub mod driver_launch {
     }
     pub static ACTION: Mutex<Option<QueuedCallbackRootAction>> = Mutex::new(None);
     pub static REFRESHED: Mutex<Option<QueuedCallbackSelector>> = Mutex::new(None);
+    // Independently supplied retained-receive receipt, keyed by the physical
+    // callback selector. A timer deadline alone is not receive authority.
+    pub static QUEUED_RECEIVE_SCOPE: Mutex<Option<(QueuedCallbackSelector, executive_ingress::ReceiveScope)>> =
+        Mutex::new(None);
+    pub unsafe fn queued_zw_wait_receive_scope(selector: QueuedCallbackSelector)
+        -> Result<Option<executive_ingress::ReceiveScope>, ()>
+    {
+        Ok(QUEUED_RECEIVE_SCOPE.lock().unwrap()
+            .filter(|(owner, _)| *owner == selector)
+            .map(|(_, scope)| scope))
+    }
     // Independent exact WaitWork deadline result for the selected callback. Outer Some
     // is a ServiceOwnedWait scope; inner Some is an eligible deadline and saved token.
     pub static ZW_TIMER: Mutex<Option<(QueuedCallbackSelector, Option<(u64,u64)>)>> = Mutex::new(None);
@@ -524,6 +542,7 @@ fn begin() -> std::sync::MutexGuard<'static, ()> {
     PROGRAM_OK.store(true, Ordering::Relaxed);
     *driver_launch::ACTION.lock().unwrap() = None;
     *driver_launch::REFRESHED.lock().unwrap() = None;
+    *driver_launch::QUEUED_RECEIVE_SCOPE.lock().unwrap() = None;
     *driver_launch::ZW_TIMER.lock().unwrap() = None;
     *driver_launch::FILE_ENTRY_TIMER.lock().unwrap() = None;
     *driver_launch::FILE_ENTRY_SCOPE.lock().unwrap()=driver_launch::GenericFileEntryReceiveScope::Absent;
@@ -1167,6 +1186,11 @@ fn exact_file_entry_receipt_keeps_parked_scope_after_ack() {
         assert_eq!(prepare_parked_file_entry_receive(&mut p,&ExecNtHandler),Some(true));
         assert_eq!(take_effect_log(),vec!["program:42:6000".to_owned()]);
         assert!(p.file_entry_receive_pending());
+        let scope = executive_ingress::ReceiveScope::FileEntryZwWait(25);
+        assert_eq!(p.file_entry_receive_token(), Some(25));
+        assert!(p.retained_zw_wait_receipt_exact(scope));
+        assert!(!p.retained_zw_wait_receipt_exact(
+            executive_ingress::ReceiveScope::FileEntryZwWait(26)));
         assert_eq!(prepare_parked_file_entry_receive(&mut p,&ExecNtHandler),Some(false));
     }
 }
@@ -1194,6 +1218,12 @@ fn retained_service_wait_refreshes_the_same_claims_reply() {
         assert!(prepare_retained(&mut p));
         assert_eq!(queued_owners(&p), vec![refreshed],
             "a retained receive kept the old Reply after this claim moved");
+        let scope = executive_ingress::ReceiveScope::QueuedZwWait(24);
+        *driver_launch::QUEUED_RECEIVE_SCOPE.lock().unwrap() = Some((first, scope));
+        assert!(!p.retained_zw_wait_receipt_exact(scope),
+            "the former physical Reply cannot still authorize a receive");
+        *driver_launch::QUEUED_RECEIVE_SCOPE.lock().unwrap() = Some((refreshed, scope));
+        assert!(p.retained_zw_wait_receipt_exact(scope));
         assert_eq!(queued_callback_notification_owner(&mut p), Some(refreshed),
             "the next notification must credit the refreshed physical owner");
         assert_eq!(observed(), (false, true), "the same claim keeps its root fence");

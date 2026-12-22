@@ -70,9 +70,23 @@ fn a_pending_receive_child_skips_every_settlement_and_runs_alone() {
             settlements.contains(settle),
             "{settle} runs outside the guard"
         );
+        // The exact File-owned receive has an earlier separately guarded pass.
+        // Its only helper invocation follows both pending-child exclusions.
+        let scoped = if settle == "settle_suspended_file_pumps()" {
+            let receipt = MAINTENANCE.find("let file_entry_event = if lp.ingress.parked_turns.file_entry_receive_pending()").unwrap();
+            let early = &MAINTENANCE[receipt..guarded];
+            assert!(early.contains("if lp.ingress.receive_boundary.is_some()"));
+            assert!(early.contains("if event.is_none() || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()"));
+            assert!(settlements.contains("match settle_file_entry_receive_owner("));
+            assert_eq!(MAINTENANCE.matches("settle_file_entry_receive_owner(").count(), 2,
+                "one definition and one guarded selected File call");
+            let helper = item(MAINTENANCE, "unsafe fn settle_file_entry_receive_owner(");
+            assert_eq!(helper.matches(settle).count(), 1);
+            1
+        } else { 0 };
         assert_eq!(
             MAINTENANCE.matches(settle).count(),
-            settlements.matches(settle).count(),
+            settlements.matches(settle).count() + scoped,
             "{settle} can run while a Receive child is pending"
         );
     }
