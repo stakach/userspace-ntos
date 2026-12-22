@@ -111,8 +111,21 @@ fn unsupported_scalar_bits_and_non_kernel_mode_refuse_before_grant(){
     assert_eq!(status(USER_SYSTEM,u64::from(OBJ_KERNEL_HANDLE)),STATUS_INVALID_PARAMETER);
 }
 #[test]
-fn remaining_process_and_client_id_shapes_are_not_silently_ignored(){
-    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,1,0).0,STATUS_NOT_IMPLEMENTED);
+fn initial_system_target_is_selected_before_grant(){
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,u64::MAX,0).0,STATUS_SUCCESS);
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,0x44,0).0,STATUS_SUCCESS);
+    assert_eq!(admit(KERNEL_OUTSIDE,0x1000,0x200,0xffff_ffff_8000_0044,0).0,STATUS_SUCCESS);
+}
+#[test]
+fn explicit_target_refusals_preserve_precise_status_before_any_grant(){
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,u64::MAX-1,0).0,0xc0000024u32 as i32);
+    assert_eq!(admit(KERNEL_OUTSIDE,0x1000,0x200,u64::MAX,0).0,0xc00000bbu32 as i32);
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,0x1_0000_0044,0).0,STATUS_INVALID_HANDLE);
+    assert_eq!(admit(KERNEL_OUTSIDE,0x1000,0,0xffff_ffff_8000_0044,0).0,STATUS_INVALID_PARAMETER);
+}
+#[test]
+fn remaining_client_id_shape_and_invalid_inputs_are_not_silently_ignored(){
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,1,0).0,STATUS_INVALID_HANDLE);
     assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,0,1).0,STATUS_NOT_IMPLEMENTED);
     assert_eq!(admit(KERNEL_SYSTEM,0,0,0,0).0,STATUS_INVALID_PARAMETER);
 }
