@@ -393,6 +393,45 @@ fn changed_queue_claim_fences_the_child_scope(){
     assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
 }
 #[test]
+fn pending_receive_child_precedes_every_held_wait_scope(){
+    for scope in [ReceiveScope::FileEntryZwWait(35),ReceiveScope::QueuedZwWait(35),
+        ReceiveScope::QueuedFileEntryZwWait{claim:9,file:35,queued:None}]{
+        held_zw(scope,Some(35),None);
+        CHILD_PENDING.with(|v|v.set(true));
+        let outcome=unsafe{receive_waiting(0,true,scope)};
+        assert!(matches!(outcome,ReceiveOutcome::RetainedFailure(ReceiveRetention::UnsettledChild)),
+            "pending Receive child must keep its exclusive custody, got {outcome:?}");
+        assert!(CHILD_PENDING.with(Cell::get));
+        assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
+    }
+}
+#[test]
+fn refused_receive_child_quarantine_cannot_yield_held_wait_ready(){
+    let scope=ReceiveScope::FileEntryZwWait(35);
+    held_zw(scope,Some(35),None);
+    CHILD_PENDING.with(|v|v.set(true));
+    ACK_ACKNOWLEDGED.with(|v|v.set(true));
+    REPLY_MAIN_SLOT.store(CHILD_REPLY,Ordering::Relaxed);
+    let outcome=unsafe{receive_after_reply(CHILD_REPLY,false,true,scope)};
+    assert!(matches!(outcome,ReceiveOutcome::RetainedFailure(ReceiveRetention::UnsettledChild)));
+    assert!(CHILD_PENDING.with(Cell::get));
+    assert_eq!(REPLY_MAIN_SLOT.load(Ordering::Relaxed),0);
+    assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
+}
+#[test]
+fn exact_child_quarantine_releases_conflict_before_held_wait_selection(){
+    let scope=ReceiveScope::FileEntryZwWait(35);
+    held_zw(scope,Some(35),None);
+    CHILD_PENDING.with(|v|v.set(true));
+    ACK_ACKNOWLEDGED.with(|v|v.set(false));
+    REPLY_MAIN_SLOT.store(CHILD_REPLY,Ordering::Relaxed);
+    let outcome=unsafe{receive_after_reply(CHILD_REPLY,false,true,scope)};
+    assert!(matches!(outcome,ReceiveOutcome::RetainedZwWaitReady(s) if s==scope));
+    assert!(!CHILD_PENDING.with(Cell::get));
+    assert_eq!(REPLY_MAIN_SLOT.load(Ordering::Relaxed),0);
+    assert_eq!(BLOCKING_RECEIVES.with(Cell::get),0);
+}
+#[test]
 fn parentless_autonomous_gate_still_excludes_held_zw_wait_receive(){
     let scope=ReceiveScope::FileEntryZwWait(35);
     held_zw(scope,Some(35),None);
@@ -443,7 +482,7 @@ fn a_refused_receive_child_ack_is_contained() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "receive after a refused child ACK:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 13 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 16 passed"), "every case ran:\n{stdout}");
 }
 
 #[test]
