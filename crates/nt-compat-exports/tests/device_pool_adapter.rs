@@ -943,6 +943,169 @@ fn actual_file_broker_frees_constructor_name_after_driver_replaces_field() {
     assert!(refused.no_root_owner);
 }
 
+// The source adapter's admitted CREATE tuple is a controlled input here. The
+// actual native storage row and pool generation are exercised below; physical
+// route/dispatch authentication needs its own root adapter fixture.
+#[derive(Clone, Copy)]
+struct CreateNameFixtureOwner {
+    file_id: u64,
+    binding: u64,
+    file: u64,
+    file_generation: u64,
+    name: u64,
+    name_generation: u64,
+    canonical_irp: u64,
+}
+
+unsafe fn populate_create_name_fixture(pool: &Pool, file_id: u64) -> (CreateNameFixtureOwner, u64) {
+    let name = ADDRESS + CAPACITY + 16;
+    let replacement = name + 0x100 + 16;
+    let exec = pool.inst.exec_pool_va;
+    write_volatile((exec + PAYLOAD + CAPACITY) as *mut u64, 0x100);
+    write_volatile((exec + PAYLOAD + CAPACITY + 8) as *mut u64, 25);
+    write_volatile((exec + PAYLOAD + CAPACITY + 0x110) as *mut u64, 0x100);
+    write_volatile((exec + PAYLOAD + CAPACITY + 0x118) as *mut u64, 26);
+    write_volatile(exec as *mut u64, PAYLOAD + CAPACITY + 0x220);
+    write_unaligned((exec + PAYLOAD) as *mut i16, nt_io_manager::WDM_X64_IO_TYPE_FILE);
+    write_unaligned((exec + PAYLOAD + 2) as *mut u16, WDM_X64_FILE_OBJECT_SIZE as u16);
+    write_unaligned((exec + PAYLOAD + 0x58) as *mut u16, 4);
+    write_unaligned((exec + PAYLOAD + 0x5a) as *mut u16, 4);
+    write_unaligned((exec + PAYLOAD + 0x60) as *mut u64, name);
+    write_unaligned((exec + replacement - FSD_POOL_VADDR) as *mut u16, b'\\' as u16);
+    write_unaligned((exec + replacement - FSD_POOL_VADDR + 2) as *mut u16, b'x' as u16);
+    native::protect_file_storage(pool.inst, file_id, ADDRESS).unwrap();
+    assert!(native::mark_file_bound(pool.inst, file_id, ADDRESS, 3));
+    (CreateNameFixtureOwner {
+        file_id, binding: 3, file: ADDRESS, file_generation: 24,
+        name, name_generation: 25, canonical_irp: 0x30000000002,
+    }, replacement)
+}
+
+// The current ordinary ExFreePool path reaches this real protection gate.
+// For GREEN replace the adapter with the dedicated CREATE-authorized native
+// deferred name-retirement receipt. Generic free must remain strict; the
+// ExFreePool wrapper already accepts STATUS_PENDING without a second send.
+unsafe fn active_create_name_free(
+    inst: DriverInstance, _owner: CreateNameFixtureOwner, address: u64,
+) -> nt_status::NtStatus {
+    let _projection = match native::generic_free_admission(inst, address) {
+        Ok(guard) => guard,
+        Err(status) => return status,
+    };
+    let Some(_pool) = hosted_instance_pool_lock(inst.exec_pool_va) else {
+        return nt_status::NtStatus::DEVICE_BUSY;
+    };
+    if hosted_instance_pool_free_unlocked(inst, address) { nt_status::NtStatus::SUCCESS }
+    else { nt_status::NtStatus::INVALID_HANDLE }
+}
+
+unsafe fn finish_legacy_fixture(pool: &Pool, owner: CreateNameFixtureOwner) {
+    assert!(native::mark_file_unbound_exact(pool.inst, owner.file_id, owner.file, owner.binding));
+    native::retire_file_storage(pool.inst, owner.file_id, owner.file).unwrap();
+    native::acknowledge_file_storage_retirement(
+        pool.inst, owner.file_id, owner.file, owner.file_generation,
+    ).unwrap();
+}
+
+#[test]
+fn exact_bound_create_defers_constructor_name_retirement_until_replacement_is_owned() {
+    // This is the real #910 physical owner shape, with exact old-name and File
+    // identities. The ordinary gate currently returns Busy for this valid case.
+    let (result, old_free, file_free) = {
+        let _serial = TEST_LOCK.lock().unwrap();
+        let domain = HostedDomainIdentity {
+            domain_id: nt_io_manager::HostedDomainId::new(910, 1), cookie: 910,
+        };
+        let pool = Pool::new(domain, 24, 0x910000);
+        unsafe {
+            let (owner, replacement) = populate_create_name_fixture(&pool, 910);
+            assert_eq!(native::file_storage_bound_generation(pool.inst, owner.file_id, owner.file), Some(3));
+            let result = active_create_name_free(pool.inst, owner, owner.name);
+            let (old_free, file_free) = {
+                let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
+                (hosted_instance_pool_allocation_is_free_unlocked(pool.inst, owner.name),
+                    hosted_instance_pool_allocation_is_free_unlocked(pool.inst, owner.file))
+            };
+            if result != nt_status::NtStatus::PENDING && old_free == Some(false) {
+                // Retire the still-original row through its known legacy path so
+                // the intentional RED cannot poison the shared native fixture.
+                finish_legacy_fixture(&pool, owner);
+            } else {
+                // The first GREEN is an unconsumed retirement request, not a
+                // physical allocation release. Driver can now install replacement.
+                write_unaligned((pool.inst.exec_pool_va + PAYLOAD + 0x60) as *mut u64, replacement);
+                // The second adoption slice replaces this isolated fixture tail
+                // with exact replacement reconciliation and full teardown.
+                core::mem::forget(pool);
+            }
+            (result, old_free, file_free)
+        }
+    };
+    assert_eq!(result, nt_status::NtStatus::PENDING,
+        "exact CREATE name retirement must establish deferred ownership");
+    assert_eq!(old_free, Some(false), "old allocation stays pinned until replacement adoption");
+    assert_eq!(file_free, Some(false), "FILE_OBJECT itself must remain owned");
+}
+
+#[test]
+fn scoped_create_name_free_controls_keep_other_owners_fenced() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    let domain = HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId::new(911, 1), cookie: 911,
+    };
+    let pool = Pool::new(domain, 24, 0x911000);
+    unsafe {
+        let (owner, replacement) = populate_create_name_fixture(&pool, 911);
+        let mut wrong_file = owner; wrong_file.file_id += 1;
+        let mut wrong_bind = owner; wrong_bind.binding += 1;
+        let mut wrong_generation = owner; wrong_generation.name_generation += 1;
+        let mut foreign = pool.inst;
+        foreign.domain = HostedDomainIdentity {
+            domain_id: nt_io_manager::HostedDomainId::new(912, 1), cookie: 912,
+        };
+        for (inst, proof, requested) in [
+            (pool.inst, wrong_file, owner.name),
+            (pool.inst, wrong_bind, owner.name),
+            (pool.inst, wrong_generation, owner.name),
+            (foreign, owner, owner.name),
+            (pool.inst, owner, owner.file),
+            (pool.inst, owner, owner.name + 1),
+        ] {
+            let status = active_create_name_free(inst, proof, requested);
+            assert_ne!(status, nt_status::NtStatus::PENDING);
+            assert_ne!(status, nt_status::NtStatus::SUCCESS);
+        }
+        // Change the *physical* generation while the captured row still names
+        // the old one. Numeric address equality cannot prove the same allocation.
+        {
+            let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
+            write_volatile((pool.inst.exec_pool_va + owner.name - FSD_POOL_VADDR - 8) as *mut u64, 91);
+        }
+        let status = active_create_name_free(pool.inst, owner, owner.name);
+        assert_ne!(status, nt_status::NtStatus::PENDING);
+        assert_ne!(status, nt_status::NtStatus::SUCCESS);
+        {
+            let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
+            write_volatile((pool.inst.exec_pool_va + owner.name - FSD_POOL_VADDR - 8) as *mut u64, owner.name_generation);
+        }
+        // A mutable descriptor alone is not a name transfer.
+        write_unaligned((pool.inst.exec_pool_va + PAYLOAD + 0x60) as *mut u64, replacement);
+        let status = active_create_name_free(pool.inst, owner, owner.name);
+        assert_ne!(status, nt_status::NtStatus::PENDING);
+        assert_ne!(status, nt_status::NtStatus::SUCCESS);
+        assert!(native::generic_free_admission(pool.inst, owner.file).is_err());
+        assert!(native::generic_free_admission(pool.inst, owner.name).is_err());
+        drop(native::generic_free_admission(pool.inst, replacement).unwrap());
+        {
+            let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
+            assert_eq!(hosted_instance_pool_allocation_is_free_unlocked(pool.inst, owner.name), Some(false));
+            assert_eq!(hosted_instance_pool_allocation_is_free_unlocked(pool.inst, owner.file), Some(false));
+            assert_eq!(hosted_instance_pool_allocation_is_free_unlocked(pool.inst, replacement), Some(false));
+        }
+        finish_legacy_fixture(&pool, owner);
+    }
+}
+
 #[test]
 fn file_ack_tombstone_uses_durable_storage_before_reserve() {
     let source = include_str!("../../../components/ntos-executive/src/hosted_device_allocations.rs");
