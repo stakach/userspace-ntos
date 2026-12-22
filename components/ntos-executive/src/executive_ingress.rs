@@ -427,6 +427,11 @@ pub(crate) unsafe fn receive_waiting(
         }
         if matches!(scope, ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)
                 | ReceiveScope::QueuedFileEntryZwWait { .. }) {
+            // A selected Receive child carries independent exact root custody.
+            // A refused quarantine does not release it, even if this wait is ready.
+            if runtime::receive_child_pending() {
+                return ReceiveOutcome::RetainedFailure(ReceiveRetention::UnsettledChild);
+            }
             match crate::driver_launch::retained_zw_wait_receive_ready(scope) {
                 Ok(true) => return ReceiveOutcome::RetainedZwWaitReady(scope),
                 Ok(false) => {}
