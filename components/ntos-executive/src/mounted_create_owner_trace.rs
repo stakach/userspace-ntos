@@ -85,39 +85,25 @@ pub(crate) fn lookup_progress(
         return;
     }
     let now = crate::monotonic_time_100ns();
-    crate::print_str(b"[mounted-create-lookup] irp/mount/cache-copies/physical-settlements/park-elapsed-ms/owner-phase/t_ms=");
-    crate::print_hex_u64(irp);
-    crate::print_str(b"/");
-    crate::print_u64(physical_mount);
-    crate::print_str(b"/");
-    crate::print_u64(attribution.copied_cache_completions());
-    crate::print_str(b"/");
-    crate::print_u64(attribution.physical_settlements());
-    crate::print_str(b"/");
-    print_elapsed_ms(owner.map(|owner| owner.parked_100ns), Some(now));
-    crate::print_str(b"/");
-    if let Some(owner) = owner {
-        crate::print_u64(owner.phase as u64);
-    } else {
-        crate::print_str(b"-");
-    }
-    crate::print_str(b"/");
-    crate::print_u64(now / 10_000);
-    crate::print_str(b" directory-cache/fat-cache/directory-physical/fat-physical=");
-    for (index, value) in [
+    let park_elapsed_ms = owner.and_then(|owner| now.checked_sub(owner.parked_100ns))
+        .map(|elapsed| elapsed / 10_000);
+    let owner_phase = owner.map(|owner| owner.phase as u64);
+    let elapsed: &dyn core::fmt::Display = match &park_elapsed_ms {
+        Some(value) => value,
+        None => &"-",
+    };
+    let phase: &dyn core::fmt::Display = match &owner_phase {
+        Some(value) => value,
+        None => &"-",
+    };
+    crate::serial_records::print_exact_line(format_args!(
+        "[mounted-create-lookup] irp/mount/cache-copies/physical-settlements/park-elapsed-ms/owner-phase/t_ms=0x{irp:016x}/{physical_mount}/{}/{}/{elapsed}/{phase}/{} directory-cache/fat-cache/directory-physical/fat-physical={}/{}/{}/{} cached-contiguous-fat-links/same-fat-sector={}/{} terminal={}",
+        attribution.copied_cache_completions(), attribution.physical_settlements(), now / 10_000,
         attribution.directory_cache_copies, attribution.fat_cache_copies,
         attribution.directory_physical_settlements, attribution.fat_physical_settlements,
-    ].into_iter().enumerate() {
-        if index != 0 { crate::print_str(b"/"); }
-        crate::print_u64(value);
-    }
-    crate::print_str(b" cached-contiguous-fat-links/same-fat-sector=");
-    crate::print_u64(attribution.cached_contiguous_fat_links);
-    crate::print_str(b"/");
-    crate::print_u64(attribution.cached_contiguous_same_fat_sector_links);
-    crate::print_str(b" terminal=");
-    crate::print_u64(u64::from(terminal));
-    crate::print_str(b"\n");
+        attribution.cached_contiguous_fat_links, attribution.cached_contiguous_same_fat_sector_links,
+        u64::from(terminal),
+    ));
 }
 
 fn print_elapsed_ms(start: Option<u64>, end: Option<u64>) {
