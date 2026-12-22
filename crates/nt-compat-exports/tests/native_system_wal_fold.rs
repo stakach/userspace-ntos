@@ -13,14 +13,14 @@ fn source(name: &str) -> String {
 #[test]
 fn draining_route_defers_system_fold_before_snapshot_io() {
     let fold = source("writable_fs/system_wal_fold.rs");
-    let entry = &fold[fold.find("pub(crate) unsafe fn fold_system_wal_if_dirty()").unwrap()..];
+    let entry = &fold[fold.find("pub(crate) unsafe fn fold_system_wal_if_dirty(").unwrap()..];
     let draining = entry.find("Some(BlockSourceKind::Draining)")
         .expect("storage handoff must explicitly defer a new fold");
     let defer = entry[draining..]
         .find("return Err(nt_fs::STATUS_DEVICE_NOT_READY)")
         .expect("handoff is a retryable condition, not a failed fold") + draining;
     assert!(defer < entry.find("ensure_mounted()?").unwrap()
-        && defer < entry.find("prepare_fold_admission(BlockSourceKind::Boot)").unwrap(),
+        && defer < entry.find("prepare_fold_admission(BlockSourceKind::Boot,").unwrap(),
         "the initial draining route must refuse before mounting or beginning admission");
     let retry = &fold[fold.find("unsafe fn retry_pre_capacity_fold()").unwrap()
         ..fold.find("fn observe_fold_manifest(").unwrap()];
@@ -34,7 +34,7 @@ fn draining_route_defers_system_fold_before_snapshot_io() {
         && observe.contains("BlockSourceKind::Draining => Err(nt_fs::STATUS_DEVICE_NOT_READY)"),
         "only the Boot route may peek the synchronous continuation");
     let prepare = &fold[fold.find("unsafe fn prepare_fold_admission(").unwrap()
-        ..fold.find("pub(crate) unsafe fn fold_system_wal_if_dirty()").unwrap()];
+        ..fold.find("pub(crate) unsafe fn fold_system_wal_if_dirty(").unwrap()];
     assert!(prepare.find("exec_block_route_kind(mount) != Some(route)").unwrap()
         < prepare.find("observe_fold_manifest(").unwrap(),
         "new admission must authenticate the route before observing the reserve");
@@ -49,12 +49,12 @@ fn draining_route_defers_system_fold_before_snapshot_io() {
 fn v2_fold_owns_cm_checkpoint_and_exact_reserve_until_two_slots_and_rollover() {
     let fold = source("writable_fs/system_wal_fold.rs");
     let native = source("writable_fs/system_wal_fold/native.rs");
-    let entry = &fold[fold.find("pub(crate) unsafe fn fold_system_wal_if_dirty()").unwrap()..];
+    let entry = &fold[fold.find("pub(crate) unsafe fn fold_system_wal_if_dirty(").unwrap()..];
     assert!(entry.find("BlockSourceKind::Native").unwrap()
         < entry.find("ensure_mounted()?").unwrap(),
         "native cutover must enter the retained fold before any synchronous mount I/O");
     let stage = &native[native.find("unsafe fn advance_recheck()").unwrap()
-        ..native.find("pub(super) unsafe fn fold_system_wal_native()").unwrap()];
+        ..native.find("pub(super) unsafe fn fold_system_wal_native(").unwrap()];
     assert!(stage.contains("take_rechecked_wal_continuation(id)")
         && stage.contains("FileSystem::from_volume_snapshot(baseline.as_slice())")
         && stage.contains("stage_prepared_checkpoint(&mut staged, &prepared)")
@@ -141,7 +141,7 @@ fn pending_cm_ack_redrives_before_generic_snapshot_or_timer_gate() {
     let start = service.find("fn finalize_service_loop_work(").unwrap();
     let body = &service[start..];
     let pending = body.find("system_wal_fold_ack_pending()").expect("pending ACK gate");
-    let redrive = body.find("fold_system_wal_if_dirty()").expect("exact ACK redrive");
+    let redrive = body.find("fold_system_wal_if_dirty(").expect("exact ACK redrive");
     let generic = body.find("checkpoint_dirty_volume()").expect("generic snapshot");
     assert!(pending < redrive && redrive < generic,
         "an ACK held under the reserve must redrive before generic snapshot acquisition");
@@ -259,7 +259,7 @@ fn pre_capacity_owner_keeps_its_retry_deadline_and_required_checkpoint() {
         ..service.find("fn finalize_service_loop_work(").unwrap()];
     let owner = entry.find("pre_capacity_fold_retry_deadline()").unwrap();
     let early = entry.find("now < deadline").unwrap();
-    let fold = entry.find("fold_system_wal_if_dirty()").unwrap();
+    let fold = entry.find("fold_system_wal_if_dirty(").unwrap();
     let guard = entry.find("pre_capacity_fold_retry_deadline().is_none()").unwrap();
     let retry = entry[guard..].find("SYSTEM_WAL_FOLD_RETRY_100NS.store(").unwrap() + guard;
     let rearm = entry[guard..].find("rearm_registered_active_delay_timer()").unwrap() + guard;
@@ -272,7 +272,7 @@ fn pre_capacity_owner_keeps_its_retry_deadline_and_required_checkpoint() {
         "the owner records its completion-clock deadline and arms that wake");
     let required = &service[service.find("fn checkpoint_service_loop_volume(").unwrap()..];
     let fold_gate = required.split("let fold_status = if").nth(1).unwrap()
-        .split("fold_system_wal_if_dirty()").next().unwrap();
+        .split("fold_system_wal_if_dirty(").next().unwrap();
     assert!(fold_gate.contains("|| crate::writable_fs::pre_capacity_fold_retry_deadline().is_some()"),
         "an owned preparation must keep explicit checkpoint admission owed after dirty cadence clears");
 }

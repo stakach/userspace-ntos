@@ -17,7 +17,7 @@ fn reset_case(system_suffix: bool, fence_valid: bool, cm_dirty: bool) {
     CM_CLEAN.store(!cm_dirty, Ordering::Release);
 }
 fn admit() -> Result<bool, u32> {
-    unsafe { fold_system_wal_if_dirty() }
+    unsafe { fold_system_wal_if_dirty(b"fixture") }
 }
 fn assert_admitted_image(prepared: bool) {
     assert!(CAPACITY_FENCED.load(Ordering::Acquire));

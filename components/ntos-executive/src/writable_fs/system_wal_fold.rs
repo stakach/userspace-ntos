@@ -39,6 +39,8 @@ struct PreCapacityFold {
     mount: SectionMountId,
     manifest: WalSnapshotManifest,
     phase: PreCapacityPhase,
+    // Diagnostic origin only; retained across capacity and header retries.
+    trigger: &'static [u8],
 }
 
 enum PreCapacityPhase {
@@ -185,7 +187,7 @@ pub(crate) unsafe fn redrive_retained_system_wal_fold_after_native_completion() 
     }
     // The retained checkpoint token and reserve remain installed on any uncertain CM receipt.
     // A later pump pass may retry only that same acknowledgement and installation.
-    fold_system_wal_if_dirty().is_ok()
+    fold_system_wal_if_dirty(b"ack-redrive").is_ok()
 }
 
 /// Borrow the retained physical lease without transferring it to a recover/rollover operation
@@ -317,7 +319,7 @@ unsafe fn admit_pre_capacity_fold(
     }
     let work = (&mut *core::ptr::addr_of_mut!(PRE_CAPACITY_FOLD)).take()
         .expect("admitted pre-capacity fold");
-    enter_admitted_fold(lease, Some(work.prepared), observed, route)
+    enter_admitted_fold(lease, Some(work.prepared), observed, route, work.trigger)
 }
 
 unsafe fn retry_pre_capacity_fold() -> Result<bool, u32> {
@@ -391,7 +393,7 @@ fn observe_fold_manifest(
     }
 }
 
-unsafe fn prepare_fold_admission(route: BlockSourceKind) -> Result<bool, u32> {
+unsafe fn prepare_fold_admission(route: BlockSourceKind, trigger: &'static [u8]) -> Result<bool, u32> {
     if route == BlockSourceKind::Native {
         super::system_wal_batch_native::request_drain_if_active()?;
     }
@@ -424,7 +426,7 @@ unsafe fn prepare_fold_admission(route: BlockSourceKind) -> Result<bool, u32> {
         // Keep the exact CM owner before any fallible local admission. This is
         // the only pre-capacity slot; the lease prevents competing preparation.
         *core::ptr::addr_of_mut!(PRE_CAPACITY_FOLD) = Some(PreCapacityFold {
-            prepared, mount, manifest,
+            prepared, mount, manifest, trigger,
             phase: PreCapacityPhase::Waiting { retry_after_100ns: 0, last_status: None },
         });
         trace_fold_admission(route_name, &manifest, restored_required, Some(true), 0);
@@ -448,12 +450,12 @@ unsafe fn prepare_fold_admission(route: BlockSourceKind) -> Result<bool, u32> {
         return Ok(false);
     }
     system_snapshot_capacity::begin_fold(None)?;
-    enter_admitted_fold(lease, None, manifest, route)
+    enter_admitted_fold(lease, None, manifest, route, trigger)
 }
 
 /// Background/shutdown checkpoint boundary. A clean CM observation has no image to fold.
 /// An ambiguous ACK may be retried; an uncertain physical fold refuses reentry.
-pub(crate) unsafe fn fold_system_wal_if_dirty() -> Result<bool, u32> {
+pub(crate) unsafe fn fold_system_wal_if_dirty(trigger: &'static [u8]) -> Result<bool, u32> {
     if volume_owner::owns_volume() { return Err(snapshot_storage::BUSY); }
     // The timer invokes this under a rewindable transient scope. CM checkpoint bytes and the
     // folded live file survive that scope; allocate every retained owner and image durably.
@@ -471,7 +473,7 @@ pub(crate) unsafe fn fold_system_wal_if_dirty() -> Result<bool, u32> {
     }
     match crate::fs_loader::exec_fs_mount_identity()
         .and_then(crate::fs_loader::exec_block_route_kind) {
-        Some(BlockSourceKind::Native) => return native::fold_system_wal_native(),
+        Some(BlockSourceKind::Native) => return native::fold_system_wal_native(trigger),
         Some(BlockSourceKind::Draining) => return Err(nt_fs::STATUS_DEVICE_NOT_READY),
         Some(BlockSourceKind::Boot) | None => {}
     }
@@ -482,8 +484,8 @@ pub(crate) unsafe fn fold_system_wal_if_dirty() -> Result<bool, u32> {
     // ensure_mounted may have published the mount, or storage may now be native.
     match crate::fs_loader::exec_fs_mount_identity()
         .and_then(crate::fs_loader::exec_block_route_kind) {
-        Some(BlockSourceKind::Native) => native::fold_system_wal_native(),
-        Some(BlockSourceKind::Boot) => prepare_fold_admission(BlockSourceKind::Boot),
+        Some(BlockSourceKind::Native) => native::fold_system_wal_native(trigger),
+        Some(BlockSourceKind::Boot) => prepare_fold_admission(BlockSourceKind::Boot, trigger),
         _ => Err(nt_fs::STATUS_DEVICE_NOT_READY),
     }
 }
@@ -492,11 +494,11 @@ unsafe fn enter_admitted_fold(
     mut lease: snapshot_storage::Lease,
     prepared: Option<PreparedSystemHiveCheckpoint>,
     manifest: WalSnapshotManifest,
-    route: BlockSourceKind,
+    route: BlockSourceKind, trigger: &'static [u8],
 ) -> Result<bool, u32> {
     if route == BlockSourceKind::Native {
         let mount = *lease.identity();
-        return Err(native::begin_recheck_with_prepared(lease, prepared, manifest, mount, None));
+        return Err(native::begin_recheck_with_prepared(lease, prepared, manifest, mount, None, trigger));
     }
     let store = lease.store();
     let (old_continuation, old_pair, refused) = match snapshot_storage::take_wal_continuation(&mut lease) {
