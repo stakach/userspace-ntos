@@ -1070,8 +1070,8 @@ pub(super) fn pending_create_name_for_file(
 }
 
 /// Reconcile only a name retirement previously requested by the exact CREATE owner.
-/// The caller owns source admission; these callbacks check other source ownership under the
-/// existing source -> catalog -> pool order and acknowledge the committed old-name free.
+/// The caller owns source admission; the callback checks other source ownership under the
+/// existing source -> catalog -> pool order.
 /// A binding-only request is restricted to the authenticated retiring File path.
 pub(super) unsafe fn reconcile_create_name(
     inst: DriverInstance,
@@ -1081,7 +1081,6 @@ pub(super) unsafe fn reconcile_create_name(
     canonical_irp: Option<u64>,
     retiring: bool,
     mut source_can_retire: impl FnMut(SourcePoolAllocationIdentity) -> bool,
-    old_released: impl FnOnce(SourcePoolAllocationIdentity),
 ) -> Result<(), nt_status::NtStatus> {
     let _guard = lock();
     let domain = validate_arena(inst)?;
@@ -1154,7 +1153,6 @@ pub(super) unsafe fn reconcile_create_name(
     row.name = replacement;
     row.deferred_name_replacement = None;
     row.deferred_name_owner = None;
-    old_released(old_name);
     Ok(())
 }
 

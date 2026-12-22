@@ -1030,7 +1030,7 @@ unsafe fn reconcile_create_name_fixture(
 ) -> Result<(), nt_status::NtStatus> {
     native::reconcile_create_name(
         pool.inst, owner.file_id, owner.file, owner.binding, Some(owner.canonical_irp),
-        retiring, allow, |_| {},
+        retiring, allow,
     )
 }
 
