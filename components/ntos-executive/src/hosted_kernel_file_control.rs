@@ -577,11 +577,26 @@ pub(crate) unsafe fn submit_wait(
     // Kernel-only fixture proof. Capture the exact typed wait and admit at
     // most sixteen rows, including their later semantic ACK retirement.
     #[cfg(feature = "mup-provider-kernel-only")]
-    let fixture_receipt = {
+    let fixture_identity = {
         static RECEIPTS: AtomicU64 = AtomicU64::new(0);
-        matches!(&target, WaitTarget::Thread(_)) && timeout_code == 2
-            && RECEIPTS.fetch_add(1, Ordering::Relaxed) < 16
+        if let WaitTarget::Thread(reference) = &target {
+            if timeout_code == 2 && RECEIPTS.fetch_add(1, Ordering::Relaxed) < 16 {
+                crate::service_sec_image::with_provider_process_manager(|pm| {
+                    let entry = pm.inspect_native_close_target(caller, handle)?;
+                    let nt_process::HandleObject::Thread(tid) = reference.object() else {
+                        return Err(nt_process::STATUS_INVALID_HANDLE);
+                    };
+                    if entry.object() != reference.object() {
+                        return Err(nt_process::STATUS_INVALID_HANDLE);
+                    }
+                    let lifetime = pm.thread_lifetime(tid).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+                    Ok((entry.table_owner(), lifetime))
+                }).ok()
+            } else { None }
+        } else { None }
     };
+    #[cfg(feature = "mup-provider-kernel-only")]
+    let fixture_receipt = fixture_identity.is_some();
     let work = WaitWork {
         route, dispatch, reply, token, actor, target, deadline,
         selected_status: None, retry_at_100ns: None, reply_entered: false,
@@ -603,10 +618,13 @@ pub(crate) unsafe fn submit_wait(
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
     #[cfg(feature = "mup-provider-kernel-only")]
-    if fixture_receipt {
+    if let Some((table, lifetime)) = fixture_identity {
+        let original = caller.original_thread();
         crate::serial_records::print_exact_line(format_args!(
-            "[native-thread-wait-park] handle=0x{handle:016x} token={token} route={} epoch={} reply={reply} timeout={}",
+            "[native-thread-wait-park] handle=0x{handle:016x} token={token} route={} epoch={} reply={reply} timeout={} table={table} caller-pid={} caller-tid={} caller-gen={} target-pid={} target-tid={} target-gen={}",
             route.badge(), dispatch.epoch(), timeout_arg as i64,
+            original.process_id(), original.thread_id(), original.generation(),
+            lifetime.process_id(), lifetime.thread_id(), lifetime.generation(),
         ));
     }
     None

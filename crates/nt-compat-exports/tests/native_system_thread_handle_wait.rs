@@ -84,7 +84,12 @@ fn real_pm_thread_reference_survives_handle_close_and_observes_termination() {
     assert_eq!(tagged_reference.object(),HandleObject::Thread(thread));
     assert_eq!(pm.close_native_ps_handle(kernel,tagged).unwrap().object(),HandleObject::Thread(thread));
     tagged_reference.release(&mut pm).unwrap();
-    pm.close_handle(creator,public).unwrap();
+    let closed=pm.close_native_handle(kernel,u64::from(public)).unwrap();
+    assert_eq!((closed.table_owner(),closed.handle(),closed.into_object()),
+        (creator,public,HandleObject::Thread(thread)));
+    assert_eq!(pm.lookup_handle(creator,public),None);
+    assert_eq!(pm.reference_native_ps_handle(kernel,u64::from(public),Some(PsHandleType::Thread),SYNCHRONIZE).unwrap_err(),
+        nt_process::STATUS_INVALID_HANDLE,"the old slot is invalid before any reuse");
     let reused=pm.insert_handle(creator,HandleObject::Thread(creator_tid),SYNCHRONIZE).unwrap();
     assert_eq!(reused,public,"fixture reuses the closed handle-table slot");
     assert_eq!(pm.lookup_handle(creator,reused),Some(HandleObject::Thread(creator_tid)));

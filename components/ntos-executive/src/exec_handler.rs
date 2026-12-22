@@ -21966,6 +21966,18 @@ impl ExecNtHandler {
                 };
             }
         };
+        #[cfg(feature = "mup-provider-kernel-only")]
+        let fixture_close = {
+            static RECEIPTS: AtomicU64 = AtomicU64::new(0);
+            if let nt_process::HandleObject::Thread(tid) = closed.object() {
+                if RECEIPTS.fetch_add(1, Ordering::Relaxed) < 32 {
+                    self.pm.thread_lifetime(tid).map(|lifetime| (
+                        closed.table_owner(), lifetime,
+                        self.pm.lookup_handle(closed.table_owner(), closed.handle()).is_none(),
+                    ))
+                } else { None }
+            } else { None }
+        };
         unsafe {
             driver_launch::driver_registry_value_transfers::cancel_closed_handle(
                 closed.table_owner(),
@@ -21987,6 +21999,16 @@ impl ExecNtHandler {
             driver_launch::pump_hosted_file_lifecycle();
         }
         PM_HANDLES_CLOSED.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "mup-provider-kernel-only")]
+        if let Some((table, lifetime, removed)) = fixture_close {
+            let original = caller.original_thread();
+            crate::serial_records::print_exact_line(format_args!(
+                "[native-thread-close] handle=0x{value:016x} table={table} caller-pid={} caller-tid={} caller-gen={} target-pid={} target-tid={} target-gen={} removed={}",
+                original.process_id(), original.thread_id(), original.generation(),
+                lifetime.process_id(), lifetime.thread_id(), lifetime.generation(),
+                u8::from(removed),
+            ));
+        }
         Ok(true)
     }
 

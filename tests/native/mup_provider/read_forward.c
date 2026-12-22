@@ -15,7 +15,6 @@ typedef void *HANDLE;
 #define STATUS_OBJECT_PATH_NOT_FOUND ((NTSTATUS)0xc000003au)
 #define STATUS_IO_DEVICE_ERROR ((NTSTATUS)0xc0000185u)
 #define STATUS_TIMEOUT ((NTSTATUS)0x102)
-#define STATUS_INVALID_HANDLE ((NTSTATUS)0xc0000008u)
 #define SYNCHRONIZE 0x00100000u
 #define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xc0000016u)
 #define NT_SUCCESS(status) ((status) >= 0)
@@ -952,15 +951,14 @@ static NTSTATUS CheckThreadWaitAndClose(void)
     NTSTATUS close = ZwClose(handle);
     if (close == STATUS_SUCCESS)
         __atomic_store_n(&ThreadWaitHandle, NULL, __ATOMIC_RELEASE);
-    /* No new handles may be allocated by this fixture between close and rewait. */
-    NTSTATUS rewait = close == STATUS_SUCCESS
-        ? ZwWaitForSingleObject(handle, 0, &zero) : STATUS_UNSUCCESSFUL;
-    DbgPrint("[thread-wait-closed] handle=0x%08x%08x close=0x%08x rewait=0x%08x\n",
+    /* The shared System handle slot can be reused by another provider as
+     * soon as ZwClose returns. The root records the exact removed Thread. */
+    DbgPrint("[thread-wait-closed] handle=0x%08x%08x close=0x%08x\n",
              (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
-             (uint32_t)close, (uint32_t)rewait);
+             (uint32_t)close);
     return poll == STATUS_TIMEOUT && timeout == STATUS_TIMEOUT && previous == 0 &&
         joined == STATUS_SUCCESS && signaled == STATUS_SUCCESS &&
-        close == STATUS_SUCCESS && rewait == STATUS_INVALID_HANDLE
+        close == STATUS_SUCCESS
         ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
 }
 
