@@ -212,6 +212,9 @@ pub(crate) struct QueuedCallbackSelector {
 }
 
 impl QueuedCallbackSelector {
+    /// Globally issued claim identity; used only with revalidated current custody.
+    pub(crate) fn sequence(self) -> u64 { self.claim.sequence }
+
     /// Whether `self` is a refreshed witness of `retired`'s own claim: the same queue row
     /// generation under a changed physical identity. A reused slot or another key is not.
     pub(crate) fn refreshes(self, retired: Self) -> bool {

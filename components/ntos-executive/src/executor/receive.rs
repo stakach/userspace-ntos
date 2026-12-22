@@ -516,8 +516,10 @@ unsafe fn prepare_receive(
         }
     }
     if scope == ReceiveScope::Isolated && !add_device {
-        if let Some(token) = ingress.parked_turns.queued_zw_wait_receive_token() {
-            scope = ReceiveScope::QueuedZwWait(token);
+        match ingress.parked_turns.queued_zw_wait_receive_scope() {
+            Ok(Some(selected)) => scope = selected,
+            Ok(None) => {}
+            Err(()) => return fail(exit, b"queued-zw-wait-receive-scope"),
         }
     }
     ControlFlow::Continue((parked_receive_blocks(ingress, nt_handler), scope))

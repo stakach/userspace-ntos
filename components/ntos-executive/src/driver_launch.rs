@@ -81280,11 +81280,59 @@ pub(crate) unsafe fn generic_file_entry_receive_scope() -> GenericFileEntryRecei
     Scope::Exact(receipt)
 }
 
-/// The selected queued claim may keep its exact Zw wait across the ACK and
-/// subsequent receive. The globally issued wait token identifies this wake.
-pub(crate) unsafe fn queued_zw_wait_receive_token(selector: QueuedCallbackSelector) -> Option<u64> {
-    let wait = hosted_work_queue_owner::queued_callback_retained_service_wait(selector)?;
-    hosted_kernel_file_control::retains_wait_for_owner(wait).then_some(wait.token)
+/// A queued claim and its newer Hook File can independently own waits. Keep
+/// both wake identities without opening a different queue claim or File row.
+struct QueuedZwWaitReceiveSelection {
+    scope: crate::executive_ingress::ReceiveScope,
+    callback: Option<crate::win32k_glue::ServiceWaitYield>,
+    file: Option<crate::win32k_glue::ServiceWaitYield>,
+    floor: u64,
+}
+
+unsafe fn select_queued_zw_wait_receive(
+    selector: QueuedCallbackSelector,
+) -> Result<Option<QueuedZwWaitReceiveSelection>, ()> {
+    use crate::executive_ingress::ReceiveScope;
+    if !matches!(queued_callback_root_action(),
+        Some(QueuedCallbackRootAction::NeedsChild(current)
+            | QueuedCallbackRootAction::ResumeRecordedStep(current)
+            | QueuedCallbackRootAction::RetryRestore(current)
+            | QueuedCallbackRootAction::ServiceOwnedWait(current)) if current == selector)
+    {
+        return Ok(None);
+    }
+    let floor = queued_callback_file_floor(selector).ok_or(())?;
+    let callback = hosted_work_queue_owner::queued_callback_retained_service_wait(selector)
+        .filter(|wait| hosted_kernel_file_control::has_wait_owner(*wait));
+    if callback.is_some_and(|wait| !hosted_kernel_file_control::retains_wait_for_owner(wait)) {
+        return Err(());
+    }
+    let file = if hosted_file_owners::entry_file_wait_candidate_after(floor)
+        .is_some_and(|wait| hosted_kernel_file_control::has_wait_owner(wait))
+    {
+        let wait = hosted_file_owners::retained_entry_file_wait_after(floor)
+            .ok_or(())?.wait();
+        if !hosted_kernel_file_control::retains_wait_for_owner(wait) { return Err(()); }
+        Some(wait)
+    } else {
+        None
+    };
+    let scope = if let Some(file) = file {
+        ReceiveScope::QueuedFileEntryZwWait {
+            claim: selector.sequence(), file: file.token, queued: callback.map(|wait| wait.token),
+        }
+    } else if let Some(callback) = callback {
+        ReceiveScope::QueuedZwWait(callback.token)
+    } else {
+        return Ok(None);
+    };
+    Ok(Some(QueuedZwWaitReceiveSelection { scope, callback, file, floor }))
+}
+
+pub(crate) unsafe fn queued_zw_wait_receive_scope(
+    selector: QueuedCallbackSelector,
+) -> Result<Option<crate::executive_ingress::ReceiveScope>, ()> {
+    Ok(select_queued_zw_wait_receive(selector)?.map(|selection| selection.scope))
 }
 
 /// Read-only readiness at the same receive boundary, including after a native
@@ -81293,26 +81341,39 @@ pub(crate) unsafe fn retained_zw_wait_receive_ready(
     scope: crate::executive_ingress::ReceiveScope,
 ) -> Result<bool, ()> {
     use crate::executive_ingress::ReceiveScope;
-    let (wait, token) = match scope {
+    match scope {
         ReceiveScope::FileEntryZwWait(token) => {
             let GenericFileEntryReceiveScope::Exact(selector) = generic_file_entry_receive_scope()
                 else { return Err(()); };
-            (selector.wait(), token)
+            let wait = selector.wait();
+            if wait.token != token { return Err(()); }
+            hosted_kernel_file_control::wait_receive_ready_for_owner(wait, true)
         }
-        ReceiveScope::QueuedZwWait(token) => {
+        ReceiveScope::QueuedZwWait(_) | ReceiveScope::QueuedFileEntryZwWait { .. } => {
             let selector = match queued_callback_root_action() {
-                Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)
-                    | QueuedCallbackRootAction::RetryRestore(selector)) => selector,
+                Some(QueuedCallbackRootAction::NeedsChild(selector)
+                    | QueuedCallbackRootAction::ResumeRecordedStep(selector)
+                    | QueuedCallbackRootAction::RetryRestore(selector)
+                    | QueuedCallbackRootAction::ServiceOwnedWait(selector)) => selector,
                 _ => return Err(()),
             };
-            let wait = hosted_work_queue_owner::queued_callback_retained_service_wait(selector)
-                .ok_or(())?;
-            (wait, token)
+            let selected = select_queued_zw_wait_receive(selector)?.ok_or(())?;
+            if selected.scope != scope { return Err(()); }
+            if let Some(wait) = selected.callback {
+                // Root settlement may reconcile this ACK before the child,
+                // but an acknowledged callback cannot restore over that child.
+                let allow_restore = !generic_file_pump_unsettled_after(selected.floor);
+                if hosted_kernel_file_control::wait_receive_ready_for_owner(wait, allow_restore)? {
+                    return Ok(true);
+                }
+            }
+            if let Some(wait) = selected.file {
+                return hosted_kernel_file_control::wait_receive_ready_for_owner(wait, true);
+            }
+            Ok(false)
         }
-        _ => return Err(()),
-    };
-    if wait.token != token { return Err(()); }
-    hosted_kernel_file_control::wait_receive_ready_for_owner(wait)
+        _ => Err(()),
+    }
 }
 
 /// The newest exact suspended Hook File invocation may ACK its own Zw wait,

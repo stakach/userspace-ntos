@@ -17,6 +17,7 @@ pub(crate) enum ReceiveScope {
     OrdinaryExecutor,
     FileEntryZwWait(u64),
     QueuedZwWait(u64),
+    QueuedFileEntryZwWait { claim: u64, file: u64, queued: Option<u64> },
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -424,7 +425,8 @@ pub(crate) unsafe fn receive_waiting(
                 return ReceiveOutcome::RetainedFailure(ReceiveRetention::Boundary(refusal));
             }
         }
-        if matches!(scope, ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)) {
+        if matches!(scope, ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)
+                | ReceiveScope::QueuedFileEntryZwWait { .. }) {
             match crate::driver_launch::retained_zw_wait_receive_ready(scope) {
                 Ok(true) => return ReceiveOutcome::RetainedZwWaitReady(scope),
                 Ok(false) => {}
@@ -650,7 +652,8 @@ unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool, blocking: bool, 
                 print_str(b"\n");
             }
             let retry_scope = match scope {
-                ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_) => scope,
+                ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)
+                | ReceiveScope::QueuedFileEntryZwWait { .. } => scope,
                 _ => ReceiveScope::Isolated,
             };
             return receive_waiting(0, blocking, retry_scope);

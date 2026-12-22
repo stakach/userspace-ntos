@@ -70,7 +70,7 @@ use std::sync::Mutex;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Turn { Next, Exit }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64) }
+enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim:u64, file:u64, queued:Option<u64> } }
 
 /// What the queue owner selects for the root now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -131,7 +131,7 @@ impl ParkedTurns {
     fn file_entry_receive_token(&self)->Option<u64> {
         (*FILE_ENTRY_SCOPE.lock().unwrap()==Some(true)).then_some(73)
     }
-    unsafe fn queued_zw_wait_receive_token(&self)->Option<u64> { None }
+    unsafe fn queued_zw_wait_receive_scope(&self)->Result<Option<ReceiveScope>,()> { Ok(None) }
     /// The wake record (#382 step D) is not under test: a parked receive may block.
     unsafe fn receive_blocks(&mut self) -> bool { true }
     unsafe fn observe_park(&mut self) { effect("observe-park"); }

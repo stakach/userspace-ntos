@@ -684,6 +684,7 @@ pub(crate) unsafe fn retains_wait_for_owner(wait: crate::win32k_glue::ServiceWai
 /// the first observable late ACK. Neither observation permits another send.
 pub(super) unsafe fn wait_receive_ready_for_owner(
     wait: crate::win32k_glue::ServiceWaitYield,
+    allow_restore: bool,
 ) -> Result<bool, ()> {
     if !runtime::retained_service_wait_current_exact(
         wait.route, wait.dispatch, wait.reply, wait.token).map_err(|_| ())?
@@ -692,7 +693,7 @@ pub(super) unsafe fn wait_receive_ready_for_owner(
     }
     let index = wait_index_for_exact_key(wait).ok_or(())?;
     if runtime::running_lane().is_some() { return Ok(false); }
-    if runtime::service_wait_resume_ready_exact(
+    if allow_restore && runtime::service_wait_resume_ready_exact(
         wait.route, wait.dispatch, wait.reply, wait.token).map_err(|_| ())?
     {
         return Ok(true);

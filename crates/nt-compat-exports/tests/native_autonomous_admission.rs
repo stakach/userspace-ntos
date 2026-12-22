@@ -193,7 +193,7 @@ struct PumpChannel { route: PeerRoute, reply_cap: u64 }
 // Exact root scheduling/selector/held-owner witnesses are controlled fixture boundaries.
 // The real ordinary scope, root receive gate, executor settle and consumed rescan branch run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64) }
+pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim:u64, file:u64, queued:Option<u64> } }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained, ParentRetained(runtime::nested::NestedRestoreTicket), ParentQuarantined(runtime::nested::NestedRestoreTicket), ParentAcquireRetained, RootRetained(pump::AutonomousContinuationTicket) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

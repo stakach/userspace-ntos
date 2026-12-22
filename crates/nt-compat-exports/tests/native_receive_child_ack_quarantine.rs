@@ -458,5 +458,5 @@ fn retained_zw_wait_wake_uses_an_explicit_receive_outcome_and_exact_root_receipt
     assert!(settle[retained..].contains("retained_zw_wait_receipt_exact("));
     let prepare=item(receive,"unsafe fn prepare_receive(");
     assert!(prepare.contains("ReceiveScope::FileEntryZwWait("));
-    assert!(prepare.contains("ReceiveScope::QueuedZwWait("));
+    assert!(prepare.contains("queued_zw_wait_receive_scope("));
 }

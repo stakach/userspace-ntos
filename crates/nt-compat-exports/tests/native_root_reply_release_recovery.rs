@@ -36,7 +36,8 @@ fn uncertain_root_reply_quarantines_exact_owner_before_fresh_receive() {
         .expect("refused Reply is handled before receiving").1;
     let fresh_receive = refusal.find("return receive_waiting(0, blocking, retry_scope)").expect("fresh Reply slot");
     assert!(refusal[..fresh_receive].contains("_ => ReceiveScope::Isolated"));
-    assert!(refusal[..fresh_receive].contains("ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_) => scope"));
+    assert!(refusal[..fresh_receive].contains("ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)"));
+    assert!(refusal[..fresh_receive].contains("ReceiveScope::QueuedFileEntryZwWait { .. } => scope"));
     for guard in ["runtime::owns_hosted_reply(reply_cptr)",
         "REPLY_MAIN_SLOT.load(Ordering::Relaxed) == reply_cptr",
         "quarantine_current_hosted_reply()"] {

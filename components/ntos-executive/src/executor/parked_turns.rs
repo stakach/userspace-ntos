@@ -191,9 +191,12 @@ impl ParkedTurns {
         }
     }
 
-    pub(super) unsafe fn queued_zw_wait_receive_token(&self) -> Option<u64> {
-        if self.add_device.is_some() { return None; }
-        crate::driver_launch::queued_zw_wait_receive_token(self.queued_callback_top()?)
+    pub(super) unsafe fn queued_zw_wait_receive_scope(&self)
+        -> Result<Option<crate::executive_ingress::ReceiveScope>, ()>
+    {
+        if self.add_device.is_some() { return Ok(None); }
+        let Some(selector) = self.queued_callback_top() else { return Ok(None); };
+        crate::driver_launch::queued_zw_wait_receive_scope(selector)
     }
 
     /// A no-message readiness result keeps the same root owner; the normal
@@ -211,8 +214,8 @@ impl ParkedTurns {
                             if selector.token() == token
                                 && crate::driver_launch::generic_file_entry_receive_scope()
                                     == Scope::Exact(selector)),
-            ReceiveScope::QueuedZwWait(token) =>
-                self.file_entry_receive.is_none() && self.queued_zw_wait_receive_token() == Some(token),
+            ReceiveScope::QueuedZwWait(_) | ReceiveScope::QueuedFileEntryZwWait { .. } =>
+                self.file_entry_receive.is_none() && self.queued_zw_wait_receive_scope() == Ok(Some(scope)),
             _ => false,
         }
     }
