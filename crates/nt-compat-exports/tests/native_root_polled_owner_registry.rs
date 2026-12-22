@@ -49,7 +49,7 @@ fn normalized(text: &str) -> String {
 /// declares its metadata and capture deadlines as two owners of one source.
 const IDLE_SOURCES: &[&str] = &[
     "DELAY_QUEUE", "EVENT_WAIT", "KEYED_WAIT", "KEYED_RELEASE", "IO_COMPLETION", "USER_TIMER",
-    "THREAD_ALERT", "PROVIDER_WAIT", "PROVIDER_TIMER", "HOSTED_KERNEL_TIMER", "HOSTED_DRIVER", "HOSTED_ZW_WAIT",
+    "THREAD_ALERT", "PROVIDER_WAIT", "PROVIDER_TIMER", "HOSTED_KERNEL_TIMER", "HOSTED_DRIVER", "HOSTED_ZW_WAIT", "HOSTED_FILE_ENTRY_ZW_WAIT",
     "HOSTED_DYNAMIC_DELETE", "HOSTED_PROVIDER_STARTUP_RESTORE", "NESTED_ACQUIRE_ABORT",
     "AUTONOMOUS_RETIREMENT", "AUTONOMOUS_CONTINUATION",
     "WIN32K_STARTUP_RESTORE", "KERNEL_YIELD_RETRY", "KERNEL_RESUMED_SOURCE",
@@ -85,7 +85,7 @@ fn the_registry_is_exactly_the_idle_deadline_set() {
     assert!(body_of(TIMER_DEADLINE, "pub(super) unsafe fn next(")
         .contains("nt_time::earliest_deadline(owners(now, owner))"));
     assert!(body_of(MAIN, "unsafe fn delay_timer_next_deadline(")
-        .contains("nt_time::earliest_deadline(root_polled_owners(handler, now, None))"));
+        .contains("nt_time::earliest_deadline(root_polled_owners(handler, now, None, None))"));
 }
 
 /// The idle receive and every parked turn's receive arm through `arm_root_receive`.

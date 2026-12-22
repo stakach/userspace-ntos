@@ -33,14 +33,19 @@ pub(super) unsafe fn arm_root_receive(handler: &ExecNtHandler, arm: ReceiveArm<'
         ReceiveArm::Parked(due_owners) => {
             let now = nt_time_snapshot();
             let zw_wait = crate::driver_launch::queued_callback_zw_wait_timer(now);
-            let owners = root_polled_owners(handler, now,
-                zw_wait.map(|wait| wait.map(|(deadline, _)| deadline)));
+            let file_wait = crate::driver_launch::generic_file_entry_wait_timer(now);
+            let scoped_zw = zw_wait.map(|wait| wait.map(|(deadline, _)| deadline))
+                .or_else(|| file_wait.map(|_| None));
+            let file_deadline = file_wait.flatten().map(|(deadline, _)| deadline);
+            let owners = root_polled_owners(handler, now, scoped_zw, file_deadline);
             let publication = crate::driver_launch::system_wal_batch_timer_publication(now.monotonic_100ns)
                 .map(|publication| (DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH, publication));
             let zw_publication = zw_wait.flatten()
                 .map(|(_, token)| (DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT, token));
+            let file_publication = file_wait.flatten()
+                .map(|(_, token)| (DELAY_TIMER_SOURCE_HOSTED_FILE_ENTRY_ZW_WAIT, token));
             let selected = due_owners.select_with_publications(
-                now.monotonic_100ns, &owners, &[publication, zw_publication]);
+                now.monotonic_100ns, &owners, &[publication, zw_publication, file_publication]);
             let shot_before = [
                 u64::from(LAST_REARM_AUTHORITY.is_armed()),
                 LAST_REARM_AUTHORITY.physical_wake_100ns(),

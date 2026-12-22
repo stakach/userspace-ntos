@@ -18451,6 +18451,28 @@ pub(crate) unsafe fn queued_callback_zw_wait_timer(
             .map(|deadline| (deadline, wait.token))))
 }
 
+/// A selected Hook File child above the current exact callback floor has its
+/// own independently eligible Zw wait. The queued callback's earlier due row
+/// must not mask this child's future wake. No provider is run by the selector.
+pub(crate) unsafe fn generic_file_entry_wait_timer(
+    now: nt_time::TimeSnapshot,
+) -> Option<Option<(u64, u64)>> {
+    let floor = if unsettled_queued_callback() {
+        let selector = match queued_callback_root_action()? {
+            QueuedCallbackRootAction::NeedsChild(selector)
+            | QueuedCallbackRootAction::ResumeRecordedStep(selector)
+            | QueuedCallbackRootAction::RetryRestore(selector)
+            | QueuedCallbackRootAction::ServiceOwnedWait(selector) => selector,
+        };
+        queued_callback_file_floor(selector)?
+    } else {
+        0
+    };
+    let wait = hosted_file_owners::parked_entry_file_wait_after(floor)?;
+    Some(hosted_kernel_file_control::wait_deadline_for_owner(wait, now)
+        .map(|deadline| (deadline, wait.token)))
+}
+
 pub(crate) unsafe fn hosted_driver_wait_wake_due(now: nt_time::TimeSnapshot) -> u64 {
     hosted_driver_wait_wake_due_inner(now, None)
 }
