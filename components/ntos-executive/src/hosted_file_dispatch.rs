@@ -322,6 +322,17 @@ impl FileDispatchContinuation {
         self.native.deferred_running_lane()
     }
 
+    pub(super) unsafe fn parked_entry_file_service_wait(&self)
+        -> Option<(super::hosted_file_owners::EntryFileWaitOwner, crate::win32k_glue::ServiceWaitYield)>
+    {
+        if !matches!(&self.stage, FileStage::Dispatch(_))
+            || self.mode != FilePumpMode::ChildWork
+        {
+            return None;
+        }
+        self.native.parked_entry_file_service_wait()
+    }
+
     pub(super) fn awaiting_own_wake(&self) -> bool { self.native.awaiting_own_wake() }
 
     pub(super) fn record_child_step(

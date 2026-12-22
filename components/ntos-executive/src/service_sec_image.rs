@@ -17774,6 +17774,12 @@ unsafe fn settle_one_generic_file_pump_after(floor: u64) -> FilePumpTurn {
             FilePumpTurn::Retained
         };
     }
+    // The exact File's parked Zw wait can own the selected result even while
+    // this invocation keeps its entry parent. ACK only that retained Reply;
+    // a later selection may restore the File after its actual next Call.
+    if crate::driver_launch::service_generic_file_entry_wait_after(floor) != 0 {
+        return FilePumpTurn::Progressed;
+    }
     let (progress, deposited) = if let Some(selector) =
         crate::driver_launch::claim_suspended_generic_file_pump_after(floor)
     {

@@ -671,6 +671,20 @@ impl EntryFileWaitOwner {
             && row.live_route()
     }
 
+    pub(super) fn matches_dispatch(self, irp: u64, instance: usize) -> bool {
+        self.irp.raw() == irp && self.instance == instance
+    }
+
+    /// A separate proof for a parked invocation. The active classifier and
+    /// resume path continue to require the Dispatch phase and empty payload.
+    fn matches_suspended(self, row: &Row) -> bool {
+        row.id == self.row && row.irp_id == Some(self.irp)
+            && row.flight == Flight::PumpSuspended
+            && matches!(row.payload.as_ref(), Some(Payload::PumpSuspended(_)))
+            && row.authorities.iter().any(|authority| authority.instance == self.instance)
+            && row.live_route()
+    }
+
     pub(super) fn current(self) -> bool {
         unsafe { (&*core::ptr::addr_of!(ROWS)).iter().any(|row| self.matches(row)) }
     }
@@ -2017,6 +2031,27 @@ pub(super) fn claim_suspended_generic_file_pump_after(
 pub(super) fn newest_generic_file_pump_after(floor: u64) -> Option<u64> {
     rows().iter().filter(|owner| owner.id > floor && pump_occupies(owner))
         .map(|owner| owner.id).max()
+}
+
+/// Select only the newest occupied Hook File row above this callback's floor.
+/// An unselectable or quarantined newer row fences older work.
+pub(super) unsafe fn parked_entry_file_wait_after(
+    floor: u64,
+) -> Option<crate::win32k_glue::ServiceWaitYield> {
+    let id = newest_generic_file_pump_after(floor)?;
+    let row = rows().iter().find(|row| row.id == id)?;
+    let identity = row.hook_pump?;
+    let Some(Payload::PumpSuspended(pump)) = row.payload.as_ref() else { return None; };
+    if row.flight != Flight::PumpSuspended || row.hook_pump_claimed
+        || row.recorded_generic_child_ran.is_some()
+        || row.primary_device != Some(identity.device)
+        || pump.invocation.key() != identity.current_key
+        || pump.continuation.child_work_ready()
+    {
+        return None;
+    }
+    let (owner, wait) = pump.continuation.parked_entry_file_service_wait()?;
+    owner.matches_suspended(row).then_some(wait)
 }
 
 /// The top Hook File pump is waiting for its first child, with no sealed child

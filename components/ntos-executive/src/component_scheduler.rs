@@ -706,6 +706,20 @@ impl HostedPumpRestore {
         Some(wait)
     }
 
+    /// The retained logical File entry parent and exact parked child wait.
+    /// A generic physical wait does not carry this sealed File owner.
+    pub(super) unsafe fn parked_entry_file_service_wait(&self)
+        -> Option<(super::hosted_file_owners::EntryFileWaitOwner, crate::win32k_glue::ServiceWaitYield)>
+    {
+        let Self::NestedAcknowledgedWait(pending) = self else { return None; };
+        let wait = self.parked_service_wait_for_owner()?;
+        let entered = &pending.entered;
+        if !entered.channel.caps.nested_acknowledged_wait_yield { return None; }
+        let owner = entered.channel.caps.entry_file_wait?
+            .parked_child_owner(entered.parent.as_ref()?, wait)?;
+        Some((owner, wait))
+    }
+
     /// Observe the exact already-entered scheduler restore retained by this physical owner.
     /// An autonomous ServiceAwait names its independent chain; other service tails keep their
     /// existing settlement path. This witness performs no retry.
