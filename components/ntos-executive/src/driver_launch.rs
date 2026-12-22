@@ -71511,7 +71511,7 @@ pub(crate) fn service_hosted_file(
     {
         return (STATUS_INVALID_PARAMETER, 0, 0, 0);
     }
-    let Some((_, instance)) = instance_for_pump_channel(ch, active_reply_cap) else {
+    let Some((instance_index, instance)) = instance_for_pump_channel(ch, active_reply_cap) else {
         return (STATUS_ACCESS_DENIED, 0, 0, 0);
     };
     let Some(domain) = instance_domain_identity(instance) else {
@@ -71582,8 +71582,19 @@ pub(crate) fn service_hosted_file(
         ) != Some(request_id) => {
             Err(nt_status::NtStatus::DEVICE_BUSY)
         }
-        2 => io_manager_mut()
-            .unbind_authenticated_hosted_file(domain, file, address, request_id)
+        2 => {
+            let reconciled = if hosted_device_allocations::has_pending_create_name_for_terminal(
+                Some(file_id), 0,
+            ) {
+                unsafe {
+                    hosted_source_irp_ledger::reconcile_file_create_name(
+                        instance_index, instance, file_id, address, request_id, None, true,
+                    )
+                }
+            } else { Ok(()) };
+            reconciled.and_then(|_| io_manager_mut()
+                .unbind_authenticated_hosted_file(domain, file, address, request_id))
+        }
             .and_then(|_| {
                 if !io_manager_mut()
                     .hosted_file_identity_at_address(domain, address)?
@@ -71607,25 +71618,35 @@ pub(crate) fn service_hosted_file(
             io_manager_mut()
                 .hosted_file_identity_at(domain, file, address)
                 .and_then(|identity| {
-                    let address_vacant = identity.is_none()
-                        && io_manager_mut()
-                            .hosted_file_identity_at_address(domain, address)?
-                            .is_none();
-                    if identity.is_some_and(|identity| {
-                        identity.binding_generation() != physical_generation
-                    }) || identity.is_none() && !address_vacant
+                    if let Some(identity) = identity {
+                        return (identity.binding_generation() == physical_generation)
+                            .then_some(physical_generation)
+                            .ok_or(nt_status::NtStatus::DEVICE_BUSY);
+                    }
+                    if io_manager_mut()
+                        .hosted_file_identity_at_address(domain, address)?
+                        .is_some()
                     {
                         return Err(nt_status::NtStatus::DEVICE_BUSY);
                     }
-                    Ok((identity, address_vacant))
-                })
-                .and_then(|(identity, address_vacant)| {
-                    if address_vacant && !hosted_device_allocations::mark_file_unbound_exact(
+                    // The canonical binding is gone. Its physical generation still owns
+                    // any deferred CREATE name until reconciliation succeeds.
+                    if hosted_device_allocations::has_pending_create_name_for_terminal(
+                        Some(file_id), 0,
+                    ) {
+                        unsafe {
+                            hosted_source_irp_ledger::reconcile_file_create_name(
+                                instance_index, instance, file_id, address,
+                                physical_generation, None, true,
+                            )?;
+                        }
+                    }
+                    if !hosted_device_allocations::mark_file_unbound_exact(
                         instance, file_id, address, physical_generation,
                     ) {
                         return Err(nt_status::NtStatus::DEVICE_BUSY);
                     }
-                    Ok(identity.map_or(0, |identity| identity.binding_generation()))
+                    Ok(0)
                 })
         }
         9 => unsafe {

@@ -1795,3 +1795,42 @@ unsafe fn publication_failure_preserves_canonical_owner(driver: nt_io_manager::D
     assert!(failed.free_locked(true));
     native::finish_retirement(retirement).unwrap();
 }
+
+#[test]
+fn reparse_requires_bound_file_and_adopted_name_generations() {
+    let _serial = TEST_LOCK.lock().unwrap();
+    let domain = HostedDomainIdentity {
+        domain_id: nt_io_manager::HostedDomainId::new(918, 1),
+        cookie: 918,
+    };
+    let pool = Pool::new(domain, 24, 0x918000);
+    unsafe {
+        let (owner, replacement) = populate_create_name_fixture(&pool, 918);
+        let inspect = |binding| {
+            native::with_reparse_file_storage(
+                pool.inst, owner.file_id, owner.file, binding,
+                |file, name| Ok((file.pool_generation, name.map(|n| (n.component_address, n.pool_generation)))),
+            )
+        };
+        assert_eq!(inspect(owner.binding), Ok((24, None)));
+        assert!(inspect(owner.binding + 1).is_err());
+        assert_eq!(active_create_name_free(pool.inst, owner, owner.name), nt_status::NtStatus::PENDING);
+        assert!(inspect(owner.binding).is_err());
+        write_unaligned((pool.inst.exec_pool_va + PAYLOAD + 0x60) as *mut u64, replacement);
+        reconcile_create_name_fixture(&pool, owner, false, |_| true).unwrap();
+        assert_eq!(inspect(owner.binding), Ok((24, Some((replacement, 26)))));
+        for (address, generation) in [(owner.file, 24), (replacement, 26)] {
+            let header = (pool.inst.exec_pool_va + address - FSD_POOL_VADDR - 8) as *mut u64;
+            {
+                let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
+                write_volatile(header, 99);
+            }
+            assert!(inspect(owner.binding).is_err());
+            let _pool = hosted_instance_pool_lock(pool.inst.exec_pool_va).unwrap();
+            write_volatile(header, generation);
+        }
+        finish_legacy_fixture(&pool, owner);
+        assert!(inspect(owner.binding).is_err());
+        native::drain_file_storage_acknowledgements(pool.inst).unwrap();
+    }
+}

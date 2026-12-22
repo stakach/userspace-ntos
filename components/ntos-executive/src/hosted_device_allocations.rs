@@ -377,6 +377,7 @@ struct FileStorageRow {
     publishing: bool,
     binding_generation: u64,
     canonical_unbound: bool,
+    adopted_name: bool,
     name_freed: bool,
     file_freed: bool,
     deferred_name_owner: Option<CreateNameOwner>,
@@ -1151,9 +1152,43 @@ pub(super) unsafe fn reconcile_create_name(
     }
     let row = &mut file_rows()[index];
     row.name = replacement;
+    row.adopted_name = true;
     row.deferred_name_replacement = None;
     row.deferred_name_owner = None;
     Ok(())
+}
+
+/// The caller holds the canonical File publication lease. Keep the catalog and pool
+/// locked through the copy so neither allocation can be recycled between validation
+/// and use. An ordinary provider may still supply a different live name descriptor.
+pub(super) unsafe fn with_reparse_file_storage<T>(
+    inst: DriverInstance,
+    file_id: u64,
+    address: u64,
+    binding_generation: u64,
+    copy: impl FnOnce(SourcePoolAllocationIdentity, Option<SourcePoolAllocationIdentity>) -> Result<T, u32>,
+) -> Result<T, u32> {
+    let _guard = lock();
+    let invalid = nt_status::NtStatus::INVALID_HANDLE.raw() as u32;
+    let domain = validate_arena(inst).map_err(|_| invalid)?;
+    let row = file_rows().iter().find(|row| {
+        same_arena(row.instance, inst) && row.domain == domain && row.file_id == file_id
+            && row.file.component_address == address && row.binding_generation == binding_generation
+            && binding_generation != 0 && !row.publishing && !row.canonical_unbound
+            && !row.file_freed && !row.name_freed
+    }).ok_or(invalid)?;
+    let busy = nt_status::NtStatus::DEVICE_BUSY.raw() as u32;
+    if row.deferred_name_owner.is_some() || row.deferred_name_replacement.is_some() {
+        return Err(busy);
+    }
+    let _pool = hosted_instance_pool_lock(inst.exec_pool_va).ok_or(busy)?;
+    let adopted = row.adopted_name.then_some(row.name);
+    if allocation(inst, address).ok() != Some(row.file)
+        || adopted.is_some_and(|name| allocation(inst, name.component_address).ok() != Some(name))
+    {
+        return Err(invalid);
+    }
+    copy(row.file, adopted)
 }
 
 /// Capture both exact physical allocations while CREATE still owns the unentered driver call.
@@ -1213,6 +1248,7 @@ pub(super) unsafe fn protect_file_storage(
             instance: inst, domain, file_id, file, name,
             publishing: true, binding_generation: 0,
             canonical_unbound: false, name_freed: false, file_freed: false,
+            adopted_name: false,
             deferred_name_owner: None, deferred_name_replacement: None,
         });
         Ok(())
