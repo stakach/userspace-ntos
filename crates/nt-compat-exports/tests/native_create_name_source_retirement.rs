@@ -100,6 +100,17 @@ fn actual_ordinary_create_name_source_authority_and_pool_gates() {
     );
 }
 
+#[test]
+fn registration_origin_is_captured_before_effects_and_committed_after_source_registration() {
+    let service=item(SOURCE,"pub(super) fn service(");
+    let register=item(service,"6 => {\n            let node = component_address;");
+    assert!(register.find("capture_create_source_call(").unwrap() < register.find("prepare_projected_requestor(").unwrap());
+    let commit=item(SOURCE,"fn register_projected_packet(");
+    assert!(commit.find("caller_acks().publish_node(").unwrap() < commit.find("active.create_registration = create_registration").unwrap());
+    let irq=item(DRIVER,"pub(crate) unsafe fn service_hosted_irq_lane_pool_retirement(");
+    assert!(irq.contains("retire_allocation(instance_index, inst, domain, operation, address, None)"));
+}
+
 const SUPPORT: &str = r#"
 use std::sync::atomic::{AtomicU64,Ordering};
 const STATUS_SUCCESS:i32=0;
@@ -122,6 +133,7 @@ const DOMAIN:HostedDomainIdentity=HostedDomainIdentity(5);
 const INST:DriverInstance=DriverInstance{used:true,exec_pool_va:1,domain:DOMAIN};
 fn instance_domain_identity(inst:DriverInstance)->Option<HostedDomainIdentity>{inst.used.then_some(inst.domain)}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub struct FileId(pub u64);
+impl FileId {fn raw(self)->u64{self.0}}
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub struct IrpId(pub u64);
 #[derive(Clone,Copy,Debug,Eq,PartialEq)]pub struct ClientId(pub u64);
 mod major {pub const IRP_MJ_CREATE:u8=0;}
@@ -255,7 +267,10 @@ impl Aux{fn protected_pool_child(&self,_:SourceIrpOwner,_:HostedDomainIdentity,_
     fn protects_pool(&self,_:SourceIrpOwner,_:HostedDomainIdentity,_:u64)->bool{false}}
 fn auxiliary()->Aux{Aux}fn scsi_children()->Aux{Aux}
 unsafe fn exact_pool_identity_unlocked(_:DriverInstance,address:u64,_:u64)->Option<SourcePoolAllocationIdentity>{
-    Some(SourcePoolAllocationIdentity{component_address:address,..NAME_ALLOCATION})
+    if address==RAW {
+        Some(SourcePoolAllocationIdentity{component_address:RAW,capacity:REGISTERED.bytes,
+            pool_generation:if GATE.load(Ordering::Relaxed)==8{REGISTERED.pool_generation+1}else{REGISTERED.pool_generation}})
+    } else { Some(SourcePoolAllocationIdentity{component_address:address,..NAME_ALLOCATION}) }
 }
 mod hosted_driver_kmutex{use super::*;pub fn pool_free_admission(_:HostedDomainIdentity,_:(u64,u64))->bool{GATE.load(Ordering::Relaxed)!=5}
     pub fn pool_freed(_:HostedDomainIdentity,_:(u64,u64)){}}
@@ -304,7 +319,7 @@ fn exact_registered_active_create_earns_one_deferred_name_retirement(){unsafe{
 }}
 #[test]
 fn foreign_or_unregistered_active_create_cannot_exempt_name(){unsafe{
-    for which in 0..14 {
+    for which in 0..20 {
         reset(NAME);
         let active=ACTIVE_HOSTED_IRP_TRANSFERS.as_mut().unwrap().active.as_mut().unwrap();
         match which {
@@ -322,6 +337,12 @@ fn foreign_or_unregistered_active_create_cannot_exempt_name(){unsafe{
             11=>caller_projections()[0].terminal_started=true,
             12=>MANAGER.identity.as_mut().unwrap().generation+=1,
             13=>caller_projections()[0].canonical_irp_id+=1,
+            14=>CURRENT.source.domain=runtime::PhysicalDomain::Hosted(HostedDomainIdentity(6)),
+            15=>CURRENT.dispatch=LaneDispatchIdentity(21,32),
+            16=>CURRENT.reply+=1,
+            17=>MANAGER.irp.as_mut().unwrap().file_id=Some(FileId(78)),
+            18=>caller_projections()[0].graph.0.ticket+=1,
+            19=>caller_projections()[0].terminal_finished=true,
             _=>unreachable!(),
         }
         assert_eq!(run(&CHANNEL,NAME),nt_status::NtStatus::DEVICE_BUSY.raw(),"case {which}");
@@ -343,16 +364,34 @@ fn exact_create_never_exempts_foreign_or_interior_or_file_object(){unsafe{
 fn exact_name_still_obeys_other_source_pool_gates(){unsafe{
     for (gate,status) in [
         (1,nt_status::NtStatus::DEVICE_BUSY.raw()),
-        (2,nt_status::NtStatus::PENDING.raw()),
-        (3,nt_status::NtStatus::PENDING.raw()),
+        (2,nt_status::NtStatus::DEVICE_BUSY.raw()),
+        (3,nt_status::NtStatus::DEVICE_BUSY.raw()),
         (4,STATUS_INVALID_HANDLE),
         (5,nt_status::NtStatus::DELETE_PENDING.raw()),
         (6,nt_status::NtStatus::DELETE_PENDING.raw()),
         (7,nt_status::NtStatus::DEVICE_BUSY.raw()),
+        (8,STATUS_INVALID_HANDLE),
     ] {
         reset(NAME);GATE.store(gate,Ordering::Relaxed);
         assert_eq!(run(&CHANNEL,NAME),status,"gate {gate}");
         assert_no_effect();
     }
+    // A generic request still returns its existing source-owned pending
+    // receipt; only the conflicting selected-name path refuses.
+    for gate in [2,3] {
+        reset(NAME+0x800);GATE.store(gate,Ordering::Relaxed);
+        assert_eq!(run(&CHANNEL,NAME+0x800),nt_status::NtStatus::PENDING.raw());
+        assert_no_effect();
+    }
+}}
+#[test]
+fn capture_registration_call_is_exact_and_read_only(){unsafe{
+    reset(NAME);
+    CURRENT.message.words=[6,100,IRP,RAW];
+    assert_eq!(capture_create_source_call(&CHANNEL,2,INST,DOMAIN,ROUTE.0,REPLY,[6,100,IRP,RAW]),Some(ORIGIN));
+    assert_eq!(capture_create_source_call(&CHANNEL,2,INST,DOMAIN,ROUTE.0,REPLY,[6,100,IRP+1,RAW]),None);
+    CURRENT.acked=true;
+    assert_eq!(capture_create_source_call(&CHANNEL,2,INST,DOMAIN,ROUTE.0,REPLY,[6,100,IRP,RAW]),None);
+    assert_no_effect();
 }}
 "#;

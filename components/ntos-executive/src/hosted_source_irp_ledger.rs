@@ -1501,6 +1501,27 @@ unsafe fn projected_registration_packet(
     Some((allocation, node_generation, entry))
 }
 
+
+/// The source lock remains held through this observation and the name retirement
+/// request. Active transfer provenance alone cannot replace the exact registered graph.
+fn registered_create_name_source(
+    instance_index: usize,
+    domain: HostedDomainIdentity,
+    owner: hosted_device_allocations::CreateNameOwner,
+) -> Option<SourceIrpAllocation> {
+    let mut rows = caller_projections().iter().filter(|row| {
+        row.canonical_irp_id == owner.canonical_irp
+            && row.allocation.owner == SourceIrpOwner::HostedCaller(instance_index)
+            && row.allocation.domain == domain && !row.terminal_started && !row.terminal_finished
+    });
+    let row = rows.next()?;
+    if rows.next().is_some() { return None; }
+    (row.graph.source().ticket() == row.ticket
+        && row.graph.source().allocation() == row.allocation
+        && ledger().registered(row.allocation.owner, domain, row.allocation.component_address)
+            == Some((row.ticket, row.allocation))).then_some(row.allocation)
+}
+
 /// Allocation lifetime effects shared by authenticated ordinary and IRQ arena ingress.
 /// This does not admit IRPs or construct a logical caller on behalf of an interrupt lane.
 pub(super) fn retire_allocation(
@@ -1509,11 +1530,12 @@ pub(super) fn retire_allocation(
     domain: HostedDomainIdentity,
     op: u64,
     component_address: u64,
+    create_name: Option<hosted_device_allocations::CreateNameOwner>,
 ) -> (i32, u64, u64) {
     let mut release = None;
     let mut post_commit_fault = false;
     let result = retire_allocation_inner(
-        instance_index, inst, domain, op, component_address, &mut release,
+        instance_index, inst, domain, op, component_address, create_name, &mut release,
         &mut post_commit_fault,
     );
     if post_commit_fault {
@@ -1534,6 +1556,7 @@ fn retire_allocation_inner(
     domain: HostedDomainIdentity,
     op: u64,
     component_address: u64,
+    create_name: Option<hosted_device_allocations::CreateNameOwner>,
     release: &mut Option<RequestorRelease>,
     post_commit_fault: &mut bool,
 ) -> (i32, u64, u64) {
@@ -1551,10 +1574,16 @@ fn retire_allocation_inner(
         return (nt_status::NtStatus::DELETE_PENDING.raw(), 0, 0);
     }
     let _guard = lock();
-    let _projection_guard = match hosted_device_allocations::generic_free_admission(inst, component_address) {
-        Ok(guard) => guard,
-        Err(status) => return (status.raw(), 0, 0),
-    };
+    let create_registration = create_name.filter(|_| op == 3)
+        .and_then(|owner| registered_create_name_source(instance_index, domain, owner));
+    let create_name = create_name.filter(|_| create_registration.is_some());
+    let (_projection_guard, selected_name) =
+        match hosted_device_allocations::source_create_name_free_admission(
+            inst, component_address, create_name,
+        ) {
+            Ok(admission) => admission,
+            Err(status) => return (status.raw(), 0, 0),
+        };
     let Some(_pool_guard) = (unsafe { hosted_instance_pool_lock(inst.exec_pool_va) }) else {
         return (STATUS_INVALID_HANDLE, 0, 0);
     };
@@ -1566,7 +1595,11 @@ fn retire_allocation_inner(
         return (nt_status::NtStatus::DEVICE_BUSY.raw(), 0, 0);
     }
     if unsafe { caller_graph_protects_current_member_unlocked(inst, domain, component_address) } {
-        return (nt_status::NtStatus::PENDING.raw(), 0, 0);
+        // A contradictory source graph cannot stand in for the selected File
+        // name's durable receipt. Ordinary source-owned deferred frees remain.
+        let status = if selected_name { nt_status::NtStatus::DEVICE_BUSY }
+            else { nt_status::NtStatus::PENDING };
+        return (status.raw(), 0, 0);
     }
     if op == 3
         && auxiliary().protected_pool_child(
@@ -1578,18 +1611,38 @@ fn retire_allocation_inner(
             SourceIrpOwner::HostedDriver(instance_index), domain, component_address,
         )
     {
-        return (nt_status::NtStatus::PENDING.raw(), 0, 0);
+        let status = if selected_name { nt_status::NtStatus::DEVICE_BUSY }
+            else { nt_status::NtStatus::PENDING };
+        return (status.raw(), 0, 0);
     }
-    let mutex_pool = if op == 3 {
+    let pool_identity = if op == 3 {
         unsafe { exact_pool_identity_unlocked(inst, component_address, 1) }
-            .map(|identity| (identity.component_address, identity.pool_generation))
     } else { None };
+    let mutex_pool = pool_identity.map(|identity| (identity.component_address, identity.pool_generation));
     if mutex_pool.is_some_and(|pool| !hosted_driver_kmutex::pool_free_admission(domain, pool)
         || !hosted_driver_guarded_mutex::pool_free_admission(domain, pool)) {
         return (nt_status::NtStatus::DELETE_PENDING.raw(), 0, 0);
     }
     let owner = match ledger().pool_free_admission(instance_index, domain, component_address) {
         Ok(SourcePoolFreeAdmission::Unregistered) => {
+            if selected_name {
+                let (Some(owner), Some(expected), Some(source)) =
+                    (create_name, pool_identity, create_registration)
+                else { return (STATUS_INVALID_HANDLE, 0, 0); };
+                if unsafe { exact_pool_identity_unlocked(inst, source.component_address, source.bytes) }
+                    .is_none_or(|live| live.pool_generation != source.pool_generation)
+                {
+                    return (STATUS_INVALID_HANDLE, 0, 0);
+                }
+                // The exact catalog owner retains the original allocation.
+                // PENDING means the actual deferred request is now durable.
+                return match unsafe { hosted_device_allocations::defer_create_name_free_unlocked(
+                    &_projection_guard, inst, owner, expected,
+                ) } {
+                    Ok(()) => (nt_status::NtStatus::PENDING.raw(), 0, 0),
+                    Err(status) => (status.raw(), 0, 0),
+                };
+            }
             return if op == 3
                 && unsafe { hosted_instance_pool_allocation_is_free_unlocked(inst, component_address) }
                     == Some(false)
@@ -1604,8 +1657,8 @@ fn retire_allocation_inner(
                 (STATUS_INVALID_HANDLE, 0, 0)
             };
         }
-        Ok(SourcePoolFreeAdmission::DriverOwned(owner)) => owner,
-        Ok(SourcePoolFreeAdmission::Protected(_)) | Err(_) => {
+        Ok(SourcePoolFreeAdmission::DriverOwned(owner)) if !selected_name => owner,
+        Ok(SourcePoolFreeAdmission::DriverOwned(_) | SourcePoolFreeAdmission::Protected(_)) | Err(_) => {
             return (STATUS_INVALID_HANDLE, 0, 0);
         }
     };
@@ -2779,7 +2832,7 @@ pub(super) fn reconcile_forward_publication<T, E>(
 
 #[derive(Clone, Copy)]
 enum ProjectedRegistrationRoute<'a> {
-    Primary(&'a crate::spawn_hosts::PumpChannel),
+    Primary(&'a crate::spawn_hosts::PumpChannel, Option<HostedCreateSourceProof>),
     Irq,
 }
 
@@ -2821,7 +2874,7 @@ fn register_projected_packet(
         else { return (STATUS_INVALID_HANDLE, 0, 0); };
         let Some((allocation, node_generation, entry)) = (unsafe {
             match route {
-                ProjectedRegistrationRoute::Primary(ch) => projected_registration(
+                ProjectedRegistrationRoute::Primary(ch, _) => projected_registration(
                     instance_index, inst, ch, node, canonical_irp_id, raw_irp,
                 ),
                 ProjectedRegistrationRoute::Irq => projected_registration_packet(
@@ -2921,10 +2974,11 @@ fn register_projected_packet(
             prepared.post_commit_fault = Some(ticket.id.get());
             return (STATUS_INVALID_HANDLE, 0, 0);
         }
-        if let ProjectedRegistrationRoute::Primary(ch) = route {
-            unsafe { active_hosted_irp_transfer_mut(ch.shared_va, canonical_irp_id) }
-                .expect("registered caller source lost its active dispatch")
-                .source_registered = true;
+        if let ProjectedRegistrationRoute::Primary(ch, create_registration) = route {
+            let active = unsafe { active_hosted_irp_transfer_mut(ch.shared_va, canonical_irp_id) }
+                .expect("registered caller source lost its active dispatch");
+            active.source_registered = true;
+            active.create_registration = create_registration;
         }
         (STATUS_SUCCESS, ticket.id.get(), ticket.generation.get())
     })();
@@ -3147,19 +3201,35 @@ pub(super) fn service(
                     return (status, 0, 0);
                 }
             }
-            retire_allocation(instance_index, inst, domain, op, component_address)
+            let create_name = if op == 3 {
+                unsafe { active_hosted_create_name_owner(
+                    ch, instance_index, inst, domain, component_address, caller_badge, active_reply_cap,
+                ) }
+            } else { None };
+            retire_allocation(instance_index, inst, domain, op, component_address, create_name)
         }
         6 => {
             let node = component_address;
             let canonical_irp_id = bytes;
             let raw_irp = stack_count;
+            // Capture the physical origin before any source registration effects.
+            // Non-CREATE and older registration paths retain their exact existing behavior.
+            let create_registration = if unsafe {
+                active_hosted_irp_transfer_mut(ch.shared_va, canonical_irp_id)
+                    .is_some_and(|active| active.file_create.is_some())
+            } {
+                instance_domain_identity(inst).and_then(|domain| unsafe {
+                    capture_create_source_call(ch, instance_index, inst, domain,
+                        caller_badge, active_reply_cap, [6, node, canonical_irp_id, raw_irp])
+                })
+            } else { None };
             let prepared = match prepare_projected_requestor(
                 ch, instance_index, inst, canonical_irp_id, raw_irp,
             ) {
                 Ok(prepared) => prepared,
                 Err(status) => return (status, 0, 0),
             };
-            register_projected_packet(ProjectedRegistrationRoute::Primary(ch),
+            register_projected_packet(ProjectedRegistrationRoute::Primary(ch, create_registration),
                 instance_index, inst, node, canonical_irp_id, raw_irp, prepared)
         }
         7 | 8 | 9 | 10 | 11 | 12 | 13 => projected_graph_control_for_instance(
