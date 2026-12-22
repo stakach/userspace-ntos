@@ -34,6 +34,8 @@ CORRIDOR_ARROW_ACHROMATIC_PIXELS = 100
 # KVM 46812112335 measured this arrow before the result-row hover repaint.
 HOVER_ARROW_FOOTPRINT = (11, 20)
 HOVER_ARROW_SEARCH_RADIUS = 24
+# A low-contrast prior can authorize stability only across an unchanged local target.
+LOW_CONTRAST_TARGET_RADIUS = 32
 HOVER_ARROW_MIN_WHITE_INK = 30
 HOVER_ARROW_MAX_WHITE_INK = 45
 # The 37 white pixels of the pinned 11x20 pointing arrow (KVM 46812112335).
@@ -291,7 +293,12 @@ def prove_cursor_position(before, after, target, neutral=None):
         # exact newly drawn white arrow remains visible. Authenticate that
         # silhouette and its local repaint before normalizing the footprint.
         arrow = _hover_arrow_from_shape(width, height, old, new, target)
-        if arrow is not None and arrow[0] == position:
+        if (arrow is not None and cursor_is_at_target(arrow[0], target)
+                and all(start <= changed and changed + changed_size <= start + size
+                        for changed, changed_size, start, size in
+                        zip(position, footprint, arrow[0], arrow[1]))):
+            # Dark pixels at the tip/outline may match the baseline, shifting
+            # the compact changed rectangle inside the exact arrow silhouette.
             position, footprint, achromatic_pixels = arrow
     if position is None:
         radius = TARGET_BUSY_SEARCH_RADIUS
@@ -326,9 +333,10 @@ def prove_cursor_position(before, after, target, neutral=None):
 def prove_stable_hover_arrow(baseline, prior_aim, after, target, prior_proof):
     """Retain an already measured target arrow through a local hover repaint.
 
-    Only the arrow's exact white ink is compared. The broad neutral-to-current
-    difference can include the highlighted row and cease to be cursor-shaped.
-    A second matching white shape in the local region makes the result ambiguous.
+    A broad neutral-to-current difference can include a changed row or taskbar
+    button and cease to be cursor-shaped. For a low-contrast prior, re-derive
+    the exact newly drawn silhouette and demand an unchanged target-local
+    image. A second matching white shape makes the result ambiguous.
     """
     after = Path(after)
     prior_aim = Path(prior_aim)
@@ -336,13 +344,29 @@ def prove_stable_hover_arrow(baseline, prior_aim, after, target, prior_proof):
     refused = CursorProof(None, after.name, digest)
     if prior_aim == after or not cursor_is_at_target(prior_proof.position, target):
         return refused
-    evidence = _measured_hover_arrow_ink(baseline, prior_aim, prior_proof)
+    evidence = _measured_hover_arrow_ink(baseline, prior_aim, prior_proof,
+                                         stable_target=target)
     if evidence is None:
         return refused
-    width, height, ink, _prior_white = evidence
+    width, height, ink, _prior_white, prior = evidence
     new_width, new_height, current = read_ppm(after)
     if (width, height) != (new_width, new_height):
         raise ValueError("hover cursor frame dimensions differ")
+    if prior_proof.achromatic_pixels < CORRIDOR_ARROW_ACHROMATIC_PIXELS:
+        # The compact dark arrow is independently authenticated in the prior
+        # frame. Do not use its white ink alone to justify clicking a changed
+        # target. The current image must agree pixel-for-pixel around the
+        # requested target (including the entire arrow), even when an unrelated
+        # taskbar button or foreground window appeared elsewhere.
+        radius = LOW_CONTRAST_TARGET_RADIUS
+        left = max(0, target[0] - radius)
+        right = min(width, target[0] + radius + 1)
+        top = max(0, target[1] - radius)
+        bottom = min(height, target[1] + radius + 1)
+        if any(prior[(y * width + left) * 3:(y * width + right) * 3]
+               != current[(y * width + left) * 3:(y * width + right) * 3]
+               for y in range(top, bottom)):
+            return refused
     x0, y0 = prior_proof.position
     arrow_width, arrow_height = HOVER_ARROW_FOOTPRINT
     if not all(_white_at(current, width, x0 + dx, y0 + dy) for dx, dy in ink):
@@ -394,14 +418,19 @@ def _unique_white_arrow(width, height, frame, target, footprint, ink, old=None):
     return found
 
 
-def _measured_hover_arrow_ink(baseline, prior_aim, prior_proof):
-    """Recover white ink only from the independently measured prior arrow."""
+def _measured_hover_arrow_ink(baseline, prior_aim, prior_proof, stable_target=None):
+    """Recover ink from an independently measured prior arrow.
+
+    A low-contrast receipt must re-prove its exact silhouette and local repaint.
+    Only the stable-target path may use that receipt, never a moved correction.
+    """
     prior_aim = Path(prior_aim)
     if (prior_proof.position is None
             or prior_proof.image_name != prior_aim.name
             or prior_proof.image_sha256 != hashlib.sha256(prior_aim.read_bytes()).hexdigest()
             or prior_proof.footprint != HOVER_ARROW_FOOTPRINT
-            or prior_proof.achromatic_pixels < CORRIDOR_ARROW_ACHROMATIC_PIXELS):
+            or (prior_proof.achromatic_pixels < CORRIDOR_ARROW_ACHROMATIC_PIXELS
+                and stable_target is None)):
         return None
     width, height, neutral = read_ppm(baseline)
     old_width, old_height, prior = read_ppm(prior_aim)
@@ -419,7 +448,12 @@ def _measured_hover_arrow_ink(baseline, prior_aim, prior_proof):
            if not _white_at(neutral, width, x0 + dx, y0 + dy)}
     if not HOVER_ARROW_MIN_WHITE_INK <= len(ink) <= HOVER_ARROW_MAX_WHITE_INK:
         return None
-    return width, height, ink, prior_white
+    if prior_proof.achromatic_pixels < CORRIDOR_ARROW_ACHROMATIC_PIXELS:
+        exact = _hover_arrow_from_shape(width, height, neutral, prior, stable_target)
+        if exact != (prior_proof.position, prior_proof.footprint,
+                     prior_proof.achromatic_pixels):
+            return None
+    return width, height, ink, prior_white, prior
 
 
 def prove_moved_hover_arrow(baseline, prior_aim, after, target, prior_proof):
@@ -438,7 +472,7 @@ def prove_moved_hover_arrow(baseline, prior_aim, after, target, prior_proof):
     evidence = _measured_hover_arrow_ink(baseline, prior_aim, prior_proof)
     if evidence is None:
         return refused
-    width, height, ink, prior_white = evidence
+    width, height, ink, prior_white, _prior = evidence
     new_width, new_height, current = read_ppm(after)
     if (width, height) != (new_width, new_height):
         raise ValueError("hover cursor frame dimensions differ")

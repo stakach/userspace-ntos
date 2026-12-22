@@ -429,9 +429,13 @@ struct WaitWork {
     actor: NativeThreadProcessReference,
     file: super::hosted_file_capture::Capture,
     deadline: nt_kernel_exec::Deadline,
+    selected_status: Option<i32>,
+    retry_at_100ns: Option<u64>,
     reply_entered: bool,
 }
 
+// A certified refusal can retry at an ordinary root maintenance opportunity.
+const WAIT_REPLY_RETRY_100NS: u64 = 1_000_000;
 static mut WAITS: Vec<Option<WaitWork>> = Vec::new();
 static mut WAIT_EXECUTING: Vec<usize> = Vec::new();
 static WAIT_CURSOR: AtomicU64 = AtomicU64::new(0);
@@ -501,7 +505,10 @@ pub(crate) unsafe fn submit_wait(
             return Some(STATUS_INSUFFICIENT_RESOURCES);
         }
     };
-    let work = WaitWork { route, dispatch, reply, token, actor, file, deadline, reply_entered: false };
+    let work = WaitWork {
+        route, dispatch, reply, token, actor, file, deadline,
+        selected_status: None, retry_at_100ns: None, reply_entered: false,
+    };
     let index = if let Some(index) = slot {
         (&mut *core::ptr::addr_of_mut!(WAITS))[index] = Some(work);
         index
@@ -548,17 +555,37 @@ impl WaitWork {
             self.actor.release(&mut handler.pm).expect("hosted File wait actor identity");
             return true;
         }
-        let status = match handler.file_completion.is_signaled(self.file.file_id()) {
-            Ok(true) => Some(STATUS_SUCCESS),
-            Ok(false) if self.deadline.is_due(crate::nt_time_snapshot()) => Some(STATUS_TIMEOUT_LOCAL as i32),
-            Ok(false) => None,
-            Err(status) => Some(status as i32),
+        let status = if let Some(status) = self.selected_status {
+            // Preserve the selected terminal result. A Parked observation alone
+            // certifies no entry, not that this source is currently admissible.
+            let Some(deadline) = self.retry_at_100ns else { return false; };
+            if crate::monotonic_time_100ns() < deadline
+                || !matches!(runtime::parked_service_wait_identity(self.route, self.dispatch),
+                    Ok(Some((reply, token))) if (reply, token) == (self.reply, self.token))
+            { return false; }
+            status
+        } else {
+            let status = match handler.file_completion.is_signaled(self.file.file_id()) {
+                Ok(true) => Some(STATUS_SUCCESS),
+                Ok(false) if self.deadline.is_due(crate::nt_time_snapshot()) => Some(STATUS_TIMEOUT_LOCAL as i32),
+                Ok(false) => None,
+                Err(status) => Some(status as i32),
+            };
+            let Some(status) = status else { return false; };
+            self.selected_status = Some(status);
+            status
         };
-        let Some(status) = status else { return false; };
+        self.retry_at_100ns = None;
         self.reply_entered = true;
-        let _ = runtime::wake_service(
-            self.route, self.dispatch, self.reply, self.token, status,
-        );
+        if runtime::wake_service(self.route, self.dispatch, self.reply, self.token, status).is_err()
+            && matches!(runtime::retained_service_reply_not_entered(
+                self.route, self.dispatch, self.reply, self.token,
+            ), Ok(true))
+        {
+            self.reply_entered = false;
+            // An overflowing clock cannot supply a later retry opportunity.
+            self.retry_at_100ns = crate::monotonic_time_100ns().checked_add(WAIT_REPLY_RETRY_100NS);
+        }
         false
     }
 }

@@ -119,7 +119,8 @@ class StartNullRebaselineTests(unittest.TestCase):
                 root, fresh=True)
             fresh = root / "fresh-neutral.ppm"
             proof = prove_cursor_position(fresh, frames["aim5"], target)
-            self.assertEqual(proof.position, (28, 745))
+            self.assertEqual(proof.position, (28, 743))
+            self.assertEqual(proof.footprint, (11, 20))
             self.assertGreaterEqual(proof.achromatic_pixels, 8)
             self.assertTrue(runner._verified_click(step, target))
             self.assertEqual(sum(event["type"] == "btn" for event in inputs), 2)
@@ -129,7 +130,7 @@ class StartNullRebaselineTests(unittest.TestCase):
                     if entry["event"] == "cursor-aim" and
                     "-rebaseline-1-aim-" in entry["file"]]
             self.assertEqual(len(aims), 2)
-            self.assertTrue(all(entry["position"] == [28, 745] for entry in aims))
+            self.assertTrue(all(entry["position"] == [28, 743] for entry in aims))
 
     def test_foreign_or_stale_null_receipts_cannot_trigger_rebaseline_or_button(self):
         for variant in ("foreign", "stale"):
