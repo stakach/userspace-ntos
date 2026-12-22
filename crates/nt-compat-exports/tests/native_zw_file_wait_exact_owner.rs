@@ -61,6 +61,25 @@ fn global_deadline() -> Option<u64> { None }
 fn exact_deadline(_: Wait) -> Option<u64> { None }
 "#);
     }
+    if CONTROL.contains("pub(crate) unsafe fn retains_wait_for_owner(")
+        && CONTROL.contains("pub(crate) unsafe fn has_wait_owner(")
+    {
+        for declaration in ["unsafe fn wait_index_for_exact_key(",
+            "pub(crate) unsafe fn has_wait_owner(",
+            "pub(crate) unsafe fn retains_wait_for_owner("] {
+            fixture.push_str(item(CONTROL,declaration));
+            fixture.push('\n');
+        }
+        fixture.push_str(r#"
+unsafe fn local_candidate(wait:Wait)->bool{has_wait_owner(wait)}
+unsafe fn local_retained(wait:Wait)->bool{retains_wait_for_owner(wait)}
+"#);
+    }else{
+        fixture.push_str(r#"
+unsafe fn local_candidate(_:Wait)->bool{false}
+unsafe fn local_retained(_:Wait)->bool{false}
+"#);
+    }
     fixture.push_str(CASES);
     fixture.push_str("\n}\n");
     let dir=std::env::temp_dir().join(format!("ntos-zw-file-wait-exact-owner-{}-{}",std::process::id(),
@@ -90,6 +109,7 @@ const FOREIGN:Wait=Wait{route:11,dispatch:12,reply:13,token:14};
 const SELECTED:Wait=Wait{route:21,dispatch:22,reply:23,token:24};
 const STALE:Wait=Wait{token:20,..SELECTED};
 static LIVE:std::sync::Mutex<Vec<Wait>>=std::sync::Mutex::new(Vec::new());
+static RETAINED:std::sync::Mutex<Vec<Wait>>=std::sync::Mutex::new(Vec::new());
 static SIGNALS:std::sync::Mutex<Vec<u64>>=std::sync::Mutex::new(Vec::new());
 static ATTEMPTS:std::sync::Mutex<Vec<(Wait,i32)>>=std::sync::Mutex::new(Vec::new());
 static ACKS:std::sync::Mutex<Vec<Wait>>=std::sync::Mutex::new(Vec::new());
@@ -126,6 +146,9 @@ mod runtime {
     pub fn parked_service_wait_identity(route:u64,dispatch:u64)->Result<Option<(u64,u64)>,()> {
         Ok(LIVE.lock().unwrap().iter().find(|w| (w.route,w.dispatch)==(route,dispatch))
             .map(|w|(w.reply,w.token)))
+    }
+    pub fn retained_service_wait_current_exact(r:u64,d:u64,p:u64,t:u64)->Result<bool,()> {
+        Ok(RETAINED.lock().unwrap().contains(&identity(r,d,p,t)))
     }
     pub fn retained_service_reply_not_entered(r:u64,d:u64,p:u64,t:u64)->Result<bool,()> {
         Ok(LIVE.lock().unwrap().contains(&identity(r,d,p,t)))
@@ -166,6 +189,7 @@ unsafe fn init()->ExecNtHandler {
     WAITS=vec![Some(new_work(FOREIGN)),Some(new_work(STALE)),Some(new_work(SELECTED))];
     WAIT_EXECUTING.clear(); WAIT_CURSOR.store(0,Ordering::Relaxed);
     *LIVE.lock().unwrap()=vec![FOREIGN,SELECTED];
+    *RETAINED.lock().unwrap()=vec![FOREIGN,SELECTED];
     *SIGNALS.lock().unwrap()=vec![FOREIGN.token,STALE.token,SELECTED.token];
     ATTEMPTS.lock().unwrap().clear(); ACKS.lock().unwrap().clear(); RELEASES.lock().unwrap().clear();
     NOW.store(1000,Ordering::Relaxed);OUTCOME.store(0,Ordering::Relaxed);
@@ -243,6 +267,42 @@ fn entered_stale_executing_and_duplicate_waits_are_not_timer_owners() { unsafe {
     assert_eq!(global_deadline(),None);
     assert!(attempts().is_empty());
 } }
+#[test]
+fn exact_local_wait_retains_file_scope_after_ack_or_uncertain_entry(){unsafe{
+    for outcome in [0,2] {
+        let mut h=init();
+        assert!(local_candidate(SELECTED));
+        assert!(local_retained(SELECTED));
+        OUTCOME.store(outcome,Ordering::Relaxed);
+        assert_eq!(scoped(&mut h,SELECTED),u64::from(outcome==0));
+        assert_eq!(attempts().len(),1);
+        assert_eq!(exact_deadline(SELECTED),None);
+        assert!(local_candidate(SELECTED));
+        assert!(local_retained(SELECTED),"the entered local row still owns semantic retirement");
+        assert_eq!(scoped(&mut h,SELECTED),0);
+    }
+}}
+#[test]
+fn local_candidate_never_authorizes_missing_foreign_duplicate_or_executing_receipt(){unsafe{
+    let _h=init();
+    assert!(!local_candidate(Wait{token:99,..SELECTED}));
+    assert!(local_candidate(STALE),"stale local row is a candidate only");
+    assert!(!local_retained(STALE));
+    WAITS.push(Some(new_work(SELECTED)));
+    assert!(local_candidate(SELECTED));
+    assert!(!local_retained(SELECTED));
+    WAITS.pop();
+    WAIT_EXECUTING.push(2);
+    assert!(!local_retained(SELECTED));
+    WAIT_EXECUTING.clear();
+    RETAINED.lock().unwrap().retain(|w|*w!=SELECTED);
+    assert!(local_candidate(SELECTED));
+    assert!(!local_retained(SELECTED));
+    WAITS[2]=None;
+    assert!(!local_candidate(SELECTED));
+    assert!(!local_retained(SELECTED));
+    assert!(attempts().is_empty());
+}}
 #[test]
 fn ordinary_cursor_is_independent_of_held_owner() { unsafe {
     let mut h=init();

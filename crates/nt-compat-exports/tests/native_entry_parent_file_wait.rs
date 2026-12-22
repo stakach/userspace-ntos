@@ -79,11 +79,34 @@ fn retained_file_entry_parent_transfers_its_exact_depth_one_receive() {
     } else {
         r#"pub(crate) unsafe fn service_generic_file_entry_wait_after(_:u64)->u64{0}"#
     };
+    let retained_owner=if FILE.contains("fn retained_child_owner(") {
+        r#"unsafe fn retained_entry_owner(cap: EntryFileWait, parent: &ParkedParentHandle,
+            wait: win32k_glue::ServiceWaitYield) -> Option<hosted_file_owners::EntryFileWaitOwner> {
+            cap.retained_child_owner(parent, wait)
+        }"#
+    } else {
+        // The current parked-only authority cannot observe a retained uncertain
+        // or acknowledged child while the exact File still holds its parent.
+        r#"unsafe fn retained_entry_owner(_: EntryFileWait, _: &ParkedParentHandle,
+            _: win32k_glue::ServiceWaitYield) -> Option<hosted_file_owners::EntryFileWaitOwner>{None}"#
+    };
+    let retained_row=if FILE_OWNERS.contains("pub(super) unsafe fn retained_entry_file_wait_after(") {
+        format!("#[derive(Clone,Copy,Debug,Eq,PartialEq)]\n{}\n{}",
+            item(FILE_OWNERS,"pub(crate) struct GenericFileEntryWaitSelector {"),
+            item(FILE_OWNERS,"pub(super) unsafe fn retained_entry_file_wait_after("))
+    } else {
+        r#"#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+        pub(crate) struct GenericFileEntryWaitSelector {
+            row_id:u64,irp_id:IrpId,key:u64,parent:NestedRestoreTicket,
+            route:PeerRoute,dispatch:LaneDispatchIdentity,reply:u64,token:u64,
+        }
+        pub(super) unsafe fn retained_entry_file_wait_after(_:u64)->Option<GenericFileEntryWaitSelector>{None}"#.to_owned()
+    };
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let fixture = format!(
         "#[path={:?}] mod parked_dispatch;\n{SUPPORT}\n{scope}\n{handle}\n#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n{ticket}\n{handle_impl}\n{witness}\n{ordinary}\n{park_wrapper}\n{park}\n{entry_wait}\n\
-         mod hosted_file_owners {{ use super::*; {FILE_ROW} {file_owner} {occupies} {newest} {scoped_row} }}\n\
-         {parked_owner}\n{scoped_service}\n\
+         mod hosted_file_owners {{ use super::*; {FILE_ROW} {file_owner} {occupies} {newest} {scoped_row} {retained_row} }}\n\
+         {parked_owner}\n{retained_owner}\n{scoped_service}\n\
          impl PendingNestedAcknowledgedWait {{ {has_entry_wait} }}\n\
          unsafe fn enter_channel(mut channel: PumpChannel) -> Admission {{\n{scheduler_admission}\n{caps}\nAdmission::Admitted(channel, parent)\n}}\n\
          {adapter}\n{exact}\nunsafe fn retain_entered(mut channel_value: PumpChannel, route: Option<PeerRoute>, parent: Option<ParkedParentHandle>, mut result: PumpResult) -> HostedPumpRestore {{\n\
@@ -299,6 +322,9 @@ thread_local! {
     static CHILD_CURRENT_REPLY: Cell<u64> = const { Cell::new(CHILD_REPLY) };
     static CHILD_CURRENT_DISPATCH: Cell<LaneDispatchIdentity> = const { Cell::new(CHILD_DISPATCH) };
     static PARKED_CHILD: Cell<Option<(u64,u64)>> = const { Cell::new(None) };
+    // The exact canonical retained row survives physical ACK or uncertainty.
+    // The real phase/identity predicate is exercised in native_file_entry_retained_reply_scope.
+    static RETAINED_CHILD: Cell<Option<(u64,u64)>> = const { Cell::new(None) };
     static TRANSFER: Cell<Option<win32k_glue::ServiceWaitYield>> = const { Cell::new(None) };
     static LOGICAL_TRANSFER_RECEIPTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static FENCES: Cell<u64> = const { Cell::new(0) };
@@ -342,6 +368,12 @@ mod spawn_hosts {
             Ok(PARKED_CHILD.with(Cell::get))
         }
         pub fn acknowledged_service_wait_identity(_: PeerRoute, _: LaneDispatchIdentity) -> Result<Option<(u64,u64)>, Error> { Ok(None) }
+        pub fn retained_service_wait_current_exact(route: PeerRoute, dispatch: LaneDispatchIdentity,
+            reply:u64,token:u64)->Result<bool,Error>{
+            Ok(route==CHILD_ROUTE && CHILD_CURRENT_DISPATCH.with(Cell::get)==dispatch
+                && CHILD_CURRENT_REPLY.with(Cell::get)==reply
+                && RETAINED_CHILD.with(Cell::get)==Some((reply,token)))
+        }
         pub fn trace_enclosed_service_wait_transfer(route: PeerRoute, dispatch: LaneDispatchIdentity, reply:u64, token:u64) {
             TRANSFER.with(|v| assert_eq!(v.replace(Some(win32k_glue::ServiceWaitYield { route, dispatch, reply, token })), None));
         }
@@ -386,6 +418,7 @@ const FILE_ROW: &str = r#"
 struct Authority { instance: usize }
 impl Authority { fn live(&self)->bool { true } }
 #[derive(Clone,Copy)] struct HookPumpIdentity { device:u64,current_key:u64 }
+type ExternalFileIrpPumpKey=u64;
 struct Invocation { key:u64 }
 impl Invocation { fn key(&self)->u64 { self.key } }
 struct FileDispatchContinuation { pump:HostedPumpRestore }
@@ -402,6 +435,22 @@ impl FileDispatchContinuation {
             || PARKED_CHILD.with(Cell::get)!=Some((wait.reply,wait.token)) {return None;}
         let owner=entry_owner(entered.channel.caps.entry_file_wait?,entered.parent.as_ref()?,wait)?;
         Some((owner,wait))
+    }
+    unsafe fn retained_entry_file_service_wait(&self)
+        -> Option<(EntryFileWaitOwner,NestedRestoreTicket,win32k_glue::ServiceWaitYield)>
+    {
+        let HostedPumpRestore::NestedAcknowledgedWait(pending)=&self.pump else{return None;};
+        let entered=&pending.entered;
+        let wait=pending.wait;
+        if !pending.retryable || entered.route!=Some(wait.route)
+            || entered.result.service_wait_yield!=Some(wait)
+            || entered.result.reply_cap!=wait.reply
+            || entered.channel.reply_cap!=wait.reply
+            || entered.channel.route!=wait.route
+        {return None;}
+        let parent=entered.parent.as_ref()?;
+        let owner=retained_entry_owner(entered.channel.caps.entry_file_wait?,parent,wait)?;
+        Some((owner,parent.ticket(),wait))
     }
 }
 struct SuspendedFilePumpOwner { invocation:Invocation,continuation:FileDispatchContinuation }
@@ -480,7 +529,7 @@ unsafe fn reset(parent_running: bool, depth: u64) {
     PHYSICAL_REFUSE.with(|v| v.set(false));
     CHILD_CURRENT_REPLY.with(|v| v.set(CHILD_REPLY));
     CHILD_CURRENT_DISPATCH.with(|v| v.set(CHILD_DISPATCH));
-    PARKED_CHILD.with(|v| v.set(None)); TRANSFER.with(|v| v.set(None));
+    PARKED_CHILD.with(|v| v.set(None)); TRANSFER.with(|v| v.set(None)); RETAINED_CHILD.with(|v|v.set(None));
     LOGICAL_TRANSFER_RECEIPTS.with(|rows| rows.borrow_mut().clear());
     SCOPED_SENDS.with(|v|v.set(0));
     for counter in [&ACQUIRES, &ADMISSIONS, &HANDLE_DROPS, &FENCES] { counter.with(|v| v.set(0)); }
@@ -498,6 +547,7 @@ unsafe fn admitted(channel: PumpChannel) -> (PumpChannel, Option<ParkedParentHan
 unsafe fn mark_own_wait() {
     assert_eq!(lanes().running, Some(28)); lanes().running = None;
     PARKED_CHILD.with(|v| v.set(Some((CHILD_REPLY, CHILD_TOKEN))));
+    RETAINED_CHILD.with(|v|v.set(Some((CHILD_REPLY, CHILD_TOKEN))));
 }
 fn expected_wait() -> win32k_glue::ServiceWaitYield { win32k_glue::ServiceWaitYield { route: CHILD_ROUTE, dispatch: CHILD_DISPATCH, reply: CHILD_REPLY, token: CHILD_TOKEN } }
 unsafe fn assert_parked_parent(handle: &ParkedParentHandle) -> NestedRestoreTicket {
@@ -695,6 +745,47 @@ fn suspended_file_cannot_wake_foreign_wait_or_stale_parent_receipt() { unsafe {
     }
 } }
 
+#[test]
+fn exact_file_row_retains_scope_after_successful_ack_and_uncertain_entry(){unsafe{
+    let ticket=suspended_hook_entry_parent();
+    assert!(hosted_file_owners::parked_entry_file_wait_after(6).is_some());
+    let receipt=hosted_file_owners::retained_entry_file_wait_after(6).expect("exact suspended owner");
+    assert_eq!(service_generic_file_entry_wait_after(6),1);
+    assert!(hosted_file_owners::parked_entry_file_wait_after(6).is_none());
+    assert_eq!(hosted_file_owners::retained_entry_file_wait_after(6),Some(receipt),
+        "the real parked parent retains the same receive scope after its child's ACK");
+    assert_eq!(entry_file_parent_reply(ticket),Some(PARENT_REPLY));
+    assert_eq!(HANDLE_DROPS.with(Cell::get),0);
+    let ticket=suspended_hook_entry_parent();
+    let receipt=hosted_file_owners::retained_entry_file_wait_after(6).expect("exact suspended owner");
+    // Physical Reply entry is indeterminate; preserve its canonical row but
+    // withdraw the Parked-only send authority.
+    PARKED_CHILD.with(|v|v.set(None));
+    assert_eq!(service_generic_file_entry_wait_after(6),0);
+    assert_eq!(SCOPED_SENDS.with(Cell::get),0);
+    assert_eq!(hosted_file_owners::retained_entry_file_wait_after(6),Some(receipt));
+    assert_eq!(entry_file_parent_reply(ticket),Some(PARENT_REPLY));
+    assert_eq!(HANDLE_DROPS.with(Cell::get),0);
+}}
+#[test]
+fn retained_scope_still_excludes_stale_parent_or_foreign_wait_after_entry(){unsafe{
+    for case in 0..5{
+        let ticket=suspended_hook_entry_parent();
+        PARKED_CHILD.with(|v|v.set(None));
+        let row=(&mut *core::ptr::addr_of_mut!(PARENTS))[ticket.index].as_mut().unwrap();
+        match case{
+            0=>row.reply+=1,
+            1=>row.physical.canonical_pending=false,
+            2=>RETAINED_CHILD.with(|v|v.set(None)),
+            3=>RETAINED_CHILD.with(|v|v.set(Some((CHILD_REPLY,CHILD_TOKEN+1)))),
+            4=>hosted_file_owners::obstruct(2),
+            _=>unreachable!(),
+        }
+        assert!(hosted_file_owners::retained_entry_file_wait_after(6).is_none());
+        assert_eq!(SCOPED_SENDS.with(Cell::get),0);
+        assert_eq!(HANDLE_DROPS.with(Cell::get),0);
+    }
+}}
 #[test]
 fn failed_physical_parent_acquire_does_not_admit_a_child() {
     unsafe {
