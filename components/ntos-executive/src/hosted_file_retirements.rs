@@ -66,19 +66,32 @@ unsafe fn resume_running() -> Option<Drained> {
     Some(Drained::of(index, control.resume()))
 }
 
-unsafe fn pending(inst: DriverInstance) -> bool {
-    inst.exec_shared_va != 0
-        && read_volatile((inst.exec_shared_va + SH_FILE_RETIREMENTS) as *const u64) != 0
+/// A retained slot is an ownership receipt, not proof that its aliases are mapped.
+/// A primary release journal takes custody only after the File queue has quiesced.
+/// Even an incomplete or uncertain release permanently excludes that generation
+/// from inspection. A stale unload snapshot must not inspect its replacement.
+unsafe fn pending(index: usize, expected: DriverInstance) -> Result<bool, nt_status::NtStatus> {
+    let current = instance(index).ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
+    if instance_domain_identity(current) != instance_domain_identity(expected)
+        || current.tcb != expected.tcb
+        || current.pml4 != expected.pml4
+        || current.exec_shared_va != expected.exec_shared_va
+        || hosted_primary_retirement::started(index, current)
+    {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
+    Ok(current.exec_shared_va != 0
+        && read_volatile((current.exec_shared_va + SH_FILE_RETIREMENTS) as *const u64) != 0)
 }
 
 unsafe fn any_pending() -> bool {
     let count = driver_instances().map(Vec::len).unwrap_or(0);
-    (0..count).any(|index| instance(index).is_some_and(|inst| pending(inst)))
+    (0..count).any(|index| instance(index).is_some_and(|inst| pending(index, inst) == Ok(true)))
 }
 
 pub(super) fn instance_quiesced(index: usize) -> bool {
     running().as_ref().is_none_or(|row| row.index != index)
-        && instance(index).is_none_or(|inst| !unsafe { pending(inst) })
+        && instance(index).is_none_or(|inst| unsafe { pending(index, inst) == Ok(false) })
 }
 
 fn postpone(now: u64) {
@@ -163,7 +176,7 @@ pub(super) unsafe fn drain() -> u64 {
         let Some(inst) = instance(index) else {
             continue;
         };
-        if !pending(inst) { continue; }
+        if pending(index, inst) != Ok(true) { continue; }
         // A root row enters a provider only outside every lane, scheduler scope and step.
         let Some(row) = component_scheduler::service_continuation::RootRow::current() else {
             break;
@@ -186,7 +199,7 @@ pub(super) unsafe fn preflight_unload(
     index: usize,
     expected: DriverInstance,
 ) -> Result<(), nt_status::NtStatus> {
-    if running().is_none() && !pending(expected) {
+    if running().is_none() && !pending(index, expected)? {
         return Ok(());
     }
     if hosted_component_dispatch_active() {
@@ -195,7 +208,7 @@ pub(super) unsafe fn preflight_unload(
     let _drain = DrainGuard::enter().ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
     let result = match resume_running() {
         None | Some(Drained::Running) => return Err(nt_status::NtStatus::DEVICE_BUSY),
-        Some(Drained::Done(_)) if !pending(expected) => return Ok(()),
+        Some(Drained::Done(_)) if !pending(index, expected)? => return Ok(()),
         Some(Drained::Done(_)) => {
             let row = component_scheduler::service_continuation::RootRow::current()
                 .ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
@@ -206,12 +219,7 @@ pub(super) unsafe fn preflight_unload(
             }
         }
     };
-    let current = instance(index).ok_or(nt_status::NtStatus::DEVICE_BUSY)?;
-    if instance_domain_identity(current) != instance_domain_identity(expected)
-        || current.exec_shared_va != expected.exec_shared_va
-        || result.is_err()
-        || pending(current)
-    {
+    if result.is_err() || pending(index, expected)? {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
     }
     Ok(())

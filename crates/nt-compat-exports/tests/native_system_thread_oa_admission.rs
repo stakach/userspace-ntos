@@ -19,11 +19,11 @@ fn actual_create_admission_requires_explicit_kernel_scope_outside_system() {
     let admission = service.split_once("let creator = origin.creator;").unwrap().1
         .split_once("// The new Thread's descriptor is assigned separately").unwrap().0;
     let mut policy = String::new();
-    // Proposed centralized PM policy. The old root path does not call it;
-    // no synthetic admission decision is supplied here for RED.
-    if let Some((_, rest)) = NATIVE.split_once("pub fn validate_native_system_thread_handle_scope(") {
-        policy.push_str("pub fn validate_native_system_thread_handle_scope(");
-        let end = rest.find("\n    }").expect("real PM scope method") + 6;
+    for signature in ["pub fn validate_native_system_thread_handle_scope(",
+                      "pub fn resolve_system_thread_target("] {
+        let rest = NATIVE.split_once(signature).expect("actual PM policy").1;
+        policy.push_str(signature);
+        let end = rest.find("\n    }").expect("real PM method") + 6;
         policy.push_str(&rest[..end]);
     }
     let fixture = format!("{SUPPORT}\nmod native_policy {{ use super::*; const STATUS_INVALID_PARAMETER:u32=super::STATUS_INVALID_PARAMETER as u32; const STATUS_INVALID_HANDLE:u32=super::STATUS_INVALID_HANDLE as u32; impl Pm {{ {policy} }} }}\nfn admit(creator:NativeHandleCaller,start_routine:u64,object_attributes:u64,process_handle:u64,client_id:u64)->(i32,u64,u64,u64) {{\nlet instance=1usize; let inst=(); let request=1u64;\n{admission}\n(STATUS_SUCCESS,0,0,0)\n}}\n{CASES}");
@@ -68,12 +68,31 @@ impl NativeHandleCaller {
 const KERNEL_SYSTEM:NativeHandleCaller=NativeHandleCaller{system:SystemIdentity(SYSTEM),effective_process:SYSTEM,mode:AccessMode::KernelMode};
 const KERNEL_OUTSIDE:NativeHandleCaller=NativeHandleCaller{effective_process:OUTSIDE,..KERNEL_SYSTEM};
 const USER_SYSTEM:NativeHandleCaller=NativeHandleCaller{mode:AccessMode::UserMode,..KERNEL_SYSTEM};
+type InitialSystemIdentity=SystemIdentity;
+const STATUS_NOT_SUPPORTED:u32=0xc00000bb;
+#[derive(PartialEq, Eq)]
+enum HandleObject { Process(u32) }
+enum PsHandleType { Process }
+struct ResolvedPsHandle { object:HandleObject }
 struct Pm;
 impl Pm {
     fn validate_native_handle_caller(&self, caller:NativeHandleCaller)->Result<(),u32>{
         if caller.system.process_id()==SYSTEM {Ok(())}else{Err(STATUS_INVALID_HANDLE as u32)}
     }
-    fn initial_system_identity(&self)->Option<SystemIdentity>{Some(SystemIdentity(SYSTEM))}
+    fn validate_initial_system_caller(&self, system:SystemIdentity)->bool{system.0==SYSTEM}
+    // Table resolution has independent real PM coverage. Control only its result here.
+    fn resolve_native_ps_handle(&self, caller:NativeHandleCaller, value:u64,
+        expected:Option<PsHandleType>, access:u32)->Result<ResolvedPsHandle,u32>{
+        assert!(matches!(expected,Some(PsHandleType::Process)));
+        assert_eq!(access,2);
+        let pid=match value {
+            u64::MAX=>caller.effective_process(),
+            0x44|0xffff_ffff_8000_0044=>SYSTEM,
+            v if v==u64::MAX-1=>return Err(0xc0000024),
+            _=>return Err(STATUS_INVALID_HANDLE as u32),
+        };
+        Ok(ResolvedPsHandle{object:HandleObject::Process(pid)})
+    }
 }
 mod service_sec_image {
     use super::*;
@@ -111,8 +130,21 @@ fn unsupported_scalar_bits_and_non_kernel_mode_refuse_before_grant(){
     assert_eq!(status(USER_SYSTEM,u64::from(OBJ_KERNEL_HANDLE)),STATUS_INVALID_PARAMETER);
 }
 #[test]
-fn remaining_process_and_client_id_shapes_are_not_silently_ignored(){
-    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,1,0).0,STATUS_NOT_IMPLEMENTED);
+fn initial_system_target_is_selected_before_grant(){
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,u64::MAX,0).0,STATUS_SUCCESS);
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,0x44,0).0,STATUS_SUCCESS);
+    assert_eq!(admit(KERNEL_OUTSIDE,0x1000,0x200,0xffff_ffff_8000_0044,0).0,STATUS_SUCCESS);
+}
+#[test]
+fn explicit_target_refusals_preserve_precise_status_before_any_grant(){
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,u64::MAX-1,0).0,0xc0000024u32 as i32);
+    assert_eq!(admit(KERNEL_OUTSIDE,0x1000,0x200,u64::MAX,0).0,0xc00000bbu32 as i32);
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,0x1_0000_0044,0).0,STATUS_INVALID_HANDLE);
+    assert_eq!(admit(KERNEL_OUTSIDE,0x1000,0,0xffff_ffff_8000_0044,0).0,STATUS_INVALID_PARAMETER);
+}
+#[test]
+fn remaining_client_id_shape_and_invalid_inputs_are_not_silently_ignored(){
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,1,0).0,STATUS_INVALID_HANDLE);
     assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,0,1).0,STATUS_NOT_IMPLEMENTED);
     assert_eq!(admit(KERNEL_SYSTEM,0,0,0,0).0,STATUS_INVALID_PARAMETER);
 }

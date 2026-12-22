@@ -211,6 +211,173 @@ fn anonymous_system_thread_scope_uses_authenticated_effective_process_and_explic
         Err(STATUS_INVALID_HANDLE));
 }
 
+#[test]
+fn system_thread_target_resolves_effective_and_system_tables_without_taking_references() {
+    let (mut pm, _, kernel, pid, tid) = fixture();
+    let system = pm.initial_system_identity().unwrap();
+    let target = HandleObject::Process(system.process_id());
+    let attached = pm.attach_native_handle_caller(kernel, system.process_id()).unwrap();
+    let initial = pm.capture_native_handle_caller(system.thread(), AccessMode::KernelMode).unwrap();
+    let local = pm.insert_handle(pid, HandleObject::Thread(tid), 0).unwrap();
+    let slot = pm.insert_handle(system.process_id(), target, 0).unwrap();
+    assert_eq!(slot, local);
+    let tagged = KERNEL_HANDLE_TAG | u64::from(slot);
+    let ordinary = pm.insert_handle(pid, target, 0).unwrap();
+    let other = pm.insert_handle(system.process_id(), HandleObject::Process(pid), 2).unwrap();
+    let before_system = counts(&pm, system.process_id(), system.thread_id());
+    let before_client = counts(&pm, pid, tid);
+
+    for caller in [kernel, attached, initial] {
+        assert_eq!(pm.resolve_system_thread_target(caller, 0), Ok(system));
+        // KernelMode still enforces type and native table scope on a zero-access handle.
+        assert_eq!(pm.resolve_system_thread_target(caller, tagged), Ok(system));
+        assert_eq!(pm.resolve_system_thread_target(caller, tagged | 3), Ok(system));
+        assert_eq!(pm.resolve_system_thread_target(caller, u64::MAX - 1),
+            Err(STATUS_OBJECT_TYPE_MISMATCH));
+        assert_eq!(pm.resolve_system_thread_target(caller, KERNEL_HANDLE_TAG | u64::from(other)),
+            Err(STATUS_NOT_SUPPORTED));
+    }
+    for caller in [initial, attached] {
+        assert_eq!(pm.resolve_system_thread_target(caller, u64::MAX), Ok(system));
+        assert_eq!(pm.resolve_system_thread_target(caller, u64::from(slot)), Ok(system));
+    }
+    assert_eq!(pm.resolve_system_thread_target(kernel, u64::MAX), Err(STATUS_NOT_SUPPORTED));
+    assert_eq!(pm.resolve_system_thread_target(kernel, u64::from(local)),
+        Err(STATUS_OBJECT_TYPE_MISMATCH));
+    assert_eq!(pm.resolve_system_thread_target(kernel, u64::from(ordinary)), Ok(system));
+    for bad in [1, KERNEL_HANDLE_TAG, 0x1_0000_0000 | u64::from(ordinary), tagged & 0xffff_ffff] {
+        assert_eq!(pm.resolve_system_thread_target(kernel, bad), Err(STATUS_INVALID_HANDLE));
+    }
+
+    assert_eq!(counts(&pm, system.process_id(), system.thread_id()), before_system);
+    assert_eq!(counts(&pm, pid, tid), before_client);
+    for owner in [pid, system.process_id()] {
+        assert_eq!(pm.handle_count(owner), 2);
+        assert_eq!(pm.handle_reservation_count(owner), 0);
+    }
+    assert_eq!(pm.close_native_ps_handle(kernel, tagged).unwrap().into_object(), target);
+    assert_eq!(pm.resolve_system_thread_target(kernel, tagged), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(pm.lookup_handle(pid, local), Some(HandleObject::Thread(tid)));
+    assert_eq!(pm.insert_handle(system.process_id(), HandleObject::Process(pid), 0), Ok(slot));
+    assert_eq!(pm.resolve_system_thread_target(kernel, tagged), Err(STATUS_NOT_SUPPORTED));
+}
+
+#[test]
+fn system_thread_target_rejects_unpublished_body_and_unavailable_caller() {
+    let (mut pm, user, kernel, pid, tid) = fixture();
+    let system = pm.initial_system_identity().unwrap();
+    let (_other_pm, _, foreign, _, _) = fixture();
+    let unpublished = pm.create_process("unpublished", None, None);
+    let raw = pm.insert_handle(pid, HandleObject::Process(unpublished), 0).unwrap();
+    assert_eq!(pm.resolve_system_thread_target(kernel, u64::from(raw)), Err(STATUS_INVALID_HANDLE));
+    let wrong = pm.insert_handle(pid, HandleObject::Opaque(7), 0).unwrap();
+    assert_eq!(pm.resolve_system_thread_target(kernel, u64::from(wrong)),
+        Err(STATUS_OBJECT_TYPE_MISMATCH));
+
+    let handle = pm.insert_handle(pid, HandleObject::Process(system.process_id()), 0).unwrap();
+    for value in [0, u64::from(handle)] {
+        assert_eq!(pm.resolve_system_thread_target(user, value), Err(STATUS_INVALID_PARAMETER));
+        assert_eq!(pm.resolve_system_thread_target(foreign, value), Err(STATUS_INVALID_HANDLE));
+    }
+    pm.terminate_thread(tid, 0).unwrap();
+    assert_eq!(pm.resolve_system_thread_target(kernel, u64::from(handle)), Err(STATUS_INVALID_HANDLE));
+}
+
+#[test]
+fn system_thread_target_requires_live_bootstrap_even_for_a_valid_client_handle() {
+    let (mut pm, _, kernel, pid, _) = fixture();
+    let system = pm.initial_system_identity().unwrap();
+    let handle = pm.insert_handle(pid, HandleObject::Process(system.process_id()), 2).unwrap();
+    let admitted = pm.resolve_system_thread_target(kernel, u64::from(handle)).unwrap();
+    assert_eq!(admitted, system);
+    pm.release_initial_system_references(system).unwrap();
+    assert!(!pm.validate_initial_system_caller(admitted));
+    for value in [0, u64::from(handle)] {
+        assert_eq!(pm.resolve_system_thread_target(kernel, value), Err(STATUS_INVALID_HANDLE));
+    }
+    assert_eq!(pm.lookup_handle(pid, handle), Some(HandleObject::Process(system.process_id())));
+}
+
+#[test]
+fn bootstrap_ps_close_retires_exact_system_process_and_exited_worker_entries() {
+    let (mut pm, _, kernel, client, _) = fixture();
+    let system = pm.initial_system_identity().unwrap();
+    let pid = system.process_id();
+    let process = HandleObject::Process(pid);
+    let raw = pm.insert_handle(pid, process, 0).unwrap();
+    let local = pm.insert_handle(client, HandleObject::Process(client), 0).unwrap();
+    assert_eq!(raw, local);
+    let tagged = KERNEL_HANDLE_TAG | u64::from(raw);
+    let before = counts(&pm, pid, system.thread_id());
+    let closed = pm.close_bootstrap_ps_handle(kernel, tagged | 1).unwrap();
+    assert_eq!(closed.table_owner(), pid);
+    assert_eq!(closed.handle(), raw);
+    assert_eq!(closed.into_object(), process);
+    assert_eq!(pm.lookup_handle(client, local), Some(HandleObject::Process(client)));
+    assert_eq!(pm.close_bootstrap_ps_handle(kernel, tagged).unwrap_err(),
+        NativeCloseError::Status(STATUS_INVALID_HANDLE));
+    assert_eq!(counts(&pm, pid, system.thread_id()), before);
+
+    let worker = pm.create_thread(pid, 0x6000, 0, true).unwrap();
+    assert!(pm.publish_thread_kernel_object(worker, 0x5000));
+    let thread = HandleObject::Thread(worker);
+    let handle = pm.insert_handle(pid, thread, 0x10_0000).unwrap();
+    pm.terminate_thread(worker, 0).unwrap();
+    let initial = pm.capture_native_handle_caller(system.thread(), AccessMode::KernelMode).unwrap();
+    let closed = pm.close_bootstrap_ps_handle(initial, u64::from(handle)).unwrap();
+    assert_eq!(closed.into_object(), thread);
+    assert_eq!(pm.handle_object_reference_count(thread), 0);
+    assert!(pm.validate_initial_system_caller(system));
+}
+
+#[test]
+fn bootstrap_ps_close_preserves_unsupported_targets_and_protected_system_entry() {
+    let (mut pm, _, kernel, pid, tid) = fixture();
+    let system = pm.initial_system_identity().unwrap();
+    let owner = system.process_id();
+    for object in [HandleObject::Process(pid), HandleObject::Thread(tid),
+        HandleObject::Opaque(8), HandleObject::File(42), HandleObject::ObjectDirectory(77)] {
+        let handle = pm.insert_handle(owner, object, 0).unwrap();
+        let value = KERNEL_HANDLE_TAG | u64::from(handle);
+        assert_eq!(pm.close_bootstrap_ps_handle(kernel, value).unwrap_err(),
+            NativeCloseError::Status(0xc000_00a3));
+        assert_eq!(pm.lookup_handle(owner, handle), Some(object));
+    }
+    let target = HandleObject::Process(owner);
+    let handle = pm.insert_handle(owner, target, 0).unwrap();
+    pm.set_handle_flags(owner, handle, HandleFlags {
+        inherit: false, protect_from_close: true,
+    }).unwrap();
+    let value = KERNEL_HANDLE_TAG | u64::from(handle);
+    assert_eq!(pm.close_bootstrap_ps_handle(kernel, value).unwrap_err(),
+        NativeCloseError::BugCheck {
+            code: INVALID_KERNEL_HANDLE_BUGCHECK,
+            parameters: [u64::from(handle), 0, 0, 0],
+        });
+    assert_eq!(pm.lookup_handle(owner, handle), Some(target));
+}
+
+#[test]
+fn bootstrap_ps_close_rejects_foreign_caller_pseudo_and_retired_designation() {
+    let (mut pm, user, kernel, pid, _) = fixture();
+    let (_foreign_pm, _, foreign, _, _) = fixture();
+    let system = pm.initial_system_identity().unwrap();
+    let target = HandleObject::Process(system.process_id());
+    let raw = pm.insert_handle(pid, target, 0).unwrap();
+    let value = u64::from(raw);
+    for (caller, bad) in [(foreign, value), (kernel, u64::MAX), (kernel, u64::MAX - 1),
+        (kernel, value | 0x1_0000_0000)] {
+        assert_eq!(pm.close_bootstrap_ps_handle(caller, bad).unwrap_err(),
+            NativeCloseError::Status(STATUS_INVALID_HANDLE));
+    }
+    assert_eq!(pm.close_bootstrap_ps_handle(user, value).unwrap_err(),
+        NativeCloseError::Status(0xc000_00a3));
+    pm.release_initial_system_references(system).unwrap();
+    assert_eq!(pm.close_bootstrap_ps_handle(kernel, value).unwrap_err(),
+        NativeCloseError::Status(STATUS_INVALID_HANDLE));
+    assert_eq!(pm.lookup_handle(pid, raw), Some(target));
+}
+
 fn counts(pm: &ProcessManager, pid: ProcessId, tid: crate::ThreadId) -> (u32, u32) {
     (
         pm.process(pid).unwrap().kernel_pointer_references,

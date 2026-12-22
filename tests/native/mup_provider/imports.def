@@ -1,6 +1,8 @@
 LIBRARY ntoskrnl.exe
 EXPORTS
     IoCreateDevice
+    IoGetCurrentProcess
+    ObOpenObjectByPointer
     IoDeleteDevice
     IoAllocateIrp
     IoFreeIrp

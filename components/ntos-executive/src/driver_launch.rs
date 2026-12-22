@@ -70951,29 +70951,36 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
         print_str(b" (published or in-progress raw callback address remains)\n");
     }
     let inst = instance(i);
-    if !teardown_blocked {
-        if let Some(inst) = inst.filter(|inst| inst.driver_id != 0 && inst.driver_object != 0) {
-            let Some(domain) = instance_domain_identity(inst) else {
-                return Err(nt_status::NtStatus::INVALID_PARAMETER);
+    if teardown_blocked {
+        return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
+    // IoCreateDevice can bind the pre-entry DriverObject before DriverEntry returns.
+    // Only the root's authenticated claim may authorize removal of that binding.
+    let driver_address = inst.map_or(0, |inst| inst.provisional_driver_object);
+    if let Some(inst) = inst {
+        if inst.driver_object != 0 && inst.driver_object != driver_address
+            || driver_address != 0 && inst.driver_id == 0
+        {
+            return Err(nt_status::NtStatus::DEVICE_BUSY);
+        }
+        if inst.driver_id != 0 {
+            let domain = instance_domain_identity(inst).ok_or(nt_status::NtStatus::INVALID_PARAMETER)?;
+            let preflight = if driver_address == 0 {
+                io_manager_mut().can_unregister_hosted_domain(domain)
+            } else {
+                io_manager_mut().can_unregister_hosted_domain_after_unbind_driver(
+                    domain, driver_address, DriverId(inst.driver_id),
+                )
             };
-            if let Err(status) = io_manager_mut().can_unregister_hosted_domain_after_unbind_driver(
-                domain,
-                inst.driver_object,
-                DriverId(inst.driver_id),
-            ) {
+            if let Err(status) = preflight {
                 print_str(b"[driver-launch] hosted domain preflight rejected inst=");
                 print_u64(i as u64);
                 print_str(b" status=0x");
                 print_hex(status.raw() as u32);
                 print_str(b"\n");
-                teardown_blocked = true;
+                return Err(nt_status::NtStatus::DEVICE_BUSY);
             }
         }
-    }
-    if teardown_blocked {
-        return Err(nt_status::NtStatus::DEVICE_BUSY);
-    }
-    if let Some(inst) = inst {
         if !hosted_device_allocations::instance_ready_to_drain_dma_tombstones(inst) {
             return Err(nt_status::NtStatus::DEVICE_BUSY);
         }
@@ -70989,12 +70996,12 @@ fn clear_instance(i: usize) -> Result<(), nt_status::NtStatus> {
             let Some(domain) = instance_domain_identity(inst) else {
                 return Err(nt_status::NtStatus::INVALID_PARAMETER);
             };
-            if inst.driver_object != 0 {
-                match io_manager_mut().hosted_driver_by_identity(domain, inst.driver_object) {
+            if driver_address != 0 {
+                match io_manager_mut().hosted_driver_by_identity(domain, driver_address) {
                     Some(driver) if driver == DriverId(inst.driver_id) => {
                         if !io_manager_mut().unbind_hosted_driver_identity(
                             domain,
-                            inst.driver_object,
+                            driver_address,
                             driver,
                         ) {
                             teardown_blocked = true;
@@ -71041,6 +71048,11 @@ fn finish_instance_physical_release(
         )
     }) {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
+    }
+    // Recheck all domain leases before committing any primary mapping release.
+    // This also covers failed loads without a DriverObject and physical cleanup retries.
+    if let Some(domain) = instance_domain_identity(inst) {
+        io_manager_mut().can_unregister_hosted_domain(domain)?;
     }
     if !unsafe { release_driver_component_mechanism(i, inst) } {
         return Err(nt_status::NtStatus::DEVICE_BUSY);
@@ -75138,6 +75150,10 @@ fn service_hosted_driver_registry_sync(
                 ) {
                     let handler = match crate::service_sec_image::registry_live_handler_pointer() {
                         Ok(handler) => handler,
+                        Err(status) if status as i32 == STATUS_DEVICE_NOT_READY => {
+                            let closed = crate::ps_bootstrap::close_bootstrap_ps_handle(caller, a1);
+                            return finish_driver_registry_close(ch, closed);
+                        }
                         Err(status) => return (status as i32, 0, 0),
                     };
                     return match (&mut *handler).close_native_table_handle(caller, a1) {
@@ -75387,9 +75403,10 @@ unsafe fn spawn_hosted_driver_worker_thread(
     component_slot: usize,
     start_routine: u64,
     start_context: u64,
+    target: nt_process::InitialSystemIdentity,
 ) -> Option<HostedDriverThreadSpawn> {
     spawn_hosted_driver_worker_thread_with_shared_bank(
-        instance, inst, handle, component_slot, start_routine, start_context, None,
+        instance, inst, handle, component_slot, start_routine, start_context, target, None,
     )
 }
 
@@ -75400,6 +75417,7 @@ unsafe fn spawn_hosted_driver_worker_thread_with_shared_bank(
     component_slot: usize,
     start_routine: u64,
     start_context: u64,
+    target: nt_process::InitialSystemIdentity,
     shared_bank_spec: Option<HostedWorkerSharedBankSpec>,
 ) -> Option<HostedDriverThreadSpawn> {
     let component_base = hosted_worker_component_base_for_slot(component_slot)?;
@@ -75446,7 +75464,7 @@ unsafe fn spawn_hosted_driver_worker_thread_with_shared_bank(
         return None;
     };
     if let Err(status) =
-        hosted_thread_resources::initialize_actor(construction, start_routine, start_context)
+        hosted_thread_resources::initialize_actor(construction, start_routine, start_context, target)
     {
         print_str(b"[driver-thread] actor setup failed status=0x");
         print_hex(status);
@@ -76809,7 +76827,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
         return (STATUS_INVALID_PARAMETER, 0, 0, 0);
     }
-    if process_handle != 0 || client_id != 0 {
+    if client_id != 0 {
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
         if request <= 8 {
             print_str(b"[driver-thread] PsCreateSystemThread unsupported shape inst=");
@@ -76836,6 +76854,18 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         })
     } {
         Ok(attributes) => attributes,
+        Err(status) => {
+            HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
+            return (status as i32, 0, 0, 0);
+        }
+    };
+
+    let target = match unsafe {
+        crate::service_sec_image::with_provider_process_manager(|pm| {
+            pm.resolve_system_thread_target(creator, process_handle)
+        })
+    } {
+        Ok(target) => target,
         Err(status) => {
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
             return (status as i32, 0, 0, 0);
@@ -76890,6 +76920,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
             component_slot,
             start_routine,
             start_context,
+            target,
         )
     }) else {
         unsafe {

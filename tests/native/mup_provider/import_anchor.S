@@ -3,6 +3,12 @@
 .globl IoCreateDevice
 IoCreateDevice:
     ud2
+.globl IoGetCurrentProcess
+IoGetCurrentProcess:
+    ud2
+.globl ObOpenObjectByPointer
+ObOpenObjectByPointer:
+    ud2
 .globl IoDeleteDevice
 IoDeleteDevice:
     ud2

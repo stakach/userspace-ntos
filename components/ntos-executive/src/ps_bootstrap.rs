@@ -189,6 +189,37 @@ pub(crate) unsafe fn with_process_manager<R>(
         .map_err(|_| 0xc000_00a3u32)?
 }
 
+/// DriverEntry can open Ps objects before the canonical stores move to the live handler.
+/// The bootstrap PM permits only the running, pinned System target. It cannot require
+/// the live handler's process abandonment, debugger or deletion side effects.
+pub(crate) unsafe fn close_bootstrap_ps_handle(
+    caller: nt_process::native_handle::NativeHandleCaller,
+    value: u64,
+) -> Result<(), nt_process::native_handle::NativeCloseError> {
+    use nt_process::native_handle::NativeCloseError;
+    let closed = with_process_manager(|pm| {
+        let result = pm.close_bootstrap_ps_handle(caller, value);
+        #[cfg(feature = "mup-provider-kernel-only")]
+        if let Ok(closed) = &result {
+            if let nt_process::HandleObject::Process(pid) = closed.object() {
+                let table = closed.table_owner();
+                let removed = pm.lookup_handle(table, closed.handle()).is_none();
+                crate::serial_records::print_exact_line(format_args!(
+                    "[native-process-close] handle=0x{value:016x} table={table} target-pid={pid} removed={}",
+                    u8::from(removed),
+                ));
+            }
+        }
+        Ok(result)
+    }).map_err(NativeCloseError::Status)??;
+    driver_launch::driver_registry_value_transfers::cancel_closed_handle(
+        closed.table_owner(), closed.handle(),
+    );
+    let _ = closed.into_object();
+    PM_HANDLES_CLOSED.fetch_add(1, Ordering::Relaxed);
+    Ok(())
+}
+
 /// Paired canonical stores; captured token references must never come from a replacement store.
 pub(crate) unsafe fn with_security_managers<R>(
     operation: impl FnOnce(&mut nt_process::ProcessManager, &mut nt_security::TokenStore) -> Result<R, u32>,

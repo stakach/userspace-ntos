@@ -9,6 +9,15 @@ SOURCE = "file=0x0000010003000100 generation=0x0000000000000007"
 PROVIDER = "file=0x0000010007000200 generation=0x0000000000000007"
 
 
+def target_receipts(thread):
+    process = "0xffffffff80000128"
+    return [
+        f"[thread-target-created] process={process} thread={thread.removeprefix('handle=')} status=0x00000000",
+        f"[native-process-close] handle={process} table=4 target-pid=4 removed=1",
+        f"[thread-target-closed] process={process} close=0x00000000",
+    ]
+
+
 def inline_mpr_lines():
     return [
         "[inline-mpr-begin]",
@@ -210,8 +219,10 @@ class MupFailureLogTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as directory:
             log = Path(directory) / "native.log"
-            def gate(lines):
-                log.write_text("\n".join(lines))
+            targets = target_receipts(thread)
+
+            def gate(lines, prefix=targets):
+                log.write_text("\n".join([*prefix, *lines]))
                 return subprocess.run(
                     [sys.executable, str(Path(__file__).with_name("verify_log.py")),
                      "--verify-log", str(log)], capture_output=True, text=True)
@@ -223,6 +234,32 @@ class MupFailureLogTests(unittest.TestCase):
             result = gate([kernel_park, *insert_close(exact), kernel_ack, *legacy])
             with self.subTest(proof="exact canonical close"):
                 self.assertEqual(result.returncode, 0, result.stderr)
+            proof = [kernel_park, *insert_close(exact), kernel_ack, *legacy]
+            for prefix in ([], targets[::-1], [*targets, targets[0]],
+                           [targets[0], targets[2]], [*targets[:2], *targets[1:]]):
+                with self.subTest(invalid_process_receipts=prefix):
+                    self.assertNotEqual(gate(proof, prefix).returncode, 0)
+            for index, before, after in [
+                (0, "status=0x00000000", "status=0xc0000008"),
+                (0, "8000012c", "80000130"),
+                (1, "removed=1", "removed=0"),
+                (1, "table=4", "table=5"),
+                (1, "target-pid=4", "target-pid=5"),
+                (1, "80000128", "80000124"),
+                (2, "80000128", "80000124"),
+                (2, "close=0x00000000", "close=0xc0000008"),
+            ]:
+                changed = targets.copy()
+                changed[index] = changed[index].replace(before, after)
+                with self.subTest(invalid_process_receipt=changed[index]):
+                    self.assertNotEqual(gate(proof, changed).returncode, 0)
+            for wrong in ("0000000000000128", "ffffffff80000000", "ffffffff8000012c",
+                          "ffffffff80000129", "fffffffffffffffe"):
+                changed = [line.replace("ffffffff80000128", wrong) for line in targets]
+                with self.subTest(invalid_process_handle=wrong):
+                    self.assertNotEqual(gate(proof, changed).returncode, 0)
+            with self.subTest(proof="late Process close after Thread wait entry"):
+                self.assertNotEqual(gate([kernel_park, *targets, *proof[1:]], []).returncode, 0)
             with self.subTest(proof="consistent foreign table for tagged System worker"):
                 result = gate([line.replace("table=4 ", "table=5 ")
                                for line in [kernel_park, *insert_close(exact), kernel_ack, *legacy]])
@@ -345,7 +382,7 @@ class MupFailureLogTests(unittest.TestCase):
         reg_ack = f"[native-mup-registration-ack] {reg_identity} status=0x00000000 info=0"
         reg_result = "[mup-provider-register] status=0x00000000 device=1 open=1 sent=1"
         reg_source = "[mup-registration-proof] handle=0x0000000000000180 status=0x00000000 iosb=0x00000000"
-        complete = [kernel_only, park, probe, ack, join_park, child, reg_park,
+        complete = [kernel_only, *target_receipts(thread), park, probe, ack, join_park, child, reg_park,
                     joined, close, closed, join_ack, reg_result, reg_source, reg_ack]
 
         with tempfile.TemporaryDirectory() as directory:

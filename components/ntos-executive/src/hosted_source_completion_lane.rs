@@ -357,6 +357,7 @@ unsafe fn finish_startup(index: usize, result: Result<Startup, u32>) -> SourceCo
 }
 
 unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> {
+    let target = hosted_thread_resources::internal_system_target()?;
     let (instance_index, domain, ordinal) = {
         let row = &(&*core::ptr::addr_of!(LANES))[index];
         (row.instance, row.domain, row.ordinal)
@@ -381,7 +382,7 @@ unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> 
         slot,
         entry as *const () as u64,
         shared,
-        Some(HostedWorkerSharedBankSpec {
+        target, Some(HostedWorkerSharedBankSpec {
             offset: BANK_OFFSET,
             frames: 1,
             arg_offset: None,

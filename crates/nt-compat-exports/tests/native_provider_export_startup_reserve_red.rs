@@ -6,6 +6,9 @@ use std::process::Command;
 const LANE: &str = include_str!(
     "../../../components/ntos-executive/src/hosted_provider_export_lane.rs"
 );
+const THREADS: &str = include_str!(
+    "../../../components/ntos-executive/src/hosted_thread_resources.rs"
+);
 
 fn braced_item<'a>(source: &'a str, signature: &str) -> &'a str {
     let start = source.find(signature).expect("native item");
@@ -53,9 +56,11 @@ fn fixture_source() -> String {
     let drain = braced_item(LANE, "pub(crate) unsafe fn drain_queued_startups()");
     let finish = braced_item(LANE, "unsafe fn finish_startup(");
     let construct = construction_before_first_worker_effect();
+    let target = braced_item(THREADS, "pub(super) unsafe fn internal_system_target(");
     let readmit = retained_refusal_readmission();
     format!(
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\n{phase}\n\
+         mod hosted_thread_resources {{ use super::*;\n{target}\n}}\n\
          {MOCKS}\n{drain}\n{finish}\n{construct}\n\
          unsafe fn readmit_exact_row() -> Result<(), nt_status::NtStatus> {{\n\
              let index = 0;\n{readmit}\n    Ok(())\n}}\n{CASES}"
@@ -98,11 +103,30 @@ const STATUS_INSUFFICIENT_RESOURCES: i32 = 0xC000_009A_u32 as i32;
 const STARTUP_RESTORE_RETRY_100NS: u64 = 1;
 const ORDINAL: u64 = 1;
 static RESERVATION_FAILS: AtomicBool = AtomicBool::new(true);
+static HAS_SYSTEM_TARGET: AtomicBool = AtomicBool::new(true);
+static TARGET_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 static LATER_FAILURE: AtomicBool = AtomicBool::new(false);
 static RESERVATIONS: AtomicUsize = AtomicUsize::new(0);
 static WORKER_EFFECTS: AtomicUsize = AtomicUsize::new(0);
 static LAST_QUEUED_STARTUP: AtomicUsize = AtomicUsize::new(usize::MAX);
 
+mod nt_process {
+    pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+    pub struct InitialSystemIdentity;
+}
+mod service_sec_image {
+    use super::*;
+    pub struct ProcessManager;
+    impl ProcessManager {
+        pub fn initial_system_identity(&self) -> Option<nt_process::InitialSystemIdentity> {
+            TARGET_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+            HAS_SYSTEM_TARGET.load(Ordering::Relaxed).then_some(nt_process::InitialSystemIdentity)
+        }
+    }
+    pub fn with_provider_process_manager<T>(f: impl FnOnce(&mut ProcessManager) -> T) -> T {
+        f(&mut ProcessManager)
+    }
+}
 mod nt_status {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     pub struct NtStatus(pub i32);
@@ -197,6 +221,8 @@ fn reset() {
     }
     LAST_QUEUED_STARTUP.store(usize::MAX, Ordering::Relaxed);
     RESERVATIONS.store(0, Ordering::Relaxed);
+    HAS_SYSTEM_TARGET.store(true, Ordering::Relaxed);
+    TARGET_LOOKUPS.store(0, Ordering::Relaxed);
     WORKER_EFFECTS.store(0, Ordering::Relaxed);
 }
 fn main() {
@@ -206,6 +232,7 @@ fn main() {
     unsafe {
         assert_eq!(drain_queued_startups(), 1);
         assert_eq!(RESERVATIONS.load(Ordering::Relaxed), 1);
+        assert_eq!(TARGET_LOOKUPS.load(Ordering::Relaxed), 0);
         assert_eq!(WORKER_EFFECTS.load(Ordering::Relaxed), 0);
         let phase = format!("{:?}", (&*core::ptr::addr_of!(LANES))[0].phase);
         assert!(phase.starts_with("RefusedNoEffect"), "pre-effect failure became {phase}");
@@ -216,10 +243,20 @@ fn main() {
 
     reset();
     RESERVATION_FAILS.store(false, Ordering::Relaxed);
+    HAS_SYSTEM_TARGET.store(false, Ordering::Relaxed);
+    unsafe {
+        let result = construct(0, instance(1).unwrap());
+        assert_eq!(result.err(), Some(nt_process::STATUS_INVALID_HANDLE));
+        assert_eq!(TARGET_LOOKUPS.load(Ordering::Relaxed), 1);
+        assert_eq!(WORKER_EFFECTS.load(Ordering::Relaxed), 0);
+    }
+
+    reset();
     LATER_FAILURE.store(true, Ordering::Relaxed);
     unsafe {
         assert_eq!(drain_queued_startups(), 1);
         assert_eq!(RESERVATIONS.load(Ordering::Relaxed), 1);
+        assert_eq!(TARGET_LOOKUPS.load(Ordering::Relaxed), 1);
         assert_eq!(WORKER_EFFECTS.load(Ordering::Relaxed), 1);
         assert_eq!(format!("{:?}", (&*core::ptr::addr_of!(LANES))[0].phase), "Uncertain",
             "same-status later failure must remain fenced");

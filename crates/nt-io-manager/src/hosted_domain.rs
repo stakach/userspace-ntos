@@ -168,29 +168,20 @@ impl<P> IoManager<P> {
         &mut self,
         identity: HostedDomainIdentity,
     ) -> Result<(), NtStatus> {
-        let record = self
-            .hosted_domains
-            .get(identity.domain_id)
-            .filter(|record| identity.cookie != 0 && record.cookie == identity.cookie)
-            .ok_or(NtStatus::INVALID_PARAMETER)?;
-        let has_inbound_provider_link = self
-            .hosted_domains
-            .iter()
-            .any(|(_, dependent)| dependent.provider == Some(identity));
-        if !record.drivers.is_empty()
-            || !record.devices.is_empty()
-            || !record.files.is_empty()
-            || record.provider.is_some()
-            || has_inbound_provider_link
-            || self.hosted_device_pointers.retains_domain(identity)
-            || self.hosted_file_systems.retains_domain(identity)
-        {
-            return Err(NtStatus::DEVICE_BUSY);
-        }
+        self.can_unregister_hosted_domain(identity)?;
         self.hosted_domains
             .remove(identity.domain_id)
             .ok_or(NtStatus::INVALID_PARAMETER)?;
         Ok(())
+    }
+
+    /// A failed launch can retain projections even without a published Driver.
+    /// Check every lease before its physical mappings can be removed.
+    pub fn can_unregister_hosted_domain(
+        &self,
+        identity: HostedDomainIdentity,
+    ) -> Result<(), NtStatus> {
+        self.check_domain_retirement(identity, None)
     }
 
     /// Prove that one domain will be unregisterable after removing the exact hosted Driver-object
@@ -205,6 +196,14 @@ impl<P> IoManager<P> {
         if driver_address == 0 || driver_id == DriverId::NULL {
             return Err(NtStatus::INVALID_PARAMETER);
         }
+        self.check_domain_retirement(identity, Some((driver_address, driver_id)))
+    }
+
+    fn check_domain_retirement(
+        &self,
+        identity: HostedDomainIdentity,
+        retiring_driver: Option<(u64, DriverId)>,
+    ) -> Result<(), NtStatus> {
         let record = self
             .hosted_domains
             .get(identity.domain_id)
@@ -212,8 +211,7 @@ impl<P> IoManager<P> {
             .ok_or(NtStatus::INVALID_PARAMETER)?;
         let exact_driver_is_only_binding = record.drivers.is_empty()
             || record.drivers.len() == 1
-                && record.drivers[0].address == driver_address
-                && record.drivers[0].id == driver_id;
+                && retiring_driver == Some((record.drivers[0].address, record.drivers[0].id));
         let has_inbound_provider_link = self
             .hosted_domains
             .iter()
@@ -223,6 +221,7 @@ impl<P> IoManager<P> {
             || !record.files.is_empty()
             || record.provider.is_some()
             || has_inbound_provider_link
+            || self.hosted_device_pointers.retains_domain(identity)
             || self.hosted_file_systems.retains_domain(identity)
         {
             return Err(NtStatus::DEVICE_BUSY);
@@ -626,6 +625,8 @@ mod tests {
         io.bind_hosted_driver_identity(identity, 0x2000, driver)
             .unwrap();
 
+        assert_eq!(io.can_unregister_hosted_domain(identity), Err(NtStatus::DEVICE_BUSY));
+        assert_eq!(io.unregister_hosted_domain(identity), Err(NtStatus::DEVICE_BUSY));
         assert_eq!(
             io.can_unregister_hosted_domain_after_unbind_driver(identity, 0x2000, driver),
             Ok(())
@@ -646,7 +647,9 @@ mod tests {
             io.can_unregister_hosted_domain_after_unbind_driver(identity, 0x2000, driver),
             Ok(())
         );
+        assert_eq!(io.can_unregister_hosted_domain(identity), Ok(()));
         assert_eq!(io.unregister_hosted_domain(identity), Ok(()));
+        assert_eq!(io.can_unregister_hosted_domain(identity), Err(NtStatus::INVALID_PARAMETER));
     }
 
     #[test]

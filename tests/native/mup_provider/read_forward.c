@@ -16,6 +16,7 @@ typedef void *HANDLE;
 #define STATUS_IO_DEVICE_ERROR ((NTSTATUS)0xc0000185u)
 #define STATUS_TIMEOUT ((NTSTATUS)0x102)
 #define SYNCHRONIZE 0x00100000u
+#define PROCESS_CREATE_THREAD 0x0002u
 #define STATUS_MORE_PROCESSING_REQUIRED ((NTSTATUS)0xc0000016u)
 #define NT_SUCCESS(status) ((status) >= 0)
 #define IRP_MJ_CREATE 0x00
@@ -168,6 +169,9 @@ __declspec(dllimport) NTSTATUS __stdcall ZwReadFile(HANDLE, HANDLE, void *, void
     IO_STATUS_BLOCK *, void *, uint32_t, int64_t *, uint32_t *);
 __declspec(dllimport) NTSTATUS __stdcall ZwClose(HANDLE);
 __declspec(dllimport) NTSTATUS __stdcall ZwWaitForSingleObject(HANDLE, uint8_t, int64_t *);
+__declspec(dllimport) void *__stdcall IoGetCurrentProcess(void);
+__declspec(dllimport) NTSTATUS __stdcall ObOpenObjectByPointer(void *, uint32_t,
+    void *, uint32_t, void *, uint8_t, HANDLE *);
 __declspec(dllimport) NTSTATUS __stdcall ObReferenceObjectByHandle(HANDLE, uint32_t,
     void *, uint8_t, void **, void *);
 __declspec(dllimport) void __stdcall ObfDereferenceObject(void *);
@@ -1038,14 +1042,39 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
     driver->MajorFunction[IRP_MJ_READ] = PrimaryProbeRead;
     PrimaryProbeDevice->Flags = (PrimaryProbeDevice->Flags | DO_BUFFERED_IO) & ~DO_DEVICE_INITIALIZING;
     KeInitializeEvent(ThreadWaitEvent, 0, 0);
+    /* IoGetCurrentProcess borrows the effective Process. Only the new table
+     * entry belongs to this driver and requires an independent close. */
+    HANDLE process = NULL;
+    status = ObOpenObjectByPointer(IoGetCurrentProcess(), OBJ_KERNEL_HANDLE, NULL,
+                                   PROCESS_CREATE_THREAD, NULL, 0, &process);
+    if (status != STATUS_SUCCESS || process == NULL) {
+        DbgPrint("\n[thread-target-open-fail] status=0x%08x\n", (uint32_t)status);
+        IoDeleteDevice(PrimaryProbeDevice);
+        return status == STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : status;
+    }
+
     HANDLE probe = NULL;
     OBJECT_ATTRIBUTES thread_attrs = {sizeof(thread_attrs), NULL, NULL, OBJ_KERNEL_HANDLE, NULL, NULL};
-    status = PsCreateSystemThread(&probe, SYNCHRONIZE, &thread_attrs, NULL, NULL, ThreadWaitChild, NULL);
+    status = PsCreateSystemThread(&probe, SYNCHRONIZE, &thread_attrs, process, NULL, ThreadWaitChild, NULL);
+    DbgPrint("\n[thread-target-created] process=0x%08x%08x thread=0x%08x%08x status=0x%08x\n",
+             (uint32_t)((uintptr_t)process >> 32), (uint32_t)(uintptr_t)process,
+             (uint32_t)((uintptr_t)probe >> 32), (uint32_t)(uintptr_t)probe, (uint32_t)status);
+    NTSTATUS process_close = ZwClose(process);
+    DbgPrint("\n[thread-target-closed] process=0x%08x%08x close=0x%08x\n",
+             (uint32_t)((uintptr_t)process >> 32), (uint32_t)(uintptr_t)process,
+             (uint32_t)process_close);
     if (status != STATUS_SUCCESS || probe == NULL) {
         IoDeleteDevice(PrimaryProbeDevice);
         return status == STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : status;
     }
     __atomic_store_n(&ThreadWaitHandle, probe, __ATOMIC_RELEASE);
+    if (process_close != STATUS_SUCCESS) {
+        KeSetEvent(ThreadWaitEvent, 0, 0);
+        ZwClose(probe);
+        IoDeleteDevice(PrimaryProbeDevice);
+        return process_close;
+    }
+    /* This second worker still exercises the default null process target. */
     HANDLE worker = NULL;
     status = PsCreateSystemThread(&worker, 0, NULL, NULL, NULL, ReadWorker, NULL);
     if (NT_SUCCESS(status) && worker != NULL) ZwClose(worker);

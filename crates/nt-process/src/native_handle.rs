@@ -78,6 +78,14 @@ pub struct NativeHandleInformation {
     pub granted_access: Option<u32>,
 }
 
+/// A read-only lookup result, valid only within the current PM operation.
+struct ResolvedPsHandle {
+    object: HandleObject,
+    thread: Option<ThreadLifetime>,
+    body: u64,
+    information: NativeHandleInformation,
+}
+
 /// A protected kernel-mode close is a kernel contract violation, not a successful close or a
 /// recoverable STATUS_HANDLE_NOT_CLOSABLE. Native adapters must propagate this terminal action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -685,6 +693,44 @@ impl ProcessManager {
         Ok(ClosedNativeHandle { target })
     }
 
+    fn ps_close_process(&self, object: HandleObject) -> Result<ProcessId, u32> {
+        match object {
+            HandleObject::Process(pid) => self.process(pid).map(|_| pid),
+            HandleObject::Thread(tid) => self
+                .thread(tid)
+                .and_then(|thread| self.process(thread.process_id).map(|_| thread.process_id)),
+            _ => return Err(STATUS_OBJECT_TYPE_MISMATCH),
+        }
+        .ok_or(STATUS_INVALID_HANDLE)
+    }
+
+    /// Before the live executive owns close effects, only a pinned, running System
+    /// process can rule out process abandonment and deletion. A worker thread may
+    /// already have exited, but its owning process must still satisfy that proof.
+    pub fn close_bootstrap_ps_handle(
+        &mut self,
+        caller: NativeHandleCaller,
+        value: u64,
+    ) -> Result<ClosedNativeHandle, NativeCloseError> {
+        const STATUS_DEVICE_NOT_READY: u32 = 0xc000_00a3;
+        let target = self.inspect_native_close_target(caller, value)
+            .map_err(NativeCloseError::Status)?;
+        if !self.validate_initial_system_caller(caller.system) {
+            return Err(NativeCloseError::Status(STATUS_INVALID_HANDLE));
+        }
+        let pid = self.ps_close_process(target.object).map_err(|status| {
+            NativeCloseError::Status(if status == STATUS_OBJECT_TYPE_MISMATCH {
+                STATUS_DEVICE_NOT_READY
+            } else {
+                status
+            })
+        })?;
+        if caller.mode() != AccessMode::KernelMode || pid != caller.system.process_id() {
+            return Err(NativeCloseError::Status(STATUS_DEVICE_NOT_READY));
+        }
+        self.close_native_handle(caller, value)
+    }
+
     /// Close only a Process/Thread handle in its single canonical native scope. Reserved and
     /// Bound entries are never visible to this operation; exact publication abort owns them.
     /// Caller admission is required even in KernelMode, so this is not a teardown bypass.
@@ -700,14 +746,8 @@ impl ProcessManager {
         let target = self
             .inspect_native_close_target(caller, value)
             .map_err(NativePsCloseError::Status)?;
-        let target_process = match target.object {
-            HandleObject::Process(pid) => self.process(pid).map(|_| pid),
-            HandleObject::Thread(tid) => self
-                .thread(tid)
-                .and_then(|thread| self.process(thread.process_id).map(|_| thread.process_id)),
-            _ => return Err(NativePsCloseError::Status(STATUS_OBJECT_TYPE_MISMATCH)),
-        }
-        .ok_or(NativePsCloseError::Status(STATUS_INVALID_HANDLE))?;
+        let target_process = self.ps_close_process(target.object)
+            .map_err(NativePsCloseError::Status)?;
         let completion = self.close_native_handle(caller, value)?;
         debug_assert_eq!(completion.object(), target.object);
         Ok(ClosedNativePsHandle {
@@ -1055,15 +1095,14 @@ impl ProcessManager {
         self.reference_original_native_requestor(caller)
     }
 
-    /// Reference a Process/Thread handle, including native pseudo handles. All fallible admission,
-    /// type, grant and projection checks precede the single counted reference acquisition.
-    pub fn reference_native_ps_handle(
-        &mut self,
+    /// Resolve table, object type, projection and access before acquiring any pointer count.
+    fn resolve_native_ps_handle(
+        &self,
         caller: NativeHandleCaller,
         value: u64,
         expected: Option<PsHandleType>,
         desired_access: u32,
-    ) -> Result<NativeObjectReference, u32> {
+    ) -> Result<ResolvedPsHandle, u32> {
         let (object, information) = match self.decode_native_handle(caller, value)? {
             NativeHandleScope::CurrentProcess => (
                 HandleObject::Process(caller.effective_process),
@@ -1125,6 +1164,49 @@ impl ProcessManager {
                 return Err(STATUS_ACCESS_DENIED);
             }
         }
+        Ok(ResolvedPsHandle { object, thread, body, information })
+    }
+
+    /// Resolve PsCreateSystemThread's optional ProcessHandle before worker construction.
+    /// The live bootstrap references pin this target. Revalidate the returned designation
+    /// at actor creation instead of looking up a possibly closed or reused handle again.
+    pub fn resolve_system_thread_target(
+        &self,
+        caller: NativeHandleCaller,
+        value: u64,
+    ) -> Result<InitialSystemIdentity, u32> {
+        const PROCESS_CREATE_THREAD: u32 = 0x0002;
+        let system = caller.system;
+        if !self.validate_initial_system_caller(system) {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        if caller.mode() != AccessMode::KernelMode {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        if value == 0 {
+            self.validate_native_handle_caller(caller)?;
+        } else {
+            let target = self.resolve_native_ps_handle(
+                caller, value, Some(PsHandleType::Process), PROCESS_CREATE_THREAD,
+            )?;
+            if target.object != HandleObject::Process(system.process_id()) {
+                return Err(STATUS_NOT_SUPPORTED);
+            }
+        }
+        Ok(system)
+    }
+
+    /// Reference a Process/Thread handle, including native pseudo handles. All fallible admission,
+    /// type, grant and projection checks precede the single counted reference acquisition.
+    pub fn reference_native_ps_handle(
+        &mut self,
+        caller: NativeHandleCaller,
+        value: u64,
+        expected: Option<PsHandleType>,
+        desired_access: u32,
+    ) -> Result<NativeObjectReference, u32> {
+        let ResolvedPsHandle { object, thread, body, information } =
+            self.resolve_native_ps_handle(caller, value, expected, desired_access)?;
         self.retain_kernel_object_pointer(body)?;
         Ok(NativeObjectReference {
             system: caller.system,
