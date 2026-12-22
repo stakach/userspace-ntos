@@ -318,12 +318,66 @@ fn malformed_or_unimplemented_oa_has_no_broker_or_publication_effect(){
         (named,STATUS_NOT_SUPPORTED),(rooted,STATUS_NOT_SUPPORTED),
         (secured,STATUS_NOT_SUPPORTED),(qos,STATUS_NOT_SUPPORTED),
     ] {
-        let mut output=0;
+        let mut output=u64::MAX;
         assert_eq!(run_attributes(&mut output,&oa as *const _ as u64,PREPARED,PUBLISHED).unwrap(),status);
         assert_eq!(output,0);
         assert!(calls().is_empty());
         assert!(!contained());
     }
+}
+#[test]
+fn overflowing_oa_range_clears_output_without_entering_the_broker(){
+    let mut output=u64::MAX;
+    assert_eq!(run_attributes(&mut output,u64::MAX,PREPARED,PUBLISHED).unwrap(),STATUS_INVALID_PARAMETER);
+    assert_eq!(output,0);
+    assert!(calls().is_empty());
+    assert!(!contained());
+}
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn short_oa_length_is_rejected_before_reading_body() {
+    use core::ffi::{c_int, c_void};
+    unsafe extern "C" {
+        fn getpagesize() -> c_int;
+        fn mmap(address: *mut c_void, len: usize, prot: c_int, flags: c_int,
+            fd: c_int, offset: i64) -> *mut c_void;
+        fn mprotect(address: *mut c_void, len: usize, prot: c_int) -> c_int;
+        fn munmap(address: *mut c_void, len: usize) -> c_int;
+    }
+    #[cfg(target_os = "linux")]
+    const MAP_ANON: c_int = 0x20;
+    #[cfg(target_os = "macos")]
+    const MAP_ANON: c_int = 0x1000;
+    unsafe {
+        let page = getpagesize() as usize;
+        let address = mmap(core::ptr::null_mut(), 2 * page, 3, 2 | MAP_ANON, -1, 0);
+        assert_ne!(address as usize, usize::MAX);
+        let end = address.cast::<u8>().add(page);
+        assert_eq!(mprotect(end.cast(), page, 0), 0);
+        let length = end.sub(core::mem::size_of::<u32>()).cast::<u32>();
+        write_unaligned(length, 4);
+        let mut output = u64::MAX;
+        assert_eq!(run_attributes(&mut output,length as u64,PREPARED,PUBLISHED).unwrap(),
+            STATUS_INVALID_PARAMETER);
+        assert_eq!(munmap(address, 2 * page), 0);
+        assert_eq!(output,0);
+        assert!(calls().is_empty());
+    }
+}
+#[test]
+fn unaligned_anonymous_oa_transports_only_the_captured_flags(){
+    let mut storage=[0u64;7];
+    let pointer=unsafe{storage.as_mut_ptr().cast::<u8>().add(1).cast::<ObjectAttributes>()};
+    unsafe{write_unaligned(pointer,anonymous_oa(OBJ_KERNEL_HANDLE));}
+    let mut output=0;
+    let value=0xffff_ffff_8000_0044;
+    assert_eq!(run_attributes(&mut output,pointer as u64,(4,0,value,SELECTOR,ORIGIN_EPOCH),PUBLISHED).unwrap(),STATUS_SUCCESS);
+    assert_eq!(output,value);
+    let wire=calls();
+    assert_eq!(wire.len(),2);
+    assert_eq!(wire[0].words[2],u64::from(OBJ_KERNEL_HANDLE));
+    assert_eq!(wire[1].words,[value,SELECTOR,ORIGIN_EPOCH,0,0,0]);
+    assert_eq!(wire[1].output_at_entry,value);
 }
 #[test]
 fn returned_success_requires_exact_after_copyout_publication_call(){
@@ -366,6 +420,25 @@ fn malformed_ack_is_uncertain_and_never_replays_or_clears_published_value(){
     let wire=calls();
     assert_eq!(wire.len(),2);
     assert_publication_call(wire[1]);
+}
+#[test]
+fn prepared_handle_must_match_requested_table_and_canonical_slot_before_copyout(){
+    let tag=0xffff_ffff_8000_0000u64;
+    for (flags, value) in [
+        (0,tag|VALUE), (0,VALUE|(1<<32)), (0,VALUE|1),
+        (OBJ_KERNEL_HANDLE,VALUE), (OBJ_KERNEL_HANDLE,tag),
+        (OBJ_KERNEL_HANDLE,u64::MAX), (OBJ_KERNEL_HANDLE,u64::MAX-1),
+        (OBJ_KERNEL_HANDLE,tag|VALUE|2),
+    ] {
+        let oa=anonymous_oa(flags);
+        let mut output=0x77;
+        let first=(4,0,value,SELECTOR,ORIGIN_EPOCH);
+        assert!(run_attributes(&mut output,&oa as *const _ as u64,first,PUBLISHED).is_err(),
+                "flags={flags:#x} handle={value:#x}");
+        assert_eq!(output,0x77);
+        assert_eq!(calls().len(),1);
+        assert!(contained());
+    }
 }
 #[test]
 fn malformed_prepared_reply_never_touches_output_or_publishes(){

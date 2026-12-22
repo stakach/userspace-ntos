@@ -223,7 +223,13 @@ class MupFailureLogTests(unittest.TestCase):
             result = gate([kernel_park, *insert_close(exact), kernel_ack, *legacy])
             with self.subTest(proof="exact canonical close"):
                 self.assertEqual(result.returncode, 0, result.stderr)
-            for wrong in ("handle=0x000000000000012c", "handle=0xffffffff80000000"):
+            with self.subTest(proof="consistent foreign table for tagged System worker"):
+                result = gate([line.replace("table=4 ", "table=5 ")
+                               for line in [kernel_park, *insert_close(exact), kernel_ack, *legacy]])
+                self.assertNotEqual(result.returncode, 0, result.stdout)
+            for wrong in ("handle=0x000000000000012c", "handle=0xffffffff80000000",
+                          "handle=0xffffffffffffffff", "handle=0xfffffffffffffffe",
+                          "handle=0xffffffff8000012d"):
                 with self.subTest(proof="uniformly incorrect scope", handle=wrong):
                     result = gate([line.replace(thread, wrong)
                                    for line in [kernel_park, *insert_close(exact), kernel_ack, *legacy]])
