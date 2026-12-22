@@ -362,8 +362,8 @@ impl Work {
         let mut terminal_response = Vec::new();
         if terminal_response.try_reserve_exact(4).is_err() {
             if self.kept_pump.is_none() {
+                // No graph was materialized in this attempt.
                 self.initial_status = Some(STATUS_INSUFFICIENT_RESOURCES_LOCAL);
-                self.abort_pending = true;
             }
             return;
         }
