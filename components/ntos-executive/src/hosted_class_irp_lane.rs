@@ -535,6 +535,7 @@ fn trace_startup_return(row: &Lane, status: u32) {
 }
 
 unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> {
+    let target = hosted_thread_resources::internal_system_target()?;
     let mut stage = StartupFailureStage::Slot;
     let result = (|| -> Result<Startup, u32> {
         let (instance_index, domain, ordinal) = {
@@ -557,7 +558,7 @@ unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> 
         stage = StartupFailureStage::Spawn;
         let spawn = spawn_hosted_driver_worker_thread_with_shared_bank(
             instance_index, inst, handle, slot, entry as *const () as u64, shared,
-            Some(HostedWorkerSharedBankSpec { offset: BANK_OFFSET, frames: FSD_SHARED_FRAMES,
+            target, Some(HostedWorkerSharedBankSpec { offset: BANK_OFFSET, frames: FSD_SHARED_FRAMES,
                 arg_offset: Some(ARG_OFFSET) }),
         ).ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
         stage = StartupFailureStage::Bank;

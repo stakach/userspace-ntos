@@ -401,6 +401,7 @@ unsafe fn run_startup(
 }
 
 unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> {
+    let target = hosted_thread_resources::internal_system_target()?;
     print_str(b"[dxg-worker] construct\n");
     let (provider, domain, ordinal) = {
         let row = &(&*core::ptr::addr_of!(LANES))[index];
@@ -420,7 +421,7 @@ unsafe fn construct(index: usize, inst: DriverInstance) -> Result<Startup, u32> 
     (&mut *core::ptr::addr_of_mut!(LANES))[index].handle = handle;
     let spawn = spawn_hosted_driver_worker_thread_with_shared_bank(
         provider, inst, handle, slot, entry as *const () as u64, shared,
-        Some(HostedWorkerSharedBankSpec { offset: BANK_OFFSET, frames: FSD_SHARED_FRAMES,
+        target, Some(HostedWorkerSharedBankSpec { offset: BANK_OFFSET, frames: FSD_SHARED_FRAMES,
             arg_offset: Some(ARG_OFFSET) }),
     ).ok_or(STATUS_INSUFFICIENT_RESOURCES as u32)?;
     print_str(b"[dxg-worker] spawn\n");

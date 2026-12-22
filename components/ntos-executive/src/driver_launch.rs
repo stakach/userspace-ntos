@@ -75387,9 +75387,10 @@ unsafe fn spawn_hosted_driver_worker_thread(
     component_slot: usize,
     start_routine: u64,
     start_context: u64,
+    target: nt_process::InitialSystemIdentity,
 ) -> Option<HostedDriverThreadSpawn> {
     spawn_hosted_driver_worker_thread_with_shared_bank(
-        instance, inst, handle, component_slot, start_routine, start_context, None,
+        instance, inst, handle, component_slot, start_routine, start_context, target, None,
     )
 }
 
@@ -75400,6 +75401,7 @@ unsafe fn spawn_hosted_driver_worker_thread_with_shared_bank(
     component_slot: usize,
     start_routine: u64,
     start_context: u64,
+    target: nt_process::InitialSystemIdentity,
     shared_bank_spec: Option<HostedWorkerSharedBankSpec>,
 ) -> Option<HostedDriverThreadSpawn> {
     let component_base = hosted_worker_component_base_for_slot(component_slot)?;
@@ -75446,7 +75448,7 @@ unsafe fn spawn_hosted_driver_worker_thread_with_shared_bank(
         return None;
     };
     if let Err(status) =
-        hosted_thread_resources::initialize_actor(construction, start_routine, start_context)
+        hosted_thread_resources::initialize_actor(construction, start_routine, start_context, target)
     {
         print_str(b"[driver-thread] actor setup failed status=0x");
         print_hex(status);
@@ -76809,7 +76811,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
         return (STATUS_INVALID_PARAMETER, 0, 0, 0);
     }
-    if process_handle != 0 || client_id != 0 {
+    if client_id != 0 {
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
         if request <= 8 {
             print_str(b"[driver-thread] PsCreateSystemThread unsupported shape inst=");
@@ -76836,6 +76838,18 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         })
     } {
         Ok(attributes) => attributes,
+        Err(status) => {
+            HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
+            return (status as i32, 0, 0, 0);
+        }
+    };
+
+    let target = match unsafe {
+        crate::service_sec_image::with_provider_process_manager(|pm| {
+            pm.resolve_system_thread_target(creator, process_handle)
+        })
+    } {
+        Ok(target) => target,
         Err(status) => {
             HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
             return (status as i32, 0, 0, 0);
@@ -76890,6 +76904,7 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
             component_slot,
             start_routine,
             start_context,
+            target,
         )
     }) else {
         unsafe {

@@ -124,9 +124,20 @@ pub(super) unsafe fn begin(
     Some(id)
 }
 
-pub(super) unsafe fn initialize_actor(id: usize, entry: u64, argument: u64) -> Result<(), u32> {
+pub(super) unsafe fn internal_system_target() -> Result<nt_process::InitialSystemIdentity, u32> {
+    crate::service_sec_image::with_provider_process_manager(|pm| {
+        pm.initial_system_identity().ok_or(nt_process::STATUS_INVALID_HANDLE)
+    })
+}
+
+pub(super) unsafe fn initialize_actor(
+    id: usize, entry: u64, argument: u64, system: nt_process::InitialSystemIdentity,
+) -> Result<(), u32> {
     let lifetime = crate::service_sec_image::with_provider_security_managers(|pm, tokens| {
-        let system = pm.initial_system_identity().ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        // Keep the target selected before construction, even if the handle was closed.
+        if !pm.validate_initial_system_caller(system) {
+            return Err(nt_process::STATUS_INVALID_HANDLE);
+        }
         // PsCreateSystemThread: PspCreateThread's subject is the target System process.
         let security = nt_user_host::ps_object_security::assign_thread_object_security(
             pm, tokens, system.process_id(),

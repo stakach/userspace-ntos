@@ -19,7 +19,10 @@ fn item<'a>(source: &'a str, signature: &str) -> &'a str {
 #[test]
 fn actual_hosted_system_thread_path_preserves_requested_access() {
     let service = item(DRIVER, "pub(crate) fn service_hosted_driver_ps_create_system_thread(");
-    assert!(service.contains("if process_handle != 0 || client_id != 0"));
+    assert!(service.contains("if client_id != 0"));
+    let target = service.find("resolve_system_thread_target(creator, process_handle)").unwrap();
+    assert!(service.find("validate_native_system_thread_handle_scope(").unwrap() < target);
+    assert!(target < service.find("let granted_access =").unwrap());
     let scope = service.split_once("let handle_attributes = match unsafe {").unwrap().1
         .split_once("\n    } {").unwrap().0;
     assert!(scope.contains("validate_native_system_thread_handle_scope("));
