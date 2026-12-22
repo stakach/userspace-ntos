@@ -19,7 +19,6 @@ fn item<'a>(source: &'a str, signature: &str) -> &'a str {
 #[test]
 fn actual_hosted_system_thread_path_preserves_requested_access() {
     let service = item(DRIVER, "pub(crate) fn service_hosted_driver_ps_create_system_thread(");
-    assert!(service.contains("if client_id != 0"));
     let target = service.find("resolve_system_thread_target(creator, process_handle)").unwrap();
     assert!(service.find("validate_native_system_thread_handle_scope(").unwrap() < target);
     assert!(target < service.find("let granted_access =").unwrap());
@@ -159,8 +158,8 @@ mod nt_status {
 
 const REQUESTED_ACCESS: u32 = 0x40;
 const CREATOR: u32 = 41;
-const WORKER_PID: u32 = 42;
-const WORKER_TID: u32 = 43;
+const WORKER_PID: u32 = 48;
+const WORKER_TID: u32 = 52;
 const PUBLIC: u32 = 44;
 const BODY: u64 = 0x10000;
 const BADGE: u64 = 15;
@@ -592,6 +591,19 @@ fn pre_reply_withdrawal_requires_same_origin_and_preserves_failed_abort() {
         assert!(!PM_VISIBLE);
         assert_eq!(*std::ptr::addr_of!(CLEANUPS),0);
     }
+}
+#[test]
+fn requested_client_id_uses_the_bound_worker_and_independent_handle() {
+    reset();
+    expect_grant(REQUESTED_ACCESS,REQUESTED_ACCESS);
+    let mut output=0u64;
+    let mut client=[u64::MAX;2];
+    let status=s_ps_create_system_thread(&mut output as *mut u64 as u64,REQUESTED_ACCESS,0,0,
+        client.as_mut_ptr() as u64,0x1000,0x2000);
+    assert_eq!((status,output),(STATUS_SUCCESS,u64::from(PUBLIC)));
+    assert_eq!(client,[u64::from(WORKER_PID),u64::from(WORKER_TID)]);
+    assert_published(REQUESTED_ACCESS,0,output);
+    unsafe { assert!(PM_VISIBLE); assert_eq!(*std::ptr::addr_of!(PM_PUBLISH_CALLS),1); }
 }
 #[test]
 fn caller_transports_desired_access_as_owned_sixth_word() {
