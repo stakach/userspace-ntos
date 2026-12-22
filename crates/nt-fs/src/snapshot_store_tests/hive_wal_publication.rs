@@ -908,7 +908,7 @@ fn verify_boot_live_growth_recovery(store: SnapshotBlockStore, mut disk: CachedD
 
 #[test]
 fn boot_named_hive_append_retains_live_capacity_after_unpublished_growth() {
-    let BootLiveGrowthFixture { store, disk, mut volume, capacity, ordinary_len, file_id, first, second } =
+    let BootLiveGrowthFixture { store, mut disk, mut volume, capacity, ordinary_len, file_id, first, second } =
         boot_live_growth_fixture();
     let headroom = capacity - volume.snapshot_payload_encoded_len().unwrap();
     assert_eq!(replace_boot_live_growth_file(&mut volume, ordinary_len + headroom), crate::STATUS_SUCCESS);
@@ -918,33 +918,35 @@ fn boot_named_hive_append_retains_live_capacity_after_unpublished_growth() {
     publication.mark_dirty();
     assert!(!crate::HiveLogBaselineAuthority::AnchoredSuffix.needs_checkpoint(
         true, volume.file_len(SOFTWARE_LOG), first.len() as u64, &publication).unwrap());
+    let events_before = disk.events.len();
+    let pair = store.verify_paired_volume_snapshot(&mut disk).unwrap();
+    let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();
+    let wal = RegistryWal::recover(range, 77).unwrap();
+    let (range, continuation) = wal.into_continuation().ok().unwrap();
+    let disk = range.into_device();
+    assert_eq!(pair.check_named_hive_replay_capacity(&disk, &continuation, second.len()),
+        Ok(()), "the old durable pair genuinely has room for both edits");
+
+    // Boot must obtain the live reservation before it can enter any physical WAL effect.
     assert_eq!(volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, second.len()).err(),
         Some(crate::STATUS_DISK_FULL), "the exact live append charge cannot fit");
-
-    // Reproduce the original Boot route: its durable replay guard passes, then
-    // marker and both anchors publish before the unreserved live replay.
-    let (disk, admission) = try_anchor_named_log_record_with_capacity(store, disk,
-        file_id, first.len() as u64, &second);
-    assert_eq!(admission, Ok(()), "the old durable pair genuinely has room for both edits");
-    let replay = volume.replay_hive_log_wal_payload(HiveLogWalPayload {
-        file_id, expected_log_len: first.len() as u64, path: SOFTWARE_LOG, record: &second,
-    });
-    // This is a live publication failure, not a durable replay-size loss.
-    verify_boot_live_growth_recovery(store, disk, capacity, ordinary_len, 2, &first, &second);
-    assert_eq!(replay, Ok(crate::HiveLogWalReplay::Appended),
-        "Boot must never anchor an append whose exact live capacity was not retained");
+    assert_eq!(volume.existing_file_id(SOFTWARE_LOG), Some(file_id));
+    assert_eq!(volume.file_bytes_owned(SOFTWARE_LOG).unwrap(), first);
+    assert_eq!(disk.events.len(), events_before, "admission refusal writes no marker or anchor");
+    verify_boot_live_growth_recovery(store, disk, capacity, ordinary_len, 1, &first, &second);
 }
 
 #[test]
 fn boot_named_hive_append_uses_genuine_live_and_durable_headroom() {
     let BootLiveGrowthFixture { store, disk, mut volume, capacity, ordinary_len, file_id, first, second } =
         boot_live_growth_fixture();
+    let reservation = volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, second.len()).unwrap();
     let (disk, admission) = try_anchor_named_log_record_with_capacity(store, disk,
         file_id, first.len() as u64, &second);
     assert_eq!(admission, Ok(()));
-    assert_eq!(volume.replay_hive_log_wal_payload(HiveLogWalPayload {
+    assert_eq!(volume.replay_hive_log_wal_payload_reserved(reservation, HiveLogWalPayload {
         file_id, expected_log_len: first.len() as u64, path: SOFTWARE_LOG, record: &second,
-    }), Ok(crate::HiveLogWalReplay::Appended));
+    }).unwrap(), crate::HiveLogWalReplay::Appended);
     assert_eq!(volume.snapshot_payload_encoded_len().unwrap(), capacity);
     verify_boot_live_growth_recovery(store, disk, capacity, ordinary_len, 2, &first, &second);
 }
