@@ -271,6 +271,9 @@ impl Work {
         if let Some(ack) = &self.ack { return !ack.reply_entered; }
         if self.reply_entered { return false; }
         if self.abort_pending || self.terminal.is_some() { return true; }
+        if let Some(kept) = self.kept_pump {
+            return hosted_file_owners::kept_pump_ready(kept);
+        }
         if self.initial_status.is_none() { return self.busy_retry_ready(); }
         if self.retained.is_some() {
             return self.canonical_irp
@@ -736,9 +739,15 @@ impl Work {
             }
             self.abort_pending = false;
         }
+        // Collect an exact returned kept owner before interpreting a stopped source.
+        // This dispatch call can only collect the existing pump; the selector is
+        // present, and allocation refusal leaves it and the original graph intact.
+        if let Some(kept) = self.kept_pump {
+            if !hosted_file_owners::kept_pump_ready(kept) { return false; }
+            self.dispatch(handler);
+            if self.kept_pump.is_some() || self.abort_pending { return false; }
+        }
         if self.cancelled() {
-            // A kept pump is an entered, uninterruptible dispatch: wait for its return (#420).
-            if self.kept_pump.is_some() { return false; }
             if self.graph.is_none()
                 && self.retained.is_none()
                 && self.terminal.is_none()

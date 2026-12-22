@@ -1,4 +1,6 @@
+import re
 import unittest
+from pathlib import Path
 
 from verify_log import verify, verify_primary_execution
 
@@ -141,6 +143,36 @@ class MupFailureLogTests(unittest.TestCase):
         lines = accepted_lines()
         lines = lines[:20] + [lines[20], lines[22], lines[23], lines[25], lines[21], lines[24]]
         self.assertEqual(verify("\n".join(lines)), (0x10003000100, 0x10007000200, 7))
+
+    def test_strict_source_receipts_start_on_their_own_line(self):
+        # Kernel-only native MUP run af5751d3d emitted the full intended
+        # receipt while a root [post-hook-connect-completion] record was
+        # partway through its multi-print line. Exercise the actual DbgPrint
+        # format prefixes against a similarly interrupted diagnostic. The
+        # parser still rejects every malformed or combined receipt.
+        lines = primary_lines()
+        tags = {line.split("]", 1)[0][1:] for line in lines}
+        prefixes = {tag: [] for tag in tags}
+        for filename in ("read_forward.c", "mup_provider.c"):
+            source = Path(__file__).with_name(filename).read_text()
+            for prefix, tag in re.findall(r'\bDbgPrint\s*\(\s*"([^"\r\n]*?)\[([a-z-]+)\]', source):
+                if tag in prefixes:
+                    prefixes[tag].append(prefix)
+        self.assertEqual({tag for tag, values in prefixes.items() if values}, tags)
+        self.assertEqual(
+            {tag: values for tag, values in prefixes.items()
+             if any(prefix != r"\n" for prefix in values)},
+            {},
+            "all strict source receipts must terminate an interrupted root diagnostic first",
+        )
+        interrupted = "[post-hook-connect-completion] stage/raw/canonical/detail=2/0x000001000e843e50/0x00000"
+        self.assertEqual(
+            verify_primary_execution("\n".join(
+                interrupted + prefixes[line.split("]", 1)[0][1:]][0].replace(r"\n", "\n") + line
+                for line in lines
+            )),
+            (0x10003000100, 0x10007000200, 7),
+        )
 
     def test_malformed_or_unframed_failure_records_are_not_evidence(self):
         text = "\n".join(accepted_lines())

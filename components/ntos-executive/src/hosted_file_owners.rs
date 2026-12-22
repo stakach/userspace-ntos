@@ -2965,18 +2965,42 @@ fn trace_plain_pump(stage: &[u8], irp_id: IrpId) {
     print_str(b"\n");
 }
 
+/// The caller's original key persists while a native resume may use newer keys. A
+/// still-running dispatch (including a resume inside Flight::Dispatch) cannot hand
+/// its provider ownership to the caller as ordinary pending.
+fn kept_row_ready(id: u64, key: ExternalFileIrpPumpKey) -> bool {
+    use nt_hosted_runtime::KeptFilePump;
+    let owner = row(id);
+    match (owner.flight, owner.plain_pump.as_ref()) {
+        (Flight::PumpReturned, Some(KeptFilePump::Returned(kept, _)))
+        | (Flight::Idle | Flight::Blocked, Some(KeptFilePump::Suspended(kept))) => *kept == key,
+        _ => false,
+    }
+}
+
+/// Observe the same exact authority collection uses, without touching the pump.
+/// An absent row is ready only with its retained, caller-keyed no-entry receipt.
+pub(super) fn kept_pump_ready(selector: KeptPumpSelector) -> bool {
+    if let Some(id) = find(selector.irp_id) {
+        return kept_row_ready(id, selector.key);
+    }
+    let refusals = unsafe { &*core::ptr::addr_of!(PLAIN_REFUSALS) };
+    refusals.iter().any(|(id, key, _)| *id == selector.irp_id && *key == Some(selector.key))
+}
+
 /// A row's own caller collects its kept pump. A still-unfinished pump is `Pending`; a returned
 /// one is retired here, exactly once, and its true result handed over. A return that left the
 /// IRP provider-pending (or fenced) is `Outstanding`, the ordinary pending contract.
 pub(super) fn collect_pump_returned(irp_id: IrpId, key: ExternalFileIrpPumpKey) -> PumpCollect {
     let Some(id) = find(irp_id) else {
-        return PumpCollect::Collected(Err(take_plain_refusal(irp_id)
-            .unwrap_or(nt_status::NtStatus::INVALID_HANDLE)));
+        return match take_plain_refusal(irp_id, key) {
+            Some(status) => PumpCollect::Collected(Err(status)),
+            None => PumpCollect::Pending,
+        };
     };
-    let suspended = row(id).flight == Flight::PumpSuspended;
+    if !kept_row_ready(id, key) { return PumpCollect::Pending; }
     match nt_hosted_runtime::KeptFilePump::collect(&mut row(id).plain_pump, key) {
-        nt_hosted_runtime::FilePumpCollect::Pending if suspended => PumpCollect::Pending,
-        // The resumed pump returned provider-pending (or was fenced): the ordinary contract.
+        // The exact resumed pump returned provider-pending (or was fenced).
         nt_hosted_runtime::FilePumpCollect::Pending => {
             row(id).plain_pump = None;
             PumpCollect::Collected(Ok(DispatchResult::Outstanding { irp_id }))
@@ -2985,14 +3009,14 @@ pub(super) fn collect_pump_returned(irp_id: IrpId, key: ExternalFileIrpPumpKey) 
             row(id).flight = Flight::Dispatch;
             PumpCollect::Collected(Ok(retire_returned_terminal(id, irp_id, terminal)))
         }
-        nt_hosted_runtime::FilePumpCollect::Mismatch =>
-            PumpCollect::Collected(Err(nt_status::NtStatus::INVALID_HANDLE)),
+        // A stale or unknown selector is never proof of a pre-entry refusal.
+        nt_hosted_runtime::FilePumpCollect::Mismatch => PumpCollect::Pending,
     }
 }
 
 /// A resumed pump the manager reported as never entered: its row is gone, so its status waits
-/// here for the caller's collection.
-static mut PLAIN_REFUSALS: Vec<(IrpId, nt_status::NtStatus)> = Vec::new();
+/// here for the original caller's exact selector. A missing collector grants no collection.
+static mut PLAIN_REFUSALS: Vec<(IrpId, Option<ExternalFileIrpPumpKey>, nt_status::NtStatus)> = Vec::new();
 // A child may replace its parent's File rows before the parent can accept the one-use
 // observation. Keep that observation until its exact IRP/key can take it; never run a
 // replacement child or redispatch the entered provider request.
@@ -3018,10 +3042,10 @@ fn redrive_plain_child_step_orphans() {
     }
 }
 
-fn take_plain_refusal(irp_id: IrpId) -> Option<nt_status::NtStatus> {
+fn take_plain_refusal(irp_id: IrpId, key: ExternalFileIrpPumpKey) -> Option<nt_status::NtStatus> {
     let refusals = unsafe { &mut *core::ptr::addr_of_mut!(PLAIN_REFUSALS) };
-    let index = refusals.iter().position(|(id, _)| *id == irp_id)?;
-    Some(refusals.swap_remove(index).1)
+    let index = refusals.iter().position(|(id, caller_key, _)| *id == irp_id && *caller_key == Some(key))?;
+    Some(refusals.swap_remove(index).2)
 }
 
 /// The exact plain File restores a subsequent root pass can retry. A service tail may
@@ -3067,20 +3091,26 @@ pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
     let mut selected = Vec::new();
     if count == 0 || selected.try_reserve(count).is_err() { return 0; }
     selected.extend(rows().iter().filter_map(|owner| {
-        // A kept pump is resumed under its current native key (crate policy).
+        // Resume uses the current native key. A certified no-entry return belongs
+        // to the original caller key, which may differ after a nested re-yield.
         let Some(Payload::PumpSuspended(pump)) = owner.payload.as_ref() else { return None };
-        let key = owner.plain_pump.as_ref()?.resume_key(pump.invocation.key())?;
+        let kept = owner.plain_pump.as_ref()?;
+        let key = kept.resume_key(pump.invocation.key())?;
+        let caller_key = match kept {
+            nt_hosted_runtime::KeptFilePump::Suspended(original) => Some(*original),
+            _ => None,
+        };
         let retryable = owner.flight == Flight::PumpSuspended
             && (pump.continuation.retry_without_new_child()
                 || pump.continuation.child_work_ready())
             && !pump.continuation.awaiting_own_wake();
-        if retryable { Some((owner.id, owner.irp_id?, key, owner.proof_scope)) } else { None }
+        if retryable { Some((owner.id, owner.irp_id?, key, caller_key, owner.proof_scope)) } else { None }
     }));
     // The newest File parent encloses older retained work. Its child must be observed first;
     // swap-removal of completed rows does not preserve Vec order.
-    selected.sort_unstable_by_key(|(row_id, _, _, _)| core::cmp::Reverse(*row_id));
+    selected.sort_unstable_by_key(|(row_id, _, _, _, _)| core::cmp::Reverse(*row_id));
     let mut progressed = 0;
-    for (_, irp_id, key, scope) in selected {
+    for (_, irp_id, key, caller_key, scope) in selected {
         if plain_child_step_orphans().iter().any(|(owner, owner_key, _)|
             *owner == irp_id && *owner_key == key)
         {
@@ -3121,7 +3151,7 @@ pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
             }
         }
         drop(scope_guard);
-        if settle_plain_drive(irp_id, drive) { progressed += 1; }
+        if settle_plain_drive(irp_id, caller_key, drive) { progressed += 1; }
         // A child can publish newer File work. Give that work its own root turn before
         // selecting another child from the previous snapshot of retained parents.
         if child_ready { break; }
@@ -3130,7 +3160,9 @@ pub(super) unsafe fn redrive_plain_suspended_pumps() -> usize {
 }
 
 /// Settle one resumed plain pump's drive. `true` is progress the caller can collect.
-fn settle_plain_drive(irp_id: IrpId, drive: PortConnectPumpDrive) -> bool {
+fn settle_plain_drive(
+    irp_id: IrpId, caller_key: Option<ExternalFileIrpPumpKey>, drive: PortConnectPumpDrive,
+) -> bool {
     match drive {
         PortConnectPumpDrive::Returned(_) => {
             trace_plain_pump(b"returned", irp_id);
@@ -3146,9 +3178,11 @@ fn settle_plain_drive(irp_id: IrpId, drive: PortConnectPumpDrive) -> bool {
             false
         }
         PortConnectPumpDrive::Rejected(status) => {
-            // The redrive reserved this record's storage before the resume.
-            unsafe { (*core::ptr::addr_of_mut!(PLAIN_REFUSALS)).push((irp_id, status)); }
-            true
+            // The redrive reserved this record's storage and captured the original
+            // caller key before the resume. An ownerless receipt remains retained,
+            // but cannot authorize collection or claim caller progress.
+            unsafe { (*core::ptr::addr_of_mut!(PLAIN_REFUSALS)).push((irp_id, caller_key, status)); }
+            caller_key.is_some()
         }
         PortConnectPumpDrive::UnownedYield(PortConnectDispatchFailure::UnownedYield {
             status, invocation, continuation,

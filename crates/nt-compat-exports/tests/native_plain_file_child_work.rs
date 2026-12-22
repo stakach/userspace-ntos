@@ -37,7 +37,7 @@ fn acknowledged_scsi_child_work_remains_selectable_without_replaying_dispatch() 
         + "    }));".len();
     let selection = body[start..end].replace("rows().iter()", "rows.iter()");
     let fixture = format!(
-        "{SUPPORT}\nfn select(rows: &[Row]) -> Vec<(u64, u64, u64, Option<u64>)> {{\n\
+        "{SUPPORT}\nfn select(rows: &[Row]) -> Vec<(u64, u64, u64, Option<u64>, Option<u64>)> {{\n\
          let mut selected = Vec::new();\n{selection}\nselected\n}}\n{CASES}"
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
@@ -98,8 +98,11 @@ impl Continuation {
 }
 struct Suspended { invocation: Invocation, continuation: Continuation }
 enum Payload { PumpSuspended(Suspended) }
-struct KeptFilePump;
-impl KeptFilePump { fn resume_key(&self, key: u64) -> Option<u64> { Some(key) } }
+mod nt_hosted_runtime {
+    pub enum KeptFilePump { Suspended(u64) }
+    impl KeptFilePump { pub fn resume_key(&self, key: u64) -> Option<u64> { Some(key) } }
+}
+use nt_hosted_runtime::KeptFilePump;
 struct Row {
     id: u64,
     flight: Flight, payload: Option<Payload>, plain_pump: Option<KeptFilePump>,
@@ -122,7 +125,7 @@ fn retained_scsi_child_work_is_not_starved_by_its_own_busy_ingress() {
             invocation: Invocation { key: 145 },
             continuation: Continuation { child_ready: true, retryable: false, awaiting_wake: false },
         })),
-        plain_pump: Some(KeptFilePump),
+        plain_pump: Some(KeptFilePump::Suspended(144)),
         irp_id: Some(0x0000_0400_0000_0005), proof_scope: None,
     }];
     for _ingress_busy in 0..3 {
@@ -132,6 +135,7 @@ fn retained_scsi_child_work_is_not_starved_by_its_own_busy_ingress() {
         assert_eq!(selected[0].0, 682);
         assert_eq!(selected[0].1, 0x0000_0400_0000_0005);
         assert_eq!(selected[0].2, 145);
+        assert_eq!(selected[0].3, Some(144), "collection retains the original caller key");
     }
     let mut held = rows;
     if let Some(Payload::PumpSuspended(pump)) = held[0].payload.as_mut() {
