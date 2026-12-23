@@ -1,0 +1,31 @@
+name: Windows File notification observations
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-file-observations.yml'
+      - 'tests/native/windows/file_notification.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Record native host and caller ABI
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_OperatingSystem | Select-Object Caption,Version,BuildNumber,OSArchitecture | Format-List
+          (Get-Item "$env:SystemRoot\System32\ntdll.dll").VersionInfo.FileVersion
+          rustc -vV
+      - name: Query synchronous and asynchronous disk Files
+        shell: pwsh
+        run: |
+          rustc --edition=2021 -Dwarnings tests/native/windows/file_notification.rs -o "$env:RUNNER_TEMP\file_notification.exe"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\file_notification.exe"
