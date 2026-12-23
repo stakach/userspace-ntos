@@ -198,6 +198,17 @@ def verify_system_thread_target(lines, thread, lifetime, wait_position):
         raise ValueError("missing or incorrect canonical System Process close")
 
 
+def verify_thread_entry(lines, handle, lifetime, child_position):
+    """The child snapshots the CREATE outputs before its first wait. It can
+    be scheduled on either side of the creator's return or the finite park."""
+    entries = [(at, line) for at, line in enumerate(lines) if "[thread-entry]" in line]
+    _, _, _, _, pid, tid, _ = lifetime
+    expected = (f"[thread-entry] handle=0x{handle:016x} pid=0x{int(pid):016x} tid=0x{int(tid):016x} "
+                "reference=0x00000000 grant=0x00100000 self=1")
+    if len(entries) != 1 or entries[0][0] >= child_position or entries[0][1] != expected:
+        raise ValueError("missing, late or invalid typed Thread reference at child entry")
+
+
 def verify_system_thread_wait(text, *, focused=False):
     """Require the exact same handle across the source-built wait/close proof."""
     lines = text.splitlines()
@@ -271,6 +282,7 @@ def verify_system_thread_wait(text, *, focused=False):
         raise ValueError("missing or duplicate exact finite Thread wait park")
     position, identity, lifetime = parks[0]
     verify_system_thread_target(lines, handle, lifetime, position)
+    verify_thread_entry(lines, handle, lifetime, records[1][0])
     matched = [(at, status) for at, key, status in acks if key == identity]
     if len(matched) != 1 or matched[0][0] <= position or matched[0][1] != 0x102:
         raise ValueError("missing or incorrect exact finite Thread wait ACK")
@@ -314,7 +326,7 @@ def verify_thread_registration(text):
     if not separator:
         raise ValueError("no complete native receipts")
     if any(marker in trailing for marker in ("[thread-wait-", "[native-thread-",
-            "[thread-target-", "[native-process-close]",
+            "[thread-entry]", "[thread-target-", "[native-process-close]",
             "[native-mup-registration-", "[mup-registration-proof]", "[mup-provider-register]")):
         raise ValueError("incomplete focused receipt")
     text = complete + "\n"

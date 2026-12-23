@@ -163,9 +163,11 @@ const CT_FAULT: u64 = 6;
 static mut START_QUERY: Result<ReplyBindingObservation, u8> = Ok(ReplyBindingObservation::Free);
 static mut START_QUERIES: Vec<(u64,u64)> = Vec::new();
 static mut RESUME_STATUS: u64 = 0;
-static mut RESUMES: Vec<u64> = Vec::new();
+static mut COMMIT_RESULT: Result<(),u32> = Ok(());
+static mut COMMITS: usize = 0;
+static mut RESUMES: Vec<(u64,usize)> = Vec::new();
 unsafe fn tcb_resume_r(tcb: u64) -> u64 {
-    RESUMES.push(tcb);
+    RESUMES.push((tcb,COMMITS));
     RESUME_STATUS
 }
 struct NativePeer { route: Option<PeerRoute>, physical: PhysicalSource,
@@ -623,7 +625,7 @@ struct Scenario { blocked: PeerRoute, other: PeerRoute, old_dispatch: LaneDispat
     old_reply: u64, next_reply: u64, parent: LaneHandle, parent_dispatch: LaneDispatchIdentity }
 unsafe fn stage_route(executor: u64, reply: u64) -> PeerRoute {
     let route = stopped_route(executor,reply);
-    runtime::start_autonomous(route,executor+200,1).unwrap();
+    runtime::start_autonomous(route,executor+200,1,|| Ok(())).unwrap();
     route
 }
 unsafe fn stopped_route(executor: u64, reply: u64) -> PeerRoute {
@@ -660,6 +662,8 @@ unsafe fn reset_routes() {
     START_QUERIES.clear();
     RESUME_STATUS = 0;
     RESUMES.clear();
+    COMMITS=0;
+    COMMIT_RESULT=Ok(());
     pump::reset_fixture(); runtime::nested::reset_fixture();
     CLOCK_100NS=1; RESUMED_RECEIVES=0; ADOPT_DURING_PUMP=false; PRE_ADOPTION_REPLY=0;
     OWNER = Some(Owner { receiver: Some(IngressReceiver::new(20, 40, 6).unwrap()),
@@ -704,6 +708,15 @@ unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
     let parent_dispatch = lanes().active_dispatch_identity(parent).unwrap().unwrap();
     Scenario { blocked, other, old_dispatch, old_reply, next_reply, parent, parent_dispatch }
 }
+unsafe fn start_worker(route: PeerRoute, cnode: u64, sc: u64)
+    -> Result<(),runtime::ProtocolStartFailure> {
+    runtime::start_autonomous(route,cnode,sc,|| {
+        assert_eq!(START_QUERIES,[(10,30)]);
+        assert!(RESUMES.is_empty());
+        COMMITS+=1;
+        COMMIT_RESULT
+    })
+}
 unsafe fn assert_start_phase(route: PeerRoute, installation: PeerInstallationPhase, lane: LanePhase) {
     assert_eq!(installation_phase(route),installation);
     let handle=route.identity().lane;
@@ -718,17 +731,17 @@ fn native_start_identity_and_space_refusals_do_not_enter_resume() { unsafe {
     reset_routes();
     let route=stopped_route(10,30);
     let source=NATIVE_PEERS.pop().unwrap();
-    let stale=runtime::start_autonomous(route,210,1).unwrap_err();
+    let stale=start_worker(route,210,1).unwrap_err();
     NATIVE_PEERS.push(source);
-    let missing_sc=runtime::start_autonomous(route,210,0).unwrap_err();
+    let missing_sc=start_worker(route,210,0).unwrap_err();
     NATIVE_PEERS[0].physical.kind=PhysicalSourceKind::Primary;
-    let wrong_kind=runtime::start_autonomous(route,210,1).unwrap_err();
+    let wrong_kind=start_worker(route,210,1).unwrap_err();
     NATIVE_PEERS[0].physical.kind=PhysicalSourceKind::SystemThread { id: 10 };
-    let binding=runtime::start_autonomous(route,211,1).unwrap_err();
+    let binding=start_worker(route,211,1).unwrap_err();
     let installation=owner().installations.pop().unwrap();
-    let missing_peer=runtime::start_autonomous(route,210,1).unwrap_err();
+    let missing_peer=start_worker(route,210,1).unwrap_err();
     owner().installations.push(installation);
-    assert!(START_QUERIES.is_empty() && RESUMES.is_empty());
+    assert!(START_QUERIES.is_empty() && RESUMES.is_empty() && COMMITS==0);
     assert_start_phase(route,PeerInstallationPhase::SpaceBound,LanePhase::Staged);
     for error in [stale,missing_sc,wrong_kind] {
         assert!(matches!(error, runtime::ProtocolStartFailure::NoEffect(Error::PhysicalIdentity)));
@@ -743,25 +756,38 @@ fn native_start_busy_or_failed_binding_query_preserves_staged_owner() { unsafe {
         reset_routes();
         let route=stopped_route(10,30);
         START_QUERY=result;
-        let error=runtime::start_autonomous(route,210,1).unwrap_err();
+        let error=start_worker(route,210,1).unwrap_err();
         assert_eq!(START_QUERIES,[(10,30)]);
-        assert!(RESUMES.is_empty());
+        assert!(RESUMES.is_empty() && COMMITS==0);
         assert_start_phase(route,PeerInstallationPhase::SpaceBound,LanePhase::Staged);
         assert!(matches!(error, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
     }
+} }
+#[test]
+fn native_start_refused_commit_preserves_staged_owner_and_exact_status() { unsafe {
+    reset_routes();
+    let route=stopped_route(10,30);
+    COMMIT_RESULT=Err(0xc0000008);
+    let result=start_worker(route,210,1);
+    assert_eq!(START_QUERIES,[(10,30)]);
+    assert!(RESUMES.is_empty(),"a refused publication must never enter Resume");
+    assert_eq!(COMMITS,1);
+    assert_start_phase(route,PeerInstallationPhase::SpaceBound,LanePhase::Staged);
+    assert!(matches!(result, Err(runtime::ProtocolStartFailure::CommitRefused(0xc0000008))));
 } }
 #[test]
 fn native_start_uncertain_resume_preserves_status_and_cannot_replay() { unsafe {
     reset_routes();
     let route=stopped_route(10,30);
     RESUME_STATUS=123;
-    let error=runtime::start_autonomous(route,210,1).unwrap_err();
+    let error=start_worker(route,210,1).unwrap_err();
     assert_start_phase(route,PeerInstallationPhase::Resuming,LanePhase::Staged);
     RESUME_STATUS=0;
-    let retry=runtime::start_autonomous(route,210,1).unwrap_err();
+    let retry=start_worker(route,210,1).unwrap_err();
     assert_start_phase(route,PeerInstallationPhase::Resuming,LanePhase::Staged);
     assert_eq!(START_QUERIES,[(10,30)]);
-    assert_eq!(RESUMES,[10]);
+    assert_eq!(RESUMES,[(10,1)]);
+    assert_eq!(COMMITS,1);
     assert!(matches!(error, runtime::ProtocolStartFailure::ResumeUncertain(123)));
     assert!(matches!(retry, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
 } }
@@ -769,11 +795,12 @@ fn native_start_uncertain_resume_preserves_status_and_cannot_replay() { unsafe {
 fn native_start_acknowledges_exactly_one_resume_without_creating_a_dispatch() { unsafe {
     reset_routes();
     let route=stopped_route(10,30);
-    runtime::start_autonomous(route,210,1).unwrap();
-    let retry=runtime::start_autonomous(route,210,1).unwrap_err();
+    start_worker(route,210,1).unwrap();
+    let retry=start_worker(route,210,1).unwrap_err();
     assert_start_phase(route,PeerInstallationPhase::ResumeAcknowledged,LanePhase::Idle);
     assert_eq!(START_QUERIES,[(10,30)]);
-    assert_eq!(RESUMES,[10]);
+    assert_eq!(RESUMES,[(10,1)]);
+    assert_eq!(COMMITS,1);
     assert!(matches!(retry, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
 } }
 unsafe fn assert_parent(s: &Scenario) {

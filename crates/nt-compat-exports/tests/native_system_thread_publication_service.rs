@@ -81,7 +81,7 @@ const FIRST_REPLY:u64=40;
 const NEXT_REPLY:u64=41;
 const CREATOR:u64=23;
 type NativeHandleCaller=u64;
-mod nt_process { pub const STATUS_INVALID_HANDLE:u32=super::STATUS_INVALID_HANDLE as u32; }
+mod nt_process { pub const STATUS_INSUFFICIENT_RESOURCES:u32=0xc000009a; pub const STATUS_INVALID_HANDLE:u32=super::STATUS_INVALID_HANDLE as u32; }
 mod nt_component_suspension {
     #[derive(Clone,Copy,Debug,Eq,PartialEq)] pub enum LanePhase { Running, Suspended }
 }
@@ -113,11 +113,11 @@ impl Message {
 }
 #[derive(Clone,Copy)] struct State { route:PeerRoute, source:PhysicalSource, dispatch:LaneDispatchIdentity,
     reply:u64, phase:ReplyPhase, message:Message, creator:u64, running:bool, lane_binding:bool,
-    publish_refusal:bool, abort_refusal:bool }
+    refuse_start:bool, uncertain:bool, publish_refusal:bool, abort_refusal:bool }
 const BASE:State=State{route:ROUTE,source:SOURCE,dispatch:DISPATCH,reply:FIRST_REPLY,
     phase:ReplyPhase::Held,message:Message{badge:BADGE,info:CREATE_INFO,words:CREATE},creator:CREATOR,
-    running:true,lane_binding:true,publish_refusal:false,abort_refusal:false};
-#[derive(Clone,Copy,Debug,Eq,PartialEq,Default)] struct Effects { publishes:u64, aborts:u64,
+    running:true,lane_binding:true,refuse_start:false,uncertain:false,publish_refusal:false,abort_refusal:false};
+#[derive(Clone,Copy,Debug,Eq,PartialEq,Default)] struct Effects { starts:u64, resumes:u64, cancellations:u64, publishes:u64, aborts:u64,
     retries:u64, visible:bool, creator_queries:u64 }
 thread_local! {
     static STATE:Cell<State>=const{Cell::new(BASE)};
@@ -228,6 +228,20 @@ impl NativePsHandlePublication {
 "#;
 
 const RESOURCE_SUPPORT: &str = r#"
+enum ProtocolStartFailure { NoEffect(()), CommitRefused(u32), ResumeUncertain(u64) }
+fn mark_unstarted_cancelled(_: &mut Construction) {effect(|e|e.cancellations+=1);}
+fn defer_unstarted_abort(_: &mut Construction) {}
+unsafe fn start_prepared_worker(selector:u64,instance:usize,handle:u64,commit:impl FnOnce()->Result<(),u32>)
+    -> Option<Result<(), ProtocolStartFailure>> {
+    assert_eq!((selector,instance,handle),(SELECTOR,2,99));
+    assert!(!EFFECTS.get().visible);
+    effect(|e|e.starts+=1);
+    if STATE.get().refuse_start {return Some(Err(ProtocolStartFailure::NoEffect(())))}
+    if let Err(status)=commit(){return Some(Err(ProtocolStartFailure::CommitRefused(status)))}
+    assert!(EFFECTS.get().visible);
+    effect(|e|e.resumes+=1);
+    Some(if STATE.get().uncertain {Err(ProtocolStartFailure::ResumeUncertain(123))}else{Ok(())})
+}
 struct Construction { instance:usize, handle:u64, pending_publication:Option<PendingPublicHandlePublication> }
 static mut OWNERS:Vec<Construction>=Vec::new();
 static mut PENDING_PUBLICATIONS:usize=0;
@@ -273,7 +287,32 @@ fn publish()->Option<(i32,u64,u64,u64)>{
     let s=STATE.get();
     service_hosted_driver_ps_publish_system_thread_handle(&channel(),VALUE,SELECTOR,EPOCH,0,s.route.badge,s.reply)
 }
+#[test]
+fn activation_requires_copyout_and_visibility_and_never_replays_resume(){unsafe{
+    for uncertain in [false,true] {
+        prepare(PhysicalSourceKind::Primary);
+        acknowledge();
+        assert_eq!(EFFECTS.get().starts,0);
+        publish_call(EPOCH,NEXT_REPLY);
+        change(|s|s.uncertain=uncertain);
+        assert_eq!(publish(),(!uncertain).then_some((0,0,0,0)));
+        assert_eq!(publish(),None);
+        let e=EFFECTS.get();
+        assert_eq!((e.starts,e.publishes,e.resumes,e.aborts,e.visible),(1,1,1,0,true));
+        assert_eq!(hosted_thread_resources::pending(),uncertain);
+    }
+}}
+#[test]
+fn no_effect_startup_refusal_cancels_before_publication(){unsafe{
+    prepare(PhysicalSourceKind::Primary);acknowledge();publish_call(EPOCH,NEXT_REPLY);
+    change(|s|s.refuse_start=true);
+    assert_eq!(publish(),Some((nt_process::STATUS_INSUFFICIENT_RESOURCES as i32,0,0,0)));
+    let e=EFFECTS.get();
+    assert_eq!((e.starts,e.publishes,e.resumes,e.aborts,e.cancellations,e.visible),(1,0,0,1,1,false));
+    assert!(!hosted_thread_resources::pending());
+}}
 fn unchanged(){
+    assert_eq!(EFFECTS.get().starts,0);
     let e=EFFECTS.get();
     assert_eq!((e.publishes,e.aborts,e.retries,e.visible),(0,0,0,false));
     assert!(unsafe{hosted_thread_resources::pending()});
@@ -471,3 +510,10 @@ fn empty_prepared_lookup_has_no_creator_resolution_and_wrong_original_call_refus
     unchanged();
 }}
 "#;
+
+#[test]
+fn create_only_stages_the_worker() {
+    let create = item(DRIVER, "pub(crate) fn service_hosted_driver_ps_create_system_thread(");
+    assert!(create.contains("enroll_system_thread("));
+    assert!(!create.contains("start_autonomous("), "worker may run before handle and ClientId copyout");
+}

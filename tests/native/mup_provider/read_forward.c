@@ -176,6 +176,8 @@ __declspec(dllimport) NTSTATUS __stdcall ZwReadFile(HANDLE, HANDLE, void *, void
 __declspec(dllimport) NTSTATUS __stdcall ZwClose(HANDLE);
 __declspec(dllimport) NTSTATUS __stdcall ZwWaitForSingleObject(HANDLE, uint8_t, int64_t *);
 __declspec(dllimport) void *__stdcall IoGetCurrentProcess(void);
+__declspec(dllimport) extern void *PsThreadType;
+__declspec(dllimport) void *__stdcall KeGetCurrentThread(void);
 __declspec(dllimport) NTSTATUS __stdcall ObOpenObjectByPointer(void *, uint32_t,
     void *, uint32_t, void *, uint8_t, HANDLE *);
 __declspec(dllimport) NTSTATUS __stdcall ObReferenceObjectByHandle(HANDLE, uint32_t,
@@ -927,12 +929,40 @@ static NTSTATUS CheckPrimaryTerminalFailures(void)
  * until the parent releases its static event after a genuine finite wait. */
 static uint64_t ThreadWaitEvent[3];
 static HANDLE ThreadWaitHandle;
+/* Both outputs live through the join. Poison the high halves to catch short writes. */
+static CLIENT_ID ThreadWaitClient = {(HANDLE)UINTPTR_MAX, (HANDLE)UINTPTR_MAX};
+
+static CLIENT_ID LoadThreadWaitClient(void)
+{
+    CLIENT_ID client = {
+        __atomic_load_n(&ThreadWaitClient.UniqueProcess, __ATOMIC_ACQUIRE),
+        __atomic_load_n(&ThreadWaitClient.UniqueThread, __ATOMIC_ACQUIRE),
+    };
+    return client;
+}
 
 static void __stdcall ThreadWaitChild(void *context)
 {
     (void)context;
-    NTSTATUS status = KeWaitForSingleObject(ThreadWaitEvent, 0, 0, 0, NULL);
+    /* Snapshot the caller's actual output slots before any service or wait. */
     HANDLE handle = __atomic_load_n(&ThreadWaitHandle, __ATOMIC_ACQUIRE);
+    CLIENT_ID client = LoadThreadWaitClient();
+    struct { uint32_t HandleAttributes, GrantedAccess; } info = {0, 0};
+    void *body = NULL;
+    NTSTATUS reference = ObReferenceObjectByHandle(handle, SYNCHRONIZE, PsThreadType,
+                                                  0, &body, &info);
+    unsigned self = 0;
+    if (reference == STATUS_SUCCESS && body != NULL) {
+        self = body == KeGetCurrentThread();
+        ObfDereferenceObject(body);
+    }
+    DbgPrint("\n[thread-entry] handle=0x%08x%08x pid=0x%08x%08x tid=0x%08x%08x "
+             "reference=0x%08x grant=0x%08x self=%u\n",
+             (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
+             (uint32_t)((uintptr_t)client.UniqueProcess >> 32), (uint32_t)(uintptr_t)client.UniqueProcess,
+             (uint32_t)((uintptr_t)client.UniqueThread >> 32), (uint32_t)(uintptr_t)client.UniqueThread,
+             (uint32_t)reference, info.GrantedAccess, self);
+    NTSTATUS status = KeWaitForSingleObject(ThreadWaitEvent, 0, 0, 0, NULL);
     DbgPrint("\n[thread-wait-child] handle=0x%08x%08x event=0x%08x\n",
              (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
              (uint32_t)status);
@@ -1059,11 +1089,11 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
         return status == STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : status;
     }
 
-    HANDLE probe = NULL;
     OBJECT_ATTRIBUTES thread_attrs = {sizeof(thread_attrs), NULL, NULL, OBJ_KERNEL_HANDLE, NULL, NULL};
-    /* Poison both upper halves so a partial-width copyout cannot pass. */
-    CLIENT_ID client = {(HANDLE)UINTPTR_MAX, (HANDLE)UINTPTR_MAX};
-    status = PsCreateSystemThread(&probe, SYNCHRONIZE, &thread_attrs, process, &client, ThreadWaitChild, NULL);
+    status = PsCreateSystemThread(&ThreadWaitHandle, SYNCHRONIZE, &thread_attrs, process,
+                                  &ThreadWaitClient, ThreadWaitChild, NULL);
+    HANDLE probe = __atomic_load_n(&ThreadWaitHandle, __ATOMIC_ACQUIRE);
+    CLIENT_ID client = LoadThreadWaitClient();
     DbgPrint("\n[thread-target-created] process=0x%08x%08x thread=0x%08x%08x status=0x%08x "
              "pid=0x%08x%08x tid=0x%08x%08x\n",
              (uint32_t)((uintptr_t)process >> 32), (uint32_t)(uintptr_t)process,
@@ -1078,7 +1108,6 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
         IoDeleteDevice(PrimaryProbeDevice);
         return status == STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : status;
     }
-    __atomic_store_n(&ThreadWaitHandle, probe, __ATOMIC_RELEASE);
     if (process_close != STATUS_SUCCESS) {
         KeSetEvent(ThreadWaitEvent, 0, 0);
         ZwClose(probe);

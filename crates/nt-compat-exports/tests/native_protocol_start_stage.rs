@@ -103,6 +103,8 @@ fn entered_resume_refusal_retains_native_status_and_legacy_mapping() {
 fn native_preflight_status_remains_distinct_from_resume() {
     let stage = ProtocolStartFailure::NoEffect(Error::PhysicalIdentity);
     assert_eq!(stage.into_legacy_error(), Error::PhysicalIdentity);
+    let stage = ProtocolStartFailure::CommitRefused(0xc0000008);
+    assert_eq!(stage.into_legacy_error(), Error::Startup);
     let stage = ProtocolStartFailure::NoEffect(Error::UnknownPeer);
     assert_eq!(stage.into_legacy_error(), Error::UnknownPeer);
 }

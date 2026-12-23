@@ -57,6 +57,7 @@ pub(crate) use services::{
 #[path = "component_ingress_retirement.rs"]
 mod retirement;
 pub(crate) use retirement::{
+    request_unstarted_cleanup, unstarted_retirement_ready,
     retire, source_retirement_acknowledged, prepare_root_autonomous_retirement, contain_root_autonomous_retirement,
     note_autonomous_service_cancelled, root_autonomous_transport_stopped,
     AutonomousRetirementKey, AutonomousRetirementOrigin,
@@ -654,6 +655,7 @@ unsafe fn start_bootstrap_inner(
 #[derive(Debug)]
 pub(crate) enum ProtocolStartFailure {
     NoEffect(Error),
+    CommitRefused(u32),
     ResumeUncertain(u64),
 }
 
@@ -662,7 +664,7 @@ impl ProtocolStartFailure {
     pub(crate) fn into_legacy_error(self) -> Error {
         match self {
             Self::NoEffect(error) => error,
-            Self::ResumeUncertain(_) => Error::Startup,
+            Self::CommitRefused(_) | Self::ResumeUncertain(_) => Error::Startup,
         }
     }
 }
@@ -724,10 +726,13 @@ pub(crate) unsafe fn start_protocol(
         .map_err(classify_protocol_start_failure)
 }
 
+/// The commit runs inside the stopped peer's exclusive installation scope.
+/// It may update the canonical handle owner but must not reenter ingress.
 pub(crate) unsafe fn start_autonomous(
     route: PeerRoute,
     cnode: u64,
     sched_context: u64,
+    commit: impl FnOnce() -> Result<(), u32>,
 ) -> Result<(), ProtocolStartFailure> {
     let source = physical_source(route).map_err(ProtocolStartFailure::NoEffect)?;
     if !matches!(source.kind, PhysicalSourceKind::SystemThread { .. }) || sched_context == 0 {
@@ -745,7 +750,7 @@ pub(crate) unsafe fn start_autonomous(
         .ok_or(ProtocolStartFailure::NoEffect(Error::UnknownPeer))?;
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     installation
-        .start_autonomous(
+        .start_autonomous_after_commit(
             owner.peers.as_ref().expect("ready peers"),
             route.identity().domain,
             route.identity().domain_generation,
@@ -758,6 +763,7 @@ pub(crate) unsafe fn start_autonomous(
                 fault_slot: crate::CT_FAULT,
             },
             |tcb, reply| crate::spawn_hosts::query_component_reply_binding(tcb, reply),
+            commit,
             |tcb| {
                 let status = crate::tcb_resume_r(tcb);
                 if status == 0 {
@@ -767,7 +773,12 @@ pub(crate) unsafe fn start_autonomous(
                 }
             },
         )
-        .map_err(classify_protocol_start_failure)
+        .map_err(|failure| match failure {
+            nt_component_suspension::AutonomousStartError::Peer(error) =>
+                classify_protocol_start_failure(error),
+            nt_component_suspension::AutonomousStartError::CommitRefused(status) =>
+                ProtocolStartFailure::CommitRefused(status),
+        })
 }
 
 pub(crate) unsafe fn physical_source(route: PeerRoute) -> Result<PhysicalSource, Error> {

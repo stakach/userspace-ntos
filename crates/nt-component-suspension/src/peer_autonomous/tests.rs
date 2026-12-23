@@ -207,3 +207,56 @@ fn autonomous_resume_does_not_steal_other_running_execution() {
     assert_eq!(lanes.running(), Some(other));
     assert_eq!(lanes.active_dispatch_identity(other), Ok(dispatch));
 }
+
+#[test]
+fn commit_refusal_keeps_the_exact_stopped_installation() {
+    let (mut lanes, peers, mut owner) = setup();
+    let route = owner.route();
+    let queried = core::cell::Cell::new(false);
+    let result = owner.start_autonomous_after_commit(
+        &peers, 7, 8, &mut lanes, binding(), space(),
+        |tcb, reply| {
+            assert_eq!((tcb, reply), (11, 33));
+            queried.set(true);
+            free(tcb, reply)
+        },
+        || {
+            assert!(queried.get());
+            Err("not published")
+        },
+        no_resume,
+    );
+    assert_eq!(result, Err(AutonomousStartError::CommitRefused("not published")));
+    assert_eq!(owner.phase(), PeerInstallationPhase::SpaceBound);
+    assert_eq!(owner.space_binding(), Some(space()));
+    assert_eq!(lanes.phase(route.identity().lane), Ok(LanePhase::Staged));
+}
+
+#[test]
+fn commit_follows_preflight_and_precedes_the_only_resume_attempt() {
+    let (mut lanes, peers, mut owner) = setup();
+    let no_commit = || -> Result<(), u32> { panic!("commit forbidden") };
+    let result = owner.start_autonomous_after_commit(
+        &peers, 7, 8, &mut lanes, binding(), space(),
+        |_, _| Ok::<_, u8>(ReplyBindingObservation::Offered), no_commit, no_resume,
+    );
+    assert_eq!(result, Err(AutonomousStartError::Peer(PeerStartupError::BindingMismatch)));
+    let committed = core::cell::Cell::new(false);
+    let result = owner.start_autonomous_after_commit(
+        &peers, 7, 8, &mut lanes, binding(), space(), free,
+        || {
+            committed.set(true);
+            Ok::<_, u32>(())
+        },
+        |_| {
+            assert!(committed.get());
+            Err(19u8)
+        },
+    );
+    assert_eq!(result, Err(AutonomousStartError::Peer(PeerStartupError::Resume(19))));
+    assert_eq!(owner.phase(), PeerInstallationPhase::Resuming);
+    let replay = owner.start_autonomous_after_commit(
+        &peers, 7, 8, &mut lanes, binding(), space(), no_query, no_commit, no_resume,
+    );
+    assert_eq!(replay, Err(AutonomousStartError::Peer(PeerStartupError::InvalidPhase)));
+}

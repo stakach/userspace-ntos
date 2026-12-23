@@ -78,6 +78,7 @@ pub(crate) mod hosted_ingress_sources;
 
 #[path = "hosted_thread_resources.rs"]
 mod hosted_thread_resources;
+pub(crate) use hosted_thread_resources::retry_unstarted_system_threads;
 #[path = "hosted_source_stack_lease.rs"]
 mod hosted_source_stack_lease;
 #[path = "hosted_connect_capture.rs"]
@@ -77031,30 +77032,8 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
             .find(|rt| rt.instance == instance && rt.handle == handle && rt.tcb == spawn.tcb)
             .expect("retained system thread disappeared before startup").ingress_route = Some(route);
     }
-    if let Err(failure) = unsafe { crate::spawn_hosts::shared_ingress::owner::runtime::start_autonomous(
-        route, spawn.cnode, spawn.sched_context,
-    ) } {
-        // The installation owns the physical source in both cases. Only the
-        // unreturned PM handle may be withdrawn here, never the shared Reply.
-        crate::serial_records::print_exact_line(format_args!(
-            "[driver-thread] autonomous startup failed worker={handle} stage={failure:?}",
-        ));
-        if let Err(status) = unsafe {
-            hosted_thread_resources::withdraw_unreturned_public_handle(runtime, origin, public_handle)
-        } {
-            print_str(b"[driver-thread] retained undelivered handle after uncertain start status=0x");
-            print_hex(status);
-            print_str(b"\n");
-        } else {
-            unsafe { retry_exited_hosted_system_thread_after_publication(instance, handle); }
-        }
-        HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        HOSTED_DRIVER_SYSTEM_THREAD_SPAWN_FAILURES.fetch_add(1, Ordering::Relaxed);
-        return (STATUS_INSUFFICIENT_RESOURCES, 0, 0, 0);
-    }
-    // The bound PM handle remains invisible and owned by the exact Construction.
-    // The caller may publish it only after the create Reply and its own output copy.
-    HOSTED_DRIVER_SYSTEM_THREAD_SPAWNS.fetch_add(1, Ordering::Relaxed);
+    // Enrollment keeps the worker stopped. The authenticated PUBLISH call
+    // commits the bound handle and resumes the worker only after local copyout.
     if request <= 8 {
         let caller_thread = creator.original_thread();
         crate::serial_records::print_exact_line(format_args!(

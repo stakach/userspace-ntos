@@ -18,6 +18,7 @@ mod bootstrap;
 
 #[path = "peer_autonomous.rs"]
 mod autonomous;
+pub use autonomous::AutonomousStartError;
 
 #[path = "peer_retirement.rs"]
 mod retirement;

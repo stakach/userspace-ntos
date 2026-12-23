@@ -253,7 +253,22 @@ impl Lifetime {
     fn process_id(self) -> u32 { WORKER_PID }
     fn thread_id(self) -> u32 { WORKER_TID }
 }
+enum ProtocolStartFailure { NoEffect(()), CommitRefused(u32), ResumeUncertain(u64) }
+unsafe fn start_prepared_worker(selector:u64,instance:usize,handle:u64,commit:impl FnOnce()->Result<(),u32>)
+    -> Option<Result<(), ProtocolStartFailure>> {
+    assert_eq!((selector,instance,handle),(SELECTOR,RUNTIME.instance,RUNTIME.handle));
+    assert!(!PM_VISIBLE);
+    let result=commit();
+    assert_eq!(PM_VISIBLE,result.is_ok());
+    if result.is_ok() && RESUME_UNCERTAIN {
+        return Some(Err(ProtocolStartFailure::ResumeUncertain(123)));
+    }
+    Some(result.map_err(ProtocolStartFailure::CommitRefused))
+}
+fn mark_unstarted_cancelled(row:&mut Construction) {row.unstarted_cleanup=Some(true);}
+fn defer_unstarted_abort(row:&mut Construction) {row.unstarted_cleanup=Some(false);}
 struct Construction {
+    unstarted_cleanup:Option<bool>,
     instance: usize, handle: u64, domain: Domain, pml4: u64, tcb: u64,
     ready: bool, shared_entered: bool, shared_retired:bool, thread: Option<Lifetime>,
     reference:Option<NativeThreadProcessReference>,
@@ -266,6 +281,7 @@ static mut PM_ACCESS: Option<u32> = None;
 static mut PM_ATTRIBUTES: Option<u32> = None;
 // The actual PM helper's independence, invisible bound generation and grants are
 // separately exercised with the real ProcessManager below.
+static mut RESUME_UNCERTAIN: bool = false;
 static mut PM_VISIBLE: bool = false;
 static mut PM_REFUSE_PUBLISH:bool=false;
 static mut PM_REFUSE_ABORT:bool=false;
@@ -282,7 +298,7 @@ unsafe fn owner(construction: usize) -> &'static mut Construction {
     (&mut *std::ptr::addr_of_mut!(OWNERS)).get_mut(construction).unwrap()
 }
 fn reset() { unsafe {
-    OWNERS=vec![Construction { instance:RUNTIME.instance, handle:RUNTIME.handle, domain:RUNTIME.domain,
+    OWNERS=vec![Construction { unstarted_cleanup:None, instance:RUNTIME.instance, handle:RUNTIME.handle, domain:RUNTIME.domain,
         pml4:RUNTIME.pml4, tcb:RUNTIME.tcb, ready:true, shared_entered:false, shared_retired:false,
         thread:Some(Lifetime), reference:Some(NativeThreadProcessReference), object:None,
         stopped:false, finished:false, pending_publication:None }];
@@ -290,6 +306,7 @@ fn reset() { unsafe {
     PM_ACCESS=None;
     PM_ATTRIBUTES=None;
     PM_VISIBLE=false;
+    RESUME_UNCERTAIN=false;
     PM_REFUSE_PUBLISH=false;
     PM_REFUSE_ABORT=false;
     PM_PUBLISH_CALLS=0;
@@ -562,7 +579,24 @@ fn refusal_needs_exact_abort_and_uncertain_attempt_is_not_replayed() {
     }
 }
 #[test]
-fn retirement_reclaims_only_creator_exact_bound_owner_and_retries_shared_target_cleanup() {
+fn creator_retirement_cannot_abort_an_entered_activation() {
+    reset();
+    let (value,selector)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS,0).unwrap();
+    unsafe {
+        let epoch=ORIGIN.dispatch.epoch();
+        assert!(hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,[0,value,selector,epoch]));
+        RESUME_UNCERTAIN=true;
+        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(
+            CURRENT,value,selector,epoch,0),PublicHandlePublicationResult::Uncertain));
+        assert!(PM_VISIBLE);
+        hosted_thread_resources::retire_confirmed_publications(ORIGIN.route,ORIGIN.source);
+        assert_eq!(*std::ptr::addr_of!(PM_ABORT_CALLS),0);
+        assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),1);
+        assert!(owner(RUNTIME.construction).unstarted_cleanup.is_none());
+    }
+}
+#[test]
+fn retirement_reclaims_only_creator_exact_bound_owner_and_defers_worker_cleanup() {
     reset();
     let (value,selector)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS,0).unwrap();
     unsafe {
@@ -576,10 +610,12 @@ fn retirement_reclaims_only_creator_exact_bound_owner_and_retries_shared_target_
         hosted_thread_resources::retire_confirmed_publications(ORIGIN.route,ORIGIN.source);
         assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),0);
         assert_eq!(*std::ptr::addr_of!(PM_ABORT_CALLS),1);
-        assert_eq!(*std::ptr::addr_of!(CLEANUPS),1);
+        assert_eq!(*std::ptr::addr_of!(CLEANUPS),0);
+        assert_eq!(owner(RUNTIME.construction).unstarted_cleanup,Some(true));
         hosted_thread_resources::retire_confirmed_publications(ORIGIN.route,ORIGIN.source);
         assert_eq!(*std::ptr::addr_of!(PM_ABORT_CALLS),1);
-        assert_eq!(*std::ptr::addr_of!(CLEANUPS),1);
+        assert_eq!(*std::ptr::addr_of!(CLEANUPS),0);
+        assert_eq!(owner(RUNTIME.construction).unstarted_cleanup,Some(true));
     }
 }
 #[test]
