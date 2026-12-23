@@ -492,7 +492,8 @@ fn root_page_scheduler_receive_retains_the_new_reply_if_next_service_refuses() {
     }) else { panic!("the refused second service must keep the entered receive") };
     assert_eq!(pending.entered.channel.reply_cap, ADOPTED_REPLY);
     assert_eq!(pending.entered.result.reply_cap, ADOPTED_REPLY);
-    assert_eq!(pending.origin, SchedulerYieldOrigin::ServiceRefused);
+    assert_eq!(pending.origin, SchedulerYieldOrigin::PostReceive,
+        "the root-owned exact previous receive must authorize its own running-lane retry");
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 1);
     assert!(!UNCERTAIN.load(Ordering::SeqCst));
 }

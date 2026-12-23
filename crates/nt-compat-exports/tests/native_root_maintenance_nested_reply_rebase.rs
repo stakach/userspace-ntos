@@ -27,7 +27,7 @@ fn body<'a>(source: &'a str, marker: &str) -> &'a str {
 
 #[test]
 fn native_nested_result_rebases_retained_root_reply_before_selection() {
-    let actual = [
+    let mut actual = [
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub(crate) struct RootMaintenanceTicket",
         "#[derive(Clone, Copy, Eq, PartialEq)]\nenum State",
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub(crate) enum RootMaintenanceTransferKind",
@@ -37,6 +37,16 @@ fn native_nested_result_rebases_retained_root_reply_before_selection() {
         "enum Slot {", "fn row_matches(", "unsafe fn row(ticket:", "unsafe fn row_mut(ticket:",
         "pub(crate) unsafe fn return_nested(", "pub(crate) unsafe fn next_returned_ticket(",
     ].map(|marker| body(OWNER, marker)).join("\n");
+    let selector = "pub(crate) unsafe fn next_running_nested_ticket(";
+    actual.push('\n');
+    if OWNER.contains(selector) {
+        actual.push_str(body(OWNER, selector));
+    } else {
+        // RED: before a dedicated physical-owner selector exists, execute the
+        // production ordinary selector. It observes the deadline and refuses
+        // even the one authenticated owner of an already-running receive.
+        actual.push_str("unsafe fn next_running_nested_ticket(_: &spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot) -> Option<RootMaintenanceTicket> { next_returned_ticket() }");
+    }
     let source = format!("{SUPPORT}\nmod owner {{ use super::*; {actual}\n{ROW}\n{CASES} }}");
     let directory = std::env::temp_dir().join(format!("ntos-root-maintenance-nested-reply-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -61,10 +71,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PeerRoute(u64);
 impl PeerRoute {
-    fn identity(self) -> PeerIdentity { PeerIdentity { executor: TCB } }
+    fn identity(self) -> PeerIdentity { PeerIdentity { executor: TCB, lane: LANE } }
     fn endpoint(self) -> u64 { 2 }
 }
-struct PeerIdentity { executor: u64 }
+struct PeerIdentity { executor: u64, lane: LaneHandle }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LaneHandle { index: u16, generation: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -95,7 +105,7 @@ mod nt_component_suspension {
 }
 use nt_component_suspension::LanePhase;
 struct Terminal { phase: nt_component_suspension::TerminalPhase }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Binding { executor_id: u64, reply_object: u64, receive_endpoint: u64 }
 #[derive(Clone, Copy)]
 struct Frame { key: SuspensionKey, owner: SuspensionOwner, phase: SuspensionPhase }
@@ -145,6 +155,7 @@ const FAULT_EP: u64 = 0x333;
 const SHARED_VA: u64 = 0x1000;
 const CLOCK: u64 = 100;
 static NOW: AtomicU64 = AtomicU64::new(CLOCK);
+static SERVICE_SETTLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 fn monotonic_time_100ns() -> u64 { NOW.load(Ordering::Relaxed) }
 static mut COMPONENT_SUSPENSIONS: Lanes = Lanes {
     route: ROUTE, dispatch: DISPATCH,
@@ -193,6 +204,8 @@ mod driver_launch {
         pub fault_ep: u64,
         pub retryable: bool,
         pub restore: Option<NestedRestoreTicket>,
+        pub post_receive: bool,
+        pub waiting_for_page: bool,
     }
     #[derive(Debug, Eq, PartialEq)]
     pub enum HostedPumpRestore { SchedulerYieldRetained(PendingSchedulerYield) }
@@ -221,15 +234,43 @@ mod driver_launch {
             Some((Channel { ingress_route: Some(route), reply_cap: identity.reply_cap, tcb: identity.tcb,
                 pml4: identity.pml4, fault_ep: pending.fault_ep, shared_va: identity.shared_va }, pending.restore))
         }
+        pub unsafe fn root_nested_running_receive_channel(&self, route: PeerRoute, dispatch: LaneDispatchIdentity)
+            -> Option<Channel> {
+            let pending = self.scheduler();
+            if !pending.post_receive && !pending.waiting_for_page { return None; }
+            let (channel, restore) = self.root_nested_receive_channel(route, dispatch)?;
+            restore.is_none().then_some(channel)
+        }
         pub fn retryable_continuation(&self) -> bool { self.scheduler().retryable }
         pub fn awaiting_own_wake(&self) -> bool { false }
     }
     pub struct Services;
-    impl Services { pub fn settled(&self, ticket: u64) -> bool { ticket == SERVICE_TICKET } }
+    impl Services {
+        pub fn settled(&self, ticket: u64) -> bool {
+            ticket == SERVICE_TICKET && SERVICE_SETTLED.load(Ordering::Relaxed)
+        }
+    }
     pub fn with_service_continuations<T>(operation: impl FnOnce(&Services) -> T) -> T { operation(&Services) }
 }
 mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     use crate::*;
+    #[derive(Clone, Copy, Debug)]
+    pub struct RunningSnapshot {
+        pub lane: LaneHandle,
+        pub binding: Option<Binding>,
+        pub dispatch: Option<LaneDispatchIdentity>,
+        pub route: Option<PeerRoute>,
+        pub physical: Option<PhysicalSource>,
+        pub quarantined: Option<bool>,
+    }
+    pub struct HoldSnapshot { pub running: Option<RunningSnapshot> }
+    pub unsafe fn hold_snapshot() -> HoldSnapshot {
+        let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+        HoldSnapshot { running: (lanes.phase == LanePhase::Running).then_some(RunningSnapshot {
+            lane: lanes.dispatch.lane(), binding: Some(lanes.binding), dispatch: Some(lanes.dispatch),
+            route: Some(lanes.route), physical: physical_source(lanes.route).ok(), quarantined: Some(false),
+        }) }
+    }
     pub unsafe fn dispatch(route: PeerRoute) -> Result<LaneDispatchIdentity, ()> {
         let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
         if lanes.route == route { Ok(lanes.dispatch) } else { Err(()) }
@@ -299,6 +340,7 @@ fn continued(reply: u64) -> driver_launch::HostedPumpRestore {
         physical: ChildWorkPhysicalIdentity { route: ROUTE, dispatch: DISPATCH, reply_cap: reply,
             tcb: TCB, pml4: PML4, shared_va: SHARED_VA }, channel_reply: reply,
         child_work_capable: false, fault_ep: FAULT_EP, retryable: true, restore: None,
+        post_receive: false, waiting_for_page: false,
     })
 }
 struct Fixture;
@@ -311,6 +353,7 @@ impl Fixture {
             phase: LanePhase::Running,
         };
         NOW.store(CLOCK, Ordering::Relaxed);
+        SERVICE_SETTLED.store(true, Ordering::Relaxed);
         let rows = &mut *core::ptr::addr_of_mut!(ROWS);
         assert!(rows.is_empty());
         rows.push(Some(Slot::Active(Row {
@@ -361,6 +404,115 @@ fn unchanged_reply_remains_selectable_and_due_at_is_respected() {
         assert_eq!(next_returned_ticket(), None);
         NOW.store(CLOCK + 1, Ordering::Relaxed);
         assert_eq!(next_returned_ticket(), Some(old));
+    }
+}
+
+// A returned, already-renewed physical receive must not use the ordinary
+// maintenance backoff as an owner-selection barrier while its lane runs.
+unsafe fn running_fixture(post_receive: bool, waiting_for_page: bool)
+    -> (Fixture, RootMaintenanceTicket, runtime::RunningSnapshot) {
+    let (fixture, old) = Fixture::new(NEW_REPLY);
+    let mut witness = continued(NEW_REPLY);
+    witness.scheduler_mut().post_receive = post_receive;
+    witness.scheduler_mut().waiting_for_page = waiting_for_page;
+    let ticket = return_nested(old, witness).unwrap();
+    row_mut(ticket).unwrap().due_at = CLOCK + 100;
+    let running = runtime::hold_snapshot().running.unwrap();
+    (fixture, ticket, running)
+}
+use crate::spawn_hosts::shared_ingress::owner::runtime;
+
+#[test]
+fn a_running_post_receive_owner_can_be_selected_before_its_ordinary_retry_deadline() {
+    unsafe {
+        let (_fixture, ticket, running) = running_fixture(true, false);
+        assert_eq!(next_returned_ticket(), None, "ordinary selection still honors the deadline");
+        assert_eq!(next_running_nested_ticket(&running), Some(ticket),
+            "the current running receive has one authenticated maintenance owner");
+        let stored = row(ticket).unwrap();
+        assert_eq!(stored.due_at, CLOCK + 100, "exact selection must not clear ordinary backoff");
+        assert!(stored.nested_service.is_some() && !stored.nested_entering,
+            "selection grants no effect or continuation transfer");
+    }
+}
+
+#[test]
+fn a_running_page_wait_has_the_same_exact_selection_without_fresh_service() {
+    unsafe {
+        let (_fixture, ticket, running) = running_fixture(false, true);
+        assert_eq!(next_returned_ticket(), None);
+        assert_eq!(next_running_nested_ticket(&running), Some(ticket));
+        assert_eq!(row(ticket).unwrap().due_at, CLOCK + 100);
+    }
+}
+
+#[test]
+fn running_selection_refuses_stale_or_incomplete_physical_witnesses() {
+    unsafe {
+        let (_fixture, ticket, running) = running_fixture(true, false);
+        let mut stale = [running; 12];
+        stale[0].lane.generation += 1;
+        stale[1].dispatch = Some(LaneDispatchIdentity { epoch: DISPATCH.epoch + 1, ..DISPATCH });
+        stale[2].route = Some(PeerRoute(ROUTE.0 + 1));
+        stale[3].binding.as_mut().unwrap().reply_object = OLD_REPLY;
+        stale[4].binding.as_mut().unwrap().executor_id += 1;
+        stale[5].binding.as_mut().unwrap().receive_endpoint += 1;
+        stale[6].physical.as_mut().unwrap().tcb += 1;
+        stale[7].physical.as_mut().unwrap().pml4 += 1;
+        stale[8].quarantined = Some(true);
+        stale[9].quarantined = None;
+        stale[10].physical = None;
+        stale[11].binding = None;
+        for witness in stale {
+            assert_eq!(next_running_nested_ticket(&witness), None, "stale witness {witness:?}");
+        }
+        // Even a formerly correct snapshot cannot authorize work after a newer Call.
+        COMPONENT_SUSPENSIONS.binding.reply_object = NEW_REPLY + 1;
+        assert_eq!(next_running_nested_ticket(&running), None);
+        assert_eq!(row(ticket).unwrap().due_at, CLOCK + 100);
+    }
+}
+
+#[test]
+fn running_selection_refuses_quarantined_entering_unready_and_unwitnessed_rows() {
+    unsafe {
+        let (_fixture, ticket, running) = running_fixture(true, false);
+        row_mut(ticket).unwrap().state = State::Quarantined;
+        assert_eq!(next_running_nested_ticket(&running), None);
+        row_mut(ticket).unwrap().state = State::Resuming;
+        row_mut(ticket).unwrap().nested_entering = true;
+        assert_eq!(next_running_nested_ticket(&running), None);
+        row_mut(ticket).unwrap().nested_entering = false;
+        row_mut(ticket).unwrap().nested_started = false;
+        SERVICE_SETTLED.store(false, Ordering::Relaxed);
+        assert_eq!(next_running_nested_ticket(&running), None);
+        SERVICE_SETTLED.store(true, Ordering::Relaxed);
+        row_mut(ticket).unwrap().nested_started = true;
+        row_mut(ticket).unwrap().nested_service.as_mut().unwrap().scheduler_mut().post_receive = false;
+        assert_eq!(next_running_nested_ticket(&running), None, "ordinary scheduler retry is not a running receive witness");
+        NOW.store(CLOCK + 100, Ordering::Relaxed);
+        assert_eq!(next_returned_ticket(), Some(ticket), "ordinary retry retains its independent selection contract");
+    }
+}
+
+#[test]
+fn running_selection_refuses_two_rows_claiming_the_same_physical_receive() {
+    unsafe {
+        let (_fixture, ticket, running) = running_fixture(true, false);
+        let original = row(ticket).unwrap();
+        let mut duplicate = continued(NEW_REPLY);
+        duplicate.scheduler_mut().post_receive = true;
+        let second = Row {
+            generation: original.generation + 1, pending: original.pending,
+            active_reply: original.active_reply, root_reply: original.root_reply,
+            state: State::Resuming, key: original.key, due_at: original.due_at,
+            nested_service: Some(duplicate), nested_ticket: original.nested_ticket,
+            nested_channel: original.nested_channel, nested_entering: false, nested_started: true,
+            post_pump: None, gui_reply_in_flight: false, gui_capture_in_flight: false,
+        };
+        (&mut *core::ptr::addr_of_mut!(ROWS)).push(Some(Slot::Active(second)));
+        assert_eq!(next_running_nested_ticket(&running), None, "two matching owners cannot authorize one receive");
+        assert!(row(ticket).unwrap().nested_service.is_some());
     }
 }
 
