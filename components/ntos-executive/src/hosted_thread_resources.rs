@@ -1,7 +1,7 @@
 //! One-shot construction/retirement receipts for hosted arbitrary-entry thread resources.
 
 use super::*;
-use crate::spawn_hosts::shared_ingress::owner::runtime::{PhysicalSource, PhysicalSourceKind};
+use crate::spawn_hosts::shared_ingress::owner::runtime::{PhysicalSource, PhysicalSourceKind, ProtocolStartFailure};
 use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
 use nt_process::native_handle::{NativeHandleCaller, NativePsHandlePublication};
 
@@ -46,7 +46,13 @@ enum Step {
     Recycle,
 }
 
+#[path = "hosted_thread_unstarted.rs"]
+mod unstarted;
+use unstarted::{defer_unstarted_abort, mark_unstarted_cancelled, unstarted_runtime, UnstartedCleanup};
+pub(crate) use unstarted::retry_unstarted_system_threads;
+
 struct Construction {
+    unstarted_cleanup: Option<UnstartedCleanup>,
     instance: usize,
     handle: u64,
     domain: HostedDomainIdentity,
@@ -102,6 +108,7 @@ pub(super) unsafe fn begin(
     owners.try_reserve(1).ok()?;
     let id = owners.len();
     owners.push(Construction {
+        unstarted_cleanup: None,
         instance,
         handle,
         domain,
@@ -340,26 +347,58 @@ pub(super) unsafe fn finish_public_handle_publication(
                 && current.dispatch.epoch() > origin_epoch)
     { return PublicHandlePublicationResult::Uncertain; }
     let (instance, handle) = (row.instance, row.handle);
+    // The binding query can refuse before the PM commit. Once the commit
+    // succeeds, even a failed Resume may have exposed a running worker.
     pending.publication_attempted = true;
-    let result = crate::service_sec_image::with_provider_process_manager(|pm| {
-        pm.validate_native_handle_caller(current.creator)?;
-        pending.publication.publish(pm)
+    let result = start_prepared_worker(selector, instance, handle, || {
+        let pending = publication_owner(selector)
+            .and_then(|row| row.pending_publication.as_mut())
+            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        crate::service_sec_image::with_provider_process_manager(|pm| {
+            pm.validate_native_handle_caller(current.creator)?;
+            pending.publication.publish(pm).map(|_| ())
+        })
     });
-    match result {
-        Ok(_) => {
-            // Copyout has committed. A lost ACK Reply can never authorize an abort.
+    let Some(row) = publication_owner(selector) else { return PublicHandlePublicationResult::Uncertain; };
+    let status = match result {
+        Some(Ok(())) => {
             row.pending_publication = None;
             PENDING_PUBLICATIONS -= 1;
-            PublicHandlePublicationResult::Published { instance, handle }
+            return PublicHandlePublicationResult::Published { instance, handle };
         }
-        Err(status) => {
-            if abort_publication(row).is_ok() {
-                PublicHandlePublicationResult::Refused { status, instance, handle }
-            } else {
-                PublicHandlePublicationResult::Uncertain
-            }
-        }
+        Some(Err(ProtocolStartFailure::NoEffect(_))) => nt_process::STATUS_INSUFFICIENT_RESOURCES,
+        Some(Err(ProtocolStartFailure::CommitRefused(status))) => status,
+        Some(Err(ProtocolStartFailure::ResumeUncertain(_))) | None =>
+            return PublicHandlePublicationResult::Uncertain,
+    };
+    if abort_publication(row).is_err() {
+        defer_unstarted_abort(row);
+        return PublicHandlePublicationResult::Uncertain;
     }
+    mark_unstarted_cancelled(row);
+    PublicHandlePublicationResult::Refused { status, instance, handle }
+}
+
+/// A lost physical identity cannot justify starting or cancelling a different worker.
+unsafe fn start_prepared_worker(
+    selector: u64, instance: usize, handle: u64,
+    commit: impl FnOnce() -> Result<(), u32>,
+) -> Option<Result<(), ProtocolStartFailure>> {
+    let id = usize::try_from(selector.checked_sub(1)?).ok()?;
+    let runtime = unstarted_runtime(id)?;
+    if runtime.instance != instance || runtime.handle != handle || !stack_live(runtime) {
+        return None;
+    }
+    let result = crate::spawn_hosts::shared_ingress::owner::runtime::start_autonomous(
+        runtime.ingress_route?, runtime.cnode, runtime.sched_context, commit,
+    );
+    match &result {
+        Ok(()) => { HOSTED_DRIVER_SYSTEM_THREAD_SPAWNS.fetch_add(1, Ordering::Relaxed); }
+        Err(failure) => crate::serial_records::print_exact_line(format_args!(
+            "[driver-thread] autonomous startup failed worker={handle} stage={failure:?}",
+        )),
+    }
+    Some(result)
 }
 
 /// Only confirmed creator transport retirement (not worker termination) may
@@ -368,19 +407,15 @@ pub(super) unsafe fn retire_confirmed_publications(route: PeerRoute, physical: P
     if PENDING_PUBLICATIONS == 0 { return; }
     let count = (&*core::ptr::addr_of!(OWNERS)).len();
     for id in 0..count {
-        let cleanup = {
-            let row = owner(id);
-            if !row.pending_publication.as_ref().is_some_and(|pending| {
-                pending.origin.route == route && pending.origin.source == physical
-            }) || abort_publication(row).is_err() {
-                continue;
-            }
-            // The final source retirement callback may not enter a new native
-            // Stop. Only resume independent semantic cleanup after shared proof.
-            row.shared_retired.then_some((row.instance, row.handle))
-        };
-        if let Some((instance, handle)) = cleanup {
-            retry_exited_hosted_system_thread_after_publication(instance, handle);
+        let row = owner(id);
+        if row.unstarted_cleanup.is_some() || !row.pending_publication.as_ref().is_some_and(|pending| {
+            !pending.publication_attempted && pending.origin.route == route && pending.origin.source == physical
+        }) { continue; }
+        // No new native Stop inside the creator's source retirement callback.
+        if abort_publication(row).is_ok() {
+            mark_unstarted_cancelled(row);
+        } else {
+            defer_unstarted_abort(row);
         }
     }
 }

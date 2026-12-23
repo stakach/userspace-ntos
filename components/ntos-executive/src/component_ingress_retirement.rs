@@ -370,18 +370,53 @@ pub(crate) unsafe fn finish_held_autonomous_retry(
     retry
 }
 
+// A staged peer has no dispatch or held continuation. Its Construction
+// owns cleanup. Only the timer signal is shared with the outer receive path.
+static UNSTARTED_WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
+static UNSTARTED_PENDING: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn request_unstarted_cleanup() {
+    UNSTARTED_WAKE.publish(0);
+    UNSTARTED_PENDING.store(true, Ordering::Release);
+}
+
+/// Exclude activation and each entered, unacknowledged retirement effect.
+/// A source tombstone may still have an independently retryable heap tail.
+pub(crate) unsafe fn unstarted_retirement_ready(route: PeerRoute, source: PhysicalSource) -> bool {
+    match source_retirement_acknowledged(route, source) {
+        Ok(true) => return true,
+        Err(_) => return false,
+        Ok(false) => {}
+    }
+    resolve(route, true) == Some(source.tcb)
+        && (&*core::ptr::addr_of!(NATIVE_PEERS)).iter().any(|peer|
+            peer.route == Some(route) && peer.physical == source)
+        && owner().installations.iter().any(|installation| installation.route() == route
+            && matches!(installation.phase(), PeerInstallationPhase::SpaceBound
+                | PeerInstallationPhase::Retiring(PeerRetirementPhase::AdmissionStopped
+                    | PeerRetirementPhase::Stopped | PeerRetirementPhase::Drained
+                    | PeerRetirementPhase::FaultCleared | PeerRetirementPhase::ChildDeleted
+                    | PeerRetirementPhase::RootDeleted)
+                | PeerInstallationPhase::Retired))
+}
+
 pub(crate) fn autonomous_retirement_next_deadline() -> Option<u64> {
     AUTONOMOUS_WAKE.next_deadline(AUTONOMOUS_PENDING.load(Ordering::Acquire))
+        .into_iter().chain(UNSTARTED_WAKE.next_deadline(UNSTARTED_PENDING.load(Ordering::Acquire))).min()
 }
 
 pub(crate) fn autonomous_retirement_due() -> bool {
-    AUTONOMOUS_WAKE.due_for_outer_with_clock(
+    UNSTARTED_WAKE.due_for_outer_with_clock(
+        UNSTARTED_PENDING.load(Ordering::Acquire), crate::monotonic_time_100ns,
+    ) || AUTONOMOUS_WAKE.due_for_outer_with_clock(
         AUTONOMOUS_PENDING.load(Ordering::Acquire), crate::monotonic_time_100ns,
     )
 }
 
 pub(crate) fn autonomous_retirement_wake_due(now: u64) -> u64 {
-    u64::from(AUTONOMOUS_WAKE.wake_due(now, AUTONOMOUS_PENDING.load(Ordering::Acquire)))
+    let cancelled = UNSTARTED_WAKE.wake_due(now, UNSTARTED_PENDING.load(Ordering::Acquire));
+    let stopped = AUTONOMOUS_WAKE.wake_due(now, AUTONOMOUS_PENDING.load(Ordering::Acquire));
+    u64::from(cancelled || stopped)
 }
 
 /// After any canonical attempt (including an existing legacy cleanup caller), remove
@@ -400,7 +435,7 @@ unsafe fn clear_ineligible_autonomous_retry(route: PeerRoute) {
     }
 }
 
-/// Root-only one exact due retry. A disallowed outer scope leaves the publication
+/// Root-only cancelled workers and one exact due dispatch retry. A disallowed outer scope leaves the publication
 /// available for its later safe boundary. Entered uncertain effects cannot replay.
 pub(crate) unsafe fn redrive_autonomous_retirements() -> usize {
     if !autonomous_retirement_due() || crate::executor::root_scheduling_witness().is_none()
@@ -411,13 +446,24 @@ pub(crate) unsafe fn redrive_autonomous_retirements() -> usize {
         || crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
     { return 0; }
     let now = crate::monotonic_time_100ns();
+    let mut completed = 0;
+    if UNSTARTED_WAKE.due_for_outer(now, UNSTARTED_PENDING.load(Ordering::Acquire)) {
+        UNSTARTED_PENDING.store(false, Ordering::Release);
+        let (count, retry) = crate::driver_launch::retry_unstarted_system_threads();
+        completed = count;
+        // Do not postpone a fresh cancellation queued inside retirement.
+        if retry && !UNSTARTED_PENDING.load(Ordering::Acquire) {
+            UNSTARTED_WAKE.publish(crate::monotonic_time_100ns().saturating_add(AUTONOMOUS_RETRY_100NS));
+            UNSTARTED_PENDING.store(true, Ordering::Release);
+        }
+    }
     let selected = (&*core::ptr::addr_of!(DRAINS)).iter().filter_map(|drain| {
         let autonomous = drain.autonomous.as_ref()?;
         let deadline = autonomous.retry_after?;
         (deadline <= now && autonomous.key.origin == AutonomousRetirementOrigin::OrdinaryRoot)
             .then_some((deadline, autonomous.key))
     }).min_by_key(|(deadline, _)| *deadline);
-    let Some((_, key)) = selected else { return 0; };
+    let Some((_, key)) = selected else { return completed; };
     let result = if retryable_autonomous_phase(key) {
         crate::driver_launch::retry_stopped_autonomous_retirement(key)
     } else { None };
@@ -429,7 +475,7 @@ pub(crate) unsafe fn redrive_autonomous_retirements() -> usize {
         autonomous.retry_after = retry.then(|| crate::monotonic_time_100ns().saturating_add(AUTONOMOUS_RETRY_100NS));
     }
     publish_autonomous_retry();
-    usize::from(result == Some(true))
+    completed + usize::from(result == Some(true))
 }
 
 /// Retire only this exact physical source. Frames, callbacks, waits and terminal ownership must
