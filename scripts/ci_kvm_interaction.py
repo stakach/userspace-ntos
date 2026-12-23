@@ -1439,6 +1439,7 @@ class InteractionRunner:
         busy_wait = False
         previous_aim = None
         measured_arrow = None
+        allow_start_gap = False
         last_off_target = None
         missing_after_off_target = 0
         initial_nulls = 0
@@ -1463,8 +1464,9 @@ class InteractionRunner:
                     self._rearm_search_edit(name)
                     return None
             hover_arrow = False
-            if (not text_edit and proof.position is None
-                    and measured_arrow is not None):
+            if (not text_edit and proof.position is None and measured_arrow is not None
+                    and (step.name != "start-menu"
+                         or (proof.footprint is None and proof.achromatic_pixels == 0))):
                 prior_name, prior_proof = measured_arrow
                 hover_proof = prove_stable_hover_arrow(
                     baseline, prior_name, name, target, prior_proof)
@@ -1492,8 +1494,19 @@ class InteractionRunner:
             if (pointing and not hover_arrow
                     and proof.footprint == HOVER_ARROW_FOOTPRINT):
                 measured_arrow = (name, proof)
-            elif not pointing:
+                allow_start_gap = (step.name == "start-menu" and not busy_wait
+                                   and corrections == 0 and proof.position == target
+                                   and proof.achromatic_pixels < CORRIDOR_ARROW_ACHROMATIC_PIXELS)
+            elif (allow_start_gap and proof.position is None and proof.footprint is None
+                  and proof.achromatic_pixels == 0):
+                # Keep only the original template through one Start repaint.
+                # The null sample still clears stability below. Hover matches
+                # must authenticate each new frame and never renew this allowance.
+                allow_start_gap = False
+            elif not pointing or (step.name == "start-menu"
+                                  and proof.footprint != HOVER_ARROW_FOOTPRINT):
                 measured_arrow = None
+                allow_start_gap = False
             stable = (pointing and (text_verified
                       or (candidate is not None
                           and candidate[1] == proof.footprint
