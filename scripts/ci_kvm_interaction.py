@@ -406,7 +406,8 @@ class InteractionRunner:
     def __init__(self, script, perform, capture, log_path, clock=time.monotonic,
                  checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None,
                  search_surface=None, search_hover=None, search_pointer_masked=None,
-                 focus_observer_ready=None, command_prompt_click_receiver=None):
+                 focus_observer_ready=None, command_prompt_click_receiver=None,
+                 start_dispatch_receiver=None):
         self.script = script
         self.perform = perform
         self.capture = capture
@@ -436,6 +437,8 @@ class InteractionRunner:
         self.hover_result_active = False
         self.pointer_masked_active = False
         self.serial_offset = serial_offset
+        self.start_dispatch_receiver = start_dispatch_receiver
+        self._start_click = None
         self.command_prompt_click_receiver = command_prompt_click_receiver
         self._command_prompt_click = None
         self._command_prompt_retry_deadline = None
@@ -582,7 +585,9 @@ class InteractionRunner:
                 self.capture(name)
                 frame_at = self.clock()
                 observed_through = (self._serial_position()
-                                    if step.name == "command-prompt" else None)
+                                    if step.name == "command-prompt" or (
+                                        step.name == "start-menu" and self._start_click is not None)
+                                    else None)
                 captured = True
                 self.last_capture = name
                 self._record({"event": "screenshot", "step": self.index + 1,
@@ -631,6 +636,9 @@ class InteractionRunner:
                             if self._rearm_lost_start(step, name, proof, completed_at):
                                 self._rearmed = False
                                 break
+                            if step.name == "start-menu" and self._start_click is not None:
+                                self._credit_start_dispatch(name, proof, frame_at, observed_through)
+                                completed_at = self.clock()
                             if self._rearm_foreground_console_search_focus(
                                     step, name, proof, completed_at):
                                 self._rearmed = False
@@ -678,6 +686,7 @@ class InteractionRunner:
     def _act(self, step):
         if step.name == "start-menu":
             self.start_attempts += 1
+            self._start_click = None
         if step.name == "command-prompt":
             self._command_prompt_click = None
         for number, action in enumerate(step.actions, 1):
@@ -698,6 +707,9 @@ class InteractionRunner:
                              "name": step.name, "action": number,
                              "kind": action[0], "argument": list(action[1]),
                              "button_sent": button_sent}
+                    if step.name == "start-menu" and self._start_click is not None:
+                        start, end, _position, _remaining = self._start_click
+                        entry.update(button_serial_start=start, button_serial_end=end)
                     if step.name == "command-prompt" and self._command_prompt_click is not None:
                         start, end, _position = self._command_prompt_click
                         entry.update(button_serial_start=start, button_serial_end=end)
@@ -1287,6 +1299,29 @@ class InteractionRunner:
                       "file": frame, "image_sha256": proof.image_sha256, "receipt": receipt})
         return True
 
+    def _credit_start_dispatch(self, frame, proof, frame_at, observed_through):
+        """Move unused aim time to visual polling once, only on measured guest delay."""
+        if (observed_through is None or proof.fatal or proof.image_name != frame
+                or not proof.image_sha256.strip() or self.clock() >= self.step_deadline):
+            return
+        start, end, position, remaining = self._start_click
+        receipt = self.start_dispatch_receiver(start, end, observed_through, position)
+        if receipt is None or self.clock() >= self.step_deadline:
+            return
+        # A dispatch is neither visual evidence nor permission to click again.
+        # Charge only time already observed when the frame was captured, excluding OCR.
+        self._start_click = None
+        delay = receipt["delay_ms"]
+        if type(delay) is not int or delay <= 0:
+            return
+        credit = min(remaining, frame_at - self.step_started_at, delay / 1000)
+        if credit > 0:
+            self.step_deadline += credit
+            self._record({"event": "start-dispatch", "step": self.index + 1,
+                          "file": frame, "image_sha256": proof.image_sha256,
+                          "observed_through": observed_through, "credit_seconds": credit,
+                          "receipt": receipt})
+
     def _rearm_lost_start(self, step, frame, proof, completed_at):
         if (step.name != "start-menu" or len(step.actions) != 1
                 or step.actions[0][0] != VERIFIED_POINTER_ACTION
@@ -1700,12 +1735,23 @@ class InteractionRunner:
                     raise RuntimeError("search focus retry pointer settled after original deadline")
                 if self._command_prompt_retry_expired(CLICK_HOLD + BUTTON_PAUSE):
                     raise RuntimeError("Command Prompt recovery exceeded original deadline")
-                track_click = (step.name == "command-prompt"
-                               and self.command_prompt_click_receiver is not None)
-                click_start = self._serial_position() if track_click else None
+                track_start = (step.name == "start-menu" and self.start_attempts == 1
+                               and self.start_dispatch_receiver is not None
+                               and step.readiness_poll_seconds is not None
+                               and len(step.actions) == 1
+                               and step.actions[0][0] == VERIFIED_POINTER_ACTION
+                               and self._command_prompt_retry_deadline is None
+                               and self._search_focus_retry_deadline is None)
+                track_prompt = (step.name == "command-prompt"
+                                and self.command_prompt_click_receiver is not None)
+                click_start = self._serial_position() if track_start or track_prompt else None
+                if track_start:
+                    remaining = BUSY_CURSOR_SETTLE_SECONDS - (self.clock() - aim_started_at)
                 self.perform(held_click_batches())
                 click_end = self._serial_position() if click_start is not None else None
-                if click_end is not None:
+                if track_start and click_end is not None and remaining > 0:
+                    self._start_click = (click_start, click_end, proof.position, remaining)
+                if track_prompt and click_end is not None:
                     self._command_prompt_click = (click_start, click_end, proof.position)
                 if step.name == "command-prompt":
                     # A newly proved target click owns its own visual result wait.
