@@ -1,6 +1,9 @@
 //! Exercise the actual hosted PsCreateSystemThread caller, owned receive branch,
 //! publication call and canonical object publication. Physical spawn/IPC and
 //! the PM adapter are deterministic sinks; a separate real PM test checks grant storage.
+#[path = "support/system_thread_attributes.rs"]
+mod system_thread_attributes;
+
 use std::process::Command;
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
@@ -50,7 +53,7 @@ fn actual_hosted_system_thread_path_preserves_requested_access() {
     let mut fixture = format!("{granularity}\nmod nt_component_suspension {{ {} }}\nmod nt_hosted_runtime {{ {OBJECT} }}\nmod nt_ntdll_layout {{\n#[repr(C)]\n#[derive(Copy, Clone, Debug, Default)]\n{}\n#[repr(C)]\n{}\n}}\n{kernel_flag}\n{kernel_tag}\n{}",
         MESSAGE.split("\n#[cfg(test)]").next().unwrap(), item(LAYOUT, "pub struct ObjectAttributes {"),
         item(LAYOUT, "pub struct ClientId {"),
-        SUPPORT.replace("/* client-id codec */", item(NATIVE_HANDLE, "pub fn system_thread_client_id_word(")));
+        SUPPORT.replace("/* attributes */", &system_thread_attributes::policy()).replace("/* client-id codec */", item(NATIVE_HANDLE, "pub fn system_thread_client_id_word(")));
     fixture.push_str("\nmod hosted_thread_resources { use super::*;\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n");
     fixture.push_str(item(RESOURCES, "pub(super) struct SystemThreadHandlePublicationOrigin"));
     fixture.push('\n');
@@ -178,7 +181,8 @@ mod nt_process {
     pub mod native_handle {
         use super::super::*;
         /* client-id codec */
-        pub use super::super::{KERNEL_HANDLE_TAG, OBJ_KERNEL_HANDLE};
+        pub use super::super::KERNEL_HANDLE_TAG;
+        /* attributes */
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct NativeHandleCaller(pub u32);
         impl NativeHandleCaller { pub fn effective_process(self) -> u32 { self.0 } }
@@ -323,23 +327,23 @@ impl Pm {
         assert_eq!(caller.effective_process(),CREATOR); Ok(())
     }
     // The real caller/mode/scope policy is independently exercised against ProcessManager.
-    // This adapter accepts both supported values and preserves the exact admitted flags.
+    // Exercise the shared attribute decoder on the stored wire value.
     fn validate_native_system_thread_handle_scope(&self,caller:NativeHandleCaller,attributes:u64)->Result<u32,u32> {
         self.validate_native_handle_caller(caller)?;
-        if attributes==0 || attributes==u64::from(OBJ_KERNEL_HANDLE) { Ok(attributes as u32) }
-        else { Err(STATUS_INVALID_PARAMETER as u32) }
+        nt_process::native_handle::system_thread_handle_attributes(
+            u32::try_from(attributes).map_err(|_|STATUS_INVALID_PARAMETER as u32)?)
     }
     fn thread_kernel_object(&self, tid:u32) -> Option<u64> { (tid==WORKER_TID).then_some(BODY) }
     fn prepare_authorized_native_thread_handle(&mut self,caller:NativeHandleCaller,
         reference:&NativeThreadProcessReference,access:u32,attributes:u32)->Result<NativePsHandlePublication,u32> {
         assert_eq!(caller.effective_process(),CREATOR);
         assert_eq!(reference.thread_body(),Some(BODY));
-        assert!(attributes==0 || attributes==OBJ_KERNEL_HANDLE);
+        assert_eq!(attributes & !(OBJ_KERNEL_HANDLE | 2),0);
         unsafe {
             assert!(PM_ACCESS.is_none() && PM_ATTRIBUTES.is_none() && !PM_VISIBLE);
             PM_ACCESS=Some(access); PM_ATTRIBUTES=Some(attributes);
         }
-        let value=u64::from(PUBLIC) | if attributes==OBJ_KERNEL_HANDLE { KERNEL_HANDLE_TAG } else { 0 };
+        let value=u64::from(PUBLIC) | if attributes & OBJ_KERNEL_HANDLE != 0 { KERNEL_HANDLE_TAG } else { 0 };
         Ok(NativePsHandlePublication{bound:true,value})
     }
 }

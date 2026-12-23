@@ -1,6 +1,9 @@
 //! A PsCreateSystemThread success must follow actual caller output publication.
 //! Exercise the native wrapper through an explicit transport sink, without
 //! pretending to perform native startup or a physical Reply.
+#[path = "support/system_thread_attributes.rs"]
+mod system_thread_attributes;
+
 use std::process::Command;
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const SHARED: &str = include_str!("../../../components/ntos-executive/src/component_shared_pump.rs");
@@ -23,7 +26,7 @@ fn actual_system_thread_output_needs_exact_known_publication_ack() {
         "{granularity}\nmod nt_ntdll_layout {{\n#[repr(C)]\n#[derive(Copy, Clone, Debug, Default)]\n{}\n#[repr(C)]\n{}\n}}\n{}",
         item(LAYOUT, "pub struct ObjectAttributes {"),
         item(LAYOUT, "pub struct ClientId {"),
-        SUPPORT.replace("/* client-id codec */", item(native, "pub fn system_thread_client_id_word(")),
+        SUPPORT.replace("/* attributes */", &system_thread_attributes::policy()).replace("/* client-id codec */", item(native, "pub fn system_thread_client_id_word(")),
     );
     fixture.push_str(DRIVER.lines().find(|line|
         line.starts_with("pub const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL:"))
@@ -234,7 +237,7 @@ use std::ptr::{read_unaligned, write_unaligned};
 use nt_ntdll_layout::ObjectAttributes;
 mod nt_process { pub mod native_handle {
     /* client-id codec */
-    pub const OBJ_KERNEL_HANDLE:u32=0x200;
+    /* attributes */
     pub const KERNEL_HANDLE_TAG:u64=0xffff_ffff_8000_0000;
 } }
 const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL:u64=0x772;

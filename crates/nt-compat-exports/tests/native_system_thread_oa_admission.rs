@@ -2,6 +2,9 @@
 //! policy. The physical Call is already admitted by the transport; the sink
 //! models only its captured caller and System process identity. The actual
 //! PM scope helper (once implemented) is extracted alongside the admission.
+#[path = "support/system_thread_attributes.rs"]
+mod system_thread_attributes;
+
 use std::process::Command;
 
 const DRIVER: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
@@ -26,7 +29,8 @@ fn actual_create_admission_requires_explicit_kernel_scope_outside_system() {
         let end = rest.find("\n    }").expect("real PM method") + 6;
         policy.push_str(&rest[..end]);
     }
-    let fixture = format!("{SUPPORT}\nmod native_policy {{ use super::*; const STATUS_INVALID_PARAMETER:u32=super::STATUS_INVALID_PARAMETER as u32; const STATUS_INVALID_HANDLE:u32=super::STATUS_INVALID_HANDLE as u32; impl Pm {{ {policy} }} }}\nfn admit(creator:NativeHandleCaller,start_routine:u64,object_attributes:u64,process_handle:u64,client_id:u64)->(i32,u64,u64,u64) {{\nlet instance=1usize; let inst=(); let request=1u64;\n{admission}\n(STATUS_SUCCESS,0,0,0)\n}}\n{CASES}");
+    let flags = system_thread_attributes::policy();
+    let fixture = format!("{SUPPORT}\nmod native_policy {{ use super::*; {flags} const STATUS_INVALID_HANDLE:u32=super::STATUS_INVALID_HANDLE as u32; impl Pm {{ {policy} }} }}\nfn admit(creator:NativeHandleCaller,start_routine:u64,object_attributes:u64,process_handle:u64,client_id:u64)->(i32,u64,u64,u64) {{\nlet instance=1usize; let inst=(); let request=1u64;\n{admission}\n(STATUS_SUCCESS,0,0,0)\n}}\n{CASES}");
     let directory = std::env::temp_dir().join(format!("ntos-system-thread-oa-admission-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let source = directory.join("fixture.rs");
