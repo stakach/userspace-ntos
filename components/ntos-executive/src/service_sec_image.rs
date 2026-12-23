@@ -7274,8 +7274,10 @@ pub(crate) unsafe fn service_admit_section_alias(
     pi: u64,
     page: u64,
     write: bool,
-    generation: Option<u64>,
+    provider_client_generation: Option<u64>,
 ) -> Result<Option<u64>, u32> {
+    use nt_address_space::copy::PrepareMode;
+
     hosted_thread_memory_access(pi, page, 0x1000)?;
     if !process_committed_mapping_basic_information(pi, page)
         .is_some_and(|info| info.type_ == nt_address_space::MEM_MAPPED)
@@ -7286,10 +7288,18 @@ pub(crate) unsafe fn service_admit_section_alias(
     if pointer.is_null() { return Err(0xC000_00A3); } // STATUS_DEVICE_NOT_READY
     let pi = usize::try_from(pi).map_err(|_| nt_fs::STATUS_INVALID_HANDLE)?;
     let handler = &mut *pointer;
-    if generation.is_some_and(|generation| generation == 0 || handler.hosted_process_generation(pi) != Some(generation)) {
-        return Err(nt_fs::STATUS_INVALID_HANDLE);
-    }
-    handler.prepare_mapped_section_alias(pi, page, write).map(Some)
+    let mode = match provider_client_generation {
+        Some(generation) => {
+            if generation == 0 || handler.hosted_process_generation(pi) != Some(generation) {
+                return Err(nt_fs::STATUS_INVALID_HANDLE);
+            }
+            // Win32k already entered the provider. Its fault cannot consume a client
+            // guard or nominate a page-in that would replay the outer syscall.
+            PrepareMode::Inspect
+        }
+        None => PrepareMode::Capture,
+    };
+    handler.prepare_mapped_section_alias(pi, page, write, mode).map(Some)
 }
 
 #[inline]

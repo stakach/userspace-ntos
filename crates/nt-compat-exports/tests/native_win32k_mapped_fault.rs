@@ -15,6 +15,11 @@ fn win32k_mapped_section_faults_require_the_client_alias() {
         .trim_end_matches("#[inline(never)]");
     assert!(router.contains("unsafe fn pump_service_win32k_foreign_fault("));
 
+    let attach = include_str!("../../../components/ntos-executive/src/win32k_attach.rs");
+    let hint_start = attach.find("pub(crate) unsafe fn client_page_is_mapped_section(").unwrap();
+    let hint_end = hint_start + attach[hint_start..].find("\n}").unwrap() + 2;
+    let ports = PORTS.replace("/* MAPPED_HINT */", &attach[hint_start..hint_end]);
+
     let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
     let begin = service
         .find("pub(crate) unsafe fn service_admit_section_alias(")
@@ -36,7 +41,7 @@ fn win32k_mapped_section_faults_require_the_client_alias() {
     std::fs::create_dir_all(&dir).unwrap();
     let input = dir.join("router.rs");
     let binary = dir.join("router-tests");
-    std::fs::write(&input, format!("{PORTS}\n{router}\n{CASES}\n{admission}")).unwrap();
+    std::fs::write(&input, format!("{ports}\n{router}\n{CASES}\n{admission}")).unwrap();
     let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .args(["--edition=2021", "--test", "-Awarnings"])
         .arg(&input)
@@ -71,6 +76,8 @@ const DEBUG_TRACE: bool = false;
 const W32_FAULT_LOG_LIMIT: u64 = 4;
 fn print_str(_: &[u8]) {}
 fn print_hex(_: u32) {}
+fn print_hex_u64(_: u64) {}
+mod nt_memory_manager { pub const STATUS_NOT_MAPPED_VIEW: u32 = 0xc0000019; }
 fn print_u64(_: u64) {}
 
 struct PumpChannel {
@@ -122,6 +129,7 @@ fn process_committed_mapping_basic_information(
 
 mod win32k_glue {
     use super::*;
+    /* MAPPED_HINT */
     pub fn win32k_dispatch_backtrace() {}
     pub fn map_csrss_page_into_win32k(
         page: u64, pi: u64, generation: u64, pml4: u64, write: bool,
@@ -265,9 +273,14 @@ mod service {
         let mut owner = ExecNtHandler {deferred: Some(0x123000), guard:false};
         SERVICE_DELAY_DRAIN_HANDLER.store(&mut owner as *mut _ as usize, Ordering::Release);
         let request = |generation| unsafe { service_admit_section_alias(CH.client_pi, page, false, generation) };
+        assert_eq!(request(Some(0)), Err(0xc0000008));
+        assert_eq!(request(Some(CH.client_generation + 1)), Err(0xc0000008));
+        assert_eq!(owner.deferred, Some(0x123000));
         assert_eq!(request(Some(CH.client_generation)), Err(0xc0000006));
         assert_eq!(owner.deferred, Some(0x123000));
         owner.guard = true;
+        assert_eq!(request(Some(CH.client_generation + 1)), Err(0xc0000008));
+        assert!(owner.guard);
         assert_eq!(request(Some(CH.client_generation)), Err(0x80000001));
         assert!(owner.guard);
         assert_eq!(request(None), Err(0x80000001));
