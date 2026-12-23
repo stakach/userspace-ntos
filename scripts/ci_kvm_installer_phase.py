@@ -12,7 +12,9 @@ _BIRTH_PID = re.compile(r"\[pm-dynamic\] allocated hosted process .*?\bpid=(\d+)
 _ASSIGN_PREFIX_TEXT = r"\[pnp-install-batch\] child-pid/gen/file/ordinal/total=(\d+)/(\d+)/"
 _ASSIGN_PREFIX = re.compile(_ASSIGN_PREFIX_TEXT)
 _ASSIGN = re.compile(_ASSIGN_PREFIX_TEXT + r"(0[xX][0-9a-fA-F]+|\d+)/(\d+)/(\d+)\b")
-_ATTACH = re.compile(r"\[pnp-install-child\] child-pid/gen/owner-pid/gen/client-file/server-file=(\d+)/(\d+)/(\d+)/(\d+)/")
+_ATTACH_PREFIX_TEXT = r"\[pnp-install-child\] child-pid/gen/owner-pid/gen/client-file/server-file=(\d+)/(\d+)/"
+_ATTACH_PREFIX = re.compile(_ATTACH_PREFIX_TEXT)
+_ATTACH = re.compile(_ATTACH_PREFIX_TEXT + r"(\d+)/(\d+)/")
 _ENUM = re.compile(r"\[pnp-install-enum-open\] child-pid/gen/server-file/ordinal/status=(\d+)/(\d+)/[^/]+/(\d+)/(\S+)")
 _TERMINAL = re.compile(r"\[pnp-install-batch\] child-terminal pid/gen/server-file/client-file/status=(\d+)/(\d+)/")
 _TERMINAL_PID = re.compile(r"\[pnp-install-batch\] child-terminal pid/gen/server-file/client-file/status=(\d+)/")
@@ -94,14 +96,17 @@ def _runtime_receipt(line):
 
 
 def _valid_lifetime(row):
-    return row["terminal_100ns"] is not None and not any(
-        reason in row["invalid"] for reason in _INVALID_LIFETIME)
+    return (row["pid"] > 0 and row["generation"] > 0 and row["birth_100ns"] > 0
+            and row["terminal_100ns"] is not None
+            and not any(reason in row["invalid"] for reason in _INVALID_LIFETIME))
 
 
 def _could_own_runtime_tick(row, tick):
     # An uncertain lifetime is a potential competing owner, not evidence in favor
-    # of the only complete row. A duplicate birth leaves even its lower bound unknown.
-    if "duplicate-birth" not in row["invalid"] and tick < row["birth_100ns"]:
+    # of the only complete row. A duplicate birth makes both bounds uncertain.
+    if "duplicate-birth" in row["invalid"]:
+        return True
+    if tick < row["birth_100ns"]:
         return False
     return (row["terminal_100ns"] is None or "duplicate-terminal" in row["invalid"]
             or tick <= row["terminal_100ns"])
@@ -154,7 +159,8 @@ def _complete_runtime_load(records, errors, ordinal):
         errors.add("clock-duration-mismatch")
     for previous, receipt in zip(records, records[1:-1]):
         duration = receipt["payload"][1]
-        if duration is not None and duration > (receipt["tick"] - previous["tick"]) // _TICKS_PER_MS:
+        raw_ms = (receipt["tick"] - previous["tick"]) // _TICKS_PER_MS
+        if duration is not None and duration > min(durations[-1], raw_ms):
             errors.add("clock-duration-mismatch")
     if errors:
         return None, errors
@@ -168,7 +174,7 @@ def _complete_runtime_load(records, errors, ordinal):
 
 
 def _attribute_runtime_loads(records, unidentified, by_pid, rows, batches,
-                             uncertain_lifetimes, truncated):
+                             uncertain_lifetimes, uncertain_assignments, truncated):
     groups = {}
     pending_unknown = {}
     ambiguous_ticks = {}
@@ -201,6 +207,8 @@ def _attribute_runtime_loads(records, unidentified, by_pid, rows, batches,
         if pid in uncertain_lifetimes:
             unattributed.add((pid, ordinal))
             errors.add("uncertain-lifetime")
+        if (pid, generation) in uncertain_assignments:
+            errors.add("uncertain-installer-identity")
         if unidentified:
             errors.add("unidentified-record")
         if truncated:
@@ -230,8 +238,9 @@ def parse_installer_phases(lines, max_rows=512):
     runtime_records = []
     runtime_overflow = 0
     runtime_unidentified = 0
-    birth_overflow = False
+    runtime_identity_overflow = False
     uncertain_lifetimes = set()
+    uncertain_assignments = set()
     overflow = 0
     for line in lines:
         if "[ldr-runtime]" in line:
@@ -258,19 +267,19 @@ def parse_installer_phases(lines, max_rows=512):
             partial_lifetime = _TERMINAL_PID.search(line)
         if uncertain:
             if partial_lifetime is None:
-                birth_overflow = True
+                runtime_identity_overflow = True
             else:
                 unknown_pid = int(partial_lifetime.group(1))
                 if len(uncertain_lifetimes) < max_rows or unknown_pid in uncertain_lifetimes:
                     uncertain_lifetimes.add(unknown_pid)
                 else:
-                    birth_overflow = True
+                    runtime_identity_overflow = True
         if birth and tick is not None:
             key = (int(birth.group(1)), int(birth.group(2)))
             if key not in rows:
                 if len(rows) == max_rows:
                     overflow += 1
-                    birth_overflow = True
+                    runtime_identity_overflow = True
                     continue
                 rows[key] = {
                     "pid": key[0], "generation": key[1], "birth_100ns": tick,
@@ -286,6 +295,16 @@ def parse_installer_phases(lines, max_rows=512):
                 rows[key]["invalid"].append("duplicate-birth")
             continue
         assignment_prefix = _ASSIGN_PREFIX.search(line)
+        attach_prefix = _ATTACH_PREFIX.search(line)
+        # A malformed or untimed identity receipt can conflict with a later valid
+        # assignment. Keep its exact child identity without changing the legacy ledger.
+        for prefix, pattern in ((assignment_prefix, _ASSIGN), (attach_prefix, _ATTACH)):
+            if prefix is not None and (not tick or pattern.search(line) is None):
+                key = (int(prefix.group(1)), int(prefix.group(2)))
+                if len(uncertain_assignments) < max_rows or key in uncertain_assignments:
+                    uncertain_assignments.add(key)
+                else:
+                    runtime_identity_overflow = True
         if assignment_prefix is not None and _ASSIGN.search(line) is None:
             key = (int(assignment_prefix.group(1)), int(assignment_prefix.group(2)))
             row = rows.get(key)
@@ -442,7 +461,8 @@ def parse_installer_phases(lines, max_rows=512):
         row["loader_to_enum_ms"] = _duration_ms(row["loader_end_100ns"], row["enum_open_100ns"])
         row["enum_to_terminal_ms"] = _duration_ms(row["enum_open_100ns"], row["terminal_100ns"])
     runtime_unattributed = _attribute_runtime_loads(runtime_records, runtime_unidentified,
-        by_pid, rows, batches, uncertain_lifetimes, birth_overflow or runtime_overflow != 0)
+        by_pid, rows, batches, uncertain_lifetimes, uncertain_assignments,
+        runtime_identity_overflow or runtime_overflow != 0)
     return {"rows": sorted(rows.values(), key=lambda row: (row["birth_100ns"], row["pid"])),
             "overflow": overflow, "runtime_loader_overflow": runtime_overflow,
             "runtime_loader_unattributed": runtime_unattributed}
