@@ -25,8 +25,8 @@ fn fixture_source() -> String {
         "unsafe fn validate_packet_range(");
     let try_allocate = between(ROOT, "pub(crate) unsafe fn try_allocate_root_provider_pool_allocation(",
         "/// Only `Ok` consumes the caller's owned receipt");
-    let allocate_file_body = between(FILE, "unsafe fn try_allocate_file_body(id: u64)",
-        "/// Retire exact receipts before returning the native allocation");
+    let allocate_file_body = format!("{}\n}}", between(FILE,
+        "unsafe fn try_allocate_file_body(id: u64)", "\n}\n"));
     let shared_pool = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../nt-kernel-exec/src/provider_pool.rs");
     let hosted_lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))

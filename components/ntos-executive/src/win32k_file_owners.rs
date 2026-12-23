@@ -232,7 +232,7 @@ unsafe fn wait_identity_for_row(id: u64, allow_wait_lease: bool) -> Result<Hoste
     }
     let identity = row.identity.ok_or(STATUS_INVALID_HANDLE)?;
     let projection = row.projection.as_ref().ok_or(STATUS_INVALID_HANDLE)?;
-    if (projection.pointer_reference_count() == 0
+    if ((row.phase == Phase::Uncertain || projection.pointer_reference_count() == 0)
         && !(allow_wait_lease && wait_leases().has_lease(id, identity)))
         || io_manager_mut()
             .hosted_file_identity_at(identity.domain(), identity.file_id(), identity.address())
@@ -248,7 +248,8 @@ unsafe fn wait_identity_for_row(id: u64, allow_wait_lease: bool) -> Result<Hoste
 /// admission and selection never trust this field as authority.
 pub(crate) unsafe fn sync_event_signal(file_id: u64, signaled: bool) {
     for row in rows().iter() {
-        if row.address != 0
+        if row.phase != Phase::Uncertain
+            && row.address != 0
             && row.identity.is_some_and(|identity| identity.file_id().raw() == file_id)
             && row.projection.is_some()
         {
@@ -544,7 +545,7 @@ pub(crate) unsafe fn rollback_adopted_reference(id: u64) -> Result<(), i32> {
 pub(crate) unsafe fn reference_pointer(domain: HostedDomainIdentity, address: u64) -> Result<u64, i32> {
     let id = id_for_address(address).ok_or(STATUS_INVALID_HANDLE)?;
     let row = row(id).ok_or(STATUS_INVALID_HANDLE)?;
-    if row.phase == Phase::Building {
+    if matches!(row.phase, Phase::Building | Phase::Uncertain) {
         return Err(STATUS_INVALID_HANDLE);
     }
     let identity = row.identity.ok_or(STATUS_INVALID_HANDLE)?;
@@ -579,7 +580,7 @@ pub(crate) unsafe fn try_related_device_address(
     use win32k_device_consumer::ProjectionError;
     let id = id_for_address(address).ok_or(ProjectionError::Status(STATUS_INVALID_HANDLE))?;
     let row = row(id).ok_or(ProjectionError::Status(STATUS_INVALID_HANDLE))?;
-    if row.phase == Phase::Building {
+    if matches!(row.phase, Phase::Building | Phase::Uncertain) {
         return Err(ProjectionError::Status(STATUS_INVALID_HANDLE));
     }
     let projection = row.projection.as_ref().ok_or(ProjectionError::Status(STATUS_INVALID_HANDLE))?;
