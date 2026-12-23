@@ -31,6 +31,16 @@ pub const FILE_IO_COMPLETION_NOTIFICATION_VALID_FLAGS: u32 = FILE_SKIP_COMPLETIO
     | FILE_SKIP_SET_EVENT_ON_HANDLE
     | FILE_SKIP_SET_USER_EVENT_ON_FAST_IO;
 
+/// FileIoCompletionNotificationInformation SET requires asynchronous I/O even
+/// for zero or unknown flags. Native callers check before acquiring I/O or
+/// committing a status block. Querying the same File remains valid.
+pub fn validate_notification_mode_set(synchronous: bool) -> Result<(), u32> {
+    if synchronous {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok(())
+}
+
 /// FILE_OBJECT I/O mode derived from the mutually-exclusive synchronous create options. Alertable
 /// and non-alertable synchronous Files share the same serialization lock but differ when a waiter
 /// is interrupted by a user APC.
@@ -479,9 +489,7 @@ impl<const FILES: usize> FileCompletionTable<FILES> {
         flags: u32,
     ) -> Result<u32, u32> {
         let entry = self.entry_mut(file_id).ok_or(STATUS_INVALID_HANDLE)?;
-        if entry.io_mode.is_synchronous() && flags != 0 {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
+        validate_notification_mode_set(entry.io_mode.is_synchronous())?;
         entry.notification_modes |= flags & FILE_IO_COMPLETION_NOTIFICATION_VALID_FLAGS;
         Ok(entry.notification_modes)
     }
