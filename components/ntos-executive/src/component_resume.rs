@@ -947,6 +947,37 @@ fn report_retained(status: u32) {
     }
 }
 
+/// The idle-receive gate must give an exact retained maintenance receive its own
+/// running lane even if its ordinary retry is deferred. The gate measures physical
+/// progress; returning true here only means the selected owner was attempted.
+pub(super) unsafe fn redrive_exact_running_root_maintenance(
+    handler: *mut ExecNtHandler,
+    running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
+) -> bool {
+    let parked = super::parked_turn_snapshot();
+    if !runtime_ready(handler)
+        || is_running()
+        || parked.add_device_exclusive
+        || parked.queued_callback_exclusive
+        || crate::driver_launch::unsettled_queued_callback()
+        || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+    {
+        return false;
+    }
+    let Some(ticket) = root_maintenance_owner::next_running_nested_ticket(running) else {
+        return false;
+    };
+    let _message = crate::ipc_message::SavedMessageBuffer::capture();
+    let _durable = allocator::enter_durable();
+    match run_root_maintenance(handler, ticket) {
+        RootMaintenanceResumeOutcome::Terminal => { let _ = drain_terminals(handler); }
+        RootMaintenanceResumeOutcome::Parked | RootMaintenanceResumeOutcome::DeferredRetry => {}
+        RootMaintenanceResumeOutcome::RetainedFailure =>
+            report_retained(nt_process::STATUS_UNSUCCESSFUL),
+    }
+    true
+}
+
 /// The service-loop owner passes an address, never a borrowed helper parameter. All handler,
 /// process, lane and activation borrows below are local to memory operations or terminal delivery;
 /// none survives the selected driver pump. Received message registers survive the entire pass.

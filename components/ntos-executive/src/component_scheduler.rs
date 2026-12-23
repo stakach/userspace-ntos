@@ -716,6 +716,21 @@ impl HostedPumpRestore {
         Some((channel, nested))
     }
 
+    /// A root-page receive that has already returned may be the running lane's only driver.
+    /// This proves the same typed retry admitted by resume_scheduler_yield_with_page.
+    pub(crate) unsafe fn root_nested_running_receive_channel(
+        &self,
+        route: nt_component_suspension::peer_registry::PeerRoute,
+        dispatch: nt_component_suspension::LaneDispatchIdentity,
+    ) -> Option<crate::spawn_hosts::PumpChannel> {
+        let Self::SchedulerYieldRetained(pending) = self else { return None; };
+        if (pending.origin != SchedulerYieldOrigin::PostReceive && !pending.waiting_for_page)
+            || pending.service_epoch.is_some()
+        { return None; }
+        let (channel, restore) = self.root_nested_receive_channel(route, dispatch)?;
+        restore.is_none().then_some(channel)
+    }
+
     /// The exact still-Parked service wait whose saved receive this continuation owns.
     /// This is a selector only: its owning row and the retained service owner must each
     /// authenticate the same wait again before any Reply.
@@ -1309,6 +1324,9 @@ unsafe fn drive_scheduler_receive_once(
 ) -> SchedulerReceiveIteration {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     let (startup_ordinal, class_startup_ordinal) = entered.ordinals;
+    let root_dispatch = if root_page.is_some() {
+        entered.route.and_then(|route| runtime::dispatch(route).ok())
+    } else { None };
     let channel = &mut entered.channel;
     let result = &mut entered.result;
     let step = &mut entered.step;
@@ -1335,6 +1353,16 @@ unsafe fn drive_scheduler_receive_once(
         if !step.may_receive() {
             // The lane is held or was never serviced: receiving on it would block the root.
             let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
+            // A root-page pump entered this service behind its own authenticated receive.
+            // A refused park did not consume that receive's running-lane authority.
+            let origin = if root_dispatch.is_some() && dispatch == root_dispatch
+                && *step == SchedulerYieldStep::Service && result.reply_cap != 0
+                && channel.reply_cap == result.reply_cap
+                && entered.route.is_some_and(|route|
+                    runtime::channel_route(channel).ok() == Some(Some(route))
+                        && runtime::current_reply(route).ok() == Some(result.reply_cap))
+            { SchedulerYieldOrigin::PostReceive }
+            else { SchedulerYieldOrigin::ServiceRefused };
             return SchedulerReceiveIteration::Retained(PendingSchedulerYield {
                 entered: EnteredPump {
                     channel: *channel, route: entered.route, caller: entered.caller,
@@ -1342,7 +1370,7 @@ unsafe fn drive_scheduler_receive_once(
                     resume: ReceiveResume::SchedulerService, ordinals: entered.ordinals,
                 },
                 dispatch,
-                origin: SchedulerYieldOrigin::ServiceRefused,
+                origin,
                 waiting_for_projection: false,
                 waiting_for_page: false,
                 service_epoch: None,
@@ -1352,9 +1380,6 @@ unsafe fn drive_scheduler_receive_once(
         trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 3, Some(result));
     }
     *step = SchedulerYieldStep::Service;
-    let root_dispatch = if root_page.is_some() {
-        entered.route.and_then(|route| runtime::dispatch(route).ok())
-    } else { None };
     // Root maintenance's win32k page remains parked while scheduler work runs. Reacquire it
     // only for the physical handoff/receive; that handoff may execute the provider.
     let page_scope = if let Some(page) = root_page.as_deref_mut() {

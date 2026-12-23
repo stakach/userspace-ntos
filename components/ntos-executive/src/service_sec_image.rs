@@ -16205,6 +16205,14 @@ unsafe fn running_lane_gate(
                     current.lane == running.lane && current.route == running.route
                         && current.dispatch == running.dispatch);
                 if let Some(current) = current.as_ref() {
+                    let parked = parked_turn_snapshot();
+                    if !parked.add_device_exclusive && !parked.queued_callback_exclusive
+                        && component_resume::redrive_exact_running_root_maintenance(handler, current)
+                    {
+                        // This owner holds the next receive. The gate itself checks that
+                        // the attempted continuation actually receives or stops the lane.
+                        return ControlFlow::Continue(());
+                    }
                     if let Some(route) = current.route {
                         if let Some(candidates) =
                             crate::driver_launch::running_start_parent_candidates(current)

@@ -27,7 +27,7 @@ fn body<'a>(source: &'a str, marker: &str) -> &'a str {
 
 #[test]
 fn native_nested_result_rebases_retained_root_reply_before_selection() {
-    let mut actual = [
+    let actual = [
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub(crate) struct RootMaintenanceTicket",
         "#[derive(Clone, Copy, Eq, PartialEq)]\nenum State",
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub(crate) enum RootMaintenanceTransferKind",
@@ -36,17 +36,8 @@ fn native_nested_result_rebases_retained_root_reply_before_selection() {
         "#[derive(Clone, Copy)]\nstruct PostPump",
         "enum Slot {", "fn row_matches(", "unsafe fn row(ticket:", "unsafe fn row_mut(ticket:",
         "pub(crate) unsafe fn return_nested(", "pub(crate) unsafe fn next_returned_ticket(",
+        "pub(crate) unsafe fn next_running_nested_ticket(",
     ].map(|marker| body(OWNER, marker)).join("\n");
-    let selector = "pub(crate) unsafe fn next_running_nested_ticket(";
-    actual.push('\n');
-    if OWNER.contains(selector) {
-        actual.push_str(body(OWNER, selector));
-    } else {
-        // RED: before a dedicated physical-owner selector exists, execute the
-        // production ordinary selector. It observes the deadline and refuses
-        // even the one authenticated owner of an already-running receive.
-        actual.push_str("unsafe fn next_running_nested_ticket(_: &spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot) -> Option<RootMaintenanceTicket> { next_returned_ticket() }");
-    }
     let source = format!("{SUPPORT}\nmod owner {{ use super::*; {actual}\n{ROW}\n{CASES} }}");
     let directory = std::env::temp_dir().join(format!("ntos-root-maintenance-nested-reply-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -306,6 +297,8 @@ struct Row {
     key: Option<SuspensionKey>,
     due_at: u64,
     nested_service: Option<driver_launch::HostedPumpRestore>,
+    nested_refused: Option<driver_launch::HostedPumpRestore>,
+    refused_return: Option<()>,
     nested_ticket: Option<u64>,
     nested_channel: Option<Channel>,
     nested_entering: bool,
@@ -361,7 +354,8 @@ impl Fixture {
             pending: Pending { yielded: Yielded { route: ROUTE, dispatch: DISPATCH, reply: ORIGIN, owner: OWNER },
                 snapshot: Snapshot { pump: Pump { reply_cap: ORIGIN }, channel: channel(ORIGIN) } },
             active_reply: OLD_REPLY, root_reply: ROOT_REPLY, state: State::Resuming,
-            key: Some(KEY), due_at: 0, nested_service: None, nested_ticket: Some(SERVICE_TICKET),
+            key: Some(KEY), due_at: 0, nested_service: None, nested_refused: None,
+            refused_return: None, nested_ticket: Some(SERVICE_TICKET),
             nested_channel: Some(channel(OLD_REPLY)), nested_entering: true, nested_started: true,
             post_pump: None, gui_reply_in_flight: false, gui_capture_in_flight: false,
         })));
@@ -506,7 +500,8 @@ fn running_selection_refuses_two_rows_claiming_the_same_physical_receive() {
             generation: original.generation + 1, pending: original.pending,
             active_reply: original.active_reply, root_reply: original.root_reply,
             state: State::Resuming, key: original.key, due_at: original.due_at,
-            nested_service: Some(duplicate), nested_ticket: original.nested_ticket,
+            nested_service: Some(duplicate), nested_refused: None, refused_return: None,
+            nested_ticket: original.nested_ticket,
             nested_channel: original.nested_channel, nested_entering: false, nested_started: true,
             post_pump: None, gui_reply_in_flight: false, gui_capture_in_flight: false,
         };
