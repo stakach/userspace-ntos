@@ -412,17 +412,17 @@ fn anonymous_oa_transports_flags_and_preserves_exact_copyout_ack(){
     // Use the actual x64 structure and real wrapper. The transport owns only
     // scalar flags; a local native driver address must never enter the broker.
     assert_eq!(core::mem::size_of::<ObjectAttributes>(),0x30);
-    for flags in [0, OBJ_KERNEL_HANDLE] {
+    for flags in [0, OBJ_KERNEL_HANDLE, OBJ_INHERIT, 0x40, 0x42, 0x202, 0x240, 0x242] {
         let oa=anonymous_oa(flags);
         let mut output=0;
-        let value=if flags==OBJ_KERNEL_HANDLE { 0xffff_ffff_8000_0044 } else { VALUE };
+        let value=if flags & OBJ_KERNEL_HANDLE != 0 { 0xffff_ffff_8000_0044 } else { VALUE };
         let first=(4,0,value,SELECTOR,ORIGIN_EPOCH);
         assert_eq!(run_attributes(&mut output,&oa as *const _ as u64,first,PUBLISHED).unwrap(),STATUS_SUCCESS);
         assert_eq!(output,value);
         let wire=calls();
         assert_eq!(wire.len(),2);
         assert_eq!(wire[0].info,(FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL<<12)|6);
-        assert_eq!(wire[0].words,[0x1000,0x2000,u64::from(flags),0,0,0x40]);
+        assert_eq!(wire[0].words,[0x1000,0x2000,u64::from(flags & !0x40),0,0,0x40]);
         assert_eq!(wire[0].output_at_entry,0);
         assert_eq!(wire[1].info,(FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL<<12)|4);
         assert_eq!(wire[1].words,[value,SELECTOR,ORIGIN_EPOCH,0,0,0]);
@@ -438,8 +438,8 @@ fn malformed_or_unimplemented_oa_has_no_broker_or_publication_effect(){
     let mut qos=anonymous_oa(0); qos.security_quality_of_service=0x1000;
     for (oa,status) in [
         (wrong_length,STATUS_INVALID_PARAMETER),
-        (anonymous_oa(OBJ_INHERIT),STATUS_INVALID_PARAMETER),
-        (anonymous_oa(OBJ_KERNEL_HANDLE|OBJ_INHERIT),STATUS_INVALID_PARAMETER),
+        (anonymous_oa(1),STATUS_INVALID_PARAMETER),
+        (anonymous_oa(OBJ_KERNEL_HANDLE|0x80),STATUS_INVALID_PARAMETER),
         (anonymous_oa(0x10),STATUS_INVALID_PARAMETER),
         (named,STATUS_NOT_SUPPORTED),(rooted,STATUS_NOT_SUPPORTED),
         (secured,STATUS_NOT_SUPPORTED),(qos,STATUS_NOT_SUPPORTED),

@@ -109,6 +109,17 @@ fn status(caller:NativeHandleCaller,attrs:u64)->i32{
 "#;
 const CASES: &str = r#"
 #[test]
+fn inheritance_and_name_comparison_do_not_select_a_kernel_table(){
+    for flags in [2,0x40,0x42] {
+        assert_eq!(status(KERNEL_SYSTEM,flags),STATUS_SUCCESS);
+        assert_eq!(status(KERNEL_OUTSIDE,flags),STATUS_INVALID_PARAMETER);
+        for caller in [KERNEL_SYSTEM,KERNEL_OUTSIDE] {
+            assert_eq!(status(caller,flags|0x200),STATUS_SUCCESS);
+        }
+        assert_eq!(status(USER_SYSTEM,flags|0x200),STATUS_INVALID_PARAMETER);
+    }
+}
+#[test]
 fn implicit_system_legacy_shape_remains_supported(){
     assert_eq!(status(KERNEL_SYSTEM,0),STATUS_SUCCESS);
 }
@@ -124,7 +135,7 @@ fn outside_system_requires_explicit_kernel_flag(){
 }
 #[test]
 fn unsupported_scalar_bits_and_non_kernel_mode_refuse_before_grant(){
-    for attrs in [2,0x202,0x10,0x1_0000_0200] {
+    for attrs in [1,0x204,0x10,0x1_0000_0200] {
         assert_eq!(status(KERNEL_SYSTEM,attrs),STATUS_INVALID_PARAMETER);
     }
     assert_eq!(status(USER_SYSTEM,u64::from(OBJ_KERNEL_HANDLE)),STATUS_INVALID_PARAMETER);

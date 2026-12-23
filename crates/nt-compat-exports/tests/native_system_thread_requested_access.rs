@@ -662,25 +662,27 @@ fn caller_transports_desired_access_as_owned_sixth_word() {
 }
 #[test]
 fn caller_transports_anonymous_kernel_attributes_to_exact_tagged_publication() {
-    reset();
-    expect_grant(REQUESTED_ACCESS,REQUESTED_ACCESS);
-    let mut attributes=ObjectAttributes::default();
-    attributes.length=core::mem::size_of::<ObjectAttributes>() as u32;
-    attributes.attributes=OBJ_KERNEL_HANDLE;
-    let mut output=0u64;
-    let status=s_ps_create_system_thread(&mut output as *mut u64 as u64,REQUESTED_ACCESS,
-        &attributes as *const ObjectAttributes as u64,0,0,0x1000,0x2000);
-    let expected=KERNEL_HANDLE_TAG | u64::from(PUBLIC);
-    assert_eq!((status,output),(STATUS_SUCCESS,expected));
-    assert_published(REQUESTED_ACCESS,OBJ_KERNEL_HANDLE,expected);
-    unsafe {
-        assert_eq!(*std::ptr::addr_of!(WIRE),Some((6,Some(u64::from(OBJ_KERNEL_HANDLE)),Some(u64::from(REQUESTED_ACCESS)))));
-        assert_eq!(*std::ptr::addr_of!(GRANT_CALLS),1);
-        assert_eq!(*std::ptr::addr_of!(PM_PUBLISH_CALLS),1);
-        assert_eq!(*std::ptr::addr_of!(PM_ABORT_CALLS),0);
-        assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),0);
-        assert!(PM_VISIBLE);
-        assert!(owner(RUNTIME.construction).pending_publication.is_none());
+    for flags in [OBJ_KERNEL_HANDLE, 0x42, 0x242] {
+        reset();
+        expect_grant(REQUESTED_ACCESS,REQUESTED_ACCESS);
+        let mut attributes=ObjectAttributes::default();
+        attributes.length=core::mem::size_of::<ObjectAttributes>() as u32;
+        attributes.attributes=flags;
+        let mut output=0u64;
+        let status=s_ps_create_system_thread(&mut output as *mut u64 as u64,REQUESTED_ACCESS,
+            &attributes as *const ObjectAttributes as u64,0,0,0x1000,0x2000);
+        let expected=u64::from(PUBLIC) | if flags & OBJ_KERNEL_HANDLE != 0 { KERNEL_HANDLE_TAG } else { 0 };
+        assert_eq!((status,output),(STATUS_SUCCESS,expected));
+        assert_published(REQUESTED_ACCESS,flags & !0x40,expected);
+        unsafe {
+            assert_eq!(*std::ptr::addr_of!(WIRE),Some((6,Some(u64::from(flags & !0x40)),Some(u64::from(REQUESTED_ACCESS)))));
+            assert_eq!(*std::ptr::addr_of!(GRANT_CALLS),1);
+            assert_eq!(*std::ptr::addr_of!(PM_PUBLISH_CALLS),1);
+            assert_eq!(*std::ptr::addr_of!(PM_ABORT_CALLS),0);
+            assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),0);
+            assert!(PM_VISIBLE);
+            assert!(owner(RUNTIME.construction).pending_publication.is_none());
+        }
     }
 }
 #[test]

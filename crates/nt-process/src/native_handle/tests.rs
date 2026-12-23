@@ -186,26 +186,29 @@ fn anonymous_system_thread_scope_uses_authenticated_effective_process_and_explic
     let before_system = counts(&pm, system.process_id(), system.thread_id());
     let before_client = counts(&pm, pid, tid);
 
-    for caller in [system_kernel, attached_system] {
-        assert_eq!(pm.validate_native_system_thread_handle_scope(caller, 0), Ok(0));
-    }
-    for caller in [kernel, attached_client] {
-        assert_eq!(pm.validate_native_system_thread_handle_scope(caller, 0),
-            Err(STATUS_INVALID_PARAMETER));
-    }
-    for caller in [system_kernel, attached_system, kernel, attached_client] {
-        assert_eq!(pm.validate_native_system_thread_handle_scope(caller, u64::from(OBJ_KERNEL_HANDLE)),
-            Ok(OBJ_KERNEL_HANDLE));
-        for attributes in [u64::from(OBJ_INHERIT), u64::from(OBJ_KERNEL_HANDLE | OBJ_INHERIT),
-            0x10, 0x1_0000_0200] {
-            assert_eq!(pm.validate_native_system_thread_handle_scope(caller, attributes),
+    // Anonymous lookup consumes OBJ_CASE_INSENSITIVE (0x40); it confers no table authority.
+    for extra in [0, OBJ_INHERIT, 0x40, OBJ_INHERIT | 0x40] {
+        let flags = extra & OBJ_INHERIT;
+        for caller in [system_kernel, attached_system] {
+            assert_eq!(pm.validate_native_system_thread_handle_scope(caller, u64::from(extra)), Ok(flags));
+        }
+        for caller in [kernel, attached_client] {
+            assert_eq!(pm.validate_native_system_thread_handle_scope(caller, u64::from(extra)),
                 Err(STATUS_INVALID_PARAMETER));
         }
-    }
-    for caller in [user, system_kernel.restricted_to(AccessMode::UserMode)] {
-        for attributes in [0, u64::from(OBJ_KERNEL_HANDLE)] {
-            assert_eq!(pm.validate_native_system_thread_handle_scope(caller, attributes),
-                Err(STATUS_INVALID_PARAMETER));
+        for caller in [system_kernel, attached_system, kernel, attached_client] {
+            assert_eq!(pm.validate_native_system_thread_handle_scope(caller,
+                u64::from(OBJ_KERNEL_HANDLE | extra)), Ok(OBJ_KERNEL_HANDLE | flags));
+            for invalid in [1, 0x10, 0x20, 0x80, 0x100, 0x400, 0x1_0000_0000] {
+                assert_eq!(pm.validate_native_system_thread_handle_scope(caller,
+                    invalid | u64::from(OBJ_KERNEL_HANDLE | extra)), Err(STATUS_INVALID_PARAMETER));
+            }
+        }
+        for caller in [user, system_kernel.restricted_to(AccessMode::UserMode)] {
+            for attributes in [extra, OBJ_KERNEL_HANDLE | extra] {
+                assert_eq!(pm.validate_native_system_thread_handle_scope(caller, u64::from(attributes)),
+                    Err(STATUS_INVALID_PARAMETER));
+            }
         }
     }
     let (_foreign_pm, _, foreign_kernel, _, _) = fixture();
@@ -862,6 +865,70 @@ fn retained_worker_thread_publication_is_invisible_and_survives_target_exit() {
         reference.release(&mut pm).unwrap();
         pm.close_handle(owner, handle).unwrap();
     }
+}
+
+#[test]
+fn tagged_ps_handle_reports_inherit_but_never_enters_child_snapshots() {
+    let (mut pm, _, creator, _, _) = fixture();
+    let system = pm.initial_system_identity().unwrap();
+    let pid = system.process_id();
+    let local = pm.capture_native_handle_caller(system.thread(), AccessMode::KernelMode).unwrap();
+    let mut thread = pm.reference_native_requestor(local).unwrap();
+    let grant = nt_types::AccessMask::SYNCHRONIZE.bits();
+    let kernel_flags = OBJ_KERNEL_HANDLE | OBJ_INHERIT;
+    let mut tagged = pm.prepare_authorized_native_thread_handle(creator, &thread, grant, kernel_flags).unwrap();
+    let raw = tagged.value() & !KERNEL_HANDLE_TAG;
+    assert!(pm.inheritable_handles(pid).unwrap().is_empty());
+    let value = tagged.publish(&mut pm).unwrap();
+    let mut retained = pm.reference_native_ps_handle(creator, value, Some(PsHandleType::Thread), grant).unwrap();
+    assert_eq!(retained.information(), NativeHandleInformation {
+        attributes: OBJ_INHERIT, granted_access: Some(grant),
+    });
+    retained.release(&mut pm).unwrap();
+    assert!(pm.inheritable_handles(pid).unwrap().is_empty());
+    for alias in [raw, value] {
+        assert_eq!(pm.inheritable_handles_from_list(pid, &[alias]), Err(STATUS_INVALID_HANDLE));
+    }
+    pm.close_native_ps_handle(creator, value).unwrap();
+
+    // Reuse the same physical slot, first as a cancelled kernel reservation,
+    // then as an ordinary System handle with an independently owned child copy.
+    let mut cancelled = pm.prepare_authorized_native_thread_handle(creator, &thread, grant, kernel_flags).unwrap();
+    assert_eq!(cancelled.value(), value);
+    cancelled.abort(&mut pm).unwrap();
+    let mut ordinary = pm.prepare_authorized_native_thread_handle(local, &thread, grant, OBJ_INHERIT).unwrap();
+    assert_eq!(ordinary.value(), raw);
+    assert_eq!(cancelled.abort(&mut pm), Err(STATUS_INVALID_HANDLE));
+    assert_eq!(ordinary.publish(&mut pm), Ok(raw));
+    let snapshot = pm.inheritable_handles(pid).unwrap();
+    assert_eq!(snapshot.len(), 1);
+    assert_eq!(pm.inheritable_handles_from_list(pid, &[raw]).unwrap(), snapshot);
+    let inherited = snapshot[0];
+    assert_eq!(u64::from(inherited.handle), raw);
+    assert_eq!(inherited.granted_access, grant);
+    assert!(inherited.flags.inherit);
+    let child = pm.create_process("child", Some(pid), None);
+    pm.insert_inherited_handle(child, inherited).unwrap();
+    pm.close_native_ps_handle(local, raw).unwrap();
+    assert_eq!(pm.lookup_handle(child, inherited.handle), Some(HandleObject::Thread(system.thread_id())));
+    pm.close_handle(child, inherited.handle).unwrap();
+    thread.release(&mut pm).unwrap();
+}
+
+#[test]
+fn tagged_process_handle_cannot_be_made_inheritable_by_updating_flags() {
+    let (mut pm, _, creator, _, _) = fixture();
+    let pid = pm.initial_system_identity().unwrap().process_id();
+    let mut process = pm.reference_native_ps_handle(creator, u64::MAX, None, 0).unwrap();
+    let value = pm.insert_authorized_native_ps_handle(creator, &process, 0, OBJ_KERNEL_HANDLE).unwrap();
+    pm.set_native_handle_flags(creator, value, HandleFlags {
+        inherit: true, protect_from_close: false,
+    }).unwrap();
+    assert!(pm.inheritable_handles(pid).unwrap().is_empty());
+    assert_eq!(pm.inheritable_handles_from_list(pid, &[value & !KERNEL_HANDLE_TAG]),
+        Err(STATUS_INVALID_HANDLE));
+    pm.close_native_ps_handle(creator, value).unwrap();
+    process.release(&mut pm).unwrap();
 }
 
 #[test]
