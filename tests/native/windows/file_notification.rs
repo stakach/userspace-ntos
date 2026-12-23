@@ -1,5 +1,12 @@
 //! Windows-only observation of FileIoCompletionNotificationInformation.
 //! Run with rustc --edition=2021 on a native x64 Windows host.
+//!
+//! Observed on Server 2022 Datacenter 10.0.20348, ntdll 10.0.20348.6016
+//! (GitHub Actions run 51233149658). Both synchronous modes rejected every
+//! SET, including zero, with STATUS_INVALID_PARAMETER and untouched IOSB.
+//! Async SET returned success with Information 0 and accumulated bits 0..2.
+//! QUERY always returned success with Information 4, including an initial 0.
+//! These are unassociated disk Files. The probe does not exercise port delivery.
 use std::ffi::c_void;
 use std::fs::File;
 use std::mem::size_of;
@@ -92,7 +99,7 @@ fn open(name: &mut UnicodeString, mode: u32) -> File {
     unsafe { File::from_raw_handle(handle) }
 }
 
-fn observe(file: &File, class: u32, input: Option<u32>) -> (u32, u32) {
+fn observe(file: &File, class: u32, input: Option<u32>) -> (u32, u32, u32, usize) {
     let mut iosb = POISON;
     let mut value = input.unwrap_or(0xcccc_cccc);
     let call = if input.is_some() {
@@ -110,7 +117,12 @@ fn observe(file: &File, class: u32, input: Option<u32>) -> (u32, u32) {
         " status={status:08x} iosb={:08x}/{:x} value={value:08x}",
         iosb.status_or_pointer as u32, iosb.information
     );
-    (status, value)
+    (
+        status,
+        value,
+        iosb.status_or_pointer as u32,
+        iosb.information,
+    )
 }
 
 fn main() {
@@ -150,19 +162,36 @@ fn main() {
         ] {
             let file = open(&mut name, mode);
             print!("OPEN mode={mode:02x} class=16");
-            let (status, actual) = observe(&file, MODE, None);
+            let (status, actual, _, _) = observe(&file, MODE, None);
             println!();
             assert_eq!(status, 0);
             assert_eq!(actual & (SYNCHRONOUS_ALERT | SYNCHRONOUS_NONALERT), mode);
             print!("BASE mode={mode:02x} class=41");
-            observe(&file, NOTIFICATION, None);
+            let base = observe(&file, NOTIFICATION, None);
             println!();
+            assert_eq!(base, (0, 0, 0, 4));
+            let mut expected = 0;
             for &flags in sequence {
                 print!("CASE mode={mode:02x} flags={flags:08x} set");
-                observe(&file, NOTIFICATION, Some(flags));
+                let set = observe(&file, NOTIFICATION, Some(flags));
                 print!(" query");
-                observe(&file, NOTIFICATION, None);
+                let query = observe(&file, NOTIFICATION, None);
                 println!();
+                if mode == 0 {
+                    assert_eq!(set, (0, flags, 0, 0));
+                    expected |= flags & 7;
+                } else {
+                    assert_eq!(
+                        set,
+                        (
+                            0xc000_000d,
+                            flags,
+                            POISON.status_or_pointer as u32,
+                            POISON.information
+                        )
+                    );
+                }
+                assert_eq!(query, (0, expected, 0, 4));
             }
         }
     }
