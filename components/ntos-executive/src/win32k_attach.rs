@@ -287,6 +287,13 @@ pub(crate) unsafe fn w32_client_attach_effect(owner: WindowOwner) -> WindowSelec
     WindowSelectionEffect::Applied
 }
 
+/// Routing hint only. The attachment must authenticate the captured client and
+/// recheck the mapping before admitting a Section alias.
+pub(crate) unsafe fn client_page_is_mapped_section(pi: u64, page: u64) -> bool {
+    process_committed_mapping_basic_information(pi, page)
+        .is_some_and(|info| info.type_ == nt_address_space::MEM_MAPPED)
+}
+
 pub(crate) unsafe fn map_csrss_page_into_win32k(
     page: u64,
     pi: u64,
@@ -307,9 +314,7 @@ pub(crate) unsafe fn map_csrss_page_into_win32k(
     let frames = &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY);
     let resident_source =
         nt_memory_manager::admit_client_alias_source(pi, owner.process, page, frames)?;
-    if process_committed_mapping_basic_information(pi, page)
-        .is_some_and(|info| info.type_ == nt_address_space::MEM_MAPPED)
-    {
+    if client_page_is_mapped_section(pi, page) {
         // Section admission can change canonical backing; revoke the old alias first.
         detach_attached_client_page(pi, page)?;
         let rights =
