@@ -15,7 +15,16 @@ fn item<'a>(source: &'a str, signature: &str) -> &'a str {
 
 #[test]
 fn actual_system_thread_output_needs_exact_known_publication_ack() {
-    let mut fixture = format!("mod nt_ntdll_layout {{\n#[repr(C)]\n#[derive(Copy, Clone, Debug, Default)]\n{}\n}}\n{SUPPORT}", item(LAYOUT, "pub struct ObjectAttributes {"));
+    let native = include_str!("../../nt-process/src/native_handle.rs");
+    let process = include_str!("../../nt-process/src/lib.rs");
+    let granularity = process.lines().find(|line|
+        line.starts_with("pub const CLIENT_ID_GRANULARITY:")).unwrap();
+    let mut fixture = format!(
+        "{granularity}\nmod nt_ntdll_layout {{\n#[repr(C)]\n#[derive(Copy, Clone, Debug, Default)]\n{}\n#[repr(C)]\n{}\n}}\n{}",
+        item(LAYOUT, "pub struct ObjectAttributes {"),
+        item(LAYOUT, "pub struct ClientId {"),
+        SUPPORT.replace("/* client-id codec */", item(native, "pub fn system_thread_client_id_word(")),
+    );
     fixture.push_str(DRIVER.lines().find(|line|
         line.starts_with("pub const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL:"))
         .expect("actual publication label"));
@@ -110,13 +119,13 @@ const REPLY:u64=88;
 const WORDS:[u64;4]=[0,0x44,71,52];
 static PUMP_REPLY_ERRORS:AtomicU64=AtomicU64::new(0);
 struct PumpChannel { route:u64 }
-static mut PREPARED:Result<Option<(u64,u64,u64)>,()>=Ok(None);
+static mut PREPARED:Result<Option<[u64;4]>,()>=Ok(None);
 static mut TRANSPORT_OK:bool=true;
 static mut RECORD_OK:bool=true;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Effect{Preflight,PhysicalReply,MarkAcknowledged}
 static mut EFFECTS:Vec<Effect>=Vec::new();
-fn reset(prepared:Result<Option<(u64,u64,u64)>,()>,sent:bool,recorded:bool){unsafe{
+fn reset(prepared:Result<Option<[u64;4]>,()>,sent:bool,recorded:bool){unsafe{
     PREPARED=prepared;TRANSPORT_OK=sent;RECORD_OK=recorded;EFFECTS.clear();
 }}
 fn effects()->Vec<Effect>{unsafe{(&*core::ptr::addr_of!(EFFECTS)).clone()}}
@@ -132,19 +141,19 @@ mod runtime {
     pub fn channel_route(ch:&PumpChannel)->Result<Option<u64>,()>{Ok(Some(ch.route))}
     pub unsafe fn reply_with_info(route:u64,reply:u64,info:u64,payload:&[u64])->Result<(),()>{
         assert_eq!((route,reply,info),(ROUTE,REPLY,4));
-        assert_eq!(payload,&WORDS);
+        assert_eq!(payload, &PREPARED.unwrap().unwrap_or(WORDS));
         EFFECTS.push(Effect::PhysicalReply);
         if TRANSPORT_OK{Ok(())}else{Err(())}
     }
 }
 mod driver_launch {
     use super::*;
-    pub unsafe fn prepared_system_thread_reply_at(ch:&PumpChannel,reply:u64)->Result<Option<(u64,u64,u64)>,()>{
+    pub unsafe fn prepared_system_thread_reply_at(ch:&PumpChannel,reply:u64)->Result<Option<[u64;4]>,()>{
         assert_eq!((ch.route,reply),(ROUTE,REPLY));
         EFFECTS.push(Effect::Preflight); PREPARED
     }
-    pub unsafe fn acknowledge_prepared_system_thread_reply(ch:&PumpChannel,reply:u64,value:u64,selector:u64,epoch:u64)->bool{
-        assert_eq!((ch.route,reply,value,selector,epoch),(ROUTE,REPLY,WORDS[1],WORDS[2],WORDS[3]));
+    pub unsafe fn acknowledge_prepared_system_thread_reply(ch:&PumpChannel,reply:u64,words:[u64;4])->bool{
+        assert_eq!((ch.route,reply,words),(ROUTE,REPLY,PREPARED.unwrap().unwrap()));
         assert!(TRANSPORT_OK,"cannot mark acknowledgement before actual canonical Reply");
         EFFECTS.push(Effect::MarkAcknowledged); RECORD_OK
     }
@@ -153,16 +162,36 @@ mod driver_launch {
 const REPLY_CASES: &str = r#"
 #[test]
 fn create_cannot_return_known_failure_while_bound_owner_remains(){
-    let pending=Ok(Some((WORDS[1],WORDS[2],WORDS[3])));
+    let pending=Ok(Some(WORDS));
     let failure=0xc0000008u32 as i32;
-    assert!(system_thread_create_reply_ready(0,WORDS[1],WORDS[2],WORDS[3],pending));
-    assert!(!system_thread_create_reply_ready(0,WORDS[1],WORDS[2],WORDS[3],Ok(None)));
-    assert!(!system_thread_create_reply_ready(0,0,0,0,Ok(Some((0,0,0)))));
-    assert!(system_thread_create_reply_ready(failure,0,0,0,Ok(None)));
-    assert!(!system_thread_create_reply_ready(failure,0,0,0,pending));
-    assert!(!system_thread_create_reply_ready(failure,0,0,0,Err(())));
-    assert!(!system_thread_create_reply_ready(failure,WORDS[1],0,0,Ok(None)));
-    assert!(!system_thread_create_reply_ready(1,0,0,0,Ok(None)));
+    assert_eq!(system_thread_create_reply_ready(0,WORDS[1],WORDS[2],WORDS[3],0,pending),Some(0));
+    assert_eq!(system_thread_create_reply_ready(0,WORDS[1],WORDS[2],WORDS[3],0,Ok(None)),None);
+    assert_eq!(system_thread_create_reply_ready(0,0,0,0,0,Ok(Some([0;4]))),None);
+    assert_eq!(system_thread_create_reply_ready(failure,0,0,0,0,Ok(None)),Some(failure as u32 as u64));
+    assert_eq!(system_thread_create_reply_ready(failure,0,0,0,1,Ok(None)),Some(failure as u32 as u64));
+    assert_eq!(system_thread_create_reply_ready(failure,0,0,0,0,pending),None);
+    assert_eq!(system_thread_create_reply_ready(failure,0,0,0,0,Err(())),None);
+    assert_eq!(system_thread_create_reply_ready(failure,WORDS[1],0,0,0,Ok(None)),None);
+    assert_eq!(system_thread_create_reply_ready(1,0,0,0,0,Ok(None)),None);
+}
+#[test]
+fn requested_result_is_part_of_the_prepared_physical_reply(){
+    let mut words=WORDS;
+    words[0]=(4u64<<32)|0x8000_0014;
+    let pending=Ok(Some(words));
+    let ready=|flag,owner|system_thread_create_reply_ready(0,WORDS[1],WORDS[2],WORDS[3],flag,owner);
+    assert_eq!(ready(1,pending),Some(words[0]));
+    assert_eq!(ready(0,pending),None);
+    assert_eq!(ready(1,Ok(Some(WORDS))),None);
+    assert_eq!(ready(2,pending),None);
+    for wrong in [0, words[0]+4, words[0]+(4<<32)] {
+        reset(pending,true,true);
+        assert!(!check(4,[wrong,words[1],words[2],words[3]]));
+        assert_eq!(effects(),[Effect::Preflight]);
+    }
+    reset(pending,true,true);
+    assert!(check(4,words));
+    assert_eq!(effects(),[Effect::Preflight,Effect::PhysicalReply,Effect::MarkAcknowledged]);
 }
 
 #[test]
@@ -173,19 +202,19 @@ fn unrelated_numeric_words_cannot_indicate_publication(){
 }
 #[test]
 fn exact_owner_with_refused_physical_reply_is_not_acknowledged(){
-    reset(Ok(Some((WORDS[1],WORDS[2],WORDS[3]))),false,true);
+    reset(Ok(Some(WORDS)),false,true);
     assert!(!check(4,WORDS));
     assert_eq!(effects(),[Effect::Preflight,Effect::PhysicalReply]);
 }
 #[test]
 fn exact_owner_ack_follows_successful_physical_reply_once(){
-    reset(Ok(Some((WORDS[1],WORDS[2],WORDS[3]))),true,true);
+    reset(Ok(Some(WORDS)),true,true);
     assert!(check(4,WORDS));
     assert_eq!(effects(),[Effect::Preflight,Effect::PhysicalReply,Effect::MarkAcknowledged]);
 }
 #[test]
 fn bad_prepared_payload_or_ambiguous_owner_never_enters_physical_reply(){
-    reset(Ok(Some((WORDS[1],WORDS[2],WORDS[3]))),true,true);
+    reset(Ok(Some(WORDS)),true,true);
     assert!(!check(4,[0,0x44,72,52]));
     assert_eq!(effects(),[Effect::Preflight]);
     reset(Err(()),true,true);
@@ -194,7 +223,7 @@ fn bad_prepared_payload_or_ambiguous_owner_never_enters_physical_reply(){
 }
 #[test]
 fn acknowledged_transport_with_unsettled_owner_fences_caller(){
-    reset(Ok(Some((WORDS[1],WORDS[2],WORDS[3]))),true,false);
+    reset(Ok(Some(WORDS)),true,false);
     assert!(!check(4,WORDS));
     assert_eq!(effects(),[Effect::Preflight,Effect::PhysicalReply,Effect::MarkAcknowledged]);
 }
@@ -204,6 +233,7 @@ const SUPPORT: &str = r#"
 use std::ptr::{read_unaligned, write_unaligned};
 use nt_ntdll_layout::ObjectAttributes;
 mod nt_process { pub mod native_handle {
+    /* client-id codec */
     pub const OBJ_KERNEL_HANDLE:u32=0x200;
     pub const KERNEL_HANDLE_TAG:u64=0xffff_ffff_8000_0000;
 } }
@@ -223,10 +253,12 @@ type Reply=(u64,u64,u64,u64,u64);
 const PREPARED:Reply=(4,0,VALUE,SELECTOR,ORIGIN_EPOCH);
 const PUBLISHED:Reply=(4,0,0,0,0);
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-struct Call { info:u64, words:[u64;6], output_at_entry:u64 }
+struct Call { info:u64, words:[u64;6], output_at_entry:u64, ids_at_entry:Option<[u64; 2]> }
 static mut IPC:[u64;128]=[0;128];
 static mut CALLS:Vec<Call>=Vec::new();
 static mut OUTPUT:*mut u64=core::ptr::null_mut();
+static mut IDS:u64=0;
+static mut ALLOW_CALL:bool=true;
 static mut FIRST:Reply=PREPARED;
 static mut ACK:Reply=PUBLISHED;
 static mut CONTAINED:bool=false;
@@ -249,7 +281,9 @@ unsafe fn call_on4_raw(info:u64,a:u64,b:u64,c:u64,d:u64)->Reply{
         if info&0x7f>=5 {core::ptr::read_volatile((base+40) as *const u64)} else {0},
         if info&0x7f>=6 {core::ptr::read_volatile((base+48) as *const u64)} else {0}];
     let calls=&mut *std::ptr::addr_of_mut!(CALLS);
-    calls.push(Call{info,words,output_at_entry:core::ptr::read_volatile(OUTPUT)});
+    assert!(ALLOW_CALL, "invalid caller ranges cannot enter the transport");
+    let ids_at_entry = (IDS != 0).then(|| read_unaligned(IDS as *const [u64; 2]));
+    calls.push(Call{info,words,output_at_entry:core::ptr::read_volatile(OUTPUT),ids_at_entry});
     if calls.len()==1 {FIRST} else {ACK}
 }
 unsafe fn call_on4(info:u64,a:u64,b:u64,c:u64,d:u64)->Reply{
@@ -260,13 +294,19 @@ fn run(output:&mut u64,first:Reply,ack:Reply)->Result<i32,Box<dyn std::any::Any+
     run_attributes(output,0,first,ack)
 }
 fn run_attributes(output:&mut u64,attributes:u64,first:Reply,ack:Reply)->Result<i32,Box<dyn std::any::Any+Send>>{
+    run_outputs(output as *mut u64 as u64, attributes, 0, first, ack, true)
+}
+fn run_outputs(
+    output:u64, attributes:u64, ids:u64, first:Reply, ack:Reply, allow_call:bool,
+)->Result<i32,Box<dyn std::any::Any+Send>>{
     unsafe {
         (&mut *std::ptr::addr_of_mut!(CALLS)).clear();
-        FIRST=first; ACK=ack; CONTAINED=false; OUTPUT=output;
+        FIRST=first; ACK=ack; CONTAINED=false; OUTPUT=output as *mut u64;
+        IDS=ids; ALLOW_CALL=allow_call;
         IPC=[u64::MAX;128];
     }
     std::panic::catch_unwind(||s_ps_create_system_thread(
-        unsafe {OUTPUT as u64},0x40,attributes,0,0,0x1000,0x2000))
+        output,0x40,attributes,0,ids,0x1000,0x2000))
 }
 fn calls()->Vec<Call>{unsafe{(&*std::ptr::addr_of!(CALLS)).clone()}}
 fn contained()->bool{unsafe{CONTAINED}}
@@ -278,6 +318,89 @@ fn assert_publication_call(call:Call){
 "#;
 
 const CASES: &str = r#"
+// Deliberately set both high bits. A valid low word can also look like a failure NTSTATUS.
+const PID: u64 = 0x8000_0004;
+const TID: u64 = 0xc000_0008;
+const RESULT: u64 = (PID << 32) | TID;
+const WITH_ID: Reply = (4, RESULT, VALUE, SELECTOR, ORIGIN_EPOCH);
+
+fn run_client_id(
+    output: &mut u64, ids: &mut [u64; 2], first: Reply, ack: Reply,
+) -> Result<i32, Box<dyn std::any::Any+Send>> {
+    let ptr = ids.as_mut_ptr() as u64;
+    run_outputs(output as *mut u64 as u64, 0, ptr, first, ack, true)
+}
+
+#[test]
+fn client_id_is_local_and_copied_before_the_only_publication_call() {
+    let mut output = 0;
+    let mut ids = [u64::MAX; 2];
+    assert_eq!(run_client_id(&mut output, &mut ids, WITH_ID, PUBLISHED).unwrap(), STATUS_SUCCESS);
+    assert_eq!((output, ids), (VALUE, [PID, TID]));
+    let wire = calls();
+    assert_eq!(wire.len(), 2);
+    assert_eq!(wire[0].words, [0x1000, 0x2000, 0, 0, 1, 0x40]);
+    assert_eq!(wire[0].ids_at_entry, Some([u64::MAX; 2]));
+    assert_eq!(wire[1].info, (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL << 12) | 4);
+    assert_eq!(wire[1].words, [VALUE, SELECTOR, ORIGIN_EPOCH, RESULT, 0, 0]);
+    assert_eq!((wire[1].output_at_entry, wire[1].ids_at_entry), (VALUE, Some([PID, TID])));
+}
+
+#[test]
+fn malformed_or_missing_requested_id_cannot_publish_or_overwrite_either_output() {
+    for bad in [0, PID << 32, TID, (PID << 32) | PID, RESULT | 1, RESULT | (2 << 32)] {
+        let mut output = 0x55;
+        let mut ids = [0x66; 2];
+        let first = (4, bad, VALUE, SELECTOR, ORIGIN_EPOCH);
+        assert!(run_client_id(&mut output, &mut ids, first, PUBLISHED).is_err());
+        assert!(contained());
+        assert_eq!((output, ids), (0x55, [0x66; 2]));
+        assert_eq!(calls().len(), 1);
+    }
+    let mut output = 0x55;
+    assert!(run(&mut output, WITH_ID, PUBLISHED).is_err());
+    assert_eq!(output, 0x55);
+    assert!(contained());
+    assert_eq!(calls().len(), 1);
+}
+
+#[test]
+fn client_id_custody_distinguishes_initial_failure_abort_and_lost_ack() {
+    let mut output = 0x55;
+    let mut ids = [0x66; 2];
+    let refused = (4, u64::from(STATUS_INVALID_HANDLE as u32), 0, 0, 0);
+    assert_eq!(run_client_id(&mut output, &mut ids, refused, PUBLISHED).unwrap(), STATUS_INVALID_HANDLE);
+    assert_eq!((output, ids), (0, [0x66; 2]));
+    assert_eq!(calls().len(), 1);
+    assert_eq!(run_client_id(&mut output, &mut ids, WITH_ID, refused).unwrap(), STATUS_INVALID_HANDLE);
+    assert_eq!((output, ids), (0, [0; 2]));
+    assert_eq!(calls().len(), 2);
+    assert_eq!(calls()[1].ids_at_entry, Some([PID, TID]));
+    for uncertain in [(3, 0, 0, 0, 0), (4, RESULT, 0, 0, 0), (4, 0, 0, 0, RESULT)] {
+        assert!(run_client_id(&mut output, &mut ids, WITH_ID, uncertain).is_err());
+        assert!(contained());
+        assert_eq!((output, ids), (VALUE, [PID, TID]));
+        assert_eq!(calls().len(), 2);
+    }
+}
+
+#[test]
+fn overlapping_or_overflowing_outputs_do_not_enter_the_transport() {
+    let mut storage = [0x55u64; 5];
+    let handle = unsafe { storage.as_mut_ptr().add(2) as u64 };
+    for (out, ids) in [(handle, handle), (handle, handle - 15), (handle, handle + 7),
+        (handle, u64::MAX - 15), (u64::MAX - 7, handle)] {
+        assert_eq!(run_outputs(out, 0, ids, WITH_ID, PUBLISHED, false).unwrap(), STATUS_INVALID_PARAMETER);
+        assert!(calls().is_empty());
+        assert_eq!(storage, [0x55; 5]);
+    }
+    // Both touching endpoints are valid, non-overlapping output ranges.
+    for ids in [handle - 16, handle + 8] {
+        assert_eq!(run_outputs(handle, 0, ids, WITH_ID, PUBLISHED, true).unwrap(), STATUS_SUCCESS);
+    }
+    assert_eq!(storage, [PID, TID, VALUE, PID, TID]);
+}
+
 fn anonymous_oa(flags:u32)->ObjectAttributes {
     let mut attributes=ObjectAttributes::default();
     attributes.length=core::mem::size_of::<ObjectAttributes>() as u32;

@@ -12,11 +12,16 @@ pub(super) struct SystemThreadHandlePublicationOrigin {
     pub(super) source: PhysicalSource,
     pub(super) dispatch: LaneDispatchIdentity,
     pub(super) reply: u64,
+    // Derived from the authenticated stored Call. A Reply slot can be reused
+    // after CREATE is acknowledged, even inside the same lane dispatch.
+    pub(super) is_publish: bool,
 }
 
 struct PendingPublicHandlePublication {
     origin: SystemThreadHandlePublicationOrigin,
     publication: NativePsHandlePublication,
+    // CREATE MR0 and the PUBLISH echo name the exact same retained ETHREAD.
+    client_id_word: u64,
     prepared_reply_acknowledged: bool,
     publication_attempted: bool,
 }
@@ -184,6 +189,7 @@ pub(super) unsafe fn publish_object(
     origin: SystemThreadHandlePublicationOrigin,
     granted_access: u32,
     handle_attributes: u32,
+    wants_client_id: bool,
 ) -> Result<(u64, u64), u32> {
     let selector = u64::try_from(runtime.construction).ok()
         .and_then(|id| id.checked_add(1)).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
@@ -195,8 +201,14 @@ pub(super) unsafe fn publish_object(
     let lifetime = row.thread.ok_or(nt_process::STATUS_INVALID_HANDLE)?;
     let reference = row.reference.as_ref().ok_or(nt_process::STATUS_INVALID_HANDLE)?;
     if row.object.is_some() || row.pending_publication.is_some() || row.stopped || row.finished
-        || reference.thread_lifetime() != lifetime || origin.reply == 0
+        || reference.thread_lifetime() != lifetime || origin.reply == 0 || origin.is_publish
     { return Err(nt_process::STATUS_INVALID_HANDLE); }
+    let client_id_word = if wants_client_id {
+        nt_process::native_handle::system_thread_client_id_word(lifetime.process_id(), lifetime.thread_id())
+            .ok_or(nt_process::STATUS_INVALID_HANDLE)?
+    } else {
+        0
+    };
     let next_count = PENDING_PUBLICATIONS.checked_add(1).ok_or(nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
     let (key, publication) = crate::service_sec_image::with_provider_process_manager(|pm| {
         pm.validate_native_handle_caller(origin.creator)?;
@@ -217,7 +229,7 @@ pub(super) unsafe fn publish_object(
     let public = publication.value();
     // Retain the move-only bound generation before any subsequent fallible operation.
     row.pending_publication = Some(PendingPublicHandlePublication {
-        origin, publication, prepared_reply_acknowledged: false, publication_attempted: false,
+        origin, publication, client_id_word, prepared_reply_acknowledged: false, publication_attempted: false,
     });
     PENDING_PUBLICATIONS = next_count;
     let mut object = nt_hosted_runtime::HostedDriverThreadObjectRecord::new(key);
@@ -265,7 +277,7 @@ pub(super) unsafe fn withdraw_unreturned_public_handle(
 pub(super) unsafe fn prepared_reply_for(
     route: PeerRoute,
     reply: u64,
-) -> Result<Option<(SystemThreadHandlePublicationOrigin, u64, u64)>, ()> {
+) -> Result<Option<(SystemThreadHandlePublicationOrigin, [u64; 4])>, ()> {
     if PENDING_PUBLICATIONS == 0 { return Ok(None); }
     let mut rows = (&*core::ptr::addr_of!(OWNERS)).iter().enumerate().filter_map(|(id, row)| {
         let pending = row.pending_publication.as_ref()?;
@@ -273,7 +285,9 @@ pub(super) unsafe fn prepared_reply_for(
             || pending.prepared_reply_acknowledged
         { return None; }
         let selector = u64::try_from(id).ok()?.checked_add(1)?;
-        Some((pending.origin, pending.publication.value(), selector))
+        Some((pending.origin, [
+            pending.client_id_word, pending.publication.value(), selector, pending.origin.dispatch.epoch(),
+        ]))
     });
     let first = rows.next();
     if rows.next().is_some() { return Err(()); }
@@ -289,12 +303,12 @@ unsafe fn publication_owner(selector: u64) -> Option<&'static mut Construction> 
 /// admission or accepting an interim Call on the physical source.
 pub(super) unsafe fn acknowledge_prepared_reply(
     origin: SystemThreadHandlePublicationOrigin,
-    public: u64,
-    selector: u64,
+    [client_id_word, public, selector, epoch]: [u64; 4],
 ) -> bool {
     let Some(pending) = publication_owner(selector).and_then(|row| row.pending_publication.as_mut())
     else { return false; };
     if pending.origin != origin || pending.publication.value() != public
+        || pending.client_id_word != client_id_word || origin.dispatch.epoch() != epoch
         || pending.prepared_reply_acknowledged
     { return false; }
     pending.prepared_reply_acknowledged = true;
@@ -310,16 +324,18 @@ pub(super) unsafe fn finish_public_handle_publication(
     public: u64,
     selector: u64,
     origin_epoch: u64,
+    client_id_word: u64,
 ) -> PublicHandlePublicationResult {
     let Some(row) = publication_owner(selector) else { return PublicHandlePublicationResult::Uncertain; };
     let Some(pending) = row.pending_publication.as_mut() else { return PublicHandlePublicationResult::Uncertain; };
     let origin = pending.origin;
     if !pending.prepared_reply_acknowledged || pending.publication_attempted
-        || pending.publication.value() != public
+        || origin.is_publish || !current.is_publish
+        || pending.publication.value() != public || pending.client_id_word != client_id_word
         || origin.dispatch.epoch() != origin_epoch || current.creator != origin.creator
         || current.route != origin.route || current.source != origin.source || current.reply == 0
         || current.dispatch.lane() != origin.dispatch.lane()
-        || !(current.dispatch == origin.dispatch && current.reply != origin.reply
+        || !(current.dispatch == origin.dispatch
             || matches!(origin.source.kind, PhysicalSourceKind::SystemThread { .. })
                 && current.dispatch.epoch() > origin_epoch)
     { return PublicHandlePublicationResult::Uncertain; }

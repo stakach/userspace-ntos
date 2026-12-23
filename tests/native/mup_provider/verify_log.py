@@ -151,7 +151,7 @@ def is_kernel_handle(value):
     return value & tag == tag and value != tag and value & 3 == 0
 
 
-def verify_system_thread_target(lines, thread, table, target_pid, wait_position):
+def verify_system_thread_target(lines, thread, lifetime, wait_position):
     """The explicit Process slot is closed independently before waiting on the child."""
     created = []
     closed = []
@@ -160,9 +160,10 @@ def verify_system_thread_target(lines, thread, table, target_pid, wait_position)
         if "[thread-target-" in line:
             match = re.fullmatch(
                 r"\[thread-target-created\] process=(0x[0-9a-f]{16}) "
-                r"thread=(0x[0-9a-f]{16}) status=0x00000000", line)
+                r"thread=(0x[0-9a-f]{16}) status=0x00000000 "
+                r"pid=(0x[0-9a-f]{16}) tid=(0x[0-9a-f]{16})", line)
             if match:
-                created.append((at, int(match[1], 16), int(match[2], 16)))
+                created.append((at, *(int(value, 16) for value in match.groups())))
                 continue
             match = re.fullmatch(
                 r"\[thread-target-closed\] process=(0x[0-9a-f]{16}) close=0x00000000", line)
@@ -178,7 +179,16 @@ def verify_system_thread_target(lines, thread, table, target_pid, wait_position)
             removals.append((at, int(match[1], 16), match.group(2, 3, 4)))
     if len(created) != 1 or len(closed) != 1:
         raise ValueError("missing or duplicate explicit System Thread target receipt")
-    begin, process, child = created[0]
+    begin, process, child, pid, tid = created[0]
+    table, _, caller_tid, _, target_pid, target_tid, _ = lifetime
+    # The wait pins the exact canonical thread. Both driver outputs must be
+    # zero-extended allocated PM IDs and identify that child, never its waiter.
+    if (any(value == 0 or value > 0xffffffff or value & 3 for value in (pid, tid))
+            or pid == tid or tid == int(caller_tid)
+            or (pid, tid) != (int(target_pid), int(target_tid))):
+        raise ValueError("invalid or foreign CLIENT_ID for explicit System Thread")
+    if table != target_pid:
+        raise ValueError("tagged Thread wait table differs from System worker process")
     end, returned = closed[0]
     if not is_kernel_handle(process) or process == thread or child != thread or returned != process:
         raise ValueError("wrong Process or Thread handle in explicit target proof")
@@ -260,11 +270,7 @@ def verify_system_thread_wait(text, *, focused=False):
     if len(parks) != 1 or parks[0][0] >= records[0][0]:
         raise ValueError("missing or duplicate exact finite Thread wait park")
     position, identity, lifetime = parks[0]
-    # This probe creates a System worker with an explicit kernel-table handle.
-    table, _, _, _, target_pid, _, _ = lifetime
-    if table != target_pid:
-        raise ValueError("tagged Thread wait table differs from System worker process")
-    verify_system_thread_target(lines, handle, table, target_pid, position)
+    verify_system_thread_target(lines, handle, lifetime, position)
     matched = [(at, status) for at, key, status in acks if key == identity]
     if len(matched) != 1 or matched[0][0] <= position or matched[0][1] != 0x102:
         raise ValueError("missing or incorrect exact finite Thread wait ACK")

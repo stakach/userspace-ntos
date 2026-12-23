@@ -20345,11 +20345,11 @@ unsafe fn park_system_thread_output_uncertain() -> ! {
 /// Only the canonical follow-up status acknowledges the exact provider copyout. A malformed
 /// reply may have entered publication: retain the caller lane and its output, never replay.
 unsafe fn acknowledge_system_thread_handle_output(
-    handle_out: u64, handle: u64, selector: u64, origin_epoch: u64,
+    handle_out: u64, client_id: u64, handle: u64, selector: u64, origin_epoch: u64, result: u64,
 ) -> i32 {
     let (info, status, r1, r2, r3) = call_on4_raw(
         (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL << 12) | 4,
-        handle, selector, origin_epoch, 0,
+        handle, selector, origin_epoch, result,
     );
     if info != 4 || status > u64::from(u32::MAX) || [r1, r2, r3] != [0; 3] {
         park_system_thread_output_uncertain();
@@ -20360,6 +20360,11 @@ unsafe fn acknowledge_system_thread_handle_output(
     // The exact root owner has acknowledged an understood abort. Only then is clearing the
     // copied output safe; a malformed or uncertain publication must preserve it.
     write_unaligned(handle_out as *mut u64, 0);
+    if client_id != 0 {
+        write_unaligned(client_id as *mut nt_ntdll_layout::ClientId, nt_ntdll_layout::ClientId {
+            unique_process: 0, unique_thread: 0,
+        });
+    }
     status
 }
 
@@ -20402,7 +20407,18 @@ extern "win64" fn s_ps_create_system_thread(
     start_routine: u64,
     start_context: u64,
 ) -> i32 {
+    use nt_ntdll_layout::ClientId;
+    // Validate both output spans before any write, including local failure cleanup.
+    let Some(handle_end) = handle_out.checked_add(core::mem::size_of::<u64>() as u64)
+        else { return STATUS_INVALID_PARAMETER; };
     if handle_out == 0 { return STATUS_INVALID_PARAMETER; }
+    if client_id != 0 {
+        let Some(id_end) = client_id.checked_add(core::mem::size_of::<ClientId>() as u64)
+            else { return STATUS_INVALID_PARAMETER; };
+        if client_id < handle_end && handle_out < id_end {
+            return STATUS_INVALID_PARAMETER;
+        }
+    }
     let attributes = match unsafe { capture_system_thread_object_attributes(object_attributes) } {
         Ok(attributes) => attributes,
         Err(status) => {
@@ -20410,29 +20426,40 @@ extern "win64" fn s_ps_create_system_thread(
             return status;
         }
     };
-    let (info, status, handle, selector, origin_epoch) = unsafe {
+    let (info, result, handle, selector, origin_epoch) = unsafe {
         call_on6_raw(
             (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 6,
             start_routine,
             start_context,
             u64::from(attributes),
             process_handle,
-            client_id,
+            u64::from(client_id != 0),
             u64::from(desired_access),
         )
     };
     unsafe {
-        if info != 4 || status > u64::from(u32::MAX) {
-            park_system_thread_output_uncertain();
-        }
-        let status = status as u32 as i32;
-        if status != STATUS_SUCCESS {
+        if info != 4 { park_system_thread_output_uncertain(); }
+        // Only a zero-extended negative NTSTATUS can certify a failed CREATE.
+        // A requested TID may itself have the status sign bit set.
+        if result != 0 && result <= u64::from(u32::MAX) {
+            let status = result as u32 as i32;
             if status >= 0 || [handle, selector, origin_epoch] != [0; 3] {
                 park_system_thread_output_uncertain();
             }
             write_unaligned(handle_out as *mut u64, 0);
             return status;
         }
+        let ids = if client_id != 0 {
+            let pid = (result >> 32) as u32;
+            let tid = result as u32;
+            if nt_process::native_handle::system_thread_client_id_word(pid, tid) != Some(result) {
+                park_system_thread_output_uncertain();
+            }
+            Some(ClientId { unique_process: u64::from(pid), unique_thread: u64::from(tid) })
+        } else {
+            if result != 0 { park_system_thread_output_uncertain(); }
+            None
+        };
         // A prepared value is newly issued. Only the requested table tag and
         // a nonzero, aligned slot are valid before the first provider write.
         use nt_process::native_handle::{KERNEL_HANDLE_TAG, OBJ_KERNEL_HANDLE};
@@ -20445,7 +20472,12 @@ extern "win64" fn s_ps_create_system_thread(
         // A successful first Reply only prepared an opaque, still-invisible handle. Copy the
         // value to the provider's output before the exact publication request.
         write_unaligned(handle_out as *mut u64, handle);
-        acknowledge_system_thread_handle_output(handle_out, handle, selector, origin_epoch)
+        if let Some(ids) = ids {
+            write_unaligned(client_id as *mut ClientId, ids);
+        }
+        acknowledge_system_thread_handle_output(
+            handle_out, client_id, handle, selector, origin_epoch, result,
+        )
     }
 }
 
@@ -76707,6 +76739,7 @@ unsafe fn capture_system_thread_publication_call(
     let creator = crate::provider_registry_caller::resolve(ch)?;
     Ok((instance, inst, hosted_thread_resources::SystemThreadHandlePublicationOrigin {
         creator, route, source, dispatch, reply,
+        is_publish: message.info() == ((FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL << 12) | 4),
     }))
 }
 
@@ -76728,27 +76761,26 @@ unsafe fn capture_new_system_thread_create_call(
 /// Unrelated Replies must not infer publication authority from numeric words.
 pub(crate) unsafe fn prepared_system_thread_reply_at(
     ch: &crate::spawn_hosts::PumpChannel, reply: u64,
-) -> Result<Option<(u64, u64, u64)>, ()> {
+) -> Result<Option<[u64; 4]>, ()> {
     let Some(route) = ch.ingress_route else { return Ok(None); };
-    let Some((origin, value, selector)) = hosted_thread_resources::prepared_reply_for(route, reply)?
+    let Some((origin, words)) = hosted_thread_resources::prepared_reply_for(route, reply)?
         else { return Ok(None); };
     let (_, _, current) = capture_system_thread_publication_call(ch, route.badge(), reply,
         (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 6, None, false).map_err(|_| ())?;
     if current != origin { return Err(()); }
-    Ok(Some((value, selector, origin.dispatch.epoch())))
+    Ok(Some(words))
 }
 
 /// Called only immediately after a positively acknowledged native create Reply, while the
 /// same stored Call and exact admitted dispatch still own its original response.
 pub(crate) unsafe fn acknowledge_prepared_system_thread_reply(
-    ch: &crate::spawn_hosts::PumpChannel, reply: u64, value: u64, selector: u64, origin_epoch: u64,
+    ch: &crate::spawn_hosts::PumpChannel, reply: u64, words: [u64; 4],
 ) -> bool {
     let Some(route) = ch.ingress_route else { return false; };
     let Ok((_, _, origin)) = capture_system_thread_publication_call(ch, route.badge(), reply,
         (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL << 12) | 6, None, true)
         else { return false; };
-    origin.dispatch.epoch() == origin_epoch
-        && hosted_thread_resources::acknowledge_prepared_reply(origin, value, selector)
+    hosted_thread_resources::acknowledge_prepared_reply(origin, words)
 }
 
 /// A provider can acknowledge copyout only through a fresh admitted Call. A definitive
@@ -76756,17 +76788,21 @@ pub(crate) unsafe fn acknowledge_prepared_system_thread_reply(
 /// leaves its publication owner intact and grants no status Reply.
 pub(crate) fn service_hosted_driver_ps_publish_system_thread_handle(
     ch: &crate::spawn_hosts::PumpChannel,
-    value: u64, selector: u64, origin_epoch: u64, op: u64,
+    value: u64, selector: u64, origin_epoch: u64, client_id_word: u64,
     caller_badge: u64, active_reply_cap: u64,
 ) -> Option<(i32, u64, u64, u64)> {
     use hosted_thread_resources::PublicHandlePublicationResult as Result;
-    if value == 0 || selector == 0 || origin_epoch == 0 || op != 0 { return None; }
+    if value == 0 || selector == 0 || origin_epoch == 0 { return None; }
     let (_, _, current) = unsafe {
         capture_system_thread_publication_call(ch, caller_badge, active_reply_cap,
             (FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL << 12) | 4,
-            Some(&[value, selector, origin_epoch, op]), false)
+            Some(&[value, selector, origin_epoch, client_id_word]), false)
     }.ok()?;
-    match unsafe { hosted_thread_resources::finish_public_handle_publication(current, value, selector, origin_epoch) } {
+    match unsafe {
+        hosted_thread_resources::finish_public_handle_publication(
+            current, value, selector, origin_epoch, client_id_word,
+        )
+    } {
         Result::Published { instance, handle } => {
             unsafe { retry_exited_hosted_system_thread_after_publication(instance, handle); }
             static RECEIPTS: AtomicU64 = AtomicU64::new(0);
@@ -76823,27 +76859,10 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
         return (STATUS_INVALID_HANDLE, 0, 0, 0);
     };
-    if start_routine == 0 {
+    // MR4 is solely an output request bit. ClientId itself stays in the provider.
+    if start_routine == 0 || client_id > 1 {
         HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
         return (STATUS_INVALID_PARAMETER, 0, 0, 0);
-    }
-    if client_id != 0 {
-        HOSTED_DRIVER_SYSTEM_THREAD_CREATE_REJECTS.fetch_add(1, Ordering::Relaxed);
-        if request <= 8 {
-            print_str(b"[driver-thread] PsCreateSystemThread unsupported shape inst=");
-            print_u64(instance as u64);
-            print_str(b" attrs/process/client=");
-            print_hex((object_attributes >> 32) as u32);
-            print_hex(object_attributes as u32);
-            print_str(b"/");
-            print_hex((process_handle >> 32) as u32);
-            print_hex(process_handle as u32);
-            print_str(b"/");
-            print_hex((client_id >> 32) as u32);
-            print_hex(client_id as u32);
-            print_str(b"\n");
-        }
-        return (STATUS_NOT_IMPLEMENTED, 0, 0, 0);
     }
 
     // MR2 contains driver-captured anonymous attributes, never an address in the
@@ -76973,7 +76992,9 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
         *hosted_driver_thread_runtimes_mut().last()
             .expect("newly retained system thread runtime")
     };
-    let (public_handle, selector) = match unsafe { hosted_thread_resources::publish_object(runtime, origin, granted_access, handle_attributes) } {
+    let (public_handle, selector) = match unsafe {
+        hosted_thread_resources::publish_object(runtime, origin, granted_access, handle_attributes, client_id == 1)
+    } {
         Ok(prepared) => prepared,
         Err(status) => {
             unsafe {

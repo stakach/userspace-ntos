@@ -143,9 +143,12 @@ fn explicit_target_refusals_preserve_precise_status_before_any_grant(){
     assert_eq!(admit(KERNEL_OUTSIDE,0x1000,0,0xffff_ffff_8000_0044,0).0,STATUS_INVALID_PARAMETER);
 }
 #[test]
-fn remaining_client_id_shape_and_invalid_inputs_are_not_silently_ignored(){
+fn client_id_accepts_only_the_request_bit_before_any_effect(){
     assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,1,0).0,STATUS_INVALID_HANDLE);
-    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,0,1).0,STATUS_NOT_IMPLEMENTED);
+    assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,0,1).0,STATUS_SUCCESS);
+    for malformed in [2,0x1000,u64::MAX] {
+        assert_eq!(admit(KERNEL_SYSTEM,0x1000,0,0,malformed).0,STATUS_INVALID_PARAMETER);
+    }
     assert_eq!(admit(KERNEL_SYSTEM,0,0,0,0).0,STATUS_INVALID_PARAMETER);
 }
 "#;

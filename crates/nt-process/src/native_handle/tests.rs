@@ -1,5 +1,17 @@
 use super::*;
 
+#[test]
+fn system_thread_client_id_result_is_disjoint_from_status_and_preserves_both_ids() {
+    for (pid, tid) in [(0, 4), (4, 0), (4, 4), (5, 8), (4, 10), (u32::MAX, 4)] {
+        assert_eq!(system_thread_client_id_word(pid, tid), None);
+    }
+    for (pid, tid) in [(4, 8), (0x8000_0004, 0xc000_0008), (0xffff_fff8, 0xffff_fffc)] {
+        let word = system_thread_client_id_word(pid, tid).unwrap();
+        assert!(word > u64::from(u32::MAX));
+        assert_eq!(((word >> 32) as u32, word as u32), (pid, tid));
+    }
+}
+
 fn fixture() -> (
     ProcessManager,
     NativeHandleCaller,

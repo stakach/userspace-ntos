@@ -2137,19 +2137,19 @@ unsafe fn reply_with_info(ch: &PumpChannel, reply: u64, info: u64, words: [u64; 
                 Ok(prepared) => prepared,
                 Err(()) => return false,
             };
-            if let Some((value, selector, origin_epoch)) = prepared {
-                if info != 4 || payload[..len] != [0, value, selector, origin_epoch] {
+            if let Some(words) = prepared {
+                if info != 4 || payload[..len] != words {
                     return false;
                 }
             }
             let result = runtime::reply_with_info(route, reply, info, &payload[..len]);
             if labeled && result.is_err() { crate::print_str(b"[fsd-seh] retained reply refused\n"); }
             if result.is_err() { return false; }
-            if let Some((value, selector, origin_epoch)) = prepared {
+            if let Some(words) = prepared {
                 // The actual shared Reply has acknowledged. Record the exact owner before
                 // autonomous completion or adoption can replace its dispatch/Reply witness.
                 return crate::driver_launch::acknowledge_prepared_system_thread_reply(
-                    ch, reply, value, selector, origin_epoch,
+                    ch, reply, words,
                 );
             }
             true

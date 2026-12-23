@@ -19,7 +19,6 @@ fn item<'a>(source: &'a str, signature: &str) -> &'a str {
 #[test]
 fn actual_hosted_system_thread_path_preserves_requested_access() {
     let service = item(DRIVER, "pub(crate) fn service_hosted_driver_ps_create_system_thread(");
-    assert!(service.contains("if client_id != 0"));
     let target = service.find("resolve_system_thread_target(creator, process_handle)").unwrap();
     assert!(service.find("validate_native_system_thread_handle_scope(").unwrap() < target);
     assert!(target < service.find("let granted_access =").unwrap());
@@ -38,16 +37,20 @@ fn actual_hosted_system_thread_path_preserves_requested_access() {
     for selector in ["ipc_buffer_for_stack_pointer", "hosted_worker_component_base_from_rsp", "FSD_WORKER_IPCBUF_OFFSET"] {
         assert!(resolver.contains(selector));
     }
-    let publication = service.split_once("match unsafe { hosted_thread_resources::publish_object(")
-        .expect("actual canonical publication").1.split_once(" } {").unwrap().0;
+    let publication = service.split_once("hosted_thread_resources::publish_object(")
+        .expect("actual canonical publication").1.split_once("\n    } {").unwrap().0;
     let create = PUMP.split_once("} else if label == crate::driver_launch::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL")
         .unwrap().1.split_once("\n        } else if label").unwrap().0;
     let publish = PUMP.split_once("} else if label == crate::driver_launch::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL")
         .unwrap().1.split_once("\n        } else if label").unwrap().0;
     let kernel_flag = NATIVE_HANDLE.lines().find(|line| line.starts_with("pub const OBJ_KERNEL_HANDLE:")).unwrap();
     let kernel_tag = NATIVE_HANDLE.lines().find(|line| line.starts_with("pub const KERNEL_HANDLE_TAG:")).unwrap();
-    let mut fixture = format!("mod nt_component_suspension {{ {} }}\nmod nt_hosted_runtime {{ {OBJECT} }}\nmod nt_ntdll_layout {{\n#[repr(C)]\n#[derive(Copy, Clone, Debug, Default)]\n{}\n}}\n{kernel_flag}\n{kernel_tag}\n{SUPPORT}",
-        MESSAGE.split("\n#[cfg(test)]").next().unwrap(), item(LAYOUT, "pub struct ObjectAttributes {"));
+    let granularity = include_str!("../../nt-process/src/lib.rs").lines()
+        .find(|line| line.starts_with("pub const CLIENT_ID_GRANULARITY:")).unwrap();
+    let mut fixture = format!("{granularity}\nmod nt_component_suspension {{ {} }}\nmod nt_hosted_runtime {{ {OBJECT} }}\nmod nt_ntdll_layout {{\n#[repr(C)]\n#[derive(Copy, Clone, Debug, Default)]\n{}\n#[repr(C)]\n{}\n}}\n{kernel_flag}\n{kernel_tag}\n{}",
+        MESSAGE.split("\n#[cfg(test)]").next().unwrap(), item(LAYOUT, "pub struct ObjectAttributes {"),
+        item(LAYOUT, "pub struct ClientId {"),
+        SUPPORT.replace("/* client-id codec */", item(NATIVE_HANDLE, "pub fn system_thread_client_id_word(")));
     fixture.push_str("\nmod hosted_thread_resources { use super::*;\n#[derive(Clone, Copy, Debug, PartialEq, Eq)]\n");
     fixture.push_str(item(RESOURCES, "pub(super) struct SystemThreadHandlePublicationOrigin"));
     fixture.push('\n');
@@ -89,7 +92,7 @@ fn actual_hosted_system_thread_path_preserves_requested_access() {
     }
     fixture.push_str(&format!("\nfn scope(creator: nt_process::native_handle::NativeHandleCaller, object_attributes: u64) -> Result<u32,u32> {{ unsafe {{ {scope} }} }}\n"));
     fixture.push_str(&format!("\nfn grant(creator: nt_process::native_handle::NativeHandleCaller, desired_access: u32) -> Result<u32,u32> {{ unsafe {{ {grant} }} }}\n"));
-    fixture.push_str(&format!("\nfn publish(runtime: HostedDriverThreadRuntime, origin: SystemThreadHandlePublicationOrigin, granted_access:u32, handle_attributes:u32) -> Result<(u64,u64), u32> {{ unsafe {{ hosted_thread_resources::publish_object({publication} }} }}\n"));
+    fixture.push_str(&format!("\nfn publish_requested(runtime: HostedDriverThreadRuntime, origin: SystemThreadHandlePublicationOrigin, granted_access:u32, handle_attributes:u32, client_id:u64) -> Result<(u64,u64), u32> {{ unsafe {{ hosted_thread_resources::publish_object({publication} }} }}\n"));
     fixture.push_str(CASES);
     let dir = std::env::temp_dir().join(format!("ntos-system-thread-access-{}-{}", std::process::id(),
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
@@ -159,8 +162,8 @@ mod nt_status {
 
 const REQUESTED_ACCESS: u32 = 0x40;
 const CREATOR: u32 = 41;
-const WORKER_PID: u32 = 42;
-const WORKER_TID: u32 = 43;
+const WORKER_PID: u32 = 48;
+const WORKER_TID: u32 = 52;
 const PUBLIC: u32 = 44;
 const BODY: u64 = 0x10000;
 const BADGE: u64 = 15;
@@ -174,6 +177,7 @@ mod nt_process {
     pub struct ClientId { pub unique_process: u32, pub unique_thread: u32 }
     pub mod native_handle {
         use super::super::*;
+        /* client-id codec */
         pub use super::super::{KERNEL_HANDLE_TAG, OBJ_KERNEL_HANDLE};
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub struct NativeHandleCaller(pub u32);
@@ -224,10 +228,10 @@ struct PhysicalSource { kind:PhysicalSourceKind, tcb:u64 }
 const ORIGIN:SystemThreadHandlePublicationOrigin=SystemThreadHandlePublicationOrigin{
     creator:NativeHandleCaller(CREATOR), route:PeerRoute(10),
     source:PhysicalSource{kind:PhysicalSourceKind::SystemThread{handle:11},tcb:12},
-    dispatch:LaneDispatchIdentity(13,29), reply:REPLY,
+    dispatch:LaneDispatchIdentity(13,29), reply:REPLY, is_publish:false,
 };
 const CURRENT:SystemThreadHandlePublicationOrigin=SystemThreadHandlePublicationOrigin{
-    dispatch:LaneDispatchIdentity(13,32),reply:PUBLISH_REPLY,..ORIGIN
+    dispatch:LaneDispatchIdentity(13,32),reply:PUBLISH_REPLY,is_publish:true,..ORIGIN
 };
 const SELECTOR:u64=1;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -359,33 +363,38 @@ fn captured(info:u64, args:[u64;6]) -> PumpMessage {
     let [m0,m1,m2,m3]=received.registers();
     PumpMessage { badge:received.badge(), mi:received.info(), m0,m1,m2,m3,m4:received.word(4).unwrap_or(0), received:Some(received) }
 }
+fn publish(runtime:HostedDriverThreadRuntime,origin:SystemThreadHandlePublicationOrigin,
+    granted_access:u32,handle_attributes:u32)->Result<(u64,u64),u32>{
+    publish_requested(runtime,origin,granted_access,handle_attributes,0)
+}
 mod driver_launch {
     use super::*;
     pub const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL:u64=super::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_LABEL;
     pub const FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL:u64=super::FSD_SERVICE_PS_CREATE_SYSTEM_THREAD_PUBLISH_LABEL;
     pub fn service_hosted_driver_ps_create_system_thread(_: &PumpChannel, start:u64, context:u64, attrs:u64,
         process:u64, client:u64, desired_access:u32, badge:u64, reply:u64) -> (i32,u64,u64,u64) {
-        assert_eq!((start,context,process,client,badge,reply),(0x1000,0x2000,0,0,BADGE,REPLY));
+        assert_eq!((start,context,process,badge,reply),(0x1000,0x2000,0,BADGE,REPLY));
+        assert!(client<=1);
         let handle_attributes=match scope(ORIGIN.creator,attrs) {
             Ok(value)=>value,Err(status)=>return (status as i32,0,0,0),
         };
         let granted_access=match grant(ORIGIN.creator,desired_access) {
             Ok(value)=>value,Err(status)=>return (status as i32,0,0,0),
         };
-        match publish(RUNTIME, ORIGIN, granted_access, handle_attributes) {
+        match publish_requested(RUNTIME, ORIGIN, granted_access, handle_attributes, client) {
             Ok((value,selector))=>(0,value,selector,ORIGIN.dispatch.epoch()),
             Err(status)=>(status as i32,0,0,0),
         }
     }
-    pub fn prepared_system_thread_reply_at(_: &PumpChannel,reply:u64)->Result<Option<(u64,u64,u64)>,()> {
+    pub fn prepared_system_thread_reply_at(_: &PumpChannel,reply:u64)->Result<Option<[u64;4]>,()> {
         unsafe { hosted_thread_resources::prepared_reply_for(ORIGIN.route,reply).map(|row|
-            row.map(|(origin,value,selector)|{ assert_eq!(origin,ORIGIN); (value,selector,origin.dispatch.epoch()) })) }
+            row.map(|(origin,words)|{ assert_eq!(origin,ORIGIN); words })) }
     }
     pub fn service_hosted_driver_ps_publish_system_thread_handle(_: &PumpChannel,value:u64,selector:u64,
-        epoch:u64,reserved:u64,badge:u64,reply:u64)->Option<(i32,u64,u64,u64)> {
-        assert_eq!((reserved,badge,reply),(0,BADGE,PUBLISH_REPLY));
+        epoch:u64,echo:u64,badge:u64,reply:u64)->Option<(i32,u64,u64,u64)> {
+        assert_eq!((badge,reply),(BADGE,PUBLISH_REPLY));
         // Simulate only the already authenticated current Call, not a publication decision.
-        match unsafe { hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,epoch) } {
+        match unsafe { hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,epoch,echo) } {
             PublicHandlePublicationResult::Published{instance,handle}=>{
                 unsafe { retry_exited_hosted_system_thread_after_publication(instance,handle); } Some((0,0,0,0))
             }
@@ -401,11 +410,11 @@ fn pump_reply_recv4_traced(_: &PumpChannel, reply:u64, n:u64, status:u64, handle
     selector:u64,epoch:u64,_:Option<()>,prepare:bool,_:Option<()>,_:Option<()>) -> PumpMessage {
     assert_eq!(n,4);
     assert_eq!(reply,if prepare{REPLY}else{PUBLISH_REPLY});
-    if prepare && status==0 {
+    if prepare && handle!=0 {
         // The physical Reply sink acknowledges only the exact retained prepared owner.
         unsafe {
             assert!(!PM_VISIBLE);
-            assert!(hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,handle,selector));
+            assert!(hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,[status,handle,selector,epoch]));
         }
     }
     PumpMessage{received:None,badge:BADGE,mi:n,m0:status,m1:handle,m2:selector,m3:epoch,m4:0}
@@ -478,12 +487,12 @@ fn exact_owner_requires_ack_current_source_and_origin_epoch() {
     let epoch=ORIGIN.dispatch.epoch();
     unsafe {
         assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),1);
-        assert_eq!(hosted_thread_resources::prepared_reply_for(ORIGIN.route,ORIGIN.reply),Ok(Some((ORIGIN,value,selector))));
-        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,epoch),PublicHandlePublicationResult::Uncertain));
-        assert!(!hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,value+4,selector));
-        assert!(!hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,value,selector+1));
-        assert!(hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,value,selector));
-        assert!(!hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,value,selector));
+        assert_eq!(hosted_thread_resources::prepared_reply_for(ORIGIN.route,ORIGIN.reply),Ok(Some((ORIGIN,[0,value,selector,epoch]))));
+        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,epoch,0),PublicHandlePublicationResult::Uncertain));
+        assert!(!hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,[0,value+4,selector,ORIGIN.dispatch.epoch()]));
+        assert!(!hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,[0,value,selector+1,ORIGIN.dispatch.epoch()]));
+        assert!(hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,[0,value,selector,ORIGIN.dispatch.epoch()]));
+        assert!(!hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,[0,value,selector,ORIGIN.dispatch.epoch()]));
         assert_eq!(hosted_thread_resources::prepared_reply_for(ORIGIN.route,ORIGIN.reply),Ok(None));
         for current in [
             ORIGIN,
@@ -493,18 +502,18 @@ fn exact_owner_requires_ack_current_source_and_origin_epoch() {
             SystemThreadHandlePublicationOrigin{dispatch:LaneDispatchIdentity(99,32),..CURRENT},
             SystemThreadHandlePublicationOrigin{dispatch:LaneDispatchIdentity(13,28),..CURRENT},
         ] {
-            assert!(matches!(hosted_thread_resources::finish_public_handle_publication(current,value,selector,epoch),PublicHandlePublicationResult::Uncertain));
+            assert!(matches!(hosted_thread_resources::finish_public_handle_publication(current,value,selector,epoch,0),PublicHandlePublicationResult::Uncertain));
         }
-        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,epoch-1),PublicHandlePublicationResult::Uncertain));
+        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,epoch-1,0),PublicHandlePublicationResult::Uncertain));
         assert_eq!(*std::ptr::addr_of!(PM_PUBLISH_CALLS),0);
         assert!(!PM_VISIBLE);
         let row=owner(RUNTIME.construction);
         row.shared_retired=true; row.stopped=true;
-        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,epoch),
+        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,epoch,0),
             PublicHandlePublicationResult::Published{instance:2,handle:72}));
         assert!(PM_VISIBLE);
         assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),0);
-        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,epoch),PublicHandlePublicationResult::Uncertain));
+        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,epoch,0),PublicHandlePublicationResult::Uncertain));
         assert_eq!(*std::ptr::addr_of!(PM_PUBLISH_CALLS),1);
         hosted_thread_resources::retire_confirmed_publications(ORIGIN.route,ORIGIN.source);
         assert!(PM_VISIBLE);
@@ -517,11 +526,11 @@ fn ordinary_interim_publication_requires_same_dispatch_new_reply() {
     let origin=SystemThreadHandlePublicationOrigin{source:PhysicalSource{kind:PhysicalSourceKind::Primary,..ORIGIN.source},..ORIGIN};
     let (value,selector)=publish(RUNTIME,origin,REQUESTED_ACCESS,0).unwrap();
     unsafe {
-        assert!(hosted_thread_resources::acknowledge_prepared_reply(origin,value,selector));
-        let later=SystemThreadHandlePublicationOrigin{dispatch:CURRENT.dispatch,reply:PUBLISH_REPLY,..origin};
-        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(later,value,selector,origin.dispatch.epoch()),PublicHandlePublicationResult::Uncertain));
-        let interim=SystemThreadHandlePublicationOrigin{reply:PUBLISH_REPLY,..origin};
-        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(interim,value,selector,origin.dispatch.epoch()),PublicHandlePublicationResult::Published{..}));
+        assert!(hosted_thread_resources::acknowledge_prepared_reply(origin,[0,value,selector,origin.dispatch.epoch()]));
+        let later=SystemThreadHandlePublicationOrigin{dispatch:CURRENT.dispatch,reply:PUBLISH_REPLY,is_publish:true,..origin};
+        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(later,value,selector,origin.dispatch.epoch(),0),PublicHandlePublicationResult::Uncertain));
+        let interim=SystemThreadHandlePublicationOrigin{reply:PUBLISH_REPLY,is_publish:true,..origin};
+        assert!(matches!(hosted_thread_resources::finish_public_handle_publication(interim,value,selector,origin.dispatch.epoch(),0),PublicHandlePublicationResult::Published{..}));
     }
 }
 #[test]
@@ -530,10 +539,10 @@ fn refusal_needs_exact_abort_and_uncertain_attempt_is_not_replayed() {
         reset();
         let (value,selector)=publish(RUNTIME,ORIGIN,REQUESTED_ACCESS,0).unwrap();
         unsafe {
-            assert!(hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,value,selector));
+            assert!(hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,[0,value,selector,ORIGIN.dispatch.epoch()]));
             PM_REFUSE_PUBLISH=true;
             PM_REFUSE_ABORT=refuse_abort;
-            let result=hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,ORIGIN.dispatch.epoch());
+            let result=hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,ORIGIN.dispatch.epoch(),0);
             if refuse_abort {
                 assert!(matches!(result,PublicHandlePublicationResult::Uncertain));
                 assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),1);
@@ -546,7 +555,7 @@ fn refusal_needs_exact_abort_and_uncertain_attempt_is_not_replayed() {
             assert!(!PM_VISIBLE);
             assert_eq!(*std::ptr::addr_of!(PM_PUBLISH_CALLS),1);
             assert_eq!(*std::ptr::addr_of!(PM_ABORT_CALLS),1);
-            assert!(matches!(hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,ORIGIN.dispatch.epoch()),PublicHandlePublicationResult::Uncertain));
+            assert!(matches!(hosted_thread_resources::finish_public_handle_publication(CURRENT,value,selector,ORIGIN.dispatch.epoch(),0),PublicHandlePublicationResult::Uncertain));
             assert_eq!(*std::ptr::addr_of!(PM_PUBLISH_CALLS),1);
             assert_eq!(*std::ptr::addr_of!(PM_ABORT_CALLS),1);
         }
@@ -562,7 +571,7 @@ fn retirement_reclaims_only_creator_exact_bound_owner_and_retries_shared_target_
         hosted_thread_resources::retire_confirmed_publications(ORIGIN.route,PhysicalSource{tcb:99,..ORIGIN.source});
         assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),1);
         assert_eq!(*std::ptr::addr_of!(PM_ABORT_CALLS),0);
-        assert!(hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,value,selector));
+        assert!(hosted_thread_resources::acknowledge_prepared_reply(ORIGIN,[0,value,selector,ORIGIN.dispatch.epoch()]));
         assert!(hosted_thread_resources::withdraw_unreturned_public_handle(RUNTIME,ORIGIN,value).is_err());
         hosted_thread_resources::retire_confirmed_publications(ORIGIN.route,ORIGIN.source);
         assert_eq!(*std::ptr::addr_of!(PENDING_PUBLICATIONS),0);
@@ -592,6 +601,19 @@ fn pre_reply_withdrawal_requires_same_origin_and_preserves_failed_abort() {
         assert!(!PM_VISIBLE);
         assert_eq!(*std::ptr::addr_of!(CLEANUPS),0);
     }
+}
+#[test]
+fn requested_client_id_uses_the_bound_worker_and_independent_handle() {
+    reset();
+    expect_grant(REQUESTED_ACCESS,REQUESTED_ACCESS);
+    let mut output=0u64;
+    let mut client=[u64::MAX;2];
+    let status=s_ps_create_system_thread(&mut output as *mut u64 as u64,REQUESTED_ACCESS,0,0,
+        client.as_mut_ptr() as u64,0x1000,0x2000);
+    assert_eq!((status,output),(STATUS_SUCCESS,u64::from(PUBLIC)));
+    assert_eq!(client,[u64::from(WORKER_PID),u64::from(WORKER_TID)]);
+    assert_published(REQUESTED_ACCESS,0,output);
+    unsafe { assert!(PM_VISIBLE); assert_eq!(*std::ptr::addr_of!(PM_PUBLISH_CALLS),1); }
 }
 #[test]
 fn caller_transports_desired_access_as_owned_sixth_word() {

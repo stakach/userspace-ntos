@@ -12,7 +12,8 @@ PROVIDER = "file=0x0000010007000200 generation=0x0000000000000007"
 def target_receipts(thread):
     process = "0xffffffff80000128"
     return [
-        f"[thread-target-created] process={process} thread={thread.removeprefix('handle=')} status=0x00000000",
+        f"[thread-target-created] process={process} thread={thread.removeprefix('handle=')} "
+        "status=0x00000000 pid=0x0000000000000004 tid=0x0000000000000018",
         f"[native-process-close] handle={process} table=4 target-pid=4 removed=1",
         f"[thread-target-closed] process={process} close=0x00000000",
     ]
@@ -208,7 +209,7 @@ class MupFailureLogTests(unittest.TestCase):
             f"[thread-wait-closed] {thread} close=0x00000000",
         ]
         legacy = primary_lines()
-        identity = "table=4 caller-pid=4 caller-tid=20 caller-gen=2 target-pid=4 target-tid=21 target-gen=3"
+        identity = "table=4 caller-pid=4 caller-tid=20 caller-gen=2 target-pid=4 target-tid=24 target-gen=3"
         kernel_park = (
             f"[native-thread-wait-park] {thread} token=17 route=21 epoch=30 "
             f"reply=40 timeout=-1000000 {identity}"
@@ -235,6 +236,36 @@ class MupFailureLogTests(unittest.TestCase):
             with self.subTest(proof="exact canonical close"):
                 self.assertEqual(result.returncode, 0, result.stderr)
             proof = [kernel_park, *insert_close(exact), kernel_ack, *legacy]
+            # The old proof contained no CLIENT_ID. A complete handle lifecycle
+            # alone cannot prove both caller-owned output fields were populated.
+            old = targets.copy()
+            old[0] = old[0].split(" pid=")[0]
+            self.assertNotEqual(gate(proof, old).returncode, 0)
+            for field, value in [
+                ("pid", "0x0000000000000000"),
+                ("pid", "0x0000000000000008"),
+                ("pid", "0x0000000100000004"),
+                ("tid", "0x0000000000000000"),
+                ("tid", "0x0000000000000014"),  # waiting caller, not the child
+                ("tid", "0x0000000000000004"),
+                ("tid", "0xffffffff8000012c"),
+                ("tid", "0x0000000100000018"),
+                ("tid", "0x00000018"),
+            ]:
+                changed = targets.copy()
+                changed[0] = re.sub(rf"{field}=0x[0-9a-f]+", f"{field}={value}", changed[0])
+                with self.subTest(invalid_client_id=(field, value)):
+                    self.assertNotEqual(gate(proof, changed).returncode, 0)
+            # Mutate ALL native witnesses and the driver together. Matching
+            # malformed or colliding IDs are not canonical PM identities.
+            for tid, accepted in [(4, False), (20, False), (25, False),
+                                  (0x100000018, False), (0x12345678, True)]:
+                changed = targets.copy()
+                changed[0] = changed[0].replace("tid=0x0000000000000018", f"tid=0x{tid:016x}")
+                changed_proof = [line.replace("target-tid=24", f"target-tid={tid}") for line in proof]
+                with self.subTest(consistent_target_id=tid):
+                    result = gate(changed_proof, changed)
+                    self.assertEqual(result.returncode == 0, accepted, result.stderr)
             for prefix in ([], targets[::-1], [*targets, targets[0]],
                            [targets[0], targets[2]], [*targets[:2], *targets[1:]]):
                 with self.subTest(invalid_process_receipts=prefix):
@@ -339,7 +370,7 @@ class MupFailureLogTests(unittest.TestCase):
                 ("caller-tid=20", "caller-tid=22"),
                 ("caller-gen=2", "caller-gen=3"),
                 ("target-pid=4", "target-pid=5"),
-                ("target-tid=21", "target-tid=22"),
+                ("target-tid=24", "target-tid=28"),
                 ("target-gen=3", "target-gen=4"),
                 (thread, "handle=0xffffffff8000012d"),
             ]:
@@ -363,7 +394,7 @@ class MupFailureLogTests(unittest.TestCase):
         from pathlib import Path
 
         thread = "handle=0xffffffff8000012c"
-        identity = "table=4 caller-pid=4 caller-tid=20 caller-gen=2 target-pid=4 target-tid=21 target-gen=3"
+        identity = "table=4 caller-pid=4 caller-tid=20 caller-gen=2 target-pid=4 target-tid=24 target-gen=3"
         kernel_only = "[mup-provider-gate] kernel-only native service loop; win32k admission deferred"
         probe = f"[thread-wait-probe] {thread} poll=0x00000102 timeout=0x00000102"
         child = f"[thread-wait-child] {thread} event=0x00000000"

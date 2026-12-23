@@ -2448,14 +2448,17 @@ pub(crate) unsafe fn defer_reply_until_ticket_restored(
 /// Only an exact prepared generation authorizes the create Reply. A known failure may
 /// leave the pump only after its invisible bound owner has actually been withdrawn.
 fn system_thread_create_reply_ready(
-    status: i32, handle: u64, selector: u64, origin_epoch: u64,
-    prepared: Result<Option<(u64, u64, u64)>, ()>,
-) -> bool {
-    if status == 0 {
-        handle != 0 && selector != 0 && origin_epoch != 0
-            && prepared == Ok(Some((handle, selector, origin_epoch)))
-    } else {
-        status < 0 && [handle, selector, origin_epoch] == [0; 3] && prepared == Ok(None)
+    status: i32, handle: u64, selector: u64, origin_epoch: u64, client_id_request: u64,
+    prepared: Result<Option<[u64; 4]>, ()>,
+) -> Option<u64> {
+    // Failures are zero-extended NTSTATUS. Only the prepared owner may supply
+    // the success word, either zero or the requested pair of canonical IDs.
+    match prepared.ok()? {
+        Some([word, value, key, epoch]) if status == 0 && handle != 0 && selector != 0
+            && origin_epoch != 0 && [value, key, epoch] == [handle, selector, origin_epoch]
+            && u64::from(word != 0) == client_id_request => Some(word),
+        None if status < 0 && [handle, selector, origin_epoch] == [0; 3] => Some(status as u32 as u64),
+        _ => None,
     }
 }
 
@@ -2509,7 +2512,7 @@ unsafe fn pump_reply_recv4_traced(
         crate::print_str(b" reply=");
         crate::print_u64(reply_cap);
         crate::print_str(b" status=0x");
-        crate::print_hex(reply_r0 as u32);
+        crate::print_hex(if reply_r0 > u64::from(u32::MAX) { 0 } else { reply_r0 as u32 });
         crate::print_str(b"\n");
     }
     let reply_started = file_pump_diagnostic::start(ch);
@@ -5474,14 +5477,15 @@ unsafe fn component_pump_loop(
                 ),
                 None => (nt_status::NtStatus::INVALID_PARAMETER.raw(), 0, 0, 0),
             };
-            if !system_thread_create_reply_ready(status, handle, selector, origin_epoch,
-                crate::driver_launch::prepared_system_thread_reply_at(ch, *reply_cap))
-            {
+            let Some(result_word) = system_thread_create_reply_ready(
+                status, handle, selector, origin_epoch, msg.m4,
+                crate::driver_launch::prepared_system_thread_reply_at(ch, *reply_cap),
+            ) else {
                 outcome.wall(msg);
                 break;
-            }
+            };
             msg = pump_reply_recv4_traced(
-                ch, *reply_cap, 4, status as u32 as u64, handle, selector, origin_epoch,
+                ch, *reply_cap, 4, result_word, handle, selector, origin_epoch,
                 None, true, None, None,
             );
             continue;
