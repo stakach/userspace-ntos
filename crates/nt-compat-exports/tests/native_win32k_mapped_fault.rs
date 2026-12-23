@@ -15,11 +15,28 @@ fn win32k_mapped_section_faults_require_the_client_alias() {
         .trim_end_matches("#[inline(never)]");
     assert!(router.contains("unsafe fn pump_service_win32k_foreign_fault("));
 
+    let service = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+    let begin = service
+        .find("pub(crate) unsafe fn service_admit_section_alias(")
+        .unwrap();
+    let until = begin + service[begin..].find("\n}").unwrap() + 2;
+    let admission = &service[begin..until];
+    let copy = include_str!("../../../components/ntos-executive/src/exec_virtual_memory_copy.rs");
+    let begin = copy
+        .find("pub(crate) unsafe fn prepare_mapped_section_alias(")
+        .unwrap();
+    let until = copy
+        .find("    unsafe fn prepare_copy_page_checked(")
+        .unwrap();
+    let prepare = &copy[begin..until];
+    let admission = ADMISSION_FIXTURE
+        .replace("/* PREPARE */", prepare)
+        .replace("/* SERVICE */", admission);
     let dir = std::env::temp_dir().join(format!("nt-win32k-mapped-fault-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let input = dir.join("router.rs");
     let binary = dir.join("router-tests");
-    std::fs::write(&input, format!("{PORTS}\n{router}\n{CASES}")).unwrap();
+    std::fs::write(&input, format!("{PORTS}\n{router}\n{CASES}\n{admission}")).unwrap();
     let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .args(["--edition=2021", "--test", "-Awarnings"])
         .arg(&input)
@@ -200,5 +217,64 @@ fn native_hard_walls_precede_both_mapping_effects() {
 fn client_instruction_fetch_is_never_a_data_mapping() {
     section(HIGH, Ok(true));
     assert_eq!(fault(HIGH, 0x10, false, 1), (false, vec![]));
+}
+"#;
+
+const ADMISSION_FIXTURE: &str = r#"
+mod service {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static SERVICE_DELAY_DRAIN_HANDLER: AtomicUsize = AtomicUsize::new(0);
+    const RW_NX: u64 = 3;
+    const RO_NX: u64 = 1;
+    fn hosted_thread_memory_access(_: u64, _: u64, _: u64) -> Result<(),u32> { Ok(()) }
+    mod nt_fs { pub const STATUS_INVALID_HANDLE: u32 = 0xc0000008; }
+    mod nt_address_space {
+        pub use super::super::nt_address_space::*;
+        pub mod copy { pub use super::super::PrepareMode; }
+    }
+    #[derive(Clone, Copy, Debug)]
+    pub enum PrepareMode { Inspect, Capture }
+    enum FaultAccess { Read, Write }
+    struct Failure(u32);
+    type MemoryCopyFailure = Failure;
+    impl Failure { fn status(self) -> u32 { self.0 } }
+    struct ExecNtHandler {
+        deferred: Option<u64>,
+        guard: bool,
+    }
+    impl ExecNtHandler {
+        fn hosted_process_generation(&self, _: usize) -> Option<u64> { Some(CH.client_generation) }
+        fn prepare_copy_page_checked(&mut self, _: usize, page: u64, _: FaultAccess,
+                                     mode: PrepareMode) -> Result<(),Failure> {
+            if self.guard {
+                if matches!(mode, PrepareMode::Capture) { self.guard = false; }
+                return Err(Failure(0x80000001));
+            }
+            if matches!(mode, PrepareMode::Capture) { self.deferred = Some(page); }
+            Err(Failure(0xc0000006))
+        }
+        /* PREPARE */
+    }
+    /* SERVICE */
+
+    #[test]
+    fn provider_fault_cannot_reissue_the_outer_syscall_or_consume_its_guard() {
+        let page = HIGH & !0xfff;
+        section(page, Ok(true));
+        let mut owner = ExecNtHandler {deferred: Some(0x123000), guard:false};
+        SERVICE_DELAY_DRAIN_HANDLER.store(&mut owner as *mut _ as usize, Ordering::Release);
+        let request = |generation| unsafe { service_admit_section_alias(CH.client_pi, page, false, generation) };
+        assert_eq!(request(Some(CH.client_generation)), Err(0xc0000006));
+        assert_eq!(owner.deferred, Some(0x123000));
+        owner.guard = true;
+        assert_eq!(request(Some(CH.client_generation)), Err(0x80000001));
+        assert!(owner.guard);
+        assert_eq!(request(None), Err(0x80000001));
+        assert!(!owner.guard);
+        assert_eq!(request(None), Err(0xc0000006));
+        assert_eq!(owner.deferred, Some(page));
+        SERVICE_DELAY_DRAIN_HANDLER.store(0, Ordering::Release);
+    }
 }
 "#;
