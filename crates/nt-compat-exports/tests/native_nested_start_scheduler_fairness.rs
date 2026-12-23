@@ -131,6 +131,7 @@ struct Route(u64);
 struct Parent(u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Dispatch { route: Route, epoch: u64 }
+mod nt_component_suspension { pub(super) type LaneDispatchIdentity = super::Dispatch; }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Ticket(u64);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -151,7 +152,7 @@ struct PumpChannel {
     reply_cap: u64, child_work_capable: bool,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct PumpResult { scheduler_yielded: bool, reply_cap: u64 }
+struct PumpResult { scheduler_yielded: bool, reply_cap: u64, nested_restore_yield: Option<Ticket> }
 struct EnteredPump {
     channel: PumpChannel,
     route: Option<Route>,
@@ -214,7 +215,7 @@ mod scsi_srb_pump_owner {
 mod refusal {
     use super::*;
     pub enum Invariant { YieldedCanonicalReply, YieldedReceiveContinuation }
-    pub fn retain_uncertain(_: Invariant, _: &mut PumpChannel, _: &mut PumpResult, _: bool) {
+    pub fn retain_uncertain(_: Invariant, _: &PumpChannel, _: &mut PumpResult, _: bool) {
         UNCERTAIN.store(true, Ordering::SeqCst);
     }
 }
@@ -222,6 +223,7 @@ mod spawn_hosts {
     use super::*;
     pub mod shared_ingress { pub mod owner { pub mod runtime {
         use super::super::super::super::*;
+        pub fn channel_route(channel: &PumpChannel) -> Result<Option<Route>, ()> { Ok(channel.ingress_route) }
         pub fn dispatch(route: Route) -> Result<Dispatch, ()> {
             (route == START_ROUTE).then_some(Dispatch { route, epoch: 1_888 }).ok_or(())
         }
@@ -274,7 +276,7 @@ mod spawn_hosts {
                 Ordering::SeqCst,
             );
             return Ok(PumpResult { scheduler_yielded: demand != 0,
-                reply_cap: ADOPTED_REPLY });
+                reply_cap: ADOPTED_REPLY, nested_restore_yield: None });
         }
         Ok(PumpResult { scheduler_yielded: demand != 0, ..*previous })
     }
@@ -299,7 +301,7 @@ unsafe fn nested_start(child_work_capable: bool) -> HostedPumpRestore {
             child_work_capable,
         },
         route: Some(START_ROUTE), caller: None, parent: Some(OUTER_PARENT),
-        result: PumpResult { scheduler_yielded: true, reply_cap: START_REPLY },
+        result: PumpResult { scheduler_yielded: true, reply_cap: START_REPLY, nested_restore_yield: None },
         step: SchedulerYieldStep::Service, resume: ReceiveResume::SchedulerService,
         ordinals: (None, None),
     })
@@ -460,5 +462,55 @@ fn changed_physical_reply_never_becomes_a_retained_start_authority() {
     assert_eq!(entered.channel.reply_cap, START_REPLY);
     assert_eq!(RECEIVES.load(Ordering::SeqCst), 1);
     assert!(UNCERTAIN.load(Ordering::SeqCst));
+}
+
+fn root_scheduler_receive() -> EnteredPump {
+    EnteredPump {
+        channel: PumpChannel {
+            shared_va: 0x1000, tcb: 216_198, ingress_route: Some(START_ROUTE),
+            reply_cap: START_REPLY, child_work_capable: false,
+        },
+        route: Some(START_ROUTE), caller: None, parent: None,
+        result: PumpResult { scheduler_yielded: true, reply_cap: START_REPLY, nested_restore_yield: None },
+        step: SchedulerYieldStep::Service, resume: ReceiveResume::SchedulerService,
+        ordinals: (None, None),
+    }
+}
+
+#[test]
+fn root_page_scheduler_receive_retains_the_new_reply_if_next_service_refuses() {
+    reset();
+    REFUSE_SERVICE.store(false, Ordering::SeqCst);
+    let mut entered = root_scheduler_receive();
+    let mut page = win32k_glue::RootMaintenanceReceivePage;
+    let scope = ComponentSchedulerScope;
+    assert!(matches!(unsafe { drive_scheduler_receive_once(&scope, &mut entered,
+        None, None, Some(&mut page)) }, SchedulerReceiveIteration::Continue));
+    REFUSE_SERVICE.store(true, Ordering::SeqCst);
+    let SchedulerReceiveIteration::Retained(pending) = (unsafe {
+        drive_scheduler_receive_once(&scope, &mut entered, None, None, Some(&mut page))
+    }) else { panic!("the refused second service must keep the entered receive") };
+    assert_eq!(pending.entered.channel.reply_cap, ADOPTED_REPLY);
+    assert_eq!(pending.entered.result.reply_cap, ADOPTED_REPLY);
+    assert_eq!(pending.origin, SchedulerYieldOrigin::ServiceRefused);
+    assert_eq!(RECEIVES.load(Ordering::SeqCst), 1);
+    assert!(!UNCERTAIN.load(Ordering::SeqCst));
+}
+
+#[test]
+fn root_page_scheduler_receive_fences_an_unattributed_adopted_reply() {
+    reset();
+    REFUSE_SERVICE.store(false, Ordering::SeqCst);
+    CORRUPT_ADOPTED_REPLY.store(true, Ordering::SeqCst);
+    let mut entered = root_scheduler_receive();
+    let mut page = win32k_glue::RootMaintenanceReceivePage;
+    let SchedulerReceiveIteration::Retained(pending) = (unsafe {
+        drive_scheduler_receive_once(&ComponentSchedulerScope, &mut entered,
+            None, None, Some(&mut page))
+    }) else { panic!("a receipt with a foreign current Reply must remain retained") };
+    assert_eq!(pending.origin, SchedulerYieldOrigin::PhysicalParkRetained);
+    assert!(!pending.retryable());
+    assert!(UNCERTAIN.load(Ordering::SeqCst));
+    assert_eq!(RECEIVES.load(Ordering::SeqCst), 1);
 }
 "#;
