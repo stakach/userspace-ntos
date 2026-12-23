@@ -107,6 +107,9 @@ class DarkStartArrowTests(unittest.TestCase):
     def test_one_recovered_frame_cannot_authorize_a_click(self):
         self.run_start_sequence(("aim-1", "neutral", "aim-24", "neutral"), click_at=None)
 
+    def test_hover_match_does_not_renew_the_missing_frame_allowance(self):
+        self.run_start_sequence(("aim-1", "neutral", "aim-24", "neutral", "aim-24"), click_at=None)
+
     def run_start_sequence(self, sequence, *, click_at):
         # Put the verified crop back at its original coordinates in a constant
         # black padding. The crop hashes above prove the recorded evidence; the
