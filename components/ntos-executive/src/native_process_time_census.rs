@@ -7,7 +7,8 @@ use super::*;
 use nt_hosted_runtime::{HotIoCost, HotProcessCost, OwnerTableCost,
     SetupOwnerCensusGate, SetupOwnerIdentity, SetupOwnerPairValidity, SetupOwnerReceipt,
     SetupOwnerSample, SetupWaitedApplication, select_unique_waited_application,
-    top_owner_table_delta};
+    top_owner_table_delta, SampledScInterval, SampledScObservation,
+    sampled_sc_context_signature, sampled_sc_interval};
 use nt_syscall::NativeService;
 
 const FAMILY_COUNT: usize = 5;
@@ -61,7 +62,28 @@ struct FamilyTotal { calls: u64, failed: u64, ticks: u64, max_ticks: u64 }
 impl FamilyTotal { const EMPTY: Self = Self { calls: 0, failed: 0, ticks: 0, max_ticks: 0 }; }
 
 #[derive(Clone, Copy)]
-struct ScBaseline { signature: u64, count: u64, bound_us: u64, donated_us: u64, at_100ns: u64 }
+struct ScBaseline {
+    signature: u64,
+    count: u64,
+    bound_us: u64,
+    donated_us: u64,
+    at_100ns: u64,
+    sampled_process: Option<SetupOwnerIdentity>,
+    sampled_signature: u64,
+    scan_start_100ns: Option<u64>,
+    scan_end_100ns: Option<u64>,
+}
+
+impl ScBaseline {
+    fn observation(self) -> Option<SampledScObservation> {
+        Some(SampledScObservation {
+            process: self.sampled_process?, signature: self.sampled_signature,
+            count: self.count, start_100ns: self.scan_start_100ns,
+            end_100ns: self.scan_end_100ns, bound_us: self.bound_us,
+            donated_us: self.donated_us, failures: 0,
+        })
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Row {
@@ -99,6 +121,8 @@ impl Row {
 #[derive(Clone, Copy)]
 struct ScScan {
     signature: u64,
+    sampled_signature: u64,
+    sampled_pid: Option<u32>,
     count: u64,
     bound_us: u64,
     donated_us: u64,
@@ -109,7 +133,8 @@ struct ScScan {
 }
 
 impl ScScan {
-    const EMPTY: Self = Self { signature: 0, count: 0, bound_us: 0,
+    const EMPTY: Self = Self { signature: 0, sampled_signature: 0, sampled_pid: None,
+        count: 0, bound_us: 0,
         donated_us: 0, parked: 0, failures: 0, single_tid: 0, single_badge: 0 };
 }
 
@@ -265,7 +290,8 @@ pub(crate) fn sample_after_census(handler: &ExecNtHandler) {
     let census = CENSUS_PERIODIC_DUMPS.load(Ordering::Acquire);
     if census == 0 || census == unsafe { LAST_CENSUS } { return; }
     unsafe { LAST_CENSUS = census; }
-    let now_100ns = crate::monotonic_time_100ns();
+    let scan_start_100ns = crate::diagnostic_time_100ns();
+    let now_100ns = scan_start_100ns.unwrap_or_else(crate::monotonic_time_100ns);
     let rows = unsafe { &mut *core::ptr::addr_of_mut!(ROWS) };
     let setup_pi = crate::serial_records::is_root_executor()
         .then(|| observed_logon_child_pi(handler, rows)).flatten();
@@ -283,18 +309,22 @@ pub(crate) fn sample_after_census(handler: &ExecNtHandler) {
         let scan = &mut scans[pi];
         scan.count = scan.count.saturating_add(1);
         if scan.count == 1 {
+            scan.sampled_pid = Some(binding.process.pid);
             scan.single_tid = binding.tid;
             scan.single_badge = binding.badge;
         } else {
+            if scan.sampled_pid != Some(binding.process.pid) {
+                scan.sampled_pid = None;
+            }
             scan.single_tid = 0;
             scan.single_badge = 0;
         }
         scan.parked = scan.parked.saturating_add(u64::from(
             thread_wait_state_badge_parked(binding.badge)));
-        if lifetime.is_none() {
+        let Some(lifetime) = lifetime else {
             scan.failures = scan.failures.saturating_add(1);
             continue;
-        }
+        };
         if sc_reads == MAX_SC_READS_PER_CENSUS {
             scan.failures = scan.failures.saturating_add(1);
             unsafe { SC_OVERFLOW = SC_OVERFLOW.saturating_add(1); }
@@ -308,6 +338,8 @@ pub(crate) fn sample_after_census(handler: &ExecNtHandler) {
         // A changed live-thread set invalidates this interval's delta; do not infer zero CPU.
         scan.signature ^= binding.tid.wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ sc.rotate_left(17) ^ binding.badge.rotate_left(31);
+        scan.sampled_signature ^= sampled_sc_context_signature(
+            binding.tid, lifetime.generation(), sc, binding.badge);
         match sel4_rt::sched_context_read_runtime(sc) {
             Ok(runtime) => {
                 scan.bound_us = scan.bound_us.saturating_add(runtime.bound_time_us);
@@ -316,13 +348,25 @@ pub(crate) fn sample_after_census(handler: &ExecNtHandler) {
             Err(_) => scan.failures = scan.failures.saturating_add(1),
         }
     }
+    let scan_end_100ns = crate::diagnostic_time_100ns();
     for (pi, scan) in scans.into_iter().enumerate() {
         let row = &mut rows[pi];
         if row.generation == 0 { continue; }
         row.live_threads = scan.count;
         row.parked_threads = scan.parked;
         row.sc_failures = row.sc_failures.saturating_add(scan.failures);
+        let mut sampled_interval = None;
         if scan.failures == 0 && scan.count != 0 {
+            let current = ScBaseline {
+                signature: scan.signature, count: scan.count,
+                bound_us: scan.bound_us, donated_us: scan.donated_us,
+                at_100ns: now_100ns,
+                sampled_process: scan.sampled_pid.map(|pid| SetupOwnerIdentity {
+                    process_index: pi, pid, generation: row.generation,
+                }),
+                sampled_signature: scan.sampled_signature,
+                scan_start_100ns, scan_end_100ns,
+            };
             if let Some(previous) = row.baseline {
                 if previous.signature == scan.signature && previous.count == scan.count
                     && scan.bound_us >= previous.bound_us
@@ -331,12 +375,13 @@ pub(crate) fn sample_after_census(handler: &ExecNtHandler) {
                     row.server_us = row.server_us.saturating_add(scan.donated_us - previous.donated_us);
                     row.wall_us = row.wall_us.saturating_add(
                         now_100ns.saturating_sub(previous.at_100ns) / 10);
+                    sampled_interval = previous.observation().zip(current.observation())
+                        .and_then(|(previous, current)| sampled_sc_interval(previous, current));
                 } else {
                     row.sc_gaps = row.sc_gaps.saturating_add(1);
                 }
             }
-            row.baseline = Some(ScBaseline { signature: scan.signature, count: scan.count,
-                bound_us: scan.bound_us, donated_us: scan.donated_us, at_100ns: now_100ns });
+            row.baseline = Some(current);
         } else {
             row.baseline = None;
         }
@@ -365,6 +410,9 @@ pub(crate) fn sample_after_census(handler: &ExecNtHandler) {
             || census.is_power_of_two()) {
             row.reported_calls = calls;
             print_row(pi, row);
+            if let Some(interval) = sampled_interval {
+                print_sampled_sc_interval(interval);
+            }
         }
     }
     if crate::serial_records::is_root_executor() {
@@ -503,6 +551,19 @@ fn print_setup_owner_receipt(handler: &ExecNtHandler, rows: &[Row; MAX_PI], now_
     print_u64(u64::from(receipt.ordinal)); print_str(b"/");
     print_u64(matching); print_str(b"/");
     print_u64(matching.min(2)); print_str(b"\n");
+}
+
+fn print_sampled_sc_interval(interval: SampledScInterval) {
+    print_str(b"[native-process-time-interval] pi/pid/gen/prev-start-100ns/prev-end-100ns/start-100ns/end-100ns/signature/threads/bound-us/donated-us=");
+    for (index, value) in [interval.process.process_index as u64,
+        u64::from(interval.process.pid), interval.process.generation,
+        interval.previous_start_100ns, interval.previous_end_100ns,
+        interval.start_100ns, interval.end_100ns, interval.signature, interval.count,
+        interval.bound_us, interval.donated_us].into_iter().enumerate() {
+        if index != 0 { print_str(b"/"); }
+        print_u64(value);
+    }
+    print_str(b"\n");
 }
 
 fn print_row(pi: usize, row: &Row) {

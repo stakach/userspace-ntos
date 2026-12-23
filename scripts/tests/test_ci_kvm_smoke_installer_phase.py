@@ -674,6 +674,26 @@ class InstallerPhaseTests(unittest.TestCase):
         self.assertEqual(result["overflow"], 0)
         self.assertEqual(row["loader_ms"], 0.5)
 
+    def test_sc_phase_reference_budget_keeps_complete_matches_or_none(self):
+        lines = [birth(356, 12, 100_000), loader_pair(356, 105_000, 110_000),
+                 *runtime_load(356), *runtime_load(356, ordinal=2)]
+        for i in range(9):
+            prev = 160_000 + i * 6000
+            current = prev + 6000
+            lines.append(sc_interval(356, 12, prev, prev + 100, current, current + 100,
+                                     bound_us=100, donated_us=10))
+        lines.extend([assignment(356, 12, 350_000), terminal(356, 12, 500_000)])
+        result = parse_installer_phases(lines, max_rows=1)
+        row, = result["rows"]
+        self.assertEqual(result["runtime_sc_overflow"], 0)
+        self.assertEqual(result["runtime_loader_overflow"], 0)
+        self.assertEqual(len(row["runtime_loads"]), 2)
+        self.assertEqual(len(row["runtime_sc_intervals"]), 9)
+        self.assertEqual([len(interval["phase_matches"]) for interval in row["runtime_sc_intervals"]],
+                         [2] * 8 + [0])
+        self.assertIn("phase-match-overflow", [error["reason"] for error in row["runtime_sc_invalid"]])
+        self.assertEqual(row["loader_ms"], 0.5)
+
 
 if __name__ == "__main__":
     unittest.main()
