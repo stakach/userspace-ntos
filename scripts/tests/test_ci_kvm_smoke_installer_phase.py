@@ -42,6 +42,15 @@ def runtime_load(pid, ordinal=1, start=120_000, name="newdev.dll"):
     ]
 
 
+def sc_interval(pid, generation, prev_start, prev_end, start, end, *, pi=17,
+                signature=123456, threads=2, bound_us=1200, donated_us=200):
+    values = (pi, pid, generation, prev_start, prev_end, start, end,
+              signature, threads, bound_us, donated_us)
+    return ("[native-process-time-interval] pi/pid/gen/prev-start-100ns/"
+            "prev-end-100ns/start-100ns/end-100ns/signature/threads/bound-us/donated-us="
+            + "/".join(map(str, values)))
+
+
 def assignment(pid, generation, tick, ordinal=1, total=1, client_file=1):
     return (f"[pnp-install-batch] child-pid/gen/file/ordinal/total="
             f"{pid}/{generation}/0x{client_file:x}/{ordinal}/{total} "
@@ -491,6 +500,179 @@ class InstallerPhaseTests(unittest.TestCase):
         self.assertEqual(row["runtime_loads"], [])
         self.assertIn({"ordinal": 1, "reason": "clock-duration-mismatch"},
                       row["runtime_loader_invalid"])
+
+    def test_sampled_sc_interval_contained_by_exact_loader_phase(self):
+        result = parse_installer_phases([
+            birth(356, 12, 100_000), loader_pair(356, 105_000, 110_000),
+            *runtime_load(356), sc_interval(356, 12, 160_000, 161_000, 210_000, 211_000),
+            assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+        ])
+        row, = result["rows"]
+        self.assertEqual(row["runtime_sc_intervals"], [{
+            "prev_start_100ns": 160_000, "prev_end_100ns": 161_000,
+            "start_100ns": 210_000, "end_100ns": 211_000,
+            "signature": 123456, "threads": 2, "bound_us": 1200, "donated_us": 200,
+            "phase_matches": [{"ordinal": 1, "stage": "snap",
+                               "relation": "sampled-sc-contained"}],
+        }])
+        self.assertEqual(row["runtime_sc_invalid"], [])
+        self.assertEqual(result["runtime_sc_overflow"], 0)
+        self.assertEqual(result["runtime_sc_unattributed"], 0)
+        self.assertEqual(row["loader_ms"], 0.5)
+        self.assertEqual(row["runtime_loads"][0]["snap_ms"], 7)
+
+    def test_sc_bracket_requires_both_scan_windows_outside_phase(self):
+        cases = (
+            ((140_000, 145_000, 235_000, 240_000),
+             [{"ordinal": 1, "stage": "snap", "relation": "sampled-sc-bracket"}]),
+            # Outer envelope encloses snap, but both observation windows intersect it.
+            ((140_000, 155_000, 225_000, 240_000), []),
+            # Only part of the phase may contribute to the observed delta.
+            ((140_000, 145_000, 180_000, 185_000), []),
+        )
+        for windows, matches in cases:
+            with self.subTest(windows=windows):
+                row, = parse_installer_phases([
+                    birth(356, 12, 100_000), *runtime_load(356),
+                    sc_interval(356, 12, *windows),
+                    assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+                ])["rows"]
+                interval, = row["runtime_sc_intervals"]
+                self.assertEqual(interval["phase_matches"], matches)
+                self.assertEqual((interval["bound_us"], interval["donated_us"]), (1200, 200))
+                self.assertEqual(row["runtime_sc_invalid"], [])
+
+    def test_nested_loader_phase_matches_reference_one_sc_interval(self):
+        outer = runtime_load(356)
+        inner = [
+            runtime_begin(356, 2, 270_000, "nested.dll"),
+            runtime_phase(356, 2, 280_000, "book", 0),
+            runtime_phase(356, 2, 290_000, "attach", 0),
+            runtime_end(356, 2, 300_000, ("-", "-", 0, 0, 2)),
+        ]
+        row, = parse_installer_phases([
+            birth(356, 12, 100_000), *outer[:4], *inner, *outer[4:],
+            sc_interval(356, 12, 281_000, 282_000, 287_000, 288_000,
+                        bound_us=250, donated_us=20),
+            assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+        ])["rows"]
+        interval, = row["runtime_sc_intervals"]
+        self.assertEqual((interval["bound_us"], interval["donated_us"]), (250, 20))
+        self.assertCountEqual(interval["phase_matches"], [
+            {"ordinal": 1, "stage": "attach", "relation": "sampled-sc-contained"},
+            {"ordinal": 2, "stage": "attach", "relation": "sampled-sc-contained"},
+        ])
+        self.assertEqual(row["runtime_sc_invalid"], [])
+
+    def test_sc_interval_pid_reuse_retains_exact_generation(self):
+        result = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356),
+            sc_interval(356, 12, 160_000, 161_000, 210_000, 211_000),
+            assignment(356, 12, 350_000), terminal(356, 12, 400_000),
+            birth(356, 13, 500_000), *runtime_load(356, start=520_000),
+            sc_interval(356, 13, 560_000, 561_000, 610_000, 611_000,
+                        signature=654321, bound_us=1300),
+            assignment(356, 13, 750_000, client_file=3), terminal(356, 13, 800_000),
+        ])
+        first, second = result["rows"]
+        self.assertEqual((first["generation"], second["generation"]), (12, 13))
+        first_interval, = first["runtime_sc_intervals"]
+        second_interval, = second["runtime_sc_intervals"]
+        self.assertEqual((first_interval["signature"], second_interval["signature"]),
+                         (123456, 654321))
+        self.assertEqual((first_interval["bound_us"], second_interval["bound_us"]), (1200, 1300))
+        self.assertEqual(result["runtime_sc_unattributed"], 0)
+
+    def test_sc_intervals_require_exact_pi_pid_generation_and_lifetime(self):
+        cases = (
+            sc_interval(356, 12, 160_000, 161_000, 210_000, 211_000, pi=18),
+            sc_interval(356, 13, 160_000, 161_000, 210_000, 211_000),
+            sc_interval(999, 12, 160_000, 161_000, 210_000, 211_000),
+            sc_interval(356, 12, 95_000, 101_000, 210_000, 211_000),
+            sc_interval(356, 12, 160_000, 161_000, 499_000, 501_000),
+        )
+        for receipt in cases:
+            with self.subTest(receipt=receipt):
+                result = parse_installer_phases([
+                    birth(356, 12, 100_000), *runtime_load(356), receipt,
+                    assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+                ])
+                row, = result["rows"]
+                self.assertEqual(row["runtime_sc_intervals"], [])
+                self.assertTrue(row["runtime_sc_invalid"] or result["runtime_sc_unattributed"])
+                self.assertEqual(len(row["runtime_loads"]), 1)
+
+    def test_sc_consecutive_intervals_share_one_endpoint_scan(self):
+        row, = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356),
+            sc_interval(356, 12, 160_000, 161_000, 190_000, 191_000),
+            sc_interval(356, 12, 190_000, 191_000, 210_000, 211_000, bound_us=700),
+            assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+        ])["rows"]
+        first, second = row["runtime_sc_intervals"]
+        self.assertEqual((first["start_100ns"], first["end_100ns"]),
+                         (second["prev_start_100ns"], second["prev_end_100ns"]))
+        self.assertEqual((first["bound_us"], second["bound_us"]), (1200, 700))
+        self.assertEqual(row["runtime_sc_invalid"], [])
+
+    def test_sc_duplicate_overlapping_or_conflicting_shared_scan_is_refused(self):
+        first = sc_interval(356, 12, 160_000, 161_000, 190_000, 191_000)
+        cases = (
+            first,
+            sc_interval(356, 12, 170_000, 171_000, 210_000, 211_000),
+            sc_interval(356, 12, 190_000, 191_000, 210_000, 211_000, signature=654321),
+            sc_interval(356, 12, 190_000, 191_000, 210_000, 211_000, threads=3),
+        )
+        for conflicting in cases:
+            with self.subTest(conflicting=conflicting):
+                row, = parse_installer_phases([
+                    birth(356, 12, 100_000), *runtime_load(356), first, conflicting,
+                    assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+                ])["rows"]
+                self.assertEqual(row["runtime_sc_intervals"], [])
+                self.assertTrue(row["runtime_sc_invalid"])
+                self.assertEqual(len(row["runtime_loads"]), 1)
+
+    def test_sc_malformed_or_nonmonotonic_receipt_preserves_loader_fields(self):
+        cases = (
+            sc_interval(356, 12, 161_000, 160_000, 210_000, 211_000),
+            sc_interval(356, 12, 160_000, 211_000, 210_000, 212_000),
+            sc_interval(356, 12, 160_000, 161_000, 211_000, 210_000),
+            sc_interval(356, 12, 160_000, 161_000, 210_000, 211_000, threads=0),
+            sc_interval(356, 12, 160_000, 161_000, 210_000, 211_000, bound_us=-1),
+            sc_interval(356, 12, 160_000, 161_000, 210_000, 211_000, donated_us=1 << 64),
+            sc_interval(356, 12, 160_000, 161_000, 210_000, 211_000).rsplit("/", 1)[0],
+        )
+        for receipt in cases:
+            with self.subTest(receipt=receipt):
+                result = parse_installer_phases([
+                    birth(356, 12, 100_000), loader_pair(356, 105_000, 110_000),
+                    *runtime_load(356), receipt,
+                    assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+                ])
+                row, = result["rows"]
+                self.assertEqual(row["runtime_sc_intervals"], [])
+                self.assertTrue(row["runtime_sc_invalid"] or result["runtime_sc_unattributed"])
+                self.assertEqual(row["loader_ms"], 0.5)
+                self.assertEqual(len(row["runtime_loads"]), 1)
+
+    def test_sc_overflow_is_bounded_and_keeps_runtime_and_startup_ledgers(self):
+        lines = [birth(356, 12, 100_000), loader_pair(356, 105_000, 110_000),
+                 *runtime_load(356)]
+        for i in range(128):
+            prev = 360_000 + i * 20_000
+            current = prev + 20_000
+            lines.append(sc_interval(356, 12, prev, prev + 1000, current, current + 1000,
+                                     bound_us=400, donated_us=0))
+        lines.extend([assignment(356, 12, 350_000), terminal(356, 12, 4_000_000)])
+        result = parse_installer_phases(lines, max_rows=1)
+        row, = result["rows"]
+        self.assertGreater(result["runtime_sc_overflow"], 0)
+        self.assertEqual(row["runtime_sc_intervals"], [])
+        self.assertEqual(result["runtime_loader_overflow"], 0)
+        self.assertEqual(len(row["runtime_loads"]), 1)
+        self.assertEqual(result["overflow"], 0)
+        self.assertEqual(row["loader_ms"], 0.5)
 
 
 if __name__ == "__main__":
