@@ -451,6 +451,47 @@ class InstallerPhaseTests(unittest.TestCase):
                       first["runtime_loader_invalid"])
         self.assertEqual(len(second["runtime_loads"]), 1)
 
+    def test_untimed_installer_identity_receipt_cannot_be_ignored(self):
+        for marker in (assignment(356, 12, 360_000), attach(356, 12, 360_000)):
+            with self.subTest(marker=marker):
+                row, = parse_installer_phases([
+                    birth(356, 12, 100_000), loader_pair(356, 105_000, 110_000),
+                    *runtime_load(356), assignment(356, 12, 350_000),
+                    marker.split(" at_100ns=")[0], terminal(356, 12, 500_000),
+                ])["rows"]
+                self.assertEqual(row["runtime_loads"], [])
+                self.assertIn({"ordinal": 1, "reason": "uncertain-installer-identity"},
+                              row["runtime_loader_invalid"])
+                self.assertEqual(row["loader_ms"], 0.5)
+                self.assertEqual(row["invalid"], [])
+
+    def test_duplicate_birth_after_terminal_cannot_hide_a_competing_lifetime(self):
+        result = parse_installer_phases([
+            birth(356, 12, 100_000), terminal(356, 12, 400_000),
+            birth(356, 13, 500_000), birth(356, 12, 510_000),
+            *runtime_load(356, start=520_000), assignment(356, 13, 750_000),
+            terminal(356, 13, 800_000),
+        ])
+        self.assertTrue(all(not row["runtime_loads"] for row in result["rows"]))
+
+    def test_runtime_receipt_requires_positive_process_generation(self):
+        row, = parse_installer_phases([
+            birth(356, 0, 100_000), *runtime_load(356),
+            assignment(356, 0, 350_000), terminal(356, 0, 500_000),
+        ])["rows"]
+        self.assertEqual(row["runtime_loads"], [])
+
+    def test_reported_phase_cannot_exceed_reported_whole_load(self):
+        row, = parse_installer_phases([
+            birth(356, 12, 100_000), runtime_begin(356, 1, 120_000),
+            runtime_phase(356, 1, 150_000, "map", 2),
+            runtime_end(356, 1, 340_000, (2, "-", "-", "-", 1)),
+            assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+        ])["rows"]
+        self.assertEqual(row["runtime_loads"], [])
+        self.assertIn({"ordinal": 1, "reason": "clock-duration-mismatch"},
+                      row["runtime_loader_invalid"])
+
 
 if __name__ == "__main__":
     unittest.main()
