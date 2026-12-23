@@ -15,6 +15,33 @@ def loader_pair(pid, start, end):
             f"tsc=0x1 qpc-start=0x{start:x} qpc-end=0x{end:x}")
 
 
+def runtime_begin(pid, ordinal, tick, name="newdev.dll"):
+    return (f'[dbg] [ldr-runtime] begin n={ordinal} pid=0x{pid:016x} '
+            f'qpc=0x{tick:016x} name="{name}"')
+
+
+def runtime_phase(pid, ordinal, tick, stage, duration):
+    return (f"[dbg] [ldr-runtime] phase n={ordinal} pid=0x{pid:016x} "
+            f"qpc=0x{tick:016x} stage={stage} phase-ms={duration}")
+
+
+def runtime_end(pid, ordinal, tick, durations=(2, 7, 2, 5, 21), status=0):
+    return (f"[dbg] [ldr-runtime] end n={ordinal} pid=0x{pid:016x} "
+            f"qpc=0x{tick:016x} status=0x{status:016x} map/snap/book/attach/elapsed-ms="
+            + "/".join(map(str, durations)))
+
+
+def runtime_load(pid, ordinal=1, start=120_000, name="newdev.dll"):
+    return [
+        runtime_begin(pid, ordinal, start, name),
+        runtime_phase(pid, ordinal, start + 30_000, "map", 2),
+        runtime_phase(pid, ordinal, start + 110_000, "snap", 7),
+        runtime_phase(pid, ordinal, start + 140_000, "book", 2),
+        runtime_phase(pid, ordinal, start + 200_000, "attach", 5),
+        runtime_end(pid, ordinal, start + 220_000),
+    ]
+
+
 def assignment(pid, generation, tick, ordinal=1, total=1, client_file=1):
     return (f"[pnp-install-batch] child-pid/gen/file/ordinal/total="
             f"{pid}/{generation}/0x{client_file:x}/{ordinal}/{total} "
@@ -220,6 +247,133 @@ class InstallerPhaseTests(unittest.TestCase):
                 self.assertIsNone(row["loader_start_100ns"])
                 self.assertIsNone(row["loader_end_100ns"])
                 self.assertIsNone(row["loader_ms"])
+
+    def test_runtime_load_before_enum_joins_exact_installer_child(self):
+        result = parse_installer_phases([
+            birth(356, 12, 100_000), loader_pair(356, 105_000, 110_000),
+            *runtime_load(356),
+            attach(356, 12, 350_000), assignment(356, 12, 360_000),
+            enum_open(356, 12, 370_000), terminal(356, 12, 500_000),
+        ])
+        row, = result["rows"]
+        self.assertTrue(row["installer_observed"])
+        self.assertEqual(row["runtime_loads"], [{
+            "ordinal": 1, "name": "newdev.dll", "start_100ns": 120_000,
+            "end_100ns": 340_000, "status": 0, "map_ms": 2, "snap_ms": 7,
+            "book_ms": 2, "attach_ms": 5, "elapsed_ms": 21,
+        }])
+        self.assertEqual(row["runtime_loader_invalid"], [])
+        self.assertEqual(result["runtime_loader_overflow"], 0)
+        self.assertEqual(result["runtime_loader_unattributed"], 0)
+        self.assertEqual(row["loader_ms"], 0.5)
+        self.assertEqual(row["loader_to_enum_ms"], 26)
+        self.assertEqual(row["invalid"], [])
+
+    def test_process_local_runtime_ordinal_can_repeat_after_pid_reuse(self):
+        result = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356),
+            assignment(356, 12, 350_000), terminal(356, 12, 400_000),
+            birth(356, 13, 500_000), *runtime_load(356, start=520_000, name="second.dll"),
+            assignment(356, 13, 750_000, client_file=3), terminal(356, 13, 800_000),
+        ])
+        self.assertEqual([(row["generation"], [(load["ordinal"], load["name"])
+                                               for load in row["runtime_loads"]])
+                          for row in result["rows"]],
+                         [(12, [(1, "newdev.dll")]), (13, [(1, "second.dll")])])
+        self.assertEqual(result["runtime_loader_unattributed"], 0)
+
+    def test_nested_runtime_loads_remain_separate_transactions(self):
+        outer = runtime_load(356)
+        inner = [
+            runtime_begin(356, 2, 270_000, "nested.dll"),
+            runtime_phase(356, 2, 280_000, "book", 0),
+            runtime_phase(356, 2, 290_000, "attach", 0),
+            runtime_end(356, 2, 300_000, ("-", "-", 0, 0, 2)),
+        ]
+        row, = parse_installer_phases([
+            birth(356, 12, 100_000), *outer[:4], *inner, *outer[4:],
+            assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+        ])["rows"]
+        loads = sorted(row["runtime_loads"], key=lambda load: load["ordinal"])
+        self.assertEqual([(load["ordinal"], load["elapsed_ms"]) for load in loads],
+                         [(1, 21), (2, 2)])
+        self.assertIsNone(loads[1]["map_ms"])
+        self.assertIsNone(loads[1]["snap_ms"])
+        self.assertEqual(row["runtime_loader_invalid"], [])
+
+    def test_completed_failed_runtime_load_retains_known_measured_phase(self):
+        row, = parse_installer_phases([
+            birth(356, 12, 100_000), runtime_begin(356, 1, 120_000),
+            runtime_phase(356, 1, 150_000, "map", 2),
+            runtime_end(356, 1, 160_000, (2, "-", "-", "-", 3), 0xc0000135),
+            assignment(356, 12, 170_000), terminal(356, 12, 500_000),
+        ])["rows"]
+        load, = row["runtime_loads"]
+        self.assertEqual(load["status"], 0xc0000135)
+        self.assertEqual(load["map_ms"], 2)
+        self.assertIsNone(load["snap_ms"])
+        self.assertIsNone(load["attach_ms"])
+
+    def test_ambiguous_or_unborn_runtime_load_cannot_be_attributed(self):
+        cases = (
+            [birth(356, 12, 100_000), birth(356, 13, 110_000),
+             *runtime_load(356), terminal(356, 12, 400_000), terminal(356, 13, 500_000)],
+            [birth(356, 12, 100_000), *runtime_load(356)],
+            [birth(356, 12, 100_000), *runtime_load(999), terminal(356, 12, 500_000)],
+        )
+        for lines in cases:
+            with self.subTest(lines=lines):
+                result = parse_installer_phases(lines)
+                self.assertTrue(all(not row["runtime_loads"] for row in result["rows"]))
+                self.assertEqual(result["runtime_loader_unattributed"], 1)
+
+    def test_runtime_load_crossing_terminal_is_not_assigned_to_next_generation(self):
+        result = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356), terminal(356, 12, 260_000),
+            birth(356, 13, 270_000), terminal(356, 13, 500_000),
+        ])
+        self.assertTrue(all(not row["runtime_loads"] for row in result["rows"]))
+
+    def test_invalid_runtime_transactions_leave_startup_loader_duration_intact(self):
+        load = runtime_load(356)
+        cases = (
+            (load[:-1], "incomplete"),
+            ([load[0], *load], "duplicate-begin"),
+            ([*load[:2], load[1], *load[2:]], "duplicate-phase"),
+            ([*load, load[-1]], "duplicate-end"),
+            ([*load[:2], runtime_phase(356, 1, 140_000, "snap", 7), *load[3:]],
+             "nonmonotonic"),
+            ([*load[:-1], runtime_end(356, 1, 340_000, (2, 8, 2, 5, 21))],
+             "phase-end-mismatch"),
+            ([load[0], *load[2:]], "phase-end-mismatch"),
+            ([*load[:-1], runtime_end(356, 1, 0)], "unknown-time"),
+            ([*load[:-1], runtime_end(356, 1, 340_000, (2, 7, 2, 5, "-"))],
+             "unknown-time"),
+            ([*load[:-1], load[-1].replace(" qpc=0x0000000000053020", "")], "incomplete"),
+        )
+        for receipts, reason in cases:
+            with self.subTest(reason=reason, receipts=receipts):
+                row, = parse_installer_phases([
+                    birth(356, 12, 100_000), loader_pair(356, 105_000, 110_000),
+                    *receipts, assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+                ])["rows"]
+                self.assertEqual(row["runtime_loads"], [])
+                self.assertIn({"ordinal": 1, "reason": reason}, row["runtime_loader_invalid"])
+                self.assertEqual(row["loader_ms"], 0.5)
+                self.assertEqual(row["invalid"], [])
+
+    def test_runtime_overflow_cannot_invalidate_or_reuse_startup_ledger(self):
+        lines = [birth(356, 12, 100_000), loader_pair(356, 105_000, 110_000)]
+        for ordinal in range(1, 129):
+            lines.extend(runtime_load(356, ordinal, 120_000 + ordinal * 250_000))
+        lines.extend([assignment(356, 12, 40_000_000), terminal(356, 12, 41_000_000)])
+        result = parse_installer_phases(lines, max_rows=1)
+        row, = result["rows"]
+        self.assertGreater(result["runtime_loader_overflow"], 0)
+        self.assertEqual(row["runtime_loads"], [])
+        self.assertEqual(result["overflow"], 0)
+        self.assertEqual(row["loader_ms"], 0.5)
+        self.assertEqual(row["invalid"], [])
 
 
 if __name__ == "__main__":
