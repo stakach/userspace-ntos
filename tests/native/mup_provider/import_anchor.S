@@ -42,6 +42,9 @@ ObReferenceObjectByHandle:
 .globl ObfDereferenceObject
 ObfDereferenceObject:
     ud2
+.globl KeGetCurrentThread
+KeGetCurrentThread:
+    ud2
 .globl KeDelayExecutionThread
 KeDelayExecutionThread:
     ud2
@@ -84,3 +87,9 @@ PsTerminateSystemThread:
 .globl DbgPrint
 DbgPrint:
     ud2
+
+.data
+.p2align 3
+.globl PsThreadType
+PsThreadType:
+    .quad 0

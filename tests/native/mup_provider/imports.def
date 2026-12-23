@@ -14,6 +14,8 @@ EXPORTS
     ExFreePoolWithTag
     ObReferenceObjectByHandle
     ObfDereferenceObject
+    PsThreadType DATA
+    KeGetCurrentThread
     KeDelayExecutionThread
     KeInitializeEvent
     KeWaitForSingleObject
