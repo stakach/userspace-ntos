@@ -27,6 +27,13 @@ impl ExecNtHandler {
             Ok(None) => unreachable!("local SET File lost its typed route"),
             Err(status) => return Some(status),
         };
+        // A synchronous class-41 SET fails before delivery, including zero flags.
+        // It must neither reset the File event nor publish an IOSB.
+        if information_class == 41 {
+            if let Err(status) = nt_io_completion::validate_notification_mode_set(route.synchronous) {
+                return Some(status);
+            }
+        }
         let policy = nt_io_manager::SetInformationCompletionPolicy::capture(
             information_class,
             route.synchronous,

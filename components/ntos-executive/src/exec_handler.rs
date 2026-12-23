@@ -40343,7 +40343,7 @@ impl ExecNtHandler {
                     return nt_fs::STATUS_SUCCESS;
                 }
                 if class == 41 {
-                    return nt_fs::STATUS_INVALID_HANDLE;
+                    return self.query_local_file_notification_modes(args[0], iosb, output);
                 }
                 if let Some(status) = nt_fs::absent_optional_query_facility_status(class) {
                     // Validate that this is one of the local filesystem File objects before

@@ -104,10 +104,9 @@ impl ExecNtHandler {
             }
             FILE_IO_COMPLETION_NOTIFICATION_INFORMATION => {
                 let flags = u32::from_le_bytes(payload[0..4].try_into().unwrap());
-                // Modes are cumulative bits; adding none to an unbound File changes nothing.
-                if flags & nt_io_completion::FILE_IO_COMPLETION_NOTIFICATION_VALID_FLAGS == 0
-                    && self.file_completion.notification_modes(file).is_err()
-                {
+                // Synchronous Files have already been refused before SET admission.
+                // No recognized bits means no change, even on an already bound File.
+                if flags & nt_io_completion::FILE_IO_COMPLETION_NOTIFICATION_VALID_FLAGS == 0 {
                     nt_fs::STATUS_SUCCESS
                 } else {
                     match self.admit_local_file_for_modes(route) {
@@ -131,10 +130,6 @@ impl ExecNtHandler {
             return Ok(());
         }
         let io_mode = local_file_io_mode(route);
-        if io_mode.is_synchronous() {
-            // A synchronous File can hold no notification modes.
-            return Err(nt_fs::STATUS_INVALID_PARAMETER);
-        }
         self.release_retired_local_completion_bindings();
         self.file_completion.insert_local_file(file, io_mode)?;
         if let Err(status) = self.announce_local_completion_owner(route.file_object) {
@@ -144,6 +139,41 @@ impl ExecNtHandler {
             return Err(status);
         }
         Ok(())
+    }
+
+    /// A local File enters the completion table lazily. Only a live, retained
+    /// File without an entry has the initial zero modes. Neither user write
+    /// may cause us to resolve a replacement handle for release.
+    pub(super) unsafe fn query_local_file_notification_modes(
+        &mut self,
+        handle: u64,
+        iosb: u64,
+        output: u64,
+    ) -> u32 {
+        let file = match self.local_file_io_route_for(handle) {
+            Ok(Some(route)) => route.file_object,
+            Ok(None) => return nt_fs::STATUS_INVALID_HANDLE,
+            Err(status) => return status,
+        };
+        if let Err(status) = self.retain_local_file_io_reference(file) {
+            return status;
+        }
+        let flags = match self.file_completion.notification_modes(file.completion_id()) {
+            Ok(flags) => flags,
+            Err(nt_fs::STATUS_INVALID_HANDLE) => 0,
+            Err(status) => {
+                self.release_local_file_io_reference(file);
+                return status;
+            }
+        };
+        let delivered = self.xas_try_write_buf(output, &flags.to_le_bytes())
+            && self.write_current_iosb(iosb, nt_fs::STATUS_SUCCESS, 4);
+        self.release_local_file_io_reference(file);
+        if delivered {
+            nt_fs::STATUS_SUCCESS
+        } else {
+            STATUS_ACCESS_VIOLATION
+        }
     }
 
     unsafe fn announce_local_completion_owner(
