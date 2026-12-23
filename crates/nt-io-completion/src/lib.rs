@@ -2212,6 +2212,22 @@ mod tests {
     }
 
     #[test]
+    fn notification_modes_match_windows_exact_query_after_unknown_and_mixed_sets() {
+        for (requested, expected) in [
+            (0x100, 0),
+            (0x8000_0000, 0),
+            (0xffff_fff8, 0),
+            (0x101, 1),
+            (0xdead_beef, 7),
+        ] {
+            let mut files = FileCompletionTable::<1>::new();
+            files.insert_file(10, 77, false).unwrap();
+            assert_eq!(files.set_notification_modes(10, requested), Ok(expected));
+            assert_eq!(files.notification_modes(10), Ok(expected));
+        }
+    }
+
+    #[test]
     fn notification_modes_mask_unknown_bits_and_zero_does_not_clear() {
         let mut files = FileCompletionTable::<1>::new();
         files.insert_file(10, 77, false).unwrap();
@@ -2241,14 +2257,21 @@ mod tests {
     }
 
     #[test]
-    fn notification_modes_reject_nonzero_flags_for_both_synchronous_modes() {
+    fn notification_modes_reject_every_set_for_both_synchronous_modes() {
         for mode in [
             FileIoMode::SynchronousAlertable,
             FileIoMode::SynchronousNonAlertable,
         ] {
             let mut files = FileCompletionTable::<1>::new();
             files.insert_file_with_mode(10, 77, mode).unwrap();
+            // Windows Server 2022 x64, build 20348. See tests/native/windows/file_notification.rs.
             for flag in [
+                0,
+                0x100,
+                0x8000_0000,
+                0xffff_fff8,
+                0x101,
+                0xdead_beef,
                 FILE_SKIP_COMPLETION_PORT_ON_SUCCESS,
                 FILE_SKIP_SET_EVENT_ON_HANDLE,
                 FILE_SKIP_SET_USER_EVENT_ON_FAST_IO,
