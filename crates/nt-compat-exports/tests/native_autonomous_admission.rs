@@ -625,7 +625,7 @@ struct Scenario { blocked: PeerRoute, other: PeerRoute, old_dispatch: LaneDispat
     old_reply: u64, next_reply: u64, parent: LaneHandle, parent_dispatch: LaneDispatchIdentity }
 unsafe fn stage_route(executor: u64, reply: u64) -> PeerRoute {
     let route = stopped_route(executor,reply);
-    runtime::start_autonomous(route,executor+200,1).unwrap();
+    runtime::start_autonomous(route,executor+200,1,|| Ok(())).unwrap();
     route
 }
 unsafe fn stopped_route(executor: u64, reply: u64) -> PeerRoute {
@@ -710,7 +710,12 @@ unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
 }
 unsafe fn start_worker(route: PeerRoute, cnode: u64, sc: u64)
     -> Result<(),runtime::ProtocolStartFailure> {
-    runtime::start_autonomous(route,cnode,sc)
+    runtime::start_autonomous(route,cnode,sc,|| {
+        assert_eq!(START_QUERIES,[(10,30)]);
+        assert!(RESUMES.is_empty());
+        COMMITS+=1;
+        COMMIT_RESULT
+    })
 }
 unsafe fn assert_start_phase(route: PeerRoute, installation: PeerInstallationPhase, lane: LanePhase) {
     assert_eq!(installation_phase(route),installation);
@@ -768,7 +773,7 @@ fn native_start_refused_commit_preserves_staged_owner_and_exact_status() { unsaf
     assert!(RESUMES.is_empty(),"a refused publication must never enter Resume");
     assert_eq!(COMMITS,1);
     assert_start_phase(route,PeerInstallationPhase::SpaceBound,LanePhase::Staged);
-    assert_eq!(format!("{:?}",result.unwrap_err()),"CommitRefused(3221225480)");
+    assert!(matches!(result, Err(runtime::ProtocolStartFailure::CommitRefused(0xc0000008))));
 } }
 #[test]
 fn native_start_uncertain_resume_preserves_status_and_cannot_replay() { unsafe {
