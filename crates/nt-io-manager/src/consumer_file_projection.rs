@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 use nt_status::NtStatus;
 
 use crate::{
-    DeviceId, FileId, FileReference, FileState, HostedDevicePointerRegistration,
+    DeviceId, FileId, FileRecord, FileReference, FileState, HostedDevicePointerRegistration,
     HostedDomainIdentity, HostedFileIdentity, HostedFileUnbindOutcome, IoManager,
     WdmFileObjectInit, WDM_X64_FILE_OBJECT_SIZE,
 };
@@ -60,25 +60,29 @@ pub fn write_consumer_wdm_file_object<P>(
     {
         return Err(NtStatus::INVALID_HANDLE);
     }
-    let metadata = consumer_file_metadata(io, identity.file_id(), device.device_id())?;
-    write_consumer_file_body(identity, device, &metadata, bytes)
+    let file = io.file(identity.file_id()).ok_or(NtStatus::INVALID_HANDLE)?;
+    if file.device_id != device.device_id() || file.state != FileState::Open {
+        return Err(NtStatus::INVALID_HANDLE);
+    }
+    write_consumer_file_body(identity, device, file, bytes)
 }
 
 fn write_consumer_file_body(
     identity: HostedFileIdentity,
     device: HostedDevicePointerRegistration,
-    metadata: &ConsumerFileMetadata,
+    file: &FileRecord,
     bytes: &mut [u8],
 ) -> Result<(), NtStatus> {
     if bytes.len() < WDM_X64_FILE_OBJECT_SIZE {
         return Err(NtStatus::BUFFER_TOO_SMALL);
     }
+    let mode_flags = file.mode_state().wdm_mode_flags()?;
     crate::write_wdm_file_object(
         bytes,
         WdmFileObjectInit {
             file_object_address: identity.address(),
-            opened_case_sensitive: metadata.opened_case_sensitive,
-            create_options: metadata.create_options,
+            opened_case_sensitive: file.opened_case_sensitive(),
+            create_options: file.create_options.bits(),
             device_object: device.address(),
             fs_context: 0,
             related_file_object: 0,
@@ -91,7 +95,6 @@ fn write_consumer_file_body(
     // A consumer may be published after a mode SET. CREATE admission remains immutable,
     // but every new projection must begin with the current canonical File mode.
     let flags = u32::from_le_bytes(bytes[0x50..0x54].try_into().unwrap());
-    let mode_flags = metadata.mode.wdm_mode_flags()?;
     bytes[0x50..0x54].copy_from_slice(&((flags & !0x1003e) | mode_flags).to_le_bytes());
     // Normal CREATE has completed before a consumer receives this projection. The base
     // WDM writer also serves pre-CREATE objects, whose Event must remain unsignaled.
@@ -122,7 +125,6 @@ pub struct PreparedConsumerFileReference {
     device: DeviceId,
     domain: HostedDomainIdentity,
     reference: FileReference,
-    metadata: ConsumerFileMetadata,
 }
 
 impl PreparedConsumerFileReference {
@@ -188,7 +190,9 @@ impl PreparedConsumerFileReference {
                 return Err(NtStatus::INVALID_HANDLE);
             }
             let mut body = [0u8; WDM_X64_FILE_OBJECT_SIZE];
-            write_consumer_file_body(identity, device, &self.metadata, &mut body)?;
+            // The File reference is current at adoption, even after a pool wait or
+            // handle close. An intervening mode SET need not have found this binding.
+            write_consumer_file_body(identity, device, file, &mut body)?;
             let mut references = Vec::new();
             references
                 .try_reserve(1)
@@ -315,14 +319,12 @@ impl ConsumerFileProjection {
         }) {
             return Err(NtStatus::INVALID_PARAMETER);
         }
-        let metadata = consumer_file_metadata(io, file, device)?;
         let reference = io.retain_file_reference(file)?;
         Ok(PreparedConsumerFileReference {
             file,
             device,
             domain,
             reference,
-            metadata,
         })
     }
 
