@@ -28,6 +28,7 @@ _RUNTIME_END = re.compile(r"status=0x([0-9a-fA-F]{1,16}) map/snap/book/attach/el
                           r"(-|\d{1,10})/(-|\d{1,10})/(-|\d{1,10})/(-|\d{1,10})/(-|\d{1,10})")
 _RUNTIME_STAGES = ("map", "snap", "book", "attach")
 _RUNTIME_RECORDS_PER_ROW = 16
+_TICKS_PER_MS = 10_000
 _MAX_U32 = (1 << 32) - 1
 _INVALID_LIFETIME = ("duplicate-birth", "duplicate-terminal", "nonmonotonic-terminal")
 
@@ -40,7 +41,7 @@ def _mark_invalid(row, reason):
 def _duration_ms(first, last):
     if first is None or last is None or last < first:
         return None
-    return (last - first) / 10_000
+    return (last - first) / _TICKS_PER_MS
 
 
 def _runtime_receipt(line):
@@ -147,6 +148,16 @@ def _complete_runtime_load(records, errors, ordinal):
         errors.add("unknown-time")
     if errors:
         return None, errors
+    # The measured phases can exclude output time, so compare upper bounds
+    # only. The raw QPC span may be larger than the reported duration.
+    if durations[-1] > (ticks[-1] - ticks[0]) // _TICKS_PER_MS:
+        errors.add("clock-duration-mismatch")
+    for previous, receipt in zip(records, records[1:-1]):
+        duration = receipt["payload"][1]
+        if duration is not None and duration > (receipt["tick"] - previous["tick"]) // _TICKS_PER_MS:
+            errors.add("clock-duration-mismatch")
+    if errors:
+        return None, errors
     result = {"ordinal": ordinal, "name": begins[0]["payload"],
               "start_100ns": begins[0]["tick"], "end_100ns": ends[0]["tick"],
               "status": status, "elapsed_ms": durations[-1]}
@@ -205,7 +216,11 @@ def _attribute_runtime_loads(records, unidentified, by_pid, rows, batches,
 
 
 def parse_installer_phases(lines, max_rows=512):
-    """Return bounded rows; assign PID-only loader markers only to one exact lifetime."""
+    """Attribute bounded startup and runtime receipts to exact installer lifetimes.
+
+    Runtime errors are separate from the startup ledger. Unattributed runtime
+    counts include unresolved PID/ordinal groups and unidentifiable markers.
+    """
     if max_rows < 1:
         raise ValueError("max_rows must be positive")
     rows = {}

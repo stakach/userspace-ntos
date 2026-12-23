@@ -427,6 +427,30 @@ class InstallerPhaseTests(unittest.TestCase):
                 self.assertIn({"ordinal": 1, "reason": "clock-duration-mismatch"},
                               row["runtime_loader_invalid"])
 
+    def test_missing_installer_owner_does_not_authorize_runtime_group(self):
+        row, = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356),
+            assignment(356, 12, 350_000).replace(" owner-pid/gen=248/9", ""),
+            terminal(356, 12, 500_000),
+        ])["rows"]
+        self.assertEqual(row["runtime_loads"], [])
+        self.assertIn({"ordinal": 1, "reason": "invalid-installer-identity"},
+                      row["runtime_loader_invalid"])
+
+    def test_untimed_lifetime_marker_disqualifies_only_matching_pid(self):
+        result = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356),
+            assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+            birth(356, 13, 510_000).split(" at_100ns=")[0],
+            birth(400, 14, 600_000), *runtime_load(400, start=620_000),
+            assignment(400, 14, 850_000, client_file=3), terminal(400, 14, 950_000),
+        ])
+        first, second = result["rows"]
+        self.assertEqual(first["runtime_loads"], [])
+        self.assertIn({"ordinal": 1, "reason": "uncertain-lifetime"},
+                      first["runtime_loader_invalid"])
+        self.assertEqual(len(second["runtime_loads"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
