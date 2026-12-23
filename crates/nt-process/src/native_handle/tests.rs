@@ -889,7 +889,7 @@ fn tagged_ps_handle_reports_inherit_but_never_enters_child_snapshots() {
     for alias in [raw, value] {
         assert_eq!(pm.inheritable_handles_from_list(pid, &[alias]), Err(STATUS_INVALID_HANDLE));
     }
-    pm.close_native_ps_handle(creator, value).unwrap();
+    let _ = pm.close_native_ps_handle(creator, value).unwrap();
 
     // Reuse the same physical slot, first as a cancelled kernel reservation,
     // then as an ordinary System handle with an independently owned child copy.
@@ -909,7 +909,7 @@ fn tagged_ps_handle_reports_inherit_but_never_enters_child_snapshots() {
     assert!(inherited.flags.inherit);
     let child = pm.create_process("child", Some(pid), None);
     pm.insert_inherited_handle(child, inherited).unwrap();
-    pm.close_native_ps_handle(local, raw).unwrap();
+    let _ = pm.close_native_ps_handle(local, raw).unwrap();
     assert_eq!(pm.lookup_handle(child, inherited.handle), Some(HandleObject::Thread(system.thread_id())));
     pm.close_handle(child, inherited.handle).unwrap();
     thread.release(&mut pm).unwrap();
@@ -927,7 +927,7 @@ fn tagged_process_handle_cannot_be_made_inheritable_by_updating_flags() {
     assert!(pm.inheritable_handles(pid).unwrap().is_empty());
     assert_eq!(pm.inheritable_handles_from_list(pid, &[value & !KERNEL_HANDLE_TAG]),
         Err(STATUS_INVALID_HANDLE));
-    pm.close_native_ps_handle(creator, value).unwrap();
+    let _ = pm.close_native_ps_handle(creator, value).unwrap();
     process.release(&mut pm).unwrap();
 }
 

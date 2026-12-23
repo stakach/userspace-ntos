@@ -4,7 +4,7 @@
 //! `GetHandleInformation` before it calls `NtCreateUserProcess`.
 
 use crate::{
-    Handle, HandleObject, InheritedHandle, ProcessId, ProcessManager, STATUS_ACCESS_VIOLATION,
+    Handle, InheritedHandle, ProcessId, ProcessManager, STATUS_ACCESS_VIOLATION,
     STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_HANDLE, STATUS_INVALID_PARAMETER,
 };
 use alloc::vec::Vec;
@@ -78,20 +78,15 @@ impl ProcessManager {
         inherited.try_reserve(list.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         for &value in list {
             let handle = Handle::try_from(value).map_err(|_| STATUS_INVALID_HANDLE)?;
-            let object = self.lookup_handle(pid, handle).ok_or(STATUS_INVALID_HANDLE)?;
-            let flags = self.handle_flags(pid, handle).ok_or(STATUS_INVALID_HANDLE)?;
-            if !flags.inherit || matches!(object, HandleObject::AlpcPort { .. }) {
-                return Err(STATUS_INVALID_PARAMETER);
+            let slot = crate::handle_to_slot(handle).ok_or(STATUS_INVALID_HANDLE)?;
+            let entry = self.process(pid)
+                .and_then(|process| process.handles.get(slot))
+                .and_then(crate::HandleSlot::entry)
+                .ok_or(STATUS_INVALID_HANDLE)?;
+            let selected = entry.inherited(handle)?;
+            if !inherited.iter().any(|entry: &InheritedHandle| entry.handle == handle) {
+                inherited.push(selected);
             }
-            if inherited.iter().any(|entry: &InheritedHandle| entry.handle == handle) {
-                continue;
-            }
-            inherited.push(InheritedHandle {
-                handle,
-                object,
-                granted_access: self.handle_access(pid, handle).ok_or(STATUS_INVALID_HANDLE)?,
-                flags,
-            });
         }
         Ok(inherited)
     }
