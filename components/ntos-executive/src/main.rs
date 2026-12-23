@@ -26646,7 +26646,14 @@ impl ExecFileCompletion {
         -> Result<nt_io_completion::DriverEventMirror, u32>
     {
         // SAFETY: this wrapper is the sole owner while its handler is live.
-        unsafe { (&mut *self.table).mirror_driver_event(file_id, signaled) }
+        unsafe {
+            let mirror = (&mut *self.table).mirror_driver_event(file_id, signaled)?;
+            if mirror != nt_io_completion::DriverEventMirror::Unobserved {
+                let state = (&*self.table).is_signaled(file_id)?;
+                driver_launch::win32k_file_owners::sync_event_signal(file_id, state);
+            }
+            Ok(mirror)
+        }
     }
 
     fn is_signaled(&self, file_id: u64) -> Result<bool, u32> {
