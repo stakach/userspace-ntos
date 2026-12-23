@@ -60,6 +60,11 @@ const SUPPORT: &str = r#"
 use std::sync::atomic::{AtomicU64, Ordering};
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PeerRoute(u64);
+impl PeerRoute {
+    fn identity(self) -> PeerIdentity { PeerIdentity { executor: TCB } }
+    fn endpoint(self) -> u64 { 2 }
+}
+struct PeerIdentity { executor: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LaneHandle { index: u16, generation: u64 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -85,7 +90,7 @@ impl TerminalIdentity {
 }
 mod nt_component_suspension {
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-    pub enum LanePhase { Running, Suspended }
+    pub enum LanePhase { Running, NestedExecution(u64), Suspended }
     pub enum TerminalPhase { Ready {}, Acknowledged {} }
 }
 use nt_component_suspension::LanePhase;
@@ -95,7 +100,7 @@ struct Binding { executor_id: u64, reply_object: u64, receive_endpoint: u64 }
 #[derive(Clone, Copy)]
 struct Frame { key: SuspensionKey, owner: SuspensionOwner, phase: SuspensionPhase }
 #[derive(Clone, Copy)]
-struct Lanes { route: PeerRoute, dispatch: LaneDispatchIdentity, binding: Binding, frame: Frame }
+struct Lanes { route: PeerRoute, dispatch: LaneDispatchIdentity, binding: Binding, frame: Frame, phase: LanePhase }
 impl Lanes {
     fn active_dispatch_identity(&self, lane: LaneHandle) -> Result<Option<LaneDispatchIdentity>, ()> {
         Ok((lane == self.dispatch.lane()).then_some(self.dispatch))
@@ -110,7 +115,15 @@ impl Lanes {
         Ok((lane == self.dispatch.lane() && self.frame.key == key).then_some(self.frame))
     }
     fn phase(&self, lane: LaneHandle) -> Result<LanePhase, ()> {
-        if lane == self.dispatch.lane() { Ok(LanePhase::Running) } else { Err(()) }
+        if lane == self.dispatch.lane() { Ok(self.phase) } else { Err(()) }
+    }
+    fn external_depth(&self, lane: LaneHandle) -> Result<usize, ()> { self.phase(lane).map(|_| 0) }
+    fn suspension_count(&self, lane: LaneHandle) -> Result<usize, ()> { self.phase(lane).map(|_| 1) }
+    fn validate_root_maintenance_return_reply(&self, route: PeerRoute, dispatch: LaneDispatchIdentity,
+        key: SuspensionKey, owner: SuspensionOwner, reply: u64) -> Result<(), ()> {
+        if (route, dispatch, key, owner, reply, self.phase)
+            == (self.route, self.dispatch, self.frame.key, self.frame.owner, self.binding.reply_object, LanePhase::Running)
+            && reply != 0 { Ok(()) } else { Err(()) }
     }
     fn terminal(&self, _: TerminalIdentity, _: u64) -> Result<Terminal, ()> {
         panic!("fixture holds a nested continuation, not a terminal")
@@ -128,6 +141,7 @@ const ROOT_REPLY: u64 = 86_003;
 const SERVICE_TICKET: u64 = 128_145;
 const TCB: u64 = 375_348;
 const PML4: u64 = 0x4140;
+const FAULT_EP: u64 = 0x333;
 const SHARED_VA: u64 = 0x1000;
 const CLOCK: u64 = 100;
 static NOW: AtomicU64 = AtomicU64::new(CLOCK);
@@ -136,6 +150,7 @@ static mut COMPONENT_SUSPENSIONS: Lanes = Lanes {
     route: ROUTE, dispatch: DISPATCH,
     binding: Binding { executor_id: TCB, reply_object: OLD_REPLY, receive_endpoint: 2 },
     frame: Frame { key: KEY, owner: OWNER, phase: SuspensionPhase::MaintenanceResuming { observed_pass: 20 } },
+    phase: LanePhase::Running,
 };
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PhysicalSource { tcb: u64, pml4: u64 }
@@ -146,7 +161,15 @@ struct ChildWorkPhysicalIdentity {
     tcb: u64, pml4: u64, shared_va: u64,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct Channel { ingress_route: Option<PeerRoute>, reply_cap: u64, tcb: u64, pml4: u64, shared_va: u64 }
+struct Channel { ingress_route: Option<PeerRoute>, reply_cap: u64, tcb: u64, pml4: u64, fault_ep: u64, shared_va: u64 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NestedRestoreTicket { route: PeerRoute, dispatch: LaneDispatchIdentity, sequence: u64, reply: u64 }
+impl NestedRestoreTicket {
+    fn identity(self) -> Self { self }
+    fn route(self) -> PeerRoute { self.route }
+    fn dispatch(self) -> LaneDispatchIdentity { self.dispatch }
+    fn sequence(self) -> u64 { self.sequence }
+}
 #[derive(Clone, Copy)]
 struct Yielded { route: PeerRoute, dispatch: LaneDispatchIdentity, reply: u64, owner: SuspensionOwner }
 #[derive(Clone, Copy)]
@@ -167,6 +190,9 @@ mod driver_launch {
         pub physical: ChildWorkPhysicalIdentity,
         pub channel_reply: u64,
         pub child_work_capable: bool,
+        pub fault_ep: u64,
+        pub retryable: bool,
+        pub restore: Option<NestedRestoreTicket>,
     }
     #[derive(Debug, Eq, PartialEq)]
     pub enum HostedPumpRestore { SchedulerYieldRetained(PendingSchedulerYield) }
@@ -182,7 +208,20 @@ mod driver_launch {
             (pending.physical.reply_cap != 0 && pending.channel_reply == pending.physical.reply_cap)
                 .then_some(pending.physical)
         }
-        pub fn retryable_continuation(&self) -> bool { true }
+        pub unsafe fn root_nested_receive_channel(&self, route: PeerRoute, dispatch: LaneDispatchIdentity)
+            -> Option<(Channel, Option<NestedRestoreTicket>)> {
+            use crate::spawn_hosts::shared_ingress::owner::runtime;
+            let pending = self.scheduler();
+            let identity = self.child_work_identity()?;
+            if !pending.retryable || pending.child_work_capable || identity.route != route || identity.dispatch != dispatch
+                || runtime::dispatch(route).ok() != Some(dispatch)
+                || runtime::current_reply(route).ok() != Some(identity.reply_cap)
+                || runtime::physical_source(route).ok() != Some(PhysicalSource { tcb: identity.tcb, pml4: identity.pml4 })
+            { return None; }
+            Some((Channel { ingress_route: Some(route), reply_cap: identity.reply_cap, tcb: identity.tcb,
+                pml4: identity.pml4, fault_ep: pending.fault_ep, shared_va: identity.shared_va }, pending.restore))
+        }
+        pub fn retryable_continuation(&self) -> bool { self.scheduler().retryable }
         pub fn awaiting_own_wake(&self) -> bool { false }
     }
     pub struct Services;
@@ -201,6 +240,14 @@ mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     }
     pub unsafe fn physical_source(route: PeerRoute) -> Result<PhysicalSource, ()> {
         if route == ROUTE { Ok(SOURCE) } else { Err(()) }
+    }
+    pub mod nested {
+        use crate::*;
+        pub unsafe fn ticket_matches_channel(ticket: NestedRestoreTicket, route: PeerRoute, reply: u64) -> bool {
+            ticket.route == route && ticket.reply == reply
+                && super::dispatch(route).ok() == Some(ticket.dispatch)
+                && super::current_reply(route).ok() == Some(reply)
+        }
     }
 } } } }
 "#;
@@ -245,13 +292,13 @@ fn transferred_receive_parent_is_exact(_: RootMaintenanceTicket, _: RootMaintena
 
 const CASES: &str = r#"
 fn channel(reply: u64) -> Channel {
-    Channel { ingress_route: Some(ROUTE), reply_cap: reply, tcb: TCB, pml4: PML4, shared_va: SHARED_VA }
+    Channel { ingress_route: Some(ROUTE), reply_cap: reply, tcb: TCB, pml4: PML4, fault_ep: FAULT_EP, shared_va: SHARED_VA }
 }
 fn continued(reply: u64) -> driver_launch::HostedPumpRestore {
     driver_launch::HostedPumpRestore::SchedulerYieldRetained(driver_launch::PendingSchedulerYield {
         physical: ChildWorkPhysicalIdentity { route: ROUTE, dispatch: DISPATCH, reply_cap: reply,
             tcb: TCB, pml4: PML4, shared_va: SHARED_VA }, channel_reply: reply,
-        child_work_capable: false,
+        child_work_capable: false, fault_ep: FAULT_EP, retryable: true, restore: None,
     })
 }
 struct Fixture;
@@ -261,6 +308,7 @@ impl Fixture {
             route: ROUTE, dispatch: DISPATCH,
             binding: Binding { executor_id: TCB, reply_object: binding_reply, receive_endpoint: 2 },
             frame: Frame { key: KEY, owner: OWNER, phase: SuspensionPhase::MaintenanceResuming { observed_pass: 20 } },
+            phase: LanePhase::Running,
         };
         NOW.store(CLOCK, Ordering::Relaxed);
         let rows = &mut *core::ptr::addr_of_mut!(ROWS);
@@ -288,8 +336,9 @@ fn a_retained_nested_receive_with_a_later_authenticated_call_is_selectable() {
         // retains the new channel/result Reply and the same physical dispatch.
         // Selection is deliberately made with an elapsed deadline; failure is
         // about stale Reply identity, independent of the running-lane gate.
-        return_nested(old, continued(NEW_REPLY)).expect("exact owner must accept its returned continuation");
+        let returned = return_nested(old, continued(NEW_REPLY)).expect("exact owner must accept its returned continuation");
         let rebased = RootMaintenanceTicket { reply: NEW_REPLY, ..old };
+        assert_eq!(returned, rebased);
         assert_eq!(next_returned_ticket(), Some(rebased), "durable row retained the old physical Reply and lost selection");
         assert!(row(old).is_none(), "stale active-Reply selector must no longer address the row");
         let stored = row(rebased).expect("rebased row");
@@ -297,6 +346,7 @@ fn a_retained_nested_receive_with_a_later_authenticated_call_is_selectable() {
         assert_eq!(stored.pending.snapshot.pump.reply_cap, ORIGIN);
         assert_eq!(stored.root_reply, ROOT_REPLY);
         assert_eq!(stored.nested_service.as_ref().unwrap().scheduler().physical.reply_cap, NEW_REPLY);
+        assert_eq!(stored.nested_channel, Some(channel(NEW_REPLY)));
         assert!(!stored.nested_entering);
     }
 }
@@ -305,12 +355,46 @@ fn a_retained_nested_receive_with_a_later_authenticated_call_is_selectable() {
 fn unchanged_reply_remains_selectable_and_due_at_is_respected() {
     unsafe {
         let (_fixture, old) = Fixture::new(OLD_REPLY);
-        return_nested(old, continued(OLD_REPLY)).expect("unchanged Reply can return");
+        assert_eq!(return_nested(old, continued(OLD_REPLY)).expect("unchanged Reply can return"), old);
         assert_eq!(next_returned_ticket(), Some(old));
         row_mut(old).unwrap().due_at = CLOCK + 1;
         assert_eq!(next_returned_ticket(), None);
         NOW.store(CLOCK + 1, Ordering::Relaxed);
         assert_eq!(next_returned_ticket(), Some(old));
+    }
+}
+
+#[test]
+fn a_renewed_nested_execution_requires_its_exact_restore_scope() {
+    unsafe {
+        let (_fixture, old) = Fixture::new(NEW_REPLY);
+        COMPONENT_SUSPENSIONS.phase = LanePhase::NestedExecution(19);
+        let mut parked = continued(NEW_REPLY);
+        parked.scheduler_mut().restore = Some(NestedRestoreTicket { route: ROUTE,
+            dispatch: DISPATCH, sequence: 18, reply: NEW_REPLY });
+        let mut parked = return_nested(old, parked).expect_err("foreign nested scope must not rebase");
+        assert!(row(old).unwrap().nested_entering);
+        parked.scheduler_mut().restore = Some(NestedRestoreTicket { route: ROUTE,
+            dispatch: DISPATCH, sequence: 19, reply: NEW_REPLY });
+        let rebased = RootMaintenanceTicket { reply: NEW_REPLY, ..old };
+        assert_eq!(return_nested(old, parked).expect("exact nested restore witness"), rebased);
+        assert_eq!(next_returned_ticket(), Some(rebased));
+    }
+}
+
+#[test]
+fn retryable_unwitnessed_return_is_fenced_but_nonretryable_unchanged_owner_can_be_retained() {
+    unsafe {
+        let (_fixture, old) = Fixture::new(OLD_REPLY);
+        let mut unwitnessed = continued(OLD_REPLY);
+        unwitnessed.scheduler_mut().channel_reply = NEW_REPLY;
+        let mut unwitnessed = return_nested(old, unwitnessed).expect_err("no retry authority without exact witness");
+        assert!(row(old).unwrap().nested_entering);
+        unwitnessed.scheduler_mut().retryable = false;
+        assert_eq!(return_nested(old, unwitnessed).expect("unchanged Reply can remain owned for quarantine"), old);
+        let stored = row(old).unwrap();
+        assert!(!stored.nested_service.as_ref().unwrap().retryable_continuation());
+        assert_eq!(stored.active_reply, OLD_REPLY);
     }
 }
 
@@ -333,7 +417,7 @@ fn stale_owner_ticket_does_not_take_custody() {
 #[test]
 fn a_foreign_or_incomplete_physical_witness_cannot_rebase_to_the_running_reply() {
     unsafe {
-        for variant in 0..5 {
+        for variant in 0..8 {
             let (_fixture, old) = Fixture::new(NEW_REPLY);
             let mut foreign = continued(NEW_REPLY);
             let pending = foreign.scheduler_mut();
@@ -342,13 +426,19 @@ fn a_foreign_or_incomplete_physical_witness_cannot_rebase_to_the_running_reply()
                 1 => pending.physical.dispatch.epoch += 1,
                 2 => pending.physical.tcb += 1,
                 3 => pending.physical.pml4 += 1,
-                _ => pending.channel_reply = OLD_REPLY,
+                4 => pending.channel_reply = OLD_REPLY,
+                5 => pending.physical.shared_va += 1,
+                6 => pending.fault_ep += 1,
+                _ => pending.child_work_capable = true,
             }
             // An uncertain continuation may be returned to its caller or held
             // without retry authority, but never rebase the selected exact row.
-            let _ = return_nested(old, foreign);
+            let rejected = return_nested(old, foreign).expect_err("foreign witness must retain old owner custody");
+            assert!(row(old).unwrap().nested_entering);
+            assert!(row(old).unwrap().nested_service.is_none());
             assert_eq!(next_returned_ticket(), None);
             assert!(row(RootMaintenanceTicket { reply: NEW_REPLY, ..old }).is_none());
+            drop(rejected);
         }
     }
 }

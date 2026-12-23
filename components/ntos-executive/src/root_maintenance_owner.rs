@@ -589,17 +589,66 @@ pub(crate) unsafe fn take_nested(
 }
 
 /// A refused no-effect restore or another retained receive stays in the same root row.
+/// A renewed receive can adopt a later provider Call, but only its authenticated
+/// continuation may rebase the active Reply of this exact maintenance owner.
 pub(crate) unsafe fn return_nested(
     ticket: RootMaintenanceTicket,
     continued: crate::driver_launch::HostedPumpRestore,
-) -> Result<(), crate::driver_launch::HostedPumpRestore> {
+) -> Result<RootMaintenanceTicket, crate::driver_launch::HostedPumpRestore> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    use nt_component_suspension::LanePhase;
+
     let Some(row) = row_mut(ticket) else { return Err(continued); };
     if row.state != State::Resuming || !row.nested_entering
         || row.nested_service.is_some() || row.post_pump.is_some()
     { return Err(continued); }
+    let Some(key) = row.key else { return Err(continued); };
+    let lanes = &*core::ptr::addr_of!(super::COMPONENT_SUSPENSIONS);
+    let lane = ticket.dispatch.lane();
+    let Ok(binding) = lanes.binding(lane) else { return Err(continued); };
+    if key.kind != SuspensionKind::RootMaintenance
+        || lanes.active_dispatch_identity(lane) != Ok(Some(ticket.dispatch))
+        || lanes.peer_route(lane) != Ok(Some(ticket.route))
+        || binding.executor_id != ticket.route.identity().executor
+        || binding.receive_endpoint != ticket.route.endpoint()
+        || !lanes.frame(lane, key).ok().flatten().is_some_and(|frame|
+            frame.key == key && frame.owner == ticket.owner
+                && matches!(frame.phase, SuspensionPhase::MaintenanceResuming { .. }))
+    { return Err(continued); }
+
+    if let Some((channel, restore)) = continued.root_nested_receive_channel(ticket.route, ticket.dispatch) {
+        let Some(previous) = row.nested_channel else { return Err(continued); };
+        if channel.ingress_route != Some(ticket.route) || channel.reply_cap == 0
+            || channel.reply_cap != binding.reply_object
+            || channel.tcb != previous.tcb || channel.pml4 != previous.pml4
+            || channel.fault_ep != previous.fault_ep || channel.shared_va != previous.shared_va
+        { return Err(continued); }
+        let phase_matches = match (lanes.phase(lane), restore) {
+            (Ok(LanePhase::Running), None) => lanes.validate_root_maintenance_return_reply(
+                ticket.route, ticket.dispatch, key, ticket.owner, channel.reply_cap,
+            ).is_ok(),
+            (Ok(LanePhase::NestedExecution(sequence)), Some(restore)) =>
+                restore.identity().sequence() == sequence
+                    && restore.identity().route() == ticket.route
+                    && restore.identity().dispatch() == ticket.dispatch
+                    && lanes.external_depth(lane) == Ok(0)
+                    && lanes.suspension_count(lane) == Ok(1)
+                    && runtime::nested::ticket_matches_channel(restore, ticket.route, channel.reply_cap),
+            _ => false,
+        };
+        if !phase_matches { return Err(continued); }
+        row.active_reply = channel.reply_cap;
+        row.nested_channel = Some(channel);
+    } else if binding.reply_object != row.active_reply
+        || continued.retryable_continuation() || continued.awaiting_own_wake()
+    {
+        // Preserve old custody on uncertainty. A retryable continuation without a
+        // current physical witness cannot authorize another receive.
+        return Err(continued);
+    }
     row.nested_service = Some(continued);
     row.nested_entering = false;
-    Ok(())
+    Ok(RootMaintenanceTicket { reply: row.active_reply, ..ticket })
 }
 
 /// A root-owned nested receive may yield again after writing its page. Replace the saved

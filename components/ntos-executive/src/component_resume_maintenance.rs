@@ -897,14 +897,17 @@ unsafe fn return_continued_nested(
         return RootMaintenanceResumeOutcome::RetainedFailure;
     }
     let ready = continued.retryable_continuation() || continued.awaiting_own_wake();
-    if let Err(continued) = root_maintenance_owner::return_nested(ticket, continued) {
-        if let Err(continued) = root_maintenance_owner::retain_refused_nested(ticket, continued) {
-            // No row may reuse the physical owner even if its exact slot disappeared.
-            core::mem::forget(continued);
+    let ticket = match root_maintenance_owner::return_nested(ticket, continued) {
+        Ok(rebased) => rebased,
+        Err(continued) => {
+            if let Err(continued) = root_maintenance_owner::retain_refused_nested(ticket, continued) {
+                // No row may reuse the physical owner even if its exact slot disappeared.
+                core::mem::forget(continued);
+            }
+            trace_root_refusal(ticket, b"nested-return-owner", 0);
+            return RootMaintenanceResumeOutcome::RetainedFailure;
         }
-        trace_root_refusal(ticket, b"nested-return-owner", 0);
-        return RootMaintenanceResumeOutcome::RetainedFailure;
-    }
+    };
     if ready { RootMaintenanceResumeOutcome::DeferredRetry }
     else {
         let _ = root_maintenance_owner::quarantine_nested(ticket);

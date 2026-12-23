@@ -24,6 +24,11 @@ fn retained_scheduler_resume_distinguishes_its_own_running_lane() {
         .find("\n/// An ordinary File dispatch stopped")
         .expect("native retained scheduler resume end") + start;
     let native = &SCHEDULER[start..end];
+    let rebase_start = SCHEDULER.find("unsafe fn rebase_root_receive_reply(")
+        .expect("native root receive Reply rebase");
+    let rebase_end = SCHEDULER[rebase_start..].find("\n/// A member's scheduler yield")
+        .expect("root receive Reply boundary") + rebase_start;
+    let rebase = &SCHEDULER[rebase_start..rebase_end];
     syn::parse_file(native).expect("complete native resume functions");
 
     // The production predicate a retained yield answers (#382 C').
@@ -33,7 +38,7 @@ fn retained_scheduler_resume_distinguishes_its_own_running_lane() {
     let awaits_end = SCHEDULER[awaits_at..].find("\n    }\n").expect("predicate end") + awaits_at + 7;
     let awaits = &SCHEDULER[awaits_at..awaits_end];
     let fixture = format!(
-        "{SUPPORT}\nimpl PendingSchedulerYield {{\n{awaits}\n}}\nmod native {{ use super::*; {native} \n pub(super) unsafe fn resume_root(pending: PendingSchedulerYield) -> HostedPumpRestore {{ let mut page = win32k_glue::RootMaintenanceReceivePage; resume_scheduler_yield_with_page(pending, Some(&mut page)) }} }}\n{RUNNER}");
+        "{SUPPORT}\nimpl PendingSchedulerYield {{\n{awaits}\n}}\nmod native {{ use super::*; {rebase} {native} \n pub(super) unsafe fn resume_root(pending: PendingSchedulerYield) -> HostedPumpRestore {{ let mut page = win32k_glue::RootMaintenanceReceivePage; resume_scheduler_yield_with_page(pending, Some(&mut page)) }} }}\n{RUNNER}");
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-running-lane-resume-red-{}-{}",
         std::process::id(),
@@ -98,6 +103,7 @@ const ROUTE: Route = Route(1_152_921_504_606_847_000);
 struct Dispatch { lane: u64, generation: u64 }
 const DISPATCH: Dispatch = Dispatch { lane: OWN_LANE, generation: 90 };
 impl Dispatch { fn lane(self) -> u64 { self.lane } }
+mod nt_component_suspension { pub(super) type LaneDispatchIdentity = super::Dispatch; }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PhysicalSource { tcb: u64, pml4: u64 }
 const SOURCE: PhysicalSource = PhysicalSource { tcb: 240_101, pml4: 0x1000 };
@@ -237,7 +243,7 @@ mod driver_launch {
 }
 mod refusal {
     use super::*;
-    pub enum Invariant { YieldedReceiveContinuation }
+    pub enum Invariant { YieldedReceiveContinuation, YieldedCanonicalReply }
     pub fn retain_uncertain(_: Invariant, _: &Channel, _: &mut PumpResult, _: bool) {
         UNCERTAIN.store(true, Ordering::SeqCst);
     }
