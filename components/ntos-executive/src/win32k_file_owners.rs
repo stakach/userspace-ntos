@@ -44,6 +44,8 @@ struct Row {
     projection: Option<ConsumerFileProjection>,
     phase: Phase,
     pending: usize,
+    // One canonical completion-state reference protects the pending/live File projection.
+    completion_held: bool,
     handle_closed: bool,
     failure: Option<i32>,
 }
@@ -268,7 +270,7 @@ pub(crate) unsafe fn try_build(
     if let Some(status) = owner.failure {
         return Err(BuildError::Status(status));
     }
-    if owner.phase == Phase::Uncertain {
+    if owner.phase == Phase::Uncertain || !owner.completion_held {
         return Err(BuildError::Indeterminate);
     }
     let (file_id, device_id) = (owner.file_id, owner.device_id);
@@ -307,6 +309,13 @@ pub(crate) unsafe fn try_build(
         .ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
     let registration = win32k_device_consumer::file_device_registration(device_id, receipt.domain())
         .map_err(BuildError::Status)?;
+    // Pool admission can yield while canonical I/O changes the Event. The row's
+    // completion reference also preserves this state after the opening handle closes.
+    // Read it after the last pool operation, before the memory-only body adoption.
+    let handler = crate::service_sec_image::registry_live_handler_pointer()
+        .map_err(|_| BuildError::Indeterminate)?;
+    let signaled = (*handler).file_completion.is_signaled(file_id.raw())
+        .map_err(|_| BuildError::Indeterminate)?;
     let bytes = core::slice::from_raw_parts_mut(address as *mut u8, WDM_X64_FILE_OBJECT_SIZE);
     let receipt = prepared.take().ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
     let projection = match receipt.adopt(io_manager_mut(), identity, registration, bytes) {
@@ -316,6 +325,8 @@ pub(crate) unsafe fn try_build(
             return Err(BuildError::Status(status.raw()));
         }
     };
+    let offset = WDM_X64_FILE_OBJECT_EVENT_SIGNAL_STATE_OFFSET;
+    bytes[offset..offset + 4].copy_from_slice(&i32::from(signaled).to_le_bytes());
     let owner = row(id).ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
     owner.projection = Some(projection);
     if owner.handle_closed && owner.projection.as_ref().is_some_and(|projection| projection.opening_handle_is_open()) {
@@ -352,6 +363,23 @@ unsafe fn try_allocate_file_body(id: u64) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// Release the row's completion reference once logical projection retirement is complete.
+/// The non-handle release cannot start CLEANUP, but may retire its completion-port binding.
+unsafe fn release_completion_reference(id: u64) -> Result<(), i32> {
+    let owner = row(id).ok_or(STATUS_INVALID_HANDLE)?;
+    if !owner.completion_held {
+        return Ok(());
+    }
+    let file_id = owner.file_id.raw();
+    let handler = crate::service_sec_image::registry_live_handler_pointer()
+        .map_err(|status| status as i32)?;
+    let release = (*handler).file_completion.release_file(file_id)
+        .map_err(|status| status as i32)?;
+    owner.completion_held = false;
+    (*handler).complete_file_reference_release(file_id, release);
+    Ok(())
+}
+
 /// Retire exact receipts before returning the native allocation to the provider pool.
 unsafe fn retire(id: u64) -> Result<(), i32> {
     if !wait_leases().can_retire(id) {
@@ -373,12 +401,17 @@ unsafe fn retire(id: u64) -> Result<(), i32> {
         win32k_device_consumer::retire_file_projection(identity)?;
         owner.identity = None;
     }
+    // A subsequent Busy/uncertain pool retirement owns only the physical allocation.
+    release_completion_reference(id)?;
+    let owner = row(id).ok_or(STATUS_INVALID_HANDLE)?;
     if let Some(allocation) = owner.allocation {
         if allocation.address() != owner.address {
             owner.phase = Phase::Uncertain;
             return Err(STATUS_INVALID_HANDLE);
         }
-        match crate::win32k_subsystem::try_retire_root_provider_pool_allocation(allocation) {
+        let retired = crate::win32k_subsystem::try_retire_root_provider_pool_allocation(allocation);
+        let owner = row(id).ok_or(STATUS_INVALID_HANDLE)?;
+        match retired {
             Ok(()) => {},
             Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) =>
                 return Err(nt_status::NtStatus::DEVICE_BUSY.raw()),
@@ -431,7 +464,7 @@ pub(crate) unsafe fn prepare_reference_handle(
         if let Some(id) = id_for_handle(owner, handle, file_id) {
             let row = row(id).ok_or(STATUS_INVALID_HANDLE)?;
             if row.device_id != device_id || row.domain != domain || row.phase == Phase::Uncertain
-                || row.failure.is_some() || row.handle_closed
+                || row.failure.is_some() || row.handle_closed || !row.completion_held
             {
                 return Err(STATUS_INVALID_HANDLE);
             }
@@ -444,17 +477,33 @@ pub(crate) unsafe fn prepare_reference_handle(
         }
         let next = (*addr_of!(NEXT_ID)).checked_add(1).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         rows().try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        let receipt = ConsumerFileProjection::prepare_handle_reference(
+        let handler = crate::service_sec_image::registry_live_handler_pointer()
+            .map_err(|status| status as i32)?;
+        (*handler).file_completion.retain_file(file_id.raw())
+            .map_err(|status| status as i32)?;
+        let prepared = ConsumerFileProjection::prepare_handle_reference(
             io_manager_mut(), file_id, device_id, domain,
-        ).map_err(|status| status.raw())?;
+        );
+        let (phase, pending, failure) = match &prepared {
+            Ok(_) => (Phase::Building, 1, None),
+            Err(status) => (Phase::Retiring, 0, Some(status.raw())),
+        };
         let id = *addr_of!(NEXT_ID);
         rows().push(Row {
             id, owner, handle, file_id, device_id, domain, address: 0, allocation: None,
-            identity: None, projection: None, phase: Phase::Building,
-            pending: 1, handle_closed: false, failure: None,
+            identity: None, projection: None, phase,
+            pending, completion_held: true, handle_closed: false, failure,
         });
         *addr_of_mut!(NEXT_ID) = next;
-        Ok((id, receipt, grant, attributes))
+        match prepared {
+            Ok(receipt) => Ok((id, receipt, grant, attributes)),
+            Err(status) => {
+                // The failed preparation still owns the completion reference. If rollback
+                // cannot finish now, the Retiring row preserves custody for redrive.
+                let _ = retire(id);
+                Err(status.raw())
+            }
+        }
     })()
 }
 

@@ -5,6 +5,7 @@
 use std::{path::Path, process::Command};
 
 const EXEC: &str = include_str!("../../../components/ntos-executive/src/main.rs");
+const HANDLER: &str = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
 const WIN32K: &str = include_str!("../../../components/ntos-executive/src/win32k_file_owners.rs");
 const IO_ABI: &str = include_str!("../../nt-io-abi/src/lib.rs");
 const HOSTED_FILE: &str = include_str!("../../nt-io-manager/src/hosted_file.rs");
@@ -74,20 +75,29 @@ fn fixture_source() -> String {
 
 fn owner_fixture_source() -> String {
     let prelude = fixture_prelude();
-    let owners = [
+    let mut owners = [
         "#[derive(Clone, Copy, PartialEq, Eq)]\nenum Phase",
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub(crate) enum BuildError",
         "struct Row {", "unsafe fn rows()", "unsafe fn row(id:",
         "unsafe fn id_for_handle(", "unsafe fn id_for_address(",
         "pub(crate) unsafe fn prepare_reference_handle(",
         "pub(crate) unsafe fn try_build(", "unsafe fn try_allocate_file_body(",
-        "pub(crate) unsafe fn sync_event_signal(", "unsafe fn retire(id:",
+        "pub(crate) unsafe fn sync_event_signal(", "unsafe fn release_completion_reference(",
+        "unsafe fn retire(id:",
         "pub(crate) unsafe fn finish_pending(", "pub(crate) unsafe fn dereference_pointer(",
         "pub(crate) unsafe fn handle_closed(", "pub(crate) unsafe fn redrive()",
     ].map(|marker| body(WIN32K, marker)).join("\n");
+    // The final-handle marker is absent on the original implementation. Execute the
+    // actual handler release boundary without supplying a synthetic marker for RED.
+    let marker = "pub(crate) unsafe fn mark_last_handle_closed(";
+    if WIN32K.contains(marker) {
+        owners.push('\n');
+        owners.push_str(body(WIN32K, marker));
+    }
+    let final_release = body(HANDLER, "pub(crate) fn complete_file_reference_release(");
     let rows = line(WIN32K, "static mut ROWS:");
     let next = line(WIN32K, "static mut NEXT_ID:");
-    format!("{prelude}\n{OWNER_SUPPORT}\nmod driver_launch {{ pub mod win32k_file_owners {{ use super::super::*; {rows}\n{next}\n{owners}\n{OWNER_CASES} }} }}")
+    format!("{prelude}\n{OWNER_SUPPORT}\nimpl ExecNtHandler {{ {final_release} }}\nmod driver_launch {{ pub mod hosted_consumer_file_objects {{ use super::super::*; pub unsafe fn last_handle_closed(file_id: u64) -> Result<(), i32> {{ assert_eq!(file_id, FILE.raw()); GENERIC_CLOSES += 1; Ok(()) }} }} pub mod win32k_file_owners {{ use super::super::*; {rows}\n{next}\n{owners}\n{OWNER_CASES} }} }}")
 }
 
 #[test]
@@ -342,27 +352,64 @@ impl ProcessManager {
         self.lookup_native_routed_file_handle(caller, handle, 0).map(|_| NativeHandleScope::Table { owner: caller.owner })
     }
 }
+// Only unrelated final-release effects are sinks. The actual handler method and
+// real completion table decide when CLEANUP or the final port release can enter.
+#[derive(Default)]
+struct InstallPipeDiagnostic { retired: Vec<u64> }
+impl InstallPipeDiagnostic {
+    fn retire_server_file(&mut self, file_id: u64) { self.retired.push(file_id); }
+}
+#[derive(Default)]
+struct RpcCapture { retired: Vec<u64> }
+impl RpcCapture {
+    fn retire_file(&mut self, file_id: u64) { self.retired.push(file_id); }
+}
+#[derive(Debug, PartialEq, Eq)]
+struct CleanupRow {
+    id: u64,
+    building: bool,
+    retiring: bool,
+    handle_closed: bool,
+    projection: bool,
+    projection_handle_open: bool,
+    pending: usize,
+    completion_held: bool,
+}
 struct ExecNtHandler {
     file_completion: ExecFileCompletion,
     port_releases: Vec<u32>,
+    cleanup_entries: Vec<Vec<CleanupRow>>,
+    install_pipe_diagnostic: InstallPipeDiagnostic,
+    rpc_op6_client_capture: RpcCapture,
 }
 impl ExecNtHandler {
-    // The real release result is produced by FileCompletionTable. Its non-handle
-    // release is never a new CLEANUP. Model the port-release sink explicitly.
-    fn complete_file_reference_release(&mut self, file_id: u64, release: FileReferenceRelease) {
-        assert_eq!(file_id, FILE.raw());
-        assert!(!release.cleanup_required);
-        if let Some(port) = release.port_id { self.port_releases.push(port); }
+    fn release_io_completion_reference(&mut self, port_id: u32) {
+        self.port_releases.push(port_id);
     }
 }
 static mut HANDLER: *mut ExecNtHandler = core::ptr::null_mut();
+static mut GENERIC_CLOSES: usize = 0;
+static mut FINAL_HANDLE_RELEASE_ACTIVE: bool = false;
 mod service_sec_image {
     use super::*;
     pub unsafe fn with_provider_process_manager<R>(f: impl FnOnce(&mut ProcessManager) -> Result<R, u32>) -> Result<R, u32> {
         f(&mut ProcessManager)
     }
     pub fn registry_live_handler_pointer() -> Result<*mut ExecNtHandler, u32> {
-        unsafe { if HANDLER.is_null() { Err(STATUS_INVALID_HANDLE as u32) } else { Ok(HANDLER) } }
+        unsafe {
+            assert!(!FINAL_HANDLE_RELEASE_ACTIVE, "final-handle marker reentered its borrowed handler");
+            if HANDLER.is_null() { Err(STATUS_INVALID_HANDLE as u32) } else { Ok(HANDLER) }
+        }
+    }
+    pub unsafe fn start_file_cleanup(handler: &mut ExecNtHandler, file_id: u64) {
+        assert_eq!(file_id, FILE.raw());
+        assert!(FINAL_HANDLE_RELEASE_ACTIVE);
+        assert_eq!(GENERIC_CLOSES, 1);
+        assert_eq!(handler.install_pipe_diagnostic.retired, [file_id]);
+        assert_eq!(handler.rpc_op6_client_capture.retired, [file_id]);
+        // Capture owner state at the real CLEANUP call boundary, before any outer
+        // redrive. A marker may not free storage or release the completion pin here.
+        handler.cleanup_entries.push(driver_launch::win32k_file_owners::cleanup_rows(file_id));
     }
 }
 
@@ -513,11 +560,17 @@ impl Fixture {
         table.insert_file(FILE.raw(), DEVICE.raw(), false).unwrap();
         table.associate(FILE.raw(), FileCompletionBinding { port_id: PORT, key_context: 0x81 }).unwrap();
         let table = Box::into_raw(table);
-        let handler = Box::into_raw(Box::new(ExecNtHandler { file_completion: ExecFileCompletion { table }, port_releases: Vec::new() }));
+        let handler = Box::into_raw(Box::new(ExecNtHandler {
+            file_completion: ExecFileCompletion { table }, port_releases: Vec::new(),
+            cleanup_entries: Vec::new(), install_pipe_diagnostic: InstallPipeDiagnostic::default(),
+            rpc_op6_client_capture: RpcCapture::default(),
+        }));
         unsafe {
             IO = Io { handle_open: true, references: 0, binding: None, refuse_prepare: false };
             assert!(rows().is_empty());
             HANDLER = handler;
+            GENERIC_CLOSES = 0;
+            FINAL_HANDLE_RELEASE_ACTIVE = false;
             NEXT_ID = 1;
             WAIT.busy = false;
             win32k_subsystem::ALLOC_BUSY = false;
@@ -535,13 +588,30 @@ impl Fixture {
     fn port_releases(&self) -> &[u32] { unsafe { &(*self.handler).port_releases } }
     fn close_and_cleanup(&mut self) -> FileReferenceRelease {
         io_manager_mut().handle_open = false;
+        // Routed close has the exact table/handle notification before canonical last release.
         unsafe { handle_closed(OWNER, HANDLE, FILE.raw()).unwrap(); }
+        self.generic_close_and_cleanup()
+    }
+    fn generic_close_and_cleanup(&mut self) -> FileReferenceRelease {
+        io_manager_mut().handle_open = false;
         let close = self.completion().release_handle(FILE.raw()).unwrap();
         assert!(close.cleanup_required && !close.close_required);
         assert_eq!(close.port_id, None);
-        self.completion().begin_cleanup(FILE.raw()).unwrap();
+        unsafe {
+            FINAL_HANDLE_RELEASE_ACTIVE = true;
+            (*self.handler).complete_file_reference_release(FILE.raw(), close);
+            FINAL_HANDLE_RELEASE_ACTIVE = false;
+        }
+        // The native cleanup runner returns separately after its real entry was issued.
         self.completion().mark_cleanup_lifecycle_started(FILE.raw()).unwrap();
         self.completion().release_cleanup_reference(FILE.raw()).unwrap()
+    }
+    fn cleanup_rows(&self) -> &[CleanupRow] {
+        unsafe {
+            let entries = &(*self.handler).cleanup_entries;
+            assert_eq!(entries.len(), 1);
+            &entries[0]
+        }
     }
     fn assert_signal(address: u64, expected: u32) {
         let offset = WDM_X64_FILE_OBJECT_EVENT_SIGNAL_STATE_OFFSET;
@@ -555,11 +625,93 @@ impl Drop for Fixture {
         unsafe {
             rows().clear();
             HANDLER = core::ptr::null_mut();
+            FINAL_HANDLE_RELEASE_ACTIVE = false;
             if let Some(body) = win32k_subsystem::BODY.take() { drop(Box::from_raw(body)); }
             drop(Box::from_raw(self.handler));
             drop(Box::from_raw(self.table));
         }
     }
+}
+
+// The cleanup sink can only observe rows, not invent the final-handle transition.
+pub(crate) unsafe fn cleanup_rows(file_id: u64) -> Vec<CleanupRow> {
+    rows().iter().filter(|owner| owner.file_id.raw() == file_id).map(|owner| CleanupRow {
+        id: owner.id,
+        building: owner.phase == Phase::Building,
+        retiring: owner.phase == Phase::Retiring,
+        handle_closed: owner.handle_closed,
+        projection: owner.projection.is_some(),
+        projection_handle_open: owner.projection.as_ref().is_some_and(|projection| projection.opening_handle_is_open()),
+        pending: owner.pending,
+        completion_held: owner.completion_held,
+    }).collect()
+}
+
+#[test]
+fn generic_final_close_marks_unreferenced_projection_before_cleanup_and_retires_later() {
+    let mut fixture = Fixture::new();
+    let (id, mut prepared) = fixture.prepare();
+    unsafe {
+        let pointer = try_build(id, &mut prepared).unwrap();
+        finish_pending(id).unwrap();
+        dereference_pointer(DOMAIN, pointer).unwrap();
+        assert!(row(id).unwrap().phase == Phase::Live);
+        assert_eq!(io_manager_mut().references, 0);
+        assert_eq!(win32k_subsystem::FREES, 0);
+    }
+    // Process teardown, duplicate-close-source and generic close release the canonical
+    // handle entry without the routed worker's per-handle projection notification.
+    let cleanup = fixture.generic_close_and_cleanup();
+    assert!(!cleanup.close_required);
+    assert_eq!(cleanup.port_id, None);
+    assert_eq!(fixture.cleanup_rows(), [CleanupRow {
+        id, building: false, retiring: true, handle_closed: true, projection: true,
+        projection_handle_open: false, pending: 0, completion_held: true,
+    }], "canonical final receipt must mark the exact projection before CLEANUP");
+    unsafe {
+        assert_eq!(win32k_subsystem::FREES, 0, "logical marker must not enter physical retirement");
+        assert!(row(id).unwrap().completion_held);
+        assert!(fixture.port_releases().is_empty());
+        redrive();
+        assert!(rows().is_empty());
+        assert_eq!(win32k_subsystem::FREES, 1);
+    }
+    assert_eq!(fixture.completion().is_signaled(FILE.raw()), Err(STATUS_INVALID_HANDLE as u32));
+    assert_eq!(fixture.port_releases(), &[PORT]);
+}
+
+#[test]
+fn generic_final_close_marks_pending_projection_and_keeps_its_exact_owner() {
+    let mut fixture = Fixture::new();
+    let (id, mut prepared) = fixture.prepare();
+    let cleanup = fixture.generic_close_and_cleanup();
+    assert!(!cleanup.close_required);
+    assert_eq!(cleanup.port_id, None);
+    assert_eq!(fixture.cleanup_rows(), [CleanupRow {
+        id, building: true, retiring: false, handle_closed: true, projection: false,
+        projection_handle_open: false, pending: 1, completion_held: true,
+    }], "canonical final receipt must preserve and mark the pending owner");
+    assert_eq!(io_manager_mut().references, 1);
+    assert!(fixture.port_releases().is_empty());
+    fixture.completion().mirror_driver_event(FILE.raw(), false).unwrap();
+    unsafe {
+        redrive();
+        assert_eq!(win32k_subsystem::ALLOCATIONS, 0);
+        assert_eq!(win32k_subsystem::FREES, 0);
+        let pointer = try_build(id, &mut prepared).unwrap();
+        assert!(prepared.is_none());
+        assert_eq!(win32k_subsystem::ALLOCATIONS, 1);
+        assert!(row(id).unwrap().phase == Phase::Retiring);
+        Fixture::assert_signal(pointer, 0);
+        finish_pending(id).unwrap();
+        assert_eq!(io_manager_mut().references, 1);
+        assert!(fixture.port_releases().is_empty());
+        dereference_pointer(DOMAIN, pointer).unwrap();
+        assert!(rows().is_empty());
+        assert_eq!(win32k_subsystem::FREES, 1);
+    }
+    assert_eq!(fixture.completion().is_signaled(FILE.raw()), Err(STATUS_INVALID_HANDLE as u32));
+    assert_eq!(fixture.port_releases(), &[PORT]);
 }
 
 #[test]
