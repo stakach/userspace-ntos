@@ -414,6 +414,19 @@ class InstallerPhaseTests(unittest.TestCase):
         self.assertEqual((load["map_ms"], load["elapsed_ms"]), (0, 0))
         self.assertEqual(row["runtime_loader_invalid"], [])
 
+    def test_reported_duration_cannot_exceed_its_enclosing_qpc_interval(self):
+        for phase_ms, elapsed_ms in ((30, 21), (2, 50)):
+            with self.subTest(phase_ms=phase_ms, elapsed_ms=elapsed_ms):
+                row, = parse_installer_phases([
+                    birth(356, 12, 100_000), runtime_begin(356, 1, 120_000),
+                    runtime_phase(356, 1, 150_000, "map", phase_ms),
+                    runtime_end(356, 1, 340_000, (phase_ms, "-", "-", "-", elapsed_ms)),
+                    assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+                ])["rows"]
+                self.assertEqual(row["runtime_loads"], [])
+                self.assertIn({"ordinal": 1, "reason": "clock-duration-mismatch"},
+                              row["runtime_loader_invalid"])
+
 
 if __name__ == "__main__":
     unittest.main()
