@@ -375,6 +375,45 @@ class InstallerPhaseTests(unittest.TestCase):
         self.assertEqual(row["loader_ms"], 0.5)
         self.assertEqual(row["invalid"], [])
 
+    def test_legacy_lifetime_overflow_suppresses_runtime_attribution(self):
+        result = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356),
+            assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+            birth(356, 13, 200_000), terminal(356, 13, 600_000),
+        ], max_rows=1)
+        row, = result["rows"]
+        self.assertGreater(result["overflow"], 0)
+        self.assertEqual(row["runtime_loads"], [])
+
+    def test_runtime_load_requires_valid_installer_assignment(self):
+        row, = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356),
+            assignment(356, 12, 350_000), assignment(356, 12, 360_000),
+            terminal(356, 12, 500_000),
+        ])["rows"]
+        self.assertIn("duplicate-assignment", row["invalid"])
+        self.assertEqual(row["runtime_loads"], [])
+
+    def test_unknown_duplicate_poisons_only_matching_runtime_ordinal(self):
+        row, = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356), runtime_end(356, 1, 0),
+            *runtime_load(356, 2, 400_000),
+            assignment(356, 12, 650_000), terminal(356, 12, 800_000),
+        ])["rows"]
+        self.assertEqual([load["ordinal"] for load in row["runtime_loads"]], [2])
+        self.assertIn({"ordinal": 1, "reason": "unknown-time"}, row["runtime_loader_invalid"])
+
+    def test_equal_qpc_ticks_and_zero_duration_are_valid(self):
+        row, = parse_installer_phases([
+            birth(356, 12, 100_000), runtime_begin(356, 1, 120_000),
+            runtime_phase(356, 1, 120_000, "map", 0),
+            runtime_end(356, 1, 120_000, (0, "-", "-", "-", 0)),
+            assignment(356, 12, 150_000), terminal(356, 12, 200_000),
+        ])["rows"]
+        load, = row["runtime_loads"]
+        self.assertEqual((load["map_ms"], load["elapsed_ms"]), (0, 0))
+        self.assertEqual(row["runtime_loader_invalid"], [])
+
 
 if __name__ == "__main__":
     unittest.main()
