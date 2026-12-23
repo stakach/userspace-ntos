@@ -17,8 +17,18 @@ def target_receipts(thread):
         f"[native-process-close] handle={process} table=4 target-pid=4 removed=1",
         f"[thread-target-closed] process={process} close=0x00000000",
         f"[thread-entry] {thread} pid=0x0000000000000004 tid=0x0000000000000018 "
-        "reference=0x00000000 grant=0x00100000 self=1",
+        "reference=0x00000000 grant=0x00100000 attributes=0x00000002 self=1",
     ]
+
+
+def invalid_entry_attributes(entry):
+    # A tagged handle and case-insensitive lookup must not leak their flags
+    # into OBJECT_HANDLE_INFORMATION. Require only OBJ_INHERIT, at full width.
+    field = "attributes=0x00000002"
+    yield entry.replace(field + " ", "")
+    for value in ("0x00000000", "0x00000001", "0x00000042", "0x00000202",
+                  "0x00000242", "0x80000002", "0x2"):
+        yield entry.replace(field, f"attributes={value}")
 
 
 def inline_mpr_lines():
@@ -250,6 +260,7 @@ class MupFailureLogTests(unittest.TestCase):
                     result = gate(lines, [])
                     self.assertEqual(result.returncode == 0, at < len(prefix) + 3, result.stderr)
             for bad in [
+                *invalid_entry_attributes(entry),
                 entry.replace(thread, "handle=0x0000000000000000"),
                 entry.replace(thread, "handle=0xffffffff80000128"),
                 entry.replace("pid=0x0000000000000004", "pid=0xffffffffffffffff"),
@@ -457,6 +468,11 @@ class MupFailureLogTests(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn("Thread wait/close and Mup registration", result.stdout)
                 self.assertNotIn("Mup pending failure delivery/File reference proof", result.stdout)
+            entry = next(line for line in complete if line.startswith("[thread-entry]"))
+            for bad in invalid_entry_attributes(entry):
+                with self.subTest(focused_entry=bad):
+                    self.assertNotEqual(gate([bad if line == entry else line
+                                              for line in complete]).returncode, 0)
             self.assertNotEqual(gate(complete, focused=False).returncode, 0,
                                 "the default full gate still requires all File/IRP receipts")
             for index in range(len(complete)):

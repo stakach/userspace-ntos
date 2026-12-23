@@ -204,7 +204,7 @@ def verify_thread_entry(lines, handle, lifetime, child_position):
     entries = [(at, line) for at, line in enumerate(lines) if "[thread-entry]" in line]
     _, _, _, _, pid, tid, _ = lifetime
     expected = (f"[thread-entry] handle=0x{handle:016x} pid=0x{int(pid):016x} tid=0x{int(tid):016x} "
-                "reference=0x00000000 grant=0x00100000 self=1")
+                "reference=0x00000000 grant=0x00100000 attributes=0x00000002 self=1")
     if len(entries) != 1 or entries[0][0] >= child_position or entries[0][1] != expected:
         raise ValueError("missing, late or invalid typed Thread reference at child entry")
 

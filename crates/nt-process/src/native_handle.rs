@@ -16,9 +16,19 @@ pub const OBJ_KERNEL_HANDLE: u32 = 0x200;
 pub const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xc000_0024;
 pub const STATUS_NOT_SUPPORTED: u32 = 0xc000_00bb;
 pub const INVALID_KERNEL_HANDLE_BUGCHECK: u32 = 0x93;
-const OBJ_INHERIT: u32 = 2;
+pub const OBJ_INHERIT: u32 = 2;
+pub const OBJ_CASE_INSENSITIVE: u32 = 0x40;
 const OBJ_PROTECT_CLOSE: u32 = 1;
 const MAX_RAW_HANDLE: u64 = 0x7fff_fffc;
+
+/// Anonymous PsCreateSystemThread has no name to compare. Preserve the table
+/// selection and handle flag while consuming the lookup-only attribute.
+pub fn system_thread_handle_attributes(attributes: u32) -> Result<u32, u32> {
+    if attributes & !(OBJ_KERNEL_HANDLE | OBJ_INHERIT | OBJ_CASE_INSENSITIVE) != 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    Ok(attributes & !OBJ_CASE_INSENSITIVE)
+}
 
 /// A prepared PsCreateSystemThread result with requested CLIENT_ID. The nonzero
 /// high half distinguishes it from every zero-extended NTSTATUS and null success.
@@ -489,7 +499,9 @@ impl NativePsHandlePublication {
             if *generation == self.reservation.generation
                 && entry.object == self.object
                 && entry.granted_access == self.granted_access
-                && entry.flags == self.flags);
+                && entry.flags == self.flags
+                && self.value == (u64::from(self.reservation.handle)
+                    | if entry.kernel_table { KERNEL_HANDLE_TAG } else { 0 }));
         let target = match self.object {
             HandleObject::Process(pid) => pm.process_kernel_object(pid) == Some(self.body),
             HandleObject::Thread(tid) => {
@@ -861,9 +873,9 @@ impl ProcessManager {
     ) -> Result<u32, u32> {
         self.validate_native_handle_caller(caller)?;
         let attributes = u32::try_from(attributes).map_err(|_| STATUS_INVALID_PARAMETER)?;
+        let attributes = system_thread_handle_attributes(attributes)?;
         if caller.mode() != AccessMode::KernelMode
-            || attributes & !OBJ_KERNEL_HANDLE != 0
-            || attributes == 0 && caller.effective_process() != caller.system.process_id()
+            || attributes & OBJ_KERNEL_HANDLE == 0 && caller.effective_process() != caller.system.process_id()
         {
             return Err(STATUS_INVALID_PARAMETER);
         }
@@ -1316,6 +1328,7 @@ impl ProcessManager {
         };
         assert_eq!(*generation, reservation.generation);
         entry.flags = flags;
+        entry.kernel_table = kernel;
         Ok(NativePsHandlePublication {
             system: caller.system,
             reservation,

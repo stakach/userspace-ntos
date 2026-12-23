@@ -45,6 +45,7 @@ _Static_assert(sizeof(CLIENT_ID) == 16 && offsetof(CLIENT_ID, UniqueThread) == 8
 #define FILE_SHARE_READ 0x01
 #define FILE_SHARE_WRITE 0x02
 #define FILE_OPEN 0x01
+#define OBJ_INHERIT 0x02
 #define OBJ_CASE_INSENSITIVE 0x40
 #define OBJ_KERNEL_HANDLE 0x200
 #define KERNEL_HANDLE_TAG UINT64_C(0xffffffff80000000)
@@ -957,11 +958,11 @@ static void __stdcall ThreadWaitChild(void *context)
         ObfDereferenceObject(body);
     }
     DbgPrint("\n[thread-entry] handle=0x%08x%08x pid=0x%08x%08x tid=0x%08x%08x "
-             "reference=0x%08x grant=0x%08x self=%u\n",
+             "reference=0x%08x grant=0x%08x attributes=0x%08x self=%u\n",
              (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
              (uint32_t)((uintptr_t)client.UniqueProcess >> 32), (uint32_t)(uintptr_t)client.UniqueProcess,
              (uint32_t)((uintptr_t)client.UniqueThread >> 32), (uint32_t)(uintptr_t)client.UniqueThread,
-             (uint32_t)reference, info.GrantedAccess, self);
+             (uint32_t)reference, info.GrantedAccess, info.HandleAttributes, self);
     NTSTATUS status = KeWaitForSingleObject(ThreadWaitEvent, 0, 0, 0, NULL);
     DbgPrint("\n[thread-wait-child] handle=0x%08x%08x event=0x%08x\n",
              (uint32_t)((uintptr_t)handle >> 32), (uint32_t)(uintptr_t)handle,
@@ -1089,7 +1090,11 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
         return status == STATUS_SUCCESS ? STATUS_UNSUCCESSFUL : status;
     }
 
-    OBJECT_ATTRIBUTES thread_attrs = {sizeof(thread_attrs), NULL, NULL, OBJ_KERNEL_HANDLE, NULL, NULL};
+    /* Only OBJ_INHERIT should survive in the child's handle information. */
+    OBJECT_ATTRIBUTES thread_attrs = {
+        sizeof(thread_attrs), NULL, NULL,
+        OBJ_CASE_INSENSITIVE | OBJ_INHERIT | OBJ_KERNEL_HANDLE, NULL, NULL
+    };
     status = PsCreateSystemThread(&ThreadWaitHandle, SYNCHRONIZE, &thread_attrs, process,
                                   &ThreadWaitClient, ThreadWaitChild, NULL);
     HANDLE probe = __atomic_load_n(&ThreadWaitHandle, __ATOMIC_ACQUIRE);

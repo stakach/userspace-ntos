@@ -989,6 +989,26 @@ struct HandleEntry {
     object: HandleObject,
     granted_access: u32,
     flags: HandleFlags,
+    /// Tagged Ps handles share System storage, but belong to the kernel table.
+    /// Changing OBJ_INHERIT must never change the table of origin.
+    kernel_table: bool,
+}
+
+impl HandleEntry {
+    fn inherited(&self, handle: Handle) -> Result<InheritedHandle, u32> {
+        if self.kernel_table {
+            return Err(STATUS_INVALID_HANDLE);
+        }
+        if !self.flags.inherit || matches!(self.object, HandleObject::AlpcPort { .. }) {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        Ok(InheritedHandle {
+            handle,
+            object: self.object,
+            granted_access: self.granted_access,
+            flags: self.flags,
+        })
+    }
 }
 
 enum HandleSlot {
@@ -1770,6 +1790,7 @@ impl ProcessManager {
         *entry = HandleSlot::Bound {
             generation: reservation.generation,
             entry: HandleEntry {
+                kernel_table: false,
                 object,
                 granted_access,
                 flags,
@@ -5347,6 +5368,7 @@ impl ProcessManager {
                 .expect("validated handle-table owner");
             proc.next_handle_reservation_generation = next_generation;
             let entry = HandleEntry {
+                kernel_table: false,
                 object,
                 granted_access,
                 flags: HandleFlags::default(),
@@ -5376,30 +5398,12 @@ impl ProcessManager {
     /// record into the child or discard the snapshot.
     pub fn inheritable_handles(&self, pid: ProcessId) -> Result<Vec<InheritedHandle>, u32> {
         let process = self.processes.get(&pid).ok_or(STATUS_INVALID_HANDLE)?;
-        let count = process
-            .handles
-            .iter()
-            .filter(|slot| slot.entry().is_some_and(|entry| entry.flags.inherit))
-            .count();
+        let eligible = process.handles.iter().enumerate().filter_map(|(slot, entry)| {
+            entry.entry()?.inherited(slot_to_handle(slot)).ok()
+        });
         let mut inherited = Vec::new();
-        inherited
-            .try_reserve(count)
-            .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        for (slot, entry) in process
-            .handles
-            .iter()
-            .enumerate()
-            .filter_map(|(slot, entry)| entry.entry().map(|entry| (slot, entry)))
-        {
-            if entry.flags.inherit && !matches!(entry.object, HandleObject::AlpcPort { .. }) {
-                inherited.push(InheritedHandle {
-                    handle: slot_to_handle(slot),
-                    object: entry.object,
-                    granted_access: entry.granted_access,
-                    flags: entry.flags,
-                });
-            }
-        }
+        inherited.try_reserve(eligible.clone().count()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        inherited.extend(eligible);
         Ok(inherited)
     }
 
@@ -5448,6 +5452,7 @@ impl ProcessManager {
             .expect("validated inherited handle-table owner");
         process.next_handle_reservation_generation = next_generation;
         process.handles[slot] = HandleSlot::Occupied { generation, entry: HandleEntry {
+            kernel_table: false,
             object: inherited.object,
             granted_access: inherited.granted_access,
             flags: inherited.flags,

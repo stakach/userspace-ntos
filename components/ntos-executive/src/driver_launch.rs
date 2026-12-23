@@ -20392,10 +20392,7 @@ unsafe fn capture_system_thread_object_attributes(pointer: u64) -> Result<u32, i
         return Err(STATUS_NOT_SUPPORTED);
     }
     let flags = read_unaligned(core::ptr::addr_of!((*attributes).attributes));
-    if flags & !nt_process::native_handle::OBJ_KERNEL_HANDLE != 0 {
-        return Err(STATUS_INVALID_PARAMETER);
-    }
-    Ok(flags)
+    nt_process::native_handle::system_thread_handle_attributes(flags).map_err(|status| status as i32)
 }
 
 /// `NTSTATUS PsCreateSystemThread(...)`.
