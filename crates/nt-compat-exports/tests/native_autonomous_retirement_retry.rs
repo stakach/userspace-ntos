@@ -295,6 +295,11 @@ unsafe fn intern_source(source: PhysicalSource) -> IngressSourceIdentity {
 }
 mod driver_launch {
     use super::*;
+    pub static mut CANCEL_ATTEMPTS: usize = 0;
+    pub unsafe fn retry_unstarted_system_threads() -> (usize, bool) {
+        CANCEL_ATTEMPTS += 1;
+        (usize::from(CANCEL_ATTEMPTS == 2), CANCEL_ATTEMPTS == 1)
+    }
     pub unsafe fn retry_stopped_autonomous_retirement(key: retirement::AutonomousRetirementKey) -> Option<bool> {
         assert!(retirement::root_autonomous_transport_stopped(key.route, key.construction, key.source));
         assert!(physical_source(key.route).is_err());
@@ -428,6 +433,12 @@ unsafe fn held_retry_never_becomes_ordinary_root_work() {
 fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
     unsafe {
         let (route, source) = scenario(22, 11);
+        // A creator retirement can enqueue work inside a dispatch. Only a
+        // safe outer turn may enter a separate worker's native retirement.
+        retirement::request_unstarted_cleanup();
+        assert!(retirement::autonomous_retirement_due());
+        assert_eq!(retirement::redrive_autonomous_retirements(), 0);
+        assert_eq!(driver_launch::CANCEL_ATTEMPTS, 0);
         let construction = 8;
         let dispatch = dispatch(route).unwrap();
         let reply = current_reply(route).unwrap();
@@ -447,13 +458,17 @@ fn native_root_retains_scoped_transport_and_retries_only_exact_finite_owner() {
         let foreign = PhysicalSource { tcb: source.tcb + 1, ..source };
         assert!(!retirement::root_autonomous_transport_stopped(route, construction, foreign));
         assert!(retirement::root_autonomous_transport_stopped(route, construction, source));
+        assert_eq!(retirement::redrive_autonomous_retirements(), 0);
+        assert_eq!(driver_launch::CANCEL_ATTEMPTS, 1);
+        assert_eq!(RETRY_CALLS, 0);
         let first = retirement::autonomous_retirement_next_deadline().unwrap();
         assert!(!retirement::autonomous_retirement_due());
         NOW.store(first, Ordering::Relaxed);
         assert_eq!(retirement::autonomous_retirement_wake_due(first), 1);
         assert_eq!(retirement::autonomous_retirement_next_deadline(), None);
         assert!(retirement::autonomous_retirement_due());
-        assert_eq!(retirement::redrive_autonomous_retirements(), 0);
+        assert_eq!(retirement::redrive_autonomous_retirements(), 1);
+        assert_eq!(driver_launch::CANCEL_ATTEMPTS, 2);
         assert_eq!((STOP_EFFECTS, RETRY_CALLS), (1, 1));
         let second = retirement::autonomous_retirement_next_deadline().unwrap();
         assert!(second > first);

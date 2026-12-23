@@ -16,6 +16,8 @@ def target_receipts(thread):
         "status=0x00000000 pid=0x0000000000000004 tid=0x0000000000000018",
         f"[native-process-close] handle={process} table=4 target-pid=4 removed=1",
         f"[thread-target-closed] process={process} close=0x00000000",
+        f"[thread-entry] {thread} pid=0x0000000000000004 tid=0x0000000000000018 "
+        "reference=0x00000000 grant=0x00100000 self=1",
     ]
 
 
@@ -236,6 +238,30 @@ class MupFailureLogTests(unittest.TestCase):
             with self.subTest(proof="exact canonical close"):
                 self.assertEqual(result.returncode, 0, result.stderr)
             proof = [kernel_park, *insert_close(exact), kernel_ack, *legacy]
+            prefix, entry = targets[:-1], targets[-1]
+            # Creator-only output is insufficient. The child can run before
+            # CREATE returns or after the timeout, but must sample before waiting.
+            self.assertNotEqual(gate(proof, prefix).returncode, 0)
+            self.assertNotEqual(gate(proof, [*targets, entry]).returncode, 0)
+            for at in (0, 2, len(prefix) + 2, len(prefix) + 3):
+                lines = [*prefix, *proof]
+                lines.insert(at, entry)
+                with self.subTest(entry_position=at):
+                    result = gate(lines, [])
+                    self.assertEqual(result.returncode == 0, at < len(prefix) + 3, result.stderr)
+            for bad in [
+                entry.replace(thread, "handle=0x0000000000000000"),
+                entry.replace(thread, "handle=0xffffffff80000128"),
+                entry.replace("pid=0x0000000000000004", "pid=0xffffffffffffffff"),
+                entry.replace("tid=0x0000000000000018", "tid=0x0000000000000014"),
+                entry.replace("tid=0x0000000000000018", "tid=0x00000018"),
+                entry.replace("reference=0x00000000", "reference=0xc0000008"),
+                entry.replace("grant=0x00100000", "grant=0x00000000"),
+                entry.replace("self=1", "self=0"),
+                "junk " + entry, entry + " junk",
+            ]:
+                with self.subTest(invalid_child_entry=bad):
+                    self.assertNotEqual(gate(proof, [*prefix, bad]).returncode, 0)
             # The old proof contained no CLIENT_ID. A complete handle lifecycle
             # alone cannot prove both caller-owned output fields were populated.
             old = targets.copy()
@@ -260,8 +286,8 @@ class MupFailureLogTests(unittest.TestCase):
             # malformed or colliding IDs are not canonical PM identities.
             for tid, accepted in [(4, False), (20, False), (25, False),
                                   (0x100000018, False), (0x12345678, True)]:
-                changed = targets.copy()
-                changed[0] = changed[0].replace("tid=0x0000000000000018", f"tid=0x{tid:016x}")
+                changed = [line.replace("tid=0x0000000000000018", f"tid=0x{tid:016x}")
+                           for line in targets]
                 changed_proof = [line.replace("target-tid=24", f"target-tid={tid}") for line in proof]
                 with self.subTest(consistent_target_id=tid):
                     result = gate(changed_proof, changed)
