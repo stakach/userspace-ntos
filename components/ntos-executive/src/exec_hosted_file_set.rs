@@ -228,6 +228,13 @@ impl ExecNtHandler {
             Ok(synchronous) => synchronous,
             Err(status) => return status,
         };
+        // The syscall has validated the class, length, probes and handle access.
+        // Reject synchronous notification SETs before taking Busy or clearing the File event.
+        if information_class == 41 {
+            if let Err(status) = nt_io_completion::validate_notification_mode_set(synchronous_file) {
+                return status;
+            }
+        }
         if !matches!(information_class, 30 | 41)
             && (REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0
                 || !wait_reply_pool_has_free()
