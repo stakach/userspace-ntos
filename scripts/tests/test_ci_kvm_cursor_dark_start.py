@@ -96,6 +96,18 @@ class DarkStartArrowTests(unittest.TestCase):
             "low contrast only proves a stable target, never motion")
 
     def test_runner_requires_two_fresh_actual_measured_frames_before_button(self):
+        self.run_start_sequence(("aim-1", "aim-24"), click_at=2)
+
+    def test_one_missing_frame_requires_two_new_verified_frames(self):
+        self.run_start_sequence(("aim-1", "neutral", "aim-24", "aim-24"), click_at=4)
+
+    def test_two_missing_frames_discard_the_arrow(self):
+        self.run_start_sequence(("aim-1", "neutral", "neutral", "aim-24"), click_at=None)
+
+    def test_one_recovered_frame_cannot_authorize_a_click(self):
+        self.run_start_sequence(("aim-1", "neutral", "aim-24", "neutral"), click_at=None)
+
+    def run_start_sequence(self, sequence, *, click_at):
         # Put the verified crop back at its original coordinates in a constant
         # black padding. The crop hashes above prove the recorded evidence; the
         # padding is a controlled unchanged screen area for the runner's real
@@ -123,7 +135,7 @@ class DarkStartArrowTests(unittest.TestCase):
         def capture(name):
             if "-aim-" in name:
                 aims.append(name)
-                source = self.frames["aim-1"] if len(aims) == 1 else self.frames["aim-24"]
+                source = self.frames[sequence[min(len(aims), len(sequence))-1]]
             else:
                 source = self.frames["neutral"]
             width, height, pixels = read_ppm(source)
@@ -148,12 +160,16 @@ class DarkStartArrowTests(unittest.TestCase):
         with mock.patch("scripts.ci_kvm_interaction.prove_stable_hover_arrow", side_effect=stable):
             runner.advance(0)
         self.assertTrue(runner.finished, runner.summary())
-        self.assertEqual(runner.failures, 0, trace.read_text())
-        self.assertEqual(len(buttons), 2, "one held button down/up, no blind retry")
-        self.assertEqual([sample for sample, _event in buttons], [2, 2])
         receipts = [json.loads(line) for line in trace.read_text().splitlines()]
-        self.assertEqual([r["position"] for r in receipts if r["event"] == "cursor-aim"],
-                         [list(source_target), list(source_target)])
+        if click_at is None:
+            self.assertEqual(runner.failures, 1, trace.read_text())
+            self.assertIn("did not settle", receipts[-1]["error"])
+            self.assertEqual(buttons, [])
+            return
+        self.assertEqual(runner.failures, 0, trace.read_text())
+        self.assertEqual([sample for sample, _event in buttons], [click_at, click_at])
+        expected = [None if item == "neutral" else list(source_target) for item in sequence]
+        self.assertEqual([r["position"] for r in receipts if r["event"] == "cursor-aim"], expected)
         self.assertFalse(any(r["event"] == "cursor-rebaseline" for r in receipts))
 
 
