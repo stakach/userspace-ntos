@@ -34,20 +34,60 @@ pub struct SampledScInterval {
 /// A context contribution to a scan signature, including its exact thread lifetime.
 /// The scan XORs these contributions and records the number of contexts separately.
 pub fn sampled_sc_context_signature(
-    _tid: u64,
-    _thread_generation: u64,
-    _sched_context: u64,
-    _badge: u64,
+    tid: u64,
+    thread_generation: u64,
+    sched_context: u64,
+    badge: u64,
 ) -> u64 {
-    0
+    // Mix the fields as one tuple before the per-context contributions are XORed.
+    // Independent field hashes would lose the association between thread and lifetime.
+    let mix = |mut value: u64| {
+        value ^= value >> 30;
+        value = value.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value ^= value >> 27;
+        value = value.wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    };
+    let thread = mix(tid ^ 0x9e37_79b9_7f4a_7c15);
+    let lifetime = mix(thread ^ thread_generation);
+    let context = mix(lifetime ^ sched_context);
+    mix(context ^ badge)
 }
 
 /// Pair only consecutive observations; refusal yields no runtime receipt.
 pub fn sampled_sc_interval(
-    _previous: SampledScObservation,
-    _current: SampledScObservation,
+    previous: SampledScObservation,
+    current: SampledScObservation,
 ) -> Option<SampledScInterval> {
-    None
+    if previous.process != current.process
+        || current.process.pid == 0
+        || current.process.generation == 0
+        || previous.signature != current.signature
+        || previous.count != current.count
+        || current.count == 0
+        || previous.failures != 0
+        || current.failures != 0
+    {
+        return None;
+    }
+    let previous_start = previous.start_100ns?;
+    let previous_end = previous.end_100ns?;
+    let start = current.start_100ns?;
+    let end = current.end_100ns?;
+    if previous_start > previous_end || previous_end > start || start > end {
+        return None;
+    }
+    Some(SampledScInterval {
+        process: current.process,
+        signature: current.signature,
+        count: current.count,
+        previous_start_100ns: previous_start,
+        previous_end_100ns: previous_end,
+        start_100ns: start,
+        end_100ns: end,
+        bound_us: current.bound_us.checked_sub(previous.bound_us)?,
+        donated_us: current.donated_us.checked_sub(previous.donated_us)?,
+    })
 }
 
 #[cfg(test)]
