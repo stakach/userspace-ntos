@@ -13219,6 +13219,9 @@ impl ExecNtHandler {
         release: nt_io_completion::FileReferenceRelease,
     ) {
         if release.cleanup_required {
+            // SAFETY: the serialized final handle release precedes CLEANUP reentry.
+            unsafe { driver_launch::hosted_consumer_file_objects::last_handle_closed(file_id) }
+                .expect("final File handle release retains exact consumer projections");
             let _ = self.install_pipe_diagnostic.retire_server_file(file_id);
             self.rpc_op6_client_capture.retire_file(file_id);
             match self

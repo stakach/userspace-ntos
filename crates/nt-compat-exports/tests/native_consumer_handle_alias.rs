@@ -27,6 +27,7 @@ struct DriverInstance {
     domain: HostedDomainIdentity,
 }
 thread_local! {
+    static DURING_ALLOC: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
     static IO: Cell<*mut Io> = const { Cell::new(std::ptr::null_mut()) };
     static PM: RefCell<ProcessManager> = RefCell::new(ProcessManager::new());
     static DRIVERS: RefCell<Vec<DriverInstance>> = const { RefCell::new(Vec::new()) };
@@ -68,6 +69,9 @@ fn hosted_instance_pool_alloc(inst: DriverInstance, size: u64) -> Option<u64> {
     let mut bytes = vec![0u8; size as usize].into_boxed_slice();
     let address = bytes.as_mut_ptr() as u64;
     POOL.with_borrow_mut(|p| assert!(p.insert((inst.exec_pool_va, address), bytes).is_none()));
+    if let Some(callback) = DURING_ALLOC.with(Cell::take) {
+        callback();
+    }
     Some(address)
 }
 fn hosted_instance_pool_allocation_exec_if_live(
@@ -129,11 +133,17 @@ fn publish(
         publication.publish(pm).unwrap()
     })
 }
-fn close(caller: NativeHandleCaller, handle: u64) {
+fn close(
+    files: &mut nt_io_completion::FileCompletionTable<2>,
+    caller: NativeHandleCaller,
+    handle: u64,
+) {
     let (file, _) =
         PM.with_borrow_mut(|pm| pm.close_native_routed_file_handle(caller, handle).unwrap());
-    // SAFETY: the typed PM close has already committed in the sole executive.
-    unsafe { consumer::handle_closed(caller.effective_process(), handle, file).unwrap() }
+    if files.release_handle(file).unwrap().cleanup_required {
+        // SAFETY: the typed PM close committed and this is the canonical final handle.
+        unsafe { consumer::last_handle_closed(file).unwrap() }
+    }
 }
 
 #[test]
@@ -174,6 +184,7 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
     };
     let file = open();
     let sibling = open();
+    let cancelled = open();
     let domain = io.register_hosted_domain();
     let other = io.register_hosted_domain();
     DRIVERS.with_borrow_mut(|v| {
@@ -198,8 +209,15 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
         pm.capture_native_handle_caller(pm.thread_lifetime(thread).unwrap(), AccessMode::KernelMode)
             .unwrap()
     });
+    let mut files = nt_io_completion::FileCompletionTable::<2>::new();
+    files.insert_file(file.raw(), device.raw(), false).unwrap();
+    files
+        .insert_file(sibling.raw(), device.raw(), false)
+        .unwrap();
     let first = publish(caller, file, device, 3, 0);
+    files.retain_handle(file.raw()).unwrap();
     let alias = publish(caller, file, device, 1, 2);
+    files.retain_handle(file.raw()).unwrap();
     let late = publish(caller, file, device, 2, 0);
     let distinct = publish(caller, sibling, device, 1, 0);
     let a = PumpChannel(0, caller);
@@ -226,9 +244,9 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
         assert_eq!(consumer::dereference_pointer(&a, 1, ptr), 0);
         assert_eq!(consumer::dereference_pointer(&a, 1, ptr), 0);
         assert_eq!(consumer::dereference_pointer(&b, 1, foreign), 0);
-        close(caller, first);
+        close(&mut files, caller, first);
         assert_eq!(reference(&a, first, 1), (STATUS_INVALID_HANDLE, 0, 0, 0));
-        close(caller, alias);
+        close(&mut files, caller, alias);
         // The last PM alias has never requested a pointer. Both projections remain live.
         assert_eq!(
             io_manager_mut()
@@ -250,7 +268,7 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
         let mut lease = io_manager_mut()
             .lease_hosted_file_identity(identity)
             .unwrap();
-        close(caller, late);
+        close(&mut files, caller, late);
         assert_eq!(reference(&a, late, 2), (STATUS_INVALID_HANDLE, 0, 0, 0));
         assert_eq!(
             io_manager_mut()
@@ -283,8 +301,30 @@ fn canonical_file_aliases_share_only_the_body_and_retire_on_final_close() {
                 .unwrap(),
             Some(second)
         );
-        close(caller, distinct);
+        close(&mut files, caller, distinct);
         assert_eq!(consumer::dereference_pointer(&a, 1, second), 0);
+        assert!(POOL.with_borrow(|p| p.is_empty()));
+
+        // A nested close cancels a building row. Maintenance must leave the
+        // allocation owned by the builder until it can roll back safely.
+        let mut nested = nt_io_completion::FileCompletionTable::<2>::new();
+        nested
+            .insert_file(cancelled.raw(), device.raw(), false)
+            .unwrap();
+        let handle = publish(caller, cancelled, device, 1, 0);
+        DURING_ALLOC.with(|hook| {
+            hook.set(Some(Box::new(move || {
+                close(&mut nested, caller, handle);
+                consumer::redrive();
+            })))
+        });
+        assert_eq!(reference(&a, handle, 1), (STATUS_INVALID_HANDLE, 0, 0, 0));
+        assert_eq!(
+            io_manager_mut()
+                .owned_hosted_file_address(domain, cancelled)
+                .unwrap(),
+            None
+        );
         assert!(POOL.with_borrow(|p| p.is_empty()));
     }
     IO.with(|cell| cell.set(std::ptr::null_mut()));

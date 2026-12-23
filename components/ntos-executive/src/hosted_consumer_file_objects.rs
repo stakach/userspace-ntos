@@ -10,7 +10,7 @@ use nt_io_manager::{
     HostedFileIdentity, HostedFilePublicationLease, HostedFileUnbindOutcome, WdmDeviceObjectInit,
     WDM_X64_FILE_OBJECT_SIZE,
 };
-use nt_process::{native_handle::NativeHandleScope, HandleObject, ProcessId};
+use nt_process::HandleObject;
 
 use super::hosted_consumer_device_objects::{acquire_device, release_device, DeviceOwner};
 
@@ -20,6 +20,7 @@ const STATUS_BUSY: i32 = nt_status::NtStatus::DEVICE_BUSY.raw();
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Phase {
     Building,
+    ClosedDuringBuild,
     Live,
     Retiring,
 }
@@ -27,8 +28,6 @@ enum Phase {
 struct Row {
     id: u64,
     domain: HostedDomainIdentity,
-    owner: ProcessId,
-    handle: u64,
     file_id: FileId,
     device_id: DeviceId,
     instance_index: usize,
@@ -143,20 +142,12 @@ fn row(id: u64) -> &'static mut Row {
         .expect("consumer File owner missing")
 }
 
-fn row_for_handle(
-    domain: HostedDomainIdentity,
-    owner: ProcessId,
-    handle: u64,
-    file_id: FileId,
-) -> Option<u64> {
+// A handle authorizes one reference. All aliases of the same generation share the
+// consumer's one canonical binding, even across process tables.
+fn row_for_file(domain: HostedDomainIdentity, file_id: FileId) -> Option<u64> {
     rows()
         .iter()
-        .find(|row| {
-            row.domain == domain
-                && row.owner == owner
-                && row.handle == handle
-                && row.file_id == file_id
-        })
+        .find(|row| row.domain == domain && row.file_id == file_id)
         .map(|row| row.id)
 }
 
@@ -283,6 +274,11 @@ unsafe fn build(id: u64, metadata: &Metadata) -> Result<(), i32> {
     row(id).device_owner = Some(owner);
     let (file, file_exec) = allocate(id, 0, WDM_X64_FILE_OBJECT_SIZE)?;
     let (file_name, file_len, file_max) = write_name(id, 1, &metadata.file_name)?;
+    // A nested final close can cancel a building row, but only this frame owns
+    // rollback. No hosted pool wait remains between this check and publication.
+    if row(id).phase != Phase::Building {
+        return Err(STATUS_INVALID_HANDLE);
+    }
     let file_bytes =
         core::slice::from_raw_parts_mut(file_exec as *mut u8, WDM_X64_FILE_OBJECT_SIZE);
     let identity = io_manager_mut()
@@ -311,8 +307,7 @@ unsafe fn build(id: u64, metadata: &Metadata) -> Result<(), i32> {
 /// Rollback and post-close retirement share the same checked ordering. A failed step leaves the
 /// row and its allocation identities intact for redrive; no address can be reused prematurely.
 unsafe fn retire(id: u64) -> Result<(), i32> {
-    let phase = row(id).phase;
-    if phase == Phase::Live {
+    if row(id).phase != Phase::Retiring {
         return Err(STATUS_BUSY);
     }
     if row(id).projection.is_some() {
@@ -425,7 +420,7 @@ pub(super) unsafe fn reference_handle(
         }
         let caller =
             crate::provider_registry_caller::resolve(ch).map_err(|status| status as i32)?;
-        let (owner, file_id, device_id, grant, attributes) =
+        let (file_id, device_id, grant, attributes) =
             crate::service_sec_image::with_provider_process_manager(|pm| {
                 let (file_id, device_id) =
                     pm.lookup_native_routed_file_handle(caller, handle, 0)?;
@@ -433,20 +428,9 @@ pub(super) unsafe fn reference_handle(
                 if target.object() != (HandleObject::RoutedFile { file_id, device_id }) {
                     return Err(STATUS_INVALID_HANDLE as u32);
                 }
-                let NativeHandleScope::Table { owner, .. } =
-                    pm.decode_native_handle(caller, handle)?
-                else {
-                    return Err(STATUS_INVALID_HANDLE as u32);
-                };
                 let info = target.information();
                 let grant = info.granted_access.ok_or(STATUS_INVALID_HANDLE as u32)?;
-                Ok((
-                    owner,
-                    FileId(file_id),
-                    DeviceId(device_id),
-                    grant,
-                    info.attributes,
-                ))
+                Ok((FileId(file_id), DeviceId(device_id), grant, info.attributes))
             })
             .map_err(|status| status as i32)?;
         if access_mode == 1 && desired_access & !grant != 0 {
@@ -458,19 +442,7 @@ pub(super) unsafe fn reference_handle(
         {
             return Err(STATUS_ACCESS_DENIED);
         }
-        // The domain that owns the File (condrv referencing a handle to one of its own console
-        // Files) gets its own FILE_OBJECT back, as NT returns the one object behind every
-        // handle. Its lifetime follows its handles and IRP_MJ_CLOSE, as for ObfReferenceObject
-        // on that object, so no projection or pointer count is created.
-        if let Some(address) = io_manager_mut()
-            .owned_hosted_file_address(domain, file_id)
-            .map_err(|status| status.raw())?
-        {
-            if row_for_pointer(domain, address).is_none() {
-                return Ok((address, grant, attributes));
-            }
-        }
-        if let Some(id) = row_for_handle(domain, owner, handle, file_id) {
+        if let Some(id) = row_for_file(domain, file_id) {
             if row(id).device_id != device_id || row(id).phase != Phase::Live {
                 return Err(STATUS_BUSY);
             }
@@ -484,6 +456,17 @@ pub(super) unsafe fn reference_handle(
                 .map_err(|status| status.raw())?;
             return Ok((pointer, grant, attributes));
         }
+        // The owning driver already has its own FILE_OBJECT. Only a binding outside
+        // these consumer rows may use the driver's own handle and IRP_MJ_CLOSE lifetime.
+        if let Some(address) = io_manager_mut()
+            .owned_hosted_file_address(domain, file_id)
+            .map_err(|status| status.raw())?
+        {
+            if row_for_pointer(domain, address).is_some() {
+                return Err(STATUS_INVALID_HANDLE);
+            }
+            return Ok((address, grant, attributes));
+        }
         let id = NEXT_ROW_ID;
         let next = id.checked_add(1).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         rows()
@@ -494,8 +477,6 @@ pub(super) unsafe fn reference_handle(
         rows().push(Row {
             id,
             domain,
-            owner,
-            handle,
             file_id,
             device_id,
             instance_index,
@@ -674,33 +655,46 @@ unsafe fn release_pointer(domain: HostedDomainIdentity, address: u64) -> Result<
     Ok((row(id).phase == Phase::Retiring).then_some(id))
 }
 
-/// Called only after the typed process-table close receipt is committed. A pointer reference may
-/// outlive that handle; the canonical File and local allocations remain owned until dereference.
-pub(crate) unsafe fn handle_closed(owner: ProcessId, handle: u64, file_id: u64) -> Result<(), i32> {
-    for row in rows()
-        .iter_mut()
-        .filter(|row| row.owner == owner && row.handle == handle && row.file_id == FileId(file_id))
-    {
-        if row.phase == Phase::Live {
-            let identity = row.file.ok_or(STATUS_INVALID_HANDLE)?;
-            row.projection
-                .as_mut()
-                .ok_or(STATUS_INVALID_HANDLE)?
-                .handle_closed(identity)
-                .map_err(|status| status.raw())?;
+/// The completion table has committed its final handle release. This receipt covers
+/// aliases that never requested a pointer, including handles in other processes.
+/// Existing pointer references and publication leases still prevent retirement.
+pub(crate) unsafe fn last_handle_closed(file_id: u64) -> Result<(), i32> {
+    let file = FileId(file_id);
+    let mut pending = false;
+    for row in rows().iter_mut().filter(|row| row.file_id == file) {
+        match row.phase {
+            Phase::Building => row.phase = Phase::ClosedDuringBuild,
+            Phase::ClosedDuringBuild | Phase::Retiring => continue,
+            Phase::Live => {
+                let identity = row.file.ok_or(STATUS_INVALID_HANDLE)?;
+                row.projection
+                    .as_mut()
+                    .ok_or(STATUS_INVALID_HANDLE)?
+                    .handle_closed(identity)
+                    .map_err(|status| status.raw())?;
+                row.phase = Phase::Retiring;
+                pending = true;
+            }
         }
-        row.phase = Phase::Retiring;
     }
-    redrive();
+    if pending {
+        retire_matching(Some(file));
+    }
     Ok(())
 }
 
 pub(crate) unsafe fn redrive() {
+    retire_matching(None);
+    super::hosted_consumer_device_objects::redrive();
+}
+
+unsafe fn retire_matching(file: Option<FileId>) {
     let mut cursor = 0;
     loop {
         let Some(id) = rows()
             .iter()
             .filter(|row| row.phase == Phase::Retiring && row.id > cursor)
+            .filter(|row| file.is_none_or(|file| file == row.file_id))
             .map(|row| row.id)
             .min()
         else {
@@ -709,5 +703,4 @@ pub(crate) unsafe fn redrive() {
         cursor = id;
         let _ = retire(id);
     }
-    super::hosted_consumer_device_objects::redrive();
 }

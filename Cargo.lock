@@ -246,6 +246,7 @@ dependencies = [
  "nt-executive-layout",
  "nt-fs",
  "nt-hosted-runtime",
+ "nt-io-completion",
  "nt-io-manager",
  "nt-kernel-abi",
  "nt-kernel-exec",
