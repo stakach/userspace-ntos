@@ -152,6 +152,17 @@ class SerialPanicDetectorTests(unittest.TestCase):
 
 
 class SerialTerminalDetectorTests(unittest.TestCase):
+    def test_win32k_retirement_stops_even_during_cursor_wait(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log = Path(directory) / "serial.log"
+            log.write_bytes(b"[pump] WALL label=6 unrelated provider\n"
+                            b"[w32disp] win32k WALLED (label=6) -> component RETIRED; ")
+            detector = terminal_detector(log)
+            self.assertIsNone(detector.poll())
+            with log.open("ab") as stream:
+                stream.write(b"terminal cancellation requested, transport owners retained\r\n")
+            self.assertEqual(detector.poll(), "win32k-retired")
+
     def test_retained_main_spawn_failure_stops_boot_without_waiting_for_bound(self):
         for record, expected in (
             (b"[sec-image-main] fatal construction identity; retaining Reply/TCB/SC/VSpace pi=5 tid=9\n",
