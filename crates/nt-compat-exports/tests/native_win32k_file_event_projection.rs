@@ -75,7 +75,7 @@ fn fixture_source() -> String {
 
 fn owner_fixture_source() -> String {
     let prelude = fixture_prelude();
-    let mut owners = [
+    let owners = [
         "#[derive(Clone, Copy, PartialEq, Eq)]\nenum Phase",
         "#[derive(Clone, Copy, Debug, PartialEq, Eq)]\npub(crate) enum BuildError",
         "struct Row {", "unsafe fn rows()", "unsafe fn row(id:",
@@ -83,17 +83,12 @@ fn owner_fixture_source() -> String {
         "pub(crate) unsafe fn prepare_reference_handle(",
         "pub(crate) unsafe fn try_build(", "unsafe fn try_allocate_file_body(",
         "pub(crate) unsafe fn sync_event_signal(", "unsafe fn release_completion_reference(",
-        "unsafe fn retire(id:",
+        "unsafe fn retire(id:", "unsafe fn wait_identity_for_row(",
         "pub(crate) unsafe fn finish_pending(", "pub(crate) unsafe fn dereference_pointer(",
-        "pub(crate) unsafe fn handle_closed(", "pub(crate) unsafe fn redrive()",
+        "pub(crate) unsafe fn reference_pointer(", "pub(crate) unsafe fn try_related_device_address(",
+        "fn mark_row_handle_closed(", "pub(crate) unsafe fn handle_closed(",
+        "pub(crate) unsafe fn mark_last_handle_closed(", "pub(crate) unsafe fn redrive()",
     ].map(|marker| body(WIN32K, marker)).join("\n");
-    // The final-handle marker is absent on the original implementation. Execute the
-    // actual handler release boundary without supplying a synthetic marker for RED.
-    let marker = "pub(crate) unsafe fn mark_last_handle_closed(";
-    if WIN32K.contains(marker) {
-        owners.push('\n');
-        owners.push_str(body(WIN32K, marker));
-    }
     let final_release = body(HANDLER, "pub(crate) fn complete_file_reference_release(");
     let rows = line(WIN32K, "static mut ROWS:");
     let next = line(WIN32K, "static mut NEXT_ID:");
@@ -147,10 +142,13 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 // Preserve actual typed File identity and WDM offset. Only the already-owned
 // projection receipt and pool allocation are modeled by local fixture storage.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Phase { Building, Live, Uncertain }
 struct Row {
     address: u64,
     identity: Option<HostedFileIdentity>,
     projection: Option<()>,
+    phase: Phase,
 }
 static mut ROWS: Vec<Row> = Vec::new();
 unsafe fn rows() -> &'static mut Vec<Row> {
@@ -183,7 +181,8 @@ impl Projections {
             file, address, sequence: next as u64 + 1,
         });
         self.bodies.push(body);
-        unsafe { rows().push(Row { address, identity, projection: published.then_some(()) }); }
+        let phase = if published { Phase::Live } else { Phase::Building };
+        unsafe { rows().push(Row { address, identity, projection: published.then_some(()), phase }); }
         next
     }
     fn assert_signal(&self, index: usize, expected: i32) {
@@ -311,6 +310,10 @@ const DOMAIN: HostedDomainIdentity = HostedDomainIdentity { domain_id: HostedDom
 const HANDLE: u64 = 0x74;
 const PORT: u32 = 3;
 const OWNER: ProcessId = 17;
+static mut CLOSE_TRACE: Vec<u8> = Vec::new();
+fn print_str(bytes: &[u8]) { unsafe { (&mut *addr_of_mut!(CLOSE_TRACE)).extend_from_slice(bytes); } }
+fn print_u64(value: u64) { print_str(value.to_string().as_bytes()); }
+fn print_hex64(value: u64) { print_str(format!("0x{value:016x}").as_bytes()); }
 
 mod nt_status {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -419,6 +422,13 @@ struct Io {
     binding: Option<HostedFileIdentity>,
     refuse_prepare: bool,
 }
+impl Io {
+    fn hosted_file_identity_at(&self, domain: HostedDomainIdentity, file: FileId, address: u64)
+        -> Result<Option<HostedFileIdentity>, NtStatus> {
+        Ok(self.binding.filter(|identity| identity.domain() == domain
+            && identity.file_id() == file && identity.address() == address))
+    }
+}
 static mut IO: Io = Io { handle_open: true, references: 0, binding: None, refuse_prepare: false };
 fn io_manager_mut() -> &'static mut Io { unsafe { &mut *addr_of_mut!(IO) } }
 struct PreparedConsumerFileReference { file: FileId, device: DeviceId, domain: HostedDomainIdentity }
@@ -433,6 +443,7 @@ impl ConsumerFileProjection {
         io.references += 1;
         Ok(PreparedConsumerFileReference { file, device, domain })
     }
+    fn identity(&self) -> HostedFileIdentity { self.identity }
     fn opening_handle_is_open(&self) -> bool { self.handle_open }
     fn handle_closed(&mut self, identity: HostedFileIdentity) -> Result<(), NtStatus> {
         if self.identity != identity || !self.handle_open { return Err(NtStatus(STATUS_INVALID_HANDLE)); }
@@ -480,6 +491,7 @@ impl PreparedConsumerFileReference {
 
 mod win32k_device_consumer {
     use super::*;
+    #[derive(Debug, PartialEq, Eq)]
     pub enum ProjectionError { BusyNoEffect, Indeterminate, Status(i32) }
     pub fn try_ensure_projection(device: DeviceId) -> Result<(), ProjectionError> {
         assert_eq!(device, DEVICE); Ok(())
@@ -496,6 +508,17 @@ mod win32k_device_consumer {
         assert_eq!(io.binding, Some(identity));
         io.binding = None;
         Ok(())
+    }
+    pub fn reference_file_by_pointer(projection: &mut ConsumerFileProjection, identity: HostedFileIdentity) -> Result<u64, i32> {
+        assert_eq!(projection.identity, identity);
+        assert!(projection.references > 0);
+        projection.references += 1;
+        io_manager_mut().references += 1;
+        Ok(identity.address())
+    }
+    pub fn try_related_file_device_address(projection: &ConsumerFileProjection) -> Result<u64, ProjectionError> {
+        assert!(projection.references > 0);
+        Ok(0x7000)
     }
     pub fn dereference_file_owner(projection: &mut ConsumerFileProjection, identity: HostedFileIdentity) -> Result<(), i32> {
         assert_eq!(projection.identity, identity);
@@ -539,9 +562,12 @@ mod win32k_subsystem {
 
 // No wait operation is admitted by these tests. Allow explicit retirement gates;
 // independent canonical waiter references are exercised with the real table.
-struct WaitLeases { busy: bool }
-static mut WAIT: WaitLeases = WaitLeases { busy: false };
-impl WaitLeases { fn can_retire(&self, _: u64) -> bool { !self.busy } }
+struct WaitLeases { busy: bool, lease: Option<(u64, HostedFileIdentity)> }
+static mut WAIT: WaitLeases = WaitLeases { busy: false, lease: None };
+impl WaitLeases {
+    fn can_retire(&self, _: u64) -> bool { !self.busy }
+    fn has_lease(&self, id: u64, identity: HostedFileIdentity) -> bool { self.lease == Some((id, identity)) }
+}
 unsafe fn wait_leases() -> &'static mut WaitLeases { &mut *addr_of_mut!(WAIT) }
 struct WaitReceipt { token: u64, identity: HostedFileIdentity, releasing: bool }
 static mut WAIT_RECEIPTS: Vec<WaitReceipt> = Vec::new();
@@ -573,6 +599,8 @@ impl Fixture {
             FINAL_HANDLE_RELEASE_ACTIVE = false;
             NEXT_ID = 1;
             WAIT.busy = false;
+            WAIT.lease = None;
+            (&mut *addr_of_mut!(CLOSE_TRACE)).clear();
             win32k_subsystem::ALLOC_BUSY = false;
             win32k_subsystem::FREE_BUSY = false;
             win32k_subsystem::ALLOCATIONS = 0;
@@ -589,7 +617,7 @@ impl Fixture {
     fn close_and_cleanup(&mut self) -> FileReferenceRelease {
         io_manager_mut().handle_open = false;
         // Routed close has the exact table/handle notification before canonical last release.
-        unsafe { handle_closed(OWNER, HANDLE, FILE.raw()).unwrap(); }
+        unsafe { handle_closed(OWNER, HANDLE, FILE.raw()); }
         self.generic_close_and_cleanup()
     }
     fn generic_close_and_cleanup(&mut self) -> FileReferenceRelease {
@@ -712,6 +740,86 @@ fn generic_final_close_marks_pending_projection_and_keeps_its_exact_owner() {
     }
     assert_eq!(fixture.completion().is_signaled(FILE.raw()), Err(STATUS_INVALID_HANDLE as u32));
     assert_eq!(fixture.port_releases(), &[PORT]);
+}
+
+fn quarantine_live_projection() -> (Fixture, u64, u64) {
+    let mut fixture = Fixture::new();
+    let (id, mut prepared) = fixture.prepare();
+    let pointer = unsafe {
+        let pointer = try_build(id, &mut prepared).unwrap();
+        finish_pending(id).unwrap();
+        let owner = row(id).unwrap();
+        assert!(owner.phase == Phase::Live);
+        // The bound identity and reference are still exact, but a Live row's
+        // projection incorrectly claims its opening handle is already closed.
+        owner.projection.as_mut().unwrap().handle_open = false;
+        pointer
+    };
+    let cleanup = fixture.generic_close_and_cleanup();
+    assert!(!cleanup.close_required);
+    assert_eq!(cleanup.port_id, None);
+    assert_eq!(fixture.cleanup_rows(), [CleanupRow {
+        id, building: false, retiring: false, handle_closed: true, projection: true,
+        projection_handle_open: false, pending: 0, completion_held: true,
+    }]);
+    unsafe { assert!(row(id).unwrap().phase == Phase::Uncertain); }
+    (fixture, id, pointer)
+}
+
+#[test]
+fn inconsistent_final_close_quarantines_exact_owner_and_still_issues_cleanup() {
+    let (fixture, id, pointer) = quarantine_live_projection();
+    let trace = unsafe { String::from_utf8((&*addr_of!(CLOSE_TRACE)).clone()).unwrap() };
+    assert!(trace.contains(&format!("[win32k-file-close-quarantine] row={id} file=0x{:016x}", FILE.raw())));
+    assert!(trace.contains(&format!("address=0x{pointer:016x} binding=1 status=0x{:016x}", STATUS_INVALID_HANDLE as u32)));
+    assert_eq!(trace.lines().count(), 1);
+    unsafe {
+        mark_last_handle_closed(FILE.raw());
+        handle_closed(OWNER, HANDLE, FILE.raw());
+        assert_eq!(&*addr_of!(CLOSE_TRACE), trace.as_bytes());
+        // A retained exact pointer can still be dereferenced. Quarantine does
+        // not authorize pool retirement or a second canonical release.
+        assert_eq!(dereference_pointer(DOMAIN, pointer), Ok(1));
+        redrive();
+        let owner = row(id).unwrap();
+        assert!(owner.phase == Phase::Uncertain && owner.completion_held);
+        assert!(owner.projection.is_some() && owner.allocation.is_some());
+        assert_eq!(win32k_subsystem::FREES, 0);
+    }
+    assert_eq!(io_manager_mut().references, 0);
+    assert!(fixture.port_releases().is_empty());
+}
+
+#[test]
+fn quarantined_projection_refuses_fresh_pointer_related_and_wait_admission() {
+    let (_fixture, id, pointer) = quarantine_live_projection();
+    unsafe {
+        let identity = row(id).unwrap().identity.unwrap();
+        // Exercise all independent admission boundaries before comparing results.
+        let reference = reference_pointer(DOMAIN, pointer);
+        let related = try_related_device_address(DOMAIN, pointer);
+        let fresh_wait = wait_identity_for_row(id, false);
+        let unleased_wait = wait_identity_for_row(id, true);
+        assert_eq!((reference, related, fresh_wait, unleased_wait), (
+            Err(STATUS_INVALID_HANDLE),
+            Err(win32k_device_consumer::ProjectionError::Status(STATUS_INVALID_HANDLE)),
+            Err(STATUS_INVALID_HANDLE), Err(STATUS_INVALID_HANDLE),
+        ));
+        assert_eq!(io_manager_mut().references, 1);
+        WAIT.lease = Some((id, identity));
+        assert_eq!(wait_identity_for_row(id, false), Err(STATUS_INVALID_HANDLE));
+        assert_eq!(wait_identity_for_row(id, true), Ok(identity));
+        WAIT.lease = None;
+    }
+}
+
+#[test]
+fn quarantined_projection_does_not_receive_raw_event_mirrors() {
+    let (mut fixture, _id, pointer) = quarantine_live_projection();
+    Fixture::assert_signal(pointer, 1);
+    assert_eq!(fixture.completion().mirror_driver_event(FILE.raw(), false), Ok(DriverEventMirror::Adopted));
+    assert_eq!(fixture.completion().is_signaled(FILE.raw()), Ok(false));
+    Fixture::assert_signal(pointer, 1);
 }
 
 #[test]

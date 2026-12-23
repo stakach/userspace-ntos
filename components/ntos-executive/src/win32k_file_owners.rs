@@ -613,25 +613,69 @@ pub(crate) unsafe fn capture_section_pointer(
     )
 }
 
+/// Record a committed handle close without entering retirement or the live handler.
+fn mark_row_handle_closed(row: &mut Row) {
+    row.handle_closed = true;
+    if row.phase == Phase::Live {
+        let closed = match (row.identity, row.projection.as_mut()) {
+            (Some(identity), Some(projection)) => projection.handle_closed(identity)
+                .map_err(|status| status.raw()),
+            _ => Err(STATUS_INVALID_HANDLE),
+        };
+        match closed {
+            Ok(()) => row.phase = Phase::Retiring,
+            Err(status) => {
+                // The process-table close is committed. Preserve the exact row and receipts
+                // rather than release a projection whose close state is inconsistent.
+                row.phase = Phase::Uncertain;
+                static COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+                if COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+                    print_str(b"[win32k-file-close-quarantine] row=");
+                    print_u64(row.id);
+                    print_str(b" file=");
+                    print_hex64(row.file_id.raw());
+                    print_str(b" owner=");
+                    print_u64(row.owner as u64);
+                    print_str(b" handle=");
+                    print_hex64(row.handle);
+                    print_str(b" domain=");
+                    print_hex64(row.domain.domain_id.raw());
+                    print_str(b"/");
+                    print_hex64(row.domain.cookie);
+                    print_str(b" address=");
+                    print_hex64(row.address);
+                    print_str(b" binding=");
+                    print_u64(row.identity.map_or(0, |identity| identity.binding_generation()));
+                    print_str(b" status=");
+                    print_hex64(status as u32 as u64);
+                    print_str(b"\n");
+                }
+            }
+        }
+    }
+}
+
 /// The caller has already committed the exact typed process-table close.
 pub(crate) unsafe fn handle_closed(
     owner: ProcessId,
     handle: u64,
     file_id: u64,
-) -> Result<(), i32> {
+) {
     for row in rows().iter_mut().filter(|row| {
         row.owner == owner && row.handle == handle && row.file_id == FileId(file_id)
     }) {
-        if row.phase == Phase::Live {
-            let identity = row.identity.ok_or(STATUS_INVALID_HANDLE)?;
-            row.projection.as_mut().ok_or(STATUS_INVALID_HANDLE)?
-                .handle_closed(identity).map_err(|status| status.raw())?;
-            row.phase = Phase::Retiring;
-        }
-        row.handle_closed = true;
+        mark_row_handle_closed(row);
     }
     redrive();
-    Ok(())
+}
+
+/// A canonical final handle release covers every projection of this exact File, including
+/// close paths that did not enter the routed-handle worker. The handler can start CLEANUP
+/// after this memory-only transition; ordinary maintenance owns physical retirement.
+pub(crate) unsafe fn mark_last_handle_closed(file_id: u64) {
+    for row in rows().iter_mut().filter(|row| row.file_id == FileId(file_id)) {
+        mark_row_handle_closed(row);
+    }
 }
 
 pub(crate) unsafe fn redrive() {

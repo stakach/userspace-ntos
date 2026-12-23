@@ -13220,6 +13220,7 @@ impl ExecNtHandler {
     ) {
         if release.cleanup_required {
             // SAFETY: the serialized final handle release precedes CLEANUP reentry.
+            unsafe { driver_launch::win32k_file_owners::mark_last_handle_closed(file_id) };
             unsafe { driver_launch::hosted_consumer_file_objects::last_handle_closed(file_id) }
                 .expect("final File handle release retains exact consumer projections");
             let _ = self.install_pipe_diagnostic.retire_server_file(file_id);
