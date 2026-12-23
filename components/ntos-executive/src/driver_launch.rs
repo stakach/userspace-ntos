@@ -77031,10 +77031,14 @@ pub(crate) fn service_hosted_driver_ps_create_system_thread(
             .find(|rt| rt.instance == instance && rt.handle == handle && rt.tcb == spawn.tcb)
             .expect("retained system thread disappeared before startup").ingress_route = Some(route);
     }
-    if unsafe { crate::spawn_hosts::shared_ingress::owner::runtime::start_autonomous(
+    if let Err(failure) = unsafe { crate::spawn_hosts::shared_ingress::owner::runtime::start_autonomous(
         route, spawn.cnode, spawn.sched_context,
-    ) }.is_err() {
-        // Resume may have entered. No replay, deletion or Reply reuse is permitted here.
+    ) } {
+        // The installation owns the physical source in both cases. Only the
+        // unreturned PM handle may be withdrawn here, never the shared Reply.
+        crate::serial_records::print_exact_line(format_args!(
+            "[driver-thread] autonomous startup failed worker={handle} stage={failure:?}",
+        ));
         if let Err(status) = unsafe {
             hosted_thread_resources::withdraw_unreturned_public_handle(runtime, origin, public_handle)
         } {

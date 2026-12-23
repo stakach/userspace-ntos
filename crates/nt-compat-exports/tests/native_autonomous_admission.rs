@@ -731,10 +731,10 @@ fn native_start_identity_and_space_refusals_do_not_enter_resume() { unsafe {
     assert!(START_QUERIES.is_empty() && RESUMES.is_empty());
     assert_start_phase(route,PeerInstallationPhase::SpaceBound,LanePhase::Staged);
     for error in [stale,missing_sc,wrong_kind] {
-        assert_eq!(format!("{error:?}"),"NoEffect(PhysicalIdentity)");
+        assert!(matches!(error, runtime::ProtocolStartFailure::NoEffect(Error::PhysicalIdentity)));
     }
-    assert_eq!(format!("{binding:?}"),"NoEffect(Startup)");
-    assert_eq!(format!("{missing_peer:?}"),"NoEffect(UnknownPeer)");
+    assert!(matches!(binding, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
+    assert!(matches!(missing_peer, runtime::ProtocolStartFailure::NoEffect(Error::UnknownPeer)));
 } }
 #[test]
 fn native_start_busy_or_failed_binding_query_preserves_staged_owner() { unsafe {
@@ -747,7 +747,7 @@ fn native_start_busy_or_failed_binding_query_preserves_staged_owner() { unsafe {
         assert_eq!(START_QUERIES,[(10,30)]);
         assert!(RESUMES.is_empty());
         assert_start_phase(route,PeerInstallationPhase::SpaceBound,LanePhase::Staged);
-        assert_eq!(format!("{error:?}"),"NoEffect(Startup)");
+        assert!(matches!(error, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
     }
 } }
 #[test]
@@ -762,8 +762,8 @@ fn native_start_uncertain_resume_preserves_status_and_cannot_replay() { unsafe {
     assert_start_phase(route,PeerInstallationPhase::Resuming,LanePhase::Staged);
     assert_eq!(START_QUERIES,[(10,30)]);
     assert_eq!(RESUMES,[10]);
-    assert_eq!(format!("{error:?}"),"ResumeUncertain(123)");
-    assert_eq!(format!("{retry:?}"),"NoEffect(Startup)");
+    assert!(matches!(error, runtime::ProtocolStartFailure::ResumeUncertain(123)));
+    assert!(matches!(retry, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
 } }
 #[test]
 fn native_start_acknowledges_exactly_one_resume_without_creating_a_dispatch() { unsafe {
@@ -774,7 +774,7 @@ fn native_start_acknowledges_exactly_one_resume_without_creating_a_dispatch() { 
     assert_start_phase(route,PeerInstallationPhase::ResumeAcknowledged,LanePhase::Idle);
     assert_eq!(START_QUERIES,[(10,30)]);
     assert_eq!(RESUMES,[10]);
-    assert_eq!(format!("{retry:?}"),"NoEffect(Startup)");
+    assert!(matches!(retry, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
 } }
 unsafe fn assert_parent(s: &Scenario) {
     assert_eq!(lanes().running(), Some(s.parent));
