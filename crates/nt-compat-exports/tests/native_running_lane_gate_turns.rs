@@ -120,7 +120,7 @@ fn a_turn_whose_owner_left_its_wait_never_leaves_its_running_start_undriven() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 5 passed"),
+        stdout.contains("test result: ok. 10 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -199,6 +199,18 @@ pub struct RootStartPrerequisite;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Stage { AddDevice, Start }
 
+/// The maintenance selector's boundary is scripted here. Its actual retained
+/// scheduler witness and durable Reply ownership are covered by the owner fixture.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum MaintenanceWitness { PostReceive, WaitingForPage, Fenced }
+#[derive(Clone, Copy)]
+struct MaintenanceOwner {
+    running: RunningSnapshot,
+    witness: MaintenanceWitness,
+    due_at: u64,
+    progresses: bool,
+}
+
 struct State {
     running: Option<RunningSnapshot>,
     receives: u64,
@@ -209,11 +221,17 @@ struct State {
     /// What the queued callbacks settle to, and whether that settlement retires the lane.
     queued: ConnectPumpSettlement,
     queued_retires_lane: bool,
+    connect: ConnectPumpSettlement,
+    queued_settled: bool,
+    connect_settled: bool,
+    maintenance: Vec<MaintenanceOwner>,
     effects: Vec<&'static str>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     running: None, receives: 0, stage: Stage::AddDevice, retry_parent: false, fence: false,
-    queued: ConnectPumpSettlement::Settled, queued_retires_lane: false, effects: Vec::new(),
+    queued: ConnectPumpSettlement::Settled, queued_retires_lane: false,
+    connect: ConnectPumpSettlement::Settled, queued_settled: false, connect_settled: false,
+    maintenance: Vec::new(), effects: Vec::new(),
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -230,6 +248,12 @@ const START_LANE: RunningSnapshot = RunningSnapshot {
 const OTHER_LANE: RunningSnapshot = RunningSnapshot {
     lane: Lane { index: 99, generation: 1 }, route: Some(PeerRoute(5)), dispatch: Some(Dispatch(7)),
 };
+const MAINTENANCE_LANE: RunningSnapshot = RunningSnapshot {
+    lane: Lane { index: 48, generation: 1 },
+    route: Some(PeerRoute(1_152_921_504_606_847_028)), dispatch: Some(Dispatch(302_846)),
+};
+const CLOCK: u64 = 100;
+const RETRY_DUE: u64 = CLOCK + 1_600_000;
 const START_TICKET: u64 = 20;
 
 pub struct ParkedTurns { add_device: Option<RootAddDeviceOwner> }
@@ -298,6 +322,7 @@ fn print_root_add_device_owner(_: &ExecNtHandler, _: RootAddDeviceOwner) {}
 fn settle_queued_callbacks() -> ConnectPumpSettlement {
     let mut state = state();
     let settlement = state.queued;
+    state.queued_settled = settlement == ConnectPumpSettlement::Settled;
     if settlement != ConnectPumpSettlement::Settled {
         state.effects.push("settle-queued");
         if state.queued_retires_lane {
@@ -315,7 +340,11 @@ impl DeferredRunningLane {
 unsafe fn settle_suspended_connect_pumps_with_defer()
     -> (ConnectPumpSettlement, Option<DeferredRunningLane>)
 {
-    (ConnectPumpSettlement::Settled, None)
+    let mut state = state();
+    let settlement = state.connect;
+    state.connect_settled = settlement == ConnectPumpSettlement::Settled;
+    if !state.connect_settled { state.effects.push("settle-connect"); }
+    (settlement, None)
 }
 mod loop_receive {
     pub(crate) use crate::{settle_queued_callbacks_before_receive, QueuedSettlement};
@@ -338,6 +367,34 @@ mod ipc_message {
 }
 mod nested_restore_owner {
     pub fn trace_running_lane_owner(_: &crate::RunningSnapshot) {}
+}
+mod component_resume {
+    use crate::{state, ExecNtHandler, MaintenanceWitness, RunningSnapshot, CLOCK};
+
+    /// A positive owner receipt is scoped to the exact running dispatch and its
+    /// retained scheduler receive, irrespective of the ordinary retry deadline.
+    pub unsafe fn redrive_exact_running_root_maintenance(
+        _: *mut ExecNtHandler,
+        running: &RunningSnapshot,
+    ) -> bool {
+        let mut state = state();
+        assert!(state.queued_settled && state.connect_settled,
+            "the gate must first settle both existing lower-level owners");
+        let mut exact = state.maintenance.iter().filter(|owner|
+            owner.running.lane == running.lane
+                && owner.running.route == running.route
+                && owner.running.dispatch == running.dispatch
+                && owner.witness != MaintenanceWitness::Fenced);
+        let Some(owner) = exact.next().copied() else { return false; };
+        if exact.next().is_some() { return false; }
+        assert!(owner.due_at > CLOCK, "the fixture bypasses only this running owner's future retry");
+        state.effects.push("maintenance-parent");
+        if owner.progresses {
+            state.receives += 1;
+            state.running = None;
+        }
+        true
+    }
 }
 mod spawn_hosts { pub mod shared_ingress { pub mod owner { pub mod runtime {
     pub use crate::RunningSnapshot;
@@ -412,6 +469,10 @@ fn gate_queued(
         let mut state = state();
         state.queued = queued;
         state.queued_retires_lane = queued_retires_lane;
+        state.connect = ConnectPumpSettlement::Settled;
+        state.queued_settled = false;
+        state.connect_settled = false;
+        state.maintenance.clear();
         state.running = Some(running);
         state.receives = 0;
         state.stage = Stage::AddDevice;
@@ -441,6 +502,114 @@ fn gate_queued(
 
 fn named(reason: Option<&'static [u8]>) -> Option<String> {
     reason.map(|reason| String::from_utf8_lossy(reason).into_owned())
+}
+
+fn maintenance_gate(
+    owners: &[MaintenanceOwner], queued: ConnectPumpSettlement, connect: ConnectPumpSettlement,
+) -> Outcome {
+    {
+        let mut state = state();
+        state.queued = queued;
+        state.queued_retires_lane = false;
+        state.connect = connect;
+        state.queued_settled = false;
+        state.connect_settled = false;
+        state.maintenance = owners.to_vec();
+        state.running = Some(MAINTENANCE_LANE);
+        state.receives = 0;
+        state.stage = Stage::Start;
+        state.retry_parent = false;
+        state.fence = false;
+        state.effects.clear();
+    }
+    let mut ingress = Ingress {
+        parked_turns: ParkedTurns { add_device: None },
+        root_start_prerequisite: None,
+    };
+    let mut exit = LoopExit::default();
+    let flow = unsafe { drive_running_lane(&mut ingress, &mut ExecNtHandler, &mut exit) };
+    let (fence, effects) = {
+        let mut state = state();
+        (state.fence, std::mem::take(&mut state.effects))
+    };
+    Outcome {
+        flow,
+        reason: exit.reason,
+        turn: ingress.parked_turns.add_device(),
+        prerequisite: ingress.root_start_prerequisite.is_some(),
+        fence,
+        effects,
+    }
+}
+
+fn maintenance_owner(witness: MaintenanceWitness) -> MaintenanceOwner {
+    MaintenanceOwner { running: MAINTENANCE_LANE, witness, due_at: RETRY_DUE, progresses: true }
+}
+
+/// KVM 51289568462: a renewed maintenance receive still owns lane 48, with its
+/// ordinary retry deferred. The exact continuation must run before idle receive.
+#[test]
+fn future_due_post_receive_maintenance_owner_drives_its_running_lane() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let foreign_due = MaintenanceOwner { running: OTHER_LANE, due_at: CLOCK,
+        ..maintenance_owner(MaintenanceWitness::PostReceive) };
+    let outcome = maintenance_gate(
+        &[foreign_due, maintenance_owner(MaintenanceWitness::PostReceive)],
+        ConnectPumpSettlement::Settled, ConnectPumpSettlement::Settled,
+    );
+    assert_eq!(named(outcome.reason), None);
+    assert!(matches!(outcome.flow, ControlFlow::Continue(())));
+    assert_eq!(outcome.effects, ["maintenance-parent"], "only the running owner may run");
+}
+
+#[test]
+fn future_due_maintenance_owner_waiting_for_page_drives_its_running_lane() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let outcome = maintenance_gate(&[maintenance_owner(MaintenanceWitness::WaitingForPage)],
+        ConnectPumpSettlement::Settled, ConnectPumpSettlement::Settled);
+    assert_eq!(named(outcome.reason), None);
+    assert!(matches!(outcome.flow, ControlFlow::Continue(())));
+    assert_eq!(outcome.effects, ["maintenance-parent"]);
+}
+
+#[test]
+fn maintenance_owner_for_other_dispatch_or_fenced_witness_never_drives() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let foreign = MaintenanceOwner {
+        running: RunningSnapshot { dispatch: Some(Dispatch(302_847)), ..MAINTENANCE_LANE },
+        ..maintenance_owner(MaintenanceWitness::PostReceive)
+    };
+    let outcome = maintenance_gate(&[foreign, maintenance_owner(MaintenanceWitness::Fenced)],
+        ConnectPumpSettlement::Settled, ConnectPumpSettlement::Settled);
+    assert_eq!(named(outcome.reason).as_deref(), Some("idle-receive-running-lane"));
+    assert!(matches!(outcome.flow, ControlFlow::Break(Turn::Exit)));
+    assert!(outcome.effects.is_empty());
+}
+
+#[test]
+fn maintenance_owner_that_makes_no_receive_progress_still_stops_the_root() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let owner = MaintenanceOwner { progresses: false,
+        ..maintenance_owner(MaintenanceWitness::WaitingForPage) };
+    let outcome = maintenance_gate(&[owner],
+        ConnectPumpSettlement::Settled, ConnectPumpSettlement::Settled);
+    assert_eq!(named(outcome.reason).as_deref(), Some("idle-receive-running-lane"));
+    assert!(matches!(outcome.flow, ControlFlow::Break(Turn::Exit)));
+    assert_eq!(outcome.effects, ["maintenance-parent"], "one attempted owner is not evidence of progress");
+}
+
+#[test]
+fn unsettled_queued_or_connect_owner_defers_even_exact_maintenance() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let owner = maintenance_owner(MaintenanceWitness::PostReceive);
+    let queued = maintenance_gate(&[owner],
+        ConnectPumpSettlement::Blocked, ConnectPumpSettlement::Settled);
+    assert_eq!(named(queued.reason).as_deref(), Some("queued-callback-blocked"));
+    assert_eq!(queued.effects, ["settle-queued"]);
+    let connect = maintenance_gate(&[owner],
+        ConnectPumpSettlement::Settled, ConnectPumpSettlement::Retained);
+    assert_eq!(named(connect.reason).as_deref(), Some("idle-receive-running-lane"));
+    assert_eq!(connect.effects, ["settle-connect"]);
 }
 
 /// KVM 47970263104: the turn's owner left AddDevice in one pass and its START took lane 45.

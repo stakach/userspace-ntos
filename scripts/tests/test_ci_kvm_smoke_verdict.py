@@ -54,6 +54,8 @@ class DesktopGateTests(unittest.TestCase):
 
     def test_every_guest_fault_fails_a_sealed_desktop(self):
         faults = {
+            "win32k retired": (b"[w32disp] win32k WALLED (label=6) -> component RETIRED; "
+                               b"terminal cancellation requested, transport owners retained\r\n"),
             "main spawn quarantine": b"[sec-image-main] fatal construction identity; retaining Reply/TCB/SC/VSpace pi=5\r\n",
             "primary publication refusal": b"[sec-init] primary publication refused stage=runtime status=0xc000009a\r\n",
             "executive panic": b"!@src/win32k_subsystem.rs:3938\r\n",

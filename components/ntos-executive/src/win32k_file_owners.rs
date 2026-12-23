@@ -44,6 +44,8 @@ struct Row {
     projection: Option<ConsumerFileProjection>,
     phase: Phase,
     pending: usize,
+    // One canonical completion-state reference protects the pending/live File projection.
+    completion_held: bool,
     handle_closed: bool,
     failure: Option<i32>,
 }
@@ -230,7 +232,7 @@ unsafe fn wait_identity_for_row(id: u64, allow_wait_lease: bool) -> Result<Hoste
     }
     let identity = row.identity.ok_or(STATUS_INVALID_HANDLE)?;
     let projection = row.projection.as_ref().ok_or(STATUS_INVALID_HANDLE)?;
-    if (projection.pointer_reference_count() == 0
+    if ((row.phase == Phase::Uncertain || projection.pointer_reference_count() == 0)
         && !(allow_wait_lease && wait_leases().has_lease(id, identity)))
         || io_manager_mut()
             .hosted_file_identity_at(identity.domain(), identity.file_id(), identity.address())
@@ -246,7 +248,8 @@ unsafe fn wait_identity_for_row(id: u64, allow_wait_lease: bool) -> Result<Hoste
 /// admission and selection never trust this field as authority.
 pub(crate) unsafe fn sync_event_signal(file_id: u64, signaled: bool) {
     for row in rows().iter() {
-        if row.address != 0
+        if row.phase != Phase::Uncertain
+            && row.address != 0
             && row.identity.is_some_and(|identity| identity.file_id().raw() == file_id)
             && row.projection.is_some()
         {
@@ -268,7 +271,7 @@ pub(crate) unsafe fn try_build(
     if let Some(status) = owner.failure {
         return Err(BuildError::Status(status));
     }
-    if owner.phase == Phase::Uncertain {
+    if owner.phase == Phase::Uncertain || !owner.completion_held {
         return Err(BuildError::Indeterminate);
     }
     let (file_id, device_id) = (owner.file_id, owner.device_id);
@@ -307,6 +310,13 @@ pub(crate) unsafe fn try_build(
         .ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
     let registration = win32k_device_consumer::file_device_registration(device_id, receipt.domain())
         .map_err(BuildError::Status)?;
+    // Pool admission can yield while canonical I/O changes the Event. The row's
+    // completion reference also preserves this state after the opening handle closes.
+    // Read it after the last pool operation, before the memory-only body adoption.
+    let handler = crate::service_sec_image::registry_live_handler_pointer()
+        .map_err(|_| BuildError::Indeterminate)?;
+    let signaled = (*handler).file_completion.is_signaled(file_id.raw())
+        .map_err(|_| BuildError::Indeterminate)?;
     let bytes = core::slice::from_raw_parts_mut(address as *mut u8, WDM_X64_FILE_OBJECT_SIZE);
     let receipt = prepared.take().ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
     let projection = match receipt.adopt(io_manager_mut(), identity, registration, bytes) {
@@ -316,6 +326,8 @@ pub(crate) unsafe fn try_build(
             return Err(BuildError::Status(status.raw()));
         }
     };
+    let offset = WDM_X64_FILE_OBJECT_EVENT_SIGNAL_STATE_OFFSET;
+    bytes[offset..offset + 4].copy_from_slice(&i32::from(signaled).to_le_bytes());
     let owner = row(id).ok_or(BuildError::Status(STATUS_INVALID_HANDLE))?;
     owner.projection = Some(projection);
     if owner.handle_closed && owner.projection.as_ref().is_some_and(|projection| projection.opening_handle_is_open()) {
@@ -352,6 +364,23 @@ unsafe fn try_allocate_file_body(id: u64) -> Result<(), BuildError> {
     Ok(())
 }
 
+/// Release the row's completion reference once logical projection retirement is complete.
+/// The non-handle release cannot start CLEANUP, but may retire its completion-port binding.
+unsafe fn release_completion_reference(id: u64) -> Result<(), i32> {
+    let owner = row(id).ok_or(STATUS_INVALID_HANDLE)?;
+    if !owner.completion_held {
+        return Ok(());
+    }
+    let file_id = owner.file_id.raw();
+    let handler = crate::service_sec_image::registry_live_handler_pointer()
+        .map_err(|status| status as i32)?;
+    let release = (*handler).file_completion.release_file(file_id)
+        .map_err(|status| status as i32)?;
+    owner.completion_held = false;
+    (*handler).complete_file_reference_release(file_id, release);
+    Ok(())
+}
+
 /// Retire exact receipts before returning the native allocation to the provider pool.
 unsafe fn retire(id: u64) -> Result<(), i32> {
     if !wait_leases().can_retire(id) {
@@ -373,12 +402,17 @@ unsafe fn retire(id: u64) -> Result<(), i32> {
         win32k_device_consumer::retire_file_projection(identity)?;
         owner.identity = None;
     }
+    // A subsequent Busy/uncertain pool retirement owns only the physical allocation.
+    release_completion_reference(id)?;
+    let owner = row(id).ok_or(STATUS_INVALID_HANDLE)?;
     if let Some(allocation) = owner.allocation {
         if allocation.address() != owner.address {
             owner.phase = Phase::Uncertain;
             return Err(STATUS_INVALID_HANDLE);
         }
-        match crate::win32k_subsystem::try_retire_root_provider_pool_allocation(allocation) {
+        let retired = crate::win32k_subsystem::try_retire_root_provider_pool_allocation(allocation);
+        let owner = row(id).ok_or(STATUS_INVALID_HANDLE)?;
+        match retired {
             Ok(()) => {},
             Err(crate::win32k_subsystem::RootPoolError::BusyNoEffect) =>
                 return Err(nt_status::NtStatus::DEVICE_BUSY.raw()),
@@ -431,7 +465,7 @@ pub(crate) unsafe fn prepare_reference_handle(
         if let Some(id) = id_for_handle(owner, handle, file_id) {
             let row = row(id).ok_or(STATUS_INVALID_HANDLE)?;
             if row.device_id != device_id || row.domain != domain || row.phase == Phase::Uncertain
-                || row.failure.is_some() || row.handle_closed
+                || row.failure.is_some() || row.handle_closed || !row.completion_held
             {
                 return Err(STATUS_INVALID_HANDLE);
             }
@@ -444,17 +478,33 @@ pub(crate) unsafe fn prepare_reference_handle(
         }
         let next = (*addr_of!(NEXT_ID)).checked_add(1).ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         rows().try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-        let receipt = ConsumerFileProjection::prepare_handle_reference(
+        let handler = crate::service_sec_image::registry_live_handler_pointer()
+            .map_err(|status| status as i32)?;
+        (*handler).file_completion.retain_file(file_id.raw())
+            .map_err(|status| status as i32)?;
+        let prepared = ConsumerFileProjection::prepare_handle_reference(
             io_manager_mut(), file_id, device_id, domain,
-        ).map_err(|status| status.raw())?;
+        );
+        let (phase, pending, failure) = match &prepared {
+            Ok(_) => (Phase::Building, 1, None),
+            Err(status) => (Phase::Retiring, 0, Some(status.raw())),
+        };
         let id = *addr_of!(NEXT_ID);
         rows().push(Row {
             id, owner, handle, file_id, device_id, domain, address: 0, allocation: None,
-            identity: None, projection: None, phase: Phase::Building,
-            pending: 1, handle_closed: false, failure: None,
+            identity: None, projection: None, phase,
+            pending, completion_held: true, handle_closed: false, failure,
         });
         *addr_of_mut!(NEXT_ID) = next;
-        Ok((id, receipt, grant, attributes))
+        match prepared {
+            Ok(receipt) => Ok((id, receipt, grant, attributes)),
+            Err(status) => {
+                // The failed preparation still owns the completion reference. If rollback
+                // cannot finish now, the Retiring row preserves custody for redrive.
+                let _ = retire(id);
+                Err(status.raw())
+            }
+        }
     })()
 }
 
@@ -495,7 +545,7 @@ pub(crate) unsafe fn rollback_adopted_reference(id: u64) -> Result<(), i32> {
 pub(crate) unsafe fn reference_pointer(domain: HostedDomainIdentity, address: u64) -> Result<u64, i32> {
     let id = id_for_address(address).ok_or(STATUS_INVALID_HANDLE)?;
     let row = row(id).ok_or(STATUS_INVALID_HANDLE)?;
-    if row.phase == Phase::Building {
+    if matches!(row.phase, Phase::Building | Phase::Uncertain) {
         return Err(STATUS_INVALID_HANDLE);
     }
     let identity = row.identity.ok_or(STATUS_INVALID_HANDLE)?;
@@ -530,7 +580,7 @@ pub(crate) unsafe fn try_related_device_address(
     use win32k_device_consumer::ProjectionError;
     let id = id_for_address(address).ok_or(ProjectionError::Status(STATUS_INVALID_HANDLE))?;
     let row = row(id).ok_or(ProjectionError::Status(STATUS_INVALID_HANDLE))?;
-    if row.phase == Phase::Building {
+    if matches!(row.phase, Phase::Building | Phase::Uncertain) {
         return Err(ProjectionError::Status(STATUS_INVALID_HANDLE));
     }
     let projection = row.projection.as_ref().ok_or(ProjectionError::Status(STATUS_INVALID_HANDLE))?;
@@ -564,25 +614,69 @@ pub(crate) unsafe fn capture_section_pointer(
     )
 }
 
+/// Record a committed handle close without entering retirement or the live handler.
+fn mark_row_handle_closed(row: &mut Row) {
+    row.handle_closed = true;
+    if row.phase == Phase::Live {
+        let closed = match (row.identity, row.projection.as_mut()) {
+            (Some(identity), Some(projection)) => projection.handle_closed(identity)
+                .map_err(|status| status.raw()),
+            _ => Err(STATUS_INVALID_HANDLE),
+        };
+        match closed {
+            Ok(()) => row.phase = Phase::Retiring,
+            Err(status) => {
+                // The process-table close is committed. Preserve the exact row and receipts
+                // rather than release a projection whose close state is inconsistent.
+                row.phase = Phase::Uncertain;
+                static COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+                if COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) < 32 {
+                    print_str(b"[win32k-file-close-quarantine] row=");
+                    print_u64(row.id);
+                    print_str(b" file=");
+                    print_hex64(row.file_id.raw());
+                    print_str(b" owner=");
+                    print_u64(row.owner as u64);
+                    print_str(b" handle=");
+                    print_hex64(row.handle);
+                    print_str(b" domain=");
+                    print_hex64(row.domain.domain_id.raw());
+                    print_str(b"/");
+                    print_hex64(row.domain.cookie);
+                    print_str(b" address=");
+                    print_hex64(row.address);
+                    print_str(b" binding=");
+                    print_u64(row.identity.map_or(0, |identity| identity.binding_generation()));
+                    print_str(b" status=");
+                    print_hex64(status as u32 as u64);
+                    print_str(b"\n");
+                }
+            }
+        }
+    }
+}
+
 /// The caller has already committed the exact typed process-table close.
 pub(crate) unsafe fn handle_closed(
     owner: ProcessId,
     handle: u64,
     file_id: u64,
-) -> Result<(), i32> {
+) {
     for row in rows().iter_mut().filter(|row| {
         row.owner == owner && row.handle == handle && row.file_id == FileId(file_id)
     }) {
-        if row.phase == Phase::Live {
-            let identity = row.identity.ok_or(STATUS_INVALID_HANDLE)?;
-            row.projection.as_mut().ok_or(STATUS_INVALID_HANDLE)?
-                .handle_closed(identity).map_err(|status| status.raw())?;
-            row.phase = Phase::Retiring;
-        }
-        row.handle_closed = true;
+        mark_row_handle_closed(row);
     }
     redrive();
-    Ok(())
+}
+
+/// A canonical final handle release covers every projection of this exact File, including
+/// close paths that did not enter the routed-handle worker. The handler can start CLEANUP
+/// after this memory-only transition; ordinary maintenance owns physical retirement.
+pub(crate) unsafe fn mark_last_handle_closed(file_id: u64) {
+    for row in rows().iter_mut().filter(|row| row.file_id == FileId(file_id)) {
+        mark_row_handle_closed(row);
+    }
 }
 
 pub(crate) unsafe fn redrive() {

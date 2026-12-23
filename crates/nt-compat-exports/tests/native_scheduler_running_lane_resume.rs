@@ -24,6 +24,11 @@ fn retained_scheduler_resume_distinguishes_its_own_running_lane() {
         .find("\n/// An ordinary File dispatch stopped")
         .expect("native retained scheduler resume end") + start;
     let native = &SCHEDULER[start..end];
+    let rebase_start = SCHEDULER.find("unsafe fn rebase_root_receive_reply(")
+        .expect("native root receive Reply rebase");
+    let rebase_end = SCHEDULER[rebase_start..].find("\n/// A member's scheduler yield")
+        .expect("root receive Reply boundary") + rebase_start;
+    let rebase = &SCHEDULER[rebase_start..rebase_end];
     syn::parse_file(native).expect("complete native resume functions");
 
     // The production predicate a retained yield answers (#382 C').
@@ -33,7 +38,7 @@ fn retained_scheduler_resume_distinguishes_its_own_running_lane() {
     let awaits_end = SCHEDULER[awaits_at..].find("\n    }\n").expect("predicate end") + awaits_at + 7;
     let awaits = &SCHEDULER[awaits_at..awaits_end];
     let fixture = format!(
-        "{SUPPORT}\nimpl PendingSchedulerYield {{\n{awaits}\n}}\nmod native {{ use super::*; {native} }}\n{RUNNER}");
+        "{SUPPORT}\nimpl PendingSchedulerYield {{\n{awaits}\n}}\nmod native {{ use super::*; {rebase} {native} \n pub(super) unsafe fn resume_root(pending: PendingSchedulerYield) -> HostedPumpRestore {{ let mut page = win32k_glue::RootMaintenanceReceivePage; resume_scheduler_yield_with_page(pending, Some(&mut page)) }} }}\n{RUNNER}");
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(
         "nt-running-lane-resume-red-{}-{}",
         std::process::id(),
@@ -74,6 +79,10 @@ const OWN_LANE: u64 = 20;
 const FOREIGN_LANE: u64 = 21;
 const REPLY: u64 = 79_377;
 const PARENT: u64 = 79_359;
+const ADOPTED_REPLY: u64 = 79_401;
+static CURRENT_REPLY: AtomicU64 = AtomicU64::new(REPLY);
+static NESTED_RECEIVE: AtomicBool = AtomicBool::new(false);
+static NESTED_RESULT: AtomicU64 = AtomicU64::new(ADOPTED_REPLY);
 static RUNNING: AtomicU64 = AtomicU64::new(0);
 static RUNNING_TCB: AtomicU64 = AtomicU64::new(240_101);
 static SERVICE_RECEIVES: AtomicUsize = AtomicUsize::new(0);
@@ -94,6 +103,7 @@ const ROUTE: Route = Route(1_152_921_504_606_847_000);
 struct Dispatch { lane: u64, generation: u64 }
 const DISPATCH: Dispatch = Dispatch { lane: OWN_LANE, generation: 90 };
 impl Dispatch { fn lane(self) -> u64 { self.lane } }
+mod nt_component_suspension { pub(super) type LaneDispatchIdentity = super::Dispatch; }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct PhysicalSource { tcb: u64, pml4: u64 }
 const SOURCE: PhysicalSource = PhysicalSource { tcb: 240_101, pml4: 0x1000 };
@@ -178,7 +188,7 @@ mod spawn_hosts {
         pub fn hold_snapshot() -> HoldSnapshot {
             HoldSnapshot { running: running_lane().map(|lane| RunningSnapshot {
                 lane, dispatch: Some(DISPATCH), route: Some(ROUTE),
-                binding: Some(LaneBinding { reply_object: REPLY }),
+                binding: Some(LaneBinding { reply_object: CURRENT_REPLY.load(Ordering::SeqCst) }),
                 physical: Some(PhysicalSource {
                     tcb: RUNNING_TCB.load(Ordering::SeqCst), pml4: SOURCE.pml4,
                 }),
@@ -192,13 +202,18 @@ mod spawn_hosts {
             (route == ROUTE).then_some(SOURCE).ok_or(())
         }
         pub fn current_reply(route: Route) -> Result<u64, ()> {
-            (route == ROUTE).then_some(REPLY).ok_or(())
+            (route == ROUTE).then_some(CURRENT_REPLY.load(Ordering::SeqCst)).ok_or(())
         }
     } } }
     pub fn component_pump_continue_nested_restore_receive(
-        _: &Channel, _: &PumpResult,
+        channel: &Channel, previous: &PumpResult,
     ) -> Result<PumpResult, ()> {
-        panic!("scheduler-service continuation must not replay a nested restore")
+        assert_eq!(channel.reply_cap, CURRENT_REPLY.load(Ordering::SeqCst));
+        assert_eq!(previous.reply_cap, channel.reply_cap);
+        assert!(previous.nested_restore_yield.is_some());
+        assert!(NESTED_RECEIVE.swap(false, Ordering::SeqCst), "scheduler-service continuation must not replay a nested restore");
+        CURRENT_REPLY.store(ADOPTED_REPLY, Ordering::SeqCst);
+        Ok(PumpResult { scheduler_yielded: true, reply_cap: NESTED_RESULT.load(Ordering::SeqCst), nested_restore_yield: None })
     }
 }
 mod provider_registry_caller {
@@ -228,7 +243,7 @@ mod driver_launch {
 }
 mod refusal {
     use super::*;
-    pub enum Invariant { YieldedReceiveContinuation }
+    pub enum Invariant { YieldedReceiveContinuation, YieldedCanonicalReply }
     pub fn retain_uncertain(_: Invariant, _: &Channel, _: &mut PumpResult, _: bool) {
         UNCERTAIN.store(true, Ordering::SeqCst);
     }
@@ -239,7 +254,16 @@ unsafe fn drive_entered_pump(
 ) -> HostedPumpRestore {
     assert_eq!(entered.route, Some(ROUTE));
     assert_eq!(entered.channel.tcb, 240_101);
-    assert_eq!(entered.channel.reply_cap, REPLY);
+    assert_eq!(entered.channel.reply_cap, CURRENT_REPLY.load(Ordering::SeqCst),
+        "the retained receive channel must follow the actual authenticated Reply");
+    assert_eq!(entered.result.reply_cap, entered.channel.reply_cap);
+    if entered.parent.is_none() {
+        // Model the next no-effect service refusal: it keeps the entered channel and result.
+        return HostedPumpRestore::SchedulerYieldRetained(PendingSchedulerYield {
+            entered, dispatch: Some(DISPATCH), origin: SchedulerYieldOrigin::ServiceRefused,
+            waiting_for_projection: false, waiting_for_page: false, service_epoch: None,
+        });
+    }
     assert_eq!(entered.parent, Some(PARENT));
     assert!(matches!(entered.step, SchedulerYieldStep::Service | SchedulerYieldStep::Receive));
     // A member enters with Service only for a root-retained yield; the receive operation's
@@ -289,6 +313,9 @@ fn reset(lane: u64) {
     UNCERTAIN.store(false, Ordering::SeqCst);
     EXACT_PARENT_HELD.store(false, Ordering::SeqCst);
     MEMBER.store(false, Ordering::SeqCst);
+    CURRENT_REPLY.store(REPLY, Ordering::SeqCst);
+    NESTED_RECEIVE.store(false, Ordering::SeqCst);
+    NESTED_RESULT.store(ADOPTED_REPLY, Ordering::SeqCst);
 }
 
 #[test]
@@ -450,5 +477,44 @@ fn already_serviced_receive_keeps_its_retry_authority_while_projection_is_held()
     assert!(matches!(unsafe { native::resume_scheduler_yield(retained) },
         HostedPumpRestore::Restored(_)));
     assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn root_nested_receive_rebases_channel_before_a_new_retained_service() {
+    reset(0);
+    let mut continuation = pending(false);
+    continuation.entered.parent = None;
+    continuation.entered.resume = ReceiveResume::NestedRestore;
+    continuation.origin = SchedulerYieldOrigin::NestedRestore;
+    continuation.entered.step = SchedulerYieldStep::Receive;
+    continuation.entered.result.scheduler_yielded = false;
+    continuation.entered.result.nested_restore_yield = Some(1);
+    NESTED_RECEIVE.store(true, Ordering::SeqCst);
+    let HostedPumpRestore::SchedulerYieldRetained(retained) =
+        (unsafe { native::resume_root(continuation) }) else {
+            panic!("new scheduler yield must retain its physical receive after service refusal")
+        };
+    assert_eq!(retained.entered.channel.reply_cap, ADOPTED_REPLY);
+    assert_eq!(retained.entered.result.reply_cap, ADOPTED_REPLY);
+    assert_eq!(retained.dispatch, Some(DISPATCH));
+    assert!(!UNCERTAIN.load(Ordering::SeqCst));
+}
+
+#[test]
+fn root_nested_receive_refuses_a_result_that_disagrees_with_the_canonical_reply() {
+    reset(0);
+    let mut continuation = pending(false);
+    continuation.entered.parent = None;
+    continuation.entered.resume = ReceiveResume::NestedRestore;
+    continuation.origin = SchedulerYieldOrigin::NestedRestore;
+    continuation.entered.step = SchedulerYieldStep::Receive;
+    continuation.entered.result.scheduler_yielded = false;
+    continuation.entered.result.nested_restore_yield = Some(1);
+    NESTED_RECEIVE.store(true, Ordering::SeqCst);
+    NESTED_RESULT.store(ADOPTED_REPLY + 1, Ordering::SeqCst);
+    let result = unsafe { native::resume_root(continuation) };
+    assert!(matches!(result, HostedPumpRestore::Unattributed(_)));
+    assert!(UNCERTAIN.load(Ordering::SeqCst));
+    assert_eq!(SERVICE_RECEIVES.load(Ordering::SeqCst), 0);
 }
 "#;

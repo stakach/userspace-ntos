@@ -29,9 +29,14 @@ DESKTOP_SEALED = re.compile(
     rb"\[quiesce\] Explorer runtime paint milestones complete; boot-progress epoch sealed"
 )
 EXECUTIVE_PANIC = re.compile(rb"!@(src/[A-Za-z0-9_./-]+\.rs:[1-9][0-9]*)\r?\n")
+WIN32K_RETIRED_RECORD = (
+    rb"\[w32disp\] win32k WALLED \(label=[0-9]+\) -> component RETIRED; "
+    rb"terminal cancellation requested, transport owners retained"
+)
 # Each record names one way the guest failed, whatever the runner did afterwards.
 FAULT_RECORDS = (
     ("executive panic", EXECUTIVE_PANIC),
+    ("win32k retired", re.compile(rb"(?:^|[\r\n])" + WIN32K_RETIRED_RECORD + rb"\r?\n")),
     ("provider bugcheck", re.compile(rb"\[provider-bugcheck\] [^\r\n]*")),
     ("main spawn quarantine", re.compile(rb"^\[sec-image-main\] fatal [^\r\n]*", re.M)),
     ("primary publication refusal", re.compile(rb"^\[sec-init\] primary publication refused stage=[^\r\n]*", re.M)),

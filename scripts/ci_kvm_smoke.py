@@ -16,6 +16,7 @@ import time
 if __package__:
     from .ci_kvm_busy_pointer_probe import BusyPointerObservation
     from .ci_kvm_console_click import prove_preexisting_console_click
+    from .ci_kvm_start_dispatch import prove_start_dispatch
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
@@ -25,7 +26,7 @@ if __package__:
     from .ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                      read_run_state, request_quit)
     from .ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
-                                 InteractionOutcome, boot_verdict)
+                                 WIN32K_RETIRED_RECORD, InteractionOutcome, boot_verdict)
     from .ci_kvm_visual_proof import (VisualProof, prove_attrib_help_completion,
                                       prove_basicproof_create_completion,
                                       prove_basicproof_create_input,
@@ -44,6 +45,7 @@ if __package__:
 else:
     from ci_kvm_busy_pointer_probe import BusyPointerObservation
     from ci_kvm_console_click import prove_preexisting_console_click
+    from ci_kvm_start_dispatch import prove_start_dispatch
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
@@ -53,7 +55,7 @@ else:
     from ci_kvm_qmp_control import (QEMU_SHUTDOWN_ACTION, guest_shutdown_paused,
                                     read_run_state, request_quit)
     from ci_kvm_verdict import (DESKTOP_SEALED, EXECUTIVE_PANIC, INTERACTION_CHECKPOINT_STOP,
-                                 InteractionOutcome, boot_verdict)
+                                 WIN32K_RETIRED_RECORD, InteractionOutcome, boot_verdict)
     from ci_kvm_visual_proof import (VisualProof, prove_attrib_help_completion,
                                     prove_basicproof_create_completion,
                                     prove_basicproof_create_input,
@@ -208,7 +210,7 @@ TERMINAL_BOOT_STOP = re.compile(
     rb"rip=0x[0-9a-fA-F]{16}\]\r?\n"
     rb"\[no fault handler \xe2\x80\x94 suspending thread\]"
     rb"|\[root-fault\] kind=[^\r\n]*"
-    rb")\r?\n"
+    rb"|" + WIN32K_RETIRED_RECORD + rb")\r?\n"
 )
 # The quiesce gate line precedes the executive's post-loop hive durability fence (#422). The
 # guest may be stopped only once that fence reports, or the wait reaches its bound.
@@ -596,6 +598,8 @@ class SerialTerminalDetector(SerialPanicDetector):
             return "quiesce"
         if record.startswith("[provider-bugcheck]"):
             return "provider-bugcheck"
+        if record.startswith("[w32disp]"):
+            return "win32k-retired"
         if record.startswith("[sec-image-main]"):
             return "main-spawn-quarantined"
         if record.startswith("[sec-init] primary publication refused"):
@@ -1368,6 +1372,8 @@ def main():
                     prove_pointer_masked_command_prompt_search_result(
                         ROOT / before, digest, ROOT / after, prior, current),
                 serial_offset=lambda: LOG.stat().st_size,
+                start_dispatch_receiver=lambda start, end, through, position:
+                    prove_start_dispatch(LOG, start, end, through, position),
                 command_prompt_click_receiver=lambda start, end, through, position:
                     prove_preexisting_console_click(LOG, start, end, through, position),
                 focus_observer_ready=(None if focus_observer is None else

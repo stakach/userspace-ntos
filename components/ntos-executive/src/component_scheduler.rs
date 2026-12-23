@@ -681,6 +681,56 @@ impl HostedPumpRestore {
         })
     }
 
+    /// Observe a root-owned retained scheduler receive after any interim Call adoption.
+    /// The maintenance row authenticates its own frame before accepting the returned channel.
+    pub(crate) unsafe fn root_nested_receive_channel(
+        &self,
+        route: nt_component_suspension::peer_registry::PeerRoute,
+        dispatch: nt_component_suspension::LaneDispatchIdentity,
+    ) -> Option<(crate::spawn_hosts::PumpChannel,
+        Option<crate::spawn_hosts::shared_ingress::owner::runtime::nested::NestedRestoreTicket>)> {
+        use crate::spawn_hosts::shared_ingress::owner::runtime;
+        let Self::SchedulerYieldRetained(pending) = self else { return None; };
+        let channel = pending.entered.channel;
+        let physical = self.child_work_identity()?;
+        if !pending.retryable() || pending.entered.route != Some(route)
+            || (physical.route, physical.dispatch) != (route, dispatch)
+            || channel.caps.kind != crate::spawn_hosts::ReqKind::Syscall
+            || channel.child_work_capable || channel.kernel_caller.is_some()
+            || !channel.caps.hosted_receive_yield
+            || pending.entered.parent.is_some() || pending.entered.caller.is_some()
+            || runtime::channel_route(&channel).ok() != Some(Some(route))
+            || runtime::dispatch(route).ok() != Some(dispatch)
+            || runtime::current_reply(route).ok() != Some(physical.reply_cap)
+        { return None; }
+        let nested = match pending.entered.step {
+            SchedulerYieldStep::Restore(ticket) => {
+                if ticket.identity().route() != route || ticket.identity().dispatch() != dispatch
+                    || !runtime::nested::ticket_matches_channel(ticket, route, physical.reply_cap)
+                { return None; }
+                Some(ticket)
+            }
+            SchedulerYieldStep::Service | SchedulerYieldStep::Receive => None,
+            SchedulerYieldStep::Quarantined(_) => return None,
+        };
+        Some((channel, nested))
+    }
+
+    /// A root-page receive that has already returned may be the running lane's only driver.
+    /// This proves the same typed retry admitted by resume_scheduler_yield_with_page.
+    pub(crate) unsafe fn root_nested_running_receive_channel(
+        &self,
+        route: nt_component_suspension::peer_registry::PeerRoute,
+        dispatch: nt_component_suspension::LaneDispatchIdentity,
+    ) -> Option<crate::spawn_hosts::PumpChannel> {
+        let Self::SchedulerYieldRetained(pending) = self else { return None; };
+        if (pending.origin != SchedulerYieldOrigin::PostReceive && !pending.waiting_for_page)
+            || pending.service_epoch.is_some()
+        { return None; }
+        let (channel, restore) = self.root_nested_receive_channel(route, dispatch)?;
+        restore.is_none().then_some(channel)
+    }
+
     /// The exact still-Parked service wait whose saved receive this continuation owns.
     /// This is a selector only: its owning row and the retained service owner must each
     /// authenticate the same wait again before any Reply.
@@ -1274,6 +1324,9 @@ unsafe fn drive_scheduler_receive_once(
 ) -> SchedulerReceiveIteration {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     let (startup_ordinal, class_startup_ordinal) = entered.ordinals;
+    let root_dispatch = if root_page.is_some() {
+        entered.route.and_then(|route| runtime::dispatch(route).ok())
+    } else { None };
     let channel = &mut entered.channel;
     let result = &mut entered.result;
     let step = &mut entered.step;
@@ -1300,6 +1353,16 @@ unsafe fn drive_scheduler_receive_once(
         if !step.may_receive() {
             // The lane is held or was never serviced: receiving on it would block the root.
             let dispatch = entered.route.and_then(|route| runtime::dispatch(route).ok());
+            // A root-page pump entered this service behind its own authenticated receive.
+            // A refused park did not consume that receive's running-lane authority.
+            let origin = if root_dispatch.is_some() && dispatch == root_dispatch
+                && *step == SchedulerYieldStep::Service && result.reply_cap != 0
+                && channel.reply_cap == result.reply_cap
+                && entered.route.is_some_and(|route|
+                    runtime::channel_route(channel).ok() == Some(Some(route))
+                        && runtime::current_reply(route).ok() == Some(result.reply_cap))
+            { SchedulerYieldOrigin::PostReceive }
+            else { SchedulerYieldOrigin::ServiceRefused };
             return SchedulerReceiveIteration::Retained(PendingSchedulerYield {
                 entered: EnteredPump {
                     channel: *channel, route: entered.route, caller: entered.caller,
@@ -1307,7 +1370,7 @@ unsafe fn drive_scheduler_receive_once(
                     resume: ReceiveResume::SchedulerService, ordinals: entered.ordinals,
                 },
                 dispatch,
-                origin: SchedulerYieldOrigin::ServiceRefused,
+                origin,
                 waiting_for_projection: false,
                 waiting_for_page: false,
                 service_epoch: None,
@@ -1382,9 +1445,42 @@ unsafe fn drive_scheduler_receive_once(
             channel, result, entered.parent.is_some());
         return SchedulerReceiveIteration::Stop;
     }
-    trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 4, Some(result));
-    trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 4, Some(result));
+    if root_page.is_some() && !rebase_root_receive_reply(entered, root_dispatch) {
+        refusal::retain_uncertain(refusal::Invariant::YieldedCanonicalReply,
+            &entered.channel, &mut entered.result, entered.parent.is_some());
+        return SchedulerReceiveIteration::Retained(PendingSchedulerYield {
+            entered: EnteredPump {
+                channel: entered.channel, route: entered.route, caller: entered.caller,
+                parent: entered.parent.take(), result: entered.result, step: entered.step,
+                resume: entered.resume, ordinals: entered.ordinals,
+            },
+            dispatch: root_dispatch, origin: SchedulerYieldOrigin::PhysicalParkRetained,
+            waiting_for_projection: false, waiting_for_page: false, service_epoch: None,
+        });
+    }
+    trace_worker_startup_pump(StartupKind::Source, startup_ordinal, 4, Some(&entered.result));
+    trace_worker_startup_pump(StartupKind::Class, class_startup_ordinal, 4, Some(&entered.result));
     SchedulerReceiveIteration::Continue
+}
+
+/// Both root-page receive boundaries can adopt another Call. A renewed yield must carry
+/// its authenticated Reply into the next service, page claim or retained owner.
+unsafe fn rebase_root_receive_reply(
+    entered: &mut EnteredPump,
+    dispatch: Option<nt_component_suspension::LaneDispatchIdentity>,
+) -> bool {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    if !entered.result.scheduler_yielded && entered.result.nested_restore_yield.is_none() {
+        return true;
+    }
+    let (Some(route), Some(dispatch)) = (entered.route, dispatch) else { return false; };
+    let reply = entered.result.reply_cap;
+    if reply == 0 || runtime::channel_route(&entered.channel).ok() != Some(Some(route))
+        || runtime::dispatch(route).ok() != Some(dispatch)
+        || runtime::current_reply(route).ok() != Some(reply)
+    { return false; }
+    entered.channel.reply_cap = reply;
+    true
 }
 
 /// A member's scheduler yield owes root's service. Park the running lane, if any, exactly as
@@ -1853,6 +1949,11 @@ unsafe fn resume_scheduler_yield_with_page(
         if root_page.as_deref_mut().is_some_and(|page|
             page.after_receive(&entered.result).is_err()) {
             refusal::retain_uncertain(refusal::Invariant::YieldedReceiveContinuation,
+                &entered.channel, &mut entered.result, entered.parent.is_some());
+            return HostedPumpRestore::Unattributed(entered.result);
+        }
+        if root_page.is_some() && !rebase_root_receive_reply(&mut entered, dispatch) {
+            refusal::retain_uncertain(refusal::Invariant::YieldedCanonicalReply,
                 &entered.channel, &mut entered.result, entered.parent.is_some());
             return HostedPumpRestore::Unattributed(entered.result);
         }
