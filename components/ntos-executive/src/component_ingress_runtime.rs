@@ -728,21 +728,21 @@ pub(crate) unsafe fn start_autonomous(
     route: PeerRoute,
     cnode: u64,
     sched_context: u64,
-) -> Result<(), Error> {
-    let source = physical_source(route)?;
+) -> Result<(), ProtocolStartFailure> {
+    let source = physical_source(route).map_err(ProtocolStartFailure::NoEffect)?;
     if !matches!(source.kind, PhysicalSourceKind::SystemThread { .. }) || sched_context == 0 {
-        return Err(Error::PhysicalIdentity);
+        return Err(ProtocolStartFailure::NoEffect(Error::PhysicalIdentity));
     }
     let owner = owner();
     let lanes = lanes();
     let binding = lanes
         .binding(route.identity().lane)
-        .map_err(|_| Error::Startup)?;
+        .map_err(|_| ProtocolStartFailure::NoEffect(Error::Startup))?;
     let installation = owner
         .installations
         .iter_mut()
         .find(|row| row.route() == route)
-        .ok_or(Error::UnknownPeer)?;
+        .ok_or(ProtocolStartFailure::NoEffect(Error::UnknownPeer))?;
     let _saved = crate::ipc_message::SavedMessageBuffer::capture();
     installation
         .start_autonomous(
@@ -767,7 +767,7 @@ pub(crate) unsafe fn start_autonomous(
                 }
             },
         )
-        .map_err(|_| Error::Startup)
+        .map_err(classify_protocol_start_failure)
 }
 
 pub(crate) unsafe fn physical_source(route: PeerRoute) -> Result<PhysicalSource, Error> {

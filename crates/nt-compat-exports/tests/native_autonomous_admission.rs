@@ -44,7 +44,9 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
     rustc(&["--crate-type=rlib", "--crate-name=nt_component_suspension", "--extern",
         &format!("nt_types={}", types.display()), "-o", suspension.to_str().unwrap()],
         &crates.join("nt-component-suspension/src/lib.rs"));
-    let runtime = ["pub(crate) unsafe fn admit(", "pub(crate) unsafe fn next_message(",
+    let runtime = ["pub(crate) enum ProtocolStartFailure {", "impl ProtocolStartFailure {",
+        "fn classify_protocol_start_failure<Q>(", "pub(crate) unsafe fn start_autonomous(",
+        "pub(crate) unsafe fn admit(", "pub(crate) unsafe fn next_message(",
         "pub(crate) unsafe fn note_autonomous_attempt(", "pub(crate) unsafe fn next_autonomous(",
         "pub(crate) unsafe fn service_autonomous(",
         "pub(crate) unsafe fn service_autonomous_at_root(",
@@ -69,7 +71,7 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
     let root = &root[root.find("if !runtime::receive_child_pending()").unwrap()..root.find("runtime::trace_ifeo_root_receive();").unwrap()];
     let auto_owner = AUTO_OWNER.lines().filter(|line| !line.starts_with("//!"))
         .collect::<Vec<_>>().join("\n");
-    let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n{runtime}\n{services} }}\nmod pump {{ use super::*; mod autonomous_continuation {{ {auto_owner}
+    let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n#[derive(Debug)]\n{runtime}\n{services} }}\nmod pump {{ use super::*; mod autonomous_continuation {{ {auto_owner}
     pub(crate) unsafe fn reset_fixture() {{ ROWS.clear(); PUBLISHED=None; PENDING.store(false, Ordering::Release); }} }}
     pub(crate) use autonomous_continuation::*; {pump} }}\n{scope}\n{settle}\nunsafe fn root_autonomous_receive_boundary(scope: ReceiveScope) -> ReceiveOutcome {{ loop {{ {root} return ReceiveOutcome::Empty; }} }}\nunsafe fn no_message_maintenance(root_event_consumed: bool, lp: &mut LoopState, nt_handler: &mut ExecNtHandler) -> ControlFlow<Turn, ()> {{ let fault_ep=20; {rescan} ControlFlow::Continue(()) }}\n{CASES}");
     let input = dir.join("fixture.rs");
@@ -111,7 +113,7 @@ use nt_component_suspension::peer_registry::{PeerRegistry, PeerRoute};
 use std::ops::ControlFlow;
 type Lanes = ComponentSuspensionLanes<(), (), ()>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Error { Initialization, PhysicalIdentity, Admission, Retirement, Protocol, Receive, Capacity }
+enum Error { Initialization, PhysicalIdentity, UnknownPeer, Startup, Admission, Retirement, Protocol, Receive, Capacity }
 struct Owner { receiver: Option<IngressReceiver<ReceivedMessage>>,
     replacements: Option<IngressReplyPool<ReceivedMessage>>, peers: Option<PeerRegistry>,
     installations: Vec<PeerInstallation> }
@@ -154,9 +156,18 @@ static mut ADMISSION_ATTEMPTS: Vec<PeerRoute> = Vec::new();
 static mut ADMISSION_REFUSALS: Vec<AdmissionRefusal> = Vec::new();
 static mut NATIVE_PEERS: Vec<NativePeer> = Vec::new();
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum PhysicalSourceKind { SystemThread { id: u64 } }
+enum PhysicalSourceKind { Primary, SystemThread { id: u64 } }
 #[derive(Clone, Copy)]
-struct PhysicalSource { kind: PhysicalSourceKind }
+struct PhysicalSource { kind: PhysicalSourceKind, tcb: u64, pml4: u64 }
+const CT_FAULT: u64 = 6;
+static mut START_QUERY: Result<ReplyBindingObservation, u8> = Ok(ReplyBindingObservation::Free);
+static mut START_QUERIES: Vec<(u64,u64)> = Vec::new();
+static mut RESUME_STATUS: u64 = 0;
+static mut RESUMES: Vec<u64> = Vec::new();
+unsafe fn tcb_resume_r(tcb: u64) -> u64 {
+    RESUMES.push(tcb);
+    RESUME_STATUS
+}
 struct NativePeer { route: Option<PeerRoute>, physical: PhysicalSource,
     admission_fence: PeerAdmissionFence, quarantined: bool }
 unsafe fn installation_phase(route: PeerRoute) -> PeerInstallationPhase {
@@ -510,7 +521,9 @@ mod driver_launch {
 mod spawn_hosts {
     use super::*;
     pub(crate) use crate::pump::{AutonomousContinuationTicket, AutonomousRootContinuationProgress, autonomous_continuation_parent_current, autonomous_continuation_parent_due, redrive_autonomous_continuation, redrive_autonomous_root, autonomous_continuation_next_deadline_for_root, autonomous_root_continuation_current, autonomous_root_continuation_wait_permitted, autonomous_root_continuation_pending, autonomous_continuation_due, autonomous_continuation_wake_due};
-    pub fn query_component_reply_binding(_: u64, _: u64) -> Result<ReplyBindingObservation, u8> { free(0) }
+    pub fn query_component_reply_binding(tcb: u64, reply: u64) -> Result<ReplyBindingObservation, u8> {
+        unsafe { START_QUERIES.push((tcb,reply)); START_QUERY }
+    }
     pub mod shared_pump { use super::*;
         pub unsafe fn service_autonomous(route: PeerRoute) -> Result<AutonomousServiceProgress, Error> { crate::pump::service_autonomous(route) }
         pub unsafe fn service_autonomous_at_root(route: PeerRoute) -> Result<AutonomousServiceProgress, Error> {
@@ -609,6 +622,11 @@ const CASES: &str = r#"
 struct Scenario { blocked: PeerRoute, other: PeerRoute, old_dispatch: LaneDispatchIdentity,
     old_reply: u64, next_reply: u64, parent: LaneHandle, parent_dispatch: LaneDispatchIdentity }
 unsafe fn stage_route(executor: u64, reply: u64) -> PeerRoute {
+    let route = stopped_route(executor,reply);
+    runtime::start_autonomous(route,executor+200,1).unwrap();
+    route
+}
+unsafe fn stopped_route(executor: u64, reply: u64) -> PeerRoute {
     let peers = owner().peers.as_mut().unwrap();
     let binding = LaneBinding { executor_id: executor, receive_endpoint: 20, reply_object: reply };
     let (_, registration) = lanes().allocate_shared_staged(peers, 1, 2, binding).unwrap();
@@ -619,12 +637,10 @@ unsafe fn stage_route(executor: u64, reply: u64) -> PeerRoute {
     installation.export(peers, 1, 2, lanes(),
         PeerCapabilityDestination { cnode: executor + 200, slot: 6 }, |_, _| Ok::<_, u8>(())).unwrap();
     installation.bind_space(executor + 300, |_| Ok::<_, u8>(())).unwrap();
-    let space = installation.space_binding().unwrap();
-    installation.start_autonomous(peers, 1, 2, lanes(), binding, space, |_,_| free(0),
-        |tcb| { assert_eq!(tcb, executor); Ok::<_, u8>(()) }).unwrap();
     owner().installations.push(installation);
     (&mut *core::ptr::addr_of_mut!(NATIVE_PEERS)).push(NativePeer { route: Some(route),
-        physical: PhysicalSource { kind: PhysicalSourceKind::SystemThread { id: executor } },
+        physical: PhysicalSource { kind: PhysicalSourceKind::SystemThread { id: executor },
+            tcb: executor, pml4: executor + 300 },
         admission_fence: PeerAdmissionFence::new(), quarantined: false });
     route
 }
@@ -639,7 +655,11 @@ unsafe fn queue(route: PeerRoute, value: u64) -> u64 {
         route.badge(), free, bound).unwrap();
     reply
 }
-unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
+unsafe fn reset_routes() {
+    START_QUERY = Ok(ReplyBindingObservation::Free);
+    START_QUERIES.clear();
+    RESUME_STATUS = 0;
+    RESUMES.clear();
     pump::reset_fixture(); runtime::nested::reset_fixture();
     CLOCK_100NS=1; RESUMED_RECEIVES=0; ADOPT_DURING_PUMP=false; PRE_ADOPTION_REPLY=0;
     OWNER = Some(Owner { receiver: Some(IngressReceiver::new(20, 40, 6).unwrap()),
@@ -657,6 +677,9 @@ unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
     ROOT_MEMBER=false; HELD_PARENT=false; POST_HELD=false; POST_SELECTOR_CHANGE=false;
     ROOT_SELECTOR=1; ROOT_CONTAINMENT_ATTEMPTS=0; RECEIVES=0;
     LAST_AUTONOMOUS_ATTEMPT = None;
+}
+unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
+    reset_routes();
     let blocked = stage_route(10, 30);
     let other = stage_route(11, 31);
     for reply in [41,42,43] {
@@ -681,6 +704,78 @@ unsafe fn scenario(acknowledged: bool, second_ready: bool) -> Scenario {
     let parent_dispatch = lanes().active_dispatch_identity(parent).unwrap().unwrap();
     Scenario { blocked, other, old_dispatch, old_reply, next_reply, parent, parent_dispatch }
 }
+unsafe fn assert_start_phase(route: PeerRoute, installation: PeerInstallationPhase, lane: LanePhase) {
+    assert_eq!(installation_phase(route),installation);
+    let handle=route.identity().lane;
+    assert_eq!(lanes().phase(handle),Ok(lane));
+    assert_eq!(lanes().binding(handle).unwrap().reply_object,30);
+    let expected=if lane==LanePhase::Staged { Err(LaneError::InvalidPhase) } else { Ok(None) };
+    assert_eq!(lanes().active_dispatch_identity(handle),expected);
+    assert_eq!(lanes().running(),None);
+}
+#[test]
+fn native_start_identity_and_space_refusals_do_not_enter_resume() { unsafe {
+    reset_routes();
+    let route=stopped_route(10,30);
+    let source=NATIVE_PEERS.pop().unwrap();
+    let stale=runtime::start_autonomous(route,210,1).unwrap_err();
+    NATIVE_PEERS.push(source);
+    let missing_sc=runtime::start_autonomous(route,210,0).unwrap_err();
+    NATIVE_PEERS[0].physical.kind=PhysicalSourceKind::Primary;
+    let wrong_kind=runtime::start_autonomous(route,210,1).unwrap_err();
+    NATIVE_PEERS[0].physical.kind=PhysicalSourceKind::SystemThread { id: 10 };
+    let binding=runtime::start_autonomous(route,211,1).unwrap_err();
+    let installation=owner().installations.pop().unwrap();
+    let missing_peer=runtime::start_autonomous(route,210,1).unwrap_err();
+    owner().installations.push(installation);
+    assert!(START_QUERIES.is_empty() && RESUMES.is_empty());
+    assert_start_phase(route,PeerInstallationPhase::SpaceBound,LanePhase::Staged);
+    for error in [stale,missing_sc,wrong_kind] {
+        assert!(matches!(error, runtime::ProtocolStartFailure::NoEffect(Error::PhysicalIdentity)));
+    }
+    assert!(matches!(binding, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
+    assert!(matches!(missing_peer, runtime::ProtocolStartFailure::NoEffect(Error::UnknownPeer)));
+} }
+#[test]
+fn native_start_busy_or_failed_binding_query_preserves_staged_owner() { unsafe {
+    for result in [Err(17),Ok(ReplyBindingObservation::BoundToTarget),
+                   Ok(ReplyBindingObservation::BoundElsewhere),Ok(ReplyBindingObservation::Offered)] {
+        reset_routes();
+        let route=stopped_route(10,30);
+        START_QUERY=result;
+        let error=runtime::start_autonomous(route,210,1).unwrap_err();
+        assert_eq!(START_QUERIES,[(10,30)]);
+        assert!(RESUMES.is_empty());
+        assert_start_phase(route,PeerInstallationPhase::SpaceBound,LanePhase::Staged);
+        assert!(matches!(error, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
+    }
+} }
+#[test]
+fn native_start_uncertain_resume_preserves_status_and_cannot_replay() { unsafe {
+    reset_routes();
+    let route=stopped_route(10,30);
+    RESUME_STATUS=123;
+    let error=runtime::start_autonomous(route,210,1).unwrap_err();
+    assert_start_phase(route,PeerInstallationPhase::Resuming,LanePhase::Staged);
+    RESUME_STATUS=0;
+    let retry=runtime::start_autonomous(route,210,1).unwrap_err();
+    assert_start_phase(route,PeerInstallationPhase::Resuming,LanePhase::Staged);
+    assert_eq!(START_QUERIES,[(10,30)]);
+    assert_eq!(RESUMES,[10]);
+    assert!(matches!(error, runtime::ProtocolStartFailure::ResumeUncertain(123)));
+    assert!(matches!(retry, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
+} }
+#[test]
+fn native_start_acknowledges_exactly_one_resume_without_creating_a_dispatch() { unsafe {
+    reset_routes();
+    let route=stopped_route(10,30);
+    runtime::start_autonomous(route,210,1).unwrap();
+    let retry=runtime::start_autonomous(route,210,1).unwrap_err();
+    assert_start_phase(route,PeerInstallationPhase::ResumeAcknowledged,LanePhase::Idle);
+    assert_eq!(START_QUERIES,[(10,30)]);
+    assert_eq!(RESUMES,[10]);
+    assert!(matches!(retry, runtime::ProtocolStartFailure::NoEffect(Error::Startup)));
+} }
 unsafe fn assert_parent(s: &Scenario) {
     assert_eq!(lanes().running(), Some(s.parent));
     assert_eq!(lanes().active_dispatch_identity(s.parent), Ok(Some(s.parent_dispatch)));
