@@ -587,6 +587,93 @@ mod tests {
         assert_eq!(io.file_reference_count(file), 0);
     }
 
+    fn adopt_after_mode_change(close_before_adopt: bool) {
+        let (mut io, client, handle, file, device, domain) = opened_canonical();
+        let create_options = io.file(file).unwrap().create_options;
+        let initial = io.set_owned_file_mode(client, file, device, nt_fs::FILE_WRITE_THROUGH)
+            .unwrap();
+        assert_eq!(initial.wdm_mode_flags(), Ok(0x10));
+        let prepared = ConsumerFileProjection::prepare_handle_reference(
+            &mut io, file, device, domain,
+        ).unwrap();
+        assert_eq!(io.file_reference_count(file), 1);
+        assert!(io.hosted_file_identities(file).unwrap().is_empty());
+
+        // A real SET16 can finish while this exact reference waits for its consumer pool.
+        // There is no bound body for that publication to update yet. Both clearing the old
+        // write-through flag and setting sequential mode must be visible after adoption.
+        let latest = io.set_owned_file_mode(client, file, device, nt_fs::FILE_SEQUENTIAL_ONLY)
+            .unwrap();
+        assert_eq!(latest.wdm_mode_flags(), Ok(0x20));
+        assert_eq!(io.file(file).unwrap().create_options, create_options);
+        assert!(io.hosted_file_identities(file).unwrap().is_empty());
+        if close_before_adopt {
+            io.close(client, handle).unwrap();
+            assert_eq!(io.file(file).unwrap().state, FileState::ClosePending);
+            assert_eq!(io.file_reference_count(file), 1);
+        }
+
+        let registration = io.bind_hosted_device_pointer(domain, 0x6000, device).unwrap();
+        let identity = prepared.bind_file_identity(&mut io, 0x5000).unwrap();
+        let mut bytes = [0xa5; WDM_X64_FILE_OBJECT_SIZE];
+        let mut projection = prepared.adopt(&mut io, identity, registration, &mut bytes)
+            .unwrap_or_else(|(status, _)| panic!("prepared File adoption failed: {status:?}"));
+        assert_eq!(projection.pointer_reference_count(), 1);
+        assert_eq!(io.file_reference_count(file), 1);
+        assert_eq!(projection.opening_handle_is_open(), !close_before_adopt);
+        let flags = u32::from_le_bytes(bytes[0x50..0x54].try_into().unwrap());
+        assert_eq!(flags & 0x1003e, latest.wdm_mode_flags().unwrap(),
+            "new consumer FILE_OBJECT must publish the latest canonical mode");
+
+        if !close_before_adopt {
+            io.close(client, handle).unwrap();
+            projection.handle_closed(identity).unwrap();
+        }
+        projection.dereference(&mut io, identity).unwrap();
+        projection.retire(&mut io).unwrap();
+        io.pump();
+        assert_eq!(io.file_reference_count(file), 0);
+    }
+
+    #[test]
+    fn prepared_consumer_adoption_uses_mode_set_before_binding() {
+        adopt_after_mode_change(false);
+    }
+
+    #[test]
+    fn prepared_consumer_adoption_preserves_latest_mode_after_last_handle_close() {
+        adopt_after_mode_change(true);
+    }
+
+    #[test]
+    fn immediate_prepared_and_direct_consumer_bodies_use_current_mode() {
+        let (mut io, client, handle, file, device, domain) = opened_canonical();
+        let current = io.set_owned_file_mode(client, file, device,
+            nt_fs::FILE_WRITE_THROUGH | nt_fs::FILE_SEQUENTIAL_ONLY).unwrap();
+        assert_eq!(current.wdm_mode_flags(), Ok(0x30));
+        let prepared = ConsumerFileProjection::prepare_handle_reference(
+            &mut io, file, device, domain,
+        ).unwrap();
+        let registration = io.bind_hosted_device_pointer(domain, 0x6000, device).unwrap();
+        let identity = prepared.bind_file_identity(&mut io, 0x5000).unwrap();
+        let mut direct = [0xa5; WDM_X64_FILE_OBJECT_SIZE];
+        write_consumer_wdm_file_object(&io, identity, registration, &mut direct).unwrap();
+        let mut adopted = [0xa5; WDM_X64_FILE_OBJECT_SIZE];
+        let mut projection = prepared.adopt(&mut io, identity, registration, &mut adopted)
+            .unwrap_or_else(|(status, _)| panic!("prepared File adoption failed: {status:?}"));
+        for body in [&direct, &adopted] {
+            let flags = u32::from_le_bytes(body[0x50..0x54].try_into().unwrap());
+            assert_eq!(flags & 0x1003e, current.wdm_mode_flags().unwrap());
+        }
+        assert_eq!(io.file_reference_count(file), 1);
+        io.close(client, handle).unwrap();
+        projection.handle_closed(identity).unwrap();
+        projection.dereference(&mut io, identity).unwrap();
+        projection.retire(&mut io).unwrap();
+        io.pump();
+        assert_eq!(io.file_reference_count(file), 0);
+    }
+
     #[test]
     fn second_prepared_reference_joins_one_projection_after_handle_close() {
         let (mut io, client, handle, file, device, domain) = opened_canonical();
