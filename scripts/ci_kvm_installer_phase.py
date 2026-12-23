@@ -8,16 +8,28 @@ import re
 
 
 _BIRTH = re.compile(r"\[pm-dynamic\] allocated hosted process .*?\bpid=(\d+)\b.*?\bpgen=(\d+)\b")
+_BIRTH_PID = re.compile(r"\[pm-dynamic\] allocated hosted process .*?\bpid=(\d+)\b")
 _ASSIGN_PREFIX_TEXT = r"\[pnp-install-batch\] child-pid/gen/file/ordinal/total=(\d+)/(\d+)/"
 _ASSIGN_PREFIX = re.compile(_ASSIGN_PREFIX_TEXT)
 _ASSIGN = re.compile(_ASSIGN_PREFIX_TEXT + r"(0[xX][0-9a-fA-F]+|\d+)/(\d+)/(\d+)\b")
 _ATTACH = re.compile(r"\[pnp-install-child\] child-pid/gen/owner-pid/gen/client-file/server-file=(\d+)/(\d+)/(\d+)/(\d+)/")
 _ENUM = re.compile(r"\[pnp-install-enum-open\] child-pid/gen/server-file/ordinal/status=(\d+)/(\d+)/[^/]+/(\d+)/(\S+)")
 _TERMINAL = re.compile(r"\[pnp-install-batch\] child-terminal pid/gen/server-file/client-file/status=(\d+)/(\d+)/")
+_TERMINAL_PID = re.compile(r"\[pnp-install-batch\] child-terminal pid/gen/server-file/client-file/status=(\d+)/")
 _TICK = re.compile(r"\bat_100ns=(\d+)\b")
 _LOADER_PAIR = re.compile(r"nt-ntdll: snap resolved=.*?\bpid=0x([0-9a-fA-F]+)\b.*?\bqpc-start=0x([0-9a-fA-F]+)\b.*?\bqpc-end=0x([0-9a-fA-F]+)\b")
 _OWNER = re.compile(r"\bowner-pid/gen=(\d+)/(\d+)\b")
 _MAX_BATCH_DEVICES = 512
+_RUNTIME_HEADER = re.compile(r"\[ldr-runtime\] (begin|phase|end) n=(\d{1,10}) pid=0x([0-9a-fA-F]{1,16})(?:\s|$)")
+_RUNTIME_QPC = re.compile(r"qpc=0x([0-9a-fA-F]{1,16})\s+(.*)")
+_RUNTIME_BEGIN = re.compile(r'name="([^"\r\n]{1,96})"')
+_RUNTIME_PHASE = re.compile(r"stage=(map|snap|book|attach) phase-ms=(-|\d{1,10})")
+_RUNTIME_END = re.compile(r"status=0x([0-9a-fA-F]{1,16}) map/snap/book/attach/elapsed-ms="
+                          r"(-|\d{1,10})/(-|\d{1,10})/(-|\d{1,10})/(-|\d{1,10})/(-|\d{1,10})")
+_RUNTIME_STAGES = ("map", "snap", "book", "attach")
+_RUNTIME_RECORDS_PER_ROW = 16
+_MAX_U32 = (1 << 32) - 1
+_INVALID_LIFETIME = ("duplicate-birth", "duplicate-terminal", "nonmonotonic-terminal")
 
 
 def _mark_invalid(row, reason):
@@ -31,6 +43,167 @@ def _duration_ms(first, last):
     return (last - first) / 10_000
 
 
+def _runtime_receipt(line):
+    """Keep the PID/ordinal of an incomplete record so it cannot hide a duplicate."""
+    header = _RUNTIME_HEADER.match(line, line.index("[ldr-runtime]"))
+    if header is None:
+        return None
+    kind, ordinal_text, pid_text = header.groups()
+    ordinal, pid = int(ordinal_text), int(pid_text, 16)
+    if not 0 < ordinal <= _MAX_U32 or pid == 0:
+        return None
+    receipt = {"kind": kind, "ordinal": ordinal, "pid": pid, "tick": None,
+               "payload": None, "error": "incomplete"}
+    timed = _RUNTIME_QPC.fullmatch(line[header.end():].strip())
+    if timed is None:
+        return receipt
+    tick = int(timed.group(1), 16)
+    if tick == 0:
+        receipt["error"] = "unknown-time"
+        return receipt
+    receipt["tick"] = tick
+    body = timed.group(2)
+    receipt["error"] = "malformed-record"
+    if kind == "begin":
+        match = _RUNTIME_BEGIN.fullmatch(body)
+        if match is None:
+            return receipt
+        payload = match.group(1)
+    elif kind == "phase":
+        match = _RUNTIME_PHASE.fullmatch(body)
+        if match is None:
+            return receipt
+        stage, duration = match.groups()
+        measured = None if duration == "-" else int(duration)
+        if measured is not None and measured > _MAX_U32:
+            return receipt
+        payload = (stage, measured)
+    else:
+        match = _RUNTIME_END.fullmatch(body)
+        if match is None:
+            return receipt
+        status = int(match.group(1), 16)
+        durations = tuple(None if field == "-" else int(field) for field in match.groups()[1:])
+        if status > _MAX_U32 or any(value is not None and value > _MAX_U32 for value in durations):
+            return receipt
+        payload = (status, durations)
+    receipt["payload"] = payload
+    receipt["error"] = None
+    return receipt
+
+
+def _valid_lifetime(row):
+    return row["terminal_100ns"] is not None and not any(
+        reason in row["invalid"] for reason in _INVALID_LIFETIME)
+
+
+def _could_own_runtime_tick(row, tick):
+    # An uncertain lifetime is a potential competing owner, not evidence in favor
+    # of the only complete row. A duplicate birth leaves even its lower bound unknown.
+    if "duplicate-birth" not in row["invalid"] and tick < row["birth_100ns"]:
+        return False
+    return (row["terminal_100ns"] is None or "duplicate-terminal" in row["invalid"]
+            or tick <= row["terminal_100ns"])
+
+
+def _valid_installer_assignment(row, batch):
+    return (row["assignment_100ns"] is not None and batch.get("runtime_owner_valid", False)
+            and not any("assignment" in reason or reason in
+                        ("owner-conflict", "duplicate-attach", "outside-lifetime-attach")
+                        for reason in row["invalid"]))
+
+
+def _complete_runtime_load(records, errors, ordinal):
+    """Return a transaction only from one chronological begin/phase/end sequence."""
+    errors = set(errors)
+    errors.update(record["error"] for record in records if record["error"] is not None)
+    begins = [record for record in records if record["kind"] == "begin"]
+    ends = [record for record in records if record["kind"] == "end"]
+    if len(begins) > 1:
+        errors.add("duplicate-begin")
+    if len(ends) > 1:
+        errors.add("duplicate-end")
+    if not begins or not ends:
+        errors.add("incomplete")
+    ticks = [record["tick"] for record in records]
+    if any(right < left for left, right in zip(ticks, ticks[1:])):
+        errors.add("nonmonotonic")
+    stages = [record["payload"] for record in records
+              if record["kind"] == "phase" and record["error"] is None]
+    phase_names = [stage for stage, _ in stages]
+    if len(set(phase_names)) != len(phase_names):
+        errors.add("duplicate-phase")
+    if phase_names != sorted(phase_names, key=_RUNTIME_STAGES.index):
+        errors.add("nonmonotonic")
+    if not errors and (records[0]["kind"] != "begin" or records[-1]["kind"] != "end"):
+        errors.add("nonmonotonic")
+    if errors:
+        return None, errors
+    status, durations = ends[0]["payload"]
+    phases = dict(stages)
+    if any(phases.get(stage) != duration for stage, duration in zip(_RUNTIME_STAGES, durations)):
+        errors.add("phase-end-mismatch")
+    if durations[-1] is None:
+        errors.add("unknown-time")
+    if errors:
+        return None, errors
+    result = {"ordinal": ordinal, "name": begins[0]["payload"],
+              "start_100ns": begins[0]["tick"], "end_100ns": ends[0]["tick"],
+              "status": status, "elapsed_ms": durations[-1]}
+    # Phase time excludes trace output. Nested transactions are inclusive and
+    # separate; neither these durations nor raw QPC spans are additive here.
+    result.update({stage + "_ms": duration for stage, duration in zip(_RUNTIME_STAGES, durations)})
+    return result, errors
+
+
+def _attribute_runtime_loads(records, unidentified, by_pid, rows, batches,
+                             uncertain_lifetimes, truncated):
+    groups = {}
+    pending_unknown = {}
+    ambiguous_ticks = {}
+    unattributed = set()
+    for record in records:
+        pid, ordinal = record["pid"], record["ordinal"]
+        if record["tick"] is None:
+            unattributed.add((pid, ordinal))
+            pending_unknown.setdefault((pid, ordinal), set()).add(record["error"])
+            continue
+        candidates = [row for row in by_pid.get(pid, ())
+                      if _could_own_runtime_tick(row, record["tick"])]
+        if len(candidates) != 1 or not _valid_lifetime(candidates[0]):
+            unattributed.add((pid, ordinal))
+            # Retain only one tick per unassignable record, not one row for
+            # every competing lifetime. The diagnostic is bounded by the input cap.
+            if len(candidates) > 1:
+                ambiguous_ticks.setdefault((pid, ordinal), []).append(record["tick"])
+            continue
+        key = (pid, candidates[0]["generation"], ordinal)
+        groups.setdefault(key, []).append(record)
+
+    for (pid, generation, ordinal), receipts in sorted(groups.items()):
+        row = rows[(pid, generation)]
+        # An untimed record cannot be assigned to one generation, even when a
+        # complete transaction with the same process-local ordinal is present.
+        errors = set(pending_unknown.get((pid, ordinal), ()))
+        if any(_could_own_runtime_tick(row, tick) for tick in ambiguous_ticks.get((pid, ordinal), ())):
+            errors.add("ambiguous-lifetime")
+        if pid in uncertain_lifetimes:
+            unattributed.add((pid, ordinal))
+            errors.add("uncertain-lifetime")
+        if unidentified:
+            errors.add("unidentified-record")
+        if truncated:
+            errors.add("truncated")
+        if not _valid_installer_assignment(row, batches.get((pid, generation), {})):
+            errors.add("invalid-installer-identity")
+        load, errors = _complete_runtime_load(receipts, errors, ordinal)
+        if load is not None:
+            row["runtime_loads"].append(load)
+        row["runtime_loader_invalid"].extend({"ordinal": ordinal, "reason": reason}
+                                             for reason in sorted(errors))
+    return len(unattributed) + unidentified
+
+
 def parse_installer_phases(lines, max_rows=512):
     """Return bounded rows; assign PID-only loader markers only to one exact lifetime."""
     if max_rows < 1:
@@ -39,16 +212,50 @@ def parse_installer_phases(lines, max_rows=512):
     batches = {}
     client_file_owner = {}
     loader = []
+    runtime_records = []
+    runtime_overflow = 0
+    runtime_unidentified = 0
+    birth_overflow = False
+    uncertain_lifetimes = set()
     overflow = 0
     for line in lines:
+        if "[ldr-runtime]" in line:
+            if len(runtime_records) + runtime_unidentified >= max_rows * _RUNTIME_RECORDS_PER_ROW:
+                runtime_overflow += 1
+            else:
+                runtime_record = _runtime_receipt(line)
+                if runtime_record is None:
+                    runtime_unidentified += 1
+                else:
+                    runtime_records.append(runtime_record)
         tick_match = _TICK.search(line)
         tick = int(tick_match.group(1)) if tick_match else None
         birth = _BIRTH.search(line)
+        # Legacy parsing ignores an untimed lifetime event. Keep that behavior,
+        # but a runtime PID-only receipt cannot prove a unique lifetime for it.
+        uncertain = False
+        partial_lifetime = None
+        if "[pm-dynamic] allocated hosted process" in line and (birth is None or not tick):
+            uncertain = True
+            partial_lifetime = _BIRTH_PID.search(line)
+        elif "[pnp-install-batch] child-terminal " in line and (not tick or _TERMINAL.search(line) is None):
+            uncertain = True
+            partial_lifetime = _TERMINAL_PID.search(line)
+        if uncertain:
+            if partial_lifetime is None:
+                birth_overflow = True
+            else:
+                unknown_pid = int(partial_lifetime.group(1))
+                if len(uncertain_lifetimes) < max_rows or unknown_pid in uncertain_lifetimes:
+                    uncertain_lifetimes.add(unknown_pid)
+                else:
+                    birth_overflow = True
         if birth and tick is not None:
             key = (int(birth.group(1)), int(birth.group(2)))
             if key not in rows:
                 if len(rows) == max_rows:
                     overflow += 1
+                    birth_overflow = True
                     continue
                 rows[key] = {
                     "pid": key[0], "generation": key[1], "birth_100ns": tick,
@@ -58,6 +265,7 @@ def parse_installer_phases(lines, max_rows=512):
                     "loader_start_100ns": None, "loader_end_100ns": None,
                     "enum_open_100ns": None, "terminal_100ns": None,
                     "invalid": [],
+                    "runtime_loads": [], "runtime_loader_invalid": [],
                 }
             else:
                 rows[key]["invalid"].append("duplicate-birth")
@@ -114,10 +322,12 @@ def parse_installer_phases(lines, max_rows=512):
                             _mark_invalid(rows[previous], "assignment-file-conflict")
                         batch = {"file": client_file, "total": total,
                                  "last_tick": tick, "min_tick": tick, "max_tick": tick,
-                                 "ordinals": set()}
+                                 "ordinals": set(),
+                                 "runtime_owner_valid": bool(owner_identity and all(owner_identity))}
                         batches[key] = batch
                         row[field] = tick
                     else:
+                        batch["runtime_owner_valid"] &= bool(owner_identity and all(owner_identity))
                         if client_file != batch["file"]:
                             _mark_invalid(row, "assignment-file-conflict")
                             other = client_file_owner.get(client_file)
@@ -216,8 +426,11 @@ def parse_installer_phases(lines, max_rows=512):
         row["birth_to_loader_ms"] = _duration_ms(row["birth_100ns"], row["loader_start_100ns"])
         row["loader_to_enum_ms"] = _duration_ms(row["loader_end_100ns"], row["enum_open_100ns"])
         row["enum_to_terminal_ms"] = _duration_ms(row["enum_open_100ns"], row["terminal_100ns"])
+    runtime_unattributed = _attribute_runtime_loads(runtime_records, runtime_unidentified,
+        by_pid, rows, batches, uncertain_lifetimes, birth_overflow or runtime_overflow != 0)
     return {"rows": sorted(rows.values(), key=lambda row: (row["birth_100ns"], row["pid"])),
-            "overflow": overflow}
+            "overflow": overflow, "runtime_loader_overflow": runtime_overflow,
+            "runtime_loader_unattributed": runtime_unattributed}
 
 
 def main():
