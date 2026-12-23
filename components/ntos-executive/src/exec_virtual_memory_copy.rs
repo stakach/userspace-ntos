@@ -309,11 +309,16 @@ impl ExecNtHandler {
         pi: usize,
         page: u64,
         write: bool,
-        mode: PrepareMode,
     ) -> Result<u64, u32> {
-        let access = if write { FaultAccess::Write } else { FaultAccess::Read };
-        self.prepare_copy_page_checked(pi, page, access, mode)
-            .map_err(MemoryCopyFailure::status)?;
+        self.prepare_copy_page(
+            pi,
+            page,
+            if write {
+                FaultAccess::Write
+            } else {
+                FaultAccess::Read
+            },
+        )?;
         Ok(if write { RW_NX } else { RO_NX })
     }
 

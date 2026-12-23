@@ -7242,17 +7242,10 @@ unsafe fn pump_service_win32k_fault(
     in_image: bool,
     demand: u64,
 ) -> bool {
-    // Hard walls: a genuine null/low deref, a W^X write into the RX image, or the demand cap.
-    if addr < 0x10000 || in_image || demand >= ch.demand_cap {
-        crate::win32k_glue::win32k_dispatch_backtrace();
-        return false;
-    }
-    // A committed Section owns its page even before the first resident frame.
-    // Only an unmanaged low address may use the legacy blit path after a miss.
-    let page = addr & !0xfff;
-    let low = page < 0x0000_0100_0000_0000;
-    let section = crate::win32k_glue::client_page_is_mapped_section(ch.client_pi, page);
-    let foreign = section || low || crate::csrss_frame_get(ch.client_pi, page) != 0;
+    // win32k demand-fault CLIENT-FRAME-SHARING (relocated from `win32k_dispatch_wide`).
+    let page = addr & !0xFFF;
+    let foreign = addr < 0x0000_0100_0000_0000
+        || (addr >= 0x10000 && !in_image && crate::csrss_frame_get(ch.client_pi, page) != 0);
     if crate::DEBUG_TRACE && demand < W32_FAULT_LOG_LIMIT {
         crate::print_str(b"[w32disp] fault #");
         crate::print_u64(demand);
@@ -7269,56 +7262,45 @@ unsafe fn pump_service_win32k_fault(
         }
         crate::print_str(b"\n");
     }
+    // Hard walls: a genuine null/low deref, a W^X write into the RX image, or the demand cap.
+    if addr < 0x10000 || in_image || demand >= ch.demand_cap {
+        crate::win32k_glue::win32k_dispatch_backtrace();
+        return false;
+    }
     if foreign {
-        pump_service_win32k_foreign_fault(ch, page, demand, fsr, section, low)
+        pump_service_win32k_foreign_fault(ch, page, demand, fsr)
     } else {
         pump_map_win32k_private_page(ch, page)
     }
 }
 
 #[inline(never)]
-unsafe fn pump_service_win32k_foreign_fault(
-    ch: &PumpChannel,
-    page: u64,
-    demand: u64,
-    fsr: u64,
-    section: bool,
-    low: bool,
-) -> bool {
+unsafe fn pump_service_win32k_foreign_fault(ch: &PumpChannel, page: u64, demand: u64, fsr: u64) -> bool {
     // Client execution belongs to the user callback dispatcher, never an NX data attachment.
     if fsr & 0x10 != 0 { return false; }
-    let status = match crate::win32k_glue::map_csrss_page_into_win32k(
-        page, ch.client_pi, ch.client_generation, ch.pml4, fsr & 2 != 0,
-    ) {
+    match crate::win32k_glue::map_csrss_page_into_win32k(page, ch.client_pi, ch.client_generation, ch.pml4, fsr & 2 != 0) {
         Ok(true) => return true,
-        Ok(false) if low && !section => {
-            if crate::DEBUG_TRACE && demand < W32_FAULT_LOG_LIMIT {
-                crate::print_str(b"[w32disp] internal blit buffer page=");
-                crate::print_hex_u64(page);
-                crate::print_str(b"\n");
-            }
-            return pump_map_win32k_private_page(ch, page);
-        }
-        Ok(false) => nt_memory_manager::STATUS_NOT_MAPPED_VIEW,
-        Err(status) => status,
-    };
-    // A failed alias transition can already own resources. Never remap or retry here.
-    trace_win32k_alias_refusal(ch, page, fsr, section, status);
-    false
-}
-
-#[cold]
-fn trace_win32k_alias_refusal(ch: &PumpChannel, page: u64, fsr: u64, section: bool, status: u32) {
-    use core::sync::atomic::{AtomicU64, Ordering};
-    static REFUSALS: AtomicU64 = AtomicU64::new(0);
-    if REFUSALS.fetch_add(1, Ordering::Relaxed) >= 8 { return; }
-    crate::print_str(b"[w32-alias-refused] pi/generation/pml4/page/fsr/section/status=");
-    for value in [ch.client_pi, ch.client_generation, ch.pml4, page, fsr, u64::from(section)] {
-        crate::print_hex_u64(value);
-        crate::print_str(b"/");
+        Err(_) => return false, // Managed-memory refusals must never enter private zero-fill.
+        Ok(false) => {}
     }
-    crate::print_hex(status);
+    let win32k_internal_low = page < 0x0000_0100_0000_0000 && page >= 0x10000;
+    if win32k_internal_low {
+        if crate::DEBUG_TRACE && demand < W32_FAULT_LOG_LIMIT {
+            crate::print_str(b"[w32disp] win32k-internal unbacked low VA 0x");
+            crate::print_hex((page >> 32) as u32);
+            crate::print_hex(page as u32);
+            crate::print_str(b" -> zero-fill (blit source buffer)\n");
+        }
+        return pump_map_win32k_private_page(ch, page);
+    }
+    crate::print_str(b"[w32disp] map_csrss_page_into_win32k FALSE page=0x");
+    crate::print_hex((page >> 32) as u32);
+    crate::print_hex(page as u32);
+    crate::print_str(b" client_pi=");
+    crate::print_u64(ch.client_pi);
     crate::print_str(b"\n");
+    crate::win32k_glue::win32k_dispatch_backtrace();
+    false
 }
 
 #[inline(never)]
