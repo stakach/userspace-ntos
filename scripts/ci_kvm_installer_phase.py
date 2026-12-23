@@ -9,6 +9,7 @@ import re
 
 _BIRTH = re.compile(r"\[pm-dynamic\] allocated hosted process .*?\bpid=(\d+)\b.*?\bpgen=(\d+)\b")
 _BIRTH_PID = re.compile(r"\[pm-dynamic\] allocated hosted process .*?\bpid=(\d+)\b")
+_BIRTH_PI = re.compile(r"\[pm-dynamic\] allocated hosted process pi=([0-9]{1,20})\b")
 _ASSIGN_PREFIX_TEXT = r"\[pnp-install-batch\] child-pid/gen/file/ordinal/total=(\d+)/(\d+)/"
 _ASSIGN_PREFIX = re.compile(_ASSIGN_PREFIX_TEXT)
 _ASSIGN = re.compile(_ASSIGN_PREFIX_TEXT + r"(0[xX][0-9a-fA-F]+|\d+)/(\d+)/(\d+)\b")
@@ -30,8 +31,17 @@ _RUNTIME_END = re.compile(r"status=0x([0-9a-fA-F]{1,16}) map/snap/book/attach/el
                           r"(-|\d{1,10})/(-|\d{1,10})/(-|\d{1,10})/(-|\d{1,10})/(-|\d{1,10})")
 _RUNTIME_STAGES = ("map", "snap", "book", "attach")
 _RUNTIME_RECORDS_PER_ROW = 16
+_SC_MARKER = "[native-process-time-interval]"
+_SC_PREFIX = (_SC_MARKER + " pi/pid/gen/prev-start-100ns/prev-end-100ns/"
+              "start-100ns/end-100ns/signature/threads/bound-us/donated-us=")
+_SC_IDENTITY = re.compile(r"([0-9]{1,20})/([0-9]{1,10})/([0-9]{1,20})(?:/|$)")
+_SC_FIELDS = re.compile(r"([0-9]{1,20})" + r"/([0-9]{1,20})" * 10)
+_SC_INTERVAL_FIELDS = ("prev_start_100ns", "prev_end_100ns", "start_100ns", "end_100ns",
+                       "signature", "threads", "bound_us", "donated_us")
+_SC_RECORDS_PER_ROW = 16
 _TICKS_PER_MS = 10_000
 _MAX_U32 = (1 << 32) - 1
+_MAX_U64 = (1 << 64) - 1
 _INVALID_LIFETIME = ("duplicate-birth", "duplicate-terminal", "nonmonotonic-terminal")
 
 
@@ -174,7 +184,8 @@ def _complete_runtime_load(records, errors, ordinal):
 
 
 def _attribute_runtime_loads(records, unidentified, by_pid, rows, batches,
-                             uncertain_lifetimes, uncertain_assignments, truncated):
+                             uncertain_lifetimes, uncertain_assignments, truncated,
+                             phase_envelopes):
     groups = {}
     pending_unknown = {}
     ambiguous_ticks = {}
@@ -218,9 +229,126 @@ def _attribute_runtime_loads(records, unidentified, by_pid, rows, batches,
         load, errors = _complete_runtime_load(receipts, errors, ordinal)
         if load is not None:
             row["runtime_loads"].append(load)
+            envelopes = phase_envelopes.setdefault((pid, generation), [])
+            for previous, receipt in zip(receipts, receipts[1:-1]):
+                stage, duration = receipt["payload"]
+                if duration is not None:
+                    envelopes.append((ordinal, stage, previous["tick"], receipt["tick"]))
         row["runtime_loader_invalid"].extend({"ordinal": ordinal, "reason": reason}
                                              for reason in sorted(errors))
     return len(unattributed) + unidentified
+
+
+def _sc_receipt(line):
+    """Keep a malformed receipt's exact identity when available."""
+    body = line[line.index(_SC_MARKER):].strip()
+    if not body.startswith(_SC_PREFIX):
+        return None
+    values = body[len(_SC_PREFIX):]
+    identity_match = _SC_IDENTITY.match(values)
+    if identity_match is None:
+        return None
+    pi, pid, generation = identity = tuple(map(int, identity_match.groups()))
+    if pi > _MAX_U64 or not 0 < pid <= _MAX_U32 or not 0 < generation <= _MAX_U64:
+        return None
+    match = _SC_FIELDS.fullmatch(values)
+    if match is None:
+        return identity, None, "malformed-record"
+    fields = tuple(map(int, match.groups()[3:]))
+    if any(value > _MAX_U64 for value in fields):
+        return identity, None, "malformed-record"
+    interval = dict(zip(_SC_INTERVAL_FIELDS, fields))
+    if interval["threads"] == 0:
+        return identity, None, "empty-context-set"
+    if not fields[0] <= fields[1] <= fields[2] <= fields[3]:
+        return identity, None, "nonmonotonic-scan"
+    return identity, interval, None
+
+
+def _sc_conflicts(intervals):
+    """Reject duplicate or overlapping deltas, allowing one exact shared scan."""
+    errors = set()
+    seen = set()
+    for interval in intervals:
+        identity = tuple(interval[field] for field in _SC_INTERVAL_FIELDS)
+        if identity in seen:
+            errors.add("duplicate-interval")
+        seen.add(identity)
+    for previous, current in zip(intervals, intervals[1:]):
+        shared_scan = (previous["start_100ns"], previous["end_100ns"]) == (
+            current["prev_start_100ns"], current["prev_end_100ns"])
+        if shared_scan:
+            if (previous["signature"], previous["threads"]) != (current["signature"], current["threads"]):
+                errors.add("shared-scan-conflict")
+        elif current["prev_start_100ns"] < previous["end_100ns"]:
+            errors.add("overlapping-interval")
+    return errors
+
+
+def _sc_phase_matches(interval, envelopes, limit):
+    """Reference qualifying raw phase envelopes without splitting or adding deltas."""
+    matches = []
+    for ordinal, stage, start, end in envelopes:
+        # Each context was read somewhere in its observation window. The outer
+        # span must fit inside a phase to prove containment; only the guaranteed
+        # inner span can bound a whole phase from above.
+        if start <= interval["prev_start_100ns"] and interval["end_100ns"] <= end:
+            relation = "sampled-sc-contained"
+        elif interval["prev_end_100ns"] < start and end < interval["start_100ns"]:
+            relation = "sampled-sc-bracket"
+        else:
+            continue
+        if len(matches) == limit:
+            # Never present an incomplete set of overlapping phase references.
+            return None
+        matches.append({"ordinal": ordinal, "stage": stage, "relation": relation})
+    return matches
+
+
+def _attribute_sc_intervals(records, unidentified, rows, birth_pi, batches,
+                             uncertain_lifetimes, uncertain_assignments, truncated,
+                             phase_envelopes, remaining_matches):
+    groups = {}
+    unattributed = unidentified
+    for identity, interval, error in records:
+        pi, pid, generation = identity
+        key = (pid, generation)
+        if key not in rows or birth_pi.get(key) != pi:
+            unattributed += 1
+            continue
+        groups.setdefault(key, []).append((interval, error))
+
+    for key, receipts in sorted(groups.items()):
+        row = rows[key]
+        errors = {error for _, error in receipts if error is not None}
+        intervals = [interval for interval, _ in receipts if interval is not None]
+        if not _valid_lifetime(row) or row["pid"] in uncertain_lifetimes:
+            errors.add("uncertain-lifetime")
+        elif any(interval["prev_start_100ns"] < row["birth_100ns"]
+                 or interval["end_100ns"] > row["terminal_100ns"] for interval in intervals):
+            errors.add("outside-lifetime")
+        if key in uncertain_assignments or not _valid_installer_assignment(row, batches.get(key, {})):
+            errors.add("invalid-installer-identity")
+        if unidentified:
+            errors.add("unidentified-record")
+        if truncated:
+            errors.add("truncated")
+        errors.update(_sc_conflicts(intervals))
+        if errors:
+            row["runtime_sc_invalid"].extend({"reason": reason} for reason in sorted(errors))
+            continue
+        for interval in intervals:
+            matches = _sc_phase_matches(interval, phase_envelopes.get(key, ()), remaining_matches)
+            if matches is None:
+                row["runtime_sc_invalid"].append({"reason": "phase-match-overflow",
+                    "prev_start_100ns": interval["prev_start_100ns"],
+                    "end_100ns": interval["end_100ns"]})
+                matches = []
+            else:
+                remaining_matches -= len(matches)
+            interval["phase_matches"] = matches
+            row["runtime_sc_intervals"].append(interval)
+    return unattributed
 
 
 def parse_installer_phases(lines, max_rows=512):
@@ -239,6 +367,10 @@ def parse_installer_phases(lines, max_rows=512):
     runtime_overflow = 0
     runtime_unidentified = 0
     runtime_identity_overflow = False
+    sc_records = []
+    sc_overflow = 0
+    sc_unidentified = 0
+    birth_pi = {}
     uncertain_lifetimes = set()
     uncertain_assignments = set()
     overflow = 0
@@ -252,6 +384,15 @@ def parse_installer_phases(lines, max_rows=512):
                     runtime_unidentified += 1
                 else:
                     runtime_records.append(runtime_record)
+        if _SC_MARKER in line:
+            if len(sc_records) + sc_unidentified >= max_rows * _SC_RECORDS_PER_ROW:
+                sc_overflow += 1
+            else:
+                sc_record = _sc_receipt(line)
+                if sc_record is None:
+                    sc_unidentified += 1
+                else:
+                    sc_records.append(sc_record)
         tick_match = _TICK.search(line)
         tick = int(tick_match.group(1)) if tick_match else None
         birth = _BIRTH.search(line)
@@ -290,7 +431,13 @@ def parse_installer_phases(lines, max_rows=512):
                     "enum_open_100ns": None, "terminal_100ns": None,
                     "invalid": [],
                     "runtime_loads": [], "runtime_loader_invalid": [],
+                    "runtime_sc_intervals": [], "runtime_sc_invalid": [],
                 }
+                pi_match = _BIRTH_PI.search(line)
+                if pi_match is not None:
+                    pi = int(pi_match.group(1))
+                    if pi <= _MAX_U64:
+                        birth_pi[key] = pi
             else:
                 rows[key]["invalid"].append("duplicate-birth")
             continue
@@ -460,12 +607,18 @@ def parse_installer_phases(lines, max_rows=512):
         row["birth_to_loader_ms"] = _duration_ms(row["birth_100ns"], row["loader_start_100ns"])
         row["loader_to_enum_ms"] = _duration_ms(row["loader_end_100ns"], row["enum_open_100ns"])
         row["enum_to_terminal_ms"] = _duration_ms(row["enum_open_100ns"], row["terminal_100ns"])
+    phase_envelopes = {}
     runtime_unattributed = _attribute_runtime_loads(runtime_records, runtime_unidentified,
         by_pid, rows, batches, uncertain_lifetimes, uncertain_assignments,
-        runtime_identity_overflow or runtime_overflow != 0)
+        runtime_identity_overflow or runtime_overflow != 0, phase_envelopes)
+    sc_unattributed = _attribute_sc_intervals(sc_records, sc_unidentified, rows, birth_pi,
+        batches, uncertain_lifetimes, uncertain_assignments,
+        runtime_identity_overflow or sc_overflow != 0, phase_envelopes,
+        max_rows * _SC_RECORDS_PER_ROW)
     return {"rows": sorted(rows.values(), key=lambda row: (row["birth_100ns"], row["pid"])),
             "overflow": overflow, "runtime_loader_overflow": runtime_overflow,
-            "runtime_loader_unattributed": runtime_unattributed}
+            "runtime_loader_unattributed": runtime_unattributed,
+            "runtime_sc_overflow": sc_overflow, "runtime_sc_unattributed": sc_unattributed}
 
 
 def main():
