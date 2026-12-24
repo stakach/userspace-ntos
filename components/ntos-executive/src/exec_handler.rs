@@ -38495,6 +38495,10 @@ impl ExecNtHandler {
             },
             NativeService::NtFreeVirtualMemory => unsafe { self.nt_free_virtual_memory(args) },
             NativeService::NtFlushVirtualMemory => unsafe { self.nt_flush_virtual_memory(args) },
+            // The native ingress answers or parks these before table dispatch.
+            NativeService::NtExtendSection | NativeService::NtCreatePagingFile => {
+                nt_status::NtStatus::DEVICE_BUSY.raw() as u32
+            }
             NativeService::NtLockVirtualMemory => unsafe {
                 self.nt_lock_virtual_memory_with_user_memory(
                     args,
