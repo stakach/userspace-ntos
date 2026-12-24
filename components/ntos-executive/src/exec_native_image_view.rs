@@ -144,12 +144,14 @@ impl ExecNtHandler {
         let candidate = if base != 0 { base } else { preferred };
         let allocation = match allocate_vad_avoiding_fixed_authorities(
             before, after, VmVadKind::Mapped, pi, Some(candidate), size,
-            allocation_type, nt_address_space::PAGE_READONLY, USER_ADDRESS_LIMIT,
+            allocation_type, nt_address_space::PAGE_READONLY,
+            VmPlacement::below(USER_ADDRESS_LIMIT),
         ) {
             Ok(plan) => plan,
             Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES) if base == 0 =>
                 allocate_vad_avoiding_fixed_authorities(before, after, VmVadKind::Mapped, pi,
-                    None, size, allocation_type, nt_address_space::PAGE_READONLY, USER_ADDRESS_LIMIT)?,
+                    None, size, allocation_type, nt_address_space::PAGE_READONLY,
+                    VmPlacement::below(USER_ADDRESS_LIMIT))?,
             Err(status) => return Err(status),
         };
         placement_request.alternate_base = Some(allocation.base);
