@@ -71,6 +71,7 @@ pub mod dbg;
 pub mod seh_frame_audit;
 pub mod etw;
 pub mod etw_classic;
+pub mod file_delete;
 pub mod handle_table;
 pub mod heap;
 pub mod ki;

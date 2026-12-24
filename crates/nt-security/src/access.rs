@@ -137,7 +137,8 @@ impl GenericMapping {
 pub enum AceType {
     AccessAllowed,
     AccessDenied,
-    SystemAudit,
+    /// Audits an access that succeeds, one that fails, or both.
+    SystemAudit { successes: bool, failures: bool },
 }
 
 /// An access-control entry (spec §7.7).
@@ -561,7 +562,7 @@ fn evaluate_dacl(
                     granted |= if maximum { add } else { add & want };
                 }
             }
-            AceType::SystemAudit => {}
+            AceType::SystemAudit { .. } => {}
         }
         if !maximum && want & !granted == 0 {
             break;
