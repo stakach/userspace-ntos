@@ -21714,9 +21714,7 @@ impl ExecNtHandler {
                                 && entry.payload == u64::from(section)
                                 && !entry.permanent
                         }) {
-                            self.obj_ns[index].unlink();
-                            self.image_sections.withdraw_permanent(image)
-                                .expect("unlinked image Section releases its name reference");
+                            self.unlink_image_section_name(index, image);
                         }
                     } else {
                         self.data_section_last_handle_closed(section as usize);
@@ -42954,24 +42952,13 @@ impl ExecNtHandler {
                             let mut image_object_attributes = 0;
                             let named = if let Some(captured) = image_attributes.as_ref() {
                                 image_object_attributes = captured.attributes;
-                                if let Some(path) = captured.path() {
-                                    let (root_index, path) = match self.event_root_and_path(captured.root, path) {
-                                        Ok(resolved) => resolved,
-                                        Err(status) => return status,
-                                    };
-                                    let root_identity = self.obj_ns[root_index].identity;
-                                    let mut owned_path = Vec::new();
-                                    if owned_path.try_reserve_exact(path.len()).is_err() {
-                                        return nt_address_space::STATUS_INSUFFICIENT_RESOURCES;
-                                    }
-                                    owned_path.extend_from_slice(path);
-                                    Some(section_metadata_work::ImageObjectName {
-                                        root_index,
-                                        root_identity,
-                                        path: owned_path,
-                                    })
-                                } else {
-                                    None
+                                match self.admit_image_section_name(caller, captured) {
+                                    Ok(Some(named_sections::ImageSectionName::New(name))) => Some(name),
+                                    Ok(Some(named_sections::ImageSectionName::Existing(index))) =>
+                                        return self.open_existing_section(
+                                            caller, index, captured, desired_access, out),
+                                    Ok(None) => None,
+                                    Err(status) => return status,
                                 }
                             } else {
                                 None

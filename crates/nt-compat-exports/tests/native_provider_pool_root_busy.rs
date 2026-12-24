@@ -48,7 +48,7 @@ fn root_packet_pin_retains_exact_work_when_a_suspended_component_holds_the_pool(
     let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../nt-hosted-runtime/src/hosted_pool_lock.rs");
     let fixture = format!(
-        "#[path = {:?}] mod shared_pool;\n#[path = {:?}] mod nt_hosted_runtime;\n{MOCKS}\n{}\n{CASE}",
+        "#[path = {:?}] mod shared_pool;\n#[path = {:?}] mod nt_hosted_runtime;\n{MOCKS}\n{POOL_HOST}\n{}\n{CASE}",
         shared_pool_path, lock_path, native_root_sources(),
     );
     let directory = std::env::temp_dir().join(format!(
@@ -83,6 +83,7 @@ fn root_packet_pin_retains_exact_work_when_a_suspended_component_holds_the_pool(
         String::from_utf8_lossy(&output.stderr));
 }
 
+const POOL_HOST: &str = include_str!("support/provider_pool_lock_host.rs");
 const MOCKS: &str = r#"
 use std::ptr::{read_volatile, write_volatile};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,7 +92,6 @@ static mut WIN32K_POOL_VADDR: u64 = 0;
 const WIN32K_POOL_FRAMES: u64 = 4;
 struct ProviderPoolMemory;
 fn current_stack_pointer() -> u64 { 0x1234_5678 }
-fn yield_now() { panic!("component lock holder was unexpectedly busy") }
 fn provider_pool_contains(pointer: u64) -> bool {
     let base = unsafe { WIN32K_POOL_VADDR };
     pointer >= base + shared_pool::DATA_OFFSET + shared_pool::HEADER_SIZE
@@ -198,6 +198,30 @@ fn main() {
         .expect("root claims an idle pool once");
     assert_eq!(lock.load(Ordering::Acquire),
         nt_hosted_runtime::HostedPoolLockHolder::Root.word());
+    drop(root_guard);
+
+    // #732: a runnable holder gets its own dispatch, so root admits the pool in one call.
+    HOLDER_RUNNABLE.store(true, Ordering::Relaxed);
+    lock.store(exact_component, Ordering::Release);
+    drop(unsafe { try_provider_pool_lock() }.expect("the runnable holder ran and released"));
+    HOLDER_RUNNABLE.store(false, Ordering::Relaxed);
+    assert_eq!(lock.load(Ordering::Acquire), 0);
+
+    // The untyped acquisition names its side too: root could not resolve an anonymous word.
+    let named = unsafe { provider_pool_lock() }.unwrap();
+    assert_eq!(lock.load(Ordering::Acquire),
+        nt_hosted_runtime::HostedPoolLockHolder::Root.word());
+    drop(named);
+    ON_LANE.store(true, Ordering::Relaxed);
+    let named = unsafe { provider_pool_lock() }.unwrap();
+    assert_eq!(nt_hosted_runtime::HostedPoolLockHolder::decode(lock.load(Ordering::Acquire)),
+        Some(nt_hosted_runtime::HostedPoolLockHolder::Component {
+            stack_pointer: current_stack_pointer(),
+        }));
+    drop(named);
+    ON_LANE.store(false, Ordering::Relaxed);
+
+    let root_guard = unsafe { try_provider_pool_lock() }.unwrap();
     lock.store(exact_component, Ordering::Release);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(root_guard))).is_err(),
         "a foreign release must be reported");

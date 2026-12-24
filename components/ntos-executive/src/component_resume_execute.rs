@@ -396,6 +396,7 @@ unsafe fn service_wait_completion(
 /// #671: drive a resumed frame's ordinary GUI copyout. The frame has stayed Resuming under
 /// the same owner since its pump paused; once the owner captured the page and completed the
 /// Reply, its one classified result finishes that frame through its own key.
+#[inline(never)]
 pub(crate) unsafe fn resume_gui_copyout(
     nt_handler: *mut ExecNtHandler,
     ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,

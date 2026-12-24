@@ -6,8 +6,8 @@ const OWNER: &str = include_str!("../../../components/ntos-executive/src/ordinar
 
 #[test]
 fn ordinary_gui_attempt_defers_before_a_retryable_transfer() {
-    let begin = RESUME.find("if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_retry()")
-        .expect("ordinary GUI retry selector");
+    let begin = RESUME.find("unsafe fn drive_gui_copyout(")
+        .expect("ordinary GUI retry drive");
     let body = &RESUME[begin..];
     let defer = body.find("ordinary_gui_copyout_owner::defer_retry(ticket)")
         .expect("selected GUI ticket must have a bounded next deadline");

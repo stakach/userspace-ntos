@@ -28,8 +28,8 @@ pub(super) struct NamedObject {
 
 /// A new object's checked place in the namespace: nothing is published there yet.
 pub(super) struct NewObjectName<'a> {
-    parent: usize,
-    leaf: &'a [u8],
+    pub(super) parent: usize,
+    pub(super) leaf: &'a [u8],
     /// The parent Directory's descriptor, which the new object's inherits from.
     pub(super) parent_descriptor: Vec<u8>,
 }
@@ -57,6 +57,7 @@ fn named_object_type(kind: u8) -> Option<NamedObjectType> {
         OBJ_KIND_IO_COMPLETION => Some(NamedObjectType::IoCompletion),
         OBJ_KIND_LPC_PORT => Some(NamedObjectType::Port),
         OBJ_KIND_SYMBOLIC_LINK => Some(NamedObjectType::SymbolicLink),
+        OBJ_KIND_SECTION => Some(NamedObjectType::Section),
         _ => None,
     }
 }
@@ -325,6 +326,7 @@ impl ExecNtHandler {
                 NamedObjectType::IoCompletion => DeniedObject::IoCompletion,
                 NamedObjectType::Port => DeniedObject::Port,
                 NamedObjectType::SymbolicLink => DeniedObject::SymbolicLink,
+                NamedObjectType::Section => DeniedObject::Section,
             },
             name.iter().map(|&byte| u16::from(byte)),
             desired_access,
