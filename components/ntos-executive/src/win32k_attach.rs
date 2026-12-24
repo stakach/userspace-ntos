@@ -287,6 +287,11 @@ pub(crate) unsafe fn w32_client_attach_effect(owner: WindowOwner) -> WindowSelec
     WindowSelectionEffect::Applied
 }
 
+/// Whether the client owns this private page, in its working set or trimmed from it.
+pub(crate) unsafe fn is_client_page(pi: u64, page: u64) -> bool {
+    csrss_frame_get(pi, page) != 0 || (&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi, page)
+}
+
 pub(crate) unsafe fn map_csrss_page_into_win32k(
     page: u64,
     pi: u64,
@@ -328,7 +333,10 @@ pub(crate) unsafe fn map_csrss_page_into_win32k(
     if w32_attach_mapped(page) {
         return Ok(true);
     }
-    let source = resident_source.unwrap_or_else(|| csrss_frame_get(pi, page));
+    let mut source = resident_source.unwrap_or_else(|| csrss_frame_get(pi, page));
+    if source == 0 && service_sec_image::service_restore_trimmed_page(pi, page, generation)? {
+        source = csrss_frame_get(pi, page);
+    }
     if source == 0 {
         return Ok(false);
     }

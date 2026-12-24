@@ -7302,6 +7302,36 @@ pub(crate) unsafe fn service_admit_section_alias(
     handler.prepare_mapped_section_alias(pi, page, write).map(Some)
 }
 
+/// Put a trimmed private page back into its process before win32k uses it. `Ok(false)` when the
+/// page was not trimmed. A page that has to be read first is refused.
+pub(crate) unsafe fn service_restore_trimmed_page(
+    pi: u64,
+    page: u64,
+    generation: u64,
+) -> Result<bool, u32> {
+    const STATUS_IN_PAGE_ERROR: u32 = 0xC000_0006;
+    if !(&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi, page) {
+        return Ok(false);
+    }
+    let pointer = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
+    if pointer.is_null() { return Err(0xC000_00A3); } // STATUS_DEVICE_NOT_READY
+    let pi = usize::try_from(pi).map_err(|_| nt_fs::STATUS_INVALID_HANDLE)?;
+    let handler = &mut *pointer;
+    if generation == 0 || handler.hosted_process_generation(pi) != Some(generation) {
+        return Err(nt_fs::STATUS_INVALID_HANDLE);
+    }
+    if pagefile_work::is_away(pi, page) {
+        return Err(STATUS_IN_PAGE_ERROR);
+    }
+    let target = handler
+        .loop_ctx
+        .and_then(|ctx| ctx.for_process(pi))
+        .and_then(|ctx| (&*ctx.procs).get(pi).copied())
+        .filter(|target| target.pml4 != 0 && target.scratch_base != 0)
+        .ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
+    handler.restore_process_pagefile_page(pi, page, target.pml4, target.scratch_base)
+}
+
 #[inline]
 fn service_watchdog_record_crash_parked(mask: u64) {
     SERVICE_CRASH_PARKED_MASK.store(mask, Ordering::Relaxed);
