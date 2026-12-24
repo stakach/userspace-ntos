@@ -147,6 +147,7 @@ pub(super) unsafe fn pageout(
     registry
         .commit_reclaim_exact(record, intent, |_| pagefile.commit_publish(publish))
         .map_err(status)?;
+    crate::service_sec_image::pagefile_work::pages_trimmed();
     Ok(true)
 }
 

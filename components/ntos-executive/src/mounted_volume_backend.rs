@@ -43,6 +43,10 @@ use mounted_rename::{RenameTarget, TargetDirectory};
 #[path = "mounted_set_information.rs"]
 mod mounted_set_information;
 use mounted_set_information::InformationRefusals;
+#[path = "mounted_paging_file.rs"]
+mod mounted_paging_file;
+pub(crate) use mounted_paging_file::MountedDiskFileQueue;
+use mounted_paging_file::PagingFiles;
 #[path = "mounted_basic_set.rs"]
 mod mounted_basic_set;
 use mounted_basic_set::MountedBasicSet;
@@ -164,13 +168,14 @@ pub(crate) struct MountedVolumeBackend {
     pending_directories: MountedDirectoryQueue,
     directory_completions: Vec<CompletedDirectory>,
     pending_basic: Vec<MountedBasicSet>,
+    paging_files: PagingFiles,
     information_refusals: InformationRefusals,
 }
 
 impl MountedVolumeBackend {
     pub(crate) fn new(fs: crate::Fat32, pending_creates: MountedCreateQueue,
         pending_overlays: MountedOverlayQueue, read_completions: MountedReadQueue,
-        pending_directories: MountedDirectoryQueue) -> Self {
+        pending_directories: MountedDirectoryQueue, disk_files: MountedDiskFileQueue) -> Self {
         Self {
             fs,
             opens: nt_fs::LayeredOpenTable::new(),
@@ -184,6 +189,7 @@ impl MountedVolumeBackend {
             pending_directories,
             directory_completions: Vec::new(),
             pending_basic: Vec::new(),
+            paging_files: PagingFiles::new(disk_files),
             information_refusals: InformationRefusals::default(),
         }
     }
@@ -230,14 +236,17 @@ impl MountedVolumeBackend {
         Ok(context)
     }
 
-    fn create_lookup(&self, relative: &[u8]) -> Result<nt_fs::FatPathLookup, NtStatus> {
-        let geometry = nt_fs::FatPathGeometry {
+    fn geometry(&self) -> nt_fs::FatPathGeometry {
+        nt_fs::FatPathGeometry {
             fat_start_sector: self.fs.fat_start,
             data_start_sector: self.fs.data_start,
             total_sectors: self.fs.total_sectors,
             sectors_per_cluster: self.fs.spc,
-        };
-        nt_fs::FatPathLookup::new(geometry, self.fs.root_cl, relative)
+        }
+    }
+
+    fn create_lookup(&self, relative: &[u8]) -> Result<nt_fs::FatPathLookup, NtStatus> {
+        nt_fs::FatPathLookup::new(self.geometry(), self.fs.root_cl, relative)
             .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)
     }
 
@@ -342,6 +351,20 @@ impl MountedVolumeBackend {
         let route_kind = crate::fs_loader::exec_block_route_kind(physical_mount)
             .ok_or(NtStatus::DEVICE_NOT_READY)?;
         let volume_owned = crate::writable_fs::volume_owner::owns_volume();
+        // Nobody opens a paging file while it is in use (NT5 fastfat create.c).
+        if self.paging_files.names(relative) {
+            return Err(status(nt_fs::STATUS_SHARING_VIOLATION));
+        }
+        let paging_file = irp.flags.contains(StackFlags::OPEN_PAGING_FILE);
+        if paging_file && (target_directory || relative.is_empty()
+            || options & nt_fs::FILE_DIRECTORY_FILE != 0)
+        {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        // Its contents need the native disk route.
+        if paging_file && route_kind == nt_fs::BlockSourceKind::Boot {
+            return Err(NtStatus::DEVICE_NOT_READY);
+        }
         if route_kind != nt_fs::BlockSourceKind::Boot || volume_owned {
             let mut owned_name = Vec::new();
             owned_name.try_reserve_exact(units.len()).map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
@@ -362,9 +385,15 @@ impl MountedVolumeBackend {
                     .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
             } else {
                 let lookup = self.create_lookup(relative)?;
-                self.pending_creates.borrow_mut().capture(
-                    irp.irp_id.raw(), physical_mount.value(), owner, lookup)
-                    .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+                if paging_file {
+                    self.paging_files.open(file_id.raw(), relative)?;
+                }
+                let captured = self.pending_creates.borrow_mut().capture(
+                    irp.irp_id.raw(), physical_mount.value(), owner, lookup);
+                if captured.is_err() {
+                    self.paging_files.close(file_id.raw());
+                    return Err(NtStatus::INSUFFICIENT_RESOURCES);
+                }
             }
             if route_kind == nt_fs::BlockSourceKind::Native {
                 crate::service_sec_image::mounted_installer_file_trace::ingress(
@@ -692,10 +721,7 @@ impl MountedVolumeBackend {
                         nt_fs::OverlayCopyPlan::MetadataOnly,
                     _ => nt_fs::OverlayCopyPlan::None,
                 };
-                let geometry = nt_fs::FatPathGeometry {
-                    fat_start_sector: self.fs.fat_start, data_start_sector: self.fs.data_start,
-                    total_sectors: self.fs.total_sectors, sectors_per_cluster: self.fs.spc,
-                };
+                let geometry = self.geometry();
                 let captured = PreparedCreateOwner { owner: resolved.payload, context, spec };
                 let result = self.pending_overlays.borrow_mut().capture_owned(
                     resolved.irp, resolved.mount, captured, geometry, self.fs.root_cl,
@@ -745,6 +771,9 @@ impl MountedVolumeBackend {
     fn complete_create(&mut self, owner: CapturedCreate, status: NtStatus, information: u64,
         file_context: Option<u64>)
     {
+        if !status.is_success() {
+            self.paging_files.close(owner.file.raw());
+        }
         mounted_rename::trace_profile_hive_create(&owner.name, &owner.parameters,
             owner.target_directory, status, information);
         self.create_completions.push(CompletedCreate {
@@ -1300,6 +1329,9 @@ impl MountedVolumeBackend {
                 file_context: None,
             });
         }
+        if let Some(outcome) = self.transfer_paging_file(irp, &[]) {
+            return outcome;
+        }
         let file_id = irp.file_id.ok_or(NtStatus::INVALID_PARAMETER)?;
         let record = self.opens.get(context, file_id.raw()).map_err(status)?;
         if let nt_fs::LayeredOpenSource::Overlay {
@@ -1363,12 +1395,7 @@ impl MountedVolumeBackend {
         let route_kind = crate::fs_loader::exec_block_route_kind(physical_mount)
             .ok_or(NtStatus::DEVICE_NOT_READY)?;
         if route_kind != nt_fs::BlockSourceKind::Boot {
-            let geometry = nt_fs::FatPathGeometry {
-                fat_start_sector: self.fs.fat_start,
-                data_start_sector: self.fs.data_start,
-                total_sectors: self.fs.total_sectors,
-                sectors_per_cluster: self.fs.spc,
-            };
+            let geometry = self.geometry();
             let position = nt_io_manager::transfer_moves_file_position(
                 self.shares.get(installed_open).map_err(status)?.create_options
                     & (nt_fs::FILE_SYNCHRONOUS_IO_ALERT | nt_fs::FILE_SYNCHRONOUS_IO_NONALERT) != 0,
@@ -1620,6 +1647,9 @@ impl MountedVolumeBackend {
         if binding.granted_access & write_access == 0 {
             return Err(NtStatus::ACCESS_DENIED);
         }
+        if let Some(outcome) = self.transfer_paging_file(irp, ctx.system_buffer) {
+            return outcome;
+        }
         let overlay_file = self.opened_overlay_file(context, binding, irp)?;
         let info =
             unsafe { crate::writable_fs::file_object_information(overlay_file) }.map_err(status)?;
@@ -1747,6 +1777,7 @@ impl MountedVolumeBackend {
             }
             self.opens.release(context, file_id.raw()).map_err(status)?;
             self.bindings[index] = None;
+            self.paging_files.close(file_id.raw());
         }
         Ok(DispatchOutcome::Completed {
             status: NtStatus::SUCCESS,
@@ -1827,6 +1858,7 @@ impl DriverDispatchBackend for MountedVolumeBackend {
         progress += self.service_prepared_overlay();
         progress += self.service_resolved_directory();
         progress += self.service_basic();
+        progress += self.service_paging_files();
         let pending_position = self.read_completions.borrow().pending_position();
         if let Some((irp, open, next)) = pending_position {
             if let Ok(entry) = self.shares.get_mut(open) {
@@ -1849,6 +1881,9 @@ impl DriverDispatchBackend for MountedVolumeBackend {
             return Some(ready.completion);
         }
         if let Some(completion) = self.poll_basic_completion() {
+            return Some(completion);
+        }
+        if let Some(completion) = self.poll_paging_file_completion() {
             return Some(completion);
         }
         self.read_completions.borrow_mut().next_completion().map(|(irp, status, transferred)| DriverCompletion {
@@ -1875,6 +1910,9 @@ impl DriverDispatchBackend for MountedVolumeBackend {
             output[..copied].copy_from_slice(&item.owner.output[offset..offset + copied]);
             return Ok(copied);
         }
+        if let Some(copied) = self.copy_paging_file_output(irp_id, offset, output) {
+            return copied;
+        }
         self.read_completions.borrow().copy(irp_id.raw(), offset, output)
             .map_err(|_| NtStatus::INVALID_PARAMETER)
     }
@@ -1891,6 +1929,9 @@ impl DriverDispatchBackend for MountedVolumeBackend {
         }
         if self.pending_basic.iter().any(|item| item.identity.irp == irp_id) {
             return self.ack_basic_completion(irp_id);
+        }
+        if let Some(acknowledged) = self.acknowledge_paging_file(irp_id) {
+            return acknowledged;
         }
         self.read_completions.borrow_mut().ack(irp_id.raw())
             .map_err(|_| NtStatus::INVALID_PARAMETER)

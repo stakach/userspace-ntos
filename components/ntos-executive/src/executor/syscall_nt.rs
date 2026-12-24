@@ -254,6 +254,8 @@ pub(super) unsafe fn syscall_nt_route(
         // MmExtendSection may wait on the file's own end-of-file update.
         crate::service_sec_image::section_extend_work::submit(
             &mut nt_handler, &argv[..2], resume_ip, sp, flags, native_call_transport)
+    } else if lp.msg.m0 == SSN_NT_CREATE_PAGING_FILE {
+        crate::service_sec_image::pagefile_create_work::submit(&mut nt_handler, &argv[..4])
     } else {
         Ok(false)
     };
@@ -342,6 +344,7 @@ pub(super) unsafe fn syscall_nt_route(
             let _message = crate::ipc_message::SavedMessageBuffer::capture();
             crate::service_sec_image::section_writeback_work::redrive(&mut nt_handler);
             crate::service_sec_image::section_extend_work::redrive(&mut nt_handler);
+            crate::service_sec_image::pagefile_create_work::redrive(&mut nt_handler);
         }
         let _ = finalize_service_loop_state(&mut nt_handler);
         let new_reply = local().reply_main_slot.load(Ordering::Relaxed);

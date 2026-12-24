@@ -125,6 +125,8 @@ pub enum NativeService {
     NtMapViewOfSection,
     NtUnmapViewOfSection,
     NtFlushVirtualMemory,
+    NtExtendSection,
+    NtCreatePagingFile,
     NtLockVirtualMemory,
     NtUnlockVirtualMemory,
     // Process / thread (§16.5)
@@ -417,6 +419,8 @@ impl NativeService {
             NtMapViewOfSection => "NtMapViewOfSection",
             NtUnmapViewOfSection => "NtUnmapViewOfSection",
             NtFlushVirtualMemory => "NtFlushVirtualMemory",
+            NtExtendSection => "NtExtendSection",
+            NtCreatePagingFile => "NtCreatePagingFile",
             NtLockVirtualMemory => "NtLockVirtualMemory",
             NtUnlockVirtualMemory => "NtUnlockVirtualMemory",
             NtCreateThreadEx => "NtCreateThreadEx",
@@ -818,6 +822,8 @@ impl NativeService {
         NativeService::NtNotifyChangeMultipleKeys,
         NativeService::NtQuerySystemInformationEx,
         NativeService::NtOpenKeyedEvent,
+        NativeService::NtExtendSection,
+        NativeService::NtCreatePagingFile,
     ];
 }
 

@@ -87,3 +87,24 @@ fn there_are_at_most_sixteen_files_and_no_duplicates() {
     let used: Vec<_> = slots.iter().filter_map(|slot| files.file(*slot)).collect();
     assert_eq!(used.iter().filter(|file| **file == 8).count(), 255);
 }
+
+#[test]
+fn an_existing_file_gets_larger_sizes_but_never_smaller_ones() {
+    let mut files = one(2 * MIB, 4 * MIB);
+    let extension = |files: &PagingFiles<u32>, minimum, maximum| {
+        files.extension(7, PagingFileSizes::new(minimum, maximum).unwrap())
+    };
+    assert_eq!(extension(&files, MIB, 4 * MIB).err(), Some(STATUS_INVALID_PARAMETER_2));
+    assert_eq!(extension(&files, 2 * MIB, 3 * MIB).err(), Some(STATUS_INVALID_PARAMETER_3));
+    let growth = extension(&files, 3 * MIB, 8 * MIB).unwrap();
+    assert_eq!((growth.file(), growth.end_of_file()), (7, 3 * MIB as u64));
+    files.commit_growth(growth).unwrap();
+    let usage = files.usage().next().unwrap();
+    assert_eq!((usage.size, usage.maximum), (768, 2048));
+
+    // Only the maximum changes when the file is already large enough.
+    let growth = extension(&files, 2 * MIB, 9 * MIB).unwrap();
+    assert_eq!(growth.end_of_file(), 3 * MIB as u64);
+    files.commit_growth(growth).unwrap();
+    assert_eq!(files.usage().next().unwrap().maximum, 2304);
+}

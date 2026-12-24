@@ -19107,7 +19107,7 @@ impl ExecNtHandler {
             .ok_or(STATUS_INVALID_HANDLE)
     }
 
-    fn current_token_has_privilege(&self, name: &str) -> bool {
+    pub(crate) fn current_token_has_privilege(&self, name: &str) -> bool {
         self.pm
             .effective_token(self.current_tid as nt_process::ThreadId)
             .and_then(|token| self.token_store.get(token))
@@ -35569,7 +35569,8 @@ impl ExecNtHandler {
             // layer supplies the live machine/time facts and performs user-buffer probing/copyout.
             NativeService::NtQuerySystemInformation => unsafe {
                 use nt_syscall::system_information::{
-                    encode_system_module_information, query_output_alignment, query_plan,
+                    encode_page_files, encode_system_module_information, query_output_alignment,
+                    query_plan, SystemPageFile, SYSTEM_PAGE_FILE_INFORMATION_CLASS,
                     supports_query_output, system_module_information_required_length,
                     SystemFlagsInformation, SystemInformationKind,
                     SystemKernelDebuggerInformation, SystemPerformanceInformation,
@@ -35633,6 +35634,29 @@ impl ExecNtHandler {
                     return status;
                 }
 
+                if class == SYSTEM_PAGE_FILE_INFORMATION_CLASS {
+                    let _transient = crate::allocator::enter_transient();
+                    let files = service_sec_image::pagefile_work::usage().map(|(name, usage)| {
+                        SystemPageFile {
+                            total_pages: usage.size,
+                            pages_in_use: usage.in_use,
+                            peak_pages_in_use: usage.peak,
+                            name,
+                        }
+                    });
+                    let output = encode_page_files(files, buf);
+                    if retlen_ptr != 0 {
+                        self.xas_write_u32(retlen_ptr, output.len() as u32);
+                    }
+                    return if output.len() > len {
+                        nt_syscall::STATUS_INFO_LENGTH_MISMATCH
+                    } else if self.xas_try_write_buf(buf, &output) {
+                        0
+                    } else {
+                        STATUS_ACCESS_VIOLATION
+                    };
+                }
+
                 let plan = match query_plan(class, len) {
                     Ok(plan) => plan,
                     Err(error) => {
@@ -35686,14 +35710,15 @@ impl ExecNtHandler {
                         self.xas_try_write_buf(buf, &output)
                     }
                     // Available memory is what the boot Untyped can still back; commitment is
-                    // the private charge of every hosted process. No paging file exists, so the
-                    // commit limit is physical memory.
+                    // the private charge of every hosted process. The commit limit is physical
+                    // memory and the paging files.
                     SystemInformationKind::Performance => {
                         let output = SystemPerformanceInformation::from_memory(
-                            crate::root_untyped_free_bytes(),
+                            crate::low_memory::available_bytes(),
                             self.process_commit.total_bytes(),
                             self.process_commit.peak_total_bytes(),
-                            SYSTEM_PHYSICAL_PAGES.load(Ordering::Relaxed),
+                            SYSTEM_PHYSICAL_PAGES.load(Ordering::Relaxed)
+                                .saturating_add(service_sec_image::pagefile_work::total_pages()),
                         )
                         .encode();
                         self.xas_try_write_buf(buf, &output)
@@ -38478,6 +38503,10 @@ impl ExecNtHandler {
             },
             NativeService::NtFreeVirtualMemory => unsafe { self.nt_free_virtual_memory(args) },
             NativeService::NtFlushVirtualMemory => unsafe { self.nt_flush_virtual_memory(args) },
+            // The native ingress answers or parks these before table dispatch.
+            NativeService::NtExtendSection | NativeService::NtCreatePagingFile => {
+                nt_status::NtStatus::DEVICE_BUSY.raw() as u32
+            }
             NativeService::NtLockVirtualMemory => unsafe {
                 self.nt_lock_virtual_memory_with_user_memory(
                     args,
