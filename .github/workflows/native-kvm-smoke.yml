@@ -72,6 +72,11 @@ on:
         description: Require a separate supervised slot-2 timer worker before the checked processor route
         type: boolean
         default: false
+      held_memory_mib:
+        description: Memory the executive leaves unused; 144 leaves the desktop less than it needs, so it has to page
+        type: choice
+        default: '0'
+        options: ['0', '144']
       require_delay_route:
         description: Require NtDelayExecution to park in CALLS and settle through the slot-2 timer worker on each boot
         type: boolean
@@ -313,6 +318,7 @@ jobs:
         env:
           NTOS_IMAGE_PROFILE: ${{ inputs.image_profile || 'production' }}
           NTOS_GUEST_WORKER_MULTICORE: ${{ inputs.multicore && '1' || '0' }}
+          NTOS_HELD_MEMORY_MIB: ${{ inputs.held_memory_mib || '0' }}
           NTOS_EXECUTOR_LOCAL_FS_PROBE: ${{ inputs.executor_local_fs_probe && '1' || '0' }}
           NTOS_EXECUTOR_PASSIVE_WORKER_PROBE: ${{ inputs.executor_passive_worker_probe && '1' || '0' }}
           NTOS_EXECUTOR_FAULT_SUPERVISOR_PROBE: ${{ inputs.executor_fault_supervisor_probe && '1' || '0' }}

@@ -90,7 +90,7 @@ impl Prepared {
             ),
             (
                 self.linkage.fault_dispatch_slot_rva,
-                hosted_seh_component::fault_dispatch as *const () as usize as u64,
+                crate::win32k_subsystem::win32k_fault_dispatch as *const () as usize as u64,
             ),
             (
                 self.linkage.probe_paint_marker_slot_rva,
@@ -133,7 +133,7 @@ impl Prepared {
             ),
             (
                 self.linkage.fault_dispatch_slot_rva,
-                hosted_seh_component::fault_dispatch as *const () as usize as u64,
+                crate::win32k_subsystem::win32k_fault_dispatch as *const () as usize as u64,
             ),
             (
                 self.linkage.probe_paint_marker_slot_rva,
