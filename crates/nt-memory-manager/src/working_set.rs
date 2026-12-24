@@ -411,6 +411,7 @@ pub struct PagefileStore {
     generation: u64,
     stats: PagefileStoreStats,
     files: PagingFiles<u64>,
+    writes: Vec<paged_out::PagedWrite>,
 }
 
 impl PagefileStore {
@@ -430,6 +431,7 @@ impl PagefileStore {
                 retirements: 0,
             },
             files: PagingFiles::new(),
+            writes: Vec::new(),
         }
     }
 

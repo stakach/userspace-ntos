@@ -3,10 +3,15 @@
 //! A page is written while the store still holds its frame. Once the write has succeeded, the
 //! frame may be reused and the page is read into another one when it is next needed. While a
 //! transfer is in progress a driver uses the frame, so the page can be neither taken nor retired.
+//!
+//! A service that has already taken effect cannot wait for a read before it writes to such a
+//! page. Its bytes are kept here and applied to the frame before the read is finished.
+
+use alloc::vec::Vec;
 
 use super::{
     PagefilePage, PagefileRecord, PagefileState, PagefileStore, WorkingSetOwnerId,
-    STATUS_INVALID_PARAMETER,
+    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, WORKING_SET_PAGE_SIZE,
 };
 use crate::paging_file::{PagingFileGrowth, PagingFileSizes, PagingFiles, PagingSlot};
 
@@ -49,6 +54,14 @@ impl PageTransfer {
     pub const fn offset(self) -> u64 {
         self.slot.offset()
     }
+}
+
+/// Bytes written to a page while no frame held it.
+pub(super) struct PagedWrite {
+    record_id: u64,
+    offset: usize,
+    bytes: Vec<u8>,
+    applied: bool,
 }
 
 impl PagefileStore {
@@ -137,17 +150,86 @@ impl PagefileStore {
         self.begin_transfer(index, slot, PagefileState::Reading(slot))
     }
 
+    /// Keep bytes for a page that is in a paging file or being read from one.
+    pub fn write_paged(
+        &mut self,
+        owner: WorkingSetOwnerId,
+        lifetime: crate::MemoryLifetime,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<(), u32> {
+        let offset = (address % WORKING_SET_PAGE_SIZE) as usize;
+        let index = self
+            .index_for(owner, address - offset as u64)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let record = self.records[index];
+        if !matches!(record.state, PagefileState::Paged(_) | PagefileState::Reading(_))
+            || record.page.lifetime != lifetime
+            || bytes.len() > WORKING_SET_PAGE_SIZE as usize - offset
+        {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let mut kept = Vec::new();
+        kept.try_reserve_exact(bytes.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        kept.extend_from_slice(bytes);
+        self.writes.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        self.writes.push(PagedWrite {
+            record_id: record.id,
+            offset,
+            bytes: kept,
+            applied: false,
+        });
+        Ok(())
+    }
+
+    /// Apply the kept bytes, oldest first, to the page just read into the transfer's frame.
+    pub fn apply_paged_writes(
+        &mut self,
+        transfer: PageTransfer,
+        page: &mut [u8],
+    ) -> Result<(), u32> {
+        self.transfer_index(transfer, PagefileState::Reading(transfer.slot))?;
+        if page.len() != WORKING_SET_PAGE_SIZE as usize {
+            return Err(STATUS_INVALID_PARAMETER);
+        }
+        let writes = self.writes.iter_mut();
+        for write in writes.filter(|write| write.record_id == transfer.record_id) {
+            page[write.offset..write.offset + write.bytes.len()].copy_from_slice(&write.bytes);
+            write.applied = true;
+        }
+        Ok(())
+    }
+
+    pub(super) fn discard_paged_writes(&mut self, record_id: u64) {
+        self.writes.retain(|write| write.record_id != record_id);
+    }
+
     /// Settle a read that is known to have succeeded or failed. A failure returns the frame.
+    /// Success needs every kept byte to have been applied.
     pub fn finish_read(&mut self, transfer: PageTransfer, read: bool) -> Result<Option<u64>, u32> {
         let index = self.transfer_index(transfer, PagefileState::Reading(transfer.slot))?;
-        let record = &mut self.records[index];
-        if read {
-            record.state = PagefileState::Standby(transfer.slot);
-            return Ok(None);
+        let mut writes = self.writes.iter_mut().filter(|write| write.record_id == transfer.record_id);
+        if !read {
+            // The next read uses another frame.
+            writes.for_each(|write| write.applied = false);
+            let record = &mut self.records[index];
+            record.state = PagefileState::Paged(transfer.slot);
+            record.page.backing = 0;
+            return Ok(Some(transfer.frame));
         }
-        record.state = PagefileState::Paged(transfer.slot);
-        record.page.backing = 0;
-        Ok(Some(transfer.frame))
+        let first = writes.next().map(|write| write.applied);
+        if first == Some(false) || writes.any(|write| !write.applied) {
+            return Err(STATUS_PAGE_BUSY);
+        }
+        self.records[index].state = if first.is_some() {
+            // The frame is newer than the file.
+            self.files.release(transfer.slot)?;
+            PagefileState::Available
+        } else {
+            PagefileState::Standby(transfer.slot)
+        };
+        self.discard_paged_writes(transfer.record_id);
+        Ok(None)
     }
 
     /// Release the file copy of a page that is leaving the store or about to retire its frame.

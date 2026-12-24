@@ -81,7 +81,8 @@ impl PagefileStore {
         self.generation = next_generation;
         if self.records[index].page.backing == 0 {
             // Only the file held it, so no frame is left to retire.
-            self.records.swap_remove(index);
+            let record = self.records.swap_remove(index);
+            self.discard_paged_writes(record.id);
             self.stats.pages = self.records.len();
             self.stats.retirements = self.stats.retirements.saturating_add(1);
             return Ok(None);
