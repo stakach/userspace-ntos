@@ -5725,6 +5725,10 @@ mod idle_process_tests;
 mod kernel_job_body_tests;
 #[cfg(test)]
 mod ps_object_security_tests;
+#[cfg(test)]
+mod native_object_compare_tests;
+#[cfg(test)]
+mod process_timer_resolution_tests;
 
 #[cfg(test)]
 mod initial_thread_runtime_tests;
