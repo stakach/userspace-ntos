@@ -89,8 +89,14 @@ fn a_create_is_admitted_checked_or_assigned_before_publication() {
 fn provider_and_kernel_creates_use_their_own_authenticated_subject() {
     let provider = section(NAMED, "fn provider_create_named_event", "\n    }\n");
     position(&provider, "self.create_named_object_as(caller,");
+    let kernel = section(NAMED, "fn provision_kernel_event(", "\n    }\n");
+    let assign = position(&kernel, "assign_system_named_object_security(");
+    assert!(assign < position(&kernel, "self.publish_named_object("));
+    // `SeRmInitPhase1` (`se/srm.c`) and `SepInitializationPhase1` (`se/semgr.c`).
     let srm = section(HANDLER, "fn provision_kernel_srm_objects(", "\n    }\n");
-    position(&srm, "self.create_system_named_object(OBJ_KIND_EVENT,");
+    position(&srm, "self.provision_kernel_event(b\"\\\\SeLsaInitEvent\", false, None)");
+    position(&srm, "nt_security::public_default_security_descriptor()");
+    position(&srm, "b\"\\\\Security\\\\LSA_AUTHENTICATION_INITIALIZED\", true, Some(&public)");
 }
 
 #[test]

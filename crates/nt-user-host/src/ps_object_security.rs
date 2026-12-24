@@ -262,11 +262,12 @@ pub fn assign_named_object_security(
 }
 
 /// The same assignment for a named object the kernel itself creates during initialization, as the
-/// initial System thread.
+/// initial System thread, from the `creator` descriptor the kernel names for it, if any.
 pub fn assign_system_named_object_security(
     object: nt_security::NamedObjectType,
     pm: &ProcessManager,
     tokens: &mut TokenStore,
+    creator: Option<&[u8]>,
     parent: &[u8],
 ) -> Result<Vec<u8>, u32> {
     let system = pm
@@ -281,7 +282,7 @@ pub fn assign_system_named_object_security(
             nt_security::assign_named_object_security(
                 object,
                 subject,
-                None,
+                creator,
                 Some(parent),
                 nt_security::ProcessorMode::KernelMode,
                 audit,

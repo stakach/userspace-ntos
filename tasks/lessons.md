@@ -1183,3 +1183,11 @@ diagnosis-free failure.
 - `resume_run_id` requires the source run's `head_sha` to equal the workflow head. After changing
   interaction or boot code, use `migrate_run_id` and its attempt instead; that route verifies
   ancestry, the source manifest and disk hashes, and rolls back a failed candidate.
+
+## A Green Desktop Gate Does Not Clear A New Access Check
+- KVM 51518912466 passed 8/8 on both boots while a new Event check stopped the Workstation
+  service: NETWORK SERVICE was refused `\Security\LSA_AUTHENTICATION_INITIALIZED` (#753). When a
+  check is added, compare the `[access-denied]` lines and service failures with the baseline run
+  and trace each new refusal to its creator before merging.
+- A new refusal can expose an object the kernel should have created. NT pre-creates that Event
+  with `SePublicDefaultSd`; here LSASS had been creating it with SYSTEM's default DACL.

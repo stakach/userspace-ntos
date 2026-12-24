@@ -4644,40 +4644,19 @@ impl ExecNtHandler {
             trace_setup_provision_phase(b"shell-com-end", 0);
     }
 
-    /// Seed the kernel-owned SRM synchronization object that ReactOS creates from ntoskrnl's
-    /// `SeRmInitPhase1`, plus the kernel SRM listen port. LSASS later opens/signals the event and
-    /// connects to `\SeRmCommandPort`; both lookups should be ordinary object-manager queries.
+    /// Publish the objects the security reference monitor creates before any process runs:
+    /// `SeRmInitPhase1`'s `\SeLsaInitEvent` and `\SeRmCommandPort`, and `SepInitializationPhase1`'s
+    /// permanent `\Security\LSA_AUTHENTICATION_INITIALIZED`, which any process may wait on.
     fn provision_kernel_srm_objects(&mut self) {
-        const SELSA_INIT_EVENT: &[u8] = b"\\selsainitevent";
         const STATUS_SUCCESS: u32 = 0;
 
-        match self.obj_resolve(SELSA_INIT_EVENT, 0) {
-            Some(index) if self.obj_ns[index].kind == OBJ_KIND_EVENT => {
-                if !self.events.contains(index as u64) {
-                    self.events
-                        .initialize(index as u64, EventKind::Notification, false);
-                }
-                print_str(b"[srm-init] found existing \\SeLsaInitEvent obj=");
-                print_u64(index as u64);
-                print_str(b"\n");
-            }
-            Some(_) => {
-                print_str(b"[srm-init] \\SeLsaInitEvent name collision with non-event object\n");
-            }
-            None => {
-                if let Ok(index) =
-                    self.create_system_named_object(OBJ_KIND_EVENT, SELSA_INIT_EVENT)
-                {
-                    self.events
-                        .initialize(index as u64, EventKind::Notification, false);
-                    print_str(b"[srm-init] provisioned \\SeLsaInitEvent obj=");
-                    print_u64(index as u64);
-                    print_str(b"\n");
-                } else {
-                    print_str(b"[srm-init] failed to provision \\SeLsaInitEvent\n");
-                }
-            }
-        }
+        self.provision_kernel_event(b"\\SeLsaInitEvent", false, None)
+            .expect("\\SeLsaInitEvent provisioning");
+        let public = nt_security::public_default_security_descriptor()
+            .expect("public default descriptor");
+        self.provision_kernel_event(
+            b"\\Security\\LSA_AUTHENTICATION_INITIALIZED", true, Some(&public))
+            .expect("LSA authentication Event provisioning");
 
         let name16: alloc::vec::Vec<u16> = "\\SeRmCommandPort".encode_utf16().collect();
         let status = match unsafe { lpc_client() } {

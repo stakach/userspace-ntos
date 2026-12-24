@@ -138,19 +138,31 @@ impl ExecNtHandler {
         Ok(NamedObject { index, access: desired_access, existed: false })
     }
 
-    /// Publish a named object the kernel creates for itself during initialization.
-    pub(super) fn create_system_named_object(
+    /// Publish a non-signaled notification Event the kernel creates during initialization, with
+    /// the `creator` descriptor it names for it, if any.
+    pub(super) fn provision_kernel_event(
         &mut self,
-        kind: u8,
         path: &[u8],
-    ) -> Result<usize, u32> {
-        let object = named_object_type(kind).ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+        permanent: bool,
+        creator: Option<&[u8]>,
+    ) -> Result<(), u32> {
+        if self.obj_resolve(path, 0).is_some() {
+            return Err(0xC000_0035); // STATUS_OBJECT_NAME_COLLISION
+        }
         let descriptor = {
             let _durable = allocator::enter_durable();
             let parent = self.named_object_parent_descriptor(0, path)?;
-            assign_system_named_object_security(object, &self.pm, &mut self.token_store, &parent)?
+            assign_system_named_object_security(NamedObjectType::Event, &self.pm,
+                &mut self.token_store, creator, &parent)?
         };
-        self.publish_named_object(path, 0, kind, false, descriptor)
+        let index = self.publish_named_object(path, 0, OBJ_KIND_EVENT, permanent, descriptor)?;
+        self.events.initialize(index as u64, EventKind::Notification, false);
+        print_str(b"[srm-init] provisioned ");
+        print_str(path);
+        print_str(b" obj=");
+        print_u64(index as u64);
+        print_str(b"\n");
+        Ok(())
     }
 
     /// The descriptor row is reserved before the name exists, so a named object is never visible

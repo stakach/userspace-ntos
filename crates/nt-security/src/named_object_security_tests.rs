@@ -99,3 +99,28 @@ fn a_system_created_event_grants_administrators_read_but_not_modify() {
         (0, EVENT_MODIFY_STATE)
     );
 }
+
+#[test]
+fn a_public_default_event_lets_every_user_wait_but_only_the_system_signal_it() {
+    // `SepInitializationPhase1` gives `\Security\LSA_AUTHENTICATION_INITIALIZED` SePublicDefaultSd:
+    // a service account waits on it before it registers with LSA, and LSASS sets it.
+    let system = AccessToken::system();
+    let public = crate::public_default_security_descriptor().unwrap();
+    let descriptor = assign_named_object_security(
+        Event,
+        &primary(&system),
+        Some(&public),
+        None,
+        ProcessorMode::KernelMode,
+        &mut SecurityAssignmentAudit::default(),
+    )
+    .unwrap();
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let user = AccessToken::user(1001);
+    assert_eq!(open(&user, &descriptor, SYNCHRONIZE, USER), (0, SYNCHRONIZE));
+    assert_eq!(open(&user, &descriptor, EVENT_MODIFY_STATE, USER), DENIED);
+    assert_eq!(
+        open(&system, &descriptor, EVENT_MODIFY_STATE, USER),
+        (0, EVENT_MODIFY_STATE)
+    );
+}
