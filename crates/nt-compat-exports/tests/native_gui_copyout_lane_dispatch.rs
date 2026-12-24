@@ -63,10 +63,7 @@ const RESUME: &str = include_str!("../../../components/ntos-executive/src/compon
 /// row fenced on a stale lane dispatch is named rather than silently quarantined.
 #[test]
 fn each_gui_copyout_retry_reports_its_outcome() {
-    let hook = &RESUME[RESUME
-        .find("if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_retry()")
-        .expect("retry hook")..];
-    let hook = &hook[..hook.find("\n    }\n").unwrap()];
+    let hook = body(RESUME, "unsafe fn drive_gui_copyout(");
     assert!(hook.contains("trace_gui_copyout_retry(origin, ticket.generation(), progressed);"));
     let trace = body(RESUME, "fn trace_gui_copyout_retry(");
     assert!(trace.contains("[gui-copyout-retry] origin="));

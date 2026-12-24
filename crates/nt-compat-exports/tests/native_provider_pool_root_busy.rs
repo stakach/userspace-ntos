@@ -48,7 +48,7 @@ fn root_packet_pin_retains_exact_work_when_a_suspended_component_holds_the_pool(
     let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../nt-hosted-runtime/src/hosted_pool_lock.rs");
     let fixture = format!(
-        "#[path = {:?}] mod shared_pool;\n#[path = {:?}] mod nt_hosted_runtime;\n{MOCKS}\n{}\n{CASE}",
+        "#[path = {:?}] mod shared_pool;\n#[path = {:?}] mod nt_hosted_runtime;\n{MOCKS}\n{POOL_HOST}\n{}\n{CASE}",
         shared_pool_path, lock_path, native_root_sources(),
     );
     let directory = std::env::temp_dir().join(format!(
@@ -83,6 +83,7 @@ fn root_packet_pin_retains_exact_work_when_a_suspended_component_holds_the_pool(
         String::from_utf8_lossy(&output.stderr));
 }
 
+const POOL_HOST: &str = include_str!("support/provider_pool_lock_host.rs");
 const MOCKS: &str = r#"
 use std::ptr::{read_volatile, write_volatile};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -91,26 +92,6 @@ static mut WIN32K_POOL_VADDR: u64 = 0;
 const WIN32K_POOL_FRAMES: u64 = 4;
 struct ProviderPoolMemory;
 fn current_stack_pointer() -> u64 { 0x1234_5678 }
-static ON_LANE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-fn on_provider_lane_stack() -> bool { ON_LANE.load(Ordering::Relaxed) }
-/// The physical lanes. A suspended lane refuses a dispatch; a runnable one releases its lock.
-mod win32k_glue {
-    use super::*;
-    pub static RUNNABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    pub unsafe fn hand_off_to_lane_stack(stack_pointer: u64) -> nt_hosted_runtime::HolderHandoff {
-        if !RUNNABLE.load(Ordering::Relaxed) {
-            return nt_hosted_runtime::HolderHandoff::NotRunnable;
-        }
-        let lock = &*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
-        nt_hosted_runtime::release_hosted_pool_lock(
-            lock, nt_hosted_runtime::HostedPoolLockHolder::Component { stack_pointer }).unwrap();
-        nt_hosted_runtime::HolderHandoff::Dispatched
-    }
-}
-mod driver_launch { pub mod hosted_pool_lock {
-    pub fn trace_root_busy(_: u64, _: crate::nt_hosted_runtime::RootPoolRefusal,
-        _: &'static std::panic::Location<'static>) {}
-} }
 fn provider_pool_contains(pointer: u64) -> bool {
     let base = unsafe { WIN32K_POOL_VADDR };
     pointer >= base + shared_pool::DATA_OFFSET + shared_pool::HEADER_SIZE
@@ -220,10 +201,10 @@ fn main() {
     drop(root_guard);
 
     // #732: a runnable holder gets its own dispatch, so root admits the pool in one call.
-    win32k_glue::RUNNABLE.store(true, Ordering::Relaxed);
+    HOLDER_RUNNABLE.store(true, Ordering::Relaxed);
     lock.store(exact_component, Ordering::Release);
     drop(unsafe { try_provider_pool_lock() }.expect("the runnable holder ran and released"));
-    win32k_glue::RUNNABLE.store(false, Ordering::Relaxed);
+    HOLDER_RUNNABLE.store(false, Ordering::Relaxed);
     assert_eq!(lock.load(Ordering::Acquire), 0);
 
     // The untyped acquisition names its side too: root could not resolve an anonymous word.

@@ -504,6 +504,27 @@ pub(crate) unsafe fn win32k_physical_lane_binding(
     (binding.executor_id == tcb).then_some(binding)
 }
 
+/// Give the one physical lane whose stack contains `stack_pointer` a single dispatch. The value
+/// is component-written, so it is only a key into root's own lane registry.
+pub(crate) unsafe fn hand_off_to_lane_stack(
+    stack_pointer: u64,
+) -> nt_hosted_runtime::HolderHandoff {
+    use nt_hosted_runtime::HolderHandoff;
+    let lanes = (&*core::ptr::addr_of!(WIN32K_PHYSICAL_LANES)).as_deref().unwrap_or_default();
+    let mut holders = lanes.iter().filter(|lane| {
+        stack_pointer.checked_sub(lane.stack_base)
+            .is_some_and(|offset| offset < lane.stack_frames * 0x1000)
+    }).map(|lane| lane.tcb);
+    let (Some(tcb), None) = (holders.next(), holders.next()) else {
+        return HolderHandoff::Unregistered;
+    };
+    if crate::driver_launch::handoff_exact_component_once(tcb) {
+        HolderHandoff::Dispatched
+    } else {
+        HolderHandoff::NotRunnable
+    }
+}
+
 pub(crate) unsafe fn win32k_physical_lane_for_channel(
     tcb: u64,
     endpoint: u64,

@@ -817,6 +817,7 @@ unsafe fn nested_gui_page_active(pending: &win32k_glue::PendingNestedRestoreDisp
 /// One outer turn advances at most one physical restore or receive-half entry. The frame phase
 /// is committed before each fallible effect; a later turn cannot replay an acknowledged restore
 /// or an already-entered receive. Terminal/wait transfer consumes only `ResultRetained`.
+#[inline(never)]
 pub(crate) unsafe fn run_one(
     ticket: NestedRestoreOwnerTicket,
 ) -> NestedRestorePassOutcome {
@@ -1780,6 +1781,7 @@ unsafe fn admit_genuine_wait(
 /// A receive half can refuse another nested parent restore. The new exact physical row already
 /// owns that refusal; transfer the same parked root Reply without preparing or committing a
 /// second park. The old frame is consumed only after the new row has been retained.
+#[inline(never)]
 pub(crate) unsafe fn transfer_nested_repark(
     ticket: NestedRestoreOwnerTicket,
 ) -> bool {

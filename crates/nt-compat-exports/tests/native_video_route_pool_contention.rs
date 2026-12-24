@@ -42,7 +42,7 @@ fn fixture_source() -> String {
     let hosted_lock = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../nt-hosted-runtime/src/hosted_pool_lock.rs");
     format!(
-        "#[path = {:?}] mod shared_pool;\n#[path = {:?}] mod nt_hosted_runtime;\n{MOCKS}\n{memory}\n{lock}\n{types}\n{validation}\n{pool_effects}\n{rows}\n{prepare}\n{retire_inner}\n{metadata_types}\n{metadata_retire}\n{CASE}",
+        "#[path = {:?}] mod shared_pool;\n#[path = {:?}] mod nt_hosted_runtime;\n{MOCKS}\n{POOL_HOST}\n{memory}\n{lock}\n{types}\n{validation}\n{pool_effects}\n{rows}\n{prepare}\n{retire_inner}\n{metadata_types}\n{metadata_retire}\n{CASE}",
         shared_pool, hosted_lock,
     )
 }
@@ -134,6 +134,7 @@ fn unpublished_video_metadata_has_a_checked_exact_retirement_owner() {
         "a projection retry must verify its physical allocation receipt");
 }
 
+const POOL_HOST: &str = include_str!("support/provider_pool_lock_host.rs");
 const MOCKS: &str = r#"
 use std::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 use std::sync::atomic::{AtomicU64, Ordering};
