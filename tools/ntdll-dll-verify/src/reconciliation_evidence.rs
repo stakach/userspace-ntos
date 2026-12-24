@@ -710,6 +710,15 @@ mod tests {
         assert!(!has_test(text, "helper"));
     }
 
+    /// The repository, but with an executive that refuses `name`.
+    fn refusing_executive(name: &str) -> SourceTree {
+        let mut tree = SourceTree::repository();
+        let handler = tree.root.join(EXECUTIVE_HANDLER);
+        let arm = format!("NativeService::{name} => {EXECUTIVE_NOT_IMPLEMENTED},\n");
+        tree.files.insert(handler, Some(arm));
+        tree
+    }
+
     #[test]
     fn implemented_claims_need_a_running_test() {
         let mut tree = SourceTree::repository();
@@ -742,7 +751,9 @@ mod tests {
         let audit = "test:crates/nt-syscall/src/tests.rs::wide_audit_services_reject_short_vectors_without_truncating_argument_seventeen";
         let stubbed = format!("service:NtAccessCheckByTypeAndAuditAlarm;{audit}");
         let name = "NtAccessCheckByTypeAndAuditAlarm";
-        assert!(check(&mut tree, name, Claim::Implemented, &stubbed, None).is_err());
+        assert!(check(&mut tree, name, Claim::Implemented, &stubbed, None).is_ok());
+        let mut refusing = refusing_executive(name);
+        assert!(check(&mut refusing, name, Claim::Implemented, &stubbed, None).is_err());
         let nls = "test:crates/nt-ntdll/src/nls.rs::maps_installed_locale_bytes_into_independent_views_and_closes_handles";
         let user_mode = format!("trap-override:nt_initialize_nls_files;{nls}");
         assert!(check(
@@ -833,14 +844,16 @@ mod tests {
         // secure_conversion! generates real behaviour, not a stub.
         assert!(check(&mut tree, "_itoa_s", unsupported, "stub-macro:x", None).is_err());
         let audit = "NtAccessCheckByTypeAndAuditAlarm";
+        let refused = "executive-not-implemented:x";
         assert!(check(
-            &mut tree,
+            &mut refusing_executive(audit),
             audit,
             unsupported,
-            "executive-not-implemented:x",
+            refused,
             None
         )
         .is_ok());
+        assert!(check(&mut tree, audit, unsupported, refused, None).is_err());
         assert!(check(
             &mut tree,
             "NtQueryTimer",

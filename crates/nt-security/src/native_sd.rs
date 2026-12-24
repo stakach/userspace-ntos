@@ -137,6 +137,8 @@ const INHERIT_ONLY_ACE: u8 = 0x08;
 const ACCESS_ALLOWED_ACE_TYPE: u8 = 0x00;
 const ACCESS_DENIED_ACE_TYPE: u8 = 0x01;
 const SYSTEM_AUDIT_ACE_TYPE: u8 = 0x02;
+const SUCCESSFUL_ACCESS_ACE_FLAG: u8 = 0x40;
+const FAILED_ACCESS_ACE_FLAG: u8 = 0x80;
 const ACCESS_ALLOWED_OBJECT_ACE_TYPE: u8 = 0x05;
 const ACCESS_DENIED_OBJECT_ACE_TYPE: u8 = 0x06;
 const SYSTEM_MANDATORY_LABEL_ACE_TYPE: u8 = 0x11;
@@ -752,7 +754,14 @@ fn semantic_ace(
     match ace_type {
         ACCESS_ALLOWED_ACE_TYPE => Ok(Some((AceType::AccessAllowed, offset + 8, None))),
         ACCESS_DENIED_ACE_TYPE => Ok(Some((AceType::AccessDenied, offset + 8, None))),
-        SYSTEM_AUDIT_ACE_TYPE => Ok(Some((AceType::SystemAudit, offset + 8, None))),
+        SYSTEM_AUDIT_ACE_TYPE => {
+            let flags = bytes[offset + 1];
+            let audit = AceType::SystemAudit {
+                successes: flags & SUCCESSFUL_ACCESS_ACE_FLAG != 0,
+                failures: flags & FAILED_ACCESS_ACE_FLAG != 0,
+            };
+            Ok(Some((audit, offset + 8, None)))
+        }
         ACCESS_ALLOWED_OBJECT_ACE_TYPE | ACCESS_DENIED_OBJECT_ACE_TYPE => {
             let flags = read_u32(bytes, offset + 8);
             let guid_bytes = usize::from(flags & ACE_OBJECT_TYPE_PRESENT != 0) * 16
