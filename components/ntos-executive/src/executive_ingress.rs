@@ -15,9 +15,19 @@ pub(crate) const ROOT_THREAD_CAP: u64 = 1;
 pub(crate) enum ReceiveScope {
     Isolated,
     OrdinaryExecutor,
+    /// An executor receive that holds a parked turn or a pending child.
+    HeldExecutor,
     FileEntryZwWait(u64),
     QueuedZwWait(u64),
     QueuedFileEntryZwWait { claim: u64, file: u64, queued: Option<u64> },
+}
+
+impl ReceiveScope {
+    /// Whether this receive's caller restores a Receive parent that waited for the page
+    /// (#727). The others are nested in a restore or own a receipt they must consume first.
+    fn restores_waiting_parent(self) -> bool {
+        matches!(self, Self::OrdinaryExecutor | Self::HeldExecutor)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -425,6 +435,19 @@ pub(crate) unsafe fn receive_waiting(
                 return ReceiveOutcome::RetainedFailure(ReceiveRetention::Boundary(refusal));
             }
         }
+        if scope.restores_waiting_parent() {
+            match runtime::take_waiting_boundary() {
+                Ok(Some(boundary)) => return ReceiveOutcome::OuterBoundary(boundary),
+                // Only a refusal can be an error here: a busy page leaves the parent waiting.
+                Ok(None) | Err(runtime::OuterBoundaryError::PageBusy(_)
+                    | runtime::OuterBoundaryError::Deferred(_)) => {}
+                Err(runtime::OuterBoundaryError::Refused(refusal)) => {
+                    trace_boundary_refusal(
+                        "[ingress-receive-error] waiting parent retained", refusal);
+                    return ReceiveOutcome::RetainedFailure(ReceiveRetention::Boundary(refusal));
+                }
+            }
+        }
         if matches!(scope, ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)
                 | ReceiveScope::QueuedFileEntryZwWait { .. }) {
             // A selected Receive child carries independent exact root custody.
@@ -659,7 +682,10 @@ unsafe fn receive_after_reply(reply_cptr: u64, delivered: bool, blocking: bool, 
             let retry_scope = match scope {
                 ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)
                 | ReceiveScope::QueuedFileEntryZwWait { .. } => scope,
-                _ => ReceiveScope::Isolated,
+                // Still an executor receive, but not one that may contain an autonomous exit.
+                ReceiveScope::OrdinaryExecutor | ReceiveScope::HeldExecutor =>
+                    ReceiveScope::HeldExecutor,
+                ReceiveScope::Isolated => ReceiveScope::Isolated,
             };
             return receive_waiting(0, blocking, retry_scope);
         }

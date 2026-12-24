@@ -42,6 +42,10 @@ fn selected_receive_does_not_consume_a_parked_child_below_an_active_page_holder(
         function(HOSTED, "pub(crate) enum OuterBoundaryError {"),
         function(HOSTED, "impl OuterBoundaryError {"),
         function(HOSTED, "pub(crate) unsafe fn take_outer_boundary("),
+        function(HOSTED, "unsafe fn take_settlement_boundary("),
+        function(HOSTED, "pub(crate) unsafe fn take_waiting_boundary("),
+        function(HOSTED, "fn selected(row: &HostedCall)"),
+        function(HOSTED, "pub(crate) unsafe fn receive_child_pending()"),
     ].join("\n");
     let fixture = format!("{}\n{CASES}", SUPPORT
         .replace("/* NATIVE_BOUNDARY */", &boundary)
@@ -238,6 +242,27 @@ mod hosted {
             })];
         }
     }
+    /// Add a finished child whose parent already waits for the page, before the selected one.
+    pub fn add_waiting(select_other: bool) {
+        unsafe {
+            let calls = &mut *core::ptr::addr_of_mut!(CALLS);
+            let receive = calls[0].as_mut().unwrap().receive_settlement.as_mut().unwrap();
+            receive.state.selected_mut().unwrap().wait_for_page();
+            if select_other {
+                calls.push(Some(HostedCall {
+                    receive_settlement: Some(ReceiveSettlement {
+                        state: nt_user_host::receive_settlement_state::ReceiveSettlementState::new(),
+                        parent: None, barrier: nested::Barrier { reply: 1, admission: 1 },
+                    }), completion: None,
+                }));
+            }
+        }
+    }
+    pub fn waiting() -> bool {
+        unsafe { (&*core::ptr::addr_of!(CALLS))[0].as_ref().is_some_and(|row|
+            row.receive_settlement.as_ref().is_some_and(|receive|
+                receive.state.is_waiting() && receive.parent.is_some())) }
+    }
     pub fn retained() -> bool {
         unsafe { (&*core::ptr::addr_of!(CALLS))[0].as_ref().is_some_and(|row|
             row.receive_settlement.as_ref().is_some_and(|receive|
@@ -317,6 +342,45 @@ fn no_effect_settlement_refusal_returns_claim_and_keeps_child() {
     SETTLEMENT_REFUSED.store(false, Ordering::SeqCst);
     assert!(unsafe { hosted::take_outer_boundary() }.unwrap().is_some(),
         "the retained child can transfer once after the refusal clears");
+}
+
+#[test]
+fn a_waiting_parent_leaves_the_loop_and_restores_once_when_the_page_clears() {
+    hosted::reset();
+    hosted::add_waiting(false);
+    PAGE_HELD_BY_OTHER.store(true, Ordering::SeqCst);
+    assert!(!unsafe { hosted::receive_child_pending() }, "other work runs");
+    assert!(unsafe { hosted::take_outer_boundary() }.unwrap().is_none());
+    for _ in 0..3 {
+        assert!(unsafe { hosted::take_waiting_boundary() }.unwrap().is_none(), "the page is busy");
+        assert!(hosted::waiting(), "a busy page changes nothing");
+    }
+    CALLBACK_REFUSED.store(true, Ordering::SeqCst);
+    PAGE_HELD_BY_OTHER.store(false, Ordering::SeqCst);
+    assert!(unsafe { hosted::take_waiting_boundary() }.unwrap().is_none(), "no storage yet");
+    CALLBACK_REFUSED.store(false, Ordering::SeqCst);
+    let boundary = unsafe { hosted::take_waiting_boundary() }.unwrap().expect("the page is free");
+    assert_eq!(boundary.key, ReceivePageProgressKey { parent: 93, child: 77 });
+    assert_eq!(boundary.parent.unwrap().reply, 79905);
+    assert_eq!(PARENT_TRANSFER_EFFECTS.load(Ordering::SeqCst), 1);
+    assert!(unsafe { hosted::take_waiting_boundary() }.unwrap().is_none(), "only once");
+}
+
+#[test]
+fn a_waiting_parent_never_overtakes_a_selected_child() {
+    hosted::reset();
+    hosted::add_waiting(true);
+    assert!(unsafe { hosted::take_waiting_boundary() }.unwrap().is_none());
+    assert!(hosted::waiting() && !CLAIM_ACTIVE.load(Ordering::SeqCst));
+}
+
+#[test]
+fn a_waiting_parents_real_refusal_is_reported() {
+    hosted::reset();
+    hosted::add_waiting(false);
+    SETTLEMENT_REFUSED.store(true, Ordering::SeqCst);
+    assert!(matches!(unsafe { hosted::take_waiting_boundary() },
+        Err(hosted::OuterBoundaryError::Refused(refusal)) if refusal.check == Check::Consume));
 }
 
 #[test]

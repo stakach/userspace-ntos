@@ -172,7 +172,8 @@ pub(super) unsafe fn drive_root_autonomous_continuation(lp: &mut LoopState<'_>) 
 
 /// One exact holder pass, then retry the selected Receive only on a changed page/lane receipt.
 /// A finite per-child budget prevents repeated immediate rearms from starving the retained
-/// parent forever. Refusal keeps every child and parent owner in place.
+/// parent forever. When the holder cannot finish here, the parent waits outside the loop so
+/// that ordinary work can run (#727 7e). Refusal keeps every child and parent owner in place.
 pub(super) unsafe fn page_busy_turn(
     ingress: &mut Ingress,
     handler: &mut ExecNtHandler,
@@ -250,6 +251,13 @@ pub(super) unsafe fn page_busy_turn(
     print_str(b"\n");
     if let Some(pass) = pass.as_ref() {
         crate::component_resume::trace_receive_page_holder_final(pass);
+    }
+    if crate::spawn_hosts::shared_ingress::owner::runtime::let_receive_parent_wait(blocker).is_ok() {
+        print_str(b"[receive-page-busy] parent waits for the page outside the loop\n");
+        ingress.receive_page_progress.clear();
+        ingress.receive_page_holder_ingress.clear();
+        ingress.pending_page_busy = None;
+        return Turn::Rescan;
     }
     // Retry and PageClear returned above, so the decision is one of the two terminal ones.
     let decision = if matches!(decision, Decision::BudgetExhausted) {
@@ -476,7 +484,7 @@ unsafe fn prepare_receive(
         // storage/page-in shot or an IRQ wakes the exact continuation.
         return ControlFlow::Continue((true, ReceiveScope::Isolated));
     }
-    let mut scope = ReceiveScope::Isolated;
+    let mut scope = ReceiveScope::HeldExecutor;
     let add_device = parked_turn_snapshot().add_device_exclusive;
     let queued_fence = if add_device || !parked_turn_snapshot().queued_callback_exclusive {
         QueuedFenceReceive::Ordinary
@@ -515,7 +523,7 @@ unsafe fn prepare_receive(
             scope = ReceiveScope::OrdinaryExecutor;
         }
     }
-    if scope == ReceiveScope::Isolated && !add_device {
+    if scope == ReceiveScope::HeldExecutor && !add_device {
         match ingress.parked_turns.queued_zw_wait_receive_scope() {
             Ok(Some(selected)) => scope = selected,
             Ok(None) => {}

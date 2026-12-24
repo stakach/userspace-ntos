@@ -46,6 +46,7 @@ thread_local! {
     pub static HELD_ZW_OWNER: Cell<bool> = const { Cell::new(false) };
     pub static READY_ZW_TOKEN: Cell<Option<u64>> = const { Cell::new(None) };
     pub static NEXT_ZW_CALL: Cell<Option<u64>> = const { Cell::new(None) };
+    pub static WAITING_PARENT: Cell<bool> = const { Cell::new(false) };
     pub static EXPECTED_ZW_SCOPE: Cell<Option<ReceiveScope>> = const { Cell::new(None) };
     pub static PARENTLESS_AUTONOMOUS_PENDING: Cell<bool> = const { Cell::new(false) };
     /// Whether the child's ACK was sent and acknowledged (C1): such a child is not quarantined.
@@ -77,7 +78,7 @@ impl Gate {
 pub static mut HANDOFF_GATE: Gate = Gate;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim: u64, file:u64, queued:Option<u64> } }
+pub enum ReceiveScope { Isolated, OrdinaryExecutor, HeldExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim: u64, file:u64, queued:Option<u64> } }
 pub enum AutonomousServiceProgress { Idle, Progressed, RootContained, RootRetained(u64) }
 pub fn ordinary_autonomous_retirement_scope() -> bool { false }
 
@@ -161,6 +162,10 @@ pub mod runtime {
     /// The child was not acknowledged, so it offers no outer boundary.
     pub unsafe fn take_outer_boundary()
         -> Result<Option<ReceiveSettlementBoundary>, OuterBoundaryError> { Ok(None) }
+    pub unsafe fn take_waiting_boundary()
+        -> Result<Option<ReceiveSettlementBoundary>, OuterBoundaryError> {
+        Ok(WAITING_PARENT.with(|waiting| waiting.replace(false)).then_some(ReceiveSettlementBoundary))
+    }
     pub unsafe fn owns_hosted_reply(reply: u64) -> bool { reply == CHILD_REPLY }
     pub unsafe fn release_hosted_reply(_: u64) -> Result<(), ()> { Err(()) }
     /// Only the bound child may be delivered while it is pending, and it already was.
@@ -310,6 +315,30 @@ fn with_no_pending_child_the_root_receives_again() {
     assert_eq!(QUARANTINED_AT_SLOT.with(Cell::get), None);
 }
 
+/// #727 7e: an executor receive hands over a parent that waited for the page before it blocks,
+/// also after a refused Reply. Every other receive leaves that parent waiting.
+#[test]
+fn only_an_executor_receive_hands_over_a_waiting_parent() {
+    for (scope, handed_over) in [
+        (ReceiveScope::OrdinaryExecutor, true),
+        (ReceiveScope::HeldExecutor, true),
+        (ReceiveScope::Isolated, false),
+    ] {
+        for refused_reply in [false, true] {
+            CHILD_PENDING.with(|pending| pending.set(false));
+            WAITING_PARENT.with(|waiting| waiting.set(true));
+            REPLY_MAIN_SLOT.store(if refused_reply { CHILD_REPLY } else { 0 }, Ordering::Relaxed);
+            let outcome = unsafe {
+                if refused_reply { receive_after_reply(CHILD_REPLY, false, true, scope) }
+                else { receive_waiting(0, true, scope) }
+            };
+            assert_eq!(matches!(outcome, ReceiveOutcome::OuterBoundary(_)), handed_over, "{scope:?}");
+            assert_eq!(WAITING_PARENT.with(Cell::get), !handed_over, "{scope:?}");
+        }
+    }
+    WAITING_PARENT.with(|waiting| waiting.set(false));
+}
+
 fn held_zw(scope:ReceiveScope, ready:Option<u64>, arrival:Option<u64>){
     CHILD_PENDING.with(|v|v.set(false));
     PARENTLESS_AUTONOMOUS_PENDING.with(|v|v.set(false));
@@ -456,7 +485,8 @@ fn parentless_unowned_autonomous_row_excludes_root_receive() {
 
 #[test]
 fn a_refused_receive_child_ack_is_contained() {
-    let functions = format!("{}\n{}",
+    let functions = format!("{}\n{}\n{}",
+        item(INGRESS, "impl ReceiveScope {"),
         item(INGRESS, "pub(crate) unsafe fn receive_waiting("),
         item(INGRESS, "unsafe fn receive_after_reply("));
     let functions = functions.replace("crate::", "crate::crate_paths::");
@@ -482,7 +512,7 @@ fn a_refused_receive_child_ack_is_contained() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "receive after a refused child ACK:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 16 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 17 passed"), "every case ran:\n{stdout}");
 }
 
 #[test]

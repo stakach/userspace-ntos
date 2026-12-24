@@ -35,7 +35,9 @@ fn uncertain_root_reply_quarantines_exact_owner_before_fresh_receive() {
     let refusal = after_reply.split_once("if !delivered {")
         .expect("refused Reply is handled before receiving").1;
     let fresh_receive = refusal.find("return receive_waiting(0, blocking, retry_scope)").expect("fresh Reply slot");
-    assert!(refusal[..fresh_receive].contains("_ => ReceiveScope::Isolated"));
+    // An executor receive stays one (#727 7e), but may no longer contain an autonomous exit.
+    assert!(refusal[..fresh_receive].contains("ReceiveScope::Isolated => ReceiveScope::Isolated"));
+    assert!(!refusal[..fresh_receive].contains("=> ReceiveScope::OrdinaryExecutor"));
     assert!(refusal[..fresh_receive].contains("ReceiveScope::FileEntryZwWait(_) | ReceiveScope::QueuedZwWait(_)"));
     assert!(refusal[..fresh_receive].contains("ReceiveScope::QueuedFileEntryZwWait { .. } => scope"));
     for guard in ["runtime::owns_hosted_reply(reply_cptr)",
