@@ -201,6 +201,11 @@ pub enum SystemHiveMutation<'a> {
     DeleteKey {
         path: &'a str,
     },
+    /// Give the key at `path` the new last component `name`.
+    RenameKey {
+        path: &'a str,
+        name: &'a str,
+    },
     SetKeyClass {
         path: &'a str,
         class_name: Option<&'a str>,
@@ -1299,6 +1304,15 @@ fn encode_hive_mutation_journal(mutations: &[SystemHiveMutation<'_>]) -> Result<
                 0,
                 path,
                 "",
+                &[],
+            )?,
+            SystemHiveMutation::RenameKey { path, name } => append_hive_mutation_record(
+                &mut journal,
+                hive_mutation_kind::RENAME_KEY,
+                0,
+                0,
+                path,
+                name,
                 &[],
             )?,
             SystemHiveMutation::SetKeyClass { path, class_name } => {

@@ -364,6 +364,19 @@ fn apply_system_hive_mutation(
                 Err(nt_hive_core::DeleteKeyError::RetainedPublication) => Err(STATUS_DEVICE_BUSY),
             }
         }
+        HiveMutation::RenameKey { path, name } => {
+            let key = transaction
+                .open_key(&relative(&path)?)
+                .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            transaction.rename_key(key, name).map_err(|error| match error {
+                nt_hive_core::RenameKeyError::NotFound => STATUS_OBJECT_NAME_NOT_FOUND,
+                nt_hive_core::RenameKeyError::InvalidName => STATUS_INVALID_PARAMETER,
+                nt_hive_core::RenameKeyError::CannotRename => STATUS_CANNOT_DELETE,
+                nt_hive_core::RenameKeyError::KeyMustBeDurable => STATUS_INVALID_PARAMETER,
+                nt_hive_core::RenameKeyError::InsufficientResources => STATUS_INSUFFICIENT_RESOURCES,
+                nt_hive_core::RenameKeyError::RetainedPublication => STATUS_DEVICE_BUSY,
+            })
+        }
         HiveMutation::SetKeyClass { path, class_name } => {
             let key = transaction
                 .open_key(&relative(&path)?)
@@ -433,6 +446,37 @@ fn semantic_system_registry_path(
     Ok(Some((semantic, affects_enum)))
 }
 
+/// Whether `mutations` can only be mirrored by importing the hive again: the selected control set
+/// changed, or a rename moved a key into or out of the subtrees the mirror holds.
+fn mirror_needs_import(
+    previous: &CurrentControlSet,
+    current: &CurrentControlSet,
+    mutations: &[HiveMutation],
+) -> Result<bool, i32> {
+    if previous != current {
+        return Ok(true);
+    }
+    for mutation in mutations {
+        let HiveMutation::RenameKey { path, name } = mutation else { continue };
+        let old = system_hive_relative_path(path, current).ok_or(STATUS_INVALID_PARAMETER)?;
+        let parent = old.trim_matches('\\').rsplit_once('\\').map_or("", |(parent, _)| parent);
+        // Control itself is not mirrored, but some of its subkeys are.
+        let holds_mirrored = |name: &str| {
+            parent.eq_ignore_ascii_case(current.as_str()) && name.eq_ignore_ascii_case("Control")
+        };
+        let new = alloc::format!(r"{SYSTEM_HIVE_PATH}\{parent}\{name}");
+        let old_name = old.rsplit('\\').next().unwrap_or("");
+        if holds_mirrored(old_name)
+            || holds_mirrored(name)
+            || semantic_system_registry_path(path, current)?.is_some()
+                != semantic_system_registry_path(&new, current)?.is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn project_system_hive_mutations(
     registry: &mut RegistryTransaction<'_>,
     current_control_set: &CurrentControlSet,
@@ -450,6 +494,7 @@ fn project_system_hive_mutations(
             | HiveMutation::SetValue { path, .. }
             | HiveMutation::DeleteValue { path, .. }
             | HiveMutation::DeleteKey { path }
+            | HiveMutation::RenameKey { path, .. }
             | HiveMutation::SetKeyClass { path, .. }
             | HiveMutation::SetKeySecurity { path, .. } => path,
             HiveMutation::PublishDeviceAction { .. } => continue,
@@ -491,6 +536,12 @@ fn project_system_hive_mutations(
             HiveMutation::DeleteKey { .. } => {
                 let key = registry.open_key(&path).ok_or(STATUS_REGISTRY_CORRUPT)?;
                 if !registry.delete_key(key, false) {
+                    return Err(STATUS_REGISTRY_CORRUPT);
+                }
+            }
+            HiveMutation::RenameKey { name, .. } => {
+                let key = registry.open_key(&path).ok_or(STATUS_REGISTRY_CORRUPT)?;
+                if !registry.rename_key(key, name) {
                     return Err(STATUS_REGISTRY_CORRUPT);
                 }
             }
@@ -2156,6 +2207,7 @@ impl CmServer {
             | HiveMutation::SetValue { path, .. }
             | HiveMutation::DeleteValue { path, .. }
             | HiveMutation::DeleteKey { path }
+            | HiveMutation::RenameKey { path, .. }
             | HiveMutation::SetKeyClass { path, .. }
             | HiveMutation::SetKeySecurity { path, .. } => path,
             HiveMutation::PublishDeviceAction { .. } => return Err(STATUS_INVALID_PARAMETER),
@@ -2197,6 +2249,7 @@ impl CmServer {
                 name,
             },
             HiveMutation::DeleteKey { .. } => HiveLogOp::DeleteKey { path: &relative },
+            HiveMutation::RenameKey { name, .. } => HiveLogOp::RenameKey { path: &relative, name },
             HiveMutation::SetKeyClass { class_name, .. } => HiveLogOp::SetKeyClass {
                 path: &relative,
                 class_name: class_name.as_deref(),
@@ -2236,7 +2289,7 @@ impl CmServer {
             .current_control_set()
             .map_err(|_| STATUS_REGISTRY_CORRUPT)?;
 
-        if previous_control_set == current_control_set {
+        if !mirror_needs_import(&previous_control_set, &current_control_set, &normalized)? {
             let mut registry = cm.registry_mut().begin_transaction();
             let _ = project_system_hive_mutations(&mut registry, &current_control_set, &normalized)?;
         } else {
@@ -2275,7 +2328,8 @@ impl CmServer {
             .and_then(|len| u32::try_from(len).map_err(|_| STATUS_INSUFFICIENT_RESOURCES))?;
 
         let actions = device_action_intents(mutations)?;
-        let mut topology = if previous_control_set != current_control_set || !actions.is_empty() {
+        let import = mirror_needs_import(&previous_control_set, &current_control_set, mutations)?;
+        let mut topology = if import || !actions.is_empty() {
             Some(config_manager_from_system_hive(
                 transaction.hive(),
                 &current_control_set,
@@ -2283,7 +2337,7 @@ impl CmServer {
         } else {
             None
         };
-        let mut registry = (previous_control_set == current_control_set)
+        let mut registry = (!import)
             .then(|| self.cm.registry_mut().begin_transaction());
         let enum_changed = if let Some(registry) = registry.as_mut() {
             project_system_hive_mutations(registry, &current_control_set, mutations)?
@@ -2304,7 +2358,7 @@ impl CmServer {
             registry.commit();
         }
         drop(registry);
-        if previous_control_set != current_control_set {
+        if import {
             self.cm = topology.unwrap();
         }
         if enum_changed {

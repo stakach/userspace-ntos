@@ -741,6 +741,28 @@ impl Registry {
     }
 }
 
+impl Registry {
+    /// `ZwRenameKey` — give `key` a new name under the same parent. Fails when the key has no
+    /// parent or the parent already has a subkey of that name, the key itself included.
+    pub fn rename_key(&mut self, key: RegistryKeyId, name: &str) -> bool {
+        let Some(parent) = self.record(key).and_then(|record| record.parent) else {
+            return false;
+        };
+        if self.open_subkey(parent, name).is_some() {
+            return false;
+        }
+        let Some(entry) = self
+            .record_mut(parent)
+            .and_then(|parent| parent.subkeys.iter_mut().find(|(_, id)| *id == key))
+        else {
+            return false;
+        };
+        entry.0 = fold(name);
+        self.record_mut(key).expect("the key was just read").name = String::from(name);
+        true
+    }
+}
+
 /// A bounded undo transaction over a [`Registry`].
 ///
 /// Read-only registry methods are available through [`Deref`]. Mutations must use the methods on
@@ -871,6 +893,15 @@ impl<'a> RegistryTransaction<'a> {
         }
         self.snapshot_key(key);
         self.registry.delete_value(key, name)
+    }
+
+    /// `ZwRenameKey` — see [`Registry::rename_key`].
+    pub fn rename_key(&mut self, key: RegistryKeyId, name: &str) -> bool {
+        if let Some(parent) = self.registry.record(key).and_then(|record| record.parent) {
+            self.snapshot_key(parent);
+        }
+        self.snapshot_key(key);
+        self.registry.rename_key(key, name)
     }
 
     /// `ZwDeleteKey` — delete a key, optionally including its descendants.

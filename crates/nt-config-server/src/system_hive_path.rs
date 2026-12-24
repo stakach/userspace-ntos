@@ -68,6 +68,7 @@ impl MountedSystemHive {
                 | HiveMutation::SetValue { path, .. }
                 | HiveMutation::DeleteValue { path, .. }
                 | HiveMutation::DeleteKey { path }
+                | HiveMutation::RenameKey { path, .. }
                 | HiveMutation::SetKeyClass { path, .. }
                 | HiveMutation::SetKeySecurity { path, .. } => path,
                 HiveMutation::PublishDeviceAction { .. } => continue,

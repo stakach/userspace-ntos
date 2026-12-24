@@ -44,6 +44,10 @@ pub(crate) enum HiveMutation {
     DeleteKey {
         path: String,
     },
+    RenameKey {
+        path: String,
+        name: String,
+    },
     SetKeyClass {
         path: String,
         class_name: Option<String>,
@@ -313,6 +317,11 @@ pub(crate) fn decode_mutation_journal(bytes: &[u8]) -> Option<Vec<HiveMutation>>
                     && data.is_empty() =>
             {
                 HiveMutation::DeleteKey { path }
+            }
+            hive_mutation_kind::RENAME_KEY
+                if header.flags == 0 && header.value_type == 0 && data.is_empty() =>
+            {
+                HiveMutation::RenameKey { path, name }
             }
             hive_mutation_kind::SET_KEY_CLASS
                 if header.flags & !hive_mutation_flags::CLASS_PRESENT == 0
