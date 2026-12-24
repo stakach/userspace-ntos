@@ -27701,6 +27701,8 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtAllocateUuids, 0x408),
             (NativeService::NtRemoveIoCompletionEx, 0x309),
             (NativeService::NtCompareObjects, 0x301),
+            (NativeService::NtGetNextProcess, 0x449),
+            (NativeService::NtGetNextThread, 0x44a),
             (NativeService::NtSetTimerResolution, 254),
             (NativeService::NtQueryTimerResolution, 0x477),
             (NativeService::NtPowerInformation, 139),
