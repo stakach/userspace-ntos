@@ -306,6 +306,18 @@ pub fn authorize_named_object_open(
     })
 }
 
+/// A connect to a named port with stored `descriptor`: the port is referenced for `PORT_CONNECT`.
+pub fn authorize_port_connect(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    descriptor: &[u8],
+) -> Result<AccessCheckResult, u32> {
+    authorize_open(pm, tokens, caller, |subject, mode| {
+        nt_security::authorize_port_connect(subject, descriptor, mode)
+    })
+}
+
 /// `ObDuplicateObject`'s re-check of a widened duplicate, as the calling thread's subject. The
 /// subject capture is always released.
 pub fn authorize_duplicate_object_widening<D: AsRef<[u8]>>(

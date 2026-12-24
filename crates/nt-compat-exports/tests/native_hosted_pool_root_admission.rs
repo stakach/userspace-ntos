@@ -103,17 +103,17 @@ fn root_never_yield_spins_on_a_component_pool_lock() {
     assert!(!admission.calls.iter().any(|name| name == "yield_now"),
         "a yield cannot run a component holder below root's priority");
     assert_eq!(admission.calls.iter()
-        .filter(|name| name.as_str() == "try_acquire_hosted_pool_lock").count(), 1,
-        "one tagged attempt distinguishes acquired from busy");
+        .filter(|name| name.as_str() == "admit_root_pool_lock").count(), 1,
+        "the shared bounded admission distinguishes acquired from busy");
+    assert!(admission.calls.iter().any(|name| name == "hand_off_to_pool_holder"));
 
-    // Contention is resolved only by giving the exact registered holder its own dispatch, a
-    // bounded number of times; the kernel refuses a holder that cannot run.
+    // Contention is resolved only by giving the exact registered holder its own dispatch; the
+    // kernel refuses a holder that cannot run. nt-hosted-runtime bounds the rounds.
     let handoff = functions.0.iter()
         .find(|(file, name, _)| file == "hosted_pool_lock.rs" && name == "hand_off_to_pool_holder")
         .map(|(_, _, effects)| effects)
         .expect("exact holder handoff");
-    assert_eq!(handoff.loops, 1, "one bounded handoff loop");
-    assert!(handoff.paths.iter().any(|path| path == "HOLDER_HANDOFF_ROUNDS"));
+    assert_eq!(handoff.loops, 0, "one dispatch per round");
     assert!(handoff.calls.iter().any(|name| name == "handoff_exact_component_once"));
     assert!(!handoff.calls.iter().any(|name| name == "yield_now"));
 

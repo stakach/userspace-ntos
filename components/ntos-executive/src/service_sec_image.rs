@@ -3355,6 +3355,7 @@ pub(crate) unsafe fn reply_retained_initial_creation(reply_cap: u64, status: u32
 
 /// Settle one ordinary GUI copyout without waking the original syscall on pool contention.
 /// The GUI owner retains the root Reply until a real terminal or later wait accepts it.
+#[inline(never)]
 unsafe fn run_ordinary_gui_copyout(
     ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
     handler: *mut ExecNtHandler,
@@ -16204,7 +16205,8 @@ unsafe fn running_lane_gate(
                 if let Some(current) = current.as_ref() {
                     let parked = parked_turn_snapshot();
                     if !parked.add_device_exclusive && !parked.queued_callback_exclusive
-                        && component_resume::redrive_exact_running_root_maintenance(handler, current)
+                        && (component_resume::redrive_exact_running_root_maintenance(handler, current)
+                            || component_resume::redrive_exact_running_gui_copyout(handler, current))
                     {
                         // This owner holds the next receive. The gate itself checks that
                         // the attempted continuation actually receives or stops the lane.

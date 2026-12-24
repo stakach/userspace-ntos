@@ -1,5 +1,6 @@
 use core::sync::atomic::{AtomicU64, Ordering};
 use nt_hosted_runtime::{
+    admit_root_pool_lock, HolderHandoff, RootPoolRefusalReason, ROOT_POOL_HANDOFF_ROUNDS,
     release_hosted_pool_lock, try_acquire_hosted_pool_lock, HostedPoolLockHolder,
     HOSTED_POOL_LOCK_FREE,
 };
@@ -83,4 +84,74 @@ fn a_release_only_clears_the_releasers_own_hold() {
     assert_eq!(HostedPoolLockHolder::decode(lock.load(Ordering::Relaxed)), Some(component));
     release_hosted_pool_lock(&lock, component).unwrap();
     assert_eq!(release_hosted_pool_lock(&lock, component), Err(None));
+}
+
+const HOLDER: HostedPoolLockHolder = HostedPoolLockHolder::Component { stack_pointer: HOLDER_STACK };
+
+fn held_by(holder: HostedPoolLockHolder) -> AtomicU64 {
+    let lock = AtomicU64::new(HOSTED_POOL_LOCK_FREE);
+    try_acquire_hosted_pool_lock(&lock, holder).unwrap();
+    lock
+}
+
+/// KVM 51549154070 (#732): root outranks a holder preempted inside the lock, so only an exact
+/// dispatch of that thread lets it release.
+#[test]
+fn root_admits_the_pool_after_its_runnable_holder_ran() {
+    let lock = held_by(HOLDER);
+    let mut dispatched = Vec::new();
+    admit_root_pool_lock(&lock, |stack_pointer| {
+        dispatched.push(stack_pointer);
+        release_hosted_pool_lock(&lock, HOLDER).unwrap();
+        HolderHandoff::Dispatched
+    }).unwrap();
+    assert_eq!(dispatched, [HOLDER_STACK], "one dispatch of the exact holder");
+    assert_eq!(HostedPoolLockHolder::decode(lock.load(Ordering::Relaxed)),
+        Some(HostedPoolLockHolder::Root));
+}
+
+#[test]
+fn a_free_pool_is_admitted_without_a_dispatch() {
+    let lock = AtomicU64::new(HOSTED_POOL_LOCK_FREE);
+    admit_root_pool_lock(&lock, |_| panic!("no holder to run")).unwrap();
+}
+
+/// The thread root ran released its hold, and another thread took the lock.
+#[test]
+fn each_round_names_the_current_holder() {
+    let other = HostedPoolLockHolder::Component { stack_pointer: HOLDER_STACK + 0x4_0000 };
+    let lock = held_by(HOLDER);
+    let mut dispatched = Vec::new();
+    admit_root_pool_lock(&lock, |stack_pointer| {
+        dispatched.push(stack_pointer);
+        if stack_pointer == HOLDER_STACK {
+            release_hosted_pool_lock(&lock, HOLDER).unwrap();
+            try_acquire_hosted_pool_lock(&lock, other).unwrap();
+        } else {
+            release_hosted_pool_lock(&lock, other).unwrap();
+        }
+        HolderHandoff::Dispatched
+    }).unwrap();
+    assert_eq!(dispatched, [HOLDER_STACK, HOLDER_STACK + 0x4_0000]);
+}
+
+/// Every refusal leaves the word as it was and says why.
+#[test]
+fn a_holder_root_cannot_run_is_refused_without_effect() {
+    for (outcome, reason, attempts) in [
+        (HolderHandoff::NotRunnable, RootPoolRefusalReason::HolderNotRunnable, 1),
+        (HolderHandoff::Unregistered, RootPoolRefusalReason::UnregisteredHolder, 1),
+        (HolderHandoff::Dispatched, RootPoolRefusalReason::HandoffBudget, ROOT_POOL_HANDOFF_ROUNDS),
+    ] {
+        let lock = held_by(HOLDER);
+        let mut calls = 0;
+        let refusal = admit_root_pool_lock(&lock, |_| { calls += 1; outcome }).unwrap_err();
+        assert_eq!((refusal.holder, refusal.reason, calls), (HOLDER, reason, attempts));
+        assert_eq!(lock.load(Ordering::Relaxed), HOLDER.word());
+    }
+    for holder in [HostedPoolLockHolder::Root, HostedPoolLockHolder::Unknown(1)] {
+        let lock = held_by(holder);
+        let refusal = admit_root_pool_lock(&lock, |_| panic!("no exact thread")).unwrap_err();
+        assert_eq!((refusal.holder, refusal.reason), (holder, RootPoolRefusalReason::NotComponent));
+    }
 }
