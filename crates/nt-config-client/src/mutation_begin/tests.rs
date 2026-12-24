@@ -1030,6 +1030,22 @@ fn revision_retry_must_replace_changed_semantic_journal_before_begin() {
     assert_eq!(resumed.continuation(), &2);
 }
 
+/// A write queued behind a rename of its key keeps its bytes and takes the key's new path.
+#[test]
+fn a_revision_retry_can_readdress_the_one_path_addressed_record() {
+    const OLD: &str = r"\Registry\Machine\System\ControlSet001\Services\Old";
+    const NEW: &str = r"\Registry\Machine\System\ControlSet001\Services\Renamed";
+    let value = |path| SystemHiveMutation::SetValue { path, name: "V", value_type: 3, data: &[7, 8] };
+    let old = encode_hive_mutation_journal(&[value(OLD)]).unwrap();
+    let new = encode_hive_mutation_journal(&[value(NEW)]).unwrap();
+    assert_eq!(readdress_journal(&old, NEW).unwrap(), new);
+    // Only a journal of exactly one path-addressed record can be readdressed.
+    let two = encode_hive_mutation_journal(&[value(OLD), value(OLD)]).unwrap();
+    assert_eq!(readdress_journal(&two, NEW), Err(STATUS_INVALID_PARAMETER));
+    assert_eq!(readdress_journal(&old[..old.len() - 1], NEW), Err(STATUS_INVALID_PARAMETER));
+    assert_eq!(readdress_journal(&[], NEW), Err(STATUS_INVALID_PARAMETER));
+}
+
 #[test]
 fn real_server_unwind_after_begin_keeps_epoch_busy_and_caller_owned() {
     let mut client = client();

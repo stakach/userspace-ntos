@@ -162,3 +162,12 @@ fn a_detached_overlay_slot_is_not_moved_onto_the_new_name() {
     let (fresh, created) = overlay.create(r"\m\new\gone");
     assert!(created && fresh != gone);
 }
+
+#[test]
+fn a_canonical_name_at_or_below_the_key_follows_it() {
+    let renamed = |path| renamed_path(path, r"\m\old", r"\m\new");
+    assert_eq!(renamed(r"\m\old").unwrap().as_deref(), Some(r"\m\new"));
+    assert_eq!(renamed(r"\m\old\leaf").unwrap().as_deref(), Some(r"\m\new\leaf"));
+    assert_eq!(renamed(r"\m\older").unwrap(), None);
+    assert_eq!(renamed(r"\m").unwrap(), None);
+}
