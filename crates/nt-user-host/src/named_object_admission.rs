@@ -44,3 +44,30 @@ pub fn admit_named_open(existing: Option<(u8, u64)>, kind: u8) -> Result<u64, u3
     }
     Ok(identity)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EVENT: u8 = 2;
+    const MUTANT: u8 = 3;
+
+    #[test]
+    fn a_create_without_openif_collides_with_an_existing_name_of_any_type() {
+        // ObInsertObject tests OBJ_OPENIF before the type (`ob/obhandle.c:3110-3142`).
+        for kind in [EVENT, MUTANT] {
+            assert_eq!(
+                admit_named_create(Some((kind, 7)), EVENT, 0),
+                Err(STATUS_OBJECT_NAME_COLLISION)
+            );
+        }
+        assert_eq!(
+            admit_named_create(Some((MUTANT, 7)), EVENT, OBJ_OPENIF),
+            Err(STATUS_OBJECT_TYPE_MISMATCH)
+        );
+        assert_eq!(
+            admit_named_create(Some((EVENT, 7)), EVENT, OBJ_OPENIF),
+            Ok(NamedObjectAdmission::Open(7))
+        );
+    }
+}
