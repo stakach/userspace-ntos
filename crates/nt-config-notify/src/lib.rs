@@ -219,6 +219,36 @@ impl<R> ChangeNotifier<R> {
         completions
     }
 
+    /// The key named `old` is now named `new`. The change is reported at the key itself and to
+    /// tree watchers above it (Wine `rename_key`), then every session at or below the key
+    /// watches the new name. A session whose new name cannot be stored ends with
+    /// `STATUS_NOTIFY_CLEANUP`, because it could no longer see its key change.
+    pub fn key_renamed(&mut self, old: &str, new: &str) -> Vec<Completion<R>> {
+        let mut completions = Vec::new();
+        let (Some(old), Some(new)) = (canonical(old), canonical(new)) else {
+            return completions;
+        };
+        self.report(&old, REG_NOTIFY_CHANGE_NAME, &mut completions);
+        self.flush(
+            |block| {
+                if !covers(&old, &block.key) {
+                    return false;
+                }
+                let rest = &block.key[old.len()..];
+                let mut key = String::new();
+                if key.try_reserve_exact(new.len() + rest.len()).is_err() {
+                    return true;
+                }
+                key.push_str(&new);
+                key.push_str(rest);
+                block.key = key;
+                false
+            },
+            &mut completions,
+        );
+        completions
+    }
+
     /// The hive mounted at `root` was unloaded: watchers that cover the root see it change,
     /// then every session at or below it ends with `STATUS_NOTIFY_CLEANUP`.
     pub fn subtree_removed(&mut self, root: &str) -> Vec<Completion<R>> {
@@ -300,15 +330,15 @@ impl<R> ChangeNotifier<R> {
         }
     }
 
-    /// `CmpFlushNotify`: end the selected sessions.
+    /// `CmpFlushNotify`: end the selected sessions. `selected` may update one it keeps.
     fn flush(
         &mut self,
-        mut selected: impl FnMut(&Block<R>) -> bool,
+        mut selected: impl FnMut(&mut Block<R>) -> bool,
         completions: &mut Vec<Completion<R>>,
     ) {
         let mut index = 0;
         while index < self.blocks.len() {
-            if selected(&self.blocks[index]) {
+            if selected(&mut self.blocks[index]) {
                 let block = self.blocks.remove(index);
                 let body = block.body;
                 completions.extend(

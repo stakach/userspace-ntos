@@ -296,4 +296,6 @@ mod abort_tests;
 #[cfg(test)]
 mod cancellation_tests;
 #[cfg(test)]
+mod rename_tests;
+#[cfg(test)]
 pub(super) mod test_support;

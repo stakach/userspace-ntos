@@ -41,11 +41,12 @@ enum HostedCompletion {
 }
 
 /// What a committed SYSTEM mutation changed, named by the affected key's physical path.
-#[derive(Clone, Copy)]
 pub(crate) enum CommittedChange {
     Values,
     Security,
     KeyDeleted,
+    /// Carries the new canonical path; the change itself is named by the old one.
+    KeyRenamed(String),
     KeyCreated,
 }
 
@@ -72,6 +73,12 @@ fn committed_change(caller: &Caller) -> Option<(String, CommittedChange)> {
         Caller::Hosted(HostedCaller { completion, .. }) => match completion {
             HostedCompletion::Create { parent_target, leaf, .. } =>
                 Some((joined_key(&parent_target.physical_path, leaf)?, CommittedChange::KeyCreated)),
+            HostedCompletion::Existing {
+                kind: ExistingMutationKind::RenameKey { committed, .. }, ..
+            } => {
+                let (old, new) = committed.as_ref()?;
+                Some((owned_key(old)?, CommittedChange::KeyRenamed(owned_key(new)?)))
+            }
             HostedCompletion::Existing { target, kind, .. } => Some((
                 owned_key(&target.physical_path)?,
                 match kind {
@@ -79,6 +86,7 @@ fn committed_change(caller: &Caller) -> Option<(String, CommittedChange)> {
                         CommittedChange::Values,
                     ExistingMutationKind::SetSecurity => CommittedChange::Security,
                     ExistingMutationKind::DeleteKey => CommittedChange::KeyDeleted,
+                    ExistingMutationKind::RenameKey { .. } => unreachable!("matched above"),
                 },
             )),
             HostedCompletion::SystemLocale { physical_path, .. } =>
@@ -88,11 +96,12 @@ fn committed_change(caller: &Caller) -> Option<(String, CommittedChange)> {
     }
 }
 
-unsafe fn report_committed(handler: &mut ExecNtHandler, path: &str, change: CommittedChange) {
+unsafe fn report_committed(handler: &mut ExecNtHandler, path: &str, change: &CommittedChange) {
     match change {
         CommittedChange::Values => handler.registry_key_values_changed(path),
         CommittedChange::Security => handler.registry_key_security_changed(path),
         CommittedChange::KeyDeleted => handler.registry_key_deleted(path),
+        CommittedChange::KeyRenamed(new) => handler.registry_key_renamed(path, new),
         CommittedChange::KeyCreated => handler.registry_subkey_created(path),
     }
 }
@@ -101,7 +110,7 @@ unsafe fn report_committed(handler: &mut ExecNtHandler, path: &str, change: Comm
 unsafe fn note_committed(context: &mut HostedContext<'_>, change: Option<(String, CommittedChange)>) {
     let Some((path, change)) = change else { return; };
     match context.as_mut() {
-        Some(handler) => report_committed(handler, &path, change),
+        Some(handler) => report_committed(handler, &path, &change),
         None => {
             let queue = &mut *core::ptr::addr_of_mut!(COMMITTED_CHANGES);
             if queue.try_reserve(1).is_ok() {
@@ -139,18 +148,33 @@ unsafe fn report_queued_committed(handler: &mut ExecNtHandler) {
         core::mem::take(&mut *core::ptr::addr_of_mut!(COMMITTED_CHANGES))
     };
     for (path, change) in &queued {
-        report_committed(handler, path, *change);
+        report_committed(handler, path, change);
     }
     let _durable = allocator::enter_durable();
     drop(queued);
 }
 
-#[derive(Clone, Copy)]
 enum ExistingMutationKind {
     SetValue,
     DeleteValue,
     SetSecurity,
     DeleteKey,
+    /// The canonical paths of the key before and after the rename, once CM committed it.
+    RenameKey { name: String, committed: Option<(String, String)> },
+}
+
+/// CM has committed a rename: every handle at or below the key takes its new path before any other
+/// request can compare it with CM's.
+fn rename_committed_key(caller: &mut Caller) {
+    let Caller::Hosted(HostedCaller { completion: HostedCompletion::Existing {
+        target, kind: ExistingMutationKind::RenameKey { name, committed }, ..
+    }, .. }) = caller else { return };
+    let _durable = allocator::enter_durable();
+    let old = nt_hive_core::canon_path(&target.physical_path);
+    let parent = old.rsplit_once('\\').map_or("", |(parent, _)| parent);
+    let new = nt_hive_core::canon_path(&alloc::format!("{parent}\\{name}"));
+    registry_key_targets::rename_system(&old, &new);
+    *committed = Some((old, new));
 }
 
 #[must_use = "release the exact Key reservation or transfer it to retained mutation work"]
@@ -168,9 +192,8 @@ impl HostedExistingKey {
     pub(crate) fn validate(&self, information: &nt_config_client::LeasedHiveKeyInformation) -> Result<(), u32> {
         let current = registry_key_targets::system(self.key).ok_or(0xC000_0008u32)?;
         if current.lease != self.target.lease
-            || current.physical_path != self.target.physical_path
             || nt_hive_core::canon_path(&information.path)
-                != nt_hive_core::canon_path(&self.target.physical_path)
+                != nt_hive_core::canon_path(&current.physical_path)
         {
             return Err(0xC000_0008);
         }
@@ -1713,16 +1736,22 @@ pub(crate) unsafe fn submit_hosted_existing(
         SystemHiveMutation::DeleteValue { path, .. } => (ExistingMutationKind::DeleteValue, *path),
         SystemHiveMutation::SetKeySecurity { path, .. } => (ExistingMutationKind::SetSecurity, *path),
         SystemHiveMutation::DeleteKey { path } => (ExistingMutationKind::DeleteKey, *path),
+        SystemHiveMutation::RenameKey { path, name } => (
+            ExistingMutationKind::RenameKey { name: String::from(*name), committed: None }, *path),
         _ => {
             retained.abort(handler);
             return Err(0xC000_000Du32);
         }
     };
-    if nt_hive_core::canon_path(mutation_path)
-        != nt_hive_core::canon_path(&retained.target.physical_path)
-    {
-        retained.abort(handler);
-        return Err(0xC000_0008u32);
+    // A rename may have been committed since the key was retained; the lease names the same key.
+    match registry_key_targets::system(retained.key) {
+        Some(current) if current.lease == retained.target.lease
+            && nt_hive_core::canon_path(mutation_path)
+                == nt_hive_core::canon_path(&current.physical_path) => retained.target = current,
+        _ => {
+            retained.abort(handler);
+            return Err(0xC000_0008u32);
+        }
     }
     let (park, index, logical, reference, attempt) = match admit_hosted_mutation(
         handler, expected_generation, mutation,
@@ -2047,9 +2076,12 @@ unsafe fn advance(
                         if generation <= attempt.expected_generation() {
                             return Err(nt_status::NtStatus::DEVICE_BUSY.raw() as i32);
                         }
-                        let Caller::Hosted(caller) = &work.caller else { unreachable!() };
-                        retry::revalidate_hosted_revision(caller, mount, generation)?;
-                        attempts.retry_acknowledged_revision(attempt, mount, generation)
+                        let Caller::Hosted(caller) = &mut work.caller else { unreachable!() };
+                        match retry::revalidate_hosted_revision(caller, mount, generation)? {
+                            Some(path) => attempts.retry_acknowledged_revision_at_path(
+                                attempt, mount, generation, &path),
+                            None => attempts.retry_acknowledged_revision(attempt, mount, generation),
+                        }
                     })();
                     match rebase {
                         Ok(()) => return Err(nt_status::NtStatus::DEVICE_BUSY.raw() as i32),
@@ -2218,6 +2250,7 @@ unsafe fn advance(
             }
             let receipt = cm_mutation_transport::commit(work.prepared.as_ref().unwrap())?;
             work.receipt = Some(receipt);
+            rename_committed_key(&mut work.caller);
             work.phase = Phase::CommitDurable;
         }
         Phase::CommitDurable => {
@@ -2241,6 +2274,9 @@ unsafe fn advance(
                         }
                         ExistingMutationKind::SetSecurity => {
                             CM_RUNTIME_SYSTEM_SET_SECURITY.fetch_add(1, Ordering::Relaxed);
+                        }
+                        ExistingMutationKind::RenameKey { .. } => {
+                            CM_RUNTIME_SYSTEM_RENAME_KEYS.fetch_add(1, Ordering::Relaxed);
                         }
                         ExistingMutationKind::DeleteKey => {
                             CM_RUNTIME_SYSTEM_DELETE_KEYS.fetch_add(1, Ordering::Relaxed);
@@ -2426,6 +2462,7 @@ unsafe fn advance(
                                             ExistingMutationKind::DeleteValue => b"delete-value-completion",
                                             ExistingMutationKind::SetSecurity => b"set-security-completion",
                                             ExistingMutationKind::DeleteKey => b"delete-key-completion",
+                                            ExistingMutationKind::RenameKey { .. } => b"rename-key-completion",
                                         };
                                         crate::registry_security_audit::admission_error(
                                             operation, &path, work.status, caller.pi, caller.tid,

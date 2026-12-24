@@ -628,3 +628,74 @@ fn every_request_posted_on_a_key_body_completes_on_one_change() {
     assert_eq!(done.len(), 3);
     assert_eq!(notifier.posted_requests(), 0);
 }
+
+#[test]
+fn a_rename_is_reported_at_the_key_and_to_tree_watchers_above_it() {
+    let mut notifier = ChangeNotifier::new();
+    let body = |handle| KeyBody { process: 4, handle };
+    for (handle, key, tree) in [
+        (1, r"\M\P\Old", false),
+        (2, r"\M\P", false),
+        (3, r"\M", true),
+        (4, r"\M\P\Old\Leaf", true),
+    ] {
+        pending(
+            notifier
+                .arm(
+                    body(handle),
+                    key,
+                    REG_NOTIFY_CHANGE_NAME,
+                    tree,
+                    THREAD,
+                    handle as u32,
+                )
+                .unwrap(),
+        );
+    }
+    let done = notifier.key_renamed(r"\M\P\Old", r"\M\P\New");
+    assert_eq!(
+        statuses(&done),
+        [(1, STATUS_NOTIFY_ENUM_DIR), (3, STATUS_NOTIFY_ENUM_DIR)]
+    );
+}
+
+#[test]
+fn sessions_at_and_below_a_renamed_key_watch_its_new_name() {
+    let mut notifier = ChangeNotifier::new();
+    let other = KeyBody {
+        process: 4,
+        handle: 0x44,
+    };
+    pending(
+        notifier
+            .arm(
+                BODY,
+                r"\M\Old\Leaf",
+                REG_NOTIFY_CHANGE_LAST_SET,
+                false,
+                THREAD,
+                1,
+            )
+            .unwrap(),
+    );
+    pending(
+        notifier
+            .arm(
+                other,
+                r"\M\Older",
+                REG_NOTIFY_CHANGE_LAST_SET,
+                false,
+                THREAD,
+                2,
+            )
+            .unwrap(),
+    );
+    assert!(notifier.key_renamed(r"\M\Old", r"\M\New").is_empty());
+    assert!(notifier
+        .report_key_changed(r"\M\Old\Leaf", REG_NOTIFY_CHANGE_LAST_SET)
+        .is_empty());
+    let done = notifier.report_key_changed(r"\M\New\Leaf", REG_NOTIFY_CHANGE_LAST_SET);
+    assert_eq!(statuses(&done), [(1, STATUS_NOTIFY_ENUM_DIR)]);
+    let done = notifier.report_key_changed(r"\M\Older", REG_NOTIFY_CHANGE_LAST_SET);
+    assert_eq!(statuses(&done), [(2, STATUS_NOTIFY_ENUM_DIR)]);
+}

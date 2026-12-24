@@ -280,6 +280,15 @@ impl ExecNtHandler {
         self.deliver_registry_notifications(completions);
     }
 
+    /// The key named `old` is now named `new`.
+    pub(super) unsafe fn registry_notify_key_renamed(&mut self, old: &str, new: &str) {
+        if self.registry_change_notifications.notifier.is_idle() {
+            return;
+        }
+        let completions = self.registry_change_notifications.notifier.key_renamed(old, new);
+        self.deliver_registry_notifications(completions);
+    }
+
     /// The hive mounted at `root` was unloaded.
     pub(crate) unsafe fn registry_hive_unloaded(&mut self, root: &str) {
         if self.registry_change_notifications.notifier.is_idle() {

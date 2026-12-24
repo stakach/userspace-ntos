@@ -335,6 +335,27 @@ impl RegistryOverlay {
         detached
     }
 
+    /// Move every live key at or below canonical `old` to the same place below `new`, keeping its
+    /// slot. All new paths are built first, so running out of memory moves nothing. Returns how
+    /// many keys moved.
+    pub fn rename_subtree(
+        &mut self,
+        old: &str,
+        new: &str,
+    ) -> Result<usize, alloc::collections::TryReserveError> {
+        let mut moved: Vec<(usize, String)> = Vec::new();
+        for (index, key) in self.keys.iter().enumerate().filter(|(_, key)| !key.detached) {
+            let Some(path) = crate::renamed_path(&key.path, old, new)? else { continue };
+            moved.try_reserve(1)?;
+            moved.push((index, path));
+        }
+        let count = moved.len();
+        for (index, path) in moved {
+            self.keys[index].path = path;
+        }
+        Ok(count)
+    }
+
     /// Set (create-or-replace) a value on an overlay key. `name` may be `""` (the default value).
     /// Returns `false` if `idx` is out of range.
     pub fn set_value(&mut self, idx: usize, name: &str, ty: u32, data: &[u8]) -> bool {

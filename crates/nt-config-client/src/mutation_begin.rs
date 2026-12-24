@@ -10,7 +10,10 @@ const STATUS_INVALID_HANDLE: i32 = 0xC000_0008u32 as i32;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use nt_config_abi::mutation_begin::{disposition, operation, Reply, Request, MAX_SLOTS};
-use nt_config_abi::{hive_mount, opcode, CmReply, CM_ABI_VERSION};
+use nt_config_abi::{
+    hive_mount, opcode, CmHiveMutationRecord, CmReply, CM_ABI_VERSION,
+    CM_HIVE_MUTATION_RECORD_HEADER_BYTES, CM_MAX_HIVE_PATH_UNITS,
+};
 
 static LAST_REQUESTER: AtomicU64 = AtomicU64::new(0);
 const REQUEST_BYTES: usize = core::mem::size_of::<Request>();
@@ -40,6 +43,31 @@ struct Identity {
     requester: u64,
     slot: u64,
     sequence: u64,
+}
+
+/// `journal`, which must hold exactly one path-addressed record, addressed to `path` instead.
+fn readdress_journal(journal: &[u8], path: &str) -> Result<Vec<u8>, i32> {
+    let (header, payload) = journal
+        .split_at_checked(CM_HIVE_MUTATION_RECORD_HEADER_BYTES)
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let mut header = CmHiveMutationRecord::from_bytes(header).ok_or(STATUS_INVALID_PARAMETER)?;
+    let payload_len = u64::from(header.path_len_bytes)
+        + u64::from(header.name_len_bytes)
+        + u64::from(header.data_len_bytes);
+    if header.path_len_bytes == 0 || payload.len() as u64 != payload_len {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let rest = &payload[header.path_len_bytes as usize..];
+    let path = crate::checked_bounded_utf16(path, CM_MAX_HIVE_PATH_UNITS)?;
+    header.path_len_bytes = u32::try_from(path.len()).map_err(|_| STATUS_INVALID_PARAMETER)?;
+    let mut readdressed = Vec::new();
+    readdressed
+        .try_reserve_exact(CM_HIVE_MUTATION_RECORD_HEADER_BYTES + path.len() + rest.len())
+        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    readdressed.extend_from_slice(header.as_bytes());
+    readdressed.extend_from_slice(&path);
+    readdressed.extend_from_slice(rest);
+    Ok(readdressed)
 }
 
 /// One pregranted requester bank. Keep it for the lifetime of the CM connection: dropping it
@@ -593,6 +621,19 @@ impl CmMutationBeginAttempts {
         self.retry_acknowledged_revision_journal(
             attempt, mount, current_generation, Some(journal),
         )
+    }
+
+    /// Retry the same mutation of the same key under the name the key has now. The caller must
+    /// have read `path` through the exact lease of that key at `current_generation`.
+    pub fn retry_acknowledged_revision_at_path<C>(
+        &mut self,
+        attempt: &mut CmMutationBeginAttempt<C>,
+        mount: SystemHiveMount,
+        current_generation: u64,
+        path: &str,
+    ) -> Result<(), i32> {
+        let journal = readdress_journal(&attempt.journal, path)?;
+        self.retry_acknowledged_revision_journal(attempt, mount, current_generation, Some(journal))
     }
 
     fn retry_acknowledged_revision_journal<C>(

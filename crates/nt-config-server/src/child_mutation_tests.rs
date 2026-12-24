@@ -42,12 +42,11 @@ fn volatile_child_leases_and_absolute_aliases_share_one_namespace() {
     let mut server = volatile_server();
     let parent_path = r"\Registry\Machine\System\CurrentControlSet\Services";
     let mounted = server.system_hive.as_ref().unwrap();
-    let physical = mounted.resolve_physical_path(parent_path).unwrap();
     let parent = mounted
         .hive
         .open_key(&mounted.resolve_relative_path(parent_path).unwrap())
         .unwrap();
-    let token = server.system_key_leases.open(parent, physical).unwrap();
+    let token = server.system_key_leases.open(parent).unwrap();
     let child = |name: &str| HiveMutation::CreateChild {
         authority: crate::mutation::ChildParentAuthority::Lease(token),
         parent: String::new(),

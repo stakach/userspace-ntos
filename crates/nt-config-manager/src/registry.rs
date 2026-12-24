@@ -741,6 +741,28 @@ impl Registry {
     }
 }
 
+impl Registry {
+    /// `ZwRenameKey` — give `key` a new name under the same parent. Fails when the key has no
+    /// parent or the parent already has a subkey of that name, the key itself included.
+    pub fn rename_key(&mut self, key: RegistryKeyId, name: &str) -> bool {
+        let Some(parent) = self.record(key).and_then(|record| record.parent) else {
+            return false;
+        };
+        if self.open_subkey(parent, name).is_some() {
+            return false;
+        }
+        let Some(entry) = self
+            .record_mut(parent)
+            .and_then(|parent| parent.subkeys.iter_mut().find(|(_, id)| *id == key))
+        else {
+            return false;
+        };
+        entry.0 = fold(name);
+        self.record_mut(key).expect("the key was just read").name = String::from(name);
+        true
+    }
+}
+
 /// A bounded undo transaction over a [`Registry`].
 ///
 /// Read-only registry methods are available through [`Deref`]. Mutations must use the methods on
@@ -871,6 +893,15 @@ impl<'a> RegistryTransaction<'a> {
         }
         self.snapshot_key(key);
         self.registry.delete_value(key, name)
+    }
+
+    /// `ZwRenameKey` — see [`Registry::rename_key`].
+    pub fn rename_key(&mut self, key: RegistryKeyId, name: &str) -> bool {
+        if let Some(parent) = self.registry.record(key).and_then(|record| record.parent) {
+            self.snapshot_key(parent);
+        }
+        self.snapshot_key(key);
+        self.registry.rename_key(key, name)
     }
 
     /// `ZwDeleteKey` — delete a key, optionally including its descendants.
@@ -1113,6 +1144,34 @@ mod tests {
         assert!(!r.delete_key(parent, false));
         assert!(r.delete_key(parent, true));
         assert_eq!(r.open_key(r"\Registry\Machine\P"), None);
+    }
+
+    #[test]
+    fn rename_key_moves_the_subtree_and_a_dropped_transaction_restores_it() {
+        let mut r = Registry::new();
+        let parent = r.create_key(r"\Registry\Machine\P");
+        let old = r.create_subkey(parent, "Old");
+        let leaf = r.create_subkey(old, "Leaf");
+        r.create_subkey(parent, "Other");
+        let before = r.snapshot_keys();
+        let mut transaction = r.begin_transaction();
+        assert!(transaction.rename_key(old, "New"));
+        drop(transaction);
+        assert_eq!(r.snapshot_keys(), before);
+
+        assert!(!r.rename_key(old, "oTHER"));
+        assert!(!r.rename_key(old, "Old"));
+        assert!(r.rename_key(old, "New"));
+        assert_eq!(r.open_key(r"\Registry\Machine\P\Old"), None);
+        assert_eq!(r.open_key(r"\Registry\Machine\P\new\Leaf"), Some(leaf));
+        assert_eq!(
+            r.key_path(leaf).as_deref(),
+            Some(r"\Registry\Machine\P\New\Leaf")
+        );
+        assert_eq!(
+            r.enum_subkeys(parent),
+            alloc::vec![String::from("New"), String::from("Other")]
+        );
     }
 
     #[test]

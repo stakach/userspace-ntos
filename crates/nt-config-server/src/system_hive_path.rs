@@ -29,6 +29,14 @@ impl MountedSystemHive {
         Ok(relative)
     }
 
+    /// The full path `key` has now. A lease holds only the cell, so a rename of the key or of any
+    /// key above it is seen by every later use of the lease.
+    pub(super) fn physical_key_path(&self, key: nt_hive_core::CellId) -> Option<String> {
+        let mut path = self.hive.key_path(key)?;
+        path.insert_str(0, SYSTEM_HIVE_PATH);
+        Some(path)
+    }
+
     pub(super) fn resolve_physical_path(&self, path: &str) -> Result<String, i32> {
         let mut relative = self.resolve_relative_path(path)?;
         relative
@@ -50,12 +58,7 @@ impl MountedSystemHive {
             if let HiveMutation::CreateChild { authority, parent, name, .. } = mutation {
                 if let super::mutation::ChildParentAuthority::Lease(token) = authority {
                     let lease = leases.get(*token).ok_or(super::STATUS_INVALID_HANDLE)?;
-                    let relative = self.hive.key_path(lease.key).ok_or(0xc000_017cu32 as i32)?;
-                    let relative = relative.trim_start_matches('\\');
-                    let mut path = String::new();
-                    path.try_reserve_exact(SYSTEM_HIVE_PATH.len() + 1 + relative.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-                    path.push_str(SYSTEM_HIVE_PATH);
-                    if !relative.is_empty() { path.push('\\'); path.push_str(relative); }
+                    let path = self.physical_key_path(lease.key).ok_or(0xc000_017cu32 as i32)?;
                     super::child_creation::validate_path(&path, name)?;
                     *parent = path;
                     *authority = super::mutation::ChildParentAuthority::Cell(lease.key);
@@ -68,6 +71,7 @@ impl MountedSystemHive {
                 | HiveMutation::SetValue { path, .. }
                 | HiveMutation::DeleteValue { path, .. }
                 | HiveMutation::DeleteKey { path }
+                | HiveMutation::RenameKey { path, .. }
                 | HiveMutation::SetKeyClass { path, .. }
                 | HiveMutation::SetKeySecurity { path, .. } => path,
                 HiveMutation::PublishDeviceAction { .. } => continue,

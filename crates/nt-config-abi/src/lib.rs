@@ -305,6 +305,8 @@ pub mod hive_mutation_kind {
     /// Exact leased parent, empty path. Data begins with a nonzero u64 lease token,
     /// followed by the same metadata as CREATE_CHILD. Tokens never enter the disk journal.
     pub const CREATE_CHILD_LEASED: u16 = 9;
+    /// Give the key at `path` the new last component `name`; no data.
+    pub const RENAME_KEY: u16 = 10;
 }
 
 pub mod hive_create_child_metadata;

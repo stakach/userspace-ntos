@@ -16,7 +16,7 @@ fn opened() -> (CmServer, u64) {
     let mut server = CmServer::new_for_incarnation(NonZeroU32::MIN);
     let token = server
         .system_key_leases
-        .open(CellId(9), String::from("key"))
+        .open(CellId(9))
         .unwrap();
     (server, token)
 }

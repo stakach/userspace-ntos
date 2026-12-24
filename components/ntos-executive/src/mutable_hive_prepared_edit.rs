@@ -3,7 +3,8 @@
 
 use nt_fs::{AnchoredWalPublication, RegistryWalContinuation, VerifiedPairedWalSnapshot};
 use nt_hive_core::{CellId, MutableHiveSet, OwnedPreparedCreateChild, OwnedPreparedDeleteKey,
-    OwnedPreparedDeleteValue, OwnedPreparedSetKeySecurity, OwnedPreparedSetValue};
+    OwnedPreparedDeleteValue, OwnedPreparedRenameKey, OwnedPreparedSetKeySecurity,
+    OwnedPreparedSetValue};
 
 pub(crate) enum PreparedEdit {
     Value(OwnedPreparedSetValue),
@@ -11,6 +12,7 @@ pub(crate) enum PreparedEdit {
     Security(OwnedPreparedSetKeySecurity),
     DeleteValue(OwnedPreparedDeleteValue),
     DeleteKey(OwnedPreparedDeleteKey),
+    RenameKey(OwnedPreparedRenameKey),
 }
 
 /// Where an anchored record was written: the hive log file and its length before the record.
@@ -31,6 +33,7 @@ impl PreparedEdit {
             Self::Value(value) => value.record(), Self::Child(child) => child.record(),
             Self::Security(security) => security.record(),
             Self::DeleteValue(delete) => delete.record(), Self::DeleteKey(delete) => delete.record(),
+            Self::RenameKey(rename) => rename.record(),
         }
     }
 
@@ -42,6 +45,7 @@ impl PreparedEdit {
             Self::Security(security) => security.mark_entered(),
             Self::DeleteValue(delete) => delete.mark_entered(),
             Self::DeleteKey(delete) => delete.mark_entered(),
+            Self::RenameKey(rename) => rename.mark_entered(),
         }
     }
 
@@ -58,6 +62,8 @@ impl PreparedEdit {
                 .map_err(|(_, prepared)| Self::DeleteValue(prepared)),
             Self::DeleteKey(prepared) => hives.release_unentered_owned_delete_key(prepared)
                 .map_err(|(_, prepared)| Self::DeleteKey(prepared)),
+            Self::RenameKey(prepared) => hives.release_unentered_owned_rename_key(prepared)
+                .map_err(|(_, prepared)| Self::RenameKey(prepared)),
         }
     }
 
@@ -87,6 +93,10 @@ impl PreparedEdit {
                 hives, prepared, anchored, file_id, expected_log_len, log_path,
             ).map(|(continuation, pair)| (None, continuation, pair))
                 .map_err(|(_, prepared, anchored)| (Self::DeleteKey(prepared), anchored)),
+            Self::RenameKey(prepared) => nt_fs::publish_anchored_hive_rename_key(
+                hives, prepared, anchored, file_id, expected_log_len, log_path,
+            ).map(|(continuation, pair)| (None, continuation, pair))
+                .map_err(|(_, prepared, anchored)| (Self::RenameKey(prepared), anchored)),
         }
     }
 }

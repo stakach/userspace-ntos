@@ -38,6 +38,9 @@ fn copy_mutation(mutation: &HiveMutation) -> Result<HiveMutation, i32> {
             path: string(path)?, name: string(name)?,
         },
         HiveMutation::DeleteKey { path } => HiveMutation::DeleteKey { path: string(path)? },
+        HiveMutation::RenameKey { path, name } => HiveMutation::RenameKey {
+            path: string(path)?, name: string(name)?,
+        },
         HiveMutation::SetKeyClass { path, class_name } => HiveMutation::SetKeyClass {
             path: string(path)?, class_name: class_name.as_deref().map(string).transpose()?,
         },
