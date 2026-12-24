@@ -50,6 +50,7 @@ static ROW: AtomicU8 = AtomicU8::new(0); // 0 Waiting, 1 Claimed, 2 Due, 3 Gone
 static DELAY_WOKEN_COUNT: AtomicU64 = AtomicU64::new(0);
 
 fn print_str(bytes: &[u8]) { OUT.lock().unwrap().push_str(std::str::from_utf8(bytes).unwrap()); }
+fn print_hex(value: u32) { OUT.lock().unwrap().push_str(&format!("0x{value:08x}")); }
 fn print_u64(value: u64) { OUT.lock().unwrap().push_str(&value.to_string()); }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -287,7 +288,22 @@ unsafe fn bind_timer_due(_: TimerId, job: LiveJobId, _: TimeSnapshot) -> Result<
 unsafe fn deferred_timer_ticket(_: TimerId, job: LiveJobId) -> Option<PublishedTimerTicket> {
     (ROW.load(Ordering::Relaxed) == 2).then_some(PublishedTimerTicket(job.nonce()))
 }
-unsafe fn reply_deferred_timer(_: TimerId, _: LiveJobId) -> Result<(), CallsError> {
+/// The status the interrupted or expired delay returns with.
+static RESULT: AtomicU64 = AtomicU64::new(0);
+#[derive(Clone, Copy)]
+struct TimerReturn(u32);
+impl TimerReturn { fn status(self) -> u32 { self.0 } }
+mod delay_apc {
+    use super::*;
+    pub unsafe fn complete(_: &mut ExecNtHandler, caller: Binding) -> TimerReturn {
+        assert_eq!(caller, CALLER);
+        log("complete");
+        TimerReturn(RESULT.load(Ordering::Relaxed) as u32)
+    }
+}
+unsafe fn reply_deferred_timer(_: TimerId, _: LiveJobId, result: TimerReturn)
+    -> Result<(), CallsError> {
+    assert_eq!(u64::from(result.0), RESULT.load(Ordering::Relaxed));
     log("hosted-reply"); Ok(())
 }
 unsafe fn finish_acknowledged_deferred_timer_reply(_: TimerId, _: LiveJobId) -> Result<bool, CallsError> {
@@ -345,7 +361,7 @@ fn success_runs_bind_call_terminal_next_receive_reply_settle_in_order() {
     assert_eq!(events(), [
         "resume:UnroutedTo(ExecutorHandle(2))", "bind-fault", "bind-job:ExecutorHandle(2)",
         "bind-due", "publish", "mark-entered", "call:published=true", "accept-terminal",
-        "clear-after-due", "hosted-reply", "settlement", "finish-timer", "badge-ready",
+        "clear-after-due", "complete", "hosted-reply", "settlement", "finish-timer", "badge-ready",
         "latency:40", "csrss-sample:23",
     ]);
     assert_eq!(probe.timer_settled, Some(CALLER),
@@ -356,7 +372,17 @@ fn success_runs_bind_call_terminal_next_receive_reply_settle_in_order() {
     assert_eq!(DELAY_WOKEN_COUNT.load(Ordering::Relaxed), 1);
     assert_eq!(handler.ready_badges, [7]);
     assert_eq!(OUT.lock().unwrap().as_str(),
-        "[delay-route] pi=3 pid=42 tid=10 badge=7 seq=23 status=0x0 latency_100ns=40\n");
+        "[delay-route] pi=3 pid=42 tid=10 badge=7 seq=23 status=0x00000000 latency_100ns=40\n");
+}
+#[test]
+fn an_interrupted_delay_reports_its_real_status() {
+    let _lock = lock();
+    let (mut probe, mut handler) = reset();
+    RESULT.store(0xC0, Ordering::Relaxed);
+    let driven = unsafe { probe.drive_due_timer_call(&mut handler, TimerId) };
+    RESULT.store(0, Ordering::Relaxed);
+    assert!(driven);
+    assert!(OUT.lock().unwrap().contains(" status=0x000000c0 "));
 }
 
 #[test]

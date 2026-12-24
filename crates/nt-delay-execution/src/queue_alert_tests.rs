@@ -38,10 +38,16 @@ fn an_alert_makes_only_its_exact_wait_due() {
     assert!(queue.alert_executor_waiting_exact(identity, infinite));
     assert!(queue.is_due_exact(infinite, NOW));
     assert!(!queue.is_due_exact(finite, NOW));
-    assert_eq!(queue.next_deadline(NOW), Some(100), "an alerted wait is due now");
+    assert_eq!(
+        queue.next_deadline(NOW),
+        Some(100),
+        "an alerted wait is due now"
+    );
 
     assert_eq!(queue.begin_executor_due_exact(identity, NOW, finite), None);
-    let due = queue.begin_executor_due_exact(identity, NOW, infinite).unwrap();
+    let due = queue
+        .begin_executor_due_exact(identity, NOW, infinite)
+        .unwrap();
     assert_eq!(due.waiter(), infinite);
     assert_eq!(queue.next_deadline(NOW), Some(110));
     assert_eq!(queue.finish_due_exact(due, true), Some(infinite));
@@ -53,8 +59,12 @@ fn an_alert_is_refused_for_an_entered_cancelled_or_foreign_wait() {
     let entered = waiting(&mut queue, due_time(-10, 90, 990), 7);
     let cancelled = waiting(&mut queue, Deadline::Infinite, 8);
     let identity = queue.identity().unwrap();
-    queue.begin_executor_due_exact(identity, NOW, entered).unwrap();
-    queue.begin_executor_cancel_waiting_exact(identity, cancelled).unwrap();
+    queue
+        .begin_executor_due_exact(identity, NOW, entered)
+        .unwrap();
+    queue
+        .begin_executor_cancel_waiting_exact(identity, cancelled)
+        .unwrap();
     assert!(!queue.alert_executor_waiting_exact(identity, entered));
     assert!(!queue.alert_executor_waiting_exact(identity, cancelled));
 
@@ -71,11 +81,15 @@ fn an_alert_survives_a_reoffered_attempt_but_not_slot_reuse() {
     let waiter = waiting(&mut queue, Deadline::Infinite, 7);
     let identity = queue.identity().unwrap();
     assert!(queue.alert_executor_waiting_exact(identity, waiter));
-    let due = queue.begin_executor_due_exact(identity, NOW, waiter).unwrap();
+    let due = queue
+        .begin_executor_due_exact(identity, NOW, waiter)
+        .unwrap();
     // SAFETY: this test queue has no worker, so the claim had no native effect.
     assert!(unsafe { queue.reoffer_executor_due_no_effect(due) });
     assert!(queue.is_due_exact(waiter, NOW));
-    let due = queue.begin_executor_due_exact(identity, NOW, waiter).unwrap();
+    let due = queue
+        .begin_executor_due_exact(identity, NOW, waiter)
+        .unwrap();
     assert!(queue.finish_due_exact(due, true).is_some());
 
     let next = waiting(&mut queue, Deadline::Infinite, 7);

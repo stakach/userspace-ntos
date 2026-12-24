@@ -153,7 +153,7 @@ class ExecutorProbeMarkerTests(unittest.TestCase):
 
 PARKED = b"[delay-route] parked pi=3 tid=512 n=1"
 SETTLED = (b"[delay-route] pi=3 pid=42 tid=512 badge=68 seq=9 "
-           b"status=0x0 latency_100ns=1200")
+           b"status=0x00000000 latency_100ns=1200")
 
 
 def delay_route_log(*lines):

@@ -459,6 +459,8 @@ pub(super) unsafe fn maintain(
         });
         if let Ok(Some(id)) = activated {
             crate::ipc_message::preserving_received(|| unsafe {
+                // An APC queued before this late activation found no wait to interrupt.
+                crate::delay_apc::request(&mut nt_handler, id.caller().tid);
                 reconcile_timer_caller_termination(&mut nt_handler, id.caller());
             });
         }

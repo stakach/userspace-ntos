@@ -623,7 +623,8 @@ pub(super) unsafe fn syscall_tail(
     }
     if let Some(deadline) = sc.park_delay_deadline {
         // CALLS owns the parked Call; due work runs only from top-level maintenance.
-        let parked = delay_park(&mut nt_handler, event_runtime, deadline, reply_main);
+        let parked = delay_park(
+            &mut nt_handler, event_runtime, deadline, reply_main, sc.park_delay_continuation);
         let selector = local().reply_main_slot.load(Ordering::Relaxed);
         match delay_park_tail(&parked, selector, reply_main) {
             DelayParkTail::Receive => {

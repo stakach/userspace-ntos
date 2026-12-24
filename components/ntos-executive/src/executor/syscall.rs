@@ -138,6 +138,9 @@ pub(super) struct SyscallOutcome<'a> {
     pub(super) park_keyed_release_rendezvous: Option<nt_user_host::keyed_event::KeyedEventRendezvous>,
     pub(super) park_keyed_release_wait_deadline: nt_delay_execution::Deadline,
     pub(super) park_delay_deadline: Option<nt_delay_execution::Deadline>,
+    /// Present only for an alertable delay.
+    pub(super) park_delay_continuation:
+        Option<nt_thread_start::amd64_context::UserApcContinuation>,
     pub(super) park_thread_alert_deadline: Option<nt_delay_execution::Deadline>,
     pub(super) park_io_completion_port: i64,
     pub(super) park_io_completion_key_out: u64,
@@ -200,6 +203,7 @@ impl<'a> SyscallOutcome<'a> {
             park_keyed_release_rendezvous: None,
             park_keyed_release_wait_deadline: nt_delay_execution::Deadline::Infinite,
             park_delay_deadline: None,
+            park_delay_continuation: None,
             park_thread_alert_deadline: None,
             park_io_completion_port: -1,
             park_io_completion_key_out: 0,

@@ -316,6 +316,20 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
         self.waiter
     }
 
+    /// Whether this row's wait can end now, by deadline or alert.
+    pub fn is_due(
+        &self,
+        queue: &Queue<TimerCallId<R>>,
+        now: nt_delay_execution::TimeSnapshot,
+    ) -> bool {
+        queue.identity() == Some(self.queue_identity) && queue.is_due_exact(self.waiter, now)
+    }
+
+    /// End this wait early. It stays parked here until its ordinary due claim.
+    pub fn alert(&self, queue: &mut Queue<TimerCallId<R>>) -> bool {
+        queue.alert_executor_waiting_exact(self.queue_identity, self.waiter)
+    }
+
     /// Atomically enter only this CALLS owner's due row. A foreign queue with copied fields
     /// cannot claim or strand another wait; a refusal returns the still-parked owner.
     pub fn begin_due_exact(

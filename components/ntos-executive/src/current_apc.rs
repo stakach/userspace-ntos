@@ -85,15 +85,7 @@ pub(crate) unsafe fn request(
             tcb,
         )
         .ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
-    let continuation = if handler.current_native_call_transport {
-        UserApcContinuation::NativeCall
-    } else {
-        UserApcContinuation::Fault {
-            resume_ip: handler.current_resume_ip,
-            resume_sp: handler.current_sp,
-            resume_flags: handler.current_flags,
-        }
-    };
+    let continuation = handler.current_user_apc_continuation();
     let claims = &mut *core::ptr::addr_of_mut!(CLAIMS);
     let vacant = claims.iter().position(Option::is_none);
     if vacant.is_none() {

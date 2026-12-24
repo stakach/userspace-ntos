@@ -15312,9 +15312,12 @@ pub(crate) unsafe fn reconcile_user_apc_file_wait(
 
 /// Reconcile every alertable wait class that can own a hosted thread continuation. Object/File
 /// acquisition interruptions retain their exact owners through APC effects; in-flight I/O first
-/// requests cancellation and stays owned until its real terminal completion wins the race.
+/// requests cancellation and stays owned until its real terminal completion wins the race. A
+/// parked delay becomes due and delivers the APC from its own completion.
 pub(crate) unsafe fn reconcile_user_apc_waits(nt_handler: &mut ExecNtHandler, tid: u64) -> bool {
-    crate::object_wait_apc::request(nt_handler, tid) || reconcile_user_apc_file_wait(nt_handler, tid)
+    crate::object_wait_apc::request(nt_handler, tid)
+        || reconcile_user_apc_file_wait(nt_handler, tid)
+        || crate::delay_apc::request(nt_handler, tid)
 }
 
 /// Transfer one general File syscall into its exact pending-IRP delivery owner. Synchronous

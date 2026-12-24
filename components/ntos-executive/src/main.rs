@@ -151,6 +151,7 @@ pub(crate) use service_sec_image::*;
 mod loader_trace_diag;
 pub(crate) use loader_trace_diag::*;
 mod exec_handler;
+mod delay_apc;
 mod delay_execution_capture;
 use exec_handler::lpc_connection_views::PendingLpcConnectionViews;
 mod desktop_observation;
@@ -17803,6 +17804,7 @@ unsafe fn delay_park(
     caller: crate::HostedThreadRuntime,
     deadline: nt_delay_execution::Deadline,
     reply_cap: u64,
+    continuation: Option<nt_thread_start::amd64_context::UserApcContinuation>,
 ) -> Result<(), spawn_hosts::shared_ingress::owner::runtime::TimerParkFailure> {
     use spawn_hosts::shared_ingress::owner::runtime::{
         park_timer_call, Error as CallsError, TimerParkFailure,
@@ -17820,6 +17822,9 @@ unsafe fn delay_park(
     let Some(activation) = delay_wait_activation(handler, caller.pi, caller.tid) else {
         return Err(no_effect());
     };
+    if continuation.is_some() && !delay_apc::reserve() {
+        return Err(no_effect());
+    }
     let Some(reply) = wait_reply_pool_ref().find_cap(reply_cap) else {
         return Err(no_effect());
     };
@@ -17841,7 +17846,12 @@ unsafe fn delay_park(
                 process_index: caller.pi,
                 parked_at_100ns: monotonic_time_100ns(),
             });
-    park_timer_call(caller.binding(), placement, reply, activation, deadline, diagnostic)?;
+    let parked =
+        park_timer_call(caller.binding(), placement, reply, activation, deadline, diagnostic);
+    if !matches!(parked, Err(TimerParkFailure::NoEffect(_))) {
+        delay_apc::parked(handler, caller.binding(), continuation);
+    }
+    parked?;
     DELAY_PARKED_COUNT.fetch_add(1, Ordering::Relaxed);
     thread_wait_state_mark_badge_waiting(handler, caller.badge);
     delay_route_census::observe_parked(caller.pi as u64, caller.tid);
@@ -25422,7 +25432,8 @@ struct ExecNtHandler {
     /// deadline conversion and the HPET-backed reply-cap park.
     delay_requested: bool,
     delay_interval_100ns: i64,
-    delay_alertable: bool,
+    /// Set for an alertable delay: where its caller resumes after an APC.
+    delay_continuation: Option<nt_thread_start::amd64_context::UserApcContinuation>,
     /// Owned NtWaitForAlertByThreadId admission; the loop binds its live Reply after dispatch.
     thread_alert_wait: Option<nt_delay_execution::Deadline>,
     /// Blocking completion remove side signal. `-1` means no park request; nonnegative is the

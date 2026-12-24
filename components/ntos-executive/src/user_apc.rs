@@ -58,3 +58,29 @@ pub(crate) unsafe fn stage_frame(
     }
     Ok(prepared.install)
 }
+
+/// Install a claimed APC in a blocked caller's context and consume it. On refusal nothing is
+/// installed and the claim is still held; the caller releases it.
+pub(crate) unsafe fn install_claimed(
+    handler: &mut ExecNtHandler,
+    caller: ProviderLogicalCaller,
+    claim: &mut nt_process::UserApcClaim,
+    continuation: UserApcContinuation,
+    return_status: u32,
+) -> Result<(), u32> {
+    if !handler.pm.validate_user_apc_claim(claim) {
+        return Err(nt_fs::STATUS_INVALID_HANDLE);
+    }
+    let install = stage_frame(handler, caller, claim.apc(), continuation, return_status)?;
+    // Copyout may reenter; `stage_frame` has already revalidated the caller.
+    if !handler.pm.validate_user_apc_claim(claim) {
+        return Err(nt_fs::STATUS_INVALID_HANDLE);
+    }
+    thread_context::write(caller.tcb(), &install, false)
+        .map_err(|_| nt_status::NtStatus::UNSUCCESSFUL.raw() as u32)?;
+    handler
+        .pm
+        .commit_user_apc_claim(claim)
+        .expect("installed user APC lost its exact queue claim");
+    Ok(())
+}
