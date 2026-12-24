@@ -139,6 +139,7 @@ mod nt_fs {
         Writable, InstalledPosition(u64), Unchanged,
     }
     pub const FILE_BASIC_INFORMATION: u32 = 4;
+    pub const FILE_END_OF_FILE_INFORMATION: u32 = 20;
     pub fn layered_set_information_decision(
         request: LayeredSetInformation, payload: &[u8],
     ) -> Result<LayeredSetInformationAction, u32> {
@@ -201,6 +202,8 @@ fn context_index(context: nt_fs::LayeredOpenContextId) -> Option<usize> {
 "#;
 
 const PARK: &str = r#"
+    fn resize_paging_file(&mut self, _: &IrpProjection, _: u64)
+        -> Option<Result<DispatchOutcome, NtStatus>> { panic!("only end-of-file updates resize") }
     fn park_basic(&mut self, irp: &IrpProjection,
         context: nt_fs::LayeredOpenContextId, overlay_file: u64,
         payload: &[u8]) -> Result<DispatchOutcome, NtStatus> {

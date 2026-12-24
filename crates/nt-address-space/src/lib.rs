@@ -421,6 +421,10 @@ impl RecycledFramePool {
         }
     }
 
+    pub fn available(&self) -> usize {
+        self.frames.len()
+    }
+
     pub fn acquire(&mut self) -> Option<u64> {
         let frame = self.frames.pop()?;
         self.remove_index(frame);
