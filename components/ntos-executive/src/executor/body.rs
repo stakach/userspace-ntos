@@ -49,6 +49,12 @@ unsafe fn serve(lp: &mut LoopState<'_>) -> ControlFlow<Turn, core::convert::Infa
                     parent: key.parent.sequence(),
                 }
             }
+            // The parent waits outside the loop or is quarantined: go on without an event.
+            Retry::Contained => {
+                lp.ingress.receive_page_progress.clear();
+                lp.ingress.receive_page_holder_ingress.clear();
+                return ControlFlow::Break(Turn::Rescan);
+            }
             Retry::Retained(stop) => stop,
         };
         lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;

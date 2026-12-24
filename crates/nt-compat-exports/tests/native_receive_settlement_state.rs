@@ -52,7 +52,7 @@ fn every_loop_predicate_reads_the_selected_accessor() {
             "{predicate} must derive from selected(row)",
         );
     }
-    let take = function("take_outer_boundary()");
+    let take = function("take_settlement_boundary(");
     assert!(take.contains("receive.state.is_rejected()"));
     assert!(take.contains("receive.state.transfer()"));
 }

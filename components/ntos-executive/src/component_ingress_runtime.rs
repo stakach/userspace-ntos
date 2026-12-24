@@ -87,6 +87,7 @@ pub(crate) use hosted::{
     stop_and_cancel_hosted, stop_hosted_caller, take_hosted_with,
     HostedHandoffRefused, quarantine_refused_handoff, fail_quarantined_native_call,
     bind_receive_settlement, prepare_receive_settlement, take_outer_boundary, outer_boundary_ready,
+    let_receive_parent_wait, retire_finished_root_reply, take_waiting_boundary,
     OuterBoundaryError,
     ReceiveSettlementBoundary, ReceiveChildObservation, RootReplyImportOutcome,
     receive_child_pending, receive_child_pending_exact, receive_child_is_current, receive_child_observation,

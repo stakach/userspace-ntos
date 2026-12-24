@@ -856,6 +856,20 @@ pub(super) unsafe fn ordinary_ready(instance_index: usize) -> bool {
         nt_hosted_runtime::WorkerLaneDecision::Existing(_))
 }
 
+/// Whether an IRP for this instance enters an idle worker because its primary is parked under a
+/// nested child. Readiness checks and the dispatcher both ask this, so a row that looks ready is
+/// not then refused for its lane (#850).
+pub(super) unsafe fn nested_primary_uses_worker(instance_index: usize) -> bool {
+    hosted_ingress_sources::primary_route(instance_index).is_some_and(|route| {
+        matches!(runtime::ready_for_admission(route), Ok(false))
+            && runtime::nested::transient_nested_parent(route).is_some()
+            && nt_hosted_runtime::select_ordinary_irp_lane(
+                nt_hosted_runtime::OrdinaryPrimaryDisposition::ParkedUnderChild,
+                ordinary_ready(instance_index),
+            ) == nt_hosted_runtime::OrdinaryIrpLane::Worker
+    })
+}
+
 /// A retained worker startup needs one owned retry even without a lane-idle event.
 pub(super) unsafe fn startup_retry_progress(
     instance_index: usize,

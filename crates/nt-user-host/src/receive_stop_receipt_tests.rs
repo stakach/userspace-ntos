@@ -89,9 +89,6 @@ fn page_boundary_sub_causes_follow_the_design_classes() {
     for stop in [
         PageBoundaryStop::ReplyMainSlotBusy,
         PageBoundaryStop::Boundary(refusal(Check::CallbackStorage, Cause::None)),
-        PageBoundaryStop::Boundary(refusal(Check::Readiness, Cause::Lane(LaneError::NoCapacity))),
-        PageBoundaryStop::Boundary(refusal(Check::Install, Cause::Ingress(8))),
-        PageBoundaryStop::Boundary(refusal(Check::Consume, Cause::Ingress(11))),
     ] {
         assert_eq!(page_boundary(stop).class(), StopClass::Retry, "{stop:?}");
     }
@@ -168,5 +165,16 @@ fn faults_are_contained_and_lost_wakes_stop() {
         (PageInIdentityStop::UnrelatedDeferRefused, StopClass::Retry),
     ] {
         assert_eq!(ReceiveStopReceipt::PageInIdentity(stop).class(), class, "{stop:?}");
+    }
+}
+
+/// #727 7f: Install and Consume compare fixed identities, so trying again gives the same answer.
+#[test]
+fn an_identity_refusal_at_the_boundary_is_a_stop() {
+    use crate::receive_boundary_refusal::{
+        ReceiveBoundaryCause as Cause, ReceiveBoundaryCheck as Check,
+    };
+    for stop in [refusal(Check::Install, Cause::Ingress(8)), refusal(Check::Consume, Cause::Ingress(11))] {
+        assert_eq!(boundary_class(stop), StopClass::Stop, "{stop:?}");
     }
 }
