@@ -95,6 +95,8 @@ pub use symbolic_link::{
 };
 #[cfg(test)]
 mod hive_retained_mutation_tests;
+#[cfg(test)]
+mod hive_rename_tests;
 pub use hardware_profile::{HardwareProfileAlias, HardwareProfileError};
 pub use io::{
     FaultInjectionHiveIoProvider, FlushMode, HiveBootError, HiveFlushError, HiveIoError,
