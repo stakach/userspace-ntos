@@ -297,47 +297,31 @@ fn late_openif_authorization_uses_retained_request_not_new_creation_grant() {
 
 #[test]
 fn data_section_name_is_admitted_before_metadata_or_backing_effects() {
-    let file = source("exec_handler.rs");
-    struct CreateArm(Vec<String>);
-    impl<'ast> Visit<'ast> for CreateArm {
-        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-            if matches!(&arm.pat, syn::Pat::Path(path)
-                if path.path.segments.last().unwrap().ident == "NtCreateSection")
-            {
-                let syn::Expr::Unsafe(body) = &*arm.body else {
-                    panic!("section service body");
-                };
-                for statement in &body.block.stmts {
-                    // SEC_IMAGE has its own existing named-image admission. Inspect only DATA.
-                    if let syn::Stmt::Expr(syn::Expr::If(branch), _) = statement {
-                        struct ImageBranch(bool);
-                        impl<'ast> Visit<'ast> for ImageBranch {
-                            fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
-                                self.0 |= path.path.segments.last().unwrap().ident == "SEC_IMAGE";
-                            }
-                        }
-                        let mut image = ImageBranch(false);
-                        image.visit_expr(&branch.cond);
-                        if image.0 {
-                            continue;
-                        }
-                    }
-                    let mut calls = Calls::default();
-                    calls.visit_stmt(statement);
-                    self.0.extend(calls.0);
+    let file = source("exec_section_create_service.rs");
+    let mut create = Calls::default();
+    for statement in &method(&file, "nt_create_section").stmts {
+        // SEC_IMAGE has its own existing named-image admission. Inspect only DATA.
+        if let syn::Stmt::Expr(syn::Expr::If(branch), _) = statement {
+            struct ImageBranch(bool);
+            impl<'ast> Visit<'ast> for ImageBranch {
+                fn visit_expr_path(&mut self, path: &'ast syn::ExprPath) {
+                    self.0 |= path.path.segments.last().unwrap().ident == "SEC_IMAGE";
                 }
             }
-            syn::visit::visit_arm(self, arm);
+            let mut image = ImageBranch(false);
+            image.visit_expr(&branch.cond);
+            if image.0 {
+                continue;
+            }
         }
+        create.visit_stmt(statement);
     }
-    let mut arm = CreateArm(Vec::new());
-    arm.visit_file(&file);
-    let admission = arm
+    let admission = create
         .0
         .iter()
         .position(|name| name == "prepare_data_section_name")
         .expect("named DATA Section namespace/collision admission precedes backing effects");
-    let delegated = arm
+    let delegated = create
         .0
         .iter()
         .position(|name| name == "create_admitted_data_section")

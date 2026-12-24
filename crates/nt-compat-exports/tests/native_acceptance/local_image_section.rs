@@ -1,23 +1,16 @@
-use syn::{visit::Visit, Expr, Pat};
+use syn::{visit::Visit, Expr};
 
-fn image_section_arm() -> syn::Arm {
-    struct Arm(Option<syn::Arm>);
-    impl<'ast> Visit<'ast> for Arm {
-        fn visit_arm(&mut self, arm: &'ast syn::Arm) {
-            if matches!(&arm.pat, Pat::Path(path)
-                if path.path.segments.last().is_some_and(|segment| segment.ident == "NtCreateSection"))
-            {
-                self.0 = Some(arm.clone());
-            }
-            syn::visit::visit_arm(self, arm);
-        }
-    }
+fn create_section_service() -> syn::Block {
     let source = syn::parse_file(include_str!(
-        "../../../../components/ntos-executive/src/exec_handler.rs"
+        "../../../../components/ntos-executive/src/exec_section_create_service.rs"
     )).unwrap();
-    let mut arm = Arm(None);
-    arm.visit_file(&source);
-    arm.0.expect("actual NtCreateSection service arm")
+    source.items.into_iter().find_map(|item| match item {
+        syn::Item::Impl(item) => item.items.into_iter().find_map(|member| match member {
+            syn::ImplItem::Fn(method) if method.sig.ident == "nt_create_section" => Some(method.block),
+            _ => None,
+        }),
+        _ => None,
+    }).expect("actual NtCreateSection service")
 }
 
 #[derive(Default)]
@@ -47,7 +40,7 @@ impl<'ast> Visit<'ast> for OrderedCalls {
 #[test]
 fn section_creation_validates_scalar_contract_before_user_capture() {
     let mut calls = OrderedCalls::default();
-    calls.visit_arm(&image_section_arm());
+    calls.visit_block(&create_section_service());
     let validation = calls.0.iter().position(|name| name == "validate_section_creation_parameters")
         .expect("public section creation must validate allocation attributes and page protection before probing pointers");
     for capture in ["probe_copy_scalar", "process_memory_read_status", "lookup_native_section_file_source",
@@ -60,7 +53,7 @@ fn section_creation_validates_scalar_contract_before_user_capture() {
 #[test]
 fn section_output_probe_precedes_maximum_size_file_and_object_attributes_capture() {
     let mut calls = OrderedCalls::default();
-    calls.visit_arm(&image_section_arm());
+    calls.visit_block(&create_section_service());
     let probe = calls.0.iter().position(|name| name == "probe_copy_scalar")
         .expect("public SectionHandle output probe");
     for capture in ["process_memory_read_status", "lookup_native_section_file_source", "capture_named_object_attributes"] {
@@ -111,7 +104,7 @@ impl<'ast> Visit<'ast> for LocalImageAdmission {
 #[test]
 fn sec_image_admits_exact_local_file_source_not_only_preloaded_boot_images() {
     let mut admission = LocalImageAdmission::default();
-    admission.visit_arm(&image_section_arm());
+    admission.visit_block(&create_section_service());
     assert!(admission.disk && admission.overlay,
         "SEC_IMAGE must admit canonical DiskFile/OverlayFile sources, not reject ordinary installed executables outside the boot image catalog");
     assert!(admission.admitted_source,

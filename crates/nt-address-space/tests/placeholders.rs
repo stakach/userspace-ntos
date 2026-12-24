@@ -1,8 +1,9 @@
 //! Placeholder reservations, following Wine's `test_NtAllocateVirtualMemoryEx`.
 
 use nt_address_space::placeholder::PlaceholderUse;
+use nt_address_space::view_space::UnmappedSpace;
 use nt_address_space::{
-    VmExtentState, VmRegionMap, MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS,
+    VmExtentState, VmRegionMap, MEM_COMMIT, MEM_DECOMMIT, MEM_MAPPED, MEM_PRIVATE, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS,
     PAGE_READONLY, PAGE_READWRITE, STATUS_CONFLICTING_ADDRESSES, STATUS_FREE_VM_NOT_AT_BASE,
     STATUS_INVALID_PARAMETER, STATUS_INVALID_PARAMETER_3, STATUS_MEMORY_NOT_ALLOCATED,
     STATUS_UNABLE_TO_FREE_VM,
@@ -70,18 +71,18 @@ fn a_placeholder_is_replaced_whole_and_can_come_back() {
     let committed = MEM_RESERVE | MEM_COMMIT;
     assert_eq!(map.allocate(Some(BASE), SIZE, MEM_COMMIT, PAGE_READWRITE),
         Err(STATUS_CONFLICTING_ADDRESSES));
-    assert_eq!(map.replace_placeholder(BASE, 0x1000, committed, PAGE_READWRITE),
+    assert_eq!(map.replace_placeholder(BASE, 0x1000, committed, PAGE_READWRITE, MEM_PRIVATE),
         Err(STATUS_CONFLICTING_ADDRESSES));
-    map.replace_placeholder(BASE, SIZE, committed, PAGE_READONLY).unwrap();
+    map.replace_placeholder(BASE, SIZE, committed, PAGE_READONLY, MEM_PRIVATE).unwrap();
     let extent = map.extent_at(BASE).unwrap();
     assert_eq!((extent.state, extent.protection), (VmExtentState::Committed, PAGE_READONLY));
-    assert_eq!(map.replace_placeholder(BASE, SIZE, committed, PAGE_READONLY),
+    assert_eq!(map.replace_placeholder(BASE, SIZE, committed, PAGE_READONLY, MEM_PRIVATE),
         Err(STATUS_INVALID_PARAMETER));
 
     assert_eq!(map.free(BASE, SIZE, PRESERVE).unwrap().size, SIZE);
     let extent = map.extent_at(BASE).unwrap();
     assert_eq!((extent.state, extent.protection), (VmExtentState::Reserved, PAGE_NOACCESS));
-    map.replace_placeholder(BASE, SIZE, MEM_RESERVE, PAGE_READWRITE).unwrap();
+    map.replace_placeholder(BASE, SIZE, MEM_RESERVE, PAGE_READWRITE, MEM_PRIVATE).unwrap();
     map.allocate(Some(BASE), SIZE, MEM_COMMIT, PAGE_READWRITE).unwrap();
 }
 
@@ -105,7 +106,7 @@ fn a_split_from_the_middle_leaves_three_allocations() {
     assert_eq!(allocations(&map),
         [(BASE, 0x8000), (BASE + 0x8000, 0x4000), (BASE + 0xc000, 0x4000)]);
     // Each one is released, replaced or split on its own.
-    map.replace_placeholder(BASE + 0xc000, 0x4000, MEM_RESERVE, PAGE_READWRITE).unwrap();
+    map.replace_placeholder(BASE + 0xc000, 0x4000, MEM_RESERVE, PAGE_READWRITE, MEM_PRIVATE).unwrap();
     map.free(BASE + 0x8000, 0, MEM_RELEASE).unwrap();
     assert_eq!(map.free(BASE + 0x8000, 0, MEM_RELEASE), Err(STATUS_MEMORY_NOT_ALLOCATED));
     assert_eq!(allocations(&map), [(BASE, 0x8000), (BASE + 0xc000, 0x4000)]);
@@ -114,7 +115,7 @@ fn a_split_from_the_middle_leaves_three_allocations() {
 #[test]
 fn part_of_a_replaced_placeholder_can_become_one_again() {
     let mut map = placeholder();
-    map.replace_placeholder(BASE, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).unwrap();
+    map.replace_placeholder(BASE, SIZE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, MEM_PRIVATE).unwrap();
     map.free(BASE, 0x4000, PRESERVE).unwrap();
     assert_eq!(allocations(&map), [(BASE, 0x4000), (BASE + 0x4000, 0xc000)]);
     assert_eq!(map.extent_at(BASE + 0x4000).unwrap().state, VmExtentState::Committed);
@@ -143,7 +144,7 @@ fn only_whole_adjacent_placeholders_coalesce() {
     assert_eq!(allocations(&map), [(BASE, SIZE)]);
 
     map.free(BASE, 0x4000, PRESERVE).unwrap();
-    map.replace_placeholder(BASE + 0x4000, 0xc000, MEM_RESERVE, PAGE_READWRITE).unwrap();
+    map.replace_placeholder(BASE + 0x4000, 0xc000, MEM_RESERVE, PAGE_READWRITE, MEM_PRIVATE).unwrap();
     assert_eq!(map.free(BASE, SIZE, COALESCE), Err(STATUS_CONFLICTING_ADDRESSES));
     map.free(BASE + 0x4000, 0xc000, MEM_RELEASE).unwrap();
     assert_eq!(map.free(BASE, SIZE, COALESCE), Err(STATUS_CONFLICTING_ADDRESSES));
@@ -153,5 +154,34 @@ fn only_whole_adjacent_placeholders_coalesce() {
 fn a_placeholder_keeps_its_kind_through_a_decommit() {
     let mut map = placeholder();
     map.free(BASE, SIZE, MEM_DECOMMIT).unwrap();
-    map.replace_placeholder(BASE, SIZE, MEM_RESERVE, PAGE_READWRITE).unwrap();
+    map.replace_placeholder(BASE, SIZE, MEM_RESERVE, PAGE_READWRITE, MEM_PRIVATE).unwrap();
+}
+
+/// Wine's `test_mapping_placeholder`: a view replaces a placeholder and leaves one behind.
+#[test]
+fn a_view_replaces_a_placeholder_and_can_leave_one_behind() {
+    let committed = MEM_RESERVE | MEM_COMMIT;
+    let mut map = placeholder();
+    map.replace_placeholder(BASE, SIZE, committed, PAGE_READWRITE, MEM_MAPPED).unwrap();
+    assert_eq!(map.extent_at(BASE).unwrap().type_, MEM_MAPPED);
+
+    let plan = map.retire_mapped(BASE + 0x1000, UnmappedSpace::Placeholder).unwrap();
+    assert_eq!((plan.base, plan.size), (BASE, SIZE));
+    map.replace_placeholder(BASE, SIZE, committed, PAGE_READWRITE, MEM_MAPPED).unwrap();
+
+    map.retire_mapped(BASE, UnmappedSpace::Free).unwrap();
+    assert_eq!(map.extent_at(BASE), None);
+}
+
+#[test]
+fn a_view_that_replaced_nothing_leaves_no_placeholder() {
+    let mut map = Map::new(BASE, 0x100_0000);
+    let committed = MEM_RESERVE | MEM_COMMIT;
+    map.allocate_mapped_between(Some(BASE), SIZE, committed, PAGE_READWRITE, BASE, 0x100_0000)
+        .unwrap();
+    assert_eq!(
+        map.retire_mapped(BASE, UnmappedSpace::Placeholder),
+        Err(STATUS_CONFLICTING_ADDRESSES)
+    );
+    assert_eq!(map.extent_at(BASE).unwrap().type_, MEM_MAPPED);
 }

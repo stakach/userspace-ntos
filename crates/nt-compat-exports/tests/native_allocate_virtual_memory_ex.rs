@@ -38,3 +38,22 @@ fn placeholders_use_the_prepared_region_map() {
     let commit = at("prepare_process_commit_charge(");
     assert!(snapshot < replace && replace < commit && mark < commit);
 }
+
+/// #28: both section view services share one path, and a view replaces its placeholder in the same
+/// prepared map the mapping commits.
+#[test]
+fn views_replace_placeholders_in_the_prepared_region_map() {
+    let views = include_str!("../../../components/ntos-executive/src/exec_section_views.rs");
+    assert_eq!(views.matches("self.map_view_of_section(\n").count(), 2);
+    assert_eq!(views.matches("self.unmap_view_of_section(").count(), 2);
+    let admit = views.find("request.space.admit(base_in, section_offset)").unwrap();
+    assert!(admit < views.find("self.map_generic_section_view_internal(").unwrap());
+
+    let start = HANDLER.find("unsafe fn map_generic_section_view_internal(").unwrap();
+    let body = &HANDLER[start..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let snapshot = body.find("*before = *vm_map;").unwrap();
+    let replace = body.find("after.replace_placeholder(").unwrap();
+    let commit = body.find("*vm_map = *after;").unwrap();
+    assert!(snapshot < replace && replace < commit);
+}

@@ -1,6 +1,7 @@
 //! Canonical SEC_IMAGE views, independent of loader filenames and legacy DLL handles.
 
 use super::*;
+use nt_address_space::view_space::ViewSpace;
 use crate::native_image_sections::NativeImageSectionId;
 use nt_memory_manager::image_section::{ImageMappedViewPhase, ImageViewRef};
 use nt_address_space::ImageFaultObservation;
@@ -76,25 +77,25 @@ impl ExecNtHandler {
     }
 
     pub(super) unsafe fn map_native_image_section_view(
-        &mut self, args: &[u64], previous_mode: nt_syscall::ProcessorMode,
+        &mut self, request: &section_views::MapViewRequest, previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<Option<u32>, u32> {
         let caller = self.native_handle_caller(previous_mode)?;
-        let handle = match self.pm.lookup_native_section_handle(caller, args[0]) {
+        let handle = match self.pm.lookup_native_section_handle(caller, request.section) {
             Ok(handle) => handle,
             Err(nt_process::STATUS_INVALID_HANDLE) => return Ok(None),
             Err(status) => return Err(status),
         };
         let Some(id) = NativeImageSectionId::from_section_id(handle.section()) else { return Ok(None); };
-        let requested_protection = nt_ulong_arg(args[9]);
+        let requested_protection = request.protection;
         let required = nt_memory_manager::section_view_access::required_section_map_access(requested_protection)?;
         if caller.mode() == nt_types::AccessMode::UserMode && handle.granted_access() & required != required {
             return Err(nt_process::STATUS_ACCESS_DENIED);
         }
-        nt_address_space::image_view_placement::validate_x64_map_view_inherit_disposition(args[7])?;
-        if nt_ulong_arg(args[8]) & !nt_address_space::MEM_TOP_DOWN != 0 {
+        nt_address_space::image_view_placement::validate_x64_map_view_inherit_disposition(request.inherit)?;
+        if request.allocation_type & !nt_address_space::MEM_TOP_DOWN != 0 {
             return Err(nt_process::STATUS_INVALID_PARAMETER);
         }
-        let (pid, pi) = self.resolve_process_for_access(args[1], 0x0008)?;
+        let (pid, pi) = self.resolve_process_for_access(request.process, 0x0008)?;
         let process = self.capture_process_identity(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         if self.pm.process(pid).is_none_or(|process| matches!(process.state,
             nt_process::ProcessState::Exiting | nt_process::ProcessState::Terminated))
@@ -103,19 +104,23 @@ impl ExecNtHandler {
         let target = (&*ctx.procs).get(pi).copied().filter(|target| target.pml4 != 0 && target.scratch_base != 0)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         // Capture pointers through the syscall caller, not the target process's VSpace.
-        self.probe_copy_output(self.pi, args[2], 8)?;
-        self.probe_copy_output(self.pi, args[6], 8)?;
+        self.probe_copy_output(self.pi, request.base_pointer, 8)?;
+        self.probe_copy_output(self.pi, request.size_pointer, 8)?;
         let mut bytes = [0; 8];
-        self.process_memory_read_status(self.pi, args[2], &mut bytes)?;
+        self.process_memory_read_status(self.pi, request.base_pointer, &mut bytes)?;
         let base = u64::from_le_bytes(bytes);
-        self.process_memory_read_status(self.pi, args[6], &mut bytes)?;
+        self.process_memory_read_status(self.pi, request.size_pointer, &mut bytes)?;
         let requested_size = u64::from_le_bytes(bytes);
-        let offset = if args[5] != 0 {
-            self.probe_copy_output(self.pi, args[5], 8)?;
-            self.process_memory_read_status(self.pi, args[5], &mut bytes)?;
+        let offset = if request.offset_pointer != 0 {
+            self.probe_copy_output(self.pi, request.offset_pointer, 8)?;
+            self.process_memory_read_status(self.pi, request.offset_pointer, &mut bytes)?;
             u64::from_le_bytes(bytes)
         } else { 0 };
         if offset & 0xffff != 0 { return Err(0xc000_0220); } // STATUS_MAPPED_ALIGNMENT
+        request.space.admit(base, offset)?;
+        if request.space.replaces_placeholder() {
+            return Err(nt_process::STATUS_INVALID_PARAMETER);
+        }
         let source = self.image_sections.source(id).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         if !source.has_readable_image() { return Err(STATUS_NOT_SUPPORTED); }
         let pe = &source.layout;
@@ -125,10 +130,14 @@ impl ExecNtHandler {
         if size > remaining { return Err(0xc000_001f); }
         let size = size.checked_add(0xfff).map(|size| size & !0xfff).ok_or(0xc000_001f_u32)?;
         let preferred = pe.headers().image_base.checked_add(offset).ok_or(0xc000_007b_u32)?;
+        let (vad_space, zero_bits) = match request.space {
+            ViewSpace::ZeroBits(raw) => (VmPlacement::below(USER_ADDRESS_LIMIT), raw),
+            ViewSpace::Extended { .. } => (request.space.placement(base, USER_ADDRESS_LIMIT)?, 0),
+        };
         let mut placement_request = nt_address_space::image_view_placement::ImageViewPlacementRequest {
             preferred_base: preferred, requested_base: (base != 0).then_some(base),
             alternate_base: None, image_size: size,
-            highest_admitted_address: USER_ADDRESS_LIMIT - 1, zero_bits: args[3],
+            highest_admitted_address: USER_ADDRESS_LIMIT - 1, zero_bits,
         };
         if base != 0 {
             // Explicit ZeroBits/range rejection precedes even the serialized VAD conflict query.
@@ -140,18 +149,20 @@ impl ExecNtHandler {
         let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
         *before = *process_vm_region_map(pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         let allocation_type = nt_address_space::MEM_RESERVE | nt_address_space::MEM_COMMIT
-            | (nt_ulong_arg(args[8]) & nt_address_space::MEM_TOP_DOWN);
+            | (request.allocation_type & nt_address_space::MEM_TOP_DOWN);
         let candidate = if base != 0 { base } else { preferred };
+        // The preferred base may lie outside what the caller allows.
+        let candidate = (base != 0 || vad_space.contains(preferred, size)).then_some(candidate);
         let allocation = match allocate_vad_avoiding_fixed_authorities(
-            before, after, VmVadKind::Mapped, pi, Some(candidate), size,
+            before, after, VmVadKind::Mapped, pi, candidate, size,
             allocation_type, nt_address_space::PAGE_READONLY,
-            VmPlacement::below(USER_ADDRESS_LIMIT),
+            vad_space,
         ) {
             Ok(plan) => plan,
             Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES) if base == 0 =>
                 allocate_vad_avoiding_fixed_authorities(before, after, VmVadKind::Mapped, pi,
                     None, size, allocation_type, nt_address_space::PAGE_READONLY,
-                    VmPlacement::below(USER_ADDRESS_LIMIT))?,
+                    vad_space)?,
             Err(status) => return Err(status),
         };
         placement_request.alternate_base = Some(allocation.base);
@@ -200,23 +211,30 @@ impl ExecNtHandler {
         self.image_sections.publish_mapped_view(view).map_err(image_section_create::map_image_error)?;
         emit_image_view_transition(observation, ImageViewTransitionKind::Mapped, self.native_image_views.len());
         // A committed view survives late user publication faults, just as the reference NT map.
-        self.process_memory_write_checked(self.pi, args[6], &placement.size.to_le_bytes())
+        self.process_memory_write_checked(self.pi, request.size_pointer, &placement.size.to_le_bytes())
             .map_err(nt_address_space::copy::MemoryCopyFailure::status)?;
-        self.process_memory_write_checked(self.pi, args[2], &placement.base.to_le_bytes())
+        self.process_memory_write_checked(self.pi, request.base_pointer, &placement.base.to_le_bytes())
             .map_err(nt_address_space::copy::MemoryCopyFailure::status)?;
-        if args[5] != 0 {
-            self.process_memory_write_checked(self.pi, args[5], &offset.to_le_bytes())
+        if request.offset_pointer != 0 {
+            self.process_memory_write_checked(self.pi, request.offset_pointer, &offset.to_le_bytes())
                 .map_err(nt_address_space::copy::MemoryCopyFailure::status)?;
         }
         Ok(Some(placement.status))
     }
 
+    pub(super) fn native_image_view_contains(&self, pi: usize, base: u64) -> bool {
+        self.native_image_view_index(pi, base).is_some()
+    }
+
+    fn native_image_view_index(&self, pi: usize, base: u64) -> Option<usize> {
+        self.native_image_views.iter().position(|row| row.descriptor.pi == pi
+            && base >= row.descriptor.base && base - row.descriptor.base < row.descriptor.size)
+    }
+
     pub(crate) unsafe fn unmap_native_image_view(
         &mut self, pi: usize, base: u64,
     ) -> Result<bool, u32> {
-        let Some(index) = self.native_image_views.iter().position(|row| row.descriptor.pi == pi
-            && base >= row.descriptor.base && base - row.descriptor.base < row.descriptor.size)
-        else { return Ok(false); };
+        let Some(index) = self.native_image_view_index(pi, base) else { return Ok(false); };
         let descriptor = self.native_image_views[index].descriptor;
         if !self.native_image_view_is_current(descriptor) { return Err(nt_process::STATUS_INVALID_HANDLE); }
         if self.secured_virtual_memory.conflicts_with_delete(u64::from(descriptor.process.pid), descriptor.base, descriptor.size) {

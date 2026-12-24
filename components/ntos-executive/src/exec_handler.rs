@@ -7,6 +7,7 @@
 use crate::*;
 use nt_address_space::extended_allocation::VmPlacement;
 use nt_address_space::placeholder::PlaceholderUse;
+use nt_address_space::view_space::{UnmappedSpace, ViewSpace};
 use crate::provider_local_event::trace as trace_provider_local_event;
 use nt_io_abi::major;
 use nt_io_manager::{LocalFileObject, PendingFileRoute};
@@ -322,6 +323,10 @@ pub(crate) mod image_process_create;
 mod uuid;
 #[path = "exec_remove_io_completion.rs"]
 mod remove_io_completion;
+#[path = "exec_section_views.rs"]
+mod section_views;
+#[path = "exec_section_create_service.rs"]
+mod section_create_service;
 #[path = "exec_next_object.rs"]
 mod next_object;
 #[path = "exec_object_compare_timer_resolution.rs"]
@@ -18493,7 +18498,8 @@ impl ExecNtHandler {
         *before = *vm_map;
         let plan = if placeholder == PlaceholderUse::Replace {
             *after = *before;
-            after.replace_placeholder(base_in, want, allocation_type, protection)?
+            after.replace_placeholder(
+                base_in, want, allocation_type, protection, nt_address_space::MEM_PRIVATE)?
         } else {
             allocate_vad_avoiding_fixed_authorities(
                 before,
@@ -31776,7 +31782,7 @@ impl ExecNtHandler {
             request.base_address,
             request.view_size,
             section_offset,
-            request.zero_bits,
+            ViewSpace::ZeroBits(request.zero_bits),
             request.allocation_type,
             request.win32_protect,
         )
@@ -31862,7 +31868,7 @@ impl ExecNtHandler {
         base_in: u64,
         view_size_in: u64,
         section_offset: u64,
-        zero_bits: u64,
+        space: ViewSpace,
         allocation_type: u32,
         win32_protect: u32,
     ) -> Result<nt_memory_manager::GenericSectionView, u32> {
@@ -31895,31 +31901,20 @@ impl ExecNtHandler {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
         let remaining = section.size - section_offset;
-        let wanted = if view_size_in == 0 {
-            remaining
-        } else {
-            view_size_in.min(remaining)
-        };
+        let wanted = space.view_size(view_size_in, remaining)?;
         let map_size = wanted
             .checked_add(0xfff)
             .map(|value| value & !0xfff)
             .filter(|&value| value != 0)
             .ok_or(STATUS_INVALID_VIEW_SIZE)?;
-        let zero_bits_count = nt_address_space::image_view_placement::x64_map_view_zero_bits_count(
-            zero_bits,
-        )?;
-        let placement_limit = if base_in == 0 && zero_bits_count != 0 {
-            PRIVATE_VM_LIMIT.min((u64::MAX >> zero_bits_count).saturating_add(1))
-        } else {
-            PRIVATE_VM_LIMIT
-        };
+        let placement = space.placement(base_in, PRIVATE_VM_LIMIT)?;
         let view_protection = if win32_protect == 0 {
             section.protection
         } else {
             win32_protect
         };
         nt_address_space::validate_allocate_parameters(
-            u64::from(zero_bits_count),
+            0,
             nt_address_space::MEM_RESERVE
                 | nt_address_space::MEM_COMMIT
                 | (allocation_type & nt_address_space::MEM_TOP_DOWN),
@@ -31935,19 +31930,26 @@ impl ExecNtHandler {
         let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
         let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
         *before = *vm_map;
-        let plan = allocate_vad_avoiding_fixed_authorities(
-            before,
-            after,
-            VmVadKind::Mapped,
-            target_pi,
-            (base_in != 0).then_some(base_in),
-            map_size,
-            nt_address_space::MEM_RESERVE
-                | nt_address_space::MEM_COMMIT
-                | (allocation_type & nt_address_space::MEM_TOP_DOWN),
-            view_protection,
-            VmPlacement::below(placement_limit),
-        )?;
+        let vad_type = nt_address_space::MEM_RESERVE
+            | nt_address_space::MEM_COMMIT
+            | (allocation_type & nt_address_space::MEM_TOP_DOWN);
+        let plan = if space.replaces_placeholder() {
+            *after = *before;
+            after.replace_placeholder(
+                base_in, map_size, vad_type, view_protection, nt_address_space::MEM_MAPPED)?
+        } else {
+            allocate_vad_avoiding_fixed_authorities(
+                before,
+                after,
+                VmVadKind::Mapped,
+                target_pi,
+                (base_in != 0).then_some(base_in),
+                map_size,
+                vad_type,
+                view_protection,
+                placement,
+            )?
+        };
         let mapped_commit = if matches!(
             view_protection & 0xff,
             nt_address_space::PAGE_WRITECOPY | nt_address_space::PAGE_EXECUTE_WRITECOPY
@@ -32026,6 +32028,7 @@ impl ExecNtHandler {
         target_pi: usize,
         base: u64,
         expected: Option<nt_memory_manager::GenericSectionView>,
+        space: UnmappedSpace,
     ) -> Result<bool, u32> {
         let Some(ctx) = self.loop_ctx else {
             return Ok(false);
@@ -32051,6 +32054,7 @@ impl ExecNtHandler {
         // held across provider I/O; the coordinator revalidates it before final publication.
         nt_user_host::section_view_retirement::prepare_generic_section_view_retirement(
             view,
+            space,
             generic_sections,
             process_vm_region_map(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
@@ -32090,6 +32094,7 @@ impl ExecNtHandler {
         }
         nt_user_host::section_view_retirement::prepare_generic_section_view_retirement(
             view,
+            space,
             generic_sections,
             process_vm_region_map(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
@@ -32104,6 +32109,7 @@ impl ExecNtHandler {
         }
         nt_user_host::section_view_retirement::commit_generic_section_view_retirement(
             view,
+            space,
             generic_sections,
             process_vm_region_map_mut(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table_mut(target_pi)
@@ -32179,6 +32185,7 @@ impl ExecNtHandler {
         let committed_scratch = &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER);
         nt_user_host::section_view_retirement::prepare_generic_section_view_retirement(
             view,
+            UnmappedSpace::Free,
             &*ctx.generic_sections,
             process_vm_region_map(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
@@ -32202,6 +32209,7 @@ impl ExecNtHandler {
         }
         nt_user_host::section_view_retirement::commit_generic_section_view_retirement(
             view,
+            UnmappedSpace::Free,
             &mut *ctx.generic_sections,
             process_vm_region_map_mut(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table_mut(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
@@ -38560,99 +38568,14 @@ impl ExecNtHandler {
             // NtUnmapViewOfSection(ProcessHandle, BaseAddress). Generic data views are real VADs
             // and are reclaimed through the VM map; image views clear the hosted image mapping and
             // report Dbgk unloads only when the base names a tracked image view.
+            NativeService::NtMapViewOfSectionEx => unsafe {
+                self.nt_map_view_of_section_ex(args, ctx.previous_mode)
+            },
+            NativeService::NtUnmapViewOfSectionEx => unsafe {
+                self.nt_unmap_view_of_section_ex(args)
+            },
             NativeService::NtUnmapViewOfSection => unsafe {
-                const PROCESS_VM_OPERATION: u32 = 0x0008;
-                const STATUS_NOT_MAPPED_VIEW: u32 = 0xC000_0019;
-                let base = args.get(1).copied().unwrap_or(0);
-                if base > 0x0000_07ff_fffe_ffff {
-                    return STATUS_NOT_MAPPED_VIEW;
-                }
-                let (target_pid, target_pi) =
-                    match self.resolve_process_for_access(args[0], PROCESS_VM_OPERATION) {
-                        Ok(target) => target,
-                        Err(status) => return status,
-                    };
-                match self.unmap_native_image_view(target_pi, base) {
-                    Ok(true) => return 0,
-                    Ok(false) => {}
-                    Err(status) => return status,
-                }
-                match self.unmap_generic_section_view_for_target(target_pid, target_pi, base, None) {
-                    Ok(true) => return 0,
-                    Ok(false) => {}
-                    Err(status) => return status,
-                }
-                if let Some(ctx) = self.loop_ctx {
-                    let reg = &mut *ctx.reg;
-                    if let Some((slot, _)) = reg.dll_for_page(target_pi, base) {
-                        let Some(dll) = reg.get(slot) else {
-                            return STATUS_NOT_MAPPED_VIEW;
-                        };
-                        let (image_base, image_size) = (dll.base, dll.image_size);
-                        let allocation =
-                            process_committed_image_allocation(target_pi as u64, image_base);
-                        if let Err(status) = hosted_thread_memory_access(target_pi as u64, image_base, image_size as u64) {
-                            return status;
-                        }
-                        if let Some(allocation) = allocation {
-                            let Some(size) = allocation.allocation_end.checked_sub(allocation.allocation_base) else {
-                                return nt_address_space::STATUS_INVALID_PARAMETER;
-                            };
-                            if let Err(status) = hosted_thread_memory_access(target_pi as u64, allocation.allocation_base, size) {
-                                return status;
-                            }
-                        }
-                        if self.secured_virtual_memory.conflicts_with_delete(
-                            u64::from(target_pid),
-                            image_base,
-                            image_size,
-                        ) {
-                            return nt_address_space::STATUS_INVALID_PAGE_PROTECTION;
-                        }
-                        let image_commit =
-                            process_committed_allocation_commit_bytes(target_pi as u64, image_base)
-                                .unwrap_or(0);
-                        if image_commit != 0 {
-                            if let Err(status) =
-                                self.ensure_process_commit_owner(target_pid, target_pi)
-                            {
-                                self.drain_job_notifications();
-                                return status;
-                            }
-                        }
-                        let Some(target_process) = self.capture_process_identity(target_pi) else {
-                            return nt_process::STATUS_INVALID_HANDLE;
-                        };
-                        if let Some(allocation) = allocation {
-                            let _ = vm_page_lock_retire_range(
-                                target_pi as u64,
-                                allocation.allocation_base,
-                                allocation
-                                    .allocation_end
-                                    .saturating_sub(allocation.allocation_base),
-                            );
-                            if let Err(status) = vm_unmap_shared_image_mapping_range(
-                                target_pi,
-                                target_process,
-                                allocation.allocation_base,
-                                allocation.allocation_end,
-                                self,
-                            ) {
-                                return status;
-                            }
-                        }
-                        if reg.clear_mapped(target_pi, slot) {
-                            let _ = process_committed_mapping_unregister_allocation(
-                                target_pi as u64,
-                                image_base,
-                            );
-                            self.release_process_commit(target_pid, image_commit);
-                            self.dbgk_module_unload(target_pi, image_base);
-                            return 0;
-                        }
-                    }
-                }
-                STATUS_NOT_MAPPED_VIEW
+                self.nt_unmap_view_of_section(args[0], args[1])
             },
             NativeService::NtTestAlert => match unsafe { self.try_deliver_current_user_apc(0) } {
                 Ok(_) => 0,
@@ -42382,195 +42305,12 @@ impl ExecNtHandler {
                 }
                 nt_fs::STATUS_INVALID_HANDLE
             },
-            // NtFlushBuffersFile flushes local mapped data and the filesystem checkpoint, or routes
-            // a typed pipe handle through isolated npfs's real IRP_MJ_FLUSH_BUFFERS. NPFS may pend the
-            // flush behind queued write data; driver_launch retains that IRP graph until the peer
-            // drains the queue and IoCompleteRequest reclaims it. This syscall has no event argument.
             NativeService::NtFlushBuffersFile => unsafe {
-                let handle = args[0];
-                let iosb = args[1];
-                let iosb_ok = iosb != 0 && self.probe_user_output(iosb, 16);
-                // A promoted hosted grant remains authoritative even if its numeric handle
-                // was reused for an overlay File while this syscall was parked.
-                if iosb_ok && handle <= u32::MAX as u64
-                    && self.active_synchronous_file_retry.is_none()
-                {
-                    if let Some(status) = self.try_flush_overlay_file(handle, iosb) {
-                        return status;
-                    }
-                }
-                let mut information = 0u64;
-                let mut file_id = 0u64;
-                let mut pending_irp_id = 0u64;
-                let mut file_retained = false;
-                let mut synchronous_file = false;
-                let mut routed = false;
-                let mut npfs_route_status = 0xFFFF_FFFEu32;
-                let mut status = if !iosb_ok {
-                    0xC000_0005 // STATUS_ACCESS_VIOLATION
-                } else if handle > u32::MAX as u64 {
-                    STATUS_INVALID_HANDLE
-                } else {
-                    match self.capture_hosted_file(handle) {
-                        Err(handle_status) => {
-                            npfs_route_status = handle_status;
-                            handle_status
-                        }
-                        Ok(capture) => {
-                            if !nt_fs::file_flush_access_allowed(capture.granted_access, true) {
-                                self.write_current_iosb(iosb, STATUS_ACCESS_DENIED, 0);
-                                return STATUS_ACCESS_DENIED;
-                            }
-                            let route = capture.route;
-                            npfs_route_status = nt_fs::STATUS_SUCCESS;
-                            file_id = route.file_id;
-                            synchronous_file = match self.file_completion.is_synchronous(file_id) {
-                                Ok(synchronous) => synchronous,
-                                Err(status) => {
-                                    self.write_current_iosb(iosb, status, 0);
-                                    return status;
-                                }
-                            };
-                            let prepared = if REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0
-                                || !wait_reply_pool_has_free()
-                                || !self.reserve_pending_file_io_owner()
-                            {
-                                Err(nt_io_completion::STATUS_INSUFFICIENT_RESOURCES)
-                            } else {
-                                match self.prepare_hosted_file_io(
-                                    route, handle, capture.granted_access,
-                                ) {
-                                    Err(status) => Err(status),
-                                    Ok(false) => return STATUS_PENDING,
-                                    Ok(true) => {
-                                        file_retained = true;
-                                        Ok(())
-                                    }
-                                }
-                            };
-                            match prepared {
-                                Err(status) => status,
-                                Ok(()) => {
-                                    if let Err(status) = self.file_completion.set_signaled(file_id, false) {
-                                        self.release_file_reference(file_id);
-                                        self.write_current_iosb(iosb, status, 0);
-                                        return status;
-                                    }
-                                    let mut output = [];
-                                    match self.dispatch_hosted_file_irp_for(
-                                        route,
-                                        major::IRP_MJ_FLUSH_BUFFERS as u64,
-                                        0,
-                                        &[],
-                                        &mut output,
-                                        0,
-                                    ) {
-                                        Ok((driver_status, completed, irp_id)) => {
-                                            routed = true;
-                                            information = completed;
-                                            pending_irp_id = irp_id;
-                                            driver_status as u32
-                                        }
-                                        Err(route_status) => route_status,
-                                    }
-                                }
-                            }
-                        }
-                    }
-                };
-                if status == STATUS_PENDING {
-                    if !file_retained || pending_irp_id == 0 {
-                        if pending_irp_id != 0 {
-                            let _ = driver_launch::abandon_pending_irp(pending_irp_id);
-                        }
-                        if file_retained {
-                            self.release_file_reference(file_id);
-                            file_retained = false;
-                        }
-                        status = nt_io_completion::STATUS_INSUFFICIENT_RESOURCES;
-                        information = 0;
-                    } else {
-                        self.pending_file_io_transfer = Some(nt_io_manager::PendingFileIo {
-                            route: PendingFileRoute::Hosted(file_id),
-                            irp_id: pending_irp_id,
-                            major: major::IRP_MJ_FLUSH_BUFFERS,
-                            control_code: 0,
-                            operation: nt_io_manager::PendingFileIoOperation::Transfer,
-                            delivery_state: 0,
-                            pi: self.pi as u32,
-                            tid: self.current_tid,
-                            busy: None,
-                            badge: self.current_badge,
-                            consumer_abandoned: false,
-                            output_va: 0,
-                            output_len: 0,
-                            output_offset: 0,
-                            iosb_va: iosb,
-                            apc_routine: 0,
-                            apc_context: 0,
-                            completion_port_suppressed: true,
-                            signal_file: synchronous_file,
-                            publish_iocp: false,
-                            event_obj_idx: u64::MAX,
-                            transfer_event: None,
-                            reply_cap: 0,
-                            reply_required: false,
-                            native_call_transport: self.current_native_call_transport,
-                            resume_ip: 0,
-                            resume_sp: 0,
-                            resume_flags: 0,
-                        });
-                        self.pending_file_io_wait = true;
-                    }
-                }
-                if iosb_ok && status != STATUS_PENDING && self.current_apc_handoff.is_none()
-                    && !self.write_current_iosb(iosb, status, information)
-                {
-                    status = STATUS_ACCESS_VIOLATION;
-                }
-                if routed && status == 0x0000_0103 {
-                    NT_FLUSH_BUFFERS_FILE_PENDING_COUNT.fetch_add(1, Ordering::Relaxed);
-                }
-                if file_retained && status != STATUS_PENDING {
-                    if synchronous_file {
-                        let _ = self.signal_file_completion(file_id, status);
-                    }
-                    self.release_file_reference(file_id);
-                }
-                if let Some(slot) = scm_worker_slot_for(self) {
-                    let seq = SCM_WORKER_FLUSH_IO_TRACE_N[slot].fetch_add(1, Ordering::Relaxed);
-                    trace_scm_worker_flush_io(
-                        self,
-                        slot,
-                        seq,
-                        handle,
-                        iosb,
-                        iosb_ok,
-                        file_id,
-                        npfs_route_status,
-                        routed,
-                        status,
-                        information,
-                    );
-                }
-                if NT_FLUSH_BUFFERS_FILE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 4 {
-                    print_str(b"[nt-flush-file] pi=");
-                    print_u64(self.pi as u64);
-                    print_str(b" handle=0x");
-                    print_hex(handle as u32);
-                    print_str(b" iosb_ok=");
-                    print_u64(iosb_ok as u64);
-                    print_str(b" file_id=0x");
-                    print_hex(file_id as u32);
-                    print_str(b" routed=");
-                    print_u64(routed as u64);
-                    print_str(b" status=0x");
-                    print_hex(status);
-                    print_str(b" info=");
-                    print_u64(information);
-                    print_str(b"\n");
-                }
-                status
+                self.nt_flush_buffers_file(args[0], args[1])
+            },
+            NativeService::NtFlushBuffersFileEx => match nt_fs::extended_flush(args) {
+                Ok((handle, iosb)) => unsafe { self.nt_flush_buffers_file(handle, iosb) },
+                Err(status) => status,
             },
             // NtOpenFile captured args: *FileHandle=args[0], DesiredAccess=args[1],
             // *OBJECT_ATTRIBUTES=args[2], *IoStatusBlock=args[3], ShareAccess=args[4],
@@ -42807,432 +42547,14 @@ impl ExecNtHandler {
                     STATUS_ACCESS_VIOLATION
                 }
             },
-            // NtCreateSection captured args: *SectionHandle=args[0], access=args[1], *OA=args[2],
-            // *MaxSize=args[3], PageProtection=args[4], AllocationAttributes=args[5],
-            // FileHandle=args[6].
-            // Unlike the other creates, smss USES the section handle (NtCreateProcess), so write it to
-            // the real out-param (arg0 = R10). When it's a SEC_IMAGE of csrss.exe, record the handle
-            // so NtCreateProcess can spawn the real csrss image from it.
             NativeService::NtCreateSection => unsafe {
-                const SEC_IMAGE: u32 = 0x0100_0000;
-                const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-                const STATUS_INVALID_FILE_FOR_SECTION: u32 = 0xC000_0020;
-                let previous_mode = ctx.previous_mode;
-                let ctx = self.loop_ctx.unwrap();
-                let out = args[0];
-                let desired_access = nt_ulong_arg(args[1]);
-                let page_protection = nt_ulong_arg(args[4]);
-                let allocation_attrs = nt_ulong_arg(args[5]);
-                if let Err(status) = nt_memory_manager::validate_section_creation_parameters(
-                    allocation_attrs, page_protection,
-                ) {
-                    return status;
-                }
-                if previous_mode != nt_syscall::ProcessorMode::KernelMode {
-                    if let Err(status) = self.probe_copy_scalar::<8>(out) {
-                        return status;
-                    }
-                }
-                let maxsize_ptr = args[3];
-                let mut maxsize = 0u64;
-                if maxsize_ptr != 0 {
-                    if previous_mode != nt_syscall::ProcessorMode::KernelMode && maxsize_ptr & 7 != 0 {
-                        return STATUS_DATATYPE_MISALIGNMENT;
-                    }
-                    let mut bytes = [0u8; 8];
-                    if let Err(status) = self.process_memory_read_status(self.pi, maxsize_ptr, &mut bytes) {
-                        return status;
-                    }
-                    maxsize = u64::from_le_bytes(bytes);
-                }
-                if let Err(status) = nt_memory_manager::data_section::data_section_file_access(page_protection) {
-                    return status;
-                }
-                let sec_file = args[6];
-                let reg = &mut *ctx.reg;
-                let registry_slot = reg.index_for_file(self.pi, sec_file);
-
-                if allocation_attrs & SEC_IMAGE != 0 {
-                    let image_attributes = if args[2] == 0 {
-                        None
-                    } else {
-                        let captured = match self.capture_named_object_attributes(args[2]) {
-                            Ok(captured) => captured,
-                            Err(status) => return status,
-                        };
-                        if let Err(status) = self.admit_created_object_attributes(&captured, previous_mode) {
-                            return status;
-                        }
-                        Some(captured)
-                    };
-                    let caller = match self.native_handle_caller(previous_mode) {
-                        Ok(caller) => caller,
-                        Err(status) => return status,
-                    };
-                    if let Ok(source) = self.pm.lookup_native_section_file_source(caller, sec_file) {
-                        if matches!(source.object(), nt_process::HandleObject::RoutedFile { .. }
-                            | nt_process::HandleObject::DiskFile { .. }
-                            | nt_process::HandleObject::OverlayFile(_)) {
-                            let mut image_object_attributes = 0;
-                            let named = if let Some(captured) = image_attributes.as_ref() {
-                                image_object_attributes = captured.attributes;
-                                match self.admit_image_section_name(caller, captured) {
-                                    Ok(Some(named_sections::ImageSectionName::New(name))) => Some(name),
-                                    Ok(Some(named_sections::ImageSectionName::Existing(index))) =>
-                                        return self.open_existing_section(
-                                            caller, index, captured, desired_access, out),
-                                    Ok(None) => None,
-                                    Err(status) => return status,
-                                }
-                            } else {
-                                None
-                            };
-                            match source.object() {
-                                nt_process::HandleObject::DiskFile { .. }
-                                | nt_process::HandleObject::OverlayFile(_) => {
-                                    return crate::file_image_section::submit_local_image_section(
-                                        self, caller, source, out, desired_access,
-                                        image_object_attributes, maxsize, page_protection,
-                                        allocation_attrs, sec_file, named,
-                                    );
-                                }
-                                nt_process::HandleObject::RoutedFile { .. } => return match crate::section_metadata_work::submit_hosted(
-                                    self, caller, source, out, desired_access,
-                                    image_object_attributes,
-                                    maxsize, page_protection, allocation_attrs, sec_file, named,
-                                ) {
-                                    Ok(()) => 0x0000_0103,
-                                    Err(status) => status,
-                                },
-                                _ => unreachable!("validated image File source"),
-                            }
-                        }
-                    }
-                    if let Some(i) = registry_slot {
-                        let h = self.mint_handle();
-                        // A registry DLL (csrsrv/basesrv/winsrv): record its section handle by file handle.
-                        reg.set_section_handle(self.pi, i, h);
-                        if !self.current_process_is_winlogon() {
-                            print_str(b"[ntos-exec] NtCreateSection(SEC_IMAGE) for ");
-                            print_str(reg.name(i));
-                            print_str(b" -> handle 0x");
-                            print_hex(h as u32);
-                            print_str(b"\n");
-                        }
-                        if !self.user_memory_write(
-                            SyscallUserMemory::CurrentProcess,
-                            out,
-                            &h.to_le_bytes(),
-                        ) {
-                            return STATUS_ACCESS_VIOLATION;
-                        }
-                        loader_trace_record(
-                            self.pi,
-                            LoaderOp::CreateSection,
-                            0,
-                            registry_slot,
-                            sec_file,
-                            h,
-                            b"",
-                        );
-                        return 0;
-                    }
-                    loader_trace_record(
-                        self.pi,
-                        LoaderOp::CreateSection,
-                        STATUS_INVALID_FILE_FOR_SECTION,
-                        None,
-                        sec_file,
-                        0,
-                        b"",
-                    );
-                    return STATUS_INVALID_FILE_FOR_SECTION;
-                }
-
-                if let Err(status) = nt_memory_manager::data_section::data_section_file_access(page_protection) {
-                    return status;
-                }
-                if !self.probe_user_output(out, core::mem::size_of::<u64>()) {
-                    return STATUS_ACCESS_VIOLATION;
-                }
-                let _durable = allocator::enter_durable();
-                let captured = if args[2] == 0 {
-                    CapturedNamedObjectAttributes { root: 0, attributes: 0, security_descriptor: 0,
-                        path_len: None, path: [0; NAMED_OBJECT_PATH_CAP],
-                        original_path: [0; NAMED_OBJECT_PATH_CAP] }
-                } else {
-                    match self.capture_named_object_attributes(args[2]) {
-                        Ok(captured) => captured,
-                        Err(status) => return status,
-                    }
-                };
-                let Some(caller_pid) = self.pm_pid_for_pi(self.pi) else {
-                    return nt_fs::STATUS_INVALID_HANDLE;
-                };
-                let caller = match self.native_handle_caller(previous_mode) {
-                    Ok(caller) => caller,
-                    Err(status) => return status,
-                };
-                if caller.effective_process() != caller_pid {
-                    return nt_fs::STATUS_INVALID_HANDLE;
-                }
-                let admission = match self.prepare_data_section_name(&captured, caller, desired_access, true) {
-                    Ok(admission) => admission,
-                    Err(status) => return status,
-                };
-                self.create_admitted_data_section(caller, out, maxsize, page_protection, allocation_attrs, sec_file, admission)
+                self.nt_create_section(args, ctx.previous_mode)
             },
-            // NtMapViewOfSection captured args: SectionHandle=args[0], ProcessHandle=args[1],
-            // *BaseAddress=args[2], ZeroBits=args[3], CommitSize=args[4],
-            // *SectionOffset=args[5], *ViewSize=args[6], InheritDisposition=args[7],
-            // AllocationType=args[8], Win32Protect=args[9].
-            // Map a registry DLL SEC_IMAGE at its fixed registry base, a generic data/pagefile
-            // section into an access-checked target process, or the named NLS section into CSRSS.
-            // The common fault router materialises generic section pages and preserves shared frame
-            // identity across every mapped process view.
+            NativeService::NtCreateSectionEx => unsafe {
+                self.nt_create_section_ex(args, ctx.previous_mode)
+            },
             NativeService::NtMapViewOfSection => unsafe {
-                const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xC000_007B;
-                let previous_mode = ctx.previous_mode;
-                match self.map_native_image_section_view(args, previous_mode) {
-                    Ok(Some(status)) => return status,
-                    Ok(None) => {}
-                    Err(status) => return status,
-                }
-                let ctx = self.loop_ctx.unwrap();
-                let reg = &mut *ctx.reg;
-                let dll_pes = ctx.dll_pes();
-                let pml4 = ctx.pml4;
-                let sect = args[0];
-                if let Some(i) = reg.index_for_section(self.pi, sect) {
-                    // Reserve every 2 MiB PT window touched by this DLL's compact VA range. Compact
-                    // neighbors may share a PT and large images may span several.
-                    if let Some(cpe) = dll_pes[i].as_ref() {
-                        let dbase = reg.base(i);
-                        // PER-PROCESS PD/PT reservation: the DLL's fixed base is the same in every
-                        // process, but each VSpace needs its own page tables. csrss and winlogon load
-                        // an overlapping DLL set at identical bases into distinct VSpaces, so gate the
-                        // reservation on this process's bitmask, not any other process's image view.
-                        let pi = self.pi;
-                        let target_pid = match self.pm_pid_for_pi(pi) {
-                            Some(pid) => pid,
-                            None => return nt_process::STATUS_INVALID_HANDLE,
-                        };
-                        if let Err(status) = user_image_paging::ensure_process_user_paging_parents(
-                            self, pi, DLL_ARENA_START, pml4,
-                        ) { return status; }
-                        if let Some(pt_range) = reg.page_table_range(i) {
-                            for pt_index in pt_range {
-                                let pt_va = DLL_ARENA_START
-                                    + pt_index as u64 * nt_dll_registry::PAGE_TABLE_SPAN;
-                                if let Err(status) =
-                                    ensure_process_user_page_table(self, pi, pt_va, pml4)
-                                {
-                                    return status;
-                                }
-                            }
-                        }
-                        // Paging structures are separate committed resources and are published
-                        // first. Prepare the image write-copy charge only after their exact MM/Ps
-                        // charges have advanced the process accounting generation.
-                        let prepared_commit = match self.prepare_process_commit_charge(
-                            target_pid,
-                            pi,
-                            img_spawn::image_writecopy_commit_bytes(cpe),
-                        ) {
-                            Ok(prepared) => prepared,
-                            Err(status) => return status,
-                        };
-                        let ext = image_extent(cpe);
-                        reg.set_mapped(self.pi, i);
-                        if !img_spawn::register_image_committed_mappings(self.pi as u64, cpe, dbase)
-                        {
-                            let _ = reg.clear_mapped(self.pi, i);
-                            return nt_address_space::STATUS_INSUFFICIENT_RESOURCES;
-                        }
-                        self.commit_process_commit_charge(prepared_commit);
-                        // Checked copyout can enter image residency, which reads this registry.
-                        let reg = &*ctx.reg;
-                        if !self.user_memory_write(
-                            SyscallUserMemory::CurrentProcess,
-                            args[2],
-                            &dbase.to_le_bytes(),
-                        ) {
-                            return STATUS_ACCESS_VIOLATION;
-                        }
-                        let vs_ptr = args[6];
-                        if vs_ptr != 0 {
-                            if !self.user_memory_write(
-                                SyscallUserMemory::CurrentProcess,
-                                vs_ptr,
-                                &ext.to_le_bytes(),
-                            ) {
-                                return STATUS_ACCESS_VIOLATION;
-                            }
-                        }
-                        if !self.current_process_is_winlogon() {
-                            print_str(b"[ntos-exec] NtMapViewOfSection ");
-                            print_str(reg.name(i));
-                            print_str(b" -> base 0x");
-                            print_hex(dbase as u32);
-                            print_str(b"\n");
-                        }
-                        loader_trace_record(
-                            self.pi,
-                            LoaderOp::MapViewOfSection,
-                            0,
-                            Some(i),
-                            sect,
-                            dbase,
-                            b"",
-                        );
-                        // ★ `DbgkMapViewOfSection` — THE image-view chokepoint. This branch is the
-                        // one place a SEC_IMAGE view genuinely becomes mapped for a hosted process
-                        // (the anonymous CSR section + the named NLS section below are data views
-                        // and deliberately do NOT report, matching `Section->u.Flags.Image`). The
-                        // `DebugInfo*` pair is `RtlImageNtHeader(BaseOfDll)->FileHeader`'s COFF
-                        // symbol-table fields; the name pointer is the mapping thread's
-                        // `NtTib.ArbitraryUserPointer`. With no debugger the call returns on its
-                        // first line.
-                        if self.pm.debug_object_count() != 0 {
-                            let dbg_file = reg.file_handle(self.pi, i);
-                            let dbg_info = cpe.debug_info();
-                            self.dbgk_module_load(
-                                self.pi,
-                                dbase,
-                                dbg_file,
-                                dbg_info,
-                                SMSS_TEB_VA + 0x28,
-                            );
-                        }
-                        0
-                    } else {
-                        loader_trace_record(
-                            self.pi,
-                            LoaderOp::MapViewOfSection,
-                            STATUS_INVALID_IMAGE_FORMAT,
-                            Some(i),
-                            sect,
-                            0,
-                            b"",
-                        );
-                        STATUS_INVALID_IMAGE_FORMAT
-                    }
-                } else {
-                    const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-                    const PROCESS_VM_OPERATION: u32 = 0x0008;
-                    let caller = match self.native_handle_caller(previous_mode) {
-                        Ok(caller) => caller,
-                        Err(status) => return status,
-                    };
-                    let section_handle = match self.pm.lookup_native_section_handle(caller, sect) {
-                        Ok(section) => section,
-                        Err(status) => {
-                            loader_trace_record(
-                                self.pi, LoaderOp::MapViewOfSection, status, None, sect, 0, b"",
-                            );
-                            return status;
-                        }
-                    };
-                    let section_index = section_handle.section() as usize;
-                    let Some(section) = (&*ctx.generic_sections).section(section_index) else {
-                        return nt_process::STATUS_INVALID_HANDLE;
-                    };
-                    let win32_protect = nt_ulong_arg(args[9]);
-                    let view_protection = if win32_protect == 0 {
-                        section.protection
-                    } else {
-                        win32_protect
-                    };
-                    if let Err(status) = nt_memory_manager::section_view_access::check_section_view_access(
-                        section.protection,
-                        view_protection,
-                        section_handle.granted_access(),
-                        caller.mode(),
-                    ) {
-                        return status;
-                    }
-                    let (_target_pid, target_pi) =
-                        match self.resolve_process_for_access(args[1], PROCESS_VM_OPERATION) {
-                            Ok(target) => target,
-                            Err(status) => return status,
-                        };
-                    let base_ptr = args[2];
-                    let view_size_ptr = args[6];
-                    if base_ptr == 0
-                        || view_size_ptr == 0
-                        || !self.probe_user_output(base_ptr, 8)
-                        || !self.probe_user_output(view_size_ptr, 8)
-                    {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    let base_in = match self.capture_user_u64(base_ptr) {
-                        Ok(base) => base,
-                        Err(status) => return status,
-                    };
-                    let view_size_in = match self.capture_user_u64(view_size_ptr) {
-                        Ok(size) => size,
-                        Err(status) => return status,
-                    };
-                    let section_offset_ptr = args[5];
-                    let mut section_offset = 0u64;
-                    if section_offset_ptr != 0 {
-                        section_offset = match self.capture_user_u64(section_offset_ptr) {
-                            Ok(offset) => offset,
-                            Err(status) => return status,
-                        };
-                    }
-                    let allocation_type = nt_ulong_arg(args[8]);
-                    if self.pending_section_view_rollbacks.try_reserve(1).is_err() {
-                        return nt_address_space::STATUS_INSUFFICIENT_RESOURCES;
-                    }
-                    let mapped = match self.map_generic_section_view_internal(
-                        section_index,
-                        target_pi,
-                        base_in,
-                        view_size_in,
-                        section_offset,
-                        args[3],
-                        allocation_type,
-                        win32_protect,
-                    ) {
-                        Ok(mapped) => mapped,
-                        Err(status) => return status,
-                    };
-                    let mapped_base = mapped.base;
-                    let mapped_size = mapped.size;
-                    if !self.xas_write_u64(base_ptr, mapped_base)
-                        || !self.xas_write_u64(view_size_ptr, mapped_size)
-                    {
-                        self.rollback_or_defer_generic_section_view(mapped);
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    print_str(b"[section] map generic owner-pi=");
-                    print_u64(self.pi as u64);
-                    print_str(b" target-pi=");
-                    print_u64(target_pi as u64);
-                    print_str(b" handle=0x");
-                    print_hex(sect as u32);
-                    print_str(b" base=0x");
-                    print_hex((mapped_base >> 32) as u32);
-                    print_hex(mapped_base as u32);
-                    print_str(b" size=0x");
-                    print_hex((mapped_size >> 32) as u32);
-                    print_hex(mapped_size as u32);
-                    print_str(b" off=0x");
-                    print_hex((section_offset >> 32) as u32);
-                    print_hex(section_offset as u32);
-                    print_str(b"\n");
-                    loader_trace_record(
-                        self.pi,
-                        LoaderOp::MapViewOfSection,
-                        0,
-                        None,
-                        sect,
-                        mapped_base,
-                        b"",
-                    );
-                    0
-                }
+                self.nt_map_view_of_section(args, ctx.previous_mode)
             },
             // NtCreateProcess captured args: *ProcessHandle=args[0], access=args[1], *OA=args[2],
             // ParentProcess=args[3], InheritHandles=args[4], SectionHandle=args[5].
