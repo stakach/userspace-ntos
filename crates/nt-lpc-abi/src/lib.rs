@@ -79,6 +79,8 @@ pub mod opcode {
     /// Executive-owned listener accepts one exact queued client as one broker effect.
     pub const LPC_OP_KERNEL_ACCEPT_CONNECT: u16 = 0x221b;
     pub const LPC_OP_KERNEL_CONNECT_NAMED: u16 = 0x221c;
+    /// One buffer a server-held request offers through its data information.
+    pub const LPC_OP_QUERY_REQUEST_DATA: u16 = 0x221d;
 }
 
 /// True if `op` is an LPC opcode.
@@ -86,6 +88,8 @@ pub mod opcode {
 pub const fn is_lpc_opcode(op: u16) -> bool {
     op >= LPC_OPCODE_MIN && op <= LPC_OPCODE_MAX
 }
+
+pub mod request_data;
 
 /// LPC `PORT_MESSAGE.u2.s2.Type` values (dispatch key on a received message).
 pub mod msg_type {
@@ -566,6 +570,16 @@ pub struct LpcQueryRequestRequest {
     pub client_thread: u64,
 }
 
+/// `LPC_OP_QUERY_REQUEST_DATA` — the buffer at `index` of a server-held request. The reply's
+/// details are its address in the client and its length.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
+pub struct LpcQueryRequestDataRequest {
+    pub request: LpcQueryRequestRequest,
+    pub index: u32,
+    pub _reserved: u32,
+}
+
 /// `LPC_OP_RECEIVE_REPLY` / `LPC_OP_CANCEL_REQUEST` — identify one client-side synchronous
 /// request. The kernel obtains `message_id` from the reply to `LPC_OP_REQUEST_WAIT_REPLY`; user
 /// mode never chooses it.
@@ -760,6 +774,7 @@ const _: () = {
     assert!(size_of::<LpcReceiveRequest>() == 24);
     assert!(size_of::<LpcMessageRequest>() == 40);
     assert!(size_of::<LpcQueryRequestRequest>() == 32);
+    assert!(size_of::<LpcQueryRequestDataRequest>() == 40);
     assert!(size_of::<LpcRequestIdentityRequest>() == 32);
     assert!(size_of::<LpcQueryRequestResponse>() == 40);
     assert!(size_of::<LpcClosePortRequest>() == 16);
@@ -787,6 +802,7 @@ mod tests {
         assert!(is_lpc_opcode(opcode::LPC_OP_QUERY_HANDLE));
         assert!(is_lpc_opcode(opcode::LPC_OP_REQUEST_PORT));
         assert!(is_lpc_opcode(opcode::LPC_OP_QUERY_REQUEST));
+        assert!(is_lpc_opcode(opcode::LPC_OP_QUERY_REQUEST_DATA));
         assert!(is_lpc_opcode(opcode::LPC_OP_RECEIVE_REPLY));
         assert!(is_lpc_opcode(opcode::LPC_OP_CANCEL_REQUEST));
         assert!(!is_lpc_opcode(0x21ff));

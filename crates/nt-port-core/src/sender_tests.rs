@@ -108,3 +108,38 @@ fn a_request_without_a_recorded_sender_has_no_lifetime() {
         None
     );
 }
+
+#[test]
+fn a_requests_buffers_are_known_only_while_the_server_holds_it() {
+    let (mut core, listen, server, client) = connected(PortAdmission {
+        allow_lpc_requests: true,
+        allow_impersonation: false,
+    });
+    let data = RequestData {
+        address: 0x1_0000,
+        length: 0x20,
+    };
+    let attrs = MessageAttrs {
+        request_data: Vec::from([data]),
+        ..Default::default()
+    };
+    core.send_request_message(client, &[0; 0x28], attrs, identity(3))
+        .unwrap();
+    let held = |core: &PortCore, port, index| core.delivered_request_data(port, identity(3), index);
+    assert_eq!(
+        held(&core, server, 0),
+        Err(NtStatus::REPLY_MESSAGE_MISMATCH)
+    );
+    let received = core.receive_message(server).unwrap().unwrap();
+    assert!(received.attrs.request_data.is_empty());
+    assert_eq!(held(&core, server, 0), Ok(data));
+    assert_eq!(held(&core, listen, 0), Ok(data));
+    assert_eq!(held(&core, server, 1), Err(NtStatus::INVALID_PARAMETER));
+    assert_eq!(held(&core, client, 0), Err(NtStatus::INVALID_PORT_HANDLE));
+    core.send_reply_message(server, &[0; 0x28], MessageAttrs::default(), identity(3))
+        .unwrap();
+    assert_eq!(
+        held(&core, server, 0),
+        Err(NtStatus::REPLY_MESSAGE_MISMATCH)
+    );
+}

@@ -13,6 +13,9 @@ fn extended_services_route_at_the_numbers_ntdll_issues() {
         (NativeService::NtQueueApcThreadEx, 0x47a, 6),
         (NativeService::NtQueueApcThreadEx2, 0x47b, 7),
         (NativeService::NtSetIoCompletionEx, 0x49b, 6),
+        (NativeService::NtReadRequestData, 0x47d, 6),
+        (NativeService::NtReplyWaitReceivePortEx, 0x486, 5),
+        (NativeService::NtWriteRequestData, 0x4b3, 6),
         (
             NativeService::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter,
             0x428,

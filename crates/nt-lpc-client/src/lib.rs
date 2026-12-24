@@ -22,8 +22,9 @@ use bytemuck::Pod;
 use nt_lpc_abi::{
     msg_type, opcode, LpcAcceptConnectRequest, LpcCompleteConnectRequest, LpcConnectPortRequest,
     LpcConnectionRequestMetadata, LpcCreatePortRequest, LpcDataMessageMetadata, LpcMessageRequest,
-    LpcQueryHandleRequest, LpcQueryHandleResponse, LpcQueryRequestRequest, LpcQueryRequestResponse,
-    LpcReceiveRequest, LpcReply, LpcRequestIdentityRequest, LPC_ACCEPT_RESPONSE_INFO,
+    LpcQueryHandleRequest, LpcQueryHandleResponse, LpcQueryRequestDataRequest,
+    LpcQueryRequestRequest, LpcQueryRequestResponse, LpcReceiveRequest, LpcReply,
+    LpcRequestIdentityRequest, LPC_ACCEPT_RESPONSE_INFO,
 };
 use nt_status::NtStatus;
 
@@ -671,6 +672,35 @@ impl<B: Backend> LpcClient<B> {
             dynamic_tracking: response.dynamic_tracking != 0,
             effective_only: response.effective_only != 0,
         })
+    }
+
+    /// The address and length of one client buffer a server-held request offers.
+    pub fn query_request_data(
+        &mut self,
+        port_handle: u64,
+        (client_process, client_thread, message_id): (u64, u64, u32),
+        index: u32,
+    ) -> Result<(u64, u32), NtStatus> {
+        let req = LpcQueryRequestDataRequest {
+            request: LpcQueryRequestRequest {
+                abi_size: size_of::<LpcQueryRequestDataRequest>() as u16,
+                _reserved: 0,
+                message_id,
+                port_handle,
+                client_process,
+                client_thread,
+            },
+            index,
+            _reserved: 0,
+        };
+        let reply = self.backend.call(
+            opcode::LPC_OP_QUERY_REQUEST_DATA,
+            bytemuck::bytes_of(&req),
+            &mut [],
+        );
+        NtStatus(reply.status).to_result()?;
+        let length = u32::try_from(reply.detail1).map_err(|_| NtStatus::INVALID_PARAMETER)?;
+        Ok((reply.detail0, length))
     }
 
     /// Receive the next message on a port (the connection-request rendezvous drain).

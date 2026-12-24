@@ -252,6 +252,9 @@ pub enum NativeService {
     NtAlertThread,
     NtAllocateReserveObject,
     NtContinueEx,
+    NtReadRequestData,
+    NtReplyWaitReceivePortEx,
+    NtWriteRequestData,
     NtConvertBetweenAuxiliaryCounterAndPerformanceCounter,
     NtQueryIntervalProfile,
     NtQueryLicenseValue,
@@ -542,6 +545,9 @@ impl NativeService {
             NtQueueApcThreadEx => "NtQueueApcThreadEx",
             NtQueueApcThreadEx2 => "NtQueueApcThreadEx2",
             NtSetIoCompletionEx => "NtSetIoCompletionEx",
+            NtReadRequestData => "NtReadRequestData",
+            NtReplyWaitReceivePortEx => "NtReplyWaitReceivePortEx",
+            NtWriteRequestData => "NtWriteRequestData",
             NtConvertBetweenAuxiliaryCounterAndPerformanceCounter => {
                 "NtConvertBetweenAuxiliaryCounterAndPerformanceCounter"
             }
@@ -724,6 +730,9 @@ impl NativeService {
         NativeService::NtQueueApcThreadEx,
         NativeService::NtQueueApcThreadEx2,
         NativeService::NtSetIoCompletionEx,
+        NativeService::NtReadRequestData,
+        NativeService::NtReplyWaitReceivePortEx,
+        NativeService::NtWriteRequestData,
         NativeService::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter,
         NativeService::NtQueryIntervalProfile,
         NativeService::NtQueryLicenseValue,
