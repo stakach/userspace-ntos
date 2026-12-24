@@ -47,7 +47,7 @@ impl Default for ProfileIntervals {
 /// The nearest interval the real-time clock can give: 500 ms halved up to twelve times.
 fn clock_interval(interval: u32) -> u32 {
     let interval = (interval & !(1 << 31)).max(1221);
-    let mut current = 5_000_000;
+    let mut current: u32 = 5_000_000;
     loop {
         let next = current.div_ceil(2);
         if interval > current - next / 2 {
