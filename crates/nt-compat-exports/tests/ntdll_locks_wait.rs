@@ -15,15 +15,34 @@ fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
     }
 }
 
+/// The line that opens the innermost block still open at the last line's `spin_loop()`.
+fn encloser<'a>(lines: &[&'a str]) -> &'a str {
+    let mut closed = 0;
+    for (index, line) in lines.iter().enumerate().rev() {
+        let end = if index + 1 == lines.len() { line.find("spin_loop()") } else { None };
+        for brace in line[..end.unwrap_or(line.len())].chars().rev() {
+            match brace {
+                '}' => closed += 1,
+                '{' if closed == 0 => return line,
+                '{' => closed -= 1,
+                _ => {}
+            }
+        }
+    }
+    ""
+}
+
 /// Whether some `spin_loop()` retries an atomic claim: `while CLAIM { spin_loop() }`, or a claim
-/// and a `spin_loop()` in one `loop`.
+/// and a `spin_loop()` in one `loop`. A function that only wraps `spin_loop()` counts too: it hides
+/// the claim in its callers.
 fn spins_for_a_claim(source: &str) -> bool {
     let lines: Vec<&str> = source.lines().map(str::trim).collect();
     lines.iter().enumerate().any(|(index, line)| {
         line.contains("spin_loop()")
-            && lines[index.saturating_sub(8)..index].iter().any(|line| {
-                line.contains("compare_exchange") || line.contains(".swap(true")
-            })
+            && (encloser(&lines[..=index]).contains("fn ")
+                || lines[index.saturating_sub(8)..index].iter().any(|line| {
+                    line.contains("compare_exchange") || line.contains(".swap(true")
+                }))
     })
 }
 
@@ -49,5 +68,8 @@ fn the_scan_tells_a_lock_from_a_dead_end() {
         "while LOCK\n.compare_exchange_weak(false, true, Acquire, Relaxed)\n.is_err()\n{\ncore::hint::spin_loop();\n}"
     ));
     assert!(spins_for_a_claim("while self.locked.swap(true, Acquire) {\ncore::hint::spin_loop();\n}"));
+    assert!(spins_for_a_claim(
+        "fn pause(n: usize) {\nif n > 9 {\nfence();\n}\ncore::hint::spin_loop();\n}"
+    ));
     assert!(!spins_for_a_claim("exit_thread(0);\nloop {\ncore::hint::spin_loop();\n}"));
 }

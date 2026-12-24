@@ -223,7 +223,7 @@ pub(crate) fn bind_io_completion(file: usize, port: usize, key: usize) -> u32 {
 }
 
 pub(crate) fn wake_io_queue() {
-    unsafe { crate::exports::rtl_wake_condition_variable(addr_of_mut!(IO_UPDATE).cast()) };
+    unsafe { crate::srw_lock::rtl_wake_condition_variable(addr_of_mut!(IO_UPDATE).cast()) };
 }
 
 /// `ioqueue_thread_proc`.

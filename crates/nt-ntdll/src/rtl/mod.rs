@@ -72,6 +72,7 @@ pub mod timezone;
 pub mod trace_database;
 pub mod user_stack;
 pub mod section_lock;
+pub mod srw_lock;
 pub mod vectored_handler;
 pub mod version;
 pub mod wow64_machines;

@@ -19,7 +19,7 @@ use nt_ntdll::rtl::threadpool::{
 use crate::threadpool_queues as queues;
 
 use crate::exports::{
-    rtl_enter_critical_section, rtl_leave_critical_section, rtl_sleep_condition_variable_cs,
+    rtl_enter_critical_section, rtl_leave_critical_section,
     LoaderCriticalSection,
 };
 
@@ -101,7 +101,7 @@ pub(crate) fn sleep(condition: *mut usize, timeout: Option<i64>) -> u32 {
     let timeout = timeout
         .as_ref()
         .map_or(core::ptr::null(), |value| value as *const i64);
-    unsafe { rtl_sleep_condition_variable_cs(condition.cast(), addr_of_mut!(LOCK).cast(), timeout) }
+    unsafe { crate::srw_lock::rtl_sleep_condition_variable_cs(condition.cast(), addr_of_mut!(LOCK).cast(), timeout) }
 }
 
 fn finished_condition(object: usize) -> *mut usize {
@@ -177,12 +177,12 @@ impl Host for NativeHost {
 
     fn wake_worker(&mut self, pool: usize) {
         let update = unsafe { addr_of_mut!((*(pool as *mut PoolHeader)).update) };
-        unsafe { crate::exports::rtl_wake_condition_variable(update.cast()) };
+        unsafe { crate::srw_lock::rtl_wake_condition_variable(update.cast()) };
     }
 
     fn wake_waiters(&mut self, object: usize) {
         unsafe {
-            crate::exports::rtl_wake_all_condition_variable(finished_condition(object).cast())
+            crate::srw_lock::rtl_wake_all_condition_variable(finished_condition(object).cast())
         };
     }
 
