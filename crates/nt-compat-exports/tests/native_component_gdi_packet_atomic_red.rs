@@ -155,7 +155,16 @@ static mut WIN32K_POOL_VADDR: u64 = 0;
 const WIN32K_POOL_FRAMES: u64 = 4;
 struct ProviderPoolMemory;
 fn current_stack_pointer() -> u64 { 0x1234_5678 }
-fn yield_now() { panic!("component lock unexpectedly busy") }
+fn on_provider_lane_stack() -> bool { true }
+mod win32k_glue {
+    pub unsafe fn hand_off_to_lane_stack(_: u64) -> crate::nt_hosted_runtime::HolderHandoff {
+        unreachable!("root takes no lock here")
+    }
+}
+mod driver_launch { pub mod hosted_pool_lock {
+    pub fn trace_root_busy(_: u64, _: crate::nt_hosted_runtime::RootPoolRefusal,
+        _: &'static std::panic::Location<'static>) {}
+} }
 mod nt_provider_wait { pub type ProviderDomainIdentity = u64; }
 fn registered_provider_wait_domain() -> Option<nt_provider_wait::ProviderDomainIdentity> {
     Some(7)

@@ -91,7 +91,26 @@ static mut WIN32K_POOL_VADDR: u64 = 0;
 const WIN32K_POOL_FRAMES: u64 = 4;
 struct ProviderPoolMemory;
 fn current_stack_pointer() -> u64 { 0x1234_5678 }
-fn yield_now() { panic!("component lock holder was unexpectedly busy") }
+static ON_LANE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+fn on_provider_lane_stack() -> bool { ON_LANE.load(Ordering::Relaxed) }
+/// The physical lanes. A suspended lane refuses a dispatch; a runnable one releases its lock.
+mod win32k_glue {
+    use super::*;
+    pub static RUNNABLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    pub unsafe fn hand_off_to_lane_stack(stack_pointer: u64) -> nt_hosted_runtime::HolderHandoff {
+        if !RUNNABLE.load(Ordering::Relaxed) {
+            return nt_hosted_runtime::HolderHandoff::NotRunnable;
+        }
+        let lock = &*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
+        nt_hosted_runtime::release_hosted_pool_lock(
+            lock, nt_hosted_runtime::HostedPoolLockHolder::Component { stack_pointer }).unwrap();
+        nt_hosted_runtime::HolderHandoff::Dispatched
+    }
+}
+mod driver_launch { pub mod hosted_pool_lock {
+    pub fn trace_root_busy(_: u64, _: crate::nt_hosted_runtime::RootPoolRefusal,
+        _: &'static std::panic::Location<'static>) {}
+} }
 fn provider_pool_contains(pointer: u64) -> bool {
     let base = unsafe { WIN32K_POOL_VADDR };
     pointer >= base + shared_pool::DATA_OFFSET + shared_pool::HEADER_SIZE
@@ -198,6 +217,30 @@ fn main() {
         .expect("root claims an idle pool once");
     assert_eq!(lock.load(Ordering::Acquire),
         nt_hosted_runtime::HostedPoolLockHolder::Root.word());
+    drop(root_guard);
+
+    // #732: a runnable holder gets its own dispatch, so root admits the pool in one call.
+    win32k_glue::RUNNABLE.store(true, Ordering::Relaxed);
+    lock.store(exact_component, Ordering::Release);
+    drop(unsafe { try_provider_pool_lock() }.expect("the runnable holder ran and released"));
+    win32k_glue::RUNNABLE.store(false, Ordering::Relaxed);
+    assert_eq!(lock.load(Ordering::Acquire), 0);
+
+    // The untyped acquisition names its side too: root could not resolve an anonymous word.
+    let named = unsafe { provider_pool_lock() }.unwrap();
+    assert_eq!(lock.load(Ordering::Acquire),
+        nt_hosted_runtime::HostedPoolLockHolder::Root.word());
+    drop(named);
+    ON_LANE.store(true, Ordering::Relaxed);
+    let named = unsafe { provider_pool_lock() }.unwrap();
+    assert_eq!(nt_hosted_runtime::HostedPoolLockHolder::decode(lock.load(Ordering::Acquire)),
+        Some(nt_hosted_runtime::HostedPoolLockHolder::Component {
+            stack_pointer: current_stack_pointer(),
+        }));
+    drop(named);
+    ON_LANE.store(false, Ordering::Relaxed);
+
+    let root_guard = unsafe { try_provider_pool_lock() }.unwrap();
     lock.store(exact_component, Ordering::Release);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(root_guard))).is_err(),
         "a foreign release must be reported");
