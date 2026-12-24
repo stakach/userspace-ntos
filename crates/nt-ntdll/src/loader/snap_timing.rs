@@ -27,20 +27,129 @@ pub struct SnapTimingReceipt {
     pub other_ticks: u64,
 }
 
-/// Contract scaffold for the focused RED tests.
-pub struct SnapTiming;
+/// A root snap has one active interval, which a forwarder dependency can temporarily interrupt.
+/// Advancing the clock at these boundaries partitions the measured work without double counting.
+pub struct SnapTiming {
+    start: u64,
+    last_tick: u64,
+    active: Option<SnapPhase>,
+    error: Option<TimingError>,
+    timed_calls: u16,
+    receipt: SnapTimingReceipt,
+}
 
 impl SnapTiming {
-    pub fn new(_start: Option<u64>) -> Self {
-        Self
+    pub fn new(start: Option<u64>) -> Self {
+        Self {
+            start: start.unwrap_or(0),
+            last_tick: start.unwrap_or(0),
+            active: None,
+            error: start.is_none().then_some(TimingError::Clock),
+            timed_calls: 0,
+            receipt: SnapTimingReceipt {
+                dependency_calls: 0,
+                descriptor_calls: 0,
+                forwarder_calls: 0,
+                dependency_ticks: 0,
+                descriptor_ticks: 0,
+                other_ticks: 0,
+            },
+        }
     }
 
-    pub fn begin(&mut self, _phase: SnapPhase, _clock: impl FnOnce() -> Option<u64>) {}
+    pub fn begin(&mut self, phase: SnapPhase, clock: impl FnOnce() -> Option<u64>) {
+        if self.error.is_some() {
+            return;
+        }
+        let valid = matches!(
+            (self.active, phase),
+            (None, SnapPhase::Dependency | SnapPhase::Descriptor)
+                | (Some(SnapPhase::Descriptor), SnapPhase::ForwarderDependency)
+        );
+        if !valid {
+            self.error = Some(TimingError::Order);
+            return;
+        }
+        if self.timed_calls >= MAX_TIMED_CALLS {
+            self.error = Some(TimingError::Budget);
+            return;
+        }
+        let Some(ticks) = self.advance(clock) else {
+            return;
+        };
+        if phase == SnapPhase::ForwarderDependency {
+            // Close the descriptor's exclusive span until the dependency subtree returns.
+            self.account(SnapPhase::Descriptor, ticks);
+        }
+        self.timed_calls += 1;
+        match phase {
+            SnapPhase::Dependency => self.receipt.dependency_calls += 1,
+            SnapPhase::Descriptor => self.receipt.descriptor_calls += 1,
+            SnapPhase::ForwarderDependency => self.receipt.forwarder_calls += 1,
+        }
+        self.active = Some(phase);
+    }
 
-    pub fn end(&mut self, _phase: SnapPhase, _clock: impl FnOnce() -> Option<u64>) {}
+    pub fn end(&mut self, phase: SnapPhase, clock: impl FnOnce() -> Option<u64>) {
+        if self.error.is_some() {
+            return;
+        }
+        if self.active != Some(phase) {
+            self.error = Some(TimingError::Order);
+            return;
+        }
+        let Some(ticks) = self.advance(clock) else {
+            return;
+        };
+        self.account(phase, ticks);
+        self.active = match phase {
+            SnapPhase::ForwarderDependency => Some(SnapPhase::Descriptor),
+            SnapPhase::Dependency | SnapPhase::Descriptor => None,
+        };
+    }
 
-    pub fn finish(self, _end: Option<u64>) -> Result<SnapTimingReceipt, TimingError> {
-        Err(TimingError::Order)
+    fn advance(&mut self, clock: impl FnOnce() -> Option<u64>) -> Option<u64> {
+        let Some(tick) = clock() else {
+            self.error = Some(TimingError::Clock);
+            return None;
+        };
+        let Some(ticks) = tick.checked_sub(self.last_tick) else {
+            self.error = Some(TimingError::Clock);
+            return None;
+        };
+        self.last_tick = tick;
+        Some(ticks)
+    }
+
+    fn account(&mut self, phase: SnapPhase, ticks: u64) {
+        let total = match phase {
+            SnapPhase::Descriptor => &mut self.receipt.descriptor_ticks,
+            SnapPhase::Dependency | SnapPhase::ForwarderDependency => {
+                &mut self.receipt.dependency_ticks
+            }
+        };
+        match total.checked_add(ticks) {
+            Some(sum) => *total = sum,
+            None => self.error = Some(TimingError::Envelope),
+        }
+    }
+
+    pub fn finish(mut self, end: Option<u64>) -> Result<SnapTimingReceipt, TimingError> {
+        if let Some(error) = self.error {
+            return Err(error);
+        }
+        if self.active.is_some() {
+            return Err(TimingError::Order);
+        }
+        let end = end
+            .filter(|&tick| tick >= self.last_tick)
+            .ok_or(TimingError::Envelope)?;
+        let elapsed = end.checked_sub(self.start).ok_or(TimingError::Envelope)?;
+        self.receipt.other_ticks = elapsed
+            .checked_sub(self.receipt.dependency_ticks)
+            .and_then(|remaining| remaining.checked_sub(self.receipt.descriptor_ticks))
+            .ok_or(TimingError::Envelope)?;
+        Ok(self.receipt)
     }
 }
 
