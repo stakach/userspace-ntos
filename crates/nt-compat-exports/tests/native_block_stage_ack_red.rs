@@ -74,10 +74,11 @@ enum NativeBlockStageOwner {
 struct SnapshotClaim(usize);
 impl SnapshotClaim { fn owner_index(&self) -> usize { self.0 } }
 struct SectorClaim(usize);
-enum WorkClaim { Sector(SectorClaim), Snapshot(SnapshotClaim) }
+enum WorkClaim { Sector(SectorClaim), Snapshot(SnapshotClaim), DiskFile { mount: u64 } }
 impl WorkClaim {
     fn census_kind(&self) -> usize {
-        match self { Self::Sector(claim) => claim.0, Self::Snapshot(claim) => 4 + claim.0 }
+        match self { Self::Sector(claim) => claim.0, Self::Snapshot(claim) => 4 + claim.0,
+            Self::DiskFile { .. } => 11 }
     }
 }
 struct Terminal { status: nt_status::NtStatus, packet: Vec<u8> }
@@ -159,6 +160,7 @@ fn source_class_and_snapshot_owner_come_from_the_retained_claim() {
             Some((13, owner)));
     }
     assert_eq!(WorkClaim::Snapshot(SnapshotClaim(7)).stage_owner(), None);
+    assert_eq!(WorkClaim::DiskFile { mount: 1 }.stage_owner(), None);
 }
 #[test]
 fn exact_terminal_and_ack_emit_once_after_settle() {

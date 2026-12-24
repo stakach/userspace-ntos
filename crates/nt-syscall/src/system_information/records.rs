@@ -1,6 +1,9 @@
 //! Fixed records for the system-information classes user-mode start-up reads beyond the boot set.
 
+use alloc::vec::Vec;
+
 pub const SYSTEM_PERFORMANCE_INFORMATION_CLASS: u32 = 2;
+pub const SYSTEM_PAGE_FILE_INFORMATION_CLASS: u32 = 18;
 pub const SYSTEM_TIME_ADJUSTMENT_INFORMATION_CLASS: u32 = 28;
 pub const SYSTEM_KERNEL_DEBUGGER_INFORMATION_CLASS: u32 = 35;
 pub const SYSTEM_RANGE_START_INFORMATION_CLASS: u32 = 50;
@@ -59,6 +62,44 @@ impl SystemPerformanceInformation {
         output[0x38..0x3c].copy_from_slice(&self.peak_commitment_pages.to_le_bytes());
         output
     }
+}
+
+/// One paging file for [`encode_page_files`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SystemPageFile<'a> {
+    pub total_pages: u32,
+    pub pages_in_use: u32,
+    pub peak_pages_in_use: u32,
+    pub name: &'a [u16],
+}
+
+/// `SYSTEM_PAGEFILE_INFORMATION` records, each followed by its zero-terminated name, for a buffer
+/// at `address`. `NextEntryOffset` of the last record is zero.
+pub fn encode_page_files<'a>(
+    files: impl Iterator<Item = SystemPageFile<'a>>,
+    address: u64,
+) -> Vec<u8> {
+    const HEADER: usize = 0x20;
+    let mut output = Vec::new();
+    let mut previous = None;
+    for file in files {
+        output.resize(output.len().next_multiple_of(8), 0);
+        let start = output.len();
+        if let Some(previous) = previous.replace(start) {
+            let offset = (start - previous) as u32;
+            output[previous..previous + 4].copy_from_slice(&offset.to_le_bytes());
+        }
+        let name_bytes = (file.name.len() * 2) as u16;
+        for value in [0, file.total_pages, file.pages_in_use, file.peak_pages_in_use] {
+            output.extend_from_slice(&value.to_le_bytes());
+        }
+        output.extend_from_slice(&name_bytes.to_le_bytes());
+        output.extend_from_slice(&(name_bytes + 2).to_le_bytes());
+        output.extend_from_slice(&[0; 4]);
+        output.extend_from_slice(&(address + (start + HEADER) as u64).to_le_bytes());
+        output.extend(file.name.iter().chain(&[0]).flat_map(|unit| unit.to_le_bytes()));
+    }
+    output
 }
 
 /// `SYSTEM_QUERY_TIME_ADJUST_INFORMATION`.
@@ -166,7 +207,7 @@ mod tests {
                 |error| error.status != STATUS_INVALID_INFO_CLASS, |_| true);
             assert_eq!(
                 supports_query_output(class),
-                planned || class == SYSTEM_MODULE_INFORMATION_CLASS,
+                planned || matches!(class, SYSTEM_MODULE_INFORMATION_CLASS | SYSTEM_PAGE_FILE_INFORMATION_CLASS),
                 "class {class}"
             );
         }
@@ -191,6 +232,24 @@ mod tests {
         assert!(output[..0x2c].iter().chain(&output[0x3c..]).all(|byte| *byte == 0));
         let saturated = SystemPerformanceInformation::from_memory(u64::MAX, 0, 0, u64::MAX);
         assert_eq!((saturated.available_pages, saturated.commit_limit_pages), (u32::MAX, u32::MAX));
+    }
+
+    #[test]
+    fn page_file_records_link_to_the_next_and_carry_their_names() {
+        let file = |name, total_pages| SystemPageFile {
+            total_pages, pages_in_use: 5, peak_pages_in_use: 9, name,
+        };
+        assert!(encode_page_files(core::iter::empty(), 0x1000).is_empty());
+        let output = encode_page_files(
+            [file(&[0x41, 0x42], 256), file(&[0x43], 512)].into_iter(), 0x1000);
+        let word = |offset: usize| u32::from_le_bytes(output[offset..offset + 4].try_into().unwrap());
+        let long = |offset: usize| u64::from_le_bytes(output[offset..offset + 8].try_into().unwrap());
+        assert_eq!([word(0), word(4), word(8), word(12)], [0x28, 256, 5, 9]);
+        assert_eq!((word(0x10), long(0x18)), (6 << 16 | 4, 0x1020));
+        assert_eq!(output[0x20..0x26], [0x41, 0, 0x42, 0, 0, 0]);
+        assert_eq!([word(0x28), word(0x2c)], [0, 512]);
+        assert_eq!((word(0x38), long(0x40)), (4 << 16 | 2, 0x1048));
+        assert_eq!(output[0x48..], [0x43, 0, 0, 0]);
     }
 
     #[test]

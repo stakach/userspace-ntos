@@ -9,11 +9,13 @@
 //! thread repeats its instruction or its call and takes the ordinary synchronous restore.
 
 use super::*;
+use crate::file_irp::{FileIrp, FileIrpStep};
 use crate::parked_caller::{Answer, ParkedCaller};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_hosted_runtime::paging_transfer::{PagingDirection, PagingOutcome, PagingTransferRow};
 use nt_io_manager::irp_request_flags::PagingTransfer;
+use nt_memory_manager::paging_file::{PagingFileGrowth, PagingFileSizes, PagingFileUsage};
 use nt_memory_manager::{MemoryLifetime, PageResidency, PageTransfer, ProcessIdentity};
 use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 
@@ -79,8 +81,28 @@ struct FailedFault {
     status: u32,
 }
 
-/// Retained paging files. A file's name in the store is its index plus one.
-static mut FILES: Vec<driver_launch::hosted_file_capture::Capture> = Vec::new();
+/// One paging file, referenced for as long as the system runs.
+struct RetainedFile {
+    capture: driver_launch::hosted_file_capture::Capture,
+    /// Its name on the volume, and the name it was created with.
+    relative: Vec<u16>,
+    name: Vec<u16>,
+}
+
+/// Pages the writer waits for before it starts, unless memory is low (NT5
+/// `MmModifiedPageMaximum`).
+const MODIFIED_PAGES: usize = 800;
+const MAX_WRITES: usize = 8;
+
+/// A file's name in the store is its index plus one.
+static mut FILES: Vec<RetainedFile> = Vec::new();
+static mut GROWTH: Option<(PagingFileGrowth<u64>, FileIrp)> = None;
+/// A file is being made larger, here or by `NtCreatePagingFile`.
+static GROWING: AtomicBool = AtomicBool::new(false);
+/// Pages have left working sets since the writer last found nothing to do.
+static MODIFIED: AtomicBool = AtomicBool::new(false);
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+static READ_BACK: AtomicU64 = AtomicU64::new(0);
 static mut TRANSFERS: Vec<Option<Transfer>> = Vec::new();
 static mut WAITERS: Vec<Option<Waiter>> = Vec::new();
 static mut FAILED: Vec<FailedFault> = Vec::new();
@@ -92,7 +114,7 @@ static EXECUTING_PI: AtomicU64 = AtomicU64::new(u64::MAX);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
-unsafe fn store() -> &'static mut nt_memory_manager::PagefileStore {
+pub(crate) unsafe fn store() -> &'static mut nt_memory_manager::PagefileStore {
     &mut *core::ptr::addr_of_mut!(PROCESS_PAGEFILE)
 }
 
@@ -102,6 +124,74 @@ unsafe fn insert<T>(rows: *mut Vec<Option<T>>, row: T) {
         Some(index) => rows[index] = Some(row),
         None => rows.push(Some(row)),
     }
+}
+
+fn same_name(one: &[u16], other: &[u16]) -> bool {
+    nt_types::UnicodeString::from_units(one)
+        .eq_ignore_ascii_case(&nt_types::UnicodeString::from_units(other))
+}
+
+/// The paging file with this name on this volume.
+pub(crate) unsafe fn find(device: u64, relative: &[u16]) -> Option<u64> {
+    (&*core::ptr::addr_of!(FILES))
+        .iter()
+        .position(|file| file.capture.device_id() == device && same_name(&file.relative, relative))
+        .map(|index| index as u64 + 1)
+}
+
+/// Start using a file whose end is at its minimum size.
+pub(crate) unsafe fn add(
+    capture: driver_launch::hosted_file_capture::Capture,
+    relative: Vec<u16>,
+    name: Vec<u16>,
+    sizes: PagingFileSizes,
+) -> Result<(), u32> {
+    let files = &mut *core::ptr::addr_of_mut!(FILES);
+    files.try_reserve(1).map_err(|_| RESOURCES)?;
+    store().add_file(files.len() as u64 + 1, sizes)?;
+    files.push(RetainedFile { capture, relative, name });
+    print_str(b"[pagefile] created #");
+    print_u64(files.len() as u64);
+    print_str(b" free-pages=");
+    print_u64(store().files().free_pages());
+    print_str(b"\n");
+    pages_trimmed();
+    Ok(())
+}
+
+/// Every paging file's name and page counts.
+pub(crate) unsafe fn usage() -> impl Iterator<Item = (&'static [u16], PagingFileUsage<u64>)> {
+    let files = &*core::ptr::addr_of!(FILES);
+    store().files().usage().map(|usage| (files[usage.file as usize - 1].name.as_slice(), usage))
+}
+
+/// Take the right to make a file larger. Settle it with [`finish_growth`] or
+/// [`release_growth`].
+pub(crate) fn claim_growth() -> bool {
+    !GROWING.swap(true, Ordering::AcqRel)
+}
+
+pub(crate) fn release_growth() {
+    GROWING.store(false, Ordering::Release);
+}
+
+pub(crate) unsafe fn set_size(growth: PagingFileGrowth<u64>) -> FileIrp {
+    let file = &(&*core::ptr::addr_of!(FILES))[growth.file() as usize - 1].capture;
+    FileIrp::set_end_of_file(file.device_id(), file.file_id(), growth.end_of_file())
+}
+
+/// Use the space of a growth whose size update ended with `status`.
+pub(crate) unsafe fn finish_growth(growth: PagingFileGrowth<u64>, status: u32) -> u32 {
+    release_growth();
+    if status != 0 {
+        return status;
+    }
+    store().commit_growth(growth).err().unwrap_or(0)
+}
+
+/// Pages have left a working set, so there may be something to write.
+pub(crate) fn pages_trimmed() {
+    MODIFIED.store(true, Ordering::Release);
 }
 
 /// Make room for one [`insert`].
@@ -114,6 +204,9 @@ pub(crate) fn next_deadline() -> Option<u64> {
     let outstanding = unsafe {
         (&*core::ptr::addr_of!(TRANSFERS)).iter().any(Option::is_some)
             || (&*core::ptr::addr_of!(WAITERS)).iter().any(Option::is_some)
+            || (&*core::ptr::addr_of!(GROWTH)).is_some()
+            || (!(&*core::ptr::addr_of!(FILES)).is_empty()
+                && (MODIFIED.load(Ordering::Acquire) || crate::low_memory::is_low()))
     };
     (ACTIVE.load(Ordering::Acquire) || outstanding).then(|| {
         if COMPLETED.load(Ordering::Acquire) {
@@ -323,7 +416,7 @@ unsafe fn with_frame(
 
 /// Store a begun transfer. Room for its row was reserved before the page was taken.
 unsafe fn start(page: PageTransfer, transfer: PagingTransfer, bytes: Vec<u8>) {
-    let file = &(&*core::ptr::addr_of!(FILES))[page.file() as usize - 1];
+    let file = &(&*core::ptr::addr_of!(FILES))[page.file() as usize - 1].capture;
     let direction = match transfer {
         PagingTransfer::Read => PagingDirection::Read,
         PagingTransfer::SynchronousWrite | PagingTransfer::AsynchronousWrite => {
@@ -344,6 +437,112 @@ unsafe fn start(page: PageTransfer, transfer: PagingTransfer, bytes: Vec<u8>) {
             phase: TransferPhase::Moving,
         },
     );
+}
+
+/// Grow a file when every slot is in use.
+unsafe fn drive_growth() {
+    let slot = &mut *core::ptr::addr_of_mut!(GROWTH);
+    if let Some((growth, irp)) = slot {
+        let status = match irp.poll() {
+            FileIrpStep::Waiting => return,
+            FileIrpStep::Done(status) => finish_growth(*growth, status),
+            // The size is unknown: no file grows again.
+            FileIrpStep::Uncertain => STATUS_IO_DEVICE_ERROR,
+        };
+        *slot = None;
+        if status != 0 {
+            print_str(b"[pagefile] growth failed status=0x");
+            print_hex(status);
+            print_str(b"\n");
+        }
+    }
+}
+
+unsafe fn start_growth() {
+    let Some(growth) = store().files().growth() else { return };
+    if claim_growth() {
+        let irp = set_size(growth);
+        *core::ptr::addr_of_mut!(GROWTH) = Some((growth, irp));
+    }
+}
+
+/// Pages all paging files hold together.
+pub(crate) unsafe fn total_pages() -> u64 {
+    store().files().usage().map(|usage| u64::from(usage.size)).sum()
+}
+
+/// Whether another page can go to a paging file, now or after a file has grown.
+pub(crate) unsafe fn has_room() -> bool {
+    let files = store().files();
+    files.free_pages() != 0 || files.growth().is_some()
+}
+
+/// Whether pages are on their way to a paging file.
+pub(crate) unsafe fn is_writing() -> bool {
+    writes_in_progress() != 0 || store().modified_pages() != 0
+}
+
+/// Return the frame of the oldest written page to the free frames.
+pub(crate) unsafe fn reuse_standby() -> Result<bool, u32> {
+    store().reuse_standby_with(|frame| release_frame(frame))
+}
+
+unsafe fn writes_in_progress() -> usize {
+    (&*core::ptr::addr_of!(TRANSFERS)).iter().flatten()
+        .filter(|transfer| !matches!(transfer.request.transfer, PagingTransfer::Read))
+        .count()
+}
+
+/// Start writing the oldest page. False when there is nothing to write or nowhere to put it.
+unsafe fn start_write(handler: &ExecNtHandler) -> Result<bool, u32> {
+    reserve(core::ptr::addr_of_mut!(TRANSFERS))?;
+    let mut bytes = page_buffer()?;
+    let Some(page) = store().begin_write()? else {
+        return Ok(false);
+    };
+    let copied = with_frame(handler, page.frame(), |address| {
+        core::ptr::copy_nonoverlapping(address, bytes.as_mut_ptr(), PAGE)
+    });
+    if let Err(status) = copied {
+        store().finish_write(page, false)?;
+        return Err(status);
+    }
+    start(page, PagingTransfer::AsynchronousWrite, bytes);
+    Ok(true)
+}
+
+/// The modified page writer: write trimmed pages once there are enough, or at once when memory is
+/// low. A written page keeps its frame until somebody needs the memory.
+unsafe fn write_pages(handler: &ExecNtHandler) {
+    if !MODIFIED.load(Ordering::Acquire) || (&*core::ptr::addr_of!(FILES)).is_empty() {
+        return;
+    }
+    let mut writing = writes_in_progress();
+    let modified = store().modified_pages();
+    if modified == 0
+        || (writing == 0 && modified < MODIFIED_PAGES && !crate::low_memory::is_low())
+    {
+        // The next page that leaves a working set asks again.
+        MODIFIED.store(false, Ordering::Release);
+        return;
+    }
+    while writing < MAX_WRITES {
+        match start_write(handler) {
+            Ok(true) => writing += 1,
+            Ok(false) => {
+                if store().files().free_pages() == 0 {
+                    start_growth();
+                    if (&*core::ptr::addr_of!(GROWTH)).is_none() {
+                        // Every file is full at its maximum; a freed slot comes with a trim.
+                        MODIFIED.store(false, Ordering::Release);
+                    }
+                }
+                return;
+            }
+            // Without a buffer or a mapping this is tried again later.
+            Err(_) => return,
+        }
+    }
 }
 
 /// Read one page back into a frame of its own.
@@ -389,6 +588,18 @@ fn report(what: &[u8], page: PageTransfer, status: u32) {
     print_str(b" status=0x");
     print_hex(status);
     print_str(b"\n");
+}
+
+/// The first transfers and then every power of two, so a boot log shows that paging works.
+fn note_transfer(is_read: bool) {
+    let counter = if is_read { &READ_BACK } else { &WRITTEN };
+    if (counter.fetch_add(1, Ordering::Relaxed) + 1).is_power_of_two() {
+        print_str(b"[pagefile] pages written/read-back=");
+        print_u64(WRITTEN.load(Ordering::Relaxed));
+        print_str(b"/");
+        print_u64(READ_BACK.load(Ordering::Relaxed));
+        print_str(b"\n");
+    }
 }
 
 /// Put the bytes just read, and any written meanwhile, into the page's frame.
@@ -437,6 +648,9 @@ unsafe fn advance_transfer(handler: &ExecNtHandler, transfer: &mut Transfer) -> 
             if is_read {
                 fail_waiters(transfer.page, status);
             }
+        }
+        if failure.is_none() {
+            note_transfer(is_read);
         }
         match finished {
             Ok(None) => return true,
@@ -572,6 +786,9 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
         .retain(|row| handler.validate_provider_logical_caller(row.caller));
     // A waiter starts its read, and a read that completes inline is answered in the same turn.
     drive_waiters(handler);
+    drive_growth();
+    crate::low_memory::balance(handler);
+    write_pages(handler);
     drive_transfers(handler);
     drive_waiters(handler);
     NEXT.store(monotonic_time_100ns().saturating_add(RETRY_DELAY), Ordering::Release);

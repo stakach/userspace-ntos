@@ -204,6 +204,8 @@ mod hosted_spawn_uncertainty;
 mod provider_process_termination;
 mod completion_retry;
 mod paging_transfer;
+mod file_irp;
+mod low_memory;
 mod parked_caller;
 mod section_pagein_work;
 mod provider_section_map_work;
@@ -981,6 +983,8 @@ pub const SSN_NT_FLUSH_VM: u64 = 84;
 pub const SSN_NT_EXTEND_SECTION: u64 =
     nt_syscall_abi::LIBERNT_FULL_EXPORT_SSN_BASE as u64 + 63;
 pub const SSN_NT_FLUSH_BUFFERS_FILE: u64 = 81;
+/// ReactOS x64 `ntoskrnl/sysfuncs.lst` service number.
+pub const SSN_NT_CREATE_PAGING_FILE: u64 = 47;
 pub const SSN_NT_LOCK_VM: u64 = 108;
 /// ReactOS x64 `ntoskrnl/sysfuncs.lst` zero-based service numbers for the global atom family.
 pub const SSN_NT_ADD_ATOM: u64 = 8;
@@ -3066,6 +3070,7 @@ const DELAY_TIMER_SOURCE_SOURCE_IRP_PROBE: u64 = 49;
 const DELAY_TIMER_SOURCE_SECTION_WRITEBACK: u64 = 50;
 const DELAY_TIMER_SOURCE_SECTION_EXTEND: u64 = 51;
 const DELAY_TIMER_SOURCE_PAGEFILE: u64 = 76;
+const DELAY_TIMER_SOURCE_PAGEFILE_CREATE: u64 = 77;
 /// A kernel job's scheduler yield whose lane stayed held retries its parent restore (#333).
 const DELAY_TIMER_SOURCE_KERNEL_YIELD_RETRY: u64 = 52;
 const DELAY_TIMER_SOURCE_KERNEL_RESUMED_SOURCE: u64 = 70;
@@ -17989,6 +17994,7 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
         + subdrain!(25, service_sec_image::section_writeback_work::wake_due(now_100ns))
         + subdrain!(25, service_sec_image::section_extend_work::wake_due(now_100ns))
         + subdrain!(25, service_sec_image::pagefile_work::wake_due(now_100ns))
+        + subdrain!(25, service_sec_image::pagefile_create_work::wake_due(now_100ns))
         + subdrain!(19, provider_section_broker::wake_due(now_100ns))
         + subdrain!(19, gdi_routed_image_work::wake_due(now_100ns))
         + subdrain!(19, hosted_kernel_win32k_source_armed::wake_due(now_100ns))
@@ -20200,6 +20206,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || service_sec_image::section_writeback_work::has_thread(tid)
         || service_sec_image::section_extend_work::has_thread(tid)
         || service_sec_image::pagefile_work::has_thread(tid)
+        || service_sec_image::pagefile_create_work::has_thread(tid)
     {
         trace_hosted_thread_retire_gate(tid, b"runtime-dependent", tcb);
         return false;
@@ -20268,6 +20275,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || service_sec_image::section_writeback_work::has_thread(tid)
         || service_sec_image::section_extend_work::has_thread(tid)
         || service_sec_image::pagefile_work::has_thread(tid)
+        || service_sec_image::pagefile_create_work::has_thread(tid)
     {
         trace_hosted_thread_retire_gate(tid, b"post-win32-dependent", tcb);
         return false;
@@ -20425,6 +20433,8 @@ unsafe fn terminate_hosted_process_mechanisms(
         || service_sec_image::section_writeback_work::has_process(process_index as usize, preserve_tid)
         || service_sec_image::section_extend_work::has_process(process_index as usize, preserve_tid)
         || service_sec_image::pagefile_work::has_process(process_index as usize, preserve_tid)
+        || service_sec_image::pagefile_create_work::has_process(
+            process_index as usize, preserve_tid)
     {
         return 0;
     }

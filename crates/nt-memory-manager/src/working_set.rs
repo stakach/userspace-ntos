@@ -214,6 +214,28 @@ impl WorkingSetTable {
         })
     }
 
+    /// The owner whose turn it is after `previous`; the lowest one follows the highest.
+    pub fn owner_after(&self, previous: WorkingSetOwnerId) -> Option<WorkingSetOwnerId> {
+        let owners = || self.entries.iter().map(|entry| entry.owner);
+        owners().filter(|owner| *owner > previous).min().or_else(|| owners().min())
+    }
+
+    /// Take up to `count` of the oldest pages from a working set, but never below its minimum.
+    pub fn prepare_trim(
+        &self,
+        owner: WorkingSetOwnerId,
+        count: u64,
+        pages: &[WorkingSetPage],
+    ) -> Result<Vec<u64>, u32> {
+        let limits = self.limits(owner).ok_or(STATUS_INVALID_HANDLE)?;
+        let resident = pages.len() as u64;
+        let target = resident.saturating_sub(count).max(limits.minimum_pages);
+        if target >= resident {
+            return Ok(Vec::new());
+        }
+        select_victims(pages, target, None)
+    }
+
     pub fn prepare_enforcement(
         &self,
         owner: WorkingSetOwnerId,
@@ -746,6 +768,32 @@ mod tests {
             locked: false,
             evictable: true,
         }
+    }
+
+    #[test]
+    fn a_trim_takes_the_oldest_pages_but_stops_at_the_minimum() {
+        let mut table = WorkingSetTable::new();
+        for owner in [3, 9] {
+            table.register(owner, 20, 40).unwrap();
+        }
+        assert_eq!(table.owner_after(u64::MAX), Some(3));
+        assert_eq!(table.owner_after(3), Some(9));
+        assert_eq!(table.owner_after(9), Some(3));
+        assert_eq!(WorkingSetTable::new().owner_after(0), None);
+
+        let pages: Vec<_> = (0..24u64)
+            .map(|index| WorkingSetPage {
+                page: index * WORKING_SET_PAGE_SIZE,
+                age: 100 - index,
+                locked: index == 23,
+                evictable: true,
+            })
+            .collect();
+        let page = |index: u64| index * WORKING_SET_PAGE_SIZE;
+        assert_eq!(table.prepare_trim(3, 2, &pages).unwrap(), [page(22), page(21)]);
+        assert_eq!(table.prepare_trim(3, 64, &pages).unwrap().len(), 4);
+        assert!(table.prepare_trim(3, 64, &pages[..20]).unwrap().is_empty());
+        assert_eq!(table.prepare_trim(4, 1, &pages), Err(STATUS_INVALID_HANDLE));
     }
 
     #[test]

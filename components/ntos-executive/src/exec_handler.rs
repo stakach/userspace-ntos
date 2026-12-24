@@ -17062,6 +17062,21 @@ impl ExecNtHandler {
         Ok(())
     }
 
+    /// Take up to `count` old pages from a process because memory is low. `Ok(false)` when its
+    /// working set is already at its minimum.
+    pub(crate) unsafe fn trim_process_working_set(
+        &mut self,
+        pi: usize,
+        count: u64,
+    ) -> Result<bool, u32> {
+        let process = self.capture_process_identity(pi).ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
+        let pages = process_working_set_resident_pages(pi, process)?;
+        let victims = (&*core::ptr::addr_of!(PROCESS_WORKING_SETS))
+            .prepare_trim(pi as u64, count, &pages)?;
+        self.pageout_working_set_victims(pi, &victims)?;
+        Ok(!victims.is_empty())
+    }
+
     pub(crate) unsafe fn pageout_owned_working_set_page(
         &mut self,
         pi: usize,
@@ -19105,7 +19120,7 @@ impl ExecNtHandler {
             .ok_or(STATUS_INVALID_HANDLE)
     }
 
-    fn current_token_has_privilege(&self, name: &str) -> bool {
+    pub(crate) fn current_token_has_privilege(&self, name: &str) -> bool {
         self.pm
             .effective_token(self.current_tid as nt_process::ThreadId)
             .and_then(|token| self.token_store.get(token))
@@ -35561,7 +35576,8 @@ impl ExecNtHandler {
             // layer supplies the live machine/time facts and performs user-buffer probing/copyout.
             NativeService::NtQuerySystemInformation => unsafe {
                 use nt_syscall::system_information::{
-                    encode_system_module_information, query_output_alignment, query_plan,
+                    encode_page_files, encode_system_module_information, query_output_alignment,
+                    query_plan, SystemPageFile, SYSTEM_PAGE_FILE_INFORMATION_CLASS,
                     supports_query_output, system_module_information_required_length,
                     SystemFlagsInformation, SystemInformationKind,
                     SystemKernelDebuggerInformation, SystemPerformanceInformation,
@@ -35625,6 +35641,29 @@ impl ExecNtHandler {
                     return status;
                 }
 
+                if class == SYSTEM_PAGE_FILE_INFORMATION_CLASS {
+                    let _transient = crate::allocator::enter_transient();
+                    let files = service_sec_image::pagefile_work::usage().map(|(name, usage)| {
+                        SystemPageFile {
+                            total_pages: usage.size,
+                            pages_in_use: usage.in_use,
+                            peak_pages_in_use: usage.peak,
+                            name,
+                        }
+                    });
+                    let output = encode_page_files(files, buf);
+                    if retlen_ptr != 0 {
+                        self.xas_write_u32(retlen_ptr, output.len() as u32);
+                    }
+                    return if output.len() > len {
+                        nt_syscall::STATUS_INFO_LENGTH_MISMATCH
+                    } else if self.xas_try_write_buf(buf, &output) {
+                        0
+                    } else {
+                        STATUS_ACCESS_VIOLATION
+                    };
+                }
+
                 let plan = match query_plan(class, len) {
                     Ok(plan) => plan,
                     Err(error) => {
@@ -35678,14 +35717,15 @@ impl ExecNtHandler {
                         self.xas_try_write_buf(buf, &output)
                     }
                     // Available memory is what the boot Untyped can still back; commitment is
-                    // the private charge of every hosted process. No paging file exists, so the
-                    // commit limit is physical memory.
+                    // the private charge of every hosted process. The commit limit is physical
+                    // memory and the paging files.
                     SystemInformationKind::Performance => {
                         let output = SystemPerformanceInformation::from_memory(
-                            crate::root_untyped_free_bytes(),
+                            crate::low_memory::available_bytes(),
                             self.process_commit.total_bytes(),
                             self.process_commit.peak_total_bytes(),
-                            SYSTEM_PHYSICAL_PAGES.load(Ordering::Relaxed),
+                            SYSTEM_PHYSICAL_PAGES.load(Ordering::Relaxed)
+                                .saturating_add(service_sec_image::pagefile_work::total_pages()),
                         )
                         .encode();
                         self.xas_try_write_buf(buf, &output)
