@@ -146,6 +146,7 @@ fn drive(ready: bool, callback_turn: Option<QueuedCallbackSelector>)
     let observed = Observed { child: Child, parent: () };
     let image = Image { page: 0x7fe5f011000, access: (), observation: () };
     let served = |_: Capture| |status: u32| status;
+    let failed = |_: Capture, status: u32| Err(status);
     unsafe { /* arm */ }
 }
 

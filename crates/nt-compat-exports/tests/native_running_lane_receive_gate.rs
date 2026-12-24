@@ -60,7 +60,7 @@ fn every_executor_ingress_receive_passes_the_running_lane_gate() {
                 "{file}: ingress receive at byte {at} bypasses the running-lane gate");
         }
     }
-    assert_eq!(sites, 5, "enumerated executor ingress receive sites changed; review the gate");
+    assert_eq!(sites, 6, "enumerated executor ingress receive sites changed; review the gate");
     let receive = include_str!("../../../components/ntos-executive/src/executor/receive.rs");
     shared_prepare_gates_before_receive(receive);
 }

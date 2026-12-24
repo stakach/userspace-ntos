@@ -22,7 +22,7 @@ fn child_turn() -> &'static str {
 
 #[test]
 fn a_definite_failure_reaches_the_threads_handlers_and_settles_the_parent() {
-    let raise = between(child_turn(), "Ok(ReceiveChildFaultOutcome::Raise(outcome))", "Err(stop)");
+    let raise = between(child_turn(), "Ok(ReceiveChildFaultOutcome::Raise { outcome, undelivered })", "Err(stop)");
     let deliver = raise.find("deliver(").expect("the exception goes to the thread");
     let restarted = raise.find("Delivery::Restarted").expect("a delivered exception");
     assert!(deliver < restarted, "{raise}");
@@ -34,9 +34,9 @@ fn a_definite_failure_reaches_the_threads_handlers_and_settles_the_parent() {
 
 #[test]
 fn an_undelivered_exception_keeps_the_child_and_parent_retained() {
-    let raise = between(child_turn(), "Ok(ReceiveChildFaultOutcome::Raise(outcome))", "Err(stop)");
+    let raise = between(child_turn(), "Ok(ReceiveChildFaultOutcome::Raise { outcome, undelivered })", "Err(stop)");
     assert!(raise.contains("Delivery::NotDelivered"), "{raise}");
-    assert!(raise.contains("ReceiveStopReceipt::ChildFault("), "{raise}");
+    assert!(raise.contains("retain_child_fault(&mut lp.exit, undelivered)"), "{raise}");
 }
 
 #[test]

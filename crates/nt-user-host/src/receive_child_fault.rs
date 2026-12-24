@@ -16,8 +16,14 @@ pub enum ChildFaultFailure {
 
 /// Classify the `status` with which the service of `capture` failed.
 pub fn service_failure(capture: ChildFaultCapture, status: u32) -> ChildFaultFailure {
-    let _ = capture;
-    ChildFaultFailure::Retain(ChildFaultStop { capture, effect: ChildFaultEffect::Unproven, status })
+    let retiring = status == nt_process::STATUS_INVALID_HANDLE;
+    // Stack growth commits, maps and publishes in steps; its status does not say which ran.
+    if retiring || capture == ChildFaultCapture::StackGuard {
+        return ChildFaultFailure::Retain(ChildFaultStop {
+            capture, effect: ChildFaultEffect::Unproven, status,
+        });
+    }
+    ChildFaultFailure::Raise(status)
 }
 
 #[cfg(test)]
