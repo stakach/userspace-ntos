@@ -1,12 +1,13 @@
 //! Bounded timing of runtime DLL loads. This observes the existing loader transaction only.
 
 use core::sync::atomic::{AtomicU64, Ordering};
-use nt_ntdll::loader::snap_timing::{SnapTiming, TimingError};
+use nt_ntdll::loader::snap_timing::{DependencyWorkReceipt, SnapTiming, TimingError};
 
 static CALLS: AtomicU64 = AtomicU64::new(0);
 static TRACE_OUTPUT_TICKS: AtomicU64 = AtomicU64::new(0);
 const FIRST_CALLS: u64 = 16;
 const TICKS_PER_MS: u64 = 10_000; // NtQueryPerformanceCounter now uses 100 ns units.
+const DEBUG_SERVICE_PRINT_LIMIT: usize = 240;
 
 pub(super) fn reset() {
     CALLS.store(0, Ordering::Release);
@@ -73,6 +74,15 @@ fn append_optional_ms<const N: usize>(buffer: &mut [u8; N], at: usize, ms: Optio
     match ms {
         Some(ms) => crate::write_u32_dec(buffer, at, ms),
         None => append(buffer, at, b"-"),
+    }
+}
+
+fn timing_error_word(error: TimingError) -> &'static [u8] {
+    match error {
+        TimingError::Clock => b"clock",
+        TimingError::Order => b"order",
+        TimingError::Budget => b"budget",
+        TimingError::Envelope => b"envelope",
     }
 }
 
@@ -181,7 +191,7 @@ impl RuntimeLoadTrace {
     }
 
     fn emit_snap_timing(&self, sample: SnapTimingSample, end: Option<u64>, status: u32) {
-        let mut message = [0u8; 256];
+        let mut message = [0u8; DEBUG_SERVICE_PRINT_LIMIT];
         let mut at = append(&mut message, 0, b"[ldr-snap-timing] n=");
         at = crate::write_u32_dec(&mut message, at, self.ordinal.min(u32::MAX as u64) as u32);
         at = append(&mut message, at, b" pid=0x");
@@ -193,7 +203,8 @@ impl RuntimeLoadTrace {
         at = append(&mut message, at, b" status=0x");
         at = crate::write_u64_hex(&mut message, at, status as u64);
         at = append(&mut message, at, b" result=");
-        match sample.timing.finish(end) {
+        let (snap, dependency) = sample.timing.finish_with_dependency_work(end);
+        match snap {
             Ok(receipt) => {
                 at = append(&mut message, at, b"ok calls=");
                 at = crate::write_u32_dec(&mut message, at, receipt.dependency_calls.into());
@@ -208,18 +219,40 @@ impl RuntimeLoadTrace {
                 at = append(&mut message, at, b"/0x");
                 at = crate::write_u64_hex(&mut message, at, receipt.other_ticks);
             }
-            Err(error) => {
-                at = append(
-                    &mut message,
-                    at,
-                    match error {
-                        TimingError::Clock => b"clock",
-                        TimingError::Order => b"order",
-                        TimingError::Budget => b"budget",
-                        TimingError::Envelope => b"envelope",
-                    },
-                );
+            Err(error) => at = append(&mut message, at, timing_error_word(error)),
+        }
+        at = append(&mut message, at, b"\n");
+        emit(&message[..at]);
+        // The debug service clips each message at 240 bytes. Keep the optional detail in its
+        // own bounded receipt keyed to the parent snap's exact end tick.
+        if let (Ok(_), Some(end)) = (snap, end) {
+            self.emit_dependency_timing(end, dependency);
+        }
+    }
+
+    fn emit_dependency_timing(&self, end: u64, detail: Result<DependencyWorkReceipt, TimingError>) {
+        let mut message = [0u8; DEBUG_SERVICE_PRINT_LIMIT];
+        let mut at = append(&mut message, 0, b"[ldr-dependency-timing] n=");
+        at = crate::write_u32_dec(&mut message, at, self.ordinal.min(u32::MAX as u64) as u32);
+        at = append(&mut message, at, b" pid=0x");
+        at = crate::write_u64_hex(&mut message, at, self.pid);
+        at = append(&mut message, at, b" end=0x");
+        at = crate::write_u64_hex(&mut message, at, end);
+        at = append(&mut message, at, b" result=");
+        match detail {
+            Ok(work) => {
+                at = append(&mut message, at, b"ok calls=");
+                at = crate::write_u32_dec(&mut message, at, work.map_calls.into());
+                at = append(&mut message, at, b"/");
+                at = crate::write_u32_dec(&mut message, at, work.prepare_calls.into());
+                at = append(&mut message, at, b" ticks=0x");
+                at = crate::write_u64_hex(&mut message, at, work.map_ticks);
+                at = append(&mut message, at, b"/0x");
+                at = crate::write_u64_hex(&mut message, at, work.prepare_ticks);
+                at = append(&mut message, at, b"/0x");
+                at = crate::write_u64_hex(&mut message, at, work.other_ticks);
             }
+            Err(error) => at = append(&mut message, at, timing_error_word(error)),
         }
         at = append(&mut message, at, b"\n");
         emit(&message[..at]);

@@ -53,6 +53,16 @@ def snap_timing(pid, ordinal=1, start=151_000, end=230_000, *, status=0, result=
     return receipt
 
 
+def dependency_timing(pid=356, ordinal=1, end=230_000, *, result="ok",
+                      calls=(1, 2), ticks=(10_000, 15_000, 5_000)):
+    receipt = (f"[dbg] [ldr-dependency-timing] n={ordinal} pid=0x{pid:016x} "
+               f"end=0x{end:016x} result={result}")
+    if result == "ok":
+        receipt += " calls=" + "/".join(map(str, calls))
+        receipt += " ticks=" + "/".join(f"0x{tick:x}" for tick in ticks)
+    return receipt
+
+
 def sc_interval(pid, generation, prev_start, prev_end, start, end, *, pi=17,
                 signature=123456, threads=2, bound_us=1200, donated_us=200):
     values = (pi, pid, generation, prev_start, prev_end, start, end,
@@ -905,6 +915,195 @@ class InstallerPhaseTests(unittest.TestCase):
         self.assertEqual(len(row["runtime_loads"]), 1)
         self.assertEqual(len(row["runtime_sc_intervals"]), 1)
         self.assertEqual(result["overflow"], 0)
+        self.assertEqual(row["loader_ms"], 0.5)
+
+    def test_dependency_timing_partitions_verified_snap_without_changing_parent(self):
+        base = [birth(356, 12, 100_000), loader_pair(356, 105_000, 110_000),
+                *runtime_load(356), sc_interval(356, 12, 160_000, 161_000, 210_000, 211_000),
+                assignment(356, 12, 350_000), terminal(356, 12, 500_000)]
+        parent = snap_timing(356)
+        original, = parse_installer_phases([*base, parent])["rows"]
+        result = parse_installer_phases([dependency_timing(), *base, parent])
+        row, = result["rows"]
+        self.assertEqual(original["runtime_dependency_timings"], [])
+        self.assertEqual(original["runtime_dependency_invalid"], [])
+        self.assertEqual(row["runtime_dependency_timings"], [{
+            "ordinal": 1, "start_100ns": 151_000, "end_100ns": 230_000, "status": 0,
+            "map_calls": 1, "prepare_calls": 2, "map_ticks": 10_000,
+            "prepare_ticks": 15_000, "other_ticks": 5_000,
+        }])
+        self.assertEqual(row["runtime_dependency_invalid"], [])
+        self.assertEqual(result["runtime_dependency_overflow"], 0)
+        self.assertEqual(result["runtime_dependency_unattributed"], 0)
+        for field in ("runtime_snap_timings", "runtime_snap_invalid", "runtime_loads",
+                      "runtime_sc_intervals", "loader_ms", "invalid"):
+            self.assertEqual(row[field], original[field])
+
+        status = 0xc0000135
+        failed, = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356)[:3],
+            snap_timing(356, status=status), dependency_timing(),
+            runtime_end(356, 1, 240_000, (2, 7, "-", "-", 11), status=status),
+            assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+        ])["rows"]
+        timing, = failed["runtime_dependency_timings"]
+        self.assertEqual(timing["status"], status)
+
+    def test_dependency_timing_allows_zero_duration_forwarders_and_unmeasured_work(self):
+        cases = (
+            ((0, 2, 2), (30_000, 25_000, 24_000), (0, 128), (0, 0, 30_000)),
+            ((1, 2, 2), (30_000, 25_000, 24_000), (0, 0), (0, 0, 30_000)),
+            ((0, 2, 0), (0, 25_000, 54_000), (0, 0), (0, 0, 0)),
+        )
+        for parent_calls, parent_ticks, calls, ticks in cases:
+            with self.subTest(calls=calls, ticks=ticks):
+                parent = snap_timing(356, calls=parent_calls, ticks=parent_ticks)
+                row, = parse_installer_phases([
+                    birth(356, 12, 100_000), *runtime_load(356),
+                    parent, dependency_timing(calls=calls, ticks=ticks),
+                    assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+                ])["rows"]
+                timing, = row["runtime_dependency_timings"]
+                self.assertEqual((timing["map_calls"], timing["prepare_calls"]), calls)
+                self.assertEqual((timing["map_ticks"], timing["prepare_ticks"],
+                                  timing["other_ticks"]), ticks)
+                self.assertEqual(row["runtime_dependency_invalid"], [])
+
+    def test_dependency_timing_pid_and_ordinal_reuse_keeps_parent_generation(self):
+        result = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356), snap_timing(356),
+            assignment(356, 12, 350_000), terminal(356, 12, 400_000),
+            birth(356, 13, 500_000), *runtime_load(356, start=520_000),
+            dependency_timing(),
+            dependency_timing(end=630_000, calls=(2, 1), ticks=(12_000, 6_000, 2_000)),
+            snap_timing(356, start=551_000, end=630_000, ticks=(20_000, 30_000, 29_000)),
+            assignment(356, 13, 750_000, client_file=3), terminal(356, 13, 800_000),
+        ])
+        first, second = result["rows"]
+        first_timing, = first["runtime_dependency_timings"]
+        second_timing, = second["runtime_dependency_timings"]
+        self.assertEqual((first["generation"], second["generation"]), (12, 13))
+        self.assertEqual((first_timing["ordinal"], second_timing["ordinal"]), (1, 1))
+        self.assertEqual((first_timing["start_100ns"], second_timing["start_100ns"]),
+                         (151_000, 551_000))
+        self.assertEqual((first_timing["map_ticks"], second_timing["map_ticks"]), (10_000, 12_000))
+
+    def test_dependency_timing_invalid_detail_preserves_valid_parent(self):
+        cases = (
+            dependency_timing().rsplit("/", 1)[0],
+            dependency_timing(ticks=(10_000, 15_000, 4_999)),
+            dependency_timing(ticks=(10_000, 15_000, 5_001)),
+            dependency_timing(calls=(127, 2)),
+            dependency_timing(calls=(0, 2)),
+            dependency_timing(calls=(1, 0)),
+            dependency_timing(calls=(-1, 2)),
+            dependency_timing(ticks=(1 << 64, 15_000, 5_000)),
+            dependency_timing(result="clock") + " calls=1/2 ticks=0x1/0x2/0x3",
+        )
+        base = [birth(356, 12, 100_000), *runtime_load(356),
+                assignment(356, 12, 350_000), terminal(356, 12, 500_000)]
+        parent = snap_timing(356)
+        original, = parse_installer_phases([*base, parent])["rows"]
+        for detail in cases:
+            with self.subTest(detail=detail):
+                row, = parse_installer_phases([*base, parent, detail])["rows"]
+                self.assertEqual(row["runtime_dependency_timings"], [])
+                self.assertTrue(any(issue["ordinal"] == 1 and issue["reason"]
+                                    for issue in row["runtime_dependency_invalid"]))
+                self.assertEqual(row["runtime_snap_timings"], original["runtime_snap_timings"])
+                self.assertEqual(row["runtime_snap_invalid"], [])
+
+    def test_dependency_timing_calls_require_parent_dependency_or_forwarder(self):
+        parent = snap_timing(356, calls=(0, 2, 0), ticks=(0, 25_000, 54_000))
+        row, = parse_installer_phases([
+            birth(356, 12, 100_000), *runtime_load(356),
+            parent, dependency_timing(calls=(1, 1), ticks=(0, 0, 0)),
+            assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+        ])["rows"]
+        self.assertEqual(row["runtime_dependency_timings"], [])
+        self.assertTrue(row["runtime_dependency_invalid"])
+        self.assertEqual(len(row["runtime_snap_timings"]), 1)
+
+    def test_dependency_timing_native_error_preserves_parent_and_has_no_buckets(self):
+        for reason in ("clock", "order", "budget", "envelope"):
+            with self.subTest(reason=reason):
+                row, = parse_installer_phases([
+                    birth(356, 12, 100_000), *runtime_load(356),
+                    snap_timing(356), dependency_timing(result=reason),
+                    assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+                ])["rows"]
+                self.assertEqual(row["runtime_dependency_timings"], [])
+                self.assertEqual(row["runtime_dependency_invalid"],
+                                 [{"ordinal": 1, "reason": "result-" + reason}])
+                self.assertEqual(len(row["runtime_snap_timings"]), 1)
+                self.assertEqual(row["runtime_snap_invalid"], [])
+
+    def test_dependency_timing_requires_unique_verified_parent_snap(self):
+        parent = snap_timing(356)
+        detail = dependency_timing()
+        cases = (
+            [*runtime_load(356), detail],
+            [*runtime_load(356)[:-1], detail],
+            [*runtime_load(356), snap_timing(356, end=230_001, ticks=(30_000, 25_000, 24_001)), detail],
+            [*runtime_load(356), parent, detail, parent],
+        )
+        for receipts in cases:
+            with self.subTest(receipts=receipts):
+                row, = parse_installer_phases([
+                    birth(356, 12, 100_000), *receipts,
+                    assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+                ])["rows"]
+                self.assertEqual(row["runtime_snap_timings"], [])
+                self.assertEqual(row["runtime_dependency_timings"], [])
+
+        result = parse_installer_phases([
+            birth(356, 12, 100_000), birth(356, 13, 110_000), *runtime_load(356), parent, detail,
+            assignment(356, 12, 350_000), terminal(356, 12, 500_000),
+            assignment(356, 13, 360_000, client_file=3), terminal(356, 13, 550_000),
+        ])
+        self.assertTrue(all(not row["runtime_dependency_timings"] for row in result["rows"]))
+        self.assertGreater(result["runtime_dependency_unattributed"], 0)
+
+    def test_dependency_timing_requires_matching_pid_ordinal_and_snap_end(self):
+        base = [birth(356, 12, 100_000), *runtime_load(356), snap_timing(356),
+                assignment(356, 12, 350_000), terminal(356, 12, 500_000)]
+        for detail in (dependency_timing(999), dependency_timing(ordinal=2),
+                       dependency_timing(end=229_999), dependency_timing(end=230_001)):
+            with self.subTest(detail=detail):
+                result = parse_installer_phases([*base, detail])
+                row, = result["rows"]
+                self.assertEqual(row["runtime_dependency_timings"], [])
+                self.assertTrue(row["runtime_dependency_invalid"]
+                                or result["runtime_dependency_unattributed"])
+                self.assertEqual(len(row["runtime_snap_timings"]), 1)
+
+    def test_dependency_timing_refuses_duplicate_or_malformed_duplicate(self):
+        base = [birth(356, 12, 100_000), *runtime_load(356), snap_timing(356),
+                assignment(356, 12, 350_000), terminal(356, 12, 500_000)]
+        detail = dependency_timing()
+        for duplicate in (detail, detail.rsplit("/", 1)[0], dependency_timing(result="clock"),
+                          detail.split(" end=", 1)[0]):
+            with self.subTest(duplicate=duplicate):
+                row, = parse_installer_phases([*base, detail, duplicate])["rows"]
+                self.assertEqual(row["runtime_dependency_timings"], [])
+                self.assertTrue(row["runtime_dependency_invalid"])
+                self.assertEqual(len(row["runtime_snap_timings"]), 1)
+                self.assertEqual(row["runtime_snap_invalid"], [])
+
+    def test_dependency_timing_overflow_does_not_discard_the_parent_or_older_ledgers(self):
+        lines = [birth(356, 12, 100_000), loader_pair(356, 105_000, 110_000),
+                 *runtime_load(356), snap_timing(356),
+                 sc_interval(356, 12, 160_000, 161_000, 210_000, 211_000),
+                 assignment(356, 12, 350_000), terminal(356, 12, 500_000)]
+        lines.extend(dependency_timing(ordinal=ordinal) for ordinal in range(1, 257))
+        result = parse_installer_phases(lines, max_rows=1)
+        row, = result["rows"]
+        self.assertGreater(result["runtime_dependency_overflow"], 0)
+        self.assertEqual(row["runtime_dependency_timings"], [])
+        for key in ("overflow", "runtime_loader_overflow", "runtime_snap_overflow", "runtime_sc_overflow"):
+            self.assertEqual(result[key], 0)
+        for key in ("runtime_loads", "runtime_snap_timings", "runtime_sc_intervals"):
+            self.assertEqual(len(row[key]), 1)
         self.assertEqual(row["loader_ms"], 0.5)
 
 

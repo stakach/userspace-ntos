@@ -53,7 +53,7 @@ use core::{
 
 use nt_ntdll::heap::{Backing, Heap};
 #[cfg(target_arch = "x86_64")]
-use nt_ntdll::loader::snap_timing::{SnapPhase, SnapTiming};
+use nt_ntdll::loader::snap_timing::{DependencyPhase, SnapPhase, SnapTiming};
 use nt_ntdll_layout::{Teb, UnicodeString};
 
 // ---------------------------------------------------------------------------------------------
@@ -2557,12 +2557,18 @@ unsafe fn resolve_export_addr(
         let mut tbase = (&*table).find_load(&target);
         if tbase == 0 {
             let mut sink = SnapResult::default();
-            if let Some(timing) = timing.as_deref_mut() {
+            let outer_forwarder = if let Some(timing) = timing
+                .as_deref_mut()
+                .filter(|timing| timing.in_root_descriptor())
+            {
                 timing.begin(
                     SnapPhase::ForwarderDependency,
                     runtime_loader_trace::counter,
                 );
-            }
+                true
+            } else {
+                false
+            };
             let loaded = load_and_snap_dependency(
                 &target,
                 (&*table).find(b"ntdll"),
@@ -2570,8 +2576,9 @@ unsafe fn resolve_export_addr(
                 &mut sink,
                 depth + 1,
                 expansion,
+                timing.as_deref_mut(),
             );
-            if let Some(timing) = timing.as_deref_mut() {
+            if let Some(timing) = timing.as_deref_mut().filter(|_| outer_forwarder) {
                 timing.end(
                     SnapPhase::ForwarderDependency,
                     runtime_loader_trace::counter,
@@ -2810,6 +2817,7 @@ unsafe fn load_and_snap_dependency(
     out: &mut SnapResult,
     depth: u32,
     expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion<MODULE_TABLE_CAP>,
+    mut timing: Option<&mut SnapTiming>,
 ) -> DependencySnap {
     let existing = unsafe { (&*table).find_load(name) };
     if existing != 0 {
@@ -2822,7 +2830,13 @@ unsafe fn load_and_snap_dependency(
     let base = if retained != 0 {
         retained
     } else {
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.begin_dependency_work(DependencyPhase::Map, runtime_loader_trace::counter);
+        }
         let loaded = unsafe { load_dependent_dll(name, table) };
+        if let Some(timing) = timing.as_deref_mut() {
+            timing.end_dependency_work(DependencyPhase::Map, runtime_loader_trace::counter);
+        }
         if loaded == 0 {
             name_redirection::report_load_failure(
                 name.open_name(),
@@ -2839,7 +2853,13 @@ unsafe fn load_and_snap_dependency(
         }
         loaded
     };
+    if let Some(timing) = timing.as_deref_mut() {
+        timing.begin_dependency_work(DependencyPhase::Prepare, runtime_loader_trace::counter);
+    }
     let status = unsafe { add_runtime_ldr_module(base, name.key()) };
+    if let Some(timing) = timing.as_deref_mut() {
+        timing.end_dependency_work(DependencyPhase::Prepare, runtime_loader_trace::counter);
+    }
     if status != 0 {
         if out.status == 0 {
             out.status = status;
@@ -2849,8 +2869,8 @@ unsafe fn load_and_snap_dependency(
             increment_existing_reference: false,
         };
     }
-    // A measured caller includes the full dependent subtree in its own interval.
-    unsafe { snap_module(base, ntdll_base, table, out, depth, expansion, None) };
+    // The outer dependency span owns this subtree; descendants only report map and preparation.
+    unsafe { snap_module(base, ntdll_base, table, out, depth, expansion, timing) };
     if out.status == 0 {
         DependencySnap {
             base,
@@ -3343,7 +3363,7 @@ unsafe fn snap_module(
                     increment_existing_reference: dep_base != 0,
                 };
                 if dep_base == 0 {
-                    if let Some(timing) = timing.as_deref_mut() {
+                    if let Some(timing) = timing.as_deref_mut().filter(|_| depth == 0) {
                         timing.begin(SnapPhase::Dependency, runtime_loader_trace::counter);
                     }
                     edge = load_and_snap_dependency(
@@ -3353,8 +3373,9 @@ unsafe fn snap_module(
                         out,
                         depth + 1,
                         expansion,
+                        timing.as_deref_mut(),
                     );
-                    if let Some(timing) = timing.as_deref_mut() {
+                    if let Some(timing) = timing.as_deref_mut().filter(|_| depth == 0) {
                         timing.end(SnapPhase::Dependency, runtime_loader_trace::counter);
                     }
                     dep_base = edge.base;
@@ -3402,7 +3423,7 @@ unsafe fn snap_module(
                 }
                 descriptor += 1;
                 if dep_base != 0 {
-                    if let Some(timing) = timing.as_deref_mut() {
+                    if let Some(timing) = timing.as_deref_mut().filter(|_| depth == 0) {
                         timing.begin(SnapPhase::Descriptor, runtime_loader_trace::counter);
                     }
                     snap_descriptor_against(
@@ -3415,7 +3436,7 @@ unsafe fn snap_module(
                         expansion,
                         timing.as_deref_mut(),
                     );
-                    if let Some(timing) = timing.as_deref_mut() {
+                    if let Some(timing) = timing.as_deref_mut().filter(|_| depth == 0) {
                         timing.end(SnapPhase::Descriptor, runtime_loader_trace::counter);
                     }
                     if out.status != 0 {
