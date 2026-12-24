@@ -407,7 +407,7 @@ fn settled_child_returns_typed_outer_boundary_before_receive_or_autonomous_work(
         "OuterBoundary must carry retained settlement authority"
     );
     let received = audit(receive);
-    let settlement = call_position(&received, "take_outer_boundary");
+    let settlement = call_position(&received, "take_settlement_boundary");
     for later in ["take_hosted_with", "service_autonomous", "receive"] {
         assert!(
             settlement < call_position(&received, later),
@@ -455,7 +455,7 @@ fn receive_resume_consumes_settlement_before_parent_restore_and_never_replays_re
     call_position(&restore_helper, "restore_pending_claimed_receive_parent");
     let hosted = syn::parse_file(HOSTED).unwrap();
     call_position(
-        &audit(function(&hosted, "take_outer_boundary")),
+        &audit(function(&hosted, "take_settlement_boundary")),
         "consume_receive_settlement",
     );
     let nested = syn::parse_file(NESTED).unwrap();

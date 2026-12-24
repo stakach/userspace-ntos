@@ -42,6 +42,7 @@ fn selected_receive_does_not_consume_a_parked_child_below_an_active_page_holder(
         function(HOSTED, "pub(crate) enum OuterBoundaryError {"),
         function(HOSTED, "impl OuterBoundaryError {"),
         function(HOSTED, "pub(crate) unsafe fn take_outer_boundary("),
+        function(HOSTED, "unsafe fn take_settlement_boundary("),
     ].join("\n");
     let fixture = format!("{}\n{CASES}", SUPPORT
         .replace("/* NATIVE_BOUNDARY */", &boundary)
