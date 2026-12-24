@@ -106,7 +106,7 @@ pub mod section_metadata_progress;
 pub use pending_section_metadata::{PendingSectionMetadataId, PendingSectionMetadataQueries};
 pub mod section_view_access;
 pub use working_set::{
-    PagefilePage, PagefileProtectionPlan, PagefilePublishPlan, PagefileRetirement,
+    PageResidency, PageTransfer, STATUS_PAGE_BUSY, PagefilePage, PagefileProtectionPlan, PagefilePublishPlan, PagefileRetirement,
     PagefileRetirementIo, PagefileStore, PagefileStoreStats,
     WorkingSetAdjustmentPlan, WorkingSetLimits, WorkingSetOwnerId, WorkingSetPage, WorkingSetTable,
     WorkingSetTableStats, DEFAULT_WORKING_SET_MAXIMUM_PAGES, DEFAULT_WORKING_SET_MINIMUM_PAGES,

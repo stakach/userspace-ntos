@@ -64,7 +64,7 @@ fn a_fault_waits_for_a_write_and_takes_back_a_written_page() {
     let mut store = store(&[(0x1000, 11)]);
     let write = store.begin_write().unwrap().unwrap();
     assert!(store.page(OWNER, 0x1000).is_none());
-    assert_eq!(store.take_for(OWNER, LIFETIME, 0x1000), Err(STATUS_INVALID_PARAMETER));
+    assert_eq!(store.take_for(OWNER, LIFETIME, 0x1000), Err(STATUS_PAGE_BUSY));
     store.finish_write(write, true).unwrap();
     assert_eq!(store.take_for(OWNER, LIFETIME, 0x1000), Ok(Some(entry(0x1000, 11))));
     assert_eq!(in_use(&store), 0, "the file copy is stale once the page can change");
