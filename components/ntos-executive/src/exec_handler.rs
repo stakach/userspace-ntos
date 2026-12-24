@@ -42489,6 +42489,9 @@ impl ExecNtHandler {
             NativeService::NtCreateSection => unsafe {
                 self.nt_create_section(args, ctx.previous_mode)
             },
+            NativeService::NtCreateSectionEx => unsafe {
+                self.nt_create_section_ex(args, ctx.previous_mode)
+            },
             NativeService::NtMapViewOfSection => unsafe {
                 self.nt_map_view_of_section(args, ctx.previous_mode)
             },

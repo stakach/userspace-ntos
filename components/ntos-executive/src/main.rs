@@ -27801,6 +27801,7 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtCreateSection, SSN_NT_CREATE_SECTION as u32),
             // Workstream A batch 9 (group C): view mapping (DLL SEC_IMAGE + anon + NLS).
             (NativeService::NtMapViewOfSection, 113),
+            (NativeService::NtCreateSectionEx, 0x42e),
             (NativeService::NtMapViewOfSectionEx, 0x451),
             (NativeService::NtFlushBuffersFileEx, SSN_NT_FLUSH_BUFFERS_FILE_EX as u32),
             (NativeService::NtUnmapViewOfSectionEx, 0x4a9),

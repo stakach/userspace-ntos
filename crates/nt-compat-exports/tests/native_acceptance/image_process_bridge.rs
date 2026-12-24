@@ -38,7 +38,7 @@ fn process_creation_requires_a_canonical_retained_section() {
 
 #[test]
 fn executable_section_creation_never_mints_a_pseudo_section() {
-    let source = include_str!("../../../../components/ntos-executive/src/exec_handler.rs");
+    let source = include_str!("../../../../components/ntos-executive/src/exec_section_create_service.rs");
     assert!(source.contains("submit_local_image_section("),
         "a mounted executable File must use the retained native Section path");
     assert!(!source.contains("exe_images).create_section("),

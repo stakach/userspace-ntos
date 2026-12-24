@@ -6,7 +6,7 @@
 
 use crate::{ALLOCATION_GRANULARITY, PAGE_SIZE, STATUS_INVALID_PARAMETER};
 
-const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
+pub(crate) const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
 /// One past `MmHighestUserAddress`, the maximum application address reported to user mode.
 const USER_SPACE_END: u64 = 0x7ff_ffff_0000;
 

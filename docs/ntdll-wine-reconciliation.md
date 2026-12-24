@@ -75,7 +75,7 @@ mechanism, and alias land atomically. No unsupported service is exported with a 
 failure body.
 
 Current frontier (2026-12-25): 347 of the 372 baseline names are exported and 25 remain absent. The
-ledger records 150 implemented, 34 alias, 61 exported-untested, 102 exported-unsupported, 19 planned,
+ledger records 151 implemented, 35 alias, 61 exported-untested, 100 exported-unsupported, 19 planned,
 and 6 ABI-blocked rows. The fixed 372-name baseline and classification hashes remain unchanged.
 Group notes below describe behaviour; the catalog state is authoritative for test coverage.
 

@@ -1,4 +1,4 @@
-//! `NtCreateSection`: route a create to its image, data or registry-image owner.
+//! `NtCreateSection` and `NtCreateSectionEx`: route a create to its image, data or registry-image owner.
 
 use super::*;
 
@@ -176,5 +176,30 @@ impl ExecNtHandler {
             Err(status) => return status,
         };
         self.create_admitted_data_section(caller, out, maxsize, page_protection, allocation_attrs, sec_file, admission)
+    }
+
+    /// NtCreateSectionEx: the arguments of NtCreateSection, then ExtendedParameters and Count.
+    pub(super) unsafe fn nt_create_section_ex(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
+        use nt_address_space::section_extended_parameters::SectionExtendedParameters;
+        let (entries, count) = (args[7], nt_ulong_arg(args[8]));
+        if count != 0 && entries == 0 {
+            return nt_address_space::STATUS_INVALID_PARAMETER;
+        }
+        let mut parameters = SectionExtendedParameters::default();
+        // A type is valid once, so a long list ends at its first repeat.
+        for index in 0..u64::from(count) {
+            let entry = entries
+                .checked_add(index * SectionExtendedParameters::ENTRY_BYTES as u64)
+                .ok_or(nt_address_space::STATUS_ACCESS_VIOLATION)
+                .and_then(|address| self.capture_user(address));
+            if let Err(status) = entry.and_then(|entry| parameters.admit(&entry)) {
+                return status;
+            }
+        }
+        self.nt_create_section(&args[..7], previous_mode)
     }
 }

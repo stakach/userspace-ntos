@@ -1,10 +1,11 @@
-//! The extended section view and file flush services are native contracts at the numbers ntdll issues.
+//! The extended section and file flush services are native contracts at the numbers ntdll issues.
 
 use nt_syscall::{NativeService, NativeServiceTable, UserlandAbiProfile};
 
 #[test]
 fn extended_services_route_at_the_numbers_ntdll_issues() {
     let services = [
+        (NativeService::NtCreateSectionEx, 0x42e, 9),
         (NativeService::NtMapViewOfSectionEx, 0x451, 9),
         (NativeService::NtUnmapViewOfSectionEx, 0x4a9, 3),
         (NativeService::NtFlushBuffersFileEx, 0x440, 5),
