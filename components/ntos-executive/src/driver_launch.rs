@@ -20615,6 +20615,7 @@ unsafe fn write_key_value_partial_raw(
 }
 
 unsafe fn write_key_basic_information(
+    last_write_time: u64,
     name_utf16: &[u8],
     key_information: u64,
     length: u32,
@@ -20627,7 +20628,7 @@ unsafe fn write_key_basic_information(
     if need > u32::MAX as usize || key_information == 0 || length < need as u32 {
         return STATUS_BUFFER_TOO_SMALL;
     }
-    write_unaligned(key_information as *mut u64, 0);
+    write_unaligned(key_information as *mut u64, last_write_time);
     write_unaligned((key_information + 8) as *mut u32, 0);
     write_unaligned((key_information + 12) as *mut u32, name_utf16.len() as u32);
     let name = key_information + 16;
@@ -20810,10 +20811,11 @@ extern "win64" fn s_zw_enumerate_key(
             }
             return STATUS_NOT_SUPPORTED;
         }
-        let (status, name_len, _) =
+        let (status, name_len, last_write_time) =
             hosted_registry_broker_call(HOSTED_REGISTRY_OP_ENUMERATE_KEY, handle, index as u64, 0);
         match status {
             STATUS_SUCCESS => write_key_basic_information(
+                last_write_time,
                 registry_arg_data_slice(name_len as u32),
                 key_information,
                 length,
@@ -75207,11 +75209,12 @@ fn service_hosted_driver_registry_sync(
                         driver_registry_live_handler().and_then(|handler| {
                             handler.registry_subkey_by_index(key, a2 as usize, false)
                                 .map_err(|status| status as i32)?
-                                .map(|entry| entry.name)
+                                .map(|entry| (entry.name, entry.stats.last_write_time))
                                 .ok_or(0x8000_001au32 as i32)
-                        }).and_then(|name| {
+                        }).and_then(|(name, time)| {
                             if name.len() > data.len() { Err(STATUS_BUFFER_TOO_SMALL) } else {
-                                data[..name.len()].copy_from_slice(name.as_bytes()); Ok(name.len())
+                                data[..name.len()].copy_from_slice(name.as_bytes());
+                                Ok((name.len(), time))
                             }
                         })
                     }
@@ -75223,7 +75226,7 @@ fn service_hosted_driver_registry_sync(
                                 } else {
                                     data[..subkey.name.len()]
                                         .copy_from_slice(subkey.name.as_bytes());
-                                    Ok(subkey.name.len())
+                                    Ok((subkey.name.len(), subkey.last_write_time))
                                 }
                             })
                     }
@@ -75240,14 +75243,15 @@ fn service_hosted_driver_registry_sync(
                             .and_then(|name| {
                                 if name.len() > data.len() { return Err(STATUS_BUFFER_TOO_SMALL); }
                                 data[..name.len()].copy_from_slice(name.as_bytes());
-                                Ok(name.len())
+                                // The CM runtime registry does not record key times.
+                                Ok((name.len(), 0))
                             })
                     }
                 };
                 match result {
-                    Ok(n) => {
+                    Ok((n, last_write_time)) => {
                         write_volatile((arg + HOSTED_REGISTRY_ARG_DATA_LEN) as *mut u32, n as u32);
-                        (STATUS_SUCCESS, n as u64, 0)
+                        (STATUS_SUCCESS, n as u64, last_write_time)
                     }
                     Err(status) => (status, 0, 0),
                 }

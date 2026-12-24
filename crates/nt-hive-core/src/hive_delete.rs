@@ -1,6 +1,6 @@
 //! Retained durable deletion of a value or leaf key after an exact WAL anchor.
 
-use super::{CellId, HiveId, MutableHiveSet, Vec};
+use super::{CellId, HiveId, MutableHiveSet, Vec, WriteStamp};
 use crate::{try_encode_log_record, HiveLogOp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +29,7 @@ pub struct OwnedPreparedDeleteValue {
     owner: u64,
     key: CellId,
     value: CellId,
-    sequence: u64,
+    stamp: WriteStamp,
     record: Vec<u8>,
     entered: bool,
 }
@@ -42,14 +42,14 @@ pub struct OwnedPreparedDeleteKey {
     owner: u64,
     key: CellId,
     parent: CellId,
-    sequence: u64,
+    stamp: WriteStamp,
     record: Vec<u8>,
     entered: bool,
 }
 
 impl OwnedPreparedDeleteValue {
     pub fn record(&self) -> &[u8] { &self.record }
-    pub fn sequence(&self) -> u64 { self.sequence }
+    pub fn sequence(&self) -> u64 { self.stamp.sequence }
     pub fn hive_id(&self) -> HiveId { self.hive_id }
 
     /// # Safety
@@ -60,7 +60,7 @@ impl OwnedPreparedDeleteValue {
 
 impl OwnedPreparedDeleteKey {
     pub fn record(&self) -> &[u8] { &self.record }
-    pub fn sequence(&self) -> u64 { self.sequence }
+    pub fn sequence(&self) -> u64 { self.stamp.sequence }
     pub fn hive_id(&self) -> HiveId { self.hive_id }
 
     /// # Safety
@@ -93,15 +93,15 @@ impl MutableHiveSet {
         }
         let value = hive.value_id_by_name(key, name)
             .ok_or(DeleteValueEditError::ValueNotFound)?;
-        let sequence = hive.sequence.checked_add(1)
+        let stamp = hive.next_stamp()
             .ok_or(DeleteValueEditError::InsufficientResources)?;
-        let record = try_encode_log_record(&HiveLogOp::DeleteValue { path, name }, sequence)
+        let record = try_encode_log_record(&HiveLogOp::DeleteValue { path, name }, stamp)
             .map_err(|_| DeleteValueEditError::InsufficientResources)?;
         let owner = self.reserve_retained_owner()
             .ok_or(DeleteValueEditError::InsufficientResources)?;
         self.retained_value_owners.push((hive_id, owner));
         Ok(OwnedPreparedDeleteValue {
-            hive_id, owner, key, value, sequence, record, entered: false,
+            hive_id, owner, key, value, stamp, record, entered: false,
         })
     }
 
@@ -134,27 +134,27 @@ impl MutableHiveSet {
             *id == prepared.hive_id && *owner == prepared.owner) else {
             return Err((DeleteValueEditError::RetainedPublication, prepared));
         };
-        if !prepared.entered || prepared.sequence != durable_sequence {
+        if !prepared.entered || prepared.stamp.sequence != durable_sequence {
             return Err((DeleteValueEditError::RetainedPublication, prepared));
         }
         let Some(hive) = self.hives.iter_mut().find(|(id, _)| *id == prepared.hive_id)
             .map(|(_, hive)| hive) else {
             return Err((DeleteValueEditError::RetainedPublication, prepared));
         };
-        if hive.sequence.checked_add(1) != Some(prepared.sequence)
+        if hive.sequence.checked_add(1) != Some(prepared.stamp.sequence)
             || hive.key(prepared.key).is_none_or(|key| !key.values.contains(&prepared.value))
             || hive.value(prepared.value).is_none_or(|value| value.parent_key != prepared.key)
         {
             return Err((DeleteValueEditError::RetainedPublication, prepared));
         }
-        let OwnedPreparedDeleteValue { key, value, sequence, .. } = prepared;
+        let OwnedPreparedDeleteValue { key, value, stamp, .. } = prepared;
         let parent = hive.key_mut(key).expect("retained key remains mounted");
         let position = parent.values.iter().position(|id| *id == value)
             .expect("retained value remains linked");
         parent.values.remove(position);
-        parent.last_write_sequence = sequence;
+        parent.last_write_sequence = stamp.sequence;
         hive.cells[value.0 as usize] = None;
-        hive.sequence = sequence;
+        hive.begin_stamped(stamp);
         hive.mark_dirty(key);
         hive.mark_dirty(value);
         self.retained_value_owners.remove(reservation);
@@ -192,15 +192,15 @@ impl MutableHiveSet {
         if hive.key(parent).is_none_or(|parent_cell| !parent_cell.subkeys.contains(&key)) {
             return Err(DeleteKeyEditError::NotFound);
         }
-        let sequence = hive.sequence.checked_add(1)
+        let stamp = hive.next_stamp()
             .ok_or(DeleteKeyEditError::InsufficientResources)?;
-        let record = try_encode_log_record(&HiveLogOp::DeleteKey { path }, sequence)
+        let record = try_encode_log_record(&HiveLogOp::DeleteKey { path }, stamp)
             .map_err(|_| DeleteKeyEditError::InsufficientResources)?;
         let owner = self.reserve_retained_owner()
             .ok_or(DeleteKeyEditError::InsufficientResources)?;
         self.retained_value_owners.push((hive_id, owner));
         Ok(OwnedPreparedDeleteKey {
-            hive_id, owner, key, parent, sequence, record, entered: false,
+            hive_id, owner, key, parent, stamp, record, entered: false,
         })
     }
 
@@ -233,14 +233,14 @@ impl MutableHiveSet {
             *id == prepared.hive_id && *owner == prepared.owner) else {
             return Err((DeleteKeyEditError::RetainedPublication, prepared));
         };
-        if !prepared.entered || prepared.sequence != durable_sequence {
+        if !prepared.entered || prepared.stamp.sequence != durable_sequence {
             return Err((DeleteKeyEditError::RetainedPublication, prepared));
         }
         let Some(hive) = self.hives.iter_mut().find(|(id, _)| *id == prepared.hive_id)
             .map(|(_, hive)| hive) else {
             return Err((DeleteKeyEditError::RetainedPublication, prepared));
         };
-        if hive.sequence.checked_add(1) != Some(prepared.sequence)
+        if hive.sequence.checked_add(1) != Some(prepared.stamp.sequence)
             || hive.key(prepared.key).is_none_or(|key|
                 key.parent != Some(prepared.parent) || !key.subkeys.is_empty() || key.volatile)
             || hive.key(prepared.parent).is_none_or(|parent|
@@ -248,14 +248,14 @@ impl MutableHiveSet {
         {
             return Err((DeleteKeyEditError::RetainedPublication, prepared));
         }
-        let OwnedPreparedDeleteKey { key, parent, sequence, .. } = prepared;
+        let OwnedPreparedDeleteKey { key, parent, stamp, .. } = prepared;
         // The key's values vector is moved out before changing any cells; publication allocates
         // nothing and consumes no fallible provider effect.
         let value_ids = core::mem::take(&mut hive.key_mut(key).expect("retained leaf remains mounted").values);
         hive.key_mut(parent).expect("retained parent remains mounted")
             .subkeys.retain(|child| *child != key);
-        hive.key_mut(parent).expect("retained parent remains mounted").last_write_sequence = sequence;
-        hive.sequence = sequence;
+        hive.key_mut(parent).expect("retained parent remains mounted").last_write_sequence = stamp.sequence;
+        hive.begin_stamped(stamp);
         for value in value_ids {
             hive.cells[value.0 as usize] = None;
             hive.mark_dirty(value);

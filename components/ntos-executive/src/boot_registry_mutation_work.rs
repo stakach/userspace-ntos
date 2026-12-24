@@ -13,7 +13,8 @@ use nt_config_client::{
 
 use crate::registry_mutation_work::MutationPersistence;
 
-static mut BEGIN_ATTEMPTS: CmMutationBeginAttempts = CmMutationBeginAttempts::new();
+static mut BEGIN_ATTEMPTS: CmMutationBeginAttempts =
+    CmMutationBeginAttempts::with_clock(crate::nt_system_time_100ns);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum BootRegistryStage {

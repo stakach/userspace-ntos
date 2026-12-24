@@ -210,6 +210,11 @@ pub enum SystemHiveMutation<'a> {
         path: &'a str,
         class_name: Option<&'a str>,
     },
+    /// Give the key an explicit last-write time.
+    SetLastWriteTime {
+        path: &'a str,
+        time: u64,
+    },
     SetKeySecurity {
         path: &'a str,
         descriptor: &'a [u8],
@@ -563,6 +568,7 @@ pub struct LeasedHiveKeyInformation {
     pub value_count: u32,
     pub max_value_name_bytes: u32,
     pub max_value_data_bytes: u32,
+    pub last_write_time: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -577,6 +583,7 @@ pub struct LeasedHiveSubkey {
     pub value_count: u32,
     pub max_value_name_bytes: u32,
     pub max_value_data_bytes: u32,
+    pub last_write_time: u64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -779,6 +786,7 @@ fn decode_leased_hive_record(bytes: &[u8]) -> Option<LeasedHiveRecord> {
             let value_count = reader.u32()?;
             let max_value_name_bytes = reader.u32()?;
             let max_value_data_bytes = reader.u32()?;
+            let last_write_time = reader.u64()?;
             LeasedHiveRecord::Key(LeasedHiveKeyInformation {
                 mount_generation,
                 path: reader.string()?,
@@ -790,6 +798,7 @@ fn decode_leased_hive_record(bytes: &[u8]) -> Option<LeasedHiveRecord> {
                 value_count,
                 max_value_name_bytes,
                 max_value_data_bytes,
+                last_write_time,
             })
         }
         leased_hive_record_kind::SUBKEY_BY_INDEX => LeasedHiveRecord::Subkey(LeasedHiveSubkey {
@@ -803,6 +812,7 @@ fn decode_leased_hive_record(bytes: &[u8]) -> Option<LeasedHiveRecord> {
             value_count: reader.u32()?,
             max_value_name_bytes: reader.u32()?,
             max_value_data_bytes: reader.u32()?,
+            last_write_time: reader.u64()?,
         }),
         leased_hive_record_kind::VALUE_BY_NAME | leased_hive_record_kind::VALUE_BY_INDEX => {
             LeasedHiveRecord::Value(LeasedHiveValue {
@@ -1247,11 +1257,28 @@ fn append_hive_mutation_record(
     Ok(())
 }
 
-fn encode_hive_mutation_journal(mutations: &[SystemHiveMutation<'_>]) -> Result<Vec<u8>, i32> {
+/// Reads the system time a mutation is stamped with, in 100 ns units since 1601.
+pub type WriteClock = fn() -> u64;
+
+/// A mutation whose time is unknown leaves the times of the keys it changes alone.
+fn unknown_time() -> u64 {
+    0
+}
+
+fn encode_hive_mutation_journal(
+    write_time: u64,
+    mutations: &[SystemHiveMutation<'_>],
+) -> Result<Vec<u8>, i32> {
     if mutations.is_empty() {
         return Err(STATUS_INVALID_PARAMETER);
     }
     let mut journal = Vec::new();
+    if write_time != 0 {
+        let time = write_time.to_le_bytes();
+        append_hive_mutation_record(
+            &mut journal, hive_mutation_kind::WRITE_TIME, 0, 0, "", "", &time,
+        )?;
+    }
     for mutation in mutations {
         match *mutation {
             SystemHiveMutation::CreateChildRelative { parent, name, class_name, descriptor, volatile } => {
@@ -1333,6 +1360,15 @@ fn encode_hive_mutation_journal(mutations: &[SystemHiveMutation<'_>]) -> Result<
                     class_data.as_deref().unwrap_or(&[]),
                 )?;
             }
+            SystemHiveMutation::SetLastWriteTime { path, time } => append_hive_mutation_record(
+                &mut journal,
+                hive_mutation_kind::SET_LAST_WRITE_TIME,
+                0,
+                0,
+                path,
+                "",
+                &time.to_le_bytes(),
+            )?,
             SystemHiveMutation::SetKeySecurity { path, descriptor } => {
                 append_hive_mutation_record(
                     &mut journal,
@@ -1370,11 +1406,17 @@ fn encode_hive_mutation_journal(mutations: &[SystemHiveMutation<'_>]) -> Result<
 /// The ergonomic Configuration Manager client.
 pub struct ConfigClient<B> {
     backend: B,
+    clock: WriteClock,
 }
 
 impl<B: Backend> ConfigClient<B> {
     pub fn new(backend: B) -> Self {
-        Self { backend }
+        Self { backend, clock: unknown_time }
+    }
+
+    /// Stamp this client's SYSTEM mutations with the time `clock` reads when they are prepared.
+    pub fn with_clock(backend: B, clock: WriteClock) -> Self {
+        Self { backend, clock }
     }
 
     pub fn ping(&mut self) -> bool {
@@ -2175,7 +2217,7 @@ impl<B: Backend> ConfigClient<B> {
         if expected_generation == 0 {
             return Err(STATUS_INVALID_PARAMETER);
         }
-        let journal = encode_hive_mutation_journal(mutations)?;
+        let journal = encode_hive_mutation_journal((self.clock)(), mutations)?;
         let journal_len = u32::try_from(journal.len()).map_err(|_| STATUS_INVALID_PARAMETER)?;
         let begin = self.hive_mutation_call(
             hive_mutation_transfer::BEGIN,

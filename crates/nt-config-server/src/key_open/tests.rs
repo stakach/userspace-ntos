@@ -511,7 +511,7 @@ fn a_create_link_record_creates_a_volatile_or_durable_link_key() {
         assert_eq!(mounted.hive.is_volatile(link), volatile);
         // A durable link is journaled with its kind: replay recreates a link, not an ordinary key.
         let record = CmServer::encode_system_hive_mutation_log_record(
-            &mutations[0], &control_set, 7).unwrap();
+            &mutations[0], &control_set, 7.into()).unwrap();
         let mut replayed = nt_hive_core::Hive::new(nt_hive_core::HiveKind::System);
         replayed.create_key(r"ControlSet001\Control");
         nt_hive_core::try_replay_log_complete(&mut replayed, &record, 6).unwrap();

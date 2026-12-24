@@ -73,8 +73,10 @@ impl MountedSystemHive {
                 | HiveMutation::DeleteKey { path }
                 | HiveMutation::RenameKey { path, .. }
                 | HiveMutation::SetKeyClass { path, .. }
+                | HiveMutation::SetLastWriteTime { path, .. }
                 | HiveMutation::SetKeySecurity { path, .. } => path,
-                HiveMutation::PublishDeviceAction { .. } => continue,
+                HiveMutation::WriteTime { .. }
+                | HiveMutation::PublishDeviceAction { .. } => continue,
             };
             *path = self.resolve_physical_path(path)?;
             if let HiveMutation::CreateChild { parent, name, .. } = mutation {

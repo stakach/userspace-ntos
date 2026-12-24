@@ -82,8 +82,8 @@ pub use hive::{
     CurrentControlSetError, DeleteKeyEditError, DeleteKeyError, DeleteValueEditError, Hive, HiveId, HiveKind, HiveMountTable,
     HiveOverlayError, HiveTransaction, HiveValueBlobCompactError, HiveValueBlobCompaction,
     MutableHiveSet, RegistryValueCopyProvenance, RegistryValueCopyProvenanceTable,
-    HiveValueJournalPhase, OwnedPreparedDeleteKey, OwnedPreparedDeleteValue, OwnedPreparedSetValue,
-    OwnedPreparedRenameKey, PreparedSetValue, RegistryValueType, RenameKeyError, ResolvedHiveKey,
+    HiveValueJournalPhase, WriteClock, WriteStamp, OwnedPreparedDeleteKey, OwnedPreparedDeleteValue, OwnedPreparedSetValue,
+    LastWriteTimeError, OwnedPreparedLastWriteTime, OwnedPreparedRenameKey, PreparedSetValue, RegistryValueType, RenameKeyError, ResolvedHiveKey,
     renamed_path, valid_key_name, MAX_KEY_NAME_UNITS,
     ResolvedHiveValue, RetainedHiveValueJournal, SetValueError,
     SYSTEM_HIVE_PATH,
@@ -114,6 +114,9 @@ mod registry_wal_tests;
 
 #[cfg(test)]
 mod key_kind_tests;
+
+#[cfg(test)]
+mod last_write_time_tests;
 
 #[cfg(test)]
 mod allocation_growth_tests;
