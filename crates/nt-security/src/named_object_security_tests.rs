@@ -43,6 +43,8 @@ fn the_mappings_are_the_reactos_type_mappings() {
         rights(Mutant),
         [0x0002_0001, 0x0002_0000, 0x0012_0000, 0x001f_0001]
     );
+    // `LpcpPortMapping` (`lpc/port.c:24`).
+    assert_eq!(rights(Port), [0x0002_0001, 0x0001_0001, 0, 0x001f_0001]);
 }
 
 #[test]

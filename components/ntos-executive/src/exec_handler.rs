@@ -180,6 +180,8 @@ mod named_symbolic_links;
 pub(crate) mod named_object_refusal;
 #[path = "exec_object_security_services.rs"]
 mod object_security_services;
+#[path = "exec_named_lpc_ports.rs"]
+mod named_lpc_ports;
 #[path = "exec_named_objects.rs"]
 mod named_objects;
 #[path = "exec_event_terminal_receipt.rs"]
@@ -4664,7 +4666,7 @@ impl ExecNtHandler {
         let status = match unsafe { lpc_client() } {
             Some(client) => match client.create_port(&name16, 4, 0x148, 0x2400) {
                 Ok(handle) if handle != 0 => {
-                    match self.register_lpc_port_object(&name16, 0, handle, false) {
+                    match self.provision_kernel_lpc_port(b"\\SeRmCommandPort", handle) {
                         Ok(index) => {
                             SRM_COMMAND_PORT_OBJECT_HANDLE.store(handle, Ordering::Relaxed);
                             print_str(b"[srm-init] registered \\SeRmCommandPort obj=");
@@ -30823,6 +30825,7 @@ impl ExecNtHandler {
         } else {
             (unsafe { lpc_client() }).ok_or(STATUS_UNSUCCESSFUL)?
                 .close_port(handle).map_err(|status| status.raw() as u32)?;
+            self.retire_closed_lpc_port_names();
         }
         if let Some(index) = self.lpc_connections.iter().position(|connection| {
             connection.client_handle == handle && connection.connector_pi as usize == self.pi
@@ -32215,6 +32218,7 @@ impl ExecNtHandler {
     pub(crate) unsafe fn secure_lpc_client_connect(
         &mut self,
         name16: &[u16],
+        listen_handle: u64,
         porthandle_ptr: u64,
         qos_pointer: u64,
         clientview_ptr: u64,
@@ -32224,9 +32228,6 @@ impl ExecNtHandler {
         conninfo_ptr: u64,
         conninfo_len_ptr: u64,
     ) -> u32 {
-        let Some(listen_handle) = self.lpc_port_handle_for_name16(name16) else {
-            return 0xC000_0034;
-        };
         let (security, max_message_length) = match self.validate_secure_lpc_connect(
             listen_handle,
             qos_pointer,
@@ -32460,41 +32461,6 @@ impl ExecNtHandler {
             return None;
         }
         self.lpc_port_handle_by_ascii(&nbuf[..nlen])
-    }
-
-    pub(crate) fn register_lpc_port_object(
-        &mut self,
-        name16: &[u16],
-        root_idx: usize,
-        handle: u64,
-        permanent: bool,
-    ) -> Result<usize, u32> {
-        const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
-        const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
-        const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
-        const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
-
-        if handle == 0 {
-            return Err(STATUS_INVALID_HANDLE);
-        }
-        let mut nbuf = [0u8; OBJ_NAME_CAP];
-        let nlen = Self::fold_name(name16, &mut nbuf);
-        if nlen == 0 {
-            return Err(STATUS_OBJECT_NAME_INVALID);
-        }
-        if let Some(index) = self.obj_resolve(&nbuf[..nlen], root_idx) {
-            if self.obj_ns[index].kind != OBJ_KIND_LPC_PORT {
-                return Err(STATUS_OBJECT_NAME_COLLISION);
-            }
-            self.obj_ns[index].payload = handle;
-            return Ok(index);
-        }
-        let Some(index) = self.obj_create(&nbuf[..nlen], root_idx, OBJ_KIND_LPC_PORT, &[], permanent)
-        else {
-            return Err(STATUS_OBJECT_PATH_NOT_FOUND);
-        };
-        self.obj_ns[index].payload = handle;
-        Ok(index)
     }
 
     /// Create a fresh ANONYMOUS (unnamed) event object (kind==2). Each call makes a DISTINCT obj_ns
@@ -36056,8 +36022,13 @@ impl ExecNtHandler {
                     Ok(attributes) => attributes,
                     Err(status) => return status,
                 };
-                if let Err(status) = self.admit_created_object_attribute_bits(attributes, ctx.previous_mode) {
-                    return status;
+                // ObCreateObject drops OBJ_KERNEL_HANDLE for a user caller before it checks the type.
+                let attributes = match ctx.previous_mode {
+                    nt_syscall::ProcessorMode::UserMode => attributes & !0x0000_0200,
+                    nt_syscall::ProcessorMode::KernelMode => attributes,
+                };
+                if attributes & named_lpc_ports::PORT_INVALID_ATTRIBUTES != 0 {
+                    return STATUS_INVALID_PARAMETER;
                 }
                 if name16.is_empty() {
                     print_str(b"[lpc-port] NtCreatePort missing ObjectName -> failing\n");
@@ -36068,16 +36039,19 @@ impl ExecNtHandler {
                     Ok(root) => root,
                     Err(status) => return status,
                 };
-                let root_idx = match root_dir {
-                    0 => 0,
-                    _ => match self.object_namespace_index_for_handle(
-                        root_dir,
-                        Some(OBJ_KIND_DIRECTORY),
-                        0,
-                    ) {
-                        Ok(index) => index,
-                        Err(status) => return status,
-                    },
+                let creator = match self.capture_user_u64(args[1] + 32) {
+                    Ok(creator) => creator,
+                    Err(status) => return status,
+                };
+                let mut path = [0u8; NAMED_OBJECT_PATH_CAP];
+                let path_len = match named_lpc_ports::lpc_port_path(&name16, &mut path) {
+                    Ok(length) => length,
+                    Err(status) => return status,
+                };
+                let port = match self.admit_named_lpc_port(
+                    root_dir, &path[..path_len], creator, ctx.previous_mode) {
+                    Ok(port) => port,
+                    Err(status) => return status,
                 };
 
                 let Some(client) = lpc_client() else {
@@ -36106,7 +36080,7 @@ impl ExecNtHandler {
                     return nt_process::STATUS_INVALID_HANDLE;
                 };
                 let handle = match client.create_port_with_owner(
-                    &name16,
+                    &port.broker_name,
                     nt_ulong_arg(args[2]),
                     nt_ulong_arg(args[3]),
                     nt_ulong_arg(args[4]),
@@ -36137,11 +36111,8 @@ impl ExecNtHandler {
                         return status.raw() as u32;
                     }
                 };
-                match self.register_lpc_port_object(
-                    &name16, root_idx, handle, attributes & OBJ_PERMANENT != 0,
-                ) {
-                    Ok(_) => {}
-                    Err(status) => return status,
+                if let Err(status) = self.publish_named_lpc_port(port, handle) {
+                    return status;
                 }
                 self.queue_write(args[0], handle);
                 if smss_trace {
@@ -36500,8 +36471,13 @@ impl ExecNtHandler {
                 let clientview_ptr = args[3];
                 let conninfo_ptr = args[7];
                 let conninfo_len_ptr = args[8];
+                let listen_handle = match self.authorize_lpc_port_connect(&name16, ctx.previous_mode) {
+                    Ok(handle) => handle,
+                    Err(status) => return status,
+                };
                 self.secure_lpc_client_connect(
                     &name16,
+                    listen_handle,
                     porthandle_ptr,
                     args[2],
                     clientview_ptr,
@@ -36568,18 +36544,23 @@ impl ExecNtHandler {
                 } else {
                     0
                 };
-                let Some(listen_handle) = self.lpc_port_handle_for_name16(&name16) else {
-                    print_str(b"[lpc-connect] no named LPC port object for ");
-                    for &unit in name16.iter().take(64) {
-                        let byte = if (0x20..=0x7e).contains(&unit) {
-                            unit as u8
-                        } else {
-                            b'?'
-                        };
-                        print_str(core::slice::from_ref(&byte));
+                let listen_handle = match self.authorize_lpc_port_connect(&name16, ctx.previous_mode) {
+                    Ok(handle) => handle,
+                    Err(status) => {
+                        print_str(b"[lpc-connect] refused status=0x");
+                        print_hex(status);
+                        print_str(b" port=");
+                        for &unit in name16.iter().take(64) {
+                            let byte = if (0x20..=0x7e).contains(&unit) {
+                                unit as u8
+                            } else {
+                                b'?'
+                            };
+                            print_str(core::slice::from_ref(&byte));
+                        }
+                        print_str(b"\n");
+                        return status;
                     }
-                    print_str(b" -> failing\n");
-                    return 0xC000_0034;
                 };
                 let (security, max_message_length) =
                     match self.validate_secure_lpc_connect(listen_handle, args[2], 0) {

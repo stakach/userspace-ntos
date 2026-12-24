@@ -31,7 +31,7 @@ fn position(haystack: &str, needle: &str) -> usize {
 #[test]
 fn a_create_is_admitted_and_assigned_before_the_broker_makes_the_port() {
     let service = section(HANDLER, "NativeService::NtCreatePort => unsafe {", "\n            NativeService::");
-    let attributes = position(&service, "attributes & PORT_INVALID_ATTRIBUTES != 0");
+    let attributes = position(&service, "attributes & named_lpc_ports::PORT_INVALID_ATTRIBUTES != 0");
     let admit = position(&service, "self.admit_named_lpc_port(");
     let create = position(&service, "client.create_port_with_owner(");
     let publish = position(&service, "self.publish_named_lpc_port(");

@@ -55,6 +55,7 @@ fn named_object_type(kind: u8) -> Option<NamedObjectType> {
         OBJ_KIND_SEMAPHORE => Some(NamedObjectType::Semaphore),
         OBJ_KIND_MUTANT => Some(NamedObjectType::Mutant),
         OBJ_KIND_IO_COMPLETION => Some(NamedObjectType::IoCompletion),
+        OBJ_KIND_LPC_PORT => Some(NamedObjectType::Port),
         _ => None,
     }
 }
@@ -155,6 +156,23 @@ impl ExecNtHandler {
         Ok(NamedObject { index, access: desired_access, existed: false })
     }
 
+    /// The free name `path` for an object the kernel creates during initialization.
+    pub(super) fn admit_kernel_object_name<'a>(
+        &self,
+        path: &'a [u8],
+    ) -> Result<NewObjectName<'a>, u32> {
+        if self.obj_resolve(path, 0).is_some() {
+            return Err(0xC000_0035); // STATUS_OBJECT_NAME_COLLISION
+        }
+        let parent = self.obj_parent(path, 0).ok_or(0xC000_003Au32)?; // PATH_NOT_FOUND
+        let _durable = allocator::enter_durable();
+        Ok(NewObjectName {
+            parent,
+            leaf: named_object_leaf(path)?,
+            parent_descriptor: self.directory_security_descriptor(parent)?.to_vec(),
+        })
+    }
+
     /// Publish a non-signaled notification Event the kernel creates during initialization, with
     /// the `creator` descriptor it names for it, if any.
     pub(super) fn provision_kernel_event(
@@ -163,20 +181,11 @@ impl ExecNtHandler {
         permanent: bool,
         creator: Option<&[u8]>,
     ) -> Result<(), u32> {
-        if self.obj_resolve(path, 0).is_some() {
-            return Err(0xC000_0035); // STATUS_OBJECT_NAME_COLLISION
-        }
-        let parent = self.obj_parent(path, 0).ok_or(0xC000_003Au32)?; // PATH_NOT_FOUND
-        let (name, descriptor) = {
+        let name = self.admit_kernel_object_name(path)?;
+        let descriptor = {
             let _durable = allocator::enter_durable();
-            let name = NewObjectName {
-                parent,
-                leaf: named_object_leaf(path)?,
-                parent_descriptor: self.directory_security_descriptor(parent)?.to_vec(),
-            };
-            let descriptor = assign_system_named_object_security(NamedObjectType::Event, &self.pm,
-                &mut self.token_store, creator, &name.parent_descriptor)?;
-            (name, descriptor)
+            assign_system_named_object_security(NamedObjectType::Event, &self.pm,
+                &mut self.token_store, creator, &name.parent_descriptor)?
         };
         let index = self.publish_named_object(&name, OBJ_KIND_EVENT, permanent, descriptor)?;
         self.events.initialize(index as u64, EventKind::Notification, false);
@@ -249,7 +258,7 @@ impl ExecNtHandler {
 
     /// The descriptor row is reserved before the name exists, so a named object is never visible
     /// without it.
-    fn publish_named_object(
+    pub(super) fn publish_named_object(
         &mut self,
         name: &NewObjectName,
         kind: u8,
@@ -312,6 +321,7 @@ impl ExecNtHandler {
                 NamedObjectType::Semaphore => DeniedObject::Semaphore,
                 NamedObjectType::Mutant => DeniedObject::Mutant,
                 NamedObjectType::IoCompletion => DeniedObject::IoCompletion,
+                NamedObjectType::Port => DeniedObject::Port,
             },
             name.iter().map(|&byte| u16::from(byte)),
             desired_access,
@@ -323,7 +333,7 @@ impl ExecNtHandler {
 
     /// The type and stored descriptor of the object at namespace `index`: no descriptor for an
     /// unnamed object, an error for a named one whose descriptor is missing.
-    fn named_object_descriptor(
+    pub(super) fn named_object_descriptor(
         &self,
         index: usize,
     ) -> Result<(NamedObjectType, Option<&[u8]>), u32> {
