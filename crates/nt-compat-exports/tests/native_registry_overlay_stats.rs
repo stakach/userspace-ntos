@@ -71,6 +71,7 @@ pub enum SymbolicLinkError { NoTarget }
 pub const SYMBOLIC_LINK_VALUE:&str="SymbolicLinkValue";
 pub fn parse_symbolic_link_value(_:u32,_:&[u8])->Result<String,SymbolicLinkError>{panic!("not link resolution")}
 pub fn reparse_with_rest<'a>(_:String,_:impl Iterator<Item=&'a str>)->Result<String,SymbolicLinkError>{panic!("not link resolution")}
+pub fn renamed_path(_:&str,_:&str,_:&str)->Result<Option<String>,std::collections::TryReserveError>{panic!("not a rename")}
 static VALUE_PROBES:AtomicUsize=AtomicUsize::new(0);
 static FIND_CALLS:AtomicUsize=AtomicUsize::new(0);
 const STATUS_INVALID_HANDLE:u32=0xc0000008;

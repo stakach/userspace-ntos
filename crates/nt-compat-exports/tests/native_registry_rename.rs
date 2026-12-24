@@ -45,9 +45,10 @@ fn queued_hive_edits_do_not_capture_a_path() {
 fn system_handles_take_the_new_name_with_the_commit_receipt() {
     let advance = &SYSTEM[position(SYSTEM, "Phase::Commit => {")..];
     let receipt = position(advance, "cm_mutation_transport::commit(");
-    let renamed = position(advance, "registry_key_targets::rename_system(");
+    let renamed = position(advance, "rename_committed_key(&mut work.caller)");
     let durable = position(advance, "Phase::CommitDurable => {");
     assert!(receipt < renamed && renamed < durable);
+    assert!(body(SYSTEM, "fn rename_committed_key(").contains("registry_key_targets::rename_system("));
     assert!(SYSTEM.contains("retry_acknowledged_revision_at_path("));
     assert!(body(RETRY, "unsafe fn revalidate_hosted_revision(").contains("information.path"));
 }

@@ -755,7 +755,7 @@ mod tests {
         .is_ok());
         assert!(check(
             &mut tree,
-            "NtRenameKey",
+            "NtCommitTransaction",
             Claim::Implemented,
             &user_mode,
             None
@@ -771,10 +771,10 @@ mod tests {
             None
         )
         .is_err());
-        let wrong_service = format!("service:NtRenameKey;{routing}");
+        let wrong_service = format!("service:NtCommitTransaction;{routing}");
         assert!(check(
             &mut tree,
-            "NtRenameKey",
+            "NtCommitTransaction",
             Claim::Implemented,
             &wrong_service,
             None
@@ -859,7 +859,7 @@ mod tests {
         .is_err());
         assert!(check(
             &mut tree,
-            "NtRenameKey",
+            "NtCommitTransaction",
             unsupported,
             "no-executive-service:x",
             None
@@ -877,7 +877,7 @@ mod tests {
         let zw = Some(Claim::ExportedUnsupported);
         assert!(check(
             &mut tree,
-            "ZwRenameKey",
+            "ZwCommitTransaction",
             unsupported,
             "alias-of-unsupported:x",
             zw

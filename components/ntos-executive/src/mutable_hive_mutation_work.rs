@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_hive_core::{CellId, CreateChildError, DeleteKeyEditError, DeleteValueEditError,
-    RegistryValueType, ResolvedHiveKey, SetKeySecurityError, SetValueError};
+    RegistryValueType, RenameKeyError, ResolvedHiveKey, SetKeySecurityError, SetValueError};
 use crate::mutable_hive_prepared_edit::{AnchoredRecord, PreparedEdit as Prepared};
 use nt_process::native_handle::NativeThreadProcessReference;
 use nt_process::RegistryKeyHandlePublication;
@@ -28,14 +28,26 @@ enum Phase {
     RevokeReply, RetypeReply, ReconcileRuntime,
 }
 
+/// A queued edit names its key only by cell: an earlier rename may still change the name.
 enum Pending {
-    Value { key: CellId, path: String, name: String,
-        value_type: RegistryValueType, data: Vec<u8> },
-    Child { parent: CellId, path: String, name: String,
+    Value { key: CellId, name: String, value_type: RegistryValueType, data: Vec<u8> },
+    Child { parent: CellId, name: String,
         class: Option<String>, descriptor: Vec<u8>, kind: nt_hive_core::KeyKind },
-    Security { key: CellId, path: String, information: u32, modification: Vec<u8> },
-    DeleteValue { key: CellId, path: String, name: String },
-    DeleteKey { key: CellId, path: String },
+    Security { key: CellId, information: u32, modification: Vec<u8> },
+    DeleteValue { key: CellId, name: String },
+    DeleteKey { key: CellId },
+    RenameKey { key: CellId, name: String },
+}
+
+impl Pending {
+    /// The existing key the edit is made to or below.
+    fn key(&self) -> CellId {
+        match self {
+            Self::Value { key, .. } | Self::Security { key, .. } | Self::DeleteValue { key, .. }
+            | Self::DeleteKey { key } | Self::RenameKey { key, .. }
+            | Self::Child { parent: key, .. } => *key,
+        }
+    }
 }
 
 enum Completion {
@@ -107,6 +119,8 @@ enum Reported {
     Security(CellId),
     /// The deleted key's namespace name; the name is gone once the key is.
     KeyDeleted(String),
+    /// The key, and the namespace name it had before the rename.
+    KeyRenamed(CellId, String),
 }
 
 struct Work {
@@ -190,6 +204,17 @@ pub(crate) fn delete_key_error(error: DeleteKeyEditError) -> u32 {
     }
 }
 
+pub(crate) fn rename_key_error(error: RenameKeyError) -> u32 {
+    match error {
+        RenameKeyError::NotFound => STATUS_KEY_DELETED,
+        RenameKeyError::InvalidName => nt_fs::STATUS_INVALID_PARAMETER,
+        RenameKeyError::CannotRename => 0xC000_0121,
+        RenameKeyError::KeyMustBeDurable => 0xC000_0181,
+        RenameKeyError::InsufficientResources => 0xC000_009A,
+        RenameKeyError::RetainedPublication => 0xC000_00A3,
+    }
+}
+
 fn security_error(error: SetKeySecurityError) -> u32 {
     match error {
         SetKeySecurityError::KeyNotFound => STATUS_INVALID_HANDLE,
@@ -242,25 +267,36 @@ pub(crate) unsafe fn submit_hosted_delete_key(
     submit_hosted_existing_edit(handler, key_ref, key, ExistingEdit::DeleteKey)
 }
 
+/// `NtRenameKey`: the key keeps its old name until its exact record is anchored (#986).
+pub(crate) unsafe fn submit_hosted_rename_key(
+    handler: &mut ExecNtHandler, key_ref: KeyRef, key: ResolvedHiveKey, name: String,
+) -> Result<(), u32> {
+    submit_hosted_existing_edit(handler, key_ref, key, ExistingEdit::RenameKey { name })
+}
+
 enum ExistingEdit {
     SetValue { name: String, value_type: RegistryValueType, data: Vec<u8> },
     SetSecurity { information: u32, modification: Vec<u8> },
     DeleteValue { name: String },
     DeleteKey,
+    RenameKey { name: String },
 }
 
 /// The queued edit of an existing Key and the log its record is anchored for.
 fn pending_existing_edit(handler: &ExecNtHandler, key: ResolvedHiveKey, edit: ExistingEdit)
     -> Result<(Pending, String), u32>
 {
-    let path = handler.mutable_key_relative_path(key).ok_or(STATUS_INVALID_HANDLE)?;
+    if handler.mutable_key_relative_path(key).is_none() {
+        return Err(STATUS_INVALID_HANDLE);
+    }
     let pending = match edit {
         ExistingEdit::SetValue { name, value_type, data } =>
-            Pending::Value { key: key.key, path, name, value_type, data },
+            Pending::Value { key: key.key, name, value_type, data },
         ExistingEdit::SetSecurity { information, modification } =>
-            Pending::Security { key: key.key, path, information, modification },
-        ExistingEdit::DeleteValue { name } => Pending::DeleteValue { key: key.key, path, name },
-        ExistingEdit::DeleteKey => Pending::DeleteKey { key: key.key, path },
+            Pending::Security { key: key.key, information, modification },
+        ExistingEdit::DeleteValue { name } => Pending::DeleteValue { key: key.key, name },
+        ExistingEdit::DeleteKey => Pending::DeleteKey { key: key.key },
+        ExistingEdit::RenameKey { name } => Pending::RenameKey { key: key.key, name },
     };
     let mut log_path = handler.mutable_hive_checkpoint_path_owned(key.hive)
         .ok_or(STATUS_INVALID_HANDLE)?;
@@ -551,8 +587,6 @@ pub(crate) unsafe fn submit_hosted_create_child(
         if path_leaf != leaf || handler.registry_target_path(parent).as_deref() != Some(parent_path) {
             return Err(STATUS_INVALID_HANDLE);
         }
-        let relative = handler.mutable_key_relative_path(parent_key)
-            .ok_or(STATUS_INVALID_HANDLE)?;
         let mut log_path = handler.mutable_hive_checkpoint_path_owned(parent_key.hive)
             .ok_or(STATUS_INVALID_HANDLE)?;
         log_path.try_reserve(4).map_err(|_| 0xC000_009Au32)?;
@@ -581,9 +615,9 @@ pub(crate) unsafe fn submit_hosted_create_child(
                 return Err(status);
             }
         };
-        Ok((park, index, logical, reference, order, relative, log_path))
+        Ok((park, index, logical, reference, order, log_path))
     })();
-    let (park, index, logical, reference, order, relative, log_path) = match admission {
+    let (park, index, logical, reference, order, log_path) = match admission {
         Ok(admission) => admission,
         Err(status) => return Err((status, publication, parent_owner)),
     };
@@ -591,7 +625,7 @@ pub(crate) unsafe fn submit_hosted_create_child(
     assert_ne!(reply, 0);
     let work = Work {
         order, hive: parent_key.hive, reported: None, log_path,
-        pending: Some(Pending::Child { parent: parent_key.key, path: relative,
+        pending: Some(Pending::Child { parent: parent_key.key,
             name: leaf, class, descriptor, kind }),
         prepared: None,
         journal_id: None, receipt: None, installation: None,
@@ -720,14 +754,20 @@ unsafe fn advance(
                     Pending::DeleteKey { key, .. } => handler.mutable_hives
                         .key_name(ResolvedHiveKey { hive: work.hive, key: *key })
                         .map(Reported::KeyDeleted),
+                    Pending::RenameKey { key, .. } => handler.mutable_hives
+                        .key_name(ResolvedHiveKey { hive: work.hive, key: *key })
+                        .map(|old| Reported::KeyRenamed(*key, old)),
                     Pending::Child { .. } => None,
                 };
+                // A key deleted since has no path, and no cell for the edit to match either.
+                let path = handler.mutable_key_relative_path(
+                    ResolvedHiveKey { hive: work.hive, key: pending.key() }).unwrap_or_default();
                 let prepared = match pending {
-                    Pending::Value { key, path, name, value_type, data } =>
+                    Pending::Value { key, name, value_type, data } =>
                         handler.mutable_hives.prepare_owned_set_value(
                             work.hive, key, &path, &name, value_type, data,
                         ).map(Prepared::Value).map_err(prepare_error),
-                    Pending::Child { parent, path, name, class, descriptor, kind } =>
+                    Pending::Child { parent, name, class, descriptor, kind } =>
                         match handler.mutable_hives.prepare_owned_create_child_of_kind(
                             work.hive, parent, &path, &name, class.as_deref(), descriptor, kind,
                         ) {
@@ -741,7 +781,7 @@ unsafe fn advance(
                             }
                             Err(error) => Err(create_error(error)),
                         },
-                    Pending::Security { key, path, information, modification } => (|| {
+                    Pending::Security { key, information, modification } => (|| {
                         let current = handler.mutable_registry_key_security_descriptor(
                             ResolvedHiveKey { hive: work.hive, key },
                         ).unwrap_or_else(|| Vec::from(&nt_security::DEFAULT_KEY_SECURITY_DESCRIPTOR[..]));
@@ -752,12 +792,15 @@ unsafe fn advance(
                             work.hive, key, &path, descriptor,
                         ).map(Prepared::Security).map_err(security_error)
                     })(),
-                    Pending::DeleteValue { key, path, name } =>
+                    Pending::DeleteValue { key, name } =>
                         handler.mutable_hives.prepare_owned_delete_value(work.hive, key, &path, &name)
                             .map(Prepared::DeleteValue).map_err(delete_value_error),
-                    Pending::DeleteKey { key, path } =>
+                    Pending::DeleteKey { key } =>
                         handler.mutable_hives.prepare_owned_delete_key(work.hive, key, &path)
                             .map(Prepared::DeleteKey).map_err(delete_key_error),
+                    Pending::RenameKey { key, name } =>
+                        handler.mutable_hives.prepare_owned_rename_key(work.hive, key, &path, &name)
+                            .map(Prepared::RenameKey).map_err(rename_key_error),
                 };
                 match prepared {
                     Ok(prepared) => { work.prepared = Some(prepared); work.phase = Phase::Begin; }
@@ -818,6 +861,8 @@ unsafe fn advance(
                     handler.registry_key_deleted(&name);
                     let _ = handler.overlay.detach_subtree(&name);
                 }
+                (None, Some(Reported::KeyRenamed(key, old))) => handler
+                    .mutable_registry_key_renamed(ResolvedHiveKey { hive: work.hive, key }, &old),
                 (None, None) => {}
             }
             work.installation = Some((continuation, pair));

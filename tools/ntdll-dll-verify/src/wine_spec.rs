@@ -1296,10 +1296,10 @@ mod tests {
         );
         assert_eq!(rows.iter().filter(|row| row.owner == "kernel").count(), 71);
         let count = |state| rows.iter().filter(|row| row.state == state).count();
-        assert_eq!(count(ReconciliationState::Implemented), 136);
-        assert_eq!(count(ReconciliationState::Alias), 25);
+        assert_eq!(count(ReconciliationState::Implemented), 137);
+        assert_eq!(count(ReconciliationState::Alias), 26);
         assert_eq!(count(ReconciliationState::ExportedUntested), 61);
-        assert_eq!(count(ReconciliationState::ExportedUnsupported), 125);
+        assert_eq!(count(ReconciliationState::ExportedUnsupported), 123);
         assert_eq!(count(ReconciliationState::Planned), 19);
         assert_eq!(rows.iter().filter(|row| row.owner == "alias").count(), 71);
         assert_eq!(
@@ -1357,7 +1357,7 @@ mod tests {
             parse_reconciliation(&manifest, &tampered)
         };
         // An alias must follow an implemented Nt row, and an unsupported Nt row's alias follows it.
-        assert!(tamper("ZwRenameKey", "alias", "-").is_err());
+        assert!(tamper("ZwCommitTransaction", "alias", "-").is_err());
         assert!(tamper(
             "ZwQueryTimer",
             "exported-unsupported",
@@ -1365,9 +1365,9 @@ mod tests {
         )
         .is_err());
         // An unsupported service cannot be promoted without a test and its executive arm.
-        assert!(tamper("NtRenameKey", "implemented", "-").is_err());
+        assert!(tamper("NtCommitTransaction", "implemented", "-").is_err());
         let routing = "test:crates/nt-syscall/src/tests.rs::timer_query_uses_native_number_and_argument_contract";
-        assert!(tamper("NtRenameKey", "implemented", routing).is_err());
+        assert!(tamper("NtCommitTransaction", "implemented", routing).is_err());
         // Real behaviour cannot hide as an unsupported stub, and a stub cannot claim a test.
         assert!(tamper("RtlRbInsertNodeEx", "exported-unsupported", "stub-body:x").is_err());
         assert!(tamper("RtlRemoteCall", "implemented", routing).is_err());

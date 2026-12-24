@@ -1268,7 +1268,7 @@ fn validate_log_payload(op: u16, payload: &[u8]) -> Result<(), HiveLogReplayErro
         OP_RENAME_KEY => {
             r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
             let name = r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
-            if !crate::hive::valid_key_name(&name) {
+            if !crate::valid_key_name(&name) {
                 return Err(HiveLogReplayError::InvalidPayload);
             }
         }

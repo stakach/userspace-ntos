@@ -69,6 +69,19 @@ pub(crate) fn system(target: KeyRef) -> Option<CmSystemKeyTarget> {
     }
 }
 
+/// The SYSTEM key at canonical `old` is now at canonical `new`. Later requests check a handle's
+/// path against CM's, so a handle whose new path cannot be stored is refused rather than misnamed.
+pub(crate) fn rename_system(old: &str, new: &str) {
+    let _durable = allocator::enter_durable();
+    let entries = unsafe { &mut *core::ptr::addr_of_mut!(SYSTEM) };
+    for entry in entries.iter_mut().flatten() {
+        let path = nt_hive_core::canon_path(&entry.physical_path);
+        if let Ok(Some(path)) = nt_hive_core::renamed_path(&path, old, new) {
+            entry.physical_path = path;
+        }
+    }
+}
+
 pub(crate) fn runtime(target: KeyRef) -> Option<CmRuntimeKeyTarget> {
     unsafe {
         (&*core::ptr::addr_of!(RUNTIME))

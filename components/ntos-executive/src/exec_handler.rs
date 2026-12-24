@@ -274,6 +274,8 @@ pub(crate) mod registry_admission;
 pub(crate) mod registry_durability;
 #[path = "exec_registry_value_mutation.rs"]
 mod registry_value_mutation;
+#[path = "exec_registry_rename.rs"]
+mod registry_rename;
 #[path = "exec_registry_set_value.rs"]
 mod registry_set_value;
 #[path = "exec_registry_reads.rs"]
@@ -34616,6 +34618,7 @@ impl ExecNtHandler {
             NativeService::NtLoadDriver => unsafe { self.nt_load_driver(args[0]) },
             NativeService::NtUnloadDriver => unsafe { self.nt_unload_driver(args[0]) },
             NativeService::NtDeleteKey => unsafe { self.nt_delete_key_admitted(args) },
+            NativeService::NtRenameKey => unsafe { self.nt_rename_key(args) },
             NativeService::NtDeleteValueKey => unsafe { self.nt_delete_value_key_admitted(args) },
             // NtEnumerateValueKey(KeyHandle[0], Index[1], InfoClass[2], KeyValueInfo[3], Length[4],
             // *ResultLength[5]). Enumerate the value at Index from the real hive + copy the

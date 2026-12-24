@@ -84,7 +84,7 @@ pub use hive::{
     MutableHiveSet, RegistryValueCopyProvenance, RegistryValueCopyProvenanceTable,
     HiveValueJournalPhase, OwnedPreparedDeleteKey, OwnedPreparedDeleteValue, OwnedPreparedSetValue,
     OwnedPreparedRenameKey, PreparedSetValue, RegistryValueType, RenameKeyError, ResolvedHiveKey,
-    MAX_KEY_NAME_UNITS,
+    renamed_path, valid_key_name, MAX_KEY_NAME_UNITS,
     ResolvedHiveValue, RetainedHiveValueJournal, SetValueError,
     SYSTEM_HIVE_PATH,
 };

@@ -2,7 +2,7 @@
 
 use nt_hive_core::{
     CellId, MutableHiveSet, OwnedPreparedCreateChild, OwnedPreparedDeleteKey,
-    OwnedPreparedDeleteValue, OwnedPreparedSetKeySecurity, OwnedPreparedSetValue,
+    OwnedPreparedDeleteValue, OwnedPreparedRenameKey, OwnedPreparedSetKeySecurity, OwnedPreparedSetValue,
 };
 
 use crate::{
@@ -36,6 +36,10 @@ pub type HiveDeleteValueWalPublicationRefusal =
 /// A refused key deletion retains both the edit and the exact anchor receipt.
 pub type HiveDeleteKeyWalPublicationRefusal =
     (HiveWalPublicationError, OwnedPreparedDeleteKey, AnchoredWalPublication);
+
+/// A refused rename retains both the edit and the exact anchor receipt.
+pub type HiveRenameKeyWalPublicationRefusal =
+    (HiveWalPublicationError, OwnedPreparedRenameKey, AnchoredWalPublication);
 
 fn matches_exact_hive_record(
     anchored: &AnchoredWalPublication,
@@ -163,6 +167,27 @@ pub fn publish_anchored_hive_delete_key(
     }
     let sequence = prepared.sequence();
     if let Err((_, prepared)) = unsafe { set.publish_owned_delete_key_unchecked(prepared, sequence) } {
+        return Err((HiveWalPublicationError::WrongHiveOwner, prepared, anchored));
+    }
+    let (continuation, pair, _) = anchored.into_parts();
+    Ok((continuation, pair))
+}
+
+/// Publish a key rename only from its exact newly anchored hive log record.
+pub fn publish_anchored_hive_rename_key(
+    set: &mut MutableHiveSet,
+    mut prepared: OwnedPreparedRenameKey,
+    anchored: AnchoredWalPublication,
+    file_id: u64,
+    expected_log_len: u64,
+    log_path: &str,
+) -> Result<(RegistryWalContinuation, VerifiedPairedWalSnapshot), HiveRenameKeyWalPublicationRefusal> {
+    unsafe { prepared.mark_entered(); }
+    if !matches_exact_hive_record(&anchored, prepared.record(), file_id, expected_log_len, log_path) {
+        return Err((HiveWalPublicationError::WrongPayload, prepared, anchored));
+    }
+    let sequence = prepared.sequence();
+    if let Err((_, prepared)) = unsafe { set.publish_owned_rename_key_unchecked(prepared, sequence) } {
         return Err((HiveWalPublicationError::WrongHiveOwner, prepared, anchored));
     }
     let (continuation, pair, _) = anchored.into_parts();

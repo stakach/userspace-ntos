@@ -345,14 +345,7 @@ impl RegistryOverlay {
     ) -> Result<usize, alloc::collections::TryReserveError> {
         let mut moved: Vec<(usize, String)> = Vec::new();
         for (index, key) in self.keys.iter().enumerate().filter(|(_, key)| !key.detached) {
-            let Some(rest) = key.path.strip_prefix(old) else { continue };
-            if !rest.is_empty() && !rest.starts_with('\\') {
-                continue;
-            }
-            let mut path = String::new();
-            path.try_reserve_exact(new.len() + rest.len())?;
-            path.push_str(new);
-            path.push_str(rest);
+            let Some(path) = crate::renamed_path(&key.path, old, new)? else { continue };
             moved.try_reserve(1)?;
             moved.push((index, path));
         }

@@ -36,7 +36,7 @@ fn line<'a>(source: &'a str, marker: &str) -> &'a str {
 #[test]
 fn actual_registry_report_retry_and_ordinary_receive_owners_are_independent() {
     let mut fixture = String::from(SUPPORT);
-    for marker in ["#[derive(Clone, Copy)]\npub(crate) enum CommittedChange", "fn owned_key(",
+    for marker in ["pub(crate) enum CommittedChange", "fn owned_key(",
         "unsafe fn report_committed(", "unsafe fn note_committed(",
         "pub(crate) unsafe fn queue_path_committed_change(", "unsafe fn report_queued_committed(",
         "pub(crate) fn next_deadline(", "pub(crate) fn wake_due("] {
@@ -137,6 +137,7 @@ fn config_manager_resolve_system_hive_path(path: &str) -> Result<ResolvedPath, (
 impl ExecNtHandler {
     fn registry_key_values_changed(&mut self, path: &str) { self.changes.push((path.to_owned(), 1)); }
     fn registry_key_security_changed(&mut self, path: &str) { self.changes.push((path.to_owned(), 2)); }
+    fn registry_key_renamed(&mut self, _: &str, _: &str) { panic!("no rename here") }
     fn registry_key_deleted(&mut self, path: &str) { self.changes.push((path.to_owned(), 3)); }
     fn registry_subkey_created(&mut self, path: &str) { self.changes.push((path.to_owned(), 4)); }
 }

@@ -20,7 +20,7 @@ impl ExecNtHandler {
 
     /// Anchor one exact prepared edit in the Boot-route WAL, then publish it. Every failure
     /// after the record may have entered keeps the edit pinned and halts: no replay, no reuse.
-    fn boot_v2_journal(&mut self, hive: u32, mut prepared: PreparedEdit, what: &[u8])
+    pub(super) fn boot_v2_journal(&mut self, hive: u32, mut prepared: PreparedEdit, what: &[u8])
         -> Result<Option<nt_hive_core::CellId>, u32>
     {
         let mut log_path = self

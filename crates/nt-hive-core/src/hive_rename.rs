@@ -5,6 +5,7 @@
 
 use super::{CellId, Hive, HiveId, HiveTransaction, MutableHiveSet, String, Vec};
 use crate::{try_encode_log_record, HiveLogOp};
+use alloc::collections::TryReserveError;
 
 /// Wine's `MAX_NAME_LEN`: the longest key name, in UTF-16 units.
 pub const MAX_KEY_NAME_UNITS: usize = 256;
@@ -46,8 +47,22 @@ impl OwnedPreparedRenameKey {
     pub unsafe fn mark_entered(&mut self) { self.entered = true; }
 }
 
+/// What canonical `path` is called once the key named `old` is named `new`; `None` when it is
+/// neither that key nor below it.
+pub fn renamed_path(path: &str, old: &str, new: &str) -> Result<Option<String>, TryReserveError> {
+    let Some(rest) = path.strip_prefix(old).filter(|rest| rest.is_empty() || rest.starts_with('\\'))
+    else {
+        return Ok(None);
+    };
+    let mut renamed = String::new();
+    renamed.try_reserve_exact(new.len() + rest.len())?;
+    renamed.push_str(new);
+    renamed.push_str(rest);
+    Ok(Some(renamed))
+}
+
 /// Whether `name` is one path component a key can be renamed to.
-pub(crate) fn valid_key_name(name: &str) -> bool {
+pub fn valid_key_name(name: &str) -> bool {
     !name.is_empty()
         && !name.contains(['\\', '\0'])
         && name.encode_utf16().count() <= MAX_KEY_NAME_UNITS
