@@ -1,5 +1,5 @@
 //! Security of the named object types that are not `SecurityRequired`: Event, Timer, Semaphore,
-//! Mutant and IoCompletion. ReactOS `ObInsertObject` assigns a descriptor only to a named one,
+//! Mutant, IoCompletion and Port. ReactOS `ObInsertObject` assigns a descriptor only to a named one,
 //! from the caller's ObjectAttributes descriptor, the parent directory and the caller's defaults.
 //! The type's open service and an OPENIF create of an existing object run `ObCheckObjectAccess`
 //! against it.
@@ -40,12 +40,14 @@ pub enum NamedObjectType {
     Semaphore,
     Mutant,
     IoCompletion,
+    Port,
 }
 
 impl NamedObjectType {
     pub const fn mapping(self) -> &'static GenericMapping {
         match self {
             Self::Mutant => &MUTANT_MAPPING,
+            Self::Port => &crate::port::PORT_GENERIC_MAPPING,
             Self::Event | Self::Timer | Self::Semaphore | Self::IoCompletion => &STATE_MAPPING,
         }
     }
