@@ -44,6 +44,10 @@ mod native_priority_by_class;
 mod native_thread_priority;
 pub use native_priority_by_class::{ProcessPriorityByClassPlan, ProcessPriorityQuantumPolicy, ProcessSchedulingState, ThreadSchedulingState};
 pub use native_thread_priority::KernelThreadPriorityPlan;
+mod native_object_compare;
+pub use native_object_compare::STATUS_NOT_SAME_OBJECT;
+mod process_timer_resolution;
+pub use process_timer_resolution::STATUS_TIMER_RESOLUTION_NOT_SET;
 mod process_session;
 mod ps_object_security;
 mod native_wow64_state;
@@ -737,6 +741,8 @@ pub struct NtProcess {
     default_hard_error_processing: u32,
     /// `ProcessBreakOnTermination`, initially clear and mutable through the native info class.
     break_on_termination: bool,
+    /// `EPROCESS.SetTimerResolution`: this process holds a timer-resolution request.
+    timer_resolution_requested: bool,
     /// `EPROCESS.SectionBaseAddress` — the mapped base of the process image. Reported to a
     /// debugger in the `DbgKmCreateProcessApi` message. `0` until the host records it.
     pub image_base: u64,
@@ -1519,6 +1525,7 @@ impl ProcessManager {
                 process_cookie: 0,
                 default_hard_error_processing,
                 break_on_termination: false,
+                timer_resolution_requested: false,
                 image_base: 0,
                 peb_base_address: 0,
                 affinity_mask,
@@ -5725,6 +5732,10 @@ mod idle_process_tests;
 mod kernel_job_body_tests;
 #[cfg(test)]
 mod ps_object_security_tests;
+#[cfg(test)]
+mod native_object_compare_tests;
+#[cfg(test)]
+mod process_timer_resolution_tests;
 
 #[cfg(test)]
 mod initial_thread_runtime_tests;

@@ -84,8 +84,8 @@ impl TimerId {
 /// One queue row: its phase and the current due attempt.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Row { Waiting, Due(u64), Cancel, Gone }
-struct TimerQueue { row: Row, attempts: u64 }
-static mut TIMER_CALL_QUEUE: TimerQueue = TimerQueue { row: Row::Waiting, attempts: 0 };
+struct TimerQueue { row: Row, attempts: u64, alerted: bool }
+static mut TIMER_CALL_QUEUE: TimerQueue = TimerQueue { row: Row::Waiting, attempts: 0, alerted: false };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct LiveJobId(u64);
@@ -117,11 +117,19 @@ impl ParkedTimerCall {
     fn waiter(&self) -> Waiter<TimerId> {
         Waiter { deadline: Deadline(100), sequence: 1, owner: self.id }
     }
+    fn is_due(&self, queue: &TimerQueue, now: TimeSnapshot) -> bool {
+        queue.row == Row::Waiting && (queue.alerted || self.waiter().deadline.is_due(now))
+    }
+    fn alert(&self, queue: &mut TimerQueue) -> bool {
+        let waiting = queue.row == Row::Waiting;
+        queue.alerted |= waiting;
+        waiting
+    }
     fn begin_due_exact(self, queue: &mut TimerQueue, now: TimeSnapshot,
         _: &RootReplySlotTable, observed: TimerCallObservation)
         -> Result<ClaimedTimerCall, ((), Self)> {
         if !exact(self.id, observed) || observed.binding != ReplyBindingObservation::BoundToTarget
-            || queue.row != Row::Waiting || !self.waiter().deadline.is_due(now) {
+            || !self.is_due(queue, now) {
             return Err(((), self));
         }
         queue.attempts += 1;
@@ -284,7 +292,9 @@ mod ipc_message {
     pub struct SavedMessageBuffer;
     impl SavedMessageBuffer { pub fn capture() -> Self { Self } }
 }
-unsafe fn reply_on(_: u64, _: u64, _: u64, _: u64, _: u64, _: u64) -> u64 {
+static REPLY_WORDS: Mutex<(u64, u64)> = Mutex::new((9, 9));
+unsafe fn reply_on(_: u64, info: u64, status: u64, _: u64, _: u64, _: u64) -> u64 {
+    *REPLY_WORDS.lock().unwrap() = (info, status);
     REPLY_SENDS.fetch_add(1, Ordering::Relaxed);
     if REPLY_OK.load(Ordering::Relaxed) { 0 } else { 1 }
 }
@@ -337,7 +347,7 @@ fn reset() {
     STOPS.store(0, Ordering::Relaxed);
     REPLY_MAIN_SLOT.store(0, Ordering::Relaxed);
     unsafe {
-        TIMER_CALL_QUEUE = TimerQueue { row: Row::Waiting, attempts: 0 };
+        TIMER_CALL_QUEUE = TimerQueue { row: Row::Waiting, attempts: 0, alerted: false };
         CALLS = vec![Some(HostedCall {
             binding: CALLER, admission: Admission { sequence: 23 },
             call: Some(Call { reply: REPLY, sequence: 23, executor: CALLER.tcb,
@@ -405,7 +415,7 @@ fn newer_selected_reply_does_not_block_due_or_cancel() {
     REPLY_MAIN_SLOT.store(REPLY + 58, Ordering::Relaxed);
     assert_eq!(bind(JOB), Ok(()));
     assert_eq!((phase(), queue()), ("due", Row::Due(1)));
-    assert_eq!(unsafe { reply_deferred_timer(ID, JOB) }, Ok(()));
+    assert_eq!(unsafe { reply_deferred_timer(ID, JOB, TimerReturn::Status(0)) }, Ok(()));
     unsafe { finish_deferred_timer(ID, LiveJobSettlement(JOB)) }.unwrap();
     assert_eq!((phase(), queue()), ("none", Row::Gone));
     reset();
@@ -457,10 +467,10 @@ fn failed_hosted_reply_is_never_resent_or_reoffered() {
     reset();
     assert_eq!(bind(JOB), Ok(()));
     REPLY_OK.store(false, Ordering::Relaxed);
-    assert_eq!(unsafe { reply_deferred_timer(ID, JOB) }, Err(Error::Reply));
+    assert_eq!(unsafe { reply_deferred_timer(ID, JOB, TimerReturn::Status(0)) }, Err(Error::Reply));
     assert_eq!(REPLY_SENDS.load(Ordering::Relaxed), 1);
     REPLY_OK.store(true, Ordering::Relaxed);
-    assert_eq!(unsafe { reply_deferred_timer(ID, JOB) }, Err(Error::Reply));
+    assert_eq!(unsafe { reply_deferred_timer(ID, JOB, TimerReturn::Status(0)) }, Err(Error::Reply));
     assert_eq!(REPLY_SENDS.load(Ordering::Relaxed), 1, "an attempted Reply is never sent again");
     assert_eq!(unsafe { finish_acknowledged_deferred_timer_reply(ID, JOB) }, Ok(false));
     let (error, _) = unsafe { reoffer_timer_due_no_effect(ID, LiveJobNoEffect(JOB)) }
@@ -474,9 +484,9 @@ fn acknowledged_reply_finishes_once_and_releases_row() {
     let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     reset();
     assert_eq!(bind(JOB), Ok(()));
-    assert_eq!(unsafe { reply_deferred_timer(ID, FOREIGN_JOB) }, Err(Error::Admission));
+    assert_eq!(unsafe { reply_deferred_timer(ID, FOREIGN_JOB, TimerReturn::Status(0)) }, Err(Error::Admission));
     assert_eq!(REPLY_SENDS.load(Ordering::Relaxed), 0);
-    assert_eq!(unsafe { reply_deferred_timer(ID, JOB) }, Ok(()));
+    assert_eq!(unsafe { reply_deferred_timer(ID, JOB, TimerReturn::Status(0)) }, Ok(()));
     assert_eq!(REPLY_SENDS.load(Ordering::Relaxed), 1);
     assert_eq!(row().completion, Some(Completion::Acknowledged));
     assert_eq!(unsafe { finish_acknowledged_deferred_timer_reply(ID, JOB) }, Ok(true));
@@ -490,6 +500,34 @@ fn acknowledged_reply_finishes_once_and_releases_row() {
     assert_eq!((phase(), queue()), ("none", Row::Gone));
     assert!(row().released);
     assert!(unsafe { !has_deferred_timer_thread(CALLER.tid) });
+}
+
+#[test]
+fn an_alert_selects_a_parked_row_before_its_deadline() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    reset();
+    let early = TimeSnapshot(1);
+    assert_eq!(unsafe { next_parked_timer_due_after(None, early) }, None);
+    assert_eq!(unsafe { alert_parked_timer(Binding { tid: 11, ..CALLER }) }, Err(Error::Admission));
+    assert_eq!(unsafe { next_parked_timer_due_after(None, early) }, None);
+    assert_eq!(unsafe { alert_parked_timer(CALLER) }, Ok(()));
+    assert_eq!(unsafe { next_parked_timer_due_after(None, early) }, Some(ID));
+    assert_eq!(unsafe { bind_timer_due(ID, JOB, early) }, Ok(()));
+    // The entered row is no longer interruptible.
+    assert_eq!(unsafe { alert_parked_timer(CALLER) }, Err(Error::Admission));
+}
+
+#[test]
+fn a_user_apc_return_sends_no_status_words() {
+    let _lock = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    for (result, words) in [(TimerReturn::Status(0xC000_0005), (1, 0xC000_0005)),
+        (TimerReturn::UserApc, (0, 0))] {
+        reset();
+        assert_eq!(bind(JOB), Ok(()));
+        assert_eq!(unsafe { reply_deferred_timer(ID, JOB, result) }, Ok(()));
+        assert_eq!(*REPLY_WORDS.lock().unwrap(), words);
+        assert_eq!(REPLY_SENDS.load(Ordering::Relaxed), 1);
+    }
 }
 
 #[test]
@@ -550,6 +588,8 @@ fn native_timer_due_and_cancel_retain_exact_calls_owner() {
         "fn timer_id_matches_call(",
         "unsafe fn timer_row_index(",
         "unsafe fn observe_timer_call(",
+        "pub(crate) enum TimerReturn {",
+        "pub(crate) unsafe fn alert_parked_timer(",
         "pub(crate) unsafe fn next_parked_timer_due_after(",
         "pub(crate) unsafe fn bind_timer_due(",
         "pub(crate) unsafe fn reoffer_timer_due_no_effect(",
@@ -560,7 +600,7 @@ fn native_timer_due_and_cancel_retain_exact_calls_owner() {
         "pub(crate) unsafe fn has_deferred_timer_thread(",
         "pub(crate) unsafe fn has_deferred_timer_process(",
     ] {
-        if declaration == "enum PermittedDeferred {" {
+        if matches!(declaration, "enum PermittedDeferred {" | "pub(crate) enum TimerReturn {") {
             source.push_str("#[derive(Clone, Copy)]\n");
         }
         source.push_str(&item(NATIVE, declaration).replace("<crate::HostedThreadRole>", ""));

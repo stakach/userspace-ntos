@@ -9,8 +9,8 @@
 //! holder is running and never blocks while holding.
 
 use super::*;
-use nt_hosted_runtime::{release_hosted_pool_lock, try_acquire_hosted_pool_lock,
-    HostedPoolLockHolder};
+use nt_hosted_runtime::{admit_root_pool_lock, release_hosted_pool_lock,
+    try_acquire_hosted_pool_lock, HolderHandoff, HostedPoolLockHolder, RootPoolRefusal};
 
 static ROOT_BUSY: AtomicU64 = AtomicU64::new(0);
 
@@ -60,18 +60,15 @@ pub(super) unsafe fn hosted_instance_pool_lock(exec_pool_va: u64) -> Option<Exec
     }
     let lock_address = exec_pool_va.checked_add(COMPONENT_POOL_LOCK_OFF)?;
     let lock = &*(lock_address as *const AtomicU64);
-    let refusal = match try_acquire_hosted_pool_lock(lock, HostedPoolLockHolder::Root) {
-        Ok(()) => return Some(ExecutivePoolLockGuard(lock as *const AtomicU64)),
-        Err(holder @ HostedPoolLockHolder::Component { .. }) =>
-            match hand_off_to_pool_holder(exec_pool_va, lock, holder) {
-                Ok(()) => return Some(ExecutivePoolLockGuard(lock as *const AtomicU64)),
-                Err(refusal) => refusal,
-            },
-        // Root is the single executor: a root holder is an outer frame of this same operation.
-        Err(holder) => Refusal { holder, reason: b"not-component" },
-    };
-    trace_root_busy(exec_pool_va, refusal, core::panic::Location::caller());
-    None
+    match admit_root_pool_lock(lock, |stack_pointer| unsafe {
+        hand_off_to_pool_holder(exec_pool_va, stack_pointer)
+    }) {
+        Ok(()) => Some(ExecutivePoolLockGuard(lock as *const AtomicU64)),
+        Err(refusal) => {
+            trace_root_busy(exec_pool_va, refusal, core::panic::Location::caller());
+            None
+        }
+    }
 }
 
 /// A DPC runs at DISPATCH_LEVEL, which NT never enters over a pool-lock holder on the same
@@ -82,36 +79,18 @@ pub(super) unsafe fn hosted_instance_pool_quiescent(exec_pool_va: u64) -> bool {
     exec_pool_va == 0 || hosted_instance_pool_lock(exec_pool_va).is_some()
 }
 
-const HOLDER_HANDOFF_ROUNDS: usize = 8;
-
-struct Refusal {
-    holder: HostedPoolLockHolder,
-    reason: &'static [u8],
-}
-
-/// Each round names the current holder from root's own thread registry and gives that exact TCB
-/// one dispatch on root's processor. The kernel refuses the handoff unless the holder is
-/// runnable there, so an execution-held, suspended, faulted or blocked holder is refused at once.
-unsafe fn hand_off_to_pool_holder(
-    exec_pool_va: u64,
-    lock: &AtomicU64,
-    mut holder: HostedPoolLockHolder,
-) -> Result<(), Refusal> {
-    for _ in 0..HOLDER_HANDOFF_ROUNDS {
-        let HostedPoolLockHolder::Component { stack_pointer } = holder else {
-            return Err(Refusal { holder, reason: b"not-component" });
-        };
-        let Some(tcb) = pool_holder_tcb(exec_pool_va, stack_pointer) else {
-            return Err(Refusal { holder, reason: b"unregistered-holder" });
-        };
-        let ran = super::component_scheduler::handoff_exact_component_once(tcb);
-        match try_acquire_hosted_pool_lock(lock, HostedPoolLockHolder::Root) {
-            Ok(()) => return Ok(()),
-            Err(current) if ran => holder = current,
-            Err(current) => return Err(Refusal { holder: current, reason: b"holder-not-runnable" }),
-        }
+/// Name the holder from root's own thread registry and give that exact TCB one dispatch on root's
+/// processor. The kernel refuses the handoff unless the holder is runnable there, so an
+/// execution-held, suspended, faulted or blocked holder is refused at once.
+unsafe fn hand_off_to_pool_holder(exec_pool_va: u64, stack_pointer: u64) -> HolderHandoff {
+    let Some(tcb) = pool_holder_tcb(exec_pool_va, stack_pointer) else {
+        return HolderHandoff::Unregistered;
+    };
+    if super::component_scheduler::handoff_exact_component_once(tcb) {
+        HolderHandoff::Dispatched
+    } else {
+        HolderHandoff::NotRunnable
     }
-    Err(Refusal { holder, reason: b"handoff-budget" })
 }
 
 /// The component-written stack pointer is only a lookup key into root's registry of this pool's
@@ -162,9 +141,10 @@ unsafe fn instance_thread_for_stack(
         .map(|runtime| runtime.tcb)
 }
 
-fn trace_root_busy(
+/// A refused root admission of a driver pool or the win32k provider pool.
+pub(crate) fn trace_root_busy(
     exec_pool_va: u64,
-    refusal: Refusal,
+    refusal: RootPoolRefusal,
     site: &'static core::panic::Location<'static>,
 ) {
     let ordinal = ROOT_BUSY.fetch_add(1, Ordering::Relaxed) + 1;
@@ -177,7 +157,7 @@ fn trace_root_busy(
     print_hex64(exec_pool_va);
     print_holder(refusal.holder);
     print_str(b" reason=");
-    print_str(refusal.reason);
+    print_str(refusal.reason.name());
     print_str(b" site=");
     print_str(site.file().as_bytes());
     print_str(b":");

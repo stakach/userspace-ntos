@@ -120,7 +120,7 @@ fn a_turn_whose_owner_left_its_wait_never_leaves_its_running_start_undriven() {
         String::from_utf8_lossy(&run.stderr)
     );
     assert!(
-        stdout.contains("test result: ok. 10 passed"),
+        stdout.contains("test result: ok. 14 passed"),
         "every case ran:\n{stdout}"
     );
 }
@@ -211,6 +211,15 @@ struct MaintenanceOwner {
     progresses: bool,
 }
 
+/// A GUI copyout row retained on pool Busy, scripted at its owner's boundary.
+#[derive(Clone, Copy)]
+struct GuiCopyoutOwner {
+    running: RunningSnapshot,
+    due_at: u64,
+    fenced: bool,
+    progresses: bool,
+}
+
 struct State {
     running: Option<RunningSnapshot>,
     receives: u64,
@@ -225,13 +234,14 @@ struct State {
     queued_settled: bool,
     connect_settled: bool,
     maintenance: Vec<MaintenanceOwner>,
+    gui: Vec<GuiCopyoutOwner>,
     effects: Vec<&'static str>,
 }
 static STATE: Mutex<State> = Mutex::new(State {
     running: None, receives: 0, stage: Stage::AddDevice, retry_parent: false, fence: false,
     queued: ConnectPumpSettlement::Settled, queued_retires_lane: false,
     connect: ConnectPumpSettlement::Settled, queued_settled: false, connect_settled: false,
-    maintenance: Vec::new(), effects: Vec::new(),
+    maintenance: Vec::new(), gui: Vec::new(), effects: Vec::new(),
 });
 fn state() -> std::sync::MutexGuard<'static, State> {
     STATE.lock().unwrap_or_else(|poison| poison.into_inner())
@@ -251,6 +261,11 @@ const OTHER_LANE: RunningSnapshot = RunningSnapshot {
 const MAINTENANCE_LANE: RunningSnapshot = RunningSnapshot {
     lane: Lane { index: 48, generation: 1 },
     route: Some(PeerRoute(1_152_921_504_606_847_028)), dispatch: Some(Dispatch(302_846)),
+};
+/// KVM 51549154070: the lane, route and dispatch the root stopped on.
+const GUI_LANE: RunningSnapshot = RunningSnapshot {
+    lane: Lane { index: 50, generation: 1 },
+    route: Some(PeerRoute(1_152_921_504_606_847_030)), dispatch: Some(Dispatch(364_586)),
 };
 const CLOCK: u64 = 100;
 const RETRY_DUE: u64 = CLOCK + 1_600_000;
@@ -371,6 +386,27 @@ mod nested_restore_owner {
 mod component_resume {
     use crate::{state, ExecNtHandler, MaintenanceWitness, RunningSnapshot, CLOCK};
 
+    /// The row retained at the exact running dispatch, whatever its retry deadline.
+    pub unsafe fn redrive_exact_running_gui_copyout(
+        _: *mut ExecNtHandler,
+        running: &RunningSnapshot,
+    ) -> bool {
+        let mut state = state();
+        assert!(state.queued_settled && state.connect_settled,
+            "the gate must first settle both existing lower-level owners");
+        let mut exact = state.gui.iter().filter(|owner|
+            owner.running.lane == running.lane && owner.running.dispatch == running.dispatch
+                && !owner.fenced);
+        let Some(owner) = exact.next().copied() else { return false; };
+        if exact.next().is_some() { return false; }
+        state.effects.push("gui-copyout");
+        if owner.progresses {
+            state.receives += 1;
+            state.running = None;
+        }
+        true
+    }
+
     /// A positive owner receipt is scoped to the exact running dispatch and its
     /// retained scheduler receive, irrespective of the ordinary retry deadline.
     pub unsafe fn redrive_exact_running_root_maintenance(
@@ -473,6 +509,7 @@ fn gate_queued(
         state.queued_settled = false;
         state.connect_settled = false;
         state.maintenance.clear();
+        state.gui.clear();
         state.running = Some(running);
         state.receives = 0;
         state.stage = Stage::AddDevice;
@@ -507,6 +544,17 @@ fn named(reason: Option<&'static [u8]>) -> Option<String> {
 fn maintenance_gate(
     owners: &[MaintenanceOwner], queued: ConnectPumpSettlement, connect: ConnectPumpSettlement,
 ) -> Outcome {
+    owned_gate(MAINTENANCE_LANE, owners, &[], queued, connect)
+}
+
+fn gui_gate(owners: &[GuiCopyoutOwner], connect: ConnectPumpSettlement) -> Outcome {
+    owned_gate(GUI_LANE, &[], owners, ConnectPumpSettlement::Settled, connect)
+}
+
+fn owned_gate(
+    running: RunningSnapshot, maintenance: &[MaintenanceOwner], gui: &[GuiCopyoutOwner],
+    queued: ConnectPumpSettlement, connect: ConnectPumpSettlement,
+) -> Outcome {
     {
         let mut state = state();
         state.queued = queued;
@@ -514,8 +562,9 @@ fn maintenance_gate(
         state.connect = connect;
         state.queued_settled = false;
         state.connect_settled = false;
-        state.maintenance = owners.to_vec();
-        state.running = Some(MAINTENANCE_LANE);
+        state.maintenance = maintenance.to_vec();
+        state.gui = gui.to_vec();
+        state.running = Some(running);
         state.receives = 0;
         state.stage = Stage::Start;
         state.retry_parent = false;
@@ -610,6 +659,52 @@ fn unsettled_queued_or_connect_owner_defers_even_exact_maintenance() {
         ConnectPumpSettlement::Settled, ConnectPumpSettlement::Retained);
     assert_eq!(named(connect.reason).as_deref(), Some("idle-receive-running-lane"));
     assert_eq!(connect.effects, ["settle-connect"]);
+}
+
+const GUI_OWNER: GuiCopyoutOwner =
+    GuiCopyoutOwner { running: GUI_LANE, due_at: CLOCK, fenced: false, progresses: true };
+
+/// KVM 51549154070: a GUI copyout retained inside a user callback left lane 50 running, and
+/// the root's next receive found no owner for it. Its exact row must run before that receive,
+/// also when an earlier refusal deferred its ordinary retry.
+#[test]
+fn a_retained_gui_copyout_drives_its_running_lane() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    for due_at in [CLOCK, RETRY_DUE] {
+        let outcome = gui_gate(&[GuiCopyoutOwner { due_at, ..GUI_OWNER }],
+            ConnectPumpSettlement::Settled);
+        assert_eq!(named(outcome.reason), None, "the running lane has an owner: no exit");
+        assert!(matches!(outcome.flow, ControlFlow::Continue(())));
+        assert_eq!(outcome.effects, ["gui-copyout"]);
+    }
+}
+
+#[test]
+fn a_gui_copyout_of_another_dispatch_or_a_fenced_one_never_drives() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let foreign = GuiCopyoutOwner {
+        running: RunningSnapshot { dispatch: Some(Dispatch(364_585)), ..GUI_LANE }, ..GUI_OWNER };
+    let outcome = gui_gate(&[foreign, GuiCopyoutOwner { fenced: true, ..GUI_OWNER }],
+        ConnectPumpSettlement::Settled);
+    assert_eq!(named(outcome.reason).as_deref(), Some("idle-receive-running-lane"));
+    assert!(outcome.effects.is_empty());
+}
+
+#[test]
+fn a_gui_copyout_that_makes_no_receive_progress_still_stops_the_root() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let outcome = gui_gate(&[GuiCopyoutOwner { progresses: false, ..GUI_OWNER }],
+        ConnectPumpSettlement::Settled);
+    assert_eq!(named(outcome.reason).as_deref(), Some("idle-receive-running-lane"));
+    assert_eq!(outcome.effects, ["gui-copyout"], "one attempt is not evidence of progress");
+}
+
+#[test]
+fn an_unsettled_connect_owner_defers_a_gui_copyout() {
+    let _guard = TEST_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let outcome = gui_gate(&[GUI_OWNER], ConnectPumpSettlement::Retained);
+    assert_eq!(named(outcome.reason).as_deref(), Some("idle-receive-running-lane"));
+    assert_eq!(outcome.effects, ["settle-connect"]);
 }
 
 /// KVM 47970263104: the turn's owner left AddDevice in one pass and its START took lane 45.

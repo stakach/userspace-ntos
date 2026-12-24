@@ -308,11 +308,17 @@ impl ExecNtHandler {
                 self.directory_namespace_index_for_identity(directory)
                     .and_then(|index| self.directory_security_descriptor(index)),
             ),
-            // Only named data Sections carry a stored descriptor; an unnamed Section has none.
-            HandleObject::Section(section) => match self.named_data_section_descriptor(section) {
-                Some(descriptor) => DuplicateSecurity::Section(Ok(descriptor)),
-                None => DuplicateSecurity::Unassessed,
-            },
+            HandleObject::Section(section) => {
+                if let Some(image) =
+                    native_image_sections::NativeImageSectionId::from_section_id(section)
+                {
+                    return self.image_section_security(image);
+                }
+                match self.named_data_section_descriptor(section) {
+                    Some(descriptor) => DuplicateSecurity::Section(Ok(descriptor)),
+                    None => DuplicateSecurity::Unassessed,
+                }
+            }
             HandleObject::File(_)
             | HandleObject::RoutedFile { .. }
             | HandleObject::DiskFile { .. }

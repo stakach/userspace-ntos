@@ -577,21 +577,17 @@ pub(super) unsafe fn syscall_tail(
         );
         sc.result = 0xC000_009A;
     }
-    if sc.park_io_completion_port >= 0 && reply_main != 0 {
-        let timed = sc.park_io_completion_deadline != nt_delay_execution::Deadline::Infinite;
+    if let Some(park) = sc.park_io_completion.filter(|_| reply_main != 0) {
+        let timed = park.timeout.deadline() != nt_delay_execution::Deadline::Infinite;
         if timed && !delay_timer_init() {
             sc.result = 0xC000_009A;
-        } else if io_completion_park(
-            &mut nt_handler,
-            sc.park_io_completion_port as u32,
-            sc.park_io_completion_key_out,
-            sc.park_io_completion_apc_out,
-            sc.park_io_completion_iosb_out,
-            sc.park_io_completion_deadline,
-        ) {
+        } else if io_completion_park(&mut nt_handler, park) {
+            // An APC queued since the entry check found no wait to interrupt.
+            let tid = nt_handler.current_tid;
+            let interrupted = crate::io_completion_apc::request(&mut nt_handler, tid);
             delay_timer_rearm_after_park(&mut nt_handler, timed);
-            crate::io_lifecycle_trace::io_completion_park(pi, sc.park_io_completion_port as u64);
-            if !timed {
+            crate::io_lifecycle_trace::io_completion_park(pi, u64::from(park.port));
+            if !timed && !interrupted {
                 trace_indefinite_wait_park(
                     &nt_handler,
                     lp.msg.badge,
@@ -623,7 +619,8 @@ pub(super) unsafe fn syscall_tail(
     }
     if let Some(deadline) = sc.park_delay_deadline {
         // CALLS owns the parked Call; due work runs only from top-level maintenance.
-        let parked = delay_park(&mut nt_handler, event_runtime, deadline, reply_main);
+        let parked = delay_park(
+            &mut nt_handler, event_runtime, deadline, reply_main, sc.park_delay_continuation);
         let selector = local().reply_main_slot.load(Ordering::Relaxed);
         match delay_park_tail(&parked, selector, reply_main) {
             DelayParkTail::Receive => {

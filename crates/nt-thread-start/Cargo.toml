@@ -9,3 +9,4 @@ path = "src/lib.rs"
 
 [dependencies]
 nt-address-space.workspace = true
+nt-types.workspace = true

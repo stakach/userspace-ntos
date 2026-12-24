@@ -954,16 +954,7 @@ pub(super) unsafe fn redrive_exact_running_root_maintenance(
     handler: *mut ExecNtHandler,
     running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
 ) -> bool {
-    let parked = super::parked_turn_snapshot();
-    if !runtime_ready(handler)
-        || is_running()
-        || parked.add_device_exclusive
-        || parked.queued_callback_exclusive
-        || crate::driver_launch::unsettled_queued_callback()
-        || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-    {
-        return false;
-    }
+    if outer_entry_gated(handler) { return false; }
     let Some(ticket) = root_maintenance_owner::next_running_nested_ticket(running) else {
         return false;
     };
@@ -978,17 +969,67 @@ pub(super) unsafe fn redrive_exact_running_root_maintenance(
     true
 }
 
+/// Another owner holds the root's next receive, so no retained continuation may run.
+unsafe fn outer_entry_gated(handler: *mut ExecNtHandler) -> bool {
+    let parked = super::parked_turn_snapshot();
+    !runtime_ready(handler)
+        || is_running()
+        || parked.add_device_exclusive
+        || parked.queued_callback_exclusive
+        || crate::driver_launch::unsettled_queued_callback()
+        || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+}
+
+/// #732: a GUI copyout retained on pool Busy leaves its lane running, and only its row can
+/// continue that lane. The idle-receive gate gives the exact row its turn; true only means it
+/// was attempted, and the gate measures the progress.
+pub(super) unsafe fn redrive_exact_running_gui_copyout(
+    handler: *mut ExecNtHandler,
+    running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
+) -> bool {
+    if outer_entry_gated(handler) || running.quarantined != Some(false) { return false; }
+    let Some(dispatch) = running.dispatch else { return false; };
+    let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_running(dispatch) else {
+        return false;
+    };
+    drive_gui_copyout(handler, ticket);
+    true
+}
+
+/// One attempt at a retained GUI copyout, and the delivery of what it produced.
+#[inline(never)]
+unsafe fn drive_gui_copyout(
+    handler: *mut ExecNtHandler,
+    ticket: win32k_glue::ordinary_gui_copyout_owner::Ticket,
+) {
+    let _message = crate::ipc_message::SavedMessageBuffer::capture();
+    let _durable = allocator::enter_durable();
+    win32k_glue::ordinary_gui_copyout_owner::defer_retry(ticket);
+    // A resumed frame's row finishes that frame; an initial dispatch's row its root.
+    let resumed = win32k_glue::ordinary_gui_copyout_owner::resumed_origin(ticket).is_some();
+    // Read before the run: a settled row no longer names its destination.
+    let origin: &'static [u8] = match win32k_glue::ordinary_gui_copyout_owner::return_target(ticket) {
+        _ if resumed => b"resumed",
+        Some((_, crate::service_sec_image::HostedContinuationDestination::InitialThread(_))) =>
+            b"root-initial",
+        _ => b"root-win32k",
+    };
+    let progressed = if resumed {
+        execute::resume_gui_copyout(handler, ticket).is_some()
+    } else {
+        super::run_ordinary_gui_copyout(ticket, handler)
+    };
+    trace_gui_copyout_retry(origin, ticket.generation(), progressed);
+    if progressed {
+        let _ = drain_terminals(handler);
+    }
+}
+
 /// The service-loop owner passes an address, never a borrowed helper parameter. All handler,
 /// process, lane and activation borrows below are local to memory operations or terminal delivery;
 /// none survives the selected driver pump. Received message registers survive the entire pass.
 pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
-    if !runtime_ready(handler)
-        || is_running()
-        || super::parked_turn_snapshot().add_device_exclusive
-        || super::parked_turn_snapshot().queued_callback_exclusive
-        || crate::driver_launch::unsettled_queued_callback()
-        || crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
-    {
+    if outer_entry_gated(handler) {
         trace_selected_resume_gate(b"outer-entry-gated",
             u64::from(!runtime_ready(handler))
                 | (u64::from(is_running()) << 1)
@@ -1026,27 +1067,7 @@ pub(super) unsafe fn run_outer(handler: *mut ExecNtHandler) {
         let _ = drain_terminals(handler);
     }
     if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_retry() {
-        let _message = crate::ipc_message::SavedMessageBuffer::capture();
-        let _durable = allocator::enter_durable();
-        win32k_glue::ordinary_gui_copyout_owner::defer_retry(ticket);
-        // A resumed frame's row finishes that frame; an initial dispatch's row its root.
-        let resumed = win32k_glue::ordinary_gui_copyout_owner::resumed_origin(ticket).is_some();
-        // Read before the run: a settled row no longer names its destination.
-        let origin: &'static [u8] = match win32k_glue::ordinary_gui_copyout_owner::return_target(ticket) {
-            _ if resumed => b"resumed",
-            Some((_, crate::service_sec_image::HostedContinuationDestination::InitialThread(_))) =>
-                b"root-initial",
-            _ => b"root-win32k",
-        };
-        let progressed = if resumed {
-            execute::resume_gui_copyout(handler, ticket).is_some()
-        } else {
-            super::run_ordinary_gui_copyout(ticket, handler)
-        };
-        trace_gui_copyout_retry(origin, ticket.generation(), progressed);
-        if progressed {
-            let _ = drain_terminals(handler);
-        }
+        drive_gui_copyout(handler, ticket);
     }
     if let Some(ticket) = root_maintenance_owner::next_returned_ticket() {
         let _message = crate::ipc_message::SavedMessageBuffer::capture();

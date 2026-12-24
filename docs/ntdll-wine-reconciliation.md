@@ -74,8 +74,8 @@ ntdll tail alias to the same shared SSN and body. An export, argc row, dispatche
 mechanism, and alias land atomically. No unsupported service is exported with a success or generic
 failure body.
 
-Current frontier (2026-12-07): 347 of the 372 baseline names are exported and 25 remain absent. The
-ledger records 130 implemented, 19 alias, 61 exported-untested, 137 exported-unsupported, 19 planned,
+Current frontier (2026-12-24): 347 of the 372 baseline names are exported and 25 remain absent. The
+ledger records 136 implemented, 25 alias, 61 exported-untested, 125 exported-unsupported, 19 planned,
 and 6 ABI-blocked rows. The fixed 372-name baseline and classification hashes remain unchanged.
 Group notes below describe behaviour; the catalog state is authoritative for test coverage.
 

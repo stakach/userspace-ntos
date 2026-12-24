@@ -36,6 +36,14 @@ struct Row {
     due_at: u64,
 }
 
+impl Row {
+    /// Its owner may enter the next capture, Reply or classification.
+    fn drivable(&self) -> bool {
+        self.origin.attached() && !self.native_in_flight && !self.reply_gate.quarantined()
+            && self.terminal.is_none()
+    }
+}
+
 /// Who receives this row's result once the GUI Reply is classified.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Origin {
@@ -767,10 +775,23 @@ pub(crate) unsafe fn next_retry() -> Option<Ticket> {
     let now = monotonic_time_100ns();
     (&*core::ptr::addr_of!(ROWS)).iter().enumerate().find_map(|(index, slot)| {
         let Slot::Retained(row) = slot.as_ref()? else { return None; };
-        (row.origin.attached() && !row.native_in_flight && !row.reply_gate.quarantined()
-            && row.terminal.is_none()
-            && row.due_at <= now).then_some(Ticket { index, generation: row.generation })
+        (row.drivable() && row.due_at <= now)
+            .then_some(Ticket { index, generation: row.generation })
     })
+}
+
+/// The one row retained at the exact lane dispatch that is running now. Its lane cannot receive
+/// anything else, so the root's running-lane gate selects it whatever its retry deadline (#732).
+pub(crate) unsafe fn next_running(
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+) -> Option<Ticket> {
+    let mut rows = (&*core::ptr::addr_of!(ROWS)).iter().enumerate().filter_map(|(index, slot)| {
+        let Slot::Retained(row) = slot.as_ref()? else { return None; };
+        (row.lane_dispatch == dispatch)
+            .then(|| (row.drivable(), Ticket { index, generation: row.generation }))
+    });
+    let (drivable, ticket) = rows.next()?;
+    (drivable && rows.next().is_none()).then_some(ticket)
 }
 
 /// Pace a refused transfer before entering its next native attempt. A newly acknowledged GUI
@@ -780,9 +801,7 @@ pub(crate) unsafe fn defer_retry(ticket: Ticket) {
     if let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
         .get_mut(ticket.index).and_then(Option::as_mut)
     {
-        if exact(row, ticket) && row.origin.attached() && !row.native_in_flight
-            && !row.reply_gate.quarantined() && row.terminal.is_none()
-        {
+        if exact(row, ticket) && row.drivable() {
             row.due_at = due_at;
         }
     }
@@ -791,7 +810,6 @@ pub(crate) unsafe fn defer_retry(ticket: Ticket) {
 pub(crate) unsafe fn next_deadline() -> Option<u64> {
     (&*core::ptr::addr_of!(ROWS)).iter().flatten().filter_map(|slot| {
         let Slot::Retained(row) = slot else { return None; };
-        (row.origin.attached() && !row.native_in_flight && !row.reply_gate.quarantined()
-            && row.terminal.is_none()).then_some(row.due_at)
+        row.drivable().then_some(row.due_at)
     }).min()
 }

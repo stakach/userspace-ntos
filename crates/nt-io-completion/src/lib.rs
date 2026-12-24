@@ -11,8 +11,10 @@ pub use file_io_serialization::FileIoSerialization;
 mod file_create_output;
 mod file_mode;
 mod local_file;
+mod remove;
 pub use file_create_output::{file_create_output_plan, FileCreateOutputPlan};
 pub use local_file::{FileCompletionDomain, FileCompletionId, LOCAL_FILE_DEVICE};
+pub use remove::{CompletionOutput, COMPLETION_INFORMATION_SIZE};
 
 pub const STATUS_SUCCESS: u32 = 0x0000_0000;
 pub const STATUS_TIMEOUT: u32 = 0x0000_0102;
@@ -872,8 +874,7 @@ pub enum RemoveResult {
     Empty(u32),
 }
 
-/// Executive-owned state for one blocking `NtRemoveIoCompletion` call. Addresses are kept opaque;
-/// the executive validates them before parking and writes them in the waiter's process on wake.
+/// Executive-owned state for one blocking completion remove.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CompletionWaiter {
     pub port_id: u32,
@@ -883,9 +884,9 @@ pub struct CompletionWaiter {
     pub reply_cap: u64,
     pub thread_id: u64,
     pub badge: u64,
-    pub key_context_out: u64,
-    pub apc_context_out: u64,
-    pub io_status_block_out: u64,
+    pub output: CompletionOutput,
+    /// Where the caller resumes if a user APC ends an alertable wait.
+    pub user_apc: Option<nt_types::UserApcContinuation>,
     pub deadline: nt_time::Deadline,
     sequence: u64,
     phase: CompletionWaiterPhase,
@@ -1372,16 +1373,22 @@ impl<const PACKETS: usize> CompletionPort<PACKETS> {
 /// the packet bound is per port, independent of the number of hosted processes.
 pub struct CompletionPortTable<const PACKETS: usize> {
     ports: Vec<CompletionPort<PACKETS>>,
+    /// The port each thread last removed from, as (thread, port).
+    associations: Vec<(u64, u32)>,
 }
 
 impl<const PACKETS: usize> CompletionPortTable<PACKETS> {
     pub const fn new() -> Self {
         assert!(PACKETS > 0);
-        Self { ports: Vec::new() }
+        Self {
+            ports: Vec::new(),
+            associations: Vec::new(),
+        }
     }
 
     pub fn clear(&mut self) {
         self.ports.clear();
+        self.associations.clear();
     }
 
     /// Allocate one distinct completion-port body. Object Manager naming and collision policy live
@@ -1417,6 +1424,7 @@ impl<const PACKETS: usize> CompletionPortTable<PACKETS> {
             port.references -= 1;
         } else {
             port.reset();
+            self.associations.retain(|row| row.1 != id);
         }
         Ok(())
     }
@@ -1509,6 +1517,9 @@ mod file_io_admission_tests;
 mod local_file_tests;
 
 #[cfg(test)]
+mod remove_tests;
+
+#[cfg(test)]
 mod tests {
     extern crate std;
 
@@ -1565,7 +1576,10 @@ mod tests {
             }),
             reply_cap: value,
             thread_id: value + 100,
-            key_context_out: value + 200,
+            output: CompletionOutput::Array {
+                entries: value + 200,
+                removed: 0,
+            },
             deadline,
             ..CompletionWaiter::default()
         }

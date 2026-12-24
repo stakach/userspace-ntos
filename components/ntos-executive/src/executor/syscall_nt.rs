@@ -156,13 +156,9 @@ pub(super) unsafe fn syscall_nt_route(
     nt_handler.keyed_release_wait_timeout = PendingWaitTimeout::none();
     nt_handler.delay_requested = false;
     nt_handler.delay_interval_100ns = 0;
-    nt_handler.delay_alertable = false;
+    nt_handler.delay_continuation = None;
     nt_handler.thread_alert_wait = None;
-    nt_handler.io_completion_park_port = -1;
-    nt_handler.io_completion_key_out = 0;
-    nt_handler.io_completion_apc_out = 0;
-    nt_handler.io_completion_iosb_out = 0;
-    nt_handler.io_completion_timeout = PendingWaitTimeout::none();
+    nt_handler.io_completion_park = None;
     nt_handler.io_signal_event = -1;
     assert!(
         nt_handler.pending_file_io_reservation.is_none(),
@@ -1265,19 +1261,14 @@ pub(super) unsafe fn syscall_nt_route(
         );
         if !deadline.is_due(now) {
             sc.park_delay_deadline = Some(deadline);
+            sc.park_delay_continuation = nt_handler.delay_continuation;
         }
     }
     sc.park_thread_alert_deadline = nt_handler.thread_alert_wait.take();
     let step = crate::reply_tail_step_census::begin();
     thread_alert::redrive(&mut nt_handler);
     crate::reply_tail_step_census::end(crate::reply_tail_step_census::Step::ThreadAlert, step, ());
-    if nt_handler.io_completion_park_port >= 0 {
-        sc.park_io_completion_port = nt_handler.io_completion_park_port;
-        sc.park_io_completion_key_out = nt_handler.io_completion_key_out;
-        sc.park_io_completion_apc_out = nt_handler.io_completion_apc_out;
-        sc.park_io_completion_iosb_out = nt_handler.io_completion_iosb_out;
-        sc.park_io_completion_deadline = nt_handler.io_completion_timeout.deadline();
-    }
+    sc.park_io_completion = nt_handler.io_completion_park;
     let step = crate::reply_tail_step_census::begin();
     let _ = crate::reply_tail_step_census::end(
         crate::reply_tail_step_census::Step::IoCompletionDeliver, step,

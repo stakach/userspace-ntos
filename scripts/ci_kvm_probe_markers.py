@@ -17,7 +17,7 @@ TIMER_WORKER_PASS = b"[executor-timer-worker] PASS slot=2 supervisor=2"
 DELAY_PARKED = re.compile(rb"\[delay-route\] parked pi=[0-9]+ tid=[0-9]+ n=[0-9]+")
 DELAY_SETTLED = re.compile(
     rb"\[delay-route\] pi=[0-9]+ pid=[0-9]+ tid=[0-9]+ badge=[0-9]+ seq=[0-9]+ "
-    rb"status=0x0 latency_100ns=[0-9]+"
+    rb"status=0x00000000 latency_100ns=[0-9]+"
 )
 
 

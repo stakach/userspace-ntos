@@ -310,6 +310,12 @@ pub(crate) mod image_section_create;
 #[path = "exec_image_process_create.rs"]
 pub(crate) mod image_process_create;
 
+#[path = "exec_uuid.rs"]
+mod uuid;
+#[path = "exec_remove_io_completion.rs"]
+mod remove_io_completion;
+#[path = "exec_object_compare_timer_resolution.rs"]
+mod object_compare_timer_resolution;
 #[path = "exec_duplicate_object.rs"]
 mod duplicate_object;
 pub(crate) use duplicate_object::print_duplicate_widened_census;
@@ -4472,13 +4478,9 @@ impl ExecNtHandler {
         write_field!(keyed_release_wait_timeout, PendingWaitTimeout::none());
         write_field!(delay_requested, false);
         write_field!(delay_interval_100ns, 0);
-        write_field!(delay_alertable, false);
+        write_field!(delay_continuation, None);
         write_field!(thread_alert_wait, None);
-        write_field!(io_completion_park_port, -1);
-        write_field!(io_completion_key_out, 0);
-        write_field!(io_completion_apc_out, 0);
-        write_field!(io_completion_iosb_out, 0);
-        write_field!(io_completion_timeout, PendingWaitTimeout::none());
+        write_field!(io_completion_park, None);
         write_field!(io_signal_event, -1);
         write_field!(pending_file_io_transfer, None);
         write_field!(pending_basic_prepared_transfer, None);
@@ -8977,6 +8979,22 @@ impl ExecNtHandler {
             .executable_by_badge(badge)
             .map(|runtime| runtime.tcb)
             .filter(|&tcb| tcb > 1)
+    }
+
+    /// Where the current syscall resumes once a user APC routine returns.
+    pub(crate) fn current_user_apc_continuation(
+        &self,
+    ) -> nt_thread_start::amd64_context::UserApcContinuation {
+        use nt_thread_start::amd64_context::UserApcContinuation;
+        if self.current_native_call_transport {
+            UserApcContinuation::NativeCall
+        } else {
+            UserApcContinuation::Fault {
+                resume_ip: self.current_resume_ip,
+                resume_sp: self.current_sp,
+                resume_flags: self.current_flags,
+            }
+        }
     }
 
     pub(crate) unsafe fn try_deliver_current_user_apc(
@@ -21712,9 +21730,7 @@ impl ExecNtHandler {
                                 && entry.payload == u64::from(section)
                                 && !entry.permanent
                         }) {
-                            self.obj_ns[index].unlink();
-                            self.image_sections.withdraw_permanent(image)
-                                .expect("unlinked image Section releases its name reference");
+                            self.unlink_image_section_name(index, image);
                         }
                     } else {
                         self.data_section_last_handle_closed(section as usize);
@@ -34318,6 +34334,9 @@ impl ExecNtHandler {
             },
             NativeService::NtTerminateJobObject => self.nt_terminate_job_object(args),
             NativeService::NtDuplicateObject => self.nt_duplicate_object(args, ctx.previous_mode),
+            NativeService::NtCompareObjects => self.nt_compare_objects(args, ctx.previous_mode),
+            NativeService::NtSetTimerResolution => self.nt_set_timer_resolution(args),
+            NativeService::NtQueryTimerResolution => self.nt_query_timer_resolution(args),
             // One executive-lifetime table is shared across every hosted process. Add increments a
             // duplicate's reference count, Find does not, and Delete decrements/frees at zero.
             NativeService::NtAddAtom | NativeService::NtFindAtom => unsafe {
@@ -39063,15 +39082,8 @@ impl ExecNtHandler {
                     nt_process::STATUS_INVALID_HANDLE
                 }
             }
-            NativeService::NtSetUuidSeed => {
-                const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-                let seed = args.first().copied().unwrap_or(0);
-                if seed == 0 {
-                    STATUS_ACCESS_VIOLATION
-                } else {
-                    unsafe { self.capture_user::<6>(seed) }.map_or_else(|status| status, |_| 0)
-                }
-            }
+            NativeService::NtAllocateUuids => unsafe { self.nt_allocate_uuids(args) },
+            NativeService::NtSetUuidSeed => unsafe { self.nt_set_uuid_seed(args) },
             NativeService::NtGetPlugPlayEvent => unsafe { self.nt_get_plug_play_event(args) },
             NativeService::NtSetThreadExecutionState => unsafe {
                 let requested_flags = args[0] as u32;
@@ -39602,7 +39614,8 @@ impl ExecNtHandler {
                 } => {
                     self.delay_requested = true;
                     self.delay_interval_100ns = interval_100ns;
-                    self.delay_alertable = alertable;
+                    self.delay_continuation =
+                        alertable.then(|| self.current_user_apc_continuation());
                     0
                 }
             },
@@ -40926,206 +40939,9 @@ impl ExecNtHandler {
                 );
                 status
             }
-            NativeService::NtRemoveIoCompletion => unsafe {
-                const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-                const IO_COMPLETION_MODIFY_STATE: u32 = 0x2;
-                let object_id = match self.io_completion_id_for(args[0], IO_COMPLETION_MODIFY_STATE)
-                {
-                    Ok(id) => id,
-                    Err(status) => {
-                        trace_io_completion(
-                            self.pi,
-                            b"remove-resolve-failed",
-                            args[0],
-                            None,
-                            status,
-                            None,
-                            0,
-                            args[1],
-                            args[2],
-                            args[3],
-                        );
-                        return status;
-                    }
-                };
-                if !self.probe_user_output(args[1], 8)
-                    || !self.probe_user_output(args[2], 8)
-                    || !self.probe_user_output(args[3], 16)
-                {
-                    trace_io_completion(
-                        self.pi,
-                        b"remove-probe-failed",
-                        args[0],
-                        Some(object_id),
-                        STATUS_ACCESS_VIOLATION,
-                        self.io_completion_ports.depth(object_id).ok(),
-                        0,
-                        args[1],
-                        args[2],
-                        args[3],
-                    );
-                    return STATUS_ACCESS_VIOLATION;
-                }
-                let timeout_interval = if args[4] == 0 {
-                    None
-                } else {
-                    match self.capture_user_u64(args[4]) {
-                        Ok(timeout) => Some(timeout as i64),
-                        Err(status) => {
-                            trace_io_completion(
-                                self.pi,
-                                b"remove-timeout-probe-failed",
-                                args[0],
-                                Some(object_id),
-                                status,
-                                self.io_completion_ports.depth(object_id).ok(),
-                                0,
-                                args[1],
-                                args[2],
-                                args[3],
-                            );
-                            return status;
-                        }
-                    }
-                };
-                let mode = if timeout_interval == Some(0) {
-                    nt_io_completion::RemoveMode::Poll
-                } else {
-                    nt_io_completion::RemoveMode::Wait
-                };
-                // A cancelled waiter can return its selected packet while the bounded port
-                // queue is full. It precedes newer queued packets and carries its own port ref.
-                let returned = unsafe {
-                    (&*core::ptr::addr_of!(IO_COMPLETION_WAITERS))
-                        .requeue_for_port(object_id)
-                };
-                let removed = if let Some((waiter, packet)) = returned {
-                    let settled = unsafe {
-                        (&mut *core::ptr::addr_of_mut!(IO_COMPLETION_WAITERS))
-                            .finish_exact(waiter, true)
-                    };
-                    if settled.is_none() { return nt_io_completion::STATUS_INVALID_HANDLE; }
-                    self.release_io_completion_reference(waiter.port_id);
-                    Ok(nt_io_completion::RemoveResult::Packet(packet))
-                } else {
-                    self.io_completion_ports.remove(object_id, mode)
-                };
-                match removed {
-                    Ok(nt_io_completion::RemoveResult::Packet(packet)) => {
-                        let copied = self
-                            .xas_try_write_buf(args[2], &packet.apc_context.to_le_bytes())
-                            && self.xas_try_write_buf(args[1], &packet.key_context.to_le_bytes())
-                            && self.xas_try_write_buf(args[3], &packet.status.to_le_bytes())
-                            && self
-                                .xas_try_write_buf(args[3] + 8, &packet.information.to_le_bytes());
-                        if copied {
-                            trace_io_completion(
-                                self.pi,
-                                b"remove-packet",
-                                args[0],
-                                Some(object_id),
-                                nt_io_completion::STATUS_SUCCESS,
-                                self.io_completion_ports.depth(object_id).ok(),
-                                timeout_interval.unwrap_or(0),
-                                packet.key_context,
-                                packet.apc_context,
-                                args[3],
-                            );
-                            nt_io_completion::STATUS_SUCCESS
-                        } else {
-                            trace_io_completion(
-                                self.pi,
-                                b"remove-packet-copy-failed",
-                                args[0],
-                                Some(object_id),
-                                STATUS_ACCESS_VIOLATION,
-                                self.io_completion_ports.depth(object_id).ok(),
-                                timeout_interval.unwrap_or(0),
-                                packet.key_context,
-                                packet.apc_context,
-                                args[3],
-                            );
-                            STATUS_ACCESS_VIOLATION
-                        }
-                    }
-                    Ok(nt_io_completion::RemoveResult::Empty(status)) => {
-                        if status != nt_io_completion::STATUS_PENDING {
-                            trace_io_completion(
-                                self.pi,
-                                b"remove-empty",
-                                args[0],
-                                Some(object_id),
-                                status,
-                                self.io_completion_ports.depth(object_id).ok(),
-                                timeout_interval.unwrap_or(0),
-                                args[1],
-                                args[2],
-                                args[3],
-                            );
-                            return status;
-                        }
-                        let timeout = match timeout_interval {
-                            None => PendingWaitTimeout::none(),
-                            Some(interval) => {
-                                let timeout = PendingWaitTimeout::from_interval(interval);
-                                if timeout.is_due_now() == Some(true) {
-                                    trace_io_completion(
-                                        self.pi,
-                                        b"remove-timeout-immediate",
-                                        args[0],
-                                        Some(object_id),
-                                        nt_io_completion::STATUS_TIMEOUT,
-                                        self.io_completion_ports.depth(object_id).ok(),
-                                        interval,
-                                        args[1],
-                                        args[2],
-                                        args[3],
-                                    );
-                                    return nt_io_completion::STATUS_TIMEOUT;
-                                }
-                                timeout
-                            }
-                        };
-                        self.io_completion_park_port = object_id as i64;
-                        self.io_completion_key_out = args[1];
-                        self.io_completion_apc_out = args[2];
-                        self.io_completion_iosb_out = args[3];
-                        self.io_completion_timeout = timeout;
-                        if !NT_REMOVE_IO_COMPLETION_WAIT_TRACED.swap(true, Ordering::Relaxed) {
-                            print_str(b"[nt-remove-io-completion] pi=");
-                            print_u64(self.pi as u64);
-                            print_str(b" empty blocking wait -> reply-cap park armed\n");
-                        }
-                        trace_io_completion(
-                            self.pi,
-                            b"remove-pending",
-                            args[0],
-                            Some(object_id),
-                            nt_io_completion::STATUS_PENDING,
-                            self.io_completion_ports.depth(object_id).ok(),
-                            timeout_interval.unwrap_or(0),
-                            args[1],
-                            args[2],
-                            args[3],
-                        );
-                        nt_io_completion::STATUS_PENDING
-                    }
-                    Err(status) => {
-                        trace_io_completion(
-                            self.pi,
-                            b"remove-error",
-                            args[0],
-                            Some(object_id),
-                            status,
-                            self.io_completion_ports.depth(object_id).ok(),
-                            timeout_interval.unwrap_or(0),
-                            args[1],
-                            args[2],
-                            args[3],
-                        );
-                        status
-                    }
-                }
+            NativeService::NtRemoveIoCompletion => unsafe { self.nt_remove_io_completion(args) },
+            NativeService::NtRemoveIoCompletionEx => unsafe {
+                self.nt_remove_io_completion_ex(args)
             },
             NativeService::NtQueryIoCompletion => unsafe {
                 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
@@ -42949,24 +42765,13 @@ impl ExecNtHandler {
                             let mut image_object_attributes = 0;
                             let named = if let Some(captured) = image_attributes.as_ref() {
                                 image_object_attributes = captured.attributes;
-                                if let Some(path) = captured.path() {
-                                    let (root_index, path) = match self.event_root_and_path(captured.root, path) {
-                                        Ok(resolved) => resolved,
-                                        Err(status) => return status,
-                                    };
-                                    let root_identity = self.obj_ns[root_index].identity;
-                                    let mut owned_path = Vec::new();
-                                    if owned_path.try_reserve_exact(path.len()).is_err() {
-                                        return nt_address_space::STATUS_INSUFFICIENT_RESOURCES;
-                                    }
-                                    owned_path.extend_from_slice(path);
-                                    Some(section_metadata_work::ImageObjectName {
-                                        root_index,
-                                        root_identity,
-                                        path: owned_path,
-                                    })
-                                } else {
-                                    None
+                                match self.admit_image_section_name(caller, captured) {
+                                    Ok(Some(named_sections::ImageSectionName::New(name))) => Some(name),
+                                    Ok(Some(named_sections::ImageSectionName::Existing(index))) =>
+                                        return self.open_existing_section(
+                                            caller, index, captured, desired_access, out),
+                                    Ok(None) => None,
+                                    Err(status) => return status,
                                 }
                             } else {
                                 None

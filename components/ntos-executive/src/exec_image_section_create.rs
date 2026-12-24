@@ -1,5 +1,6 @@
 //! Native image Section admission from an exact, retained routed FILE_OBJECT.
 
+use super::named_objects::NewObjectName;
 use super::*;
 use crate::native_image_sections::{
     NativeImageContents, NativeImageError, NativeImageReservation, NativeImageSectionId,
@@ -67,14 +68,8 @@ impl ReservedNativeImageSection {
 
     pub(crate) fn abort(&mut self, handler: &mut ExecNtHandler) {
         if let Some((index, identity)) = self.named {
-            let entry = &mut handler.obj_ns[index];
-            assert_eq!(entry.identity, identity);
-            assert_eq!(entry.payload, u64::from(self.id.section_id()));
-            entry.unlink();
-            handler
-                .image_sections
-                .withdraw_permanent(self.id)
-                .expect("unpublished image name pin");
+            assert_eq!(handler.obj_ns[index].identity, identity);
+            handler.unlink_image_section_name(index, self.id);
         }
         assert_eq!(
             self.publication.abort(&mut handler.pm),
@@ -124,6 +119,20 @@ fn validate_image_layout(pe: &nt_pe_loader::PeLayout, file_size: u64) -> Result<
 }
 
 impl ExecNtHandler {
+    /// Remove the name of an image Section with its descriptor and its reference to the image.
+    pub(super) fn unlink_image_section_name(&mut self, index: usize, image: NativeImageSectionId) {
+        let entry = &mut self.obj_ns[index];
+        assert_eq!(entry.payload, u64::from(image.section_id()));
+        let (identity, parent) = (entry.identity, entry.parent);
+        entry.unlink();
+        self.drop_named_object_security(identity);
+        self.image_sections.withdraw_permanent(image)
+            .expect("a named image Section holds its name reference");
+        if let Some(parent_identity) = self.obj_ns.get(parent).map(|entry| entry.identity) {
+            self.retire_directory_security_body(parent, parent_identity);
+        }
+    }
+
     /// Observe only the exact executable registration attached to this admitted File handle.
     pub(crate) fn capture_native_image_observation(
         &self,
@@ -281,13 +290,14 @@ impl ExecNtHandler {
             None
         };
         if let Some(ref name) = name {
-            let Some(root) = self.obj_ns.get(name.root_index) else {
+            // The Directory admitted this name before the file was read.
+            let Some(parent) = self.obj_ns.get(name.parent) else {
                 return Err(STATUS_INVALID_HANDLE);
             };
-            if root.identity != name.root_identity || root.kind != OBJ_KIND_DIRECTORY {
+            if parent.identity != name.parent_identity || parent.kind != OBJ_KIND_DIRECTORY {
                 return Err(STATUS_INVALID_HANDLE);
             }
-            if self.obj_resolve(&name.path, name.root_index).is_some() {
+            if self.obj_child(name.parent, &name.leaf).is_some() {
                 return Err(STATUS_OBJECT_NAME_COLLISION);
             }
         }
@@ -372,33 +382,36 @@ impl ExecNtHandler {
                     .expect("unbound image handle reservation");
                 return Err(map_image_error(error));
             }
-            let Some(index) = self.obj_create(
-                &name.path,
-                name.root_index,
-                OBJ_KIND_SECTION,
-                &[],
-                permanent,
-            ) else {
-                self.image_sections
-                    .withdraw_permanent(id)
-                    .expect("failed image name publication");
-                self.image_sections
-                    .close_handle_group(id)
-                    .expect("failed image name publication");
-                publication
-                    .abort(&mut self.pm)
-                    .expect("unbound image handle reservation");
-                return Err(STATUS_INSUFFICIENT_RESOURCES);
+            let place = NewObjectName {
+                parent: name.parent,
+                leaf: &name.leaf,
+                parent_descriptor: Vec::new(),
+            };
+            let index = match self.publish_named_object(
+                &place, OBJ_KIND_SECTION, permanent, name.descriptor,
+            ) {
+                Ok(index) => index,
+                Err(status) => {
+                    self.image_sections
+                        .withdraw_permanent(id)
+                        .expect("failed image name publication");
+                    self.image_sections
+                        .close_handle_group(id)
+                        .expect("failed image name publication");
+                    publication
+                        .abort(&mut self.pm)
+                        .expect("unbound image handle reservation");
+                    return Err(status);
+                }
             };
             self.obj_ns[index].payload = u64::from(id.section_id());
             named = Some((index, self.obj_ns[index].identity));
         }
-        if let Err(status) = publication.bind(&mut self.pm, id.section_id(), desired_access) {
+        // ObInsertObject grants the creator its request without a check.
+        let access = nt_security::NamedObjectType::Section.creator_access(desired_access);
+        if let Err(status) = publication.bind(&mut self.pm, id.section_id(), access) {
             if let Some((index, _)) = named {
-                self.obj_ns[index].unlink();
-                self.image_sections
-                    .withdraw_permanent(id)
-                    .expect("failed image handle binding");
+                self.unlink_image_section_name(index, id);
             }
             self.image_sections
                 .close_handle_group(id)
