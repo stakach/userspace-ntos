@@ -8,6 +8,7 @@ use super::file_map_failure::FileMapFailureStage;
 
 const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xc000_0034;
 const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xc000_003a;
+const NT_DRIVE_PREFIX: &[u16] = &[b'\\' as u16, b'?' as u16, b'?' as u16, b'\\' as u16];
 
 fn leaf(name: &[u8]) -> &[u8] {
     let start = name
@@ -109,17 +110,14 @@ pub fn build_candidate(name: &[u8], candidate: Candidate, plan: &SearchPlan) -> 
     if name.is_empty() {
         return None;
     }
-    let prefix: Vec<u16> = if name.first() == Some(&b'\\') {
-        Vec::new()
+    let prefix: &[u16] = if name.first() == Some(&b'\\') {
+        &[]
     } else if name.get(1) == Some(&b':') {
-        b"\\??\\".iter().map(|&byte| u16::from(byte)).collect()
+        NT_DRIVE_PREFIX
     } else {
-        plan.directories()
-            .get(candidate.directory)?
-            .nt_prefix()
-            .to_vec()
+        plan.directories().get(candidate.directory)?.nt_prefix()
     };
-    Some(compose(&prefix, name, candidate))
+    Some(compose(prefix, name, candidate))
 }
 
 /// How one candidate open ended.

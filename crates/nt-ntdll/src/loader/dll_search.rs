@@ -8,7 +8,7 @@
 //! `\SystemRoot` object names the loader has always opened, so a system DLL resolves to the same
 //! file whichever spelling of its directory a caller's path used.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 use crate::rtl::full_path::full_path_name;
 use crate::rtl::path::{determine_dos_path_name_type, dos_path_name_to_nt_path_name, DosPathType};
@@ -325,10 +325,10 @@ impl SearchDirectory {
     }
 }
 
-/// The ordered directories a load searches.
+/// The ordered directories a load searches. Nested loads can retain the same immutable plan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchPlan {
-    directories: Vec<SearchDirectory>,
+    directories: Arc<[SearchDirectory]>,
 }
 
 impl SearchPlan {
@@ -344,7 +344,7 @@ impl SearchPlan {
             ),
             (system_directory(system_root, b""), b"\\SystemRoot\\"),
         ];
-        let mut plan = Self::default();
+        let mut directories: Vec<SearchDirectory> = Vec::new();
         for entry in path
             .split(|&unit| unit == SEPARATOR)
             .filter(|entry| !entry.is_empty())
@@ -376,25 +376,26 @@ impl SearchPlan {
                     SearchDirectory { nt, dos }
                 }
             };
-            if !plan
-                .directories
+            if !directories
                 .iter()
                 .any(|known| eq_ignore_ascii_case(&known.nt, &directory.nt))
             {
-                plan.directories.push(directory);
+                directories.push(directory);
             }
         }
-        plan
+        Self {
+            directories: directories.into(),
+        }
     }
 
     /// System32 alone: where a name redirected to a System32 image (an API-set host or a
     /// side-by-side System32 redirection) is opened, whatever the load's search path.
     pub fn system32() -> Self {
         Self {
-            directories: alloc::vec![SearchDirectory {
+            directories: Arc::from([SearchDirectory {
                 nt: SYSTEM32_NT.iter().map(|&byte| u16::from(byte)).collect(),
                 dos: Vec::new(),
-            }],
+            }]),
         }
     }
 
