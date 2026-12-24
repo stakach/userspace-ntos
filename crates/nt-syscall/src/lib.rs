@@ -320,6 +320,12 @@ pub enum NativeService {
     NtAllocateLocallyUniqueId,
     /// Cancel the calling process's requests on one File, from any thread, without waiting.
     NtCancelIoFileEx,
+    /// Report whether two handles name the same object.
+    NtCompareObjects,
+    /// Record or clear the calling process's timer-resolution request.
+    NtSetTimerResolution,
+    /// Read the clock's coarsest, finest and current intervals.
+    NtQueryTimerResolution,
     /// Query Power Manager state (`SystemPowerCapabilities`, `SystemBatteryState`).
     NtPowerInformation,
     /// Post a change-notification request on an open registry key.
@@ -544,6 +550,9 @@ impl NativeService {
             NtSetDefaultHardErrorPort => "NtSetDefaultHardErrorPort",
             NtAllocateLocallyUniqueId => "NtAllocateLocallyUniqueId",
             NtCancelIoFileEx => "NtCancelIoFileEx",
+            NtCompareObjects => "NtCompareObjects",
+            NtSetTimerResolution => "NtSetTimerResolution",
+            NtQueryTimerResolution => "NtQueryTimerResolution",
             NtPowerInformation => "NtPowerInformation",
             NtNotifyChangeKey => "NtNotifyChangeKey",
             NtNotifyChangeMultipleKeys => "NtNotifyChangeMultipleKeys",
@@ -771,6 +780,9 @@ impl NativeService {
         NativeService::NtGetCurrentProcessorNumber,
         NativeService::NtGetCurrentProcessorNumberEx,
         NativeService::NtCancelIoFileEx,
+        NativeService::NtCompareObjects,
+        NativeService::NtSetTimerResolution,
+        NativeService::NtQueryTimerResolution,
         NativeService::NtPowerInformation,
         NativeService::NtNotifyChangeKey,
         NativeService::NtNotifyChangeMultipleKeys,
