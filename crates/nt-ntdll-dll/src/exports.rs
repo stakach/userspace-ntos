@@ -28,6 +28,7 @@ pub(crate) use alloc::vec::Vec;
 use core::ffi::{c_void, VaList};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use crate::process_lock::ProcessLock;
 use nt_ntdll::rtl;
 use nt_ntdll_layout::{ListEntry, Peb, RtlRelativeNameU, RtlpCurDirRef, Teb, UnicodeString};
 
@@ -95,11 +96,10 @@ static RTL_START_POOL_THREAD: AtomicU64 = AtomicU64::new(0);
 static RTL_EXIT_POOL_THREAD: AtomicU64 = AtomicU64::new(0);
 static LDR_LOADER_LOCK_ACQUISITION_COUNT: AtomicU32 = AtomicU32::new(0);
 static LDR_TOP_LEVEL_CALLOUT_TEB: AtomicU64 = AtomicU64::new(0);
-static ETW_PROVIDER_LOCK: AtomicU32 = AtomicU32::new(0);
 static ETW_ACTIVITY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 const ETW_PROVIDER_CAP: usize = 64;
-static mut ETW_PROVIDER_REGISTRY: nt_ntdll::etw::ProviderRegistry<ETW_PROVIDER_CAP> =
-    nt_ntdll::etw::ProviderRegistry::new();
+static ETW_PROVIDERS: ProcessLock<nt_ntdll::etw::ProviderRegistry<ETW_PROVIDER_CAP>> =
+    ProcessLock::new(nt_ntdll::etw::ProviderRegistry::new());
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn rtl_start_pool_thread_hook() -> u64 {
@@ -24417,27 +24417,8 @@ pub unsafe extern "system" fn rtl_query_tag_heap(
 // their compatibility stubs. All return Win32 error codes (ULONG, 0 = success), not NTSTATUS.
 // =================================================================================================
 
-struct EtwProviderGuard;
-
-impl Drop for EtwProviderGuard {
-    fn drop(&mut self) {
-        ETW_PROVIDER_LOCK.store(0, Ordering::Release);
-    }
-}
-
-fn etw_provider_guard() -> EtwProviderGuard {
-    while ETW_PROVIDER_LOCK
-        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    EtwProviderGuard
-}
-
 pub(crate) fn etw_provider_registered(handle: u64) -> bool {
-    let _guard = etw_provider_guard();
-    unsafe { (&*core::ptr::addr_of!(ETW_PROVIDER_REGISTRY)).contains(handle) }
+    ETW_PROVIDERS.lock().contains(handle)
 }
 
 fn etw_validate_write(
@@ -24524,12 +24505,7 @@ pub unsafe extern "system" fn etw_event_register(
         return nt_ntdll::etw::ERROR_INVALID_PARAMETER;
     }
     let provider = unsafe { core::ptr::read_unaligned(provider_id) };
-    let _guard = etw_provider_guard();
-    match unsafe { &mut *core::ptr::addr_of_mut!(ETW_PROVIDER_REGISTRY) }.register(
-        provider,
-        enable_callback as usize,
-        callback_context as usize,
-    ) {
+    match etw_register_provider(provider, enable_callback as usize, callback_context as usize) {
         Ok(handle) => {
             unsafe { core::ptr::write_unaligned(registration_handle, handle) };
             nt_ntdll::etw::ERROR_SUCCESS
@@ -24542,8 +24518,7 @@ pub unsafe extern "system" fn etw_event_register(
 /// `registration_handle` was returned by `EtwEventRegister`.
 #[export_name = "EtwEventUnregister"]
 pub unsafe extern "system" fn etw_event_unregister(registration_handle: u64) -> u32 {
-    let _guard = etw_provider_guard();
-    unsafe { &mut *core::ptr::addr_of_mut!(ETW_PROVIDER_REGISTRY) }.unregister(registration_handle)
+    etw_unregister_provider(registration_handle)
 }
 
 #[export_name = "EtwEventEnabled"]
@@ -31207,12 +31182,10 @@ pub(crate) fn etw_register_provider(
     callback: usize,
     context: usize,
 ) -> Result<u64, u32> {
-    let _guard = etw_provider_guard();
-    unsafe { &mut *core::ptr::addr_of_mut!(ETW_PROVIDER_REGISTRY) }.register(provider, callback, context)
+    ETW_PROVIDERS.lock().register(provider, callback, context)
 }
 
 /// Remove a provider registration.
 pub(crate) fn etw_unregister_provider(handle: u64) -> u32 {
-    let _guard = etw_provider_guard();
-    unsafe { &mut *core::ptr::addr_of_mut!(ETW_PROVIDER_REGISTRY) }.unregister(handle)
+    ETW_PROVIDERS.lock().unregister(handle)
 }

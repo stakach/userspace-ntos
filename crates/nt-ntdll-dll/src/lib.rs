@@ -140,6 +140,9 @@ pub mod locale_exports;
 /// UTF-16 normalization and IDN ABI entries used by the released kernelbase.
 pub mod unicode_normalization;
 
+/// The lock for ntdll's own process-wide state.
+mod process_lock;
+
 /// Process-local address waits backed by native thread-alert syscalls.
 pub mod barrier;
 pub mod wait_address;
