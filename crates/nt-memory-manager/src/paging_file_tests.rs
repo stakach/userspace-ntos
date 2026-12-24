@@ -83,8 +83,7 @@ fn there_are_at_most_sixteen_files_and_no_duplicates() {
     let mut files = one(MIB, MIB);
     assert_eq!(files.add(7, sizes), Err(STATUS_INVALID_PARAMETER));
     files.add(8, sizes).unwrap();
-    let used: Vec<_> = core::iter::from_fn(|| files.allocate())
-        .filter_map(|slot| files.file(slot))
-        .collect();
+    let slots: Vec<_> = core::iter::from_fn(|| files.allocate()).collect();
+    let used: Vec<_> = slots.iter().filter_map(|slot| files.file(*slot)).collect();
     assert_eq!(used.iter().filter(|file| **file == 8).count(), 255);
 }
