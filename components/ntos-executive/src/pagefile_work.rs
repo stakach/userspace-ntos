@@ -206,7 +206,7 @@ pub(crate) fn next_deadline() -> Option<u64> {
             || (&*core::ptr::addr_of!(WAITERS)).iter().any(Option::is_some)
             || (&*core::ptr::addr_of!(GROWTH)).is_some()
             || (!(&*core::ptr::addr_of!(FILES)).is_empty()
-                && (MODIFIED.load(Ordering::Acquire) || crate::low_memory::is_low()))
+                && MODIFIED.load(Ordering::Acquire))
     };
     (ACTIVE.load(Ordering::Acquire) || outstanding).then(|| {
         if COMPLETED.load(Ordering::Acquire) {
@@ -469,22 +469,6 @@ unsafe fn start_growth() {
 /// Pages all paging files hold together.
 pub(crate) unsafe fn total_pages() -> u64 {
     store().files().usage().map(|usage| u64::from(usage.size)).sum()
-}
-
-/// Whether another page can go to a paging file, now or after a file has grown.
-pub(crate) unsafe fn has_room() -> bool {
-    let files = store().files();
-    files.free_pages() != 0 || files.growth().is_some()
-}
-
-/// Whether pages are on their way to a paging file.
-pub(crate) unsafe fn is_writing() -> bool {
-    writes_in_progress() != 0 || store().modified_pages() != 0
-}
-
-/// Return the frame of the oldest written page to the free frames.
-pub(crate) unsafe fn reuse_standby() -> Result<bool, u32> {
-    store().reuse_standby_with(|frame| release_frame(frame))
 }
 
 unsafe fn writes_in_progress() -> usize {
@@ -787,7 +771,6 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     // A waiter starts its read, and a read that completes inline is answered in the same turn.
     drive_waiters(handler);
     drive_growth();
-    crate::low_memory::balance(handler);
     write_pages(handler);
     drive_transfers(handler);
     drive_waiters(handler);
