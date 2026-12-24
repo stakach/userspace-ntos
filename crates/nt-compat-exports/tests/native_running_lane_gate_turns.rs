@@ -383,6 +383,9 @@ mod ipc_message {
 mod nested_restore_owner {
     pub fn trace_running_lane_owner(_: &crate::RunningSnapshot) {}
 }
+mod root_maintenance_owner {
+    pub fn trace_running_lane_owner(_: &crate::RunningSnapshot) {}
+}
 mod component_resume {
     use crate::{state, ExecNtHandler, MaintenanceWitness, RunningSnapshot, CLOCK};
 
