@@ -128,6 +128,16 @@ impl<C: Copy, K: Copy, P: Copy> ReceiveChildPageIn<C, K, P> {
         self.advance(Phase::Mapped, Phase::ReplyEntered)
     }
 
+    /// The child's Call ended without a Reply.
+    pub fn end_call(&mut self) -> Result<(), ReceiveChildPageInError> {
+        Err(ReceiveChildPageInError::WrongPhase)
+    }
+
+    /// The mapping changed under the page-in.
+    pub fn enter_restart(&mut self) -> Result<(), ReceiveChildPageInError> {
+        Err(ReceiveChildPageInError::WrongPhase)
+    }
+
     /// A failed, cancelled or uncertain page-in. The first status is retained.
     pub fn retain(&mut self, status: u32) {
         if self.retained_status().is_none() {
