@@ -38108,12 +38108,12 @@ impl ExecNtHandler {
                         };
                         let observed = self.obj_resolve(path, root)
                             .map(|index| (self.obj_ns[index].kind, self.obj_ns[index].identity));
-                        let disposition = match nt_user_host::keyed_event::admit_named_create(
+                        let disposition = match nt_user_host::named_object_admission::admit_named_create(
                             observed, OBJ_KIND_KEYED_EVENT, captured.attributes) {
                             Ok(disposition) => disposition,
                             Err(status) => return status,
                         };
-                        if let nt_user_host::keyed_event::NamedKeyedEventAdmission::Open(identity) = disposition {
+                        if let nt_user_host::named_object_admission::NamedObjectAdmission::Open(identity) = disposition {
                             let Some(index) = self.keyed_event_index_for_identity(identity) else {
                                 return nt_process::STATUS_INVALID_HANDLE;
                             };
@@ -38208,7 +38208,7 @@ impl ExecNtHandler {
                 };
                 let observed = self.obj_resolve(path, root)
                     .map(|index| (self.obj_ns[index].kind, self.obj_ns[index].identity));
-                let identity = match nt_user_host::keyed_event::admit_named_open(observed, OBJ_KIND_KEYED_EVENT) {
+                let identity = match nt_user_host::named_object_admission::admit_named_open(observed, OBJ_KIND_KEYED_EVENT) {
                     Ok(identity) => identity,
                     Err(status) => return status,
                 };

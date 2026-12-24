@@ -1,9 +1,12 @@
 //! RED contract for keyed-event rendezvous before native handle integration.
 //! An admitted operation carries the exact object and process lifetime, not a raw Key alone.
 
+use nt_user_host::named_object_admission::{
+    admit_named_create, admit_named_open, NamedObjectAdmission,
+};
 use nt_user_host::keyed_event::{
-    admit_default_object, admit_named_create, admit_named_open, DEFAULT_KEYED_EVENT_PATH,
-    KeyedEventAdmissionError, KeyedEventRendezvous, KeyedEventSide, NamedKeyedEventAdmission,
+    admit_default_object, DEFAULT_KEYED_EVENT_PATH,
+    KeyedEventAdmissionError, KeyedEventRendezvous, KeyedEventSide,
 };
 use nt_user_host::process_identity::{ProcessGeneration, ProcessIdentity};
 
@@ -25,11 +28,11 @@ fn admit(
 #[test]
 fn named_admission_distinguishes_creation_openif_collision_and_wrong_type() {
     const KIND: u8 = 11;
-    assert_eq!(admit_named_create(None, KIND, 0), Ok(NamedKeyedEventAdmission::Create));
+    assert_eq!(admit_named_create(None, KIND, 0), Ok(NamedObjectAdmission::Create));
     assert_eq!(admit_named_create(Some((KIND, 51)), KIND, 0), Err(0xC000_0035));
     assert_eq!(admit_named_create(Some((2, 51)), KIND, 0x80), Err(0xC000_0024));
     assert_eq!(admit_named_create(Some((KIND, 51)), KIND, 0x80),
-        Ok(NamedKeyedEventAdmission::Open(51)));
+        Ok(NamedObjectAdmission::Open(51)));
     assert_eq!(admit_named_open(None, KIND), Err(0xC000_0034));
     assert_eq!(admit_named_open(Some((2, 51)), KIND), Err(0xC000_0024));
     assert_eq!(admit_named_open(Some((KIND, 51)), KIND), Ok(51));

@@ -73,6 +73,7 @@ mod ntdll;
 mod profile;
 pub mod process_identity;
 pub mod keyed_event;
+pub mod named_object_admission;
 pub mod keyed_wait;
 pub mod entered_spawn_abort;
 pub mod initial_creation_progress;
