@@ -27244,7 +27244,7 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtSetEaFile, 227),
             (NativeService::NtQueryQuotaInformationFile, 174),
             (NativeService::NtSetQuotaInformationFile, 245),
-            (NativeService::NtFlushBuffersFile, 81),
+            (NativeService::NtFlushBuffersFile, SSN_NT_FLUSH_BUFFERS_FILE as u32),
             (
                 NativeService::NtCreateNamedPipeFile,
                 SSN_NT_CREATE_NAMED_PIPE_FILE as u32,
@@ -27443,6 +27443,8 @@ fn build_nt_table() -> NativeServiceTable {
                 SSN_NT_MAKE_PERMANENT_OBJECT as u32,
             ),
             (NativeService::NtFlushVirtualMemory, SSN_NT_FLUSH_VM as u32),
+            (NativeService::NtExtendSection, SSN_NT_EXTEND_SECTION as u32),
+            (NativeService::NtCreatePagingFile, SSN_NT_CREATE_PAGING_FILE as u32),
             (NativeService::NtFreeVirtualMemory, SSN_NT_FREE_VM as u32),
             (NativeService::NtLockVirtualMemory, SSN_NT_LOCK_VM as u32),
             (

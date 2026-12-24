@@ -17062,21 +17062,6 @@ impl ExecNtHandler {
         Ok(())
     }
 
-    /// Take up to `count` old pages from a process because memory is low. `Ok(false)` when its
-    /// working set is already at its minimum.
-    pub(crate) unsafe fn trim_process_working_set(
-        &mut self,
-        pi: usize,
-        count: u64,
-    ) -> Result<bool, u32> {
-        let process = self.capture_process_identity(pi).ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
-        let pages = process_working_set_resident_pages(pi, process)?;
-        let victims = (&*core::ptr::addr_of!(PROCESS_WORKING_SETS))
-            .prepare_trim(pi as u64, count, &pages)?;
-        self.pageout_working_set_victims(pi, &victims)?;
-        Ok(!victims.is_empty())
-    }
-
     pub(crate) unsafe fn pageout_owned_working_set_page(
         &mut self,
         pi: usize,
@@ -38510,6 +38495,10 @@ impl ExecNtHandler {
             },
             NativeService::NtFreeVirtualMemory => unsafe { self.nt_free_virtual_memory(args) },
             NativeService::NtFlushVirtualMemory => unsafe { self.nt_flush_virtual_memory(args) },
+            // The native ingress answers or parks these before table dispatch.
+            NativeService::NtExtendSection | NativeService::NtCreatePagingFile => {
+                nt_status::NtStatus::DEVICE_BUSY.raw() as u32
+            }
             NativeService::NtLockVirtualMemory => unsafe {
                 self.nt_lock_virtual_memory_with_user_memory(
                     args,

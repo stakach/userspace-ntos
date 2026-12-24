@@ -46,6 +46,7 @@ impl Family {
                 | NativeService::NtCreateSection | NativeService::NtOpenSection
                 | NativeService::NtMapViewOfSection | NativeService::NtUnmapViewOfSection
                 | NativeService::NtQuerySection | NativeService::NtFlushVirtualMemory
+                | NativeService::NtExtendSection | NativeService::NtCreatePagingFile
                 | NativeService::NtLockVirtualMemory | NativeService::NtUnlockVirtualMemory) => Self::Image,
             Some(NativeService::NtWaitForSingleObject | NativeService::NtWaitForMultipleObjects
                 | NativeService::NtDelayExecution | NativeService::NtRemoveIoCompletion
