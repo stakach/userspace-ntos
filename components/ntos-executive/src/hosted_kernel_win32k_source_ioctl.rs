@@ -3,6 +3,7 @@
 use super::*;
 use core::sync::atomic::{AtomicU64, AtomicUsize};
 use crate::spawn_hosts::shared_ingress::owner::runtime;
+use super::hosted_source_terminal_packet::RetainedTerminalPacket;
 use nt_io_manager::hosted_forward_target::HostedForwardTarget;
 use nt_io_manager::win32k_source_irp_ioctl_wire as wire;
 use nt_io_manager::source_terminal::{
@@ -15,6 +16,8 @@ use nt_io_manager::{WDM_X64_IO_STACK_LOCATION_SIZE, WDM_X64_IRP_SIZE};
 use nt_kernel_exec::{EventLeaseId, EventLeaseKind, EventObjectId, EventSignalMode};
 
 type Route = nt_component_suspension::peer_registry::PeerRoute;
+/// How a retained terminal packet decides that its next step can run.
+type PacketReady = unsafe fn(&RetainedTerminalPacket, bool) -> bool;
 pub(crate) type NestedIoctlKey = NestedSourceWorkKey<Route, nt_component_suspension::LaneDispatchIdentity>;
 pub(crate) type NestedIoctlSelection =
     NestedSourceSelection<Route, nt_component_suspension::LaneDispatchIdentity>;
@@ -61,7 +64,7 @@ pub(crate) unsafe fn selected_nested_terminal_dispatch_matches(
 pub(crate) unsafe fn selected_nested_terminal_ready(key: NestedIoctlKey) -> bool {
     (&*core::ptr::addr_of!(WORK)).iter().flatten()
         .any(|work| work.nested_terminal_key() == Some(key)
-            && work.ready_for_nested_step())
+            && work.ready_for_selected_step())
 }
 
 unsafe fn dispatch_selected_source_ioctl_terminal(
@@ -366,7 +369,7 @@ struct Work {
     monitor_source_acknowledged: bool,
     terminal_claimed: bool,
     terminal_published: bool,
-    terminal_packet: Option<super::hosted_source_terminal_packet::RetainedTerminalPacket>,
+    terminal_packet: Option<RetainedTerminalPacket>,
     terminal_traced: bool,
     terminal_acknowledged: bool,
     terminal_ack_receipt: Option<super::hosted_source_terminal_packet::ValidatedTerminalAck>,
@@ -1143,12 +1146,23 @@ impl Work {
         true
     }
 
-    unsafe fn terminal_step_ready(&self) -> bool {
+    unsafe fn terminal_step_ready(&self, packet_ready: PacketReady) -> bool {
         self.terminal_packet.as_ref().is_none_or(|packet|
-            packet.step_ready(self.discarding || self.terminal_acknowledged))
+            packet_ready(packet, self.discarding || self.terminal_acknowledged))
     }
 
+    /// Ready as generic nested work: win32k must admit the terminal as things stand.
     unsafe fn ready_for_nested_step(&self) -> bool {
+        self.ready_for_step(RetainedTerminalPacket::nested_step_ready)
+    }
+
+    /// Ready as the exact terminal its own parent selected. That parent sets its returning
+    /// frame aside before the terminal enters, so the frame is no refusal here.
+    unsafe fn ready_for_selected_step(&self) -> bool {
+        self.ready_for_step(RetainedTerminalPacket::step_ready)
+    }
+
+    unsafe fn ready_for_step(&self, packet_ready: PacketReady) -> bool {
         use nt_io_manager::retained_source_progress::RetainedSourceProgress as Progress;
         let progress = if self.indeterminate {
             Progress::Indeterminate
@@ -1159,7 +1173,7 @@ impl Work {
                 broker_stopped: runtime::retained_service_owner_stopped_at_broker(
                     self.route, self.dispatch, self.reply, self.token,
                 ) && self.event_barrier.is_none(),
-                source_lane_ready: self.terminal_step_ready(),
+                source_lane_ready: self.terminal_step_ready(packet_ready),
             }
         } else if !self.entered {
             Progress::AwaitingDispatch { provider_ready: target_dispatch_ready(self.target.device_id()) }
@@ -1177,7 +1191,7 @@ impl Work {
                 cancellation_pending: false,
             }
         } else if !self.origin_committed {
-            Progress::Terminal { source_lane_ready: self.terminal_step_ready() }
+            Progress::Terminal { source_lane_ready: self.terminal_step_ready(packet_ready) }
         } else {
             Progress::Retirement
         };
@@ -1358,9 +1372,9 @@ impl Work {
                 output_capacity: self.output_capacity, status, information, output,
             };
             if wire::encode_terminal_handoff(handoff, &mut packet).is_err() { return false; }
-            self.terminal_packet = Some(super::hosted_source_terminal_packet::RetainedTerminalPacket::new(packet));
+            self.terminal_packet = Some(RetainedTerminalPacket::new(packet));
         }
-        let terminal_ready = self.terminal_step_ready();
+        let terminal_ready = self.terminal_step_ready(RetainedTerminalPacket::step_ready);
         let nested_ready = self.ready_for_nested_step();
         let transport = self.terminal_packet.as_mut().expect("retained IOCTL terminal transport");
         let ready = if self.discarding { transport.publish() }
@@ -1961,7 +1975,7 @@ pub(crate) unsafe fn next_nested_terminal_selection(
             || work.pending || work.discarding || work.indeterminate
             || work.kernel_job_owner.is_some()
             || work.terminal.is_none() || work.terminal_acknowledged
-            || !work.ready_for_nested_step()
+            || !work.ready_for_selected_step()
         { return None; }
         work.nested_terminal_key().map(NestedSourceSelection::new)
     })
@@ -1984,7 +1998,7 @@ pub(crate) unsafe fn redrive_selected_nested_terminal(
         return (selection, NestedIoctlTerminalStep::Indeterminate);
     }
     if !(&*core::ptr::addr_of!(WORK))[index].as_ref()
-        .is_some_and(|work| work.kernel_job_owner.is_none() && work.ready_for_nested_step()) {
+        .is_some_and(|work| work.kernel_job_owner.is_none() && work.ready_for_selected_step()) {
         return (selection, NestedIoctlTerminalStep::PreEntryRetained);
     }
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {

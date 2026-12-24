@@ -25,7 +25,9 @@ impl<'ast> Visit<'ast> for Names {
         syn::visit::visit_expr_path(self, path);
     }
     fn visit_expr_method_call(&mut self, call: &'ast syn::ExprMethodCall) {
-        self.0.insert(call.method.to_string());
+        // The pure progress decision shares a method name with the workers and asks no gate.
+        let decision = matches!(&*call.receiver, syn::Expr::Path(path) if path.path.is_ident("progress"));
+        if !decision { self.0.insert(call.method.to_string()); }
         syn::visit::visit_expr_method_call(self, call);
     }
 }

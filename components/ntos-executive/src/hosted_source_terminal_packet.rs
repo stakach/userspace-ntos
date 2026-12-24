@@ -87,6 +87,11 @@ impl RetainedTerminalPacket {
         !self.needs_lane(finishing) || crate::win32k_glue::source_terminal_dispatch_ready()
     }
 
+    /// The same for a packet chosen as generic nested work, which win32k must admit as it is.
+    pub(super) unsafe fn nested_step_ready(&self, finishing: bool) -> bool {
+        !self.needs_lane(finishing) || crate::win32k_glue::nested_source_terminal_dispatch_ready()
+    }
+
     fn failed(&mut self, error: RootPoolError) -> bool {
         if matches!(error, RootPoolError::InvalidIdentity | RootPoolError::Indeterminate) {
             self.commit = Phase::Indeterminate;

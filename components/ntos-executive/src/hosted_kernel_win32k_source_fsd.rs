@@ -678,7 +678,7 @@ impl Work {
     }
     unsafe fn terminal_step_ready(&self) -> bool {
         self.terminal_packet.as_ref().is_none_or(|packet|
-            packet.step_ready(self.discarding || self.terminal_acknowledged))
+            packet.nested_step_ready(self.discarding || self.terminal_acknowledged))
     }
 
     unsafe fn ready_for_nested_step(&self) -> bool {
