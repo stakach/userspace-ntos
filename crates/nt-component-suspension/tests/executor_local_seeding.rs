@@ -284,7 +284,7 @@ fn root_only_work_stops_any_other_executor_before_its_effect() {
         "the witness precedes every drive effect"
     );
     let admission = start
-        .split_once("fn start_waits_for_add_device_turn()")
+        .split_once("fn start_waits_for_parked_turn()")
         .unwrap()
         .1;
     assert!(

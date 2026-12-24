@@ -219,7 +219,7 @@ fn parked_turn_fences_deadlines_and_settlement_are_pinned() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "native parked-turn regression:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 28 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 29 passed"), "every case ran:\n{stdout}");
 }
 
 const STUBS_DRIVER_START: &str = r#"
@@ -1356,6 +1356,35 @@ fn the_turn_release_admits_the_deferred_start_and_wakes_it_once() {
         let _pump = batch_drive(false);
         assert!(start_dispatched(), "the deferred START is admitted after the turn");
         assert!(!deferred_start_wake(), "an admitted START raises no wake");
+    }
+}
+
+/// #850 (KVM 51621956629): a CONNECT callback was parked when the same pump started pci and
+/// serial. Serial's START held a newer receive scope, so the callback could not restore under
+/// it, and the root drives no START child while a callback is unsettled.
+#[test]
+fn an_unsettled_queued_callback_keeps_every_start_unentered() {
+    let _guard = begin();
+    let mut p = parked();
+    let callback = Selector { claim: 1, reply: 70 };
+    unsafe {
+        *driver_launch::ACTION.lock().unwrap() = Some(Action::NeedsChild(callback));
+        driver_launch::UNSETTLED.store(true, Ordering::Relaxed);
+        for turn_owner in [false, true] {
+            let _drive = batch_drive(turn_owner);
+            assert!(!start_dispatched(), "a START began over the unsettled callback");
+        }
+        let permit = ParkedRootQueuedCallbackPermit::retained().expect("exact permit");
+        assert!(ensure_queued(&mut p, &permit));
+        assert!(!deferred_start_wake(), "a deferred START is not due while the callback runs");
+
+        driver_launch::RETIRED.lock().unwrap().push(1);
+        driver_launch::UNSETTLED.store(false, Ordering::Relaxed);
+        assert!(!deferred_start_wake(), "the callback's fence is still up");
+        assert!(settle_queued(&mut p));
+        assert!(deferred_start_wake(), "settling the callback must redrive the deferred START");
+        let _pump = batch_drive(false);
+        assert!(start_dispatched());
     }
 }
 
