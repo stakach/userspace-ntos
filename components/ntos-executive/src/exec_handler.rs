@@ -310,6 +310,8 @@ pub(crate) mod image_section_create;
 #[path = "exec_image_process_create.rs"]
 pub(crate) mod image_process_create;
 
+#[path = "exec_object_compare_timer_resolution.rs"]
+mod object_compare_timer_resolution;
 #[path = "exec_duplicate_object.rs"]
 mod duplicate_object;
 pub(crate) use duplicate_object::print_duplicate_widened_census;
@@ -34316,6 +34318,9 @@ impl ExecNtHandler {
             },
             NativeService::NtTerminateJobObject => self.nt_terminate_job_object(args),
             NativeService::NtDuplicateObject => self.nt_duplicate_object(args, ctx.previous_mode),
+            NativeService::NtCompareObjects => self.nt_compare_objects(args, ctx.previous_mode),
+            NativeService::NtSetTimerResolution => self.nt_set_timer_resolution(args),
+            NativeService::NtQueryTimerResolution => self.nt_query_timer_resolution(args),
             // One executive-lifetime table is shared across every hosted process. Add increments a
             // duplicate's reference count, Find does not, and Delete decrements/frees at zero.
             NativeService::NtAddAtom | NativeService::NtFindAtom => unsafe {
