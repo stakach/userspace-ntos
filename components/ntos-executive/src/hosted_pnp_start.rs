@@ -1386,7 +1386,7 @@ impl OwnedHostedPnpStartBatch {
             if let Some(pending) = self.pending_grant_admission.take() {
                 let mut pending = pending;
                 // Decided before the boot controller's irreversible handoff below.
-                if start_waits_for_add_device_turn()
+                if start_waits_for_parked_turn()
                     || defer_unrelated_start_during_native_drain(
                         pending.resource_plan.is_boot_storage_controller(),
                     )
@@ -1656,12 +1656,13 @@ impl OwnedHostedPnpStartBatch {
     }
 }
 
-/// A parked AddDevice turn keeps every other devnode's START unentered (#658). The parked-turn
-/// owner decides; a deferred START waits in `pending_grant_admission` for the turn's release.
-fn start_waits_for_add_device_turn() -> bool {
+/// A parked AddDevice turn keeps every other devnode's START unentered (#658), and an unsettled
+/// queued callback keeps them all (#850). The parked-turn owner decides; a deferred START waits
+/// in `pending_grant_admission` until the turn ends.
+fn start_waits_for_parked_turn() -> bool {
     let root = crate::service_sec_image::require_root(b"start-admission");
     crate::service_sec_image::start_device_admission(&root)
-        == nt_driver_start::StartDeviceAdmission::AfterAddDeviceTurn
+        == nt_driver_start::StartDeviceAdmission::AfterParkedTurn
 }
 
 fn defer_unrelated_start_during_native_drain(exact_boot_controller: bool) -> bool {
@@ -3564,7 +3565,7 @@ unsafe fn start_filtered_devnode(
     options: HostedPnpStartOptions,
     report: &mut HostedPnpStartReport,
 ) -> HostedPnpDevnodeProgress {
-    if start_waits_for_add_device_turn() {
+    if start_waits_for_parked_turn() {
         return HostedPnpDevnodeProgress::GrantAdmissionPending {
             device_id,
             resource_plan,
