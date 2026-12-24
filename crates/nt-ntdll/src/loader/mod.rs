@@ -45,6 +45,7 @@ pub mod process_tls;
 pub mod reference_graph;
 pub mod resolve;
 pub mod shim_engine;
+pub mod snap_timing;
 pub mod thread;
 pub mod tls;
 
