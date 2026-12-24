@@ -69,7 +69,8 @@ fn a_syscall_and_an_unwritable_exception_frame_share_one_process_termination() {
     assert!(calls(USER_EXCEPTION, "terminate_for_unwritable_frame", "terminate_process_for_exception"));
     assert!(calls(USER_EXCEPTION, "terminate_for_unwritable_frame", "terminate_process_turn"));
     assert!(calls(USER_EXCEPTION, "terminate_for_unwritable_frame", "critical_termination_turn"));
-    assert!(calls(USER_EXCEPTION, "deliver_to_user", "terminate_for_unwritable_frame"));
+    assert!(calls(USER_EXCEPTION, "deliver", "terminate_for_unwritable_frame"));
+    assert!(calls(USER_EXCEPTION, "deliver_to_user", "deliver"));
     // NtRaiseException's last chance decides termination the same way.
     assert!(calls(EXEC_HANDLER, "nt_raise_exception", "terminate_process_for_exception"));
 }

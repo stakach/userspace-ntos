@@ -221,24 +221,35 @@ pub(crate) unsafe fn resident_read_fault_candidate(
     })
 }
 
+/// How the root served a captured resident read fault.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ResidentReadFaultService {
+    Serviced,
+    /// The resident record or the VAD changed after the capture; nothing was done.
+    Stale,
+}
+
 impl ExecNtHandler {
     /// Root-only servicing of an already authenticated, retained receive child. A changed
-    /// resident record or VAD is refusal, never an invitation to allocate or restore a page.
+    /// resident record or VAD is stale, never an invitation to allocate or restore a page.
     pub(crate) unsafe fn service_captured_private_read_fault(
         &mut self,
         capture: ResidentReadFaultCapture,
         binding: nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
-    ) -> Result<(), u32> {
+    ) -> Result<ResidentReadFaultService, u32> {
         if capture.child != binding
             || self
                 .admit_hosted_thread_ingress(binding.badge)
                 .map(|runtime| runtime.binding())
                 .ok()
                 != Some(binding)
-            || canonical_private_information(binding.pi, capture.page) != Some(capture.information)
-            || retained_record(binding.pi, binding.process, capture.page)? != Some(capture.record)
         {
             return Err(INVALID);
+        }
+        if canonical_private_information(binding.pi, capture.page) != Some(capture.information)
+            || retained_record(binding.pi, binding.process, capture.page) != Ok(Some(capture.record))
+        {
+            return Ok(ResidentReadFaultService::Stale);
         }
         let ctx = self
             .loop_ctx
@@ -267,6 +278,7 @@ impl ExecNtHandler {
             _ => return Err(INVALID),
         };
         self.private_page_residency(binding.pi, plan, ImageFaultObservation::NotPresent)
+            .map(|()| ResidentReadFaultService::Serviced)
     }
 
     pub(super) unsafe fn ensure_private_page_residency(
