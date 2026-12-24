@@ -258,6 +258,12 @@ mod virtual_memory_query;
 mod mapped_files;
 #[path = "exec_thread_alerts.rs"]
 mod thread_alerts;
+#[path = "exec_counter_services.rs"]
+mod counter_services;
+#[path = "exec_lpc_request_data.rs"]
+mod lpc_request_data;
+#[path = "exec_license_value.rs"]
+mod license_value;
 #[path = "exec_reserve_objects.rs"]
 mod reserve_objects;
 pub(crate) use thread_alerts::STATUS_ALERTED;
@@ -31662,8 +31668,13 @@ impl ExecNtHandler {
         port_context: u64,
         reply_message: u64,
         receive_message: u64,
+        timeout: u64,
         listen_only: bool,
     ) -> u32 {
+        let interval = match self.wait_timeout_interval(timeout) {
+            Ok(interval) => interval,
+            Err(status) => return status,
+        };
         let reply =
             match self.lpc_capture_port_message(SyscallUserMemory::CurrentProcess, reply_message) {
                 Ok(reply) => reply,
@@ -31711,7 +31722,14 @@ impl ExecNtHandler {
                 if !reply.is_empty() {
                     self.set_current_thread_lpc_server_context(0, 0);
                 }
+                let now = nt_time_snapshot();
+                let deadline = nt_delay_execution::Deadline::from_nt_timeout(interval, now);
+                if deadline.is_due(now) {
+                    crate::service_sec_image::lpc_receive_wait_cancel_reservation(reservation);
+                    return 0x102;
+                }
                 self.lpc_receive_park = Some(PendingLpcReceivePark {
+                    deadline,
                     reservation,
                     request,
                     memory: self.current_user_memory,
@@ -34383,6 +34401,12 @@ impl ExecNtHandler {
             NativeService::NtQueueApcThread => unsafe { self.nt_queue_apc_thread(args) },
             NativeService::NtQueueApcThreadEx => unsafe { self.nt_queue_apc_thread_ex(args) },
             NativeService::NtQueueApcThreadEx2 => unsafe { self.nt_queue_apc_thread_ex2(args) },
+            NativeService::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter => unsafe {
+                self.nt_convert_auxiliary_counter(args)
+            },
+            NativeService::NtQueryIntervalProfile => unsafe { self.nt_query_interval_profile(args) },
+            NativeService::NtSetIntervalProfile => unsafe { self.nt_set_interval_profile(args) },
+            NativeService::NtQueryLicenseValue => unsafe { self.nt_query_license_value(args) },
             NativeService::NtAllocateReserveObject => unsafe {
                 self.nt_allocate_reserve_object(args)
             },
@@ -36613,10 +36637,15 @@ impl ExecNtHandler {
                 crate::termination_port_notifications::register_native_thread_termination_port(self, args[0])
             },
             NativeService::NtListenPort => unsafe {
-                self.lpc_receive_or_park(args[0], 0, 0, args[1], true)
+                self.lpc_receive_or_park(args[0], 0, 0, args[1], 0, true)
             },
             NativeService::NtReplyWaitReceivePort => unsafe {
-                self.lpc_receive_or_park(args[0], args[1], args[2], args[3], false)
+                self.lpc_receive_or_park(args[0], args[1], args[2], args[3], 0, false)
+            },
+            NativeService::NtReadRequestData => unsafe { self.nt_copy_request_data(args, true) },
+            NativeService::NtWriteRequestData => unsafe { self.nt_copy_request_data(args, false) },
+            NativeService::NtReplyWaitReceivePortEx => unsafe {
+                self.lpc_receive_or_park(args[0], args[1], args[2], args[3], args[4], false)
             },
             // NtConnectPort(*PortHandle[R10=args[0]], *PortName[RDX=args[1]], *Qos[R8], *ClientView[R9],
             // *ServerView, *MaxMsg, *ConnInfo, *ConnInfoLen). The SM connect (SmConnectToSm →
@@ -37242,8 +37271,11 @@ impl ExecNtHandler {
                     Err(status) => status,
                 }
             }
-            NativeService::NtSetEvent => {
-                let previous_state = args[1];
+            // Set for a waiter that should run next. Priorities are not boosted here, so it is
+            // NtSetEvent without a previous state, as in Wine.
+            NativeService::NtSetEvent | NativeService::NtSetEventBoostPriority => {
+                let previous_state =
+                    if ctx.service == NativeService::NtSetEvent { args[1] } else { 0 };
                 if previous_state != 0 && previous_state & 3 != 0 {
                     return 0x8000_0002; // STATUS_DATATYPE_MISALIGNMENT
                 }

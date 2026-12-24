@@ -53,7 +53,8 @@ impl Family {
             Some(NativeService::NtWaitForSingleObject | NativeService::NtWaitForMultipleObjects
                 | NativeService::NtDelayExecution | NativeService::NtRemoveIoCompletion
                 | NativeService::NtRemoveIoCompletionEx
-                | NativeService::NtReplyWaitReceivePort | NativeService::NtWaitForKeyedEvent
+                | NativeService::NtReplyWaitReceivePort | NativeService::NtReplyWaitReceivePortEx
+                | NativeService::NtWaitForKeyedEvent
                 | NativeService::NtWaitForAlertByThreadId | NativeService::NtWaitForDebugEvent) => Self::Wait,
             _ => Self::Other,
         }

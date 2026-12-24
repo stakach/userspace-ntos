@@ -2910,6 +2910,8 @@ class InteractionRunnerTests(unittest.TestCase):
             (False, "Start menu search box not visible",
              "My Documents\n‘C\\Windows\\system32\\cmd.exe\nAPPLAUNCH_DONE"),
             (False, "Start menu search box not visible", "My Documents"),
+            # The second aim looks once more before its button.
+            (False, "Start menu search box not visible", "My Documents"),
             (True, "", "Search programs and files"),
         ))
         def start_proof(name):
@@ -3037,6 +3039,52 @@ class InteractionRunnerTests(unittest.TestCase):
                                          for event in events), 1,
                                      "temporary startup console receives no retry click")
                 self.assertEqual(runner.step_deadline, original_deadline)
+
+    def test_kvm_51636926659_menu_opening_during_the_second_aim_is_not_clicked_shut(self):
+        # The startup console cleared before the first click's menu was up. The
+        # menu then opened under the second aim, and the second button closed it.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "start-menu", "actions": [
+                                       {"verified_click": [28, 743]}],
+                                    "wait_seconds": 60, "readiness_poll_seconds": 2}]})
+
+        def perform(batches):
+            self.performed.append(batches)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def start(name):
+            if "start-attempt-2" in name and "neutral" not in name:
+                return VisualProof(True, "Search programs and files", "", name, name + "-sha")
+            title = "" if "foreground-wait" in name else "C\\Windows\\system32\\cmd.exe"
+            return VisualProof(False, title,
+                               "Start menu search box not visible", name, name + "-sha")
+
+        runner = InteractionRunner(
+            script, perform, self.captured.append, self.log, self.clock,
+            checks={"start-menu": start,
+                    "foreground-console-cleared": lambda _before, _digest, name:
+                        VisualProof(True, image_name=name, image_sha256=name + "-sha")},
+            cursor_probe=lambda _before, name, target:
+            CursorProof(target, name, name + "-sha", (11, 20), 90))
+        runner.arm(0)
+        runner.advance(0)
+        for _ in range(100):
+            if runner.finished:
+                break
+            self.clock.now = runner.next_at
+            runner.advance(self.clock.now)
+
+        self.assertEqual(runner.start_attempts, 2)
+        self.assertEqual(runner.failures, 0)
+        self.assertTrue(runner.checkpoints["start-menu"].passed)
+        buttons = [event for batches in self.performed for events, _ in batches
+                   for event in events if event["type"] == "btn" and event["data"]["down"]]
+        self.assertEqual(len(buttons), 1, "a second click would close the open menu")
+        actions = [entry for entry in map(json.loads, self.log.read_text().splitlines())
+                   if entry["event"] == "action"]
+        self.assertEqual([entry["button_sent"] for entry in actions], [True, False])
 
     def test_retried_start_without_visual_proof_halts_without_search_input(self):
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,

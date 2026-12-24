@@ -1538,6 +1538,7 @@ unsafe fn lpc_receive_wait_park(
         return false;
     }
     let continuation = LpcReceiveContinuation {
+        deadline: pending.deadline,
         pi,
         process,
         badge,
@@ -14631,7 +14632,24 @@ pub(crate) unsafe fn with_pagein_caller_target_context<R>(
     Some(result)
 }
 
+/// When the first parked receive runs out of time.
+pub(crate) unsafe fn lpc_receive_wait_next_deadline(now: nt_time::TimeSnapshot) -> Option<u64> {
+    (&*core::ptr::addr_of!(LPC_RECEIVE_WAITS))
+        .earliest_waiting(|continuation| continuation.deadline.monotonic_target(now))
+}
+
+pub(crate) unsafe fn lpc_receive_wait_wake_due(
+    handler: &mut ExecNtHandler,
+    now: nt_time::TimeSnapshot,
+) -> u64 {
+    match lpc_receive_wait_next_deadline(now) {
+        Some(deadline) if deadline <= now.monotonic_100ns => lpc_receive_wait_redrive_all(handler),
+        _ => 0,
+    }
+}
+
 unsafe fn lpc_receive_wait_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
+    let now = nt_time_snapshot();
     let saved_client_pi = crate::executor::local().client_pi.load(Ordering::Relaxed);
     let saved_scratch_base = crate::executor::local().scratch_base.load(Ordering::Relaxed);
     let saved_w32_client_pi = W32_CLIENT_PI.load(Ordering::Relaxed);
@@ -14663,7 +14681,8 @@ unsafe fn lpc_receive_wait_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
         } else {
             match lpc_client().map(|lpc| lpc.reply_wait_receive(wait.request.port_handle)) {
                 Some(Ok(received)) => Some(Ok(received)),
-                Some(Err(status)) if status == nt_status::NtStatus::PENDING => None,
+                Some(Err(status)) if status == nt_status::NtStatus::PENDING =>
+                    continuation.deadline.is_due(now).then_some(Err(nt_provider_wait::STATUS_TIMEOUT as u32)),
                 Some(Err(status)) => Some(Err(status.raw() as u32)),
                 None => Some(Err(nt_status::NtStatus::UNSUCCESSFUL.raw() as u32)),
             }
