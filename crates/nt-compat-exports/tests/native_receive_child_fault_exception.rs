@@ -60,3 +60,22 @@ fn the_service_classifies_failures_and_raises_stack_overflow() {
     assert!(service.contains("PageFaultOutcome::from_access_fault_status("));
     assert!(service.contains("PageFaultOutcome::StackOverflow"));
 }
+
+/// 7b: the process ends through the shared termination turn, which cancels the child's Call and
+/// so settles the held parent. Nothing is quarantined and the loop keeps running.
+#[test]
+fn an_uncertain_fault_terminates_the_childs_process() {
+    let end = between(child_turn(), "Ok(ReceiveChildFaultOutcome::Terminate { refused })", "Err(stop)");
+    assert!(end.contains("terminate_for_exception("), "{end}");
+    assert!(end.contains("STATUS_IN_PAGE_ERROR"), "{end}");
+    assert!(end.contains("retain_child_fault(&mut lp.exit, refused)"),
+        "a refused termination keeps the named stop");
+}
+
+#[test]
+fn a_refused_page_in_admission_is_classified_like_any_failed_page() {
+    let service = service();
+    let submit = &service[service.find("submit_receive_child(").unwrap()..];
+    let submit = &submit[..submit.find("service_native_image_page_residency").unwrap()];
+    assert!(submit.contains("Err(status) => return failed(Capture::NativeImage, status)"), "{submit}");
+}

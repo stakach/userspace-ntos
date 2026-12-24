@@ -10,6 +10,9 @@ use crate::receive_stop_receipt::{ChildFaultCapture, ChildFaultEffect, ChildFaul
 pub enum ChildFaultFailure {
     /// Raise the exception that a failed MmAccessFault `status` raises.
     Raise(u32),
+    /// The service may have taken part of its effect, so the thread's memory is uncertain:
+    /// terminate its process. The stop names a termination that is refused.
+    Terminate(ChildFaultStop),
     /// Keep the child's Call and its parent retained.
     Retain(ChildFaultStop),
 }
@@ -63,8 +66,12 @@ mod tests {
 
     /// Stack growth commits, maps and publishes in steps, so its failure proves no state.
     #[test]
-    fn a_failed_stack_growth_stays_retained() {
+    fn a_failed_stack_growth_terminates_the_process() {
         assert_eq!(service_failure(ChildFaultCapture::StackGuard, STATUS_ACCESS_VIOLATION),
-            retained(ChildFaultCapture::StackGuard, STATUS_ACCESS_VIOLATION));
+            ChildFaultFailure::Terminate(ChildFaultStop {
+                capture: ChildFaultCapture::StackGuard,
+                effect: ChildFaultEffect::Unproven,
+                status: STATUS_ACCESS_VIOLATION,
+            }));
     }
 }
