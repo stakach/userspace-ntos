@@ -18,7 +18,7 @@ pub(crate) enum RoutedPageInSource {
     },
 }
 
-/// A service that parked its own caller and is told when its page is mapped, or why it is not.
+/// A service that holds its own caller and is told when its page is mapped, or why it is not.
 #[derive(Clone, Copy)]
 pub(crate) enum PageInCoordinator {
     VmLock { token: u64, caller_pi: usize },
@@ -28,13 +28,18 @@ pub(crate) enum PageInCoordinator {
         irp_id: u64,
         token: u64,
     },
+    /// win32k, called by a thread of `caller_pi`. No Reply is parked: win32k repeats its
+    /// instruction.
+    Provider { token: u64, caller_pi: usize },
 }
 
 impl PageInCoordinator {
     /// The process of the waiting caller; `target` is the one the page belongs to.
     pub(crate) fn caller_pi(self, target: usize) -> usize {
         match self {
-            Self::VmLock { caller_pi, .. } | Self::VmCopy { caller_pi, .. } => caller_pi,
+            Self::VmLock { caller_pi, .. }
+            | Self::VmCopy { caller_pi, .. }
+            | Self::Provider { caller_pi, .. } => caller_pi,
             Self::FileModeInput { .. } => target,
         }
     }
@@ -58,6 +63,9 @@ impl PageInCoordinator {
                 crate::service_sec_image::file_mode_input_page_completed(
                     identity, irp_id, token, pi, page, status,
                 )
+            }
+            Self::Provider { token, .. } => {
+                crate::service_sec_image::provider_view_pagein::page_completed(token, pi, page, status)
             }
         }
     }

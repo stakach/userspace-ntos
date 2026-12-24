@@ -207,5 +207,5 @@ fn a_pagein_wait_keeps_the_lane_gate_and_restores_the_parent_before_reusing_a_me
 fn a_source_page_without_a_producer_fails_the_fault() {
     let arm = after(PAGEIN, "RoutedSourceReadDecision::RetainUncertain => {");
     let arm = &arm[..arm.find("            false\n").unwrap()];
-    assert!(arm.contains("work.purpose.is_fault()") && arm.contains("Phase::Cancel"), "{arm}");
+    assert!(arm.contains("work.purpose.repeats_instruction()") && arm.contains("Phase::Cancel"), "{arm}");
 }

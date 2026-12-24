@@ -5,6 +5,7 @@ use std::process::Command;
 
 const ATTACH: &str = include_str!("../../../components/ntos-executive/src/win32k_attach.rs");
 const PUMP: &str = include_str!("../../../components/ntos-executive/src/spawn_hosts.rs");
+const PAGEIN: &str = include_str!("../../../components/ntos-executive/src/provider_view_pagein.rs");
 const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
 
 fn function(source: &'static str, start: &str) -> &'static str {
@@ -28,7 +29,7 @@ fn win32k_maps_client_image_pages_by_the_clients_rules() {
     std::fs::create_dir(&directory).unwrap();
     let input = directory.join("fixture.rs");
     let binary = directory.join("fixture");
-    std::fs::write(&input, HARNESS.replace("/* production */", &production)).unwrap();
+    std::fs::write(&input, HARNESS.replace("/* production */", &production).replace("/* page-in */", PAGEIN)).unwrap();
     let compile = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .args(["--edition=2021", "-Awarnings", "--test"])
         .arg(input)
@@ -59,6 +60,15 @@ fn the_pump_asks_whether_a_page_is_the_clients() {
     assert!(function(PUMP, "unsafe fn pump_service_win32k_fault(").contains("is_client_page("));
 }
 
+/// win32k would repeat its instruction for ever if a page that cannot be mapped were never reported.
+#[test]
+fn a_page_that_cannot_be_mapped_is_reported_to_win32k() {
+    let worker = include_str!("../../../components/ntos-executive/src/native_image_pagein_work.rs");
+    let waits = &worker[worker.find("const fn repeats_instruction(").expect("rule")..];
+    assert!(waits[..waits.find("\n    }\n").unwrap()].contains("PageInCoordinator::Provider {"));
+    assert_eq!(worker.matches("purpose if purpose.repeats_instruction() => Phase::Cancel").count(), 2);
+}
+
 /// The write is retried before the fault may become an exception, and a refusal before a wall.
 #[test]
 fn the_pump_asks_the_client_before_it_raises_or_stops() {
@@ -80,7 +90,9 @@ fn a_copied_page_detaches_win32k_from_the_shared_frame() {
 }
 
 const HARNESS: &str = r#"
+extern crate alloc;
 use std::cell::RefCell;
+use std::sync::atomic::{AtomicU64, Ordering};
 const RW_NX: u64 = 3;
 const RO_NX: u64 = 1;
 const CLIENT: u64 = 8;
@@ -90,20 +102,46 @@ const IN_PAGE_ERROR: u32 = 0xC000_0006;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Backing { Absent, Shared(u64), Clean(u64), Private(u64) }
-struct World { kind: u32, writable: bool, backing: Backing, attached: Option<(u64, u64)>, trimmed: bool, unread: bool }
+struct World { kind: u32, writable: bool, backing: Backing, attached: Option<(u64, u64)>, trimmed: bool, unread: bool,
+    epoch: u64, reads: Vec<(u64, nt_address_space::FaultAccess)>, submit: Result<bool, u32> }
 thread_local! { static WORLD: RefCell<World> = RefCell::new(World {
-    kind: nt_address_space::MEM_IMAGE, writable: true, backing: Backing::Absent, attached: None, trimmed: false, unread: false }); }
+    kind: nt_address_space::MEM_IMAGE, writable: true, backing: Backing::Absent, attached: None, trimmed: false, unread: false, epoch: 1, reads: vec![], submit: Ok(true) }); }
 fn world<R>(f: impl FnOnce(&mut World) -> R) -> R { WORLD.with(|w| f(&mut w.borrow_mut())) }
 
 mod nt_address_space {
     pub const MEM_IMAGE: u32 = 0x100_0000; pub const MEM_MAPPED: u32 = 0x4_0000; pub const MEM_PRIVATE: u32 = 0x2_0000;
     pub const STATUS_ACCESS_VIOLATION: u32 = super::ACCESS_VIOLATION;
+    pub const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
+    #[derive(Clone, Copy, Debug, PartialEq)] pub enum FaultAccess { Read, Write }
     #[derive(Clone, Copy)] pub struct Info { pub type_: u32 }
 }
 mod nt_fs { pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008; }
 #[derive(Clone, Copy, PartialEq)] struct Process { generation: ProcessGeneration }
 #[derive(Clone, Copy, PartialEq)] enum ProcessGeneration { Hosted(u64) }
 #[derive(Clone, Copy)] struct WindowOwner { pi: usize, process: Process, vspace: u64 }
+#[derive(Clone, Copy)] struct Caller;
+struct Tid; impl Tid { fn thread_id(&self) -> u32 { 77 } }
+impl Caller { fn pi(&self) -> usize { CLIENT as usize } fn badge(&self) -> u64 { 5 } fn thread(&self) -> Tid { Tid } }
+mod nt_user_host {
+    pub mod provider_logical_caller { pub(crate) use crate::Caller as ProviderLogicalCaller; }
+    pub mod process_identity { pub(crate) use crate::Process as ProcessIdentity; }
+}
+struct ExecNtHandler { current_tid: u64 }
+impl ExecNtHandler { fn capture_process_identity(&self, _: usize) -> Option<Process> {
+    Some(Process { generation: ProcessGeneration::Hosted(world(|w| w.epoch)) }) } }
+static mut HANDLER: ExecNtHandler = ExecNtHandler { current_tid: 1 };
+mod allocator { pub fn enter_durable() {} }
+fn print_str(_: &[u8]) {} fn print_u64(_: u64) {} fn print_hex_u64(_: u64) {}
+mod routed_pagein_source {
+    use super::*;
+    #[derive(Clone, Copy)] pub enum PageInCoordinator { Provider { token: u64, caller_pi: usize } }
+    /// The worker starts a read for the thread the handler names.
+    pub unsafe fn submit(handler: &mut ExecNtHandler, by: PageInCoordinator, pi: usize, page: u64, access: nt_address_space::FaultAccess, reply: u64) -> Result<Option<()>, u32> {
+        let PageInCoordinator::Provider { token, caller_pi } = by;
+        assert_eq!((handler.current_tid, caller_pi, pi, page, reply), (77, 8, 8, PAGE, 0));
+        world(|w| { w.reads.push((token, access)); w.submit.map(|routed| routed.then_some(())) })
+    }
+}
 struct Frames; static CLIENT_FRAME_REGISTRY: Frames = Frames;
 struct Pagefile; static PROCESS_PAGEFILE: Pagefile = Pagefile;
 impl Pagefile { fn contains(&self, _: u64, _: u64) -> bool { world(|w| w.trimmed) } }
@@ -114,11 +152,15 @@ mod nt_memory_manager {
     pub fn admit_client_alias_source(_: u64, _: super::Process, _: u64, _: &super::Frames) -> Result<Option<u64>, u32> { Ok(super::owned()) }
 }
 mod win32k_glue { pub(crate) use super::{client_view_access, w32_attach_mapped}; }
-mod hosted_seh_pump { #[derive(Debug, PartialEq)] pub enum CpuFault { Exception, PageFailed(u32) } }
-struct PumpChannel { client_pi: u64, client_generation: u64, pml4: u64 }
-const CHANNEL: PumpChannel = PumpChannel { client_pi: CLIENT, client_generation: 1, pml4: 9 };
+mod hosted_seh_pump { #[derive(Debug, PartialEq)] pub enum CpuFault { Exception, PageAway, PageFailed(u32) } }
+struct PumpChannel { client_pi: u64, client_generation: u64, pml4: u64, logical_caller: Option<Caller> }
+const CHANNEL: PumpChannel = PumpChannel { client_pi: CLIENT, client_generation: 1, pml4: 9, logical_caller: Some(Caller) };
 mod service_sec_image {
     use super::*;
+    pub static SERVICE_DELAY_DRAIN_HANDLER: AtomicU64 = AtomicU64::new(0);
+    pub mod provider_view_pagein {
+/* page-in */
+    }
     /// The client's own fault rules: bring the page in, and copy it on the first write.
     pub unsafe fn service_admit_client_view(_: u64, _: u64, write: bool, _: Option<u64>) -> Result<u64, u32> {
         world(|w| {
@@ -133,6 +175,13 @@ mod service_sec_image {
             };
             Ok(if write { RW_NX } else { RO_NX })
         })
+    }
+    pub unsafe fn with_pagein_caller_target_context<R>(handler: &mut ExecNtHandler, _: usize, _: usize, tid: u64, _: u64,
+        _: u64, _: u64, _: u64, _: bool, _: u32, run: impl FnOnce(&mut ExecNtHandler) -> R) -> Option<R> {
+        let saved = std::mem::replace(&mut handler.current_tid, tid);
+        let result = run(handler);
+        handler.current_tid = saved;
+        Some(result)
     }
     pub unsafe fn service_restore_trimmed_page(_: u64, _: u64, _: u64) -> Result<bool, u32> { Ok(false) }
 }
@@ -184,17 +233,64 @@ fn an_absent_section_page_belongs_to_the_client() {
     assert_eq!(touch(false), Ok(true));
     assert_eq!(attached(), Some((40, RO_NX)));
 }
-/// win32k has started the call, so its fault may not arm a replay of it: a page that a driver must
-/// read first is refused.
-#[test]
-fn an_unread_section_page_is_an_in_page_error() {
-    world(|w| { w.kind = nt_address_space::MEM_MAPPED; w.unread = true; });
+use hosted_seh_pump::CpuFault;
+fn unread(kind: u32) {
+    world(|w| { w.kind = kind; w.unread = true; });
     with(Backing::Absent);
-    assert_eq!(touch(false), Err(IN_PAGE_ERROR));
-    assert_eq!(
-        unsafe { pump_client_view_refusal(&CHANNEL, PAGE, 4) },
-        Some(hosted_seh_pump::CpuFault::PageFailed(IN_PAGE_ERROR)),
-    );
+    unsafe { service_sec_image::SERVICE_DELAY_DRAIN_HANDLER.store(&raw mut HANDLER as u64, Ordering::Release); }
+    assert_eq!(touch(false), Err(IN_PAGE_ERROR), "win32k's fault never reads the page itself");
+}
+fn refusal(fsr: u64) -> Option<CpuFault> { unsafe { pump_client_view_refusal(&CHANNEL, PAGE + 4, fsr) } }
+fn finish(status: u32) -> bool {
+    let token = world(|w| w.reads.last().unwrap().0);
+    unsafe { service_sec_image::provider_view_pagein::page_completed(token, CLIENT as usize, PAGE, status) }
+}
+/// win32k has started the call, so nothing replays it. It waits for the page and repeats only the
+/// instruction.
+#[test]
+fn win32k_waits_while_a_driver_reads_a_view_page() {
+    for kind in [nt_address_space::MEM_MAPPED, nt_address_space::MEM_IMAGE] {
+        world(|w| w.reads.clear());
+        unread(kind);
+        assert_eq!(refusal(6), Some(CpuFault::PageAway));
+        assert_eq!(refusal(6), Some(CpuFault::PageAway), "repeated while the read is pending");
+        assert_eq!(world(|w| w.reads.iter().map(|read| read.1).collect::<Vec<_>>()),
+            [nt_address_space::FaultAccess::Write], "one read, for the access win32k made");
+        assert!(finish(0));
+        assert!(!finish(0), "a finished read is not known any more");
+        world(|w| w.unread = false);
+        assert_eq!(touch(true), Ok(true));
+    }
+}
+#[test]
+fn a_failed_read_is_reported_once() {
+    unread(nt_address_space::MEM_IMAGE);
+    assert_eq!(refusal(4), Some(CpuFault::PageAway));
+    assert!(finish(0xC000_0185));
+    assert_eq!(refusal(4), Some(CpuFault::PageFailed(0xC000_0185)));
+    assert_eq!(refusal(4), Some(CpuFault::PageAway), "a later access reads again");
+    assert!(finish(0));
+}
+#[test]
+fn a_page_no_driver_can_read_is_an_in_page_error() {
+    unread(nt_address_space::MEM_IMAGE);
+    world(|w| w.submit = Ok(false));
+    assert_eq!(refusal(4), Some(CpuFault::PageFailed(IN_PAGE_ERROR)));
+    world(|w| w.submit = Err(0xC000_009A));
+    assert_eq!(refusal(4), Some(CpuFault::PageFailed(0xC000_009A)));
+    let kernel_only = PumpChannel { logical_caller: None, ..CHANNEL };
+    assert_eq!(unsafe { pump_client_view_refusal(&kernel_only, PAGE, 4) }, Some(CpuFault::PageFailed(IN_PAGE_ERROR)));
+}
+/// The process index can belong to another process by the time win32k faults again.
+#[test]
+fn a_failure_of_an_ended_process_is_not_reported_to_its_successor() {
+    unread(nt_address_space::MEM_IMAGE);
+    assert_eq!(refusal(4), Some(CpuFault::PageAway));
+    assert!(finish(0xC000_0185));
+    world(|w| w.epoch = 2);
+    assert_eq!(refusal(4), Some(CpuFault::PageAway));
+    assert_eq!(world(|w| w.reads.len()), 2);
+    assert!(finish(0));
 }
 #[test]
 fn a_section_view_probed_for_write_becomes_writable_too() {
@@ -219,13 +315,10 @@ fn only_a_write_to_an_attached_view_is_retried() {
 }
 #[test]
 fn a_refused_access_is_an_exception_in_win32k() {
-    use hosted_seh_pump::CpuFault;
     with(Backing::Clean(50));
     world(|w| w.writable = false);
     assert_eq!(unsafe { pump_client_view_refusal(&CHANNEL, PAGE + 4, 6) }, Some(CpuFault::Exception));
     assert_eq!(unsafe { pump_client_view_refusal(&CHANNEL, PAGE, 4) }, None, "a read is allowed");
-    world(|w| w.unread = true);
-    assert_eq!(unsafe { pump_client_view_refusal(&CHANNEL, PAGE, 4) }, Some(CpuFault::PageFailed(IN_PAGE_ERROR)));
     world(|w| w.kind = 0);
     assert_eq!(unsafe { pump_client_view_refusal(&CHANNEL, PAGE, 6) }, None, "not a view");
 }

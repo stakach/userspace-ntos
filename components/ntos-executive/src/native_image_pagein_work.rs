@@ -121,6 +121,12 @@ struct Work {
 
 impl Purpose {
     const fn is_fault(self) -> bool { matches!(self, Self::Fault | Self::ReceiveChild) }
+
+    /// Whoever waits repeats an instruction, so a failure is reported and nothing is replayed.
+    const fn repeats_instruction(self) -> bool {
+        self.is_fault()
+            || matches!(self, Self::Coordinated { coordinator: PageInCoordinator::Provider { .. }, .. })
+    }
 }
 
 impl Work {
@@ -504,7 +510,7 @@ pub(crate) unsafe fn submit_for(
     let service_number = match coordinator {
         PageInCoordinator::VmLock { .. } => SSN_NT_LOCK_VM as u32,
         PageInCoordinator::VmCopy { .. } => handler.current_service_number,
-        PageInCoordinator::FileModeInput { .. } => 0,
+        PageInCoordinator::FileModeInput { .. } | PageInCoordinator::Provider { .. } => 0,
     };
     let Some(work) = prepare_page(handler, pi, page, access,
         ImageFaultObservation::CopyAccess,
@@ -879,7 +885,7 @@ unsafe fn advance(
                         // No exact producer can complete the source. A fault on it fails; a
                         // parked syscall keeps its original Reply.
                         work.failure = Some(RESOURCES);
-                        work.phase = if work.purpose.is_fault() { Phase::Cancel }
+                        work.phase = if work.purpose.repeats_instruction() { Phase::Cancel }
                             else { Phase::Indeterminate };
                     }
                 }
@@ -898,7 +904,7 @@ unsafe fn advance(
             ) {
                 work.failure = Some(status);
                 work.phase = match work.purpose {
-                    Purpose::Fault | Purpose::ReceiveChild => Phase::Cancel,
+                    purpose if purpose.repeats_instruction() => Phase::Cancel,
                     // The Reply is this row's alone; returning the handler's status replays
                     // nothing, whatever state the source owner was left in.
                     Purpose::SyscallRetry { .. } => Phase::ReplyReady,
@@ -923,7 +929,7 @@ unsafe fn advance(
                 other => {
                     work.failure = Some(other.err().unwrap_or(INVALID));
                     work.phase = match work.purpose {
-                        Purpose::Fault | Purpose::ReceiveChild => Phase::Cancel,
+                        purpose if purpose.repeats_instruction() => Phase::Cancel,
                         Purpose::SyscallRetry { .. } => Phase::ReplyReady,
                         _ => Phase::Indeterminate,
                     };
@@ -994,8 +1000,6 @@ unsafe fn advance(
         }
         Phase::ReplyReady => {
             if cancelled { work.phase = Phase::Cancel; return false; }
-            if parked_reply::validate_saved(work.reply).is_err() { return false; }
-            work.phase = Phase::ReplyEntered;
             if let Purpose::Coordinated { coordinator, .. } = work.purpose {
                 let source = crate::routed_pagein_source::RoutedPageInSource::Image {
                     view: work.view, lease: work.lease,
@@ -1006,6 +1010,8 @@ unsafe fn advance(
                 work.phase = Phase::Indeterminate;
                 return false;
             }
+            if parked_reply::validate_saved(work.reply).is_err() { return false; }
+            work.phase = Phase::ReplyEntered;
             let sent = match work.purpose {
                 Purpose::SyscallRetry { retry, status, .. } => match work.failure {
                     None => reply_parked_syscall_retry(work.reply, &retry),

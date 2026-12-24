@@ -6413,6 +6413,8 @@ pub(crate) mod section_writeback_work;
 pub(crate) mod routed_write_coherence;
 #[path = "pagefile_work.rs"]
 pub(crate) mod pagefile_work;
+#[path = "provider_view_pagein.rs"]
+pub(crate) mod provider_view_pagein;
 #[path = "pagefile_create_work.rs"]
 pub(crate) mod pagefile_create_work;
 #[path = "section_extend_work.rs"]
