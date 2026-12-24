@@ -532,4 +532,44 @@ mod tests {
         let status = unsafe { table.wait(&value, &value, 1, 90, ptr::null(), |_| STATUS_ALERTED) };
         assert_eq!(status, STATUS_ALERTED);
     }
+
+    /// The waking thread may be descheduled between choosing a waiter and alerting it. The
+    /// waiter must not wait for it by spinning (#995).
+    #[test]
+    fn a_waiter_returns_while_its_alert_is_still_in_flight() {
+        extern crate std;
+        use std::sync::{mpsc, Arc};
+        use std::time::Duration;
+
+        let table = Arc::new(AddressWaitTable::new());
+        static VALUE: u8 = 0;
+        let (parked, is_parked) = mpsc::channel();
+        let (chosen, is_chosen) = mpsc::channel();
+        let (returned, has_returned) = mpsc::channel();
+        let waiter = table.clone();
+        std::thread::spawn(move || {
+            let mut calls = 0;
+            // SAFETY: a static byte.
+            let status = unsafe {
+                waiter.wait(&VALUE, &VALUE, 1, 91, ptr::null(), |_| {
+                    calls += 1;
+                    if calls == 1 {
+                        parked.send(()).unwrap();
+                        is_chosen.recv().unwrap();
+                    }
+                    0x0000_0102 // Timed out; the alert has not arrived.
+                })
+            };
+            returned.send(status).unwrap();
+        });
+        is_parked.recv().unwrap();
+        let mut status = None;
+        table.wake_one(&VALUE, |id| {
+            assert_eq!(id, 91);
+            chosen.send(()).unwrap();
+            status = has_returned.recv_timeout(Duration::from_secs(5)).ok();
+            STATUS_SUCCESS
+        });
+        assert_eq!(status, Some(STATUS_SUCCESS), "the waiter was chosen, so it was woken");
+    }
 }
