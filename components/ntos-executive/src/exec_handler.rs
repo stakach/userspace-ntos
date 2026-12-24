@@ -217,6 +217,8 @@ mod disk_file;
 
 #[path = "exec_virtual_memory_copy.rs"]
 mod virtual_memory_copy;
+#[path = "exec_virtual_memory_information.rs"]
+mod virtual_memory_information;
 #[path = "exec_user_capture.rs"]
 mod user_capture;
 #[path = "exec_virtual_memory_resident.rs"]
@@ -41004,6 +41006,9 @@ impl ExecNtHandler {
             NativeService::NtCancelIoFile => unsafe { self.nt_cancel_io_file_service(args) },
             // NtCancelIoFileEx(FileHandle[R10], *IoRequestToCancel[RDX], *IoStatusBlock[R8]).
             NativeService::NtCancelIoFileEx => unsafe { self.nt_cancel_io_file_ex_service(args) },
+            NativeService::NtSetInformationVirtualMemory => unsafe {
+                self.nt_set_information_virtual_memory(args)
+            },
             NativeService::NtCancelSynchronousIoFile => unsafe { self.nt_cancel_synchronous_io_file(args) },
             NativeService::NtNotifyChangeKey => unsafe { self.nt_notify_change_key_service(args) },
             NativeService::NtNotifyChangeMultipleKeys => unsafe {
