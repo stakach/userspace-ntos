@@ -1,7 +1,6 @@
 //! Process UI language overrides and the native NLS locale-file mapping.
 
-use core::cell::UnsafeCell;
-use core::sync::atomic::{AtomicBool, Ordering};
+use crate::process_lock::ProcessLock;
 
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_UNSUCCESSFUL: u32 = 0xC000_0001;
@@ -32,18 +31,7 @@ impl LanguageList {
     }
 }
 
-struct ProcessList {
-    locked: AtomicBool,
-    value: UnsafeCell<LanguageList>,
-}
-
-// SAFETY: every access to the UnsafeCell is protected by `locked`.
-unsafe impl Sync for ProcessList {}
-
-static PROCESS_LIST: ProcessList = ProcessList {
-    locked: AtomicBool::new(false),
-    value: UnsafeCell::new(LanguageList::empty()),
-};
+static PROCESS_LIST: ProcessLock<LanguageList> = ProcessLock::new(LanguageList::empty());
 
 #[cfg(target_arch = "x86_64")]
 #[derive(Clone, Copy)]
@@ -54,49 +42,15 @@ struct LocaleMapping {
 }
 
 #[cfg(target_arch = "x86_64")]
-struct MappingCell {
-    locked: AtomicBool,
-    value: UnsafeCell<LocaleMapping>,
-}
+// SAFETY: the address names a process-wide mapping, not anything a thread owns.
+unsafe impl Send for LocaleMapping {}
 
 #[cfg(target_arch = "x86_64")]
-unsafe impl Sync for MappingCell {}
-
-#[cfg(target_arch = "x86_64")]
-static LOCALE_MAPPING: MappingCell = MappingCell {
-    locked: AtomicBool::new(false),
-    value: UnsafeCell::new(LocaleMapping {
-        address: core::ptr::null_mut(),
-        lcid: 0,
-        size: 0,
-    }),
-};
-
-struct ProcessListGuard;
-
-impl ProcessListGuard {
-    fn lock() -> Self {
-        while PROCESS_LIST
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        Self
-    }
-
-    fn value(&mut self) -> &mut LanguageList {
-        // SAFETY: this guard holds the unique spin lock until drop.
-        unsafe { &mut *PROCESS_LIST.value.get() }
-    }
-}
-
-impl Drop for ProcessListGuard {
-    fn drop(&mut self) {
-        PROCESS_LIST.locked.store(false, Ordering::Release);
-    }
-}
+static LOCALE_MAPPING: ProcessLock<LocaleMapping> = ProcessLock::new(LocaleMapping {
+    address: core::ptr::null_mut(),
+    lcid: 0,
+    size: 0,
+});
 
 fn language_format(flags: u32) -> Result<u32, u32> {
     if flags & !(MUI_LANGUAGE_ID | MUI_LANGUAGE_NAME) != 0
@@ -189,7 +143,7 @@ pub unsafe extern "system" fn rtl_set_process_preferred_ui_languages(
         Err(status) => return status,
     };
     let installed_count = list.count;
-    *ProcessListGuard::lock().value() = list;
+    *PROCESS_LIST.lock() = list;
     if !count.is_null() && installed_count != 0 {
         unsafe { *count = installed_count };
     }
@@ -219,8 +173,7 @@ pub unsafe extern "system" fn rtl_get_process_preferred_ui_languages(
     if buffer.is_null() && capacity != 0 {
         return STATUS_INVALID_PARAMETER;
     }
-    let mut guard = ProcessListGuard::lock();
-    let list = guard.value();
+    let list = PROCESS_LIST.lock();
     if list.format == 0 {
         return STATUS_NOT_IMPLEMENTED;
     }
@@ -269,15 +222,7 @@ pub unsafe extern "system" fn rtl_get_locale_file_mapping_address(
     // file/section services. Preserve its exact status; callers index the returned table.
     #[cfg(target_arch = "x86_64")]
     {
-        while LOCALE_MAPPING
-            .locked
-            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        // SAFETY: this thread holds the unique mapping lock until the release store below.
-        let mapping = unsafe { &mut *LOCALE_MAPPING.value.get() };
+        let mut mapping = LOCALE_MAPPING.lock();
         let status = if mapping.address.is_null() {
             let mut candidate = LocaleMapping {
                 address: core::ptr::null_mut(),
@@ -309,7 +254,6 @@ pub unsafe extern "system" fn rtl_get_locale_file_mapping_address(
                 *size = mapping.size;
             }
         }
-        LOCALE_MAPPING.locked.store(false, Ordering::Release);
         status
     }
     #[cfg(not(target_arch = "x86_64"))]
