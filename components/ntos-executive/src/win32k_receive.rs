@@ -302,19 +302,43 @@ unsafe fn settle_restored_nested_pump(
     NestedRestorePumpCompletion::Restored(result)
 }
 
+/// Why a restored nested parent's receive did not return a pump.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum NestedReceiveRefusal {
+    /// Another dispatch holds the shared page. Nothing was written and the receive was never
+    /// entered, so the same owner may try again once the holder releases it.
+    PageBusy,
+    /// The page or the receive may have been changed; this receive is never replayed.
+    Uncertain,
+}
+
+/// Whether another dispatch holds the page this parent's receive must take back. This is a
+/// read-only hint for the owner's turn; the receive still claims the page itself.
+pub(crate) fn nested_receive_page_busy(pending: &PendingNestedRestoreDispatch) -> bool {
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch: pending.snapshot.dispatch,
+        client: shared_page_client_identity(pending.snapshot.client),
+    };
+    matches!(crate::win32k_shared_page_authority::reacquire_readiness(identity),
+        Ok(nt_user_callback::SharedPageReacquireReadiness::Busy(_)))
+}
+
 /// Resume the already-entered receive half after the independent nested parent owner has
 /// acknowledged its physical restore. A refusal occurs before receiving another native message;
 /// the outer frame keeps the same snapshot and must retry only this function.
 pub(crate) unsafe fn resume_suspended_nested_restore_receive(
     pending: PendingNestedRestoreDispatch,
-) -> Result<crate::spawn_hosts::PumpResult, u32> {
-    if !select_and_restore_shared_resume_snapshot(
+) -> Result<crate::spawn_hosts::PumpResult, NestedReceiveRefusal> {
+    match select_and_restore_shared_resume_snapshot_outcome(
         pending.snapshot.shared_resume,
         pending.snapshot.dispatch,
         pending.snapshot.client,
-    ).1
-    {
-        return Err(nt_process::STATUS_INVALID_PARAMETER);
+    ) {
+        SharedResumeSelection::Applied => {}
+        SharedResumeSelection::RefusedNoEffect if nested_receive_page_busy(&pending) =>
+            return Err(NestedReceiveRefusal::PageBusy),
+        SharedResumeSelection::RefusedNoEffect | SharedResumeSelection::Indeterminate { .. } =>
+            return Err(NestedReceiveRefusal::Uncertain),
     }
     let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
     core::ptr::write(
@@ -322,7 +346,7 @@ pub(crate) unsafe fn resume_suspended_nested_restore_receive(
     );
     let result = crate::spawn_hosts::component_pump_continue_nested_restore_receive(
         &pending.snapshot.channel, &pending.snapshot.pump,
-    );
+    ).map_err(|_| NestedReceiveRefusal::Uncertain);
     core::ptr::write(core::ptr::addr_of_mut!(USER_CALLBACK_CURRENT_DISPATCH), previous);
     if let Ok(pump) = &result {
         // A GUI copyout Reply is still bound. Its row must retain and adjudicate that Reply
