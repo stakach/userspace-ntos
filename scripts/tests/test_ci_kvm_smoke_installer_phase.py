@@ -789,7 +789,9 @@ class InstallerPhaseTests(unittest.TestCase):
     def test_snap_timing_refuses_duplicate_or_malformed_duplicate_receipts(self):
         valid = snap_timing(356)
         for conflicting in (valid, snap_timing(356, result="clock"),
-                            valid.rsplit("/", 1)[0]):
+                            valid.rsplit("/", 1)[0],
+                            snap_timing(356, start=0, end=0, result="clock"),
+                            "[ldr-snap-timing] n=1 pid=0x164 incomplete"):
             with self.subTest(conflicting=conflicting):
                 result = parse_installer_phases([
                     birth(356, 12, 100_000), *runtime_load(356), valid, conflicting,

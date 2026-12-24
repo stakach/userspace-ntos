@@ -39,6 +39,15 @@ _SC_FIELDS = re.compile(r"([0-9]{1,20})" + r"/([0-9]{1,20})" * 10)
 _SC_INTERVAL_FIELDS = ("prev_start_100ns", "prev_end_100ns", "start_100ns", "end_100ns",
                        "signature", "threads", "bound_us", "donated_us")
 _SC_RECORDS_PER_ROW = 16
+_SNAP_MARKER = "[ldr-snap-timing]"
+_SNAP_HEADER = re.compile(r"\[ldr-snap-timing\] n=([0-9]{1,10}) pid=0x([0-9a-fA-F]{1,16})(?:\s|$)")
+_SNAP_ENDPOINT = re.compile(r"(?:^|\s)(start|end)=0x([0-9a-fA-F]{1,16})(?=\s|$)")
+_SNAP_BODY = re.compile(r"start=0x([0-9a-fA-F]{1,16}) end=0x([0-9a-fA-F]{1,16}) "
+                        r"status=0x([0-9a-fA-F]{1,16}) result=(ok|clock|order|budget|envelope)"
+                        r"(?: calls=([0-9]{1,10})/([0-9]{1,10})/([0-9]{1,10})"
+                        r" ticks=0x([0-9a-fA-F]{1,16})/0x([0-9a-fA-F]{1,16})/0x([0-9a-fA-F]{1,16}))?")
+_SNAP_RECORDS_PER_ROW = 16
+_SNAP_CALL_BUDGET = 128
 _TICKS_PER_MS = 10_000
 _MAX_U32 = (1 << 32) - 1
 _MAX_U64 = (1 << 64) - 1
@@ -351,6 +360,127 @@ def _attribute_sc_intervals(records, unidentified, rows, birth_pi, batches,
     return unattributed
 
 
+def _snap_receipt(line):
+    """Retain partial identity and clock evidence even for malformed detail."""
+    header = _SNAP_HEADER.match(line, line.index(_SNAP_MARKER))
+    if header is None:
+        return None
+    ordinal, pid = int(header.group(1)), int(header.group(2), 16)
+    if not 0 < ordinal <= _MAX_U32 or pid == 0:
+        return None
+    receipt = {"pid": pid, "ordinal": ordinal, "start_100ns": None, "end_100ns": None,
+               "timing": None, "error": "malformed-record"}
+    body = line[header.end():].strip()
+    endpoints = {}
+    for endpoint in _SNAP_ENDPOINT.finditer(body):
+        field, value = endpoint.groups()
+        if field in endpoints:
+            # Conflicting repeated clock fields cannot establish a lifetime.
+            return receipt
+        endpoints[field] = int(value, 16) or None
+    receipt["start_100ns"] = endpoints.get("start")
+    receipt["end_100ns"] = endpoints.get("end")
+    match = _SNAP_BODY.fullmatch(body)
+    if match is None:
+        return receipt
+    start, end, status = (int(value, 16) for value in match.groups()[:3])
+    result = match.group(4)
+    if status > _MAX_U32:
+        return receipt
+    if result != "ok":
+        if match.group(5) is None:
+            receipt["error"] = "result-" + result
+        return receipt
+    if match.group(5) is None:
+        return receipt
+    if not start or not end or end < start:
+        receipt["error"] = "invalid-clock"
+        return receipt
+    dependency_calls, descriptor_calls, forwarder_calls = calls = tuple(map(int, match.groups()[4:7]))
+    dependency_ticks, descriptor_ticks, other_ticks = ticks = tuple(
+        int(value, 16) for value in match.groups()[7:])
+    if (sum(calls) > _SNAP_CALL_BUDGET or (forwarder_calls and not descriptor_calls)
+            or (dependency_ticks and not (dependency_calls or forwarder_calls))
+            or (descriptor_ticks and not descriptor_calls)):
+        receipt["error"] = "invalid-call-counts"
+        return receipt
+    if sum(ticks) != end - start:
+        receipt["error"] = "partition-mismatch"
+        return receipt
+    receipt["timing"] = {"ordinal": ordinal, "start_100ns": start, "end_100ns": end,
+                         "status": status, "dependency_calls": dependency_calls,
+                         "descriptor_calls": descriptor_calls, "forwarder_calls": forwarder_calls,
+                         "dependency_ticks": dependency_ticks, "descriptor_ticks": descriptor_ticks,
+                         "other_ticks": other_ticks}
+    receipt["error"] = None
+    return receipt
+
+
+def _attribute_snap_timings(records, unidentified, by_pid, rows, uncertain_lifetimes,
+                            truncated, phase_envelopes):
+    groups = {}
+    pending_unknown = {}
+    ambiguous_ticks = {}
+    unattributed = set()
+    for receipt in records:
+        pid, ordinal = receipt["pid"], receipt["ordinal"]
+        key = (pid, ordinal)
+        ticks = tuple(tick for tick in (receipt["start_100ns"], receipt["end_100ns"])
+                      if tick is not None)
+        if not ticks:
+            unattributed.add(key)
+            pending_unknown.setdefault(key, set()).add(receipt["error"] or "unknown-time")
+            continue
+        # Both clocks, when available, must independently identify the same
+        # lifetime; malformed detail can still conflict with a known ordinal.
+        candidates = [[row for row in by_pid.get(pid, ()) if _could_own_runtime_tick(row, tick)]
+                      for tick in ticks]
+        if (any(len(owners) != 1 for owners in candidates)
+                or any(owners[0] is not candidates[0][0] for owners in candidates)
+                or not _valid_lifetime(candidates[0][0])):
+            unattributed.add(key)
+            ambiguous_ticks.setdefault(key, []).extend(ticks)
+            continue
+        generation = candidates[0][0]["generation"]
+        groups.setdefault((pid, generation, ordinal), []).append(receipt)
+
+    snap_envelopes = {(pid, generation, ordinal): (start, end)
+                      for (pid, generation), envelopes in phase_envelopes.items()
+                      for ordinal, stage, start, end in envelopes if stage == "snap"}
+    for (pid, generation, ordinal), receipts in sorted(groups.items()):
+        row = rows[(pid, generation)]
+        key = (pid, ordinal)
+        errors = set(pending_unknown.get(key, ()))
+        errors.update(receipt["error"] for receipt in receipts if receipt["error"] is not None)
+        if any(_could_own_runtime_tick(row, tick) for tick in ambiguous_ticks.get(key, ())):
+            errors.add("ambiguous-lifetime")
+        if pid in uncertain_lifetimes:
+            unattributed.add(key)
+            errors.add("uncertain-lifetime")
+        if len(receipts) != 1:
+            errors.add("duplicate-timing")
+        if unidentified:
+            errors.add("unidentified-record")
+        if truncated:
+            errors.add("truncated")
+        envelope = snap_envelopes.get((pid, generation, ordinal))
+        load = next((load for load in row["runtime_loads"] if load["ordinal"] == ordinal), None)
+        if envelope is None or load is None:
+            errors.add("missing-snap-envelope")
+        if not errors:
+            timing = receipts[0]["timing"]
+            raw_start, raw_end = envelope
+            if not raw_start <= timing["start_100ns"] <= timing["end_100ns"] == raw_end:
+                errors.add("snap-envelope-mismatch")
+            if timing["status"] and timing["status"] != load["status"]:
+                errors.add("snap-status-mismatch")
+            if not errors:
+                row["runtime_snap_timings"].append(timing)
+        row["runtime_snap_invalid"].extend({"ordinal": ordinal, "reason": reason}
+                                           for reason in sorted(errors))
+    return len(unattributed) + unidentified
+
+
 def parse_installer_phases(lines, max_rows=512):
     """Attribute bounded startup and runtime receipts to exact installer lifetimes.
 
@@ -370,6 +500,9 @@ def parse_installer_phases(lines, max_rows=512):
     sc_records = []
     sc_overflow = 0
     sc_unidentified = 0
+    snap_records = []
+    snap_overflow = 0
+    snap_unidentified = 0
     birth_pi = {}
     uncertain_lifetimes = set()
     uncertain_assignments = set()
@@ -393,6 +526,15 @@ def parse_installer_phases(lines, max_rows=512):
                     sc_unidentified += 1
                 else:
                     sc_records.append(sc_record)
+        if _SNAP_MARKER in line:
+            if len(snap_records) + snap_unidentified >= max_rows * _SNAP_RECORDS_PER_ROW:
+                snap_overflow += 1
+            else:
+                snap_record = _snap_receipt(line)
+                if snap_record is None:
+                    snap_unidentified += 1
+                else:
+                    snap_records.append(snap_record)
         tick_match = _TICK.search(line)
         tick = int(tick_match.group(1)) if tick_match else None
         birth = _BIRTH.search(line)
@@ -432,6 +574,7 @@ def parse_installer_phases(lines, max_rows=512):
                     "invalid": [],
                     "runtime_loads": [], "runtime_loader_invalid": [],
                     "runtime_sc_intervals": [], "runtime_sc_invalid": [],
+                    "runtime_snap_timings": [], "runtime_snap_invalid": [],
                 }
                 pi_match = _BIRTH_PI.search(line)
                 if pi_match is not None:
@@ -615,10 +758,13 @@ def parse_installer_phases(lines, max_rows=512):
         batches, uncertain_lifetimes, uncertain_assignments,
         runtime_identity_overflow or sc_overflow != 0, phase_envelopes,
         max_rows * _SC_RECORDS_PER_ROW)
+    snap_unattributed = _attribute_snap_timings(snap_records, snap_unidentified, by_pid, rows,
+        uncertain_lifetimes, runtime_identity_overflow or snap_overflow != 0, phase_envelopes)
     return {"rows": sorted(rows.values(), key=lambda row: (row["birth_100ns"], row["pid"])),
             "overflow": overflow, "runtime_loader_overflow": runtime_overflow,
             "runtime_loader_unattributed": runtime_unattributed,
-            "runtime_sc_overflow": sc_overflow, "runtime_sc_unattributed": sc_unattributed}
+            "runtime_sc_overflow": sc_overflow, "runtime_sc_unattributed": sc_unattributed,
+            "runtime_snap_overflow": snap_overflow, "runtime_snap_unattributed": snap_unattributed}
 
 
 def main():
