@@ -109,8 +109,9 @@ pub(crate) fn require_root(site: &'static [u8]) -> RootSchedulingWitness {
 }
 
 /// The root's one decision whether an unentered StartDevice is dispatched now (#658). While
-/// an AddDevice turn is parked, only the turn owner's drive starts a devnode. Every other
-/// START stays unentered in its batch, and the turn's release redrives it.
+/// an AddDevice turn is parked, only the turn owner's drive starts a devnode. While a queued
+/// callback is held, no drive does (#850). A deferred START stays unentered in its batch, and
+/// the end of what held it redrives it.
 pub(crate) fn start_device_admission(
     root: &RootSchedulingWitness,
 ) -> nt_driver_start::StartDeviceAdmission {
@@ -118,23 +119,34 @@ pub(crate) fn start_device_admission(
     let admission = nt_driver_start::start_device_admission(
         signals.add_device_exclusive(),
         signals.add_device_owner_drive(),
+        queued_callback_held(),
     );
-    if admission == nt_driver_start::StartDeviceAdmission::AfterAddDeviceTurn {
+    if admission == nt_driver_start::StartDeviceAdmission::AfterParkedTurn {
         ParkedTurnPublisher::for_root(root).defer_start();
     }
     admission
 }
 
-/// Whether a START deferred behind the AddDevice turn is admissible again: work ready now.
-pub(super) fn deferred_start_ready() -> bool {
-    let signals = local().parked_turns;
-    !signals.add_device_exclusive() && signals.start_deferred()
+/// A queued callback is unsettled, or its fence outlives it.
+fn queued_callback_held() -> bool {
+    local().parked_turns.queued_callback_exclusive()
+        || unsafe { crate::driver_launch::unsettled_queued_callback() }
 }
 
-/// Consume the wake of a START deferred behind the AddDevice turn, once that turn is gone.
+/// Nothing parked on the root keeps a START unentered.
+fn starts_released() -> bool {
+    !local().parked_turns.add_device_exclusive() && !queued_callback_held()
+}
+
+/// Whether a deferred START is admissible again: work ready now.
+pub(super) fn deferred_start_ready() -> bool {
+    local().parked_turns.start_deferred() && starts_released()
+}
+
+/// Consume the wake of a deferred START, once nothing holds it back.
 /// The root then redrives its batches before it waits for another event.
 pub(super) fn take_deferred_start_wake(turns: &ParkedTurns) -> bool {
-    !local().parked_turns.add_device_exclusive() && turns.publisher.take_start_deferred()
+    starts_released() && turns.publisher.take_start_deferred()
 }
 
 /// One prepared receive belongs to this exact File entry parent. Fence the
