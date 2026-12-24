@@ -264,6 +264,27 @@ impl Fat32Geometry {
             root_cluster,
         })
     }
+
+    /// The volume's size, given its FSInfo sector. An unsigned sector, or a free-cluster count
+    /// that is unknown or impossible, has no size rather than a guessed one.
+    pub fn volume_size(&self, fs_info: &[u8]) -> Option<crate::VolumeSizeInformation> {
+        let field = |offset| le_u32(fs_info, offset).ok();
+        let total = (self.total_sectors - self.data_start_sector) / self.sectors_per_cluster;
+        let available = field(488)?;
+        if field(0)? != 0x4161_5252
+            || field(484)? != 0x6141_7272
+            || field(508)? != 0xaa55_0000
+            || available > total
+        {
+            return None;
+        }
+        Some(crate::VolumeSizeInformation {
+            total_allocation_units: u64::from(total),
+            available_allocation_units: u64::from(available),
+            sectors_per_allocation_unit: self.sectors_per_cluster,
+            bytes_per_sector: self.bytes_per_sector,
+        })
+    }
 }
 
 pub fn checked_partition_lba(partition_start: u64, relative_sector: u32) -> Option<u64> {

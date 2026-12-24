@@ -467,59 +467,6 @@ pub(crate) fn fat_volume_identity(fs: &Fat32) -> (u32, &[u8]) {
     (fs.volume_serial, &fs.volume_label[..label_len])
 }
 
-/// Read the FAT32 FSInfo sector and return the mounted volume's real allocation geometry.
-/// An unknown or invalid free-cluster count remains unavailable rather than becoming a guessed
-/// success result.
-pub(crate) unsafe fn fat_volume_size(fs: &Fat32) -> Option<nt_fs::VolumeSizeInformation> {
-    if fs.bps == 0
-        || fs.spc == 0
-        || fs.total_sectors <= fs.data_start
-        || fs.fs_info_sector == 0
-    {
-        return None;
-    }
-    let disk_lba = nt_fs::checked_partition_lba(fs.volume_start_lba, fs.fs_info_sector)?;
-    let census_started = fs.census.then(disk_census_ticks);
-    let status = read_owner_sector(
-        fs.io_owner,
-        fs.ahci_vaddr,
-        fs.dma_vaddr,
-        fs.dma_paddr,
-        disk_lba,
-    );
-    disk_census_record(
-        nt_ahci::IoOperation::Read,
-        census_started,
-        1,
-        !status.is_completed(),
-    );
-    fat_direct_read_census_record(census_started, 1, nt_ahci::FatOneSectorCallsite::Other);
-    if !status.is_completed() {
-        report_fat_read_failure(b"[fat-fsinfo]", fs.fs_info_sector as u64, 1, status.diagnostic());
-        return None;
-    }
-    let base = fs.dma_vaddr + AHCI_DMA_DATA_OFFSET;
-    let lead = core::ptr::read_unaligned(base as *const u32);
-    let structure = core::ptr::read_unaligned((base + 484) as *const u32);
-    let trail = core::ptr::read_unaligned((base + 508) as *const u32);
-    let available = core::ptr::read_unaligned((base + 488) as *const u32);
-    let total = (fs.total_sectors - fs.data_start) / fs.spc;
-    if lead != 0x4161_5252
-        || structure != 0x6141_7272
-        || trail != 0xaa55_0000
-        || available == u32::MAX
-        || available > total
-    {
-        return None;
-    }
-    Some(nt_fs::VolumeSizeInformation {
-        total_allocation_units: total as u64,
-        available_allocation_units: available as u64,
-        sectors_per_allocation_unit: fs.spc,
-        bytes_per_sector: fs.bps,
-    })
-}
-
 /// First disk sector of a cluster.
 pub(crate) fn fat_cluster_sector(fs: &Fat32, cluster: u32) -> u32 {
     fs.data_start + (cluster - 2) * fs.spc
@@ -1637,6 +1584,13 @@ unsafe fn fat32_mount_for_owner(
     let partition_sectors = esp.sector_count()?;
     read_disk_sector_into(owner, ahci_vaddr, dma_vaddr, dma_paddr, esp.first_lba, &mut sector)?;
     let geometry = nt_fs::Fat32Geometry::parse(&sector, partition_sectors).ok()?;
+    print_str(b"[fat-mount-bpb] dirty=");
+    print_u64(u64::from(geometry.volume_dirty));
+    print_str(b"\n");
+    // Nothing writes this FAT volume after mount, and the disk belongs to the native storage
+    // stack by the time most size queries arrive, so its recorded free count is read once here.
+    let fs_info_lba = nt_fs::checked_partition_lba(esp.first_lba, geometry.fs_info_sector)?;
+    read_disk_sector_into(owner, ahci_vaddr, dma_vaddr, dma_paddr, fs_info_lba, &mut sector)?;
     let snapshot_start_lba = header.disk_sectors()?;
     let mounted = Fat32 {
         census: matches!(owner, FatIoOwner::Executive),
@@ -1651,7 +1605,7 @@ unsafe fn fat32_mount_for_owner(
         bps: geometry.bytes_per_sector,
         spc: geometry.sectors_per_cluster,
         total_sectors: geometry.total_sectors,
-        fs_info_sector: geometry.fs_info_sector,
+        size: geometry.volume_size(&sector),
         volume_serial: geometry.volume_serial,
         volume_label: geometry.volume_label,
         volume_dirty: geometry.volume_dirty,
@@ -1661,9 +1615,6 @@ unsafe fn fat32_mount_for_owner(
     };
     print_str(b"[fat-mount] partition-guid=");
     print_str(&nt_fs::format_gpt_guid(mounted.partition_guid));
-    print_str(b"\n");
-    print_str(b"[fat-mount-bpb] dirty=");
-    print_u64(u64::from(sector[0x41] & 1));
     print_str(b"\n");
     Some(mounted)
 }
