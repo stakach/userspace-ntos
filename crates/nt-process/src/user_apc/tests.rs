@@ -5,6 +5,7 @@ const APC: UserApc = UserApc {
     normal_context: 2,
     system_argument1: 3,
     system_argument2: 4,
+    options: nt_types::UserApcOptions::NONE,
 };
 
 fn fixture() -> (ProcessManager, ProcessId, ThreadId) {

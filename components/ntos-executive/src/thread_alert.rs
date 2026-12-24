@@ -18,17 +18,26 @@ fn key(handler: &ExecNtHandler, tid: u64) -> Result<ThreadKey, u32> {
     })
 }
 
+/// A caller may alert only threads of its own process.
+fn target(handler: &ExecNtHandler, tid: u64) -> Result<ThreadKey, u32> {
+    let target = key(handler, tid)?;
+    let caller_pid = handler.pm_pid_for_pi(handler.pi).ok_or(nt_process::STATUS_INVALID_CID)?;
+    if target.process_id == caller_pid {
+        Ok(target)
+    } else {
+        Err(nt_process::STATUS_ACCESS_DENIED)
+    }
+}
+
+pub(super) fn check_target(handler: &ExecNtHandler, tid: u64) -> Result<(), u32> {
+    target(handler, tid).map(|_| ())
+}
+
 pub(super) unsafe fn alert(handler: &ExecNtHandler, tid: u64) -> u32 {
-    let target = match key(handler, tid) {
+    let target = match target(handler, tid) {
         Ok(key) => key,
         Err(status) => return status,
     };
-    let Some(caller_pid) = handler.pm_pid_for_pi(handler.pi) else {
-        return nt_process::STATUS_INVALID_CID;
-    };
-    if target.process_id != caller_pid {
-        return nt_process::STATUS_ACCESS_DENIED;
-    }
     match (&mut *core::ptr::addr_of_mut!(ALERTS)).alert(target) {
         Ok(()) => 0,
         Err(()) => nt_fs::STATUS_INSUFFICIENT_RESOURCES,

@@ -31,10 +31,11 @@ impl ExecNtHandler {
             }
         };
         if alertable {
-            match unsafe { self.try_deliver_current_user_apc(0x0000_00C0) } {
-                Ok(true) => return DelayExecutionCapture::Immediate(0x0000_00C0),
-                Ok(false) => {}
-                Err(status) => return DelayExecutionCapture::Immediate(status),
+            match unsafe { self.interrupt_alertable_wait() } {
+                Ok(Some(status)) | Err(status) => {
+                    return DelayExecutionCapture::Immediate(status);
+                }
+                Ok(None) => {}
             }
         }
         DELAY_TRACE_COUNT.fetch_add(1, Ordering::Relaxed);

@@ -10,14 +10,12 @@ impl CapturedAmd64Context {
         &self,
         application: &[u64; 18],
         highest_user_address: u64,
-        test_alert: bool,
     ) -> Result<LegacyContextRestore, CodecError> {
         let plan = self.prepare_continue(
             application[0],
             application[1],
             application[2],
             highest_user_address,
-            test_alert,
         )?;
         Ok(complete_application_registers(plan, application))
     }

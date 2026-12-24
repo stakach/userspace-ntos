@@ -381,6 +381,7 @@ impl ExecNtHandler {
                             normal_context: apc_context,
                             system_argument1: request.iosb,
                             system_argument2: 0,
+                            options: nt_types::UserApcOptions::NONE,
                         };
                         if let Some(target) = thread_id {
                             if self.pm.queue_kernel_user_apc(target, apc).is_ok() {

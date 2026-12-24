@@ -55,7 +55,7 @@ fn debug_continuation_keeps_canonical_resume_controls_and_selects_debug() {
     let mut input = context(0x10);
     debug(&mut input, [0x1000, 0x2000, 0x3000, 0x4000, 0xdead, 1]);
     let result = input
-        .prepare_continue(0x1234, 0x9876, 0x202, HIGHEST, false)
+        .prepare_continue(0x1234, 0x9876, 0x202, HIGHEST)
         .unwrap();
     assert_eq!(result.register_mask, 7);
     assert_eq!(&result.registers[..3], &[0x1234, 0x9876, 0x202]);
@@ -140,10 +140,6 @@ fn partial_set_still_obeys_nt5_native_cs_selection_and_extended_state_rejection(
             Err(CodecError::UnsupportedExtendedState)
         );
     }
-    assert_eq!(
-        context(0x10).prepare_continue(1, 2, 0x202, HIGHEST, true),
-        Err(CodecError::UnsupportedTestAlert)
-    );
 }
 
 #[test]

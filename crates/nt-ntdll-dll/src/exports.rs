@@ -22922,8 +22922,8 @@ pub unsafe extern "system" fn rtl_virtual_unwind(
 ///
 /// ReactOS enters this symbol with `RSP` pointing at an amd64 `CONTEXT` frame. The first four qwords
 /// are `P1Home..P4Home`, used as `(NormalContext, SystemArgument1, SystemArgument2, NormalRoutine)`.
-/// After the optional normal routine returns, resume the delivered context through our real
-/// `RtlRestoreContext` path.
+/// After the optional normal routine returns, `NtContinueEx` resumes the delivered context, or
+/// enters here again with the thread's next queued APC.
 ///
 /// # Safety
 /// Entered only by the executive/kernel with a valid `CONTEXT` frame at `RSP`.
@@ -22941,13 +22941,16 @@ pub unsafe extern "C" fn ki_user_apc_dispatcher() -> ! {
         "mov rdx, [rsp + 0x08]",
         "mov r8,  [rsp + 0x10]",
         "call r10",
-        // RtlRestoreContext(ContextRecord=rsp, ExceptionRecord=NULL). Does not return.
+        // NtContinueEx(ContextRecord=rsp, ContinueArgument). Returns only if it is refused.
         "1:",
         "mov rcx, rsp",
-        "xor edx, edx",
-        "call {restore_context}",
+        "lea rdx, [rsp + 0x4f0]",
+        "call {continue_ex}",
+        "mov ecx, eax",
+        "call {raise_status}",
         "int3",
-        restore_context = sym rtl_restore_context,
+        continue_ex = sym nt_ntdll::trap_stubs::nt_continue_ex,
+        raise_status = sym rtl_raise_status,
     );
 }
 

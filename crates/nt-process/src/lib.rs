@@ -318,11 +318,14 @@ pub struct UserApc {
     pub normal_context: u64,
     pub system_argument1: u64,
     pub system_argument2: u64,
+    pub options: nt_types::UserApcOptions,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum KernelUserApcSource {
     Timer(u64),
+    /// The `UserApcReserve` object the APC was queued with.
+    Reserve(u64),
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -334,6 +337,8 @@ struct QueuedUserApc {
 }
 
 mod user_apc;
+pub mod thread_alert;
+pub mod reserve_object;
 pub use user_apc::UserApcClaim;
 
 struct IdTable<T> {
@@ -924,6 +929,9 @@ pub enum HandleObject {
     Event(nt_types::ObjectId),
     /// Generation-protected Object Manager identity of a keyed rendezvous object.
     KeyedEvent(u64),
+    /// A `UserApcReserve` or `IoCompletionReserve` object, named by an identity that is never
+    /// reused.
+    Reserve { kind: reserve_object::ReserveKind, identity: u64 },
     /// An I/O Manager `FILE_OBJECT`. The identifier belongs to the backing filesystem service.
     File(u64),
     /// An I/O Manager `FILE_OBJECT` plus the device route that owned it at create/open time.
@@ -1160,6 +1168,7 @@ pub struct NtThread {
     thread_name_len: u16,
     thread_name: Vec<u16>,
     user_apc_queue: VecDeque<QueuedUserApc>,
+    alerts: thread_alert::ThreadAlerts,
 }
 
 /// Allocation-free, invisible activation of a dormant hosted ETHREAD. The host prepares this
@@ -3181,12 +3190,15 @@ impl ProcessManager {
         if self.user_apc_manager_identity == 0 {
             self.user_apc_manager_identity = user_apc::allocate_identity()?;
         }
-        thread.user_apc_queue.push_back(QueuedUserApc {
-            apc,
-            source,
-            identity,
-            claimed: false,
-        });
+        let queued = QueuedUserApc { apc, source, identity, claimed: false };
+        // A special APC precedes the others, but not one that is already being delivered.
+        let position = if apc.options.special {
+            thread.user_apc_queue.iter()
+                .position(|queued| !queued.claimed && !queued.apc.options.special)
+        } else {
+            None
+        };
+        thread.user_apc_queue.insert(position.unwrap_or(thread.user_apc_queue.len()), queued);
         Ok(())
     }
 

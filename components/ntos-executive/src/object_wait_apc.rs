@@ -95,6 +95,19 @@ pub(crate) unsafe fn request(handler: &mut ExecNtHandler, tid: u64) -> bool {
     true
 }
 
+/// End the thread's parked alertable wait with `STATUS_ALERTED`.
+pub(crate) unsafe fn alert(handler: &mut ExecNtHandler, tid: u64) -> bool {
+    let Some((identity, _)) = object_waiter_alertable_for_tid(tid) else {
+        return false;
+    };
+    let ended =
+        object_wait_reply::select(identity, u64::from(crate::exec_handler::STATUS_ALERTED)).is_some();
+    if ended {
+        object_wait_reply::redrive(handler);
+    }
+    ended
+}
+
 /// Publish intent against the still-live owner before any teardown callout can reenter.
 pub(crate) unsafe fn request_thread(handler: &ExecNtHandler, tid: u64) -> usize {
     let table = &mut *core::ptr::addr_of_mut!(OBJECT_WAITERS);

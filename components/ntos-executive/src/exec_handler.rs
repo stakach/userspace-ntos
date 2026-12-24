@@ -256,6 +256,11 @@ mod virtual_memory_protect;
 mod virtual_memory_query;
 #[path = "exec_mapped_files.rs"]
 mod mapped_files;
+#[path = "exec_thread_alerts.rs"]
+mod thread_alerts;
+#[path = "exec_reserve_objects.rs"]
+mod reserve_objects;
+pub(crate) use thread_alerts::STATUS_ALERTED;
 
 #[path = "exec_virtual_memory_flush.rs"]
 mod virtual_memory_flush;
@@ -1564,6 +1569,7 @@ fn trace_handle_object_for(nt: &ExecNtHandler, handle: u64) {
             print_hex_u64(target.generation);
         }
         Some(nt_process::HandleObject::IoCompletion(_)) => print_str(b"io-completion"),
+        Some(nt_process::HandleObject::Reserve { .. }) => print_str(b"reserve"),
         Some(nt_process::HandleObject::RegistryKey(_)) => print_str(b"registry-key"),
         Some(nt_process::HandleObject::Process(_)) => print_str(b"process"),
         Some(nt_process::HandleObject::Thread(_)) => print_str(b"thread"),
@@ -9181,8 +9187,9 @@ impl ExecNtHandler {
         0
     }
 
-    unsafe fn nt_continue(&mut self, args: &[u64]) -> u32 {
-        let context_ptr = args.first().copied().unwrap_or(0);
+    /// NtContinue(*Context, BOOLEAN TestAlert) and
+    /// NtContinueEx(*Context, *KCONTINUE_ARGUMENT or BOOLEAN).
+    unsafe fn nt_continue(&mut self, context_ptr: u64, test_alert: bool) -> u32 {
         if context_ptr == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
@@ -9201,10 +9208,18 @@ impl ExecNtHandler {
         };
         let context = match captured.prepare_continue(
             self.current_resume_ip, self.current_sp, self.current_flags,
-            HIGHEST_USER_ADDRESS, nt_boolean_arg(args.get(1).copied().unwrap_or(0)),
+            HIGHEST_USER_ADDRESS,
         ) {
             Ok(context) => context,
             Err(error) => return error.status(),
+        };
+        let context = if test_alert {
+            match self.test_alert_on_continue(tcb, context) {
+                Ok(context) => context,
+                Err(status) => return status,
+            }
+        } else {
+            context
         };
 
         let trace = NT_CONTINUE_TRACE_N.fetch_add(1, Ordering::Relaxed);
@@ -10661,11 +10676,18 @@ impl ExecNtHandler {
     fn mint_typed_keyed_event_handle(
         &mut self, identity: u64, access: u32, attributes: u32,
     ) -> Result<u64, u32> {
-        let pid = self.pm_pid_for_pi(self.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         self.keyed_event_index_for_identity(identity).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        self.publish_current_process_handle(nt_process::HandleObject::KeyedEvent(identity),
+            Self::map_keyed_event_access(access), attributes)
+    }
+
+    /// Give the caller a handle to `object`, with the OBJ_INHERIT of `attributes`.
+    pub(crate) fn publish_current_process_handle(
+        &mut self, object: nt_process::HandleObject, access: u32, attributes: u32,
+    ) -> Result<u64, u32> {
+        let pid = self.pm_pid_for_pi(self.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         let reservation = self.reserve_current_process_handle_slot(attributes)?;
-        if let Err(status) = self.pm.bind_reserved_handle(reservation,
-            nt_process::HandleObject::KeyedEvent(identity), Self::map_keyed_event_access(access)) {
+        if let Err(status) = self.pm.bind_reserved_handle(reservation, object, access) {
             let _ = self.pm.cancel_reserved_handle(reservation);
             return Err(status);
         }
@@ -12086,10 +12108,9 @@ impl ExecNtHandler {
             return status;
         }
         if alertable {
-            match unsafe { self.try_deliver_current_user_apc(0x0000_00C0) } {
-                Ok(true) => return 0x0000_00C0,
-                Ok(false) => {}
-                Err(status) => return status,
+            match unsafe { self.interrupt_alertable_wait() } {
+                Ok(Some(status)) | Err(status) => return status,
+                Ok(None) => {}
             }
         }
         if let Some(timeout) = timeout_interval.map(PendingWaitTimeout::from_interval) {
@@ -12219,10 +12240,9 @@ impl ExecNtHandler {
         }
 
         if alertable {
-            match unsafe { self.try_deliver_current_user_apc(0x0000_00C0) } {
-                Ok(true) => return 0x0000_00C0,
-                Ok(false) => {}
-                Err(status) => return status,
+            match unsafe { self.interrupt_alertable_wait() } {
+                Ok(Some(status)) | Err(status) => return status,
+                Ok(None) => {}
             }
         }
         crate::hot_service_cost_census::record_wait_timeout(timeout_interval);
@@ -12797,7 +12817,10 @@ impl ExecNtHandler {
             .ok_or(nt_io_completion::STATUS_INVALID_HANDLE)?;
         let object_id = match self.pm.lookup_handle(pid, handle as nt_process::Handle) {
             Some(nt_process::HandleObject::IoCompletion(object_id)) => object_id,
-            _ => return Err(nt_io_completion::STATUS_INVALID_HANDLE),
+            None if !nt_process::reserve_object::is_pseudo_handle(handle) => {
+                return Err(nt_io_completion::STATUS_INVALID_HANDLE);
+            }
+            _ => return Err(nt_process::native_handle::STATUS_OBJECT_TYPE_MISMATCH),
         };
         let granted = self
             .pm
@@ -13025,6 +13048,7 @@ impl ExecNtHandler {
             normal_context: apc_context,
             system_argument1: iosb,
             system_argument2: 0,
+            options: nt_types::UserApcOptions::NONE,
         };
         match self.pm.queue_kernel_user_apc(tid, apc) {
             Ok(target_tid) => {
@@ -17624,6 +17648,7 @@ impl ExecNtHandler {
                 | nt_process::HandleObject::DiskFile { .. }
                 | nt_process::HandleObject::OverlayFile(_) => b"File",
                 nt_process::HandleObject::IoCompletion(_) => b"IoCompletion",
+                nt_process::HandleObject::Reserve { kind, .. } => kind.type_name(),
                 nt_process::HandleObject::RegistryKey(_) => b"Key",
                 nt_process::HandleObject::ObjectDirectory(_) => b"Directory",
                 // The provider type's registered name is not yet projected for either.
@@ -17944,6 +17969,8 @@ impl ExecNtHandler {
             b"Token",
             b"DebugObject",
             b"KeyedEvent",
+            b"UserApcReserve",
+            b"IoCompletionReserve",
             b"Object",
         ]
     }
@@ -32688,6 +32715,7 @@ impl ExecNtHandler {
                                 system_argument1: expiration.system_time_100ns & 0xffff_ffff,
                                 system_argument2: (expiration.system_time_100ns >> 32)
                                     & 0xffff_ffff,
+                                options: nt_types::UserApcOptions::NONE,
                             },
                         ) {
                             Ok(inserted) => (nt_fs::STATUS_SUCCESS, inserted),
@@ -34320,44 +34348,12 @@ impl ExecNtHandler {
             },
             NativeService::NtGetContextThread => unsafe { self.nt_get_context_thread(args) },
             NativeService::NtSetContextThread => unsafe { self.nt_set_context_thread(args) },
-            NativeService::NtQueueApcThread => {
-                let Some(caller_pid) = self.pm_pid_for_pi(self.pi) else {
-                    return nt_process::STATUS_INVALID_HANDLE;
-                };
-                let Ok(current_tid) = nt_process::ThreadId::try_from(self.current_tid) else {
-                    return nt_process::STATUS_INVALID_HANDLE;
-                };
-                let apc = nt_process::UserApc {
-                    routine: args[1],
-                    normal_context: args[2],
-                    system_argument1: args[3],
-                    system_argument2: args[4],
-                };
-                match self
-                    .pm
-                    .queue_user_apc(caller_pid, current_tid, args[0], apc)
-                {
-                    Ok(target_tid) => {
-                        print_str(b"[apc] NtQueueApcThread pi=");
-                        print_u64(self.pi as u64);
-                        print_str(b" caller_tid=");
-                        print_u64(self.current_tid);
-                        print_str(b" target_tid=");
-                        print_u64(target_tid as u64);
-                        print_str(b" routine=0x");
-                        print_hex_u64(apc.routine);
-                        print_str(b"\n");
-                        let _ = unsafe {
-                            crate::service_sec_image::reconcile_user_apc_waits(
-                                self,
-                                target_tid as u64,
-                            )
-                        };
-                        0
-                    }
-                    Err(status) => status,
-                }
-            }
+            NativeService::NtQueueApcThread => unsafe { self.nt_queue_apc_thread(args) },
+            NativeService::NtQueueApcThreadEx => unsafe { self.nt_queue_apc_thread_ex(args) },
+            NativeService::NtQueueApcThreadEx2 => unsafe { self.nt_queue_apc_thread_ex2(args) },
+            NativeService::NtAllocateReserveObject => unsafe {
+                self.nt_allocate_reserve_object(args)
+            },
             NativeService::NtQueryInformationThread => unsafe {
                 self.nt_query_information_thread(
                     args[0],
@@ -35836,7 +35832,10 @@ impl ExecNtHandler {
             NativeService::NtOpenThreadTokenEx => unsafe {
                 self.nt_open_thread_token(args, true, ctx.previous_mode)
             },
-            NativeService::NtContinue => unsafe { self.nt_continue(args) },
+            NativeService::NtContinue => unsafe {
+                self.nt_continue(args[0], nt_boolean_arg(args[1]))
+            },
+            NativeService::NtContinueEx => unsafe { self.nt_continue_ex(args) },
             NativeService::NtRaiseException => unsafe { self.nt_raise_exception(args) },
             // An active callback is consumed by the continuation path in `service_sec_image`
             // before ordinary dispatch. Reaching the handler means this thread has no callback
@@ -38553,9 +38552,11 @@ impl ExecNtHandler {
             NativeService::NtUnmapViewOfSection => unsafe {
                 self.nt_unmap_view_of_section(args[0], args[1])
             },
-            NativeService::NtTestAlert => match unsafe { self.try_deliver_current_user_apc(0) } {
-                Ok(_) => 0,
-                Err(status) => status,
+            NativeService::NtTestAlert => unsafe { self.nt_test_alert() },
+            NativeService::NtAlertThread => unsafe { self.nt_alert_thread(args, ctx.previous_mode) },
+            NativeService::NtAlertResumeThread => unsafe { self.nt_alert_resume_thread(args) },
+            NativeService::NtAlertMultipleThreadByThreadId => unsafe {
+                self.nt_alert_multiple_thread_by_thread_id(args)
             },
             NativeService::NtAlertThreadByThreadId => unsafe {
                 crate::thread_alert::alert(self, args[0])
@@ -40900,48 +40901,8 @@ impl ExecNtHandler {
                 }
                 nt_io_completion::STATUS_SUCCESS
             },
-            NativeService::NtSetIoCompletion => {
-                const IO_COMPLETION_MODIFY_STATE: u32 = 0x2;
-                let object_id = match self.io_completion_id_for(args[0], IO_COMPLETION_MODIFY_STATE)
-                {
-                    Ok(id) => id,
-                    Err(status) => {
-                        trace_io_completion(
-                            self.pi,
-                            b"set-resolve-failed",
-                            args[0],
-                            None,
-                            status,
-                            None,
-                            0,
-                            args[1],
-                            args[2],
-                            0,
-                        );
-                        return status;
-                    }
-                };
-                let packet = nt_io_completion::CompletionPacket {
-                    key_context: args[1],
-                    apc_context: args[2],
-                    status: nt_ulong_arg(args[3]),
-                    information: args[4],
-                };
-                let status = self.post_io_completion_packet(object_id, packet);
-                trace_io_completion(
-                    self.pi,
-                    b"set",
-                    args[0],
-                    Some(object_id),
-                    status,
-                    self.io_completion_ports.depth(object_id).ok(),
-                    0,
-                    args[1],
-                    args[2],
-                    0,
-                );
-                status
-            }
+            NativeService::NtSetIoCompletion => unsafe { self.nt_set_io_completion(args) },
+            NativeService::NtSetIoCompletionEx => unsafe { self.nt_set_io_completion_ex(args) },
             NativeService::NtRemoveIoCompletion => unsafe { self.nt_remove_io_completion(args) },
             NativeService::NtRemoveIoCompletionEx => unsafe {
                 self.nt_remove_io_completion_ex(args)

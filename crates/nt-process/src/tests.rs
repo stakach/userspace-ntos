@@ -443,6 +443,7 @@ fn queue_user_apc_requires_thread_set_context_access() {
         normal_context: 0x2222,
         system_argument1: 0x3333,
         system_argument2: 0x4444,
+        options: nt_types::UserApcOptions::NONE,
     };
 
     assert_eq!(
@@ -469,6 +470,7 @@ fn queue_user_apc_supports_current_thread_pseudo_handle() {
         normal_context: 0x20,
         system_argument1: 0x30,
         system_argument2: 0x40,
+        options: nt_types::UserApcOptions::NONE,
     };
 
     assert_eq!(pm.queue_user_apc(pid, tid, u64::MAX - 1, apc), Ok(tid));
@@ -486,6 +488,7 @@ fn kernel_user_apc_targets_resolved_thread_without_user_handle() {
         normal_context: 0x2220,
         system_argument1: 0x3330,
         system_argument2: 0x4440,
+        options: nt_types::UserApcOptions::NONE,
     };
 
     assert_eq!(pm.queue_kernel_user_apc(user, apc), Ok(user));
@@ -510,7 +513,7 @@ fn a_queued_kernel_user_apc_is_found_by_its_source_on_any_thread() {
     let first = pm.create_thread(pid, 0x1000, 0, false).unwrap();
     let second = pm.create_thread(pid, 0x1000, 0, false).unwrap();
     let timer = KernelUserApcSource::Timer(41);
-    let apc = UserApc { routine: 0x1110, normal_context: 0, system_argument1: 0, system_argument2: 0 };
+    let apc = UserApc { routine: 0x1110, normal_context: 0, system_argument1: 0, system_argument2: 0, options: nt_types::UserApcOptions::NONE };
 
     assert!(!pm.has_kernel_user_apc_source(timer));
     assert_eq!(pm.queue_kernel_user_apc_once(second, timer, apc), Ok(true));
@@ -535,6 +538,7 @@ fn kernel_owned_user_apc_is_unique_and_exactly_removable() {
         normal_context: 0x2220,
         system_argument1: 0x3330,
         system_argument2: 0x4440,
+        options: nt_types::UserApcOptions::NONE,
     };
     let apc_2 = UserApc {
         routine: 0x5550,
@@ -570,6 +574,7 @@ fn user_apc_queue_is_growable_fifo() {
                     normal_context: index as u64 + 0x100,
                     system_argument1: index as u64 + 0x200,
                     system_argument2: index as u64 + 0x300,
+                    options: nt_types::UserApcOptions::NONE,
                 },
             ),
             Ok(tid)
@@ -583,6 +588,7 @@ fn user_apc_queue_is_growable_fifo() {
                 normal_context: index as u64 + 0x100,
                 system_argument1: index as u64 + 0x200,
                 system_argument2: index as u64 + 0x300,
+                options: nt_types::UserApcOptions::NONE,
             })
         );
     }
@@ -607,6 +613,7 @@ fn user_apc_queue_rejects_system_and_terminated_threads() {
         normal_context: 2,
         system_argument1: 3,
         system_argument2: 4,
+        options: nt_types::UserApcOptions::NONE,
     };
 
     assert_eq!(
