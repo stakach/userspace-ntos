@@ -4,8 +4,9 @@
 //! owned page-in row holds the child's Reply from admission to its one send, so a Pending READ
 //! is a retained continuation, never an error. Until the exact settlement the root admits only
 //! notifications, which drive storage completion without other ingress, provider resume or
-//! entry into the held provider. A held Receive parent has no cancellation settlement, so a
-//! failed or uncertain page-in retains every owner and stops the root.
+//! entry into the held provider. A page-in that cannot complete ends the child's Call with an
+//! exception, a restarted instruction or a cancellation, and each of those settles the parent.
+//! Only a contradiction in the row itself retains every owner and stops the root.
 
 use crate::receive_stop_receipt::PageInIdentityStop;
 
@@ -49,6 +50,8 @@ enum Phase {
     Reading,
     Mapped,
     ReplyEntered,
+    /// The Call ended without a Reply: its exception was delivered or it was cancelled.
+    Ended,
     Retained(u32),
 }
 
@@ -98,7 +101,9 @@ impl<C: Copy, K: Copy, P: Copy> ReceiveChildPageIn<C, K, P> {
         }
         match event {
             ReceiveChildRootEvent::Notification => ReceiveChildRootAction::ServicePageIn,
-            ReceiveChildRootEvent::SelectedChild if self.phase == Phase::ReplyEntered => {
+            ReceiveChildRootEvent::SelectedChild
+                if matches!(self.phase, Phase::ReplyEntered | Phase::Ended) =>
+            {
                 ReceiveChildRootAction::SettleFirst
             }
             ReceiveChildRootEvent::SelectedChild =>
@@ -128,17 +133,35 @@ impl<C: Copy, K: Copy, P: Copy> ReceiveChildPageIn<C, K, P> {
         self.advance(Phase::Mapped, Phase::ReplyEntered)
     }
 
-    /// A failed, cancelled or uncertain page-in. The first status is retained.
+    /// The child's Call ended without a Reply. An entered Reply may have been sent, so its
+    /// Call cannot end this way.
+    pub fn end_call(&mut self) -> Result<(), ReceiveChildPageInError> {
+        self.advance_unreplied(Phase::Ended)
+    }
+
+    /// The mapping changed under the page-in: recorded before the one Reply that restarts the
+    /// instruction, whether or not the old page was installed.
+    pub fn enter_restart(&mut self) -> Result<(), ReceiveChildPageInError> {
+        self.advance_unreplied(Phase::ReplyEntered)
+    }
+
+    fn advance_unreplied(&mut self, to: Phase) -> Result<(), ReceiveChildPageInError> {
+        let from = if self.phase == Phase::Mapped { Phase::Mapped } else { Phase::Reading };
+        self.advance(from, to)
+    }
+
+    /// A page-in whose own state is contradictory. The first status is retained.
     pub fn retain(&mut self, status: u32) {
         if self.retained_status().is_none() {
             self.phase = Phase::Retained(status);
         }
     }
 
-    /// The entered Reply has a positive acknowledgement and checked Free.
+    /// The entered Reply has a positive acknowledgement and checked Free, or the Call ended
+    /// without one.
     pub fn acknowledge(self) -> Result<ReceiveChildPageInSettled<C, K, P>, (ReceiveChildPageInError, Self)> {
         match self.phase {
-            Phase::ReplyEntered => Ok(ReceiveChildPageInSettled {
+            Phase::ReplyEntered | Phase::Ended => Ok(ReceiveChildPageInSettled {
                 child: self.child,
                 admission: self.admission,
                 parent: self.parent,

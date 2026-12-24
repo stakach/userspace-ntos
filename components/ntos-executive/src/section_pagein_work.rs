@@ -1,5 +1,6 @@
 //! Retained routed data-section VM faults. Provider reads may outlive the fault ingress.
 
+use crate::parked_page_fault::{self, ParkedFaultEnd};
 use crate::*;
 use alloc::vec::Vec;
 use core::fmt::Write;
@@ -115,6 +116,9 @@ struct Work {
     query_information: u64,
     failure: Option<u32>,
     failure_logged: bool,
+    /// The one answer was entered, or could not be given. An entered Reply may have been sent,
+    /// so no other answer follows it: the Call can only be cancelled.
+    answer_spent: bool,
     phase: Phase,
     // Cumulative age in this phase; Copying offset progress does not reset it.
     phase_entered_at_100ns: u64,
@@ -284,6 +288,7 @@ unsafe fn submit_owned(
         cancel_requested: false,
         failure: None,
         failure_logged: false,
+        answer_spent: false,
     };
     let index = match index {
         Some(index) => { rows[index] = Some(work); index }
@@ -470,20 +475,25 @@ fn valid(handler: &ExecNtHandler, work: &Work) -> bool {
         && nt_address_space::mapped_view_fault_access_status(work.info.protect, work.access).is_ok()
 }
 
+/// Whether the thread that waits for this page can never run again.
+unsafe fn caller_gone(handler: &ExecNtHandler, work: &Work) -> bool {
+    parked_page_fault::thread_gone(handler, work.pi, work.process, work.logical, work.reply)
+}
+
+/// The view changed under the page-in: restart the faulting instruction, which faults again
+/// against the new mapping. The old page, installed or not, is not this fault's any more.
+unsafe fn restart_fault(work: &mut Work) {
+    work.phase = Phase::ReplyEntered;
+    if client_reply_on(work.reply, 0, 0, 0, 0, 0) {
+        work.phase = Phase::ReplySent;
+    }
+}
+
 unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
     if exact_hosted_scratch(work).is_none() && work.failure.is_none() {
         work.failure = Some(nt_fs::STATUS_INVALID_HANDLE);
     }
-    let cancelled = spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(work.reply)
-        || handler
-            .pm
-            .thread(work.logical.thread().thread_id())
-            .is_some_and(|thread| thread.state == nt_process::ThreadState::Terminated)
-        || handler
-            .pm
-            .process(work.logical.process().pid)
-            .is_some_and(|process| process.state == nt_process::ProcessState::Terminated)
-        || !valid(handler, work);
+    let cancelled = caller_gone(handler, work) || !valid(handler, work);
     match &mut work.phase {
         Phase::QueryDispatch => {
             if cancelled {
@@ -907,14 +917,15 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
             let ctx = handler.loop_ctx.unwrap();
             let plan = work.plan.unwrap();
             for (index, page) in bytes.chunks_exact(DATA_PAGE_SIZE).enumerate().take(plan.pages()) {
-                if service_sec_image::section_pagein::service_publish_section_frame_from_bytes(
+                if let Err(status) = service_sec_image::section_pagein::service_publish_section_frame_from_bytes(
                     ctx.generic_sections,
                     work.section,
                     work.page_index + index as u64,
                     page,
                     scratch,
-                ).is_err() {
+                ) {
                     if index == 0 {
+                        work.failure = Some(status);
                         work.phase = Phase::Cancel;
                         return false;
                     }
@@ -948,7 +959,12 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
             ) {
                 Ok(service_sec_image::GenericSectionFaultResult::Mapped)
                     if valid(handler, work) => {}
-                _ => {
+                Err(status) => {
+                    work.failure = Some(status);
+                    work.phase = Phase::Cancel;
+                    return false;
+                }
+                Ok(_) => {
                     work.phase = Phase::Cancel;
                     return false;
                 }
@@ -994,7 +1010,10 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
                 work.reply,
             ) {
                 Ok(true) => work.phase = Phase::ReplySent,
-                _ if cancelled => work.phase = Phase::Cancel,
+                _ if cancelled => {
+                    work.answer_spent = true;
+                    work.phase = Phase::Cancel;
+                }
                 _ => {}
             }
             false
@@ -1042,10 +1061,7 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
             if let Purpose::SyscallRetry { status, .. } = work.purpose {
                 // A page-in that could not complete answers with the handler's own status;
                 // a caller that is gone has its Reply cancelled below like a fault's.
-                let caller_gone = spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(work.reply)
-                    || handler.pm.thread(work.logical.thread().thread_id())
-                        .is_none_or(|thread| thread.state == nt_process::ThreadState::Terminated);
-                if !caller_gone {
+                if !work.answer_spent && !caller_gone(handler, work) {
                     if parked_reply::validate_saved(work.reply).is_err() {
                         return false;
                     }
@@ -1065,8 +1081,28 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) -> bool {
                 print_hex(work.page as u32);
                 print_str(b" status=0x");
                 print_hex(status);
-                print_str(b"; cancelling fault Reply\n");
+                print_str(b"\n");
                 work.failure_logged = true;
+            }
+            if matches!(work.purpose, Purpose::Fault) && !work.answer_spent
+                && !caller_gone(handler, work)
+            {
+                let status = match work.failure {
+                    Some(status) if valid(handler, work) => status,
+                    _ => {
+                        restart_fault(work);
+                        return false;
+                    }
+                };
+                match parked_page_fault::raise_parked_page_fault(
+                    handler, work.pi, work.badge, work.reply, status,
+                ) {
+                    ParkedFaultEnd::Raised => work.phase = Phase::ReplySent,
+                    // The thread is gone now, or stays stopped: cancel its Call.
+                    ParkedFaultEnd::Terminated => {}
+                    ParkedFaultEnd::Refused => work.answer_spent = true,
+                }
+                return false;
             }
             if spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(work.reply) {
                 if !spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(work.reply)
@@ -1225,19 +1261,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
             },
         )
         .unwrap_or_else(|| {
-            let stopped =
-                spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(work.reply)
-                    || handler
-                        .pm
-                        .thread(work.logical.thread().thread_id())
-                        .is_some_and(|thread| thread.state == nt_process::ThreadState::Terminated)
-                    || handler
-                        .pm
-                        .process(work.logical.process().pid)
-                        .is_some_and(|process| {
-                            process.state == nt_process::ProcessState::Terminated
-                        });
-            if !stopped {
+            if !caller_gone(handler, &work) {
                 return DriveDecision::RetryLater;
             }
             let done = match &work.phase {
