@@ -118,7 +118,7 @@ fn native_component_helper_keeps_the_pin_and_initialization_under_one_lock() {
     let source = format!(
         "#[path = {shared_pool:?}] mod shared_pool;\n\
          #[path = {hosted_lock:?}] mod nt_hosted_runtime;\n\
-         {MOCKS}\n{memory}\n{lock}\n{helper}\n{CASE}",
+         {MOCKS}\n{POOL_HOST}\n{memory}\n{lock}\n{helper}\n{CASE}",
     );
     let directory =
         std::env::temp_dir().join(format!("nt-gdi-packet-atomic-{}", std::process::id()));
@@ -148,6 +148,7 @@ fn native_component_helper_keeps_the_pin_and_initialization_under_one_lock() {
     );
 }
 
+const POOL_HOST: &str = include_str!("support/provider_pool_lock_host.rs");
 const MOCKS: &str = r#"
 use std::ptr::{read_volatile, write_volatile};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -155,7 +156,6 @@ static mut WIN32K_POOL_VADDR: u64 = 0;
 const WIN32K_POOL_FRAMES: u64 = 4;
 struct ProviderPoolMemory;
 fn current_stack_pointer() -> u64 { 0x1234_5678 }
-fn yield_now() { panic!("component lock unexpectedly busy") }
 mod nt_provider_wait { pub type ProviderDomainIdentity = u64; }
 fn registered_provider_wait_domain() -> Option<nt_provider_wait::ProviderDomainIdentity> {
     Some(7)
