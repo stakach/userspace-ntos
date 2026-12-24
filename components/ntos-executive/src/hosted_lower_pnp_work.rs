@@ -575,11 +575,8 @@ impl Work {
         let Some(route) = hosted_ingress_sources::primary_route(index) else {
             return true;
         };
-        if !matches!(runtime::ready_for_admission(route), Ok(false)) {
-            return true;
-        }
-        runtime::nested::transient_nested_parent(route).is_some()
-            && hosted_class_irp_lane::ordinary_ready(index)
+        !matches!(runtime::ready_for_admission(route), Ok(false))
+            || hosted_class_irp_lane::nested_primary_uses_worker(index)
     }
 
     unsafe fn worker_preparation_observation(&self) -> Option<WorkerPreparationAttempt> {

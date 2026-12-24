@@ -202,3 +202,32 @@ fn provider_projected_irp_uses_only_an_exact_independent_worker() {
     assert!(dispatch.contains("selection.cnode"),
         "selected worker projection must use its own capability space");
 }
+
+/// #850: readiness promised a worker that the dispatcher gave only to projected IRPs. The row
+/// stayed ready and refused, and every other START pump yielded to it forever.
+#[test]
+fn readiness_and_dispatch_ask_one_rule_for_a_nested_primary() {
+    const LANE: &str =
+        include_str!("../../../components/ntos-executive/src/hosted_class_irp_lane.rs");
+    const LOWER_PNP: &str =
+        include_str!("../../../components/ntos-executive/src/hosted_lower_pnp_work.rs");
+    let body = |source: &'static str, declaration: &str, end: &str| {
+        let at = source.find(declaration).unwrap_or_else(|| panic!("{declaration}"));
+        &source[at..at + source[at..].find(end).unwrap()]
+    };
+    let rule = body(LANE, "pub(super) unsafe fn nested_primary_uses_worker(", "\n}\n");
+    for part in ["ready_for_admission(route), Ok(false)", "transient_nested_parent(route)",
+        "OrdinaryPrimaryDisposition::ParkedUnderChild", "ordinary_ready("]
+    {
+        assert!(rule.contains(part), "{part}");
+    }
+    let ready = body(LOWER_PNP, "unsafe fn provider_dispatch_ready(&self) -> bool {", "\n    }\n");
+    assert!(ready.contains("hosted_class_irp_lane::nested_primary_uses_worker(index)"));
+    assert!(!ready.contains("ordinary_ready("), "no second copy of the rule");
+    let dispatch = body(DRIVER, "unsafe fn dispatch_irp_for_instance_exact_inner(",
+        "\nimpl FileIrpPumpContinuation {");
+    assert!(dispatch.contains("hosted_class_irp_lane::nested_primary_uses_worker(dispatch_index)"));
+    assert!(dispatch.contains("(provider_route.is_some() || nested_primary_worker)"));
+    assert!(dispatch.contains("ordinary_worker: divertible_primary_worker || nested_primary_worker"),
+        "the worker is released when the IRP returns");
+}

@@ -82423,11 +82423,20 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
             }
             lane == nt_hosted_runtime::OrdinaryIrpLane::Worker
         });
-    // A projected IRP normally uses the provider primary. When that exact primary is
+    // Any other IRP for the driver itself enters an idle worker while a nested child still runs
+    // above the primary's dispatch: one dispatch never excludes another (#850).
+    let nested_primary_worker = dispatch_request.is_some()
+        && provider_route.is_none()
+        && !(class_hook_request || class_hook_control || connect_control || nested_class_create
+            || divertible_primary_worker)
+        && hosted_class_irp_lane::nested_primary_uses_worker(dispatch_index);
+    // An IRP normally uses the primary. When that exact primary is
     // temporarily parked by an entered nested child, its physical Call and request bank
     // remain owned by the parent. Only a separate, already prepared provider worker may
     // receive this IRP. The lower Work owner prepares the worker before retrying here.
-    let projected_nested_primary = if dispatch_request.is_some() && provider_route.is_some() {
+    let nested_primary = if dispatch_request.is_some()
+        && (provider_route.is_some() || nested_primary_worker)
+    {
         hosted_ingress_sources::primary_route(dispatch_index).filter(|route| {
             crate::spawn_hosts::shared_ingress::owner::runtime::nested::transient_nested_parent(*route)
                 .is_some()
@@ -82457,13 +82466,13 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         });
     let class_selection = if class_hook_request || class_hook_control || connect_control
         || nested_class_create || divertible_primary_worker || foreign_control
-        || projected_nested_primary.is_some() {
-        if provider_route.is_some() && projected_nested_primary.is_none() {
+        || nested_primary.is_some() {
+        if provider_route.is_some() && nested_primary.is_none() {
             return Some(HostedIrpTransportResult::NotDispatched {
                 status: nt_status::NtStatus::INVALID_DEVICE_REQUEST,
             });
         }
-        let selection = if let Some(primary_route) = projected_nested_primary {
+        let selection = if let Some(primary_route) = nested_primary {
             use crate::spawn_hosts::shared_ingress::owner::runtime;
             use nt_component_suspension::{IndependentDispatchWorker, RetainedReplyKind,
                 TransientNestedPrimary};
@@ -83002,7 +83011,7 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         class_hook_request,
         class_hook_control,
         connect_ack_control,
-        ordinary_worker: divertible_primary_worker,
+        ordinary_worker: divertible_primary_worker || nested_primary_worker,
         measure_rpc,
         pump_started,
         trace_dispatch,
