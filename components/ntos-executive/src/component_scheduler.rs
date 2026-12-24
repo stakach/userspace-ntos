@@ -1152,8 +1152,11 @@ unsafe fn hosted_component_pump_inner(
     // enclose its receive under another running lane. Keep that proof before narrowing the
     // root-only parked-wait capability.
     channel.caps.nested_acknowledged_wait_yield = channel.caps.parked_dispatch_yield;
-    let nested_owner = parent.is_some() || service_continuation::continuing_service();
-    channel.caps.parked_dispatch_yield &= !nested_owner;
+    channel.caps.parked_dispatch_yield = nt_component_suspension::may_yield_at_root(
+        channel.caps.nested_acknowledged_wait_yield,
+        parent.is_some(),
+        service_continuation::continuing_service(),
+    );
     if channel.caps.nested_acknowledged_wait_yield && parent.is_none() {
         if let (Some(route), Some(ticket)) = (route, service_continuation::continuing_service_ticket()) {
             trace_external_wait_retainer(&channel, route, ticket);
@@ -2680,6 +2683,13 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             pending.channel.caps.entry_file_wait = None;
         }
         pending.outer_restored = true;
+        // Only the parent withheld the root yield. Without it, this pump's next parked wait
+        // would block root in the physical Receive, and only root can run its wake.
+        pending.channel.caps.parked_dispatch_yield = nt_component_suspension::may_yield_at_root(
+            pending.channel.caps.nested_acknowledged_wait_yield,
+            false,
+            service_continuation::continuing_service(),
+        );
     }
     if runtime::current_reply(route).ok() != Some(pending.result.reply_cap) {
         pending.retryable = false;
