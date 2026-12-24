@@ -70,9 +70,14 @@ fn publication_stores_the_descriptor_with_the_name_and_every_rollback_drops_it()
 
 #[test]
 fn the_kernel_srm_event_is_published_with_system_security() {
+    let provision = section(EVENTS, "fn provision_kernel_event(", "\n    }\n");
+    let assign = position(&provision, "self.assign_system_event_security(");
+    assert!(assign < position(&provision, "self.publish_named_event("));
+    // `SeRmInitPhase1` (`se/srm.c`) and `SepInitializationPhase1` (`se/semgr.c`).
     let srm = section(HANDLER, "fn provision_kernel_srm_objects(", "\n    }\n");
-    let assign = position(&srm, "self.assign_system_event_security(");
-    assert!(assign < position(&srm, "self.publish_named_event("));
+    position(&srm, "self.provision_kernel_event(b\"\\\\SeLsaInitEvent\", false, None)");
+    position(&srm, "nt_security::public_default_security_descriptor()");
+    position(&srm, "b\"\\\\Security\\\\LSA_AUTHENTICATION_INITIALIZED\", true, Some(&public)");
 }
 
 #[test]

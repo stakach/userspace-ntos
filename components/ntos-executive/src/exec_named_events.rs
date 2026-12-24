@@ -123,15 +123,35 @@ impl ExecNtHandler {
         assign_event_object_security(&self.pm, &mut self.token_store, caller, creator, &parent)
     }
 
-    /// The descriptor of a named Event the kernel creates for itself during initialization.
-    pub(super) fn assign_system_event_security(
+    /// Publish a non-signaled notification Event the kernel creates during initialization, with
+    /// the `creator` descriptor it names for it, if any.
+    pub(super) fn provision_kernel_event(
         &mut self,
-        root: usize,
         path: &[u8],
+        permanent: bool,
+        creator: Option<&[u8]>,
+    ) -> Result<(), u32> {
+        if self.obj_resolve(path, 0).is_some() {
+            return Err(0xC000_0035); // STATUS_OBJECT_NAME_COLLISION
+        }
+        let descriptor = self.assign_system_event_security(path, creator)?;
+        let index = self.publish_named_event(path, 0, permanent, false, false, descriptor)?;
+        print_str(b"[srm-init] provisioned ");
+        print_str(path);
+        print_str(b" obj=");
+        print_u64(index as u64);
+        print_str(b"\n");
+        Ok(())
+    }
+
+    fn assign_system_event_security(
+        &mut self,
+        path: &[u8],
+        creator: Option<&[u8]>,
     ) -> Result<Vec<u8>, u32> {
         let _durable = allocator::enter_durable();
-        let parent = self.event_parent_descriptor(root, path)?;
-        assign_system_event_object_security(&self.pm, &mut self.token_store, &parent)
+        let parent = self.event_parent_descriptor(0, path)?;
+        assign_system_event_object_security(&self.pm, &mut self.token_store, creator, &parent)
     }
 
     fn event_parent_descriptor(&self, root: usize, path: &[u8]) -> Result<Vec<u8>, u32> {

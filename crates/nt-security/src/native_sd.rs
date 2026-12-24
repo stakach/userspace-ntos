@@ -29,6 +29,9 @@ pub use device_parameters_security::prepare_device_parameters_security;
 mod registry_root_security;
 #[path = "object_directory_root_security.rs"]
 mod object_directory_root_security;
+#[path = "public_default_security.rs"]
+mod public_default_security;
+pub use public_default_security::public_default_security_descriptor;
 #[path = "bootstrap_directory_security.rs"]
 mod bootstrap_directory_security;
 pub use bootstrap_directory_security::{assign_security_directory_security, assign_dos_devices_directory_security};

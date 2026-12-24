@@ -260,10 +260,11 @@ pub fn assign_event_object_security(
 }
 
 /// The same assignment for a named Event the kernel itself creates during initialization, as the
-/// initial System thread.
+/// initial System thread, from the `creator` descriptor the kernel names for it, if any.
 pub fn assign_system_event_object_security(
     pm: &ProcessManager,
     tokens: &mut TokenStore,
+    creator: Option<&[u8]>,
     parent: &[u8],
 ) -> Result<Vec<u8>, u32> {
     let system = pm
@@ -277,7 +278,7 @@ pub fn assign_system_event_object_security(
         |subject, audit| {
             nt_security::assign_event_security(
                 subject,
-                None,
+                creator,
                 Some(parent),
                 nt_security::ProcessorMode::KernelMode,
                 audit,

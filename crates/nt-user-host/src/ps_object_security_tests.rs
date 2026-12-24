@@ -472,7 +472,7 @@ fn a_named_event_is_assigned_from_its_caller_and_parent_and_opened_against_that_
         assign_event_object_security(&f.pm, &mut f.tokens, system, None, &parent).unwrap();
     assert_eq!(shape(&descriptor), system_defaults());
     assert_eq!(
-        assign_system_event_object_security(&f.pm, &mut f.tokens, &parent).unwrap(),
+        assign_system_event_object_security(&f.pm, &mut f.tokens, None, &parent).unwrap(),
         descriptor
     );
 
@@ -487,6 +487,11 @@ fn a_named_event_is_assigned_from_its_caller_and_parent_and_opened_against_that_
     let opened =
         authorize_event_object_open(&f.pm, &mut f.tokens, kernel, &descriptor, EVENT_MODIFY_STATE);
     assert_eq!(outcome(opened), (0, EVENT_MODIFY_STATE));
+    let public = nt_security::public_default_security_descriptor().unwrap();
+    let waitable =
+        assign_system_event_object_security(&f.pm, &mut f.tokens, Some(&public), &parent).unwrap();
+    let opened = authorize_event_object_open(&f.pm, &mut f.tokens, user, &waitable, 0x0010_0000);
+    assert_eq!(outcome(opened), (0, 0x0010_0000));
     // An explicit creator descriptor replaces the defaults: the user is the owner it names.
     let own = assign_event_object_security(&f.pm, &mut f.tokens, user, None, &parent).unwrap();
     let explicit =
