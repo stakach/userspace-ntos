@@ -1,8 +1,9 @@
 //! `NtAllocateVirtualMemoryEx`: `NtAllocateVirtualMemory` with extended parameters in place of
-//! `ZeroBits`. Placeholder reservations are not implemented and are refused as invalid types.
+//! `ZeroBits`, and placeholder reservations.
 
 use super::*;
 use nt_address_space::extended_allocation::{service_status, ExtendedParameters};
+use nt_address_space::placeholder::PlaceholderUse;
 
 impl ExecNtHandler {
     /// `NtAllocateVirtualMemoryEx(ProcessHandle[0], *BaseAddress[1], *RegionSize[2],
@@ -15,6 +16,7 @@ impl ExecNtHandler {
     unsafe fn allocate_virtual_memory_ex(&mut self, args: &[u64]) -> Result<(), u32> {
         let (allocation_type, protection) = (nt_ulong_arg(args[3]), nt_ulong_arg(args[4]));
         let parameters = self.capture_extended_parameters(args[5], nt_ulong_arg(args[6]))?;
+        let (placeholder, allocation_type) = PlaceholderUse::split(allocation_type, protection)?;
         nt_address_space::validate_allocate_parameters(0, allocation_type, protection)?;
         let memory = SyscallUserMemory::CurrentProcess;
         let output = nt_address_space::native_output::VmRangeOutput {
@@ -31,7 +33,7 @@ impl ExecNtHandler {
             memory,
             output,
             (base, size),
-            PrivatePlacement::Within(parameters.placement(PRIVATE_VM_LIMIT)),
+            PrivatePlacement::Within(parameters.placement(PRIVATE_VM_LIMIT), placeholder),
             allocation_type,
             protection,
         )

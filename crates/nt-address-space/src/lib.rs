@@ -28,11 +28,13 @@ pub mod query;
 pub mod range_information;
 pub mod image_view_placement;
 pub mod page_table_span;
+pub mod placeholder;
 pub mod scratch;
 pub mod secure_range;
 pub mod vm_lock_continuation;
 
 use extended_allocation::VmPlacement;
+use placeholder::Placeholder;
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -850,6 +852,13 @@ pub fn validate_allocate_parameters(
     Ok(())
 }
 
+/// Whether `NtFreeVirtualMemory` accepts `free_type`.
+pub fn valid_free_type(free_type: u32) -> bool {
+    const PRESERVE: u32 = MEM_RELEASE | placeholder::MEM_PRESERVE_PLACEHOLDER;
+    const COALESCE: u32 = MEM_RELEASE | placeholder::MEM_COALESCE_PLACEHOLDERS;
+    matches!(free_type, MEM_RELEASE | MEM_DECOMMIT | PRESERVE | COALESCE)
+}
+
 /// Reservation state for one private-memory extent.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum VmExtentState {
@@ -868,6 +877,7 @@ pub struct VmExtent {
     pub protection: u32,
     pub state: VmExtentState,
     pub type_: u32,
+    pub placeholder: Placeholder,
 }
 
 impl VmExtent {
@@ -2582,6 +2592,7 @@ impl<const N: usize> VmRegionMap<N> {
                     VmExtentState::Reserved
                 },
                 type_,
+                placeholder: Placeholder::Never,
             })?;
             self.normalize();
             self.clear_protection_overrides(base, end);
@@ -2607,7 +2618,9 @@ impl<const N: usize> VmRegionMap<N> {
             }
             if self
                 .extent_at(base)
-                .is_none_or(|extent| extent.type_ != type_)
+                .is_none_or(|extent| {
+                    extent.type_ != type_ || extent.placeholder == Placeholder::Free
+                })
             {
                 return Err(STATUS_CONFLICTING_ADDRESSES);
             }
@@ -2631,8 +2644,11 @@ impl<const N: usize> VmRegionMap<N> {
         requested_size: u64,
         free_type: u32,
     ) -> Result<VmFreePlan, u32> {
-        if free_type != MEM_RELEASE && free_type != MEM_DECOMMIT {
+        if !valid_free_type(free_type) {
             return Err(STATUS_INVALID_PARAMETER_4);
+        }
+        if free_type != MEM_RELEASE && free_type != MEM_DECOMMIT {
+            return self.free_to_placeholder(requested_base, requested_size, free_type);
         }
         let base = requested_base & !(PAGE_SIZE - 1);
         let first = self.extent_at(base).ok_or(STATUS_MEMORY_NOT_ALLOCATED)?;

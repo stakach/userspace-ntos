@@ -6,6 +6,7 @@
 #![allow(clippy::all)]
 use crate::*;
 use nt_address_space::extended_allocation::VmPlacement;
+use nt_address_space::placeholder::PlaceholderUse;
 use crate::provider_local_event::trace as trace_provider_local_event;
 use nt_io_abi::major;
 use nt_io_manager::{LocalFileObject, PendingFileRoute};
@@ -2422,7 +2423,7 @@ pub(crate) enum PrivatePlacement {
     /// `NtAllocateVirtualMemory`: that many high address bits must be zero.
     ZeroBits(u64),
     /// `NtAllocateVirtualMemoryEx`: the caller's address requirements.
-    Within(VmPlacement),
+    Within(VmPlacement, PlaceholderUse),
 }
 
 /// `NtAllocateVirtualMemory` bounds on the captured `*BaseAddress` and `*RegionSize`.
@@ -2437,7 +2438,7 @@ fn check_private_allocate_range(base_in: u64, want: u64) -> Result<(), u32> {
 }
 
 fn check_free_type(free_type: u32) -> Result<(), u32> {
-    if free_type != nt_address_space::MEM_RELEASE && free_type != nt_address_space::MEM_DECOMMIT {
+    if !nt_address_space::valid_free_type(free_type) {
         return Err(nt_address_space::STATUS_INVALID_PARAMETER_4);
     }
     Ok(())
@@ -18427,16 +18428,18 @@ impl ExecNtHandler {
         if created_vad && copy_on_write {
             return Err(nt_address_space::STATUS_INVALID_PAGE_PROTECTION);
         }
-        let placement = match placement {
+        let (placement, placeholder) = match placement {
             PrivatePlacement::ZeroBits(zero_bits) if base_in == 0 && zero_bits != 0 => {
                 let highest = u64::MAX >> zero_bits;
                 if highest > HIGHEST_VAD_ADDRESS {
                     return Err(nt_address_space::STATUS_INVALID_PARAMETER_3);
                 }
-                VmPlacement::below(PRIVATE_VM_LIMIT.min(highest + 1))
+                (VmPlacement::below(PRIVATE_VM_LIMIT.min(highest + 1)), PlaceholderUse::None)
             }
-            PrivatePlacement::ZeroBits(_) => VmPlacement::below(PRIVATE_VM_LIMIT),
-            PrivatePlacement::Within(placement) => placement,
+            PrivatePlacement::ZeroBits(_) => {
+                (VmPlacement::below(PRIVATE_VM_LIMIT), PlaceholderUse::None)
+            }
+            PrivatePlacement::Within(placement, placeholder) => (placement, placeholder),
         };
         let procs = &mut *ctx.procs;
         let target = procs[target_pi];
@@ -18450,20 +18453,25 @@ impl ExecNtHandler {
         let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
         let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
         *before = *vm_map;
-        let plan = match allocate_vad_avoiding_fixed_authorities(
-            before,
-            after,
-            VmVadKind::Private,
-            target_pi,
-            (base_in != 0).then_some(base_in),
-            want,
-            allocation_type,
-            protection,
-            placement,
-        ) {
-            Ok(plan) => plan,
-            Err(status) => return Err(status),
+        let plan = if placeholder == PlaceholderUse::Replace {
+            *after = *before;
+            after.replace_placeholder(base_in, want, allocation_type, protection)?
+        } else {
+            allocate_vad_avoiding_fixed_authorities(
+                before,
+                after,
+                VmVadKind::Private,
+                target_pi,
+                (base_in != 0).then_some(base_in),
+                want,
+                allocation_type,
+                protection,
+                placement,
+            )?
         };
+        if placeholder == PlaceholderUse::Reserve {
+            after.mark_placeholder(plan.base);
+        }
         if let Err(status) = hosted_thread_memory_access(target_pi as u64, plan.base, plan.size) {
             return Err(status);
         }

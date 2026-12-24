@@ -53,6 +53,8 @@ MAX_CURSOR_CORRECTION = 12  # total requested movement on either axis before rem
 # A changing desktop can invalidate the neutral frame while a pointing arrow
 # remains off target. Re-pin once and require fresh measurements before a press.
 MAX_CURSOR_REBASELINES = 1
+# At Start, each further repaint that settles to a new scene may re-pin again.
+MAX_START_REPAINT_REBASELINES = 4
 CURSOR_REBASELINE_MISSES = 3
 # Explorer may show its animated busy ring at the desktop or Start target before
 # the first arrow, or after a measured arrow. Extend only passive observation;
@@ -1373,7 +1375,7 @@ class InteractionRunner:
 
     def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False,
                         _rebaseline=0, _cursor_started_at=None,
-                        _cursor_budget=None, _samples_used=0):
+                        _cursor_budget=None, _samples_used=0, _settled_sha=None):
         if self.last_capture is None or self.cursor_probe is None:
             raise RuntimeError("verified click requires a prior framebuffer and cursor probe")
         if text_edit and self.text_cursor_probe is None:
@@ -1617,9 +1619,9 @@ class InteractionRunner:
             # The initial arrow can be lost if the console repaints between
             # the neutral capture and the first aim. Require three null proofs
             # and two byte-identical, independently identified frames before
-            # spending the existing one-time neutral recapture. Nothing in the
-            # old frames can authorize a correction or button.
-            if (step.name == "start-menu" and _rebaseline < MAX_CURSOR_REBASELINES
+            # another neutral recapture, and never spend two on one settled scene.
+            # Nothing in the old frames can authorize a correction or button.
+            if (step.name == "start-menu" and _rebaseline < MAX_START_REPAINT_REBASELINES
                     and not busy_wait and corrections == 0
                     and proof.position is None and proof.footprint is None):
                 try:
@@ -1630,8 +1632,11 @@ class InteractionRunner:
                 if (current_sha is not None and proof.image_name == name
                         and proof.image_sha256 == current_sha):
                     initial_nulls += 1
-                    if initial_nulls >= CURSOR_REBASELINE_MISSES and (
-                            previous_null_sha == current_sha):
+                    if (initial_nulls >= CURSOR_REBASELINE_MISSES
+                            and previous_null_sha == current_sha
+                            and (_rebaseline == 0
+                                 or (_settled_sha is not None
+                                     and _settled_sha != current_sha))):
                         self._record({"event": "cursor-rebaseline", "step": self.index + 1,
                                       "prior_baseline_file": baseline,
                                       "stable_frame_file": name,
@@ -1643,7 +1648,8 @@ class InteractionRunner:
                             text_edit=text_edit, _rebaseline=_rebaseline + 1,
                             _cursor_started_at=aim_started_at,
                             _cursor_budget=settle_budget,
-                            _samples_used=total_samples)
+                            _samples_used=total_samples,
+                            _settled_sha=current_sha)
                     previous_null_sha = current_sha
                 else:
                     initial_nulls = 0

@@ -6079,6 +6079,16 @@ pub unsafe extern "C" fn underscore_swprintf(
     unsafe { format_wide_va(buf, i32::MAX as usize, format, args) }
 }
 
+/// `_vswprintf`: like `_swprintf`, it takes no destination size.
+#[export_name = "_vswprintf"]
+pub unsafe extern "C" fn underscore_vswprintf(
+    buf: *mut u16,
+    format: *const u16,
+    args: VaList<'_>,
+) -> i32 {
+    unsafe { format_wide_va(buf, i32::MAX as usize, format, args) }
+}
+
 #[export_name = "vsprintf"]
 pub unsafe extern "C" fn vsprintf(buf: *mut u8, format: *const u8, args: VaList<'_>) -> i32 {
     unsafe { format_narrow_va(buf, i32::MAX as usize, format, args) }
@@ -30002,6 +30012,7 @@ pub unsafe extern "C" fn export_anchor() {
         swprintf as *const () as usize,
         underscore_swprintf as *const () as usize,
         vsprintf as *const () as usize,
+        underscore_vswprintf as *const () as usize,
         vsnprintf as *const () as usize,
         vsnwprintf as *const () as usize,
         crate::crt_printf_safe::vscwprintf as *const () as usize,

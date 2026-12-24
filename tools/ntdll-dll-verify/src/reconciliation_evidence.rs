@@ -824,9 +824,9 @@ mod tests {
         .is_ok());
         assert!(check(
             &mut tree,
-            "RtlBarrier",
+            "RtlDebugPrintTimes",
             unsupported,
-            "stub-macro:no barrier",
+            "stub-macro:no debug print",
             None
         )
         .is_ok());

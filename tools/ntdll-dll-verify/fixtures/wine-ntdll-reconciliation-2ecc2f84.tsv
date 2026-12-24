@@ -95,7 +95,7 @@ NtdllDialogWndProc_A	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-o
 NtdllDialogWndProc_W	stdcall	long,long,long,long	-	-	W1-user-proc	ntdll	source-override	ptr,u32,usize,isize	isize	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
 RtlAddGrowableFunctionTable	stdcall	ptr,ptr,long,long,long,long	arch=!i386	-	U1-context	ntdll	wine-spec	ptr,ptr,long,long,long,long	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/dynamic_function_table.rs::growable_table_publishes_only_current_rows_and_deletes_by_handle;test:crates/nt-ntdll/src/rtl/dynamic_function_table.rs::growable_rejects_invalid_count_without_publishing
 RtlAddProcessTrustLabelAce	stdcall	ptr,long,long,ptr,long,long	-	-	U3-security	ntdll	wine-spec	ptr,long,long,ptr,long,long	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/security_exports.rs
-RtlBarrier	stdcall	ptr,long	-	-	U2-sync	ntdll	wine-spec	ptr,long	bool	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+RtlBarrier	stdcall	ptr,long	-	-	U2-sync	ntdll	wine-spec	ptr,long	bool	implemented	test:crates/nt-ntdll/src/rtl/barrier_tests.rs::each_cycle_has_exactly_one_last_entrant;test:crates/nt-ntdll/src/rtl/barrier_tests.rs::null_and_single_thread_barriers
 RtlClosePropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr	ntstatus	planned	-
 RtlConvertDeviceFamilyInfoToString	stdcall	ptr,ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	ptr,ptr,ptr,ptr	u32	exported-untested	source:crates/nt-ntdll-dll/src/remaining_misc_exports.rs
 RtlConvertUiListToApiList	stub	-	-	-	U5-nls	ntdll	nt5-source	ptr,ptr,long	ntstatus	exported-unsupported	stub-body:UI language list conversion not implemented; STATUS_NOT_IMPLEMENTED
@@ -106,7 +106,7 @@ RtlCreatePropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr,pt
 RtlCreateServiceSid	stdcall	ptr,ptr,ptr	-	-	U3-security	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/security_sid_extra.rs
 RtlCreateUserSecurityObject	stub	-	-	-	U3-security	ntdll	nt5-source	ptr,long,ptr,ptr,long,ptr,ptr	ntstatus	exported-unsupported	stub-body:needs token queries; always STATUS_NOT_IMPLEMENTED
 RtlDebugPrintTimes	stub	-	-	-	U10-misc	ntdll	nt5-source	-	void	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
-RtlDeleteBarrier	stdcall	ptr	-	-	U2-sync	ntdll	wine-spec	ptr	void	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+RtlDeleteBarrier	stdcall	ptr	-	-	U2-sync	ntdll	wine-spec	ptr	void	implemented	test:crates/nt-ntdll/src/rtl/barrier_tests.rs::delete_waits_only_for_entrants_that_asked_for_it
 RtlDeleteGrowableFunctionTable	stdcall	ptr	arch=!i386	-	U1-context	ntdll	wine-spec	ptr	void	implemented	test:crates/nt-ntdll/src/rtl/dynamic_function_table.rs::growable_table_publishes_only_current_rows_and_deletes_by_handle
 RtlDeleteOwnersRanges	stub	-	-	-	U8-bitmap	ntdll	nt5-source	ptr,ptr	ntstatus	planned	-
 RtlDeleteRange	stub	-	-	-	U8-bitmap	ntdll	nt5-source	ptr,int64,int64,ptr	ntstatus	planned	-
@@ -136,7 +136,7 @@ RtlGuidToPropertySetName	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,ptr	u32	pla
 RtlIdnToAscii	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/unicode_normalization.rs
 RtlIdnToNameprepUnicode	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/unicode_normalization.rs
 RtlIdnToUnicode	stdcall	long,wstr,long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/unicode_normalization.rs
-RtlInitBarrier	stdcall	ptr,long,long	-	-	U2-sync	ntdll	wine-spec	ptr,long,long	ntstatus	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+RtlInitBarrier	stdcall	ptr,long,long	-	-	U2-sync	ntdll	wine-spec	ptr,long,long	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/barrier_tests.rs::null_and_single_thread_barriers;test:crates/nt-ntdll/src/rtl/barrier_tests.rs::the_barrier_fits_the_public_structure
 RtlInitializeContext	stub	-	-	-	U1-context	ntdll	reactos-source	long,ptr,ptr,ptr,ptr	void	exported-untested	source:crates/nt-ntdll-dll/src/context_function_exports.rs
 RtlInitializeExtendedContext	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
 RtlInitializeExtendedContext2	stdcall	ptr,long,ptr,int64	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr,int64	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
@@ -335,7 +335,7 @@ _ultow_s	cdecl	long,ptr,long,long	-	-	C2-integer	ntdll	wine-spec	long,ptr,long,l
 _vscprintf	cdecl	str,ptr	-	-	C4-printf	ntdll	wine-spec	str,ptr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vscprintf_counts_units_without_the_terminator
 _vsnprintf_s	cdecl	ptr,long,str,ptr	-	-	C4-printf	ntdll	source-override	ptr,usize,usize,str,ptr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::snprintf_s_matches_native_ntdll_results;test:crates/nt-ntdll/src/crt_printf.rs::secure_forms_reject_missing_buffer_size_or_format
 _vsnwprintf_s	cdecl	ptr,long,long,wstr,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,long,long,wstr,ptr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vsnwprintf_s_truncate_keeps_the_fitting_prefix
-_vswprintf	cdecl	ptr,wstr,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,wstr,ptr	i32	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
+_vswprintf	cdecl	ptr,wstr,ptr	-	-	C4-printf	ntdll	wine-spec	ptr,wstr,ptr	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vsprintf_s_clears_on_overflow_and_terminates_on_fit
 _wcslwr_s	cdecl	wstr,long	-	-	C3-path-case	ntdll	wine-spec	wstr,long	i32	implemented	test:crates/nt-ntdll/src/crt_path_case.rs::wide_case_s_matches_native_contract
 _wcstoi64	cdecl	wstr,ptr,long	ret64	-	C2-integer	ntdll	wine-spec	wstr,ptr,long	i64	implemented	test:crates/nt-ntdll/src/crt_integer.rs::wcstoi64_and_wcstoui64_match_wine_rows;test:crates/nt-ntdll/src/crt_integer.rs::wide_parsers_report_end_and_reject_invalid_bases
 _wcsupr_s	cdecl	wstr,long	-	-	C3-path-case	ntdll	wine-spec	wstr,long	i32	exported-untested	source:crates/nt-ntdll-dll/src/crt_path_case.rs
@@ -356,7 +356,7 @@ pow	cdecl	double,double	-	-	C8-math	ntdll	wine-spec	double,double	f64	exported-u
 qsort_s	cdecl	ptr,long,long,ptr,ptr	-	-	C7-sort	ntdll	wine-spec	ptr,long,long,ptr,ptr	void	implemented	test:crates/nt-ntdll/src/crt_sort.rs::qsort_s_sorts_elements_by_the_comparator;test:crates/nt-ntdll/src/crt_sort.rs::qsort_s_rejects_invalid_shapes_without_touching_the_array
 sprintf_s	varargs	ptr,long,str	-	-	C4-printf	ntdll	wine-spec	ptr,long,str	i32	implemented	test:crates/nt-ntdll/src/crt_printf.rs::vsprintf_s_clears_on_overflow_and_terminates_on_fit
 sqrt	cdecl	double	-	-	C8-math	ntdll	wine-spec	double	f64	exported-untested	source:crates/nt-ntdll-dll/src/crt_math.rs
-sscanf	varargs	str,str	-	-	C4-printf	ntdll	wine-spec	str,str	i32	exported-unsupported	stub-body:scanf format grammar not implemented; returns EOF
+sscanf	varargs	str,str	-	-	C4-printf	ntdll	wine-spec	str,str	i32	implemented	test:crates/nt-ntdll/src/crt_scan_tests.rs::integers_in_every_base;test:crates/nt-ntdll/src/crt_scan_tests.rs::strings_characters_and_sets;test:crates/nt-ntdll/src/crt_scan_tests.rs::literals_suppression_and_position
 strcat_s	cdecl	str,long,str	-	-	C6-memory-string	ntdll	wine-spec	str,long,str	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::strcpy_s_and_strcat_s_clear_only_the_first_unit
 strcpy_s	cdecl	ptr,long,str	-	-	C6-memory-string	ntdll	wine-spec	ptr,long,str	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::strcpy_s_and_strcat_s_clear_only_the_first_unit
 strncat_s	cdecl	str,long,str,long	-	-	C6-memory-string	ntdll	wine-spec	str,long,str,long	i32	implemented	test:crates/nt-ntdll/src/crt_secure_string.rs::bounded_concatenation_matches_native_contract

@@ -19,6 +19,7 @@ pub mod activation_redirection;
 pub mod activation_section;
 pub mod activation_settings;
 pub mod atom;
+pub mod barrier;
 pub use nt_compat_exports::avl_table;
 pub mod bitmap;
 pub mod compression;
