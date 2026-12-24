@@ -1374,6 +1374,23 @@ class InteractionRunner:
                                     "search focus lost after query input", close_menu=False)
         return True
 
+    def _late_start_menu_ready(self, step, frame):
+        """Whether an earlier Start click's menu opened while this retry was aiming.
+
+        Start is a toggle, so another click would close that menu. The ordinary
+        readiness capture must still prove the menu before the script moves on.
+        """
+        check = self.checks.get("start-menu")
+        if step.name != "start-menu" or self.start_attempts == 1 or check is None:
+            return False
+        proof = check(frame)
+        if not proof.passed:
+            return False
+        self._require_exact_target_frame(proof, frame, "late Start menu")
+        self._record({"event": "late-start-menu", "step": self.index + 1,
+                      "file": frame, "image_sha256": proof.image_sha256})
+        return True
+
     def _verified_click(self, step, target, *, skip_if_ready=False, text_edit=False,
                         _rebaseline=0, _cursor_started_at=None,
                         _cursor_budget=None, _samples_used=0, _settled_sha=None):
@@ -1742,6 +1759,8 @@ class InteractionRunner:
                     raise RuntimeError("search focus retry pointer settled after original deadline")
                 if self._command_prompt_retry_expired(CLICK_HOLD + BUTTON_PAUSE):
                     raise RuntimeError("Command Prompt recovery exceeded original deadline")
+                if self._late_start_menu_ready(step, name):
+                    return False
                 track_start = (step.name == "start-menu" and self.start_attempts == 1
                                and self.start_dispatch_receiver is not None
                                and step.readiness_poll_seconds is not None
