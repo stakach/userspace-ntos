@@ -27676,6 +27676,9 @@ fn build_nt_table() -> NativeServiceTable {
             // The ULONG service is routed before this status-returning dispatcher.
             (NativeService::NtGetCurrentProcessorNumberEx, 0x447),
             (NativeService::NtCancelIoFileEx, 0x300),
+            (NativeService::NtCancelSynchronousIoFile, 0x41f),
+            (NativeService::NtSetInformationVirtualMemory, 0x30a),
+            (NativeService::NtAllocateVirtualMemoryEx, 0x409),
             (NativeService::NtAllocateUuids, 0x408),
             (NativeService::NtRemoveIoCompletionEx, 0x309),
             (NativeService::NtCompareObjects, 0x301),
