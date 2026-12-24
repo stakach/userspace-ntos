@@ -560,10 +560,8 @@ pub(super) unsafe fn arm_pending(
 
 impl Work {
     unsafe fn terminal_step_ready(&self) -> bool {
-        self.terminal_packet.as_ref().is_none_or(|packet| {
-            !packet.needs_lane(self.discarding || self.terminal_acknowledged)
-                || crate::win32k_glue::source_terminal_dispatch_ready()
-        })
+        self.terminal_packet.as_ref().is_none_or(|packet|
+            packet.step_ready(self.discarding || self.terminal_acknowledged))
     }
 
     unsafe fn ready_for_nested_step(&self) -> bool {
