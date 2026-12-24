@@ -215,7 +215,7 @@ fn ps_opens_authorize_the_target_before_inserting_the_granted_access() {
         ),
     ] {
         let opened = calls("exec_handler.rs", open);
-        ordered(&opened, &["authorize_ps_open", "insert_process_handle"]);
+        ordered(&opened, &["authorize_ps_open", "insert_opened_handle"]);
         let authorize = args(&opened, "authorize_ps_open");
         assert!(
             authorize.contains(&target.into()),
@@ -225,7 +225,7 @@ fn ps_opens_authorize_the_target_before_inserting_the_granted_access() {
             authorize.contains(&"previous_mode".into()),
             "{open} passes PreviousMode"
         );
-        let insert = args(&opened, "insert_process_handle");
+        let insert = args(&opened, "insert_opened_handle");
         assert!(
             insert.contains(&"granted_access".into()),
             "{open} inserts the grant"
@@ -239,22 +239,31 @@ fn ps_opens_authorize_the_target_before_inserting_the_granted_access() {
     }
 }
 
+/// NtGetNextProcess/NtGetNextThread open only what the caller may open, with the same check.
+#[test]
+fn iteration_checks_each_object_before_opening_it() {
+    for service in ["nt_get_next_process", "nt_get_next_thread"] {
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../components/ntos-executive/src/exec_next_object.rs"),
+        )
+        .unwrap();
+        let body = source.split(&format!("fn {service}(")).nth(1).unwrap();
+        let check = body.find("check_ps_open(").unwrap();
+        let granted = body.find("access.granted()").unwrap();
+        let insert = body.find("insert_opened_handle(").unwrap();
+        assert!(check < granted && granted < insert, "{service}");
+    }
+}
+
 #[test]
 fn ps_open_checks_the_calling_threads_subject_and_traces_denials() {
+    let check = calls("exec_ps_object_security.rs", "check_ps_open");
+    assert!(args(&check, "native_handle_caller").contains(&"previous_mode".into()));
+    ordered(&check, &["native_handle_caller", "authorize_process_object_open"]);
+    ordered(&check, &["native_handle_caller", "authorize_thread_object_open"]);
     let calls = calls("exec_ps_object_security.rs", "authorize_ps_open");
-    assert!(args(&calls, "native_handle_caller").contains(&"previous_mode".into()));
-    ordered(
-        &calls,
-        &[
-            "native_handle_caller",
-            "authorize_process_object_open",
-            "trace_access_denied",
-        ],
-    );
-    ordered(
-        &calls,
-        &["native_handle_caller", "authorize_thread_object_open"],
-    );
+    ordered(&calls, &["check_ps_open", "trace_access_denied"]);
     let trace = args(&calls, "trace_access_denied");
     for name in ["desired_access", "granted_access", "status"] {
         assert!(trace.contains(&name.into()), "trace reports {name}");
