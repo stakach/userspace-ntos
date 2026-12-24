@@ -140,3 +140,78 @@ fn no_write_starts_without_a_page_or_a_slot() {
     assert_eq!(empty.begin_write(), Ok(None));
     assert_eq!(empty.page(OWNER, 0x1000), Some(entry(0x1000, 11)));
 }
+
+/// A page the size of the real one, filled with `fill`.
+fn frame_bytes(fill: u8) -> std::vec::Vec<u8> {
+    std::vec![fill; WORKING_SET_PAGE_SIZE as usize]
+}
+
+#[test]
+fn bytes_written_while_out_are_applied_in_order_by_the_read() {
+    let mut store = store(&[(0x1000, 11)]);
+    assert_eq!(
+        store.write_paged(OWNER, LIFETIME, 0x1000, &[1]),
+        Err(STATUS_INVALID_PARAMETER),
+        "a page in memory is written directly"
+    );
+    page_out(&mut store);
+    store.write_paged(OWNER, LIFETIME, 0x1010, &[1, 2, 3, 4]).unwrap();
+    let read = store.begin_read(OWNER, LIFETIME, 0x1000, 21).unwrap();
+    store.write_paged(OWNER, LIFETIME, 0x1012, &[9]).unwrap();
+    let mut bytes = frame_bytes(0xcc);
+    store.apply_paged_writes(read, &mut bytes).unwrap();
+    assert_eq!(&bytes[0x0f..0x15], &[0xcc, 1, 2, 9, 4, 0xcc]);
+    store.finish_read(read, true).unwrap();
+    // The file copy is stale, so the frame cannot be reused before another write.
+    assert_eq!(store.reuse_standby_with(|_| panic!("stale copy")), Ok(false));
+    assert_eq!(in_use(&store), 0);
+    assert_eq!(store.begin_write().unwrap().unwrap().frame(), 21);
+}
+
+#[test]
+fn a_failed_read_keeps_the_written_bytes() {
+    let mut store = store(&[(0x1000, 11)]);
+    page_out(&mut store);
+    store.write_paged(OWNER, LIFETIME, 0x1000, &[7]).unwrap();
+    let read = store.begin_read(OWNER, LIFETIME, 0x1000, 21).unwrap();
+    store.apply_paged_writes(read, &mut frame_bytes(0)).unwrap();
+    store.finish_read(read, false).unwrap();
+    let read = store.begin_read(OWNER, LIFETIME, 0x1000, 22).unwrap();
+    let mut bytes = frame_bytes(0);
+    store.apply_paged_writes(read, &mut bytes).unwrap();
+    assert_eq!(bytes[0], 7);
+}
+
+#[test]
+fn a_read_with_unapplied_bytes_cannot_finish() {
+    let mut store = store(&[(0x1000, 11)]);
+    page_out(&mut store);
+    let read = store.begin_read(OWNER, LIFETIME, 0x1000, 21).unwrap();
+    store.apply_paged_writes(read, &mut frame_bytes(0)).unwrap();
+    store.write_paged(OWNER, LIFETIME, 0x1000, &[7]).unwrap();
+    assert_eq!(store.finish_read(read, true), Err(STATUS_PAGE_BUSY));
+    store.apply_paged_writes(read, &mut frame_bytes(0)).unwrap();
+    assert_eq!(store.finish_read(read, true), Ok(None));
+}
+
+#[test]
+fn a_write_stays_inside_one_page_of_its_owner() {
+    let mut store = store(&[(0x1000, 11)]);
+    page_out(&mut store);
+    let other = MemoryLifetime::Process(crate::ProcessIdentity {
+        pid: 2,
+        generation: crate::ProcessGeneration::Hosted(1),
+    });
+    for (lifetime, address, bytes) in
+        [(LIFETIME, 0x1fff, &[1, 2][..]), (other, 0x1000, &[1]), (LIFETIME, 0x2000, &[1])]
+    {
+        assert_eq!(
+            store.write_paged(OWNER, lifetime, address, bytes),
+            Err(STATUS_INVALID_PARAMETER)
+        );
+    }
+    // Releasing the page drops them.
+    store.write_paged(OWNER, LIFETIME, 0x1000, &[1]).unwrap();
+    store.begin_retirement(OWNER, 0x1000).unwrap();
+    assert!(!store.contains(OWNER, 0x1000));
+}
