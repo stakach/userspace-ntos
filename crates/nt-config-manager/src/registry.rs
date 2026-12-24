@@ -1116,6 +1116,28 @@ mod tests {
     }
 
     #[test]
+    fn rename_key_moves_the_subtree_and_a_dropped_transaction_restores_it() {
+        let mut r = Registry::new();
+        let parent = r.create_key(r"\Registry\Machine\P");
+        let old = r.create_subkey(parent, "Old");
+        let leaf = r.create_subkey(old, "Leaf");
+        r.create_subkey(parent, "Other");
+        let before = r.snapshot_keys();
+        let mut transaction = r.begin_transaction();
+        assert!(transaction.rename_key(old, "New"));
+        drop(transaction);
+        assert_eq!(r.snapshot_keys(), before);
+
+        assert!(!r.rename_key(old, "oTHER"));
+        assert!(!r.rename_key(old, "Old"));
+        assert!(r.rename_key(old, "New"));
+        assert_eq!(r.open_key(r"\Registry\Machine\P\Old"), None);
+        assert_eq!(r.open_key(r"\Registry\Machine\P\new\Leaf"), Some(leaf));
+        assert_eq!(r.key_path(leaf).as_deref(), Some(r"\Registry\Machine\P\New\Leaf"));
+        assert_eq!(r.enum_subkeys(parent), alloc::vec![String::from("New"), String::from("Other")]);
+    }
+
+    #[test]
     fn transaction_drop_restores_touched_records_and_allocators() {
         let mut registry = Registry::new();
         let parent = registry.create_key(r"\Registry\Machine\Txn");
