@@ -447,22 +447,8 @@ fn page_buffer() -> Result<Vec<u8>, u32> {
     Ok(bytes)
 }
 
-/// Run `transfer` on a mapping of the frame.
-unsafe fn with_frame(
-    handler: &ExecNtHandler,
-    frame: u64,
-    transfer: impl FnOnce(*mut u8),
-) -> Result<(), u32> {
-    let scratch = handler.loop_ctx.map(|ctx| ctx.scratch_base).ok_or(INVALID)?;
-    let (status, copied) = section_scratch::with_section_frame(frame, scratch, |address| {
-        transfer(address as *mut u8);
-        (0, PAGE)
-    });
-    match (status, copied) {
-        (0, PAGE) => Ok(()),
-        (0, _) => Err(STATUS_IO_DEVICE_ERROR),
-        (status, _) => Err(status),
-    }
+fn scratch_base(handler: &ExecNtHandler) -> Result<u64, u32> {
+    handler.loop_ctx.map(|ctx| ctx.scratch_base).ok_or(INVALID)
 }
 
 /// Store a begun transfer. Room for its row was reserved before the page was taken.
@@ -547,14 +533,17 @@ unsafe fn writes_in_progress() -> usize {
 /// Start writing the oldest page. False when there is nothing to write or nowhere to put it.
 unsafe fn start_write(handler: &ExecNtHandler) -> Result<bool, u32> {
     reserve(core::ptr::addr_of_mut!(TRANSFERS))?;
+    let scratch = scratch_base(handler)?;
     let mut bytes = page_buffer()?;
     let Some(page) = store().begin_write()? else {
         return Ok(false);
     };
-    let copied = with_frame(handler, page.frame(), |address| {
-        core::ptr::copy_nonoverlapping(address, bytes.as_mut_ptr(), PAGE)
-    });
-    if let Err(status) = copied {
+    let copy = |frame: &[u8; PAGE]| {
+        bytes.copy_from_slice(frame);
+        (0, PAGE)
+    };
+    let (status, _) = section_scratch::read_section_frame(page.frame(), scratch, copy);
+    if status != 0 {
         store().finish_write(page, false)?;
         return Err(status);
     }
@@ -598,7 +587,7 @@ unsafe fn write_pages(handler: &ExecNtHandler) {
 
 /// Read one page back into a frame of its own.
 unsafe fn start_read(handler: &ExecNtHandler, waiter: &Waiter) -> Result<(), u32> {
-    let scratch = handler.loop_ctx.map(|ctx| ctx.scratch_base).ok_or(INVALID)?;
+    let scratch = scratch_base(handler)?;
     reserve(core::ptr::addr_of_mut!(TRANSFERS))?;
     let bytes = page_buffer()?;
     let lifetime = MemoryLifetime::Process(waiter.process);
@@ -657,8 +646,8 @@ fn note_transfer(is_read: bool) {
 unsafe fn fill_frame(handler: &ExecNtHandler, transfer: &mut Transfer) -> Result<(), u32> {
     store().apply_paged_writes(transfer.page, transfer.row.bytes_mut())?;
     let bytes = transfer.row.bytes_mut();
-    with_frame(handler, transfer.page.frame(), |address| {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), address, PAGE)
+    section_scratch::write_section_frame(transfer.page.frame(), scratch_base(handler)?, |frame| {
+        frame.copy_from_slice(bytes)
     })
 }
 

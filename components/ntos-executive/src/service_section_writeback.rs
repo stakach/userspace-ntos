@@ -18,9 +18,8 @@ impl SectionWritebackIo for WritebackIo {
 
     fn write_page(&mut self, page: SectionWritebackPage) -> (u32, usize) {
         unsafe {
-            section_scratch::with_section_frame(page.frame, self.scratch_base, |scratch| {
-                let bytes = core::slice::from_raw_parts(scratch as *const u8, page.length);
-                crate::writable_fs::write(self.file_id, Some(page.file_offset), bytes)
+            section_scratch::read_section_frame(page.frame, self.scratch_base, |bytes| {
+                crate::writable_fs::write(self.file_id, Some(page.file_offset), &bytes[..page.length])
             })
         }
     }
