@@ -1,4 +1,4 @@
-//! Request selection for `NtCancelIoFileEx`.
+//! Request selection for `NtCancelIoFileEx` and `NtCancelSynchronousIoFile`.
 
 use super::{PendingFileIo, PendingFileIoOperation, PendingFileIoTable, PendingFileRoute};
 
@@ -20,6 +20,25 @@ impl PendingFileIoTable {
                 && pending.pi == pi
                 && !pending.consumer_abandoned
                 && !matches!(pending.operation, PendingFileIoOperation::Create(_))
+                && iosb.is_none_or(|iosb| pending.iosb_va == iosb))
+            .then_some(*pending)
+        })
+    }
+
+    /// The request `NtCancelSynchronousIoFile` may cancel: the one thread `tid` is blocked in,
+    /// when `iosb` is absent or names its IO_STATUS_BLOCK. A blocked CREATE counts. A request
+    /// whose completion is already owned by an APC delivery is terminal.
+    pub fn thread_synchronous_requests(
+        &self,
+        tid: u64,
+        iosb: Option<u64>,
+    ) -> impl Iterator<Item = PendingFileIo> + '_ {
+        self.slots.iter().enumerate().filter_map(move |(slot, pending)| {
+            let pending = pending.as_ref()?;
+            (!self.apc_owned_slot(slot)
+                && pending.tid == tid
+                && pending.reply_required
+                && !pending.consumer_abandoned
                 && iosb.is_none_or(|iosb| pending.iosb_va == iosb))
             .then_some(*pending)
         })
