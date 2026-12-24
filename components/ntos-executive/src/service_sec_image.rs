@@ -5368,7 +5368,7 @@ fn sec_image_forward_policy() -> SecImageForwardPolicy {
     let slot_critical = slots_cap != 0 && slot_free <= SEC_IMAGE_PREFETCH_CRITICAL_SLOT_HEADROOM;
     let frame_registry = client_frame_registry_stats();
     let untyped_total = UT_TOTAL_BYTES.load(Ordering::Relaxed);
-    let untyped_free = untyped_total.saturating_sub(UT_RETYPE_LIVE_BYTES.load(Ordering::Relaxed));
+    let untyped_free = crate::low_memory::available_bytes();
     let untyped_soft = untyped_total != 0
         && untyped_free
             <= MIN_BOOT_UNTYPED_HEADROOM_BYTES + SEC_IMAGE_PREFETCH_SOFT_UNTYPED_MARGIN_BYTES;
@@ -7304,7 +7304,8 @@ pub(crate) unsafe fn service_admit_section_alias(
 }
 
 /// Put a trimmed private page back into its process before win32k uses it. `Ok(false)` when the
-/// page was not trimmed. A page that has to be read first is refused.
+/// page was not trimmed. A page that has to be read first is refused; the pump
+/// asks [`pagefile_work::provider_fault`] before it comes here.
 pub(crate) unsafe fn service_restore_trimmed_page(
     pi: u64,
     page: u64,
@@ -21348,6 +21349,18 @@ pub(crate) unsafe fn file_irp_drain_dependents_quiescent_exact(
     !(&*core::ptr::addr_of!(PENDING_FILE_IRP_DRAINS)).has_process_exact(pi, process)
 }
 
+/// The process has its own copy of this image page, but it was trimmed. Reading the file's page
+/// instead would lose what the process wrote.
+unsafe fn restore_trimmed_copyin_page(pi: u64, page: u64) -> bool {
+    let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
+    if handler.is_null() {
+        return false;
+    }
+    (*handler)
+        .hosted_process_generation(pi as usize)
+        .is_some_and(|generation| service_restore_trimmed_page(pi, page, generation) == Ok(true))
+}
+
 unsafe fn ensure_client_copyin_dll_page(
     pi: u64,
     page: u64,
@@ -21363,6 +21376,9 @@ unsafe fn ensure_client_copyin_dll_page(
     }
     if csrss_frame_get(pi, page) != 0 || client_copyin_frame_get(pi, page) != 0 {
         return true;
+    }
+    if (&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi, page) {
+        return restore_trimmed_copyin_page(pi, page);
     }
     let Some((i, rva)) = reg.dll_for_page(pi as usize, page) else {
         return false;
@@ -21401,6 +21417,9 @@ unsafe fn ensure_client_copyin_dll_page_for(
     ) else {
         return false;
     };
+    if (&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi, page) {
+        return restore_trimmed_copyin_page(pi, page);
+    }
     if backing.resident.is_some()
         || backing.shared_image
         || prefetch.is_some()

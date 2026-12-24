@@ -8,6 +8,7 @@ use alloc::vec;
 use crate::ExceptionRecord;
 
 pub const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
+pub const STATUS_IN_PAGE_ERROR: u32 = 0xc000_0006;
 pub const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
 
 /// The exception represented by a delivered seL4 VMFault, if the wire fields are consistent.
@@ -37,6 +38,13 @@ pub fn page_fault(
     })
 }
 
+/// The same access when the page belongs to the thread but could not be read, with the reason.
+pub fn in_page_error(page_fault: ExceptionRecord, status: u32) -> ExceptionRecord {
+    let mut information = page_fault.information;
+    information.push(u64::from(status));
+    ExceptionRecord { code: STATUS_IN_PAGE_ERROR, information, ..page_fault }
+}
+
 /// Translate only unambiguous delivered seL4 UserException vectors. The error code is the
 /// architecture's vector-specific code, not an NTSTATUS.
 pub fn user_exception(
@@ -58,6 +66,15 @@ pub fn user_exception(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_page_error_adds_the_reason_to_the_page_fault() {
+        let record = in_page_error(page_fault(0x1234, 0x5678, 0x6, false).unwrap(), 0xc000_0185);
+        assert_eq!(record.code, STATUS_IN_PAGE_ERROR);
+        assert_eq!(record.flags, 0);
+        assert_eq!(record.address, 0x1234);
+        assert_eq!(record.information, vec![1, 0x5678, 0xc000_0185]);
+    }
 
     #[test]
     fn page_fault_reports_nt_access_kind_and_exact_address() {

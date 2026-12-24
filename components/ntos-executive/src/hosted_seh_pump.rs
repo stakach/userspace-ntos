@@ -8,6 +8,7 @@ use nt_unwind::{
         FirstRaiseStep, HandlerContexts, HandlerInvocation, SecondChanceReason, WalkOutcome,
         WalkStep,
     },
+    hardware_fault,
     raw_context::RawContext,
     seh_handler_packet::SehHandlerPacket,
     seh_transport::{SehCall, SehCommand, SehSecondChanceReason},
@@ -28,6 +29,8 @@ fn linkage_for_channel(
 }
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+const STATUS_CANT_WAIT: u32 = 0xc000_00d8;
 
 const RETAINED_SLOTS: usize = 128;
 
@@ -115,10 +118,30 @@ struct Active {
     handled_restore_code: Option<u32>,
 }
 
+/// Why a component thread's instruction faulted.
+#[derive(Clone, Copy)]
+pub(super) enum CpuFault {
+    /// The access itself is an exception.
+    Exception,
+    /// The page is being read and the instruction can be repeated.
+    PageAway,
+    /// The page could not be read.
+    PageFailed(u32),
+}
+
+enum PendingStep {
+    Exception(nt_unwind::seh_linkage_image::SehRaiseFirstPass),
+    /// Wait for the page, or raise `error` if the thread cannot wait.
+    PageAway {
+        captured: RawContext,
+        error: nt_unwind::ExceptionRecord,
+    },
+}
+
 struct PendingCpuFault {
     token: u64,
     source: stack::FaultSourceIdentity,
-    first: nt_unwind::seh_linkage_image::SehRaiseFirstPass,
+    first: PendingStep,
     entry_rsp: u64,
     win32k_receipt: Option<Win32kFaultReceipt>,
 }
@@ -332,6 +355,7 @@ impl SehPump {
         badge: u64,
         label: u64,
         words: [u64; 5],
+        fault: CpuFault,
     ) -> bool {
         if self.pending_cpu_fault.is_some() || self.active.len() >= 64 {
             super::trace_win32k_root_probe_fault(
@@ -345,12 +369,37 @@ impl SehPump {
             );
             return false;
         };
+        let step = match fault {
+            CpuFault::PageAway => Some(PendingStep::PageAway {
+                captured: captured.raw,
+                error: hardware_fault::in_page_error(captured.exception, STATUS_CANT_WAIT),
+            }),
+            CpuFault::Exception | CpuFault::PageFailed(_) => {
+                let exception = match fault {
+                    CpuFault::PageFailed(status) => {
+                        hardware_fault::in_page_error(captured.exception, status)
+                    }
+                    _ => captured.exception,
+                };
+                stack::walk_cpu_fault(channel, reply, badge, captured.raw, exception)
+                    .map(PendingStep::Exception)
+            }
+        };
+        let Some(first) = step else {
+            super::trace_win32k_root_probe_fault(
+                channel, reply, badge, words[0], words[1], b"walk-refused", 0,
+            );
+            return false;
+        };
         let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
         if token == 0 {
             return false;
         }
         let source = captured.source;
-        let fault_code = first_step_code(&captured.first.step);
+        let fault_code = match &first {
+            PendingStep::Exception(first) => first_step_code(&first.step),
+            PendingStep::PageAway { error, .. } => error.code,
+        };
         let mut registers = captured.registers;
         registers[0] = captured.entry_va;
         registers[1] = captured.entry_rsp;
@@ -364,7 +413,7 @@ impl SehPump {
         self.pending_cpu_fault = Some(PendingCpuFault {
             token,
             source,
-            first: captured.first,
+            first,
             entry_rsp: captured.entry_rsp,
             win32k_receipt: None,
         });
@@ -410,7 +459,7 @@ impl SehPump {
         badge: u64,
         call: SehCall,
     ) -> Option<SehCommand> {
-        if let SehCall::FaultBegin { token, packet_va } = call {
+        if let SehCall::FaultBegin { token, packet_va, can_wait } = call {
             let pending = self.pending_cpu_fault.as_ref()?;
             if token != pending.token
                 || stack::fault_source_identity(channel, reply, badge) != Some(pending.source)
@@ -427,9 +476,23 @@ impl SehPump {
             // Move the pending fault into the retained active stack before a handler step may
             // perform any further native packet write. A failure then walls with its owner kept.
             let pending = self.pending_cpu_fault.take()?;
+            let first = match pending.first {
+                PendingStep::Exception(first) => first,
+                // The thread waits and repeats the instruction by itself; nothing is retained.
+                // While an earlier exception is retained this pump cannot let it wait.
+                PendingStep::PageAway { captured, .. } if can_wait && self.active.is_empty() => {
+                    let context_va = stack::publish_interrupted_context(
+                        channel, reply, badge, packet_va, &captured,
+                    )?;
+                    return Some(SehCommand::PageIn { token, context_va });
+                }
+                PendingStep::PageAway { captured, error } => {
+                    stack::walk_cpu_fault(channel, reply, badge, captured, error)?
+                }
+            };
             self.active.push(Active {
                 token,
-                captured: pending.first.captured,
+                captured: first.captured,
                 phase: None,
                 packet_va,
                 restored_rsp: None,
@@ -437,7 +500,7 @@ impl SehPump {
                 handled_restore_code: None,
             });
             let (command, keep) = self.active.last_mut()?.accept_step(
-                channel, reply, badge, pending.first.step,
+                channel, reply, badge, first.step,
             )?;
             let active = self.active.pop()?;
             if self.retire_abandoned(active.restored_rsp).is_none() {

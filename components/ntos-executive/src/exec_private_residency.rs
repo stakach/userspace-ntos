@@ -281,6 +281,21 @@ impl ExecNtHandler {
         self.private_page_residency(pi, plan, ImageFaultObservation::CopyAccess)
     }
 
+    /// A private page outside any reservation, such as one a bootstrap stack grew into, whose
+    /// contents were trimmed. They let the page come back; they never authorize a new one.
+    unsafe fn retained_private_information(
+        &self,
+        pi: usize,
+        page: u64,
+    ) -> Option<nt_address_space::VmBasicInformation> {
+        if !(&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi as u64, page) {
+            return None;
+        }
+        self.query_memory_basic_information(pi, page)
+            .ok()
+            .filter(|info| info.type_ == nt_address_space::MEM_PRIVATE)
+    }
+
     pub(crate) unsafe fn service_committed_private_page_residency(
         &mut self,
         pi: usize,
@@ -288,7 +303,9 @@ impl ExecNtHandler {
         access: FaultAccess,
         observation: ImageFaultObservation,
     ) -> Result<Option<()>, u32> {
-        let Some(info) = canonical_private_information(pi, page) else {
+        let Some(info) = canonical_private_information(pi, page)
+            .or_else(|| self.retained_private_information(pi, page))
+        else {
             return Ok(None);
         };
         if info.protect & nt_address_space::PAGE_GUARD != 0 {
@@ -321,7 +338,7 @@ impl ExecNtHandler {
             None if observation == ImageFaultObservation::CopyAccess && record.is_some() => {
                 self.query_memory_basic_information(pi, plan.page)?
             }
-            None => return Err(INVALID),
+            None => self.retained_private_information(pi, plan.page).ok_or(INVALID)?,
         };
         if nt_address_space::vm_access_page_plan(plan.page, info, plan.access)? != plan {
             return Err(INVALID);
