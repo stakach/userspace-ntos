@@ -57,8 +57,13 @@ impl ReceiveBoundaryRefusal {
         Self { check, cause }
     }
 
-    /// Whether a parent that already waits outside the loop keeps waiting after this refusal
-    /// (#727). Both cases are refused before the page claim, the child permit or the parent
+    /// Whether the shared page this parent needs is rejected or fenced for good (#727). A busy
+    /// page is not a refusal.
+    pub fn page_is_lost(self) -> bool {
+        matches!(self.check, ReceiveBoundaryCheck::PageRejected | ReceiveBoundaryCheck::PageFenced)
+    }
+
+    /// Whether the parent waits outside the loop after this refusal (#727). Both cases are refused before the page claim, the child permit or the parent
     /// moves, and both end through other work: a busy lane, or no callback storage.
     pub fn leaves_parent_waiting(self) -> bool {
         matches!(
@@ -128,6 +133,18 @@ mod tests {
             refusal(Check::Consume, Cause::Ingress(11)),
         ] {
             assert!(!reported.leaves_parent_waiting(), "{reported:?}");
+        }
+    }
+
+    /// #727 7f: only a rejected or fenced page is lost for good; a busy one is not a refusal.
+    #[test]
+    fn only_a_rejected_or_fenced_page_is_lost() {
+        assert!(refusal(Check::PageRejected, Cause::Page(SharedPageLeaseError::Uncertain)).page_is_lost());
+        assert!(refusal(Check::PageFenced, Cause::Page(SharedPageLeaseError::NotTop)).page_is_lost());
+        for kept in [Check::SettlementRejected, Check::ParentMissing, Check::CallbackStorage,
+            Check::ParentScope, Check::ReceiveFrame, Check::FrameIdentity, Check::Readiness,
+            Check::LeaseSnapshot, Check::Install, Check::Consume] {
+            assert!(!refusal(kept, Cause::None).page_is_lost(), "{kept:?}");
         }
     }
 
