@@ -14,6 +14,8 @@ fn body(signature: &str) -> &str {
 fn actual_gui_resume_preserves_return_custody_and_no_effect_refusals() {
     let mut fixture = SUPPORT.to_owned();
     for signature in [
+        "enum RootMaintenanceStep {",
+        "impl From<RootMaintenanceResumeOutcome> for RootMaintenanceStep {",
         "unsafe fn resume_gui_capture(",
         "unsafe fn resume_gui_reply(",
         "enum GuiReturnKind {",
@@ -45,7 +47,7 @@ fn actual_gui_resume_preserves_return_custody_and_no_effect_refusals() {
 const SUPPORT: &str = r#"
 use std::cell::RefCell;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum RootMaintenanceResumeOutcome { DeferredRetry, RetainedFailure }
+enum RootMaintenanceResumeOutcome { DeferredRetry, RetainedFailure, Advanced }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Kind { Capture, Reply }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -199,13 +201,13 @@ const CASES: &str = r#"
 fn actual_gui_resume_controls() {
     use Failure::*; use Kind::*; use RootMaintenanceResumeOutcome::*;
     for (kind,fail,expected,events) in [
-        (Capture,None,DeferredRetry,&["begin","capture","classify","finish"][..]),
+        (Capture,None,Advanced,&["begin","capture","classify","finish"][..]),
         (Capture,Owner,RetainedFailure,&["begin","quarantine","trace"]),
         (Capture,Busy,DeferredRetry,&["begin","capture","no-effect"]),
         (Capture,ForeignPage,RetainedFailure,&["begin","capture","fence","trace"]),
         (Capture,Uncertain,RetainedFailure,&["begin","capture","fence","trace"]),
         (Capture,Store,RetainedFailure,&["begin","capture","classify","finish","retain"]),
-        (Reply,None,DeferredRetry,&["begin","claim","reply","classify","finish"]),
+        (Reply,None,Advanced,&["begin","claim","reply","classify","finish"]),
         (Reply,Owner,RetainedFailure,&["begin","quarantine","trace"]),
         (Reply,Busy,DeferredRetry,&["begin","claim","no-effect"]),
         (Reply,Identity,RetainedFailure,&["begin","claim","fence","trace"]),
@@ -218,6 +220,10 @@ fn actual_gui_resume_controls() {
             Capture=>resume_gui_capture(TICKET,&PENDING),
             Reply=>resume_gui_reply(TICKET,&PENDING),
         }};
+        let actual=match actual {
+            RootMaintenanceStep::Advanced(ticket)=>{assert_ticket(ticket); Advanced},
+            RootMaintenanceStep::Finished(outcome)=>outcome,
+        };
         assert_eq!(actual,expected,"{kind:?}/{fail:?}");
         CASE.with_borrow(|c| assert_eq!(c.events.as_slice(),events,"{kind:?}/{fail:?}"));
     }
