@@ -900,14 +900,14 @@ impl<P> IoManager<P> {
         create_options: CreateOptions,
         file_name: UnicodeString,
     ) -> Result<FileId, NtStatus> {
-        let device_id = {
-            let parent = self.file(related_file).ok_or(NtStatus::INVALID_HANDLE)?;
-            if parent.client_id != client || !parent.state.is_open() {
-                return Err(NtStatus::INVALID_HANDLE);
-            }
-            parent.device_id
-        };
-        let mut file = FileRecord::new(
+        let parent = self.file(related_file).ok_or(NtStatus::INVALID_HANDLE)?;
+        if parent.client_id != client || !parent.state.is_open() {
+            return Err(NtStatus::INVALID_HANDLE);
+        }
+        let device_id = parent.device_id;
+        let parent_path =
+            parent.opened_path().map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+        let file = FileRecord::new(
             ObjectId::NULL,
             client,
             device_id,
@@ -916,8 +916,7 @@ impl<P> IoManager<P> {
             create_options,
             file_name,
         );
-        file.related_file = Some(related_file);
-        Ok(self.add_file(file))
+        Ok(self.add_file(file.relative_to(related_file, parent_path)))
     }
 
     /// Allocate relative to an authenticated, pointer-owned parent, including after CLEANUP.
@@ -936,7 +935,12 @@ impl<P> IoManager<P> {
         if self.file_reference_count(related_file) == 0 {
             return Err(NtStatus::INVALID_HANDLE);
         }
-        let mut file = FileRecord::new(
+        let parent_path = self
+            .file(related_file)
+            .ok_or(NtStatus::INVALID_HANDLE)?
+            .opened_path()
+            .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+        let file = FileRecord::new(
             ObjectId::NULL,
             client,
             parent.device_id,
@@ -945,8 +949,7 @@ impl<P> IoManager<P> {
             create_options,
             file_name,
         );
-        file.related_file = Some(related_file);
-        Ok(self.add_file(file))
+        Ok(self.add_file(file.relative_to(related_file, parent_path)))
     }
 
     /// Return the mutable driver-owned context attached to a live canonical

@@ -145,6 +145,37 @@ pub fn answer_file_object_name(
     }
 }
 
+/// `MemoryMappedFilenameInformation`: name the File behind a view by its Device's name followed
+/// by `path`, in the same record and with the same short-buffer answers as
+/// [`answer_file_object_name`]. `output` is scratch as large as the caller's buffer.
+pub fn answer_mapped_file_name(
+    device_name: &[u16],
+    path: &[u16],
+    output_address: u64,
+    length: u64,
+    output: &mut [u8],
+) -> FileObjectNameAnswer {
+    const STATUS_FILE_INVALID: u32 = 0xC000_0098;
+    const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
+    let refused = |status| FileObjectNameAnswer { status, copy: 0, return_length: None };
+    if device_name.is_empty() || path.is_empty() {
+        return refused(STATUS_FILE_INVALID);
+    }
+    let mut information = alloc::vec::Vec::new();
+    let Ok(name_bytes) = u32::try_from(path.len() * 2) else {
+        return refused(STATUS_FILE_INVALID);
+    };
+    if information.try_reserve_exact(FILE_NAME_INFORMATION_HEADER_BYTES + path.len() * 2).is_err() {
+        return refused(STATUS_INSUFFICIENT_RESOURCES);
+    }
+    information.extend_from_slice(&name_bytes.to_le_bytes());
+    information.extend(path.iter().flat_map(|unit| unit.to_le_bytes()));
+    answer_file_object_name(
+        device_name, 0, &information, information.len() as u64, output_address,
+        u32::try_from(length).unwrap_or(u32::MAX), output,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4944,6 +4944,10 @@ mod tests {
             child_record.file_name,
             nt_types::UnicodeString::from_str("child")
         );
+        assert_eq!(
+            child_record.opened_path().unwrap(),
+            nt_types::UnicodeString::from_str("\\Device\\RelativeFile0\\parent\\child")
+        );
 
         let result = om
             .build_and_dispatch_external_to_device(

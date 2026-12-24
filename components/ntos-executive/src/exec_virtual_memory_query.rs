@@ -60,6 +60,7 @@ impl ExecNtHandler {
         memory: SyscallUserMemory,
     ) -> u32 {
         const STATUS_INVALID_INFO_CLASS: u32 = 0xC000_0003;
+        const MEMORY_MAPPED_FILENAME_INFORMATION: u32 = 2;
         const MEMORY_REGION_INFORMATION: u32 = 3;
         const MEMORY_WORKING_SET_EX_INFORMATION: u32 = 4;
         const MEMORY_IMAGE_INFORMATION: u32 = 6;
@@ -73,6 +74,7 @@ impl ExecNtHandler {
         let query = MemoryQuery { process: process_handle, base, buffer, length, return_length };
         let result = match info_class {
             0 => return self.query_basic_information(query, memory),
+            MEMORY_MAPPED_FILENAME_INFORMATION => self.query_mapped_filename(query),
             MEMORY_REGION_INFORMATION => self.query_region_information(query),
             MEMORY_WORKING_SET_EX_INFORMATION => self.query_working_set_ex(query),
             MEMORY_IMAGE_INFORMATION => self.query_image_information(query),
@@ -125,6 +127,28 @@ impl ExecNtHandler {
             return Err(nt_process::STATUS_PROCESS_IS_TERMINATING);
         }
         Ok(target_pi)
+    }
+
+    /// `MemoryMappedFilenameInformation`: the record a File name query answers with. An address
+    /// outside a file view is reported before a buffer that is too short.
+    unsafe fn query_mapped_filename(&mut self, query: MemoryQuery) -> Result<(), u32> {
+        use nt_io_manager::file_object_name::{
+            answer_mapped_file_name, OBJECT_NAME_INFORMATION_HEADER_BYTES,
+        };
+        let target_pi = self.memory_query_target(query.process, query.base)?;
+        let name = self.mapped_file_name(target_pi, query.base)?;
+        let capacity = query.length.min(OBJECT_NAME_INFORMATION_HEADER_BYTES as u64 + 0x1_0000);
+        let mut record = try_zeroed_transfer_buffer(capacity as usize)?;
+        let answer = answer_mapped_file_name(
+            &name.device, &name.path, query.buffer, query.length, &mut record,
+        );
+        if answer.copy != 0 {
+            self.process_memory_write_status(self.pi, query.buffer, &record[..answer.copy])?;
+        }
+        if let Some(length) = answer.return_length {
+            self.publish_information_length(&query, u64::from(length))?;
+        }
+        if answer.status == 0 { Ok(()) } else { Err(answer.status) }
     }
 
     /// `MemoryRegionInformation`. A caller built for an older Windows gets the fields it has.

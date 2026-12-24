@@ -160,6 +160,7 @@ pub enum NativeService {
     NtDuplicateToken,
     NtFilterToken,
     NtCompareTokens,
+    NtAreMappedFilesTheSame,
     /// `NtCreateToken` — the 13-argument service lsass' `LsapLogonUser` mints a logon token with.
     NtCreateToken,
     NtAccessCheck,
@@ -456,6 +457,7 @@ impl NativeService {
             NtDuplicateToken => "NtDuplicateToken",
             NtFilterToken => "NtFilterToken",
             NtCompareTokens => "NtCompareTokens",
+            NtAreMappedFilesTheSame => "NtAreMappedFilesTheSame",
             NtCreateToken => "NtCreateToken",
             NtAccessCheck => "NtAccessCheck",
             NtAccessCheckByType => "NtAccessCheckByType",
@@ -793,6 +795,7 @@ impl NativeService {
         NativeService::NtSetInformationToken,
         NativeService::NtFilterToken,
         NativeService::NtCompareTokens,
+        NativeService::NtAreMappedFilesTheSame,
         NativeService::NtCallbackReturn,
         NativeService::NtImpersonateAnonymousToken,
         NativeService::NtAccessCheckByType,

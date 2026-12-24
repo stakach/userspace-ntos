@@ -5,6 +5,7 @@ use nt_syscall::{NativeService, NativeServiceTable, UserlandAbiProfile};
 #[test]
 fn extended_services_route_at_the_numbers_ntdll_issues() {
     let services = [
+        (NativeService::NtAreMappedFilesTheSame, 0x41d, 2),
         (NativeService::NtCompareTokens, 0x425, 3),
         (NativeService::NtQueryMultipleValueKey, 0x472, 6),
         (NativeService::NtCreateSectionEx, 0x42e, 9),
