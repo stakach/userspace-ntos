@@ -704,7 +704,7 @@ impl ExecNtHandler {
             0,
             captured.view_size,
             captured.section_offset,
-            0,
+            nt_address_space::view_space::ViewSpace::ZeroBits(0),
             0,
             nt_address_space::PAGE_READWRITE,
         ) {
@@ -732,7 +732,7 @@ impl ExecNtHandler {
             0,
             captured.view_size,
             captured.section_offset,
-            0,
+            nt_address_space::view_space::ViewSpace::ZeroBits(0),
             0,
             nt_address_space::PAGE_READWRITE,
         ) {

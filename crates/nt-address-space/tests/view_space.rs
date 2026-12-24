@@ -1,7 +1,7 @@
 //! Where `NtMapViewOfSection` and `NtMapViewOfSectionEx` may put a view.
 
 use nt_address_space::extended_allocation::{ExtendedParameters, VmPlacement};
-use nt_address_space::view_space::ViewSpace;
+use nt_address_space::view_space::{UnmappedSpace, ViewSpace};
 use nt_address_space::{
     MEM_TOP_DOWN, STATUS_INVALID_PARAMETER, STATUS_INVALID_PARAMETER_4,
 };
@@ -84,4 +84,13 @@ fn an_extended_view_never_shrinks_to_its_section() {
     assert_eq!(extended(0).view_size(0x3000, 0x2000), Err(STATUS_INVALID_VIEW_SIZE));
     assert_eq!(extended(0).view_size(0x1000, 0x2000), Ok(0x1000));
     assert_eq!(extended(0).view_size(0, 0x2000), Ok(0x2000));
+}
+
+#[test]
+fn unmap_flags_choose_what_is_left() {
+    assert_eq!(UnmappedSpace::from_flags(0), Ok(UnmappedSpace::Free));
+    assert_eq!(UnmappedSpace::from_flags(1), Ok(UnmappedSpace::Free));
+    assert_eq!(UnmappedSpace::from_flags(2), Ok(UnmappedSpace::Placeholder));
+    assert_eq!(UnmappedSpace::from_flags(3), Ok(UnmappedSpace::Placeholder));
+    assert_eq!(UnmappedSpace::from_flags(4), Err(STATUS_INVALID_PARAMETER));
 }

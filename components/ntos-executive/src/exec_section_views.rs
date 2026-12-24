@@ -1,24 +1,89 @@
-//! `NtMapViewOfSection` and `NtUnmapViewOfSection`: route a view to its image, generic data or
-//! registry-image owner.
+//! `NtMapViewOfSection`, `NtUnmapViewOfSection` and their `Ex` forms: route a view to its image,
+//! generic data or registry-image owner.
 
 use super::*;
+use nt_address_space::view_space::{UnmappedSpace, ViewSpace};
+
+/// One call's arguments; the pointers are not captured yet.
+#[derive(Clone, Copy)]
+pub(super) struct MapViewRequest {
+    pub(super) section: u64,
+    pub(super) process: u64,
+    pub(super) base_pointer: u64,
+    pub(super) offset_pointer: u64,
+    pub(super) size_pointer: u64,
+    pub(super) inherit: u64,
+    pub(super) space: ViewSpace,
+    pub(super) allocation_type: u32,
+    pub(super) protection: u32,
+}
 
 impl ExecNtHandler {
-    /// NtMapViewOfSection captured args: SectionHandle=args[0], ProcessHandle=args[1],
-    /// *BaseAddress=args[2], ZeroBits=args[3], CommitSize=args[4],
-    /// *SectionOffset=args[5], *ViewSize=args[6], InheritDisposition=args[7],
-    /// AllocationType=args[8], Win32Protect=args[9].
-    /// Map a registry DLL SEC_IMAGE at its fixed registry base, a generic data/pagefile
-    /// section into an access-checked target process, or the named NLS section into CSRSS.
-    /// The common fault router materialises generic section pages and preserves shared frame
-    /// identity across every mapped process view.
+    /// NtMapViewOfSection(SectionHandle, ProcessHandle, *BaseAddress, ZeroBits, CommitSize,
+    /// *SectionOffset, *ViewSize, InheritDisposition, AllocationType, Win32Protect).
     pub(super) unsafe fn nt_map_view_of_section(
         &mut self,
         args: &[u64],
         previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
+        self.map_view_of_section(
+            MapViewRequest {
+                section: args[0],
+                process: args[1],
+                base_pointer: args[2],
+                offset_pointer: args[5],
+                size_pointer: args[6],
+                inherit: args[7],
+                space: ViewSpace::ZeroBits(args[3]),
+                allocation_type: nt_ulong_arg(args[8]),
+                protection: nt_ulong_arg(args[9]),
+            },
+            previous_mode,
+        )
+    }
+
+    /// NtMapViewOfSectionEx(SectionHandle, ProcessHandle, *BaseAddress, *SectionOffset, *ViewSize,
+    /// AllocationType, Win32Protect, ExtendedParameters, Count).
+    pub(super) unsafe fn nt_map_view_of_section_ex(
+        &mut self,
+        args: &[u64],
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
+        const VIEW_UNMAP: u64 = 2;
+        let space = self
+            .capture_extended_parameters(args[7], nt_ulong_arg(args[8]))
+            .and_then(|parameters| ViewSpace::extended(nt_ulong_arg(args[5]), parameters));
+        let (space, allocation_type) = match space {
+            Ok(space) => space,
+            Err(status) => return status,
+        };
+        let status = self.map_view_of_section(
+            MapViewRequest {
+                section: args[0],
+                process: args[1],
+                base_pointer: args[2],
+                offset_pointer: args[3],
+                size_pointer: args[4],
+                inherit: VIEW_UNMAP,
+                space,
+                allocation_type,
+                protection: nt_ulong_arg(args[6]),
+            },
+            previous_mode,
+        );
+        nt_address_space::extended_allocation::service_status(status)
+    }
+
+    /// Map a registry DLL SEC_IMAGE at its fixed registry base, or a generic data/pagefile section
+    /// into an access-checked target process. The common fault router materialises generic section
+    /// pages and preserves shared frame identity across every mapped process view.
+    unsafe fn map_view_of_section(
+        &mut self,
+        request: MapViewRequest,
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> u32 {
         const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xC000_007B;
-        match self.map_native_image_section_view(args, previous_mode) {
+        match self.map_native_image_section_view(&request, previous_mode) {
             Ok(Some(status)) => return status,
             Ok(None) => {}
             Err(status) => return status,
@@ -27,12 +92,23 @@ impl ExecNtHandler {
         let reg = &mut *ctx.reg;
         let dll_pes = ctx.dll_pes();
         let pml4 = ctx.pml4;
-        let sect = args[0];
+        let sect = request.section;
         if let Some(i) = reg.index_for_section(self.pi, sect) {
             // Reserve every 2 MiB PT window touched by this DLL's compact VA range. Compact
             // neighbors may share a PT and large images may span several.
             if let Some(cpe) = dll_pes[i].as_ref() {
                 let dbase = reg.base(i);
+                // Its base is not a choice, so a call that rules it out cannot be served.
+                if request.space.replaces_placeholder() {
+                    return nt_address_space::STATUS_INVALID_PARAMETER;
+                }
+                match request.space.placement(0, u64::MAX) {
+                    Ok(placement) if placement.contains(dbase, image_extent(cpe)) => {}
+                    Ok(_) if matches!(request.space, ViewSpace::Extended { .. }) => {
+                        return nt_address_space::STATUS_CONFLICTING_ADDRESSES;
+                    }
+                    Ok(_) | Err(_) => {}
+                }
                 // PER-PROCESS PD/PT reservation: the DLL's fixed base is the same in every
                 // process, but each VSpace needs its own page tables. csrss and winlogon load
                 // an overlapping DLL set at identical bases into distinct VSpaces, so gate the
@@ -79,12 +155,12 @@ impl ExecNtHandler {
                 let reg = &*ctx.reg;
                 if !self.user_memory_write(
                     SyscallUserMemory::CurrentProcess,
-                    args[2],
+                    request.base_pointer,
                     &dbase.to_le_bytes(),
                 ) {
                     return STATUS_ACCESS_VIOLATION;
                 }
-                let vs_ptr = args[6];
+                let vs_ptr = request.size_pointer;
                 if vs_ptr != 0 {
                     if !self.user_memory_write(
                         SyscallUserMemory::CurrentProcess,
@@ -162,7 +238,7 @@ impl ExecNtHandler {
             let Some(section) = (&*ctx.generic_sections).section(section_index) else {
                 return nt_process::STATUS_INVALID_HANDLE;
             };
-            let win32_protect = nt_ulong_arg(args[9]);
+            let win32_protect = request.protection;
             let view_protection = if win32_protect == 0 {
                 section.protection
             } else {
@@ -177,12 +253,12 @@ impl ExecNtHandler {
                 return status;
             }
             let (_target_pid, target_pi) =
-                match self.resolve_process_for_access(args[1], PROCESS_VM_OPERATION) {
+                match self.resolve_process_for_access(request.process, PROCESS_VM_OPERATION) {
                     Ok(target) => target,
                     Err(status) => return status,
                 };
-            let base_ptr = args[2];
-            let view_size_ptr = args[6];
+            let base_ptr = request.base_pointer;
+            let view_size_ptr = request.size_pointer;
             if base_ptr == 0
                 || view_size_ptr == 0
                 || !self.probe_user_output(base_ptr, 8)
@@ -198,7 +274,7 @@ impl ExecNtHandler {
                 Ok(size) => size,
                 Err(status) => return status,
             };
-            let section_offset_ptr = args[5];
+            let section_offset_ptr = request.offset_pointer;
             let mut section_offset = 0u64;
             if section_offset_ptr != 0 {
                 section_offset = match self.capture_user_u64(section_offset_ptr) {
@@ -206,7 +282,10 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
             }
-            let allocation_type = nt_ulong_arg(args[8]);
+            if let Err(status) = request.space.admit(base_in, section_offset) {
+                return status;
+            }
+            let allocation_type = request.allocation_type;
             if self.pending_section_view_rollbacks.try_reserve(1).is_err() {
                 return nt_address_space::STATUS_INSUFFICIENT_RESOURCES;
             }
@@ -216,7 +295,7 @@ impl ExecNtHandler {
                 base_in,
                 view_size_in,
                 section_offset,
-                args[3],
+                request.space,
                 allocation_type,
                 win32_protect,
             ) {
@@ -262,6 +341,18 @@ impl ExecNtHandler {
 
     /// NtUnmapViewOfSection(ProcessHandle, BaseAddress).
     pub(super) unsafe fn nt_unmap_view_of_section(&mut self, process: u64, base: u64) -> u32 {
+        self.unmap_view_of_section(process, base, UnmappedSpace::Free)
+    }
+
+    /// NtUnmapViewOfSectionEx(ProcessHandle, BaseAddress, Flags).
+    pub(super) unsafe fn nt_unmap_view_of_section_ex(&mut self, args: &[u64]) -> u32 {
+        match UnmappedSpace::from_flags(nt_ulong_arg(args[2])) {
+            Ok(space) => self.unmap_view_of_section(args[0], args[1], space),
+            Err(status) => status,
+        }
+    }
+
+    unsafe fn unmap_view_of_section(&mut self, process: u64, base: u64, space: UnmappedSpace) -> u32 {
         const PROCESS_VM_OPERATION: u32 = 0x0008;
         const STATUS_NOT_MAPPED_VIEW: u32 = 0xC000_0019;
         if base > 0x0000_07ff_fffe_ffff {
@@ -272,12 +363,16 @@ impl ExecNtHandler {
                 Ok(target) => target,
                 Err(status) => return status,
             };
+        if space == UnmappedSpace::Placeholder && self.image_view_at(target_pi, base) {
+            return nt_address_space::STATUS_CONFLICTING_ADDRESSES;
+        }
         match self.unmap_native_image_view(target_pi, base) {
             Ok(true) => return 0,
             Ok(false) => {}
             Err(status) => return status,
         }
-        match self.unmap_generic_section_view_for_target(target_pid, target_pi, base, None) {
+        match self.unmap_generic_section_view_for_target(
+            target_pid, target_pi, base, None, space) {
             Ok(true) => return 0,
             Ok(false) => {}
             Err(status) => return status,
@@ -353,5 +448,11 @@ impl ExecNtHandler {
             }
         }
         STATUS_NOT_MAPPED_VIEW
+    }
+
+    /// An image view never replaces a placeholder.
+    unsafe fn image_view_at(&self, pi: usize, base: u64) -> bool {
+        self.native_image_view_contains(pi, base)
+            || self.loop_ctx.is_some_and(|ctx| (&*ctx.reg).dll_for_page(pi, base).is_some())
     }
 }

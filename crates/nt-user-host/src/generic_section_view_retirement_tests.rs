@@ -1,6 +1,7 @@
 use crate::section_view_retirement::{
     commit_generic_section_view_retirement, prepare_generic_section_view_retirement,
 };
+use nt_address_space::view_space::UnmappedSpace;
 use nt_address_space::{
     VmCommittedRange, VmCommittedRangeTable, VmRegionMap, MEM_COMMIT, MEM_MAPPED, MEM_RESERVE,
     PAGE_READWRITE,
@@ -65,6 +66,7 @@ fn failed_generic_section_view_detach_retains_all_metadata_for_exact_retry() {
     assert_eq!(
         prepare_generic_section_view_retirement(
             view,
+            UnmappedSpace::Free,
             &sections,
             &vad,
             &committed,
@@ -94,6 +96,7 @@ fn failed_generic_section_view_detach_retains_all_metadata_for_exact_retry() {
     assert_eq!(
         prepare_generic_section_view_retirement(
             view,
+            UnmappedSpace::Free,
             &sections,
             &vad,
             &committed,
@@ -112,6 +115,7 @@ fn failed_generic_section_view_detach_retains_all_metadata_for_exact_retry() {
     assert_eq!(
         commit_generic_section_view_retirement(
             view,
+            UnmappedSpace::Free,
             &mut sections,
             &mut vad,
             &mut committed,
@@ -161,6 +165,7 @@ fn stale_generic_section_view_cannot_retire_replacement_at_same_base() {
     assert_eq!(
         prepare_generic_section_view_retirement(
             stale,
+            UnmappedSpace::Free,
             &sections,
             &vad,
             &committed,
@@ -178,6 +183,7 @@ fn stale_generic_section_view_cannot_retire_replacement_at_same_base() {
     assert_eq!(
         commit_generic_section_view_retirement(
             stale,
+            UnmappedSpace::Free,
             &mut sections,
             &mut vad,
             &mut committed,
@@ -224,6 +230,7 @@ fn missing_committed_record_fails_before_detach() {
     assert_eq!(
         prepare_generic_section_view_retirement(
             view,
+            UnmappedSpace::Free,
             &sections,
             &vad,
             &committed,

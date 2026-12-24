@@ -27800,6 +27800,8 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtCreateSection, SSN_NT_CREATE_SECTION as u32),
             // Workstream A batch 9 (group C): view mapping (DLL SEC_IMAGE + anon + NLS).
             (NativeService::NtMapViewOfSection, 113),
+            (NativeService::NtMapViewOfSectionEx, 0x451),
+            (NativeService::NtUnmapViewOfSectionEx, 0x4a9),
             // Workstream A batch 10 (group C): csrss spawn (table-dispatched-with-post-action).
             (NativeService::NtCreateProcess, SSN_NT_CREATE_PROCESS as u32),
             // ntdll port BATCH 1: our Rust ntdll's RtlCreateUserProcess issues the IMPORTED stub

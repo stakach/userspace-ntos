@@ -17,7 +17,7 @@ fn canonical_image_view_routes_before_generic_data_section_lookup() {
     .unwrap();
     let service = source.items.iter().find_map(|item| match item {
         syn::Item::Impl(item) => item.items.iter().find_map(|item| match item {
-            syn::ImplItem::Fn(method) if method.sig.ident == "nt_map_view_of_section" => Some(method),
+            syn::ImplItem::Fn(method) if method.sig.ident == "map_view_of_section" => Some(method),
             _ => None,
         }),
         _ => None,

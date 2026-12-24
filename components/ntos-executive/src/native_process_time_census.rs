@@ -45,6 +45,7 @@ impl Family {
                 | NativeService::NtReadVirtualMemory | NativeService::NtWriteVirtualMemory
                 | NativeService::NtCreateSection | NativeService::NtOpenSection
                 | NativeService::NtMapViewOfSection | NativeService::NtUnmapViewOfSection
+                | NativeService::NtMapViewOfSectionEx | NativeService::NtUnmapViewOfSectionEx
                 | NativeService::NtQuerySection | NativeService::NtFlushVirtualMemory
                 | NativeService::NtLockVirtualMemory | NativeService::NtUnlockVirtualMemory) => Self::Image,
             Some(NativeService::NtWaitForSingleObject | NativeService::NtWaitForMultipleObjects

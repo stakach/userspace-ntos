@@ -7,6 +7,7 @@
 use crate::*;
 use nt_address_space::extended_allocation::VmPlacement;
 use nt_address_space::placeholder::PlaceholderUse;
+use nt_address_space::view_space::{UnmappedSpace, ViewSpace};
 use crate::provider_local_event::trace as trace_provider_local_event;
 use nt_io_abi::major;
 use nt_io_manager::{LocalFileObject, PendingFileRoute};
@@ -31747,7 +31748,7 @@ impl ExecNtHandler {
             request.base_address,
             request.view_size,
             section_offset,
-            request.zero_bits,
+            ViewSpace::ZeroBits(request.zero_bits),
             request.allocation_type,
             request.win32_protect,
         )
@@ -31833,7 +31834,7 @@ impl ExecNtHandler {
         base_in: u64,
         view_size_in: u64,
         section_offset: u64,
-        zero_bits: u64,
+        space: ViewSpace,
         allocation_type: u32,
         win32_protect: u32,
     ) -> Result<nt_memory_manager::GenericSectionView, u32> {
@@ -31866,31 +31867,20 @@ impl ExecNtHandler {
             return Err(STATUS_INVALID_VIEW_SIZE);
         }
         let remaining = section.size - section_offset;
-        let wanted = if view_size_in == 0 {
-            remaining
-        } else {
-            view_size_in.min(remaining)
-        };
+        let wanted = space.view_size(view_size_in, remaining)?;
         let map_size = wanted
             .checked_add(0xfff)
             .map(|value| value & !0xfff)
             .filter(|&value| value != 0)
             .ok_or(STATUS_INVALID_VIEW_SIZE)?;
-        let zero_bits_count = nt_address_space::image_view_placement::x64_map_view_zero_bits_count(
-            zero_bits,
-        )?;
-        let placement_limit = if base_in == 0 && zero_bits_count != 0 {
-            PRIVATE_VM_LIMIT.min((u64::MAX >> zero_bits_count).saturating_add(1))
-        } else {
-            PRIVATE_VM_LIMIT
-        };
+        let placement = space.placement(base_in, PRIVATE_VM_LIMIT)?;
         let view_protection = if win32_protect == 0 {
             section.protection
         } else {
             win32_protect
         };
         nt_address_space::validate_allocate_parameters(
-            u64::from(zero_bits_count),
+            0,
             nt_address_space::MEM_RESERVE
                 | nt_address_space::MEM_COMMIT
                 | (allocation_type & nt_address_space::MEM_TOP_DOWN),
@@ -31906,19 +31896,26 @@ impl ExecNtHandler {
         let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
         let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
         *before = *vm_map;
-        let plan = allocate_vad_avoiding_fixed_authorities(
-            before,
-            after,
-            VmVadKind::Mapped,
-            target_pi,
-            (base_in != 0).then_some(base_in),
-            map_size,
-            nt_address_space::MEM_RESERVE
-                | nt_address_space::MEM_COMMIT
-                | (allocation_type & nt_address_space::MEM_TOP_DOWN),
-            view_protection,
-            VmPlacement::below(placement_limit),
-        )?;
+        let vad_type = nt_address_space::MEM_RESERVE
+            | nt_address_space::MEM_COMMIT
+            | (allocation_type & nt_address_space::MEM_TOP_DOWN);
+        let plan = if space.replaces_placeholder() {
+            *after = *before;
+            after.replace_placeholder(
+                base_in, map_size, vad_type, view_protection, nt_address_space::MEM_MAPPED)?
+        } else {
+            allocate_vad_avoiding_fixed_authorities(
+                before,
+                after,
+                VmVadKind::Mapped,
+                target_pi,
+                (base_in != 0).then_some(base_in),
+                map_size,
+                vad_type,
+                view_protection,
+                placement,
+            )?
+        };
         let mapped_commit = if matches!(
             view_protection & 0xff,
             nt_address_space::PAGE_WRITECOPY | nt_address_space::PAGE_EXECUTE_WRITECOPY
@@ -31997,6 +31994,7 @@ impl ExecNtHandler {
         target_pi: usize,
         base: u64,
         expected: Option<nt_memory_manager::GenericSectionView>,
+        space: UnmappedSpace,
     ) -> Result<bool, u32> {
         let Some(ctx) = self.loop_ctx else {
             return Ok(false);
@@ -32022,6 +32020,7 @@ impl ExecNtHandler {
         // held across provider I/O; the coordinator revalidates it before final publication.
         nt_user_host::section_view_retirement::prepare_generic_section_view_retirement(
             view,
+            space,
             generic_sections,
             process_vm_region_map(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
@@ -32061,6 +32060,7 @@ impl ExecNtHandler {
         }
         nt_user_host::section_view_retirement::prepare_generic_section_view_retirement(
             view,
+            space,
             generic_sections,
             process_vm_region_map(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
@@ -32075,6 +32075,7 @@ impl ExecNtHandler {
         }
         nt_user_host::section_view_retirement::commit_generic_section_view_retirement(
             view,
+            space,
             generic_sections,
             process_vm_region_map_mut(target_pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table_mut(target_pi)
@@ -32150,6 +32151,7 @@ impl ExecNtHandler {
         let committed_scratch = &mut *core::ptr::addr_of_mut!(COMMITTED_MAP_AFTER);
         nt_user_host::section_view_retirement::prepare_generic_section_view_retirement(
             view,
+            UnmappedSpace::Free,
             &*ctx.generic_sections,
             process_vm_region_map(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
@@ -32173,6 +32175,7 @@ impl ExecNtHandler {
         }
         nt_user_host::section_view_retirement::commit_generic_section_view_retirement(
             view,
+            UnmappedSpace::Free,
             &mut *ctx.generic_sections,
             process_vm_region_map_mut(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
             process_committed_mapping_table_mut(view.pi).ok_or(nt_process::STATUS_INVALID_HANDLE)?,
@@ -38502,6 +38505,12 @@ impl ExecNtHandler {
             // NtUnmapViewOfSection(ProcessHandle, BaseAddress). Generic data views are real VADs
             // and are reclaimed through the VM map; image views clear the hosted image mapping and
             // report Dbgk unloads only when the base names a tracked image view.
+            NativeService::NtMapViewOfSectionEx => unsafe {
+                self.nt_map_view_of_section_ex(args, ctx.previous_mode)
+            },
+            NativeService::NtUnmapViewOfSectionEx => unsafe {
+                self.nt_unmap_view_of_section_ex(args)
+            },
             NativeService::NtUnmapViewOfSection => unsafe {
                 self.nt_unmap_view_of_section(args[0], args[1])
             },

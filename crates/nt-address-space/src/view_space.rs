@@ -28,6 +28,18 @@ pub enum UnmappedSpace {
     Placeholder,
 }
 
+impl UnmappedSpace {
+    /// `NtUnmapViewOfSectionEx`'s flags. The transient boost is a scheduling hint.
+    pub fn from_flags(flags: u32) -> Result<Self, u32> {
+        const MEM_UNMAP_WITH_TRANSIENT_BOOST: u32 = 1;
+        match flags & !MEM_UNMAP_WITH_TRANSIENT_BOOST {
+            0 => Ok(Self::Free),
+            crate::placeholder::MEM_PRESERVE_PLACEHOLDER => Ok(Self::Placeholder),
+            _ => Err(STATUS_INVALID_PARAMETER),
+        }
+    }
+}
+
 impl ViewSpace {
     /// Judge `NtMapViewOfSectionEx`'s allocation type and parameters. Returns the allocation type
     /// without its placeholder flag.
