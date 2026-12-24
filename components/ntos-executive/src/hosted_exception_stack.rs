@@ -10,7 +10,7 @@ use nt_io_manager::HostedDomainIdentity;
 use nt_unwind::{
     exception_walk::{
         ExceptionImageError, ExceptionImageReader, ExceptionWalk, FirstRaiseStep,
-        HandlerInvocation, WalkError, WalkMode, WalkStep,
+        HandlerInvocation, SuspendedDispatch, WalkError, WalkMode, WalkStep,
     },
     raw_context::{RawContext, RawContextCaptureError, RawContextRestoreError},
     hardware_fault,
@@ -464,6 +464,7 @@ pub(crate) fn walk_cpu_fault(
     badge: u64,
     raw: RawContext,
     exception: nt_unwind::ExceptionRecord,
+    suspended: Vec<SuspendedDispatch>,
 ) -> Option<SehRaiseFirstPass> {
     let linkage = linkage_for_channel(channel, reply_cap)?;
     let fault_address = exception.information.get(1).copied().unwrap_or(0);
@@ -483,15 +484,8 @@ pub(crate) fn walk_cpu_fault(
                     walk_refusal = Some(error);
                     return None;
                 }
-            }
-            .with_foreign_boundary(
-                linkage.image_base,
-                (linkage.foreign_call2_va - linkage.image_base) as u32,
-            )
-            .with_second_foreign_boundary(
-                linkage.image_base,
-                (linkage.foreign_call16_va - linkage.image_base) as u32,
-            );
+            };
+            walk = linkage.bound_walk(walk, suspended);
             loop {
                 match walk.step(catalog, stack) {
                     Ok(WalkStep::Continue(next)) => walk = next,
@@ -742,6 +736,7 @@ pub(crate) fn capture_raise_first_step(
     badge: u64,
     context_address: u64,
     status_word: u64,
+    suspended: Vec<SuspendedDispatch>,
 ) -> Option<Result<SehRaiseFirstPass, RaiseCaptureError>> {
     let linkage = linkage_for_channel(channel, reply_cap)?;
     with_reader(channel, reply_cap, badge, |reader, low, high| {
@@ -749,7 +744,7 @@ pub(crate) fn capture_raise_first_step(
             let raw = RawContext::capture_bounded(reader, context_address, low, high)
                 .map_err(RaiseCaptureError::Context)?;
             linkage
-                .admit_first_pass(raw, status_word, low, high, catalog, reader, 64)
+                .admit_first_pass(raw, status_word, low, high, catalog, reader, 64, suspended)
                 .map_err(RaiseCaptureError::Admission)
         })
     })?
@@ -764,6 +759,7 @@ pub(crate) fn capture_unwind_first_step(
     badge: u64,
     request_va: u64,
     packet_va: u64,
+    suspended: Vec<SuspendedDispatch>,
 ) -> Option<Result<SehRaiseFirstPass, UnwindCaptureError>> {
     let linkage = linkage_for_channel(channel, reply_cap)?;
     with_reader(channel, reply_cap, badge, |reader, low, high| {
@@ -874,15 +870,8 @@ pub(crate) fn capture_unwind_first_step(
                 error,
                 control_pc: initial_control_pc,
                 catalog_images,
-            })?
-            .with_foreign_boundary(
-                linkage.image_base,
-                (linkage.foreign_call2_va - linkage.image_base) as u32,
-            )
-            .with_second_foreign_boundary(
-                linkage.image_base,
-                (linkage.foreign_call16_va - linkage.image_base) as u32,
-            );
+            })?;
+            walk = linkage.bound_walk(walk, suspended);
             let step = loop {
                 let control_pc = walk.next_control_pc();
                 match walk
@@ -935,6 +924,7 @@ pub(crate) fn start_target_unwind(
     context: Context,
     target_frame: u64,
     target_ip: u64,
+    suspended: Vec<SuspendedDispatch>,
 ) -> Option<Result<FirstRaiseStep, WalkError>> {
     let linkage = linkage_for_channel(channel, reply_cap)?;
     with_reader(channel, reply_cap, badge, |reader, low, high| {
@@ -953,15 +943,8 @@ pub(crate) fn start_target_unwind(
                 low,
                 high,
                 64,
-            )?
-            .with_foreign_boundary(
-                linkage.image_base,
-                (linkage.foreign_call2_va - linkage.image_base) as u32,
-            )
-            .with_second_foreign_boundary(
-                linkage.image_base,
-                (linkage.foreign_call16_va - linkage.image_base) as u32,
-            );
+            )?;
+            walk = linkage.bound_walk(walk, suspended);
             loop {
                 match walk.step(catalog, reader)? {
                     WalkStep::Continue(next) => walk = next,

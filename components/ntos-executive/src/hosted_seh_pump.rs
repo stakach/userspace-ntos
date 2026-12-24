@@ -5,8 +5,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
 use nt_unwind::{
     exception_walk::{
-        FirstRaiseStep, HandlerContexts, HandlerInvocation, SecondChanceReason, WalkOutcome,
-        WalkStep,
+        FirstRaiseStep, HandlerContexts, HandlerInvocation, SecondChanceReason, SuspendedDispatch,
+        WalkOutcome, WalkStep,
     },
     hardware_fault,
     raw_context::RawContext,
@@ -346,6 +346,21 @@ impl SehPump {
         !self.active.is_empty() || self.pending_cpu_fault.is_some()
     }
 
+    /// The dispatches whose language handler is running, innermost last. An exception or unwind
+    /// that starts in such a handler continues in the context its dispatch interrupted.
+    fn suspended(&self) -> Option<Vec<SuspendedDispatch>> {
+        let mut suspended = Vec::new();
+        suspended.try_reserve_exact(self.active.len()).ok()?;
+        suspended.extend(self.active.iter().filter_map(|active| match active.phase {
+            Some(Phase::Result { packet_va, .. }) => Some(SuspendedDispatch {
+                packet: packet_va,
+                interrupted: active.captured.to_context(),
+            }),
+            _ => None,
+        }));
+        Some(suspended)
+    }
+
     /// Preserve fault ownership before any TCB mutation. The original fault Reply remains bound
     /// until the caller installs this continuation and acknowledges it exactly once.
     pub(super) fn begin_cpu_fault(
@@ -363,6 +378,9 @@ impl SehPump {
             );
             return false;
         }
+        let Some(suspended) = self.suspended() else {
+            return false;
+        };
         let Some(captured) = stack::capture_cpu_fault(channel, reply, badge, label, words) else {
             super::trace_win32k_root_probe_fault(
                 channel, reply, badge, words[0], words[1], b"capture-refused", 0,
@@ -381,7 +399,7 @@ impl SehPump {
                     }
                     _ => captured.exception,
                 };
-                stack::walk_cpu_fault(channel, reply, badge, captured.raw, exception)
+                stack::walk_cpu_fault(channel, reply, badge, captured.raw, exception, suspended)
                     .map(PendingStep::Exception)
             }
         };
@@ -487,7 +505,7 @@ impl SehPump {
                     return Some(SehCommand::PageIn { token, context_va });
                 }
                 PendingStep::PageAway { captured, error } => {
-                    stack::walk_cpu_fault(channel, reply, badge, captured, error)?
+                    stack::walk_cpu_fault(channel, reply, badge, captured, error, self.suspended()?)?
                 }
             };
             self.active.push(Active {
@@ -519,7 +537,7 @@ impl SehPump {
         } = call
         {
             let first = match stack::capture_unwind_first_step(
-                channel, reply, badge, request_va, packet_va,
+                channel, reply, badge, request_va, packet_va, self.suspended()?,
             )? {
                 Ok(first) => first,
                 Err(error) => {
@@ -640,6 +658,7 @@ impl SehPump {
                 badge,
                 context_va,
                 u64::from(status),
+                self.suspended()?,
             )?
             .ok()?;
             let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -788,6 +807,7 @@ impl SehPump {
                     context,
                     target_frame,
                     target_ip,
+                    self.suspended()?,
                 )?
                 .ok()?;
                 active.packet_va = packet_va;
