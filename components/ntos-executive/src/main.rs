@@ -27471,6 +27471,11 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtQueueApcThreadEx, 0x47a),
             (NativeService::NtQueueApcThreadEx2, 0x47b),
             (NativeService::NtSetIoCompletionEx, 0x49b),
+            (NativeService::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter, 0x428),
+            (NativeService::NtQueryIntervalProfile, 0x470),
+            (NativeService::NtQueryLicenseValue, 0x471),
+            (NativeService::NtSetEventBoostPriority, 0x491),
+            (NativeService::NtSetIntervalProfile, 0x49a),
             (NativeService::NtAlertThreadByThreadId, SSN_NT_ALERT_THREAD_BY_THREAD_ID as u32),
             (NativeService::NtWaitForAlertByThreadId, SSN_NT_WAIT_FOR_ALERT_BY_THREAD_ID as u32),
             (

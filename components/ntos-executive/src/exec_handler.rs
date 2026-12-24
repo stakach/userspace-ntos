@@ -258,6 +258,10 @@ mod virtual_memory_query;
 mod mapped_files;
 #[path = "exec_thread_alerts.rs"]
 mod thread_alerts;
+#[path = "exec_counter_services.rs"]
+mod counter_services;
+#[path = "exec_license_value.rs"]
+mod license_value;
 #[path = "exec_reserve_objects.rs"]
 mod reserve_objects;
 pub(crate) use thread_alerts::STATUS_ALERTED;
@@ -34351,6 +34355,12 @@ impl ExecNtHandler {
             NativeService::NtQueueApcThread => unsafe { self.nt_queue_apc_thread(args) },
             NativeService::NtQueueApcThreadEx => unsafe { self.nt_queue_apc_thread_ex(args) },
             NativeService::NtQueueApcThreadEx2 => unsafe { self.nt_queue_apc_thread_ex2(args) },
+            NativeService::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter => unsafe {
+                self.nt_convert_auxiliary_counter(args)
+            },
+            NativeService::NtQueryIntervalProfile => unsafe { self.nt_query_interval_profile(args) },
+            NativeService::NtSetIntervalProfile => unsafe { self.nt_set_interval_profile(args) },
+            NativeService::NtQueryLicenseValue => unsafe { self.nt_query_license_value(args) },
             NativeService::NtAllocateReserveObject => unsafe {
                 self.nt_allocate_reserve_object(args)
             },
@@ -37210,8 +37220,11 @@ impl ExecNtHandler {
                     Err(status) => status,
                 }
             }
-            NativeService::NtSetEvent => {
-                let previous_state = args[1];
+            // Set for a waiter that should run next. Priorities are not boosted here, so it is
+            // NtSetEvent without a previous state, as in Wine.
+            NativeService::NtSetEvent | NativeService::NtSetEventBoostPriority => {
+                let previous_state =
+                    if ctx.service == NativeService::NtSetEvent { args[1] } else { 0 };
                 if previous_state != 0 && previous_state & 3 != 0 {
                     return 0x8000_0002; // STATUS_DATATYPE_MISALIGNMENT
                 }
