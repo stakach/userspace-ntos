@@ -197,7 +197,7 @@ impl Server {
     fn op_create_port(&mut self, buf: &[u8]) -> Result<LpcReply, NtStatus> {
         let req: LpcCreatePortRequest = read_req(buf)?;
         let name = read_name(buf, req.name_offset, req.name_len_bytes)?;
-        let handle = self.core.create_port_with_owner_and_limits(
+        let handle = self.core.create_port_with_owner_and_limits_checked(
             &name,
             PortApi::Lpc,
             nt_port_core::ClientId {
@@ -1238,15 +1238,22 @@ mod tests {
     }
 
     #[test]
-    fn create_is_idempotent_for_named_port() {
+    fn a_name_in_use_is_refused_until_its_port_closes() {
+        // ObInsertObject without OPENIF: a second server must not receive the first one's port.
         let mut s = Server::new();
         let mut c = LpcClient::new(Direct {
             server: &mut s,
             out: [0; 512],
         });
         let a = c.create_port(&utf16("\\SmApiPort"), 0, 0, 0).unwrap();
-        let b = c.create_port(&utf16("\\SmApiPort"), 0, 0, 0).unwrap();
-        assert_eq!(a, b);
+        for name in ["\\SmApiPort", "\\smapiport"] {
+            assert_eq!(
+                c.create_port(&utf16(name), 0, 0, 0),
+                Err(NtStatus::OBJECT_NAME_COLLISION)
+            );
+        }
+        c.close_port(a).unwrap();
+        assert_ne!(c.create_port(&utf16("\\SmApiPort"), 0, 0, 0).unwrap(), a);
     }
 
     #[test]

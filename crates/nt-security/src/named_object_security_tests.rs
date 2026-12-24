@@ -43,6 +43,45 @@ fn the_mappings_are_the_reactos_type_mappings() {
         rights(Mutant),
         [0x0002_0001, 0x0002_0000, 0x0012_0000, 0x001f_0001]
     );
+    // `LpcpPortMapping` (`lpc/port.c:24`).
+    assert_eq!(rights(Port), [0x0002_0001, 0x0001_0001, 0, 0x001f_0001]);
+    // `ObpSymbolicLinkMapping` (`ob/obinit.c:38`): a link cannot be waited on.
+    assert_eq!(
+        rights(SymbolicLink),
+        [0x0002_0001, 0x0002_0000, 0x0002_0001, 0x000f_0001]
+    );
+}
+
+#[test]
+fn a_dos_devices_link_is_readable_by_every_user_and_owned_by_the_system() {
+    // `ObpCreateDosDevicesDirectory` names one descriptor for \GLOBAL?? and \DosDevices.
+    let system = AccessToken::system();
+    let user = AccessToken::user(1001);
+    const QUERY: u32 = 0x0001;
+    const WRITE_DAC: u32 = 0x0004_0000;
+    for protection_mode in [0, 1] {
+        let creator = crate::dos_devices_security_descriptor(protection_mode).unwrap();
+        let descriptor = assign_named_object_security(
+            SymbolicLink,
+            &primary(&system),
+            Some(&creator),
+            None,
+            ProcessorMode::KernelMode,
+            &mut SecurityAssignmentAudit::default(),
+        )
+        .unwrap();
+        let open = |token, desired| {
+            let result = authorize_named_object_open(
+                SymbolicLink, &primary(token), &descriptor, desired, USER,
+            )
+            .unwrap();
+            (result.status, result.granted_access)
+        };
+        assert_eq!(open(&user, GENERIC_READ), (0, 0x0002_0001));
+        assert_eq!(open(&user, QUERY), (0, QUERY));
+        assert_eq!(open(&user, WRITE_DAC), DENIED);
+        assert_eq!(open(&system, MAXIMUM_ALLOWED), (0, 0x000f_0001));
+    }
 }
 
 #[test]

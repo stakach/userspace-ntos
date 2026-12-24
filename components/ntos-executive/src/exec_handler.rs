@@ -180,6 +180,8 @@ mod named_symbolic_links;
 pub(crate) mod named_object_refusal;
 #[path = "exec_object_security_services.rs"]
 mod object_security_services;
+#[path = "exec_named_lpc_ports.rs"]
+mod named_lpc_ports;
 #[path = "exec_named_objects.rs"]
 mod named_objects;
 #[path = "exec_event_terminal_receipt.rs"]
@@ -4345,6 +4347,9 @@ impl ExecNtHandler {
         let keyed_event_security = directory_security::prepare_boot_default_keyed_event_security(
             &pm, &mut token_store, &obj_ns, &directory_security,
         ).expect("initialize permanent default keyed event security");
+        let symbolic_link_security = directory_security::prepare_boot_symbolic_link_security(
+            &pm, &mut token_store, &obj_ns, &directory_security, directory_protection_mode,
+        ).expect("initialize boot symbolic link security");
         macro_rules! write_field {
             ($field:ident, $value:expr) => {
                 unsafe {
@@ -4401,7 +4406,7 @@ impl ExecNtHandler {
         write_field!(native_image_views, Vec::new());
         write_field!(events, events);
         write_field!(event_objects, event_objects);
-        write_field!(named_object_security, Vec::new());
+        write_field!(named_object_security, symbolic_link_security);
         write_field!(keyed_event_security, keyed_event_security);
         write_field!(provider_timers, provider_timers);
         write_field!(user_timers, nt_user_timer::TimerTable::with_capacity(32));
@@ -4664,7 +4669,7 @@ impl ExecNtHandler {
         let status = match unsafe { lpc_client() } {
             Some(client) => match client.create_port(&name16, 4, 0x148, 0x2400) {
                 Ok(handle) if handle != 0 => {
-                    match self.register_lpc_port_object(&name16, 0, handle, false) {
+                    match self.provision_kernel_lpc_port(b"\\SeRmCommandPort", handle) {
                         Ok(index) => {
                             SRM_COMMAND_PORT_OBJECT_HANDLE.store(handle, Ordering::Relaxed);
                             print_str(b"[srm-init] registered \\SeRmCommandPort obj=");
@@ -10423,21 +10428,6 @@ impl ExecNtHandler {
         access & !(0xF000_0000 | 0x0200_0000)
     }
 
-    fn map_symbolic_link_object_access(mut access: u32) -> u32 {
-        const READ_CONTROL: u32 = 0x0002_0000;
-        const SYMBOLIC_LINK_ALL_ACCESS: u32 = 0x000F_0000 | SYMBOLIC_LINK_QUERY_ACCESS;
-        if access & 0x8000_0000 != 0 {
-            access |= READ_CONTROL | SYMBOLIC_LINK_QUERY_ACCESS;
-        }
-        if access & 0x2000_0000 != 0 {
-            access |= READ_CONTROL | SYMBOLIC_LINK_QUERY_ACCESS;
-        }
-        if access & (0x1000_0000 | 0x0200_0000) != 0 {
-            access |= SYMBOLIC_LINK_ALL_ACCESS;
-        }
-        access & !(0xF000_0000 | 0x0200_0000)
-    }
-
     fn object_namespace_handle_tag(kind: u8, index: usize) -> Option<u64> {
         let tag = match kind {
             OBJ_KIND_SYMBOLIC_LINK => SYMBOLIC_LINK_HANDLE_TAG,
@@ -10469,13 +10459,6 @@ impl ExecNtHandler {
         Some((tag_kind, (tag & 0xFFFF_FFFF) as usize))
     }
 
-    fn object_namespace_mapped_access(kind: u8, desired_access: u32) -> Option<u32> {
-        match kind {
-            OBJ_KIND_SYMBOLIC_LINK => Some(Self::map_symbolic_link_object_access(desired_access)),
-            _ => None,
-        }
-    }
-
     fn directory_namespace_index_for_identity(&self, identity: u64) -> Result<usize, u32> {
         self.obj_ns
             .iter()
@@ -10503,13 +10486,13 @@ impl ExecNtHandler {
         self.pm.capture_native_handle_caller(thread, mode)
     }
 
-    fn mint_object_namespace_handle(&mut self, index: usize, desired_access: u32) -> Option<u64> {
+    /// A handle of the current process to the object at namespace `index`, holding `access`.
+    fn mint_object_namespace_handle(&mut self, index: usize, access: u32) -> Option<u64> {
         let entry = self.obj_ns.get(index)?;
         if !entry.is_live() {
             return None;
         }
         let tag = Self::object_namespace_handle_tag(entry.kind, index)?;
-        let access = Self::object_namespace_mapped_access(entry.kind, desired_access)?;
         let pid = self.pm_pid_for_pi(self.pi)?;
         self.insert_process_handle(pid, nt_process::HandleObject::Opaque(tag), access)
             .ok()
@@ -23175,7 +23158,7 @@ impl ExecNtHandler {
                 let directory = match self.native_directory_root_and_path(
                     caller, named.root, original_path,
                 ).and_then(|(root, path)| self.admit_named_object_directory(
-                    caller, root, path, case_insensitive, attributes, true,
+                    caller, root, path, true, case_insensitive, attributes, true,
                 )) {
                     Ok(admission) => admission,
                     Err(status) => {
@@ -30823,6 +30806,7 @@ impl ExecNtHandler {
         } else {
             (unsafe { lpc_client() }).ok_or(STATUS_UNSUCCESSFUL)?
                 .close_port(handle).map_err(|status| status.raw() as u32)?;
+            self.retire_closed_lpc_port_names();
         }
         if let Some(index) = self.lpc_connections.iter().position(|connection| {
             connection.client_handle == handle && connection.connector_pi as usize == self.pi
@@ -32215,6 +32199,7 @@ impl ExecNtHandler {
     pub(crate) unsafe fn secure_lpc_client_connect(
         &mut self,
         name16: &[u16],
+        listen_handle: u64,
         porthandle_ptr: u64,
         qos_pointer: u64,
         clientview_ptr: u64,
@@ -32224,9 +32209,6 @@ impl ExecNtHandler {
         conninfo_ptr: u64,
         conninfo_len_ptr: u64,
     ) -> u32 {
-        let Some(listen_handle) = self.lpc_port_handle_for_name16(name16) else {
-            return 0xC000_0034;
-        };
         let (security, max_message_length) = match self.validate_secure_lpc_connect(
             listen_handle,
             qos_pointer,
@@ -32402,9 +32384,6 @@ impl ExecNtHandler {
         self.obj_resolve_ex(path, root_idx, true)
     }
 
-    fn obj_resolve_open_link(&self, path: &[u8], root_idx: usize) -> Option<usize> {
-        self.obj_resolve_ex(path, root_idx, false)
-    }
     /// Find a direct child using the request's case-sensitivity policy.
     pub(crate) fn obj_child_case(&self, parent: usize, leaf: &[u8], case_insensitive: bool) -> Option<usize> {
         self.obj_ns.iter().position(|entry| {
@@ -32460,41 +32439,6 @@ impl ExecNtHandler {
             return None;
         }
         self.lpc_port_handle_by_ascii(&nbuf[..nlen])
-    }
-
-    pub(crate) fn register_lpc_port_object(
-        &mut self,
-        name16: &[u16],
-        root_idx: usize,
-        handle: u64,
-        permanent: bool,
-    ) -> Result<usize, u32> {
-        const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
-        const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
-        const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
-        const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
-
-        if handle == 0 {
-            return Err(STATUS_INVALID_HANDLE);
-        }
-        let mut nbuf = [0u8; OBJ_NAME_CAP];
-        let nlen = Self::fold_name(name16, &mut nbuf);
-        if nlen == 0 {
-            return Err(STATUS_OBJECT_NAME_INVALID);
-        }
-        if let Some(index) = self.obj_resolve(&nbuf[..nlen], root_idx) {
-            if self.obj_ns[index].kind != OBJ_KIND_LPC_PORT {
-                return Err(STATUS_OBJECT_NAME_COLLISION);
-            }
-            self.obj_ns[index].payload = handle;
-            return Ok(index);
-        }
-        let Some(index) = self.obj_create(&nbuf[..nlen], root_idx, OBJ_KIND_LPC_PORT, &[], permanent)
-        else {
-            return Err(STATUS_OBJECT_PATH_NOT_FOUND);
-        };
-        self.obj_ns[index].payload = handle;
-        Ok(index)
     }
 
     /// Create a fresh ANONYMOUS (unnamed) event object (kind==2). Each call makes a DISTINCT obj_ns
@@ -36056,8 +36000,13 @@ impl ExecNtHandler {
                     Ok(attributes) => attributes,
                     Err(status) => return status,
                 };
-                if let Err(status) = self.admit_created_object_attribute_bits(attributes, ctx.previous_mode) {
-                    return status;
+                // ObCreateObject drops OBJ_KERNEL_HANDLE for a user caller before it checks the type.
+                let attributes = match ctx.previous_mode {
+                    nt_syscall::ProcessorMode::UserMode => attributes & !0x0000_0200,
+                    nt_syscall::ProcessorMode::KernelMode => attributes,
+                };
+                if attributes & named_lpc_ports::PORT_INVALID_ATTRIBUTES != 0 {
+                    return STATUS_INVALID_PARAMETER;
                 }
                 if name16.is_empty() {
                     print_str(b"[lpc-port] NtCreatePort missing ObjectName -> failing\n");
@@ -36068,16 +36017,19 @@ impl ExecNtHandler {
                     Ok(root) => root,
                     Err(status) => return status,
                 };
-                let root_idx = match root_dir {
-                    0 => 0,
-                    _ => match self.object_namespace_index_for_handle(
-                        root_dir,
-                        Some(OBJ_KIND_DIRECTORY),
-                        0,
-                    ) {
-                        Ok(index) => index,
-                        Err(status) => return status,
-                    },
+                let creator = match self.capture_user_u64(args[1] + 32) {
+                    Ok(creator) => creator,
+                    Err(status) => return status,
+                };
+                let mut path = [0u8; NAMED_OBJECT_PATH_CAP];
+                let path_len = match named_lpc_ports::lpc_port_path(&name16, &mut path) {
+                    Ok(length) => length,
+                    Err(status) => return status,
+                };
+                let port = match self.admit_named_lpc_port(
+                    root_dir, &path[..path_len], creator, ctx.previous_mode) {
+                    Ok(port) => port,
+                    Err(status) => return status,
                 };
 
                 let Some(client) = lpc_client() else {
@@ -36106,7 +36058,7 @@ impl ExecNtHandler {
                     return nt_process::STATUS_INVALID_HANDLE;
                 };
                 let handle = match client.create_port_with_owner(
-                    &name16,
+                    &port.broker_name,
                     nt_ulong_arg(args[2]),
                     nt_ulong_arg(args[3]),
                     nt_ulong_arg(args[4]),
@@ -36137,11 +36089,8 @@ impl ExecNtHandler {
                         return status.raw() as u32;
                     }
                 };
-                match self.register_lpc_port_object(
-                    &name16, root_idx, handle, attributes & OBJ_PERMANENT != 0,
-                ) {
-                    Ok(_) => {}
-                    Err(status) => return status,
+                if let Err(status) = self.publish_named_lpc_port(port, handle) {
+                    return status;
                 }
                 self.queue_write(args[0], handle);
                 if smss_trace {
@@ -36500,8 +36449,13 @@ impl ExecNtHandler {
                 let clientview_ptr = args[3];
                 let conninfo_ptr = args[7];
                 let conninfo_len_ptr = args[8];
+                let listen_handle = match self.authorize_lpc_port_connect(&name16, ctx.previous_mode) {
+                    Ok(handle) => handle,
+                    Err(status) => return status,
+                };
                 self.secure_lpc_client_connect(
                     &name16,
+                    listen_handle,
                     porthandle_ptr,
                     args[2],
                     clientview_ptr,
@@ -36568,18 +36522,23 @@ impl ExecNtHandler {
                 } else {
                     0
                 };
-                let Some(listen_handle) = self.lpc_port_handle_for_name16(&name16) else {
-                    print_str(b"[lpc-connect] no named LPC port object for ");
-                    for &unit in name16.iter().take(64) {
-                        let byte = if (0x20..=0x7e).contains(&unit) {
-                            unit as u8
-                        } else {
-                            b'?'
-                        };
-                        print_str(core::slice::from_ref(&byte));
+                let listen_handle = match self.authorize_lpc_port_connect(&name16, ctx.previous_mode) {
+                    Ok(handle) => handle,
+                    Err(status) => {
+                        print_str(b"[lpc-connect] refused status=0x");
+                        print_hex(status);
+                        print_str(b" port=");
+                        for &unit in name16.iter().take(64) {
+                            let byte = if (0x20..=0x7e).contains(&unit) {
+                                unit as u8
+                            } else {
+                                b'?'
+                            };
+                            print_str(core::slice::from_ref(&byte));
+                        }
+                        print_str(b"\n");
+                        return status;
                     }
-                    print_str(b" -> failing\n");
-                    return 0xC000_0034;
                 };
                 let (security, max_message_length) =
                     match self.validate_secure_lpc_connect(listen_handle, args[2], 0) {
@@ -39564,47 +39523,8 @@ impl ExecNtHandler {
                 self.nt_create_symbolic_link_object(args, ctx.previous_mode)
             },
             // NtOpenSymbolicLinkObject(*Handle[R10]=args[0], DesiredAccess, *OA[R8]=args[2]).
-            // Resolve; hand back a handle only for an actual symbolic link (a dir match is a miss).
             NativeService::NtOpenSymbolicLinkObject => unsafe {
-                let out = args[0];
-                let desired_access = nt_ulong_arg(args[1]);
-                let oa = args[2];
-                if out == 0 {
-                    return 0xC000_0005;
-                }
-                if out & 7 != 0 {
-                    return 0x8000_0002;
-                }
-                if !self.probe_event_output(out, 8) {
-                    return 0xC000_0005;
-                }
-                let captured = match self.capture_named_object_attributes(oa) {
-                    Ok(captured) => captured,
-                    Err(status) => return status,
-                };
-                let Some(path) = captured.path() else {
-                    return 0xC000_0033;
-                };
-                let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
-                    Ok(resolved) => resolved,
-                    Err(status) => return status,
-                };
-                match self.obj_resolve_open_link(path, root_idx) {
-                    Some(i) if self.obj_ns[i].kind == 1 => {
-                        let Some(handle) = self.mint_object_namespace_handle(i, desired_access)
-                        else {
-                            return 0xC000_009A;
-                        };
-                        if !self.xas_write_u64(out, handle) {
-                            if let Some(pid) = self.pm_pid_for_pi(self.pi) {
-                                let _ = self.close_process_handle(pid, handle);
-                            }
-                            return 0xC000_0005;
-                        }
-                        0
-                    }
-                    _ => 0xC0000034, // STATUS_OBJECT_NAME_NOT_FOUND
-                }
+                self.nt_open_symbolic_link_object(args, ctx.previous_mode)
             },
             // NtQuerySymbolicLinkObject(LinkHandle, *LinkTarget, *ResultLength). The namespace
             // entry is the handle-referenced symbolic-link body; return its exact target through

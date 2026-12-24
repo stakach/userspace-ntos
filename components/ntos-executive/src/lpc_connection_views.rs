@@ -266,6 +266,7 @@ impl ExecNtHandler {
             .ok_or(STATUS_UNSUCCESSFUL)?
             .close_process_ports(u64::from(process.pid))
             .map_err(|status| status.raw() as u32)?;
+        self.retire_closed_lpc_port_names();
         if self.capture_process_identity(pi) != Some(process) {
             return Err(STATUS_INVALID_HANDLE);
         }

@@ -181,7 +181,8 @@ fn every_name_invalid_refusal_goes_through_a_named_receipt() {
     }
     assert_eq!(capture.matches("named_object_capture_refused(").count(), capture_sites.len());
     for site in ["target-shape", "target-unit", "path-absent", "root-path", "absolute-name",
-        "absolute-utf8", "target-utf8", "local-kind", "local-target", "canonical-create"]
+        "absolute-utf8", "target-utf8", "attributes", "admission", "security", "canonical-create",
+        "publish"]
     {
         assert_eq!(create.matches(&format!("refuse!(b\"{site}\"")).count(), 1, "create site {site}");
     }
