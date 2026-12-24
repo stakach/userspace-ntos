@@ -325,7 +325,9 @@ impl ExecNtHandler {
                     .debug_object_security(object)
                     .ok_or(nt_process::STATUS_INVALID_HANDLE),
             ),
-            HandleObject::Event(id) => DuplicateSecurity::Event(self.event_duplicate_security(id)),
+            HandleObject::Event(id) => self.event_duplicate_security(id),
+            HandleObject::IoCompletion(id) => self.io_completion_duplicate_security(id),
+            HandleObject::Opaque(tag) => self.opaque_duplicate_security(tag),
             HandleObject::KeyedEvent(identity) => DuplicateSecurity::KeyedEvent(
                 self.keyed_event_security.iter()
                     .find(|(owned, _)| *owned == identity)
@@ -339,20 +341,6 @@ impl ExecNtHandler {
                 self.token_duplicate_security(self.pm.process_primary_token(pid)),
             ),
             _ => DuplicateSecurity::Unassessed,
-        }
-    }
-
-    /// An Event's descriptor lookup: `None` for an unnamed Event, an error for an Event that no
-    /// longer exists or a named one without its descriptor.
-    fn event_duplicate_security(&self, id: nt_types::ObjectId) -> Option<Result<&[u8], u32>> {
-        let index = self
-            .event_objects
-            .snapshot(nt_kernel_exec::EventObjectId(id))
-            .ok()
-            .and_then(|snapshot| usize::try_from(snapshot.native_identity).ok());
-        match index {
-            Some(index) => self.event_security_descriptor(index).transpose(),
-            None => Some(Err(nt_process::STATUS_INVALID_HANDLE)),
         }
     }
 

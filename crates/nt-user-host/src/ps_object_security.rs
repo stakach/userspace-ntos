@@ -236,9 +236,10 @@ pub fn authorize_job_object_open(
     })
 }
 
-/// NtCreateEvent's `ObInsertObject` for a named Event: the calling thread's subject at its
+/// `ObInsertObject` of a new named object that is not `SecurityRequired`: the calling thread's subject at its
 /// PreviousMode, with the ObjectAttributes descriptor and the parent directory's descriptor.
-pub fn assign_event_object_security(
+pub fn assign_named_object_security(
+    object: nt_security::NamedObjectType,
     pm: &ProcessManager,
     tokens: &mut TokenStore,
     caller: NativeHandleCaller,
@@ -247,7 +248,8 @@ pub fn assign_event_object_security(
 ) -> Result<Vec<u8>, u32> {
     let mut subject = NativeCallerSubject::capture(pm, tokens, caller)?;
     let result = subject.resolve(tokens).and_then(|resolved| {
-        nt_security::assign_event_security(
+        nt_security::assign_named_object_security(
+            object,
             &resolved,
             creator,
             Some(parent),
@@ -259,9 +261,10 @@ pub fn assign_event_object_security(
     result
 }
 
-/// The same assignment for a named Event the kernel itself creates during initialization, as the
+/// The same assignment for a named object the kernel itself creates during initialization, as the
 /// initial System thread, from the `creator` descriptor the kernel names for it, if any.
-pub fn assign_system_event_object_security(
+pub fn assign_system_named_object_security(
+    object: nt_security::NamedObjectType,
     pm: &ProcessManager,
     tokens: &mut TokenStore,
     creator: Option<&[u8]>,
@@ -276,7 +279,8 @@ pub fn assign_system_event_object_security(
         system.process_id(),
         Some(system.thread_id()),
         |subject, audit| {
-            nt_security::assign_event_security(
+            nt_security::assign_named_object_security(
+                object,
                 subject,
                 creator,
                 Some(parent),
@@ -287,9 +291,10 @@ pub fn assign_system_event_object_security(
     )
 }
 
-/// NtOpenEvent's (and an OPENIF create's) `ObCheckObjectAccess` of an Event with stored
-/// `descriptor`, as the calling thread at its PreviousMode.
-pub fn authorize_event_object_open(
+/// `ObCheckObjectAccess` of an existing named object with stored `descriptor`, by its open
+/// service or an OPENIF create, as the calling thread at its PreviousMode.
+pub fn authorize_named_object_open(
+    object: nt_security::NamedObjectType,
     pm: &ProcessManager,
     tokens: &mut TokenStore,
     caller: NativeHandleCaller,
@@ -297,7 +302,7 @@ pub fn authorize_event_object_open(
     desired_access: u32,
 ) -> Result<AccessCheckResult, u32> {
     authorize_open(pm, tokens, caller, |subject, mode| {
-        nt_security::authorize_event_open(subject, descriptor, desired_access, mode)
+        nt_security::authorize_named_object_open(object, subject, descriptor, desired_access, mode)
     })
 }
 

@@ -444,6 +444,8 @@ fn new_thread_grant_checks_security_privilege_in_exact_creator_mode() {
     assert_eq!(references(&f.tokens, &[f.user_token, system_token]), before);
 }
 
+const NAMED_EVENT: nt_security::NamedObjectType = nt_security::NamedObjectType::Event;
+
 #[test]
 fn a_named_event_is_assigned_from_its_caller_and_parent_and_opened_against_that_descriptor() {
     const EVENT_MODIFY_STATE: u32 = 0x0002;
@@ -469,33 +471,33 @@ fn a_named_event_is_assigned_from_its_caller_and_parent_and_opened_against_that_
         .unwrap()
     };
     let descriptor =
-        assign_event_object_security(&f.pm, &mut f.tokens, system, None, &parent).unwrap();
+        assign_named_object_security(NAMED_EVENT, &f.pm, &mut f.tokens, system, None, &parent).unwrap();
     assert_eq!(shape(&descriptor), system_defaults());
     assert_eq!(
-        assign_system_event_object_security(&f.pm, &mut f.tokens, None, &parent).unwrap(),
+        assign_system_named_object_security(NAMED_EVENT, &f.pm, &mut f.tokens, None, &parent).unwrap(),
         descriptor
     );
 
     let opened =
-        authorize_event_object_open(&f.pm, &mut f.tokens, system, &descriptor, MAXIMUM_ALLOWED);
+        authorize_named_object_open(NAMED_EVENT, &f.pm, &mut f.tokens, system, &descriptor, MAXIMUM_ALLOWED);
     assert_eq!(outcome(opened), (0, EVENT_ALL_ACCESS));
     let user = caller(&f, f.user_thread, user_mode);
     let opened =
-        authorize_event_object_open(&f.pm, &mut f.tokens, user, &descriptor, EVENT_MODIFY_STATE);
+        authorize_named_object_open(NAMED_EVENT, &f.pm, &mut f.tokens, user, &descriptor, EVENT_MODIFY_STATE);
     assert_eq!(outcome(opened), (0xC000_0022, 0));
     let kernel = caller(&f, f.user_thread, nt_types::AccessMode::KernelMode);
     let opened =
-        authorize_event_object_open(&f.pm, &mut f.tokens, kernel, &descriptor, EVENT_MODIFY_STATE);
+        authorize_named_object_open(NAMED_EVENT, &f.pm, &mut f.tokens, kernel, &descriptor, EVENT_MODIFY_STATE);
     assert_eq!(outcome(opened), (0, EVENT_MODIFY_STATE));
     let public = nt_security::public_default_security_descriptor().unwrap();
     let waitable =
-        assign_system_event_object_security(&f.pm, &mut f.tokens, Some(&public), &parent).unwrap();
-    let opened = authorize_event_object_open(&f.pm, &mut f.tokens, user, &waitable, 0x0010_0000);
+        assign_system_named_object_security(NAMED_EVENT, &f.pm, &mut f.tokens, Some(&public), &parent).unwrap();
+    let opened = authorize_named_object_open(NAMED_EVENT, &f.pm, &mut f.tokens, user, &waitable, 0x0010_0000);
     assert_eq!(outcome(opened), (0, 0x0010_0000));
     // An explicit creator descriptor replaces the defaults: the user is the owner it names.
-    let own = assign_event_object_security(&f.pm, &mut f.tokens, user, None, &parent).unwrap();
+    let own = assign_named_object_security(NAMED_EVENT, &f.pm, &mut f.tokens, user, None, &parent).unwrap();
     let explicit =
-        assign_event_object_security(&f.pm, &mut f.tokens, user, Some(&own), &parent).unwrap();
+        assign_named_object_security(NAMED_EVENT, &f.pm, &mut f.tokens, user, Some(&own), &parent).unwrap();
     assert_eq!(shape(&explicit).0, shape(&own).0);
     assert_eq!(references(&f.tokens, &[system_token, f.user_token]), before);
 }
