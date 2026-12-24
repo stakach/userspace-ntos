@@ -116,6 +116,17 @@ mod tests {
     }
 }
 
+/// Whether a pump may leave its own parked wait at root. Its owner must keep the continuation,
+/// and the pump must not itself be holding another one: an outer parent it parked, or the
+/// service step that is running it. The answer changes when that parent is restored.
+pub const fn may_yield_at_root(
+    owner_keeps_continuation: bool,
+    outer_parent: bool,
+    continuing_service: bool,
+) -> bool {
+    owner_keeps_continuation && !outer_parent && !continuing_service
+}
+
 #[cfg(test)]
 mod root_yield_tests {
     use super::may_yield_at_root;
