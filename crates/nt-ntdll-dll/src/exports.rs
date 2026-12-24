@@ -23035,7 +23035,7 @@ pub unsafe extern "system" fn rtl_add_vectored_exception_handler(
     } else {
         Some(unsafe { core::mem::transmute(handler) })
     };
-    nt_ntdll::rtl::vectored_handler::vectored_handlers().add(
+    crate::process_lock::vectored_handlers().add(
         nt_ntdll::rtl::vectored_handler::HandlerList::Exception,
         first,
         handler,
@@ -23049,7 +23049,7 @@ pub unsafe extern "system" fn rtl_add_vectored_exception_handler(
 /// `handle` from `RtlAddVectoredExceptionHandler`.
 #[export_name = "RtlRemoveVectoredExceptionHandler"]
 pub unsafe extern "system" fn rtl_remove_vectored_exception_handler(handle: *mut c_void) -> u32 {
-    nt_ntdll::rtl::vectored_handler::vectored_handlers().remove(
+    crate::process_lock::vectored_handlers().remove(
         nt_ntdll::rtl::vectored_handler::HandlerList::Exception,
         handle,
     )
@@ -23069,7 +23069,7 @@ pub unsafe extern "system" fn rtl_add_vectored_continue_handler(
     } else {
         Some(unsafe { core::mem::transmute(handler) })
     };
-    nt_ntdll::rtl::vectored_handler::vectored_handlers().add(
+    crate::process_lock::vectored_handlers().add(
         nt_ntdll::rtl::vectored_handler::HandlerList::Continue,
         first,
         handler,
@@ -23083,7 +23083,7 @@ pub unsafe extern "system" fn rtl_add_vectored_continue_handler(
 /// `handle` a registration cookie.
 #[export_name = "RtlRemoveVectoredContinueHandler"]
 pub unsafe extern "system" fn rtl_remove_vectored_continue_handler(handle: *mut c_void) -> u32 {
-    nt_ntdll::rtl::vectored_handler::vectored_handlers().remove(
+    crate::process_lock::vectored_handlers().remove(
         nt_ntdll::rtl::vectored_handler::HandlerList::Continue,
         handle,
     )
@@ -23101,7 +23101,7 @@ pub unsafe extern "system" fn rtl_add_function_table(
     base_address: u64,
 ) -> u8 {
     unsafe {
-        nt_ntdll::rtl::dynamic_function_table::dynamic_function_tables().add(
+        crate::process_lock::dynamic_function_tables().add(
             function_table.cast(),
             entry_count,
             base_address,
@@ -23115,7 +23115,7 @@ pub unsafe extern "system" fn rtl_add_function_table(
 /// `function_table` from `RtlAddFunctionTable`.
 #[export_name = "RtlDeleteFunctionTable"]
 pub unsafe extern "system" fn rtl_delete_function_table(function_table: *mut c_void) -> u8 {
-    nt_ntdll::rtl::dynamic_function_table::dynamic_function_tables().delete(function_table.cast())
+    crate::process_lock::dynamic_function_tables().delete(function_table.cast())
         as u8
 }
 
@@ -23139,7 +23139,7 @@ pub unsafe extern "system" fn rtl_install_function_table_callback(
         Some(unsafe { core::mem::transmute(callback) })
     };
     unsafe {
-        nt_ntdll::rtl::dynamic_function_table::dynamic_function_tables().install_callback(
+        crate::process_lock::dynamic_function_tables().install_callback(
             table_identifier,
             base_address,
             length,
@@ -23154,7 +23154,7 @@ pub unsafe extern "system" fn rtl_install_function_table_callback(
 /// list sentinel.
 #[export_name = "RtlGetFunctionTableListHead"]
 pub extern "system" fn rtl_get_function_table_list_head() -> *mut c_void {
-    nt_ntdll::rtl::dynamic_function_table::dynamic_function_tables()
+    crate::process_lock::dynamic_function_tables()
         .list_head()
         .cast()
 }

@@ -4,13 +4,6 @@
 
 use std::path::{Path, PathBuf};
 
-/// Locks in `nt-ntdll` that still spin; #995 moves them to a waiting lock.
-const STILL_SPINNING: [&str; 3] = [
-    "nt-ntdll/src/rtl/dynamic_function_table.rs",
-    "nt-ntdll/src/rtl/vectored_handler.rs",
-    "nt-ntdll/src/rtl/wait_address.rs",
-];
-
 fn sources(directory: &Path, found: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(directory).unwrap() {
         let path = entry.unwrap().path();
@@ -42,13 +35,12 @@ fn no_internal_lock_spins_without_waiting() {
         sources(&crates.join(directory), &mut files);
     }
     assert!(files.len() > 50, "the ntdll sources moved");
-    let mut spinning: Vec<String> = files
+    let spinning: Vec<String> = files
         .iter()
         .filter(|path| spins_for_a_claim(&std::fs::read_to_string(path).unwrap()))
         .map(|path| path.strip_prefix(crates).unwrap().to_str().unwrap().to_owned())
         .collect();
-    spinning.sort();
-    assert_eq!(spinning, STILL_SPINNING);
+    assert!(spinning.is_empty(), "locks that only spin: {spinning:?}");
 }
 
 #[test]

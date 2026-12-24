@@ -7,10 +7,8 @@ use core::ffi::c_void;
 use core::marker::PhantomPinned;
 use core::pin::Pin;
 use core::ptr;
-use core::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(test)]
-extern crate std;
+use super::section_lock::{SectionGuard, SectionLock};
 
 /// `EXCEPTION_CONTINUE_EXECUTION`.
 pub const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
@@ -55,48 +53,24 @@ struct HandlerState {
 
 /// Locked process handler lists. Methods require a pinned reference because each circular list
 /// stores its sentinel's address.
-pub struct VectoredHandlers {
-    lock_state: AtomicU64,
+pub struct VectoredHandlers<L> {
+    lock: L,
     state: UnsafeCell<HandlerState>,
     _pin: PhantomPinned,
 }
 
-unsafe impl Sync for VectoredHandlers {}
+unsafe impl<L: SectionLock> Sync for VectoredHandlers<L> {}
 
-struct HandlerGuard<'a> {
-    handlers: &'a VectoredHandlers,
-    owner: u64,
-}
-
-impl Drop for HandlerGuard<'_> {
-    fn drop(&mut self) {
-        loop {
-            let state = self.handlers.lock_state.load(Ordering::Relaxed);
-            debug_assert_eq!(state >> 16, self.owner);
-            let recursion = state as u16;
-            let next = if recursion == 1 { 0 } else { state - 1 };
-            if self
-                .handlers
-                .lock_state
-                .compare_exchange_weak(state, next, Ordering::Release, Ordering::Relaxed)
-                .is_ok()
-            {
-                break;
-            }
-        }
-    }
-}
-
-impl Default for VectoredHandlers {
+impl<L: SectionLock> Default for VectoredHandlers<L> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl VectoredHandlers {
+impl<L: SectionLock> VectoredHandlers<L> {
     pub const fn new() -> Self {
         Self {
-            lock_state: AtomicU64::new(0),
+            lock: L::NEW,
             state: UnsafeCell::new(HandlerState {
                 exception_head: ListEntry {
                     flink: ptr::null_mut(),
@@ -112,36 +86,8 @@ impl VectoredHandlers {
         }
     }
 
-    fn lock(&self) -> HandlerGuard<'_> {
-        let owner = current_thread_key() & 0x0000_FFFF_FFFF_FFFF;
-        let owner = owner.max(1);
-        loop {
-            let state = self.lock_state.load(Ordering::Acquire);
-            let next = if state == 0 {
-                (owner << 16) | 1
-            } else if state >> 16 == owner {
-                assert_ne!(
-                    state as u16,
-                    u16::MAX,
-                    "vectored handler lock recursion overflow"
-                );
-                state + 1
-            } else {
-                core::hint::spin_loop();
-                continue;
-            };
-            if self
-                .lock_state
-                .compare_exchange_weak(state, next, Ordering::Acquire, Ordering::Relaxed)
-                .is_ok()
-            {
-                return HandlerGuard {
-                    handlers: self,
-                    owner,
-                };
-            }
-            core::hint::spin_loop();
-        }
+    fn lock(&self) -> SectionGuard<'_, L> {
+        self.lock.guard()
     }
 
     unsafe fn heads(&self) -> (*mut ListEntry, *mut ListEntry) {
@@ -343,35 +289,7 @@ impl VectoredHandlers {
     }
 }
 
-#[cfg(test)]
-fn current_thread_key() -> u64 {
-    use core::hash::{Hash, Hasher};
-
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    std::thread::current().id().hash(&mut hasher);
-    hasher.finish().max(1)
-}
-
-#[cfg(all(not(test), target_arch = "x86_64", target_os = "windows"))]
-fn current_thread_key() -> u64 {
-    let key: u64;
-    // SAFETY: TEB.ClientId.UniqueThread is at GS:[0x48] on AMD64 NT.
-    unsafe {
-        core::arch::asm!(
-            "mov {}, gs:[0x48]",
-            out(reg) key,
-            options(nostack, preserves_flags, readonly)
-        );
-    }
-    key.max(1)
-}
-
-#[cfg(all(not(test), not(all(target_arch = "x86_64", target_os = "windows"))))]
-fn current_thread_key() -> u64 {
-    1
-}
-
-impl Drop for VectoredHandlers {
+impl<L> Drop for VectoredHandlers<L> {
     fn drop(&mut self) {
         // SAFETY: `&mut self` excludes concurrent access.
         unsafe {
@@ -407,25 +325,18 @@ unsafe fn free_entry(entry: *mut HandlerEntry) {
     unsafe { dealloc(entry.cast(), Layout::new::<HandlerEntry>()) };
 }
 
-static VECTORED_HANDLERS: VectoredHandlers = VectoredHandlers::new();
-
-/// Pin the process-global handler registry at its static address.
-pub fn vectored_handlers() -> Pin<&'static VectoredHandlers> {
-    // SAFETY: statics never move.
-    unsafe { Pin::new_unchecked(&VECTORED_HANDLERS) }
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
 
     use super::*;
+    use crate::rtl::section_lock::host::HostLock;
     use alloc::boxed::Box;
 
     struct CallState {
         order: [u32; 4],
         count: usize,
-        handlers: *const VectoredHandlers,
+        handlers: *const VectoredHandlers<HostLock>,
         self_handle: *mut c_void,
     }
 
@@ -459,11 +370,11 @@ mod tests {
         EXCEPTION_CONTINUE_SEARCH
     }
 
-    fn registry() -> Pin<Box<VectoredHandlers>> {
+    fn registry() -> Pin<Box<VectoredHandlers<HostLock>>> {
         Box::pin(VectoredHandlers::new())
     }
 
-    fn call_state(handlers: Pin<&VectoredHandlers>) -> CallState {
+    fn call_state(handlers: Pin<&VectoredHandlers<HostLock>>) -> CallState {
         CallState {
             order: [0; 4],
             count: 0,
@@ -565,32 +476,10 @@ mod tests {
     fn bookkeeping_lock_is_recursive_for_its_owner() {
         let handlers = registry();
         let first = handlers.as_ref().get_ref().lock();
-        let second = handlers.as_ref().get_ref().lock();
-        assert_eq!(
-            handlers
-                .as_ref()
-                .get_ref()
-                .lock_state
-                .load(Ordering::Relaxed) as u16,
-            2
-        );
-        drop(second);
-        assert_eq!(
-            handlers
-                .as_ref()
-                .get_ref()
-                .lock_state
-                .load(Ordering::Relaxed) as u16,
-            1
-        );
+        drop(handlers.as_ref().get_ref().lock());
         drop(first);
-        assert_eq!(
-            handlers
-                .as_ref()
-                .get_ref()
-                .lock_state
-                .load(Ordering::Relaxed),
-            0
-        );
+        std::thread::scope(|scope| {
+            scope.spawn(|| drop(handlers.as_ref().get_ref().lock()));
+        });
     }
 }

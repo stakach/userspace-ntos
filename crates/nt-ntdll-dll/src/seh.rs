@@ -27,11 +27,11 @@
 
 use core::ffi::c_void;
 
-use nt_ntdll::rtl::dynamic_function_table::dynamic_function_tables;
+use crate::process_lock::{dynamic_function_tables, vectored_handlers};
 use nt_ntdll::rtl::exception::{
     self as ex, Context, ImageReader, RuntimeFunction, ScopeRecord, StackReader,
 };
-use nt_ntdll::rtl::vectored_handler::{vectored_handlers, HandlerList};
+use nt_ntdll::rtl::vectored_handler::HandlerList;
 
 // =================================================================================================
 // The x64 CONTEXT — byte offsets (CONTEXT_AMD64, total 0x4D0). We read/write the register file
