@@ -6973,10 +6973,24 @@ unsafe fn component_pump_loop(
                     || (msg.m1 >= crate::win32k_seh_image::IMAGE_VA
                         && msg.m1 < crate::win32k_seh_image::IMAGE_VA
                             + crate::win32k_seh_image::MAX_FRAMES as u64 * 0x1000));
-            if native_fault {
+            let cpu_fault = if native_fault {
+                Some(hosted_seh_pump::CpuFault::Exception)
+            } else if win32k_seh_linked && ch.caps.client_attach {
+                match crate::service_sec_image::pagefile_work::provider_fault(
+                    ch.client_pi, ch.client_generation, msg.m1 & !0xfff,
+                ) {
+                    None => None,
+                    Some(Ok(())) => Some(hosted_seh_pump::CpuFault::PageAway),
+                    Some(Err(status)) => Some(hosted_seh_pump::CpuFault::PageFailed(status)),
+                }
+            } else {
+                None
+            };
+            if let Some(fault) = cpu_fault {
                 if !seh.begin_cpu_fault(
                     ch, *reply_cap, msg.badge, label,
                     [msg.m0, msg.m1, msg.m2, msg.m3, msg.m4],
+                    fault,
                 ) {
                     outcome.wall(msg);
                     break;
@@ -7008,6 +7022,7 @@ unsafe fn component_pump_loop(
                 && seh.begin_cpu_fault(
                     ch, *reply_cap, msg.badge, label,
                     [msg.m0, msg.m1, msg.m2, msg.m3, msg.m4],
+                    hosted_seh_pump::CpuFault::Exception,
                 )
             {
                 msg = pump_reply_recv_retained_cpu_fault(ch, *reply_cap);
@@ -7019,6 +7034,7 @@ unsafe fn component_pump_loop(
             if seh.begin_cpu_fault(
                 ch, *reply_cap, msg.badge, label,
                 [msg.m0, msg.m1, msg.m2, msg.m3, msg.m4],
+                hosted_seh_pump::CpuFault::Exception,
             ) {
                 msg = pump_reply_recv_retained_cpu_fault(ch, *reply_cap);
                 continue;
@@ -7056,6 +7072,7 @@ unsafe fn component_pump_loop(
                 && seh.begin_cpu_fault(
                     ch, *reply_cap, msg.badge, label,
                     [msg.m0, msg.m1, msg.m2, msg.m3, msg.m4],
+                    hosted_seh_pump::CpuFault::Exception,
                 )
             {
                 msg = pump_reply_recv_retained_cpu_fault(ch, *reply_cap);

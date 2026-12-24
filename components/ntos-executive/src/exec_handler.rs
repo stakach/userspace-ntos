@@ -2266,19 +2266,19 @@ unsafe fn registered_frame_basic_information(
     pi: usize,
     page: u64,
 ) -> Option<nt_address_space::VmBasicInformation> {
-    if csrss_frame_get_exact(pi as u64, page).0 == 0 {
+    if !process_page_has_contents(pi as u64, page) {
         return None;
     }
     let mut allocation_base = page;
     while allocation_base >= 0x1000 {
         let previous = allocation_base - 0x1000;
-        if csrss_frame_get_exact(pi as u64, previous).0 == 0 {
+        if !process_page_has_contents(pi as u64, previous) {
             break;
         }
         allocation_base = previous;
     }
     let mut end = page + 0x1000;
-    while end < USER_ADDRESS_LIMIT && csrss_frame_get_exact(pi as u64, end).0 != 0 {
+    while end < USER_ADDRESS_LIMIT && process_page_has_contents(pi as u64, end) {
         end += 0x1000;
     }
     Some(nt_address_space::VmBasicInformation {
@@ -17103,6 +17103,38 @@ impl ExecNtHandler {
             }
         }
         Ok(())
+    }
+
+    /// Take up to `count` old private pages from a process because memory is low, and return how
+    /// many went. Pages of other kinds do not give memory back; a page in use stays.
+    pub(crate) unsafe fn trim_process_working_set(
+        &mut self,
+        pi: usize,
+        count: u64,
+    ) -> Result<u64, u32> {
+        let process = self.capture_process_identity(pi).ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
+        let pages = process_working_set_resident_pages(pi, process)?;
+        let minimum = (&*core::ptr::addr_of!(PROCESS_WORKING_SETS))
+            .limits(pi as u64)
+            .map_or(nt_memory_manager::DEFAULT_WORKING_SET_MINIMUM_PAGES, |limits| limits.minimum_pages);
+        let trim = nt_memory_manager::working_set_trim(minimum, count, &pages)?;
+        let mut taken = 0;
+        for page in trim.candidates {
+            if taken == trim.limit as u64 {
+                break;
+            }
+            let private = csrss_frame_get_exact_record(pi as u64, page)
+                .is_some_and(|record| record.owns_frame);
+            if !private || hosted_thread_memory_access(pi as u64, page, 0x1000).is_err() {
+                continue;
+            }
+            let Ok(information) = self.query_memory_basic_information(pi, page) else { continue };
+            let protection = nt_address_space::private_backing_protection(information.protect);
+            if self.pageout_owned_working_set_page(pi, page, protection) == Ok(true) {
+                taken += 1;
+            }
+        }
+        Ok(taken)
     }
 
     pub(crate) unsafe fn pageout_owned_working_set_page(

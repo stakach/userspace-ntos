@@ -333,10 +333,14 @@ pub(crate) unsafe fn map_csrss_page_into_win32k(
     if w32_attach_mapped(page) {
         return Ok(true);
     }
-    let mut source = resident_source.unwrap_or_else(|| csrss_frame_get(pi, page));
-    if source == 0 && service_sec_image::service_restore_trimmed_page(pi, page, generation)? {
-        source = csrss_frame_get(pi, page);
-    }
+    let source = match resident_source {
+        Some(source) => source,
+        None => {
+            // A trimmed private copy comes before the shared image page it replaced.
+            service_sec_image::service_restore_trimmed_page(pi, page, generation)?;
+            csrss_frame_get(pi, page)
+        }
+    };
     if source == 0 {
         return Ok(false);
     }

@@ -176,11 +176,13 @@ impl SectionScratch {
         Ok(())
     }
 
-    /// Ordinary one-page writeback uses the same batch owner as prepared multi-page I/O.
+    /// A one-page transfer uses the same batch owner as prepared multi-page I/O. `access` is what
+    /// the transfer does to the mapped page.
     pub fn with_frame<I: SectionScratchIo>(
         &mut self,
         frame: u64,
         address: u64,
+        access: SectionAliasAccess,
         io: &mut I,
         transfer: impl FnOnce(&mut I) -> (u32, usize),
     ) -> (u32, usize) {
@@ -190,7 +192,7 @@ impl SectionScratch {
         if let Err(status) = self.begin(io) {
             return (status, 0);
         }
-        let result = match self.prepare(frame, address, SectionAliasAccess::ReadOnly, io) {
+        let result = match self.prepare(frame, address, access, io) {
             Ok(_) => transfer(io),
             Err(status) => (status, 0),
         };
