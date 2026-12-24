@@ -10,10 +10,10 @@ import subprocess
 
 try:
     from .ci_kvm_ppm import crop_ppm, read_ppm
-    from .ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, prove_cursor_position
+    from .ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
 except ImportError:
     from ci_kvm_ppm import crop_ppm, read_ppm
-    from ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, prove_cursor_position
+    from ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
 
 
 OCR_PUNCT_PREFIX = r"[ \t]*[^\w\s]{0,3}[ \t]*"
@@ -1147,13 +1147,40 @@ def _single_masked_search_border_pixel(width, height, pixels, search_rect):
     return missing[0]
 
 
-def _focus_neutral_left_edge_anchor_mask(before, image, digest, width, height,
-                                          old, new, rect):
+# Pinned Start panel area compared between frames.
+_PANEL_TOP, _PANEL_WIDTH = 300, 430
+
+
+def _panel_change(width, old, new, rect):
+    """The old frame with only the Start panel's changes above the taskbar.
+
+    The pointer leaving the Start button repaints the taskbar, which is not
+    part of the panel. Placeholder glyphs that finished painting are left out
+    too: only gray ink added over the plain edit fill inside the text crop.
+    Colored, removed or replaced pixels stay visible to the caller.
+    """
+    panel = bytearray(old)
+    for y in range(_PANEL_TOP, rect[3]):
+        start, end = y * width * 3, (y * width + _PANEL_WIDTH) * 3
+        panel[start:end] = new[start:end]
+    left, top, right, bottom = _search_query_crop(rect)
+    for y in range(top, bottom):
+        for x in range(left, right):
+            offset = (y * width + x) * 3
+            fill, ink = old[offset:offset + 3], new[offset:offset + 3]
+            if (fill != ink and max(fill) - min(fill) <= 8 and max(fill) <= 55
+                    and max(ink) - min(ink) <= 8 and min(ink) >= min(fill)):
+                panel[offset:offset + 3] = fill
+    return bytes(panel)
+
+
+def _focus_neutral_left_edge_anchor_mask(width, height, old, new, rect):
     """Prove the lagging neutral arrow over the pinned left edge anchor.
 
     Both complete menu/edit locators already agree. Accept only the one
     changed surface anchor under a newly measured arrow, with every other
-    sampled anchor and the rest of the visible panel unchanged.
+    sampled anchor and the rest of the visible panel unchanged, apart from
+    placeholder text that finished painting.
     """
     anchor = (2, 650)
 
@@ -1166,26 +1193,27 @@ def _focus_neutral_left_edge_anchor_mask(before, image, digest, width, height,
     if (changed != [anchor] or not _start_menu_panel_visible(width, height, old)
             or not _start_menu_panel_visible(width, height, new)):
         return None
-    cursor = prove_cursor_position(before, image, anchor)
-    if (cursor.image_sha256 != digest or cursor.image_name != image.name
-            or cursor.footprint != HOVER_ARROW_FOOTPRINT
-            or cursor.position is None or cursor.achromatic_pixels < 30):
+    new = _panel_change(width, old, new, rect)
+    position, footprint, achromatic_pixels = locate_cursor(
+        width, height, old, new, anchor)
+    if (footprint != HOVER_ARROW_FOOTPRINT or position is None
+            or achromatic_pixels < 30):
         return None
-    x, y = cursor.position
-    arrow_width, arrow_height = cursor.footprint
+    x, y = position
+    arrow_width, arrow_height = footprint
     if not (x <= anchor[0] < x + arrow_width
             and y <= anchor[1] < y + arrow_height):
         return None
     # The measured arrow's shadow is a few pixels wider than its white/black
-    # body. All remaining panel pixels, including the complete edit, must be
+    # body. All remaining panel pixels, including the edit, must be
     # unchanged. Neither changed menu content nor a covered click is eligible.
-    left, top = max(0, x - 5), max(300, y - 5)
+    left, top = max(0, x - 5), max(_PANEL_TOP, y - 5)
     right, bottom = x + arrow_width + 5, y + arrow_height + 5
     if bottom >= rect[1]:
         return None
-    for row in range(300, rect[3]):
-        for lo, hi in (((0, left), (right, 430)) if top <= row < bottom
-                       else ((0, 430),)):
+    for row in range(_PANEL_TOP, rect[3]):
+        for lo, hi in (((0, left), (right, _PANEL_WIDTH)) if top <= row < bottom
+                       else ((0, _PANEL_WIDTH),)):
             lo_offset = (row * width + lo) * 3
             hi_offset = (row * width + hi) * 3
             if old[lo_offset:hi_offset] != new[lo_offset:hi_offset]:
@@ -1227,7 +1255,7 @@ def prove_same_start_search_surface(before, expected_before_sha256, image):
             search_rect = before_rect
     if before_rect is not None and search_rect == before_rect and masked is None:
         masked = _focus_neutral_left_edge_anchor_mask(
-            before, image, digest, width, height, before_pixels, pixels, before_rect)
+            width, height, before_pixels, pixels, before_rect)
     same = before_rect is not None and search_rect == before_rect and all(
         before_pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]
         == pixels[(y * width + x) * 3:(y * width + x) * 3 + 3]

@@ -1255,6 +1255,46 @@ class VisualProofTests(unittest.TestCase):
                     self.assertFalse(prove_same_start_search_surface(
                         before, before_sha, candidate).passed)
 
+    def test_left_edge_cursor_mask_accepts_completed_placeholder_ink(self):
+        # KVM 51525095279 boot 1: the neutral arrow covers (2,650) while the edit
+        # finishes painting "Search programs an" -> "Search programs and files".
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_search_placeholder_completion_51525095279")
+        before_bytes = gzip.decompress((fixture / "start.ppm.gz").read_bytes())
+        after_bytes = gzip.decompress((fixture / "neutral.ppm.gz").read_bytes())
+        before_sha = "43080f8cd64466eae584848e3b49bca7fb9c4a4ed075356cd027cf46ed6636e5"
+        after_sha = "e1ce2cc89cf80f463e3a83fa1ce13faae4c35d562f22912067f37a6136e608b5"
+        self.assertEqual(hashlib.sha256(before_bytes).hexdigest(), before_sha)
+        self.assertEqual(hashlib.sha256(after_bytes).hexdigest(), after_sha)
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "start.ppm"
+            after = Path(directory) / "neutral.ppm"
+            before.write_bytes(before_bytes)
+            after.write_bytes(after_bytes)
+            proof = prove_same_start_search_surface(before, before_sha, after)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.search_rect, (12, 694, 239, 724))
+
+            header = after_bytes.split(b"\n", 3)
+            before_pixels = before_bytes.split(b"\n", 3)[3]
+            ink = next((x, y) for y in range(699, 718) for x in range(17, 210)
+                       if min(before_pixels[(y * 1024 + x) * 3:][:3]) >= 110)
+            for label, point, color in (
+                ("colored-ink", (180, 710), (218, 0, 0)),
+                ("ink-removed", ink, (43, 43, 43)),
+                ("outside-text", (60, 720), (190, 190, 190)),
+                ("unrelated-menu-paint", (45, 500), (190, 190, 190)),
+            ):
+                with self.subTest(label=label):
+                    pixels = bytearray(header[3])
+                    offset = (point[1] * 1024 + point[0]) * 3
+                    self.assertNotEqual(bytes(pixels[offset:offset + 3]), bytes(color))
+                    pixels[offset:offset + 3] = bytes(color)
+                    candidate = Path(directory) / f"{label}.ppm"
+                    candidate.write_bytes(b"\n".join(header[:3]) + b"\n" + pixels)
+                    self.assertFalse(prove_same_start_search_surface(
+                        before, before_sha, candidate).passed)
+
     def test_query_repaint_keeps_border_mask_without_placeholder_ink(self):
         # Genuine boot 1 query frame from KVM 47657222346. The exact edit
         # rectangle is present, but query repaint lowers the old placeholder
