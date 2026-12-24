@@ -13,7 +13,7 @@ const PROCESS_DUP_HANDLE: u32 = 0x0040;
 const WIDENED_TRACE_CAP: u64 = 32;
 
 /// Object types counted by the widened-duplicate census. KeyedEvent has a stored descriptor.
-const WIDENED_TYPES: [&[u8]; 16] = [
+const WIDENED_TYPES: [&[u8]; 17] = [
     b"Process",
     b"Thread",
     b"Directory",
@@ -30,8 +30,9 @@ const WIDENED_TYPES: [&[u8]; 16] = [
     b"AlpcPort",
     b"DynamicObject",
     b"Opaque",
+    b"Reserve",
 ];
-static WIDENED: [AtomicU64; WIDENED_TYPES.len()] = [const { AtomicU64::new(0) }; 16];
+static WIDENED: [AtomicU64; WIDENED_TYPES.len()] = [const { AtomicU64::new(0) }; 17];
 static WIDENED_DENIED: AtomicU64 = AtomicU64::new(0);
 
 fn widened_type(object: HandleObject) -> usize {
@@ -46,15 +47,16 @@ fn widened_type(object: HandleObject) -> usize {
         | HandleObject::OverlayFile(_) => 4,
         HandleObject::RegistryKey(_) => 5,
         HandleObject::Event(_) => 6,
-        HandleObject::KeyedEvent(_) => 15,
-        HandleObject::IoCompletion(_) => 7,
-        HandleObject::Job(_) => 8,
-        HandleObject::Token(_) | HandleObject::TokenObject(_) => 9,
-        HandleObject::DebugObject(_) => 10,
-        HandleObject::UserObject(_) => 11,
-        HandleObject::AlpcPort { .. } => 12,
-        HandleObject::DynamicObject { .. } => 13,
-        HandleObject::Opaque(_) => 14,
+        HandleObject::KeyedEvent(_) => 7,
+        HandleObject::IoCompletion(_) => 8,
+        HandleObject::Job(_) => 9,
+        HandleObject::Token(_) | HandleObject::TokenObject(_) => 10,
+        HandleObject::DebugObject(_) => 11,
+        HandleObject::UserObject(_) => 12,
+        HandleObject::AlpcPort { .. } => 13,
+        HandleObject::DynamicObject { .. } => 14,
+        HandleObject::Opaque(_) => 15,
+        HandleObject::Reserve { .. } => 16,
     }
 }
 

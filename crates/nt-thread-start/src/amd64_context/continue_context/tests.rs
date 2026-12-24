@@ -24,7 +24,7 @@ fn context(flags: u32) -> CapturedAmd64Context {
 }
 
 fn prepare(context: &CapturedAmd64Context) -> Result<LegacyContextRestore, CodecError> {
-    context.prepare_continue(0x4321, 0x9877, 0x202, HIGHEST, false)
+    context.prepare_continue(0x4321, 0x9877, 0x202, HIGHEST)
 }
 
 #[test]
@@ -73,7 +73,7 @@ fn absent_control_uses_canonical_return_tuple_not_reported_syscall_pc() {
 fn requested_control_does_not_use_or_validate_unselected_resume_tuple() {
     let context = context(CONTROL);
     let restore = context
-        .prepare_continue(0, u64::MAX, EFLAGS_AC, HIGHEST, false)
+        .prepare_continue(0, u64::MAX, EFLAGS_AC, HIGHEST)
         .unwrap();
     assert_eq!(&restore.registers[..3], &[0x1234, 0x5679, 0x202]);
     assert_eq!(restore.register_mask, 7);
@@ -129,7 +129,7 @@ fn user_eflags_are_sanitized_without_rewriting_stack_pointer() {
     assert_eq!(restore.registers[1], 0x5679);
     let context = context_without_control();
     let restore = context
-        .prepare_continue(1, 3, u64::MAX & !EFLAGS_AC, HIGHEST, false)
+        .prepare_continue(1, 3, u64::MAX & !EFLAGS_AC, HIGHEST)
         .unwrap();
     assert_eq!(restore.registers[2], (0x40dd5 & !EFLAGS_AC) | 0x202);
     assert_eq!(restore.registers[1], 3);
@@ -152,17 +152,17 @@ fn zero_and_above_limit_selected_pointers_are_rejected() {
             crate::put_u64(&mut context.bytes, CONTEXT_RIP_OFFSET as usize, ip);
             crate::put_u64(&mut context.bytes, CONTEXT_RSP_OFFSET as usize, sp);
             assert_eq!(
-                context.prepare_continue(ip, sp, 0x202, HIGHEST, false),
+                context.prepare_continue(ip, sp, 0x202, HIGHEST),
                 Err(error)
             );
         }
     }
     let context = context_without_control();
     assert!(context
-        .prepare_continue(HIGHEST, HIGHEST, 0x202, HIGHEST, false)
+        .prepare_continue(HIGHEST, HIGHEST, 0x202, HIGHEST)
         .is_ok());
     assert_eq!(
-        context.prepare_continue(1, 1, 0x202, 0, false),
+        context.prepare_continue(1, 1, 0x202, 0),
         Err(CodecError::InvalidInstructionPointer)
     );
 }
@@ -209,7 +209,7 @@ fn compatibility_cs_is_rejected_even_when_control_is_not_requested() {
 }
 
 #[test]
-fn debug_test_alert_and_selected_ac_are_not_silently_dropped() {
+fn debug_and_selected_ac_are_not_silently_dropped() {
     let mut unsupported = context(DEBUG_REGISTERS);
     crate::put_u64(&mut unsupported.bytes, 0x70, 2 << 16);
     assert_eq!(
@@ -218,11 +218,7 @@ fn debug_test_alert_and_selected_ac_are_not_silently_dropped() {
     );
     let partial = context_without_control();
     assert_eq!(
-        partial.prepare_continue(1, 2, 0x202, HIGHEST, true),
-        Err(CodecError::UnsupportedTestAlert)
-    );
-    assert_eq!(
-        partial.prepare_continue(1, 2, EFLAGS_AC, HIGHEST, false),
+        partial.prepare_continue(1, 2, EFLAGS_AC, HIGHEST),
         Err(CodecError::UnsupportedAlignmentCheck)
     );
     let mut context = context(CONTROL);
@@ -247,7 +243,6 @@ fn rejection_statuses_and_input_bytes_are_preserved() {
     for error in [
         CodecError::UnsupportedCompatibilityMode,
         CodecError::UnsupportedDebugRegisters,
-        CodecError::UnsupportedTestAlert,
         CodecError::UnsupportedAlignmentCheck,
     ] {
         assert_eq!(error.status(), 0xc000_00bb);

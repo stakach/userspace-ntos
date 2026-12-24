@@ -27466,6 +27466,11 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtAlertMultipleThreadByThreadId, 0x403),
             (NativeService::NtAlertResumeThread, 0x404),
             (NativeService::NtAlertThread, 0x405),
+            (NativeService::NtAllocateReserveObject, 0x407),
+            (NativeService::NtContinueEx, 0x427),
+            (NativeService::NtQueueApcThreadEx, 0x47a),
+            (NativeService::NtQueueApcThreadEx2, 0x47b),
+            (NativeService::NtSetIoCompletionEx, 0x49b),
             (NativeService::NtAlertThreadByThreadId, SSN_NT_ALERT_THREAD_BY_THREAD_ID as u32),
             (NativeService::NtWaitForAlertByThreadId, SSN_NT_WAIT_FOR_ALERT_BY_THREAD_ID as u32),
             (

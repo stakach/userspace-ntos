@@ -47,7 +47,7 @@ pub fn prepare_user_exception(
     context.publish_legacy_debug_registers(debug).map_err(UserExceptionError::Codec)?;
     // The handler may NtContinue this CONTEXT; refuse one NtContinue would refuse.
     context
-        .prepare_continue(live[0], live[1], live[2], highest_user_address, false)
+        .prepare_continue(live[0], live[1], live[2], highest_user_address)
         .map_err(UserExceptionError::Codec)?;
     let planned = plan_user_exception_stack(&context.bytes, record, stack_limit)
         .map_err(UserExceptionError::Frame)?;

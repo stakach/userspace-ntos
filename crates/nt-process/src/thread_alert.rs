@@ -90,9 +90,7 @@ mod tests {
     #[test]
     fn a_queued_apc_goes_between_the_user_and_the_kernel_alert() {
         let (mut pm, pid, tid) = thread();
-        let apc = UserApc {
-            routine: 1, normal_context: 2, system_argument1: 3, system_argument2: 4,
-        };
+        let apc = UserApc { routine: 1, normal_context: 2, ..UserApc::default() };
         pm.queue_user_apc(pid, tid, u64::MAX - 1, apc).unwrap();
         pm.set_thread_alert(tid, AlertMode::Kernel);
         pm.set_thread_alert(tid, AlertMode::User);

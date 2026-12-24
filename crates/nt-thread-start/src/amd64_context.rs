@@ -33,7 +33,8 @@ mod user_apc;
 mod user_exception_dispatch;
 pub use user_exception_dispatch::{prepare_user_exception, PreparedUserException, UserExceptionError};
 pub use user_apc::{
-    prepare_user_apc, PreparedUserApc, UserApcContinuation, UserApcPayload,
+    continue_tests_alert, prepare_user_apc, prepare_user_apc_on_continue, PreparedUserApc,
+    UserApcContinuation, UserApcOptions, UserApcPayload, USER_APC_FRAME_SIZE,
 };
 pub use continue_context::{
     LegacyContextRestore, NT_NATIVE_CODE_SELECTOR, PLATFORM_NATIVE_CODE_SELECTOR,
@@ -55,7 +56,6 @@ pub enum CodecError {
     InvalidDebugRegisters,
     UnsupportedCompatibilityMode,
     UnsupportedDebugRegisters,
-    UnsupportedTestAlert,
     UnsupportedAlignmentCheck,
 }
 
@@ -70,7 +70,6 @@ impl CodecError {
             Self::UnsupportedExtendedState
             | Self::UnsupportedCompatibilityMode
             | Self::UnsupportedDebugRegisters
-            | Self::UnsupportedTestAlert
             | Self::UnsupportedAlignmentCheck => 0xc000_00bb,
         }
     }

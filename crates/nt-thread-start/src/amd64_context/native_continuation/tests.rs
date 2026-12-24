@@ -35,7 +35,7 @@ fn unrequested_registers_come_from_application_without_tls_or_fp_fabrication() {
     let saved = *context.as_bytes();
     let original = application();
     let plan = context
-        .prepare_native_continue(&original, HIGHEST, false)
+        .prepare_native_continue(&original, HIGHEST)
         .unwrap();
     assert_eq!(&plan.registers[..18], &original);
     assert_eq!(&plan.registers[18..], &[0, 0]);
@@ -50,7 +50,7 @@ fn selected_control_replaces_only_application_control() {
     let context = capture(CONTEXT_AMD64 | 1);
     let original = application();
     let plan = context
-        .prepare_native_continue(&original, HIGHEST, false)
+        .prepare_native_continue(&original, HIGHEST)
         .unwrap();
     assert_eq!(&plan.registers[..3], &[0x500000, 0x900000, 0x246]);
     assert_eq!(&plan.registers[3..18], &original[3..]);
@@ -62,7 +62,7 @@ fn selected_integer_replaces_every_gpr_but_preserves_application_control() {
     let original = application();
     let selected = context.prepare_set(HIGHEST).unwrap();
     let plan = context
-        .prepare_native_continue(&original, HIGHEST, false)
+        .prepare_native_continue(&original, HIGHEST)
         .unwrap();
     assert_eq!(&plan.registers[..3], &original[..3]);
     assert_eq!(&plan.registers[3..18], &selected.registers[3..18]);
@@ -79,7 +79,7 @@ fn self_set_forces_only_terminal_rax_over_selected_and_unselected_integer() {
         let context = capture(flags);
         let original = application();
         let mut expected = context
-            .prepare_native_continue(&original, HIGHEST, false)
+            .prepare_native_continue(&original, HIGHEST)
             .unwrap();
         expected.registers[3] = 0;
         assert_eq!(
@@ -94,7 +94,7 @@ fn selected_fp_payload_survives_application_register_completion() {
     let context = capture(CONTEXT_FLOATING_POINT);
     let selected = context.prepare_set(HIGHEST).unwrap();
     let plan = context
-        .prepare_native_continue(&application(), HIGHEST, false)
+        .prepare_native_continue(&application(), HIGHEST)
         .unwrap();
     assert_eq!(plan.floating_point, selected.floating_point);
     assert!(plan.floating_point.is_some());
@@ -108,7 +108,7 @@ fn selected_debug_payload_survives_without_selecting_floating_point() {
     context.bytes[0x48..0x50].copy_from_slice(&0x401234u64.to_le_bytes());
     context.bytes[0x70..0x78].copy_from_slice(&1u64.to_le_bytes());
     let plan = context
-        .prepare_native_continue(&application(), HIGHEST, false)
+        .prepare_native_continue(&application(), HIGHEST)
         .unwrap();
     assert_eq!(plan.debug, Some([0x401234, 0, 0, 0, 0, 1]));
     assert_eq!(plan.floating_point, None);
@@ -126,7 +126,7 @@ fn absent_control_still_validates_captured_continuation_and_alert_policy() {
             CodecError::InvalidStackPointer
         };
         assert_eq!(
-            context.prepare_native_continue(&original, HIGHEST, false),
+            context.prepare_native_continue(&original, HIGHEST),
             Err(expected)
         );
         assert_eq!(
@@ -137,11 +137,7 @@ fn absent_control_still_validates_captured_continuation_and_alert_policy() {
     let mut original = application();
     original[2] |= 1 << 18;
     assert_eq!(
-        context.prepare_native_continue(&original, HIGHEST, false),
+        context.prepare_native_continue(&original, HIGHEST),
         Err(CodecError::UnsupportedAlignmentCheck)
-    );
-    assert_eq!(
-        context.prepare_native_continue(&application(), HIGHEST, true),
-        Err(CodecError::UnsupportedTestAlert)
     );
 }

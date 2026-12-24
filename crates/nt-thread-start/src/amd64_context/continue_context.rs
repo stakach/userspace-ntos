@@ -66,12 +66,8 @@ impl CapturedAmd64Context {
         resume_sp: u64,
         resume_flags: u64,
         highest_user_address: u64,
-        test_alert: bool,
     ) -> Result<LegacyContextRestore, CodecError> {
         self.validate_native_restore()?;
-        if test_alert {
-            return Err(CodecError::UnsupportedTestAlert);
-        }
         self.prepare_selected(
             highest_user_address,
             Some((resume_ip, resume_sp, resume_flags)),

@@ -32,6 +32,31 @@ impl ExecNtHandler {
         self.try_deliver_current_user_apc(0).map_or_else(|status| status, |_| 0)
     }
 
+    /// `KeTestAlertThread` as `NtContinue` restores `context`: a user alert is taken, or else a
+    /// queued APC interrupts the restored context. Returns the context to restore.
+    pub(super) unsafe fn test_alert_on_continue(
+        &mut self,
+        tcb: u64,
+        context: nt_thread_start::amd64_context::LegacyContextRestore,
+    ) -> Result<nt_thread_start::amd64_context::LegacyContextRestore, u32> {
+        let tid = self.current_tid as nt_process::ThreadId;
+        if self.pm.take_thread_alert(tid, AlertMode::User) {
+            return Ok(context);
+        }
+        crate::user_apc::interrupt_continue(self, tcb, context)
+    }
+
+    /// NtContinueEx(*Context, *ContinueArgument).
+    pub(super) unsafe fn nt_continue_ex(&mut self, args: &[u64]) -> u32 {
+        let test_alert = nt_thread_start::amd64_context::continue_tests_alert(args[1], |flags| {
+            self.capture_user_u32(flags)
+        });
+        match test_alert {
+            Ok(test_alert) => self.nt_continue(args[0], test_alert),
+            Err(status) => status,
+        }
+    }
+
     /// NtAlertThread(ThreadHandle).
     pub(super) unsafe fn nt_alert_thread(
         &mut self,
