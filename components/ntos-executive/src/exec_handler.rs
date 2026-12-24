@@ -23179,16 +23179,18 @@ impl ExecNtHandler {
                     }
                 };
                 let case_insensitive = attributes & 0x40 != 0; // OBJ_CASE_INSENSITIVE
-                let directory = match self.admit_named_token_directory(
-                    caller, named.root, original_path, case_insensitive, attributes,
-                ) {
+                let directory = match self.native_directory_root_and_path(
+                    caller, named.root, original_path,
+                ).and_then(|(root, path)| self.admit_named_object_directory(
+                    caller, root, path, case_insensitive, attributes,
+                )) {
                     Ok(admission) => admission,
                     Err(status) => {
                         SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
                         return status;
                     }
                 };
-                let observed = if let namespace_security::NamedTokenDirectoryAdmission::Existing(index) = &directory {
+                let observed = if let namespace_security::NamedDirectoryAdmission::Existing(index) = &directory {
                     let entry = &self.obj_ns[*index];
                     if entry.kind != OBJ_KIND_TOKEN {
                         let status = if attributes & OBJ_OPENIF != 0 {
@@ -23222,7 +23224,7 @@ impl ExecNtHandler {
                     }
                 };
                 if let nt_user_host::named_token::NamedTokenCreate::Open(snapshot) = admission {
-                    let namespace_security::NamedTokenDirectoryAdmission::Existing(index) = &directory else {
+                    let namespace_security::NamedDirectoryAdmission::Existing(index) = &directory else {
                         SE_CREATE_TOKEN_LAST_STATUS.store(
                             nt_process::STATUS_INVALID_HANDLE as u64, Ordering::Relaxed,
                         );
@@ -23237,7 +23239,7 @@ impl ExecNtHandler {
                         );
                         return STATUS_OBJECT_NAME_INVALID;
                     }
-                    let namespace_security::NamedTokenDirectoryAdmission::Create {
+                    let namespace_security::NamedDirectoryAdmission::Create {
                         parent, identity, descriptor,
                     } = directory else {
                         SE_CREATE_TOKEN_LAST_STATUS.store(
