@@ -233,6 +233,7 @@ pub struct HiveTransaction<'a> {
     original_generation: u64,
     original_sequence: u64,
     original_clean_sequence: u64,
+    original_write_time: u64,
     original_cells: Vec<(usize, Option<Cell>)>,
     committed: bool,
 }
@@ -408,6 +409,21 @@ impl Drop for HiveTransaction<'_> {
         if !self.committed {
             self.rollback();
         }
+        self.hive.write_time = self.original_write_time;
+    }
+}
+
+impl HiveTransaction<'_> {
+    /// Set the time that this transaction's following writes carry.
+    pub fn set_write_time(&mut self, time: u64) {
+        self.hive.write_time = time;
+    }
+
+    /// See [`Hive::set_last_write_time`].
+    pub fn set_last_write_time(&mut self, key: CellId, time: u64) -> bool {
+        if self.hive.key(key).is_none() { return false; }
+        self.snapshot_cell(key);
+        self.hive.set_last_write_time(key, time)
     }
 }
 
@@ -615,6 +631,7 @@ impl Hive {
             original_generation: self.generation,
             original_sequence: self.sequence,
             original_clean_sequence: self.clean_sequence,
+            original_write_time: self.write_time,
             hive: self,
             original_cells: Vec::new(),
             committed: false,
@@ -959,7 +976,7 @@ impl Hive {
     }
 
     /// The current write time, at a sequence its journal owner assigned.
-    pub(crate) fn stamp_at(&self, sequence: u64) -> WriteStamp {
+    pub fn stamp_at(&self, sequence: u64) -> WriteStamp {
         WriteStamp { sequence, time: self.write_time }
     }
 
@@ -1669,26 +1686,38 @@ pub struct MutableHiveSet {
     mounts: HiveMountTable,
     hives: Vec<(HiveId, Hive)>,
     retained_value_owners: Vec<(HiveId, u64)>,
+    clock: Option<WriteClock>,
 }
+
+/// Reads the system time a registry write is stamped with, in 100 ns units since 1601.
+pub type WriteClock = fn() -> u64;
 
 // A retained edit can move between sets before publication. An owner number must therefore
 // distinguish the exact preparation across sets, including independently constructed sets.
 static NEXT_RETAINED_OWNER: AtomicU64 = AtomicU64::new(1);
 
 impl MutableHiveSet {
-    /// Set the time that the following writes to every mounted hive carry.
-    pub fn set_write_time(&mut self, time: u64) {
-        for (_, hive) in &mut self.hives {
-            hive.set_write_time(time);
-        }
-    }
-
     pub fn new() -> Self {
         Self {
             mounts: HiveMountTable::new(),
             hives: Vec::new(),
             retained_value_owners: Vec::new(),
+            clock: None,
         }
+    }
+
+    /// Stamp every edit made through this set with the time `clock` reads when it begins.
+    pub fn with_clock(clock: WriteClock) -> Self {
+        Self { clock: Some(clock), ..Self::new() }
+    }
+
+    /// The mounted hive an edit is about to begin on.
+    fn hive_to_edit(&mut self, hive_id: HiveId) -> Option<&mut Hive> {
+        let (_, hive) = self.hives.iter_mut().find(|(id, _)| *id == hive_id)?;
+        if let Some(clock) = self.clock {
+            hive.set_write_time(clock());
+        }
+        Some(hive)
     }
 
     fn reserve_retained_owner(&mut self) -> Option<u64> {
@@ -1770,10 +1799,7 @@ impl MutableHiveSet {
         if self.retained_value_owners.iter().any(|(id, _)| *id == hive_id) {
             return None;
         }
-        self.hives
-            .iter_mut()
-            .find(|(id, _)| *id == hive_id)
-            .map(|(_, hive)| hive)
+        self.hive_to_edit(hive_id)
     }
 
     /// Mark one mounted hive's current contents as checkpointed.

@@ -89,8 +89,7 @@ impl MutableHiveSet {
             return Err(SetValueError::RetainedPublication);
         }
         let owner = self.reserve_retained_owner().ok_or(SetValueError::InsufficientResources)?;
-        let hive = self.hives.iter_mut().find(|(id, _)| *id == hive_id)
-            .map(|(_, hive)| hive).ok_or(SetValueError::KeyNotFound)?;
+        let hive = self.hive_to_edit(hive_id).ok_or(SetValueError::KeyNotFound)?;
         if hive.open_key(path) != Some(key) {
             return Err(SetValueError::KeyNotFound);
         }

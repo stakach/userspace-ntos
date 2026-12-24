@@ -2,7 +2,7 @@
 //! The handoff still owns a live upload; APPEND/PREPARE and its cancellation are separate work.
 
 use crate::{
-    encode_hive_mutation_journal, Backend, ConfigClient, SystemHiveMount, SystemHiveMutation,
+    encode_hive_mutation_journal, Backend, ConfigClient, SystemHiveMount, SystemHiveMutation, WriteClock,
     STATUS_DEVICE_BUSY, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, STATUS_SUCCESS,
 };
 
@@ -45,9 +45,22 @@ struct Identity {
     sequence: u64,
 }
 
+/// The write-time record a journal may begin with, and the rest.
+fn split_write_time(journal: &[u8]) -> (&[u8], &[u8]) {
+    const LEN: usize = CM_HIVE_MUTATION_RECORD_HEADER_BYTES + 8;
+    match CmHiveMutationRecord::from_bytes(journal) {
+        Some(header) if header.kind == nt_config_abi::hive_mutation_kind::WRITE_TIME => {
+            journal.split_at_checked(LEN).unwrap_or((&[], journal))
+        }
+        _ => (&[], journal),
+    }
+}
+
 /// `journal`, which must hold exactly one path-addressed record, addressed to `path` instead.
+/// It is still the same write, so it keeps its time.
 fn readdress_journal(journal: &[u8], path: &str) -> Result<Vec<u8>, i32> {
-    let (header, payload) = journal
+    let (write_time, record) = split_write_time(journal);
+    let (header, payload) = record
         .split_at_checked(CM_HIVE_MUTATION_RECORD_HEADER_BYTES)
         .ok_or(STATUS_INVALID_PARAMETER)?;
     let mut header = CmHiveMutationRecord::from_bytes(header).ok_or(STATUS_INVALID_PARAMETER)?;
@@ -62,8 +75,11 @@ fn readdress_journal(journal: &[u8], path: &str) -> Result<Vec<u8>, i32> {
     header.path_len_bytes = u32::try_from(path.len()).map_err(|_| STATUS_INVALID_PARAMETER)?;
     let mut readdressed = Vec::new();
     readdressed
-        .try_reserve_exact(CM_HIVE_MUTATION_RECORD_HEADER_BYTES + path.len() + rest.len())
+        .try_reserve_exact(
+            write_time.len() + CM_HIVE_MUTATION_RECORD_HEADER_BYTES + path.len() + rest.len(),
+        )
         .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    readdressed.extend_from_slice(write_time);
     readdressed.extend_from_slice(header.as_bytes());
     readdressed.extend_from_slice(&path);
     readdressed.extend_from_slice(rest);
@@ -77,6 +93,7 @@ pub struct CmMutationBeginAttempts {
     server: Option<u64>,
     grant: usize,
     slots: Vec<Slot>,
+    clock: WriteClock,
 }
 
 /// Owns the exact semantic bytes and complete caller while acquisition is unresolved. Errors
@@ -240,6 +257,18 @@ impl CmMutationBeginAttempts {
             server: None,
             grant: DEFAULT_SLOTS,
             slots: Vec::new(),
+            clock: crate::unknown_time,
+        }
+    }
+
+    /// Stamp the mutations reserved here with the time `clock` reads when they are encoded.
+    pub const fn with_clock(clock: WriteClock) -> Self {
+        Self {
+            requester: 0,
+            server: None,
+            grant: DEFAULT_SLOTS,
+            slots: Vec::new(),
+            clock,
         }
     }
 
@@ -252,6 +281,7 @@ impl CmMutationBeginAttempts {
             server: None,
             grant,
             slots: Vec::new(),
+            clock: crate::unknown_time,
         })
     }
 
@@ -267,7 +297,7 @@ impl CmMutationBeginAttempts {
             if expected_generation == 0 {
                 return Err(STATUS_INVALID_PARAMETER);
             }
-            let journal = encode_hive_mutation_journal(mutations)?;
+            let journal = encode_hive_mutation_journal((self.clock)(), mutations)?;
             u32::try_from(journal.len()).map_err(|_| STATUS_INVALID_PARAMETER)?;
             let vacant = self
                 .slots
@@ -616,7 +646,7 @@ impl CmMutationBeginAttempts {
         current_generation: u64,
         mutations: &[SystemHiveMutation<'_>],
     ) -> Result<(), i32> {
-        let journal = encode_hive_mutation_journal(mutations)?;
+        let journal = encode_hive_mutation_journal((self.clock)(), mutations)?;
         u32::try_from(journal.len()).map_err(|_| STATUS_INVALID_PARAMETER)?;
         self.retry_acknowledged_revision_journal(
             attempt, mount, current_generation, Some(journal),

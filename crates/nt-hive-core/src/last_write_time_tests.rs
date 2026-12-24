@@ -6,6 +6,7 @@ use crate::{
     RegistryValueType, WriteStamp,
 };
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 use nt_config_store::codec::crc32c;
 
 const SOFTWARE: &str = "\\Registry\\Machine\\Software";
@@ -77,14 +78,14 @@ fn a_retained_edit_publishes_the_time_in_its_record() {
     let (mut hive, app) = hive();
     hive.finish_clean_import();
     let mut replayed = hive.clone();
-    let mut set = MutableHiveSet::new();
+    static NOW: AtomicU64 = AtomicU64::new(200);
+    let mut set = MutableHiveSet::with_clock(|| NOW.load(Ordering::Relaxed));
     set.mount(SOFTWARE, 1, hive).unwrap();
-    set.set_write_time(200);
     let mut edit = set
         .prepare_owned_set_value(1, app, "App", "Size", VALUE, alloc::vec![7, 0, 0, 0])
         .unwrap();
-    // A later write elsewhere moves the clock before this one is durable.
-    set.set_write_time(999);
+    // Time passes before the edit is durable.
+    NOW.store(999, Ordering::Relaxed);
     let (record, sequence) = (edit.record().to_vec(), edit.sequence());
     // SAFETY: this test is the edit's log.
     unsafe {
@@ -94,6 +95,27 @@ fn a_retained_edit_publishes_the_time_in_its_record() {
     assert_eq!(time(set.hive(1).unwrap(), "App"), 200);
     try_replay_log_complete(&mut replayed, &record, 0).unwrap();
     assert_eq!(time(&replayed, "App"), 200);
+    let hive = set.hive_mut(1).unwrap();
+    assert!(hive.set_value(app, "Size", VALUE, alloc::vec![8, 0, 0, 0]));
+    assert_eq!(time(hive, "App"), 999);
+}
+
+#[test]
+fn a_transaction_owns_its_time() {
+    let (mut hive, app) = hive();
+    let mut tx = hive.begin_transaction();
+    tx.set_write_time(200);
+    assert!(tx.set_value(app, "Size", VALUE, alloc::vec![9, 0, 0, 0]));
+    assert!(tx.set_last_write_time(tx.hive().root(), 7));
+    tx.commit();
+    assert_eq!((time(&hive, ""), time(&hive, "App")), (7, 200));
+    assert!(hive.set_value(app, "Size", VALUE, alloc::vec![1, 0, 0, 0]));
+    assert_eq!(time(&hive, "App"), 100);
+
+    let mut tx = hive.begin_transaction();
+    assert!(tx.set_last_write_time(app, 7));
+    drop(tx);
+    assert_eq!(time(&hive, "App"), 100);
 }
 
 #[test]

@@ -82,7 +82,7 @@ pub use hive::{
     CurrentControlSetError, DeleteKeyEditError, DeleteKeyError, DeleteValueEditError, Hive, HiveId, HiveKind, HiveMountTable,
     HiveOverlayError, HiveTransaction, HiveValueBlobCompactError, HiveValueBlobCompaction,
     MutableHiveSet, RegistryValueCopyProvenance, RegistryValueCopyProvenanceTable,
-    HiveValueJournalPhase, WriteStamp, OwnedPreparedDeleteKey, OwnedPreparedDeleteValue, OwnedPreparedSetValue,
+    HiveValueJournalPhase, WriteClock, WriteStamp, OwnedPreparedDeleteKey, OwnedPreparedDeleteValue, OwnedPreparedSetValue,
     OwnedPreparedRenameKey, PreparedSetValue, RegistryValueType, RenameKeyError, ResolvedHiveKey,
     renamed_path, valid_key_name, MAX_KEY_NAME_UNITS,
     ResolvedHiveValue, RetainedHiveValueJournal, SetValueError,
