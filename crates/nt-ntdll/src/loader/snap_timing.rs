@@ -1,12 +1,28 @@
 //! Bounded wall-time accounting for a sampled runtime root import snap.
 
 pub const MAX_TIMED_CALLS: u16 = 128;
+pub const MAX_DEPENDENCY_TIMED_CALLS: u16 = 128;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapPhase {
     Dependency,
     Descriptor,
     ForwarderDependency,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DependencyPhase {
+    Map,
+    Prepare,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DependencyWorkReceipt {
+    pub map_calls: u16,
+    pub prepare_calls: u16,
+    pub map_ticks: u64,
+    pub prepare_ticks: u64,
+    pub other_ticks: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -132,6 +148,30 @@ impl SnapTiming {
             Some(sum) => *total = sum,
             None => self.error = Some(TimingError::Envelope),
         }
+    }
+
+    pub fn begin_dependency_work(
+        &mut self,
+        _phase: DependencyPhase,
+        _clock: impl FnOnce() -> Option<u64>,
+    ) {
+    }
+
+    pub fn end_dependency_work(
+        &mut self,
+        _phase: DependencyPhase,
+        _clock: impl FnOnce() -> Option<u64>,
+    ) {
+    }
+
+    pub fn finish_with_dependency_work(
+        self,
+        end: Option<u64>,
+    ) -> (
+        Result<SnapTimingReceipt, TimingError>,
+        Result<DependencyWorkReceipt, TimingError>,
+    ) {
+        (self.finish(end), Err(TimingError::Order))
     }
 
     pub fn finish(mut self, end: Option<u64>) -> Result<SnapTimingReceipt, TimingError> {
@@ -297,5 +337,187 @@ mod tests {
                 other_ticks: 0,
             })
         );
+    }
+
+    fn dependency_span(timing: &mut SnapTiming, phase: DependencyPhase, start: u64, end: u64) {
+        timing.begin_dependency_work(phase, || Some(start));
+        timing.end_dependency_work(phase, || Some(end));
+    }
+
+    #[test]
+    fn dependency_work_partitions_recursive_and_forwarder_work_without_changing_root_totals() {
+        use DependencyPhase::{Map, Prepare};
+        let mut timing = SnapTiming::new(Some(100));
+        timing.begin(Dependency, || Some(110));
+        dependency_span(&mut timing, Map, 112, 130);
+        dependency_span(&mut timing, Prepare, 132, 140);
+        dependency_span(&mut timing, Map, 150, 160);
+        dependency_span(&mut timing, Prepare, 161, 171);
+        timing.end(Dependency, || Some(190));
+        timing.begin(Descriptor, || Some(200));
+        timing.begin(ForwarderDependency, || Some(210));
+        dependency_span(&mut timing, Prepare, 215, 225);
+        timing.end(ForwarderDependency, || Some(230));
+        timing.end(Descriptor, || Some(250));
+        let (root, detail) = timing.finish_with_dependency_work(Some(260));
+        assert_eq!(
+            root.unwrap(),
+            SnapTimingReceipt {
+                dependency_calls: 1,
+                descriptor_calls: 1,
+                forwarder_calls: 1,
+                dependency_ticks: 100,
+                descriptor_ticks: 30,
+                other_ticks: 30,
+            }
+        );
+        assert_eq!(
+            detail.unwrap(),
+            DependencyWorkReceipt {
+                map_calls: 2,
+                prepare_calls: 3,
+                map_ticks: 28,
+                prepare_ticks: 28,
+                other_ticks: 44,
+            }
+        );
+    }
+
+    #[test]
+    fn dependency_work_reports_empty_and_equal_clock_samples() {
+        use DependencyPhase::{Map, Prepare};
+        let (root, detail) = SnapTiming::new(Some(10)).finish_with_dependency_work(Some(50));
+        assert_eq!(root.unwrap().dependency_ticks, 0);
+        assert_eq!(
+            detail.unwrap(),
+            DependencyWorkReceipt {
+                map_calls: 0,
+                prepare_calls: 0,
+                map_ticks: 0,
+                prepare_ticks: 0,
+                other_ticks: 0,
+            }
+        );
+        let mut timing = SnapTiming::new(Some(10));
+        timing.begin(Dependency, || Some(10));
+        dependency_span(&mut timing, Map, 10, 10);
+        dependency_span(&mut timing, Prepare, 10, 10);
+        timing.end(Dependency, || Some(10));
+        let (root, detail) = timing.finish_with_dependency_work(Some(10));
+        assert_eq!(root.unwrap().dependency_ticks, 0);
+        assert_eq!(
+            detail.unwrap(),
+            DependencyWorkReceipt {
+                map_calls: 1,
+                prepare_calls: 1,
+                map_ticks: 0,
+                prepare_ticks: 0,
+                other_ticks: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn dependency_work_clock_errors_do_not_refuse_outer_timing() {
+        use DependencyPhase::Map;
+        for start in [None, Some(10)] {
+            let mut timing = SnapTiming::new(Some(1));
+            timing.begin(Dependency, || Some(11));
+            timing.begin_dependency_work(Map, || start);
+            timing.end_dependency_work(Map, || panic!("invalid detail must not query clock"));
+            timing.end(Dependency, || Some(20));
+            let (root, detail) = timing.finish_with_dependency_work(Some(30));
+            assert_eq!(root.unwrap().dependency_ticks, 9);
+            assert_eq!(detail, Err(TimingError::Clock));
+        }
+        for end in [None, Some(11)] {
+            let mut timing = SnapTiming::new(Some(1));
+            timing.begin(Dependency, || Some(11));
+            timing.begin_dependency_work(Map, || Some(12));
+            timing.end_dependency_work(Map, || end);
+            timing.end(Dependency, || Some(20));
+            let (root, detail) = timing.finish_with_dependency_work(Some(30));
+            assert_eq!(root.unwrap().dependency_ticks, 9);
+            assert_eq!(detail, Err(TimingError::Clock));
+        }
+    }
+
+    #[test]
+    fn dependency_work_rejects_reordered_and_unclosed_calls_without_harming_root() {
+        use DependencyPhase::{Map, Prepare};
+        for error in 0..4 {
+            let mut timing = SnapTiming::new(Some(1));
+            if error == 0 {
+                timing.begin_dependency_work(Map, || panic!("outside dependency scope"));
+            }
+            timing.begin(Dependency, || Some(11));
+            if error != 0 {
+                timing.begin_dependency_work(Map, || Some(12));
+                match error {
+                    1 => timing.begin_dependency_work(Prepare, || panic!("overlapping work")),
+                    2 => timing.end_dependency_work(Prepare, || panic!("wrong work kind")),
+                    _ => (),
+                }
+            }
+            timing.end(Dependency, || Some(20));
+            let (root, detail) = timing.finish_with_dependency_work(Some(30));
+            assert_eq!(root.unwrap().dependency_ticks, 9);
+            assert_eq!(detail, Err(TimingError::Order));
+        }
+    }
+
+    #[test]
+    fn dependency_work_refuses_crossing_one_parent_even_when_total_would_fit() {
+        use DependencyPhase::Map;
+        let mut timing = SnapTiming::new(Some(1));
+        timing.begin(Dependency, || Some(5));
+        dependency_span(&mut timing, Map, 7, 19);
+        timing.end(Dependency, || Some(18));
+        span(&mut timing, Dependency, 30, 100);
+        let (root, detail) = timing.finish_with_dependency_work(Some(110));
+        assert_eq!(root.unwrap().dependency_ticks, 83);
+        assert_eq!(detail, Err(TimingError::Envelope));
+    }
+
+    #[test]
+    fn dependency_work_budget_is_independent_and_rejects_partial_totals() {
+        use DependencyPhase::Map;
+        for exhaust in [false, true] {
+            let mut timing = SnapTiming::new(Some(1));
+            timing.begin(Dependency, || Some(2));
+            for _ in 0..MAX_DEPENDENCY_TIMED_CALLS {
+                dependency_span(&mut timing, Map, 2, 2);
+            }
+            if exhaust {
+                timing.begin_dependency_work(Map, || panic!("detail budget exhausted"));
+                timing.end_dependency_work(Map, || panic!("invalid detail must not query clock"));
+            }
+            timing.end(Dependency, || Some(3));
+            span(&mut timing, Descriptor, 4, 5);
+            let (root, detail) = timing.finish_with_dependency_work(Some(6));
+            let root = root.unwrap();
+            assert_eq!((root.dependency_calls, root.descriptor_calls), (1, 1));
+            if exhaust {
+                assert_eq!(detail, Err(TimingError::Budget));
+            } else {
+                let detail = detail.unwrap();
+                assert_eq!(
+                    (detail.map_calls, detail.other_ticks),
+                    (MAX_DEPENDENCY_TIMED_CALLS, 1)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dependency_work_is_never_reported_when_outer_envelope_is_invalid() {
+        use DependencyPhase::Map;
+        let mut timing = SnapTiming::new(Some(1));
+        timing.begin(Dependency, || Some(2));
+        dependency_span(&mut timing, Map, 3, 4);
+        timing.end(Dependency, || Some(5));
+        let (root, detail) = timing.finish_with_dependency_work(Some(4));
+        assert_eq!(root, Err(TimingError::Envelope));
+        assert_eq!(detail, Err(TimingError::Envelope));
     }
 }
