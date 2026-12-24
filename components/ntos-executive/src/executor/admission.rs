@@ -9,7 +9,7 @@
 //! direct calls.
 
 use super::loop_receive::receive;
-use super::loop_user_exception::{deliver, page_fault, Delivery};
+use super::loop_user_exception::{deliver, page_fault, terminate_for_exception, Delivery};
 use super::*;
 use crate::executor::local;
 use nt_user_host::receive_stop_receipt::{
@@ -191,6 +191,25 @@ pub(super) unsafe fn admit<'a>(
                     Delivery::NotDelivered(_) =>
                         return ControlFlow::Break(retain_child_fault(&mut lp.exit, undelivered)),
                 }
+            }
+            Ok(ReceiveChildFaultOutcome::Terminate { refused }) => {
+                print_str(b"[receive-child] uncertain fault terminates pi=");
+                print_u64(event_runtime.pi as u64);
+                print_str(b" status=0x");
+                print_hex(refused.status);
+                print_str(b"\n");
+                let ended = terminate_for_exception(
+                    &mut lp.exit, &mut lp.ingress, nt_handler, &mut lp.msg, event_runtime.pi,
+                    event_runtime.tcb, crate::user_exception_delivery::Unwritable {
+                        tid: event_runtime.tid,
+                        code: nt_thread_start::user_exception::STATUS_IN_PAGE_ERROR,
+                    },
+                )?;
+                return ControlFlow::Break(if ended {
+                    Turn::Next
+                } else {
+                    retain_child_fault(&mut lp.exit, refused)
+                });
             }
             Err(stop) => return ControlFlow::Break(retain_child_fault(&mut lp.exit, stop)),
         };

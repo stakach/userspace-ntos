@@ -2,7 +2,8 @@
 //!
 //! The root services a Receive child's fault while the child's provider parent is held. A
 //! failure whose result is known is the thread's own exception, as KiPageFault raises it. A
-//! failure that may have taken part of its effect stays retained with a stop receipt.
+//! failure that may have taken part of its effect terminates the process. Either way the
+//! child's Call definitely ends, which settles the held parent.
 
 use crate::receive_stop_receipt::{ChildFaultCapture, ChildFaultEffect, ChildFaultStop};
 
@@ -10,20 +11,24 @@ use crate::receive_stop_receipt::{ChildFaultCapture, ChildFaultEffect, ChildFaul
 pub enum ChildFaultFailure {
     /// Raise the exception that a failed MmAccessFault `status` raises.
     Raise(u32),
+    /// The service may have taken part of its effect, so the thread's memory is uncertain:
+    /// terminate its process. The stop names a termination that is refused.
+    Terminate(ChildFaultStop),
     /// Keep the child's Call and its parent retained.
     Retain(ChildFaultStop),
 }
 
 /// Classify the `status` with which the service of `capture` failed.
 pub fn service_failure(capture: ChildFaultCapture, status: u32) -> ChildFaultFailure {
-    let retiring = status == nt_process::STATUS_INVALID_HANDLE;
-    // Stack growth commits, maps and publishes in steps; its status does not say which ran.
-    if retiring || capture == ChildFaultCapture::StackGuard {
-        return ChildFaultFailure::Retain(ChildFaultStop {
-            capture, effect: ChildFaultEffect::Unproven, status,
-        });
+    let stop = ChildFaultStop { capture, effect: ChildFaultEffect::Unproven, status };
+    match capture {
+        // The process or thread is going away; its rundown ends the Call.
+        _ if status == nt_process::STATUS_INVALID_HANDLE => ChildFaultFailure::Retain(stop),
+        // Stack growth commits, maps and publishes in steps; its status does not say which ran.
+        ChildFaultCapture::StackGuard => ChildFaultFailure::Terminate(stop),
+        ChildFaultCapture::Resident | ChildFaultCapture::NativeImage =>
+            ChildFaultFailure::Raise(status),
     }
-    ChildFaultFailure::Raise(status)
 }
 
 #[cfg(test)]
@@ -63,8 +68,12 @@ mod tests {
 
     /// Stack growth commits, maps and publishes in steps, so its failure proves no state.
     #[test]
-    fn a_failed_stack_growth_stays_retained() {
+    fn a_failed_stack_growth_terminates_the_process() {
         assert_eq!(service_failure(ChildFaultCapture::StackGuard, STATUS_ACCESS_VIOLATION),
-            retained(ChildFaultCapture::StackGuard, STATUS_ACCESS_VIOLATION));
+            ChildFaultFailure::Terminate(ChildFaultStop {
+                capture: ChildFaultCapture::StackGuard,
+                effect: ChildFaultEffect::Unproven,
+                status: STATUS_ACCESS_VIOLATION,
+            }));
     }
 }
