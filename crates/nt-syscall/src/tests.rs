@@ -858,6 +858,17 @@ fn flush_virtual_memory_keeps_its_native_four_argument_contract() {
 }
 
 #[test]
+fn section_extension_and_paging_file_services_use_their_native_arity() {
+    let pairs = [
+        (NativeService::NtExtendSection, 2u8),
+        (NativeService::NtCreatePagingFile, 4),
+    ];
+    for (service, arguments) in pairs {
+        assert_eq!(service.arg_count(), (arguments, arguments), "{}", service.name());
+    }
+}
+
+#[test]
 fn virtual_memory_copy_services_use_exact_native_contracts() {
     let pairs = [
         (NativeService::NtFreeVirtualMemory, 87u32, 4u8),

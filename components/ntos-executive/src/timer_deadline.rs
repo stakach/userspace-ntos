@@ -53,7 +53,7 @@ pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> 
 }
 
 /// How many owners the registry holds.
-pub(super) const OWNER_COUNT: usize = 73;
+pub(super) const OWNER_COUNT: usize = 74;
 
 /// The one registry of root-polled owners (#656): each owner's next deadline at this snapshot
 /// and the timer source it arms. The idle receive and every parked receive arm from it, so an
@@ -175,6 +175,8 @@ pub(super) unsafe fn owners(
         (service_sec_image::section_extend_work::next_deadline(),
             DELAY_TIMER_SOURCE_SECTION_EXTEND),
         (service_sec_image::pagefile_work::next_deadline(), DELAY_TIMER_SOURCE_PAGEFILE),
+        (service_sec_image::pagefile_create_work::next_deadline(),
+            DELAY_TIMER_SOURCE_PAGEFILE_CREATE),
         (native_directory_open_work::next_deadline(), DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN),
         (native_file_target_open_work::next_deadline(),
             DELAY_TIMER_SOURCE_NATIVE_FILE_TARGET_OPEN),
