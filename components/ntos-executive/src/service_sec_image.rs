@@ -19809,18 +19809,11 @@ unsafe fn redrive_file_mode_input(
                     if table!().begin_mode_input_page_exact(identity, pending.irp_id, page, token).is_none() {
                         return false;
                     }
-                    let info = handler.query_memory_basic_information(pi, page);
-                    let result = match info.map(|info| info.type_) {
-                        Ok(nt_address_space::MEM_MAPPED) =>
-                            crate::section_pagein_work::submit_for_file_mode_input(
-                                handler, pi, page, pending.reply_cap, identity, pending.irp_id, token)
-                                .map(Some),
-                        Ok(nt_address_space::MEM_IMAGE) =>
-                            crate::native_image_pagein_work::submit_for_file_mode_input(
-                                handler, pi, page, pending.reply_cap, identity, pending.irp_id, token),
-                        Ok(_) => Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES),
-                        Err(status) => Err(status),
+                    let coordinator = crate::routed_pagein_source::PageInCoordinator::FileModeInput {
+                        identity, irp_id: pending.irp_id, token,
                     };
+                    let result = crate::routed_pagein_source::submit(handler, coordinator, pi, page,
+                        nt_address_space::FaultAccess::Read, pending.reply_cap);
                     match result {
                         Ok(Some(_)) => false,
                         Ok(None) => {

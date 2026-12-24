@@ -9,7 +9,7 @@ use nt_user_host::process_identity::ProcessIdentity;
 use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 
 use crate::exec_handler::CopyPageAdmission;
-use crate::routed_pagein_source::RoutedPageInSource;
+use crate::routed_pagein_source::{self, PageInCoordinator, RoutedPageInSource};
 
 const RESOURCES: u32 = nt_address_space::STATUS_INSUFFICIENT_RESOURCES;
 const INVALID: u32 = nt_fs::STATUS_INVALID_HANDLE;
@@ -416,32 +416,9 @@ unsafe fn admit(
     let Some(token) = fresh_page_token() else {
         return Admission::Failed(RESOURCES);
     };
-    let info = match handler.query_memory_basic_information(pi, page) {
-        Ok(info) => info,
-        Err(status) => return Admission::Failed(status),
-    };
-    let result = match info.type_ {
-        nt_address_space::MEM_MAPPED => crate::section_pagein_work::submit_for_vm_copy(
-            handler,
-            work.caller.pi(),
-            pi,
-            page,
-            access,
-            work.reply,
-            token,
-        )
-        .map(Some),
-        nt_address_space::MEM_IMAGE => crate::native_image_pagein_work::submit_for_vm_copy(
-            handler,
-            work.caller.pi(),
-            pi,
-            page,
-            access,
-            work.reply,
-            token,
-        ),
-        _ => Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES),
-    };
+    let coordinator = PageInCoordinator::VmCopy { token, caller_pi: work.caller.pi() };
+    let result =
+        routed_pagein_source::submit(handler, coordinator, pi, page, access, work.reply);
     let source = match result {
         Ok(Some(source)) => source,
         Ok(None) => return Admission::Failed(INVALID),
