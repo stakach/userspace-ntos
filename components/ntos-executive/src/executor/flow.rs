@@ -92,6 +92,7 @@ impl LoopState<'_> {
             && !crate::mounted_volume::mounted_create_outstanding()
             && !crate::mounted_volume::mounted_read_outstanding()
             && !crate::mounted_volume::mounted_directory_outstanding()
+            && !crate::mounted_volume::disk_file_outstanding()
             && !driver_launch::mounted_native_physical_irp_pending()
             && !crate::native_directory_open_work::occupied()
             && !crate::native_file_target_open_work::occupied()
@@ -486,6 +487,7 @@ pub(super) unsafe fn quiesce_if_all_live_parked(
         && !crate::mounted_volume::mounted_create_outstanding()
         && !crate::mounted_volume::mounted_read_outstanding()
         && !crate::mounted_volume::mounted_directory_outstanding()
+        && !crate::mounted_volume::disk_file_outstanding()
         && !driver_launch::mounted_native_physical_irp_pending()
         && crate::registry_mutation_work::pending_count() == 0
         && !crate::registry_mutation_work::committed_reports_pending()
@@ -504,6 +506,7 @@ pub(super) unsafe fn quiesce_if_all_live_parked(
         && crate::service_sec_image::section_writeback_work::next_deadline().is_none()
         && crate::service_sec_image::section_extend_work::next_deadline().is_none()
         && crate::service_sec_image::pagefile_work::next_deadline().is_none()
+        && crate::service_sec_image::pagefile_create_work::next_deadline().is_none()
         && crate::provider_section_broker::next_deadline().is_none()
         && !crate::gdi_routed_image_work::has_outstanding()
         && !crate::hosted_kernel_win32k_source_armed::has_outstanding()

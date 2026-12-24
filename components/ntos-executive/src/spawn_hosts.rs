@@ -7245,7 +7245,7 @@ unsafe fn pump_service_win32k_fault(
     // win32k demand-fault CLIENT-FRAME-SHARING (relocated from `win32k_dispatch_wide`).
     let page = addr & !0xFFF;
     let foreign = addr < 0x0000_0100_0000_0000
-        || (addr >= 0x10000 && !in_image && crate::csrss_frame_get(ch.client_pi, page) != 0);
+        || (addr >= 0x10000 && !in_image && crate::win32k_glue::is_client_page(ch.client_pi, page));
     if crate::DEBUG_TRACE && demand < W32_FAULT_LOG_LIMIT {
         crate::print_str(b"[w32disp] fault #");
         crate::print_u64(demand);

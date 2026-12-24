@@ -222,7 +222,9 @@ mod writable_fs { pub mod native_snapshot_io {
 struct SnapshotClaim(usize);
 impl SnapshotClaim { fn is_background(&self) -> bool { self.0 == 6 } fn owner_index(&self) -> usize { self.0 } }
 enum SectorClaim { Create(()), Overlay(()), Read(()), Directory(()) }
-enum WorkClaim { Sector(SectorClaim), Snapshot(SnapshotClaim) }
+#[allow(dead_code)]
+enum WorkClaim { Sector(SectorClaim), Snapshot(SnapshotClaim), DiskFile { mount: u64 } }
+const NATIVE_DISK_FILE_KIND: usize = 11;
 struct DispatchProgress;
 impl DispatchProgress { fn progress(self) -> usize { 1 } }
 fn dispatch_claim(_: native_disk_relation::NativeStorageRoute, claim: WorkClaim, _: Option<()>) -> DispatchProgress {

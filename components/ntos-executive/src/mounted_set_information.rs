@@ -167,6 +167,13 @@ impl MountedVolumeBackend {
                 if class == nt_fs::FILE_BASIC_INFORMATION {
                     return self.park_basic(irp, context, overlay_file, payload);
                 }
+                if class == nt_fs::FILE_END_OF_FILE_INFORMATION {
+                    let end_of_file = payload.first_chunk().map(|bytes| u64::from_le_bytes(*bytes))
+                        .ok_or(NtStatus::INVALID_PARAMETER)?;
+                    if let Some(outcome) = self.resize_paging_file(irp, end_of_file) {
+                        return outcome;
+                    }
+                }
                 status(unsafe { crate::writable_fs::set_information(overlay_file, class, payload) })
             }
             nt_fs::LayeredSetInformationAction::InstalledPosition(offset) => {

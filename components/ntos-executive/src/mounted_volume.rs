@@ -6,7 +6,7 @@ use nt_memory_manager::{SectionMountBindings, SectionMountId, SectionMountIds};
 use nt_status::NtStatus;
 
 use crate::fs_loader::fat_visit_directory_checked;
-use crate::mounted_volume_backend::{MountedCreateQueue, MountedDirectoryQueue, MountedOverlayQueue, MountedReadQueue, MountedVolumeBackend};
+use crate::mounted_volume_backend::{MountedCreateQueue, MountedDirectoryQueue, MountedDiskFileQueue, MountedOverlayQueue, MountedReadQueue, MountedVolumeBackend};
 
 #[path = "exec_volume_mount_pair.rs"]
 mod exec_volume_mount_pair;
@@ -19,6 +19,7 @@ static mut MOUNT_CREATE_QUEUE: Option<MountedCreateQueue> = None;
 static mut MOUNT_OVERLAY_QUEUE: Option<MountedOverlayQueue> = None;
 static mut MOUNT_READ_QUEUE: Option<MountedReadQueue> = None;
 static mut MOUNT_DIRECTORY_QUEUE: Option<MountedDirectoryQueue> = None;
+static mut MOUNT_DISK_FILES: Option<MountedDiskFileQueue> = None;
 
 /// Only unentered sector work warrants an autonomous wake. A physical IRP already owns its
 /// completion and must not be polled by the mounted-work timer.
@@ -40,7 +41,11 @@ pub(crate) fn mounted_sector_claimable() -> Option<bool> {
             Some(queue) => queue.try_borrow().ok()?.has_claimable_sector(),
             None => false,
         };
-        Some(create || overlay || read || directory)
+        let disk = match (&*core::ptr::addr_of!(MOUNT_DISK_FILES)).as_ref() {
+            Some(queue) => queue.try_borrow().ok()?.has_claimable(),
+            None => false,
+        };
+        Some(create || overlay || read || directory || disk)
     }
 }
 /// The published File device with both its physical FAT and logical File mount owners.
@@ -127,6 +132,51 @@ pub(crate) fn claim_mounted_read_sectors() -> Option<crate::mounted_volume_backe
     let claim = queue.borrow_mut()
         .claim_next_bounded(crate::driver_launch::native_storage_transfer_sectors());
     claim
+}
+
+fn disk_files() -> Option<MountedDiskFileQueue> {
+    unsafe { (&*core::ptr::addr_of!(MOUNT_DISK_FILES)).clone() }
+}
+
+/// The next paging-file transfer, with the bytes of a write.
+pub(crate) fn claim_disk_file_transfer() -> Option<(nt_fs::DiskFileClaim, Vec<u8>)> {
+    let files = disk_files()?;
+    let mut queue = files.borrow_mut();
+    let claim = queue.claim(crate::driver_launch::native_storage_transfer_sectors())?;
+    let mut input = Vec::new();
+    if let Some(bytes) = queue.write_input(claim) {
+        if input.try_reserve_exact(bytes.len()).is_err() {
+            queue.release_unentered(claim).expect("the transfer was just claimed");
+            return None;
+        }
+        input.extend_from_slice(bytes);
+    }
+    Some((claim, input))
+}
+
+pub(crate) fn release_unentered_disk_file_transfer(claim: nt_fs::DiskFileClaim) {
+    disk_files().expect("a claimed transfer has its queue")
+        .borrow_mut().release_unentered(claim).expect("unentered disk-file claim lost");
+}
+
+pub(crate) fn complete_disk_file_transfer(claim: nt_fs::DiskFileClaim, result: Result<&[u8], u32>) {
+    disk_files().expect("a claimed transfer has its queue")
+        .borrow_mut().complete(claim, result).expect("entered disk-file claim lost");
+}
+
+/// A write that stays inside a paging file's clusters. No installed file or directory uses them,
+/// so it cannot change installed metadata.
+pub(crate) fn is_disk_file_write(lba: u64, sectors: u32) -> bool {
+    let Some(fs) = (unsafe { crate::fs_loader::exec_fs() }) else { return false; };
+    lba.checked_sub(fs.volume_start_lba)
+        .and_then(|sector| u32::try_from(sector).ok())
+        .is_some_and(|first| disk_files().is_some_and(|files| files.try_borrow()
+            .is_ok_and(|queue| queue.owns(nt_fs::SectorRun { first, sectors }))))
+}
+
+/// A paging-file request can wake its owner like a retained READ.
+pub(crate) fn disk_file_outstanding() -> bool {
+    disk_files().is_some_and(|files| files.borrow().has_outstanding())
 }
 
 /// A retained installed READ can wake its parked caller even before it claims a sector or
@@ -371,8 +421,9 @@ pub(crate) fn register_mounted_volume(
     let overlay_queue = Rc::new(RefCell::new(nt_fs::OverlayPreparations::new()));
     let read_queue = Rc::new(RefCell::new(crate::mounted_volume_backend::mounted_installed_read::ReadCompletions::new()));
     let directory_queue = Rc::new(RefCell::new(crate::mounted_volume_backend::mounted_directory_lookup::DirectoryLookupQueue::new()));
+    let disk_files = Rc::new(RefCell::new(nt_fs::DiskFileQueue::new()));
     let backend = MountedVolumeBackend::new(fs, create_queue.clone(), overlay_queue.clone(),
-        read_queue.clone(), directory_queue.clone());
+        read_queue.clone(), directory_queue.clone(), disk_files.clone());
     let logical_mount = unsafe { allocate_mount_id() }.map_err(|status| NtStatus(status as i32))?;
     unsafe { (&mut *core::ptr::addr_of_mut!(MOUNT_BINDINGS)).reserve(logical_mount) }
         .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
@@ -398,6 +449,7 @@ pub(crate) fn register_mounted_volume(
     unsafe { *core::ptr::addr_of_mut!(MOUNT_OVERLAY_QUEUE) = Some(overlay_queue); }
     unsafe { *core::ptr::addr_of_mut!(MOUNT_READ_QUEUE) = Some(read_queue); }
     unsafe { *core::ptr::addr_of_mut!(MOUNT_DIRECTORY_QUEUE) = Some(directory_queue); }
+    unsafe { *core::ptr::addr_of_mut!(MOUNT_DISK_FILES) = Some(disk_files); }
     unsafe { *core::ptr::addr_of_mut!(EXEC_VOLUME_DEVICE) = Some(ExecVolumeDevice {
         physical_mount, logical_mount, device_id,
     }); }

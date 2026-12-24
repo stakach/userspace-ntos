@@ -58,6 +58,7 @@ pub struct PagingFileGrowth<F> {
     file: F,
     from: u32,
     to: u32,
+    maximum: u32,
 }
 
 impl<F: Copy> PagingFileGrowth<F> {
@@ -82,6 +83,8 @@ pub struct PagingFileUsage<F> {
 
 struct PagingFile<F> {
     usage: PagingFileUsage<F>,
+    /// The size the file was created with.
+    minimum: u32,
     /// One bit for each page up to the current size. A set bit is in use.
     slots: Vec<u64>,
 }
@@ -139,6 +142,7 @@ impl<F: Copy + PartialEq> PagingFiles<F> {
                 in_use: 0,
                 peak: 0,
             },
+            minimum: sizes.minimum,
             slots,
         });
         Ok(())
@@ -183,7 +187,32 @@ impl<F: Copy + PartialEq> PagingFiles<F> {
                 file,
                 from: size,
                 to: size.saturating_add(GROWTH_PAGES).min(maximum),
+                maximum,
             })
+        })
+    }
+
+    /// The growth that gives an existing file larger sizes. A file never shrinks.
+    pub fn extension(&self, file: F, sizes: PagingFileSizes) -> Result<PagingFileGrowth<F>, u32> {
+        let index = self
+            .files
+            .iter()
+            .position(|entry| entry.usage.file == file)
+            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let entry = &self.files[index];
+        if sizes.minimum < entry.minimum {
+            return Err(STATUS_INVALID_PARAMETER_2);
+        }
+        if sizes.maximum < entry.usage.maximum {
+            return Err(STATUS_INVALID_PARAMETER_3);
+        }
+        let size = entry.usage.size;
+        Ok(PagingFileGrowth {
+            index,
+            file,
+            from: size,
+            to: size.max(sizes.minimum),
+            maximum: sizes.maximum,
         })
     }
 
@@ -196,6 +225,7 @@ impl<F: Copy + PartialEq> PagingFiles<F> {
             .ok_or(STATUS_INVALID_PARAMETER)?;
         extend_slots(&mut entry.slots, growth.to)?;
         entry.usage.size = growth.to;
+        entry.usage.maximum = growth.maximum;
         Ok(())
     }
 
