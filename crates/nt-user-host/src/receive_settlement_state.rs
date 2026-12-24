@@ -20,7 +20,7 @@ pub enum ReceiveSettlementState<S> {
     /// The outer boundary went to the root; the child no longer owns the loop.
     Transferred,
     /// The child's Call cannot settle: its ACK was refused before any effect, or its result is
-    /// unknown. The Call, its Reply and the parked parent stay retained in their rows and are
+    /// unknown. Or the child finished and its parent's page is lost. The Call, its Reply and the parked parent stay retained in their rows and are
     /// never resumed; the child no longer owns the loop and the row is never recycled.
     Quarantined(ReceiveQuarantineCause),
 }
@@ -32,6 +32,8 @@ pub enum ReceiveQuarantineCause {
     AckNotSent,
     /// (B) The ACK was attempted and its result is unknown.
     AckIndeterminate,
+    /// The child finished, but the shared page its parent needs is rejected or fenced for good.
+    PageLost,
 }
 
 impl ReceiveQuarantineCause {
@@ -39,6 +41,7 @@ impl ReceiveQuarantineCause {
         match self {
             Self::AckNotSent => b"ack-not-sent",
             Self::AckIndeterminate => b"ack-indeterminate",
+            Self::PageLost => b"page-lost",
         }
     }
 }
@@ -93,6 +96,19 @@ impl<S> ReceiveSettlementState<S> {
             return Err(ReceiveSettlementStateError::NotSelected);
         }
         *self = Self::Transferred;
+        Ok(())
+    }
+
+    /// Quarantine a finished child whose parent can never be restored. Allowed exactly where
+    /// `transfer` is: the child owns the loop unrefused, or its parent waits for the page.
+    pub fn quarantine_finished(
+        &mut self,
+        cause: ReceiveQuarantineCause,
+    ) -> Result<(), ReceiveSettlementStateError> {
+        if !matches!(self, Self::Selected | Self::Waiting) {
+            return Err(ReceiveSettlementStateError::NotSelected);
+        }
+        *self = Self::Quarantined(cause);
         Ok(())
     }
 }

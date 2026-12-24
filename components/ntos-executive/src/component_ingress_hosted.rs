@@ -3139,17 +3139,58 @@ pub(crate) unsafe fn outer_boundary_ready() -> bool {
 pub(crate) unsafe fn take_outer_boundary()
     -> Result<Option<ReceiveSettlementBoundary>, OuterBoundaryError>
 {
-    for receive in (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
-        // Any definite end of the child's Call settles its barrier (#727 F1): a Reply ACK, a
-        // delivered exception (Restarted) or rundown (Cancelled).
+    // Any definite end of the child's Call settles its barrier (#727 F1): a Reply ACK, a
+    // delivered exception (Restarted) or rundown (Cancelled).
+    let Some(receive) = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
         .filter(|row| row.completion.is_some())
         .filter_map(|row| row.receive_settlement.as_mut())
-    {
-        if receive.state.is_selected() {
-            return take_settlement_boundary(receive).map(Some);
+        .find(|receive| receive.state.is_selected())
+    else {
+        return Ok(None);
+    };
+    let key = receive.parent.as_ref().map(|parent|
+        nt_user_host::receive_page_progress::ReceivePageProgressKey {
+            parent: parent.identity(), child: receive.barrier.admission_key(),
+        });
+    let error = match take_settlement_boundary(receive) {
+        Ok(boundary) => return Ok(Some(boundary)),
+        Err(error) => error,
+    };
+    if let OuterBoundaryError::Refused(refusal) = error {
+        // Neither refusal may end the root (#727 7f). A lost page quarantines this parent; a
+        // busy lane or missing storage lets it wait outside the loop.
+        if contain_lost_page(receive, refusal)
+            || (refusal.leaves_parent_waiting()
+                && key.is_some_and(|key| let_receive_parent_wait(key).is_ok()))
+        {
+            return Ok(None);
         }
     }
-    Ok(None)
+    Err(error)
+}
+
+/// Quarantine a finished child's parent and settlement when the page they need is rejected or
+/// fenced for good (#727 7f). Both stay in their rows and are never resumed; the child no longer
+/// owns the loop. False, with nothing changed: the page is not lost, or the parent row refused.
+unsafe fn contain_lost_page(
+    receive: &mut ReceiveSettlement,
+    refusal: nt_user_host::receive_boundary_refusal::ReceiveBoundaryRefusal,
+) -> bool {
+    use nt_user_host::receive_settlement_state::ReceiveQuarantineCause as Cause;
+    let Some(parent) = receive.parent.as_ref().filter(|_| refusal.page_is_lost()) else {
+        return false;
+    };
+    if super::nested::quarantine_refused_receive_parent(parent).is_err()
+        || receive.state.quarantine_finished(Cause::PageLost).is_err()
+    {
+        return false;
+    }
+    print_str(b"[receive-child-quarantine] child=");
+    print_u64(receive.barrier.admission_key().admission_sequence());
+    print_str(b" cause=");
+    print_str(Cause::PageLost.name());
+    print_str(b"\n");
+    true
 }
 
 /// Hand over the boundary of a finished child whose parent waits outside the loop (#727 7e).
@@ -3167,7 +3208,8 @@ pub(crate) unsafe fn take_waiting_boundary()
         match take_settlement_boundary(receive) {
             Ok(boundary) => return Ok(Some(boundary)),
             Err(OuterBoundaryError::PageBusy(_) | OuterBoundaryError::Deferred(_)) => {}
-            Err(OuterBoundaryError::Refused(refusal)) if refusal.leaves_parent_waiting() => {}
+            Err(OuterBoundaryError::Refused(refusal)) if refusal.leaves_parent_waiting()
+                || contain_lost_page(receive, refusal) => {}
             Err(error) => return Err(error),
         }
     }
@@ -3184,6 +3226,11 @@ pub(crate) unsafe fn let_receive_parent_wait(
     if !receive_child_pending_exact(key) {
         return Err(Error::Admission);
     }
+    if crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) == key.child.reply()
+        && !retire_finished_root_reply()
+    {
+        return Err(Error::Reply);
+    }
     let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
         .find(|row| row.admission == key.child)
         .ok_or(Error::Admission)?;
@@ -3192,11 +3239,6 @@ pub(crate) unsafe fn let_receive_parent_wait(
     }
     let receive = row.receive_settlement.as_mut().ok_or(Error::Admission)?;
     let selected = receive.state.selected_mut().ok_or(Error::Admission)?;
-    if crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) == key.child.reply()
-        && !crate::root_reply_park::quarantine_current_hosted_reply()
-    {
-        return Err(Error::Reply);
-    }
     row.released = true;
     selected.wait_for_page();
     Ok(())
@@ -3555,6 +3597,16 @@ pub(crate) unsafe fn release_hosted_reply(reply: u64) -> Result<(), Error> {
     }
     row.released = true;
     Ok(())
+}
+
+/// Take a finished hosted Call's Reply out of the root's slot, so the root can work without an
+/// event (#727 7f). Its pool record stays used until the Call's row recycles. False, with the
+/// slot unchanged: it holds a Reply that is not a finished hosted Call's.
+pub(crate) unsafe fn retire_finished_root_reply() -> bool {
+    let active = crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed);
+    active == 0
+        || (release_hosted_reply(active).is_ok()
+            && crate::root_reply_park::quarantine_current_hosted_reply())
 }
 
 pub(crate) unsafe fn cancel_hosted_caller(tcb: u64) -> Result<(), Error> {
