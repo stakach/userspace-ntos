@@ -1009,6 +1009,7 @@ pub(super) unsafe fn vm_fault(
                 && !crate::mounted_volume::mounted_create_outstanding()
                 && !crate::mounted_volume::mounted_read_outstanding()
                 && !crate::mounted_volume::mounted_directory_outstanding()
+                && !crate::mounted_volume::disk_file_outstanding()
                 && !driver_launch::mounted_native_physical_irp_pending()
                 && !crate::native_directory_open_work::occupied()
                 && !crate::native_file_target_open_work::occupied()

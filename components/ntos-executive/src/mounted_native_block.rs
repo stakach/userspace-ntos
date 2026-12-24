@@ -240,8 +240,9 @@ static NATIVE_SERVICE_CLAIM_MISS_FRESH: AtomicU64 = AtomicU64::new(0);
 static NATIVE_SERVICE_CLAIM_MISS_AFTER_SETTLE: AtomicU64 = AtomicU64::new(0);
 
 const NATIVE_SECTOR_KIND_NAMES: [&[u8]; 4] = [b"create", b"overlay", b"read", b"directory"];
-const NATIVE_CLAIM_KIND_COUNT: usize =
+const NATIVE_DISK_FILE_KIND: usize =
     NATIVE_SECTOR_KIND_NAMES.len() + crate::writable_fs::native_snapshot_io::OWNER_KINDS.len();
+const NATIVE_CLAIM_KIND_COUNT: usize = NATIVE_DISK_FILE_KIND + 1;
 const NATIVE_RELEASE_REASON_NAMES: [&[u8]; 6] = [
     b"route", b"packet-capacity", b"output-allocation", b"input-allocation",
     b"scoped-authority", b"provider-busy",
@@ -267,6 +268,8 @@ static NATIVE_LAST_PROVIDER_STATUS: AtomicU64 = AtomicU64::new(0);
 fn native_claim_kind_name(index: usize) -> &'static [u8] {
     if index < NATIVE_SECTOR_KIND_NAMES.len() {
         NATIVE_SECTOR_KIND_NAMES[index]
+    } else if index == NATIVE_DISK_FILE_KIND {
+        b"disk-file"
     } else {
         crate::writable_fs::native_snapshot_io::OWNER_KINDS[index - NATIVE_SECTOR_KIND_NAMES.len()]
     }
@@ -535,6 +538,8 @@ impl SectorClaim {
 enum WorkClaim {
     Sector(SectorClaim),
     Snapshot(crate::writable_fs::native_snapshot_io::SnapshotClaim),
+    /// Pages of a paging file, or the FAT sectors that show where one fits.
+    DiskFile { mount: u64, claim: nt_fs::DiskFileClaim, input: Vec<u8> },
 }
 
 fn record_entered_installed_read(claim: &WorkClaim) {
@@ -559,6 +564,7 @@ impl WorkClaim {
                 6 => NativeBlockStageOwner::SystemBatch,
                 _ => return None,
             })),
+            Self::DiskFile { .. } => None,
         }
     }
 
@@ -569,6 +575,7 @@ impl WorkClaim {
             Self::Sector(SectorClaim::Read(_)) => 2,
             Self::Sector(SectorClaim::Directory(_)) => 3,
             Self::Snapshot(claim) => 4 + claim.owner_index(),
+            Self::DiskFile { .. } => NATIVE_DISK_FILE_KIND,
         }
     }
 
@@ -576,12 +583,13 @@ impl WorkClaim {
         match self {
             Self::Sector(claim) => claim.mount(),
             Self::Snapshot(claim) => claim.mount.value(),
+            Self::DiskFile { mount, .. } => *mount,
         }
     }
 
     fn source(&self) -> nt_fs::BlockSource {
         match self {
-            Self::Sector(_) => nt_fs::BlockSource::Fat,
+            Self::Sector(_) | Self::DiskFile { .. } => nt_fs::BlockSource::Fat,
             Self::Snapshot(_) => nt_fs::BlockSource::Snapshot,
         }
     }
@@ -598,6 +606,17 @@ impl WorkClaim {
                 Some(nt_fs::BlockOperation::Read { lba, sectors: 1 })
             }
             Self::Snapshot(claim) => Some(claim.operation),
+            Self::DiskFile { claim, .. } => {
+                let fs = unsafe { crate::fs_loader::exec_fs()? };
+                let nt_fs::SectorRun { first, sectors } = claim.run;
+                nt_fs::checked_partition_lba(fs.volume_start_lba, first.checked_add(sectors)?)?;
+                let lba = nt_fs::checked_partition_lba(fs.volume_start_lba, first)?;
+                Some(if claim.write {
+                    nt_fs::BlockOperation::Write { lba, sectors }
+                } else {
+                    nt_fs::BlockOperation::Read { lba, sectors }
+                })
+            }
         }
     }
 
@@ -614,6 +633,8 @@ impl WorkClaim {
             Self::Snapshot(claim) => unsafe {
                 crate::writable_fs::native_snapshot_io::release_unentered_native_snapshot_io(claim)
             }.expect("unentered snapshot claim lost"),
+            Self::DiskFile { claim, .. } =>
+                crate::mounted_volume::release_unentered_disk_file_transfer(claim),
         }
     }
 
@@ -623,12 +644,16 @@ impl WorkClaim {
             Self::Snapshot(claim) => unsafe {
                 crate::writable_fs::native_snapshot_io::refuse_unentered_native_snapshot_io(claim, status)
             }.expect("refused unentered snapshot claim lost"),
+            Self::DiskFile { claim, .. } => crate::mounted_volume::complete_disk_file_transfer(
+                claim, Err(status.raw() as u32)),
         }
     }
 
     fn complete(self, result: Result<&[u8], nt_status::NtStatus>) {
         match self {
             Self::Sector(claim) => claim.complete(result.map_err(nt_fs::MountedSectorError::Provider)),
+            Self::DiskFile { claim, .. } => crate::mounted_volume::complete_disk_file_transfer(
+                claim, result.map_err(|status| status.raw() as u32)),
             Self::Snapshot(claim) => {
                 use crate::writable_fs::native_snapshot_io::SnapshotCompletion;
                 let owner_kind = claim.owner_kind();
@@ -671,13 +696,14 @@ impl WorkClaim {
                 crate::service_sec_image::mounted_installer_file_trace::sector(claim.irp, claim.mount, true);
             }
             Self::Sector(SectorClaim::Overlay(_) | SectorClaim::Read(_))
-            | Self::Snapshot(_) => unreachable!("only metadata claims can use copied sectors"),
+            | Self::Snapshot(_) | Self::DiskFile { .. } => unreachable!("only metadata claims can use copied sectors"),
         }
     }
 
     fn write_input(&self) -> Option<&[u8]> {
         match self {
             Self::Snapshot(claim) => Some(&claim.input),
+            Self::DiskFile { claim, input, .. } => claim.write.then_some(input.as_slice()),
             Self::Sector(_) => None,
         }
     }
@@ -695,7 +721,7 @@ fn metadata_sector(claim: &WorkClaim) -> Option<(u32, &'static MetadataShadowCen
         WorkClaim::Sector(SectorClaim::Directory(claim)) =>
             Some((claim.request.sector, &METADATA_DIRECTORY_SHADOW)),
         WorkClaim::Sector(SectorClaim::Overlay(_) | SectorClaim::Read(_))
-        | WorkClaim::Snapshot(_) => None,
+        | WorkClaim::Snapshot(_) | WorkClaim::DiskFile { .. } => None,
     }
 }
 
@@ -772,6 +798,11 @@ pub(super) unsafe fn before_external_scsi_effect(
         _ if targets_disk => nt_fs::PossibleScsiEffect::PossiblyMutating,
         _ => return,
     };
+    if matches!(effect, nt_fs::PossibleScsiEffect::Write { lba, sectors }
+        if crate::mounted_volume::is_disk_file_write(lba, sectors))
+    {
+        return;
+    }
     if matches!(effect, nt_fs::PossibleScsiEffect::PossiblyMutating) {
         if let IoParameters::Scsi(parameters) = &projection.parameters {
             if metadata_disk(parameters.route) == metadata_disk(route.scsi) {
@@ -1008,13 +1039,21 @@ pub(super) fn next_deadline(now_100ns: u64) -> Option<u64> {
     }
 }
 
+/// Paging I/O goes ahead of other File work, which may be waiting for the memory it frees.
+fn next_volume_claim() -> Option<WorkClaim> {
+    unsafe { crate::fs_loader::exec_fs_mount_identity() }
+        .and_then(|mount| crate::mounted_volume::claim_disk_file_transfer()
+            .map(|(claim, input)| WorkClaim::DiskFile { mount: mount.value(), claim, input }))
+        .or_else(next_sector_claim)
+}
+
 unsafe fn next_claim() -> Option<WorkClaim> {
     let snapshot = || crate::writable_fs::native_snapshot_io::claim_next_native_snapshot_io()
         .map(WorkClaim::Snapshot);
     let claim = if *core::ptr::addr_of!(SNAPSHOT_FIRST) {
-        snapshot().or_else(next_sector_claim)
+        snapshot().or_else(next_volume_claim)
     } else {
-        next_sector_claim().or_else(snapshot)
+        next_volume_claim().or_else(snapshot)
     };
     if let Some(claim) = claim.as_ref() {
         NATIVE_CLAIM_SELECTED[claim.census_kind()].fetch_add(1, Ordering::Relaxed);
