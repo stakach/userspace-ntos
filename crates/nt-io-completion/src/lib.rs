@@ -1509,6 +1509,9 @@ mod file_io_admission_tests;
 mod local_file_tests;
 
 #[cfg(test)]
+mod remove_tests;
+
+#[cfg(test)]
 mod tests {
     extern crate std;
 
