@@ -72,9 +72,39 @@ impl SectionScratchIo for ScratchIo {
     }
 }
 
-pub(super) unsafe fn with_section_frame(
+type Page = [u8; nt_address_space::PAGE_SIZE as usize];
+
+/// Let `transfer` read the frame. It returns a status and the bytes it took.
+pub(super) unsafe fn read_section_frame(
     frame: u64,
     scratch_base: u64,
+    transfer: impl FnOnce(&Page) -> (u32, usize),
+) -> (u32, usize) {
+    with_section_frame(frame, scratch_base, SectionAliasAccess::ReadOnly, |address| {
+        transfer(&*(address as *const Page))
+    })
+}
+
+/// Let `transfer` change the frame.
+pub(super) unsafe fn write_section_frame(
+    frame: u64,
+    scratch_base: u64,
+    transfer: impl FnOnce(&mut Page),
+) -> Result<(), u32> {
+    let write = |address| {
+        transfer(&mut *(address as *mut Page));
+        (0, 0)
+    };
+    match with_section_frame(frame, scratch_base, SectionAliasAccess::ReadWrite, write) {
+        (0, _) => Ok(()),
+        (status, _) => Err(status),
+    }
+}
+
+unsafe fn with_section_frame(
+    frame: u64,
+    scratch_base: u64,
+    access: SectionAliasAccess,
     transfer: impl FnOnce(u64) -> (u32, usize),
 ) -> (u32, usize) {
     let Some(address) = scratch_base.checked_add(DEMAND_SCRATCH_WINDOW - 0x4000) else {
@@ -89,6 +119,7 @@ pub(super) unsafe fn with_section_frame(
     (&mut *core::ptr::addr_of_mut!(SECTION_SCRATCH)).with_frame(
         frame,
         address,
+        access,
         &mut ScratchIo,
         |_| transfer(address),
     )

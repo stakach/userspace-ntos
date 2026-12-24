@@ -53,13 +53,11 @@ pub(crate) unsafe fn apply(handler: &ExecNtHandler, device_id: u64, fs_context: 
         let mut copied = true;
         for page in plan.pages() {
             let source = &data[page.data_offset..page.data_offset + page.length];
-            let (status, _) = super::section_scratch::with_section_frame(page.frame, ctx.scratch_base, |address| {
-                core::ptr::copy_nonoverlapping(
-                    source.as_ptr(), (address + page.page_offset as u64) as *mut u8, source.len(),
-                );
-                (0, source.len())
-            });
-            copied &= status == 0;
+            let range = page.page_offset as usize..page.page_offset as usize + source.len();
+            copied &= super::section_scratch::write_section_frame(page.frame, ctx.scratch_base, |bytes| {
+                bytes[range].copy_from_slice(source);
+            })
+            .is_ok();
         }
         let pages = plan.pages().len() as u64;
         // A page whose copy failed must not be dirtied again: its older bytes would be written

@@ -221,7 +221,8 @@ impl StackReader for StackLease {
 
 pub(crate) struct CapturedCpuFault {
     pub source: FaultSourceIdentity,
-    pub first: SehRaiseFirstPass,
+    pub raw: RawContext,
+    pub exception: nt_unwind::ExceptionRecord,
     pub entry_va: u64,
     pub entry_rsp: u64,
     pub registers: [u64; 20],
@@ -409,7 +410,7 @@ pub(crate) fn fault_source_identity(
 }
 
 /// Read the actual fault-blocked TCB under the same physical dispatch lease used by the stack
-/// walker. Every frame is classified before changing the target's registers or consuming Reply.
+/// walker.
 pub(crate) fn capture_cpu_fault(
     channel: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
@@ -418,7 +419,7 @@ pub(crate) fn capture_cpu_fault(
     words: [u64; 5],
 ) -> Option<CapturedCpuFault> {
     let linkage = linkage_for_channel(channel, reply_cap)?;
-    with_reader(channel, reply_cap, badge, |stack, low, high| {
+    with_reader(channel, reply_cap, badge, |_, low, high| {
         let reader = StackLease::new(channel, reply_cap, badge)?;
         let snapshot = unsafe { crate::thread_context::LegacyThreadContext::read(reader.tcb()).ok()? };
         if !reader.still_live() || snapshot.registers[0] != words[0] {
@@ -444,6 +445,29 @@ pub(crate) fn capture_cpu_fault(
         if original_rsp > high || entry_rsp.checked_sub(0x4000)? < low {
             return None;
         }
+        Some(CapturedCpuFault {
+            source: reader.fault_source(),
+            raw,
+            exception,
+            entry_va: linkage.fault_entry_va,
+            entry_rsp,
+            registers: snapshot.registers,
+        })
+    })?
+}
+
+/// Find who handles `exception` in the interrupted thread. Every frame is classified before the
+/// thread's registers change or its Reply is consumed.
+pub(crate) fn walk_cpu_fault(
+    channel: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+    badge: u64,
+    raw: RawContext,
+    exception: nt_unwind::ExceptionRecord,
+) -> Option<SehRaiseFirstPass> {
+    let linkage = linkage_for_channel(channel, reply_cap)?;
+    let fault_address = exception.information.get(1).copied().unwrap_or(0);
+    with_reader(channel, reply_cap, badge, |stack, low, high| {
         let mut walk_refusal = None;
         let step = with_catalog(channel, reply_cap, |catalog| {
             let mut walk = match ExceptionWalk::new(
@@ -482,17 +506,11 @@ pub(crate) fn capture_cpu_fault(
         });
         if let Some(error) = walk_refusal {
             crate::spawn_hosts::trace_win32k_root_probe_fault(
-                channel, reply_cap, badge, words[0], words[1], walk_refusal_stage(error), 0,
+                channel, reply_cap, badge, raw.rip(), fault_address, walk_refusal_stage(error), 0,
             );
         }
         let step = step??;
-        Some(CapturedCpuFault {
-            source: reader.fault_source(),
-            first: SehRaiseFirstPass { captured: raw, step },
-            entry_va: linkage.fault_entry_va,
-            entry_rsp,
-            registers: snapshot.registers,
-        })
+        Some(SehRaiseFirstPass { captured: raw, step })
     })?
 }
 
@@ -967,10 +985,6 @@ pub(crate) fn publish_restore_context(
 ) -> Option<Result<u64, RawContextRestoreError>> {
     let reader = StackLease::new(channel, reply_cap, badge)?;
     let (low, high) = reader.bounds()?;
-    let destination =
-        packet_va.checked_add(core::mem::offset_of!(SehHandlerPacket, original_context) as u64)?;
-    let length = core::mem::size_of::<RawContext>() as u64;
-    let exec = reader.translate(destination, length)?;
     let mut raw = captured.clone();
     raw.update_from_context(&context);
     let validation = with_catalog(channel, reply_cap, |catalog| {
@@ -981,6 +995,26 @@ pub(crate) fn publish_restore_context(
     if let Err(error) = validation {
         return Some(Err(error));
     }
+    write_restore_context(&reader, packet_va, &raw).map(Ok)
+}
+
+/// Publish the interrupted context itself, so the thread repeats its instruction.
+pub(crate) fn publish_interrupted_context(
+    channel: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+    badge: u64,
+    packet_va: u64,
+    captured: &RawContext,
+) -> Option<u64> {
+    let reader = StackLease::new(channel, reply_cap, badge)?;
+    write_restore_context(&reader, packet_va, captured)
+}
+
+fn write_restore_context(reader: &StackLease, packet_va: u64, raw: &RawContext) -> Option<u64> {
+    let destination =
+        packet_va.checked_add(core::mem::offset_of!(SehHandlerPacket, original_context) as u64)?;
+    let length = core::mem::size_of::<RawContext>() as u64;
+    let exec = reader.translate(destination, length)?;
     let scratch = raw.rsp().checked_sub(32)?;
     if destination < raw.rsp() && destination.checked_add(length)? > scratch {
         return None;
@@ -992,5 +1026,5 @@ pub(crate) fn publish_restore_context(
         let word = u64::from_le_bytes(bytes.try_into().expect("eight-byte context word"));
         unsafe { core::ptr::write_volatile((exec + (index * 8) as u64) as *mut u64, word) };
     }
-    reader.still_live().then_some(Ok(destination))
+    reader.still_live().then_some(destination)
 }

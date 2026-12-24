@@ -397,6 +397,13 @@ pub(crate) unsafe fn prepare_map(
     Ok(prepared)
 }
 
+/// The kernel answered with an error, so it did nothing: the caps recorded so far are exact and
+/// the mapping can be retired.
+unsafe fn refused(mapping: *mut Mapping, status: u32) -> Result<(), u32> {
+    (*mapping).uncertain = false;
+    Err(status)
+}
+
 pub(crate) unsafe fn map_prepared_tables(
     prepared: PreparedMap,
 ) -> Result<(), u32> {
@@ -406,13 +413,15 @@ pub(crate) unsafe fn map_prepared_tables(
         (&mut (*mapping).tables)[index].slot = slot;
         (*mapping).uncertain = true;
         if untyped_retype_r(CAP_INIT_UNTYPED, OBJ_X86_PAGE_TABLE, PAGING_BITS, 1, slot) != 0 {
-            return Err(FAILED);
+            return refused(mapping, NO_MEMORY);
         }
         (&mut (*mapping).tables)[index].created = true;
         (*mapping).uncertain = false;
         (*mapping).uncertain = true;
         if paging_struct_map_r(slot, LBL_X86_PAGE_TABLE_MAP,
-            prepared.base + index as u64 * TABLE_SIZE, (*row).vspace.slot) != 0 { return Err(FAILED); }
+            prepared.base + index as u64 * TABLE_SIZE, (*row).vspace.slot) != 0 {
+            return refused(mapping, FAILED);
+        }
         (&mut (*mapping).tables)[index].mapped = true;
         (*mapping).uncertain = false;
     }
@@ -432,12 +441,12 @@ pub(crate) unsafe fn map_prepared_frame(
     let slot = try_alloc_slot().ok_or(NO_MEMORY)?;
     (&mut (*mapping).frames)[index].slot = slot;
     (*mapping).uncertain = true;
-    if copy_cap_into_r(frame, slot) != 0 { return Err(FAILED); }
+    if copy_cap_into_r(frame, slot) != 0 { return refused(mapping, FAILED); }
     (&mut (*mapping).frames)[index].created = true;
     (*mapping).uncertain = false;
     (*mapping).uncertain = true;
     if page_map_r(slot, prepared.base + index as u64 * 0x1000,
-        prepared.rights, (*row).vspace.slot) != 0 { return Err(FAILED); }
+        prepared.rights, (*row).vspace.slot) != 0 { return refused(mapping, FAILED); }
     (&mut (*mapping).frames)[index].mapped = true;
     (*mapping).uncertain = false;
     Ok(())
