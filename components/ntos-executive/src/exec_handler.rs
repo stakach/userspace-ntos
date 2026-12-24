@@ -235,6 +235,11 @@ pub(crate) mod private_residency;
 
 #[path = "exec_registry_value_name.rs"]
 mod registry_value_name;
+use registry_value_name::registry_value_key_name;
+#[path = "exec_query_multiple_values.rs"]
+mod query_multiple_values;
+#[path = "exec_compare_tokens.rs"]
+mod compare_tokens;
 #[path = "exec_display_string.rs"]
 mod display_string;
 #[path = "exec_installer_progress.rs"]
@@ -35332,6 +35337,9 @@ impl ExecNtHandler {
             // *ResultLength[5]). SmpInit reads Identifier/VendorIdentifier from the kernel-owned
             // volatile HARDWARE tree published through Config Manager. Other values use their
             // mounted-hive or Config Manager authority through the same handle contract.
+            NativeService::NtQueryMultipleValueKey => unsafe {
+                self.nt_query_multiple_value_key(args)
+            },
             NativeService::NtQueryValueKey => unsafe {
                 let query_pid = self.pm_pid_for_pi(self.pi);
                 let query_tid = self.current_tid;
@@ -35363,12 +35371,7 @@ impl ExecNtHandler {
                     Ok(name) => name,
                     Err(status) => return status,
                 };
-                let mut name_lc = alloc::string::String::new();
-                for &w in &name16 {
-                    if let Some(c) = char::from_u32(w as u32) {
-                        name_lc.push(c.to_ascii_lowercase());
-                    }
-                }
+                let name_lc = registry_value_key_name(&name16);
                 let key_is_real_winlogon = key_path.as_deref().is_some_and(is_winlogon_key);
                 let query_status = {
                     let captured = self.registry_value_with_result(key, &name_lc, |ty, data| {
@@ -37996,6 +37999,7 @@ impl ExecNtHandler {
             NativeService::NtDuplicateToken => unsafe {
                 self.nt_duplicate_token(args, ctx.previous_mode)
             },
+            NativeService::NtCompareTokens => unsafe { self.nt_compare_tokens(args) },
             NativeService::NtFilterToken => unsafe { self.nt_filter_token(args, ctx.previous_mode) },
             // NtCreateToken — 13 args (4 register + 9 stack). See `nt_create_token`.
             NativeService::NtCreateToken => unsafe { self.nt_create_token(args, ctx.previous_mode) },
