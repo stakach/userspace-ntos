@@ -1,6 +1,6 @@
 //! One FAT32 volume-information contract for local and canonical mounted File routes.
 
-pub(crate) unsafe fn encode_query(
+pub(crate) fn encode_query(
     fs: &crate::Fat32,
     information_class: u32,
     output: &mut [u8],
@@ -12,14 +12,6 @@ pub(crate) unsafe fn encode_query(
     for (index, byte) in label_bytes.iter().copied().enumerate() {
         label[index] = byte as u16;
     }
-    let size = if matches!(
-        information_class,
-        nt_fs::FILE_FS_SIZE_INFORMATION | nt_fs::FILE_FS_FULL_SIZE_INFORMATION
-    ) {
-        crate::fs_loader::fat_volume_size(fs)
-    } else {
-        None
-    };
     nt_fs::encode_query_volume_information(
         information_class,
         nt_fs::VolumeMetadata {
@@ -32,7 +24,7 @@ pub(crate) unsafe fn encode_query(
             file_system_attributes: nt_fs::FILE_CASE_PRESERVED_NAMES | nt_fs::FILE_UNICODE_ON_DISK,
             maximum_component_name_length: 255,
             file_system_name: &FAT32_NAME,
-            size,
+            size: fs.size,
             control: None,
             object_id: None,
         },
