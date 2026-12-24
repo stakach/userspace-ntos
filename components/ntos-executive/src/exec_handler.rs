@@ -4347,6 +4347,9 @@ impl ExecNtHandler {
         let keyed_event_security = directory_security::prepare_boot_default_keyed_event_security(
             &pm, &mut token_store, &obj_ns, &directory_security,
         ).expect("initialize permanent default keyed event security");
+        let symbolic_link_security = directory_security::prepare_boot_symbolic_link_security(
+            &pm, &mut token_store, &obj_ns, &directory_security, directory_protection_mode,
+        ).expect("initialize boot symbolic link security");
         macro_rules! write_field {
             ($field:ident, $value:expr) => {
                 unsafe {
@@ -4403,7 +4406,7 @@ impl ExecNtHandler {
         write_field!(native_image_views, Vec::new());
         write_field!(events, events);
         write_field!(event_objects, event_objects);
-        write_field!(named_object_security, Vec::new());
+        write_field!(named_object_security, symbolic_link_security);
         write_field!(keyed_event_security, keyed_event_security);
         write_field!(provider_timers, provider_timers);
         write_field!(user_timers, nt_user_timer::TimerTable::with_capacity(32));
@@ -10425,21 +10428,6 @@ impl ExecNtHandler {
         access & !(0xF000_0000 | 0x0200_0000)
     }
 
-    fn map_symbolic_link_object_access(mut access: u32) -> u32 {
-        const READ_CONTROL: u32 = 0x0002_0000;
-        const SYMBOLIC_LINK_ALL_ACCESS: u32 = 0x000F_0000 | SYMBOLIC_LINK_QUERY_ACCESS;
-        if access & 0x8000_0000 != 0 {
-            access |= READ_CONTROL | SYMBOLIC_LINK_QUERY_ACCESS;
-        }
-        if access & 0x2000_0000 != 0 {
-            access |= READ_CONTROL | SYMBOLIC_LINK_QUERY_ACCESS;
-        }
-        if access & (0x1000_0000 | 0x0200_0000) != 0 {
-            access |= SYMBOLIC_LINK_ALL_ACCESS;
-        }
-        access & !(0xF000_0000 | 0x0200_0000)
-    }
-
     fn object_namespace_handle_tag(kind: u8, index: usize) -> Option<u64> {
         let tag = match kind {
             OBJ_KIND_SYMBOLIC_LINK => SYMBOLIC_LINK_HANDLE_TAG,
@@ -10471,13 +10459,6 @@ impl ExecNtHandler {
         Some((tag_kind, (tag & 0xFFFF_FFFF) as usize))
     }
 
-    fn object_namespace_mapped_access(kind: u8, desired_access: u32) -> Option<u32> {
-        match kind {
-            OBJ_KIND_SYMBOLIC_LINK => Some(Self::map_symbolic_link_object_access(desired_access)),
-            _ => None,
-        }
-    }
-
     fn directory_namespace_index_for_identity(&self, identity: u64) -> Result<usize, u32> {
         self.obj_ns
             .iter()
@@ -10505,13 +10486,13 @@ impl ExecNtHandler {
         self.pm.capture_native_handle_caller(thread, mode)
     }
 
-    fn mint_object_namespace_handle(&mut self, index: usize, desired_access: u32) -> Option<u64> {
+    /// A handle of the current process to the object at namespace `index`, holding `access`.
+    fn mint_object_namespace_handle(&mut self, index: usize, access: u32) -> Option<u64> {
         let entry = self.obj_ns.get(index)?;
         if !entry.is_live() {
             return None;
         }
         let tag = Self::object_namespace_handle_tag(entry.kind, index)?;
-        let access = Self::object_namespace_mapped_access(entry.kind, desired_access)?;
         let pid = self.pm_pid_for_pi(self.pi)?;
         self.insert_process_handle(pid, nt_process::HandleObject::Opaque(tag), access)
             .ok()
@@ -23177,7 +23158,7 @@ impl ExecNtHandler {
                 let directory = match self.native_directory_root_and_path(
                     caller, named.root, original_path,
                 ).and_then(|(root, path)| self.admit_named_object_directory(
-                    caller, root, path, case_insensitive, attributes, true,
+                    caller, root, path, true, case_insensitive, attributes, true,
                 )) {
                     Ok(admission) => admission,
                     Err(status) => {
@@ -32403,9 +32384,6 @@ impl ExecNtHandler {
         self.obj_resolve_ex(path, root_idx, true)
     }
 
-    fn obj_resolve_open_link(&self, path: &[u8], root_idx: usize) -> Option<usize> {
-        self.obj_resolve_ex(path, root_idx, false)
-    }
     /// Find a direct child using the request's case-sensitivity policy.
     pub(crate) fn obj_child_case(&self, parent: usize, leaf: &[u8], case_insensitive: bool) -> Option<usize> {
         self.obj_ns.iter().position(|entry| {
@@ -39545,47 +39523,8 @@ impl ExecNtHandler {
                 self.nt_create_symbolic_link_object(args, ctx.previous_mode)
             },
             // NtOpenSymbolicLinkObject(*Handle[R10]=args[0], DesiredAccess, *OA[R8]=args[2]).
-            // Resolve; hand back a handle only for an actual symbolic link (a dir match is a miss).
             NativeService::NtOpenSymbolicLinkObject => unsafe {
-                let out = args[0];
-                let desired_access = nt_ulong_arg(args[1]);
-                let oa = args[2];
-                if out == 0 {
-                    return 0xC000_0005;
-                }
-                if out & 7 != 0 {
-                    return 0x8000_0002;
-                }
-                if !self.probe_event_output(out, 8) {
-                    return 0xC000_0005;
-                }
-                let captured = match self.capture_named_object_attributes(oa) {
-                    Ok(captured) => captured,
-                    Err(status) => return status,
-                };
-                let Some(path) = captured.path() else {
-                    return 0xC000_0033;
-                };
-                let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
-                    Ok(resolved) => resolved,
-                    Err(status) => return status,
-                };
-                match self.obj_resolve_open_link(path, root_idx) {
-                    Some(i) if self.obj_ns[i].kind == 1 => {
-                        let Some(handle) = self.mint_object_namespace_handle(i, desired_access)
-                        else {
-                            return 0xC000_009A;
-                        };
-                        if !self.xas_write_u64(out, handle) {
-                            if let Some(pid) = self.pm_pid_for_pi(self.pi) {
-                                let _ = self.close_process_handle(pid, handle);
-                            }
-                            return 0xC000_0005;
-                        }
-                        0
-                    }
-                    _ => 0xC0000034, // STATUS_OBJECT_NAME_NOT_FOUND
-                }
+                self.nt_open_symbolic_link_object(args, ctx.previous_mode)
             },
             // NtQuerySymbolicLinkObject(LinkHandle, *LinkTarget, *ResultLength). The namespace
             // entry is the handle-referenced symbolic-link body; return its exact target through

@@ -40,7 +40,8 @@ fn position(haystack: &str, needle: &str) -> usize {
 fn an_open_checks_the_path_and_the_link_before_a_handle_exists() {
     let open = method(LINKS, "unsafe fn nt_open_symbolic_link_object(");
     let admit = position(&open, "self.open_named_object(OBJ_KIND_SYMBOLIC_LINK,");
-    assert!(admit < position(&open, "self.mint_object_namespace_handle("));
+    assert!(admit < position(&open, "self.publish_symbolic_link_handle(index, access, out)"));
+    assert!(!open.contains("self.mint_object_namespace_handle("));
     position(&squash(HANDLER), "self.nt_open_symbolic_link_object(args, ctx.previous_mode)");
 }
 
@@ -52,7 +53,9 @@ fn a_create_is_admitted_then_assigned_then_published() {
     let assign = position(&create, "assign_named_object_security(NamedObjectType::SymbolicLink,");
     let canonical = position(&create, "object_manager_create_or_open_symbolic_link_path(");
     let publish = position(&create, "self.publish_named_object(&name, OBJ_KIND_SYMBOLIC_LINK,");
-    let mint = position(&create, "self.mint_object_namespace_handle(");
+    let mint = position(&create,
+        "let access = NamedObjectType::SymbolicLink.creator_access(desired_access);");
+    assert!(!create.contains("self.mint_object_namespace_handle("));
     assert!(capture < admit && admit < assign && assign < canonical);
     assert!(canonical < publish && publish < mint);
 }
@@ -63,7 +66,9 @@ fn an_existing_link_is_opened_only_through_its_descriptor() {
     // Both an existing native link and a driver's link seen for the first time.
     assert_eq!(create.matches("self.authorize_named_object_open(").count(), 2);
     // `IoCreateSymbolicLink` names SePublicDefaultSd.
-    position(&create, "public_default_security_descriptor()");
+    let driver = method(LINKS, "unsafe fn driver_symbolic_link(");
+    position(&driver, "public_default_security_descriptor()");
+    position(&driver, "assign_system_named_object_security(NamedObjectType::SymbolicLink,");
 }
 
 #[test]

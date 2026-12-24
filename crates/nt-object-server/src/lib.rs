@@ -525,25 +525,23 @@ impl Server {
         let target = read_unicode(buf, req.target_offset, req.target_len_bytes)?;
         let (parent, leaf) = self.split_parent(&link_path)?;
         let permanent = permanent_of(req.obj_attributes);
-        let link =
-            match self
-                .om
-                .create_symbolic_link_target(&parent, &leaf, target.clone(), permanent)
+        let link = match self
+            .om
+            .create_symbolic_link_target(&parent, &leaf, target, permanent)
+        {
+            Ok(link) => link,
+            Err(NtStatus::OBJECT_NAME_COLLISION)
+                if u32::from(req.obj_attributes) & ObjAttrFlags::OPEN_IF.bits() != 0 =>
             {
-                Ok(link) => link,
-                Err(NtStatus::OBJECT_NAME_COLLISION)
-                    if u32::from(req.obj_attributes) & ObjAttrFlags::OPEN_IF.bits() != 0 =>
-                {
-                    let existing = self
-                        .om
-                        .lookup_link(&link_path, case_of(req.obj_attributes))?;
-                    if self.om.query_symbolic_link(&existing)? != target {
-                        return Err(NtStatus::OBJECT_NAME_COLLISION);
-                    }
-                    return Ok(reply(NtStatus::OBJECT_NAME_EXISTS, 0, existing.id().0, 0));
-                }
-                Err(status) => return Err(status),
-            };
+                let existing = self
+                    .om
+                    .lookup_link(&link_path, case_of(req.obj_attributes))?;
+                // Another type of object is a mismatch; an existing link keeps its target.
+                self.om.query_symbolic_link(&existing)?;
+                return Ok(reply(NtStatus::OBJECT_NAME_EXISTS, 0, existing.id().0, 0));
+            }
+            Err(status) => return Err(status),
+        };
         Ok(reply(NtStatus::SUCCESS, 0, link.id().0, 0))
     }
 
