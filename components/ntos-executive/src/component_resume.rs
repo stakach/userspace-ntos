@@ -955,7 +955,7 @@ pub(super) unsafe fn redrive_exact_running_root_maintenance(
     running: &crate::spawn_hosts::shared_ingress::owner::runtime::RunningSnapshot,
 ) -> bool {
     if outer_entry_gated(handler) { return false; }
-    let Some(ticket) = root_maintenance_owner::next_running_nested_ticket(running) else {
+    let Some(ticket) = root_maintenance_owner::next_running_ticket(running) else {
         return false;
     };
     let _message = crate::ipc_message::SavedMessageBuffer::capture();
