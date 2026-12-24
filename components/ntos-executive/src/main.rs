@@ -31018,7 +31018,8 @@ struct Fat32 {
     bps: u32,           // bytes per sector
     spc: u32,           // sectors per cluster
     total_sectors: u32, // FAT-visible sector count from the BPB
-    fs_info_sector: u32,
+    /// Allocation size recorded by the FSInfo sector at mount.
+    size: Option<nt_fs::VolumeSizeInformation>,
     volume_serial: u32,
     volume_label: [u8; 11],
     /// FAT32 BPB dirty bit captured from the validated boot sector at mount.

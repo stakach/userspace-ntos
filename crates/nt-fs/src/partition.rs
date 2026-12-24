@@ -264,6 +264,27 @@ impl Fat32Geometry {
             root_cluster,
         })
     }
+
+    /// The volume's size, given its FSInfo sector. An unsigned sector, or a free-cluster count
+    /// that is unknown or impossible, has no size rather than a guessed one.
+    pub fn volume_size(&self, fs_info: &[u8]) -> Option<crate::VolumeSizeInformation> {
+        let field = |offset| le_u32(fs_info, offset).ok();
+        let total = (self.total_sectors - self.data_start_sector) / self.sectors_per_cluster;
+        let available = field(488)?;
+        if field(0)? != 0x4161_5252
+            || field(484)? != 0x6141_7272
+            || field(508)? != 0xaa55_0000
+            || available > total
+        {
+            return None;
+        }
+        Some(crate::VolumeSizeInformation {
+            total_allocation_units: u64::from(total),
+            available_allocation_units: u64::from(available),
+            sectors_per_allocation_unit: self.sectors_per_cluster,
+            bytes_per_sector: self.bytes_per_sector,
+        })
+    }
 }
 
 pub fn checked_partition_lba(partition_start: u64, relative_sector: u32) -> Option<u64> {
@@ -545,5 +566,39 @@ mod tests {
     fn translates_partition_relative_lbas_with_overflow_checks() {
         assert_eq!(checked_partition_lba(2048, 7), Some(2055));
         assert_eq!(checked_partition_lba(u64::MAX, 1), None);
+    }
+
+    fn fs_info_sector(free: u32) -> [u8; DISK_SECTOR_BYTES] {
+        let mut sector = [0; DISK_SECTOR_BYTES];
+        sector[..4].copy_from_slice(b"RRaA");
+        sector[484..488].copy_from_slice(b"rrAa");
+        sector[488..492].copy_from_slice(&free.to_le_bytes());
+        sector[508..].copy_from_slice(&0xaa55_0000u32.to_le_bytes());
+        sector
+    }
+
+    #[test]
+    fn volume_size_combines_the_boot_sector_geometry_with_the_recorded_free_count() {
+        let geometry = Fat32Geometry::parse(&fat32_sector(), 65_536).unwrap();
+        let clusters =
+            (geometry.total_sectors - geometry.data_start_sector) / geometry.sectors_per_cluster;
+        let size = geometry.volume_size(&fs_info_sector(clusters - 7)).unwrap();
+        assert_eq!(size.total_allocation_units, u64::from(clusters));
+        assert_eq!(size.available_allocation_units, u64::from(clusters - 7));
+        assert_eq!(size.sectors_per_allocation_unit, geometry.sectors_per_cluster);
+        assert_eq!(size.bytes_per_sector, 512);
+    }
+
+    #[test]
+    fn an_unknown_impossible_or_unsigned_free_count_has_no_volume_size() {
+        let geometry = Fat32Geometry::parse(&fat32_sector(), 65_536).unwrap();
+        assert_eq!(geometry.volume_size(&fs_info_sector(u32::MAX)), None);
+        assert_eq!(geometry.volume_size(&fs_info_sector(geometry.total_sectors)), None);
+        for signature in [0, 484, 510] {
+            let mut sector = fs_info_sector(1);
+            sector[signature] ^= 0xff;
+            assert_eq!(geometry.volume_size(&sector), None);
+        }
+        assert_eq!(geometry.volume_size(&fs_info_sector(1)[..511]), None);
     }
 }

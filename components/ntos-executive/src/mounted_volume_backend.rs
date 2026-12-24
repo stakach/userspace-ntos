@@ -1536,13 +1536,11 @@ impl MountedVolumeBackend {
             return Err(NtStatus::INVALID_PARAMETER);
         }
         let output = &mut ctx.system_buffer[..parameters.length as usize];
-        let result = unsafe {
-            crate::fat_volume_information::encode_query(
-                &self.fs,
-                parameters.information_class,
-                output,
-            )
-        }
+        let result = crate::fat_volume_information::encode_query(
+            &self.fs,
+            parameters.information_class,
+            output,
+        )
         .map_err(status)?;
         Ok(DispatchOutcome::Completed {
             status: status(result.status),
