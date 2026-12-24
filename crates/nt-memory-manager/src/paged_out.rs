@@ -1,9 +1,9 @@
 //! Pages whose contents move between a frame and a paging file.
 //!
-//! A page is written while the store still holds its frame. Once the write has succeeded, the
-//! frame may be reused and the page is read into another one when it is next needed. While a
-//! transfer is in progress a driver uses the frame, so the page cannot be taken. Its owner can still
-//! release it: the frame and the slot are then freed when the transfer settles.
+//! A page is written while the store still holds its frame. The driver gets a copy of the bytes, so
+//! the page can be taken back or released at any time and the write then settles only its slot. Once
+//! the write has succeeded the frame may be reused, and the page is read into another one when it is
+//! next needed. That frame belongs to the read until it settles, even if the page is released.
 //!
 //! A service that has already taken effect cannot wait for a read before it writes to such a
 //! page. Its bytes are kept here and applied to the frame before the read is finished.
@@ -16,7 +16,7 @@ use super::{
 };
 use crate::paging_file::{PagingFileGrowth, PagingFileSizes, PagingFiles, PagingSlot};
 
-/// The page is in a transfer; try again when that settles (`STATUS_RETRY`).
+/// The page is being read; try again when that settles (`STATUS_RETRY`).
 pub const STATUS_PAGE_BUSY: u32 = 0xC000_022D;
 
 /// Where a stored page's contents are.
@@ -24,8 +24,8 @@ pub const STATUS_PAGE_BUSY: u32 = 0xC000_022D;
 pub enum PageResidency {
     /// In a frame that can be mapped again.
     InMemory,
-    /// Being written or read.
-    Busy,
+    /// Being read into a frame.
+    Reading,
     /// Only in a paging file.
     InFile,
     /// Being released.
@@ -85,14 +85,16 @@ impl PagefileStore {
     pub fn residency(&self, owner: WorkingSetOwnerId, page: u64) -> Option<PageResidency> {
         let record = &self.records[self.index_for(owner, page)?];
         Some(match record.state {
-            PagefileState::Available | PagefileState::Standby(_) => PageResidency::InMemory,
-            PagefileState::Writing(_) | PagefileState::Reading(_) => PageResidency::Busy,
+            PagefileState::Available | PagefileState::Writing(_) | PagefileState::Standby(_) => {
+                PageResidency::InMemory
+            }
+            PagefileState::Reading(_) => PageResidency::Reading,
             PagefileState::Paged(_) => PageResidency::InFile,
             PagefileState::Retiring { .. } => PageResidency::Retiring,
         })
     }
 
-    /// Start writing the oldest unwritten page. `None` when there is no such page or no slot.
+    /// Start writing a copy of the oldest unwritten page. `None` when there is no such page or no slot.
     pub fn begin_write(&mut self) -> Result<Option<PageTransfer>, u32> {
         let Some(index) = self.oldest(|state| state == PagefileState::Available) else {
             return Ok(None);
@@ -103,16 +105,11 @@ impl PagefileStore {
         self.begin_transfer(index, slot, PagefileState::Writing(slot)).map(Some)
     }
 
-    /// Settle a write that is known to have succeeded or failed. Returns the frame of a page that
-    /// was released meanwhile.
-    pub fn finish_write(
-        &mut self,
-        transfer: PageTransfer,
-        written: bool,
-    ) -> Result<Option<u64>, u32> {
+    /// Settle a write that is known to have succeeded or failed.
+    pub fn finish_write(&mut self, transfer: PageTransfer, written: bool) -> Result<(), u32> {
         let state = PagefileState::Writing(transfer.slot);
-        if let Some(frame) = self.finish_released(transfer, state)? {
-            return Ok(Some(frame));
+        if self.finish_released(transfer, state)? {
+            return Ok(());
         }
         let index = self.transfer_index(transfer, state)?;
         self.records[index].state = if written {
@@ -121,39 +118,44 @@ impl PagefileStore {
             self.files.release(transfer.slot)?;
             PagefileState::Available
         };
-        Ok(None)
+        Ok(())
     }
 
-    /// Whether the transfer's page has been released and only the transfer still owns its frame.
+    /// Whether the page being read has been released, so that only the transfer owns its frame.
     pub fn is_released(&self, transfer: PageTransfer) -> bool {
         self.released.iter().any(|record| self.owns(record, transfer))
     }
 
-    /// Release a page in the middle of a transfer.
-    pub(super) fn release_busy(&mut self, index: usize) -> Result<(), u32> {
-        self.released.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+    /// Release a page being read.
+    pub(super) fn release_reading(&mut self, index: usize) -> Result<(), u32> {
+        self.leave_to_transfer(index)?;
         let record = self.records.swap_remove(index);
         self.discard_paged_writes(record.id);
-        self.released.push(record);
         Ok(())
     }
 
+    /// Keep what the transfer of this record still owns after the record has gone.
+    fn leave_to_transfer(&mut self, index: usize) -> Result<(), u32> {
+        self.released.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        self.released.push(self.records[index]);
+        Ok(())
+    }
+
+    /// Free the slot of a transfer whose page has gone. Returns whether it has.
     fn finish_released(
         &mut self,
         transfer: PageTransfer,
         state: PagefileState,
-    ) -> Result<Option<u64>, u32> {
-        let released = self.released.iter();
-        let Some(index) = released
-            .enumerate()
-            .find(|(_, record)| record.state == state && self.owns(record, transfer))
-            .map(|(index, _)| index)
+    ) -> Result<bool, u32> {
+        let mut released = self.released.iter();
+        let Some(index) =
+            released.position(|record| record.state == state && self.owns(record, transfer))
         else {
-            return Ok(None);
+            return Ok(false);
         };
         self.files.release(transfer.slot)?;
         self.released.swap_remove(index);
-        Ok(Some(transfer.frame()))
+        Ok(true)
     }
 
     /// Give up the frame of the oldest written page. `publish` must take the frame or have no
@@ -262,8 +264,8 @@ impl PagefileStore {
     /// Success needs every kept byte to have been applied.
     pub fn finish_read(&mut self, transfer: PageTransfer, read: bool) -> Result<Option<u64>, u32> {
         let state = PagefileState::Reading(transfer.slot);
-        if let Some(frame) = self.finish_released(transfer, state)? {
-            return Ok(Some(frame));
+        if self.finish_released(transfer, state)? {
+            return Ok(Some(transfer.frame()));
         }
         let index = self.transfer_index(transfer, state)?;
         let mut writes = self.writes.iter_mut().filter(|write| write.record_id == transfer.record_id);
@@ -290,11 +292,12 @@ impl PagefileStore {
         Ok(None)
     }
 
-    /// Release the file copy of a page that is leaving the store or about to retire its frame.
+    /// Let go of the file copy of a page that is leaving the store or about to retire its frame.
     pub(super) fn release_file_copy(&mut self, index: usize) -> Result<(), u32> {
         match self.records[index].state {
             PagefileState::Available | PagefileState::Retiring { .. } => Ok(()),
-            PagefileState::Writing(_) | PagefileState::Reading(_) => Err(STATUS_PAGE_BUSY),
+            PagefileState::Writing(_) => self.leave_to_transfer(index),
+            PagefileState::Reading(_) => Err(STATUS_PAGE_BUSY),
             PagefileState::Standby(slot) | PagefileState::Paged(slot) => self.files.release(slot),
         }
     }

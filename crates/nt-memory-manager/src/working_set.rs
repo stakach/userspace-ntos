@@ -412,7 +412,7 @@ pub struct PagefileStore {
     stats: PagefileStoreStats,
     files: PagingFiles<u64>,
     writes: Vec<paged_out::PagedWrite>,
-    /// Pages released in the middle of a transfer, which still owns their frame and slot.
+    /// Pages that left during a transfer, which still owns their slot and, for a read, their frame.
     released: Vec<PagefileRecord>,
 }
 
@@ -654,7 +654,7 @@ impl PagefileStore {
         };
         match self.residency(owner, page) {
             Some(PageResidency::InMemory) => {}
-            Some(PageResidency::Busy) => return Err(STATUS_PAGE_BUSY),
+            Some(PageResidency::Reading) => return Err(STATUS_PAGE_BUSY),
             _ => return Err(STATUS_INVALID_PARAMETER),
         }
         let next_generation = self

@@ -43,7 +43,7 @@ fn the_oldest_page_is_written_then_its_frame_reused() {
     let mut store = store(&[(0x1000, 11), (0x2000, 12)]);
     let write = store.begin_write().unwrap().unwrap();
     assert_eq!((write.frame(), write.file()), (11, FILE));
-    assert_eq!(store.residency(OWNER, 0x1000), Some(PageResidency::Busy));
+    assert_eq!(store.residency(OWNER, 0x1000), Some(PageResidency::InMemory));
     assert_eq!(store.reuse_standby_with(|_| panic!("nothing is written yet")), Ok(false));
 
     store.finish_write(write, true).unwrap();
@@ -60,14 +60,25 @@ fn the_oldest_page_is_written_then_its_frame_reused() {
 }
 
 #[test]
-fn a_fault_waits_for_a_write_and_takes_back_a_written_page() {
-    let mut store = store(&[(0x1000, 11)]);
-    let write = store.begin_write().unwrap().unwrap();
-    assert!(store.page(OWNER, 0x1000).is_none());
-    assert_eq!(store.take_for(OWNER, LIFETIME, 0x1000), Err(STATUS_PAGE_BUSY));
-    store.finish_write(write, true).unwrap();
-    assert_eq!(store.take_for(OWNER, LIFETIME, 0x1000), Ok(Some(entry(0x1000, 11))));
-    assert_eq!(in_use(&store), 0, "the file copy is stale once the page can change");
+fn a_page_is_taken_back_while_it_is_written_or_once_it_is() {
+    for settled_first in [false, true] {
+        let mut store = store(&[(0x1000, 11)]);
+        let write = store.begin_write().unwrap().unwrap();
+        if settled_first {
+            store.finish_write(write, true).unwrap();
+        }
+        assert_eq!(store.page(OWNER, 0x1000), Some(entry(0x1000, 11)));
+        assert_eq!(store.take_for(OWNER, LIFETIME, 0x1000), Ok(Some(entry(0x1000, 11))));
+        if !settled_first {
+            assert_eq!(in_use(&store), 1, "the driver still writes to the slot");
+            // The page can be trimmed again before the first write settles.
+            store.restore(entry(0x1000, 11)).unwrap();
+            assert_eq!(store.finish_write(write, true), Ok(()));
+            assert_eq!(store.reuse_standby_with(|_| panic!("the new version is unwritten")), Ok(false));
+        }
+        assert_eq!(in_use(&store), 0, "the file copy is stale once the page can change");
+        assert_eq!(store.finish_write(write, true), Err(STATUS_INVALID_PARAMETER));
+    }
 }
 
 #[test]
@@ -240,19 +251,14 @@ fn a_page_can_be_released_while_it_is_written() {
     let mut store = store(&[(0x1000, 11)]);
     let write = store.begin_write().unwrap().unwrap();
     assert_eq!((write.page().owner, write.page().page), (OWNER, 0x1000));
-    // Freeing the memory neither waits nor fails, and the address can be used again.
-    assert_eq!(store.begin_retirement_for(OWNER, LIFETIME, 0x1000), Ok(None));
-    assert!(!store.contains(OWNER, 0x1000));
-    assert_eq!(store.first_for_owner(OWNER), None);
-    let plan = store.prepare_publish(entry(0x1000, 12)).unwrap();
-    store.commit_publish(plan).unwrap();
-    // The driver still uses the old frame and slot until its write settles.
-    assert!(store.is_released(write));
+    // The driver has its own copy of the bytes, so the frame can go at once.
+    let retirement = store.begin_retirement_for(OWNER, LIFETIME, 0x1000).unwrap().unwrap();
+    assert_eq!(retirement.page().backing, 11);
     assert_eq!(in_use(&store), 1);
-    assert_eq!(store.finish_write(write, true), Ok(Some(11)));
+    assert_eq!(store.finish_write(write, true), Ok(()));
     assert_eq!(in_use(&store), 0);
     assert_eq!(store.finish_write(write, true), Err(STATUS_INVALID_PARAMETER));
-    assert_eq!(store.page(OWNER, 0x1000), Some(entry(0x1000, 12)));
+    assert_eq!(store.residency(OWNER, 0x1000), Some(PageResidency::Retiring));
 }
 
 #[test]
@@ -265,6 +271,8 @@ fn a_page_can_be_released_while_it_is_read() {
         assert!(!store.is_released(read));
         assert_eq!(store.begin_retirement_for(OWNER, LIFETIME, 0x1000), Ok(None));
         assert!(store.is_released(read));
+        assert!(!store.contains(OWNER, 0x1000));
+        assert_eq!(store.first_for_owner(OWNER), None);
         assert_eq!(store.finish_read(read, read_ok), Ok(Some(21)));
         assert_eq!(in_use(&store), 0);
         assert!(!store.is_released(read));

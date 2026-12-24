@@ -78,9 +78,9 @@ impl PagefileStore {
             .checked_add(1)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         let gone = match self.records[index].state {
-            // The transfer returns the frame when it settles.
-            PagefileState::Writing(_) | PagefileState::Reading(_) => {
-                self.release_busy(index)?;
+            // The read returns the frame when it settles.
+            PagefileState::Reading(_) => {
+                self.release_reading(index)?;
                 true
             }
             // Only the file held it, so no frame is left to retire.
