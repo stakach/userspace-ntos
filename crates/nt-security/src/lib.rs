@@ -86,7 +86,7 @@ pub use key_creation::{prepare_key_creation_security, KeyCreationAudit, KeyHandl
 pub use native_acl_inheritance::{inherit_native_acl, NativeAclInheritance};
 pub use native_sd::{
     set_security_descriptor_bytes_ex,
-    public_default_security_descriptor,
+    public_default_security_descriptor, query_object_security, set_object_security,
     assign_registry_root_security, assign_object_directory_root_security, assign_security_directory_security,
     assign_dos_devices_directory_security, mounted_hive_root_security, KEY_GENERIC_MAPPING,
     assign_token_security, assign_token_security_with_parent, authorize_token_open, impersonation_token_descriptor,
