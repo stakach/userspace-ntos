@@ -4007,6 +4007,23 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertIn('"error": "search edit geometry changed"',
                       self.log.read_text())
 
+    def test_failed_search_surface_logs_its_own_error(self):
+        # #1003: a failed proof has no rectangle, which is not a moved edit.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "start-menu", "actions": [],
+                                          "wait_seconds": 0}]})
+        rect = (12, 678, 239, 708)
+        runner = InteractionRunner(
+            script, self.performed.append, self.captured.append, self.log, self.clock,
+            checks={"start-menu": lambda name: VisualProof(
+                True, image_name=name, image_sha256="exact-frame-sha", search_rect=rect)},
+            search_surface=lambda _before, _digest, after: VisualProof(
+                False, error="Start search panel changed or was covered",
+                image_name=after, image_sha256="exact-frame-sha"))
+        runner._search_edit_visible("after.ppm", ("before.ppm", "exact-frame-sha", rect))
+        self.assertIn('"error": "Start search panel changed or was covered"',
+                      self.log.read_text())
+
     def test_verified_click_settles_recorded_lag_and_busy_animation_before_click(self):
         # KVM 46210878658 produced these first seven observations in 3.24s.
         # Guest motion kept arriving after QMP's aim acknowledgement; then a

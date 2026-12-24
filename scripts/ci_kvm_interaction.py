@@ -816,7 +816,8 @@ class InteractionRunner:
             raise RuntimeError("search-edit proof has no pixel geometry")
         same_rect = expected_rect is None or proof.search_rect == expected_rect
         visible = proof.passed and same_rect
-        error = (proof.error if same_rect else "search edit geometry changed")
+        moved = proof.passed and not same_rect
+        error = "search edit geometry changed" if moved else proof.error
         self._record({"event": "target-visibility", "step": self.index + 1,
                       "target": "search-edit", "file": frame,
                       "passed": visible, "image_sha256": proof.image_sha256,

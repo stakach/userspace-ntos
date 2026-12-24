@@ -1201,9 +1201,10 @@ def _focus_neutral_left_edge_anchor_mask(width, height, old, new, rect):
     """Prove the lagging neutral arrow over the pinned left edge anchor.
 
     Both complete menu/edit locators already agree. Accept only the one
-    changed surface anchor under a newly measured arrow, with every other
-    sampled anchor and the rest of the visible panel unchanged, apart from a
-    caret blink or placeholder text that finished painting.
+    changed surface anchor under an arrow measured in one of the two frames:
+    it came to rest there, or it left. Every other sampled anchor and the rest
+    of the visible panel must be unchanged, apart from a caret blink or
+    placeholder text that finished painting.
     """
     anchor = (2, 650)
 
@@ -1217,31 +1218,39 @@ def _focus_neutral_left_edge_anchor_mask(width, height, old, new, rect):
             or not _start_menu_panel_visible(width, height, new)):
         return None
     new = _panel_change(width, old, new, rect)
+    if (_arrow_alone_covers(width, height, old, new, anchor, rect)
+            or _arrow_alone_covers(width, height, new, old, anchor, rect)):
+        return anchor
+    return None
+
+
+def _arrow_alone_covers(width, height, clear, covered, anchor, rect):
+    """Whether an arrow over `anchor` is the panel's only change from `clear`."""
     position, footprint, achromatic_pixels = locate_cursor(
-        width, height, old, new, anchor)
+        width, height, clear, covered, anchor)
     if (footprint != HOVER_ARROW_FOOTPRINT or position is None
             or achromatic_pixels < 30):
-        return None
+        return False
     x, y = position
     arrow_width, arrow_height = footprint
     if not (x <= anchor[0] < x + arrow_width
             and y <= anchor[1] < y + arrow_height):
-        return None
+        return False
     # The measured arrow's shadow is a few pixels wider than its white/black
     # body. All remaining panel pixels, including the edit, must be
     # unchanged. Neither changed menu content nor a covered click is eligible.
     left, top = max(0, x - 5), max(_PANEL_TOP, y - 5)
     right, bottom = x + arrow_width + 5, y + arrow_height + 5
     if bottom >= rect[1]:
-        return None
+        return False
     for row in range(_PANEL_TOP, rect[3]):
         for lo, hi in (((0, left), (right, _PANEL_WIDTH)) if top <= row < bottom
                        else ((0, _PANEL_WIDTH),)):
             lo_offset = (row * width + lo) * 3
             hi_offset = (row * width + hi) * 3
-            if old[lo_offset:hi_offset] != new[lo_offset:hi_offset]:
-                return None
-    return anchor
+            if clear[lo_offset:hi_offset] != covered[lo_offset:hi_offset]:
+                return False
+    return True
 
 
 def prove_same_start_search_surface(before, expected_before_sha256, image):
