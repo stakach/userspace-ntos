@@ -15,6 +15,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_hosted_runtime::paging_transfer::{PagingDirection, PagingOutcome, PagingTransferRow};
 use nt_io_manager::irp_request_flags::PagingTransfer;
+use nt_memory_manager::memory_balance::PagerWork;
 use nt_memory_manager::paging_file::{PagingFileGrowth, PagingFileSizes, PagingFileUsage};
 use nt_memory_manager::{MemoryLifetime, PageResidency, PageTransfer, ProcessIdentity};
 use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
@@ -41,6 +42,8 @@ struct Transfer {
 
 enum Purpose {
     Fault,
+    /// Repeat the instruction once memory is available or the pager can free no more.
+    Memory,
     /// Repeat the call, or return `status` if the page cannot be read.
     Retry { retry: nt_syscall_abi::SyscallRetryReply, status: u32 },
 }
@@ -119,6 +122,7 @@ static COMPLETED: AtomicBool = AtomicBool::new(false);
 static NEXT: AtomicU64 = AtomicU64::new(0);
 static EXECUTING_TID: AtomicU64 = AtomicU64::new(0);
 static EXECUTING_PI: AtomicU64 = AtomicU64::new(u64::MAX);
+static MEMORY_WAITS: AtomicU64 = AtomicU64::new(0);
 static FAILURES: AtomicU64 = AtomicU64::new(0);
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
 
@@ -308,11 +312,11 @@ unsafe fn enqueue(owner: Owner, pi: usize, process: ProcessIdentity, page: u64) 
 unsafe fn park(
     handler: &mut ExecNtHandler,
     pi: usize,
+    process: ProcessIdentity,
     page: u64,
     purpose: Purpose,
 ) -> Result<(), u32> {
     let _durable = allocator::enter_durable();
-    let process = page_process(handler, pi, page)?;
     reserve(core::ptr::addr_of_mut!(WAITERS))?;
     let (caller, park) = ParkedCaller::prepare(handler)?;
     enqueue(Owner::Caller(caller, purpose), pi, process, page);
@@ -374,7 +378,30 @@ pub(crate) unsafe fn submit_fault(
     if !is_away(pi, page) {
         return Ok(false);
     }
-    park(handler, pi, page, Purpose::Fault).map(|()| true)
+    let process = page_process(handler, pi, page)?;
+    park(handler, pi, process, page, Purpose::Fault).map(|()| true)
+}
+
+/// Park a fault while too little memory is left and the pager can still free some. `false` leaves
+/// the fault to the ordinary service.
+pub(crate) unsafe fn wait_for_memory(handler: &mut ExecNtHandler, pi: usize, page: u64) -> bool {
+    if !crate::low_memory::fault_must_wait() {
+        return false;
+    }
+    let Some(process) = handler.capture_process_identity(pi) else { return false };
+    if park(handler, pi, process, page, Purpose::Memory).is_err() {
+        return false;
+    }
+    // Log each time the total doubles.
+    let waits = MEMORY_WAITS.fetch_add(1, Ordering::Relaxed) + 1;
+    if waits.is_power_of_two() {
+        print_str(b"[low-memory] faults waited=");
+        print_u64(waits);
+        print_str(b" available=");
+        print_u64(crate::low_memory::available_bytes());
+        print_str(b"\n");
+    }
+    true
 }
 
 /// win32k touched `page` of its client. `None` when the page is not away; otherwise the page is
@@ -425,7 +452,9 @@ pub(crate) unsafe fn submit_syscall_retry(
 ) -> bool {
     let purpose = Purpose::Retry { retry, status };
     input.caller_thread == handler.current_tid
-        && park(handler, input.process_index, input.page, purpose).is_ok()
+        && page_process(handler, input.process_index, input.page)
+            .and_then(|process| park(handler, input.process_index, process, input.page, purpose))
+            .is_ok()
 }
 
 /// Write to a page that is away; the bytes go into its frame when it has been read.
@@ -487,6 +516,7 @@ unsafe fn drive_growth() {
             FileIrpStep::Uncertain => STATUS_IO_DEVICE_ERROR,
         };
         *slot = None;
+        crate::low_memory::note_write(status == 0);
         if status != 0 {
             print_str(b"[pagefile] growth failed status=0x");
             print_hex(status);
@@ -517,6 +547,15 @@ pub(crate) unsafe fn has_room() -> bool {
 /// Whether pages are on their way to a paging file.
 pub(crate) unsafe fn is_writing() -> bool {
     writes_in_progress() != 0 || store().modified_pages() != 0
+}
+
+pub(crate) unsafe fn pager_work() -> PagerWork {
+    PagerWork {
+        standby: store().has_standby(),
+        writing: writes_in_progress() != 0,
+        modified: store().modified_pages() != 0,
+        room: has_room(),
+    }
 }
 
 /// Return the frame of the oldest written page to the free frames.
@@ -666,6 +705,9 @@ unsafe fn advance_transfer(handler: &ExecNtHandler, transfer: &mut Transfer) -> 
             TransferPhase::Settled(outcome) => outcome,
             TransferPhase::Release(frame) => return release_frame(frame).is_ok(),
         };
+        if !is_read {
+            crate::low_memory::note_write(matches!(outcome, PagingOutcome::Done));
+        }
         let failure = match outcome {
             PagingOutcome::Done => None,
             PagingOutcome::Failed(status) => Some(status),
@@ -723,6 +765,9 @@ unsafe fn is_moving(waiter: &Waiter) -> bool {
 /// What a waiter learns once its page has stopped moving: nothing yet, the page can be used, or
 /// the failure that keeps it away.
 unsafe fn page_result(handler: &ExecNtHandler, waiter: &Waiter) -> Option<Result<(), u32>> {
+    if matches!(waiter.owner, Owner::Caller(_, Purpose::Memory)) {
+        return (!crate::low_memory::fault_must_wait()).then_some(Ok(()));
+    }
     if let Some(status) = waiter.failure {
         return Some(Err(status));
     }
@@ -744,7 +789,7 @@ unsafe fn answer(caller: &mut ParkedCaller, purpose: &Purpose, page: u64, result
         return;
     }
     let answer = match (purpose, result) {
-        (Purpose::Fault, Ok(())) => Answer::Fault,
+        (Purpose::Fault, Ok(())) | (Purpose::Memory, _) => Answer::Fault,
         (Purpose::Fault, Err(status)) => {
             // The thread faults again and gets the in-page error there.
             failed.push(FailedFault { faulter: Faulter::Thread(caller.caller()), page, status });

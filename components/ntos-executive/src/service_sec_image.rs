@@ -355,7 +355,6 @@ pub(crate) fn synchronous_file_retry_stats() -> (nt_io_manager::SynchronousFileR
     (stats, delivered, retired, failures)
 }
 
-pub(crate) const SEC_IMAGE_FAULT_CAP: u64 = 15000;
 const SEC_IMAGE_PREFETCH_STEADY_PAGES: u64 = 16;
 const SEC_IMAGE_PREFETCH_SOFT_PAGES: u64 = 8;
 const SEC_IMAGE_PREFETCH_LOW_PAGES: u64 = 1;
@@ -6669,13 +6668,6 @@ fn sec_image_page_shareable(
                 && sec_image_clean_writecopy_shareable(pe, rva, base)))
 }
 
-unsafe fn discard_unpublished_image_backing(source: u64, faults: &mut u64) {
-    if source != 0 {
-        recycle_mapped_cap(source);
-        *faults = faults.checked_sub(1).expect("unpublished image fill owns its scratch slot");
-    }
-}
-
 /// Make one committed SEC_IMAGE page resident through the same cache, COW, fill, and registration
 /// authorities used by a real user fault. `fault_observed` requests a remap when a retained private
 /// source frame proves the page was previously filled but the user mapping faulted again.
@@ -6689,7 +6681,6 @@ pub(crate) unsafe fn service_image_page_residency(
     scratch_base: u64,
     fault_access: nt_address_space::FaultAccess,
     fault_observed: bool,
-    filled_pages: &mut [u64; 512],
     faults: &mut u64,
 ) -> Result<(), u32> {
     let process = nt_handler.capture_process_identity(pi)
@@ -6741,12 +6732,6 @@ pub(crate) unsafe fn service_image_page_residency(
             scratch_base,
         )?;
         nt_handler.commit_process_commit_charge(prepared);
-        let filled_count = (*faults as usize).min(filled_pages.len());
-        for filled_page in filled_pages.iter_mut().take(filled_count) {
-            if *filled_page == page {
-                *filled_page = 0;
-            }
-        }
         return Ok(());
     }
 
@@ -6815,45 +6800,17 @@ pub(crate) unsafe fn service_image_page_residency(
     } else {
         crate::exec_handler::PreparedProcessCommitCharge::default()
     };
-    let (frame, private_alias, private_source_cap) = if cached != 0 {
+    let (frame, private_source_cap) = if cached != 0 {
         DLL_SHARED_HITS.fetch_add(1, Ordering::Relaxed);
-        (cached, 0, 0)
+        (cached, 0)
     } else {
-        if *faults >= SEC_IMAGE_FAULT_CAP {
-            return Err(nt_address_space::STATUS_COMMITMENT_LIMIT);
-        }
-        let scratch = scratch_base
-            .checked_add(
-                faults
-                    .checked_mul(0x1000)
-                    .ok_or(nt_address_space::STATUS_INSUFFICIENT_RESOURCES)?,
-            )
-            .ok_or(nt_address_space::STATUS_INSUFFICIENT_RESOURCES)?;
-        let (frame, frame_error) = alloc_frame_r();
-        if frame_error != 0 {
-            if frame != 0 {
-                let _ = cnode_delete_recycle_r(frame);
-            }
+        let frame = image_page_frame::fill(pe, rva, scratch_base)?;
+        if shareable && !dll_cache_put(page, frame) {
+            image_page_frame::discard(frame);
             return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
-        }
-        if page_map_r(frame, scratch, RW_NX, CAP_INIT_THREAD_VSPACE) != 0 {
-            let _ = cnode_delete_recycle_r(frame);
-            return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
-        }
-        let _ = fill_image_page(pe, rva, scratch);
-        if shareable {
-            if !dll_cache_put(page, frame) {
-                let _ = page_unmap_r(frame);
-                let _ = cnode_delete_recycle_r(frame);
-                return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
-            }
         }
         *faults += 1;
-        (
-            frame,
-            if shareable { 0 } else { scratch },
-            if shareable { 0 } else { frame },
-        )
+        (frame, if shareable { 0 } else { frame })
     };
 
     let (map_cap, copy_error) = copy_cap_r(frame);
@@ -6861,13 +6818,13 @@ pub(crate) unsafe fn service_image_page_residency(
         if map_cap != 0 {
             let _ = cnode_delete_recycle_r(map_cap);
         }
-        discard_unpublished_image_backing(private_source_cap, faults);
+        image_page_frame::discard(private_source_cap);
         return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
     }
     let map_error = page_map_r(map_cap, page, rights, pml4);
     if map_error != 0 {
         let _ = cnode_delete_recycle_r(map_cap);
-        discard_unpublished_image_backing(private_source_cap, faults);
+        image_page_frame::discard(private_source_cap);
         return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
     }
 
@@ -6886,26 +6843,18 @@ pub(crate) unsafe fn service_image_page_residency(
             lifetime,
             page,
             map_cap,
-            private_alias,
-            private_source_cap,
+            0,
+            0,
             private_source_cap,
             fault_plan.requires_private_backing(),
             if fault_plan.requires_private_backing() { private_source_cap } else { 0 },
         ) {
             let _ = page_unmap_r(map_cap);
             let _ = cnode_delete_recycle_r(map_cap);
-            discard_unpublished_image_backing(private_source_cap, faults);
+            image_page_frame::discard(private_source_cap);
             return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
         }
-        let filled_index = (*faults as usize).saturating_sub(1);
         nt_handler.commit_process_commit_charge(prepared);
-        if filled_index < filled_pages.len() {
-            filled_pages[filled_index] = if fault_plan.requires_private_backing() {
-                0
-            } else {
-                page
-            };
-        }
     }
     note_boot_progress(BootProgress::PageMappingPublished);
     Ok(())
@@ -6979,7 +6928,7 @@ pub(crate) unsafe fn service_legacy_image_page_residency(
     service_image_page_residency(
         handler, pi, page, base, pe, target.pml4, target.scratch_base,
         access, observation != nt_address_space::ImageFaultObservation::CopyAccess,
-        &mut *ctx.filled_pages, &mut *ctx.faults,
+        &mut *ctx.faults,
     )
 }
 

@@ -244,6 +244,7 @@ fn a_page_just_read_back_is_the_last_to_lose_its_frame() {
         .unwrap()
     {}
     assert_eq!(reused, [12, 21]);
+    assert!(!store.has_standby());
 }
 
 #[test]
