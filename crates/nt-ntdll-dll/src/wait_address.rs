@@ -2,6 +2,8 @@
 
 use core::ffi::c_void;
 
+use nt_ntdll::rtl::wait_address::AddressWait;
+
 use crate::process_lock::ADDRESS_WAITS;
 
 #[cfg(target_arch = "x86_64")]
@@ -82,6 +84,31 @@ pub extern "system" fn rtl_wake_address_single(address: *const c_void) {
 #[export_name = "RtlWakeAddressAll"]
 pub extern "system" fn rtl_wake_address_all(address: *const c_void) {
     ADDRESS_WAITS.wake_all(address.cast(), alert_thread);
+}
+
+/// This process's address waits, for the primitives built on them.
+pub(crate) struct Waits;
+
+impl AddressWait for Waits {
+    fn wait(&self, address: *const u8, expected: &[u8], timeout: *const i64) -> u32 {
+        // SAFETY: the callers wait on live values of `expected`'s size.
+        unsafe {
+            rtl_wait_on_address(
+                address.cast(),
+                expected.as_ptr().cast(),
+                expected.len(),
+                timeout,
+            )
+        }
+    }
+
+    fn wake_one(&self, address: *const u8) {
+        rtl_wake_address_single(address.cast());
+    }
+
+    fn wake_all(&self, address: *const u8) {
+        rtl_wake_address_all(address.cast());
+    }
 }
 
 #[used]

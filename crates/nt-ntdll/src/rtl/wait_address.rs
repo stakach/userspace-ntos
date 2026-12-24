@@ -10,6 +10,15 @@ use crate::{NtStatus, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 const STATUS_ALERTED: NtStatus = 0x0000_0101;
 const BUCKETS: usize = 256;
 
+/// `RtlWaitOnAddress` and `RtlWakeAddress*`, for primitives built on them.
+pub trait AddressWait {
+    /// Sleep while the bytes at `address` equal `expected`. May return early.
+    fn wait(&self, address: *const u8, expected: &[u8], timeout: *const i64) -> NtStatus;
+    /// `address` is only a key: it may already have been freed.
+    fn wake_one(&self, address: *const u8);
+    fn wake_all(&self, address: *const u8);
+}
+
 struct Waiter {
     address: usize,
     thread_id: u64,
@@ -181,7 +190,9 @@ impl<L: SectionLock> AddressWaitTable<L> {
 
         let status = native_wait(timeout);
         if bucket.lock().remove(entry) {
-            return status;
+            // Any alert ends the wait, as in Wine: this one was meant for an earlier wait or
+            // sent by the program itself.
+            return if status == STATUS_ALERTED { STATUS_SUCCESS } else { status };
         }
         // A wake chose this waiter, so it was woken whatever ended the native wait. Consume the
         // alert if it has arrived. One still on its way ends a later wait early, which callers
@@ -212,12 +223,13 @@ impl<L: SectionLock> AddressWaitTable<L> {
             return;
         }
         let bucket = self.bucket(address as usize);
-        let last = bucket.lock().sequence();
-        loop {
-            let chosen = bucket.lock().choose(address as usize, last);
-            if !chosen.is_some_and(&mut alert) {
-                return;
-            }
+        let (last, mut chosen) = {
+            let guard = bucket.lock();
+            let last = guard.sequence();
+            (last, guard.choose(address as usize, last))
+        };
+        while chosen.is_some_and(&mut alert) {
+            chosen = bucket.lock().choose(address as usize, last);
         }
     }
 }
@@ -225,6 +237,79 @@ impl<L: SectionLock> AddressWaitTable<L> {
 impl<L: SectionLock> Default for AddressWaitTable<L> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Address waits between host threads.
+#[cfg(test)]
+pub(crate) mod host {
+    extern crate std;
+
+    use super::*;
+    use crate::rtl::section_lock::host::HostLock;
+    use crate::sync::STATUS_TIMEOUT;
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use std::collections::HashSet;
+    use std::sync::{Condvar, LazyLock, Mutex};
+    use std::time::{Duration, Instant};
+
+    static TABLE: AddressWaitTable<HostLock> = AddressWaitTable::new();
+    /// The threads that `NtAlertThreadByThreadId` has alerted.
+    static ALERTS: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Default::default);
+    static ALERTED: Condvar = Condvar::new();
+
+    fn thread_id() -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        std::thread_local!(static ID: u64 = NEXT.fetch_add(1, Ordering::Relaxed));
+        ID.with(|id| *id)
+    }
+
+    fn wait_for_alert(timeout: *const i64) -> NtStatus {
+        // SAFETY: the callers pass null or a live relative timeout.
+        let deadline = unsafe { timeout.as_ref() }
+            .map(|timeout| Instant::now() + Duration::from_nanos(timeout.unsigned_abs() * 100));
+        let mut alerts = ALERTS.lock().unwrap();
+        while !alerts.remove(&thread_id()) {
+            alerts = match deadline.map(|deadline| deadline.checked_duration_since(Instant::now()))
+            {
+                None => ALERTED.wait(alerts).unwrap(),
+                Some(None) => return STATUS_TIMEOUT,
+                Some(Some(left)) => ALERTED.wait_timeout(alerts, left).unwrap().0,
+            };
+        }
+        super::STATUS_ALERTED
+    }
+
+    fn alert(thread_id: u64) -> NtStatus {
+        ALERTS.lock().unwrap().insert(thread_id);
+        ALERTED.notify_all();
+        STATUS_SUCCESS
+    }
+
+    pub(crate) struct HostWaits;
+
+    impl AddressWait for HostWaits {
+        fn wait(&self, address: *const u8, expected: &[u8], timeout: *const i64) -> NtStatus {
+            // SAFETY: tests wait on live values.
+            unsafe {
+                TABLE.wait(
+                    address,
+                    expected.as_ptr(),
+                    expected.len(),
+                    thread_id(),
+                    timeout,
+                    wait_for_alert,
+                )
+            }
+        }
+
+        fn wake_one(&self, address: *const u8) {
+            TABLE.wake_one(address, alert);
+        }
+
+        fn wake_all(&self, address: *const u8) {
+            TABLE.wake_all(address, alert);
+        }
     }
 }
 
@@ -452,11 +537,11 @@ mod tests {
     }
 
     #[test]
-    fn unrelated_native_alert_is_not_reported_as_address_wake() {
+    fn an_unrelated_native_alert_ends_the_wait_early() {
         let table = Table::new();
         let value = 0u8;
         let status = unsafe { table.wait(&value, &value, 1, 90, ptr::null(), |_| STATUS_ALERTED) };
-        assert_eq!(status, STATUS_ALERTED);
+        assert_eq!(status, STATUS_SUCCESS);
     }
 
     /// The waking thread may be descheduled between choosing a waiter and alerting it. The
