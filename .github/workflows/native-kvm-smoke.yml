@@ -330,6 +330,8 @@ jobs:
             if [ "$NTOS_IMAGE_PROFILE" = win32k-seh-probe ]; then
               # The fixture links to our actual ntdll and verifies its imports
               # against the pinned released win32u before any image staging.
+              # Both builds read the released binaries, so unpack those first.
+              bash rust-micro/scripts/fetch_libernt.sh
               bash scripts/build_ntdll_dll.sh
               bash tests/native/win32k_seh_probe/build.sh
             fi
