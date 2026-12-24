@@ -289,13 +289,11 @@ pub fn boundary_class(refusal: ReceiveBoundaryRefusal) -> StopClass {
     match refusal.check {
         ReceiveBoundaryCheck::PageRejected | ReceiveBoundaryCheck::PageFenced =>
             StopClass::Contain,
-        ReceiveBoundaryCheck::CallbackStorage
-        | ReceiveBoundaryCheck::Install
-        | ReceiveBoundaryCheck::Consume => StopClass::Retry,
-        ReceiveBoundaryCheck::Readiness
-            if refusal.cause == ReceiveBoundaryCause::Lane(LaneError::NoCapacity) =>
-            StopClass::Retry,
-        ReceiveBoundaryCheck::SettlementRejected
+        ReceiveBoundaryCheck::CallbackStorage => StopClass::Retry,
+        // Install and Consume compare fixed identities: another try gives the same answer.
+        ReceiveBoundaryCheck::Install
+        | ReceiveBoundaryCheck::Consume
+        | ReceiveBoundaryCheck::SettlementRejected
         | ReceiveBoundaryCheck::ParentMissing
         | ReceiveBoundaryCheck::ParentScope
         | ReceiveBoundaryCheck::ReceiveFrame

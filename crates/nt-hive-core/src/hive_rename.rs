@@ -3,7 +3,7 @@
 //! Children, values and open handles name a key by its cell, so only the cell's name changes.
 //! Contract: `references/wine/server/registry.c` `rename_key`.
 
-use super::{CellId, Hive, HiveId, HiveTransaction, MutableHiveSet, String, Vec};
+use super::{CellId, Hive, HiveId, HiveTransaction, MutableHiveSet, String, Vec, WriteStamp};
 use crate::{try_encode_log_record, HiveLogOp};
 use alloc::collections::TryReserveError;
 
@@ -31,14 +31,14 @@ pub struct OwnedPreparedRenameKey {
     key: CellId,
     parent: CellId,
     name: String,
-    sequence: u64,
+    stamp: WriteStamp,
     record: Vec<u8>,
     entered: bool,
 }
 
 impl OwnedPreparedRenameKey {
     pub fn record(&self) -> &[u8] { &self.record }
-    pub fn sequence(&self) -> u64 { self.sequence }
+    pub fn sequence(&self) -> u64 { self.stamp.sequence }
     pub fn hive_id(&self) -> HiveId { self.hive_id }
 
     /// # Safety
@@ -94,6 +94,7 @@ impl Hive {
         for (cell, name) in [(key, Some(name)), (parent, None)] {
             if self.is_volatile(cell) {
                 if let (Some(cell), Some(name)) = (self.key_mut(cell), name) { cell.name = name; }
+                self.touch(cell);
                 continue;
             }
             if let Some(cell) = self.key_mut(cell) {
@@ -152,16 +153,16 @@ impl MutableHiveSet {
         if hive.is_volatile(key) {
             return Err(RenameKeyError::KeyMustBeDurable);
         }
-        let sequence = hive.sequence.checked_add(1)
+        let stamp = hive.next_stamp()
             .ok_or(RenameKeyError::InsufficientResources)?;
-        let record = try_encode_log_record(&HiveLogOp::RenameKey { path, name }, sequence)
+        let record = try_encode_log_record(&HiveLogOp::RenameKey { path, name }, stamp)
             .map_err(|_| RenameKeyError::InsufficientResources)?;
         let name = owned_name(name)?;
         let owner = self.reserve_retained_owner()
             .ok_or(RenameKeyError::InsufficientResources)?;
         self.retained_value_owners.push((hive_id, owner));
         Ok(OwnedPreparedRenameKey {
-            hive_id, owner, key, parent, name, sequence, record, entered: false,
+            hive_id, owner, key, parent, name, stamp, record, entered: false,
         })
     }
 
@@ -198,16 +199,16 @@ impl MutableHiveSet {
             return Err((RenameKeyError::RetainedPublication, prepared));
         };
         if !prepared.entered
-            || prepared.sequence != durable_sequence
-            || hive.sequence.checked_add(1) != Some(prepared.sequence)
+            || prepared.stamp.sequence != durable_sequence
+            || hive.sequence.checked_add(1) != Some(prepared.stamp.sequence)
             || hive.is_volatile(prepared.key)
             || hive.rename_parent(prepared.key, &prepared.name) != Ok(prepared.parent)
         {
             return Err((RenameKeyError::RetainedPublication, prepared));
         }
-        let OwnedPreparedRenameKey { key, parent, name, sequence, .. } = prepared;
-        hive.sequence = sequence;
-        hive.publish_name(key, parent, name, sequence);
+        let OwnedPreparedRenameKey { key, parent, name, stamp, .. } = prepared;
+        hive.begin_stamped(stamp);
+        hive.publish_name(key, parent, name, stamp.sequence);
         self.retained_value_owners.remove(reservation);
         Ok(())
     }

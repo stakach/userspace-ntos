@@ -395,6 +395,19 @@ fn apply_system_hive_mutation(
                 .then_some(())
                 .ok_or(STATUS_INVALID_PARAMETER)
         }
+        HiveMutation::WriteTime { time } => {
+            transaction.set_write_time(*time);
+            Ok(())
+        }
+        HiveMutation::SetLastWriteTime { path, time } => {
+            let key = transaction
+                .open_key(&relative(&path)?)
+                .ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
+            transaction
+                .set_last_write_time(key, *time)
+                .then_some(())
+                .ok_or(STATUS_INVALID_PARAMETER)
+        }
         HiveMutation::PublishDeviceAction { .. } => Ok(()),
     }
 }
@@ -497,7 +510,10 @@ fn project_system_hive_mutations(
             | HiveMutation::RenameKey { path, .. }
             | HiveMutation::SetKeyClass { path, .. }
             | HiveMutation::SetKeySecurity { path, .. } => path,
-            HiveMutation::PublishDeviceAction { .. } => continue,
+            // The mirror has no key times.
+            HiveMutation::WriteTime { .. }
+            | HiveMutation::SetLastWriteTime { .. }
+            | HiveMutation::PublishDeviceAction { .. } => continue,
         };
         let Some((path, affects_enum)) = semantic_system_registry_path(path, current_control_set)?
         else {
@@ -553,7 +569,9 @@ fn project_system_hive_mutations(
                 let key = registry.open_key(&path).ok_or(STATUS_REGISTRY_CORRUPT)?;
                 if !registry.set_key_class(key, class_name.as_deref()) { return Err(STATUS_REGISTRY_CORRUPT); }
             }
-            HiveMutation::PublishDeviceAction { .. } => unreachable!(),
+            HiveMutation::WriteTime { .. }
+            | HiveMutation::SetLastWriteTime { .. }
+            | HiveMutation::PublishDeviceAction { .. } => unreachable!(),
         }
     }
     Ok(enum_changed)
@@ -615,6 +633,7 @@ struct HiveKeyInformationStats {
     value_count: u32,
     max_value_name_bytes: u32,
     max_value_data_bytes: u32,
+    last_write_time: u64,
 }
 
 fn hive_key_information_stats(hive: &Hive, key: CellId) -> Option<HiveKeyInformationStats> {
@@ -643,6 +662,7 @@ fn hive_key_information_stats(hive: &Hive, key: CellId) -> Option<HiveKeyInforma
         value_count: u32::try_from(value_count).ok()?,
         max_value_name_bytes,
         max_value_data_bytes,
+        last_write_time: hive.last_write_time(key)?,
     })
 }
 
@@ -653,6 +673,7 @@ fn push_hive_key_information_stats(out: &mut Vec<u8>, stats: HiveKeyInformationS
     push_u32(out, stats.value_count);
     push_u32(out, stats.max_value_name_bytes);
     push_u32(out, stats.max_value_data_bytes);
+    out.extend_from_slice(&stats.last_write_time.to_le_bytes());
 }
 
 fn encode_hive_key_information_record(
@@ -2199,7 +2220,7 @@ impl CmServer {
     fn encode_system_hive_mutation_log_record(
         mutation: &HiveMutation,
         current_control_set: &CurrentControlSet,
-        sequence: u64,
+        stamp: nt_hive_core::WriteStamp,
     ) -> Result<Vec<u8>, i32> {
         let path = match mutation {
             HiveMutation::CreateChild { parent, .. } => parent,
@@ -2209,8 +2230,10 @@ impl CmServer {
             | HiveMutation::DeleteKey { path }
             | HiveMutation::RenameKey { path, .. }
             | HiveMutation::SetKeyClass { path, .. }
+            | HiveMutation::SetLastWriteTime { path, .. }
             | HiveMutation::SetKeySecurity { path, .. } => path,
-            HiveMutation::PublishDeviceAction { .. } => return Err(STATUS_INVALID_PARAMETER),
+            HiveMutation::WriteTime { .. }
+            | HiveMutation::PublishDeviceAction { .. } => return Err(STATUS_INVALID_PARAMETER),
         };
         let relative =
             system_hive_relative_path(path, current_control_set).ok_or(STATUS_INVALID_PARAMETER)?;
@@ -2258,9 +2281,14 @@ impl CmServer {
                 path: &relative,
                 descriptor,
             },
-            HiveMutation::PublishDeviceAction { .. } => return Err(STATUS_INVALID_PARAMETER),
+            HiveMutation::SetLastWriteTime { time, .. } => HiveLogOp::SetLastWriteTime {
+                path: &relative,
+                time: *time,
+            },
+            HiveMutation::WriteTime { .. }
+            | HiveMutation::PublishDeviceAction { .. } => return Err(STATUS_INVALID_PARAMETER),
         };
-        nt_hive_core::try_encode_log_record(&operation, sequence).map_err(|error| match error {
+        nt_hive_core::try_encode_log_record(&operation, stamp).map_err(|error| match error {
             nt_hive_core::HiveEncodeError::OutOfMemory => STATUS_INSUFFICIENT_RESOURCES,
             nt_hive_core::HiveEncodeError::SizeOverflow => STATUS_INVALID_PARAMETER,
         })

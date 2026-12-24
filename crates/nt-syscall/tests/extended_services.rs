@@ -34,6 +34,7 @@ fn extended_services_route_at_the_numbers_ntdll_issues() {
         (NativeService::NtAreMappedFilesTheSame, 0x41d, 2),
         (NativeService::NtCompareTokens, 0x425, 3),
         (NativeService::NtQueryMultipleValueKey, 0x472, 6),
+        (NativeService::NtSetInformationKey, 0x495, 4),
         (NativeService::NtCreateSectionEx, 0x42e, 9),
         (NativeService::NtMapViewOfSectionEx, 0x451, 9),
         (NativeService::NtUnmapViewOfSectionEx, 0x4a9, 3),

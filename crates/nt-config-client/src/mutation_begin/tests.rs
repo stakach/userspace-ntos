@@ -1014,7 +1014,7 @@ fn revision_retry_must_replace_changed_semantic_journal_before_begin() {
     let fresh = [SystemHiveMutation::CreateKey {
         path: r"\Registry\Machine\System\ControlSet001\RevalidatedDevice",
     }];
-    let fresh_journal = encode_hive_mutation_journal(&fresh).unwrap();
+    let fresh_journal = encode_hive_mutation_journal(0, &fresh).unwrap();
     manager.retry_acknowledged_revision_with_mutations(&mut waiting, mount, 2, &fresh).unwrap();
     assert_eq!(waiting.identity.sequence, original.sequence + 2);
     assert_eq!(waiting.continuation(), Some(&2));
@@ -1036,11 +1036,13 @@ fn a_revision_retry_can_readdress_the_one_path_addressed_record() {
     const OLD: &str = r"\Registry\Machine\System\ControlSet001\Services\Old";
     const NEW: &str = r"\Registry\Machine\System\ControlSet001\Services\Renamed";
     let value = |path| SystemHiveMutation::SetValue { path, name: "V", value_type: 3, data: &[7, 8] };
-    let old = encode_hive_mutation_journal(&[value(OLD)]).unwrap();
-    let new = encode_hive_mutation_journal(&[value(NEW)]).unwrap();
+    let old = encode_hive_mutation_journal(0, &[value(OLD)]).unwrap();
+    let new = encode_hive_mutation_journal(0, &[value(NEW)]).unwrap();
     assert_eq!(readdress_journal(&old, NEW).unwrap(), new);
+    let timed = |path| encode_hive_mutation_journal(77, &[value(path)]).unwrap();
+    assert_eq!(readdress_journal(&timed(OLD), NEW).unwrap(), timed(NEW), "the time is kept");
     // Only a journal of exactly one path-addressed record can be readdressed.
-    let two = encode_hive_mutation_journal(&[value(OLD), value(OLD)]).unwrap();
+    let two = encode_hive_mutation_journal(0, &[value(OLD), value(OLD)]).unwrap();
     assert_eq!(readdress_journal(&two, NEW), Err(STATUS_INVALID_PARAMETER));
     assert_eq!(readdress_journal(&old[..old.len() - 1], NEW), Err(STATUS_INVALID_PARAMETER));
     assert_eq!(readdress_journal(&[], NEW), Err(STATUS_INVALID_PARAMETER));

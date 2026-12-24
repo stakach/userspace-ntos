@@ -46,6 +46,11 @@ fn selected_receive_does_not_consume_a_parked_child_below_an_active_page_holder(
         function(HOSTED, "pub(crate) unsafe fn take_waiting_boundary("),
         function(HOSTED, "fn selected(row: &HostedCall)"),
         function(HOSTED, "pub(crate) unsafe fn receive_child_pending()"),
+        function(HOSTED, "pub(crate) unsafe fn receive_child_pending_exact("),
+        function(HOSTED, "unsafe fn contain_lost_page("),
+        function(HOSTED, "pub(crate) unsafe fn let_receive_parent_wait("),
+        function(HOSTED, "pub(crate) unsafe fn release_hosted_reply("),
+        function(HOSTED, "pub(crate) unsafe fn retire_finished_root_reply("),
     ].join("\n");
     let fixture = format!("{}\n{CASES}", SUPPORT
         .replace("/* NATIVE_BOUNDARY */", &boundary)
@@ -79,15 +84,31 @@ static CLAIM_ACTIVE: AtomicBool = AtomicBool::new(false);
 static CLAIM_ROLLBACKS: AtomicUsize = AtomicUsize::new(0);
 static CLAIM_ROLLBACK_REFUSED: AtomicBool = AtomicBool::new(false);
 static CALLBACK_REFUSED: AtomicBool = AtomicBool::new(false);
+static PAGE_REJECTED: AtomicBool = AtomicBool::new(false);
+static PARENT_QUARANTINED: AtomicBool = AtomicBool::new(false);
+static REPLY_MAIN_SLOT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub fn print_str(_: &[u8]) {}
+pub fn print_u64(_: u64) {}
+/// The one child of this fixture always owned Reply 79905.
+pub trait ChildReply { fn reply(self) -> u64; fn admission_sequence(self) -> u64; }
+impl ChildReply for u64 {
+    fn reply(self) -> u64 { 79905 }
+    fn admission_sequence(self) -> u64 { self }
+}
+mod root_reply_park {
+    pub fn quarantine_current_hosted_reply() -> bool {
+        crate::REPLY_MAIN_SLOT.swap(0, super::Ordering::SeqCst) != 0
+    }
+}
 static INSTALL_REFUSED: AtomicBool = AtomicBool::new(false);
 static RESOURCES: Mutex<Option<nested::ReceiveResources>> = Mutex::new(None);
 static FENCED_RESOURCES: Mutex<Option<nested::ReceiveResources>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error { Admission, PageBusy(ReceivePageProgressKey), Retain }
+pub enum Error { Admission, PageBusy(ReceivePageProgressKey), Retain, Reply }
 impl Error {
     pub fn diagnostic_code(self) -> u64 {
-        match self { Error::Admission => 11, Error::PageBusy(_) => 12, Error::Retain => 8 }
+        match self { Error::Admission => 11, Error::PageBusy(_) => 12, Error::Retain => 8, Error::Reply => 9 }
     }
 }
 pub type SharedPageLeaseError = Error;
@@ -95,7 +116,7 @@ pub type SharedPageLeaseError = Error;
 pub enum LaneError { Busy }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct ReceivePageProgressKey { parent: u64, child: u64 }
+pub struct ReceivePageProgressKey { pub parent: u64, pub child: u64 }
 type ReceivePageBlocker = ReceivePageProgressKey;
 
 mod nt_user_host {
@@ -147,6 +168,9 @@ mod component_resume {
         if parent.dispatch != 93 || child != 77 {
             return Err(OuterBoundaryError::refused(Check::FrameIdentity, Cause::None));
         }
+        if crate::PAGE_REJECTED.load(Ordering::SeqCst) {
+            return Err(OuterBoundaryError::refused(Check::PageRejected, Cause::Page(Error::Retain)));
+        }
         if PAGE_HELD_BY_OTHER.load(Ordering::SeqCst) {
             return Err(OuterBoundaryError::PageBusy(crate::ReceivePageProgressKey {
                 parent: parent.identity(), child }));
@@ -170,6 +194,11 @@ mod nested {
     }
     pub struct Barrier { pub reply: u64, pub admission: u64 }
     impl Barrier { pub fn admission_key(&self) -> u64 { self.admission } }
+    pub fn quarantine_refused_receive_parent(parent: &Parent) -> Result<(), Error> {
+        if parent.dispatch != 93 { return Err(Error::Admission); }
+        crate::PARENT_QUARANTINED.store(true, Ordering::SeqCst);
+        Ok(())
+    }
     pub fn install_receive_resources(parent: &Parent, key: ReceivePageProgressKey,
         resources: ReceiveResources) -> Result<(), (Error, ReceiveResources)> {
         if INSTALL_REFUSED.load(Ordering::SeqCst) {
@@ -215,7 +244,34 @@ mod hosted {
         state: nt_user_host::receive_settlement_state::ReceiveSettlementState<()>,
         parent: Option<nested::Parent>, barrier: nested::Barrier,
     }
-    struct HostedCall { receive_settlement: Option<ReceiveSettlement>, completion: Option<Completion> }
+    struct Recycled(u64);
+    impl Recycled { fn reply(&self) -> u64 { self.0 } }
+    struct HostedCall {
+        receive_settlement: Option<ReceiveSettlement>, completion: Option<Completion>,
+        admission: u64, delivered: bool, released: bool, call: Option<()>,
+        recycled: Option<Recycled>, deferred_processor: Option<()>, deferred_timer: Option<()>,
+    }
+    fn row(receive: ReceiveSettlement, finished: bool, admission: u64) -> HostedCall {
+        HostedCall {
+            receive_settlement: Some(receive),
+            completion: finished.then_some(Completion::Acknowledged),
+            admission, delivered: true, released: false, call: (!finished).then_some(()),
+            recycled: Some(Recycled(if admission == 77 { 79905 } else { 1 })),
+            deferred_processor: None, deferred_timer: None,
+        }
+    }
+    pub fn released() -> bool { unsafe { (&*core::ptr::addr_of!(CALLS))[0].as_ref().unwrap().released } }
+    pub fn start_other_call() {
+        unsafe {
+            let row = (&mut *core::ptr::addr_of_mut!(CALLS))[0].as_mut().unwrap();
+            row.call = Some(());
+        }
+    }
+    pub fn quarantined() -> bool {
+        unsafe { (&*core::ptr::addr_of!(CALLS))[0].as_ref().is_some_and(|row|
+            row.receive_settlement.as_ref().is_some_and(|receive|
+                receive.state.is_quarantined() && receive.parent.is_some())) }
+    }
     static mut CALLS: Vec<Option<HostedCall>> = Vec::new();
     pub(crate) struct ReceiveSettlementBoundary {
         pub parent: Option<nested::Parent>, pub key: ReceivePageProgressKey,
@@ -230,16 +286,17 @@ mod hosted {
         CLAIM_ROLLBACK_REFUSED.store(false, Ordering::SeqCst);
         CALLBACK_REFUSED.store(false, Ordering::SeqCst);
         INSTALL_REFUSED.store(false, Ordering::SeqCst);
+        PAGE_REJECTED.store(false, Ordering::SeqCst);
+        PARENT_QUARANTINED.store(false, Ordering::SeqCst);
+        REPLY_MAIN_SLOT.store(0, Ordering::SeqCst);
         *RESOURCES.lock().unwrap() = None;
         *FENCED_RESOURCES.lock().unwrap() = None;
         unsafe {
-            *core::ptr::addr_of_mut!(CALLS) = vec![Some(HostedCall {
-                receive_settlement: Some(ReceiveSettlement {
+            *core::ptr::addr_of_mut!(CALLS) = vec![Some(row(ReceiveSettlement {
                     state: nt_user_host::receive_settlement_state::ReceiveSettlementState::new(),
                     parent: Some(nested::Parent { reply: 79905, dispatch: 93 }),
                     barrier: nested::Barrier { reply: 79905, admission: 77 },
-                }), completion: Some(Completion::Acknowledged),
-            })];
+                }, true, 77))];
         }
     }
     /// Add a finished child whose parent already waits for the page, before the selected one.
@@ -249,12 +306,10 @@ mod hosted {
             let receive = calls[0].as_mut().unwrap().receive_settlement.as_mut().unwrap();
             receive.state.selected_mut().unwrap().wait_for_page();
             if select_other {
-                calls.push(Some(HostedCall {
-                    receive_settlement: Some(ReceiveSettlement {
+                calls.push(Some(row(ReceiveSettlement {
                         state: nt_user_host::receive_settlement_state::ReceiveSettlementState::new(),
                         parent: None, barrier: nested::Barrier { reply: 1, admission: 1 },
-                    }), completion: None,
-                }));
+                    }, false, 1)));
             }
         }
     }
@@ -383,28 +438,67 @@ fn a_waiting_parents_real_refusal_is_reported() {
         Err(hosted::OuterBoundaryError::Refused(refusal)) if refusal.check == Check::Consume));
 }
 
+/// #727 7f: missing callback storage is refused before the page claim. It no longer ends the
+/// root: the parent waits outside the loop and restores once there is storage.
 #[test]
-fn callback_reservation_refusal_occurs_before_page_claim() {
+fn callback_reservation_refusal_lets_the_parent_wait_before_any_page_claim() {
     hosted::reset();
     CALLBACK_REFUSED.store(true, Ordering::SeqCst);
-    assert!(matches!(unsafe { hosted::take_outer_boundary() },
-        Err(hosted::OuterBoundaryError::Refused(refusal))
-            if refusal == refused(Check::CallbackStorage, Cause::None)));
-    assert!(hosted::retained());
+    REPLY_MAIN_SLOT.store(79905, Ordering::SeqCst);
+    assert!(unsafe { hosted::take_outer_boundary() }.unwrap().is_none());
+    assert!(hosted::waiting() && !unsafe { hosted::receive_child_pending() });
     assert!(!CLAIM_ACTIVE.load(Ordering::SeqCst));
     assert_eq!(CLAIM_ROLLBACKS.load(Ordering::SeqCst), 0);
+    assert_eq!(REPLY_MAIN_SLOT.load(Ordering::SeqCst), 0, "the finished Reply left the slot");
+    assert!(hosted::released(), "its row can recycle after the transfer");
+    CALLBACK_REFUSED.store(false, Ordering::SeqCst);
+    assert!(unsafe { hosted::take_waiting_boundary() }.unwrap().is_some());
+}
+
+/// #727 7f: a page that is lost for good quarantines the parent and the settlement, whether
+/// the child still owned the loop or its parent already waited. The loop goes on.
+#[test]
+fn a_lost_page_quarantines_the_parent_and_frees_the_loop() {
+    for waits in [false, true] {
+        hosted::reset();
+        if waits { hosted::add_waiting(false); }
+        PAGE_REJECTED.store(true, Ordering::SeqCst);
+        let taken = unsafe {
+            if waits { hosted::take_waiting_boundary() } else { hosted::take_outer_boundary() }
+        };
+        assert!(taken.unwrap().is_none(), "waits={waits}");
+        assert!(hosted::quarantined() && PARENT_QUARANTINED.load(Ordering::SeqCst));
+        assert!(!unsafe { hosted::receive_child_pending() });
+        assert_eq!(PARENT_TRANSFER_EFFECTS.load(Ordering::SeqCst), 0);
+        PAGE_REJECTED.store(false, Ordering::SeqCst);
+        assert!(unsafe { hosted::take_outer_boundary() }.unwrap().is_none());
+        assert!(unsafe { hosted::take_waiting_boundary() }.unwrap().is_none(), "never resumed");
+    }
+}
+
+/// #727 7f: an ordinary child's Reply is still in the root's slot when the page is busy. The
+/// page wait takes it out, or its first retry would refuse the slot and end the root.
+#[test]
+fn a_finished_reply_leaves_the_root_slot_and_a_live_one_stays() {
+    hosted::reset();
+    assert!(unsafe { hosted::retire_finished_root_reply() }, "an empty slot is ready");
+    REPLY_MAIN_SLOT.store(79905, Ordering::SeqCst);
+    assert!(unsafe { hosted::retire_finished_root_reply() });
+    assert_eq!(REPLY_MAIN_SLOT.load(Ordering::SeqCst), 0);
+    assert!(hosted::released() && hosted::retained(), "the child still owns the loop");
+    hosted::start_other_call();
+    REPLY_MAIN_SLOT.store(79905, Ordering::SeqCst);
+    assert!(!unsafe { hosted::retire_finished_root_reply() }, "an unanswered Call keeps its slot");
+    assert_eq!(REPLY_MAIN_SLOT.load(Ordering::SeqCst), 79905);
 }
 
 #[test]
-fn refused_install_and_refused_rollback_retain_the_exact_claim() {
+fn refused_install_and_refused_rollback_quarantine_the_exact_claim() {
     hosted::reset();
     INSTALL_REFUSED.store(true, Ordering::SeqCst);
     CLAIM_ROLLBACK_REFUSED.store(true, Ordering::SeqCst);
-    assert!(matches!(unsafe { hosted::take_outer_boundary() },
-        Err(hosted::OuterBoundaryError::Refused(refusal))
-            if refusal == refused(Check::PageFenced, Cause::Page(Error::Retain))),
-        "an uncertified rollback is named as a fenced page claim");
-    assert!(hosted::retained());
+    assert!(unsafe { hosted::take_outer_boundary() }.unwrap().is_none());
+    assert!(hosted::quarantined(), "an uncertified rollback loses the page for good");
     assert_eq!(PARENT_TRANSFER_EFFECTS.load(Ordering::SeqCst), 0);
     assert!(FENCED_RESOURCES.lock().unwrap().is_some(),
         "failed rollback must retain the move-only claim and callback storage");

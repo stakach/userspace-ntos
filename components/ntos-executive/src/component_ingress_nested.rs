@@ -1249,6 +1249,17 @@ pub(crate) unsafe fn quarantine_unclaimed_receive_parent(
     Ok(())
 }
 
+/// Quarantine a Receive parent whose shared page is lost (#727 7f). A failed claim rollback may
+/// already have quarantined it with the fenced claim; otherwise it must still be unclaimed.
+pub(crate) unsafe fn quarantine_refused_receive_parent(
+    handle: &ParkedParentHandle,
+) -> Result<(), Error> {
+    let fenced = (&*core::ptr::addr_of!(PARENTS)).get(handle.index).and_then(Option::as_ref)
+        .is_some_and(|parent| row_matches(handle, parent) && parent.receive_child
+            && parent.phase == ParentPhase::Quarantined);
+    if fenced { Ok(()) } else { quarantine_unclaimed_receive_parent(handle) }
+}
+
 /// Borrow the exact claim while the Parent still owns it. A page refusal or uncertain write
 /// leaves the move-only claim in that row for quarantine rather than dropping it on the stack.
 pub(crate) unsafe fn with_restored_receive_page_claim<T>(

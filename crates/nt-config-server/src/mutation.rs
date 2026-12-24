@@ -56,6 +56,14 @@ pub(crate) enum HiveMutation {
         path: String,
         descriptor: Vec<u8>,
     },
+    /// The system time of the mutations that follow.
+    WriteTime {
+        time: u64,
+    },
+    SetLastWriteTime {
+        path: String,
+        time: u64,
+    },
     PublishDeviceAction {
         kind: u16,
         instance_id: String,
@@ -343,6 +351,26 @@ pub(crate) fn decode_mutation_journal(bytes: &[u8]) -> Option<Vec<HiveMutation>>
                 HiveMutation::SetKeySecurity {
                     path,
                     descriptor: data.to_vec(),
+                }
+            }
+            hive_mutation_kind::WRITE_TIME
+                if header.flags == 0
+                    && header.value_type == 0
+                    && path.is_empty()
+                    && name.is_empty() =>
+            {
+                let time = u64::from_le_bytes(data.try_into().ok()?);
+                if time == 0 {
+                    return None;
+                }
+                HiveMutation::WriteTime { time }
+            }
+            hive_mutation_kind::SET_LAST_WRITE_TIME
+                if header.flags == 0 && header.value_type == 0 && name.is_empty() =>
+            {
+                HiveMutation::SetLastWriteTime {
+                    path,
+                    time: u64::from_le_bytes(data.try_into().ok()?),
                 }
             }
             hive_mutation_kind::PUBLISH_DEVICE_ACTION

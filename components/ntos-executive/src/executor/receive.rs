@@ -181,6 +181,9 @@ pub(super) unsafe fn page_busy_turn(
     blocker: crate::spawn_hosts::shared_ingress::owner::runtime::ReceivePageBlocker,
 ) -> Turn {
     use nt_user_host::receive_page_progress::ReceivePageProgressDecision as Decision;
+    // No event is being answered here. An ordinary child's own Reply is still in the slot, and
+    // both the holder receive and the retry need it empty (#727 7f).
+    let _ = crate::spawn_hosts::shared_ingress::owner::runtime::retire_finished_root_reply();
     let pass = crate::component_resume::progress_receive_page_holder(handler);
     let decision = match pass.as_ref() {
         Some(pass) => ingress.receive_page_progress.observe(blocker, pass.before, pass.after),

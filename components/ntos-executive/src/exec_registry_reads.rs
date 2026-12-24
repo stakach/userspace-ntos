@@ -24,6 +24,8 @@ impl ExecNtHandler {
             values: info.values,
             max_value_name_bytes: info.max_value_name,
             max_value_data_bytes: info.max_value_data,
+            // The CM runtime registry does not record key times.
+            last_write_time: 0,
         })
     }
     pub(crate) fn registry_key_class(
@@ -134,7 +136,9 @@ impl ExecNtHandler {
             .mutable_hives
             .hive(key.hive)
             .ok_or(STATUS_INVALID_HANDLE)?;
-        let mut stats = RegistryKeyStats::default();
+        let mut stats = RegistryKeyStats::written_at(
+            hive.last_write_time(key.key).ok_or(STATUS_INVALID_HANDLE)?,
+        );
         for index in 0..hive.subkey_count(key.key) {
             let name = hive
                 .subkey_name_by_index(key.key, index)
@@ -157,7 +161,9 @@ impl ExecNtHandler {
 
     fn base_key_stats_exact(&self, target: KeyRef) -> Result<RegistryKeyStats, u32> {
         let (hive, key) = self.base_hive(target).ok_or(STATUS_INVALID_HANDLE)?;
-        let mut stats = RegistryKeyStats::default();
+        let mut stats = RegistryKeyStats::written_at(
+            hive.last_write_time(key).ok_or(STATUS_INVALID_HANDLE)?,
+        );
         for index in 0..hive.subkey_count(key) {
             let (name, child) = hive
                 .subkey_by_index(key, index)
@@ -195,6 +201,7 @@ impl ExecNtHandler {
         let mut stats = RegistryKeyStats::default();
         if let Some(index) = overlay_key_idx(target) {
             let path = self.overlay.path(index).ok_or(STATUS_INVALID_HANDLE)?;
+            stats.last_write_time = self.overlay.last_write_time(index).unwrap_or(0);
             // A literal overlay root uses the old path-based enumeration. The native
             // virtual roots and all non-overlay authorities retain their existing behavior.
             if path != "\\" {
@@ -249,11 +256,7 @@ impl ExecNtHandler {
                 crate::config_manager_enumerate_leased_system_hive_subkey(key.lease, index as u32)
             } {
                 Ok(child) => {
-                    let stats = if include_stats {
-                        RegistryKeyStats::from_leased_subkey(&child)
-                    } else {
-                        RegistryKeyStats::default()
-                    };
+                    let stats = RegistryKeyStats::from_leased_subkey(&child);
                     Ok(Some(RegistrySubkeyEntry {
                         name: child.name,
                         class_name: child.class_name,
@@ -306,7 +309,7 @@ impl ExecNtHandler {
                     key: child,
                 })?
             } else {
-                RegistryKeyStats::default()
+                RegistryKeyStats::written_at(hive.last_write_time(child).unwrap_or(0))
             };
             return Ok(Some(RegistrySubkeyEntry {
                 name: name.into(),
@@ -321,7 +324,7 @@ impl ExecNtHandler {
             let stats = if include_stats {
                 self.base_key_stats_exact(hive_sel(target) | child)?
             } else {
-                RegistryKeyStats::default()
+                RegistryKeyStats::written_at(hive.last_write_time(child).unwrap_or(0))
             };
             return Ok(Some(RegistrySubkeyEntry {
                 name,
@@ -342,7 +345,7 @@ impl ExecNtHandler {
             let stats = if include_stats {
                 self.registry_key_stats(OVERLAY_KEY_TAG | child as u32)?
             } else {
-                RegistryKeyStats::default()
+                RegistryKeyStats::written_at(self.overlay.last_write_time(child).unwrap_or(0))
             };
             return Ok(Some(RegistrySubkeyEntry {
                 name: name.into(),
@@ -357,7 +360,7 @@ impl ExecNtHandler {
             let children = self.registry_mounted_hive_subkeys(&path);
             return children
                 .get(index)
-                .map(|name| self.registry_subkey_entry_for_name(&path, name.clone(), include_stats))
+                .map(|name| self.registry_subkey_entry_for_name(&path, name.clone()))
                 .transpose();
         }
         Err(STATUS_INVALID_HANDLE)

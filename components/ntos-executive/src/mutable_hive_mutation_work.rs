@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_hive_core::{CellId, CreateChildError, DeleteKeyEditError, DeleteValueEditError,
+    LastWriteTimeError,
     RegistryValueType, RenameKeyError, ResolvedHiveKey, SetKeySecurityError, SetValueError};
 use crate::mutable_hive_prepared_edit::{AnchoredRecord, PreparedEdit as Prepared};
 use nt_process::native_handle::NativeThreadProcessReference;
@@ -37,6 +38,7 @@ enum Pending {
     DeleteValue { key: CellId, name: String },
     DeleteKey { key: CellId },
     RenameKey { key: CellId, name: String },
+    LastWriteTime { key: CellId, time: u64 },
 }
 
 impl Pending {
@@ -45,6 +47,7 @@ impl Pending {
         match self {
             Self::Value { key, .. } | Self::Security { key, .. } | Self::DeleteValue { key, .. }
             | Self::DeleteKey { key } | Self::RenameKey { key, .. }
+            | Self::LastWriteTime { key, .. }
             | Self::Child { parent: key, .. } => *key,
         }
     }
@@ -215,6 +218,15 @@ pub(crate) fn rename_key_error(error: RenameKeyError) -> u32 {
     }
 }
 
+pub(crate) fn last_write_time_error(error: LastWriteTimeError) -> u32 {
+    match error {
+        LastWriteTimeError::NotFound => STATUS_KEY_DELETED,
+        LastWriteTimeError::KeyMustBeDurable => 0xC000_0181,
+        LastWriteTimeError::InsufficientResources => 0xC000_009A,
+        LastWriteTimeError::RetainedPublication => 0xC000_00A3,
+    }
+}
+
 fn security_error(error: SetKeySecurityError) -> u32 {
     match error {
         SetKeySecurityError::KeyNotFound => STATUS_INVALID_HANDLE,
@@ -274,12 +286,20 @@ pub(crate) unsafe fn submit_hosted_rename_key(
     submit_hosted_existing_edit(handler, key_ref, key, ExistingEdit::RenameKey { name })
 }
 
+/// `NtSetInformationKey`: the key keeps its old time until its exact record is anchored.
+pub(crate) unsafe fn submit_hosted_last_write_time(
+    handler: &mut ExecNtHandler, key_ref: KeyRef, key: ResolvedHiveKey, time: u64,
+) -> Result<(), u32> {
+    submit_hosted_existing_edit(handler, key_ref, key, ExistingEdit::LastWriteTime { time })
+}
+
 enum ExistingEdit {
     SetValue { name: String, value_type: RegistryValueType, data: Vec<u8> },
     SetSecurity { information: u32, modification: Vec<u8> },
     DeleteValue { name: String },
     DeleteKey,
     RenameKey { name: String },
+    LastWriteTime { time: u64 },
 }
 
 /// The queued edit of an existing Key and the log its record is anchored for.
@@ -297,6 +317,7 @@ fn pending_existing_edit(handler: &ExecNtHandler, key: ResolvedHiveKey, edit: Ex
         ExistingEdit::DeleteValue { name } => Pending::DeleteValue { key: key.key, name },
         ExistingEdit::DeleteKey => Pending::DeleteKey { key: key.key },
         ExistingEdit::RenameKey { name } => Pending::RenameKey { key: key.key, name },
+        ExistingEdit::LastWriteTime { time } => Pending::LastWriteTime { key: key.key, time },
     };
     let mut log_path = handler.mutable_hive_checkpoint_path_owned(key.hive)
         .ok_or(STATUS_INVALID_HANDLE)?;
@@ -757,7 +778,8 @@ unsafe fn advance(
                     Pending::RenameKey { key, .. } => handler.mutable_hives
                         .key_name(ResolvedHiveKey { hive: work.hive, key: *key })
                         .map(|old| Reported::KeyRenamed(*key, old)),
-                    Pending::Child { .. } => None,
+                    // A time is not a change that a registry notification reports.
+                    Pending::Child { .. } | Pending::LastWriteTime { .. } => None,
                 };
                 // A key deleted since has no path, and no cell for the edit to match either.
                 let path = handler.mutable_key_relative_path(
@@ -801,6 +823,9 @@ unsafe fn advance(
                     Pending::RenameKey { key, name } =>
                         handler.mutable_hives.prepare_owned_rename_key(work.hive, key, &path, &name)
                             .map(Prepared::RenameKey).map_err(rename_key_error),
+                    Pending::LastWriteTime { key, time } =>
+                        handler.mutable_hives.prepare_owned_last_write_time(work.hive, key, &path, time)
+                            .map(Prepared::LastWriteTime).map_err(last_write_time_error),
                 };
                 match prepared {
                     Ok(prepared) => { work.prepared = Some(prepared); work.phase = Phase::Begin; }

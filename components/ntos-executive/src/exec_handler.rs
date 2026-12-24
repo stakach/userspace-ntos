@@ -308,6 +308,8 @@ pub(crate) mod registry_durability;
 mod registry_value_mutation;
 #[path = "exec_registry_rename.rs"]
 mod registry_rename;
+#[path = "exec_registry_set_information.rs"]
+mod exec_registry_set_information;
 #[path = "exec_registry_set_value.rs"]
 mod registry_set_value;
 #[path = "exec_registry_reads.rs"]
@@ -2261,12 +2263,15 @@ pub(crate) struct RegistryKeyStats {
     values: u32,
     max_value_name_bytes: u32,
     max_value_data_bytes: u32,
+    /// 0 when the key's authority does not know it.
+    pub(crate) last_write_time: u64,
 }
 
 pub(crate) struct RegistrySubkeyEntry {
     pub(crate) name: alloc::string::String,
     pub(crate) class_name: Option<alloc::string::String>,
-    stats: RegistryKeyStats,
+    /// Only the last-write time, unless the census was asked for.
+    pub(crate) stats: RegistryKeyStats,
 }
 
 unsafe fn registered_frame_basic_information(
@@ -2606,6 +2611,11 @@ unsafe fn allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
 }
 
 impl RegistryKeyStats {
+    /// A key written at `last_write_time` whose contents have not been counted.
+    fn written_at(last_write_time: u64) -> Self {
+        Self { last_write_time, ..Self::default() }
+    }
+
     pub(crate) fn from_runtime_key(information: nt_config_abi::CmRuntimeKeyInfo) -> Self {
         Self {
             subkeys: information.subkeys,
@@ -2614,6 +2624,8 @@ impl RegistryKeyStats {
             values: information.values,
             max_value_name_bytes: information.max_value_name,
             max_value_data_bytes: information.max_value_data,
+            // The CM runtime registry does not record key times.
+            last_write_time: 0,
         }
     }
     pub(crate) fn from_leased_key(
@@ -2626,6 +2638,7 @@ impl RegistryKeyStats {
             values: information.value_count,
             max_value_name_bytes: information.max_value_name_bytes,
             max_value_data_bytes: information.max_value_data_bytes,
+            last_write_time: information.last_write_time,
         }
     }
 
@@ -2637,6 +2650,7 @@ impl RegistryKeyStats {
             values: subkey.value_count,
             max_value_name_bytes: subkey.max_value_name_bytes,
             max_value_data_bytes: subkey.max_value_data_bytes,
+            last_write_time: subkey.last_write_time,
         }
     }
 
@@ -2833,6 +2847,7 @@ pub(crate) fn build_registry_key_query_info(
             let header = 0x10usize;
             let mut info = alloc::vec::Vec::with_capacity(header + leaf_bytes);
             info.resize(header, 0);
+            info[..8].copy_from_slice(&stats.last_write_time.to_le_bytes());
             info[0x0c..0x10].copy_from_slice(&(leaf_bytes as u32).to_le_bytes());
             append_utf16le(&mut info, leaf);
             Ok((info, header))
@@ -2852,6 +2867,7 @@ pub(crate) fn build_registry_key_query_info(
             } else {
                 class_start as u32
             };
+            info[..8].copy_from_slice(&stats.last_write_time.to_le_bytes());
             info[0x0c..0x10].copy_from_slice(&class_offset.to_le_bytes());
             info[0x10..0x14].copy_from_slice(&(class_bytes as u32).to_le_bytes());
             info[0x14..0x18].copy_from_slice(&(leaf_bytes as u32).to_le_bytes());
@@ -2872,6 +2888,7 @@ pub(crate) fn build_registry_key_query_info(
             } else {
                 header as u32
             };
+            info[..8].copy_from_slice(&stats.last_write_time.to_le_bytes());
             info[0x0c..0x10].copy_from_slice(&class_offset.to_le_bytes());
             info[0x10..0x14].copy_from_slice(&(class_bytes as u32).to_le_bytes());
             info[0x14..0x18].copy_from_slice(&stats.subkeys.to_le_bytes());
@@ -2900,6 +2917,7 @@ pub(crate) fn build_registry_key_query_info(
             let header = 0x28usize;
             let mut info = alloc::vec::Vec::new();
             info.resize(header, 0);
+            info[..8].copy_from_slice(&stats.last_write_time.to_le_bytes());
             info[0x0c..0x10].copy_from_slice(&stats.subkeys.to_le_bytes());
             info[0x10..0x14].copy_from_slice(&stats.max_subkey_name_bytes.to_le_bytes());
             info[0x14..0x18].copy_from_slice(&stats.values.to_le_bytes());
@@ -4257,7 +4275,7 @@ impl ExecNtHandler {
                 RegfHive::new(core::slice::from_raw_parts(SWHIVEBUF_VADDR as *const u8, n))
             }
         };
-        let mut mutable_hives = nt_hive_core::MutableHiveSet::new();
+        let mut mutable_hives = nt_hive_core::MutableHiveSet::with_clock(nt_system_time_100ns);
         let owned_boot_system_image = take_boot_system_hive_image()
             .expect("live hosted-process service requires the composed boot SYSTEM image");
         let directory_protection_mode = directory_security::capture_boot_protection_mode(&owned_boot_system_image)
@@ -4606,7 +4624,7 @@ impl ExecNtHandler {
         write_field!(token_store, token_store);
         write_field!(job_token_policies, nt_security::JobTokenPolicyStore::new());
         write_field!(anonymous_logon_tokens, anonymous_logon_tokens);
-        write_field!(overlay, nt_hive_core::RegistryOverlay::with_capacity(64));
+        write_field!(overlay, nt_hive_core::RegistryOverlay::with_capacity(64).stamped_by(nt_system_time_100ns));
         write_field!(writable_fs_dirty, false);
         write_field!(writable_fs_commit_required, false);
         write_field!(
@@ -8201,7 +8219,9 @@ impl ExecNtHandler {
             if lease.is_none() && overlay_index.is_none() {
                 return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }
-            let mut stats = RegistryKeyStats::default();
+            let mut stats = RegistryKeyStats::written_at(
+                overlay_index.and_then(|index| self.overlay.last_write_time(index)).unwrap_or(0),
+            );
             let overlay_path = nt_hive_core::canon_path(path);
             let mut base_subkeys = alloc::vec::Vec::new();
             let mut base_values = alloc::vec::Vec::new();
@@ -8210,6 +8230,7 @@ impl ExecNtHandler {
                     crate::config_manager_query_leased_system_hive_key_information(lease)
                 }
                 .map_err(|status| status as u32)?;
+                stats.last_write_time = stats.last_write_time.max(information.last_write_time);
                 base_subkeys
                     .try_reserve_exact(information.subkey_count as usize)
                     .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
@@ -8324,7 +8345,8 @@ impl ExecNtHandler {
         let Some(hive) = self.mutable_hives.hive(key.hive) else {
             return Ok(RegistryKeyStats::default());
         };
-        let mut stats = RegistryKeyStats::default();
+        let mut stats =
+            RegistryKeyStats::written_at(hive.last_write_time(key.key).unwrap_or(0));
         for index in 0..hive.subkey_count(key.key) {
             let Some(name) = hive.subkey_name_by_index(key.key, index) else {
                 continue;
@@ -8353,16 +8375,11 @@ impl ExecNtHandler {
         &self,
         parent_path: &str,
         name: alloc::string::String,
-        include_stats: bool,
     ) -> Result<RegistrySubkeyEntry, u32> {
         let child_path = Self::registry_child_path(parent_path, &name);
         Ok(RegistrySubkeyEntry {
             class_name: self.registry_key_class_by_path(&child_path)?,
-            stats: if include_stats {
-                self.registry_key_stats_by_path(&child_path)?
-            } else {
-                RegistryKeyStats::default()
-            },
+            stats: self.registry_key_stats_by_path(&child_path)?,
             name,
         })
     }
@@ -34387,6 +34404,7 @@ impl ExecNtHandler {
             NativeService::NtUnloadDriver => unsafe { self.nt_unload_driver(args[0]) },
             NativeService::NtDeleteKey => unsafe { self.nt_delete_key_admitted(args) },
             NativeService::NtRenameKey => unsafe { self.nt_rename_key(args) },
+            NativeService::NtSetInformationKey => unsafe { self.nt_set_information_key(args) },
             NativeService::NtDeleteValueKey => unsafe { self.nt_delete_value_key_admitted(args) },
             // NtEnumerateValueKey(KeyHandle[0], Index[1], InfoClass[2], KeyValueInfo[3], Length[4],
             // *ResultLength[5]). Enumerate the value at Index from the real hive + copy the
@@ -34564,11 +34582,10 @@ impl ExecNtHandler {
                 // Everything below is a synchronous caller-copy encoder and must not survive this
                 // dispatch.
                 let _transient = allocator::enter_transient();
-                let stats = (info_class == 2).then_some(entry.stats).unwrap_or_default();
                 let (information, minimum_length) = match build_registry_key_query_info(
                     info_class,
                     &entry.name,
-                    stats,
+                    entry.stats,
                     entry.class_name.as_deref(),
                 ) {
                     Ok(information) => information,

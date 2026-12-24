@@ -65,6 +65,8 @@ pub(crate) enum ReceiveOutcome {
 pub(crate) enum PageBusyRetry {
     PageBusy(runtime::ReceivePageBlocker),
     OuterBoundary(runtime::ReceiveSettlementBoundary),
+    /// The child no longer owns the loop: its parent waits for the page or is quarantined.
+    Contained,
     /// The child, parent and Reply stay retained; the stop names why.
     Retained(PageBoundaryStop),
 }
@@ -139,6 +141,7 @@ pub(crate) unsafe fn retry_page_busy_boundary(
             print_str(b"[receive-page-busy-retry] refusal=deferred-holder-fence\n");
             PageBusyRetry::PageBusy(blocker)
         }
+        Ok(None) if !runtime::receive_child_pending() => PageBusyRetry::Contained,
         Ok(None) => {
             trace_page_busy_retry_refusal(PageBoundaryStop::NoBoundary);
             PageBusyRetry::Retained(PageBoundaryStop::NoBoundary)

@@ -263,7 +263,7 @@ impl<P: HiveIoProvider> HiveManager<P> {
             return Err(HiveIoError::Io);
         }
         let seq = self.next_log_sequence;
-        let rec = encode_log_record(&op, seq);
+        let rec = encode_log_record(&op, hive.stamp_at(seq));
         self.provider.append_log_record(&rec)?;
         if self.flush_mode == FlushMode::Strict {
             self.provider.flush_log()?;
@@ -292,7 +292,7 @@ impl<P: HiveIoProvider> HiveManager<P> {
             return Err(HiveIoError::Io);
         }
         let seq = self.next_log_sequence;
-        let rec = encode_log_record(&op, seq);
+        let rec = encode_log_record(&op, hive.stamp_at(seq));
         self.provider.append_log_record(&rec)?;
         if self.flush_mode == FlushMode::Strict {
             self.provider.flush_log()?;
