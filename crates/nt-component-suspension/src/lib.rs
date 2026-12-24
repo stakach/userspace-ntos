@@ -183,7 +183,7 @@ mod deferred_reply;
 pub use deferred_reply::{DeferralCapacity, DeferredReplies};
 mod parked_dispatch;
 pub use parked_dispatch::{
-    kept_dispatch_turn, parked_dispatch_receive, settle_unfinished,
+    kept_dispatch_turn, may_yield_at_root, parked_dispatch_receive, settle_unfinished,
     settle_unfinished_with_root_retry, KeptDispatchTurn,
     ParkedDispatch, ParkedDispatchReceive, UnfinishedSettle,
 };

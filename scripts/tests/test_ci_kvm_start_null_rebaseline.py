@@ -45,9 +45,25 @@ def fresh_neutral_after_repaint(root, frames):
     return frame
 
 
+def second_repaint(root, frames, *, pointer):
+    """The settled console after one more window was drawn, with or without the Start arrow."""
+    width, height, old = read_ppm(frames["aim5" if pointer else "neutral"])
+    new = bytearray(read_ppm(frames["aim5"])[2])
+    for y in range(739, 767):
+        for x in range(20, 48):
+            offset = (y * width + x) * 3
+            new[offset:offset + 3] = old[offset:offset + 3]
+    for y in range(500, 700):
+        start = (y * width + 300) * 3
+        new[start:start + 400 * 3] = bytes(400 * 3)
+    frame = root / f"second-{'aim' if pointer else 'neutral'}.ppm"
+    frame.write_bytes(f"P6\n{width} {height}\n255\n".encode() + new)
+    return frame
+
+
 class StartNullRebaselineTests(unittest.TestCase):
     def replay(self, root, *, fresh=False, foreign=False, stale=False,
-               unstable=False, expire=False,
+               unstable=False, expire=False, repaint_again=False,
                clock_scale=1.0):
         target = (28, 743)
         script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
@@ -56,6 +72,8 @@ class StartNullRebaselineTests(unittest.TestCase):
                                    "wait_seconds": 60}]})
         frames = recorded_frames(root)
         fresh_frame = fresh_neutral_after_repaint(root, frames)
+        second_neutral = second_repaint(root, frames, pointer=False)
+        second_aim = second_repaint(root, frames, pointer=True)
         clock = [0.0]
         inputs = []
         captures = []
@@ -66,7 +84,11 @@ class StartNullRebaselineTests(unittest.TestCase):
 
         def capture(name):
             captures.append(name)
-            if name.endswith("-rebaseline-1-neutral.ppm"):
+            if repaint_again and "-rebaseline-2-" in name:
+                source = second_neutral if name.endswith("-neutral.ppm") else second_aim
+            elif repaint_again and "-rebaseline-1-aim-" in name:
+                source = second_aim
+            elif name.endswith("-rebaseline-1-neutral.ppm"):
                 source = fresh_frame if fresh else frames["neutral"]
                 if expire:
                     clock[0] += 31
@@ -131,6 +153,21 @@ class StartNullRebaselineTests(unittest.TestCase):
                     "-rebaseline-1-aim-" in entry["file"]]
             self.assertEqual(len(aims), 2)
             self.assertTrue(all(entry["position"] == [28, 743] for entry in aims))
+
+    def test_a_second_repaint_reacquires_neutral_again(self):
+        """KVM 51582434192: the console was drawn just after the first fresh neutral."""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner, step, target, _frames, inputs, captures, _clock = self.replay(
+                root, repaint_again=True)
+            self.assertTrue(runner._verified_click(step, target))
+            self.assertIn("-rebaseline-2-neutral.ppm", " ".join(captures))
+            self.assertNotIn("-rebaseline-3-", " ".join(captures))
+            self.assertEqual(sum(event["type"] == "btn" for event in inputs), 2)
+            entries = [json.loads(line) for line in
+                       (root / "interaction.jsonl").read_text().splitlines()]
+            self.assertEqual(len({entry["stable_frame_sha256"] for entry in entries
+                                  if entry["event"] == "cursor-rebaseline"}), 2)
 
     def test_foreign_or_stale_null_receipts_cannot_trigger_rebaseline_or_button(self):
         for variant in ("foreign", "stale"):
