@@ -223,6 +223,11 @@ pub struct NodeLinks {
     pub blink: u64,
 }
 
+/// The address and value of each word changed by appending a new circular list node.
+pub fn circular_append_writes(_head: u64, _previous: u64, _node: u64) -> [(u64, u64); 4] {
+    [(0, 0); 4]
+}
+
 /// ★ The **pure** circular doubly-linked-list threading primitive — the single source of truth for
 /// how a Windows `LIST_ENTRY` chain is closed. Given the head node's VA and the ordered list of
 /// member-node VAs, it returns the head's `(flink, blink)` plus each member's `(flink, blink)` such
