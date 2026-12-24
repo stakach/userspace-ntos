@@ -13,6 +13,8 @@ pub use deferred_work::{
 };
 mod rearm_request;
 pub use rearm_request::{DeferredRearm, RearmRequest};
+mod profile_interval;
+pub use profile_interval::ProfileIntervals;
 mod phase_clock;
 pub use phase_clock::PhaseClock;
 mod rearm_checkpoint;

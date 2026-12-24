@@ -39,12 +39,12 @@ use nt_lpc_abi::{
     LpcCompleteConnectRequest, LpcConnectPortRequest, LpcConnectionRequestMetadata,
     LpcCreatePortRequest, LpcDataMessageMetadata, LpcKernelAcceptConnectRequest,
     LpcKernelConnectNamedRequest, LpcMessageRequest, LpcQueryHandleRequest, LpcQueryHandleResponse,
-    LpcQueryRequestRequest, LpcQueryRequestResponse, LpcReceiveRequest, LpcReply,
-    LpcRequestIdentityRequest, LPC_ACCEPT_RESPONSE_INFO, LPC_QUERY_HANDLE_NAME_MAX_UNITS,
+    LpcQueryRequestDataRequest, LpcQueryRequestRequest, LpcQueryRequestResponse, LpcReceiveRequest,
+    LpcReply, LpcRequestIdentityRequest, LPC_ACCEPT_RESPONSE_INFO, LPC_QUERY_HANDLE_NAME_MAX_UNITS,
 };
 use nt_port_core::{
     ClientId, ConnectOutcome, ConnectionSecurity, MessageAttrs, MessageIdentity, PortApi, PortCore,
-    PortHandleEndpoint, PortLimits, ReceiveOutcome,
+    PortHandleEndpoint, PortLimits, ReceiveOutcome, RequestData,
 };
 use nt_status::NtStatus;
 
@@ -62,6 +62,21 @@ impl Default for Server {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// The client buffers a request offers through its data information.
+fn request_attrs(message: &[u8]) -> Result<MessageAttrs, NtStatus> {
+    let offered =
+        nt_lpc_abi::request_data::request_data(message).map_err(|_| NtStatus::INVALID_PARAMETER)?;
+    let mut request_data = Vec::new();
+    request_data
+        .try_reserve_exact(offered.len())
+        .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+    request_data.extend(offered.map(|(address, length)| RequestData { address, length }));
+    Ok(MessageAttrs {
+        request_data,
+        ..Default::default()
+    })
 }
 
 impl Server {
@@ -172,6 +187,7 @@ impl Server {
             opcode::LPC_OP_REQUEST_PORT => self.op_request_port(in_buf),
             opcode::LPC_OP_QUERY_HANDLE => self.op_query_handle(in_buf, out_buf),
             opcode::LPC_OP_QUERY_REQUEST => self.op_query_request(in_buf, out_buf),
+            opcode::LPC_OP_QUERY_REQUEST_DATA => self.op_query_request_data(in_buf),
             opcode::LPC_OP_RECEIVE_REPLY => self.op_receive_reply(in_buf, out_buf),
             opcode::LPC_OP_CANCEL_REQUEST => self.op_cancel_request(in_buf),
             opcode::LPC_OP_RETAIN_CONNECTION_PORT => self.op_retain_connection_port(in_buf),
@@ -510,8 +526,9 @@ impl Server {
             message_id: self.allocate_message_id(),
         };
         let msg = message_with_request_identity(msg, identity)?;
+        let attrs = request_attrs(&msg)?;
         self.core
-            .send_request_message(req.port_handle, &msg, MessageAttrs::default(), identity)?;
+            .send_request_message(req.port_handle, &msg, attrs, identity)?;
         match self.core.receive_reply_message(req.port_handle, identity)? {
             Some(m) => {
                 let n = m.bytes.len().min(out_buf.len());
@@ -950,6 +967,28 @@ impl Server {
             response_bytes.len() as u32,
             info.connection_id,
             req.message_id as u64,
+        ))
+    }
+
+    fn op_query_request_data(&self, buf: &[u8]) -> Result<LpcReply, NtStatus> {
+        let req: LpcQueryRequestDataRequest = read_req(buf)?;
+        let identity = MessageIdentity {
+            client: ClientId {
+                process: req.request.client_process,
+                thread: req.request.client_thread,
+            },
+            message_id: req.request.message_id,
+        };
+        let data = self.core.delivered_request_data(
+            req.request.port_handle,
+            identity,
+            req.index as usize,
+        )?;
+        Ok(reply(
+            NtStatus::SUCCESS,
+            0,
+            data.address,
+            u64::from(data.length),
         ))
     }
 
@@ -1652,6 +1691,58 @@ mod tests {
         assert_eq!(received.msg_type, msg_type::LPC_DATAGRAM);
         assert_eq!(received.port_context, 0x1234);
         assert_eq!(received.connection_info, message);
+    }
+
+    #[test]
+    fn a_server_reaches_the_buffers_of_a_request_it_holds() {
+        let mut s = Server::new();
+        s.set_accept_policy(AcceptPolicy::Manual);
+        let mut c = LpcClient::new(Direct {
+            server: &mut s,
+            out: [0; 512],
+        });
+        let name = utf16("\\Data");
+        let listen = c.create_port(&name, 0, 0x148, 0).unwrap();
+        let connection = c
+            .connect_port_with_client_id(&name, 0, &[], 0x120, 0x124)
+            .unwrap()
+            .connection_id;
+        c.reply_wait_receive(listen).unwrap();
+        let server = c.accept_connect(connection, true, 0).unwrap();
+        let client = c.complete_connect(connection).unwrap().handle;
+
+        let mut data_info = [0; 24];
+        data_info[0] = 1;
+        data_info[8..16].copy_from_slice(&0x7ff0_0000_1000u64.to_le_bytes());
+        data_info[16..20].copy_from_slice(&0x30u32.to_le_bytes());
+        let mut request = port_message(0, &data_info);
+        request[6] = nt_lpc_abi::PORT_MESSAGE_HEADER_LEN as u8;
+        let message_id = c
+            .begin_request_wait_reply_with_client_id(client, &request, 0x120, 0x124)
+            .unwrap()
+            .message_id();
+        let identity = (0x120, 0x124, message_id);
+        assert_eq!(
+            c.query_request_data(server, identity, 0),
+            Err(NtStatus::REPLY_MESSAGE_MISMATCH)
+        );
+        c.reply_wait_receive(listen).unwrap();
+        assert_eq!(
+            c.query_request_data(server, identity, 0),
+            Ok((0x7ff0_0000_1000, 0x30))
+        );
+        assert_eq!(
+            c.query_request_data(server, identity, 1),
+            Err(NtStatus::INVALID_PARAMETER)
+        );
+
+        // A count the message has no room for is refused before anything is queued.
+        request[nt_lpc_abi::PORT_MESSAGE_HEADER_LEN] = 2;
+        assert_eq!(
+            c.begin_request_wait_reply_with_client_id(client, &request, 0x120, 0x124)
+                .err(),
+            Some(NtStatus::INVALID_PARAMETER)
+        );
     }
 
     #[test]
