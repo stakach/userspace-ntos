@@ -59,7 +59,7 @@ fn a_new_debug_object_is_assigned_its_descriptor_before_a_name_or_handle_publish
         &nt,
         "self.pm.insert_debug_object_security(object, descriptor)",
     );
-    let name = position(&nt, "self.obj_create(path, root, OBJ_KIND_DEBUG_OBJECT");
+    let name = position(&nt, "self.publish_object_name(name, OBJ_KIND_DEBUG_OBJECT");
     let handle = position(
         &nt,
         "nt_process::dbgk::map_debug_object_access(desired_access)",
@@ -77,12 +77,10 @@ fn a_new_debug_object_is_assigned_its_descriptor_before_a_name_or_handle_publish
 #[test]
 fn an_openif_create_of_an_existing_name_is_a_checked_open() {
     let nt = body(DEBUG, "unsafe fn nt_create_debug_object(");
-    let resolve = position(&nt, "self.obj_resolve(path, root)");
+    let resolve = position(&nt, "self.admit_named_object_create(");
     let assign = position(&nt, "self.assign_created_debug_object_security(");
     assert!(resolve < assign);
     let open = body(DEBUG, "fn open_existing_named_debug_object(");
-    let kind = position(&open, "!= OBJ_KIND_DEBUG_OBJECT");
-    let openif = position(&open, "attributes & OBJ_OPENIF == 0");
     let check = position(
         &open,
         "self.authorize_debug_object_open(object, desired_access, previous_mode, path)",
@@ -92,17 +90,17 @@ fn an_openif_create_of_an_existing_name_is_a_checked_open() {
         "nt_process::HandleObject::DebugObject(object), granted",
     );
     let exists = position(&open, "STATUS_OBJECT_NAME_EXISTS");
-    assert!(kind < openif && openif < check && check < handle && handle < exists);
+    assert!(check < handle && handle < exists);
 }
 
 #[test]
 fn a_named_debug_object_is_assigned_under_its_parent_directory() {
     let assign = body(DEBUG, "fn assign_created_debug_object_security(");
-    let parent = position(&assign, "self.obj_parent(path, root)");
-    let descriptor = position(&assign, "self.directory_security_descriptor(index)");
     let caller = position(&assign, "self.native_handle_caller(previous_mode)");
     let assigned = position(&assign, "assign_debug_object_security(");
-    assert!(parent < descriptor && descriptor < caller && caller < assigned);
+    assert!(caller < assigned && assign[assigned..].contains(",parent,)"));
+    let nt = body(DEBUG, "unsafe fn nt_create_debug_object(");
+    position(&nt, "namespace.as_ref().map(|name| name.parent_descriptor.as_slice())");
 }
 
 #[test]

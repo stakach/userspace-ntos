@@ -84,7 +84,7 @@ fn permanent_openif_checks_creation_privilege_before_existing_name_resolution() 
     order(
         job,
         "self.admit_created_object_attributes(captured, previous_mode)",
-        "self.obj_resolve(path, root)",
+        "admit_named_object_create(",
     );
 
     let debug = between(
@@ -99,7 +99,7 @@ fn permanent_openif_checks_creation_privilege_before_existing_name_resolution() 
     order(
         debug,
         "self.admit_created_object_attributes(captured, previous_mode)",
-        "self.obj_resolve(path, root)",
+        "admit_named_object_create(",
     );
 }
 
