@@ -86,6 +86,14 @@ macro_rules! define_stub_arity {
             }
         }
     };
+    // An open and a close, in `file_delete`; like the next service it never enters the native table.
+    (nt_delete_file, $name:literal, $ssn:literal, 1) => {
+        #[cfg(target_arch = "x86_64")]
+        #[export_name = $name]
+        pub unsafe extern "win64" fn nt_delete_file(object_attributes: u64) -> u64 {
+            unsafe { crate::file_delete::delete_native(object_attributes) }
+        }
+    };
     // The service is the fixed sequence of native services in `user_process_create`; the named
     // export keeps the shared ABI name and arity and never enters the native service table.
     (nt_create_user_process, $name:literal, $ssn:literal, 11) => {

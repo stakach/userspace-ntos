@@ -822,6 +822,16 @@ pub(crate) unsafe fn run_one(
     ticket: NestedRestoreOwnerTicket,
 ) -> NestedRestorePassOutcome {
     let Some(pending) = pending(ticket) else { return NestedRestorePassOutcome::Refused; };
+    // Restoring the parent makes its lane the running one. While another dispatch holds the
+    // win32k page that lane could not receive, and the holder could not run to release the page,
+    // so leave the parent parked and try again on a later turn (#612).
+    let needs_page = (&*core::ptr::addr_of!(ROWS))
+        .get(ticket.index).and_then(Option::as_ref)
+        .is_some_and(|row| exact(row, ticket) && matches!(row.frame.phase(),
+            NestedRestorePhase::Retained | NestedRestorePhase::Restored));
+    if needs_page && win32k_glue::nested_receive_page_busy(&pending) {
+        return NestedRestorePassOutcome::Refused;
+    }
     let restoring = {
         let row = (&mut *core::ptr::addr_of_mut!(ROWS))
             .get_mut(ticket.index).and_then(Option::as_mut);
@@ -1014,7 +1024,14 @@ unsafe fn enter_nested_receive(
     }
     match result {
         Ok(pump) => Ok(pump),
-        Err(_) => {
+        Err(win32k_glue::NestedReceiveRefusal::PageBusy) => {
+            // Nothing was written or received: the restored parent keeps its receive half.
+            if row.frame.refuse_receive_no_effects(ticket.key).is_err() {
+                return Err(NestedRestorePassOutcome::Quarantined);
+            }
+            Err(NestedRestorePassOutcome::Refused)
+        }
+        Err(win32k_glue::NestedReceiveRefusal::Uncertain) => {
             // An entered receive may have mapping effects; it is never replayed.
             let _ = quarantine_receive_traced(row, ticket.index, ticket.key, None);
             return Err(NestedRestorePassOutcome::Quarantined);

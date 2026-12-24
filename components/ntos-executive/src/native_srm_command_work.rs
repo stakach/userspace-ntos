@@ -9,7 +9,7 @@ use core::mem::size_of;
 
 use nt_lpc_abi::{opcode, LpcClosePortRequest, LpcDataMessageMetadata, LpcMessageRequest,
     LpcReceiveRequest, PORT_MESSAGE_MAX_LEN};
-use nt_security::{LogonSessionRegistry, TokenStore};
+use nt_security::{LogonSessionRegistry, SystemAuditPolicy, TokenStore};
 use nt_srm_message::{decode_request, write_reply_fields, RequestReply};
 
 use crate::*;
@@ -50,6 +50,13 @@ static mut OWNERS: [Option<Owner>; MAX_OWNERS] = [const { None }; MAX_OWNERS];
 static mut RESERVED: usize = 0;
 static mut NEXT_OWNER: usize = 0;
 static mut SESSIONS: Option<LogonSessionRegistry> = None;
+static mut AUDIT_POLICY: SystemAuditPolicy = SystemAuditPolicy::DISABLED;
+
+/// What LSASS last asked the system to audit.
+pub(crate) fn audit_policy() -> SystemAuditPolicy {
+    // SAFETY: only the root service thread changes or reads the policy.
+    unsafe { AUDIT_POLICY }
+}
 
 /// Reserve capacity before the kernel accept effect can create a server endpoint.
 pub(crate) unsafe fn reserve() -> Result<(), u32> {
@@ -108,7 +115,13 @@ pub(crate) unsafe fn apply_request(result: RequestReply, tokens: &TokenStore) ->
     let sessions = (&mut *core::ptr::addr_of_mut!(SESSIONS))
         .get_or_insert_with(LogonSessionRegistry::new);
     match (result.api_number, result.luid) {
-        (nt_srm_message::RM_AUDIT_SET_COMMAND, _) => 0,
+        (nt_srm_message::RM_AUDIT_SET_COMMAND, _) => match result.audit {
+            Some(audit) => {
+                AUDIT_POLICY = SystemAuditPolicy::new(audit.enabled, audit.events);
+                0
+            }
+            None => nt_srm_message::STATUS_INVALID_PARAMETER,
+        },
         (nt_srm_message::RM_CREATE_LOGON_SESSION, Some(id)) =>
             sessions.create(luid(id)).err().unwrap_or(0),
         (nt_srm_message::RM_DELETE_LOGON_SESSION, Some(id)) =>

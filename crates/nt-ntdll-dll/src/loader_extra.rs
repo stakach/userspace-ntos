@@ -1,10 +1,14 @@
 //! Additional exports carried by the released LiberNT loader ABI.
 
 use core::ffi::c_void;
+use nt_ntdll::loader::delay_load::{
+    self, DelayImport, DelayLoadDescriptor, DelayLoadInfo, DelayLoadOps,
+};
 use nt_ntdll_layout::UnicodeString;
 
 const STATUS_NOT_IMPLEMENTED: u32 = 0xC000_0002;
 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+const STATUS_NO_MEMORY: u32 = 0xC000_0017;
 
 /// Return the process loader's recorded full pathname for a mapped module.
 ///
@@ -132,22 +136,83 @@ pub unsafe extern "system" fn api_set_query_api_set_presence_ex(
     0
 }
 
-/// Resolve one PE delay import. Failure is represented by a null function pointer; the current
-/// loader has no delay-load failure callback/exception ownership, so it cannot safely perform a
-/// partial IAT update before those hooks are installed.
+/// The loader's own exports, as a delay import uses them.
+struct LoaderCalls;
+
+impl DelayLoadOps for LoaderCalls {
+    fn load(&mut self, dll_name: *const u8) -> Result<u64, u32> {
+        let mut name = UnicodeString::default();
+        let mut module = core::ptr::null_mut();
+        // SAFETY: the image's name is NUL-terminated, and the outputs live across the calls.
+        let status = unsafe {
+            if crate::exports::rtl_create_unicode_string_from_asciiz(&mut name, dll_name) == 0 {
+                return Err(STATUS_NO_MEMORY);
+            }
+            let status = crate::exports::ldr_load_dll(
+                core::ptr::null_mut(),
+                core::ptr::null_mut(),
+                &name,
+                &mut module,
+            );
+            crate::exports::rtl_free_unicode_string(&mut name);
+            status
+        };
+        if status == 0 { Ok(module as u64) } else { Err(status) }
+    }
+
+    fn procedure(&mut self, module: u64, import: DelayImport) -> Result<u64, u32> {
+        let mut name = UnicodeString::default();
+        let (name, ordinal) = match import {
+            DelayImport::Ordinal(ordinal) => (core::ptr::null(), u32::from(ordinal)),
+            DelayImport::Name(text) => {
+                // SAFETY: the image's name is NUL-terminated.
+                unsafe { crate::exports::rtl_init_ansi_string(&mut name, text) };
+                (core::ptr::from_ref(&name).cast(), 0)
+            }
+        };
+        let mut address = core::ptr::null_mut();
+        // SAFETY: `module` came from the loader, and the name and output live across the call.
+        let status = unsafe {
+            crate::exports::ldr_get_procedure_address(module as *mut c_void, name, ordinal, &mut address)
+        };
+        if status == 0 { Ok(address as u64) } else { Err(status) }
+    }
+}
+
+/// `PDELAYLOAD_FAILURE_DLL_CALLBACK`.
+type FailureDllHook = unsafe extern "system" fn(u32, *const DelayLoadInfo) -> *mut c_void;
+/// `PDELAYLOAD_FAILURE_SYSTEM_ROUTINE`; the second argument is a name or an ordinal.
+type FailureSystemHook = unsafe extern "system" fn(*const u8, *const u8) -> *mut c_void;
+
+/// The notification code of a failure hook, as Wine passes it.
+const DELAYLOAD_FAILURE_NOTIFICATION: u32 = 4;
+
+/// Resolve one PE delay import. A failure goes to the image's own hook, or without one to the
+/// system routine (`kernel32!DelayLoadFailureHook`), whose answer is the function to call.
 ///
 /// # Safety
 /// The pointer arguments follow the Windows delay-load ABI.
 #[export_name = "LdrResolveDelayLoadedAPI"]
 pub unsafe extern "system" fn ldr_resolve_delay_loaded_api(
-    _base: *mut c_void,
-    _descriptor: *const c_void,
-    _dll_hook: *const c_void,
-    _system_hook: *const c_void,
-    _thunk: *mut c_void,
+    base: *mut c_void,
+    descriptor: *const DelayLoadDescriptor,
+    dll_hook: Option<FailureDllHook>,
+    system_hook: Option<FailureSystemHook>,
+    thunk: *mut u64,
     _flags: u32,
 ) -> *mut c_void {
-    core::ptr::null_mut()
+    // SAFETY: the caller's descriptor and thunk belong to the image mapped at `base`.
+    match unsafe { delay_load::resolve(&mut LoaderCalls, base.cast(), descriptor, thunk) } {
+        Ok(address) => address as *mut c_void,
+        // SAFETY: both hooks are the image's own, and the record lives across the call.
+        Err(info) => unsafe {
+            match (dll_hook, system_hook) {
+                (Some(hook), _) => hook(DELAYLOAD_FAILURE_NOTIFICATION, &info),
+                (None, Some(hook)) => hook(info.dll_name, info.import as *const u8),
+                (None, None) => core::ptr::null_mut(),
+            }
+        },
+    }
 }
 
 /// Eagerly resolve one DLL's delay imports. Do not report success without updating its IAT.

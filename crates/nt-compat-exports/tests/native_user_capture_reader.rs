@@ -204,8 +204,11 @@ fn handle_service_inline_captures_are_prepared() {
 #[test]
 fn security_and_lpc_service_captures_are_prepared() {
     let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    let access_check = include_str!("../../../components/ntos-executive/src/exec_access_check.rs");
+    let common = function(access_check, "fn nt_access_check_common(");
+    assert!(!common.contains("xas_read(") && common.contains("self.capture_user"));
     for declaration in [
-        "fn nt_access_check_common(", "fn nt_privilege_check(", "fn nt_duplicate_token(",
+        "fn nt_privilege_check(", "fn nt_duplicate_token(",
         "fn nt_create_token(", "fn read_port_message_identity(", "fn nt_impersonate_thread(",
         "fn nt_set_thread_impersonation_token(", "fn capture_token_groups_input(",
         "fn capture_token_privileges_input(", "fn nt_set_information_token(",

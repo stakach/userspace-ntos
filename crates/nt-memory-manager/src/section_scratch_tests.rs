@@ -123,7 +123,7 @@ fn transfer(io: &mut Io) -> (u32, usize) {
 fn success_deletes_mapping_and_capability_once_before_return() {
     let mut scratch = SectionScratch::new();
     let mut io = Io::default();
-    assert_eq!(scratch.with_frame(50, 0x1000, &mut io, transfer), (0, 4096));
+    assert_eq!(scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer), (0, 4096));
     assert_eq!(scratch.entries.first().map(|entry| entry.cap), None);
     assert!(!io.mapped);
     scratch.drain(&mut io).unwrap();
@@ -146,12 +146,12 @@ fn invalid_frame_and_failed_copy_never_acquire_cleanup_ownership() {
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(0, 0x1000, &mut io, transfer),
+        scratch.with_frame(0, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (crate::STATUS_INVALID_HANDLE, 0)
     );
     assert!(io.events.is_empty());
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer),
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (COPY_ERROR, 0)
     );
     assert_eq!(scratch.entries.first().map(|entry| entry.cap), None);
@@ -167,7 +167,7 @@ fn failed_map_deletes_the_unmapped_copy_without_running_transfer() {
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer),
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (MAP_ERROR, 0)
     );
     assert_eq!(scratch.entries.first().map(|entry| entry.cap), None);
@@ -186,7 +186,7 @@ fn failed_map_and_failed_delete_retain_the_exact_copy_for_retry() {
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer),
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (MAP_ERROR, 0)
     );
     assert_eq!(scratch.entries.first().map(|entry| entry.cap), Some(1));
@@ -213,20 +213,20 @@ fn failed_cleanup_retains_progress_and_blocks_scratch_reuse() {
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer),
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (DELETE_ERROR, 4096)
     );
     assert_eq!(scratch.entries.first().map(|entry| entry.cap), Some(1));
     assert!(io.mapped);
     io.events.clear();
     assert_eq!(
-        scratch.with_frame(51, 0x1000, &mut io, transfer),
+        scratch.with_frame(51, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (DELETE_ERROR, 0)
     );
     assert_eq!(io.events, [Event::Delete(1)]);
     io.delete_error = false;
     io.events.clear();
-    assert_eq!(scratch.with_frame(51, 0x1000, &mut io, transfer), (0, 4096));
+    assert_eq!(scratch.with_frame(51, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer), (0, 4096));
     assert_eq!(
         io.events,
         [
@@ -247,7 +247,7 @@ fn backend_failure_wins_over_cleanup_failure_without_losing_accepted_bytes() {
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, |_| (WRITE_ERROR, 17)),
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, |_| (WRITE_ERROR, 17)),
         (WRITE_ERROR, 17)
     );
     assert_eq!(scratch.entries.first().map(|entry| entry.cap), Some(1));
@@ -264,7 +264,7 @@ fn revoked_mapping_still_requires_copied_slot_acknowledgement() {
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer).0,
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer).0,
         DELETE_ERROR
     );
     // Canonical-owner revoke empties the cap but does not release executive slot ownership.
@@ -289,7 +289,7 @@ impl crate::writeback::SectionWritebackIo for Writeback {
     }
     fn write_page(&mut self, page: crate::writeback::SectionWritebackPage) -> (u32, usize) {
         self.scratch
-            .with_frame(page.frame, 0x1000, &mut self.io, transfer)
+            .with_frame(page.frame, 0x1000, SectionAliasAccess::ReadOnly, &mut self.io, transfer)
     }
     fn persist(&mut self) -> u32 {
         if let Err(status) = self.scratch.drain(&mut self.io) {
@@ -367,7 +367,7 @@ fn clean_and_uncached_file_flushes_drain_pending_aliases_before_persistence() {
     assert_eq!(io.checkpoints, 1);
     io.io.delete_error = true;
     assert_eq!(
-        io.scratch.with_frame(50, 0x1000, &mut io.io, transfer).0,
+        io.scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io.io, transfer).0,
         DELETE_ERROR
     );
     let mut uncached = backing;
@@ -414,7 +414,7 @@ fn ownership_barrier_retries_copied_alias_before_frames_and_backing() {
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer).0,
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer).0,
         DELETE_ERROR
     );
     table.release_handle(0);
@@ -452,7 +452,7 @@ fn failed_copy_empty_slot_is_retained_and_recycled_without_delete() {
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer),
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (COPY_ERROR, 0)
     );
     assert_eq!(io.reserved, Some(1));
@@ -475,7 +475,7 @@ fn null_successful_copy_is_refused_without_mapping_or_cleanup() {
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer),
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (RESOURCES, 0)
     );
     assert_eq!(io.events, [Event::Copy(50)]);
@@ -490,19 +490,19 @@ fn successful_transfer_reports_recycle_failure_and_blocks_reuse_without_repeated
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer),
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (RECYCLE_ERROR, 4096)
     );
     assert_eq!(scratch.entries[0].cap, 1);
     assert!(!scratch.entries[0].mapped && !scratch.entries[0].populated);
     let events = io.events.len();
     assert_eq!(
-        scratch.with_frame(51, 0x1000, &mut io, transfer),
+        scratch.with_frame(51, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (RECYCLE_ERROR, 0)
     );
     assert_eq!(io.events.len(), events);
     io.recycle_error = false;
-    assert_eq!(scratch.with_frame(51, 0x1000, &mut io, transfer), (0, 4096));
+    assert_eq!(scratch.with_frame(51, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer), (0, 4096));
     assert_eq!(
         io.events
             .iter()
@@ -522,7 +522,7 @@ fn failed_map_and_transfer_preserve_their_status_and_bytes_over_recycle_failure(
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer),
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer),
         (MAP_ERROR, 0)
     );
     assert!(!io.populated && !io.mapped);
@@ -531,7 +531,7 @@ fn failed_map_and_transfer_preserve_their_status_and_bytes_over_recycle_failure(
     io.map_error = false;
     io.recycle_error = true;
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, |_| (WRITE_ERROR, 17)),
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, |_| (WRITE_ERROR, 17)),
         (WRITE_ERROR, 17)
     );
     assert_eq!(scratch.drain(&mut io), Err(RECYCLE_ERROR));
@@ -588,7 +588,7 @@ fn clean_and_uncached_flush_wait_for_pending_slot_recycling() {
     assert_eq!(table.writeback_file(backing, &mut io).status, 0);
     io.io.recycle_error = true;
     assert_eq!(
-        io.scratch.with_frame(50, 0x1000, &mut io.io, transfer).0,
+        io.scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io.io, transfer).0,
         RECYCLE_ERROR
     );
     let mut uncached = backing;
@@ -613,7 +613,7 @@ fn retained_deleted_slot_still_blocks_canonical_frame_and_backing_release() {
         ..Io::default()
     };
     assert_eq!(
-        scratch.with_frame(50, 0x1000, &mut io, transfer).0,
+        scratch.with_frame(50, 0x1000, SectionAliasAccess::ReadOnly, &mut io, transfer).0,
         RECYCLE_ERROR
     );
     table.release_handle(0);
@@ -636,4 +636,34 @@ fn retained_deleted_slot_still_blocks_canonical_frame_and_backing_release() {
         io.events,
         [Event::Frame(50), Event::Frame(51), Event::Backing]
     );
+}
+
+#[test]
+fn a_frame_is_mapped_for_the_access_its_transfer_makes() {
+    struct Mappings(Vec<SectionAliasAccess>);
+    impl SectionScratchIo for Mappings {
+        fn copy_frame(&mut self, frame: u64) -> (u64, u32) {
+            (frame + 100, 0)
+        }
+        fn map_alias(&mut self, _: u64, _: u64, access: SectionAliasAccess) -> Result<(), u32> {
+            self.0.push(access);
+            Ok(())
+        }
+        fn delete_alias(&mut self, _: u64) -> Result<(), u32> {
+            Ok(())
+        }
+        fn recycle_alias_slot(&mut self, _: u64) -> Result<(), u32> {
+            Ok(())
+        }
+    }
+    let mut io = Mappings(Vec::new());
+    let accesses = [SectionAliasAccess::ReadOnly, SectionAliasAccess::ReadWrite];
+    let mut scratch = SectionScratch::new();
+    for access in accesses {
+        assert_eq!(
+            scratch.with_frame(50, 0x1000, access, &mut io, |_| (0, 4096)),
+            (0, 4096)
+        );
+    }
+    assert_eq!(io.0, accesses);
 }
