@@ -8,6 +8,7 @@
 IMPORT_ANCHOR NtDisplayString
 IMPORT_ANCHOR NtQueryInformationProcess
 IMPORT_ANCHOR NtTerminateProcess
+IMPORT_ANCHOR LdrLoadDll
 IMPORT_ANCHOR NtCreateKey
 IMPORT_ANCHOR NtSetValueKey
 IMPORT_ANCHOR NtQueryValueKey

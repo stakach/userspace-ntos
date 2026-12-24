@@ -4,17 +4,24 @@ mod fixture_imports;
 use fixture_imports::{process_receipt_contract, registry_run_contract, ImportContract};
 use std::{path::Path, process::ExitCode};
 
+/// A program that calls win32u loads user32, whose callback table win32k needs.
+fn gui_process_contract() -> ImportContract {
+    let mut imports = process_receipt_contract();
+    imports.insert(("ntdll.dll", "LdrLoadDll"));
+    imports
+}
+
 fn contract(gui: bool) -> ImportContract {
     if !gui {
         return registry_run_contract();
     }
-    let mut imports = process_receipt_contract();
+    let mut imports = gui_process_contract();
     imports.insert(("win32u.dll", "NtGdiCombineTransform"));
     imports
 }
 
 fn class_output_contract() -> ImportContract {
-    let mut imports = process_receipt_contract();
+    let mut imports = gui_process_contract();
     imports.insert(("win32u.dll", "NtUserGetForegroundWindow"));
     imports.insert(("win32u.dll", "NtUserGetClassName"));
     imports
@@ -128,7 +135,7 @@ mod tests {
         let gui = contract(true);
         assert_eq!(setup.len(), 7);
         assert!(setup.iter().all(|(module, _)| *module == "ntdll.dll"));
-        assert_eq!(gui.len(), 4);
+        assert_eq!(gui.len(), 5);
         assert!(gui.contains(&("win32u.dll", "NtGdiCombineTransform")));
         assert!(!gui.contains(&("ntdll.dll", "NtGdiCombineTransform")));
         assert!(!gui.contains(&("ntdll.dll", "NtCreateKey")));
@@ -137,7 +144,7 @@ mod tests {
     #[test]
     fn class_output_requires_exact_ntdll_receipts_and_released_win32u_calls() {
         let imports = class_output_contract();
-        assert_eq!(imports.len(), 5);
+        assert_eq!(imports.len(), 6);
         assert!(process_receipt_contract().is_subset(&imports));
         assert!(imports.contains(&("win32u.dll", "NtUserGetForegroundWindow")));
         assert!(imports.contains(&("win32u.dll", "NtUserGetClassName")));

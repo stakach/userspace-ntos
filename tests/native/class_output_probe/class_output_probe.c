@@ -36,6 +36,7 @@ _Static_assert(__builtin_offsetof(PROCESS_BASIC_INFORMATION, UniqueProcessId) ==
 IMPORT NTSTATUS NTAPI NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NTAPI NtQueryInformationProcess(HANDLE, ULONG, void *, ULONG, ULONG *);
 IMPORT NTSTATUS NTAPI NtTerminateProcess(HANDLE, NTSTATUS);
+IMPORT NTSTATUS NTAPI LdrLoadDll(WCHAR *, ULONG *, UNICODE_STRING *, HANDLE *);
 IMPORT HANDLE NTAPI NtUserGetForegroundWindow(void);
 IMPORT int32_t NTAPI NtUserGetClassName(HANDLE, int32_t, UNICODE_STRING *);
 
@@ -119,6 +120,14 @@ static uint64_t result_hash(const WCHAR *buffer, unsigned units) {
     return hash;
 }
 
+/* win32k makes a thread a GUI thread through user32's callback table. */
+static NTSTATUS load_user32(void) {
+    static WCHAR text[] = u"user32.dll";
+    UNICODE_STRING name = {sizeof(text) - sizeof(WCHAR), sizeof(text), text};
+    HANDLE module = 0;
+    return LdrLoadDll(0, 0, &name, &module);
+}
+
 void WinMainCRTStartup(void) {
     uintptr_t before = 0, after = 0;
     NTSTATUS status = query_pid(&before);
@@ -130,6 +139,19 @@ void WinMainCRTStartup(void) {
     out = decimal(out, before);
     *out = 0;
     emit(line);
+
+    /* #1045: without that table the call is answered with STATUS_NO_MEMORY, and the thread can
+       still become a GUI thread later. */
+    if ((uint32_t)(uintptr_t)NtUserGetForegroundWindow() != 0xc0000017u) {
+        emit(PREFIX " FAIL GUI-WITHOUT-USER32");
+        terminate((NTSTATUS)0xc0000001);
+    }
+    emit(PREFIX " NO-MEMORY-WITHOUT-USER32");
+    status = load_user32();
+    if (status != 0) {
+        emit(PREFIX " FAIL LOAD-USER32");
+        terminate(status);
+    }
 
     HANDLE hwnd = NtUserGetForegroundWindow();
     if (hwnd == 0) {
