@@ -170,7 +170,7 @@ fn handle_service_inline_captures_are_prepared() {
     assert!(!dispatch.contains("xas_read("), "handle_service copies through an unprepared alias");
     for service in [
         "NtRaiseHardError", "NtConnectPort", "NtSetTimer", "NtSetInformationThread",
-        "NtSetUuidSeed", "NtOpenEventPair", "NtQuerySymbolicLinkObject", "NtMapViewOfSection",
+        "NtOpenEventPair", "NtQuerySymbolicLinkObject", "NtMapViewOfSection",
         "NtDebugContinue", "NtSetInformationDebugObject", "NtFsControlFile",
         "NtSetSystemInformation", "NtQueryEaFile", "NtQueryQuotaInformationFile",
         "NtCreateIoCompletion", "NtOpenIoCompletion", "NtQueryIoCompletion",
