@@ -837,6 +837,7 @@ name = "nt-thread-start"
 version = "0.1.0"
 dependencies = [
  "nt-address-space",
+ "nt-types",
 ]
 
 [[package]]

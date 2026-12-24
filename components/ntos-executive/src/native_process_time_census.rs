@@ -49,6 +49,7 @@ impl Family {
                 | NativeService::NtLockVirtualMemory | NativeService::NtUnlockVirtualMemory) => Self::Image,
             Some(NativeService::NtWaitForSingleObject | NativeService::NtWaitForMultipleObjects
                 | NativeService::NtDelayExecution | NativeService::NtRemoveIoCompletion
+                | NativeService::NtRemoveIoCompletionEx
                 | NativeService::NtReplyWaitReceivePort | NativeService::NtWaitForKeyedEvent
                 | NativeService::NtWaitForAlertByThreadId | NativeService::NtWaitForDebugEvent) => Self::Wait,
             _ => Self::Other,

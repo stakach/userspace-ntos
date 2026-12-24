@@ -320,6 +320,8 @@ pub enum NativeService {
     NtAllocateLocallyUniqueId,
     /// Cancel the calling process's requests on one File, from any thread, without waiting.
     NtCancelIoFileEx,
+    /// Remove a batch of completion packets, optionally alertably.
+    NtRemoveIoCompletionEx,
     /// Report whether two handles name the same object.
     NtCompareObjects,
     /// Record or clear the calling process's timer-resolution request.
@@ -550,6 +552,7 @@ impl NativeService {
             NtSetDefaultHardErrorPort => "NtSetDefaultHardErrorPort",
             NtAllocateLocallyUniqueId => "NtAllocateLocallyUniqueId",
             NtCancelIoFileEx => "NtCancelIoFileEx",
+            NtRemoveIoCompletionEx => "NtRemoveIoCompletionEx",
             NtCompareObjects => "NtCompareObjects",
             NtSetTimerResolution => "NtSetTimerResolution",
             NtQueryTimerResolution => "NtQueryTimerResolution",
@@ -780,6 +783,7 @@ impl NativeService {
         NativeService::NtGetCurrentProcessorNumber,
         NativeService::NtGetCurrentProcessorNumberEx,
         NativeService::NtCancelIoFileEx,
+        NativeService::NtRemoveIoCompletionEx,
         NativeService::NtCompareObjects,
         NativeService::NtSetTimerResolution,
         NativeService::NtQueryTimerResolution,

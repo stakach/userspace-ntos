@@ -93,7 +93,7 @@ pub(super) fn record(
     ROUTE_CALLS[route_index].fetch_add(1, Ordering::Relaxed);
     ROUTE_TICKS[route_index].fetch_add(ticks, Ordering::Relaxed);
     let parked = status == nt_io_completion::STATUS_PENDING && match call.kind {
-        NativeIoKind::RemoveCompletion => handler.io_completion_park_port >= 0,
+        NativeIoKind::RemoveCompletion => handler.io_completion_park.is_some(),
         NativeIoKind::Read | NativeIoKind::Write => handler.pending_file_io_wait,
     };
     if status == nt_io_completion::STATUS_PENDING {
