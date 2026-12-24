@@ -379,6 +379,23 @@ pub(crate) unsafe fn resume_nested_gui_copyout_capture(
     result
 }
 
+/// Admit one GUI copyout Reply: the dispatch's exact page is physically present and the
+/// authority names it as active. Returns that page. The client window is selected again, since
+/// a kernel job takes no page and may have moved it while the Reply was retained (#1033).
+pub(crate) unsafe fn admit_gui_reply(
+    dispatch: nt_user_callback::DispatchContext,
+    client: Win32kClientContext,
+    reply: crate::spawn_hosts::GuiCopyoutReply,
+) -> Option<nt_user_callback::SharedPageSnapshot> {
+    let identity = nt_user_callback::SharedPageLeaseIdentity {
+        dispatch, client: shared_page_client_identity(client),
+    };
+    let physical = try_capture_exact_shared_resume_snapshot(dispatch, client)?
+        .lease_snapshot(client)?;
+    crate::win32k_shared_page_authority::admit_exact_reply(identity, Some(&physical), reply).ok()?;
+    select_win32k_client_window(client).then_some(physical)
+}
+
 /// Complete one root-retained GUI copyout Reply only while the exact parent publication is
 /// physically present and the shared-page authority still names that parent as active.
 pub(crate) unsafe fn resume_nested_gui_copyout_reply(
@@ -388,18 +405,11 @@ pub(crate) unsafe fn resume_nested_gui_copyout_reply(
 ) -> Result<crate::spawn_hosts::PumpResult, u32> {
     let dispatch = pending.snapshot.dispatch;
     let client = pending.snapshot.client;
-    let identity = nt_user_callback::SharedPageLeaseIdentity {
-        dispatch, client: shared_page_client_identity(client),
-    };
     let Some(reply) = pump.gui_copyout_reply.filter(|reply|
         reply.matches_channel(&pending.snapshot.channel)) else {
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     };
-    let physical = try_capture_exact_shared_resume_snapshot(dispatch, client)
-        .and_then(|snapshot| snapshot.lease_snapshot(client));
-    if crate::win32k_shared_page_authority::admit_exact_reply(
-        identity, physical.as_ref(), reply,
-    ).is_err() {
+    if admit_gui_reply(dispatch, client, reply).is_none() {
         return Err(nt_process::STATUS_INVALID_PARAMETER);
     }
     let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
@@ -425,18 +435,12 @@ pub(crate) unsafe fn resume_root_maintenance_gui_copyout_reply(
 ) -> Result<crate::spawn_hosts::PumpResult, RootGuiReplyError> {
     let dispatch = snapshot.dispatch;
     let client = snapshot.client;
-    let identity = nt_user_callback::SharedPageLeaseIdentity {
-        dispatch, client: shared_page_client_identity(client),
-    };
     let Some(reply) = snapshot.pump.gui_copyout_reply.filter(|reply|
         reply.matches_channel(&snapshot.channel)) else {
         return Err(RootGuiReplyError::ForeignPage);
     };
-    let physical = try_capture_exact_shared_resume_snapshot(dispatch, client)
-        .and_then(|page| page.lease_snapshot(client));
-    if crate::win32k_shared_page_authority::admit_exact_reply(
-        identity, physical.as_ref(), reply,
-    ).is_err() || physical != snapshot.shared_resume.lease_snapshot(client) {
+    let physical = admit_gui_reply(dispatch, client, reply);
+    if physical.is_none() || physical != snapshot.shared_resume.lease_snapshot(client) {
         return Err(RootGuiReplyError::ForeignPage);
     }
     let previous = core::ptr::read(core::ptr::addr_of!(USER_CALLBACK_CURRENT_DISPATCH));
@@ -1732,6 +1736,11 @@ pub(crate) unsafe fn resume_suspended_service_wait_component(
         ),
         DirectSourcePageRestore::Applied(_) => {
             if !crate::service_sec_image::direct_source_page::restored_page_is_current(pending) {
+                return ServiceWaitPumpCompletion::Fenced;
+            }
+            // The page lease kept this page, but a kernel job takes no page and may have
+            // selected another process's window since the restore (#1033).
+            if !select_win32k_client_window(pending.snapshot.client) {
                 return ServiceWaitPumpCompletion::Fenced;
             }
             // The one-shot direct restore is consumed by this actual continuation entry.
