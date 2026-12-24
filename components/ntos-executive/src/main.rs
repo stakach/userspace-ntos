@@ -986,6 +986,8 @@ pub const SSN_NT_EXTEND_SECTION: u64 =
     nt_syscall_abi::LIBERNT_FULL_EXPORT_SSN_BASE as u64 + 63;
 pub const SSN_NT_FLUSH_BUFFERS_FILE: u64 = 81;
 pub const SSN_NT_FLUSH_BUFFERS_FILE_EX: u64 = 0x440;
+pub const SSN_NT_FLUSH_PROCESS_WRITE_BUFFERS: u64 = 0x442;
+pub const SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32: u64 = 0x4ae;
 /// ReactOS x64 `ntoskrnl/sysfuncs.lst` service number.
 pub const SSN_NT_CREATE_PAGING_FILE: u64 = 47;
 pub const SSN_NT_LOCK_VM: u64 = 108;
@@ -6134,6 +6136,7 @@ fn lsa_rpc_handoff_specs(passed: &mut u64) {
     let cm_runtime_delete_values = CM_RUNTIME_SYSTEM_DELETE_VALUES.load(Ordering::Relaxed);
     let cm_runtime_delete_keys = CM_RUNTIME_SYSTEM_DELETE_KEYS.load(Ordering::Relaxed);
     let cm_runtime_rename_keys = CM_RUNTIME_SYSTEM_RENAME_KEYS.load(Ordering::Relaxed);
+    let cm_runtime_set_write_times = CM_RUNTIME_SYSTEM_SET_WRITE_TIMES.load(Ordering::Relaxed);
     let cm_runtime_set_security = CM_RUNTIME_SYSTEM_SET_SECURITY.load(Ordering::Relaxed);
     let cm_native_lease_acquires = CM_NATIVE_SYSTEM_KEY_LEASE_ACQUIRES.load(Ordering::Relaxed);
     let cm_native_lease_closes = CM_NATIVE_SYSTEM_KEY_LEASE_CLOSES.load(Ordering::Relaxed);
@@ -6143,6 +6146,7 @@ fn lsa_rpc_handoff_specs(passed: &mut u64) {
         + cm_runtime_delete_values
         + cm_runtime_delete_keys
         + cm_runtime_rename_keys
+        + cm_runtime_set_write_times
         + cm_runtime_set_security;
     let restored_checkpoint = crate::writable_fs::snapshot_restore_seen()
         && boot_checkpoints >= 1
@@ -6181,7 +6185,7 @@ fn lsa_rpc_handoff_specs(passed: &mut u64) {
     print_u64(cm_runtime_commits);
     print_str(b" rejected=");
     print_u64(cm_runtime_rejections);
-    print_str(b" ops create/set/delete-value/delete-key/security/rename-key=");
+    print_str(b" ops create/set/delete-value/delete-key/security/rename-key/write-time=");
     print_u64(cm_runtime_create_keys);
     print_str(b"/");
     print_u64(cm_runtime_set_values);
@@ -6193,6 +6197,8 @@ fn lsa_rpc_handoff_specs(passed: &mut u64) {
     print_u64(cm_runtime_set_security);
     print_str(b"/");
     print_u64(cm_runtime_rename_keys);
+    print_str(b"/");
+    print_u64(cm_runtime_set_write_times);
     print_str(b"\n");
     print_str(b"[cm-native-keys] lease acquires/closes/active/failures=");
     print_u64(cm_native_lease_acquires);
@@ -24732,6 +24738,7 @@ pub(crate) static CM_RUNTIME_SYSTEM_SET_VALUES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CM_RUNTIME_SYSTEM_DELETE_VALUES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CM_RUNTIME_SYSTEM_DELETE_KEYS: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CM_RUNTIME_SYSTEM_RENAME_KEYS: AtomicU64 = AtomicU64::new(0);
+pub(crate) static CM_RUNTIME_SYSTEM_SET_WRITE_TIMES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static CM_RUNTIME_SYSTEM_SET_SECURITY: AtomicU64 = AtomicU64::new(0);
 /// CM-owned SYSTEM key identities acquired for native registry handles.
 pub(crate) static CM_NATIVE_SYSTEM_KEY_LEASE_ACQUIRES: AtomicU64 = AtomicU64::new(0);
@@ -27560,6 +27567,7 @@ fn build_nt_table() -> NativeServiceTable {
             ),
             (NativeService::NtDeleteKey, SSN_NT_DELETE_KEY as u32),
             (NativeService::NtRenameKey, 200),
+            (NativeService::NtSetInformationKey, 0x495),
             (
                 NativeService::NtDeleteValueKey,
                 SSN_NT_DELETE_VALUE_KEY as u32,
@@ -27863,6 +27871,8 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtCreateSectionEx, 0x42e),
             (NativeService::NtMapViewOfSectionEx, 0x451),
             (NativeService::NtFlushBuffersFileEx, SSN_NT_FLUSH_BUFFERS_FILE_EX as u32),
+            (NativeService::NtFlushProcessWriteBuffers, SSN_NT_FLUSH_PROCESS_WRITE_BUFFERS as u32),
+            (NativeService::NtWaitForMultipleObjects32, SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32 as u32),
             (NativeService::NtUnmapViewOfSectionEx, 0x4a9),
             // Workstream A batch 10 (group C): csrss spawn (table-dispatched-with-post-action).
             (NativeService::NtCreateProcess, SSN_NT_CREATE_PROCESS as u32),
@@ -31551,14 +31561,14 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
     // --- Second isolated service: the Configuration Manager (registry) over SURT.
     print_str(b"[ntos-exec] spawning the Configuration Manager as a second isolated service\n");
     let cm: &'static mut ConfigClient<CmChan<'static>> =
-        Box::leak(Box::new(ConfigClient::new(CmChan(stand_up_service(
+        Box::leak(Box::new(ConfigClient::with_clock(CmChan(stand_up_service(
             cm_server::cm_server_entry,
             CM_SUB_VADDR,
             CM_COMP_VADDR,
             CM_REQ_VADDR,
             CM_REP_VADDR,
             CONFIG_MANAGER_SERVICE_HEAP_FRAMES,
-        )))));
+        )), nt_system_time_100ns)));
     install_config_manager_client(&mut *cm);
     let svc_key = r"\Registry\Machine\System\CurrentControlSet\Services\Demo";
     check(b"exec_cm_ping", cm.ping(), &mut passed);

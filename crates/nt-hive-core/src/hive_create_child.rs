@@ -1,6 +1,6 @@
 //! Checked single-child publication for callers that already assigned and authorized security.
 
-use super::{Cell, CellId, HiveId, HiveTransaction, KeyCell, MutableHiveSet, String, Vec};
+use super::{Cell, CellId, HiveId, HiveTransaction, KeyCell, MutableHiveSet, String, Vec, WriteStamp};
 use crate::{try_encode_log_record, HiveLogOp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -26,7 +26,7 @@ pub struct OwnedPreparedCreateChild {
     child: KeyCell,
     new_len: usize,
     next_id: u64,
-    sequence: u64,
+    stamp: WriteStamp,
     record: Vec<u8>,
     entered: bool,
 }
@@ -36,7 +36,7 @@ impl core::fmt::Debug for OwnedPreparedCreateChild {
         f.debug_struct("OwnedPreparedCreateChild")
             .field("hive_id", &self.hive_id)
             .field("owner", &self.owner)
-            .field("sequence", &self.sequence)
+            .field("sequence", &self.stamp.sequence)
             .field("entered", &self.entered)
             .finish()
     }
@@ -44,7 +44,7 @@ impl core::fmt::Debug for OwnedPreparedCreateChild {
 
 impl OwnedPreparedCreateChild {
     pub fn record(&self) -> &[u8] { &self.record }
-    pub fn sequence(&self) -> u64 { self.sequence }
+    pub fn sequence(&self) -> u64 { self.stamp.sequence }
     pub fn hive_id(&self) -> HiveId { self.hive_id }
 
     /// # Safety
@@ -84,8 +84,7 @@ impl MutableHiveSet {
             return Err(CreateChildError::RetainedPublication);
         }
         let owner = self.reserve_retained_owner().ok_or(CreateChildError::InsufficientResources)?;
-        let hive = self.hives.iter_mut().find(|(id, _)| *id == hive_id)
-            .map(|(_, hive)| hive).ok_or(CreateChildError::ParentNotFound)?;
+        let hive = self.hive_to_edit(hive_id).ok_or(CreateChildError::ParentNotFound)?;
         if hive.pending_value_journal.is_some() {
             return Err(CreateChildError::RetainedPublication);
         }
@@ -112,13 +111,13 @@ impl MutableHiveSet {
             .map_err(|_| CreateChildError::InsufficientResources)?;
         let new_len = index.checked_add(1).ok_or(CreateChildError::InsufficientResources)?;
         let next_id = hive.next_id.checked_add(1).ok_or(CreateChildError::InsufficientResources)?;
-        let sequence = hive.sequence.checked_add(1).ok_or(CreateChildError::InsufficientResources)?;
+        let stamp = hive.next_stamp().ok_or(CreateChildError::InsufficientResources)?;
         if index < hive.cells.len() {
             return Err(CreateChildError::InsufficientResources);
         }
         let record = try_encode_log_record(&HiveLogOp::CreateChild {
             parent: parent_path, name, class_name, descriptor: &descriptor, kind,
-        }, sequence).map_err(|_| CreateChildError::InsufficientResources)?;
+        }, stamp).map_err(|_| CreateChildError::InsufficientResources)?;
         let child = KeyCell {
             kind,
             id: CellId(hive.next_id),
@@ -128,7 +127,8 @@ impl MutableHiveSet {
             values: Vec::new(),
             class_name: class_name.map(copy_string).transpose()?,
             security_descriptor: Some(descriptor),
-            last_write_sequence: sequence,
+            last_write_sequence: stamp.sequence,
+            last_write_time: stamp.time,
             volatile: false,
         };
         hive.cells.try_reserve(new_len - hive.cells.len())
@@ -137,7 +137,7 @@ impl MutableHiveSet {
             .map_err(|_| CreateChildError::InsufficientResources)?;
         self.retained_value_owners.push((hive_id, owner));
         Ok(OwnedPreparedCreateChild {
-            hive_id, owner, parent, child, new_len, next_id, sequence, record, entered: false,
+            hive_id, owner, parent, child, new_len, next_id, stamp, record, entered: false,
         })
     }
 
@@ -172,17 +172,17 @@ impl MutableHiveSet {
             *id == prepared.hive_id && *owner == prepared.owner) else {
             return Err((CreateChildError::RetainedPublication, prepared));
         };
-        if !prepared.entered || prepared.sequence != durable_sequence {
+        if !prepared.entered || prepared.stamp.sequence != durable_sequence {
             return Err((CreateChildError::RetainedPublication, prepared));
         }
         let Some(hive) = self.hives.iter_mut().find(|(id, _)| *id == prepared.hive_id)
             .map(|(_, hive)| hive) else {
             return Err((CreateChildError::RetainedPublication, prepared));
         };
-        if hive.sequence.checked_add(1) != Some(prepared.sequence) {
+        if hive.sequence.checked_add(1) != Some(prepared.stamp.sequence) {
             return Err((CreateChildError::RetainedPublication, prepared));
         }
-        let OwnedPreparedCreateChild { parent, child, new_len, next_id, sequence, .. } = prepared;
+        let OwnedPreparedCreateChild { parent, child, new_len, next_id, stamp, .. } = prepared;
         let id = child.id;
         while hive.cells.len() < new_len {
             hive.cells.push(None);
@@ -190,7 +190,7 @@ impl MutableHiveSet {
         hive.cells[id.0 as usize] = Some(Cell::Key(child));
         hive.key_mut(parent).expect("retained parent remains mounted").subkeys.push(id);
         hive.next_id = next_id;
-        hive.sequence = sequence;
+        hive.begin_stamped(stamp);
         hive.mark_dirty(parent);
         hive.mark_dirty(id);
         self.retained_value_owners.remove(reservation);
@@ -231,6 +231,7 @@ fn snapshot_key(key: &KeyCell) -> Result<KeyCell, CreateChildError> {
             .map(copy_slice)
             .transpose()?,
         last_write_sequence: key.last_write_sequence,
+        last_write_time: key.last_write_time,
         volatile: key.volatile,
     })
 }
@@ -361,6 +362,7 @@ impl HiveTransaction<'_> {
             class_name,
             security_descriptor: Some(security_descriptor),
             last_write_sequence: sequence,
+            last_write_time: self.hive.write_time,
             volatile,
         }));
         let parent_cell = self.hive.key_mut(parent).unwrap();
@@ -368,6 +370,7 @@ impl HiveTransaction<'_> {
         if !volatile {
             parent_cell.last_write_sequence = sequence;
         }
+        self.hive.touch(parent);
         self.hive.next_id = next_id;
         self.hive.sequence = sequence;
         Ok(id)

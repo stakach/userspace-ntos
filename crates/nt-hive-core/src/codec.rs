@@ -10,13 +10,15 @@ use nt_config_store::codec::{crc32c, Reader};
 #[path = "created_child_log.rs"]
 mod created_child_log;
 
-use crate::hive::{Cell, CellId, Hive, HiveKind, KeyCell, KeyKind, RegistryValueType, ValueCell};
+use crate::hive::{Cell, CellId, Hive, HiveKind, KeyCell, KeyKind, RegistryValueType, ValueCell, WriteStamp};
 
 pub const HIVE_IMAGE_MAGIC: [u8; 8] = *b"UNTHIVE1";
 const IMAGE_MAGIC: [u8; 8] = HIVE_IMAGE_MAGIC;
 const IMAGE_HEADER_LEN: usize = 8 + 2 + 2 + 4 + 4 + 8 + 8 + 8 + 8 + 8 + 4 + 4; // 68
 const MIN_SCHEMA_VERSION: u16 = 1;
-const SCHEMA_VERSION: u16 = 3;
+const SCHEMA_VERSION: u16 = 4;
+/// The first schema whose key records end with the last-write time.
+const KEY_TIME_SCHEMA: u16 = 4;
 
 fn key_flags(kind: KeyKind) -> u32 {
     u32::from(kind == KeyKind::SymbolicLink)
@@ -25,16 +27,27 @@ fn key_flags(kind: KeyKind) -> u32 {
 fn key_kind(schema: u16, flags: u32) -> Result<KeyKind, HiveDecodeError> {
     match (schema, flags) {
         (_, 0) => Ok(KeyKind::Ordinary),
-        (3, 1) => Ok(KeyKind::SymbolicLink),
+        (3.., 1) => Ok(KeyKind::SymbolicLink),
         _ => Err(HiveDecodeError::UnsupportedSchema),
     }
+}
+
+/// The time at the end of a key record; 0, unknown, in an older image.
+fn key_time(schema: u16, record: &mut Reader<'_>) -> Result<u64, HiveDecodeError> {
+    if schema < KEY_TIME_SCHEMA {
+        return Ok(0);
+    }
+    record.u64().ok_or(HiveDecodeError::Truncated)
 }
 
 const REC_KEY_CELL: u16 = 1;
 const REC_VALUE_CELL: u16 = 2;
 
 const LOG_MAGIC: [u8; 4] = *b"HLR1";
-const LOG_HEADER_LEN: usize = 4 + 2 + 2 + 8 + 4 + 4 + 4; // 28
+/// Magic, header length, operation, sequence, payload length, payload CRC, write time, header CRC.
+const LOG_HEADER_LEN: usize = 4 + 2 + 2 + 8 + 4 + 4 + 8 + 4; // 36
+/// A record from before records carried their write time.
+const UNTIMED_LOG_HEADER_LEN: usize = LOG_HEADER_LEN - 8;
 const OP_CREATE_KEY: u16 = 1;
 const OP_SET_VALUE: u16 = 2;
 const OP_DELETE_VALUE: u16 = 3;
@@ -45,6 +58,7 @@ const OP_CREATE_CHILD: u16 = 7;
 /// [`OP_CREATE_CHILD`]'s payload for a symbolic link key (REG_OPTION_CREATE_LINK).
 const OP_CREATE_LINK_CHILD: u16 = 8;
 const OP_RENAME_KEY: u16 = 9;
+const OP_SET_LAST_WRITE_TIME: u16 = 10;
 
 const fn is_create_child(op: u16) -> bool {
     op == OP_CREATE_CHILD || op == OP_CREATE_LINK_CHILD
@@ -136,6 +150,7 @@ pub fn try_encode_image(hive: &Hive) -> Result<Vec<u8>, HiveEncodeError> {
             None => p.u8(0),
         }
         p.u64(k.last_write_sequence);
+        p.u64(k.last_write_time);
         record_count += 1;
     }
     for v in hive.value_cells() {
@@ -321,6 +336,7 @@ fn write_key_record(p: &mut CheckedWriter, key: &KeyCell, encoded_parent: CellId
         None => p.u8(0),
     }
     p.u64(key.last_write_sequence);
+    p.u64(key.last_write_time);
 }
 
 fn write_value_record(p: &mut CheckedWriter, hive: &Hive, value: &ValueCell) {
@@ -365,7 +381,7 @@ pub(crate) fn key_record_len(key: &KeyCell) -> Result<usize, HiveEncodeError> {
     if let Some(descriptor) = &key.security_descriptor {
         len = checked_add(len, blob_record_len(descriptor.len())?)?;
     }
-    checked_add(len, 8)
+    checked_add(len, 8 + 8)
 }
 
 pub(crate) fn value_record_len(hive: &Hive, value: &ValueCell) -> Result<usize, HiveEncodeError> {
@@ -494,6 +510,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<Hive, HiveDecodeError> {
                     None
                 };
                 let seq = pr.u64().ok_or(HiveDecodeError::Truncated)?;
+                let last_write_time = key_time(schema, &mut pr)?;
                 let id = map_decoded_cell_id(&mut id_map, raw_id, &mut next_id);
                 // The root cell has no parent (encoded as 0); every other key links to its parent.
                 let parent = (raw_id.0 != root_cell)
@@ -509,6 +526,7 @@ pub fn decode_image(bytes: &[u8]) -> Result<Hive, HiveDecodeError> {
                     class_name,
                     security_descriptor,
                     last_write_sequence: seq,
+                    last_write_time,
                 });
             }
             REC_VALUE_CELL => {
@@ -652,6 +670,7 @@ pub fn image_root_subkey_count_if_valid(bytes: &[u8]) -> Result<usize, HiveDecod
                     let _security_descriptor = take_len_prefixed_slice(&mut pr)?;
                 }
                 let _last_write_sequence = pr.u64().ok_or(HiveDecodeError::Truncated)?;
+                let _ = key_time(schema, &mut pr)?;
                 if raw_id == root_cell {
                     saw_root = true;
                 } else if parent_raw == root_cell {
@@ -793,6 +812,7 @@ pub fn image_value_len_if_valid(
                     }
                 }
                 let _seq = pr.u64().ok_or(HiveDecodeError::Truncated)?;
+                let _ = key_time(schema, &mut pr)?;
 
                 if raw_id == root_cell {
                     continue;
@@ -895,15 +915,24 @@ pub enum HiveLogOp<'a> {
         path: &'a str,
         descriptor: &'a [u8],
     },
+    /// An explicit `LastWriteTime` (`KeyWriteTimeInformation`), whenever it is set.
+    SetLastWriteTime {
+        path: &'a str,
+        time: u64,
+    },
 }
 
 /// Encode one log record (spec §12.3): an `HLR1` header (op + sequence + CRCs) + payload.
-pub fn encode_log_record(op: &HiveLogOp, sequence: u64) -> Vec<u8> {
-    try_encode_log_record(op, sequence).expect("hive log encode failed")
+pub fn encode_log_record(op: &HiveLogOp, stamp: impl Into<WriteStamp>) -> Vec<u8> {
+    try_encode_log_record(op, stamp).expect("hive log encode failed")
 }
 
 /// Checked record encoding: reserve the complete header/payload before writing any bytes.
-pub fn try_encode_log_record(op: &HiveLogOp, sequence: u64) -> Result<Vec<u8>, HiveEncodeError> {
+pub fn try_encode_log_record(
+    op: &HiveLogOp,
+    stamp: impl Into<WriteStamp>,
+) -> Result<Vec<u8>, HiveEncodeError> {
+    let stamp = stamp.into();
     let payload_len = log_payload_len(op)?;
     if payload_len > u32::MAX as usize {
         return Err(HiveEncodeError::SizeOverflow);
@@ -976,17 +1005,23 @@ pub fn try_encode_log_record(op: &HiveLogOp, sequence: u64) -> Result<Vec<u8>, H
             p.blob(descriptor);
             OP_SET_KEY_SECURITY_DESCRIPTOR
         }
+        HiveLogOp::SetLastWriteTime { path, time } => {
+            p.str16(path);
+            p.u64(*time);
+            OP_SET_LAST_WRITE_TIME
+        }
     };
     let payload_crc = crc32c(&p.buf[LOG_HEADER_LEN..]);
     let header = &mut p.buf[..LOG_HEADER_LEN];
     header[..4].copy_from_slice(&LOG_MAGIC);
     header[4..6].copy_from_slice(&(LOG_HEADER_LEN as u16).to_le_bytes());
     header[6..8].copy_from_slice(&code.to_le_bytes());
-    header[8..16].copy_from_slice(&sequence.to_le_bytes());
+    header[8..16].copy_from_slice(&stamp.sequence.to_le_bytes());
     header[16..20].copy_from_slice(&(payload_len as u32).to_le_bytes());
     header[20..24].copy_from_slice(&payload_crc.to_le_bytes());
-    let record_crc = crc32c(&header[..24]);
-    header[24..28].copy_from_slice(&record_crc.to_le_bytes());
+    header[24..32].copy_from_slice(&stamp.time.to_le_bytes());
+    let record_crc = crc32c(&header[..LOG_HEADER_LEN - 4]);
+    header[LOG_HEADER_LEN - 4..].copy_from_slice(&record_crc.to_le_bytes());
     Ok(p.buf)
 }
 
@@ -1020,6 +1055,7 @@ fn log_payload_len(op: &HiveLogOp<'_>) -> Result<usize, HiveEncodeError> {
         HiveLogOp::SetKeySecurityDescriptor { path, descriptor } => {
             checked_add(str16_record_len(path)?, blob_record_len(descriptor.len())?)
         }
+        HiveLogOp::SetLastWriteTime { path, .. } => checked_add(str16_record_len(path)?, 8),
     }
 }
 
@@ -1028,37 +1064,13 @@ fn log_payload_len(op: &HiveLogOp<'_>) -> Result<usize, HiveEncodeError> {
 pub fn replay_log(hive: &mut Hive, bytes: &[u8], base: u64) -> u64 {
     let mut r = Reader::new(bytes);
     let mut last = base;
-    loop {
-        let start = bytes.len() - r.remaining();
-        let Some(magic) = r.blob_fixed::<4>() else {
-            break;
-        };
-        if magic != LOG_MAGIC {
-            break;
-        }
-        let (Some(_hsize), Some(op), Some(sequence), Some(plen), Some(pcrc), Some(rcrc)) =
-            (r.u16(), r.u16(), r.u64(), r.u32(), r.u32(), r.u32())
-        else {
-            break;
-        };
-        let Some(header) = bytes.get(start..start + LOG_HEADER_LEN) else {
-            break;
-        };
-        if crc32c(&header[..LOG_HEADER_LEN - 4]) != rcrc {
-            break;
-        }
-        let Some(payload) = r.take_slice(plen as usize) else {
-            break;
-        };
-        if crc32c(payload) != pcrc {
-            break;
-        }
-        if sequence > last {
-            if apply_log(hive, op, payload).is_err() {
+    while let Ok(Some(record)) = next_verified_log_record(bytes, &mut r) {
+        if record.sequence > last {
+            if apply_log(hive, &record).is_err() {
                 break;
             }
-            hive.align_logged_sequence(sequence);
-            last = sequence;
+            hive.align_logged_sequence(record.sequence);
+            last = record.sequence;
         }
     }
     last
@@ -1067,6 +1079,8 @@ pub fn replay_log(hive: &mut Hive, bytes: &[u8], base: u64) -> u64 {
 struct VerifiedLogRecord<'a> {
     op: u16,
     sequence: u64,
+    /// 0 in a record that does not carry its time.
+    time: u64,
     payload: &'a [u8],
 }
 
@@ -1074,7 +1088,7 @@ fn next_verified_log_record<'a>(
     bytes: &'a [u8],
     reader: &mut Reader<'a>,
 ) -> Result<Option<VerifiedLogRecord<'a>>, HiveLogReplayError> {
-    if reader.remaining() < LOG_HEADER_LEN {
+    if reader.remaining() < UNTIMED_LOG_HEADER_LEN {
         return Ok(None);
     }
     let start = bytes.len() - reader.remaining();
@@ -1082,19 +1096,24 @@ fn next_verified_log_record<'a>(
     if magic != LOG_MAGIC {
         return Err(HiveLogReplayError::BadMagic);
     }
-    let header_size = reader.u16().ok_or(HiveLogReplayError::Truncated)?;
+    let header_len = usize::from(reader.u16().ok_or(HiveLogReplayError::Truncated)?);
+    if header_len != LOG_HEADER_LEN && header_len != UNTIMED_LOG_HEADER_LEN {
+        return Err(HiveLogReplayError::UnsupportedHeader);
+    }
+    let Some(header) = bytes.get(start..start + header_len) else {
+        return Ok(None);
+    };
     let op = reader.u16().ok_or(HiveLogReplayError::Truncated)?;
     let sequence = reader.u64().ok_or(HiveLogReplayError::Truncated)?;
     let payload_len = reader.u32().ok_or(HiveLogReplayError::Truncated)? as usize;
     let payload_crc = reader.u32().ok_or(HiveLogReplayError::Truncated)?;
+    let time = if header_len == LOG_HEADER_LEN {
+        reader.u64().ok_or(HiveLogReplayError::Truncated)?
+    } else {
+        0
+    };
     let record_crc = reader.u32().ok_or(HiveLogReplayError::Truncated)?;
-    if header_size as usize != LOG_HEADER_LEN {
-        return Err(HiveLogReplayError::UnsupportedHeader);
-    }
-    let header = bytes
-        .get(start..start + LOG_HEADER_LEN)
-        .ok_or(HiveLogReplayError::Truncated)?;
-    if crc32c(&header[..LOG_HEADER_LEN - 4]) != record_crc {
+    if crc32c(&header[..header_len - 4]) != record_crc {
         return Err(HiveLogReplayError::BadChecksum);
     }
     let Some(payload) = reader.take_slice(payload_len) else {
@@ -1103,7 +1122,7 @@ fn next_verified_log_record<'a>(
     if crc32c(payload) != payload_crc {
         return Err(HiveLogReplayError::BadChecksum);
     }
-    Ok(Some(VerifiedLogRecord { op, sequence, payload }))
+    Ok(Some(VerifiedLogRecord { op, sequence, time, payload }))
 }
 
 fn try_replay_log_with_tail_policy(
@@ -1115,12 +1134,11 @@ fn try_replay_log_with_tail_policy(
     let mut r = Reader::new(bytes);
     let mut last = base;
     while !r.is_empty() {
-        let Some(VerifiedLogRecord { op, sequence, payload }) =
-            next_verified_log_record(bytes, &mut r)?
-        else {
+        let Some(record) = next_verified_log_record(bytes, &mut r)? else {
             if allow_torn_tail { break; }
             return Err(HiveLogReplayError::Truncated);
         };
+        let VerifiedLogRecord { op, sequence, payload, .. } = record;
         if !allow_torn_tail {
             if sequence <= last {
                 return Err(HiveLogReplayError::NonAdvancingSequence);
@@ -1135,7 +1153,7 @@ fn try_replay_log_with_tail_policy(
             validate_log_payload(op, payload)?;
         }
         if sequence > last {
-            apply_log(hive, op, payload)?;
+            apply_log(hive, &record)?;
             hive.align_logged_sequence(sequence);
             last = sequence;
         }
@@ -1286,6 +1304,10 @@ fn validate_log_payload(op: u16, payload: &[u8]) -> Result<(), HiveLogReplayErro
             r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
             r.blob().ok_or(HiveLogReplayError::InvalidPayload)?;
         }
+        OP_SET_LAST_WRITE_TIME => {
+            r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
+            r.u64().ok_or(HiveLogReplayError::InvalidPayload)?;
+        }
         _ => return Err(HiveLogReplayError::UnsupportedOperation(op)),
     }
     if !r.is_empty() {
@@ -1294,7 +1316,19 @@ fn validate_log_payload(op: u16, payload: &[u8]) -> Result<(), HiveLogReplayErro
     Ok(())
 }
 
-fn apply_log(hive: &mut Hive, op: u16, payload: &[u8]) -> Result<(), HiveLogReplayError> {
+/// Apply one record to `hive`, stamped with the time the record carries.
+fn apply_log(hive: &mut Hive, record: &VerifiedLogRecord<'_>) -> Result<(), HiveLogReplayError> {
+    let live_time = core::mem::replace(&mut hive.write_time, record.time);
+    let applied = apply_log_operation(hive, record.op, record.payload);
+    hive.write_time = live_time;
+    applied
+}
+
+fn apply_log_operation(
+    hive: &mut Hive,
+    op: u16,
+    payload: &[u8],
+) -> Result<(), HiveLogReplayError> {
     if is_create_child(op) {
         return created_child_log::apply(hive, payload, created_child_kind(op));
     }
@@ -1352,6 +1386,13 @@ fn apply_log(hive: &mut Hive, op: u16, payload: &[u8]) -> Result<(), HiveLogRepl
                 }
             }
         }
+        OP_SET_LAST_WRITE_TIME => {
+            if let (Some(path), Some(time)) = (r.str16(), r.u64()) {
+                if let Some(key) = hive.open_key(&path) {
+                    hive.set_last_write_time(key, time);
+                }
+            }
+        }
         _ => {}
     }
     Ok(())
@@ -1370,6 +1411,7 @@ impl Hive {
             generation,
             sequence,
             clean_sequence: sequence,
+            write_time: 0,
         }
     }
     fn insert_key(&mut self, k: KeyCell) {

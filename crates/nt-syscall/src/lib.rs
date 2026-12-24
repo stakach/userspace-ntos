@@ -59,6 +59,8 @@ pub enum NativeService {
     NtDuplicateObject,
     NtWaitForSingleObject,
     NtWaitForMultipleObjects,
+    /// The same wait over an array of `LONG` handles.
+    NtWaitForMultipleObjects32,
     NtSignalAndWaitForSingleObject,
     NtQueryObject,
     // Global atom table
@@ -88,6 +90,7 @@ pub enum NativeService {
     NtSetVolumeInformationFile,
     NtFlushBuffersFile,
     NtFlushBuffersFileEx,
+    NtFlushProcessWriteBuffers,
     NtCreateIoCompletion,
     NtOpenIoCompletion,
     NtQueryIoCompletion,
@@ -359,6 +362,7 @@ pub enum NativeService {
     NtCancelSynchronousIoFile,
     /// Give an open registry key a new name.
     NtRenameKey,
+    NtSetInformationKey,
     /// Reserve a range of UUID timestamps.
     NtAllocateUuids,
     /// Remove a batch of completion packets, optionally alertably.
@@ -390,6 +394,7 @@ impl NativeService {
             NtDuplicateObject => "NtDuplicateObject",
             NtWaitForSingleObject => "NtWaitForSingleObject",
             NtWaitForMultipleObjects => "NtWaitForMultipleObjects",
+            NtWaitForMultipleObjects32 => "NtWaitForMultipleObjects32",
             NtSignalAndWaitForSingleObject => "NtSignalAndWaitForSingleObject",
             NtQueryObject => "NtQueryObject",
             NtAddAtom => "NtAddAtom",
@@ -417,6 +422,7 @@ impl NativeService {
             NtSetVolumeInformationFile => "NtSetVolumeInformationFile",
             NtFlushBuffersFile => "NtFlushBuffersFile",
             NtFlushBuffersFileEx => "NtFlushBuffersFileEx",
+            NtFlushProcessWriteBuffers => "NtFlushProcessWriteBuffers",
             NtCreateIoCompletion => "NtCreateIoCompletion",
             NtOpenIoCompletion => "NtOpenIoCompletion",
             NtQueryIoCompletion => "NtQueryIoCompletion",
@@ -632,6 +638,7 @@ impl NativeService {
             NtSetInformationVirtualMemory => "NtSetInformationVirtualMemory",
             NtAllocateVirtualMemoryEx => "NtAllocateVirtualMemoryEx",
             NtRenameKey => "NtRenameKey",
+            NtSetInformationKey => "NtSetInformationKey",
             NtAllocateUuids => "NtAllocateUuids",
             NtRemoveIoCompletionEx => "NtRemoveIoCompletionEx",
             NtCompareObjects => "NtCompareObjects",
@@ -675,6 +682,8 @@ impl NativeService {
         NativeService::NtSetInformationFile,
         NativeService::NtFlushBuffersFile,
         NativeService::NtFlushBuffersFileEx,
+        NativeService::NtFlushProcessWriteBuffers,
+        NativeService::NtWaitForMultipleObjects32,
         NativeService::NtCreateIoCompletion,
         NativeService::NtOpenIoCompletion,
         NativeService::NtQueryIoCompletion,
@@ -899,6 +908,7 @@ impl NativeService {
         NativeService::NtSetInformationVirtualMemory,
         NativeService::NtAllocateVirtualMemoryEx,
         NativeService::NtRenameKey,
+        NativeService::NtSetInformationKey,
         NativeService::NtAllocateUuids,
         NativeService::NtRemoveIoCompletionEx,
         NativeService::NtCompareObjects,

@@ -1,6 +1,7 @@
 use crate::snapshot_test_device::CachedDisk;
 use crate::{
-    publish_anchored_hive_child, publish_anchored_hive_delete_key, publish_anchored_hive_rename_key,
+    publish_anchored_hive_child, publish_anchored_hive_delete_key, publish_anchored_hive_last_write_time,
+    publish_anchored_hive_rename_key,
     publish_anchored_hive_delete_value, publish_anchored_hive_security,
     publish_anchored_hive_value, AnchoredWalPublication, AsyncSnapshotHeaderRecheck,
     AsyncSnapshotIoKind, AsyncWalSnapshotAnchorUpdate, HiveLogWalPayload, OwnedBoundedBlockRange,
@@ -1032,6 +1033,27 @@ fn only_the_exact_anchor_publishes_a_rename() {
         if let Err((error, prepared, receipt)) = published {
             assert_eq!((file_id, error), (10, HiveWalPublicationError::WrongPayload));
             assert!(set.release_unentered_owned_rename_key(prepared).is_err());
+            core::mem::forget((receipt, disk));
+        }
+    }
+}
+
+#[test]
+fn only_the_exact_anchor_publishes_an_explicit_key_time() {
+    for file_id in [9, 10] {
+        let (mut set, _, leaf) = mounted_leaf_for_deletion();
+        let before = set.hive(7).unwrap().last_write_time(leaf);
+        let prepared = set.prepare_owned_last_write_time(7, leaf, "Leaf", 42).unwrap();
+        let payload = crate::encode_hive_log_wal_payload(HiveLogWalPayload {
+            file_id, expected_log_len: 0, path: LOG, record: prepared.record(),
+        }).unwrap();
+        let (disk, receipt) = anchored_payload(payload);
+        let published = publish_anchored_hive_last_write_time(&mut set, prepared, receipt, 9, 0, LOG);
+        let expected = if file_id == 9 { Some(42) } else { before };
+        assert_eq!(set.hive(7).unwrap().last_write_time(leaf), expected);
+        if let Err((error, prepared, receipt)) = published {
+            assert_eq!((file_id, error), (10, HiveWalPublicationError::WrongPayload));
+            assert!(set.release_unentered_owned_last_write_time(prepared).is_err());
             core::mem::forget((receipt, disk));
         }
     }

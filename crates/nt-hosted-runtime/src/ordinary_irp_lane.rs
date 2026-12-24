@@ -28,6 +28,8 @@ pub enum OrdinaryPrimaryDisposition {
     ParkedServiceWait,
     /// The primary retains a dispatch that depends on child work.
     RetainedChildWork,
+    /// The primary's current dispatch is parked under a nested child that still runs.
+    ParkedUnderChild,
     /// No admissible primary disposition has been established.
     Busy,
 }
@@ -41,9 +43,11 @@ pub const fn select_ordinary_irp_lane(
     match primary {
         OrdinaryPrimaryDisposition::Idle => OrdinaryIrpLane::Primary,
         OrdinaryPrimaryDisposition::ParkedServiceWait
-        | OrdinaryPrimaryDisposition::RetainedChildWork if worker_ready => OrdinaryIrpLane::Worker,
+        | OrdinaryPrimaryDisposition::RetainedChildWork
+        | OrdinaryPrimaryDisposition::ParkedUnderChild if worker_ready => OrdinaryIrpLane::Worker,
         OrdinaryPrimaryDisposition::ParkedServiceWait
         | OrdinaryPrimaryDisposition::RetainedChildWork
+        | OrdinaryPrimaryDisposition::ParkedUnderChild
         | OrdinaryPrimaryDisposition::Busy => OrdinaryIrpLane::Busy,
     }
 }
@@ -385,5 +389,13 @@ mod tests {
         assert_eq!(select(Primary::Busy, true), Lane::Busy);
         // A waiting primary with no idle worker cannot admit it.
         assert_eq!(select(Primary::ParkedServiceWait, false), Lane::Busy);
+    }
+
+    /// #850, run 51658360809: a storage driver's START was parked under a nested child while the
+    /// disk's START, forwarded to the same driver, was refused with STATUS_DEVICE_BUSY.
+    #[test]
+    fn a_primary_parked_under_a_nested_child_hands_the_next_irp_to_an_idle_worker() {
+        assert_eq!(select(Primary::ParkedUnderChild, true), Lane::Worker);
+        assert_eq!(select(Primary::ParkedUnderChild, false), Lane::Busy);
     }
 }

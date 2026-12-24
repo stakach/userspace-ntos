@@ -32,6 +32,9 @@ mod delete;
 pub use delete::{
     DeleteKeyEditError, DeleteValueEditError, OwnedPreparedDeleteKey, OwnedPreparedDeleteValue,
 };
+#[path = "hive_last_write_time.rs"]
+mod hive_last_write_time;
+pub use hive_last_write_time::{LastWriteTimeError, OwnedPreparedLastWriteTime};
 #[path = "hive_rename.rs"]
 mod rename;
 pub use rename::{
@@ -79,6 +82,21 @@ pub enum KeyKind {
     SymbolicLink,
 }
 
+/// When one logged write happened: its place in the hive's journal and its system time, in 100 ns
+/// units since 1601. A time of 0 is unknown.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WriteStamp {
+    pub sequence: u64,
+    pub time: u64,
+}
+
+impl From<u64> for WriteStamp {
+    /// A write whose time is unknown.
+    fn from(sequence: u64) -> Self {
+        Self { sequence, time: 0 }
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct KeyCell {
     pub kind: KeyKind,
@@ -90,6 +108,8 @@ pub(crate) struct KeyCell {
     pub class_name: Option<String>,
     pub security_descriptor: Option<Vec<u8>>,
     pub last_write_sequence: u64,
+    /// `LastWriteTime`: the last change to the key, its values or its subkey list.
+    pub last_write_time: u64,
     pub volatile: bool,
 }
 
@@ -199,6 +219,8 @@ pub struct Hive {
     pub generation: u64,
     pub sequence: u64,
     pub(crate) clean_sequence: u64,
+    /// The time the next writes are stamped with.
+    pub(crate) write_time: u64,
 }
 
 /// A bounded undo transaction over one hive.
@@ -214,6 +236,7 @@ pub struct HiveTransaction<'a> {
     original_generation: u64,
     original_sequence: u64,
     original_clean_sequence: u64,
+    original_write_time: u64,
     original_cells: Vec<(usize, Option<Cell>)>,
     committed: bool,
 }
@@ -389,6 +412,14 @@ impl Drop for HiveTransaction<'_> {
         if !self.committed {
             self.rollback();
         }
+        self.hive.write_time = self.original_write_time;
+    }
+}
+
+impl HiveTransaction<'_> {
+    /// Set the time that this transaction's following writes carry.
+    pub fn set_write_time(&mut self, time: u64) {
+        self.hive.write_time = time;
     }
 }
 
@@ -578,6 +609,7 @@ impl Hive {
             generation: 0,
             sequence: 0,
             clean_sequence: 0,
+            write_time: 0,
         };
         h.root = h.alloc_key(None, "");
         h
@@ -595,6 +627,7 @@ impl Hive {
             original_generation: self.generation,
             original_sequence: self.sequence,
             original_clean_sequence: self.clean_sequence,
+            original_write_time: self.write_time,
             hive: self,
             original_cells: Vec::new(),
             committed: false,
@@ -730,6 +763,7 @@ impl Hive {
             class_name: None,
             security_descriptor: None,
             last_write_sequence: self.sequence,
+            last_write_time: self.write_time,
             volatile: parent.is_some_and(|parent| self.is_volatile(parent)),
         }));
         id
@@ -850,7 +884,7 @@ impl Hive {
         let id = self.alloc_key(Some(parent), name);
         self.key_mut(id).unwrap().volatile = volatile;
         self.key_mut(parent).unwrap().subkeys.push(id);
-        if !volatile { self.mark_dirty(parent); }
+        if volatile { self.touch(parent); } else { self.mark_dirty(parent); }
         self.mark_dirty(id);
         id
     }
@@ -927,7 +961,42 @@ impl Hive {
         self.key(key).is_some_and(|cell| cell.volatile)
     }
 
+    /// Set the time that the following writes carry. A hive without one leaves key times alone.
+    pub fn set_write_time(&mut self, time: u64) {
+        self.write_time = time;
+    }
+
+    /// The stamp of the next logged write, or `None` when the journal is exhausted.
+    pub(crate) fn next_stamp(&self) -> Option<WriteStamp> {
+        Some(WriteStamp { sequence: self.sequence.checked_add(1)?, time: self.write_time })
+    }
+
+    /// The current write time, at a sequence its journal owner assigned.
+    pub fn stamp_at(&self, sequence: u64) -> WriteStamp {
+        WriteStamp { sequence, time: self.write_time }
+    }
+
+    /// Make `stamp` the write being published.
+    pub(crate) fn begin_stamped(&mut self, stamp: WriteStamp) {
+        self.sequence = stamp.sequence;
+        self.write_time = stamp.time;
+    }
+
+    pub fn last_write_time(&self, key: CellId) -> Option<u64> {
+        Some(self.key(key)?.last_write_time)
+    }
+
+    /// Record a change to a key's own data, values or subkey list.
+    fn touch(&mut self, key: CellId) {
+        let time = self.write_time;
+        if time == 0 { return; }
+        if let Some(key) = self.key_mut(key) {
+            key.last_write_time = time;
+        }
+    }
+
     fn mark_dirty(&mut self, id: CellId) {
+        self.touch(id);
         if self.is_volatile(id) || self.value(id).is_some_and(|value| self.is_volatile(value.parent_key)) { return; }
         let seq = self.sequence;
         match self
@@ -1036,6 +1105,7 @@ impl Hive {
                     v.data_blob = data_blob;
                     v.last_write_sequence = seq;
                 }
+                self.touch(key);
                 self.mark_dirty(vid);
                 true
             }
@@ -1089,6 +1159,7 @@ impl Hive {
             value.value_type = value_type;
             value.data_blob = source_blob;
             value.last_write_sequence = seq;
+            self.touch(key);
             self.mark_dirty(vid);
             return true;
         }
@@ -1133,6 +1204,7 @@ impl Hive {
             value.value_type = value_type;
             value.data_blob = data_blob;
             value.last_write_sequence = seq;
+            self.touch(key);
             self.mark_dirty(vid);
             return true;
         }
@@ -1210,6 +1282,8 @@ impl Hive {
             if !volatile {
                 parent.last_write_sequence = seq;
                 self.mark_dirty(parent_id);
+            } else {
+                self.touch(parent_id);
             }
         } else {
             return Err(DeleteKeyError::NotFound);
@@ -1598,7 +1672,11 @@ pub struct MutableHiveSet {
     mounts: HiveMountTable,
     hives: Vec<(HiveId, Hive)>,
     retained_value_owners: Vec<(HiveId, u64)>,
+    clock: Option<WriteClock>,
 }
+
+/// Reads the system time a registry write is stamped with, in 100 ns units since 1601.
+pub type WriteClock = fn() -> u64;
 
 // A retained edit can move between sets before publication. An owner number must therefore
 // distinguish the exact preparation across sets, including independently constructed sets.
@@ -1610,7 +1688,22 @@ impl MutableHiveSet {
             mounts: HiveMountTable::new(),
             hives: Vec::new(),
             retained_value_owners: Vec::new(),
+            clock: None,
         }
+    }
+
+    /// Stamp every edit made through this set with the time `clock` reads when it begins.
+    pub fn with_clock(clock: WriteClock) -> Self {
+        Self { clock: Some(clock), ..Self::new() }
+    }
+
+    /// The mounted hive an edit is about to begin on.
+    fn hive_to_edit(&mut self, hive_id: HiveId) -> Option<&mut Hive> {
+        let (_, hive) = self.hives.iter_mut().find(|(id, _)| *id == hive_id)?;
+        if let Some(clock) = self.clock {
+            hive.set_write_time(clock());
+        }
+        Some(hive)
     }
 
     fn reserve_retained_owner(&mut self) -> Option<u64> {
@@ -1692,10 +1785,7 @@ impl MutableHiveSet {
         if self.retained_value_owners.iter().any(|(id, _)| *id == hive_id) {
             return None;
         }
-        self.hives
-            .iter_mut()
-            .find(|(id, _)| *id == hive_id)
-            .map(|(_, hive)| hive)
+        self.hive_to_edit(hive_id)
     }
 
     /// Mark one mounted hive's current contents as checkpointed.

@@ -1390,6 +1390,7 @@ fn hive_image_compacts_sparse_cell_ids_on_decode() {
         generation: 7,
         sequence: 9,
         clean_sequence: 9,
+        write_time: 0,
     };
     h.cells.resize_with(1025, || None);
     h.cells[64] = Some(Cell::Key(KeyCell {
@@ -1403,6 +1404,7 @@ fn hive_image_compacts_sparse_cell_ids_on_decode() {
         class_name: None,
         security_descriptor: None,
         last_write_sequence: 1,
+        last_write_time: 0,
     }));
     h.cells[512] = Some(Cell::Key(KeyCell {
         kind: crate::KeyKind::Ordinary,
@@ -1415,6 +1417,7 @@ fn hive_image_compacts_sparse_cell_ids_on_decode() {
         class_name: None,
         security_descriptor: None,
         last_write_sequence: 2,
+        last_write_time: 0,
     }));
     h.cells[1024] = Some(Cell::Value(ValueCell {
         id: CellId(1024),
@@ -1450,6 +1453,7 @@ fn large_sparse_hive_decode_preserves_forward_links_and_shared_blobs() {
         generation: 7,
         sequence: 9,
         clean_sequence: 9,
+        write_time: 0,
     };
     hive.cells.resize_with(FIRST_CELL + COUNT * 2, || None);
     hive.cells[64] = Some(Cell::Key(KeyCell {
@@ -1465,6 +1469,7 @@ fn large_sparse_hive_decode_preserves_forward_links_and_shared_blobs() {
         class_name: None,
         security_descriptor: None,
         last_write_sequence: 1,
+        last_write_time: 0,
     }));
     for i in 0..COUNT {
         let key_id = CellId((FIRST_CELL + i * 2) as u64);
@@ -1488,6 +1493,7 @@ fn large_sparse_hive_decode_preserves_forward_links_and_shared_blobs() {
             class_name: None,
             security_descriptor: None,
             last_write_sequence: 2,
+            last_write_time: 0,
         }));
         let data = if i % 2 == 0 {
             b"shared".to_vec()

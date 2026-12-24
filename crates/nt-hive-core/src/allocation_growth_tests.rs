@@ -11,7 +11,8 @@ use std::process::Command;
 const CHILD_ENV: &str = "NT_HIVE_FRAGMENTED_GROWTH_CHILD";
 const TEST_NAME: &str =
     "allocation_growth_tests::set_value_growth_survives_native_fragmented_span_limit";
-const OBSERVED_REFUSED_BYTES: usize = 1_172_160;
+/// The refused 1,172,160-byte request doubled an arena of this many 160-byte cells.
+const OBSERVED_CELLS: usize = 3_663;
 const AVAILABLE_SPAN_BYTES: usize = 584_192;
 
 static SPAN_LIMIT: AtomicUsize = AtomicUsize::new(0);
@@ -108,8 +109,7 @@ fn set_value_growth_survives_native_fragmented_span_limit() {
 
     let cell_bytes = core::mem::size_of::<Option<Cell>>();
     let doubled_cell_bytes = cell_bytes.checked_mul(2).unwrap();
-    assert_eq!(OBSERVED_REFUSED_BYTES % doubled_cell_bytes, 0);
-    let imported_like_capacity = OBSERVED_REFUSED_BYTES / doubled_cell_bytes;
+    let imported_like_capacity = OBSERVED_CELLS;
     let mut hive = Hive::new(HiveKind::Software);
     assert!(hive.reserve_cells(imported_like_capacity - hive.cells.len()));
     let prepared_len = imported_like_capacity;

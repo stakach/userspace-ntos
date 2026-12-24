@@ -83,6 +83,7 @@ impl<P: HiveIoProvider> HiveManager<P> {
                 durable: false,
             });
         };
+        let stamp = prepared.stamp_at(self.next_log_sequence);
         let record = try_encode_log_record(
             &HiveLogOp::SetValue {
                 path,
@@ -90,7 +91,7 @@ impl<P: HiveIoProvider> HiveManager<P> {
                 value_type,
                 data,
             },
-            self.next_log_sequence,
+            stamp,
         )
         .map_err(HiveSetValueError::Encode)?;
 
