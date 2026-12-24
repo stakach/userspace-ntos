@@ -1,6 +1,6 @@
-//! win32k waiting for a page of its client's view that a driver must read.
+//! win32k's access to a page of its client's view that is guarded or that a driver must read.
 //!
-//! The page-in workers read the page as they would for the client's own thread. win32k repeats its
+//! A guard page raises its exception for the thread that called win32k, once. The page-in workers read the page as they would for the client's own thread. win32k repeats its
 //! instruction until the page is there or the failure is reported.
 
 use nt_user_host::process_identity::ProcessIdentity;
@@ -24,6 +24,35 @@ struct Read {
 
 static mut READS: Vec<Read> = Vec::new();
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+unsafe fn as_caller<R>(
+    handler: &mut ExecNtHandler,
+    caller: ProviderLogicalCaller,
+    pi: usize,
+    run: impl FnOnce(&mut ExecNtHandler) -> R,
+) -> Option<R> {
+    with_pagein_caller_target_context(
+        handler, caller.pi(), pi, u64::from(caller.thread().thread_id()), caller.badge(),
+        0, 0, 0, false, 0, run,
+    )
+}
+
+/// win32k, called by `caller`, was refused `page`. Ask again as that thread, which takes the guard
+/// off a guard page. `Ok` when the page can be used after all.
+pub(crate) unsafe fn access(
+    caller: Option<ProviderLogicalCaller>,
+    client: u64,
+    page: u64,
+    write: bool,
+) -> Result<(), u32> {
+    let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
+    let (Some(caller), Ok(pi), false) = (caller, usize::try_from(client), handler.is_null()) else {
+        return Err(nt_address_space::STATUS_ACCESS_VIOLATION);
+    };
+    let access = if write { FaultAccess::Write } else { FaultAccess::Read };
+    as_caller(&mut *handler, caller, pi, |handler| handler.prepare_copy_page(pi, page, access))
+        .unwrap_or(Err(nt_address_space::STATUS_ACCESS_VIOLATION))
+}
 
 /// win32k, called by `caller`, was refused `page` because a driver must read it first. `Ok` when
 /// it is being read and the instruction can be repeated.
@@ -56,11 +85,9 @@ pub(crate) unsafe fn fault(
     let access = if write { FaultAccess::Write } else { FaultAccess::Read };
     // The worker serves the handler's current thread; that is the client's. Its Reply stays with
     // the call win32k is running.
-    let submitted = with_pagein_caller_target_context(
-        handler, caller.pi(), pi, u64::from(caller.thread().thread_id()), caller.badge(),
-        0, 0, 0, false, 0,
-        |handler| routed_pagein_source::submit(handler, coordinator, pi, page, access, 0),
-    )
+    let submitted = as_caller(handler, caller, pi, |handler| {
+        routed_pagein_source::submit(handler, coordinator, pi, page, access, 0)
+    })
     .unwrap_or(Err(STATUS_IN_PAGE_ERROR));
     trace(token, pi, page, submitted.as_ref().map_or_else(|status| *status, |_| 0));
     submitted?.ok_or(STATUS_IN_PAGE_ERROR)?;

@@ -7327,7 +7327,8 @@ unsafe fn pump_client_view_write(ch: &PumpChannel, addr: u64, fsr: u64) -> bool 
 }
 
 /// What win32k's fault becomes when the client's rules refuse its access to a view: an exception,
-/// as for the client's own access, or a wait for the driver that has to read the page.
+/// as for the client's own access, the exception of
+/// a guard page, or a wait for the driver that has to read the page.
 #[inline(never)]
 unsafe fn pump_client_view_refusal(
     ch: &PumpChannel,
@@ -7340,9 +7341,25 @@ unsafe fn pump_client_view_refusal(
     match crate::win32k_glue::client_view_access(
         addr & !0xFFF, ch.client_pi, ch.client_generation, ch.pml4, fsr & 2 != 0,
     )? {
-        Err(nt_address_space::STATUS_ACCESS_VIOLATION) => {
-            Some(hosted_seh_pump::CpuFault::Exception)
-        }
+        // MiAccessCheck decides for the calling thread, not for the process the executive is
+        // serving, and takes the guard off a guard page.
+        Err(
+            nt_address_space::STATUS_ACCESS_VIOLATION
+            | nt_address_space::copy::STATUS_GUARD_PAGE_VIOLATION,
+        ) => Some(
+            match crate::service_sec_image::provider_view_pagein::access(
+                ch.logical_caller, ch.client_pi, addr & !0xFFF, fsr & 2 != 0,
+            ) {
+                Ok(()) => hosted_seh_pump::CpuFault::PageAway,
+                Err(nt_address_space::STATUS_ACCESS_VIOLATION) => {
+                    hosted_seh_pump::CpuFault::Exception
+                }
+                Err(nt_address_space::copy::STATUS_GUARD_PAGE_VIOLATION) => {
+                    hosted_seh_pump::CpuFault::GuardPage
+                }
+                Err(status) => hosted_seh_pump::CpuFault::PageFailed(status),
+            },
+        ),
         // STATUS_IN_PAGE_ERROR
         Err(0xC000_0006) => Some(
             match crate::service_sec_image::provider_view_pagein::fault(

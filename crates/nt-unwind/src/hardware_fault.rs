@@ -7,6 +7,7 @@ use alloc::vec;
 
 use crate::ExceptionRecord;
 
+pub const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
 pub const STATUS_ACCESS_VIOLATION: u32 = 0xc000_0005;
 pub const STATUS_IN_PAGE_ERROR: u32 = 0xc000_0006;
 pub const STATUS_ILLEGAL_INSTRUCTION: u32 = 0xc000_001d;
@@ -45,6 +46,11 @@ pub fn in_page_error(page_fault: ExceptionRecord, status: u32) -> ExceptionRecor
     ExceptionRecord { code: STATUS_IN_PAGE_ERROR, information, ..page_fault }
 }
 
+/// The same access when it was the first to a guard page.
+pub fn guard_page(page_fault: ExceptionRecord) -> ExceptionRecord {
+    ExceptionRecord { code: STATUS_GUARD_PAGE_VIOLATION, ..page_fault }
+}
+
 /// Translate only unambiguous delivered seL4 UserException vectors. The error code is the
 /// architecture's vector-specific code, not an NTSTATUS.
 pub fn user_exception(
@@ -74,6 +80,14 @@ mod tests {
         assert_eq!(record.flags, 0);
         assert_eq!(record.address, 0x1234);
         assert_eq!(record.information, vec![1, 0x5678, 0xc000_0185]);
+    }
+
+    #[test]
+    fn guard_page_keeps_the_access_of_the_page_fault() {
+        let record = guard_page(page_fault(0x1234, 0x5678, 0x6, false).unwrap());
+        assert_eq!(record.code, STATUS_GUARD_PAGE_VIOLATION);
+        assert_eq!((record.flags, record.address), (0, 0x1234));
+        assert_eq!(record.information, vec![1, 0x5678]);
     }
 
     #[test]
