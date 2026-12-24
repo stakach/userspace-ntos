@@ -807,7 +807,6 @@ unsafe fn process_output(
     continuation: HostedNativeContinuation,
     terminal: &mut NativeTerminal,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
     completion_effect: &mut Option<nt_user_callback::CompletedEffect>,
 ) -> Result<(), u32> {
     if continuation.return_target.is_abandoned()
@@ -902,8 +901,8 @@ unsafe fn process_output(
         class_output_receipt(identity, ClassOutputReceiptStage::Capture { bytes, hash });
         Some((bytes, hash))
     });
-    let effect = match (procs.get(pi), pfilled.get_mut(pi)) {
-        (Some(process), Some(filled)) if process.pml4 != 0 => {
+    let effect = match procs.get(pi) {
+        Some(process) if process.pml4 != 0 => {
             process_completed_user_callback_outer_dispatch(
                 nt_handler,
                 pi,
@@ -911,8 +910,6 @@ unsafe fn process_output(
                 client.badge,
                 client.tid,
                 dispatch,
-                filled,
-                process.faults as usize,
                 process.scratch_base,
             )
         }
@@ -1003,25 +1000,22 @@ unsafe fn retire_reply(continuation: HostedNativeContinuation) -> Result<(), u32
 pub(super) unsafe fn drain(
     nt_handler: &mut ExecNtHandler,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
 ) -> u64 {
-    drain_for(nt_handler, procs, pfilled, None)
+    drain_for(nt_handler, procs, None)
 }
 
 pub(super) unsafe fn drain_exact_page_holder(
     nt_handler: &mut ExecNtHandler,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
     page: nt_user_callback::SharedPageLeaseIdentity,
     dispatch: LaneDispatchIdentity,
 ) -> u64 {
-    drain_for(nt_handler, procs, pfilled, Some((page, dispatch)))
+    drain_for(nt_handler, procs, Some((page, dispatch)))
 }
 
 unsafe fn drain_for(
     nt_handler: &mut ExecNtHandler,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
     exact: Option<(nt_user_callback::SharedPageLeaseIdentity, LaneDispatchIdentity)>,
 ) -> u64 {
     // A preexisting shared-return row has no page/client identity, so an exact Receive
@@ -1081,7 +1075,7 @@ unsafe fn drain_for(
                 match stage_route(hosted_terminal_shape(step), stage == TerminalStage::Output) {
                     StageRoute::Callback => deliver_callback_stage(step, attempt, stage),
                     StageRoute::Output =>
-                        deliver_output_stage(nt_handler, procs, pfilled, step, attempt, stage),
+                        deliver_output_stage(nt_handler, procs, step, attempt, stage),
                     StageRoute::Mechanism => deliver_mechanism_stage(step, attempt, stage),
                 }
             }
@@ -1217,7 +1211,6 @@ unsafe fn deliver_callback_stage(
 unsafe fn deliver_output_stage(
     nt_handler: &mut ExecNtHandler,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
     step: HostedTerminalStep,
     mut attempt: nt_component_suspension::TerminalAttempt,
     stage: TerminalStage,
@@ -1232,7 +1225,7 @@ unsafe fn deliver_output_stage(
         .expect("terminal output lost its retained payload");
     let mut completion_effect = None;
     let result = process_output(nt_handler, continuation, &mut payload,
-        procs, pfilled, &mut completion_effect);
+        procs, &mut completion_effect);
     if let Err(status) = result {
         let trace = HOSTED_OUTPUT_FAILURE_TRACES.fetch_add(1, Ordering::Relaxed) + 1;
         if trace <= 16 || trace.is_power_of_two() {

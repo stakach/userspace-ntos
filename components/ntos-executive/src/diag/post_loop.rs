@@ -45,7 +45,6 @@ pub(super) unsafe fn report(
     let Message { badge, mi, m0, m1, m3, .. } = lp.msg;
     let root_add_device_turn = lp.ingress.parked_turns.add_device();
     let procs = &mut *lp.procs.procs;
-    let pfilled = &mut *lp.procs.pfilled;
     let csrss_process_handle = lp.procs.csrss_process_handle;
     let primary_pi = lp.procs.primary_pi;
     let hosted_loaded_images = &mut *lp.images.hosted_loaded_images;
@@ -189,7 +188,6 @@ pub(super) unsafe fn report(
         &reg,
         ntdll,
         procs,
-        pfilled,
     );
     dump_interactive_logon_quiesce(
         &nt_handler,
@@ -197,7 +195,6 @@ pub(super) unsafe fn report(
         &reg,
         ntdll,
         procs,
-        pfilled,
     );
     dump_lsa_readiness_quiesce(
         &nt_handler,
@@ -205,7 +202,6 @@ pub(super) unsafe fn report(
         &reg,
         ntdll,
         procs,
-        pfilled,
     );
     dump_services_start_quiesce(
         &nt_handler,
@@ -213,7 +209,6 @@ pub(super) unsafe fn report(
         &reg,
         ntdll,
         procs,
-        pfilled,
     );
     dump_interactive_shell_frontier_quiesce(
         &nt_handler,
@@ -221,7 +216,6 @@ pub(super) unsafe fn report(
         &reg,
         ntdll,
         procs,
-        pfilled,
     );
     dump_hot_hosted_thread_quiesce(
         &nt_handler,
@@ -229,7 +223,6 @@ pub(super) unsafe fn report(
         &reg,
         ntdll,
         procs,
-        pfilled,
     );
     // ★ THE ESCAPE HATCH (unconditional, bounded). The service loop is done: release every reporter
     // still blocked on a debug event, so a debugger that attached, took an event and never continued

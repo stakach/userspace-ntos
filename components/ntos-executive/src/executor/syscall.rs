@@ -29,8 +29,6 @@ pub(super) struct Syscall {
 unsafe fn fence_uncertain_callback_completion<C>(
     exit: &mut LoopExit,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
-    filled_pages: &[u64; 512],
     caller: nt_user_host::fenced_reply::FencedCaller,
     ssn: u64,
     reason: &'static [u8],
@@ -40,7 +38,6 @@ unsafe fn fence_uncertain_callback_completion<C>(
     procs[pi].faults = exit.faults;
     procs[pi].first = exit.first;
     procs[pi].ntfaults = exit.ntfaults;
-    pfilled[pi] = *filled_pages;
     exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
     exit.stop_ssn = ssn;
     exit.record(reason);
@@ -257,8 +254,6 @@ unsafe fn complete_ready_user_callback_return(
     ev: &Event,
     nt_handler: &mut ExecNtHandler,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
-    filled_pages: &mut [u64; 512],
     pi: usize,
     current_tid: u64,
     resume_ip: u64,
@@ -315,7 +310,6 @@ unsafe fn complete_ready_user_callback_return(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
             let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
                 &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
@@ -338,7 +332,7 @@ unsafe fn complete_ready_user_callback_return(
             "fenced callback changed its unused Reply reservation");
         drop(wait_record_reservation);
         return fence_uncertain_callback_completion(
-            &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
+            &mut lp.exit, procs, fenced_caller,
             lp.msg.m0, b"callback-page-restore-uncertain",
         );
     }
@@ -355,7 +349,6 @@ unsafe fn complete_ready_user_callback_return(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             let _ = finalize_service_loop_state(&mut nt_handler);
             let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
             let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
@@ -387,7 +380,7 @@ unsafe fn complete_ready_user_callback_return(
                 let ssn = lp.msg.m0;
                 return ControlFlow::Break(contain_fenced_caller(
                     &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                    procs, pfilled, filled_pages, fenced_caller, ssn,
+                    procs, fenced_caller, ssn,
                     b"callback-context-publication-uncertain",
                 ));
             }
@@ -403,7 +396,7 @@ unsafe fn complete_ready_user_callback_return(
                 // The Reply stays in root's slot with no owner to take it.
                 drop(wait_record_reservation);
                 return fence_uncertain_callback_completion(
-                    &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
+                    &mut lp.exit, procs, fenced_caller,
                     lp.msg.m0, reason,
                 );
             };
@@ -414,7 +407,6 @@ unsafe fn complete_ready_user_callback_return(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             let ssn = lp.msg.m0;
             return ControlFlow::Break(receive_after_contained_caller(
                 &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
@@ -445,8 +437,6 @@ unsafe fn complete_ready_user_callback_return(
                         lp.msg.badge,
                         current_tid,
                         dispatch,
-                        filled_pages,
-                        lp.exit.faults as usize,
                         scratch_base,
                     );
                     let action = nt_user_callback::decide_completed_callback(
@@ -460,7 +450,7 @@ unsafe fn complete_ready_user_callback_return(
                             ) {
                                 return ControlFlow::Break(contain_fenced_caller(
                                     &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                                    procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
+                                    procs, fenced_caller, dispatch_ssn,
                                     b"callback-zero-context-uncertain",
                                 ));
                             }
@@ -468,7 +458,7 @@ unsafe fn complete_ready_user_callback_return(
                         nt_user_callback::CompletedCallbackAction::Quarantine => {
                             return ControlFlow::Break(contain_fenced_caller(
                                 &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                                procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
+                                procs, fenced_caller, dispatch_ssn,
                                 b"callback-output-uncertain",
                             ));
                         }
@@ -486,14 +476,13 @@ unsafe fn complete_ready_user_callback_return(
                         print_str(b"\n");
                         return ControlFlow::Break(contain_fenced_caller(
                             &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                            procs, pfilled, filled_pages, fenced_caller, dispatch_ssn,
+                            procs, fenced_caller, dispatch_ssn,
                             b"callback-arg-capture-uncertain",
                         ));
                     }
                     outer_dispatch_completed = true;
                 }
                 if outer_dispatch_completed {
-                    pfilled[pi] = *filled_pages;
                 }
                 callback_context
             }
@@ -517,7 +506,6 @@ unsafe fn complete_ready_user_callback_return(
                 procs[pi].faults = lp.exit.faults;
                 procs[pi].first = lp.exit.first;
                 procs[pi].ntfaults = lp.exit.ntfaults;
-                pfilled[pi] = *filled_pages;
                 let _ = component_resume::drain_hosted_ready(core::ptr::from_mut(nt_handler));
                 if component_suspension_owns_hosted_dispatch(dispatch_id) {
                     mark_wait_parked(
@@ -541,18 +529,12 @@ unsafe fn complete_ready_user_callback_return(
         };
         drain_deferred_user_callback_returns(
             &mut nt_handler,
-            Some(CurrentCallbackPaging {
-                pi,
-                faults: lp.exit.faults as usize,
-                filled_pages,
-            }),
+            CallbackDrain::WithinEvent,
             procs,
-            pfilled,
         );
         procs[pi].faults = lp.exit.faults;
         procs[pi].first = lp.exit.first;
         procs[pi].ntfaults = lp.exit.ntfaults;
-        pfilled[pi] = *filled_pages;
         let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
         let restarted = win32k_glue::restart_staged_user_callback_context(
             staged_context,
@@ -560,7 +542,7 @@ unsafe fn complete_ready_user_callback_return(
         );
         if !restarted {
             return fence_uncertain_callback_completion(
-                &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
+                &mut lp.exit, procs, fenced_caller,
                 lp.msg.m0, b"callback-restart-uncertain",
             );
         }
@@ -631,8 +613,6 @@ unsafe fn syscall_with_start_driver_transfer(
     let nt_dispatcher = lp.dispatcher;
     let fault_ep = lp.ingress.fault_ep;
     let procs = &mut *lp.procs.procs;
-    let pfilled = &mut *lp.procs.pfilled;
-    let filled_pages = &mut *lp.procs.filled_pages;
     let Event {
         event_runtime, is_tp_worker, is_lsa_auth_server, is_wl_worker, pi, scratch_base, pml4, ..
     } = *ev;
@@ -937,7 +917,6 @@ unsafe fn syscall_with_start_driver_transfer(
                     procs[pi].faults = lp.exit.faults;
                     procs[pi].first = lp.exit.first;
                     procs[pi].ntfaults = lp.exit.ntfaults;
-                    pfilled[pi] = *filled_pages;
                     let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
                     let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
                         &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || new_reply,
@@ -974,7 +953,7 @@ unsafe fn syscall_with_start_driver_transfer(
                     ingress: &mut lp.ingress,
                 };
                 match complete_ready_user_callback_return(
-                    &mut callback_loop, ev, nt_handler, procs, pfilled, filled_pages,
+                    &mut callback_loop, ev, nt_handler, procs,
                     pi, current_tid, resume_ip, sp, flags, parked_syscall_reply, fenced_caller,
                 ) {
                     ControlFlow::Break(turn) => return ControlFlow::Break(turn),
@@ -983,7 +962,7 @@ unsafe fn syscall_with_start_driver_transfer(
             }
             win32k_glue::UserCallbackReturnReadiness::Fenced => {
                 return fence_uncertain_callback_completion(
-                    &mut lp.exit, procs, pfilled, filled_pages, fenced_caller,
+                    &mut lp.exit, procs, fenced_caller,
                     lp.msg.m0, b"callback-page-readiness-fenced",
                 );
             }

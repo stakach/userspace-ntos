@@ -8,7 +8,6 @@ pub(super) unsafe fn dump_all_hosted_thread_quiesce(
     registry: &nt_dll_registry::Registry,
     ntdll: (u64, &nt_pe_loader::PeFile),
     procs: &[ProcExec],
-    filled: &[[u64; 512]],
 ) {
     let mut cursor = 0;
     while let Some((next, binding, lifetime)) = handler.next_hosted_thread_quiesce_snapshot(cursor)
@@ -55,7 +54,6 @@ pub(super) unsafe fn dump_all_hosted_thread_quiesce(
             registry,
             ntdll,
             procs,
-            filled,
         );
     }
 }

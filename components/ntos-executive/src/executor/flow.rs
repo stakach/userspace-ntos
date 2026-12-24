@@ -24,8 +24,6 @@ impl LoopState<'_> {
         let lp = self;
         let nt_handler = &mut *lp.handler;
         let procs = &mut *lp.procs.procs;
-        let pfilled = &mut *lp.procs.pfilled;
-        let filled_pages = &mut *lp.procs.filled_pages;
         let fault_ep = lp.ingress.fault_ep;
         assert!(drop_current_hosted_reply(), "crash containment must retire the current Call");
         let __bit = owner_bit_for_badge(nt_handler, lp.msg.badge);
@@ -58,7 +56,6 @@ impl LoopState<'_> {
         procs[pi].faults = lp.exit.faults;
         procs[pi].first = lp.exit.first;
         procs[pi].ntfaults = lp.exit.ntfaults;
-        pfilled[pi] = *filled_pages;
         // ★ DEAD-CLIENT CALLBACK UNWIND. If this process died while it was running a win32k
         // user-mode callback, win32k's dispatch is SUSPENDED inside `KeUserModeCallback` waiting
         // for a reply this thread can no longer send. Unwind those continuations now and resume
@@ -69,13 +66,8 @@ impl LoopState<'_> {
         let _ = win32k_glue::unwind_dead_client_user_callbacks(pi as u32);
         drain_deferred_user_callback_returns(
             nt_handler,
-            Some(CurrentCallbackPaging {
-                pi,
-                faults: lp.exit.faults as usize,
-                filled_pages,
-            }),
+            CallbackDrain::WithinEvent,
             procs,
-            pfilled,
         );
         // QUIESCE: no live top-level process can still make forward progress → nothing left to
         // serve. `wait_parked` counts too (matching every other quiesce site): a crash-park plus
@@ -280,8 +272,6 @@ pub(super) unsafe fn contain_fenced_caller(
     exit: &mut LoopExit,
     msg: &mut Message,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
-    filled_pages: &[u64; 512],
     caller: nt_user_host::fenced_reply::FencedCaller,
     ssn: u64,
     reason: &'static [u8],
@@ -291,7 +281,6 @@ pub(super) unsafe fn contain_fenced_caller(
     procs[pi].faults = exit.faults;
     procs[pi].first = exit.first;
     procs[pi].ntfaults = exit.ntfaults;
-    pfilled[pi] = *filled_pages;
     if !fenced {
         exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         exit.stop_ssn = ssn;
@@ -393,8 +382,6 @@ pub(super) unsafe fn dbgk_block_and_park(
     ingress: &mut Ingress,
     nt_handler: &mut ExecNtHandler,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
-    filled_pages: &[u64; 512],
     pi: usize,
     kind: u8,
     ip: u64,
@@ -427,7 +414,6 @@ pub(super) unsafe fn dbgk_block_and_park(
         procs[pi].faults = exit.faults;
         procs[pi].first = exit.first;
         procs[pi].ntfaults = exit.ntfaults;
-        pfilled[pi] = *filled_pages;
         if let ControlFlow::Break(turn) = mark_wait_parked(parks, nt_handler, exit, msg.badge, pi, ip) {
             return ControlFlow::Break(turn);
         }

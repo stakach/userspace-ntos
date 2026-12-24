@@ -27,8 +27,6 @@ pub(super) unsafe fn syscall_tail(
     let mut nt_handler = &mut *lp.handler;
     let fault_ep = lp.ingress.fault_ep;
     let procs = &mut *lp.procs.procs;
-    let pfilled = &mut *lp.procs.pfilled;
-    let filled_pages = &mut *lp.procs.filled_pages;
     let exe_images = &mut *lp.images.exe_images;
     let exe_image_catalog = &mut *lp.images.exe_image_catalog;
     let hosted_loaded_images_ptr = lp.images.hosted_loaded_images_ptr;
@@ -72,7 +70,6 @@ pub(super) unsafe fn syscall_tail(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, lp.msg.m0,
             )?;
@@ -117,7 +114,6 @@ pub(super) unsafe fn syscall_tail(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             WINLOGON_POST_LOGON_MILESTONE_PARK.store(lp.msg.m0, Ordering::Relaxed);
             WINLOGON_POST_LOGON_MILESTONE_CR2.store(lp.msg.m0, Ordering::Relaxed);
             if (live_top_badges(&nt_handler) & !(lp.parks.crash_parked | lp.parks.wait_parked)) == 0
@@ -162,7 +158,6 @@ pub(super) unsafe fn syscall_tail(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, lp.msg.m0,
             )?;
@@ -214,7 +209,6 @@ pub(super) unsafe fn syscall_tail(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, lp.msg.m0,
             )?;
@@ -268,7 +262,6 @@ pub(super) unsafe fn syscall_tail(
         procs[pi].faults = lp.exit.faults;
         procs[pi].first = lp.exit.first;
         procs[pi].ntfaults = lp.exit.ntfaults;
-        pfilled[pi] = *filled_pages;
         let receive_child_pending = crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending();
         if receive_child_pending {
             // Drop pointers to this event's stack locals without executing a provider or
@@ -370,18 +363,12 @@ pub(super) unsafe fn syscall_tail(
             let _ = win32k_glue::unwind_dead_client_user_callbacks(pi as u32);
             drain_deferred_user_callback_returns(
                 &mut nt_handler,
-                Some(CurrentCallbackPaging {
-                    pi,
-                    faults: lp.exit.faults as usize,
-                    filled_pages,
-                }),
+                CallbackDrain::WithinEvent,
                 procs,
-                pfilled,
             );
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             print_str(
                 b"[user-callback] active callback syscall had no executable resume-ip=0x",
             );
@@ -426,7 +413,6 @@ pub(super) unsafe fn syscall_tail(
     procs[pi].faults = lp.exit.faults;
     procs[pi].first = lp.exit.first;
     procs[pi].ntfaults = lp.exit.ntfaults;
-    pfilled[pi] = *filled_pages;
     let reply_main = local().reply_main_slot.load(Ordering::Relaxed);
     if let Some(pending) = sc.park_lpc_receive.take() {
         if reply_main != 0
@@ -441,7 +427,6 @@ pub(super) unsafe fn syscall_tail(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             let server_tid = nt_handler.current_tid;
             if nt_handler.lpc_reply_published {
                 let _ = lpc_component_reply_commit_drain(
@@ -494,7 +479,6 @@ pub(super) unsafe fn syscall_tail(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             trace_indefinite_wait_park(
                 &nt_handler,
                 lp.msg.badge,
@@ -540,7 +524,6 @@ pub(super) unsafe fn syscall_tail(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             trace_indefinite_wait_park(
                 &nt_handler,
                 lp.msg.badge,

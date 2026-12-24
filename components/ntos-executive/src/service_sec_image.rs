@@ -4400,8 +4400,6 @@ unsafe fn process_completed_user_callback_outer_dispatch(
     completion_badge: u64,
     completion_tid: u64,
     mut dispatch: win32k_glue::CompletedWin32kDispatch,
-    completion_filled_pages: &mut [u64; 512],
-    completion_faults: usize,
     completion_scratch_base: u64,
 ) -> nt_user_callback::CompletedEffect {
     use nt_user_callback::CompletedEffect;
@@ -4794,23 +4792,25 @@ unsafe fn sync_completed_user_callback_win32k_context(
     sync_win32k_context_to_process_manager(nt_handler, completion_pi, expected_pid, completion_tid)
 }
 
-struct CurrentCallbackPaging<'a> {
-    pi: usize,
-    faults: usize,
-    filled_pages: &'a mut [u64; 512],
+/// Where the loop drains callback returns.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CallbackDrain {
+    /// While it handles an event. A selected Receive child waits for the end of the event.
+    WithinEvent,
+    /// Between events, where a selected Receive child comes first.
+    BetweenEvents,
 }
 
 unsafe fn drain_deferred_user_callback_returns(
     nt_handler: &mut ExecNtHandler,
-    mut current: Option<CurrentCallbackPaging<'_>>,
+    drain: CallbackDrain,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
 ) {
     let _ = callback_wait_retention::retry_callback_waits(nt_handler);
     loop {
         // A retained wait may have selected a Receive child during the retry above or
         // during the previous row. Service that exact child before another callback effect.
-        if current.is_none()
+        if drain == CallbackDrain::BetweenEvents
             && crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
         {
             break;
@@ -4840,7 +4840,6 @@ unsafe fn drain_deferred_user_callback_returns(
             continue;
         }
         let mut effects_ok;
-        let mut outer_dispatch_completed = false;
         let mut retained_reply = false;
         let mut staged_context = None;
         let mut action = nt_user_callback::CompletedCallbackAction::Quarantine;
@@ -4878,42 +4877,19 @@ unsafe fn drain_deferred_user_callback_returns(
                             let dispatch_return = dispatch.dispatch_return;
                             let completion_pml4 = procs[completion_pi].pml4;
                             let completion_scratch_base = procs[completion_pi].scratch_base;
-                            let is_current = current.as_ref().is_some_and(|paging| paging.pi == completion_pi);
-                            let completion_faults = if is_current {
-                                current.as_ref().unwrap().faults
-                            } else {
-                                procs[completion_pi].faults as usize
-                            };
-                            let effect = if is_current {
-                                process_completed_user_callback_outer_dispatch(
-                                    nt_handler,
-                                    completion_pi,
-                                    completion_pml4,
-                                    deferred.badge,
-                                    deferred.tid,
-                                    dispatch,
-                                    &mut *current.as_mut().unwrap().filled_pages,
-                                    completion_faults,
-                                    completion_scratch_base,
-                                )
-                            } else {
-                                process_completed_user_callback_outer_dispatch(
-                                    nt_handler,
-                                    completion_pi,
-                                    completion_pml4,
-                                    deferred.badge,
-                                    deferred.tid,
-                                    dispatch,
-                                    &mut pfilled[completion_pi],
-                                    completion_faults,
-                                    completion_scratch_base,
-                                )
-                            };
+                            let effect = process_completed_user_callback_outer_dispatch(
+                                nt_handler,
+                                completion_pi,
+                                completion_pml4,
+                                deferred.badge,
+                                deferred.tid,
+                                dispatch,
+                                completion_scratch_base,
+                            );
                             action = nt_user_callback::decide_completed_callback(
                                 dispatch_ssn, dispatch_status, dispatch_return, effect,
                             );
                             effects_ok = action != nt_user_callback::CompletedCallbackAction::Quarantine;
-                            outer_dispatch_completed = effects_ok;
                             if effects_ok {
                                 completed_arg_terminal = Some((
                                     dispatch.dispatch_context.map(|context| context.dispatch_id).unwrap_or(0),
@@ -4963,10 +4939,6 @@ unsafe fn drain_deferred_user_callback_returns(
             print_str(b" tid=");
             print_u64(deferred.tid);
             print_str(b"\n");
-        } else if outer_dispatch_completed {
-            if let Some(paging) = current.as_ref() {
-                pfilled[paging.pi] = *paging.filled_pages;
-            }
         }
         if retained_reply {
             retire_deferred_user_callback_return(slot);
@@ -10574,7 +10546,6 @@ unsafe fn dump_shell_launch_quiesce(
     reg: &nt_dll_registry::Registry,
     ntdll: (u64, &nt_pe_loader::PeFile),
     procs: &[ProcExec],
-    pfilled: &[[u64; 512]],
 ) {
     let userinit_pi = live_hosted_pi_for_observation_role(
         nt_handler,
@@ -10607,7 +10578,6 @@ unsafe fn dump_shell_launch_quiesce(
                     reg,
                     ntdll,
                     procs,
-                    pfilled,
                 );
             }
         }
@@ -10637,7 +10607,6 @@ unsafe fn dump_shell_launch_quiesce(
                     reg,
                     ntdll,
                     procs,
-                    pfilled,
                 );
             }
         }
@@ -10668,7 +10637,6 @@ unsafe fn dump_shell_launch_quiesce(
                     reg,
                     ntdll,
                     procs,
-                    pfilled,
                 );
             }
         }
@@ -10681,7 +10649,6 @@ unsafe fn dump_lsa_readiness_quiesce(
     reg: &nt_dll_registry::Registry,
     ntdll: (u64, &nt_pe_loader::PeFile),
     procs: &[ProcExec],
-    pfilled: &[[u64; 512]],
 ) {
     if LSA_RPC_SERVER_ACTIVE_SIGNALLED.load(Ordering::Relaxed) != 0 {
         return;
@@ -10757,7 +10724,6 @@ unsafe fn dump_lsa_readiness_quiesce(
             reg,
             ntdll,
             procs,
-            pfilled,
         );
     }
     if let Some(pi) = lsass_pi {
@@ -10769,7 +10735,6 @@ unsafe fn dump_lsa_readiness_quiesce(
             reg,
             ntdll,
             procs,
-            pfilled,
         );
     }
 }
@@ -10780,7 +10745,6 @@ unsafe fn dump_services_start_quiesce(
     reg: &nt_dll_registry::Registry,
     ntdll: (u64, &nt_pe_loader::PeFile),
     procs: &[ProcExec],
-    pfilled: &[[u64; 512]],
 ) {
     let services_pi = live_hosted_pi_for_observation_role(
         nt_handler,
@@ -10830,7 +10794,6 @@ unsafe fn dump_services_start_quiesce(
             reg,
             ntdll,
             procs,
-            pfilled,
         );
     }
 }
@@ -10841,9 +10804,8 @@ unsafe fn dump_interactive_shell_frontier_quiesce(
     reg: &nt_dll_registry::Registry,
     ntdll: (u64, &nt_pe_loader::PeFile),
     procs: &[ProcExec],
-    pfilled: &[[u64; 512]],
 ) {
-    dump_shell_launch_quiesce(nt_handler, loaded_images, reg, ntdll, procs, pfilled);
+    dump_shell_launch_quiesce(nt_handler, loaded_images, reg, ntdll, procs);
     let Some(pi) = interactive_shell_frontier_pi(nt_handler) else {
         return;
     };
@@ -10864,7 +10826,6 @@ unsafe fn dump_interactive_shell_frontier_quiesce(
         reg,
         ntdll,
         procs,
-        pfilled,
     );
 }
 
@@ -11525,11 +11486,9 @@ unsafe fn capture_client_string_arg(
     pi: u64,
     sp_va: u64,
     large: bool,
-    filled_pages: &[u64],
-    nfilled: usize,
     scratch_base: u64,
 ) -> u64 {
-    try_capture_client_string_arg(arg_capture, pi, sp_va, large, false, filled_pages, nfilled, scratch_base)
+    try_capture_client_string_arg(arg_capture, pi, sp_va, large, false, scratch_base)
         .map(|capture| capture.desc)
         .unwrap_or(sp_va)
 }
@@ -11540,8 +11499,6 @@ unsafe fn try_capture_client_string_arg(
     sp_va: u64,
     large: bool,
     capture_empty_buffer: bool,
-    filled_pages: &[u64],
-    nfilled: usize,
     scratch_base: u64,
 ) -> Option<CapturedStringArg> {
     try_capture_client_string_arg_impl(arg_capture,
@@ -11556,8 +11513,6 @@ unsafe fn try_capture_client_string_arg_for(
     sp_va: u64,
     large: bool,
     capture_empty_buffer: bool,
-    filled_pages: &[u64],
-    nfilled: usize,
     scratch_base: u64,
 ) -> Option<CapturedStringArg> {
     try_capture_client_string_arg_impl(arg_capture,
@@ -11915,8 +11870,6 @@ unsafe fn capture_get_class_info_graph(
     class_name: u64,
     wnd_class: u64,
     menu_name_ptr: u64,
-    filled_pages: &[u64],
-    nfilled: usize,
     scratch_base: u64,
 ) -> Option<CapturedGetClassInfo> {
     use nt_kernel_exec::user_class::WNDCLASSEXW_SIZE;
@@ -12237,8 +12190,6 @@ unsafe fn capture_register_class_graph(
     process: nt_memory_manager::ProcessIdentity,
     wnd_class: u64,
     class_menu: u64,
-    filled_pages: &[u64],
-    nfilled: usize,
     scratch_base: u64,
 ) -> Result<CapturedRegisterClassGraph, RegisterClassGraphCaptureError> {
     use nt_kernel_exec::user_class::WNDCLASSEXW_SIZE;
@@ -12466,8 +12417,6 @@ unsafe fn capture_find_existing_cursor_key(
     module_descriptor: u64,
     resource_descriptor: u64,
     parameter: u64,
-    filled_pages: &[u64],
-    nfilled: usize,
     scratch_base: u64,
 ) -> Option<nt_kernel_exec::user_cursor::CursorLookupKey> {
     if parameter == 0 {
@@ -12498,8 +12447,6 @@ unsafe fn stage_cursor_lookup_args(
     module_descriptor: u64,
     resource_descriptor: u64,
     parameter: u64,
-    filled_pages: &[u64],
-    nfilled: usize,
     scratch_base: u64,
 ) -> Option<(u64, u64, u64)> {
     let module = try_capture_client_string_arg(arg_capture,
@@ -12507,8 +12454,6 @@ unsafe fn stage_cursor_lookup_args(
         module_descriptor,
         false,
         false,
-        filled_pages,
-        nfilled,
         scratch_base,
     )?;
     let resource = try_capture_client_string_arg(arg_capture,
@@ -12516,8 +12461,6 @@ unsafe fn stage_cursor_lookup_args(
         resource_descriptor,
         false,
         false,
-        filled_pages,
-        nfilled,
         scratch_base,
     )?;
     if parameter == 0 {
@@ -12547,8 +12490,6 @@ unsafe fn capture_cursor_set_data_key(
     module_descriptor: u64,
     resource_descriptor: u64,
     cursor_data: u64,
-    filled_pages: &[u64],
-    nfilled: usize,
     scratch_base: u64,
 ) -> Option<nt_kernel_exec::user_cursor::CursorLookupKey> {
     let mut data_prefix = [0u8; 18];
@@ -12580,8 +12521,6 @@ unsafe fn stage_optional_cursor_string_arg(
     arg_capture: &mut CaptureScope,
     pi: u64,
     descriptor: u64,
-    filled_pages: &[u64],
-    nfilled: usize,
     scratch_base: u64,
 ) -> Option<u64> {
     if descriptor == 0 {
@@ -12592,8 +12531,6 @@ unsafe fn stage_optional_cursor_string_arg(
         descriptor,
         false,
         false,
-        filled_pages,
-        nfilled,
         scratch_base,
     )
     .map(|capture| capture.desc)
@@ -12611,22 +12548,16 @@ unsafe fn stage_cursor_icon_data_args(
     module_descriptor: u64,
     resource_descriptor: u64,
     cursor_data: u64,
-    filled_pages: &[u64],
-    nfilled: usize,
     scratch_base: u64,
 ) -> Option<(u64, u64, u64, win32k_bulk_mapping::BulkStage)> {
     let staged_module = stage_optional_cursor_string_arg(arg_capture,
         pi,
         module_descriptor,
-        filled_pages,
-        nfilled,
         scratch_base,
     )?;
     let staged_resource = stage_optional_cursor_string_arg(arg_capture,
         pi,
         resource_descriptor,
-        filled_pages,
-        nfilled,
         scratch_base,
     )?;
 
@@ -12910,21 +12841,6 @@ pub(crate) unsafe fn service_sec_image(
     let img_end = primary_layout.end();
     let nt_base = ntdll.0;
     let nt_end = nt_base + image_extent(ntdll.1);
-    // Per-process demand-fault backstop (see the use sites). BATCH-22: raised from 2000 now that the
-    // persistent scratch VA is decoupled from this count (bounded ≤256 slots) — it's a frame-budget /
-    // runaway guard only, sized to let lsass's full LSA-init DLL tree page in within the frame pool.
-    // Per-process fresh-fill ceiling. Each fresh fill consumes a UNIQUE monotonic scratch slot
-    // (`scratch_base + faults*0x1000`), so this must stay under the per-process scratch window
-    // (now 64 MiB = 16384 slots, see map_demand_scratch_pts). (A) EAGER IMAGE-MAP front-loads a
-    // process's whole DLL tree, so raised 6000→15000 (headroom under 16384) to let lsass's full
-    // LSA-init tree page in eagerly without hitting the cap. Runaway/frame-pool guard only.
-    // page VA filled at each fault index → its persistent executive scratch is
-    // scratch_base + index*0x1000. Lets a syscall handler copy OUT to any already-mapped image
-    // page (e.g. an ntdll .data global), not just the stack (which has its own mirror).
-    // Working buffer for the current pi's demand-filled page VAs — a STATIC (not a 4 KiB stack local)
-    // so the 5th hosted process doesn't pressure the rootserver stack on the deep FS-walk call
-    // chain (see FILLED_WORK). Loaded from / saved to `pfilled[pi]` around each dispatch below.
-    let filled_pages: &mut [u64; 512] = &mut *core::ptr::addr_of_mut!(FILLED_WORK);
     // DIAG ring buffer of the last serviced SSNs, to locate the silent 0x80000005.
     let ssn_ring = &mut *core::ptr::addr_of_mut!(SERVICE_SSN_RING_WORK);
     ssn_ring.fill(0);
@@ -13126,7 +13042,7 @@ pub(crate) unsafe fn service_sec_image(
     // loop multiplexes both: each thread faults through a fault-EP cap minted with its badge, so the
     // recv badge selects whose VSpace / image / scratch / fault-bookkeeping to use. Slot 1 (csrss)
     // is filled in when NtCreateProcess spawns it; until then only slot 0 (smss) is live. The `mut`
-    // working locals (pml4/scratch_base/img_end/pe via shadowing, faults/first/ntfaults/filled_pages)
+    // working locals (pml4/scratch_base/img_end/pe via shadowing, faults/first/ntfaults)
     // are LOADED from these at the top of each iteration and SAVED back before each recv, so the
     // ~30 body references stay unchanged.
     // Slots are EPROCESS-linked via the handler-owned process mechanism lookup. smss is live from
@@ -13152,9 +13068,6 @@ pub(crate) unsafe fn service_sec_image(
     procs[primary_pi].scratch_base = scratch_base;
     procs[primary_pi].img_end = img_end;
     procs[primary_pi].img_base = img_base;
-    // Per-process demand-fill bookkeeping is kept out of the bounded rootserver stack. It is now a
-    // heap-backed slice sized for the runtime process-index window instead of a fixed BSS matrix.
-    let pfilled = reset_pfilled_work(MAX_PI).expect("process fault scratch allocation failed");
     if !reset_process_vm_region_maps(MAX_PI) {
         panic!("process VAD map allocation failed");
     }
@@ -13280,13 +13193,11 @@ pub(crate) unsafe fn service_sec_image(
         live_paging: None,
         pml4,
         procs,
-        pfilled,
         reg: &mut reg as *mut nt_dll_registry::Registry,
         hosted_loaded_images: hosted_loaded_images_ptr,
         exe_images: exe_images as *mut nt_exe_image::ImageTable<HOSTED_PROCESS_IMAGE_CAP>,
         exe_image_catalog: exe_image_catalog
             as *mut nt_exe_image::OwnedHostedImageCatalog<HOSTED_PROCESS_IMAGE_CAP>,
-        filled_pages: &mut pfilled[primary_pi] as *mut [u64; 512],
         faults: &mut procs[primary_pi].faults as *mut u64,
         scratch_base,
         ntdll_pe: ntdll.1 as *const nt_pe_loader::PeFile as *const ()
@@ -13321,8 +13232,6 @@ pub(crate) unsafe fn service_sec_image(
         },
         procs: Procs {
             procs,
-            pfilled,
-            filled_pages,
             primary_pi,
             csrss_process_handle: 0,
         },
@@ -13517,7 +13426,6 @@ unsafe fn dump_interactive_logon_quiesce(
     reg: &nt_dll_registry::Registry,
     ntdll: (u64, &nt_pe_loader::PeFile),
     procs: &[ProcExec],
-    pfilled: &[[u64; 512]],
 ) {
     let Some(pi) = live_hosted_pi_for_observation_role(
         nt_handler,
@@ -13534,7 +13442,6 @@ unsafe fn dump_interactive_logon_quiesce(
         reg,
         ntdll,
         procs,
-        pfilled,
     );
 }
 
@@ -13544,7 +13451,6 @@ unsafe fn dump_hot_hosted_thread_quiesce(
     reg: &nt_dll_registry::Registry,
     ntdll: (u64, &nt_pe_loader::PeFile),
     procs: &[ProcExec],
-    pfilled: &[[u64; 512]],
 ) {
     let mut hot_badge = u64::MAX;
     let mut hot_time = 0u64;
@@ -13620,7 +13526,6 @@ unsafe fn dump_hot_hosted_thread_quiesce(
         reg,
         ntdll,
         procs,
-        pfilled,
     );
 }
 
@@ -13703,7 +13608,6 @@ unsafe fn dump_hosted_main_thread_quiesce(
     reg: &nt_dll_registry::Registry,
     ntdll: (u64, &nt_pe_loader::PeFile),
     procs: &[ProcExec],
-    pfilled: &[[u64; 512]],
 ) {
     let Some((tid, tcb, badge)) =
         nt_handler.hosted_thread_identity_for_role(pi, HostedThreadRole::Main)
@@ -13726,7 +13630,6 @@ unsafe fn dump_hosted_main_thread_quiesce(
         reg,
         ntdll,
         procs,
-        pfilled,
     );
 }
 
@@ -13742,7 +13645,6 @@ unsafe fn dump_hosted_thread_quiesce(
     reg: &nt_dll_registry::Registry,
     ntdll: (u64, &nt_pe_loader::PeFile),
     procs: &[ProcExec],
-    pfilled: &[[u64; 512]],
 ) {
     let Some(caller) = hosted_quiesce::quiesce_caller(nt_handler, pi, tid, tcb, badge) else {
         print_quiesce_tag(label, b"-caller");
