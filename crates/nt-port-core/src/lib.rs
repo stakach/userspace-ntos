@@ -232,6 +232,16 @@ pub struct MessageAttrs {
     pub security: Option<u64>,
     /// ALPC token attribute present (does not bridge to LPC).
     pub token: Option<u64>,
+    /// Client buffers an LPC request offers to its server. They stay with the broker's record of
+    /// the request and are not given to the receiver.
+    pub request_data: Vec<RequestData>,
+}
+
+/// One client buffer a server may read or write while it holds the request.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct RequestData {
+    pub address: u64,
+    pub length: u32,
 }
 
 impl MessageAttrs {
@@ -300,11 +310,11 @@ pub struct MessageIdentity {
     pub message_id: u32,
 }
 
-#[derive(Copy, Clone)]
 struct DeliveredRequest {
     identity: MessageIdentity,
     pool_charge: u32,
     sender: Option<SenderLifetime>,
+    data: Vec<RequestData>,
 }
 
 /// Broker-owned security and connection identity for one request currently held by a server.
@@ -2368,6 +2378,33 @@ impl PortCore {
         self.delivered_request_info(connection, identity)
     }
 
+    /// One buffer of a request the server holds through `port_handle`.
+    pub fn delivered_request_data(
+        &self,
+        port_handle: u64,
+        identity: MessageIdentity,
+        index: usize,
+    ) -> Result<RequestData, NtStatus> {
+        let holder = self.delivered_request(port_handle, identity)?;
+        let request = if holder.connection_id == 0 {
+            self.kernel_endpoints
+                .iter()
+                .flat_map(|endpoint| &endpoint.delivered_requests)
+                .find(|request| request.identity == identity)
+        } else {
+            self.connections
+                .iter()
+                .find(|connection| connection.id == holder.connection_id)
+                .and_then(|connection| {
+                    let mut requests = connection.delivered_requests.iter();
+                    requests.find(|request| request.identity == identity)
+                })
+        };
+        request
+            .and_then(|request| request.data.get(index).copied())
+            .ok_or(NtStatus::INVALID_PARAMETER)
+    }
+
     /// The broker record of one request `connection` currently holds, with the impersonation
     /// policy of the connection port it was accepted from.
     fn delivered_request_info(
@@ -2548,7 +2585,8 @@ impl PortCore {
         {
             return None;
         }
-        let stored = self.kernel_endpoints[endpoint_index].server_inbox.remove(0);
+        let mut stored = self.kernel_endpoints[endpoint_index].server_inbox.remove(0);
+        let data = core::mem::take(&mut stored.message.attrs.request_data);
         let port_object_id = self.kernel_endpoints[endpoint_index].port_object_id;
         let account = self
             .ports
@@ -2569,6 +2607,7 @@ impl PortCore {
                     .delivered_requests
                     .push(DeliveredRequest {
                         identity,
+                        data,
                         pool_charge: delivered_charge,
                         sender: stored.sender,
                     });
@@ -2608,7 +2647,8 @@ impl PortCore {
         if self.connections[connection_index].server_inbox.is_empty() {
             return None;
         }
-        let stored = self.connections[connection_index].server_inbox.remove(0);
+        let mut stored = self.connections[connection_index].server_inbox.remove(0);
+        let data = core::mem::take(&mut stored.message.attrs.request_data);
         let account = self.connections[connection_index].pool_account;
         if let Some(identity) = stored.message.request_identity {
             if !self.connections[connection_index]
@@ -2623,6 +2663,7 @@ impl PortCore {
                     .delivered_requests
                     .push(DeliveredRequest {
                         identity,
+                        data,
                         pool_charge: delivered_charge,
                         sender: stored.sender,
                     });

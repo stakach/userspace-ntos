@@ -423,6 +423,15 @@ impl<C> ReceiveWaitTable<C> {
         self.inner.next_waiting_after(generation)
     }
 
+    /// The earliest deadline of the receivers still waiting, as `deadline` reads it.
+    pub fn earliest_waiting(&self, deadline: impl Fn(&C) -> Option<u64>) -> Option<u64> {
+        core::iter::successors(self.next_waiting_after(0), |(_, generation, _)| {
+            self.next_waiting_after(*generation)
+        })
+        .filter_map(|(_, _, wait)| deadline(&wait.continuation))
+        .min()
+    }
+
     pub fn begin_reply(
         &mut self,
         slot: usize,
@@ -1101,6 +1110,27 @@ mod tests {
         assert_eq!(table.take(1).unwrap().continuation, 2);
         assert_eq!(table.get(0).unwrap().continuation, 1);
         assert_eq!(table.get(2).unwrap().continuation, 3);
+    }
+
+    #[test]
+    fn only_waiting_receivers_have_a_deadline() {
+        let mut table = ReceiveWaitTable::new();
+        for deadline in [Some(30u64), None, Some(20)] {
+            let reservation = table.reserve().unwrap();
+            let value = PendingReceive {
+                request: receive(1, 1).request,
+                continuation: deadline,
+            };
+            table.publish(reservation, value).unwrap();
+        }
+        assert_eq!(table.earliest_waiting(|deadline| *deadline), Some(20));
+        // A receiver whose reply was sent but not acknowledged can no longer time out.
+        let ticket = table.begin_reply(2, 0).unwrap();
+        assert_eq!(table.earliest_waiting(|deadline| *deadline), Some(30));
+        assert!(table.finish_reply(ticket, false).is_none());
+        assert_eq!(table.earliest_waiting(|deadline| *deadline), Some(30));
+        table.take(0).unwrap();
+        assert_eq!(table.earliest_waiting(|deadline| *deadline), None);
     }
 
     #[test]

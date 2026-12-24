@@ -3072,6 +3072,7 @@ const DELAY_TIMER_SOURCE_SECTION_WRITEBACK: u64 = 50;
 const DELAY_TIMER_SOURCE_SECTION_EXTEND: u64 = 51;
 const DELAY_TIMER_SOURCE_PAGEFILE: u64 = 76;
 const DELAY_TIMER_SOURCE_PAGEFILE_CREATE: u64 = 77;
+const DELAY_TIMER_SOURCE_LPC_RECEIVE: u64 = 78;
 /// A kernel job's scheduler yield whose lane stayed held retries its parent restore (#333).
 const DELAY_TIMER_SOURCE_KERNEL_YIELD_RETRY: u64 = 52;
 const DELAY_TIMER_SOURCE_KERNEL_RESUMED_SOURCE: u64 = 70;
@@ -18039,6 +18040,7 @@ unsafe fn delay_timer_drain_due_work(
         + subdrain!(3, keyed_release_wait_wake_due(handler, now))
         + subdrain!(4, io_completion_wake_due(handler, now))
         + thread_alert::redrive(handler)
+        + service_sec_image::lpc_receive_wait_wake_due(handler, now)
         + subdrain!(5, user_timer_wake_due(handler, now))
         + timer_hosted_driver_wake_due(now, probe)
         + subdrain!(9, handler.job_time_sample_due(now_100ns))
@@ -25089,11 +25091,13 @@ struct PendingLpcReceivePark {
     reservation: nt_lpc_continuation::Reservation,
     request: nt_lpc_continuation::ReceiveRequest,
     memory: SyscallUserMemory,
+    deadline: nt_delay_execution::Deadline,
 }
 
 /// Full kernel continuation retained for one wakeable LPC receive.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LpcReceiveContinuation {
+    deadline: nt_delay_execution::Deadline,
     pi: u32,
     process: nt_user_host::process_identity::ProcessIdentity,
     badge: u64,
@@ -27471,6 +27475,14 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtQueueApcThreadEx, 0x47a),
             (NativeService::NtQueueApcThreadEx2, 0x47b),
             (NativeService::NtSetIoCompletionEx, 0x49b),
+            (NativeService::NtReadRequestData, 0x47d),
+            (NativeService::NtReplyWaitReceivePortEx, 0x486),
+            (NativeService::NtWriteRequestData, 0x4b3),
+            (NativeService::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter, 0x428),
+            (NativeService::NtQueryIntervalProfile, 0x470),
+            (NativeService::NtQueryLicenseValue, 0x471),
+            (NativeService::NtSetEventBoostPriority, 0x491),
+            (NativeService::NtSetIntervalProfile, 0x49a),
             (NativeService::NtAlertThreadByThreadId, SSN_NT_ALERT_THREAD_BY_THREAD_ID as u32),
             (NativeService::NtWaitForAlertByThreadId, SSN_NT_WAIT_FOR_ALERT_BY_THREAD_ID as u32),
             (
