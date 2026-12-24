@@ -31,6 +31,30 @@ pub struct RequestReply {
     pub api_number: u32,
     pub result_status: u32,
     pub luid: Option<u64>,
+    pub audit: Option<AuditSettings>,
+}
+
+/// `SEP_RM_API_MESSAGE.SetAuditEvent`: the system audit policy LSASS chooses.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AuditSettings {
+    pub enabled: bool,
+    pub events: [u32; AUDIT_EVENT_TYPES],
+}
+
+pub const AUDIT_EVENT_TYPES: usize = 9;
+
+impl AuditSettings {
+    fn read(payload: &[u8]) -> Option<Self> {
+        let (enabled, events) = payload.split_first_chunk::<4>()?;
+        let events = events
+            .as_chunks::<4>()
+            .0
+            .first_chunk::<AUDIT_EVENT_TYPES>()?;
+        Some(Self {
+            enabled: enabled[0] != 0,
+            events: events.map(u32::from_le_bytes),
+        })
+    }
 }
 
 /// Decode the native `PORT_MESSAGE` length pair and SRM payload.
@@ -60,9 +84,15 @@ pub fn decode_request(bytes: &[u8], max_message: usize) -> Result<RequestReply, 
         api_number,
         result_status: 0,
         luid: None,
+        audit: None,
     };
     match api_number {
-        RM_AUDIT_SET_COMMAND => {}
+        RM_AUDIT_SET_COMMAND => {
+            reply.audit = message.get(RESULT_OFFSET..).and_then(AuditSettings::read);
+            if reply.audit.is_none() {
+                reply.result_status = STATUS_INVALID_PARAMETER;
+            }
+        }
         RM_CREATE_LOGON_SESSION | RM_DELETE_LOGON_SESSION => {
             if let Some(luid) = message
                 .get(LUID_OFFSET..LUID_OFFSET + 8)
@@ -105,16 +135,34 @@ mod tests {
     }
 
     #[test]
-    fn decodes_all_three_commands_at_their_native_offsets() {
-        let audit = request(RM_AUDIT_SET_COMMAND, &[]);
+    fn decodes_the_audit_policy() {
+        let mut audit = [0; 84];
+        audit[..2].copy_from_slice(&44u16.to_le_bytes());
+        audit[2..4].copy_from_slice(&84u16.to_le_bytes());
+        audit[API_OFFSET] = RM_AUDIT_SET_COMMAND as u8;
+        audit[RESULT_OFFSET] = 1;
+        for index in 0..AUDIT_EVENT_TYPES {
+            audit[RESULT_OFFSET + 4 + index * 4] = index as u8;
+        }
+        let expected = AuditSettings {
+            enabled: true,
+            events: core::array::from_fn(|index| index as u32),
+        };
+        let reply = decode_request(&audit, 84).unwrap();
+        assert_eq!((reply.result_status, reply.audit), (0, Some(expected)));
+
+        // A message without the whole policy changes nothing.
+        audit[2..4].copy_from_slice(&80u16.to_le_bytes());
+        audit[..2].copy_from_slice(&40u16.to_le_bytes());
+        let reply = decode_request(&audit, 84).unwrap();
         assert_eq!(
-            decode_request(&audit[..44], 64),
-            Ok(RequestReply {
-                api_number: 1,
-                result_status: 0,
-                luid: None,
-            })
+            (reply.result_status, reply.audit),
+            (STATUS_INVALID_PARAMETER, None)
         );
+    }
+
+    #[test]
+    fn decodes_the_logon_session_commands_at_their_native_offsets() {
         let luid = 0x1122_3344_5566_7788u64;
         for api in [RM_CREATE_LOGON_SESSION, RM_DELETE_LOGON_SESSION] {
             let message = request(api, &luid.to_le_bytes());
@@ -124,6 +172,7 @@ mod tests {
                     api_number: api,
                     result_status: 0,
                     luid: Some(luid),
+                    audit: None,
                 })
             );
         }
@@ -186,6 +235,7 @@ mod tests {
             api_number: 99,
             result_status: STATUS_INVALID_PARAMETER,
             luid: None,
+            audit: None,
         };
         write_reply_fields(&mut reply, result).unwrap();
         assert_eq!(&reply[4..6], &msg_type::LPC_REPLY.to_le_bytes());

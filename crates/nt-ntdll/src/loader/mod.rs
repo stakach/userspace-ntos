@@ -24,6 +24,7 @@
 //! shim engine loads, by policy, not by a name blocklist. See [`init::ShimPolicy`].
 
 pub mod api_set;
+pub mod delay_load;
 pub mod entry;
 pub mod export_name_search;
 pub mod failure_trace;

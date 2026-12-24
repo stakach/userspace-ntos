@@ -7360,6 +7360,21 @@ extern "win64" fn s_ke_delay_execution_thread(wait_mode: u32, alertable: u8, int
     )
 }
 
+/// Entered when an exception or a page that is away interrupts win32k.
+pub(crate) extern "win64" fn win32k_fault_dispatch(token: u64) -> ! {
+    // SAFETY: this only reads the current lane's wait state.
+    let can_wait = unsafe { provider_timed_wait_available() };
+    crate::driver_launch::hosted_seh_component::dispatch_fault(
+        token,
+        can_wait.then_some(wait_for_page as fn()),
+    )
+}
+
+/// One millisecond in which other threads run and the page can be read.
+fn wait_for_page() {
+    let _ = s_ke_delay_execution_thread(0, 0, &-10_000);
+}
+
 /// win32k sleeps between rundown release observations through its provider timed wait.
 pub(crate) struct Win32kRundownDelay;
 

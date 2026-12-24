@@ -344,8 +344,8 @@ unsafe fn advance_write(handler: &ExecNtHandler, table: &mut GenericSectionTable
                 job.phase = WritePhase::Settled(PageWriteOutcome::Failed(INVALID));
                 return false;
             };
-            let (copy_status, copied) = super::section_scratch::with_section_frame(ticket.frame, scratch, |address| {
-                bytes.copy_from_slice(core::slice::from_raw_parts(address as *const u8, ticket.length));
+            let (copy_status, copied) = super::section_scratch::read_section_frame(ticket.frame, scratch, |page| {
+                bytes.copy_from_slice(&page[..ticket.length]);
                 (0, ticket.length)
             });
             if copy_status != 0 || copied != ticket.length {

@@ -1538,6 +1538,7 @@ unsafe fn lpc_receive_wait_park(
         return false;
     }
     let continuation = LpcReceiveContinuation {
+        deadline: pending.deadline,
         pi,
         process,
         badge,
@@ -5367,7 +5368,7 @@ fn sec_image_forward_policy() -> SecImageForwardPolicy {
     let slot_critical = slots_cap != 0 && slot_free <= SEC_IMAGE_PREFETCH_CRITICAL_SLOT_HEADROOM;
     let frame_registry = client_frame_registry_stats();
     let untyped_total = UT_TOTAL_BYTES.load(Ordering::Relaxed);
-    let untyped_free = untyped_total.saturating_sub(UT_RETYPE_LIVE_BYTES.load(Ordering::Relaxed));
+    let untyped_free = crate::low_memory::available_bytes();
     let untyped_soft = untyped_total != 0
         && untyped_free
             <= MIN_BOOT_UNTYPED_HEADROOM_BYTES + SEC_IMAGE_PREFETCH_SOFT_UNTYPED_MARGIN_BYTES;
@@ -7337,7 +7338,8 @@ pub(crate) unsafe fn service_admit_section_alias(
 }
 
 /// Put a trimmed private page back into its process before win32k uses it. `Ok(false)` when the
-/// page was not trimmed. A page that has to be read first is refused.
+/// page was not trimmed. A page that has to be read first is refused; the pump
+/// asks [`pagefile_work::provider_fault`] before it comes here.
 pub(crate) unsafe fn service_restore_trimmed_page(
     pi: u64,
     page: u64,
@@ -14664,7 +14666,24 @@ pub(crate) unsafe fn with_pagein_caller_target_context<R>(
     Some(result)
 }
 
+/// When the first parked receive runs out of time.
+pub(crate) unsafe fn lpc_receive_wait_next_deadline(now: nt_time::TimeSnapshot) -> Option<u64> {
+    (&*core::ptr::addr_of!(LPC_RECEIVE_WAITS))
+        .earliest_waiting(|continuation| continuation.deadline.monotonic_target(now))
+}
+
+pub(crate) unsafe fn lpc_receive_wait_wake_due(
+    handler: &mut ExecNtHandler,
+    now: nt_time::TimeSnapshot,
+) -> u64 {
+    match lpc_receive_wait_next_deadline(now) {
+        Some(deadline) if deadline <= now.monotonic_100ns => lpc_receive_wait_redrive_all(handler),
+        _ => 0,
+    }
+}
+
 unsafe fn lpc_receive_wait_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
+    let now = nt_time_snapshot();
     let saved_client_pi = crate::executor::local().client_pi.load(Ordering::Relaxed);
     let saved_scratch_base = crate::executor::local().scratch_base.load(Ordering::Relaxed);
     let saved_w32_client_pi = W32_CLIENT_PI.load(Ordering::Relaxed);
@@ -14696,7 +14715,8 @@ unsafe fn lpc_receive_wait_redrive_all(nt_handler: &mut ExecNtHandler) -> u64 {
         } else {
             match lpc_client().map(|lpc| lpc.reply_wait_receive(wait.request.port_handle)) {
                 Some(Ok(received)) => Some(Ok(received)),
-                Some(Err(status)) if status == nt_status::NtStatus::PENDING => None,
+                Some(Err(status)) if status == nt_status::NtStatus::PENDING =>
+                    continuation.deadline.is_due(now).then_some(Err(nt_provider_wait::STATUS_TIMEOUT as u32)),
                 Some(Err(status)) => Some(Err(status.raw() as u32)),
                 None => Some(Err(nt_status::NtStatus::UNSUCCESSFUL.raw() as u32)),
             }
@@ -21363,6 +21383,18 @@ pub(crate) unsafe fn file_irp_drain_dependents_quiescent_exact(
     !(&*core::ptr::addr_of!(PENDING_FILE_IRP_DRAINS)).has_process_exact(pi, process)
 }
 
+/// The process has its own copy of this image page, but it was trimmed. Reading the file's page
+/// instead would lose what the process wrote.
+unsafe fn restore_trimmed_copyin_page(pi: u64, page: u64) -> bool {
+    let handler = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *const ExecNtHandler;
+    if handler.is_null() {
+        return false;
+    }
+    (*handler)
+        .hosted_process_generation(pi as usize)
+        .is_some_and(|generation| service_restore_trimmed_page(pi, page, generation) == Ok(true))
+}
+
 unsafe fn ensure_client_copyin_dll_page(
     pi: u64,
     page: u64,
@@ -21378,6 +21410,9 @@ unsafe fn ensure_client_copyin_dll_page(
     }
     if csrss_frame_get(pi, page) != 0 || client_copyin_frame_get(pi, page) != 0 {
         return true;
+    }
+    if (&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi, page) {
+        return restore_trimmed_copyin_page(pi, page);
     }
     let Some((i, rva)) = reg.dll_for_page(pi as usize, page) else {
         return false;
@@ -21416,6 +21451,9 @@ unsafe fn ensure_client_copyin_dll_page_for(
     ) else {
         return false;
     };
+    if (&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi, page) {
+        return restore_trimmed_copyin_page(pi, page);
+    }
     if backing.resident.is_some()
         || backing.shared_image
         || prefetch.is_some()

@@ -35,6 +35,9 @@ impl FrameAcquisitionIo for Io {
     }
 
     fn retype_frame(&mut self, slot: u64) -> Result<(), u32> {
+        if !low_memory::pages_may_use_untyped() {
+            return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
+        }
         // This boot capability is non-device untyped. Successful retype zeros the frame before
         // publishing its cap; failure leaves our pre-reserved destination empty.
         let error =

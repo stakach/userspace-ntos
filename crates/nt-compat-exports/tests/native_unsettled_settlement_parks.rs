@@ -220,10 +220,10 @@ fn every_maintenance_settlement_parks_unless_blocked() {
             .find(&format!("match {settlement} {{"))
             .unwrap_or_else(|| panic!("`{settlement}` is matched by outcome"));
         let arm = MAINTENANCE[decided..]
-            .find("other => return park_unsettled(\n")
+            .find("other => break 'provider_redrives Some((\n")
             .map(|arm| arm + decided)
             .unwrap_or_else(|| panic!("`{settlement}` parks every unsettled outcome"));
-        let named = MAINTENANCE[arm..].find("),\n").unwrap() + arm;
+        let named = MAINTENANCE[arm..].find(")),\n").unwrap() + arm;
         assert!(
             MAINTENANCE[arm..named].contains(&format!("nt_driver_start::ParkedTurn::{owner},")),
             "`{settlement}` parks as its own owner, {owner}"
@@ -239,6 +239,12 @@ fn every_maintenance_settlement_parks_unless_blocked() {
             "`{settlement}` decides an unsettled outcome on its own"
         );
     }
+    // The settlements leave their block, and its message guard, before the park receives (#783).
+    let parked = MAINTENANCE
+        .find("if let Some((settlement, owner)) = unsettled {")
+        .expect("the unsettled owner parks after the block");
+    assert!(MAINTENANCE[parked..].split("\n    }\n").next().unwrap()
+        .contains("return park_unsettled(\n"));
     assert!(
         !MAINTENANCE.contains("if !matches!(connect_settlement, ConnectPumpSettlement::Settled)")
     );

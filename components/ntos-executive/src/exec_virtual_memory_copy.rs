@@ -694,6 +694,20 @@ impl ExecNtHandler {
                     return status;
                 }
             };
+        self.copy_with_process((target_pid, target_pi), remote, local, length, count_ptr, read)
+    }
+
+    /// Copy between a buffer of the caller and one of another process, which `read` makes the
+    /// source, and store the bytes copied.
+    pub(super) unsafe fn copy_with_process(
+        &mut self,
+        (target_pid, target_pi): (nt_process::ProcessId, usize),
+        remote: u64,
+        local: u64,
+        length: u64,
+        count_ptr: u64,
+        read: bool,
+    ) -> u32 {
         if self.pm.process(target_pid).is_some_and(|process| {
             matches!(
                 process.state,

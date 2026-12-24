@@ -1296,10 +1296,10 @@ mod tests {
         );
         assert_eq!(rows.iter().filter(|row| row.owner == "kernel").count(), 71);
         let count = |state| rows.iter().filter(|row| row.state == state).count();
-        assert_eq!(count(ReconciliationState::Implemented), 162);
-        assert_eq!(count(ReconciliationState::Alias), 46);
+        assert_eq!(count(ReconciliationState::Implemented), 172);
+        assert_eq!(count(ReconciliationState::Alias), 55);
         assert_eq!(count(ReconciliationState::ExportedUntested), 61);
-        assert_eq!(count(ReconciliationState::ExportedUnsupported), 78);
+        assert_eq!(count(ReconciliationState::ExportedUnsupported), 59);
         assert_eq!(count(ReconciliationState::Planned), 19);
         assert_eq!(rows.iter().filter(|row| row.owner == "alias").count(), 71);
         assert_eq!(
