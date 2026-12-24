@@ -48,14 +48,40 @@ pub(crate) unsafe fn request(handler: &mut ExecNtHandler, tid: u64) -> bool {
         Ok(()) => client_reply_on(waiter.reply_cap, 0, 0, 0, 0, 0),
         Err(status) => reply_parked_syscall(waiter.reply_cap, u64::from(status)),
     };
+    finish(handler, waiter, sent);
+    true
+}
+
+/// End the thread's parked alertable remove with `STATUS_ALERTED`.
+pub(crate) unsafe fn alert(handler: &mut ExecNtHandler, tid: u64) -> bool {
+    let waiters = &mut *core::ptr::addr_of_mut!(IO_COMPLETION_WAITERS);
+    let Some(waiter) = waiters.alertable_for_thread(tid) else {
+        return false;
+    };
+    if handler.capture_thread_process_identity(waiter.process_index as usize, tid) != waiter.process
+        || !waiters.begin_reply_exact(waiter)
+    {
+        return false;
+    }
+    let status = u64::from(crate::exec_handler::STATUS_ALERTED);
+    let sent = reply_parked_syscall(waiter.reply_cap, status);
+    finish(handler, waiter, sent);
+    true
+}
+
+/// Release what an answered row held. An uncertain send keeps the row: the transport may have
+/// completed, so it is never replayed.
+unsafe fn finish(
+    handler: &mut ExecNtHandler,
+    waiter: nt_io_completion::CompletionWaiter,
+    sent: bool,
+) {
     let Some(waiter) =
         (&mut *core::ptr::addr_of_mut!(IO_COMPLETION_WAITERS)).finish_exact(waiter, sent)
     else {
-        // The transport may have completed despite an uncertain receipt. Never replay it.
-        return true;
+        return;
     };
     release_reply_pool_cap(waiter.reply_cap);
     thread_wait_state_clear_badge_ready(handler, waiter.badge);
     handler.release_io_completion_reference(waiter.port_id);
-    true
 }

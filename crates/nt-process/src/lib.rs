@@ -334,6 +334,7 @@ struct QueuedUserApc {
 }
 
 mod user_apc;
+pub mod thread_alert;
 pub use user_apc::UserApcClaim;
 
 struct IdTable<T> {
@@ -1160,6 +1161,7 @@ pub struct NtThread {
     thread_name_len: u16,
     thread_name: Vec<u16>,
     user_apc_queue: VecDeque<QueuedUserApc>,
+    alerts: thread_alert::ThreadAlerts,
 }
 
 /// Allocation-free, invisible activation of a dormant hosted ETHREAD. The host prepares this

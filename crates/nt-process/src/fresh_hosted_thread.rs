@@ -83,6 +83,7 @@ impl NtThread {
             thread_name_len: 0,
             thread_name: Vec::new(),
             user_apc_queue: VecDeque::new(),
+            alerts: Default::default(),
         })
     }
 }

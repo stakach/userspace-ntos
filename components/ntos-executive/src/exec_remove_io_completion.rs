@@ -77,10 +77,9 @@ impl ExecNtHandler {
             && self.io_completion_ports.apc_precedes_remove(
                 port, self.current_tid, self.io_completion_packet_queued(port))
         {
-            match self.try_deliver_current_user_apc(crate::delay_apc::STATUS_USER_APC) {
-                Ok(true) => return crate::delay_apc::STATUS_USER_APC,
-                Ok(false) => {}
-                Err(status) => return status,
+            match self.interrupt_alertable_wait() {
+                Ok(Some(status)) | Err(status) => return status,
+                Ok(None) => {}
             }
         }
         if let Err(status) = self.io_completion_ports.associate_thread(port, self.current_tid) {

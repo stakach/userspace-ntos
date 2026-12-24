@@ -256,6 +256,9 @@ mod virtual_memory_protect;
 mod virtual_memory_query;
 #[path = "exec_mapped_files.rs"]
 mod mapped_files;
+#[path = "exec_thread_alerts.rs"]
+mod thread_alerts;
+pub(crate) use thread_alerts::STATUS_ALERTED;
 
 #[path = "exec_virtual_memory_flush.rs"]
 mod virtual_memory_flush;
@@ -12086,10 +12089,9 @@ impl ExecNtHandler {
             return status;
         }
         if alertable {
-            match unsafe { self.try_deliver_current_user_apc(0x0000_00C0) } {
-                Ok(true) => return 0x0000_00C0,
-                Ok(false) => {}
-                Err(status) => return status,
+            match unsafe { self.interrupt_alertable_wait() } {
+                Ok(Some(status)) | Err(status) => return status,
+                Ok(None) => {}
             }
         }
         if let Some(timeout) = timeout_interval.map(PendingWaitTimeout::from_interval) {
@@ -12219,10 +12221,9 @@ impl ExecNtHandler {
         }
 
         if alertable {
-            match unsafe { self.try_deliver_current_user_apc(0x0000_00C0) } {
-                Ok(true) => return 0x0000_00C0,
-                Ok(false) => {}
-                Err(status) => return status,
+            match unsafe { self.interrupt_alertable_wait() } {
+                Ok(Some(status)) | Err(status) => return status,
+                Ok(None) => {}
             }
         }
         crate::hot_service_cost_census::record_wait_timeout(timeout_interval);
@@ -38553,9 +38554,11 @@ impl ExecNtHandler {
             NativeService::NtUnmapViewOfSection => unsafe {
                 self.nt_unmap_view_of_section(args[0], args[1])
             },
-            NativeService::NtTestAlert => match unsafe { self.try_deliver_current_user_apc(0) } {
-                Ok(_) => 0,
-                Err(status) => status,
+            NativeService::NtTestAlert => unsafe { self.nt_test_alert() },
+            NativeService::NtAlertThread => unsafe { self.nt_alert_thread(args, ctx.previous_mode) },
+            NativeService::NtAlertResumeThread => unsafe { self.nt_alert_resume_thread(args) },
+            NativeService::NtAlertMultipleThreadByThreadId => unsafe {
+                self.nt_alert_multiple_thread_by_thread_id(args)
             },
             NativeService::NtAlertThreadByThreadId => unsafe {
                 crate::thread_alert::alert(self, args[0])

@@ -27463,6 +27463,9 @@ fn build_nt_table() -> NativeServiceTable {
                 SSN_NT_SET_INFO_PROCESS as u32,
             ),
             (NativeService::NtTestAlert, SSN_NT_TEST_ALERT as u32),
+            (NativeService::NtAlertMultipleThreadByThreadId, 0x403),
+            (NativeService::NtAlertResumeThread, 0x404),
+            (NativeService::NtAlertThread, 0x405),
             (NativeService::NtAlertThreadByThreadId, SSN_NT_ALERT_THREAD_BY_THREAD_ID as u32),
             (NativeService::NtWaitForAlertByThreadId, SSN_NT_WAIT_FOR_ALERT_BY_THREAD_ID as u32),
             (
