@@ -68,7 +68,7 @@ fn fixture_source() -> String {
         "#[path = {:?}] mod shared_pool;\n#[path = {:?}] mod nt_hosted_runtime;\n",
         shared_pool, hosted_lock
     );
-    for part in [MOCKS, memory, lock, lease, root_types, validation,
+    for part in [MOCKS, POOL_HOST, memory, lock, lease, root_types, validation,
         typed_liveness, "mod win32k_subsystem { pub(crate) use crate::{RootPoolError, try_provider_pool_packet_lease_live}; }\n",
         "mod pnp { use super::*; impl Work {\n", source_liveness, relation_prefix,
         "self.relation_claimed = true; true }\n}\npub(super) unsafe fn prepare_relation(work: &mut Work) -> bool { work.prepare_relation() }\n}\n", CASE] {
@@ -127,6 +127,7 @@ fn retained_pnp_completion_quarantines_stale_source_after_pool_busy() {
     );
 }
 
+const POOL_HOST: &str = include_str!("support/provider_pool_lock_host.rs");
 const MOCKS: &str = r#"
 use std::ptr::{read_volatile, write_volatile};
 use std::sync::atomic::{AtomicU64, Ordering};

@@ -133,21 +133,11 @@ fn temporary_data_name_withdrawal_precedes_final_handle_group_release_without_un
 #[test]
 fn named_section_open_uses_typed_canonical_handles_without_identity_bypass() {
     let file = source("exec_named_sections.rs");
-    let open = file
-        .items
-        .iter()
-        .find_map(|item| match item {
-            syn::Item::Impl(item) => item.items.iter().find_map(|item| match item {
-                syn::ImplItem::Fn(method) if method.sig.ident == "nt_open_section_service" => {
-                    Some(method)
-                }
-                _ => None,
-            }),
-            _ => None,
-        })
-        .expect("NtOpenSection must have one focused canonical service");
+    assert!(method(&file, "nt_open_section_service").stmts.len() > 1,
+        "NtOpenSection must have one focused canonical service");
+    // The service and the helpers it shares with OBJ_OPENIF image creates are the whole file.
     let mut calls = Calls::default();
-    calls.visit_block(&open.block);
+    calls.visit_file(&file);
     for required in [
         "capture_named_object_attributes",
         "reserve_native_section_handle",
@@ -186,7 +176,7 @@ fn named_section_open_uses_typed_canonical_handles_without_identity_bypass() {
         }
     }
     let mut identity = ForbiddenIdentity(false);
-    identity.visit_block(&open.block);
+    identity.visit_file(&file);
     assert!(
         !identity.0,
         "a code-page name is not canonical Section authority"

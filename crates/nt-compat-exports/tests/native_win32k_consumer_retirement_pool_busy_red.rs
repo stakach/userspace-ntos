@@ -40,7 +40,7 @@ fn fixture_source() -> String {
         .expect("retained consumer retirement")..].to_owned();
     format!(
         "#[path = {:?}] mod shared_pool;\n#[path = {:?}] mod nt_hosted_runtime;\n\
-         {MOCKS}\n{memory}\n{lock}\n{root_types}\n{validation}\n\
+         {MOCKS}\n{POOL_HOST}\n{memory}\n{lock}\n{root_types}\n{validation}\n\
          {try_retire}\nmod consumer {{ use super::*; {retire} }}\n{CASE}",
         shared_pool, hosted_lock,
     )
@@ -80,6 +80,7 @@ fn retained_consumer_allocation_defers_busy_without_replaying_prior_effects() {
         String::from_utf8_lossy(&output.stderr));
 }
 
+const POOL_HOST: &str = include_str!("support/provider_pool_lock_host.rs");
 const MOCKS: &str = r#"
 use std::ptr::{read_volatile, write_volatile};
 use std::sync::atomic::{AtomicU64, Ordering};

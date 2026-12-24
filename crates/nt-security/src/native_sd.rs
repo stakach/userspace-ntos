@@ -37,8 +37,8 @@ mod public_default_security;
 pub use public_default_security::public_default_security_descriptor;
 #[path = "bootstrap_directory_security.rs"]
 mod bootstrap_directory_security;
-pub use bootstrap_directory_security::{assign_security_directory_security, assign_dos_devices_directory_security};
-pub use object_directory_root_security::assign_object_directory_root_security;
+pub use bootstrap_directory_security::{assign_security_directory_security, assign_dos_devices_directory_security, dos_devices_security_descriptor};
+pub use object_directory_root_security::{assign_object_directory_root_security, public_default_unrestricted_security_descriptor};
 #[path = "token_object_security.rs"]
 mod token_object_security;
 pub use token_object_security::{

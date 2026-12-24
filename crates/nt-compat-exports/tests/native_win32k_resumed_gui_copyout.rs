@@ -263,10 +263,7 @@ fn the_gui_owner_finishes_a_resumed_frame_through_its_own_key() {
     }
     assert!(OWNER.contains("Resumed(ResumedOrigin)"));
     assert!(body(OWNER, "pub(crate) unsafe fn pending_dispatch(").contains("Origin::Unattached"));
-    let retry = &RESUME[RESUME
-        .find("if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_retry()")
-        .unwrap()..];
-    let retry = &retry[..retry.find("\n    }\n").unwrap()];
+    let retry = body(RESUME, "unsafe fn drive_gui_copyout(");
     assert!(retry.contains("execute::resume_gui_copyout(handler, ticket)"));
     assert!(retry.contains("super::run_ordinary_gui_copyout(ticket, handler)"));
 }

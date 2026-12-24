@@ -184,7 +184,7 @@ pub(crate) fn hosted_seh_linkage(
 }
 
 #[path = "hosted_pool_lock.rs"]
-mod hosted_pool_lock;
+pub(crate) mod hosted_pool_lock;
 #[path = "hosted_device_reply_lock.rs"]
 mod hosted_device_reply_lock;
 use hosted_device_reply_lock::component_device_reply_lock;

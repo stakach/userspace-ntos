@@ -2,9 +2,11 @@
 //! component's threads share in the component's pool page.
 //!
 //! Every hosted thread runs on root's processor below root's priority, and root can hold a
-//! component thread's execution. A component holder observed by root therefore cannot run until
-//! root returns, so root attempts exactly once and treats `Err(holder)` as a no-effects refusal.
-//! The word names its holder so a refusal can say who owns the pool.
+//! component thread's execution. A component holder observed by root therefore cannot release
+//! until root returns or hands it the processor. Root never yields or spins for it: a runnable
+//! holder gets a bounded number of exact dispatches, and any other holder is a no-effects refusal.
+//! The word names its holder so root can resolve the thread and a refusal can say who owns the
+//! pool.
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -53,6 +55,78 @@ pub fn try_acquire_hosted_pool_lock(
     lock.compare_exchange(HOSTED_POOL_LOCK_FREE, holder.word(), Ordering::Acquire, Ordering::Relaxed)
         .map(|_| ())
         .map_err(|word| HostedPoolLockHolder::decode(word).unwrap_or(HostedPoolLockHolder::Unknown(word)))
+}
+
+/// Dispatches of a contended lock's holders before root gives up on one admission.
+pub const ROOT_POOL_HANDOFF_ROUNDS: usize = 8;
+
+/// What one attempt to run the exact holder did.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HolderHandoff {
+    /// The holder got the processor.
+    Dispatched,
+    /// The kernel refused: the holder is suspended, execution-held, faulted or blocked.
+    NotRunnable,
+    /// The stack pointer names no single registered thread.
+    Unregistered,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RootPoolRefusalReason {
+    /// Root is the single executor: a root holder is an outer frame of the same operation.
+    NotComponent,
+    UnregisteredHolder,
+    HolderNotRunnable,
+    HandoffBudget,
+}
+
+impl RootPoolRefusalReason {
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::NotComponent => b"not-component",
+            Self::UnregisteredHolder => b"unregistered-holder",
+            Self::HolderNotRunnable => b"holder-not-runnable",
+            Self::HandoffBudget => b"handoff-budget",
+        }
+    }
+}
+
+/// The lock word is unchanged and root still owns its work.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RootPoolRefusal {
+    pub holder: HostedPoolLockHolder,
+    pub reason: RootPoolRefusalReason,
+}
+
+/// Root's admission. Each round gives the current holder, named by its stack pointer, one
+/// dispatch through `hand_off` and tries again.
+pub fn admit_root_pool_lock(
+    lock: &AtomicU64,
+    mut hand_off: impl FnMut(u64) -> HolderHandoff,
+) -> Result<(), RootPoolRefusal> {
+    let attempt = || try_acquire_hosted_pool_lock(lock, HostedPoolLockHolder::Root);
+    let Err(mut holder) = attempt() else { return Ok(()) };
+    for _ in 0..ROOT_POOL_HANDOFF_ROUNDS {
+        let HostedPoolLockHolder::Component { stack_pointer } = holder else {
+            return Err(RootPoolRefusal { holder, reason: RootPoolRefusalReason::NotComponent });
+        };
+        let handoff = hand_off(stack_pointer);
+        if handoff == HolderHandoff::Unregistered {
+            return Err(RootPoolRefusal {
+                holder,
+                reason: RootPoolRefusalReason::UnregisteredHolder,
+            });
+        }
+        let Err(current) = attempt() else { return Ok(()) };
+        holder = current;
+        if handoff == HolderHandoff::NotRunnable {
+            return Err(RootPoolRefusal {
+                holder,
+                reason: RootPoolRefusalReason::HolderNotRunnable,
+            });
+        }
+    }
+    Err(RootPoolRefusal { holder, reason: RootPoolRefusalReason::HandoffBudget })
 }
 
 /// Clears only `holder`'s own hold. `Err` reports the actual holder (`None` when already free).

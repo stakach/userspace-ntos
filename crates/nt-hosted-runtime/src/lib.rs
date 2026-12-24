@@ -205,8 +205,9 @@ pub use device_reply_lock::{
     try_acquire_device_reply_lock, DeviceReplyDpcAdmission, DeviceReplyRelease,
 };
 pub use hosted_pool_lock::{
-    release_hosted_pool_lock, try_acquire_hosted_pool_lock, HostedPoolLockHolder,
-    HOSTED_POOL_LOCK_FREE,
+    admit_root_pool_lock, release_hosted_pool_lock, try_acquire_hosted_pool_lock, HolderHandoff,
+    HostedPoolLockHolder, RootPoolRefusal, RootPoolRefusalReason, HOSTED_POOL_LOCK_FREE,
+    ROOT_POOL_HANDOFF_ROUNDS,
 };
 
 pub use hosted_irq_arena::{

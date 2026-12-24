@@ -70,6 +70,14 @@ impl ObjEntry {
         &self.target[..self.target_len as usize]
     }
 
+    /// Give a new symbolic link its target and its canonical Object Manager identity.
+    pub(crate) fn bind_symbolic_link(&mut self, target: &[u8], canonical_id: u64) {
+        let n = target.len().min(OBJ_NAME_CAP);
+        self.target[..n].copy_from_slice(&target[..n]);
+        self.target_len = n as u8;
+        self.payload = canonical_id;
+    }
+
     /// Delete the object in place. The slot stays occupied, so its index is not handed out
     /// again; [`ObjectNamespace::retire`] is the form that can free it.
     pub(crate) fn unlink(&mut self) {

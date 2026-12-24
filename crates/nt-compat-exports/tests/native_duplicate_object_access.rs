@@ -89,7 +89,9 @@ fn a_widened_duplicate_is_decided_by_its_source_type_before_the_handle_exists() 
         "HandleObject::Process(pid) => DuplicateSecurity::Process(",
         "HandleObject::Thread(tid) => DuplicateSecurity::Thread(",
         "HandleObject::ObjectDirectory(directory) => DuplicateSecurity::Directory(",
-        "HandleObject::Section(section) => match self.named_data_section_descriptor(section)",
+        "HandleObject::Section(section) => {",
+        "return self.image_section_security(image);",
+        "match self.named_data_section_descriptor(section) {",
         "Some(descriptor) => DuplicateSecurity::Section(Ok(descriptor)),",
         "HandleObject::RegistryKey(_) => DuplicateSecurity::Key,",
     ] {

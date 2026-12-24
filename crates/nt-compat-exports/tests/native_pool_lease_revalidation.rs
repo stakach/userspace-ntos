@@ -64,8 +64,10 @@ fn root_pool_lease_revalidation_never_waits_for_an_execution_held_component() {
     effects.visit_item_fn(function(&file, "try_provider_pool_lock"));
     assert_eq!(effects.loops, 0, "root physical pool admission must attempt once");
     assert!(!effects.calls.iter().any(|name| name == "yield_now" || name == "provider_pool_lock"));
-    assert_eq!(effects.calls.iter().filter(|name| name.as_str() == "try_acquire_hosted_pool_lock").count(), 1,
-        "root admission must call the holder-tagged lock boundary once");
+    assert_eq!(effects.calls.iter().filter(|name| name.as_str() == "admit_root_pool_lock").count(), 1,
+        "root admission must use the bounded holder-tagged boundary once");
+    assert!(effects.calls.iter().any(|name| name == "hand_off_to_lane_stack"),
+        "a runnable holder is resolved to its exact physical lane");
 
     let lock_file = syn::parse_file(include_str!(
         "../../nt-hosted-runtime/src/hosted_pool_lock.rs"
