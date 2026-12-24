@@ -7303,7 +7303,8 @@ pub(crate) unsafe fn service_admit_section_alias(
 }
 
 /// Put a trimmed private page back into its process before win32k uses it. `Ok(false)` when the
-/// page was not trimmed. A page that has to be read first is refused.
+/// page was not trimmed. A page that has to be read first is refused; the pump
+/// asks [`pagefile_work::provider_fault`] before it comes here.
 pub(crate) unsafe fn service_restore_trimmed_page(
     pi: u64,
     page: u64,

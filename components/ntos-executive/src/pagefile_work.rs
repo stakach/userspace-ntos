@@ -51,6 +51,8 @@ enum Owner {
     /// A service that parked its caller itself and stays where it is until then.
     VmLock { token: u64 },
     VmCopy { token: u64 },
+    /// win32k repeats its access until the page is there or its failure is reported.
+    Provider,
 }
 
 struct Waiter {
@@ -65,7 +67,7 @@ impl Waiter {
     fn caller(&self) -> Option<&ParkedCaller> {
         match &self.owner {
             Owner::Caller(caller, _) => Some(caller),
-            Owner::VmLock { .. } | Owner::VmCopy { .. } => None,
+            Owner::VmLock { .. } | Owner::VmCopy { .. } | Owner::Provider => None,
         }
     }
 
@@ -74,9 +76,15 @@ impl Waiter {
     }
 }
 
-/// A thread that is about to repeat a fault whose page could not be read.
+/// Who repeats a fault whose page could not be read.
+enum Faulter {
+    Thread(ProviderLogicalCaller),
+    /// win32k, using a page of this client.
+    Provider { pi: usize, process: ProcessIdentity },
+}
+
 struct FailedFault {
-    caller: ProviderLogicalCaller,
+    faulter: Faulter,
     page: u64,
     status: u32,
 }
@@ -355,7 +363,11 @@ pub(crate) unsafe fn submit_fault(
     let tid = handler.current_tid;
     if let Some(index) = failed
         .iter()
-        .position(|row| row.caller.thread().thread_id() as u64 == tid && row.page == page)
+        .position(|row| {
+            row.page == page
+                && matches!(&row.faulter, Faulter::Thread(caller)
+                    if caller.thread().thread_id() as u64 == tid)
+        })
     {
         return Err(failed.swap_remove(index).status);
     }
@@ -363,6 +375,45 @@ pub(crate) unsafe fn submit_fault(
         return Ok(false);
     }
     park(handler, pi, page, Purpose::Fault).map(|()| true)
+}
+
+/// win32k touched `page` of its client. `None` when the page is not away; otherwise the page is
+/// being read, or the error is the failure that kept it away.
+pub(crate) unsafe fn provider_fault(
+    client: u64,
+    generation: u64,
+    page: u64,
+) -> Option<Result<(), u32>> {
+    let pi = usize::try_from(client).ok()?;
+    let failed = &mut *core::ptr::addr_of_mut!(FAILED);
+    let reported = |row: &FailedFault| {
+        row.page == page && matches!(row.faulter, Faulter::Provider { pi: owner, .. } if owner == pi)
+    };
+    let failure = failed.iter().position(reported).map(|index| failed.swap_remove(index).status);
+    if !is_away(pi, page) {
+        return None;
+    }
+    if let Some(status) = failure {
+        return Some(Err(status));
+    }
+    let pointer = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
+    if pointer.is_null() || (*pointer).hosted_process_generation(pi) != Some(generation) {
+        return Some(Err(INVALID));
+    }
+    Some(submit_for_provider(&*pointer, pi, page))
+}
+
+unsafe fn submit_for_provider(handler: &ExecNtHandler, pi: usize, page: u64) -> Result<(), u32> {
+    let _durable = allocator::enter_durable();
+    let process = page_process(handler, pi, page)?;
+    let waiting = (&*core::ptr::addr_of!(WAITERS)).iter().flatten().any(|waiter| {
+        matches!(waiter.owner, Owner::Provider) && waiter.process == process && waiter.page == page
+    });
+    if !waiting {
+        reserve(core::ptr::addr_of_mut!(WAITERS))?;
+        enqueue(Owner::Provider, pi, process, page);
+    }
+    Ok(())
 }
 
 /// Park a call whose capture needed a page that is away, and repeat it once the page is back.
@@ -707,7 +758,7 @@ unsafe fn answer(caller: &mut ParkedCaller, purpose: &Purpose, page: u64, result
         (Purpose::Fault, Ok(())) => Answer::Fault,
         (Purpose::Fault, Err(status)) => {
             // The thread faults again and gets the in-page error there.
-            failed.push(FailedFault { caller: caller.caller(), page, status });
+            failed.push(FailedFault { faulter: Faulter::Thread(caller.caller()), page, status });
             Answer::Fault
         }
         (Purpose::Retry { retry, .. }, Ok(())) => Answer::Reissue(*retry),
@@ -747,6 +798,19 @@ unsafe fn advance_waiter(handler: &mut ExecNtHandler, waiter: &mut Waiter) -> bo
                 true
             })
         }
+        Owner::Provider => match result {
+            None => false,
+            Some(Err(status)) if !gone => {
+                let failed = &mut *core::ptr::addr_of_mut!(FAILED);
+                let faulter = Faulter::Provider { pi: waiter.pi, process: waiter.process };
+                let room = failed.try_reserve(1).is_ok();
+                if room {
+                    failed.push(FailedFault { faulter, page: waiter.page, status });
+                }
+                room
+            }
+            Some(_) => true,
+        },
     }
 }
 
@@ -783,7 +847,12 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     COMPLETED.store(false, Ordering::Release);
     let _durable = allocator::enter_durable();
     (&mut *core::ptr::addr_of_mut!(FAILED))
-        .retain(|row| handler.validate_provider_logical_caller(row.caller));
+        .retain(|row| match row.faulter {
+            Faulter::Thread(caller) => handler.validate_provider_logical_caller(caller),
+            Faulter::Provider { pi, process } => {
+                handler.capture_process_identity(pi) == Some(process)
+            }
+        });
     // A waiter starts its read, and a read that completes inline is answered in the same turn.
     drive_waiters(handler);
     drive_growth();
