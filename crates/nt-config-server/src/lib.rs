@@ -2762,13 +2762,12 @@ impl CmServer {
                     return reply(STATUS_INVALID_HANDLE, 0);
                 };
                 let key = lease.key;
-                let physical_path = lease.physical_path.clone();
                 let Some(mounted) = self.system_hive.as_ref() else {
                     return reply(STATUS_DEVICE_NOT_READY, 0);
                 };
-                if mounted.hive.key_path(key).is_none() {
+                let Some(physical_path) = mounted.physical_key_path(key) else {
                     return reply(STATUS_OBJECT_NAME_NOT_FOUND, mounted.generation);
-                }
+                };
                 let Some(value) = encode_hive_key_snapshot_from_key(
                     &mounted.hive,
                     mounted.generation,
@@ -3018,13 +3017,12 @@ impl CmServer {
                     return reply(STATUS_INVALID_HANDLE, 0);
                 };
                 let key = lease.key;
-                let physical_path = lease.physical_path.clone();
                 let Some(mounted) = self.system_hive.as_ref() else {
                     return reply(STATUS_DEVICE_NOT_READY, 0);
                 };
-                if mounted.hive.key_path(key).is_none() {
+                let Some(physical_path) = mounted.physical_key_path(key) else {
                     return reply(STATUS_OBJECT_NAME_NOT_FOUND, mounted.generation);
-                }
+                };
                 let value = match req.record_kind {
                     leased_hive_record_kind::KEY_INFORMATION => encode_hive_key_information_record(
                         &mounted.hive,

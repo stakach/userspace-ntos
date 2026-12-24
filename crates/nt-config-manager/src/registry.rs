@@ -1164,8 +1164,14 @@ mod tests {
         assert!(r.rename_key(old, "New"));
         assert_eq!(r.open_key(r"\Registry\Machine\P\Old"), None);
         assert_eq!(r.open_key(r"\Registry\Machine\P\new\Leaf"), Some(leaf));
-        assert_eq!(r.key_path(leaf).as_deref(), Some(r"\Registry\Machine\P\New\Leaf"));
-        assert_eq!(r.enum_subkeys(parent), alloc::vec![String::from("New"), String::from("Other")]);
+        assert_eq!(
+            r.key_path(leaf).as_deref(),
+            Some(r"\Registry\Machine\P\New\Leaf")
+        );
+        assert_eq!(
+            r.enum_subkeys(parent),
+            alloc::vec![String::from("New"), String::from("Other")]
+        );
     }
 
     #[test]

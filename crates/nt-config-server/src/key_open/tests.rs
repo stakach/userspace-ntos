@@ -91,6 +91,11 @@ fn relative_begin(nonce: u64, slot: u64, root: u64, path: &str) -> Vec<u8> {
     bytes
 }
 
+fn leased_path(server: &CmServer, token: u64) -> String {
+    let key = server.system_key_leases.get(token).unwrap().key;
+    server.system_hive.as_ref().unwrap().physical_key_path(key).unwrap()
+}
+
 #[test]
 fn relative_system_root_resolves_control_set_alias_without_reopening_root() {
     let mut server = server();
@@ -98,7 +103,7 @@ fn relative_system_root_resolves_control_set_alias_without_reopening_root() {
     let (_, root, _) = run(&mut server, &begin(nonce, 0, 1, r"\Registry\Machine\System"));
     let (_, child, _) = run(&mut server, &relative_begin(nonce, 1, root.lease_token, r"CurrentControlSet\Services\Device"));
     assert_eq!(child.outcome_status, STATUS_SUCCESS);
-    assert_eq!(server.system_key_leases.get(child.lease_token).unwrap().physical_path, r"\Registry\Machine\System\ControlSet001\Services\Device");
+    assert_eq!(leased_path(&server, child.lease_token), r"\Registry\Machine\System\ControlSet001\Services\Device");
 }
 
 #[test]
@@ -163,11 +168,7 @@ fn lost_open_reply_replays_the_exact_single_acquisition() {
         assert_eq!(server.system_key_leases.outstanding_count(), 1);
     }
     assert_eq!(
-        server
-            .system_key_leases
-            .get(body.lease_token)
-            .unwrap()
-            .physical_path,
+        leased_path(&server, body.lease_token),
         r"\Registry\Machine\System\ControlSet001\Services\Device"
     );
 }

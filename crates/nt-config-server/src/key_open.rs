@@ -267,14 +267,9 @@ fn acquire(
     {
         return Err(STATUS_INVALID_PARAMETER);
     }
-    let mut leased_path = String::new();
-    leased_path
-        .try_reserve_exact(physical_path.len())
-        .map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
-    leased_path.push_str(&physical_path);
     // Lease storage and its globally unique token are the final fallible acquisition. The journal
-    // row, both physical-path owners, and full reply bank are already reserved.
-    let lease = leases.open(key, leased_path).map_err(|error| match error {
+    // row, the physical path, and full reply bank are already reserved.
+    let lease = leases.open(key).map_err(|error| match error {
         SystemKeyLeaseError::Exhausted => STATUS_INSUFFICIENT_RESOURCES,
         SystemKeyLeaseError::Invalid => STATUS_INVALID_PARAMETER,
     })?;

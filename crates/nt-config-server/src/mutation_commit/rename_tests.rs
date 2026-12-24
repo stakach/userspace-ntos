@@ -116,3 +116,17 @@ fn a_rename_is_one_wire_record() {
         if path == SYSTEM && name == "New"));
     assert!(decode(&encode(hive_mutation_kind::RENAME_KEY, "New", &[1])).is_none());
 }
+
+/// Handles opened before the rename keep working and see the new name, at any depth.
+#[test]
+fn a_lease_follows_its_key_through_a_rename_above_it() {
+    let mut server = server_with(&[r"ControlSet001\Services\Old\Parameters"]);
+    let leaf = hive_key(&server, r"ControlSet001\Services\Old\Parameters").unwrap();
+    let token = server.system_key_leases.open(leaf).unwrap();
+    commit(&mut server, &[rename(r"ControlSet001\Services\Old", "New")]).unwrap();
+    let key = server.system_key_leases.get(token).unwrap().key;
+    assert_eq!(
+        server.system_hive.as_ref().unwrap().physical_key_path(key).unwrap(),
+        r"\Registry\Machine\System\ControlSet001\Services\New\Parameters",
+    );
+}

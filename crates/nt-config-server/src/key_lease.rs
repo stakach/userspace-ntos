@@ -1,6 +1,5 @@
 use crate::CmIdentitySource;
 use alloc::rc::Rc;
-use alloc::string::String;
 use alloc::vec::Vec;
 
 use nt_hive_core::CellId;
@@ -13,7 +12,6 @@ fn take_identity(source: &CmIdentitySource) -> Result<u64, SystemKeyLeaseError> 
 pub(crate) struct SystemKeyLease {
     pub(crate) token: u64,
     pub(crate) key: CellId,
-    pub(crate) physical_path: String,
     valid: bool,
 }
 
@@ -150,11 +148,7 @@ impl SystemKeyLeaseBank {
         }
     }
 
-    pub(crate) fn open(
-        &mut self,
-        key: CellId,
-        physical_path: String,
-    ) -> Result<u64, SystemKeyLeaseError> {
+    pub(crate) fn open(&mut self, key: CellId) -> Result<u64, SystemKeyLeaseError> {
         let vacant = self.leases.iter().position(Option::is_none);
         if vacant.is_none() {
             self.leases
@@ -165,7 +159,6 @@ impl SystemKeyLeaseBank {
         let lease = SystemKeyLease {
             token,
             key,
-            physical_path,
             valid: true,
         };
         if let Some(index) = vacant {
@@ -192,7 +185,6 @@ impl SystemKeyLeaseBank {
         // evidence. Keep only that identity until an explicit close consumes it.
         for lease in self.leases.iter_mut().flatten() {
             lease.valid = false;
-            lease.physical_path = String::new();
         }
     }
 
@@ -261,10 +253,7 @@ mod tests {
     fn leases_are_opaque_exact_and_reuse_storage_without_reusing_tokens() {
         let mut bank = new_bank();
         let first = bank
-            .open(
-                CellId(17),
-                String::from(r"\Registry\Machine\System\ControlSet002"),
-            )
+            .open(CellId(17))
             .unwrap();
         assert_eq!(bank.get(first).unwrap().key, CellId(17));
         let receipt = bank.prepare_close(first).unwrap();
@@ -272,7 +261,7 @@ mod tests {
         assert!(bank.get(first).is_none());
 
         let second = bank
-            .open(CellId(23), String::from(r"\Registry\Machine\System\Select"))
+            .open(CellId(23))
             .unwrap();
         assert_ne!(second, first);
         assert_eq!(bank.get(second).unwrap().key, CellId(23));
@@ -282,13 +271,13 @@ mod tests {
     #[test]
     fn mount_replacement_invalidates_every_lease() {
         let mut bank = new_bank();
-        let token = bank.open(CellId(1), String::from("key")).unwrap();
+        let token = bank.open(CellId(1)).unwrap();
         bank.invalidate();
         assert!(bank.get(token).is_none());
     }
 
     fn open(bank: &mut SystemKeyLeaseBank) -> u64 {
-        bank.open(CellId(7), String::from("key")).unwrap()
+        bank.open(CellId(7)).unwrap()
     }
 
     #[test]
