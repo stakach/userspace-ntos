@@ -39,7 +39,7 @@ impl ExecNtHandler {
         )
     }
 
-    unsafe fn capture_extended_parameters(
+    pub(super) unsafe fn capture_extended_parameters(
         &mut self,
         entries: u64,
         count: u32,

@@ -31,7 +31,7 @@ impl Family {
                 | NativeService::NtQueryQuotaInformationFile
                 | NativeService::NtSetQuotaInformationFile
                 | NativeService::NtSetVolumeInformationFile
-                | NativeService::NtFlushBuffersFile) => Self::File,
+                | NativeService::NtFlushBuffersFile | NativeService::NtFlushBuffersFileEx) => Self::File,
             Some(NativeService::NtOpenKey | NativeService::NtOpenKeyEx
                 | NativeService::NtCreateKey | NativeService::NtQueryValueKey
                 | NativeService::NtSetValueKey | NativeService::NtEnumerateKey
@@ -43,8 +43,9 @@ impl Family {
                 | NativeService::NtUnloadKey2 | NativeService::NtUnloadKeyEx) => Self::Registry,
             Some(NativeService::NtAllocateVirtualMemory | NativeService::NtFreeVirtualMemory
                 | NativeService::NtReadVirtualMemory | NativeService::NtWriteVirtualMemory
-                | NativeService::NtCreateSection | NativeService::NtOpenSection
+                | NativeService::NtCreateSection | NativeService::NtCreateSectionEx | NativeService::NtOpenSection
                 | NativeService::NtMapViewOfSection | NativeService::NtUnmapViewOfSection
+                | NativeService::NtMapViewOfSectionEx | NativeService::NtUnmapViewOfSectionEx
                 | NativeService::NtQuerySection | NativeService::NtFlushVirtualMemory
                 | NativeService::NtExtendSection | NativeService::NtCreatePagingFile
                 | NativeService::NtLockVirtualMemory | NativeService::NtUnlockVirtualMemory) => Self::Image,

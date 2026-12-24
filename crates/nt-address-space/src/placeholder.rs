@@ -5,8 +5,9 @@
 //! A free placeholder is one reserved allocation. Splitting and coalescing change which
 //! allocation a page belongs to, never which pages are held.
 
+use crate::view_space::UnmappedSpace;
 use crate::{
-    VmAllocatePlan, VmExtent, VmExtentState, VmFreePlan, VmRegionMap, MEM_COMMIT, MEM_PRIVATE,
+    VmAllocatePlan, VmExtent, VmExtentState, VmFreePlan, VmRegionMap, MEM_COMMIT, MEM_MAPPED, MEM_PRIVATE,
     MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_SIZE, STATUS_CONFLICTING_ADDRESSES,
     STATUS_FREE_VM_NOT_AT_BASE, STATUS_INVALID_PARAMETER, STATUS_INVALID_PARAMETER_3,
     STATUS_INVALID_PARAMETER_4, STATUS_MEMORY_NOT_ALLOCATED, STATUS_UNABLE_TO_DELETE_SECTION,
@@ -66,13 +67,14 @@ impl<const N: usize> VmRegionMap<N> {
         }
     }
 
-    /// Replace the free placeholder that is exactly the named pages.
+    /// Replace the free placeholder that is exactly the named pages with memory of `type_`.
     pub fn replace_placeholder(
         &mut self,
         requested_base: u64,
         requested_size: u64,
         allocation_type: u32,
         protection: u32,
+        type_: u32,
     ) -> Result<VmAllocatePlan, u32> {
         let (base, end) = Self::page_range(requested_base, requested_size)?;
         let extent = self.extent_at(base).ok_or(STATUS_INVALID_PARAMETER)?;
@@ -91,12 +93,36 @@ impl<const N: usize> VmRegionMap<N> {
         self.insert(VmExtent {
             state,
             protection,
+            type_,
             placeholder: Placeholder::Replaced,
             ..Self::free_placeholder(base, end)
         })?;
         self.normalize();
         self.clear_protection_overrides(base, end);
         Ok(VmAllocatePlan { base, size: end - base })
+    }
+
+    /// Remove the mapped view that contains `address`, leaving its pages free or held.
+    pub fn retire_mapped(
+        &mut self,
+        address: u64,
+        space: UnmappedSpace,
+    ) -> Result<VmFreePlan, u32> {
+        let extent = self.extent_at(address & !(PAGE_SIZE - 1));
+        let plan = match space {
+            UnmappedSpace::Placeholder
+                if extent.is_some_and(|extent| {
+                    extent.type_ == MEM_MAPPED && extent.placeholder != Placeholder::Replaced
+                }) =>
+            {
+                return Err(STATUS_CONFLICTING_ADDRESSES);
+            }
+            UnmappedSpace::Free | UnmappedSpace::Placeholder => self.unmap_mapped(address)?,
+        };
+        if space == UnmappedSpace::Placeholder {
+            self.insert(Self::free_placeholder(plan.base, plan.base + plan.size))?;
+        }
+        Ok(plan)
     }
 
     /// `NtFreeVirtualMemory` with `MEM_PRESERVE_PLACEHOLDER` or `MEM_COALESCE_PLACEHOLDERS`.

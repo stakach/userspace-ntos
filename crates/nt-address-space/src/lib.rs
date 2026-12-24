@@ -23,6 +23,7 @@ pub mod native_output;
 pub mod private_fault;
 pub mod commitment;
 pub mod extended_allocation;
+pub mod section_extended_parameters;
 pub mod protection;
 pub mod query;
 pub mod range_information;
@@ -31,6 +32,7 @@ pub mod page_table_span;
 pub mod placeholder;
 pub mod scratch;
 pub mod secure_range;
+pub mod view_space;
 pub mod vm_lock_continuation;
 
 use extended_allocation::VmPlacement;

@@ -11,9 +11,38 @@ pub fn file_flush_access_allowed(granted: u32, named_pipe: bool) -> bool {
     granted & (FILE_WRITE_DATA | append | GENERIC_WRITE | GENERIC_ALL) != 0
 }
 
+/// Judge `NtFlushBuffersFileEx(FileHandle, Flags, Parameters, ParametersSize, IoStatusBlock)`.
+/// Returns the handle and IOSB. Each flag asks for part of what a complete flush does, so a
+/// complete flush serves them all. No parameters are defined.
+pub fn extended_flush(arguments: &[u64]) -> Result<(u64, u64), u32> {
+    const DATA_ONLY: u32 = 1;
+    const NO_SYNC: u32 = 2;
+    const DATA_SYNC_ONLY: u32 = 4;
+    let &[handle, flags, parameters, size, iosb, ..] = arguments else {
+        return Err(crate::STATUS_INVALID_PARAMETER);
+    };
+    if flags as u32 & !(DATA_ONLY | NO_SYNC | DATA_SYNC_ONLY) != 0
+        || parameters != 0
+        || size as u32 != 0
+    {
+        return Err(crate::STATUS_INVALID_PARAMETER);
+    }
+    Ok((handle, iosb))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_extended_flush_accepts_weaker_flushes_and_no_parameters() {
+        for flags in [0, 1, 2, 4] {
+            assert_eq!(extended_flush(&[0x40, flags, 0, 0, 0x1000]), Ok((0x40, 0x1000)));
+        }
+        for arguments in [[0x40, 8, 0, 0, 0x1000], [0x40, 0, 8, 0, 0x1000], [0x40, 0, 0, 8, 0x1000]] {
+            assert_eq!(extended_flush(&arguments), Err(crate::STATUS_INVALID_PARAMETER));
+        }
+    }
 
     #[test]
     fn regular_file_accepts_write_or_append_grants() {

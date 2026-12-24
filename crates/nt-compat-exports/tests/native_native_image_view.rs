@@ -1,19 +1,6 @@
 use syn::visit::Visit;
 
 #[derive(Default)]
-struct MapViewArm<'a>(Option<&'a syn::Arm>);
-impl<'a> Visit<'a> for MapViewArm<'a> {
-    fn visit_arm(&mut self, arm: &'a syn::Arm) {
-        if matches!(&arm.pat, syn::Pat::Path(path)
-            if path.path.segments.last().is_some_and(|segment| segment.ident == "NtMapViewOfSection"))
-        {
-            assert!(self.0.replace(arm).is_none(), "ambiguous live MapView arm");
-        }
-        syn::visit::visit_arm(self, arm);
-    }
-}
-
-#[derive(Default)]
 struct Calls(Vec<String>);
 impl<'a> Visit<'a> for Calls {
     fn visit_expr_method_call(&mut self, call: &'a syn::ExprMethodCall) {
@@ -25,13 +12,18 @@ impl<'a> Visit<'a> for Calls {
 #[test]
 fn canonical_image_view_routes_before_generic_data_section_lookup() {
     let source = syn::parse_file(include_str!(
-        "../../../components/ntos-executive/src/exec_handler.rs"
+        "../../../components/ntos-executive/src/exec_section_views.rs"
     ))
     .unwrap();
-    let mut arm = MapViewArm::default();
-    arm.visit_file(&source);
+    let service = source.items.iter().find_map(|item| match item {
+        syn::Item::Impl(item) => item.items.iter().find_map(|item| match item {
+            syn::ImplItem::Fn(method) if method.sig.ident == "map_view_of_section" => Some(method),
+            _ => None,
+        }),
+        _ => None,
+    });
     let mut calls = Calls::default();
-    calls.visit_expr(&arm.0.expect("live NtMapViewOfSection dispatch").body);
+    calls.visit_block(&service.expect("live NtMapViewOfSection service").block);
     let canonical = calls
         .0
         .iter()

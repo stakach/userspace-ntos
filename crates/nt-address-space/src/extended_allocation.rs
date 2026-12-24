@@ -6,7 +6,7 @@
 
 use crate::{ALLOCATION_GRANULARITY, PAGE_SIZE, STATUS_INVALID_PARAMETER};
 
-const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
+pub(crate) const STATUS_NOT_SUPPORTED: u32 = 0xC000_00BB;
 /// One past `MmHighestUserAddress`, the maximum application address reported to user mode.
 const USER_SPACE_END: u64 = 0x7ff_ffff_0000;
 
@@ -22,6 +22,10 @@ pub struct VmPlacement {
 impl VmPlacement {
     pub const fn below(limit: u64) -> Self {
         Self { lowest: 0, limit, alignment: ALLOCATION_GRANULARITY }
+    }
+
+    pub fn contains(&self, base: u64, size: u64) -> bool {
+        base >= self.lowest && base.checked_add(size).is_some_and(|end| end <= self.limit)
     }
 
     /// The part of this placement inside `[lowest, limit)`; it may be empty.
@@ -108,6 +112,10 @@ impl ExtendedParameters {
     /// Requirements steer automatic placement only; a caller that names an address may set none.
     pub fn allows_fixed_base(&self) -> bool {
         (self.lowest, self.limit, self.alignment) == (0, 0, 0)
+    }
+
+    pub fn sets_alignment(&self) -> bool {
+        self.alignment != 0
     }
 
     pub fn placement(&self, limit: u64) -> VmPlacement {

@@ -91,6 +91,7 @@ unsafe fn unmap(
         target_pi,
         base,
         Some(view),
+        nt_address_space::view_space::UnmappedSpace::Free,
     ) {
         Ok(true) => 0,
         Ok(false) => STATUS_NOT_MAPPED_VIEW,

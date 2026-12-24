@@ -258,12 +258,14 @@ pub(crate) unsafe fn submit_vm_flush(
     Ok(true)
 }
 
-/// Syscall ingress for NtFlushBuffersFile on a routed File: the Section pages of its stream are
+/// Syscall ingress for NtFlushBuffersFile[Ex] on a routed File: the Section pages of its stream are
 /// written first (CcFlushCache -> MmFlushSection), then the call is reissued to send the
 /// filesystem its FLUSH_BUFFERS.
 pub(crate) unsafe fn submit_cache_flush(
     handler: &mut ExecNtHandler,
-    args: &[u64],
+    handle: u64,
+    iosb: u64,
+    service: u32,
     retry: Option<nt_syscall_abi::SyscallRetryReply>,
     resume_ip: u64,
     sp: u64,
@@ -271,9 +273,6 @@ pub(crate) unsafe fn submit_cache_flush(
     native_call_transport: bool,
 ) -> Result<bool, u32> {
     let _durable = allocator::enter_durable();
-    let (Some(&handle), Some(&iosb)) = (args.first(), args.get(1)) else {
-        return Ok(false);
-    };
     let Some((device_id, fs_context)) = handler.routed_flush_stream(handle) else {
         return Ok(false);
     };
@@ -287,7 +286,7 @@ pub(crate) unsafe fn submit_cache_flush(
     let retry = retry.ok_or(0xc000_0005u32)?;
     let pi = handler.pi;
     park(handler, pi, scope, Finish::Reissue { retry, iosb },
-        resume_ip, sp, flags, native_call_transport, SSN_NT_FLUSH_BUFFERS_FILE as u32)?;
+        resume_ip, sp, flags, native_call_transport, service)?;
     print_str(b"[section-writeback] cache-flush parked\n");
     Ok(true)
 }

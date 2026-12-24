@@ -1,5 +1,6 @@
 //! Checked retirement of a hosted generic section view.
 
+use nt_address_space::view_space::UnmappedSpace;
 use nt_address_space::{
     VmCommittedRangeTable, VmRegionMap, MEM_MAPPED, PAGE_SIZE, STATUS_CONFLICTING_ADDRESSES,
 };
@@ -9,6 +10,7 @@ use nt_memory_manager::{GenericSectionTable, GenericSectionView, STATUS_NOT_MAPP
 /// Physical page detachment happens after this returns, without borrows of these tables.
 pub fn prepare_generic_section_view_retirement<const V: usize, const C: usize>(
     view: GenericSectionView,
+    space: UnmappedSpace,
     sections: &GenericSectionTable,
     vad: &VmRegionMap<V>,
     committed: &VmCommittedRangeTable<C>,
@@ -20,7 +22,7 @@ pub fn prepare_generic_section_view_retirement<const V: usize, const C: usize>(
     }
 
     *vad_scratch = *vad;
-    let plan = vad_scratch.unmap_mapped(view.base)?;
+    let plan = vad_scratch.retire_mapped(view.base, space)?;
     if plan.base != view.base || plan.size != view.size {
         return Err(STATUS_CONFLICTING_ADDRESSES);
     }
@@ -50,6 +52,7 @@ pub fn prepare_generic_section_view_retirement<const V: usize, const C: usize>(
 /// prepare/detach/commit interval. A failed revalidation leaves canonical metadata unchanged.
 pub fn commit_generic_section_view_retirement<const V: usize, const C: usize>(
     view: GenericSectionView,
+    space: UnmappedSpace,
     sections: &mut GenericSectionTable,
     vad: &mut VmRegionMap<V>,
     committed: &mut VmCommittedRangeTable<C>,
@@ -58,6 +61,7 @@ pub fn commit_generic_section_view_retirement<const V: usize, const C: usize>(
 ) -> Result<(), u32> {
     prepare_generic_section_view_retirement(
         view,
+        space,
         sections,
         vad,
         committed,
