@@ -8555,6 +8555,11 @@ unsafe fn csrss_frame_get_exact(pi: u64, page: u64) -> (u64, usize) {
 unsafe fn csrss_frame_get_exact_record(pi: u64, page: u64) -> Option<ClientFrameRecord> {
     (&*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY)).get(pi, page)
 }
+/// Whether the process has its own contents for this page, in a frame or trimmed.
+unsafe fn process_page_has_contents(pi: u64, page: u64) -> bool {
+    csrss_frame_get_exact(pi, page).0 != 0
+        || (&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi, page)
+}
 unsafe fn csrss_frame_next_page_after(pi: u64, page: u64) -> Option<u64> {
     (&*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY)).next_page_after(pi, page)
 }
@@ -31241,6 +31246,8 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
     print_str(b" cores=");
     print_u64(SYSTEM_PROCESSOR_COUNT.load(Ordering::Relaxed));
     print_str(b" (build NTOS_GUEST_WORKER_MULTICORE=0 to keep workers on core 0)\n");
+
+    low_memory::hold_memory();
 
     // Fix (B): retype two MCS Reply objects (OBJ_REPLY=6, fixed size, size_bits=0) into the
     // executive's root cspace — one for the main service loop (csrss/smss), one for win32k's

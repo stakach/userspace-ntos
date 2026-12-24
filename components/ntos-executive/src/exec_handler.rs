@@ -2240,19 +2240,19 @@ unsafe fn registered_frame_basic_information(
     pi: usize,
     page: u64,
 ) -> Option<nt_address_space::VmBasicInformation> {
-    if csrss_frame_get_exact(pi as u64, page).0 == 0 {
+    if !process_page_has_contents(pi as u64, page) {
         return None;
     }
     let mut allocation_base = page;
     while allocation_base >= 0x1000 {
         let previous = allocation_base - 0x1000;
-        if csrss_frame_get_exact(pi as u64, previous).0 == 0 {
+        if !process_page_has_contents(pi as u64, previous) {
             break;
         }
         allocation_base = previous;
     }
     let mut end = page + 0x1000;
-    while end < USER_ADDRESS_LIMIT && csrss_frame_get_exact(pi as u64, end).0 != 0 {
+    while end < USER_ADDRESS_LIMIT && process_page_has_contents(pi as u64, end) {
         end += 0x1000;
     }
     Some(nt_address_space::VmBasicInformation {
