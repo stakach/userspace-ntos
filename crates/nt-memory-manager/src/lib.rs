@@ -57,6 +57,7 @@ pub mod image_section;
 pub mod owned_paging_structure;
 pub mod owned_object_page;
 pub mod owned_capability_copy;
+pub mod paging_file;
 pub mod process_retirement;
 mod private_backing;
 pub mod prefetch;
@@ -105,7 +106,7 @@ pub mod section_metadata_progress;
 pub use pending_section_metadata::{PendingSectionMetadataId, PendingSectionMetadataQueries};
 pub mod section_view_access;
 pub use working_set::{
-    PagefilePage, PagefileProtectionPlan, PagefilePublishPlan, PagefileRetirement,
+    PageResidency, PageTransfer, STATUS_PAGE_BUSY, PagefilePage, PagefileProtectionPlan, PagefilePublishPlan, PagefileRetirement,
     PagefileRetirementIo, PagefileStore, PagefileStoreStats,
     WorkingSetAdjustmentPlan, WorkingSetLimits, WorkingSetOwnerId, WorkingSetPage, WorkingSetTable,
     WorkingSetTableStats, DEFAULT_WORKING_SET_MAXIMUM_PAGES, DEFAULT_WORKING_SET_MINIMUM_PAGES,

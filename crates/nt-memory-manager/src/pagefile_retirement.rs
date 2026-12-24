@@ -77,11 +77,19 @@ impl PagefileStore {
             .generation
             .checked_add(1)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        self.release_file_copy(index)?;
+        self.generation = next_generation;
+        if self.records[index].page.backing == 0 {
+            // Only the file held it, so no frame is left to retire.
+            self.records.swap_remove(index);
+            self.stats.pages = self.records.len();
+            self.stats.retirements = self.stats.retirements.saturating_add(1);
+            return Ok(None);
+        }
         self.records[index].state = PagefileState::Retiring {
             unmapped: false,
             revoked: false,
         };
-        self.generation = next_generation;
         self.stats.retiring += 1;
         Ok(PagefileRetirement::from_record(
             self.identity,
@@ -175,7 +183,9 @@ impl PagefileStore {
             return true;
         }
         !self.records.iter().any(|record| {
-            if record.page.owner != owner || record.state == PagefileState::Available {
+            if record.page.owner != owner
+                || !matches!(record.state, PagefileState::Retiring { .. })
+            {
                 return false;
             }
             let Some(page_end) = record.page.page.checked_add(WORKING_SET_PAGE_SIZE) else {
