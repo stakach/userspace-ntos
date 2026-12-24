@@ -5,175 +5,6 @@ use alloc::{
     vec::Vec,
 };
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use alloc::vec;
-
-    fn module(name: &str, base: u64, target: ExportTarget) -> ImageExports {
-        ImageExports {
-            name: module_leaf(name).unwrap(),
-            base,
-            size: 0x1000,
-            exports: vec![NamedExport {
-                name: "Entry".into(),
-                ordinal: 7,
-                target,
-            }],
-        }
-    }
-
-    #[test]
-    fn unknown_dll_never_resolves_against_core_exports() {
-        assert_eq!(
-            resolve(&[], "unknown.dll", &Symbol::Name("Entry".into())),
-            Err(NamespaceError::MissingModule)
-        );
-        assert_eq!(core_role("ntoskrnl.exe"), Some(CoreRole::Kernel));
-        assert_eq!(core_role("hal.dll"), Some(CoreRole::Hal));
-        assert_eq!(core_role("notntoskrnl.exe"), None);
-        assert_eq!(core_role("win32k.sys"), None);
-    }
-
-    #[test]
-    fn extensionless_core_forwarders_preserve_the_registered_role() {
-        for (name, role) in [
-            ("NTOSKRNL", CoreRole::Kernel),
-            ("ntkrnlmp", CoreRole::Kernel),
-            ("NTKRNLPA", CoreRole::Kernel),
-            ("ntkrpamp", CoreRole::Kernel),
-            ("HAL", CoreRole::Hal),
-        ] {
-            let images = vec![module(
-                "helper.dll",
-                0x10000,
-                ExportTarget::Forwarder(alloc::format!("{name}.Entry")),
-            )];
-            assert_eq!(
-                resolve_with_core(
-                    &images,
-                    "helper.dll",
-                    &Symbol::Name("Entry".into()),
-                    |actual, symbol| (actual == role && *symbol == Symbol::Name("Entry".into()))
-                        .then_some(0x12340)
-                ),
-                Ok(0x12340),
-                "forwarder module {name}",
-            );
-        }
-        for unknown in ["unknownmodule", "unknownmodule.dll", "ntoskrnl.dll"] {
-            let images = vec![module(
-                "helper.dll",
-                0x10000,
-                ExportTarget::Forwarder(alloc::format!("{unknown}.Entry")),
-            )];
-            assert_eq!(
-                resolve_with_core(
-                    &images,
-                    "helper.dll",
-                    &Symbol::Name("Entry".into()),
-                    |_, _| panic!("unknown module must not enter the core namespace")
-                ),
-                Err(NamespaceError::MissingModule),
-            );
-        }
-    }
-
-    #[test]
-    fn dxgthk_win32k_forwarder_uses_the_admitted_provider_image() {
-        let images = vec![
-            module(
-                "dxgthk.sys",
-                0x10000,
-                ExportTarget::Forwarder("win32k.Entry".into()),
-            ),
-            module("win32k.sys", 0x20000, ExportTarget::Rva(0x200)),
-        ];
-        assert_eq!(
-            resolve_with_core(
-                &images,
-                "dxgthk.sys",
-                &Symbol::Name("Entry".into()),
-                |_, _| panic!("win32k is an admitted provider image, not the core kernel")
-            ),
-            Ok(0x20200),
-        );
-    }
-
-    #[test]
-    fn exports_come_from_the_actual_named_image() {
-        let images = vec![
-            module("first.dll", 0x10000, ExportTarget::Rva(0x100)),
-            module("second.dll", 0x20000, ExportTarget::Rva(0x200)),
-        ];
-        assert_eq!(
-            resolve(&images, "SECOND.DLL", &Symbol::Name("Entry".into())),
-            Ok(0x20200)
-        );
-        assert_eq!(
-            resolve(&images, "first.dll", &Symbol::Ordinal(7)),
-            Ok(0x10100)
-        );
-        assert_eq!(
-            resolve(&images, "first.dll", &Symbol::Name("entry".into())),
-            Err(NamespaceError::MissingExport)
-        );
-    }
-
-    #[test]
-    fn forwarders_resolve_real_modules_and_reject_cycles() {
-        let mut images = vec![
-            module(
-                "first.dll",
-                0x10000,
-                ExportTarget::Forwarder("second.Entry".into()),
-            ),
-            module("second.dll", 0x20000, ExportTarget::Rva(0x200)),
-        ];
-        assert_eq!(
-            resolve(&images, "first.dll", &Symbol::Name("Entry".into())),
-            Ok(0x20200)
-        );
-        images[1].exports[0].target = ExportTarget::Forwarder("first.#7".into());
-        assert_eq!(
-            resolve(&images, "first.dll", &Symbol::Ordinal(7)),
-            Err(NamespaceError::Cycle)
-        );
-    }
-
-    #[test]
-    fn dependency_stack_rejects_cycles_without_discarding_ancestors() {
-        let mut stack = DependencyStack::default();
-        stack.enter("first.dll").unwrap();
-        stack.enter("second.dll").unwrap();
-        assert_eq!(stack.enter("FIRST.DLL"), Err(NamespaceError::Cycle));
-        assert_eq!(
-            stack.leave("first.dll"),
-            Err(NamespaceError::IdentityMismatch)
-        );
-        stack.leave("second.dll").unwrap();
-        stack.leave("first.dll").unwrap();
-        stack.enter("first.dll").unwrap();
-    }
-
-    #[test]
-    fn path_and_export_extent_checks_fail_closed() {
-        assert_eq!(
-            module_leaf("../first.dll"),
-            Err(NamespaceError::InvalidName)
-        );
-        assert_eq!(
-            module_leaf("x\\first.dll"),
-            Err(NamespaceError::InvalidName)
-        );
-        let images = vec![module("first.dll", 0x10000, ExportTarget::Rva(0x1000))];
-        assert_eq!(
-            resolve(&images, "first.dll", &Symbol::Ordinal(7)),
-            Err(NamespaceError::InvalidExport)
-        );
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CoreRole {
     Kernel,
@@ -476,5 +307,174 @@ impl DependencyStack {
         }
         self.loading.pop();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn module(name: &str, base: u64, target: ExportTarget) -> ImageExports {
+        ImageExports {
+            name: module_leaf(name).unwrap(),
+            base,
+            size: 0x1000,
+            exports: vec![NamedExport {
+                name: "Entry".into(),
+                ordinal: 7,
+                target,
+            }],
+        }
+    }
+
+    #[test]
+    fn unknown_dll_never_resolves_against_core_exports() {
+        assert_eq!(
+            resolve(&[], "unknown.dll", &Symbol::Name("Entry".into())),
+            Err(NamespaceError::MissingModule)
+        );
+        assert_eq!(core_role("ntoskrnl.exe"), Some(CoreRole::Kernel));
+        assert_eq!(core_role("hal.dll"), Some(CoreRole::Hal));
+        assert_eq!(core_role("notntoskrnl.exe"), None);
+        assert_eq!(core_role("win32k.sys"), None);
+    }
+
+    #[test]
+    fn extensionless_core_forwarders_preserve_the_registered_role() {
+        for (name, role) in [
+            ("NTOSKRNL", CoreRole::Kernel),
+            ("ntkrnlmp", CoreRole::Kernel),
+            ("NTKRNLPA", CoreRole::Kernel),
+            ("ntkrpamp", CoreRole::Kernel),
+            ("HAL", CoreRole::Hal),
+        ] {
+            let images = vec![module(
+                "helper.dll",
+                0x10000,
+                ExportTarget::Forwarder(alloc::format!("{name}.Entry")),
+            )];
+            assert_eq!(
+                resolve_with_core(
+                    &images,
+                    "helper.dll",
+                    &Symbol::Name("Entry".into()),
+                    |actual, symbol| (actual == role && *symbol == Symbol::Name("Entry".into()))
+                        .then_some(0x12340)
+                ),
+                Ok(0x12340),
+                "forwarder module {name}",
+            );
+        }
+        for unknown in ["unknownmodule", "unknownmodule.dll", "ntoskrnl.dll"] {
+            let images = vec![module(
+                "helper.dll",
+                0x10000,
+                ExportTarget::Forwarder(alloc::format!("{unknown}.Entry")),
+            )];
+            assert_eq!(
+                resolve_with_core(
+                    &images,
+                    "helper.dll",
+                    &Symbol::Name("Entry".into()),
+                    |_, _| panic!("unknown module must not enter the core namespace")
+                ),
+                Err(NamespaceError::MissingModule),
+            );
+        }
+    }
+
+    #[test]
+    fn dxgthk_win32k_forwarder_uses_the_admitted_provider_image() {
+        let images = vec![
+            module(
+                "dxgthk.sys",
+                0x10000,
+                ExportTarget::Forwarder("win32k.Entry".into()),
+            ),
+            module("win32k.sys", 0x20000, ExportTarget::Rva(0x200)),
+        ];
+        assert_eq!(
+            resolve_with_core(
+                &images,
+                "dxgthk.sys",
+                &Symbol::Name("Entry".into()),
+                |_, _| panic!("win32k is an admitted provider image, not the core kernel")
+            ),
+            Ok(0x20200),
+        );
+    }
+
+    #[test]
+    fn exports_come_from_the_actual_named_image() {
+        let images = vec![
+            module("first.dll", 0x10000, ExportTarget::Rva(0x100)),
+            module("second.dll", 0x20000, ExportTarget::Rva(0x200)),
+        ];
+        assert_eq!(
+            resolve(&images, "SECOND.DLL", &Symbol::Name("Entry".into())),
+            Ok(0x20200)
+        );
+        assert_eq!(
+            resolve(&images, "first.dll", &Symbol::Ordinal(7)),
+            Ok(0x10100)
+        );
+        assert_eq!(
+            resolve(&images, "first.dll", &Symbol::Name("entry".into())),
+            Err(NamespaceError::MissingExport)
+        );
+    }
+
+    #[test]
+    fn forwarders_resolve_real_modules_and_reject_cycles() {
+        let mut images = vec![
+            module(
+                "first.dll",
+                0x10000,
+                ExportTarget::Forwarder("second.Entry".into()),
+            ),
+            module("second.dll", 0x20000, ExportTarget::Rva(0x200)),
+        ];
+        assert_eq!(
+            resolve(&images, "first.dll", &Symbol::Name("Entry".into())),
+            Ok(0x20200)
+        );
+        images[1].exports[0].target = ExportTarget::Forwarder("first.#7".into());
+        assert_eq!(
+            resolve(&images, "first.dll", &Symbol::Ordinal(7)),
+            Err(NamespaceError::Cycle)
+        );
+    }
+
+    #[test]
+    fn dependency_stack_rejects_cycles_without_discarding_ancestors() {
+        let mut stack = DependencyStack::default();
+        stack.enter("first.dll").unwrap();
+        stack.enter("second.dll").unwrap();
+        assert_eq!(stack.enter("FIRST.DLL"), Err(NamespaceError::Cycle));
+        assert_eq!(
+            stack.leave("first.dll"),
+            Err(NamespaceError::IdentityMismatch)
+        );
+        stack.leave("second.dll").unwrap();
+        stack.leave("first.dll").unwrap();
+        stack.enter("first.dll").unwrap();
+    }
+
+    #[test]
+    fn path_and_export_extent_checks_fail_closed() {
+        assert_eq!(
+            module_leaf("../first.dll"),
+            Err(NamespaceError::InvalidName)
+        );
+        assert_eq!(
+            module_leaf("x\\first.dll"),
+            Err(NamespaceError::InvalidName)
+        );
+        let images = vec![module("first.dll", 0x10000, ExportTarget::Rva(0x1000))];
+        assert_eq!(
+            resolve(&images, "first.dll", &Symbol::Ordinal(7)),
+            Err(NamespaceError::InvalidExport)
+        );
     }
 }
