@@ -148,21 +148,8 @@ impl LoopState<'_> {
                 let _ = crate::spawn_hosts::pump_handle_executive_event_badge(lp.msg.badge);
             }
             PendingChildArrival::ReturnUnrelated => {
-                let witness = runtime::witness_delivered_badge(lp.msg.badge);
-                if runtime::defer_hosted_delivery(reply, lp.msg.badge).is_err() {
-                    // #382 S4e: only a Call the refusal provably left untouched is rejected.
-                    let untouched = witness.is_some_and(|witness|
-                        runtime::delivered_call_left_untouched(&witness));
-                    trace_handback_refusal(b"receive-child-unrelated-defer", lp.msg.badge,
-                        untouched);
-                    if untouched {
-                        return ControlFlow::Break(lp.reject_hosted_ingress());
-                    }
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record(b"receive-child-unrelated-defer");
-                    return ControlFlow::Break(Turn::Exit);
-                }
+                return_current_call(&mut lp.ingress, &mut *lp.handler, &mut lp.exit, &mut lp.msg,
+                    b"receive-child-unrelated-defer", None)?;
             }
             PendingChildArrival::ReceiveAgain => {}
         }
@@ -186,6 +173,41 @@ impl LoopState<'_> {
         let lp = self;
         reject_hosted_ingress(&mut lp.ingress, &mut *lp.handler, &mut lp.exit, &mut lp.msg)
     }
+}
+
+/// Return the current, unexecuted Call to its ingress row, which delivers it again later. Its
+/// caller then receives the next event.
+///
+/// When the row refuses, only a Call the refusal provably left untouched is rejected (#382 S4e):
+/// its caller is stopped and the loop goes on. Any other refused Call may be partly returned, so
+/// its Reply stays owned and the loop stops under `reason`, or under `receipt` when given.
+#[track_caller]
+pub(super) unsafe fn return_current_call(
+    ingress: &mut Ingress,
+    nt_handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+    msg: &mut Message,
+    reason: &'static [u8],
+    receipt: Option<nt_user_host::receive_stop_receipt::ReceiveStopReceipt>,
+) -> ControlFlow<Turn> {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let reply = local().reply_main_slot.load(Ordering::Relaxed);
+    let witness = runtime::witness_delivered_badge(msg.badge);
+    if runtime::defer_hosted_delivery(reply, msg.badge).is_ok() {
+        return ControlFlow::Continue(());
+    }
+    let untouched = witness.is_some_and(|witness| runtime::delivered_call_left_untouched(&witness));
+    trace_handback_refusal(reason, msg.badge, untouched);
+    if untouched {
+        return ControlFlow::Break(reject_hosted_ingress(ingress, nt_handler, exit, msg));
+    }
+    exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
+    exit.stop_ssn = 0;
+    match receipt {
+        Some(receipt) => exit.record_receive_stop(receipt),
+        None => exit.record(reason),
+    }
+    ControlFlow::Break(Turn::Exit)
 }
 
 /// Bounded by the Calls refused: an untouched Call is rejected once, and any other refusal
