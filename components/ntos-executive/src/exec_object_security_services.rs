@@ -49,6 +49,9 @@ impl ExecNtHandler {
             | HandleObject::TokenObject(_)
             | HandleObject::DebugObject(_)
             | HandleObject::KeyedEvent(_) => true,
+            // DATA Sections have their own store.
+            HandleObject::Section(section) =>
+                native_image_sections::NativeImageSectionId::from_section_id(section).is_some(),
             _ => self.named_handle_target(object).is_some(),
         };
         if !stored {
@@ -111,6 +114,11 @@ impl ExecNtHandler {
                 return self.token_store.insert_object_security(token, updated);
             }
             HandleObject::KeyedEvent(identity) => (&mut self.keyed_event_security, identity),
+            HandleObject::Section(_) => {
+                let index = self.query_object_namespace_index(object, None)
+                    .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+                (&mut self.named_object_security, self.obj_ns[index].identity)
+            }
             _ => {
                 let index = self.named_handle_target(object).and_then(|(_, index)| index)
                     .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
