@@ -86,6 +86,8 @@ fn committed_change(caller: &Caller) -> Option<(String, CommittedChange)> {
                         CommittedChange::Values,
                     ExistingMutationKind::SetSecurity => CommittedChange::Security,
                     ExistingMutationKind::DeleteKey => CommittedChange::KeyDeleted,
+                    // A time is not a change that a registry notification reports.
+                    ExistingMutationKind::SetLastWriteTime => return None,
                     ExistingMutationKind::RenameKey { .. } => unreachable!("matched above"),
                 },
             )),
@@ -158,6 +160,7 @@ enum ExistingMutationKind {
     SetValue,
     DeleteValue,
     SetSecurity,
+    SetLastWriteTime,
     DeleteKey,
     /// The canonical paths of the key before and after the rename, once CM committed it.
     RenameKey { name: String, committed: Option<(String, String)> },
@@ -1736,6 +1739,8 @@ pub(crate) unsafe fn submit_hosted_existing(
         SystemHiveMutation::SetValue { path, .. } => (ExistingMutationKind::SetValue, *path),
         SystemHiveMutation::DeleteValue { path, .. } => (ExistingMutationKind::DeleteValue, *path),
         SystemHiveMutation::SetKeySecurity { path, .. } => (ExistingMutationKind::SetSecurity, *path),
+        SystemHiveMutation::SetLastWriteTime { path, .. } =>
+            (ExistingMutationKind::SetLastWriteTime, *path),
         SystemHiveMutation::DeleteKey { path } => (ExistingMutationKind::DeleteKey, *path),
         SystemHiveMutation::RenameKey { path, name } => (
             ExistingMutationKind::RenameKey { name: String::from(*name), committed: None }, *path),
@@ -2276,6 +2281,9 @@ unsafe fn advance(
                         ExistingMutationKind::SetSecurity => {
                             CM_RUNTIME_SYSTEM_SET_SECURITY.fetch_add(1, Ordering::Relaxed);
                         }
+                        ExistingMutationKind::SetLastWriteTime => {
+                            CM_RUNTIME_SYSTEM_SET_WRITE_TIMES.fetch_add(1, Ordering::Relaxed);
+                        }
                         ExistingMutationKind::RenameKey { .. } => {
                             CM_RUNTIME_SYSTEM_RENAME_KEYS.fetch_add(1, Ordering::Relaxed);
                         }
@@ -2462,6 +2470,7 @@ unsafe fn advance(
                                             ExistingMutationKind::SetValue => b"set-value-completion",
                                             ExistingMutationKind::DeleteValue => b"delete-value-completion",
                                             ExistingMutationKind::SetSecurity => b"set-security-completion",
+                                            ExistingMutationKind::SetLastWriteTime => b"set-write-time-completion",
                                             ExistingMutationKind::DeleteKey => b"delete-key-completion",
                                             ExistingMutationKind::RenameKey { .. } => b"rename-key-completion",
                                         };

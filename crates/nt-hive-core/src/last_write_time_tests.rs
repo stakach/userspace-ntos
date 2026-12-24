@@ -236,3 +236,29 @@ fn an_overlay_key_is_stamped_by_its_clock() {
     overlay.detach_subtree("\\machine\\moved\\child");
     assert_eq!(overlay.last_write_time(child), None);
 }
+
+#[test]
+fn a_retained_time_is_published_only_from_its_durable_record() {
+    let (mut hive, app) = hive();
+    hive.set_write_time(200);
+    let mut set = MutableHiveSet::new();
+    set.mount(SOFTWARE, 3, hive).unwrap();
+    let before = encode_image(set.hive(3).unwrap());
+
+    let prepared = set.prepare_owned_last_write_time(3, app, "App", 42).unwrap();
+    assert_eq!(time(set.hive(3).unwrap(), "App"), 100, "nothing is visible yet");
+    assert!(set.prepare_owned_last_write_time(3, app, "App", 43).is_err(), "one retained edit");
+    set.release_unentered_owned_last_write_time(prepared).unwrap();
+
+    let mut prepared = set.prepare_owned_last_write_time(3, app, "App", 42).unwrap();
+    let (record, sequence) = (prepared.record().to_vec(), prepared.sequence());
+    unsafe { prepared.mark_entered(); }
+    unsafe { set.publish_owned_last_write_time_unchecked(prepared, sequence) }.unwrap();
+    let hive = set.hive(3).unwrap();
+    assert_eq!((time(hive, "App"), time(hive, ""), hive.sequence), (42, 100, sequence));
+
+    let mut replayed = decode_image(&before).unwrap();
+    let base = replayed.sequence;
+    assert_eq!(replay_log(&mut replayed, &record, base), sequence);
+    assert_eq!(time(&replayed, "App"), 42, "the log restores the chosen time");
+}

@@ -32,6 +32,9 @@ mod delete;
 pub use delete::{
     DeleteKeyEditError, DeleteValueEditError, OwnedPreparedDeleteKey, OwnedPreparedDeleteValue,
 };
+#[path = "hive_last_write_time.rs"]
+mod hive_last_write_time;
+pub use hive_last_write_time::{LastWriteTimeError, OwnedPreparedLastWriteTime};
 #[path = "hive_rename.rs"]
 mod rename;
 pub use rename::{
@@ -417,13 +420,6 @@ impl HiveTransaction<'_> {
     /// Set the time that this transaction's following writes carry.
     pub fn set_write_time(&mut self, time: u64) {
         self.hive.write_time = time;
-    }
-
-    /// See [`Hive::set_last_write_time`].
-    pub fn set_last_write_time(&mut self, key: CellId, time: u64) -> bool {
-        if self.hive.key(key).is_none() { return false; }
-        self.snapshot_cell(key);
-        self.hive.set_last_write_time(key, time)
     }
 }
 
@@ -988,16 +984,6 @@ impl Hive {
 
     pub fn last_write_time(&self, key: CellId) -> Option<u64> {
         Some(self.key(key)?.last_write_time)
-    }
-
-    /// Give `key` an explicit time, as an import or `NtSetInformationKey` does.
-    pub fn set_last_write_time(&mut self, key: CellId, time: u64) -> bool {
-        if self.pending_value_journal.is_some() { return false; }
-        if self.key(key).is_none() { return false; }
-        if !self.is_volatile(key) { self.sequence += 1; }
-        self.mark_dirty(key);
-        self.key_mut(key).expect("existing key").last_write_time = time;
-        true
     }
 
     /// Record a change to a key's own data, values or subkey list.
