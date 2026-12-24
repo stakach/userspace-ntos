@@ -1251,7 +1251,7 @@ pub(super) unsafe fn maintain(
         (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
         return ControlFlow::Break(Turn::Next);
     }
-    // A START the AddDevice turn deferred is due once the turn is released (#658). Redrive it
+    // A deferred START is due once the turn that held it has ended (#658, #850). Redrive it
     // now: the event that ended the turn may be the last one before an idle receive.
     if take_deferred_start_wake(&lp.ingress.parked_turns) {
         let _ = pump_hosted_io_and_redrive_driver_starts(
