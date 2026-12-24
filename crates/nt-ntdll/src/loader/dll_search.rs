@@ -495,6 +495,40 @@ mod tests {
     }
 
     #[test]
+    fn a_retained_search_plan_shares_its_directories_and_keeps_its_own_order() {
+        let process = Process::new("C:\\apps\\tool.exe");
+        let disk = files(&[
+            "\\??\\C:\\plugins\\codec.dll",
+            "\\??\\C:\\nested\\codec.dll",
+        ]);
+        let enclosing = process.plan(&units("C:\\plugins;C:\\Windows\\system32"));
+        let retained = enclosing.clone();
+        let nested = process.plan(&units("C:\\nested;C:\\plugins"));
+        assert_eq!(
+            resolve("codec.dll", &nested, &disk).as_deref(),
+            Some("\\??\\C:\\nested\\codec.dll")
+        );
+        assert!(
+            core::ptr::eq(enclosing.directories(), retained.directories()),
+            "cloning the immutable load plan must share its directory storage"
+        );
+        let first = &enclosing.directories()[0];
+        let retained_first = &retained.directories()[0];
+        assert!(core::ptr::eq(first.nt_prefix(), retained_first.nt_prefix()));
+        assert!(core::ptr::eq(
+            first.dos_prefix().unwrap(),
+            retained_first.dos_prefix().unwrap()
+        ));
+        drop(enclosing);
+        assert_eq!(
+            resolve("codec.dll", &retained, &disk).as_deref(),
+            Some("\\??\\C:\\plugins\\codec.dll")
+        );
+        assert_eq!(retained.directories().len(), 2);
+        assert!(retained.directories()[1].dos_prefix().is_none());
+    }
+
+    #[test]
     fn system_directories_keep_their_systemroot_names_in_any_spelling() {
         let process = Process::new("C:\\apps\\tool.exe");
         let plan = process.plan(&units(
