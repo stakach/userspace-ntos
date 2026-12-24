@@ -3805,8 +3805,19 @@ unsafe fn build_ldr_entry(base: u64, name_lc: &[u8]) -> u64 {
     }
 }
 
+// Each list uses a different LIST_ENTRY within the module entry and the shared head.
+#[cfg(target_arch = "x86_64")]
+const LDR_LIST_OFFSETS: [(u64, u64); 3] = {
+    use nt_ntdll::loader::peb::link_offsets::*;
+    [
+        (ENTRY_IN_LOAD_ORDER, HEAD_IN_LOAD_ORDER),
+        (ENTRY_IN_MEMORY_ORDER, HEAD_IN_MEMORY_ORDER),
+        (ENTRY_IN_INIT_ORDER, HEAD_IN_INIT_ORDER),
+    ]
+};
+
 /// (Re)thread the three PEB->Ldr circular lists over the current `LDR_STATE.entry_vas[..count]`,
-/// using the shared [`nt_ntdll::loader::peb::circular_links`] primitive, and (re)publish the head's
+/// matching the ordering of [`nt_ntdll::loader::peb::circular_links`], and (re)publish the head's
 /// three list-head `LIST_ENTRY`s. Load / memory / init order all use insertion order here (a faithful
 /// model — the real memory order is by base VA but the threading is identical + walkers key by
 /// DllBase, not position).
@@ -3820,14 +3831,7 @@ unsafe fn thread_ldr_lists() {
         let st = &*core::ptr::addr_of!(LDR_STATE);
         let ldr_va = st.ldr_va;
         let count = st.count.min(LDR_MAX_ENTRIES);
-        // Each list threads through a DIFFERENT LIST_ENTRY offset within the entry + head.
-        // (entry node offset, head list-head offset).
-        let lists: [(u64, u64); 3] = [
-            (0x00, 0x10), // InLoadOrder:  entry@0x00, head@0x10
-            (0x10, 0x20), // InMemoryOrder:entry@0x10, head@0x20
-            (0x20, 0x30), // InInitOrder:  entry@0x20, head@0x30
-        ];
-        for &(node_off, head_off) in &lists {
+        for (node_off, head_off) in LDR_LIST_OFFSETS {
             let head_node_va = ldr_va + head_off;
             if count == 0 {
                 core::ptr::write_unaligned(head_node_va as *mut u64, head_node_va);
@@ -3852,6 +3856,45 @@ unsafe fn thread_ldr_lists() {
                 };
                 core::ptr::write_unaligned(node as *mut u64, next);
                 core::ptr::write_unaligned((node + 8) as *mut u64, prev);
+            }
+        }
+    }
+}
+
+/// Link the newest runtime entry, retaining the full rebuild for an unthreaded boundary.
+/// # Safety
+/// The loader lock is held and one new entry was appended to the initialized Ldr region.
+#[cfg(target_arch = "x86_64")]
+unsafe fn append_runtime_ldr_lists() {
+    // SAFETY: all inspected and written addresses derive from entries in the reserved Ldr region.
+    unsafe {
+        let st = &*core::ptr::addr_of!(LDR_STATE);
+        let entries = &st.entry_vas[..st.count.min(LDR_MAX_ENTRIES)];
+        let Some((&new_entry, prior_entries)) = entries.split_last() else {
+            thread_ldr_lists();
+            return;
+        };
+        let first_entry = prior_entries.first();
+        let last_entry = prior_entries.last();
+        let boundaries = LDR_LIST_OFFSETS.map(|(node_off, head_off)| {
+            let head = st.ldr_va + head_off;
+            let first = first_entry.map_or(head, |entry| entry + node_off);
+            let tail = last_entry.map_or(head, |entry| entry + node_off);
+            (head, first, tail, new_entry + node_off)
+        });
+        // Preflight every list before publishing the append to any list. Never use a link read
+        // from the PEB as an address: the entry table supplies the expected boundary instead.
+        if boundaries.iter().any(|&(head, first, tail, _)| {
+            core::ptr::read_unaligned(head as *const u64) != first
+                || core::ptr::read_unaligned((head + 8) as *const u64) != tail
+                || core::ptr::read_unaligned(tail as *const u64) != head
+        }) {
+            thread_ldr_lists();
+            return;
+        }
+        for (head, _, tail, node) in boundaries {
+            for (address, value) in nt_ntdll::loader::peb::circular_append_writes(head, tail, node) {
+                core::ptr::write_unaligned(address as *mut u64, value);
             }
         }
     }
@@ -4035,7 +4078,7 @@ unsafe fn add_runtime_ldr_module(base: u64, name_lc: &[u8]) -> u32 {
     }
     let status = unsafe {
         if existing == 0 {
-            thread_ldr_lists();
+            append_runtime_ldr_lists();
         }
         crate::exports::ldr_prepare_entry_activation_context(entry)
     };
