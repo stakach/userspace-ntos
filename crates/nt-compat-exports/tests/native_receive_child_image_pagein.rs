@@ -98,7 +98,7 @@ fn receive_child_pagein_replies_once_after_map_and_ends_a_failure() {
     let arm = arm.split("Purpose::SyscallCopy(_) => {").next().unwrap();
     assert!(arm.find("enter_reply").unwrap() < arm.find("client_reply_on").unwrap(),
         "the child Reply is entered in the turn before the one send");
-    call_once(&advance, "acknowledge");
+    call_once(&calls(function(&pagein, "settle_receive_turn")), "acknowledge");
     let cancel = after(PAGEIN, "Phase::Cancel => {");
     let cancel = cancel.split("Phase::Cancelled =>").next().unwrap();
     let restart = cancel.find("restart_fault(").expect("a changed mapping restarts the instruction");

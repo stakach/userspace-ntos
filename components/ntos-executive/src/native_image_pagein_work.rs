@@ -1,6 +1,7 @@
 //! Retained routed SEC_IMAGE page-ins for faults and syscall copy probes.
 //! A selected Receive child's fault is owned here too, with its held parent still parked.
 
+use crate::parked_page_fault::{self, ParkedFaultEnd};
 use nt_hosted_runtime::CompletionStep;
 use crate::*;
 use alloc::vec::Vec;
@@ -112,6 +113,8 @@ struct Work {
     pending_irp_since_100ns: Option<u64>,
     failure: Option<u32>,
     failure_logged: bool,
+    /// The failed fault could not be raised; its Call is cancelled instead.
+    raise_refused: bool,
     cancel_requested: bool,
     purpose: Purpose,
     progress: nt_syscall::copy_preflight::CopyOutputContinuation,
@@ -261,7 +264,7 @@ unsafe fn prepare_page_as(
         } else { Phase::AwaitSource },
         phase_entered_at_100ns: monotonic_time_100ns(),
         pending_irp_since_100ns: None,
-        failure: None, failure_logged: false, cancel_requested: false,
+        failure: None, failure_logged: false, raise_refused: false, cancel_requested: false,
         purpose, progress: nt_syscall::copy_preflight::CopyOutputContinuation::PageReady,
         drive_progress: false, receive: None,
     }))
@@ -853,15 +856,53 @@ unsafe fn advance_read(work: &mut Work, cancelled: bool) {
     }
 }
 
-unsafe fn advance(
-    handler: &mut ExecNtHandler, dispatcher: &NativeSyscallDispatcher, work: &mut Work,
-) -> bool {
-    let cancelled = spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(work.reply)
+/// Whether the thread that waits for this page can never run again.
+unsafe fn caller_gone(handler: &ExecNtHandler, work: &Work) -> bool {
+    spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(work.reply)
+        || handler.capture_process_identity(work.pi) != Some(work.view.process)
+        || !handler.validate_provider_logical_caller(work.logical)
         || handler.pm.thread(work.logical.thread().thread_id())
             .is_some_and(|thread| thread.state == nt_process::ThreadState::Terminated)
         || handler.pm.process(work.logical.process().pid)
             .is_some_and(|process| process.state == nt_process::ProcessState::Terminated)
-        || !valid(handler, work);
+}
+
+/// The view changed under the page-in: restart the faulting instruction, which faults again
+/// against the new mapping. The old page, installed or not, is not this fault's any more.
+unsafe fn restart_fault(work: &mut Work) {
+    if work.receive.as_mut().is_some_and(|turn| turn.enter_restart().is_err()) {
+        work.phase = Phase::Indeterminate;
+        return;
+    }
+    work.phase = Phase::ReplyEntered;
+    if client_reply_on(work.reply, 0, 0, 0, 0, 0) { work.phase = Phase::ReplySent; }
+}
+
+/// The child's Call is over: settle the turn that held its parent. `false` keeps the row.
+fn settle_receive_turn(work: &mut Work) -> bool {
+    let Some(turn) = work.receive.take() else { return true; };
+    match turn.acknowledge() {
+        Ok(settled) => {
+            print_str(b"[native-image-pagein] receive child settled tid=");
+            print_u64(settled.child().tid);
+            print_str(b" page=0x");
+            print_hex((settled.page() >> 32) as u32);
+            print_hex(settled.page() as u32);
+            print_str(b"\n");
+            true
+        }
+        Err((_, turn)) => {
+            work.receive = Some(turn);
+            work.phase = Phase::Indeterminate;
+            false
+        }
+    }
+}
+
+unsafe fn advance(
+    handler: &mut ExecNtHandler, dispatcher: &NativeSyscallDispatcher, work: &mut Work,
+) -> bool {
+    let cancelled = caller_gone(handler, work) || !valid(handler, work);
     match work.phase {
         Phase::AwaitSource => {
             if cancelled { work.phase = Phase::Cancel; }
@@ -877,9 +918,11 @@ unsafe fn advance(
                     RoutedSourceReadDecision::EnterRead => work.phase = Phase::Read,
                     RoutedSourceReadDecision::AwaitProducer => {},
                     RoutedSourceReadDecision::RetainUncertain => {
-                        // No exact producer can complete the source. Keep the original Reply.
+                        // No exact producer can complete the source. A fault on it fails; a
+                        // parked syscall keeps its original Reply.
                         work.failure = Some(RESOURCES);
-                        work.phase = Phase::Indeterminate;
+                        work.phase = if work.purpose.is_fault() { Phase::Cancel }
+                            else { Phase::Indeterminate };
                     }
                 }
             }
@@ -1071,23 +1114,7 @@ unsafe fn advance(
             false
         }
         Phase::ReplySent => {
-            if let Some(turn) = work.receive.take() {
-                match turn.acknowledge() {
-                    Ok(settled) => {
-                        print_str(b"[native-image-pagein] receive child settled tid=");
-                        print_u64(settled.child().tid);
-                        print_str(b" page=0x");
-                        print_hex((settled.page() >> 32) as u32);
-                        print_hex(settled.page() as u32);
-                        print_str(b"\n");
-                    }
-                    Err((_, turn)) => {
-                        work.receive = Some(turn);
-                        work.phase = Phase::Indeterminate;
-                        return false;
-                    }
-                }
-            }
+            if !settle_receive_turn(work) { return false; }
             if parked_reply::retire_sent(work.reply).is_err() { return false; }
             thread_wait_state_clear_badge_ready(handler, work.badge);
             if matches!(work.purpose, Purpose::Fault) {
@@ -1100,15 +1127,6 @@ unsafe fn advance(
             true
         }
         Phase::Cancel => {
-            if matches!(work.purpose, Purpose::ReceiveChild) {
-                // A held Receive parent has no cancellation settlement. Retain the child's
-                // Call and Reply with the parent; the root stops rather than replaying.
-                let status = work.failure.unwrap_or(INVALID);
-                work.failure = Some(status);
-                if let Some(turn) = work.receive.as_mut() { turn.retain(status); }
-                work.phase = Phase::Indeterminate;
-                return false;
-            }
             if matches!(work.purpose, Purpose::VmLock { .. } | Purpose::VmCopy { .. }
                 | Purpose::RoutedFileModeInput { .. }) {
                 let source = crate::routed_pagein_source::RoutedPageInSource::Image {
@@ -1141,16 +1159,40 @@ unsafe fn advance(
                 print_str(b"\n");
                 work.failure_logged = true;
             }
+            if work.purpose.is_fault() && !work.raise_refused && !caller_gone(handler, work) {
+                let status = match work.failure {
+                    Some(status) if valid(handler, work) => status,
+                    _ => { restart_fault(work); return false; }
+                };
+                match parked_page_fault::raise_parked_page_fault(
+                    handler, work.pi, work.badge, work.reply, status,
+                ) {
+                    ParkedFaultEnd::Raised => {
+                        let ended = work.receive.as_mut()
+                            .is_none_or(|turn| turn.end_call().is_ok());
+                        work.phase = if ended { Phase::ReplySent } else { Phase::Indeterminate };
+                    }
+                    // The thread is gone now, or stays stopped: cancel its Call.
+                    ParkedFaultEnd::Terminated => {}
+                    ParkedFaultEnd::Refused => work.raise_refused = true,
+                }
+                return false;
+            }
             if spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(work.reply) {
                 if !spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(work.reply)
                     && spawn_hosts::shared_ingress::owner::runtime::stop_and_cancel_hosted(work.reply)
                         .is_err()
                 { return false; }
             } else if parked_reply::revoke(work.reply).is_err() { return false; }
+            if work.receive.as_mut().is_some_and(|turn| turn.end_call().is_err()) {
+                work.phase = Phase::Indeterminate;
+                return false;
+            }
             work.phase = Phase::Cancelled;
             false
         }
         Phase::Cancelled => {
+            if !settle_receive_turn(work) { return false; }
             if parked_reply::retype(work.reply).is_err() { return false; }
             true
         }
@@ -1304,14 +1346,7 @@ unsafe fn redrive_rows(
                 }
             },
         ).unwrap_or_else(|| {
-            let stopped = spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(work.reply)
-                || handler.capture_process_identity(work.pi) != Some(work.view.process)
-                || !handler.validate_provider_logical_caller(work.logical)
-                || handler.pm.thread(work.logical.thread().thread_id())
-                    .is_some_and(|thread| thread.state == nt_process::ThreadState::Terminated)
-                || handler.pm.process(work.logical.process().pid)
-                    .is_some_and(|process| process.state == nt_process::ProcessState::Terminated);
-            if !stopped { return false; }
+            if !caller_gone(handler, &work) { return false; }
             match work.phase {
                 Phase::Read if work.read.as_ref().is_some_and(|read| read.pending_key().is_none()) => {
                     advance_read(&mut work, true);

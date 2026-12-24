@@ -2997,10 +2997,10 @@ pub(crate) unsafe fn quarantine_unacknowledged_receive_child(
     Ok(Some(cause))
 }
 
-/// The selected child whose acknowledged syscall is blocked by the shared page. A different
-/// pending Receive cannot authorize holder-only ingress while this parent remains parked.
-/// A restarted or cancelled child does not authorize holder ingress (#727 F1): its parent's
-/// page wait stays the named page-boundary stop.
+/// The selected child whose Call is over while the shared page blocks its parent's boundary. A
+/// different pending Receive cannot authorize holder-only ingress while this parent remains
+/// parked. A restarted or cancelled Call is as definitely over as an acknowledged one, so its
+/// parent waits for the page the same way (#727 7c).
 pub(crate) unsafe fn receive_child_pending_exact(
     key: nt_user_host::receive_page_progress::ReceivePageProgressKey,
 ) -> bool {
@@ -3008,7 +3008,7 @@ pub(crate) unsafe fn receive_child_pending_exact(
         row.delivered
             && row.admission == key.child
             && row.recycled.as_ref().is_some_and(|call| call.reply() == key.child.reply())
-            && row.completion == Some(Completion::Acknowledged)
+            && row.completion.is_some()
             && selected(row).is_some_and(|receive| {
                 !receive.state.is_rejected()
                     && receive.barrier.admission_key() == key.child
@@ -3461,6 +3461,24 @@ pub(crate) unsafe fn hosted_reply_cancelled(reply: u64) -> bool {
                     .as_ref()
                     .is_some_and(|ready| ready.reply() == reply)
         })
+}
+
+/// The fault registers of the unfinished Call that owns `reply`; `None` if it is not a page
+/// fault or its Call is already over.
+pub(crate) unsafe fn retained_page_fault(
+    reply: u64,
+) -> Option<crate::parked_page_fault::RetainedPageFault> {
+    let row = (&*core::ptr::addr_of!(CALLS)).iter().flatten()
+        .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))?;
+    let message = row.call.as_ref()?.message();
+    if row.completion.is_some() || message.info() >> 12 != 6 {
+        return None;
+    }
+    Some(crate::parked_page_fault::RetainedPageFault {
+        ip: message.word(0)?,
+        address: message.word(1)?,
+        error_code: message.word(3)? as u32,
+    })
 }
 
 /// Memory-only semantic retirement. A later receive checkpoint performs native Free queries.
