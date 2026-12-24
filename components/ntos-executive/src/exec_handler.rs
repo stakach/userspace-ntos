@@ -235,6 +235,11 @@ pub(crate) mod private_residency;
 
 #[path = "exec_registry_value_name.rs"]
 mod registry_value_name;
+use registry_value_name::registry_value_key_name;
+#[path = "exec_query_multiple_values.rs"]
+mod query_multiple_values;
+#[path = "exec_compare_tokens.rs"]
+mod compare_tokens;
 #[path = "exec_display_string.rs"]
 mod display_string;
 #[path = "exec_installer_progress.rs"]
@@ -249,6 +254,8 @@ mod virtual_memory_protect;
 
 #[path = "exec_virtual_memory_query.rs"]
 mod virtual_memory_query;
+#[path = "exec_mapped_files.rs"]
+mod mapped_files;
 
 #[path = "exec_virtual_memory_flush.rs"]
 mod virtual_memory_flush;
@@ -16440,14 +16447,19 @@ impl ExecNtHandler {
         Some(info)
     }
 
-    fn process_image_name_units(
+    unsafe fn process_image_name_units(
         &self,
         pid: nt_process::ProcessId,
         win32_path: bool,
-        out: &mut [u16],
-    ) -> usize {
+    ) -> Vec<u16> {
+        if !win32_path {
+            if let Some(mut name) = self.process_image_file(pid) {
+                name.device.append(&mut name.path);
+                return name.device;
+            }
+        }
         let Some(process) = self.pm.process(pid) else {
-            return 0;
+            return Vec::new();
         };
         let hosted = self
             .pi_for_pid(pid)
@@ -16466,15 +16478,7 @@ impl ExecNtHandler {
         } else {
             crate::installed_layout::DEVICE_ROOT_PREFIX
         };
-        let mut n = 0usize;
-        for &byte in prefix.iter().chain(process.image_file_name.as_bytes()) {
-            if n == out.len() {
-                break;
-            }
-            out[n] = byte as u16;
-            n += 1;
-        }
-        n
+        prefix.iter().chain(process.image_file_name.as_bytes()).map(|&byte| u16::from(byte)).collect()
     }
 
     unsafe fn nt_query_process_image_name(
@@ -16500,9 +16504,8 @@ impl ExecNtHandler {
             Ok(pid) => pid,
             Err(status) => return status,
         };
-        let mut units = [0u16; 300];
-        let units_len = self.process_image_name_units(pid, information_class == 43, &mut units);
-        let byte_len = (units_len * 2) as u16;
+        let units = self.process_image_name_units(pid, information_class == 43);
+        let byte_len = (units.len() * 2) as u16;
         let max_len = byte_len.saturating_add(2);
         let required = UNICODE_STRING_SIZE + max_len as usize;
         if return_length != 0 && !self.probe_user_output(return_length, 4) {
@@ -16525,11 +16528,14 @@ impl ExecNtHandler {
             return STATUS_ACCESS_VIOLATION;
         }
 
-        let mut output = [0u8; UNICODE_STRING_SIZE + 300 * 2 + 2];
+        let mut output = match try_zeroed_transfer_buffer(required) {
+            Ok(output) => output,
+            Err(status) => return status,
+        };
         output[0..2].copy_from_slice(&byte_len.to_le_bytes());
         output[2..4].copy_from_slice(&max_len.to_le_bytes());
         output[8..16].copy_from_slice(&information.wrapping_add(0x10).to_le_bytes());
-        for (index, unit) in units[..units_len].iter().enumerate() {
+        for (index, unit) in units.iter().enumerate() {
             let off = UNICODE_STRING_SIZE + index * 2;
             output[off..off + 2].copy_from_slice(&unit.to_le_bytes());
         }
@@ -35332,6 +35338,9 @@ impl ExecNtHandler {
             // *ResultLength[5]). SmpInit reads Identifier/VendorIdentifier from the kernel-owned
             // volatile HARDWARE tree published through Config Manager. Other values use their
             // mounted-hive or Config Manager authority through the same handle contract.
+            NativeService::NtQueryMultipleValueKey => unsafe {
+                self.nt_query_multiple_value_key(args)
+            },
             NativeService::NtQueryValueKey => unsafe {
                 let query_pid = self.pm_pid_for_pi(self.pi);
                 let query_tid = self.current_tid;
@@ -35363,12 +35372,7 @@ impl ExecNtHandler {
                     Ok(name) => name,
                     Err(status) => return status,
                 };
-                let mut name_lc = alloc::string::String::new();
-                for &w in &name16 {
-                    if let Some(c) = char::from_u32(w as u32) {
-                        name_lc.push(c.to_ascii_lowercase());
-                    }
-                }
+                let name_lc = registry_value_key_name(&name16);
                 let key_is_real_winlogon = key_path.as_deref().is_some_and(is_winlogon_key);
                 let query_status = {
                     let captured = self.registry_value_with_result(key, &name_lc, |ty, data| {
@@ -38021,6 +38025,10 @@ impl ExecNtHandler {
             NativeService::NtDuplicateToken => unsafe {
                 self.nt_duplicate_token(args, ctx.previous_mode)
             },
+            NativeService::NtAreMappedFilesTheSame => unsafe {
+                self.nt_are_mapped_files_the_same(args)
+            },
+            NativeService::NtCompareTokens => unsafe { self.nt_compare_tokens(args) },
             NativeService::NtFilterToken => unsafe { self.nt_filter_token(args, ctx.previous_mode) },
             // NtCreateToken — 13 args (4 register + 9 stack). See `nt_create_token`.
             NativeService::NtCreateToken => unsafe { self.nt_create_token(args, ctx.previous_mode) },

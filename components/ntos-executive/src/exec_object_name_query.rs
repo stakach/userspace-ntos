@@ -16,7 +16,7 @@ const FILE_NAME_INFORMATION_CLASS: u64 = 9;
 impl ExecNtHandler {
     /// The name of the Device a routed File was opened on, as UTF-16 units; empty for an
     /// unnamed Device. `None` when the File or its Device is gone.
-    fn routed_file_device_name(file_id: u64, device_id: Option<u64>) -> Option<Vec<u16>> {
+    pub(super) fn routed_file_device_name(file_id: u64, device_id: Option<u64>) -> Option<Vec<u16>> {
         let io = driver_launch::io_manager_mut();
         let file = io.file(nt_io_manager::FileId(file_id))?;
         if device_id.is_some_and(|device_id| file.device_id.raw() != device_id) {

@@ -59,6 +59,8 @@ pub(crate) const NT_ADMIN_NTUSER: &str = r"\??\C:\Users\Administrator\ntuser.dat
 pub(crate) const DOS_ROOT_PREFIX: &[u8] = b"C:\\Windows\\";
 pub(crate) const DOS_SYSTEM32_PREFIX: &[u8] = b"C:\\Windows\\System32\\";
 pub(crate) const DOS_DEFAULT_PROFILE: &str = r"C:\Users\Default";
+/// The installed volume's Device before the volume is mounted.
+pub(crate) const DEVICE_VOLUME: &[u8] = b"\\Device\\Harddisk0\\Partition1";
 pub(crate) const DEVICE_ROOT_PREFIX: &[u8] =
     b"\\Device\\Harddisk0\\Partition1\\windows\\";
 pub(crate) const DEVICE_SYSTEM32_PREFIX: &[u8] =

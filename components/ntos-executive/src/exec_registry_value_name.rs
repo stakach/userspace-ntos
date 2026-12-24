@@ -38,3 +38,11 @@ impl ExecNtHandler {
         Ok(name)
     }
 }
+
+/// The form registry stores look values up by.
+pub(super) fn registry_value_key_name(name: &[u16]) -> alloc::string::String {
+    name.iter()
+        .filter_map(|&unit| char::from_u32(u32::from(unit)))
+        .map(|character| character.to_ascii_lowercase())
+        .collect()
+}
