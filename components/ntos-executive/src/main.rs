@@ -152,6 +152,7 @@ mod loader_trace_diag;
 pub(crate) use loader_trace_diag::*;
 mod exec_handler;
 mod delay_apc;
+mod uuid_allocator;
 mod io_completion_apc;
 mod delay_execution_capture;
 use exec_handler::lpc_connection_views::PendingLpcConnectionViews;
@@ -27669,6 +27670,7 @@ fn build_nt_table() -> NativeServiceTable {
             // The ULONG service is routed before this status-returning dispatcher.
             (NativeService::NtGetCurrentProcessorNumberEx, 0x447),
             (NativeService::NtCancelIoFileEx, 0x300),
+            (NativeService::NtAllocateUuids, 0x408),
             (NativeService::NtRemoveIoCompletionEx, 0x309),
             (NativeService::NtCompareObjects, 0x301),
             (NativeService::NtSetTimerResolution, 254),
