@@ -48,16 +48,7 @@ impl ExecNtHandler {
         desired_access: u32,
         previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<u32, u32> {
-        let caller = self.native_handle_caller(previous_mode)?;
-        let (pm, tokens) = (&self.pm, &mut self.token_store);
-        let result = match target {
-            PsOpenTarget::Process(process) => {
-                authorize_process_object_open(pm, tokens, caller, process, desired_access)
-            }
-            PsOpenTarget::Thread(thread) => {
-                authorize_thread_object_open(pm, tokens, caller, thread, desired_access)
-            }
-        }?;
+        let result = self.check_ps_open(target, desired_access, previous_mode)?;
         if result.granted() {
             return Ok(result.granted_access);
         }
@@ -70,6 +61,25 @@ impl ExecNtHandler {
             result.status,
         );
         Err(result.status)
+    }
+
+    /// The same check with its full result, for a caller that expects refusals.
+    pub(super) fn check_ps_open(
+        &mut self,
+        target: PsOpenTarget,
+        desired_access: u32,
+        previous_mode: nt_syscall::ProcessorMode,
+    ) -> Result<nt_security::AccessCheckResult, u32> {
+        let caller = self.native_handle_caller(previous_mode)?;
+        let (pm, tokens) = (&self.pm, &mut self.token_store);
+        match target {
+            PsOpenTarget::Process(process) => {
+                authorize_process_object_open(pm, tokens, caller, process, desired_access)
+            }
+            PsOpenTarget::Thread(thread) => {
+                authorize_thread_object_open(pm, tokens, caller, thread, desired_access)
+            }
+        }
     }
 
     /// The denied target as `<image> pid=N`, with ` tid=N` for a thread.

@@ -46,6 +46,8 @@ pub use native_priority_by_class::{ProcessPriorityByClassPlan, ProcessPriorityQu
 pub use native_thread_priority::KernelThreadPriorityPlan;
 mod native_object_compare;
 pub use native_object_compare::STATUS_NOT_SAME_OBJECT;
+mod next_object;
+pub use next_object::IterationOrder;
 mod process_timer_resolution;
 pub use process_timer_resolution::STATUS_TIMER_RESOLUTION_NOT_SET;
 mod process_session;
@@ -397,7 +399,7 @@ impl<T> IdTable<T> {
         self.entries.len()
     }
 
-    fn iter(&self) -> impl Iterator<Item = (&u32, &T)> {
+    fn iter(&self) -> impl DoubleEndedIterator<Item = (&u32, &T)> {
         self.entries.iter().map(|(key, value)| (key, value))
     }
 
@@ -5734,6 +5736,8 @@ mod kernel_job_body_tests;
 mod ps_object_security_tests;
 #[cfg(test)]
 mod native_object_compare_tests;
+#[cfg(test)]
+mod next_object_tests;
 #[cfg(test)]
 mod process_timer_resolution_tests;
 

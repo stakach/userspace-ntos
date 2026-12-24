@@ -334,6 +334,8 @@ pub enum NativeService {
     NtRemoveIoCompletionEx,
     /// Report whether two handles name the same object.
     NtCompareObjects,
+    NtGetNextProcess,
+    NtGetNextThread,
     /// Record or clear the calling process's timer-resolution request.
     NtSetTimerResolution,
     /// Read the clock's coarsest, finest and current intervals.
@@ -569,6 +571,8 @@ impl NativeService {
             NtAllocateUuids => "NtAllocateUuids",
             NtRemoveIoCompletionEx => "NtRemoveIoCompletionEx",
             NtCompareObjects => "NtCompareObjects",
+            NtGetNextProcess => "NtGetNextProcess",
+            NtGetNextThread => "NtGetNextThread",
             NtSetTimerResolution => "NtSetTimerResolution",
             NtQueryTimerResolution => "NtQueryTimerResolution",
             NtPowerInformation => "NtPowerInformation",
@@ -805,6 +809,8 @@ impl NativeService {
         NativeService::NtAllocateUuids,
         NativeService::NtRemoveIoCompletionEx,
         NativeService::NtCompareObjects,
+        NativeService::NtGetNextProcess,
+        NativeService::NtGetNextThread,
         NativeService::NtSetTimerResolution,
         NativeService::NtQueryTimerResolution,
         NativeService::NtPowerInformation,
