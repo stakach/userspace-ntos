@@ -1932,7 +1932,7 @@ unsafe fn admit_client_write(pi: u64, page: u64) -> Result<(), u32> {
         Some(info) if info.type_ == nt_address_space::MEM_IMAGE => {
             service_admit_client_view(pi, page, true, None).map(|_| ())
         }
-        _ => service_admit_section_alias(pi, page, true, None).map(|_| ()),
+        _ => service_admit_section_alias(pi, page, true).map(|_| ()),
     }
 }
 
