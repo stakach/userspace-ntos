@@ -215,3 +215,23 @@ fn a_write_stays_inside_one_page_of_its_owner() {
     store.begin_retirement(OWNER, 0x1000).unwrap();
     assert!(!store.contains(OWNER, 0x1000));
 }
+
+#[test]
+fn a_page_just_read_back_is_the_last_to_lose_its_frame() {
+    // Its thread has yet to run again; taking the oldest record would give the frame away first.
+    let mut store = store(&[(0x1000, 11), (0x2000, 12)]);
+    page_out(&mut store);
+    let transfer = store.begin_write().unwrap().unwrap();
+    store.finish_write(transfer, true).unwrap();
+    let read = store.begin_read(OWNER, LIFETIME, 0x1000, 21).unwrap();
+    store.finish_read(read, true).unwrap();
+    let mut reused = std::vec::Vec::new();
+    while store
+        .reuse_standby_with(|frame| {
+            reused.push(frame);
+            Ok(())
+        })
+        .unwrap()
+    {}
+    assert_eq!(reused, [12, 21]);
+}

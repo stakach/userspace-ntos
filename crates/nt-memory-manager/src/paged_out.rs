@@ -10,8 +10,8 @@
 use alloc::vec::Vec;
 
 use super::{
-    PagefilePage, PagefileRecord, PagefileState, PagefileStore, WorkingSetOwnerId,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, WORKING_SET_PAGE_SIZE,
+    allocate_pagefile_id, PagefilePage, PagefileRecord, PagefileState, PagefileStore, WorkingSetOwnerId,
+    NEXT_PAGEFILE_ID, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_PARAMETER, WORKING_SET_PAGE_SIZE,
 };
 use crate::paging_file::{PagingFileGrowth, PagingFileSizes, PagingFiles, PagingSlot};
 
@@ -146,6 +146,13 @@ impl PagefileStore {
         if frame == 0 || !lifetime.is_valid() || record.page.lifetime != lifetime {
             return Err(STATUS_INVALID_PARAMETER);
         }
+        // Records are used oldest first. A page someone is waiting for becomes the newest, or its
+        // frame would be the first to go again.
+        let id = allocate_pagefile_id(&NEXT_PAGEFILE_ID)?;
+        for write in self.writes.iter_mut().filter(|write| write.record_id == record.id) {
+            write.record_id = id;
+        }
+        self.records[index].id = id;
         self.records[index].page.backing = frame;
         self.begin_transfer(index, slot, PagefileState::Reading(slot))
     }
