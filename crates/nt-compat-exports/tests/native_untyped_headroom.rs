@@ -138,3 +138,24 @@ fn a_process_may_fault_without_limit() {
     assert!(fill.contains("frame_acquisition::acquire(") && !fill.contains("alloc_frame_r("));
     assert!(fill.contains("temporary_frame_alias::with_scratch_range("));
 }
+
+/// #1032: a clean page of the main image has a frame no other process maps. Trimming the page, or
+/// ending the process, gives that frame back; the first write keeps it instead of copying it.
+#[test]
+fn a_clean_image_page_gives_its_frame_back() {
+    const CLEANUP: &str = include_str!("../../../components/ntos-executive/src/client_frame_cleanup.rs");
+    let residency = function(PREFETCH, "pub(crate) unsafe fn service_image_page_residency(");
+    let register = residency.split("csrss_frame_put_at_cap_source_backing(").nth(1).unwrap();
+    let register = register.split(") {").next().unwrap();
+    assert!(register.trim_end().ends_with("private_source_cap,"), "always names its backing");
+    assert!(!register.contains("if fault_plan"));
+
+    let release = function(CLEANUP, "pub(super) unsafe fn release_at_exact_with_access(");
+    let admit = function(CLEANUP, "unsafe fn admit(");
+    assert!(!release.contains("owns_frame") && !admit.contains("owns_frame"));
+    assert_eq!(release.matches("owned_backing_cap != 0").count(), 2, "prepare and publish");
+
+    let promote = function(MAIN, "unsafe fn vm_promote_image_cow_page(");
+    let keep = promote.find("make_backing_private(record)").expect("keeps its frame");
+    assert!(keep < promote.find("vm_frame_acquire(").unwrap());
+}

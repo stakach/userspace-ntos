@@ -6819,7 +6819,7 @@ pub(crate) unsafe fn service_image_page_residency(
             0,
             private_source_cap,
             fault_plan.requires_private_backing(),
-            if fault_plan.requires_private_backing() { private_source_cap } else { 0 },
+            private_source_cap,
         ) {
             let _ = page_unmap_r(map_cap);
             let _ = cnode_delete_recycle_r(map_cap);
