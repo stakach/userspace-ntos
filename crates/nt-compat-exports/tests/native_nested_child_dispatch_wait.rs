@@ -510,3 +510,104 @@ fn stale_nested_wait_or_missing_capability_remains_fenced() {
     }
 }
 "#;
+
+/// A pump entered under another running lane cannot leave a wait at root while it holds that
+/// lane parked. Once it has restored the lane it can, and must: otherwise its next parked wait
+/// blocks root in a physical Receive (#494, KVM 51580603848).
+#[test]
+fn restoring_the_outer_parent_returns_the_root_yield() {
+    let body = SCHEDULER
+        .split_once("unsafe fn resume_pending_child_work(")
+        .expect("native nested child continuation")
+        .1;
+    let start = body.find("    if !pending.outer_restored {").expect("outer parent restore");
+    let end = body[start..]
+        .find("    if runtime::current_reply(route)")
+        .expect("end of the outer parent restore");
+    let restore = &body[start..start + end];
+    let support = SUPPORT.replace("mod runtime {", RESTORE_RUNTIME);
+    let policy = include_str!("../../nt-component-suspension/src/parked_dispatch.rs");
+    let fixture = format!(
+        "{support}\n{RESTORE_SUPPORT}\nmod nt_component_suspension {{\n{policy}\n}}\n\
+         fn restore(mut pending: PendingChildWorkRestore) -> HostedPumpRestore {{\n{restore}\n    \
+         HostedPumpRestore::ChildWorkPending(pending)\n}}\n{RESTORE_CASES}"
+    );
+    let directory = FixtureDirectory(std::env::temp_dir().join(format!(
+        "nt-outer-parent-root-yield-{}", std::process::id(),
+    )));
+    std::fs::create_dir(&directory.0).unwrap();
+    let input = directory.0.join("fixture.rs");
+    let binary = directory.0.join("fixture-tests");
+    std::fs::write(&input, fixture).unwrap();
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "outer restore fixture compile:\n{}",
+        String::from_utf8_lossy(&compiled.stderr));
+    let run = Command::new(&binary).args(["--test-threads=1", "restore_case"]).output().unwrap();
+    assert!(run.status.success(), "outer restore regression:\n{}{}",
+        String::from_utf8_lossy(&run.stdout), String::from_utf8_lossy(&run.stderr));
+}
+
+const RESTORE_RUNTIME: &str = r#"mod runtime {
+    pub mod nested {
+        use super::super::*;
+        /// Parent 13 refuses its restore and stays retained.
+        pub fn restore_or_retain(parent: &mut Option<Parent>) -> Result<(), ()> {
+            if *parent == Some(Parent(13)) { return Err(()); }
+            parent.take().map(|_| ()).ok_or(())
+        }
+        pub unsafe fn pending_ticket(_: u64) -> bool { true }
+    }
+"#;
+
+const RESTORE_SUPPORT: &str = r#"
+thread_local! { static CONTINUING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+mod service_continuation {
+    pub fn continuing_service() -> bool { super::CONTINUING.with(|value| value.get()) }
+}
+"#;
+
+const RESTORE_CASES: &str = r#"
+fn under_parent(ticket: u64, retained: bool) -> PendingChildWorkRestore {
+    let dispatch = Dispatch { route: Route(7002), epoch: 755 };
+    PendingChildWorkRestore {
+        mode: PendingReceiveMode::ChildWork,
+        result: PumpResult { service_wait_yield: None, nested_acknowledged_wait_yield: false,
+            nested_child_work: None, nested_restore_yield: None, nested_restore_quarantined: None,
+            scheduler_yielded: false, completed: false, reply_cap: 79045 },
+        channel: Channel { caps: Caps { parked_dispatch_yield: false,
+                nested_acknowledged_wait_yield: retained, kind: ReqKind::Irp,
+                entry_file_wait: None },
+            reply_cap: 79045, ingress_route: Some(Route(7002)), pml4: 0x1234 },
+        dispatch, caller: None, inner_ticket: None, inner_restored: true, inner_receipt: None,
+        parent: Some(Parent(ticket)), outer_restored: false, retryable: true,
+    }
+}
+fn restored(ticket: u64, retained: bool) -> PendingChildWorkRestore {
+    let HostedPumpRestore::ChildWorkPending(pending) = restore(under_parent(ticket, retained))
+        else { panic!("the restore step keeps its owner") };
+    pending
+}
+#[test]
+fn restore_case_returns_the_yield() {
+    let pending = restored(9, true);
+    assert!(pending.outer_restored && pending.parent.is_none());
+    assert!(pending.channel.caps.parked_dispatch_yield);
+}
+#[test]
+fn restore_case_refused_parent_keeps_it_withheld() {
+    let pending = restored(13, true);
+    assert!(!pending.outer_restored && pending.parent == Some(Parent(13)));
+    assert!(!pending.channel.caps.parked_dispatch_yield);
+}
+#[test]
+fn restore_case_never_grants_a_missing_capability() {
+    assert!(!restored(9, false).channel.caps.parked_dispatch_yield);
+}
+#[test]
+fn restore_case_continuing_service_keeps_the_pump() {
+    CONTINUING.with(|value| value.set(true));
+    assert!(!restored(9, true).channel.caps.parked_dispatch_yield);
+}
+"#;
