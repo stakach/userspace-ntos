@@ -1300,6 +1300,25 @@ mod tests {
     }
 
     #[test]
+    fn alerted_timer_is_due_before_its_deadline_on_its_own_queue_only() {
+        let early = TimeSnapshot { monotonic_100ns: 0, ..now() };
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        assert!(!parked.is_due(&queue, early));
+        assert!(!parked.alert(&mut Queue::new()));
+        assert!(!parked.is_due(&queue, early));
+        assert!(parked.alert(&mut queue));
+        assert!(parked.is_due(&queue, early));
+        assert!(parked.begin_due_exact(&mut queue, early, &replies, observed(id)).is_ok());
+    }
+
+    #[test]
     fn claimed_timer_unstarted_no_effect_reoffers_with_new_attempt() {
         let mut replies = RootReplySlotTable::new(1).unwrap();
         let reply = replies.insert_used(0x150).unwrap();

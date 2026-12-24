@@ -678,6 +678,9 @@ impl<E: Copy + Eq> Queue<E> {
 }
 
 #[cfg(test)]
+#[path = "queue_alert_tests.rs"]
+mod queue_alert_tests;
+#[cfg(test)]
 #[path = "queue_reservation_tests.rs"]
 mod queue_reservation_tests;
 
