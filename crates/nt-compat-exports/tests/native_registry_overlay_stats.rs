@@ -28,7 +28,7 @@ fn exact_overlay_metadata_census_visits_each_slot_once() {
     fixture.push_str(item(HANDLER,"pub(crate) struct RegistryKeyStats {","\n}"));fixture.push('\n');
     fixture.push_str(item(HANDLER,"pub(crate) struct RegistrySubkeyEntry {","\n}"));fixture.push('\n');
     fixture.push_str("impl RegistryKeyStats {\n");
-    for signature in ["fn add_subkey(","fn add_value("]{fixture.push_str(method(HANDLER,signature));fixture.push('\n');}
+    for signature in ["fn written_at(","fn add_subkey(","fn add_value("]{fixture.push_str(method(HANDLER,signature));fixture.push('\n');}
     fixture.push_str("}\n"); fixture.push_str(item(HANDLER,"fn utf16le_byte_len(","\n}"));fixture.push('\n');
     let stats=method(READS,"pub(crate) fn registry_key_stats(");
     // Keep the actual path below the already-proved non-overlay authority branches.
@@ -66,6 +66,7 @@ fn exact_overlay_metadata_census_visits_each_slot_once() {
 const SUPPORT:&str=r#"
 extern crate alloc;
 use std::sync::atomic::{AtomicUsize,Ordering};
+pub type WriteClock=fn()->u64;
 // Unused link parsing effects are outside this exact metadata fixture.
 pub enum SymbolicLinkError { NoTarget }
 pub const SYMBOLIC_LINK_VALUE:&str="SymbolicLinkValue";
@@ -82,7 +83,7 @@ struct ExecNtHandler{overlay:overlay::RegistryOverlay}
 const CASES:&str=r#"
 const PARENT:&str=r"\registry\machine\overlay";
 fn fixture()->(ExecNtHandler,KeyRef,KeyRef){
-    let mut overlay=overlay::RegistryOverlay::new();
+    let mut overlay=overlay::RegistryOverlay::new().stamped_by(||700);
     let parent=overlay.create(PARENT).0;
     overlay.create(r"\registry\machine\other");
     for index in 0..48 {
@@ -121,6 +122,9 @@ fn exact_stats_preserve_borrowed_metadata_and_count_traversals(){
     let children=overlay::child_probes(); let values=VALUE_PROBES.load(Ordering::Relaxed);
     let lookups=FIND_CALLS.load(Ordering::Relaxed);
     assert_eq!(counts(stats),[48,18,12,33,14,17]);
+    assert_eq!(stats.last_write_time,700);
+    let child=handler.registry_subkey_by_index(parent,0,false).unwrap().unwrap();
+    assert_eq!((child.stats.last_write_time,child.stats.values),(700,0));
     assert_eq!((children,values,lookups),(live,34,0),
         "the copied actual metadata iterators must account for each visited slot exactly once");
 }

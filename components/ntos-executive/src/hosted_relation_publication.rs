@@ -117,7 +117,8 @@ struct HostedRelationPublication {
 
 // The server's requester grant survives an acknowledged publication. Reuse that exact bank
 // across successive bus relation queries so completed owners do not consume fresh grants.
-static mut RELATION_BEGIN_ATTEMPTS: CmMutationBeginAttempts = CmMutationBeginAttempts::new();
+static mut RELATION_BEGIN_ATTEMPTS: CmMutationBeginAttempts =
+    CmMutationBeginAttempts::with_clock(crate::nt_system_time_100ns);
 
 pub(super) unsafe fn reserve_relation_mutation_begin(
     mount: nt_config_client::SystemHiveMount,

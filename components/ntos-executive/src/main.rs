@@ -31531,14 +31531,14 @@ unsafe extern "C" fn _start(bootinfo: *const BootInfo) -> ! {
     // --- Second isolated service: the Configuration Manager (registry) over SURT.
     print_str(b"[ntos-exec] spawning the Configuration Manager as a second isolated service\n");
     let cm: &'static mut ConfigClient<CmChan<'static>> =
-        Box::leak(Box::new(ConfigClient::new(CmChan(stand_up_service(
+        Box::leak(Box::new(ConfigClient::with_clock(CmChan(stand_up_service(
             cm_server::cm_server_entry,
             CM_SUB_VADDR,
             CM_COMP_VADDR,
             CM_REQ_VADDR,
             CM_REP_VADDR,
             CONFIG_MANAGER_SERVICE_HEAP_FRAMES,
-        )))));
+        )), nt_system_time_100ns)));
     install_config_manager_client(&mut *cm);
     let svc_key = r"\Registry\Machine\System\CurrentControlSet\Services\Demo";
     check(b"exec_cm_ping", cm.ping(), &mut passed);

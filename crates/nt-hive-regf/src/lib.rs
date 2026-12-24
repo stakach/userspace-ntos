@@ -11,7 +11,7 @@
 //!   is relative to that 0x1000 base.
 //! * **Cell**: a signed `i32` size (negative = allocated/in-use) then the cell body; the body's
 //!   first 2 bytes are the type signature (`nk`/`vk`/`lf`/`lh`/`li`/`ri`/`sk`).
-//! * **`nk`** (key node): subkey-list offset @0x1C, value-count @0x24, value-list offset @0x28,
+//! * **`nk`** (key node): last-write time @0x04, subkey-list offset @0x1C, value-count @0x24, value-list offset @0x28,
 //!   security-cell offset @0x2C, class-cell offset @0x30, name-length @0x48, class-length @0x4A,
 //!   name @0x4C (ASCII if flags@0x02 & 0x20, else UTF-16LE).
 //! * **`vk`** (value): name-length @0x02, data-length @0x04 (top bit set = ≤4 B data inlined in
@@ -456,6 +456,12 @@ impl<'a> RegfHive<'a> {
         };
         self.collect_subkeys(list_off, &mut out, 0, raw_names);
         out
+    }
+
+    /// When `nk` was last written, in 100 ns units since 1601.
+    pub fn last_write_time(&self, nk: KeyRef) -> Option<u64> {
+        let body = self.cell_body(nk)?;
+        Some(u64::from_le_bytes(body.get(4..12)?.try_into().ok()?))
     }
 
     /// Number of immediate subkeys recorded on `nk`.
@@ -1057,6 +1063,13 @@ fn import_regf_key_into_hive(
             visited,
         )?;
     }
+    // Last: writing the contents above is the import, not a change to the key.
+    let time = source
+        .last_write_time(source_key)
+        .ok_or(RegfHiveImportError::InvalidKey)?;
+    if !target.set_last_write_time(target_key, time) {
+        return Err(RegfHiveImportError::InvalidKey);
+    }
     Ok(())
 }
 
@@ -1361,7 +1374,10 @@ mod tests {
         let (mut bytes, _) = metadata_test_hive();
         let child_body = HBIN_BASE + 0xa0 + 4;
         write_u16(&mut bytes, child_body + 2, 0x20 | 0x10);
+        bytes[child_body + 4..child_body + 12]
+            .copy_from_slice(&0x01DC_0000_1234_5678u64.to_le_bytes());
         let source = RegfHive::new(&bytes).unwrap();
+        assert_eq!(source.last_write_time(0xa0), Some(0x01DC_0000_1234_5678));
         assert_eq!(
             source.key_kind(source.root()),
             Ok(nt_hive_core::KeyKind::Ordinary)
@@ -1375,6 +1391,11 @@ mod tests {
         assert_eq!(
             hive.key_kind(child),
             Some(nt_hive_core::KeyKind::SymbolicLink)
+        );
+        assert_eq!(hive.last_write_time(child), Some(0x01DC_0000_1234_5678));
+        assert_eq!(
+            hive.last_write_time(hive.root()),
+            source.last_write_time(source.root())
         );
         let restored = nt_hive_core::decode_image(&nt_hive_core::encode_image(&hive)).unwrap();
         assert_eq!(

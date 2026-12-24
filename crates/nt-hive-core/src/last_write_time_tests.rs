@@ -211,3 +211,28 @@ fn a_header_torn_anywhere_ends_the_log() {
         assert_eq!(crate::try_replay_log(&mut hive, &record[..len], 0), Ok(0), "{len}");
     }
 }
+
+#[test]
+fn an_overlay_key_is_stamped_by_its_clock() {
+    static NOW: AtomicU64 = AtomicU64::new(100);
+    let mut overlay = crate::RegistryOverlay::new().stamped_by(|| NOW.load(Ordering::Relaxed));
+    let (parent, _) = overlay.create("\\machine\\volatile");
+    NOW.store(200, Ordering::Relaxed);
+    let child = overlay
+        .create_secured_owned("\\machine\\volatile\\child".into(), true, None, alloc::vec![1])
+        .unwrap();
+    let times = |overlay: &crate::RegistryOverlay| {
+        [parent, child].map(|index| overlay.last_write_time(index).unwrap())
+    };
+    assert_eq!(times(&overlay), [200, 200], "a new subkey changes its parent");
+    NOW.store(300, Ordering::Relaxed);
+    assert!(overlay.set_value(child, "Id", 4, &[0; 4]));
+    assert_eq!(times(&overlay), [200, 300]);
+    NOW.store(400, Ordering::Relaxed);
+    assert_eq!(overlay.rename_subtree("\\machine\\volatile", "\\machine\\moved"), Ok(2));
+    assert_eq!(times(&overlay), [400, 300], "a renamed key, but not the keys below it");
+    assert!(overlay.set_last_write_time(child, 7));
+    assert_eq!(times(&overlay), [400, 7]);
+    overlay.detach_subtree("\\machine\\moved\\child");
+    assert_eq!(overlay.last_write_time(child), None);
+}

@@ -798,7 +798,8 @@ struct Work {
     retry_at: u64,
 }
 
-static mut ATTEMPTS: CmMutationBeginAttempts = CmMutationBeginAttempts::new();
+static mut ATTEMPTS: CmMutationBeginAttempts =
+    CmMutationBeginAttempts::with_clock(crate::nt_system_time_100ns);
 static mut WORK: Vec<Option<Work>> = Vec::new();
 /// Shared by syscall rows and relation publications observed in the same CM outcome ledger.
 static NEXT_WORK_ID: AtomicU64 = AtomicU64::new(1);
