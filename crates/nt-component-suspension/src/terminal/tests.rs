@@ -713,6 +713,28 @@ fn hosted_resumed_pump_parked_in_a_service_call_still_fences_a_fresh_dispatch() 
     );
 }
 
+/// #628: a nested child runs after its parent parks. Parking lifts the running fence, but not
+/// the fence of another lane's returned pump, so the child must not be offered as ready.
+#[test]
+fn parking_the_running_parent_lifts_only_its_own_fence() {
+    let mut lanes = Lanes::new(4, 4);
+    let parent = lanes.allocate(binding(1)).unwrap();
+    let reply = binding(1).reply_object;
+    lanes.begin_dispatch(parent, reply).unwrap();
+    assert!(lanes.fresh_dispatch_busy(), "the parent is running");
+    assert!(!lanes.fresh_dispatch_fenced_after_park(), "its own park admits the child");
+    lanes.suspend_running(parent, reply, 41).unwrap();
+    assert!(!lanes.fresh_dispatch_busy());
+
+    let (returned, _) = resumed_wait(&mut lanes, 2, |_, _| owner(2));
+    lanes.suspend_running(returned, binding(2).reply_object, 42).unwrap();
+    lanes.resume_external(parent, reply, 41).unwrap();
+    assert_eq!(lanes.running(), Some(parent));
+    assert!(lanes.fresh_dispatch_fenced_after_park(), "a returned pump still owns the page");
+    lanes.suspend_running(parent, reply, 41).unwrap();
+    assert!(lanes.fresh_dispatch_busy(), "the park changed nothing for the child");
+}
+
 /// The exemption is per lane: another lane's unsettled hosted return still fences.
 #[test]
 fn kernel_service_park_does_not_lift_another_lanes_unsettled_return() {

@@ -1337,6 +1337,13 @@ unsafe fn retain_failed_shared_win32k_lane(
     print_str(b" provider-retired=1\n");
 }
 
+/// Whether win32k can admit a source terminal chosen as generic nested work. An idle lane is not
+/// enough: a returned pump that still owns the shared page refuses every fresh dispatch (#628).
+pub(crate) unsafe fn nested_source_terminal_dispatch_ready() -> bool {
+    !crate::service_sec_image::component_fresh_dispatch_fenced_after_park()
+        && source_terminal_dispatch_ready()
+}
+
 /// Readiness only: do not admit a lane or allocate worker resources during pump selection.
 pub(crate) unsafe fn source_terminal_dispatch_ready() -> bool {
     if WIN32K_RETIRED.load(Ordering::Acquire) != 0 || win32k_startup_restore_is_retained() {

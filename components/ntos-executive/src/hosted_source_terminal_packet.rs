@@ -77,9 +77,19 @@ impl RetainedTerminalPacket {
             + ((self.allocation.is_some() as u64) << 16)
     }
 
-    pub(super) fn needs_lane(&self, finishing: bool) -> bool {
+    fn needs_lane(&self, finishing: bool) -> bool {
         if finishing { self.commit == Phase::DispatchOrigin }
         else { self.prepare.needs_lane() }
+    }
+
+    /// Whether this packet's next step can run now: it is local, or win32k has a lane for it.
+    pub(super) unsafe fn step_ready(&self, finishing: bool) -> bool {
+        !self.needs_lane(finishing) || crate::win32k_glue::source_terminal_dispatch_ready()
+    }
+
+    /// The same for a packet chosen as generic nested work, which win32k must admit as it is.
+    pub(super) unsafe fn nested_step_ready(&self, finishing: bool) -> bool {
+        !self.needs_lane(finishing) || crate::win32k_glue::nested_source_terminal_dispatch_ready()
     }
 
     fn failed(&mut self, error: RootPoolError) -> bool {
