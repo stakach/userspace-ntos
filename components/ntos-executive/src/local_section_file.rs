@@ -70,6 +70,18 @@ pub(crate) unsafe fn cancel_unbound(
     }
 }
 
+/// The opened File one Section keeps.
+pub(crate) unsafe fn bound_disk_object(
+    lease: RoutedSectionLease,
+    section: SectionIdentity,
+) -> Option<u32> {
+    let source = (&*core::ptr::addr_of!(DATA_SOURCES)).get(lease, section)?;
+    match source.file {
+        LocalSectionFile::Disk { object_id, .. } => Some(object_id),
+        LocalSectionFile::Overlay { .. } => None,
+    }
+}
+
 pub(crate) unsafe fn validate_bound(
     lease: RoutedSectionLease,
     section: SectionIdentity,

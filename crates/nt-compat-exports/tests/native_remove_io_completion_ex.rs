@@ -43,7 +43,7 @@ fn the_apc_choice_precedes_association_and_association_precedes_removal() {
     let remove = body(REMOVE, "unsafe fn remove_io_completion(");
     let probe = position(remove, "probe_user_output(");
     let choice = position(remove, "apc_precedes_remove(");
-    let deliver = position(remove, "try_deliver_current_user_apc(");
+    let deliver = position(remove, "interrupt_alertable_wait(");
     let associate = position(remove, "associate_thread(");
     let take = position(remove, "take_io_completion_packet(");
     assert!(probe < choice && choice < deliver && deliver < associate && associate < take);
@@ -69,7 +69,17 @@ fn the_row_is_fenced_across_copyout_and_replied_once() {
     let install = position(request, "install_claimed(");
     let owned = position(request, "owns_reply_exact(");
     let send = position(request, "client_reply_on(");
-    let finish = position(request, "finish_exact(");
+    let finish = position(request, "finish(handler, waiter, sent)");
     assert!(claim < fence && fence < install && install < owned && owned < send && send < finish);
     assert!(request.contains("release_user_apc_claim("));
+    assert!(body(APC, "unsafe fn finish(").contains("finish_exact(waiter, sent)"));
+}
+
+#[test]
+fn an_alert_fences_the_row_before_it_replies() {
+    let alert = body(APC, "pub(crate) unsafe fn alert(");
+    let fence = position(alert, "begin_reply_exact(");
+    let send = position(alert, "reply_parked_syscall(");
+    let finish = position(alert, "finish(handler, waiter, sent)");
+    assert!(fence < send && send < finish);
 }

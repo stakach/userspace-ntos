@@ -28,7 +28,7 @@ pub use object::{
 #[cfg(feature = "alloc")]
 pub use path::{join_object_directory_name_into, NtPath, UnicodeString};
 pub use process_identity::{ProcessGeneration, ProcessIdentity};
-pub use user_apc::UserApcContinuation;
+pub use user_apc::{UserApcContinuation, UserApcOptions};
 
 bitflags::bitflags! {
     /// A Windows access mask. The named bits are the standard + generic rights

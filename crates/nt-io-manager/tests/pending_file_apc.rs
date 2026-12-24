@@ -30,6 +30,7 @@ const APC: UserApc = UserApc {
     normal_context: 0x11,
     system_argument1: 0x22,
     system_argument2: 0x33,
+    options: nt_types::UserApcOptions::NONE,
 };
 
 struct Fixture {
@@ -142,6 +143,7 @@ impl Fixture {
                 normal_context: apc.normal_context,
                 system_argument1: apc.system_argument1,
                 system_argument2: apc.system_argument2,
+                options: apc.options,
             },
             terminal_status,
             0x7fff_ffff_ffff,

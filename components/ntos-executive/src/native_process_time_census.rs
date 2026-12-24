@@ -34,6 +34,7 @@ impl Family {
                 | NativeService::NtFlushBuffersFile | NativeService::NtFlushBuffersFileEx) => Self::File,
             Some(NativeService::NtOpenKey | NativeService::NtOpenKeyEx
                 | NativeService::NtCreateKey | NativeService::NtQueryValueKey
+                | NativeService::NtQueryMultipleValueKey
                 | NativeService::NtSetValueKey | NativeService::NtEnumerateKey
                 | NativeService::NtEnumerateValueKey | NativeService::NtQueryKey
                 | NativeService::NtDeleteValueKey | NativeService::NtFlushKey

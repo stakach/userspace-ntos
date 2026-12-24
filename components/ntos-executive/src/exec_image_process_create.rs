@@ -39,6 +39,11 @@ impl ProcessImageOwner {
         (self.target == target && self.pid == Some(pid) && !self.mechanism_retired
             && self.source.matches_target(target)).then_some(self.source)
     }
+
+    /// The image view a live process keeps on the Section it was created from.
+    pub(crate) fn view_for_live_process(&self, pid: nt_process::ProcessId) -> Option<ImageViewRef> {
+        (self.pid == Some(pid) && !self.mechanism_retired).then_some(self.view)
+    }
 }
 
 impl ExecNtHandler {

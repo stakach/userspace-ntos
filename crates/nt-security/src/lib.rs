@@ -40,6 +40,7 @@ pub mod subject_context;
 pub mod source_create_security;
 pub mod hosted_token_projection;
 mod token;
+mod token_compare;
 mod token_filter;
 mod token_info;
 mod token_set;

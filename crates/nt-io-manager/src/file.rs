@@ -27,6 +27,7 @@ bitflags::bitflags! {
         const SYNCHRONOUS_IO_NONALERT = 0x0000_0020;
         const NON_DIRECTORY_FILE = 0x0000_0040;
         const DELETE_ON_CLOSE = 0x0000_1000;
+        const OPEN_BY_FILE_ID = 0x0000_2000;
         const OPEN_FOR_BACKUP_INTENT = 0x0000_4000;
     }
 }
@@ -161,6 +162,8 @@ pub struct FileRecord {
     /// Exact `FILE_OBJECT.FileName` supplied to the filesystem. It may be absolute, relative, or
     /// empty; it is not an Object Manager path and therefore must not be parsed as `NtPath`.
     pub file_name: UnicodeString,
+    /// The opened path of the parent a handle-relative CREATE named, empty for any other File.
+    parent_path: UnicodeString,
     /// Mutable driver-owned `FILE_OBJECT.FsContext` payload. Canonical identity
     /// is always `id`; drivers may share, replace, tag, clear, or leave this
     /// value null.
@@ -217,6 +220,7 @@ impl FileRecord {
             opened_case_sensitive: false,
             related_file: None,
             file_name,
+            parent_path: UnicodeString::new(),
             driver_context: None,
             state: FileState::Allocated,
             outstanding_irp_refs: 0,
@@ -225,6 +229,34 @@ impl FileRecord {
             cleanup_dispatched: false,
             close_dispatched: false,
         }
+    }
+
+    /// Open this File by its name below `parent`. The path is kept because the parent's own
+    /// lifetime ends with the CREATE.
+    pub(crate) fn relative_to(mut self, id: FileId, parent: UnicodeString) -> Self {
+        self.related_file = Some(id);
+        self.parent_path = parent;
+        self
+    }
+
+    /// The path this File was opened by, from the root of its Device. A File opened by its
+    /// file ID has none.
+    pub fn opened_path(&self) -> Result<UnicodeString, alloc::collections::TryReserveError> {
+        let (parent, name) = (self.parent_path.as_units(), self.file_name.as_units());
+        if self.create_options.contains(CreateOptions::OPEN_BY_FILE_ID) {
+            return Ok(UnicodeString::new());
+        }
+        const SEPARATOR: u16 = b'\\' as u16;
+        let separator = !parent.is_empty() && !name.is_empty()
+            && parent.last() != Some(&SEPARATOR);
+        let mut path = alloc::vec::Vec::new();
+        path.try_reserve_exact(parent.len() + usize::from(separator) + name.len())?;
+        path.extend_from_slice(parent);
+        if separator {
+            path.push(SEPARATOR);
+        }
+        path.extend_from_slice(name);
+        Ok(UnicodeString::from_owned_units(path))
     }
 
     pub fn opened_case_sensitive(&self) -> bool {

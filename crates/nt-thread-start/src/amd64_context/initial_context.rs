@@ -85,7 +85,7 @@ impl CapturedAmd64Context {
         self.bytes[0x42..0x44].copy_from_slice(&0x2bu16.to_le_bytes());
         let eflags = super::read_u32(&self.bytes, 0x44) & !(1 << 18);
         self.bytes[0x44..0x48].copy_from_slice(&eflags.to_le_bytes());
-        let validated = self.prepare_continue(0, 0, 0, highest_user_address, false)?;
+        let validated = self.prepare_continue(0, 0, 0, highest_user_address)?;
         self.bytes[0x44..0x48].copy_from_slice(&(validated.registers[2] as u32).to_le_bytes());
         Ok(InitialAmd64Context { context: self })
     }
@@ -123,7 +123,7 @@ impl InitialAmd64Context {
     pub fn prepare_direct_install(&self) -> LegacyContextRestore {
         let mut restore = self
             .context
-            .prepare_continue(0, 0, 0, u64::MAX, false)
+            .prepare_continue(0, 0, 0, u64::MAX)
             .expect("normalized initial context remains validated");
         debug_assert_eq!(
             self.context.flags() & CONTEXT_FLOATING_POINT,

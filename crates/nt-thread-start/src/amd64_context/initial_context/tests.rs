@@ -84,7 +84,7 @@ fn direct_initial_install_and_loader_continue_have_explicitly_distinct_fcw_polic
     let direct = initial.prepare_direct_install();
     let continued = initial
         .context
-        .prepare_continue(0, 0, 0, 0xffff, false)
+        .prepare_continue(0, 0, 0, 0xffff)
         .unwrap();
     assert_eq!(direct.registers, continued.registers);
     assert_eq!(direct.register_mask, continued.register_mask);

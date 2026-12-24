@@ -10,6 +10,7 @@
 
 pub mod key_value_copy;
 pub mod key_value_information;
+pub mod multiple_values;
 pub mod mutation_begin;
 
 /// The Configuration Manager's SURT opcode range.

@@ -23,6 +23,7 @@ pub mod native_output;
 pub mod private_fault;
 pub mod commitment;
 pub mod extended_allocation;
+pub mod memory_information;
 pub mod section_extended_parameters;
 pub mod protection;
 pub mod query;

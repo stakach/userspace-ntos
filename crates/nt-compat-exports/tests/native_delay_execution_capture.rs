@@ -1,4 +1,4 @@
-//! Exercise the production NtDelayExecution capture method with controlled user memory and APCs.
+//! Exercise the production NtDelayExecution capture method with controlled user memory and interruptions.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,13 +17,13 @@ struct ExecNtHandler {
     interval: i64,
     fault: Option<u32>,
     reads: Cell<u32>,
-    apc_result: Result<bool, u32>,
-    apc_calls: u32,
+    interruption: Result<Option<u32>, u32>,
+    interruption_checks: u32,
 }
 
 impl ExecNtHandler {
     fn new(interval: i64) -> Self {
-        Self { interval, fault: None, reads: Cell::new(0), apc_result: Ok(false), apc_calls: 0 }
+        Self { interval, fault: None, reads: Cell::new(0), interruption: Ok(None), interruption_checks: 0 }
     }
 
     /// The prepared reader: a refused page reports its exact status.
@@ -36,10 +36,9 @@ impl ExecNtHandler {
         }
     }
 
-    unsafe fn try_deliver_current_user_apc(&mut self, status: u32) -> Result<bool, u32> {
-        assert_eq!(status, 0x0000_00C0);
-        self.apc_calls += 1;
-        self.apc_result
+    unsafe fn interrupt_alertable_wait(&mut self) -> Result<Option<u32>, u32> {
+        self.interruption_checks += 1;
+        self.interruption
     }
 }
 
@@ -54,29 +53,31 @@ fn invalid_interval_pointer_precedes_apc_and_reports_the_reader_status() {
     let mut handler = ExecNtHandler::new(-10_000);
     assert_eq!(unsafe { handler.capture_delay_execution(&[1, 0]) },
         DelayExecutionCapture::Immediate(STATUS_ACCESS_VIOLATION));
-    assert_eq!((handler.reads.get(), handler.apc_calls), (0, 0));
+    assert_eq!((handler.reads.get(), handler.interruption_checks), (0, 0));
 
     // A refused page reports the reader's own status (here a page-in failure), not a
     // collapsed ACCESS_VIOLATION, so the syscall tail can park and reissue the call.
     handler.fault = Some(STATUS_IN_PAGE_ERROR);
     assert_eq!(unsafe { handler.capture_delay_execution(&[1, 0x1000]) },
         DelayExecutionCapture::Immediate(STATUS_IN_PAGE_ERROR));
-    assert_eq!((handler.reads.get(), handler.apc_calls), (1, 0));
+    assert_eq!((handler.reads.get(), handler.interruption_checks), (1, 0));
     assert_eq!(DELAY_TRACE_COUNT.load(Ordering::Relaxed), 2);
 }
 
 #[test]
-fn alertable_apc_completion_and_error_do_not_publish_a_timed_wait() {
+fn an_apc_an_alert_or_an_error_do_not_publish_a_timed_wait() {
     let _lock = TEST_LOCK.lock().unwrap();
     DELAY_TRACE_COUNT.store(0, Ordering::Relaxed);
     let mut handler = ExecNtHandler::new(-10_000);
-    handler.apc_result = Ok(true);
-    assert_eq!(unsafe { handler.capture_delay_execution(&[1, 0x1000]) },
-        DelayExecutionCapture::Immediate(0x0000_00C0));
-    handler.apc_result = Err(0xC000_009A);
+    for status in [0x0000_00C0, 0x0000_0101] {
+        handler.interruption = Ok(Some(status));
+        assert_eq!(unsafe { handler.capture_delay_execution(&[1, 0x1000]) },
+            DelayExecutionCapture::Immediate(status));
+    }
+    handler.interruption = Err(0xC000_009A);
     assert_eq!(unsafe { handler.capture_delay_execution(&[1, 0x1000]) },
         DelayExecutionCapture::Immediate(0xC000_009A));
-    assert_eq!((handler.reads.get(), handler.apc_calls), (2, 2));
+    assert_eq!((handler.reads.get(), handler.interruption_checks), (3, 3));
     assert_eq!(DELAY_TRACE_COUNT.load(Ordering::Relaxed), 0);
 }
 
@@ -90,6 +91,6 @@ fn timed_capture_preserves_interval_and_leaves_zero_for_the_existing_deadline_ta
     handler.interval = 0;
     assert_eq!(unsafe { handler.capture_delay_execution(&[1, 0x1000]) },
         DelayExecutionCapture::Timed { interval_100ns: 0, alertable: true });
-    assert_eq!((handler.reads.get(), handler.apc_calls), (2, 1));
+    assert_eq!((handler.reads.get(), handler.interruption_checks), (2, 1));
     assert_eq!(DELAY_TRACE_COUNT.load(Ordering::Relaxed), 2);
 }

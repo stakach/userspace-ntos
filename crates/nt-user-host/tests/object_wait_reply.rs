@@ -28,6 +28,7 @@ const APC: UserApc = UserApc {
     normal_context: 0x11,
     system_argument1: 0x22,
     system_argument2: 0x33,
+    options: nt_types::UserApcOptions::NONE,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

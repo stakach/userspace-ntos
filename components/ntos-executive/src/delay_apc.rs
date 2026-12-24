@@ -20,7 +20,12 @@ const TRACE_LIMIT: u64 = 32;
 struct AlertableDelay {
     caller: Binding,
     continuation: UserApcContinuation,
-    interruption: Option<(ProviderLogicalCaller, nt_process::UserApcClaim)>,
+    interruption: Option<Interruption>,
+}
+
+enum Interruption {
+    Apc(ProviderLogicalCaller, nt_process::UserApcClaim),
+    Alert,
 }
 
 static mut DELAYS: Vec<AlertableDelay> = Vec::new();
@@ -49,7 +54,30 @@ pub(crate) unsafe fn parked(
     delays.retain(|delay| delay.caller != caller && has_deferred_timer_thread(delay.caller.tid));
     let Some(continuation) = continuation else { return; };
     delays.push(AlertableDelay { caller, continuation, interruption: None });
-    request(handler, caller.tid);
+    if !request(handler, caller.tid)
+        && handler.pm.take_wait_interruption(caller.tid as nt_process::ThreadId)
+            == Some(nt_process::thread_alert::WaitInterruption::Alerted)
+    {
+        alert(handler, caller.tid);
+    }
+}
+
+/// End the thread's parked alertable delay with `STATUS_ALERTED`. A delay that is already being
+/// interrupted is not alerted.
+pub(crate) unsafe fn alert(handler: &mut ExecNtHandler, tid: u64) -> bool {
+    let Some(delay) = (&mut *core::ptr::addr_of_mut!(DELAYS))
+        .iter_mut()
+        .find(|delay| delay.caller.tid == tid && delay.interruption.is_none())
+    else {
+        return false;
+    };
+    if alert_parked_timer(delay.caller).is_err() {
+        return false;
+    }
+    delay.interruption = Some(Interruption::Alert);
+    let _message = ipc_message::SavedMessageBuffer::capture();
+    let _ = delay_timer_rearm(handler);
+    true
 }
 
 /// Claim the thread's queued APC and make its parked alertable delay due. Returns whether the
@@ -84,7 +112,7 @@ pub(crate) unsafe fn request(handler: &mut ExecNtHandler, tid: u64) -> bool {
         .iter_mut()
         .find(|delay| delay.caller == caller)
         .expect("alerted delay lost its record")
-        .interruption = Some((logical, apc));
+        .interruption = Some(Interruption::Apc(logical, apc));
     // Nothing else need wake the root before the original deadline, if there is one.
     let _message = ipc_message::SavedMessageBuffer::capture();
     let _ = delay_timer_rearm(handler);
@@ -95,10 +123,13 @@ pub(crate) unsafe fn request(handler: &mut ExecNtHandler, tid: u64) -> bool {
 /// here, so the caller must send the matching Reply next. An APC that cannot be installed stays
 /// queued and its failure status ends the delay, as on the service's entry path.
 pub(crate) unsafe fn complete(handler: &mut ExecNtHandler, caller: Binding) -> TimerReturn {
-    let Some(AlertableDelay { continuation, interruption: Some((logical, mut apc)), .. }) =
+    let Some(AlertableDelay { continuation, interruption: Some(interruption), .. }) =
         remove(caller)
     else {
         return TimerReturn::Status(0);
+    };
+    let Interruption::Apc(logical, mut apc) = interruption else {
+        return TimerReturn::Status(crate::exec_handler::STATUS_ALERTED);
     };
     let installed =
         user_apc::install_claimed(handler, logical, &mut apc, continuation, STATUS_USER_APC);
