@@ -1149,15 +1149,35 @@ def _single_masked_search_border_pixel(width, height, pixels, search_rect):
 
 # Pinned Start panel area compared between frames.
 _PANEL_TOP, _PANEL_WIDTH = 300, 430
+_CARET_HEIGHT = 16
+
+
+def _blinked_caret(width, old, new, rect):
+    """The pixels of an insertion caret that blinked in the edit, if one did.
+
+    Win32k draws a caret by inverting it: one unbroken column of the edit's
+    font height in which every channel became its complement.
+    """
+    left, top, right, bottom = _search_query_crop(rect)
+    inverted = [(x, y) for x in range(left, right) for y in range(top, bottom)
+                if all(old[(y * width + x) * 3 + channel]
+                       + new[(y * width + x) * 3 + channel] == 255
+                       for channel in range(3))]
+    if len(inverted) != _CARET_HEIGHT:
+        return ()
+    x, first = inverted[0]
+    column = tuple((x, y) for y in range(first, first + _CARET_HEIGHT))
+    return column if tuple(inverted) == column else ()
 
 
 def _panel_change(width, old, new, rect):
     """The old frame with only the Start panel's changes above the taskbar.
 
     The pointer leaving the Start button repaints the taskbar, which is not
-    part of the panel. Placeholder glyphs that finished painting are left out
-    too: only gray ink added over the plain edit fill inside the text crop.
-    Colored, removed or replaced pixels stay visible to the caller.
+    part of the panel. Two repaints inside the text crop are left out too: a
+    caret blink, and placeholder glyphs that finished painting, which are gray
+    ink added over the plain edit fill. Colored, removed or replaced pixels
+    stay visible to the caller.
     """
     panel = bytearray(old)
     for y in range(_PANEL_TOP, rect[3]):
@@ -1171,6 +1191,9 @@ def _panel_change(width, old, new, rect):
             if (fill != ink and max(fill) - min(fill) <= 8 and max(fill) <= 55
                     and max(ink) - min(ink) <= 8 and min(ink) >= min(fill)):
                 panel[offset:offset + 3] = fill
+    for x, y in _blinked_caret(width, old, new, rect):
+        offset = (y * width + x) * 3
+        panel[offset:offset + 3] = old[offset:offset + 3]
     return bytes(panel)
 
 
@@ -1179,8 +1202,8 @@ def _focus_neutral_left_edge_anchor_mask(width, height, old, new, rect):
 
     Both complete menu/edit locators already agree. Accept only the one
     changed surface anchor under a newly measured arrow, with every other
-    sampled anchor and the rest of the visible panel unchanged, apart from
-    placeholder text that finished painting.
+    sampled anchor and the rest of the visible panel unchanged, apart from a
+    caret blink or placeholder text that finished painting.
     """
     anchor = (2, 650)
 
