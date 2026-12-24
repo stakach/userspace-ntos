@@ -11,6 +11,7 @@ const MAX_REPORTED_DENIALS: usize = 96;
 #[derive(Clone, Copy)]
 pub(crate) enum DeniedObject {
     DebugObject = 9,
+    Event = 10,
     Port = 1,
     Directory = 2,
     Section = 3,
@@ -25,6 +26,7 @@ impl DeniedObject {
     fn label(self) -> &'static [u8] {
         match self {
             Self::DebugObject => b"DebugObject",
+            Self::Event => b"Event",
             Self::Port => b"Port",
             Self::Directory => b"Directory",
             Self::Section => b"Section",

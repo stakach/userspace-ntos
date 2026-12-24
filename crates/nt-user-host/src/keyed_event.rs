@@ -90,30 +90,6 @@ impl KeyedEventRendezvous {
     }
 }
 
-/// The named-create decision uses a resolved ObjectNamespace entry; it owns no second catalog.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NamedKeyedEventAdmission {
-    Create,
-    Open(u64),
-}
-
-pub fn admit_named_create(
-    existing: Option<(u8, u64)>, keyed_kind: u8, attributes: u32,
-) -> Result<NamedKeyedEventAdmission, u32> {
-    let Some((kind, identity)) = existing else { return Ok(NamedKeyedEventAdmission::Create); };
-    if kind != keyed_kind { return Err(0xC000_0024); } // STATUS_OBJECT_TYPE_MISMATCH
-    if attributes & 0x80 == 0 { return Err(0xC000_0035); } // STATUS_OBJECT_NAME_COLLISION
-    if identity == 0 { return Err(0xC000_0008); }
-    Ok(NamedKeyedEventAdmission::Open(identity))
-}
-
-pub fn admit_named_open(existing: Option<(u8, u64)>, keyed_kind: u8) -> Result<u64, u32> {
-    let (kind, identity) = existing.ok_or(0xC000_0034u32)?; // STATUS_OBJECT_NAME_NOT_FOUND
-    if kind != keyed_kind { return Err(0xC000_0024); }
-    if identity == 0 { return Err(0xC000_0008); }
-    Ok(identity)
-}
-
 pub fn admit_default_object(
     existing: Option<(u8, u64, bool)>, keyed_kind: u8,
 ) -> Result<u64, u32> {

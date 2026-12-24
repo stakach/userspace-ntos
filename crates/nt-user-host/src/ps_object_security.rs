@@ -236,6 +236,71 @@ pub fn authorize_job_object_open(
     })
 }
 
+/// NtCreateEvent's `ObInsertObject` for a named Event: the calling thread's subject at its
+/// PreviousMode, with the ObjectAttributes descriptor and the parent directory's descriptor.
+pub fn assign_event_object_security(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    creator: Option<&[u8]>,
+    parent: &[u8],
+) -> Result<Vec<u8>, u32> {
+    let mut subject = NativeCallerSubject::capture(pm, tokens, caller)?;
+    let result = subject.resolve(tokens).and_then(|resolved| {
+        nt_security::assign_event_security(
+            &resolved,
+            creator,
+            Some(parent),
+            subject.mode(),
+            &mut SecurityAssignmentAudit::default(),
+        )
+    });
+    subject.release(tokens)?;
+    result
+}
+
+/// The same assignment for a named Event the kernel itself creates during initialization, as the
+/// initial System thread, from the `creator` descriptor the kernel names for it, if any.
+pub fn assign_system_event_object_security(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    creator: Option<&[u8]>,
+    parent: &[u8],
+) -> Result<Vec<u8>, u32> {
+    let system = pm
+        .initial_system_identity()
+        .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    assign_from_subject(
+        pm,
+        tokens,
+        system.process_id(),
+        Some(system.thread_id()),
+        |subject, audit| {
+            nt_security::assign_event_security(
+                subject,
+                creator,
+                Some(parent),
+                nt_security::ProcessorMode::KernelMode,
+                audit,
+            )
+        },
+    )
+}
+
+/// NtOpenEvent's (and an OPENIF create's) `ObCheckObjectAccess` of an Event with stored
+/// `descriptor`, as the calling thread at its PreviousMode.
+pub fn authorize_event_object_open(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    descriptor: &[u8],
+    desired_access: u32,
+) -> Result<AccessCheckResult, u32> {
+    authorize_open(pm, tokens, caller, |subject, mode| {
+        nt_security::authorize_event_open(subject, descriptor, desired_access, mode)
+    })
+}
+
 /// `ObDuplicateObject`'s re-check of a widened duplicate, as the calling thread's subject. The
 /// subject capture is always released.
 pub fn authorize_duplicate_object_widening<D: AsRef<[u8]>>(
