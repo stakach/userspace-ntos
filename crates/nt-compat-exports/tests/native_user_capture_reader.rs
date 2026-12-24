@@ -170,7 +170,7 @@ fn handle_service_inline_captures_are_prepared() {
     assert!(!dispatch.contains("xas_read("), "handle_service copies through an unprepared alias");
     for service in [
         "NtRaiseHardError", "NtConnectPort", "NtSetTimer", "NtSetInformationThread",
-        "NtOpenEventPair", "NtQuerySymbolicLinkObject", "NtMapViewOfSection",
+        "NtOpenEventPair", "NtQuerySymbolicLinkObject",
         "NtDebugContinue", "NtSetInformationDebugObject", "NtFsControlFile",
         "NtSetSystemInformation", "NtQueryEaFile", "NtQueryQuotaInformationFile",
         "NtCreateIoCompletion", "NtOpenIoCompletion", "NtQueryIoCompletion",
@@ -180,6 +180,8 @@ fn handle_service_inline_captures_are_prepared() {
         assert!(!arm.contains("xas_read("), "{service} copies through an unprepared alias");
         assert!(arm.contains("self.capture_user"), "{service} captures through the prepared reader");
     }
+    let views = include_str!("../../../components/ntos-executive/src/exec_section_views.rs");
+    assert!(!views.contains("xas_read(") && views.contains("self.capture_user_u64("));
     let remove = include_str!("../../../components/ntos-executive/src/exec_remove_io_completion.rs");
     assert!(!remove.contains("xas_read("), "a completion remove copies through an unprepared alias");
     let timeout = remove.find("self.capture_user_u64(timeout_ptr)").expect("timeout capture");
