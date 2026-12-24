@@ -538,20 +538,19 @@ mod tests {
     #[test]
     fn a_waiter_returns_while_its_alert_is_still_in_flight() {
         extern crate std;
-        use std::sync::{mpsc, Arc};
+        use std::sync::mpsc;
         use std::time::Duration;
 
-        let table = Arc::new(AddressWaitTable::new());
+        static TABLE: AddressWaitTable = AddressWaitTable::new();
         static VALUE: u8 = 0;
         let (parked, is_parked) = mpsc::channel();
         let (chosen, is_chosen) = mpsc::channel();
         let (returned, has_returned) = mpsc::channel();
-        let waiter = table.clone();
         std::thread::spawn(move || {
             let mut calls = 0;
             // SAFETY: a static byte.
             let status = unsafe {
-                waiter.wait(&VALUE, &VALUE, 1, 91, ptr::null(), |_| {
+                TABLE.wait(&VALUE, &VALUE, 1, 91, ptr::null(), |_| {
                     calls += 1;
                     if calls == 1 {
                         parked.send(()).unwrap();
@@ -564,7 +563,7 @@ mod tests {
         });
         is_parked.recv().unwrap();
         let mut status = None;
-        table.wake_one(&VALUE, |id| {
+        TABLE.wake_one(&VALUE, |id| {
             assert_eq!(id, 91);
             chosen.send(()).unwrap();
             status = has_returned.recv_timeout(Duration::from_secs(5)).ok();
