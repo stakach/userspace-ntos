@@ -16,7 +16,8 @@ pub(super) enum NamedDirectoryAdmission {
 impl ExecNtHandler {
     /// `ObpLookupObjectName` (`ob/obname.c`) of `(root, path)`: check every traversed Directory
     /// and, before a new name is inserted, the parent's CREATE_OBJECT right, using the captured
-    /// caller subject. An existing object requires traversal but no create right.
+    /// caller subject. An existing object requires traversal but no create right, and a missing
+    /// one is an error unless the caller means to `insert` it.
     pub(super) fn admit_named_object_directory(
         &mut self,
         caller: nt_process::native_handle::NativeHandleCaller,
@@ -24,7 +25,9 @@ impl ExecNtHandler {
         path: &[u8],
         case_insensitive: bool,
         attributes: u32,
+        insert: bool,
     ) -> Result<NamedDirectoryAdmission, u32> {
+        const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
         const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
         let _durable = allocator::enter_durable();
         let mut subject = nt_user_host::native_caller_subject::NativeCallerSubject::capture(
@@ -75,6 +78,9 @@ impl ExecNtHandler {
                 )?.ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?
             };
             check_traverse(parent)?;
+            if !insert {
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
+            }
             check(parent, DIRECTORY_CREATE_OBJECT_ACCESS)?;
             let descriptor = self.directory_security_descriptor(parent)?;
             let mut owned = Vec::new();

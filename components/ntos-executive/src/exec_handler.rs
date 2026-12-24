@@ -23182,7 +23182,7 @@ impl ExecNtHandler {
                 let directory = match self.native_directory_root_and_path(
                     caller, named.root, original_path,
                 ).and_then(|(root, path)| self.admit_named_object_directory(
-                    caller, root, path, case_insensitive, attributes,
+                    caller, root, path, case_insensitive, attributes, true,
                 )) {
                     Ok(admission) => admission,
                     Err(status) => {
@@ -37260,7 +37260,7 @@ impl ExecNtHandler {
                 receipt_root = Some(root_idx);
                 receipt_object = self.obj_resolve(path, root_idx);
                 let (i, granted) = match self.open_named_object(OBJ_KIND_EVENT,
-                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    nt_ulong_arg(args[1]), captured.attributes, root_idx, path, ctx.previous_mode) {
                     Ok(opened) => opened,
                     Err(status) => {
                         if receipt_object.is_none() {
@@ -37422,7 +37422,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 let (index, granted) = match self.open_named_object(OBJ_KIND_TIMER,
-                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    nt_ulong_arg(args[1]), captured.attributes, root_idx, path, ctx.previous_mode) {
                     Ok(opened) => opened,
                     Err(status) => return status,
                 };
@@ -37676,7 +37676,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 let (index, granted) = match self.open_named_object(OBJ_KIND_SEMAPHORE,
-                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    nt_ulong_arg(args[1]), captured.attributes, root_idx, path, ctx.previous_mode) {
                     Ok(opened) => opened,
                     Err(status) => return status,
                 };
@@ -37865,7 +37865,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 let (index, granted) = match self.open_named_object(OBJ_KIND_MUTANT,
-                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    nt_ulong_arg(args[1]), captured.attributes, root_idx, path, ctx.previous_mode) {
                     Ok(opened) => opened,
                     Err(status) => return status,
                 };
@@ -40953,7 +40953,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 let (index, granted) = match self.open_named_object(OBJ_KIND_IO_COMPLETION,
-                    desired_access, root_idx, path, ctx.previous_mode) {
+                    desired_access, captured.attributes, root_idx, path, ctx.previous_mode) {
                     Ok(opened) => opened,
                     Err(status) => return status,
                 };

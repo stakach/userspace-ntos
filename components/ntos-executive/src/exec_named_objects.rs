@@ -2,13 +2,14 @@
 //! `ObInsertObject` assigns a named object's descriptor before its name or handle exists, and an
 //! existing object is opened only through `ObCheckObjectAccess` against that descriptor. None of
 //! these types is `SecurityRequired`, so an unnamed object has no descriptor.
+use super::namespace_security::NamedDirectoryAdmission;
 use super::*;
 use crate::access_denial_trace::DeniedObject;
 use nt_process::native_handle::NativeHandleCaller;
 use nt_process::HandleObject;
 use nt_security::{DuplicateSecurity, NamedObjectType};
 use nt_user_host::named_object_admission::{
-    admit_named_create, admit_named_open, NamedObjectAdmission,
+    admit_named_create, admit_named_open,
 };
 use nt_user_host::provider_named_event::NamedEventCreate;
 use nt_user_host::ps_object_security::{
@@ -23,6 +24,13 @@ pub(super) struct NamedObject {
     pub(super) access: u32,
     /// The object existed, so its backing state must not be initialized or rolled back.
     pub(super) existed: bool,
+}
+
+/// The final component of an object name; a name ending in a separator has none.
+fn named_object_leaf(path: &[u8]) -> Result<&[u8], u32> {
+    const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
+    path.rsplit(|&byte| byte == b'\\').next().filter(|leaf| !leaf.is_empty())
+        .ok_or(STATUS_OBJECT_NAME_INVALID)
 }
 
 fn named_object_type(kind: u8) -> Option<NamedObjectType> {
@@ -58,12 +66,6 @@ impl ExecNtHandler {
         let (root, name) = self.native_directory_root_and_path(
             caller, capture.root_directory, name,
         )?;
-        // The rooted directory handle is owned by the same authenticated provider call.
-        if capture.root_directory != 0 {
-            self.pm.lookup_native_object_directory_handle(
-                caller, capture.root_directory, DIRECTORY_CREATE_OBJECT_ACCESS,
-            )?;
-        }
         let creator = (!capture.security_descriptor.is_empty())
             .then_some(capture.security_descriptor.as_slice());
         let named = self.create_named_object_as(caller, OBJ_KIND_EVENT, capture.desired_access,
@@ -120,20 +122,23 @@ impl ExecNtHandler {
         path: &[u8],
     ) -> Result<NamedObject, u32> {
         let object = named_object_type(kind).ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
-        let existing = self.obj_resolve(path, root);
-        let observed = existing.map(|index| (self.obj_ns[index].kind, self.obj_ns[index].identity));
-        let admission = admit_named_create(observed, kind, attributes)?;
-        if let (NamedObjectAdmission::Open(_), Some(index)) = (admission, existing) {
-            let access = self.authorize_named_object_open(caller, index, desired_access, path)?;
-            return Ok(NamedObject { index, access, existed: true });
-        }
+        let (parent, parent_descriptor) = match self.admit_named_object_directory(
+            caller, root, path, true, attributes, true)? {
+            NamedDirectoryAdmission::Existing(index) => {
+                let entry = &self.obj_ns[index];
+                admit_named_create(Some((entry.kind, entry.identity)), kind, attributes)?;
+                let access = self.authorize_named_object_open(caller, index, desired_access, path)?;
+                return Ok(NamedObject { index, access, existed: true });
+            }
+            NamedDirectoryAdmission::Create { parent, descriptor, .. } => (parent, descriptor),
+        };
+        let leaf = named_object_leaf(path)?;
         let descriptor = {
             let _durable = allocator::enter_durable();
-            let parent = self.named_object_parent_descriptor(root, path)?;
             assign_named_object_security(object, &self.pm, &mut self.token_store, caller,
-                creator, &parent)?
+                creator, &parent_descriptor)?
         };
-        let index = self.publish_named_object(path, root, kind,
+        let index = self.publish_named_object(parent, leaf, kind,
             attributes & OBJ_PERMANENT != 0, descriptor)?;
         // ObInsertObject grants the creator its request without a check.
         Ok(NamedObject { index, access: desired_access, existed: false })
@@ -150,13 +155,15 @@ impl ExecNtHandler {
         if self.obj_resolve(path, 0).is_some() {
             return Err(0xC000_0035); // STATUS_OBJECT_NAME_COLLISION
         }
+        let parent = self.obj_parent(path, 0).ok_or(0xC000_003Au32)?; // PATH_NOT_FOUND
+        let leaf = named_object_leaf(path)?;
         let descriptor = {
             let _durable = allocator::enter_durable();
-            let parent = self.named_object_parent_descriptor(0, path)?;
+            let parent = self.directory_security_descriptor(parent)?.to_vec();
             assign_system_named_object_security(NamedObjectType::Event, &self.pm,
                 &mut self.token_store, creator, &parent)?
         };
-        let index = self.publish_named_object(path, 0, OBJ_KIND_EVENT, permanent, descriptor)?;
+        let index = self.publish_named_object(parent, leaf, OBJ_KIND_EVENT, permanent, descriptor)?;
         self.events.initialize(index as u64, EventKind::Notification, false);
         print_str(b"[srm-init] provisioned ");
         print_str(path);
@@ -170,8 +177,8 @@ impl ExecNtHandler {
     /// without it.
     fn publish_named_object(
         &mut self,
-        path: &[u8],
-        root: usize,
+        parent: usize,
+        leaf: &[u8],
         kind: u8,
         permanent: bool,
         descriptor: Vec<u8>,
@@ -181,7 +188,7 @@ impl ExecNtHandler {
             .map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
         self.obj_ns.try_reserve(1)
             .map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
-        let index = self.obj_create(path, root, kind, &[], permanent)
+        let index = self.obj_insert(parent, leaf, kind, &[], permanent)
             .ok_or(nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
         // The name resolved to nothing, but its leaf may be a symbolic link to a missing target.
         if self.obj_ns[index].kind != kind {
@@ -202,23 +209,20 @@ impl ExecNtHandler {
         &mut self,
         kind: u8,
         desired_access: u32,
+        attributes: u32,
         root: usize,
         path: &[u8],
         previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<(usize, u32), u32> {
-        let existing = self.obj_resolve(path, root);
-        let observed = existing.map(|index| (self.obj_ns[index].kind, self.obj_ns[index].identity));
-        admit_named_open(observed, kind)?;
-        let index = existing.ok_or(nt_process::STATUS_INVALID_HANDLE)?;
         let caller = self.native_handle_caller(previous_mode)?;
+        let NamedDirectoryAdmission::Existing(index) = self.admit_named_object_directory(
+            caller, root, path, true, attributes, false)? else {
+            return Err(nt_process::STATUS_INVALID_HANDLE);
+        };
+        let entry = &self.obj_ns[index];
+        admit_named_open(Some((entry.kind, entry.identity)), kind)?;
         let granted = self.authorize_named_object_open(caller, index, desired_access, path)?;
         Ok((index, granted))
-    }
-
-    fn named_object_parent_descriptor(&self, root: usize, path: &[u8]) -> Result<Vec<u8>, u32> {
-        const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
-        let parent = self.obj_parent(path, root).ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
-        Ok(self.directory_security_descriptor(parent)?.to_vec())
     }
 
     /// `ObCheckObjectAccess` of the existing object at namespace `index`, opened by `name`, as

@@ -3,7 +3,7 @@
 //! (`ob/obname.c:802-827`) and `DIRECTORY_CREATE_OBJECT` on the parent before it inserts a new
 //! object (`ob/obname.c:871-884`).
 //!
-//! The access decision itself is tested in `nt-security` (`directory_security_tests.rs`).
+//! The access decision itself is tested in `nt-security` (`tests/directory_security.rs`).
 
 const HANDLER: &str = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
 const NAMED: &str = include_str!("../../../components/ntos-executive/src/exec_named_objects.rs");
@@ -47,7 +47,7 @@ fn a_create_is_admitted_by_its_directory_before_it_is_published_there() {
     let create = section(NAMED, "fn create_named_object_as(");
     let admit = position(&create, "self.admit_named_object_directory(");
     let assign = position(&create, "assign_named_object_security(");
-    let publish = position(&create, "self.publish_named_object(parent, leaf,");
+    let publish = position(&create, "self.publish_named_object(parent, leaf, kind,");
     assert!(admit < assign && assign < publish);
     assert!(!create.contains("self.obj_resolve("), "the name is looked up unchecked");
 }

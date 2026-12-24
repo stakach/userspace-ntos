@@ -80,7 +80,7 @@ fn a_create_is_admitted_checked_or_assigned_before_publication() {
 
     let publish = section(NAMED, "fn publish_named_object(", "\n    }\n");
     let reserve = position(&publish, "self.named_object_security.try_reserve(1)");
-    let name = position(&publish, "self.obj_create(");
+    let name = position(&publish, "self.obj_insert(parent, leaf,");
     let store = position(&publish, "self.named_object_security.push((identity, descriptor))");
     assert!(reserve < name && name < store);
 }
