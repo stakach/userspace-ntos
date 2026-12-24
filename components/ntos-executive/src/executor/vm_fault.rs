@@ -59,6 +59,16 @@ pub(super) unsafe fn vm_fault(
         }
         return ControlFlow::Break(lp.park_and_log(pi, b"pending-memory", lp.msg.m0, addr));
     }
+    // Before the fault has any effect, so that the thread only repeats its instruction.
+    if crate::service_sec_image::pagefile_work::wait_for_memory(&mut nt_handler, pi, page) {
+        crate::service_sec_image::pagefile_work::redrive(&mut nt_handler);
+        let _ = finalize_service_loop_state(&mut nt_handler);
+        let received = receive(
+            &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || local().reply_main_slot.load(Ordering::Relaxed),
+        )?;
+        (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
+        return ControlFlow::Break(Turn::Next);
+    }
     if lp.exit.faults == 0 {
         lp.exit.first = addr;
     }

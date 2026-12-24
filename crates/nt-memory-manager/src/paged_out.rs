@@ -99,6 +99,11 @@ impl PagefileStore {
         self.records.iter().filter(|record| record.state == PagefileState::Available).count()
     }
 
+    /// Whether a written page still holds its frame.
+    pub fn has_standby(&self) -> bool {
+        self.records.iter().any(|record| matches!(record.state, PagefileState::Standby(_)))
+    }
+
     /// Start writing a copy of the oldest unwritten page. `None` when there is no such page or no slot.
     pub fn begin_write(&mut self) -> Result<Option<PageTransfer>, u32> {
         let Some(index) = self.oldest(|state| state == PagefileState::Available) else {

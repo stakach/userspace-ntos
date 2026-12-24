@@ -90,3 +90,33 @@ fn a_trimmed_page_without_a_reservation_comes_back() {
         assert!(body.contains("self.retained_private_information("), "{service}");
     }
 }
+
+/// #984: the check comes before the fault grows a stack, takes a guard page or maps anything, so
+/// the thread only repeats its instruction.
+#[test]
+fn a_user_fault_waits_for_memory_before_it_does_anything() {
+    const FAULT: &str = include_str!("../../../components/ntos-executive/src/executor/vm_fault.rs");
+    let fault = function(FAULT, "pub(super) unsafe fn vm_fault(");
+    let wait = fault.find("pagefile_work::wait_for_memory(").expect("the wait");
+    assert!(fault.find("STATUS_ACCESS_VIOLATION").is_none_or(|at| at > wait));
+    assert!(fault.find("hosted_thread_memory_access(").unwrap() < wait, "a bad address never waits");
+    for effect in ["alloc_frame_r()", "service_hosted_stack_growth(", "service_private_guard_page_fault(",
+        "submit_fault(", "service_committed_private_page_residency("]
+    {
+        assert!(wait < fault.find(effect).unwrap(), "{effect}");
+    }
+}
+
+/// A waiter is answered as soon as the wait has no more reason, including when the pager can free
+/// nothing: the repeated fault then fails in the ordinary way instead of waiting forever.
+#[test]
+fn a_memory_wait_ends_when_its_reason_does() {
+    const PAGER: &str = include_str!("../../../components/ntos-executive/src/pagefile_work.rs");
+    const LOW: &str = include_str!("../../../components/ntos-executive/src/low_memory.rs");
+    let result = function(PAGER, "unsafe fn page_result(");
+    let memory = result.find("(!crate::low_memory::fault_must_wait()).then_some(Ok(()))").unwrap();
+    assert!(memory < result.find("waiter.failure").unwrap(), "a page's I/O failure is not its own");
+    assert!(function(LOW, "pub(crate) unsafe fn fault_must_wait(").contains("reclaim().fault_must_wait("));
+    assert!(function(PAGER, "unsafe fn drive_growth(").contains("low_memory::note_write("));
+    assert!(function(PAGER, "unsafe fn advance_transfer(").contains("low_memory::note_write("));
+}
