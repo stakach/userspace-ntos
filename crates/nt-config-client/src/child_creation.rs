@@ -81,7 +81,7 @@ mod tests {
             parent: SystemHiveKeyLease { token: 17, opened_generation: 9 },
             name: "Printers", class_name: None, descriptor: b"security", volatile: true,
         };
-        let encoded = encode_hive_mutation_journal(&[mutation]).unwrap();
+        let encoded = encode_hive_mutation_journal(0, &[mutation]).unwrap();
         assert_eq!(u16::from_le_bytes(encoded[..2].try_into().unwrap()),
             hive_mutation_kind::CREATE_CHILD_LEASED);
         assert_eq!(u16::from_le_bytes(encoded[2..4].try_into().unwrap()),
@@ -104,7 +104,7 @@ mod tests {
                             descriptor: b"security", volatile,
                         }
                     };
-                    let encoded = encode_hive_mutation_journal(&[mutation]).unwrap();
+                    let encoded = encode_hive_mutation_journal(0, &[mutation]).unwrap();
                     assert_eq!(u16::from_le_bytes(encoded[..2].try_into().unwrap()),
                         if leased { hive_mutation_kind::CREATE_CHILD_LEASED } else { hive_mutation_kind::CREATE_CHILD });
                     let flags = u16::from_le_bytes(encoded[2..4].try_into().unwrap());

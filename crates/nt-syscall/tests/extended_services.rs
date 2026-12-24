@@ -34,10 +34,13 @@ fn extended_services_route_at_the_numbers_ntdll_issues() {
         (NativeService::NtAreMappedFilesTheSame, 0x41d, 2),
         (NativeService::NtCompareTokens, 0x425, 3),
         (NativeService::NtQueryMultipleValueKey, 0x472, 6),
+        (NativeService::NtSetInformationKey, 0x495, 4),
         (NativeService::NtCreateSectionEx, 0x42e, 9),
         (NativeService::NtMapViewOfSectionEx, 0x451, 9),
         (NativeService::NtUnmapViewOfSectionEx, 0x4a9, 3),
         (NativeService::NtFlushBuffersFileEx, 0x440, 5),
+        (NativeService::NtFlushProcessWriteBuffers, 0x442, 0),
+        (NativeService::NtWaitForMultipleObjects32, 0x4ae, 5),
     ];
     let pairs = services.map(|(service, number, _)| (service, number));
     let table = NativeServiceTable::from_numbers(UserlandAbiProfile::Windows7, &pairs);

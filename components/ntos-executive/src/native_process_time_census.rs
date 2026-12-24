@@ -51,6 +51,7 @@ impl Family {
                 | NativeService::NtExtendSection | NativeService::NtCreatePagingFile
                 | NativeService::NtLockVirtualMemory | NativeService::NtUnlockVirtualMemory) => Self::Image,
             Some(NativeService::NtWaitForSingleObject | NativeService::NtWaitForMultipleObjects
+                | NativeService::NtWaitForMultipleObjects32
                 | NativeService::NtDelayExecution | NativeService::NtRemoveIoCompletion
                 | NativeService::NtRemoveIoCompletionEx
                 | NativeService::NtReplyWaitReceivePort | NativeService::NtReplyWaitReceivePortEx

@@ -46,7 +46,7 @@ pub const CM_HIVE_KEY_SNAPSHOT_MAGIC: u32 = 0x4B48_4D43; // `CMHK`
 pub const CM_HIVE_KEY_SNAPSHOT_VERSION: u16 = 1;
 pub const CM_HIVE_KEY_SNAPSHOT_HEADER_BYTES: usize = 24;
 pub const CM_HIVE_KEY_RECORD_MAGIC: u32 = 0x524B_4D43; // `CMKR`
-pub const CM_HIVE_KEY_RECORD_VERSION: u16 = 2;
+pub const CM_HIVE_KEY_RECORD_VERSION: u16 = 3;
 pub const CM_HIVE_KEY_RECORD_HEADER_BYTES: usize = 24;
 pub const CM_HIVE_EXPORT_MAGIC: u32 = 0x5845_4D43; // `CMEX`
 pub const CM_HIVE_EXPORT_VERSION: u16 = 1;
@@ -309,6 +309,10 @@ pub mod hive_mutation_kind {
     pub const CREATE_CHILD_LEASED: u16 = 9;
     /// Give the key at `path` the new last component `name`; no data.
     pub const RENAME_KEY: u16 = 10;
+    /// The system time of the records that follow: no path or name, data is a nonzero u64.
+    pub const WRITE_TIME: u16 = 11;
+    /// Give the key at `path` the explicit last-write time in data, a u64.
+    pub const SET_LAST_WRITE_TIME: u16 = 12;
 }
 
 pub mod hive_create_child_metadata;
@@ -1330,7 +1334,7 @@ mod tests {
         assert_eq!(opcode::CM_OP_QUERY_LEASED_HIVE_RECORD, 0x2159);
         assert_eq!(opcode::CM_OP_CHECKPOINT_SYSTEM_HIVE, 0x215a);
         assert_eq!(opcode::CM_OP_DEVICE_ACTION, 0x215c);
-        assert_eq!(CM_HIVE_KEY_RECORD_VERSION, 2);
+        assert_eq!(CM_HIVE_KEY_RECORD_VERSION, 3);
         assert_eq!(core::mem::size_of::<CmHiveImportRequest>(), 32);
         assert_eq!(core::mem::size_of::<CmHiveKeyRequest>(), 32);
         assert_eq!(core::mem::size_of::<CmHivePathRequest>(), 16);
