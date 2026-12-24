@@ -491,6 +491,38 @@ fn circular_links_incremental_runtime_add_reappends() {
 }
 
 #[test]
+fn circular_append_rebuilds_the_same_links_with_four_stores_per_list() {
+    use std::collections::BTreeMap;
+
+    fn words(head: u64, nodes: &[u64]) -> BTreeMap<u64, u64> {
+        let (head_links, member_links) = peb::circular_links(head, nodes);
+        core::iter::once((head, head_links))
+            .chain(nodes.iter().copied().zip(member_links))
+            .flat_map(|(address, links)| [(address, links.flink), (address + 8, links.blink)])
+            .collect()
+    }
+
+    let entries: Vec<u64> = (0..512).map(|index| 0x2000 + index * 0xc0).collect();
+    for (node_offset, head_offset) in [(0, 0x10), (0x10, 0x20), (0x20, 0x30)] {
+        for before in [&entries[..0], &entries[..1], &entries[..48], &entries[1..]] {
+            let head = 0x1000 + head_offset;
+            let mut nodes: Vec<u64> = before.iter().map(|entry| entry + node_offset).collect();
+            let mut actual = words(head, &nodes);
+            let previous = nodes.last().copied().unwrap_or(head);
+            let new_node = 0x2_0000 + node_offset;
+            let writes = peb::circular_append_writes(head, previous, new_node);
+            assert_eq!(
+                writes.map(|(address, _)| address),
+                [new_node, new_node + 8, previous, head + 8]
+            );
+            actual.extend(writes);
+            nodes.push(new_node);
+            assert_eq!(actual, words(head, &nodes), "{} prior entries", before.len());
+        }
+    }
+}
+
+#[test]
 fn ldr_entry_fields_are_populated() {
     let mut st = LoaderState::new();
     let mut m = LoadedModule::mock("ntdll.dll", 0xABCD_0000, vec![], vec![]);

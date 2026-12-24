@@ -96,6 +96,29 @@ fn recursive_snap_and_forwarders_retain_one_caller_owned_expansion_context() {
 }
 
 #[test]
+fn runtime_loader_entry_links_only_the_append_before_activation_preparation() {
+    let mut runtime = Calls::default();
+    runtime.visit_block(&function("add_runtime_ldr_module").block);
+    let append = runtime
+        .0
+        .iter()
+        .position(|call| call.0 == "append_runtime_ldr_lists")
+        .expect("a new runtime entry must use bounded append instead of the bulk rewrite");
+    let prepare = runtime
+        .0
+        .iter()
+        .position(|call| call.0 == "ldr_prepare_entry_activation_context")
+        .unwrap();
+    assert!(append < prepare);
+    assert!(runtime.0.iter().all(|call| call.0 != "thread_ldr_lists"));
+    for caller in ["build_peb_ldr", "remove_ldr_module"] {
+        let mut calls = Calls::default();
+        calls.visit_block(&function(caller).block);
+        assert!(calls.0.iter().any(|call| call.0 == "thread_ldr_lists"));
+    }
+}
+
+#[test]
 fn native_acquisition_publication_consumes_weights_before_any_count_store() {
     let source = include_str!("../../nt-ntdll-dll/src/on_target.rs");
     assert!(!source.contains("collect_reference_modules_dfs"));

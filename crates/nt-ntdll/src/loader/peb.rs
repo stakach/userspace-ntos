@@ -223,6 +223,17 @@ pub struct NodeLinks {
     pub blink: u64,
 }
 
+/// The address and value of each word changed by appending a new circular list node.
+/// `previous` is the old tail, or `head` for an empty list.
+pub fn circular_append_writes(head: u64, previous: u64, node: u64) -> [(u64, u64); 4] {
+    [
+        (node, head),
+        (node + 8, previous),
+        (previous, node),
+        (head + 8, node),
+    ]
+}
+
 /// ★ The **pure** circular doubly-linked-list threading primitive — the single source of truth for
 /// how a Windows `LIST_ENTRY` chain is closed. Given the head node's VA and the ordered list of
 /// member-node VAs, it returns the head's `(flink, blink)` plus each member's `(flink, blink)` such
@@ -234,9 +245,8 @@ pub struct NodeLinks {
 ///
 /// This is exactly the closure a hosted binary / debugger walk (`GetModuleFileNameW`,
 /// `LdrGetDllHandle`, the WinDbg `!peb`) relies on: following `flink`s from the head returns every
-/// member and terminates back at the head (never a NULL flink). Both the host-model [`build_ldr`]
-/// AND the on-target `PEB->Ldr` builder thread their lists through THIS function, so the link math
-/// is authored + tested once.
+/// member and terminates back at the head (never a NULL flink). The host-model [`build_ldr`] uses
+/// this function, which also provides the reference ordering for the on-target append.
 pub fn circular_links(head_va: u64, node_vas: &[u64]) -> (NodeLinks, Vec<NodeLinks>) {
     let count = node_vas.len();
     if count == 0 {
