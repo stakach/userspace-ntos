@@ -23,3 +23,18 @@ fn parameters_then_range_then_process() {
     let allocate = position("self.allocate_captured_range(");
     assert!(parameters < range && range < fixed && fixed < allocate);
 }
+
+/// A placeholder is replaced in the same prepared map the rest of the allocation commits.
+#[test]
+fn placeholders_use_the_prepared_region_map() {
+    assert!(SERVICE.contains("PlaceholderUse::split(allocation_type, protection)"));
+    let start = HANDLER.find("unsafe fn allocate_private_virtual_memory(").unwrap();
+    let body = &HANDLER[start..];
+    let body = &body[..body.find("\n    }\n").unwrap()];
+    let at = |needle: &str| body.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+    let snapshot = at("*before = *vm_map;");
+    let replace = at("after.replace_placeholder(");
+    let mark = at("after.mark_placeholder(");
+    let commit = at("prepare_process_commit_charge(");
+    assert!(snapshot < replace && replace < commit && mark < commit);
+}
