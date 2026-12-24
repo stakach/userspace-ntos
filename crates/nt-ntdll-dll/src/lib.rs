@@ -141,6 +141,7 @@ pub mod locale_exports;
 pub mod unicode_normalization;
 
 /// Process-local address waits backed by native thread-alert syscalls.
+pub mod barrier;
 pub mod wait_address;
 
 /// Wine-design thread pool: pools, work and simple callbacks, cleanup groups, instances.
@@ -1437,6 +1438,9 @@ static KEEP_USER_PFN_EXPORTS: unsafe extern "C" fn() = user_pfn::USER_PFN_EXPORT
 
 #[used]
 static KEEP_PERFORMANCE_EXPORTS: unsafe extern "C" fn() = performance::PERFORMANCE_EXPORT_ANCHOR_FN;
+
+#[used]
+static KEEP_BARRIER_EXPORTS: unsafe extern "C" fn() = barrier::barrier_export_anchor;
 
 #[used]
 static KEEP_WAIT_ADDRESS_EXPORTS: unsafe extern "C" fn() = wait_address::WAIT_ADDRESS_EXPORT_ANCHOR_FN;

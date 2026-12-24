@@ -5,6 +5,8 @@
 //! fields, and `impl` blocks auto-attach to the type crate-wide.
 #![allow(clippy::all)]
 use crate::*;
+use nt_address_space::extended_allocation::VmPlacement;
+use nt_address_space::placeholder::PlaceholderUse;
 use crate::provider_local_event::trace as trace_provider_local_event;
 use nt_io_abi::major;
 use nt_io_manager::{LocalFileObject, PendingFileRoute};
@@ -217,6 +219,10 @@ mod disk_file;
 
 #[path = "exec_virtual_memory_copy.rs"]
 mod virtual_memory_copy;
+#[path = "exec_allocate_virtual_memory_ex.rs"]
+mod allocate_virtual_memory_ex;
+#[path = "exec_virtual_memory_information.rs"]
+mod virtual_memory_information;
 #[path = "exec_user_capture.rs"]
 mod user_capture;
 #[path = "exec_virtual_memory_resident.rs"]
@@ -2387,31 +2393,38 @@ fn allocate_vad_between(
     requested_size: u64,
     allocation_type: u32,
     protection: u32,
-    lower_bound: u64,
-    upper_bound: u64,
+    placement: VmPlacement,
 ) -> Result<nt_address_space::VmAllocatePlan, u32> {
     match kind {
-        VmVadKind::Private => map.allocate_between(
+        VmVadKind::Private => map.allocate_placed(
             requested_base,
             requested_size,
             allocation_type,
             protection,
-            lower_bound,
-            upper_bound,
+            placement,
         ),
         VmVadKind::Mapped => map.allocate_mapped_between(
             requested_base,
             requested_size,
             allocation_type,
             protection,
-            lower_bound,
-            upper_bound,
+            placement.lowest,
+            placement.limit,
         ),
     }
 }
 
 /// `MM_HIGHEST_VAD_ADDRESS` for x64 user space.
 const HIGHEST_VAD_ADDRESS: u64 = 0x0000_07ff_fffd_ffff;
+
+/// How a private allocation without a requested address chooses one.
+#[derive(Clone, Copy)]
+pub(crate) enum PrivatePlacement {
+    /// `NtAllocateVirtualMemory`: that many high address bits must be zero.
+    ZeroBits(u64),
+    /// `NtAllocateVirtualMemoryEx`: the caller's address requirements.
+    Within(VmPlacement, PlaceholderUse),
+}
 
 /// `NtAllocateVirtualMemory` bounds on the captured `*BaseAddress` and `*RegionSize`.
 fn check_private_allocate_range(base_in: u64, want: u64) -> Result<(), u32> {
@@ -2425,7 +2438,7 @@ fn check_private_allocate_range(base_in: u64, want: u64) -> Result<(), u32> {
 }
 
 fn check_free_type(free_type: u32) -> Result<(), u32> {
-    if free_type != nt_address_space::MEM_RELEASE && free_type != nt_address_space::MEM_DECOMMIT {
+    if !nt_address_space::valid_free_type(free_type) {
         return Err(nt_address_space::STATUS_INVALID_PARAMETER_4);
     }
     Ok(())
@@ -2453,7 +2466,7 @@ unsafe fn allocate_vad_avoiding_fixed_authorities(
     requested_size: u64,
     allocation_type: u32,
     protection: u32,
-    placement_limit: u64,
+    placement: VmPlacement,
 ) -> Result<nt_address_space::VmAllocatePlan, u32> {
     let auto_placement = requested_base.is_none();
     if !auto_placement {
@@ -2465,8 +2478,7 @@ unsafe fn allocate_vad_avoiding_fixed_authorities(
             requested_size,
             allocation_type,
             protection,
-            0,
-            placement_limit,
+            VmPlacement::below(placement.limit),
         )?;
         if fixed_mapping_authority_range_overlaps(before, target_pi, plan.base, plan.size) {
             return Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES);
@@ -2475,7 +2487,7 @@ unsafe fn allocate_vad_avoiding_fixed_authorities(
     }
 
     const MM_LOWEST_USER_ADDRESS: u64 = 0x1_0000;
-    if placement_limit > SMSS_ALLOC_VA {
+    if placement.limit > SMSS_ALLOC_VA {
         match unsafe {
             allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
                 before,
@@ -2485,8 +2497,7 @@ unsafe fn allocate_vad_avoiding_fixed_authorities(
                 requested_size,
                 allocation_type,
                 protection,
-                SMSS_ALLOC_VA,
-                placement_limit,
+                placement.within(SMSS_ALLOC_VA, placement.limit),
             )
         } {
             Ok(plan) => return Ok(plan),
@@ -2503,8 +2514,7 @@ unsafe fn allocate_vad_avoiding_fixed_authorities(
             requested_size,
             allocation_type,
             protection,
-            MM_LOWEST_USER_ADDRESS,
-            placement_limit.min(SMSS_ALLOC_VA),
+            placement.within(MM_LOWEST_USER_ADDRESS, SMSS_ALLOC_VA),
         )
     }
 }
@@ -2518,12 +2528,11 @@ unsafe fn allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
     requested_size: u64,
     allocation_type: u32,
     protection: u32,
-    mut lower_bound: u64,
-    mut upper_bound: u64,
+    mut placement: VmPlacement,
 ) -> Result<nt_address_space::VmAllocatePlan, u32> {
     const FIXED_AUTHORITY_PLACEMENT_RETRY_LIMIT: usize =
         VM_REGION_CAPACITY + PROCESS_COMMITTED_MAPPING_CAPACITY + 64;
-    if lower_bound >= upper_bound {
+    if placement.lowest >= placement.limit {
         return Err(nt_address_space::STATUS_NO_MEMORY);
     }
     let top_down = allocation_type & nt_address_space::MEM_TOP_DOWN != 0;
@@ -2536,8 +2545,7 @@ unsafe fn allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
             requested_size,
             allocation_type,
             protection,
-            lower_bound,
-            upper_bound,
+            placement,
         )?;
         let Some(overlap) =
             fixed_mapping_authority_first_overlap(before, target_pi, plan.base, plan.size)
@@ -2545,19 +2553,19 @@ unsafe fn allocate_automatic_vad_in_slice_avoiding_fixed_authorities(
             return Ok(plan);
         };
         if top_down {
-            if overlap.base <= lower_bound {
+            if overlap.base <= placement.lowest {
                 return Err(nt_address_space::STATUS_NO_MEMORY);
             }
-            upper_bound = upper_bound.min(overlap.base);
+            placement.limit = placement.limit.min(overlap.base);
         } else {
             let next_lower = align_up_allocation_granularity(overlap.end)
                 .ok_or(nt_address_space::STATUS_NO_MEMORY)?;
-            if next_lower <= lower_bound {
+            if next_lower <= placement.lowest {
                 return Err(nt_address_space::STATUS_NO_MEMORY);
             }
-            lower_bound = next_lower;
+            placement.lowest = next_lower;
         }
-        if lower_bound >= upper_bound {
+        if placement.lowest >= placement.limit {
             return Err(nt_address_space::STATUS_NO_MEMORY);
         }
     }
@@ -18299,7 +18307,6 @@ impl ExecNtHandler {
         args: &[u64],
         memory: SyscallUserMemory,
     ) -> u32 {
-        const PROCESS_VM_OPERATION: u32 = 0x0008;
         let base_ptr = args[1];
         let size_ptr = args[3];
         let zero_bits = args[2];
@@ -18314,49 +18321,59 @@ impl ExecNtHandler {
             Ok(range) => range,
             Err(status) => return status,
         };
-        if let Err(status) = check_private_allocate_range(base_in, want) {
-            return status;
-        }
-        let (target_pid, target_pi) =
-            match self.resolve_process_for_access(args[0], PROCESS_VM_OPERATION) {
-                Ok(target) => target,
-                Err(status) => return status,
-            };
-        if self.process_is_terminating(target_pid) {
-            return nt_process::STATUS_PROCESS_IS_TERMINATING;
-        }
-        let lock_memory_privilege = self.current_token_has_privilege(nt_security::SE_LOCK_MEMORY);
-        let (plan, created_vad) = match self.allocate_private_virtual_memory(
-            target_pid,
-            target_pi,
-            base_in,
-            want,
-            zero_bits,
-            allocation_type,
-            protection,
-            lock_memory_privilege,
-        ) {
-            Ok(allocation) => allocation,
-            Err(status) => return status,
-        };
-        let publication = self.publish_vm_range(
+        self.allocate_captured_range(
+            args[0],
             memory,
             nt_address_space::native_output::VmRangeOutput {
                 base_pointer: base_ptr,
                 size_pointer: size_ptr,
             },
-            plan.base,
-            plan.size,
-            None,
-        );
+            (base_in, want),
+            PrivatePlacement::ZeroBits(zero_bits),
+            allocation_type,
+            protection,
+        )
+        .map_or_else(|status| status, |()| 0)
+    }
+
+    /// The part `NtAllocateVirtualMemory` and `NtAllocateVirtualMemoryEx` share: their captured
+    /// range is allocated in the named process and the result written back.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn allocate_captured_range(
+        &mut self,
+        process_handle: u64,
+        memory: SyscallUserMemory,
+        output: nt_address_space::native_output::VmRangeOutput,
+        (base, size): (u64, u64),
+        placement: PrivatePlacement,
+        allocation_type: u32,
+        protection: u32,
+    ) -> Result<(), u32> {
+        const PROCESS_VM_OPERATION: u32 = 0x0008;
+        check_private_allocate_range(base, size)?;
+        let (target_pid, target_pi) =
+            self.resolve_process_for_access(process_handle, PROCESS_VM_OPERATION)?;
+        if self.process_is_terminating(target_pid) {
+            return Err(nt_process::STATUS_PROCESS_IS_TERMINATING);
+        }
+        let lock_memory_privilege = self.current_token_has_privilege(nt_security::SE_LOCK_MEMORY);
+        let (plan, created_vad) = self.allocate_private_virtual_memory(
+            target_pid,
+            target_pi,
+            base,
+            size,
+            placement,
+            allocation_type,
+            protection,
+            lock_memory_privilege,
+        )?;
+        let publication = self.publish_vm_range(memory, output, plan.base, plan.size, None);
         // NT retains success for a new VAD; existing private VAD operations report a late fault.
         if !created_vad {
-            if let Err(status) = publication {
-                return status;
-            }
+            publication?;
         }
         NTALLOC_SERVICED.fetch_add(1, Ordering::Relaxed);
-        0
+        Ok(())
     }
 
     /// A user-mode caller cannot change the address space of a process that has begun exiting.
@@ -18380,7 +18397,7 @@ impl ExecNtHandler {
         target_pi: usize,
         base_in: u64,
         want: u64,
-        zero_bits: u64,
+        placement: PrivatePlacement,
         allocation_type: u32,
         protection: u32,
         lock_memory_privilege: bool,
@@ -18411,14 +18428,18 @@ impl ExecNtHandler {
         if created_vad && copy_on_write {
             return Err(nt_address_space::STATUS_INVALID_PAGE_PROTECTION);
         }
-        let placement_limit = if base_in == 0 && zero_bits != 0 {
-            let highest = u64::MAX >> zero_bits;
-            if highest > HIGHEST_VAD_ADDRESS {
-                return Err(nt_address_space::STATUS_INVALID_PARAMETER_3);
+        let (placement, placeholder) = match placement {
+            PrivatePlacement::ZeroBits(zero_bits) if base_in == 0 && zero_bits != 0 => {
+                let highest = u64::MAX >> zero_bits;
+                if highest > HIGHEST_VAD_ADDRESS {
+                    return Err(nt_address_space::STATUS_INVALID_PARAMETER_3);
+                }
+                (VmPlacement::below(PRIVATE_VM_LIMIT.min(highest + 1)), PlaceholderUse::None)
             }
-            PRIVATE_VM_LIMIT.min(highest + 1)
-        } else {
-            PRIVATE_VM_LIMIT
+            PrivatePlacement::ZeroBits(_) => {
+                (VmPlacement::below(PRIVATE_VM_LIMIT), PlaceholderUse::None)
+            }
+            PrivatePlacement::Within(placement, placeholder) => (placement, placeholder),
         };
         let procs = &mut *ctx.procs;
         let target = procs[target_pi];
@@ -18432,20 +18453,25 @@ impl ExecNtHandler {
         let before = &mut *core::ptr::addr_of_mut!(VM_MAP_BEFORE);
         let after = &mut *core::ptr::addr_of_mut!(VM_MAP_AFTER);
         *before = *vm_map;
-        let plan = match allocate_vad_avoiding_fixed_authorities(
-            before,
-            after,
-            VmVadKind::Private,
-            target_pi,
-            (base_in != 0).then_some(base_in),
-            want,
-            allocation_type,
-            protection,
-            placement_limit,
-        ) {
-            Ok(plan) => plan,
-            Err(status) => return Err(status),
+        let plan = if placeholder == PlaceholderUse::Replace {
+            *after = *before;
+            after.replace_placeholder(base_in, want, allocation_type, protection)?
+        } else {
+            allocate_vad_avoiding_fixed_authorities(
+                before,
+                after,
+                VmVadKind::Private,
+                target_pi,
+                (base_in != 0).then_some(base_in),
+                want,
+                allocation_type,
+                protection,
+                placement,
+            )?
         };
+        if placeholder == PlaceholderUse::Reserve {
+            after.mark_placeholder(plan.base);
+        }
         if let Err(status) = hosted_thread_memory_access(target_pi as u64, plan.base, plan.size) {
             return Err(status);
         }
@@ -31752,7 +31778,7 @@ impl ExecNtHandler {
         let plan = allocate_vad_avoiding_fixed_authorities(
             before, after, VmVadKind::Mapped, pi, None, rounded,
             nt_address_space::MEM_RESERVE | nt_address_space::MEM_COMMIT,
-            protection, PRIVATE_VM_LIMIT,
+            protection, VmPlacement::below(PRIVATE_VM_LIMIT),
         )?;
         hosted_thread_memory_access(pi as u64, plan.base, plan.size)?;
         if !process_committed_mapping_register(pi as u64,
@@ -31880,7 +31906,7 @@ impl ExecNtHandler {
                 | nt_address_space::MEM_COMMIT
                 | (allocation_type & nt_address_space::MEM_TOP_DOWN),
             view_protection,
-            placement_limit,
+            VmPlacement::below(placement_limit),
         )?;
         let mapped_commit = if matches!(
             view_protection & 0xff,
@@ -41004,6 +41030,13 @@ impl ExecNtHandler {
             NativeService::NtCancelIoFile => unsafe { self.nt_cancel_io_file_service(args) },
             // NtCancelIoFileEx(FileHandle[R10], *IoRequestToCancel[RDX], *IoStatusBlock[R8]).
             NativeService::NtCancelIoFileEx => unsafe { self.nt_cancel_io_file_ex_service(args) },
+            NativeService::NtAllocateVirtualMemoryEx => unsafe {
+                self.nt_allocate_virtual_memory_ex(args)
+            },
+            NativeService::NtSetInformationVirtualMemory => unsafe {
+                self.nt_set_information_virtual_memory(args)
+            },
+            NativeService::NtCancelSynchronousIoFile => unsafe { self.nt_cancel_synchronous_io_file(args) },
             NativeService::NtNotifyChangeKey => unsafe { self.nt_notify_change_key_service(args) },
             NativeService::NtNotifyChangeMultipleKeys => unsafe {
                 self.nt_notify_change_multiple_keys_service(args)

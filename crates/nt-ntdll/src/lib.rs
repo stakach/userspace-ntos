@@ -62,6 +62,7 @@ pub mod crt_integer;
 pub mod crt_memory;
 pub mod crt_path_case;
 pub mod crt_printf;
+pub mod crt_scan;
 pub mod crt_secure_string;
 pub mod crt_sort;
 pub mod crypto;

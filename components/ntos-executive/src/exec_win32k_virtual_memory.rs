@@ -27,7 +27,7 @@ impl ExecNtHandler {
             target_pi,
             base,
             size,
-            0,
+            PrivatePlacement::ZeroBits(0),
             allocation_type,
             protection,
             true,

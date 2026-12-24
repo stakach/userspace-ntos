@@ -31,7 +31,6 @@ unsupported_export!(source_stub_008, "NtdllDialogWndProc_W");
 unsupported_export!(source_stub_009, "RtlAddCompoundAce");
 unsupported_export!(source_stub_010, "RtlAllocateMemoryBlockLookaside");
 unsupported_export!(source_stub_011, "RtlAllocateMemoryZone");
-unsupported_export!(source_stub_012, "RtlBarrier");
 unsupported_export!(source_stub_013, "RtlBarrierForDelete");
 unsupported_export!(source_stub_014, "RtlCleanUpTEBLangLists");
 unsupported_export!(source_stub_015, "RtlCloneUserProcess");
@@ -46,7 +45,6 @@ unsupported_export!(source_stub_023, "RtlCreateMemoryBlockLookaside");
 unsupported_export!(source_stub_024, "RtlCreateMemoryZone");
 unsupported_export!(source_stub_025, "RtlDeCommitDebugInfo");
 unsupported_export!(source_stub_026, "RtlDebugPrintTimes");
-unsupported_export!(source_stub_027, "RtlDeleteBarrier");
 unsupported_export!(source_stub_028, "RtlDeregisterSecureMemoryCacheCallback");
 unsupported_export!(source_stub_029, "RtlDestroyMemoryBlockLookaside");
 unsupported_export!(source_stub_030, "RtlDestroyMemoryZone");
@@ -64,7 +62,6 @@ unsupported_export!(source_stub_038, "RtlGetThreadLangIdByIndex");
 unsupported_export!(source_stub_039, "RtlGetUILanguageInfo");
 unsupported_export!(source_stub_040, "RtlHeapTrkInitialize");
 unsupported_export!(source_stub_041, "RtlImpersonateSelfEx");
-unsupported_export!(source_stub_042, "RtlInitBarrier");
 unsupported_export!(source_stub_043, "RtlInitializeAtomPackage");
 unsupported_export!(source_stub_044, "RtlIoDecodeMemIoResource");
 unsupported_export!(source_stub_045, "RtlIoEncodeMemIoResource");
@@ -129,7 +126,6 @@ unsupported_export!(source_stub_103, "TpDbgDumpHeapUsage");
 unsupported_export!(source_stub_104, "TpDbgSetLogRoutine");
 unsupported_export!(source_stub_105, "WinSqmAddToStreamEx");
 unsupported_export!(source_stub_106, "WinSqmSetDWORD");
-unsupported_export!(source_stub_107, "_vswprintf");
 
 #[used]
 pub static SOURCE_STUB_EXPORT_ANCHOR_FN: unsafe extern "C" fn() = source_stub_export_anchor;
@@ -152,7 +148,6 @@ pub unsafe extern "C" fn source_stub_export_anchor() {
         source_stub_009 as *const () as usize,
         source_stub_010 as *const () as usize,
         source_stub_011 as *const () as usize,
-        source_stub_012 as *const () as usize,
         source_stub_013 as *const () as usize,
         source_stub_014 as *const () as usize,
         source_stub_015 as *const () as usize,
@@ -167,7 +162,6 @@ pub unsafe extern "C" fn source_stub_export_anchor() {
         source_stub_024 as *const () as usize,
         source_stub_025 as *const () as usize,
         source_stub_026 as *const () as usize,
-        source_stub_027 as *const () as usize,
         source_stub_028 as *const () as usize,
         source_stub_029 as *const () as usize,
         source_stub_030 as *const () as usize,
@@ -182,7 +176,6 @@ pub unsafe extern "C" fn source_stub_export_anchor() {
         source_stub_039 as *const () as usize,
         source_stub_040 as *const () as usize,
         source_stub_041 as *const () as usize,
-        source_stub_042 as *const () as usize,
         source_stub_043 as *const () as usize,
         source_stub_044 as *const () as usize,
         source_stub_045 as *const () as usize,
@@ -247,6 +240,5 @@ pub unsafe extern "C" fn source_stub_export_anchor() {
         source_stub_104 as *const () as usize,
         source_stub_105 as *const () as usize,
         source_stub_106 as *const () as usize,
-        source_stub_107 as *const () as usize,
     ]);
 }
