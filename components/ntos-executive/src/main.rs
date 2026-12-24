@@ -985,6 +985,8 @@ pub const SSN_NT_EXTEND_SECTION: u64 =
     nt_syscall_abi::LIBERNT_FULL_EXPORT_SSN_BASE as u64 + 63;
 pub const SSN_NT_FLUSH_BUFFERS_FILE: u64 = 81;
 pub const SSN_NT_FLUSH_BUFFERS_FILE_EX: u64 = 0x440;
+pub const SSN_NT_FLUSH_PROCESS_WRITE_BUFFERS: u64 = 0x442;
+pub const SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32: u64 = 0x4ae;
 /// ReactOS x64 `ntoskrnl/sysfuncs.lst` service number.
 pub const SSN_NT_CREATE_PAGING_FILE: u64 = 47;
 pub const SSN_NT_LOCK_VM: u64 = 108;
@@ -27874,6 +27876,8 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtCreateSectionEx, 0x42e),
             (NativeService::NtMapViewOfSectionEx, 0x451),
             (NativeService::NtFlushBuffersFileEx, SSN_NT_FLUSH_BUFFERS_FILE_EX as u32),
+            (NativeService::NtFlushProcessWriteBuffers, SSN_NT_FLUSH_PROCESS_WRITE_BUFFERS as u32),
+            (NativeService::NtWaitForMultipleObjects32, SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32 as u32),
             (NativeService::NtUnmapViewOfSectionEx, 0x4a9),
             // Workstream A batch 10 (group C): csrss spawn (table-dispatched-with-post-action).
             (NativeService::NtCreateProcess, SSN_NT_CREATE_PROCESS as u32),
