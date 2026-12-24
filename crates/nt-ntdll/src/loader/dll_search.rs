@@ -8,7 +8,7 @@
 //! `\SystemRoot` object names the loader has always opened, so a system DLL resolves to the same
 //! file whichever spelling of its directory a caller's path used.
 
-use alloc::vec::Vec;
+use alloc::{sync::Arc, vec::Vec};
 
 use crate::rtl::full_path::full_path_name;
 use crate::rtl::path::{determine_dos_path_name_type, dos_path_name_to_nt_path_name, DosPathType};
@@ -325,10 +325,10 @@ impl SearchDirectory {
     }
 }
 
-/// The ordered directories a load searches.
+/// The ordered directories a load searches. Nested loads can retain the same immutable plan.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SearchPlan {
-    directories: Vec<SearchDirectory>,
+    directories: Arc<[SearchDirectory]>,
 }
 
 impl SearchPlan {
@@ -344,7 +344,7 @@ impl SearchPlan {
             ),
             (system_directory(system_root, b""), b"\\SystemRoot\\"),
         ];
-        let mut plan = Self::default();
+        let mut directories: Vec<SearchDirectory> = Vec::new();
         for entry in path
             .split(|&unit| unit == SEPARATOR)
             .filter(|entry| !entry.is_empty())
@@ -376,25 +376,26 @@ impl SearchPlan {
                     SearchDirectory { nt, dos }
                 }
             };
-            if !plan
-                .directories
+            if !directories
                 .iter()
                 .any(|known| eq_ignore_ascii_case(&known.nt, &directory.nt))
             {
-                plan.directories.push(directory);
+                directories.push(directory);
             }
         }
-        plan
+        Self {
+            directories: directories.into(),
+        }
     }
 
     /// System32 alone: where a name redirected to a System32 image (an API-set host or a
     /// side-by-side System32 redirection) is opened, whatever the load's search path.
     pub fn system32() -> Self {
         Self {
-            directories: alloc::vec![SearchDirectory {
+            directories: Arc::from([SearchDirectory {
                 nt: SYSTEM32_NT.iter().map(|&byte| u16::from(byte)).collect(),
                 dos: Vec::new(),
-            }],
+            }]),
         }
     }
 
@@ -492,6 +493,40 @@ mod tests {
             found.dos_path.map(|path| text(&path)).as_deref(),
             Some("C:\\plugins\\codec.dll")
         );
+    }
+
+    #[test]
+    fn a_retained_search_plan_shares_its_directories_and_keeps_its_own_order() {
+        let process = Process::new("C:\\apps\\tool.exe");
+        let disk = files(&[
+            "\\??\\C:\\plugins\\codec.dll",
+            "\\??\\C:\\nested\\codec.dll",
+        ]);
+        let enclosing = process.plan(&units("C:\\plugins;C:\\Windows\\system32"));
+        let retained = enclosing.clone();
+        let nested = process.plan(&units("C:\\nested;C:\\plugins"));
+        assert_eq!(
+            resolve("codec.dll", &nested, &disk).as_deref(),
+            Some("\\??\\C:\\nested\\codec.dll")
+        );
+        assert!(
+            core::ptr::eq(enclosing.directories(), retained.directories()),
+            "cloning the immutable load plan must share its directory storage"
+        );
+        let first = &enclosing.directories()[0];
+        let retained_first = &retained.directories()[0];
+        assert!(core::ptr::eq(first.nt_prefix(), retained_first.nt_prefix()));
+        assert!(core::ptr::eq(
+            first.dos_prefix().unwrap(),
+            retained_first.dos_prefix().unwrap()
+        ));
+        drop(enclosing);
+        assert_eq!(
+            resolve("codec.dll", &retained, &disk).as_deref(),
+            Some("\\??\\C:\\plugins\\codec.dll")
+        );
+        assert_eq!(retained.directories().len(), 2);
+        assert!(retained.directories()[1].dos_prefix().is_none());
     }
 
     #[test]
