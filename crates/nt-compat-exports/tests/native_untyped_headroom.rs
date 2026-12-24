@@ -1,0 +1,92 @@
+//! #984: memory pressure is judged by the kernel's Untyped watermark, and a refused provider map
+//! can always be undone.
+
+const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
+const FRAMES: &str = include_str!("../../../components/ntos-executive/src/frame_acquisition.rs");
+const SECTIONS: &str =
+    include_str!("../../../components/ntos-executive/src/provider_mm_section_objects.rs");
+const PREFETCH: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
+
+fn function<'a>(source: &'a str, declaration: &str) -> &'a str {
+    let body = &source[source.find(declaration).unwrap_or_else(|| panic!("{declaration}"))..];
+    &body[..body.find("\n}\n").unwrap()]
+}
+
+/// The contiguous-memory broker retypes through the second wrapper.
+#[test]
+fn every_boot_untyped_retype_moves_the_mark() {
+    assert!(function(MAIN, "fn note_retype_success(").contains("advance_untyped_mark("));
+    assert!(function(MAIN, "unsafe fn untyped_retype_from_r(").contains("advance_untyped_mark("));
+    assert!(function(MAIN, "fn root_untyped_free_bytes(").contains("UT_WATERMARK_BYTES"));
+}
+
+#[test]
+fn no_limit_is_judged_by_live_objects() {
+    for (source, declaration) in
+        [(MAIN, "fn vm_pool_headroom_spec("), (PREFETCH, "fn sec_image_forward_policy(")]
+    {
+        assert!(!function(source, declaration).contains("UT_RETYPE_LIVE_BYTES"), "{declaration}");
+    }
+}
+
+/// Page tables and other kernel objects cannot be made from recycled pages.
+#[test]
+fn pages_leave_untyped_memory_for_kernel_objects() {
+    let retype = FRAMES.find("fn retype_frame(").unwrap();
+    let body = &FRAMES[retype..FRAMES[retype..].find("\n    }\n").unwrap() + retype];
+    let reserve = body.find("low_memory::pages_may_use_untyped()").unwrap();
+    assert!(reserve < body.find("untyped_retype_r(").unwrap());
+}
+
+/// An error label means the kernel did nothing, so the mapping is not uncertain.
+#[test]
+fn a_refused_provider_mapping_is_not_uncertain() {
+    for declaration in ["unsafe fn map_prepared_tables(", "unsafe fn map_prepared_frame("] {
+        let body = function(SECTIONS, declaration);
+        assert_eq!(body.matches("!= 0").count(), body.matches("return refused(").count() + usize::from(body.contains(".slot != 0")),
+            "{declaration}");
+    }
+    assert!(function(SECTIONS, "unsafe fn refused(").contains("uncertain = false"));
+}
+
+/// Pages leave working sets, and written pages give up their frames, at the pager's own turn.
+#[test]
+fn the_pager_makes_memory_available() {
+    const PAGER: &str = include_str!("../../../components/ntos-executive/src/pagefile_work.rs");
+    const LOW: &str = include_str!("../../../components/ntos-executive/src/low_memory.rs");
+    let turn = function(PAGER, "pub(crate) unsafe fn redrive(");
+    let balance = turn.find("low_memory::balance(handler)").unwrap();
+    assert!(balance < turn.find("write_pages(handler)").unwrap(), "trimmed pages are written");
+    let balance = function(LOW, "pub(crate) unsafe fn balance(");
+    assert!(balance.contains("reuse_standby()") && balance.contains("trim(handler)"));
+}
+
+/// Only the demand window's aliases are reached through the frame record. Paging out any other
+/// aliased page would unmap an address the executive reads directly.
+#[test]
+fn pages_the_executive_maps_for_good_stay_resident() {
+    const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
+    const HANDLER: &str = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    let pages = function(MAIN, "unsafe fn process_working_set_resident_pages(");
+    assert!(pages.contains("record.alias == 0 || demand_aliases.contains(&record.alias)"));
+    let trim = function(HANDLER, "pub(crate) unsafe fn trim_process_working_set(");
+    assert!(trim.contains("record.owns_frame"), "a shared page gives no memory back");
+}
+
+/// A thread's bootstrap stack grows outside any reservation, and its pages can be trimmed. Such a
+/// page is found by the contents kept for it, which let it come back but never be made afresh.
+#[test]
+fn a_trimmed_page_without_a_reservation_comes_back() {
+    const RESIDENCY: &str =
+        include_str!("../../../components/ntos-executive/src/exec_private_residency.rs");
+    let lookup = function(RESIDENCY, "unsafe fn retained_private_information(");
+    assert!(lookup.contains("PROCESS_PAGEFILE)).contains("));
+    assert!(lookup.contains("MEM_PRIVATE"), "image and section pages have their own restore");
+    for service in [
+        "pub(crate) unsafe fn service_committed_private_page_residency(",
+        "unsafe fn private_page_residency(",
+    ] {
+        let body = function(RESIDENCY, service).split("\n    }\n").next().unwrap();
+        assert!(body.contains("self.retained_private_information("), "{service}");
+    }
+}

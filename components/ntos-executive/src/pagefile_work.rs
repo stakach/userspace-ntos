@@ -51,6 +51,8 @@ enum Owner {
     /// A service that parked its caller itself and stays where it is until then.
     VmLock { token: u64 },
     VmCopy { token: u64 },
+    /// win32k repeats its access until the page is there or its failure is reported.
+    Provider,
 }
 
 struct Waiter {
@@ -65,7 +67,7 @@ impl Waiter {
     fn caller(&self) -> Option<&ParkedCaller> {
         match &self.owner {
             Owner::Caller(caller, _) => Some(caller),
-            Owner::VmLock { .. } | Owner::VmCopy { .. } => None,
+            Owner::VmLock { .. } | Owner::VmCopy { .. } | Owner::Provider => None,
         }
     }
 
@@ -74,9 +76,15 @@ impl Waiter {
     }
 }
 
-/// A thread that is about to repeat a fault whose page could not be read.
+/// Who repeats a fault whose page could not be read.
+enum Faulter {
+    Thread(ProviderLogicalCaller),
+    /// win32k, using a page of this client.
+    Provider { pi: usize, process: ProcessIdentity },
+}
+
 struct FailedFault {
-    caller: ProviderLogicalCaller,
+    faulter: Faulter,
     page: u64,
     status: u32,
 }
@@ -206,7 +214,7 @@ pub(crate) fn next_deadline() -> Option<u64> {
             || (&*core::ptr::addr_of!(WAITERS)).iter().any(Option::is_some)
             || (&*core::ptr::addr_of!(GROWTH)).is_some()
             || (!(&*core::ptr::addr_of!(FILES)).is_empty()
-                && MODIFIED.load(Ordering::Acquire))
+                && (MODIFIED.load(Ordering::Acquire) || crate::low_memory::is_low()))
     };
     (ACTIVE.load(Ordering::Acquire) || outstanding).then(|| {
         if COMPLETED.load(Ordering::Acquire) {
@@ -355,7 +363,11 @@ pub(crate) unsafe fn submit_fault(
     let tid = handler.current_tid;
     if let Some(index) = failed
         .iter()
-        .position(|row| row.caller.thread().thread_id() as u64 == tid && row.page == page)
+        .position(|row| {
+            row.page == page
+                && matches!(&row.faulter, Faulter::Thread(caller)
+                    if caller.thread().thread_id() as u64 == tid)
+        })
     {
         return Err(failed.swap_remove(index).status);
     }
@@ -363,6 +375,45 @@ pub(crate) unsafe fn submit_fault(
         return Ok(false);
     }
     park(handler, pi, page, Purpose::Fault).map(|()| true)
+}
+
+/// win32k touched `page` of its client. `None` when the page is not away; otherwise the page is
+/// being read, or the error is the failure that kept it away.
+pub(crate) unsafe fn provider_fault(
+    client: u64,
+    generation: u64,
+    page: u64,
+) -> Option<Result<(), u32>> {
+    let pi = usize::try_from(client).ok()?;
+    let failed = &mut *core::ptr::addr_of_mut!(FAILED);
+    let reported = |row: &FailedFault| {
+        row.page == page && matches!(row.faulter, Faulter::Provider { pi: owner, .. } if owner == pi)
+    };
+    let failure = failed.iter().position(reported).map(|index| failed.swap_remove(index).status);
+    if !is_away(pi, page) {
+        return None;
+    }
+    if let Some(status) = failure {
+        return Some(Err(status));
+    }
+    let pointer = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
+    if pointer.is_null() || (*pointer).hosted_process_generation(pi) != Some(generation) {
+        return Some(Err(INVALID));
+    }
+    Some(submit_for_provider(&*pointer, pi, page))
+}
+
+unsafe fn submit_for_provider(handler: &ExecNtHandler, pi: usize, page: u64) -> Result<(), u32> {
+    let _durable = allocator::enter_durable();
+    let process = page_process(handler, pi, page)?;
+    let waiting = (&*core::ptr::addr_of!(WAITERS)).iter().flatten().any(|waiter| {
+        matches!(waiter.owner, Owner::Provider) && waiter.process == process && waiter.page == page
+    });
+    if !waiting {
+        reserve(core::ptr::addr_of_mut!(WAITERS))?;
+        enqueue(Owner::Provider, pi, process, page);
+    }
+    Ok(())
 }
 
 /// Park a call whose capture needed a page that is away, and repeat it once the page is back.
@@ -396,22 +447,8 @@ fn page_buffer() -> Result<Vec<u8>, u32> {
     Ok(bytes)
 }
 
-/// Run `transfer` on a mapping of the frame.
-unsafe fn with_frame(
-    handler: &ExecNtHandler,
-    frame: u64,
-    transfer: impl FnOnce(*mut u8),
-) -> Result<(), u32> {
-    let scratch = handler.loop_ctx.map(|ctx| ctx.scratch_base).ok_or(INVALID)?;
-    let (status, copied) = section_scratch::with_section_frame(frame, scratch, |address| {
-        transfer(address as *mut u8);
-        (0, PAGE)
-    });
-    match (status, copied) {
-        (0, PAGE) => Ok(()),
-        (0, _) => Err(STATUS_IO_DEVICE_ERROR),
-        (status, _) => Err(status),
-    }
+fn scratch_base(handler: &ExecNtHandler) -> Result<u64, u32> {
+    handler.loop_ctx.map(|ctx| ctx.scratch_base).ok_or(INVALID)
 }
 
 /// Store a begun transfer. Room for its row was reserved before the page was taken.
@@ -471,6 +508,22 @@ pub(crate) unsafe fn total_pages() -> u64 {
     store().files().usage().map(|usage| u64::from(usage.size)).sum()
 }
 
+/// Whether another page can go to a paging file, now or after a file has grown.
+pub(crate) unsafe fn has_room() -> bool {
+    let files = store().files();
+    files.free_pages() != 0 || files.growth().is_some()
+}
+
+/// Whether pages are on their way to a paging file.
+pub(crate) unsafe fn is_writing() -> bool {
+    writes_in_progress() != 0 || store().modified_pages() != 0
+}
+
+/// Return the frame of the oldest written page to the free frames.
+pub(crate) unsafe fn reuse_standby() -> Result<bool, u32> {
+    store().reuse_standby_with(|frame| release_frame(frame))
+}
+
 unsafe fn writes_in_progress() -> usize {
     (&*core::ptr::addr_of!(TRANSFERS)).iter().flatten()
         .filter(|transfer| !matches!(transfer.request.transfer, PagingTransfer::Read))
@@ -480,14 +533,17 @@ unsafe fn writes_in_progress() -> usize {
 /// Start writing the oldest page. False when there is nothing to write or nowhere to put it.
 unsafe fn start_write(handler: &ExecNtHandler) -> Result<bool, u32> {
     reserve(core::ptr::addr_of_mut!(TRANSFERS))?;
+    let scratch = scratch_base(handler)?;
     let mut bytes = page_buffer()?;
     let Some(page) = store().begin_write()? else {
         return Ok(false);
     };
-    let copied = with_frame(handler, page.frame(), |address| {
-        core::ptr::copy_nonoverlapping(address, bytes.as_mut_ptr(), PAGE)
-    });
-    if let Err(status) = copied {
+    let copy = |frame: &[u8; PAGE]| {
+        bytes.copy_from_slice(frame);
+        (0, PAGE)
+    };
+    let (status, _) = section_scratch::read_section_frame(page.frame(), scratch, copy);
+    if status != 0 {
         store().finish_write(page, false)?;
         return Err(status);
     }
@@ -531,7 +587,7 @@ unsafe fn write_pages(handler: &ExecNtHandler) {
 
 /// Read one page back into a frame of its own.
 unsafe fn start_read(handler: &ExecNtHandler, waiter: &Waiter) -> Result<(), u32> {
-    let scratch = handler.loop_ctx.map(|ctx| ctx.scratch_base).ok_or(INVALID)?;
+    let scratch = scratch_base(handler)?;
     reserve(core::ptr::addr_of_mut!(TRANSFERS))?;
     let bytes = page_buffer()?;
     let lifetime = MemoryLifetime::Process(waiter.process);
@@ -590,8 +646,8 @@ fn note_transfer(is_read: bool) {
 unsafe fn fill_frame(handler: &ExecNtHandler, transfer: &mut Transfer) -> Result<(), u32> {
     store().apply_paged_writes(transfer.page, transfer.row.bytes_mut())?;
     let bytes = transfer.row.bytes_mut();
-    with_frame(handler, transfer.page.frame(), |address| {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), address, PAGE)
+    section_scratch::write_section_frame(transfer.page.frame(), scratch_base(handler)?, |frame| {
+        frame.copy_from_slice(bytes)
     })
 }
 
@@ -691,7 +747,7 @@ unsafe fn answer(caller: &mut ParkedCaller, purpose: &Purpose, page: u64, result
         (Purpose::Fault, Ok(())) => Answer::Fault,
         (Purpose::Fault, Err(status)) => {
             // The thread faults again and gets the in-page error there.
-            failed.push(FailedFault { caller: caller.caller(), page, status });
+            failed.push(FailedFault { faulter: Faulter::Thread(caller.caller()), page, status });
             Answer::Fault
         }
         (Purpose::Retry { retry, .. }, Ok(())) => Answer::Reissue(*retry),
@@ -731,6 +787,19 @@ unsafe fn advance_waiter(handler: &mut ExecNtHandler, waiter: &mut Waiter) -> bo
                 true
             })
         }
+        Owner::Provider => match result {
+            None => false,
+            Some(Err(status)) if !gone => {
+                let failed = &mut *core::ptr::addr_of_mut!(FAILED);
+                let faulter = Faulter::Provider { pi: waiter.pi, process: waiter.process };
+                let room = failed.try_reserve(1).is_ok();
+                if room {
+                    failed.push(FailedFault { faulter, page: waiter.page, status });
+                }
+                room
+            }
+            Some(_) => true,
+        },
     }
 }
 
@@ -767,10 +836,16 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     COMPLETED.store(false, Ordering::Release);
     let _durable = allocator::enter_durable();
     (&mut *core::ptr::addr_of_mut!(FAILED))
-        .retain(|row| handler.validate_provider_logical_caller(row.caller));
+        .retain(|row| match row.faulter {
+            Faulter::Thread(caller) => handler.validate_provider_logical_caller(caller),
+            Faulter::Provider { pi, process } => {
+                handler.capture_process_identity(pi) == Some(process)
+            }
+        });
     // A waiter starts its read, and a read that completes inline is answered in the same turn.
     drive_waiters(handler);
     drive_growth();
+    crate::low_memory::balance(handler);
     write_pages(handler);
     drive_transfers(handler);
     drive_waiters(handler);
