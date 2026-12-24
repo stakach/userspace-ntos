@@ -274,6 +274,7 @@ mod shared_ingress_selftest;
 mod bootstrap_receive;
 pub(crate) use selftests::*;
 mod img_spawn;
+mod image_page_frame;
 mod temporary_frame_alias;
 pub(crate) use img_spawn::*;
 mod win32k_glue;
@@ -985,6 +986,8 @@ pub const SSN_NT_EXTEND_SECTION: u64 =
     nt_syscall_abi::LIBERNT_FULL_EXPORT_SSN_BASE as u64 + 63;
 pub const SSN_NT_FLUSH_BUFFERS_FILE: u64 = 81;
 pub const SSN_NT_FLUSH_BUFFERS_FILE_EX: u64 = 0x440;
+pub const SSN_NT_FLUSH_PROCESS_WRITE_BUFFERS: u64 = 0x442;
+pub const SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32: u64 = 0x4ae;
 /// ReactOS x64 `ntoskrnl/sysfuncs.lst` service number.
 pub const SSN_NT_CREATE_PAGING_FILE: u64 = 47;
 pub const SSN_NT_LOCK_VM: u64 = 108;
@@ -1432,11 +1435,9 @@ pub const WIN32KBUF_FRAMES: u64 = 544; // 0x220 — covers the released raw file
 /// copy (badge 0); csrss's is minted at this badge so the single service loop can tell them apart.
 pub const CSRSS_BADGE: u64 = 2;
 // ★ BATCH 22 demand-fault scratch layout. The old scheme packed the early processes' scratch into the
-// single 8-PT span 0x1100..0x1200 with ~512-page inter-process spacing — too tight now that the
-// BATCH bulk-fill lets a process (lsass) page in its full LSA-init DLL tree (thousands of pages;
-// each fill takes a UNIQUE monotonic scratch slot). Each process now gets its OWN 64 MiB window
-// (0x400_0000 = 16384 pages, well above FAULT_CAP). Their page tables are mapped per-window at
-// spawn (see `map_demand_scratch_pts`).
+// single 8-PT span 0x1100..0x1200 with ~512-page inter-process spacing. Each process now gets its
+// OWN 64 MiB window. Their page tables are mapped per-window at spawn (see
+// `map_demand_scratch_pts`).
 pub const DEMAND_SCRATCH_WINDOW: u64 = nt_executive_layout::DEMAND_SCRATCH_WINDOW; // 64 MiB per process
 // The static-process windows sit in their own band above the worker mirrors.
 // `ensure_executive_paging` builds every missing paging level when a window is first mapped.
@@ -7887,43 +7888,6 @@ static WL_WORKER_FAULTS: AtomicU64 = AtomicU64::new(0);
 /// NtQueryInformationThread(ThreadBasicInformation) — proves the NULL-deref is gone.
 static WL_LISTENER_TEB_QUERIED: AtomicU64 = AtomicU64::new(0);
 
-static PFILLED_ALLOCATION_FAILURES: AtomicU64 = AtomicU64::new(0);
-
-/// Per-hosted-process demand-fill bookkeeping (page VA per fault index), one row per admitted
-/// hosted process. Kept off the bounded rootserver stack, but no longer as a fixed BSS matrix:
-/// `service_sec_image` sizes this vector for the runtime process-index window.
-static mut PFILLED: alloc::vec::Vec<[u64; 512]> = alloc::vec::Vec::new();
-
-unsafe fn reset_pfilled_work(slots: usize) -> Option<&'static mut [[u64; 512]]> {
-    let pfilled = &mut *core::ptr::addr_of_mut!(PFILLED);
-    pfilled.clear();
-    if pfilled.try_reserve(slots).is_err() {
-        PFILLED_ALLOCATION_FAILURES.fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
-    while pfilled.len() < slots {
-        pfilled.push([0u64; 512]);
-    }
-    Some(pfilled.as_mut_slice())
-}
-
-fn pfilled_work_stats() -> (usize, usize, u64) {
-    unsafe {
-        let pfilled = &*core::ptr::addr_of!(PFILLED);
-        (
-            pfilled.len(),
-            pfilled.capacity(),
-            PFILLED_ALLOCATION_FAILURES.load(Ordering::Relaxed),
-        )
-    }
-}
-/// SERVICE 10 stack relief: the per-iteration `filled_pages` working buffer is copied to/from the
-/// current process's `PFILLED` row around each dispatch, but the loop itself only needs one active
-/// row at a time. Keeping this buffer out of the rootserver stack avoids the historical stack-guard
-/// overflow on the deep FAT walk path while the persistent per-process rows now live in a growable
-/// heap-backed slice.
-static mut FILLED_WORK: [u64; 512] = [0u64; 512];
-
 /// Persistent read-only FAT FILE_OBJECT state. Read-only file data stays on the boot FAT volume,
 /// but synchronous `NtReadFile(NULL ByteOffset)`, `FilePositionInformation`, and duplicated handles
 /// still need a shared FILE_OBJECT current byte offset.
@@ -9605,13 +9569,15 @@ unsafe fn process_working_set_clear_metadata(pi: usize) {
 
 mod client_prefetch;
 use client_prefetch::*;
+/// The self-tests map pages at fixed places in the low part of the first process's window.
+const SELF_TEST_SCRATCH_PAGES: u64 = 4096;
 // Fixed tail slots 1..=8 cover image admission, frame zeroing, section page-in/writeback,
 // section fixtures, and source/destination COW copies. Prepared native I/O additionally needs
 // up to 17 intersected pages plus an old-EOF tail for the current 64 KiB transfer bound.
 const EXECUTIVE_SCRATCH_LAYOUT: nt_address_space::scratch::ScratchWindowLayout =
     match nt_address_space::scratch::ScratchWindowLayout::with_prepared(
         DEMAND_SCRATCH_WINDOW,
-        service_sec_image::SEC_IMAGE_FAULT_CAP as u64,
+        SELF_TEST_SCRATCH_PAGES,
         8,
         (exec_handler::LOCAL_FILE_TRANSFER_CAP as u64).div_ceil(0x1000) + 2,
     ) {
@@ -10063,19 +10029,12 @@ pub(crate) fn print_pool_census(tag: &[u8]) {
     print_u64(dll_pe_store.allocation_failures);
     let (proc_scratch_len, proc_scratch_cap, proc_scratch_fails) =
         service_sec_image::service_procs_work_stats();
-    let (pfilled_len, pfilled_cap, pfilled_fails) = pfilled_work_stats();
     print_str(b" proc-scratch=");
     print_u64(proc_scratch_len as u64);
     print_str(b"/");
     print_u64(proc_scratch_cap as u64);
     print_str(b"/");
     print_u64(proc_scratch_fails);
-    print_str(b":");
-    print_u64(pfilled_len as u64);
-    print_str(b"/");
-    print_u64(pfilled_cap as u64);
-    print_str(b"/");
-    print_u64(pfilled_fails);
     let (tp_trace_len, tp_trace_cap, tp_trace_fails, tp_trace_misses) =
         tp_worker_slot_event_trace_row_stats();
     print_str(b" tp-worker-event-rows=");
@@ -14528,17 +14487,11 @@ unsafe fn map_boot_proof_alias(frame: u64) -> (u64, u64) {
     (0, SEL4_DELETE_FIRST)
 }
 
-/// Map the page tables backing one hosted process's 64 MiB demand-fault scratch window
-/// (`*_SCRATCH_BASE`) in the executive's own VSpace. Each demand fill takes a UNIQUE monotonic
-/// scratch slot within this window (`scratch_base + faults*0x1000`), so it must cover FAULT_CAP
-/// pages; 32 PTs cover the full window. Initial System's window is mapped before boot drivers;
-/// later process windows are mapped when those processes spawn.
+/// Map the page tables backing one hosted process's 64 MiB scratch window (`*_SCRATCH_BASE`) in the
+/// executive's own VSpace. Initial System's window is mapped before boot drivers; later process
+/// windows are mapped when those processes spawn.
 pub(crate) unsafe fn map_demand_scratch_pts(base: u64) {
-    // 32 PTs × 2 MiB = the FULL 64 MiB DEMAND_SCRATCH_WINDOW (16384 scratch slots). Raised from 16
-    // (32 MiB / 8192 slots) for (A) EAGER IMAGE-MAP: an eager whole-image fill front-loads every
-    // per-process page of a process's DLL tree into scratch in one pass, so a service (lsass loads
-    // ~57 DLLs) can need well over 8192 slots. Backing the full window keeps the fresh-fill's unique
-    // monotonic scratch slot (`scratch_base + faults*0x1000`) inside mapped PTs. Cheap (16 extra PTs).
+    // 32 PTs × 2 MiB = the full window.
     for k in 0..32u64 {
         assert!(ensure_executive_paging(base + k * 0x20_0000));
     }
@@ -24846,7 +24799,6 @@ struct LiveProcessPaging {
     pid: u32,
     pml4: u64,
     generation: u64,
-    filled_pages: *mut [u64; 512],
     faults: *mut u64,
 }
 
@@ -24865,7 +24817,6 @@ struct ExecLoopCtx {
     /// Every hosted process's trusted mechanism state. Cross-process VM services select the target
     /// PML4/scratch through the access-checked target pid rather than the caller's active context.
     procs: *mut [ProcExec],
-    pfilled: *mut [[u64; 512]],
     /// The DLL registry (csrsrv/basesrv/winsrv + the Win32 client stack): name→index resolution,
     /// per-DLL file/section-handle tracking, and image-info synthesis for the file/section fakes.
     reg: *mut nt_dll_registry::Registry,
@@ -24882,7 +24833,6 @@ struct ExecLoopCtx {
     /// static leaf metadata at spawn time.
     exe_image_catalog: *mut nt_exe_image::OwnedHostedImageCatalog<HOSTED_PROCESS_IMAGE_CAP>,
     /// The active process's demand-fill bookkeeping, shared by faults and checked native copies.
-    filled_pages: *mut [u64; 512],
     faults: *mut u64,
     /// The faulting image's persistent executive scratch base (smss's), and the two images
     /// NtQueryDefaultLocale may demand-fill from (the main image at `img_base` up to
@@ -24927,17 +24877,14 @@ impl ExecLoopCtx {
                 && generation == self.owner_generation).then_some(self);
         }
         let layout = (&*self.hosted_loaded_images).layout_by_pi(pi)?;
-        let (filled_pages, faults) = if selection == nt_memory_manager::CopyBookkeeping::Live {
+        let faults = if selection == nt_memory_manager::CopyBookkeeping::Live {
             let live = self.live_paging?;
             if target.pml4 != live.pml4 || pid != live.pid || generation != live.generation {
                 return None;
             }
-            (live.filled_pages, live.faults)
+            live.faults
         } else {
-            (
-                (&mut *self.pfilled).get_mut(pi)? as *mut [u64; 512],
-                &mut target.faults as *mut u64,
-            )
+            &mut target.faults as *mut u64
         };
         Some(Self {
             owner_pi: pi,
@@ -24947,7 +24894,6 @@ impl ExecLoopCtx {
             scratch_base: target.scratch_base,
             img_base: layout.base(),
             img_end: layout.end(),
-            filled_pages,
             faults,
             ..self
         })
@@ -24970,13 +24916,10 @@ impl ExecLoopCtx {
                 // locals rather than publishing them into the retired or reused process slot.
                 self.live_paging = None;
                 self.pml4 = 0;
-                self.filled_pages = &mut (&mut *self.pfilled)[live.pi];
                 self.faults = &mut target.faults;
                 return self;
             }
             target.faults = *live.faults;
-            (&mut *self.pfilled)[live.pi] = *live.filled_pages;
-            self.filled_pages = &mut (&mut *self.pfilled)[live.pi];
             self.faults = &mut target.faults;
             self.live_paging = None;
         }
@@ -27874,6 +27817,8 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtCreateSectionEx, 0x42e),
             (NativeService::NtMapViewOfSectionEx, 0x451),
             (NativeService::NtFlushBuffersFileEx, SSN_NT_FLUSH_BUFFERS_FILE_EX as u32),
+            (NativeService::NtFlushProcessWriteBuffers, SSN_NT_FLUSH_PROCESS_WRITE_BUFFERS as u32),
+            (NativeService::NtWaitForMultipleObjects32, SSN_NT_WAIT_FOR_MULTIPLE_OBJECTS32 as u32),
             (NativeService::NtUnmapViewOfSectionEx, 0x4a9),
             // Workstream A batch 10 (group C): csrss spawn (table-dispatched-with-post-action).
             (NativeService::NtCreateProcess, SSN_NT_CREATE_PROCESS as u32),

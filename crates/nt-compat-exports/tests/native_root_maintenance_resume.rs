@@ -147,7 +147,7 @@ fn returned_pump_result_is_durable_before_terminal_or_repark_transfer() {
     let pump = run.find("resume_suspended_root_maintenance_component(*pending)").unwrap();
     let store = run.find("root_maintenance_owner::store_result(ticket")
         .expect("retained returned-result owner");
-    let transfer = run.find("match *pump {").unwrap();
+    let transfer = run.find("unsafe fn finish_returned_pump(").unwrap();
     assert!(pump < store && store < transfer,
         "the result must be owned before fallible terminal or repark semantics");
 }
@@ -209,7 +209,7 @@ fn captured_callback_token_is_reused_without_recapture_after_terminal_refusal() 
     let yielded = RESUME.split("if matches!(pump, win32k_glue::RootMaintenancePumpCompletion::Restored(")
         .nth(1).expect("maintenance callback branch")
         .split("// No callback was yielded").next().unwrap();
-    assert!(yielded.contains("return transfer_callback_terminal(ticket, pending, key);"));
+    assert!(yielded.contains("return transfer_callback_terminal(ticket, pending, key).into();"));
     let branch = RESUME.split("unsafe fn transfer_callback_terminal(").nth(1)
         .expect("maintenance callback transfer")
         .split("\n}\n").next().unwrap();

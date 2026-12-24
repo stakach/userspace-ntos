@@ -378,6 +378,15 @@ pub(crate) unsafe fn next_ready_ticket() -> Option<RootMaintenanceTicket> {
     None
 }
 
+/// A returned GUI copyout whose capture or Reply has not been entered.
+fn gui_step_ready(row: &Row, owned: PostPump) -> bool {
+    owned.phase == RootMaintenanceTransferPhase::Returned && match owned.result {
+        RootMaintenancePumpCompletion::GuiCopyoutReply(_) => !row.gui_reply_in_flight,
+        RootMaintenancePumpCompletion::GuiCopyoutPending(_) => !row.gui_capture_in_flight,
+        _ => false,
+    }
+}
+
 /// Return a stored native result for reconciliation. Entering and Indeterminate rows are not
 /// candidates: a pure effect may already have occurred and selecting them could replay it.
 pub(crate) unsafe fn next_returned_ticket() -> Option<RootMaintenanceTicket> {
@@ -416,16 +425,13 @@ pub(crate) unsafe fn next_returned_ticket() -> Option<RootMaintenanceTicket> {
             continue;
         }
         let Some(owned) = row.post_pump else { continue; };
-        let gui_reply = matches!(owned.result, RootMaintenancePumpCompletion::GuiCopyoutReply(_))
-            && !row.gui_reply_in_flight && owned.phase == RootMaintenanceTransferPhase::Returned;
-        let gui_capture = matches!(owned.result, RootMaintenancePumpCompletion::GuiCopyoutPending(_))
-            && !row.gui_capture_in_flight && owned.phase == RootMaintenanceTransferPhase::Returned;
-        if result_kind(owned.result).is_none() && !gui_reply && !gui_capture { continue; }
+        let gui_step = gui_step_ready(row, owned);
+        if result_kind(owned.result).is_none() && !gui_step { continue; }
         if lanes.active_dispatch_identity(lane) != Ok(Some(yielded.dispatch))
             || !lanes.peer_route(lane).is_ok_and(|route| route == Some(yielded.route))
             || !lanes.binding(lane).is_ok_and(|binding| binding.reply_object == row.active_reply)
         { continue; }
-        let actionable = if gui_reply || gui_capture {
+        let actionable = if gui_step {
             lanes.phase(lane) == Ok(nt_component_suspension::LanePhase::Running)
                 && lanes.frame(lane, old_key).ok().flatten().is_some_and(|frame| {
                     frame.key == old_key && frame.owner == yielded.owner
@@ -480,9 +486,10 @@ pub(crate) unsafe fn next_returned_ticket() -> Option<RootMaintenanceTicket> {
 }
 
 /// The idle-receive gate may drive an already-running root-owned receive. This exact
-/// selection does not admit ordinary maintenance work or change the retry deadline:
-/// only the unique retained continuation of the current physical Call is eligible.
-pub(crate) unsafe fn next_running_nested_ticket(
+/// selection does not admit ordinary maintenance work or change the retry deadline: only
+/// the unique owner of the current physical Call is eligible, whether it still holds the
+/// nested continuation or already the result that continuation returned (#732).
+pub(crate) unsafe fn next_running_ticket(
     running: &runtime::RunningSnapshot,
 ) -> Option<RootMaintenanceTicket> {
     let (route, dispatch, binding, physical) = (
@@ -507,8 +514,8 @@ pub(crate) unsafe fn next_running_nested_ticket(
         if yielded.route != route || yielded.dispatch != dispatch
             || row.active_reply != binding.reply_object
         { continue; }
-        let (Some(key), Some(service_ticket)) = (row.key, row.nested_ticket)
-        else { continue; };
+        let Some(key) = row.key else { continue; };
+        if row.nested_ticket.is_none() && row.post_pump.is_none() { continue; }
         if lanes.validate_root_maintenance_return_reply(
             route, dispatch, key, yielded.owner, row.active_reply,
         ).is_err() { continue; }
@@ -518,10 +525,21 @@ pub(crate) unsafe fn next_running_nested_ticket(
         matched = true;
         if row.state != State::Resuming || row.nested_entering
             || row.nested_refused.is_some() || row.refused_return.is_some()
-            || row.post_pump.is_some() || row.gui_reply_in_flight || row.gui_capture_in_flight
+            || row.gui_reply_in_flight || row.gui_capture_in_flight
             || row.pending.snapshot.pump.reply_cap != yielded.reply
         { continue; }
-        let (Some(continued), Some(saved_channel)) = (&row.nested_service, row.nested_channel)
+        let ticket = RootMaintenanceTicket {
+            index, generation: row.generation, route, dispatch, reply: row.active_reply,
+            origin_reply: yielded.reply, root_reply: row.root_reply, owner: yielded.owner,
+        };
+        if let Some(owned) = row.post_pump {
+            if row.nested_ticket.is_none() && result_ready_on_running_lane(row, owned) {
+                selected = Some(ticket);
+            }
+            continue;
+        }
+        let (Some(service_ticket), Some(continued), Some(saved_channel)) =
+            (row.nested_ticket, &row.nested_service, row.nested_channel)
         else { continue; };
         if !row.nested_started && !crate::driver_launch::with_service_continuations(|services|
             services.settled(service_ticket)) { continue; }
@@ -533,12 +551,43 @@ pub(crate) unsafe fn next_running_nested_ticket(
             || channel.tcb != saved_channel.tcb || channel.pml4 != saved_channel.pml4
             || channel.fault_ep != saved_channel.fault_ep || channel.shared_va != saved_channel.shared_va
         { continue; }
-        selected = Some(RootMaintenanceTicket {
-            index, generation: row.generation, route, dispatch, reply: row.active_reply,
-            origin_reply: yielded.reply, root_reply: row.root_reply, owner: yielded.owner,
-        });
+        selected = Some(ticket);
     }
     selected
+}
+
+/// Whether a stored result's next step belongs to the lane that is still running. A service
+/// wait or a receive has parked its lane, and an entered transfer may not be repeated.
+fn result_ready_on_running_lane(row: &Row, owned: PostPump) -> bool {
+    gui_step_ready(row, owned)
+        || owned.phase == RootMaintenanceTransferPhase::Returned
+            && !matches!(result_kind(owned.result), None
+                | Some(RootMaintenanceTransferKind::ServiceWait | RootMaintenanceTransferKind::Receive))
+}
+
+/// #732: the maintenance rows of a running lane nothing drives. Observation only.
+#[cold]
+#[inline(never)]
+pub(crate) unsafe fn trace_running_lane_owner(running: &runtime::RunningSnapshot) {
+    static SAMPLES: AtomicU64 = AtomicU64::new(0);
+    if SAMPLES.fetch_add(1, Ordering::Relaxed) >= 16 { return; }
+    let now = crate::monotonic_time_100ns();
+    for (index, slot) in (&*core::ptr::addr_of!(ROWS)).iter().enumerate() {
+        let Some(Slot::Active(row)) = slot.as_ref() else { continue; };
+        if Some(row.pending.yielded.dispatch) != running.dispatch { continue; }
+        crate::print_str(b"[running-lane-maintenance-owner] row/gen/resuming/active-reply/wait-ms/nested/started/entering/refused=");
+        for value in [index as u64, row.generation, u64::from(row.state == State::Resuming),
+            row.active_reply, row.due_at.saturating_sub(now) / 10_000,
+            u64::from(row.nested_service.is_some()), u64::from(row.nested_started),
+            u64::from(row.nested_entering),
+            u64::from(row.nested_refused.is_some() || row.refused_return.is_some())] {
+            crate::print_u64(value);
+            crate::print_str(b"/");
+        }
+        crate::print_str(b" result=");
+        crate::print_str(row.post_pump.map_or(b"none", |owned| returned_kind(owned.result)));
+        crate::print_str(b"\n");
+    }
 }
 
 /// A root row that refused without effect must stop advertising immediate readiness. The

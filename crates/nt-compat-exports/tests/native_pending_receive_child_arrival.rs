@@ -11,6 +11,8 @@ use std::process::Command;
 
 const MAINTENANCE: &str =
     include_str!("../../../components/ntos-executive/src/executor/maintenance.rs");
+const ADMISSION: &str =
+    include_str!("../../../components/ntos-executive/src/executor/admission.rs");
 const FLOW: &str = include_str!("../../../components/ntos-executive/src/executor/flow.rs");
 const POLICY: &str = include_str!("../../nt-user-host/src/pending_receive_child.rs");
 
@@ -42,6 +44,23 @@ fn the_pending_child_arm_never_admits_a_non_child_arrival() {
     );
 }
 
+/// #727 7g: every service-loop site that gives its current Call back uses the one rule, so a
+/// refusal rejects that Call or stops under a receipt. It never panics the root.
+#[test]
+fn a_refused_return_never_panics_the_root() {
+    for (name, source) in [("maintenance", MAINTENANCE), ("admission", ADMISSION)] {
+        assert!(!source.contains("defer_hosted_delivery("),
+            "{name} returns its current Call through return_current_call");
+        assert!(source.contains("return_current_call("), "{name}");
+    }
+    for source in [MAINTENANCE, ADMISSION, FLOW] {
+        for (at, _) in source.match_indices("return_current_call(") {
+            let call = &source[at..source[at..].find(';').unwrap() + at];
+            assert!(!call.contains(".expect(") && !call.contains(".unwrap("), "{call}");
+        }
+    }
+}
+
 #[test]
 fn a_non_child_arrival_is_handled_then_the_root_receives_again() {
     let policy: String = POLICY
@@ -60,8 +79,13 @@ fn a_non_child_arrival_is_handled_then_the_root_receives_again() {
         "unsafe fn",
         1,
     );
+    let give_back = function(FLOW, "pub(super) unsafe fn return_current_call(", "").replacen(
+        "pub(super) unsafe fn",
+        "unsafe fn",
+        1,
+    );
     let fixture = format!(
-        "{SUPPORT}\nmod nt_user_host {{\n pub mod receive_child_pagein {{ pub use crate::ReceiveChildRootEvent; }}\n pub mod pending_receive_child {{\n use crate::ReceiveChildRootEvent;\n{policy}\n }}\n}}\nimpl LoopState<'_> {{\n{method}}}\n{event}\n{CASES}"
+        "{SUPPORT}\n{give_back}\nmod nt_user_host {{\n pub mod receive_stop_receipt {{ pub use crate::Receipt as ReceiveStopReceipt; }}\n pub mod receive_child_pagein {{ pub use crate::ReceiveChildRootEvent; }}\n pub mod pending_receive_child {{\n use crate::ReceiveChildRootEvent;\n{policy}\n }}\n}}\nimpl LoopState<'_> {{\n{method}}}\n{event}\n{CASES}"
     );
     let directory = std::env::temp_dir().join(format!(
         "nt-pending-receive-child-{}-{}",
@@ -160,11 +184,17 @@ pub struct Message { pub badge: u64, pub mi: u64, pub m0: u64, pub m1: u64, pub 
 pub struct Ingress { pub fault_ep: u64 }
 #[derive(Default)]
 pub struct LoopExit { pub stop: u64, pub stop_ssn: u64, pub reason: Option<&'static [u8]> }
-impl LoopExit { fn record(&mut self, reason: &'static [u8]) { self.reason = Some(reason); } }
+impl LoopExit {
+    fn record(&mut self, reason: &'static [u8]) { self.reason = Some(reason); }
+    fn record_receive_stop(&mut self, _: Receipt) { self.reason = Some(b"receipt"); }
+}
+pub struct Receipt;
 pub struct LoopState<'a> { pub msg: Message, pub ingress: Ingress, pub exit: LoopExit, pub handler: &'a mut ExecNtHandler }
 impl LoopState<'_> {
     unsafe fn reject_hosted_ingress(&mut self) -> Turn { effect("reject".into()); Turn::Exit }
 }
+unsafe fn reject_hosted_ingress(_: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExit, _: &mut Message)
+    -> Turn { effect("reject".into()); Turn::Next }
 mod nt_status {
     pub struct NtStatus;
     impl NtStatus { pub const DEVICE_BUSY: Self = Self; pub fn raw(self) -> i32 { 0xc00000e8u32 as i32 } }
@@ -274,7 +304,8 @@ mod cases {
     /// Call; the loop goes on and the pending child is still received first.
     #[test]
     fn a_refused_return_of_an_untouched_call_rejects_only_that_call() {
-        let (_, _, reason, effects) = arrive_untouched(CALL_BADGE, false, false, true);
+        let (flow, _, reason, effects) = arrive_untouched(CALL_BADGE, false, false, true);
+        assert_eq!(flow, ControlFlow::Break(Turn::Next), "the rejection's own turn ends this one");
         assert_eq!(reason, None, "an untouched refused Call stopped the loop");
         assert_eq!(effects, [format!("witness {CALL_BADGE}"), format!("defer {CALL_BADGE}"),
             format!("untouched? {CALL_BADGE}"), "reject".to_string()]);

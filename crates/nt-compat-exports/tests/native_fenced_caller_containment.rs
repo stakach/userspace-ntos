@@ -326,7 +326,7 @@ mod cases {
     const CALLER: nt_user_host::fenced_reply::FencedCaller =
         nt_user_host::fenced_reply::FencedCaller { pi: 1, generation: 3, tid: 0x2a, tcb: 0x900 };
 
-    fn world(fence_accepts: bool) -> (LoopState, Vec<ProcExec>, Vec<[u64; 512]>) {
+    fn world(fence_accepts: bool) -> (LoopState, Vec<ProcExec>) {
         WORLD.with(|world| {
             *world.borrow_mut() = World {
                 fence_accepts, fenced: Vec::new(), receives: Vec::new(), out: String::new(),
@@ -340,15 +340,14 @@ mod cases {
             handler,
             msg: Message { badge: 0x40, m0: 0x1234, ..Message::default() },
         };
-        (lp, vec![ProcExec::default(), ProcExec::default()], vec![[0; 512]; 2])
+        (lp, vec![ProcExec::default(), ProcExec::default()])
     }
 
     #[test]
     fn a_fenced_caller_is_contained_and_the_loop_receives_the_next_message() {
-        let (mut lp, mut procs, mut pfilled) = world(true);
-        let filled = [6u64; 512];
+        let (mut lp, mut procs) = world(true);
         let turn = unsafe {
-            contain_fenced_caller(&mut lp.ingress, lp.handler, &mut lp.exit, &mut lp.msg, &mut procs, &mut pfilled, &filled, CALLER, 0x1234,
+            contain_fenced_caller(&mut lp.ingress, lp.handler, &mut lp.exit, &mut lp.msg, &mut procs, CALLER, 0x1234,
                 b"win32k-arg-capture-retained")
         };
         assert_eq!(turn, Turn::Next);
@@ -364,15 +363,13 @@ mod cases {
         });
         assert_eq!(lp.msg, Message { badge: 0x77, mi: 1, m0: 2, m1: 3, m2: 4, m3: 5 });
         assert_eq!((procs[1].faults, procs[1].first, procs[1].ntfaults), (9, 8, 7));
-        assert_eq!(pfilled[1], filled);
     }
 
     #[test]
     fn a_refused_fence_keeps_the_reply_in_roots_slot_and_stops_under_the_sites_reason() {
-        let (mut lp, mut procs, mut pfilled) = world(false);
-        let filled = [6u64; 512];
+        let (mut lp, mut procs) = world(false);
         let turn = unsafe {
-            contain_fenced_caller(&mut lp.ingress, lp.handler, &mut lp.exit, &mut lp.msg, &mut procs, &mut pfilled, &filled, CALLER, 0x1234,
+            contain_fenced_caller(&mut lp.ingress, lp.handler, &mut lp.exit, &mut lp.msg, &mut procs, CALLER, 0x1234,
                 b"callback-output-uncertain")
         };
         assert_eq!(turn, Turn::Exit);

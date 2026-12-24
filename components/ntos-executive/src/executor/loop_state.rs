@@ -146,10 +146,6 @@ pub(super) struct Ingress {
 /// Per-hosted-process tables, indexed by process index.
 pub(super) struct Procs {
     pub(super) procs: &'static mut [ProcExec],
-    /// Per-process demand-fill bookkeeping, saved from and loaded into `filled_pages`.
-    pub(super) pfilled: &'static mut [[u64; 512]],
-    /// Working buffer for the current process's demand-filled page VAs.
-    pub(super) filled_pages: &'static mut [u64; 512],
     pub(super) primary_pi: usize,
     pub(super) csrss_process_handle: u64,
 }

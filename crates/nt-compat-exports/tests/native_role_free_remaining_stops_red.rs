@@ -200,8 +200,6 @@ fn production_sas_turn(handler: &mut ExecNtHandler) -> (Turn, &'static [u8], u64
         parks: Parks::default(), ingress: (),
     };
     let mut procs = [Proc::default()];
-    let mut pfilled = [0u64];
-    let filled_pages = &0u64;
     let pi = 0usize;
     let fault_ep = 0u64;
     let sc = Outcome { wl_milestone_park: true };
@@ -217,8 +215,6 @@ fn production_fault_turn(handler: &mut ExecNtHandler) -> (Turn, &'static [u8], u
         parks: Parks::default(), ingress: (),
     };
     let mut procs = [Proc::default()];
-    let mut pfilled = [0u64];
-    let filled_pages = &0u64;
     let pi = 0usize;
     let fault_ep = 0u64;
     let addr = 0xdead_u64;

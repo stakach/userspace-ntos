@@ -25,8 +25,6 @@ pub(super) unsafe fn syscall_nt_route(
     let nt_dispatcher = lp.dispatcher;
     let fault_ep = lp.ingress.fault_ep;
     let procs = &mut *lp.procs.procs;
-    let pfilled = &mut *lp.procs.pfilled;
-    let filled_pages = &mut *lp.procs.filled_pages;
     let exe_images = &mut *lp.images.exe_images;
     let exe_image_catalog = &mut *lp.images.exe_image_catalog;
     let hosted_loaded_images_ptr = lp.images.hosted_loaded_images_ptr;
@@ -779,7 +777,6 @@ pub(super) unsafe fn syscall_nt_route(
                     procs[pi].faults = lp.exit.faults;
                     procs[pi].first = lp.exit.first;
                     procs[pi].ntfaults = lp.exit.ntfaults;
-                    pfilled[pi] = *filled_pages;
                     lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
                     lp.exit.stop_ssn = lp.msg.m0;
                     lp.exit.record(b"win32k-initial-dispatch-retained");
@@ -1051,7 +1048,6 @@ pub(super) unsafe fn syscall_nt_route(
                 procs[pi].faults = lp.exit.faults;
                 procs[pi].first = lp.exit.first;
                 procs[pi].ntfaults = lp.exit.ntfaults;
-                pfilled[pi] = *filled_pages;
                 let _ = finalize_service_loop_state(&mut nt_handler);
                 let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
                 let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
@@ -1105,7 +1101,6 @@ pub(super) unsafe fn syscall_nt_route(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             let _ = finalize_service_loop_state(&mut nt_handler);
             let new_reply = local().reply_main_slot.load(Ordering::Relaxed);
             if trace_index < 8 {

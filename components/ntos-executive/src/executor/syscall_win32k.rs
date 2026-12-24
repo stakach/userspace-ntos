@@ -137,8 +137,6 @@ pub(super) unsafe fn syscall_win32k_route(
 ) -> ControlFlow<Turn> {
     let mut nt_handler = &mut *lp.handler;
     let procs = &mut *lp.procs.procs;
-    let pfilled = &mut *lp.procs.pfilled;
-    let filled_pages = &mut *lp.procs.filled_pages;
     let dll_pe_store = &mut *lp.images.dll_pe_store;
     let reg = &mut *lp.images.reg;
     let Event { event_runtime, pi, scratch_base, pml4, .. } = *ev;
@@ -783,8 +781,6 @@ pub(super) unsafe fn syscall_win32k_route(
             d_a0,
             d_a1,
             d_a2,
-            filled_pages,
-            lp.exit.faults as usize,
             scratch_base,
         ) {
             Some((module, resource, params)) => {
@@ -818,11 +814,11 @@ pub(super) unsafe fn syscall_win32k_route(
         let captured = register_class_process.and_then(|process| {
             let name = try_capture_client_string_arg_for(&mut arg_capture,
                 pi as u64, process, d_a1, false, false,
-                filled_pages, lp.exit.faults as usize, scratch_base,
+                scratch_base,
             )?;
             let version = try_capture_client_string_arg_for(&mut arg_capture,
                 pi as u64, process, d_a2, false, false,
-                filled_pages, lp.exit.faults as usize, scratch_base,
+                scratch_base,
             )?;
             let addresses = nt_kernel_exec::user_class::register_class_tail_addresses(sp)?;
             let tail = addresses.map(|va| {
@@ -864,8 +860,6 @@ pub(super) unsafe fn syscall_win32k_route(
                 d_a0,
                 false,
                 false,
-                filled_pages,
-                lp.exit.faults as usize,
                 scratch_base,
             )
         });
@@ -2773,16 +2767,12 @@ pub(super) unsafe fn syscall_win32k_route(
             pi as u64,
             d_a0,
             false,
-            filled_pages,
-            lp.exit.faults as usize,
             scratch_base,
         );
         d_a2 = capture_client_string_arg(&mut arg_capture,
             pi as u64,
             d_a2,
             false,
-            filled_pages,
-            lp.exit.faults as usize,
             scratch_base,
         );
         d_a1 = capture_client_devmodew_arg(&mut arg_capture,
@@ -2933,24 +2923,18 @@ pub(super) unsafe fn syscall_win32k_route(
             pi as u64,
             d_a1,
             true,
-            filled_pages,
-            lp.exit.faults as usize,
             scratch_base,
         );
         d_a2 = capture_client_string_arg(&mut arg_capture,
             pi as u64,
             d_a2,
             true,
-            filled_pages,
-            lp.exit.faults as usize,
             scratch_base,
         );
         d_a3 = capture_client_string_arg(&mut arg_capture,
             pi as u64,
             d_a3,
             true,
-            filled_pages,
-            lp.exit.faults as usize,
             scratch_base,
         );
         if explorer_gui_client
@@ -2969,7 +2953,7 @@ pub(super) unsafe fn syscall_win32k_route(
                 );
                 try_capture_client_string_arg_for(&mut arg_capture,
                     pi as u64, process, d_a1, true, true,
-                    filled_pages, lp.exit.faults as usize, scratch_base,
+                    scratch_base,
                 )
             });
             match capture {
@@ -3009,7 +2993,7 @@ pub(super) unsafe fn syscall_win32k_route(
             let captured = nt_handler.capture_process_identity(pi).and_then(|process| {
                 try_capture_client_string_arg_for(&mut arg_capture,
                     pi as u64, process, d_a2, false, false,
-                    filled_pages, lp.exit.faults as usize, scratch_base,
+                    scratch_base,
                 )
             });
             if let Some(capture) =
@@ -3044,8 +3028,6 @@ pub(super) unsafe fn syscall_win32k_route(
             d_a1,
             d_a2,
             d_a3,
-            filled_pages,
-            lp.exit.faults as usize,
             scratch_base,
         ) {
             Some((module, resource, data, stage)) => {
@@ -3068,8 +3050,6 @@ pub(super) unsafe fn syscall_win32k_route(
                     process,
                     a0,
                     a3,
-                    filled_pages,
-                    lp.exit.faults as usize,
                     scratch_base,
                 )
             });
@@ -3094,8 +3074,6 @@ pub(super) unsafe fn syscall_win32k_route(
             a0,
             a1,
             a2,
-            filled_pages,
-            lp.exit.faults as usize,
             scratch_base,
         )
     } else if lp.msg.m0 == 0x10a8 {
@@ -3104,8 +3082,6 @@ pub(super) unsafe fn syscall_win32k_route(
             a1,
             a2,
             a3,
-            filled_pages,
-            lp.exit.faults as usize,
             scratch_base,
         )
     } else {
@@ -3193,8 +3169,6 @@ pub(super) unsafe fn syscall_win32k_route(
                     a1,
                     a2,
                     a3,
-                    filled_pages,
-                    lp.exit.faults as usize,
                     scratch_base,
                 )
             });
@@ -4071,7 +4045,7 @@ pub(super) unsafe fn syscall_win32k_route(
             let ssn = lp.msg.m0;
             return ControlFlow::Break(contain_fenced_caller(
                 &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                procs, pfilled, filled_pages, event_runtime.fenced_caller(), ssn,
+                procs, event_runtime.fenced_caller(), ssn,
                 b"win32k-preentry-busy-retained",
             ));
         }
@@ -4379,7 +4353,6 @@ pub(super) unsafe fn syscall_win32k_route(
         procs[pi].faults = lp.exit.faults;
         procs[pi].first = lp.exit.first;
         procs[pi].ntfaults = lp.exit.ntfaults;
-        pfilled[pi] = *filled_pages;
         lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
         lp.exit.stop_ssn = lp.msg.m0;
         lp.exit.record(b"win32k-dispatch-retained");
@@ -4920,7 +4893,7 @@ pub(super) unsafe fn syscall_win32k_route(
         let ssn = lp.msg.m0;
         return ControlFlow::Break(contain_fenced_caller(
             &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-            procs, pfilled, filled_pages, event_runtime.fenced_caller(), ssn, b"win32k-class-output-retained",
+            procs, event_runtime.fenced_caller(), ssn, b"win32k-class-output-retained",
         ));
     }
     if sc.redirected_user_callback {
@@ -4994,7 +4967,7 @@ pub(super) unsafe fn syscall_win32k_route(
             let ssn = lp.msg.m0;
             return ControlFlow::Break(contain_fenced_caller(
                 &mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
-                procs, pfilled, filled_pages, event_runtime.fenced_caller(), ssn,
+                procs, event_runtime.fenced_caller(), ssn,
                 b"win32k-arg-capture-retained",
             ));
         }

@@ -59,6 +59,7 @@ pub mod mapped_files;
 pub mod owned_paging_structure;
 pub mod owned_object_page;
 pub mod owned_capability_copy;
+pub mod memory_balance;
 pub mod paging_file;
 pub mod process_retirement;
 mod private_backing;

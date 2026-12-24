@@ -20,8 +20,6 @@ pub(super) unsafe fn cpu_exception(
     let nt_handler = &mut *lp.handler;
     let fault_ep = lp.ingress.fault_ep;
     let procs = &mut *lp.procs.procs;
-    let pfilled = &mut *lp.procs.pfilled;
-    let filled_pages = &mut *lp.procs.filled_pages;
     let ntdll = lp.images.ntdll;
     let Event { event_runtime, pi, scratch_base, .. } = *ev;
     // UserException delivery: m0=FaultIP, m1=SP, m2=FLAGS, m3=Number, mr4=Code. The
@@ -36,7 +34,6 @@ pub(super) unsafe fn cpu_exception(
                 procs[pi].faults = lp.exit.faults;
                 procs[pi].first = lp.exit.first;
                 procs[pi].ntfaults = lp.exit.ntfaults;
-                pfilled[pi] = *filled_pages;
                 let (nb, nmi, nm0, nm1, nm2, nm3) =
                     reply_receive(
                         &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || (local().reply_main_slot.load(Ordering::Relaxed), 3, fip + 3, lp.msg.m1, lp.msg.m2, 0),
@@ -65,8 +62,8 @@ pub(super) unsafe fn cpu_exception(
     // DbgkForwardException: a debugged process's debugger sees the trap first. No-op when
     // nothing debugs this process.
     if dbgk_forward_exception(nt_handler, pi, debug_record) && dbgk_block_and_park(
-        &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-        filled_pages, pi, nt_process::dbgk::DBGK_BLOCK_USER_EXCEPTION, fip, lp.msg.m1, lp.msg.m2, &mut lp.msg,
+        &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+        pi, nt_process::dbgk::DBGK_BLOCK_USER_EXCEPTION, fip, lp.msg.m1, lp.msg.m2, &mut lp.msg,
     )? {
         // The faulting thread is BLOCKED on the debugger's continue; its reply capability is
         // held by the DEBUG_EVENT. The next event has already been received.
@@ -75,7 +72,7 @@ pub(super) unsafe fn cpu_exception(
     // NT first-chance delivery (#285), after the debugger's first chance.
     if let Some(fault) = fault {
         if deliver_to_user(
-            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pfilled, filled_pages, pi,
+            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pi,
             event_runtime.tcb, fault, fip, ntdll, &mut lp.msg,
         )? {
             return ControlFlow::Break(Turn::Next);
@@ -254,7 +251,6 @@ pub(super) unsafe fn cpu_exception(
         procs[pi].faults = lp.exit.faults;
         procs[pi].first = lp.exit.first;
         procs[pi].ntfaults = lp.exit.ntfaults;
-        pfilled[pi] = *filled_pages;
         WINLOGON_POST_LOGON_MILESTONE_PARK.store(fip, Ordering::Relaxed);
         WINLOGON_POST_LOGON_MILESTONE_CR2.store(fip, Ordering::Relaxed);
         if (live_top_badges(&nt_handler) & !(lp.parks.crash_parked | lp.parks.wait_parked)) == 0
@@ -294,8 +290,6 @@ pub(super) unsafe fn debug_exception(
 ) -> ControlFlow<Turn, core::convert::Infallible> {
     let nt_handler = &mut *lp.handler;
     let procs = &mut *lp.procs.procs;
-    let pfilled = &mut *lp.procs.pfilled;
-    let filled_pages = &mut *lp.procs.filled_pages;
     let ntdll = lp.images.ntdll;
     let Event { event_runtime, pi, scratch_base, .. } = *ev;
     let debug_ip = lp.msg.m0;
@@ -444,8 +438,8 @@ pub(super) unsafe fn debug_exception(
     // single-step and hardware breakpoints report as `DbgSingleStepStateChange`. No-op when
     // nothing debugs this process.
     if dbgk_forward_exception(nt_handler, pi, nt_process::dbgk::ExceptionRecord::new(exception_code, debug_ip)) && dbgk_block_and_park(
-        &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-        filled_pages, pi, nt_process::dbgk::DBGK_BLOCK_DEBUG_EXCEPTION, debug_ip, lp.msg.m2, lp.msg.m3, &mut lp.msg,
+        &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+        pi, nt_process::dbgk::DBGK_BLOCK_DEBUG_EXCEPTION, debug_ip, lp.msg.m2, lp.msg.m3, &mut lp.msg,
     )? {
         return ControlFlow::Break(Turn::Next);
     }
@@ -453,7 +447,7 @@ pub(super) unsafe fn debug_exception(
     // debugger's first chance: STATUS_BREAKPOINT at the int 3 (KiBreakpointTrap).
     if debug_reason == nt_process::dbgk::SEL4_DEBUG_REASON_SOFTWARE_BREAK_REQUEST
         && deliver_to_user(
-            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pfilled, filled_pages, pi, tcb,
+            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pi, tcb,
             nt_thread_start::user_exception::HardwareFault::Breakpoint, debug_ip, ntdll, &mut lp.msg,
         )?
     {

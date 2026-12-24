@@ -73,10 +73,10 @@ on:
         type: boolean
         default: false
       held_memory_mib:
-        description: Memory the executive leaves unused; 144 leaves the desktop less than it needs, so it has to page
+        description: MiB the executive leaves unused; with 144 the desktop has to page, with 200 faults also have to wait for the pager
         type: choice
         default: '0'
-        options: ['0', '144']
+        options: ['0', '144', '200']
       require_delay_route:
         description: Require NtDelayExecution to park in CALLS and settle through the slot-2 timer worker on each boot
         type: boolean
