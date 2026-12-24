@@ -91,6 +91,22 @@ impl<D> DuplicateSecurity<D> {
         }
     }
 
+    /// The object's own descriptor, `Some(None)` for an object that has none. `None` for a type
+    /// whose security another component owns or that is not assessed yet.
+    pub fn stored_descriptor(self) -> Option<Option<D>> {
+        match self {
+            Self::Process(descriptor)
+            | Self::Thread(descriptor)
+            | Self::Directory(descriptor)
+            | Self::Section(descriptor)
+            | Self::Job(descriptor)
+            | Self::DebugObject(descriptor)
+            | Self::KeyedEvent(descriptor) => Some(Some(descriptor)),
+            Self::Named(_, descriptor) | Self::Token(descriptor) => Some(descriptor),
+            Self::File | Self::Key | Self::Unassessed => None,
+        }
+    }
+
     fn mapping(&self) -> Option<&'static GenericMapping> {
         match self {
             Self::Process(_) => Some(&crate::PROCESS_GENERIC_MAPPING),

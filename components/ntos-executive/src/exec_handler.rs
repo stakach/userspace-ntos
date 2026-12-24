@@ -38670,6 +38670,17 @@ impl ExecNtHandler {
                     };
                     return self.write_security_query(args, &descriptor);
                 }
+                match self.stored_security_object(caller, args[0], required_access) {
+                    Ok(Some(object)) => {
+                        return match self.query_stored_object_security(object, security_information)
+                        {
+                            Ok(descriptor) => self.write_security_query(args, &descriptor),
+                            Err(status) => status,
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(status) => return status,
+                }
                 if self.pm.lookup_native_section_handle(caller, args[0]).is_ok() {
                     let descriptor = match self.query_data_section_security(
                         caller, args[0], required_access, security_information,
@@ -38900,6 +38911,17 @@ impl ExecNtHandler {
                     print_hex(status);
                     print_str(b"\n");
                     return status;
+                }
+                match self.stored_security_object(caller, args[0], required_access) {
+                    Ok(Some(object)) => {
+                        return match self.set_stored_object_security(
+                            object, security_information, args[2]) {
+                            Ok(()) => 0,
+                            Err(status) => status,
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(status) => return status,
                 }
                 if self.pm.lookup_native_section_handle(caller, args[0]).is_ok() {
                     let modification = match self.capture_user_security_descriptor(args[2]) {

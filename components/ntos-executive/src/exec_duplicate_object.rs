@@ -288,8 +288,11 @@ impl ExecNtHandler {
     }
 
     /// The source object's type as `ObDuplicateObject` sees it, with its stored descriptor
-    /// lookup. A failed lookup matters only to a widened request.
-    fn duplicate_security(&self, object: HandleObject) -> DuplicateSecurity<Result<&[u8], u32>> {
+    /// lookup. A failed lookup matters only where the descriptor is needed.
+    pub(super) fn duplicate_security(
+        &self,
+        object: HandleObject,
+    ) -> DuplicateSecurity<Result<&[u8], u32>> {
         match object {
             HandleObject::Process(pid) => DuplicateSecurity::Process(
                 self.pm
@@ -325,9 +328,9 @@ impl ExecNtHandler {
                     .debug_object_security(object)
                     .ok_or(nt_process::STATUS_INVALID_HANDLE),
             ),
-            HandleObject::Event(id) => self.event_duplicate_security(id),
-            HandleObject::IoCompletion(id) => self.io_completion_duplicate_security(id),
-            HandleObject::Opaque(tag) => self.opaque_duplicate_security(tag),
+            HandleObject::Event(_) | HandleObject::IoCompletion(_) | HandleObject::Opaque(_) => {
+                self.named_handle_security(object)
+            }
             HandleObject::KeyedEvent(identity) => DuplicateSecurity::KeyedEvent(
                 self.keyed_event_security.iter()
                     .find(|(owned, _)| *owned == identity)

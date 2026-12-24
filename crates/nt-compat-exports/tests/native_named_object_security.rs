@@ -120,9 +120,8 @@ fn every_retirement_path_drops_the_descriptor() {
 #[test]
 fn widened_duplicates_and_refusals_are_typed() {
     let classify = section(DUPLICATE, "fn duplicate_security(", "\n    }\n");
-    position(&classify, "HandleObject::Event(id) => self.event_duplicate_security(id)");
-    position(&classify, "HandleObject::IoCompletion(id) => self.io_completion_duplicate_security(id)");
-    position(&classify, "HandleObject::Opaque(tag) => self.opaque_duplicate_security(tag)");
+    position(&classify, "HandleObject::Event(_) | HandleObject::IoCompletion(_)
+        | HandleObject::Opaque(_) => { self.named_handle_security(object) }");
     for label in ["Event", "Timer", "Semaphore", "Mutant", "IoCompletion"] {
         position(&squash(TRACE), &format!("Self::{label} => b\"{label}\","));
     }

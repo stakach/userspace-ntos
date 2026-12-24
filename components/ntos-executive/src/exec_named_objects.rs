@@ -5,6 +5,7 @@
 use super::*;
 use crate::access_denial_trace::DeniedObject;
 use nt_process::native_handle::NativeHandleCaller;
+use nt_process::HandleObject;
 use nt_security::{DuplicateSecurity, NamedObjectType};
 use nt_user_host::named_object_admission::{
     admit_named_create, admit_named_open, NamedObjectAdmission,
@@ -269,45 +270,42 @@ impl ExecNtHandler {
         }
     }
 
-    fn named_duplicate_security(
+    /// The type and namespace index behind an Event, timer, semaphore, mutant or completion port
+    /// handle. The index is `None` when the object is gone; other objects are not named here.
+    pub(super) fn named_handle_target(
         &self,
-        object: NamedObjectType,
-        index: Option<usize>,
+        object: HandleObject,
+    ) -> Option<(NamedObjectType, Option<usize>)> {
+        match object {
+            HandleObject::Event(id) => Some((
+                NamedObjectType::Event,
+                self.event_objects.snapshot(nt_kernel_exec::EventObjectId(id)).ok()
+                    .and_then(|snapshot| usize::try_from(snapshot.native_identity).ok()),
+            )),
+            HandleObject::IoCompletion(id) => Some((
+                NamedObjectType::IoCompletion,
+                self.obj_ns.iter().position(|entry| entry.is_live()
+                    && entry.kind == OBJ_KIND_IO_COMPLETION && entry.payload == u64::from(id)),
+            )),
+            HandleObject::Opaque(tag) => Self::opaque_object_namespace_index(tag)
+                .and_then(|(kind, index)| Some((named_object_type(kind)?, Some(index)))),
+            _ => None,
+        }
+    }
+
+    /// The stored descriptor lookup behind such a handle. Other opaque handles are not assessed
+    /// yet.
+    pub(super) fn named_handle_security(
+        &self,
+        object: HandleObject,
     ) -> DuplicateSecurity<Result<&[u8], u32>> {
+        let Some((object, index)) = self.named_handle_target(object) else {
+            return DuplicateSecurity::Unassessed;
+        };
         let descriptor = index.ok_or(nt_process::STATUS_INVALID_HANDLE)
             .and_then(|index| self.named_object_descriptor(index))
             .and_then(|(found, descriptor)| if found == object { Ok(descriptor) }
                 else { Err(nt_process::STATUS_INVALID_HANDLE) });
         DuplicateSecurity::Named(object, descriptor.transpose())
-    }
-
-    pub(super) fn event_duplicate_security(
-        &self,
-        id: nt_types::ObjectId,
-    ) -> DuplicateSecurity<Result<&[u8], u32>> {
-        let index = self.event_objects.snapshot(nt_kernel_exec::EventObjectId(id)).ok()
-            .and_then(|snapshot| usize::try_from(snapshot.native_identity).ok());
-        self.named_duplicate_security(NamedObjectType::Event, index)
-    }
-
-    pub(super) fn io_completion_duplicate_security(
-        &self,
-        id: u32,
-    ) -> DuplicateSecurity<Result<&[u8], u32>> {
-        let index = self.obj_ns.iter().position(|entry| entry.is_live()
-            && entry.kind == OBJ_KIND_IO_COMPLETION && entry.payload == u64::from(id));
-        self.named_duplicate_security(NamedObjectType::IoCompletion, index)
-    }
-
-    /// Timer, semaphore and mutant handles hold a tagged namespace index. Other opaque handles
-    /// are not assessed yet.
-    pub(super) fn opaque_duplicate_security(
-        &self,
-        tag: u64,
-    ) -> DuplicateSecurity<Result<&[u8], u32>> {
-        Self::opaque_object_namespace_index(tag)
-            .and_then(|(kind, index)| named_object_type(kind).map(|object| (object, index)))
-            .map_or(DuplicateSecurity::Unassessed, |(object, index)|
-                self.named_duplicate_security(object, Some(index)))
     }
 }
