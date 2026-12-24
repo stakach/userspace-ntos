@@ -179,6 +179,40 @@ pub(super) fn prepare_boot_directory_security(
     result
 }
 
+/// The descriptors of the symbolic links created during boot, as `(entry identity, descriptor)`.
+/// ReactOS names the DosDevices protection for `\DosDevices` (`ob/obname.c:269`), the unrestricted
+/// public default for `\SystemRoot` (`ex/init.c:167`), and the public default for the volume
+/// aliases, which `IoCreateSymbolicLink` creates.
+pub(super) fn prepare_boot_symbolic_link_security(
+    pm: &nt_process::ProcessManager,
+    tokens: &mut nt_security::TokenStore,
+    namespace: &[ObjEntry],
+    directories: &[DirectorySecurityRecord],
+    protection_mode: u32,
+) -> Result<Vec<(u64, Vec<u8>)>, u32> {
+    let _durable = allocator::enter_durable();
+    let mut records = Vec::new();
+    for link in namespace.iter().filter(|entry| entry.kind == OBJ_KIND_SYMBOLIC_LINK) {
+        let parent = namespace.get(link.parent).ok_or(0xC000_0008u32)?;
+        let parent_descriptor = directories.iter()
+            .find(|record| record.identity == parent.identity)
+            .ok_or(0xC000_0008u32)?;
+        let creator = if link.parent == 0 && link.name().eq_ignore_ascii_case(b"dosdevices") {
+            nt_security::dos_devices_security_descriptor(protection_mode)?
+        } else if link.parent == 0 && link.name().eq_ignore_ascii_case(b"systemroot") {
+            nt_security::public_default_unrestricted_security_descriptor()?
+        } else {
+            nt_security::public_default_security_descriptor()?
+        };
+        let descriptor = nt_user_host::ps_object_security::assign_system_named_object_security(
+            nt_security::NamedObjectType::SymbolicLink, pm, tokens, Some(&creator),
+            &parent_descriptor.descriptor)?;
+        records.try_reserve(1).map_err(|_| 0xC000_009Au32)?;
+        records.push((link.identity, descriptor));
+    }
+    Ok(records)
+}
+
 /// Seed the permanent ReactOS-compatible null-handle object from the same captured boot
 /// subject and its exact parent directory descriptor. Named opens use this descriptor.
 pub(super) fn prepare_boot_default_keyed_event_security(
