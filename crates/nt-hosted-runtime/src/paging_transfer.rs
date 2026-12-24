@@ -86,6 +86,14 @@ impl PagingTransferRow {
         !matches!(self.phase, Phase::Dispatch | Phase::Settled(_))
     }
 
+    /// The IRP whose completion is awaited, if the driver has not finished.
+    pub fn pending_irp(&self) -> Option<u64> {
+        match self.phase {
+            Phase::Pending(irp) => Some(irp),
+            _ => None,
+        }
+    }
+
     /// Success is exactly the requested length.
     fn outcome(&self, terminal: PagingTerminal) -> PagingOutcome {
         let length = self.bytes.len() as u64;

@@ -123,7 +123,6 @@ fn releasing_a_page_frees_its_slot() {
     assert_eq!(in_use(&store), 0);
     // A written page retires its frame as before.
     let write = store.begin_write().unwrap().unwrap();
-    assert_eq!(store.begin_retirement(OWNER, 0x2000), Err(STATUS_PAGE_BUSY));
     store.finish_write(write, true).unwrap();
     assert_eq!(store.begin_retirement(OWNER, 0x2000).unwrap().unwrap().page().backing, 12);
     assert_eq!(in_use(&store), 0);
@@ -234,4 +233,40 @@ fn a_page_just_read_back_is_the_last_to_lose_its_frame() {
         .unwrap()
     {}
     assert_eq!(reused, [12, 21]);
+}
+
+#[test]
+fn a_page_can_be_released_while_it_is_written() {
+    let mut store = store(&[(0x1000, 11)]);
+    let write = store.begin_write().unwrap().unwrap();
+    assert_eq!((write.page().owner, write.page().page), (OWNER, 0x1000));
+    // Freeing the memory neither waits nor fails, and the address can be used again.
+    assert_eq!(store.begin_retirement_for(OWNER, LIFETIME, 0x1000), Ok(None));
+    assert!(!store.contains(OWNER, 0x1000));
+    assert_eq!(store.first_for_owner(OWNER), None);
+    let plan = store.prepare_publish(entry(0x1000, 12)).unwrap();
+    store.commit_publish(plan).unwrap();
+    // The driver still uses the old frame and slot until its write settles.
+    assert!(store.is_released(write));
+    assert_eq!(in_use(&store), 1);
+    assert_eq!(store.finish_write(write, true), Ok(Some(11)));
+    assert_eq!(in_use(&store), 0);
+    assert_eq!(store.finish_write(write, true), Err(STATUS_INVALID_PARAMETER));
+    assert_eq!(store.page(OWNER, 0x1000), Some(entry(0x1000, 12)));
+}
+
+#[test]
+fn a_page_can_be_released_while_it_is_read() {
+    for read_ok in [true, false] {
+        let mut store = store(&[(0x1000, 11)]);
+        page_out(&mut store);
+        store.write_paged(OWNER, LIFETIME, 0x1000, &[1]).unwrap();
+        let read = store.begin_read(OWNER, LIFETIME, 0x1000, 21).unwrap();
+        assert!(!store.is_released(read));
+        assert_eq!(store.begin_retirement_for(OWNER, LIFETIME, 0x1000), Ok(None));
+        assert!(store.is_released(read));
+        assert_eq!(store.finish_read(read, read_ok), Ok(Some(21)));
+        assert_eq!(in_use(&store), 0);
+        assert!(!store.is_released(read));
+    }
 }

@@ -412,6 +412,8 @@ pub struct PagefileStore {
     stats: PagefileStoreStats,
     files: PagingFiles<u64>,
     writes: Vec<paged_out::PagedWrite>,
+    /// Pages released in the middle of a transfer, which still owns their frame and slot.
+    released: Vec<PagefileRecord>,
 }
 
 impl PagefileStore {
@@ -432,6 +434,7 @@ impl PagefileStore {
             },
             files: PagingFiles::new(),
             writes: Vec::new(),
+            released: Vec::new(),
         }
     }
 

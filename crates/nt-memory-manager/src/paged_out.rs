@@ -2,7 +2,8 @@
 //!
 //! A page is written while the store still holds its frame. Once the write has succeeded, the
 //! frame may be reused and the page is read into another one when it is next needed. While a
-//! transfer is in progress a driver uses the frame, so the page can be neither taken nor retired.
+//! transfer is in progress a driver uses the frame, so the page cannot be taken. Its owner can still
+//! release it: the frame and the slot are then freed when the transfer settles.
 //!
 //! A service that has already taken effect cannot wait for a read before it writes to such a
 //! page. Its bytes are kept here and applied to the frame before the read is finished.
@@ -37,14 +38,18 @@ pub enum PageResidency {
 pub struct PageTransfer {
     store_id: u64,
     record_id: u64,
-    frame: u64,
+    page: PagefilePage,
     file: u64,
     slot: PagingSlot,
 }
 
 impl PageTransfer {
+    pub const fn page(self) -> PagefilePage {
+        self.page
+    }
+
     pub const fn frame(self) -> u64 {
-        self.frame
+        self.page.backing
     }
 
     pub const fn file(self) -> u64 {
@@ -98,16 +103,57 @@ impl PagefileStore {
         self.begin_transfer(index, slot, PagefileState::Writing(slot)).map(Some)
     }
 
-    /// Settle a write that is known to have succeeded or failed.
-    pub fn finish_write(&mut self, transfer: PageTransfer, written: bool) -> Result<(), u32> {
-        let index = self.transfer_index(transfer, PagefileState::Writing(transfer.slot))?;
+    /// Settle a write that is known to have succeeded or failed. Returns the frame of a page that
+    /// was released meanwhile.
+    pub fn finish_write(
+        &mut self,
+        transfer: PageTransfer,
+        written: bool,
+    ) -> Result<Option<u64>, u32> {
+        let state = PagefileState::Writing(transfer.slot);
+        if let Some(frame) = self.finish_released(transfer, state)? {
+            return Ok(Some(frame));
+        }
+        let index = self.transfer_index(transfer, state)?;
         self.records[index].state = if written {
             PagefileState::Standby(transfer.slot)
         } else {
             self.files.release(transfer.slot)?;
             PagefileState::Available
         };
+        Ok(None)
+    }
+
+    /// Whether the transfer's page has been released and only the transfer still owns its frame.
+    pub fn is_released(&self, transfer: PageTransfer) -> bool {
+        self.released.iter().any(|record| self.owns(record, transfer))
+    }
+
+    /// Release a page in the middle of a transfer.
+    pub(super) fn release_busy(&mut self, index: usize) -> Result<(), u32> {
+        self.released.try_reserve(1).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        let record = self.records.swap_remove(index);
+        self.discard_paged_writes(record.id);
+        self.released.push(record);
         Ok(())
+    }
+
+    fn finish_released(
+        &mut self,
+        transfer: PageTransfer,
+        state: PagefileState,
+    ) -> Result<Option<u64>, u32> {
+        let released = self.released.iter();
+        let Some(index) = released
+            .enumerate()
+            .find(|(_, record)| record.state == state && self.owns(record, transfer))
+            .map(|(index, _)| index)
+        else {
+            return Ok(None);
+        };
+        self.files.release(transfer.slot)?;
+        self.released.swap_remove(index);
+        Ok(Some(transfer.frame()))
     }
 
     /// Give up the frame of the oldest written page. `publish` must take the frame or have no
@@ -211,10 +257,15 @@ impl PagefileStore {
         self.writes.retain(|write| write.record_id != record_id);
     }
 
-    /// Settle a read that is known to have succeeded or failed. A failure returns the frame.
+    /// Settle a read that is known to have succeeded or failed. A failure returns the frame, and so
+    /// does a page that was released meanwhile.
     /// Success needs every kept byte to have been applied.
     pub fn finish_read(&mut self, transfer: PageTransfer, read: bool) -> Result<Option<u64>, u32> {
-        let index = self.transfer_index(transfer, PagefileState::Reading(transfer.slot))?;
+        let state = PagefileState::Reading(transfer.slot);
+        if let Some(frame) = self.finish_released(transfer, state)? {
+            return Ok(Some(frame));
+        }
+        let index = self.transfer_index(transfer, state)?;
         let mut writes = self.writes.iter_mut().filter(|write| write.record_id == transfer.record_id);
         if !read {
             // The next read uses another frame.
@@ -222,7 +273,7 @@ impl PagefileStore {
             let record = &mut self.records[index];
             record.state = PagefileState::Paged(transfer.slot);
             record.page.backing = 0;
-            return Ok(Some(transfer.frame));
+            return Ok(Some(transfer.frame()));
         }
         let first = writes.next().map(|write| write.applied);
         if first == Some(false) || writes.any(|write| !write.applied) {
@@ -263,24 +314,23 @@ impl PagefileStore {
         state: PagefileState,
     ) -> Result<PageTransfer, u32> {
         let file = self.files.file(slot).ok_or(STATUS_INVALID_PARAMETER)?;
-        let PagefileRecord { id: record_id, page: PagefilePage { backing: frame, .. }, .. } =
-            self.records[index];
+        let PagefileRecord { id: record_id, page, .. } = self.records[index];
         self.records[index].state = state;
-        Ok(PageTransfer { store_id: self.identity, record_id, frame, file, slot })
+        Ok(PageTransfer { store_id: self.identity, record_id, page, file, slot })
     }
 
     fn transfer_index(&self, transfer: PageTransfer, state: PagefileState) -> Result<usize, u32> {
-        if self.identity == 0 || transfer.store_id != self.identity {
-            return Err(STATUS_INVALID_PARAMETER);
-        }
         self.records
             .iter()
-            .position(|record| {
-                record.id == transfer.record_id
-                    && record.state == state
-                    && record.page.backing == transfer.frame
-            })
+            .position(|record| record.state == state && self.owns(record, transfer))
             .ok_or(STATUS_INVALID_PARAMETER)
+    }
+
+    fn owns(&self, record: &PagefileRecord, transfer: PageTransfer) -> bool {
+        self.identity != 0
+            && transfer.store_id == self.identity
+            && record.id == transfer.record_id
+            && record.page.backing == transfer.frame()
     }
 }
 

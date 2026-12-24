@@ -77,12 +77,26 @@ impl PagefileStore {
             .generation
             .checked_add(1)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
-        self.release_file_copy(index)?;
-        self.generation = next_generation;
-        if self.records[index].page.backing == 0 {
+        let gone = match self.records[index].state {
+            // The transfer returns the frame when it settles.
+            PagefileState::Writing(_) | PagefileState::Reading(_) => {
+                self.release_busy(index)?;
+                true
+            }
             // Only the file held it, so no frame is left to retire.
-            let record = self.records.swap_remove(index);
-            self.discard_paged_writes(record.id);
+            PagefileState::Paged(slot) => {
+                self.files.release(slot)?;
+                let record = self.records.swap_remove(index);
+                self.discard_paged_writes(record.id);
+                true
+            }
+            _ => {
+                self.release_file_copy(index)?;
+                false
+            }
+        };
+        self.generation = next_generation;
+        if gone {
             self.stats.pages = self.records.len();
             self.stats.retirements = self.stats.retirements.saturating_add(1);
             return Ok(None);
