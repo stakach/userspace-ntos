@@ -1,6 +1,6 @@
 //! Exclusively borrowed, allocation-free publication of a prepared value edit.
 
-use super::{Cell, CellId, Hive, HiveId, MutableHiveSet, Rc, RegistryValueType, String, ValueCell, Vec};
+use super::{Cell, CellId, Hive, HiveId, MutableHiveSet, Rc, RegistryValueType, String, ValueCell, Vec, WriteStamp};
 use crate::{try_encode_log_record, HiveLogOp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub struct PreparedSetValue<'a> {
     hive: &'a mut Hive,
     key: CellId,
     value_type: RegistryValueType,
-    sequence: u64,
+    stamp: WriteStamp,
     blob: PreparedBlob,
     cell: PreparedCell,
 }
@@ -46,7 +46,7 @@ pub struct OwnedPreparedSetValue {
     owner: u64,
     key: CellId,
     value_type: RegistryValueType,
-    sequence: u64,
+    stamp: WriteStamp,
     blob: PreparedBlob,
     cell: PreparedCell,
     record: Vec<u8>,
@@ -58,14 +58,14 @@ impl core::fmt::Debug for OwnedPreparedSetValue {
         f.debug_struct("OwnedPreparedSetValue")
             .field("hive_id", &self.hive_id)
             .field("owner", &self.owner)
-            .field("sequence", &self.sequence)
+            .field("sequence", &self.stamp.sequence)
             .field("entered", &self.entered)
             .finish()
     }
 }
 
 impl OwnedPreparedSetValue {
-    pub fn sequence(&self) -> u64 { self.sequence }
+    pub fn sequence(&self) -> u64 { self.stamp.sequence }
     pub fn record(&self) -> &[u8] { &self.record }
     pub fn hive_id(&self) -> HiveId { self.hive_id }
     /// # Safety
@@ -89,23 +89,22 @@ impl MutableHiveSet {
             return Err(SetValueError::RetainedPublication);
         }
         let owner = self.reserve_retained_owner().ok_or(SetValueError::InsufficientResources)?;
-        let hive = self.hives.iter_mut().find(|(id, _)| *id == hive_id)
-            .map(|(_, hive)| hive).ok_or(SetValueError::KeyNotFound)?;
+        let hive = self.hive_to_edit(hive_id).ok_or(SetValueError::KeyNotFound)?;
         if hive.open_key(path) != Some(key) {
             return Err(SetValueError::KeyNotFound);
         }
-        let sequence = hive.sequence.checked_add(1).ok_or(SetValueError::InsufficientResources)?;
+        let stamp = hive.next_stamp().ok_or(SetValueError::InsufficientResources)?;
         let record = try_encode_log_record(
-            &HiveLogOp::SetValue { path, name, value_type, data: &data }, sequence,
+            &HiveLogOp::SetValue { path, name, value_type, data: &data }, stamp,
         ).map_err(|_| SetValueError::InsufficientResources)?;
         let prepared = hive.try_prepare_set_value(key, name, value_type, data)?;
-        let PreparedSetValue { hive: _, key, value_type, sequence: prepared_sequence, blob, cell } = prepared;
-        if prepared_sequence != sequence {
+        let PreparedSetValue { hive: _, key, value_type, stamp: prepared_stamp, blob, cell } = prepared;
+        if prepared_stamp != stamp {
             return Err(SetValueError::InsufficientResources);
         }
         self.retained_value_owners.push((hive_id, owner));
         Ok(OwnedPreparedSetValue {
-            hive_id, owner, key, value_type, sequence, blob, cell, record, entered: false,
+            hive_id, owner, key, value_type, stamp, blob, cell, record, entered: false,
         })
     }
 
@@ -142,18 +141,18 @@ impl MutableHiveSet {
             *id == prepared.hive_id && *owner == prepared.owner) else {
             return Err((SetValueError::RetainedPublication, prepared));
         };
-        if !prepared.entered || prepared.sequence != durable_sequence {
+        if !prepared.entered || prepared.stamp.sequence != durable_sequence {
             return Err((SetValueError::RetainedPublication, prepared));
         }
         let Some(hive) = self.hives.iter_mut().find(|(id, _)| *id == prepared.hive_id)
             .map(|(_, hive)| hive) else {
             return Err((SetValueError::RetainedPublication, prepared));
         };
-        if hive.sequence.checked_add(1) != Some(prepared.sequence) {
+        if hive.sequence.checked_add(1) != Some(prepared.stamp.sequence) {
             return Err((SetValueError::RetainedPublication, prepared));
         }
-        let OwnedPreparedSetValue { key, value_type, sequence, blob, cell, .. } = prepared;
-        let value = PreparedSetValue { hive, key, value_type, sequence, blob, cell }.commit();
+        let OwnedPreparedSetValue { key, value_type, stamp, blob, cell, .. } = prepared;
+        let value = PreparedSetValue { hive, key, value_type, stamp, blob, cell }.commit();
         self.retained_value_owners.remove(reservation);
         Ok(value)
     }
@@ -182,6 +181,7 @@ impl Hive {
             .sequence
             .checked_add(u64::from(!parent.volatile))
             .ok_or(SetValueError::InsufficientResources)?;
+        let time = self.write_time;
         let existing = self.value_id_by_name(key, name);
         let existing_blob = self
             .value_blobs
@@ -243,7 +243,7 @@ impl Hive {
             hive: self,
             key,
             value_type,
-            sequence,
+            stamp: WriteStamp { sequence, time },
             blob,
             cell,
         })
@@ -251,6 +251,10 @@ impl Hive {
 }
 
 impl PreparedSetValue<'_> {
+    pub(crate) fn stamp_at(&self, sequence: u64) -> WriteStamp {
+        self.hive.stamp_at(sequence)
+    }
+
     pub(crate) fn begin_journal(&mut self, sequence: u64, record: Vec<u8>) {
         assert!(self.hive.pending_value_journal.is_none());
         self.hive.pending_value_journal = Some(super::PendingHiveValueJournal {
@@ -283,7 +287,7 @@ impl PreparedSetValue<'_> {
             hive,
             key,
             value_type,
-            sequence,
+            stamp,
             blob,
             cell,
         } = self;
@@ -303,7 +307,7 @@ impl PreparedSetValue<'_> {
                 };
                 value.value_type = value_type;
                 value.data_blob = data_blob;
-                value.last_write_sequence = sequence;
+                value.last_write_sequence = stamp.sequence;
                 id
             }
             PreparedCell::New {
@@ -322,9 +326,11 @@ impl PreparedSetValue<'_> {
                 id
             }
         };
-        hive.sequence = sequence;
+        hive.begin_stamped(stamp);
         if created {
             hive.mark_dirty(key);
+        } else {
+            hive.touch(key);
         }
         hive.mark_dirty(id);
         id

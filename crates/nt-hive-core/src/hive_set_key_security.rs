@@ -1,6 +1,6 @@
 //! Retained, allocation-free publication of one durable key security descriptor.
 
-use super::{CellId, HiveId, MutableHiveSet, Vec};
+use super::{CellId, HiveId, MutableHiveSet, Vec, WriteStamp};
 use crate::{try_encode_log_record, HiveLogOp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,7 +17,7 @@ pub struct OwnedPreparedSetKeySecurity {
     hive_id: HiveId,
     owner: u64,
     key: CellId,
-    sequence: u64,
+    stamp: WriteStamp,
     descriptor: Vec<u8>,
     record: Vec<u8>,
     entered: bool,
@@ -28,7 +28,7 @@ impl core::fmt::Debug for OwnedPreparedSetKeySecurity {
         f.debug_struct("OwnedPreparedSetKeySecurity")
             .field("hive_id", &self.hive_id)
             .field("owner", &self.owner)
-            .field("sequence", &self.sequence)
+            .field("sequence", &self.stamp.sequence)
             .field("entered", &self.entered)
             .finish()
     }
@@ -36,7 +36,7 @@ impl core::fmt::Debug for OwnedPreparedSetKeySecurity {
 
 impl OwnedPreparedSetKeySecurity {
     pub fn record(&self) -> &[u8] { &self.record }
-    pub fn sequence(&self) -> u64 { self.sequence }
+    pub fn sequence(&self) -> u64 { self.stamp.sequence }
     pub fn hive_id(&self) -> HiveId { self.hive_id }
 
     /// # Safety
@@ -68,16 +68,16 @@ impl MutableHiveSet {
         if hive.is_volatile(key) {
             return Err(SetKeySecurityError::KeyMustBeDurable);
         }
-        let sequence = hive.sequence.checked_add(1)
+        let stamp = hive.next_stamp()
             .ok_or(SetKeySecurityError::InsufficientResources)?;
         let record = try_encode_log_record(
-            &HiveLogOp::SetKeySecurityDescriptor { path, descriptor: &descriptor }, sequence,
+            &HiveLogOp::SetKeySecurityDescriptor { path, descriptor: &descriptor }, stamp,
         ).map_err(|_| SetKeySecurityError::InsufficientResources)?;
         let owner = self.reserve_retained_owner()
             .ok_or(SetKeySecurityError::InsufficientResources)?;
         self.retained_value_owners.push((hive_id, owner));
         Ok(OwnedPreparedSetKeySecurity {
-            hive_id, owner, key, sequence, descriptor, record, entered: false,
+            hive_id, owner, key, stamp, descriptor, record, entered: false,
         })
     }
 
@@ -112,21 +112,21 @@ impl MutableHiveSet {
             *id == prepared.hive_id && *owner == prepared.owner) else {
             return Err((SetKeySecurityError::RetainedPublication, prepared));
         };
-        if !prepared.entered || prepared.sequence != durable_sequence {
+        if !prepared.entered || prepared.stamp.sequence != durable_sequence {
             return Err((SetKeySecurityError::RetainedPublication, prepared));
         }
         let Some(hive) = self.hives.iter_mut().find(|(id, _)| *id == prepared.hive_id)
             .map(|(_, hive)| hive) else {
             return Err((SetKeySecurityError::RetainedPublication, prepared));
         };
-        if hive.sequence.checked_add(1) != Some(prepared.sequence)
+        if hive.sequence.checked_add(1) != Some(prepared.stamp.sequence)
             || hive.key(prepared.key).is_none_or(|key| key.volatile)
         {
             return Err((SetKeySecurityError::RetainedPublication, prepared));
         }
-        let OwnedPreparedSetKeySecurity { key, sequence, descriptor, .. } = prepared;
+        let OwnedPreparedSetKeySecurity { key, stamp, descriptor, .. } = prepared;
         hive.key_mut(key).expect("retained key remains mounted").security_descriptor = Some(descriptor);
-        hive.sequence = sequence;
+        hive.begin_stamped(stamp);
         hive.mark_dirty(key);
         self.retained_value_owners.remove(reservation);
         Ok(())

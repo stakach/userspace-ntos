@@ -16,7 +16,7 @@ fn key_kind_survives_image_subtree_and_additive_overlay() {
     assert_eq!(hive.key_kind(ordinary), Some(KeyKind::Ordinary));
     assert!(hive.set_key_kind(link, KeyKind::SymbolicLink));
     let image = encode_image(&hive);
-    assert_eq!(u16::from_le_bytes(image[10..12].try_into().unwrap()), 3);
+    assert_eq!(u16::from_le_bytes(image[10..12].try_into().unwrap()), 4);
     let restored = decode_image(&image).unwrap();
     assert_eq!(restored.key_kind(restored.open_key("Link").unwrap()), Some(KeyKind::SymbolicLink));
     assert_eq!(restored.key_kind(restored.open_key("Ordinary").unwrap()), Some(KeyKind::Ordinary));
@@ -43,6 +43,10 @@ fn overlay_cannot_change_existing_ordinary_key_into_link() {
 fn schema_two_zero_flags_are_ordinary_and_nonzero_flags_fail_closed() {
     let hive = Hive::new(HiveKind::System);
     let mut image = encode_image(&hive);
+    // Schemas before four have no time at the end of a key record.
+    image.truncate(image.len() - 8);
+    let payload_len = (image.len() - 68) as u64;
+    image[52..60].copy_from_slice(&payload_len.to_le_bytes());
     image[10..12].copy_from_slice(&2u16.to_le_bytes());
     checksums(&mut image);
     let restored = decode_image(&image).unwrap();

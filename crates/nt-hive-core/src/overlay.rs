@@ -75,6 +75,8 @@ struct OverlayKey {
     /// REG_OPTION_CREATE_LINK: the key's target is its `SymbolicLinkValue`.
     symbolic_link: bool,
     detached: bool,
+    /// `LastWriteTime`; 0 when the overlay has no clock.
+    last_write_time: u64,
 }
 
 /// A mutable registry write overlay over a read-only base hive. See the module docs.
@@ -84,6 +86,7 @@ pub struct RegistryOverlay {
     blobs: Vec<Vec<u8>>,
     /// Live symbolic link keys; zero keeps path resolution free of link checks.
     links: usize,
+    clock: Option<crate::WriteClock>,
 }
 
 impl RegistryOverlay {
@@ -93,6 +96,7 @@ impl RegistryOverlay {
             keys: Vec::new(),
             blobs: Vec::new(),
             links: 0,
+            clock: None,
         }
     }
 
@@ -103,7 +107,41 @@ impl RegistryOverlay {
             keys: Vec::with_capacity(n),
             blobs: Vec::new(),
             links: 0,
+            clock: None,
         }
+    }
+
+    /// Stamp every later write with the time `clock` reads.
+    pub fn stamped_by(self, clock: crate::WriteClock) -> Self {
+        Self { clock: Some(clock), ..self }
+    }
+
+    /// Record a change to the live key at `idx`, its values or its subkey list.
+    fn touch(&mut self, idx: usize) {
+        if let Some(clock) = self.clock {
+            self.keys[idx].last_write_time = clock();
+        }
+    }
+
+    /// Record a new or renamed key: its own change, and its parent's when the overlay has it.
+    fn touch_with_parent(&mut self, idx: usize) {
+        self.touch(idx);
+        let parent = self.keys[idx].path.rsplit_once('\\').and_then(|(parent, _)| self.find(parent));
+        if let Some(parent) = parent {
+            self.touch(parent);
+        }
+    }
+
+    /// When the live key at `idx` was last written; 0 when unknown.
+    pub fn last_write_time(&self, idx: usize) -> Option<u64> {
+        self.keys.get(idx).filter(|k| !k.detached).map(|k| k.last_write_time)
+    }
+
+    /// Give the live key at `idx` an explicit time, as `NtSetInformationKey` does.
+    pub fn set_last_write_time(&mut self, idx: usize, time: u64) -> bool {
+        let Some(key) = self.keys.get_mut(idx).filter(|k| !k.detached) else { return false };
+        key.last_write_time = time;
+        true
     }
 
     /// Number of unique value byte blobs retained by the overlay.
@@ -196,6 +234,7 @@ impl RegistryOverlay {
             if core::mem::replace(&mut self.keys[i].symbolic_link, false) {
                 self.links -= 1;
             }
+            self.touch_with_parent(i);
             return (i, true);
         }
         self.keys.push(OverlayKey {
@@ -206,8 +245,11 @@ impl RegistryOverlay {
             volatile,
             symbolic_link: false,
             detached: false,
+            last_write_time: 0,
         });
-        (self.keys.len() - 1, true)
+        let index = self.keys.len() - 1;
+        self.touch_with_parent(index);
+        (index, true)
     }
 
     /// Publish an absent key with already assigned security and class in one memory operation.
@@ -235,8 +277,9 @@ impl RegistryOverlay {
             None => { self.blobs.push(descriptor); self.blobs.len() - 1 },
         });
         let index = self.keys.len();
-        self.keys.push(OverlayKey { path: canon, values: Vec::new(), class_name, security_descriptor, volatile, symbolic_link, detached: false });
+        self.keys.push(OverlayKey { path: canon, values: Vec::new(), class_name, security_descriptor, volatile, symbolic_link, detached: false, last_write_time: 0 });
         self.links += usize::from(symbolic_link);
+        self.touch_with_parent(index);
         Ok(index)
     }
 
@@ -353,6 +396,10 @@ impl RegistryOverlay {
         for (index, path) in moved {
             self.keys[index].path = path;
         }
+        // Only the key itself is renamed; the keys below it just have a new full path.
+        if let Some(index) = self.find(new).filter(|_| count != 0) {
+            self.touch_with_parent(index);
+        }
         Ok(count)
     }
 
@@ -410,6 +457,7 @@ impl RegistryOverlay {
                 deleted: false,
             });
         }
+        self.touch(idx);
         true
     }
 
@@ -446,6 +494,7 @@ impl RegistryOverlay {
             return false;
         };
         k.security_descriptor = Some(data_index);
+        self.touch(idx);
         true
     }
 
@@ -461,6 +510,7 @@ impl RegistryOverlay {
             return false;
         };
         key.class_name = class_name.map(String::from);
+        self.touch(idx);
         true
     }
 
@@ -493,6 +543,7 @@ impl RegistryOverlay {
                 deleted: true,
             });
         }
+        self.touch(idx);
         true
     }
 

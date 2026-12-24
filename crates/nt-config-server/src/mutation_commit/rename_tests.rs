@@ -11,7 +11,7 @@ fn rename(path: &str, name: &str) -> HiveMutation {
 }
 
 /// A server whose hive also holds the given keys, with the mirror imported from it.
-fn server_with(keys: &[&str]) -> CmServer {
+pub(super) fn server_with(keys: &[&str]) -> CmServer {
     let mut server = secured_server();
     let mounted = server.system_hive.as_mut().unwrap();
     for key in keys { mounted.hive.create_key(key); }
@@ -21,7 +21,7 @@ fn server_with(keys: &[&str]) -> CmServer {
     server
 }
 
-fn hive_key(server: &CmServer, path: &str) -> Option<nt_hive_core::CellId> {
+pub(super) fn hive_key(server: &CmServer, path: &str) -> Option<nt_hive_core::CellId> {
     server.system_hive.as_ref().unwrap().hive.open_key(path)
 }
 
@@ -29,7 +29,7 @@ fn mirrored(server: &CmServer, path: &str) -> bool {
     server.cm.registry().open_key(&alloc::format!("{MIRROR}\\{path}")).is_some()
 }
 
-fn commit(server: &mut CmServer, mutations: &[HiveMutation]) -> Result<Vec<u8>, i32> {
+pub(super) fn commit(server: &mut CmServer, mutations: &[HiveMutation]) -> Result<Vec<u8>, i32> {
     let prepared = server.prepare_system_hive_mutations(mutations)?;
     let generation = server.system_hive.as_ref().unwrap().generation;
     server.commit_system_hive_mutations(&prepared.mutations, generation + 1)?;

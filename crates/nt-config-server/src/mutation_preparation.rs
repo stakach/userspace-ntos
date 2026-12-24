@@ -47,6 +47,10 @@ fn copy_mutation(mutation: &HiveMutation) -> Result<HiveMutation, i32> {
         HiveMutation::SetKeySecurity { path, descriptor } => HiveMutation::SetKeySecurity {
             path: string(path)?, descriptor: bytes(descriptor)?,
         },
+        HiveMutation::WriteTime { time } => HiveMutation::WriteTime { time: *time },
+        HiveMutation::SetLastWriteTime { path, time } => HiveMutation::SetLastWriteTime {
+            path: string(path)?, time: *time,
+        },
         HiveMutation::PublishDeviceAction { kind, instance_id } => HiveMutation::PublishDeviceAction {
             kind: *kind, instance_id: string(instance_id)?,
         },
@@ -65,7 +69,7 @@ fn append(
     apply_system_hive_mutation(tx, control_set, &mutation)?;
     if tx.hive().sequence != previous {
         let record = CmServer::encode_system_hive_mutation_log_record(
-            &mutation, control_set, tx.hive().sequence,
+            &mutation, control_set, tx.hive().stamp_at(tx.hive().sequence),
         )?;
         journal.try_reserve_exact(record.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
         journal.extend_from_slice(&record);
