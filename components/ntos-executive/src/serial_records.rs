@@ -65,11 +65,18 @@ fn emit_root_record(record: &[u8]) {
 /// Emit a standalone receipt even if another domain left the serial line incomplete.
 /// Both boundaries and the complete formatted body share one bounded debug syscall.
 /// Rejected formatting emits only a distinct diagnostic, never a partial receipt.
+#[inline]
+pub(crate) fn print_exact_line(args: core::fmt::Arguments<'_>) {
+    print_exact_line_with_capacity::<512>(args);
+}
+
+/// Use a larger bounded buffer only at producers with a wider fixed schema.
 #[cold]
 #[inline(never)]
-pub(crate) fn print_exact_line(args: core::fmt::Arguments<'_>) {
+pub(crate) fn print_exact_line_with_capacity<const CAPACITY: usize>(args: core::fmt::Arguments<'_>) {
     use core::fmt::Write;
-    let mut record = nt_printf::record::RecordBuffer::<512>::new();
+    const { assert!(CAPACITY <= 4096, "debug record exceeds one page"); };
+    let mut record = nt_printf::record::RecordBuffer::<CAPACITY>::new();
     let valid = record.push_bytes(b"\n")
         && record.write_fmt(args).is_ok()
         && !record.bytes()[1..].iter().any(|byte| matches!(*byte, b'\r' | b'\n'))

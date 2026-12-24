@@ -1358,6 +1358,17 @@ static VIDEO_INIT_IMPORT_TRACES: AtomicU64 = AtomicU64::new(0);
 static NTUSER_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
 static DPI_RETURN_TRACES: AtomicU64 = AtomicU64::new(0);
 
+struct Win32kReturnWords<'a>(&'a [u64]);
+
+impl core::fmt::Display for Win32kReturnWords<'_> {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for &value in self.0 {
+            write!(formatter, "/0x{:08x}0x{:08x}", (value >> 32) as u32, value as u32)?;
+        }
+        Ok(())
+    }
+}
+
 /// Diagnose selected handler returns across nested calls.
 /// These identities are observations only; the page and Reply owners remain authoritative.
 unsafe fn trace_selected_win32k_return(
@@ -1374,12 +1385,12 @@ unsafe fn trace_selected_win32k_return(
         if !failed_terminal
             && NTUSER_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24
         { return; }
-        b"[ntuser-real-return] phase=".as_slice()
+        "[ntuser-real-return] phase="
     } else if ssn == SSN_NT_USER_GET_THREAD_DPI_AWARENESS_CONTEXT {
         // #612: identify the first lost DPI handler proof before the later
         // observer QueryWindow Busy flood. This is a diagnostic, not authority.
         if DPI_RETURN_TRACES.fetch_add(1, Ordering::Relaxed) >= 24 { return; }
-        b"[dpi-awareness-return] phase=".as_slice()
+        "[dpi-awareness-return] phase="
     } else if ssn == SSN_NT_GDI_GET_TEXT_EXTENT_EX_W && phase == b"terminal" {
         static TEXT_EXTENT_PUBLISHED: AtomicU64 = AtomicU64::new(0);
         static TEXT_EXTENT_UNPUBLISHED: AtomicU64 = AtomicU64::new(0);
@@ -1387,53 +1398,56 @@ unsafe fn trace_selected_win32k_return(
         if counter.fetch_add(1, Ordering::Relaxed) >= 24 {
             return;
         }
-        b"[text-extent-return] phase=".as_slice()
+        "[text-extent-return] phase="
     } else {
+        return;
+    };
+    let Ok(phase) = core::str::from_utf8(phase) else {
         return;
     };
     let sh = WIN32K_SHARED_VADDR;
     let frame = (sh + SH_USER_CALLBACK) as *const nt_user_callback::CallbackFrame;
     let current = read_volatile(core::ptr::addr_of!((*frame).header));
     let provider = registered_provider_wait_domain();
-    print_str(label); print_str(phase);
-    print_str(b" dispatch/ssn/result/owner/handler/terminal/published=");
-    for value in [dispatch_id, ssn, result, u64::from(owner.is_some()),
-                  u64::from(handler_return), u64::from(terminal_page.is_some()),
-                  u64::from(published)] {
-        print_str(b"/"); print_win32k_hex64(value);
-    }
-    print_str(b" original-pi/pid/gen/tid/badge/domain/gen=");
-    for value in [owner.map_or(0, |owner| u64::from(owner.client_pi)),
-                  owner.map_or(0, |owner| owner.process_id),
-                  owner.map_or(0, |owner| owner.process_generation),
-                  owner.map_or(0, |owner| owner.thread_id),
-                  owner.map_or(0, |owner| owner.client_badge),
-                  owner.map_or(0, |owner| owner.provider_domain),
-                  owner.map_or(0, |owner| owner.provider_generation)] {
-        print_str(b"/"); print_win32k_hex64(value);
-    }
-    print_str(b" terminal-pi/pid/gen/tid/badge/domain/gen=");
-    for value in [terminal_page.map_or(0, |page| u64::from(page.client_pi)),
-                  terminal_page.map_or(0, |page| page.process_id),
-                  terminal_page.map_or(0, |page| page.process_generation),
-                  terminal_page.map_or(0, |page| page.thread_id),
-                  terminal_page.map_or(0, |page| page.client_badge),
-                  terminal_page.map_or(0, |page| page.provider_domain),
-                  terminal_page.map_or(0, |page| page.provider_generation)] {
-        print_str(b"/"); print_win32k_hex64(value);
-    }
-    print_str(b" current-id/ssn/pi/tid/badge/kind/domain/gen=");
-    for value in [current.dispatch_id,
-                  read_volatile((sh + SH_REQ_SSN) as *const u64),
-                  read_volatile((sh + SH_REQ_CLIENT_PI) as *const u64),
-                  read_volatile((sh + SH_REQ_THREAD_ID) as *const u64),
-                  current.client_badge,
-                  read_volatile((sh + SH_REQ_KIND) as *const u64),
-                  provider.map_or(0, |provider| provider.domain),
-                  provider.map_or(0, |provider| provider.generation)] {
-        print_str(b"/"); print_win32k_hex64(value);
-    }
-    print_str(b"\n");
+    let page_words = |page: Option<nt_user_callback::ProviderPageIdentity>| {
+        page.map_or([0; 7], |page| {
+            [
+                u64::from(page.client_pi),
+                page.process_id,
+                page.process_generation,
+                page.thread_id,
+                page.client_badge,
+                page.provider_domain,
+                page.provider_generation,
+            ]
+        })
+    };
+    crate::serial_records::print_exact_line_with_capacity::<1024>(format_args!(
+        "{label}{phase} dispatch/ssn/result/owner/handler/terminal/published={} \
+         original-pi/pid/gen/tid/badge/domain/gen={} terminal-pi/pid/gen/tid/badge/domain/gen={} \
+         current-id/ssn/pi/tid/badge/kind/domain/gen={}",
+        Win32kReturnWords(&[
+            dispatch_id,
+            ssn,
+            result,
+            u64::from(owner.is_some()),
+            u64::from(handler_return),
+            u64::from(terminal_page.is_some()),
+            u64::from(published),
+        ]),
+        Win32kReturnWords(&page_words(owner)),
+        Win32kReturnWords(&page_words(terminal_page)),
+        Win32kReturnWords(&[
+            current.dispatch_id,
+            read_volatile((sh + SH_REQ_SSN) as *const u64),
+            read_volatile((sh + SH_REQ_CLIENT_PI) as *const u64),
+            read_volatile((sh + SH_REQ_THREAD_ID) as *const u64),
+            current.client_badge,
+            read_volatile((sh + SH_REQ_KIND) as *const u64),
+            provider.map_or(0, |provider| provider.domain),
+            provider.map_or(0, |provider| provider.generation),
+        ]),
+    ));
 }
 unsafe fn trace_video_init_import(
     phase: &[u8], device: u64, selector: u64, status: u64, information: u64,

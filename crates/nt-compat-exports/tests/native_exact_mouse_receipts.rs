@@ -25,13 +25,15 @@ fn class_button_receipt_is_a_bounded_standalone_serial_record() {
     // rather than failing to compile because the new formatter does not exist.
     let exact_line = function(SERIAL, "pub(crate) fn print_exact_line(").unwrap_or(
         "pub(crate) fn print_exact_line(_: core::fmt::Arguments<'_>) { panic!(\"missing exact-line formatter\") }");
+    let exact_line_with_capacity = function(SERIAL, "pub(crate) fn print_exact_line_with_capacity<")
+        .unwrap_or("");
     let emit_root = function(SERIAL, "fn emit_root_record(").unwrap_or(
         "fn emit_root_record(record: &[u8]) { sel4_rt::print_record(record); }");
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../nt-printf/src/record.rs");
     let fixture = format!(
         "#[path={path:?}] pub mod record;\n{SUPPORT}\n\
-         mod serial_records {{ use super::*; {ROOT_SUPPORT} {emit_root} {exact_line} }}\n\
+         mod serial_records {{ use super::*; {ROOT_SUPPORT} {emit_root} {exact_line} {exact_line_with_capacity} }}\n\
          {writer}\n{CASES}");
     let directory = std::env::temp_dir().join(format!("nt-exact-mouse-receipts-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
