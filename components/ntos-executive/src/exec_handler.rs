@@ -4474,7 +4474,7 @@ impl ExecNtHandler {
         write_field!(keyed_release_wait_timeout, PendingWaitTimeout::none());
         write_field!(delay_requested, false);
         write_field!(delay_interval_100ns, 0);
-        write_field!(delay_alertable, false);
+        write_field!(delay_continuation, None);
         write_field!(thread_alert_wait, None);
         write_field!(io_completion_park_port, -1);
         write_field!(io_completion_key_out, 0);
@@ -8979,6 +8979,22 @@ impl ExecNtHandler {
             .executable_by_badge(badge)
             .map(|runtime| runtime.tcb)
             .filter(|&tcb| tcb > 1)
+    }
+
+    /// Where the current syscall resumes once a user APC routine returns.
+    pub(crate) fn current_user_apc_continuation(
+        &self,
+    ) -> nt_thread_start::amd64_context::UserApcContinuation {
+        use nt_thread_start::amd64_context::UserApcContinuation;
+        if self.current_native_call_transport {
+            UserApcContinuation::NativeCall
+        } else {
+            UserApcContinuation::Fault {
+                resume_ip: self.current_resume_ip,
+                resume_sp: self.current_sp,
+                resume_flags: self.current_flags,
+            }
+        }
     }
 
     pub(crate) unsafe fn try_deliver_current_user_apc(
@@ -39605,7 +39621,8 @@ impl ExecNtHandler {
                 } => {
                     self.delay_requested = true;
                     self.delay_interval_100ns = interval_100ns;
-                    self.delay_alertable = alertable;
+                    self.delay_continuation =
+                        alertable.then(|| self.current_user_apc_continuation());
                     0
                 }
             },

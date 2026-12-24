@@ -1604,7 +1604,36 @@ unsafe fn observe_timer_call(
     })
 }
 
-/// Read-only forward scan for a Parked row whose deadline is due. A stale cursor refuses
+/// How a due delay returns to its caller.
+#[derive(Clone, Copy)]
+pub(crate) enum TimerReturn {
+    Status(u32),
+    /// A user APC frame is installed in the caller's context; the Reply must carry no words.
+    UserApc,
+}
+
+impl TimerReturn {
+    pub(crate) fn status(self) -> u32 {
+        match self {
+            Self::Status(status) => status,
+            Self::UserApc => crate::delay_apc::STATUS_USER_APC,
+        }
+    }
+}
+
+/// Make `caller`'s Parked delay due now. Any other phase, including an entered due claim,
+/// refuses unchanged.
+pub(crate) unsafe fn alert_parked_timer(caller: Binding) -> Result<(), Error> {
+    let queue = &mut *core::ptr::addr_of_mut!(TIMER_CALL_QUEUE);
+    let alerted = (&*core::ptr::addr_of!(CALLS)).iter().flatten().any(|row| {
+        row.binding == caller && matches!(row.deferred_timer.as_ref(),
+            Some(DeferredTimerPhase::Parked(owner))
+                if timer_id_matches_call(row, owner.id()) && owner.alert(queue))
+    });
+    if alerted { Ok(()) } else { Err(Error::Admission) }
+}
+
+/// Read-only forward scan for a Parked row that is due. A stale cursor refuses
 /// instead of wrapping to another owner; the later bind re-observes the row.
 pub(crate) unsafe fn next_parked_timer_due_after(
     after: Option<TimerId>,
@@ -1620,7 +1649,8 @@ pub(crate) unsafe fn next_parked_timer_due_after(
         let Some(DeferredTimerPhase::Parked(owner)) = row.deferred_timer.as_ref() else {
             return None;
         };
-        (timer_id_matches_call(row, owner.id()) && owner.waiter().deadline.is_due(now))
+        (timer_id_matches_call(row, owner.id())
+            && owner.is_due(&*core::ptr::addr_of!(TIMER_CALL_QUEUE), now))
             .then_some(owner.id())
     })
 }
@@ -1733,10 +1763,18 @@ pub(crate) unsafe fn reoffer_timer_due_no_effect(
     }
 }
 
-/// Send STATUS_SUCCESS on the hosted Reply at most once. The attempt is recorded before the
+/// Send the delay's result on the hosted Reply at most once. The attempt is recorded before the
 /// effect, so a failed or uncertain send is never resent; settlement retries go through
 /// `finish_acknowledged_deferred_timer_reply`.
-pub(crate) unsafe fn reply_deferred_timer(id: TimerId, job: LiveJobId) -> Result<(), Error> {
+pub(crate) unsafe fn reply_deferred_timer(
+    id: TimerId,
+    job: LiveJobId,
+    result: TimerReturn,
+) -> Result<(), Error> {
+    let (msginfo, status) = match result {
+        TimerReturn::Status(status) => (1, u64::from(status)),
+        TimerReturn::UserApc => (0, 0),
+    };
     let index = timer_row_index(id)?;
     let row = (&mut *core::ptr::addr_of_mut!(CALLS))[index].as_mut().ok_or(Error::Admission)?;
     if !timer_id_matches_call(row, id)
@@ -1759,7 +1797,7 @@ pub(crate) unsafe fn reply_deferred_timer(id: TimerId, job: LiveJobId) -> Result
             |reply| {
                 *reply_attempted = true;
                 drop(saved);
-                if crate::reply_on(reply, 1, 0, 0, 0, 0) == 0 {
+                if crate::reply_on(reply, msginfo, status, 0, 0, 0) == 0 {
                     IngressReplyObservation::Acknowledged
                 } else {
                     IngressReplyObservation::Indeterminate

@@ -262,6 +262,19 @@ fn native_delay_ingress_uses_timer_call_ownership() {
                 crate::PARKED_TRACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
+        mod nt_thread_start {
+            pub mod amd64_context { #[derive(Clone, Copy)] pub struct UserApcContinuation; }
+        }
+        static RECORDED_DELAYS: AtomicU64 = AtomicU64::new(0);
+        static RESERVE_OK: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(true);
+        mod delay_apc {
+            pub fn reserve() -> bool { crate::RESERVE_OK.load(crate::Ordering::Relaxed) }
+            pub fn parked(_: &mut crate::ExecNtHandler, _: crate::Binding,
+                _: Option<crate::nt_thread_start::amd64_context::UserApcContinuation>) {
+                crate::RECORDED_DELAYS.fetch_add(1, crate::Ordering::Relaxed);
+            }
+        }
         fn reply_parked_syscall(_: u64, _: u64) -> bool {
             HOSTED_REPLY_SENDS.fetch_add(1, Ordering::Relaxed);
             true
@@ -273,6 +286,7 @@ fn native_delay_ingress_uses_timer_call_ownership() {
             HOSTED_REPLY_SENDS.store(0, Ordering::Relaxed);
             MARKED_WAITING.store(0, Ordering::Relaxed);
             PARKED_TRACES.store(0, Ordering::Relaxed);
+            RECORDED_DELAYS.store(0, Ordering::Relaxed);
             REPLY_MAIN_SLOT.store(300, Ordering::Relaxed);
             *PARK_ARGS.lock().unwrap() = None;
         }
@@ -299,8 +313,25 @@ fn native_delay_ingress_uses_timer_call_ownership() {
             PARK_BOUNDARY_MODE.store(mode, Ordering::Relaxed);
             REPLY_MAIN_SLOT.store(reply, Ordering::Relaxed);
             let mut handler = ExecNtHandler { badge: 200, tid: 7 };
-            unsafe { delay_park(&mut handler, runtime(), nt_delay_execution::Deadline(200), reply) }
+            unsafe { delay_park(&mut handler, runtime(), nt_delay_execution::Deadline(200), reply, None) }
                 .class()
+        }
+
+        #[test]
+        fn a_delay_is_recorded_unless_its_park_had_no_effect() {
+            for (mode, recorded) in [(0, 1), (1, 0), (2, 1), (3, 1)] {
+                park(mode, 300);
+                assert_eq!(RECORDED_DELAYS.load(Ordering::Relaxed), recorded, "mode {mode}");
+            }
+            reset();
+            RESERVE_OK.store(false, Ordering::Relaxed);
+            let mut handler = ExecNtHandler { badge: 200, tid: 7 };
+            let class = unsafe { delay_park(&mut handler, runtime(),
+                nt_delay_execution::Deadline(200), 300,
+                Some(nt_thread_start::amd64_context::UserApcContinuation)) }.class();
+            RESERVE_OK.store(true, Ordering::Relaxed);
+            assert_eq!(class, ParkClass::NoEffect);
+            assert_eq!(PARK_BOUNDARY_CALLS.load(Ordering::Relaxed), 0);
         }
 
         #[test]
@@ -349,7 +380,7 @@ fn native_delay_ingress_uses_timer_call_ownership() {
             reset();
             let mut handler = ExecNtHandler { badge: 201, tid: 7 };
             let class = unsafe { delay_park(&mut handler, runtime(),
-                nt_delay_execution::Deadline(200), 300) }.class();
+                nt_delay_execution::Deadline(200), 300, None) }.class();
             assert_eq!(class, ParkClass::NoEffect);
             assert_eq!(PARK_BOUNDARY_CALLS.load(Ordering::Relaxed), 0);
         }

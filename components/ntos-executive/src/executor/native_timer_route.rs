@@ -54,6 +54,8 @@ pub(super) struct TimerCallOwner {
     refused_settlement: Option<LiveHostedReplySettlementObservation>,
     settlement: Option<LiveJobSettlement>,
     reply_attempted: bool,
+    /// The status the delay returns with, once its Reply is attempted.
+    status: u32,
     hosted_reply_acknowledged: bool,
     // The supervisor Reply identity named by the fault binding lives in this table.
     _fault_replies: RootReplySlotTable,
@@ -123,7 +125,7 @@ impl NativeWorkerProbe {
         let Ok(owner) = try_box(TimerCallOwner {
             phase: TimerRoutePhase::NoEffectPending, id, job: None, ticket: None,
             no_effect: None, run: None, refused_terminal: None, refused_settlement: None,
-            settlement: None, reply_attempted: false, hosted_reply_acknowledged: false,
+            settlement: None, reply_attempted: false, status: 0, hosted_reply_acknowledged: false,
             _fault_replies: fault_replies,
         }, b"timer-call-owner") else { return false; };
 
@@ -314,7 +316,7 @@ impl NativeWorkerProbe {
         }
     }
 
-    /// Send STATUS_SUCCESS once, then settle. Later turns only observe and settle.
+    /// Send the delay's result once, then settle. Later turns only observe and settle.
     unsafe fn send_and_settle_timer_reply(&mut self, nt_handler: &mut ExecNtHandler) {
         let Some(executor) = self.timer.executor else { return; };
         let Some(owner) = self.timer_call.as_mut() else { return; };
@@ -322,7 +324,10 @@ impl NativeWorkerProbe {
         let (id, Some(job)) = (owner.id, owner.job) else { return; };
         if !owner.reply_attempted {
             owner.reply_attempted = true;
-            owner.hosted_reply_acknowledged = unsafe { reply_deferred_timer(id, job) }.is_ok();
+            let result = unsafe { crate::delay_apc::complete(nt_handler, id.caller()) };
+            owner.status = result.status();
+            owner.hosted_reply_acknowledged =
+                unsafe { reply_deferred_timer(id, job, result) }.is_ok();
         }
         if !owner.hosted_reply_acknowledged {
             if !matches!(unsafe { finish_acknowledged_deferred_timer_reply(id, job) }, Ok(true)) {
@@ -353,6 +358,7 @@ impl NativeWorkerProbe {
                 }
             }
         }
+        let status = owner.status;
         let settlement = owner.settlement.take().expect("checked settlement");
         let waiter = match unsafe { finish_deferred_timer(id, settlement) } {
             Ok(waiter) => waiter,
@@ -384,7 +390,9 @@ impl NativeWorkerProbe {
             crate::print_u64(caller.badge);
             crate::print_str(b" seq=");
             crate::print_u64(id.admission_sequence());
-            crate::print_str(b" status=0x0 latency_100ns=");
+            crate::print_str(b" status=");
+            crate::print_hex(status);
+            crate::print_str(b" latency_100ns=");
             crate::print_u64(latency);
             crate::print_str(b"\n");
         }

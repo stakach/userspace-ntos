@@ -316,6 +316,20 @@ impl<R: Copy + Eq> ParkedTimerCall<R> {
         self.waiter
     }
 
+    /// Whether this row's wait can end now, by deadline or alert.
+    pub fn is_due(
+        &self,
+        queue: &Queue<TimerCallId<R>>,
+        now: nt_delay_execution::TimeSnapshot,
+    ) -> bool {
+        queue.identity() == Some(self.queue_identity) && queue.is_due_exact(self.waiter, now)
+    }
+
+    /// End this wait early. It stays parked here until its ordinary due claim.
+    pub fn alert(&self, queue: &mut Queue<TimerCallId<R>>) -> bool {
+        queue.alert_executor_waiting_exact(self.queue_identity, self.waiter)
+    }
+
     /// Atomically enter only this CALLS owner's due row. A foreign queue with copied fields
     /// cannot claim or strand another wait; a refusal returns the still-parked owner.
     pub fn begin_due_exact(
@@ -1297,6 +1311,25 @@ mod tests {
         assert!(queue.due_claim_is_current(first_due));
         assert_eq!(replies.state(first_reply), Ok(RootReplySlotState::Used));
         assert_eq!(queue.waiting_by_sequence(second.waiter().sequence), Some(second.waiter()));
+    }
+
+    #[test]
+    fn alerted_timer_is_due_before_its_deadline_on_its_own_queue_only() {
+        let early = TimeSnapshot { monotonic_100ns: 0, ..now() };
+        let mut replies = RootReplySlotTable::new(1).unwrap();
+        let reply = replies.insert_used(0x150).unwrap();
+        let mut queue = Queue::new();
+        let parked = park(
+            prepare(&mut queue, &replies, reply, caller(10), 1, 11),
+            &mut queue, &replies,
+        );
+        let id = parked.id();
+        assert!(!parked.is_due(&queue, early));
+        assert!(!parked.alert(&mut Queue::new()));
+        assert!(!parked.is_due(&queue, early));
+        assert!(parked.alert(&mut queue));
+        assert!(parked.is_due(&queue, early));
+        assert!(parked.begin_due_exact(&mut queue, early, &replies, observed(id)).is_ok());
     }
 
     #[test]

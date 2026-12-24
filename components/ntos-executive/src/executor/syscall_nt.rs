@@ -156,7 +156,7 @@ pub(super) unsafe fn syscall_nt_route(
     nt_handler.keyed_release_wait_timeout = PendingWaitTimeout::none();
     nt_handler.delay_requested = false;
     nt_handler.delay_interval_100ns = 0;
-    nt_handler.delay_alertable = false;
+    nt_handler.delay_continuation = None;
     nt_handler.thread_alert_wait = None;
     nt_handler.io_completion_park_port = -1;
     nt_handler.io_completion_key_out = 0;
@@ -1265,6 +1265,7 @@ pub(super) unsafe fn syscall_nt_route(
         );
         if !deadline.is_due(now) {
             sc.park_delay_deadline = Some(deadline);
+            sc.park_delay_continuation = nt_handler.delay_continuation;
         }
     }
     sc.park_thread_alert_deadline = nt_handler.thread_alert_wait.take();

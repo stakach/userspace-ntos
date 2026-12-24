@@ -100,6 +100,7 @@ pub(crate) use hosted::{
     timer_call_next_deadline, park_timer_call, TimerParkFailure, reconcile_committed_timer_park,
     next_parked_timer_due_after, bind_timer_due, reoffer_timer_due_no_effect,
     reply_deferred_timer, finish_acknowledged_deferred_timer_reply, finish_deferred_timer,
+    alert_parked_timer, TimerReturn,
     cancel_parked_timer_for_thread, has_deferred_timer_thread, has_deferred_timer_process,
     deferred_timer_ticket,
 };

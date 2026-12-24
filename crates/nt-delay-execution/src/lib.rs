@@ -140,6 +140,14 @@ struct WaitSlot<E> {
     waiter: Waiter<E>,
     phase: WaitPhase,
     due_attempt: u64,
+    /// The wait ends now, whatever its deadline.
+    alerted: bool,
+}
+
+impl<E: Copy> WaitSlot<E> {
+    fn is_due(&self, now: TimeSnapshot) -> bool {
+        self.phase == WaitPhase::Waiting && (self.alerted || self.waiter.deadline.is_due(now))
+    }
 }
 
 /// A due effect entered for this exact queue record. Only the queue can mint it.
@@ -295,6 +303,7 @@ impl<E: Copy + Eq> Queue<E> {
             waiter,
             phase,
             due_attempt: 0,
+            alerted: false,
         });
         if let Some(slot) = free_slot {
             self.slots[slot] = entry;
@@ -381,8 +390,44 @@ impl<E: Copy + Eq> Queue<E> {
             .iter()
             .flatten()
             .filter(|slot| slot.phase == WaitPhase::Waiting)
-            .filter_map(|slot| slot.waiter.deadline.monotonic_target(now))
+            .filter_map(|slot| {
+                if slot.alerted {
+                    Some(now.monotonic_100ns)
+                } else {
+                    slot.waiter.deadline.monotonic_target(now)
+                }
+            })
             .min()
+    }
+
+    /// End one exact wait early. Its owner still claims, completes and retires it as due.
+    /// An entered, cancelled, replaced or foreign wait refuses unchanged.
+    pub fn alert_executor_waiting_exact(
+        &mut self,
+        queue_identity: NonZeroU64,
+        expected: Waiter<E>,
+    ) -> bool {
+        if self.identity != queue_identity.get() {
+            return false;
+        }
+        let Some(slot) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|slot| slot.phase == WaitPhase::Waiting && slot.waiter == expected)
+        else {
+            return false;
+        };
+        slot.alerted = true;
+        true
+    }
+
+    /// Whether this exact wait could enter a due claim now.
+    pub fn is_due_exact(&self, expected: Waiter<E>, now: TimeSnapshot) -> bool {
+        self.slots
+            .iter()
+            .flatten()
+            .any(|slot| slot.waiter == expected && slot.is_due(now))
     }
 
     /// Read the queue-issued entry only before a due or cancellation effect has
@@ -431,10 +476,10 @@ impl<E: Copy + Eq> Queue<E> {
             .iter()
             .enumerate()
             .filter_map(|(index, slot)| {
-                slot.filter(|slot| slot.phase == WaitPhase::Waiting)
+                slot.filter(|slot| slot.is_due(now))
                     .map(|slot| (index, slot.waiter))
             })
-            .filter(|(_, waiter)| matches_waiter(*waiter) && waiter.deadline.is_due(now))
+            .filter(|(_, waiter)| matches_waiter(*waiter))
             .min_by_key(|(_, waiter)| (waiter.deadline.ordering_key(now), waiter.sequence))
             .map(|(index, _)| index)?;
         let next_attempt = self.next_due_attempt.checked_add(1)?;
@@ -677,6 +722,9 @@ impl<E: Copy + Eq> Queue<E> {
     }
 }
 
+#[cfg(test)]
+#[path = "queue_alert_tests.rs"]
+mod queue_alert_tests;
 #[cfg(test)]
 #[path = "queue_reservation_tests.rs"]
 mod queue_reservation_tests;
