@@ -267,11 +267,11 @@ fn main() -> ExitCode {
             .expect("every canonical syscall has an exact argument count");
         if matches!(
             syscall.name,
-            "NtInitializeNlsFiles" | "NtGetNlsSectionPtr" | "NtCreateUserProcess"
+            "NtInitializeNlsFiles" | "NtGetNlsSectionPtr" | "NtCreateUserProcess" | "NtDeleteFile"
         ) {
             // These named Nt exports are sequences of other native services inside ntdll (the
-            // NLS file mappings, combined process-and-thread creation). They retain the shared
-            // ABI name/arity but must never enter the native service table. Check the emitted
+            // NLS file mappings, combined process-and-thread creation, open-and-close
+            // deletion). They retain the shared ABI name/arity but must never enter the native service table. Check the emitted
             // PE, not just the Rust source.
             check(
                 !image
