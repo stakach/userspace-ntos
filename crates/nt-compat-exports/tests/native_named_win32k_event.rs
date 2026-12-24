@@ -1,6 +1,6 @@
 const WIN32K: &str = include_str!("../../../components/ntos-executive/src/win32k_subsystem.rs");
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
-const EXEC: &str = include_str!("../../../components/ntos-executive/src/exec_named_events.rs");
+const EXEC: &str = include_str!("../../../components/ntos-executive/src/exec_named_objects.rs");
 
 #[test]
 fn win32k_named_event_create_preserves_root_name_and_security_descriptor() {

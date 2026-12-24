@@ -178,7 +178,7 @@ mod named_directories;
 mod named_symbolic_links;
 #[path = "exec_named_object_refusal.rs"]
 pub(crate) mod named_object_refusal;
-#[path = "exec_named_events.rs"]
+#[path = "exec_named_objects.rs"]
 mod named_events;
 #[path = "exec_event_terminal_receipt.rs"]
 mod event_terminal_receipt;
