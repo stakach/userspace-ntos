@@ -59,6 +59,8 @@ pub enum NativeService {
     NtDuplicateObject,
     NtWaitForSingleObject,
     NtWaitForMultipleObjects,
+    /// The same wait over an array of `LONG` handles.
+    NtWaitForMultipleObjects32,
     NtSignalAndWaitForSingleObject,
     NtQueryObject,
     // Global atom table
@@ -390,6 +392,7 @@ impl NativeService {
             NtDuplicateObject => "NtDuplicateObject",
             NtWaitForSingleObject => "NtWaitForSingleObject",
             NtWaitForMultipleObjects => "NtWaitForMultipleObjects",
+            NtWaitForMultipleObjects32 => "NtWaitForMultipleObjects32",
             NtSignalAndWaitForSingleObject => "NtSignalAndWaitForSingleObject",
             NtQueryObject => "NtQueryObject",
             NtAddAtom => "NtAddAtom",
@@ -675,6 +678,7 @@ impl NativeService {
         NativeService::NtSetInformationFile,
         NativeService::NtFlushBuffersFile,
         NativeService::NtFlushBuffersFileEx,
+        NativeService::NtWaitForMultipleObjects32,
         NativeService::NtCreateIoCompletion,
         NativeService::NtOpenIoCompletion,
         NativeService::NtQueryIoCompletion,

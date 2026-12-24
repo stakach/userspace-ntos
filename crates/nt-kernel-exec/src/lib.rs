@@ -77,6 +77,7 @@ pub mod user_cursor;
 pub mod user_string;
 pub mod user_window_list;
 pub mod uuid_v1;
+pub mod wait_handle_array;
 pub mod win32k_lane_context;
 pub mod win32k_staged_output;
 pub mod win32k_class_output;

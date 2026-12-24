@@ -10,6 +10,7 @@ use nt_address_space::placeholder::PlaceholderUse;
 use nt_address_space::view_space::{UnmappedSpace, ViewSpace};
 use crate::provider_local_event::trace as trace_provider_local_event;
 use nt_io_abi::major;
+use nt_kernel_exec::wait_handle_array::{long_to_handle, WaitHandleWidth};
 use nt_io_manager::{LocalFileObject, PendingFileRoute};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -12158,6 +12159,7 @@ impl ExecNtHandler {
         &mut self,
         count: u32,
         handle_array: u64,
+        handle_width: WaitHandleWidth,
         wait_type: u32,
         alertable: bool,
         timeout_ptr: u64,
@@ -12175,7 +12177,7 @@ impl ExecNtHandler {
         if handle_array == 0 {
             return STATUS_ACCESS_VIOLATION;
         }
-        if handle_array & 7 != 0 {
+        if !handle_width.aligned(handle_array) {
             return STATUS_DATATYPE_MISALIGNMENT;
         }
 
@@ -12183,10 +12185,15 @@ impl ExecNtHandler {
         // cannot retarget later entries while the kernel references the earlier ones.
         let count = count as usize;
         for index in 0..count {
-            let Some(address) = handle_array.checked_add((index as u64) * 8) else {
+            let Some(address) = handle_width.entry(handle_array, index) else {
                 return STATUS_ACCESS_VIOLATION;
             };
-            self.wait_capture_handles[index] = match unsafe { self.capture_user_u64(address) } {
+            let captured = match handle_width {
+                WaitHandleWidth::Handle => unsafe { self.capture_user_u64(address) },
+                WaitHandleWidth::Long =>
+                    unsafe { self.capture_user_u32(address) }.map(long_to_handle),
+            };
+            self.wait_capture_handles[index] = match captured {
                 Ok(handle) => handle,
                 Err(status) => return status,
             };
@@ -39285,9 +39292,15 @@ impl ExecNtHandler {
                 );
                 status
             }
-            NativeService::NtWaitForMultipleObjects => self.begin_multiple_object_wait(
+            NativeService::NtWaitForMultipleObjects
+            | NativeService::NtWaitForMultipleObjects32 => self.begin_multiple_object_wait(
                 nt_ulong_arg(args[0]),
                 args[1],
+                if ctx.service == NativeService::NtWaitForMultipleObjects32 {
+                    WaitHandleWidth::Long
+                } else {
+                    WaitHandleWidth::Handle
+                },
                 nt_ulong_arg(args[2]),
                 nt_boolean_arg(args[3]),
                 args[4],

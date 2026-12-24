@@ -56,8 +56,8 @@ input.
 - `NtTraceEvent` is the ReactOS four-argument ABI `(ULONG handle, ULONG flags, ULONG header_length,
   EVENT_TRACE_HEADER*)`; Wine marks it as a bare stub.
 - `NtWaitForMultipleObjects32` is the ReactOS five-argument WOW64 adapter ABI `(ULONG count,
-  LONG32* handles, WAIT_TYPE, BOOLEAN alertable, LARGE_INTEGER*)`; handles must be widened, not
-  pointer-cast.
+  LONG32* handles, WAIT_TYPE, BOOLEAN alertable, LARGE_INTEGER*)`; handles are widened with their
+  sign, not pointer-cast.
 - `_vsnprintf_s` has five arguments `(char*, size_t, size_t count, const char*, va_list)`. The
   pinned Wine spec incorrectly records four; Wine's implementation and CRT header are authoritative.
 - `_fltused` is a writable 32-bit data export initialized to `0x9875`, not a callable Wine stub.
@@ -75,14 +75,14 @@ mechanism, and alias land atomically. No unsupported service is exported with a 
 failure body.
 
 Current frontier (2026-12-25): 347 of the 372 baseline names are exported and 25 remain absent. The
-ledger records 172 implemented, 55 alias, 61 exported-untested, 59 exported-unsupported, 19 planned,
+ledger records 173 implemented, 56 alias, 61 exported-untested, 57 exported-unsupported, 19 planned,
 and 6 ABI-blocked rows. The fixed 372-name baseline and classification hashes remain unchanged.
 Group notes below describe behaviour; the catalog state is authoritative for test coverage.
 
 | group | count | mechanism and initial exact contract |
 |---|---:|---|
 | `K-security` | 3 | Audit access captures type lists/mapping and returns granted access, access status, and generate-on-close under real privilege policy. Token comparison uses token-equivalence rules. LowBox creation requires a restricted AppContainer token, capabilities, and allowed-handle set. |
-| `K-thread` | 14 | Alert/resume/APC operations reference real threads, preserve suspend counts, consume reserve objects atomically, and wake only the matching alertable wait. `NtQueryMutant` initially supports only exact-size `MutantBasicInformation`. CreateThreadEx publishes TEB/client-ID attributes. Worker-factory readiness waits for a real factory object. |
+| `K-thread` | 14 | Alert/resume/APC operations reference real threads, preserve suspend counts, consume reserve objects atomically, and wake only the matching alertable wait. `NtQueryMutant` initially supports only exact-size `MutantBasicInformation`. CreateThreadEx publishes TEB/client-ID attributes. Worker-factory readiness waits for a real factory object. `NtWaitForMultipleObjects32` is the same wait as `NtWaitForMultipleObjects` over packed `LONG` handles. |
 | `K-object` | 2 | Reserve objects are typed, quota-owned, one-shot APC/IOCP resources. Object comparison succeeds only for the same canonical object and otherwise returns `STATUS_NOT_SAME_OBJECT`. |
 | `K-vm` | 7 | Extended allocation/map/section calls capture and validate every parameter record; count zero may share the canonical operation. Mapped-file comparison distinguishes unmapped, private, different-file, and same-file views. Unmap accepts only documented placeholder/boost flags. Process write-buffer flush is a real cross-CPU barrier. |
 | `K-process` | 3 | Process/thread enumeration follows canonical live object order and ends with `STATUS_NO_MORE_ENTRIES`. CreateUserProcess implements the complete `PS_CREATE_INFO` state machine and `PS_ATTRIBUTE_LIST`, publishes both handles atomically, and reports failure-state fields before rollback. |
