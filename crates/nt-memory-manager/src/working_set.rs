@@ -1,5 +1,7 @@
 use alloc::vec::Vec;
 
+use crate::paging_file::{PagingFiles, PagingSlot};
+
 pub const WORKING_SET_PAGE_SIZE: u64 = 0x1000;
 pub const FLUID_WORKING_SET_PAGES: u64 = 8;
 pub const DEFAULT_WORKING_SET_MINIMUM_PAGES: u64 = 20;
@@ -328,6 +330,10 @@ pub struct PagefilePage {
 mod pagefile_retirement;
 pub use pagefile_retirement::{PagefileRetirement, PagefileRetirementIo};
 
+#[path = "paged_out.rs"]
+mod paged_out;
+pub use paged_out::{PageResidency, PageTransfer, STATUS_PAGE_BUSY};
+
 static NEXT_PAGEFILE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 fn allocate_pagefile_id(counter: &core::sync::atomic::AtomicU64) -> Result<u64, u32> {
@@ -348,7 +354,14 @@ fn allocate_pagefile_id(counter: &core::sync::atomic::AtomicU64) -> Result<u64, 
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PagefileState {
+    /// In a frame only.
     Available,
+    Writing(PagingSlot),
+    /// In a frame and in a paging file.
+    Standby(PagingSlot),
+    /// In a paging file only; the record has no backing frame.
+    Paged(PagingSlot),
+    Reading(PagingSlot),
     Retiring { unmapped: bool, revoked: bool },
 }
 
@@ -397,6 +410,7 @@ pub struct PagefileStore {
     identity: u64,
     generation: u64,
     stats: PagefileStoreStats,
+    files: PagingFiles<u64>,
 }
 
 impl PagefileStore {
@@ -415,6 +429,7 @@ impl PagefileStore {
                 retiring: 0,
                 retirements: 0,
             },
+            files: PagingFiles::new(),
         }
     }
 
@@ -503,7 +518,7 @@ impl PagefileStore {
     pub fn page(&self, owner: WorkingSetOwnerId, page: u64) -> Option<PagefilePage> {
         let index = self.index_for(owner, page)?;
         let record = self.records[index];
-        (record.state == PagefileState::Available).then_some(record.page)
+        (self.residency(owner, page) == Some(PageResidency::InMemory)).then_some(record.page)
     }
 
     pub fn page_for(
@@ -632,13 +647,16 @@ impl PagefileStore {
         let Some(index) = self.index_for(owner, page) else {
             return Ok(None);
         };
-        if self.records[index].state != PagefileState::Available {
-            return Err(STATUS_INVALID_PARAMETER);
+        match self.residency(owner, page) {
+            Some(PageResidency::InMemory) => {}
+            Some(PageResidency::Busy) => return Err(STATUS_PAGE_BUSY),
+            _ => return Err(STATUS_INVALID_PARAMETER),
         }
         let next_generation = self
             .generation
             .checked_add(1)
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
+        self.release_file_copy(index)?;
         let record = self.records.swap_remove(index);
         self.generation = next_generation;
         self.stats.pages = self.records.len();
