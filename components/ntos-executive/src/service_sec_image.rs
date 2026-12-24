@@ -6439,6 +6439,8 @@ mod section_writeback;
 pub(crate) mod section_writeback_work;
 #[path = "routed_write_coherence.rs"]
 pub(crate) mod routed_write_coherence;
+#[path = "pagefile_work.rs"]
+pub(crate) mod pagefile_work;
 #[path = "section_extend_work.rs"]
 pub(crate) mod section_extend_work;
 #[path = "service_section_scratch.rs"]
@@ -9271,6 +9273,7 @@ unsafe fn prepare_service_receive(
                 crate::section_pagein_work::refresh_published_read_wake();
                 crate::provider_section_map_work::refresh_published_read_wake();
                 crate::section_metadata_work::refresh_published_header_wake();
+                pagefile_work::refresh_completed_wake();
                 request_committed_report_poll_at_ordinary_receive();
                 return arm_root_receive(handler, ReceiveArm::Idle);
             }

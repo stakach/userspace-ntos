@@ -203,6 +203,8 @@ mod process_image_snapshot_work;
 mod hosted_spawn_uncertainty;
 mod provider_process_termination;
 mod completion_retry;
+mod paging_transfer;
+mod parked_caller;
 mod section_pagein_work;
 mod provider_section_map_work;
 mod native_image_pagein_work;
@@ -3063,6 +3065,7 @@ const DELAY_TIMER_SOURCE_SOURCE_IRP_PROBE: u64 = 49;
 /// Routed Section pages owe retained paging writes, or a flushing caller waits on them.
 const DELAY_TIMER_SOURCE_SECTION_WRITEBACK: u64 = 50;
 const DELAY_TIMER_SOURCE_SECTION_EXTEND: u64 = 51;
+const DELAY_TIMER_SOURCE_PAGEFILE: u64 = 76;
 /// A kernel job's scheduler yield whose lane stayed held retries its parent restore (#333).
 const DELAY_TIMER_SOURCE_KERNEL_YIELD_RETRY: u64 = 52;
 const DELAY_TIMER_SOURCE_KERNEL_RESUMED_SOURCE: u64 = 70;
@@ -17985,6 +17988,7 @@ unsafe fn timer_retry_wake_due(now_100ns: u64) -> u64 {
         + subdrain!(25, vm_copy_work::wake_due(now_100ns))
         + subdrain!(25, service_sec_image::section_writeback_work::wake_due(now_100ns))
         + subdrain!(25, service_sec_image::section_extend_work::wake_due(now_100ns))
+        + subdrain!(25, service_sec_image::pagefile_work::wake_due(now_100ns))
         + subdrain!(19, provider_section_broker::wake_due(now_100ns))
         + subdrain!(19, gdi_routed_image_work::wake_due(now_100ns))
         + subdrain!(19, hosted_kernel_win32k_source_armed::wake_due(now_100ns))
@@ -20195,6 +20199,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || vm_copy_work::has_thread(tid)
         || service_sec_image::section_writeback_work::has_thread(tid)
         || service_sec_image::section_extend_work::has_thread(tid)
+        || service_sec_image::pagefile_work::has_thread(tid)
     {
         trace_hosted_thread_retire_gate(tid, b"runtime-dependent", tcb);
         return false;
@@ -20262,6 +20267,7 @@ unsafe fn terminate_hosted_thread_mechanism(
         || vm_copy_work::has_thread(tid)
         || service_sec_image::section_writeback_work::has_thread(tid)
         || service_sec_image::section_extend_work::has_thread(tid)
+        || service_sec_image::pagefile_work::has_thread(tid)
     {
         trace_hosted_thread_retire_gate(tid, b"post-win32-dependent", tcb);
         return false;
@@ -20418,6 +20424,7 @@ unsafe fn terminate_hosted_process_mechanisms(
         || vm_copy_work::has_process(process_index as usize, preserve_tid)
         || service_sec_image::section_writeback_work::has_process(process_index as usize, preserve_tid)
         || service_sec_image::section_extend_work::has_process(process_index as usize, preserve_tid)
+        || service_sec_image::pagefile_work::has_process(process_index as usize, preserve_tid)
     {
         return 0;
     }

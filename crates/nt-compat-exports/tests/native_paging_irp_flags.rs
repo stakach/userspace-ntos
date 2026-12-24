@@ -13,6 +13,7 @@ const PAGE_INS: [(&str, &str); 7] = [
 ];
 const LAUNCH: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const WRITEBACK: &str = include_str!("../../../components/ntos-executive/src/section_writeback_work.rs");
+const TRANSFER: &str = include_str!("../../../components/ntos-executive/src/paging_transfer.rs");
 const INGRESS: &str = include_str!("../../../components/ntos-executive/src/executor/syscall_nt.rs");
 
 #[test]
@@ -37,8 +38,9 @@ fn the_driver_host_carries_admitted_request_flags_into_irp_flags() {
 
 #[test]
 fn routed_dirty_pages_are_paging_writes_owned_through_strict_acknowledgement() {
-    assert!(WRITEBACK.contains("build_and_dispatch_paging_to_device("));
-    assert!(WRITEBACK.contains("acknowledge_completed_irp_strict(irp)"));
+    assert!(TRANSFER.contains("build_and_dispatch_paging_to_device("));
+    assert!(TRANSFER.contains(".acknowledge_completed_irp_strict(IrpId(irp))"));
+    assert!(WRITEBACK.contains("row.advance(request)"));
     assert!(WRITEBACK.contains("table.finish_page_write(job.write, outcome)"));
     assert!(INGRESS.contains("section_writeback_work::submit_vm_flush("));
     assert!(INGRESS.contains("section_writeback_work::submit_cache_flush("));

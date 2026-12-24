@@ -57,7 +57,7 @@ const IDLE_SOURCES: &[&str] = &[
     "CM_KEY_CLEANUP", "CM_SNAPSHOT_CLEANUP", "REGISTRY_MUTATION", "MUTABLE_HIVE_WORK",
     "SECTION_METADATA", "PROCESS_IMAGE_SNAPSHOT", "SECTION_PAGEIN", "COMPLETION_RETRY",
     "PROVIDER_SECTION_MAP", "WIN32K_SECTION_MAP_CAPTURE", "NATIVE_IMAGE_PAGEIN",
-    "VM_LOCK_PAGEIN", "VM_COPY", "ALPC_TIMEOUT", "SECTION_WRITEBACK", "SECTION_EXTEND",
+    "VM_LOCK_PAGEIN", "VM_COPY", "ALPC_TIMEOUT", "SECTION_WRITEBACK", "SECTION_EXTEND", "PAGEFILE",
     "NATIVE_DIRECTORY_OPEN", "NATIVE_FILE_TARGET_OPEN", "NATIVE_DIRECTORY_EFFECT",
     "PROVIDER_SECTION", "PROVIDER_SECTION", "GDI_ROUTED_IMAGE", "SOURCE_ARMED",
     "SUBJECT_ASSIGN", "WIN32K_FILE_OBJECT_DEVICE_NAME", "SOURCE_PNP_CAPTURE",
@@ -237,6 +237,7 @@ fn arm_root_receive(_: &ExecNtHandler, _: ReceiveArm) -> bool {
 }
 fn delay_timer_interrupt(_: &mut ExecNtHandler) { unreachable!() }
 fn request_committed_report_poll_at_ordinary_receive() {}
+mod pagefile_work { pub unsafe fn refresh_completed_wake() {} }
 mod section_metadata_work { pub unsafe fn refresh_published_header_wake() {} }
 mod section_pagein_work { pub fn refresh_published_read_wake() {} }
 mod provider_section_map_work { pub fn refresh_published_read_wake() {} }

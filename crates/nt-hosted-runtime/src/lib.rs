@@ -4044,6 +4044,7 @@ mod file_pump_return;
 mod backend_pump_rows;
 mod backend_irp_operations;
 mod completion_step;
+pub mod paging_transfer;
 mod redrive_pass;
 mod copy_receipts;
 pub use copy_receipts::CopyReceipts;

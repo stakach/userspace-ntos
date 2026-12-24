@@ -36,6 +36,10 @@ pub(crate) unsafe fn native_image_fault_candidate(
     if hosted_thread_memory_access(child.pi as u64, page, nt_address_space::PAGE_SIZE).is_err() {
         return None;
     }
+    // A private copy in a paging file waits for its own transfer, not for this Receive.
+    if crate::service_sec_image::pagefile_work::is_away(child.pi, page) {
+        return None;
+    }
     let information = process_committed_mapping_basic_information(child.pi as u64, page)?;
     if information.type_ != nt_address_space::MEM_IMAGE
         || information.state != nt_address_space::MEM_COMMIT

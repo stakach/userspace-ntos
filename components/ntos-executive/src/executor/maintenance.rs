@@ -1315,6 +1315,7 @@ pub(super) unsafe fn maintain(
         crate::vm_copy_work::redrive(&mut nt_handler);
         crate::service_sec_image::section_writeback_work::redrive(&mut nt_handler);
         crate::service_sec_image::section_extend_work::redrive(&mut nt_handler);
+        crate::service_sec_image::pagefile_work::redrive(&mut nt_handler);
         crate::provider_section_broker::redrive(nt_handler as *mut _);
         crate::win32k_glue::image_loader::redrive_quarantined();
         crate::gdi_routed_image_work::redrive(&mut nt_handler);

@@ -17166,6 +17166,10 @@ impl ExecNtHandler {
             Some(owner) if owner != lifetime => return Err(nt_process::STATUS_INVALID_HANDLE),
             Some(_) => {}
         }
+        if service_sec_image::pagefile_work::is_away(pi, page) {
+            return Err(self.defer_input_page(pi, page, false,
+                nt_syscall::input_pagein::InputPageSource::PagingFile));
+        }
         let transition = (&*core::ptr::addr_of!(PROCESS_PAGEFILE))
             .page_for(pi as u64, lifetime, page)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
@@ -18670,6 +18674,7 @@ impl ExecNtHandler {
             .copied()
             .filter(|target| target.pml4 != 0 && target.scratch_base != 0)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let write = plan.access == nt_address_space::FaultAccess::Write;
         match plan.source {
             nt_address_space::VmResidencySource::Private => {
                 self.ensure_private_page_residency(target_pi, plan)
@@ -18693,7 +18698,7 @@ impl ExecNtHandler {
                     crate::service_sec_image::GenericSectionFaultResult::Mapped => Ok(()),
                     crate::service_sec_image::GenericSectionFaultResult::Unmapped => Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES),
                     crate::service_sec_image::GenericSectionFaultResult::RoutedPageIn => Err(
-                        self.defer_routed_input_page(target_pi, plan,
+                        self.defer_input_page(target_pi, plan.page, write,
                             nt_syscall::input_pagein::InputPageSource::Mapped)),
                 }
             }
@@ -18701,7 +18706,7 @@ impl ExecNtHandler {
                 // Admission maps a ready page; an unready routed source is never read here.
                 match self.admit_native_image_copy_page(target_pi, plan.page, plan.access)? {
                     Some(false) => Ok(()),
-                    Some(true) => Err(self.defer_routed_input_page(target_pi, plan,
+                    Some(true) => Err(self.defer_input_page(target_pi, plan.page, write,
                         nt_syscall::input_pagein::InputPageSource::Image)),
                     None => crate::service_sec_image::service_legacy_image_page_residency(
                         self, target_pi, plan.page, plan.access,
@@ -18712,21 +18717,22 @@ impl ExecNtHandler {
         }
     }
 
-    /// A routed page needs a provider READ, which cannot complete inside this dispatch. Name the
-    /// page for the syscall tail, which parks a plain-status caller on the owned page-in worker
-    /// and reissues the call; any other caller receives the in-page error.
-    fn defer_routed_input_page(
+    /// A routed or paged-out page needs a driver READ, which cannot complete inside this dispatch.
+    /// Name the page for the syscall tail, which parks a plain-status caller on the owned page-in
+    /// worker and reissues the call; any other caller receives the in-page error.
+    fn defer_input_page(
         &mut self,
         target_pi: usize,
-        plan: nt_address_space::VmResidencyPagePlan,
+        page: u64,
+        write: bool,
         source: nt_syscall::input_pagein::InputPageSource,
     ) -> u32 {
         const STATUS_IN_PAGE_ERROR: u32 = 0xC000_0006;
         self.routed_input_pagein = Some(nt_syscall::input_pagein::DeferredInputPage {
             caller_thread: self.current_tid,
             process_index: target_pi,
-            page: plan.page,
-            write: plan.access == nt_address_space::FaultAccess::Write,
+            page,
+            write,
             source,
         });
         STATUS_IN_PAGE_ERROR

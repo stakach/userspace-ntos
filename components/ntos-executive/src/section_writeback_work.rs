@@ -11,29 +11,26 @@
 //! A flushing caller's Reply is parked here at syscall ingress, before any write effect, and is
 //! answered only after every page it started has settled.
 
-use nt_hosted_runtime::CompletionStep;
 use super::*;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use crate::parked_caller::{Answer, ParkedCaller};
+use nt_hosted_runtime::paging_transfer::{PagingDirection, PagingOutcome, PagingTransferRow};
 use nt_io_manager::irp_request_flags::PagingTransfer;
-use nt_io_manager::{DeviceId, ExternalDispatchResult, FileId, IrpId};
 use nt_memory_manager::writeback::{PageWriteOutcome, PageWriteRefusal, PageWriteState, SectionPageWrite};
 use nt_memory_manager::{GenericSectionFlushPlan, GenericSectionTable, SectionIdentity};
-use nt_user_host::provider_logical_caller::ProviderLogicalCaller;
 
 const RETRY_DELAY: u64 = 1_000_000;
 const RESOURCES: u32 = 0xc000_009a;
 const INVALID: u32 = nt_fs::STATUS_INVALID_HANDLE;
-const STATUS_UNSUCCESSFUL: u32 = 0xc000_0001;
 const STATUS_IO_DEVICE_ERROR: u32 = nt_memory_manager::data_section::STATUS_IO_DEVICE_ERROR;
 /// Bounded local work per service turn; a pended write stops nothing else.
 const SCAN_BUDGET: usize = 16;
 
 enum WritePhase {
     Dispatch,
-    Pending(IrpId),
-    /// Terminal and validated; the outcome settles only after the strict acknowledgement.
-    Acknowledge { irp: IrpId, outcome: PageWriteOutcome },
+    /// The page stays owned until the canonical completion is released.
+    Transfer(crate::paging_transfer::Request, PagingTransferRow),
     Settled(PageWriteOutcome),
 }
 
@@ -41,7 +38,6 @@ struct PageWrite {
     write: SectionPageWrite,
     transfer: PagingTransfer,
     flush: Option<u64>,
-    route: Option<crate::hosted_routed_section_capture::Route>,
     phase: WritePhase,
 }
 
@@ -60,14 +56,20 @@ enum Finish {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FlushPhase { Scan, Waiting, Ready(u32), ReplyEntered, ReplySent, Cancel, RetypeReply, Done }
+enum FlushPhase {
+    Scan,
+    Waiting,
+    Ready(u32),
+    /// The Reply has been answered or is being cancelled.
+    Settling,
+    Done,
+}
 
 struct Flush {
     token: u64,
-    caller: ProviderLogicalCaller,
+    caller: ParkedCaller,
     target_pi: usize,
     target: nt_user_host::process_identity::ProcessIdentity,
-    reply: u64,
     scope: Scope,
     finish: Finish,
     /// Versions dirtied after this flush began are not its obligation.
@@ -120,7 +122,7 @@ pub(crate) fn has_thread(tid: u64) -> bool {
     EXECUTING_TID.load(Ordering::Acquire) == tid
         || unsafe {
             (&*core::ptr::addr_of!(FLUSHES)).iter().flatten()
-                .any(|flush| flush.caller.thread().thread_id() as u64 == tid)
+                .any(|flush| flush.caller.tid() == tid)
         }
 }
 
@@ -129,8 +131,8 @@ pub(crate) fn has_process(pi: usize, preserve_tid: Option<u64>) -> bool {
         && preserve_tid != Some(EXECUTING_TID.load(Ordering::Acquire)))
         || unsafe {
             (&*core::ptr::addr_of!(FLUSHES)).iter().flatten().any(|flush| {
-                (flush.target_pi == pi || flush.caller.pi() == pi)
-                    && preserve_tid != Some(flush.caller.thread().thread_id() as u64)
+                (flush.target_pi == pi || flush.caller.caller().pi() == pi)
+                    && preserve_tid != Some(flush.caller.tid())
             })
         }
 }
@@ -205,11 +207,6 @@ unsafe fn park(
     service: u32,
 ) -> Result<(), u32> {
     let table = table(handler).ok_or(INVALID)?;
-    let caller_pi = handler.pi;
-    let tid = handler.current_tid;
-    let badge = handler.current_badge;
-    let tcb = handler.hosted_thread_tcb(tid).ok_or(INVALID)?;
-    let caller = handler.capture_provider_logical_caller(caller_pi, tid, badge, tcb).ok_or(INVALID)?;
     let target = handler.capture_process_identity(target_pi).ok_or(INVALID)?;
     let token = fresh_token().ok_or(RESOURCES)?;
     let rows = &mut *core::ptr::addr_of_mut!(FLUSHES);
@@ -217,10 +214,9 @@ unsafe fn park(
     if index.is_none() && rows.try_reserve(1).is_err() {
         return Err(RESOURCES);
     }
-    let park = root_reply_park::RootReplyPark::prepare().ok_or(RESOURCES)?;
+    let (caller, park) = ParkedCaller::prepare(handler)?;
     let flush = Flush {
         token, caller, target_pi, target,
-        reply: REPLY_MAIN_SLOT.load(Ordering::Relaxed),
         scope, finish,
         start_epoch: table.dirty_epoch(),
         outstanding: 0, failure: None, bytes_written: 0,
@@ -309,28 +305,15 @@ fn begin_write(
         return Err(PageWriteRefusal::Exhausted);
     }
     let write = table.begin_page_write(via, ticket)?;
-    let job = PageWrite { write, transfer, flush, route: None, phase: WritePhase::Dispatch };
+    let job = PageWrite { write, transfer, flush, phase: WritePhase::Dispatch };
     match index { Some(index) => rows[index] = Some(job), None => rows.push(Some(job)) }
     Ok(())
-}
-
-/// NT_SUCCESS and exactly the ticket's bytes, or the definite failure the driver reported.
-fn terminal_outcome(status: u32, information: u64, length: usize) -> PageWriteOutcome {
-    if (status as i32) < 0 {
-        PageWriteOutcome::Failed(status)
-    } else if information == length as u64 {
-        PageWriteOutcome::Written
-    } else if information > length as u64 {
-        PageWriteOutcome::Failed(STATUS_IO_DEVICE_ERROR)
-    } else {
-        PageWriteOutcome::Failed(STATUS_UNSUCCESSFUL)
-    }
 }
 
 /// Advance one write. Returns true once it settled and its row can be released.
 unsafe fn advance_write(handler: &ExecNtHandler, table: &mut GenericSectionTable, job: &mut PageWrite) -> bool {
     let ticket = job.write.ticket();
-    match job.phase {
+    match &mut job.phase {
         WritePhase::Dispatch => {
             let Some(route) = table.routed_lease_exact(job.write.via())
                 .and_then(|lease| crate::hosted_routed_section_capture::route(lease, job.write.via()))
@@ -371,57 +354,29 @@ unsafe fn advance_write(handler: &ExecNtHandler, table: &mut GenericSectionTable
                     if copy_status != 0 { copy_status } else { STATUS_IO_DEVICE_ERROR }));
                 return false;
             }
-            job.route = Some(route);
-            // IoSynchronousPageWrite / IoAsynchronousPageWrite: IRP_PAGING_IO|IRP_NOCACHE.
-            let result = driver_launch::io_manager_mut().build_and_dispatch_paging_to_device(
-                nt_types::ClientId(driver_launch::IO_MANAGER_COMPONENT_ID),
-                DeviceId(route.device_id),
-                FileId(route.file_id),
-                0,
-                job.transfer,
-                ticket.file_offset,
-                &mut bytes,
+            job.phase = WritePhase::Transfer(
+                crate::paging_transfer::Request {
+                    device_id: route.device_id,
+                    file_id: route.file_id,
+                    transfer: job.transfer,
+                    offset: ticket.file_offset,
+                },
+                PagingTransferRow::new(PagingDirection::Write, bytes),
             );
-            job.phase = match result {
-                Ok(ExternalDispatchResult::Completed { status, information, .. }) => {
-                    WritePhase::Settled(terminal_outcome(status.raw() as u32, information, ticket.length))
-                }
-                Ok(ExternalDispatchResult::Pending { irp_id }) => WritePhase::Pending(irp_id),
-                // Refused before any canonical IRP was retained: a definite failure.
-                Err(status) => WritePhase::Settled(PageWriteOutcome::Failed(status.raw() as u32)),
-            };
             false
         }
-        WritePhase::Pending(irp) => {
-            let Some(completion) = driver_launch::completed_irp_exact(irp.raw()) else {
-                return false;
-            };
-            let route = job.route.expect("dispatched write retains its route");
-            job.phase = if completion.client_id != driver_launch::IO_MANAGER_COMPONENT_ID
-                || completion.file_id != route.file_id
-                || completion.device_id != route.device_id
-                || completion.major != nt_io_abi::major::IRP_MJ_WRITE
-            {
-                // A foreign terminal cannot say what this write did.
-                WritePhase::Settled(PageWriteOutcome::Uncertain)
-            } else {
-                WritePhase::Acknowledge {
-                    irp,
-                    outcome: terminal_outcome(completion.status, completion.information, ticket.length),
-                }
-            };
-            false
-        }
-        WritePhase::Acknowledge { irp, outcome } => {
-            // The page stays owned until the canonical completion is released; retry on refusal.
-            if let CompletionStep::Done(_) = crate::completion_retry::step_status(
-                driver_launch::io_manager_mut().acknowledge_completed_irp_strict(irp))
-            {
-                job.phase = WritePhase::Settled(outcome);
+        WritePhase::Transfer(request, row) => {
+            if let Some(outcome) = row.advance(request) {
+                job.phase = WritePhase::Settled(match outcome {
+                    PagingOutcome::Done => PageWriteOutcome::Written,
+                    PagingOutcome::Failed(status) => PageWriteOutcome::Failed(status),
+                    PagingOutcome::Uncertain => PageWriteOutcome::Uncertain,
+                });
             }
             false
         }
         WritePhase::Settled(outcome) => {
+            let outcome = *outcome;
             if !table.finish_page_write(job.write, outcome) {
                 print_str(b"[section-writeback] settlement lost its page owner\n");
             }
@@ -505,77 +460,48 @@ unsafe fn scan_flush(table: &mut GenericSectionTable, flush: &mut Flush) {
     };
 }
 
+fn cancel_flush(flush: &mut Flush) {
+    flush.caller.cancel();
+    flush.phase = FlushPhase::Settling;
+}
+
 unsafe fn advance_flush(handler: &mut ExecNtHandler, table: &mut GenericSectionTable, flush: &mut Flush) {
-    let reply = flush.reply;
-    let cancelled = spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(reply)
-        || handler.pm.thread(flush.caller.thread().thread_id())
-            .is_some_and(|thread| thread.state == nt_process::ThreadState::Terminated)
-        || handler.pm.process(flush.caller.process().pid)
-            .is_some_and(|process| process.state == nt_process::ProcessState::Terminated)
-        || !handler.validate_provider_logical_caller(flush.caller)
+    let cancelled = flush.caller.is_gone(handler)
         || handler.capture_process_identity(flush.target_pi) != Some(flush.target);
     match flush.phase {
         FlushPhase::Scan => {
-            if cancelled && flush.outstanding == 0 { flush.phase = FlushPhase::Cancel; return; }
+            if cancelled && flush.outstanding == 0 { cancel_flush(flush); return; }
             scan_flush(table, flush);
         }
         FlushPhase::Waiting => {
             // Started writes settle independently of the caller; never replay them.
             if flush.outstanding != 0 { return; }
-            if cancelled { flush.phase = FlushPhase::Cancel; return; }
+            if cancelled { cancel_flush(flush); return; }
             flush.phase = match flush.failure {
                 Some(status) => FlushPhase::Ready(status),
                 None => FlushPhase::Scan,
             };
         }
         FlushPhase::Ready(status) => {
-            if cancelled { flush.phase = FlushPhase::Cancel; return; }
-            if parked_reply::validate_saved(reply).is_err() { return; }
-            flush.phase = FlushPhase::ReplyEntered;
-            let sent = match &flush.finish {
+            if cancelled { cancel_flush(flush); return; }
+            if !flush.caller.enter_answer() { return; }
+            let answer = match &flush.finish {
                 Finish::VmFlush(output) => {
                     let Scope::View(plan) = flush.scope else { unreachable!() };
-                    let status = handler.publish_vm_flush(*output, plan.base, plan.size, status,
-                        flush.bytes_written);
-                    reply_parked_syscall(reply, u64::from(status))
+                    Answer::Status(handler.publish_vm_flush(*output, plan.base, plan.size, status,
+                        flush.bytes_written))
                 }
-                Finish::Reissue { retry, .. } if status == 0 => reply_parked_syscall_retry(reply, retry),
+                Finish::Reissue { retry, .. } if status == 0 => Answer::Reissue(*retry),
                 Finish::Reissue { iosb, .. } => {
                     handler.write_current_iosb(*iosb, status, 0);
-                    reply_parked_syscall(reply, u64::from(status))
+                    Answer::Status(status)
                 }
             };
-            if sent {
-                flush.phase = FlushPhase::ReplySent;
-            }
+            flush.caller.answer(answer);
+            flush.phase = FlushPhase::Settling;
         }
-        FlushPhase::ReplyEntered => {
-            match spawn_hosts::shared_ingress::owner::runtime::finish_acknowledged_hosted_reply(reply) {
-                Ok(true) => flush.phase = FlushPhase::ReplySent,
-                _ if cancelled => flush.phase = FlushPhase::Cancel,
-                _ => {}
-            }
-        }
-        FlushPhase::ReplySent => {
-            if parked_reply::retire_sent(reply).is_ok() {
-                thread_wait_state_clear_badge_ready(handler, flush.caller.badge());
-                flush.phase = FlushPhase::Done;
-            }
-        }
-        FlushPhase::Cancel => {
-            if spawn_hosts::shared_ingress::owner::runtime::owns_hosted_reply(reply) {
-                if !spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(reply)
-                    && spawn_hosts::shared_ingress::owner::runtime::stop_and_cancel_hosted(reply).is_err()
-                {
-                    return;
-                }
-            } else if parked_reply::revoke(reply).is_err() {
-                return;
-            }
-            flush.phase = FlushPhase::RetypeReply;
-        }
-        FlushPhase::RetypeReply => {
-            if parked_reply::retype(reply).is_ok() { flush.phase = FlushPhase::Done; }
+        FlushPhase::Settling => {
+            if flush.caller.settle(handler) { flush.phase = FlushPhase::Done; }
         }
         FlushPhase::Done => {}
     }
@@ -603,9 +529,9 @@ unsafe fn drive_flushes(handler: &mut ExecNtHandler, table: &mut GenericSectionT
     let flushes = (&*core::ptr::addr_of!(FLUSHES)).len();
     for index in 0..flushes {
         let Some(mut flush) = (&mut *core::ptr::addr_of_mut!(FLUSHES))[index].take() else { continue; };
-        EXECUTING_TID.store(flush.caller.thread().thread_id() as u64, Ordering::Release);
-        EXECUTING_PI.store(flush.caller.pi() as u64, Ordering::Release);
-        let caller = flush.caller;
+        EXECUTING_TID.store(flush.caller.tid(), Ordering::Release);
+        EXECUTING_PI.store(flush.caller.caller().pi() as u64, Ordering::Release);
+        let caller = flush.caller.caller();
         let done = crate::service_sec_image::with_pagein_caller_target_context(
             handler, caller.pi(), flush.target_pi, caller.thread().thread_id() as u64,
             caller.badge(), flush.resume_ip, flush.sp, flush.flags, flush.native_call_transport,
@@ -617,12 +543,10 @@ unsafe fn drive_flushes(handler: &mut ExecNtHandler, table: &mut GenericSectionT
                 }
             },
         );
-        if done.is_none() && flush.outstanding == 0
-            && !matches!(flush.phase, FlushPhase::ReplyEntered | FlushPhase::ReplySent
-                | FlushPhase::Cancel | FlushPhase::RetypeReply | FlushPhase::Done)
-        {
+        if done.is_none() && flush.outstanding == 0 {
             // The caller's memory context is gone: its Reply can only be cancelled.
-            flush.phase = FlushPhase::Cancel;
+            if flush.phase != FlushPhase::Settling { cancel_flush(&mut flush); }
+            advance_flush(handler, table, &mut flush);
         }
         if flush.phase != FlushPhase::Done {
             (&mut *core::ptr::addr_of_mut!(FLUSHES))[index] = Some(flush);
@@ -639,7 +563,7 @@ unsafe fn drive_writes(handler: &ExecNtHandler, table: &mut GenericSectionTable)
         let mut settled = false;
         for _ in 0..4 {
             settled = advance_write(handler, table, &mut job);
-            if settled || matches!(job.phase, WritePhase::Pending(_) | WritePhase::Acknowledge { .. }) {
+            if settled || matches!(&job.phase, WritePhase::Transfer(_, row) if row.is_in_flight()) {
                 break;
             }
         }

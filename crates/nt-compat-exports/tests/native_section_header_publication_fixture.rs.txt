@@ -161,6 +161,7 @@ mod ipc_message {
     impl SavedMessageBuffer { pub fn capture() -> Self { unreachable!() } }
 }
 mod section_pagein_work { pub unsafe fn refresh_published_read_wake() {} }
+mod pagefile_work { pub unsafe fn refresh_completed_wake() {} }
 mod provider_section_map_work { pub unsafe fn refresh_published_read_wake() {} }
 mod component_resume {
     use super::*;

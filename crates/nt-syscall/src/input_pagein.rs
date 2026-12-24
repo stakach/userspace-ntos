@@ -1,5 +1,5 @@
-//! Reissue a syscall whose input capture needed provider bytes for a routed image or mapped
-//! data-section page.
+//! Reissue a syscall whose input capture needed a page only a driver can supply: a routed image or
+//! mapped data-section page, or a private page in a paging file.
 //!
 //! NT resolves a page fault taken while probing or capturing a user buffer and carries on. The
 //! executive cannot wait for a provider READ inside a handler, so the capture names the page
@@ -13,6 +13,8 @@ pub enum InputPageSource {
     Image,
     /// A routed file-backed data Section view page.
     Mapped,
+    /// A private page in a paging file, or moving to or from one.
+    PagingFile,
 }
 
 /// The page a failed capture needed, recorded by the residency path.
