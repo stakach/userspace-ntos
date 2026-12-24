@@ -178,6 +178,8 @@ mod named_directories;
 mod named_symbolic_links;
 #[path = "exec_named_object_refusal.rs"]
 pub(crate) mod named_object_refusal;
+#[path = "exec_object_security_services.rs"]
+mod object_security_services;
 #[path = "exec_named_objects.rs"]
 mod named_objects;
 #[path = "exec_event_terminal_receipt.rs"]
@@ -38589,8 +38591,6 @@ impl ExecNtHandler {
                 crate::thread_alert::begin_wait(self, args[1])
             },
             NativeService::NtQuerySecurityObject => unsafe {
-                const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-                const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
                 const READ_CONTROL: u32 = 0x0002_0000;
                 const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
                 const QUERY_MASK: u32 = nt_security::OWNER_SECURITY_INFORMATION
@@ -38599,7 +38599,6 @@ impl ExecNtHandler {
                     | nt_security::SACL_SECURITY_INFORMATION
                     | nt_security::LABEL_SECURITY_INFORMATION;
                 let security_information = nt_ulong_arg(args[1]);
-                let buffer_length = nt_ulong_arg(args[3]) as usize;
                 if security_information & !QUERY_MASK != 0 {
                     return 0xC000_000D;
                 }
@@ -38634,23 +38633,7 @@ impl ExecNtHandler {
                             Ok(descriptor) => descriptor,
                             Err(status) => return status,
                         };
-                        if args[4] == 0
-                            || !self.xas_write_u32(
-                                args[4],
-                                descriptor.len().min(u32::MAX as usize) as u32,
-                            )
-                        {
-                            return STATUS_ACCESS_VIOLATION;
-                        }
-                        if args[2] == 0 || buffer_length < descriptor.len() {
-                            return STATUS_BUFFER_TOO_SMALL;
-                        }
-                        if !self.probe_user_output(args[2], descriptor.len())
-                            || !self.xas_try_write_buf(args[2], &descriptor)
-                        {
-                            return STATUS_ACCESS_VIOLATION;
-                        }
-                        return 0;
+                        return self.write_security_query(args, &descriptor);
                     }
                     if self.is_thread_security_handle(caller_pid, args[0]) {
                         let current = match self.pm.thread_security_descriptor(
@@ -38669,23 +38652,7 @@ impl ExecNtHandler {
                             Ok(descriptor) => descriptor,
                             Err(status) => return status,
                         };
-                        if args[4] == 0
-                            || !self.xas_write_u32(
-                                args[4],
-                                descriptor.len().min(u32::MAX as usize) as u32,
-                            )
-                        {
-                            return STATUS_ACCESS_VIOLATION;
-                        }
-                        if args[2] == 0 || buffer_length < descriptor.len() {
-                            return STATUS_BUFFER_TOO_SMALL;
-                        }
-                        if !self.probe_user_output(args[2], descriptor.len())
-                            || !self.xas_try_write_buf(args[2], &descriptor)
-                        {
-                            return STATUS_ACCESS_VIOLATION;
-                        }
-                        return 0;
+                        return self.write_security_query(args, &descriptor);
                     }
                 } else if args[0] == u64::MAX {
                     return nt_process::STATUS_INVALID_HANDLE;
@@ -38701,20 +38668,18 @@ impl ExecNtHandler {
                         Ok(descriptor) => descriptor,
                         Err(status) => return status,
                     };
-                    if args[4] == 0
-                        || !self.xas_write_u32(args[4], descriptor.len().min(u32::MAX as usize) as u32)
-                    {
-                        return STATUS_ACCESS_VIOLATION;
+                    return self.write_security_query(args, &descriptor);
+                }
+                match self.stored_security_object(caller, args[0], required_access) {
+                    Ok(Some(object)) => {
+                        return match self.query_stored_object_security(object, security_information)
+                        {
+                            Ok(descriptor) => self.write_security_query(args, &descriptor),
+                            Err(status) => status,
+                        };
                     }
-                    if args[2] == 0 || buffer_length < descriptor.len() {
-                        return STATUS_BUFFER_TOO_SMALL;
-                    }
-                    if !self.probe_user_output(args[2], descriptor.len())
-                        || !self.xas_try_write_buf(args[2], &descriptor)
-                    {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    return 0;
+                    Ok(None) => {}
+                    Err(status) => return status,
                 }
                 if self.pm.lookup_native_section_handle(caller, args[0]).is_ok() {
                     let descriptor = match self.query_data_section_security(
@@ -38723,20 +38688,7 @@ impl ExecNtHandler {
                         Ok(descriptor) => descriptor,
                         Err(status) => return status,
                     };
-                    if args[4] == 0
-                        || !self.xas_write_u32(args[4], descriptor.len().min(u32::MAX as usize) as u32)
-                    {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    if args[2] == 0 || buffer_length < descriptor.len() {
-                        return STATUS_BUFFER_TOO_SMALL;
-                    }
-                    if !self.probe_user_output(args[2], descriptor.len())
-                        || !self.xas_try_write_buf(args[2], &descriptor)
-                    {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    return 0;
+                    return self.write_security_query(args, &descriptor);
                 }
                 if let Some(driver_status) = self.file_security_driver_status(
                     args[0],
@@ -38750,20 +38702,7 @@ impl ExecNtHandler {
                         Ok(descriptor) => descriptor,
                         Err(status) => return status,
                     };
-                    if args[4] == 0
-                        || !self.xas_write_u32(args[4], descriptor.len().min(u32::MAX as usize) as u32)
-                    {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    if args[2] == 0 || buffer_length < descriptor.len() {
-                        return STATUS_BUFFER_TOO_SMALL;
-                    }
-                    if !self.probe_user_output(args[2], descriptor.len())
-                        || !self.xas_try_write_buf(args[2], &descriptor)
-                    {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    return 0;
+                    return self.write_security_query(args, &descriptor);
                 }
                 let user_object = self.pm_pid_for_pi(self.pi).and_then(|pid| {
                     crate::provider_user_object_broker::handle_target(&self.pm, pid, args[0])
@@ -38786,23 +38725,7 @@ impl ExecNtHandler {
                         Ok(descriptor) => descriptor,
                         Err(status) => return status,
                     };
-                    if args[4] == 0
-                        || !self.xas_write_u32(
-                            args[4],
-                            descriptor.len().min(u32::MAX as usize) as u32,
-                        )
-                    {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    if args[2] == 0 || buffer_length < descriptor.len() {
-                        return STATUS_BUFFER_TOO_SMALL;
-                    }
-                    if !self.probe_user_output(args[2], descriptor.len())
-                        || !self.xas_try_write_buf(args[2], &descriptor)
-                    {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    return 0;
+                    return self.write_security_query(args, &descriptor);
                 }
                 let key = match self.resolve_registry_key(args[0], required_access) {
                     Ok(key) => key,
@@ -38837,20 +38760,7 @@ impl ExecNtHandler {
                     Ok(descriptor) => descriptor,
                     Err(status) => return status,
                 };
-                if args[4] == 0
-                    || !self.xas_write_u32(args[4], descriptor.len().min(u32::MAX as usize) as u32)
-                {
-                    return STATUS_ACCESS_VIOLATION;
-                }
-                if args[2] == 0 || buffer_length < descriptor.len() {
-                    return STATUS_BUFFER_TOO_SMALL;
-                }
-                if !self.probe_user_output(args[2], descriptor.len())
-                    || !self.xas_try_write_buf(args[2], &descriptor)
-                {
-                    return STATUS_ACCESS_VIOLATION;
-                }
-                0
+                self.write_security_query(args, &descriptor)
             },
             NativeService::NtSetSecurityObject => {
                 const WRITE_DAC: u32 = 0x0004_0000;
@@ -39001,6 +38911,17 @@ impl ExecNtHandler {
                     print_hex(status);
                     print_str(b"\n");
                     return status;
+                }
+                match self.stored_security_object(caller, args[0], required_access) {
+                    Ok(Some(object)) => {
+                        return match self.set_stored_object_security(
+                            object, security_information, args[2]) {
+                            Ok(()) => 0,
+                            Err(status) => status,
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(status) => return status,
                 }
                 if self.pm.lookup_native_section_handle(caller, args[0]).is_ok() {
                     let modification = match self.capture_user_security_descriptor(args[2]) {

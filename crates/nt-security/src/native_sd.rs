@@ -29,6 +29,9 @@ pub use device_parameters_security::prepare_device_parameters_security;
 mod registry_root_security;
 #[path = "object_directory_root_security.rs"]
 mod object_directory_root_security;
+#[path = "stored_object_security.rs"]
+mod stored_object_security;
+pub use stored_object_security::{query_object_security, set_object_security};
 #[path = "public_default_security.rs"]
 mod public_default_security;
 pub use public_default_security::public_default_security_descriptor;
