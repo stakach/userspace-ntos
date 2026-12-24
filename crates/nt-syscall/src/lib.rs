@@ -320,6 +320,8 @@ pub enum NativeService {
     NtAllocateLocallyUniqueId,
     /// Cancel the calling process's requests on one File, from any thread, without waiting.
     NtCancelIoFileEx,
+    /// Allocate private memory with address requirements and other extended parameters.
+    NtAllocateVirtualMemoryEx,
     /// Advise the memory manager about ranges of a process.
     NtSetInformationVirtualMemory,
     /// Cancel the synchronous request a thread is blocked in.
@@ -562,6 +564,7 @@ impl NativeService {
             NtCancelIoFileEx => "NtCancelIoFileEx",
             NtCancelSynchronousIoFile => "NtCancelSynchronousIoFile",
             NtSetInformationVirtualMemory => "NtSetInformationVirtualMemory",
+            NtAllocateVirtualMemoryEx => "NtAllocateVirtualMemoryEx",
             NtRenameKey => "NtRenameKey",
             NtAllocateUuids => "NtAllocateUuids",
             NtRemoveIoCompletionEx => "NtRemoveIoCompletionEx",
@@ -797,6 +800,7 @@ impl NativeService {
         NativeService::NtCancelIoFileEx,
         NativeService::NtCancelSynchronousIoFile,
         NativeService::NtSetInformationVirtualMemory,
+        NativeService::NtAllocateVirtualMemoryEx,
         NativeService::NtRenameKey,
         NativeService::NtAllocateUuids,
         NativeService::NtRemoveIoCompletionEx,

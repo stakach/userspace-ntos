@@ -82,6 +82,10 @@ fn executive_allocates_and_secures_against_the_same_client() {
     for (syscall, core) in [
         (
             "fn nt_allocate_virtual_memory_with_user_memory(",
+            "self.allocate_captured_range(",
+        ),
+        (
+            "fn allocate_captured_range(",
             "self.allocate_private_virtual_memory(",
         ),
         (
@@ -90,7 +94,7 @@ fn executive_allocates_and_secures_against_the_same_client() {
         ),
     ] {
         let body = native.split(syscall).nth(1).expect(syscall).split("\n    }\n").next().unwrap();
-        assert!(body.contains(core), "{syscall} shares {core} with win32k");
+        assert!(body.contains(core), "{syscall} reaches {core}, which win32k uses");
     }
 }
 

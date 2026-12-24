@@ -22,6 +22,7 @@ pub mod copy;
 pub mod native_output;
 pub mod private_fault;
 pub mod commitment;
+pub mod extended_allocation;
 pub mod protection;
 pub mod query;
 pub mod range_information;
@@ -30,6 +31,8 @@ pub mod page_table_span;
 pub mod scratch;
 pub mod secure_range;
 pub mod vm_lock_continuation;
+
+use extended_allocation::VmPlacement;
 
 use alloc::collections::BTreeMap;
 use alloc::vec;
@@ -2267,17 +2270,16 @@ impl<const N: usize> VmRegionMap<N> {
     fn find_free_between(
         &self,
         size: u64,
-        lower_bound: u64,
-        upper_bound: u64,
+        placement: VmPlacement,
         top_down: bool,
     ) -> Option<u64> {
-        let lower_bound = lower_bound.max(self.lower_bound);
-        let upper_bound = upper_bound.min(self.upper_bound);
+        let VmPlacement { lowest: lower_bound, limit: upper_bound, alignment } =
+            placement.within(self.lower_bound, self.upper_bound);
         if lower_bound >= upper_bound {
             return None;
         }
         if top_down {
-            let mut candidate = upper_bound.checked_sub(size)? & !(ALLOCATION_GRANULARITY - 1);
+            let mut candidate = upper_bound.checked_sub(size)? & !(alignment - 1);
             loop {
                 if candidate < lower_bound {
                     return None;
@@ -2292,13 +2294,13 @@ impl<const N: usize> VmRegionMap<N> {
                     .min();
                 match conflict {
                     Some(base) => {
-                        candidate = base.checked_sub(size)? & !(ALLOCATION_GRANULARITY - 1);
+                        candidate = base.checked_sub(size)? & !(alignment - 1);
                     }
                     None => return Some(candidate),
                 }
             }
         }
-        let mut candidate = Self::align_up(lower_bound, ALLOCATION_GRANULARITY)?;
+        let mut candidate = Self::align_up(lower_bound, alignment)?;
         loop {
             let end = candidate.checked_add(size)?;
             if end > upper_bound {
@@ -2307,7 +2309,7 @@ impl<const N: usize> VmRegionMap<N> {
             let mut next = None;
             for extent in self.extents.iter().flatten() {
                 if candidate < extent.end() && extent.base < end {
-                    next = Some(Self::align_up(extent.end(), ALLOCATION_GRANULARITY)?);
+                    next = Some(Self::align_up(extent.end(), alignment)?);
                     break;
                 }
             }
@@ -2442,13 +2444,30 @@ impl<const N: usize> VmRegionMap<N> {
         lower_bound: u64,
         upper_bound: u64,
     ) -> Result<VmAllocatePlan, u32> {
-        self.allocate_between_type(
+        self.allocate_placed(
             requested_base,
             requested_size,
             allocation_type,
             protection,
-            lower_bound,
-            upper_bound,
+            VmPlacement { lowest: lower_bound, ..VmPlacement::below(upper_bound) },
+        )
+    }
+
+    /// Allocate a private VAD, placing it as `placement` allows when no address is requested.
+    pub fn allocate_placed(
+        &mut self,
+        requested_base: Option<u64>,
+        requested_size: u64,
+        allocation_type: u32,
+        protection: u32,
+        placement: VmPlacement,
+    ) -> Result<VmAllocatePlan, u32> {
+        self.allocate_placed_type(
+            requested_base,
+            requested_size,
+            allocation_type,
+            protection,
+            placement,
             MEM_PRIVATE,
         )
     }
@@ -2464,31 +2483,29 @@ impl<const N: usize> VmRegionMap<N> {
         lower_bound: u64,
         upper_bound: u64,
     ) -> Result<VmAllocatePlan, u32> {
-        self.allocate_between_type(
+        self.allocate_placed_type(
             requested_base,
             requested_size,
             allocation_type,
             protection,
-            lower_bound,
-            upper_bound,
+            VmPlacement { lowest: lower_bound, ..VmPlacement::below(upper_bound) },
             MEM_MAPPED,
         )
     }
 
-    fn allocate_between_type(
+    fn allocate_placed_type(
         &mut self,
         requested_base: Option<u64>,
         requested_size: u64,
         allocation_type: u32,
         protection: u32,
-        lower_bound: u64,
-        upper_bound: u64,
+        placement: VmPlacement,
         type_: u32,
     ) -> Result<VmAllocatePlan, u32> {
         debug_assert!(matches!(type_, MEM_PRIVATE | MEM_MAPPED));
         validate_allocate_parameters(0, allocation_type, protection)?;
-        let lower_bound = lower_bound.max(self.lower_bound);
-        let upper_bound = upper_bound.min(self.upper_bound);
+        let placement = placement.within(self.lower_bound, self.upper_bound);
+        let VmPlacement { lowest: lower_bound, limit: upper_bound, .. } = placement;
         if requested_base.is_some_and(|address| address < lower_bound || address >= upper_bound) {
             return Err(STATUS_CONFLICTING_ADDRESSES);
         }
@@ -2541,8 +2558,7 @@ impl<const N: usize> VmRegionMap<N> {
                     let base = self
                         .find_free_between(
                             size,
-                            lower_bound,
-                            upper_bound,
+                            placement,
                             allocation_type & MEM_TOP_DOWN != 0,
                         )
                         .ok_or(STATUS_NO_MEMORY)?;
