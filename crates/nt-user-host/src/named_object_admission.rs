@@ -22,11 +22,11 @@ pub fn admit_named_create(
     let Some((existing_kind, identity)) = existing else {
         return Ok(NamedObjectAdmission::Create);
     };
-    if existing_kind != kind {
-        return Err(STATUS_OBJECT_TYPE_MISMATCH);
-    }
     if attributes & OBJ_OPENIF == 0 {
         return Err(STATUS_OBJECT_NAME_COLLISION);
+    }
+    if existing_kind != kind {
+        return Err(STATUS_OBJECT_TYPE_MISMATCH);
     }
     if identity == 0 {
         return Err(STATUS_INVALID_HANDLE);

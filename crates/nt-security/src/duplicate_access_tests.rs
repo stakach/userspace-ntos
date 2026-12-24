@@ -490,3 +490,32 @@ fn debug_object_target_access_is_mapped_and_a_widened_duplicate_checks_its_descr
         DuplicateSecurity::DebugObject(Err(0xC000_0008));
     assert_eq!(missing.transpose().unwrap_err(), 0xC000_0008);
 }
+
+#[test]
+fn widened_event_duplicates_check_a_named_descriptor_and_grant_an_unnamed_event() {
+    const EVENT_QUERY_STATE: u32 = 0x0001;
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
+    let admin = AccessToken::admin(7);
+    let mode = ProcessorMode::UserMode;
+    let descriptor = system_created_named(crate::assign_event_security);
+    let named = DuplicateSecurity::Event(Some(descriptor.as_slice()));
+    assert_eq!(
+        duplicate_access(&named, EVENT_QUERY_STATE, Some(crate::GENERIC_WRITE)),
+        DuplicateAccess {
+            target: 0x0002_0002,
+            widened: true,
+        }
+    );
+    assert_eq!(widen(&admin, named, EVENT_QUERY_STATE, mode), (0, EVENT_QUERY_STATE));
+    assert_eq!(widen(&admin, named, EVENT_MODIFY_STATE, mode), DENIED);
+    assert!(duplicate_widening_without_subject(&named, EVENT_MODIFY_STATE).is_none());
+
+    let unnamed = DuplicateSecurity::<&[u8]>::Event(None);
+    assert_eq!(
+        widen(&AccessToken::user(3), unnamed, EVENT_MODIFY_STATE, mode),
+        (0, EVENT_MODIFY_STATE)
+    );
+    // A named Event whose descriptor cannot be found is an error, not an unnamed Event.
+    let missing = DuplicateSecurity::<Result<&[u8], u32>>::Event(Some(Err(7)));
+    assert_eq!(missing.transpose().unwrap_err(), 7);
+}

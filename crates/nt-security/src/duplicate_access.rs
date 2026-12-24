@@ -26,6 +26,9 @@ pub enum DuplicateSecurity<D> {
     Job(D),
     DebugObject(D),
     KeyedEvent(D),
+    /// Event is not `SecurityRequired`: an unnamed one has no descriptor (`None`), which
+    /// `ObCheckObjectAccess` grants.
+    Event(Option<D>),
     /// A token's own descriptor; `None` for a token that was never inserted, which
     /// `ObCheckObjectAccess` grants.
     Token(Option<D>),
@@ -56,6 +59,7 @@ impl<D, E> DuplicateSecurity<Result<D, E>> {
             Self::Job(descriptor) => DuplicateSecurity::Job(descriptor?),
             Self::DebugObject(descriptor) => DuplicateSecurity::DebugObject(descriptor?),
             Self::KeyedEvent(descriptor) => DuplicateSecurity::KeyedEvent(descriptor?),
+            Self::Event(descriptor) => DuplicateSecurity::Event(descriptor.transpose()?),
             Self::Token(descriptor) => DuplicateSecurity::Token(descriptor.transpose()?),
             Self::File => DuplicateSecurity::File,
             Self::Key => DuplicateSecurity::Key,
@@ -75,6 +79,7 @@ impl<D> DuplicateSecurity<D> {
             Self::Job(descriptor) => DuplicateSecurity::Job(convert(descriptor)),
             Self::DebugObject(descriptor) => DuplicateSecurity::DebugObject(convert(descriptor)),
             Self::KeyedEvent(descriptor) => DuplicateSecurity::KeyedEvent(convert(descriptor)),
+            Self::Event(descriptor) => DuplicateSecurity::Event(descriptor.map(convert)),
             Self::Token(descriptor) => DuplicateSecurity::Token(descriptor.map(convert)),
             Self::File => DuplicateSecurity::File,
             Self::Key => DuplicateSecurity::Key,
@@ -93,6 +98,7 @@ impl<D> DuplicateSecurity<D> {
             Self::Job(_) => Some(&crate::JOB_GENERIC_MAPPING),
             Self::DebugObject(_) => Some(&crate::DEBUG_OBJECT_GENERIC_MAPPING),
             Self::KeyedEvent(_) => Some(&crate::KEYED_EVENT_GENERIC_MAPPING),
+            Self::Event(_) => Some(&crate::EVENT_GENERIC_MAPPING),
             Self::Token(_) => Some(&crate::TOKEN_GENERIC_MAPPING),
             Self::Unassessed => None,
         }
@@ -178,6 +184,9 @@ pub fn authorize_duplicate_widening<D: AsRef<[u8]>>(
         DuplicateSecurity::KeyedEvent(descriptor) => {
             crate::authorize_keyed_event_open(subject, descriptor.as_ref(), target, mode)
         }
+        DuplicateSecurity::Event(Some(descriptor)) => {
+            crate::authorize_event_open(subject, descriptor.as_ref(), target, mode)
+        }
         DuplicateSecurity::Token(Some(descriptor)) => crate::object_security::authorize(
             subject,
             descriptor.as_ref(),
@@ -188,12 +197,13 @@ pub fn authorize_duplicate_widening<D: AsRef<[u8]>>(
         DuplicateSecurity::File
         | DuplicateSecurity::Key
         | DuplicateSecurity::Token(None)
+        | DuplicateSecurity::Event(None)
         | DuplicateSecurity::Unassessed => Ok(fixed_widening(security, target)),
     }
 }
 
 /// The decision for objects whose widening needs no subject: File and Key are refused, and an
-/// uninserted token or an Unassessed type is not checked. `None` means the stored descriptor must be checked.
+/// uninserted token, an unnamed Event or an Unassessed type is not checked. `None` means the stored descriptor must be checked.
 pub fn duplicate_widening_without_subject<D>(
     security: &DuplicateSecurity<D>,
     target: u32,
@@ -203,6 +213,7 @@ pub fn duplicate_widening_without_subject<D>(
         DuplicateSecurity::File
             | DuplicateSecurity::Key
             | DuplicateSecurity::Token(None)
+            | DuplicateSecurity::Event(None)
             | DuplicateSecurity::Unassessed
     )
     .then(|| fixed_widening(security, target))
@@ -211,7 +222,7 @@ pub fn duplicate_widening_without_subject<D>(
 fn fixed_widening<D>(security: &DuplicateSecurity<D>, target: u32) -> AccessCheckResult {
     let unchecked = matches!(
         security,
-        DuplicateSecurity::Token(_) | DuplicateSecurity::Unassessed
+        DuplicateSecurity::Token(_) | DuplicateSecurity::Event(_) | DuplicateSecurity::Unassessed
     );
     AccessCheckResult {
         status: if unchecked {

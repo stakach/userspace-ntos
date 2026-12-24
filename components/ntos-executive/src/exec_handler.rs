@@ -4665,11 +4665,10 @@ impl ExecNtHandler {
                 print_str(b"[srm-init] \\SeLsaInitEvent name collision with non-event object\n");
             }
             None => {
-                if let Some(index) =
-                    self.obj_create(SELSA_INIT_EVENT, 0, OBJ_KIND_EVENT, &[], false)
-                {
-                    self.events
-                        .initialize(index as u64, EventKind::Notification, false);
+                let published = self.assign_system_event_security(0, SELSA_INIT_EVENT)
+                    .and_then(|descriptor| self.publish_named_event(
+                        SELSA_INIT_EVENT, 0, false, false, false, descriptor));
+                if let Ok(index) = published {
                     print_str(b"[srm-init] provisioned \\SeLsaInitEvent obj=");
                     print_u64(index as u64);
                     print_str(b"\n");
@@ -25806,6 +25805,8 @@ impl ExecNtHandler {
             }
         }
         if self.obj_ns.is_newest(index) {
+            let identity = self.obj_ns[index].identity;
+            self.named_event_security.retain(|(owned, _)| *owned != identity);
             self.events.remove_existing(index as u64);
             self.retire_namespace_slot(index);
         }
@@ -36981,25 +36982,30 @@ impl ExecNtHandler {
                         Err(status) => return status,
                     };
                     let existing = self.obj_resolve(path, root_idx);
-                    if existing.is_some_and(|i| self.obj_ns[i].kind != 2) {
-                        return 0xC000_0024; // STATUS_OBJECT_TYPE_MISMATCH
+                    let observed = existing
+                        .map(|i| (self.obj_ns[i].kind, self.obj_ns[i].identity));
+                    if let Err(status) = nt_user_host::named_object_admission::admit_named_create(
+                        observed, OBJ_KIND_EVENT, captured.attributes) {
+                        return status;
                     }
+                    let desired_access = nt_ulong_arg(args[1]);
                     let existed = existing.is_some();
-                    match self.obj_create(path, root_idx, 2, &[], permanent) {
-                        Some(i) => {
-                            if !existed {
-                                self.events.initialize(
-                                    i as u64,
-                                    if auto_reset {
-                                        EventKind::Synchronization
-                                    } else {
-                                        EventKind::Notification
-                                    },
-                                    init_state,
-                                );
-                            }
-                            let Some(event_handle) =
-                                self.mint_event_handle(i, nt_ulong_arg(args[1]))
+                    let admitted = match existing {
+                        // ObCheckObjectAccess decides the handle's access.
+                        Some(i) => self
+                            .authorize_named_event_open(i, desired_access, ctx.previous_mode, path)
+                            .map(|granted| (i, granted)),
+                        // ObInsertObject grants the creator its request without a check.
+                        None => self
+                            .assign_created_event_security(
+                                captured.security_descriptor, root_idx, path, ctx.previous_mode)
+                            .and_then(|descriptor| self.publish_named_event(
+                                path, root_idx, permanent, auto_reset, init_state, descriptor))
+                            .map(|i| (i, desired_access)),
+                    };
+                    match admitted {
+                        Ok((i, access)) => {
+                            let Some(event_handle) = self.mint_event_handle(i, access)
                             else {
                                 if !existed {
                                     self.rollback_new_event(i);
@@ -37036,18 +37042,18 @@ impl ExecNtHandler {
                             );
                             status // STATUS_OBJECT_NAME_EXISTS : SUCCESS
                         }
-                        None => {
+                        Err(status) => {
                             trace_named_event_object(
                                 self,
                                 b"create-fail",
                                 root_idx,
                                 path,
-                                None,
-                                0xC000_009A,
+                                existing,
+                                status,
                                 0,
-                                false,
+                                existed,
                             );
-                            0xC000_009A
+                            status
                         }
                     }
                 }
@@ -37275,10 +37281,15 @@ impl ExecNtHandler {
                 receipt_root = Some(root_idx);
                 if let Some(i) = self.obj_resolve(path, root_idx) {
                     receipt_object = Some(i);
-                    if self.obj_ns[i].kind != 2 {
+                    if self.obj_ns[i].kind != OBJ_KIND_EVENT {
                         return 0xC000_0024; // STATUS_OBJECT_TYPE_MISMATCH
                     }
-                    let Some(event_handle) = self.mint_event_handle(i, nt_ulong_arg(args[1]))
+                    let granted = match self.authorize_named_event_open(
+                        i, nt_ulong_arg(args[1]), ctx.previous_mode, path) {
+                        Ok(granted) => granted,
+                        Err(status) => return status,
+                    };
+                    let Some(event_handle) = self.mint_event_handle(i, granted)
                     else {
                         return 0xC000_009A;
                     };

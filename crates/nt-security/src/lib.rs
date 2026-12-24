@@ -27,6 +27,7 @@ mod directory_security;
 mod file_object_security;
 mod port;
 mod ps_security;
+mod event_object_security;
 mod job_object_security;
 mod keyed_event_object_security;
 mod duplicate_access;
@@ -114,6 +115,7 @@ pub use duplicate_access::{
     authorize_duplicate_widening, duplicate_access, duplicate_widening_without_subject,
     DuplicateAccess, DuplicateSecurity, FILE_GENERIC_MAPPING,
 };
+pub use event_object_security::{assign_event_security, authorize_event_open, EVENT_GENERIC_MAPPING};
 pub use job_object_security::{assign_job_security, authorize_job_open, JOB_GENERIC_MAPPING};
 pub use keyed_event_object_security::{assign_keyed_event_security, authorize_keyed_event_open,
     KEYED_EVENT_GENERIC_MAPPING};
