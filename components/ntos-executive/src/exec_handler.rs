@@ -322,6 +322,8 @@ pub(crate) mod image_process_create;
 mod uuid;
 #[path = "exec_remove_io_completion.rs"]
 mod remove_io_completion;
+#[path = "exec_next_object.rs"]
+mod next_object;
 #[path = "exec_object_compare_timer_resolution.rs"]
 mod object_compare_timer_resolution;
 #[path = "exec_duplicate_object.rs"]
@@ -15592,12 +15594,12 @@ impl ExecNtHandler {
             desired_access,
             previous_mode,
         )?;
-        let handle = self.insert_process_handle(
-            caller_pid,
+        let opened = self.insert_opened_handle(
             nt_process::HandleObject::Process(target_pid),
             granted_access,
+            object_attributes.attributes,
         )?;
-        Ok((caller_pid, handle))
+        Ok((opened.process_id, opened.handle))
     }
 
     unsafe fn nt_open_process(
@@ -15697,12 +15699,12 @@ impl ExecNtHandler {
             desired_access,
             previous_mode,
         )?;
-        let handle = self.insert_process_handle(
-            caller_pid,
+        let opened = self.insert_opened_handle(
             nt_process::HandleObject::Thread(client_id.unique_thread),
             granted_access,
+            object_attributes.attributes,
         )?;
-        Ok((caller_pid, handle))
+        Ok((opened.process_id, opened.handle))
     }
 
     unsafe fn nt_open_thread(
@@ -34400,6 +34402,12 @@ impl ExecNtHandler {
             },
             NativeService::NtTerminateJobObject => self.nt_terminate_job_object(args),
             NativeService::NtDuplicateObject => self.nt_duplicate_object(args, ctx.previous_mode),
+            NativeService::NtGetNextProcess => unsafe {
+                self.nt_get_next_process(args, ctx.previous_mode)
+            },
+            NativeService::NtGetNextThread => unsafe {
+                self.nt_get_next_thread(args, ctx.previous_mode)
+            },
             NativeService::NtCompareObjects => self.nt_compare_objects(args, ctx.previous_mode),
             NativeService::NtSetTimerResolution => self.nt_set_timer_resolution(args),
             NativeService::NtQueryTimerResolution => self.nt_query_timer_resolution(args),
