@@ -12767,6 +12767,16 @@ unsafe fn vm_promote_image_cow_page(
                 pml4,
             );
         }
+        if record.owned_backing_cap != 0 {
+            // No other process maps this frame, so the first write keeps it.
+            vm_reprotect_private_page(
+                pi, process, page, old_protection, new_protection, pml4,
+            )?;
+            (&mut *core::ptr::addr_of_mut!(CLIENT_FRAME_REGISTRY))
+                .make_backing_private(record)
+                .expect("the admitted image page did not change while it was reprotected");
+            return Ok(());
+        }
     }
 
     let mut shared_source_cap = 0u64;

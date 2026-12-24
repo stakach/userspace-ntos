@@ -43,7 +43,7 @@ unsafe fn admit(record: ClientFrameRecord, access: &retirement_memory_access::Ac
     if hosted_thread_retains_page_backing(record.pi, record.page) {
         return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
     }
-    if record.owns_frame {
+    if record.owned_backing_cap != 0 {
         frame_recycle::validate_owned_backing(record.owned_backing_cap)?;
     }
     if !service_sec_image::section_scratch_is_quiescent()
@@ -83,7 +83,7 @@ pub(super) unsafe fn release_at_exact_with_access(
         return Err(nt_address_space::STATUS_INSUFFICIENT_RESOURCES);
     }
     admit(record, access)?;
-    if record.owns_frame {
+    if record.owned_backing_cap != 0 {
         frame_recycle::prepare(record.owned_backing_cap)?;
     }
     let registry = &mut *core::ptr::addr_of_mut!(CLIENT_FRAME_REGISTRY);
@@ -104,7 +104,7 @@ pub(super) unsafe fn release_at_exact_with_access(
         .map_err(status)?;
     registry
         .commit_reclaim_at_exact(index, record, intent, |ready| {
-            if ready.owns_frame {
+            if ready.owned_backing_cap != 0 {
                 frame_recycle::publish(ready.owned_backing_cap)
             } else {
                 Ok(())

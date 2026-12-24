@@ -1060,7 +1060,7 @@ fn source_alias_backing_is_kept_through_copied_frame_delete_and_recycle_failure(
 #[test]
 fn invalid_or_conflicting_backing_provenance_cannot_partially_publish_a_record() {
     let mut registry = ClientFrameRegistry::new();
-    for (owns, backing) in [(true, 0), (false, 12), (true, 14)] {
+    for (owns, backing) in [(true, 0), (false, 14), (true, 14)] {
         assert_eq!(
             registry.insert_with_backing(
                 7,
