@@ -52,6 +52,8 @@ use core::{
 };
 
 use nt_ntdll::heap::{Backing, Heap};
+#[cfg(target_arch = "x86_64")]
+use nt_ntdll::loader::snap_timing::{SnapPhase, SnapTiming};
 use nt_ntdll_layout::{Teb, UnicodeString};
 
 // ---------------------------------------------------------------------------------------------
@@ -2339,6 +2341,7 @@ unsafe fn snap_descriptor_against(
     table: *mut ModuleTable,
     out: &mut SnapResult,
     expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion<MODULE_TABLE_CAP>,
+    mut timing: Option<&mut SnapTiming>,
 ) {
     // SAFETY: caller contract — mapped images, writable IAT.
     unsafe {
@@ -2371,6 +2374,7 @@ unsafe fn snap_descriptor_against(
                     &mut out.status,
                     0,
                     expansion,
+                    timing.as_deref_mut(),
                 )
             } else {
                 // by ordinal.
@@ -2384,6 +2388,7 @@ unsafe fn snap_descriptor_against(
                     &mut out.status,
                     0,
                     expansion,
+                    timing.as_deref_mut(),
                 )
             };
             if out.status != 0 {
@@ -2493,6 +2498,7 @@ unsafe fn resolve_export_addr(
     load_status: &mut u32,
     depth: u32,
     expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion<MODULE_TABLE_CAP>,
+    mut timing: Option<&mut SnapTiming>,
 ) -> u64 {
     if depth > 8 {
         if *load_status == 0 {
@@ -2551,6 +2557,12 @@ unsafe fn resolve_export_addr(
         let mut tbase = (&*table).find_load(&target);
         if tbase == 0 {
             let mut sink = SnapResult::default();
+            if let Some(timing) = timing.as_deref_mut() {
+                timing.begin(
+                    SnapPhase::ForwarderDependency,
+                    runtime_loader_trace::counter,
+                );
+            }
             let loaded = load_and_snap_dependency(
                 &target,
                 (&*table).find(b"ntdll"),
@@ -2559,6 +2571,12 @@ unsafe fn resolve_export_addr(
                 depth + 1,
                 expansion,
             );
+            if let Some(timing) = timing.as_deref_mut() {
+                timing.end(
+                    SnapPhase::ForwarderDependency,
+                    runtime_loader_trace::counter,
+                );
+            }
             tbase = loaded.base;
             if sink.status != 0 {
                 if *load_status == 0 {
@@ -2595,6 +2613,7 @@ unsafe fn resolve_export_addr(
                 load_status,
                 depth + 1,
                 expansion,
+                timing,
             )
         } else {
             resolve_export_addr(
@@ -2606,6 +2625,7 @@ unsafe fn resolve_export_addr(
                 load_status,
                 depth + 1,
                 expansion,
+                timing,
             )
         }
     }
@@ -2829,7 +2849,8 @@ unsafe fn load_and_snap_dependency(
             increment_existing_reference: false,
         };
     }
-    unsafe { snap_module(base, ntdll_base, table, out, depth, expansion) };
+    // A measured caller includes the full dependent subtree in its own interval.
+    unsafe { snap_module(base, ntdll_base, table, out, depth, expansion, None) };
     if out.status == 0 {
         DependencySnap {
             base,
@@ -3202,9 +3223,9 @@ pub unsafe fn snap_all_imports(image_base: u64, ntdll_base: u64) -> SnapResult {
         // The static imports search the process's default DLL path, computed once.
         match crate::ldr_dll_search::current_plan() {
             Some(plan) => crate::ldr_dll_search::with_plan(plan, || {
-                snap_module(image_base, ntdll_base, table, &mut out, 0, &mut expansion)
+                snap_module(image_base, ntdll_base, table, &mut out, 0, &mut expansion, None)
             }),
-            None => snap_module(image_base, ntdll_base, table, &mut out, 0, &mut expansion),
+            None => snap_module(image_base, ntdll_base, table, &mut out, 0, &mut expansion, None),
         }
     }
     out
@@ -3223,6 +3244,7 @@ unsafe fn snap_module(
     out: &mut SnapResult,
     depth: u32,
     expansion: &mut nt_ntdll::loader::reference_graph::ReferenceExpansion<MODULE_TABLE_CAP>,
+    mut timing: Option<&mut SnapTiming>,
 ) {
     if out.status != 0 {
         unsafe { (&mut *table).set_imports_failed(image_base) };
@@ -3321,6 +3343,9 @@ unsafe fn snap_module(
                     increment_existing_reference: dep_base != 0,
                 };
                 if dep_base == 0 {
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.begin(SnapPhase::Dependency, runtime_loader_trace::counter);
+                    }
                     edge = load_and_snap_dependency(
                         &dep_name,
                         ntdll_base,
@@ -3329,6 +3354,9 @@ unsafe fn snap_module(
                         depth + 1,
                         expansion,
                     );
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.end(SnapPhase::Dependency, runtime_loader_trace::counter);
+                    }
                     dep_base = edge.base;
                     if out.status != 0 {
                         if let Ok(imported) = imported {
@@ -3374,9 +3402,22 @@ unsafe fn snap_module(
                 }
                 descriptor += 1;
                 if dep_base != 0 {
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.begin(SnapPhase::Descriptor, runtime_loader_trace::counter);
+                    }
                     snap_descriptor_against(
-                        image_base, ilt_rva, ft, dep_base, table, out, expansion,
+                        image_base,
+                        ilt_rva,
+                        ft,
+                        dep_base,
+                        table,
+                        out,
+                        expansion,
+                        timing.as_deref_mut(),
                     );
+                    if let Some(timing) = timing.as_deref_mut() {
+                        timing.end(SnapPhase::Descriptor, runtime_loader_trace::counter);
+                    }
                     if out.status != 0 {
                         return;
                     }
@@ -4140,8 +4181,17 @@ unsafe fn ldr_load_dll_inner(
                 let ntdll_base = (&*table_ptr).find(b"ntdll");
                 let mut out = SnapResult::default();
                 let mut expansion = nt_ntdll::loader::reference_graph::ReferenceExpansion::new();
-                snap_module(loaded, ntdll_base, table_ptr, &mut out, 0, &mut expansion);
-                trace.snap_done();
+                let mut timing = trace.begin_snap();
+                snap_module(
+                    loaded,
+                    ntdll_base,
+                    table_ptr,
+                    &mut out,
+                    0,
+                    &mut expansion,
+                    timing.as_mut().map(|sample| &mut sample.timing),
+                );
+                trace.snap_done(timing, out.status);
                 if out.status != 0 {
                     return out.status;
                 }
@@ -4579,6 +4629,7 @@ pub unsafe fn ldr_get_procedure_address(
                 &mut load_status,
                 0,
                 &mut expansion,
+                None,
             );
             if load_status != 0 {
                 return load_status;
@@ -4606,6 +4657,7 @@ pub unsafe fn ldr_get_procedure_address(
                     &mut load_status,
                     0,
                     &mut expansion,
+                    None,
                 );
                 if load_status != 0 {
                     return load_status;

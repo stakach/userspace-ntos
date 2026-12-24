@@ -12,6 +12,19 @@ fn function(name: &str) -> syn::ItemFn {
         .expect("actual native loader function")
 }
 
+fn parameter_index(function: &syn::ItemFn, name: &str) -> usize {
+    function
+        .sig
+        .inputs
+        .iter()
+        .position(|argument| {
+            matches!(argument,
+            syn::FnArg::Typed(argument) if matches!(&*argument.pat,
+                syn::Pat::Ident(identifier) if identifier.ident == name))
+        })
+        .expect("native loader parameter")
+}
+
 #[derive(Default)]
 struct Calls(Vec<(String, Vec<syn::Expr>)>);
 impl<'ast> Visit<'ast> for Calls {
@@ -35,12 +48,10 @@ fn recursive_snap_and_forwarders_retain_one_caller_owned_expansion_context() {
         "resolve_export_addr",
         "publish_import_reference_edges",
     ] {
-        let function = function(name);
-        assert!(function.sig.inputs.iter().any(|argument| matches!(argument,
-            syn::FnArg::Typed(argument) if matches!(&*argument.pat,
-                syn::Pat::Ident(identifier) if identifier.ident == "expansion"))));
+        let caller = function(name);
+        parameter_index(&caller, "expansion");
         let mut calls = Calls::default();
-        calls.visit_block(&function.block);
+        calls.visit_block(&caller.block);
         for (callee, arguments) in calls.0 {
             if [
                 "snap_module",
@@ -51,8 +62,9 @@ fn recursive_snap_and_forwarders_retain_one_caller_owned_expansion_context() {
             ]
             .contains(&callee.as_str())
             {
+                let expansion_index = parameter_index(&function(&callee), "expansion");
                 assert!(
-                    matches!(arguments.last(), Some(syn::Expr::Path(path))
+                    matches!(arguments.get(expansion_index), Some(syn::Expr::Path(path))
                     if path.path.is_ident("expansion")),
                     "{name} must forward the actual shared context to {callee}"
                 );
@@ -75,7 +87,7 @@ fn recursive_snap_and_forwarders_retain_one_caller_owned_expansion_context() {
             }
         }
         let mut construction = ExpansionConstruction(false);
-        construction.visit_block(&function.block);
+        construction.visit_block(&caller.block);
         assert!(
             !construction.0,
             "recursive helpers must not reset expansion state"
