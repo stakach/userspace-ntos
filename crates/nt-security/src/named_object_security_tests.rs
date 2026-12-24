@@ -1,5 +1,10 @@
 use super::*;
-use crate::{AccessToken, GENERIC_READ, GENERIC_WRITE, MAXIMUM_ALLOWED, STATUS_ACCESS_DENIED};
+use crate::{AccessToken, GENERIC_READ, GENERIC_WRITE, STATUS_ACCESS_DENIED};
+use NamedObjectType::*;
+
+const EVENT_QUERY_STATE: u32 = QUERY_STATE;
+const EVENT_MODIFY_STATE: u32 = MODIFY_STATE;
+const EVENT_ALL_ACCESS: u32 = 0x001f_0003;
 
 const USER: ProcessorMode = ProcessorMode::UserMode;
 const DENIED: (u32, u32) = (STATUS_ACCESS_DENIED, 0);
@@ -13,28 +18,48 @@ fn primary(token: &AccessToken) -> CapturedSubjectTokens<'_> {
 }
 
 fn open(token: &AccessToken, descriptor: &[u8], desired: u32, mode: ProcessorMode) -> (u32, u32) {
-    let result = authorize_event_open(&primary(token), descriptor, desired, mode).unwrap();
+    let result = authorize_named_object_open(Event, &primary(token), descriptor, desired, mode).unwrap();
     (result.status, result.granted_access)
 }
 
 #[test]
-fn the_mapping_is_the_reactos_event_mapping() {
-    assert_eq!(
+fn the_mappings_are_the_reactos_type_mappings() {
+    let rights = |object: NamedObjectType| {
+        let mapping = object.mapping();
         [
-            EVENT_GENERIC_MAPPING.generic_read,
-            EVENT_GENERIC_MAPPING.generic_write,
-            EVENT_GENERIC_MAPPING.generic_execute,
-            EVENT_GENERIC_MAPPING.generic_all,
-        ],
-        [0x0002_0001, 0x0002_0002, 0x0012_0000, 0x001f_0003]
+            mapping.generic_read,
+            mapping.generic_write,
+            mapping.generic_execute,
+            mapping.generic_all,
+        ]
+    };
+    for object in [Event, Timer, Semaphore, IoCompletion] {
+        assert_eq!(
+            rights(object),
+            [0x0002_0001, 0x0002_0002, 0x0012_0000, 0x001f_0003]
+        );
+    }
+    assert_eq!(
+        rights(Mutant),
+        [0x0002_0001, 0x0002_0000, 0x0012_0000, 0x001f_0001]
     );
+}
+
+#[test]
+fn a_creator_holds_its_mapped_request_and_maximum_allowed_is_every_right() {
+    assert_eq!(IoCompletion.creator_access(GENERIC_WRITE), 0x0002_0002);
+    assert_eq!(IoCompletion.creator_access(MAXIMUM_ALLOWED), 0x001f_0003);
+    assert_eq!(Mutant.creator_access(GENERIC_ALL), 0x001f_0001);
+    // Rights the type does not define are dropped.
+    assert_eq!(Mutant.creator_access(0x0000_0003), 0x0001);
 }
 
 #[test]
 fn a_system_created_event_grants_administrators_read_but_not_modify() {
     // SeSystemDefaultDacl: SYSTEM GENERIC_ALL; Administrators GENERIC_READ | GENERIC_EXECUTE.
     let system = AccessToken::system();
-    let descriptor = assign_event_security(
+    let descriptor = assign_named_object_security(
+        Event,
         &primary(&system),
         None,
         None,

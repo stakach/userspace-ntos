@@ -56,20 +56,25 @@ fn permanent_unnamed_event_is_admitted_before_anonymous_allocation() {
 
 #[test]
 fn permanent_openif_checks_creation_privilege_before_existing_name_resolution() {
-    let event = between(
-        HANDLER,
+    // Named dispatcher and completion-port creates resolve the name in `create_named_object`.
+    for start in [
         "NativeService::NtCreateEvent => {",
-        "NativeService::NtOpenEvent => unsafe {",
-    );
-    let event = event
-        .split_once("self.capture_named_object_attributes(oa)")
-        .expect("event attributes capture")
-        .1;
-    order(
-        event,
-        "self.admit_created_object_attributes(&captured, ctx.previous_mode)",
-        "self.obj_resolve(path, root_idx)",
-    );
+        "NativeService::NtCreateTimer => unsafe {",
+        "NativeService::NtCreateSemaphore => unsafe {",
+        "NativeService::NtCreateMutant => unsafe {",
+        "NativeService::NtCreateIoCompletion => unsafe {",
+    ] {
+        let service = between(HANDLER, start, "\n            NativeService::");
+        let captured = service
+            .split_once("self.capture_named_object_attributes(oa)")
+            .expect("attributes capture")
+            .1;
+        order(
+            captured,
+            "self.admit_created_object_attributes(",
+            "self.create_named_object(",
+        );
+    }
 
     let job = between(HANDLER, "unsafe fn nt_create_job_object(", "unsafe fn nt_open_job_object(");
     let job = job

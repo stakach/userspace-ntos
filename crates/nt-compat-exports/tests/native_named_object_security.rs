@@ -63,7 +63,9 @@ fn every_named_open_checks_the_descriptor_and_mints_the_granted_access() {
     for (arm, kind) in OPENS {
         let open = section(HANDLER, arm, "\n            NativeService::");
         let check = position(&open, &format!("self.open_named_object({kind},"));
-        assert!(check < position(&open, "granted)"), "{arm}");
+        let after = &open[check..];
+        let mint = after.find("self.mint_").unwrap_or_else(|| panic!("{arm} mints first"));
+        assert!(after[mint..].split_once(';').unwrap().0.contains(",granted)"), "{arm}");
     }
 }
 

@@ -179,7 +179,7 @@ mod named_symbolic_links;
 #[path = "exec_named_object_refusal.rs"]
 pub(crate) mod named_object_refusal;
 #[path = "exec_named_objects.rs"]
-mod named_events;
+mod named_objects;
 #[path = "exec_event_terminal_receipt.rs"]
 mod event_terminal_receipt;
 
@@ -4399,7 +4399,7 @@ impl ExecNtHandler {
         write_field!(native_image_views, Vec::new());
         write_field!(events, events);
         write_field!(event_objects, event_objects);
-        write_field!(named_event_security, Vec::new());
+        write_field!(named_object_security, Vec::new());
         write_field!(keyed_event_security, keyed_event_security);
         write_field!(provider_timers, provider_timers);
         write_field!(user_timers, nt_user_timer::TimerTable::with_capacity(32));
@@ -4665,10 +4665,11 @@ impl ExecNtHandler {
                 print_str(b"[srm-init] \\SeLsaInitEvent name collision with non-event object\n");
             }
             None => {
-                let published = self.assign_system_event_security(0, SELSA_INIT_EVENT)
-                    .and_then(|descriptor| self.publish_named_event(
-                        SELSA_INIT_EVENT, 0, false, false, false, descriptor));
-                if let Ok(index) = published {
+                if let Ok(index) =
+                    self.create_system_named_object(OBJ_KIND_EVENT, SELSA_INIT_EVENT)
+                {
+                    self.events
+                        .initialize(index as u64, EventKind::Notification, false);
                     print_str(b"[srm-init] provisioned \\SeLsaInitEvent obj=");
                     print_u64(index as u64);
                     print_str(b"\n");
@@ -12557,7 +12558,7 @@ impl ExecNtHandler {
             // The registry retired this Event while these wait records held it; the last one
             // completes the deletion that `finalize_retired_event` deferred.
             if references == 0 {
-                self.named_event_security.retain(|(identity, _)| *identity != entry_identity);
+                self.drop_named_object_security(entry_identity);
                 self.events.remove_existing(index as u64);
                 self.retire_namespace_slot(index);
             }
@@ -12785,7 +12786,7 @@ impl ExecNtHandler {
             .insert_process_handle(
                 pid,
                 nt_process::HandleObject::IoCompletion(object_id),
-                access,
+                nt_security::NamedObjectType::IoCompletion.creator_access(access),
             )
             .ok()?;
         Some(handle as u64)
@@ -13257,10 +13258,11 @@ impl ExecNtHandler {
         if self.io_completion_ports.depth(id).is_ok() {
             return Ok(());
         }
-        for entry in self.obj_ns.iter_mut().filter(|entry| {
+        while let Some(index) = self.obj_ns.iter().position(|entry| {
             entry.is_live() && entry.kind == OBJ_KIND_IO_COMPLETION && entry.payload == id as u64
         }) {
-            entry.unlink();
+            self.drop_named_object_security(self.obj_ns[index].identity);
+            self.obj_ns[index].unlink();
         }
         Ok(())
     }
@@ -25805,8 +25807,7 @@ impl ExecNtHandler {
             }
         }
         if self.obj_ns.is_newest(index) {
-            let identity = self.obj_ns[index].identity;
-            self.named_event_security.retain(|(owned, _)| *owned != identity);
+            self.drop_named_object_security(self.obj_ns[index].identity);
             self.events.remove_existing(index as u64);
             self.retire_namespace_slot(index);
         }
@@ -25816,6 +25817,7 @@ impl ExecNtHandler {
         if self.obj_ns.is_newest(index) {
             self.events.remove_existing(index as u64);
             self.user_timer_remove(index as u64);
+            self.drop_named_object_security(self.obj_ns[index].identity);
             self.retire_namespace_slot(index);
         }
     }
@@ -25823,6 +25825,7 @@ impl ExecNtHandler {
     fn rollback_new_semaphore(&mut self, index: usize) {
         if self.obj_ns.is_newest(index) {
             self.semaphores.remove(index as u64);
+            self.drop_named_object_security(self.obj_ns[index].identity);
             self.retire_namespace_slot(index);
         }
     }
@@ -25830,6 +25833,7 @@ impl ExecNtHandler {
     fn rollback_new_mutant(&mut self, index: usize) {
         if self.obj_ns.is_newest(index) {
             self.mutants.remove(index as u64);
+            self.drop_named_object_security(self.obj_ns[index].identity);
             self.retire_namespace_slot(index);
         }
     }
@@ -25842,6 +25846,7 @@ impl ExecNtHandler {
         let parent = entry.parent;
         let parent_identity = self.obj_ns.get(parent).map(|entry| entry.identity);
         if self.obj_ns.is_newest(index) {
+            self.drop_named_object_security(identity);
             self.retire_namespace_slot(index);
             self.directory_security.retain(|record| record.identity() != identity);
             if let Some(identity) = parent_identity {
@@ -25855,8 +25860,8 @@ impl ExecNtHandler {
         retired: nt_kernel_exec::RetiredEventObject,
     ) {
         if let Ok(index) = usize::try_from(retired.native_identity) {
-            if let Some(entry) = self.obj_ns.get(index) {
-                self.named_event_security.retain(|(identity, _)| *identity != entry.identity);
+            if let Some(identity) = self.obj_ns.get(index).map(|entry| entry.identity) {
+                self.drop_named_object_security(identity);
             }
         }
         crate::provider_dispatcher_backend::finalize_retired_event(
@@ -26511,10 +26516,11 @@ impl ExecNtHandler {
             _ => return,
         }
         let parent = self.obj_ns[index].parent;
+        let identity = self.obj_ns[index].identity;
         if kind == OBJ_KIND_KEYED_EVENT {
-            let identity = self.obj_ns[index].identity;
             self.keyed_event_security.retain(|(owned, _)| *owned != identity);
         }
+        self.drop_named_object_security(identity);
         let parent_identity = self.obj_ns.get(parent).map(|entry| entry.identity);
         if kind == OBJ_KIND_KEYED_EVENT || Self::object_namespace_handle_tag(kind, index).is_some() {
             // Retire only once handles, wait records and dispatcher stores release the object.
@@ -36976,35 +36982,25 @@ impl ExecNtHandler {
                         }
                         return 0;
                     };
-                    let permanent = captured.attributes & OBJ_PERMANENT != 0;
                     let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
                         Ok(resolved) => resolved,
                         Err(status) => return status,
                     };
-                    let existing = self.obj_resolve(path, root_idx);
-                    let observed = existing
-                        .map(|i| (self.obj_ns[i].kind, self.obj_ns[i].identity));
-                    if let Err(status) = nt_user_host::named_object_admission::admit_named_create(
-                        observed, OBJ_KIND_EVENT, captured.attributes) {
-                        return status;
-                    }
-                    let desired_access = nt_ulong_arg(args[1]);
-                    let existed = existing.is_some();
-                    let admitted = match existing {
-                        // ObCheckObjectAccess decides the handle's access.
-                        Some(i) => self
-                            .authorize_named_event_open(i, desired_access, ctx.previous_mode, path)
-                            .map(|granted| (i, granted)),
-                        // ObInsertObject grants the creator its request without a check.
-                        None => self
-                            .assign_created_event_security(
-                                captured.security_descriptor, root_idx, path, ctx.previous_mode)
-                            .and_then(|descriptor| self.publish_named_event(
-                                path, root_idx, permanent, auto_reset, init_state, descriptor))
-                            .map(|i| (i, desired_access)),
-                    };
-                    match admitted {
-                        Ok((i, access)) => {
+                    let created = self.create_named_object(OBJ_KIND_EVENT,
+                        nt_ulong_arg(args[1]), &captured, root_idx, path, ctx.previous_mode);
+                    match created {
+                        Ok(named_objects::NamedObject { index: i, access, existed }) => {
+                            if !existed {
+                                self.events.initialize(
+                                    i as u64,
+                                    if auto_reset {
+                                        EventKind::Synchronization
+                                    } else {
+                                        EventKind::Notification
+                                    },
+                                    init_state,
+                                );
+                            }
                             let Some(event_handle) = self.mint_event_handle(i, access)
                             else {
                                 if !existed {
@@ -37048,10 +37044,10 @@ impl ExecNtHandler {
                                 b"create-fail",
                                 root_idx,
                                 path,
-                                existing,
+                                None,
                                 status,
                                 0,
-                                existed,
+                                false,
                             );
                             status
                         }
@@ -37279,47 +37275,45 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 receipt_root = Some(root_idx);
-                if let Some(i) = self.obj_resolve(path, root_idx) {
-                    receipt_object = Some(i);
-                    if self.obj_ns[i].kind != OBJ_KIND_EVENT {
-                        return 0xC000_0024; // STATUS_OBJECT_TYPE_MISMATCH
+                receipt_object = self.obj_resolve(path, root_idx);
+                let (i, granted) = match self.open_named_object(OBJ_KIND_EVENT,
+                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    Ok(opened) => opened,
+                    Err(status) => {
+                        if receipt_object.is_none() {
+                            trace_named_event_object(
+                                self,
+                                b"open-miss",
+                                root_idx,
+                                path,
+                                None,
+                                0xC000_0034,
+                                0,
+                                false,
+                            );
+                        }
+                        return status;
                     }
-                    let granted = match self.authorize_named_event_open(
-                        i, nt_ulong_arg(args[1]), ctx.previous_mode, path) {
-                        Ok(granted) => granted,
-                        Err(status) => return status,
-                    };
-                    let Some(event_handle) = self.mint_event_handle(i, granted)
-                    else {
-                        return 0xC000_009A;
-                    };
-                    if !self.xas_write_u64(out, event_handle) {
-                        self.close_current_handle(event_handle);
-                        return 0xC000_0005; // STATUS_ACCESS_VIOLATION
-                    }
-                    trace_named_event_object(
-                        self,
-                        b"open",
-                        root_idx,
-                        path,
-                        Some(i),
-                        0,
-                        event_handle,
-                        true,
-                    );
-                    return 0;
+                };
+                let Some(event_handle) = self.mint_event_handle(i, granted)
+                else {
+                    return 0xC000_009A;
+                };
+                if !self.xas_write_u64(out, event_handle) {
+                    self.close_current_handle(event_handle);
+                    return 0xC000_0005; // STATUS_ACCESS_VIOLATION
                 }
                 trace_named_event_object(
                     self,
-                    b"open-miss",
+                    b"open",
                     root_idx,
                     path,
-                    None,
-                    0xC000_0034,
+                    Some(i),
                     0,
-                    false,
+                    event_handle,
+                    true,
                 );
-                0xC000_0034 // STATUS_OBJECT_NAME_NOT_FOUND
+                0
                 })();
                 event_terminal_receipt::open_failure(
                     self, status, out, oa, receipt_root,
@@ -37374,20 +37368,16 @@ impl ExecNtHandler {
                 let Some(path) = captured.path() else {
                     return create_anonymous(self).unwrap_or_else(|status| status);
                 };
-                let permanent = captured.attributes & OBJ_PERMANENT != 0;
                 let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
                     Ok(resolved) => resolved,
                     Err(status) => return status,
                 };
-                let existing = self.obj_resolve(path, root_idx);
-                if existing.is_some_and(|i| self.obj_ns[i].kind != OBJ_KIND_TIMER) {
-                    return 0xC000_0024;
-                }
-                let existed = existing.is_some();
-                let Some(index) = self.obj_create(path, root_idx, OBJ_KIND_TIMER, &[], permanent)
-                else {
-                    return 0xC000_009A;
+                let named = match self.create_named_object(OBJ_KIND_TIMER, nt_ulong_arg(args[1]), &captured,
+                    root_idx, path, ctx.previous_mode) {
+                    Ok(named) => named,
+                    Err(status) => return status,
                 };
+                let (index, existed) = (named.index, named.existed);
                 if !existed {
                     self.events.initialize(
                         index as u64,
@@ -37403,7 +37393,7 @@ impl ExecNtHandler {
                         return 0xC000_009A;
                     }
                 }
-                let Some(handle) = self.mint_timer_handle(index, nt_ulong_arg(args[1])) else {
+                let Some(handle) = self.mint_timer_handle(index, named.access) else {
                     if !existed {
                         self.rollback_new_timer(index);
                     }
@@ -37448,13 +37438,12 @@ impl ExecNtHandler {
                     Ok(resolved) => resolved,
                     Err(status) => return status,
                 };
-                let Some(index) = self.obj_resolve(path, root_idx) else {
-                    return 0xC000_0034;
+                let (index, granted) = match self.open_named_object(OBJ_KIND_TIMER,
+                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    Ok(opened) => opened,
+                    Err(status) => return status,
                 };
-                if self.obj_ns[index].kind != OBJ_KIND_TIMER {
-                    return 0xC000_0024;
-                }
-                let Some(handle) = self.mint_timer_handle(index, nt_ulong_arg(args[1])) else {
+                let Some(handle) = self.mint_timer_handle(index, granted) else {
                     return 0xC000_009A;
                 };
                 if !self.xas_write_u64(out, handle) {
@@ -37639,19 +37628,16 @@ impl ExecNtHandler {
                 let Some(path) = captured.path() else {
                     return create_anonymous(self).unwrap_or_else(|status| status);
                 };
-                let permanent = captured.attributes & OBJ_PERMANENT != 0;
                 let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
                     Ok(resolved) => resolved,
                     Err(status) => return status,
                 };
-                let existing = self.obj_resolve(path, root_idx);
-                if existing.is_some_and(|index| self.obj_ns[index].kind != 3) {
-                    return 0xC000_0024; // STATUS_OBJECT_TYPE_MISMATCH
-                }
-                let existed = existing.is_some();
-                let Some(index) = self.obj_create(path, root_idx, 3, &[], permanent) else {
-                    return 0xC000_009A;
+                let named = match self.create_named_object(OBJ_KIND_SEMAPHORE, nt_ulong_arg(args[1]), &captured,
+                    root_idx, path, ctx.previous_mode) {
+                    Ok(named) => named,
+                    Err(status) => return status,
                 };
+                let (index, existed) = (named.index, named.existed);
                 if !existed
                     && self
                         .semaphores
@@ -37661,7 +37647,7 @@ impl ExecNtHandler {
                     self.rollback_new_semaphore(index);
                     return 0xC000_000D;
                 }
-                let Some(handle) = self.mint_semaphore_handle(index, nt_ulong_arg(args[1])) else {
+                let Some(handle) = self.mint_semaphore_handle(index, named.access) else {
                     if !existed {
                         self.rollback_new_semaphore(index);
                     }
@@ -37706,13 +37692,12 @@ impl ExecNtHandler {
                     Ok(resolved) => resolved,
                     Err(status) => return status,
                 };
-                let Some(index) = self.obj_resolve(path, root_idx) else {
-                    return 0xC000_0034; // STATUS_OBJECT_NAME_NOT_FOUND
+                let (index, granted) = match self.open_named_object(OBJ_KIND_SEMAPHORE,
+                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    Ok(opened) => opened,
+                    Err(status) => return status,
                 };
-                if self.obj_ns[index].kind != 3 {
-                    return 0xC000_0024; // STATUS_OBJECT_TYPE_MISMATCH
-                }
-                let Some(handle) = self.mint_semaphore_handle(index, nt_ulong_arg(args[1])) else {
+                let Some(handle) = self.mint_semaphore_handle(index, granted) else {
                     return 0xC000_009A;
                 };
                 if !self.xas_write_u64(out, handle) {
@@ -37837,24 +37822,21 @@ impl ExecNtHandler {
                 let Some(path) = captured.path() else {
                     return create_anonymous(self).unwrap_or_else(|status| status);
                 };
-                let permanent = captured.attributes & OBJ_PERMANENT != 0;
                 let (root_idx, path) = match self.event_root_and_path(captured.root, path) {
                     Ok(resolved) => resolved,
                     Err(status) => return status,
                 };
-                let existing = self.obj_resolve(path, root_idx);
-                if existing.is_some_and(|index| self.obj_ns[index].kind != 4) {
-                    return 0xC000_0024; // STATUS_OBJECT_TYPE_MISMATCH
-                }
-                let existed = existing.is_some();
-                let Some(index) = self.obj_create(path, root_idx, 4, &[], permanent) else {
-                    return 0xC000_009A;
+                let named = match self.create_named_object(OBJ_KIND_MUTANT, nt_ulong_arg(args[1]), &captured,
+                    root_idx, path, ctx.previous_mode) {
+                    Ok(named) => named,
+                    Err(status) => return status,
                 };
+                let (index, existed) = (named.index, named.existed);
                 let initialized = self.mutants.contains(index as u64);
                 if !initialized {
                     self.mutants.initialize(index as u64, owner);
                 }
-                let Some(handle) = self.mint_mutant_handle(index, nt_ulong_arg(args[1])) else {
+                let Some(handle) = self.mint_mutant_handle(index, named.access) else {
                     if !existed {
                         self.rollback_new_mutant(index);
                     }
@@ -37899,16 +37881,15 @@ impl ExecNtHandler {
                     Ok(resolved) => resolved,
                     Err(status) => return status,
                 };
-                let Some(index) = self.obj_resolve(path, root_idx) else {
-                    return 0xC000_0034; // STATUS_OBJECT_NAME_NOT_FOUND
+                let (index, granted) = match self.open_named_object(OBJ_KIND_MUTANT,
+                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    Ok(opened) => opened,
+                    Err(status) => return status,
                 };
-                if self.obj_ns[index].kind != 4 {
-                    return 0xC000_0024; // STATUS_OBJECT_TYPE_MISMATCH
-                }
                 if !self.mutants.contains(index as u64) {
                     return 0xC000_0008; // STATUS_INVALID_HANDLE
                 }
-                let Some(handle) = self.mint_mutant_handle(index, nt_ulong_arg(args[1])) else {
+                let Some(handle) = self.mint_mutant_handle(index, granted) else {
                     return 0xC000_009A;
                 };
                 if !self.xas_write_u64(out, handle) {
@@ -40860,7 +40841,6 @@ impl ExecNtHandler {
             // which can feed packets through nt-io-completion's field-for-field adapter.
             NativeService::NtCreateIoCompletion => unsafe {
                 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-                const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
                 const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
                 let out_handle = args[0];
                 let desired_access = nt_ulong_arg(args[1]);
@@ -40959,15 +40939,18 @@ impl ExecNtHandler {
                     }
                     print_str(b"\"\n");
                 }
-                if let Some(index) = self.obj_resolve(path, root_idx) {
-                    if self.obj_ns[index].kind != OBJ_KIND_IO_COMPLETION {
-                        return STATUS_OBJECT_TYPE_MISMATCH;
-                    }
+                let named = match self.create_named_object(OBJ_KIND_IO_COMPLETION, desired_access, &captured,
+                    root_idx, path, ctx.previous_mode) {
+                    Ok(named) => named,
+                    Err(status) => return status,
+                };
+                let (index, existed) = (named.index, named.existed);
+                if existed {
                     let object_id = self.obj_ns[index].payload as u32;
                     if let Err(status) = self.io_completion_ports.retain(object_id) {
                         return status;
                     }
-                    let handle = match self.mint_io_completion_handle(object_id, desired_access) {
+                    let handle = match self.mint_io_completion_handle(object_id, named.access) {
                         Some(handle) => handle,
                         None => {
                             self.release_io_completion_reference(object_id);
@@ -40995,28 +40978,21 @@ impl ExecNtHandler {
 
                 let object_id = match self.io_completion_ports.create(concurrency) {
                     Ok(id) => id,
-                    Err(status) => return status,
+                    Err(status) => {
+                        self.rollback_new_namespace_object(index);
+                        return status;
+                    }
                 };
                 let permanent = attributes & OBJ_PERMANENT != 0;
                 if permanent {
                     if let Err(status) = self.io_completion_ports.retain(object_id) {
+                        self.rollback_new_namespace_object(index);
                         self.release_io_completion_reference(object_id);
                         return status;
                     }
                 }
-                let index =
-                    match self.obj_create(path, root_idx, OBJ_KIND_IO_COMPLETION, &[], permanent) {
-                        Some(index) => index,
-                        None => {
-                            if permanent {
-                                self.release_io_completion_reference(object_id);
-                            }
-                            self.release_io_completion_reference(object_id);
-                            return nt_io_completion::STATUS_INSUFFICIENT_RESOURCES;
-                        }
-                    };
                 self.obj_ns[index].payload = object_id as u64;
-                let handle = match self.mint_io_completion_handle(object_id, desired_access) {
+                let handle = match self.mint_io_completion_handle(object_id, named.access) {
                     Some(handle) => handle,
                     None => {
                         self.rollback_new_namespace_object(index);
@@ -41051,8 +41027,6 @@ impl ExecNtHandler {
             NativeService::NtOpenIoCompletion => unsafe {
                 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
                 const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
-                const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
-                const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
                 let out_handle = args[0];
                 let desired_access = nt_ulong_arg(args[1]);
                 let oa = args[2];
@@ -41076,18 +41050,16 @@ impl ExecNtHandler {
                     Ok(resolved) => resolved,
                     Err(status) => return status,
                 };
-                let index = match self.obj_resolve(path, root_idx) {
-                    Some(index) => index,
-                    None => return STATUS_OBJECT_NAME_NOT_FOUND,
+                let (index, granted) = match self.open_named_object(OBJ_KIND_IO_COMPLETION,
+                    desired_access, root_idx, path, ctx.previous_mode) {
+                    Ok(opened) => opened,
+                    Err(status) => return status,
                 };
-                if self.obj_ns[index].kind != OBJ_KIND_IO_COMPLETION {
-                    return STATUS_OBJECT_TYPE_MISMATCH;
-                }
                 let object_id = self.obj_ns[index].payload as u32;
                 if let Err(status) = self.io_completion_ports.retain(object_id) {
                     return status;
                 };
-                let handle = match self.mint_io_completion_handle(object_id, desired_access) {
+                let handle = match self.mint_io_completion_handle(object_id, granted) {
                     Some(handle) => handle,
                     None => {
                         self.release_io_completion_reference(object_id);

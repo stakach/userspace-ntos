@@ -12,6 +12,10 @@ const MAX_REPORTED_DENIALS: usize = 96;
 pub(crate) enum DeniedObject {
     DebugObject = 9,
     Event = 10,
+    Timer = 11,
+    Semaphore = 12,
+    Mutant = 13,
+    IoCompletion = 14,
     Port = 1,
     Directory = 2,
     Section = 3,
@@ -27,6 +31,10 @@ impl DeniedObject {
         match self {
             Self::DebugObject => b"DebugObject",
             Self::Event => b"Event",
+            Self::Timer => b"Timer",
+            Self::Semaphore => b"Semaphore",
+            Self::Mutant => b"Mutant",
+            Self::IoCompletion => b"IoCompletion",
             Self::Port => b"Port",
             Self::Directory => b"Directory",
             Self::Section => b"Section",
