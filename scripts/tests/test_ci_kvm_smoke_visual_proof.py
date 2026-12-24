@@ -1295,6 +1295,49 @@ class VisualProofTests(unittest.TestCase):
                     self.assertFalse(prove_same_start_search_surface(
                         before, before_sha, candidate).passed)
 
+    def test_left_edge_cursor_mask_accepts_a_caret_blink(self):
+        # KVM 51542400726 boot 1: the neutral arrow covers (2,650) while the focused
+        # edit's insertion caret, an inverted column at x=19, blinks off.
+        fixture = (Path(__file__).parent / "fixtures" /
+                   "start_search_caret_blink_51542400726")
+        before_bytes = gzip.decompress((fixture / "start.ppm.gz").read_bytes())
+        after_bytes = gzip.decompress((fixture / "neutral.ppm.gz").read_bytes())
+        before_sha = "268eef1e6466f73c739c2b256db211889300de60ea16ddba6ccd0bcd850306d5"
+        after_sha = "fc69991970b05e8450b6e01050d5cb85b7822623d25e2927bf44be7eaae8c6e3"
+        self.assertEqual(hashlib.sha256(before_bytes).hexdigest(), before_sha)
+        self.assertEqual(hashlib.sha256(after_bytes).hexdigest(), after_sha)
+        header = after_bytes.split(b"\n", 3)
+
+        def frame(changes):
+            pixels = bytearray(header[3])
+            for (x, y), color in changes.items():
+                offset = (y * 1024 + x) * 3
+                self.assertNotEqual(bytes(pixels[offset:offset + 3]), bytes(color))
+                pixels[offset:offset + 3] = bytes(color)
+            return b"\n".join(header[:3]) + b"\n" + pixels
+
+        ink = next((x, y) for y in range(684, 700) for x in range(24, 200)
+                   if min(header[3][(y * 1024 + x) * 3:][:3]) >= 110)
+        with tempfile.TemporaryDirectory() as directory:
+            before = Path(directory) / "start.ppm"
+            after = Path(directory) / "neutral.ppm"
+            before.write_bytes(before_bytes)
+            after.write_bytes(after_bytes)
+            proof = prove_same_start_search_surface(before, before_sha, after)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.search_rect, (12, 678, 239, 708))
+            for label, changes in (
+                ("not-inverted", {(19, 690): (90, 90, 90)}),
+                ("partial-column", {(19, 690): (225, 225, 225)}),
+                ("ink-removed", {ink: (30, 30, 30)}),
+                ("unrelated-menu-paint", {(45, 500): (190, 190, 190)}),
+            ):
+                with self.subTest(label=label):
+                    candidate = Path(directory) / f"{label}.ppm"
+                    candidate.write_bytes(frame(changes))
+                    self.assertFalse(prove_same_start_search_surface(
+                        before, before_sha, candidate).passed)
+
     def test_query_repaint_keeps_border_mask_without_placeholder_ink(self):
         # Genuine boot 1 query frame from KVM 47657222346. The exact edit
         # rectangle is present, but query repaint lowers the old placeholder
