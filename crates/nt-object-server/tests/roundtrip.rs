@@ -293,7 +293,12 @@ fn session_zero_link_openif_returns_the_existing_canonical_identity() {
     );
     assert_eq!(
         c.create_or_open_symbolic_link(path, "\\Different", true, true, true),
-        Err(NtStatus::OBJECT_NAME_COLLISION)
+        Ok((existing, true)),
+        "OBJ_OPENIF opens the existing link; only a new link takes the requested target"
+    );
+    assert_eq!(
+        c.query_symbolic_link(path, true).unwrap(),
+        target.encode_utf16().collect::<Vec<_>>()
     );
     assert_eq!(
         c.create_or_open_symbolic_link("\\Sessions\\0", target, true, true, true),

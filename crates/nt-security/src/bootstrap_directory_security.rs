@@ -63,16 +63,12 @@ pub fn assign_security_directory_security(
     )
 }
 
-/// Global DOS-device directory initialization (ObpGetDosDevicesProtection). The native caller
-/// supplies the actual captured ProtectionMode; only its low bit selects the protected policy.
-pub fn assign_dos_devices_directory_security(
-    subject: &CapturedSubjectTokens<'_>,
-    protection_mode: u32,
-    audit: &mut SecurityAssignmentAudit,
-) -> Result<Vec<u8>, u32> {
-    *audit = SecurityAssignmentAudit::default();
+/// The descriptor ReactOS `ObpGetDosDevicesProtection` (`ob/obname.c:40`) names for the global
+/// DOS-device directory and the links beside it. The native caller supplies the actual captured
+/// ProtectionMode; only its low bit selects the protected policy.
+pub fn dos_devices_security_descriptor(protection_mode: u32) -> Result<Vec<u8>, u32> {
     let inherit = INHERIT_ONLY_OBJECT_AND_CONTAINER;
-    let creator = if protection_mode & 1 != 0 {
+    if protection_mode & 1 != 0 {
         directory_template(&[
             (&WORLD, crate::GENERIC_READ | crate::GENERIC_EXECUTE, 0),
             (&SYSTEM, crate::GENERIC_ALL, 0),
@@ -80,7 +76,7 @@ pub fn assign_dos_devices_directory_security(
             (&ADMIN, crate::GENERIC_ALL, inherit),
             (&SYSTEM, crate::GENERIC_ALL, inherit),
             (&CREATOR_OWNER, crate::GENERIC_ALL, inherit),
-        ])?
+        ])
     } else {
         directory_template(&[
             (
@@ -90,8 +86,18 @@ pub fn assign_dos_devices_directory_security(
             ),
             (&SYSTEM, crate::GENERIC_ALL, 0),
             (&WORLD, crate::GENERIC_ALL, inherit),
-        ])?
-    };
+        ])
+    }
+}
+
+/// Global DOS-device directory initialization.
+pub fn assign_dos_devices_directory_security(
+    subject: &CapturedSubjectTokens<'_>,
+    protection_mode: u32,
+    audit: &mut SecurityAssignmentAudit,
+) -> Result<Vec<u8>, u32> {
+    *audit = SecurityAssignmentAudit::default();
+    let creator = dos_devices_security_descriptor(protection_mode)?;
     crate::assign_directory_security(
         subject,
         Some(&creator),

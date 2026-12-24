@@ -1,4 +1,4 @@
-//! Named dispatcher object and I/O completion port security and publication (#753).
+//! Security and publication of named objects whose descriptor the namespace stores (#753).
 //! `ObInsertObject` assigns a named object's descriptor before its name or handle exists, and an
 //! existing object is opened only through `ObCheckObjectAccess` against that descriptor. None of
 //! these types is `SecurityRequired`, so an unnamed object has no descriptor.
@@ -56,6 +56,7 @@ fn named_object_type(kind: u8) -> Option<NamedObjectType> {
         OBJ_KIND_MUTANT => Some(NamedObjectType::Mutant),
         OBJ_KIND_IO_COMPLETION => Some(NamedObjectType::IoCompletion),
         OBJ_KIND_LPC_PORT => Some(NamedObjectType::Port),
+        OBJ_KIND_SYMBOLIC_LINK => Some(NamedObjectType::SymbolicLink),
         _ => None,
     }
 }
@@ -207,7 +208,8 @@ impl ExecNtHandler {
         root: usize,
         path: &'a [u8],
     ) -> Result<NamedObjectCreate<'a>, u32> {
-        match self.admit_named_object_directory(caller, root, path, true, attributes, true)? {
+        match self.admit_named_object_directory(caller, root, path,
+            kind != OBJ_KIND_SYMBOLIC_LINK, true, attributes, true)? {
             NamedDirectoryAdmission::Existing(index) => {
                 let entry = &self.obj_ns[index];
                 admit_named_create(Some((entry.kind, entry.identity)), kind, attributes)?;
@@ -232,7 +234,7 @@ impl ExecNtHandler {
         path: &[u8],
     ) -> Result<usize, u32> {
         let NamedDirectoryAdmission::Existing(index) = self.admit_named_object_directory(
-            caller, root, path, true, attributes, false)? else {
+            caller, root, path, kind != OBJ_KIND_SYMBOLIC_LINK, true, attributes, false)? else {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         };
         let entry = &self.obj_ns[index];
@@ -299,7 +301,7 @@ impl ExecNtHandler {
 
     /// `ObCheckObjectAccess` of the existing object at namespace `index`, opened by `name`, as
     /// `caller`. Returns the access the handle carries; a refusal is traced first.
-    fn authorize_named_object_open(
+    pub(super) fn authorize_named_object_open(
         &mut self,
         caller: NativeHandleCaller,
         index: usize,
@@ -322,6 +324,7 @@ impl ExecNtHandler {
                 NamedObjectType::Mutant => DeniedObject::Mutant,
                 NamedObjectType::IoCompletion => DeniedObject::IoCompletion,
                 NamedObjectType::Port => DeniedObject::Port,
+                NamedObjectType::SymbolicLink => DeniedObject::SymbolicLink,
             },
             name.iter().map(|&byte| u16::from(byte)),
             desired_access,
@@ -347,8 +350,8 @@ impl ExecNtHandler {
         }
     }
 
-    /// The type and namespace index behind an Event, timer, semaphore, mutant or completion port
-    /// handle. The index is `None` when the object is gone; other objects are not named here.
+    /// The type and namespace index behind an Event, timer, semaphore, mutant, symbolic link or
+    /// completion port handle. The index is `None` when the object is gone; other objects are not named here.
     pub(super) fn named_handle_target(
         &self,
         object: HandleObject,
