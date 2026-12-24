@@ -26,6 +26,21 @@ pub(super) struct NamedObject {
     pub(super) existed: bool,
 }
 
+/// A new object's checked place in the namespace: nothing is published there yet.
+pub(super) struct NewObjectName<'a> {
+    parent: usize,
+    leaf: &'a [u8],
+    /// The parent Directory's descriptor, which the new object's inherits from.
+    pub(super) parent_descriptor: Vec<u8>,
+}
+
+/// What `ObInsertObject` does with a name.
+pub(super) enum NamedObjectCreate<'a> {
+    /// Open the existing object at this namespace index.
+    Open(usize),
+    Insert(NewObjectName<'a>),
+}
+
 /// The final component of an object name; a name ending in a separator has none.
 fn named_object_leaf(path: &[u8]) -> Result<&[u8], u32> {
     const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
@@ -122,23 +137,19 @@ impl ExecNtHandler {
         path: &[u8],
     ) -> Result<NamedObject, u32> {
         let object = named_object_type(kind).ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
-        let (parent, parent_descriptor) = match self.admit_named_object_directory(
-            caller, root, path, true, attributes, true)? {
-            NamedDirectoryAdmission::Existing(index) => {
-                let entry = &self.obj_ns[index];
-                admit_named_create(Some((entry.kind, entry.identity)), kind, attributes)?;
+        let name = match self.admit_named_object_create(caller, kind, attributes, root, path)? {
+            NamedObjectCreate::Open(index) => {
                 let access = self.authorize_named_object_open(caller, index, desired_access, path)?;
                 return Ok(NamedObject { index, access, existed: true });
             }
-            NamedDirectoryAdmission::Create { parent, descriptor, .. } => (parent, descriptor),
+            NamedObjectCreate::Insert(name) => name,
         };
-        let leaf = named_object_leaf(path)?;
         let descriptor = {
             let _durable = allocator::enter_durable();
             assign_named_object_security(object, &self.pm, &mut self.token_store, caller,
-                creator, &parent_descriptor)?
+                creator, &name.parent_descriptor)?
         };
-        let index = self.publish_named_object(parent, leaf, kind,
+        let index = self.publish_named_object(&name, kind,
             attributes & OBJ_PERMANENT != 0, descriptor)?;
         // ObInsertObject grants the creator its request without a check.
         Ok(NamedObject { index, access: desired_access, existed: false })
@@ -156,14 +167,18 @@ impl ExecNtHandler {
             return Err(0xC000_0035); // STATUS_OBJECT_NAME_COLLISION
         }
         let parent = self.obj_parent(path, 0).ok_or(0xC000_003Au32)?; // PATH_NOT_FOUND
-        let leaf = named_object_leaf(path)?;
-        let descriptor = {
+        let (name, descriptor) = {
             let _durable = allocator::enter_durable();
-            let parent = self.directory_security_descriptor(parent)?.to_vec();
-            assign_system_named_object_security(NamedObjectType::Event, &self.pm,
-                &mut self.token_store, creator, &parent)?
+            let name = NewObjectName {
+                parent,
+                leaf: named_object_leaf(path)?,
+                parent_descriptor: self.directory_security_descriptor(parent)?.to_vec(),
+            };
+            let descriptor = assign_system_named_object_security(NamedObjectType::Event, &self.pm,
+                &mut self.token_store, creator, &name.parent_descriptor)?;
+            (name, descriptor)
         };
-        let index = self.publish_named_object(parent, leaf, OBJ_KIND_EVENT, permanent, descriptor)?;
+        let index = self.publish_named_object(&name, OBJ_KIND_EVENT, permanent, descriptor)?;
         self.events.initialize(index as u64, EventKind::Notification, false);
         print_str(b"[srm-init] provisioned ");
         print_str(path);
@@ -173,12 +188,70 @@ impl ExecNtHandler {
         Ok(())
     }
 
+    /// `ObInsertObject`'s name lookup: an existing object is one OBJ_OPENIF may open, whose own
+    /// descriptor the caller still has to check.
+    pub(super) fn admit_named_object_create<'a>(
+        &mut self,
+        caller: NativeHandleCaller,
+        kind: u8,
+        attributes: u32,
+        root: usize,
+        path: &'a [u8],
+    ) -> Result<NamedObjectCreate<'a>, u32> {
+        match self.admit_named_object_directory(caller, root, path, true, attributes, true)? {
+            NamedDirectoryAdmission::Existing(index) => {
+                let entry = &self.obj_ns[index];
+                admit_named_create(Some((entry.kind, entry.identity)), kind, attributes)?;
+                Ok(NamedObjectCreate::Open(index))
+            }
+            NamedDirectoryAdmission::Create { parent, descriptor, .. } =>
+                Ok(NamedObjectCreate::Insert(NewObjectName {
+                    parent,
+                    leaf: named_object_leaf(path)?,
+                    parent_descriptor: descriptor,
+                })),
+        }
+    }
+
+    /// `ObOpenObjectByName`'s name lookup. The caller still has to check the object's descriptor.
+    pub(super) fn admit_named_object_open(
+        &mut self,
+        caller: NativeHandleCaller,
+        kind: u8,
+        attributes: u32,
+        root: usize,
+        path: &[u8],
+    ) -> Result<usize, u32> {
+        let NamedDirectoryAdmission::Existing(index) = self.admit_named_object_directory(
+            caller, root, path, true, attributes, false)? else {
+            return Err(nt_process::STATUS_INVALID_HANDLE);
+        };
+        let entry = &self.obj_ns[index];
+        admit_named_open(Some((entry.kind, entry.identity)), kind)?;
+        Ok(index)
+    }
+
+    /// Insert a new name into the Directory that admitted it.
+    pub(super) fn publish_object_name(
+        &mut self,
+        name: &NewObjectName,
+        kind: u8,
+        permanent: bool,
+    ) -> Result<usize, u32> {
+        let index = self.obj_insert(name.parent, name.leaf, kind, &[], permanent)
+            .ok_or(nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
+        // The name resolved to nothing, but its leaf may be a symbolic link to a missing target.
+        if self.obj_ns[index].kind != kind {
+            return Err(0xC000_0035); // STATUS_OBJECT_NAME_COLLISION
+        }
+        Ok(index)
+    }
+
     /// The descriptor row is reserved before the name exists, so a named object is never visible
     /// without it.
     fn publish_named_object(
         &mut self,
-        parent: usize,
-        leaf: &[u8],
+        name: &NewObjectName,
         kind: u8,
         permanent: bool,
         descriptor: Vec<u8>,
@@ -188,12 +261,7 @@ impl ExecNtHandler {
             .map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
         self.obj_ns.try_reserve(1)
             .map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
-        let index = self.obj_insert(parent, leaf, kind, &[], permanent)
-            .ok_or(nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
-        // The name resolved to nothing, but its leaf may be a symbolic link to a missing target.
-        if self.obj_ns[index].kind != kind {
-            return Err(0xC000_0035); // STATUS_OBJECT_NAME_COLLISION
-        }
+        let index = self.publish_object_name(name, kind, permanent)?;
         let identity = self.obj_ns[index].identity;
         self.named_object_security.push((identity, descriptor));
         Ok(index)
@@ -215,12 +283,7 @@ impl ExecNtHandler {
         previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<(usize, u32), u32> {
         let caller = self.native_handle_caller(previous_mode)?;
-        let NamedDirectoryAdmission::Existing(index) = self.admit_named_object_directory(
-            caller, root, path, true, attributes, false)? else {
-            return Err(nt_process::STATUS_INVALID_HANDLE);
-        };
-        let entry = &self.obj_ns[index];
-        admit_named_open(Some((entry.kind, entry.identity)), kind)?;
+        let index = self.admit_named_object_open(caller, kind, attributes, root, path)?;
         let granted = self.authorize_named_object_open(caller, index, desired_access, path)?;
         Ok((index, granted))
     }

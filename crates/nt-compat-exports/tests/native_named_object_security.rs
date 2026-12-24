@@ -72,7 +72,7 @@ fn every_named_open_checks_the_descriptor_and_mints_the_granted_access() {
 #[test]
 fn a_create_is_admitted_checked_or_assigned_before_publication() {
     let create = section(NAMED, "fn create_named_object_as(", "\n    }\n");
-    let admit = position(&create, "admit_named_create(");
+    let admit = position(&create, "self.admit_named_object_create(");
     let authorize = position(&create, "self.authorize_named_object_open(");
     let assign = position(&create, "assign_named_object_security(");
     let publish = position(&create, "self.publish_named_object(");
@@ -80,7 +80,7 @@ fn a_create_is_admitted_checked_or_assigned_before_publication() {
 
     let publish = section(NAMED, "fn publish_named_object(", "\n    }\n");
     let reserve = position(&publish, "self.named_object_security.try_reserve(1)");
-    let name = position(&publish, "self.obj_insert(parent, leaf,");
+    let name = position(&publish, "self.publish_object_name(name,");
     let store = position(&publish, "self.named_object_security.push((identity, descriptor))");
     assert!(reserve < name && name < store);
 }

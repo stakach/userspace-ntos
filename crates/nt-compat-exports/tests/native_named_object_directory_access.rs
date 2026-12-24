@@ -45,17 +45,24 @@ fn one_admission_checks_traversal_then_the_right_to_create() {
 #[test]
 fn a_create_is_admitted_by_its_directory_before_it_is_published_there() {
     let create = section(NAMED, "fn create_named_object_as(");
-    let admit = position(&create, "self.admit_named_object_directory(");
+    let admit = position(&create, "self.admit_named_object_create(");
     let assign = position(&create, "assign_named_object_security(");
-    let publish = position(&create, "self.publish_named_object(parent, leaf, kind,");
+    let publish = position(&create, "self.publish_named_object(&name, kind,");
     assert!(admit < assign && assign < publish);
     assert!(!create.contains("self.obj_resolve("), "the name is looked up unchecked");
 }
 
 #[test]
+fn both_lookups_walk_the_checked_path() {
+    for owner in ["fn admit_named_object_create<", "fn admit_named_object_open("] {
+        position(&section(NAMED, owner), "self.admit_named_object_directory(");
+    }
+}
+
+#[test]
 fn an_open_walks_the_checked_path() {
     let open = section(NAMED, "fn open_named_object(");
-    let admit = position(&open, "self.admit_named_object_directory(");
+    let admit = position(&open, "self.admit_named_object_open(");
     assert!(admit < position(&open, "self.authorize_named_object_open("));
     assert!(!open.contains("self.obj_resolve("), "the name is looked up unchecked");
 }
