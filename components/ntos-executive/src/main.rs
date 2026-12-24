@@ -9492,6 +9492,11 @@ unsafe fn process_working_set_resident_pages(
     pages
         .try_reserve(frames.len().saturating_add(1))
         .map_err(|_| nt_address_space::STATUS_INSUFFICIENT_RESOURCES)?;
+    // The executive reads a thread's TEB, the PEB, the first stack and the heap window through their
+    // own mappings, not through the frame record, so those pages stay.
+    let demand_aliases = hosted_process_runtime_for_pi(pi)
+        .map(|runtime| runtime.scratch_base..runtime.scratch_base + DEMAND_SCRATCH_WINDOW)
+        .unwrap_or_default();
     for record in frames.records().filter(|record| record.pi == pi as u64) {
         if record.lifetime != nt_memory_manager::MemoryLifetime::Process(process) {
             return Err(nt_fs::STATUS_INVALID_HANDLE);
@@ -9500,7 +9505,7 @@ unsafe fn process_working_set_resident_pages(
             page: record.page,
             age: record.age,
             locked: vm_page_lock_is_locked(pi as u64, record.page),
-            evictable: true,
+            evictable: record.alias == 0 || demand_aliases.contains(&record.alias),
         });
     }
     if let Some(chunks) = (*core::ptr::addr_of!(SHARED_IMAGE_MAPPING_CHUNKS)).as_ref() {

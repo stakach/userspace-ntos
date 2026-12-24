@@ -48,3 +48,27 @@ fn a_refused_provider_mapping_is_not_uncertain() {
     }
     assert!(function(SECTIONS, "unsafe fn refused(").contains("uncertain = false"));
 }
+
+/// Pages leave working sets, and written pages give up their frames, at the pager's own turn.
+#[test]
+fn the_pager_makes_memory_available() {
+    const PAGER: &str = include_str!("../../../components/ntos-executive/src/pagefile_work.rs");
+    const LOW: &str = include_str!("../../../components/ntos-executive/src/low_memory.rs");
+    let turn = function(PAGER, "pub(crate) unsafe fn redrive(");
+    let balance = turn.find("low_memory::balance(handler)").unwrap();
+    assert!(balance < turn.find("write_pages(handler)").unwrap(), "trimmed pages are written");
+    let balance = function(LOW, "pub(crate) unsafe fn balance(");
+    assert!(balance.contains("reuse_standby()") && balance.contains("trim(handler)"));
+}
+
+/// Only the demand window's aliases are reached through the frame record. Paging out any other
+/// aliased page would unmap an address the executive reads directly.
+#[test]
+fn pages_the_executive_maps_for_good_stay_resident() {
+    const MAIN: &str = include_str!("../../../components/ntos-executive/src/main.rs");
+    const HANDLER: &str = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    let pages = function(MAIN, "unsafe fn process_working_set_resident_pages(");
+    assert!(pages.contains("record.alias == 0 || demand_aliases.contains(&record.alias)"));
+    let trim = function(HANDLER, "pub(crate) unsafe fn trim_process_working_set(");
+    assert!(trim.contains("record.owns_frame"), "a shared page gives no memory back");
+}

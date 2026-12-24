@@ -1,9 +1,21 @@
-//! How much memory is left.
+//! Keeping memory available once it runs low (NT5 `MmWorkingSetManager` and the standby list).
+//!
+//! Runs only at the pager's own turn: nothing else holds the page store or a working set then.
 
 use super::*;
+use core::sync::atomic::{AtomicU64, Ordering};
+use service_sec_image::pagefile_work;
 
 /// Memory is low below this, well before an allocation can fail.
 const LOW_BYTES: u64 = 64 * 1024 * 1024;
+const TRIM_PAGES: u64 = 64;
+/// Processes whose working set could not shrink are passed over up to this many times a turn.
+const TRIM_ATTEMPTS: usize = 8;
+
+/// The process trimmed last; they take turns.
+static LAST_TRIMMED: AtomicU64 = AtomicU64::new(u64::MAX);
+
+static TRIMMED: AtomicU64 = AtomicU64::new(0);
 
 /// Untyped memory no page may take. Page tables and other kernel objects can only come from
 /// there, and a page can also come from a trimmed one.
@@ -60,4 +72,43 @@ pub(crate) fn pages_may_use_untyped() -> bool {
 
 pub(crate) fn is_low() -> bool {
     available_bytes() < LOW_BYTES
+}
+
+/// Take back the frames of pages that are safely in a paging file. When no written page is left
+/// and none is on its way, take pages from a working set.
+pub(crate) unsafe fn balance(handler: &mut ExecNtHandler) {
+    while is_low() {
+        if !matches!(pagefile_work::reuse_standby(), Ok(true)) {
+            break;
+        }
+    }
+    if is_low() && pagefile_work::has_room() && !pagefile_work::is_writing() {
+        trim(handler);
+    }
+}
+
+/// Log each time the total doubles.
+fn note_trimmed(taken: u64) {
+    let before = TRIMMED.fetch_add(taken, Ordering::Relaxed);
+    if (before + taken).ilog2() != before.max(1).ilog2() {
+        print_str(b"[low-memory] pages trimmed=");
+        print_u64(before + taken);
+        print_str(b" available=");
+        print_u64(available_bytes());
+        print_str(b"\n");
+    }
+}
+
+unsafe fn trim(handler: &mut ExecNtHandler) {
+    for _ in 0..TRIM_ATTEMPTS {
+        let last = LAST_TRIMMED.load(Ordering::Relaxed);
+        let frames = &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY);
+        let Some(owner) = frames.process_after(last) else { return };
+        LAST_TRIMMED.store(owner, Ordering::Relaxed);
+        let taken = handler.trim_process_working_set(owner as usize, TRIM_PAGES).unwrap_or(0);
+        if taken != 0 {
+            note_trimmed(taken);
+            return;
+        }
+    }
 }

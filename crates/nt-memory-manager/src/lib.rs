@@ -108,9 +108,9 @@ pub use pending_section_metadata::{PendingSectionMetadataId, PendingSectionMetad
 pub mod section_view_access;
 pub use working_set::{
     PageResidency, PageTransfer, STATUS_PAGE_BUSY, PagefilePage, PagefileProtectionPlan, PagefilePublishPlan, PagefileRetirement,
-    PagefileRetirementIo, PagefileStore, PagefileStoreStats,
+    PagefileRetirementIo, PagefileStore, PagefileStoreStats, working_set_trim,
     WorkingSetAdjustmentPlan, WorkingSetLimits, WorkingSetOwnerId, WorkingSetPage, WorkingSetTable,
-    WorkingSetTableStats, DEFAULT_WORKING_SET_MAXIMUM_PAGES, DEFAULT_WORKING_SET_MINIMUM_PAGES,
+    WorkingSetTableStats, WorkingSetTrim, DEFAULT_WORKING_SET_MAXIMUM_PAGES, DEFAULT_WORKING_SET_MINIMUM_PAGES,
     FLUID_WORKING_SET_PAGES, STATUS_BAD_WORKING_SET_LIMIT, WORKING_SET_PAGE_SIZE,
 };
 
