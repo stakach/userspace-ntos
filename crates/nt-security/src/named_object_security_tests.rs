@@ -50,6 +50,11 @@ fn the_mappings_are_the_reactos_type_mappings() {
         rights(SymbolicLink),
         [0x0002_0001, 0x0002_0000, 0x0002_0001, 0x000f_0001]
     );
+    // `MmpSectionMapping` (`mm/section.c`): a Section cannot be waited on.
+    assert_eq!(
+        rights(Section),
+        [0x0002_0005, 0x0002_0002, 0x0002_0008, 0x000f_001f]
+    );
 }
 
 #[test]
