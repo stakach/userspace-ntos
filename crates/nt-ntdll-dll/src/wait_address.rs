@@ -2,7 +2,7 @@
 
 use core::ffi::c_void;
 
-use nt_ntdll::rtl::wait_address::ADDRESS_WAITS;
+use crate::process_lock::ADDRESS_WAITS;
 
 #[cfg(target_arch = "x86_64")]
 fn current_thread_id() -> u64 {

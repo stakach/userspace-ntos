@@ -1,149 +1,137 @@
 //! Process-local address waits. The native thread-alert calls provide the blocking primitive;
 //! this table owns the address comparison and FIFO waiter selection in user space.
 
+use core::cell::UnsafeCell;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
+use super::section_lock::{SectionGuard, SectionLock};
 use crate::{NtStatus, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 const STATUS_ALERTED: NtStatus = 0x0000_0101;
 const BUCKETS: usize = 256;
-const QUEUED: u8 = 0;
-const ALERTING: u8 = 1;
-const ALERTED: u8 = 2;
 
 struct Waiter {
     address: usize,
     thread_id: u64,
     sequence: u64,
     next: *mut Waiter,
-    wake_state: AtomicU8,
-    native_returned: AtomicBool,
 }
 
-struct Bucket {
-    locked: AtomicBool,
-    head: core::cell::UnsafeCell<*mut Waiter>,
-    tail: core::cell::UnsafeCell<*mut Waiter>,
-    sequence: core::cell::UnsafeCell<u64>,
+struct Queue {
+    head: *mut Waiter,
+    tail: *mut Waiter,
+    sequence: u64,
 }
 
-// Every queue link is accessed under `locked`. A waiter remains on its caller's stack until its
-// native wait returns, then removes itself under the same lock.
-unsafe impl Sync for Bucket {}
+struct Bucket<L> {
+    lock: L,
+    queue: UnsafeCell<Queue>,
+}
 
-impl Bucket {
-    const fn new() -> Self {
-        Self {
-            locked: AtomicBool::new(false),
-            head: core::cell::UnsafeCell::new(ptr::null_mut()),
-            tail: core::cell::UnsafeCell::new(ptr::null_mut()),
-            sequence: core::cell::UnsafeCell::new(0),
+// SAFETY: the queue is reached only through `BucketGuard`. A waiter is on its caller's stack; it
+// is linked from before its native wait until a wake or its own return unlinks it.
+unsafe impl<L: SectionLock> Sync for Bucket<L> {}
+
+impl<L: SectionLock> Bucket<L> {
+    const NEW: Self = Self {
+        lock: L::NEW,
+        queue: UnsafeCell::new(Queue {
+            head: ptr::null_mut(),
+            tail: ptr::null_mut(),
+            sequence: 0,
+        }),
+    };
+
+    fn lock(&self) -> BucketGuard<'_, L> {
+        BucketGuard {
+            _held: self.lock.guard(),
+            queue: self.queue.get(),
         }
     }
-
-    fn lock(&self) -> BucketGuard<'_> {
-        while self.locked.swap(true, Ordering::Acquire) {
-            core::hint::spin_loop();
-        }
-        BucketGuard(self)
-    }
 }
 
-struct BucketGuard<'a>(&'a Bucket);
-
-impl Drop for BucketGuard<'_> {
-    fn drop(&mut self) {
-        self.0.locked.store(false, Ordering::Release);
-    }
+struct BucketGuard<'a, L: SectionLock> {
+    _held: SectionGuard<'a, L>,
+    queue: *mut Queue,
 }
 
-impl BucketGuard<'_> {
+impl<L: SectionLock> BucketGuard<'_, L> {
+    fn sequence(&self) -> u64 {
+        // SAFETY: the bucket is locked.
+        unsafe { (*self.queue).sequence }
+    }
+
     /// # Safety
-    /// All pointers name stack waiters still linked under this bucket lock.
+    /// `entry` stays valid until it is unlinked.
     unsafe fn push(&self, entry: *mut Waiter) {
-        let bucket = self.0;
-        let sequence = unsafe { &mut *bucket.sequence.get() };
-        *sequence = sequence.wrapping_add(1);
-        // SAFETY: the caller owns the entry until it removes it under this lock.
+        // SAFETY: the bucket is locked, and every linked entry is live.
         unsafe {
-            (*entry).sequence = *sequence;
-            if (*bucket.tail.get()).is_null() {
-                *bucket.head.get() = entry;
+            let queue = &mut *self.queue;
+            queue.sequence = queue.sequence.wrapping_add(1);
+            (*entry).sequence = queue.sequence;
+            if queue.tail.is_null() {
+                queue.head = entry;
             } else {
-                (**bucket.tail.get()).next = entry;
+                (*queue.tail).next = entry;
             }
-            *bucket.tail.get() = entry;
+            queue.tail = entry;
         }
     }
 
-    /// # Safety
-    /// `entry` must still name a live stack waiter while the bucket is locked.
-    unsafe fn remove(&self, entry: *mut Waiter) -> bool {
-        let bucket = self.0;
-        let mut previous: *mut Waiter = ptr::null_mut();
-        let mut current = unsafe { *bucket.head.get() };
-        while !current.is_null() {
-            if current == entry {
-                let next = unsafe { (*current).next };
-                unsafe {
+    /// Unlink and return the first waiter that `select` accepts.
+    fn unlink(&self, select: impl Fn(*mut Waiter, &Waiter) -> bool) -> Option<*mut Waiter> {
+        // SAFETY: the bucket is locked, and every linked entry is live.
+        unsafe {
+            let queue = &mut *self.queue;
+            let mut previous: *mut Waiter = ptr::null_mut();
+            let mut current = queue.head;
+            while !current.is_null() {
+                let next = (*current).next;
+                if select(current, &*current) {
                     if previous.is_null() {
-                        *bucket.head.get() = next;
+                        queue.head = next;
                     } else {
                         (*previous).next = next;
                     }
-                    if (*bucket.tail.get()) == current {
-                        *bucket.tail.get() = previous;
+                    if queue.tail == current {
+                        queue.tail = previous;
                     }
                     (*current).next = ptr::null_mut();
+                    return Some(current);
                 }
-                return true;
+                previous = current;
+                current = next;
             }
-            previous = current;
-            current = unsafe { (*current).next };
-        }
-        false
-    }
-
-    /// Reserve the oldest eligible waiter. Its stack storage stays linked until native alert
-    /// finishes, or until its owner cleans up after a failed alert.
-    unsafe fn reserve(
-        &self,
-        address: usize,
-        first_sequence: u64,
-        last_sequence: Option<u64>,
-    ) -> Option<*mut Waiter> {
-        let mut current = unsafe { *self.0.head.get() };
-        while !current.is_null() {
-            let selected = unsafe {
-                (*current).address == address
-                    && (*current).sequence > first_sequence
-                    && last_sequence.is_none_or(|last| (*current).sequence <= last)
-                    && !(*current).native_returned.load(Ordering::Acquire)
-                    && (*current).wake_state.load(Ordering::Acquire) == QUEUED
-            };
-            if selected {
-                unsafe { (*current).wake_state.store(ALERTING, Ordering::Release) };
-                return Some(current);
-            }
-            current = unsafe { (*current).next };
         }
         None
     }
+
+    /// Unlink `entry`. False when a wake already did.
+    fn remove(&self, entry: *mut Waiter) -> bool {
+        self.unlink(|waiter, _| waiter == entry).is_some()
+    }
+
+    /// Choose the oldest waiter on `address` that arrived by `last`. It is unlinked, so its
+    /// owner may return as soon as the bucket is unlocked; only its thread ID is safe to keep.
+    fn choose(&self, address: usize, last: u64) -> Option<u64> {
+        self.unlink(|_, waiter| waiter.address == address && waiter.sequence <= last)
+            // SAFETY: the owner cannot return while the bucket is locked.
+            .map(|waiter| unsafe { (*waiter).thread_id })
+    }
 }
 
-pub struct AddressWaitTable {
-    buckets: [Bucket; BUCKETS],
+pub struct AddressWaitTable<L> {
+    buckets: [Bucket<L>; BUCKETS],
 }
 
-impl AddressWaitTable {
+impl<L: SectionLock> AddressWaitTable<L> {
     pub const fn new() -> Self {
         Self {
-            buckets: [const { Bucket::new() }; BUCKETS],
+            buckets: [const { Bucket::NEW }; BUCKETS],
         }
     }
 
-    fn bucket(&self, address: usize) -> &Bucket {
+    fn bucket(&self, address: usize) -> &Bucket<L> {
         &self.buckets[(address >> 4) % BUCKETS]
     }
 
@@ -175,9 +163,8 @@ impl AddressWaitTable {
             thread_id,
             sequence: 0,
             next: ptr::null_mut(),
-            wake_state: AtomicU8::new(QUEUED),
-            native_returned: AtomicBool::new(false),
         };
+        let entry = &raw mut entry;
         {
             let guard = bucket.lock();
             // SAFETY: the pointers are readable for size bytes, as required by the caller.
@@ -188,120 +175,70 @@ impl AddressWaitTable {
                     return STATUS_SUCCESS;
                 }
             }
-            // SAFETY: entry remains on this stack through native_wait and cleanup.
-            unsafe { guard.push(&mut entry) };
+            // SAFETY: the entry stays on this stack until it is unlinked below.
+            unsafe { guard.push(entry) };
         }
 
         let status = native_wait(timeout);
-        // Publish native completion before competing with a wake. If alert was already reserved,
-        // keep this stack waiter alive until its native effect has a known outcome.
-        entry.native_returned.store(true, Ordering::Release);
-        let alerted = loop {
-            let guard = bucket.lock();
-            let state = entry.wake_state.load(Ordering::Acquire);
-            if state == ALERTING {
-                drop(guard);
-                core::hint::spin_loop();
-                continue;
-            }
-            // SAFETY: entry is live until this cleanup, and a reserved alert has finished.
-            unsafe { guard.remove(&mut entry) };
-            break state == ALERTED;
-        };
-        if !alerted {
+        if bucket.lock().remove(entry) {
             return status;
         }
-        if status == STATUS_ALERTED {
-            return STATUS_SUCCESS;
+        // A wake chose this waiter, so it was woken whatever ended the native wait. Consume the
+        // alert if it has arrived. One still on its way ends a later wait early, which callers
+        // of an address wait allow for.
+        if status != STATUS_ALERTED {
+            let zero_timeout = 0i64;
+            native_wait(&zero_timeout);
         }
-        // A timeout can win the native wait just as alert is delivered. Poll once to consume
-        // that synchronous alert before the caller may enter an unrelated thread-alert wait.
-        let zero_timeout = 0i64;
-        if native_wait(&zero_timeout) == STATUS_ALERTED {
-            STATUS_SUCCESS
-        } else {
-            status
-        }
+        STATUS_SUCCESS
     }
 
+    /// Wake the oldest waiter. If its thread is gone, the wake passes to the next.
     pub fn wake_one(&self, address: *const u8, mut alert: impl FnMut(u64) -> NtStatus) {
-        if address.is_null() {
-            return;
-        }
-        let entry = {
-            let guard = self.bucket(address as usize).lock();
-            // SAFETY: the guard owns the queue links.
-            unsafe { guard.reserve(address as usize, 0, None) }
-        };
-        if let Some(entry) = entry {
-            // SAFETY: the reserved entry remains linked, and its owner waits for ALERTING to end.
-            let status = alert(unsafe { (*entry).thread_id });
-            let guard = self.bucket(address as usize).lock();
-            // SAFETY: the locked queue still retains the reserved stack entry.
-            unsafe { finish_alert(&guard, entry, status) };
-        }
+        self.wake(address, |thread_id| alert(thread_id) != STATUS_SUCCESS);
     }
 
     pub fn wake_all(&self, address: *const u8, mut alert: impl FnMut(u64) -> NtStatus) {
+        self.wake(address, |thread_id| {
+            alert(thread_id);
+            true
+        });
+    }
+
+    /// Offer the current waiters to `alert`, oldest first, until it returns false. No lock is
+    /// held while it runs.
+    fn wake(&self, address: *const u8, mut alert: impl FnMut(u64) -> bool) {
         if address.is_null() {
             return;
         }
         let bucket = self.bucket(address as usize);
-        let last_sequence = {
-            let _guard = bucket.lock();
-            // SAFETY: the guard owns the sequence counter.
-            unsafe { *bucket.sequence.get() }
-        };
-        let mut last_attempted = 0;
+        let last = bucket.lock().sequence();
         loop {
-            let entry = {
-                let guard = bucket.lock();
-                // SAFETY: the guard owns the queue links. The snapshot excludes later arrivals.
-                unsafe { guard.reserve(address as usize, last_attempted, Some(last_sequence)) }
-            };
-            let Some(entry) = entry else { break };
-            // SAFETY: the reserved entry remains linked until finish_alert.
-            last_attempted = unsafe { (*entry).sequence };
-            let status = alert(unsafe { (*entry).thread_id });
-            let guard = bucket.lock();
-            // SAFETY: the locked queue still retains the reserved stack entry.
-            unsafe { finish_alert(&guard, entry, status) };
+            let chosen = bucket.lock().choose(address as usize, last);
+            if !chosen.is_some_and(&mut alert) {
+                return;
+            }
         }
     }
 }
 
-/// # Safety
-/// `entry` is reserved and remains linked in `guard`'s bucket until this call ends.
-unsafe fn finish_alert(guard: &BucketGuard<'_>, entry: *mut Waiter, status: NtStatus) {
-    if status == STATUS_SUCCESS {
-        // SAFETY: success commits this wake while the waiter is still live and linked.
-        unsafe { guard.remove(entry) };
-        unsafe { (*entry).wake_state.store(ALERTED, Ordering::Release) };
-    } else {
-        let returned = unsafe { (*entry).native_returned.load(Ordering::Acquire) };
-        if returned {
-            // SAFETY: a failed alert cannot wake a completed native wait.
-            unsafe { guard.remove(entry) };
-        }
-        unsafe { (*entry).wake_state.store(QUEUED, Ordering::Release) };
-    }
-}
-
-impl Default for AddressWaitTable {
+impl<L: SectionLock> Default for AddressWaitTable<L> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-pub static ADDRESS_WAITS: AddressWaitTable = AddressWaitTable::new();
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec::Vec;
+    use crate::rtl::section_lock::host::HostLock;
+
+    type Table = AddressWaitTable<HostLock>;
 
     #[test]
     fn validates_size_and_skips_native_wait_when_bytes_differ() {
-        let table = AddressWaitTable::new();
+        let table = Table::new();
         let address = [0u8; 8];
         let different = [1u8; 8];
         assert_eq!(
@@ -336,7 +273,7 @@ mod tests {
 
     #[test]
     fn equal_bytes_park_and_timeout_removes_waiter() {
-        let table = AddressWaitTable::new();
+        let table = Table::new();
         let value = 0x1234u16;
         let timeout = -100i64;
         let status = unsafe {
@@ -358,7 +295,7 @@ mod tests {
 
     #[test]
     fn wake_single_selects_oldest_and_alert_maps_to_success() {
-        let table = AddressWaitTable::new();
+        let table = Table::new();
         let value = 0u64;
         let address = (&value as *const u64).cast();
         let status = unsafe {
@@ -376,7 +313,7 @@ mod tests {
 
     #[test]
     fn unsupported_native_wait_status_is_preserved_and_unlinked() {
-        let table = AddressWaitTable::new();
+        let table = Table::new();
         let value = 0u8;
         let status = unsafe {
             table.wait(&value, &value, 1, 5, ptr::null(), |_| {
@@ -389,7 +326,7 @@ mod tests {
 
     #[test]
     fn wake_single_is_fifo_per_address() {
-        let table = AddressWaitTable::new();
+        let table = Table::new();
         let value = 0u8;
         let address = &value as *const u8 as usize;
         let mut first = Waiter {
@@ -397,24 +334,18 @@ mod tests {
             thread_id: 11,
             sequence: 0,
             next: ptr::null_mut(),
-            wake_state: AtomicU8::new(QUEUED),
-            native_returned: AtomicBool::new(false),
         };
         let mut other_address = Waiter {
             address: address + 1,
             thread_id: 12,
             sequence: 0,
             next: ptr::null_mut(),
-            wake_state: AtomicU8::new(QUEUED),
-            native_returned: AtomicBool::new(false),
         };
         let mut second = Waiter {
             address,
             thread_id: 13,
             sequence: 0,
             next: ptr::null_mut(),
-            wake_state: AtomicU8::new(QUEUED),
-            native_returned: AtomicBool::new(false),
         };
         {
             let guard = table.bucket(address).lock();
@@ -435,12 +366,12 @@ mod tests {
         }
         assert_eq!(alerted, [11, 13]);
         let guard = table.bucket(address).lock();
-        assert!(unsafe { guard.remove(&mut other_address) });
+        assert!(guard.remove(&mut other_address));
     }
 
     #[test]
     fn wake_all_does_not_include_later_waiters() {
-        let table = AddressWaitTable::new();
+        let table = Table::new();
         let value = 0u8;
         let address = &value as *const u8 as usize;
         let mut first = Waiter {
@@ -448,16 +379,12 @@ mod tests {
             thread_id: 21,
             sequence: 0,
             next: ptr::null_mut(),
-            wake_state: AtomicU8::new(QUEUED),
-            native_returned: AtomicBool::new(false),
         };
         let mut later = Waiter {
             address,
             thread_id: 22,
             sequence: 0,
             next: ptr::null_mut(),
-            wake_state: AtomicU8::new(QUEUED),
-            native_returned: AtomicBool::new(false),
         };
         unsafe { table.bucket(address).lock().push(&mut first) };
         let mut alerted = [0u64; 2];
@@ -479,7 +406,7 @@ mod tests {
 
     #[test]
     fn timeout_after_selected_wake_consumes_alert_before_returning() {
-        let table = AddressWaitTable::new();
+        let table = Table::new();
         let value = 0u8;
         let mut calls = 0;
         let status = unsafe {
@@ -502,32 +429,31 @@ mod tests {
     }
 
     #[test]
-    fn failed_alert_keeps_waiter_available_for_next_wake() {
-        let table = AddressWaitTable::new();
+    fn a_failed_alert_passes_the_wake_to_the_next_waiter() {
+        let table = Table::new();
         let value = 0u8;
-        let mut attempts = 0;
-        let status = unsafe {
-            table.wait(&value, &value, 1, 89, ptr::null(), |_| {
-                table.wake_one(&value, |id| {
-                    assert_eq!(id, 89);
-                    attempts += 1;
-                    crate::STATUS_INVALID_SYSTEM_SERVICE
-                });
-                table.wake_one(&value, |id| {
-                    assert_eq!(id, 89);
-                    attempts += 1;
-                    STATUS_SUCCESS
-                });
-                STATUS_ALERTED
-            })
-        };
-        assert_eq!(attempts, 2);
-        assert_eq!(status, STATUS_SUCCESS);
+        let address = &value as *const u8 as usize;
+        let mut waiters = [31, 32, 33].map(|thread_id| Waiter {
+            address,
+            thread_id,
+            sequence: 0,
+            next: ptr::null_mut(),
+        });
+        for waiter in &mut waiters {
+            unsafe { table.bucket(address).lock().push(waiter) };
+        }
+        let mut offered = Vec::new();
+        table.wake_one(&value, |id| {
+            offered.push(id);
+            if id == 31 { crate::STATUS_INVALID_PARAMETER } else { STATUS_SUCCESS }
+        });
+        assert_eq!(offered, [31, 32]);
+        assert!(table.bucket(address).lock().remove(&mut waiters[2]));
     }
 
     #[test]
     fn unrelated_native_alert_is_not_reported_as_address_wake() {
-        let table = AddressWaitTable::new();
+        let table = Table::new();
         let value = 0u8;
         let status = unsafe { table.wait(&value, &value, 1, 90, ptr::null(), |_| STATUS_ALERTED) };
         assert_eq!(status, STATUS_ALERTED);
@@ -541,7 +467,7 @@ mod tests {
         use std::sync::mpsc;
         use std::time::Duration;
 
-        static TABLE: AddressWaitTable = AddressWaitTable::new();
+        static TABLE: Table = Table::new();
         static VALUE: u8 = 0;
         let (parked, is_parked) = mpsc::channel();
         let (chosen, is_chosen) = mpsc::channel();
