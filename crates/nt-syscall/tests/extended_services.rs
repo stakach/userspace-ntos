@@ -1,12 +1,13 @@
-//! The extended section view services are native contracts at the numbers ntdll issues.
+//! The extended section view and file flush services are native contracts at the numbers ntdll issues.
 
 use nt_syscall::{NativeService, NativeServiceTable, UserlandAbiProfile};
 
 #[test]
-fn extended_section_views_route_at_the_numbers_ntdll_issues() {
+fn extended_services_route_at_the_numbers_ntdll_issues() {
     let services = [
         (NativeService::NtMapViewOfSectionEx, 0x451, 9),
         (NativeService::NtUnmapViewOfSectionEx, 0x4a9, 3),
+        (NativeService::NtFlushBuffersFileEx, 0x440, 5),
     ];
     let pairs = services.map(|(service, number, _)| (service, number));
     let table = NativeServiceTable::from_numbers(UserlandAbiProfile::Windows7, &pairs);

@@ -98,7 +98,7 @@ pub use mounted_sector_error::MountedSectorError;
 pub use mounted_installed_read::{ReadCompletions, ReadError, ReadSectorClaim};
 pub use file_backing::FileBacking;
 pub use file_mode::FileModeState;
-pub use flush::file_flush_access_allowed;
+pub use flush::{extended_flush, file_flush_access_allowed};
 pub(crate) use fs::BasicInformationChange;
 pub use fs::{
     installed_file_open_action, layered_file_open_decision,

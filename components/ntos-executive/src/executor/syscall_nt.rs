@@ -231,13 +231,18 @@ pub(super) unsafe fn syscall_nt_route(
             origin, resume_ip, sp, flags, native_call_transport,
         )
     } else { Ok(false) };
+    let cache_flush = match lp.msg.m0 {
+        SSN_NT_FLUSH_BUFFERS_FILE => Some((argv[0], argv[1])),
+        SSN_NT_FLUSH_BUFFERS_FILE_EX => nt_fs::extended_flush(&argv).ok(),
+        _ => None,
+    };
     // Routed Section pages owe paging writes before a view flush or a cache flush completes.
     let writeback_preflight = if !stack_args_valid {
         Ok(false)
     } else if lp.msg.m0 == SSN_NT_FLUSH_VM {
         crate::service_sec_image::section_writeback_work::submit_vm_flush(
             &mut nt_handler, &argv[..4], resume_ip, sp, flags, native_call_transport)
-    } else if lp.msg.m0 == SSN_NT_FLUSH_BUFFERS_FILE {
+    } else if let Some((handle, iosb)) = cache_flush {
         // The parked caller reissues this call once its stream's pages are durable.
         let retry = if native_call_transport {
             Some(nt_syscall_abi::SyscallRetryReply::native_call([0; 5]))
@@ -249,7 +254,8 @@ pub(super) unsafe fn syscall_nt_route(
             })
         };
         crate::service_sec_image::section_writeback_work::submit_cache_flush(
-            &mut nt_handler, &argv[..2], retry, resume_ip, sp, flags, native_call_transport)
+            &mut nt_handler, handle, iosb, lp.msg.m0 as u32, retry, resume_ip, sp, flags,
+            native_call_transport)
     } else if lp.msg.m0 == SSN_NT_EXTEND_SECTION {
         // MmExtendSection may wait on the file's own end-of-file update.
         crate::service_sec_image::section_extend_work::submit(

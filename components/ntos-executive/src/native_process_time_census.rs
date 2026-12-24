@@ -31,7 +31,7 @@ impl Family {
                 | NativeService::NtQueryQuotaInformationFile
                 | NativeService::NtSetQuotaInformationFile
                 | NativeService::NtSetVolumeInformationFile
-                | NativeService::NtFlushBuffersFile) => Self::File,
+                | NativeService::NtFlushBuffersFile | NativeService::NtFlushBuffersFileEx) => Self::File,
             Some(NativeService::NtOpenKey | NativeService::NtOpenKeyEx
                 | NativeService::NtCreateKey | NativeService::NtQueryValueKey
                 | NativeService::NtSetValueKey | NativeService::NtEnumerateKey

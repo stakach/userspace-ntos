@@ -981,6 +981,7 @@ pub const SSN_NT_FLUSH_VM: u64 = 84;
 pub const SSN_NT_EXTEND_SECTION: u64 =
     nt_syscall_abi::LIBERNT_FULL_EXPORT_SSN_BASE as u64 + 63;
 pub const SSN_NT_FLUSH_BUFFERS_FILE: u64 = 81;
+pub const SSN_NT_FLUSH_BUFFERS_FILE_EX: u64 = 0x440;
 pub const SSN_NT_LOCK_VM: u64 = 108;
 /// ReactOS x64 `ntoskrnl/sysfuncs.lst` zero-based service numbers for the global atom family.
 pub const SSN_NT_ADD_ATOM: u64 = 8;
@@ -27801,6 +27802,7 @@ fn build_nt_table() -> NativeServiceTable {
             // Workstream A batch 9 (group C): view mapping (DLL SEC_IMAGE + anon + NLS).
             (NativeService::NtMapViewOfSection, 113),
             (NativeService::NtMapViewOfSectionEx, 0x451),
+            (NativeService::NtFlushBuffersFileEx, SSN_NT_FLUSH_BUFFERS_FILE_EX as u32),
             (NativeService::NtUnmapViewOfSectionEx, 0x4a9),
             // Workstream A batch 10 (group C): csrss spawn (table-dispatched-with-post-action).
             (NativeService::NtCreateProcess, SSN_NT_CREATE_PROCESS as u32),
