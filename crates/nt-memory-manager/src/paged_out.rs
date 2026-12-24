@@ -94,6 +94,11 @@ impl PagefileStore {
         })
     }
 
+    /// Pages whose only copy is their frame.
+    pub fn modified_pages(&self) -> usize {
+        self.records.iter().filter(|record| record.state == PagefileState::Available).count()
+    }
+
     /// Start writing a copy of the oldest unwritten page. `None` when there is no such page or no slot.
     pub fn begin_write(&mut self) -> Result<Option<PageTransfer>, u32> {
         let Some(index) = self.oldest(|state| state == PagefileState::Available) else {
