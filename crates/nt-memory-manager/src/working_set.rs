@@ -280,6 +280,31 @@ impl Default for WorkingSetTable {
     }
 }
 
+/// Pages that may leave a working set because memory is low, and how many of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkingSetTrim {
+    /// Oldest first. There can be more than `limit`: some may turn out to be in use.
+    pub candidates: Vec<u64>,
+    pub limit: usize,
+}
+
+/// Choose up to `count` pages to take, leaving at least `minimum_pages`. Unlike a limit, a trim
+/// takes what it can: a page that has to stay does not keep the others.
+pub fn working_set_trim(
+    minimum_pages: u64,
+    count: u64,
+    pages: &[WorkingSetPage],
+) -> Result<WorkingSetTrim, u32> {
+    let limit = (pages.len() as u64).saturating_sub(minimum_pages).min(count) as usize;
+    let mut oldest = Vec::<&WorkingSetPage>::new();
+    if limit != 0 {
+        oldest.try_reserve(pages.len()).map_err(|_| STATUS_INSUFFICIENT_RESOURCES)?;
+        oldest.extend(pages.iter().filter(|page| page.evictable && !page.locked));
+        oldest.sort_unstable_by_key(|page| (page.age, page.page));
+    }
+    Ok(WorkingSetTrim { candidates: oldest.into_iter().map(|page| page.page).collect(), limit })
+}
+
 fn select_victims(
     pages: &[WorkingSetPage],
     target_pages: u64,
@@ -746,6 +771,27 @@ mod tests {
             locked: false,
             evictable: true,
         }
+    }
+
+    #[test]
+    fn a_trim_offers_the_oldest_pages_but_stops_at_the_minimum() {
+        let page = |index: u64| index * WORKING_SET_PAGE_SIZE;
+        let pages: Vec<_> = (0..24u64)
+            .map(|index| WorkingSetPage {
+                page: page(index),
+                age: 100 - index,
+                locked: index == 23,
+                evictable: index != 22,
+            })
+            .collect();
+        let trim = working_set_trim(20, 2, &pages).unwrap();
+        assert_eq!(trim.limit, 2);
+        // The caller passes over a page in use, so every movable page is offered.
+        assert_eq!(trim.candidates.len(), 22);
+        assert_eq!(trim.candidates[..2], [page(21), page(20)]);
+        assert_eq!(working_set_trim(20, 64, &pages).unwrap().limit, 4);
+        let least = working_set_trim(20, 64, &pages[..20]).unwrap();
+        assert_eq!(least, WorkingSetTrim { candidates: Vec::new(), limit: 0 });
     }
 
     #[test]

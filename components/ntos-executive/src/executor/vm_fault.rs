@@ -481,10 +481,10 @@ pub(super) unsafe fn vm_fault(
         {
             let next_page = page.checked_add(nt_thread_start::USER_PAGE_SIZE);
             let next_page_is_stack = next_page.is_some_and(|next_page| {
-                next_page < stack_base && csrss_frame_get_exact(pi as u64, next_page).0 != 0
+                next_page < stack_base && process_page_has_contents(pi as u64, next_page)
             });
             if page < stack_base
-                && csrss_frame_get_exact(pi as u64, page).0 == 0
+                && !process_page_has_contents(pi as u64, page)
                 && next_page_is_stack
                 && next_page.is_some_and(|next_page| {
                     nt_thread_start::next_stack_growth_page(

@@ -114,6 +114,9 @@ fn command_loop(mut command: SehCommand, packet_va: u64) -> ! {
                 })
             }
             SehCommand::Restore { token, context_va } => restore(packet_va, token, context_va),
+            SehCommand::PageIn { .. } => {
+                panic!("hosted SEH was told to wait for a page outside a fault that can wait")
+            }
             SehCommand::SecondChance { code, address, .. } => unsafe {
                 crate::provider_bugcheck::report(0x1e, [u64::from(code), address, 0, 0])
             },
@@ -159,9 +162,21 @@ pub(crate) extern "win64" fn unwind_dispatch(request_va: u64) -> ! {
 /// dispatch before it reads this packet or advances the saved exception walk.
 #[inline(never)]
 pub(crate) extern "win64" fn fault_dispatch(token: u64) -> ! {
+    dispatch_fault(token, None)
+}
+
+/// `page_wait` blocks the interrupted thread for a moment. It is `None` when the thread cannot
+/// block, and then a fault on a page that is away is an in-page error.
+#[inline(always)]
+pub(crate) fn dispatch_fault(token: u64, page_wait: Option<fn()>) -> ! {
     let mut packet = MaybeUninit::<SehHandlerPacket>::uninit();
     let packet_va = packet.as_mut_ptr() as u64;
-    let command = exchange(SehCall::FaultBegin { token, packet_va });
+    let can_wait = page_wait.is_some();
+    let command = exchange(SehCall::FaultBegin { token, packet_va, can_wait });
+    if let (SehCommand::PageIn { token, context_va }, Some(wait)) = (command, page_wait) {
+        wait();
+        restore(packet_va, token, context_va)
+    }
     command_loop(command, packet_va)
 }
 
