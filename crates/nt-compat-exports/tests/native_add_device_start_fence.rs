@@ -62,12 +62,12 @@ fn every_start_batch_drive_enters_its_standing_toward_the_turn() {
 
 #[test]
 fn an_unentered_start_is_admitted_by_the_turn_owner_before_any_effect() {
-    let decision = body(START, "fn start_waits_for_add_device_turn() -> bool");
+    let decision = body(START, "fn start_waits_for_parked_turn() -> bool");
     assert!(decision.contains("crate::service_sec_image::start_device_admission(&root)"));
-    assert!(decision.contains("== nt_driver_start::StartDeviceAdmission::AfterAddDeviceTurn"));
+    assert!(decision.contains("== nt_driver_start::StartDeviceAdmission::AfterParkedTurn"));
 
     let fresh = body(START, "unsafe fn start_filtered_devnode(");
-    let fence = at(fresh, "if start_waits_for_add_device_turn() {");
+    let fence = at(fresh, "if start_waits_for_parked_turn() {");
     assert!(fence < at(fresh, "return HostedPnpDevnodeProgress::GrantAdmissionPending"),
         "a deferred START keeps its plan and requirements in the grant admission row");
     assert!(fence < at(fresh, "validate_hosted_accepted_unidentified_bus_no_resources"));
@@ -78,9 +78,9 @@ fn an_unentered_start_is_admitted_by_the_turn_owner_before_any_effect() {
     let drive = body(START, START_DRIVE);
     let retry = at(drive, "if let Some(pending) = self.pending_grant_admission.take() {");
     let retried = &drive[retry..];
-    assert!(at(retried, "if start_waits_for_add_device_turn()")
+    assert!(at(retried, "if start_waits_for_parked_turn()")
         < at(retried, "begin_native_start_after_preload(receipt, lease)"));
-    assert!(at(retried, "if start_waits_for_add_device_turn()")
+    assert!(at(retried, "if start_waits_for_parked_turn()")
         < at(retried, "start_filtered_devnode("));
 }
 

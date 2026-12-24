@@ -177,7 +177,7 @@ pub(crate) struct ParkedTurnSignals {
     /// turn owner's batch. Saved and restored around every batch drive, so a nested drive
     /// never inherits it.
     add_device_owner_drive: AtomicBool,
-    /// A StartDevice was deferred behind the AddDevice turn and is due once it is released.
+    /// A StartDevice was deferred behind a parked turn and is due once that turn has ended.
     start_deferred: AtomicBool,
 }
 
