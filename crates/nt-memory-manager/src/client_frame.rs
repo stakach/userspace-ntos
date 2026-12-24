@@ -485,6 +485,13 @@ impl ClientFrameRegistry {
             .min()
     }
 
+    /// The process whose turn it is after `previous`, of those with resident pages; the lowest one
+    /// follows the highest.
+    pub fn process_after(&self, previous: u64) -> Option<u64> {
+        let after = self.records.iter().map(|record| record.pi).filter(|pi| *pi > previous).min();
+        after.or_else(|| self.records.iter().map(|record| record.pi).min())
+    }
+
     /// Borrow existing owners without allocating a contiguous snapshot.
     pub fn records(&self) -> impl Iterator<Item = &ClientFrameRecord> {
         self.records.iter()
@@ -607,6 +614,18 @@ mod tests {
         registry
             .insert(pi, MEMORY_PROCESS, page, frame, 0, 0, 0, true)
             .unwrap();
+    }
+
+    #[test]
+    fn processes_with_resident_pages_take_turns() {
+        let mut registry = ClientFrameRegistry::new();
+        assert_eq!(registry.process_after(0), None);
+        for (pi, page) in [(9, 0x1000), (3, 0x1000), (9, 0x2000)] {
+            insert(&mut registry, pi, page, pi * 0x10000 + page);
+        }
+        assert_eq!(registry.process_after(u64::MAX), Some(3));
+        assert_eq!(registry.process_after(3), Some(9));
+        assert_eq!(registry.process_after(9), Some(3));
     }
 
     #[test]

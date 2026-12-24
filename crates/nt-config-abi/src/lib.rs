@@ -10,6 +10,7 @@
 
 pub mod key_value_copy;
 pub mod key_value_information;
+pub mod license_policy;
 pub mod multiple_values;
 pub mod mutation_begin;
 

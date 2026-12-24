@@ -20,6 +20,7 @@ mod logon_session;
 mod native_acl;
 pub mod native_acl_inheritance;
 mod native_sd;
+mod object_audit;
 mod object_security;
 mod object_creation_grant;
 mod permanent_object_creation;
@@ -137,6 +138,7 @@ pub use section_security::{
 pub use directory_security::{
     assign_directory_security, authorize_directory_open, DIRECTORY_GENERIC_MAPPING,
 };
+pub use object_audit::{sacl_audits_access, AuditCategory, SystemAuditPolicy, AUDIT_CATEGORY_COUNT};
 pub use object_creation_grant::{prepare_object_creation_grant, ObjectCreationPrivilegeAudit};
 pub use sid::{write_native_sid_sddl_utf16, Luid, Sid, STATUS_INVALID_SID};
 pub use subject_context::{

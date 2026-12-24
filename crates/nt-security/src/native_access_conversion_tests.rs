@@ -130,7 +130,7 @@ fn supported_flags_guid_and_order_survive_conversion() {
     assert_eq!(result.aces[0].object_type, Some([0x51; 16]));
     assert!(result.aces[0].inherit_only);
     assert_eq!(result.aces[1].ace_type, AceType::AccessAllowed);
-    assert_eq!(result.aces[2].ace_type, AceType::SystemAudit);
+    assert!(matches!(result.aces[2].ace_type, AceType::SystemAudit { .. }));
 }
 
 #[test]
