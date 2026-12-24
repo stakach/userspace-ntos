@@ -8,12 +8,12 @@ use nt_user_host::ps_object_security::{assign_job_object_security, authorize_job
 
 impl ExecNtHandler {
     /// NtCreateJobObject's `SeAssignSecurity` as the calling thread at `previous_mode`: the
-    /// ObjectAttributes descriptor at `creator_address`, the parent directory of a job named
-    /// `(root, path)`, and the caller's defaults.
+    /// ObjectAttributes descriptor at `creator_address`, the `parent` Directory's descriptor for a
+    /// named job, and the caller's defaults.
     pub(super) fn assign_created_job_security(
         &mut self,
         creator_address: u64,
-        named: Option<(usize, &[u8])>,
+        parent: Option<&[u8]>,
         previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<Vec<u8>, u32> {
         let _durable = allocator::enter_durable();
@@ -21,23 +21,13 @@ impl ExecNtHandler {
             0 => None,
             address => Some(self.capture_named_creator_security_descriptor(address)?),
         };
-        let parent = match named {
-            Some((root, path)) => {
-                const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
-                let index = self
-                    .obj_parent(path, root)
-                    .ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
-                Some(self.directory_security_descriptor(index)?.to_vec())
-            }
-            None => None,
-        };
         let caller = self.native_handle_caller(previous_mode)?;
         assign_job_object_security(
             &self.pm,
             &mut self.token_store,
             caller,
             creator.as_deref(),
-            parent.as_deref(),
+            parent,
         )
     }
 

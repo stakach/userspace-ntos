@@ -59,7 +59,7 @@ fn token_name_creation_uses_the_captured_oa_and_its_case_policy() {
     );
     let captured = create.find("nt_security::capture_token(").unwrap();
     let creator = create.find("self.capture_token_creator_security(&oa)").unwrap();
-    let openif = create.find("self.admit_named_token_directory(").unwrap();
+    let openif = create.find("self.admit_named_object_directory(").unwrap();
     assert!(captured < openif && creator < openif,
         "malformed Token arguments and creator SD must fail before OPENIF returns NAME_EXISTS");
     assert!(create.contains("let force_access_check = attributes & 0x400 != 0"));
@@ -115,14 +115,15 @@ fn named_token_checks_directory_rights_and_inherits_the_exact_parent_descriptor(
     let create = between(HANDLER, "unsafe fn nt_create_token(", "unsafe fn nt_open_thread_token(");
     let admission = between(
         NAMESPACE_SECURITY,
-        "pub(super) fn admit_named_token_directory(",
+        "pub(super) fn admit_named_object_directory(",
         "pub(super) fn capture_named_creator_security_descriptor(",
     );
-    assert!(create.contains("self.admit_named_token_directory("));
+    assert!(create.contains("self.admit_named_object_directory("));
     assert!(admission.contains("obj_resolve_authorized_case(")
         && admission.contains("DIRECTORY_TRAVERSE_ACCESS")
         && admission.contains("DIRECTORY_CREATE_OBJECT_ACCESS")
         && admission.contains("authorize_directory_open(")
+        && admission.contains("check(parent, DIRECTORY_CREATE_OBJECT_ACCESS)")
         && admission.contains("directory_security_descriptor(parent)"));
     assert!(admission.contains("subject.release(&mut self.token_store)"));
     assert!(create.contains("self.insert_service_token_security_with_parent("));

@@ -10594,7 +10594,7 @@ impl ExecNtHandler {
     }
 
     fn assign_created_keyed_event_security(
-        &mut self, creator_address: u64, named: Option<(usize, &[u8])>,
+        &mut self, creator_address: u64, parent: Option<&[u8]>,
         previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<Vec<u8>, u32> {
         let _durable = allocator::enter_durable();
@@ -10602,17 +10602,10 @@ impl ExecNtHandler {
             0 => None,
             address => Some(self.capture_named_creator_security_descriptor(address)?),
         };
-        let parent = match named {
-            Some((root, path)) => {
-                let index = self.obj_parent(path, root).ok_or(0xC000_003Au32)?;
-                Some(self.directory_security_descriptor(index)?.to_vec())
-            }
-            None => None,
-        };
         let caller = self.native_handle_caller(previous_mode)?;
         nt_user_host::keyed_event_security::assign(
             &self.pm, &mut self.token_store, caller,
-            creator.as_deref(), parent.as_deref(),
+            creator.as_deref(), parent,
         )
     }
 
@@ -23179,16 +23172,18 @@ impl ExecNtHandler {
                     }
                 };
                 let case_insensitive = attributes & 0x40 != 0; // OBJ_CASE_INSENSITIVE
-                let directory = match self.admit_named_token_directory(
-                    caller, named.root, original_path, case_insensitive, attributes,
-                ) {
+                let directory = match self.native_directory_root_and_path(
+                    caller, named.root, original_path,
+                ).and_then(|(root, path)| self.admit_named_object_directory(
+                    caller, root, path, case_insensitive, attributes, true,
+                )) {
                     Ok(admission) => admission,
                     Err(status) => {
                         SE_CREATE_TOKEN_LAST_STATUS.store(status as u64, Ordering::Relaxed);
                         return status;
                     }
                 };
-                let observed = if let namespace_security::NamedTokenDirectoryAdmission::Existing(index) = &directory {
+                let observed = if let namespace_security::NamedDirectoryAdmission::Existing(index) = &directory {
                     let entry = &self.obj_ns[*index];
                     if entry.kind != OBJ_KIND_TOKEN {
                         let status = if attributes & OBJ_OPENIF != 0 {
@@ -23222,7 +23217,7 @@ impl ExecNtHandler {
                     }
                 };
                 if let nt_user_host::named_token::NamedTokenCreate::Open(snapshot) = admission {
-                    let namespace_security::NamedTokenDirectoryAdmission::Existing(index) = &directory else {
+                    let namespace_security::NamedDirectoryAdmission::Existing(index) = &directory else {
                         SE_CREATE_TOKEN_LAST_STATUS.store(
                             nt_process::STATUS_INVALID_HANDLE as u64, Ordering::Relaxed,
                         );
@@ -23237,7 +23232,7 @@ impl ExecNtHandler {
                         );
                         return STATUS_OBJECT_NAME_INVALID;
                     }
-                    let namespace_security::NamedTokenDirectoryAdmission::Create {
+                    let namespace_security::NamedDirectoryAdmission::Create {
                         parent, identity, descriptor,
                     } = directory else {
                         SE_CREATE_TOKEN_LAST_STATUS.store(
@@ -27189,10 +27184,7 @@ impl ExecNtHandler {
     ) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
-        const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
         const STATUS_OBJECT_NAME_EXISTS: u32 = 0x4000_0000;
-        const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
-        const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
         const OBJ_OPENIF: u32 = 0x0000_0080;
 
         let output = args[0];
@@ -27226,13 +27218,13 @@ impl ExecNtHandler {
                     Ok(value) => value,
                     Err(status) => return status,
                 };
-                if let Some(index) = self.obj_resolve(path, root) {
-                    if self.obj_ns[index].kind != OBJ_KIND_JOB {
-                        return STATUS_OBJECT_TYPE_MISMATCH;
-                    }
-                    if captured.attributes & OBJ_OPENIF == 0 {
-                        return STATUS_OBJECT_NAME_COLLISION;
-                    }
+                let admission = self.native_handle_caller(previous_mode).and_then(|caller| self
+                    .admit_named_object_create(caller, OBJ_KIND_JOB, captured.attributes, root, path));
+                let new_name = match admission {
+                    Ok(admission) => admission,
+                    Err(status) => return status,
+                };
+                if let named_objects::NamedObjectCreate::Open(index) = new_name {
                     let id = self.obj_ns[index].payload as nt_process::job::JobId;
                     if !self.pm.job_exists(id) {
                         return nt_process::STATUS_INVALID_HANDLE;
@@ -27253,7 +27245,9 @@ impl ExecNtHandler {
                     }
                     return STATUS_OBJECT_NAME_EXISTS;
                 }
-                namespace = Some((root, path));
+                if let named_objects::NamedObjectCreate::Insert(name) = new_name {
+                    namespace = Some(name);
+                }
             }
         }
 
@@ -27269,7 +27263,8 @@ impl ExecNtHandler {
             .as_ref()
             .map_or(0, |captured| captured.security_descriptor);
         let descriptor =
-            match self.assign_created_job_security(creator_address, namespace, previous_mode) {
+            match self.assign_created_job_security(creator_address,
+                namespace.as_ref().map(|name| name.parent_descriptor.as_slice()), previous_mode) {
                 Ok(descriptor) => descriptor,
                 Err(status) => return status,
             };
@@ -27280,11 +27275,14 @@ impl ExecNtHandler {
         self.pm
             .insert_job_security(id, descriptor)
             .expect("a newly created job accepts its assigned descriptor");
-        let namespace_index = if let Some((root, path)) = namespace {
-            let Some(index) = self.obj_create(path, root, OBJ_KIND_JOB, &[], permanent) else {
-                self.pm.discard_unreferenced_job(id);
-                self.drain_job_destructions();
-                return STATUS_OBJECT_PATH_NOT_FOUND;
+        let namespace_index = if let Some(name) = namespace.as_ref() {
+            let index = match self.publish_object_name(name, OBJ_KIND_JOB, permanent) {
+                Ok(index) => index,
+                Err(status) => {
+                    self.pm.discard_unreferenced_job(id);
+                    self.drain_job_destructions();
+                    return status;
+                }
             };
             self.obj_ns[index].payload = id as u64;
             if permanent {
@@ -27335,7 +27333,6 @@ impl ExecNtHandler {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
         const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
-        const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
 
         let output = args[0];
         if output == 0 || !self.probe_user_output(output, 8) {
@@ -27355,12 +27352,11 @@ impl ExecNtHandler {
             Ok(value) => value,
             Err(status) => return status,
         };
-        let Some(index) = self.obj_resolve(path, root) else {
-            return STATUS_OBJECT_NAME_NOT_FOUND;
+        let index = match self.native_handle_caller(previous_mode).and_then(|caller| self
+            .admit_named_object_open(caller, OBJ_KIND_JOB, captured.attributes, root, path)) {
+            Ok(index) => index,
+            Err(status) => return status,
         };
-        if self.obj_ns[index].kind != OBJ_KIND_JOB {
-            return STATUS_OBJECT_TYPE_MISMATCH;
-        }
         let id = self.obj_ns[index].payload as nt_process::job::JobId;
         if !self.pm.job_exists(id) {
             return nt_process::STATUS_INVALID_HANDLE;
@@ -37258,7 +37254,7 @@ impl ExecNtHandler {
                 receipt_root = Some(root_idx);
                 receipt_object = self.obj_resolve(path, root_idx);
                 let (i, granted) = match self.open_named_object(OBJ_KIND_EVENT,
-                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    nt_ulong_arg(args[1]), captured.attributes, root_idx, path, ctx.previous_mode) {
                     Ok(opened) => opened,
                     Err(status) => {
                         if receipt_object.is_none() {
@@ -37420,7 +37416,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 let (index, granted) = match self.open_named_object(OBJ_KIND_TIMER,
-                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    nt_ulong_arg(args[1]), captured.attributes, root_idx, path, ctx.previous_mode) {
                     Ok(opened) => opened,
                     Err(status) => return status,
                 };
@@ -37674,7 +37670,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 let (index, granted) = match self.open_named_object(OBJ_KIND_SEMAPHORE,
-                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    nt_ulong_arg(args[1]), captured.attributes, root_idx, path, ctx.previous_mode) {
                     Ok(opened) => opened,
                     Err(status) => return status,
                 };
@@ -37863,7 +37859,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 let (index, granted) = match self.open_named_object(OBJ_KIND_MUTANT,
-                    nt_ulong_arg(args[1]), root_idx, path, ctx.previous_mode) {
+                    nt_ulong_arg(args[1]), captured.attributes, root_idx, path, ctx.previous_mode) {
                     Ok(opened) => opened,
                     Err(status) => return status,
                 };
@@ -38042,7 +38038,6 @@ impl ExecNtHandler {
                 const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
                 const STATUS_DATATYPE_MISALIGNMENT: u32 = 0x8000_0002;
                 const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
-                const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
 
                 let out_handle = args[0];
                 let desired_access = nt_ulong_arg(args[1]);
@@ -38079,38 +38074,35 @@ impl ExecNtHandler {
                             Ok(value) => value,
                             Err(status) => return status,
                         };
-                        let observed = self.obj_resolve(path, root)
-                            .map(|index| (self.obj_ns[index].kind, self.obj_ns[index].identity));
-                        let disposition = match nt_user_host::named_object_admission::admit_named_create(
-                            observed, OBJ_KIND_KEYED_EVENT, captured.attributes) {
-                            Ok(disposition) => disposition,
+                        let admission = self.native_handle_caller(ctx.previous_mode)
+                            .and_then(|caller| self.admit_named_object_create(caller,
+                                OBJ_KIND_KEYED_EVENT, captured.attributes, root, path));
+                        match admission {
                             Err(status) => return status,
-                        };
-                        if let nt_user_host::named_object_admission::NamedObjectAdmission::Open(identity) = disposition {
-                            let Some(index) = self.keyed_event_index_for_identity(identity) else {
-                                return nt_process::STATUS_INVALID_HANDLE;
-                            };
-                            granted_access = match self.authorize_keyed_event_open(
-                                identity, desired_access, ctx.previous_mode) {
-                                Ok(access) => access,
-                                Err(status) => return status,
-                            };
-                            existing = true;
-                            index
-                        } else {
-                            descriptor = Some(match self.assign_created_keyed_event_security(
-                                captured.security_descriptor, Some((root, path)), ctx.previous_mode) {
-                                Ok(descriptor) => descriptor,
-                                Err(status) => return status,
-                            });
-                            if self.keyed_event_security.try_reserve(1).is_err() {
-                                return nt_process::STATUS_INSUFFICIENT_RESOURCES;
+                            Ok(named_objects::NamedObjectCreate::Open(index)) => {
+                                granted_access = match self.authorize_keyed_event_open(
+                                    self.obj_ns[index].identity, desired_access, ctx.previous_mode) {
+                                    Ok(access) => access,
+                                    Err(status) => return status,
+                                };
+                                existing = true;
+                                index
                             }
-                            match self.obj_create(path, root, OBJ_KIND_KEYED_EVENT, &[],
-                                captured.attributes & OBJ_PERMANENT != 0) {
-                                Some(index) if self.obj_ns[index].kind == OBJ_KIND_KEYED_EVENT => index,
-                                Some(_) => return 0xC000_0024, // A dangling final link is not a keyed event.
-                                None => return STATUS_OBJECT_PATH_NOT_FOUND,
+                            Ok(named_objects::NamedObjectCreate::Insert(name)) => {
+                                descriptor = Some(match self.assign_created_keyed_event_security(
+                                    captured.security_descriptor, Some(&name.parent_descriptor),
+                                    ctx.previous_mode) {
+                                    Ok(descriptor) => descriptor,
+                                    Err(status) => return status,
+                                });
+                                if self.keyed_event_security.try_reserve(1).is_err() {
+                                    return nt_process::STATUS_INSUFFICIENT_RESOURCES;
+                                }
+                                match self.publish_object_name(&name, OBJ_KIND_KEYED_EVENT,
+                                    captured.attributes & OBJ_PERMANENT != 0) {
+                                    Ok(index) => index,
+                                    Err(status) => return status,
+                                }
                             }
                         }
                     } else {
@@ -38179,10 +38171,10 @@ impl ExecNtHandler {
                     Ok(value) => value,
                     Err(status) => return status,
                 };
-                let observed = self.obj_resolve(path, root)
-                    .map(|index| (self.obj_ns[index].kind, self.obj_ns[index].identity));
-                let identity = match nt_user_host::named_object_admission::admit_named_open(observed, OBJ_KIND_KEYED_EVENT) {
-                    Ok(identity) => identity,
+                let identity = match self.native_handle_caller(ctx.previous_mode)
+                    .and_then(|caller| self.admit_named_object_open(caller, OBJ_KIND_KEYED_EVENT,
+                        captured.attributes, root, path)) {
+                    Ok(index) => self.obj_ns[index].identity,
                     Err(status) => return status,
                 };
                 let granted_access = match self.authorize_keyed_event_open(
@@ -40951,7 +40943,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
                 let (index, granted) = match self.open_named_object(OBJ_KIND_IO_COMPLETION,
-                    desired_access, root_idx, path, ctx.previous_mode) {
+                    desired_access, captured.attributes, root_idx, path, ctx.previous_mode) {
                     Ok(opened) => opened,
                     Err(status) => return status,
                 };

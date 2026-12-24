@@ -22,7 +22,6 @@ impl ExecNtHandler {
         previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
         const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
-        const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
 
         let out = args[0];
         if out == 0 {
@@ -64,17 +63,21 @@ impl ExecNtHandler {
                     Ok(value) => value,
                     Err(status) => return status,
                 };
-                if let Some(index) = self.obj_resolve(path, root) {
-                    return self.open_existing_named_debug_object(
-                        index,
-                        captured.attributes,
-                        path,
-                        desired_access,
-                        previous_mode,
-                        out,
-                    );
+                let admission = self.native_handle_caller(previous_mode).and_then(|caller| self
+                    .admit_named_object_create(caller, OBJ_KIND_DEBUG_OBJECT, captured.attributes, root, path));
+                match admission {
+                    Err(status) => return status,
+                    Ok(named_objects::NamedObjectCreate::Open(index)) => {
+                        return self.open_existing_named_debug_object(
+                            index,
+                            path,
+                            desired_access,
+                            previous_mode,
+                            out,
+                        );
+                    }
+                    Ok(named_objects::NamedObjectCreate::Insert(name)) => namespace = Some(name),
                 }
-                namespace = Some((root, path));
             }
         }
 
@@ -83,7 +86,7 @@ impl ExecNtHandler {
             .map_or(0, |captured| captured.security_descriptor);
         let descriptor = match self.assign_created_debug_object_security(
             creator_address,
-            namespace,
+            namespace.as_ref().map(|name| name.parent_descriptor.as_slice()),
             previous_mode,
         ) {
             Ok(descriptor) => descriptor,
@@ -106,13 +109,14 @@ impl ExecNtHandler {
         if let Some(o) = self.pm.debug_object_mut(object) {
             o.host_event = index + 1;
         }
-        let namespace_index = match namespace {
-            Some((root, path)) => {
-                let Some(index) =
-                    self.obj_create(path, root, OBJ_KIND_DEBUG_OBJECT, &[], permanent)
-                else {
-                    self.pm.destroy_debug_object(object);
-                    return STATUS_OBJECT_PATH_NOT_FOUND;
+        let namespace_index = match namespace.as_ref() {
+            Some(name) => {
+                let index = match self.publish_object_name(name, OBJ_KIND_DEBUG_OBJECT, permanent) {
+                    Ok(index) => index,
+                    Err(status) => {
+                        self.pm.destroy_debug_object(object);
+                        return status;
+                    }
                 };
                 self.obj_ns[index].payload = u64::from(object);
                 Some(index)
@@ -138,26 +142,16 @@ impl ExecNtHandler {
         0
     }
 
-    /// `ObInsertObject` found `path` already named at namespace `index`: an OPENIF create of a
-    /// debug object is an open checked against its descriptor; anything else is refused.
+    /// An OPENIF create admitted the debug object `path` already names at namespace `index`: it is
+    /// an open, checked against that object's descriptor.
     unsafe fn open_existing_named_debug_object(
         &mut self,
         index: usize,
-        attributes: u32,
         path: &[u8],
         desired_access: u32,
         previous_mode: nt_syscall::ProcessorMode,
         out: u64,
     ) -> u32 {
-        const STATUS_OBJECT_TYPE_MISMATCH: u32 = 0xC000_0024;
-        const STATUS_OBJECT_NAME_COLLISION: u32 = 0xC000_0035;
-
-        if self.obj_ns[index].kind != OBJ_KIND_DEBUG_OBJECT {
-            return STATUS_OBJECT_TYPE_MISMATCH;
-        }
-        if attributes & OBJ_OPENIF == 0 {
-            return STATUS_OBJECT_NAME_COLLISION;
-        }
         let object = self.obj_ns[index].payload as nt_process::dbgk::DebugObjectId;
         let Some(pid) = self.pm_pid_for_pi(self.pi) else {
             return nt_process::STATUS_INVALID_HANDLE;
@@ -183,28 +177,18 @@ impl ExecNtHandler {
     }
 
     /// NtCreateDebugObject's `SeAssignSecurity` as the calling thread at `previous_mode`: the
-    /// ObjectAttributes descriptor at `creator_address`, the parent directory of an object named
-    /// `(root, path)`, and the caller's defaults.
+    /// ObjectAttributes descriptor at `creator_address`, the `parent` Directory's descriptor for a
+    /// named object, and the caller's defaults.
     fn assign_created_debug_object_security(
         &mut self,
         creator_address: u64,
-        named: Option<(usize, &[u8])>,
+        parent: Option<&[u8]>,
         previous_mode: nt_syscall::ProcessorMode,
     ) -> Result<Vec<u8>, u32> {
-        const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
         let _durable = allocator::enter_durable();
         let creator = match creator_address {
             0 => None,
             address => Some(self.capture_named_creator_security_descriptor(address)?),
-        };
-        let parent = match named {
-            Some((root, path)) => {
-                let index = self
-                    .obj_parent(path, root)
-                    .ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
-                Some(self.directory_security_descriptor(index)?.to_vec())
-            }
-            None => None,
         };
         let caller = self.native_handle_caller(previous_mode)?;
         nt_user_host::ps_object_security::assign_debug_object_security(
@@ -212,7 +196,7 @@ impl ExecNtHandler {
             &mut self.token_store,
             caller,
             creator.as_deref(),
-            parent.as_deref(),
+            parent,
         )
     }
 

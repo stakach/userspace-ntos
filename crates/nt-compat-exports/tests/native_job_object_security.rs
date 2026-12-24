@@ -49,7 +49,7 @@ fn a_new_job_is_assigned_its_descriptor_before_a_name_or_handle_publishes_it() {
     let assign = position(&nt, "self.assign_created_job_security(");
     let create = position(&nt, "self.pm.create_job(session_id)");
     let insert = position(&nt, "self.pm.insert_job_security(id, descriptor)");
-    let name = position(&nt, "self.obj_create(path, root, OBJ_KIND_JOB");
+    let name = position(&nt, "self.publish_object_name(name, OBJ_KIND_JOB");
     let handle = position(
         &nt,
         "self.mint_job_handle(id, nt_process::job::map_job_access(desired_access))",

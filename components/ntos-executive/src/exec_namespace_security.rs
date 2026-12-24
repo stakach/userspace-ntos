@@ -2,9 +2,9 @@
 
 use super::*;
 
-/// A named Token either resolves to an existing object or owns a checked parent descriptor for
-/// `ObAssignSecurity`. The generation is rechecked before the namespace entry is published.
-pub(super) enum NamedTokenDirectoryAdmission {
+/// A name either resolves to an existing object or owns a checked parent descriptor for
+/// `ObAssignSecurity`. `identity` is the parent's generation when it was checked.
+pub(super) enum NamedDirectoryAdmission {
     Existing(usize),
     Create {
         parent: usize,
@@ -14,19 +14,22 @@ pub(super) enum NamedTokenDirectoryAdmission {
 }
 
 impl ExecNtHandler {
-    /// Check every traversed Directory and the parent's CREATE_OBJECT right using the captured
-    /// caller subject. OPENIF of an existing object requires traversal but no create right.
-    pub(super) fn admit_named_token_directory(
+    /// `ObpLookupObjectName` (`ob/obname.c`) of `(root, path)`: check every traversed Directory
+    /// and, before a new name is inserted, the parent's CREATE_OBJECT right, using the captured
+    /// caller subject. An existing object requires traversal but no create right, and a missing
+    /// one is an error unless the caller means to `insert` it.
+    pub(super) fn admit_named_object_directory(
         &mut self,
         caller: nt_process::native_handle::NativeHandleCaller,
-        root_handle: u64,
+        root: usize,
         path: &[u8],
         case_insensitive: bool,
         attributes: u32,
-    ) -> Result<NamedTokenDirectoryAdmission, u32> {
+        insert: bool,
+    ) -> Result<NamedDirectoryAdmission, u32> {
+        const STATUS_OBJECT_NAME_NOT_FOUND: u32 = 0xC000_0034;
         const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
         let _durable = allocator::enter_durable();
-        let (root, path) = self.native_directory_root_and_path(caller, root_handle, path)?;
         let mut subject = nt_user_host::native_caller_subject::NativeCallerSubject::capture(
             &self.pm, &mut self.token_store, caller,
         )?;
@@ -42,20 +45,28 @@ impl ExecNtHandler {
                 attributes: 0,
             }];
             let traverse_bypass = tokens.check_privileges(&mut privilege, true, mode);
-            let mut check_traverse = |index| {
-                let descriptor = self.directory_security_descriptor(index)?;
-                if traverse_bypass {
+            let check = |index, access| {
+                let decision = nt_security::authorize_directory_open(
+                    &tokens, self.directory_security_descriptor(index)?, access, mode,
+                )?;
+                if decision.status == 0 {
                     return Ok(());
                 }
-                let decision = nt_security::authorize_directory_open(
-                    &tokens, descriptor, DIRECTORY_TRAVERSE_ACCESS, mode,
-                )?;
-                if decision.status == 0 { Ok(()) } else { Err(decision.status) }
+                self.trace_access_denied(crate::access_denial_trace::DeniedObject::Directory,
+                    path.iter().map(|&byte| u16::from(byte)), access,
+                    decision.granted_access, decision.status);
+                Err(decision.status)
+            };
+            let check_traverse = |index| {
+                if traverse_bypass {
+                    return self.directory_security_descriptor(index).map(|_| ());
+                }
+                check(index, DIRECTORY_TRAVERSE_ACCESS)
             };
             if let Some(index) = self.obj_resolve_authorized_case(
-                path, root, true, case_insensitive, &mut check_traverse,
+                path, root, true, case_insensitive, check_traverse,
             )? {
-                return Ok(NamedTokenDirectoryAdmission::Existing(index));
+                return Ok(NamedDirectoryAdmission::Existing(index));
             }
             let leaf = path.rsplit(|&byte| byte == b'\\').next().unwrap_or(&[]);
             let parent_path = &path[..path.len() - leaf.len()];
@@ -63,22 +74,20 @@ impl ExecNtHandler {
                 if path.first() == Some(&b'\\') { 0 } else { root }
             } else {
                 self.obj_resolve_authorized_case(
-                    parent_path, root, true, case_insensitive, &mut check_traverse,
+                    parent_path, root, true, case_insensitive, check_traverse,
                 )?.ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?
             };
             check_traverse(parent)?;
-            let descriptor = self.directory_security_descriptor(parent)?;
-            let decision = nt_security::authorize_directory_open(
-                &tokens, descriptor, DIRECTORY_CREATE_OBJECT_ACCESS, mode,
-            )?;
-            if decision.status != 0 {
-                return Err(decision.status);
+            if !insert {
+                return Err(STATUS_OBJECT_NAME_NOT_FOUND);
             }
+            check(parent, DIRECTORY_CREATE_OBJECT_ACCESS)?;
+            let descriptor = self.directory_security_descriptor(parent)?;
             let mut owned = Vec::new();
             owned.try_reserve_exact(descriptor.len())
                 .map_err(|_| nt_process::STATUS_INSUFFICIENT_RESOURCES)?;
             owned.extend_from_slice(descriptor);
-            Ok(NamedTokenDirectoryAdmission::Create {
+            Ok(NamedDirectoryAdmission::Create {
                 parent,
                 identity: self.obj_ns[parent].identity,
                 descriptor: owned,
