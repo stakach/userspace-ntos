@@ -117,4 +117,34 @@ mod tests {
         assert!(table.park(request(11, 3, 8, 100, 0x2000)).is_some());
         assert_eq!(selected(&table, 11, 8, None), [3]);
     }
+
+    fn blocked(irp: u64, tid: u64, iosb: u64) -> PendingFileIo {
+        PendingFileIo { reply_cap: 0x100 + irp, reply_required: true, ..request(11, irp, 8, tid, iosb) }
+    }
+
+    fn synchronous(table: &PendingFileIoTable, tid: u64, iosb: Option<u64>) -> Vec<u64> {
+        table.thread_synchronous_requests(tid, iosb).map(|pending| pending.irp_id).collect()
+    }
+
+    #[test]
+    fn only_the_request_a_thread_is_blocked_in_is_synchronous() {
+        let mut table = PendingFileIoTable::new();
+        assert!(table.park(request(11, 1, 8, 100, 0x2000)).is_some());
+        assert!(table.park(blocked(2, 100, 0x3000)).is_some());
+        assert!(table.park(blocked(3, 101, 0x3000)).is_some());
+        assert_eq!(synchronous(&table, 100, None), [2]);
+        assert_eq!(synchronous(&table, 100, Some(0x3000)), [2]);
+        // The asynchronous request is not selected even when its status block is named.
+        assert!(synchronous(&table, 100, Some(0x2000)).is_empty());
+        assert_eq!(synchronous(&table, 101, None), [3]);
+        assert!(synchronous(&table, 102, None).is_empty());
+    }
+
+    #[test]
+    fn an_abandoned_blocked_request_is_not_cancelled_twice() {
+        let mut table = PendingFileIoTable::new();
+        let slot = table.park(blocked(2, 100, 0x3000)).unwrap();
+        assert!(table.abandon_transfer_exact(slot, 2).is_some());
+        assert!(synchronous(&table, 100, None).is_empty());
+    }
 }
