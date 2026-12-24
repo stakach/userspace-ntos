@@ -14,6 +14,9 @@ pub enum ReceiveSettlementState<S> {
     /// The child's barrier refused this settlement. The child stays selected, and the
     /// parent's outer boundary names the refusal.
     Rejected(S),
+    /// The child's Call is over and settled, but the shared page its parent needs is busy. The
+    /// child no longer owns the loop; its boundary can still transfer.
+    Waiting,
     /// The outer boundary went to the root; the child no longer owns the loop.
     Transferred,
     /// The child's Call cannot settle: its ACK was refused before any effect, or its result is
@@ -68,6 +71,10 @@ impl<S> ReceiveSettlementState<S> {
         matches!(self, Self::Transferred)
     }
 
+    pub fn is_waiting(&self) -> bool {
+        matches!(self, Self::Waiting)
+    }
+
     /// Whether a settlement can still arrive: Selected, not yet refused or transferred.
     pub fn can_settle(&self) -> bool {
         matches!(self, Self::Selected)
@@ -79,9 +86,10 @@ impl<S> ReceiveSettlementState<S> {
         matches!(self, Self::Selected).then_some(SelectedReceive(self))
     }
 
-    /// Hand the outer boundary to the root. Only a Selected, unrefused child transfers.
+    /// Hand the outer boundary to the root. Only a Selected, unrefused child or one whose
+    /// parent waits for the page transfers.
     pub fn transfer(&mut self) -> Result<(), ReceiveSettlementStateError> {
-        if !matches!(self, Self::Selected) {
+        if !matches!(self, Self::Selected | Self::Waiting) {
             return Err(ReceiveSettlementStateError::NotSelected);
         }
         *self = Self::Transferred;
@@ -97,6 +105,11 @@ impl<S> SelectedReceive<'_, S> {
     /// Keep the refused settlement; the child stays selected.
     pub fn reject(self, settlement: S) {
         *self.0 = ReceiveSettlementState::Rejected(settlement);
+    }
+
+    /// Let the finished child's parent wait for the page while other work runs.
+    pub fn wait_for_page(self) {
+        *self.0 = ReceiveSettlementState::Waiting;
     }
 
     /// Quarantine a child whose Call cannot settle. Borrowed while Selected, so the

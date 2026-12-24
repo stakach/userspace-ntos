@@ -57,6 +57,17 @@ impl ReceiveBoundaryRefusal {
         Self { check, cause }
     }
 
+    /// Whether a parent that already waits outside the loop keeps waiting after this refusal
+    /// (#727). Both cases are refused before the page claim, the child permit or the parent
+    /// moves, and both end through other work: a busy lane, or no callback storage.
+    pub fn leaves_parent_waiting(self) -> bool {
+        matches!(
+            (self.check, self.cause),
+            (ReceiveBoundaryCheck::Readiness, ReceiveBoundaryCause::Lane(LaneError::Busy))
+                | (ReceiveBoundaryCheck::CallbackStorage, ReceiveBoundaryCause::None)
+        )
+    }
+
     /// The one refusal that waits for the page holder instead of stopping the root (#696).
     ///
     /// Readiness refused `Busy`, and the caller proved with `fence_held_only_by_page_holder`
@@ -95,6 +106,29 @@ mod tests {
 
     fn refusal(check: Check, cause: Cause) -> ReceiveBoundaryRefusal {
         ReceiveBoundaryRefusal::new(check, cause)
+    }
+
+    /// #727 7e: a parent that waits outside the loop is tried again after a refusal that moved
+    /// nothing and depends only on other work. Every other refusal is still reported.
+    #[test]
+    fn a_waiting_parent_is_tried_again_only_after_a_refusal_without_effect() {
+        for again in [
+            refusal(Check::Readiness, Cause::Lane(LaneError::Busy)),
+            refusal(Check::CallbackStorage, Cause::None),
+        ] {
+            assert!(again.leaves_parent_waiting(), "{again:?}");
+        }
+        for reported in [
+            refusal(Check::Readiness, Cause::Lane(LaneError::WrongBinding)),
+            refusal(Check::Readiness, Cause::Lane(LaneError::Suspension(SuspensionError::NotTop))),
+            refusal(Check::PageRejected, Cause::Page(SharedPageLeaseError::Uncertain)),
+            refusal(Check::PageFenced, Cause::Page(SharedPageLeaseError::NotTop)),
+            refusal(Check::ParentMissing, Cause::None),
+            refusal(Check::Install, Cause::Ingress(11)),
+            refusal(Check::Consume, Cause::Ingress(11)),
+        ] {
+            assert!(!reported.leaves_parent_waiting(), "{reported:?}");
+        }
     }
 
     /// KVM 47980477602: the child was refused PageBusy, the page holder's lane then ran, and

@@ -3152,6 +3152,56 @@ pub(crate) unsafe fn take_outer_boundary()
     Ok(None)
 }
 
+/// Hand over the boundary of a finished child whose parent waits outside the loop (#727 7e).
+/// A page or lane that is still busy leaves the parent waiting. A selected child goes first.
+pub(crate) unsafe fn take_waiting_boundary()
+    -> Result<Option<ReceiveSettlementBoundary>, OuterBoundaryError>
+{
+    if receive_child_pending() {
+        return Ok(None);
+    }
+    for receive in (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
+        .filter_map(|row| row.receive_settlement.as_mut())
+        .filter(|receive| receive.state.is_waiting())
+    {
+        match take_settlement_boundary(receive) {
+            Ok(boundary) => return Ok(Some(boundary)),
+            Err(OuterBoundaryError::PageBusy(_) | OuterBoundaryError::Deferred(_)) => {}
+            Err(OuterBoundaryError::Refused(refusal)) if refusal.leaves_parent_waiting() => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// Let the exact finished child's parent wait for the page outside the loop (#727 7e). The
+/// parent and the settlement stay in this row, and `take_waiting_boundary` transfers them once
+/// the page clears. The child's Call is over, so its Reply leaves the root's slot and its row
+/// can recycle after that transfer. A refusal changes nothing.
+pub(crate) unsafe fn let_receive_parent_wait(
+    key: nt_user_host::receive_page_progress::ReceivePageProgressKey,
+) -> Result<(), Error> {
+    if !receive_child_pending_exact(key) {
+        return Err(Error::Admission);
+    }
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
+        .find(|row| row.admission == key.child)
+        .ok_or(Error::Admission)?;
+    if row.call.is_some() || row.deferred_processor.is_some() || row.deferred_timer.is_some() {
+        return Err(Error::Admission);
+    }
+    let receive = row.receive_settlement.as_mut().ok_or(Error::Admission)?;
+    let selected = receive.state.selected_mut().ok_or(Error::Admission)?;
+    if crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) == key.child.reply()
+        && !crate::root_reply_park::quarantine_current_hosted_reply()
+    {
+        return Err(Error::Reply);
+    }
+    row.released = true;
+    selected.wait_for_page();
+    Ok(())
+}
+
 /// Hand over one finished child's boundary. A page-busy or readiness refusal is taken before
 /// any page, permit or parent moves, so the same settlement may be tried again.
 unsafe fn take_settlement_boundary(

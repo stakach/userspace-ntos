@@ -67,3 +67,17 @@ fn only_a_selected_child_is_quarantined() {
     transferred.transfer().unwrap();
     assert!(transferred.selected_mut().is_none() && !transferred.is_quarantined());
 }
+
+/// #727 7e: a finished child whose parent waits for the shared page stops owning the loop. Its
+/// boundary still transfers once, and nothing else can happen to its settlement.
+#[test]
+fn a_waiting_parent_leaves_the_loop_and_still_transfers_once() {
+    let mut state = ReceiveSettlementState::<u8>::new();
+    state.selected_mut().expect("a new child is selected").wait_for_page();
+    assert!(state.is_waiting() && !state.is_selected(), "the loop is free");
+    assert!(!state.is_transferred() && !state.is_quarantined() && !state.can_settle());
+    assert!(state.selected_mut().is_none(), "it cannot be refused or quarantined");
+    assert_eq!(state.transfer(), Ok(()));
+    assert!(state.is_transferred() && !state.is_waiting());
+    assert_eq!(state.transfer(), Err(ReceiveSettlementStateError::NotSelected));
+}

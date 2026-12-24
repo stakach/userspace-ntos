@@ -407,7 +407,7 @@ fn settled_child_returns_typed_outer_boundary_before_receive_or_autonomous_work(
         "OuterBoundary must carry retained settlement authority"
     );
     let received = audit(receive);
-    let settlement = call_position(&received, "take_settlement_boundary");
+    let settlement = call_position(&received, "take_outer_boundary");
     for later in ["take_hosted_with", "service_autonomous", "receive"] {
         assert!(
             settlement < call_position(&received, later),

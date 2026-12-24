@@ -83,7 +83,8 @@ fn the_childs_reply_is_quarantined_before_its_settlement() {
         "runtime::quarantine_unacknowledged_receive_child(reply_cptr)",
         "[receive-child-quarantine] reply=",
         "let retry_scope = match scope",
-        "_ => ReceiveScope::Isolated,",
+        "ReceiveScope::HeldExecutor,",
+        "ReceiveScope::Isolated => ReceiveScope::Isolated,",
         "return receive_waiting(0, blocking, retry_scope);",
     ]);
 }
