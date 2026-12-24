@@ -621,14 +621,7 @@ pub(crate) unsafe fn resume_capture_and_reply(ticket: Ticket) -> Result<Option<c
             }
         }
     }
-    let identity = nt_user_callback::SharedPageLeaseIdentity {
-        dispatch: snapshot.dispatch, client: shared_page_client_identity(snapshot.client),
-    };
-    let physical = try_capture_exact_shared_resume_snapshot(snapshot.dispatch, snapshot.client)
-        .and_then(|page| page.lease_snapshot(snapshot.client));
-    if crate::win32k_shared_page_authority::admit_exact_reply(
-        identity, physical.as_ref(), reply,
-    ).is_err() {
+    if admit_gui_reply(snapshot.dispatch, snapshot.client, reply).is_none() {
         let Some(Slot::Retained(row)) = (&mut *core::ptr::addr_of_mut!(ROWS))
             .get_mut(ticket.index).and_then(Option::as_mut) else {
             return Err(nt_process::STATUS_INVALID_PARAMETER);

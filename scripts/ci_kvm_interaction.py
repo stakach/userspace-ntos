@@ -1675,7 +1675,9 @@ class InteractionRunner:
             else:
                 initial_nulls = 0
                 previous_null_sha = None
-            if busy_wait and pointing and not text_verified:
+            # One frame of another shape may be an arrow the guest had half painted.
+            # Like the click, the refusal needs the shape twice.
+            if busy_wait and stable and not text_verified:
                 if reference_footprint is not None:
                     recovered_shapes = (reference_footprint,)
                 elif step.name == "start-menu":

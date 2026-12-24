@@ -16217,6 +16217,7 @@ unsafe fn running_lane_gate(
     if gate == ControlFlow::Continue(nt_user_host::component_pump::RunningLaneGate::Undriven) {
         if let Some(running) = runtime::hold_snapshot().running {
             crate::nested_restore_owner::trace_running_lane_owner(&running);
+            root_maintenance_owner::trace_running_lane_owner(&running);
             if let Some(route) = running.route {
                 if crate::driver_launch::trace_kept_start_owners_for_running_route(route) {
                     print_str(b"[kept-start-add-device] owner=");

@@ -150,7 +150,7 @@ fn nested_redrive_retains_gui_copyout_reply_as_a_typed_root_result() {
         && OWNER.contains("gui_capture_in_flight: bool")
         && OWNER.contains("pub(crate) unsafe fn begin_gui_reply(")
         && OWNER.contains("pub(crate) unsafe fn finish_gui_reply(")
-        && OWNER.contains("let gui_reply = matches!(owned.result, RootMaintenancePumpCompletion::GuiCopyoutReply(_))")
+        && OWNER.contains("RootMaintenancePumpCompletion::GuiCopyoutReply(_) => !row.gui_reply_in_flight")
         && OWNER.contains("store_result(ticket, returned)")
         && OWNER.contains("row.pending.snapshot.shared_resume = snapshot.shared_resume")
         && REDRIVE.contains("claim_gui_copyout_reply(")
@@ -209,7 +209,7 @@ fn busy_gui_capture_keeps_a_typed_exact_root_owner() {
     assert!(OWNER.contains("pub(crate) unsafe fn begin_gui_capture(")
         && OWNER.contains("pending.matches_current(&snapshot.channel, ticket.route, ticket.dispatch)")
         && OWNER.contains("gui_capture_in_flight: bool")
-        && OWNER.contains("let gui_capture = matches!(owned.result,")
+        && OWNER.contains("RootMaintenancePumpCompletion::GuiCopyoutPending(_) => !row.gui_capture_in_flight")
         && OWNER.contains("pub(crate) unsafe fn finish_gui_capture("),
         "the durable row must select only its exact packet and Reply");
     let capture = RECEIVE.split("pub(crate) unsafe fn resume_root_maintenance_gui_copyout_capture(")
