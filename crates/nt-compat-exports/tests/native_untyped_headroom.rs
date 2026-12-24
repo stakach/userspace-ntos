@@ -72,3 +72,21 @@ fn pages_the_executive_maps_for_good_stay_resident() {
     let trim = function(HANDLER, "pub(crate) unsafe fn trim_process_working_set(");
     assert!(trim.contains("record.owns_frame"), "a shared page gives no memory back");
 }
+
+/// A thread's bootstrap stack grows outside any reservation, and its pages can be trimmed. Such a
+/// page is found by the contents kept for it, which let it come back but never be made afresh.
+#[test]
+fn a_trimmed_page_without_a_reservation_comes_back() {
+    const RESIDENCY: &str =
+        include_str!("../../../components/ntos-executive/src/exec_private_residency.rs");
+    let lookup = function(RESIDENCY, "unsafe fn retained_private_information(");
+    assert!(lookup.contains("PROCESS_PAGEFILE)).contains("));
+    assert!(lookup.contains("MEM_PRIVATE"), "image and section pages have their own restore");
+    for service in [
+        "pub(crate) unsafe fn service_committed_private_page_residency(",
+        "unsafe fn private_page_residency(",
+    ] {
+        let body = function(RESIDENCY, service).split("\n    }\n").next().unwrap();
+        assert!(body.contains("self.retained_private_information("), "{service}");
+    }
+}
