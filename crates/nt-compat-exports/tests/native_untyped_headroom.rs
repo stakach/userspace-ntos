@@ -120,3 +120,21 @@ fn a_memory_wait_ends_when_its_reason_does() {
     assert!(function(PAGER, "unsafe fn drive_growth(").contains("low_memory::note_write("));
     assert!(function(PAGER, "unsafe fn advance_transfer(").contains("low_memory::note_write("));
 }
+
+/// #984: a process that pages keeps faulting. Nothing it does may be counted against a limit that
+/// ends it, and a filled page may hold no address in the executive that it never gives back.
+#[test]
+fn a_process_may_fault_without_limit() {
+    const FAULT: &str = include_str!("../../../components/ntos-executive/src/executor/vm_fault.rs");
+    const IMAGE: &str = include_str!("../../../components/ntos-executive/src/image_page_frame.rs");
+    for source in [MAIN, PREFETCH, FAULT] {
+        assert!(!source.contains("SEC_IMAGE_FAULT_CAP"));
+    }
+    let residency = function(PREFETCH, "pub(crate) unsafe fn service_image_page_residency(");
+    assert!(residency.contains("image_page_frame::fill("));
+    assert!(!residency.contains("faults.checked_mul(0x1000)"));
+    // Recycled pages first, and never the untyped memory kernel objects need.
+    let fill = function(IMAGE, "pub(super) unsafe fn fill(");
+    assert!(fill.contains("frame_acquisition::acquire(") && !fill.contains("alloc_frame_r("));
+    assert!(fill.contains("temporary_frame_alias::with_scratch_range("));
+}

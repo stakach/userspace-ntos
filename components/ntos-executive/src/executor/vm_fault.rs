@@ -1129,15 +1129,6 @@ pub(super) unsafe fn vm_fault(
         // park_and_log! diverges (type `!`) so this arm yields no value — match type is satisfied.
         return ControlFlow::Break(lp.park_and_log(pi, b"vmf-out", lp.msg.m0, addr))
     };
-    // Per-process demand-fault backstop. With the BATCH-22 scratch-VA decoupling (persistent
-    // scratch bounded to ≤256 slots regardless of this count) this is now purely a
-    // frame-budget / runaway guard, not a scratch limit — raised so lsass's full LSA-init DLL
-    // tree (lsasrv/samsrv/msv1_0 + deps, thousands of pages) fits.
-    if lp.exit.faults >= SEC_IMAGE_FAULT_CAP {
-        // This process exhausted its per-process demand-fault budget (runaway / frame-pool
-        // guard) — treat as unrecoverable for THIS process: park+log, let the others proceed.
-        return ControlFlow::Break(lp.park_and_log(pi, b"fault-cap", lp.msg.m0, addr));
-    }
     // ★ BATCH BULK-FILL (BATCH 22 perf fix): under QEMU TCG each demand fault is a full
     // fault-EP round-trip (~4/s), so a big DLL image page-by-page dominates the boot budget
     // (lsass' LSA-init DLL tree ran past the 500s timeout). Instead of filling ONLY the
@@ -1175,7 +1166,6 @@ pub(super) unsafe fn vm_fault(
         scratch_base,
         image_fault_access,
         true,
-        filled_pages,
         &mut lp.exit.faults,
     ) {
         print_str(b"[vmf-image] residency failed pi=");
@@ -1192,7 +1182,7 @@ pub(super) unsafe fn vm_fault(
         fault_page_serviced = false;
     }
     for bi in 1..batch_pages {
-        if allocation_failed || lp.exit.faults >= SEC_IMAGE_FAULT_CAP {
+        if allocation_failed {
             break;
         }
         let bpage = batch_start + bi * 0x1000;
@@ -1246,7 +1236,6 @@ pub(super) unsafe fn vm_fault(
             scratch_base,
             nt_address_space::FaultAccess::Lock,
             false,
-            filled_pages,
             &mut lp.exit.faults,
         )
         .is_err()

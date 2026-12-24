@@ -1,23 +1,23 @@
-//! Disjoint demand, persistent-alias, and temporary regions within one executive scratch window.
+//! Disjoint low, persistent-alias, and temporary regions within one executive scratch window.
 
 use crate::PAGE_SIZE;
 
 #[derive(Clone, Copy)]
 pub struct ScratchWindowLayout {
     window_bytes: u64,
-    demand_pages: u64,
+    low_pages: u64,
     temporary_pages: u64,
     prepared_pages: u64,
 }
 
 impl ScratchWindowLayout {
-    pub const fn new(window_bytes: u64, demand_pages: u64, temporary_pages: u64) -> Option<Self> {
-        Self::with_prepared(window_bytes, demand_pages, temporary_pages, 0)
+    pub const fn new(window_bytes: u64, low_pages: u64, temporary_pages: u64) -> Option<Self> {
+        Self::with_prepared(window_bytes, low_pages, temporary_pages, 0)
     }
 
     pub const fn with_prepared(
         window_bytes: u64,
-        demand_pages: u64,
+        low_pages: u64,
         temporary_pages: u64,
         prepared_pages: u64,
     ) -> Option<Self> {
@@ -25,15 +25,15 @@ impl ScratchWindowLayout {
             return None;
         }
         let pages = window_bytes / PAGE_SIZE;
-        if demand_pages > pages || temporary_pages > pages - demand_pages {
+        if low_pages > pages || temporary_pages > pages - low_pages {
             return None;
         }
-        if prepared_pages > pages - demand_pages - temporary_pages {
+        if prepared_pages > pages - low_pages - temporary_pages {
             return None;
         }
         Some(Self {
             window_bytes,
-            demand_pages,
+            low_pages,
             temporary_pages,
             prepared_pages,
         })
@@ -41,7 +41,7 @@ impl ScratchWindowLayout {
 
     pub const fn alias_capacity(self) -> u64 {
         self.window_bytes / PAGE_SIZE
-            - self.demand_pages
+            - self.low_pages
             - self.temporary_pages
             - self.prepared_pages
     }

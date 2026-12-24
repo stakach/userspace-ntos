@@ -274,6 +274,7 @@ mod shared_ingress_selftest;
 mod bootstrap_receive;
 pub(crate) use selftests::*;
 mod img_spawn;
+mod image_page_frame;
 mod temporary_frame_alias;
 pub(crate) use img_spawn::*;
 mod win32k_glue;
@@ -1432,11 +1433,9 @@ pub const WIN32KBUF_FRAMES: u64 = 544; // 0x220 — covers the released raw file
 /// copy (badge 0); csrss's is minted at this badge so the single service loop can tell them apart.
 pub const CSRSS_BADGE: u64 = 2;
 // ★ BATCH 22 demand-fault scratch layout. The old scheme packed the early processes' scratch into the
-// single 8-PT span 0x1100..0x1200 with ~512-page inter-process spacing — too tight now that the
-// BATCH bulk-fill lets a process (lsass) page in its full LSA-init DLL tree (thousands of pages;
-// each fill takes a UNIQUE monotonic scratch slot). Each process now gets its OWN 64 MiB window
-// (0x400_0000 = 16384 pages, well above FAULT_CAP). Their page tables are mapped per-window at
-// spawn (see `map_demand_scratch_pts`).
+// single 8-PT span 0x1100..0x1200 with ~512-page inter-process spacing. Each process now gets its
+// OWN 64 MiB window. Their page tables are mapped per-window at spawn (see
+// `map_demand_scratch_pts`).
 pub const DEMAND_SCRATCH_WINDOW: u64 = nt_executive_layout::DEMAND_SCRATCH_WINDOW; // 64 MiB per process
 // The static-process windows sit in their own band above the worker mirrors.
 // `ensure_executive_paging` builds every missing paging level when a window is first mapped.
@@ -9601,13 +9600,15 @@ unsafe fn process_working_set_clear_metadata(pi: usize) {
 
 mod client_prefetch;
 use client_prefetch::*;
+/// The self-tests map pages at fixed places in the low part of the first process's window.
+const SELF_TEST_SCRATCH_PAGES: u64 = 4096;
 // Fixed tail slots 1..=8 cover image admission, frame zeroing, section page-in/writeback,
 // section fixtures, and source/destination COW copies. Prepared native I/O additionally needs
 // up to 17 intersected pages plus an old-EOF tail for the current 64 KiB transfer bound.
 const EXECUTIVE_SCRATCH_LAYOUT: nt_address_space::scratch::ScratchWindowLayout =
     match nt_address_space::scratch::ScratchWindowLayout::with_prepared(
         DEMAND_SCRATCH_WINDOW,
-        service_sec_image::SEC_IMAGE_FAULT_CAP as u64,
+        SELF_TEST_SCRATCH_PAGES,
         8,
         (exec_handler::LOCAL_FILE_TRANSFER_CAP as u64).div_ceil(0x1000) + 2,
     ) {
@@ -14524,17 +14525,11 @@ unsafe fn map_boot_proof_alias(frame: u64) -> (u64, u64) {
     (0, SEL4_DELETE_FIRST)
 }
 
-/// Map the page tables backing one hosted process's 64 MiB demand-fault scratch window
-/// (`*_SCRATCH_BASE`) in the executive's own VSpace. Each demand fill takes a UNIQUE monotonic
-/// scratch slot within this window (`scratch_base + faults*0x1000`), so it must cover FAULT_CAP
-/// pages; 32 PTs cover the full window. Initial System's window is mapped before boot drivers;
-/// later process windows are mapped when those processes spawn.
+/// Map the page tables backing one hosted process's 64 MiB scratch window (`*_SCRATCH_BASE`) in the
+/// executive's own VSpace. Initial System's window is mapped before boot drivers; later process
+/// windows are mapped when those processes spawn.
 pub(crate) unsafe fn map_demand_scratch_pts(base: u64) {
-    // 32 PTs × 2 MiB = the FULL 64 MiB DEMAND_SCRATCH_WINDOW (16384 scratch slots). Raised from 16
-    // (32 MiB / 8192 slots) for (A) EAGER IMAGE-MAP: an eager whole-image fill front-loads every
-    // per-process page of a process's DLL tree into scratch in one pass, so a service (lsass loads
-    // ~57 DLLs) can need well over 8192 slots. Backing the full window keeps the fresh-fill's unique
-    // monotonic scratch slot (`scratch_base + faults*0x1000`) inside mapped PTs. Cheap (16 extra PTs).
+    // 32 PTs × 2 MiB = the full window.
     for k in 0..32u64 {
         assert!(ensure_executive_paging(base + k * 0x20_0000));
     }

@@ -7,8 +7,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nt_memory_manager::memory_balance::Reclaim;
 use service_sec_image::pagefile_work;
 
-/// Memory is low below this, well before an allocation can fail.
-const LOW_BYTES: u64 = 64 * 1024 * 1024;
+/// Memory is low below this, well before an allocation can fail. It is kept small: every page in
+/// it is one a process does without, and a process that is short of pages faults all the time.
+const LOW_BYTES: u64 = 16 * 1024 * 1024;
 const TRIM_PAGES: u64 = 64;
 /// Processes whose working set could not shrink are passed over up to this many times a turn.
 const TRIM_ATTEMPTS: usize = 8;
