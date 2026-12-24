@@ -18463,7 +18463,8 @@ impl ExecNtHandler {
         *before = *vm_map;
         let plan = if placeholder == PlaceholderUse::Replace {
             *after = *before;
-            after.replace_placeholder(base_in, want, allocation_type, protection)?
+            after.replace_placeholder(
+                base_in, want, allocation_type, protection, nt_address_space::MEM_PRIVATE)?
         } else {
             allocate_vad_avoiding_fixed_authorities(
                 before,

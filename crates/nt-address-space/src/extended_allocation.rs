@@ -24,6 +24,10 @@ impl VmPlacement {
         Self { lowest: 0, limit, alignment: ALLOCATION_GRANULARITY }
     }
 
+    pub fn contains(&self, base: u64, size: u64) -> bool {
+        base >= self.lowest && base.checked_add(size).is_some_and(|end| end <= self.limit)
+    }
+
     /// The part of this placement inside `[lowest, limit)`; it may be empty.
     pub fn within(self, lowest: u64, limit: u64) -> Self {
         Self { lowest: self.lowest.max(lowest), limit: self.limit.min(limit), ..self }
@@ -108,6 +112,10 @@ impl ExtendedParameters {
     /// Requirements steer automatic placement only; a caller that names an address may set none.
     pub fn allows_fixed_base(&self) -> bool {
         (self.lowest, self.limit, self.alignment) == (0, 0, 0)
+    }
+
+    pub fn sets_alignment(&self) -> bool {
+        self.alignment != 0
     }
 
     pub fn placement(&self, limit: u64) -> VmPlacement {

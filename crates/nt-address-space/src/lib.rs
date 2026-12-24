@@ -31,6 +31,7 @@ pub mod page_table_span;
 pub mod placeholder;
 pub mod scratch;
 pub mod secure_range;
+pub mod view_space;
 pub mod vm_lock_continuation;
 
 use extended_allocation::VmPlacement;
