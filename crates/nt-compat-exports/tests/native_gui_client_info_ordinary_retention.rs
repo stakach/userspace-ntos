@@ -31,7 +31,7 @@ fn ordinary_gui_reply_waits_for_exact_page_and_never_recopies_after_entry() {
     assert!(source.contains("capture_state != crate::spawn_hosts::GuiCopyoutCaptureState::BusyNoEffect")
         && source.contains("quarantine"),
         "an uncertain capture must retain and fence the original owner");
-    let page = source.find("admit_exact_reply")
+    let page = source.find("admit_gui_reply(")
         .expect("exact physical shared-page authority before GUI Reply");
     let claim = source.find("claim_gui_copyout_reply")
         .expect("certify the SEH lease before entering the Reply gate");

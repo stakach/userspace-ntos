@@ -4287,6 +4287,56 @@ class InteractionRunnerTests(unittest.TestCase):
         self.assertGreater(self.clock.now, 30)
         self.assertLess(self.clock.now, 90)
 
+    def _recover_from_busy(self, recovered):
+        """Aim at the desktop while the cursor is busy, then show `recovered` frames."""
+        target = (925, 100)
+        proofs = [((914, 89), (15, 21), 0)] * 51 + recovered
+        samples = 0
+        button_samples = []
+
+        def perform(batches):
+            if any(event["type"] == "btn" for events, _pause in batches for event in events):
+                button_samples.append(samples)
+            self.clock.now += sum(pause for _events, pause in batches)
+
+        def capture(name):
+            self.captured.append(name)
+            if "-aim-" in name:
+                self.clock.now += 0.2
+
+        def probe(_before, after, _target):
+            nonlocal samples
+            position, footprint, ink = proofs[samples]
+            samples += 1
+            return CursorProof(position, after, "recorded-frame-sha", footprint, ink)
+
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [
+                                   {"name": "baseline", "actions": [], "wait_seconds": 0},
+                                   {"name": "desktop-pointer", "actions": [
+                                       {"verified_click": list(target)}], "wait_seconds": 0}]})
+        runner = InteractionRunner(script, perform, capture, self.log, self.clock,
+                                   cursor_probe=probe)
+        runner.arm(0)
+        runner.advance(0)
+        return runner, samples, button_samples
+
+    def test_half_painted_arrow_after_busy_is_sampled_again(self):
+        # KVM 51672688385: after 51 busy frames, frame 52 showed 16 of the
+        # arrow's 21 rows at the target. The next capture held the whole arrow.
+        target = (925, 100)
+        runner, samples, buttons = self._recover_from_busy(
+            [(target, (11, 16), 95)] + [(target, (11, 21), 110)] * 2)
+        self.assertEqual(runner.failures, 0, self.log.read_text())
+        self.assertTrue(runner.finished)
+        self.assertEqual(buttons, [samples], "only two whole arrows authorize the click")
+
+    def test_different_settled_shape_after_busy_never_clicks(self):
+        runner, samples, buttons = self._recover_from_busy([((925, 100), (11, 16), 95)] * 2)
+        self.assertEqual(runner.failures, 1)
+        self.assertIn("different pointing shape", self.log.read_text())
+        self.assertEqual((samples, buttons), (53, []))
+
     def test_busy_cursor_never_resolves_before_its_bound_without_click(self):
         target = (925, 100)
         samples = 0
