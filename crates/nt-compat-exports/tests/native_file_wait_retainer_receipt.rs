@@ -14,7 +14,7 @@ fn function<'a>(source: &'a str, signature: &str) -> &'a str {
 #[test]
 fn external_wait_receipt_precedes_entry_binding_and_scheduler_scope() {
     let entry = function(SCHEDULER, "unsafe fn hosted_component_pump_inner(");
-    let narrowed = entry.find("channel.caps.parked_dispatch_yield &= !nested_owner;").unwrap();
+    let narrowed = entry.find("channel.caps.parked_dispatch_yield = nt_component_suspension::may_yield_at_root(").unwrap();
     let guard = entry.find("channel.caps.nested_acknowledged_wait_yield && parent.is_none()").unwrap();
     let receipt = entry.find("trace_external_wait_retainer(&channel, route, ticket)").unwrap();
     let bind = entry.find("channel.caps.entry_file_wait =").unwrap();
