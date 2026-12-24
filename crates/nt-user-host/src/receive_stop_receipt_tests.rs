@@ -160,9 +160,11 @@ fn faults_are_contained_and_lost_wakes_stop() {
     }
     for (stop, class) in [
         (PageInIdentityStop::SelectedWhileOwned, StopClass::Stop),
-        (PageInIdentityStop::ReplyStillEntered, StopClass::Retry),
-        (PageInIdentityStop::RetainedChildRedelivered, StopClass::Contain),
-        (PageInIdentityStop::UnrelatedDeferRefused, StopClass::Retry),
+        // Settling the page-in already reconciled an acknowledged Reply (#727 7g).
+        (PageInIdentityStop::ReplyStillEntered, StopClass::Stop),
+        (PageInIdentityStop::RetainedChildRedelivered, StopClass::Stop),
+        // An untouched Call was rejected instead, so this one was partly returned.
+        (PageInIdentityStop::UnrelatedDeferRefused, StopClass::Stop),
     ] {
         assert_eq!(ReceiveStopReceipt::PageInIdentity(stop).class(), class, "{stop:?}");
     }

@@ -208,7 +208,7 @@ pub enum PageInIdentityStop {
     ReplyStillEntered,
     /// (B1) The retained child delivered again; it has no row to return to.
     RetainedChildRedelivered,
-    /// (B2) An unrelated Call could not be returned to its ingress row.
+    /// (B2) An unrelated Call may be only partly returned to its ingress row.
     UnrelatedDeferRefused,
 }
 
@@ -273,10 +273,13 @@ impl ReceiveStopReceipt {
                 (_, PageHolderDecision::NoProgress) => StopClass::Retry,
             },
             Self::PageInIdentity(stop) => match stop {
-                PageInIdentityStop::SelectedWhileOwned => StopClass::Stop,
-                PageInIdentityStop::RetainedChildRedelivered => StopClass::Contain,
-                PageInIdentityStop::ReplyStillEntered
-                | PageInIdentityStop::UnrelatedDeferRefused => StopClass::Retry,
+                // Settling the page-in already reconciled an acknowledged Reply, a page-in is
+                // retained only over a contradiction in its own row, and an untouched refused
+                // Call is rejected alone (#727 7g). What is left has no safe continuation.
+                PageInIdentityStop::SelectedWhileOwned
+                | PageInIdentityStop::ReplyStillEntered
+                | PageInIdentityStop::RetainedChildRedelivered
+                | PageInIdentityStop::UnrelatedDeferRefused => StopClass::Stop,
             },
             // The root's only wake source is gone; no owner can contain that.
             Self::PageInShot(_) => StopClass::Stop,

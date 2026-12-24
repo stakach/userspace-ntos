@@ -8,6 +8,7 @@
 //! `Break(Turn::Exit)`, the end of a turn a `Break(Turn::Next)`, and the flow macros are
 //! direct calls.
 
+use super::loop_flow::return_current_call;
 use super::loop_receive::receive;
 use super::loop_user_exception::{deliver, page_fault, terminate_for_exception, Delivery};
 use super::*;
@@ -83,9 +84,8 @@ pub(super) unsafe fn admit<'a>(
         })
     {
         if ingress.is_some() {
-            crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
-                local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
-            ).expect("unexecuted unrelated Call retains its exact ingress owner");
+            return_current_call(&mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                b"receive-child-admitted-defer", None)?;
         }
         let received = receive(
             &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || local().reply_main_slot.load(Ordering::Relaxed),
