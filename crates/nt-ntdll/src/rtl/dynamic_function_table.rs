@@ -13,9 +13,9 @@ use core::marker::PhantomPinned;
 use core::mem::{align_of, size_of};
 use core::pin::Pin;
 use core::ptr;
-use core::sync::atomic::{AtomicBool, Ordering};
 
 use super::exception::RuntimeFunction;
+use super::section_lock::{SectionGuard, SectionLock};
 
 const RF_UNSORTED: u32 = 1;
 const RF_CALLBACK: u32 = 2;
@@ -63,34 +63,24 @@ struct RegistryState {
 
 /// Locked intrusive registry. Operations require a pinned reference because the circular list
 /// stores the sentinel's address.
-pub struct DynamicFunctionTables {
-    locked: AtomicBool,
+pub struct DynamicFunctionTables<L> {
+    lock: L,
     state: UnsafeCell<RegistryState>,
     _pin: PhantomPinned,
 }
 
-unsafe impl Sync for DynamicFunctionTables {}
+unsafe impl<L: SectionLock> Sync for DynamicFunctionTables<L> {}
 
-struct RegistryGuard<'a> {
-    tables: &'a DynamicFunctionTables,
-}
-
-impl Drop for RegistryGuard<'_> {
-    fn drop(&mut self) {
-        self.tables.locked.store(false, Ordering::Release);
-    }
-}
-
-impl Default for DynamicFunctionTables {
+impl<L: SectionLock> Default for DynamicFunctionTables<L> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl DynamicFunctionTables {
+impl<L: SectionLock> DynamicFunctionTables<L> {
     pub const fn new() -> Self {
         Self {
-            locked: AtomicBool::new(false),
+            lock: L::NEW,
             state: UnsafeCell::new(RegistryState {
                 head: ListEntry {
                     flink: ptr::null_mut(),
@@ -102,15 +92,8 @@ impl DynamicFunctionTables {
         }
     }
 
-    fn lock(&self) -> RegistryGuard<'_> {
-        while self
-            .locked
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
-            core::hint::spin_loop();
-        }
-        RegistryGuard { tables: self }
+    fn lock(&self) -> SectionGuard<'_, L> {
+        self.lock.guard()
     }
 
     unsafe fn state_and_head(&self) -> (&mut RegistryState, *mut ListEntry) {
@@ -438,7 +421,7 @@ impl DynamicFunctionTables {
     }
 }
 
-impl Drop for DynamicFunctionTables {
+impl<L> Drop for DynamicFunctionTables<L> {
     fn drop(&mut self) {
         // SAFETY: `&mut self` excludes concurrent access. Free each remaining intrusive node.
         unsafe {
@@ -526,24 +509,16 @@ unsafe fn free_node(node: *mut OwnedDynamicFunctionTable) {
     unsafe { dealloc(node.cast::<u8>(), layout) };
 }
 
-/// The process-global registry used by the DLL exports and live unwinder.
-static DYNAMIC_FUNCTION_TABLES: DynamicFunctionTables = DynamicFunctionTables::new();
-
-/// Pin the process-global registry at its static address.
-pub fn dynamic_function_tables() -> Pin<&'static DynamicFunctionTables> {
-    // SAFETY: statics never move.
-    unsafe { Pin::new_unchecked(&DYNAMIC_FUNCTION_TABLES) }
-}
-
 #[cfg(test)]
 mod tests {
     extern crate std;
 
     use super::*;
+    use crate::rtl::section_lock::host::HostLock;
     use alloc::boxed::Box;
     use core::mem::{offset_of, size_of};
 
-    fn registry() -> Pin<Box<DynamicFunctionTables>> {
+    fn registry() -> Pin<Box<DynamicFunctionTables<HostLock>>> {
         Box::pin(DynamicFunctionTables::new())
     }
 
@@ -666,7 +641,7 @@ mod tests {
     }
 
     struct ReentrantCallback {
-        tables: *const DynamicFunctionTables,
+        tables: *const DynamicFunctionTables<HostLock>,
         identifier: *mut RuntimeFunction,
     }
 

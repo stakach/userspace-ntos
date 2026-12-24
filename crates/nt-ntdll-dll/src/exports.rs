@@ -28,6 +28,7 @@ pub(crate) use alloc::vec::Vec;
 use core::ffi::{c_void, VaList};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use crate::process_lock::ProcessLock;
 use nt_ntdll::rtl;
 use nt_ntdll_layout::{ListEntry, Peb, RtlRelativeNameU, RtlpCurDirRef, Teb, UnicodeString};
 
@@ -95,11 +96,10 @@ static RTL_START_POOL_THREAD: AtomicU64 = AtomicU64::new(0);
 static RTL_EXIT_POOL_THREAD: AtomicU64 = AtomicU64::new(0);
 static LDR_LOADER_LOCK_ACQUISITION_COUNT: AtomicU32 = AtomicU32::new(0);
 static LDR_TOP_LEVEL_CALLOUT_TEB: AtomicU64 = AtomicU64::new(0);
-static ETW_PROVIDER_LOCK: AtomicU32 = AtomicU32::new(0);
 static ETW_ACTIVITY_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 const ETW_PROVIDER_CAP: usize = 64;
-static mut ETW_PROVIDER_REGISTRY: nt_ntdll::etw::ProviderRegistry<ETW_PROVIDER_CAP> =
-    nt_ntdll::etw::ProviderRegistry::new();
+static ETW_PROVIDERS: ProcessLock<nt_ntdll::etw::ProviderRegistry<ETW_PROVIDER_CAP>> =
+    ProcessLock::new(nt_ntdll::etw::ProviderRegistry::new());
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) fn rtl_start_pool_thread_hook() -> u64 {
@@ -2162,16 +2162,9 @@ pub unsafe extern "system" fn rtl_leave_critical_section(cs: *mut c_void) -> NtS
     STATUS_SUCCESS
 }
 
-const SRW_OWNED: usize = 0x1;
-const SRW_CONTENDED: usize = 0x2;
-const SRW_SHARED: usize = 0x4;
-const SRW_SHARED_SHIFT: usize = 4;
-const RTL_CONDITION_VARIABLE_LOCKMODE_SHARED: u32 = 0x1;
 const RTL_RUN_ONCE_CHECK_ONLY: u32 = 0x1;
 const RTL_RUN_ONCE_ASYNC: u32 = 0x2;
 const RTL_RUN_ONCE_INIT_FAILED: u32 = 0x4;
-const STATUS_TIMEOUT: NtStatus = 0x0000_0102;
-const STATUS_RESOURCE_NOT_OWNED: NtStatus = 0xC000_0264;
 
 #[inline]
 unsafe fn atomic_word(ptr: *mut c_void) -> Option<&'static AtomicUsize> {
@@ -2180,332 +2173,6 @@ unsafe fn atomic_word(ptr: *mut c_void) -> Option<&'static AtomicUsize> {
     } else {
         Some(unsafe { &*(ptr as *const AtomicUsize) })
     }
-}
-
-#[inline]
-fn spin_pause(iteration: usize) {
-    if iteration & 0xff == 0xff {
-        core::sync::atomic::compiler_fence(Ordering::SeqCst);
-    }
-    core::hint::spin_loop();
-}
-
-#[inline]
-fn srw_shared_count(value: usize) -> usize {
-    value >> SRW_SHARED_SHIFT
-}
-
-unsafe fn srw_mark_contended(srw_lock: *mut c_void) {
-    if let Some(word) = unsafe { atomic_word(srw_lock) } {
-        word.fetch_or(SRW_CONTENDED, Ordering::AcqRel);
-    }
-}
-
-unsafe fn srw_wait_for_release(srw_lock: *mut c_void) {
-    let status = unsafe { nt_wait_for_keyed_event_raw(srw_lock, core::ptr::null()) };
-    if !nt_success(status) {
-        unsafe { rtl_raise_status(status) };
-        return;
-    }
-}
-
-unsafe fn srw_wake_contended_waiters(srw_lock: *mut c_void) {
-    let timeout: i64 = 0;
-    loop {
-        let status = unsafe { nt_release_keyed_event_raw(srw_lock, &timeout) };
-        if status == STATUS_SUCCESS {
-            continue;
-        }
-        if status == STATUS_TIMEOUT {
-            break;
-        }
-        unsafe { rtl_raise_status(status) };
-        return;
-    }
-
-    // Pair with a waiter that set SRW_CONTENDED and is about to enter NtWaitForKeyedEvent.
-    let status = unsafe { nt_release_keyed_event_raw(srw_lock, core::ptr::null()) };
-    if !nt_success(status) {
-        unsafe { rtl_raise_status(status) };
-        return;
-    }
-}
-
-/// `RtlInitializeSRWLock(PRTL_SRWLOCK)`.
-///
-/// # Safety
-/// `srw_lock` is a valid writable pointer-width `RTL_SRWLOCK`.
-#[export_name = "RtlInitializeSRWLock"]
-pub unsafe extern "system" fn rtl_initialize_srw_lock(srw_lock: *mut c_void) {
-    if let Some(word) = unsafe { atomic_word(srw_lock) } {
-        word.store(0, Ordering::Release);
-    }
-}
-
-/// `RtlTryAcquireSRWLockExclusive(PRTL_SRWLOCK) -> BOOLEAN`.
-///
-/// # Safety
-/// `srw_lock` is a valid `RTL_SRWLOCK`.
-#[export_name = "RtlTryAcquireSRWLockExclusive"]
-pub unsafe extern "system" fn rtl_try_acquire_srw_lock_exclusive(srw_lock: *mut c_void) -> u8 {
-    let Some(word) = (unsafe { atomic_word(srw_lock) }) else {
-        return 0;
-    };
-    let mut current = word.load(Ordering::Acquire);
-    loop {
-        if current != 0 && current != SRW_CONTENDED {
-            return 0;
-        }
-        match word.compare_exchange_weak(current, SRW_OWNED, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => return 1,
-            Err(actual) => current = actual,
-        }
-    }
-}
-
-/// `RtlTryAcquireSRWLockShared(PRTL_SRWLOCK) -> BOOLEAN`.
-///
-/// # Safety
-/// `srw_lock` is a valid `RTL_SRWLOCK`.
-#[export_name = "RtlTryAcquireSRWLockShared"]
-pub unsafe extern "system" fn rtl_try_acquire_srw_lock_shared(srw_lock: *mut c_void) -> u8 {
-    let Some(word) = (unsafe { atomic_word(srw_lock) }) else {
-        return 0;
-    };
-    let mut current = word.load(Ordering::Acquire);
-    loop {
-        let owned = current & SRW_OWNED != 0;
-        let shared = current & SRW_SHARED != 0;
-        if owned && !shared {
-            return 0;
-        }
-        if owned && current & SRW_CONTENDED != 0 {
-            return 0;
-        }
-        let next_count = if shared { srw_shared_count(current) } else { 0 }.wrapping_add(1);
-        let next = (next_count << SRW_SHARED_SHIFT) | SRW_OWNED | SRW_SHARED;
-        match word.compare_exchange_weak(current, next, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => return 1,
-            Err(actual) => current = actual,
-        }
-    }
-}
-
-/// `RtlAcquireSRWLockExclusive(PRTL_SRWLOCK)`.
-///
-/// # Safety
-/// `srw_lock` is a valid `RTL_SRWLOCK`.
-#[export_name = "RtlAcquireSRWLockExclusive"]
-pub unsafe extern "system" fn rtl_acquire_srw_lock_exclusive(srw_lock: *mut c_void) {
-    if srw_lock.is_null() {
-        return;
-    }
-    while unsafe { rtl_try_acquire_srw_lock_exclusive(srw_lock) } == 0 {
-        unsafe { srw_mark_contended(srw_lock) };
-        if unsafe { rtl_try_acquire_srw_lock_exclusive(srw_lock) } != 0 {
-            return;
-        }
-        unsafe { srw_wait_for_release(srw_lock) };
-    }
-}
-
-/// `RtlAcquireSRWLockShared(PRTL_SRWLOCK)`.
-///
-/// # Safety
-/// `srw_lock` is a valid `RTL_SRWLOCK`.
-#[export_name = "RtlAcquireSRWLockShared"]
-pub unsafe extern "system" fn rtl_acquire_srw_lock_shared(srw_lock: *mut c_void) {
-    if srw_lock.is_null() {
-        return;
-    }
-    while unsafe { rtl_try_acquire_srw_lock_shared(srw_lock) } == 0 {
-        unsafe { srw_mark_contended(srw_lock) };
-        if unsafe { rtl_try_acquire_srw_lock_shared(srw_lock) } != 0 {
-            return;
-        }
-        unsafe { srw_wait_for_release(srw_lock) };
-    }
-}
-
-/// `RtlReleaseSRWLockExclusive(PRTL_SRWLOCK)`.
-///
-/// # Safety
-/// `srw_lock` is a valid `RTL_SRWLOCK` held exclusively by the caller.
-#[export_name = "RtlReleaseSRWLockExclusive"]
-pub unsafe extern "system" fn rtl_release_srw_lock_exclusive(srw_lock: *mut c_void) {
-    let Some(word) = (unsafe { atomic_word(srw_lock) }) else {
-        return;
-    };
-    let mut current = word.load(Ordering::Acquire);
-    loop {
-        if current & SRW_OWNED == 0 || current & SRW_SHARED != 0 {
-            unsafe { rtl_raise_status(STATUS_RESOURCE_NOT_OWNED) };
-            return;
-        }
-        let contended = current & SRW_CONTENDED != 0;
-        match word.compare_exchange_weak(current, 0, Ordering::Release, Ordering::Relaxed) {
-            Ok(_) => {
-                if contended {
-                    unsafe { srw_wake_contended_waiters(srw_lock) };
-                }
-                return;
-            }
-            Err(actual) => current = actual,
-        }
-    }
-}
-
-/// `RtlReleaseSRWLockShared(PRTL_SRWLOCK)`.
-///
-/// # Safety
-/// `srw_lock` is a valid `RTL_SRWLOCK` held shared by the caller.
-#[export_name = "RtlReleaseSRWLockShared"]
-pub unsafe extern "system" fn rtl_release_srw_lock_shared(srw_lock: *mut c_void) {
-    let Some(word) = (unsafe { atomic_word(srw_lock) }) else {
-        return;
-    };
-    let mut current = word.load(Ordering::Acquire);
-    loop {
-        if current & SRW_SHARED == 0 || srw_shared_count(current) == 0 {
-            unsafe { rtl_raise_status(STATUS_RESOURCE_NOT_OWNED) };
-            return;
-        }
-        let contended = current & SRW_CONTENDED != 0;
-        let next_count = srw_shared_count(current) - 1;
-        let next = if next_count == 0 {
-            0
-        } else {
-            (next_count << SRW_SHARED_SHIFT) | SRW_OWNED | SRW_SHARED | (current & SRW_CONTENDED)
-        };
-        match word.compare_exchange_weak(current, next, Ordering::Release, Ordering::Relaxed) {
-            Ok(_) => {
-                if contended && next_count == 0 {
-                    unsafe { srw_wake_contended_waiters(srw_lock) };
-                }
-                return;
-            }
-            Err(actual) => current = actual,
-        }
-    }
-}
-
-/// `RtlInitializeConditionVariable(PRTL_CONDITION_VARIABLE)`.
-///
-/// # Safety
-/// `condition_variable` is a valid writable pointer-width `RTL_CONDITION_VARIABLE`.
-#[export_name = "RtlInitializeConditionVariable"]
-pub unsafe extern "system" fn rtl_initialize_condition_variable(condition_variable: *mut c_void) {
-    if let Some(word) = unsafe { atomic_word(condition_variable) } {
-        word.store(0, Ordering::Release);
-    }
-}
-
-const COND_VAR_LOCKED_FLAG: usize = 0x2;
-const COND_VAR_FLAGS_MASK: usize = 0x3;
-const COND_VAR_ADDRESS_MASK: usize = !COND_VAR_FLAGS_MASK;
-
-#[repr(C)]
-struct CondVarWaitEntry {
-    flink: *mut CondVarWaitEntry,
-    blink: *mut CondVarWaitEntry,
-    wait_key: *mut c_void,
-    list_removal_handled: u8,
-}
-
-#[inline]
-unsafe fn condvar_wait_key(entry: *mut CondVarWaitEntry) -> *mut c_void {
-    unsafe { core::ptr::addr_of_mut!((*entry).wait_key) as *mut c_void }
-}
-
-#[inline]
-unsafe fn condvar_remove_entry(entry: *mut CondVarWaitEntry) {
-    unsafe {
-        let flink = (*entry).flink;
-        let blink = (*entry).blink;
-        (*flink).blink = blink;
-        (*blink).flink = flink;
-    }
-}
-
-unsafe fn condvar_lock(
-    condition_variable: *mut c_void,
-    insert_entry: *mut CondVarWaitEntry,
-    abort_if_locked: *const u8,
-) -> *mut CondVarWaitEntry {
-    let Some(word) = (unsafe { atomic_word(condition_variable) }) else {
-        return core::ptr::null_mut();
-    };
-    let mut old = word.load(Ordering::Acquire);
-    loop {
-        if old & COND_VAR_LOCKED_FLAG != 0 {
-            spin_pause(old);
-            if !abort_if_locked.is_null()
-                && unsafe { core::ptr::read_volatile(abort_if_locked) } != 0
-            {
-                return core::ptr::null_mut();
-            }
-            old = word.load(Ordering::Acquire);
-            continue;
-        }
-
-        let old_head = (old & COND_VAR_ADDRESS_MASK) as *mut CondVarWaitEntry;
-        let mut new_value = if insert_entry.is_null() {
-            if old_head.is_null() {
-                return core::ptr::null_mut();
-            }
-            old
-        } else {
-            (old & COND_VAR_FLAGS_MASK) | insert_entry as usize
-        };
-        new_value |= COND_VAR_LOCKED_FLAG;
-
-        match word.compare_exchange(old, new_value, Ordering::Acquire, Ordering::Relaxed) {
-            Ok(_) => {
-                if insert_entry.is_null() {
-                    return old_head;
-                }
-                unsafe {
-                    if old_head.is_null() {
-                        (*insert_entry).flink = insert_entry;
-                        (*insert_entry).blink = insert_entry;
-                    } else {
-                        let tail = (*old_head).blink;
-                        (*insert_entry).flink = old_head;
-                        (*insert_entry).blink = tail;
-                        (*tail).flink = insert_entry;
-                        (*old_head).blink = insert_entry;
-                    }
-                }
-                return insert_entry;
-            }
-            Err(actual) => old = actual,
-        }
-    }
-}
-
-unsafe fn condvar_unlock(condition_variable: *mut c_void, remove_entry: *mut CondVarWaitEntry) {
-    let Some(word) = (unsafe { atomic_word(condition_variable) }) else {
-        return;
-    };
-    let old = word.load(Ordering::Acquire);
-    let mut new_head = (old & COND_VAR_ADDRESS_MASK) as *mut CondVarWaitEntry;
-    if !remove_entry.is_null() {
-        unsafe {
-            if remove_entry == new_head {
-                if (*new_head).flink == new_head {
-                    new_head = core::ptr::null_mut();
-                } else {
-                    new_head = (*new_head).flink;
-                    condvar_remove_entry(remove_entry);
-                }
-            } else {
-                condvar_remove_entry(remove_entry);
-            }
-            core::ptr::write_volatile(&mut (*remove_entry).list_removal_handled, 1);
-        }
-    }
-    let new_value = (old & (COND_VAR_FLAGS_MASK & !COND_VAR_LOCKED_FLAG)) | new_head as usize;
-    word.store(new_value, Ordering::Release);
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2540,174 +2207,6 @@ unsafe fn nt_wait_for_keyed_event_raw(_key: *mut c_void, _timeout: *const i64) -
 #[cfg(not(target_arch = "x86_64"))]
 unsafe fn nt_release_keyed_event_raw(_key: *mut c_void, _timeout: *const i64) -> NtStatus {
     STATUS_NOT_IMPLEMENTED
-}
-
-unsafe fn condvar_wake(condition_variable: *mut c_void, release_all: bool) {
-    let head =
-        unsafe { condvar_lock(condition_variable, core::ptr::null_mut(), core::ptr::null()) };
-    if head.is_null() {
-        return;
-    }
-
-    let timeout: i64 = 0;
-    let mut remove_on_unlock = core::ptr::null_mut();
-    let mut entry = unsafe { (*head).blink };
-    while !entry.is_null() {
-        let next = if entry == head {
-            core::ptr::null_mut()
-        } else {
-            unsafe { (*entry).blink }
-        };
-        let status = unsafe { nt_release_keyed_event_raw(condvar_wait_key(entry), &timeout) };
-        if status == STATUS_SUCCESS {
-            if entry == head {
-                remove_on_unlock = head;
-            } else {
-                unsafe {
-                    condvar_remove_entry(entry);
-                    core::ptr::write_volatile(&mut (*entry).list_removal_handled, 1);
-                }
-            }
-            if !release_all {
-                break;
-            }
-        }
-        entry = next;
-    }
-
-    unsafe { condvar_unlock(condition_variable, remove_on_unlock) };
-}
-
-unsafe fn condvar_sleep(
-    condition_variable: *mut c_void,
-    critical_section: *mut c_void,
-    srw_lock: *mut c_void,
-    srw_flags: u32,
-    timeout: *const i64,
-) -> NtStatus {
-    let mut entry = CondVarWaitEntry {
-        flink: core::ptr::null_mut(),
-        blink: core::ptr::null_mut(),
-        wait_key: core::ptr::null_mut(),
-        list_removal_handled: 0,
-    };
-
-    unsafe {
-        condvar_lock(condition_variable, &mut entry, core::ptr::null());
-        condvar_unlock(condition_variable, core::ptr::null_mut());
-
-        if critical_section.is_null() {
-            if srw_flags & RTL_CONDITION_VARIABLE_LOCKMODE_SHARED == 0 {
-                rtl_release_srw_lock_exclusive(srw_lock);
-            } else {
-                rtl_release_srw_lock_shared(srw_lock);
-            }
-        } else {
-            let _ = rtl_leave_critical_section(critical_section);
-        }
-    }
-
-    let status = unsafe { nt_wait_for_keyed_event_raw(condvar_wait_key(&mut entry), timeout) };
-
-    unsafe {
-        if core::ptr::read_volatile(&entry.list_removal_handled) == 0 {
-            let abort_flag = &entry.list_removal_handled as *const u8;
-            if !condvar_lock(condition_variable, core::ptr::null_mut(), abort_flag).is_null() {
-                let remove = if entry.list_removal_handled == 0 {
-                    &mut entry as *mut CondVarWaitEntry
-                } else {
-                    core::ptr::null_mut()
-                };
-                condvar_unlock(condition_variable, remove);
-            }
-        }
-
-        if critical_section.is_null() {
-            if srw_flags & RTL_CONDITION_VARIABLE_LOCKMODE_SHARED == 0 {
-                rtl_acquire_srw_lock_exclusive(srw_lock);
-            } else {
-                rtl_acquire_srw_lock_shared(srw_lock);
-            }
-        } else {
-            let _ = rtl_enter_critical_section(critical_section);
-        }
-    }
-
-    status
-}
-
-/// `RtlWakeConditionVariable(PRTL_CONDITION_VARIABLE)`.
-///
-/// # Safety
-/// `condition_variable` is a valid `RTL_CONDITION_VARIABLE`.
-#[export_name = "RtlWakeConditionVariable"]
-pub unsafe extern "system" fn rtl_wake_condition_variable(condition_variable: *mut c_void) {
-    if !condition_variable.is_null() {
-        unsafe { condvar_wake(condition_variable, false) };
-    }
-}
-
-/// `RtlWakeAllConditionVariable(PRTL_CONDITION_VARIABLE)`.
-///
-/// # Safety
-/// `condition_variable` is a valid `RTL_CONDITION_VARIABLE`.
-#[export_name = "RtlWakeAllConditionVariable"]
-pub unsafe extern "system" fn rtl_wake_all_condition_variable(condition_variable: *mut c_void) {
-    if !condition_variable.is_null() {
-        unsafe { condvar_wake(condition_variable, true) };
-    }
-}
-
-/// `RtlSleepConditionVariableCS(PRTL_CONDITION_VARIABLE, PRTL_CRITICAL_SECTION, PLARGE_INTEGER)`.
-///
-/// # Safety
-/// Standard ntdll contract.
-#[export_name = "RtlSleepConditionVariableCS"]
-pub unsafe extern "system" fn rtl_sleep_condition_variable_cs(
-    condition_variable: *mut c_void,
-    critical_section: *mut c_void,
-    timeout: *const i64,
-) -> NtStatus {
-    if condition_variable.is_null() || critical_section.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    unsafe {
-        condvar_sleep(
-            condition_variable,
-            critical_section,
-            core::ptr::null_mut(),
-            0,
-            timeout,
-        )
-    }
-}
-
-/// `RtlSleepConditionVariableSRW(PRTL_CONDITION_VARIABLE, PRTL_SRWLOCK, PLARGE_INTEGER, ULONG)`.
-///
-/// # Safety
-/// Standard ntdll contract.
-#[export_name = "RtlSleepConditionVariableSRW"]
-pub unsafe extern "system" fn rtl_sleep_condition_variable_srw(
-    condition_variable: *mut c_void,
-    srw_lock: *mut c_void,
-    timeout: *const i64,
-    flags: u32,
-) -> NtStatus {
-    if condition_variable.is_null() || srw_lock.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-    if flags & !RTL_CONDITION_VARIABLE_LOCKMODE_SHARED != 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    unsafe {
-        condvar_sleep(
-            condition_variable,
-            core::ptr::null_mut(),
-            srw_lock,
-            flags,
-            timeout,
-        )
-    }
 }
 
 /// `RtlRunOnceInitialize(PRTL_RUN_ONCE)`.
@@ -23035,7 +22534,7 @@ pub unsafe extern "system" fn rtl_add_vectored_exception_handler(
     } else {
         Some(unsafe { core::mem::transmute(handler) })
     };
-    nt_ntdll::rtl::vectored_handler::vectored_handlers().add(
+    crate::process_lock::vectored_handlers().add(
         nt_ntdll::rtl::vectored_handler::HandlerList::Exception,
         first,
         handler,
@@ -23049,7 +22548,7 @@ pub unsafe extern "system" fn rtl_add_vectored_exception_handler(
 /// `handle` from `RtlAddVectoredExceptionHandler`.
 #[export_name = "RtlRemoveVectoredExceptionHandler"]
 pub unsafe extern "system" fn rtl_remove_vectored_exception_handler(handle: *mut c_void) -> u32 {
-    nt_ntdll::rtl::vectored_handler::vectored_handlers().remove(
+    crate::process_lock::vectored_handlers().remove(
         nt_ntdll::rtl::vectored_handler::HandlerList::Exception,
         handle,
     )
@@ -23069,7 +22568,7 @@ pub unsafe extern "system" fn rtl_add_vectored_continue_handler(
     } else {
         Some(unsafe { core::mem::transmute(handler) })
     };
-    nt_ntdll::rtl::vectored_handler::vectored_handlers().add(
+    crate::process_lock::vectored_handlers().add(
         nt_ntdll::rtl::vectored_handler::HandlerList::Continue,
         first,
         handler,
@@ -23083,7 +22582,7 @@ pub unsafe extern "system" fn rtl_add_vectored_continue_handler(
 /// `handle` a registration cookie.
 #[export_name = "RtlRemoveVectoredContinueHandler"]
 pub unsafe extern "system" fn rtl_remove_vectored_continue_handler(handle: *mut c_void) -> u32 {
-    nt_ntdll::rtl::vectored_handler::vectored_handlers().remove(
+    crate::process_lock::vectored_handlers().remove(
         nt_ntdll::rtl::vectored_handler::HandlerList::Continue,
         handle,
     )
@@ -23101,7 +22600,7 @@ pub unsafe extern "system" fn rtl_add_function_table(
     base_address: u64,
 ) -> u8 {
     unsafe {
-        nt_ntdll::rtl::dynamic_function_table::dynamic_function_tables().add(
+        crate::process_lock::dynamic_function_tables().add(
             function_table.cast(),
             entry_count,
             base_address,
@@ -23115,7 +22614,7 @@ pub unsafe extern "system" fn rtl_add_function_table(
 /// `function_table` from `RtlAddFunctionTable`.
 #[export_name = "RtlDeleteFunctionTable"]
 pub unsafe extern "system" fn rtl_delete_function_table(function_table: *mut c_void) -> u8 {
-    nt_ntdll::rtl::dynamic_function_table::dynamic_function_tables().delete(function_table.cast())
+    crate::process_lock::dynamic_function_tables().delete(function_table.cast())
         as u8
 }
 
@@ -23139,7 +22638,7 @@ pub unsafe extern "system" fn rtl_install_function_table_callback(
         Some(unsafe { core::mem::transmute(callback) })
     };
     unsafe {
-        nt_ntdll::rtl::dynamic_function_table::dynamic_function_tables().install_callback(
+        crate::process_lock::dynamic_function_tables().install_callback(
             table_identifier,
             base_address,
             length,
@@ -23154,7 +22653,7 @@ pub unsafe extern "system" fn rtl_install_function_table_callback(
 /// list sentinel.
 #[export_name = "RtlGetFunctionTableListHead"]
 pub extern "system" fn rtl_get_function_table_list_head() -> *mut c_void {
-    nt_ntdll::rtl::dynamic_function_table::dynamic_function_tables()
+    crate::process_lock::dynamic_function_tables()
         .list_head()
         .cast()
 }
@@ -24417,27 +23916,8 @@ pub unsafe extern "system" fn rtl_query_tag_heap(
 // their compatibility stubs. All return Win32 error codes (ULONG, 0 = success), not NTSTATUS.
 // =================================================================================================
 
-struct EtwProviderGuard;
-
-impl Drop for EtwProviderGuard {
-    fn drop(&mut self) {
-        ETW_PROVIDER_LOCK.store(0, Ordering::Release);
-    }
-}
-
-fn etw_provider_guard() -> EtwProviderGuard {
-    while ETW_PROVIDER_LOCK
-        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    EtwProviderGuard
-}
-
 pub(crate) fn etw_provider_registered(handle: u64) -> bool {
-    let _guard = etw_provider_guard();
-    unsafe { (&*core::ptr::addr_of!(ETW_PROVIDER_REGISTRY)).contains(handle) }
+    ETW_PROVIDERS.lock().contains(handle)
 }
 
 fn etw_validate_write(
@@ -24524,12 +24004,7 @@ pub unsafe extern "system" fn etw_event_register(
         return nt_ntdll::etw::ERROR_INVALID_PARAMETER;
     }
     let provider = unsafe { core::ptr::read_unaligned(provider_id) };
-    let _guard = etw_provider_guard();
-    match unsafe { &mut *core::ptr::addr_of_mut!(ETW_PROVIDER_REGISTRY) }.register(
-        provider,
-        enable_callback as usize,
-        callback_context as usize,
-    ) {
+    match etw_register_provider(provider, enable_callback as usize, callback_context as usize) {
         Ok(handle) => {
             unsafe { core::ptr::write_unaligned(registration_handle, handle) };
             nt_ntdll::etw::ERROR_SUCCESS
@@ -24542,8 +24017,7 @@ pub unsafe extern "system" fn etw_event_register(
 /// `registration_handle` was returned by `EtwEventRegister`.
 #[export_name = "EtwEventUnregister"]
 pub unsafe extern "system" fn etw_event_unregister(registration_handle: u64) -> u32 {
-    let _guard = etw_provider_guard();
-    unsafe { &mut *core::ptr::addr_of_mut!(ETW_PROVIDER_REGISTRY) }.unregister(registration_handle)
+    etw_unregister_provider(registration_handle)
 }
 
 #[export_name = "EtwEventEnabled"]
@@ -29919,18 +29393,6 @@ pub unsafe extern "C" fn export_anchor() {
         rtl_initialize_critical_section as *const () as usize,
         rtl_enter_critical_section as *const () as usize,
         rtl_leave_critical_section as *const () as usize,
-        rtl_initialize_srw_lock as *const () as usize,
-        rtl_acquire_srw_lock_exclusive as *const () as usize,
-        rtl_acquire_srw_lock_shared as *const () as usize,
-        rtl_release_srw_lock_exclusive as *const () as usize,
-        rtl_release_srw_lock_shared as *const () as usize,
-        rtl_try_acquire_srw_lock_exclusive as *const () as usize,
-        rtl_try_acquire_srw_lock_shared as *const () as usize,
-        rtl_initialize_condition_variable as *const () as usize,
-        rtl_wake_condition_variable as *const () as usize,
-        rtl_wake_all_condition_variable as *const () as usize,
-        rtl_sleep_condition_variable_cs as *const () as usize,
-        rtl_sleep_condition_variable_srw as *const () as usize,
         rtl_run_once_initialize as *const () as usize,
         rtl_run_once_begin_initialize as *const () as usize,
         rtl_run_once_complete as *const () as usize,
@@ -31207,12 +30669,10 @@ pub(crate) fn etw_register_provider(
     callback: usize,
     context: usize,
 ) -> Result<u64, u32> {
-    let _guard = etw_provider_guard();
-    unsafe { &mut *core::ptr::addr_of_mut!(ETW_PROVIDER_REGISTRY) }.register(provider, callback, context)
+    ETW_PROVIDERS.lock().register(provider, callback, context)
 }
 
 /// Remove a provider registration.
 pub(crate) fn etw_unregister_provider(handle: u64) -> u32 {
-    let _guard = etw_provider_guard();
-    unsafe { &mut *core::ptr::addr_of_mut!(ETW_PROVIDER_REGISTRY) }.unregister(handle)
+    ETW_PROVIDERS.lock().unregister(handle)
 }

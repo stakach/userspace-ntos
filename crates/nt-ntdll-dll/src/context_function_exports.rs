@@ -4,7 +4,7 @@
 
 use core::{ffi::c_void, ptr};
 
-use nt_ntdll::rtl::dynamic_function_table::dynamic_function_tables;
+use crate::process_lock::dynamic_function_tables;
 
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_INVALID_PARAMETER: u32 = 0xc000_000d;

@@ -3,21 +3,9 @@
 extern crate std;
 
 use super::*;
+use crate::rtl::wait_address::host::HostWaits;
 use core::sync::atomic::{AtomicU32, Ordering};
 use std::{thread, time::Duration, vec::Vec};
-
-/// Blocks by yielding; every wake is spurious-safe by contract.
-struct Yield;
-
-impl AddressWait for Yield {
-    fn wait(&self, address: &AtomicI32, expected: i32) {
-        while address.load(Ordering::SeqCst) == expected {
-            thread::yield_now();
-        }
-    }
-
-    fn wake_all(&self, _address: *const AtomicI32) {}
-}
 
 fn barrier(threads: i32) -> Barrier {
     let mut storage = core::mem::MaybeUninit::<Barrier>::uninit();
@@ -30,12 +18,12 @@ fn barrier(threads: i32) -> Barrier {
 
 fn enter(barrier: &Barrier, flags: u32) -> bool {
     // SAFETY: the barrier outlives the call.
-    unsafe { super::enter(barrier, flags, &Yield) }
+    unsafe { super::enter(barrier, flags, &HostWaits) }
 }
 
 fn delete(barrier: &Barrier) {
     // SAFETY: the barrier outlives the call.
-    unsafe { super::delete(barrier, &Yield) }
+    unsafe { super::delete(barrier, &HostWaits) }
 }
 
 #[test]
@@ -50,8 +38,8 @@ fn null_and_single_thread_barriers() {
     // SAFETY: a null barrier is part of the contract.
     unsafe {
         assert_eq!(init(null, 1, -1), STATUS_INVALID_PARAMETER);
-        assert!(!super::enter(null, 0, &Yield));
-        super::delete(null, &Yield);
+        assert!(!super::enter(null, 0, &HostWaits));
+        super::delete(null, &HostWaits);
     }
     let one = barrier(1);
     for _ in 0..3 {

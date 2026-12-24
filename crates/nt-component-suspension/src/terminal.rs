@@ -171,7 +171,14 @@ impl<C, R, T> ComponentSuspensionLanes<C, R, T> {
     /// Fresh component publication must wait until a returned pump's Reply and shared page
     /// have moved to their next durable owner. Internal parent restoration may still proceed.
     pub fn fresh_dispatch_busy(&self) -> bool {
-        self.execution_busy() || self.returning_pump_is_unsettled()
+        self.running.is_some() || self.fresh_dispatch_fenced_after_park()
+    }
+
+    /// The part of that fence which parking the running lane does not lift: an entered terminal
+    /// mechanism, or a returned pump that still owns the shared page. A nested child runs only
+    /// after its parent parks, so this decides whether it can publish (#628).
+    pub fn fresh_dispatch_fenced_after_park(&self) -> bool {
+        self.terminal_execution_busy() || self.returning_pump_is_unsettled()
     }
 
     /// A physical lane can park before its returned pump, Reply and shared publication have

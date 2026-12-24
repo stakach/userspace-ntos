@@ -1255,6 +1255,48 @@ class VisualProofTests(unittest.TestCase):
                     self.assertFalse(prove_same_start_search_surface(
                         before, before_sha, candidate).passed)
 
+    def test_left_edge_cursor_mask_accepts_the_arrow_leaving(self):
+        # #1003, KVM 51587036233 boot 1: the arrow covered (2,650) in the first of two
+        # frames and had moved away in the second. Saved arrivals, replayed backwards.
+        fixtures = Path(__file__).parent / "fixtures"
+
+        def replay(name, directory, change=None):
+            """Prove the saved arrow frame against the arrow-free frame that follows it."""
+            covered, clear = (gzip.decompress((fixtures / name / f"{part}.ppm.gz").read_bytes())
+                              for part in ("neutral", "start"))
+            if change is not None:
+                (x, y), color = change
+                header = clear.split(b"\n", 3)
+                pixels = bytearray(header[3])
+                offset = (y * 1024 + x) * 3
+                self.assertNotEqual(bytes(pixels[offset:offset + 3]), bytes(color))
+                pixels[offset:offset + 3] = bytes(color)
+                clear = b"\n".join(header[:3]) + b"\n" + pixels
+            before, after = Path(directory) / "covered.ppm", Path(directory) / "clear.ppm"
+            before.write_bytes(covered)
+            after.write_bytes(clear)
+            return prove_same_start_search_surface(
+                before, hashlib.sha256(covered).hexdigest(), after)
+
+        left_edge = "start_search_left_edge_cursor_51070244903"
+        with tempfile.TemporaryDirectory() as directory:
+            proof = replay(left_edge, directory)
+            self.assertTrue(proof.passed, proof.error)
+            self.assertEqual(proof.search_rect, (12, 694, 239, 724))
+            proof = replay("start_search_caret_blink_51542400726", directory)
+            self.assertTrue(proof.passed, proof.error)
+            # Backwards, this pair loses painted placeholder text: a real change.
+            self.assertFalse(replay(
+                "start_search_placeholder_completion_51525095279", directory).passed)
+            for label, change in (
+                ("other-anchor", ((263, 690), (0, 0, 0))),
+                ("unrelated-menu-paint", ((45, 500), (218, 0, 0))),
+                ("edit-changed", ((180, 710), (218, 0, 0))),
+                ("click-covered", ((95, 706), (218, 0, 0))),
+            ):
+                with self.subTest(label=label):
+                    self.assertFalse(replay(left_edge, directory, change).passed)
+
     def test_left_edge_cursor_mask_accepts_completed_placeholder_ink(self):
         # KVM 51525095279 boot 1: the neutral arrow covers (2,650) while the edit
         # finishes painting "Search programs an" -> "Search programs and files".

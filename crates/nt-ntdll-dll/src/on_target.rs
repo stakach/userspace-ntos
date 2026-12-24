@@ -48,9 +48,10 @@ pub use csr_connect::csr_client_connect_to_server;
 use core::{
     ffi::c_void,
     marker::PhantomData,
-    sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
+use crate::process_lock::{ProcessLock, ProcessLockGuard};
 use nt_ntdll::heap::{Backing, Heap};
 #[cfg(target_arch = "x86_64")]
 use nt_ntdll::loader::snap_timing::{DependencyPhase, SnapPhase, SnapTiming};
@@ -5937,54 +5938,11 @@ const RTL_ASYNC_LIVE: u8 = 1;
 const RTL_ASYNC_RETIRED: u8 = 2;
 const RTL_ASYNC_RESERVED: u8 = 3;
 
-#[repr(C, align(8))]
-struct RtlAsyncCriticalSection {
-    debug_info: u64,
-    lock_count: AtomicI32,
-    recursion_count: i32,
-    owning_thread: AtomicU64,
-    lock_semaphore: AtomicU64,
-    spin_count: usize,
-}
+/// Guards the timer queues, their handles and the registered waits.
+static RTL_ASYNC_LOCK: ProcessLock<()> = ProcessLock::new(());
 
-impl RtlAsyncCriticalSection {
-    const fn new() -> Self {
-        Self {
-            debug_info: u64::MAX,
-            lock_count: AtomicI32::new(-1),
-            recursion_count: 0,
-            owning_thread: AtomicU64::new(0),
-            lock_semaphore: AtomicU64::new(0),
-            spin_count: 0,
-        }
-    }
-}
-
-static mut RTL_ASYNC_LOCK: RtlAsyncCriticalSection = RtlAsyncCriticalSection::new();
-
-struct RtlAsyncGuard;
-
-impl Drop for RtlAsyncGuard {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = crate::exports::rtl_leave_critical_section(
-                core::ptr::addr_of_mut!(RTL_ASYNC_LOCK).cast(),
-            );
-        }
-    }
-}
-
-unsafe fn rtl_async_lock() -> RtlAsyncGuard {
-    let status = unsafe {
-        crate::exports::rtl_enter_critical_section(core::ptr::addr_of_mut!(RTL_ASYNC_LOCK).cast())
-    };
-    if (status as i32) < 0 {
-        unsafe { crate::exports::rtl_raise_status(status) };
-        loop {
-            core::hint::spin_loop();
-        }
-    }
-    RtlAsyncGuard
+fn rtl_async_lock() -> ProcessLockGuard<'static, ()> {
+    RTL_ASYNC_LOCK.lock()
 }
 
 struct RtlTimerQueueSlot {
@@ -6169,10 +6127,22 @@ static RTL_SCHEDULER_WORKER_TID: AtomicU64 = AtomicU64::new(0);
 static RTL_COMPLETION_WORKER_TIDS: [AtomicU64; nt_rtl_work_item::MAX_COMPLETION_WORKERS] =
     [const { AtomicU64::new(0) }; nt_rtl_work_item::MAX_COMPLETION_WORKERS];
 static RTL_SCHEDULER_WORKER_STATE: AtomicU32 = AtomicU32::new(WORKER_STOPPED);
-static WORK_POOL_COUNTER_LOCK: AtomicBool = AtomicBool::new(false);
-static mut WORK_POOL_COUNTERS: nt_rtl_work_item::PoolCounters =
-    nt_rtl_work_item::PoolCounters::new();
-static mut WORK_POOL_FLEET: nt_rtl_work_item::WorkerFleet = nt_rtl_work_item::WorkerFleet::new();
+/// The work pool's bookkeeping.
+struct WorkPool {
+    counters: nt_rtl_work_item::PoolCounters,
+    fleet: nt_rtl_work_item::WorkerFleet,
+}
+
+impl WorkPool {
+    const fn new() -> Self {
+        Self {
+            counters: nt_rtl_work_item::PoolCounters::new(),
+            fleet: nt_rtl_work_item::WorkerFleet::new(),
+        }
+    }
+}
+
+static WORK_POOL: ProcessLock<WorkPool> = ProcessLock::new(WorkPool::new());
 
 #[cfg(target_arch = "x86_64")]
 pub(crate) unsafe fn reset_process_runtime_state_for_new_process() {
@@ -6198,13 +6168,12 @@ pub(crate) unsafe fn reset_process_runtime_state_for_new_process() {
         SEH_SELFTEST_DONE = false;
         LDR_STATE = LdrState::new();
 
-        RTL_ASYNC_LOCK = RtlAsyncCriticalSection::new();
+        RTL_ASYNC_LOCK.reset(());
         RTL_TIMER_QUEUES = [const { RtlTimerQueueSlot::new() }; RTL_TIMER_QUEUE_CAPACITY];
         RTL_TIMER_HANDLES = [const { RtlTimerHandleSlot::new() }; RTL_TIMER_HANDLE_CAPACITY];
         RTL_REGISTERED_WAITS =
             [const { RtlRegisteredWaitSlot::new() }; RTL_REGISTERED_WAIT_CAPACITY];
-        WORK_POOL_COUNTERS = nt_rtl_work_item::PoolCounters::new();
-        WORK_POOL_FLEET = nt_rtl_work_item::WorkerFleet::new();
+        WORK_POOL.reset(WorkPool::new());
     }
     RTL_DEFAULT_TIMER_QUEUE.store(0, Ordering::Release);
     WORK_POOL_INIT_STATE.store(POOL_UNINITIALIZED, Ordering::Release);
@@ -6215,7 +6184,6 @@ pub(crate) unsafe fn reset_process_runtime_state_for_new_process() {
         tid.store(0, Ordering::Release);
     }
     RTL_SCHEDULER_WORKER_STATE.store(WORKER_STOPPED, Ordering::Release);
-    WORK_POOL_COUNTER_LOCK.store(false, Ordering::Release);
 }
 
 #[cfg(feature = "rtl_work_item_probe")]
@@ -6475,21 +6443,6 @@ pub unsafe fn run_rtl_wait_probe_if_smss() {
     unsafe { rtl_async_close(event) };
     let marker = *b"[rtl-wait-probe] FAIL register, object wake, callback, or deregister";
     unsafe { crate::dbg_print_bytes(marker.as_ptr(), marker.len()) };
-}
-
-#[inline]
-fn work_pool_lock_counters() {
-    while WORK_POOL_COUNTER_LOCK
-        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-}
-
-#[inline]
-fn work_pool_unlock_counters() {
-    WORK_POOL_COUNTER_LOCK.store(false, Ordering::Release);
 }
 
 unsafe fn work_pool_delay(interval_100ns: i64) -> u32 {
@@ -6885,13 +6838,9 @@ pub(crate) unsafe fn start_completion_worker_for(
 ) -> u32 {
     loop {
         let decision = {
-            work_pool_lock_counters();
-            let decision = unsafe {
-                (&mut *core::ptr::addr_of_mut!(WORK_POOL_FLEET))
-                    .ensure_completion(work_flags, &*core::ptr::addr_of!(WORK_POOL_COUNTERS))
-            };
-            work_pool_unlock_counters();
-            decision
+            let mut guard = WORK_POOL.lock();
+            let pool = &mut *guard;
+            pool.fleet.ensure_completion(work_flags, &pool.counters)
         };
         match decision {
             nt_rtl_work_item::EnsureWorker::Ready
@@ -6901,15 +6850,7 @@ pub(crate) unsafe fn start_completion_worker_for(
             }
             nt_rtl_work_item::EnsureWorker::Start(reservation) => {
                 let status = unsafe { start_reserved_completion_worker(reservation) };
-                let result = {
-                    work_pool_lock_counters();
-                    let result = unsafe {
-                        (&mut *core::ptr::addr_of_mut!(WORK_POOL_FLEET))
-                            .finish_start(reservation, status)
-                    };
-                    work_pool_unlock_counters();
-                    result
-                };
+                let result = WORK_POOL.lock().fleet.finish_start(reservation, status);
                 match result {
                     Ok(nt_rtl_work_item::StartResult::Running(_)) => return STATUS_SUCCESS_U32,
                     Ok(nt_rtl_work_item::StartResult::Failed {
@@ -6937,9 +6878,7 @@ unsafe fn commit_completion_worker_persistent_floor_if_needed(
     ) {
         return;
     }
-    work_pool_lock_counters();
-    unsafe { (&mut *core::ptr::addr_of_mut!(WORK_POOL_FLEET)).commit_persistent_floor() };
-    work_pool_unlock_counters();
+    WORK_POOL.lock().fleet.commit_persistent_floor();
 }
 
 pub(crate) unsafe fn rtl_set_io_completion_callback(
@@ -6978,10 +6917,7 @@ pub(crate) unsafe fn rtl_set_io_completion_callback(
 }
 
 unsafe fn cleanup_failed_submission(submission: nt_rtl_work_item::Submission) -> u32 {
-    work_pool_lock_counters();
-    let plan =
-        unsafe { submission.queue_failed(&mut *core::ptr::addr_of_mut!(WORK_POOL_COUNTERS)) };
-    work_pool_unlock_counters();
+    let plan = submission.queue_failed(&mut WORK_POOL.lock().counters);
     let Ok(plan) = plan else {
         return STATUS_UNSUCCESSFUL_U32;
     };
@@ -7062,11 +6998,7 @@ unsafe extern "system" fn rtlp_execute_work_item(
                 execution.advance(nt_rtl_work_item::ActionResult::Done)
             }
             nt_rtl_work_item::ExecutionAction::CompleteAccounting { .. } => {
-                work_pool_lock_counters();
-                let result = unsafe {
-                    execution.complete_accounting(&mut *core::ptr::addr_of_mut!(WORK_POOL_COUNTERS))
-                };
-                work_pool_unlock_counters();
+                let result = execution.complete_accounting(&mut WORK_POOL.lock().counters);
                 if result.is_err() {
                     return;
                 }
@@ -7108,13 +7040,13 @@ unsafe fn allocate_timer_queue_locked() -> Option<u64> {
 
 unsafe fn resolve_timer_queue(token: u64) -> Result<u64, u32> {
     if token != 0 {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         return unsafe { rtl_timer_queue_slot_mut(token, false) }
             .map(|_| token)
             .ok_or(nt_rtl_timer_wait::STATUS_INVALID_HANDLE);
     }
 
-    let _guard = unsafe { rtl_async_lock() };
+    let _guard = rtl_async_lock();
     let existing = RTL_DEFAULT_TIMER_QUEUE.load(Ordering::Acquire);
     if existing != 0 && unsafe { rtl_timer_queue_slot_mut(existing, false) }.is_some() {
         return Ok(existing);
@@ -7189,7 +7121,7 @@ pub unsafe fn rtl_create_timer_queue(timer_queue: *mut u64) -> u32 {
         return status;
     }
     let token = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         unsafe { allocate_timer_queue_locked() }
     };
     let Some(token) = token else {
@@ -7223,7 +7155,7 @@ pub unsafe fn rtl_create_timer(
     };
     let now_ms = unsafe { rtl_async_now_ms() };
     let result = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         let Some(queue) = (unsafe { rtl_timer_queue_slot_mut(queue_token, false) }) else {
             return nt_rtl_timer_wait::STATUS_INVALID_HANDLE;
         };
@@ -7261,7 +7193,7 @@ pub unsafe fn rtl_create_timer(
 pub unsafe fn rtl_update_timer(timer: u64, due_ms: u32, period_ms: u32) -> u32 {
     let now_ms = unsafe { rtl_async_now_ms() };
     let result = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         let Some(handle) = (unsafe { rtl_timer_handle_slot_mut(timer, false) }) else {
             return nt_rtl_timer_wait::STATUS_INVALID_HANDLE;
         };
@@ -7310,7 +7242,7 @@ pub unsafe fn rtl_delete_timer(timer: u64, completion_event: u64) -> u32 {
     // synchronous deletion is completed by the control pump below.
     if completion_event == u64::MAX && unsafe { rtl_async_on_worker() } {
         let callbacks_in_flight = {
-            let _guard = unsafe { rtl_async_lock() };
+            let _guard = rtl_async_lock();
             unsafe { rtl_timer_handle_slot_mut(timer, false) }
                 .and_then(|handle| {
                     let key = rtl_timer_key(handle)?;
@@ -7332,7 +7264,7 @@ pub unsafe fn rtl_delete_timer(timer: u64, completion_event: u64) -> u32 {
         }
     };
     let result = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         (|| {
             let handle = unsafe { rtl_timer_handle_slot_mut(timer, false) }
                 .ok_or(nt_rtl_timer_wait::STATUS_INVALID_HANDLE)?;
@@ -7388,7 +7320,7 @@ pub unsafe fn rtl_delete_timer_queue(timer_queue: u64, completion_event: u64) ->
     let on_worker = unsafe { rtl_async_on_worker() };
     if completion_event == u64::MAX && on_worker {
         let callbacks_in_flight = {
-            let _guard = unsafe { rtl_async_lock() };
+            let _guard = rtl_async_lock();
             unsafe { rtl_timer_queue_slot_mut(timer_queue, false) }
                 .map(|queue| queue.model.total_callbacks_in_flight())
                 .unwrap_or(0)
@@ -7402,7 +7334,7 @@ pub unsafe fn rtl_delete_timer_queue(timer_queue: u64, completion_event: u64) ->
         Err(status) => return status,
     };
     let result = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         (|| {
             let queue = unsafe { rtl_timer_queue_slot_mut(timer_queue, false) }
                 .ok_or(nt_rtl_timer_wait::STATUS_INVALID_HANDLE)?;
@@ -7613,7 +7545,7 @@ pub unsafe fn rtl_register_wait(
         .without(nt_rtl_work_item::WorkItemFlags::TRANSFER_IMPERSONATION)
         .bits();
     let token = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         let slots = core::ptr::addr_of_mut!(RTL_REGISTERED_WAITS).cast::<RtlRegisteredWaitSlot>();
         let mut allocated = None;
         for index in 0..RTL_REGISTERED_WAIT_CAPACITY {
@@ -7656,7 +7588,7 @@ pub unsafe fn rtl_register_wait(
         false
     } else {
         let cleanup = {
-            let _guard = unsafe { rtl_async_lock() };
+            let _guard = rtl_async_lock();
             let Some((index, generation)) =
                 rtl_async_handle_parts(token, RTL_ASYNC_WAIT_KIND, RTL_REGISTERED_WAIT_CAPACITY)
             else {
@@ -7677,7 +7609,7 @@ pub unsafe fn rtl_register_wait(
     };
     let deadline_now_ms = unsafe { rtl_async_now_ms() };
     let published = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         let Some((index, generation)) =
             rtl_async_handle_parts(token, RTL_ASYNC_WAIT_KIND, RTL_REGISTERED_WAIT_CAPACITY)
         else {
@@ -7745,7 +7677,7 @@ unsafe fn registered_wait_completion_mode(
 pub unsafe fn rtl_deregister_wait(wait_token: u64, completion_event: u64) -> u32 {
     if completion_event == u64::MAX && unsafe { rtl_async_on_worker() } {
         let state = {
-            let _guard = unsafe { rtl_async_lock() };
+            let _guard = rtl_async_lock();
             unsafe { rtl_registered_wait_slot_mut(wait_token, false) }
                 .and_then(|slot| slot.model.as_ref())
                 .map(|model| model.state())
@@ -7763,7 +7695,7 @@ pub unsafe fn rtl_deregister_wait(wait_token: u64, completion_event: u64) -> u32
         Err(status) => return status,
     };
     let result = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         (|| {
             let slot = unsafe { rtl_registered_wait_slot_mut(wait_token, false) }
                 .ok_or(nt_rtl_timer_wait::STATUS_INVALID_HANDLE)?;
@@ -7805,7 +7737,7 @@ pub unsafe fn rtl_deregister_wait(wait_token: u64, completion_event: u64) -> u32
     if internal_event.is_some() && plan.wait_event.is_some() {
         loop {
             let reclaimed = {
-                let _guard = unsafe { rtl_async_lock() };
+                let _guard = rtl_async_lock();
                 unsafe { rtl_registered_wait_slot_mut(wait_token, true) }.is_none()
             };
             if reclaimed {
@@ -7823,7 +7755,7 @@ pub unsafe fn rtl_deregister_wait(wait_token: u64, completion_event: u64) -> u32
 unsafe fn finish_registered_wait_callback(wait_token: u64) {
     let now_ms = unsafe { rtl_async_now_ms() };
     let cleanup = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         let Some(slot) = (unsafe { rtl_registered_wait_slot_mut(wait_token, true) }) else {
             return;
         };
@@ -7899,7 +7831,7 @@ unsafe extern "system" fn rtl_registered_wait_callback_worker(context: *mut c_vo
 }
 
 unsafe fn next_registered_wait_control() -> Option<RtlRegisteredWaitControl> {
-    let _guard = unsafe { rtl_async_lock() };
+    let _guard = rtl_async_lock();
     let slots = core::ptr::addr_of_mut!(RTL_REGISTERED_WAITS).cast::<RtlRegisteredWaitSlot>();
     for index in 0..RTL_REGISTERED_WAIT_CAPACITY {
         let slot = unsafe { &mut *slots.add(index) };
@@ -7962,7 +7894,7 @@ unsafe fn observe_registered_wait(
     outcome: nt_rtl_timer_wait::registered_wait::WaitOutcome,
     now_ms: u64,
 ) -> bool {
-    let _guard = unsafe { rtl_async_lock() };
+    let _guard = rtl_async_lock();
     let Some(slot) = (unsafe { rtl_registered_wait_slot_mut(wait_token, true) }) else {
         return false;
     };
@@ -7996,7 +7928,7 @@ unsafe fn observe_registered_wait(
 }
 
 unsafe fn observe_one_registered_timeout(now_ms: u64) -> bool {
-    let _guard = unsafe { rtl_async_lock() };
+    let _guard = rtl_async_lock();
     let slots = core::ptr::addr_of_mut!(RTL_REGISTERED_WAITS).cast::<RtlRegisteredWaitSlot>();
     for index in 0..RTL_REGISTERED_WAIT_CAPACITY {
         let slot = unsafe { &mut *slots.add(index) };
@@ -8041,7 +7973,7 @@ unsafe fn registered_wait_snapshot(
     Option<u32>,
     bool,
 ) {
-    let _guard = unsafe { rtl_async_lock() };
+    let _guard = rtl_async_lock();
     let mut set = nt_rtl_timer_wait::registered_wait::WaitSet::new();
     let mut timeout = None;
     let mut alertable = false;
@@ -8113,7 +8045,7 @@ unsafe fn execute_registered_wait_dispatch(dispatch: RtlRegisteredWaitDispatch) 
 }
 
 unsafe fn registered_wait_dispatch_failed(wait_token: u64) -> bool {
-    let _guard = unsafe { rtl_async_lock() };
+    let _guard = rtl_async_lock();
     let Some(slot) = (unsafe { rtl_registered_wait_slot_mut(wait_token, true) }) else {
         return false;
     };
@@ -8139,7 +8071,7 @@ unsafe fn registered_wait_dispatch_failed(wait_token: u64) -> bool {
 unsafe fn isolate_failed_registered_waits(now_ms: u64) -> bool {
     let mut entries = [(0u64, 0u64); RTL_REGISTERED_WAIT_CAPACITY];
     let len = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         let slots = core::ptr::addr_of_mut!(RTL_REGISTERED_WAITS).cast::<RtlRegisteredWaitSlot>();
         let mut len = 0usize;
         for index in 0..RTL_REGISTERED_WAIT_CAPACITY {
@@ -8191,7 +8123,7 @@ unsafe fn finish_timer_callback(
 ) {
     let key = ticket.key();
     let plan = {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         let Some(queue) = (unsafe { rtl_timer_queue_slot_mut(queue_token, true) }) else {
             return;
         };
@@ -8234,7 +8166,7 @@ enum RtlTimerWorkerAction {
 }
 
 unsafe fn next_timer_worker_action(now_ms: u64) -> (Option<RtlTimerWorkerAction>, Option<u32>) {
-    let _guard = unsafe { rtl_async_lock() };
+    let _guard = rtl_async_lock();
     let queues = core::ptr::addr_of_mut!(RTL_TIMER_QUEUES).cast::<RtlTimerQueueSlot>();
     let mut timeout = None;
     for index in 0..RTL_TIMER_QUEUE_CAPACITY {
@@ -8286,7 +8218,7 @@ unsafe fn complete_timer_queue_exit(
     completion: nt_rtl_timer_wait::CompletionPlan,
 ) {
     {
-        let _guard = unsafe { rtl_async_lock() };
+        let _guard = rtl_async_lock();
         if let Some(queue) = unsafe { rtl_timer_queue_slot_mut(queue_token, true) } {
             if queue.model.phase() == nt_rtl_timer_wait::timer::QueuePhase::Exited {
                 queue.state = RTL_ASYNC_FREE;
@@ -8555,22 +8487,16 @@ pub unsafe extern "system" fn rtlp_worker_thread(parameter: *mut c_void) -> u32 
 unsafe fn completion_worker_request_stop(
     id: nt_rtl_work_item::WorkerId,
 ) -> Result<nt_rtl_work_item::StopDecision, nt_rtl_work_item::FleetError> {
-    work_pool_lock_counters();
-    let decision = unsafe {
-        (&mut *core::ptr::addr_of_mut!(WORK_POOL_FLEET))
-            .request_stop(id, &*core::ptr::addr_of!(WORK_POOL_COUNTERS))
-    };
-    work_pool_unlock_counters();
-    decision
+    let mut guard = WORK_POOL.lock();
+    let pool = &mut *guard;
+    pool.fleet.request_stop(id, &pool.counters)
 }
 
 unsafe fn finish_completion_worker_stop(id: nt_rtl_work_item::WorkerId) {
     if let Some(tid) = completion_worker_tid_slot(id) {
         tid.store(0, Ordering::Release);
     }
-    work_pool_lock_counters();
-    let _ = unsafe { (&mut *core::ptr::addr_of_mut!(WORK_POOL_FLEET)).finish_stop(id) };
-    work_pool_unlock_counters();
+    let _ = WORK_POOL.lock().fleet.finish_stop(id);
 }
 
 unsafe fn finish_completion_worker_unexpected_exit(id: nt_rtl_work_item::WorkerId) {
@@ -8578,10 +8504,7 @@ unsafe fn finish_completion_worker_unexpected_exit(id: nt_rtl_work_item::WorkerI
         tid.store(0, Ordering::Release);
     }
     for _ in 0..64 {
-        work_pool_lock_counters();
-        let result =
-            unsafe { (&mut *core::ptr::addr_of_mut!(WORK_POOL_FLEET)).finish_unexpected_exit(id) };
-        work_pool_unlock_counters();
+        let result = WORK_POOL.lock().fleet.finish_unexpected_exit(id);
         match result {
             Ok(()) | Err(nt_rtl_work_item::FleetError::StaleWorker) => return,
             Err(nt_rtl_work_item::FleetError::InvalidTransition) => {
@@ -8763,11 +8686,7 @@ pub unsafe fn rtl_queue_work_item_checked(
             packet,
         )
     };
-    work_pool_lock_counters();
-    let submission = unsafe {
-        (&mut *core::ptr::addr_of_mut!(WORK_POOL_COUNTERS)).reserve(packet_address as u64, packet)
-    };
-    work_pool_unlock_counters();
+    let submission = WORK_POOL.lock().counters.reserve(packet_address as u64, packet);
     let Ok(submission) = submission else {
         unsafe { trace_work_post_failure(b"reserve", STATUS_QUOTA_EXCEEDED_U32) };
         if token_handle != 0 {

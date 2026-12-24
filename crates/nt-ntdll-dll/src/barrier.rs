@@ -1,30 +1,8 @@
 //! Synchronization barrier exports over the process-local address waits.
 
-use core::sync::atomic::AtomicI32;
+use nt_ntdll::rtl::barrier::{self, Barrier};
 
-use nt_ntdll::rtl::barrier::{self, AddressWait, Barrier};
-
-use crate::wait_address::{rtl_wait_on_address, rtl_wake_address_all};
-
-struct Waits;
-
-impl AddressWait for Waits {
-    fn wait(&self, address: &AtomicI32, expected: i32) {
-        // SAFETY: both operands are live 4-byte values; no timeout.
-        unsafe {
-            rtl_wait_on_address(
-                address.as_ptr().cast_const().cast(),
-                core::ptr::from_ref(&expected).cast(),
-                size_of::<i32>(),
-                core::ptr::null(),
-            );
-        }
-    }
-
-    fn wake_all(&self, address: *const AtomicI32) {
-        rtl_wake_address_all(address.cast());
-    }
-}
+use crate::wait_address::Waits;
 
 /// `RtlInitBarrier(Barrier, TotalThreads, SpinCount) -> NTSTATUS`.
 ///

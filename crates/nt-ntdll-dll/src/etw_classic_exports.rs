@@ -5,6 +5,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use crate::process_lock::ProcessLock;
 use nt_ntdll::etw::{Guid, ProviderRegistry};
 use nt_ntdll::etw_classic::{
     self as classic, ERROR_INVALID_HANDLE, ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED,
@@ -331,20 +332,7 @@ pub extern "system" fn etw_enable_trace(
 
 // ---- Notifications -----------------------------------------------------------------------------
 
-static mut NOTIFICATION_REGISTRY: ProviderRegistry<16> = ProviderRegistry::new();
-static NOTIFICATION_LOCK: AtomicU32 = AtomicU32::new(0);
-
-fn with_notifications<T>(body: impl FnOnce(&mut ProviderRegistry<16>) -> T) -> T {
-    while NOTIFICATION_LOCK
-        .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
-    let result = body(unsafe { &mut *core::ptr::addr_of_mut!(NOTIFICATION_REGISTRY) });
-    NOTIFICATION_LOCK.store(0, Ordering::Release);
-    result
-}
+static NOTIFICATIONS: ProcessLock<ProviderRegistry<16>> = ProcessLock::new(ProviderRegistry::new());
 
 /// `EtwNotificationRegister(LPCGUID, ULONG Type, PETW_NOTIFICATION_CALLBACK, PVOID, PREGHANDLE)`:
 /// a real registration; no notification is ever delivered because nothing sends one.
@@ -360,7 +348,7 @@ pub unsafe extern "system" fn etw_notification_register(
         return ERROR_INVALID_PARAMETER;
     }
     let guid = unsafe { core::ptr::read_unaligned(guid) };
-    match with_notifications(|registry| registry.register(guid, callback as usize, context as usize)) {
+    match NOTIFICATIONS.lock().register(guid, callback as usize, context as usize) {
         Ok(handle) => {
             unsafe { core::ptr::write_unaligned(registration, handle) };
             ERROR_SUCCESS
@@ -375,7 +363,7 @@ pub unsafe extern "system" fn etw_notification_unregister(
     registration: u64,
     context: *mut *mut c_void,
 ) -> u32 {
-    let status = with_notifications(|registry| registry.unregister(registration));
+    let status = NOTIFICATIONS.lock().unregister(registration);
     if status == ERROR_SUCCESS && !context.is_null() {
         unsafe { core::ptr::write_unaligned(context, core::ptr::null_mut()) };
     }

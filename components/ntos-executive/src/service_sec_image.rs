@@ -915,6 +915,11 @@ pub(crate) unsafe fn component_fresh_dispatch_busy() -> bool {
     (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).fresh_dispatch_busy()
 }
 
+/// Whether win32k would still refuse a fresh dispatch once the running lane has parked.
+pub(crate) unsafe fn component_fresh_dispatch_fenced_after_park() -> bool {
+    (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS)).fresh_dispatch_fenced_after_park()
+}
+
 pub(crate) unsafe fn component_has_retained_terminal() -> bool {
     (&*core::ptr::addr_of!(COMPONENT_SUSPENSIONS))
         .terminal_identities()

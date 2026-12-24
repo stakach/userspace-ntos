@@ -4,6 +4,7 @@
 use core::ptr::addr_of;
 use core::sync::atomic::{AtomicI32, Ordering::SeqCst};
 
+use super::wait_address::AddressWait;
 use crate::{NtStatus, STATUS_INVALID_PARAMETER, STATUS_SUCCESS};
 
 /// The entrant is one that
@@ -25,13 +26,6 @@ pub struct Barrier {
     /// Entrants that have not yet left the current cycle.
     waiting: AtomicI32,
     complete: AtomicI32,
-}
-
-/// `RtlWaitOnAddress` and `RtlWakeAddressAll`. A wait may return early.
-pub trait AddressWait {
-    fn wait(&self, address: &AtomicI32, expected: i32);
-    /// `address` is only a key: it may already have been freed.
-    fn wake_all(&self, address: *const AtomicI32);
 }
 
 /// # Safety
@@ -88,7 +82,7 @@ pub unsafe fn enter(barrier: *const Barrier, flags: u32, waits: &impl AddressWai
     // SAFETY: this entrant still holds the structure lock. After it is dropped the address is
     // used only as a key.
     if guarded && unsafe { (*locks).fetch_sub(1, SeqCst) } == 1 {
-        waits.wake_all(locks);
+        waits.wake_all(locks.cast());
     }
     last
 }
@@ -102,14 +96,14 @@ impl Barrier {
         let last = self.reached.fetch_add(1, SeqCst) + 1 >= self.total;
         if last {
             self.complete.store(1, SeqCst);
-            waits.wake_all(&self.complete);
+            waits.wake_all(self.complete.as_ptr().cast());
         } else {
             wait_while(&self.complete, spins, waits, |complete| complete == 0);
         }
         if self.waiting.fetch_sub(1, SeqCst) == 1 {
             self.complete.store(0, SeqCst);
             self.reached.store(0, SeqCst);
-            waits.wake_all(&self.reached);
+            waits.wake_all(self.reached.as_ptr().cast());
         }
         last
     }
@@ -131,7 +125,11 @@ fn wait_while(
             spins -= 1;
             core::hint::spin_loop();
         } else {
-            waits.wait(address, value);
+            waits.wait(
+                address.as_ptr().cast(),
+                &value.to_ne_bytes(),
+                core::ptr::null(),
+            );
         }
     }
 }
