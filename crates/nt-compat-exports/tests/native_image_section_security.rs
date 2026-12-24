@@ -7,6 +7,8 @@
 //! The access decisions are tested in `nt-security` (`named_object_security_tests.rs`).
 
 const HANDLER: &str = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+const CREATE: &str =
+    include_str!("../../../components/ntos-executive/src/exec_section_create_service.rs");
 const IMAGE: &str =
     include_str!("../../../components/ntos-executive/src/exec_image_section_create.rs");
 const SECTIONS: &str =
@@ -37,7 +39,7 @@ fn position(haystack: &str, needle: &str) -> usize {
 #[test]
 fn a_create_admits_its_name_and_assigns_its_descriptor_before_the_file_is_read() {
     let service = squash(
-        HANDLER
+        CREATE
             .split_once("if allocation_attrs & SEC_IMAGE != 0 {")
             .unwrap()
             .1
