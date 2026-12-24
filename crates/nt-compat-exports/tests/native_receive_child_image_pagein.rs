@@ -168,7 +168,7 @@ fn a_retained_page_in_waits_for_the_next_root_event_and_never_exits() {
     let retained = maintenance.split("Action::StopRetained =>").nth(1).expect("retained arm");
     let retained = retained.split("Action::SettleFirst").next().unwrap();
     assert!(retained.contains("wait_retained_settlement("), "the root waits for its next event");
-    assert!(retained.contains("defer_hosted_delivery("), "an unrelated delivery returns to its row");
+    assert!(retained.contains("return_current_call("), "an unrelated delivery returns to its row");
     assert!(!MAINTENANCE.contains("receive-child-pagein-retained"), "no retained exit remains");
 }
 

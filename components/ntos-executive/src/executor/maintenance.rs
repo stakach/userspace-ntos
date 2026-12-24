@@ -1178,9 +1178,8 @@ pub(super) unsafe fn maintain(
                     lp, native_ingress_request, nt_driver_start::ParkedTurn::AddDevice),
                 // Its ingress row delivers it again once that gate clears.
                 nt_driver_start::ParkedTurnCall::Defer =>
-                    crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
-                        local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
-                    ).expect("unexecuted Call retains its exact ingress owner"),
+                    return_current_call(&mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                        b"add-device-turn-defer", None)?,
             }
         }
         let prepared = prepare_parked_add_device_receive(&mut lp.ingress.parked_turns, nt_handler);
@@ -1245,9 +1244,8 @@ pub(super) unsafe fn maintain(
                     return ControlFlow::Break(Turn::Exit);
                 }
             } else {
-                crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
-                    reply, lp.msg.badge,
-                ).expect("selected Receive child retains the unexecuted current Call");
+                return_current_call(&mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                    b"receive-child-current-defer", None)?;
             }
         }
         let received = receive(
@@ -1442,9 +1440,8 @@ pub(super) unsafe fn maintain(
         && lp.msg.badge != DELAY_TIMER_BADGE
         && hosted_irq_lines_from_badge(lp.msg.badge) == 0
     {
-        crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
-            local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
-        ).expect("unexecuted hosted delivery retains its physical ingress owner");
+        return_current_call(&mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+            b"volume-owner-defer", None)?;
         let received = receive(
             &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || local().reply_main_slot.load(Ordering::Relaxed),
         )?;
@@ -1465,9 +1462,8 @@ pub(super) unsafe fn maintain(
         // Maintenance above may have selected a returned Receive owner after this Call was
         // imported. Move the still-unexecuted original Call and Reply back to its ingress
         // row before fault-frame or win32k shared-page staging can overwrite either owner.
-        crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
-            local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
-        ).expect("busy win32k Call retains its original physical ingress owner");
+        return_current_call(&mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+            b"busy-win32k-defer", None)?;
         let received = receive(
             &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || local().reply_main_slot.load(Ordering::Relaxed),
         )?;
@@ -1824,9 +1820,8 @@ pub(super) unsafe fn maintain(
                 }
             }
             Action::DeferUnrelated => {
-                crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
-                    local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
-                ).expect("unexecuted unrelated Call retains its exact ingress owner");
+                return_current_call(&mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                    b"receive-child-pagein-defer", None)?;
             }
             Action::RefuseIdentity(stop) => {
                 // The child delivered again while its page-in still owns its Reply: neither
@@ -1841,11 +1836,7 @@ pub(super) unsafe fn maintain(
             Action::StopRetained => {
                 let call = !badge_has_delay_timer(lp.msg.badge)
                     && hosted_irq_lines_from_badge(lp.msg.badge) == 0;
-                if call
-                    && crate::spawn_hosts::shared_ingress::owner::runtime::defer_hosted_delivery(
-                        local().reply_main_slot.load(Ordering::Relaxed), lp.msg.badge,
-                    ).is_err()
-                {
+                if call {
                     // Only the retained child itself has no row to return to; receiving would
                     // drop its Reply. Any other refused return is named apart.
                     let stop = if receive_child_root_event(&lp.msg)
@@ -1855,10 +1846,9 @@ pub(super) unsafe fn maintain(
                     } else {
                         PageInIdentityStop::UnrelatedDeferRefused
                     };
-                    lp.exit.stop = nt_status::NtStatus::DEVICE_BUSY.raw() as u32 as u64;
-                    lp.exit.stop_ssn = 0;
-                    lp.exit.record_receive_stop(ReceiveStopReceipt::PageInIdentity(stop));
-                    return ControlFlow::Break(Turn::Exit);
+                    return_current_call(&mut lp.ingress, nt_handler, &mut lp.exit, &mut lp.msg,
+                        b"receive-child-pagein-identity",
+                        Some(ReceiveStopReceipt::PageInIdentity(stop)))?;
                 }
                 // A returned Call is consumed; no parked turn may admit it again.
                 let mut root_event_consumed = call;
