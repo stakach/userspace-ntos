@@ -370,3 +370,17 @@ pub(crate) unsafe fn map_csrss_page_into_win32k(
     replace(pi, page, source, RW_NX, pml4)?;
     Ok(true)
 }
+
+/// win32k's access to a page of an image or section view of its client, decided by the client's
+/// own rules. `None` when the page is not part of a view.
+pub(crate) unsafe fn client_view_access(
+    page: u64,
+    pi: u64,
+    generation: u64,
+    pml4: u64,
+    write: bool,
+) -> Option<Result<(), u32>> {
+    let info = process_committed_mapping_basic_information(pi, page)?;
+    (info.type_ == nt_address_space::MEM_IMAGE || info.type_ == nt_address_space::MEM_MAPPED)
+        .then(|| map_csrss_page_into_win32k(page, pi, generation, pml4, write).map(|_| ()))
+}

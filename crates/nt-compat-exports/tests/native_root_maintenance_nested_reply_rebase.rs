@@ -34,9 +34,9 @@ fn native_nested_result_rebases_retained_root_reply_before_selection() {
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub(crate) enum RootMaintenanceAcceptedTransfer",
         "#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub(crate) enum RootMaintenanceTransferPhase",
         "#[derive(Clone, Copy)]\nstruct PostPump",
-        "enum Slot {", "fn row_matches(", "unsafe fn row(ticket:", "unsafe fn row_mut(ticket:",
+        "enum Slot {", "fn row_matches(", "unsafe fn row(ticket:", "unsafe fn row_mut(ticket:", "fn gui_step_ready(", "fn result_ready_on_running_lane(",
         "pub(crate) unsafe fn return_nested(", "pub(crate) unsafe fn next_returned_ticket(",
-        "pub(crate) unsafe fn next_running_nested_ticket(",
+        "pub(crate) unsafe fn next_running_ticket(",
     ].map(|marker| body(OWNER, marker)).join("\n");
     let source = format!("{SUPPORT}\nmod owner {{ use super::*; {actual}\n{ROW}\n{CASES} }}");
     let directory = std::env::temp_dir().join(format!("ntos-root-maintenance-nested-reply-{}", std::process::id()));
@@ -181,7 +181,7 @@ struct Snapshot { pump: Pump, channel: Channel }
 #[derive(Clone, Copy)]
 struct Pending { yielded: Yielded, snapshot: Snapshot }
 #[derive(Clone, Copy)]
-enum RootMaintenancePumpCompletion { GuiCopyoutReply(()), GuiCopyoutPending(()) }
+enum RootMaintenancePumpCompletion { GuiCopyoutReply(()), GuiCopyoutPending(()), Completed, ServiceReparked, Refused }
 
 // These boundary observations model the shared lane and physical receiver. No
 // scheduler service, transfer or receive is run by a selection-only fixture.
@@ -309,8 +309,12 @@ struct Row {
 }
 static mut ROWS: Vec<Option<Slot>> = Vec::new();
 static NEXT_READY_CURSOR: AtomicU64 = AtomicU64::new(0);
-fn result_kind(_: RootMaintenancePumpCompletion) -> Option<RootMaintenanceTransferKind> {
-    panic!("nested fixture has no post-pump result")
+fn result_kind(result: RootMaintenancePumpCompletion) -> Option<RootMaintenanceTransferKind> {
+    match result {
+        RootMaintenancePumpCompletion::Completed => Some(RootMaintenanceTransferKind::Terminal),
+        RootMaintenancePumpCompletion::ServiceReparked => Some(RootMaintenanceTransferKind::ServiceWait),
+        _ => None,
+    }
 }
 fn expected_key_kind(_: RootMaintenanceTransferKind) -> SuspensionKind { panic!("not a frame transfer") }
 fn returned_service_wait_external_is_exact(_: RootMaintenanceTicket, _: RootMaintenancePumpCompletion) -> bool {
@@ -421,7 +425,7 @@ fn a_running_post_receive_owner_can_be_selected_before_its_ordinary_retry_deadli
     unsafe {
         let (_fixture, ticket, running) = running_fixture(true, false);
         assert_eq!(next_returned_ticket(), None, "ordinary selection still honors the deadline");
-        assert_eq!(next_running_nested_ticket(&running), Some(ticket),
+        assert_eq!(next_running_ticket(&running), Some(ticket),
             "the current running receive has one authenticated maintenance owner");
         let stored = row(ticket).unwrap();
         assert_eq!(stored.due_at, CLOCK + 100, "exact selection must not clear ordinary backoff");
@@ -435,8 +439,63 @@ fn a_running_page_wait_has_the_same_exact_selection_without_fresh_service() {
     unsafe {
         let (_fixture, ticket, running) = running_fixture(false, true);
         assert_eq!(next_returned_ticket(), None);
-        assert_eq!(next_running_nested_ticket(&running), Some(ticket));
+        assert_eq!(next_running_ticket(&running), Some(ticket));
         assert_eq!(row(ticket).unwrap().due_at, CLOCK + 100);
+    }
+}
+
+/// The row after its nested continuation returned: only the stored result is left.
+unsafe fn returned_fixture(result: RootMaintenancePumpCompletion)
+    -> (Fixture, RootMaintenanceTicket, runtime::RunningSnapshot) {
+    let (fixture, old) = Fixture::new(OLD_REPLY);
+    let row = row_mut(old).unwrap();
+    row.nested_ticket = None;
+    row.nested_channel = None;
+    row.nested_entering = false;
+    row.nested_started = false;
+    row.post_pump = Some(PostPump { result, phase: RootMaintenanceTransferPhase::Returned });
+    row.due_at = CLOCK + 100;
+    let running = runtime::hold_snapshot().running.unwrap();
+    (fixture, old, running)
+}
+
+/// #732: a result deferred without effect leaves its lane running, and no other row can
+/// continue that lane. The root stopped here because only the ordinary selector knew it.
+#[test]
+fn a_deferred_result_is_selected_for_its_own_running_lane() {
+    for result in [RootMaintenancePumpCompletion::GuiCopyoutPending(()),
+        RootMaintenancePumpCompletion::GuiCopyoutReply(()), RootMaintenancePumpCompletion::Completed] {
+        unsafe {
+            let (_fixture, ticket, running) = returned_fixture(result);
+            assert_eq!(next_returned_ticket(), None, "ordinary selection still honors the deadline");
+            assert_eq!(next_running_ticket(&running), Some(ticket));
+            assert_eq!(row(ticket).unwrap().due_at, CLOCK + 100);
+        }
+    }
+}
+
+#[test]
+fn a_result_that_may_not_be_repeated_is_never_selected_for_a_running_lane() {
+    unsafe {
+        for result in [RootMaintenancePumpCompletion::ServiceReparked,
+            RootMaintenancePumpCompletion::Refused] {
+            let (_fixture, _, running) = returned_fixture(result);
+            assert_eq!(next_running_ticket(&running), None);
+        }
+        let changes: [fn(&mut Row); 6] = [
+            |row| row.gui_reply_in_flight = true,
+            |row| row.gui_capture_in_flight = true,
+            |row| row.refused_return = Some(()),
+            |row| row.state = State::Quarantined,
+            |row| row.post_pump.as_mut().unwrap().phase = RootMaintenanceTransferPhase::Indeterminate,
+            |row| row.active_reply = NEW_REPLY,
+        ];
+        for change in changes {
+            let (_fixture, ticket, running) =
+                returned_fixture(RootMaintenancePumpCompletion::GuiCopyoutReply(()));
+            change(row_mut(ticket).unwrap());
+            assert_eq!(next_running_ticket(&running), None);
+        }
     }
 }
 
@@ -458,11 +517,11 @@ fn running_selection_refuses_stale_or_incomplete_physical_witnesses() {
         stale[10].physical = None;
         stale[11].binding = None;
         for witness in stale {
-            assert_eq!(next_running_nested_ticket(&witness), None, "stale witness {witness:?}");
+            assert_eq!(next_running_ticket(&witness), None, "stale witness {witness:?}");
         }
         // Even a formerly correct snapshot cannot authorize work after a newer Call.
         COMPONENT_SUSPENSIONS.binding.reply_object = NEW_REPLY + 1;
-        assert_eq!(next_running_nested_ticket(&running), None);
+        assert_eq!(next_running_ticket(&running), None);
         assert_eq!(row(ticket).unwrap().due_at, CLOCK + 100);
     }
 }
@@ -472,18 +531,18 @@ fn running_selection_refuses_quarantined_entering_unready_and_unwitnessed_rows()
     unsafe {
         let (_fixture, ticket, running) = running_fixture(true, false);
         row_mut(ticket).unwrap().state = State::Quarantined;
-        assert_eq!(next_running_nested_ticket(&running), None);
+        assert_eq!(next_running_ticket(&running), None);
         row_mut(ticket).unwrap().state = State::Resuming;
         row_mut(ticket).unwrap().nested_entering = true;
-        assert_eq!(next_running_nested_ticket(&running), None);
+        assert_eq!(next_running_ticket(&running), None);
         row_mut(ticket).unwrap().nested_entering = false;
         row_mut(ticket).unwrap().nested_started = false;
         SERVICE_SETTLED.store(false, Ordering::Relaxed);
-        assert_eq!(next_running_nested_ticket(&running), None);
+        assert_eq!(next_running_ticket(&running), None);
         SERVICE_SETTLED.store(true, Ordering::Relaxed);
         row_mut(ticket).unwrap().nested_started = true;
         row_mut(ticket).unwrap().nested_service.as_mut().unwrap().scheduler_mut().post_receive = false;
-        assert_eq!(next_running_nested_ticket(&running), None, "ordinary scheduler retry is not a running receive witness");
+        assert_eq!(next_running_ticket(&running), None, "ordinary scheduler retry is not a running receive witness");
         NOW.store(CLOCK + 100, Ordering::Relaxed);
         assert_eq!(next_returned_ticket(), Some(ticket), "ordinary retry retains its independent selection contract");
     }
@@ -506,7 +565,7 @@ fn running_selection_refuses_two_rows_claiming_the_same_physical_receive() {
             post_pump: None, gui_reply_in_flight: false, gui_capture_in_flight: false,
         };
         (&mut *core::ptr::addr_of_mut!(ROWS)).push(Some(Slot::Active(second)));
-        assert_eq!(next_running_nested_ticket(&running), None, "two matching owners cannot authorize one receive");
+        assert_eq!(next_running_ticket(&running), None, "two matching owners cannot authorize one receive");
         assert!(row(ticket).unwrap().nested_service.is_some());
     }
 }
