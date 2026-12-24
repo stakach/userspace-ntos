@@ -72,6 +72,11 @@ on:
         description: Require a separate supervised slot-2 timer worker before the checked processor route
         type: boolean
         default: false
+      guest_memory:
+        description: Guest RAM; 2720M leaves the desktop less than it needs, so it has to use its paging file
+        type: choice
+        default: 3072M
+        options: [3072M, 2720M]
       require_delay_route:
         description: Require NtDelayExecution to park in CALLS and settle through the slot-2 timer worker on each boot
         type: boolean
@@ -385,7 +390,7 @@ jobs:
           QEMU_ACCEL: kvm
           QEMU_DISPLAY: none
           GRAPHICS: '1'
-          QEMU_MEMORY: 3072M
+          QEMU_MEMORY: ${{ inputs.guest_memory || '3072M' }}
           QEMU_CPUS: '4'
           # QEMU leaves invariant TSC (CPUID 0x80000007 EDX[8]) out of `-cpu host` because
           # it blocks migration. Request it; QEMU drops it with a warning when KVM lacks it.
