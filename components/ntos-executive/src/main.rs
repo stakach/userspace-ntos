@@ -204,6 +204,7 @@ mod hosted_spawn_uncertainty;
 mod provider_process_termination;
 mod completion_retry;
 mod paging_transfer;
+mod parked_caller;
 mod section_pagein_work;
 mod provider_section_map_work;
 mod native_image_pagein_work;
