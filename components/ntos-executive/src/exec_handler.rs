@@ -310,6 +310,8 @@ pub(crate) mod image_section_create;
 #[path = "exec_image_process_create.rs"]
 pub(crate) mod image_process_create;
 
+#[path = "exec_uuid.rs"]
+mod uuid;
 #[path = "exec_remove_io_completion.rs"]
 mod remove_io_completion;
 #[path = "exec_object_compare_timer_resolution.rs"]
@@ -39080,15 +39082,8 @@ impl ExecNtHandler {
                     nt_process::STATUS_INVALID_HANDLE
                 }
             }
-            NativeService::NtSetUuidSeed => {
-                const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
-                let seed = args.first().copied().unwrap_or(0);
-                if seed == 0 {
-                    STATUS_ACCESS_VIOLATION
-                } else {
-                    unsafe { self.capture_user::<6>(seed) }.map_or_else(|status| status, |_| 0)
-                }
-            }
+            NativeService::NtAllocateUuids => unsafe { self.nt_allocate_uuids(args) },
+            NativeService::NtSetUuidSeed => unsafe { self.nt_set_uuid_seed(args) },
             NativeService::NtGetPlugPlayEvent => unsafe { self.nt_get_plug_play_event(args) },
             NativeService::NtSetThreadExecutionState => unsafe {
                 let requested_flags = args[0] as u32;
