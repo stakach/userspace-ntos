@@ -7000,6 +7000,9 @@ pub(super) enum ReceiveChildFaultOutcome {
         outcome: nt_thread_start::user_exception::PageFaultOutcome,
         undelivered: ChildFaultStop,
     },
+    /// The service may have taken part of its effect: the process terminates. If that is
+    /// refused, the child stays retained with the receipt `refused`.
+    Terminate { refused: ChildFaultStop },
 }
 
 /// The outer boundary alone owns the handler and may service a retained Receive child.
@@ -7024,6 +7027,8 @@ unsafe fn service_receive_child_fault(
             outcome: PageFaultOutcome::from_access_fault_status(status),
             undelivered: served(capture)(status),
         }),
+        ChildFaultFailure::Terminate(refused) =>
+            Ok(ReceiveChildFaultOutcome::Terminate { refused }),
         ChildFaultFailure::Retain(stop) => Err(stop),
     };
     match observed.observation {
@@ -7091,12 +7096,16 @@ unsafe fn service_receive_child_fault(
             let queued_child_permitted = callback_turn.is_some_and(|held|
                 ParkedRootQueuedCallbackPermit::permits_receive_child(held));
             let deferral_refusal = crate::receive_child_pagein::deferral_refusal(queued_child_permitted);
-            if deferral_refusal.is_none()
-                && crate::native_image_pagein_work::submit_receive_child(
+            let page_in_owned = deferral_refusal.is_none()
+                && match crate::native_image_pagein_work::submit_receive_child(
                     handler, binding, observed.child, observed.parent,
                     image.page, image.access, image.observation,
-                ).map_err(served(Capture::NativeImage))?
-            {
+                ) {
+                    Ok(owned) => owned,
+                    // Refused before the Reply was parked: nothing took effect.
+                    Err(status) => return failed(Capture::NativeImage, status),
+                };
+            if page_in_owned {
                 if queued_child_permitted {
                     print_str(b"[receive-child-pagein] parked callback badge/reply/page=");
                     for value in [binding.badge, observed.child.reply(), image.page] {

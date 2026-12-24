@@ -24,7 +24,7 @@ pub(crate) enum NotDelivered {
     Restart,
 }
 
-/// The thread whose exception frame could not be written, and that exception's code.
+/// The thread whose exception can never reach a handler, and that exception's code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Unwritable {
     pub(crate) tid: u64,

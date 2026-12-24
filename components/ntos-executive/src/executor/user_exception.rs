@@ -50,7 +50,7 @@ pub(super) unsafe fn deliver(
             print_str(reason.label());
             print_str(b"\n");
             if let NotDelivered::Unwritable(unwritable) = reason {
-                if terminate_for_unwritable_frame(
+                if terminate_for_exception(
                     exit, ingress, nt_handler, msg, pi, tcb, unwritable,
                 )? {
                     return ControlFlow::Continue(Delivery::Terminated);
@@ -115,9 +115,11 @@ pub(super) unsafe fn deliver_to_user(
 }
 
 /// KiDispatchException's path when the user frame cannot be pushed: the exception can never
-/// reach a handler, so the process terminates with its code (a critical one bugchecks).
+/// reach a handler, so the process terminates with its code (a critical one bugchecks). A
+/// Receive child whose memory a failed fault left uncertain ends the same way.
 /// A debugged process would first see a second chance; that report is not forwarded here.
-unsafe fn terminate_for_unwritable_frame(
+/// `false`: the termination was refused and the fault Call is untouched.
+pub(super) unsafe fn terminate_for_exception(
     exit: &mut LoopExit,
     ingress: &mut Ingress,
     nt_handler: &mut ExecNtHandler,
