@@ -328,6 +328,9 @@ pub struct PagefilePage {
 mod pagefile_retirement;
 pub use pagefile_retirement::{PagefileRetirement, PagefileRetirementIo};
 
+#[path = "paged_out.rs"]
+mod paged_out;
+
 static NEXT_PAGEFILE_ID: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
 
 fn allocate_pagefile_id(counter: &core::sync::atomic::AtomicU64) -> Result<u64, u32> {
