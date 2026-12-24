@@ -340,7 +340,7 @@ pub(crate) unsafe fn map_csrss_page_into_win32k(
     }
     if is_client_image(pi, page) {
         // The client's own rules bring the page in, and copy it before the first write (#1036).
-        let rights = service_sec_image::service_admit_client_view(pi, page, write, generation)?;
+        let rights = service_sec_image::service_admit_client_view(pi, page, write, Some(generation))?;
         let frames = &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY);
         let own = nt_memory_manager::admit_client_alias_source(pi, owner.process, page, frames)?;
         let source = match own {
