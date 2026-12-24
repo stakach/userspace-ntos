@@ -932,9 +932,11 @@ pub(super) unsafe fn maintain(
             }
         }
         let mut awaiting_connect_child = false;
+        // Each settlement runs with the received message preserved, and that guard ends before a
+        // park receives the next event: a guard alive across a receive writes the old message
+        // back over the new one (#783).
         let still_parked = {
-            let _message = crate::ipc_message::SavedMessageBuffer::capture();
-            match settle_queued_callbacks() {
+            match crate::ipc_message::preserving_received(|| settle_queued_callbacks()) {
                 ConnectPumpSettlement::Settled => {}
                 ConnectPumpSettlement::AwaitingLocalChild => {
                     awaiting_connect_child = true;
@@ -974,11 +976,14 @@ pub(super) unsafe fn maintain(
                 // The selected AddDevice may be waiting for a detached CONNECT whose
                 // provider has just completed. Import that exact completion before
                 // resuming the parent; this exclusive root path skips ordinary redrives.
-                crate::driver_launch::redrive_entered_hosted_connect_completions();
-                settle_suspended_connect_pumps()
+                crate::ipc_message::preserving_received(|| {
+                    crate::driver_launch::redrive_entered_hosted_connect_completions();
+                    settle_suspended_connect_pumps()
+                })
             } {
                 ConnectPumpSettlement::Settled => {
-                    redrive_flat_root_add_device_selected(&mut nt_handler, reservation);
+                    crate::ipc_message::preserving_received(||
+                        redrive_flat_root_add_device_selected(&mut nt_handler, reservation));
                     root_add_device_still_parked(&nt_handler, reservation)
                 }
                 ConnectPumpSettlement::AwaitingLocalChild => {
@@ -1291,7 +1296,9 @@ pub(super) unsafe fn maintain(
     crate::cm_key_ownership::retry_cleanup(|| monotonic_time_100ns());
     crate::cm_snapshot_ownership::retry_cleanup(|| monotonic_time_100ns());
     let alpc_reply_committed;
-    {
+    // An unsettled owner leaves this block, and so ends its message guard, before the pass parks
+    // and receives (#783).
+    let unsettled = 'provider_redrives: {
         let _message = crate::ipc_message::SavedMessageBuffer::capture();
         // Rows whose copy or ACK waits on a kept pump that has returned run in this pass (#420).
         crate::completion_retry::begin_pass();
@@ -1354,10 +1361,9 @@ pub(super) unsafe fn maintain(
         // enters while it is held, and the pass parks on its next event. Only Blocked stops.
         match connect_settlement {
             ConnectPumpSettlement::Settled => {}
-            other => return park_unsettled(
-                lp, &mut root_event_consumed, native_ingress_request, other,
-                nt_driver_start::ParkedTurn::ConnectPump,
-            ),
+            other => break 'provider_redrives Some((
+                other, nt_driver_start::ParkedTurn::ConnectPump,
+            )),
         }
         // A work-queue callback can outlive its invoking provider frame. Reconcile
         // its exact Reply before a fresh Hook source may enter native code.
@@ -1372,10 +1378,9 @@ pub(super) unsafe fn maintain(
                     return ControlFlow::Break(Turn::Exit);
                 }
             }
-            other => return park_unsettled(
-                lp, &mut root_event_consumed, native_ingress_request, other,
-                nt_driver_start::ParkedTurn::QueuedCallback,
-            ),
+            other => break 'provider_redrives Some((
+                other, nt_driver_start::ParkedTurn::QueuedCallback,
+            )),
         }
         trace_connect_root_checkpoint(4, None);
         crate::driver_launch::redrive_hosted_hook_forward();
@@ -1398,10 +1403,9 @@ pub(super) unsafe fn maintain(
         // unrelated provider or publish a synthetic Hook completion: park on its next event.
         match hook_pump_settlement {
             ConnectPumpSettlement::Settled => {}
-            other => return park_unsettled(
-                lp, &mut root_event_consumed, native_ingress_request, other,
-                nt_driver_start::ParkedTurn::FilePump,
-            ),
+            other => break 'provider_redrives Some((
+                other, nt_driver_start::ParkedTurn::FilePump,
+            )),
         }
         crate::driver_launch::redrive_hosted_lower_pnp_forward(nt_handler as *mut _);
         crate::driver_launch::redrive_hosted_lower_file_forward(nt_handler as *mut _);
@@ -1424,6 +1428,12 @@ pub(super) unsafe fn maintain(
         // A provider may clear the shared publication fence in this pass. Retry the
         // exact parked first-thread Reply after settlement, before receiving again.
         crate::exec_handler::initial_thread_creation::redrive_retry_no_effect(&mut nt_handler);
+        None
+    };
+    if let Some((settlement, owner)) = unsettled {
+        return park_unsettled(
+            lp, &mut root_event_consumed, native_ingress_request, settlement, owner,
+        );
     }
     if alpc_reply_committed.is_some() {
         let _ = lpc_component_reply_commit_drain(&mut nt_handler);

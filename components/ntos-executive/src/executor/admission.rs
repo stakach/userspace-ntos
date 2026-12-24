@@ -9,9 +9,24 @@
 //! direct calls.
 
 use super::loop_receive::receive;
+use super::loop_user_exception::{deliver, page_fault, terminate_for_exception, Delivery};
 use super::*;
 use crate::executor::local;
-use nt_user_host::receive_stop_receipt::{ChildAckSend, ChildAckStop, ReceiveStopReceipt};
+use nt_user_host::receive_stop_receipt::{
+    ChildAckSend, ChildAckStop, ChildFaultStop, ReceiveStopReceipt,
+};
+
+/// Keep a child whose fault has no safe outcome, with its Call and Reply delivered and its
+/// parent held. The root stops instead of replaying or replacing either.
+fn retain_child_fault(exit: &mut LoopExit, stop: ChildFaultStop) -> Turn {
+    print_str(b"[receive-child] fault retained status=0x");
+    print_hex(stop.status);
+    print_str(b"\n");
+    exit.stop = u64::from(stop.status);
+    exit.stop_ssn = 0;
+    exit.record_receive_stop(ReceiveStopReceipt::ChildFault(stop));
+    Turn::Exit
+}
 
 /// The admitted event of one turn: who sent it, which roles that thread has and the
 /// geometry of its process. Admission builds it once; the arms read it.
@@ -120,7 +135,8 @@ pub(super) unsafe fn admit<'a>(
         assert!(receive_vspace::validate_current(&nt_handler, event_runtime.binding(), observed),
             "Receive child and held provider require exact distinct current VSpace objects");
         let callback_turn = lp.ingress.parked_turns.queued_callback_top();
-        match service_receive_child_fault(
+        let mut restarted = false;
+        let phase: &'static [u8] = match service_receive_child_fault(
             &mut nt_handler,
             observed,
             event_runtime.binding(),
@@ -128,7 +144,15 @@ pub(super) unsafe fn admit<'a>(
             procs[event_runtime.pi].scratch_base,
             callback_turn,
         ) {
-            Ok(ReceiveChildFaultOutcome::Serviced) => {}
+            Ok(ReceiveChildFaultOutcome::Serviced) => {
+                if procs[event_runtime.pi].faults == 0 {
+                    procs[event_runtime.pi].first = lp.msg.m1;
+                }
+                procs[event_runtime.pi].faults += 1;
+                note_boot_progress(BootProgress::PageMappingPublished);
+                b"fault-serviced"
+            }
+            Ok(ReceiveChildFaultOutcome::Stale) => b"fault-stale",
             Ok(ReceiveChildFaultOutcome::PageInOwned) => {
                 // The page-in row owns the child's Reply; the child's CALLS row still holds the
                 // parent. That row's one acknowledged Reply settles the outer boundary later.
@@ -145,25 +169,54 @@ pub(super) unsafe fn admit<'a>(
                 (lp.msg.badge, lp.msg.mi, lp.msg.m0, lp.msg.m1, lp.msg.m2, lp.msg.m3) = received;
                 return ControlFlow::Break(Turn::Next);
             }
-            Err(stop) => {
-                // A changed or uncertain fault keeps the child's Call and Reply delivered and
-                // its parent held. Stop the root instead of replaying or replacing either.
-                print_str(b"[receive-child] fault retained status=0x");
-                print_hex(stop.status);
-                print_str(b"\n");
-                lp.exit.stop = u64::from(stop.status);
-                lp.exit.stop_ssn = 0;
-                lp.exit.record_receive_stop(ReceiveStopReceipt::ChildFault(stop));
-                return ControlFlow::Break(Turn::Exit);
+            Ok(ReceiveChildFaultOutcome::Raise { outcome, undelivered }) => {
+                // Blocking on a debugger would keep this Call open and its parent held with
+                // nothing left to settle either, so the thread's own handlers come first.
+                if nt_handler.pm_pid_for_pi(event_runtime.pi)
+                    .is_some_and(|pid| nt_handler.pm.process_debug_port(pid).is_some())
+                {
+                    print_str(b"[receive-child] debugger misses a first chance\n");
+                }
+                let ip = lp.msg.m0;
+                let fault = page_fault(lp.msg.m3, lp.msg.m1, outcome);
+                match deliver(
+                    &mut lp.exit, &mut lp.ingress, nt_handler, event_runtime.pi,
+                    event_runtime.tcb, fault, ip, lp.images.ntdll, &mut lp.msg,
+                )? {
+                    Delivery::Restarted => {
+                        restarted = true;
+                        b"fault-raised"
+                    }
+                    Delivery::Terminated => return ControlFlow::Break(Turn::Next),
+                    Delivery::NotDelivered(_) =>
+                        return ControlFlow::Break(retain_child_fault(&mut lp.exit, undelivered)),
+                }
             }
-        }
+            Ok(ReceiveChildFaultOutcome::Terminate { refused }) => {
+                print_str(b"[receive-child] uncertain fault terminates pi=");
+                print_u64(event_runtime.pi as u64);
+                print_str(b" status=0x");
+                print_hex(refused.status);
+                print_str(b"\n");
+                let ended = terminate_for_exception(
+                    &mut lp.exit, &mut lp.ingress, nt_handler, &mut lp.msg, event_runtime.pi,
+                    event_runtime.tcb, crate::user_exception_delivery::Unwritable {
+                        tid: event_runtime.tid,
+                        code: nt_thread_start::user_exception::STATUS_IN_PAGE_ERROR,
+                    },
+                )?;
+                return ControlFlow::Break(if ended {
+                    Turn::Next
+                } else {
+                    retain_child_fault(&mut lp.exit, refused)
+                });
+            }
+            Err(stop) => return ControlFlow::Break(retain_child_fault(&mut lp.exit, stop)),
+        };
         thread_wait_state_clear_badge_running(&mut nt_handler, lp.msg.badge);
         lp.parks.wait_parked = wait_parked_owner_mask(&nt_handler);
-        if procs[event_runtime.pi].faults == 0 { procs[event_runtime.pi].first = lp.msg.m1; }
-        procs[event_runtime.pi].faults += 1;
-        note_boot_progress(BootProgress::PageMappingPublished);
         win32k_glue::trace_receive_phase(
-            b"fault-serviced",
+            phase,
             observed.parent,
             observed.child,
             observed.trace_owner,
@@ -172,7 +225,12 @@ pub(super) unsafe fn admit<'a>(
         // The canonical root pager revalidated the captured resident frame or stack guard.
         super::loop_receive::drive_running_lane(&mut lp.ingress, nt_handler, &mut lp.exit)?;
         let child_reply = local().reply_main_slot.load(Ordering::Relaxed);
-        let outcome = crate::executive_ingress::reply_receive(child_reply, 0, 0, 0, 0, 0);
+        // A restarted child's Call is already over: only its parent's boundary remains.
+        let outcome = if restarted {
+            crate::executive_ingress::receive(child_reply)
+        } else {
+            crate::executive_ingress::reply_receive(child_reply, 0, 0, 0, 0, 0)
+        };
         match outcome {
             crate::executive_ingress::ReceiveOutcome::OuterBoundary(boundary) => {
                 lp.ingress.receive_page_progress.clear();

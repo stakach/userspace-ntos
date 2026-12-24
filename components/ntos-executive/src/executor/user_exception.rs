@@ -8,11 +8,72 @@ use super::*;
 use crate::executor::local;
 use crate::user_exception_delivery::NotDelivered;
 
+/// What handing an exception to its thread did.
+pub(super) enum Delivery {
+    /// The thread restarted at ntdll!KiUserExceptionDispatcher and its fault Call is retired.
+    Restarted,
+    /// No frame could be written, so the process terminated; the next message was received.
+    Terminated,
+    /// The fault Call is untouched.
+    NotDelivered(NotDelivered),
+}
+
 /// Hand `fault`, raised at `ip` by the thread behind `msg` (bound to `tcb`), to that thread's
 /// own handlers through ntdll!KiUserExceptionDispatcher, as KiDispatchExceptionToUser does. A
 /// handled exception resumes through NtContinue; an unhandled one returns as NtRaiseException
 /// with FirstChance = FALSE, which terminates the process with the exception code. When the
 /// frame cannot be written to the thread's stack, the process terminates here instead.
+pub(super) unsafe fn deliver(
+    exit: &mut LoopExit,
+    ingress: &mut Ingress,
+    nt_handler: &mut ExecNtHandler,
+    pi: usize,
+    tcb: u64,
+    fault: nt_thread_start::user_exception::HardwareFault,
+    ip: u64,
+    ntdll: (u64, &nt_pe_loader::PeFile<'_>),
+    msg: &mut Message,
+) -> ControlFlow<Turn, Delivery> {
+    let reply = local().reply_main_slot.load(Ordering::Relaxed);
+    let code = match crate::user_exception_delivery::deliver_user_exception(
+        nt_handler, pi, msg.badge, fault, ip, reply, ntdll,
+    ) {
+        Ok(code) => code,
+        Err(reason) => {
+            print_str(b"[user-exception] not delivered pi=");
+            print_u64(pi as u64);
+            print_str(b" badge=");
+            print_u64(msg.badge);
+            print_str(b" ip=0x");
+            print_hex_u64(ip);
+            print_str(b" reason=");
+            print_str(reason.label());
+            print_str(b"\n");
+            if let NotDelivered::Unwritable(unwritable) = reason {
+                if terminate_for_exception(
+                    exit, ingress, nt_handler, msg, pi, tcb, unwritable,
+                )? {
+                    return ControlFlow::Continue(Delivery::Terminated);
+                }
+            }
+            return ControlFlow::Continue(Delivery::NotDelivered(reason));
+        }
+    };
+    if crate::user_exception_delivery::trace_delivery() {
+        print_str(b"[user-exception] delivered pi=");
+        print_u64(pi as u64);
+        print_str(b" badge=");
+        print_u64(msg.badge);
+        print_str(b" code=0x");
+        print_hex(code);
+        print_str(b" ip=0x");
+        print_hex_u64(ip);
+        print_str(b"\n");
+    }
+    ControlFlow::Continue(Delivery::Restarted)
+}
+
+/// `deliver`, then receive the next message.
 ///
 /// `true`: the turn is over and the next message was received into `msg`. `false`: the fault
 /// Call is untouched for the caller's own handling.
@@ -30,39 +91,10 @@ pub(super) unsafe fn deliver_to_user(
     ntdll: (u64, &nt_pe_loader::PeFile<'_>),
     msg: &mut Message,
 ) -> ControlFlow<Turn, bool> {
-    let reply = local().reply_main_slot.load(Ordering::Relaxed);
-    let code = match crate::user_exception_delivery::deliver_user_exception(
-        nt_handler, pi, msg.badge, fault, ip, reply, ntdll,
-    ) {
-        Ok(code) => code,
-        Err(reason) => {
-            print_str(b"[user-exception] not delivered pi=");
-            print_u64(pi as u64);
-            print_str(b" badge=");
-            print_u64(msg.badge);
-            print_str(b" ip=0x");
-            print_hex_u64(ip);
-            print_str(b" reason=");
-            print_str(reason.label());
-            print_str(b"\n");
-            return match reason {
-                NotDelivered::Unwritable(unwritable) => terminate_for_unwritable_frame(
-                    exit, ingress, nt_handler, msg, pi, tcb, unwritable,
-                ),
-                _ => ControlFlow::Continue(false),
-            };
-        }
-    };
-    if crate::user_exception_delivery::trace_delivery() {
-        print_str(b"[user-exception] delivered pi=");
-        print_u64(pi as u64);
-        print_str(b" badge=");
-        print_u64(msg.badge);
-        print_str(b" code=0x");
-        print_hex(code);
-        print_str(b" ip=0x");
-        print_hex_u64(ip);
-        print_str(b"\n");
+    match deliver(exit, ingress, nt_handler, pi, tcb, fault, ip, ntdll, msg)? {
+        Delivery::Restarted => {}
+        Delivery::Terminated => return ControlFlow::Continue(true),
+        Delivery::NotDelivered(_) => return ControlFlow::Continue(false),
     }
     procs[pi].faults = exit.faults;
     procs[pi].first = exit.first;
@@ -83,9 +115,11 @@ pub(super) unsafe fn deliver_to_user(
 }
 
 /// KiDispatchException's path when the user frame cannot be pushed: the exception can never
-/// reach a handler, so the process terminates with its code (a critical one bugchecks).
+/// reach a handler, so the process terminates with its code (a critical one bugchecks). A
+/// Receive child whose memory a failed fault left uncertain ends the same way.
 /// A debugged process would first see a second chance; that report is not forwarded here.
-unsafe fn terminate_for_unwritable_frame(
+/// `false`: the termination was refused and the fault Call is untouched.
+pub(super) unsafe fn terminate_for_exception(
     exit: &mut LoopExit,
     ingress: &mut Ingress,
     nt_handler: &mut ExecNtHandler,
@@ -145,4 +179,17 @@ pub(super) unsafe fn dispatch_first_chance(
     deliver_to_user(
         exit, ingress, nt_handler, procs, pfilled, filled_pages, pi, tcb, fault, ip, ntdll, msg,
     )
+}
+
+/// The page fault at `addr` with processor error code `error_code`, resolved to `outcome`.
+pub(super) fn page_fault(
+    error_code: u64,
+    addr: u64,
+    outcome: nt_thread_start::user_exception::PageFaultOutcome,
+) -> nt_thread_start::user_exception::HardwareFault {
+    nt_thread_start::user_exception::HardwareFault::PageFault {
+        error_code: error_code as u32,
+        address: addr,
+        outcome,
+    }
 }
