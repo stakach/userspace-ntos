@@ -17,7 +17,11 @@ fn a_failed_mapped_page_raises_before_any_thread_is_stopped() {
     let raise = cancel.find("raise_parked_page_fault(").expect("a failed read raises its exception");
     let stop = cancel.find("stop_and_cancel_hosted").expect("a dead thread's Call is cancelled");
     assert!(restart < raise && raise < stop);
-    assert!(cancel.contains("work.raise_refused"), "a refused raise is not repeated");
+    // An entered Reply may have been sent, so neither a restart, an exception nor a syscall
+    // status follows it.
+    assert_eq!(cancel.matches("!work.answer_spent").count(), 2, "{cancel}");
+    let entered = arm(SECTION, "        Phase::ReplyEntered => {", "        Phase::ReplySent => {");
+    assert!(entered.contains("work.answer_spent = true;\n                    work.phase = Phase::Cancel;"), "{entered}");
 }
 
 #[test]
@@ -31,7 +35,8 @@ fn every_failed_step_keeps_its_status() {
 #[test]
 fn both_page_ins_ask_one_question_about_a_gone_thread() {
     for source in [SECTION, IMAGE] {
-        assert!(source.contains("parked_page_fault::thread_gone("));
-        assert!(!source.contains("ProcessState::Terminated"), "a second copy of the question");
+        assert_eq!(source.matches("parked_page_fault::thread_gone(").count(), 1);
+        assert!(source.contains("let cancelled = caller_gone(handler, work) || !valid(handler, work);"));
+        assert!(source.contains("caller_gone(handler, &work)"), "a row with no context asks it too");
     }
 }

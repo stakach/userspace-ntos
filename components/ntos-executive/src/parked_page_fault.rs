@@ -17,6 +17,24 @@ pub(crate) struct RetainedPageFault {
     pub(crate) error_code: u32,
 }
 
+/// Whether the thread parked under `reply` can never run again: its Call was cancelled, or it
+/// or its process ended.
+pub(crate) unsafe fn thread_gone(
+    handler: &ExecNtHandler,
+    pi: usize,
+    process: nt_user_host::process_identity::ProcessIdentity,
+    logical: nt_user_host::provider_logical_caller::ProviderLogicalCaller,
+    reply: u64,
+) -> bool {
+    runtime::hosted_reply_cancelled(reply)
+        || handler.capture_process_identity(pi) != Some(process)
+        || !handler.validate_provider_logical_caller(logical)
+        || handler.pm.thread(logical.thread().thread_id())
+            .is_some_and(|thread| thread.state == nt_process::ThreadState::Terminated)
+        || handler.pm.process(logical.process().pid)
+            .is_some_and(|process| process.state == nt_process::ProcessState::Terminated)
+}
+
 /// What raising the exception did to the parked Call.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ParkedFaultEnd {

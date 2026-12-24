@@ -858,13 +858,7 @@ unsafe fn advance_read(work: &mut Work, cancelled: bool) {
 
 /// Whether the thread that waits for this page can never run again.
 unsafe fn caller_gone(handler: &ExecNtHandler, work: &Work) -> bool {
-    spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(work.reply)
-        || handler.capture_process_identity(work.pi) != Some(work.view.process)
-        || !handler.validate_provider_logical_caller(work.logical)
-        || handler.pm.thread(work.logical.thread().thread_id())
-            .is_some_and(|thread| thread.state == nt_process::ThreadState::Terminated)
-        || handler.pm.process(work.logical.process().pid)
-            .is_some_and(|process| process.state == nt_process::ProcessState::Terminated)
+    parked_page_fault::thread_gone(handler, work.pi, work.view.process, work.logical, work.reply)
 }
 
 /// The view changed under the page-in: restart the faulting instruction, which faults again
