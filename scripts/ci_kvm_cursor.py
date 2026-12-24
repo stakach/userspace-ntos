@@ -274,6 +274,15 @@ def prove_cursor_position(before, after, target, neutral=None):
     old_width, old_height, old = read_ppm(before)
     if (width, height) != (old_width, old_height):
         raise ValueError("cursor frame dimensions differ")
+    position, footprint, achromatic_pixels = locate_cursor(
+        width, height, old, new, target, neutral)
+    return CursorProof(position, after.name,
+                       hashlib.sha256(after.read_bytes()).hexdigest(),
+                       footprint, achromatic_pixels)
+
+
+def locate_cursor(width, height, old, new, target, neutral=None):
+    """The cursor's (position, footprint, achromatic pixels) between two pixel buffers."""
     left = max(0, target[0] - SEARCH_RADIUS)
     top = max(0, target[1] - SEARCH_RADIUS)
     right = min(width, target[0] + SEARCH_RADIUS + 1)
@@ -325,9 +334,7 @@ def prove_cursor_position(before, after, target, neutral=None):
         elif position is None and candidates:
             position, achromatic_pixels = next(iter(candidates.items()))
             footprint = CORRIDOR_ARROW_FOOTPRINT
-    return CursorProof(position, after.name,
-                       hashlib.sha256(after.read_bytes()).hexdigest(),
-                       footprint, achromatic_pixels)
+    return position, footprint, achromatic_pixels
 
 
 def prove_stable_hover_arrow(baseline, prior_aim, after, target, prior_proof):
