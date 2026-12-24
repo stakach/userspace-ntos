@@ -92,6 +92,9 @@ struct Work {
     progress: Option<Progress>,
     count: Option<CountProbe>,
     pending: Option<Pending>,
+    /// Waiting for the current page to come back from a paging file.
+    away: Option<u64>,
+    away_failure: Option<u32>,
     probe_byte: u8,
     phase: Phase,
     resume_ip: u64,
@@ -176,6 +179,8 @@ pub(crate) unsafe fn submit(
         progress: None,
         count: (args[4] != 0).then(|| CountProbe::new(caller, args[4])),
         pending: None,
+        away: None,
+        away_failure: None,
         probe_byte: 0,
         phase: if args[4] == 0 {
             Phase::Resolve
@@ -340,6 +345,18 @@ pub(crate) unsafe fn page_completed(
     true
 }
 
+/// The paging-file worker reports that the page this row stopped at can be used, or why not. A
+/// row that was cancelled meanwhile has no use for it.
+pub(crate) unsafe fn page_returned(token: u64, result: Result<(), u32>) {
+    let rows = &mut *core::ptr::addr_of_mut!(WORK);
+    let Some(work) = rows.iter_mut().flatten().find(|work| work.away == Some(token)) else {
+        return;
+    };
+    work.away = None;
+    work.away_failure = result.err();
+    NEXT.store(monotonic_time_100ns(), Ordering::Release);
+}
+
 enum Admission {
     Ready,
     Waiting,
@@ -377,12 +394,25 @@ unsafe fn admit(
     {
         return Admission::Failed(INVALID);
     }
+    let page = address & !(PAGE_SIZE - 1);
+    if let Some(status) = work.away_failure.take() {
+        return Admission::Failed(status);
+    }
+    if crate::service_sec_image::pagefile_work::is_away(pi, page) {
+        return match crate::service_sec_image::pagefile_work::submit_for_vm_copy(handler, pi, page)
+        {
+            Ok(token) => {
+                work.away = Some(token);
+                Admission::Waiting
+            }
+            Err(status) => Admission::Failed(status),
+        };
+    }
     match handler.copy_page_admission(pi, address, access) {
         Ok(CopyPageAdmission::Resident) => return Admission::Ready,
         Err(status) => return Admission::Failed(status),
         Ok(CopyPageAdmission::NeedsRoutedPageIn) => {}
     }
-    let page = address & !(PAGE_SIZE - 1);
     let Some(token) = fresh_page_token() else {
         return Admission::Failed(RESOURCES);
     };
@@ -483,6 +513,9 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
         )
     {
         work.phase = Phase::Cancel;
+    }
+    if work.away.is_some() && !cancelled {
+        return;
     }
     match work.phase {
         Phase::CountCapture => {

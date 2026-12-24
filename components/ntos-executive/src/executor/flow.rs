@@ -503,6 +503,7 @@ pub(super) unsafe fn quiesce_if_all_live_parked(
         && crate::vm_copy_work::next_deadline().is_none()
         && crate::service_sec_image::section_writeback_work::next_deadline().is_none()
         && crate::service_sec_image::section_extend_work::next_deadline().is_none()
+        && crate::service_sec_image::pagefile_work::next_deadline().is_none()
         && crate::provider_section_broker::next_deadline().is_none()
         && !crate::gdi_routed_image_work::has_outstanding()
         && !crate::hosted_kernel_win32k_source_armed::has_outstanding()

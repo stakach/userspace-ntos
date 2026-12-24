@@ -1398,6 +1398,9 @@ pub(super) unsafe fn syscall_tail(
             nt_syscall::input_pagein::InputPageSource::Mapped =>
                 crate::section_pagein_work::submit_syscall_retry(
                     &mut nt_handler, input, retry, sc.result as u32),
+            nt_syscall::input_pagein::InputPageSource::PagingFile =>
+                crate::service_sec_image::pagefile_work::submit_syscall_retry(
+                    &mut nt_handler, input, retry, sc.result as u32),
         })
         {
             thread_wait_state_park_badge_waiting(&mut nt_handler, lp.msg.badge);
@@ -1405,6 +1408,7 @@ pub(super) unsafe fn syscall_tail(
                 let _message = crate::ipc_message::SavedMessageBuffer::capture();
                 crate::native_image_pagein_work::redrive(&mut nt_handler, lp.dispatcher);
                 crate::section_pagein_work::redrive(&mut nt_handler);
+                crate::service_sec_image::pagefile_work::redrive(&mut nt_handler);
             }
             let _ = finalize_service_loop_state(&mut nt_handler);
             let new_reply = local().reply_main_slot.load(Ordering::Relaxed);

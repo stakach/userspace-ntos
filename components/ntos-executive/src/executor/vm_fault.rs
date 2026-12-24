@@ -610,6 +610,35 @@ pub(super) unsafe fn vm_fault(
             return ControlFlow::Break(lp.park_and_log(pi, b"guard-page", lp.msg.m0, addr));
         }
     }
+    // A private, image or mapped page whose private copy went to a paging file.
+    match crate::service_sec_image::pagefile_work::submit_fault(&mut nt_handler, pi, page) {
+        Ok(true) => {
+            crate::service_sec_image::pagefile_work::redrive(&mut nt_handler);
+            let _ = finalize_service_loop_state(&mut nt_handler);
+            let received = receive(
+                &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || local().reply_main_slot.load(Ordering::Relaxed),
+            )?;
+            lp.msg.badge = received.0;
+            lp.msg.mi = received.1;
+            lp.msg.m0 = received.2;
+            lp.msg.m1 = received.3;
+            lp.msg.m2 = received.4;
+            lp.msg.m3 = received.5;
+            return ControlFlow::Break(Turn::Next);
+        }
+        Ok(false) => {}
+        Err(status) => {
+            if dispatch_first_chance(
+                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
+                filled_pages, pi, event_runtime.tcb,
+                page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::InPageError(status)),
+                lp.msg.m0, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, ntdll, &mut lp.msg,
+            )? {
+                return ControlFlow::Break(Turn::Next);
+            }
+            return ControlFlow::Break(lp.park_and_log(pi, b"paging-file", lp.msg.m0, addr));
+        }
+    }
     match nt_handler.service_committed_private_page_residency(
         pi, page, vm_fault_access_from_x86_error(lp.msg.m3),
         nt_address_space::ImageFaultObservation::from_x86_error(lp.msg.m3),

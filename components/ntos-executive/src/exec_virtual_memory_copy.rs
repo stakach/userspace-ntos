@@ -600,7 +600,21 @@ impl ExecNtHandler {
         if input.len() as u64 > PAGE_SIZE - address % PAGE_SIZE {
             return Err(MemoryCopyFailure::Retry(STATUS_ACCESS_VIOLATION));
         }
-        self.prepare_copy_page_checked(pi, address, FaultAccess::Write, PrepareMode::Capture)?;
+        // The service may already have taken effect, so its output cannot wait for a paging file.
+        let named = self.routed_input_pagein.take();
+        let prepared =
+            self.prepare_copy_page_checked(pi, address, FaultAccess::Write, PrepareMode::Capture);
+        let away = self.routed_input_pagein.is_some_and(|input| {
+            input.source == nt_syscall::input_pagein::InputPageSource::PagingFile
+        });
+        if away || named.is_some() {
+            self.routed_input_pagein = named;
+        }
+        if away {
+            return crate::service_sec_image::pagefile_work::write(self, pi, address, input)
+                .map_err(MemoryCopyFailure::Retry);
+        }
+        prepared?;
         let ctx = self
             .loop_ctx
             .and_then(|ctx| ctx.for_process(pi))

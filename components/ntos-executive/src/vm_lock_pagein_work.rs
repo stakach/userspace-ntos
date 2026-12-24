@@ -25,6 +25,8 @@ struct Work {
     base_pointer: u64,
     size_pointer: u64,
     token: Option<u64>,
+    /// Waiting for the next page to come back from a paging file.
+    away: Option<u64>,
     phase: Phase,
     resume_ip: u64,
     sp: u64,
@@ -74,7 +76,7 @@ pub(crate) unsafe fn submit(
     if index.is_none() && rows.try_reserve(1).is_err() { return Err(RESOURCES); }
     let park = root_reply_park::RootReplyPark::prepare().ok_or(RESOURCES)?;
     let work = Work { owner, progress: VmLockPageContinuation::new(owner, range), range,
-        map_type, base_pointer, size_pointer, token: None, phase: Phase::Scan,
+        map_type, base_pointer, size_pointer, token: None, away: None, phase: Phase::Scan,
         resume_ip, sp, flags, native_call_transport };
     match index { Some(index) => rows[index] = Some(work), None => rows.push(Some(work)) }
     park.commit();
@@ -160,6 +162,20 @@ pub(crate) unsafe fn page_completed(
     true
 }
 
+/// The paging-file worker reports that the page this row stopped at can be used, or why not. A
+/// row that was cancelled meanwhile has no use for it.
+pub(crate) unsafe fn page_returned(token: u64, result: Result<(), u32>) {
+    let rows = &mut *core::ptr::addr_of_mut!(WORK);
+    let Some(work) = rows.iter_mut().flatten().find(|work| work.away == Some(token)) else {
+        return;
+    };
+    work.away = None;
+    if let Err(status) = result {
+        work.phase = Phase::ReadyReply(status);
+    }
+    NEXT.store(monotonic_time_100ns(), Ordering::Release);
+}
+
 unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
     let owner = work.owner;
     let cancelled = spawn_hosts::shared_ingress::owner::runtime::hosted_reply_cancelled(owner.reply())
@@ -171,6 +187,7 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
     match work.phase {
         Phase::Scan => {
             if cancelled { work.phase = Phase::Cancel; return; }
+            if work.away.is_some() { return; }
             let target_pi = owner.target_pi();
             if let nt_user_host::process_identity::ProcessGeneration::Hosted(generation) =
                 owner.target().generation
@@ -196,6 +213,14 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                 work.phase = Phase::ReadyReply(status);
                 return;
             };
+            if crate::service_sec_image::pagefile_work::is_away(target_pi, page) {
+                match crate::service_sec_image::pagefile_work::submit_for_vm_lock(
+                    handler, target_pi, page) {
+                    Ok(token) => work.away = Some(token),
+                    Err(status) => work.phase = Phase::ReadyReply(status),
+                }
+                return;
+            }
             let info = match handler.query_memory_basic_information(target_pi, page) {
                 Ok(info) => info,
                 Err(status) => { work.phase = Phase::ReadyReply(status); return; }
