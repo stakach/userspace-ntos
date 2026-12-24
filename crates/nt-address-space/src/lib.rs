@@ -24,6 +24,7 @@ pub mod private_fault;
 pub mod commitment;
 pub mod protection;
 pub mod query;
+pub mod range_information;
 pub mod image_view_placement;
 pub mod page_table_span;
 pub mod scratch;
