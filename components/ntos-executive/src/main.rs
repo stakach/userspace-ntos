@@ -5329,9 +5329,8 @@ fn image_writecopy_cow_spec(passed: &mut u64) {
 /// the recycled-frame cache, grow instead; their allocation and consistency failures are gate errors.
 /// This makes exhaustion a RED SPEC rather than a mystery.
 fn vm_pool_headroom_spec(passed: &mut u64) {
-    let untyped_used = UT_RETYPE_LIVE_BYTES.load(Ordering::Relaxed);
     let untyped_total = UT_TOTAL_BYTES.load(Ordering::Relaxed);
-    let untyped_free = untyped_total.saturating_sub(untyped_used);
+    let untyped_free = root_untyped_free_bytes();
     // The root heap commits pages as allocations need them, so what it has mapped above the
     // bump mark says little; what it can still obtain is the bound.
     let executive_heap_remaining = allocator::obtainable();
@@ -9615,15 +9614,16 @@ const EXECUTIVE_SCRATCH_LAYOUT: nt_address_space::scratch::ScratchWindowLayout =
 // surfacing as a mysterious `STATUS_INSUFFICIENT_RESOURCES`.
 /// Cumulative successful bytes carved out of the single boot Untyped (`CAP_INIT_UNTYPED`; size from
 /// BootInfo).
-/// This is diagnostic churn: live runway is tracked separately because root-cap delete can return
-/// typed objects to the parent Untyped and recycled root slots can be retyped again.
+/// This is diagnostic churn.
 pub(crate) static UT_RETYPE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UT_RETYPE_CALLS: AtomicU64 = AtomicU64::new(0);
 /// Live bytes currently represented by root-CNode slots that were produced by retyping the boot
-/// Untyped. This is the resource value used by the VM pool gate and SEC_IMAGE pressure throttling.
+/// Untyped. A deleted object's bytes leave this count but are not available again.
 pub(crate) static UT_RETYPE_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UT_RETYPE_LIVE_HIGH_WATER: AtomicU64 = AtomicU64::new(0);
 pub(crate) static UT_RETYPE_RELEASED_BYTES: AtomicU64 = AtomicU64::new(0);
+/// How far the kernel has carved into the boot Untyped. Only this says what is left.
+static UT_WATERMARK_BYTES: AtomicU64 = AtomicU64::new(0);
 /// The boot Untyped's size, published by the kernel in `BootInfo.untyped_list[..]` (the one
 /// non-device untyped). Read at `_start`; 0 until then.
 pub(crate) static UT_TOTAL_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -9685,7 +9685,28 @@ fn note_retype_attempt(untyped: u64) {
     UT_RETYPE_CALLS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Follow the kernel's own rule for a retype of the boot Untyped.
+fn advance_untyped_mark(untyped: u64, obj: u64, bits: u32, num: u32) {
+    if untyped != CAP_INIT_UNTYPED {
+        return;
+    }
+    // The first retypes come before BootInfo has been read.
+    let total = match UT_TOTAL_BYTES.load(Ordering::Relaxed) {
+        0 => u64::MAX,
+        total => total,
+    };
+    if let Some(mark) = nt_memory_manager::untyped_watermark::after_retype(
+        UT_WATERMARK_BYTES.load(Ordering::Relaxed),
+        total,
+        retype_object_bytes(obj, bits),
+        u64::from(num),
+    ) {
+        UT_WATERMARK_BYTES.store(mark, Ordering::Relaxed);
+    }
+}
+
 fn note_retype_success(untyped: u64, obj: u64, bits: u32, num: u32, dest: u64) {
+    advance_untyped_mark(untyped, obj, bits, num);
     if untyped != CAP_INIT_UNTYPED {
         return;
     }
@@ -9746,12 +9767,7 @@ pub(crate) fn print_pool_census(tag: &[u8]) {
     print_str(b"KiB/");
     print_u64(UT_TOTAL_BYTES.load(Ordering::Relaxed) >> 10);
     print_str(b"KiB ut-free=");
-    print_u64(
-        UT_TOTAL_BYTES
-            .load(Ordering::Relaxed)
-            .saturating_sub(live_untyped)
-            >> 10,
-    );
+    print_u64(root_untyped_free_bytes() >> 10);
     print_str(b"KiB ut-cum=");
     print_u64(cumulative_untyped >> 10);
     print_str(b"KiB ut-live-hw=");
@@ -12329,12 +12345,7 @@ unsafe fn alloc_frame() -> u64 {
     print_str(b" cspace-free=");
     print_u64(root_slot_available_count());
     print_str(b" untyped-free-KiB=");
-    print_u64(
-        UT_TOTAL_BYTES
-            .load(Ordering::Relaxed)
-            .saturating_sub(UT_RETYPE_LIVE_BYTES.load(Ordering::Relaxed))
-            >> 10,
-    );
+    print_u64(root_untyped_free_bytes() >> 10);
     print_str(b"\n");
     if slot != 0 {
         recycle_deleted_root_slot(slot);
@@ -14666,6 +14677,7 @@ unsafe fn untyped_retype_from_r(untyped: u64, obj: u64, bits: u32, num: u32, des
     );
     let label = reply >> 12;
     if label == 0 {
+        advance_untyped_mark(untyped, obj, bits, num);
         root_slot_note_occupied(dest);
     }
     label
@@ -14936,11 +14948,11 @@ fn heap_commit_refusal_reportable() -> bool {
     HEAP_COMMIT_REFUSAL_REPORTS.fetch_add(1, Ordering::Relaxed) < HEAP_COMMIT_REFUSAL_REPORT_LIMIT
 }
 
-/// Bytes the boot Untyped can still back, as the root executive accounts them.
+/// Bytes the boot Untyped can still back.
 pub(crate) fn root_untyped_free_bytes() -> u64 {
     UT_TOTAL_BYTES
         .load(Ordering::Relaxed)
-        .saturating_sub(UT_RETYPE_LIVE_BYTES.load(Ordering::Relaxed))
+        .saturating_sub(UT_WATERMARK_BYTES.load(Ordering::Relaxed))
 }
 
 /// Map one contiguous root heap span, or nothing. This path uses only cap/syscall/static

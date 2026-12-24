@@ -5,6 +5,10 @@ use super::*;
 /// Memory is low below this, well before an allocation can fail.
 const LOW_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Untyped memory no page may take. Page tables and other kernel objects can only come from
+/// there, and a page can also come from a trimmed one.
+const KERNEL_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
+
 const HELD_CHUNK_BITS: u32 = 24;
 /// 16 MiB chunks kept from the system for a test, like the NT loader's /BURNMEMORY. The kernel
 /// hands out memory in powers of two, so a guest with a little less RAM does not run low.
@@ -45,7 +49,13 @@ pub(crate) unsafe fn hold_memory() {
 pub(crate) fn available_bytes() -> u64 {
     // SAFETY: only the root service thread uses the free frames.
     let free = unsafe { (&*core::ptr::addr_of!(VM_FREE_FRAMES)).available() } as u64;
-    root_untyped_free_bytes().saturating_add(free * nt_address_space::PAGE_SIZE)
+    root_untyped_free_bytes()
+        .saturating_sub(KERNEL_OBJECT_BYTES)
+        .saturating_add(free * nt_address_space::PAGE_SIZE)
+}
+
+pub(crate) fn pages_may_use_untyped() -> bool {
+    root_untyped_free_bytes() > KERNEL_OBJECT_BYTES
 }
 
 pub(crate) fn is_low() -> bool {

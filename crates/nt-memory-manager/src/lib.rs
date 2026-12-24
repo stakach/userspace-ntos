@@ -45,6 +45,7 @@ mod shared_image_mapping;
 pub use shared_image_mapping::SharedImageMappingIdentity;
 pub mod alias_transition;
 pub mod frame_acquisition;
+pub mod untyped_watermark;
 mod commit;
 mod copy_context;
 pub mod data_section;

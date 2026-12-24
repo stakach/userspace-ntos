@@ -73,10 +73,10 @@ on:
         type: boolean
         default: false
       held_memory_mib:
-        description: Memory the executive leaves unused; 352 leaves the desktop less than it needs, so it has to page
+        description: Memory the executive leaves unused; 144 leaves the desktop less than it needs, so it has to page
         type: choice
         default: '0'
-        options: ['0', '352']
+        options: ['0', '144']
       require_delay_route:
         description: Require NtDelayExecution to park in CALLS and settle through the slot-2 timer worker on each boot
         type: boolean
