@@ -14,15 +14,7 @@ unsafe fn current_stack_span(address: u64, length: usize) -> bool {
     }
     let Some(end) = address.checked_add(length as u64) else { return false; };
     let marker = 0u8;
-    let stack = nt_compat_exports::memory::component_stack_limits(
-        core::ptr::addr_of!(marker) as u64,
-        WIN32K_STACK_VADDR,
-        WIN32K_STACK_BYTES,
-        WIN32K_LANE_ARENA_VADDR,
-        WIN32K_LANE_STRIDE,
-        WIN32K_LANE_STACK_FRAMES * 0x1000,
-        WIN32K_LANE_CAPACITY,
-    );
+    let stack = provider_lane_stack_limits(core::ptr::addr_of!(marker) as u64);
     stack.is_some_and(|(low, high)| address >= low && end <= high)
 }
 

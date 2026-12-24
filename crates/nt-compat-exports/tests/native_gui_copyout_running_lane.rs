@@ -6,8 +6,8 @@ const SERVICE: &str = include_str!("../../../components/ntos-executive/src/servi
 
 #[test]
 fn ordinary_gui_retry_uses_its_exact_running_lane() {
-    let begin = RESUME.find("if let Some(ticket) = win32k_glue::ordinary_gui_copyout_owner::next_retry()")
-        .expect("GUI retry owner is scheduled");
+    let begin = RESUME.find("unsafe fn drive_gui_copyout(")
+        .expect("GUI retry owner is driven");
     let path = &RESUME[begin.saturating_sub(200)..begin + 500.min(RESUME.len() - begin)];
     assert!(!path.contains("if !component_execution_is_busy()"),
         "the GUI owner itself leaves the provider lane Running");

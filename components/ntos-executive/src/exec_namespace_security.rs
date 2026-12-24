@@ -17,12 +17,14 @@ impl ExecNtHandler {
     /// `ObpLookupObjectName` (`ob/obname.c`) of `(root, path)`: check every traversed Directory
     /// and, before a new name is inserted, the parent's CREATE_OBJECT right, using the captured
     /// caller subject. An existing object requires traversal but no create right, and a missing
-    /// one is an error unless the caller means to `insert` it.
+    /// one is an error unless the caller means to `insert` it. Only a caller that names a symbolic
+    /// link itself does not follow the final one (`ObpParseSymbolicLink`).
     pub(super) fn admit_named_object_directory(
         &mut self,
         caller: nt_process::native_handle::NativeHandleCaller,
         root: usize,
         path: &[u8],
+        follow_final_link: bool,
         case_insensitive: bool,
         attributes: u32,
         insert: bool,
@@ -64,7 +66,7 @@ impl ExecNtHandler {
                 check(index, DIRECTORY_TRAVERSE_ACCESS)
             };
             if let Some(index) = self.obj_resolve_authorized_case(
-                path, root, true, case_insensitive, check_traverse,
+                path, root, follow_final_link, case_insensitive, check_traverse,
             )? {
                 return Ok(NamedDirectoryAdmission::Existing(index));
             }
