@@ -388,7 +388,7 @@ pub(super) unsafe fn drain_hosted_ready(handler: *mut ExecNtHandler) -> u64 {
         }
         let t = begin();
         drained += end(Step::HostedReadyTerminals, t,
-            component_terminal::drain(&mut *handler, &mut *ctx.procs, &mut *ctx.pfilled));
+            component_terminal::drain(&mut *handler, &mut *ctx.procs));
         if crate::spawn_hosts::shared_ingress::owner::runtime::receive_child_pending() {
             break;
         }
@@ -931,7 +931,7 @@ unsafe fn reconcile_runtime(handler: &mut ExecNtHandler) -> Option<nt_kernel_exe
 unsafe fn drain_terminals(handler: *mut ExecNtHandler) -> bool {
     let ctx = (*handler).loop_ctx;
     let retired = if let Some(ctx) = ctx {
-        component_terminal::drain(&mut *handler, &mut *ctx.procs, &mut *ctx.pfilled)
+        component_terminal::drain(&mut *handler, &mut *ctx.procs)
     } else {
         0
     };

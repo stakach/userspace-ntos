@@ -210,7 +210,6 @@ impl ProcessVmRetirementIo for FinalProcessVm<'_> {
             }
             if ctx.owner_pi == pi {
                 ctx.pml4 = 0;
-                ctx.filled_pages = &mut (&mut *ctx.pfilled)[pi];
                 ctx.faults = &mut (&mut *ctx.procs)[pi].faults;
             }
             (&mut *ctx.procs)[pi] = ProcExec::empty();

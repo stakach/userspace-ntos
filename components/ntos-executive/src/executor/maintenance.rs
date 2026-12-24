@@ -158,7 +158,6 @@ pub(super) unsafe fn maintain(
     let nt_dispatcher = lp.dispatcher;
     let fault_ep = lp.ingress.fault_ep;
     let procs = &mut *lp.procs.procs;
-    let pfilled = &mut *lp.procs.pfilled;
     let exe_images = &mut *lp.images.exe_images;
     let exe_image_catalog = &mut *lp.images.exe_image_catalog;
     let hosted_loaded_images = &mut *lp.images.hosted_loaded_images;
@@ -422,7 +421,7 @@ pub(super) unsafe fn maintain(
         // A parked queued-callback turn admits the NtCallbackReturn Call itself (#382), so it
         // no longer holds back the same return deferred earlier.
         let _message = crate::ipc_message::SavedMessageBuffer::capture();
-        drain_deferred_user_callback_returns(&mut nt_handler, None, procs, pfilled);
+        drain_deferred_user_callback_returns(&mut nt_handler, CallbackDrain::BetweenEvents, procs);
     }
     #[cfg(feature = "executor-processor-number-route")]
     if file_entry_event.is_none() {
@@ -1639,7 +1638,6 @@ pub(super) unsafe fn maintain(
                     &reg,
                     ntdll,
                     procs,
-                    pfilled,
                 );
                 dump_services_start_quiesce(
                     &nt_handler,
@@ -1647,7 +1645,6 @@ pub(super) unsafe fn maintain(
                     &reg,
                     ntdll,
                     procs,
-                    pfilled,
                 );
                 dump_interactive_shell_frontier_quiesce(
                     &nt_handler,
@@ -1655,7 +1652,6 @@ pub(super) unsafe fn maintain(
                     &reg,
                     ntdll,
                     procs,
-                    pfilled,
                 );
                 print_str(b"[quiesce] no boot milestone for ~180s wall-clock -> run gate\n");
                 lp.exit.stop = lp.msg.m1;
@@ -1674,7 +1670,6 @@ pub(super) unsafe fn maintain(
                 &reg,
                 ntdll,
                 procs,
-                pfilled,
             );
             dump_services_start_quiesce(
                 &nt_handler,
@@ -1682,7 +1677,6 @@ pub(super) unsafe fn maintain(
                 &reg,
                 ntdll,
                 procs,
-                pfilled,
             );
             dump_interactive_shell_frontier_quiesce(
                 &nt_handler,
@@ -1690,7 +1684,6 @@ pub(super) unsafe fn maintain(
                 &reg,
                 ntdll,
                 procs,
-                pfilled,
             );
             print_str(b"[deadman] nested receive confirmed watchdog -> run gate\n");
             lp.exit.stop = lp.msg.m1;

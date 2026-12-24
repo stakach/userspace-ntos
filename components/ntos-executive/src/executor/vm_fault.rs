@@ -22,8 +22,6 @@ pub(super) unsafe fn vm_fault(
     let nt_dispatcher = lp.dispatcher;
     let fault_ep = lp.ingress.fault_ep;
     let procs = &mut *lp.procs.procs;
-    let pfilled = &mut *lp.procs.pfilled;
-    let filled_pages = &mut *lp.procs.filled_pages;
     let generic_sections = lp.images.generic_sections;
     let dll_pe_store = &mut *lp.images.dll_pe_store;
     let reg = &mut *lp.images.reg;
@@ -44,14 +42,14 @@ pub(super) unsafe fn vm_fault(
         // This is a valid caller making an invalid memory access, not stale ingress.
         // Debugger delivery retains the fault Reply; containment must cancel it otherwise.
         if dbgk_forward_exception(nt_handler, pi, nt_process::dbgk::ExceptionRecord::access_violation( lp.msg.m0, if lp.msg.m3 & 0x10 != 0 { 8 } else if lp.msg.m3 & 0x2 != 0 { 1 } else { 0 }, addr, )) && dbgk_block_and_park(
-            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-            filled_pages, pi, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, lp.msg.m0, 0, 0, &mut lp.msg,
+            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+            pi, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, lp.msg.m0, 0, 0, &mut lp.msg,
         )?
         {
             return ControlFlow::Break(Turn::Next);
         }
         if deliver_to_user(
-            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pfilled, filled_pages, pi, event_runtime.tcb,
+            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pi, event_runtime.tcb,
             page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::AccessViolation),
             lp.msg.m0, ntdll, &mut lp.msg,
         )? {
@@ -256,7 +254,6 @@ pub(super) unsafe fn vm_fault(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, lp.msg.m0,
             )?;
@@ -307,7 +304,6 @@ pub(super) unsafe fn vm_fault(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, lp.msg.m0,
             )?;
@@ -341,8 +337,8 @@ pub(super) unsafe fn vm_fault(
         // address. Forwarded BEFORE either terminal branch below so a debugger sees the
         // crash whichever one this process takes. No-op when nothing debugs it.
         if dbgk_forward_exception(nt_handler, pi, nt_process::dbgk::ExceptionRecord::access_violation( lp.msg.m0, if lp.msg.m3 & 0x10 != 0 { 8 } else if lp.msg.m3 & 0x2 != 0 { 1 } else { 0 }, addr, )) && dbgk_block_and_park(
-            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-            filled_pages, pi, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, lp.msg.m0, 0, 0, &mut lp.msg,
+            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+            pi, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, lp.msg.m0, 0, 0, &mut lp.msg,
         )?
         {
             // BLOCKED on the debugger's continue; the next event is already received. A
@@ -350,7 +346,7 @@ pub(super) unsafe fn vm_fault(
             return ControlFlow::Break(Turn::Next);
         }
         if deliver_to_user(
-            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pfilled, filled_pages, pi, event_runtime.tcb,
+            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pi, event_runtime.tcb,
             page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::AccessViolation),
             lp.msg.m0, ntdll, &mut lp.msg,
         )? {
@@ -407,7 +403,6 @@ pub(super) unsafe fn vm_fault(
                     procs[pi].faults = lp.exit.faults;
                     procs[pi].first = lp.exit.first;
                     procs[pi].ntfaults = lp.exit.ntfaults;
-                    pfilled[pi] = *filled_pages;
                     let _ = finalize_service_loop_state(&mut nt_handler);
                     let (nb, nmi, nm0, nm1, nm2, nm3) =
                         reply_receive(
@@ -450,7 +445,6 @@ pub(super) unsafe fn vm_fault(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             let (nb, nmi, nm0, nm1, nm2, nm3) =
                 reply_receive(
                     &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || (local().reply_main_slot.load(Ordering::Relaxed), 0, 0, 0, 0, 0),
@@ -465,8 +459,8 @@ pub(super) unsafe fn vm_fault(
         }
         Ok(Some(_)) => {
             if dispatch_first_chance(
-                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-                filled_pages, pi, event_runtime.tcb,
+                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+                pi, event_runtime.tcb,
                 page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::StackOverflow),
                 lp.msg.m0, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, ntdll, &mut lp.msg,
             )? {
@@ -548,7 +542,6 @@ pub(super) unsafe fn vm_fault(
                     procs[pi].faults = lp.exit.faults;
                     procs[pi].first = lp.exit.first;
                     procs[pi].ntfaults = lp.exit.ntfaults;
-                    pfilled[pi] = *filled_pages;
                     let _ = finalize_service_loop_state(&mut nt_handler);
                     let (nb, nmi, nm0, nm1, nm2, nm3) =
                         reply_receive(
@@ -595,8 +588,8 @@ pub(super) unsafe fn vm_fault(
             note_boot_progress(BootProgress::PageMappingPublished);
             lp.exit.faults += 1;
             if dispatch_first_chance(
-                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-                filled_pages, pi, event_runtime.tcb,
+                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+                pi, event_runtime.tcb,
                 page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::GuardPage),
                 lp.msg.m0, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, ntdll, &mut lp.msg,
             )? {
@@ -639,8 +632,8 @@ pub(super) unsafe fn vm_fault(
         Ok(false) => {}
         Err(status) => {
             if dispatch_first_chance(
-                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-                filled_pages, pi, event_runtime.tcb,
+                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+                pi, event_runtime.tcb,
                 page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::InPageError(status)),
                 lp.msg.m0, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, ntdll, &mut lp.msg,
             )? {
@@ -659,7 +652,6 @@ pub(super) unsafe fn vm_fault(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             let (nb, nmi, nm0, nm1, nm2, nm3) = reply_receive(
                 &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || (local().reply_main_slot.load(Ordering::Relaxed), 0, 0, 0, 0, 0),
             )?;
@@ -677,8 +669,8 @@ pub(super) unsafe fn vm_fault(
             print_hex(status);
             print_str(b"\n");
             if dispatch_first_chance(
-                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-                filled_pages, pi, event_runtime.tcb, page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::from_access_fault_status(status)),
+                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+                pi, event_runtime.tcb, page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::from_access_fault_status(status)),
                 lp.msg.m0, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, ntdll, &mut lp.msg,
             )? {
                 return ControlFlow::Break(Turn::Next);
@@ -721,7 +713,6 @@ pub(super) unsafe fn vm_fault(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             let (nb, nmi, nm0, nm1, nm2, nm3) = reply_receive(
                 &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || (local().reply_main_slot.load(Ordering::Relaxed), 0, 0, 0, 0, 0),
             )?;
@@ -739,8 +730,8 @@ pub(super) unsafe fn vm_fault(
             print_hex(status);
             print_str(b"\n");
             if dispatch_first_chance(
-                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-                filled_pages, pi, event_runtime.tcb, page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::from_access_fault_status(status)),
+                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+                pi, event_runtime.tcb, page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::from_access_fault_status(status)),
                 lp.msg.m0, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, ntdll, &mut lp.msg,
             )? {
                 return ControlFlow::Break(Turn::Next);
@@ -764,7 +755,6 @@ pub(super) unsafe fn vm_fault(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             let (nb, nmi, nm0, nm1, nm2, nm3) = reply_receive(
                 &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || (local().reply_main_slot.load(Ordering::Relaxed), 0, 0, 0, 0, 0),
             )?;
@@ -813,8 +803,8 @@ pub(super) unsafe fn vm_fault(
             print_hex(status);
             print_str(b"\n");
             if dispatch_first_chance(
-                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-                filled_pages, pi, event_runtime.tcb, page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::from_access_fault_status(status)),
+                &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+                pi, event_runtime.tcb, page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::from_access_fault_status(status)),
                 lp.msg.m0, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, ntdll, &mut lp.msg,
             )? {
                 return ControlFlow::Break(Turn::Next);
@@ -975,8 +965,8 @@ pub(super) unsafe fn vm_fault(
         // DbgkForwardException (same shape as the null-deref site above): report the
         // unmapped-address access violation to a debugger BEFORE either terminal branch.
         if dbgk_forward_exception(nt_handler, pi, nt_process::dbgk::ExceptionRecord::access_violation( lp.msg.m0, if lp.msg.m3 & 0x10 != 0 { 8 } else if lp.msg.m3 & 0x2 != 0 { 1 } else { 0 }, addr, )) && dbgk_block_and_park(
-            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-            filled_pages, pi, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, lp.msg.m0, 0, 0, &mut lp.msg,
+            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+            pi, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, lp.msg.m0, 0, 0, &mut lp.msg,
         )?
         {
             // BLOCKED on the debugger's continue; the next event is already received. A
@@ -984,7 +974,7 @@ pub(super) unsafe fn vm_fault(
             return ControlFlow::Break(Turn::Next);
         }
         if deliver_to_user(
-            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pfilled, filled_pages, pi, event_runtime.tcb,
+            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pi, event_runtime.tcb,
             page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::AccessViolation),
             lp.msg.m0, ntdll, &mut lp.msg,
         )? {
@@ -1004,7 +994,6 @@ pub(super) unsafe fn vm_fault(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             if !cfg!(feature = "mup-provider-kernel-only")
                 && (live_top_badges(&nt_handler) & !(lp.parks.crash_parked | lp.parks.wait_parked)) == 0
                 && !pre_user_shell_frontier_pending(
@@ -1092,7 +1081,6 @@ pub(super) unsafe fn vm_fault(
             procs[pi].faults = lp.exit.faults;
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
-            pfilled[pi] = *filled_pages;
             WINLOGON_POST_LOGON_MILESTONE_PARK.store(lp.msg.m0, Ordering::Relaxed);
             WINLOGON_POST_LOGON_MILESTONE_CR2.store(addr, Ordering::Relaxed);
             // A parked winlogon is process-local until every other live owner is parked or
@@ -1134,7 +1122,7 @@ pub(super) unsafe fn vm_fault(
     // (lsass' LSA-init DLL tree ran past the 500s timeout). Instead of filling ONLY the
     // faulting page, fill+map a forward RUN of consecutive same-image pages in this one
     // round-trip. Every extra page is filled EXACTLY as its own demand fault would (same
-    // fill_image_page/rights/cache/mirror/filled_pages bookkeeping) — pure correctness
+    // fill_image_page/rights/cache/mirror bookkeeping) — pure correctness
     // preservation — so when the process resumes it finds the next pages already present and
     // does NOT re-fault them. This cuts the per-process round-trip count by ~BATCH×.
     //
@@ -1249,8 +1237,8 @@ pub(super) unsafe fn vm_fault(
     if allocation_failed {
         let status = image_fault_status;
         if dispatch_first_chance(
-            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pfilled,
-            filled_pages, pi, event_runtime.tcb, page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::from_access_fault_status(status)),
+            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
+            pi, event_runtime.tcb, page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::from_access_fault_status(status)),
             lp.msg.m0, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, ntdll, &mut lp.msg,
         )? {
             return ControlFlow::Break(Turn::Next);
@@ -1267,7 +1255,6 @@ pub(super) unsafe fn vm_fault(
     procs[pi].faults = lp.exit.faults;
     procs[pi].first = lp.exit.first;
     procs[pi].ntfaults = lp.exit.ntfaults;
-    pfilled[pi] = *filled_pages;
     let (nb, nmi, nm0, nm1, nm2, nm3) = reply_receive(
         &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || (local().reply_main_slot.load(Ordering::Relaxed), 0, 0, 0, 0, 0),
     )?;

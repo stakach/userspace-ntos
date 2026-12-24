@@ -298,7 +298,7 @@ pub(crate) unsafe fn progress_receive_page_holder(
             .active_dispatch_identity(identity.dispatch.lane), (*handler).loop_ctx,
     ) {
         terminal_drained = component_terminal::drain_exact_page_holder(
-            &mut *handler, &mut *ctx.procs, &mut *ctx.pfilled, identity, dispatch,
+            &mut *handler, &mut *ctx.procs, identity, dispatch,
         );
     }
     let after = receive_page_holder_receipt(identity);

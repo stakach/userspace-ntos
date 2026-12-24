@@ -74,7 +74,7 @@ fn retained_dpi_output_refusal_names_exact_first_stage_and_return_error() {
         && copyback.contains("dispatch_id"),
         "DPI copyback must distinguish missing handler proof from failed retention or a client write");
 
-    let terminal_output = between(TERMINAL, "let effect = match (procs.get(pi), pfilled.get_mut(pi)) {",
+    let terminal_output = between(TERMINAL, "let effect = match procs.get(pi) {",
         "let action = nt_user_callback::decide_completed_callback(");
     assert!(terminal_output.contains("effect != nt_user_callback::CompletedEffect::Settled")
         && terminal_output.contains(&format!("win32k_staged_output::{TRACE_POLICY}(dispatch.ssn)"))

@@ -7888,43 +7888,6 @@ static WL_WORKER_FAULTS: AtomicU64 = AtomicU64::new(0);
 /// NtQueryInformationThread(ThreadBasicInformation) — proves the NULL-deref is gone.
 static WL_LISTENER_TEB_QUERIED: AtomicU64 = AtomicU64::new(0);
 
-static PFILLED_ALLOCATION_FAILURES: AtomicU64 = AtomicU64::new(0);
-
-/// Per-hosted-process demand-fill bookkeeping (page VA per fault index), one row per admitted
-/// hosted process. Kept off the bounded rootserver stack, but no longer as a fixed BSS matrix:
-/// `service_sec_image` sizes this vector for the runtime process-index window.
-static mut PFILLED: alloc::vec::Vec<[u64; 512]> = alloc::vec::Vec::new();
-
-unsafe fn reset_pfilled_work(slots: usize) -> Option<&'static mut [[u64; 512]]> {
-    let pfilled = &mut *core::ptr::addr_of_mut!(PFILLED);
-    pfilled.clear();
-    if pfilled.try_reserve(slots).is_err() {
-        PFILLED_ALLOCATION_FAILURES.fetch_add(1, Ordering::Relaxed);
-        return None;
-    }
-    while pfilled.len() < slots {
-        pfilled.push([0u64; 512]);
-    }
-    Some(pfilled.as_mut_slice())
-}
-
-fn pfilled_work_stats() -> (usize, usize, u64) {
-    unsafe {
-        let pfilled = &*core::ptr::addr_of!(PFILLED);
-        (
-            pfilled.len(),
-            pfilled.capacity(),
-            PFILLED_ALLOCATION_FAILURES.load(Ordering::Relaxed),
-        )
-    }
-}
-/// SERVICE 10 stack relief: the per-iteration `filled_pages` working buffer is copied to/from the
-/// current process's `PFILLED` row around each dispatch, but the loop itself only needs one active
-/// row at a time. Keeping this buffer out of the rootserver stack avoids the historical stack-guard
-/// overflow on the deep FAT walk path while the persistent per-process rows now live in a growable
-/// heap-backed slice.
-static mut FILLED_WORK: [u64; 512] = [0u64; 512];
-
 /// Persistent read-only FAT FILE_OBJECT state. Read-only file data stays on the boot FAT volume,
 /// but synchronous `NtReadFile(NULL ByteOffset)`, `FilePositionInformation`, and duplicated handles
 /// still need a shared FILE_OBJECT current byte offset.
@@ -10066,19 +10029,12 @@ pub(crate) fn print_pool_census(tag: &[u8]) {
     print_u64(dll_pe_store.allocation_failures);
     let (proc_scratch_len, proc_scratch_cap, proc_scratch_fails) =
         service_sec_image::service_procs_work_stats();
-    let (pfilled_len, pfilled_cap, pfilled_fails) = pfilled_work_stats();
     print_str(b" proc-scratch=");
     print_u64(proc_scratch_len as u64);
     print_str(b"/");
     print_u64(proc_scratch_cap as u64);
     print_str(b"/");
     print_u64(proc_scratch_fails);
-    print_str(b":");
-    print_u64(pfilled_len as u64);
-    print_str(b"/");
-    print_u64(pfilled_cap as u64);
-    print_str(b"/");
-    print_u64(pfilled_fails);
     let (tp_trace_len, tp_trace_cap, tp_trace_fails, tp_trace_misses) =
         tp_worker_slot_event_trace_row_stats();
     print_str(b" tp-worker-event-rows=");
@@ -24843,7 +24799,6 @@ struct LiveProcessPaging {
     pid: u32,
     pml4: u64,
     generation: u64,
-    filled_pages: *mut [u64; 512],
     faults: *mut u64,
 }
 
@@ -24862,7 +24817,6 @@ struct ExecLoopCtx {
     /// Every hosted process's trusted mechanism state. Cross-process VM services select the target
     /// PML4/scratch through the access-checked target pid rather than the caller's active context.
     procs: *mut [ProcExec],
-    pfilled: *mut [[u64; 512]],
     /// The DLL registry (csrsrv/basesrv/winsrv + the Win32 client stack): name→index resolution,
     /// per-DLL file/section-handle tracking, and image-info synthesis for the file/section fakes.
     reg: *mut nt_dll_registry::Registry,
@@ -24879,7 +24833,6 @@ struct ExecLoopCtx {
     /// static leaf metadata at spawn time.
     exe_image_catalog: *mut nt_exe_image::OwnedHostedImageCatalog<HOSTED_PROCESS_IMAGE_CAP>,
     /// The active process's demand-fill bookkeeping, shared by faults and checked native copies.
-    filled_pages: *mut [u64; 512],
     faults: *mut u64,
     /// The faulting image's persistent executive scratch base (smss's), and the two images
     /// NtQueryDefaultLocale may demand-fill from (the main image at `img_base` up to
@@ -24924,17 +24877,14 @@ impl ExecLoopCtx {
                 && generation == self.owner_generation).then_some(self);
         }
         let layout = (&*self.hosted_loaded_images).layout_by_pi(pi)?;
-        let (filled_pages, faults) = if selection == nt_memory_manager::CopyBookkeeping::Live {
+        let faults = if selection == nt_memory_manager::CopyBookkeeping::Live {
             let live = self.live_paging?;
             if target.pml4 != live.pml4 || pid != live.pid || generation != live.generation {
                 return None;
             }
-            (live.filled_pages, live.faults)
+            live.faults
         } else {
-            (
-                (&mut *self.pfilled).get_mut(pi)? as *mut [u64; 512],
-                &mut target.faults as *mut u64,
-            )
+            &mut target.faults as *mut u64
         };
         Some(Self {
             owner_pi: pi,
@@ -24944,7 +24894,6 @@ impl ExecLoopCtx {
             scratch_base: target.scratch_base,
             img_base: layout.base(),
             img_end: layout.end(),
-            filled_pages,
             faults,
             ..self
         })
@@ -24967,13 +24916,10 @@ impl ExecLoopCtx {
                 // locals rather than publishing them into the retired or reused process slot.
                 self.live_paging = None;
                 self.pml4 = 0;
-                self.filled_pages = &mut (&mut *self.pfilled)[live.pi];
                 self.faults = &mut target.faults;
                 return self;
             }
             target.faults = *live.faults;
-            (&mut *self.pfilled)[live.pi] = *live.filled_pages;
-            self.filled_pages = &mut (&mut *self.pfilled)[live.pi];
             self.faults = &mut target.faults;
             self.live_paging = None;
         }

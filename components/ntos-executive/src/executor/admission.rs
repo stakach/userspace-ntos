@@ -66,8 +66,6 @@ pub(super) unsafe fn admit<'a>(
     let mut nt_handler = &mut *lp.handler;
     let fault_ep = lp.ingress.fault_ep;
     let procs = &mut *lp.procs.procs;
-    let pfilled = &mut *lp.procs.pfilled;
-    let filled_pages = &mut *lp.procs.filled_pages;
     let primary_pi = lp.procs.primary_pi;
     let exe_image_catalog = &mut *lp.images.exe_image_catalog;
     let hosted_loaded_images = &mut *lp.images.hosted_loaded_images;
@@ -264,7 +262,7 @@ pub(super) unsafe fn admit<'a>(
     // historical boot-frontier count; quiesce is driven by wait/crash/stall predicates above.
     // Select the hosted process this fault/syscall came from (0 = smss, CSRSS_BADGE = csrss) and
     // LOAD its state into the working locals. pml4/scratch_base/img_end/pe are immutable per
-    // process (shadow the params); faults/first/ntfaults/filled_pages are mutable (SAVED back
+    // process (shadow the params); faults/first/ntfaults are mutable (SAVED back
     // before every recv below).
     // The N-threads-per-process multiplex: SVC_LISTENER_BADGE is services' (pi 3) RPC listener
     // thread — same VSpace/image/pml4 as services' main thread, but a DIFFERENT stack + TEB. It's
@@ -401,8 +399,8 @@ pub(super) unsafe fn admit<'a>(
     if PM_TERMINATE_THREAD_NO_REPLY.load(Ordering::Relaxed) != 0 && lp.msg.badge < 64 {
         PM_POST_TERM_CONTINUED_BADGES.fetch_or(1u64 << lp.msg.badge, Ordering::Relaxed);
     }
-    // LOUD overflow guard: `pi` still indexes the core process/fault scratch slices
-    // (`procs` / `pfilled`, sized to MAX_PI). Dynamic hosted processes are admitted through the
+    // LOUD overflow guard: `pi` still indexes the core process slice
+    // (`procs`, sized to MAX_PI). Dynamic hosted processes are admitted through the
     // catalog/runtime tables; if one ever exceeds this remaining executive ceiling this panics
     // with a clear file:line instead of indexing outside the admitted process window.
     assert!(
@@ -473,7 +471,6 @@ pub(super) unsafe fn admit<'a>(
     lp.exit.faults = procs[pi].faults;
     lp.exit.first = procs[pi].first;
     lp.exit.ntfaults = procs[pi].ntfaults;
-    *filled_pages = pfilled[pi];
     let memory_generation = exe_image_catalog.get_by_pi(pi)
         .expect("event process retains its executable identity").generation;
     let memory_pid = nt_handler.capture_process_identity(pi)
@@ -487,11 +484,9 @@ pub(super) unsafe fn admit<'a>(
             pid: memory_pid,
             pml4,
             generation: memory_generation,
-            filled_pages: filled_pages as *mut [u64; 512],
             faults: &mut lp.exit.faults as *mut u64,
         }),
         pml4,
-        filled_pages: filled_pages as *mut [u64; 512],
         faults: &mut lp.exit.faults as *mut u64,
         scratch_base,
         img_end,

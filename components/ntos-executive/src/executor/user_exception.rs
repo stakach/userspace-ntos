@@ -82,8 +82,6 @@ pub(super) unsafe fn deliver_to_user(
     ingress: &mut Ingress,
     nt_handler: &mut ExecNtHandler,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
-    filled_pages: &[u64; 512],
     pi: usize,
     tcb: u64,
     fault: nt_thread_start::user_exception::HardwareFault,
@@ -99,7 +97,6 @@ pub(super) unsafe fn deliver_to_user(
     procs[pi].faults = exit.faults;
     procs[pi].first = exit.first;
     procs[pi].ntfaults = exit.ntfaults;
-    pfilled[pi] = *filled_pages;
     let _ = finalize_service_loop_state(nt_handler);
     let fault_ep = ingress.fault_ep;
     let (nb, nmi, nm0, nm1, nm2, nm3) = receive(
@@ -157,8 +154,6 @@ pub(super) unsafe fn dispatch_first_chance(
     ingress: &mut Ingress,
     nt_handler: &mut ExecNtHandler,
     procs: &mut [ProcExec],
-    pfilled: &mut [[u64; 512]],
-    filled_pages: &[u64; 512],
     pi: usize,
     tcb: u64,
     fault: nt_thread_start::user_exception::HardwareFault,
@@ -170,14 +165,14 @@ pub(super) unsafe fn dispatch_first_chance(
     let record = crate::user_exception_delivery::debug_record(fault, ip);
     if dbgk_forward_exception(nt_handler, pi, record)
         && dbgk_block_and_park(
-            exit, parks, ingress, nt_handler, procs, pfilled, filled_pages, pi,
+            exit, parks, ingress, nt_handler, procs, pi,
             debug_block_kind, ip, 0, 0, msg,
         )?
     {
         return ControlFlow::Continue(true);
     }
     deliver_to_user(
-        exit, ingress, nt_handler, procs, pfilled, filled_pages, pi, tcb, fault, ip, ntdll, msg,
+        exit, ingress, nt_handler, procs, pi, tcb, fault, ip, ntdll, msg,
     )
 }
 
