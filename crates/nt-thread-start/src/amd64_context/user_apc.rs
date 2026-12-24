@@ -3,16 +3,7 @@ use super::{
     LEGACY_FLOATING_POINT_BYTES,
 };
 use crate::AMD64_CONTEXT_SIZE;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UserApcContinuation {
-    NativeCall,
-    Fault {
-        resume_ip: u64,
-        resume_sp: u64,
-        resume_flags: u64,
-    },
-}
+pub use nt_types::UserApcContinuation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UserApcPayload {

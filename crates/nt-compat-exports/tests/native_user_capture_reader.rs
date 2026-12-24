@@ -173,13 +173,18 @@ fn handle_service_inline_captures_are_prepared() {
         "NtSetUuidSeed", "NtOpenEventPair", "NtQuerySymbolicLinkObject", "NtMapViewOfSection",
         "NtDebugContinue", "NtSetInformationDebugObject", "NtFsControlFile",
         "NtSetSystemInformation", "NtQueryEaFile", "NtQueryQuotaInformationFile",
-        "NtCreateIoCompletion", "NtOpenIoCompletion", "NtRemoveIoCompletion",
-        "NtQueryIoCompletion", "NtSetInformationFile", "NtQuerySystemInformationEx",
+        "NtCreateIoCompletion", "NtOpenIoCompletion", "NtQueryIoCompletion",
+        "NtSetInformationFile", "NtQuerySystemInformationEx",
     ] {
         let arm = service_arm(handler, service);
         assert!(!arm.contains("xas_read("), "{service} copies through an unprepared alias");
         assert!(arm.contains("self.capture_user"), "{service} captures through the prepared reader");
     }
+    let remove = include_str!("../../../components/ntos-executive/src/exec_remove_io_completion.rs");
+    assert!(!remove.contains("xas_read("), "a completion remove copies through an unprepared alias");
+    let timeout = remove.find("self.capture_user_u64(timeout_ptr)").expect("timeout capture");
+    assert!(timeout < remove.find("xas_try_write_buf(").expect("writes"),
+        "a capture after a write could reissue the remove");
     // NtRaiseHardError has written its response before it reads the TEB's hard-error mode.
     let hard_error = service_arm(handler, "NtRaiseHardError");
     let response = hard_error.find("self.xas_write_u32(response,").expect("response write");

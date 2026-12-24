@@ -152,6 +152,7 @@ mod loader_trace_diag;
 pub(crate) use loader_trace_diag::*;
 mod exec_handler;
 mod delay_apc;
+mod io_completion_apc;
 mod delay_execution_capture;
 use exec_handler::lpc_connection_views::PendingLpcConnectionViews;
 mod desktop_observation;
@@ -18469,6 +18470,7 @@ unsafe fn delay_timer_shutdown(handler: &ExecNtHandler) {
 }
 
 unsafe fn io_completion_cancel_thread(handler: &mut ExecNtHandler, thread_id: u64) -> bool {
+    handler.io_completion_ports.forget_thread(thread_id);
     while let Some(waiter) = (&*core::ptr::addr_of!(IO_COMPLETION_WAITERS))
         .oldest_thread_for_cancellation(thread_id) {
         if !(&mut *core::ptr::addr_of_mut!(IO_COMPLETION_WAITERS)).begin_cancel_exact(waiter) {
@@ -25041,6 +25043,16 @@ enum HostedThreadSpawnRequest {
     },
 }
 
+/// One empty completion remove waiting to park its caller.
+#[derive(Clone, Copy)]
+struct IoCompletionPark {
+    port: u32,
+    output: nt_io_completion::CompletionOutput,
+    timeout: PendingWaitTimeout,
+    /// Present only for an alertable remove.
+    user_apc: Option<nt_thread_start::amd64_context::UserApcContinuation>,
+}
+
 #[derive(Clone, Copy)]
 struct PendingWaitTimeout {
     deadline: nt_delay_execution::Deadline,
@@ -25436,13 +25448,8 @@ struct ExecNtHandler {
     delay_continuation: Option<nt_thread_start::amd64_context::UserApcContinuation>,
     /// Owned NtWaitForAlertByThreadId admission; the loop binds its live Reply after dispatch.
     thread_alert_wait: Option<nt_delay_execution::Deadline>,
-    /// Blocking completion remove side signal. `-1` means no park request; nonnegative is the
-    /// retained completion-port id to publish at the reply-cap park site.
-    io_completion_park_port: i64,
-    io_completion_key_out: u64,
-    io_completion_apc_out: u64,
-    io_completion_iosb_out: u64,
-    io_completion_timeout: PendingWaitTimeout,
+    /// Blocking completion remove side signal, published at the reply-cap park site.
+    io_completion_park: Option<IoCompletionPark>,
     /// A synchronous file-I/O completion requested signaling this real executive event. The loop
     /// consumes it after dispatch so it can also wake reply-cap parked waiters.
     io_signal_event: i64,
@@ -26384,6 +26391,21 @@ impl ExecIoCompletionPorts {
     fn wait_ready(&self, id: u32) -> Result<bool, u32> {
         // SAFETY: shared access is bounded by the borrow of this sole-owner wrapper.
         unsafe { (&*self.table).wait_ready(id) }
+    }
+
+    fn associate_thread(&mut self, id: u32, thread_id: u64) -> Result<(), u32> {
+        // SAFETY: this wrapper is the sole owner while its handler is live.
+        unsafe { (&mut *self.table).associate_thread(id, thread_id) }
+    }
+
+    fn forget_thread(&mut self, thread_id: u64) {
+        // SAFETY: this wrapper is the sole owner while its handler is live.
+        unsafe { (&mut *self.table).forget_thread(thread_id) }
+    }
+
+    fn apc_precedes_remove(&self, id: u32, thread_id: u64, packet_queued: bool) -> bool {
+        // SAFETY: shared access is bounded by the borrow of this sole-owner wrapper.
+        unsafe { (&*self.table).apc_precedes_remove(id, thread_id, packet_queued) }
     }
 }
 
@@ -27647,6 +27669,7 @@ fn build_nt_table() -> NativeServiceTable {
             // The ULONG service is routed before this status-returning dispatcher.
             (NativeService::NtGetCurrentProcessorNumberEx, 0x447),
             (NativeService::NtCancelIoFileEx, 0x300),
+            (NativeService::NtRemoveIoCompletionEx, 0x309),
             (NativeService::NtCompareObjects, 0x301),
             (NativeService::NtSetTimerResolution, 254),
             (NativeService::NtQueryTimerResolution, 0x477),

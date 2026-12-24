@@ -1,7 +1,7 @@
 extern crate std;
 
 use super::*;
-use nt_thread_start::amd64_context::UserApcContinuation;
+use nt_types::UserApcContinuation;
 use std::vec::Vec;
 
 const PACKET: CompletionPacket = CompletionPacket {
@@ -48,7 +48,10 @@ fn one_packet_fills_the_three_separate_outputs() {
 /// FILE_IO_COMPLETION_INFORMATION is {KeyContext, ApcContext, IO_STATUS_BLOCK}, 32 bytes.
 #[test]
 fn array_entries_are_thirty_two_bytes_apart() {
-    let output = CompletionOutput::Array { entries: 0x1000, removed: 0x500 };
+    let output = CompletionOutput::Array {
+        entries: 0x1000,
+        removed: 0x500,
+    };
     let (ok, writes) = stored(output, 2, usize::MAX);
     assert!(ok);
     let addresses: Vec<u64> = writes.iter().map(|(address, _)| *address).collect();
@@ -59,7 +62,10 @@ fn array_entries_are_thirty_two_bytes_apart() {
         true
     }));
     assert_eq!(count, [(0x500, 3u32.to_le_bytes().to_vec())]);
-    let wrapping = CompletionOutput::Array { entries: u64::MAX - 40, removed: 0 };
+    let wrapping = CompletionOutput::Array {
+        entries: u64::MAX - 40,
+        removed: 0,
+    };
     assert_eq!(stored(wrapping, 1, usize::MAX), (false, Vec::new()));
 }
 
@@ -73,11 +79,17 @@ fn an_apc_precedes_a_packet_until_the_thread_is_associated_with_the_port() {
     assert!(ports.apc_precedes_remove(first, 7, true));
     ports.associate_thread(first, 7).unwrap();
     assert!(!ports.apc_precedes_remove(first, 7, true));
-    assert!(ports.apc_precedes_remove(first, 7, false), "an empty port never delays an APC");
+    assert!(
+        ports.apc_precedes_remove(first, 7, false),
+        "an empty port never delays an APC"
+    );
     assert!(ports.apc_precedes_remove(first, 8, true));
 
     ports.associate_thread(second, 7).unwrap();
-    assert!(ports.apc_precedes_remove(first, 7, true), "a thread has one port at a time");
+    assert!(
+        ports.apc_precedes_remove(first, 7, true),
+        "a thread has one port at a time"
+    );
     assert!(!ports.apc_precedes_remove(second, 7, true));
     ports.forget_thread(7);
     assert!(ports.apc_precedes_remove(second, 7, true));
@@ -111,7 +123,9 @@ fn waiter(reply_cap: u64, user_apc: Option<UserApcContinuation>) -> CompletionWa
 fn only_a_waiting_alertable_remove_can_be_interrupted() {
     let mut waiters = CompletionWaiterTable::new();
     waiters.insert(waiter(1, None)).unwrap();
-    waiters.insert(waiter(2, Some(UserApcContinuation::NativeCall))).unwrap();
+    waiters
+        .insert(waiter(2, Some(UserApcContinuation::NativeCall)))
+        .unwrap();
     assert_eq!(waiters.alertable_for_thread(101), None);
     let alertable = waiters.alertable_for_thread(102).unwrap();
     assert_eq!(alertable.user_apc, Some(UserApcContinuation::NativeCall));

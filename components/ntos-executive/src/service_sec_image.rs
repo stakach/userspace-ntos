@@ -15161,12 +15161,9 @@ pub(crate) unsafe fn lpc_request_wait_abandon_thread(
 
 unsafe fn io_completion_park(
     nt_handler: &mut ExecNtHandler,
-    port_id: u32,
-    key_context_out: u64,
-    apc_context_out: u64,
-    io_status_block_out: u64,
-    deadline: nt_delay_execution::Deadline,
+    park: IoCompletionPark,
 ) -> bool {
+    let port_id = park.port;
     let stolen = REPLY_MAIN_SLOT.load(Ordering::Relaxed);
     if stolen == 0 {
         return false;
@@ -15190,10 +15187,9 @@ unsafe fn io_completion_park(
     waiter.reply_cap = stolen;
     waiter.thread_id = nt_handler.current_tid;
     waiter.badge = nt_handler.current_badge;
-    waiter.key_context_out = key_context_out;
-    waiter.apc_context_out = apc_context_out;
-    waiter.io_status_block_out = io_status_block_out;
-    waiter.deadline = deadline;
+    waiter.output = park.output;
+    waiter.user_apc = park.user_apc;
+    waiter.deadline = park.timeout.deadline();
     let waiters = unsafe { &mut *core::ptr::addr_of_mut!(IO_COMPLETION_WAITERS) };
     if waiters.insert(waiter).is_err() {
         nt_handler.release_io_completion_reference(port_id);
@@ -15236,14 +15232,10 @@ unsafe fn io_completion_deliver(nt_handler: &mut ExecNtHandler) -> bool {
     nt_handler.loop_ctx = saved_ctx.and_then(|ctx| ctx.for_process(waiter.process_index as usize));
     nt_handler.pi = waiter.process_index as usize;
 
-    let copied = nt_handler
-        .xas_try_write_buf(waiter.apc_context_out, &packet.apc_context.to_le_bytes())
-        && nt_handler.xas_try_write_buf(waiter.key_context_out, &packet.key_context.to_le_bytes())
-        && nt_handler.xas_try_write_buf(waiter.io_status_block_out, &packet.status.to_le_bytes())
-        && nt_handler.xas_try_write_buf(
-            waiter.io_status_block_out + 8,
-            &packet.information.to_le_bytes(),
-        );
+    // A batched remove stored its count of one before parking.
+    let copied = waiter
+        .output
+        .store_packet(0, packet, &mut |va, bytes| nt_handler.xas_try_write_buf(va, bytes));
     crate::exec_handler::trace_io_completion_packet(
         waiter.process_index as usize,
         if copied {
@@ -15313,11 +15305,13 @@ pub(crate) unsafe fn reconcile_user_apc_file_wait(
 /// Reconcile every alertable wait class that can own a hosted thread continuation. Object/File
 /// acquisition interruptions retain their exact owners through APC effects; in-flight I/O first
 /// requests cancellation and stays owned until its real terminal completion wins the race. A
-/// parked delay becomes due and delivers the APC from its own completion.
+/// parked delay becomes due and delivers the APC from its own completion; a parked completion
+/// remove delivers it at once.
 pub(crate) unsafe fn reconcile_user_apc_waits(nt_handler: &mut ExecNtHandler, tid: u64) -> bool {
     crate::object_wait_apc::request(nt_handler, tid)
         || reconcile_user_apc_file_wait(nt_handler, tid)
         || crate::delay_apc::request(nt_handler, tid)
+        || crate::io_completion_apc::request(nt_handler, tid)
 }
 
 /// Transfer one general File syscall into its exact pending-IRP delivery owner. Synchronous
