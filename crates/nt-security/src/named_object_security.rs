@@ -1,5 +1,5 @@
 //! Security of the named object types that are not `SecurityRequired`: Event, Timer, Semaphore,
-//! Mutant and IoCompletion. ReactOS `ObInsertObject` assigns a descriptor only to a named one,
+//! Mutant, IoCompletion, Port, SymbolicLink and Section. ReactOS `ObInsertObject` assigns a descriptor only to a named one,
 //! from the caller's ObjectAttributes descriptor, the parent directory and the caller's defaults.
 //! The type's open service and an OPENIF create of an existing object run `ObCheckObjectAccess`
 //! against it.
@@ -33,6 +33,14 @@ const MUTANT_MAPPING: GenericMapping = GenericMapping {
     generic_all: STANDARD_RIGHTS_ALL | QUERY_STATE,
 };
 
+/// ReactOS `ObpSymbolicLinkMapping` (`ob/obinit.c:38`). The type removes SYNCHRONIZE.
+const SYMBOLIC_LINK_MAPPING: GenericMapping = GenericMapping {
+    generic_read: READ_CONTROL | QUERY_STATE,
+    generic_write: READ_CONTROL,
+    generic_execute: READ_CONTROL | QUERY_STATE,
+    generic_all: 0x000f_0000 | QUERY_STATE,
+};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NamedObjectType {
     Event,
@@ -40,12 +48,18 @@ pub enum NamedObjectType {
     Semaphore,
     Mutant,
     IoCompletion,
+    Port,
+    SymbolicLink,
+    Section,
 }
 
 impl NamedObjectType {
     pub const fn mapping(self) -> &'static GenericMapping {
         match self {
             Self::Mutant => &MUTANT_MAPPING,
+            Self::Port => &crate::port::PORT_GENERIC_MAPPING,
+            Self::SymbolicLink => &SYMBOLIC_LINK_MAPPING,
+            Self::Section => &crate::SECTION_GENERIC_MAPPING,
             Self::Event | Self::Timer | Self::Semaphore | Self::IoCompletion => &STATE_MAPPING,
         }
     }

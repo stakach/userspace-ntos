@@ -137,6 +137,8 @@ use crate::ntoskrnl_shared::{
 };
 
 use crate::*;
+use crate::driver_launch::hosted_pool_lock::trace_root_busy;
+use crate::win32k_glue::hand_off_to_lane_stack;
 
 // --- component VA layout (identical in executive-load + host-run views) ----------------------
 
@@ -995,6 +997,24 @@ unsafe fn provider_local_timers_mut(
 unsafe fn provider_local_timers(
 ) -> Option<&'static nt_provider_wait::ProviderLocalTimerCatalog> {
     (&*core::ptr::addr_of!(WIN32K_LOCAL_TIMERS)).as_ref()
+}
+
+/// The physical lane stack containing `address`, if any. Root's own stacks are none of them.
+fn provider_lane_stack_limits(address: u64) -> Option<(u64, u64)> {
+    nt_compat_exports::memory::component_stack_limits(
+        address,
+        WIN32K_STACK_VADDR,
+        WIN32K_STACK_BYTES,
+        WIN32K_LANE_ARENA_VADDR,
+        WIN32K_LANE_STRIDE,
+        WIN32K_LANE_STACK_FRAMES * 0x1000,
+        WIN32K_LANE_CAPACITY,
+    )
+}
+
+/// This image runs in the component's lanes and in root.
+fn on_provider_lane_stack() -> bool {
+    provider_lane_stack_limits(current_stack_pointer()).is_some()
 }
 
 #[inline(always)]
@@ -2063,12 +2083,8 @@ impl shared_pool::PoolMemory for ProviderPoolMemory {
     }
 }
 
-/// The physical word is shared by the component and root. Legacy callers still use word 1
-/// until their Busy results have retained owners; new root work uses an explicit tagged claim.
+/// The physical word is shared by the component and root, and names its holder on both sides.
 struct ProviderPoolLockGuard(nt_hosted_runtime::HostedPoolLockHolder);
-
-const LEGACY_PROVIDER_POOL_HOLDER: nt_hosted_runtime::HostedPoolLockHolder =
-    nt_hosted_runtime::HostedPoolLockHolder::Unknown(1);
 
 impl Drop for ProviderPoolLockGuard {
     fn drop(&mut self) {
@@ -2091,61 +2107,74 @@ fn provider_pool_ready() -> bool {
     }
 }
 
+/// Wait for the pool from either side of the image: a provider lane, or root. A lane's holder is
+/// a peer at its own priority or root; root hands the processor to a runnable lane holder.
+#[track_caller]
 unsafe fn provider_pool_lock() -> Option<ProviderPoolLockGuard> {
-    if !provider_pool_ready() {
-        return None;
-    }
-    let lock = &*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
+    if on_provider_lane_stack() { return component_provider_pool_lock(); }
     let mut poll = LockPoll::new(b"provider-pool");
-    while nt_hosted_runtime::try_acquire_hosted_pool_lock(lock, LEGACY_PROVIDER_POOL_HOLDER).is_err() {
+    while provider_pool_ready() {
+        if let Some(guard) = try_provider_pool_lock() { return Some(guard); }
         poll.yield_once();
     }
-    Some(ProviderPoolLockGuard(LEGACY_PROVIDER_POOL_HOLDER))
+    None
 }
 
-/// Root acquisition is one attempt. A suspended component holder cannot be scheduled by
-/// spinning here; callers must keep their exact work when this returns `None`.
+/// Root's admission never spins: a component holder below root's priority cannot release while
+/// root retries. A runnable holder gets a bounded number of exact dispatches (#732); on `None`
+/// callers must keep their exact work.
+#[track_caller]
 unsafe fn try_provider_pool_lock() -> Option<ProviderPoolLockGuard> {
     if !provider_pool_ready() {
         return None;
     }
     let lock = &*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
-    nt_hosted_runtime::try_acquire_hosted_pool_lock(
-        lock, nt_hosted_runtime::HostedPoolLockHolder::Root,
-    ).ok().map(|()| ProviderPoolLockGuard(nt_hosted_runtime::HostedPoolLockHolder::Root))
+    match nt_hosted_runtime::admit_root_pool_lock(lock, |stack_pointer| unsafe {
+        hand_off_to_lane_stack(stack_pointer)
+    }) {
+        Ok(()) => Some(ProviderPoolLockGuard(nt_hosted_runtime::HostedPoolLockHolder::Root)),
+        Err(refusal) => {
+            trace_root_busy(WIN32K_POOL_VADDR, refusal, core::panic::Location::caller());
+            None
+        }
+    }
 }
 
-/// Explicit component acquisition for callers that can wait on their own lane. The physical
-/// stack value identifies the holder for diagnostics; the exact tag owns the release.
-unsafe fn component_provider_pool_lock() -> Option<ProviderPoolLockGuard> {
+/// One attempt by a provider lane, named by its physical stack; the exact tag owns the release.
+unsafe fn try_component_provider_pool_lock() -> Option<ProviderPoolLockGuard> {
     if !provider_pool_ready() { return None; }
     let lock = &*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
     let holder = nt_hosted_runtime::HostedPoolLockHolder::Component {
         stack_pointer: current_stack_pointer(),
     };
-    while nt_hosted_runtime::try_acquire_hosted_pool_lock(lock, holder).is_err() {
-        crate::yield_now();
+    nt_hosted_runtime::try_acquire_hosted_pool_lock(lock, holder)
+        .ok().map(|()| ProviderPoolLockGuard(holder))
+}
+
+/// Explicit component acquisition for callers that can wait on their own lane.
+unsafe fn component_provider_pool_lock() -> Option<ProviderPoolLockGuard> {
+    let mut poll = LockPoll::new(b"provider-pool");
+    while provider_pool_ready() {
+        if let Some(guard) = try_component_provider_pool_lock() { return Some(guard); }
+        poll.yield_once();
     }
-    Some(ProviderPoolLockGuard(holder))
+    None
 }
 
 unsafe fn provider_metadata_pool_lock() -> Option<(ProviderMetadataGuard, ProviderPoolLockGuard)> {
-    if !provider_pool_ready() {
-        return None;
-    }
-    let lock = &*((WIN32K_POOL_VADDR + shared_pool::LOCK_OFFSET) as *const AtomicU64);
     let mut poll = LockPoll::new(b"provider-pool-under-metadata");
-    loop {
+    while provider_pool_ready() {
         let metadata = ProviderMetadataGuard::acquire();
-        if lock
-            .compare_exchange_weak(0, 1, Ordering::Acquire, Ordering::Relaxed)
-            .is_ok()
-        {
-            return Some((metadata, ProviderPoolLockGuard(LEGACY_PROVIDER_POOL_HOLDER)));
-        }
+        let pool = if on_provider_lane_stack() {
+            try_component_provider_pool_lock()
+        } else {
+            try_provider_pool_lock()
+        };
+        if let Some(pool) = pool { return Some((metadata, pool)); }
         drop(metadata);
         poll.yield_once();
     }
+    None
 }
 
 /// Initialize the already mapped provider arena exactly once, before the component is spawned.
@@ -7505,15 +7534,7 @@ extern "win64" fn s_io_get_stack_limits(low_limit: *mut u64, high_limit: *mut u6
     }
     let marker = 0u8;
     let address = core::ptr::addr_of!(marker) as u64;
-    let Some((low, high)) = nt_compat_exports::memory::component_stack_limits(
-        address,
-        WIN32K_STACK_VADDR,
-        WIN32K_STACK_BYTES,
-        WIN32K_LANE_ARENA_VADDR,
-        WIN32K_LANE_STRIDE,
-        WIN32K_LANE_STACK_FRAMES * 0x1000,
-        WIN32K_LANE_CAPACITY,
-    ) else {
+    let Some((low, high)) = provider_lane_stack_limits(address) else {
         panic!("win32k execution escaped its registered component stack")
     };
     unsafe {

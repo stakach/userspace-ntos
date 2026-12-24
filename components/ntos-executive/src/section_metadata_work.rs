@@ -21,10 +21,12 @@ const IMAGE_HEADER_READ_SIZE: usize = 0x1000;
 const IMAGE_HEADER_WINDOW_SIZE: usize = 2 * IMAGE_HEADER_READ_SIZE;
 const IMAGE_TIMING_SAMPLE_LIMIT: u64 = 64;
 
+/// The admitted place of a new image Section, and the descriptor it will have.
 pub(crate) struct ImageObjectName {
-    pub(crate) root_index: usize,
-    pub(crate) root_identity: u64,
-    pub(crate) path: Vec<u8>,
+    pub(crate) parent: usize,
+    pub(crate) parent_identity: u64,
+    pub(crate) leaf: Vec<u8>,
+    pub(crate) descriptor: Vec<u8>,
 }
 
 enum Phase {
