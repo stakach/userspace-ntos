@@ -321,6 +321,8 @@ pub(crate) mod directory_object;
 #[path = "exec_directory_security.rs"]
 pub(crate) mod directory_security;
 
+#[path = "exec_process_write_buffers.rs"]
+mod process_write_buffers;
 #[path = "exec_session_namespace.rs"]
 mod session_namespace;
 
@@ -42056,6 +42058,7 @@ impl ExecNtHandler {
             NativeService::NtFlushBuffersFile => unsafe {
                 self.nt_flush_buffers_file(args[0], args[1])
             },
+            NativeService::NtFlushProcessWriteBuffers => self.flush_process_write_buffers(),
             NativeService::NtFlushBuffersFileEx => match nt_fs::extended_flush(args) {
                 Ok((handle, iosb)) => unsafe { self.nt_flush_buffers_file(handle, iosb) },
                 Err(status) => status,
