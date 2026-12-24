@@ -41,20 +41,22 @@ fn a_definite_cancellation_settles_the_receive_child() {
 #[test]
 fn the_outer_boundary_accepts_every_definite_child_completion() {
     let boundary = body(HOSTED, "pub(crate) unsafe fn take_outer_boundary()");
-    assert!(boundary.contains("if !receive.state.is_selected() || row.completion.is_none() {"),
+    assert!(boundary.contains(".filter(|row| row.completion.is_some())")
+        && boundary.contains(".find(|receive| receive.state.is_selected())"),
         "an unsettled child is skipped; an acknowledged, restarted or cancelled one is not");
     assert!(!boundary.contains("Some(Completion::Acknowledged)"),
         "the boundary does not require a Reply ACK");
 }
 
-/// The scheduling hint agrees with the boundary. Page-holder ingress stays authorized only by
-/// an acknowledged child: a restarted or cancelled child blocked by the page keeps the named
-/// page-boundary stop.
+/// The scheduling hint agrees with the boundary, and so does the wait for the shared page: a
+/// parent whose child ended by exception or cancellation waits for the page as after a Reply
+/// (#727 7c). The exact child, its recycled Reply and its parent still have to match.
 #[test]
-fn the_boundary_hint_accepts_the_same_completions_and_holder_ingress_does_not() {
+fn the_boundary_hint_and_the_page_wait_accept_the_same_completions() {
     let ready = body(HOSTED, "pub(crate) unsafe fn outer_boundary_ready()");
     assert!(ready.contains("&& row.completion.is_some())"), "{ready}");
     assert!(!ready.contains("Completion::Acknowledged"), "the hint still requires a Reply ACK");
     let exact = body(HOSTED, "pub(crate) unsafe fn receive_child_pending_exact(");
-    assert!(exact.contains("&& row.completion == Some(Completion::Acknowledged)"), "{exact}");
+    assert!(exact.contains("&& row.completion.is_some()"), "{exact}");
+    assert!(exact.contains("row.admission == key.child") && exact.contains("key.parent"), "{exact}");
 }

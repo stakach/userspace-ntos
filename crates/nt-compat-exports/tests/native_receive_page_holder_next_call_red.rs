@@ -80,7 +80,8 @@ fn held_page_wait_acquires_a_call_without_releasing_the_selected_child() {
         "the native receive must follow the exact holder proof and finite permit");
 
     let exact_child = body(HOSTED, "pub(crate) unsafe fn receive_child_pending_exact(");
-    for proof in ["receive.barrier.admission_key()", "parent.identity()", "Completion::Acknowledged", "selected(row)", "!receive.state.is_rejected()", "row.recycled.as_ref()"] {
+    // Any definite completion recycles the exact Reply: ACK, restart or cancellation (#727 7c).
+    for proof in ["receive.barrier.admission_key()", "parent.identity()", "row.completion.is_some()", "selected(row)", "!receive.state.is_rejected()", "row.recycled.as_ref()"] {
         assert!(exact_child.contains(proof), "the selected child proof lacks {proof}");
     }
 
@@ -116,7 +117,7 @@ fn acknowledged_receive_child_keeps_its_reply_with_a_vacant_root_selector() {
     assert!(ack.contains("row.recycled = Some(ready)"));
     let child = body(HOSTED, "pub(crate) unsafe fn receive_child_pending_exact(");
     assert!(child.contains("row.recycled.as_ref()")
-        && child.contains("Completion::Acknowledged")
+        && child.contains("row.completion.is_some()")
         && child.contains("parent.identity() == key.parent"));
 
     assert!(INGRESS.contains("unsafe fn owns_parked_receive_child("),

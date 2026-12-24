@@ -455,7 +455,7 @@ fn receive_resume_consumes_settlement_before_parent_restore_and_never_replays_re
     call_position(&restore_helper, "restore_pending_claimed_receive_parent");
     let hosted = syn::parse_file(HOSTED).unwrap();
     call_position(
-        &audit(function(&hosted, "take_outer_boundary")),
+        &audit(function(&hosted, "take_settlement_boundary")),
         "consume_receive_settlement",
     );
     let nested = syn::parse_file(NESTED).unwrap();

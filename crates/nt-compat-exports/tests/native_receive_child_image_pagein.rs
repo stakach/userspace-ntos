@@ -90,7 +90,7 @@ fn receive_child_native_image_admits_owned_pagein_before_direct_residency() {
 }
 
 #[test]
-fn receive_child_pagein_replies_once_after_map_and_retains_failure() {
+fn receive_child_pagein_replies_once_after_map_and_ends_a_failure() {
     let pagein = syn::parse_file(PAGEIN).unwrap();
     let advance = calls(function(&pagein, "advance"));
     assert!(position(&advance, "page_mapped") < position(&advance, "enter_reply"));
@@ -98,14 +98,14 @@ fn receive_child_pagein_replies_once_after_map_and_retains_failure() {
     let arm = arm.split("Purpose::SyscallCopy(_) => {").next().unwrap();
     assert!(arm.find("enter_reply").unwrap() < arm.find("client_reply_on").unwrap(),
         "the child Reply is entered in the turn before the one send");
-    call_once(&advance, "acknowledge");
+    call_once(&calls(function(&pagein, "settle_receive_turn")), "acknowledge");
     let cancel = after(PAGEIN, "Phase::Cancel => {");
     let cancel = cancel.split("Phase::Cancelled =>").next().unwrap();
-    let receive_arm = cancel.find("ReceiveChild").expect("receive child failure arm");
-    let stop = cancel.find("stop_and_cancel_hosted").expect("ordinary fault cancellation");
-    assert!(receive_arm < stop,
-        "a held Receive parent has no cancellation settlement; the child Reply is retained");
-    assert!(cancel.contains(".retain("), "the turn records the retained failure");
+    let restart = cancel.find("restart_fault(").expect("a changed mapping restarts the instruction");
+    let raise = cancel.find("raise_parked_page_fault(").expect("a failed read raises its exception");
+    let stop = cancel.find("stop_and_cancel_hosted").expect("a dead thread's Call is cancelled");
+    assert!(restart < raise && raise < stop);
+    assert!(!cancel.contains(".retain("), "a Receive child ends like any other fault");
 }
 
 fn call_once(calls: &[String], name: &str) {
@@ -200,4 +200,12 @@ fn a_pagein_wait_keeps_the_lane_gate_and_restores_the_parent_before_reusing_a_me
     let branch = after(ADMISSION, "ReceiveChildFaultOutcome::PageInOwned");
     let branch = branch.split("Err(stop)").next().unwrap();
     assert!(!branch.contains("finalize_service_loop_state"));
+}
+
+/// A page no producer can complete is a definite failure of the fault, not an uncertain effect.
+#[test]
+fn a_source_page_without_a_producer_fails_the_fault() {
+    let arm = after(PAGEIN, "RoutedSourceReadDecision::RetainUncertain => {");
+    let arm = &arm[..arm.find("            false\n").unwrap()];
+    assert!(arm.contains("work.purpose.is_fault()") && arm.contains("Phase::Cancel"), "{arm}");
 }

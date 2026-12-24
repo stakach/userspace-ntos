@@ -114,3 +114,37 @@ fn a_childs_next_delivery_after_its_reply_settles_the_page_in_first() {
         ReceiveChildRootAction::DeferUnrelated);
     assert!(turn.acknowledge().is_ok());
 }
+
+// #727 7c: a page-in that cannot complete still ends the child's Call.
+#[test]
+fn a_call_that_ends_without_a_reply_settles_the_turn_once() {
+    for mapped in [false, true] {
+        let mut turn = admitted();
+        if mapped { turn.page_mapped().unwrap(); }
+        turn.end_call().unwrap();
+        assert_eq!(turn.end_call(), Err(ReceiveChildPageInError::WrongPhase));
+        assert_eq!(turn.enter_reply(), Err(ReceiveChildPageInError::WrongPhase),
+            "an ended Call never gets a Reply");
+        assert_eq!(turn.root_action(ReceiveChildRootEvent::SelectedChild),
+            ReceiveChildRootAction::SettleFirst, "the thread may already run its handlers");
+        let settled = turn.acknowledge().unwrap();
+        assert_eq!((settled.child(), settled.parent()), (CHILD, PARENT));
+    }
+}
+
+#[test]
+fn a_changed_mapping_restarts_the_child_from_any_unreplied_phase() {
+    for mapped in [false, true] {
+        let mut turn = admitted();
+        if mapped { turn.page_mapped().unwrap(); }
+        turn.enter_restart().unwrap();
+        assert_eq!(turn.enter_restart(), Err(ReceiveChildPageInError::WrongPhase));
+        assert_eq!(turn.end_call(), Err(ReceiveChildPageInError::WrongPhase),
+            "an entered Reply may have been sent");
+        assert!(turn.acknowledge().is_ok());
+    }
+    let mut turn = admitted();
+    turn.retain(0xc000_009a);
+    assert_eq!(turn.end_call(), Err(ReceiveChildPageInError::Retained));
+    assert_eq!(turn.enter_restart(), Err(ReceiveChildPageInError::Retained));
+}

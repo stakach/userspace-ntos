@@ -2997,10 +2997,10 @@ pub(crate) unsafe fn quarantine_unacknowledged_receive_child(
     Ok(Some(cause))
 }
 
-/// The selected child whose acknowledged syscall is blocked by the shared page. A different
-/// pending Receive cannot authorize holder-only ingress while this parent remains parked.
-/// A restarted or cancelled child does not authorize holder ingress (#727 F1): its parent's
-/// page wait stays the named page-boundary stop.
+/// The selected child whose Call is over while the shared page blocks its parent's boundary. A
+/// different pending Receive cannot authorize holder-only ingress while this parent remains
+/// parked. A restarted or cancelled Call is as definitely over as an acknowledged one, so its
+/// parent waits for the page the same way (#727 7c).
 pub(crate) unsafe fn receive_child_pending_exact(
     key: nt_user_host::receive_page_progress::ReceivePageProgressKey,
 ) -> bool {
@@ -3008,7 +3008,7 @@ pub(crate) unsafe fn receive_child_pending_exact(
         row.delivered
             && row.admission == key.child
             && row.recycled.as_ref().is_some_and(|call| call.reply() == key.child.reply())
-            && row.completion == Some(Completion::Acknowledged)
+            && row.completion.is_some()
             && selected(row).is_some_and(|receive| {
                 !receive.state.is_rejected()
                     && receive.barrier.admission_key() == key.child
@@ -3139,70 +3139,169 @@ pub(crate) unsafe fn outer_boundary_ready() -> bool {
 pub(crate) unsafe fn take_outer_boundary()
     -> Result<Option<ReceiveSettlementBoundary>, OuterBoundaryError>
 {
+    // Any definite end of the child's Call settles its barrier (#727 F1): a Reply ACK, a
+    // delivered exception (Restarted) or rundown (Cancelled).
+    let Some(receive) = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
+        .filter(|row| row.completion.is_some())
+        .filter_map(|row| row.receive_settlement.as_mut())
+        .find(|receive| receive.state.is_selected())
+    else {
+        return Ok(None);
+    };
+    let key = receive.parent.as_ref().map(|parent|
+        nt_user_host::receive_page_progress::ReceivePageProgressKey {
+            parent: parent.identity(), child: receive.barrier.admission_key(),
+        });
+    let error = match take_settlement_boundary(receive) {
+        Ok(boundary) => return Ok(Some(boundary)),
+        Err(error) => error,
+    };
+    if let OuterBoundaryError::Refused(refusal) = error {
+        // Neither refusal may end the root (#727 7f). A lost page quarantines this parent; a
+        // busy lane or missing storage lets it wait outside the loop.
+        if contain_lost_page(receive, refusal)
+            || (refusal.leaves_parent_waiting()
+                && key.is_some_and(|key| let_receive_parent_wait(key).is_ok()))
+        {
+            return Ok(None);
+        }
+    }
+    Err(error)
+}
+
+/// Quarantine a finished child's parent and settlement when the page they need is rejected or
+/// fenced for good (#727 7f). Both stay in their rows and are never resumed; the child no longer
+/// owns the loop. False, with nothing changed: the page is not lost, or the parent row refused.
+unsafe fn contain_lost_page(
+    receive: &mut ReceiveSettlement,
+    refusal: nt_user_host::receive_boundary_refusal::ReceiveBoundaryRefusal,
+) -> bool {
+    use nt_user_host::receive_settlement_state::ReceiveQuarantineCause as Cause;
+    let Some(parent) = receive.parent.as_ref().filter(|_| refusal.page_is_lost()) else {
+        return false;
+    };
+    if super::nested::quarantine_refused_receive_parent(parent).is_err()
+        || receive.state.quarantine_finished(Cause::PageLost).is_err()
+    {
+        return false;
+    }
+    print_str(b"[receive-child-quarantine] child=");
+    print_u64(receive.barrier.admission_key().admission_sequence());
+    print_str(b" cause=");
+    print_str(Cause::PageLost.name());
+    print_str(b"\n");
+    true
+}
+
+/// Hand over the boundary of a finished child whose parent waits outside the loop (#727 7e).
+/// A page or lane that is still busy leaves the parent waiting. A selected child goes first.
+pub(crate) unsafe fn take_waiting_boundary()
+    -> Result<Option<ReceiveSettlementBoundary>, OuterBoundaryError>
+{
+    if receive_child_pending() {
+        return Ok(None);
+    }
+    for receive in (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
+        .filter_map(|row| row.receive_settlement.as_mut())
+        .filter(|receive| receive.state.is_waiting())
+    {
+        match take_settlement_boundary(receive) {
+            Ok(boundary) => return Ok(Some(boundary)),
+            Err(OuterBoundaryError::PageBusy(_) | OuterBoundaryError::Deferred(_)) => {}
+            Err(OuterBoundaryError::Refused(refusal)) if refusal.leaves_parent_waiting()
+                || contain_lost_page(receive, refusal) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// Let the exact finished child's parent wait for the page outside the loop (#727 7e). The
+/// parent and the settlement stay in this row, and `take_waiting_boundary` transfers them once
+/// the page clears. The child's Call is over, so its Reply leaves the root's slot and its row
+/// can recycle after that transfer. A refusal changes nothing.
+pub(crate) unsafe fn let_receive_parent_wait(
+    key: nt_user_host::receive_page_progress::ReceivePageProgressKey,
+) -> Result<(), Error> {
+    if !receive_child_pending_exact(key) {
+        return Err(Error::Admission);
+    }
+    if crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed) == key.child.reply()
+        && !retire_finished_root_reply()
+    {
+        return Err(Error::Reply);
+    }
+    let row = (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten()
+        .find(|row| row.admission == key.child)
+        .ok_or(Error::Admission)?;
+    if row.call.is_some() || row.deferred_processor.is_some() || row.deferred_timer.is_some() {
+        return Err(Error::Admission);
+    }
+    let receive = row.receive_settlement.as_mut().ok_or(Error::Admission)?;
+    let selected = receive.state.selected_mut().ok_or(Error::Admission)?;
+    row.released = true;
+    selected.wait_for_page();
+    Ok(())
+}
+
+/// Hand over one finished child's boundary. A page-busy or readiness refusal is taken before
+/// any page, permit or parent moves, so the same settlement may be tried again.
+unsafe fn take_settlement_boundary(
+    receive: &mut ReceiveSettlement,
+) -> Result<ReceiveSettlementBoundary, OuterBoundaryError> {
     use nt_user_host::receive_boundary_refusal::{
         ReceiveBoundaryCause as Cause, ReceiveBoundaryCheck as Check,
     };
-    for row in (&mut *core::ptr::addr_of_mut!(CALLS)).iter_mut().flatten() {
-        let Some(receive) = row.receive_settlement.as_mut() else {
-            continue;
-        };
-        // Any definite end of the child's Call settles its barrier (#727 F1): a Reply ACK, a
-        // delivered exception (Restarted) or rundown (Cancelled).
-        if !receive.state.is_selected() || row.completion.is_none() {
-            continue;
-        }
-        if receive.state.is_rejected() {
-            return Err(OuterBoundaryError::refused(Check::SettlementRejected, Cause::None));
-        }
-        let parent = receive.parent.as_ref()
-            .ok_or(OuterBoundaryError::refused(Check::ParentMissing, Cause::None))?;
-        // Reserve the storage needed after physical restoration while no one-shot child or
-        // page authority has moved. An allocation refusal cannot strand the page claim.
-        let callback_transfer = crate::service_sec_image::GuiCallbackTransfer::reserve()
-            .map_err(|_| OuterBoundaryError::refused(Check::CallbackStorage, Cause::None))?;
-        let key = nt_user_host::receive_page_progress::ReceivePageProgressKey {
-            parent: parent.identity(), child: receive.barrier.admission_key(),
-        };
-        // The Ready observation is a scheduling hint. Claim the exact parked publication
-        // before consuming the one-shot child permit or transferring its physical parent.
-        let page_claim = crate::component_resume::claim_receive_page(
-            parent, receive.barrier.admission_key(),
-        )?;
-        let resources = super::nested::ReceiveResources { page_claim, callback_transfer };
-        if let Err((error, resources)) = super::nested::install_receive_resources(parent, key, resources) {
-            let super::nested::ReceiveResources { page_claim, callback_transfer } = resources;
-            return match page_claim.return_no_effect() {
-                Ok(()) => Err(OuterBoundaryError::from_ingress(Check::Install, error)),
-                Err((rollback, page_claim)) => {
-                    // Keep the exact move-only claim even when its parent rejected
-                    // installation and no-effect rollback could not be certified.
-                    let resources = super::nested::ReceiveResources {
-                        page_claim, callback_transfer,
-                    };
-                    let _ = super::nested::quarantine_uninstalled_receive_resources(
-                        parent, key, resources,
-                    );
-                    Err(OuterBoundaryError::refused(Check::PageFenced, Cause::Page(rollback)))
-                }
-            };
-        }
-        if let Err(error) = super::nested::consume_receive_settlement(parent, &mut receive.barrier) {
-            // begin_restore validates before consuming its permit. No parent or page effect
-            // occurred, so only the installed exact owner can return its parked authority.
-            return match super::nested::rollback_unsettled_receive_resources(parent, key) {
-                Ok(()) => Err(OuterBoundaryError::from_ingress(Check::Consume, error)),
-                Err(rollback) => Err(OuterBoundaryError::refused(
-                    Check::PageFenced, Cause::Ingress(rollback.diagnostic_code()))),
-            };
-        }
-        receive.state.transfer().expect("an unrefused selected child transfers");
-        return Ok(Some(ReceiveSettlementBoundary {
-            parent: receive.parent.take(),
-            key,
-            restore_pending: false,
-        }));
+    if receive.state.is_rejected() {
+        return Err(OuterBoundaryError::refused(Check::SettlementRejected, Cause::None));
     }
-    Ok(None)
+    let parent = receive.parent.as_ref()
+        .ok_or(OuterBoundaryError::refused(Check::ParentMissing, Cause::None))?;
+    // Reserve the storage needed after physical restoration while no one-shot child or
+    // page authority has moved. An allocation refusal cannot strand the page claim.
+    let callback_transfer = crate::service_sec_image::GuiCallbackTransfer::reserve()
+        .map_err(|_| OuterBoundaryError::refused(Check::CallbackStorage, Cause::None))?;
+    let key = nt_user_host::receive_page_progress::ReceivePageProgressKey {
+        parent: parent.identity(), child: receive.barrier.admission_key(),
+    };
+    // The Ready observation is a scheduling hint. Claim the exact parked publication
+    // before consuming the one-shot child permit or transferring its physical parent.
+    let page_claim = crate::component_resume::claim_receive_page(
+        parent, receive.barrier.admission_key(),
+    )?;
+    let resources = super::nested::ReceiveResources { page_claim, callback_transfer };
+    if let Err((error, resources)) = super::nested::install_receive_resources(parent, key, resources) {
+        let super::nested::ReceiveResources { page_claim, callback_transfer } = resources;
+        return match page_claim.return_no_effect() {
+            Ok(()) => Err(OuterBoundaryError::from_ingress(Check::Install, error)),
+            Err((rollback, page_claim)) => {
+                // Keep the exact move-only claim even when its parent rejected
+                // installation and no-effect rollback could not be certified.
+                let resources = super::nested::ReceiveResources {
+                    page_claim, callback_transfer,
+                };
+                let _ = super::nested::quarantine_uninstalled_receive_resources(
+                    parent, key, resources,
+                );
+                Err(OuterBoundaryError::refused(Check::PageFenced, Cause::Page(rollback)))
+            }
+        };
+    }
+    if let Err(error) = super::nested::consume_receive_settlement(parent, &mut receive.barrier) {
+        // begin_restore validates before consuming its permit. No parent or page effect
+        // occurred, so only the installed exact owner can return its parked authority.
+        return match super::nested::rollback_unsettled_receive_resources(parent, key) {
+            Ok(()) => Err(OuterBoundaryError::from_ingress(Check::Consume, error)),
+            Err(rollback) => Err(OuterBoundaryError::refused(
+                Check::PageFenced, Cause::Ingress(rollback.diagnostic_code()))),
+        };
+    }
+    receive.state.transfer().expect("an unrefused selected child transfers");
+    Ok(ReceiveSettlementBoundary {
+        parent: receive.parent.take(),
+        key,
+        restore_pending: false,
+    })
 }
 
 /// The deferred owner, if any, that authorizes Stop/cancel of a retained Call. A row held by a
@@ -3463,6 +3562,24 @@ pub(crate) unsafe fn hosted_reply_cancelled(reply: u64) -> bool {
         })
 }
 
+/// The fault registers of the unfinished Call that owns `reply`; `None` if it is not a page
+/// fault or its Call is already over.
+pub(crate) unsafe fn retained_page_fault(
+    reply: u64,
+) -> Option<crate::parked_page_fault::RetainedPageFault> {
+    let row = (&*core::ptr::addr_of!(CALLS)).iter().flatten()
+        .find(|row| row.call.as_ref().is_some_and(|call| call.reply() == reply))?;
+    let message = row.call.as_ref()?.message();
+    if row.completion.is_some() || message.info() >> 12 != 6 {
+        return None;
+    }
+    Some(crate::parked_page_fault::RetainedPageFault {
+        ip: message.word(0)?,
+        address: message.word(1)?,
+        error_code: message.word(3)? as u32,
+    })
+}
+
 /// Memory-only semantic retirement. A later receive checkpoint performs native Free queries.
 pub(crate) unsafe fn release_hosted_reply(reply: u64) -> Result<(), Error> {
     let row = (&mut *core::ptr::addr_of_mut!(CALLS))
@@ -3480,6 +3597,16 @@ pub(crate) unsafe fn release_hosted_reply(reply: u64) -> Result<(), Error> {
     }
     row.released = true;
     Ok(())
+}
+
+/// Take a finished hosted Call's Reply out of the root's slot, so the root can work without an
+/// event (#727 7f). Its pool record stays used until the Call's row recycles. False, with the
+/// slot unchanged: it holds a Reply that is not a finished hosted Call's.
+pub(crate) unsafe fn retire_finished_root_reply() -> bool {
+    let active = crate::REPLY_MAIN_SLOT.load(Ordering::Relaxed);
+    active == 0
+        || (release_hosted_reply(active).is_ok()
+            && crate::root_reply_park::quarantine_current_hosted_reply())
 }
 
 pub(crate) unsafe fn cancel_hosted_caller(tcb: u64) -> Result<(), Error> {

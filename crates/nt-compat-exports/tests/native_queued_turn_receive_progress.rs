@@ -75,7 +75,7 @@ use std::sync::Mutex;
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Turn { Next, Exit, Rescan }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim:u64, file:u64, queued:Option<u64> } }
+pub(crate) enum ReceiveScope { Isolated, OrdinaryExecutor, HeldExecutor, FileEntryZwWait(u64), QueuedZwWait(u64), QueuedFileEntryZwWait { claim:u64, file:u64, queued:Option<u64> } }
 
 /// What the queue owner selects for the root now.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -329,7 +329,8 @@ fn prepare(
             let expected = if effects.contains(&"service-receive") {
                 ReceiveScope::OrdinaryExecutor
             } else {
-                ReceiveScope::Isolated
+                // A parked turn's receive is still the executor's own (#727 7e).
+                ReceiveScope::HeldExecutor
             };
             assert_eq!(*scope, expected);
         }
