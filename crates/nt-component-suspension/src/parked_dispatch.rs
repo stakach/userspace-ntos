@@ -116,6 +116,19 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+mod root_yield_tests {
+    use super::may_yield_at_root;
+
+    #[test]
+    fn only_a_pump_that_holds_no_other_owner_yields_at_root() {
+        assert!(may_yield_at_root(true, false, false));
+        assert!(!may_yield_at_root(true, true, false), "its parked parent would stay parked");
+        assert!(!may_yield_at_root(true, false, true), "the continuing service holds the pump");
+        assert!(!may_yield_at_root(false, false, false), "no owner keeps the continuation");
+    }
+}
+
 /// How a File owner settles a pump that came back unfinished.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UnfinishedSettle {
