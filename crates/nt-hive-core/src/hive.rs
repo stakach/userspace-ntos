@@ -32,6 +32,10 @@ mod delete;
 pub use delete::{
     DeleteKeyEditError, DeleteValueEditError, OwnedPreparedDeleteKey, OwnedPreparedDeleteValue,
 };
+#[path = "hive_rename.rs"]
+mod rename;
+pub use rename::{OwnedPreparedRenameKey, RenameKeyError, MAX_KEY_NAME_UNITS};
+pub(crate) use rename::valid_key_name;
 #[cfg(test)]
 #[path = "hive_projection_tests.rs"]
 mod projection_tests;

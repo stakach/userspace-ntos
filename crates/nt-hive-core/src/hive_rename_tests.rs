@@ -25,10 +25,10 @@ fn mounted() -> MutableHiveSet {
 fn a_rename_keeps_the_cell_its_subtree_and_its_values() {
     let mut hive = hive();
     let (old, child) = (hive.open_key("Old").unwrap(), hive.open_key(r"Old\Child").unwrap());
-    let sequence = hive.sequence();
+    let sequence = hive.sequence;
     hive.rename_key(old, "New").unwrap();
 
-    assert_eq!(hive.sequence(), sequence + 1);
+    assert_eq!(hive.sequence, sequence + 1);
     assert_eq!(hive.open_key("Old"), None);
     assert_eq!(hive.open_key("new"), Some(old));
     assert_eq!(hive.open_key(r"New\Child"), Some(child));
@@ -95,7 +95,7 @@ fn a_retained_rename_publishes_only_after_its_exact_anchor() {
     assert_eq!(encode_image(set.hive(7).unwrap()), before);
     unsafe { set.publish_owned_rename_key_unchecked(prepared, sequence) }.unwrap();
     assert_eq!(set.hive(7).unwrap().open_key("New"), Some(old));
-    assert_eq!(set.hive(7).unwrap().sequence(), sequence);
+    assert_eq!(set.hive(7).unwrap().sequence, sequence);
     assert!(!set.has_retained_publication(7));
 }
 
@@ -110,9 +110,8 @@ fn an_unentered_rename_releases_the_hive_unchanged() {
 
 #[test]
 fn replay_renames_before_later_records_use_the_new_path() {
-    let mut live = hive();
-    let mut replayed = decode_image(&encode_image(&live)).unwrap();
-    let base = live.sequence();
+    let (mut live, mut replayed) = (hive(), hive());
+    let base = live.sequence;
     let old = live.open_key("Old").unwrap();
     live.rename_key(old, "New").unwrap();
     let mut log = encode_log_record(&HiveLogOp::RenameKey { path: "Old", name: "New" }, base + 1);
@@ -130,7 +129,7 @@ fn replay_renames_before_later_records_use_the_new_path() {
 fn replay_refuses_a_rename_it_cannot_apply() {
     for (path, name) in [("Missing", "New"), ("Old", "Other"), ("Old", ""), ("Old", r"A\B")] {
         let mut replayed = hive();
-        let base = replayed.sequence();
+        let base = replayed.sequence;
         let before = encode_image(&replayed);
         let log = encode_log_record(&HiveLogOp::RenameKey { path, name }, base + 1);
         assert!(try_replay_log_complete(&mut replayed, &log, base).is_err(), "{path} {name}");

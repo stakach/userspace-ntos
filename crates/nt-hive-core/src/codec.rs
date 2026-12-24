@@ -44,6 +44,7 @@ const OP_SET_KEY_SECURITY_DESCRIPTOR: u16 = 6;
 const OP_CREATE_CHILD: u16 = 7;
 /// [`OP_CREATE_CHILD`]'s payload for a symbolic link key (REG_OPTION_CREATE_LINK).
 const OP_CREATE_LINK_CHILD: u16 = 8;
+const OP_RENAME_KEY: u16 = 9;
 
 const fn is_create_child(op: u16) -> bool {
     op == OP_CREATE_CHILD || op == OP_CREATE_LINK_CHILD
@@ -881,6 +882,11 @@ pub enum HiveLogOp<'a> {
     DeleteKey {
         path: &'a str,
     },
+    /// Give the key at `path` the new last component `name`.
+    RenameKey {
+        path: &'a str,
+        name: &'a str,
+    },
     SetKeyClass {
         path: &'a str,
         class_name: Option<&'a str>,
@@ -949,6 +955,11 @@ pub fn try_encode_log_record(op: &HiveLogOp, sequence: u64) -> Result<Vec<u8>, H
             p.str16(path);
             OP_DELETE_KEY
         }
+        HiveLogOp::RenameKey { path, name } => {
+            p.str16(path);
+            p.str16(name);
+            OP_RENAME_KEY
+        }
         HiveLogOp::SetKeyClass { path, class_name } => {
             p.str16(path);
             match class_name {
@@ -996,7 +1007,7 @@ fn log_payload_len(op: &HiveLogOp<'_>) -> Result<usize, HiveEncodeError> {
             checked_add(len, blob_record_len(descriptor.len())?)
         }
         HiveLogOp::CreateKey { path } | HiveLogOp::DeleteKey { path } => str16_record_len(path),
-        HiveLogOp::DeleteValue { path, name } => {
+        HiveLogOp::DeleteValue { path, name } | HiveLogOp::RenameKey { path, name } => {
             checked_add(str16_record_len(path)?, str16_record_len(name)?)
         }
         HiveLogOp::SetValue { path, name, data, .. } => {
@@ -1254,6 +1265,13 @@ fn validate_log_payload(op: u16, payload: &[u8]) -> Result<(), HiveLogReplayErro
             r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
             r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
         }
+        OP_RENAME_KEY => {
+            r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
+            let name = r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
+            if !crate::hive::valid_key_name(&name) {
+                return Err(HiveLogReplayError::InvalidPayload);
+            }
+        }
         OP_SET_KEY_CLASS => {
             r.str16().ok_or(HiveLogReplayError::InvalidPayload)?;
             match r.u8().ok_or(HiveLogReplayError::InvalidPayload)? {
@@ -1310,6 +1328,14 @@ fn apply_log(hive: &mut Hive, op: u16, payload: &[u8]) -> Result<(), HiveLogRepl
                     let _ = hive.delete_key(key);
                 }
             }
+        }
+        OP_RENAME_KEY => {
+            // Later records use the new path, so a rename that cannot apply ends the replay.
+            let (Some(path), Some(name)) = (r.str16(), r.str16()) else {
+                return Err(HiveLogReplayError::InvalidPayload);
+            };
+            let key = hive.open_key(&path).ok_or(HiveLogReplayError::InvalidPayload)?;
+            hive.rename_key(key, &name).map_err(|_| HiveLogReplayError::InvalidPayload)?;
         }
         OP_SET_KEY_CLASS => {
             if let (Some(path), Some(has_class)) = (r.str16(), r.u8()) {
