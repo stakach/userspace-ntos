@@ -287,9 +287,17 @@ pub(crate) unsafe fn w32_client_attach_effect(owner: WindowOwner) -> WindowSelec
     WindowSelectionEffect::Applied
 }
 
-/// Whether the client owns this private page, in its working set or trimmed from it.
+unsafe fn is_client_image(pi: u64, page: u64) -> bool {
+    process_committed_mapping_basic_information(pi, page)
+        .is_some_and(|info| info.type_ == nt_address_space::MEM_IMAGE)
+}
+
+/// Whether the page is the client's: private, in its working set or trimmed from it, or part of
+/// an image it has mapped. An image page may be shared, or not in memory at all.
 pub(crate) unsafe fn is_client_page(pi: u64, page: u64) -> bool {
-    csrss_frame_get(pi, page) != 0 || (&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi, page)
+    csrss_frame_get(pi, page) != 0
+        || (&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi, page)
+        || is_client_image(pi, page)
 }
 
 pub(crate) unsafe fn map_csrss_page_into_win32k(
@@ -327,6 +335,21 @@ pub(crate) unsafe fn map_csrss_page_into_win32k(
             &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY),
         )?
         .ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
+        replace(pi, page, source, rights, pml4)?;
+        return Ok(true);
+    }
+    if is_client_image(pi, page) {
+        // The client's own rules bring the page in, and copy it before the first write (#1036).
+        let rights = service_sec_image::service_admit_client_view(pi, page, write, generation)?;
+        let frames = &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY);
+        let own = nt_memory_manager::admit_client_alias_source(pi, owner.process, page, frames)?;
+        let source = match own {
+            Some(source) => source,
+            None if !write => shared_image_source(pi, owner.process, page)?
+                .ok_or(nt_fs::STATUS_INVALID_HANDLE)?,
+            None => return Err(nt_fs::STATUS_INVALID_HANDLE),
+        };
+        detach_attached_client_page(pi, page)?;
         replace(pi, page, source, rights, pml4)?;
         return Ok(true);
     }

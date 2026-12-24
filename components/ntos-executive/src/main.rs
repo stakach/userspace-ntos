@@ -9272,6 +9272,16 @@ unsafe fn shared_image_mapping_contains_for(
     shared_image_mapping_find_for(pi, process, page).map(|found| found.is_some())
 }
 
+/// The frame behind a shared image page the process maps. The frame itself may only be read.
+pub(crate) unsafe fn shared_image_source(
+    pi: u64,
+    process: nt_memory_manager::ProcessIdentity,
+    page: u64,
+) -> Result<Option<u64>, u32> {
+    let mapped = shared_image_mapping_contains_for(pi, process, page)?;
+    Ok(Some(if mapped { dll_cache_get(page) } else { 0 }).filter(|frame| *frame != 0))
+}
+
 unsafe fn shared_image_mapping_contains_pi_unchecked(pi: u64, page: u64) -> bool {
     shared_image_mapping_find(pi, page).is_some()
 }
@@ -9372,6 +9382,9 @@ unsafe fn shared_image_mapping_unmap_range(
         {
             let mapping = (*chunks[chunk_index]).entries[entry_index];
             if mapping.identity.pi == pi && mapping.identity.page >= base && mapping.identity.page < end {
+                if win32k_glue::w32_attach_mapped(mapping.identity.page) {
+                    win32k_glue::detach_attached_client_page(pi, mapping.identity.page)?;
+                }
                 if shared_image_mapping_delete_cap(mapping.identity.pi as u8, mapping.cap) {
                     let removed =
                         shared_image_mapping_remove_at(chunks, chunk_index, entry_index);
@@ -12779,6 +12792,8 @@ unsafe fn vm_promote_image_cow_page(
         }
     }
 
+    // win32k may read the frame this copy replaces; it faults again on the new one (#1036).
+    win32k_glue::detach_attached_client_page(pi as u64, page)?;
     let mut shared_source_cap = 0u64;
     let source_cap = if let Some(record) = exact_record {
         if record.source_cap != 0 {
