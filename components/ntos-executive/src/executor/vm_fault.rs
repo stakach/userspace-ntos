@@ -8,7 +8,7 @@
 //! direct calls.
 
 use super::loop_flow::*;
-use super::loop_user_exception::{deliver_to_user, dispatch_first_chance};
+use super::loop_user_exception::{deliver_to_user, dispatch_first_chance, page_fault};
 use super::loop_receive::{receive, reply_receive};
 use super::*;
 use crate::executor::local;
@@ -1279,17 +1279,4 @@ pub(super) unsafe fn vm_fault(
     lp.msg.m2 = nm2;
     lp.msg.m3 = nm3;
     return ControlFlow::Break(Turn::Next);
-}
-
-/// The page fault at `addr` with processor error code `error_code`, resolved to `outcome`.
-fn page_fault(
-    error_code: u64,
-    addr: u64,
-    outcome: nt_thread_start::user_exception::PageFaultOutcome,
-) -> nt_thread_start::user_exception::HardwareFault {
-    nt_thread_start::user_exception::HardwareFault::PageFault {
-        error_code: error_code as u32,
-        address: addr,
-        outcome,
-    }
 }
