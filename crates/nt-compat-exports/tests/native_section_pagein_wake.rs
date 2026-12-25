@@ -121,6 +121,7 @@ fn work(id: u64, lease: u64) -> Work {
 }
 mod section_metadata_work { pub unsafe fn refresh_published_header_wake() {} }
 mod pagefile_work { pub unsafe fn refresh_completed_wake() {} }
+mod process_image_snapshot_work { pub unsafe fn refresh_published_read_wake() {} }
 mod section_pagein_work { pub(crate) use super::refresh_published_read_wake; }
 // The MAP wake has its own independently extracted fixture.
 mod provider_section_map_work { pub unsafe fn refresh_published_read_wake() {} }
