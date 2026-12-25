@@ -105,6 +105,7 @@ def verify_probe_markers(log: bytes, *, require_passive=False, require_superviso
             rb"tid=[0-9]+ badge=[0-9]+ result=0x([0-9a-fA-F]{16})"
         )
         result = re.compile(rb"\[smss\] \[processor-probe\] result=0x([0-9a-fA-F]{8})")
+        worker_null = b"[smss] [processor-probe] worker-null caught"
         call_marker = b"[smss] [processor-probe] call"
         display_return = b"[smss] [processor-probe] display-return"
         verified = False
@@ -116,22 +117,25 @@ def verify_probe_markers(log: bytes, *, require_passive=False, require_superviso
             checked_value = None
             for index in range(start + 1, len(lines)):
                 current = lines[index]
-                if stage == 0 and current == call_marker:
+                if stage == 0 and current == worker_null:
                     stage = 1
-                elif stage == 1 and current == display_return:
+                elif stage == 1 and current == call_marker:
                     stage = 2
-                elif stage == 2 and (checked := receipt.fullmatch(current)):
+                elif stage == 2 and current == display_return:
+                    stage = 3
+                elif stage == 3 and (checked := receipt.fullmatch(current)):
                     if checked.group(1, 2) == process.group(1, 2):
                         checked_value = int(checked.group(3), 16)
-                        stage = 3
-                elif stage == 3 and (returned := result.fullmatch(current)):
+                        stage = 4
+                elif stage == 4 and (returned := result.fullmatch(current)):
                     if int(returned.group(1), 16) == checked_value:
                         verified = True
                         break
             if verified:
                 break
         if not verified:
-            errors.append("processor probe did not return from a checked production syscall")
+            errors.append("processor probe did not catch its worker's null access and return "
+                          "from a checked production syscall")
     return errors
 
 

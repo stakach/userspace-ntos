@@ -90,6 +90,18 @@ fn every_first_chance_reaches_the_debugger_before_the_thread() {
     }
 }
 
+/// #1120: `KiDispatchException` treats every user thread alike. Containing a thread is only for a
+/// fault that could be delivered to nobody.
+#[test]
+fn a_null_access_is_dispatched_for_every_thread_before_any_containment() {
+    let start = VM_FAULT.find("if addr < 0x10000 {").expect("low-address branch");
+    let end = start + VM_FAULT[start..].find("b\"null-deref\"").expect("undelivered crash");
+    let branch = &VM_FAULT[start..end];
+    let dispatch = branch.find("dispatch_first_chance(").expect("shared first chance");
+    let contain = branch.find("if is_tp_worker {").expect("worker containment");
+    assert!(dispatch < contain, "a worker thread is frozen before its exception is raised");
+}
+
 #[test]
 fn failed_page_ins_raise_the_memory_manager_status() {
     for tag in ["private-page", "native-image", "section-fault", "image-protect"] {
