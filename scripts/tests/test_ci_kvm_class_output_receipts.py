@@ -1,5 +1,8 @@
 """A parked win32k class output needs one exact provider-to-caller receipt chain."""
 
+import json
+from pathlib import Path
+import re
 import unittest
 
 from scripts.ci_kvm_class_output_receipts import verify_class_output_receipts
@@ -138,6 +141,18 @@ class ClassOutputReceiptTests(unittest.TestCase):
                 stages = list(STAGES)
                 stages[index] = altered
                 self.assertTrue(verify_class_output_receipts(complete(stages)))
+
+
+class ProbeStepTests(unittest.TestCase):
+    def test_the_console_step_outlasts_the_probes_loop(self):
+        """The next step types into the console, and the last one ends the boot."""
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "tests/native/class_output_probe/class_output_probe.c").read_text()
+        loop = int(re.search(r"DURATION_100NS \(INT64_C\((\d+)\) \* 10000000\)", source)[1])
+        steps = json.loads(
+            (root / "scripts/kvm_class_output_interaction_steps.json").read_text())["steps"]
+        wait = next(step["wait_seconds"] for step in steps if step["name"] == "class-output-probe")
+        self.assertGreaterEqual(wait, loop + 30)
 
 
 if __name__ == "__main__":
