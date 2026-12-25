@@ -89,7 +89,7 @@ fn retained_registry_recheck_is_serviced_by_exact_owner_inside_parked_receive() 
         && service_body.contains("claim_registry_header_recheck")
         && !service_body.contains("claim_next_native_snapshot_io()")
         && !service_body.contains("retained_native_storage_recheck_route()"),
-        "registry recheck must require the published route and claim only its exact id");
+        "registry recheck must leave the route to the shared service and claim only its exact id");
     let shared_start = native.find("unsafe fn service_registry_exact(")
         .expect("both exact registry services share one physical executor");
     let shared_body = &native[shared_start..native[shared_start..].find("\n}\n").unwrap()
@@ -100,8 +100,8 @@ fn retained_registry_recheck_is_serviced_by_exact_owner_inside_parked_receive() 
         .expect("nested service must inspect the existing single physical owner");
     let poll = shared_body.find("poll_pending()")
         .expect("an already-entered command must settle and ACK before a new claim");
-    let route = shared_body.find("native_storage_route()")
-        .expect("new registry claims require the Published route");
+    let route = shared_body.find("registry_storage_route()")
+        .expect("new registry claims require a route registry storage may use");
     let claim = shared_body.find("claim(id)").unwrap();
     assert!(guard < pending && pending < poll && poll < route && route < claim,
         "poll only the existing physical owner, then claim no unrelated new work");
@@ -164,8 +164,8 @@ fn retained_registry_wal_prepare_is_serviced_inside_parked_receive() {
         .expect("inspect any already-entered physical command first");
     let poll = shared_body.find("poll_pending()")
         .expect("settle the retained command before taking another");
-    let route = shared_body.find("native_storage_route()")
-        .expect("new WAL commands require a Published native route");
+    let route = shared_body.find("registry_storage_route()")
+        .expect("new WAL commands require a route registry storage may use");
     let claim = shared_body.find("claim(id)")
         .expect("claim only the retained row's WAL command");
     assert!(guard < pending && pending < poll && poll < route && route < claim);
