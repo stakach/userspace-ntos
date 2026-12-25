@@ -309,7 +309,7 @@ fn unburied_resuming_frame_is_not_reexecuted_in_either_pass() {
 }
 
 #[test]
-fn bounded_execution_keeps_new_work_on_a_real_future_wake() {
+fn bounded_execution_keeps_new_work_on_its_own_later_wake() {
     let mut lanes = Lanes::new(2, 2);
     let first = add(&mut lanes, 1, 1, true);
     let mut wake = ResumeWake::new(10, 40).unwrap();
@@ -337,8 +337,7 @@ fn bounded_execution_keeps_new_work_on_a_real_future_wake() {
     assert!(lanes.next_resumable_in_pass(&mut pass, |_| true).is_none());
     wake.finish_pass(&mut ticket, 105, lanes.next_resumable().is_some(), true)
         .unwrap();
-    assert_eq!(wake.next_deadline(), Some(115));
-    assert!(wake.begin_pass(114).unwrap().is_none());
+    assert_eq!(wake.next_deadline(), Some(105));
     let mut ticket = wake.begin_pass(115).unwrap().unwrap();
     let candidate = lanes
         .next_resumable_in_pass(&mut lanes.resume_pass(), |_| true)

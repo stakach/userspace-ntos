@@ -51,7 +51,7 @@ fn failed_driver_status_ack_is_progress_with_sibling_work_retained() {
         delivered.is_ok(),
     )
     .unwrap();
-    assert_eq!(wake.next_deadline(), Some(140));
+    assert_eq!(wake.next_deadline(), Some(130));
     assert_eq!(references(&f.pm, caller.thread()), (1, 1));
     f.activations
         .acknowledge_completion(second, &mut f.pm)

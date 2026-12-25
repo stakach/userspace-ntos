@@ -73,7 +73,7 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
         .collect::<Vec<_>>().join("\n");
     let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n#[derive(Debug)]\n{runtime}\n{services} }}\nmod pump {{ use super::*; mod autonomous_continuation {{ {auto_owner}
     pub(crate) unsafe fn reset_fixture() {{ ROWS.clear(); PUBLISHED=None; PENDING.store(false, Ordering::Release); }} }}
-    pub(crate) use autonomous_continuation::*; {pump} }}\n{scope}\n{settle}\nunsafe fn root_autonomous_receive_boundary(scope: ReceiveScope) -> ReceiveOutcome {{ loop {{ {root} return ReceiveOutcome::Empty; }} }}\nunsafe fn no_message_maintenance(root_event_consumed: bool, lp: &mut LoopState, nt_handler: &mut ExecNtHandler) -> ControlFlow<Turn, ()> {{ let fault_ep=20; {rescan} ControlFlow::Continue(()) }}\n{CASES}");
+    pub(crate) use autonomous_continuation::*; {pump} }}\n{scope}\n{settle}\nunsafe fn root_autonomous_receive_boundary(scope: ReceiveScope) -> ReceiveOutcome {{ loop {{ {root} return ReceiveOutcome::Empty; }} }}\nunsafe fn no_message_maintenance(root_event_consumed: bool, lp: &mut LoopState, nt_handler: &mut ExecNtHandler) -> ControlFlow<Turn, ()> {{ let (fault_ep, rescan) = (20, true); {rescan} ControlFlow::Continue(()) }}\n{CASES}");
     let input = dir.join("fixture.rs");
     let binary = dir.join("fixture-tests");
     std::fs::write(&input, source).unwrap();
@@ -264,6 +264,7 @@ unsafe fn page_busy_turn(_: &mut Ingress, _: &mut ExecNtHandler, _: &mut LoopExi
 struct TimerArm;
 impl TimerArm { fn owner_available(&self) -> bool { true } }
 fn delay_timer_rearm(_: &ExecNtHandler) -> TimerArm { TimerArm }
+unsafe fn run_due_component_pass(_: &mut ExecNtHandler, _: &mut LoopExit) -> ControlFlow<Turn> { ControlFlow::Continue(()) }
 struct Local { reply_main_slot: std::sync::atomic::AtomicU64 }
 fn local() -> &'static Local {
     static LOCAL: Local = Local { reply_main_slot: std::sync::atomic::AtomicU64::new(0) };

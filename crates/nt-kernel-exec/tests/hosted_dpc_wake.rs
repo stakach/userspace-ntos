@@ -52,7 +52,7 @@ fn busy_queue_retains_deadline_and_nested_scans_cannot_claim_a_pass() {
 }
 
 #[test]
-fn self_requeue_retains_paced_wake_without_an_unrelated_event() {
+fn self_requeue_retains_its_own_wake_without_an_unrelated_event() {
     let owner = HostedDpcOwner::new(1, 2, 3).unwrap();
     let mut dpcs = HostedDpcTable::new();
     let id = dpcs.register(owner, 10, 20, 30).unwrap();
@@ -67,14 +67,14 @@ fn self_requeue_retains_paced_wake_without_an_unrelated_event() {
     dpcs.complete(activation).unwrap();
     wake.finish_pass(&mut pass, 102, dpcs.has_queued(), true)
         .unwrap();
-    assert_eq!(wake.next_deadline(), Some(112));
+    assert_eq!(wake.next_deadline(), Some(102));
     // Timer observation (including a failed hardware program) consumes nothing.
-    assert_eq!(wake.next_deadline(), Some(112));
-    assert!(wake.begin_pass(111).unwrap().is_none());
-    let mut next = wake.begin_pass(112).unwrap().unwrap();
+    assert_eq!(wake.next_deadline(), Some(102));
+    assert!(wake.begin_pass(101).unwrap().is_none());
+    let mut next = wake.begin_pass(102).unwrap().unwrap();
     let activation = dpcs.begin_next(owner).unwrap().unwrap();
     dpcs.complete(activation).unwrap();
-    wake.finish_pass(&mut next, 113, dpcs.has_queued(), true)
+    wake.finish_pass(&mut next, 103, dpcs.has_queued(), true)
         .unwrap();
     assert_eq!(wake.next_deadline(), None);
 }

@@ -86,7 +86,7 @@ fn terminal_only_refusal_keeps_retry_until_exact_retirement_and_ack() {
     assert!(f.activations.has_ready_completion());
     wake.finish_pass(&mut pass, 170, has_work(&f), retired.is_some())
         .unwrap();
-    assert_eq!(wake.next_deadline(), Some(180));
+    assert_eq!(wake.next_deadline(), Some(170));
 
     let mut pass = wake.begin_pass(180).unwrap().unwrap();
     let wrong = KernelProviderCompletionReceipt {
