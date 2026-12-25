@@ -1,0 +1,283 @@
+//! Client impersonation by a driver in its own domain: `SeCreateClientSecurity`,
+//! `SeImpersonateClientEx`, `SeTokenType` and the release of a client token.
+//!
+//! Root creates and keeps the token. The driver's `SECURITY_CLIENT_CONTEXT` holds a provider-local
+//! projection of it, which is one counted reference and names nothing outside this domain.
+
+use super::*;
+use nt_security::{
+    client_qos_word, ClientSecurityContext, EffectiveClientTokenSource, SecurityContextTrackingMode,
+    SecurityImpersonationLevel, SecurityQualityOfService, TokenType,
+};
+
+pub(super) const LABEL: u64 = 0x7E0;
+const CREATE: u64 = 1;
+const IMPERSONATE: u64 = 2;
+const TOKEN_TYPE: u64 = 3;
+
+const EFFECTIVE_ONLY: u64 = 0x100;
+const STATUS_INVALID_HANDLE_LOCAL: i32 = nt_process::STATUS_INVALID_HANDLE as i32;
+
+// ---- Driver side ----
+
+fn ask(op: u64, value: u64, options: u64) -> (i32, u64, u64) {
+    let (words, status, result, detail, reserved) =
+        unsafe { call_on4_raw((LABEL << 12) | 4, op, value, options, 0) };
+    if words != 4 || reserved != 0 {
+        unsafe { crate::provider_bugcheck::report(0xc4, [LABEL, op, words, status]) };
+    }
+    (status as u32 as i32, result, detail)
+}
+
+/// `NTSTATUS SeCreateClientSecurity(PETHREAD, PSECURITY_QUALITY_OF_SERVICE, BOOLEAN RemoteSession,
+/// PSECURITY_CLIENT_CONTEXT)`.
+pub(super) extern "win64" fn se_create_client_security(
+    client_thread: u64,
+    client_qos: u64,
+    remote_session: u8,
+    client_context: u64,
+) -> i32 {
+    if client_qos == 0 || client_context == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let native = unsafe { read_unaligned(client_qos as *const [u8; 12]) };
+    let qos = match SecurityQualityOfService::from_native_bytes(&native) {
+        Ok(qos) => qos,
+        Err(status) => return status as i32,
+    };
+    let dynamic = qos.tracking_mode == SecurityContextTrackingMode::Dynamic;
+    if remote_session != 0 && dynamic {
+        // This needs the token's TOKEN_CONTROL, which no driver has asked for yet.
+        return STATUS_NOT_SUPPORTED;
+    }
+    let (status, token, direct_effective_only) =
+        ask(CREATE, client_thread, u64::from(client_qos_word::encode(Some(qos))));
+    if status != STATUS_SUCCESS {
+        return status;
+    }
+    use nt_kernel_abi::security_client_x64::{
+        encode_client_context, ClientContextFields, SECURITY_CLIENT_CONTEXT_SIZE,
+    };
+    let mut context = [0u8; SECURITY_CLIENT_CONTEXT_SIZE];
+    let encoded = encode_client_context(
+        ClientContextFields {
+            impersonation_level: qos.impersonation_level as u32,
+            dynamic_tracking: dynamic,
+            effective_only: qos.effective_only,
+            client_token: nt_kernel_abi::GuestAddr(token),
+            direct_access_effective_only: direct_effective_only != 0,
+            server_is_remote: remote_session != 0,
+            token_control: None,
+        },
+        &mut context,
+    );
+    if encoded.is_err() {
+        unsafe { crate::provider_bugcheck::report(0xc4, [LABEL, CREATE, token, 0]) };
+    }
+    unsafe { write_unaligned(client_context as *mut [u8; SECURITY_CLIENT_CONTEXT_SIZE], context) };
+    STATUS_SUCCESS
+}
+
+/// `NTSTATUS SeImpersonateClientEx(PSECURITY_CLIENT_CONTEXT, PETHREAD ServerThread)`.
+pub(super) extern "win64" fn se_impersonate_client_ex(
+    client_context: u64,
+    server_thread: u64,
+) -> i32 {
+    if client_context == 0 {
+        return STATUS_INVALID_PARAMETER;
+    }
+    let context = unsafe {
+        read_unaligned(
+            client_context as *const nt_kernel_abi::security_client_x64::SecurityClientContext,
+        )
+    };
+    let thread = if server_thread == 0 { s_current_thread() } else { server_thread };
+    if thread != s_current_thread() {
+        // Root installs a client only on the thread that is making this call.
+        return STATUS_NOT_SUPPORTED;
+    }
+    let effective_only = if context.directly_access_client_token != 0 {
+        context.direct_access_effective_only
+    } else {
+        context.security_qos.effective_only
+    } != 0;
+    let options = u64::from(context.security_qos.impersonation_level)
+        | if effective_only { EFFECTIVE_ONLY } else { 0 };
+    ask(IMPERSONATE, context.client_token.0, options).0
+}
+
+/// `TOKEN_TYPE SeTokenType(PACCESS_TOKEN)`.
+pub(super) extern "win64" fn se_token_type(token: u64) -> u32 {
+    let (status, token_type, _) = ask(TOKEN_TYPE, token, 0);
+    if status != STATUS_SUCCESS {
+        unsafe {
+            crate::provider_bugcheck::report(0xc4, [LABEL, TOKEN_TYPE, token, status as u32 as u64])
+        };
+    }
+    token_type as u32
+}
+
+/// `ObDereferenceObject` of a token. The marker only picks the service: root releases a reference
+/// it recorded for this address and refuses anything else.
+pub(super) unsafe fn dereference_if_token(object: u64) -> bool {
+    let token = component_pool_allocation_capacity(object)
+        .is_some_and(|capacity| capacity >= driver_hosted_token_projection::TOKEN_PROJECTION_BYTES)
+        && read_unaligned(object as *const u64)
+            == driver_hosted_token_projection::TOKEN_PROJECTION_MAGIC;
+    if token {
+        s_ps_dereference_primary_token(object);
+    }
+    token
+}
+
+// ---- Root side ----
+
+pub(super) fn service(
+    channel: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+    caller_badge: u64,
+    op: u64,
+    value: u64,
+    options: u64,
+) -> (i32, u64, u64) {
+    let answer = (|| {
+        let (_, provider) = instance_for_pump_channel(channel, reply_cap)
+            .ok_or(STATUS_INVALID_HANDLE_LOCAL)?;
+        hosted_driver_pump_caller_tcb(channel, reply_cap, caller_badge)
+            .ok_or(STATUS_INVALID_HANDLE_LOCAL)?;
+        let caller = unsafe { crate::provider_registry_caller::resolve(channel) }
+            .map_err(|status| status as i32)?;
+        match op {
+            CREATE => create(provider, caller, value, options),
+            IMPERSONATE => impersonate(provider, caller, value, options).map(|()| (0, 0)),
+            TOKEN_TYPE if options == 0 => token_type(provider, value).map(|kind| (kind, 0)),
+            _ => Err(STATUS_INVALID_PARAMETER),
+        }
+    })();
+    match answer {
+        Ok((result, detail)) => (STATUS_SUCCESS, result, detail),
+        Err(status) => {
+            trace_refusal(op, status);
+            (status, 0, 0)
+        }
+    }
+}
+
+/// Capture the effective token of the thread that sent the request being served.
+fn create(
+    provider: DriverInstance,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    client_thread: u64,
+    options: u64,
+) -> Result<(u64, u64), i32> {
+    let qos = u32::try_from(options)
+        .ok()
+        .and_then(|word| client_qos_word::decode(word).ok().flatten())
+        .ok_or(STATUS_INVALID_PARAMETER)?;
+    let mut context: Option<ClientSecurityContext> = None;
+    let projected = hosted_primary_token::project(provider, |pm, tokens| {
+        pm.validate_native_handle_caller(caller)?;
+        let thread = caller.original_thread();
+        if pm.thread_kernel_object(thread.thread_id()) != Some(client_thread) {
+            return Err(nt_process::STATUS_INVALID_HANDLE);
+        }
+        let process_body = pm
+            .process_kernel_object(thread.process_id())
+            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        let process_sequence = pm.process_sequence_for_kernel_process_object(process_body)?;
+        let source = match pm.thread_impersonation(thread.thread_id()) {
+            Some(client) => EffectiveClientTokenSource::Impersonating {
+                token: client.token,
+                level: client.level,
+                effective_only: client.effective_only,
+            },
+            None => EffectiveClientTokenSource::Primary {
+                token: pm
+                    .process_primary_token(thread.process_id())
+                    .ok_or(nt_process::STATUS_INVALID_HANDLE)?,
+            },
+        };
+        let created = context.insert(ClientSecurityContext::create(tokens, source, qos, false)?);
+        Ok(hosted_primary_token::ReferencedToken {
+            token: created.token_id(),
+            process_body,
+            process_sequence,
+        })
+    });
+    let effective_only =
+        context.as_ref().is_some_and(ClientSecurityContext::direct_access_effective_only);
+    if let Some(mut context) = context {
+        // The projection holds its own reference.
+        unsafe { crate::with_provider_security_managers(|_, tokens| context.release(tokens)) }
+            .map_err(|status| status as i32)?;
+    }
+    projected.map(|address| (address, u64::from(effective_only)))
+}
+
+/// `PsImpersonateClient` on the thread that sent the request being served.
+fn impersonate(
+    provider: DriverInstance,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    client_token: u64,
+    options: u64,
+) -> Result<(), i32> {
+    if options & !(EFFECTIVE_ONLY | 3) != 0 {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    let level = SecurityImpersonationLevel::try_from(options as u32 & 3)
+        .map_err(|status| status as i32)?;
+    let token = unsafe {
+        crate::with_provider_security_managers(|pm, tokens| {
+            pm.validate_native_handle_caller(caller)?;
+            let token = driver_hosted_token_projection::token_id(provider, client_token, tokens)
+                .map_err(|status| status as u32)?;
+            tokens.retain(token)?;
+            Ok(token)
+        })
+    }
+    .map_err(|status| status as i32)?;
+    let handler = match crate::service_sec_image::registry_live_handler_pointer() {
+        Ok(handler) => handler,
+        Err(status) => {
+            let _ = unsafe {
+                crate::with_provider_security_managers(|_, tokens| tokens.release(token))
+            };
+            return Err(status as i32);
+        }
+    };
+    let status = unsafe {
+        (*handler).install_client_impersonation(
+            caller.original_thread().thread_id(),
+            token,
+            options & EFFECTIVE_ONLY != 0,
+            level,
+        )
+    };
+    if status == 0 { Ok(()) } else { Err(status as i32) }
+}
+
+fn token_type(provider: DriverInstance, token: u64) -> Result<u64, i32> {
+    unsafe {
+        crate::with_provider_security_managers(|_, tokens| {
+            driver_hosted_token_projection::token(provider, token, tokens)
+                .map(|token| match token.token_type {
+                    TokenType::Primary => 1,
+                    TokenType::Impersonation => 2,
+                })
+                .map_err(|status| status as u32)
+        })
+    }
+    .map_err(|status| status as i32)
+}
+
+fn trace_refusal(op: u64, status: i32) {
+    static REFUSALS: AtomicU64 = AtomicU64::new(0);
+    if REFUSALS.fetch_add(1, Ordering::Relaxed) >= 32 {
+        return;
+    }
+    print_str(b"[driver-client-security-refused] op=");
+    print_u64(op);
+    print_str(b" status=0x");
+    print_hex(status as u32);
+    print_str(b"\n");
+}

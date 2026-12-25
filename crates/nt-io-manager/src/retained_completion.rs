@@ -16,6 +16,18 @@ pub const fn completion_output_transfer_len(information: u64, output_capacity: u
     }
 }
 
+/// [`completion_output_transfer_len`] for an IRP of `major`.
+///
+/// A driver writes the answer to `IRP_MJ_QUERY_SECURITY` straight into the caller's buffer and
+/// may complete with `Information` zero, as `npfs` does, so that whole buffer is the output.
+pub const fn irp_output_transfer_len(major: u8, information: u64, output_capacity: u64) -> u64 {
+    if major == nt_io_abi::major::IRP_MJ_QUERY_SECURITY {
+        output_capacity
+    } else {
+        completion_output_transfer_len(information, output_capacity)
+    }
+}
+
 /// Native bytes retained before the caller's completion capture policy is applied.
 ///
 /// Direct and neither device controls expose their whole output buffer independently of
@@ -34,7 +46,7 @@ pub const fn retained_control_output_transfer_len(
     {
         output_capacity
     } else {
-        completion_output_transfer_len(information, output_capacity)
+        irp_output_transfer_len(major, information, output_capacity)
     }
 }
 
@@ -195,6 +207,25 @@ mod tests {
         assert_eq!(completion_output_transfer_len(4_748, 20), 20);
         assert_eq!(completion_output_transfer_len(12, 20), 12);
         assert_eq!(completion_output_transfer_len(0, 20), 0);
+    }
+
+    #[test]
+    fn a_security_query_returns_its_whole_buffer_whatever_information_says() {
+        use nt_io_abi::major;
+
+        for information in [0, 12, 4_748] {
+            for (major, expected) in [
+                (major::IRP_MJ_QUERY_SECURITY, 20),
+                (major::IRP_MJ_SET_SECURITY, information.min(20)),
+                (major::IRP_MJ_READ, information.min(20)),
+            ] {
+                assert_eq!(irp_output_transfer_len(major, information, 20), expected);
+                assert_eq!(
+                    retained_control_output_transfer_len(major, 0, information, 20),
+                    expected
+                );
+            }
+        }
     }
 
     #[test]

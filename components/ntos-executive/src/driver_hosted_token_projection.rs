@@ -17,8 +17,8 @@ use nt_security::{
     Luid, TokenId, TokenStore,
 };
 
-const TOKEN_PROJECTION_BYTES: u64 = 32;
-const TOKEN_PROJECTION_MAGIC: u64 = 0x4e54_5052_4f4a_0001;
+pub(super) const TOKEN_PROJECTION_BYTES: u64 = 32;
+pub(super) const TOKEN_PROJECTION_MAGIC: u64 = 0x4e54_5052_4f4a_0001;
 const STATUS_INVALID_HANDLE_LOCAL: i32 = 0xc000_0008u32 as i32;
 const STATUS_INSUFFICIENT_RESOURCES_LOCAL: i32 = 0xc000_009au32 as i32;
 const STATUS_DEVICE_BUSY_LOCAL: i32 = nt_status::NtStatus::DEVICE_BUSY.raw();
@@ -355,14 +355,33 @@ pub(super) unsafe fn bind_primary(
     Ok(ProjectedToken { address: reserved.address, receipt: projection })
 }
 
-/// Resolve a `PACCESS_TOKEN` query only inside the authenticated provider's physical VSpace.
-/// The pointer bytes and their diagnostic marker are never authority; the exact registry receipt
-/// and canonical TokenStore LUID are checked before returning either NT token field.
-pub(super) unsafe fn query(
+/// The canonical token behind a live projection in this exact domain. The result borrows the
+/// store, so the token cannot be released while it is in use.
+pub(super) unsafe fn token<'a>(
+    provider_inst: DriverInstance,
+    address: u64,
+    tokens: &'a TokenStore,
+) -> Result<&'a nt_security::AccessToken, i32> {
+    let projection = live_projection(provider_inst, address)?;
+    (&*core::ptr::addr_of!(REGISTRY)).resolve(tokens, projection).map_err(projection_status)
+}
+
+/// The identity of the token [`token`] resolves, for a caller that retains it.
+pub(super) unsafe fn token_id(
     provider_inst: DriverInstance,
     address: u64,
     tokens: &TokenStore,
-) -> Result<ProjectedTokenMetadata, i32> {
+) -> Result<TokenId, i32> {
+    token(provider_inst, address, tokens)?;
+    live_projection(provider_inst, address).map(HostedTokenProjection::token)
+}
+
+/// Find a projection only inside the authenticated provider's physical VSpace. The pointer bytes
+/// and their marker are never authority; the exact registry receipt is.
+unsafe fn live_projection(
+    provider_inst: DriverInstance,
+    address: u64,
+) -> Result<HostedTokenProjection, i32> {
     let source_projection = (&*core::ptr::addr_of!(ROWS))
         .iter()
         .find(|row| {
@@ -386,24 +405,23 @@ pub(super) unsafe fn query(
         _ => return Err(STATUS_INVALID_HANDLE_LOCAL),
     };
     let provider_domain = domain(provider_inst)?;
-    let registry = &mut *core::ptr::addr_of_mut!(REGISTRY);
+    let registry = &*core::ptr::addr_of!(REGISTRY);
     if registry.registration(provider_domain, address) != Some(projection) {
         return Err(STATUS_INVALID_HANDLE_LOCAL);
     }
-    registry
-        .reference(tokens, projection)
-        .map_err(projection_status)?;
-    let metadata = registry
-        .resolve(tokens, projection)
-        .map(|token| ProjectedTokenMetadata {
-            session_id: token.session_id,
-            authentication_id: token.authentication_id,
-        })
-        .map_err(projection_status);
-    registry
-        .dereference(projection)
-        .expect("token query held exact reference");
-    metadata
+    Ok(projection)
+}
+
+/// The fields a `PACCESS_TOKEN` query may read.
+pub(super) unsafe fn query(
+    provider_inst: DriverInstance,
+    address: u64,
+    tokens: &TokenStore,
+) -> Result<ProjectedTokenMetadata, i32> {
+    token(provider_inst, address, tokens).map(|token| ProjectedTokenMetadata {
+        session_id: token.session_id,
+        authentication_id: token.authentication_id,
+    })
 }
 
 pub(super) unsafe fn next_bound_for_source(

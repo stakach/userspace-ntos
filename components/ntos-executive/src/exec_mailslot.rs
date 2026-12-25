@@ -70,7 +70,7 @@ impl ExecNtHandler {
                 return self.create_mailslot_from_target(
                     args,
                     parameters,
-                    captured.attributes,
+                    &captured,
                     nt_ulong_arg(args[1]),
                     name16,
                     Ok((device_id, Some(file_id), None)),
@@ -124,7 +124,7 @@ impl ExecNtHandler {
             Err(status) => Err(*status),
         };
         self.create_mailslot_from_target(
-            args, parameters, captured.attributes, desired_access, name16, target,
+            args, parameters, captured, desired_access, name16, target,
         )
     }
 
@@ -132,7 +132,7 @@ impl ExecNtHandler {
         &mut self,
         args: &[u64],
         parameters: MailslotParameters,
-        object_attributes: u32,
+        captured: &CapturedFileObjectAttributes,
         desired_access: u32,
         name16: &[u16],
         target: Result<(u64, Option<u64>, Option<&[u16]>), u32>,
@@ -141,7 +141,8 @@ impl ExecNtHandler {
             target,
             CreateEndpoint::Mailslot(parameters),
             name16,
-            object_attributes,
+            captured.attributes,
+            &captured.creator_security,
             desired_access,
             SHARE_ACCESS,
             nt_fs::FILE_CREATE,

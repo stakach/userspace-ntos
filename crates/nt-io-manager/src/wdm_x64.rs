@@ -217,6 +217,14 @@ pub enum WdmIoStackParameters {
         length: u32,
         information_class: u32,
     },
+    QuerySecurity {
+        security_information: u32,
+        length: u32,
+    },
+    SetSecurity {
+        security_information: u32,
+        security_descriptor: u64,
+    },
     NotifyDirectory {
         length: u32,
         completion_filter: u32,
@@ -733,6 +741,14 @@ pub fn write_wdm_io_stack_location(
         } => {
             put_u32(bytes, 0x08, length);
             put_u32(bytes, 0x10, information_class);
+        }
+        WdmIoStackParameters::QuerySecurity { security_information, length } => {
+            put_u32(bytes, 0x08, security_information);
+            put_u32(bytes, 0x10, length);
+        }
+        WdmIoStackParameters::SetSecurity { security_information, security_descriptor } => {
+            put_u32(bytes, 0x08, security_information);
+            put_u64(bytes, 0x10, security_descriptor);
         }
         WdmIoStackParameters::NotifyDirectory {
             length,

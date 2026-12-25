@@ -1,4 +1,4 @@
-//! Exact process-primary token references for isolated hosted drivers.
+//! Exact referenced tokens for isolated hosted drivers: process primaries and client copies.
 //!
 //! The native pointer is a provider-local projection. The canonical token, its reference, and
 //! the process identity stay in the executive. Failed pool frees remain owned until a retry or
@@ -69,16 +69,46 @@ pub(super) fn service(
     }
 }
 
+/// A canonical token to hand to a driver, and the process it was taken from.
+pub(super) struct ReferencedToken {
+    pub token: nt_security::TokenId,
+    pub process_body: u64,
+    pub process_sequence: u64,
+}
+
 fn reference(
     provider: DriverInstance,
     caller: nt_process::native_handle::NativeHandleCaller,
     process_body: u64,
 ) -> (i32, u64) {
+    let projected = project(provider, |pm, _| {
+        let (pid, process_sequence) = hosted_driver_process_identity::authorized_process(
+            pm, caller, provider, process_body,
+        )?;
+        let token = pm.process_primary_token(pid)
+            .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        Ok(ReferencedToken { token, process_body, process_sequence })
+    });
+    match projected {
+        Ok(address) => (STATUS_SUCCESS, address),
+        Err(status) => (status, 0),
+    }
+}
+
+/// Publish the token `select` names to `provider` as one new reference, released by
+/// `DEREFERENCE`. `select` runs once provider storage is reserved and must not enter a driver.
+pub(super) fn project(
+    provider: DriverInstance,
+    select: impl FnOnce(
+        &mut nt_process::ProcessManager,
+        &mut nt_security::TokenStore,
+    ) -> Result<ReferencedToken, u32>,
+) -> Result<u64, i32> {
     // Reserve one failure receipt before any pool operation. Allocation failure here has no
     // effect; after this point an uncertain pool free always has a durable owner.
     let pending = unsafe { &mut *core::ptr::addr_of_mut!(PENDING_RESERVED) };
     if pending.try_reserve(1).is_err() {
-        return (RESOURCES, 0);
+        return Err(RESOURCES);
     }
     let mut reserved = match unsafe { projections::reserve(provider) } {
         Ok(reserved) => Some(reserved),
@@ -88,18 +118,16 @@ fn reference(
                     pending.push(PendingReserved { provider, receipt });
                 }
             }
-            return (status, 0);
+            return Err(status);
         }
     };
     let result = unsafe {
         crate::with_provider_security_managers(|pm, tokens| {
-            let (pid, sequence) = hosted_driver_process_identity::authorized_process(
-                pm, caller, provider, process_body,
-            )?;
-            let token = pm.process_primary_token(pid)
-                .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+            let selected = select(pm, tokens)?;
             let receipt = reserved.take().expect("unbound primary reservation is retained");
-            match projections::bind_primary(receipt, process_body, sequence, token, tokens) {
+            match projections::bind_primary(
+                receipt, selected.process_body, selected.process_sequence, selected.token, tokens,
+            ) {
                 Ok(projection) => Ok(projection.address),
                 Err((status, receipt)) => {
                     reserved = Some(receipt);
@@ -109,14 +137,14 @@ fn reference(
         })
     };
     match result {
-        Ok(address) => (STATUS_SUCCESS, address),
+        Ok(address) => Ok(address),
         Err(status) => {
             if let Some(receipt) = reserved {
                 if let Err(receipt) = unsafe { projections::release_reserved(receipt) } {
                     pending.push(PendingReserved { provider, receipt });
                 }
             }
-            (status as i32, 0)
+            Err(status as i32)
         }
     }
 }

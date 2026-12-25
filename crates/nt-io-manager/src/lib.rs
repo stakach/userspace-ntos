@@ -63,6 +63,7 @@ mod file_mode;
 mod file_reference;
 pub mod file_io_capture;
 pub mod file_object_name;
+mod file_security;
 mod file_information;
 mod hosted_domain;
 pub mod hosted_interface_registry;
@@ -298,7 +299,7 @@ pub use pending_io::{
     PendingLocalByteLock, PendingLocalDirectoryNotify, PendingLocalFlush, PendingOwnedInline,
     PendingOwnedModeInputCapture, PendingOwnedModePrecommit,
     PendingBasicBaselineTicket, PendingOwnedBasicPreflight,
-    PendingSetFileNameOperation, PendingFileAttributeQuery, PendingObjectNameQuery,
+    PendingSetFileNameOperation, PendingFileAttributeQuery, PendingObjectNameQuery, PendingSecurityRequest,
     IO_DELIVERY_APC_PUBLISHED, IO_DELIVERY_BACKEND_ACKED, IO_DELIVERY_BUFFER_PUBLISHED,
     IO_DELIVERY_CREATE_COMMITTED,
     IO_DELIVERY_EVENT_PUBLISHED, IO_DELIVERY_FILE_LOCK_RELEASED, IO_DELIVERY_FILE_PUBLISHED,
@@ -332,7 +333,8 @@ pub use read_write::{
     FILE_USE_FILE_POINTER_POSITION, FILE_WRITE_TO_END_OF_FILE,
 };
 pub use retained_completion::{
-    completion_output_transfer_len, retained_control_output_transfer_len, RetainedCompletion,
+    completion_output_transfer_len, irp_output_transfer_len,
+    retained_control_output_transfer_len, RetainedCompletion,
     RetainedCompletionError, RetainedIrpCompletion,
 };
 pub use store::{GenStore, IoId};
@@ -349,6 +351,7 @@ pub use synchronous_io::{
     SynchronousFileWaitState, SynchronousFileWaitTable, SynchronousFileWaiter,
     FileTransferParameters, FileTransferEvent,
 };
+pub use file_security::{QuerySecurityParameters, SetSecurityParameters};
 pub use volume_information::{
     query_volume_information_contract, set_volume_information_contract,
     validate_set_volume_information, volume_driver_path_name, QueryVolumeInformationParameters,
@@ -7463,6 +7466,8 @@ mod tests {
                     create_disposition: 1,
                     file_attributes: 0,
                     ea_length: 0,
+                    security_length: 0,
+                    client_qos: 0,
                     related_file: None,
                     endpoint: Default::default(),
                 }),
@@ -8785,6 +8790,39 @@ mod tests {
         assert_eq!(stack[0x00], major::IRP_MJ_SET_VOLUME_INFORMATION);
         assert_eq!(le_u32(&stack, 0x08), 0x40);
         assert_eq!(le_u32(&stack, 0x10), 8);
+
+        for (major, parameters, second) in [
+            (
+                major::IRP_MJ_QUERY_SECURITY,
+                WdmIoStackParameters::QuerySecurity { security_information: 5, length: 0x1234 },
+                0x1234,
+            ),
+            (
+                major::IRP_MJ_SET_SECURITY,
+                WdmIoStackParameters::SetSecurity {
+                    security_information: 5,
+                    security_descriptor: 0x1122_3344_5566_7788,
+                },
+                0x1122_3344_5566_7788,
+            ),
+        ] {
+            write_wdm_io_stack_location(
+                &mut stack,
+                WdmIoStackLocationInit {
+                    major,
+                    minor: 0,
+                    flags: 0,
+                    control: 0,
+                    device_object: 0x4444,
+                    file_object: 0x5555,
+                    parameters,
+                },
+            )
+            .unwrap();
+            assert_eq!(stack[0x00], major);
+            assert_eq!(le_u32(&stack, 0x08), 5);
+            assert_eq!(le_u64(&stack, 0x10), second);
+        }
 
         write_wdm_io_stack_location(
             &mut stack,

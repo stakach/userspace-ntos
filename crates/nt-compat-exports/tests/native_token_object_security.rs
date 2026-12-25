@@ -118,7 +118,7 @@ fn new_and_job_replacement_primary_tokens_are_inserted_before_publication() {
 #[test]
 fn uninserted_client_copies_keep_no_descriptor() {
     for signature in [
-        "pub(crate) unsafe fn install_port_client_impersonation(",
+        "pub(crate) unsafe fn install_client_impersonation(",
         "unsafe fn nt_impersonate_thread(",
         "fn capture_lpc_static_security(",
     ] {

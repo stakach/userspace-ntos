@@ -33,6 +33,8 @@ impl DriverDispatchBackend for RecordingDriver {
                 | major::IRP_MJ_SET_QUOTA
                 | major::IRP_MJ_QUERY_VOLUME_INFORMATION
                 | major::IRP_MJ_SET_VOLUME_INFORMATION
+                | major::IRP_MJ_QUERY_SECURITY
+                | major::IRP_MJ_SET_SECURITY
         ) {
             assert_eq!(
                 &context.system_buffer[..self.expected_input.len()],
@@ -165,6 +167,8 @@ fn captured_request_lifecycle(
                     .unwrap()
                     .access_granted(captured_access)
             }
+            major::IRP_MJ_QUERY_SECURITY => captured_access.bits() & 0x0002_0000 != 0,
+            major::IRP_MJ_SET_SECURITY => captured_access.bits() & 0x0004_0000 != 0,
             _ => panic!("unregistered capture fixture operation"),
         });
 
@@ -435,6 +439,34 @@ fn set_volume_capture_preserves_label_and_access_through_real_irp_lifetime() {
         StackFlags::empty(),
         AccessMask::from_bits_retain(0x02),
         &input,
+        0,
+    );
+}
+
+#[test]
+fn security_capture_preserves_its_information_through_real_irp_lifetime() {
+    for length in [0u32, 64] {
+        captured_request_lifecycle(
+            major::IRP_MJ_QUERY_SECURITY,
+            0,
+            IoParameters::QuerySecurity(QuerySecurityParameters { security_information: 4, length }),
+            StackFlags::empty(),
+            AccessMask::from_bits_retain(0x0002_0000),
+            &[],
+            length as usize,
+        );
+    }
+    let descriptor = [1u8, 0, 0, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    captured_request_lifecycle(
+        major::IRP_MJ_SET_SECURITY,
+        0,
+        IoParameters::SetSecurity(SetSecurityParameters {
+            security_information: 4,
+            length: descriptor.len() as u32,
+        }),
+        StackFlags::empty(),
+        AccessMask::from_bits_retain(0x0004_0000),
+        &descriptor,
         0,
     );
 }

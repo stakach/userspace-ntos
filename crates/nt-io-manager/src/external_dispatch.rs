@@ -167,6 +167,34 @@ pub(crate) fn validate_external_parameter_layout(
         {
             return Err(NtStatus::INVALID_PARAMETER)
         }
+        IoParameters::QuerySecurity(parameters) => {
+            if major != nt_io_abi::major::IRP_MJ_QUERY_SECURITY
+                || input_len != 0
+                || output_len != parameters.length
+                || system_buffer_len != parameters.length as usize
+                || !stack_flags.is_empty()
+            {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+        }
+        IoParameters::SetSecurity(parameters) => {
+            if major != nt_io_abi::major::IRP_MJ_SET_SECURITY
+                || parameters.length == 0
+                || input_len != parameters.length
+                || output_len != 0
+                || system_buffer_len != parameters.length as usize
+                || !stack_flags.is_empty()
+            {
+                return Err(NtStatus::INVALID_PARAMETER);
+            }
+        }
+        _ if matches!(
+            major,
+            nt_io_abi::major::IRP_MJ_QUERY_SECURITY | nt_io_abi::major::IRP_MJ_SET_SECURITY
+        ) =>
+        {
+            return Err(NtStatus::INVALID_PARAMETER)
+        }
         IoParameters::LockControl(parameters) => {
             if major != nt_io_abi::major::IRP_MJ_LOCK_CONTROL
                 || input_len != 0

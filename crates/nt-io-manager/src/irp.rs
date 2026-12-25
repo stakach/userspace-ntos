@@ -12,6 +12,7 @@ use crate::ea::{QueryEaParameters, SetEaParameters};
 use crate::file::{CreateOptions, ShareAccess};
 use crate::lock_control::LockControlParameters;
 use crate::quota::{QueryQuotaParameters, SetQuotaParameters};
+use crate::file_security::{QuerySecurityParameters, SetSecurityParameters};
 use crate::volume_information::{QueryVolumeInformationParameters, SetVolumeInformationParameters};
 
 /// How a driver peer may touch a registered buffer.
@@ -57,6 +58,11 @@ pub struct CreateParameters {
     /// Bytes of `FILE_FULL_EA_INFORMATION` at the tail of the CREATE input buffer. Any preceding
     /// input bytes are the canonical FILE_OBJECT name used by an isolated WDM provider.
     pub ea_length: u32,
+    /// Bytes of the creator's self-relative security descriptor, after the EAs.
+    pub security_length: u32,
+    /// The client security quality of service the creator named, as one
+    /// `nt_security::client_qos_word`; zero when it named none.
+    pub client_qos: u32,
     /// Canonical directory File retained by this File for a handle-relative CREATE.
     pub related_file: Option<FileId>,
     /// A pipe or mailslot server end with its parameters, or an ordinary file.
@@ -397,6 +403,8 @@ pub enum IoParameters {
     SetQuota(SetQuotaParameters),
     QueryVolumeInformation(QueryVolumeInformationParameters),
     SetVolumeInformation(SetVolumeInformationParameters),
+    QuerySecurity(QuerySecurityParameters),
+    SetSecurity(SetSecurityParameters),
     QueryDirectory(crate::DirectoryQueryParameters),
     NotifyDirectory(DirectoryNotifyParameters),
     LockControl(LockControlParameters),
@@ -432,6 +440,8 @@ impl IoParameters {
             IoParameters::SetQuota(p) => (p.length.min(cap), 0),
             IoParameters::QueryVolumeInformation(p) => (0, p.length.min(cap)),
             IoParameters::SetVolumeInformation(p) => (p.length.min(cap), 0),
+            IoParameters::QuerySecurity(p) => (0, p.length.min(cap)),
+            IoParameters::SetSecurity(p) => (p.length.min(cap), 0),
             IoParameters::QueryDirectory(p) => (0, p.length.min(cap)),
             IoParameters::NotifyDirectory(p) => (0, p.length.min(cap)),
             IoParameters::LockControl(_) => (0, 0),
