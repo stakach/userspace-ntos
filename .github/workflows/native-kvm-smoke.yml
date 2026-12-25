@@ -424,7 +424,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ -n "${CPU_PROFILE_SOCKET:-}" ]; then
-            python3 scripts/ci_kvm_cpu_profile.py sample "$CPU_PROFILE_SOCKET" native-kvm-cpu-profile.txt &
+            python3 scripts/ci_kvm_cpu_profile.py sample "$CPU_PROFILE_SOCKET" native-kvm-cpu-profile.txt \
+              --executive rust-micro/.tmp/rootserver.elf &
             trap "kill $!" EXIT
           fi
           probe_args=()
