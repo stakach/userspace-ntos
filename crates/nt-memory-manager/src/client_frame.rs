@@ -37,8 +37,11 @@ pub struct ClientFrameRecord {
     pub alias: u64,
     pub alias_cap: u64,
     pub source_cap: u64,
+    /// The page is the process's private memory: charged to it, and written to a paging file
+    /// before its frame is reused.
     pub owns_frame: bool,
     /// Exact canonical capability owned by this row, or zero for aliases without backing ownership.
+    /// A clean image page may own its frame without being private memory.
     /// It must name one of frame/alias_cap/source_cap; frame itself may be only a copied mapping.
     pub owned_backing_cap: u64,
     pub age: u64,
@@ -300,7 +303,7 @@ impl ClientFrameRegistry {
         if !lifetime.is_valid()
             || frame == 0
             || (alias != 0 && alias_cap == 0)
-            || owns_frame != (owned_backing_cap != 0)
+            || (owns_frame && owned_backing_cap == 0)
         {
             self.invalid_records = self.invalid_records.saturating_add(1);
             return Err(ClientFrameInsertError::InvalidRecord);
@@ -349,7 +352,7 @@ impl ClientFrameRegistry {
             return Ok(ClientFrameInsert::Updated);
         }
 
-        if owns_frame && ![frame, alias_cap, source_cap].contains(&owned_backing_cap) {
+        if owned_backing_cap != 0 && ![frame, alias_cap, source_cap].contains(&owned_backing_cap) {
             self.invalid_records = self.invalid_records.saturating_add(1);
             return Err(ClientFrameInsertError::InvalidRecord);
         }
@@ -451,6 +454,20 @@ impl ClientFrameRegistry {
             return None;
         }
         Some(self.swap_remove_index(index))
+    }
+
+    /// The process wrote to a clean page whose only frame it already owns: the same frame becomes
+    /// its private memory. A page with a borrowed frame needs a copy and is refused.
+    pub fn make_backing_private(
+        &mut self,
+        expected: ClientFrameRecord,
+    ) -> Option<ClientFrameRecord> {
+        let record = self.exact_mut(expected)?;
+        if record.is_reclaiming() || record.owned_backing_cap == 0 {
+            return None;
+        }
+        record.owns_frame = true;
+        Some(*record)
     }
 
     fn exact_mut(&mut self, expected: ClientFrameRecord) -> Option<&mut ClientFrameRecord> {

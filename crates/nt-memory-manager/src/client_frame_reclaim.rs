@@ -179,7 +179,7 @@ impl ClientFrameRegistry {
         }
         // Borrowed section mappings derive their source cap from the mapped frame cap. Retire
         // that child first so deleting the parent cannot require a CSpace-wide MDB reparent scan.
-        let caps = if !row.owns_frame && row.alias_cap == 0 {
+        let caps = if row.owned_backing_cap == 0 && row.alias_cap == 0 {
             [row.source_cap, row.frame, 0]
         } else {
             [row.frame, row.alias_cap, row.source_cap]
@@ -272,3 +272,7 @@ mod tests;
 #[cfg(test)]
 #[path = "client_frame_indexed_reclaim_tests.rs"]
 mod indexed_tests;
+
+#[cfg(test)]
+#[path = "client_frame_clean_backing_tests.rs"]
+mod clean_backing_tests;
