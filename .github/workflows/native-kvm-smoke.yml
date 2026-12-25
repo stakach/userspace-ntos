@@ -595,8 +595,11 @@ jobs:
         if: always() && inputs.cpu_profile
         run: |
           set -euo pipefail
+          nm -n --demangle rust-micro/target/mykernel-x86/release/mykernel-rust \
+            > native-kvm-cpu-profile-kernel.nm
+          nm -n --demangle rust-micro/.tmp/rootserver.elf > native-kvm-cpu-profile-executive.nm
           python3 scripts/ci_kvm_cpu_profile.py report native-kvm-cpu-profile.txt \
-            rust-micro/target/mykernel-x86/release/mykernel-rust rust-micro/.tmp/rootserver.elf \
+            native-kvm-cpu-profile-kernel.nm native-kvm-cpu-profile-executive.nm \
             | tee native-kvm-cpu-profile-report.txt
       - name: Upload native build and startup evidence
         if: always()
@@ -633,6 +636,8 @@ jobs:
             native-kvm-cpu-samples-boot1.jsonl
             native-kvm-cpu-profile.txt
             native-kvm-cpu-profile-report.txt
+            native-kvm-cpu-profile-kernel.nm
+            native-kvm-cpu-profile-executive.nm
             native-kvm-blockstats.jsonl
             native-kvm-blockstats-boot1.jsonl
             native-kvm-phase-timing.jsonl
