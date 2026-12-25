@@ -125,7 +125,7 @@ mod service_sec_image {
         if world(|w| w.kind) != nt_address_space::MEM_MAPPED { return Ok(None); }
         Ok(Some(if write { RW_NX } else { RO_NX }))
     }
-    pub unsafe fn service_admit_client_view(_: u64, _: u64, write: bool, _: u64) -> Result<u64, u32> {
+    pub unsafe fn service_admit_client_view(_: u64, _: u64, write: bool, _: Option<u64>) -> Result<u64, u32> {
         world(|w| {
             if write && !w.writable { return Err(ACCESS_VIOLATION); }
             if w.unread { return Err(IN_PAGE_ERROR); }
