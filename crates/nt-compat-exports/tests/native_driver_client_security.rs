@@ -49,3 +49,9 @@ fn dereferencing_a_token_releases_its_projection() {
     let token = dereference.find("hosted_driver_client_security::dereference_if_token(object)");
     assert!(token.unwrap() < dereference.find("release_if_owned(object)").unwrap());
 }
+
+#[test]
+fn a_reply_is_checked_by_its_message_length() {
+    // `call_on4` shifts the length away and returns the label, which is zero in every reply.
+    assert!(function("fn ask(").contains("call_on4_raw((LABEL << 12) | 4,"));
+}

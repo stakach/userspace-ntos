@@ -22,7 +22,7 @@ const STATUS_INVALID_HANDLE_LOCAL: i32 = nt_process::STATUS_INVALID_HANDLE as i3
 
 fn ask(op: u64, value: u64, options: u64) -> (i32, u64, u64) {
     let (words, status, result, detail, reserved) =
-        unsafe { call_on4((LABEL << 12) | 4, op, value, options, 0) };
+        unsafe { call_on4_raw((LABEL << 12) | 4, op, value, options, 0) };
     if words != 4 || reserved != 0 {
         unsafe { crate::provider_bugcheck::report(0xc4, [LABEL, op, words, status]) };
     }
