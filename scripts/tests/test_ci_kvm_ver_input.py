@@ -60,7 +60,8 @@ class VerInputGateTests(unittest.TestCase):
                 steps = load_script(profile).steps
                 input_step = next(i for i, step in enumerate(steps)
                                   if step.name == "ver-input")
-                self.assertIn("command-prompt", [step.name for step in steps[:input_step]])
+                # The proof reads the first console lines, so nothing may be typed before it.
+                self.assertEqual(steps[input_step - 1].name, "command-prompt")
                 self.assertEqual([step.name for step in steps[input_step:input_step + 2]],
                                  ["ver-input", "ver"])
                 self.assertEqual(steps[input_step].actions, (("type", "ver"),))
