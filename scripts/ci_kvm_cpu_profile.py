@@ -1,11 +1,14 @@
 """Sample where processor 0 runs during KVM boots, and report the samples by function.
 
 `sample` connects to each QEMU that opens the profile socket and records its instruction pointer
-until that QEMU ends. `report` counts the samples per function of the kernel and the executive.
-Everything else (drivers, processes) is counted by address space, since neither file names it.
+until that QEMU ends, and outside the kernel also the calls that led there. `report` counts the
+samples per function of the kernel and the executive, and per executive function including
+everything it called. Everything else (drivers, processes) is counted by address space, since
+neither file names it.
 """
 
 import argparse
+from array import array
 from bisect import bisect_right
 from collections import Counter
 import json
@@ -13,23 +16,41 @@ from pathlib import Path
 import re
 import socket
 import sys
+import tempfile
 import time
 
 BOOT = "# boot"
-REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)") for name in ("RIP", "CR3", "HLT")}
+REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)")
+             for name in ("RIP", "RSP", "RBP", "CR3", "HLT")}
 KERNEL_START = 1 << 63
+# No stack holds more than this many bytes.
+STACK_BYTES = 1 << 20
 
 
 def parse_registers(text):
-    """The (rip, address space, halted) of an `info registers` answer, or None."""
+    """The (rip, rsp, rbp, address space, halted) of an `info registers` answer, or None."""
     found = {name: pattern.search(text) for name, pattern in REGISTERS.items()}
     if not all(found.values()):
         return None
-    return (int(found["RIP"][1], 16), int(found["CR3"][1], 16), found["HLT"][1] == "1")
+    return (*(int(found[name][1], 16) for name in ("RIP", "RSP", "RBP", "CR3")), found["HLT"][1] == "1")
+
+
+def call_chain(pointer, frame, stack):
+    """The return addresses outwards from the frame at `frame`, given the words from `pointer` up.
+
+    The executive and its drivers keep frame pointers: each frame holds the caller's, then the
+    return address.
+    """
+    chain, floor = [], pointer
+    while frame >= floor and frame % 8 == 0 and (index := (frame - pointer) // 8) + 1 < len(stack):
+        chain.append(stack[index + 1])
+        floor, frame = frame + 16, stack[index]
+    return chain
 
 
 def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
     """Record samples until QEMU closes the stream."""
+    saved = Path(tempfile.mkdtemp()) / "stack"
     def command(name, **arguments):
         stream.write(json.dumps({"execute": name, "arguments": arguments}).encode() + b"\n")
         stream.flush()
@@ -38,6 +59,12 @@ def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
             if "return" in reply or "error" in reply:
                 return reply
         raise EOFError
+    def stack(pointer):
+        # QEMU writes what is mapped, and reports an error where the stack ends.
+        saved.unlink(missing_ok=True)
+        command("memsave", **{"val": pointer, "size": STACK_BYTES, "filename": str(saved)})
+        data = saved.read_bytes() if saved.exists() else b""
+        return array("Q", data[:len(data) & ~7])
     stream.readline()  # the greeting
     command("qmp_capabilities")
     started = clock()
@@ -46,8 +73,11 @@ def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
         due = clock() + 1 / hz
         text = command("human-monitor-command", **{"command-line": "info registers"})
         if registers := parse_registers(str(text.get("return", ""))):
-            rip, space, halted = registers
-            print(f"{clock() - started:.3f} {rip:x} {space:x} {int(halted)}", file=output, flush=True)
+            rip, pointer, frame, space, halted = registers
+            line = f"{clock() - started:.3f} {rip:x} {space:x} {int(halted)}"
+            if not halted and rip < KERNEL_START:
+                line += " " + ",".join(f"{at:x}" for at in call_chain(pointer, frame, stack(pointer)))
+            print(line.rstrip(), file=output, flush=True)
         sleep(max(0.0, due - clock()))
 
 
@@ -93,16 +123,17 @@ def report(lines, kernel, executive, start=0.0, end=float("inf"), top=60):
             boots.append([])
             continue
         fields = line.split()
-        if boots and len(fields) == 4 and start <= float(fields[0]) < end:
-            boots[-1].append((int(fields[1], 16), int(fields[2], 16), fields[3] == "1"))
+        if boots and len(fields) in (4, 5) and start <= float(fields[0]) < end:
+            chain = [int(at, 16) for at in fields[4].split(",")] if len(fields) == 5 else []
+            boots[-1].append((int(fields[1], 16), int(fields[2], 16), fields[3] == "1", chain))
     for number, samples in enumerate(boots, 1):
         yield f"boot {number}: {len(samples)} samples"
         # The executive's address space is the one most of its functions run in.
-        spaces = Counter(space for rip, space, halted in samples
+        spaces = Counter(space for rip, space, halted, _ in samples
                          if not halted and rip < KERNEL_START and executive.name(rip))
         root = spaces.most_common(1)[0][0] if spaces else None
-        places, functions = Counter(), Counter()
-        for rip, space, halted in samples:
+        places, functions, callers = Counter(), Counter(), Counter()
+        for rip, space, halted, chain in samples:
             if halted:
                 places["idle"] += 1
             elif rip >= KERNEL_START:
@@ -111,10 +142,18 @@ def report(lines, kernel, executive, start=0.0, end=float("inf"), top=60):
             elif space == root and (name := executive.name(rip)):
                 places["executive"] += 1
                 functions[f"executive  {name}"] += 1
+                if chain:
+                    # A return address can be the first one after its function.
+                    callers.update(({name} | {executive.name(at - 1) for at in chain}) - {None})
             else:
                 places[f"address space {space:#x}"] += 1
         for counter, limit in ((places, 12), (functions, top)):
             for name, count in counter.most_common(limit):
+                yield f"  {100 * count / len(samples):5.1f}%  {name}"
+            yield ""
+        if callers:
+            yield "  with everything they called:"
+            for name, count in callers.most_common(3 * top):
                 yield f"  {100 * count / len(samples):5.1f}%  {name}"
             yield ""
 
