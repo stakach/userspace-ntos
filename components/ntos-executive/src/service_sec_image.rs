@@ -7267,6 +7267,25 @@ pub(crate) unsafe fn service_admit_section_alias(
     handler.prepare_mapped_section_alias(pi, page, write).map(Some)
 }
 
+/// Admit one page of an image in the client's view for win32k, as an access by the client would
+/// be. Returns the rights win32k's own mapping may have. It never names a page-in: a page that a
+/// driver must read first is refused.
+pub(crate) unsafe fn service_admit_client_view(
+    pi: u64,
+    page: u64,
+    write: bool,
+    generation: u64,
+) -> Result<u64, u32> {
+    let pointer = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
+    if pointer.is_null() { return Err(0xC000_00A3); } // STATUS_DEVICE_NOT_READY
+    let pi = usize::try_from(pi).map_err(|_| nt_fs::STATUS_INVALID_HANDLE)?;
+    let handler = &mut *pointer;
+    if generation == 0 || handler.hosted_process_generation(pi) != Some(generation) {
+        return Err(nt_fs::STATUS_INVALID_HANDLE);
+    }
+    handler.prepare_client_view_alias(pi, page, write)
+}
+
 /// Put a trimmed private page back into its process before win32k uses it. `Ok(false)` when the
 /// page was not trimmed. A page that has to be read first is refused; the pump
 /// asks [`pagefile_work::provider_fault`] before it comes here.

@@ -322,6 +322,21 @@ impl ExecNtHandler {
         Ok(if write { RW_NX } else { RO_NX })
     }
 
+    /// Like a write or read by the client itself, but the caller has no input capture: no guard
+    /// page is consumed and no page-in is named for a syscall tail.
+    pub(crate) unsafe fn prepare_client_view_alias(
+        &mut self,
+        pi: usize,
+        page: u64,
+        write: bool,
+    ) -> Result<u64, u32> {
+        let (access, rights) =
+            if write { (FaultAccess::Write, RW_NX) } else { (FaultAccess::Read, RO_NX) };
+        self.prepare_copy_page_checked(pi, page, access, PrepareMode::Inspect)
+            .map_err(MemoryCopyFailure::status)?;
+        Ok(rights)
+    }
+
     pub(crate) unsafe fn prepare_copy_page(
         &mut self,
         pi: usize,
