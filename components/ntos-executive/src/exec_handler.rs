@@ -22823,7 +22823,9 @@ impl ExecNtHandler {
             }
             (context.token, context.effective_only, context.level)
         };
-        self.install_port_client_impersonation(owned_token, effective_only, level)
+        self.install_client_impersonation(
+            self.current_tid as nt_process::ThreadId, owned_token, effective_only, level,
+        )
     }
 
     /// The client identity a server copied from one delivered `PORT_MESSAGE` header.
@@ -22880,18 +22882,19 @@ impl ExecNtHandler {
         Ok((source_token, plan.effective_only, plan.level))
     }
 
-    /// Install a retained port-client token as the current thread's impersonation, lowered to
+    /// Install a retained client token as the impersonation of a server's thread, lowered to
     /// Identification when the server's primary token may not impersonate it. Consumes the
     /// reference on every path.
-    pub(crate) unsafe fn install_port_client_impersonation(
+    pub(crate) unsafe fn install_client_impersonation(
         &mut self,
+        server_thread: nt_process::ThreadId,
         mut owned_token: nt_security::TokenId,
         effective_only: bool,
         mut level: nt_security::SecurityImpersonationLevel,
     ) -> u32 {
         let server_pid = match self
             .pm
-            .thread(self.current_tid as nt_process::ThreadId)
+            .thread(server_thread)
             .map(|thread| thread.process_id)
         {
             Some(pid) => pid,
@@ -22938,7 +22941,7 @@ impl ExecNtHandler {
         }
 
         self.install_thread_impersonation_context(
-            self.current_tid as nt_process::ThreadId,
+            server_thread,
             Some(nt_process::ImpersonationContext {
                 token: owned_token,
                 copy_on_open: true,

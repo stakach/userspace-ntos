@@ -898,6 +898,8 @@ mod hosted_driver_guarded_mutex;
 mod hosted_secure_device;
 #[path = "hosted_driver_object_security.rs"]
 mod hosted_driver_object_security;
+#[path = "hosted_driver_client_security.rs"]
+mod hosted_driver_client_security;
 #[path = "hosted_driver_device_state.rs"]
 mod hosted_driver_device_state;
 pub(crate) use hosted_driver_pnp_notification::service as service_hosted_driver_pnp_notification;
@@ -1804,6 +1806,17 @@ pub(crate) unsafe fn service_hosted_object_security(
     hosted_driver_object_security::service(channel, reply_cap, caller_badge, subject_context, length)
 }
 
+pub(crate) fn service_hosted_client_security(
+    channel: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+    caller_badge: u64,
+    op: u64,
+    value: u64,
+    options: u64,
+) -> (i32, u64, u64) {
+    hosted_driver_client_security::service(channel, reply_cap, caller_badge, op, value, options)
+}
+
 pub(crate) fn service_hosted_primary_token(
     channel: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
@@ -1876,8 +1889,10 @@ pub const FSD_SERVICE_GUARDED_MUTEX_LABEL: u64 = hosted_driver_guarded_mutex::LA
 pub const FSD_SERVICE_WMI_LABEL: u64 = hosted_driver_wmi::LABEL;
 pub const FSD_SERVICE_FRAME_CHAIN_LABEL: u64 = hosted_driver_frame_capture::LABEL;
 pub(crate) const FSD_SERVICE_OBJECT_SECURITY_LABEL: u64 = hosted_driver_object_security::LABEL;
+pub(crate) const FSD_SERVICE_CLIENT_SECURITY_LABEL: u64 = hosted_driver_client_security::LABEL;
 const _: () = {
     let labels = [
+        FSD_SERVICE_CLIENT_SECURITY_LABEL,
         FSD_SERVICE_SOURCE_IRP_LABEL,
         FSD_SERVICE_QUERY_PATH_FORWARD_LABEL,
         FSD_SERVICE_BUFFERED_CONTROL_FORWARD_LABEL,
@@ -19657,29 +19672,6 @@ extern "win64" fn s_se_open_object_audit_alarm(
     }
 }
 
-/// `TOKEN_TYPE SeTokenType(PACCESS_TOKEN)`; TokenPrimary is 1 in NT5.
-extern "win64" fn s_se_token_type(_token: u64) -> u32 {
-    1
-}
-
-extern "win64" fn s_se_create_client_security(
-    _client_thread: u64,
-    _client_security_qos: u64,
-    _remote_session: u8,
-    client_context: u64,
-) -> i32 {
-    unsafe {
-        if client_context != 0 {
-            core::ptr::write_bytes(client_context as *mut u8, 0, 0x40);
-        }
-    }
-    STATUS_SUCCESS
-}
-
-extern "win64" fn s_se_impersonate_client_ex(_client_context: u64, _server_thread: u64) -> i32 {
-    STATUS_SUCCESS
-}
-
 unsafe fn consumer_file_object_in_local_pool(object: u64) -> bool {
     component_pool_allocation_capacity(object)
         .is_some_and(|capacity| capacity >= WDM_X64_FILE_OBJECT_SIZE as u64)
@@ -19799,6 +19791,9 @@ extern "win64" fn s_obf_dereference_object(object: u64) -> u64 {
             );
         }
         if kind != nt_hosted_runtime::HostedDereferenceObjectKind::File {
+            if hosted_driver_client_security::dereference_if_token(object) {
+                return 0;
+            }
             if let Some(references) = hosted_driver_event_reference::release_if_owned(object) {
                 return references;
             }
@@ -40673,14 +40668,14 @@ fn register_fsd_trampolines() -> bool {
         "SeFreePrivileges",
         hosted_driver_object_security::se_free_privileges as *const () as usize as u64,
     );
-    reg.bind("SeTokenType", s_se_token_type as *const () as usize as u64);
+    reg.bind("SeTokenType", hosted_driver_client_security::se_token_type as *const () as usize as u64);
     reg.bind(
         "SeCreateClientSecurity",
-        s_se_create_client_security as *const () as usize as u64,
+        hosted_driver_client_security::se_create_client_security as *const () as usize as u64,
     );
     reg.bind(
         "SeImpersonateClientEx",
-        s_se_impersonate_client_ex as *const () as usize as u64,
+        hosted_driver_client_security::se_impersonate_client_ex as *const () as usize as u64,
     );
     reg.bind(
         "SeQuerySecurityDescriptorInfo",

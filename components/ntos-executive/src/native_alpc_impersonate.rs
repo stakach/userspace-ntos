@@ -55,7 +55,9 @@ impl ExecNtHandler {
                 effective_only: plan.effective_only,
             },
         )?;
-        Ok(self.install_port_client_impersonation(token, effective_only, level))
+        Ok(self.install_client_impersonation(
+            self.current_tid as nt_process::ThreadId, token, effective_only, level,
+        ))
     }
 
     /// The activations `process` and its thread `thread` hold now, if both still exist.

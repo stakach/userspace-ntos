@@ -13,6 +13,7 @@ extern crate alloc;
 
 mod access;
 mod access_denial_ledger;
+pub mod client_qos_word;
 mod client_security;
 pub mod create_token;
 mod job_token;
