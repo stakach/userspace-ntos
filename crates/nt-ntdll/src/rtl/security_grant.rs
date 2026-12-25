@@ -14,19 +14,14 @@ pub const PRIVILEGE_SET_SIZE: u32 = 20;
 const PRIVILEGE_SET_ALL_NECESSARY: u32 = 1;
 
 const STATUS_SUCCESS: u32 = 0;
-const STATUS_NO_TOKEN: u32 = 0xc000_007c;
 const STATUS_BUFFER_TOO_SMALL: u32 = 0xc000_0023;
 
+use super::caller_token::{with_token, CallerToken};
+
 /// The token services the decision needs.
-pub trait TokenAccess {
-    /// The calling thread's impersonation token, opened for query (`NtOpenThreadToken` with
-    /// `OpenAsSelf`); `Err(STATUS_NO_TOKEN)` when the thread is not impersonating.
-    fn open_thread_token(&mut self) -> Result<u64, u32>;
-    /// The process's primary token, opened for query.
-    fn open_process_token(&mut self) -> Result<u64, u32>;
+pub trait TokenAccess: CallerToken {
     /// `NtPrivilegeCheck` for one privilege; `Ok(true)` when the token holds it enabled.
     fn holds_privilege(&mut self, token: u64, privilege: u32) -> Result<bool, u32>;
-    fn close(&mut self, handle: u64);
 }
 
 /// The `PRIVILEGE_SET` a granted `ACCESS_SYSTEM_SECURITY` is reported in.
@@ -67,19 +62,9 @@ pub fn new_security_granted_access(
     if mapped_access & ACCESS_SYSTEM_SECURITY == 0 {
         return Ok(GrantedAccess { remaining: mapped_access, security_privilege_used: false });
     }
-    let (token, opened) = match token {
-        Some(token) => (token, false),
-        None => match ops.open_thread_token() {
-            Ok(token) => (token, true),
-            Err(STATUS_NO_TOKEN) => (ops.open_process_token()?, true),
-            Err(status) => return Err(status),
-        },
-    };
-    let held = ops.holds_privilege(token, SE_SECURITY_PRIVILEGE);
-    if opened {
-        ops.close(token);
-    }
-    let held = held?;
+    let held = with_token(ops, token, |ops, token| {
+        ops.holds_privilege(token, SE_SECURITY_PRIVILEGE)
+    })?;
     Ok(GrantedAccess {
         remaining: if held { mapped_access & !ACCESS_SYSTEM_SECURITY } else { mapped_access },
         security_privilege_used: held,
@@ -110,7 +95,9 @@ mod tests {
         checked: Vec<u64>,
     }
 
-    impl TokenAccess for Tokens {
+    const STATUS_NO_TOKEN: u32 = 0xc000_007c;
+
+    impl CallerToken for Tokens {
         fn open_thread_token(&mut self) -> Result<u64, u32> {
             if self.impersonating {
                 self.opened.push(0x20);
@@ -123,13 +110,16 @@ mod tests {
             self.opened.push(0x10);
             Ok(0x10)
         }
+        fn close(&mut self, handle: u64) {
+            self.closed.push(handle);
+        }
+    }
+
+    impl TokenAccess for Tokens {
         fn holds_privilege(&mut self, token: u64, privilege: u32) -> Result<bool, u32> {
             assert_eq!(privilege, SE_SECURITY_PRIVILEGE);
             self.checked.push(token);
             Ok(self.privileged.contains(&token))
-        }
-        fn close(&mut self, handle: u64) {
-            self.closed.push(handle);
         }
     }
 

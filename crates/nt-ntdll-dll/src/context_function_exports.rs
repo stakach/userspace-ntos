@@ -195,28 +195,6 @@ pub extern "system" fn rtl_delete_growable_function_table(table: *mut c_void) {
     dynamic_function_tables().delete_growable(table);
 }
 
-/// Extended unwind includes machine-frame and stack-limit outputs. The current live
-/// unwinder cannot report these atomically, so fail instead of publishing a partial frame.
-#[export_name = "RtlVirtualUnwind2"]
-#[allow(clippy::too_many_arguments)]
-pub unsafe extern "system" fn rtl_virtual_unwind2(
-    _handler_type: u32,
-    _image_base: usize,
-    _control_pc: usize,
-    _function_entry: *const c_void,
-    _context: *mut c_void,
-    _machine_frame_unwound: *mut u8,
-    _handler_data: *mut *mut c_void,
-    _establisher_frame: *mut usize,
-    _context_pointers: *mut c_void,
-    _low_limit: *mut usize,
-    _high_limit: *mut usize,
-    _handler: *mut *mut c_void,
-    _flags: u32,
-) -> u32 {
-    STATUS_NOT_IMPLEMENTED
-}
-
 #[used]
 pub static CONTEXT_FUNCTION_EXPORT_ANCHOR_FN: unsafe extern "C" fn() =
     context_function_export_anchor;
@@ -229,7 +207,6 @@ pub unsafe extern "C" fn context_function_export_anchor() {
     core::hint::black_box(rtl_add_growable_function_table as *const () as usize);
     core::hint::black_box(rtl_grow_function_table as *const () as usize);
     core::hint::black_box(rtl_delete_growable_function_table as *const () as usize);
-    core::hint::black_box(rtl_virtual_unwind2 as *const () as usize);
 }
 
 #[cfg(test)]

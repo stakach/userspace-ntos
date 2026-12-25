@@ -150,19 +150,34 @@ pub unsafe extern "system" fn rtl_create_service_sid(
     STATUS_SUCCESS
 }
 
-/// Token membership is enforced by the native security service; unavailable until
-/// its AppContainer flags and effective-token selection are implemented.
+/// `RtlCheckTokenMembershipEx(HANDLE, PSID, ULONG Flags, PBOOLEAN IsMember)`.
+///
+/// # Safety
+/// `sid` is null or a readable SID; `is_member` is null or writable.
 #[export_name = "RtlCheckTokenMembershipEx"]
 pub unsafe extern "system" fn rtl_check_token_membership_ex(
-    _token: *mut c_void,
+    token: *mut c_void,
     sid: *const c_void,
     flags: u32,
     is_member: *mut u8,
 ) -> u32 {
-    if sid.is_null() || is_member.is_null() || flags & !3 != 0 {
+    if sid.is_null() || is_member.is_null() {
         return STATUS_INVALID_PARAMETER;
     }
-    STATUS_NOT_IMPLEMENTED
+    // SAFETY: the caller's SID has as many sub-authorities as its second byte says.
+    let sid = unsafe {
+        let count = usize::from(*sid.cast::<u8>().add(1));
+        core::slice::from_raw_parts(sid.cast::<u8>(), 8 + 4 * count)
+    };
+    let member = nt_ntdll::rtl::token_membership::check_token_membership(
+        &mut crate::security_exports::NativeTokens,
+        (!token.is_null()).then_some(token as u64),
+        sid,
+        flags,
+    );
+    // SAFETY: writable per the contract.
+    unsafe { *is_member = u8::from(member == Ok(true)) };
+    member.err().unwrap_or(STATUS_SUCCESS)
 }
 
 /// Descriptor ownership must be allocated and tracked by the native security layer.

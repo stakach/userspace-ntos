@@ -108,7 +108,8 @@ pub mod misc_rtl_exports;
 pub mod context_function_exports;
 
 /// Additional token, SID, and security helpers.
-pub mod security_sid_extra;
+pub mod secure_memory;
+mod security_sid_extra;
 
 /// Remaining registry, heap, locale, and platform export ABI entries.
 pub mod remaining_misc_exports;
@@ -1445,6 +1446,8 @@ static KEEP_PERFORMANCE_EXPORTS: unsafe extern "C" fn() = performance::PERFORMAN
 
 #[used]
 static KEEP_SRW_LOCK_EXPORTS: unsafe extern "C" fn() = srw_lock::srw_lock_export_anchor;
+#[used]
+static KEEP_SECURE_MEMORY_EXPORTS: unsafe extern "C" fn() = secure_memory::secure_memory_export_anchor;
 #[used]
 static KEEP_BARRIER_EXPORTS: unsafe extern "C" fn() = barrier::barrier_export_anchor;
 

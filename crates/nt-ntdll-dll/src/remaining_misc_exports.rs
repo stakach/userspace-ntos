@@ -208,12 +208,6 @@ pub extern "system" fn rtl_queue_apc_wow64_thread(
     STATUS_NOT_IMPLEMENTED
 }
 
-/// ReactOS reports this facility as unimplemented; no callback is retained.
-#[export_name = "RtlRegisterSecureMemoryCacheCallback"]
-pub extern "system" fn rtl_register_secure_memory_cache_callback(_callback: *const c_void) -> u32 {
-    STATUS_NOT_IMPLEMENTED
-}
-
 /// Remote thread context modification requires a native process/thread owner.
 #[export_name = "RtlRemoteCall"]
 pub extern "system" fn rtl_remote_call(
@@ -297,7 +291,6 @@ pub unsafe extern "C" fn remaining_misc_export_anchor() {
         rtl_is_valid_locale_name as *const () as usize,
         rtl_get_device_family_info_enum as *const () as usize,
         rtl_queue_apc_wow64_thread as *const () as usize,
-        rtl_register_secure_memory_cache_callback as *const () as usize,
         rtl_remote_call as *const () as usize,
         rtl_create_system_volume_information_folder as *const () as usize,
         rtl_convert_ui_list_to_api_list as *const () as usize,
@@ -324,10 +317,6 @@ mod tests {
                 core::ptr::null_mut(),
                 core::ptr::null_mut()
             ),
-            STATUS_NOT_IMPLEMENTED
-        );
-        assert_eq!(
-            rtl_register_secure_memory_cache_callback(core::ptr::null()),
             STATUS_NOT_IMPLEMENTED
         );
         assert_eq!(

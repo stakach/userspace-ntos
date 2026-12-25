@@ -389,16 +389,137 @@ unsafe fn pdata_row_ptr(base: u64, begin_rva: u32) -> *mut c_void {
     core::ptr::null_mut()
 }
 
-/// `RtlVirtualUnwind(HandlerType, ImageBase, ControlPc, FunctionEntry, ContextRecord, HandlerData*,
-/// EstablisherFrame*, ContextPointers) -> PEXCEPTION_ROUTINE`. Unwinds ONE frame in place through the
-/// live `.xdata`, updating `*ContextRecord`, writing `*EstablisherFrame` + `*HandlerData` (the SCOPE
-/// TABLE VA for `__C_specific_handler`), and returning the language-handler VA (or NULL). Optional
-/// ContextPointers slots receive the stack addresses used to restore their respective registers;
-/// slots not restored by this unwind retain their previous contents.
+/// Unwind ONE frame in place through the live `.xdata`: `context_record` becomes the caller's
+/// context, and each `context_pointers` slot whose register was restored gets its stack address.
+/// A null `function_entry` is a leaf frame. Returns `None`, with nothing written, when the unwind
+/// data is malformed or the stack is unreadable or outside `limits`.
 ///
 /// # Safety
-/// `context_record` a valid CONTEXT; `function_entry` a `RUNTIME_FUNCTION*`; non-null out-ptrs writable,
-/// including the full 256-byte AMD64 KNONVOLATILE_CONTEXT_POINTERS when supplied.
+/// `context_record` is a valid CONTEXT; `function_entry` is null or a `RUNTIME_FUNCTION*`;
+/// `context_pointers` is null or a 256-byte AMD64 KNONVOLATILE_CONTEXT_POINTERS.
+#[allow(clippy::too_many_arguments)]
+unsafe fn unwind_frame(
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    function_entry: *const u8,
+    context_record: *mut u8,
+    context_pointers: *mut c_void,
+    limits: (u64, u64),
+) -> Option<ex::UnwindResult> {
+    let stack = ex::BoundedStack::new(&LiveStack, limits.0, limits.1).ok()?;
+    // SAFETY: caller contract.
+    unsafe {
+        let mut ctx = context_from_raw(context_record);
+        if function_entry.is_null() {
+            let result = ex::unwind_leaf(&mut ctx, &stack)?;
+            context_to_raw(&ctx, context_record);
+            return Some(result);
+        }
+        let func = RuntimeFunction {
+            begin: core::ptr::read_unaligned(function_entry as *const u32),
+            end: core::ptr::read_unaligned(function_entry.add(4) as *const u32),
+            unwind_info: core::ptr::read_unaligned(function_entry.add(8) as *const u32),
+        };
+        let mut pointers = ex::ContextPointers::default();
+        let result = ex::virtual_unwind_with_pointers(
+            handler_type as u8,
+            image_base,
+            control_pc,
+            func,
+            &mut ctx,
+            &LiveImage,
+            &stack,
+            &mut pointers,
+        )?;
+        context_to_raw(&ctx, context_record);
+        if !context_pointers.is_null() {
+            // AMD64 KNONVOLATILE_CONTEXT_POINTERS is FloatingContext[16] followed by
+            // IntegerContext[16]. Untouched slots retain their caller-provided values.
+            let output = context_pointers.cast::<u64>();
+            let slots = pointers.floating.iter().chain(&pointers.integer);
+            for (index, address) in slots.enumerate() {
+                if let Some(address) = address {
+                    core::ptr::write_unaligned(output.add(index), *address);
+                }
+            }
+        }
+        Some(result)
+    }
+}
+
+/// `RtlVirtualUnwind2`: unwind one frame and report it through the optional outputs. As in Wine's
+/// tests of Windows, `*HandlerData` is written for a leaf frame asked for its handler (null) and
+/// for a frame that has one, and is otherwise left alone. `LowLimit` and `HighLimit` are inputs.
+///
+/// # Safety
+/// As [`unwind_frame`]; every non-null output is writable and every non-null limit readable.
+#[export_name = "RtlVirtualUnwind2"]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "system" fn rtl_virtual_unwind2(
+    handler_type: u32,
+    image_base: u64,
+    control_pc: u64,
+    function_entry: *const u8,
+    context_record: *mut u8,
+    machine_frame_unwound: *mut u8,
+    handler_data_out: *mut *mut c_void,
+    establisher_frame_out: *mut u64,
+    context_pointers: *mut c_void,
+    low_limit: *const u64,
+    high_limit: *const u64,
+    handler_out: *mut *mut c_void,
+    _flags: u32,
+) -> u32 {
+    const STATUS_BAD_FUNCTION_TABLE: u32 = 0xC000_00FF;
+    if context_record.is_null() {
+        return nt_ntdll::STATUS_INVALID_PARAMETER;
+    }
+    // SAFETY: caller contract.
+    unsafe {
+        let limits = (
+            low_limit.as_ref().copied().unwrap_or(0),
+            high_limit.as_ref().copied().unwrap_or(u64::MAX),
+        );
+        let Some(frame) = unwind_frame(
+            handler_type,
+            image_base,
+            control_pc,
+            function_entry,
+            context_record,
+            context_pointers,
+            limits,
+        ) else {
+            return STATUS_BAD_FUNCTION_TABLE;
+        };
+        let at = |rva: u32| match rva {
+            0 => core::ptr::null_mut(),
+            rva => (frame.image_base + u64::from(rva)) as *mut c_void,
+        };
+        let leaf_was_asked = function_entry.is_null() && handler_type != 0;
+        if !handler_data_out.is_null() && (frame.handler_rva != 0 || leaf_was_asked) {
+            *handler_data_out = at(frame.handler_data_rva);
+        }
+        if !establisher_frame_out.is_null() {
+            *establisher_frame_out = frame.establisher_frame;
+        }
+        if !machine_frame_unwound.is_null() && frame.machine_frame {
+            *machine_frame_unwound = 1;
+        }
+        if !handler_out.is_null() {
+            *handler_out = at(frame.handler_rva);
+        }
+    }
+    0
+}
+
+/// `RtlVirtualUnwind(HandlerType, ImageBase, ControlPc, FunctionEntry, ContextRecord, HandlerData*,
+/// EstablisherFrame*, ContextPointers) -> PEXCEPTION_ROUTINE`: [`rtl_virtual_unwind2`] with the
+/// language handler as the result. A frame that cannot be unwound ends the walk: its `Rip`
+/// becomes 0.
+///
+/// # Safety
+/// As [`rtl_virtual_unwind2`].
 #[allow(clippy::too_many_arguments)]
 pub unsafe fn rtl_virtual_unwind(
     handler_type: u32,
@@ -410,63 +531,29 @@ pub unsafe fn rtl_virtual_unwind(
     establisher_frame_out: *mut u64,
     context_pointers: *mut c_void,
 ) -> *mut c_void {
-    if function_entry.is_null() || context_record.is_null() {
-        return core::ptr::null_mut();
-    }
-    // SAFETY: function_entry is a 12-byte RUNTIME_FUNCTION; context_record a valid CONTEXT.
+    let mut handler = core::ptr::null_mut();
+    // SAFETY: caller contract.
     unsafe {
-        let func = RuntimeFunction {
-            begin: core::ptr::read_unaligned(function_entry as *const u32),
-            end: core::ptr::read_unaligned(function_entry.add(4) as *const u32),
-            unwind_info: core::ptr::read_unaligned(function_entry.add(8) as *const u32),
-        };
-        let mut ctx = context_from_raw(context_record);
-        let mut pointers = ex::ContextPointers::default();
-        let res = ex::virtual_unwind_with_pointers(
-            handler_type as u8,
+        let status = rtl_virtual_unwind2(
+            handler_type,
             image_base,
             control_pc,
-            func,
-            &mut ctx,
-            &LiveImage,
-            &LiveStack,
-            &mut pointers,
+            function_entry,
+            context_record,
+            core::ptr::null_mut(),
+            handler_data_out,
+            establisher_frame_out,
+            context_pointers,
+            core::ptr::null(),
+            core::ptr::null(),
+            &mut handler,
+            0,
         );
-        match res {
-            Some(r) => {
-                context_to_raw(&ctx, context_record);
-                if !context_pointers.is_null() {
-                    // AMD64 KNONVOLATILE_CONTEXT_POINTERS is FloatingContext[16] followed by
-                    // IntegerContext[16]. Untouched slots retain their caller-provided values.
-                    let output = context_pointers.cast::<u64>();
-                    for (index, address) in pointers.floating.iter().enumerate() {
-                        if let Some(address) = address {
-                            core::ptr::write_unaligned(output.add(index), *address);
-                        }
-                    }
-                    for (index, address) in pointers.integer.iter().enumerate() {
-                        if let Some(address) = address {
-                            core::ptr::write_unaligned(output.add(16 + index), *address);
-                        }
-                    }
-                }
-                if !establisher_frame_out.is_null() {
-                    *establisher_frame_out = r.establisher_frame;
-                }
-                if r.handler_rva != 0 {
-                    if !handler_data_out.is_null() {
-                        // *HandlerData = image_base + handler_data_rva (the SCOPE_TABLE VA).
-                        *handler_data_out =
-                            (r.image_base + r.handler_data_rva as u64) as *mut c_void;
-                    }
-                    (r.image_base + r.handler_rva as u64) as *mut c_void
-                } else {
-                    core::ptr::null_mut()
-                }
-            }
-            None => core::ptr::null_mut(),
+        if status != 0 && !context_record.is_null() {
+            core::ptr::write_unaligned(context_record.add(CTX_RIP) as *mut u64, 0);
         }
     }
+    handler
 }
 
 // =================================================================================================
