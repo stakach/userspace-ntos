@@ -432,6 +432,8 @@ unsafe fn reserve_root_maintenance_shared_return(
     true
 }
 
+/// The key's parent Reply names the displaced parent, not this terminal: the dispatch may have
+/// adopted a new Reply since (#1091). The terminal's own identity binds the current one.
 unsafe fn reserve_nested_restore_shared_return(
     identity: TerminalIdentity,
     route: PeerRoute,
@@ -444,7 +446,6 @@ unsafe fn reserve_nested_restore_shared_return(
     let key = ticket.key();
     if index >= COMPONENT_EXECUTION_LANE_CAPACITY
         || key.scope().route() != route || key.scope().dispatch() != dispatch
-        || key.parent_reply() != reply
         || !nested_restore_owner::can_retire_terminal(ticket, identity)
         || (&*core::ptr::addr_of!(PENDING_SHARED_RETURNS))[index].is_some()
     { return false; }
@@ -1468,6 +1469,8 @@ unsafe fn retire_acknowledged(
         if !reserve_root_maintenance_shared_return(
             identity, route, dispatch, reply_object, action, ticket,
         ) {
+            report_retained_failure(identity.lane(), b"maintenance-reservation",
+                None, Some(phase), callback_owned);
             return 0;
         }
     }
@@ -1486,6 +1489,8 @@ unsafe fn retire_acknowledged(
         if !reserve_nested_restore_shared_return(
             identity, route, dispatch, reply_object, action, ticket,
         ) {
+            report_retained_failure(identity.lane(), b"nested-reservation",
+                None, Some(phase), callback_owned);
             return 0;
         }
     }
@@ -1504,6 +1509,8 @@ unsafe fn retire_acknowledged(
         if !reserve_ordinary_gui_shared_return(
             identity, route, dispatch, reply_object, action, ticket,
         ) {
+            report_retained_failure(identity.lane(), b"ordinary-gui-reservation",
+                None, Some(phase), callback_owned);
             return 0;
         }
     }
