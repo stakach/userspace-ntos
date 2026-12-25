@@ -14,7 +14,11 @@ const RETRY_100NS: u64 = 1_000_000;
 const MAX_PENDING: usize = 64;
 
 #[derive(Copy, Clone)]
-pub(crate) enum Kind { Open, Create }
+pub(crate) enum Kind {
+    Open,
+    Create,
+    Mailslot(nt_io_manager::MailslotParameters),
+}
 
 enum Phase {
     Lookup,
@@ -264,6 +268,8 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
                         Kind::Create => handler.nt_create_file_captured(
                             &work.args, &work.captured, FileParseRoot::Absolute,
                             &work.name, &work.ea, Some(&resolved)),
+                        Kind::Mailslot(parameters) => handler.nt_create_mailslot_file_captured(
+                            &work.args, parameters, &work.captured, &work.name, &resolved),
                     };
                     let transferred = crate::service_sec_image::finish_preparked_file_target_dispatch(
                         handler, status, work.reply, work.native_call_transport,
