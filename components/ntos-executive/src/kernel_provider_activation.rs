@@ -19,7 +19,7 @@ pub(crate) use ps_callout::{redrive as redrive_ps_callouts, retain as retain_ps_
     settle as settle_ps_callout, PsCalloutState};
 pub(crate) use ps_callout::{prepare_process_exit, process_exit_membership_result,
     observe_process_exit_membership, observe_process_exit_dispatch,
-    process_exit_returned, retire_process_exit,
+    process_exit_returned, retire_process_exit, exit_win32_thread,
     process_exit_retry_ready_identity};
 #[path = "kernel_provider_source_work.rs"]
 mod source_work;
