@@ -322,6 +322,23 @@ fn unchanged_due_attempt_retries_without_republishing_immediate_work() {
     assert_eq!(wake_due(retry), 0);
 }
 
+/// #1083: a chain of dependent sectors must not sleep between its steps.
+#[test]
+fn work_left_by_a_turn_that_progressed_is_due_at_once() {
+    for (progressed, due) in [(true, PUBLISHED + 7), (false, PUBLISHED + 7 + MOUNTED_RETRY_DELAY_100NS)] {
+        reset(3, false, false);
+        SECTOR.store(true, Ordering::Relaxed);
+        WAKE.publish(PUBLISHED);
+        assert_eq!(wake_due(PUBLISHED), 1);
+        let mut guard = NativeServiceGuard::enter().expect("vacant native service guard");
+        guard.progressed = progressed;
+        NOW.store(PUBLISHED + 7, Ordering::Relaxed);
+        drop(guard);
+        assert_eq!(selected(), Some(due));
+        assert_eq!(nested_ready(), progressed);
+    }
+}
+
 #[test]
 fn newer_exact_publication_wins_against_old_service_attempt() {
     reset(1, false, false);
