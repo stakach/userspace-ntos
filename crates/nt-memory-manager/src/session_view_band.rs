@@ -404,6 +404,13 @@ impl SessionViewBand {
         Ok(())
     }
 
+    /// What client `pi` has at `address` of its view of the band: the page, or `Some(None)` where
+    /// nothing is committed. `None` when it has no view there.
+    pub fn client_page(&self, pi: u64, address: u64) -> Option<Option<CommittedPage>> {
+        let admitted = pi < MAX_CLIENTS as u64 && self.clients & (1 << pi) != 0;
+        (admitted && self.contains(address)).then(|| self.committed(address))
+    }
+
     /// Admitted clients that do not yet alias the committed `page`.
     pub fn clients_missing(&self, page: u64) -> u64 {
         self.committed(page).map_or(0, |committed| self.clients & !committed.clients)

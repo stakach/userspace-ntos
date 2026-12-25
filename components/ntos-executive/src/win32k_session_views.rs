@@ -190,6 +190,12 @@ pub(crate) unsafe fn map_into_client(handler: &mut ExecNtHandler, pi: usize) -> 
     Some(CLIENT_DELTA)
 }
 
+/// What client `pi` has at its own address `page`: the band's page, or `Some(None)` where nothing
+/// is committed. `None` when the address is not in a view of the band.
+pub(crate) unsafe fn client_page(pi: u64, page: u64) -> Option<Option<CommittedPage>> {
+    band().client_page(pi, page.checked_add(CLIENT_DELTA)?)
+}
+
 /// The client's address space is gone, and its aliases with it.
 pub(crate) unsafe fn forget_client(pi: usize) {
     band().forget_client(pi);
@@ -208,6 +214,14 @@ unsafe fn release(base: u64, generation: u64) -> Result<(), u32> {
 }
 
 unsafe fn retire_page(view: ViewReservation, page: CommittedPage) -> Result<(), u32> {
+    // win32k may have the page at its client's address too.
+    if let Some(owner) = win32k_glue::attached_owner() {
+        let address = page.address - CLIENT_DELTA;
+        if win32k_glue::detach_attached_client_page(owner.pi as u64, address).is_err() {
+            quarantine(b"attachment-release", page.address, page.frame);
+            return Err(nt_process::STATUS_INSUFFICIENT_RESOURCES);
+        }
+    }
     let mut clients = page.clients;
     while clients != 0 {
         let pi = clients.trailing_zeros() as usize;
