@@ -6147,6 +6147,8 @@ fn checkpoint_service_loop_volume(nt_handler: &mut ExecNtHandler) -> u32 {
 /// Open interval of the lazy volume flush, as [`crate::volume_lazy_flush::LazyFlush`] raw.
 /// The lazy flush owed the checkpoint now in flight; its publication is traced as lazy.
 static VOLUME_LAZY_FLUSH_OWED: AtomicBool = AtomicBool::new(false);
+/// Set by [`await_volume_flush`], taken by the next boundary.
+static VOLUME_FLUSH_AWAITED: AtomicBool = AtomicBool::new(false);
 static CHECKPOINT_TRIGGER_MEASURES: AtomicU64 = AtomicU64::new(0);
 static CHECKPOINT_TRIGGER_LIMIT_REPORTED: AtomicBool = AtomicBool::new(false);
 static VOLUME_LAZY_FLUSH: AtomicU64 =
@@ -6162,6 +6164,7 @@ fn owe_lazy_volume_checkpoint(nt_handler: &mut ExecNtHandler) {
     let opened = lazy.deadline().is_none();
     let due = lazy.observe(
         eligible && crate::writable_fs::snapshot_publication_owed(),
+        VOLUME_FLUSH_AWAITED.swap(false, Ordering::AcqRel),
         monotonic_time_100ns(),
     );
     VOLUME_LAZY_FLUSH.store(lazy.into_raw(), Ordering::Release);
@@ -6173,6 +6176,12 @@ fn owe_lazy_volume_checkpoint(nt_handler: &mut ExecNtHandler) {
     if due || (opened && lazy.deadline().is_some()) {
         unsafe { rearm_registered_active_delay_timer() };
     }
+}
+
+/// A retained caller waits for a snapshot that only the flush can publish. The next service
+/// boundary owes it at once; a caller that is still refused asks again when it retries.
+pub(crate) fn await_volume_flush() {
+    VOLUME_FLUSH_AWAITED.store(true, Ordering::Release);
 }
 
 pub(crate) fn volume_lazy_flush_deadline() -> Option<u64> {

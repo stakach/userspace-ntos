@@ -31,6 +31,7 @@ fn actual_checkpoint_boundary_and_native_clean_reserve_do_not_chase_anchored_wal
     append_module(&mut fixture, "volume_lazy_flush", LAZY);
     fixture.push_str("\nmod service_sec_image { use super::*;\n");
     for marker in ["fn checkpoint_service_loop_volume(", "fn owe_lazy_volume_checkpoint(",
+        "pub(crate) fn await_volume_flush(",
         "fn publish_required_dirty_volume(", "fn fold_background_system_wal("] {
         append_item(&mut fixture, SERVICE, marker);
     }
@@ -161,6 +162,7 @@ impl Retained {
 const SERVICE_SUPPORT: &str = r#"
 static VOLUME_LAZY_FLUSH_OWED: AtomicBool = AtomicBool::new(false);
 static VOLUME_LAZY_FLUSH: AtomicU64 = AtomicU64::new(0);
+static VOLUME_FLUSH_AWAITED: AtomicBool = AtomicBool::new(false);
 static CHECKPOINT_TRIGGER_MEASURES: AtomicU64 = AtomicU64::new(0);
 static CHECKPOINT_TRIGGER_LIMIT_REPORTED: AtomicBool = AtomicBool::new(false);
 static SYSTEM_WAL_FOLD_DUE: AtomicBool = AtomicBool::new(false);
@@ -169,6 +171,7 @@ pub fn seed_episode(first_dirty: u64, lazy: bool) {
     SYSTEM_WAL_FIRST_DIRTY_100NS.store(first_dirty,Ordering::Release);
     SYSTEM_WAL_FOLD_DUE.store(false,Ordering::Release);
     VOLUME_LAZY_FLUSH.store(0,Ordering::Release);
+    VOLUME_FLUSH_AWAITED.store(false,Ordering::Release);
     VOLUME_LAZY_FLUSH_OWED.store(lazy,Ordering::Release);
 }
 pub fn first_dirty(value: u64) { SYSTEM_WAL_FIRST_DIRTY_100NS.store(value,Ordering::Release); }
@@ -206,6 +209,8 @@ pub unsafe fn compact_unreferenced_blobs() -> Result<(),u32> { Ok(()) }
 pub fn seed_owner(owner: Option<Retained>) { system_wal_fold::seed_owner(owner); }
 pub fn owner_present() -> bool { unsafe { system_wal_fold::observed_owner().is_some() } }
 pub fn reset_checkpoint() { native_checkpoint::reset(); }
+/// A hive journal asks for the snapshot that its log's first record needs.
+pub fn journal_baseline() -> Result<bool,u32> { unsafe { native_checkpoint::checkpoint_dirty_native() } }
 mod system_wal_batch_native {
     pub fn request_drain_if_active() -> Result<(),u32> {
         crate::DRAINS.fetch_add(1,crate::Ordering::Relaxed);
@@ -376,6 +381,33 @@ fn clean_barrier_defers_on_batch_then_reserve_busy_and_only_exact_success_settle
     assert_eq!(service_sec_image::boundary(&mut handler),0);
     assert_eq!((n(&NEW_FOLDS),n(&DRAINS),n(&ACQUIRES),n(&LEASE_DROPS),n(&ACCOUNTED)),(1,3,2,1,1));
     assert!(!handler.writable_fs_commit_required);
+}
+/// A dirty volume behind one WAL record, with nobody asking for durability yet.
+fn dirty_volume_behind_the_wal() -> ExecNtHandler {
+    reset();
+    let mut handler = ExecNtHandler::new();
+    handler.writable_fs_dirty = false;
+    handler.writable_fs_commit_required = false;
+    append_durable_wal();
+    SNAPSHOT_PUBLICATION.mark_dirty();
+    handler
+}
+#[test]
+fn a_caller_that_only_a_fold_can_serve_does_not_wait_for_the_lazy_delay() {
+    let mut handler = dirty_volume_behind_the_wal();
+    assert_eq!(service_sec_image::boundary(&mut handler),0);
+    assert_eq!(n(&NEW_FOLDS),0,"nobody waits: the lazy delay still paces the fold");
+    assert_eq!(writable_fs::journal_baseline(),Err(BUSY));
+    assert_eq!(service_sec_image::boundary(&mut handler),0);
+    assert_eq!(n(&NEW_FOLDS),1,"the refused caller needs this fold now");
+}
+#[test]
+fn a_waiting_caller_does_not_start_a_fold_the_storage_path_cannot_serve() {
+    let mut handler = dirty_volume_behind_the_wal();
+    assert_eq!(writable_fs::journal_baseline(),Err(BUSY));
+    ROUTE.store(3,Ordering::Release);
+    assert_eq!(service_sec_image::boundary(&mut handler),0);
+    assert_eq!(n(&NEW_FOLDS),0);
 }
 #[test]
 fn clean_barrier_refusal_keeps_required_state_and_is_never_success() {
