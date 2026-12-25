@@ -175,6 +175,7 @@ mod section_metadata_work { pub unsafe fn refresh_published_header_wake() {} }
 mod pagefile_work { pub unsafe fn refresh_completed_wake() {} }
 mod process_image_snapshot_work { pub unsafe fn refresh_published_read_wake() {} }
 mod native_image_pagein_work { pub unsafe fn refresh_published_read_wake() {} }
+mod object_answer_wake { pub unsafe fn collect_before_receive() {} }
 mod section_pagein_work { pub fn refresh_published_read_wake() {} }
 mod provider_section_map_work { pub fn refresh_published_read_wake() {} }
 static DELAY_TIMER_TICKS_PENDING: AtomicU64 = AtomicU64::new(0);
