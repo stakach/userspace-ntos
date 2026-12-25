@@ -36520,6 +36520,8 @@ unsafe fn dispatch_hosted_component_target(
 
 /// A root row's component target (#420): returned, or still running for the row to keep.
 enum RootComponentTarget {
+    /// Never entered: the target was not free, and nothing ran.
+    Refused,
     Returned(Result<u64, HostedComponentDispatchError>),
     Running(RunningComponentTarget),
 }
@@ -36569,10 +36571,11 @@ unsafe fn dispatch_hosted_component_target_at_root(
         [0u64; PROVIDER_CALLBACK_STACK_QWORDS],
     );
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
-    root_component_target(
-        component_scheduler::service_continuation::settle_at_root(row, pump),
-        instance_index, shared,
-    )
+    match component_scheduler::service_continuation::settle_at_root(row, pump) {
+        component_scheduler::service_continuation::RootTurnProgress::Finished(pr)
+            if pr.refused_before_entry => RootComponentTarget::Refused,
+        progress => root_component_target(progress, instance_index, shared),
+    }
 }
 
 unsafe fn finish_hosted_component_target(
