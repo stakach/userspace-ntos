@@ -2,6 +2,7 @@
 """Bounded CI KVM boot, gated on Explorer and a visible command result (#31, #440)."""
 
 import argparse
+import collections
 import hashlib
 import json
 import os
@@ -19,6 +20,7 @@ if __package__:
     from .ci_kvm_start_dispatch import prove_start_dispatch, start_menu_pending
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
+    from .ci_kvm_debug_ring import DebugRingLog, guest_memory_arguments
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
     from .ci_kvm_focus_observer import FocusObserverTracker
     from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
@@ -48,6 +50,7 @@ else:
     from ci_kvm_start_dispatch import prove_start_dispatch, start_menu_pending
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
+    from ci_kvm_debug_ring import DebugRingLog, guest_memory_arguments
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
     from ci_kvm_focus_observer import FocusObserverTracker
     from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
@@ -90,6 +93,10 @@ STOPPED_MARKER = ROOT / "native-kvm-qemu-stopped"
 STATIONARY_MARKER = ROOT / "native-kvm-stationary.txt"
 POST_SETUP_IDLE_MARKER = ROOT / "native-kvm-post-setup-idle.txt"
 INTERACTION_LOG = ROOT / "native-kvm-interact.jsonl"
+# When each part of the serial log arrived: seconds since launch, and the log's size then.
+LOG_TIMES = ROOT / "native-kvm-log-times.txt"
+# Guest memory as a file in RAM, for the reader of the kernel's debug ring.
+GUEST_MEMORY = Path("/dev/shm/native-kvm-guest-memory")
 PHASE_TIMING = ROOT / "native-kvm-phase-timing.jsonl"
 VERDICT = ROOT / "native-kvm-verdict.json"
 # The boot reached its bounded stop without a guest fault: a disk worth continuing.
@@ -1100,6 +1107,12 @@ def read_vcpu_host_state(process_group, cpus, proc_root=Path("/proc")):
     return samples
 
 
+def huge_page_kib(smaps_rollup):
+    """How much of a process is mapped by huge pages, from anonymous and from shared memory."""
+    return {name: int(value) for name, value in re.findall(
+        r"^(AnonHugePages|ShmemPmdMapped): +([0-9]+) kB$", smaps_rollup, re.M)}
+
+
 def read_host_state(process_group):
     """Sample runner pressure and CPU consumed by the private QEMU process group."""
     state = {"load_average": os.getloadavg()}
@@ -1118,6 +1131,7 @@ def read_host_state(process_group):
         except OSError:
             state[name] = "unavailable"
     cpu_ticks = 0
+    huge_pages = collections.Counter()
     rss_pages = 0
     members = 0
     try:
@@ -1133,11 +1147,18 @@ def read_host_state(process_group):
             if exact_group != process_group:
                 continue  # A reused PID is not authority for the earlier ps snapshot.
             members += 1
+            try:
+                for name, kib in huge_page_kib(
+                        Path(f"/proc/{fields[0]}/smaps_rollup").read_text()).items():
+                    huge_pages[name] += kib
+            except OSError:
+                pass  # The process may have exited.
             cpu_ticks += ticks
             rss_pages += pages
     except (OSError, subprocess.CalledProcessError, ValueError) as error:
         state["process_error"] = str(error)
     state["group_members"] = members
+    state["huge_page_kib"] = dict(huge_pages)
     state["group_cpu_seconds"] = round(cpu_ticks / os.sysconf("SC_CLK_TCK"), 3)
     state["group_rss_mib"] = round(rss_pages * os.sysconf("SC_PAGE_SIZE") / (1024 * 1024), 1)
     return state
@@ -1296,6 +1317,7 @@ def main():
     STATIONARY_MARKER.unlink(missing_ok=True)
     POST_SETUP_IDLE_MARKER.unlink(missing_ok=True)
     INTERACTION_LOG.unlink(missing_ok=True)
+    LOG_TIMES.unlink(missing_ok=True)
     PHASE_TIMING.unlink(missing_ok=True)
     VERDICT.unlink(missing_ok=True)
     BOUND_REACHED_MARKER.unlink(missing_ok=True)
@@ -1316,10 +1338,17 @@ def main():
     if cpu_model := os.environ.get("QEMU_CPU_MODEL"):
         command += ["-cpu", cpu_model]
     command += profile_socket_arguments(os.environ)
+    if debug_ring_requested := os.environ.get("NTOS_DEBUG_RING") == "1":
+        GUEST_MEMORY.unlink(missing_ok=True)
+        command += guest_memory_arguments(GUEST_MEMORY, os.environ["QEMU_MEMORY"])
     if args.trace_interrupts:
         command += ["-d", "int,cpu_reset", "-D", str(INTERRUPT_TRACE)]
     with LOG.open("wb") as log, QEMU_STDERR_LOG.open("wb") as host_stderr:
         process = launch_guest(command, MICRO, log, host_stderr)
+        debug_ring = None
+        if debug_ring_requested:
+            debug_ring = DebugRingLog(GUEST_MEMORY, LOG, log, LOG_TIMES.open("w"))
+            debug_ring.start()
         started = time.monotonic()
         deadline = started + args.seconds
         next_capture = started + 10
@@ -1681,6 +1710,9 @@ def main():
                 STOPPED_MARKER.write_text("QEMU process group stopped and reaped\n")
             finally:
                 QMP_SOCKET.unlink(missing_ok=True)
+                if debug_ring is not None:
+                    debug_ring.stop()
+                    GUEST_MEMORY.unlink(missing_ok=True)
             if args.trace_interrupts and INTERRUPT_TRACE.is_file():
                 with INTERRUPT_TRACE.open("rb") as trace:
                     trace.seek(0, os.SEEK_END)
@@ -1694,6 +1726,8 @@ def main():
         terminal_reason = QUIESCE_VERDICT_REASONS["unproven"]
     terminal_reason = terminal_reason or terminal_detector.poll()
     runner_failures = []
+    if debug_ring is not None and (ring_failure := debug_ring.failure()):
+        runner_failures.append(ring_failure)
     if terminal_reason:
         runner_failures.append(f"guest terminal {terminal_reason}")
     if b"boot: reading Simpleboot memory map" not in serial:
