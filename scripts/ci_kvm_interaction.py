@@ -476,6 +476,12 @@ class InteractionRunner:
     def in_progress(self):
         return self.armed and not self.finished
 
+    def loop_pause(self, now, longest):
+        """How long the boot loop may sleep: a probe that is due sooner is not rounded up."""
+        if not self.in_progress or self.halted or not now < self.next_at < now + longest:
+            return longest
+        return self.next_at - now
+
     def arm(self, now):
         if not self.armed:
             self.armed_at = now

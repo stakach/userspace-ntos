@@ -1699,7 +1699,9 @@ def main():
                     previous_sample = sample
                     cpu_sample_index += 1
                     next_cpu_sample = time.monotonic() + cpu_sample_delay(cpu_sample_index)
-                time.sleep(min(1, max(0, deadline - time.monotonic())))
+                now = time.monotonic()
+                pause = 1 if interaction is None else interaction.loop_pause(now, 1)
+                time.sleep(min(pause, max(0, deadline - now)))
         finally:
             try:
                 soft_stop.cancel()
