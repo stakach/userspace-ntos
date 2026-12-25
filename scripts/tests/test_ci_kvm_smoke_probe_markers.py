@@ -8,6 +8,7 @@ from scripts.ci_kvm_probe_markers import verify_probe_markers
 PASSIVE = b"[executor-passive-worker-probe] PASS"
 SUPERVISOR = b"[executor-fault-supervisor-probe] PASS"
 PRODUCTION = b"[executor-production-worker] PASS"
+WORKER_NULL = b"[smss] [processor-probe] worker-null caught"
 TIMER = b"[executor-timer-worker] PASS slot=2 supervisor=2"
 
 
@@ -19,6 +20,7 @@ def processor_probe_log(*, timer=(TIMER,)):
         PRODUCTION,
         b"[pm-dynamic] allocated hosted process pi=3 pid=42 parent=9 "
         b"image=processor_probe.exe token=1 inherited pgen=7 at_100ns=10",
+        WORKER_NULL,
         b"[smss] [processor-probe] call",
         b"[smss] [processor-probe] display-return",
         *timer,
@@ -75,7 +77,7 @@ class ExecutorProbeMarkerTests(unittest.TestCase):
                  b"badge=68 result=0x0000000000000002")
         launch = (b"[pm-dynamic] allocated hosted process pi=3 pid=42 parent=9 "
                   b"image=processor_probe.exe token=1 inherited pgen=7 at_100ns=10")
-        call = b"[smss] [processor-probe] call"
+        call = WORKER_NULL + b"\n[smss] [processor-probe] call"
         display_return = b"[smss] [processor-probe] display-return"
         processor_return = b"[smss] [processor-probe] result=0x00000002"
         complete = b"\n".join((PRODUCTION, launch, call, display_return,
@@ -93,6 +95,9 @@ class ExecutorProbeMarkerTests(unittest.TestCase):
         self.assertTrue(verify_probe_markers(b"\n".join((PRODUCTION, launch, call,
                                              route, display_return, processor_return)) + b"\n",
                                              require_processor_route=True))
+        for lost in (b"", b"[smss] [processor-probe] worker-null lost"):
+            self.assertTrue(verify_probe_markers(complete.replace(WORKER_NULL, lost),
+                                                 require_processor_route=True))
         wrong_pid = route.replace(b"pid=42", b"pid=43")
         self.assertTrue(verify_probe_markers(b"\n".join((PRODUCTION, launch, call,
                                              display_return, wrong_pid, processor_return)) + b"\n",

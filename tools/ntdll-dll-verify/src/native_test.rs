@@ -52,9 +52,13 @@ const FILE_IMPORTS: &[&str] = &[
 ];
 
 const PROCESSOR_IMPORTS: &[&str] = &[
+    "NtCreateThreadEx",
     "NtDisplayString",
     "NtGetCurrentProcessorNumber",
     "NtTerminateProcess",
+    "NtTerminateThread",
+    "NtWaitForSingleObject",
+    "RtlAddVectoredExceptionHandler",
 ];
 
 fn require(condition: bool, message: &str) -> Result<(), String> {

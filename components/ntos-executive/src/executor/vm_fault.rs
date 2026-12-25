@@ -229,16 +229,21 @@ pub(super) unsafe fn vm_fault(
         }
         print_str(b"\n");
     }
-    // ROBUSTNESS (gate-safety): a genuine NULL/low deref (addr < 64 KiB) is never a
-    // demand-fillable region (image/DLL/scratch/stack/anon all live far above) — it's an
-    // unrecoverable client fault (e.g. user32's UserClientDllInitialize deref of a still-null
-    // gSharedInfo). Map it and we hand the faulter a zero page → it silently spins on the bad
-    // value and the loop never makes progress (deterministic hang). So STOP the loop cleanly
-    // with a diagnostic instead — exactly like the win32k `[vmf-out]` stop path.
+    // The first 64 KiB of a process is never mapped, so a fault there is always an access
+    // violation. It is raised like any other: the debugger first, then the thread's own handlers.
     if addr < 0x10000 {
         fault_stack_diagnostics::trace_user_fault_context(
             &nt_handler, event_runtime, addr, scratch_base,
         );
+        if dispatch_first_chance(
+            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pi, event_runtime.tcb,
+            page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::AccessViolation),
+            lp.msg.m0, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, ntdll, &mut lp.msg,
+        )? {
+            return ControlFlow::Break(Turn::Next);
+        }
+        // Nothing could deliver the exception. A worker thread is contained by itself; its
+        // process's other threads go on.
         if is_tp_worker {
             assert!(drop_current_hosted_reply(), "terminal worker fault must retire its Call");
             print_str(b"[tp-worker] wall badge=");
@@ -266,37 +271,6 @@ pub(super) unsafe fn vm_fault(
             lp.msg.m1 = nm1;
             lp.msg.m2 = nm2;
             lp.msg.m3 = nm3;
-            return ControlFlow::Break(Turn::Next);
-        }
-        // BATCH 39 — winlogon (pi 2) is the process the whole boot drives toward; once it has
-        // crossed OpenSCManager (the SCM RPC round-trip) and reached its GUI/login init, the
-        // remaining "live" top-level processes (services / lsass) are just the SCM + LSA RPC
-        // SERVERS with no live client left. So when winlogon hits an unrecoverable crash AT its
-        // GUI/login frontier (its next wall past OpenSCManager — currently msgina.dll's login
-        // flow, RVA 0x95f8), with LSA already signalled (steady state), QUIESCE to the gate
-        // instead of blocking the loop's recv forever (the servers can't advance without
-        // winlogon). This makes the route-ON boot reach the gate cleanly (BATCH 38 flagged this
-        // as the "break-on-winlogon-crash quiesce"). Mark winlogon crash-parked first so the
-        // gate's crash state is honest.
-        // DbgkForwardException: an unrecoverable page fault is `STATUS_ACCESS_VIOLATION`
-        // with `MmAccessFault`'s two arguments — the access type (from the x86 page-fault
-        // error code in m3: bit 1 = write, bit 4 = instruction fetch) and the faulting
-        // address. Forwarded BEFORE either terminal branch below so a debugger sees the
-        // crash whichever one this process takes. No-op when nothing debugs it.
-        if dbgk_forward_exception(nt_handler, pi, nt_process::dbgk::ExceptionRecord::access_violation( lp.msg.m0, if lp.msg.m3 & 0x10 != 0 { 8 } else if lp.msg.m3 & 0x2 != 0 { 1 } else { 0 }, addr, )) && dbgk_block_and_park(
-            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
-            pi, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, lp.msg.m0, 0, 0, &mut lp.msg,
-        )?
-        {
-            // BLOCKED on the debugger's continue; the next event is already received. A
-            // `DBG_CONTINUE` replies length-0 → the faulting instruction is RETRIED.
-            return ControlFlow::Break(Turn::Next);
-        }
-        if deliver_to_user(
-            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pi, event_runtime.tcb,
-            page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::AccessViolation),
-            lp.msg.m0, ntdll, &mut lp.msg,
-        )? {
             return ControlFlow::Break(Turn::Next);
         }
         // Unrecoverable NULL/low deref on a top-level process thread — a crash. Park+log
@@ -832,19 +806,10 @@ pub(super) unsafe fn vm_fault(
         // any other process's fault.
         // DbgkForwardException (same shape as the null-deref site above): report the
         // unmapped-address access violation to a debugger BEFORE either terminal branch.
-        if dbgk_forward_exception(nt_handler, pi, nt_process::dbgk::ExceptionRecord::access_violation( lp.msg.m0, if lp.msg.m3 & 0x10 != 0 { 8 } else if lp.msg.m3 & 0x2 != 0 { 1 } else { 0 }, addr, )) && dbgk_block_and_park(
-            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs,
-            pi, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, lp.msg.m0, 0, 0, &mut lp.msg,
-        )?
-        {
-            // BLOCKED on the debugger's continue; the next event is already received. A
-            // `DBG_CONTINUE` replies length-0 → the faulting instruction is RETRIED.
-            return ControlFlow::Break(Turn::Next);
-        }
-        if deliver_to_user(
-            &mut lp.exit, &mut lp.ingress, nt_handler, procs, pi, event_runtime.tcb,
+        if dispatch_first_chance(
+            &mut lp.exit, &mut lp.parks, &mut lp.ingress, nt_handler, procs, pi, event_runtime.tcb,
             page_fault(lp.msg.m3, addr, nt_thread_start::user_exception::PageFaultOutcome::AccessViolation),
-            lp.msg.m0, ntdll, &mut lp.msg,
+            lp.msg.m0, nt_process::dbgk::DBGK_BLOCK_VM_FAULT, ntdll, &mut lp.msg,
         )? {
             return ControlFlow::Break(Turn::Next);
         }

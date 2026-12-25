@@ -3,3 +3,7 @@ EXPORTS
     NtDisplayString
     NtGetCurrentProcessorNumber
     NtTerminateProcess
+    NtCreateThreadEx
+    NtTerminateThread
+    NtWaitForSingleObject
+    RtlAddVectoredExceptionHandler
