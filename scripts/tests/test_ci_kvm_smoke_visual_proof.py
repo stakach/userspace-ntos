@@ -1,5 +1,6 @@
 """A successful QMP send is not evidence that its intended guest window received input."""
 
+from dataclasses import replace
 from pathlib import Path
 import gzip
 import hashlib
@@ -14,7 +15,8 @@ from scripts import ci_kvm_visual_proof
 from scripts.ci_kvm_cursor import CursorProof, prove_cursor_position
 from scripts.ci_kvm_interaction import InteractionRunner, parse_script
 from scripts.ci_kvm_ppm import crop_ppm
-from scripts.ci_kvm_visual_proof import (contains_command_prompt_search_result,
+from scripts.ci_kvm_visual_proof import (VisualProof,
+                                          contains_command_prompt_search_result,
                                          contains_basicproof_directory,
                                          contains_ready_prompt, contains_start_menu_search_box,
                                          contains_ver_result, prove_basicproof_directory,
@@ -387,6 +389,25 @@ class VisualProofTests(unittest.TestCase):
             self.assertEqual(performed, [], "unproved clearance must not send input")
             self.assertFalse((Path(directory) / "interaction.jsonl").exists(),
                              "unproved clearance must not record a rearm")
+
+    def test_start_that_is_still_painting_over_a_console_is_looked_at_again(self):
+        # KVM 51683616761: the menu had a measured edit but not its prompt text yet.
+        script = parse_script({"screen": [1024, 768], "settle_seconds": 0,
+                               "steps": [{"name": "start-menu",
+                                          "actions": [{"verified_click": [28, 743]}],
+                                          "wait_seconds": 60, "readiness_poll_seconds": 2}]})
+        covered = VisualProof(False, "C:\\Windows\\system32\\cmd.exe\nControl Panel",
+                              "Start menu search box not visible", "frame.ppm", "digest")
+        painting = replace(covered, search_rect=(12, 694, 239, 724))
+        with tempfile.TemporaryDirectory() as directory:
+            for proof, waits in ((painting, False), (covered, True)):
+                runner = InteractionRunner(
+                    script, lambda _actions: None, lambda _name: None,
+                    Path(directory) / "interaction.jsonl", lambda: 26,
+                    checks={"start-menu": lambda _name, proof=proof: proof,
+                            "foreground-console-cleared": lambda _name: proof})
+                self.assertEqual(runner._rearm_lost_start(
+                    script.steps[0], "frame.ppm", proof, 26), waits)
 
     @unittest.skipUnless(shutil.which("tesseract"), "requires the CI OCR dependency")
     def test_recorded_command_search_accepts_exact_query_with_end_caret(self):
