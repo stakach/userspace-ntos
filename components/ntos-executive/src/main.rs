@@ -17202,6 +17202,21 @@ unsafe fn persistent_clock_read_100ns() -> Result<u64, nt_persistent_clock::Cloc
     (&mut *core::ptr::addr_of_mut!(NT_PERSISTENT_CLOCKS)).read_active(&mut io)
 }
 
+pub(crate) unsafe fn platform_environment_variable(
+    name: &[u16],
+) -> Result<&'static str, nt_persistent_clock::system_environment::VariableUnavailable> {
+    (&*core::ptr::addr_of!(NT_PERSISTENT_CLOCKS))
+        .environment_variable(&mut ExecutiveClockPortIo, name)
+}
+
+pub(crate) unsafe fn set_platform_environment_variable(
+    name: &[u16],
+    value: &[u16],
+) -> Result<(), nt_persistent_clock::system_environment::VariableUnavailable> {
+    (&*core::ptr::addr_of!(NT_PERSISTENT_CLOCKS))
+        .set_environment_variable(&mut ExecutiveClockPortIo, name, value)
+}
+
 unsafe fn persistent_clock_write_100ns(
     time_100ns: u64,
 ) -> Result<(), nt_persistent_clock::ClockError> {
@@ -27504,6 +27519,9 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtConvertBetweenAuxiliaryCounterAndPerformanceCounter, 0x428),
             (NativeService::NtQueryIntervalProfile, 0x470),
             (NativeService::NtQueryLicenseValue, 0x471),
+            (NativeService::NtQuerySystemEnvironmentValue, 0x476),
+            (NativeService::NtSetSystemEnvironmentValue, 0x49f),
+            (NativeService::NtSetLdtEntries, 0x49c),
             (NativeService::NtSetEventBoostPriority, 0x491),
             (NativeService::NtSetIntervalProfile, 0x49a),
             (NativeService::NtAlertThreadByThreadId, SSN_NT_ALERT_THREAD_BY_THREAD_ID as u32),

@@ -4,6 +4,8 @@
 
 extern crate alloc;
 
+pub mod system_environment;
+
 use alloc::vec::Vec;
 
 const RTC_SECONDS: u8 = 0x00;
@@ -510,15 +512,15 @@ fn encode_hour(hour: u8, binary: bool, twenty_four_hour: bool) -> u8 {
 mod tests {
     use super::*;
 
-    struct FakeIo {
-        registers: [u8; 128],
+    pub(crate) struct FakeIo {
+        pub(crate) registers: [u8; 128],
         selected: u8,
-        fail_capability: Option<u64>,
-        last_capability: Option<u64>,
+        pub(crate) fail_capability: Option<u64>,
+        pub(crate) last_capability: Option<u64>,
     }
 
     impl FakeIo {
-        fn bcd_time() -> Self {
+        pub(crate) fn bcd_time() -> Self {
             let mut registers = [0; 128];
             registers[RTC_STATUS_B as usize] = RTC_24_HOUR;
             registers[RTC_STATUS_D as usize] = RTC_VALID;
@@ -561,7 +563,7 @@ mod tests {
         }
     }
 
-    fn provider(century_register: Option<u8>) -> ProviderDescriptor {
+    pub(crate) fn provider(century_register: Option<u8>) -> ProviderDescriptor {
         ProviderDescriptor::PcCmos(PcCmosProvider {
             io_capability: 44,
             index_port: 0x70,
