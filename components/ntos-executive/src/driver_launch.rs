@@ -69,6 +69,8 @@ mod hosted_wmi;
 mod hosted_wmi_reginfo;
 #[path = "hosted_wmi_event.rs"]
 mod hosted_wmi_event;
+#[path = "hosted_driver_net_buffers.rs"]
+mod hosted_driver_net_buffers;
 #[path = "hosted_driver_wmi.rs"]
 mod hosted_driver_wmi;
 pub(crate) use hosted_driver_wmi::service as service_hosted_driver_wmi;
@@ -41139,6 +41141,18 @@ unsafe fn log_provider_domain_export_policy_missing(dll: &str, name: &str) {
     }
 }
 
+/// Whether `provider` runs in a domain of its own that other drivers call into.
+unsafe fn hosted_provider_is_shared(provider: &str) -> bool {
+    let mut name = HostedAscii::<HOSTED_DEP_PROVIDER_MAX>::empty();
+    name.set_str(provider)
+        && find_hosted_provider_singleton(&name).is_some_and(|(_, singleton)| {
+            matches!(
+                classify_hosted_provider_domain(Some(hosted_provider_domain_descriptor(singleton))),
+                Ok(HostedProviderDomainStatus::Callable(_))
+            )
+        })
+}
+
 unsafe fn lookup_hosted_provider_singleton_export_plan(
     provider: &str,
     name: &str,
@@ -41264,6 +41278,11 @@ impl DriverImportResolver for HostedProviderImportResolver<'_> {
             return Some(DriverImportResolution::DirectVa(self.seh_legacy_unwind_va?));
         }
         if hosted_dependency_provider_dll(request.dll) {
+            if unsafe { hosted_provider_is_shared(request.dll) } {
+                if let Some(address) = hosted_driver_net_buffers::export(request.dll, request.name) {
+                    return Some(DriverImportResolution::DirectVa(address));
+                }
+            }
             unsafe {
                 if let Some(plan) =
                     lookup_hosted_provider_singleton_export_plan(request.dll, request.name)
