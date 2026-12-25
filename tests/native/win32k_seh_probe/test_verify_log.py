@@ -12,6 +12,8 @@ FAULT = f"[win32k-seh-probe] phase=accepted-cpu-fault token=17 {PHYSICAL}"
 RESTORE = (f"[win32k-seh-probe] phase=handled-restore-intent token=17 {PHYSICAL} "
            "context=0x0000000000109000")
 
+READ_PROBE = "[win32k-seh-probe] READ-PROBE valid=1 kernel-input=0 output=unchanged"
+
 
 def successful_lines():
     return [
@@ -27,6 +29,7 @@ def successful_lines():
         "[process-delete] object retired pi=20 pid=40 generation=2 threads=1",
         "[win32k-seh-probe] PID-QUERY actual=0x00000000 expected=0x00000000",
         "[win32k-seh-probe] BEGIN pid=80",
+        READ_PROBE,
         "[win32k-seh-probe] CALL output=0x8",
         FAULT,
         RESTORE,
@@ -112,6 +115,22 @@ class Win32kSehProbeLogTests(unittest.TestCase):
         self.assertIn("AFTER-CALL pid=80 result=0", "\n".join(lines))
         with self.assertRaises(ValueError):
             verify("\n".join(lines))
+
+    def test_read_probe_refuses_kernel_input_before_the_fault_call(self):
+        """win32k can read that input itself, so only ProbeForRead's raise refuses it (#568)."""
+        lines = successful_lines()
+        lines.remove(READ_PROBE)
+        late = lines[:-3] + [READ_PROBE] + lines[-3:]
+        for case, altered in (
+                ("missing", lines), ("late", late),
+                ("copied", [line.replace("kernel-input=0", "kernel-input=1")
+                            for line in successful_lines()]),
+                ("written", [line.replace("output=unchanged", "output=changed")
+                             for line in successful_lines()]),
+                ("always refused", [line.replace("valid=1", "valid=0")
+                                    for line in successful_lines()])):
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                verify("\n".join(altered))
 
     def test_postcall_pid_must_match_the_same_canonical_process(self):
         for old, new in (("AFTER-CALL pid=80", "AFTER-CALL pid=81"),
