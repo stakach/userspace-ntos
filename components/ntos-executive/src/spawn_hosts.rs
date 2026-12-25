@@ -6605,6 +6605,25 @@ unsafe fn component_pump_loop(
             pump_reply_recv4_into!(ch, *reply_cap, msg, 2,
                 status as u32 as u64, value, 0, 0);
             continue;
+        } else if label == crate::driver_launch::FSD_SERVICE_OBJECT_SECURITY_LABEL
+            && ch.caps.kind == ReqKind::Irp
+        {
+            let (status, granted, length) = if msg.mi
+                == ((crate::driver_launch::FSD_SERVICE_OBJECT_SECURITY_LABEL << 12) | 2)
+                && msg.m2 == 0
+                && msg.m3 == 0
+            {
+                unsafe {
+                    crate::driver_launch::service_hosted_object_security(
+                        ch, *reply_cap, msg.badge, msg.m0, msg.m1,
+                    )
+                }
+            } else {
+                (STATUS_INVALID_PARAMETER_I32, 0, 0)
+            };
+            pump_reply_recv4_into!(ch, *reply_cap, msg, 4,
+                status as u32 as u64, u64::from(granted), length, 0);
+            continue;
         } else if label == crate::driver_launch::FSD_SERVICE_TOKEN_QUERY_LABEL
             && ch.caps.kind == ReqKind::Irp
         {

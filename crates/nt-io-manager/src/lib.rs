@@ -7463,6 +7463,7 @@ mod tests {
                     create_disposition: 1,
                     file_attributes: 0,
                     ea_length: 0,
+                    security_length: 0,
                     related_file: None,
                     endpoint: Default::default(),
                 }),

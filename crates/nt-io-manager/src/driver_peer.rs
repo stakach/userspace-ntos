@@ -343,7 +343,10 @@ fn build_dispatch_request(
         _reserved0: if scsi.is_some() { nt_io_abi::IRP_DISPATCH_SCSI_SRB } else { 0 },
         flags: irp.flags.bits() as u32 | ((irp.control.bits() as u32) << 8),
         irp_flags: irp.request_flags.bits(),
-        _reserved1: 0,
+        create_security_length: match &irp.parameters {
+            crate::irp::IoParameters::Create(parameters) => parameters.security_length,
+            _ => 0,
+        },
         set_information_control,
         target_domain_id: target.domain_id.raw(),
         target_domain_cookie: target.cookie,
@@ -1061,6 +1064,7 @@ mod initial_information_tests {
                         .unwrap();
                 assert_eq!(request.create_case_sensitive, sensitive as u32);
                 assert_eq!(request.file_create_options, original.bits());
+                assert_eq!(request.create_security_length, 0);
                 assert_eq!(request.create_endpoint, endpoint.block());
                 for options in [0x30, 0x0100_0000] {
                     let mut malformed = prepared.projection().clone();
@@ -1350,5 +1354,75 @@ mod initial_information_tests {
             io.release_external_file(client, file).unwrap();
             assert!(io.file(file).is_none());
         }
+    }
+
+    #[test]
+    fn a_create_carries_its_creators_descriptor_behind_the_name_and_ea() {
+        use crate::detached_file_irp::{ExternalFileIrpBuffers, ExternalFileIrpRequest};
+        use crate::{
+            write_wdm_file_object, CreateOptions, CreateParameters, DeviceCharacteristics,
+            DeviceFlags, DeviceType, DispatchTarget, IoManager, MajorFunctionTable,
+            MockDriverBackend, MockObjectPort, ShareAccess, WdmFileObjectInit,
+            WDM_X64_FILE_OBJECT_SIZE,
+        };
+        use alloc::{boxed::Box, vec};
+        use nt_types::{AccessMask, NtPath, UnicodeString};
+        let mut io = IoManager::new(MockObjectPort::new());
+        let client = io.register_client();
+        let mut majors = MajorFunctionTable::new();
+        majors.set_all(DispatchTarget::DriverPeer(crate::DriverPeerId(0)));
+        let driver = io
+            .create_driver_peer_with_major_table(
+                &NtPath::parse_str(r"\Driver\CreatorSecurity").unwrap(),
+                Box::new(MockDriverBackend::new()),
+                majors,
+            )
+            .unwrap();
+        let device = io
+            .create_device(
+                driver,
+                None,
+                DeviceType::UNKNOWN,
+                DeviceCharacteristics::empty(),
+                DeviceFlags::BUFFERED_IO,
+                0,
+            )
+            .unwrap();
+        let mut project = |ea: u32, security: u32, input: usize| {
+            let file = io
+                .allocate_external_file(
+                    client, device, AccessMask::GENERIC_READ, ShareAccess::READ,
+                    CreateOptions::empty(), UnicodeString::from_str("ab"),
+                )
+                .unwrap();
+            let parameters = CreateParameters {
+                ea_length: ea,
+                security_length: security,
+                ..Default::default()
+            };
+            let prepared = io.prepare_external_file_irp_owned(
+                ExternalFileIrpRequest {
+                    client,
+                    device_id: device,
+                    file_id: Some(file),
+                    user_data: 0,
+                    requestor_tid: 99,
+                    major: major::IRP_MJ_CREATE,
+                    stack_flags: crate::StackFlags::empty(),
+                    request_flags: crate::irp_request_flags::IrpRequestFlags::NONE,
+                    parameters: IoParameters::Create(parameters),
+                    initial_information: 0,
+                },
+                ExternalFileIrpBuffers::new(vec![0; input], vec![]),
+            )?;
+            let mut bytes = vec![0u8; input];
+            let context = DispatchContext::new(driver, client, &mut bytes);
+            build_dispatch_request(prepared.projection(), &context, target(), None)
+        };
+        let request = project(8, 20, 32).unwrap();
+        assert_eq!((request.create_ea_length, request.create_security_length), (8, 20));
+        assert_eq!(request.input_len, 32);
+        assert_eq!(project(8, 25, 32), Err(NtStatus::INVALID_PARAMETER));
+        assert_eq!(project(u32::MAX, 2, 32), Err(NtStatus::INVALID_PARAMETER));
     }
 }

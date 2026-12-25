@@ -486,6 +486,8 @@ pub(crate) struct CapturedFileObjectAttributes {
     pub(crate) attributes: u32,
     name_len: usize,
     name: [u16; FILE_OBJECT_NAME_CAP],
+    /// The creator's self-relative security descriptor; empty when the caller named none.
+    pub(crate) creator_security: alloc::vec::Vec<u8>,
 }
 
 impl CapturedFileObjectAttributes {
@@ -24418,11 +24420,16 @@ impl ExecNtHandler {
         for (index, word) in bytes[..length].chunks_exact(2).enumerate() {
             name[index] = u16::from_le_bytes([word[0], word[1]]);
         }
+        let creator_security = match u64::from_le_bytes(oa[32..40].try_into().unwrap()) {
+            0 => alloc::vec::Vec::new(),
+            address => self.capture_named_creator_security_descriptor(address)?,
+        };
         Ok(CapturedFileObjectAttributes {
             root,
             attributes,
             name_len,
             name,
+            creator_security,
         })
     }
 
@@ -27428,6 +27435,7 @@ impl ExecNtHandler {
         root: FileParseRoot,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &[u8],
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27442,7 +27450,7 @@ impl ExecNtHandler {
                 name16, object_attributes & 0x40 != 0))
         } else { None };
         self.create_registered_kernel_file_from_resolved(
-            root, resolved.as_ref(), name16, object_attributes, desired_access,
+            root, resolved.as_ref(), name16, object_attributes, creator_security, desired_access,
             share_access, disposition, file_attributes, create_options, ea,
             file_handle_va, iosb_va,
         )
@@ -27456,6 +27464,7 @@ impl ExecNtHandler {
         resolved: Option<&Result<(u64, alloc::vec::Vec<u16>), u32>>,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &[u8],
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27490,6 +27499,7 @@ impl ExecNtHandler {
             nt_io_manager::CreateEndpoint::File,
             name16,
             object_attributes,
+            creator_security,
             desired_access,
             share_access,
             disposition,
@@ -27507,6 +27517,7 @@ impl ExecNtHandler {
         &mut self,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &[u8],
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27519,7 +27530,7 @@ impl ExecNtHandler {
         let resolved = driver_launch::resolve_hosted_device_file_name(
             name16, object_attributes & 0x40 != 0);
         self.create_registered_driver_peer_file_from_resolved(
-            &resolved, name16, object_attributes, desired_access, share_access,
+            &resolved, name16, object_attributes, creator_security, desired_access, share_access,
             disposition, file_attributes, create_options, ea, file_handle_va, iosb_va,
         )
     }
@@ -27531,6 +27542,7 @@ impl ExecNtHandler {
         resolved: &Result<(u64, alloc::vec::Vec<u16>), u32>,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &[u8],
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27557,6 +27569,7 @@ impl ExecNtHandler {
             nt_io_manager::CreateEndpoint::File,
             name16,
             object_attributes,
+            creator_security,
             desired_access,
             share_access,
             disposition,
@@ -27574,6 +27587,7 @@ impl ExecNtHandler {
         parent_file_id: u64,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &[u8],
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27594,6 +27608,7 @@ impl ExecNtHandler {
             nt_io_manager::CreateEndpoint::File,
             name16,
             object_attributes,
+            creator_security,
             desired_access,
             share_access,
             disposition,
@@ -27611,6 +27626,7 @@ impl ExecNtHandler {
         endpoint: nt_io_manager::CreateEndpoint,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &[u8],
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27627,6 +27643,7 @@ impl ExecNtHandler {
                 owned_name.unwrap_or(name16),
                 parent,
                 object_attributes,
+                creator_security,
                 0,
                 desired_access,
                 share_access,
@@ -27679,6 +27696,7 @@ impl ExecNtHandler {
         name16: &[u16],
         related_file_id: Option<u64>,
         object_attributes: u32,
+        creator_security: &[u8],
         provider_context: u64,
         desired_access: u32,
         share_access: u32,
@@ -27700,6 +27718,7 @@ impl ExecNtHandler {
             name16,
             related_file_id,
             object_attributes,
+            creator_security,
             provider_context,
             desired_access,
             share_access,
@@ -27725,6 +27744,7 @@ impl ExecNtHandler {
         name16: &[u16],
         related_file_id: Option<u64>,
         object_attributes: u32,
+        creator_security: &[u8],
         provider_context: u64,
         desired_access: u32,
         share_access: u32,
@@ -27768,6 +27788,7 @@ impl ExecNtHandler {
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         let input_len = name_bytes_len
             .checked_add(ea.len())
+            .and_then(|length| length.checked_add(creator_security.len()))
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         let mut in_bytes = alloc::vec::Vec::new();
         in_bytes
@@ -27777,6 +27798,7 @@ impl ExecNtHandler {
             in_bytes.extend_from_slice(&w.to_le_bytes());
         }
         in_bytes.extend_from_slice(ea);
+        in_bytes.extend_from_slice(creator_security);
         let reservation = self.reserve_current_process_handle_slot(object_attributes)?;
         let allocated_file = match related_file_id {
             Some(related_file_id) => driver_launch::allocate_hosted_relative_file(
@@ -27828,6 +27850,8 @@ impl ExecNtHandler {
                 create_disposition,
                 file_attributes,
                 ea_length: u32::try_from(ea.len()).map_err(|_| STATUS_INVALID_BUFFER_SIZE)?,
+                security_length: u32::try_from(creator_security.len())
+                    .map_err(|_| STATUS_INVALID_BUFFER_SIZE)?,
                 related_file: related_file_id.map(nt_io_manager::FileId),
                 endpoint,
             },
@@ -32504,6 +32528,7 @@ impl ExecNtHandler {
                         parse_root,
                         name16,
                         captured.attributes,
+                        &captured.creator_security,
                         desired_access,
                         share_access,
                         nt_fs::FILE_OPEN,
@@ -32522,6 +32547,7 @@ impl ExecNtHandler {
                     file_id,
                     name16,
                     captured.attributes,
+                    &captured.creator_security,
                     desired_access,
                     share_access,
                     nt_fs::FILE_OPEN,
@@ -32544,6 +32570,7 @@ impl ExecNtHandler {
                     name16,
                     Some(file_id),
                     captured.attributes,
+                    &captured.creator_security,
                     provider_context,
                     desired_access,
                     share_access,
@@ -32646,6 +32673,7 @@ impl ExecNtHandler {
                 resolved,
                 name16,
                 captured.attributes,
+                &captured.creator_security,
                 desired_access,
                 share_access,
                 nt_fs::FILE_OPEN,
@@ -32686,6 +32714,7 @@ impl ExecNtHandler {
                     leaf,
                     None,
                     captured.attributes,
+                    &captured.creator_security,
                     provider_context,
                     desired_access,
                     share_access,
@@ -32770,6 +32799,7 @@ impl ExecNtHandler {
                 parse_root, resolved,
                 name16,
                 captured.attributes,
+                &captured.creator_security,
                 desired_access,
                 share_access,
                 nt_fs::FILE_OPEN,
@@ -34108,6 +34138,7 @@ impl ExecNtHandler {
                     leaf,
                     related_file_id,
                     captured.attributes,
+                    &captured.creator_security,
                     name_hash,
                     desired_access,
                     share_access,

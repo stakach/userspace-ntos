@@ -57,6 +57,8 @@ pub struct CreateParameters {
     /// Bytes of `FILE_FULL_EA_INFORMATION` at the tail of the CREATE input buffer. Any preceding
     /// input bytes are the canonical FILE_OBJECT name used by an isolated WDM provider.
     pub ea_length: u32,
+    /// Bytes of the creator's self-relative security descriptor, after the EAs.
+    pub security_length: u32,
     /// Canonical directory File retained by this File for a handle-relative CREATE.
     pub related_file: Option<FileId>,
     /// A pipe or mailslot server end with its parameters, or an ordinary file.

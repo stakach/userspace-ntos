@@ -896,6 +896,8 @@ mod hosted_driver_kmutex;
 mod hosted_driver_guarded_mutex;
 #[path = "hosted_secure_device.rs"]
 mod hosted_secure_device;
+#[path = "hosted_driver_object_security.rs"]
+mod hosted_driver_object_security;
 #[path = "hosted_driver_device_state.rs"]
 mod hosted_driver_device_state;
 pub(crate) use hosted_driver_pnp_notification::service as service_hosted_driver_pnp_notification;
@@ -1792,6 +1794,16 @@ pub(crate) fn service_hosted_token_query(
     hosted_token_query::service(channel, reply_cap, caller_badge, token_address, selector)
 }
 
+pub(crate) unsafe fn service_hosted_object_security(
+    channel: &crate::spawn_hosts::PumpChannel,
+    reply_cap: u64,
+    caller_badge: u64,
+    subject_context: u64,
+    length: u64,
+) -> (i32, u32, u64) {
+    hosted_driver_object_security::service(channel, reply_cap, caller_badge, subject_context, length)
+}
+
 pub(crate) fn service_hosted_primary_token(
     channel: &crate::spawn_hosts::PumpChannel,
     reply_cap: u64,
@@ -1863,6 +1875,7 @@ pub const FSD_SERVICE_KMUTEX_LABEL: u64 = hosted_driver_kmutex::LABEL;
 pub const FSD_SERVICE_GUARDED_MUTEX_LABEL: u64 = hosted_driver_guarded_mutex::LABEL;
 pub const FSD_SERVICE_WMI_LABEL: u64 = hosted_driver_wmi::LABEL;
 pub const FSD_SERVICE_FRAME_CHAIN_LABEL: u64 = hosted_driver_frame_capture::LABEL;
+pub(crate) const FSD_SERVICE_OBJECT_SECURITY_LABEL: u64 = hosted_driver_object_security::LABEL;
 const _: () = {
     let labels = [
         FSD_SERVICE_SOURCE_IRP_LABEL,
@@ -1919,6 +1932,7 @@ const _: () = {
         FSD_SERVICE_GUARDED_MUTEX_LABEL,
         FSD_SERVICE_WMI_LABEL,
         FSD_SERVICE_FRAME_CHAIN_LABEL,
+        FSD_SERVICE_OBJECT_SECURITY_LABEL,
         FSD_SERVICE_PCI_ROOT_LABEL,
         FSD_SERVICE_BUS_INTERFACE_LABEL,
         FSD_SERVICE_PCI_ROUTE_QUERY_LABEL,
@@ -2627,6 +2641,9 @@ unsafe fn pool_free_request_buffers(data: u64, aux_data: u64, mdl: u64) {
         pool_free(data);
     }
 }
+
+const CREATE_ACCESS_STATE_BYTES: u64 =
+    nt_kernel_abi::security_create_x64::ACCESS_STATE_SIZE as u64;
 
 unsafe fn pool_free_irp_auxiliary_graph(
     pnp_resource_list: u64,
@@ -19584,73 +19601,6 @@ extern "win64" fn s_rtl_absolute_to_self_relative_sd(
     STATUS_SUCCESS
 }
 
-/// `PGENERIC_MAPPING IoGetFileObjectGenericMapping()` — a static all-zero GENERIC_MAPPING is fine for
-/// SeAssignSecurity in a host with no live access checks. Points at the KPCR placeholder page (zeroed).
-extern "win64" fn s_generic_mapping() -> u64 {
-    FSD_KPCR_VA
-}
-
-/// `NTSTATUS SeAssignSecurity(...)` — write a fake non-null SD pointer to *NewDescriptor (arg3) and
-/// return SUCCESS. No live access checks in the host; the SD is only cached + stored on the FCB.
-extern "win64" fn s_se_assign_security(
-    _parent: u64,
-    _explicit: u64,
-    new_desc: u64,
-    _is_dir: u64,
-    _subj: u64,
-    _map: u64,
-    _pool: u64,
-) -> i32 {
-    unsafe {
-        if new_desc != 0 {
-            write_unaligned(new_desc as *mut u64, pool_alloc(0x40)); // a zeroed SD blob
-        }
-    }
-    0
-}
-
-/// `NTSTATUS ObLogSecurityDescriptor(PSECURITY_DESCRIPTOR, PSECURITY_DESCRIPTOR *Cached, ULONG)` —
-/// echo the input as the cached SD, return SUCCESS.
-extern "win64" fn s_ob_log_sd(input: u64, cached_out: u64, _refbias: u64) -> i32 {
-    unsafe {
-        if cached_out != 0 {
-            write_unaligned(cached_out as *mut u64, input);
-        }
-    }
-    0
-}
-
-/// `BOOLEAN SeAccessCheck(...)` — the hosted FSD security boundary is the executive/object-manager
-/// handle path; inside the isolated FSD, grant the already-authorized desired access explicitly.
-extern "win64" fn s_se_access_check(
-    _security_descriptor: u64,
-    _subject_context: u64,
-    _subject_context_locked: u8,
-    desired_access: u32,
-    previously_granted_access: u32,
-    privileges: u64,
-    _generic_mapping: u64,
-    _access_mode: u8,
-    granted_access: u64,
-    access_status: u64,
-) -> u8 {
-    unsafe {
-        if privileges != 0 {
-            write_unaligned(privileges as *mut u64, 0);
-        }
-        if granted_access != 0 {
-            write_unaligned(
-                granted_access as *mut u32,
-                desired_access | previously_granted_access,
-            );
-        }
-        if access_status != 0 {
-            write_unaligned(access_status as *mut i32, STATUS_SUCCESS);
-        }
-    }
-    1
-}
-
 extern "win64" fn s_se_lock_subject_context(_subject_context: u64) {}
 
 extern "win64" fn s_se_unlock_subject_context(_subject_context: u64) {}
@@ -19707,12 +19657,6 @@ extern "win64" fn s_se_open_object_audit_alarm(
     }
 }
 
-extern "win64" fn s_se_append_privileges(_access_state: u64, _privileges: u64) -> i32 {
-    STATUS_SUCCESS
-}
-
-extern "win64" fn s_se_free_privileges(_privileges: u64) {}
-
 /// `TOKEN_TYPE SeTokenType(PACCESS_TOKEN)`; TokenPrimary is 1 in NT5.
 extern "win64" fn s_se_token_type(_token: u64) -> u32 {
     1
@@ -19735,38 +19679,6 @@ extern "win64" fn s_se_create_client_security(
 extern "win64" fn s_se_impersonate_client_ex(_client_context: u64, _server_thread: u64) -> i32 {
     STATUS_SUCCESS
 }
-
-extern "win64" fn s_se_query_security_descriptor_info(
-    _security_information: u64,
-    _security_descriptor: u64,
-    length: u64,
-    _objects_security_descriptor: u64,
-) -> i32 {
-    unsafe {
-        if length != 0 {
-            write_unaligned(length as *mut u32, 0);
-        }
-    }
-    STATUS_SUCCESS
-}
-
-extern "win64" fn s_se_set_security_descriptor_info(
-    _object: u64,
-    _security_information: u64,
-    security_descriptor: u64,
-    objects_security_descriptor: u64,
-    _pool_type: u32,
-    _generic_mapping: u64,
-) -> i32 {
-    unsafe {
-        if objects_security_descriptor != 0 {
-            write_unaligned(objects_security_descriptor as *mut u64, security_descriptor);
-        }
-    }
-    STATUS_SUCCESS
-}
-
-extern "win64" fn s_ob_dereference_security_descriptor(_security_descriptor: u64) {}
 
 unsafe fn consumer_file_object_in_local_pool(object: u64) -> bool {
     component_pool_allocation_capacity(object)
@@ -40675,7 +40587,7 @@ fn register_fsd_trampolines() -> bool {
     // Se / Ob security helpers
     reg.bind(
         "IoGetFileObjectGenericMapping",
-        s_generic_mapping as *const () as usize as u64,
+        hosted_driver_object_security::file_generic_mapping as *const () as usize as u64,
     );
     reg.bind(
         "RtlCreateSecurityDescriptor",
@@ -40727,11 +40639,11 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "SeAssignSecurity",
-        s_se_assign_security as *const () as usize as u64,
+        hosted_driver_object_security::se_assign_security as *const () as usize as u64,
     );
     reg.bind(
         "SeAccessCheck",
-        s_se_access_check as *const () as usize as u64,
+        hosted_driver_object_security::se_access_check as *const () as usize as u64,
     );
     reg.bind(
         "SeLockSubjectContext",
@@ -40755,11 +40667,11 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "SeAppendPrivileges",
-        s_se_append_privileges as *const () as usize as u64,
+        hosted_driver_object_security::se_append_privileges as *const () as usize as u64,
     );
     reg.bind(
         "SeFreePrivileges",
-        s_se_free_privileges as *const () as usize as u64,
+        hosted_driver_object_security::se_free_privileges as *const () as usize as u64,
     );
     reg.bind("SeTokenType", s_se_token_type as *const () as usize as u64);
     reg.bind(
@@ -40772,19 +40684,23 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "SeQuerySecurityDescriptorInfo",
-        s_se_query_security_descriptor_info as *const () as usize as u64,
+        hosted_driver_object_security::se_query_security_descriptor_info as *const () as usize as u64,
     );
     reg.bind(
         "SeSetSecurityDescriptorInfo",
-        s_se_set_security_descriptor_info as *const () as usize as u64,
+        hosted_driver_object_security::se_set_security_descriptor_info as *const () as usize as u64,
     );
     reg.bind(
         "ObLogSecurityDescriptor",
-        s_ob_log_sd as *const () as usize as u64,
+        hosted_driver_object_security::ob_log_security_descriptor as *const () as usize as u64,
+    );
+    reg.bind(
+        "ObReferenceSecurityDescriptor",
+        hosted_driver_object_security::ob_reference_security_descriptor as *const () as usize as u64,
     );
     reg.bind(
         "ObDereferenceSecurityDescriptor",
-        s_ob_dereference_security_descriptor as *const () as usize as u64,
+        hosted_driver_object_security::ob_dereference_security_descriptor as *const () as usize as u64,
     );
     reg.bind(
         "ObReferenceObjectByHandle",
@@ -42406,7 +42322,7 @@ unsafe fn run_irp_with_bank(
         || request.stack_location >= request.stack_count
         || request.stack_count > u8::MAX as u32
         || request.flags & !0xffff != 0
-        || request._reserved1 != 0
+        || !major::is_create_major(request.major) && request.create_security_length != 0
         || nt_io_manager::irp_request_flags::IrpRequestFlags::from_wire(
             request.major, request.minor, request.irp_flags,
         ).is_none()
@@ -42459,8 +42375,9 @@ unsafe fn run_irp_with_bank(
         read_volatile((shared + SH_REQ_REQUESTOR_TID) as *const u32) as u64;
     let is_create = major::is_create_major(major as u8);
     let create_ea_len = request.create_ea_length as u64;
+    let create_security_len = request.create_security_length as u64;
     let create_file_name_len = if is_create {
-        match inlen.checked_sub(create_ea_len) {
+        match inlen.checked_sub(create_ea_len + create_security_len) {
             Some(length) => length,
             None => return (STATUS_INVALID_PARAMETER, 0),
         }
@@ -42970,7 +42887,7 @@ unsafe fn run_irp_with_bank(
                 return (0xC000_009Au32 as i32, 0);
             }
             create_access_state =
-                pool_alloc(nt_kernel_abi::security_create_x64::ACCESS_STATE_SIZE as u64);
+                pool_alloc(CREATE_ACCESS_STATE_BYTES + create_security_len);
             if create_access_state == 0 {
                 pool_free_irp_auxiliary_graph(0, create_security_context, 0, 0);
                 pool_free(irp);
@@ -42983,11 +42900,25 @@ unsafe fn run_irp_with_bank(
                 return (0xC000_009Au32 as i32, 0);
             }
             zero(create_security_context, 0x20);
+            // The creator's descriptor lives behind the access state and is freed with it.
+            let creator_security = if create_security_len != 0 {
+                let descriptor = create_access_state + CREATE_ACCESS_STATE_BYTES;
+                core::ptr::copy_nonoverlapping(
+                    (input_data + create_file_name_len + create_ea_len) as *const u8,
+                    descriptor as *mut u8,
+                    create_security_len as usize,
+                );
+                descriptor
+            } else {
+                0
+            };
+            let mut access_state = nt_kernel_abi::security_create_x64::initial_create_access_state(
+                request.create_desired_access,
+            );
+            access_state.security_descriptor = nt_kernel_abi::GuestAddr(creator_security);
             write_unaligned(
                 create_access_state as *mut nt_kernel_abi::security_create_x64::AccessState,
-                nt_kernel_abi::security_create_x64::initial_create_access_state(
-                    request.create_desired_access,
-                ),
+                access_state,
             );
             write_unaligned(
                 (create_security_context + 0x08) as *mut u64,
@@ -54361,6 +54292,10 @@ fn hosted_irp_dispatch_request(
         },
         create_ea_length: match &irp.parameters {
             IoParameters::Create(parameters) => parameters.ea_length,
+            _ => 0,
+        },
+        create_security_length: match &irp.parameters {
+            IoParameters::Create(parameters) => parameters.security_length,
             _ => 0,
         },
         create_endpoint: match &irp.parameters {

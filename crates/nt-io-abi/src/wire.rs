@@ -184,7 +184,9 @@ pub struct IrpDispatchRequest {
     /// Request-wide `IRP.Flags` chosen by the originator (paging, no-cache, synchronous API,
     /// mount completion). Buffer-method bits are derived by the Driver Host, never carried.
     pub irp_flags: u32,
-    pub _reserved1: u32,
+    /// Bytes of the creator's self-relative security descriptor at the tail of a CREATE's input,
+    /// after the name and the EAs. Zero when the creator named none, and for other majors.
+    pub create_security_length: u32,
     /// Parameters of a named-pipe or mailslot CREATE. Zero for every other major function.
     pub create_endpoint: CreateEndpointBlock,
 }
