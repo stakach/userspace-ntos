@@ -18,6 +18,8 @@ except ImportError:
 
 # `\w` counts the underscore as a letter; OCR reads a console's left edge as one.
 OCR_PUNCT_PREFIX = r"[ \t]*(?:[^\w\s]|_){0,3}[ \t]*"
+# The same edge below the last line reads as up to three marks; output has letters or digits.
+OCR_PUNCT_TAIL = re.compile(r"\s*(?:(?:[^\w\s]|_){1,3}\s*)?")
 COMMAND = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>[ \t]*ver[ \t]*$")
 # A painted block cursor can OCR as one or two commas on an unreturned input
 # line. prove_ver_input also checks the same frame's cursor pixels before
@@ -138,7 +140,7 @@ def _ver_input_line(text):
     commands = list(VER_INPUT_COMMAND.finditer(text, banner.end()))
     if not commands:
         return None
-    return commands[-1] if not text[commands[-1].end():].strip() else None
+    return commands[-1] if OCR_PUNCT_TAIL.fullmatch(text, commands[-1].end()) else None
 
 
 def readonly_attribute_path(text, name, *, readonly):
