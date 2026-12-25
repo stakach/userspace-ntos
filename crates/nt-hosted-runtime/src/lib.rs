@@ -8,6 +8,7 @@
 
 extern crate alloc;
 
+pub mod cancel_safe_queue;
 mod hosted_irq_arena;
 mod hosted_irq_bank;
 mod hosted_irq_service_reply;

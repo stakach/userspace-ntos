@@ -32,7 +32,8 @@ const OPTIONS: u32 = nt_fs::FILE_DELETE_ON_CLOSE | nt_fs::FILE_NO_COMPRESSION
     | nt_fs::FILE_NO_INTERMEDIATE_BUFFERING;
 
 enum Stage {
-    /// The Object Manager may be busy with another request.
+    /// The Object Manager may be busy with another request, or the volume still wait for its
+    /// native disk driver. Nothing is open yet.
     Resolve,
     Create { device: u64, file: u64, relative: Vec<u16>, irp: FileIrp },
     Size { file: Capture, relative: Vec<u16>, irp: FileIrp },
@@ -144,6 +145,12 @@ unsafe fn open(name: &[u16]) -> Result<Stage, u32> {
     let (device, relative) =
         driver_launch::resolve_hosted_device_file_name(name, CASE_INSENSITIVE)?;
     check_device(device)?;
+    // NT starts smss after its boot drivers. Here it can be first, and the pages need the driver.
+    if crate::mounted_volume::exec_volume_device() == Some(device)
+        && crate::boot_storage_dma_handoff::native_takeover_pending()
+    {
+        return Err(STATUS_DEVICE_BUSY);
+    }
     if let Some(file) = pagefile_work::find(device, &relative) {
         return Ok(Stage::Extend { file });
     }
@@ -246,6 +253,10 @@ unsafe fn advance(request: &mut Request) -> bool {
 
 /// Returns true once the row can go.
 unsafe fn drive(handler: &mut ExecNtHandler, request: &mut Request) -> bool {
+    if matches!(request.stage, Stage::Resolve) && request.caller.is_gone(handler) {
+        request.caller.cancel();
+        request.stage = Stage::Answered;
+    }
     while advance(request) {}
     if let Stage::Answer(status) = request.stage {
         if request.caller.is_gone(handler) {

@@ -89,3 +89,30 @@ fn exit_callback_requires_a_published_eprocess_before_terminal_transition() {
     assert!(!processes.is_process_signaled(pid));
     assert!(processes.take_process_exit_notification().is_none());
 }
+
+#[test]
+fn a_released_ticket_is_claimed_again_before_later_ones() {
+    let mut processes = ProcessManager::new();
+    let owner = ProcessExitNotifyOwner { image_base: 0x6000_0000, image_generation: 1 };
+    processes.register_process_exit_notify(owner, 0x6000_1234).unwrap();
+    let mut exit = |object| {
+        let pid = processes.create_process("held.exe", None, None);
+        assert!(processes.publish_process_kernel_object(pid, object));
+        processes.terminate_process(pid, 0).unwrap();
+        pid
+    };
+    let first = exit(0x7000_0000);
+    let second = exit(0x7100_0000);
+
+    let ticket = processes.take_process_exit_notification().unwrap();
+    assert_eq!(ticket.process_id, first);
+    processes.release_process_exit_notification(ticket).unwrap();
+    assert!(processes.release_process_exit_notification(ticket).is_err(), "it is not in flight");
+    assert!(processes.complete_process_exit_notification(ticket).is_err());
+    let blockers = processes.process_object_delete_blockers(first).unwrap();
+    assert_eq!(blockers.process_exit_notifications, 1, "still owed");
+
+    assert_eq!(processes.take_process_exit_notification(), Some(ticket));
+    processes.complete_process_exit_notification(ticket).unwrap();
+    assert_eq!(processes.take_process_exit_notification().unwrap().process_id, second);
+}
