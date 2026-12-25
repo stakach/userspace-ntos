@@ -6,6 +6,7 @@ use nt_address_space::copy::MemoryCopyFailure;
 use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference};
 
 use crate::exec_handler::directory_object::{DirectoryPublishProgress, ReservedDirectoryObjectOpen};
+use crate::answer_retry_gate::RetryGate;
 use crate::*;
 
 const RETRY_100NS: u64 = 1_000_000;
@@ -99,7 +100,7 @@ impl PendingNativeDirectoryOpen {
 static mut PENDING: Vec<PendingNativeDirectoryOpen> = Vec::new();
 static mut SELECTED: *mut PendingNativeDirectoryOpen = core::ptr::null_mut();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
+static RETRY: RetryGate = RetryGate::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static TRACE_SAMPLES: AtomicU64 = AtomicU64::new(0);
 static PARK_SAMPLES: AtomicU64 = AtomicU64::new(0);
@@ -246,7 +247,7 @@ unsafe fn abandon_one(work: &mut PendingNativeDirectoryOpen) {
     }
     ABANDONED.fetch_add(1, Ordering::Relaxed);
     print_outcome(work, b"abandon", work.phase.code());
-    NEXT_RETRY.store(monotonic_time_100ns(), Ordering::Release);
+    RETRY.wake(monotonic_time_100ns());
 }
 
 /// Move an already reserved syscall into the Reply pool before any canonical effect.
@@ -281,7 +282,7 @@ pub(crate) unsafe fn park(
     reply_park.commit();
     thread_wait_state_park_badge_waiting(handler, (&*core::ptr::addr_of!(PENDING))
         .last().expect("parked native directory operation").badge);
-    NEXT_RETRY.store(monotonic_time_100ns(), Ordering::Release);
+    RETRY.wake(monotonic_time_100ns());
     crate::service_sec_image::rearm_registered_active_delay_timer();
     Ok(())
 }
@@ -581,10 +582,12 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> bool {
     let mut work = queue.swap_remove(index);
     *core::ptr::addr_of_mut!(SELECTED) = &mut work;
     let mut progressed = false;
+    let mut moved = false;
     for _ in 0..8 {
         let from = work.phase.code();
         let step_progressed = step(handler, &mut work);
         trace_phase_change(&work, from);
+        moved = step_progressed;
         progressed |= step_progressed;
         if !step_progressed || matches!(work.phase, Phase::Quarantined | Phase::Done) {
             break;
@@ -602,16 +605,21 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> bool {
         let active = queue.iter().any(|row| !matches!(row.phase,
             Phase::ReplyIndeterminate | Phase::Quarantined | Phase::Done));
         let delay = if active { RETRY_100NS } else { REPLY_ACK_RETRY_100NS };
-        NEXT_RETRY.store(monotonic_time_100ns().saturating_add(delay), Ordering::Release);
+        RETRY.after_pass(monotonic_time_100ns(), moved, delay);
     }
     ACTIVE.store(false, Ordering::Release);
     progressed
 }
 
+/// An Object Manager request was answered; its owner need not wait for the retry.
+pub(crate) fn object_answered(now: u64) {
+    RETRY.wake(now);
+}
+
 pub(crate) fn next_deadline() -> Option<u64> {
     let runnable = unsafe { (&*core::ptr::addr_of!(PENDING)).iter().any(|work|
         !matches!(work.phase, Phase::Quarantined | Phase::Done)) };
-    runnable.then(|| NEXT_RETRY.load(Ordering::Acquire))
+    runnable.then(|| RETRY.deadline())
 }
 
 pub(crate) fn wake_due(now: u64) -> u64 {

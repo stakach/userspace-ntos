@@ -6,6 +6,7 @@ use nt_object_client::{FileTargetOwnedOutcome, FileTargetOwnedTerminal, PendingF
 use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference};
 
 use crate::exec_handler::{CapturedFileObjectAttributes, FileParseRoot};
+use crate::answer_retry_gate::RetryGate;
 use crate::*;
 
 const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
@@ -51,7 +52,7 @@ pub(crate) struct PendingNativeFileTargetOpen {
 static mut PENDING: Vec<PendingNativeFileTargetOpen> = Vec::new();
 static mut SELECTED: *mut PendingNativeFileTargetOpen = core::ptr::null_mut();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
+static RETRY: RetryGate = RetryGate::new();
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn occupied() -> bool {
@@ -115,7 +116,7 @@ pub(crate) unsafe fn park(
     queue.push(work);
     reply_park.commit();
     thread_wait_state_park_badge_waiting(handler, badge);
-    NEXT_RETRY.store(monotonic_time_100ns(), Ordering::Release);
+    RETRY.wake(monotonic_time_100ns());
     crate::service_sec_image::rearm_registered_active_delay_timer();
     Ok(())
 }
@@ -128,7 +129,7 @@ pub(crate) unsafe fn abandon_thread(tid: u64) {
     for work in (&mut *core::ptr::addr_of_mut!(PENDING)).iter_mut().filter(|work| work.tid == tid) {
         abandon_one(work);
     }
-    NEXT_RETRY.store(monotonic_time_100ns(), Ordering::Release);
+    RETRY.wake(monotonic_time_100ns());
 }
 
 unsafe fn abandon_one(work: &mut PendingNativeFileTargetOpen) {
@@ -351,7 +352,7 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> bool {
         ACTIVE.store(false, Ordering::Release);
         return false;
     };
-    if monotonic_time_100ns() < NEXT_RETRY.load(Ordering::Acquire) {
+    if !RETRY.due(monotonic_time_100ns()) {
         ACTIVE.store(false, Ordering::Release);
         return false;
     }
@@ -359,22 +360,29 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) -> bool {
     let mut work = queue.swap_remove(index);
     *core::ptr::addr_of_mut!(SELECTED) = &mut work;
     let mut progress = false;
+    let mut moved = false;
     for _ in 0..4 {
         let step_progress = step(handler, &mut work);
+        moved = step_progress;
         progress |= step_progress;
         if !step_progress || matches!(work.phase, Phase::Quarantined | Phase::Done) { break; }
     }
     *core::ptr::addr_of_mut!(SELECTED) = core::ptr::null_mut();
     if !matches!(work.phase, Phase::Done) { queue.push(work); }
-    NEXT_RETRY.store(monotonic_time_100ns().saturating_add(RETRY_100NS), Ordering::Release);
+    RETRY.after_pass(monotonic_time_100ns(), moved, RETRY_100NS);
     ACTIVE.store(false, Ordering::Release);
     progress
+}
+
+/// An Object Manager request was answered; its owner need not wait for the retry.
+pub(crate) fn object_answered(now: u64) {
+    RETRY.wake(now);
 }
 
 pub(crate) fn next_deadline() -> Option<u64> {
     let runnable = unsafe { (&*core::ptr::addr_of!(PENDING)).iter().any(|work|
         !matches!(work.phase, Phase::Quarantined | Phase::Done)) };
-    runnable.then(|| NEXT_RETRY.load(Ordering::Acquire))
+    runnable.then(|| RETRY.deadline())
 }
 
 pub(crate) fn wake_due(now: u64) -> u64 {
