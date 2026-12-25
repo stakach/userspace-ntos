@@ -34,6 +34,14 @@ pub struct ThreadTerminationPortSnapshot {
     pub refusal_status: Option<u32>,
 }
 
+/// The word an exiting thread's process owes its exception port.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct ExceptionPortDeathNotice {
+    pub endpoint: ExceptionPortEndpoint,
+    pub lifetime: ThreadLifetime,
+    pub create_time_100ns: i64,
+}
+
 pub(super) struct ThreadTerminationPortRegistration {
     nonce: u64,
     lifetime: ThreadLifetime,
@@ -124,6 +132,10 @@ impl ProcessManager {
         }
         record.endpoint = Some(endpoint);
         record.phase = ThreadTerminationPortPhase::Registered;
+        self.threads
+            .get_mut(&ticket.lifetime.thread_id)
+            .unwrap()
+            .death_notice_settled = true;
         Ok(())
     }
 
@@ -145,6 +157,30 @@ impl ProcessManager {
             .unwrap();
         thread.termination_ports.remove(index);
         Ok(())
+    }
+
+    /// `PspExitThread`: a thread that registered no termination port is announced to its process's
+    /// exception port instead. The notice is given out once, before its delivery is attempted, so
+    /// an uncertain delivery is never repeated.
+    pub fn take_exception_port_death_notice(
+        &mut self,
+        tid: ThreadId,
+    ) -> Option<ExceptionPortDeathNotice> {
+        let lifetime = self.thread_lifetime(tid)?;
+        let endpoint = self.process_exception_port_endpoint(lifetime.process_id)?;
+        let thread = self.threads.get_mut(&tid)?;
+        if thread.state != ThreadState::Terminated
+            || thread.death_notice_settled
+            || !thread.termination_ports.is_empty()
+        {
+            return None;
+        }
+        thread.death_notice_settled = true;
+        Some(ExceptionPortDeathNotice {
+            endpoint,
+            lifetime,
+            create_time_100ns: thread.create_time_100ns,
+        })
     }
 
     pub fn peek_thread_termination_port(
