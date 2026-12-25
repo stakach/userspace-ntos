@@ -27,6 +27,9 @@ typedef struct {
 #define BUFFER_SENTINEL 0xa55au
 #define GUARD_SENTINEL 0x5aa5u
 #define LENGTH_SENTINEL 0x5au
+#define GA_PARENT 1u
+#define PAUSE_100NS (INT64_C(5) * 10000)
+#define DURATION_100NS (INT64_C(60) * 10000000)
 
 _Static_assert(sizeof(UNICODE_STRING) == 16, "NT AMD64 UNICODE_STRING");
 _Static_assert(sizeof(PROCESS_BASIC_INFORMATION) == 48, "NT AMD64 process information");
@@ -37,7 +40,10 @@ IMPORT NTSTATUS NTAPI NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NTAPI NtQueryInformationProcess(HANDLE, ULONG, void *, ULONG, ULONG *);
 IMPORT NTSTATUS NTAPI NtTerminateProcess(HANDLE, NTSTATUS);
 IMPORT NTSTATUS NTAPI LdrLoadDll(WCHAR *, ULONG *, UNICODE_STRING *, HANDLE *);
+IMPORT NTSTATUS NTAPI NtDelayExecution(uint8_t, int64_t *);
+IMPORT NTSTATUS NTAPI NtQuerySystemTime(int64_t *);
 IMPORT HANDLE NTAPI NtUserGetForegroundWindow(void);
+IMPORT HANDLE NTAPI NtUserGetAncestor(HANDLE, ULONG);
 IMPORT int32_t NTAPI NtUserGetClassName(HANDLE, int32_t, UNICODE_STRING *);
 
 static char *append(char *out, const char *text) {
@@ -128,6 +134,37 @@ static NTSTATUS load_user32(void) {
     return LdrLoadDll(0, 0, &name, &module);
 }
 
+struct answer {
+    int valid;
+    unsigned units;
+    uint64_t hash;
+};
+
+/* One call into buffers that show every byte win32k's answer did or did not reach. */
+static struct answer class_name(HANDLE hwnd) {
+    WCHAR buffer[BUFFER_UNITS + 2];
+    for (unsigned index = 0; index < BUFFER_UNITS; ++index)
+        buffer[index] = BUFFER_SENTINEL;
+    buffer[BUFFER_UNITS] = GUARD_SENTINEL;
+    buffer[BUFFER_UNITS + 1] = GUARD_SENTINEL;
+    UNICODE_STRING name = {LENGTH_SENTINEL,
+        (uint16_t)(BUFFER_UNITS * sizeof(WCHAR)), buffer};
+    int32_t characters = NtUserGetClassName(hwnd, 0, &name);
+
+    /* The return value is the only length: win32k leaves name.Length as the caller set it, and
+       callers such as Wine's IME code store the return value there themselves. */
+    struct answer answer = {0, characters > 0 ? (unsigned)characters : 0, 0};
+    answer.valid = name.Buffer == buffer
+        && name.MaximumLength == BUFFER_UNITS * sizeof(WCHAR)
+        && name.Length == LENGTH_SENTINEL
+        && answer.units != 0 && answer.units < BUFFER_UNITS
+        && buffer[BUFFER_UNITS] == GUARD_SENTINEL
+        && buffer[BUFFER_UNITS + 1] == GUARD_SENTINEL
+        && buffer[answer.units] == 0 && valid_utf16(buffer, answer.units);
+    if (answer.valid) answer.hash = result_hash(buffer, answer.units);
+    return answer;
+}
+
 void WinMainCRTStartup(void) {
     uintptr_t before = 0, after = 0;
     NTSTATUS status = query_pid(&before);
@@ -153,18 +190,13 @@ void WinMainCRTStartup(void) {
         terminate(status);
     }
 
-    HANDLE hwnd = NtUserGetForegroundWindow();
+    HANDLE foreground = NtUserGetForegroundWindow();
+    /* The desktop window outlives every call below; the foreground window need not. */
+    HANDLE hwnd = foreground ? NtUserGetAncestor(foreground, GA_PARENT) : 0;
     if (hwnd == 0) {
-        emit(PREFIX " FAIL NO-FOREGROUND-HWND");
+        emit(PREFIX " FAIL NO-DESKTOP-HWND");
         terminate((NTSTATUS)0xc0000001);
     }
-    WCHAR buffer[BUFFER_UNITS + 2];
-    for (unsigned index = 0; index < BUFFER_UNITS; ++index)
-        buffer[index] = BUFFER_SENTINEL;
-    buffer[BUFFER_UNITS] = GUARD_SENTINEL;
-    buffer[BUFFER_UNITS + 1] = GUARD_SENTINEL;
-    UNICODE_STRING name = {LENGTH_SENTINEL,
-        (uint16_t)(BUFFER_UNITS * sizeof(WCHAR)), buffer};
 
     out = append(line, PREFIX " CALL pid=");
     out = decimal(out, before);
@@ -173,40 +205,51 @@ void WinMainCRTStartup(void) {
     out = append(out, " ssn=0x107c sentinel=0x5a");
     *out = 0;
     emit(line);
-    int32_t characters = NtUserGetClassName(hwnd, 0, &name);
+
+    /* A call parks only when another thread holds win32k's user lock. The program cannot see
+       that, so it repeats the call while the desktop starts and requires one answer throughout. */
+    int64_t start = 0, now = 0;
+    int64_t pause = -PAUSE_100NS;
+    struct answer first = {0};
+    unsigned calls = 0;
+    (void)NtQuerySystemTime(&start);
+    do {
+        struct answer answer = class_name(hwnd);
+        if (calls++ == 0) first = answer;
+        if (!answer.valid || answer.units != first.units || answer.hash != first.hash) {
+            out = append(line, PREFIX " FAIL CLASS-OUTPUT call=");
+            out = decimal(out, calls);
+            out = append(out, " chars=");
+            out = decimal(out, answer.units);
+            *out = 0;
+            emit(line);
+            terminate((NTSTATUS)0xc0000001);
+        }
+        (void)NtDelayExecution(0, &pause);
+        (void)NtQuerySystemTime(&now);
+    } while (now - start < DURATION_100NS);
 
     status = query_pid(&after);
-    /* The return value is the only length: win32k leaves name.Length as the caller set it, and
-       callers such as Wine's IME code store the return value there themselves. */
-    unsigned units = characters > 0 ? (unsigned)characters : 0;
-    int changed = buffer[0] != BUFFER_SENTINEL;
-    int bounded = name.Buffer == buffer && name.MaximumLength == BUFFER_UNITS * sizeof(WCHAR)
-        && name.Length == LENGTH_SENTINEL && changed && units != 0 && units < BUFFER_UNITS
-        && buffer[BUFFER_UNITS] == GUARD_SENTINEL
-        && buffer[BUFFER_UNITS + 1] == GUARD_SENTINEL;
-    uint64_t hash = bounded && buffer[units] == 0 ? result_hash(buffer, units) : 0;
-    out = append(line, PREFIX " AFTER-CALL pid=");
-    out = decimal(out, after);
-    out = append(out, " chars=");
-    out = decimal(out, units);
-    out = append(out, " length=");
-    out = decimal(out, units * sizeof(WCHAR));
-    out = append(out, " changed=");
-    out = decimal(out, (unsigned)changed);
-    out = append(out, " hash=0x");
-    out = hex64(out, hash);
-    *out = 0;
-    emit(line);
-
-    if (status != 0 || after != before || !bounded || buffer[units] != 0
-        || !valid_utf16(buffer, units)) {
-        emit(PREFIX " FAIL CLASS-OUTPUT");
+    if (status != 0 || after != before) {
+        emit(PREFIX " FAIL AFTER-PID");
         terminate((NTSTATUS)0xc0000001);
     }
+    out = append(line, PREFIX " AFTER-CALL pid=");
+    out = decimal(out, after);
+    out = append(out, " calls=");
+    out = decimal(out, calls);
+    out = append(out, " chars=");
+    out = decimal(out, first.units);
+    out = append(out, " length=");
+    out = decimal(out, first.units * sizeof(WCHAR));
+    out = append(out, " changed=1 hash=0x");
+    out = hex64(out, first.hash);
+    *out = 0;
+    emit(line);
     out = append(line, PREFIX " PASS pid=");
     out = decimal(out, after);
     out = append(out, " hash=0x");
-    out = hex64(out, hash);
+    out = hex64(out, first.hash);
     *out = 0;
     emit(line);
     terminate(0);

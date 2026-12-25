@@ -38,6 +38,26 @@ class ClassOutputReceiptTests(unittest.TestCase):
     def test_accepts_one_parked_provider_class_name_and_matching_guest_bytes(self):
         self.assertEqual(verify_class_output_receipts(complete()), [])
 
+    def test_every_parked_call_of_the_repeated_probe_must_complete(self):
+        # The probe repeats its call, so several dispatches of the process can park.
+        again = tuple(stage.replace(b"dispatch=91", b"dispatch=140") for stage in STAGES)
+        self.assertEqual(verify_class_output_receipts(complete(STAGES + again)), [])
+        for index in range(1, len(again)):
+            with self.subTest(missing=index):
+                self.assertTrue(verify_class_output_receipts(
+                    complete(STAGES + again[:index] + again[index + 1:])))
+        for old, new in ((DIGEST.encode(), b"0x1234567890abcdee"),
+                         (b"pgen=7", b"pgen=8")):
+            altered = tuple(stage.replace(old, new) for stage in again)
+            with self.subTest(altered=new):
+                self.assertTrue(verify_class_output_receipts(complete(STAGES + altered)))
+
+    def test_parks_of_other_processes_are_not_the_probe(self):
+        other = tuple(stage.replace(b"pid=42", b"pid=43").replace(b"dispatch=91", b"dispatch=9")
+                      for stage in STAGES)
+        self.assertTrue(verify_class_output_receipts(complete(other)))
+        self.assertEqual(verify_class_output_receipts(complete(STAGES + other)), [])
+
     def test_accepts_actual_ntdisplaystring_serial_prefix(self):
         log = complete().replace(b"[class-output-probe] ",
                                  b"[smss] [class-output-probe] ")

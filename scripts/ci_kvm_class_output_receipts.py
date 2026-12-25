@@ -11,6 +11,7 @@ NATIVE = b"[win32k-class-output] "
 DISPLAY_PREFIX = b"[smss] "
 STAGES = (b"park", b"handler-return", b"capture", b"copyback", b"reply")
 IDENTITY = (b"dispatch", b"ssn", b"pi", b"pid", b"pgen", b"tid", b"lane")
+PROCESS = (b"pi", b"pid", b"pgen", b"tid")
 HASH = re.compile(rb"0x[0-9a-fA-F]{16}\Z")
 
 
@@ -33,9 +34,10 @@ def _number(fields, key):
 
 
 def verify_class_output_receipts(log: bytes) -> list[str]:
-    """Return failures unless one exact parked dispatch reaches observed guest bytes.
+    """Return failures unless a parked dispatch reaches observed guest bytes, and every one does.
 
-    All native receipts for the selected dispatch are considered, including ones
+    The guest repeats one call and requires one answer throughout, so each park must settle to
+    the bytes it reports. All native receipts for a selected dispatch are considered, including ones
     after guest PASS. A late failure or second terminal cannot be hidden by a
     previously completed subsequence.
     """
@@ -83,9 +85,24 @@ def verify_class_output_receipts(log: bytes) -> list[str]:
              if fields is not None and fields.get(b"stage") == b"park"
              and fields.get(b"pid") == pid and fields.get(b"ssn") == b"0x107c"
              and call_at < index < after_at]
-    if len(parks) != 1:
-        return ["expected one provider-backed native park for the guest call"]
-    park_at, park = parks[0]
+    if not parks:
+        return ["no provider-backed native park for the guest calls"]
+    if len({fields.get(b"dispatch") for _, fields in parks}) != len(parks):
+        return ["one dispatch parked twice"]
+    if any(fields.get(key) != parks[0][1].get(key)
+           for _, fields in parks for key in PROCESS):
+        return ["parks of one process name different clients"]
+    if after_fields.get(b"changed") != b"1":
+        return ["guest did not observe the settled class-name bytes"]
+    for park_at, park in parks:
+        errors = _verify_parked_call(native, park_at, park, after_at, after_fields)
+        if errors:
+            return errors
+    return []
+
+
+def _verify_parked_call(native, park_at, park, after_at, after_fields):
+    """Follow one parked dispatch to its Reply and the bytes every guest call observed."""
     dispatch = park.get(b"dispatch")
     if (not dispatch or not dispatch.isdigit() or dispatch == b"0"
             or park.get(b"kind") != b"class-name"
@@ -100,7 +117,7 @@ def verify_class_output_receipts(log: bytes) -> list[str]:
     if (len(selected) != len(STAGES)
             or any(fields is None for _, fields in selected)
             or tuple(fields.get(b"stage") for _, fields in selected) != STAGES
-            or not call_at < park_at == selected[0][0]
+            or park_at != selected[0][0]
             or not selected[-1][0] < after_at):
         return ["native dispatch has missing, reordered, duplicate, or contradictory receipts"]
     if any(any(fields.get(key) != park.get(key) for key in IDENTITY)
@@ -129,8 +146,7 @@ def verify_class_output_receipts(log: bytes) -> list[str]:
         return ["captured output was not settled into the caller"]
     if _number(reply, b"result") != result or reply.get(b"outcome") != b"ack":
         return ["final Reply is not acknowledged for the settled result"]
-    if (after_fields.get(b"changed") != b"1"
-            or _number(after_fields, b"chars") != result
+    if (_number(after_fields, b"chars") != result
             or _number(after_fields, b"length") != result * 2
             or after_fields.get(b"hash") != digest):
         return ["guest did not observe the settled class-name bytes"]

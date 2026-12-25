@@ -22,7 +22,10 @@ fn contract(gui: bool) -> ImportContract {
 
 fn class_output_contract() -> ImportContract {
     let mut imports = gui_process_contract();
+    imports.insert(("ntdll.dll", "NtDelayExecution"));
+    imports.insert(("ntdll.dll", "NtQuerySystemTime"));
     imports.insert(("win32u.dll", "NtUserGetForegroundWindow"));
+    imports.insert(("win32u.dll", "NtUserGetAncestor"));
     imports.insert(("win32u.dll", "NtUserGetClassName"));
     imports
 }
@@ -144,7 +147,7 @@ mod tests {
     #[test]
     fn class_output_requires_exact_ntdll_receipts_and_released_win32u_calls() {
         let imports = class_output_contract();
-        assert_eq!(imports.len(), 6);
+        assert_eq!(imports.len(), 9);
         assert!(process_receipt_contract().is_subset(&imports));
         assert!(imports.contains(&("win32u.dll", "NtUserGetForegroundWindow")));
         assert!(imports.contains(&("win32u.dll", "NtUserGetClassName")));
