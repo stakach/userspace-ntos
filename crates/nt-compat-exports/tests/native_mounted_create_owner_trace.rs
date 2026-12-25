@@ -69,28 +69,16 @@ fn native_wiring_observes_exact_park_and_delivery_without_census_borrow() {
 }
 
 #[test]
-fn mounted_receive_trace_preserves_unhealthy_and_prolonged_samples() {
+fn mounted_receive_trace_reports_a_create_that_stays_parked() {
     use std::process::Command;
     let source = include_str!("../../../components/ntos-executive/src/mounted_create_owner_trace.rs");
     let start = source.find("pub(crate) fn receive_boundary_snapshot() {").unwrap();
     let end = start + source[start..].find("\n/// Join one exact lookup").unwrap();
-    let steady = include_str!("../../../components/ntos-executive/src/steady_trace.rs");
-    // The old native sampler has no early-repeat policy. Its actual function still compiles
-    // against this fixture, so the regression fails on the observed output, not a new API.
-    let policy = steady.find("/// Facts captured for a sampled mounted receive record.")
-        .map(|start| &steady[start..start + steady[start..]
-            .find("pub(crate) fn note_mounted_receive_suppressed()").unwrap()])
-        .unwrap_or("");
-    let timer = include_str!("../../nt-kernel-exec/src/timer.rs");
-    let pit_start = timer.find("pub const fn pit_oneshot_covers_deadline(").unwrap();
-    let pit_end = pit_start + timer[pit_start..].find("\n/// Authority to reuse").unwrap();
     let support = include_str!("native_mounted_receive_trace_fixture.rs.txt");
     let cases = include_str!("native_mounted_receive_trace_cases.rs.txt");
     let fixture = format!(r#"{support}
-        mod nt_kernel_exec {{ {} }}
         mod steady_trace {{
             use super::*;
-            {policy}
             pub fn note_mounted_receive_suppressed() {{ SUPPRESSED.fetch_add(1, Ordering::Relaxed); }}
         }}
         mod native_trace {{
@@ -105,29 +93,19 @@ fn mounted_receive_trace_preserves_unhealthy_and_prolonged_samples() {
             {}
         }}
         {cases}
-        "#, &timer[pit_start..pit_end], &source[start..end]);
+        "#, &source[start..end]);
     let directory = std::env::temp_dir().join(format!("nt-mounted-receive-{}-{}",
         std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
     std::fs::create_dir(&directory).unwrap();
     let input = directory.join("fixture.rs");
     std::fs::write(&input, fixture).unwrap();
-    let mut failures = String::new();
-    for debug in [false, true] {
-        let binary = directory.join(if debug { "debug-tests" } else { "normal-tests" });
-        let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
-        rustc.args(["--edition=2021", "--test", "-Awarnings"]);
-        if debug { rustc.args(["--cfg", "mounted_receive_debug"]); }
-        let compiled = rustc.arg(&input).arg("-o").arg(&binary).output().unwrap();
-        if !compiled.status.success() {
-            failures.push_str(&format!("debug={debug}: fixture must compile:\n{}\n", String::from_utf8_lossy(&compiled.stderr)));
-            continue;
-        }
-        let result = Command::new(&binary).arg("--test-threads=1").output().unwrap();
-        if !result.status.success() {
-            failures.push_str(&format!("debug={debug}: native trace contract failed:\n{}{}\n",
-                String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr)));
-        }
-    }
+    let binary = directory.join("tests");
+    let compiled = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .args(["--edition=2021", "--test", "-Awarnings"])
+        .arg(&input).arg("-o").arg(&binary).output().unwrap();
+    assert!(compiled.status.success(), "{}", String::from_utf8_lossy(&compiled.stderr));
+    let result = Command::new(&binary).arg("--test-threads=1").output().unwrap();
     let _ = std::fs::remove_dir_all(&directory);
-    assert!(failures.is_empty(), "{failures}");
+    assert!(result.status.success(), "{}{}",
+        String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
 }

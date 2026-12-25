@@ -53052,22 +53052,10 @@ pub(crate) fn trace_queued_callback_drain_gate(add_device: bool) {
 /// # Safety
 /// The caller must own a root callback admission boundary and handle every `Suspended` or error
 /// result without replaying or retiring the callback's retained physical owner.
-#[track_caller]
 pub(crate) unsafe fn drain_hosted_queued_callbacks_at_root(
 ) -> Result<HostedWorkQueueDrainProgress, QueuedDrainRefusal> {
     let _observation = HostedIoPumpObservation::enter();
-    // An already unsettled callback holds every pass of the drain; trace only a new suspension.
-    let held = hosted_work_queue_owner::unsettled_queued_callback();
-    let progress = drain_hosted_work_queues_at_passive_level();
-    if !held && matches!(&progress, Ok(HostedWorkQueueDrainProgress::Suspended)) {
-        let origin = core::panic::Location::caller();
-        print_str(b"[queued-callback-origin] file=");
-        print_str(origin.file().as_bytes());
-        print_str(b" line=");
-        print_u64(origin.line() as u64);
-        print_str(b"\n");
-    }
-    progress
+    drain_hosted_work_queues_at_passive_level()
 }
 
 pub(crate) fn hosted_file_retry_deadline(now: u64) -> Option<u64> {

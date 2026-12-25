@@ -6447,7 +6447,6 @@ extern "win64" fn s_ke_wait_for_single_object(
 }
 
 static PROVIDER_WAIT_NEXT_ID: AtomicU64 = AtomicU64::new(1);
-static USERCRIT_HELD_WAIT_TRACES: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_WAIT_INVALID_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PROVIDER_WAIT_RESOLVE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PROCESS_INIT_EVENT_WAIT_TRACE_N: AtomicU64 = AtomicU64::new(0);
@@ -6744,67 +6743,6 @@ impl ProviderWaitAdmission {
     }
 }
 
-/// Diagnose a provider wait entered while this lane owns the pinned image's
-/// USER critical section. This is read-only and never grants wait or lock
-/// authority. The image-map check keeps the pinned RVA out of an absent map.
-unsafe fn trace_usercrit_held_wait(
-    wait_id: u64,
-    owner: nt_provider_wait::ProviderWaitOwner,
-    primitive: nt_provider_wait::ProviderWaitPrimitive,
-    bodies: &[u64],
-    admission: &ProviderWaitAdmission,
-    timeout_kind: nt_provider_wait::ProviderWaitTimeoutKind,
-    timeout_100ns: i64,
-) {
-    let image_owner = WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire);
-    let ethread = current_ethread();
-    if image_owner == 0 || ethread == 0 {
-        return;
-    }
-    const USER_CRIT_RVA: u64 = 0x23c120;
-    let lock = WIN32K_CODE_VA + USER_CRIT_RVA;
-    let current_owner = core::ptr::read_volatile((lock + 8) as *const u64);
-    let recursion = core::ptr::read_volatile((lock + 16) as *const u32);
-    if WIN32K_ROOT_IMAGE_MAP_OWNER.load(Ordering::Acquire) != image_owner
-        || current_owner != ethread || recursion == 0
-    {
-        return;
-    }
-    let ordinal = USERCRIT_HELD_WAIT_TRACES.fetch_add(1, Ordering::Relaxed);
-    if ordinal >= 2048 {
-        return;
-    }
-    print_str(b"[usercrit-held-wait] n/wait/dispatch/ethread/recursion/primitive/count/timeout-kind/timeout-100ns=");
-    for (index, value) in [
-        ordinal + 1,
-        wait_id,
-        owner.dispatch_id,
-        ethread,
-        u64::from(recursion),
-        primitive as u64,
-        admission.count as u64,
-        timeout_kind as u64,
-        timeout_100ns as u64,
-    ].into_iter().enumerate() {
-        if index != 0 { print_str(b"/"); }
-        print_u64(value);
-    }
-    for index in 0..admission.count {
-        let object = admission.objects[index];
-        print_str(b" object/body/type/id/gen=");
-        for value in [
-            bodies[index],
-            u64::from(object.object_type),
-            object.object_id,
-            object.object_generation,
-        ] {
-            print_str(b"/");
-            print_hex_u64(value);
-        }
-    }
-    print_str(b"\n");
-}
-
 unsafe fn provider_wait_backing_active(
     metadata: &mut ProviderMetadataGuard,
     body: u64,
@@ -7058,9 +6996,6 @@ unsafe fn provider_wait_rendezvous(
         print_str(b"[win32k-provider-wait-reject] resolve\n");
         return 0xC000_000Du32 as i32;
     };
-    trace_usercrit_held_wait(
-        wait_id, owner, primitive, bodies, &admission, timeout_kind, timeout_100ns,
-    );
     let page = provider_wait_page_for_current_lane();
     let mut request = nt_provider_wait::ProviderWaitRequest::empty();
     if let Err(error) = request
@@ -12690,21 +12625,6 @@ unsafe fn callback_request_context_for_request(
     }) {
         return None;
     }
-    if request.client_pi >= 12 && supplied_ethread != 0
-        && crate::steady_trace::admit(crate::steady_trace::Stream::Win32kInitPhase, &[
-            &(request.client_pi as u64).to_le_bytes(), &request.client_tid.to_le_bytes(),
-            &thread_ctx_w32thread(thread_index).to_le_bytes(),
-        ])
-    {
-        print_str(b"[win32k-init-phase] callback pi/tid/pti=");
-        print_u64(request.client_pi as u64);
-        print_str(b"/");
-        print_u64(request.client_tid);
-        print_str(b"/");
-        print_win32k_hex64(thread_ctx_w32thread(thread_index));
-        print_str(b"\n");
-    }
-
     Some(Win32kCallbackRequestContext {
         request_header: *request,
         pi: request.client_pi,
@@ -19747,20 +19667,6 @@ unsafe fn dispatch_ssn(
     }
     let call: unsafe extern "win64" fn(u64, *const u64, u64) -> u64 =
         core::mem::transmute(boundary as *const ());
-    let paint_trace = matches!(ssn, 0x1004 | 0x1012 | 0x1016 | 0x1018 | 0x1020 | 0x1023);
-    if paint_trace {
-        print_str(b"[win32k-paint-call] enter pi/tid/dispatch/ssn/a0/a1/a2/a3=");
-        print_u64(request_client_pi);
-        print_str(b"/");
-        print_u64(read_volatile((sh + SH_REQ_THREAD_ID) as *const u64));
-        print_str(b"/");
-        print_u64(dispatch_id);
-        for value in [ssn, a0, a1, a2, a3] {
-            print_str(b"/");
-            print_win32k_hex64(value);
-        }
-        print_str(b"\n");
-    }
     let ret = call(handler, args.as_ptr(), nargs);
     if ssn == SSN_NT_USER_SET_WINDOW_LONG_PTR
         && nt_kernel_exec::service_arg::ulong(a1) < 64
@@ -19789,39 +19695,6 @@ unsafe fn dispatch_ssn(
         print_str(b"\n");
         if ret != 0 && active == target && wnd != 0 && style & 0x1000_0000 == 0 {
             print_str(b"  FAIL exec_switch_desktop_visible\n");
-        }
-    }
-    if paint_trace {
-        print_str(b"[win32k-paint-call] return dispatch/ssn/ret=");
-        print_u64(dispatch_id);
-        print_str(b"/");
-        print_win32k_hex64(ssn);
-        print_str(b"/");
-        print_win32k_hex64(ret);
-        print_str(b"\n");
-    }
-    if matches!(ssn, 0x1004 | 0x1023) {
-        let wnd = resolve_window_handle(a0);
-        if wnd != 0 {
-            let parent = read_volatile((wnd + 0x58) as *const u64);
-            print_str(b"[win32k-paint-wnd] pi/hwnd/wnd/style/rc-window/rc-client/hrgn/parent/style=");
-            for value in [
-                request_client_pi,
-                a0,
-                wnd,
-                read_volatile((wnd + 0x34) as *const u32) as u64,
-                read_volatile((wnd + 0x70) as *const u64),
-                read_volatile((wnd + 0x78) as *const u64),
-                read_volatile((wnd + 0x80) as *const u64),
-                read_volatile((wnd + 0x88) as *const u64),
-                read_volatile((wnd + 0xa0) as *const u64),
-                parent,
-                if parent != 0 { read_volatile((parent + 0x34) as *const u32) as u64 } else { 0 },
-            ] {
-                print_str(b"/");
-                print_win32k_hex64(value);
-            }
-            print_str(b"\n");
         }
     }
     observe_gdi_handle_return(ssn, ret);
