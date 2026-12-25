@@ -128,7 +128,7 @@ RtlGetExtendedContextLength2	stdcall	long,ptr,int64	-	-	U1-context	ntdll	wine-sp
 RtlGetExtendedFeaturesMask	stdcall	ptr	ret64	-	U1-context	ntdll	wine-spec	ptr	u64	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
 RtlGetFullPathName_UEx	stdcall	wstr,long,ptr,ptr,ptr	-	-	U6-path	ntdll	wine-spec	wstr,long,ptr,ptr,ptr	u32	exported-untested	source:crates/nt-ntdll-dll/src/rtl_search_path.rs
 RtlGetLocaleFileMappingAddress	stdcall	ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/locale_exports.rs
-RtlGetProcessPreferredUILanguages	stdcall	long,ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/locale_exports.rs
+RtlGetProcessPreferredUILanguages	stdcall	long,ptr,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/ui_languages.rs::a_short_buffer_is_told_the_size_and_left_alone
 RtlGetSearchPath	stdcall	ptr	-	-	U6-path	ntdll	wine-spec	ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/search_path.rs::search_path_orders_image_current_system_then_path;test:crates/nt-ntdll/src/rtl/search_path.rs::search_path_mode_validates_flags_and_honours_permanence
 RtlGetSystemTimePrecise	stdcall	-	ret64	-	U10-misc	ntdll	wine-spec	-	u64	exported-untested	source:crates/nt-ntdll-dll/src/system_time_precise.rs
 RtlGrowFunctionTable	stdcall	ptr,long	arch=!i386	-	U1-context	ntdll	wine-spec	ptr,long	void	implemented	test:crates/nt-ntdll/src/rtl/dynamic_function_table.rs::growable_table_publishes_only_current_rows_and_deletes_by_handle
@@ -174,13 +174,13 @@ RtlRemoteCall	stub	-	-	-	U10-misc	ntdll	nt5-source	long,long,ptr,long,ptr,long,l
 RtlResetNtUserPfn	stdcall	-	-	-	U10-misc	ntdll	wine-spec	-	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/user_pfn.rs
 RtlRetrieveNtUserPfn	stdcall	ptr,ptr,ptr	-	-	U10-misc	ntdll	wine-spec	ptr,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/user_pfn.rs
 RtlSetExtendedFeaturesMask	stdcall	ptr,int64	-	-	U1-context	ntdll	wine-spec	ptr,int64	void	exported-untested	source:crates/nt-ntdll-dll/src/extended_context.rs
-RtlSetProcessPreferredUILanguages	stdcall	long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/locale_exports.rs
+RtlSetProcessPreferredUILanguages	stdcall	long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/ui_languages.rs::unknown_and_repeated_languages_do_not_count
 RtlSetProperties	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,long,ptr,ptr,ptr,ptr	ntstatus	planned	-
 RtlSetPropertyClassId	stub	-	-	-	U4-property	ntdll	unknown	unresolved	unresolved	blocked-abi	-
 RtlSetPropertyNames	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr	ntstatus	planned	-
 RtlSetPropertySetClassId	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,ptr	ntstatus	planned	-
 RtlSetSearchPathMode	stdcall	long	-	-	U6-path	ntdll	wine-spec	long	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/search_path.rs::search_path_mode_validates_flags_and_honours_permanence
-RtlSetThreadPreferredUILanguages	stdcall	long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr	ntstatus	exported-unsupported	stub-body:thread UI languages not implemented; STATUS_NOT_IMPLEMENTED
+RtlSetThreadPreferredUILanguages	stdcall	long,ptr,ptr	-	-	U5-nls	ntdll	wine-spec	long,ptr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/ui_languages.rs::a_filter_comes_alone_and_keeps_the_languages
 RtlUsageHeap	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr,long,ptr	ntstatus	planned	-
 RtlUserThreadStart	stdcall	ptr,ptr	norelay	-	U1-context	ntdll	wine-spec	ptr,ptr	noreturn	exported-untested	source:crates/nt-ntdll-dll/src/user_thread_start.rs
 RtlVirtualUnwind2	stdcall	long,long,long,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,long	arch=!i386	-	U1-context	ntdll	wine-spec	long,long,long,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,ptr,long	ntstatus	implemented	test:crates/nt-unwind/src/lib.rs::unwind_push_machframe_terminates_without_retaddr_pop

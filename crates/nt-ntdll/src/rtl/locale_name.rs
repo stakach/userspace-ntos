@@ -96,7 +96,7 @@ pub(crate) mod tests {
     /// The parts of a `locale.nls` the reader uses.
     pub(crate) fn table() -> LocaleTable<'static> {
         const TABLE: usize = 0x20;
-        const SIZE: usize = 0xbc;
+        const SIZE: usize = 0x118;
         let count = LOCALES.len();
         let (locales, lcids) = (0x48, 0x48 + count * SIZE);
         let (names, strings) = (lcids + 8 * count, lcids + 16 * count);
@@ -139,7 +139,9 @@ pub(crate) mod tests {
                 data + 0x18,
                 usize::from(lcid > 0x3ff || lcid == 0x7f),
             );
+            word(&mut file, data + 0x6e, 1252);
             ulong(&mut file, data + 0xb8, parent_at);
+            ulong(&mut file, data + 0x114, name_at);
             word(&mut file, names + 8 * index, name_at as usize);
             word(&mut file, names + 8 * index + 2, index);
             ulong(&mut file, names + 8 * index + 4, lcid);

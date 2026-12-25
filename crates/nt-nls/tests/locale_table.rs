@@ -31,7 +31,7 @@ const NAMES: [(&str, u16, u32); 7] = [
     ("zh-TW", 5, 0x404),
 ];
 
-const LOCALE_SIZE: usize = 0xbc;
+const LOCALE_SIZE: usize = 0x118;
 
 fn file() -> Vec<u8> {
     let mut strings: Vec<u16> = Vec::new();

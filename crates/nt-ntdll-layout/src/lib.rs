@@ -441,7 +441,9 @@ pub struct Teb {
     pub active_frame: u64,
     /// `FlsData` (offset 0x17C8).
     pub fls_data: u64,
-    _rsvd_17d0: [u8; 0x17EE - 0x17D0],
+    /// `PreferredLanguages` (offset 0x17D0).
+    pub preferred_languages: u64,
+    _rsvd_17d8: [u8; 0x17EE - 0x17D8],
     /// `SameTebFlags` (offset 0x17EE); bit 3 is `DbgSkipThreadAttach`.
     pub same_teb_flags: u16,
 }
@@ -523,6 +525,7 @@ const _: () = assert!(offset_of!(Teb, is_impersonating) == 0x179C);
 const _: () = assert!(offset_of!(Teb, current_transaction_handle) == 0x17B8); // C_ASSERT(...) == 0x17B8
 const _: () = assert!(offset_of!(Teb, active_frame) == 0x17C0); // C_ASSERT(... ActiveFrame) == 0x17C0
 const _: () = assert!(offset_of!(Teb, fls_data) == 0x17C8);
+const _: () = assert!(offset_of!(Teb, preferred_languages) == 0x17D0); // Wine winternl.h: fb8/17d0
 const _: () = assert!(offset_of!(Teb, same_teb_flags) == 0x17EE); // C_ASSERT(...) == 0x17EE
 
 pub const TEB_IMPERSONATION_LOCALE_OFFSET: u64 = offset_of!(Teb, impersonation_locale) as u64;

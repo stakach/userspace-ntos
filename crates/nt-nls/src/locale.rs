@@ -17,7 +17,9 @@ const INDEX_ENTRY_SIZE: usize = 8;
 const DATA_NAME: usize = 0x00;
 const DATA_LANGUAGE: usize = 0x08;
 const DATA_NOT_NEUTRAL: usize = 0x18;
+const DATA_ANSI_CODE_PAGE: usize = 0x6e;
 const DATA_PARENT: usize = 0xb8;
+const DATA_CONSOLE_FALLBACK: usize = 0x114;
 
 /// The bits of an indexed LCID that are the LCID. The rest mark an alternate name.
 const LCID_MASK: u32 = 0x000f_ffff;
@@ -73,7 +75,22 @@ impl<'a> Locale<'a> {
 
     /// `LOCALE_SPARENT`, resolved: `en` for `en-US`.
     pub fn parent(self) -> Option<Locale<'a>> {
-        let name = self.table.string(self.ulong(DATA_PARENT)?)?;
+        self.named(DATA_PARENT)
+    }
+
+    /// `LOCALE_SCONSOLEFALLBACKNAME`, resolved: the locale a console shows instead.
+    pub fn console_fallback(self) -> Option<Locale<'a>> {
+        self.named(DATA_CONSOLE_FALLBACK)
+    }
+
+    /// `LOCALE_IDEFAULTANSICODEPAGE`.
+    pub fn ansi_code_page(self) -> Option<u16> {
+        self.table.word(self.offset(DATA_ANSI_CODE_PAGE))
+    }
+
+    /// The locale whose name `field` points to.
+    fn named(self, field: usize) -> Option<Locale<'a>> {
+        let name = self.table.string(self.ulong(field)?)?;
         if name.is_empty() {
             return None;
         }
@@ -134,7 +151,7 @@ impl<'a> LocaleTable<'a> {
                 .checked_add(count * size)
                 .is_some_and(|end| end <= table.len())
         };
-        (this.locale_size >= DATA_PARENT + 4
+        (this.locale_size >= DATA_CONSOLE_FALLBACK + 4
             && fits(
                 this.locales,
                 usize::from(this.locale_count),

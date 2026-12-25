@@ -221,7 +221,7 @@ static mut NLS_OEM_DEFAULT_CHAR: u8 = b'?';
 static mut NLS_UNICODE_DEFAULT_CHAR: u16 = b'?' as u16;
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn current_teb() -> u64 {
+pub(crate) unsafe fn current_teb() -> u64 {
     let teb: u64;
     // SAFETY: target TEB self-pointer lives at GS:[0x30].
     unsafe {
@@ -9479,6 +9479,7 @@ pub unsafe extern "system" fn ldr_shutdown_thread() -> NtStatus {
             crate::process_heap_free(expansion_slots);
         }
         shutdown_thread_fls(teb_address);
+        crate::ui_language_exports::free_thread_languages(teb_address);
         let fiber = {
             let teb = &mut *(teb_address as *mut Teb);
             if teb.has_fiber_data == 0 {
@@ -22075,109 +22076,6 @@ pub unsafe extern "system" fn rtl_get_product_info(
     }
 }
 
-unsafe fn rtl_copy_preferred_ui_languages(
-    kind: rtl::locale::PreferredUiLanguageKind,
-    flags: u32,
-    count: *mut u32,
-    buffer: *mut u16,
-    size: *mut u32,
-) -> NtStatus {
-    if count.is_null() || size.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    // SAFETY: `size` is a required in/out pointer per the ABI contract.
-    let capacity = unsafe { *size };
-    let query = rtl::locale::query_preferred_ui_languages(kind, flags, !buffer.is_null(), capacity);
-
-    // SAFETY: required writable pointers were validated above.
-    unsafe {
-        *count = query.count;
-        *size = query.required;
-    }
-
-    if query.status == STATUS_SUCCESS && !query.units.is_empty() {
-        // SAFETY: query_preferred_ui_languages only returns payload when the supplied capacity is
-        // large enough for the whole multi-string.
-        unsafe {
-            core::ptr::copy_nonoverlapping(query.units.as_ptr(), buffer, query.units.len());
-        }
-    }
-
-    query.status
-}
-
-/// `RtlGetSystemPreferredUILanguages(ULONG Flags, ULONG Reserved, PULONG Count, PWSTR Buffer,
-/// PULONG Size) -> NTSTATUS` — return the system UI language list. Until registry-backed MUI
-/// policy exists, the real process default is the built-in en-US / 0409 list.
-///
-/// # Safety
-/// `count` and `size` must be writable. `buffer`, when non-null, must hold `*size` WCHARs.
-#[export_name = "RtlGetSystemPreferredUILanguages"]
-pub unsafe extern "system" fn rtl_get_system_preferred_ui_languages(
-    flags: u32,
-    _reserved: u32,
-    count: *mut u32,
-    buffer: *mut u16,
-    size: *mut u32,
-) -> NtStatus {
-    unsafe {
-        rtl_copy_preferred_ui_languages(
-            rtl::locale::PreferredUiLanguageKind::System,
-            flags,
-            count,
-            buffer,
-            size,
-        )
-    }
-}
-
-/// `RtlGetThreadPreferredUILanguages(ULONG Flags, PULONG Count, PWSTR Buffer, PULONG Size)`.
-///
-/// # Safety
-/// `count` and `size` must be writable. `buffer`, when non-null, must hold `*size` WCHARs.
-#[export_name = "RtlGetThreadPreferredUILanguages"]
-pub unsafe extern "system" fn rtl_get_thread_preferred_ui_languages(
-    flags: u32,
-    count: *mut u32,
-    buffer: *mut u16,
-    size: *mut u32,
-) -> NtStatus {
-    unsafe {
-        rtl_copy_preferred_ui_languages(
-            rtl::locale::PreferredUiLanguageKind::Thread,
-            flags,
-            count,
-            buffer,
-            size,
-        )
-    }
-}
-
-/// `RtlGetUserPreferredUILanguages(ULONG Flags, ULONG Reserved, PULONG Count, PWSTR Buffer,
-/// PULONG Size)`.
-///
-/// # Safety
-/// `count` and `size` must be writable. `buffer`, when non-null, must hold `*size` WCHARs.
-#[export_name = "RtlGetUserPreferredUILanguages"]
-pub unsafe extern "system" fn rtl_get_user_preferred_ui_languages(
-    flags: u32,
-    _reserved: u32,
-    count: *mut u32,
-    buffer: *mut u16,
-    size: *mut u32,
-) -> NtStatus {
-    unsafe {
-        rtl_copy_preferred_ui_languages(
-            rtl::locale::PreferredUiLanguageKind::User,
-            flags,
-            count,
-            buffer,
-            size,
-        )
-    }
-}
-
 /// `RtlConvertLCIDToString(LCID Lcid, ULONG Base, ULONG Padding, PWSTR Result, ULONG Size)
 /// -> NTSTATUS`.
 ///
@@ -30199,9 +30097,6 @@ pub unsafe extern "C" fn export_anchor() {
         rtl_get_version as *const () as usize,
         rtl_get_nt_version_numbers as *const () as usize,
         rtl_get_product_info as *const () as usize,
-        rtl_get_system_preferred_ui_languages as *const () as usize,
-        rtl_get_thread_preferred_ui_languages as *const () as usize,
-        rtl_get_user_preferred_ui_languages as *const () as usize,
         rtl_convert_lcid_to_string as *const () as usize,
         rtl_verify_version_info as *const () as usize,
         rtl_get_current_processor_number as *const () as usize,

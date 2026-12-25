@@ -141,6 +141,9 @@ pub mod locale_exports;
 /// Locale names and LCIDs.
 pub mod locale_name_exports;
 
+/// Preferred UI languages.
+pub mod ui_language_exports;
+
 /// UTF-16 normalization and IDN ABI entries used by the released kernelbase.
 pub mod unicode_normalization;
 
@@ -1449,6 +1452,9 @@ static KEEP_PERFORMANCE_EXPORTS: unsafe extern "C" fn() = performance::PERFORMAN
 
 #[used]
 static KEEP_SRW_LOCK_EXPORTS: unsafe extern "C" fn() = srw_lock::srw_lock_export_anchor;
+#[used]
+static KEEP_UI_LANGUAGE_EXPORTS: unsafe extern "C" fn() =
+    ui_language_exports::ui_language_export_anchor;
 #[used]
 static KEEP_LOCALE_NAME_EXPORTS: unsafe extern "C" fn() = locale_name_exports::locale_name_export_anchor;
 #[used]
