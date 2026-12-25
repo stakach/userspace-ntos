@@ -93,7 +93,9 @@ mod provider_user_object_broker;
 mod canonical_directory_port;
 mod native_directory_open_work;
 mod native_file_target_open_work;
+mod answer_retry_gate;
 mod native_directory_effect_work;
+mod object_answer_wake;
 mod provider_section_broker;
 mod gdi_routed_image_work;
 mod hosted_kernel_win32k_source_armed;
@@ -15398,6 +15400,7 @@ impl RingChannel<'_> {
                     }
                     self.completion_inbox.park_active_owned(request_id, terminal)
                         .unwrap_or_else(|_| panic!("SURT owned terminal could not be parked"));
+                    object_answer_wake::note_answered();
                     return true;
                 }
                 Ok(None) => match self.cq.prepare_wait() {
@@ -15574,6 +15577,15 @@ impl RingChannel<'_> {
                 print_str(b"[surt-client] completion notification woke client wait\n");
             }
         }
+    }
+}
+
+/// Take the object service's answer to a retained request, if one is outstanding. The service
+/// answers from its own tables and never calls back, so this waits no longer than any borrowed
+/// call does. The request's owner still consumes the answer by its exact identity.
+unsafe fn settle_owned_object_request() {
+    if let Some(client) = OBJECT_CLIENT_PTR.as_mut() {
+        let _ = client.backend_mut().0.park_owned_terminal_before_raw();
     }
 }
 

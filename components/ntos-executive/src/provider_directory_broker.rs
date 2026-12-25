@@ -23,6 +23,7 @@ use nt_user_host::canonical_directory_backing::{BackingError, Publication};
 use crate::exec_handler::directory_object::{
     CanonicalPublicationReceipt, DirectoryPublishProgress, ReservedProviderDirectoryObject,
 };
+use crate::answer_retry_gate::RetryGate;
 use crate::ExecNtHandler;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 
@@ -38,7 +39,7 @@ const MAX_DEFINITE_CLOSE_RETRIES: u8 = 8;
 /// settled; effect: start, canonical, ready, entered, settled).
 const PHASES_PER_ROW: usize = 8;
 static REDRIVE_ACTIVE: AtomicBool = AtomicBool::new(false);
-static NEXT_RETRY: AtomicU64 = AtomicU64::new(0);
+static RETRY: RetryGate = RetryGate::new();
 static NEXT_SCAN: AtomicU64 = AtomicU64::new(0);
 static EFFECT_NEXT_SCAN: AtomicU64 = AtomicU64::new(0);
 // Diagnostic snapshot only. Timer and nested callbacks can reenter while BROKER is mutably
@@ -228,7 +229,7 @@ impl Broker {
             status: 0,
         });
         self.pending[index].phase = PendingPhase::Publishing;
-        NEXT_RETRY.store(crate::monotonic_time_100ns(), Ordering::Release);
+        RETRY.wake(crate::monotonic_time_100ns());
         SubmitResult::Deferred
     }
 
@@ -312,7 +313,7 @@ impl Broker {
                 Err(_) => work.phase = EffectPhase::Indeterminate,
             }
         }
-        NEXT_RETRY.store(crate::monotonic_time_100ns(), Ordering::Release);
+        RETRY.wake(crate::monotonic_time_100ns());
         SubmitResult::Deferred
     }
 
@@ -1117,6 +1118,11 @@ unsafe fn redrive_effect_one(
     false
 }
 
+/// An Object Manager request was answered; its owner need not wait for the retry.
+pub(crate) fn object_answered(now: u64) {
+    RETRY.wake(now);
+}
+
 pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
     // An empty broker has no row for either pass to advance and no retry deadline to
     // compare, so the clock is not read.
@@ -1125,7 +1131,7 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
         broker.pending.is_empty() && broker.effects.is_empty()
     };
     if handler.is_null() || empty
-        || crate::monotonic_time_100ns() < NEXT_RETRY.load(Ordering::Acquire)
+        || !RETRY.due(crate::monotonic_time_100ns())
     {
         return false;
     }
@@ -1149,7 +1155,7 @@ pub(crate) unsafe fn redrive_nested_ready_outcome(
     TOKEN_TWO_PROBE_ACTIVE.store(false, Ordering::Relaxed);
     trace_redrive_entry(b"nested");
     // A row that becomes ready in this pass (a publication reaching its Reply) acts now. A
-    // later pass is time-gated by NEXT_RETRY, and a parked AddDevice turn whose provider waits
+    // later pass is time-gated by RETRY, and a parked AddDevice turn whose provider waits
     // on this Reply sees no ready child meanwhile (boot 44975664572). Every row has finitely
     // many forward phases, so the bound is reached only if rows keep progressing; then the
     // rows stay due now for the next nested child step.
@@ -1168,7 +1174,7 @@ pub(crate) unsafe fn redrive_nested_ready_outcome(
             | redrive_effect_one(&mut *handler, &mut polled_pending));
     trace_redrive_entry(b"nested-return");
     let delay = if pass == nt_hosted_runtime::RedrivePass::Exhausted { 0 } else { RETRY_DELAY_100NS };
-    NEXT_RETRY.store(crate::monotonic_time_100ns().saturating_add(delay), Ordering::Release);
+    RETRY.after_pass(crate::monotonic_time_100ns(), false, delay);
     let (after, publications_after) = {
         let broker = &*core::ptr::addr_of!(BROKER);
         (effect_snapshot(broker), publication_snapshot(&*handler, broker))
@@ -1318,7 +1324,7 @@ pub(crate) fn next_deadline() -> Option<u64> {
     (unsafe { (&*core::ptr::addr_of!(BROKER)).pending.iter().any(publish_retryable)
         || (&*core::ptr::addr_of!(BROKER)).effects.iter().any(|effect|
             effect.phase != EffectPhase::Indeterminate) })
-        .then(|| NEXT_RETRY.load(Ordering::Acquire))
+        .then(|| RETRY.deadline())
 }
 
 /// Includes quarantined owners that have no retry timer. A dormant timer is not proof that

@@ -77,6 +77,19 @@ unsafe impl GlobalAlloc for CountAllocator {
 }
 mod nt_pnp_manager { #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct StartDeviceRequestIdentity(pub u64); }
 mod driver_launch { pub struct PendingDriverOperation(pub u64); }
+mod nt_component_suspension {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)] pub struct RootReplyIdentity(pub u64);
+}
+/// The root's selected Reply, and whether it is free for the next receive.
+mod root_reply_park {
+    use std::cell::Cell;
+    use super::nt_component_suspension::RootReplyIdentity;
+    thread_local! { pub static CURRENT: Cell<(u64,bool)> = const { Cell::new((0,false)) }; }
+    pub unsafe fn current_receive_authority(retained:RootReplyIdentity)->Option<u64> {
+        let (current,free)=CURRENT.with(Cell::get);
+        (free && current!=retained.0).then_some(current)
+    }
+}
 struct DriverServiceLaunchSpec(u64);
 struct OwnedHostedPnpStartBatch { tag:u64, body:[u8;28_896] }
 impl OwnedHostedPnpStartBatch {
@@ -89,12 +102,13 @@ struct PendingDriverStart {
 }
 enum PendingDriverStartOwner { User { request: Option<Request>, reply: Option<PendingStartSyscallReply> } }
 struct PendingStartSyscallReply {
-    slot:usize, token:u64, receive_detached:bool, send_attempted:bool,
+    slot:usize, token:u64, reply_identity:nt_component_suspension::RootReplyIdentity, receive_detached:bool, send_attempted:bool,
     send_succeeded:bool, abandoned:bool, delivery_retired:bool, selector_ready:bool,
     retire_ready:bool, send_ready:bool,
 }
 impl PendingStartSyscallReply {
-    fn new(slot:usize,token:u64)->Self { Self {slot,token,receive_detached:true,send_attempted:false,
+    fn new(slot:usize,token:u64)->Self { Self {slot,token,
+        reply_identity:nt_component_suspension::RootReplyIdentity(token),receive_detached:true,send_attempted:false,
         send_succeeded:false,abandoned:false,delivery_retired:false,selector_ready:true,retire_ready:true,send_ready:true} }
     unsafe fn publish_selector(&mut self)->bool {
         if self.selector_ready { self.receive_detached=true; true } else { false }
@@ -304,5 +318,51 @@ fn transfer_fallback_preserves_owner_until_exact_reserved_cell_is_available() {
     assert!(h.pending_driver_start_transfer.is_none());
     assert_eq!(address(&h.pending_start_driver_loads[0]),addr);
     assert!(matches!(row(&h,0),PendingStartDriverLoad::Loading {reply,..} if reply.token==111 && reply.receive_detached));
+}
+/// Publish a START as the syscall tail does. The caller's Reply is still the root's selection.
+fn publish_existing(h:&mut ExecNtHandler,identity:u64)->StartPublishedOwner {
+    root_reply_park::CURRENT.with(|current|current.set((identity,false)));
+    unsafe { pending_driver_start_transfer(h,PendingDriverStartTransfer::ExistingSlot {slot:0}) }
+}
+/// The redrive before admission rotated the selector to a free Reply.
+fn select_free_reply() { root_reply_park::CURRENT.with(|current|current.set((900,true))); }
+
+#[test]
+fn a_batch_that_moved_to_the_start_table_does_not_stop_the_root() {
+    let mut h=ExecNtHandler::new();
+    let reservation=h.pending_driver_starts.reserve().unwrap();
+    h.cell(PendingStartDriverLoad::Unpublished(Some(pending(reservation,121))));
+    let published=publish_existing(&mut h,121);
+    assert_eq!(h.redrive(),1);
+    assert!(matches!(h.pending_start_driver_loads[0],StartDriverLoadSlot::Reserved(_)));
+    assert!(!unsafe { published.admit_receive(&mut h) },"the caller's own Reply is still selected");
+    select_free_reply();
+    assert!(unsafe { published.admit_receive(&mut h) });
+}
+#[test]
+fn a_start_that_settled_before_admission_does_not_stop_the_root() {
+    let mut h=ExecNtHandler::new();
+    h.record_ok=true;
+    h.cell(PendingStartDriverLoad::Terminal {status:0x55,request:Some(Request(17)),
+        reply:PendingStartSyscallReply::new(0,122)});
+    let published=publish_existing(&mut h,122);
+    assert_eq!(h.redrive(),1);
+    assert_eq!(h.sends.get(),1);
+    assert!(matches!(h.pending_start_driver_loads[0],StartDriverLoadSlot::Vacant));
+    select_free_reply();
+    assert!(unsafe { published.admit_receive(&mut h) });
+    assert_eq!(h.sends.get(),1);
+}
+#[test]
+fn admission_never_publishes_the_selector_of_another_start() {
+    let mut h=ExecNtHandler::new();
+    h.cell(PendingStartDriverLoad::Terminal {status:0x55,request:None,
+        reply:PendingStartSyscallReply::new(0,123)});
+    let published=publish_existing(&mut h,123);
+    h.pending_start_driver_loads.clear();
+    let mut other=PendingStartSyscallReply::new(0,124); other.receive_detached=false;
+    h.cell(PendingStartDriverLoad::Terminal {status:0x55,request:None,reply:other});
+    assert!(!unsafe { published.admit_receive(&mut h) });
+    assert!(matches!(row(&h,0),PendingStartDriverLoad::Terminal {reply,..} if !reply.receive_detached));
 }
 "#;

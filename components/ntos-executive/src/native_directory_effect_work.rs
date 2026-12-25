@@ -6,6 +6,7 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_process::native_handle::{NativeDirectoryCloseReservation, NativeThreadProcessReference};
 use nt_user_host::canonical_directory_backing::{BackingError, Publication};
 
+use crate::answer_retry_gate::RetryGate;
 use crate::*;
 
 const RETRY_100NS: u64 = 1_000_000;
@@ -38,8 +39,8 @@ impl DetachedClose {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
-static DETACHED_RETRY: AtomicU64 = AtomicU64::new(0);
-static EFFECT_RETRY: AtomicU64 = AtomicU64::new(0);
+static DETACHED_RETRY: RetryGate = RetryGate::new();
+static EFFECT_RETRY: RetryGate = RetryGate::new();
 static HAS_DETACHED: AtomicBool = AtomicBool::new(false);
 static DETACHED_SCAN: AtomicU64 = AtomicU64::new(0);
 static EFFECT_SCAN: AtomicU64 = AtomicU64::new(0);
@@ -92,8 +93,14 @@ pub(crate) fn note_close_failure(stage: &[u8], tid: u64, identity: u64, status: 
 
 pub(crate) fn wake_now() {
     HAS_DETACHED.store(true, Ordering::Release);
-    DETACHED_RETRY.store(monotonic_time_100ns(), Ordering::Release);
+    DETACHED_RETRY.wake(monotonic_time_100ns());
     unsafe { crate::service_sec_image::rearm_registered_active_delay_timer() };
+}
+
+/// An Object Manager request was answered; its owner need not wait for the retry.
+pub(crate) fn object_answered(now: u64) {
+    DETACHED_RETRY.wake(now);
+    EFFECT_RETRY.wake(now);
 }
 
 pub(crate) fn wake_due(now: u64) -> u64 {
@@ -102,11 +109,11 @@ pub(crate) fn wake_due(now: u64) -> u64 {
 
 pub(crate) fn next_deadline() -> Option<u64> {
     let detached = HAS_DETACHED.load(Ordering::Acquire)
-        .then(|| DETACHED_RETRY.load(Ordering::Acquire));
+        .then(|| DETACHED_RETRY.deadline());
     let effect = unsafe {
         (&*core::ptr::addr_of!(EFFECTS)).iter()
             .any(|work| work.phase != EffectPhase::Quarantined)
-    }.then(|| EFFECT_RETRY.load(Ordering::Acquire));
+    }.then(|| EFFECT_RETRY.deadline());
     detached.into_iter().chain(effect).min()
 }
 
@@ -115,7 +122,7 @@ pub(crate) fn has_outstanding(handler: &ExecNtHandler) -> bool {
         || unsafe { !(&*core::ptr::addr_of!(EFFECTS)).is_empty() }
 }
 
-fn schedule_detached(handler: &mut ExecNtHandler) {
+fn schedule_detached(handler: &mut ExecNtHandler, moved: bool) {
     let mut any = false;
     let mut fast = false;
     for index in 0..handler.directory_cleanup.detached_len() {
@@ -127,12 +134,12 @@ fn schedule_detached(handler: &mut ExecNtHandler) {
     }
     HAS_DETACHED.store(any, Ordering::Release);
     if any {
-        DETACHED_RETRY.store(monotonic_time_100ns().saturating_add(
-            if fast { RETRY_100NS } else { ACK_RETRY_100NS }), Ordering::Release);
+        DETACHED_RETRY.after_pass(monotonic_time_100ns(), moved,
+            if fast { RETRY_100NS } else { ACK_RETRY_100NS });
     }
 }
 
-fn schedule_effects(queue: &[PendingNativeDirectoryEffect]) {
+fn schedule_effects(queue: &[PendingNativeDirectoryEffect], moved: bool) {
     let mut any = false;
     let mut fast = false;
     for work in queue {
@@ -141,8 +148,8 @@ fn schedule_effects(queue: &[PendingNativeDirectoryEffect]) {
         fast |= work.phase != EffectPhase::ReplyIndeterminate;
     }
     if any {
-        EFFECT_RETRY.store(monotonic_time_100ns().saturating_add(
-            if fast { RETRY_100NS } else { ACK_RETRY_100NS }), Ordering::Release);
+        EFFECT_RETRY.after_pass(monotonic_time_100ns(), moved,
+            if fast { RETRY_100NS } else { ACK_RETRY_100NS });
     }
 }
 
@@ -211,7 +218,7 @@ pub(crate) unsafe fn redrive_detached(handler: &mut ExecNtHandler) -> bool {
         ACTIVE.store(false, Ordering::Release);
         return false;
     };
-    if monotonic_time_100ns() < DETACHED_RETRY.load(Ordering::Acquire) {
+    if !DETACHED_RETRY.due(monotonic_time_100ns()) {
         ACTIVE.store(false, Ordering::Release);
         return false;
     }
@@ -252,7 +259,7 @@ pub(crate) unsafe fn redrive_detached(handler: &mut ExecNtHandler) -> bool {
             handler.directory_cleanup.retire(index);
             HAS_DETACHED.store(handler.directory_cleanup.detached_len() != 0, Ordering::Release);
         }
-        schedule_detached(handler);
+        schedule_detached(handler, reply_complete);
         ACTIVE.store(false, Ordering::Release);
         return reply_complete;
     }
@@ -290,7 +297,7 @@ pub(crate) unsafe fn redrive_detached(handler: &mut ExecNtHandler) -> bool {
             false
         }
     };
-    schedule_detached(handler);
+    schedule_detached(handler, progressed);
     ACTIVE.store(false, Ordering::Release);
     progressed
 }
@@ -316,7 +323,7 @@ pub(crate) unsafe fn park(handler: &mut ExecNtHandler,
     park.commit();
     let work = queue.last().unwrap();
     thread_wait_state_park_badge_waiting(handler, work.badge);
-    EFFECT_RETRY.store(monotonic_time_100ns(), Ordering::Release);
+    EFFECT_RETRY.wake(monotonic_time_100ns());
     crate::service_sec_image::rearm_registered_active_delay_timer();
     Ok(())
 }
@@ -456,14 +463,14 @@ pub(crate) unsafe fn redrive_effects(handler: &mut ExecNtHandler) -> bool {
         ACTIVE.store(false, Ordering::Release);
         return false;
     };
-    if monotonic_time_100ns() < EFFECT_RETRY.load(Ordering::Acquire) {
+    if !EFFECT_RETRY.due(monotonic_time_100ns()) {
         ACTIVE.store(false, Ordering::Release);
         return false;
     }
     EFFECT_SCAN.fetch_add(1, Ordering::Relaxed);
     let advanced = step_effect(handler, &mut queue[index]);
     if queue[index].phase == EffectPhase::Done { queue.swap_remove(index); }
-    schedule_effects(queue);
+    schedule_effects(queue, advanced);
     ACTIVE.store(false, Ordering::Release);
     advanced
 }
