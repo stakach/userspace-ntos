@@ -32,6 +32,7 @@ fn extended_services_route_at_the_numbers_ntdll_issues() {
         (NativeService::NtQuerySystemEnvironmentValue, 0x476, 4),
         (NativeService::NtSetSystemEnvironmentValue, 0x49f, 2),
         (NativeService::NtSetLdtEntries, 0x49c, 4),
+        (NativeService::NtCreateLowBoxToken, 0x302, 9),
         (NativeService::NtSetEventBoostPriority, 0x491, 1),
         (NativeService::NtSetIntervalProfile, 0x49a, 2),
         (NativeService::NtAreMappedFilesTheSame, 0x41d, 2),

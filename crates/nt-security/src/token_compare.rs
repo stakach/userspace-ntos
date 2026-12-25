@@ -3,7 +3,7 @@
 use crate::{AccessToken, TokenPrivilege};
 
 impl AccessToken {
-    /// The same user, groups, restricting SIDs and privileges, with the same attributes, in any
+    /// The same user, groups, restricting SIDs, privileges and package, with the same attributes, in any
     /// order. Identity, type and default objects do not count.
     pub fn grants_same_access(&self, other: &Self) -> bool {
         self.user == other.user
@@ -11,6 +11,11 @@ impl AccessToken {
             && same_entries(&self.groups, &other.groups, PartialEq::eq)
             && same_entries(&self.restricted_sids, &other.restricted_sids, PartialEq::eq)
             && same_entries(&self.privileges, &other.privileges, same_privilege)
+            && match (&self.low_box, &other.low_box) {
+                (Some(first), Some(second)) => first.grants_same_access(second),
+                (None, None) => true,
+                _ => false,
+            }
     }
 }
 

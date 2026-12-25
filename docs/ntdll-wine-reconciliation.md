@@ -75,13 +75,13 @@ mechanism, and alias land atomically. No unsupported service is exported with a 
 failure body.
 
 Current frontier (2026-12-25): 349 of the 372 baseline names are exported and 23 remain absent. The
-ledger records 179 implemented, 60 alias, 61 exported-untested, 49 exported-unsupported, 17 planned,
+ledger records 180 implemented, 61 alias, 61 exported-untested, 47 exported-unsupported, 17 planned,
 and 6 ABI-blocked rows. The fixed 372-name baseline and classification hashes remain unchanged.
 Group notes below describe behaviour; the catalog state is authoritative for test coverage.
 
 | group | count | mechanism and initial exact contract |
 |---|---:|---|
-| `K-security` | 3 | Audit access captures type lists/mapping and returns granted access, access status, and generate-on-close under real privilege policy. Token comparison uses token-equivalence rules. LowBox creation requires a restricted AppContainer token, capabilities, and allowed-handle set. |
+| `K-security` | 3 | Audit access captures type lists/mapping and returns granted access, access status, and generate-on-close under real privilege policy. Token comparison uses token-equivalence rules. A LowBox token is a Low-integrity copy that stands for one package: access checks must also pass for the package, its enabled capabilities or all packages, and the given handles keep their objects until its last copy is gone. |
 | `K-thread` | 14 | Alert/resume/APC operations reference real threads, preserve suspend counts, consume reserve objects atomically, and wake only the matching alertable wait. `NtQueryMutant` initially supports only exact-size `MutantBasicInformation`. CreateThreadEx publishes TEB/client-ID attributes. Worker-factory readiness waits for a real factory object. `NtWaitForMultipleObjects32` is the same wait as `NtWaitForMultipleObjects` over packed `LONG` handles. |
 | `K-object` | 2 | Reserve objects are typed, quota-owned, one-shot APC/IOCP resources. Object comparison succeeds only for the same canonical object and otherwise returns `STATUS_NOT_SAME_OBJECT`. |
 | `K-vm` | 7 | Extended allocation/map/section calls capture and validate every parameter record; count zero may share the canonical operation. Mapped-file comparison distinguishes unmapped, private, different-file, and same-file views. Unmap accepts only documented placeholder/boost flags. Process write-buffer flush is a real cross-CPU barrier. |

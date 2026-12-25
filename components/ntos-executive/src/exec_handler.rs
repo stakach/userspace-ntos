@@ -239,6 +239,9 @@ mod registry_value_name;
 use registry_value_name::registry_value_key_name;
 #[path = "exec_query_multiple_values.rs"]
 mod query_multiple_values;
+#[path = "exec_low_box_token.rs"]
+mod low_box_token;
+pub(crate) use low_box_token::LowBoxHandles;
 #[path = "exec_compare_tokens.rs"]
 mod compare_tokens;
 #[path = "exec_display_string.rs"]
@@ -4612,6 +4615,7 @@ impl ExecNtHandler {
         write_field!(desktop_observations, DesktopObservations::new());
         write_field!(win32k_session, Win32kSessionRuntime::reset());
         write_field!(token_store, token_store);
+        write_field!(low_box_handles, LowBoxHandles::default());
         write_field!(job_token_policies, nt_security::JobTokenPolicyStore::new());
         write_field!(anonymous_logon_tokens, anonymous_logon_tokens);
         write_field!(overlay, nt_hive_core::RegistryOverlay::with_capacity(64).stamped_by(nt_system_time_100ns));
@@ -32738,6 +32742,7 @@ impl NativeSyscallHandler for ExecNtHandler {
         }
         // A close or I/O release may have destroyed bound local FILE_OBJECTs.
         unsafe { self.release_retired_local_completion_bindings() };
+        self.release_retired_low_box_handles();
         self.sync_debug_object_signals();
         status
     }
@@ -37776,6 +37781,9 @@ impl ExecNtHandler {
                 self.nt_are_mapped_files_the_same(args)
             },
             NativeService::NtCompareTokens => unsafe { self.nt_compare_tokens(args) },
+            NativeService::NtCreateLowBoxToken => unsafe {
+                self.nt_create_low_box_token(args, ctx.previous_mode)
+            },
             NativeService::NtFilterToken => unsafe { self.nt_filter_token(args, ctx.previous_mode) },
             // NtCreateToken — 13 args (4 register + 9 stack). See `nt_create_token`.
             NativeService::NtCreateToken => unsafe { self.nt_create_token(args, ctx.previous_mode) },
@@ -39091,7 +39099,15 @@ impl ExecNtHandler {
                         Ok(encoded) => encoded.required_length,
                         Err(_) => return 0xC000_0078,
                     },
-                    12 => 4,
+                    30 => match nt_security::encode_token_capabilities(token, buf, &mut []) {
+                        Ok(encoded) => encoded.required_length,
+                        Err(_) => return 0xC000_0078,
+                    },
+                    31 => match nt_security::encode_token_app_container_sid(token, buf, &mut []) {
+                        Ok(encoded) => encoded.required_length,
+                        Err(_) => return 0xC000_0078,
+                    },
+                    12 | 29 | 32 => 4,
                     13 => {
                         match nt_security::encode_token_groups_and_privileges(token, buf, &mut []) {
                             Ok(encoded) => encoded.required_length,
@@ -39179,6 +39195,20 @@ impl ExecNtHandler {
                     },
                     11 => nt_security::encode_token_restricted_sids(token, buf, &mut output)
                         .is_ok_and(|encoded| encoded.written),
+                    29 => {
+                        output[..4]
+                            .copy_from_slice(&u32::from(token.low_box.is_some()).to_le_bytes());
+                        true
+                    }
+                    30 => nt_security::encode_token_capabilities(token, buf, &mut output)
+                        .is_ok_and(|encoded| encoded.written),
+                    31 => nt_security::encode_token_app_container_sid(token, buf, &mut output)
+                        .is_ok_and(|encoded| encoded.written),
+                    32 => {
+                        let number = token.low_box.as_ref().map_or(0, |low_box| low_box.number);
+                        output[..4].copy_from_slice(&number.to_le_bytes());
+                        true
+                    }
                     12 => {
                         output[..4].copy_from_slice(&token.session_id.to_le_bytes());
                         true

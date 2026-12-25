@@ -1,5 +1,6 @@
 //! Access tokens (spec §7.2-§7.4) + the default System/Admin/User tokens (spec §17).
 
+use crate::token_low_box::{LowBox, LowBoxId};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -364,9 +365,16 @@ impl Default for TokenSource {
 
 /// `S-1-16-<RID>` mandatory integrity levels.
 pub const SECURITY_MANDATORY_UNTRUSTED_RID: u32 = 0;
+pub const SECURITY_MANDATORY_LOW_RID: u32 = 0x1000;
 pub const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 pub const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
 pub const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
+
+/// One set of SIDs a DACL is evaluated with.
+pub(crate) struct SidSet<'a> {
+    pub(crate) allow: Vec<&'a Sid>,
+    pub(crate) deny: Vec<&'a Sid>,
+}
 
 /// An access token — the subject's security identity (spec §7.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -399,6 +407,8 @@ pub struct AccessToken {
     pub audit_policy: TokenAuditPolicy,
     /// `TOKEN_SANDBOX_INERT`, set only by token filtering and inherited by duplication/filtering.
     pub sandbox_inert: bool,
+    /// The AppContainer package this token stands for. Copies keep it.
+    pub low_box: Option<LowBox>,
 }
 
 impl AccessToken {
@@ -520,6 +530,22 @@ impl AccessToken {
             sids.push(&g.sid);
         }
         sids
+    }
+
+    /// The SID sets an access check evaluates the DACL with. Each must grant the access.
+    pub(crate) fn sid_sets(&self) -> Vec<SidSet<'_>> {
+        let mut sets = vec![SidSet {
+            allow: self.allow_sids(),
+            deny: self.deny_sids(),
+        }];
+        if self.is_restricted() {
+            sets.push(SidSet {
+                allow: self.restricted_allow_sids(),
+                deny: self.restricted_deny_sids(),
+            });
+        }
+        sets.extend(self.low_box.as_ref().map(LowBox::sid_set));
+        sets
     }
 
     /// The enabled restricting SIDs used for the second allow-ACE pass.
@@ -707,6 +733,7 @@ impl AccessToken {
             originating_logon_session: Luid::new(0x3e7),
             audit_policy: TokenAuditPolicy::default(),
             sandbox_inert: false,
+            low_box: None,
         }
     }
 
@@ -736,6 +763,7 @@ impl AccessToken {
             originating_logon_session: Luid::new(0x3e6),
             audit_policy: TokenAuditPolicy::default(),
             sandbox_inert: false,
+            low_box: None,
         }
     }
 
@@ -768,6 +796,7 @@ impl AccessToken {
             originating_logon_session: Luid::new(0x1_0000),
             audit_policy: TokenAuditPolicy::default(),
             sandbox_inert: false,
+            low_box: None,
         }
     }
 
@@ -794,6 +823,7 @@ impl AccessToken {
             originating_logon_session: Luid::new(0x2_0000),
             audit_policy: TokenAuditPolicy::default(),
             sandbox_inert: false,
+            low_box: None,
         }
     }
 }
@@ -892,6 +922,9 @@ pub struct TokenStore {
     logon_sessions: Vec<LogonSessionReference>,
     next_luid: u64,
     subject_domain: u64,
+    next_low_box: u64,
+    /// Packages whose last token died, until their kept handles are closed.
+    retired_low_boxes: Vec<LowBoxId>,
 }
 
 static NEXT_SUBJECT_DOMAIN: AtomicU64 = AtomicU64::new(1);
@@ -903,6 +936,8 @@ impl Clone for TokenStore {
             logon_sessions: self.logon_sessions.clone(),
             next_luid: self.next_luid,
             subject_domain: 0,
+            next_low_box: self.next_low_box,
+            retired_low_boxes: self.retired_low_boxes.clone(),
         }
     }
 }
@@ -914,6 +949,8 @@ impl Default for TokenStore {
             logon_sessions: Vec::new(),
             next_luid: 1,
             subject_domain: 0,
+            next_low_box: 1,
+            retired_low_boxes: Vec::new(),
         }
     }
 }
@@ -929,6 +966,8 @@ impl TokenStore {
             logon_sessions: Vec::new(),
             next_luid: 1,
             subject_domain: 0,
+            next_low_box: 1,
+            retired_low_boxes: Vec::new(),
         }
     }
 
@@ -1110,7 +1149,13 @@ impl TokenStore {
         }
         let authentication_id = entry.token.authentication_id;
         let session_referenced = entry.session_referenced;
+        let low_box = entry.token.low_box.as_ref().map(|low_box| low_box.id);
         self.objects[slot] = None;
+        if let Some(id) = low_box {
+            if !self.low_boxes().any(|live| live.id == id) {
+                self.retired_low_boxes.push(id);
+            }
+        }
         if session_referenced {
             self.dereference_logon_session(authentication_id);
         }
@@ -1166,6 +1211,70 @@ impl TokenStore {
         }));
         self.reference_logon_session(authentication_id);
         Ok(TokenId(self.objects.len() as u32))
+    }
+
+    fn low_boxes(&self) -> impl Iterator<Item = &LowBox> {
+        self.objects
+            .iter()
+            .flatten()
+            .filter_map(|object| object.token.low_box.as_ref())
+    }
+
+    /// The number `package` has in `session_id`: the one its live tokens there use, or the lowest
+    /// that no package there uses.
+    fn low_box_number(&self, session_id: u32, package: &Sid) -> u32 {
+        let in_session = || self.low_boxes().filter(|live| live.session_id == session_id);
+        in_session()
+            .find(|live| live.package == *package)
+            .map(|live| live.number)
+            .unwrap_or_else(|| {
+                (1..=u32::MAX)
+                    .find(|number| in_session().all(|live| live.number != *number))
+                    .expect("fewer live tokens than numbers")
+            })
+    }
+
+    /// `NtCreateLowBoxToken`: a copy of `source`, with its type and level, that stands for
+    /// `package` and for no package `source` stood for. The caller has checked the SID with
+    /// [`crate::check_package_sid`].
+    pub fn create_low_box(
+        &mut self,
+        source: TokenId,
+        package: Sid,
+        capabilities: Vec<TokenGroup>,
+    ) -> Result<(TokenId, LowBoxId), u32> {
+        let (token_type, level, session_id) = {
+            let source = self.get(source).ok_or(STATUS_INVALID_HANDLE)?;
+            (
+                source.token_type,
+                source.impersonation_level,
+                source.session_id,
+            )
+        };
+        let number = self.low_box_number(session_id, &package);
+        let created = self.duplicate(source, token_type, level, false)?;
+        let id = LowBoxId(self.next_low_box);
+        self.next_low_box += 1;
+        let object = self.objects[created.slot()]
+            .as_mut()
+            .expect("the token was just created");
+        // The source still holds the package it stood for, so replacing it here retires nothing.
+        let entered = object
+            .token
+            .enter_low_box(LowBox::new(id, package, capabilities, number, session_id));
+        if let Err(status) = entered {
+            self.release(created)?;
+            return Err(status);
+        }
+        object.dynamic_charged = object
+            .dynamic_charged
+            .max(u32::try_from(dynamic_usage(&object.token)).unwrap_or(u32::MAX));
+        Ok((created, id))
+    }
+
+    /// The packages whose last token died since the last call.
+    pub fn take_retired_low_boxes(&mut self) -> Vec<LowBoxId> {
+        core::mem::take(&mut self.retired_low_boxes)
     }
 
     /// Create the independent token object produced by `NtFilterToken`. Object metadata is

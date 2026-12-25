@@ -7,10 +7,11 @@ pub const TOKEN_GROUPS_AND_PRIVILEGES_LENGTH: usize = 0x38;
 
 /// Whether `NtQueryInformationToken` serves `class`. This is the NT 5.2 table (ReactOS
 /// `SeTokenInformationClass`): `TokenSessionReference` (14) and `TokenAuditPolicy` (16) are
-/// set-only, and no class above `TokenOrigin` (17) exists. The kernel rejects an unserved class
+/// set-only, and `TokenOrigin` (17) is its last class. Of the later ones, only the AppContainer
+/// classes (`TokenIsAppContainer` 29 to `TokenAppContainerNumber` 32) are served. The kernel rejects an unserved class
 /// before it looks at the handle.
 pub const fn token_information_class_is_queryable(class: u32) -> bool {
-    matches!(class, 1..=13 | 15 | 17)
+    matches!(class, 1..=13 | 15 | 17 | 29..=32)
 }
 
 /// Result of sizing and optionally writing one native token-information buffer.
@@ -30,7 +31,16 @@ pub fn encode_token_owner(
     caller_base: u64,
     output: &mut [u8],
 ) -> Result<TokenInformationEncoding, InvalidTokenSid> {
-    let sid_length = token.owner.native_len().ok_or(InvalidTokenSid)?;
+    encode_sid_pointer(&token.owner, caller_base, output)
+}
+
+/// A pointer in the caller's address space, followed by the SID it points to.
+fn encode_sid_pointer(
+    sid: &crate::Sid,
+    caller_base: u64,
+    output: &mut [u8],
+) -> Result<TokenInformationEncoding, InvalidTokenSid> {
+    let sid_length = sid.native_len().ok_or(InvalidTokenSid)?;
     let required_length = 8 + sid_length;
     let Some(output) = output.get_mut(..required_length) else {
         return Ok(TokenInformationEncoding {
@@ -41,10 +51,7 @@ pub fn encode_token_owner(
 
     output.fill(0);
     output[..8].copy_from_slice(&caller_base.wrapping_add(8).to_le_bytes());
-    token
-        .owner
-        .write_native(&mut output[8..])
-        .ok_or(InvalidTokenSid)?;
+    sid.write_native(&mut output[8..]).ok_or(InvalidTokenSid)?;
     Ok(TokenInformationEncoding {
         required_length,
         written: true,
@@ -78,6 +85,39 @@ pub fn encode_token_restricted_sids(
     output: &mut [u8],
 ) -> Result<TokenInformationEncoding, InvalidTokenSid> {
     encode_token_group_entries(&token.restricted_sids, caller_base, output)
+}
+
+/// Encode `TokenCapabilities` (class 30), empty for a token that stands for no package.
+pub fn encode_token_capabilities(
+    token: &AccessToken,
+    caller_base: u64,
+    output: &mut [u8],
+) -> Result<TokenInformationEncoding, InvalidTokenSid> {
+    let capabilities = token
+        .low_box
+        .as_ref()
+        .map_or(&[][..], |low_box| &low_box.capabilities);
+    encode_token_group_entries(capabilities, caller_base, output)
+}
+
+/// Encode `TOKEN_APPCONTAINER_INFORMATION` (class 31): a pointer to the package SID behind it, or
+/// NULL for a token that stands for no package.
+pub fn encode_token_app_container_sid(
+    token: &AccessToken,
+    caller_base: u64,
+    output: &mut [u8],
+) -> Result<TokenInformationEncoding, InvalidTokenSid> {
+    match &token.low_box {
+        Some(low_box) => encode_sid_pointer(&low_box.package, caller_base, output),
+        None => {
+            let output = output.get_mut(..8);
+            let written = output.map(|output| output.fill(0)).is_some();
+            Ok(TokenInformationEncoding {
+                required_length: 8,
+                written,
+            })
+        }
+    }
 }
 
 /// Encode an arbitrary owned group slice using the same relocatable `TOKEN_GROUPS` layout. This is
@@ -334,10 +374,10 @@ mod class_tests {
     use super::token_information_class_is_queryable;
 
     #[test]
-    fn only_the_nt5_query_classes_are_served() {
+    fn only_the_nt5_and_app_container_query_classes_are_served() {
         let served: alloc::vec::Vec<u32> =
             (0..64).filter(|class| token_information_class_is_queryable(*class)).collect();
-        assert_eq!(served, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 17]);
+        assert_eq!(served, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 17, 29, 30, 31, 32]);
         assert!(!token_information_class_is_queryable(u32::MAX));
     }
 }

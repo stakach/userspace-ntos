@@ -158,6 +158,14 @@ impl Sid {
     pub fn users() -> Self {
         Sid::new(5, &[32, 545])
     }
+    /// `S-1-15-2-1` — every application package.
+    pub fn all_application_packages() -> Self {
+        Sid::new(15, &[2, 1])
+    }
+    /// `S-1-15-2-2` — every application package, including less privileged ones.
+    pub fn all_restricted_application_packages() -> Self {
+        Sid::new(15, &[2, 2])
+    }
     /// `S-1-5-21-<machine>-<rid>` — a local synthetic account (spec §7.1).
     pub fn local_account(machine: u32, rid: u32) -> Self {
         Sid::new(5, &[21, machine, rid])

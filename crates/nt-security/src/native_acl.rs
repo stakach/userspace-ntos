@@ -134,6 +134,40 @@ impl NativeAcl {
         Ok(bytes)
     }
 
+    /// `acl` (or a new ACL) with one `ACCESS_ALLOWED_ACE` added after its last entry.
+    pub fn with_allow_ace(acl: Option<&Self>, mask: u32, sid: &crate::Sid) -> Result<Self, u32> {
+        const ACCESS_ALLOWED_ACE_TYPE: u8 = 0;
+        const ACE_SID_OFFSET: usize = 8;
+        const EMPTY: [u8; ACL_HEADER_SIZE] = [ACL_REVISION, 0, ACL_HEADER_SIZE as u8, 0, 0, 0, 0, 0];
+
+        let old = acl.map_or(&EMPTY[..], Self::as_bytes);
+        let count = u16::from_le_bytes([old[4], old[5]]);
+        let mut end = ACL_HEADER_SIZE;
+        for _ in 0..count {
+            end += u16::from_le_bytes([old[end + 2], old[end + 3]]) as usize;
+        }
+        let ace_size = ACE_SID_OFFSET + sid.native_len().ok_or(crate::STATUS_INVALID_SID)?;
+        let size = u16::try_from(old.len() + ace_size).map_err(|_| STATUS_INVALID_ACL)?;
+
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(usize::from(size))
+            .map_err(|_| crate::create_token::STATUS_INSUFFICIENT_RESOURCES)?;
+        bytes.extend_from_slice(&old[..end]);
+        bytes.extend_from_slice(&[ACCESS_ALLOWED_ACE_TYPE, 0]);
+        bytes.extend_from_slice(&(ace_size as u16).to_le_bytes());
+        bytes.extend_from_slice(&mask.to_le_bytes());
+        bytes.resize(end + ace_size, 0);
+        sid.write_native(&mut bytes[end + ACE_SID_OFFSET..])
+            .ok_or(crate::STATUS_INVALID_SID)?;
+        bytes.extend_from_slice(&old[end..]);
+        bytes[2..4].copy_from_slice(&size.to_le_bytes());
+        bytes[4..6].copy_from_slice(
+            &count.checked_add(1).ok_or(STATUS_INVALID_ACL)?.to_le_bytes(),
+        );
+        Self::from_owned_bytes(bytes).map_err(NativeAclError::status)
+    }
+
     /// Return the complete native ACL bytes, including unused trailing space.
     pub fn as_bytes(&self) -> &[u8] {
         &self.bytes

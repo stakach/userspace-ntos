@@ -25665,6 +25665,7 @@ struct ExecNtHandler {
     /// Stable, reference-counted token objects. Each EPROCESS records its primary `TokenId`; token
     /// handles and ETHREAD impersonation contexts retain independent references and their storage.
     token_store: nt_security::TokenStore,
+    low_box_handles: exec_handler::LowBoxHandles,
     /// Security Reference Monitor-owned material for legacy NT5 job token restrictions. Ps keeps
     /// only the opaque JobId and authoritative flags; this store owns token/filter references.
     job_token_policies: nt_security::JobTokenPolicyStore,
@@ -27534,6 +27535,7 @@ fn build_nt_table() -> NativeServiceTable {
             (NativeService::NtQuerySystemEnvironmentValue, 0x476),
             (NativeService::NtSetSystemEnvironmentValue, 0x49f),
             (NativeService::NtSetLdtEntries, 0x49c),
+            (NativeService::NtCreateLowBoxToken, 0x302),
             (NativeService::NtSetEventBoostPriority, 0x491),
             (NativeService::NtSetIntervalProfile, 0x49a),
             (NativeService::NtAlertThreadByThreadId, SSN_NT_ALERT_THREAD_BY_THREAD_ID as u32),
