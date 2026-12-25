@@ -558,10 +558,11 @@ unsafe fn fold_retained(
     };
     // Both folded slots must contain the same CM image. Capture before the first disk write so
     // native I/O reentry cannot change the live tree between CRC and payload serialization.
-    work.capture_epoch = Some(SNAPSHOT_PUBLICATION.begin_fold_capture()
+    let capture_epoch = work.capture_epoch.insert(SNAPSHOT_PUBLICATION.begin_fold_capture()
         .map_err(|_| nt_fs::STATUS_INSUFFICIENT_RESOURCES)?);
     let snapshot = snapshot_capture::CapturedSnapshot::capture(&work.lease, fs)
         .map_err(|status| report_fold_failure(b"capture", status))?;
+    capture_epoch.captured(snapshot.proof().change_mark());
     let snapshot_bytes = snapshot.as_slice();
     let bytes = snapshot_bytes.len();
     let first_generation = store.commit_next_with_wal_manifest(&mut work.lease, snapshot_bytes, folded)
@@ -761,17 +762,15 @@ unsafe fn install_retained() -> Result<bool, u32> {
     // that clears the dirty bit. Ordinary overlay mutations during native I/O mark it and remain
     // pending for a later checkpoint; journal-bearing CM mutations cannot acquire this lease.
     // Keep all such work visible after installing the folded pair.
-    (&mut *core::ptr::addr_of_mut!(EXEC_WRITABLE_FS)).as_mut()
-        .ok_or(nt_fs::STATUS_INVALID_HANDLE)?
-        .release_wal_log_protection_after_fold();
+    let fs = (&mut *core::ptr::addr_of_mut!(EXEC_WRITABLE_FS)).as_mut()
+        .ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
+    fs.release_wal_log_protection_after_fold();
     let capture_epoch = work.capture_epoch.take().ok_or(nt_fs::STATUS_DATA_ERROR)?;
-    let folded_epoch = capture_epoch.epoch();
-    let prior_clean_epoch = capture_epoch.prior_clean_published_epoch();
     if capture_epoch.publish().is_err() {
         work.phase = Phase::Failed;
         return Err(block(nt_fs::STATUS_DATA_ERROR));
     }
-    hive_wal::note_volume_wal_folded(folded_epoch, prior_clean_epoch);
+    hive_wal::note_volume_wal_folded(fs);
     if let Err(status) = system_snapshot_capacity::finish_fold() {
         work.phase = Phase::Failed;
         return Err(block(status));

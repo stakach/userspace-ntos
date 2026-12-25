@@ -34,6 +34,14 @@ mod snapshot_crc_compatibility_tests;
 #[path = "wal_log_protection_tests.rs"]
 mod wal_log_protection_tests;
 
+#[path = "volume_changes.rs"]
+mod volume_changes;
+use crate::VolumeChangeMark;
+
+#[cfg(test)]
+#[path = "volume_changes_tests.rs"]
+mod volume_changes_tests;
+
 #[path = "file_delta_replay.rs"]
 mod file_delta_replay;
 
@@ -545,6 +553,10 @@ struct MemFsNode {
     valid_data_length: u64,
     data: FileData,
     children: Vec<MemFsDirEntry>,
+    /// Positions in the volume's order of changes, not saved: the last change of this node, and
+    /// the last time an entry left this directory.
+    changed: u64,
+    entry_left: u64,
 }
 
 /// A stable directory-entry identity. Multiple entries may name the same non-directory node; open
@@ -595,6 +607,8 @@ pub struct MemFs {
     next_file_id: u64,
     next_entry_id: u64,
     current_time_100ns: u64,
+    changes: u64,
+    directory_moved: u64,
 }
 
 fn fold(s: &str) -> String {
@@ -618,6 +632,8 @@ impl MemFs {
             next_file_id: 1,
             next_entry_id: 1,
             current_time_100ns: 0,
+            changes: 0,
+            directory_moved: 0,
         };
         fs.nodes.push(Some(MemFsNode {
             file_id: 0,
@@ -633,6 +649,8 @@ impl MemFs {
             valid_data_length: 0,
             data: FileData::empty(),
             children: Vec::new(),
+            changed: 0,
+            entry_left: 0,
         }));
         fs
     }
@@ -644,7 +662,13 @@ impl MemFs {
     fn initialize_timestamps(&mut self, now: u64) -> bool {
         self.current_time_100ns = now;
         let mut changed = false;
+        let mark = self.note_change();
         for node in self.nodes.iter_mut().flatten() {
+            if [node.creation_time, node.last_access_time, node.last_write_time, node.change_time]
+                .contains(&0)
+            {
+                node.changed = mark;
+            }
             if node.creation_time == 0 {
                 node.creation_time = now;
                 changed = true;
@@ -1335,7 +1359,10 @@ impl MemFs {
         self.nodes.get(id as usize)?.as_ref()
     }
     fn node_mut(&mut self, id: u64) -> Option<&mut MemFsNode> {
-        self.nodes.get_mut(id as usize)?.as_mut()
+        let changed = self.note_change();
+        let node = self.nodes.get_mut(id as usize)?.as_mut()?;
+        node.changed = changed;
+        Some(node)
     }
 
     fn write_snapshot_children(
@@ -2351,6 +2378,7 @@ impl MemFs {
         };
         entry.folded_short_name = folded;
         entry.short_name = name;
+        self.note_entry_left(parent);
         self.touch_change(node_id);
         STATUS_SUCCESS
     }
@@ -2394,6 +2422,7 @@ impl MemFs {
         }
         let parent_node = self.node_mut(parent).ok_or(STATUS_OBJECT_PATH_NOT_FOUND)?;
         parent_node.children.remove(index);
+        self.note_entry_left(parent);
         let node = self.node_mut(node_id).ok_or(STATUS_OBJECT_NAME_NOT_FOUND)?;
         node.link_count = node.link_count.saturating_sub(1);
         Ok(node_id)
@@ -2547,7 +2576,11 @@ impl MemFs {
             replacement_entry, source_is_dir, same_entry, folded_name, created_name,
             moved_short_name,
         } = plan;
+        self.note_entry_left(source_parent);
+        if source_is_dir { self.directory_moved = self.note_change(); }
         if same_entry {
+            // The file keeps its entry but not its name.
+            let _ = self.node_mut(source);
             let Some(entry) = self.node_mut(target_parent)
                 .and_then(|node| node.children.get_mut(source_index))
             else {
@@ -4209,9 +4242,14 @@ pub struct FileSystem {
 pub struct VolumeSnapshotCaptureProof {
     payload_len: usize,
     payload_crc: u32,
+    change_mark: VolumeChangeMark,
 }
 
 impl VolumeSnapshotCaptureProof {
+    /// The captured volume's order of changes ends here for this image. It means nothing to
+    /// another `FileSystem`, not even to one that was loaded from the image.
+    pub fn change_mark(&self) -> VolumeChangeMark { self.change_mark }
+
     pub(crate) fn matches(&self, payload_len: usize, payload_crc: u32) -> bool {
         self.payload_len == payload_len && self.payload_crc == payload_crc
     }
@@ -4678,6 +4716,7 @@ impl FileSystem {
         Ok(VolumeSnapshotCaptureProof {
             payload_len: out.len(),
             payload_crc: crc32c_combine(crc32c(header), payload_crc, payload_len),
+            change_mark: self.change_mark(),
         })
     }
 

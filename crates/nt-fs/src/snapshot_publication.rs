@@ -2,6 +2,8 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use crate::VolumeChangeMark;
+
 const DIRTY: u64 = 1 << 63;
 const EPOCH_MASK: u64 = !DIRTY;
 
@@ -16,6 +18,7 @@ pub struct SnapshotCaptureEpoch<'a> {
     publication: &'a SnapshotPublicationState,
     epoch: u64,
     prior_clean_published_epoch: Option<u64>,
+    image: Option<VolumeChangeMark>,
     pending: bool,
 }
 
@@ -27,6 +30,10 @@ impl SnapshotCaptureEpoch<'_> {
     pub fn prior_clean_published_epoch(&self) -> Option<u64> {
         self.prior_clean_published_epoch
     }
+
+    /// The image holds every change of the live volume up to `mark`. Without this, its
+    /// publication proves nothing about any single file.
+    pub fn captured(&mut self, mark: VolumeChangeMark) { self.image = Some(mark); }
 
     /// Call only after the snapshot's exact durable terminal and any paired CM acknowledgement,
     /// while still holding the same exclusive physical reserve used to mint this ticket.
@@ -41,6 +48,7 @@ impl SnapshotCaptureEpoch<'_> {
             prior, self.epoch, Ordering::AcqRel, Ordering::Acquire).is_err() {
             return Err(SnapshotPublicationError::CrossedCapture);
         }
+        self.publication.image.store(self.image.map_or(0, VolumeChangeMark::raw), Ordering::Release);
         self.pending = false;
         Ok(())
     }
@@ -58,11 +66,15 @@ pub struct SnapshotPublicationState {
     /// Dirty and begun move together at capture admission. No observer can see a clean old epoch.
     state: AtomicU64,
     published: AtomicU64,
+    /// The published image's place in the live volume's order of changes, 0 if unknown.
+    image: AtomicU64,
 }
 
 impl SnapshotPublicationState {
     pub const fn new() -> Self {
-        Self { state: AtomicU64::new(0), published: AtomicU64::new(0) }
+        Self {
+            state: AtomicU64::new(0), published: AtomicU64::new(0), image: AtomicU64::new(0),
+        }
     }
 
     pub fn is_dirty(&self) -> bool { self.state.load(Ordering::Acquire) & DIRTY != 0 }
@@ -70,6 +82,12 @@ impl SnapshotPublicationState {
     pub fn epochs(&self) -> (u64, u64) {
         (self.state.load(Ordering::Acquire) & EPOCH_MASK,
             self.published.load(Ordering::Acquire))
+    }
+
+    /// Files unchanged since this mark are in the newest published image as they are now. The
+    /// first mark, which no file is as old as, stands for "nothing published in this boot".
+    pub fn published_image(&self) -> VolumeChangeMark {
+        VolumeChangeMark::from_raw(self.image.load(Ordering::Acquire))
     }
 
     /// A lower bound for prior dirty bytes, not a physical lease or WAL append authority.
@@ -118,6 +136,7 @@ impl SnapshotPublicationState {
                     prior_clean_published_epoch: (state & DIRTY == 0
                         && self.published.load(Ordering::Acquire) == state & EPOCH_MASK)
                         .then_some(state & EPOCH_MASK),
+                    image: None,
                     pending: true,
                 })),
                 Err(observed) => state = observed,

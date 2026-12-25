@@ -206,8 +206,8 @@ pub(crate) unsafe fn prepare_boot_hive_journal(id: u64) -> Result<(), u32> {
     if crate::fs_loader::exec_block_route_kind(mount) != Some(nt_fs::BlockSourceKind::Boot) {
         return Err(snapshot_storage::BUSY);
     }
-    if journal.baseline.needs_checkpoint {
-        checkpoint_dirty_volume()?;
+    if !journal.baseline.continues {
+        if !published_image_holds(&journal.path)? { checkpoint_dirty_volume()?; }
         finish_baseline(&journal.path, &journal.record, &mut journal.baseline)?;
     }
     let mut lease = snapshot_storage::acquire()?;

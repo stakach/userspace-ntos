@@ -534,13 +534,18 @@ fn named_hive_log_fold_and_next_wal_record_recover_from_durable_pair() {
     assert_eq!(pair.anchor().serial, 1);
 
     let publication = crate::SnapshotPublicationState::new();
-    let capture = publication.begin_fold_capture().unwrap();
-    let epoch = capture.epoch();
+    let mut capture = publication.begin_fold_capture().unwrap();
+    capture.captured(volume.change_mark());
     capture.publish().unwrap();
+    let log = crate::AcknowledgedHiveLog {
+        path: SOFTWARE_LOG, file_id, length: first.len() as u64,
+    };
     let baseline = crate::HiveLogBaselineAuthority::AnchoredSuffix
-        .after_durable_fold(epoch, Some(0), true);
-    assert_eq!(baseline.needs_checkpoint(true, Some(first.len() as u64),
-        first.len() as u64, &publication), Ok(false));
+        .after_durable_fold(&volume, log, publication.published_image());
+    // The live volume moves on, and the record still follows the folded image.
+    assert!(volume.provision_file(r"\??\C:\Windows\unrelated.txt", b"later"));
+    publication.mark_dirty();
+    assert_eq!(baseline.continues(&volume, log), Ok(true));
     let second = nt_hive_core::encode_log_record(&nt_hive_core::HiveLogOp::CreateKey {
         path: r"\Registry\Machine\SOFTWARE\FoldSecond",
     }, 2);
@@ -709,14 +714,13 @@ fn anchored_hive_suffix_recovery_remains_within_durable_capacity_after_unpublish
         &0u64.to_le_bytes()), crate::STATUS_SUCCESS);
     assert_eq!(volume.zw_close(opened.handle), crate::STATUS_SUCCESS);
     assert_eq!(volume.file_len(ORDINARY_FILE), Some(0));
-    let publication = crate::SnapshotPublicationState::new();
-    publication.mark_dirty();
 
     // The exact anchored log is still a valid baseline. Live capacity alone no
     // longer authorizes another physical append against that baseline.
-    let needs_checkpoint = crate::HiveLogBaselineAuthority::AnchoredSuffix.needs_checkpoint(
-        true, volume.file_len(SOFTWARE_LOG), first.len() as u64, &publication).unwrap();
-    assert!(!needs_checkpoint);
+    let log = crate::AcknowledgedHiveLog {
+        path: SOFTWARE_LOG, file_id, length: first.len() as u64,
+    };
+    assert_eq!(crate::HiveLogBaselineAuthority::AnchoredSuffix.continues(&volume, log), Ok(true));
     let reservation = volume.reserve_snapshot_append_by_path(SOFTWARE_LOG, second.len()).unwrap();
     let (next_disk, admission) = try_anchor_named_log_record_with_capacity(
         store, disk, file_id, first.len() as u64, &second,
@@ -915,10 +919,10 @@ fn boot_named_hive_append_retains_live_capacity_after_unpublished_growth() {
     assert_eq!(replace_boot_live_growth_file(&mut volume, ordinary_len + headroom), crate::STATUS_SUCCESS);
     assert_eq!(volume.snapshot_payload_encoded_len().unwrap(), capacity);
     assert_eq!(volume.file_len(BOOT_LIVE_GROWTH_FILE), Some((ordinary_len + headroom) as u64));
-    let publication = crate::SnapshotPublicationState::new();
-    publication.mark_dirty();
-    assert!(!crate::HiveLogBaselineAuthority::AnchoredSuffix.needs_checkpoint(
-        true, volume.file_len(SOFTWARE_LOG), first.len() as u64, &publication).unwrap());
+    let log = crate::AcknowledgedHiveLog {
+        path: SOFTWARE_LOG, file_id, length: first.len() as u64,
+    };
+    assert_eq!(crate::HiveLogBaselineAuthority::AnchoredSuffix.continues(&volume, log), Ok(true));
     let events_before = disk.events.len();
     let pair = store.verify_paired_volume_snapshot(&mut disk).unwrap();
     let range = OwnedBoundedBlockRange::new(disk, 32, 32).ok().unwrap();

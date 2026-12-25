@@ -1159,3 +1159,34 @@ fn hosted_relation_zero_durable_journal_keeps_semantic_cm_commit() {
     assert!(advance.contains("Phase::Commit"),
         "semantic CM publication must continue after NoStorage admission");
 }
+
+/// Every published image must say which changes it holds, and in the live volume's own order.
+#[test]
+fn every_image_capture_records_the_live_volumes_change_mark() {
+    let boot = include_str!("../../../components/ntos-executive/src/writable_fs.rs");
+    let native = include_str!("../../../components/ntos-executive/src/writable_fs/native_checkpoint.rs");
+    let fold = include_str!("../../../components/ntos-executive/src/writable_fs/system_wal_fold.rs");
+    let native_fold = include_str!("../../../components/ntos-executive/src/writable_fs/system_wal_fold/native.rs");
+    assert!(boot.contains("capture.captured(image.proof().change_mark());"));
+    assert!(native.contains("capture_epoch.captured(image.proof().change_mark());"));
+    assert!(fold.contains("capture_epoch.captured(snapshot.proof().change_mark());"));
+    // The native fold writes a private copy of the volume, whose changes count separately.
+    let stage = source_block(native_fold, "unsafe fn advance_recheck()");
+    let live = stage.find("CapturedSnapshot::capture(&lease, fs)").unwrap();
+    let mark = stage.find("let live_mark = baseline.proof().change_mark();").unwrap();
+    let staged = stage.find("CapturedSnapshot::capture(&lease, &staged)").unwrap();
+    let record = stage.find("capture_epoch.captured(live_mark);").unwrap();
+    assert!(live < mark && mark < staged && staged < record);
+}
+
+#[test]
+fn a_native_journal_waits_for_an_image_only_if_none_holds_its_log() {
+    let native = include_str!("../../../components/ntos-executive/src/writable_fs/hive_wal_native.rs");
+    let poll = source_block(native, "pub(crate) unsafe fn poll_native_hive_journal(");
+    let held = poll.find("if *started || !published_image_holds(&journal.path)? {")
+        .expect("a started checkpoint is followed to its receipt, any other is not started");
+    let checkpoint = poll.find("checkpoint_dirty_native()").unwrap();
+    let validate = poll.find("finish_baseline(&journal.path").unwrap();
+    assert!(held < checkpoint && checkpoint < validate,
+        "the first record is validated with or without a new image");
+}

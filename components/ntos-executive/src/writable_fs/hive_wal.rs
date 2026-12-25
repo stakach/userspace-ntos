@@ -20,6 +20,14 @@ struct LogBaseline {
     authority: nt_fs::HiveLogBaselineAuthority,
 }
 
+impl LogBaseline {
+    fn log(&self) -> nt_fs::AcknowledgedHiveLog<'_> {
+        nt_fs::AcknowledgedHiveLog {
+            path: &self.path, file_id: self.file_id, length: self.expected_len,
+        }
+    }
+}
+
 // This module uses the executive's serialized filesystem admission. The cache is only a live
 // accelerator: boot validates the actual snapshot and WAL from the physical reserve again.
 static mut LOG_BASELINES: alloc::vec::Vec<LogBaseline> = alloc::vec::Vec::new();
@@ -29,17 +37,11 @@ unsafe fn baselines() -> &'static mut alloc::vec::Vec<LogBaseline> {
 }
 
 /// Call only after the two-slot fold and its CM acknowledgement have published the exact
-/// capture. The prior clean epoch proves whether an earlier folded log was still unchanged at
-/// capture admission; exact file identity and length prevent reusing a replaced sidecar.
-pub(super) unsafe fn note_volume_wal_folded(
-    folded_epoch: u64, prior_clean_epoch: Option<u64>,
-) {
-    let fs = (&*core::ptr::addr_of!(EXEC_WRITABLE_FS)).as_ref();
+/// capture. The image takes the place of the WAL records it holds.
+pub(super) unsafe fn note_volume_wal_folded(fs: &nt_fs::FileSystem) {
+    let image = SNAPSHOT_PUBLICATION.published_image();
     for baseline in baselines() {
-        let exact = fs.is_some_and(|fs| fs.existing_file_id(&baseline.path) == Some(baseline.file_id)
-            && fs.file_len(&baseline.path) == Some(baseline.expected_len));
-        baseline.authority = baseline.authority.after_durable_fold(
-            folded_epoch, prior_clean_epoch, exact);
+        baseline.authority = baseline.authority.after_durable_fold(fs, baseline.log(), image);
     }
 }
 
@@ -70,7 +72,9 @@ struct Baseline {
     file_id: u64,
     length: u64,
     last_sequence: u64,
-    needs_checkpoint: bool,
+    /// The record follows the last acknowledged one. Any other log must be read, and must be
+    /// in a published image, before the record can enter the WAL.
+    continues: bool,
 }
 
 fn clone_path(path: &str) -> Result<alloc::string::String, u32> {
@@ -143,7 +147,7 @@ unsafe fn inspect_baseline_with_reservation(
 ) -> Result<Baseline, u32> {
     // Classify before creating a missing stream. A prior anchored suffix still names its
     // original file, so replacing that file cannot silently establish a new baseline.
-    let needs_checkpoint = baseline_needs_checkpoint(path)?;
+    let last_acknowledged = acknowledged_sequence(path)?;
     let fs = writable_fs()?;
     if fs.existing_file_id(path).is_none() {
         let created = fs.zw_create_file_reserved(reservation, path,
@@ -157,34 +161,45 @@ unsafe fn inspect_baseline_with_reservation(
     let fs = writable_fs()?;
     let file_id = fs.existing_file_id(path).ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
     let length = fs.file_len(path).ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
-    if !needs_checkpoint {
-        let entry = baselines().iter().find(|entry| entry.path == path)
-            .ok_or(nt_fs::STATUS_DATA_ERROR)?;
+    if let Some(last_acknowledged) = last_acknowledged {
         let (_, last_sequence) = nt_hive_core::complete_log_sequence_span_from(
-            record, entry.last_sequence).map_err(semantic_error)?;
-        return Ok(Baseline { file_id, length, last_sequence, needs_checkpoint: false });
+            record, last_acknowledged).map_err(semantic_error)?;
+        return Ok(Baseline { file_id, length, last_sequence, continues: true });
     }
     // A new or externally changed stream needs an immutable snapshot before WAL writes.
-    mark_snapshot_dirty();
-    Ok(Baseline { file_id, length, last_sequence: 0, needs_checkpoint: true })
+    if !published_image_holds(path)? {
+        mark_snapshot_dirty();
+        crate::serial_records::print_exact_line(format_args!(
+            "[hive-log-image] owed file/bytes={}/{} path={}", file_id, length, path));
+    }
+    Ok(Baseline { file_id, length, last_sequence: 0, continues: false })
 }
 
-/// Read-only preflight for a log's next record. Reuse is valid only for the exact file and
-/// length still named by an anchored suffix; every other log needs a fresh durable baseline.
-unsafe fn baseline_needs_checkpoint(path: &str) -> Result<bool, u32> {
+/// The sequence that the log's next record follows, if the log still is the file that the last
+/// acknowledged record left.
+unsafe fn acknowledged_sequence(path: &str) -> Result<Option<u64>, u32> {
     let fs = writable_fs()?;
-    let file_id = fs.existing_file_id(path);
-    let length = file_id.and_then(|_| fs.file_len(path));
     let Some(entry) = baselines().iter().find(|entry| entry.path == path) else {
-        return Ok(true);
+        return Ok(None);
     };
-    entry.authority.needs_checkpoint(file_id == Some(entry.file_id), length,
-        entry.expected_len, &SNAPSHOT_PUBLICATION)
-        .map_err(|_| block(nt_fs::STATUS_DATA_ERROR))
+    let continues = entry.authority.continues(fs, entry.log())
+        .map_err(|_| block(nt_fs::STATUS_DATA_ERROR))?;
+    Ok(continues.then_some(entry.last_sequence))
+}
+
+/// The published image holds this log and its hive file as they are now, so a replay can start
+/// from it. What else has changed on the volume stays owed to a later image.
+unsafe fn published_image_holds(path: &str) -> Result<bool, u32> {
+    Ok(writable_fs()?.hive_log_unchanged_since(path, SNAPSHOT_PUBLICATION.published_image()))
+}
+
+/// Read-only preflight for a log's next record: must a new image be published before it?
+unsafe fn baseline_needs_checkpoint(path: &str) -> Result<bool, u32> {
+    Ok(acknowledged_sequence(path)?.is_none() && !published_image_holds(path)?)
 }
 
 unsafe fn finish_baseline(path: &str, record: &[u8], baseline: &mut Baseline) -> Result<(), u32> {
-    if !baseline.needs_checkpoint { return Ok(()); }
+    if baseline.continues { return Ok(()); }
     let fs = writable_fs()?;
     if fs.existing_file_id(path) != Some(baseline.file_id)
         || fs.file_len(path) != Some(baseline.length) {
@@ -205,7 +220,7 @@ unsafe fn finish_baseline(path: &str, record: &[u8], baseline: &mut Baseline) ->
             last_sequence: first - 1,
             authority: nt_fs::HiveLogBaselineAuthority::Unpublished });
     }
-    baseline.needs_checkpoint = false;
+    baseline.continues = true;
     Ok(())
 }
 

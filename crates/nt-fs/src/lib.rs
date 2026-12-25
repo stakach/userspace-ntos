@@ -55,6 +55,7 @@ mod path;
 mod query;
 mod snapshot_store;
 mod snapshot_publication;
+mod volume_change_mark;
 mod hive_log_baseline;
 mod snapshot_reserve;
 mod snapshot_region;
@@ -156,7 +157,10 @@ pub use snapshot_store::{
 };
 pub use snapshot_reserve::{SnapshotReserve, SnapshotReserveLease};
 pub use snapshot_publication::{SnapshotCaptureEpoch, SnapshotPublicationError, SnapshotPublicationState};
-pub use hive_log_baseline::{HiveLogBaselineAuthority, HiveLogBaselineMismatch};
+pub use volume_change_mark::VolumeChangeMark;
+pub use hive_log_baseline::{
+    AcknowledgedHiveLog, HiveLogBaselineAuthority, HiveLogBaselineMismatch,
+};
 pub use volume_owner::{VolumeOwner, VolumeOwnerError, VolumeOwnerGate};
 pub use snapshot_region::{BoundedBlockRange, OwnedBoundedBlockRange};
 pub use registry_wal_store::{AsyncWalIoKind, AsyncWalIoRequest, AsyncWalRefusal, RegistryWal, RegistryWalContinuation, RegistryWalError, RegistryWalFrameRoom, RegistryWalRecord, RegistryWalState, RegistryWalVerifiedDevice, RegistryWalVerifiedPrefix};

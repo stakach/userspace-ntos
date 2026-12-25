@@ -193,6 +193,8 @@ impl MemFs {
                 valid_data_length: 0,
                 data: FileData::empty(),
                 children: Vec::new(),
+                changed: 0,
+                entry_left: 0,
             },
             entry: MemFsDirEntry {
                 id: self.next_entry_id,
@@ -278,6 +280,9 @@ impl MemFs {
                 self.next_file_id += 1;
                 self.next_entry_id += 1;
                 self.nodes.push(Some(node));
+                // It may take the place of a removed directory, so no name is known to have
+                // been absent from it before now.
+                self.note_entry_left(id);
                 self.node_mut(parent).unwrap().children.push(entry);
                 (id, entry_id, FILE_CREATED)
             }

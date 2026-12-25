@@ -6,6 +6,7 @@ const VOLUME: &str = include_str!("../../../components/ntos-executive/src/writab
 const CHECKPOINT: &str = include_str!("../../../components/ntos-executive/src/writable_fs/native_checkpoint.rs");
 const FOLD: &str = include_str!("../../../components/ntos-executive/src/writable_fs/system_wal_fold.rs");
 const NATIVE_FOLD: &str = include_str!("../../../components/ntos-executive/src/writable_fs/system_wal_fold/native.rs");
+const CHANGE_MARK: &str = include_str!("../../nt-fs/src/volume_change_mark.rs");
 const PUBLICATION: &str = include_str!("../../nt-fs/src/snapshot_publication.rs");
 const DEFERRAL: &str = include_str!("../../../components/ntos-executive/src/volume_checkpoint_deferral.rs");
 const LAZY: &str = include_str!("../../../components/ntos-executive/src/volume_lazy_flush.rs");
@@ -26,6 +27,8 @@ fn append_module(output: &mut String, name: &str, source: &str) {
 #[test]
 fn actual_checkpoint_boundary_and_native_clean_reserve_do_not_chase_anchored_wal() {
     let mut fixture = String::from(SUPPORT);
+    append_module(&mut fixture, "volume_change_mark", CHANGE_MARK);
+    fixture.push_str("pub use volume_change_mark::VolumeChangeMark;\n");
     append_module(&mut fixture, "snapshot_publication", PUBLICATION);
     append_module(&mut fixture, "volume_checkpoint_deferral", DEFERRAL);
     append_module(&mut fixture, "volume_lazy_flush", LAZY);
