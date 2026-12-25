@@ -125,18 +125,18 @@ impl ExecNtHandler {
             if matches!(&resolved, Err(status) if *status == nt_status::NtStatus::DEVICE_BUSY.raw() as u32) {
                 return match crate::native_file_target_open_work::capture(
                     self, crate::native_file_target_open_work::Kind::Create,
-                    args, captured.clone(), name16, ea,
+                    args, captured.clone(), name16, ea, previous_mode,
                 ) {
                     Ok(()) => STATUS_PENDING,
                     Err(status) => status,
                 };
             }
             return self.nt_create_file_captured(
-                args, &captured, parse_root, name16, &ea, Some(&resolved),
+                args, &captured, parse_root, name16, &ea, Some(&resolved), previous_mode,
             );
         }
         self.nt_create_file_captured(
-            args, &captured, parse_root, name16, &ea, None,
+            args, &captured, parse_root, name16, &ea, None, previous_mode,
         )
     }
 
@@ -149,6 +149,7 @@ impl ExecNtHandler {
         name16: &[u16],
         ea: &[u8],
         resolved: Option<&Result<(u64, alloc::vec::Vec<u16>), u32>>,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
         let file_handle_out = args[0];
         let desired_access = nt_ulong_arg(args[1]);
@@ -310,6 +311,12 @@ impl ExecNtHandler {
             driver_launch::resolve_hosted_device_file_name(
                 name16, captured.attributes & 0x40 != 0));
         let resolved = resolved.or(owned_resolution.as_ref());
+        let desired_access = match self.authorize_absolute_file_open(
+            resolved, name16, desired_access, previous_mode,
+        ) {
+            Ok(access) => access,
+            Err(status) => return status,
+        };
         if let Some(resolved) = resolved.filter(|_| !named_pipe) {
             if let Some(status) = self.create_registered_driver_peer_file_from_resolved(
                 resolved,

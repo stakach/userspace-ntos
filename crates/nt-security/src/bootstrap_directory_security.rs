@@ -13,6 +13,14 @@ const INHERIT_ONLY_OBJECT_AND_CONTAINER: u8 = 0x0b;
 
 /// Fixed kernel templates only; ordinary captured descriptors use the centralized parser.
 pub(super) fn directory_template(aces: &[(&[u8], u32, u8)]) -> Result<Vec<u8>, u32> {
+    descriptor_with_dacl(aces, 0)
+}
+
+/// A descriptor holding only a DACL of allow ACEs, with extra `control` bits.
+pub(super) fn descriptor_with_dacl(
+    aces: &[(&[u8], u32, u8)],
+    control: u16,
+) -> Result<Vec<u8>, u32> {
     let length = aces.iter().map(|(sid, _, _)| 8 + sid.len()).sum::<usize>() + 8;
     if length > u16::MAX as usize {
         return Err(crate::STATUS_INVALID_ACL);
@@ -38,7 +46,7 @@ pub(super) fn directory_template(aces: &[(&[u8], u32, u8)]) -> Result<Vec<u8>, u
         sacl: None,
         dacl_present: true,
         dacl: Some(&acl[..offset]),
-        control: SE_DACL_PRESENT,
+        control: SE_DACL_PRESENT | control,
     })
 }
 

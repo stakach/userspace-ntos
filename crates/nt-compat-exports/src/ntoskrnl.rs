@@ -25,6 +25,7 @@ pub const NTOSKRNL: &[ExportDescriptor] = &[
     e("PsGetProcessSessionId", Implemented, "reads the exact published EPROCESS session through the authenticated hosted-driver Ps broker"),
     // --- device / symlink / IRP (implemented by the runtime, M6–M7) ---
     e("IoCreateDevice", Implemented, ""),
+    e("IoCreateDeviceSecure", Implemented, "takes the WDK device SDDL subset or the device class overrides; malformed security makes no device"),
     e("IoDeleteDevice", Implemented, ""),
     e("IoCreateSymbolicLink", Implemented, ""),
     e("IoDeleteSymbolicLink", Implemented, ""),

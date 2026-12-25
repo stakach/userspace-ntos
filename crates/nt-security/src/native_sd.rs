@@ -35,6 +35,15 @@ pub use stored_object_security::{query_object_security, set_object_security};
 #[path = "public_default_security.rs"]
 mod public_default_security;
 pub use public_default_security::public_default_security_descriptor;
+#[path = "device_object_security.rs"]
+mod device_object_security;
+pub use device_object_security::{
+    assign_device_security, authorize_device_open, default_device_security_descriptor,
+    DeviceOpenTarget,
+};
+#[path = "device_sddl.rs"]
+mod device_sddl;
+pub use device_sddl::device_security_descriptor_from_sddl;
 #[path = "bootstrap_directory_security.rs"]
 mod bootstrap_directory_security;
 pub use bootstrap_directory_security::{assign_security_directory_security, assign_dos_devices_directory_security, dos_devices_security_descriptor};

@@ -184,6 +184,11 @@ pub struct FileRecord {
 }
 
 impl FileRecord {
+    /// This File is the device itself, with no name of its own below it.
+    pub(crate) fn names_device_itself(&self) -> bool {
+        self.file_name.as_units().is_empty() && self.parent_path.as_units().is_empty()
+    }
+
     /// Terminal CREATE alone determines whether the driver opened this File. Abandonment
     /// preserves CLOSE for a successful race, but a failed unopened File needs no driver CLOSE.
     pub(crate) fn complete_create(&mut self, status: nt_status::NtStatus, context: Option<u64>) {

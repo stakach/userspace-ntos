@@ -894,6 +894,8 @@ mod hosted_driver_rtl_create_user_thread;
 mod hosted_driver_kmutex;
 #[path = "hosted_driver_guarded_mutex.rs"]
 mod hosted_driver_guarded_mutex;
+#[path = "hosted_secure_device.rs"]
+mod hosted_secure_device;
 #[path = "hosted_driver_device_state.rs"]
 mod hosted_driver_device_state;
 pub(crate) use hosted_driver_pnp_notification::service as service_hosted_driver_pnp_notification;
@@ -6710,6 +6712,8 @@ const HOSTED_DEVICE_OP_START_NEXT_PACKET: u64 = 25;
 const HOSTED_DEVICE_OP_START_NEXT_PACKET_CALLBACK_RETURNED: u64 = 26;
 const HOSTED_DEVICE_OP_REGISTER_DRIVER_REINIT: u64 = 27;
 const HOSTED_DEVICE_OP_CLAIM_DRIVER_OBJECT: u64 = 42;
+/// CREATE with the new device's security staged on the argument page.
+const HOSTED_DEVICE_OP_CREATE_SECURE: u64 = 43;
 const HOSTED_DEVICE_OP_REGISTER_BOOT_DRIVER_REINIT: u64 = 39;
 const HOSTED_DEVICE_OP_GET_INTERFACE_BEGIN: u64 = 28;
 const HOSTED_DEVICE_OP_GET_INTERFACE_PULL: u64 = 29;
@@ -7749,16 +7753,16 @@ unsafe fn hosted_device_invalidate_relations(pdo: u64, relation_type: u32) {
     );
 }
 
-unsafe fn hosted_device_create(device: u64, driver: u64, extension_size: u64) -> (i32, u64) {
+unsafe fn hosted_device_create(op: u64, device: u64, driver: u64, extension_size: u64) -> (i32, u64) {
     let (info, status, value, reserved0, reserved1) = call_on4_raw(
-        (FSD_SERVICE_DEVICE_LABEL << 12) | 4, HOSTED_DEVICE_OP_CREATE, device, driver, extension_size,
+        (FSD_SERVICE_DEVICE_LABEL << 12) | 4, op, device, driver, extension_size,
     );
     if info != 4 {
         crate::provider_bugcheck::report(
             0xc4,
             [
                 FSD_SERVICE_DEVICE_LABEL,
-                HOSTED_DEVICE_OP_CREATE,
+                op,
                 info,
                 status,
             ],
@@ -7778,7 +7782,7 @@ unsafe fn hosted_device_create(device: u64, driver: u64, extension_size: u64) ->
                 0xc4,
                 [
                     FSD_SERVICE_DEVICE_LABEL,
-                    HOSTED_DEVICE_OP_CREATE,
+                    op,
                     device,
                     status as u32 as u64,
                 ],
@@ -7788,7 +7792,7 @@ unsafe fn hosted_device_create(device: u64, driver: u64, extension_size: u64) ->
             0xc4,
             [
                 FSD_SERVICE_DEVICE_LABEL,
-                HOSTED_DEVICE_OP_CREATE,
+                op,
                 status,
                 value,
             ],
@@ -8667,6 +8671,25 @@ extern "win64" fn s_io_create_device(
     dev_out: u64,
 ) -> i32 {
     unsafe {
+        create_component_device(
+            drv, ext_size, name, dev_type, chars, excl, HOSTED_DEVICE_OP_CREATE, dev_out,
+        )
+    }
+}
+
+/// Make the DEVICE_OBJECT and have root create the device with `op`: a plain CREATE, or
+/// CREATE_SECURE with its security already staged.
+unsafe fn create_component_device(
+    drv: u64,
+    ext_size: u32,
+    name: u64,
+    dev_type: u32,
+    chars: u32,
+    excl: u8,
+    op: u64,
+    dev_out: u64,
+) -> i32 {
+    unsafe {
         if drv == 0 || dev_out == 0 {
             trace_hosted_device_api_refusal(
                 b"create", 1, drv, name, u64::from(ext_size), STATUS_INVALID_PARAMETER);
@@ -8716,7 +8739,7 @@ extern "win64" fn s_io_create_device(
             }
         };
         let dev = projection.device_object();
-        let (status, canonical_device_id) = hosted_device_create(dev, drv, ext_size as u64);
+        let (status, canonical_device_id) = hosted_device_create(op, dev, drv, ext_size as u64);
         if status < 0 || canonical_device_id == 0 {
             let failure_status = if status < 0 { status } else { STATUS_INVALID_DEVICE_REQUEST };
             trace_hosted_device_api_refusal(
@@ -39497,6 +39520,10 @@ fn register_fsd_trampolines() -> bool {
         s_io_create_device as *const () as usize as u64,
     );
     reg.bind(
+        "IoCreateDeviceSecure",
+        hosted_secure_device::io_create_device_secure as *const () as usize as u64,
+    );
+    reg.bind(
         "IoEnumerateDeviceObjectList",
         hosted_driver_device_enumeration::s_io_enumerate_device_object_list as *const () as usize as u64,
     );
@@ -47302,6 +47329,55 @@ pub(crate) fn registered_device_for_file_target(
     target: nt_object_client::FilePathTarget,
 ) -> Result<(u64, alloc::vec::Vec<u16>), u32> {
     hosted_io_create_file_ingress::from_resolved_file_target(target)
+}
+
+pub(crate) fn device_opened_directly(file_id: u64) -> Result<Option<u64>, u32> {
+    io_manager_mut()
+        .device_opened_directly(FileId(file_id))
+        .map(|device| device.map(|device| device.raw()))
+        .map_err(|status| status.raw() as u32)
+}
+
+pub(crate) fn query_device_security(
+    device_id: u64,
+    security_information: u32,
+) -> Result<alloc::vec::Vec<u8>, u32> {
+    let stored = io_manager_mut()
+        .device_security(nt_io_manager::DeviceId(device_id))
+        .map_err(|status| status.raw() as u32)?;
+    nt_security::query_object_security(Some(stored), security_information)
+}
+
+pub(crate) fn set_device_security(
+    device_id: u64,
+    security_information: u32,
+    modification: &[u8],
+) -> Result<(), u32> {
+    let _durable = crate::allocator::enter_durable();
+    let pnp = unsafe { hosted_pnp_manager_mut() };
+    io_manager_mut()
+        .set_device_security(
+            nt_io_manager::DeviceId(device_id),
+            |device| pnp.devnode_identity_for_pdo(device.raw()).is_some(),
+            security_information,
+            modification,
+        )
+        .map_err(|status| status.raw() as u32)
+}
+
+/// The stored security of a device and what `IopParseDevice` looks at on it.
+pub(crate) fn device_open_security(
+    device_id: u64,
+    device_itself: bool,
+) -> Result<(alloc::vec::Vec<u8>, nt_security::DeviceOpenTarget), u32> {
+    let (descriptor, target) = io_manager_mut()
+        .device_open_security(nt_io_manager::DeviceId(device_id), device_itself)
+        .map_err(|status| status.raw() as u32)?;
+    let mut copy = alloc::vec::Vec::new();
+    copy.try_reserve_exact(descriptor.len())
+        .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES.raw() as u32)?;
+    copy.extend_from_slice(descriptor);
+    Ok((copy, target))
 }
 
 pub(crate) fn require_registered_kernel_filesystem_device(device_id: u64) -> Result<(), u32> {
@@ -65554,6 +65630,7 @@ pub(crate) fn service_hosted_device(
             | HOSTED_DEVICE_OP_CLAIM_PORT_RANGE
             | HOSTED_DEVICE_OP_INVALIDATE_RELATIONS
             | HOSTED_DEVICE_OP_CREATE
+            | HOSTED_DEVICE_OP_CREATE_SECURE
             | HOSTED_DEVICE_OP_ATTACH
             | HOSTED_DEVICE_OP_DETACH
             | HOSTED_DEVICE_OP_DELETE
@@ -65660,6 +65737,7 @@ pub(crate) fn service_hosted_device(
     if matches!(
         op,
         HOSTED_DEVICE_OP_CREATE
+            | HOSTED_DEVICE_OP_CREATE_SECURE
             | HOSTED_DEVICE_OP_ATTACH
             | HOSTED_DEVICE_OP_DETACH
             | HOSTED_DEVICE_OP_DELETE
@@ -65895,7 +65973,7 @@ pub(crate) fn service_hosted_device(
             Err(status) => (status.raw(), 0, 0, 0),
         };
     }
-    if op == HOSTED_DEVICE_OP_CREATE {
+    if op == HOSTED_DEVICE_OP_CREATE || op == HOSTED_DEVICE_OP_CREATE_SECURE {
         let Some((_instance, inst)) = instance_for_pump_channel(ch, active_reply_cap) else {
             return (STATUS_ACCESS_DENIED, 0, 0, 0);
         };
@@ -65905,6 +65983,14 @@ pub(crate) fn service_hosted_device(
         };
         let Ok(extension_size) = u32::try_from(arg3) else {
             return (STATUS_INVALID_PARAMETER, 0, 0, 0);
+        };
+        let security = if op == HOSTED_DEVICE_OP_CREATE_SECURE {
+            match unsafe { hosted_secure_device::staged_creator_descriptor(inst.exec_arg_va) } {
+                Ok(security) => Some(security),
+                Err(status) => return (status, 0, 0, 0),
+            }
+        } else {
+            None
         };
         let raw_name_len =
             unsafe { read_volatile((ch.shared_va + SH_DEVICE_NAME_LEN) as *const u16) };
@@ -66010,14 +66096,22 @@ pub(crate) fn service_hosted_device(
             Ok(slot) => slot,
             Err(status) => return (status.raw(), 0, 0, 0),
         };
-        let device_id = match io_manager_mut().create_device(
-            driver_id,
-            name.as_ref(),
+        let (device_type, characteristics, flags) = (
             DeviceType(native.0),
             DeviceCharacteristics::from_bits_retain(native.2),
             DeviceFlags::from_bits_retain(native.1),
-            extension_size,
-        ) {
+        );
+        let io = io_manager_mut();
+        let created = match &security {
+            Some(security) => io.create_device_secure(
+                driver_id, name.as_ref(), device_type, characteristics, flags, extension_size,
+                security,
+            ),
+            None => io.create_device(
+                driver_id, name.as_ref(), device_type, characteristics, flags, extension_size,
+            ),
+        };
+        let device_id = match created {
             Ok(device_id) => device_id,
             Err(status) => {
                 unsafe { hosted_add_device_rollback::cancel_created(rollback_slot) };

@@ -332,15 +332,27 @@ pub fn authorize_duplicate_object_widening<D: AsRef<[u8]>>(
     })
 }
 
-fn authorize_open(
+/// `IopParseDevice`'s check of an open by absolute path, as the calling thread at its
+/// PreviousMode. Returns the access the open carries on with.
+pub fn authorize_device_open(
     pm: &ProcessManager,
     tokens: &mut TokenStore,
     caller: NativeHandleCaller,
-    check: impl FnOnce(
-        &CapturedSubjectTokens<'_>,
-        nt_security::ProcessorMode,
-    ) -> Result<AccessCheckResult, u32>,
-) -> Result<AccessCheckResult, u32> {
+    descriptor: &[u8],
+    target: nt_security::DeviceOpenTarget,
+    desired_access: u32,
+) -> Result<u32, u32> {
+    authorize_open(pm, tokens, caller, |subject, mode| {
+        nt_security::authorize_device_open(subject, descriptor, target, desired_access, mode)
+    })
+}
+
+fn authorize_open<T>(
+    pm: &ProcessManager,
+    tokens: &mut TokenStore,
+    caller: NativeHandleCaller,
+    check: impl FnOnce(&CapturedSubjectTokens<'_>, nt_security::ProcessorMode) -> Result<T, u32>,
+) -> Result<T, u32> {
     let mut subject = NativeCallerSubject::capture(pm, tokens, caller)?;
     let result = subject
         .resolve(tokens)

@@ -40,6 +40,8 @@ pub(crate) struct PendingNativeFileTargetOpen {
     ea: Vec<u8>,
     reference: NativeThreadProcessReference,
     caller: NativeHandleCaller,
+    /// The mode the service was called from; `caller` above only holds the thread and process.
+    previous_mode: nt_syscall::ProcessorMode,
     pi: usize,
     tid: u64,
     badge: u64,
@@ -71,6 +73,7 @@ pub(crate) unsafe fn capture(
     captured: CapturedFileObjectAttributes,
     name: &[u16],
     ea: Vec<u8>,
+    previous_mode: nt_syscall::ProcessorMode,
 ) -> Result<(), u32> {
     assert!(handler.pending_native_file_target_transfer.is_none());
     let caller = handler.native_handle_caller(nt_syscall::ProcessorMode::KernelMode)?;
@@ -88,7 +91,7 @@ pub(crate) unsafe fn capture(
     owned_args.extend_from_slice(args);
     owned_name.extend_from_slice(name);
     handler.pending_native_file_target_transfer = Some(PendingNativeFileTargetOpen {
-        kind, args: owned_args, captured, name: owned_name, ea, reference, caller,
+        kind, args: owned_args, captured, name: owned_name, ea, reference, caller, previous_mode,
         pi: handler.pi, tid: handler.current_tid, badge: handler.current_badge,
         resume_ip: handler.current_resume_ip, sp: handler.current_sp,
         flags: handler.current_flags, native_call_transport: handler.current_native_call_transport,
@@ -264,12 +267,13 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
                     let status = match work.kind {
                         Kind::Open => handler.nt_open_file_captured(
                             &work.args, &work.captured, FileParseRoot::Absolute,
-                            &work.name, Some(&resolved)),
+                            &work.name, Some(&resolved), work.previous_mode),
                         Kind::Create => handler.nt_create_file_captured(
                             &work.args, &work.captured, FileParseRoot::Absolute,
-                            &work.name, &work.ea, Some(&resolved)),
+                            &work.name, &work.ea, Some(&resolved), work.previous_mode),
                         Kind::Mailslot(parameters) => handler.nt_create_mailslot_file_captured(
-                            &work.args, parameters, &work.captured, &work.name, &resolved),
+                            &work.args, parameters, &work.captured, &work.name, &resolved,
+                            work.previous_mode),
                     };
                     let transferred = crate::service_sec_image::finish_preparked_file_target_dispatch(
                         handler, status, work.reply, work.native_call_transport,

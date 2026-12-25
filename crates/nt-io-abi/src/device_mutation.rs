@@ -97,6 +97,85 @@ impl DeviceMutationReply {
     }
 }
 
+/// How a secure CREATE names the new device's security.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceSecurityForm {
+    /// UTF-16 SDDL text.
+    Sddl,
+    /// A self-relative security descriptor.
+    Descriptor,
+}
+
+/// Precedes the security bytes on the component's argument page.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DeviceSecurityHeader {
+    pub form: DeviceSecurityForm,
+    pub length: u32,
+}
+
+impl DeviceSecurityHeader {
+    pub const SIZE: usize = 8;
+
+    pub fn encode(self) -> [u8; Self::SIZE] {
+        let form: u32 = match self.form {
+            DeviceSecurityForm::Sddl => 1,
+            DeviceSecurityForm::Descriptor => 2,
+        };
+        let mut bytes = [0; Self::SIZE];
+        bytes[..4].copy_from_slice(&form.to_le_bytes());
+        bytes[4..].copy_from_slice(&self.length.to_le_bytes());
+        bytes
+    }
+
+    /// `None` for an unknown form, or a length that is zero, above `capacity`, or for text not
+    /// a whole number of UTF-16 units.
+    pub fn decode(bytes: [u8; Self::SIZE], capacity: usize) -> Option<Self> {
+        let [a, b, c, d, e, f, g, h] = bytes;
+        let form = match u32::from_le_bytes([a, b, c, d]) {
+            1 => DeviceSecurityForm::Sddl,
+            2 => DeviceSecurityForm::Descriptor,
+            _ => return None,
+        };
+        let length = u32::from_le_bytes([e, f, g, h]);
+        let whole = form == DeviceSecurityForm::Descriptor || length % 2 == 0;
+        (length != 0 && length as usize <= capacity && whole).then_some(Self { form, length })
+    }
+}
+
+#[cfg(test)]
+mod device_security_header_tests {
+    use super::*;
+
+    #[test]
+    fn a_header_round_trips_and_refuses_a_bad_form_or_length() {
+        for (form, length) in [
+            (DeviceSecurityForm::Sddl, 6),
+            (DeviceSecurityForm::Descriptor, 21),
+        ] {
+            let header = DeviceSecurityHeader { form, length };
+            assert_eq!(
+                DeviceSecurityHeader::decode(header.encode(), 21),
+                Some(header)
+            );
+            assert_eq!(
+                DeviceSecurityHeader::decode(header.encode(), length as usize - 1),
+                None
+            );
+            let empty = DeviceSecurityHeader { form, length: 0 };
+            assert_eq!(DeviceSecurityHeader::decode(empty.encode(), 21), None);
+        }
+        let odd = DeviceSecurityHeader {
+            form: DeviceSecurityForm::Sddl,
+            length: 7,
+        };
+        assert_eq!(DeviceSecurityHeader::decode(odd.encode(), 21), None);
+        assert_eq!(
+            DeviceSecurityHeader::decode([3, 0, 0, 0, 2, 0, 0, 0], 21),
+            None
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -71,6 +71,7 @@ impl ExecNtHandler {
                     args,
                     parameters,
                     captured.attributes,
+                    nt_ulong_arg(args[1]),
                     name16,
                     Ok((device_id, Some(file_id), None)),
                 );
@@ -91,12 +92,15 @@ impl ExecNtHandler {
                 captured.clone(),
                 name16,
                 alloc::vec::Vec::new(),
+                previous_mode,
             ) {
                 Ok(()) => STATUS_PENDING,
                 Err(status) => status,
             };
         }
-        self.nt_create_mailslot_file_captured(args, parameters, &captured, name16, &resolved)
+        self.nt_create_mailslot_file_captured(
+            args, parameters, &captured, name16, &resolved, previous_mode,
+        )
     }
 
     /// Continue from validated, copied inputs once the name is resolved to a device.
@@ -107,12 +111,21 @@ impl ExecNtHandler {
         captured: &CapturedFileObjectAttributes,
         name16: &[u16],
         resolved: &Result<(u64, alloc::vec::Vec<u16>), u32>,
+        previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
+        let desired_access = match self.authorize_absolute_file_open(
+            Some(resolved), name16, nt_ulong_arg(args[1]), previous_mode,
+        ) {
+            Ok(access) => access,
+            Err(status) => return status,
+        };
         let target = match resolved {
             Ok((device_id, leaf)) => Ok((*device_id, None, Some(leaf.as_slice()))),
             Err(status) => Err(*status),
         };
-        self.create_mailslot_from_target(args, parameters, captured.attributes, name16, target)
+        self.create_mailslot_from_target(
+            args, parameters, captured.attributes, desired_access, name16, target,
+        )
     }
 
     unsafe fn create_mailslot_from_target(
@@ -120,6 +133,7 @@ impl ExecNtHandler {
         args: &[u64],
         parameters: MailslotParameters,
         object_attributes: u32,
+        desired_access: u32,
         name16: &[u16],
         target: Result<(u64, Option<u64>, Option<&[u16]>), u32>,
     ) -> u32 {
@@ -128,7 +142,7 @@ impl ExecNtHandler {
             CreateEndpoint::Mailslot(parameters),
             name16,
             object_attributes,
-            nt_ulong_arg(args[1]),
+            desired_access,
             SHARE_ACCESS,
             nt_fs::FILE_CREATE,
             0,
