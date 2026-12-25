@@ -1,6 +1,8 @@
 //! Provider-originated RoutedFile close, retained through canonical CLEANUP and Reply ACK.
 
 use crate::*;
+use crate::provider_file_handles::{release_handle_reference, with_file_completion};
+use crate::service_sec_image::with_provider_process_manager;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_process::native_handle::{NativeCloseError, NativeHandleCaller, NativeThreadProcessReference};
 
@@ -64,7 +66,7 @@ pub(crate) unsafe fn submit(
         Ok(reply) => reply,
         _ => return ready(nt_process::STATUS_INVALID_HANDLE),
     };
-    let admitted = crate::service_sec_image::with_provider_process_manager(|pm| {
+    let admitted = with_provider_process_manager(|pm| {
         pm.validate_native_handle_caller(caller)?;
         let (file_id, device_id) = pm.lookup_native_routed_file_handle(caller, handle, 0)?;
         let target = pm.inspect_native_close_target(caller, handle)?;
@@ -82,7 +84,7 @@ pub(crate) unsafe fn submit(
     let capture = match crate::driver_launch::hosted_file_capture::capture(file_id, device_id, grant) {
         Ok(capture) => capture,
         Err(status) => {
-            crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+            with_provider_process_manager(|pm| actor.release(pm))
                 .expect("unsubmitted RoutedFile close actor");
             return ready(status);
         }
@@ -92,7 +94,7 @@ pub(crate) unsafe fn submit(
     });
     if slot.is_none() && (&mut *core::ptr::addr_of_mut!(WORK)).try_reserve(1).is_err() {
         drop(capture);
-        crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+        with_provider_process_manager(|pm| actor.release(pm))
             .expect("unsubmitted RoutedFile close actor");
         return ready(STATUS_NO_MEMORY);
     }
@@ -100,7 +102,7 @@ pub(crate) unsafe fn submit(
         Ok(token) => token,
         Err(_) => {
             drop(capture);
-            crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+            with_provider_process_manager(|pm| actor.release(pm))
                 .expect("unsubmitted RoutedFile close actor");
             return ready(STATUS_NO_MEMORY);
         }
@@ -124,7 +126,7 @@ pub(crate) unsafe fn submit(
         let mut work = (&mut *core::ptr::addr_of_mut!(WORK))[index]
             .take().expect("unparked RoutedFile close");
         work.capture.take();
-        crate::service_sec_image::with_provider_process_manager(|pm| {
+        with_provider_process_manager(|pm| {
             work.actor.take().expect("unparked RoutedFile close actor").release(pm)
         }).expect("unparked RoutedFile close actor");
         return ready(STATUS_NO_MEMORY);
@@ -160,18 +162,18 @@ impl Work {
         runtime::retained_service_cancelled(self.route, self.dispatch, self.reply, self.token)
     }
 
-    unsafe fn release_actor(&mut self, handler: &mut ExecNtHandler) {
-        self.actor.take().expect("retained RoutedFile close actor")
-            .release(&mut handler.pm)
+    unsafe fn release_actor(&mut self) {
+        let mut actor = self.actor.take().expect("retained RoutedFile close actor");
+        with_provider_process_manager(|pm| actor.release(pm))
             .expect("retained RoutedFile close actor identity");
     }
 
-    unsafe fn finish_cancelled(&mut self, handler: &mut ExecNtHandler) -> bool {
+    unsafe fn finish_cancelled(&mut self) -> bool {
         self.capture.take();
         runtime::acknowledge_retained_service_cancellation(
             self.route, self.dispatch, self.reply, self.token,
         ).expect("sealed RoutedFile close cancellation");
-        self.release_actor(handler);
+        self.release_actor();
         true
     }
 
@@ -189,7 +191,7 @@ impl Work {
         crate::provider_bugcheck::stop(report)
     }
 
-    unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> bool {
+    unsafe fn advance(&mut self) -> bool {
         if self.reply_entered {
             let acknowledged = runtime::reconcile_retained_service_reply(
                 self.route, self.dispatch, self.reply, self.token,
@@ -198,25 +200,25 @@ impl Work {
                 runtime::retire_stopped_acknowledged_retained_service(
                     self.route, self.dispatch, self.reply, self.token,
                 ).expect("acknowledged RoutedFile close Reply retirement");
-                self.release_actor(&mut *handler);
+                self.release_actor();
                 return true;
             }
-            if self.cancelled() { return self.finish_cancelled(&mut *handler); }
+            if self.cancelled() { return self.finish_cancelled(); }
             return false;
         }
         if !self.close_entered {
-            if self.cancelled() { return self.finish_cancelled(&mut *handler); }
-            if let Err(status) = self.actor.as_ref().expect("retained RoutedFile close actor")
-                .validate(&(*handler).pm)
-            {
+            if self.cancelled() { return self.finish_cancelled(); }
+            if let Err(status) = with_provider_process_manager(|pm| {
+                self.actor.as_ref().expect("retained RoutedFile close actor").validate(pm)
+            }) {
                 self.close_entered = true;
                 self.capture.take();
                 self.status = Some(status);
                 return false;
             }
-            self.needs_cleanup = match (*handler).file_completion
-                .cleanup_required_on_handle_close(self.file_id)
-            {
+            self.needs_cleanup = match with_file_completion(|completion| {
+                completion.cleanup_required_on_handle_close(self.file_id)
+            }) {
                 Ok(needed) => needed,
                 Err(status) => {
                     self.close_entered = true;
@@ -244,16 +246,18 @@ impl Work {
             };
             let lifecycle_reserved = if peer_cleanup {
                 let reserved = (|| {
-                    let executor = (*handler).pm.capture_native_handle_caller(
-                        self.caller.original_thread(), nt_types::AccessMode::KernelMode,
-                    )?;
-                    let requestor = (*handler).pm.reference_native_requestor(executor)?;
+                    let (executor, requestor) = with_provider_process_manager(|pm| {
+                        let executor = pm.capture_native_handle_caller(
+                            self.caller.original_thread(), nt_types::AccessMode::KernelMode,
+                        )?;
+                        Ok((executor, pm.reference_native_requestor(executor)?))
+                    })?;
                     match crate::driver_launch::reserve_hosted_file_lifecycle(
                         self.file_id, executor, requestor,
                     ) {
                         Ok(()) => Ok(()),
                         Err((status, mut requestor)) => {
-                            requestor.release(&mut (*handler).pm)?;
+                            with_provider_process_manager(|pm| requestor.release(pm))?;
                             Err(status.raw() as u32)
                         }
                     }
@@ -271,7 +275,10 @@ impl Work {
                 false
             };
             self.close_entered = true;
-            match (*handler).pm.close_native_routed_file_handle(self.caller, self.handle) {
+            let closed = with_provider_process_manager(|pm| {
+                Ok(pm.close_native_routed_file_handle(self.caller, self.handle))
+            }).unwrap_or_else(|status| Err(NativeCloseError::Status(status)));
+            match closed {
                 Ok((file, device)) => {
                     assert_eq!((file, device), (self.file_id, self.device_id));
                     crate::driver_launch::win32k_file_owners::handle_closed(
@@ -280,7 +287,7 @@ impl Work {
                     // The File still has its handle reference. Drop this temporary pointer
                     // before last-handle release starts and pumps CLEANUP/CLOSE inline.
                     self.capture.take();
-                    (*handler).release_file_handle_reference(file);
+                    release_handle_reference(file);
                     if lifecycle_reserved {
                         crate::driver_launch::pump_hosted_file_lifecycle();
                     } else if self.needs_cleanup {
@@ -317,7 +324,7 @@ impl Work {
             crate::driver_launch::pump_hosted_file_lifecycle();
             self.status = Some(0);
         }
-        if self.cancelled() { return self.finish_cancelled(&mut *handler); }
+        if self.cancelled() { return self.finish_cancelled(); }
         self.reply_entered = true;
         let _ = runtime::wake_service(
             self.route, self.dispatch, self.reply, self.token,
@@ -328,7 +335,7 @@ impl Work {
 }
 
 /// A moved-out row prevents nested dispatch from replaying its table removal.
-unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_only: bool) -> bool {
+unsafe fn redrive_one(nested_only: bool) -> bool {
     let _durable = crate::allocator::enter_durable();
     let count = (&*core::ptr::addr_of!(WORK)).len();
     if count == 0 { return false; }
@@ -352,7 +359,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_only: bool) -> bool {
     let lifecycle_progress = nested_only && work.close_entered && work.status.is_none()
         && !work.cancelled()
         && crate::driver_launch::redrive_nested_hosted_file_lifecycle(work.file_id);
-    let done = work.advance(handler);
+    let done = work.advance();
     let progressed = done || lifecycle_progress
         || before != (work.close_entered, work.status, work.reply_entered);
     if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
@@ -367,11 +374,10 @@ pub(crate) unsafe fn nested_work_ready() -> bool {
     })
 }
 
-pub(crate) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
-    if handler.is_null() { return false; }
-    redrive_one(handler, true)
+pub(crate) unsafe fn redrive_nested_ready() -> bool {
+    redrive_one(true)
 }
 
-pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
-    let _ = redrive_one(handler, false);
+pub(crate) unsafe fn redrive() {
+    let _ = redrive_one(false);
 }

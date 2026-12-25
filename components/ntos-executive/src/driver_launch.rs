@@ -74043,8 +74043,8 @@ pub(crate) fn service_win32k_io_create_file(
     }
 }
 
-pub(crate) unsafe fn redrive_hosted_driver_io_create_file(handler: *mut ExecNtHandler) {
-    hosted_io_create_file_work::redrive(handler);
+pub(crate) unsafe fn redrive_hosted_driver_io_create_file() {
+    hosted_io_create_file_work::redrive();
 }
 
 pub(crate) unsafe fn hosted_win32k_create_capture_next_deadline() -> Option<u64> {
@@ -74059,8 +74059,8 @@ pub(crate) unsafe fn nested_hosted_driver_create_ready() -> bool {
     hosted_io_create_file_work::nested_work_ready()
 }
 
-pub(crate) unsafe fn redrive_nested_hosted_driver_create(handler: *mut ExecNtHandler) -> bool {
-    hosted_io_create_file_work::redrive_nested_ready(handler)
+pub(crate) unsafe fn redrive_nested_hosted_driver_create() -> bool {
+    hosted_io_create_file_work::redrive_nested_ready()
 }
 
 pub(crate) unsafe fn service_hosted_driver_zw_fs_control_file(

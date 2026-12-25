@@ -8980,6 +8980,11 @@ pub(crate) unsafe fn service_hosted_driver_thread_priority(
 
 /// Serialized memory-only ownership operation, across the bootstrap-to-live Ps store transfer.
 /// No manager borrow may escape the callback or span IPC/reentrant dispatch.
+/// The live runtime handler, or none while the bootstrap stores still own its state.
+pub(crate) unsafe fn registered_handler() -> Option<&'static mut ExecNtHandler> {
+    (SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler).as_mut()
+}
+
 pub(crate) unsafe fn with_provider_process_manager<R>(
     operation: impl FnOnce(&mut nt_process::ProcessManager) -> Result<R, u32>,
 ) -> Result<R, u32> {
@@ -9632,7 +9637,7 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
     // Check each owner immediately before entry. A runner may reserve a large Work frame even
     // when its row is not ready, so never enter a later runner after one has progressed.
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_driver_create_ready(),
-        || unsafe { crate::driver_launch::redrive_nested_hosted_driver_create(handler) }) { return (pass, true); }
+        || unsafe { crate::driver_launch::redrive_nested_hosted_driver_create() }) { return (pass, true); }
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_query_path_ready(),
         || unsafe { crate::driver_launch::redrive_nested_hosted_query_path(handler) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_internal_control_ready(),
@@ -9661,7 +9666,7 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_file_lifecycle_work_ready(),
         || crate::driver_launch::redrive_nested_hosted_file_lifecycle_work()) { return (pass, true); }
     if nested_runner(&mut pass, crate::hosted_routed_file_close_work::nested_work_ready(),
-        || unsafe { crate::hosted_routed_file_close_work::redrive_nested_ready(handler) }) { return (pass, true); }
+        || unsafe { crate::hosted_routed_file_close_work::redrive_nested_ready() }) { return (pass, true); }
     if crate::spawn_hosts::shared_ingress::owner::runtime::nested::drain_source_ioctl_parent(handler) {
         return (nt_component_suspension::fold_nested_child_redrive(pass,
             nt_component_suspension::NestedChildRedrive::Progressed), true);
@@ -15323,12 +15328,23 @@ unsafe fn synchronous_file_wait_park(
 /// reference. This is bookkeeping only: the retained lifecycle runner enters the
 /// driver after this handler borrow ends, including from a held nested pump.
 pub(crate) unsafe fn start_file_cleanup(nt_handler: &mut ExecNtHandler, file_id: u64) {
-    let first_start = nt_handler
-        .file_completion
+    if begin_file_cleanup_lifecycle(&mut nt_handler.file_completion, file_id) {
+        // CLEANUP can complete retained reads/listens. Their ordinary completion
+        // owners must publish and ACK before the manager is allowed to send CLOSE.
+        nt_handler.pipe_endpoint_progress = true;
+    }
+}
+
+/// Queue the driver's CLEANUP once. Returns whether this call was the one that queued it.
+pub(crate) unsafe fn begin_file_cleanup_lifecycle(
+    file_completion: &mut ExecFileCompletion,
+    file_id: u64,
+) -> bool {
+    let first_start = file_completion
         .mark_cleanup_lifecycle_started(file_id)
         .expect("File cleanup started without its Busy/reference owner");
     if !first_start {
-        return;
+        return false;
     }
 
     // FsContext is mutable driver payload, so retire the auxiliary endpoint
@@ -15341,10 +15357,8 @@ pub(crate) unsafe fn start_file_cleanup(nt_handler: &mut ExecNtHandler, file_id:
     }
     driver_launch::release_hosted_file(file_id)
         .expect("canonical File cleanup was rejected before driver acceptance");
-    // CLEANUP can complete retained reads/listens. Their ordinary completion
-    // owners must publish and ACK before the manager is allowed to send CLOSE.
-    nt_handler.pipe_endpoint_progress = true;
     FILE_IO_DELIVERY_RETRY_PENDING.store(true, Ordering::Release);
+    true
 }
 
 /// Retire manager-complete cleanup owners without allocating or manufacturing a

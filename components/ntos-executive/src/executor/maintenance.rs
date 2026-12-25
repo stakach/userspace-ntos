@@ -1353,7 +1353,7 @@ pub(super) unsafe fn maintain(
         crate::service_sec_image::redrive_win32k_process_query(&*nt_handler);
         crate::provider_directory_broker::redrive(nt_handler as *mut _);
         crate::provider_mm_section_objects::redrive(nt_handler as *mut _);
-        crate::driver_launch::redrive_hosted_driver_io_create_file(nt_handler as *mut _);
+        crate::driver_launch::redrive_hosted_driver_io_create_file();
         crate::driver_launch::redrive_hosted_query_path_forward(nt_handler as *mut _);
         crate::driver_launch::redrive_hosted_internal_control_forward(nt_handler as *mut _);
         crate::driver_launch::redrive_hosted_buffered_control_forward(nt_handler as *mut _);
@@ -1435,7 +1435,7 @@ pub(super) unsafe fn maintain(
         crate::driver_launch::redrive_hosted_driver_zw_read_query_file(nt_handler as *mut _);
         #[cfg(feature = "source-irp-integration")]
         crate::win32k_glue::source_irp_integration::redrive(nt_handler as *mut _);
-        crate::hosted_routed_file_close_work::redrive(&mut nt_handler);
+        crate::hosted_routed_file_close_work::redrive();
         crate::driver_launch::hosted_consumer_file_objects::redrive();
         crate::driver_launch::win32k_file_owners::redrive();
         crate::provider_file_wait::redrive(&mut nt_handler);

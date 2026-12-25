@@ -4481,7 +4481,7 @@ impl ExecNtHandler {
         write_field!(mutants, nt_kernel_exec::MutantStore::with_capacity(192));
         write_field!(global_atoms, None);
         write_field!(io_completion_ports, ExecIoCompletionPorts::reset());
-        write_field!(file_completion, ExecFileCompletion::reset());
+        write_field!(file_completion, ExecFileCompletion::adopt());
         write_field!(readonly_file_opens, ExecReadOnlyFileOpens::reset());
         write_field!(byte_range_locks, nt_fs::ByteRangeLockTable::new());
         write_field!(
@@ -13242,22 +13242,13 @@ impl ExecNtHandler {
         release: nt_io_completion::FileReferenceRelease,
     ) {
         if release.cleanup_required {
-            // SAFETY: the serialized final handle release precedes CLEANUP reentry.
-            unsafe { driver_launch::win32k_file_owners::mark_last_handle_closed(file_id) };
-            unsafe { driver_launch::hosted_consumer_file_objects::last_handle_closed(file_id) }
-                .expect("final File handle release retains exact consumer projections");
             let _ = self.install_pipe_diagnostic.retire_server_file(file_id);
             self.rpc_op6_client_capture.retire_file(file_id);
-            match self
-                .file_completion
-                .begin_cleanup(file_id)
-                .expect("last File handle lost its cleanup policy owner")
-            {
-                nt_io_completion::FileIoAcquireResult::Bypassed
-                | nt_io_completion::FileIoAcquireResult::Acquired => unsafe {
+            // SAFETY: the serialized final handle release precedes CLEANUP reentry.
+            unsafe {
+                if self.file_completion.acquire_last_handle_cleanup(file_id) {
                     crate::service_sec_image::start_file_cleanup(self, file_id);
-                },
-                nt_io_completion::FileIoAcquireResult::Contended { .. } => {}
+                }
             }
         }
         if let Some(port_id) = release.port_id {

@@ -66,6 +66,7 @@ mod mutable_hive_edit_route;
 mod mutable_hive_mutation_work;
 mod mutable_hive_prepared_edit;
 mod hosted_routed_file_close_work;
+mod provider_file_handles;
 mod registry_key_targets;
 mod registry_security_audit;
 mod diagnostic_receipt_budget;
@@ -26487,12 +26488,25 @@ struct ExecFileCompletion {
 }
 
 impl ExecFileCompletion {
-    fn reset() -> Self {
-        let table = core::ptr::addr_of_mut!(FILE_COMPLETION_WORK);
-        // SAFETY: service_sec_image is serialized. A previous handler has been dropped before this
-        // wrapper is reissued, so no other table reference exists.
-        unsafe { (&mut *table).clear() };
-        Self { table }
+    /// The table starts empty and keeps every row a boot driver published before this wrapper
+    /// existed. Root work is serialized, so no other table reference is live here.
+    fn adopt() -> Self {
+        Self { table: core::ptr::addr_of_mut!(FILE_COMPLETION_WORK) }
+    }
+
+    /// Whether CLEANUP may start now. A synchronous File still in use grants it later.
+    unsafe fn acquire_last_handle_cleanup(&mut self, file_id: u64) -> bool {
+        // SAFETY: the serialized final handle release precedes CLEANUP reentry.
+        driver_launch::win32k_file_owners::mark_last_handle_closed(file_id);
+        driver_launch::hosted_consumer_file_objects::last_handle_closed(file_id)
+            .expect("final File handle release retains exact consumer projections");
+        match self.begin_cleanup(file_id)
+            .expect("last File handle lost its cleanup policy owner")
+        {
+            nt_io_completion::FileIoAcquireResult::Bypassed
+            | nt_io_completion::FileIoAcquireResult::Acquired => true,
+            nt_io_completion::FileIoAcquireResult::Contended { .. } => false,
+        }
     }
 
     fn reserve_file_handle_publication(
