@@ -264,7 +264,7 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
                 handler, work.pi, work.tid, work.badge, work.resume_ip, work.sp,
                 work.flags, work.native_call_transport, work.service_number,
                 |handler| {
-                    let status = match work.kind {
+                    let status = handler.with_previous_mode(work.previous_mode, |handler| match work.kind {
                         Kind::Open => handler.nt_open_file_captured(
                             &work.args, &work.captured, FileParseRoot::Absolute,
                             &work.name, Some(&resolved), work.previous_mode),
@@ -274,7 +274,7 @@ unsafe fn step(handler: &mut ExecNtHandler, work: &mut PendingNativeFileTargetOp
                         Kind::Mailslot(parameters) => handler.nt_create_mailslot_file_captured(
                             &work.args, parameters, &work.captured, &work.name, &resolved,
                             work.previous_mode),
-                    };
+                    });
                     let transferred = crate::service_sec_image::finish_preparked_file_target_dispatch(
                         handler, status, work.reply, work.native_call_transport,
                         work.resume_ip, work.sp, work.flags,
