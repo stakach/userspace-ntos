@@ -3,6 +3,7 @@
 use super::*;
 use super::settlement_fault::retain_orphan;
 use hosted_file_dispatch::FileDispatchContinuation;
+use nt_types::AccessMode;
 use nt_io_manager::detached_file_irp::{
     ExternalFileIrpBuffers, ExternalFileIrpCancelPhase, ExternalFileIrpCancelReturn,
     ExternalFileIrpCompletionInvocation, ExternalFileIrpCompletionReturn,
@@ -202,6 +203,8 @@ impl AdmissionReceipt {
 
 struct Row {
     caller: nt_process::native_handle::NativeHandleCaller,
+    /// Published as the IRP's RequestorMode; the root itself acts as `caller`.
+    requestor_mode: AccessMode,
     requestor: nt_process::native_handle::NativeThreadProcessReference,
     gap_origin: Option<super::FileRpcOrigin>,
     id: u64,
@@ -1018,12 +1021,22 @@ fn reserve(
     rows()
         .try_reserve(1)
         .map_err(|_| nt_status::NtStatus::INSUFFICIENT_RESOURCES)?;
-    let requestor =
-        unsafe { crate::with_provider_process_manager(|pm| pm.reference_native_requestor(caller)) }
-            .map_err(|status| nt_status::NtStatus(status as i32))?;
+    // The root runs the request as the kernel. Only the IRP says which mode asked for it.
+    let requestor_mode = caller.mode();
+    let (caller, requestor) = unsafe {
+        crate::with_provider_process_manager(|pm| {
+            let caller = match requestor_mode {
+                AccessMode::KernelMode => caller,
+                AccessMode::UserMode => pm.capture_native_handle_caller(
+                    caller.original_thread(), AccessMode::KernelMode)?,
+            };
+            Ok((caller, pm.reference_native_requestor(caller)?))
+        })
+    }.map_err(|status| nt_status::NtStatus(status as i32))?;
     unsafe { NEXT_ID = next };
     rows().push(Row {
         caller,
+        requestor_mode,
         requestor,
         gap_origin,
         id,
@@ -4344,6 +4357,11 @@ fn redrive_queued(id: u64, current_generation: Option<u64>) -> QueuedReadRedrive
             QueuedReadRedriveOutcome::Progressed
         }
     }
+}
+
+/// The mode an owned File IRP was asked for in; a request without an owner is the kernel's.
+pub(super) fn requestor_mode(irp: IrpId) -> AccessMode {
+    find(irp).map_or(AccessMode::KernelMode, |id| row(id).requestor_mode)
 }
 
 pub(super) fn contains(irp_id: IrpId) -> bool {

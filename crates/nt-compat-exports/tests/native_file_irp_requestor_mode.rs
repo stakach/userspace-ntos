@@ -4,6 +4,9 @@ const HANDLER: &str = include_str!("../../../components/ntos-executive/src/exec_
 const PARKED_OPEN: &str =
     include_str!("../../../components/ntos-executive/src/native_file_target_open_work.rs");
 const SET: &str = include_str!("../../../components/ntos-executive/src/exec_hosted_file_set.rs");
+const OWNERS: &str =
+    include_str!("../../../components/ntos-executive/src/hosted_file_owners.rs");
+const LAUNCH: &str = include_str!("../../../components/ntos-executive/src/driver_launch.rs");
 const LEDGER: &str =
     include_str!("../../../components/ntos-executive/src/hosted_source_irp_ledger.rs");
 
@@ -38,4 +41,16 @@ fn requests_the_io_manager_makes_for_itself_are_kernel_requests() {
         .contains("self.hosted_file_kernel_caller()?"));
     assert!(!SET.contains("hosted_file_native_caller()"));
     assert_eq!(SET.matches("hosted_file_kernel_caller()").count(), 2);
+}
+
+/// KVM 51844416947: the owner kept a user-mode caller, which cannot be retained as a kernel
+/// requestor, so every open served by a separate driver was refused.
+#[test]
+fn the_owner_acts_as_the_kernel_and_only_the_irp_names_the_user() {
+    let reserve = &OWNERS[OWNERS.find("\nfn reserve(").unwrap()..];
+    let recapture = reserve.find("caller.original_thread(), AccessMode::KernelMode)").unwrap();
+    assert!(recapture < reserve.find("pm.reference_native_requestor(caller)").unwrap());
+    assert!(LAUNCH.contains(
+        "caller.restricted_to(hosted_file_owners::requestor_mode(IrpId(canonical_irp_id)))"
+    ));
 }
