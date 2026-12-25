@@ -85,6 +85,8 @@ enum Purpose {
 #[derive(Clone, Copy)]
 enum Phase { AwaitSource, Read, Publish, MapPage, ScanSyscall, DispatchSyscall, ReplyReady, ReadyError, ReplyEntered, ReplySent, Cancel, Cancelled, Indeterminate }
 const LOCAL_FAULT_STEPS: usize = 16;
+/// A row serving a syscall lets other owners run between any two of its steps.
+const LOCAL_SYSCALL_STEPS: usize = 1;
 
 struct Work {
     pi: usize,
@@ -105,6 +107,8 @@ struct Work {
     fill: ImagePageFillCapture,
     span: Option<ImagePageFileSpan>,
     read: Option<ImageRead>,
+    /// The read whose completion already granted its one early pass.
+    announced_read: Option<u64>,
     phase: Phase,
     phase_entered_at_100ns: u64,
     pending_irp_since_100ns: Option<u64>,
@@ -257,7 +261,7 @@ unsafe fn prepare_page_as(
     Ok(Some(Work {
         pi, tid, badge, reply, installer_fault_ticket: None, logical, view, page, rva, access,
         observation, info, lease, origin_driver, capture: Some(capture),
-        fill: ImagePageFillCapture::new(plan), span: None, read: None,
+        fill: ImagePageFillCapture::new(plan), span: None, read: None, announced_read: None,
         phase: if decision == RoutedSourceReadDecision::EnterRead {
             Phase::Read
         } else { Phase::AwaitSource },
@@ -545,6 +549,28 @@ pub(crate) fn next_deadline() -> Option<u64> {
 
 pub(crate) fn wake_due(now: u64) -> u64 {
     u64::from(next_deadline().is_some_and(|deadline| now >= deadline))
+}
+
+/// The ordinary Receive boundary can observe completions published after maintenance (#1070).
+/// A finished read makes the rows due now, once per read: a row that cannot take it up yet is
+/// left to its retry deadline, so the timer never fires for it in a loop.
+pub(crate) unsafe fn refresh_published_read_wake() {
+    let rows = &mut *core::ptr::addr_of_mut!(WORK);
+    if ACTIVE.load(Ordering::Acquire) || !rows.iter().any(Option::is_some) { return; }
+    // A foreign frame may still own the manager; do not look at it then.
+    let parked = service_sec_image::parked_turn_snapshot();
+    if parked.add_device_exclusive || parked.queued_callback_exclusive
+        || service_sec_image::held_settlement_owner().is_some()
+        || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+    { return; }
+    for work in rows.iter_mut().flatten() {
+        let Some(key) = work.read.as_ref().and_then(ImageRead::pending_key) else { continue; };
+        if work.announced_read == Some(key) || !matches!(work.phase, Phase::Read)
+            || driver_launch::io_manager_mut().completed_irp(nt_io_manager::IrpId(key)).is_none()
+        { continue; }
+        work.announced_read = Some(key);
+        NEXT.store(monotonic_time_100ns(), Ordering::Release);
+    }
 }
 
 fn diagnostic_probe(work: &Work, executing: bool) -> Option<(
@@ -1235,8 +1261,8 @@ unsafe fn redrive_rows(
             Purpose::SyscallRetry { caller_pi, .. } => (caller_pi, 0, 0, 0, false, 0),
         };
         EXECUTING_CALLER_PI.store(caller_pi as u64, Ordering::Release);
-        let is_fault = work.purpose.is_fault();
-        let mut budget = LocalDriveBudget::new(LOCAL_FAULT_STEPS);
+        let mut budget = LocalDriveBudget::new(
+            if work.purpose.is_fault() { LOCAL_FAULT_STEPS } else { LOCAL_SYSCALL_STEPS });
         let done = service_sec_image::with_pagein_caller_target_context(
             handler, caller_pi, work.pi, work.tid, work.badge,
             resume_ip, sp, flags, transport, service,
@@ -1246,7 +1272,8 @@ unsafe fn redrive_rows(
                     Some((work.view.view.area(), work.rva, work.phase));
                 *core::ptr::addr_of_mut!(EXECUTING_PROBE) = diagnostic_probe(&work, true);
                 work.drive_progress = false;
-                let before = core::mem::discriminant(&work.phase);
+                let before_phase = work.phase;
+                let before = core::mem::discriminant(&before_phase);
                 let pending_before = work.read.as_ref().and_then(ImageRead::pending_key);
                 let done = advance(handler, dispatcher, &mut work);
                 if core::mem::discriminant(&work.phase) != before {
@@ -1263,7 +1290,11 @@ unsafe fn redrive_rows(
                 {
                     trace_receive_child_step(&work, done, pending_after.is_some());
                 }
-                if !is_fault { break done; }
+                if matches!((before_phase, work.phase), (Phase::Publish, Phase::MapPage)) {
+                    // Another row can await this page, and its turn may already have passed.
+                    immediate_followup |= (&*core::ptr::addr_of!(WORK)).iter().flatten()
+                        .any(|row| matches!(row.phase, Phase::AwaitSource));
+                }
                 let step = if done { DriveStep::Done }
                     else if matches!(work.phase, Phase::ReplyEntered | Phase::ReplySent) {
                         DriveStep::ReplyEntered
