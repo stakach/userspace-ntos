@@ -36,14 +36,17 @@ impl LazyFlush {
     /// checkpoint has begun) ends the interval. Returns true once a checkpoint is owed; the
     /// interval then restarts, so a refused checkpoint is retried one delay later rather than
     /// rearming an overdue wake.
-    pub(crate) fn observe(&mut self, dirty: bool, now_100ns: u64) -> bool {
+    ///
+    /// `awaited` says that a caller is held until this volume is published. The delay batches
+    /// writes that nobody waits for, so it does not apply to that caller.
+    pub(crate) fn observe(&mut self, dirty: bool, awaited: bool, now_100ns: u64) -> bool {
         if !dirty {
             self.dirty_since = None;
             return false;
         }
         let now = now_100ns.max(1);
         let since = *self.dirty_since.get_or_insert(now);
-        let due = now.saturating_sub(since) >= LAZY_FLUSH_DELAY_100NS;
+        let due = awaited || now.saturating_sub(since) >= LAZY_FLUSH_DELAY_100NS;
         if due {
             self.dirty_since = Some(now);
         }

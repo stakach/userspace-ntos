@@ -108,7 +108,11 @@ class VerInputGateTests(unittest.TestCase):
         self.assertTrue(contains(prefix + "C:\\Users\\User>ver\n"))
         self.assertTrue(contains(prefix + "C:\\Users\\User>ver,\n"))
         self.assertTrue(contains(prefix + "C:\\Users\\User>ver,,\n"))
+        # KVM run 51745059305: the window's edge below the prompt read as "|" in all five probes.
+        self.assertTrue(contains(prefix + "C:\\Users\\User>ver,,\n|\n"))
         for text in (
+            prefix + "C:\\Users\\User>ver\n|1\n",
+            prefix + "C:\\Users\\User>ver\n||||\n",
             prefix + "C:\\Users\\User>ve\n",
             prefix + "C:\\Users\\User>vermore\n",
             prefix + "C:\\Users\\User>ver,,,\n",
