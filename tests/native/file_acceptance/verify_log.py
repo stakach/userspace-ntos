@@ -166,7 +166,7 @@ REQUIRED = {
     ("keyed-a-wait", "status"): 0,
     ("keyed-worker-join", "status"): 0,
     ("keyed-worker-joined", "completed"): 1,
-    ("PASS", "cases"): 24,
+    ("PASS", "cases"): 25,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -222,6 +222,12 @@ REQUIRED[("pipe-bad-read-mode", "status")] = 0xC000000D
 REQUIRED[("pipe-bad-read-mode", "handle-unchanged")] = 0xABABABABABABABAB
 
 REQUIRED.update({
+    ("pipe-denied-client", "status"): 0xC0000022,
+    ("pipe-denied-client", "handle-unchanged"): 0xABABABABABABABAB,
+    ("pipe-denied-query", "status"): 0,
+    ("pipe-denied-query", "length"): 28,
+    ("pipe-denied-query", "content"): 1,
+    ("pipe-reader-write", "status"): 0xC0000022,
     ("mailslot-early-open", "status"): 0xC0000034,
     ("mailslot-create", "status"): 0,
     ("mailslot-empty-read", "status"): 0xC00000B5,
@@ -246,6 +252,9 @@ REPEATED = {
     ("pipe-byte-client", "status"): (2, 0),
     ("pipe-byte-write", "status"): (2, 0),
     ("pipe-message-create", "status"): (2, 0),
+    ("pipe-denied-create", "status"): (2, 0),
+    ("pipe-reader-create", "status"): (2, 0),
+    ("pipe-reader-read", "status"): (2, 0),
     ("pipe-message-second", "status"): (2, 0),
     ("pipe-message-client", "status"): (2, 0),
     ("pipe-message-write", "status"): (2, 0),

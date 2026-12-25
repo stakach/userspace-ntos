@@ -68,6 +68,8 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-two co
 - A byte pipe with one instance joins two writes into one read and refuses a second
   instance. A message pipe with two keeps them apart. `FilePipeLocalInformation` returns
   the type, instance limit and quotas the caller gave, and an undefined read mode is refused.
+- A pipe whose DACL grants nothing refuses its client, and the server reads back the same
+  descriptor. A pipe that lets SYSTEM read refuses a client that also asks to write.
 - A mailslot cannot be opened before `NtCreateMailslotFile` makes it. An empty one with
   no read time-out answers IO_TIMEOUT, and two messages come back one per read.
 - READ output, WRITE input and IOSB spans crossing into a protected page.

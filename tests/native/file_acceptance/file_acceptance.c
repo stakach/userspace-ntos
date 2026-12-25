@@ -23,6 +23,7 @@ IMPORT NTSTATUS NtOpenFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BL
 IMPORT NTSTATUS NtCreateNamedPipeFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
                                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                       uint32_t, uint32_t, uint32_t, int64_t *);
+IMPORT NTSTATUS NtQuerySecurityObject(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtCreateMailslotFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
                                      uint32_t, uint32_t, uint32_t, int64_t *);
 IMPORT NTSTATUS NtReadFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, uint32_t, int64_t *, uint32_t *);
@@ -633,6 +634,52 @@ static void named_pipe_cases(void)
     ++completed;
 }
 
+/* Self-relative descriptors with only a DACL: one grants nothing, one lets SYSTEM read. */
+static const unsigned char deny_all[28] = {
+    1, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0,
+    2, 0, 8, 0, 0, 0, 0, 0,
+};
+static const unsigned char system_reads[48] = {
+    1, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0,
+    2, 0, 28, 0, 1, 0, 0, 0,
+    0, 0, 20, 0, 0x89, 0x00, 0x12, 0x00, 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0,
+};
+
+/* The pipe driver keeps the creator's descriptor and checks each client against it. */
+static void pipe_security_case(void)
+{
+    int64_t default_timeout = -10000000;
+    uint16_t units[128];
+    UNICODE_STRING name = string("\\Device\\NamedPipe\\ntos-acceptance-denied", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &name), client_oa = oa;
+    oa.SecurityDescriptor = (void *)deny_all;
+    HANDLE server = 0, client = (HANDLE)SENTINEL; IO_STATUS_BLOCK iosb = untouched();
+    status("pipe-denied-create", NtCreateNamedPipeFile(&server, 0x0012019f, &oa, &iosb, 3, 2,
+           SYNC_NONALERT, 0, 0, 0, 1, 0x200, 0x200, &default_timeout), SUCCESS);
+    status("pipe-denied-client", NtOpenFile(&client, 0x0012019f, &client_oa, &iosb, 3,
+           SYNC_NONALERT), ACCESS_DENIED);
+    eq("pipe-denied-client", "handle-unchanged", (uintptr_t)client, SENTINEL);
+    unsigned char descriptor[64]; uint32_t length = 0;
+    fill(descriptor, sizeof(descriptor), 0xab);
+    status("pipe-denied-query", NtQuerySecurityObject(server, 4, descriptor,
+           sizeof(descriptor), &length), SUCCESS);
+    eq("pipe-denied-query", "length", length, sizeof(deny_all));
+    eq("pipe-denied-query", "content", same(descriptor, deny_all, sizeof(deny_all)), 1);
+    status("pipe-denied-create", NtClose(server), SUCCESS);
+
+    name = string("\\Device\\NamedPipe\\ntos-acceptance-read-only", units);
+    oa.SecurityDescriptor = (void *)system_reads; iosb = untouched();
+    status("pipe-reader-create", NtCreateNamedPipeFile(&server, 0x0012019f, &oa, &iosb, 3, 2,
+           SYNC_NONALERT, 0, 0, 0, 1, 0x200, 0x200, &default_timeout), SUCCESS);
+    status("pipe-reader-write", NtOpenFile(&client, 0x0012019f, &client_oa, &iosb, 3,
+           SYNC_NONALERT), ACCESS_DENIED);
+    status("pipe-reader-read", NtOpenFile(&client, 0x00120089, &client_oa, &iosb, 3,
+           SYNC_NONALERT), SUCCESS);
+    status("pipe-reader-read", NtClose(client), SUCCESS);
+    status("pipe-reader-create", NtClose(server), SUCCESS);
+    ++completed;
+}
+
 /* A server that never waits: an empty mailslot answers IO_TIMEOUT at once. */
 static void mailslot_case(void)
 {
@@ -867,8 +914,9 @@ void NtProcessStartup(void *peb)
     named_token_case();
     keyed_cross_object_case();
     named_pipe_cases();
+    pipe_security_case();
     mailslot_case();
-    eq("PASS", "cases", completed, 24);
+    eq("PASS", "cases", completed, 25);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
