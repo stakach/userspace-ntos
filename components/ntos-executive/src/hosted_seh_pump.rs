@@ -115,7 +115,6 @@ struct Active {
     packet_va: u64,
     restored_rsp: Option<u64>,
     win32k_receipt: Option<Win32kFaultReceipt>,
-    handled_restore_code: Option<u32>,
 }
 
 /// Why a component thread's instruction faulted.
@@ -157,6 +156,7 @@ struct Win32kFaultReceipt {
     badge: u64,
     rip: u64,
     address: u64,
+    code: u32,
 }
 
 impl Win32kFaultReceipt {
@@ -185,7 +185,7 @@ impl Win32kFaultReceipt {
         {
             return None;
         }
-        Some(Self { route, dispatch, tcb, reply, badge, rip, address })
+        Some(Self { route, dispatch, tcb, reply, badge, rip, address, code })
     }
 
     fn exact(&self, channel: &PumpChannel, reply: u64, badge: u64) -> bool {
@@ -195,7 +195,7 @@ impl Win32kFaultReceipt {
             && physical_key(channel, reply) == Some((self.route, self.dispatch))
     }
 
-    fn trace(&self, phase: &[u8], token: u64, code: u32, context_va: Option<u64>) {
+    fn trace(&self, phase: &[u8], token: u64, context_va: Option<u64>) {
         let peer = self.route.identity();
         crate::print_str(b"[win32k-seh-probe] phase=");
         crate::print_str(phase);
@@ -222,7 +222,7 @@ impl Win32kFaultReceipt {
         crate::print_str(b" address=");
         crate::print_hex_u64(self.address);
         crate::print_str(b" code=");
-        crate::print_hex(code);
+        crate::print_hex(self.code);
         if let Some(context_va) = context_va {
             crate::print_str(b" context=");
             crate::print_hex_u64(context_va);
@@ -273,13 +273,13 @@ impl Active {
         badge: u64,
         command: &SehCommand,
     ) {
-        let (Some(receipt), Some(code), SehCommand::Restore { token, context_va }) =
-            (self.win32k_receipt, self.handled_restore_code, command)
+        let (Some(receipt), SehCommand::Restore { context_va, .. }) =
+            (self.win32k_receipt, command)
         else {
             return;
         };
-        if receipt.exact(channel, reply, badge) && *token == self.token {
-            receipt.trace(b"handled-restore-intent", self.token, code, Some(*context_va));
+        if receipt.exact(channel, reply, badge) {
+            receipt.trace(b"handled-restore-intent", self.token, Some(*context_va));
         }
     }
 
@@ -295,15 +295,10 @@ impl Active {
                 self.phase = Some(Phase::Prepare(invocation));
                 Some((SehCommand::Prepare { token: self.token }, true))
             }
-            FirstRaiseStep::Complete(WalkOutcome::Handled { exception, context }) => {
-                let command = self.restore(channel, reply, badge, context)?;
-                self.handled_restore_code = Some(exception.code);
-                Some(command)
-            }
-            FirstRaiseStep::Complete(WalkOutcome::TargetReached { exception, context }) => {
-                let command = self.restore(channel, reply, badge, context)?;
-                self.handled_restore_code = Some(exception.code);
-                Some(command)
+            FirstRaiseStep::Complete(
+                WalkOutcome::Handled { context, .. } | WalkOutcome::TargetReached { context, .. },
+            ) => {
+                self.restore(channel, reply, badge, context)
             }
             FirstRaiseStep::Complete(WalkOutcome::Unhandled { exception, .. }) => Some((
                 SehCommand::SecondChance {
@@ -448,14 +443,23 @@ impl SehPump {
         {
             if let Some(pending) = self.pending_cpu_fault.as_mut() {
                 pending.win32k_receipt = Some(receipt);
-                receipt.trace(b"accepted-cpu-fault", token, fault_code, None);
+                receipt.trace(b"accepted-cpu-fault", token, None);
             }
         }
         written
     }
 
-    fn retire_abandoned(&mut self, restored_rsp: Option<u64>) -> Option<()> {
-        let Some(rsp) = restored_rsp else { return Some(()) };
+    /// A restore ends `settled` and every earlier dispatch whose handler it leaves. A handler that
+    /// unwinds by itself ends its own dispatch this way.
+    fn settle_restore(
+        &mut self,
+        settled: &Active,
+        channel: &PumpChannel,
+        reply: u64,
+        badge: u64,
+        command: &SehCommand,
+    ) -> Option<()> {
+        let Some(rsp) = settled.restored_rsp else { return Some(()) };
         let packet_len = core::mem::size_of::<SehHandlerPacket>() as u64;
         for ancestor in &self.active {
             let end = ancestor.packet_va.checked_add(packet_len)?;
@@ -464,8 +468,13 @@ impl SehPump {
             }
         }
         self.active.retain(|ancestor| {
-            ancestor.packet_va.checked_add(packet_len).is_some_and(|end| rsp < end)
+            let kept = ancestor.packet_va.checked_add(packet_len).is_some_and(|end| rsp < end);
+            if !kept {
+                ancestor.trace_handled_restore(channel, reply, badge, command);
+            }
+            kept
         });
+        settled.trace_handled_restore(channel, reply, badge, command);
         Some(())
     }
 
@@ -515,17 +524,15 @@ impl SehPump {
                 packet_va,
                 restored_rsp: None,
                 win32k_receipt: pending.win32k_receipt,
-                handled_restore_code: None,
             });
             let (command, keep) = self.active.last_mut()?.accept_step(
                 channel, reply, badge, first.step,
             )?;
             let active = self.active.pop()?;
-            if self.retire_abandoned(active.restored_rsp).is_none() {
+            if self.settle_restore(&active, channel, reply, badge, &command).is_none() {
                 self.active.push(active);
                 return None;
             }
-            active.trace_handled_restore(channel, reply, badge, &command);
             if keep {
                 self.active.push(active);
             }
@@ -640,11 +647,9 @@ impl SehPump {
                 packet_va,
                 restored_rsp: None,
                 win32k_receipt: None,
-                handled_restore_code: None,
             };
             let (command, keep) = active.accept_step(channel, reply, badge, first.step)?;
-            self.retire_abandoned(active.restored_rsp)?;
-            active.trace_handled_restore(channel, reply, badge, &command);
+            self.settle_restore(&active, channel, reply, badge, &command)?;
             if keep {
                 self.active.try_reserve(1).ok()?;
                 self.active.push(active);
@@ -672,11 +677,9 @@ impl SehPump {
                 packet_va: 0,
                 restored_rsp: None,
                 win32k_receipt: None,
-                handled_restore_code: None,
             };
             let (command, keep) = active.accept_step(channel, reply, badge, first.step)?;
-            self.retire_abandoned(active.restored_rsp)?;
-            active.trace_handled_restore(channel, reply, badge, &command);
+            self.settle_restore(&active, channel, reply, badge, &command)?;
             if keep {
                 self.active.try_reserve(1).ok()?;
                 self.active.push(active);
@@ -815,8 +818,7 @@ impl SehPump {
             }
             SehCall::Raise { .. } | SehCall::BeginUnwind { .. } | SehCall::FaultBegin { .. } => unreachable!(),
         };
-        self.retire_abandoned(active.restored_rsp)?;
-        active.trace_handled_restore(channel, reply, badge, &command.0);
+        self.settle_restore(&active, channel, reply, badge, &command.0)?;
         if command.1 {
             self.active.push(active);
         }

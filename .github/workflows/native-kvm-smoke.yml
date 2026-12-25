@@ -497,6 +497,7 @@ jobs:
       - name: Verify exact native win32k SEH recovery receipt
         if: always() && inputs.image_profile == 'win32k-seh-probe'
         run: |
+          set -euo pipefail
           serial=native-kvm-smoke.log
           if [ "${{ inputs.boot_runs || '1' }}" = '2' ]; then serial=native-kvm-smoke-boot1.log; fi
           python3 tests/native/win32k_seh_probe/verify_log.py "$serial" \
