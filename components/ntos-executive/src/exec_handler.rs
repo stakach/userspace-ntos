@@ -267,6 +267,8 @@ mod lpc_request_data;
 mod access_check;
 #[path = "exec_audit_alarm.rs"]
 mod audit_alarm;
+#[path = "exec_registry_boot.rs"]
+mod registry_boot;
 #[path = "exec_license_value.rs"]
 mod license_value;
 #[path = "exec_system_environment.rs"]
@@ -1304,10 +1306,6 @@ const SYSTEM_NLS_LANGUAGE_PATH: &str =
     r"\Registry\Machine\System\CurrentControlSet\Control\Nls\Language";
 const NT_DEFAULT_LOCALE_ID: u32 = 0x0409;
 const NT_BOGUS_LOCALE_ID: u32 = 0xffff_0000;
-const CM_BOOT_FLAG_SMSS: u32 = 0;
-const CM_BOOT_FLAG_SETUP: u32 = 1;
-const CM_BOOT_FLAG_ACCEPTED: u32 = 2;
-const CM_BOOT_FLAG_MAX: u32 = CM_BOOT_FLAG_ACCEPTED + 999;
 static NT_SYSTEM_DEFAULT_LOCALE: AtomicU32 = AtomicU32::new(NT_DEFAULT_LOCALE_ID);
 static NT_SYSTEM_DEFAULT_LOCALE_GENERATION: AtomicU64 = AtomicU64::new(0);
 static NT_SYSTEM_DEFAULT_LOCALE_PUBLISHING: AtomicBool = AtomicBool::new(false);
@@ -1339,10 +1337,6 @@ pub(crate) fn publish_system_default_locale(locale_id: u32, generation: u64) {
 }
 
 static NT_PENDING_UI_LANGUAGE: AtomicU32 = AtomicU32::new(0);
-static CM_REGISTRY_BOOT_FLAG: AtomicU32 = AtomicU32::new(u32::MAX);
-static CM_REGISTRY_BOOT_SETUP: AtomicBool = AtomicBool::new(false);
-static CM_REGISTRY_BOOT_ACCEPTED: AtomicBool = AtomicBool::new(false);
-static CM_REGISTRY_LAZY_FLUSH_ENABLED: AtomicBool = AtomicBool::new(false);
 pub(crate) fn print_sanitized_ascii(bytes: &[u8], limit: usize) {
     for &byte in bytes.iter().take(limit) {
         debug_put_char(if (0x20..0x7f).contains(&byte) {
@@ -7826,36 +7820,6 @@ impl ExecNtHandler {
         }
         self.set_mutable_registry_value_by_path(full_path, name, ty, data)
             .then_some(true)
-    }
-
-    fn nt_initialize_registry(&self, flag: u32) -> u32 {
-        if flag > CM_BOOT_FLAG_MAX {
-            return STATUS_INVALID_PARAMETER;
-        }
-        if (CM_BOOT_FLAG_ACCEPTED..=CM_BOOT_FLAG_MAX).contains(&flag) {
-            if flag == CM_BOOT_FLAG_ACCEPTED {
-                return STATUS_INVALID_PARAMETER;
-            }
-            if CM_REGISTRY_BOOT_ACCEPTED
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_err()
-            {
-                return STATUS_ACCESS_DENIED;
-            }
-            CM_REGISTRY_LAZY_FLUSH_ENABLED.store(true, Ordering::Release);
-            return 0;
-        }
-        if flag != CM_BOOT_FLAG_SMSS && flag != CM_BOOT_FLAG_SETUP {
-            return STATUS_INVALID_PARAMETER;
-        }
-        if CM_REGISTRY_BOOT_FLAG
-            .compare_exchange(u32::MAX, flag, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return STATUS_ACCESS_DENIED;
-        }
-        CM_REGISTRY_BOOT_SETUP.store(flag == CM_BOOT_FLAG_SETUP, Ordering::Release);
-        0
     }
 
     fn current_user_locale_registry_path(&self) -> alloc::string::String {
@@ -38851,7 +38815,7 @@ impl ExecNtHandler {
                 }
             }
             NativeService::NtInitializeRegistry => {
-                self.nt_initialize_registry(nt_ulong_arg(args[0]))
+                unsafe { registry_boot::nt_initialize_registry(args[0]) }
             }
             NativeService::NtSetDefaultLocale => {
                 self.nt_set_default_locale(nt_boolean_arg(args[0]), nt_ulong_arg(args[1]))
