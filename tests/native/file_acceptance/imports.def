@@ -2,6 +2,7 @@ LIBRARY ntdll.dll
 EXPORTS
     NtCreateFile
     NtOpenFile
+    NtCreateNamedPipeFile
     NtReadFile
     NtWriteFile
     NtQueryInformationFile
