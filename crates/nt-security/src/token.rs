@@ -368,6 +368,12 @@ pub const SECURITY_MANDATORY_MEDIUM_RID: u32 = 0x2000;
 pub const SECURITY_MANDATORY_HIGH_RID: u32 = 0x3000;
 pub const SECURITY_MANDATORY_SYSTEM_RID: u32 = 0x4000;
 
+/// One set of SIDs a DACL is evaluated with.
+pub(crate) struct SidSet<'a> {
+    pub(crate) allow: Vec<&'a Sid>,
+    pub(crate) deny: Vec<&'a Sid>,
+}
+
 /// An access token — the subject's security identity (spec §7.2).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AccessToken {
@@ -520,6 +526,21 @@ impl AccessToken {
             sids.push(&g.sid);
         }
         sids
+    }
+
+    /// The SID sets an access check evaluates the DACL with. Each must grant the access.
+    pub(crate) fn sid_sets(&self) -> Vec<SidSet<'_>> {
+        let mut sets = vec![SidSet {
+            allow: self.allow_sids(),
+            deny: self.deny_sids(),
+        }];
+        if self.is_restricted() {
+            sets.push(SidSet {
+                allow: self.restricted_allow_sids(),
+                deny: self.restricted_deny_sids(),
+            });
+        }
+        sets
     }
 
     /// The enabled restricting SIDs used for the second allow-ACE pass.

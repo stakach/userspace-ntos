@@ -432,16 +432,13 @@ fn access_check_internal(
         granted |= ACCESS_SYSTEM_SECURITY;
     }
 
-    // Owner implicitly gets READ_CONTROL. Deny-only identities cannot establish ownership, and a
-    // restricted token must also satisfy ownership through its restricting SID set.
-    let token_is_owner = sd.owner.as_ref().is_some_and(|owner| {
-        token.allow_sids().iter().any(|sid| **sid == *owner)
-            && (!token.is_restricted()
-                || token
-                    .restricted_allow_sids()
-                    .iter()
-                    .any(|sid| **sid == *owner))
-    });
+    // Owner implicitly gets READ_CONTROL. Every SID set the token is checked with must hold the
+    // owner, and a deny-only identity cannot establish ownership.
+    let sid_sets = token.sid_sets();
+    let token_is_owner = sd
+        .owner
+        .as_ref()
+        .is_some_and(|owner| sid_sets.iter().all(|set| set.allow.contains(&owner)));
     if token_is_owner {
         let owner_rights = READ_CONTROL | WRITE_DAC;
         granted |= if maximum {
@@ -461,31 +458,14 @@ fn access_check_internal(
             };
         }
         Some(acl) => {
-            let allow_sids = token.allow_sids();
-            let deny_sids = token.deny_sids();
-            let ordinary = match evaluate_dacl(
-                acl,
-                &allow_sids,
-                &deny_sids,
-                principal_self,
-                object,
-                want,
-                maximum,
-                granted,
-                mapping,
-            ) {
-                Ok(result) => result,
-                Err(partial) => {
-                    return denied_with_partial(partial, privileges_used, preserve_partial)
-                }
-            };
-            if token.is_restricted() {
-                let restricted_allow_sids = token.restricted_allow_sids();
-                let restricted_deny_sids = token.restricted_deny_sids();
-                let restricted = match evaluate_dacl(
+            // Privilege and owner grants precede the DACL. Rights granted by the ACL must pass
+            // every SID set; each result already includes the earlier grants.
+            let mut passed = AccessMask::MAX;
+            for set in &sid_sets {
+                match evaluate_dacl(
                     acl,
-                    &restricted_allow_sids,
-                    &restricted_deny_sids,
+                    &set.allow,
+                    &set.deny,
                     principal_self,
                     object,
                     want,
@@ -493,17 +473,13 @@ fn access_check_internal(
                     granted,
                     mapping,
                 ) {
-                    Ok(result) => result,
+                    Ok(result) => passed &= result,
                     Err(partial) => {
                         return denied_with_partial(partial, privileges_used, preserve_partial)
                     }
-                };
-                // Privilege and owner grants precede the DACL. Rights granted by the ACL must pass
-                // both the ordinary SID set and the restricting SID set.
-                granted |= (ordinary & !granted) & (restricted & !granted);
-            } else {
-                granted = ordinary;
+                }
             }
+            granted = passed;
         }
     }
 
