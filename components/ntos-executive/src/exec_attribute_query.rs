@@ -187,8 +187,11 @@ impl ExecNtHandler {
                 return Some(status);
             }
         };
-        let caller = match self.hosted_file_native_caller() {
-            Ok(caller) => caller,
+        // The open is the user's; the query that follows it is the I/O manager's own.
+        let callers = self.hosted_file_native_caller()
+            .and_then(|open| Ok((open, self.hosted_file_kernel_caller()?)));
+        let (caller, query_caller) = match callers {
+            Ok(callers) => callers,
             Err(status) => {
                 report_failure(b"caller", status, file_id);
                 release_or_retain(release_token, file_id);
@@ -251,7 +254,7 @@ impl ExecNtHandler {
         let mut output = [0u8; 56];
         let queried = driver_launch::dispatch_hosted_file_irp_result_exact(
             file_id, major::IRP_MJ_QUERY_INFORMATION as u64, information_class as u64,
-            caller, &[], &mut output[..output_len], 0,
+            query_caller, &[], &mut output[..output_len], 0,
         );
         let (status, information, pending_irp, _) = match queried {
             Ok(result) => result,

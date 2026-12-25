@@ -82453,7 +82453,8 @@ unsafe fn dispatch_irp_for_instance_exact_inner(
         canonical_irp_id,
         dispatch_index,
         major == major::IRP_MJ_READ as u64 || major == major::IRP_MJ_WRITE as u64,
-        ProjectedRequestorProvenance::Caller(caller),
+        ProjectedRequestorProvenance::Caller(
+            caller.restricted_to(hosted_file_owners::requestor_mode(IrpId(canonical_irp_id)))),
         requestor_thread,
         file_create,
         in_data,

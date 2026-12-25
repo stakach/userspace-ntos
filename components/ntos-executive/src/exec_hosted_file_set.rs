@@ -164,7 +164,7 @@ impl ExecNtHandler {
         )?;
         assert!(transaction.advance_to_target_create(target));
         self.reserve_unpublished_hosted_file_lifecycle(target)?;
-        let result = self.hosted_file_native_caller().and_then(|caller| driver_launch::dispatch_hosted_target_directory_create_irp_result_exact(
+        let result = self.hosted_file_kernel_caller().and_then(|caller| driver_launch::dispatch_hosted_target_directory_create_irp_result_exact(
             target,
             caller,
             nt_io_manager::CreateParameters {
@@ -597,7 +597,7 @@ impl ExecNtHandler {
         // The direct-device exception needs an authoritative FO_DIRECT_DEVICE_OPEN state.
         let source_is_directory = {
             let mut basic = [0u8; FILE_BASIC_INFORMATION_LEN];
-            let query = self.hosted_file_native_caller().and_then(|caller| driver_launch::dispatch_hosted_file_irp_result_exact(
+            let query = self.hosted_file_kernel_caller().and_then(|caller| driver_launch::dispatch_hosted_file_irp_result_exact(
                 route.file_id,
                 major::IRP_MJ_QUERY_INFORMATION as u64,
                 nt_fs::FILE_BASIC_INFORMATION as u64,
