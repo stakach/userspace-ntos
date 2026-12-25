@@ -5,8 +5,8 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use nt_component_suspension::{peer_registry::PeerRoute, LaneDispatchIdentity};
 use nt_unwind::{
     exception_walk::{
-        FirstRaiseStep, HandlerContexts, HandlerInvocation, SecondChanceReason, WalkOutcome,
-        WalkStep,
+        FirstRaiseStep, HandlerContexts, HandlerInvocation, SecondChanceReason, SuspendedDispatch,
+        WalkOutcome, WalkStep,
     },
     hardware_fault,
     raw_context::RawContext,
@@ -16,6 +16,10 @@ use nt_unwind::{
 
 use super::PumpChannel;
 use crate::driver_launch::{hosted_exception_stack as stack, hosted_seh_linkage};
+
+#[path = "win32k_fault_receipt.rs"]
+mod win32k_fault_receipt;
+use win32k_fault_receipt::Win32kFaultReceipt;
 
 fn linkage_for_channel(
     channel: &PumpChannel,
@@ -115,7 +119,6 @@ struct Active {
     packet_va: u64,
     restored_rsp: Option<u64>,
     win32k_receipt: Option<Win32kFaultReceipt>,
-    handled_restore_code: Option<u32>,
 }
 
 /// Why a component thread's instruction faulted.
@@ -146,91 +149,6 @@ struct PendingCpuFault {
     first: PendingStep,
     entry_rsp: u64,
     win32k_receipt: Option<Win32kFaultReceipt>,
-}
-
-/// An observation of one admitted physical win32k fault, retained with its SEH token. Select
-/// only the fixture's invalid-address fault inside the admitted ProbeForWrite frame.
-#[derive(Clone, Copy)]
-struct Win32kFaultReceipt {
-    route: PeerRoute,
-    dispatch: LaneDispatchIdentity,
-    tcb: u64,
-    reply: u64,
-    badge: u64,
-    rip: u64,
-    address: u64,
-}
-
-impl Win32kFaultReceipt {
-    fn select(
-        source: stack::FaultSourceIdentity,
-        linkage: nt_unwind::seh_linkage_image::SehLinkageImage,
-        reply: u64,
-        badge: u64,
-        rip: u64,
-        address: u64,
-        code: u32,
-    ) -> Option<Self> {
-        if !cfg!(feature = "win32k-seh-probe-receipt") {
-            return None;
-        }
-        let stack::FaultSourceIdentity::Win32k { route, dispatch, tcb } = source else {
-            return None;
-        };
-        // SehUnwind immediately follows SehProbeForWrite in the verified source-built PE.
-        // ProbeForRead is later, so using it as the bound would also admit unwind faults.
-        if linkage.probe_for_write_va >= linkage.legacy_unwind_va
-            || address != 0x8
-            || code != 0xc000_0005
-            || rip < linkage.probe_for_write_va
-            || rip >= linkage.legacy_unwind_va
-        {
-            return None;
-        }
-        Some(Self { route, dispatch, tcb, reply, badge, rip, address })
-    }
-
-    fn exact(&self, channel: &PumpChannel, reply: u64, badge: u64) -> bool {
-        channel.tcb == self.tcb
-            && reply == self.reply
-            && badge == self.badge
-            && physical_key(channel, reply) == Some((self.route, self.dispatch))
-    }
-
-    fn trace(&self, phase: &[u8], token: u64, code: u32, context_va: Option<u64>) {
-        let peer = self.route.identity();
-        crate::print_str(b"[win32k-seh-probe] phase=");
-        crate::print_str(phase);
-        crate::print_str(b" token=");
-        crate::print_u64(token);
-        crate::print_str(b" domain/gen=");
-        crate::print_u64(peer.domain);
-        crate::print_str(b"/");
-        crate::print_u64(peer.domain_generation);
-        crate::print_str(b" lane/gen=");
-        crate::print_u64(peer.lane.index as u64);
-        crate::print_str(b"/");
-        crate::print_u64(peer.lane.generation);
-        crate::print_str(b" dispatch=");
-        crate::print_u64(self.dispatch.epoch());
-        crate::print_str(b" tcb=");
-        crate::print_u64(self.tcb);
-        crate::print_str(b" reply=");
-        crate::print_u64(self.reply);
-        crate::print_str(b" badge=");
-        crate::print_u64(self.badge);
-        crate::print_str(b" rip=");
-        crate::print_hex_u64(self.rip);
-        crate::print_str(b" address=");
-        crate::print_hex_u64(self.address);
-        crate::print_str(b" code=");
-        crate::print_hex(code);
-        if let Some(context_va) = context_va {
-            crate::print_str(b" context=");
-            crate::print_hex_u64(context_va);
-        }
-        crate::print_str(b"\n");
-    }
 }
 
 fn first_step_code(step: &FirstRaiseStep) -> u32 {
@@ -275,13 +193,13 @@ impl Active {
         badge: u64,
         command: &SehCommand,
     ) {
-        let (Some(receipt), Some(code), SehCommand::Restore { token, context_va }) =
-            (self.win32k_receipt, self.handled_restore_code, command)
+        let (Some(receipt), SehCommand::Restore { context_va, .. }) =
+            (self.win32k_receipt, command)
         else {
             return;
         };
-        if receipt.exact(channel, reply, badge) && *token == self.token {
-            receipt.trace(b"handled-restore-intent", self.token, code, Some(*context_va));
+        if receipt.exact(channel, reply, badge) {
+            receipt.trace(b"handled-restore-intent", self.token, Some(*context_va));
         }
     }
 
@@ -297,15 +215,10 @@ impl Active {
                 self.phase = Some(Phase::Prepare(invocation));
                 Some((SehCommand::Prepare { token: self.token }, true))
             }
-            FirstRaiseStep::Complete(WalkOutcome::Handled { exception, context }) => {
-                let command = self.restore(channel, reply, badge, context)?;
-                self.handled_restore_code = Some(exception.code);
-                Some(command)
-            }
-            FirstRaiseStep::Complete(WalkOutcome::TargetReached { exception, context }) => {
-                let command = self.restore(channel, reply, badge, context)?;
-                self.handled_restore_code = Some(exception.code);
-                Some(command)
+            FirstRaiseStep::Complete(
+                WalkOutcome::Handled { context, .. } | WalkOutcome::TargetReached { context, .. },
+            ) => {
+                self.restore(channel, reply, badge, context)
             }
             FirstRaiseStep::Complete(WalkOutcome::Unhandled { exception, .. }) => Some((
                 SehCommand::SecondChance {
@@ -348,6 +261,21 @@ impl SehPump {
         !self.active.is_empty() || self.pending_cpu_fault.is_some()
     }
 
+    /// The dispatches whose language handler is running, innermost last. An exception or unwind
+    /// that starts in such a handler continues in the context its dispatch interrupted.
+    fn suspended(&self) -> Option<Vec<SuspendedDispatch>> {
+        let mut suspended = Vec::new();
+        suspended.try_reserve_exact(self.active.len()).ok()?;
+        suspended.extend(self.active.iter().filter_map(|active| match active.phase {
+            Some(Phase::Result { packet_va, .. }) => Some(SuspendedDispatch {
+                packet: packet_va,
+                interrupted: active.captured.to_context(),
+            }),
+            _ => None,
+        }));
+        Some(suspended)
+    }
+
     /// Preserve fault ownership before any TCB mutation. The original fault Reply remains bound
     /// until the caller installs this continuation and acknowledges it exactly once.
     pub(super) fn begin_cpu_fault(
@@ -365,6 +293,9 @@ impl SehPump {
             );
             return false;
         }
+        let Some(suspended) = self.suspended() else {
+            return false;
+        };
         let Some(captured) = stack::capture_cpu_fault(channel, reply, badge, label, words) else {
             super::trace_win32k_root_probe_fault(
                 channel, reply, badge, words[0], words[1], b"capture-refused", 0,
@@ -384,7 +315,7 @@ impl SehPump {
                     }
                     _ => captured.exception,
                 };
-                stack::walk_cpu_fault(channel, reply, badge, captured.raw, exception)
+                stack::walk_cpu_fault(channel, reply, badge, captured.raw, exception, suspended)
                     .map(PendingStep::Exception)
             }
         };
@@ -428,19 +359,33 @@ impl SehPump {
                 channel, reply, badge, words[0], words[1], b"register-write-refused", 0,
             );
         } else if let Some(receipt) = crate::win32k_seh_image::linkage(channel, reply)
+            .filter(|_| cfg!(feature = "win32k-seh-probe-receipt"))
             .and_then(|linkage| Win32kFaultReceipt::select(
-                source, linkage, reply, badge, words[0], words[1], fault_code))
+                source,
+                // SehUnwind immediately follows SehProbeForWrite in the verified source-built PE.
+                // ProbeForRead is later, so that bound would also admit unwind faults.
+                linkage.probe_for_write_va..linkage.legacy_unwind_va,
+                reply, badge, words[0], words[1], fault_code))
         {
             if let Some(pending) = self.pending_cpu_fault.as_mut() {
                 pending.win32k_receipt = Some(receipt);
-                receipt.trace(b"accepted-cpu-fault", token, fault_code, None);
+                receipt.trace(b"accepted-cpu-fault", token, None);
             }
         }
         written
     }
 
-    fn retire_abandoned(&mut self, restored_rsp: Option<u64>) -> Option<()> {
-        let Some(rsp) = restored_rsp else { return Some(()) };
+    /// A restore ends `settled` and every earlier dispatch whose handler it leaves. A handler that
+    /// unwinds by itself ends its own dispatch this way.
+    fn settle_restore(
+        &mut self,
+        settled: &Active,
+        channel: &PumpChannel,
+        reply: u64,
+        badge: u64,
+        command: &SehCommand,
+    ) -> Option<()> {
+        let Some(rsp) = settled.restored_rsp else { return Some(()) };
         let packet_len = core::mem::size_of::<SehHandlerPacket>() as u64;
         for ancestor in &self.active {
             let end = ancestor.packet_va.checked_add(packet_len)?;
@@ -449,8 +394,13 @@ impl SehPump {
             }
         }
         self.active.retain(|ancestor| {
-            ancestor.packet_va.checked_add(packet_len).is_some_and(|end| rsp < end)
+            let kept = ancestor.packet_va.checked_add(packet_len).is_some_and(|end| rsp < end);
+            if !kept {
+                ancestor.trace_handled_restore(channel, reply, badge, command);
+            }
+            kept
         });
+        settled.trace_handled_restore(channel, reply, badge, command);
         Some(())
     }
 
@@ -490,7 +440,7 @@ impl SehPump {
                     return Some(SehCommand::PageIn { token, context_va });
                 }
                 PendingStep::PageAway { captured, error } => {
-                    stack::walk_cpu_fault(channel, reply, badge, captured, error)?
+                    stack::walk_cpu_fault(channel, reply, badge, captured, error, self.suspended()?)?
                 }
             };
             self.active.push(Active {
@@ -500,17 +450,15 @@ impl SehPump {
                 packet_va,
                 restored_rsp: None,
                 win32k_receipt: pending.win32k_receipt,
-                handled_restore_code: None,
             });
             let (command, keep) = self.active.last_mut()?.accept_step(
                 channel, reply, badge, first.step,
             )?;
             let active = self.active.pop()?;
-            if self.retire_abandoned(active.restored_rsp).is_none() {
+            if self.settle_restore(&active, channel, reply, badge, &command).is_none() {
                 self.active.push(active);
                 return None;
             }
-            active.trace_handled_restore(channel, reply, badge, &command);
             if keep {
                 self.active.push(active);
             }
@@ -522,7 +470,7 @@ impl SehPump {
         } = call
         {
             let first = match stack::capture_unwind_first_step(
-                channel, reply, badge, request_va, packet_va,
+                channel, reply, badge, request_va, packet_va, self.suspended()?,
             )? {
                 Ok(first) => first,
                 Err(error) => {
@@ -625,11 +573,9 @@ impl SehPump {
                 packet_va,
                 restored_rsp: None,
                 win32k_receipt: None,
-                handled_restore_code: None,
             };
             let (command, keep) = active.accept_step(channel, reply, badge, first.step)?;
-            self.retire_abandoned(active.restored_rsp)?;
-            active.trace_handled_restore(channel, reply, badge, &command);
+            self.settle_restore(&active, channel, reply, badge, &command)?;
             if keep {
                 self.active.try_reserve(1).ok()?;
                 self.active.push(active);
@@ -643,6 +589,7 @@ impl SehPump {
                 badge,
                 context_va,
                 u64::from(status),
+                self.suspended()?,
             )?
             .ok()?;
             let token = NEXT_TOKEN.fetch_add(1, Ordering::Relaxed);
@@ -656,11 +603,9 @@ impl SehPump {
                 packet_va: 0,
                 restored_rsp: None,
                 win32k_receipt: None,
-                handled_restore_code: None,
             };
             let (command, keep) = active.accept_step(channel, reply, badge, first.step)?;
-            self.retire_abandoned(active.restored_rsp)?;
-            active.trace_handled_restore(channel, reply, badge, &command);
+            self.settle_restore(&active, channel, reply, badge, &command)?;
             if keep {
                 self.active.try_reserve(1).ok()?;
                 self.active.push(active);
@@ -791,6 +736,7 @@ impl SehPump {
                     context,
                     target_frame,
                     target_ip,
+                    self.suspended()?,
                 )?
                 .ok()?;
                 active.packet_va = packet_va;
@@ -798,8 +744,7 @@ impl SehPump {
             }
             SehCall::Raise { .. } | SehCall::BeginUnwind { .. } | SehCall::FaultBegin { .. } => unreachable!(),
         };
-        self.retire_abandoned(active.restored_rsp)?;
-        active.trace_handled_restore(channel, reply, badge, &command.0);
+        self.settle_restore(&active, channel, reply, badge, &command.0)?;
         if command.1 {
             self.active.push(active);
         }

@@ -14,6 +14,8 @@
 //! Reference: NT5 `base/ntos/rtl/amd64/exdsptch.c`, `RtlDispatchException` and `RtlUnwindEx`;
 //! ReactOS `sdk/lib/rtl/amd64/unwind.c`. Language-specific scope handling remains in `next_c_scope`.
 
+use alloc::vec::Vec;
+
 use crate::{
     unw_flag, virtual_unwind, BoundedStack, Context, ExceptionRecord, ImageReader, RuntimeFunction,
     StackReader, EXCEPTION_COLLIDED_UNWIND, EXCEPTION_EXIT_UNWIND, EXCEPTION_NONCONTINUABLE,
@@ -319,6 +321,27 @@ impl SoftwareRaiseSite {
     }
 }
 
+/// A dispatch whose language handler is still running on the walked stack.
+#[derive(Clone, Copy, Debug)]
+pub struct SuspendedDispatch {
+    /// The handler packet, which lies in the dispatcher's own frame.
+    pub packet: u64,
+    /// The context the dispatcher interrupted or was called from.
+    pub interrupted: Context,
+}
+
+/// The frames that call handlers, and the dispatches waiting for them, innermost last. A
+/// dispatcher's own code has no unwind data, so a walk that leaves such a frame continues in the
+/// context the dispatcher holds, as NT's walk does through the trap frame.
+#[derive(Debug)]
+struct Dispatchers {
+    image_base: u64,
+    wrappers: [u32; 4],
+    suspended: Vec<SuspendedDispatch>,
+    /// The last frame walked was one of `wrappers`.
+    left_wrapper: bool,
+}
+
 /// Control state has no exception-record owner. Suspending a handler moves the real record into
 /// its invocation instead of cloning a parameter buffer or manufacturing an empty replacement.
 #[derive(Debug)]
@@ -326,6 +349,7 @@ struct WalkState {
     mode: WalkMode,
     foreign_boundary: Option<(u64, u32)>,
     second_foreign_boundary: Option<(u64, u32)>,
+    dispatchers: Option<Dispatchers>,
     original: Context,
     current: Context,
     control_pc: u64,
@@ -395,6 +419,7 @@ impl ExceptionWalk {
                 mode,
                 foreign_boundary: None,
                 second_foreign_boundary: None,
+                dispatchers: None,
                 original: context,
                 current: context,
                 control_pc,
@@ -424,6 +449,42 @@ impl ExceptionWalk {
         self
     }
 
+    /// Name the frames that call handlers and the dispatches retained while those handlers run.
+    pub fn with_suspended_dispatches(
+        mut self,
+        image_base: u64,
+        wrappers: [u32; 4],
+        suspended: Vec<SuspendedDispatch>,
+    ) -> Self {
+        self.state.dispatchers =
+            Some(Dispatchers { image_base, wrappers, suspended, left_wrapper: false });
+        self
+    }
+
+    /// Continue in the interrupted context after the frame that called a handler. A dispatch below
+    /// the current frame was passed already, by a collided unwind.
+    fn leave_dispatcher(&mut self) -> Result<(), WalkError> {
+        let rsp = self.state.current.rsp();
+        let Some(dispatchers) = self.state.dispatchers.as_mut() else { return Ok(()) };
+        if !core::mem::take(&mut dispatchers.left_wrapper) {
+            return Ok(());
+        }
+        while let Some(dispatch) = dispatchers.suspended.pop() {
+            if dispatch.packet < rsp {
+                continue;
+            }
+            if dispatch.interrupted.rsp() <= dispatch.packet {
+                return Err(WalkError::BadStack);
+            }
+            self.validate_context(dispatch.interrupted)?;
+            self.state.current = dispatch.interrupted;
+            self.state.control_pc = dispatch.interrupted.rip;
+            self.state.control_rsp = dispatch.interrupted.rsp();
+            break;
+        }
+        Ok(())
+    }
+
     /// Control PC that the next step will classify. A collided unwind resumes
     /// from its saved dispatcher rather than the outer frame's control PC.
     pub fn next_control_pc(&self) -> u64 {
@@ -442,6 +503,7 @@ impl ExceptionWalk {
             return self.resume_collision(dispatcher, image, stack);
         }
         self.validate_context(self.state.current)?;
+        self.leave_dispatcher()?;
         if self.state.current.rsp() == self.state.high {
             return Ok(self.end());
         }
@@ -464,6 +526,10 @@ impl ExceptionWalk {
                     || self.state.second_foreign_boundary == Some((image_base, function.begin))
                 {
                     return Ok(self.end());
+                }
+                if let Some(dispatchers) = self.state.dispatchers.as_mut() {
+                    dispatchers.left_wrapper = dispatchers.image_base == image_base
+                        && dispatchers.wrappers.contains(&function.begin);
                 }
                 let handler_type = if self.state.mode == WalkMode::Search {
                     unw_flag::EHANDLER
@@ -569,6 +635,9 @@ impl ExceptionWalk {
         stack: &dyn StackReader,
     ) -> Result<WalkStep, WalkError> {
         self.validate_context(dispatcher.context)?;
+        if let Some(dispatchers) = self.state.dispatchers.as_mut() {
+            dispatchers.left_wrapper = false; // The saved dispatcher names the next frame.
+        }
         self.validate_frame(dispatcher.establisher_frame)?;
         if dispatcher.scope_index > 4096
             || !image.validate_collision_scope(

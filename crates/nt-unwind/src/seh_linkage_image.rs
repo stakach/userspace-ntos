@@ -1,9 +1,11 @@
 //! Admission of the per-instance SEH linkage PE before hosted driver imports are resolved.
 
+use alloc::vec::Vec;
+
 use crate::{
     exception_walk::{
-        ExceptionFunction, ExceptionImageError, ExceptionImageReader, FirstRaiseStep,
-        SoftwareRaiseSite, WalkError,
+        ExceptionFunction, ExceptionImageError, ExceptionImageReader, ExceptionWalk,
+        FirstRaiseStep, SoftwareRaiseSite, SuspendedDispatch, WalkError,
     },
     raw_context::{RawContext, CONTEXT_AMD64_FULL_SEGMENTS},
     StackReader, REG_RCX,
@@ -103,6 +105,23 @@ fn exact_function(
 }
 
 impl SehLinkageImage {
+    /// End a walk at the frames that entered the component, and lead it out of each dispatch whose
+    /// handler is still running.
+    pub fn bound_walk(
+        &self,
+        walk: ExceptionWalk,
+        suspended: Vec<SuspendedDispatch>,
+    ) -> ExceptionWalk {
+        let rva = |va: u64| (va - self.image_base) as u32;
+        walk.with_foreign_boundary(self.image_base, rva(self.foreign_call2_va))
+            .with_second_foreign_boundary(self.image_base, rva(self.foreign_call16_va))
+            .with_suspended_dispatches(
+                self.image_base,
+                [self.filter_va, self.finally_va, self.search_va, self.unwind_va].map(rva),
+                suspended,
+            )
+    }
+
     pub fn admit_first_pass(
         &self,
         raw: RawContext,
@@ -112,19 +131,13 @@ impl SehLinkageImage {
         image: &dyn ExceptionImageReader,
         stack: &dyn StackReader,
         frame_limit: usize,
+        suspended: Vec<SuspendedDispatch>,
     ) -> Result<SehRaiseFirstPass, SehRaiseIngressError> {
         let site = self.admit_raise(&raw, status_word, stack_low, stack_high, image, stack)?;
-        let mut walk = site
+        let walk = site
             .into_search(status_word as u32, frame_limit)
-            .map_err(SehRaiseIngressError::Walk)?
-            .with_foreign_boundary(
-                self.image_base,
-                (self.foreign_call2_va - self.image_base) as u32,
-            )
-            .with_second_foreign_boundary(
-                self.image_base,
-                (self.foreign_call16_va - self.image_base) as u32,
-            );
+            .map_err(SehRaiseIngressError::Walk)?;
+        let mut walk = self.bound_walk(walk, suspended);
         let step = loop {
             match walk.step(image, stack).map_err(SehRaiseIngressError::Walk)? {
                 crate::exception_walk::WalkStep::Continue(next) => walk = next,
@@ -860,7 +873,7 @@ mod tests {
         let mut raw = raise_context();
         raw.as_bytes_mut()[0x4a0] = 0x5a;
         let first = raise_linkage()
-            .admit_first_pass(raw, 0xc000_0022, 0x1000, 0x1018, &fixture, &fixture, 4)
+            .admit_first_pass(raw, 0xc000_0022, 0x1000, 0x1018, &fixture, &fixture, 4, Vec::new())
             .unwrap();
         assert_eq!(first.captured.as_bytes()[0x4a0], 0x5a);
         assert!(matches!(

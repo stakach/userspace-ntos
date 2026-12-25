@@ -91,7 +91,6 @@ impl ExecNtHandler {
         if caller.mode() == nt_types::AccessMode::UserMode && handle.granted_access() & required != required {
             return Err(nt_process::STATUS_ACCESS_DENIED);
         }
-        nt_address_space::image_view_placement::validate_x64_map_view_inherit_disposition(request.inherit)?;
         if request.allocation_type & !nt_address_space::MEM_TOP_DOWN != 0 {
             return Err(nt_process::STATUS_INVALID_PARAMETER);
         }
@@ -116,8 +115,7 @@ impl ExecNtHandler {
             self.process_memory_read_status(self.pi, request.offset_pointer, &mut bytes)?;
             u64::from_le_bytes(bytes)
         } else { 0 };
-        if offset & 0xffff != 0 { return Err(0xc000_0220); } // STATUS_MAPPED_ALIGNMENT
-        request.space.admit(base, offset)?;
+        request.space.admit(base, requested_size, offset)?;
         if request.space.replaces_placeholder() {
             return Err(nt_process::STATUS_INVALID_PARAMETER);
         }

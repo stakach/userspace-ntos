@@ -1332,3 +1332,104 @@ fn handler_replaced_record_becomes_the_only_record_owner() {
         other => panic!("unexpected {other:?}"),
     }
 }
+
+const HOST_PC: u64 = 0x100_00b7_892b;
+const TOP: u64 = LOW + 0x100;
+
+/// Function 0 is the wrapper that called a handler; its caller is the dispatcher, whose code no
+/// image covers. `packet` lies in the dispatcher's frame, and function 1 was interrupted.
+fn suspended(handler_flags: u8) -> (Fixture, SuspendedDispatch) {
+    let mut fixture = Fixture::new(handler_flags);
+    fixture.stack.insert(LOW + 0x18, HOST_PC);
+    let mut interrupted = context();
+    interrupted.rip = BASE + 0x210;
+    interrupted.set_rsp(LOW + 0x40);
+    interrupted.gpr[REG_RBX] = 0x99;
+    fixture.stack.insert(LOW + 0x50, 0x77);
+    fixture.stack.insert(LOW + 0x58, BASE + 0x310);
+    (fixture, SuspendedDispatch { packet: LOW + 0x28, interrupted })
+}
+
+fn suspended_walk(mode: WalkMode, dispatches: Vec<SuspendedDispatch>) -> ExceptionWalk {
+    ExceptionWalk::new(mode, record(), context(), LOW, TOP, 8)
+        .unwrap()
+        .with_suspended_dispatches(BASE, [0x100, 0x500, 0x600, 0x700], dispatches)
+}
+
+#[test]
+fn an_unwind_out_of_a_handler_continues_in_the_interrupted_frame() {
+    let (fixture, dispatch) = suspended(0);
+    let target = LOW + 0x40;
+    let walk = suspended_walk(unwind(Some(target)), vec![dispatch]);
+    let walk = continued(walk.step(&fixture, &fixture).unwrap());
+    match walk.step(&fixture, &fixture).unwrap() {
+        WalkStep::Complete(WalkOutcome::TargetReached { context, .. }) => {
+            assert_eq!(context.rip, BASE + 0x700);
+            assert_eq!(context.rsp(), LOW + 0x40);
+            assert_eq!(context.gpr[REG_RBX], 0x99, "the interrupted thread's registers");
+            assert_eq!(context.gpr[REG_RAX], 42);
+        }
+        other => panic!("expected the target, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_search_from_a_handler_reaches_the_interrupted_frames_handler() {
+    let (fixture, dispatch) = suspended(unw_flag::EHANDLER);
+    let walk = suspended_walk(WalkMode::Search, vec![dispatch]);
+    let wrapper = invoke(walk.step(&fixture, &fixture).unwrap());
+    let walk = continued(wrapper.returned(1).unwrap());
+    let outer = invoke(walk.step(&fixture, &fixture).unwrap());
+    assert_eq!(outer.control_pc, BASE + 0x210);
+    assert_eq!(outer.establisher_frame, LOW + 0x40);
+}
+
+#[test]
+fn nested_dispatches_are_left_innermost_first_and_passed_ones_are_skipped() {
+    let (mut fixture, inner) = suspended(0);
+    // The inner dispatch interrupted another handler, called by the same wrapper.
+    let mut inner_interrupted = context();
+    inner_interrupted.set_rsp(LOW + 0x40);
+    fixture.stack.insert(LOW + 0x58, HOST_PC);
+    fixture.stack.insert(LOW + 0x90, 0x77);
+    fixture.stack.insert(LOW + 0x98, BASE + 0x310);
+    let mut outer_interrupted = inner.interrupted;
+    outer_interrupted.set_rsp(LOW + 0x80);
+    let dispatches = vec![
+        SuspendedDispatch { packet: LOW + 0x70, interrupted: outer_interrupted },
+        SuspendedDispatch { packet: LOW + 0x28, interrupted: inner_interrupted },
+        SuspendedDispatch { packet: LOW + 0x08, interrupted: inner.interrupted },
+    ];
+    let mut walk = suspended_walk(unwind(Some(LOW + 0x80)), dispatches);
+    for _ in 0..2 {
+        walk = continued(walk.step(&fixture, &fixture).unwrap());
+    }
+    assert!(matches!(
+        walk.step(&fixture, &fixture).unwrap(),
+        WalkStep::Complete(WalkOutcome::TargetReached { .. })
+    ));
+}
+
+#[test]
+fn only_a_wrapper_frame_below_a_retained_packet_leaves_a_dispatch() {
+    let unknown = WalkError::ImageLookup(ExceptionImageError::UnknownImage);
+    // No dispatch is retained.
+    let (fixture, dispatch) = suspended(0);
+    let walk = continued(suspended_walk(unwind(None), vec![]).step(&fixture, &fixture).unwrap());
+    assert_eq!(walk.step(&fixture, &fixture).unwrap_err(), unknown);
+    // The frame is not a wrapper.
+    let walk = ExceptionWalk::new(unwind(None), record(), context(), LOW, TOP, 8)
+        .unwrap()
+        .with_suspended_dispatches(BASE, [0x180, 0x500, 0x600, 0x700], vec![dispatch]);
+    let walk = continued(walk.step(&fixture, &fixture).unwrap());
+    assert_eq!(walk.step(&fixture, &fixture).unwrap_err(), unknown);
+    // The interrupted stack must lie above the dispatcher, inside the same stack.
+    for rsp in [LOW + 0x20, TOP + 8] {
+        let mut bad = dispatch;
+        bad.interrupted.set_rsp(rsp);
+        let walk = continued(
+            suspended_walk(unwind(None), vec![bad]).step(&fixture, &fixture).unwrap(),
+        );
+        assert_eq!(walk.step(&fixture, &fixture).unwrap_err(), WalkError::BadStack);
+    }
+}
