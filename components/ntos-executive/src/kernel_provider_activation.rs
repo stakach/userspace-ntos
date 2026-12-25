@@ -778,11 +778,34 @@ unsafe fn validate_driver_entry_execution(
     })
 }
 
+/// As [`validate_driver_entry_execution`], for a receive half continued after a scheduler
+/// yield: the job's own parked service Call may still suspend its lane.
+unsafe fn validate_yielded_execution(
+    caller: KernelProviderCaller,
+    capture: Option<nt_user_host::provider_kernel_activation::KernelProviderWaitCapture>,
+    attempt: &KernelProviderPumpAttempt,
+) -> Result<(), u32> {
+    let own_service = source_work::own_service_wait(caller).map(|wait| (wait.reply, wait.token));
+    with_provider_process_manager(|pm| {
+        let activations = &mut *core::ptr::addr_of_mut!(ACTIVATIONS);
+        let catalog = &*core::ptr::addr_of!(PROVIDER_WAIT_DOMAINS);
+        let lanes = &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS);
+        if let Some(capture) = capture {
+            activations.validate_wait_yielded(
+                caller, pm, catalog, lanes, capture, attempt, own_service)
+        } else {
+            activations.validate_yielded(caller, pm, catalog, lanes, own_service)
+        }
+    })
+}
+
 /// Both initial entry and selected waits retain the same channel and bank through IRQ work.
 /// Receiving after a yield must never retransmit the initial request or a wait-result reply.
 ///
-/// The lane keeps executing across a scheduler yield and still holds the running token, so
-/// root has no owner to hand it to and receives on it again. A provider that needs another
+/// The lane usually keeps executing across a scheduler yield and still holds the running token,
+/// so root has no owner to hand it to and receives on it again. The exception is a job whose own
+/// service Call is parked: root work must finish that Call, so the job goes to its retry owner
+/// with the scheduler service still owed (#1063). A provider that needs another
 /// lane or a hosted call must therefore leave through a captured wait; one that yields here
 /// without sending anything is reported, because nothing else can see it.
 unsafe fn receive_driver_entry_yields(
@@ -803,22 +826,31 @@ unsafe fn receive_driver_entry_yields(
                 if let Some(report) = watch.observe(monotonic_time_100ns(), result.provider_messages) {
                     ps_callout::trace_silent_yields(caller, capture, report);
                 }
+                let own_service = source_work::own_service_wait(caller)
+                    .map(|wait| (wait.reply, wait.token));
+                let awaits_service = own_service.is_some();
                 let (receiving, receive_attempt, previous) = with_provider_process_manager(|pm| {
                     let activations = &mut *core::ptr::addr_of_mut!(ACTIVATIONS);
-                    activations.validate(
+                    activations.validate_yielded(
                         caller,
                         pm,
                         &*core::ptr::addr_of!(PROVIDER_WAIT_DOMAINS),
                         &*core::ptr::addr_of!(COMPONENT_SUSPENSIONS),
+                        own_service,
                     )?;
                     activations
                         .recipient_mut(caller)?
                         .begin_receive_after_yield(caller)
                 })?;
-                (receiving, receive_attempt, previous, driver_launch::SchedulerYieldStep::Service)
+                let step = driver_launch::SchedulerYieldStep::Service;
+                if awaits_service {
+                    return yield_retry::retain(
+                        caller, receive_attempt, receiving, previous, step, capture);
+                }
+                (receiving, receive_attempt, previous, step)
             }
         };
-        if let Err(status) = validate_driver_entry_execution(caller, capture, &receive_attempt) {
+        if let Err(status) = validate_yielded_execution(caller, capture, &receive_attempt) {
             return Err(retain_driver_entry_uncertain(
                 caller, receive_attempt, receiving, None,
                 capture.map(|capture| KernelResumeAuthority { capture, selection: None }),
@@ -836,7 +868,7 @@ unsafe fn receive_driver_entry_yields(
         }
         // Dedicated IRQ workers can perform nested IPC. Recheck authority after those effects,
         // without minting another attempt or permitting a failed entered continuation to replay.
-        if let Err(status) = validate_driver_entry_execution(caller, capture, &receive_attempt) {
+        if let Err(status) = validate_yielded_execution(caller, capture, &receive_attempt) {
             return Err(retain_driver_entry_uncertain(
                 caller, receive_attempt, receiving, None,
                 capture.map(|capture| KernelResumeAuthority { capture, selection: None }),

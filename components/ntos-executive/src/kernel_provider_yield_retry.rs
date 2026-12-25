@@ -1,4 +1,5 @@
-//! A kernel job whose scheduler service could not hand its lane back (#333).
+//! A kernel job whose scheduler service could not hand its lane back (#333), or that yielded
+//! while its own service Call still suspends its lane (#1063).
 //!
 //! The job's recipient row keeps the receive attempt, the yielded pump and the owed step, so
 //! the same receive continues once the exact parent is restored; the job is never entered
@@ -59,6 +60,18 @@ unsafe fn retryable(caller: KernelProviderCaller, wait: bool) -> bool {
         .is_some_and(|(retryable, is_wait)| retryable && is_wait == wait)
 }
 
+/// Whether a job with a retained yield is suspended on this exact service Call. Its retry takes
+/// the result, so no other owner may move it.
+pub(crate) unsafe fn awaits_service(wait: crate::win32k_glue::ServiceWaitYield) -> bool {
+    (&*core::ptr::addr_of!(RETAINED)).iter().any(|caller| {
+        caller.dispatch() == wait.dispatch
+            && (&*core::ptr::addr_of!(ACTIVATIONS)).recipient(*caller).is_ok_and(|recipient|
+                recipient.ps_retirement().is_some() && recipient.retained_yield().is_some())
+            && super::source_work::own_service_wait(*caller)
+                .is_some_and(|own| super::source_work::same_wait(own, wait))
+    })
+}
+
 unsafe fn has_work() -> bool {
     (&*core::ptr::addr_of!(RETAINED)).iter().any(|caller| {
         (&*core::ptr::addr_of!(ACTIVATIONS)).recipient(*caller).ok()
@@ -78,6 +91,10 @@ pub(super) unsafe fn resume(caller: KernelProviderCaller) -> Result<Option<Resum
     // The retained receive owns this job's lane. Another lane running here would be a parent
     // nothing parked for this slice, so it waits for a boundary without one.
     if spawn_hosts::shared_ingress::owner::runtime::running_lane().is_some() {
+        return Ok(None);
+    }
+    if super::source_work::own_source_unfinished(caller) {
+        WAKE.publish(crate::monotonic_time_100ns().saturating_add(RETRY_100NS));
         return Ok(None);
     }
     let recipient = (&mut *core::ptr::addr_of_mut!(ACTIVATIONS)).recipient_mut(caller)?;

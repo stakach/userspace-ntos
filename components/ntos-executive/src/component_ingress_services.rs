@@ -1218,6 +1218,25 @@ pub(crate) unsafe fn retained_service_resume_ready(
     Ok(next_message(route)?.is_some())
 }
 
+/// The (Reply, token) of the service Call that suspends this exact dispatch, whether or not its
+/// Reply was acknowledged since. `None` when the lane runs or something else suspends it.
+pub(crate) unsafe fn suspending_service_wait_identity(
+    route: PeerRoute,
+    expected_dispatch: LaneDispatchIdentity,
+) -> Option<(u64, u64)> {
+    let lane = route.identity().lane;
+    if dispatch(route).ok()? != expected_dispatch
+        || lanes().phase(lane) != Ok(nt_component_suspension::LanePhase::Suspended)
+    {
+        return None;
+    }
+    let token = lanes().external_top(lane).ok()??;
+    let reply = current_reply(route).ok()?;
+    (&*core::ptr::addr_of!(WAITS)).iter().any(|wait| wait.route == route
+        && wait.dispatch == expected_dispatch && wait.reply == reply && wait.token == token)
+        .then_some((reply, token))
+}
+
 /// Read-only witness for the one service wait that currently suspends this dispatch lane.
 /// The caller must still authenticate the provider's physical source and live dispatch.
 pub(crate) unsafe fn parked_service_wait_identity(

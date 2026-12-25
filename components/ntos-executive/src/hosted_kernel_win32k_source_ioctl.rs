@@ -931,6 +931,19 @@ impl Work {
             && (!self.entered || self.terminal.is_some())
     }
 
+    /// A kernel job yielded while this Work was unfinished; its retry binds the terminal. A
+    /// stopped owner has no retry, so its cleanup stays visible.
+    unsafe fn held_for_kernel_job(&self) -> bool {
+        self.unowned_inline_candidate()
+            && !runtime::retained_service_owner_stopped(
+                self.route, self.dispatch, self.reply, self.token)
+            && crate::service_sec_image::kernel_provider_activation::yield_retry::awaits_service(
+                crate::win32k_glue::ServiceWaitYield {
+                    route: self.route, dispatch: self.dispatch,
+                    reply: self.reply, token: self.token,
+                })
+    }
+
     fn nested_terminal_key(&self) -> Option<NestedIoctlKey> {
         NestedSourceWorkKey::new(
             self.route, self.dispatch, self.reply, self.nonce, self.token,
@@ -1832,6 +1845,24 @@ pub(crate) unsafe fn inline_terminal_state(
     work.terminal.is_some().then_some(Terminal::Unacknowledged)
 }
 
+/// Whether the exact request still has no result for the job that awaits it.
+pub(crate) unsafe fn inline_source_unfinished(
+    route: Route,
+    dispatch: nt_component_suspension::LaneDispatchIdentity,
+    reply: u64,
+    token: u64,
+) -> bool {
+    // The request is copied by its capture before it has a Work.
+    (&*core::ptr::addr_of!(CAPTURES)).iter().any(|capture| {
+        capture.route == route && capture.dispatch == dispatch
+            && capture.reply == reply && capture.token == token && !capture.uncertain
+    }) || (&*core::ptr::addr_of!(WORK)).iter().flatten().any(|work| {
+        work.route == route && work.dispatch == dispatch
+            && work.reply == reply && work.token == token
+            && !work.pending && !work.discarding && !work.indeterminate && work.terminal.is_none()
+    })
+}
+
 /// An exact, unique direct source request that a selected Ps continuation can own.
 /// Pending work and entered Replies keep their independent completion path.
 pub(crate) unsafe fn unowned_inline_source_work(
@@ -2201,7 +2232,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
                         route: work.route, dispatch: work.dispatch,
                         reply: work.reply, token: work.token,
                     },
-                ));
+                ) || work.held_for_kernel_job());
         if hold_inline_terminal && (&*core::ptr::addr_of!(WORK))[index]
             .as_ref().is_some_and(|work| work.terminal.is_some()) { return None; }
         // An observed source yield also retains its exact Work across refused binding.
@@ -2424,6 +2455,7 @@ pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) -> bool {
 /// row visible so it cannot be silently treated as an owned completion.
 unsafe fn generic_nested_work_ready(index: usize, work: &Work) -> bool {
     if !work.ready_for_nested_step() { return false; }
+    if work.terminal.is_some() && work.held_for_kernel_job() { return false; }
     let Some(caller) = work.kernel_job_owner else { return true; };
     let Some(key) = work.nested_terminal_key() else { return true; };
     if caller.dispatch() != key.dispatch

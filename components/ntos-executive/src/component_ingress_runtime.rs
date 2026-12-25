@@ -31,7 +31,7 @@ pub(crate) use services::{
     next_service_wait_token, park_retained_service, park_service, reconcile_retained_service_reply,
     resume_acknowledged_retained_services, resume_service, resume_service_exact,
     retained_service_resume_ready, retained_service_cancelled,
-    parked_service_wait_identity, prepare_direct_service_reply, primary_dispatch_acknowledged_wait,
+    parked_service_wait_identity, suspending_service_wait_identity, prepare_direct_service_reply, primary_dispatch_acknowledged_wait,
     acknowledged_service_wait_identity, autonomous_acknowledged_wait_identity,
     primary_dispatch_parked, service_wait_census,
     service_wait_resume_ready_exact,

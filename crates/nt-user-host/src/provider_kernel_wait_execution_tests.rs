@@ -56,6 +56,37 @@ fn resumed_source_attempt_uses_exact_parked_external_token_until_shared_receive(
     ), Ok(()));
 }
 
+/// The pump can yield for a due timer while the job's own service Call is still parked (#1063).
+#[test]
+fn a_yielded_job_may_continue_while_only_its_own_service_call_suspends_it() {
+    let mut f = Fixture::new();
+    let lane = f.caller.dispatch.lane();
+    let reply = f.caller.current_binding(&f.lanes).unwrap().reply_object;
+    let token = 1063;
+    f.lanes.select(f.capture.key(), 258).unwrap();
+    let (capture, entered, _) = f.resume().unwrap().into_parts();
+    let check = |f: &mut Fixture, own_service| {
+        let yielded = f.activations.validate_yielded(
+            f.caller, &f.pm, &f.catalog, &f.lanes, own_service);
+        assert_eq!(yielded, f.activations.validate_wait_yielded(
+            f.caller, &f.pm, &f.catalog, &f.lanes, capture, &entered, own_service));
+        yielded
+    };
+    assert_eq!(check(&mut f, None), Ok(()), "a running lane continues as before");
+
+    f.lanes.suspend_running(lane, reply, token).unwrap();
+    assert_eq!(check(&mut f, Some((reply, token))), Ok(()));
+    assert!(check(&mut f, None).is_err(), "an unnamed suspension belongs to another owner");
+    assert!(check(&mut f, Some((reply, token + 1))).is_err());
+    assert!(check(&mut f, Some((reply + 1, token))).is_err());
+    assert!(f.activations.validate(f.caller, &f.pm, &f.catalog, &f.lanes).is_err(),
+        "the job still cannot start new work");
+
+    f.lanes.resume_external(lane, reply, token).unwrap();
+    f.lanes.retire_external_running(lane, reply, token).unwrap();
+    assert_eq!(check(&mut f, None), Ok(()));
+}
+
 fn validate(
     f: &mut Fixture,
     capture: KernelProviderWaitCapture,
