@@ -91,7 +91,7 @@ fn independent_fold_admission_has_its_own_current_mounted_wake() {
     fixture.push_str(SERVICE_SUPPORT);
     fixture.push_str("\n}\nmod mounted_native_block {\nuse super::*;\nuse crate::writable_fs::system_wal_batch_native as batch;\n");
     append_declarations(&mut fixture, BLOCK, &["static WAKE:", "static WAKE_LATENCY:", "static WAKE_UNSAMPLED:",
-        "static SERVICE_ACTIVE:", "static NATIVE_PENDING_IRP:", "const MOUNTED_RETRY_DELAY_100NS:"]);
+        "static SERVICE_ACTIVE:", "static NATIVE_PENDING_IRP:"]);
     append_blocks(&mut fixture, BLOCK, &["fn queued_timer_work(", "fn claimable_timer_work(",
         "fn batch_timer_slot_available(", "fn batch_timer_available(", "pub(super) fn background_needs_new_wake(",
         "pub(super) fn publish_wake(",
@@ -269,9 +269,8 @@ pub(crate) fn occupied(value: bool) {
     NATIVE_PENDING_IRP.store(if value { 300 } else { 0 }, Ordering::Release);
 }
 pub(crate) fn publication() -> Option<(u64, u64)> { WAKE.pending_publication(true) }
-pub(crate) fn delay() -> u64 { MOUNTED_RETRY_DELAY_100NS }
 pub(crate) fn publish_fixture_sector_demand(now: u64) {
-    WAKE.publish(now + MOUNTED_RETRY_DELAY_100NS);
+    WAKE.publish(now);
     crate::service_sec_image::request_mounted_native_timer_rearm_after_service();
 }
 "#;
@@ -280,7 +279,7 @@ const CASES: &str = r#"
 use writable_fs::system_wal_fold::native as fold;
 use writable_fs::snapshot_storage as storage;
 use writable_fs::native_checkpoint as checkpoint;
-use mounted_native_block::{shared_timer_deadline, wake_due, nested_ready, publication, delay, occupied};
+use mounted_native_block::{shared_timer_deadline, wake_due, nested_ready, publication, occupied};
 fn setup_old_wake() -> (u64, u64) {
     fold::reset(); checkpoint::reset(); storage::reset(); LEASE_DROPS.store(0, Ordering::Relaxed);
     REFUSE_HEADER.store(false, Ordering::Release); WRITABLE_FS_RUNTIME_DIRTY.store(false, Ordering::Release);
@@ -293,7 +292,7 @@ fn setup_old_wake() -> (u64, u64) {
     service_sec_image::acknowledge_rearm();
     assert!(!service_sec_image::demand_pending());
     let old = publication().unwrap();
-    assert_eq!(old.0, OLD_NOW + delay());
+    assert_eq!(old.0, OLD_NOW);
     assert_eq!(shared_timer_deadline(OLD_NOW), Some(old.0));
     old
 }
@@ -313,14 +312,13 @@ fn a_fresh_fold_after_idle_must_not_revive_an_old_unnotified_sector_deadline() {
     assert_eq!(publication(), Some(old));
     begin_exact_fold();
     let new = publication();
-    assert_eq!(new.map(|receipt| receipt.0), Some(NEW_NOW + delay()), "new fold must own a current deadline");
+    assert_eq!(new.map(|receipt| receipt.0), Some(NEW_NOW), "new work is due at once");
     assert_ne!(new.map(|receipt| receipt.1), Some(old.1));
     assert!(service_sec_image::demand_pending());
-    assert_eq!(shared_timer_deadline(NEW_NOW), Some(NEW_NOW + delay()));
+    assert_eq!(shared_timer_deadline(NEW_NOW), Some(NEW_NOW));
+    assert_eq!(wake_due(NEW_NOW - 1), 0);
+    assert_eq!(wake_due(NEW_NOW), 1);
     assert_eq!(wake_due(NEW_NOW), 0);
-    set_now(NEW_NOW + delay());
-    assert_eq!(wake_due(NEW_NOW + delay()), 1);
-    assert_eq!(wake_due(NEW_NOW + delay()), 0);
     assert_eq!(fold::retained_fixture(), (HEADER_ID, PREPARED, true));
 }
 #[test]
@@ -332,9 +330,9 @@ fn a_new_fold_cannot_inherit_a_spent_sector_notification() {
     assert_eq!(shared_timer_deadline(NEW_NOW), None);
     assert_eq!(publication(), None);
     begin_exact_fold();
-    assert_eq!(shared_timer_deadline(NEW_NOW), Some(NEW_NOW + delay()));
+    assert_eq!(shared_timer_deadline(NEW_NOW), Some(NEW_NOW));
     assert!(service_sec_image::demand_pending());
-    assert_eq!(wake_due(NEW_NOW + delay()), 1);
+    assert_eq!(wake_due(NEW_NOW), 1);
 }
 #[test]
 fn a_new_fold_can_publish_while_the_existing_physical_slot_is_occupied() {
@@ -347,10 +345,10 @@ fn a_new_fold_can_publish_while_the_existing_physical_slot_is_occupied() {
     assert!(!nested_ready());
     assert_eq!(wake_due(NEW_NOW), 0);
     let new = publication().unwrap();
-    assert_eq!(new.0, NEW_NOW + delay());
+    assert_eq!(new.0, NEW_NOW);
     assert_ne!(new.1, old.1);
     occupied(false);
-    assert_eq!(shared_timer_deadline(NEW_NOW), Some(NEW_NOW + delay()));
+    assert_eq!(shared_timer_deadline(NEW_NOW), Some(NEW_NOW));
     assert!(service_sec_image::demand_pending());
 }
 #[test]
@@ -392,7 +390,7 @@ fn a_newer_sector_publication_during_header_admission_is_preserved() {
     PUBLISH_SECTOR_IN_HEADER.store(true, Ordering::Release);
     begin_exact_fold();
     let new = publication().unwrap();
-    assert_eq!(new.0, NEW_NOW + delay());
+    assert_eq!(new.0, NEW_NOW);
     assert_eq!(new.1, old.1 + 1, "the independent sector published exactly once");
     assert!(service_sec_image::demand_pending());
 }
@@ -408,7 +406,7 @@ fn new_checkpoint_recheck_after_idle_has_a_fresh_publication() {
     assert_ne!(epoch, 0);
     assert_eq!(storage::exact_owner(), Some((HEADER_ID, PREPARED, PREPARED)));
     assert_eq!(LEASE_DROPS.load(Ordering::Relaxed), 0);
-    assert_eq!(shared_timer_deadline(NEW_NOW), Some(NEW_NOW + delay()));
+    assert_eq!(shared_timer_deadline(NEW_NOW), Some(NEW_NOW));
     assert_ne!(publication().map(|value| value.1), Some(old.1));
     assert!(service_sec_image::demand_pending());
 }

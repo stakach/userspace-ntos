@@ -20,6 +20,7 @@ use nt_hosted_runtime::{
 };
 
 const CACHE_CLAIMS_PER_TURN: usize = 32;
+/// How long a turn that made no progress waits before the next. New work is due at once.
 const MOUNTED_RETRY_DELAY_100NS: u64 = 100_000;
 static WAKE: nt_time::CoalescedRetryWake = nt_time::CoalescedRetryWake::new();
 static WAKE_LATENCY: nt_time::RetainedWakeLatency = nt_time::RetainedWakeLatency::new();
@@ -984,14 +985,13 @@ fn batch_timer_available() -> bool {
 }
 
 pub(super) fn publish_wake(now_100ns: u64) {
-    let deadline = now_100ns.saturating_add(MOUNTED_RETRY_DELAY_100NS);
     // Publishing demand is legal during an entered service, but its slot may be borrowed.
     if !SERVICE_ACTIVE.load(Ordering::Acquire) && claimable_timer_work() {
-        WAKE_LATENCY.publish(now_100ns, deadline);
+        WAKE_LATENCY.publish(now_100ns, now_100ns);
     } else {
         WAKE_UNSAMPLED.fetch_add(1, Ordering::Relaxed);
     }
-    WAKE.publish(deadline);
+    WAKE.publish(now_100ns);
 }
 
 pub(super) fn wake_due(now_100ns: u64) -> u64 {
@@ -1199,6 +1199,8 @@ static SERVICE_ACTIVE: AtomicBool = AtomicBool::new(false);
 struct NativeServiceGuard {
     wake_attempt: Option<nt_time::RetryWakeAttempt<'static>>,
     batch_attempt: Option<nt_time::RetryWakeAttempt<'static>>,
+    /// This turn settled or entered a command, so work it left is a next step, not a retry.
+    progressed: bool,
 }
 
 impl NativeServiceGuard {
@@ -1219,6 +1221,7 @@ impl NativeServiceGuard {
                     } else {
                         None
                     },
+                    progressed: false,
                 }
             })
     }
@@ -1228,7 +1231,8 @@ impl Drop for NativeServiceGuard {
     fn drop(&mut self) {
         if let Some(attempt) = self.wake_attempt.take() {
             let now = monotonic_time_100ns();
-            let deadline = now.saturating_add(MOUNTED_RETRY_DELAY_100NS);
+            let delay = if self.progressed { 0 } else { MOUNTED_RETRY_DELAY_100NS };
+            let deadline = now.saturating_add(delay);
             if claimable_timer_work() && attempt.retry_at(deadline) {
                 if let Some(epoch) = WAKE_LATENCY.current_epoch() {
                     WAKE_LATENCY.reschedule(epoch, deadline);
@@ -1255,10 +1259,16 @@ impl Drop for NativeServiceGuard {
 /// Complete bounded cached claims and drive at most one physical command per service turn.
 /// Backends only publish claims.
 pub(super) unsafe fn service() -> usize {
-    let Some(_guard) = NativeServiceGuard::enter() else {
+    let Some(mut guard) = NativeServiceGuard::enter() else {
         NATIVE_SERVICE_GUARD_BUSY.fetch_add(1, Ordering::Relaxed);
         return 0;
     };
+    let progress = service_entered();
+    guard.progressed = progress != 0;
+    progress
+}
+
+unsafe fn service_entered() -> usize {
     let settled = if (&*core::ptr::addr_of!(PENDING)).is_some() {
         let settled = poll_pending();
         if settled == 0 {

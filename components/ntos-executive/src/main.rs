@@ -7208,6 +7208,13 @@ fn print_shared_receive_census() {
     spawn_hosts::print_file_pump_census();
 }
 
+/// The root's idle receive ended on the armed shot. Its source is read before any rearm.
+pub(crate) fn charge_timer_sleep(ticks: u64) {
+    let source = LAST_REARM_SOURCE.load(Ordering::Relaxed);
+    // The root alone receives and scans, and no borrow of the census outlives a statement.
+    unsafe { (*core::ptr::addr_of_mut!(TIMER_DEADLINE_CENSUS)).slept(source, ticks); }
+}
+
 fn print_timer_deadline_census() {
     use nt_hosted_runtime::TimerDeadlineCensus;
     static HOSTED_TIMER_SAMPLES: AtomicU64 = AtomicU64::new(0);
@@ -7233,7 +7240,7 @@ fn print_timer_deadline_census() {
         let source = if bucket == 0 { None } else { Some(bucket as u64) };
         // Copy one diagnostic bucket at a time, keeping the expanded census off the stack.
         let sample = unsafe { (&*core::ptr::addr_of!(TIMER_DEADLINE_CENSUS)).sample(source) };
-        if sample.scans == 0 { continue; }
+        if sample.scans == 0 && sample.sleeps == 0 { continue; }
         print_str(b"[census] timer-live-source=");
         if bucket == TimerDeadlineCensus::OVERFLOW { print_str(b"overflow"); }
         else { print_u64(bucket as u64); }
@@ -7246,6 +7253,10 @@ fn print_timer_deadline_census() {
         }
         print_str(b" immediate=");
         print_u64(sample.immediate);
+        print_str(b" sleeps/Mtick=");
+        print_u64(sample.sleeps);
+        print_str(b"/");
+        print_u64(sample.slept_ticks / 1_000_000);
         print_str(b"\n");
     }
     // The timer-delivery owner copied this record before and after its due-work scan.
