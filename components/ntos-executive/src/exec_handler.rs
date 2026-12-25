@@ -21955,22 +21955,6 @@ impl ExecNtHandler {
         unsafe {
             crate::power_manager::remove_process_wakeup_latency(pid as u64);
         }
-        let Some(endpoint) = self.pm.process_exception_port_endpoint(pid) else {
-            return;
-        };
-        if let Err(status) = unsafe { self.release_lpc_port_object(endpoint.get()) } {
-            print_str(b"[lpc-invariant] exception-port release failed endpoint=0x");
-            print_hex_u64(endpoint.get());
-            print_str(b" status=0x");
-            print_hex(status.raw() as u32);
-            print_str(b"\n");
-            return;
-        }
-        let released = self
-            .pm
-            .take_process_exception_port_endpoint(pid)
-            .expect("a process with a retained exception port remains live through teardown");
-        assert_eq!(released, Some(endpoint));
     }
 
     /// A failed first-thread creation can leave a published process after CreateProcessW closes

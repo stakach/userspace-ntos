@@ -62,6 +62,59 @@ pub(crate) unsafe fn register_native_thread_termination_port(
     0
 }
 
+/// Send `LPC_CLIENT_DIED` for one exited thread to a retained port.
+unsafe fn send_client_died(
+    handler: &mut ExecNtHandler,
+    lpc: &mut LpcClient<LpcChan<'static>>,
+    endpoint: u64,
+    lifetime: nt_process::ThreadLifetime,
+    create_time_100ns: i64,
+) -> Result<nt_lpc_client::RetainedRequestPortOutcome, nt_status::NtStatus> {
+    let (pid, tid) = (lifetime.process_id() as u64, lifetime.thread_id() as u64);
+    let mut message = nt_lpc_abi::client_died_message(create_time_100ns);
+    message[8..16].copy_from_slice(&pid.to_le_bytes());
+    message[16..24].copy_from_slice(&tid.to_le_bytes());
+    let csr_api_port = lpc
+        .query_handle(endpoint)
+        .is_ok_and(|identity| lpc_name_is(&identity.name, b"\\windows\\apiport"));
+    let outcome = lpc.retained_request_port_outcome(endpoint, &message, pid, tid)?;
+    if matches!(outcome, nt_lpc_client::RetainedRequestPortOutcome::Queued) {
+        handler.lpc_endpoint_progress = true;
+        if csr_api_port {
+            CSR_KERNEL_MESSAGES_PENDING.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    Ok(outcome)
+}
+
+/// A thread that registered no termination port is announced to its process's exception port.
+unsafe fn announce_to_exception_port(tid: u64, handler: &mut ExecNtHandler) {
+    let Some(lpc) = lpc_client() else {
+        return;
+    };
+    let Some(notice) = handler
+        .pm
+        .take_exception_port_death_notice(tid as nt_process::ThreadId)
+    else {
+        return;
+    };
+    let status = match send_client_died(
+        handler,
+        lpc,
+        notice.endpoint.get(),
+        notice.lifetime,
+        notice.create_time_100ns,
+    ) {
+        Ok(nt_lpc_client::RetainedRequestPortOutcome::Queued) => return,
+        Ok(nt_lpc_client::RetainedRequestPortOutcome::Refused(status)) | Err(status) => status,
+    };
+    print_str(b"[thread-term-port] exception port not told tid=");
+    print_u64(tid);
+    print_str(b" status=0x");
+    print_hex(status.raw() as u32);
+    print_str(b"\n");
+}
+
 pub(crate) unsafe fn notify_thread_termination_ports(tid: u64, handler: &mut ExecNtHandler) {
     use nt_process::ThreadTerminationPortPhase as Phase;
     loop {
@@ -84,12 +137,6 @@ pub(crate) unsafe fn notify_thread_termination_ports(tid: u64, handler: &mut Exe
             break;
         };
         if snapshot.phase == Phase::Registered {
-            let mut message = nt_lpc_abi::client_died_message(snapshot.create_time_100ns);
-            message[8..16].copy_from_slice(&(lifetime.process_id() as u64).to_le_bytes());
-            message[16..24].copy_from_slice(&(lifetime.thread_id() as u64).to_le_bytes());
-            let csr_api_port = lpc
-                .query_handle(endpoint)
-                .is_ok_and(|identity| lpc_name_is(&identity.name, b"\\windows\\apiport"));
             if handler
                 .pm
                 .begin_thread_termination_port_delivery(ticket)
@@ -97,22 +144,13 @@ pub(crate) unsafe fn notify_thread_termination_ports(tid: u64, handler: &mut Exe
             {
                 break;
             }
-            match lpc.retained_request_port_outcome(
-                endpoint,
-                &message,
-                lifetime.process_id() as u64,
-                lifetime.thread_id() as u64,
-            ) {
+            match send_client_died(handler, lpc, endpoint, lifetime, snapshot.create_time_100ns) {
                 Ok(nt_lpc_client::RetainedRequestPortOutcome::Queued) => {
                     handler
                         .pm
                         .acknowledge_thread_termination_port_delivery(ticket)
                         .expect("exact entered termination delivery ACK");
                     LPC_THREAD_TERMINATE_PORT_DELIVERIES.fetch_add(1, Ordering::Relaxed);
-                    handler.lpc_endpoint_progress = true;
-                    if csr_api_port {
-                        CSR_KERNEL_MESSAGES_PENDING.fetch_add(1, Ordering::Relaxed);
-                    }
                 }
                 Ok(nt_lpc_client::RetainedRequestPortOutcome::Refused(status)) => {
                     handler
@@ -170,5 +208,6 @@ pub(crate) unsafe fn notify_thread_termination_ports(tid: u64, handler: &mut Exe
             handler.retire_lpc_endpoint_release(receipt);
         }
     }
+    announce_to_exception_port(tid, handler);
     let _ = crate::service_sec_image::lpc_endpoint_redrive_all(handler);
 }

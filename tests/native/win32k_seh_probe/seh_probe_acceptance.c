@@ -5,6 +5,8 @@ typedef struct {
 } XFORM;
 _Static_assert(sizeof(XFORM) == 24, "NT AMD64 XFORM");
 
+/* win32k makes a thread a GUI thread through user32's callback table. */
+IMPORT NTSTATUS NTAPI LdrLoadDll(WCHAR *, ULONG *, UNICODE_STRING *, HANDLE *);
 IMPORT int NTAPI NtGdiCombineTransform(XFORM *, const XFORM *, const XFORM *);
 
 void WinMainCRTStartup(void) {
@@ -13,6 +15,15 @@ void WinMainCRTStartup(void) {
     NTSTATUS status = begin(fixture, &pid);
     if (status != 0) {
         emit("[win32k-seh-probe] FAIL PID");
+        terminate(fixture, status);
+    }
+
+    static WCHAR text[] = u"user32.dll";
+    UNICODE_STRING name = {sizeof(text) - sizeof(WCHAR), sizeof(text), text};
+    HANDLE user32 = 0;
+    status = LdrLoadDll(0, 0, &name, &user32);
+    if (status != 0) {
+        emit("[win32k-seh-probe] FAIL LOAD-USER32");
         terminate(fixture, status);
     }
 

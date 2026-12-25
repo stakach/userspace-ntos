@@ -3,6 +3,7 @@ EXPORTS
 NtDisplayString
 NtQueryInformationProcess
 NtTerminateProcess
+LdrLoadDll
 NtCreateKey
 NtSetValueKey
 NtQueryValueKey
