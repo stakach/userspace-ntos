@@ -29,7 +29,9 @@ typedef struct {
 #define LENGTH_SENTINEL 0x5au
 #define GA_PARENT 1u
 #define PAUSE_100NS (INT64_C(5) * 10000)
-#define DURATION_100NS (INT64_C(60) * 10000000)
+#define DURATION_100NS (INT64_C(10) * 10000000)
+#define LIMIT_100NS (INT64_C(60) * 10000000)
+#define KLF_NOTELLSHELL 0x80u
 
 _Static_assert(sizeof(UNICODE_STRING) == 16, "NT AMD64 UNICODE_STRING");
 _Static_assert(sizeof(PROCESS_BASIC_INFORMATION) == 48, "NT AMD64 process information");
@@ -42,6 +44,11 @@ IMPORT NTSTATUS NTAPI NtTerminateProcess(HANDLE, NTSTATUS);
 IMPORT NTSTATUS NTAPI LdrLoadDll(WCHAR *, ULONG *, UNICODE_STRING *, HANDLE *);
 IMPORT NTSTATUS NTAPI NtDelayExecution(uint8_t, int64_t *);
 IMPORT NTSTATUS NTAPI NtQuerySystemTime(int64_t *);
+IMPORT NTSTATUS NTAPI NtTerminateThread(HANDLE, NTSTATUS);
+IMPORT NTSTATUS NTAPI RtlCreateUserThread(HANDLE, void *, uint8_t, ULONG, uintptr_t *,
+                                          uintptr_t *, void *, void *, HANDLE *, void *);
+IMPORT HANDLE NTAPI NtUserLoadKeyboardLayoutEx(HANDLE, ULONG, void *, HANDLE,
+                                               UNICODE_STRING *, ULONG, ULONG);
 IMPORT HANDLE NTAPI NtUserGetForegroundWindow(void);
 IMPORT HANDLE NTAPI NtUserGetAncestor(HANDLE, ULONG);
 IMPORT int32_t NTAPI NtUserGetClassName(HANDLE, int32_t, UNICODE_STRING *);
@@ -134,6 +141,33 @@ static NTSTATUS load_user32(void) {
     return LdrLoadDll(0, 0, &name, &module);
 }
 
+/* win32k reads a layout's DLL from disk while it holds its user lock, so each layout nobody has
+   loaded yet makes other callers of win32k wait. */
+static volatile uint32_t layouts_loaded, layouts_done;
+
+static ULONG NTAPI load_layouts(void *unused) {
+    static const uint16_t languages[] = {
+        0x0407, 0x040c, 0x0410, 0x040a, 0x0809, 0x041d, 0x0406, 0x040b, 0x0413, 0x0414,
+    };
+    int64_t pause = -PAUSE_100NS;
+    (void)unused;
+    for (unsigned index = 0; index < sizeof(languages) / sizeof(languages[0]); ++index) {
+        WCHAR text[9];
+        char digits[8];
+        (void)hex32(digits, languages[index]);
+        for (unsigned digit = 0; digit < 8; ++digit) text[digit] = (unsigned char)digits[digit];
+        text[8] = 0;
+        UNICODE_STRING name = {8 * sizeof(WCHAR), sizeof(text), text};
+        ULONG layout = ((ULONG)languages[index] << 16) | languages[index];
+        if (NtUserLoadKeyboardLayoutEx(0, 0, 0, 0, &name, layout, KLF_NOTELLSHELL))
+            layouts_loaded = layouts_loaded + 1;
+        (void)NtDelayExecution(0, &pause);
+    }
+    layouts_done = 1;
+    (void)NtTerminateThread((HANDLE)(intptr_t)-2, 0);
+    return 0;
+}
+
 struct answer {
     int valid;
     unsigned units;
@@ -207,7 +241,15 @@ void WinMainCRTStartup(void) {
     emit(line);
 
     /* A call parks only when another thread holds win32k's user lock. The program cannot see
-       that, so it repeats the call while the desktop starts and requires one answer throughout. */
+       that, so it repeats the call while a second thread loads keyboard layouts, and requires
+       one answer throughout. */
+    HANDLE loader = 0;
+    status = RtlCreateUserThread(CURRENT_PROCESS, 0, 0, 0, 0, 0, (void *)load_layouts, 0,
+                                 &loader, 0);
+    if (status != 0) {
+        emit(PREFIX " FAIL LAYOUT-THREAD");
+        terminate(status);
+    }
     int64_t start = 0, now = 0;
     int64_t pause = -PAUSE_100NS;
     struct answer first = {0};
@@ -227,7 +269,18 @@ void WinMainCRTStartup(void) {
         }
         (void)NtDelayExecution(0, &pause);
         (void)NtQuerySystemTime(&now);
-    } while (now - start < DURATION_100NS);
+    } while (now - start < DURATION_100NS || (!layouts_done && now - start < LIMIT_100NS));
+
+    out = append(line, PREFIX " LAYOUTS loaded=");
+    out = decimal(out, layouts_loaded);
+    out = append(out, " done=");
+    out = decimal(out, layouts_done);
+    *out = 0;
+    emit(line);
+    if (layouts_loaded == 0) {
+        emit(PREFIX " FAIL NO-LAYOUT-LOADED");
+        terminate((NTSTATUS)0xc0000001);
+    }
 
     status = query_pid(&after);
     if (status != 0 || after != before) {

@@ -148,11 +148,11 @@ class ProbeStepTests(unittest.TestCase):
         """The next step types into the console, and the last one ends the boot."""
         root = Path(__file__).resolve().parents[2]
         source = (root / "tests/native/class_output_probe/class_output_probe.c").read_text()
-        loop = int(re.search(r"DURATION_100NS \(INT64_C\((\d+)\) \* 10000000\)", source)[1])
+        limit = int(re.search(r"LIMIT_100NS \(INT64_C\((\d+)\) \* 10000000\)", source)[1])
         steps = json.loads(
             (root / "scripts/kvm_class_output_interaction_steps.json").read_text())["steps"]
         wait = next(step["wait_seconds"] for step in steps if step["name"] == "class-output-probe")
-        self.assertGreaterEqual(wait, loop + 30)
+        self.assertGreaterEqual(wait, limit + 30)
 
 
 if __name__ == "__main__":

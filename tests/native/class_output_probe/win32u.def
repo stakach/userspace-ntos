@@ -3,3 +3,4 @@ EXPORTS
 NtUserGetForegroundWindow
 NtUserGetAncestor
 NtUserGetClassName
+NtUserLoadKeyboardLayoutEx

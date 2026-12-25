@@ -6,3 +6,5 @@ NtTerminateProcess
 LdrLoadDll
 NtDelayExecution
 NtQuerySystemTime
+NtTerminateThread
+RtlCreateUserThread
