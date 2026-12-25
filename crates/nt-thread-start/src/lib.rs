@@ -62,6 +62,9 @@ pub const INITIAL_TEB_STACK_LIMIT_OFFSET: u64 = 0x18;
 pub const INITIAL_TEB_ALLOCATED_STACK_BASE_OFFSET: u64 = 0x20;
 
 pub const CALL_TRAMPOLINE_LEN: usize = 42;
+/// The part of a CALL trampoline up to and including the CALL.
+const CALL_PREFIX_LEN: usize = 36;
+pub const EXITING_CALL_TRAMPOLINE_LEN: usize = CALL_PREFIX_LEN + 16;
 
 /// A CALL trampoline reserves 32 bytes of home space before CALL pushes its return address.
 /// Its initial RSP must therefore be 16-byte aligned, unlike a direct function entry.
@@ -150,6 +153,19 @@ impl Amd64ThreadContext {
         code[34..36].copy_from_slice(&[0xff, 0xd0]);
         code[36..40].copy_from_slice(&[0x48, 0x83, 0xc4, 0x20]);
         code[40..42].copy_from_slice(&[0xeb, 0xfe]);
+        code
+    }
+
+    /// Like `PspSystemThreadStartup`: when the routine returns, call `exit(STATUS_SUCCESS)`,
+    /// which never returns. The home space stays reserved, so `exit` enters aligned too.
+    pub fn exiting_call_trampoline(self, exit: u64) -> [u8; EXITING_CALL_TRAMPOLINE_LEN] {
+        let mut code = [0u8; EXITING_CALL_TRAMPOLINE_LEN];
+        code[..CALL_PREFIX_LEN].copy_from_slice(&self.call_trampoline()[..CALL_PREFIX_LEN]);
+        code[36..38].copy_from_slice(&[0x31, 0xc9]); // xor ecx, ecx
+        code[38..40].copy_from_slice(&[0x48, 0xb8]);
+        code[40..48].copy_from_slice(&exit.to_le_bytes());
+        code[48..50].copy_from_slice(&[0xff, 0xd0]);
+        code[50..52].copy_from_slice(&[0x0f, 0x0b]); // ud2
         code
     }
 
@@ -631,6 +647,17 @@ mod tests {
             &code[34..],
             &[0xff, 0xd0, 0x48, 0x83, 0xc4, 0x20, 0xeb, 0xfe]
         );
+    }
+
+    #[test]
+    fn a_returning_routine_exits_with_success() {
+        let context = Amd64ThreadContext { rip: 0x1111, rsp: 0, rcx: 0x2222, rdx: 0 };
+        let code = context.exiting_call_trampoline(0x1122_3344_5566_7788);
+        assert_eq!(code[..36], context.call_trampoline()[..36]);
+        // xor ecx, ecx; mov rax, exit; call rax; ud2: never a loop, never an `add rsp`.
+        assert_eq!(code[36..40], [0x31, 0xc9, 0x48, 0xb8]);
+        assert_eq!(code[40..48], 0x1122_3344_5566_7788u64.to_le_bytes());
+        assert_eq!(code[48..], [0xff, 0xd0, 0x0f, 0x0b]);
     }
 
     #[test]

@@ -75622,13 +75622,23 @@ unsafe fn spawn_hosted_driver_worker_thread_with_shared_bank(
     if page_map_r(tramp_exec, tramp_exec_va, RW_NX, CAP_INIT_THREAD_VSPACE) != 0 {
         return None;
     }
-    let trampoline = nt_thread_start::Amd64ThreadContext {
+    let context = nt_thread_start::Amd64ThreadContext {
         rip: start_routine,
         rsp: 0,
         rcx: start_context,
         rdx: 0,
-    }
-    .call_trampoline();
+    };
+    // An executive lane (it brings its own bank) serves until it is stopped. A driver's own
+    // thread ends when its start routine returns.
+    let (serving, exiting);
+    let trampoline: &[u8] = if shared_bank_spec.is_some() {
+        serving = context.call_trampoline();
+        &serving
+    } else {
+        exiting = context.exiting_call_trampoline(
+            s_ps_terminate_system_thread as *const () as usize as u64);
+        &exiting
+    };
     for (j, &byte) in trampoline.iter().enumerate() {
         write_volatile((tramp_exec_va + j as u64) as *mut u8, byte);
     }
