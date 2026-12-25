@@ -49,8 +49,7 @@ fn ready_repark_waits_for_next_bounded_pass_before_exact_terminal_ack() {
         bank
     );
     wake.finish_pass(&mut wake_pass, 100, true, true).unwrap();
-    assert_eq!(wake.next_deadline(), Some(110));
-    assert!(wake.begin_pass(109).unwrap().is_none());
+    assert_eq!(wake.next_deadline(), Some(100));
 
     let mut wake_pass = wake.begin_pass(110).unwrap().unwrap();
     let mut pass = f.lanes.resume_pass();
@@ -176,7 +175,7 @@ fn stopped_wait_publication_releases_running_before_future_pacing_deadline() {
             let mut wake = ResumeWake::new(10, 40).unwrap();
             wake.reconcile_demand(ResumeDemand::Pending, 100);
             let mut previous_pass = wake.begin_pass(100).unwrap().unwrap();
-            wake.finish_pass(&mut previous_pass, 100, true, true)
+            wake.finish_pass(&mut previous_pass, 100, true, false)
                 .unwrap();
             assert_eq!(wake.next_deadline(), Some(110));
             assert!(wake.begin_pass(105).unwrap().is_none());

@@ -7,6 +7,10 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 static NEXT_PASS: AtomicU64 = AtomicU64::new(1);
 
+/// How many passes in a row may continue productive work without a yield. The longest common
+/// operation, one cycle of win32k's raw-input thread, takes six.
+const PRODUCTIVE_BURST: u8 = 8;
+
 /// A scheduling observation, never authority to execute a lane or consume a wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ResumeDemand {
@@ -76,11 +80,14 @@ pub struct ResumeWake {
     minimum_delay: u64,
     maximum_delay: u64,
     retry_delay: u64,
+    /// Productive passes that continued at once since the last yield.
+    burst: u8,
 }
 
 impl ResumeWake {
     /// Intervals and clock samples use the same canonical monotonic clock units.
-    /// A positive minimum guarantees a yield even after a pass makes progress but work remains.
+    /// A positive minimum guarantees a yield at least once every `PRODUCTIVE_BURST` passes, even
+    /// if every pass makes progress and work always remains.
     pub const fn new(minimum_delay: u64, maximum_delay: u64) -> Result<Self, ResumeWakeError> {
         if minimum_delay == 0 || maximum_delay < minimum_delay {
             return Err(ResumeWakeError::InvalidIntervals);
@@ -90,6 +97,7 @@ impl ResumeWake {
             minimum_delay,
             maximum_delay,
             retry_delay: minimum_delay,
+            burst: 0,
         })
     }
 
@@ -156,8 +164,8 @@ impl ResumeWake {
     }
 
     /// Complete a bounded pass after all terminal/repark effects, with a fresh canonical scan.
-    /// Productive passes yield for the minimum interval; refused/no-progress passes back off to
-    /// the configured cap. Incoming scans cannot continually restart or shorten that backoff.
+    /// The next step after a productive pass is due at once, except that every full burst yields
+    /// for the minimum interval; refused/no-progress passes back off to the configured cap. Incoming scans cannot continually restart or shorten that backoff.
     /// Errors preserve both the active pass and its ticket, including deadline overflow.
     pub fn finish_pass(
         &mut self,
@@ -174,11 +182,12 @@ impl ResumeWake {
         {
             return Err(ResumeWakeError::WrongPass);
         }
+        let continues = has_work && made_progress && self.burst < PRODUCTIVE_BURST;
         let (state, retry_delay) = if has_work {
-            let delay = if made_progress {
-                self.minimum_delay
-            } else {
-                self.retry_delay
+            let delay = match (made_progress, continues) {
+                (true, true) => 0,
+                (true, false) => self.minimum_delay,
+                (false, _) => self.retry_delay,
             };
             let deadline = now
                 .checked_add(delay)
@@ -192,6 +201,7 @@ impl ResumeWake {
         } else {
             (State::Idle, self.minimum_delay)
         };
+        self.burst = if continues { self.burst + 1 } else { 0 };
         self.state = state;
         self.retry_delay = retry_delay;
         pass.identity = 0;
