@@ -2,6 +2,7 @@
 //! A selected Receive child's fault is owned here too, with its held parent still parked.
 
 use crate::parked_page_fault::{self, ParkedFaultEnd};
+use crate::routed_pagein_source::PageInCoordinator;
 use nt_hosted_runtime::CompletionStep;
 use crate::*;
 use alloc::vec::Vec;
@@ -68,13 +69,9 @@ enum Purpose {
     /// owns the held parent and settles it from that one acknowledged Reply.
     ReceiveChild,
     SyscallCopy(SyscallCopy),
-    VmLock { token: u64, caller_pi: usize },
-    VmCopy { token: u64, caller_pi: usize, service_number: u32 },
-    RoutedFileModeInput {
-        identity: nt_io_manager::PendingFileIoIdentity,
-        irp_id: u64,
-        token: u64,
-    },
+    /// The coordinator owns the parked Reply. This row owns only the exact routed image page
+    /// and provider read until terminal copy, ACK and target map proof.
+    Coordinated { coordinator: PageInCoordinator, service_number: u32 },
     /// A returned NT dispatch whose input capture needed this page. This row owns the caller's
     /// Reply: a mapped page reissues the call, a failed page-in returns `status`, the
     /// handler's own result.
@@ -124,6 +121,12 @@ struct Work {
 
 impl Purpose {
     const fn is_fault(self) -> bool { matches!(self, Self::Fault | Self::ReceiveChild) }
+
+    /// Whoever waits repeats an instruction, so a failure is reported and nothing is replayed.
+    const fn repeats_instruction(self) -> bool {
+        self.is_fault()
+            || matches!(self, Self::Coordinated { coordinator: PageInCoordinator::Provider { .. }, .. })
+    }
 }
 
 impl Work {
@@ -215,15 +218,11 @@ unsafe fn prepare_page_as(
     if purpose.is_fault()
         && decision == RoutedSourceReadDecision::Ready
     { return Ok(None); }
-    if matches!(purpose, Purpose::SyscallCopy(_) | Purpose::VmLock { .. } | Purpose::VmCopy { .. }
-        | Purpose::RoutedFileModeInput { .. } | Purpose::SyscallRetry { .. })
+    if !purpose.is_fault()
         && (source_ready
             || crate::native_image_residency::has_private_page(view, page))
     { return Ok(None); }
-    if existing && !parked && matches!(purpose, Purpose::SyscallCopy(_) | Purpose::VmLock { .. }
-        | Purpose::VmCopy { .. } | Purpose::RoutedFileModeInput { .. }
-        | Purpose::SyscallRetry { .. })
-        && !producer
+    if existing && !parked && !purpose.is_fault() && !producer
     {
         // A retained synchronous source initializer has no asynchronous producer here.
         // The canonical probe owns its result; a second File READ would be a replay.
@@ -244,8 +243,8 @@ unsafe fn prepare_page_as(
     nt_address_space::image_view_fault_access_status(info.protect, access)?;
     let tcb = handler.hosted_thread_tcb(tid).ok_or(INVALID)?;
     let caller_pi = match purpose {
-        Purpose::VmLock { caller_pi, .. } | Purpose::VmCopy { caller_pi, .. }
-        | Purpose::SyscallRetry { caller_pi, .. } => caller_pi,
+        Purpose::Coordinated { coordinator, .. } => coordinator.caller_pi(pi),
+        Purpose::SyscallRetry { caller_pi, .. } => caller_pi,
         _ => pi,
     };
     let logical = handler.capture_provider_logical_caller(
@@ -502,49 +501,20 @@ pub(crate) unsafe fn submit_syscall_retry(
     parked
 }
 
-/// The VM-lock coordinator owns the parked syscall Reply; this row owns only
-/// the target image source and page mapping. Foreign caller PI is retained separately.
-pub(crate) unsafe fn submit_for_vm_lock(
-    handler: &mut ExecNtHandler, caller_pi: usize, target_pi: usize,
-    page: u64, access: FaultAccess, reply: u64, token: u64,
+/// `coordinator` already parked its caller under `reply`. `None` when no driver has to read the
+/// page.
+pub(crate) unsafe fn submit_for(
+    handler: &mut ExecNtHandler, coordinator: PageInCoordinator, pi: usize, page: u64,
+    access: FaultAccess, reply: u64,
 ) -> Result<Option<crate::routed_pagein_source::RoutedPageInSource>, u32> {
-    let Some(work) = prepare_page(handler, target_pi, page, access,
-        ImageFaultObservation::CopyAccess, Purpose::VmLock { token, caller_pi }, reply, true)?
-    else { return Ok(None); };
-    let source = crate::routed_pagein_source::RoutedPageInSource::Image {
-        view: work.view, lease: work.lease,
+    let service_number = match coordinator {
+        PageInCoordinator::VmLock { .. } => SSN_NT_LOCK_VM as u32,
+        PageInCoordinator::VmCopy { .. } => handler.current_service_number,
+        PageInCoordinator::FileModeInput { .. } | PageInCoordinator::Provider { .. } => 0,
     };
-    install_work(work, true)?;
-    Ok(Some(source))
-}
-
-/// The VM-copy coordinator owns the parked syscall Reply. This row owns only the exact routed
-/// image page and provider read until terminal copy, ACK and target map proof.
-pub(crate) unsafe fn submit_for_vm_copy(
-    handler: &mut ExecNtHandler, caller_pi: usize, target_pi: usize,
-    page: u64, access: FaultAccess, reply: u64, token: u64,
-) -> Result<Option<crate::routed_pagein_source::RoutedPageInSource>, u32> {
-    let service_number = handler.current_service_number;
-    let Some(work) = prepare_page(handler, target_pi, page, access,
+    let Some(work) = prepare_page(handler, pi, page, access,
         ImageFaultObservation::CopyAccess,
-        Purpose::VmCopy { token, caller_pi, service_number }, reply, true)?
-    else { return Ok(None); };
-    let source = crate::routed_pagein_source::RoutedPageInSource::Image {
-        view: work.view, lease: work.lease,
-    };
-    install_work(work, true)?;
-    Ok(Some(source))
-}
-
-/// The pending File row has already parked the original syscall Reply; this worker owns only
-/// its exact image source and maps the input page before returning a tokenized completion.
-pub(crate) unsafe fn submit_for_file_mode_input(
-    handler: &mut ExecNtHandler, pi: usize, page: u64, reply: u64,
-    identity: nt_io_manager::PendingFileIoIdentity, irp_id: u64, token: u64,
-) -> Result<Option<crate::routed_pagein_source::RoutedPageInSource>, u32> {
-    let Some(work) = prepare_page(handler, pi, page, FaultAccess::Read,
-        ImageFaultObservation::CopyAccess,
-        Purpose::RoutedFileModeInput { identity, irp_id, token }, reply, true)?
+        Purpose::Coordinated { coordinator, service_number }, reply, true)?
     else { return Ok(None); };
     let source = crate::routed_pagein_source::RoutedPageInSource::Image {
         view: work.view, lease: work.lease,
@@ -915,7 +885,7 @@ unsafe fn advance(
                         // No exact producer can complete the source. A fault on it fails; a
                         // parked syscall keeps its original Reply.
                         work.failure = Some(RESOURCES);
-                        work.phase = if work.purpose.is_fault() { Phase::Cancel }
+                        work.phase = if work.purpose.repeats_instruction() { Phase::Cancel }
                             else { Phase::Indeterminate };
                     }
                 }
@@ -934,7 +904,7 @@ unsafe fn advance(
             ) {
                 work.failure = Some(status);
                 work.phase = match work.purpose {
-                    Purpose::Fault | Purpose::ReceiveChild => Phase::Cancel,
+                    purpose if purpose.repeats_instruction() => Phase::Cancel,
                     // The Reply is this row's alone; returning the handler's status replays
                     // nothing, whatever state the source owner was left in.
                     Purpose::SyscallRetry { .. } => Phase::ReplyReady,
@@ -959,7 +929,7 @@ unsafe fn advance(
                 other => {
                     work.failure = Some(other.err().unwrap_or(INVALID));
                     work.phase = match work.purpose {
-                        Purpose::Fault | Purpose::ReceiveChild => Phase::Cancel,
+                        purpose if purpose.repeats_instruction() => Phase::Cancel,
                         Purpose::SyscallRetry { .. } => Phase::ReplyReady,
                         _ => Phase::Indeterminate,
                     };
@@ -1030,30 +1000,18 @@ unsafe fn advance(
         }
         Phase::ReplyReady => {
             if cancelled { work.phase = Phase::Cancel; return false; }
-            if parked_reply::validate_saved(work.reply).is_err() { return false; }
-            work.phase = Phase::ReplyEntered;
-            if matches!(work.purpose, Purpose::VmLock { .. } | Purpose::VmCopy { .. }
-                | Purpose::RoutedFileModeInput { .. }) {
+            if let Purpose::Coordinated { coordinator, .. } = work.purpose {
                 let source = crate::routed_pagein_source::RoutedPageInSource::Image {
                     view: work.view, lease: work.lease,
                 };
-                let completed = match work.purpose {
-                    Purpose::VmLock { token, .. } => crate::vm_lock_pagein_work::page_completed(
-                        token, work.pi, work.page, source, 0),
-                    Purpose::VmCopy { token, .. } => crate::vm_copy_work::page_completed(
-                        token, work.pi, work.page, source, 0),
-                    Purpose::RoutedFileModeInput { identity, irp_id, token } =>
-                        crate::service_sec_image::file_mode_input_page_completed(
-                            identity, irp_id, token, work.pi, work.page, 0),
-                    Purpose::Fault | Purpose::ReceiveChild | Purpose::SyscallCopy(_)
-                    | Purpose::SyscallRetry { .. } => unreachable!(),
-                };
-                if completed {
+                if coordinator.page_completed(work.pi, work.page, source, 0) {
                     return true;
                 }
                 work.phase = Phase::Indeterminate;
                 return false;
             }
+            if parked_reply::validate_saved(work.reply).is_err() { return false; }
+            work.phase = Phase::ReplyEntered;
             let sent = match work.purpose {
                 Purpose::SyscallRetry { retry, status, .. } => match work.failure {
                     None => reply_parked_syscall_retry(work.reply, &retry),
@@ -1074,8 +1032,7 @@ unsafe fn advance(
                     assert!(work.progress.enter_reply());
                     reply_parked_syscall(work.reply, u64::from(status))
                 }
-                Purpose::VmLock { .. } | Purpose::VmCopy { .. }
-                | Purpose::RoutedFileModeInput { .. } =>
+                Purpose::Coordinated { .. } =>
                     unreachable!("retained VM operation returns through its coordinator"),
             };
             if !sent { return false; }
@@ -1121,24 +1078,12 @@ unsafe fn advance(
             true
         }
         Phase::Cancel => {
-            if matches!(work.purpose, Purpose::VmLock { .. } | Purpose::VmCopy { .. }
-                | Purpose::RoutedFileModeInput { .. }) {
+            if let Purpose::Coordinated { coordinator, .. } = work.purpose {
                 let source = crate::routed_pagein_source::RoutedPageInSource::Image {
                     view: work.view, lease: work.lease,
                 };
                 let status = work.failure.unwrap_or(INVALID);
-                let completed = match work.purpose {
-                    Purpose::VmLock { token, .. } => crate::vm_lock_pagein_work::page_completed(
-                        token, work.pi, work.page, source, status),
-                    Purpose::VmCopy { token, .. } => crate::vm_copy_work::page_completed(
-                        token, work.pi, work.page, source, status),
-                    Purpose::RoutedFileModeInput { identity, irp_id, token } =>
-                        crate::service_sec_image::file_mode_input_page_completed(
-                            identity, irp_id, token, work.pi, work.page, status),
-                    Purpose::Fault | Purpose::ReceiveChild | Purpose::SyscallCopy(_)
-                    | Purpose::SyscallRetry { .. } => unreachable!(),
-                };
-                if completed {
+                if coordinator.page_completed(work.pi, work.page, source, status) {
                     return true;
                 }
                 work.phase = Phase::Indeterminate;
@@ -1285,11 +1230,8 @@ unsafe fn redrive_rows(
             Purpose::SyscallCopy(call) =>
                 (work.pi, call.resume_ip, call.sp, call.flags, call.native_call_transport,
                     call.service.number()),
-            Purpose::VmLock { caller_pi, .. } =>
-                (caller_pi, 0, 0, 0, false, SSN_NT_LOCK_VM as u32),
-            Purpose::VmCopy { caller_pi, service_number, .. } =>
-                (caller_pi, 0, 0, 0, false, service_number),
-            Purpose::RoutedFileModeInput { .. } => (work.pi, 0, 0, 0, false, 0),
+            Purpose::Coordinated { coordinator, service_number } =>
+                (coordinator.caller_pi(work.pi), 0, 0, 0, false, service_number),
             Purpose::SyscallRetry { caller_pi, .. } => (caller_pi, 0, 0, 0, false, 0),
         };
         EXECUTING_CALLER_PI.store(caller_pi as u64, Ordering::Release);

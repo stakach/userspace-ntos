@@ -7326,8 +7326,8 @@ unsafe fn pump_client_view_write(ch: &PumpChannel, addr: u64, fsr: u64) -> bool 
         ) == Some(Ok(()))
 }
 
-/// The exception win32k takes when the client's rules refuse its access to a view, as they would
-/// refuse the client's own.
+/// What win32k's fault becomes when the client's rules refuse its access to a view: an exception,
+/// as for the client's own access, or a wait for the driver that has to read the page.
 #[inline(never)]
 unsafe fn pump_client_view_refusal(
     ch: &PumpChannel,
@@ -7343,7 +7343,15 @@ unsafe fn pump_client_view_refusal(
         Err(nt_address_space::STATUS_ACCESS_VIOLATION) => {
             Some(hosted_seh_pump::CpuFault::Exception)
         }
-        Err(status @ 0xC000_0006) => Some(hosted_seh_pump::CpuFault::PageFailed(status)), // STATUS_IN_PAGE_ERROR
+        // STATUS_IN_PAGE_ERROR
+        Err(0xC000_0006) => Some(
+            match crate::service_sec_image::provider_view_pagein::fault(
+                ch.logical_caller, ch.client_pi, addr & !0xFFF, fsr & 2 != 0,
+            ) {
+                Ok(()) => hosted_seh_pump::CpuFault::PageAway,
+                Err(status) => hosted_seh_pump::CpuFault::PageFailed(status),
+            },
+        ),
         _ => None,
     }
 }
