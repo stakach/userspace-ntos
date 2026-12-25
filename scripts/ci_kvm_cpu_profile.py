@@ -1,0 +1,148 @@
+"""Sample where processor 0 runs during KVM boots, and report the samples by function.
+
+`sample` connects to each QEMU that opens the profile socket and records its instruction pointer
+until that QEMU ends. `report` counts the samples per function of the kernel and the executive.
+Everything else (drivers, processes) is counted by address space, since neither file names it.
+"""
+
+import argparse
+from bisect import bisect_right
+from collections import Counter
+import json
+from pathlib import Path
+import re
+import socket
+import subprocess
+import sys
+import time
+
+BOOT = "# boot"
+REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)") for name in ("RIP", "CR3", "HLT")}
+KERNEL_START = 1 << 63
+
+
+def parse_registers(text):
+    """The (rip, address space, halted) of an `info registers` answer, or None."""
+    found = {name: pattern.search(text) for name, pattern in REGISTERS.items()}
+    if not all(found.values()):
+        return None
+    return (int(found["RIP"][1], 16), int(found["CR3"][1], 16), found["HLT"][1] == "1")
+
+
+def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
+    """Record samples until QEMU closes the stream."""
+    def command(name, **arguments):
+        stream.write(json.dumps({"execute": name, "arguments": arguments}).encode() + b"\n")
+        stream.flush()
+        while line := stream.readline():
+            reply = json.loads(line)
+            if "return" in reply or "error" in reply:
+                return reply
+        raise EOFError
+    stream.readline()  # the greeting
+    command("qmp_capabilities")
+    started = clock()
+    print(BOOT, file=output)
+    while True:
+        due = clock() + 1 / hz
+        text = command("human-monitor-command", **{"command-line": "info registers"})
+        if registers := parse_registers(str(text.get("return", ""))):
+            rip, space, halted = registers
+            print(f"{clock() - started:.3f} {rip:x} {space:x} {int(halted)}", file=output, flush=True)
+        sleep(max(0.0, due - clock()))
+
+
+def sample(path, output, hz):
+    """Profile every boot that opens `path`, until this process is stopped."""
+    with output.open("w") as lines:
+        while True:
+            try:
+                with socket.socket(socket.AF_UNIX) as connection:
+                    connection.connect(str(path))
+                    with connection.makefile("rwb") as stream:
+                        sample_boot(stream, lines, hz)
+            except (OSError, EOFError, ValueError):
+                time.sleep(0.5)
+
+
+class Symbols:
+    """Functions of one program, from `nm -n --demangle`."""
+
+    def __init__(self, listing):
+        rows = [line.split(" ", 2) for line in listing.splitlines()]
+        rows = [(int(row[0], 16), row[2]) for row in rows if len(row) == 3 and row[1] in "tTwW"]
+        self.starts = [address for address, _ in rows]
+        self.names = [name for _, name in rows]
+
+    @classmethod
+    def read(cls, path):
+        return cls(subprocess.run(["nm", "-n", "--demangle", str(path)], check=True,
+                                  capture_output=True, text=True).stdout)
+
+    def name(self, address):
+        index = bisect_right(self.starts, address) - 1
+        # Code after the last function is not in this program, up to a page of tail.
+        if index < 0 or (index + 1 == len(self.starts) and address > self.starts[index] + 0x1000):
+            return None
+        return self.names[index]
+
+
+def report(lines, kernel, executive, start=0.0, end=float("inf"), top=60):
+    """Lines of text for each boot: where the samples fell, most frequent first."""
+    boots = []
+    for line in lines:
+        if line.startswith(BOOT):
+            boots.append([])
+            continue
+        fields = line.split()
+        if boots and len(fields) == 4 and start <= float(fields[0]) < end:
+            boots[-1].append((int(fields[1], 16), int(fields[2], 16), fields[3] == "1"))
+    for number, samples in enumerate(boots, 1):
+        yield f"boot {number}: {len(samples)} samples"
+        # The executive's address space is the one most of its functions run in.
+        spaces = Counter(space for rip, space, halted in samples
+                         if not halted and rip < KERNEL_START and executive.name(rip))
+        root = spaces.most_common(1)[0][0] if spaces else None
+        places, functions = Counter(), Counter()
+        for rip, space, halted in samples:
+            if halted:
+                places["idle"] += 1
+            elif rip >= KERNEL_START:
+                places["kernel"] += 1
+                functions[f"kernel     {kernel.name(rip) or hex(rip)}"] += 1
+            elif space == root and (name := executive.name(rip)):
+                places["executive"] += 1
+                functions[f"executive  {name}"] += 1
+            else:
+                places[f"address space {space:#x}"] += 1
+        for counter, limit in ((places, 12), (functions, top)):
+            for name, count in counter.most_common(limit):
+                yield f"  {100 * count / len(samples):5.1f}%  {name}"
+            yield ""
+
+
+def main(arguments):
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    sampling = commands.add_parser("sample")
+    sampling.add_argument("socket", type=Path)
+    sampling.add_argument("output", type=Path)
+    sampling.add_argument("--hz", type=float, default=50)
+    reporting = commands.add_parser("report")
+    reporting.add_argument("samples", type=Path)
+    reporting.add_argument("kernel", type=Path)
+    reporting.add_argument("executive", type=Path)
+    reporting.add_argument("--start", type=float, default=0, help="seconds after the boot began")
+    reporting.add_argument("--end", type=float, default=float("inf"))
+    options = parser.parse_args(arguments)
+    if options.command == "sample":
+        sample(options.socket, options.output, options.hz)
+        return
+    with options.samples.open() as lines:
+        for line in report(lines, Symbols.read(options.kernel), Symbols.read(options.executive),
+                           options.start, options.end):
+            print(line)
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

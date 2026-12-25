@@ -979,6 +979,15 @@ def retain_halted_interrupt_state(sample, read_state):
     return sample
 
 
+def profile_socket_arguments(environment):
+    """A second control socket for ci_kvm_cpu_profile.py, so sampling never delays this gate's."""
+    path = environment.get("CPU_PROFILE_SOCKET")
+    if not path:
+        return []
+    Path(path).unlink(missing_ok=True)
+    return ["-qmp", f"unix:{path},server=on,wait=off"]
+
+
 def read_bootdisk_blockstats():
     """Read completed I/O counters without changing guest execution."""
     with socket.socket(socket.AF_UNIX) as connection:
@@ -1306,6 +1315,7 @@ def main():
     # decides whether the calibrated fast path is safe to admit.
     if cpu_model := os.environ.get("QEMU_CPU_MODEL"):
         command += ["-cpu", cpu_model]
+    command += profile_socket_arguments(os.environ)
     if args.trace_interrupts:
         command += ["-d", "int,cpu_reset", "-D", str(INTERRUPT_TRACE)]
     with LOG.open("wb") as log, QEMU_STDERR_LOG.open("wb") as host_stderr:
