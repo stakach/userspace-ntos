@@ -2357,14 +2357,8 @@ unsafe fn fixed_mapping_authority_first_overlap(
         return None;
     }
     let mut first = None;
-    if KUSER_VA < end && base < KUSER_VA + 0x1000 && kuser_page_alias_get(pi) != 0 {
-        first = choose_first_fixed_overlap(
-            first,
-            FixedMappingOverlap {
-                base: KUSER_VA,
-                end: KUSER_VA + 0x1000,
-            },
-        );
+    if let Some((base, end)) = borrowed_client_pages::first_overlap(pi, base, end) {
+        first = choose_first_fixed_overlap(first, FixedMappingOverlap { base, end });
     }
     if let Some(range) = process_committed_mapping_first_overlap(pi as u64, base, size) {
         first = choose_first_fixed_overlap(
@@ -18783,6 +18777,9 @@ impl ExecNtHandler {
             .copied()
             .filter(|target| target.pml4 != 0 && target.scratch_base != 0)
             .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+        if borrowed_client_pages::is_resident(target_pi, plan.page) {
+            return Ok(());
+        }
         let write = plan.access == nt_address_space::FaultAccess::Write;
         match plan.source {
             nt_address_space::VmResidencySource::Private => {
@@ -19008,16 +19005,8 @@ impl ExecNtHandler {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         }
 
-        if page == KUSER_VA && kuser_page_alias_get(target_pi) != 0 {
-            return Ok(nt_address_space::VmBasicInformation {
-                base_address: page,
-                allocation_base: KUSER_VA,
-                allocation_protect: nt_address_space::PAGE_READONLY,
-                region_size: 0x1000,
-                state: nt_address_space::MEM_COMMIT,
-                protect: nt_address_space::PAGE_READONLY,
-                type_: nt_address_space::MEM_PRIVATE,
-            });
+        if let Some(info) = borrowed_client_pages::basic_information(target_pi, page) {
+            return Ok(info);
         }
 
         if let Some(info) = process_committed_mapping_basic_information(target_pi as u64, page) {
@@ -19045,8 +19034,8 @@ impl ExecNtHandler {
         if let Some(candidate) = csrss_frame_next_page_after(target_pi as u64, page) {
             next = next.min(candidate);
         }
-        if KUSER_VA > page && kuser_page_alias_get(target_pi) != 0 {
-            next = next.min(KUSER_VA);
+        if let Some(candidate) = borrowed_client_pages::next_base_after(target_pi, page) {
+            next = next.min(candidate);
         }
 
         Ok(nt_address_space::VmBasicInformation {

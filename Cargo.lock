@@ -238,6 +238,7 @@ name = "nt-compat-exports"
 version = "0.1.0"
 dependencies = [
  "nt-acpi",
+ "nt-address-space",
  "nt-ahci",
  "nt-component-suspension",
  "nt-dma-manager",

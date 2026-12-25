@@ -95,6 +95,17 @@ pub enum PageAccess {
     Unavailable,
 }
 
+/// A run of pages in one view that are all committed or all reserved, as `MEM_BASIC_INFORMATION`
+/// reports them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientRegion {
+    /// Base of the view that holds the run.
+    pub view: u64,
+    /// Bytes from the queried page to the end of the run.
+    pub bytes: u64,
+    pub committed: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BandError {
     InvalidSize,
@@ -407,8 +418,34 @@ impl SessionViewBand {
     /// What client `pi` has at `address` of its view of the band: the page, or `Some(None)` where
     /// nothing is committed. `None` when it has no view there.
     pub fn client_page(&self, pi: u64, address: u64) -> Option<Option<CommittedPage>> {
-        let admitted = pi < MAX_CLIENTS as u64 && self.clients & (1 << pi) != 0;
-        (admitted && self.contains(address)).then(|| self.committed(address))
+        (self.is_client(pi) && self.contains(address)).then(|| self.committed(address))
+    }
+
+    fn is_client(&self, pi: u64) -> bool {
+        pi < MAX_CLIENTS as u64 && self.clients & (1 << pi) != 0
+    }
+
+    /// The run of like pages from the page at `address`, or `None` where client `pi` has no view.
+    pub fn client_region(&self, pi: u64, address: u64) -> Option<ClientRegion> {
+        let row = self.rows.iter()
+            .find(|row| self.is_client(pi) && row.reservation.contains(address))?;
+        let first = row.page_index(address)?;
+        let committed = |page: &Page| matches!(page, Page::Committed(_));
+        let state = committed(&row.pages[first]);
+        let run = row.pages[first..].iter().take_while(|page| committed(page) == state).count();
+        Some(ClientRegion {
+            view: row.reservation.base,
+            bytes: run as u64 * PAGE_SIZE,
+            committed: state,
+        })
+    }
+
+    /// The lowest view of client `pi` that starts above `address`.
+    pub fn client_view_after(&self, pi: u64, address: u64) -> Option<u64> {
+        self.rows.iter()
+            .filter(|row| self.is_client(pi) && row.reservation.base > address)
+            .map(|row| row.reservation.base)
+            .min()
     }
 
     /// Admitted clients that do not yet alias the committed `page`.
