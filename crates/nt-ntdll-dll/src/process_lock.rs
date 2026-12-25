@@ -6,6 +6,7 @@ use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
 
 use nt_ntdll::rtl::dynamic_function_table::DynamicFunctionTables;
+use nt_ntdll::rtl::secure_memory::SecureMemoryCallbacks;
 use nt_ntdll::rtl::section_lock::{SectionGuard, SectionLock};
 use nt_ntdll::rtl::vectored_handler::VectoredHandlers;
 use nt_ntdll::rtl::wait_address::AddressWaitTable;
@@ -103,6 +104,8 @@ impl<T> DerefMut for ProcessLockGuard<'_, T> {
 static VECTORED_HANDLERS: VectoredHandlers<ProcessSection> = VectoredHandlers::new();
 static DYNAMIC_FUNCTION_TABLES: DynamicFunctionTables<ProcessSection> =
     DynamicFunctionTables::new();
+pub(crate) static SECURE_MEMORY_CALLBACKS: SecureMemoryCallbacks<ProcessSection> =
+    SecureMemoryCallbacks::new();
 pub(crate) static ADDRESS_WAITS: AddressWaitTable<ProcessSection> = AddressWaitTable::new();
 
 /// The process's vectored exception and continue handlers.

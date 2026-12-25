@@ -22869,10 +22869,7 @@ pub unsafe extern "system" fn rtl_unwind_ex(
 }
 
 /// `RtlVirtualUnwind(HandlerType, ImageBase, ControlPc, FunctionEntry, ContextRecord, HandlerData*,
-/// EstablisherFrame*, ContextPointers) -> PEXCEPTION_ROUTINE` — BATCH 42: the REAL single-frame
-/// unwind ([`crate::seh::rtl_virtual_unwind`]): parse the `.xdata`, apply the unwind codes, update
-/// `*ContextRecord` and the restored-register slots of optional `*ContextPointers`, and return the
-/// language handler (+ `*HandlerData`) or NULL.
+/// EstablisherFrame*, ContextPointers) -> PEXCEPTION_ROUTINE`; see [`crate::seh::rtl_virtual_unwind`].
 ///
 /// # Safety
 /// Called during exception dispatch; all pointers valid per the SEH ABI.
@@ -23332,26 +23329,6 @@ pub unsafe extern "system" fn rtl_compute_import_table_hash(
         let _ = (file_handle, hash);
         STATUS_NOT_IMPLEMENTED
     }
-}
-
-/// `RtlFlushSecureMemoryCache(PVOID MemoryCache, SIZE_T MemoryLength) -> BOOLEAN` — ask the
-/// registered secure-memory cache callback to release the range before it is decommitted.
-///
-/// We host no secure-memory plane and export no `RtlRegisterSecureMemoryCacheCallback`, so **there
-/// is no callback that could have flushed anything** — the honest answer is FALSE.
-/// `references/reactos/sdk/lib/rtl/security.c:830` is `@unimplemented` and returns FALSE for the
-/// same reason; its one in-tree caller (`heappage.c:336`) treats FALSE as "the range was not
-/// released by a cache" and proceeds, which is exactly right for us. Our previous TRUE was a
-/// fabricated success claiming a flush that never happened.
-///
-/// # Safety
-/// `memory_cache` a mapped region or NULL.
-#[export_name = "RtlFlushSecureMemoryCache"]
-pub unsafe extern "system" fn rtl_flush_secure_memory_cache(
-    _memory_cache: *mut c_void,
-    _memory_length: usize,
-) -> u8 {
-    0
 }
 
 /// `RtlSetCriticalSectionSpinCount(PRTL_CRITICAL_SECTION, ULONG SpinCount) -> ULONG` — set the
@@ -30434,7 +30411,6 @@ pub unsafe extern "C" fn export_anchor() {
         rtl_exit_user_process as *const () as usize,
         rtl_free_user_thread_stack as *const () as usize,
         rtl_compute_import_table_hash as *const () as usize,
-        rtl_flush_secure_memory_cache as *const () as usize,
         rtl_set_critical_section_spin_count as *const () as usize,
         rtl_try_enter_critical_section as *const () as usize,
     ];

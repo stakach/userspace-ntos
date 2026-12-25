@@ -3400,9 +3400,9 @@ pub unsafe extern "system" fn rtl_new_security_granted_access(
 }
 
 /// The calling thread's token services, through the executive.
-struct NativeTokens;
+pub(crate) struct NativeTokens;
 
-impl nt_ntdll::rtl::security_grant::TokenAccess for NativeTokens {
+impl nt_ntdll::rtl::caller_token::CallerToken for NativeTokens {
     fn open_thread_token(&mut self) -> Result<u64, u32> {
         const TOKEN_QUERY: u64 = 0x8;
         let mut handle = 0u64;
@@ -3430,6 +3430,12 @@ impl nt_ntdll::rtl::security_grant::TokenAccess for NativeTokens {
         if (status as i32) < 0 { Err(status) } else { Ok(handle) }
     }
 
+    fn close(&mut self, handle: u64) {
+        let _ = unsafe { nt_ntdll::trap_stubs::nt_close(handle) };
+    }
+}
+
+impl nt_ntdll::rtl::security_grant::TokenAccess for NativeTokens {
     fn holds_privilege(&mut self, token: u64, _privilege: u32) -> Result<bool, u32> {
         let mut request = nt_ntdll::rtl::security_grant::security_privilege_request();
         let mut result = 0u8;
@@ -3442,9 +3448,21 @@ impl nt_ntdll::rtl::security_grant::TokenAccess for NativeTokens {
         } as u32;
         if (status as i32) < 0 { Err(status) } else { Ok(result != 0) }
     }
+}
 
-    fn close(&mut self, handle: u64) {
-        let _ = unsafe { nt_ntdll::trap_stubs::nt_close(handle) };
+impl nt_ntdll::rtl::token_membership::TokenQuery for NativeTokens {
+    fn query(&mut self, token: u64, class: u32, buffer: &mut [u8]) -> (u32, u32) {
+        let mut needed = 0u32;
+        let status = unsafe {
+            nt_ntdll::trap_stubs::nt_query_information_token(
+                token,
+                u64::from(class),
+                buffer.as_mut_ptr() as u64,
+                buffer.len() as u64,
+                (&mut needed as *mut u32) as u64,
+            )
+        } as u32;
+        (status, needed)
     }
 }
 

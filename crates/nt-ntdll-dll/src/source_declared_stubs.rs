@@ -45,7 +45,6 @@ unsupported_export!(source_stub_023, "RtlCreateMemoryBlockLookaside");
 unsupported_export!(source_stub_024, "RtlCreateMemoryZone");
 unsupported_export!(source_stub_025, "RtlDeCommitDebugInfo");
 unsupported_export!(source_stub_026, "RtlDebugPrintTimes");
-unsupported_export!(source_stub_028, "RtlDeregisterSecureMemoryCacheCallback");
 unsupported_export!(source_stub_029, "RtlDestroyMemoryBlockLookaside");
 unsupported_export!(source_stub_030, "RtlDestroyMemoryZone");
 unsupported_export!(
@@ -162,7 +161,6 @@ pub unsafe extern "C" fn source_stub_export_anchor() {
         source_stub_024 as *const () as usize,
         source_stub_025 as *const () as usize,
         source_stub_026 as *const () as usize,
-        source_stub_028 as *const () as usize,
         source_stub_029 as *const () as usize,
         source_stub_030 as *const () as usize,
         source_stub_031 as *const () as usize,
