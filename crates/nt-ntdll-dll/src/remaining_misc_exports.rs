@@ -149,6 +149,45 @@ pub unsafe extern "system" fn rtl_convert_device_family_info_to_string(
     STATUS_SUCCESS
 }
 
+/// `RtlQueryPackageIdentity(HANDLE Token, PWSTR FullName, PSIZE_T FullNameSize, PWSTR AppId,
+/// PSIZE_T AppIdSize, PBOOLEAN Packaged)` (`nt_ntdll::rtl::package_identity`). A token without a
+/// package has no names, so the buffers and sizes stay as they are.
+///
+/// # Safety
+/// `packaged` is null or writable.
+#[export_name = "RtlQueryPackageIdentity"]
+pub unsafe extern "system" fn rtl_query_package_identity(
+    token: *mut c_void,
+    _full_name: *mut u16,
+    _full_name_size: *mut usize,
+    _app_id: *mut u16,
+    _app_id_size: *mut usize,
+    packaged: *mut u8,
+) -> u32 {
+    const TOKEN_TYPE: u64 = 8;
+    let query = || {
+        let (mut kind, mut returned) = (0u32, 0u32);
+        // SAFETY: both outputs live across the call, and the service checks the handle.
+        unsafe {
+            nt_ntdll::trap_stubs::nt_query_information_token(
+                token as u64,
+                TOKEN_TYPE,
+                core::ptr::addr_of_mut!(kind) as u64,
+                core::mem::size_of::<u32>() as u64,
+                core::ptr::addr_of_mut!(returned) as u64,
+            ) as u32
+        }
+    };
+    // SAFETY: the caller's pointer is null or writable.
+    nt_ntdll::rtl::package_identity::query_package_identity(query, unsafe { packaged.as_mut() })
+}
+
+/// `RtlQueryProcessPlaceholderCompatibilityMode() -> CHAR`.
+#[export_name = "RtlQueryProcessPlaceholderCompatibilityMode"]
+pub extern "system" fn rtl_query_process_placeholder_compatibility_mode() -> u8 {
+    nt_ntdll::rtl::package_identity::PLACEHOLDER_MODE_APPLICATION_DEFAULT
+}
+
 /// `RtlIsEcCode(ULONG_PTR) -> BOOLEAN`: whether an address is ARM64EC code. ARM64EC code exists
 /// only in a process an ARM64 system hosts; this personality runs x64 images natively on AMD64,
 /// so no address of an x64 process is EC code (as Wine's x64 ntdll reports).

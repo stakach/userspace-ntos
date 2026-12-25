@@ -154,12 +154,12 @@ RtlOpenCrossProcessEmulatorWorkConnection	stdcall	long,ptr,ptr	arch=win64	-	U11-
 RtlPropertySetNameToGuid	stub	-	-	-	U4-property	ntdll	nt5-source	long,ptr,ptr	ntstatus	planned	-
 RtlProtectHeap	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr,long	void	exported-unsupported	stub-body:heap protection unsupported; the ReactOS ABI reports it by NULL
 RtlQueryDynamicTimeZoneInformation	stdcall	ptr	-	-	U5-nls	ntdll	wine-spec	ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/time_exports.rs
-RtlQueryPackageIdentity	stdcall	long,ptr,ptr,ptr,ptr,ptr	-	-	U10-misc	ntdll	wine-spec	long,ptr,ptr,ptr,ptr,ptr	ntstatus	planned	-
+RtlQueryPackageIdentity	stdcall	long,ptr,ptr,ptr,ptr,ptr	-	-	U10-misc	ntdll	wine-spec	long,ptr,ptr,ptr,ptr,ptr	ntstatus	implemented	test:crates/nt-ntdll/src/rtl/package_identity.rs::a_token_without_a_package_is_not_found;test:crates/nt-ntdll/src/rtl/package_identity.rs::a_token_that_cannot_be_queried_keeps_its_error
 RtlQueryPerformanceCounter	stdcall	ptr	-	-	U10-misc	ntdll	wine-spec	ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/performance.rs
 RtlQueryPerformanceFrequency	stdcall	ptr	-	-	U10-misc	ntdll	wine-spec	ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/performance.rs
 RtlQueryProcessBackTraceInformation	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr	ntstatus	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
 RtlQueryProcessLockInformation	stub	-	-	-	U7-heap	ntdll	nt5-source	ptr	ntstatus	exported-unsupported	stub-macro:pinned LiberNT declares it -stub; raises STATUS_NOT_IMPLEMENTED
-RtlQueryProcessPlaceholderCompatibilityMode	stdcall	-	-	-	U10-misc	ntdll	wine-spec	-	u32	planned	-
+RtlQueryProcessPlaceholderCompatibilityMode	stdcall	-	-	-	U10-misc	ntdll	wine-spec	-	u32	implemented	test:crates/nt-ntdll/src/rtl/package_identity.rs::a_process_has_the_default_placeholder_mode
 RtlQueryProperties	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr,ptr,ptr,ptr	ntstatus	planned	-
 RtlQueryPropertyNames	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,long,ptr,ptr	ntstatus	planned	-
 RtlQueryPropertySet	stub	-	-	-	U4-property	ntdll	nt5-source	ptr,ptr	ntstatus	planned	-
