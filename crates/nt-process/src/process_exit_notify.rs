@@ -4,7 +4,8 @@
 //! process transition queues one delivery per registration while the EPROCESS is still owned by
 //! the manager. The host invokes each callback at PASSIVE_LEVEL and acknowledges the exact ticket
 //! before the process object or provider image may be retired. An uncertain callback result keeps
-//! the ticket in flight; it must never be replayed.
+//! the ticket in flight; it must never be replayed. Only a call the host proves was never entered
+//! returns its ticket, in its original place.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -119,9 +120,20 @@ impl ProcessExitNotifyLedger {
         Some(delivery.notification)
     }
 
+    fn in_flight(&self, notification: ProcessExitNotification) -> Result<usize, u32> {
+        self.deliveries.iter().position(|delivery| delivery.in_flight && delivery.notification == notification)
+            .ok_or(STATUS_INVALID_PARAMETER)
+    }
+
+    /// Undo one claim whose callback was never entered.
+    pub fn release(&mut self, notification: ProcessExitNotification) -> Result<(), u32> {
+        let index = self.in_flight(notification)?;
+        self.deliveries[index].in_flight = false;
+        Ok(())
+    }
+
     pub fn complete(&mut self, notification: ProcessExitNotification) -> Result<(), u32> {
-        let index = self.deliveries.iter().position(|delivery| delivery.in_flight && delivery.notification == notification)
-            .ok_or(STATUS_INVALID_PARAMETER)?;
+        let index = self.in_flight(notification)?;
         self.deliveries.remove(index);
         Ok(())
     }

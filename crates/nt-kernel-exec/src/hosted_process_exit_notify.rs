@@ -160,9 +160,19 @@ pub enum CallbackInvocation<P> {
     Running(P),
 }
 
+/// What one attempt to call the provider did. Only a first attempt can prove it never entered;
+/// resuming a running callback cannot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallbackAttempt<P> {
+    NotEntered,
+    Entered(CallbackInvocation<P>),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessExitDispatchResult<E, P = ()> {
     Completed,
+    /// The provider refused the call before entering it, so its ticket may be sent again.
+    NotEntered,
     /// The callback is still running. Its ticket stays in flight; only
     /// [`RunningProcessExit::resume`] continues it, and no acknowledgement is made before it
     /// returns.
@@ -208,10 +218,14 @@ impl ProcessExitDispatchPlan {
     pub fn execute<E, P>(
         self,
         invoke: impl FnOnce(ProcessExitCall, HostedProcessNotifyTransport)
-            -> Result<CallbackInvocation<P>, E>,
+            -> Result<CallbackAttempt<P>, E>,
         acknowledge: impl FnOnce() -> Result<(), E>,
     ) -> ProcessExitDispatchResult<E, P> {
-        settle(invoke(self.call, self.transport), acknowledge)
+        match invoke(self.call, self.transport) {
+            Ok(CallbackAttempt::NotEntered) => ProcessExitDispatchResult::NotEntered,
+            Ok(CallbackAttempt::Entered(invoked)) => settle(Ok(invoked), acknowledge),
+            Err(error) => settle(Err(error), acknowledge),
+        }
     }
 }
 
@@ -230,6 +244,8 @@ pub trait ProcessExitHost<T, P> {
         -> ProcessExitDispatchResult<Self::Error, P>;
     /// Acknowledge a completed ticket to Process Manager.
     fn complete(&mut self, ticket: T) -> Result<(), Self::Error>;
+    /// Return a ticket whose callback was never entered, to be claimed again.
+    fn release(&mut self, ticket: T) -> Result<(), Self::Error>;
 }
 
 /// How one drain turn stopped.
@@ -239,6 +255,8 @@ pub enum ProcessExitDrain<E> {
     Idle,
     /// A callback is still running; no other ticket was claimed.
     Running,
+    /// The provider was busy and the ticket was returned; a later drain sends it.
+    Deferred,
     /// The ticket stays in flight: its callback was uncertain or its acknowledgement failed.
     Retained(E),
 }
@@ -282,6 +300,9 @@ impl<T, P> ProcessExitRow<T, P> {
         match result {
             ProcessExitDispatchResult::Completed =>
                 host.complete(ticket).err().map(ProcessExitDrain::Retained),
+            ProcessExitDispatchResult::NotEntered => Some(
+                host.release(ticket).map_or_else(ProcessExitDrain::Retained,
+                    |()| ProcessExitDrain::Deferred)),
             ProcessExitDispatchResult::CallbackRunning(running) => {
                 self.running = Some((ticket, running));
                 Some(ProcessExitDrain::Running)

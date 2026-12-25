@@ -1360,6 +1360,15 @@ impl ProcessManager {
         self.process_exit_notify.take()
     }
 
+    /// Return a claimed ticket whose callback was proven never to have been entered. It is
+    /// claimed again, ahead of later exits, and still retains its process.
+    pub fn release_process_exit_notification(
+        &mut self,
+        notification: ProcessExitNotification,
+    ) -> Result<(), u32> {
+        self.process_exit_notify.release(notification)
+    }
+
     pub fn complete_process_exit_notification(
         &mut self,
         notification: ProcessExitNotification,
