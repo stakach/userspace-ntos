@@ -516,20 +516,21 @@ fn stale_nested_wait_or_missing_capability_remains_fenced() {
 /// blocks root in a physical Receive (#494, KVM 51580603848).
 #[test]
 fn restoring_the_outer_parent_returns_the_root_yield() {
-    let body = SCHEDULER
-        .split_once("unsafe fn resume_pending_child_work(")
-        .expect("native nested child continuation")
-        .1;
-    let start = body.find("    if !pending.outer_restored {").expect("outer parent restore");
-    let end = body[start..]
-        .find("    if runtime::current_reply(route)")
-        .expect("end of the outer parent restore");
-    let restore = &body[start..start + end];
+    let restore = SCHEDULER
+        .split_once("unsafe fn restore_outer_parent(")
+        .expect("outer parent restore")
+        .1
+        .split_once("\n}\n")
+        .expect("end of the outer parent restore")
+        .0
+        .replace("    use crate::spawn_hosts::shared_ingress::owner::runtime;\n", "");
     let support = SUPPORT.replace("mod runtime {", RESTORE_RUNTIME);
     let policy = include_str!("../../nt-component-suspension/src/parked_dispatch.rs");
     let fixture = format!(
         "{support}\n{RESTORE_SUPPORT}\nmod nt_component_suspension {{\n{policy}\n}}\n\
-         fn restore(mut pending: PendingChildWorkRestore) -> HostedPumpRestore {{\n{restore}\n    \
+         unsafe fn restore_outer_parent({restore}\n}}\n\
+         fn restore(mut pending: PendingChildWorkRestore) -> HostedPumpRestore {{\n    \
+         let _ = unsafe {{ restore_outer_parent(&mut pending) }};\n    \
          HostedPumpRestore::ChildWorkPending(pending)\n}}\n{RESTORE_CASES}"
     );
     let directory = FixtureDirectory(std::env::temp_dir().join(format!(

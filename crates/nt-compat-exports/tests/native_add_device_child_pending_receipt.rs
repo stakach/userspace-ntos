@@ -32,6 +32,8 @@ fn add_device_child_pending_receipt_names_exact_phase_and_turn() {
     for reason in 1..=15 {
         assert!(retry.contains(&format!("trace_child_pending_reason({reason}, &pending)"))
             || reason == 13 && SCHEDULER.contains("trace_child_pending_reason(13, &pending)")
+            || reason == 3 && retry.contains("restore_outer_parent(&mut pending)")
+                && SCHEDULER.contains("trace_child_pending_reason(3, pending)")
             || (reason == 7 || reason == 8)
                 && retry.contains("trace_child_pending_reason(if matches!(error,"),
             "retryable reason {reason} must remain at its branch");

@@ -332,8 +332,18 @@ impl PendingChildWorkRestore {
         })
     }
 
+    /// The outer parent stays parked while this pump's own lane runs.
+    fn own_lane_runs(&self) -> bool {
+        unsafe {
+            crate::spawn_hosts::shared_ingress::owner::runtime::running_lane()
+                == Some(self.dispatch.lane())
+        }
+    }
+
     fn waiting_on_projection(&self) -> bool {
-        if !self.retryable || !self.inner_restored || !self.outer_restored {
+        if !self.retryable || !self.inner_restored
+            || !self.outer_restored && !self.own_lane_runs()
+        {
             return false;
         }
         // Parent tickets must restore first. Once restored, the physical projection's
@@ -2601,6 +2611,60 @@ unsafe fn defer_member_child_scheduler_service(
     HostedPumpRestore::ChildWorkPending(pending)
 }
 
+/// Restore the outer parent, which lets its lane run again. A refusal keeps it in `pending`.
+unsafe fn restore_outer_parent(pending: &mut PendingChildWorkRestore) -> bool {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let ticket = pending.parent.as_ref().map(|parent| parent.ticket());
+    if runtime::nested::restore_or_retain(&mut pending.parent).is_err() {
+        pending.retryable = ticket.is_some_and(|ticket| unsafe {
+            runtime::nested::pending_ticket(ticket)
+        });
+        if !pending.retryable { trace_connect_child_restore(4, pending); }
+        trace_child_pending_reason(3, pending);
+        return false;
+    }
+    if pending.channel.caps.entry_file_wait.is_some_and(|owner|
+        ticket.is_some_and(|ticket| owner.parent_is(ticket)))
+    {
+        // The exact outer parent's restoration acknowledged; it cannot authorize a
+        // later depth-one wait on this resumed child receive.
+        pending.channel.caps.entry_file_wait = None;
+    }
+    pending.outer_restored = true;
+    // Only the parent withheld the root yield. Without it, this pump's next parked wait
+    // would block root in the physical Receive, and only root can run its wake.
+    pending.channel.caps.parked_dispatch_yield = nt_component_suspension::may_yield_at_root(
+        pending.channel.caps.nested_acknowledged_wait_yield,
+        false,
+        service_continuation::continuing_service(),
+    );
+    true
+}
+
+/// A receive that ran under the outer parent ends like any entered pump: the parent stays
+/// parked until this dispatch completes, or goes on with whatever continuation is retained.
+unsafe fn finish_under_outer_parent(
+    scope: &ComponentSchedulerScope,
+    mut pending: PendingChildWorkRestore,
+    result: crate::spawn_hosts::PumpResult,
+    route: nt_component_suspension::peer_registry::PeerRoute,
+) -> HostedPumpRestore {
+    use crate::spawn_hosts::shared_ingress::owner::runtime;
+    let channel = pending.channel;
+    if runtime::dispatch(route).ok() != Some(pending.dispatch) {
+        return retain_uncertain_receive(pending, result, channel, 14);
+    }
+    let step = if pending.mode == PendingReceiveMode::SchedulerServiced {
+        SchedulerYieldStep::Receive
+    } else {
+        SchedulerYieldStep::Service
+    };
+    drive_entered_pump(scope, EnteredPump {
+        channel, route: Some(route), caller: pending.caller, parent: pending.parent.take(),
+        result, step, resume: ReceiveResume::SchedulerService, ordinals: (None, None),
+    }, None, None, None)
+}
+
 unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> HostedPumpRestore {
     use crate::spawn_hosts::shared_ingress::owner::runtime;
     if pending.awaits_root_service() {
@@ -2663,33 +2727,10 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
             }
         }
     }
-    if !pending.outer_restored {
-        let ticket = pending.parent.as_ref().map(|parent| parent.ticket());
-        let mut parent = pending.parent.take();
-        if runtime::nested::restore_or_retain(&mut parent).is_err() {
-            pending.parent = parent;
-            pending.retryable = ticket.is_some_and(|ticket| unsafe {
-                runtime::nested::pending_ticket(ticket)
-            });
-            if !pending.retryable { trace_connect_child_restore(4, &pending); }
-            trace_child_pending_reason(3, &pending);
-            return HostedPumpRestore::ChildWorkPending(pending);
-        }
-        if pending.channel.caps.entry_file_wait.is_some_and(|owner|
-            ticket.is_some_and(|ticket| owner.parent_is(ticket)))
-        {
-            // The exact outer parent's restoration acknowledged; it cannot authorize a
-            // later depth-one wait on this resumed child receive.
-            pending.channel.caps.entry_file_wait = None;
-        }
-        pending.outer_restored = true;
-        // Only the parent withheld the root yield. Without it, this pump's next parked wait
-        // would block root in the physical Receive, and only root can run its wake.
-        pending.channel.caps.parked_dispatch_yield = nt_component_suspension::may_yield_at_root(
-            pending.channel.caps.nested_acknowledged_wait_yield,
-            false,
-            service_continuation::continuing_service(),
-        );
+    // While this pump's own lane runs, its outer parent cannot. Receive under it instead:
+    // waiting for the parent here would stop the only lane that can move (#592).
+    if !pending.outer_restored && !pending.own_lane_runs() && !restore_outer_parent(&mut pending) {
+        return HostedPumpRestore::ChildWorkPending(pending);
     }
     if runtime::current_reply(route).ok() != Some(pending.result.reply_cap) {
         pending.retryable = false;
@@ -2816,6 +2857,12 @@ unsafe fn resume_pending_child_work(mut pending: PendingChildWorkRestore) -> Hos
         }
     };
     trace_connect_child_result(0, &result);
+    // A wait parked this lane, so the outer parent can run now, and may be what ends the wait.
+    if !pending.outer_restored
+        && !(result.nested_acknowledged_wait_yield && restore_outer_parent(&mut pending))
+    {
+        return finish_under_outer_parent(&scope, pending, result, route);
+    }
     let mut channel = pending.channel;
     if result.scheduler_yielded {
         if !serviced {
