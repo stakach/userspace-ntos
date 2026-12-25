@@ -790,6 +790,21 @@ pub struct UnwindResult {
     /// frame-pointer function this is `FrameRegister - FrameOffset*16` computed during the prologue;
     /// otherwise it is the incoming `RSP` after the prologue.
     pub establisher_frame: u64,
+    /// The frame was pushed by the hardware, so its context is an interrupted one, not a caller's.
+    pub machine_frame: bool,
+}
+
+/// Unwind a leaf frame. A function without unwind information has moved nothing, so its return
+/// address is on top of the stack. On failure `ctx` is unchanged.
+pub fn unwind_leaf(ctx: &mut Context, stack: &dyn StackReader) -> Option<UnwindResult> {
+    let frame = ctx.rsp();
+    let caller = frame.checked_add(8)?;
+    ctx.rip = stack.read_u64(frame)?;
+    ctx.set_rsp(caller);
+    Some(UnwindResult {
+        establisher_frame: frame,
+        ..Default::default()
+    })
 }
 
 /// `HandlerType` for [`virtual_unwind`] — which handler flag we want returned (matches the
@@ -945,7 +960,7 @@ fn virtual_unwind_inner(
             ctx.rip = stack.read_u64(rsp)?;
             ctx.set_rsp(rsp.checked_add(8)?);
         }
-        return collect_handler(
+        let result = collect_handler(
             if prologue_offset >= hdr.size_of_prolog as u32 {
                 handler_type
             } else {
@@ -956,7 +971,11 @@ fn virtual_unwind_inner(
             func.unwind_info,
             establisher_frame,
             img,
-        );
+        )?;
+        return Some(UnwindResult {
+            machine_frame,
+            ..result
+        });
     }
 }
 
@@ -2619,7 +2638,9 @@ mod tests {
         let mut ctx = Context::default();
         ctx.set_rsp(0x6000);
         let (base, f) = img.lookup_function(0x14000000 + 0x1050).unwrap();
-        virtual_unwind(0, base, 0x14000000 + 0x1050, f, &mut ctx, &img, &stack).unwrap();
+        let result =
+            virtual_unwind(0, base, 0x14000000 + 0x1050, f, &mut ctx, &img, &stack).unwrap();
+        assert!(result.machine_frame);
         assert_eq!(
             ctx.rip, 0x1400_1234,
             "RIP comes straight from the trap frame, not a ret pop"
@@ -2629,6 +2650,27 @@ mod tests {
             0x9999_0000,
             "RSP restored from [orig+0x18], not orig+8"
         );
+    }
+
+    #[test]
+    fn a_leaf_frame_only_pops_its_return_address() {
+        let mut stack = MockStack::new();
+        stack.put(0x6000, 0x1400_1234);
+        let mut ctx = Context::default();
+        ctx.set_rsp(0x6000);
+        let result = unwind_leaf(&mut ctx, &stack).unwrap();
+        assert_eq!((ctx.rip, ctx.rsp()), (0x1400_1234, 0x6008));
+        assert_eq!(
+            result,
+            UnwindResult {
+                establisher_frame: 0x6000,
+                ..Default::default()
+            }
+        );
+
+        let before = ctx;
+        assert_eq!(unwind_leaf(&mut ctx, &stack), None);
+        assert_eq!(ctx, before);
     }
 
     #[test]
