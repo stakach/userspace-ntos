@@ -811,6 +811,8 @@ pub(crate) mod hosted_driver_process_attach;
 mod hosted_driver_spin_lock;
 #[path = "hosted_driver_spin_wait.rs"]
 mod hosted_driver_spin_wait;
+#[path = "hosted_driver_csq.rs"]
+mod hosted_driver_csq;
 #[path = "hosted_driver_ex_spin_lock.rs"]
 mod hosted_driver_ex_spin_lock;
 #[path = "hosted_driver_device_queue.rs"]
@@ -9541,7 +9543,6 @@ const WDM_X64_IRP_PENDING_RETURNED_OFFSET: u64 = 0x41;
 const WDM_X64_IRP_CANCEL_OFFSET: u64 = 0x44;
 const WDM_X64_IRP_CANCEL_IRQL_OFFSET: u64 = 0x45;
 const WDM_X64_IRP_CANCEL_ROUTINE_OFFSET: u64 = 0x68;
-const WDM_X64_IRP_DRIVER_CONTEXT3_OFFSET: u64 = 0x90;
 const WDM_X64_IO_STACK_MINOR_OFFSET: u64 = 0x01;
 const WDM_X64_IO_STACK_CONTROL_OFFSET: u64 = 0x03;
 const WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET: u64 = 0x28;
@@ -9559,19 +9560,6 @@ unsafe fn mark_forwarded_stack_pending_returned(next: u64) {
 }
 
 const WDM_X64_IO_TYPE_IRP: u16 = 6;
-const IO_TYPE_CSQ_IRP_CONTEXT: u32 = 1;
-const IO_TYPE_CSQ: u32 = 2;
-const IO_CSQ_SIZE: u64 = 64;
-const IO_CSQ_INSERT_IRP_OFFSET: u64 = 0x08;
-const IO_CSQ_REMOVE_IRP_OFFSET: u64 = 0x10;
-const IO_CSQ_PEEK_NEXT_IRP_OFFSET: u64 = 0x18;
-const IO_CSQ_ACQUIRE_LOCK_OFFSET: u64 = 0x20;
-const IO_CSQ_RELEASE_LOCK_OFFSET: u64 = 0x28;
-const IO_CSQ_COMPLETE_CANCELED_IRP_OFFSET: u64 = 0x30;
-const IO_CSQ_RESERVE_POINTER_OFFSET: u64 = 0x38;
-const IO_CSQ_IRP_CONTEXT_TYPE_OFFSET: u64 = 0x00;
-const IO_CSQ_IRP_CONTEXT_IRP_OFFSET: u64 = 0x08;
-const IO_CSQ_IRP_CONTEXT_CSQ_OFFSET: u64 = 0x10;
 
 /// `PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP)`.
 extern "win64" fn s_io_get_current_irp_stack_location(irp: u64) -> u64 {
@@ -10097,141 +10085,6 @@ extern "win64" fn s_io_get_attached_device_reference(device: u64) -> u64 {
 /// `PVOID MmPageEntireDriver(PVOID AddressWithinSection)`.
 extern "win64" fn s_mm_page_entire_driver(address_within_section: u64) -> u64 {
     unsafe { hosted_image_paging::page_entire_driver(address_within_section) }
-}
-
-unsafe fn csq_acquire(csq: u64) -> u8 {
-    let acquire = read_unaligned((csq + IO_CSQ_ACQUIRE_LOCK_OFFSET) as *const u64);
-    let mut irql = 0u8;
-    if acquire != 0 {
-        call_hosted_pe(acquire, &[csq, (&mut irql as *mut u8) as u64]);
-    }
-    irql
-}
-
-unsafe fn csq_release(csq: u64, irql: u8) {
-    let release = read_unaligned((csq + IO_CSQ_RELEASE_LOCK_OFFSET) as *const u64);
-    if release != 0 {
-        call_hosted_pe(release, &[csq, u64::from(irql)]);
-    }
-}
-
-unsafe fn csq_clear_irp_context(irp: u64) {
-    if irp == 0 {
-        return;
-    }
-    let context = read_unaligned((irp + WDM_X64_IRP_DRIVER_CONTEXT3_OFFSET) as *const u64);
-    if context != 0
-        && read_unaligned((context + IO_CSQ_IRP_CONTEXT_TYPE_OFFSET) as *const u32)
-            == IO_TYPE_CSQ_IRP_CONTEXT
-    {
-        write_unaligned((context + IO_CSQ_IRP_CONTEXT_IRP_OFFSET) as *mut u64, 0);
-    }
-    write_unaligned((irp + WDM_X64_IRP_DRIVER_CONTEXT3_OFFSET) as *mut u64, 0);
-}
-
-/// `NTSTATUS IoCsqInitialize(PIO_CSQ, callbacks...)`.
-extern "win64" fn s_io_csq_initialize(
-    csq: u64,
-    insert: u64,
-    remove: u64,
-    peek: u64,
-    acquire: u64,
-    release: u64,
-    complete_canceled: u64,
-) -> i32 {
-    if csq == 0 || insert == 0 || remove == 0 || peek == 0 || acquire == 0 || release == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    unsafe {
-        core::ptr::write_bytes(csq as *mut u8, 0, IO_CSQ_SIZE as usize);
-        write_unaligned(csq as *mut u32, IO_TYPE_CSQ);
-        write_unaligned((csq + IO_CSQ_INSERT_IRP_OFFSET) as *mut u64, insert);
-        write_unaligned((csq + IO_CSQ_REMOVE_IRP_OFFSET) as *mut u64, remove);
-        write_unaligned((csq + IO_CSQ_PEEK_NEXT_IRP_OFFSET) as *mut u64, peek);
-        write_unaligned((csq + IO_CSQ_ACQUIRE_LOCK_OFFSET) as *mut u64, acquire);
-        write_unaligned((csq + IO_CSQ_RELEASE_LOCK_OFFSET) as *mut u64, release);
-        write_unaligned(
-            (csq + IO_CSQ_COMPLETE_CANCELED_IRP_OFFSET) as *mut u64,
-            complete_canceled,
-        );
-        write_unaligned((csq + IO_CSQ_RESERVE_POINTER_OFFSET) as *mut u64, 0);
-    }
-    STATUS_SUCCESS
-}
-
-/// `VOID IoCsqInsertIrp(PIO_CSQ, PIRP, PIO_CSQ_IRP_CONTEXT)`.
-extern "win64" fn s_io_csq_insert_irp(csq: u64, irp: u64, context: u64) {
-    if csq == 0 || irp == 0 {
-        return;
-    }
-    unsafe {
-        if context != 0 {
-            write_unaligned(
-                (context + IO_CSQ_IRP_CONTEXT_TYPE_OFFSET) as *mut u32,
-                IO_TYPE_CSQ_IRP_CONTEXT,
-            );
-            write_unaligned((context + IO_CSQ_IRP_CONTEXT_IRP_OFFSET) as *mut u64, irp);
-            write_unaligned((context + IO_CSQ_IRP_CONTEXT_CSQ_OFFSET) as *mut u64, csq);
-            write_unaligned(
-                (irp + WDM_X64_IRP_DRIVER_CONTEXT3_OFFSET) as *mut u64,
-                context,
-            );
-        } else {
-            write_unaligned((irp + WDM_X64_IRP_DRIVER_CONTEXT3_OFFSET) as *mut u64, csq);
-        }
-        write_unaligned((irp + WDM_X64_IRP_PENDING_RETURNED_OFFSET) as *mut u8, 1);
-        let insert = read_unaligned((csq + IO_CSQ_INSERT_IRP_OFFSET) as *const u64);
-        if insert == 0 {
-            return;
-        }
-        let irql = csq_acquire(csq);
-        call_hosted_pe(insert, &[csq, irp]);
-        csq_release(csq, irql);
-    }
-}
-
-/// `PIRP IoCsqRemoveIrp(PIO_CSQ, PIO_CSQ_IRP_CONTEXT)`.
-extern "win64" fn s_io_csq_remove_irp(csq: u64, context: u64) -> u64 {
-    if csq == 0 || context == 0 {
-        return 0;
-    }
-    unsafe {
-        let irp = read_unaligned((context + IO_CSQ_IRP_CONTEXT_IRP_OFFSET) as *const u64);
-        if irp == 0 {
-            return 0;
-        }
-        let remove = read_unaligned((csq + IO_CSQ_REMOVE_IRP_OFFSET) as *const u64);
-        if remove == 0 {
-            return 0;
-        }
-        let irql = csq_acquire(csq);
-        call_hosted_pe(remove, &[csq, irp]);
-        csq_clear_irp_context(irp);
-        csq_release(csq, irql);
-        irp
-    }
-}
-
-/// `PIRP IoCsqRemoveNextIrp(PIO_CSQ, PVOID PeekContext)`.
-extern "win64" fn s_io_csq_remove_next_irp(csq: u64, peek_context: u64) -> u64 {
-    if csq == 0 {
-        return 0;
-    }
-    unsafe {
-        let peek = read_unaligned((csq + IO_CSQ_PEEK_NEXT_IRP_OFFSET) as *const u64);
-        let remove = read_unaligned((csq + IO_CSQ_REMOVE_IRP_OFFSET) as *const u64);
-        if peek == 0 || remove == 0 {
-            return 0;
-        }
-        let irql = csq_acquire(csq);
-        let irp = call_hosted_pe(peek, &[csq, 0, peek_context]);
-        if irp != 0 {
-            call_hosted_pe(remove, &[csq, irp]);
-            csq_clear_irp_context(irp);
-        }
-        csq_release(csq, irql);
-        irp
-    }
 }
 
 /// Call the retained file-less internal-control owner after a missing local dispatch target.
@@ -39847,22 +39700,7 @@ fn register_fsd_trampolines() -> bool {
         "IoStartNextPacket",
         hosted_start_io::s_io_start_next_packet as *const () as usize as u64,
     );
-    reg.bind(
-        "IoCsqInitialize",
-        s_io_csq_initialize as *const () as usize as u64,
-    );
-    reg.bind(
-        "IoCsqInsertIrp",
-        s_io_csq_insert_irp as *const () as usize as u64,
-    );
-    reg.bind(
-        "IoCsqRemoveIrp",
-        s_io_csq_remove_irp as *const () as usize as u64,
-    );
-    reg.bind(
-        "IoCsqRemoveNextIrp",
-        s_io_csq_remove_next_irp as *const () as usize as u64,
-    );
+    hosted_driver_csq::bind(reg);
     reg.bind(
         "IoGetRelatedDeviceObject",
         s_io_get_related_device_object as *const () as usize as u64,
