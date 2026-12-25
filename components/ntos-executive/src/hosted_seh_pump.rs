@@ -119,10 +119,12 @@ struct Active {
 }
 
 /// Why a component thread's instruction faulted.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum CpuFault {
     /// The access itself is an exception.
     Exception,
+    /// The access is an exception with this status, such as that of a guard page.
+    Raised(u32),
     /// The page is being read and the instruction can be repeated.
     PageAway,
     /// The page could not be read.
@@ -374,8 +376,9 @@ impl SehPump {
                 captured: captured.raw,
                 error: hardware_fault::in_page_error(captured.exception, STATUS_CANT_WAIT),
             }),
-            CpuFault::Exception | CpuFault::PageFailed(_) => {
+            CpuFault::Exception | CpuFault::Raised(_) | CpuFault::PageFailed(_) => {
                 let exception = match fault {
+                    CpuFault::Raised(code) => hardware_fault::raised(captured.exception, code),
                     CpuFault::PageFailed(status) => {
                         hardware_fault::in_page_error(captured.exception, status)
                     }

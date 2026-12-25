@@ -45,6 +45,11 @@ pub fn in_page_error(page_fault: ExceptionRecord, status: u32) -> ExceptionRecor
     ExceptionRecord { code: STATUS_IN_PAGE_ERROR, information, ..page_fault }
 }
 
+/// The same access when it has a status of its own, such as the first one to a guard page.
+pub fn raised(page_fault: ExceptionRecord, code: u32) -> ExceptionRecord {
+    ExceptionRecord { code, ..page_fault }
+}
+
 /// Translate only unambiguous delivered seL4 UserException vectors. The error code is the
 /// architecture's vector-specific code, not an NTSTATUS.
 pub fn user_exception(
@@ -74,6 +79,14 @@ mod tests {
         assert_eq!(record.flags, 0);
         assert_eq!(record.address, 0x1234);
         assert_eq!(record.information, vec![1, 0x5678, 0xc000_0185]);
+    }
+
+    #[test]
+    fn a_status_of_its_own_keeps_the_access_of_the_page_fault() {
+        let record = raised(page_fault(0x1234, 0x5678, 0x6, false).unwrap(), 0x8000_0001);
+        assert_eq!(record.code, 0x8000_0001);
+        assert_eq!((record.flags, record.address), (0, 0x1234));
+        assert_eq!(record.information, vec![1, 0x5678]);
     }
 
     #[test]

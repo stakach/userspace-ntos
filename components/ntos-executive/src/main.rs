@@ -12591,6 +12591,8 @@ unsafe fn vm_reprotect_private_page(
         &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY),
     )?
     .ok_or(nt_address_space::STATUS_MEMORY_NOT_ALLOCATED)?;
+    // win32k's alias has the old protection; it faults again under the new one (#1049).
+    win32k_glue::detach_attached_client_page(pi as u64, page)?;
     vm_reprotect_private_frame(record.frame, page, old_protection, new_protection, pml4)
 }
 

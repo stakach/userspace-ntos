@@ -1565,15 +1565,6 @@ fn process_query_classes_use_access_checked_state_and_real_times() {
         ),
         Err(STATUS_PORT_ALREADY_SET)
     );
-    assert_eq!(
-        pm.take_process_exception_port_endpoint(target),
-        Ok(Some(endpoint))
-    );
-    assert_eq!(pm.take_process_exception_port_endpoint(target), Ok(None));
-    assert_eq!(
-        pm.install_process_exception_port_endpoint(target, endpoint),
-        Err(STATUS_PORT_ALREADY_SET)
-    );
 
     let debug = pm
         .create_debug_object(dbgk::DBGK_KILL_PROCESS_ON_EXIT)

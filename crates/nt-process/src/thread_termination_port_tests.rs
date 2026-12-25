@@ -214,3 +214,61 @@ fn registration_refuses_missing_and_terminated_thread_and_zero_reference() {
     );
     assert!(pm.peek_thread_termination_port(tid).unwrap().is_none());
 }
+
+fn port(pm: &mut ProcessManager, tid: ThreadId) -> ExceptionPortEndpoint {
+    let endpoint = ExceptionPortEndpoint::new(31).unwrap();
+    let pid = pm.thread(tid).unwrap().process_id;
+    pm.install_process_exception_port_endpoint(pid, endpoint)
+        .unwrap();
+    endpoint
+}
+
+#[test]
+fn a_thread_without_a_termination_port_owes_its_exception_port_one_notice() {
+    let (mut pm, tid) = thread();
+    let endpoint = port(&mut pm, tid);
+    assert_eq!(pm.take_exception_port_death_notice(tid), None, "still runs");
+    pm.terminate_thread(tid, 0).unwrap();
+    let notice = pm.take_exception_port_death_notice(tid).unwrap();
+    assert_eq!(notice.endpoint, endpoint);
+    assert_eq!(Some(notice.lifetime), pm.thread_lifetime(tid));
+    assert_eq!(
+        notice.create_time_100ns,
+        pm.thread(tid).unwrap().create_time_100ns
+    );
+    assert_eq!(pm.take_exception_port_death_notice(tid), None, "only once");
+}
+
+#[test]
+fn a_thread_that_registered_a_termination_port_owes_no_exception_port_notice() {
+    let (mut pm, tid) = thread();
+    port(&mut pm, tid);
+    let ticket = register(&mut pm, tid, 17);
+    pm.terminate_thread(tid, 0).unwrap();
+    assert_eq!(pm.take_exception_port_death_notice(tid), None);
+    pm.begin_thread_termination_port_delivery(&ticket).unwrap();
+    pm.acknowledge_thread_termination_port_delivery(&ticket)
+        .unwrap();
+    pm.begin_thread_termination_port_release(&ticket).unwrap();
+    pm.acknowledge_thread_termination_port_release(&ticket)
+        .unwrap();
+    assert_eq!(pm.take_exception_port_death_notice(tid), None);
+}
+
+#[test]
+fn an_unresolved_registration_withholds_the_exception_port_notice() {
+    let (mut pm, tid) = thread();
+    port(&mut pm, tid);
+    let ticket = pm.prepare_thread_termination_port(tid).unwrap();
+    pm.terminate_thread(tid, 0).unwrap();
+    assert_eq!(pm.take_exception_port_death_notice(tid), None);
+    pm.cancel_thread_termination_port(&ticket).unwrap();
+    assert!(pm.take_exception_port_death_notice(tid).is_some());
+}
+
+#[test]
+fn a_process_without_an_exception_port_gets_no_notice() {
+    let (mut pm, tid) = thread();
+    pm.terminate_thread(tid, 0).unwrap();
+    assert_eq!(pm.take_exception_port_death_notice(tid), None);
+}

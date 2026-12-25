@@ -13,6 +13,29 @@ fn plan_error(error: StackVadError) -> u32 {
     }
 }
 
+/// Grow the stack of the calling thread when its call touches the stack's guard page. `Ok(false)`
+/// when `page` is not that guard.
+pub(crate) unsafe fn grow_for_call(
+    handler: &mut ExecNtHandler,
+    pi: usize,
+    badge: u64,
+    page: u64,
+    access: nt_address_space::FaultAccess,
+) -> Result<bool, u32> {
+    let target = handler
+        .loop_ctx
+        .and_then(|ctx| ctx.for_process(pi))
+        .and_then(|ctx| (&*ctx.procs).get(pi).copied())
+        .ok_or(nt_process::STATUS_INVALID_HANDLE)?;
+    match service_hosted_stack_growth(
+        handler, pi, badge, page, target.pml4, target.scratch_base, access,
+    )? {
+        None => Ok(false),
+        Some(StackVadOutcome::Grown) => Ok(true),
+        Some(_) => Err(nt_thread_start::user_exception::STATUS_STACK_OVERFLOW),
+    }
+}
+
 pub(crate) unsafe fn service_hosted_stack_growth(
     handler: &mut ExecNtHandler,
     pi: usize,
