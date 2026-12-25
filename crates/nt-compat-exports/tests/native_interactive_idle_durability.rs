@@ -15,33 +15,44 @@ const SECOND: u64 = 10_000_000;
 fn a_dirty_volume_is_owed_a_checkpoint_after_the_lazy_delay() {
     let mut lazy = LazyFlush::new();
     assert_eq!(lazy.deadline(), None);
-    assert!(!lazy.observe(true, 100 * SECOND));
+    assert!(!lazy.observe(true, false, 100 * SECOND));
     assert_eq!(lazy.deadline(), Some(100 * SECOND + LAZY_FLUSH_DELAY_100NS));
-    assert!(!lazy.observe(true, 100 * SECOND + LAZY_FLUSH_DELAY_100NS - 1));
-    assert!(lazy.observe(true, 100 * SECOND + LAZY_FLUSH_DELAY_100NS));
+    assert!(!lazy.observe(true, false, 100 * SECOND + LAZY_FLUSH_DELAY_100NS - 1));
+    assert!(lazy.observe(true, false, 100 * SECOND + LAZY_FLUSH_DELAY_100NS));
 }
 
 #[test]
 fn a_begun_checkpoint_closes_the_interval_and_new_writes_open_another() {
     let mut lazy = LazyFlush::new();
-    assert!(!lazy.observe(true, 10 * SECOND));
+    assert!(!lazy.observe(true, false, 10 * SECOND));
     // The checkpoint began: the volume no longer owes these bytes.
-    assert!(!lazy.observe(false, 16 * SECOND));
+    assert!(!lazy.observe(false, false, 16 * SECOND));
     assert_eq!(lazy.deadline(), None);
-    assert!(!lazy.observe(true, 20 * SECOND));
+    assert!(!lazy.observe(true, false, 20 * SECOND));
     assert_eq!(lazy.deadline(), Some(20 * SECOND + LAZY_FLUSH_DELAY_100NS));
 }
 
 #[test]
 fn a_refused_checkpoint_retries_one_delay_later_not_immediately() {
     let mut lazy = LazyFlush::new();
-    assert!(!lazy.observe(true, SECOND));
-    assert!(lazy.observe(true, SECOND + LAZY_FLUSH_DELAY_100NS));
+    assert!(!lazy.observe(true, false, SECOND));
+    assert!(lazy.observe(true, false, SECOND + LAZY_FLUSH_DELAY_100NS));
     // Still dirty at the next boundary: wait a full delay, never an overdue deadline.
-    assert!(!lazy.observe(true, SECOND + LAZY_FLUSH_DELAY_100NS + 1));
+    assert!(!lazy.observe(true, false, SECOND + LAZY_FLUSH_DELAY_100NS + 1));
     assert_eq!(lazy.deadline(), Some(SECOND + 2 * LAZY_FLUSH_DELAY_100NS));
     let raw = lazy.into_raw();
     assert_eq!(LazyFlush::from_raw(raw), lazy);
+}
+
+#[test]
+fn a_waiting_caller_makes_a_dirty_volume_due_at_once() {
+    let mut lazy = LazyFlush::new();
+    assert!(lazy.observe(true, true, 10 * SECOND));
+    // The checkpoint is owed now; without a waiter the next one keeps the full delay.
+    assert!(!lazy.observe(true, false, 11 * SECOND));
+    assert_eq!(lazy.deadline(), Some(10 * SECOND + LAZY_FLUSH_DELAY_100NS));
+    // A clean volume owes nothing, whoever waits.
+    assert!(!lazy.observe(false, true, 12 * SECOND));
 }
 
 #[test]
@@ -136,13 +147,13 @@ fn a_draining_route_is_busy_for_every_checkpoint_and_eligibility_uses_the_route(
 fn an_idle_dirty_volume_is_published_by_its_lazy_deadline() {
     let mut lazy = LazyFlush::new();
     let dirty_at = 900 * SECOND; // long after the boot-progress seal
-    assert!(!lazy.observe(true, dirty_at)); // the write's own service boundary
+    assert!(!lazy.observe(true, false, dirty_at)); // the write's own service boundary
     let wake = lazy.deadline().expect("an idle loop has a timer to wake for");
     assert_eq!(wake, dirty_at + LAZY_FLUSH_DELAY_100NS);
     // The only later event is that timer; its boundary owes the checkpoint.
-    assert!(lazy.observe(true, wake), "published by the deadline without any other activity");
+    assert!(lazy.observe(true, false, wake), "published by the deadline without any other activity");
     // The checkpoint began; the volume is clean and no further wake is armed.
-    assert!(!lazy.observe(false, wake + 1));
+    assert!(!lazy.observe(false, false, wake + 1));
     assert_eq!(lazy.deadline(), None);
 }
 
