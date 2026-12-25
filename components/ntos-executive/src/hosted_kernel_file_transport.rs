@@ -61,3 +61,18 @@ pub(super) unsafe fn live_instance(
         && live.exec_pool_va == retained.exec_pool_va)
         .then_some(live)
 }
+
+/// Whether the lane that serves this device can take a request now.
+pub(super) unsafe fn provider_dispatch_ready(device_id: u64) -> bool {
+    let Some((target_index, _, _)) =
+        hosted_driver_device_route_by_device_id(device_id)
+    else {
+        return true;
+    };
+    let provider_index = hosted_provider_dispatch_route_for_instance(target_index)
+        .map_or(target_index, |route| route.provider_instance);
+    let Some(route) = hosted_ingress_sources::primary_route(provider_index) else {
+        return true;
+    };
+    !matches!(runtime::ready_for_admission(route), Ok(false))
+}

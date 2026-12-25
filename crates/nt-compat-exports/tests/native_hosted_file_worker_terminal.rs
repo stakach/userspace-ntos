@@ -11,7 +11,7 @@ fn completed_worker_file_terminals_publish_only_to_their_exact_live_bank() {
         )
         .expect("WRITE terminal publisher start");
     let end = source[start..]
-        .find("\n    }\n}\n\npub(crate) unsafe fn redrive")
+        .find("\n    }\n}\n\n/// Drive one retained row.")
         .expect("WRITE terminal publisher end")
         + start;
     let control_source =
@@ -22,7 +22,7 @@ fn completed_worker_file_terminals_publish_only_to_their_exact_live_bank() {
         )
         .expect("FSCTL terminal publisher start");
     let control_end = control_source[control_start..]
-        .find("\n    }\n}\n\npub(crate) unsafe fn redrive")
+        .find("\n    }\n}\n\n/// Drive one retained row.")
         .expect("FSCTL terminal publisher end")
         + control_start;
     let control = control_source[control_start..control_end]
@@ -39,8 +39,11 @@ fn completed_worker_file_terminals_publish_only_to_their_exact_live_bank() {
         .expect("READ/QUERY terminal publisher end")
         + read_start;
     let transport =
-        include_str!("../../../components/ntos-executive/src/hosted_kernel_file_transport.rs");
-    let fixture = format!("{SUPPORT}\nmod hosted_kernel_file_transport {{\n{transport}\n}}\nimpl Work {{ unsafe fn terminal(&mut self, handler: *mut Handler) -> bool {{\n{}\n}} }}\nimpl ControlWork {{ unsafe fn terminal(&mut self, handler: *mut Handler) -> bool {{\n{control}\n}} }}\nimpl ReadWork {{ unsafe fn terminal(&mut self, handler: *mut Handler, status: u32, information: u64) -> bool {{\n{}\n}} }}\n{CASES}", &source[start..end], &read_source[read_start..read_end]);
+        include_str!("../../../components/ntos-executive/src/hosted_kernel_file_transport.rs")
+            .split("/// Whether the lane that serves this device")
+            .next()
+            .unwrap();
+    let fixture = format!("{SUPPORT}\nmod hosted_kernel_file_transport {{\n{transport}\n}}\nimpl Work {{ unsafe fn terminal(&mut self, handler: *mut Handler) -> bool {{ LIVE = handler;\n{}\n}} }}\nimpl ControlWork {{ unsafe fn terminal(&mut self, handler: *mut Handler) -> bool {{ LIVE = handler;\n{control}\n}} }}\nimpl ReadWork {{ unsafe fn terminal(&mut self, handler: *mut Handler, status: u32, information: u64) -> bool {{ LIVE = handler;\n{}\n}} }}\n{CASES}", &source[start..end], &read_source[read_start..read_end]);
     let directory =
         std::env::temp_dir().join(format!("nt-hosted-file-worker-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
@@ -89,7 +92,9 @@ struct Params { length: u32 }
 struct Completion { signaled: bool }
 impl Completion { fn set_signaled(&mut self, id: u64, value: bool) -> Result<(), ()> { assert_eq!(id, 17); self.signaled=value; Ok(()) } }
 struct Handler { file_completion: Completion }
-impl Handler { fn dispatcher_objects(&mut self, _: Option<()>) -> Vec<()> { Vec::new() } }
+static mut LIVE: *mut Handler = core::ptr::null_mut();
+unsafe fn with_file_completion<R>(f: impl FnOnce(&mut Completion)->R)->R { f(&mut (*LIVE).file_completion) }
+unsafe fn select_ready_waits() {}
 struct Work { terminal: Option<(u32,u64)>, parameters: Params, domain: Transport, channel: PumpChannel,
     instance: DriverInstance, packet: u64, packet_length: u64, file: File, reply_entered: bool,
     route: u64, dispatch: u64, reply: u64, token: u64 }

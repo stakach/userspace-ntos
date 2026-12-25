@@ -2,7 +2,10 @@
 
 use nt_hosted_runtime::CompletionStep;
 use super::*;
+use crate::provider_file_handles::with_file_completion;
+use crate::service_sec_image::with_provider_process_manager;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
+use nt_io_manager::retained_file_query_progress::RetainedFileQueryProgress as Progress;
 use nt_process::native_handle::{NativeHandleCaller, NativeObjectReference, NativeThreadProcessReference, PsHandleType};
 
 const HEADER_BYTES: usize = 32;
@@ -62,7 +65,7 @@ fn lookup_file(
     handle: u64,
     code: Option<u32>,
 ) -> Result<(u64, u64, u32, NativeThreadProcessReference), u32> {
-    unsafe { crate::service_sec_image::with_provider_process_manager(|pm| {
+    unsafe { with_provider_process_manager(|pm| {
         pm.validate_native_handle_caller(caller)?;
         let (file, device) = pm.lookup_native_routed_file_handle(caller, handle, 0)?;
         let target = pm.inspect_native_close_target(caller, handle)?;
@@ -153,7 +156,7 @@ pub(crate) unsafe fn submit(
     let file = match super::hosted_file_capture::capture(file_id, device_id, grant) {
         Ok(file) => file,
         Err(status) => {
-            crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+            with_provider_process_manager(|pm| actor.release(pm))
                 .expect("unadmitted hosted FSCTL actor");
             return Some(status as i32);
         }
@@ -162,14 +165,14 @@ pub(crate) unsafe fn submit(
         (row.is_none() && !(&*core::ptr::addr_of!(EXECUTING)).contains(&i)).then_some(i)
     });
     if slot.is_none() && (&mut *core::ptr::addr_of_mut!(WORK)).try_reserve(1).is_err() {
-        crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+        with_provider_process_manager(|pm| actor.release(pm))
             .expect("unadmitted hosted FSCTL actor");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
     let token = match runtime::next_service_wait_token() {
         Ok(token) => token,
         Err(_) => {
-            crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+            with_provider_process_manager(|pm| actor.release(pm))
                 .expect("unadmitted hosted FSCTL actor");
             return Some(STATUS_INSUFFICIENT_RESOURCES);
         }
@@ -204,7 +207,7 @@ pub(crate) unsafe fn submit(
     };
     if runtime::park_retained_service(route, token).is_err() {
         let mut work = (&mut *core::ptr::addr_of_mut!(WORK))[index].take().expect("unparked FSCTL work");
-        crate::service_sec_image::with_provider_process_manager(|pm| work.actor.release(pm))
+        with_provider_process_manager(|pm| work.actor.release(pm))
             .expect("unparked FSCTL actor");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
@@ -223,8 +226,42 @@ impl FileWork {
         unsafe { runtime::retained_service_cancelled(self.route, self.dispatch, self.reply, self.token) }
     }
 
-    unsafe fn release(&mut self, handler: *mut ExecNtHandler) {
-        self.actor.release(&mut (*handler).pm).expect("hosted FSCTL actor identity");
+    unsafe fn ready_for_nested_step(&self) -> bool {
+        let completion_ready = |irp: IrpId| unsafe { nested_file_irp_completion_ready_exact(irp.raw()) };
+        let progress = if self.cancelled() {
+            Progress::Cancellation {
+                request_pending: self.pending_irp.is_some() && !self.cancelled_after_entry,
+                completion_ready: self.pending_irp.is_none_or(completion_ready),
+            }
+        } else if self.reply_entered {
+            Progress::AwaitingReply {
+                acknowledged: runtime::retained_service_reply_acknowledged(
+                    self.route, self.dispatch, self.reply, self.token,
+                ).unwrap_or(false),
+                delivery_pending: false,
+            }
+        } else if !self.entered {
+            Progress::AwaitingDispatch {
+                provider_ready: hosted_kernel_file_transport::provider_dispatch_ready(self.file.device_id()),
+            }
+        } else if self.terminal.is_some() {
+            Progress::Terminal { publication_ready: true }
+        } else {
+            Progress::AwaitingCompletion {
+                completion_ready: self.pending_irp.is_some_and(completion_ready),
+            }
+        };
+        progress.ready_for_nested_step()
+    }
+
+    /// What one step can change. A step that leaves it as it was made no progress.
+    fn stage(&self) -> (bool, Option<IrpId>, Option<(u32, u64)>, bool, bool) {
+        (self.entered, self.pending_irp, self.terminal, self.cancelled_after_entry, self.reply_entered)
+    }
+
+    unsafe fn release(&mut self) {
+        with_provider_process_manager(|pm| self.actor.release(pm))
+            .expect("hosted FSCTL actor identity");
     }
 
     /// ACK the terminal IRP once. `false` is a still-running ACK: retry it on a later turn,
@@ -241,29 +278,29 @@ impl FileWork {
         }
     }
 
-    unsafe fn finish_cancelled(&mut self, handler: *mut ExecNtHandler) -> bool {
+    unsafe fn finish_cancelled(&mut self) -> bool {
         if !self.acknowledge_irp("cancelled terminal FSCTL ACK") { return false; }
         runtime::acknowledge_retained_service_cancellation(
             self.route, self.dispatch, self.reply, self.token,
         ).expect("sealed hosted FSCTL cancellation");
-        self.release(handler);
+        self.release();
         true
     }
 
-    unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> bool {
+    unsafe fn advance(&mut self) -> bool {
         if self.reply_entered {
             let acked = runtime::reconcile_retained_service_reply(
                 self.route, self.dispatch, self.reply, self.token,
             ).expect("hosted FSCTL Reply identity");
             if !acked {
-                if self.cancelled() { return self.finish_cancelled(handler); }
+                if self.cancelled() { return self.finish_cancelled(); }
                 return false;
             }
             if !self.acknowledge_irp("hosted FSCTL backend ACK") { return false; }
             runtime::retire_stopped_acknowledged_retained_service(
                 self.route, self.dispatch, self.reply, self.token,
             ).expect("hosted FSCTL Reply retirement");
-            self.release(handler);
+            self.release();
             #[cfg(feature = "mup-provider-kernel-only")]
             if let (Some(handle), Some((status, information))) =
                 (self.fixture_registration_handle, self.terminal)
@@ -279,12 +316,12 @@ impl FileWork {
             return true;
         }
         if !self.entered {
-            if self.cancelled() { return self.finish_cancelled(handler); }
-            if let Err(status) = self.actor.validate(&(*handler).pm) {
+            if self.cancelled() { return self.finish_cancelled(); }
+            if let Err(status) = with_provider_process_manager(|pm| self.actor.validate(pm)) {
                 self.entered = true;
                 self.terminal = Some((status, 0));
             } else {
-                (*handler).file_completion.set_signaled(self.file.file_id(), false)
+                with_file_completion(|completion| completion.set_signaled(self.file.file_id(), false))
                     .expect("live hosted FSCTL File signal");
                 self.entered = true;
                 match dispatch_hosted_file_irp_result_exact(
@@ -335,7 +372,7 @@ impl FileWork {
             }
             self.terminal = Some((completion.status, completion.information));
         }
-        if self.cancelled() { return self.finish_cancelled(handler); }
+        if self.cancelled() { return self.finish_cancelled(); }
         let (status, information) = self.terminal.expect("hosted FSCTL terminal");
         let Some(live) = hosted_kernel_file_transport::live_instance(
             &self.channel, self.domain, self.instance, self.route, self.dispatch, self.reply,
@@ -351,7 +388,7 @@ impl FileWork {
         write_unaligned((exec + COPIED_OFF) as *mut u32, self.copied as u32);
         write_unaligned((exec + INFORMATION_OFF) as *mut u64, information);
         write_unaligned((exec + COMPLETED_OFF) as *mut u32, 1);
-        (*handler).file_completion.set_signaled(self.file.file_id(), true)
+        with_file_completion(|completion| completion.set_signaled(self.file.file_id(), true))
             .expect("terminal hosted FSCTL File signal");
         self.reply_entered = true;
         let _ = runtime::wake_service(
@@ -361,25 +398,46 @@ impl FileWork {
     }
 }
 
-pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) {
+/// Drive one retained row. A nested pass takes only a row that can advance without a new event.
+unsafe fn redrive_one(nested_ready_only: bool) -> bool {
     let _durable = crate::allocator::enter_durable();
     let count = (&*core::ptr::addr_of!(WORK)).len();
-    if count == 0 { return; }
+    if count == 0 { return false; }
     let start = CURSOR.load(Ordering::Relaxed) as usize % count;
     let Some((index, mut work)) = (0..count).find_map(|step| {
         let index = (start + step) % count;
         if (&*core::ptr::addr_of!(EXECUTING)).contains(&index) { return None; }
+        if nested_ready_only && !(&*core::ptr::addr_of!(WORK))[index]
+            .as_ref().is_some_and(|work| work.ready_for_nested_step()) { return None; }
         (&mut *core::ptr::addr_of_mut!(WORK))[index].take().map(|work| (index, work))
-    }) else { return; };
+    }) else { return false; };
     if (&mut *core::ptr::addr_of_mut!(EXECUTING)).try_reserve(1).is_err() {
         (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work);
-        return;
+        return false;
     }
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).push(index);
     CURSOR.store(index as u64 + 1, Ordering::Relaxed);
-    let done = work.advance(handler);
+    let before = work.stage();
+    let done = work.advance();
+    let progressed = done || before != work.stage();
     if !done { (&mut *core::ptr::addr_of_mut!(WORK))[index] = Some(work); }
     assert_eq!((&mut *core::ptr::addr_of_mut!(EXECUTING)).pop(), Some(index));
+    progressed
+}
+
+pub(crate) unsafe fn redrive() {
+    let _ = redrive_one(false);
+}
+
+pub(super) unsafe fn nested_work_ready() -> bool {
+    (&*core::ptr::addr_of!(WORK)).iter().enumerate().any(|(index, row)| {
+        !(&*core::ptr::addr_of!(EXECUTING)).contains(&index)
+            && row.as_ref().is_some_and(|work| work.ready_for_nested_step())
+    })
+}
+
+pub(super) unsafe fn redrive_nested_ready() -> bool {
+    redrive_one(true)
 }
 
 pub(super) extern "win64" fn s_zw_fs_control_file(
@@ -479,7 +537,7 @@ unsafe fn lookup_wait_target(
             match super::hosted_file_capture::capture(file_id, device_id, grant) {
                 Ok(file) => Ok((WaitTarget::File(file), actor)),
                 Err(status) => {
-                    crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+                    with_provider_process_manager(|pm| actor.release(pm))
                         .expect("unadmitted hosted File wait actor");
                     Err(status)
                 }
@@ -488,7 +546,7 @@ unsafe fn lookup_wait_target(
         Err(status) if status == nt_process::native_handle::STATUS_OBJECT_TYPE_MISMATCH => {
             // Preserve the File lookup's refusal for other object types and pseudo
             // handles. Admit only a visible canonical native Thread table entry.
-            crate::service_sec_image::with_provider_process_manager(|pm| {
+            with_provider_process_manager(|pm| {
                 if !matches!(pm.inspect_native_close_target(caller, handle),
                     Ok(target) if matches!(target.object(), nt_process::HandleObject::Thread(_)))
                 {
@@ -567,13 +625,13 @@ pub(crate) unsafe fn submit_wait(
         1 => nt_kernel_exec::Deadline::from_nt_timeout(Some(0), crate::nt_time_snapshot()),
         2 => nt_kernel_exec::Deadline::from_nt_timeout(Some(timeout_arg as i64), crate::nt_time_snapshot()),
         _ => {
-            crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
+            with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
                 .expect("invalid hosted wait owners");
             return Some(STATUS_INVALID_PARAMETER);
         }
     };
     if let WaitTarget::Thread(reference) = &target {
-        let signaled = crate::service_sec_image::with_provider_process_manager(|pm| {
+        let signaled = with_provider_process_manager(|pm| {
             reference.thread_wait_signaled(pm)
         });
         let status = match signaled {
@@ -583,7 +641,7 @@ pub(crate) unsafe fn submit_wait(
             Err(status) => Some(status as i32),
         };
         if let Some(status) = status {
-            crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
+            with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
                 .expect("immediate hosted Thread wait owners");
             return Some(status);
         }
@@ -592,14 +650,14 @@ pub(crate) unsafe fn submit_wait(
         (row.is_none() && !(&*core::ptr::addr_of!(WAIT_EXECUTING)).contains(&i)).then_some(i)
     });
     if slot.is_none() && (&mut *core::ptr::addr_of_mut!(WAITS)).try_reserve(1).is_err() {
-        crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
+        with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
             .expect("unadmitted hosted wait owners");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
     let token = match runtime::next_service_wait_token() {
         Ok(token) => token,
         Err(_) => {
-            crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
+            with_provider_process_manager(|pm| release_wait_owners(pm, &mut actor, &mut target))
                 .expect("unadmitted hosted wait owners");
             return Some(STATUS_INSUFFICIENT_RESOURCES);
         }
@@ -611,7 +669,7 @@ pub(crate) unsafe fn submit_wait(
         static RECEIPTS: AtomicU64 = AtomicU64::new(0);
         if let WaitTarget::Thread(reference) = &target {
             if timeout_code == 2 && RECEIPTS.fetch_add(1, Ordering::Relaxed) < 16 {
-                crate::service_sec_image::with_provider_process_manager(|pm| {
+                with_provider_process_manager(|pm| {
                     let entry = pm.inspect_native_close_target(caller, handle)?;
                     let nt_process::HandleObject::Thread(tid) = reference.object() else {
                         return Err(nt_process::STATUS_INVALID_HANDLE);
@@ -643,7 +701,7 @@ pub(crate) unsafe fn submit_wait(
     };
     if runtime::park_retained_service(route, token).is_err() {
         let mut work = (&mut *core::ptr::addr_of_mut!(WAITS))[index].take().expect("unparked hosted wait");
-        crate::service_sec_image::with_provider_process_manager(|pm| release_wait_owners(pm, &mut work.actor, &mut work.target))
+        with_provider_process_manager(|pm| release_wait_owners(pm, &mut work.actor, &mut work.target))
             .expect("unparked hosted wait owners");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
@@ -678,7 +736,29 @@ impl WaitWork {
         } else { target })
     }
 
-    unsafe fn advance(&mut self, handler: &mut ExecNtHandler) -> WaitAdvance {
+    /// Whether the object satisfies the wait, its time has passed, or it can no longer be observed.
+    unsafe fn observed_status(&self) -> Option<i32> {
+        let signaled = match &self.target {
+            WaitTarget::File(file) =>
+                with_file_completion(|completion| completion.is_signaled(file.file_id())),
+            WaitTarget::Thread(reference) =>
+                with_provider_process_manager(|pm| reference.thread_wait_signaled(pm)),
+        };
+        match signaled {
+            Ok(true) => Some(STATUS_SUCCESS),
+            Ok(false) if self.deadline.is_due(crate::nt_time_snapshot()) => Some(STATUS_TIMEOUT_LOCAL as i32),
+            Ok(false) => None,
+            Err(status) => Some(status as i32),
+        }
+    }
+
+    unsafe fn retry_due(&self) -> bool {
+        self.retry_at_100ns.is_some_and(|deadline| crate::monotonic_time_100ns() >= deadline)
+            && matches!(runtime::parked_service_wait_identity(self.route, self.dispatch),
+                Ok(Some((reply, token))) if (reply, token) == (self.reply, self.token))
+    }
+
+    unsafe fn advance(&mut self) -> WaitAdvance {
         let cancelled = runtime::retained_service_cancelled(
             self.route, self.dispatch, self.reply, self.token,
         );
@@ -707,7 +787,7 @@ impl WaitWork {
                     }
                 }
             }
-            release_wait_owners(&mut handler.pm, &mut self.actor, &mut self.target)
+            with_provider_process_manager(|pm| release_wait_owners(pm, &mut self.actor, &mut self.target))
                 .expect("hosted wait owner identity");
             return WaitAdvance::Finished;
         }
@@ -715,31 +795,17 @@ impl WaitWork {
             runtime::acknowledge_retained_service_cancellation(
                 self.route, self.dispatch, self.reply, self.token,
             ).expect("sealed hosted wait cancellation");
-            release_wait_owners(&mut handler.pm, &mut self.actor, &mut self.target)
+            with_provider_process_manager(|pm| release_wait_owners(pm, &mut self.actor, &mut self.target))
                 .expect("hosted wait owner identity");
             return WaitAdvance::Finished;
         }
         let status = if let Some(status) = self.selected_status {
             // Preserve the selected terminal result. A Parked observation alone
             // certifies no entry, not that this source is currently admissible.
-            let Some(deadline) = self.retry_at_100ns else { return WaitAdvance::Pending; };
-            if crate::monotonic_time_100ns() < deadline
-                || !matches!(runtime::parked_service_wait_identity(self.route, self.dispatch),
-                    Ok(Some((reply, token))) if (reply, token) == (self.reply, self.token))
-            { return WaitAdvance::Pending; }
+            if !self.retry_due() { return WaitAdvance::Pending; }
             status
         } else {
-            let signaled = match &self.target {
-                WaitTarget::File(file) => handler.file_completion.is_signaled(file.file_id()),
-                WaitTarget::Thread(reference) => reference.thread_wait_signaled(&handler.pm),
-            };
-            let status = match signaled {
-                Ok(true) => Some(STATUS_SUCCESS),
-                Ok(false) if self.deadline.is_due(crate::nt_time_snapshot()) => Some(STATUS_TIMEOUT_LOCAL as i32),
-                Ok(false) => None,
-                Err(status) => Some(status as i32),
-            };
-            let Some(status) = status else { return WaitAdvance::Pending; };
+            let Some(status) = self.observed_status() else { return WaitAdvance::Pending; };
             self.selected_status = Some(status);
             status
         };
@@ -760,9 +826,23 @@ impl WaitWork {
     }
 }
 
+impl WaitWork {
+    unsafe fn ready_for_nested_step(&self) -> bool {
+        if runtime::retained_service_cancelled(self.route, self.dispatch, self.reply, self.token) {
+            return true;
+        }
+        if self.reply_entered {
+            return runtime::retained_service_reply_acknowledged(
+                self.route, self.dispatch, self.reply, self.token,
+            ).unwrap_or(false);
+        }
+        if self.selected_status.is_some() { self.retry_due() } else { self.observed_status().is_some() }
+    }
+}
+
 /// Drive a single row after selection, without lending its committed or retained
 /// state to a different caller while its native Reply may enter.
-unsafe fn drive_wait_at(handler: &mut ExecNtHandler, index: usize, ordinary: bool) -> WaitAdvance {
+unsafe fn drive_wait_at(index: usize, ordinary: bool) -> WaitAdvance {
     if (&*core::ptr::addr_of!(WAIT_EXECUTING)).contains(&index) {
         return WaitAdvance::Pending;
     }
@@ -777,7 +857,7 @@ unsafe fn drive_wait_at(handler: &mut ExecNtHandler, index: usize, ordinary: boo
     if ordinary {
         WAIT_CURSOR.store(index as u64 + 1, Ordering::Relaxed);
     }
-    let advance = work.advance(handler);
+    let advance = work.advance();
     if !matches!(advance, WaitAdvance::Finished) {
         (&mut *core::ptr::addr_of_mut!(WAITS))[index] = Some(work);
     }
@@ -785,7 +865,7 @@ unsafe fn drive_wait_at(handler: &mut ExecNtHandler, index: usize, ordinary: boo
     advance
 }
 
-pub(crate) unsafe fn redrive_waits(handler: &mut ExecNtHandler) {
+pub(crate) unsafe fn redrive_waits() {
     let _durable = crate::allocator::enter_durable();
     let count = (&*core::ptr::addr_of!(WAITS)).len();
     if count == 0 { return; }
@@ -795,7 +875,24 @@ pub(crate) unsafe fn redrive_waits(handler: &mut ExecNtHandler) {
         if (&*core::ptr::addr_of!(WAIT_EXECUTING)).contains(&index) { return None; }
         (&*core::ptr::addr_of!(WAITS))[index].is_some().then_some(index)
     }) else { return; };
-    let _ = drive_wait_at(handler, index, true);
+    let _ = drive_wait_at(index, true);
+}
+
+unsafe fn next_nested_wait() -> Option<usize> {
+    (&*core::ptr::addr_of!(WAITS)).iter().enumerate().find_map(|(index, row)| {
+        (!(&*core::ptr::addr_of!(WAIT_EXECUTING)).contains(&index)
+            && row.as_ref().is_some_and(|wait| wait.ready_for_nested_step())).then_some(index)
+    })
+}
+
+pub(super) unsafe fn nested_wait_ready() -> bool { next_nested_wait().is_some() }
+
+/// A selected wait always leaves its ready state: it enters its Reply, arms a retry or retires.
+pub(super) unsafe fn redrive_nested_waits() -> bool {
+    let _durable = crate::allocator::enter_durable();
+    let Some(index) = next_nested_wait() else { return false; };
+    let _ = drive_wait_at(index, false);
+    next_nested_wait() != Some(index)
 }
 
 /// Presence of a saved local Zw row distinguishes a candidate from another
@@ -899,12 +996,11 @@ unsafe fn wait_index_for_owner(wait: crate::win32k_glue::ServiceWaitYield) -> Op
 /// The canonical parked token must still be exact; a foreign or entered row
 /// remains with its existing semantic retirement owner.
 pub(crate) unsafe fn redrive_wait_for_owner(
-    handler: &mut ExecNtHandler,
     wait: crate::win32k_glue::ServiceWaitYield,
 ) -> u64 {
     let _durable = crate::allocator::enter_durable();
     let Some(index) = wait_index_for_owner(wait) else { return 0; };
-    u64::from(matches!(drive_wait_at(handler, index, false),
+    u64::from(matches!(drive_wait_at(index, false),
         WaitAdvance::Acknowledged | WaitAdvance::Finished))
 }
 

@@ -49,6 +49,10 @@ mod driver_launch {
     pub fn nested_hosted_hook_forward_ready() -> bool { false }
     pub unsafe fn nested_hosted_driver_create_ready() -> bool { crate::ready("create") }
     pub unsafe fn redrive_nested_hosted_driver_create() -> bool { crate::run("create") }
+    pub unsafe fn nested_hosted_kernel_file_read_query_ready() -> bool { crate::ready("query") }
+    pub unsafe fn redrive_nested_hosted_kernel_file_read_query() -> bool { crate::run("query") }
+    pub unsafe fn nested_hosted_driver_zw_file_ready() -> bool { crate::ready("control") }
+    pub unsafe fn redrive_nested_hosted_driver_zw_file() -> bool { crate::run("control") }
     pub fn nested_hosted_file_lifecycle_work_ready() -> bool { unsafe { crate::ready("lifecycle") } }
     pub fn redrive_nested_hosted_file_lifecycle_work() -> bool { unsafe { crate::run("lifecycle") } }
 }
@@ -66,7 +70,7 @@ const SCENARIO: &str = r#"
 fn main() { unsafe {
     assert!(!nested_hosted_file_work_ready());
     assert_eq!(redrive_nested_hosted_file_work(), (None, false));
-    for work in ["create", "lifecycle", "close", "section"] {
+    for work in ["create", "query", "control", "lifecycle", "close", "section"] {
         READY = work;
         assert!(nested_hosted_file_work_ready(), "{work} work must open the gate without a handler");
         let (_, progressed) = redrive_nested_hosted_file_work();

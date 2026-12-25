@@ -2,6 +2,8 @@
 
 use nt_hosted_runtime::CompletionStep;
 use super::*;
+use crate::provider_file_handles::{select_ready_waits, with_file_completion};
+use crate::service_sec_image::with_provider_process_manager;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_io_manager::file_directory_query_wire as directory_wire;
 use nt_io_manager::file_read_query_wire::{
@@ -333,7 +335,7 @@ unsafe fn submit_captured(
         None => return Some(STATUS_INVALID_HANDLE),
     };
     let (file_id, device_id, granted, mut actor) =
-        match crate::service_sec_image::with_provider_process_manager(|pm| {
+        match with_provider_process_manager(|pm| {
             pm.validate_native_handle_caller(caller)?;
             let (file_id, device_id) = pm.lookup_native_routed_file_handle(caller, handle, 0)?;
             if expected_file != 0 && file_id != expected_file {
@@ -361,7 +363,7 @@ unsafe fn submit_captured(
     let file = match super::hosted_file_capture::capture(file_id, device_id, granted) {
         Ok(file) => file,
         Err(status) => {
-            crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+            with_provider_process_manager(|pm| actor.release(pm))
                 .expect("unentered hosted File read/query actor");
             return Some(status as i32);
         }
@@ -377,7 +379,7 @@ unsafe fn submit_captured(
             .try_reserve(1)
             .is_err()
     {
-        crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+        with_provider_process_manager(|pm| actor.release(pm))
             .expect("unentered hosted File read/query actor");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
@@ -387,7 +389,7 @@ unsafe fn submit_captured(
         match runtime::next_service_wait_token() {
             Ok(token) => token,
             Err(_) => {
-                crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+                with_provider_process_manager(|pm| actor.release(pm))
                     .expect("unentered hosted File read/query actor");
                 return Some(STATUS_INSUFFICIENT_RESOURCES);
             }
@@ -436,7 +438,7 @@ unsafe fn submit_captured(
         let mut work = (&mut *core::ptr::addr_of_mut!(WORK))[index]
             .take()
             .expect("unparked hosted File read/query");
-        crate::service_sec_image::with_provider_process_manager(|pm| work.actor.release(pm))
+        with_provider_process_manager(|pm| work.actor.release(pm))
             .expect("unparked hosted File read/query actor");
         return Some(STATUS_INSUFFICIENT_RESOURCES);
     }
@@ -633,17 +635,7 @@ impl Work {
     }
 
     unsafe fn provider_dispatch_ready(&self) -> bool {
-        let Some((target_index, _, _)) =
-            hosted_driver_device_route_by_device_id(self.file.device_id())
-        else {
-            return true;
-        };
-        let provider_index = hosted_provider_dispatch_route_for_instance(target_index)
-            .map_or(target_index, |route| route.provider_instance);
-        let Some(route) = hosted_ingress_sources::primary_route(provider_index) else {
-            return true;
-        };
-        !matches!(runtime::ready_for_admission(route), Ok(false))
+        hosted_kernel_file_transport::provider_dispatch_ready(self.file.device_id())
     }
 
     unsafe fn ready_for_nested_step(&self) -> bool {
@@ -695,13 +687,12 @@ impl Work {
         }
     }
 
-    unsafe fn release(&mut self, handler: *mut ExecNtHandler) {
-        self.actor
-            .release(&mut (*handler).pm)
+    unsafe fn release(&mut self) {
+        with_provider_process_manager(|pm| self.actor.release(pm))
             .expect("hosted File read/query actor identity");
     }
 
-    unsafe fn finish_cancelled(&mut self, handler: *mut ExecNtHandler) -> bool {
+    unsafe fn finish_cancelled(&mut self) -> bool {
         if let Some(irp) = self.pending_irp {
             if !self.cancel_requested {
                 self.cancel_requested = true;
@@ -721,11 +712,11 @@ impl Work {
             self.token,
         )
         .expect("hosted File read/query cancellation");
-        self.release(handler);
+        self.release();
         true
     }
 
-    unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> bool {
+    unsafe fn advance(&mut self) -> bool {
         if self.uncertain { return false; }
         if self.terminal_prepared && !self.reply_entered
             && crate::monotonic_time_100ns() < self.retry_100ns
@@ -744,7 +735,7 @@ impl Work {
             .expect("hosted File read/query Reply identity");
             if !acked {
                 if self.cancelled() {
-                    return self.finish_cancelled(handler);
+                    return self.finish_cancelled();
                 }
                 return false;
             }
@@ -764,30 +755,26 @@ impl Work {
                 self.token,
             )
             .expect("hosted File read/query Reply retirement");
-            self.release(handler);
+            self.release();
             return true;
         }
         if !self.entered {
             if self.cancelled() {
-                return self.finish_cancelled(handler);
+                return self.finish_cancelled();
             }
             if !self.provider_dispatch_ready() {
                 return false;
             }
-            if let Err(status) = self.actor.validate(&(*handler).pm) {
+            if let Err(status) = with_provider_process_manager(|pm| self.actor.validate(pm)) {
                 self.entered = true;
                 self.terminal = Some((status, 0));
                 self.terminal_inline = true;
             } else {
                 self.prior_file_signal = Some(
-                    (*handler)
-                        .file_completion
-                        .is_signaled(self.file.file_id())
+                    with_file_completion(|completion| completion.is_signaled(self.file.file_id()))
                         .expect("live hosted File read/query signal"),
                 );
-                (*handler)
-                    .file_completion
-                    .set_signaled(self.file.file_id(), false)
+                with_file_completion(|completion| completion.set_signaled(self.file.file_id(), false))
                     .expect("live hosted File read/query signal");
                 self.entered = true;
                 let result = match &self.operation {
@@ -872,25 +859,22 @@ impl Work {
                 ) {
                     CompletionStep::Done(bytes) if bytes == transfer => {}
                     CompletionStep::Retry => return false,
-                    _ if self.cancelled() => return self.finish_cancelled(handler),
+                    _ if self.cancelled() => return self.finish_cancelled(),
                     _ => return false,
                 }
             }
             self.terminal = Some((status, information));
         }
         if self.cancelled() {
-            return self.finish_cancelled(handler);
+            return self.finish_cancelled();
         }
         let (status, information) = self.terminal.expect("hosted File read/query terminal");
         if !nt_io_completion::file_io_status_publishes_completion(status, self.terminal_inline) {
             if let Some(previous) = self.prior_file_signal {
-                (*handler)
-                    .file_completion
-                    .set_signaled(self.file.file_id(), previous)
+                with_file_completion(|completion| completion.set_signaled(self.file.file_id(), previous))
                     .expect("restore File signal after inline error");
                 if previous {
-                    let mut objects = (*handler).dispatcher_objects(None);
-                    crate::service_sec_image::provider_wait_select_ready(&mut objects);
+                    select_ready_waits();
                 }
             }
             self.reply_entered = true;
@@ -961,12 +945,9 @@ impl Work {
             }
         }
         if matches!(self.source, PacketSource::Fsd { .. }) {
-            (*handler)
-                .file_completion
-                .set_signaled(self.file.file_id(), true)
+            with_file_completion(|completion| completion.set_signaled(self.file.file_id(), true))
                 .expect("terminal hosted File read/query signal");
-            let mut objects = (*handler).dispatcher_objects(None);
-            crate::service_sec_image::provider_wait_select_ready(&mut objects);
+            select_ready_waits();
         }
         self.reply_entered = true;
         let _ = runtime::wake_service(
@@ -980,7 +961,7 @@ impl Work {
     }
 }
 
-unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> bool {
+unsafe fn redrive_one(nested_ready_only: bool) -> bool {
     let _durable = crate::allocator::enter_durable();
     let count = (&*core::ptr::addr_of!(WORK)).len();
     if count == 0 {
@@ -1023,7 +1004,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
         work.terminal_prepared,
         work.uncertain,
     );
-    let done = work.advance(handler);
+    let done = work.advance();
     let progressed = done || before != (
         work.entered,
         work.pending_irp.map(|irp| irp.raw()),
@@ -1045,9 +1026,9 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     progressed
 }
 
-pub(crate) unsafe fn redrive(handler: *mut ExecNtHandler) {
+pub(crate) unsafe fn redrive() {
     let _ = redrive_capture();
-    let _ = redrive_one(handler, false);
+    let _ = redrive_one(false);
 }
 
 pub(super) unsafe fn nested_work_ready() -> bool {
@@ -1058,11 +1039,11 @@ pub(super) unsafe fn nested_work_ready() -> bool {
     })
 }
 
-pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
+pub(super) unsafe fn redrive_nested_ready() -> bool {
     if next_capture_deadline().is_some_and(|deadline| crate::monotonic_time_100ns() >= deadline)
         && redrive_capture()
     { return true; }
-    redrive_one(handler, true)
+    redrive_one(true)
 }
 
 /// The File packet is unpinned between the first service Reply and this second physical ACK.
