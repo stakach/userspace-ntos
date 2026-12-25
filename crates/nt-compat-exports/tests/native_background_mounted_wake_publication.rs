@@ -84,7 +84,7 @@ fn independent_fold_admission_has_its_own_current_mounted_wake() {
     fixture.push_str(FOLD_SUPPORT);
     fixture.push_str("\n}}\npub(crate) mod native_snapshot_io {\n");
     append_blocks(&mut fixture, SNAPSHOT, &["pub(crate) unsafe fn background_non_batch_io_queued("]);
-    fixture.push_str("\n}\n}\nmod service_sec_image {\nuse super::*;\n");
+    fixture.push_str("\n}\n}\nmod service_sec_image {\nuse super::*;\npub fn await_volume_flush() {}\n");
     append_declarations(&mut fixture, SERVICE, &["static MOUNTED_NATIVE_TIMER_REARM_DEMAND:"]);
     append_blocks(&mut fixture, SERVICE, &["pub(crate) fn request_mounted_native_timer_rearm(",
         "pub(crate) fn request_mounted_native_timer_rearm_after_service("]);

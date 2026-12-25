@@ -217,6 +217,7 @@ pub(super) unsafe fn checkpoint_dirty_native() -> Result<bool, u32> {
     let lease = snapshot_storage::acquire()?;
     let manifest = snapshot_storage::cached_wal_manifest(&lease).map_err(block)?;
     if !manifest.ordinary_checkpoint_ready() {
+        crate::service_sec_image::await_volume_flush();
         return Err(snapshot_storage::BUSY);
     }
     let capture_epoch = SNAPSHOT_PUBLICATION.begin_dirty_capture()
