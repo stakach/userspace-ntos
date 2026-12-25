@@ -131,7 +131,7 @@ fn ordinary_peer_create_can_publish_without_fs_context_but_endpoint_cannot() {
     let route = body.find("hosted_file_route(file_id)").expect("exact canonical File route");
     let mismatch = body.find("live_context != fs_context").expect("driver context mismatch fails closed");
     let ordinary = body
-        .find("major == major::IRP_MJ_CREATE && provider_context == 0")
+        .find("matches!(major, major::IRP_MJ_CREATE | major::IRP_MJ_CREATE_MAILSLOT)")
         .expect("ordinary CREATE branch");
     let bind = body[ordinary..]
         .find("bind_reserved_file_handle(file_id, reservation, desired_access)")

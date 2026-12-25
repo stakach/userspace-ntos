@@ -3,6 +3,7 @@ EXPORTS
     NtCreateFile
     NtOpenFile
     NtCreateNamedPipeFile
+    NtCreateMailslotFile
     NtReadFile
     NtWriteFile
     NtQueryInformationFile

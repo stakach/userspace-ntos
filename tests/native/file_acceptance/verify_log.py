@@ -166,7 +166,7 @@ REQUIRED = {
     ("keyed-a-wait", "status"): 0,
     ("keyed-worker-join", "status"): 0,
     ("keyed-worker-joined", "completed"): 1,
-    ("PASS", "cases"): 23,
+    ("PASS", "cases"): 24,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -220,6 +220,25 @@ for kind, (pipe_type, instances, first_read) in PIPES.items():
 REQUIRED[("pipe-byte-limit", "status")] = 0xC00000AB
 REQUIRED[("pipe-bad-read-mode", "status")] = 0xC000000D
 REQUIRED[("pipe-bad-read-mode", "handle-unchanged")] = 0xABABABABABABABAB
+
+REQUIRED.update({
+    ("mailslot-early-open", "status"): 0xC0000034,
+    ("mailslot-create", "status"): 0,
+    ("mailslot-empty-read", "status"): 0xC00000B5,
+    ("mailslot-query", "status"): 0,
+    ("mailslot-query", "maximum-message-size"): 0x40,
+    ("mailslot-client-open", "status"): 0,
+    ("mailslot-first-write", "status"): 0,
+    ("mailslot-second-write", "status"): 0,
+    ("mailslot-first-read", "status"): 0,
+    ("mailslot-first-read", "information"): 3,
+    ("mailslot-first-read", "content"): 1,
+    ("mailslot-second-read", "status"): 0,
+    ("mailslot-second-read", "information"): 2,
+    ("mailslot-second-read", "content"): 1,
+    ("mailslot-client-close", "status"): 0,
+    ("mailslot-server-close", "status"): 0,
+})
 
 REPEATED = {
     # Each handle's open or create, then its close.

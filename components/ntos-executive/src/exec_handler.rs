@@ -161,6 +161,8 @@ mod user_hive_image;
 #[path = "exec_file_capture.rs"]
 mod file_capture;
 
+#[path = "exec_mailslot.rs"]
+mod mailslot;
 #[path = "exec_file_create.rs"]
 mod file_create;
 
@@ -27470,6 +27472,7 @@ impl ExecNtHandler {
             target.as_ref().ok().map(|(device_id, _, _)| (*device_id, 0)), name16);
         self.create_registered_file_from_target(
             target,
+            nt_io_manager::CreateEndpoint::File,
             name16,
             object_attributes,
             desired_access,
@@ -27536,6 +27539,7 @@ impl ExecNtHandler {
             .expect("classified peer retains its exact resolved target");
         Some(self.create_registered_file_from_target(
             Ok((*device_id, None, Some(owned_name.as_slice()))),
+            nt_io_manager::CreateEndpoint::File,
             name16,
             object_attributes,
             desired_access,
@@ -27572,6 +27576,7 @@ impl ExecNtHandler {
         }
         Some(self.create_registered_file_from_target(
             Ok((device_id, Some(parent_file_id), None)),
+            nt_io_manager::CreateEndpoint::File,
             name16,
             object_attributes,
             desired_access,
@@ -27588,6 +27593,7 @@ impl ExecNtHandler {
     unsafe fn create_registered_file_from_target(
         &mut self,
         target: Result<(u64, Option<u64>, Option<&[u16]>), u32>,
+        endpoint: nt_io_manager::CreateEndpoint,
         name16: &[u16],
         object_attributes: u32,
         desired_access: u32,
@@ -27602,7 +27608,7 @@ impl ExecNtHandler {
         let dispatch = target.and_then(|(device_id, parent, owned_name)| {
             self.registered_create_file(
                 device_id,
-                nt_io_manager::CreateEndpoint::File,
+                endpoint,
                 owned_name.unwrap_or(name16),
                 parent,
                 object_attributes,
@@ -27620,7 +27626,7 @@ impl ExecNtHandler {
         let publication = match dispatch {
             Ok(dispatch) => self.finish_registered_create_dispatch(
                 dispatch,
-                major::IRP_MJ_CREATE,
+                endpoint.major(),
                 desired_access,
                 0,
             ),
@@ -27928,7 +27934,9 @@ impl ExecNtHandler {
             live_context
         };
         // Ordinary provider CREATE and the NPFS root have no endpoint-name metadata.
-        if major == major::IRP_MJ_CREATE && provider_context == 0 {
+        if provider_context == 0
+            && matches!(major, major::IRP_MJ_CREATE | major::IRP_MJ_CREATE_MAILSLOT)
+        {
             let handle = self.bind_reserved_file_handle(file_id, reservation, desired_access)?;
             return Ok(HostedCreatePublication {
                 status,
@@ -39840,6 +39848,9 @@ impl ExecNtHandler {
             // Other file namespaces remain unsupported rather than receiving a fake handle.
             NativeService::NtCreateFile => unsafe {
                 self.nt_create_file_service(args, ctx.previous_mode)
+            },
+            NativeService::NtCreateMailslotFile => unsafe {
+                self.nt_create_mailslot_file_service(args, ctx.previous_mode)
             },
             // NtCancelIoFile(FileHandle[R10], *IoStatusBlock[RDX]). Cancel all pending I/O issued by
             // the current thread for the target FILE_OBJECT. The cancelled IRPs complete through

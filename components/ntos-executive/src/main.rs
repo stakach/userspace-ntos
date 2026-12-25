@@ -26845,6 +26845,7 @@ fn build_nt_table() -> NativeServiceTable {
                 NativeService::NtCreateNamedPipeFile,
                 SSN_NT_CREATE_NAMED_PIPE_FILE as u32,
             ),
+            (NativeService::NtCreateMailslotFile, 44),
             (
                 NativeService::NtFsControlFile,
                 SSN_NT_FS_CONTROL_FILE as u32,

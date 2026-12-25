@@ -23,6 +23,8 @@ IMPORT NTSTATUS NtOpenFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BL
 IMPORT NTSTATUS NtCreateNamedPipeFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
                                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                       uint32_t, uint32_t, uint32_t, int64_t *);
+IMPORT NTSTATUS NtCreateMailslotFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
+                                     uint32_t, uint32_t, uint32_t, int64_t *);
 IMPORT NTSTATUS NtReadFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, uint32_t, int64_t *, uint32_t *);
 IMPORT NTSTATUS NtWriteFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, uint32_t, int64_t *, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, uint32_t, uint32_t);
@@ -631,6 +633,41 @@ static void named_pipe_cases(void)
     ++completed;
 }
 
+/* A server that never waits: an empty mailslot answers IO_TIMEOUT at once. */
+static void mailslot_case(void)
+{
+    uint16_t units[128];
+    UNICODE_STRING name = string("\\Device\\MailSlot\\ntos-acceptance", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &name);
+    int64_t no_wait = 0; HANDLE server = 0; IO_STATUS_BLOCK iosb = untouched();
+    status("mailslot-early-open", NtOpenFile(&server, 0x00120116, &oa, &iosb, 3,
+           SYNC_NONALERT), (NTSTATUS)0xc0000034u);
+    status("mailslot-create", NtCreateMailslotFile(&server, 0x80140000, &oa, &iosb,
+           SYNC_NONALERT, 0, 0x40, &no_wait), SUCCESS);
+
+    unsigned char bytes[8]; fill(bytes, sizeof(bytes), 0);
+    status("mailslot-empty-read", NtReadFile(server, 0, 0, 0, &iosb, bytes, 8, 0, 0),
+           (NTSTATUS)0xc00000b5u);
+    uint32_t local[6]; fill(local, sizeof(local), 0xab);
+    status("mailslot-query", NtQueryInformationFile(server, &iosb, local, sizeof(local), 26), SUCCESS);
+    eq("mailslot-query", "maximum-message-size", local[0], 0x40);
+
+    HANDLE client = 0;
+    status("mailslot-client-open", NtOpenFile(&client, 0x00120116, &oa, &iosb, 3,
+           SYNC_NONALERT), SUCCESS);
+    status("mailslot-first-write", NtWriteFile(client, 0, 0, 0, &iosb, (void *)payload, 3, 0, 0), SUCCESS);
+    status("mailslot-second-write", NtWriteFile(client, 0, 0, 0, &iosb, (void *)(payload + 3), 2, 0, 0), SUCCESS);
+    status("mailslot-first-read", NtReadFile(server, 0, 0, 0, &iosb, bytes, 8, 0, 0), SUCCESS);
+    eq("mailslot-first-read", "information", iosb.Information, 3);
+    eq("mailslot-first-read", "content", same(bytes, payload, 3), 1);
+    status("mailslot-second-read", NtReadFile(server, 0, 0, 0, &iosb, bytes, 8, 0, 0), SUCCESS);
+    eq("mailslot-second-read", "information", iosb.Information, 2);
+    eq("mailslot-second-read", "content", same(bytes, payload + 3, 2), 1);
+    status("mailslot-client-close", NtClose(client), SUCCESS);
+    status("mailslot-server-close", NtClose(server), SUCCESS);
+    ++completed;
+}
+
 /* SMSS launches this source-built image through BootExecute. Its SYSTEM process token owns
    SeCreateTokenPrivilege; enable it only for these real public ntdll calls. The inputs are the
    minimal valid primary Token shape that NtCreateToken captures, with no test-only syscall. */
@@ -830,7 +867,8 @@ void NtProcessStartup(void *peb)
     named_token_case();
     keyed_cross_object_case();
     named_pipe_cases();
-    eq("PASS", "cases", completed, 23);
+    mailslot_case();
+    eq("PASS", "cases", completed, 24);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);
