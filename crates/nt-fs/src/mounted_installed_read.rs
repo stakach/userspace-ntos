@@ -711,6 +711,40 @@ mod tests {
         assert_eq!(next.request.sector, 11);
     }
 
+    /// Each read proves its own chain, but the FAT sector itself comes from the disk once.
+    #[test]
+    fn files_that_share_a_fat_sector_fetch_it_once_through_the_metadata_cache() {
+        let geometry = FatPathGeometry { fat_start_sector: 1, data_start_sector: 10,
+            total_sectors: 1000, sectors_per_cluster: 1 };
+        let mut fat = [0; 512];
+        fat[8..12].copy_from_slice(&3u32.to_le_bytes()); // first file: clusters 2, 3
+        fat[16..20].copy_from_slice(&5u32.to_le_bytes()); // second file: clusters 4, 5
+        let mut cache = crate::InstalledMetadataSectorCache::<u64, 4>::new();
+        let mut reads = ReadCompletions::new();
+        let mut from_disk = Vec::new();
+        for (irp, first_cluster) in [(11, 2), (12, 4)] {
+            reads.capture_range(irp, 7, irp, geometry, first_cluster, 0, 1024, None).unwrap();
+            while let Some(claim) = reads.claim_next() {
+                let metadata = claim.installed_fat_metadata_sector();
+                let copied = metadata.and_then(|sector| cache.lookup(claim.mount, sector).copied());
+                let bytes = copied.unwrap_or_else(|| {
+                    from_disk.push(claim.request.sector);
+                    if claim.request.kind == FatRangeRequestKind::Fat { fat }
+                    else { [claim.request.sector as u8; 512] }
+                });
+                if let Some(sector) = metadata { cache.publish(claim.mount, sector, &bytes); }
+                reads.complete_sectors(claim, Ok(&bytes)).unwrap();
+            }
+            assert_eq!(reads.next_completion(), Some((irp, 0, 1024)));
+            let mut output = [0; 1024];
+            reads.copy(irp, 0, &mut output).unwrap();
+            let data = 8 + first_cluster as u8;
+            assert_eq!((&output[..512], &output[512..]), (&[data; 512][..], &[data + 1; 512][..]));
+            reads.ack(irp).unwrap();
+        }
+        assert_eq!(from_disk, [10, 1, 11, 12, 13]);
+    }
+
     #[test]
     fn later_window_extends_the_index_only_after_new_fat_evidence() {
         let geometry = FatPathGeometry { fat_start_sector: 1, data_start_sector: 10,
