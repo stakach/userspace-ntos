@@ -73,6 +73,15 @@ class DesktopGateTests(unittest.TestCase):
                 self.assertEqual(len(verdict.faults), 1)
                 self.assertTrue(verdict.faults[0].startswith(kind + ": "), verdict.faults)
 
+    def test_a_refused_paging_file_fails_the_boot(self):
+        # KVM 51826856144 passed twice without a paging file.
+        refused = (rb"[dbg] pid=12 tid=24 (base\system\smss\pagefile.c:536) SMSS:PFILE: "
+                   rb"NtCreatePagingFile(\??\C:\pagefile.sys, 0x7DC0A00, 0x7DC0A00) failed with C00000A3")
+        verdict = boot_verdict(BOOT + refused + b"\r\n" + SEALED, COMPLETE)
+        self.assertEqual(verdict.faults, [
+            r"paging file refused: NtCreatePagingFile(\??\C:\pagefile.sys, 0x7DC0A00, 0x7DC0A00) "
+            "failed with C00000A3"])
+
     def test_an_exited_process_that_is_never_released_fails_the_boot(self):
         # KVM 51823586657 boot 2 passed with an exited console's window still on the desktop.
         clock = b"[w32-clock] dispatches=1 t_ms=%d hpet=1 period_fs=10000000\r\n"
