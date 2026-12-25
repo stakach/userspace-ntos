@@ -232,6 +232,44 @@ pub extern "win64" fn s_rtl_upcase_unicode_char(unit: u16) -> u16 {
     nt_compat_exports::rtl::upcase_char(unit)
 }
 
+/// `WCHAR RtlDowncaseUnicodeChar(WCHAR)`.
+pub extern "win64" fn s_rtl_downcase_unicode_char(unit: u16) -> u16 {
+    downcase_utf16(unit)
+}
+
+/// `BOOLEAN RtlValidSid(PSID)`: revision 1 with at most fifteen sub-authorities.
+pub extern "win64" fn s_rtl_valid_sid(sid: *const u8) -> u8 {
+    const SID_REVISION: u8 = 1;
+    const SID_MAX_SUB_AUTHORITIES: u8 = 15;
+    if sid.is_null() {
+        return 0;
+    }
+    let (revision, count) = unsafe { (sid.read() & 0xf, sid.add(1).read()) };
+    u8::from(revision == SID_REVISION && count <= SID_MAX_SUB_AUTHORITIES)
+}
+
+/// `NTSTATUS RtlInitUnicodeStringEx(PUNICODE_STRING, PCWSTR)`: refuses a source too long to
+/// count, and then leaves the string alone.
+pub unsafe extern "win64" fn s_rtl_init_unicode_string_ex(string: u64, source: *const u16) -> i32 {
+    const STATUS_NAME_TOO_LONG: i32 = 0xC000_0106u32 as i32;
+    const MAX_UNITS: usize = 0x7ffe;
+    let mut units = 0usize;
+    if !source.is_null() {
+        while source.add(units).read_unaligned() != 0 {
+            units += 1;
+            if units > MAX_UNITS {
+                return STATUS_NAME_TOO_LONG;
+            }
+        }
+    }
+    let length = (units * 2) as u16;
+    let maximum = if source.is_null() { 0 } else { length + 2 };
+    core::ptr::write_unaligned((string + UNICODE_STRING_LENGTH) as *mut u16, length);
+    core::ptr::write_unaligned((string + UNICODE_STRING_LENGTH + 2) as *mut u16, maximum);
+    core::ptr::write_unaligned((string + UNICODE_STRING_BUFFER) as *mut u64, source as u64);
+    STATUS_SUCCESS
+}
+
 /// `VOID RtlTimeToTimeFields(PLARGE_INTEGER, PTIME_FIELDS)`.
 pub extern "win64" fn s_rtl_time_to_time_fields(time: *const i64, fields: *mut i16) {
     if time.is_null() || fields.is_null() {

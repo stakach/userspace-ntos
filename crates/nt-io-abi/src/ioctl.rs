@@ -92,7 +92,6 @@ pub const fn validate_access(
 ) -> Result<(), u32> {
     use crate::major::{IRP_MJ_DEVICE_CONTROL, IRP_MJ_FILE_SYSTEM_CONTROL};
     if !matches!(major, IRP_MJ_DEVICE_CONTROL | IRP_MJ_FILE_SYSTEM_CONTROL)
-        || required == 0
         || required & !(FILE_READ_ACCESS | FILE_WRITE_ACCESS) != 0
     {
         return Err(STATUS_INVALID_PARAMETER);
@@ -141,16 +140,13 @@ mod access_tests {
                 Err(STATUS_ACCESS_DENIED)
             );
             assert_eq!(validate_access(major, true, 0, FILE_WRITE_ACCESS), Ok(()));
+            assert_eq!(validate_access(major, false, 0, FILE_ANY_ACCESS), Ok(()));
         }
     }
 
     #[test]
     fn other_requests_and_unknown_access_are_invalid() {
-        for (major, required) in [
-            (IRP_MJ_READ, FILE_READ_ACCESS),
-            (IRP_MJ_DEVICE_CONTROL, 0),
-            (IRP_MJ_DEVICE_CONTROL, 4),
-        ] {
+        for (major, required) in [(IRP_MJ_READ, FILE_READ_ACCESS), (IRP_MJ_DEVICE_CONTROL, 4)] {
             assert_eq!(
                 validate_access(major, true, 0xff, required),
                 Err(STATUS_INVALID_PARAMETER)

@@ -843,6 +843,10 @@ pub(crate) mod hosted_driver_dynamic_type;
 pub(crate) mod hosted_driver_dynamic_object;
 #[path = "hosted_driver_dynamic_delete.rs"]
 pub(crate) mod hosted_driver_dynamic_delete;
+#[path = "hosted_driver_control_access.rs"]
+mod hosted_driver_control_access;
+#[path = "hosted_driver_process_image_name.rs"]
+pub(crate) mod hosted_driver_process_image_name;
 #[path = "hosted_driver_process_state.rs"]
 mod hosted_driver_process_state;
 #[path = "hosted_driver_ps_handle_reference.rs"]
@@ -1131,6 +1135,7 @@ use crate::ntoskrnl_shared::{
     s_ex_query_depth_slist, s_exp_interlocked_flush_slist, s_exp_interlocked_pop_entry_slist, s_exp_interlocked_push_entry_slist,
     s_initialize_slist_head,
     s_memcmp, s_memcpy, s_memmove, s_memset, s_rtl_compare_memory, s_rtl_integer_to_unicode_string,
+    s_rtl_downcase_unicode_char, s_rtl_init_unicode_string_ex, s_rtl_valid_sid,
     s_rtl_unicode_string_to_integer, s_rtl_upcase_unicode_char, s_stricmp, s_wcschr, s_wcsicmp,
     s_wcslen, s_wcsnicmp,
 };
@@ -1842,6 +1847,7 @@ pub const FSD_SERVICE_CREATE_DRIVER_LABEL: u64 = 0x7C1;
 pub const FSD_SERVICE_KE_SET_PRIORITY_THREAD_LABEL: u64 = 0x7C2;
 pub const FSD_SERVICE_KE_STACK_ATTACH_LABEL: u64 = 0x7C3;
 pub const FSD_SERVICE_PS_IDENTITY_LABEL: u64 = hosted_driver_process_identity::LABEL;
+pub const FSD_SERVICE_PS_IMAGE_NAME_LABEL: u64 = hosted_driver_process_image_name::LABEL;
 pub const FSD_SERVICE_DIRECTORY_OBJECT_LABEL: u64 = hosted_driver_directory_object::LABEL;
 pub const FSD_SERVICE_CREATE_EVENT_LABEL: u64 = hosted_driver_create_event::LABEL;
 pub const FSD_SERVICE_EVENT_REFERENCE_LABEL: u64 = hosted_driver_event_reference::LABEL;
@@ -40263,6 +40269,28 @@ fn register_fsd_trampolines() -> bool {
     reg.bind(
         "RtlCompareString",
         s_rtl_compare_string as *const () as usize as u64,
+    );
+    reg.bind(
+        "RtlDowncaseUnicodeChar",
+        s_rtl_downcase_unicode_char as *const () as usize as u64,
+    );
+    reg.bind(
+        "RtlInitUnicodeStringEx",
+        s_rtl_init_unicode_string_ex as *const () as usize as u64,
+    );
+    reg.bind(
+        "RtlValidSid",
+        s_rtl_valid_sid as *const () as usize as u64,
+    );
+    reg.bind(
+        "IoValidateDeviceIoControlAccess",
+        hosted_driver_control_access::io_validate_device_io_control_access as *const () as usize
+            as u64,
+    );
+    reg.bind(
+        "SeLocateProcessImageName",
+        hosted_driver_process_image_name::se_locate_process_image_name as *const () as usize
+            as u64,
     );
     reg.bind(
         "RtlUpcaseUnicodeChar",
@@ -83334,6 +83362,23 @@ pub(crate) unsafe fn dispatch_hosted_file_irp_result_exact(
     out: &mut [u8],
     initial_information: u64,
 ) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
+    dispatch_hosted_file_control_result_exact(
+        file_id, major, fsctl, caller, in_data, out, initial_information, StackFlags::empty(),
+    )
+}
+
+/// The same for a device or file-system control, whose `stack_flags` say what the sender's
+/// handle allows.
+pub(crate) unsafe fn dispatch_hosted_file_control_result_exact(
+    file_id: u64,
+    major: u64,
+    fsctl: u64,
+    caller: nt_process::native_handle::NativeHandleCaller,
+    in_data: &[u8],
+    out: &mut [u8],
+    initial_information: u64,
+    stack_flags: StackFlags,
+) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
     let canonical_file_id = FileId(file_id);
     let device_id = io_manager_mut()
         .file(canonical_file_id)
@@ -83357,7 +83402,7 @@ pub(crate) unsafe fn dispatch_hosted_file_irp_result_exact(
         None,
         None,
         None,
-        StackFlags::empty(),
+        stack_flags,
         initial_information,
     )
 }
