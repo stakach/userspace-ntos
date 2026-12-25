@@ -1,6 +1,6 @@
 //! The security-descriptor calls of a driver in its own domain: `SeAssignSecurity`,
-//! `SeAccessCheck`, `SeQuerySecurityDescriptorInfo`, `SeSetSecurityDescriptorInfo` and the
-//! `Ob…SecurityDescriptor` cache.
+//! `SeAccessCheck`, `SeOpenObjectAuditAlarm`, `SeQuerySecurityDescriptorInfo`,
+//! `SeSetSecurityDescriptorInfo` and the `Ob…SecurityDescriptor` cache.
 //!
 //! Descriptors are data, so the driver's half captures, copies and edits them itself. Decisions
 //! that need a token go to root, which resolves the subject from its own retained CREATE or token
@@ -204,6 +204,65 @@ pub(super) extern "win64" fn se_access_check(
         }
         u8::from(status >= 0)
     }
+}
+
+/// `VOID SeOpenObjectAuditAlarm(PUNICODE_STRING ObjectTypeName, PVOID Object, PUNICODE_STRING
+/// AbsoluteObjectName, PSECURITY_DESCRIPTOR, PACCESS_STATE, BOOLEAN ObjectCreated, BOOLEAN
+/// AccessGranted, KPROCESSOR_MODE, PBOOLEAN GenerateOnClose)`.
+pub(super) extern "win64" fn se_open_object_audit_alarm(
+    _object_type_name: u64,
+    _object: u64,
+    absolute_object_name: u64,
+    security_descriptor: u64,
+    access_state: u64,
+    _object_created: u8,
+    access_granted: u8,
+    access_mode: u8,
+    generate_on_close: u64,
+) {
+    unsafe {
+        let audited = access_mode != 0
+            && access_state != 0
+            && matches!(capture(security_descriptor), Ok(Some(object)) if {
+                nt_security::has_sacl(&object)
+                    && audit_open(&object, absolute_object_name, access_state, access_granted != 0)
+            });
+        if generate_on_close != 0 {
+            write_unaligned(generate_on_close as *mut u8, u8::from(audited));
+        }
+    }
+}
+
+/// Whether root audited this open. The call has no way to report a failure.
+unsafe fn audit_open(object: &[u8], name: u64, access_state: u64, granted: bool) -> bool {
+    let state = read_unaligned(access_state as *const AccessState);
+    let name = if name == 0 {
+        &[][..]
+    } else {
+        let name = read_unaligned(name as *const nt_kernel_abi::UnicodeString);
+        if name.length == 0 || name.buffer.is_null() {
+            &[]
+        } else {
+            core::slice::from_raw_parts(name.buffer.0 as *const u8, usize::from(name.length))
+        }
+    };
+    let answer = ask(
+        access_state + core::mem::offset_of!(AccessState, subject_security_context) as u64,
+        &DriverSecurityRequest {
+            operation: DriverSecurityOperation::AuditOpen { granted },
+            mode: ProcessorMode::UserMode,
+            desired_access: if granted {
+                state.previously_granted_access
+            } else {
+                state.original_desired_access
+            },
+            previously_granted: 0,
+            mapping: FILE_GENERIC_MAPPING,
+            object: Some(object),
+            creator: (!name.is_empty()).then_some(name),
+        },
+    );
+    matches!(answer, Ok(answer) if answer.status >= 0 && answer.granted != 0)
 }
 
 /// `NTSTATUS SeAppendPrivileges(PACCESS_STATE, PPRIVILEGE_SET)`: record what an access check used.
@@ -421,6 +480,7 @@ fn trace_refusal(provider: DriverInstance, request: &DriverSecurityRequest<'_>, 
     print_str(match request.operation {
         DriverSecurityOperation::AccessCheck => b"[driver-access-denied] driver=".as_slice(),
         DriverSecurityOperation::Assign { .. } => b"[driver-assign-refused] driver=".as_slice(),
+        DriverSecurityOperation::AuditOpen { .. } => b"[driver-audit-refused] driver=".as_slice(),
     });
     print_u64(provider.driver_id);
     print_str(b" desired=0x");
@@ -428,6 +488,21 @@ fn trace_refusal(provider: DriverInstance, request: &DriverSecurityRequest<'_>, 
     print_str(b" status=0x");
     print_hex(status as u32);
     print_str(b"\n");
+}
+
+/// Due audits go to the kernel log, like those of `NtOpenObjectAuditAlarm`.
+fn log_open_audit(provider: DriverInstance, request: &DriverSecurityRequest<'_>, granted: bool) {
+    print_str(b"[security-audit] driver-open");
+    print_str(if granted { b" success driver=" } else { b" failure driver=" });
+    print_u64(provider.driver_id);
+    print_str(b" access=");
+    print_hex(request.desired_access);
+    print_str(b" object=\"");
+    for unit in request.creator.unwrap_or(&[]).chunks_exact(2) {
+        let printable = unit[1] == 0 && (b' '..=b'~').contains(&unit[0]);
+        print_str(&[if printable { unit[0] } else { b'?' }]);
+    }
+    print_str(b"\"\n");
 }
 
 unsafe fn decide(
@@ -470,6 +545,20 @@ unsafe fn decide(
                     return Err(result.status);
                 }
                 Ok((result.granted_access, used_privilege_set(&result)?.unwrap_or_default()))
+            }
+            DriverSecurityOperation::AuditOpen { granted } => {
+                let object = request.object.ok_or(nt_process::STATUS_INVALID_PARAMETER)?;
+                let descriptor = nt_security::security_descriptor_bytes_for_access(object)?;
+                let (client, _) = subject.effective_token();
+                let due = crate::native_srm_command_work::audit_policy()
+                    .audits(client, nt_security::AuditCategory::ObjectAccess, granted)
+                    && nt_security::sacl_audits_access(
+                        &descriptor, client, request.desired_access, granted,
+                    );
+                if due {
+                    log_open_audit(provider, request, granted);
+                }
+                Ok((u32::from(due), Vec::new()))
             }
             DriverSecurityOperation::Assign { is_container } => {
                 let mut audit = nt_security::SecurityAssignmentAudit::default();

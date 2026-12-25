@@ -13,6 +13,7 @@ fn every_descriptor_call_is_bound_to_its_implementation() {
         ("SeAccessCheck", "se_access_check"),
         ("SeAppendPrivileges", "se_append_privileges"),
         ("SeFreePrivileges", "se_free_privileges"),
+        ("SeOpenObjectAuditAlarm", "se_open_object_audit_alarm"),
         ("SeQuerySecurityDescriptorInfo", "se_query_security_descriptor_info"),
         ("SeSetSecurityDescriptorInfo", "se_set_security_descriptor_info"),
         ("ObLogSecurityDescriptor", "ob_log_security_descriptor"),

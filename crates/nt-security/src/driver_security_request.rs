@@ -1,5 +1,5 @@
-//! What a driver in its own domain asks the executive to decide: `SeAccessCheck` and
-//! `SeAssignSecurity`.
+//! What a driver in its own domain asks the executive to decide: `SeAccessCheck`,
+//! `SeAssignSecurity` and `SeOpenObjectAuditAlarm`.
 //!
 //! The driver sends its arguments and the descriptors' bytes. The subject is not part of the
 //! message: the executive resolves the retained subject itself, so nothing here is authority.
@@ -18,6 +18,8 @@ const HEADER_WORDS: usize = 10;
 pub enum DriverSecurityOperation {
     AccessCheck,
     Assign { is_container: bool },
+    /// Audit an open that was granted or refused `desired_access`.
+    AuditOpen { granted: bool },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -29,7 +31,8 @@ pub struct DriverSecurityRequest<'a> {
     pub mapping: GenericMapping,
     /// The object's descriptor for a check, the parent's for an assignment.
     pub object: Option<&'a [u8]>,
-    /// The creator's descriptor for an assignment; a check has none.
+    /// The creator's descriptor for an assignment, the object's UTF-16 name for an audit; a check
+    /// has none.
     pub creator: Option<&'a [u8]>,
 }
 
@@ -47,6 +50,10 @@ impl<'a> DriverSecurityRequest<'a> {
             DriverSecurityOperation::AccessCheck => 1,
             DriverSecurityOperation::Assign { is_container: false } => 2,
             DriverSecurityOperation::Assign { is_container: true } => 3,
+            // Only an object with a descriptor can ask for an audit.
+            DriverSecurityOperation::AuditOpen { .. } if self.object.is_none() => return None,
+            DriverSecurityOperation::AuditOpen { granted: false } => 4,
+            DriverSecurityOperation::AuditOpen { granted: true } => 5,
         };
         Some([
             operation,
@@ -93,6 +100,9 @@ impl<'a> DriverSecurityRequest<'a> {
             1 if creator.is_empty() => DriverSecurityOperation::AccessCheck,
             2 => DriverSecurityOperation::Assign { is_container: false },
             3 => DriverSecurityOperation::Assign { is_container: true },
+            4 | 5 if !object.is_empty() => {
+                DriverSecurityOperation::AuditOpen { granted: word(0) == 5 }
+            }
             _ => return None,
         };
         Some(Self {

@@ -27,6 +27,20 @@ fn a_sacl_audits_the_accesses_its_entries_name() {
 }
 
 #[test]
+fn only_a_descriptor_with_a_sacl_can_audit() {
+    // Self-relative descriptors: an empty SACL, then an empty DACL.
+    let mut descriptor = [0u8; 28];
+    (descriptor[0], descriptor[3], descriptor[20], descriptor[22]) = (1, 0x80, 2, 8);
+    (descriptor[2], descriptor[12]) = (0x10, 20);
+    assert!(crate::security_descriptor_bytes_for_access(&descriptor).unwrap().sacl.is_some());
+    assert!(has_sacl(&descriptor));
+    (descriptor[2], descriptor[12], descriptor[16]) = (0x04, 0, 20);
+    assert!(crate::security_descriptor_bytes_for_access(&descriptor).unwrap().sacl.is_none());
+    assert!(!has_sacl(&descriptor));
+    assert!(!has_sacl(&[]));
+}
+
+#[test]
 fn an_entry_for_others_or_for_children_audits_nothing() {
     let token = AccessToken::system();
     let mut inherited = audit(Sid::everyone(), READ, true, true);

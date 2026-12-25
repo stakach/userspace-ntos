@@ -19656,24 +19656,6 @@ extern "win64" fn s_se_query_authentication_id_token(token: u64, logon_id: u64) 
     status as u32 as i32
 }
 
-extern "win64" fn s_se_open_object_audit_alarm(
-    _object_type_name: u64,
-    _object: u64,
-    _absolute_object_name: u64,
-    _security_descriptor: u64,
-    _access_state: u64,
-    _object_created: u8,
-    _access_granted: u8,
-    _access_mode: u8,
-    generate_on_close: u64,
-) {
-    unsafe {
-        if generate_on_close != 0 {
-            write_unaligned(generate_on_close as *mut u8, 0);
-        }
-    }
-}
-
 unsafe fn consumer_file_object_in_local_pool(object: u64) -> bool {
     component_pool_allocation_capacity(object)
         .is_some_and(|capacity| capacity >= WDM_X64_FILE_OBJECT_SIZE as u64)
@@ -40660,7 +40642,7 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "SeOpenObjectAuditAlarm",
-        s_se_open_object_audit_alarm as *const () as usize as u64,
+        hosted_driver_object_security::se_open_object_audit_alarm as *const () as usize as u64,
     );
     reg.bind(
         "SeAppendPrivileges",

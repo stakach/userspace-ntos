@@ -26,6 +26,18 @@ fn a_request_survives_the_page_with_every_field() {
             Some(&[8u8; 5][..]),
         ),
         (
+            DriverSecurityOperation::AuditOpen { granted: true },
+            ProcessorMode::UserMode,
+            Some(&[9u8; 7][..]),
+            Some(&[b'p', 0][..]),
+        ),
+        (
+            DriverSecurityOperation::AuditOpen { granted: false },
+            ProcessorMode::UserMode,
+            Some(&[9u8; 7][..]),
+            None,
+        ),
+        (
             DriverSecurityOperation::Assign { is_container: false },
             ProcessorMode::KernelMode,
             None,
@@ -52,13 +64,16 @@ fn a_malformed_or_oversized_request_is_refused() {
     assert!(check(Some(&[])).encode(&mut page).is_none());
     let creator_on_check = DriverSecurityRequest { creator: Some(&[1]), ..check(None) };
     assert!(creator_on_check.encode(&mut page).is_none());
+    let audit = DriverSecurityOperation::AuditOpen { granted: true };
+    let audit_of_nothing = DriverSecurityRequest { operation: audit, ..check(None) };
+    assert!(audit_of_nothing.encode(&mut page).is_none());
 
     let length = check(Some(&[7; 4])).encode(&mut page).unwrap();
     assert!(DriverSecurityRequest::decode(&page[..length]).is_some());
     assert!(DriverSecurityRequest::decode(&page[..length - 1]).is_none());
     assert!(DriverSecurityRequest::decode(&page[..length + 1]).is_none());
     assert!(DriverSecurityRequest::decode(&page[..12]).is_none());
-    for (offset, value) in [(0, 0u8), (0, 4), (4, 2), (35, 0xff)] {
+    for (offset, value) in [(0, 0u8), (0, 6), (4, 2), (35, 0xff)] {
         let mut broken = page;
         broken[offset] = value;
         assert!(DriverSecurityRequest::decode(&broken[..length]).is_none(), "{offset}");

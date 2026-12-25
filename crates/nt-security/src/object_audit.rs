@@ -49,6 +49,12 @@ impl SystemAuditPolicy {
     }
 }
 
+/// Whether a self-relative descriptor carries a SACL, without which no access is ever audited.
+pub fn has_sacl(descriptor: &[u8]) -> bool {
+    const SE_SACL_PRESENT: u8 = 0x10;
+    descriptor.get(2).is_some_and(|control| control & SE_SACL_PRESENT != 0)
+}
+
 /// Whether the object's SACL asks for an audit of this access: `access` is what was granted, or
 /// what was asked for when the access failed.
 pub fn sacl_audits_access(
