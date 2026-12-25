@@ -15556,7 +15556,7 @@ unsafe fn pending_driver_start_transfer(
     transfer: PendingDriverStartTransfer,
 ) -> StartPublishedOwner {
     match transfer {
-        PendingDriverStartTransfer::ExistingSlot { slot } => return StartPublishedOwner::Slot(slot),
+        PendingDriverStartTransfer::ExistingSlot { slot } => return StartPublishedOwner::in_slot(nt_handler, slot),
         PendingDriverStartTransfer::Loading {
             slot, operation, spec, reservation, request, reply,
         } => {
@@ -15571,7 +15571,7 @@ unsafe fn pending_driver_start_transfer(
             nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Loading {
                 operation, spec, reservation, request, reply,
             });
-            return StartPublishedOwner::Slot(slot);
+            return StartPublishedOwner::in_slot(nt_handler, slot);
         }
         PendingDriverStartTransfer::Terminal { slot, status, request, reply } => {
             let Some(buffer) = nt_handler.pending_start_driver_loads.get_mut(slot)
@@ -15583,7 +15583,7 @@ unsafe fn pending_driver_start_transfer(
             nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::Terminal {
                 status, request, reply,
             });
-            return StartPublishedOwner::Slot(slot);
+            return StartPublishedOwner::in_slot(nt_handler, slot);
         }
         PendingDriverStartTransfer::CancelTerminal {
             slot, reservation, batch, status, request, reply,
@@ -15599,7 +15599,7 @@ unsafe fn pending_driver_start_transfer(
             nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::CancelTerminal {
                 reservation, batch, status, request, reply,
             });
-            return StartPublishedOwner::Slot(slot);
+            return StartPublishedOwner::in_slot(nt_handler, slot);
         }
         PendingDriverStartTransfer::EvidenceMissing {
             slot, reservation, batch, status, request, reply,
@@ -15615,46 +15615,58 @@ unsafe fn pending_driver_start_transfer(
             nt_handler.pending_start_driver_loads[slot] = StartDriverLoadSlot::from_buffer(buffer, PendingStartDriverLoad::EvidenceMissing {
                 reservation, batch, status, request, reply,
             });
-            return StartPublishedOwner::Slot(slot);
+            return StartPublishedOwner::in_slot(nt_handler, slot);
         }
     }
 }
 
 #[derive(Clone, Copy)]
 enum StartPublishedOwner {
-    Slot(usize),
+    /// The load slot that took the row, and the caller's Reply. A redrive before admission can
+    /// move or settle the row; the Reply still says whether the root may receive.
+    Slot { index: usize, reply: nt_component_suspension::RootReplyIdentity },
     /// Exact owner remains in the handler's unpublished transfer; no receive is authorized.
     Retained,
 }
 
 impl StartPublishedOwner {
-    unsafe fn reply_mut(self, handler: &mut ExecNtHandler) -> Option<&mut PendingStartSyscallReply> {
-        match self {
-            Self::Slot(index) => {
-                let slot = handler.pending_start_driver_loads.get_mut(index)?;
-                match slot {
-                    StartDriverLoadSlot::Pending(owner) => match owner.as_mut() {
-                        PendingStartDriverLoad::Loading { reply, .. }
-                        | PendingStartDriverLoad::BatchDriving { reply, .. }
-                        | PendingStartDriverLoad::Terminal { reply, .. }
-                        | PendingStartDriverLoad::BarrierTerminal { reply, .. }
-                        | PendingStartDriverLoad::CancelTerminal { reply, .. }
-                        | PendingStartDriverLoad::EvidenceMissing { reply, .. }
-                        | PendingStartDriverLoad::InvalidLoadOutcome { reply, .. } => Some(reply),
-                        PendingStartDriverLoad::Unpublished(pending) => match &mut pending.as_mut()?.owner {
-                            PendingDriverStartOwner::User { reply, .. } => reply.as_mut(),
-                            _ => None,
-                        },
-                    },
+    unsafe fn in_slot(handler: &mut ExecNtHandler, index: usize) -> Self {
+        match Self::reply_mut(handler, index) {
+            Some(reply) => Self::Slot { index, reply: reply.reply_identity },
+            None => Self::Retained,
+        }
+    }
+
+    unsafe fn reply_mut(
+        handler: &mut ExecNtHandler,
+        index: usize,
+    ) -> Option<&mut PendingStartSyscallReply> {
+        let slot = handler.pending_start_driver_loads.get_mut(index)?;
+        match slot {
+            StartDriverLoadSlot::Pending(owner) => match owner.as_mut() {
+                PendingStartDriverLoad::Loading { reply, .. }
+                | PendingStartDriverLoad::BatchDriving { reply, .. }
+                | PendingStartDriverLoad::Terminal { reply, .. }
+                | PendingStartDriverLoad::BarrierTerminal { reply, .. }
+                | PendingStartDriverLoad::CancelTerminal { reply, .. }
+                | PendingStartDriverLoad::EvidenceMissing { reply, .. }
+                | PendingStartDriverLoad::InvalidLoadOutcome { reply, .. } => Some(reply),
+                PendingStartDriverLoad::Unpublished(pending) => match &mut pending.as_mut()?.owner {
+                    PendingDriverStartOwner::User { reply, .. } => reply.as_mut(),
                     _ => None,
-                }
-            }
-            Self::Retained => None,
+                },
+            },
+            _ => None,
         }
     }
 
     unsafe fn admit_receive(self, handler: &mut ExecNtHandler) -> bool {
-        self.reply_mut(handler).is_some_and(|reply| reply.publish_selector())
+        let Self::Slot { index, reply: caller } = self else { return false };
+        match Self::reply_mut(handler, index) {
+            Some(reply) if reply.reply_identity == caller => reply.publish_selector(),
+            // The row left its slot after its own redrive. Only the root's present Reply counts.
+            _ => root_reply_park::current_receive_authority(caller).is_some(),
+        }
     }
 }
 
