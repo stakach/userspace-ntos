@@ -152,6 +152,8 @@ unsafe fn advance_recheck() -> Result<(), u32> {
             return Err(status);
         }
     };
+    let Some(Work::Rechecking { capture_epoch, .. }) = slot.as_mut() else { unreachable!() };
+    capture_epoch.captured(image.proof().change_mark());
     let bytes = image.as_slice().len();
     // The two headers were just rechecked unchanged under this exclusive reserve against a
     // pair whose payloads were CRC-verified this boot, so no payload sector is reread. The

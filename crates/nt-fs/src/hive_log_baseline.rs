@@ -1,142 +1,181 @@
-//! Live authority for reusing an exact non-SYSTEM hive log baseline.
+//! Whether a non-SYSTEM hive log can take its next WAL record without a new volume image.
+//!
+//! A replay starts from a published image and appends each record to the log at an exact length.
+//! It therefore needs the image to hold the log, and the hive file it belongs to, as they were
+//! when the record was written. It does not matter what else on the volume has changed.
 
-use crate::SnapshotPublicationState;
+use crate::{FileSystem, VolumeChangeMark};
 
+/// What is known of a log since its last acknowledged record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HiveLogBaselineAuthority {
     Unpublished,
+    /// The record is in the live WAL.
     AnchoredSuffix,
-    FoldedSnapshot { epoch: u64 },
+    /// The record is in a published image, which holds the volume as of this mark.
+    FoldedSnapshot { image: VolumeChangeMark },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HiveLogBaselineMismatch;
 
+/// The log file that the last acknowledged record left behind.
+#[derive(Clone, Copy)]
+pub struct AcknowledgedHiveLog<'a> {
+    pub path: &'a str,
+    pub file_id: u64,
+    pub length: u64,
+}
+
+impl AcknowledgedHiveLog<'_> {
+    fn is_current(&self, fs: &FileSystem) -> bool {
+        fs.existing_file_id(self.path) == Some(self.file_id)
+            && fs.file_len(self.path) == Some(self.length)
+    }
+}
+
 impl HiveLogBaselineAuthority {
-    pub fn after_durable_fold(self, epoch: u64, prior_clean_epoch: Option<u64>,
-        exact_file_and_length: bool) -> Self {
+    /// The WAL was folded into the image that holds the volume as of `image`.
+    pub fn after_durable_fold(
+        self, fs: &FileSystem, log: AcknowledgedHiveLog<'_>, image: VolumeChangeMark,
+    ) -> Self {
         match self {
-            Self::AnchoredSuffix if exact_file_and_length => Self::FoldedSnapshot { epoch },
-            Self::FoldedSnapshot { epoch: old } if exact_file_and_length
-                && prior_clean_epoch == Some(old) => Self::FoldedSnapshot { epoch },
+            Self::AnchoredSuffix
+                if log.is_current(fs) && fs.hive_log_unchanged_since(log.path, image) =>
+                Self::FoldedSnapshot { image },
+            // Later images hold the same log for as long as it is unchanged since the first.
+            Self::FoldedSnapshot { .. } => self,
             _ => Self::Unpublished,
         }
     }
 
-    pub fn needs_checkpoint(
-        self,
-        exact_file_id: bool,
-        observed_len: Option<u64>,
-        expected_len: u64,
-        publication: &SnapshotPublicationState,
+    /// Whether the next record can follow the last acknowledged one as it stands.
+    pub fn continues(
+        self, fs: &FileSystem, log: AcknowledgedHiveLog<'_>,
     ) -> Result<bool, HiveLogBaselineMismatch> {
         match self {
-            Self::Unpublished => Ok(true),
+            Self::Unpublished => Ok(false),
             Self::AnchoredSuffix => {
-                if !exact_file_id || observed_len.is_none_or(|len| len < expected_len) {
-                    Err(HiveLogBaselineMismatch)
-                } else {
-                    Ok(observed_len != Some(expected_len))
+                if fs.existing_file_id(log.path) != Some(log.file_id)
+                    || fs.file_len(log.path).is_none_or(|length| length < log.length)
+                {
+                    return Err(HiveLogBaselineMismatch);
                 }
+                Ok(log.is_current(fs))
             }
-            Self::FoldedSnapshot { epoch } => {
-                // The fold made this exact sidecar part of the paired snapshot. A later
-                // generic mutation or another capture removes that evidence, even if the
-                // sidecar still happens to have the same length.
-                Ok(!exact_file_id || observed_len != Some(expected_len)
-                    || publication.is_dirty() || publication.epochs() != (epoch, epoch))
-            }
+            Self::FoldedSnapshot { image } =>
+                Ok(log.is_current(fs) && fs.hive_log_unchanged_since(log.path, image)),
         }
+    }
+}
+
+impl FileSystem {
+    /// Whether the log exists, and an image of the volume as of `image` holds it and its hive
+    /// file as they are now. The hive file may be missing in both.
+    pub fn hive_log_unchanged_since(&self, log_path: &str, image: VolumeChangeMark) -> bool {
+        log_path.strip_suffix(".LOG").is_some_and(|hive| {
+            self.existing_file_id(log_path).is_some()
+                && self.path_unchanged_since(log_path, image)
+                && self.path_unchanged_since(hive, image)
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{MemFs, SnapshotPublicationState};
 
-    #[test]
-    fn folded_named_log_reuses_exact_clean_published_epoch_for_next_record() {
-        let publication = SnapshotPublicationState::new();
-        let a = HiveLogBaselineAuthority::AnchoredSuffix;
-        let capture = publication.begin_fold_capture().unwrap();
-        let epoch = capture.epoch();
-        let prior = capture.prior_clean_published_epoch();
-        capture.publish().unwrap();
-        let b = a.after_durable_fold(epoch, prior, true);
-        assert_eq!(b.needs_checkpoint(true, Some(18), 18, &publication), Ok(false),
-            "record N+1 can append against durable fold B without another checkpoint");
+    const HIVE: &str = r"\??\C:\Config\SOFTWARE";
+    const LOG: &str = r"\??\C:\Config\SOFTWARE.LOG";
+    const OTHER: &str = r"\??\C:\Config\other.txt";
+
+    fn fixture() -> (FileSystem, AcknowledgedHiveLog<'static>) {
+        let mut fs = FileSystem::new(MemFs::new());
+        assert!(fs.provision_file(HIVE, b"hive") && fs.provision_file(LOG, b"record"));
+        assert!(fs.provision_file(OTHER, b"other"));
+        let file_id = fs.existing_file_id(LOG).unwrap();
+        (fs, AcknowledgedHiveLog { path: LOG, file_id, length: 6 })
+    }
+
+    fn folded(fs: &FileSystem, log: AcknowledgedHiveLog<'_>) -> HiveLogBaselineAuthority {
+        HiveLogBaselineAuthority::AnchoredSuffix.after_durable_fold(fs, log, fs.change_mark())
     }
 
     #[test]
-    fn dirty_or_crossed_fold_epoch_refuses_reuse() {
-        let publication = SnapshotPublicationState::new();
-        let capture = publication.begin_fold_capture().unwrap();
-        let epoch = capture.epoch();
-        capture.publish().unwrap();
-        let baseline = HiveLogBaselineAuthority::AnchoredSuffix.after_durable_fold(epoch, Some(0), true);
-        publication.mark_dirty();
-        assert_eq!(baseline.needs_checkpoint(true, Some(18), 18, &publication), Ok(true));
-        let next = publication.begin_dirty_capture().unwrap().unwrap();
-        next.publish().unwrap();
-        assert_eq!(baseline.needs_checkpoint(true, Some(18), 18, &publication), Ok(true));
+    fn a_folded_log_continues_although_other_files_change() {
+        let (mut fs, log) = fixture();
+        let baseline = folded(&fs, log);
+        assert_eq!(baseline.continues(&fs, log), Ok(true));
+        fs.append_file_by_path(OTHER, b"later");
+        assert_eq!(baseline.continues(&fs, log), Ok(true));
+        let next = baseline.after_durable_fold(&fs, log, fs.change_mark());
+        assert_eq!(next.continues(&fs, log), Ok(true));
     }
 
     #[test]
-    fn wrong_identity_same_length_or_edited_length_rebaseline() {
-        let publication = SnapshotPublicationState::new();
-        let capture = publication.begin_fold_capture().unwrap();
-        let epoch = capture.epoch();
-        capture.publish().unwrap();
-        let baseline = HiveLogBaselineAuthority::AnchoredSuffix.after_durable_fold(epoch, Some(0), true);
-        assert_eq!(baseline.needs_checkpoint(false, Some(18), 18, &publication), Ok(true));
-        assert_eq!(baseline.needs_checkpoint(true, Some(19), 18, &publication), Ok(true));
-        assert_eq!(baseline.needs_checkpoint(true, Some(17), 18, &publication), Ok(true));
+    fn a_changed_log_or_hive_file_ends_a_folded_baseline() {
+        for path in [LOG, HIVE] {
+            let (mut fs, log) = fixture();
+            let baseline = folded(&fs, log);
+            fs.append_file_by_path(path, b"later");
+            assert_eq!(baseline.continues(&fs, log), Ok(false), "{path}");
+            // A later image holds the new bytes, but the old record is not known to end them.
+            let next = baseline.after_durable_fold(&fs, log, fs.change_mark());
+            assert_eq!(next.continues(&fs, log), Ok(false), "{path}");
+        }
     }
 
     #[test]
-    fn old_wal_suffix_keeps_identity_fail_closed() {
-        let publication = SnapshotPublicationState::new();
-        let baseline = HiveLogBaselineAuthority::AnchoredSuffix;
-        assert_eq!(baseline.needs_checkpoint(false, Some(18), 18, &publication),
-            Err(HiveLogBaselineMismatch));
-        assert_eq!(baseline.needs_checkpoint(true, Some(17), 18, &publication),
-            Err(HiveLogBaselineMismatch));
-    }
-
-    #[test]
-    fn consecutive_clean_folds_advance_the_same_log_baseline_without_checkpoint() {
-        let publication = SnapshotPublicationState::new();
-        let first = publication.begin_fold_capture().unwrap();
-        let epoch_a = first.epoch();
-        first.publish().unwrap();
-        let baseline = HiveLogBaselineAuthority::AnchoredSuffix
-            .after_durable_fold(epoch_a, Some(0), true);
-        let second = publication.begin_fold_capture().unwrap();
-        assert_eq!(second.prior_clean_published_epoch(), Some(epoch_a));
-        let epoch_b = second.epoch();
-        let prior = second.prior_clean_published_epoch();
-        second.publish().unwrap();
-        let baseline = baseline.after_durable_fold(epoch_b, prior, true);
-        assert_eq!(baseline.needs_checkpoint(true, Some(18), 18, &publication), Ok(false));
-    }
-
-    #[test]
-    fn dirty_or_replaced_log_cannot_carry_across_a_later_fold() {
-        let publication = SnapshotPublicationState::new();
-        let first = publication.begin_fold_capture().unwrap();
-        let epoch_a = first.epoch();
-        first.publish().unwrap();
-        let baseline = HiveLogBaselineAuthority::AnchoredSuffix
-            .after_durable_fold(epoch_a, Some(0), true);
-        publication.mark_dirty();
-        let second = publication.begin_fold_capture().unwrap();
-        assert_eq!(second.prior_clean_published_epoch(), None);
-        let epoch_b = second.epoch();
-        let prior = second.prior_clean_published_epoch();
-        second.publish().unwrap();
-        assert_eq!(baseline.after_durable_fold(epoch_b, prior, true),
+    fn a_log_changed_after_the_capture_is_not_folded() {
+        let (mut fs, log) = fixture();
+        let image = fs.change_mark();
+        let handle = fs.zw_create_file(HIVE, crate::FILE_WRITE_DATA, 0, 0, crate::FILE_OPEN,
+            crate::FILE_NON_DIRECTORY_FILE).handle;
+        assert_eq!(fs.replace_file_data_owned(handle, b"evih".to_vec()), crate::STATUS_SUCCESS);
+        assert_eq!(HiveLogBaselineAuthority::AnchoredSuffix.after_durable_fold(&fs, log, image),
             HiveLogBaselineAuthority::Unpublished);
-        assert_eq!(baseline.after_durable_fold(epoch_b, Some(epoch_a), false),
-            HiveLogBaselineAuthority::Unpublished);
+    }
+
+    #[test]
+    fn an_old_wal_suffix_keeps_its_identity_fail_closed() {
+        let (mut fs, log) = fixture();
+        let anchored = HiveLogBaselineAuthority::AnchoredSuffix;
+        let other = AcknowledgedHiveLog { file_id: log.file_id + 100, ..log };
+        assert_eq!(anchored.continues(&fs, other), Err(HiveLogBaselineMismatch));
+        let longer = AcknowledgedHiveLog { length: log.length + 1, ..log };
+        assert_eq!(anchored.continues(&fs, longer), Err(HiveLogBaselineMismatch));
+        fs.append_file_by_path(LOG, b"later");
+        assert_eq!(anchored.continues(&fs, log), Ok(false));
+    }
+
+    #[test]
+    fn a_log_needs_a_published_image_that_holds_it() {
+        let (mut fs, _) = fixture();
+        let publication = SnapshotPublicationState::new();
+        assert!(!fs.hive_log_unchanged_since(LOG, publication.published_image()));
+        publication.mark_dirty();
+        let mut capture = publication.begin_dirty_capture().unwrap().unwrap();
+        capture.captured(fs.change_mark());
+        assert!(!fs.hive_log_unchanged_since(LOG, publication.published_image()));
+        capture.publish().unwrap();
+        fs.append_file_by_path(OTHER, b"later");
+        publication.mark_dirty();
+        assert!(fs.hive_log_unchanged_since(LOG, publication.published_image()));
+        // A capture in progress or one that failed takes nothing away.
+        let mut failed = publication.begin_dirty_capture().unwrap().unwrap();
+        failed.captured(fs.change_mark());
+        drop(failed);
+        fs.append_file_by_path(LOG, b"later");
+        assert!(!fs.hive_log_unchanged_since(LOG, publication.published_image()));
+        // An image whose place is unknown proves nothing.
+        publication.begin_fold_capture().unwrap().publish().unwrap();
+        assert!(!fs.hive_log_unchanged_since(LOG, publication.published_image()));
+    }
+
+    #[test]
+    fn a_missing_log_always_needs_an_image() {
+        let (fs, _) = fixture();
+        assert!(!fs.hive_log_unchanged_since(r"\??\C:\Config\SAM.LOG", fs.change_mark()));
     }
 }

@@ -941,7 +941,7 @@ pub(crate) unsafe fn checkpoint_dirty_volume() -> Result<bool, u32> {
             return Err(snapshot_storage::BUSY);
         }
     }
-    let capture = match SNAPSHOT_PUBLICATION.begin_dirty_capture() {
+    let mut capture = match SNAPSHOT_PUBLICATION.begin_dirty_capture() {
         Ok(Some(capture)) => capture,
         Ok(None) => return Ok(false),
         Err(_) => return Err(nt_fs::STATUS_INSUFFICIENT_RESOURCES),
@@ -981,7 +981,10 @@ pub(crate) unsafe fn checkpoint_dirty_volume() -> Result<bool, u32> {
             ));
         };
         match snapshot_capture::CapturedSnapshot::capture(&dev, fs) {
-            Ok(image) => Some(image),
+            Ok(image) => {
+                capture.captured(image.proof().change_mark());
+                Some(image)
+            }
             Err(status) => {
                 SNAPSHOT_PUBLICATION.mark_dirty();
                 return Err(restore_unwritten_checkpoint_authority(dev, authority, status));

@@ -7,6 +7,7 @@ const BLOCK: &str = include_str!("../../../components/ntos-executive/src/mounted
 const SERVICE: &str = include_str!("../../../components/ntos-executive/src/service_sec_image.rs");
 const FOLD: &str = include_str!("../../../components/ntos-executive/src/writable_fs/system_wal_fold/native.rs");
 const CHECKPOINT: &str = include_str!("../../../components/ntos-executive/src/writable_fs/native_checkpoint.rs");
+const CHANGE_MARK: &str = include_str!("../../nt-fs/src/volume_change_mark.rs");
 const PUBLICATION: &str = include_str!("../../nt-fs/src/snapshot_publication.rs");
 const HEADER: &str = include_str!("../../../components/ntos-executive/src/writable_fs/snapshot_storage/native_header_recheck.rs");
 const SNAPSHOT: &str = include_str!("../../../components/ntos-executive/src/writable_fs/native_snapshot_io.rs");
@@ -55,7 +56,9 @@ fn independent_fold_admission_has_its_own_current_mounted_wake() {
     let timer_start = TIMER.find("#[derive(Clone, Copy, Debug, Eq, PartialEq)]\npub enum TimerRearmOutcome").unwrap();
     let timer_end = TIMER.find("/// Outer receive preconditions").unwrap();
     fixture.push_str(&TIMER[timer_start..timer_end]);
-    fixture.push_str("\n}\nmod snapshot_publication {\n");
+    fixture.push_str("\n}\nmod volume_change_mark {\n");
+    fixture.push_str(CHANGE_MARK);
+    fixture.push_str("\n}\npub use volume_change_mark::VolumeChangeMark;\nmod snapshot_publication {\n");
     fixture.push_str(PUBLICATION.split("\n#[cfg(test)]").next().unwrap());
     fixture.push_str("\n}\nmod outer_native_io {\n");
     fixture.push_str(OUTER);

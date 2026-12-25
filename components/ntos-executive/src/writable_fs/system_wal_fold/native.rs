@@ -291,13 +291,16 @@ unsafe fn advance_recheck() -> Result<(), u32> {
                 nt_fs::STATUS_DATA_ERROR));
         }
     };
+    // The staged volume counts its own changes. Only the mark of the live one can later show
+    // that a live file still is what the folded image holds.
+    let live_mark = baseline.proof().change_mark();
     drop(baseline);
     if let Err(status) = stage_prepared_checkpoint(&mut staged, &prepared) {
         return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
             b"prepared-checkpoint", status));
     }
     let dirty_at_capture = SNAPSHOT_PUBLICATION.is_dirty();
-    let capture_epoch = match SNAPSHOT_PUBLICATION.begin_fold_capture() {
+    let mut capture_epoch = match SNAPSHOT_PUBLICATION.begin_fold_capture() {
         Ok(capture) => capture,
         Err(_) => return Err(stall_before_commit(slot, id, lease, token, proof, prepared, None,
             b"fold-capture-admission",
@@ -310,6 +313,7 @@ unsafe fn advance_recheck() -> Result<(), u32> {
                 b"staged-capture", status));
         }
     };
+    capture_epoch.captured(live_mark);
     let bytes = image.as_slice().len();
     let mut commit = match AsyncSnapshotCommit::new_from_rechecked_pair(
         image, fold_manifest(manifest), proof) {

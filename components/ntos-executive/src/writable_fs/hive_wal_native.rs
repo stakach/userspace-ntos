@@ -207,14 +207,18 @@ pub(crate) unsafe fn poll_native_hive_journal(id: u64)
                 Err(status) if status == snapshot_storage::BUSY => return Ok(None),
                 Err(status) => return Err(status),
             }
-            if journal.baseline.needs_checkpoint {
-                if !*started { *started = true; }
-                match super::native_checkpoint::checkpoint_dirty_native() {
-                    Ok(_) => finish_baseline(&journal.path, &journal.record,
-                        &mut journal.baseline)?,
-                    Err(status) if status == snapshot_storage::BUSY => return Ok(None),
-                    Err(status) => return Err(status),
+            if !journal.baseline.continues {
+                // A checkpoint once started leaves a receipt, which must not be left for a
+                // later caller to take for its own changes.
+                if *started || !published_image_holds(&journal.path)? {
+                    *started = true;
+                    match super::native_checkpoint::checkpoint_dirty_native() {
+                        Ok(_) => {}
+                        Err(status) if status == snapshot_storage::BUSY => return Ok(None),
+                        Err(status) => return Err(status),
+                    }
                 }
+                finish_baseline(&journal.path, &journal.record, &mut journal.baseline)?;
             }
             let recheck_id = match snapshot_storage::begin_wal_continuation_recheck() {
                 Ok(id) => id,
