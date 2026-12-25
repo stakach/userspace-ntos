@@ -139,9 +139,8 @@ fn observe_native_block_stage(observation: NativeBlockStageObservation) {
     print_str(b"\n");
 }
 
-// Measurement only: authenticated metadata bytes are copied after terminal/ACK, but every
-// request still enters the physical route. This measures whether repeat lookups justify a
-// read-through cache without changing the mounted File or SCSI ownership contract.
+// Sectors of the installed volume that say where files are, copied after terminal/ACK. A repeat
+// look-up takes the copy while METADATA_FENCE proves that nothing can have written to the volume.
 type MetadataKey = (u64, nt_pnp_context::native_storage_handoff::StorageHandoffKey);
 type MetadataDisk = (HostedDomainIdentity, nt_io_manager::DeviceId, u64);
 static mut METADATA_SHADOW: nt_fs::InstalledMetadataSectorCache<MetadataKey, 512> =
@@ -186,6 +185,7 @@ impl MetadataShadowCensus {
 
 static METADATA_CREATE_SHADOW: MetadataShadowCensus = MetadataShadowCensus::new();
 static METADATA_DIRECTORY_SHADOW: MetadataShadowCensus = MetadataShadowCensus::new();
+static METADATA_READ_SHADOW: MetadataShadowCensus = MetadataShadowCensus::new();
 
 /// Diagnostic timings only. These atomics can be sampled from a nested completion pump without
 /// borrowing the retained physical command or changing its admission and ACK ownership.
@@ -314,6 +314,7 @@ pub(super) fn print_census() {
     // Census can run in a nested completion pump: only observe atomics here.
     METADATA_CREATE_SHADOW.print(b"create");
     METADATA_DIRECTORY_SHADOW.print(b"directory");
+    METADATA_READ_SHADOW.print(b"read");
     print_str(b"[census] native-metadata-fence initialized/poisoned=");
     print_u64(u64::from(METADATA_FENCE_INITIALIZED.load(Ordering::Acquire)));
     print_str(b"/");
@@ -695,8 +696,11 @@ impl WorkClaim {
                     .expect("copied exact DIRECTORY sector claim lost");
                 crate::service_sec_image::mounted_installer_file_trace::sector(claim.irp, claim.mount, true);
             }
-            Self::Sector(SectorClaim::Overlay(_) | SectorClaim::Read(_))
-            | Self::Snapshot(_) | Self::DiskFile { .. } => unreachable!("only metadata claims can use copied sectors"),
+            Self::Sector(SectorClaim::Read(claim)) => {
+                crate::mounted_volume::complete_mounted_read_sectors(claim, Ok(bytes))
+                    .expect("copied exact READ sector claim lost");
+            }
+            Self::Sector(SectorClaim::Overlay(_)) | Self::Snapshot(_) | Self::DiskFile { .. } => unreachable!("only metadata claims can use copied sectors"),
         }
     }
 
@@ -720,7 +724,9 @@ fn metadata_sector(claim: &WorkClaim) -> Option<(u32, &'static MetadataShadowCen
             Some((claim.request.sector, &METADATA_CREATE_SHADOW)),
         WorkClaim::Sector(SectorClaim::Directory(claim)) =>
             Some((claim.request.sector, &METADATA_DIRECTORY_SHADOW)),
-        WorkClaim::Sector(SectorClaim::Overlay(_) | SectorClaim::Read(_))
+        WorkClaim::Sector(SectorClaim::Read(claim)) =>
+            claim.installed_fat_metadata_sector().map(|sector| (sector, &METADATA_READ_SHADOW)),
+        WorkClaim::Sector(SectorClaim::Overlay(_))
         | WorkClaim::Snapshot(_) | WorkClaim::DiskFile { .. } => None,
     }
 }
