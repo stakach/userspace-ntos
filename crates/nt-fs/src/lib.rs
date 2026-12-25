@@ -53,6 +53,7 @@ mod partition_mutation;
 mod disk_signature;
 mod path;
 mod query;
+mod retained_file_contents;
 mod snapshot_store;
 mod snapshot_publication;
 mod volume_change_mark;
@@ -141,6 +142,7 @@ pub use path::{
     DOS_DRIVE_FIXED, MEMFS_VOLUME,
 };
 pub use query::*;
+pub use retained_file_contents::RetainedFileContents;
 pub use volume_open_route::{
     absolute_file_routes_to_mounted_volume, installed_image_reader,
     mounted_volume_owns_installed_names, AbsoluteFileName, InstalledImageReader, ResolvedFileTarget,

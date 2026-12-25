@@ -886,6 +886,42 @@ pub(crate) unsafe fn fat_read_file(
     written
 }
 
+/// Files that were open when the native driver took the disk. They stay until shutdown: only
+/// what the first processes hold open at that moment is here.
+static mut RETAINED_BOOT_FILES: nt_fs::RetainedFileContents = nt_fs::RetainedFileContents::new();
+
+/// Read every open boot-volume file whole. After the boot reader is fenced, their handles,
+/// Sections and image views have no other source for bytes that were not read yet.
+pub(crate) fn retain_open_boot_files() -> Result<(), u32> {
+    let fs = unsafe { exec_fs() }.ok_or(nt_fs::STATUS_DEVICE_NOT_READY)?;
+    let _durable = crate::allocator::enter_durable();
+    // SAFETY: the serialized service loop owns both tables, and a FAT read polls the device
+    // without running other work.
+    let opens = unsafe { &*core::ptr::addr_of!(crate::READONLY_FILE_OPEN_WORK) };
+    for open in opens.open_files() {
+        let (first_cluster, size) = (open.first_cluster, open.size);
+        if !unsafe { &*core::ptr::addr_of!(RETAINED_BOOT_FILES) }.needs(first_cluster, size) {
+            continue;
+        }
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(size as usize)
+            .map_err(|_| nt_fs::STATUS_INSUFFICIENT_RESOURCES)?;
+        bytes.resize(size as usize, 0);
+        if unsafe { fat_read_file_range(&fs, first_cluster, size, 0, &mut bytes) } != bytes.len() {
+            return Err(0xc000_0185); // STATUS_IO_DEVICE_ERROR
+        }
+        unsafe { &mut *core::ptr::addr_of_mut!(RETAINED_BOOT_FILES) }.insert(first_cluster, bytes)?;
+    }
+    let retained = unsafe { &*core::ptr::addr_of!(RETAINED_BOOT_FILES) };
+    print_str(b"[boot-reader] open files kept=");
+    print_u64(retained.file_count() as u64);
+    print_str(b" bytes=");
+    print_u64(retained.byte_count() as u64);
+    print_str(b"\n");
+    Ok(())
+}
+
 /// Read one byte range from a FAT file into a caller-owned buffer.
 pub(crate) unsafe fn fat_read_file_range(
     fs: &Fat32,
@@ -896,6 +932,12 @@ pub(crate) unsafe fn fat_read_file_range(
 ) -> usize {
     if offset >= size || output.is_empty() {
         return 0;
+    }
+    if fs.census {
+        let retained = &*core::ptr::addr_of!(RETAINED_BOOT_FILES);
+        if let Some(count) = retained.read(first_cluster, size, offset, output) {
+            return count;
+        }
     }
     let wanted = output.len().min((size - offset) as usize);
     let cluster_bytes = fs.spc.saturating_mul(fs.bps);
