@@ -4715,11 +4715,13 @@ pub(crate) unsafe fn publish_callback_transfer(
         .record_redirect(correlation, parent)
         .map_err(|_| 0xC000_000Du32)?;
     USER_CALLBACK_REAL_REDIRECTS.fetch_add(1, Ordering::Relaxed);
-    print_str(b"[user-callback] retained client redirect published api=");
-    print_u64(binding.request.api_index as u64);
-    print_str(b" callback=");
-    print_u64(binding.request.callback_id as u64);
-    print_str(b"\n");
+    if crate::steady_trace::admit(crate::steady_trace::Stream::UserCallback, &[b"published", &binding.request.api_index.to_le_bytes()]) {
+        print_str(b"[user-callback] retained client redirect published api=");
+        print_u64(binding.request.api_index as u64);
+        print_str(b" callback=");
+        print_u64(binding.request.callback_id as u64);
+        print_str(b"\n");
+    }
     Ok(())
 }
 
@@ -6885,9 +6887,12 @@ pub(crate) unsafe fn complete_controlled_user_callback(
     };
     record_completed_user_callback(completed_client, request, callback_status);
     USER_CALLBACK_REAL_RETURNS.fetch_add(1, Ordering::Relaxed);
-    if callback_trace {
+    let depth = (&*core::ptr::addr_of!(USER_CALLBACK_ACTIVE)).len() as u64;
+    if callback_trace
+        && crate::steady_trace::admit(crate::steady_trace::Stream::UserCallback, &[b"restored", &depth.to_le_bytes()])
+    {
         print_str(b"[user-callback] B completed; restored A with result in RAX depth=");
-        print_u64((&*core::ptr::addr_of!(USER_CALLBACK_ACTIVE)).len() as u64);
+        print_u64(depth);
         print_str(b"\n");
     }
     let mut outer_dispatch = CompletedWin32kDispatch::new(

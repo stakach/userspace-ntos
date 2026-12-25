@@ -468,7 +468,7 @@ fn traced_gui_call(
     ssn: u64,
 ) -> Option<(&'static str, &'static AtomicU64, u64)> {
     if ssn == 0x103d {
-        Some(("cursor-lookup", &CURSOR_LOOKUP_OWNER_TRACE, 4096))
+        Some(("cursor-lookup", &CURSOR_LOOKUP_OWNER_TRACE, 128))
     } else if ssn == 0x1008
         && client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
         && client.role == Some(HostedThreadRole::WinlogonWorker { slot: 1 })
@@ -478,7 +478,7 @@ fn traced_gui_call(
         && client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
         && client.role == Some(HostedThreadRole::Main)
     {
-        Some(("winlogon-message-call", &WINLOGON_MESSAGE_CALL_OWNER_TRACE, 4096))
+        Some(("winlogon-message-call", &WINLOGON_MESSAGE_CALL_OWNER_TRACE, 128))
     } else if ssn == 0x1286
         && client.process_role == Some(nt_exe_image::HostedProcessRole::InteractiveLogon)
         && client.role == Some(HostedThreadRole::Main)

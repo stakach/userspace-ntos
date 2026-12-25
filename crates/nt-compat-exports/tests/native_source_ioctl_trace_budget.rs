@@ -28,7 +28,7 @@ fn actual_source_ioctl_producers_bound_healthy_repeats_and_keep_rare_receipts() 
     let mut fixture = format!(
         "mod diagnostic_receipt_budget {{ {BUDGET} }}\n\
          mod diagnostic_repeat_filter {{ {FILTER} }}\nmod steady_trace {{ {} }}\n{SUPPORT}",
-        STEADY.split("\n/// Facts captured for a sampled mounted receive record.")
+        STEADY.split("\npub(crate) fn note_mounted_receive_suppressed()")
             .next().unwrap(),
     );
     fixture.push_str("\n#[derive(Clone, Copy)]\n");

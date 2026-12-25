@@ -1,22 +1,20 @@
 use std::sync::{atomic::{AtomicU64, Ordering}, Mutex};
 
-const DEBUG_TRACE: bool = cfg!(mounted_receive_debug);
-
 #[derive(Clone, Copy)]
 struct Facts {
     claimable: Option<bool>, now: u64, retry: Option<u64>, physical: u64,
-    rearm: bool, armed: bool, wake: u64, source: u64, deadline: u64, ticks: u64,
+    rearm: bool, armed: bool, source: u64, deadline: u64, ticks: u64,
 }
 const HEALTHY: Facts = Facts {
     claimable: Some(true), now: 100_001, retry: Some(120_003), physical: 0,
-    rearm: false, armed: true, wake: 120_002, source: 6, deadline: 110_002, ticks: 0,
+    rearm: false, armed: true, source: 6, deadline: 110_002, ticks: 0,
 };
 const CLAIM: usize = 0; const NOW: usize = 1; const RETRY: usize = 2;
 const PHYSICAL: usize = 3; const REARM: usize = 4; const ARMED: usize = 5;
-const WAKE: usize = 6; const SOURCE: usize = 7; const DEADLINE: usize = 8;
-const TICKS: usize = 9;
+const SOURCE: usize = 6; const DEADLINE: usize = 7;
+const TICKS: usize = 8;
 static FACTS: Mutex<Facts> = Mutex::new(HEALTHY);
-static QUERIES: [AtomicU64; 10] = [const { AtomicU64::new(0) }; 10];
+static QUERIES: [AtomicU64; 9] = [const { AtomicU64::new(0) }; 9];
 static SUPPRESSED: AtomicU64 = AtomicU64::new(0);
 static OUTPUT: Mutex<String> = Mutex::new(String::new());
 
@@ -24,7 +22,7 @@ fn query<T>(which: usize, field: impl FnOnce(Facts) -> T) -> T {
     QUERIES[which].fetch_add(1, Ordering::Relaxed);
     field(*FACTS.lock().unwrap())
 }
-fn counts() -> [u64; 10] { core::array::from_fn(|i| QUERIES[i].load(Ordering::Relaxed)) }
+fn counts() -> [u64; 9] { core::array::from_fn(|i| QUERIES[i].load(Ordering::Relaxed)) }
 fn zero_queries() { for q in &QUERIES { q.store(0, Ordering::Relaxed); } }
 fn output() -> String { core::mem::take(&mut *OUTPUT.lock().unwrap()) }
 fn print_str(bytes: &[u8]) { OUTPUT.lock().unwrap().push_str(core::str::from_utf8(bytes).unwrap()); }
@@ -43,7 +41,6 @@ static MOUNTED_NATIVE_TIMER_REARM_DEMAND: RearmDemand = RearmDemand;
 struct PitAuthority;
 impl PitAuthority {
     fn is_armed(&self) -> bool { query(ARMED, |f| f.armed) }
-    fn physical_wake_100ns(&self) -> u64 { query(WAKE, |f| f.wake) }
 }
 static LAST_REARM_AUTHORITY: PitAuthority = PitAuthority;
 struct ObservedAtomic(usize);
@@ -75,15 +72,6 @@ fn reset(owner: Option<Owner>, facts: Facts) {
     native_trace::reset_ordinals();
 }
 
-fn assert_queries(physical_wake: Option<u64>) {
-    let observed = counts();
-    for (i, count) in observed.into_iter().enumerate() {
-        if i == WAKE {
-            if let Some(expected) = physical_wake { assert_eq!(count, expected, "physical wake read count"); }
-            else { assert!(count <= 1); }
-        } else { assert_eq!(count, 1, "sampled observation {i} must be read once"); }
-    }
-}
 fn expect_line(irp: u64, sample: u64, f: Facts) -> String {
     let claim = f.claimable.map_or("?".to_owned(), |value| u64::from(value).to_string());
     let retry = f.retry.map_or("-".to_owned(), |value| (value / 10_000).to_string());

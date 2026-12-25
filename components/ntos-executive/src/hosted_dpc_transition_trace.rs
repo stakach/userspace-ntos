@@ -22,8 +22,7 @@ pub(crate) fn record(
 ) {
     let Some(counter) = STAGE_COUNTS.get(stage) else { return; };
     let ordinal = counter.fetch_add(1, Ordering::Relaxed) + 1;
-    let first = if matches!(stage, 0 | 7 | 8) { 192 } else { 32 };
-    if ordinal > first && !ordinal.is_power_of_two() { return; }
+    if ordinal > 32 && !ordinal.is_power_of_two() { return; }
     let pending = hosted_driver_dpc_activation_pending();
     let (bootstrap, timer, receive) = unsafe {
         (crate::dispatcher_bootstrap::is_owned(),
