@@ -83,10 +83,11 @@ fn the_registry_is_exactly_the_idle_deadline_set() {
         .collect();
     assert_eq!(sources, IDLE_SOURCES);
     assert!(TIMER_DEADLINE.contains(&format!("OWNER_COUNT: usize = {};", IDLE_SOURCES.len())));
-    assert!(body_of(TIMER_DEADLINE, "pub(super) unsafe fn next(")
-        .contains("nt_time::earliest_deadline(owners(now, owner))"));
+    let bootstrap = include_str!("../../../components/ntos-executive/src/dispatcher_bootstrap.rs");
+    assert!(body_of(bootstrap, "unsafe fn collect_owned_deadlines(")
+        .contains("timer_deadline::owners(now, owner)"), "bootstrap arms from the same registry");
     assert!(body_of(MAIN, "unsafe fn delay_timer_next_deadline(")
-        .contains("nt_time::earliest_deadline(root_polled_owners(handler, now, None, None))"));
+        .contains("driver_launch::hosted_zw_wait_timer(now)"));
 }
 
 /// The idle receive and every parked turn's receive arm through `arm_root_receive`.
@@ -451,8 +452,7 @@ fn hosted_zw_wait_has_one_registry_source_and_scoped_parked_selection() {
     let owners=body_of(TIMER_DEADLINE, "pub(super) unsafe fn owners(");
     assert!(owners.contains("owner.hosted_zw_wait"));
     let root=body_of(MAIN, "unsafe fn root_polled_owners(");
-    assert!(root.contains("hosted_zw_wait: scoped_zw_wait"));
-    assert!(!root.contains("hosted_zw_wait_next_deadline("));
+    assert!(root.contains("hosted_zw_wait: Option<u64>"));
     assert_eq!(owners.matches("DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT").count(),1);
     assert!(MAIN.contains("const DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT: u64 = 74;"));
     let arm=body_of(RECEIVE_ARM, "pub(super) unsafe fn arm_root_receive(");

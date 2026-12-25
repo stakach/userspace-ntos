@@ -18430,10 +18430,7 @@ pub(crate) unsafe fn service_queued_callback_owner_due_wait(
     };
     let reconciled = hosted_kernel_file_control::reconcile_wait_for_owner(wait);
     if reconciled != 0 { return reconciled; }
-    let Ok(handler) = crate::service_sec_image::registry_live_handler_pointer() else {
-        return 0;
-    };
-    hosted_kernel_file_control::redrive_wait_for_owner(&mut *handler, wait)
+    hosted_kernel_file_control::redrive_wait_for_owner(wait)
 }
 
 /// Some denotes the selected queued ServiceOwnedWait scope even if its Zw wait
@@ -18469,6 +18466,10 @@ pub(crate) unsafe fn generic_file_entry_wait_timer(
     let wait = hosted_file_owners::parked_entry_file_wait_after(floor)?;
     Some(hosted_kernel_file_control::wait_deadline_for_owner(wait, now)
         .map(|deadline| (deadline, wait.token)))
+}
+
+pub(crate) unsafe fn hosted_zw_wait_timer(now: nt_time::TimeSnapshot) -> Option<(u64, u64)> {
+    hosted_kernel_file_control::next_wait_timer(now)
 }
 
 pub(crate) unsafe fn hosted_driver_wait_wake_due(now: nt_time::TimeSnapshot) -> u64 {
@@ -74073,9 +74074,22 @@ pub(crate) unsafe fn service_hosted_driver_zw_fs_control_file(
     hosted_kernel_file_control::submit(ch, packet, packet_length, handle, active_reply_cap)
 }
 
-pub(crate) unsafe fn redrive_hosted_driver_zw_fs_control_file(handler: *mut ExecNtHandler) {
-    hosted_kernel_file_control::redrive(handler);
-    hosted_kernel_file_control::redrive_waits(&mut *handler);
+pub(crate) unsafe fn redrive_hosted_driver_zw_fs_control_file() {
+    hosted_kernel_file_control::redrive();
+    hosted_kernel_file_control::redrive_waits();
+}
+
+pub(crate) unsafe fn nested_hosted_driver_zw_file_ready() -> bool {
+    hosted_kernel_file_control::nested_work_ready()
+        || hosted_kernel_file_write::nested_work_ready()
+        || hosted_kernel_file_control::nested_wait_ready()
+}
+
+/// FSCTL, WRITE and File or Thread waits that a driver issued from an entered dispatch.
+pub(crate) unsafe fn redrive_nested_hosted_driver_zw_file() -> bool {
+    hosted_kernel_file_control::redrive_nested_ready()
+        || hosted_kernel_file_write::redrive_nested_ready()
+        || hosted_kernel_file_control::redrive_nested_waits()
 }
 
 pub(crate) unsafe fn service_hosted_driver_zw_write_file(
@@ -74088,8 +74102,8 @@ pub(crate) unsafe fn service_hosted_driver_zw_write_file(
     hosted_kernel_file_write::submit(ch, packet, packet_length, handle, active_reply_cap)
 }
 
-pub(crate) unsafe fn redrive_hosted_driver_zw_write_file(handler: *mut ExecNtHandler) {
-    hosted_kernel_file_write::redrive(handler);
+pub(crate) unsafe fn redrive_hosted_driver_zw_write_file() {
+    hosted_kernel_file_write::redrive();
 }
 
 pub(crate) unsafe fn service_hosted_driver_zw_read_query_file(
@@ -74438,10 +74452,8 @@ pub(crate) unsafe fn redrive_selected_win32k_source_ioctl_terminal(
     hosted_kernel_win32k_source_ioctl::redrive_selected_nested_terminal(handler, selection)
 }
 
-pub(crate) unsafe fn redrive_nested_hosted_kernel_file_read_query(
-    handler: *mut ExecNtHandler,
-) -> bool {
-    hosted_kernel_file_read_query::redrive_nested_ready(handler)
+pub(crate) unsafe fn redrive_nested_hosted_kernel_file_read_query() -> bool {
+    hosted_kernel_file_read_query::redrive_nested_ready()
 }
 
 pub(crate) unsafe fn redrive_win32k_source_work(handler: *mut ExecNtHandler) -> bool {
@@ -74455,7 +74467,7 @@ pub(crate) unsafe fn redrive_win32k_source_work(handler: *mut ExecNtHandler) -> 
 }
 
 pub(crate) unsafe fn redrive_hosted_driver_zw_read_query_file(handler: *mut ExecNtHandler) {
-    hosted_kernel_file_read_query::redrive(handler);
+    hosted_kernel_file_read_query::redrive();
     hosted_kernel_win32k_async_read::redrive(handler);
     hosted_kernel_win32k_buffered_ioctl::redrive(handler);
     let _ = redrive_win32k_source_work(handler);
@@ -75614,13 +75626,23 @@ unsafe fn spawn_hosted_driver_worker_thread_with_shared_bank(
     if page_map_r(tramp_exec, tramp_exec_va, RW_NX, CAP_INIT_THREAD_VSPACE) != 0 {
         return None;
     }
-    let trampoline = nt_thread_start::Amd64ThreadContext {
+    let context = nt_thread_start::Amd64ThreadContext {
         rip: start_routine,
         rsp: 0,
         rcx: start_context,
         rdx: 0,
-    }
-    .call_trampoline();
+    };
+    // An executive lane (it brings its own bank) serves until it is stopped. A driver's own
+    // thread ends when its start routine returns.
+    let (serving, exiting);
+    let trampoline: &[u8] = if shared_bank_spec.is_some() {
+        serving = context.call_trampoline();
+        &serving
+    } else {
+        exiting = context.exiting_call_trampoline(
+            s_ps_terminate_system_thread as *const () as usize as u64);
+        &exiting
+    };
     for (j, &byte) in trampoline.iter().enumerate() {
         write_volatile((tramp_exec_va + j as u64) as *mut u8, byte);
     }
@@ -81593,8 +81615,7 @@ pub(crate) unsafe fn service_generic_file_entry_wait_after(floor: u64) -> u64 {
     let wait = receipt.wait();
     let reconciled = hosted_kernel_file_control::reconcile_wait_for_owner(wait);
     if reconciled != 0 { return reconciled; }
-    let Ok(handler) = crate::service_sec_image::registry_live_handler_pointer() else { return 0; };
-    hosted_kernel_file_control::redrive_wait_for_owner(&mut *handler, wait)
+    hosted_kernel_file_control::redrive_wait_for_owner(wait)
 }
 
 pub(crate) fn top_generic_file_waiting_for_child_after(floor: u64) -> Option<u64> {

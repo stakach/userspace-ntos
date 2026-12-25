@@ -38,16 +38,16 @@ fn actual_scoped_file_wait_does_not_drive_foreign_rows() {
             fixture.push('\n');
         }
         fixture.push_str(item(CONTROL,"pub(crate) unsafe fn redrive_wait_for_owner("));
-        fixture.push_str("\nunsafe fn scoped(h: &mut ExecNtHandler, wait: Wait) -> u64 { redrive_wait_for_owner(h, wait) }\n");
+        fixture.push_str("\nunsafe fn scoped(wait: Wait) -> u64 { redrive_wait_for_owner(wait) }\n");
     } else {
         // The current held owner has no WaitWork scoped entry. Do not treat the
         // ordinary cursor as an exact-owner admission or invent a Reply result.
-        fixture.push_str("\nunsafe fn scoped(_: &mut ExecNtHandler, _: Wait) -> u64 { 0 }\n");
+        fixture.push_str("\nunsafe fn scoped(_: Wait) -> u64 { 0 }\n");
     }
     // The deadline entry points are independently testable before any root timer wiring.
     if CONTROL.contains("pub(crate) unsafe fn wait_deadline_for_owner(")
     {
-        for declaration in ["unsafe fn wait_index_for_owner(",
+        for declaration in ["pub(crate) unsafe fn next_wait_timer(", "unsafe fn wait_index_for_owner(",
             "pub(crate) unsafe fn wait_deadline_for_owner("] {
             fixture.push_str(item(CONTROL,declaration));
             fixture.push('\n');
@@ -83,18 +83,18 @@ unsafe fn local_retained(_:Wait)->bool{false}
     if CONTROL.contains("pub(crate) unsafe fn reconcile_wait_for_owner(") {
         fixture.push_str(item(CONTROL,"pub(crate) unsafe fn reconcile_wait_for_owner("));
         fixture.push_str(r#"
-unsafe fn scoped_reconcile(_: &mut ExecNtHandler,wait:Wait)->u64 { reconcile_wait_for_owner(wait) }
+unsafe fn scoped_reconcile(wait:Wait)->u64 { reconcile_wait_for_owner(wait) }
 "#);
     } else {
         // The current actual scoped entry is Parked-only and leaves an entered
         // Reply with its ordinary semantic retirement owner, even when ACK is known.
         fixture.push_str(r#"
-unsafe fn scoped_reconcile(h:&mut ExecNtHandler,wait:Wait)->u64 {
+unsafe fn scoped_reconcile(wait:Wait)->u64 {
     if WAITS.iter().filter_map(Option::as_ref).any(|row|
         (row.route,row.dispatch,row.reply,row.token)==(wait.route,wait.dispatch,wait.reply,wait.token)
         && row.reply_entered)
     {
-        redrive_wait_for_owner(h,wait)
+        redrive_wait_for_owner(wait)
     } else { 0 }
 }
 "#);
@@ -167,7 +167,8 @@ struct Completion;
 impl Completion { fn is_signaled(&self,file:u64)->Result<bool,u32>{
     Ok(SIGNALS.lock().unwrap().contains(&file))
 } }
-struct ExecNtHandler { pm:Pm, file_completion:Completion }
+unsafe fn with_provider_process_manager<R>(f: impl FnOnce(&mut Pm)->Result<R,u32>)->Result<R,u32>{f(&mut Pm)}
+unsafe fn with_file_completion<R>(f: impl FnOnce(&mut Completion)->R)->R{f(&mut Completion)}
 mod runtime {
     use super::*;
     fn identity(route:u64,dispatch:u64,reply:u64,token:u64)->Wait { Wait{route,dispatch,reply,token} }
@@ -224,7 +225,7 @@ fn new_work(w:Wait)->WaitWork {
         deadline:nt_kernel_exec::Deadline::Infinite, selected_status:None,
         retry_at_100ns:None,reply_entered:false}
 }
-unsafe fn init()->ExecNtHandler {
+unsafe fn init() {
     WAITS=vec![Some(new_work(FOREIGN)),Some(new_work(STALE)),Some(new_work(SELECTED))];
     WAIT_EXECUTING.clear(); WAIT_CURSOR.store(0,Ordering::Relaxed);
     *LIVE.lock().unwrap()=vec![FOREIGN,SELECTED];
@@ -233,18 +234,19 @@ unsafe fn init()->ExecNtHandler {
     ATTEMPTS.lock().unwrap().clear(); ACKS.lock().unwrap().clear(); RELEASES.lock().unwrap().clear();
     CANON_ACKS.lock().unwrap().clear();RECONCILIATIONS.store(0,Ordering::Relaxed);
     NOW.store(1000,Ordering::Relaxed);OUTCOME.store(0,Ordering::Relaxed);
-    ExecNtHandler{pm:Pm,file_completion:Completion}
 }
 fn attempts()->Vec<(Wait,i32)> { ATTEMPTS.lock().unwrap().clone() }
 #[test]
 fn global_and_scoped_deadlines_select_independent_live_owners() { unsafe {
-    let _h=init();
+    init();
     WAITS[0].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:1100};
     WAITS[1].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
     WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:5000};
     assert_eq!(exact_deadline(SELECTED),Some(5000),"foreign earlier deadline cannot mask held owner");
     assert_eq!(exact_deadline(FOREIGN),Some(1100));
     assert_eq!(exact_deadline(STALE),None);
+    assert_eq!(next_wait_timer(nt_time_snapshot()),Some((1100,FOREIGN.token)),
+        "the earliest live wait arms the registry; a stale row never does");
     for wait in [Wait{route:99,..SELECTED},Wait{dispatch:99,..SELECTED},
         Wait{reply:99,..SELECTED},Wait{token:99,..SELECTED}] {
         assert_eq!(exact_deadline(wait),None);
@@ -254,10 +256,10 @@ fn global_and_scoped_deadlines_select_independent_live_owners() { unsafe {
 } }
 #[test]
 fn canonical_selected_retry_deadline_replaces_the_spent_object_timeout() { unsafe {
-    let mut h=init();
+    init();
     WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
     OUTCOME.store(1,Ordering::Relaxed);
-    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(scoped(SELECTED),0);
     assert_eq!(attempts().len(),1);
     assert_eq!(exact_deadline(SELECTED),Some(1000+WAIT_REPLY_RETRY_100NS),
         "certified refusal retains the selected result, not its expired original timeout");
@@ -266,7 +268,7 @@ fn canonical_selected_retry_deadline_replaces_the_spent_object_timeout() { unsaf
 } }
 #[test]
 fn future_absolute_timeout_uses_the_same_clock_conversion_as_waitwork() { unsafe {
-    let _h=init();
+    init();
     WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Absolute{system_time_100ns:5100};
     assert_eq!(exact_deadline(SELECTED),Some(5100));
     NOW.store(5100,Ordering::Relaxed);
@@ -277,17 +279,17 @@ fn future_absolute_timeout_uses_the_same_clock_conversion_as_waitwork() { unsafe
 } }
 #[test]
 fn entered_stale_executing_and_duplicate_waits_are_not_timer_owners() { unsafe {
-    let mut h=init();
+    init();
     WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
     for outcome in [0,2] {
-        h=init();
+        init();
         WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
         OUTCOME.store(outcome,Ordering::Relaxed);
-        assert_eq!(scoped(&mut h,SELECTED),u64::from(outcome==0));
+        assert_eq!(scoped(SELECTED),u64::from(outcome==0));
         assert_eq!(attempts().len(),1);
         assert_eq!(exact_deadline(SELECTED),None);
     }
-    h=init();
+    init();
     WAITS[2].as_mut().unwrap().deadline=nt_kernel_exec::Deadline::Relative{monotonic_100ns:900};
     WAIT_EXECUTING.push(2);
     assert_eq!(exact_deadline(SELECTED),None);
@@ -302,21 +304,21 @@ fn entered_stale_executing_and_duplicate_waits_are_not_timer_owners() { unsafe {
 #[test]
 fn exact_local_wait_retains_file_scope_after_ack_or_uncertain_entry(){unsafe{
     for outcome in [0,2] {
-        let mut h=init();
+        init();
         assert!(local_candidate(SELECTED));
         assert!(local_retained(SELECTED));
         OUTCOME.store(outcome,Ordering::Relaxed);
-        assert_eq!(scoped(&mut h,SELECTED),u64::from(outcome==0));
+        assert_eq!(scoped(SELECTED),u64::from(outcome==0));
         assert_eq!(attempts().len(),1);
         assert_eq!(exact_deadline(SELECTED),None);
         assert!(local_candidate(SELECTED));
         assert!(local_retained(SELECTED),"the entered local row still owns semantic retirement");
-        assert_eq!(scoped(&mut h,SELECTED),0);
+        assert_eq!(scoped(SELECTED),0);
     }
 }}
 #[test]
 fn local_candidate_never_authorizes_missing_foreign_duplicate_or_executing_receipt(){unsafe{
-    let _h=init();
+    init();
     assert!(!local_candidate(Wait{token:99,..SELECTED}));
     assert!(local_candidate(STALE),"stale local row is a candidate only");
     assert!(!local_retained(STALE));
@@ -337,8 +339,8 @@ fn local_candidate_never_authorizes_missing_foreign_duplicate_or_executing_recei
 }}
 #[test]
 fn ordinary_cursor_is_independent_of_held_owner() { unsafe {
-    let mut h=init();
-    redrive_waits(&mut h);
+    init();
+    redrive_waits();
     assert_eq!(attempts(),vec![(FOREIGN,STATUS_SUCCESS)]);
     assert_eq!(WAIT_CURSOR.load(Ordering::Relaxed),1);
     assert!(!WAITS[1].as_ref().unwrap().reply_entered);
@@ -346,112 +348,112 @@ fn ordinary_cursor_is_independent_of_held_owner() { unsafe {
 } }
 #[test]
 fn exact_owner_with_same_triple_as_stale_row_drives_only_selected_token() { unsafe {
-    let mut h=init();
-    assert_eq!(scoped(&mut h,SELECTED),1);
+    init();
+    assert_eq!(scoped(SELECTED),1);
     assert_eq!(attempts(),vec![(SELECTED,STATUS_SUCCESS)]);
     assert_eq!(WAIT_CURSOR.load(Ordering::Relaxed),0);
     for i in [0,1] { assert!(!WAITS[i].as_ref().unwrap().reply_entered); }
     assert!(WAITS[2].as_ref().unwrap().reply_entered);
     assert!(WAIT_EXECUTING.is_empty());
     assert!(RELEASES.lock().unwrap().is_empty());
-    assert_eq!(scoped(&mut h,SELECTED),0,"ACKed wait cannot send again");
+    assert_eq!(scoped(SELECTED),0,"ACKed wait cannot send again");
     assert_eq!(attempts().len(),1);
 } }
 #[test]
 fn absent_foreign_stale_or_executing_owner_has_no_effect() { unsafe {
-    let mut h=init();
+    init();
     for wait in [Wait{route:99,..SELECTED},Wait{dispatch:99,..SELECTED},
         Wait{reply:99,..SELECTED},STALE,Wait{token:99,..SELECTED}] {
-        assert_eq!(scoped(&mut h,wait),0);
+        assert_eq!(scoped(wait),0);
     }
     WAIT_EXECUTING.push(2);
-    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(scoped(SELECTED),0);
     assert_eq!(WAIT_EXECUTING,vec![2]);
     WAIT_EXECUTING.clear();
     LIVE.lock().unwrap().retain(|w|*w!=SELECTED);
-    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(scoped(SELECTED),0);
     assert!(attempts().is_empty());
     assert_eq!(WAIT_CURSOR.load(Ordering::Relaxed),0);
     assert_eq!(WAITS.iter().filter(|w|w.is_some()).count(),3);
 } }
 #[test]
 fn unready_and_duplicate_owner_do_not_wake() { unsafe {
-    let mut h=init();
+    init();
     SIGNALS.lock().unwrap().retain(|id|*id!=SELECTED.token);
-    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(scoped(SELECTED),0);
     assert!(attempts().is_empty());
     SIGNALS.lock().unwrap().push(SELECTED.token);
     WAITS.push(Some(new_work(SELECTED)));
-    assert_eq!(scoped(&mut h,SELECTED),0,"duplicate exact ownership is contradictory");
+    assert_eq!(scoped(SELECTED),0,"duplicate exact ownership is contradictory");
     assert!(attempts().is_empty());
 } }
 #[test]
 fn certified_no_effect_preserves_selection_and_only_actual_ack_counts_progress() { unsafe {
-    let mut h=init();
+    init();
     OUTCOME.store(1,Ordering::Relaxed);
-    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(scoped(SELECTED),0);
     assert_eq!(attempts(),vec![(SELECTED,STATUS_SUCCESS)]);
     assert!(!WAITS[2].as_ref().unwrap().reply_entered);
     assert_eq!(WAITS[2].as_ref().unwrap().selected_status,Some(STATUS_SUCCESS));
     SIGNALS.lock().unwrap().retain(|id|*id!=SELECTED.token);
     OUTCOME.store(0,Ordering::Relaxed);
-    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(scoped(SELECTED),0);
     assert_eq!(attempts().len(),1);
     NOW.store(1000+WAIT_REPLY_RETRY_100NS,Ordering::Relaxed);
-    assert_eq!(scoped(&mut h,SELECTED),1);
+    assert_eq!(scoped(SELECTED),1);
     assert_eq!(attempts(),vec![(SELECTED,STATUS_SUCCESS);2]);
     assert_eq!(WAIT_CURSOR.load(Ordering::Relaxed),0);
 } }
 #[test]
 fn exact_held_late_ack_reconciles_without_releasing_the_waitwork_row(){unsafe{
-    let mut h=init();
+    init();
     OUTCOME.store(2,Ordering::Relaxed);
-    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(scoped(SELECTED),0);
     assert_eq!(attempts(),vec![(SELECTED,STATUS_SUCCESS)]);
     assert!(WAITS[2].as_ref().unwrap().reply_entered);
-    assert_eq!(scoped_reconcile(&mut h,SELECTED),0,"unknown ACK is not progress");
+    assert_eq!(scoped_reconcile(SELECTED),0,"unknown ACK is not progress");
     assert!(!CANON_ACKS.lock().unwrap().contains(&SELECTED));
     assert!(local_retained(SELECTED));
     assert!(RELEASES.lock().unwrap().is_empty());
     // Independent exact canonical receiver ACK becomes observable after refusal.
     ACKS.lock().unwrap().push(SELECTED);
-    assert_eq!(scoped_reconcile(&mut h,SELECTED),1);
+    assert_eq!(scoped_reconcile(SELECTED),1);
     assert!(CANON_ACKS.lock().unwrap().contains(&SELECTED));
     assert!(local_retained(SELECTED),"File and actor stay owned until normal semantic retirement");
     assert!(WAITS[2].as_ref().unwrap().reply_entered);
     assert!(RELEASES.lock().unwrap().is_empty());
     let observations=RECONCILIATIONS.load(Ordering::Relaxed);
-    assert_eq!(scoped_reconcile(&mut h,SELECTED),0,"already acknowledged is not new progress");
+    assert_eq!(scoped_reconcile(SELECTED),0,"already acknowledged is not new progress");
     assert_eq!(RECONCILIATIONS.load(Ordering::Relaxed),observations);
     assert_eq!(attempts().len(),1,"never send the old Reply again");
     assert_eq!(WAIT_CURSOR.load(Ordering::Relaxed),0);
     assert_eq!(exact_deadline(SELECTED),None);
     WAIT_CURSOR.store(2,Ordering::Relaxed);
-    redrive_waits(&mut h);
+    redrive_waits();
     assert!(WAITS[2].is_none());
     assert_eq!(*RELEASES.lock().unwrap(),vec![SELECTED.token]);
     assert_eq!(attempts().len(),1);
 }}
 #[test]
 fn stale_foreign_executing_or_unentered_has_no_held_ack_reconciliation(){unsafe{
-    let mut h=init();
-    assert_eq!(scoped_reconcile(&mut h,SELECTED),0,"unentered row cannot reconcile ACK");
+    init();
+    assert_eq!(scoped_reconcile(SELECTED),0,"unentered row cannot reconcile ACK");
     assert_eq!(RECONCILIATIONS.load(Ordering::Relaxed),0);
     OUTCOME.store(2,Ordering::Relaxed);
-    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(scoped(SELECTED),0);
     ACKS.lock().unwrap().push(SELECTED);
     for wait in [Wait{route:99,..SELECTED},Wait{dispatch:99,..SELECTED},
         Wait{reply:99,..SELECTED},STALE,Wait{token:99,..SELECTED}]{
-        assert_eq!(scoped_reconcile(&mut h,wait),0);
+        assert_eq!(scoped_reconcile(wait),0);
     }
     WAIT_EXECUTING.push(2);
-    assert_eq!(scoped_reconcile(&mut h,SELECTED),0);
+    assert_eq!(scoped_reconcile(SELECTED),0);
     WAIT_EXECUTING.clear();
     WAITS.push(Some(new_work(SELECTED)));
-    assert_eq!(scoped_reconcile(&mut h,SELECTED),0);
+    assert_eq!(scoped_reconcile(SELECTED),0);
     WAITS.pop();
     RETAINED.lock().unwrap().retain(|w|*w!=SELECTED);
-    assert_eq!(scoped_reconcile(&mut h,SELECTED),0);
+    assert_eq!(scoped_reconcile(SELECTED),0);
     assert_eq!(RECONCILIATIONS.load(Ordering::Relaxed),0);
     assert!(CANON_ACKS.lock().unwrap().is_empty());
     assert_eq!(attempts().len(),1);
@@ -459,13 +461,13 @@ fn stale_foreign_executing_or_unentered_has_no_held_ack_reconciliation(){unsafe{
 }}
 #[test]
 fn uncertain_entry_never_counts_as_ack_or_replays() { unsafe {
-    let mut h=init();
+    init();
     OUTCOME.store(2,Ordering::Relaxed);
-    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(scoped(SELECTED),0);
     assert_eq!(attempts(),vec![(SELECTED,STATUS_SUCCESS)]);
     assert!(WAITS[2].as_ref().unwrap().reply_entered);
     NOW.store(1000+WAIT_REPLY_RETRY_100NS,Ordering::Relaxed);
-    assert_eq!(scoped(&mut h,SELECTED),0);
+    assert_eq!(scoped(SELECTED),0);
     assert_eq!(attempts().len(),1);
     assert!(RELEASES.lock().unwrap().is_empty());
 } }

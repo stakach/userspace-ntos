@@ -4,7 +4,11 @@
 
 `DriverEntry` also opens `\\Device\\Mup` and closes it again before starting the worker. The
 executive event loop does not exist yet, so this checks that a driver's own initialization can
-block on another driver's CREATE and CLEANUP. The runner requires both results.
+block on another driver's CREATE and CLEANUP. In between it issues an unknown FSCTL, a File wait, a
+WRITE and a QUERY_INFORMATION. Mup refuses the FSCTL and the two unsupported requests, each with the
+status its source gives. It then waits 50 ms for a
+thread nothing has released, which only the timeout can end, and waits for that thread to finish.
+The runner requires every result.
 
 After registration, the worker opens `\\Device\\Mup\\ntos-probe\\share` through the real ZwCreateFile path. This triggers Mup's provider query and rerouted CREATE. For `IOCTL_REDIR_QUERY_PATH`, the fixture accepts only the `\\ntos-probe` server prefix with a retained security context, returns its UTF-16 byte length in `QUERY_PATH_RESPONSE`, and completes the actual IRP. It maintains a bounded FileObject-backed namespace entry for `\\ntos-probe\\share`, validates one buffered WRITE through Mup, and counts CREATE/CLEANUP/CLOSE. Other names and write bytes are rejected. `MupProviderEvidence` is exported for gate inspection; `DbgPrint` emits registration, accepted-query, write, and probe records.
 

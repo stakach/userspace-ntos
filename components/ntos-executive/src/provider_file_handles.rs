@@ -29,3 +29,16 @@ pub(crate) unsafe fn release_handle_reference(file_id: u64) {
         crate::service_sec_image::begin_file_cleanup_lifecycle(&mut completion, file_id);
     }
 }
+
+/// A File signal may satisfy a dispatcher wait in whichever store owns the waits now.
+pub(crate) unsafe fn select_ready_waits() {
+    use crate::service_sec_image::provider_wait_select_ready;
+    match crate::service_sec_image::registered_handler() {
+        Some(handler) => { provider_wait_select_ready(&mut handler.dispatcher_objects(None)); }
+        None => {
+            crate::dispatcher_bootstrap::with_provider_objects(|mut objects| {
+                provider_wait_select_ready(&mut objects)
+            }).expect("bootstrap owns the dispatcher stores before the handler does");
+        }
+    }
+}

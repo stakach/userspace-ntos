@@ -107,12 +107,6 @@ static ZW_LATE_ACK:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::
 static ZW_CURRENT_TOKEN:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(314);
 static ZW_EFFECTS:std::sync::atomic::AtomicU64=std::sync::atomic::AtomicU64::new(0);
 static LAST_ZW_OWNER:std::sync::Mutex<Option<(u64,u64,u64,u64)>>=std::sync::Mutex::new(None);
-mod service_sec_image {
-    static mut HANDLER: u64 = 0;
-    pub fn registry_live_handler_pointer() -> Result<*mut u64, ()> {
-        Ok(std::ptr::addr_of_mut!(HANDLER))
-    }
-}
 mod hosted_kernel_file_control {
     use super::*;
     pub(super) unsafe fn reconcile_wait_for_owner(wait:crate::win32k_glue::ServiceWaitYield)->u64 {
@@ -120,7 +114,7 @@ mod hosted_kernel_file_control {
         u64::from((wait.route,wait.dispatch,wait.reply,wait.token)==(7,107,207,314)
             && ZW_LATE_ACK.swap(false,Ordering::SeqCst))
     }
-    pub(super) unsafe fn redrive_wait_for_owner(_: &mut u64, wait: crate::win32k_glue::ServiceWaitYield)->u64 {
+    pub(super) unsafe fn redrive_wait_for_owner(wait: crate::win32k_glue::ServiceWaitYield)->u64 {
         use std::sync::atomic::Ordering;
         let owner=(wait.route,wait.dispatch,wait.reply,wait.token);
         *LAST_ZW_OWNER.lock().unwrap()=Some(owner);

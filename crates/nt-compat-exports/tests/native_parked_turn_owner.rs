@@ -402,6 +402,7 @@ pub mod driver_launch {
         *FILE_ENTRY_TIMER.lock().unwrap()
     }
 
+    pub unsafe fn hosted_zw_wait_timer(_: nt_time::TimeSnapshot) -> Option<(u64,u64)> { None }
     pub unsafe fn queued_callback_zw_wait_timer(_: nt_time::TimeSnapshot) -> Option<Option<(u64,u64)>> {
         let Some(QueuedCallbackRootAction::ServiceOwnedWait(selector)) = *ACTION.lock().unwrap()
             else { return None; };

@@ -202,6 +202,8 @@ __declspec(dllimport) NTSTATUS __stdcall ZwCreateFile(HANDLE *, uint32_t,
     uint32_t, uint32_t, void *, uint32_t);
 __declspec(dllimport) NTSTATUS __stdcall ZwFsControlFile(HANDLE, HANDLE, void *, void *,
     IO_STATUS_BLOCK *, uint32_t, void *, uint32_t, void *, uint32_t);
+__declspec(dllimport) NTSTATUS __stdcall ZwQueryInformationFile(HANDLE, IO_STATUS_BLOCK *,
+    void *, uint32_t, uint32_t);
 __declspec(dllimport) NTSTATUS __stdcall ZwWriteFile(HANDLE, HANDLE, void *, void *,
     IO_STATUS_BLOCK *, void *, uint32_t, int64_t *, uint32_t *);
 __declspec(dllimport) NTSTATUS __stdcall ZwWaitForSingleObject(HANDLE, uint8_t, int64_t *);
@@ -971,15 +973,51 @@ static NTSTATUS OpenMupFromDriverEntry(void)
     IO_STATUS_BLOCK iosb = {0};
     HANDLE handle = NULL;
     DbgPrint("[mup-driver-entry-open] begin\n");
-    NTSTATUS status = ZwCreateFile(&handle, FILE_TRAVERSE | SYNCHRONIZE, &attrs, &iosb,
+    NTSTATUS status = ZwCreateFile(&handle, FILE_TRAVERSE | FILE_WRITE_DATA | SYNCHRONIZE, &attrs, &iosb,
                                    NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
                                    FILE_OPEN, FILE_DIRECTORY_FILE, NULL, 0);
     DbgPrint("[mup-driver-entry-open] create status=0x%08x iosb=0x%08x handle=%u\n",
              (uint32_t)status, (uint32_t)iosb.Status, handle != NULL);
     if (!NT_SUCCESS(status)) return status;
+    /* Mup refuses all three, each with its own status, so a made-up answer would show. */
+    uint8_t byte = 0;
+    int64_t offset = 0;
+    NTSTATUS control = ZwFsControlFile(handle, NULL, NULL, NULL, &iosb,
+                                       FSCTL_MUP_REGISTER_PROVIDER + 4, NULL, 0, NULL, 0);
+    NTSTATUS waited = ZwWaitForSingleObject(handle, 0, NULL);
+    NTSTATUS written = ZwWriteFile(handle, NULL, NULL, NULL, &iosb, &byte, 1, &offset, NULL);
+    NTSTATUS queried = ZwQueryInformationFile(handle, &iosb, &offset, sizeof(offset),
+                                              FileInternalInformation);
+    DbgPrint("[mup-driver-entry-open] control=0x%08x wait=0x%08x write=0x%08x query=0x%08x\n",
+             (uint32_t)control, (uint32_t)waited, (uint32_t)written, (uint32_t)queried);
     NTSTATUS closed = ZwClose(handle);
     DbgPrint("[mup-driver-entry-open] close status=0x%08x\n", (uint32_t)closed);
     return closed;
+}
+
+static uint64_t EntryThreadRelease[3];
+
+static void __stdcall EntryThread(void *context)
+{
+    (void)context;
+    KeWaitForSingleObject(EntryThreadRelease, 0, 0, 0, NULL);
+}
+
+/* Nothing signals the thread during the first wait, so only its timeout can end it. */
+static NTSTATUS WaitForThreadFromDriverEntry(void)
+{
+    HANDLE thread = NULL;
+    int64_t timeout = -500000;
+    KeInitializeEvent(EntryThreadRelease, 1, 0);
+    NTSTATUS status = PsCreateSystemThread(&thread, 0, NULL, NULL, NULL, EntryThread, NULL);
+    if (!NT_SUCCESS(status)) return status;
+    DbgPrint("[mup-driver-entry-thread] begin\n");
+    NTSTATUS timed = ZwWaitForSingleObject(thread, 0, &timeout);
+    KeSetEvent(EntryThreadRelease, 0, 0);
+    NTSTATUS ended = ZwWaitForSingleObject(thread, 0, NULL);
+    DbgPrint("[mup-driver-entry-thread] timed=0x%08x ended=0x%08x\n",
+             (uint32_t)timed, (uint32_t)ended);
+    return ZwClose(thread);
 }
 
 NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_path)
@@ -1015,6 +1053,7 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
     driver->DriverUnload = ProviderUnload;
     ProviderDevice->Flags = (ProviderDevice->Flags | DO_BUFFERED_IO) & ~DO_DEVICE_INITIALIZING;
     status = OpenMupFromDriverEntry();
+    if (NT_SUCCESS(status)) status = WaitForThreadFromDriverEntry();
     if (!NT_SUCCESS(status)) {
         ProviderUnload(driver);
         return status;

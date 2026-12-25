@@ -247,7 +247,8 @@ mod hosted_file_capture {
 }
 struct FileCompletion;
 impl FileCompletion{fn is_signaled(&self,id:u64)->Result<bool,u32>{assert_eq!(id,FILE);assert!(FILE_REFS.load(Ordering::Relaxed)>0);Ok(FILE_SIGNALED.load(Ordering::Relaxed))}}
-struct ExecNtHandler{pm:Pm,file_completion:FileCompletion}
+unsafe fn with_provider_process_manager<R>(f: impl FnOnce(&mut Pm)->Result<R,u32>)->Result<R,u32>{f(&mut Pm)}
+unsafe fn with_file_completion<R>(f: impl FnOnce(&mut FileCompletion)->R)->R{f(&mut FileCompletion)}
 mod runtime {
     use super::*;
     fn check(route:u64,dispatch:u64,reply:u64,token:u64){assert_eq!((route,dispatch,reply,token),(ROUTE,DISPATCH,REPLY,TOKEN));}
@@ -296,6 +297,7 @@ mod runtime {
         else if REPLY_ENTERED.load(Ordering::Relaxed){Ok(Phase::ReplyEntered)}
         else{Ok(Phase::Parked)}
     }
+    pub fn retained_service_reply_acknowledged(r:u64,d:u64,p:u64,t:u64)->Result<bool,()>{check(r,d,p,t);unreachable!("this fixture runs no nested pass")}
     pub fn retained_service_reply_not_entered(r:u64,d:u64,p:u64,t:u64)->Result<bool,()>{check(r,d,p,t);Ok(!REPLY_ENTERED.load(Ordering::Relaxed))}
     pub fn acknowledge_retained_service_cancellation(r:u64,d:u64,p:u64,t:u64)->Result<(),()>{
         check(r,d,p,t);assert!(retained_service_cancelled(r,d,p,t));
@@ -338,7 +340,7 @@ fn reset(kind:u64,signaled:bool){
     CANCEL.store(false,Ordering::Relaxed);CANCEL_ROUTE.store(ROUTE,Ordering::Relaxed);CANCEL_TOKEN.store(TOKEN,Ordering::Relaxed);RETIRES.store(0,Ordering::Relaxed);NOW.store(1000,Ordering::Relaxed);
 }
 fn wait(handle:u64,code:u64,arg:u64)->Option<i32>{unsafe{submit_wait(&spawn_hosts::PumpChannel,handle,code,arg,REPLY)}}
-fn redrive(){unsafe{redrive_waits(&mut ExecNtHandler{pm:Pm,file_completion:FileCompletion})}}
+fn redrive(){unsafe{redrive_waits()}}
 fn no_effect(){assert_eq!((pending(),PARKS.load(Ordering::Relaxed),WAKES.load(Ordering::Relaxed),
     ACTORS.load(Ordering::Relaxed),FILE_REFS.load(Ordering::Relaxed),THREAD_REFS.load(Ordering::Relaxed)),(0,0,0,0,0,0));}
 #[test]
@@ -479,7 +481,6 @@ fn held_thread_wait_deadline_and_late_ack_keep_local_owner_until_ordinary_retire
         retains_wait_for_owner, wait_deadline_for_owner, receive_ready};
     let exact=win32k_glue::ServiceWaitYield {route:ROUTE,dispatch:DISPATCH,reply:REPLY,token:TOKEN};
     let stale=win32k_glue::ServiceWaitYield {token:TOKEN+1,..exact};
-    let mut handler=ExecNtHandler{pm:Pm,file_completion:FileCompletion};
     reset(2,false);
     assert_eq!(wait(HANDLE,2,(-100i64) as u64),None);
     thread_wait_owned();
@@ -487,10 +488,10 @@ fn held_thread_wait_deadline_and_late_ack_keep_local_owner_until_ordinary_retire
         assert_eq!(wait_deadline_for_owner(exact,nt_time_snapshot()),Some(1100));
         assert_eq!(wait_deadline_for_owner(stale,nt_time_snapshot()),None);
         NOW.store(1100,Ordering::Relaxed);
-        assert_eq!(redrive_wait_for_owner(&mut handler,stale),0);
+        assert_eq!(redrive_wait_for_owner(stale),0);
         assert_eq!(WAKES.load(Ordering::Relaxed),0);
         WAKE_REFUSAL.store(2,Ordering::Relaxed);
-        assert_eq!(redrive_wait_for_owner(&mut handler,exact),0);
+        assert_eq!(redrive_wait_for_owner(exact),0);
         assert_eq!(WAKES.load(Ordering::Relaxed),1);
         assert_eq!(WAKE_STATUS.load(Ordering::Relaxed),u64::from(STATUS_TIMEOUT_LOCAL));
         assert_eq!(wait_deadline_for_owner(exact,nt_time_snapshot()),None);
@@ -509,9 +510,9 @@ fn held_thread_wait_deadline_and_late_ack_keep_local_owner_until_ordinary_retire
         assert_eq!(receive_ready(exact),Ok(false),"running owner precludes receive-ready handoff");
         RUNNING.store(false,Ordering::Relaxed);
         assert_eq!(receive_ready(exact),Ok(true));
-        assert_eq!(redrive_wait_for_owner(&mut handler,exact),0,"entered Reply cannot replay");
+        assert_eq!(redrive_wait_for_owner(exact),0,"entered Reply cannot replay");
         assert_eq!(WAKES.load(Ordering::Relaxed),1);
-        redrive_waits(&mut handler);
+        redrive_waits();
     }
     thread_wait_retired();
 }

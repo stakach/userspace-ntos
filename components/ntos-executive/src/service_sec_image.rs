@@ -9407,8 +9407,10 @@ pub(crate) unsafe fn nested_hosted_file_work_ready() -> bool {
     let input = crate::driver_launch::nested_hosted_start_fdo_ready()
         || crate::driver_launch::nested_hosted_connect_forward_ready()
         || crate::driver_launch::nested_hosted_hook_forward_ready();
-    // A driver may open and close files from DriverEntry, before the handler exists (#81).
+    // A driver may use files from DriverEntry, before the handler exists (#81).
     let file_handles = crate::driver_launch::nested_hosted_driver_create_ready()
+        || crate::driver_launch::nested_hosted_kernel_file_read_query_ready()
+        || crate::driver_launch::nested_hosted_driver_zw_file_ready()
         || crate::driver_launch::nested_hosted_file_lifecycle_work_ready()
         || crate::hosted_routed_file_close_work::nested_work_ready();
     if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 {
@@ -9426,7 +9428,6 @@ pub(crate) unsafe fn nested_hosted_file_work_ready() -> bool {
         || crate::driver_launch::nested_hosted_query_information_ready()
         || crate::driver_launch::nested_hosted_lower_pnp_ready()
         || crate::driver_launch::nested_hosted_lower_file_ready()
-        || crate::driver_launch::nested_hosted_kernel_file_read_query_ready()
         || crate::driver_launch::nested_hosted_win32k_async_read_ready()
         || crate::driver_launch::nested_win32k_source_work_ready()
         || crate::provider_section_broker::nested_work_ready()
@@ -9444,7 +9445,9 @@ unsafe fn nested_child_ready_bits() -> u64 {
         | bit!(1, crate::driver_launch::nested_hosted_connect_forward_ready())
         | bit!(2, crate::driver_launch::nested_hosted_hook_forward_ready())
         | bit!(3, crate::driver_launch::nested_hosted_driver_create_ready())
+        | bit!(13, crate::driver_launch::nested_hosted_kernel_file_read_query_ready())
         | bit!(15, crate::driver_launch::nested_hosted_file_lifecycle_work_ready())
+        | bit!(23, crate::driver_launch::nested_hosted_driver_zw_file_ready())
         | bit!(16, crate::hosted_routed_file_close_work::nested_work_ready());
     if SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) == 0 {
         return input | bit!(18, crate::provider_section_broker::bootstrap_capture_ready());
@@ -9458,7 +9461,6 @@ unsafe fn nested_child_ready_bits() -> u64 {
         | bit!(10, crate::driver_launch::nested_hosted_query_information_ready())
         | bit!(11, crate::driver_launch::nested_hosted_lower_pnp_ready())
         | bit!(12, crate::driver_launch::nested_hosted_lower_file_ready())
-        | bit!(13, crate::driver_launch::nested_hosted_kernel_file_read_query_ready())
         | bit!(14, crate::driver_launch::nested_hosted_win32k_async_read_ready())
         | bit!(17, crate::driver_launch::nested_win32k_source_work_ready())
         | bit!(18, crate::provider_section_broker::nested_work_ready())
@@ -9631,6 +9633,10 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
         }
         if nested_runner(&mut pass, crate::driver_launch::nested_hosted_driver_create_ready(),
             || unsafe { crate::driver_launch::redrive_nested_hosted_driver_create() }) { return (pass, true); }
+        if nested_runner(&mut pass, crate::driver_launch::nested_hosted_kernel_file_read_query_ready(),
+            || unsafe { crate::driver_launch::redrive_nested_hosted_kernel_file_read_query() }) { return (pass, true); }
+        if nested_runner(&mut pass, crate::driver_launch::nested_hosted_driver_zw_file_ready(),
+            || unsafe { crate::driver_launch::redrive_nested_hosted_driver_zw_file() }) { return (pass, true); }
         if nested_runner(&mut pass, crate::driver_launch::nested_hosted_file_lifecycle_work_ready(),
             || crate::driver_launch::redrive_nested_hosted_file_lifecycle_work()) { return (pass, true); }
         if nested_runner(&mut pass, crate::hosted_routed_file_close_work::nested_work_ready(),
@@ -9668,7 +9674,9 @@ pub(crate) unsafe fn redrive_nested_hosted_file_work()
         return (pass, true);
     }
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_kernel_file_read_query_ready(),
-        || unsafe { crate::driver_launch::redrive_nested_hosted_kernel_file_read_query(handler) }) { return (pass, true); }
+        || unsafe { crate::driver_launch::redrive_nested_hosted_kernel_file_read_query() }) { return (pass, true); }
+    if nested_runner(&mut pass, crate::driver_launch::nested_hosted_driver_zw_file_ready(),
+        || unsafe { crate::driver_launch::redrive_nested_hosted_driver_zw_file() }) { return (pass, true); }
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_win32k_async_read_ready(),
         || unsafe { crate::driver_launch::redrive_nested_hosted_win32k_async_read(handler) }) { return (pass, true); }
     if nested_runner(&mut pass, crate::driver_launch::nested_hosted_file_lifecycle_work_ready(),

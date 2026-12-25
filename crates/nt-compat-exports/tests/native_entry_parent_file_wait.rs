@@ -510,16 +510,10 @@ const CASES: &str = r#"
 // Controlled final Reply sink: the actual WaitWork selection/ACK behavior is
 // executed separately in native_zw_file_wait_exact_owner. No parent restore.
 thread_local!{ static SCOPED_SENDS: Cell<u64> = const { Cell::new(0) }; }
-mod service_sec_image {
-    static mut HANDLER:u64=0;
-    pub fn registry_live_handler_pointer()->Result<*mut u64,()> {
-        Ok(std::ptr::addr_of_mut!(HANDLER))
-    }
-}
 mod hosted_kernel_file_control {
     use super::*;
     pub unsafe fn reconcile_wait_for_owner(_:win32k_glue::ServiceWaitYield)->u64 {0}
-    pub unsafe fn redrive_wait_for_owner(_: &mut u64,wait:win32k_glue::ServiceWaitYield)->u64 {
+    pub unsafe fn redrive_wait_for_owner(wait:win32k_glue::ServiceWaitYield)->u64 {
         assert_eq!(wait,expected_wait());
         if PARKED_CHILD.with(Cell::get)!=Some((wait.reply,wait.token)){return 0;}
         SCOPED_SENDS.with(|v|v.set(v.get()+1));

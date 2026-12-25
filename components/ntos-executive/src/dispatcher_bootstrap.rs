@@ -13,6 +13,8 @@ static mut BOOTSTRAP: nt_user_host::bootstrap_store::BootstrapStore<DispatcherBo
 static mut HOSTED_TIMER_PROGRESS: nt_time::DeferredTimerProgress =
     nt_time::DeferredTimerProgress::new();
 static mut REARM: nt_time::DeferredRearm = nt_time::DeferredRearm::new();
+/// An owner only the runtime loop serves can fall due here; it arms once, not after every pass.
+static mut DUE_OWNERS: nt_driver_start::DueOwnerGuard = nt_driver_start::DueOwnerGuard::new();
 
 pub(crate) unsafe fn is_owned() -> bool {
     (&*core::ptr::addr_of!(BOOTSTRAP)).is_owned()
@@ -119,10 +121,12 @@ unsafe fn scan_owned_timer_work(
 pub(crate) unsafe fn next_deadline(now: nt_time::TimeSnapshot) -> Result<Option<(u64, u64)>, u32> {
     const STATUS_DEVICE_BUSY: u32 = 0x8000_0011;
     let _delivery = TIMER_DELIVERY_GATE.try_enter().ok_or(STATUS_DEVICE_BUSY)?;
-    collect_owned_deadline(now)
+    collect_owned_deadlines(now).map(nt_time::earliest_deadline)
 }
 
-unsafe fn collect_owned_deadline(now: nt_time::TimeSnapshot) -> Result<Option<(u64, u64)>, u32> {
+unsafe fn collect_owned_deadlines(
+    now: nt_time::TimeSnapshot,
+) -> Result<[(Option<u64>, u64); timer_deadline::OWNER_COUNT], u32> {
     let owner = (&*core::ptr::addr_of!(BOOTSTRAP))
         .with_ref(|seed| {
             Ok::<_, u32>(timer_deadline::OwnerDeadlines {
@@ -130,8 +134,8 @@ unsafe fn collect_owned_deadline(now: nt_time::TimeSnapshot) -> Result<Option<(u
                     seed.dispatcher.provider_timers.as_ref(),
                     now,
                 ),
-                // WaitWork settlement needs the installed live root handler.
-                hosted_zw_wait: None,
+                hosted_zw_wait: crate::driver_launch::hosted_zw_wait_timer(now)
+                    .map(|(deadline, _)| deadline),
                 hosted_file_entry_zw_wait: None,
                 // These stores are created only after take() transfers the dispatcher to runtime.
                 user_timer: None,
@@ -143,7 +147,7 @@ unsafe fn collect_owned_deadline(now: nt_time::TimeSnapshot) -> Result<Option<(u
             })
         })
         .map_err(|_| 0xC000_00A3u32)??;
-    Ok(timer_deadline::next(now, owner))
+    Ok(timer_deadline::owners(now, owner))
 }
 
 /// Called only after the retained scheduler's effects, with no dispatcher/PM references alive.
@@ -158,8 +162,20 @@ pub(crate) unsafe fn prepare_receive() -> Result<(), u32> {
     let Some(request) = (&*core::ptr::addr_of!(REARM)).pending() else {
         return Ok(());
     };
+    // Both samples start from the committed identity: collecting twice is not arming twice.
+    let committed = *core::ptr::addr_of!(DUE_OWNERS);
+    let mut observed = committed;
     nt_time::reconcile_rearm(
-        || collect_owned_deadline(nt_time_snapshot()),
+        || {
+            let now = nt_time_snapshot();
+            let owners = collect_owned_deadlines(now)?;
+            let wal = driver_launch::system_wal_batch_timer_publication(now.monotonic_100ns)
+                .map(|publication| (DELAY_TIMER_SOURCE_SYSTEM_WAL_BATCH, publication));
+            let wait = driver_launch::hosted_zw_wait_timer(now)
+                .map(|(_, token)| (DELAY_TIMER_SOURCE_HOSTED_ZW_WAIT, token));
+            observed = committed;
+            Ok::<_, u32>(observed.select_with_publications(now.monotonic_100ns, &owners, &[wal, wait]))
+        },
         || delay_timer_init().then_some(()).ok_or(0xC000_00A3),
         |(deadline, source)| {
             delay_timer_program(deadline, source)
@@ -167,6 +183,7 @@ pub(crate) unsafe fn prepare_receive() -> Result<(), u32> {
                 .ok_or(0xC000_0001)
         },
     )?;
+    *core::ptr::addr_of_mut!(DUE_OWNERS) = observed;
     assert!(
         (&mut *core::ptr::addr_of_mut!(REARM)).complete(request),
         "bootstrap rearm lost its request"
