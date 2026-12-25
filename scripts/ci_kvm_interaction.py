@@ -1334,6 +1334,9 @@ class InteractionRunner:
                 or proof.image_name != frame or not proof.image_sha256.strip()
                 or START_CONSOLE_TITLE.search(proof.ocr_text) is None):
             return False
+        if proof.search_rect is not None:
+            # Start is open over the console and still painting: look again within this step.
+            return False
         if self._begin_foreground_transient(frame, proof.image_sha256):
             return True
         raise RuntimeError("titled foreground console lacks exact wait proof")
