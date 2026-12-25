@@ -19590,7 +19590,6 @@ unsafe fn release_hosted_thread_win32_context(
     tid: u64,
     handler: &mut ExecNtHandler,
 ) -> bool {
-    const STATUS_DEVICE_NOT_READY: u32 = 0xC000_00A3;
     let Some(pi) = handler.hosted_thread_pi_for_tid(tid) else {
         trace_hosted_thread_retire_gate(tid, b"win32-no-pi", 0);
         return false;
@@ -19654,25 +19653,33 @@ unsafe fn release_hosted_thread_win32_context(
         } else {
             0
         };
-        let win32k_glue::Win32kDispatchOutcome::Known { value: status, completed } = win32k_glue::win32k_dispatch_ps_provider_command(
-            win32k_subsystem::PS_WIN32_PROVIDER_THREAD_EXIT,
-            expected,
-            flags,
-            client,
-        );
-        if !completed && status as u32 == nt_process::STATUS_PENDING {
-            // Parked in a provider wait and retained for this retirement; not a failure.
-            trace_hosted_thread_retire_gate(tid, b"win32-thread-pending", status);
-            return false;
-        }
-        if !completed || status as u32 != 0 {
-            trace_hosted_thread_retire_gate(tid, b"win32-thread-refused", status);
-            print_str(b"[ps-win32-exit] thread callout failed tid=");
-            print_u64(tid);
-            print_str(b" status=0x");
-            print_hex(if completed { status as u32 } else { STATUS_DEVICE_NOT_READY });
-            print_str(b"\n");
-            return false;
+        use nt_user_host::provider_ps_exit_retry::PsThreadExitOutcome;
+        use service_sec_image::kernel_provider_activation::exit_win32_thread;
+        match exit_win32_thread(client, expected, flags) {
+            Ok(PsThreadExitOutcome::Exited) => {}
+            Ok(PsThreadExitOutcome::NoEffectBusy) => {
+                // Kept with this exact thread; the service loop sends it once the page is free.
+                trace_hosted_thread_retire_gate(tid, b"win32-thread-page-busy", expected);
+                return false;
+            }
+            Ok(PsThreadExitOutcome::Entered) => {
+                // Parked in a provider wait and retained for this retirement; not a failure.
+                trace_hosted_thread_retire_gate(tid, b"win32-thread-entered", expected);
+                return false;
+            }
+            Ok(PsThreadExitOutcome::Refused(status)) => {
+                trace_hosted_thread_retire_gate(tid, b"win32-thread-refused", u64::from(status));
+                print_str(b"[ps-win32-exit] thread callout failed tid=");
+                print_u64(tid);
+                print_str(b" status=0x");
+                print_hex(status);
+                print_str(b"\n");
+                return false;
+            }
+            Err(_) => {
+                trace_hosted_thread_retire_gate(tid, b"win32-thread-owner", expected);
+                return false;
+            }
         }
         if !handler
             .pm

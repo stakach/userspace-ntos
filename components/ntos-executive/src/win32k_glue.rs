@@ -8017,20 +8017,9 @@ pub(crate) struct Win32kDispatchEvidence {
     pub(crate) dispatch_context_present: bool,
 }
 
-pub(crate) unsafe fn win32k_dispatch_ps_provider_command(
-    command: u64,
-    expected_provider_state: u64,
-    flags: u64,
-    client: Win32kClientContext,
-) -> Win32kDispatchOutcome {
-    win32k_dispatch_ps_provider_command_observed(
-        command, expected_provider_state, flags, client,
-    ).observed.outcome
-}
-
-/// PROCESS_EXIT uses the complete pre-entry observation. The physical dispatch and request
-/// identity are captured at this boundary, before its caller decides whether another entry
-/// can ever be attempted. Thread exit still consumes only the legacy outcome above.
+/// Both exits use the complete pre-entry observation. The physical dispatch and request
+/// identity are captured at this boundary, before the caller decides whether another entry
+/// can ever be attempted.
 pub(crate) unsafe fn win32k_dispatch_ps_provider_command_observed(
     command: u64,
     expected_provider_state: u64,
@@ -8076,7 +8065,7 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command_observed(
         let result = KernelJobResult::new();
         let native = crate::initial_system_driver_caller();
         let mut entered = false;
-        // #614: classify a process-exit Busy without treating a numeric status as entry proof.
+        // #614: classify an exit Busy without treating a numeric status as entry proof.
         let job_phase = core::cell::Cell::new(0u64);
         let mut execute = |mut channel: crate::spawn_hosts::PumpChannel, lane, publication| {
             // The client fields describe the attached Ps target. The retained kernel
@@ -8107,12 +8096,10 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command_observed(
             [command, expected_provider_state, flags, 0], None, None,
             client, win32k_subsystem::WIN32K_REQUEST_PS_RETIREMENT, true,
             Some(&mut entered), Some(&mut execute), None, None,
-            (command == win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT)
-                .then_some(&mut dispatch_context),
+            Some(&mut dispatch_context),
             Some(&mut pre_entry_busy), DispatchMode::Standard,
         );
-        if command == win32k_subsystem::PS_WIN32_PROVIDER_PROCESS_EXIT
-            && matches!(outcome, Win32kDispatchOutcome::Known { value, completed: false }
+        if matches!(outcome, Win32kDispatchOutcome::Known { value, completed: false }
                 if value == u64::from(nt_process::STATUS_DEVICE_BUSY))
         {
             static BUSY_TRACES: AtomicU64 = AtomicU64::new(0);
@@ -8138,8 +8125,8 @@ pub(crate) unsafe fn win32k_dispatch_ps_provider_command_observed(
                     nt_user_callback::SharedPageCurrentHolder::UncertainReservation(id) =>
                         (5, id.dispatch_id),
                 };
-                print_str(b"[ps-win32-exit-busy-614] stage/provider-entry/pi/pid/gen/tid/badge/dispatch/receipt/dispatch-entered/job-phase/holder-after-kind/holder-after-dispatch=");
-                for value in [stage, effect, u64::from(client.pi), client.pid, client.generation,
+                print_str(b"[ps-win32-exit-busy-614] command/stage/provider-entry/pi/pid/gen/tid/badge/dispatch/receipt/dispatch-entered/job-phase/holder-after-kind/holder-after-dispatch=");
+                for value in [command, stage, effect, u64::from(client.pi), client.pid, client.generation,
                     client.tid, client.badge, dispatch_id,
                     pre_entry_busy.map_or(0, |receipt| receipt.identity.dispatch_id),
                     u64::from(entered), job_phase.get(), holder_kind, holder_dispatch]
