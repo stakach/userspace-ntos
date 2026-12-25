@@ -44,6 +44,7 @@ thread_local! {
     pub static CHILD_PENDING: Cell<bool> = const { Cell::new(true) };
     pub static BLOCKING_RECEIVES: Cell<u32> = const { Cell::new(0) };
     pub static HELD_ZW_OWNER: Cell<bool> = const { Cell::new(false) };
+    pub static ADD_DEVICE_TURN: Cell<bool> = const { Cell::new(false) };
     pub static READY_ZW_TOKEN: Cell<Option<u64>> = const { Cell::new(None) };
     pub static NEXT_ZW_CALL: Cell<Option<u64>> = const { Cell::new(None) };
     pub static WAITING_PARENT: Cell<bool> = const { Cell::new(false) };
@@ -91,6 +92,7 @@ pub enum ReceiveOutcome {
     AutonomousContained,
     AutonomousRootRetained(u64),
     RetainedZwWaitReady(ReceiveScope),
+    HeldRootCall,
     Empty,
 }
 
@@ -241,7 +243,8 @@ pub mod crate_paths {
     pub mod service_sec_image {
         pub struct Snapshot { pub add_device_exclusive: bool, pub queued_callback_exclusive: bool }
         pub unsafe fn parked_turn_snapshot() -> Snapshot {
-            Snapshot { add_device_exclusive: false, queued_callback_exclusive: false }
+            Snapshot { add_device_exclusive: super::super::ADD_DEVICE_TURN.with(std::cell::Cell::get),
+                queued_callback_exclusive: false }
         }
         pub unsafe fn held_settlement_owner() -> Option<u32> {
             super::super::HELD_ZW_OWNER.with(std::cell::Cell::get).then_some(1)
@@ -375,6 +378,35 @@ fn foreign_component_call_is_retained_without_selecting_this_wait(){
     assert!(matches!(outcome,ReceiveOutcome::Message((7,..))));
     assert_eq!(BLOCKING_RECEIVES.with(Cell::get),2);
     assert_eq!(READY_ZW_TOKEN.with(Cell::get),Some(36));
+}
+/// KVM 51747017188: an AddDevice turn held the root, the i8042 START's lane made the Call its
+/// acknowledged wait needed, and the root blocked again with no timer armed.
+#[test]
+fn a_call_under_a_held_root_returns_to_its_selection_pass(){
+    for (scope,turn,owner) in [
+        (ReceiveScope::HeldExecutor,true,false),
+        (ReceiveScope::HeldExecutor,false,true),
+        (ReceiveScope::OrdinaryExecutor,false,true),
+    ]{
+        held_zw(scope,None,Some(35));
+        ADD_DEVICE_TURN.with(|v|v.set(turn));
+        HELD_ZW_OWNER.with(|v|v.set(owner));
+        let outcome=unsafe{receive_waiting(0,true,scope)};
+        assert!(matches!(outcome,ReceiveOutcome::HeldRootCall),"{scope:?}: {outcome:?}");
+        assert_eq!(BLOCKING_RECEIVES.with(Cell::get),1,"{scope:?}: blocked behind ready work");
+    }
+    ADD_DEVICE_TURN.with(|v|v.set(false));
+}
+/// Nothing holds the root, or the caller cannot run a pass: the Call waits in its row.
+#[test]
+fn a_call_without_a_held_root_keeps_receiving(){
+    for (scope,owner) in [(ReceiveScope::HeldExecutor,false),(ReceiveScope::Isolated,true)]{
+        held_zw(scope,None,Some(35));
+        HELD_ZW_OWNER.with(|v|v.set(owner));
+        let outcome=unsafe{receive_waiting(0,true,scope)};
+        assert!(matches!(outcome,ReceiveOutcome::Message((7,..))),"{scope:?}: {outcome:?}");
+        assert_eq!(BLOCKING_RECEIVES.with(Cell::get),2);
+    }
 }
 #[test]
 fn stale_held_receipt_excludes_physical_receive(){
@@ -512,7 +544,7 @@ fn a_refused_receive_child_ack_is_contained() {
     let stdout = String::from_utf8_lossy(&run.stdout);
     assert!(run.status.success(), "receive after a refused child ACK:\n{}{}",
         stdout, String::from_utf8_lossy(&run.stderr));
-    assert!(stdout.contains("test result: ok. 17 passed"), "every case ran:\n{stdout}");
+    assert!(stdout.contains("test result: ok. 19 passed"), "every case ran:\n{stdout}");
 }
 
 #[test]

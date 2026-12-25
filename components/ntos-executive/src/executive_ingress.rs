@@ -28,6 +28,12 @@ impl ReceiveScope {
     fn restores_waiting_parent(self) -> bool {
         matches!(self, Self::OrdinaryExecutor | Self::HeldExecutor)
     }
+
+    /// Whether this receive's caller answers an outcome without a message with a selection
+    /// pass. The scoped waits do too, but only for their own exact wait.
+    fn runs_selection_pass(self) -> bool {
+        matches!(self, Self::OrdinaryExecutor | Self::HeldExecutor)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -59,6 +65,9 @@ pub(crate) enum ReceiveOutcome {
     /// The selected held owner's exact next Call (or late ACK) is now ready.
     /// No new root message was delivered and no provider was entered.
     RetainedZwWaitReady(ReceiveScope),
+    /// A component Call was filed while a turn or settlement owner holds the root. That owner
+    /// may have been waiting for it, and only a selection pass can run it (#1098).
+    HeldRootCall,
 }
 
 /// What the retained page-busy boundary retry found. It never polls, so it has no message.
@@ -198,6 +207,7 @@ impl ReceiveOutcome {
             Self::RetainedZwWaitReady(_) =>
                 panic!("retained Zw wait requires the outer service boundary"),
             Self::Empty => panic!("only a parked turn's poll can find no message"),
+            Self::HeldRootCall => panic!("a held root's Call requires the outer service boundary"),
             Self::AutonomousContained | Self::AutonomousRootRetained(_) =>
                 panic!("autonomous containment requires the outer executor"),
             Self::RetainedFailure(_) => {
@@ -525,11 +535,12 @@ pub(crate) unsafe fn receive_waiting(
         // Autonomous Calls stay retained and unadmitted while that ownership is live, while a
         // held Receive parent awaits its child, and while a held settlement owner (a queued
         // callback, a File pump or a CONNECT pump) holds a provider parent (#382 S2, #709).
+        let turns = crate::service_sec_image::parked_turn_snapshot();
+        let root_held = turns.add_device_exclusive || turns.queued_callback_exclusive
+            || crate::service_sec_image::held_settlement_owner().is_some();
         if !runtime::receive_child_pending()
             && !crate::writable_fs::volume_owner::owns_volume()
-            && !crate::service_sec_image::parked_turn_snapshot().add_device_exclusive
-            && !crate::service_sec_image::parked_turn_snapshot().queued_callback_exclusive
-            && crate::service_sec_image::held_settlement_owner().is_none()
+            && !root_held
         {
             if scope == ReceiveScope::OrdinaryExecutor {
                 match runtime::service_autonomous_at_root() {
@@ -593,6 +604,10 @@ pub(crate) unsafe fn receive_waiting(
             runtime::Arrival::Notification(message) => {
                 return ReceiveOutcome::Message(materialize(message))
             }
+            // The scoped waits test their own readiness above. Any other held owner learns of
+            // its Call from a selection pass: one pass for each arrival, so this cannot spin.
+            runtime::Arrival::Call { .. } if root_held && scope.runs_selection_pass() =>
+                return ReceiveOutcome::HeldRootCall,
             runtime::Arrival::Hosted | runtime::Arrival::Call { .. } => {}
         }
     }

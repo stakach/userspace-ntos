@@ -150,11 +150,12 @@ fn autonomous_calls_stay_retained_while_a_settlement_owner_is_held() {
         .find("match runtime::service_autonomous_at_root()")
         .expect("ordinary autonomous servicing");
     let opened = EXECUTIVE_INGRESS[..gate]
-        .rfind("if !runtime::receive_child_pending()")
+        .rfind("let root_held =")
         .unwrap();
+    let gated = &EXECUTIVE_INGRESS[opened..gate];
     assert!(
-        EXECUTIVE_INGRESS[opened..gate]
-            .contains("crate::service_sec_image::held_settlement_owner().is_none()"),
+        gated.contains("crate::service_sec_image::held_settlement_owner().is_some()")
+            && gated.contains("&& !root_held"),
         "a held CONNECT or File pump leaves autonomous servicing open"
     );
     let legacy = EXECUTIVE_INGRESS[gate..].find("match runtime::service_autonomous()")
