@@ -194,7 +194,7 @@ pub(crate) unsafe fn claim_relation_header_recheck(id: u64) -> Option<SnapshotCl
 }
 
 /// A retained registry mutation may claim only its own authenticated header recheck.
-/// The caller separately requires the normally published native storage route.
+/// The caller separately requires a route registry storage may use.
 pub(crate) unsafe fn claim_registry_header_recheck(id: u64) -> Option<SnapshotClaim> {
     snapshot_storage::claim_storage_io_for(id)
 }

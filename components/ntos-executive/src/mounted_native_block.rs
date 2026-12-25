@@ -1331,14 +1331,18 @@ unsafe fn service_entered() -> usize {
     };
     let claim = crate::driver_launch::native_storage_relation_recheck_id()
         .and_then(|id| crate::writable_fs::native_snapshot_io::claim_relation_header_recheck(id))
-        .or_else(|| crate::writable_fs::native_snapshot_io::claim_retained_relation_wal_io());
+        .or_else(|| crate::writable_fs::native_snapshot_io::claim_retained_relation_wal_io())
+        // The relation waits for the registry owner ahead of it, whose storage is served here.
+        .or_else(|| storage_relation_waits_for_registry()
+            .then(|| crate::writable_fs::native_snapshot_io::claim_next_native_snapshot_io())
+            .flatten());
     let Some(claim) = claim.map(WorkClaim::Snapshot) else { return settled; };
     settled.saturating_add(dispatch_claim(route, claim, wal_authority).progress())
 }
 
 /// Under a parked Receive parent, drain an already-entered physical command through its exact
 /// completion/ACK. When that single slot is vacant, admit only the selected registry owner's
-/// command under the normally published native route.
+/// command under the published native route, or the one its waiting relation lends.
 unsafe fn service_registry_exact(
     id: u64,
     selected: fn() -> Option<u64>,
@@ -1351,9 +1355,9 @@ unsafe fn service_registry_exact(
     if (&*core::ptr::addr_of!(PENDING)).is_some() {
         return poll_pending();
     }
-    let Some(route) = native_disk_relation::native_storage_route() else { return 0; };
+    let Some((route, authority)) = registry_storage_route() else { return 0; };
     let Some(claim) = claim(id) else { return 0; };
-    dispatch_claim(route, WorkClaim::Snapshot(claim), None).progress()
+    dispatch_claim(route, WorkClaim::Snapshot(claim), authority).progress()
 }
 
 /// A parked reserve holder may free the occupied slot through its existing physical owner.
@@ -1368,6 +1372,13 @@ unsafe fn pending_settleable_for_holder() -> bool {
     })
 }
 
+/// A mounted sector the outer owner would serve before the background holder. None can be
+/// served while the route is hidden, so a queued one does not hold the holder back.
+fn sector_ahead_of_holder() -> Option<bool> {
+    if native_disk_relation::native_storage_route().is_none() { return Some(false); }
+    crate::mounted_volume::mounted_sector_claimable()
+}
+
 /// What a nested frame may do for the background snapshot owner that holds the reserve.
 /// Foreground admission keeps priority over the single physical slot. A terminal foreground
 /// command occupying it can be settled by its exact physical owner without claiming new work.
@@ -1379,7 +1390,7 @@ pub(super) unsafe fn background_holder_ready(scope: BackgroundHolderScope) -> bo
     if SERVICE_ACTIVE.load(Ordering::Acquire)
         || (scope == BackgroundHolderScope::ParkedRetryParent
             && crate::spawn_hosts::shared_ingress::owner::runtime::running_lane().is_some())
-        || native_disk_relation::native_storage_route().is_none()
+        || registry_storage_route().is_none()
         || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve()
     {
         return false;
@@ -1387,7 +1398,7 @@ pub(super) unsafe fn background_holder_ready(scope: BackgroundHolderScope) -> bo
     scope.step(
         (&*core::ptr::addr_of!(PENDING)).is_some(),
         pending_settleable_for_holder(),
-        crate::mounted_volume::mounted_sector_claimable(),
+        sector_ahead_of_holder(),
         crate::writable_fs::native_snapshot_io::background_outer_io_queued(),
     ) != crate::outer_native_io::BackgroundHolderStep::None
 }
@@ -1506,12 +1517,12 @@ pub(super) unsafe fn service_background_holder(scope: BackgroundHolderScope) -> 
     // Revalidate the independent holder and root scope before borrowing its slot.
     if (scope == BackgroundHolderScope::ParkedRetryParent
             && crate::spawn_hosts::shared_ingress::owner::runtime::running_lane().is_some())
-        || native_disk_relation::native_storage_route().is_none()
+        || registry_storage_route().is_none()
         || !crate::writable_fs::native_snapshot_io::background_owner_holds_reserve()
     {
         return 0;
     }
-    let sector = crate::mounted_volume::mounted_sector_claimable();
+    let sector = sector_ahead_of_holder();
     match scope.step(
         (&*core::ptr::addr_of!(PENDING)).is_some(),
         pending_settleable_for_holder(),
@@ -1543,13 +1554,13 @@ pub(super) unsafe fn service_background_holder(scope: BackgroundHolderScope) -> 
             progress
         }
         BackgroundHolderStep::Enter => {
-            let Some(route) = native_disk_relation::native_storage_route() else { return 0; };
+            let Some((route, authority)) = registry_storage_route() else { return 0; };
             let Some(claim) = crate::writable_fs::native_snapshot_io::claim_background_snapshot_io()
             else {
                 HOLDER_CLAIM_MISS.fetch_add(1, Ordering::Relaxed);
                 return 0;
             };
-            let progress = dispatch_claim(route, WorkClaim::Snapshot(claim), None).progress();
+            let progress = dispatch_claim(route, WorkClaim::Snapshot(claim), authority).progress();
             if progress == 0 { HOLDER_DISPATCH_ZERO.fetch_add(1, Ordering::Relaxed); }
             if progress != 0 && scope == BackgroundHolderScope::ParkedRetryParent
                 && sector == Some(true)

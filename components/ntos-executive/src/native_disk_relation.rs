@@ -336,6 +336,14 @@ pub(crate) fn retained_native_storage_recheck_route() -> Option<NativeStorageRou
     unsafe { (*core::ptr::addr_of!(NATIVE_STORAGE_PUBLICATION)).retained_recheck_route() }
 }
 
+/// The mounted route registry storage may use, published or lent by its waiting relation.
+pub(super) fn registry_storage_route(relation_waits_for_registry: bool) -> Option<NativeStorageRoute> {
+    unsafe {
+        (*core::ptr::addr_of!(NATIVE_STORAGE_PUBLICATION))
+            .registry_storage_route(relation_waits_for_registry)
+    }
+}
+
 pub(crate) fn initial_native_storage_route() -> Option<NativeStorageRoute> {
     unsafe {
         match *core::ptr::addr_of!(NATIVE_STORAGE_PUBLICATION) {
