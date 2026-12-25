@@ -11141,6 +11141,80 @@ pub unsafe fn rtl_open_current_user(desired_access: u32, key_handle: *mut u64) -
     unsafe { open_registry_path_units(&fallback[..fallback_len], desired_access, key_handle) }
 }
 
+/// The units of a `REG_MULTI_SZ` value of a key under the current user's. Empty when the key or
+/// the value is missing, unreadable or of another type.
+///
+/// # Safety
+/// On-target hosted-process syscalls.
+#[cfg(target_arch = "x86_64")]
+pub(crate) unsafe fn current_user_multi_string(key: &str, value: &str) -> alloc::vec::Vec<u16> {
+    const KEY_QUERY_VALUE: u32 = 1;
+    const KEY_VALUE_PARTIAL_INFORMATION: u64 = 2;
+    const DATA: usize = 12;
+    const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+    const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
+
+    let key: alloc::vec::Vec<u16> = key.encode_utf16().collect();
+    let value: alloc::vec::Vec<u16> = value.encode_utf16().collect();
+    let mut information = alloc::vec::Vec::<u8>::new();
+    // SAFETY: every pointer names a live local for the length of its call.
+    let status = unsafe {
+        let mut user = 0u64;
+        if !nt_success_u32(rtl_open_current_user(KEY_QUERY_VALUE, &mut user)) {
+            return alloc::vec::Vec::new();
+        }
+        let (mut oa, mut us) = ([0u8; 0x30], [0u8; 0x10]);
+        build_oa(oa.as_mut_ptr(), us.as_mut_ptr(), user, key.as_ptr(), key.len());
+        let mut handle = 0u64;
+        let opened = syscall4(
+            SSN_NT_OPEN_KEY,
+            (&mut handle as *mut u64) as u64,
+            u64::from(KEY_QUERY_VALUE),
+            oa.as_ptr() as u64,
+            0,
+        ) as u32;
+        close_if_nonzero(user);
+        if !nt_success_u32(opened) {
+            return alloc::vec::Vec::new();
+        }
+        let mut name_slot = [0u64; 2];
+        let name = inline_unicode_string(&mut name_slot, &value);
+        // The value may grow between sizing and reading.
+        let status = loop {
+            let mut needed = 0u32;
+            let status = syscall6(
+                SSN_NT_QUERY_VALUE_KEY,
+                handle,
+                name,
+                KEY_VALUE_PARTIAL_INFORMATION,
+                information.as_mut_ptr() as u64,
+                information.len() as u64,
+                (&mut needed as *mut u32) as u64,
+            ) as u32;
+            let short = matches!(status, STATUS_BUFFER_OVERFLOW | STATUS_BUFFER_TOO_SMALL);
+            if !short || needed as usize <= information.len() {
+                break status;
+            }
+            information.resize(needed as usize, 0);
+        };
+        close_if_nonzero(handle);
+        status
+    };
+    let field = |at: usize| {
+        let bytes = information.get(at..at + 4)?;
+        Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+    };
+    if status != 0 || field(4) != Some(REG_MULTI_SZ) {
+        return alloc::vec::Vec::new();
+    }
+    let length = field(8).unwrap_or(0) as usize;
+    let data = information.get(DATA..).unwrap_or(&[]);
+    data[..length.min(data.len())]
+        .chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+        .collect()
+}
+
 /// `RtlFormatCurrentUserKeyPath(PUNICODE_STRING)` live body. Formats the effective token SID path
 /// and allocates the returned buffer from the process heap.
 ///

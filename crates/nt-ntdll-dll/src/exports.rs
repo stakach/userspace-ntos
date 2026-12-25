@@ -28,7 +28,9 @@ pub(crate) use alloc::vec::Vec;
 use core::ffi::{c_void, VaList};
 use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use crate::locale_name_exports::{terminated_units, NativeLocales};
 use crate::process_lock::ProcessLock;
+use nt_ntdll::rtl::locale_name::Locales;
 use nt_ntdll::rtl;
 use nt_ntdll_layout::{ListEntry, Peb, RtlRelativeNameU, RtlpCurDirRef, Teb, UnicodeString};
 
@@ -47,7 +49,6 @@ const STATUS_INVALID_PARAMETER: NtStatus = 0xC000_000D;
 const STATUS_INVALID_ADDRESS: NtStatus = 0xC000_0141;
 const STATUS_NOT_SUPPORTED: NtStatus = 0xC000_00BB;
 const STATUS_INVALID_PARAMETER_1: NtStatus = 0xC000_00EF;
-const STATUS_INVALID_PARAMETER_3: NtStatus = 0xC000_00F1;
 const STATUS_INVALID_HANDLE: NtStatus = 0xC000_0008;
 const STATUS_ACCESS_VIOLATION: NtStatus = 0xC000_0005;
 const STATUS_ACCESS_DENIED: NtStatus = 0xC000_0022;
@@ -220,7 +221,7 @@ static mut NLS_OEM_DEFAULT_CHAR: u8 = b'?';
 static mut NLS_UNICODE_DEFAULT_CHAR: u16 = b'?' as u16;
 
 #[cfg(target_arch = "x86_64")]
-unsafe fn current_teb() -> u64 {
+pub(crate) unsafe fn current_teb() -> u64 {
     let teb: u64;
     // SAFETY: target TEB self-pointer lives at GS:[0x30].
     unsafe {
@@ -9478,6 +9479,7 @@ pub unsafe extern "system" fn ldr_shutdown_thread() -> NtStatus {
             crate::process_heap_free(expansion_slots);
         }
         shutdown_thread_fls(teb_address);
+        crate::ui_language_exports::free_thread_languages(teb_address);
         let fiber = {
             let teb = &mut *(teb_address as *mut Teb);
             if teb.has_fiber_data == 0 {
@@ -9999,11 +10001,17 @@ unsafe fn decode_res_name<'a>(
     }
 }
 
+/// The LCID of a NUL-terminated locale name, neutral ones included.
+unsafe fn locale_name_lcid(name: *const u16) -> Option<u32> {
+    let table = NativeLocales.table().ok()?;
+    Some(table.by_name(unsafe { terminated_units(name) })?.lcid)
+}
+
 unsafe fn ldr_res_language_id(language: usize) -> Result<usize, NtStatus> {
     if language <= 0xffff {
         return Ok(language);
     }
-    let Some(lcid) = (unsafe { rtl_supported_locale_name_to_lcid(language as *const u16) }) else {
+    let Some(lcid) = (unsafe { locale_name_lcid(language as *const u16) }) else {
         return Err(STATUS_RESOURCE_LANG_NOT_FOUND);
     };
     Ok((lcid & 0xffff) as usize)
@@ -10034,7 +10042,7 @@ unsafe fn ldr_res_write_culture_name(
     let lcid = if language <= 0xffff {
         language as u32
     } else {
-        match unsafe { rtl_supported_locale_name_to_lcid(language as *const u16) } {
+        match unsafe { locale_name_lcid(language as *const u16) } {
             Some(lcid) => lcid,
             None => {
                 unsafe { core::ptr::write_unaligned(culture_name_length, 0) };
@@ -10042,7 +10050,8 @@ unsafe fn ldr_res_write_culture_name(
             }
         }
     };
-    let Some(locale) = rtl_supported_lcid_to_locale(lcid) else {
+    let entry = NativeLocales.table().ok().and_then(|table| table.by_lcid(lcid));
+    let Some(locale) = entry.map(|entry| entry.name) else {
         unsafe { core::ptr::write_unaligned(culture_name_length, 0) };
         return;
     };
@@ -10055,10 +10064,9 @@ unsafe fn ldr_res_write_culture_name(
     }
 
     let out = culture_name as *mut u16;
-    for (i, &byte) in locale.iter().enumerate() {
-        unsafe { core::ptr::write_unaligned(out.add(i), byte as u16) };
+    for (i, unit) in locale.units().chain([0]).enumerate() {
+        unsafe { core::ptr::write_unaligned(out.add(i), unit) };
     }
-    unsafe { core::ptr::write_unaligned(out.add(locale.len()), 0) };
 }
 
 unsafe fn ldr_res_zero_access_outputs(
@@ -22068,293 +22076,6 @@ pub unsafe extern "system" fn rtl_get_product_info(
     }
 }
 
-unsafe fn rtl_copy_preferred_ui_languages(
-    kind: rtl::locale::PreferredUiLanguageKind,
-    flags: u32,
-    count: *mut u32,
-    buffer: *mut u16,
-    size: *mut u32,
-) -> NtStatus {
-    if count.is_null() || size.is_null() {
-        return STATUS_INVALID_PARAMETER;
-    }
-
-    // SAFETY: `size` is a required in/out pointer per the ABI contract.
-    let capacity = unsafe { *size };
-    let query = rtl::locale::query_preferred_ui_languages(kind, flags, !buffer.is_null(), capacity);
-
-    // SAFETY: required writable pointers were validated above.
-    unsafe {
-        *count = query.count;
-        *size = query.required;
-    }
-
-    if query.status == STATUS_SUCCESS && !query.units.is_empty() {
-        // SAFETY: query_preferred_ui_languages only returns payload when the supplied capacity is
-        // large enough for the whole multi-string.
-        unsafe {
-            core::ptr::copy_nonoverlapping(query.units.as_ptr(), buffer, query.units.len());
-        }
-    }
-
-    query.status
-}
-
-/// `RtlGetSystemPreferredUILanguages(ULONG Flags, ULONG Reserved, PULONG Count, PWSTR Buffer,
-/// PULONG Size) -> NTSTATUS` — return the system UI language list. Until registry-backed MUI
-/// policy exists, the real process default is the built-in en-US / 0409 list.
-///
-/// # Safety
-/// `count` and `size` must be writable. `buffer`, when non-null, must hold `*size` WCHARs.
-#[export_name = "RtlGetSystemPreferredUILanguages"]
-pub unsafe extern "system" fn rtl_get_system_preferred_ui_languages(
-    flags: u32,
-    _reserved: u32,
-    count: *mut u32,
-    buffer: *mut u16,
-    size: *mut u32,
-) -> NtStatus {
-    unsafe {
-        rtl_copy_preferred_ui_languages(
-            rtl::locale::PreferredUiLanguageKind::System,
-            flags,
-            count,
-            buffer,
-            size,
-        )
-    }
-}
-
-/// `RtlGetThreadPreferredUILanguages(ULONG Flags, PULONG Count, PWSTR Buffer, PULONG Size)`.
-///
-/// # Safety
-/// `count` and `size` must be writable. `buffer`, when non-null, must hold `*size` WCHARs.
-#[export_name = "RtlGetThreadPreferredUILanguages"]
-pub unsafe extern "system" fn rtl_get_thread_preferred_ui_languages(
-    flags: u32,
-    count: *mut u32,
-    buffer: *mut u16,
-    size: *mut u32,
-) -> NtStatus {
-    unsafe {
-        rtl_copy_preferred_ui_languages(
-            rtl::locale::PreferredUiLanguageKind::Thread,
-            flags,
-            count,
-            buffer,
-            size,
-        )
-    }
-}
-
-/// `RtlGetUserPreferredUILanguages(ULONG Flags, ULONG Reserved, PULONG Count, PWSTR Buffer,
-/// PULONG Size)`.
-///
-/// # Safety
-/// `count` and `size` must be writable. `buffer`, when non-null, must hold `*size` WCHARs.
-#[export_name = "RtlGetUserPreferredUILanguages"]
-pub unsafe extern "system" fn rtl_get_user_preferred_ui_languages(
-    flags: u32,
-    _reserved: u32,
-    count: *mut u32,
-    buffer: *mut u16,
-    size: *mut u32,
-) -> NtStatus {
-    unsafe {
-        rtl_copy_preferred_ui_languages(
-            rtl::locale::PreferredUiLanguageKind::User,
-            flags,
-            count,
-            buffer,
-            size,
-        )
-    }
-}
-
-const RTL_LOCALE_ALLOW_NEUTRAL_NAMES: u32 = 0x0000_0002;
-const NLS_VALID_LOCALE_MASK: u32 = 0x000f_ffff;
-const LOCALE_INVARIANT: u32 = 0x0000_007f;
-const LOCALE_USER_DEFAULT: u32 = 0x0000_0400;
-const LOCALE_SYSTEM_DEFAULT: u32 = 0x0000_0800;
-const LOCALE_CUSTOM_DEFAULT: u32 = 0x0000_0c00;
-const LOCALE_CUSTOM_UI_DEFAULT: u32 = 0x0000_1400;
-const LCID_EN_NEUTRAL: u32 = 0x0000_0009;
-const LCID_EN_US: u32 = 0x0000_0409;
-
-fn rtl_locale_is_neutral(lcid: u32) -> bool {
-    const MAX_PRIMARY_LANGUAGE: u32 = 0x3ff;
-    const MAX_BASIC_LCID: u32 = 0x5fff;
-    ((lcid <= MAX_PRIMARY_LANGUAGE) && (lcid != LOCALE_INVARIANT))
-        || lcid == 0x0460
-        || ((lcid & 0xffff) > MAX_BASIC_LCID)
-}
-
-fn rtl_supported_lcid_to_locale(lcid: u32) -> Option<&'static [u8]> {
-    match lcid {
-        LOCALE_INVARIANT => Some(b""),
-        LCID_EN_NEUTRAL => Some(b"en"),
-        LCID_EN_US => Some(b"en-US"),
-        _ => None,
-    }
-}
-
-unsafe fn rtl_copy_ascii_locale(locale_name: PUnicodeString, ascii: &[u8]) -> NtStatus {
-    if locale_name.is_null() || unsafe { (*locale_name).buffer == 0 } {
-        return STATUS_INVALID_PARAMETER_2;
-    }
-    let required = (ascii.len() + 1) * 2;
-    if unsafe { (*locale_name).maximum_length as usize } < required {
-        return STATUS_BUFFER_TOO_SMALL;
-    }
-    let buffer = unsafe { (*locale_name).buffer as *mut u16 };
-    for (i, &byte) in ascii.iter().enumerate() {
-        unsafe { core::ptr::write(buffer.add(i), byte as u16) };
-    }
-    unsafe {
-        core::ptr::write(buffer.add(ascii.len()), 0);
-        (*locale_name).length = (ascii.len() * 2) as u16;
-    }
-    STATUS_SUCCESS
-}
-
-unsafe fn rtl_locale_name_matches(locale_name: *const u16, ascii: &[u8]) -> bool {
-    for (i, &byte) in ascii.iter().enumerate() {
-        let unit = unsafe { core::ptr::read(locale_name.add(i)) };
-        let mut got = unit;
-        if (b'A' as u16..=b'Z' as u16).contains(&got) {
-            got += b'a' as u16 - b'A' as u16;
-        }
-        let mut want = byte as u16;
-        if (b'A' as u16..=b'Z' as u16).contains(&want) {
-            want += b'a' as u16 - b'A' as u16;
-        }
-        if got != want {
-            return false;
-        }
-    }
-    unsafe { core::ptr::read(locale_name.add(ascii.len())) == 0 }
-}
-
-unsafe fn rtl_supported_locale_name_to_lcid(locale_name: *const u16) -> Option<u32> {
-    if unsafe { core::ptr::read(locale_name) } == 0 {
-        return Some(LOCALE_INVARIANT);
-    }
-    if unsafe { rtl_locale_name_matches(locale_name, b"en-US") } {
-        return Some(LCID_EN_US);
-    }
-    if unsafe { rtl_locale_name_matches(locale_name, b"en") } {
-        return Some(LCID_EN_NEUTRAL);
-    }
-    None
-}
-
-/// `RtlLcidToLocaleName(LCID Lcid, PUNICODE_STRING LocaleName, ULONG Flags,
-/// BOOLEAN AllocateDestinationString)`.
-///
-/// The current NLS policy plane exposes invariant, neutral English, and en-US. Default LCIDs resolve
-/// to en-US; unsupported valid LCIDs fail with the same parameter class ReactOS uses for table miss.
-///
-/// # Safety
-/// `locale_name` is a writable UNICODE_STRING whose buffer is supplied by the caller.
-#[export_name = "RtlLcidToLocaleName"]
-pub unsafe extern "system" fn rtl_lcid_to_locale_name(
-    mut lcid: u32,
-    locale_name: PUnicodeString,
-    flags: u32,
-    _allocate_destination_string: u8,
-) -> NtStatus {
-    if flags & !RTL_LOCALE_ALLOW_NEUTRAL_NAMES != 0 {
-        return STATUS_INVALID_PARAMETER_3;
-    }
-    if lcid & !NLS_VALID_LOCALE_MASK != 0 {
-        return STATUS_INVALID_PARAMETER_1;
-    }
-    if flags & RTL_LOCALE_ALLOW_NEUTRAL_NAMES == 0 && rtl_locale_is_neutral(lcid) {
-        return STATUS_INVALID_PARAMETER_1;
-    }
-
-    match lcid {
-        LOCALE_USER_DEFAULT | LOCALE_SYSTEM_DEFAULT | LOCALE_CUSTOM_DEFAULT => lcid = LCID_EN_US,
-        LOCALE_CUSTOM_UI_DEFAULT => return STATUS_UNSUCCESSFUL,
-        _ => {}
-    }
-
-    let Some(locale) = rtl_supported_lcid_to_locale(lcid) else {
-        return STATUS_INVALID_PARAMETER_1;
-    };
-    unsafe { rtl_copy_ascii_locale(locale_name, locale) }
-}
-
-/// `RtlLocaleNameToLcid(PCWSTR LocaleName, PLCID Lcid, ULONG Flags)`.
-///
-/// Case-insensitive mapping for the locale names currently supported by the kernel NLS policy:
-/// `en-US`, neutral `en`, and invariant empty string.
-///
-/// # Safety
-/// `locale_name` is NUL-terminated and `lcid` is writable.
-#[export_name = "RtlLocaleNameToLcid"]
-pub unsafe extern "system" fn rtl_locale_name_to_lcid(
-    locale_name: *const u16,
-    lcid: *mut u32,
-    flags: u32,
-) -> NtStatus {
-    if locale_name.is_null() {
-        return STATUS_INVALID_PARAMETER_1;
-    }
-    if lcid.is_null() {
-        return STATUS_INVALID_PARAMETER_2;
-    }
-    if flags & !0x3 != 0 {
-        return STATUS_INVALID_PARAMETER_3;
-    }
-
-    let Some(found) = (unsafe { rtl_supported_locale_name_to_lcid(locale_name) }) else {
-        return STATUS_INVALID_PARAMETER_1;
-    };
-    if flags & RTL_LOCALE_ALLOW_NEUTRAL_NAMES == 0 && rtl_locale_is_neutral(found) {
-        return STATUS_INVALID_PARAMETER_1;
-    }
-    unsafe { *lcid = found };
-    STATUS_SUCCESS
-}
-
-/// `RtlLCIDToCultureName(LCID Lcid, PUNICODE_STRING String) -> BOOLEAN`.
-///
-/// ReactOS forwards this to `RtlLcidToLocaleName` with neutral names allowed.
-///
-/// # Safety
-/// `string` is a writable `UNICODE_STRING` whose buffer is supplied by the caller.
-#[export_name = "RtlLCIDToCultureName"]
-pub unsafe extern "system" fn rtl_lcid_to_culture_name(lcid: u32, string: PUnicodeString) -> u8 {
-    let status =
-        unsafe { rtl_lcid_to_locale_name(lcid, string, RTL_LOCALE_ALLOW_NEUTRAL_NAMES, 0) };
-    u8::from(status == STATUS_SUCCESS)
-}
-
-/// `RtlCultureNameToLCID(PCUNICODE_STRING String, PLCID Lcid) -> BOOLEAN`.
-///
-/// # Safety
-/// `string` is a readable `UNICODE_STRING`; `lcid` is writable.
-#[export_name = "RtlCultureNameToLCID"]
-pub unsafe extern "system" fn rtl_culture_name_to_lcid(
-    string: PCUnicodeString,
-    lcid: *mut u32,
-) -> u8 {
-    if string.is_null() || lcid.is_null() {
-        return 0;
-    }
-    let buffer = unsafe { (*string).buffer as *const u16 };
-    if buffer.is_null() || unsafe { core::ptr::read(buffer) } == 0 {
-        return 0;
-    }
-
-    let Some(found) = (unsafe { rtl_supported_locale_name_to_lcid(buffer) }) else {
-        return 0;
-    };
-    unsafe { *lcid = found };
-    1
-}
-
 /// `RtlConvertLCIDToString(LCID Lcid, ULONG Base, ULONG Padding, PWSTR Result, ULONG Size)
 /// -> NTSTATUS`.
 ///
@@ -30376,13 +30097,6 @@ pub unsafe extern "C" fn export_anchor() {
         rtl_get_version as *const () as usize,
         rtl_get_nt_version_numbers as *const () as usize,
         rtl_get_product_info as *const () as usize,
-        rtl_get_system_preferred_ui_languages as *const () as usize,
-        rtl_get_thread_preferred_ui_languages as *const () as usize,
-        rtl_get_user_preferred_ui_languages as *const () as usize,
-        rtl_lcid_to_locale_name as *const () as usize,
-        rtl_locale_name_to_lcid as *const () as usize,
-        rtl_lcid_to_culture_name as *const () as usize,
-        rtl_culture_name_to_lcid as *const () as usize,
         rtl_convert_lcid_to_string as *const () as usize,
         rtl_verify_version_info as *const () as usize,
         rtl_get_current_processor_number as *const () as usize,
