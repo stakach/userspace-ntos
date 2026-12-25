@@ -16,7 +16,8 @@ except ImportError:
     from ci_kvm_cursor import HOVER_ARROW_FOOTPRINT, locate_cursor
 
 
-OCR_PUNCT_PREFIX = r"[ \t]*[^\w\s]{0,3}[ \t]*"
+# `\w` counts the underscore as a letter; OCR reads a console's left edge as one.
+OCR_PUNCT_PREFIX = r"[ \t]*(?:[^\w\s]|_){0,3}[ \t]*"
 COMMAND = re.compile(r"(?im)^" + OCR_PUNCT_PREFIX + r"[a-z]:\\[^\r\n>]*>[ \t]*ver[ \t]*$")
 # A painted block cursor can OCR as one or two commas on an unreturned input
 # line. prove_ver_input also checks the same frame's cursor pixels before
