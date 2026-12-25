@@ -75,7 +75,7 @@ mechanism, and alias land atomically. No unsupported service is exported with a 
 failure body.
 
 Current frontier (2026-12-25): 349 of the 372 baseline names are exported and 23 remain absent. The
-ledger records 177 implemented, 58 alias, 61 exported-untested, 53 exported-unsupported, 17 planned,
+ledger records 179 implemented, 60 alias, 61 exported-untested, 49 exported-unsupported, 17 planned,
 and 6 ABI-blocked rows. The fixed 372-name baseline and classification hashes remain unchanged.
 Group notes below describe behaviour; the catalog state is authoritative for test coverage.
 
@@ -92,9 +92,9 @@ Group notes below describe behaviour; the catalog state is authoritative for tes
 | `K-alpc` | 6 | Create, connect, accept and send/wait/receive are implemented: our ntdll calls them on `ALPC_SSN_BASE` (0x700), native ingress routes them to the port service before the service table, and they share the classic-LPC port core without ever falling back to LPC. DisconnectPort keeps its LiberNT extension number and is routed the same way; it severs the connection, loses parked replies, and posts one `LPC_PORT_CLOSED` to the server when the client disconnects. ImpersonateClientOfPort is routed from its LiberNT number too: the port service reports the exact sender (process, thread and both activation generations) of the request the server holds, the port must carry `ALPC_PORFLG_ALLOWIMPERSONATION`, a recycled sender is `STATUS_INVALID_CID`, and the client's dynamic token is installed through the classic-LPC impersonation steps; static-QoS connections answer `STATUS_NOT_SUPPORTED` until connect captures their token. The 17 other ALPC services are reserved services the dispatcher answers with `STATUS_NOT_SUPPORTED` until each lands (#657). |
 | `K-nls` | 2 | Initialize maps authoritative system NLS data and returns base/default LCID/size. Section lookup caches the requested real type/id mapping and reports unknown types or IDs exactly. |
 | `K-time` | 6 | UUID allocation persists monotonic time/sequence/node state. Timer query supports only exact-size `TimerBasicInformation`. Resolution calls expose actual scheduler increments, maintain per-process requests, and recompute global resolution; a clearing process with no request gets `STATUS_TIMER_RESOLUTION_NOT_SET`. Profiling and auxiliary-counter conversion must affect real clock domains or return a defined unsupported status. |
-| `K-system` | 6 | CurrentProcessorNumber reports the current logical CPU. Initial SystemInformationEx classes are logical-processor relationships, CPU sets, idle cycles, and supported architectures with class-specific length failures. Firmware query uses the real platform store. Debug requires privilege and per-command sizes. ETW/trace needs real session/event state and never drops work with success. |
+| `K-system` | 6 | CurrentProcessorNumber reports the current logical CPU. Initial SystemInformationEx classes are logical-processor relationships, CPU sets, idle cycles, and supported architectures with class-specific length failures. Firmware variables come from the real platform store: on a PC the one variable is `LastKnownGood`, kept in CMOS, and every other name fails with `STATUS_UNSUCCESSFUL`. Debug requires privilege and per-command sizes. ETW/trace needs real session/event state and never drops work with success. |
 | `K-ktm` | 3 | Create/commit/rollback operate on typed transaction and participant state with timeout, legal transitions, isolation, prepare/commit/rollback, and wait semantics. Fake handles and dropped success are prohibited. |
-| `K-arch` | 1 | Native x64 SetLdtEntries returns the architecture's defined failure. Descriptor validation is added only with a real WOW64 LDT contract; fake success is not compatibility. |
+| `K-arch` | 1 | Native x64 SetLdtEntries returns `STATUS_NOT_IMPLEMENTED`, as Windows and Wine do. Descriptor validation is added only with a real WOW64 LDT contract; fake success is not compatibility. |
 
 Twenty-seven names retain their ReactOS `sysfuncs.lst` SSNs:
 
