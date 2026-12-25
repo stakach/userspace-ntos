@@ -47,6 +47,19 @@ class VerPollTests(unittest.TestCase):
             self.assertEqual(early.error, "typed ver and response not both visible")
             self.assertTrue(prove_ver_result(frames["late"]).passed)
 
+    def test_result_beside_desktop_icons_passes(self):
+        """KVM 51838090283: the caption-anchored crop kept a strip of the icon labels
+        beside the window, and OCR then read `User>ver` as `Userover`."""
+        raw = gzip.decompress(
+            (FIXTURE.parent / "ver_beside_icons_51838090283.ppm.gz").read_bytes())
+        self.assertEqual(
+            hashlib.sha256(raw).hexdigest(),
+            "6e6f86fd1e2c6d6088cff5ac788ce78d3f237b9b1c7162a091138158768d94bc")
+        with tempfile.TemporaryDirectory() as directory:
+            frame = Path(directory) / "frame.ppm"
+            frame.write_bytes(raw)
+            self.assertTrue(prove_ver_result(frame).passed)
+
     def test_shipped_ver_step_is_a_bounded_poll(self):
         step = shipped_ver_step()
         self.assertIn("readiness_poll_seconds", step)

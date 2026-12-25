@@ -42,6 +42,8 @@ FAULT_RECORDS = (
     ("main spawn quarantine", re.compile(rb"^\[sec-image-main\] fatal [^\r\n]*", re.M)),
     ("primary publication refusal", re.compile(rb"^\[sec-init\] primary publication refused stage=[^\r\n]*", re.M)),
     ("service-loop exit", re.compile(rb"\[service-loop-exit\] reason=[^\r\n]*")),
+    ("paging file refused", re.compile(
+        rb"NtCreatePagingFile\([^\r\n]*\) failed with [0-9A-F]+")),
     ("kernel panic", re.compile(rb"PANIC: [^\r\n]*\.rs:[0-9]+")),
     ("kernel halt", re.compile(rb"System halted due to unrecoverable error")),
 )

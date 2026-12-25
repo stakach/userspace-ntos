@@ -1583,7 +1583,12 @@ def prove_ver_result(image):
     if proof.passed or proof.fatal or READY_TITLE.search(proof.ocr_text) is None:
         return proof
     transcript = proof.ocr_text
-    for crop in _title_anchored_console_crops(image):
+    windows = _title_anchored_console_crops(image)
+    # The window crop can keep a strip of the desktop beside it, whose icon labels spoil the
+    # first glyphs of a line. The console's own text area cannot.
+    interiors = [(left + 8, top + 28, right - 24, bottom - 8)
+                 for left, top, right, bottom in windows]
+    for crop in [*windows, *interiors]:
         try:
             frame = crop_ppm(image, *crop)
             result = subprocess.run(
