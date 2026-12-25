@@ -52,17 +52,20 @@ pub struct SectorFetch {
 impl SectorFetch {
     const fn exact(sectors: u32) -> Self { Self { lead: 0, sectors, block: 0 } }
 
-    /// The whole blocks around a file-data request smaller than one. Blocks divide clusters, so
-    /// they hold no sector outside the clusters the request already covers.
+    /// The whole blocks around a file-data request smaller than one. A block is a run of volume
+    /// sectors and may hold other files' clusters: each read proves its own chain before it uses
+    /// a sector. Blocks count from the data area and never pass the end of the volume.
     fn around(geometry: FatPathGeometry, request: FatRangeRequest, sectors: u32, max: u32) -> Self {
-        let exact = Self::exact(sectors);
-        let block = DATA_BLOCK_SECTORS.min(geometry.sectors_per_cluster);
-        let Some(offset) = request.sector.checked_sub(geometry.data_start_sector) else { return exact; };
-        if request.kind != FatRangeRequestKind::Data || sectors >= block
-            || geometry.sectors_per_cluster % block != 0 { return exact; }
-        let lead = offset % block;
-        let whole = (lead + sectors).next_multiple_of(block);
-        if whole > max { exact } else { Self { lead, sectors: whole, block } }
+        const BLOCK: u32 = DATA_BLOCK_SECTORS;
+        let whole = || {
+            if request.kind != FatRangeRequestKind::Data || sectors >= BLOCK { return None; }
+            let lead = request.sector.checked_sub(geometry.data_start_sector)? % BLOCK;
+            let whole = (lead + sectors).next_multiple_of(BLOCK);
+            let end = (request.sector - lead).checked_add(whole)?;
+            (whole <= max && end <= geometry.total_sectors)
+                .then_some(Self { lead, sectors: whole, block: BLOCK })
+        };
+        whole().unwrap_or(Self::exact(sectors))
     }
 }
 
@@ -194,28 +197,39 @@ impl ReadCompletions {
         Ok(())
     }
 
+    /// Claim exactly the sectors the oldest unclaimed read needs next.
     pub fn claim_next(&mut self) -> Option<ReadSectorClaim> {
-        self.claim_next_bounded(32)
+        let index = self.next_claimable()?;
+        self.claim_entry(index, 32, SectorFetch::exact)
     }
 
     /// The caller supplies the live transport's numeric sector ceiling. FAT and data claims
-    /// retain the same exact generation and completion owner regardless of that ceiling.
+    /// retain the same exact generation and completion owner regardless of that ceiling. A small
+    /// data claim fetches whole blocks, which the caller may keep.
     pub fn claim_next_bounded(&mut self, max_sectors: u32) -> Option<ReadSectorClaim> {
         if max_sectors == 0 { return None; }
-        let index = self.entries.iter().position(|entry| entry.cursor.is_some()
-            && entry.claimed.is_none() && entry.terminal.is_none())?;
-        self.claim_entry(index, max_sectors)
+        let index = self.next_claimable()?;
+        let geometry = self.entries[index].cursor.as_ref()?.geometry();
+        let request = self.entries[index].cursor.as_ref()?.request()?;
+        self.claim_entry(index, max_sectors,
+            |sectors| SectorFetch::around(geometry, request, sectors, max_sectors))
     }
 
-    fn claim_entry(&mut self, index: usize, max_sectors: u32) -> Option<ReadSectorClaim> {
+    fn next_claimable(&self) -> Option<usize> {
+        self.entries.iter().position(|entry| entry.cursor.is_some()
+            && entry.claimed.is_none() && entry.terminal.is_none())
+    }
+
+    fn claim_entry(&mut self, index: usize, max_sectors: u32,
+        fetch: impl FnOnce(u32) -> SectorFetch) -> Option<ReadSectorClaim>
+    {
         let generation = self.next_generation.checked_add(1)?;
         let entry = &mut self.entries[index];
         let cursor = entry.cursor.as_ref()?;
         let request = cursor.request()?;
         let sectors = cursor.contiguous_data_sectors(max_sectors).unwrap_or(1);
         let claim = ReadSectorClaim { irp: entry.irp, mount: entry.mount, file: entry.file,
-            request, sectors, fetch: SectorFetch::around(cursor.geometry(), request, sectors, max_sectors),
-            generation };
+            request, sectors, fetch: fetch(sectors), generation };
         self.next_generation = generation;
         entry.claimed = Some(claim);
         Some(claim)
@@ -231,7 +245,7 @@ impl ReadCompletions {
         while self.entries[index].terminal.is_none() {
             let request = self.entries[index].cursor.as_ref()?.request()?;
             let sector = held(request)?;
-            let claim = self.claim_entry(index, 1)?;
+            let claim = self.claim_entry(index, 1, SectorFetch::exact)?;
             self.complete_sectors(claim, Ok(&sector)).ok()?;
         }
         let entry = self.entries.swap_remove(index);
@@ -820,6 +834,28 @@ mod tests {
         let mut output = [0; 4];
         reads.copy(11, 0, &mut output).unwrap();
         assert_eq!(output, [1, 2, 3, 4]);
+    }
+
+    /// The boot volume has one-sector clusters. Its small reads share blocks all the same: a block
+    /// is a run of volume sectors, and each read proves which of them belong to its file.
+    #[test]
+    fn a_block_spans_clusters_and_stays_inside_the_volume() {
+        let geometry = FatPathGeometry { fat_start_sector: 1, data_start_sector: 10,
+            total_sectors: 30, sectors_per_cluster: 1 };
+        let mut reads = ReadCompletions::new();
+        reads.capture_range(11, 7, 9, geometry, 13, 0, 76, None).unwrap();
+        let claim = reads.claim_next_bounded(32).unwrap();
+        assert_eq!((claim.request.sector, claim.sectors), (21, 1));
+        assert_eq!(claim.shared_data_block(), Some((18, 8)));
+        assert_eq!(claim.block_read_operation(0), Some(BlockOperation::Read { lba: 18, sectors: 8 }));
+        reads.complete_sectors(claim, Ok(&[3; 4096])).unwrap();
+
+        // The next block would end at sector 34, past the last one.
+        reads.capture_range(12, 7, 9, geometry, 20, 0, 76, None).unwrap();
+        let last = reads.claim_next_bounded(32).unwrap();
+        assert_eq!(last.request.sector, 28);
+        assert_eq!(last.shared_data_block(), None);
+        assert_eq!(last.block_read_operation(0), Some(BlockOperation::Read { lba: 28, sectors: 1 }));
     }
 
     #[test]

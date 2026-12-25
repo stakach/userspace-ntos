@@ -2,7 +2,7 @@
 
 use alloc::vec::Vec;
 
-/// Sectors in a full block. A volume with smaller clusters uses its cluster size.
+/// Sectors in a block, whatever the size of the clusters.
 pub const DATA_BLOCK_SECTORS: u32 = 8;
 
 struct Block<K> {
@@ -16,6 +16,10 @@ struct Block<K> {
 /// [`InstalledMetadataSectorCache`](crate::InstalledMetadataSectorCache): `K` identifies the
 /// mount and provider generation, only an exact authenticated read may publish, and the caller
 /// invalidates before anything can change the installed layer.
+///
+/// A block is a run of volume sectors, so it can hold clusters outside the installed layer, such
+/// as a paging file's, and those bytes may be old. A caller must look up only a sector that a
+/// proven cluster chain of an installed file names.
 pub struct InstalledDataBlocks<K> {
     blocks: Vec<Block<K>>,
     capacity: usize,
