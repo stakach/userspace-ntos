@@ -85,6 +85,8 @@ def verify(text):
     gui_query, _ = unique(gui + r"PID-QUERY actual=0x00000000 expected=0x00000000",
                           "GUI PID query")
     gui_begin, gui_pid = unique(gui + r"BEGIN pid=([1-9]\d*)", "GUI begin")
+    read_probe, _ = unique(gui + r"READ-PROBE valid=1 kernel-input=0 output=unchanged",
+                           "ProbeForRead refusal")
     call, _ = unique(gui + r"CALL output=0x8", "invalid-output call")
     post_query, _ = unique(gui +
                            r"POST-CALL-PID-QUERY actual=0x00000000 expected=0x00000000",
@@ -131,7 +133,8 @@ def verify(text):
     if (fault_match["context"] is not None or restore_match["context"] is None
             or int(restore_match["context"], 16) == 0 or int(fault_match["rip"], 16) == 0):
         raise ValueError("invalid native fault or restore context")
-    order = [setup_deleted, gui_query, gui_begin, call, fault, restore, post_query,
+    order = [setup_deleted, gui_query, gui_begin, read_probe, call, fault, restore,
+             post_query,
              after, gui_pass, gui_exit]
     if any(left >= right for left, right in zip(order, order[1:])):
         raise ValueError("native fault, handler, or fixture return out of order")

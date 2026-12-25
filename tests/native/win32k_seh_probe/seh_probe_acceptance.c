@@ -9,6 +9,36 @@ _Static_assert(sizeof(XFORM) == 24, "NT AMD64 XFORM");
 IMPORT NTSTATUS NTAPI LdrLoadDll(WCHAR *, ULONG *, UNICODE_STRING *, HANDLE *);
 IMPORT int NTAPI NtGdiCombineTransform(XFORM *, const XFORM *, const XFORM *);
 
+/* The kernel's own mapping of KUSER_SHARED_DATA. win32k can read it, so only the raise in
+   ProbeForRead, which user input must pass, can make a call with it fail. */
+#define KERNEL_SHARED_DATA ((const XFORM *)0xfffff78000000000ULL)
+
+/* Combine into a marked output; `*changed` tells whether win32k wrote it. */
+static int combine_marked(const XFORM *input, const XFORM *identity, int *changed) {
+    XFORM output;
+    volatile unsigned char *bytes = (volatile unsigned char *)&output;
+    for (ULONG i = 0; i < sizeof(output); ++i) bytes[i] = 0x5a;
+    int returned = NtGdiCombineTransform(&output, input, identity);
+    *changed = 0;
+    for (ULONG i = 0; i < sizeof(output); ++i) *changed |= bytes[i] != 0x5a;
+    return returned;
+}
+
+static int read_probe_refuses(const char *fixture, const XFORM *identity) {
+    int valid_changed, kernel_changed;
+    int valid = combine_marked(identity, identity, &valid_changed);
+    int kernel = combine_marked(KERNEL_SHARED_DATA, identity, &kernel_changed);
+    char line[256], *cursor = append(line, fixture);
+    cursor = append(cursor, " READ-PROBE valid=");
+    cursor = decimal(cursor, (ULONG_PTR)(ULONG)(valid && valid_changed));
+    cursor = append(cursor, " kernel-input=");
+    cursor = decimal(cursor, (ULONG_PTR)(ULONG)kernel);
+    cursor = append(cursor, kernel_changed ? " output=changed" : " output=unchanged");
+    *cursor = 0;
+    emit(line);
+    return valid && valid_changed && !kernel && !kernel_changed;
+}
+
 void WinMainCRTStartup(void) {
     const char *fixture = "[win32k-seh-probe]";
     ULONG_PTR pid = 0;
@@ -28,6 +58,10 @@ void WinMainCRTStartup(void) {
     }
 
     const XFORM identity = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
+    if (!read_probe_refuses(fixture, &identity)) {
+        emit("[win32k-seh-probe] FAIL READ-PROBE");
+        terminate(fixture, (NTSTATUS)0xc0000001);
+    }
     emit("[win32k-seh-probe] CALL output=0x8");
     int returned = NtGdiCombineTransform((XFORM *)(ULONG_PTR)0x8, &identity, &identity);
 

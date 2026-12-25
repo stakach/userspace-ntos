@@ -38,6 +38,9 @@ impl ExecNtHandler {
                 self.consume_copy_guard(pi, info, plan)?;
                 return Err(STATUS_GUARD_PAGE_VIOLATION);
             }
+            CopyPagePlan::Resident(plan) if borrowed_client_pages::is_resident(pi, plan.page) => {
+                CopyPageAdmission::Resident
+            }
             CopyPagePlan::Resident(plan) => match plan.source {
                 VmResidencySource::Private => {
                     self.ensure_private_page_residency(pi, plan)?;
@@ -90,11 +93,8 @@ impl ExecNtHandler {
             || self.capture_process_identity(pi) != Some(process)
         { return Err(STATUS_ACCESS_VIOLATION); }
         hosted_thread_memory_access(pi as u64, address, output.len() as u64)?;
-        if address & !(PAGE_SIZE - 1) == KUSER_VA {
-            let alias = kuser_page_alias_get(pi);
-            if alias == 0 { return Err(STATUS_ACCESS_VIOLATION); }
-            core::ptr::copy_nonoverlapping(
-                (alias + address % PAGE_SIZE) as *const u8, output.as_mut_ptr(), output.len());
+        if let Some(result) = borrowed_client_pages::read(pi, address, output) {
+            result?;
         } else {
             let ctx = self.loop_ctx.and_then(|ctx| ctx.for_process(pi))
                 .ok_or(STATUS_INVALID_HANDLE)?;

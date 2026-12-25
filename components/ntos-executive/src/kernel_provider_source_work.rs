@@ -148,6 +148,31 @@ unsafe fn trace_source_work_for(
     print_str(b"\n");
 }
 
+/// The job's own service Call, while that Call is what suspends the job's lane.
+pub(super) unsafe fn own_service_wait(
+    caller: KernelProviderCaller,
+) -> Option<win32k_glue::ServiceWaitYield> {
+    let recipient = (&*core::ptr::addr_of!(ACTIVATIONS)).recipient(caller).ok()?;
+    let channel = recipient.execution_channel(caller).ok()?;
+    if authenticated_channel_caller(&channel) != Ok(caller) {
+        return None;
+    }
+    let route = ingress::channel_route(&channel).ok().flatten()?;
+    let dispatch = caller.dispatch();
+    let (reply, token) = ingress::suspending_service_wait_identity(route, dispatch)?;
+    Some(win32k_glue::ServiceWaitYield { route, dispatch, reply, token })
+}
+
+/// Whether a Ps retirement job awaits a source IOCTL that has no result yet. Only root work can
+/// finish it; a receive on the job's lane would keep that work out.
+pub(super) unsafe fn own_source_unfinished(caller: KernelProviderCaller) -> bool {
+    (&*core::ptr::addr_of!(ACTIVATIONS)).recipient(caller)
+        .is_ok_and(|recipient| recipient.ps_retirement().is_some())
+        && own_service_wait(caller).is_some_and(|wait|
+            driver_launch::hosted_kernel_win32k_source_ioctl::inline_source_unfinished(
+                wait.route, wait.dispatch, wait.reply, wait.token))
+}
+
 /// Pump preflight without effects. A Ps retirement job whose own service Call is parked on a
 /// ready, unacknowledged inline source terminal yields. A selected wait keeps its original
 /// capture; the later admission binds the exact Work before another source step can run.
@@ -241,7 +266,7 @@ pub(super) unsafe fn park(
     Ok(ParkedSourceWork { wait, source, caller, page })
 }
 
-fn same_wait(a: win32k_glue::ServiceWaitYield, b: win32k_glue::ServiceWaitYield) -> bool {
+pub(super) fn same_wait(a: win32k_glue::ServiceWaitYield, b: win32k_glue::ServiceWaitYield) -> bool {
     a.route == b.route && a.dispatch == b.dispatch
         && a.reply == b.reply && a.token == b.token
 }

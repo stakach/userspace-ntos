@@ -2,7 +2,7 @@
 //! generic data or registry-image owner.
 
 use super::*;
-use nt_address_space::view_space::{UnmappedSpace, ViewSpace};
+use nt_address_space::view_space::{admit_map_view_arguments, UnmappedSpace, ViewSpace};
 
 /// One call's arguments; the pointers are not captured yet.
 #[derive(Clone, Copy)]
@@ -83,6 +83,9 @@ impl ExecNtHandler {
         previous_mode: nt_syscall::ProcessorMode,
     ) -> u32 {
         const STATUS_INVALID_IMAGE_FORMAT: u32 = 0xC000_007B;
+        if let Err(status) = admit_map_view_arguments(request.inherit, request.allocation_type) {
+            return status;
+        }
         match self.map_native_image_section_view(&request, previous_mode) {
             Ok(Some(status)) => return status,
             Ok(None) => {}
@@ -282,7 +285,7 @@ impl ExecNtHandler {
                     Err(status) => return status,
                 };
             }
-            if let Err(status) = request.space.admit(base_in, section_offset) {
+            if let Err(status) = request.space.admit(base_in, view_size_in, section_offset) {
                 return status;
             }
             let allocation_type = request.allocation_type;

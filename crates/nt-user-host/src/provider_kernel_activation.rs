@@ -372,8 +372,31 @@ impl<D> KernelProviderActivations<D> {
         catalog: &ProviderDomainCatalog,
         lanes: &ComponentSuspensionLanes<C, R, T>,
     ) -> Result<(), u32> {
+        self.validate_yielded(caller, pm, catalog, lanes, None)
+    }
+
+    /// Re-admit the receive half of a job whose pump yielded for scheduler work. Its lane either
+    /// still runs or is suspended on `own_service`, the (Reply, token) of the job's own parked
+    /// service Call. Any other suspension belongs to another owner.
+    pub fn validate_yielded<C, R, T>(
+        &self,
+        caller: KernelProviderCaller,
+        pm: &ProcessManager,
+        catalog: &ProviderDomainCatalog,
+        lanes: &ComponentSuspensionLanes<C, R, T>,
+        own_service: Option<(u64, u64)>,
+    ) -> Result<(), u32> {
         self.validate_retained(caller, pm, catalog, lanes)?;
-        if lanes.phase(caller.dispatch.lane()) != Ok(LanePhase::Running) {
+        let lane = caller.dispatch.lane();
+        let admitted = match (lanes.phase(lane), own_service) {
+            (Ok(LanePhase::Running), _) => true,
+            (Ok(LanePhase::Suspended), Some((reply, token))) => {
+                lanes.external_top(lane) == Ok(Some(token))
+                    && caller.current_binding(lanes)?.reply_object == reply
+            }
+            _ => false,
+        };
+        if !admitted {
             return Err(STATUS_INVALID_HANDLE);
         }
         let row = self
@@ -630,7 +653,25 @@ impl<D> KernelProviderActivations<D> {
         C: KernelProviderWaitContinuation,
         D: KernelProviderWaitRecipient,
     {
-        self.validate(caller, pm, catalog, lanes)?;
+        self.validate_wait_yielded(caller, pm, catalog, lanes, capture, attempt, None)
+    }
+
+    /// As [`Self::validate_yielded`], for a job a selected wait resumed.
+    pub fn validate_wait_yielded<C, R, T>(
+        &mut self,
+        caller: KernelProviderCaller,
+        pm: &ProcessManager,
+        catalog: &ProviderDomainCatalog,
+        lanes: &ComponentSuspensionLanes<C, R, T>,
+        capture: KernelProviderWaitCapture,
+        attempt: &KernelProviderPumpAttempt,
+        own_service: Option<(u64, u64)>,
+    ) -> Result<(), u32>
+    where
+        C: KernelProviderWaitContinuation,
+        D: KernelProviderWaitRecipient,
+    {
+        self.validate_yielded(caller, pm, catalog, lanes, own_service)?;
         let frame = lanes
             .top(caller.dispatch.lane())
             .map_err(|_| STATUS_INVALID_HANDLE)?

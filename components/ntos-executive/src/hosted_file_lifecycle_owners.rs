@@ -14,6 +14,8 @@ use nt_process::native_handle::{NativeHandleCaller, NativeThreadProcessReference
 #[path = "lifecycle_ready_scan.rs"]
 mod ready_scan;
 use ready_scan::{first_ready, PassClock};
+#[path = "lifecycle_closer.rs"]
+mod closer;
 
 enum Payload {
     Prepared(PreparedFileLifecycle),
@@ -604,6 +606,7 @@ pub(super) fn pump(executor: NativeHandleCaller) -> usize {
         progress += usize::from(dispatch_prepared(file_id, prepared, executor));
         rows()[index(file_id).expect("executing lifecycle owner")].executing = false;
     }
+    closer::release_closers(executor);
     progress + retire()
 }
 

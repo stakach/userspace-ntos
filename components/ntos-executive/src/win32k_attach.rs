@@ -304,7 +304,7 @@ unsafe fn client_private_protection(pi: u64, page: u64) -> Option<Option<u32>> {
 
 /// Whether the client's memory manager describes the page, so its rules decide each access.
 unsafe fn follows_client_rules(pi: u64, page: u64) -> bool {
-    win32k_session_views::client_page(pi, page).is_some()
+    borrowed_client_pages::page(pi as usize, page).is_some()
         || is_client_view(pi, page)
         || client_private_protection(pi, page).is_some()
 }
@@ -334,10 +334,10 @@ pub(crate) unsafe fn map_csrss_page_into_win32k(
         return Err(nt_fs::STATUS_INVALID_HANDLE);
     }
     admit(pi, page)?;
-    if let Some(session) = win32k_session_views::client_page(pi, page) {
-        // The client's view of the band is read-only, and its reserved pages have no access.
-        let session = session.filter(|_| !write).ok_or(nt_address_space::STATUS_ACCESS_VIOLATION)?;
-        replace(pi, page, session.frame, RO_NX, pml4)?;
+    if let Some(borrowed) = borrowed_client_pages::page(pi as usize, page) {
+        // Read-only for the client, and nothing at all where its view is only reserved.
+        let source = borrowed.filter(|_| !write).ok_or(nt_address_space::STATUS_ACCESS_VIOLATION)?;
+        replace(pi, page, source.frame, RO_NX, pml4)?;
         return Ok(true);
     }
     let frames = &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY);

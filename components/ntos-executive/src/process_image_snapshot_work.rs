@@ -21,6 +21,8 @@ const RESOURCES: u32 = nt_address_space::STATUS_INSUFFICIENT_RESOURCES;
 const NOT_READY: u32 = 0xc000_00a3;
 const RETRY_DELAY: u64 = 1_000_000;
 const WINDOW: usize = 32 * 1024;
+/// Phases one root turn may advance before other owners get their turn.
+const TURN_STEPS: usize = 8;
 
 struct Capture {
     caller: NativeHandleCaller,
@@ -56,6 +58,8 @@ struct Work {
     service_number: u32,
     logical: ProviderLogicalCaller,
     read: Option<ImageRead>,
+    /// The read whose completion already granted its one early turn.
+    announced_read: Option<u64>,
     capture: Option<Capture>,
     bytes: Option<Vec<u8>>,
     phase: Phase,
@@ -216,7 +220,7 @@ pub(crate) unsafe fn submit_routed_process_image(
         resume_ip: handler.current_resume_ip, sp: handler.current_sp,
         flags: handler.current_flags, native_call_transport: handler.current_native_call_transport,
         service_number: handler.current_service_number, logical,
-        read: Some(read), capture: None, bytes: None, phase: Phase::Read,
+        read: Some(read), announced_read: None, capture: None, bytes: None, phase: Phase::Read,
         status: 0, published_handle: None, child_pi: None,
         child_refs: None, child_owner: None, raw_child_spawn: None,
         abort: None, abort_revoke_entered: false,
@@ -287,6 +291,37 @@ pub(crate) fn wake_due(now: u64) -> u64 {
     u64::from(WAKE.wake_due(now, has_work()))
 }
 
+/// The row's exact read, once the disk has answered it and no turn was granted for that yet.
+unsafe fn unannounced_completed_read(work: &Work) -> Option<u64> {
+    let key = work.read.as_ref()?.pending_key()?;
+    (matches!(work.phase, Phase::Read)
+        && work.announced_read != Some(key)
+        && driver_launch::io_manager_mut().completed_irp(nt_io_manager::IrpId(key)).is_some())
+        .then_some(key)
+}
+
+/// The ordinary Receive boundary can observe completions published after maintenance (#1068).
+/// A finished read makes its own row due now, once: a row that cannot take it up yet is left
+/// to its retry deadline, so the timer never fires for it in a loop.
+pub(crate) unsafe fn refresh_published_read_wake() {
+    if ACTIVE.load(Ordering::Acquire) || !has_queued_work() { return; }
+    // A foreign frame may still own the manager; do not look at it then.
+    let parked = service_sec_image::parked_turn_snapshot();
+    if parked.add_device_exclusive || parked.queued_callback_exclusive
+        || service_sec_image::held_settlement_owner().is_some()
+        || spawn_hosts::shared_ingress::owner::runtime::receive_child_pending()
+    { return; }
+    let rows = &mut *core::ptr::addr_of_mut!(WORK);
+    for (index, work) in rows.iter_mut().enumerate() {
+        let Some(work) = work else { continue; };
+        let Some(key) = unannounced_completed_read(work) else { continue; };
+        work.announced_read = Some(key);
+        CURSOR.store(index as u64, Ordering::Relaxed);
+        WAKE.publish(monotonic_time_100ns());
+        return;
+    }
+}
+
 enum Step { Progress, Wait, Done }
 
 pub(crate) unsafe fn redrive(
@@ -308,6 +343,7 @@ pub(crate) unsafe fn redrive(
     if ACTIVE.swap(true, Ordering::AcqRel) { return false; }
     let _durable = allocator::enter_durable();
     let mut attempted = false;
+    let mut pass = nt_hosted_runtime::RedrivePass::Idle;
     let selected = {
         let rows = &mut *core::ptr::addr_of_mut!(WORK);
         if rows.is_empty() { None } else {
@@ -329,19 +365,16 @@ pub(crate) unsafe fn redrive(
         EXECUTING_TID.store(work.tid, Ordering::Release);
         EXECUTING_PI.store(work.pi as u64, Ordering::Release);
         let mut done = false;
-        for _ in 0..8 {
+        pass = nt_hosted_runtime::drive_until_settled(TURN_STEPS, || {
             let step = service_sec_image::with_section_metadata_context(handler,
                 work.pi, work.tid, work.badge, work.resume_ip, work.sp, work.flags,
                 work.native_call_transport, work.service_number,
                 |handler| advance(handler, &mut work, ntdll, fault_ep,
                     procs, exe_images, catalog, loaded_images));
             if step.is_some() { attempted = true; }
-            match step {
-                Some(Step::Progress) => {},
-                Some(Step::Wait) | None => break,
-                Some(Step::Done) => { done = true; break; }
-            }
-        }
+            done = matches!(step, Some(Step::Done));
+            matches!(step, Some(Step::Progress))
+        });
         if !done {
             let slot = &mut (&mut *core::ptr::addr_of_mut!(WORK))[index];
             assert!(slot.is_none(), "executing process snapshot slot reused");
@@ -351,7 +384,9 @@ pub(crate) unsafe fn redrive(
         EXECUTING_PI.store(u64::MAX, Ordering::Release);
         EXECUTING_INDEX.store(u64::MAX, Ordering::Release);
     }
-    wake_attempt.retry_at(monotonic_time_100ns().saturating_add(RETRY_DELAY));
+    // A turn stopped by its bound still has work ready now; only a waiting row is retried later.
+    let delay = if pass == nt_hosted_runtime::RedrivePass::Exhausted { 0 } else { RETRY_DELAY };
+    wake_attempt.retry_at(monotonic_time_100ns().saturating_add(delay));
     ACTIVE.store(false, Ordering::Release);
     attempted
 }

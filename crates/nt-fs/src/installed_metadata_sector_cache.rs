@@ -41,9 +41,7 @@ impl<K: Copy + Eq, const N: usize> InstalledMetadataSectorCache<K, N> {
 
     /// Return only a copied sector from the caller-authenticated mounted route.
     pub fn lookup(&mut self, identity: K, sector: u32) -> Option<&[u8; 512]> {
-        let index = self.entries[..self.len].iter().position(|entry| {
-            entry.as_ref().is_some_and(|entry| entry.identity == identity && entry.sector == sector)
-        })?;
+        let index = self.position(identity, sector)?;
         self.promote(index);
         self.entries[self.len - 1].as_ref().map(|entry| &entry.bytes)
     }
@@ -68,9 +66,7 @@ impl<K: Copy + Eq, const N: usize> InstalledMetadataSectorCache<K, N> {
     /// Returns true only when a different sector was evicted to make room.
     pub fn publish(&mut self, identity: K, sector: u32, bytes: &[u8; 512]) -> bool {
         if N == 0 { return false; }
-        if let Some(index) = self.entries[..self.len].iter().position(|entry| {
-            entry.as_ref().is_some_and(|entry| entry.identity == identity && entry.sector == sector)
-        }) {
+        if let Some(index) = self.position(identity, sector) {
             self.promote(index);
             self.entries[self.len - 1].as_mut().unwrap().bytes.copy_from_slice(bytes);
             return false;
@@ -87,7 +83,15 @@ impl<K: Copy + Eq, const N: usize> InstalledMetadataSectorCache<K, N> {
         evicted
     }
 
+    /// Newest first: look-ups come in runs over the same few sectors.
+    fn position(&self, identity: K, sector: u32) -> Option<usize> {
+        self.entries[..self.len].iter().rposition(|entry| {
+            entry.as_ref().is_some_and(|entry| entry.identity == identity && entry.sector == sector)
+        })
+    }
+
     fn promote(&mut self, index: usize) {
+        if index + 1 == self.len { return; }
         let entry = self.entries[index].take().expect("occupied metadata cache slot");
         for slot in index..self.len - 1 {
             self.entries[slot] = self.entries[slot + 1].take();

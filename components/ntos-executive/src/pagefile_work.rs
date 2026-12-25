@@ -119,7 +119,7 @@ static mut WAITERS: Vec<Option<Waiter>> = Vec::new();
 static mut FAILED: Vec<FailedFault> = Vec::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static COMPLETED: AtomicBool = AtomicBool::new(false);
-static NEXT: AtomicU64 = AtomicU64::new(0);
+static NEXT: nt_hosted_runtime::WorkDeadline = nt_hosted_runtime::WorkDeadline::new();
 static EXECUTING_TID: AtomicU64 = AtomicU64::new(0);
 static EXECUTING_PI: AtomicU64 = AtomicU64::new(u64::MAX);
 static MEMORY_WAITS: AtomicU64 = AtomicU64::new(0);
@@ -211,26 +211,29 @@ unsafe fn reserve<T>(rows: *mut Vec<Option<T>>) -> Result<(), u32> {
     (&mut *rows).try_reserve(1).map_err(|_| RESOURCES)
 }
 
-pub(crate) fn next_deadline() -> Option<u64> {
+/// Whether [`redrive`] has anything to do.
+pub(crate) fn outstanding() -> bool {
     // SAFETY: only the root service thread uses these rows.
-    let outstanding = unsafe {
+    ACTIVE.load(Ordering::Acquire) || unsafe {
         (&*core::ptr::addr_of!(TRANSFERS)).iter().any(Option::is_some)
             || (&*core::ptr::addr_of!(WAITERS)).iter().any(Option::is_some)
             || (&*core::ptr::addr_of!(GROWTH)).is_some()
             || (!(&*core::ptr::addr_of!(FILES)).is_empty()
                 && (MODIFIED.load(Ordering::Acquire) || crate::low_memory::is_low()))
-    };
-    (ACTIVE.load(Ordering::Acquire) || outstanding).then(|| {
-        if COMPLETED.load(Ordering::Acquire) {
-            0
-        } else {
-            crate::completion_retry::row_deadline(NEXT.load(Ordering::Acquire))
-        }
+    }
+}
+
+pub(crate) fn next_deadline(now: u64) -> Option<u64> {
+    let deadline = NEXT.observe(outstanding(), now)?;
+    Some(if COMPLETED.load(Ordering::Acquire) {
+        0
+    } else {
+        crate::completion_retry::row_deadline(deadline)
     })
 }
 
 pub(crate) fn wake_due(now: u64) -> u64 {
-    u64::from(next_deadline().is_some_and(|deadline| now >= deadline))
+    u64::from(next_deadline(now).is_some_and(|deadline| now >= deadline))
 }
 
 pub(crate) fn has_thread(tid: u64) -> bool {
@@ -306,7 +309,7 @@ unsafe fn enqueue(owner: Owner, pi: usize, process: ProcessIdentity, page: u64) 
         core::ptr::addr_of_mut!(WAITERS),
         Waiter { owner, pi, process, page, failure: None },
     );
-    NEXT.store(monotonic_time_100ns(), Ordering::Release);
+    NEXT.run_at(monotonic_time_100ns());
 }
 
 unsafe fn park(
@@ -873,7 +876,8 @@ unsafe fn drive_transfers(handler: &ExecNtHandler) {
 }
 
 pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
-    if next_deadline().is_none_or(|deadline| monotonic_time_100ns() < deadline)
+    let now = monotonic_time_100ns();
+    if next_deadline(now).is_none_or(|deadline| now < deadline)
         || ACTIVE.swap(true, Ordering::AcqRel)
     {
         return;
@@ -894,6 +898,6 @@ pub(crate) unsafe fn redrive(handler: &mut ExecNtHandler) {
     write_pages(handler);
     drive_transfers(handler);
     drive_waiters(handler);
-    NEXT.store(monotonic_time_100ns().saturating_add(RETRY_DELAY), Ordering::Release);
+    NEXT.run_at(monotonic_time_100ns().saturating_add(RETRY_DELAY));
     ACTIVE.store(false, Ordering::Release);
 }

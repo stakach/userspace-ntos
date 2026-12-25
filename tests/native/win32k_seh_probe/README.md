@@ -27,6 +27,11 @@ probe, a matching handled-restore token and lane/Reply, the post-call receipt,
 and no root panic or replay. The Explorer screenshot and reboot gate are
 separate acceptance evidence.
 
+Before that, the fixture proves `ProbeForRead`. Two identity transforms must
+combine. The same call must then return `FALSE` and write nothing when its input
+is the kernel's mapping of `KUSER_SHARED_DATA`. win32k reads that page itself, so
+no CPU fault can explain the refusal; only the probe's own raise can.
+
 The fault and restore serial receipts are compiled only for this isolated image
 profile. They select the exact `0x8` access violation in the admitted probe
 frame; ordinary production builds do not emit fixture diagnostics.

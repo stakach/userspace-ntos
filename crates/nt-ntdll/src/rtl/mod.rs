@@ -45,6 +45,7 @@ pub mod memory;
 pub mod memstream;
 pub mod message;
 pub mod network;
+pub mod package_identity;
 pub mod path;
 pub mod pe_manifest;
 pub mod pe_resource;

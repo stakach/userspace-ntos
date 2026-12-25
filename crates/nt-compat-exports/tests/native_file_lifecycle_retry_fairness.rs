@@ -138,6 +138,7 @@ impl Manager {
     fn file(&self, _: FileId) -> Option<()> { Some(()) }
 }
 fn release_requestor(_: usize) { panic!("fixture retains all live File references") }
+mod closer { pub fn release_closers(_: super::NativeHandleCaller) {} }
 fn dispatch_prepared(_: FileId, _: PreparedFileLifecycle, _: NativeHandleCaller) -> bool { panic!("no dispatch") }
 fn drive_retained(_: FileId, _: RetainedFileLifecycle) -> bool { panic!("no native retained ACK") }
 fn collect_ack_running(_: FileId, _: FileLifecycleAckInvocation, _: BackendTicket) -> bool { panic!("no running ACK") }

@@ -263,8 +263,10 @@ pub(super) unsafe fn reject_hosted_ingress(
 /// An uncertain root-side effect leaves this caller with no answer NT could give (#382 S1).
 /// Fence its exact Reply into the handoff table and contain the caller: its thread stays
 /// blocked for good, like a hung NT thread, with the uncertain scope retained and never
-/// reused, while every other owner keeps being served. Only a refused fence, which leaves the
-/// Reply in root's slot, stops the loop, under the site's `reason`.
+/// reused, while every other owner keeps being served. As in NT, its process is not terminated
+/// for it; whoever terminates that process picks the status, and the fence keeps the Reply
+/// (#707). Only a refused fence, which leaves the Reply in root's slot, stops the loop, under
+/// the site's `reason`.
 #[track_caller]
 pub(super) unsafe fn contain_fenced_caller(
     ingress: &mut Ingress,
@@ -513,7 +515,7 @@ pub(super) unsafe fn quiesce_if_all_live_parked(
         && crate::vm_copy_work::next_deadline().is_none()
         && crate::service_sec_image::section_writeback_work::next_deadline().is_none()
         && crate::service_sec_image::section_extend_work::next_deadline().is_none()
-        && crate::service_sec_image::pagefile_work::next_deadline().is_none()
+        && !crate::service_sec_image::pagefile_work::outstanding()
         && crate::service_sec_image::pagefile_create_work::next_deadline().is_none()
         && crate::provider_section_broker::next_deadline().is_none()
         && !crate::gdi_routed_image_work::has_outstanding()

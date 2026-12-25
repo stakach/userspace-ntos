@@ -46,7 +46,7 @@ fn views_replace_placeholders_in_the_prepared_region_map() {
     let views = include_str!("../../../components/ntos-executive/src/exec_section_views.rs");
     assert_eq!(views.matches("self.map_view_of_section(\n").count(), 2);
     assert_eq!(views.matches("self.unmap_view_of_section(").count(), 2);
-    let admit = views.find("request.space.admit(base_in, section_offset)").unwrap();
+    let admit = views.find("request.space.admit(base_in, view_size_in, section_offset)").unwrap();
     assert!(admit < views.find("self.map_generic_section_view_internal(").unwrap());
 
     let start = HANDLER.find("unsafe fn map_generic_section_view_internal(").unwrap();
