@@ -575,6 +575,10 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                 }
                 return;
             }
+            // The pager has its turn before this job is driven again (#984).
+            if crate::low_memory::fault_must_wait() {
+                return;
+            }
             if let Some(lease) = work.lease {
                 let plan = match plan_data_section_read_window(
                     work.page as u64,
@@ -823,6 +827,9 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
             if cancelled {
                 work.result.0 = CANCELLED;
                 work.phase = Phase::Abort;
+                return;
+            }
+            if crate::low_memory::fault_must_wait() {
                 return;
             }
             let prepared = work.prepared.unwrap();
