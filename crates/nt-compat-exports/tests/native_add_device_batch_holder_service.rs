@@ -36,6 +36,7 @@ fn retry_parent_has_an_independent_root_holder_attempt() {
         "let add_device_decision = root_add_device_disposition(&nt_handler, reservation);",
         "trace_connect_add_device_boundary(5,");
     let ready = block(BLOCK, "pub(super) unsafe fn background_holder_ready(").replace("pub(super) ", "");
+    let sector = block(BLOCK, "fn sector_ahead_of_holder(");
     let holder = between(PROGRESS,
         "if crate::driver_launch::mounted_native_background_holder_ready(scope) {",
         "\n    NestedRootProgress::Idle");
@@ -46,7 +47,7 @@ fn retry_parent_has_an_independent_root_holder_attempt() {
     let outer = crates.join("../components/ntos-executive/src/outer_native_io.rs");
     let fixture = format!(
         "#[path={policy:?}] mod nt_driver_start;\n#[path={outer:?}] mod outer_native_io;\n\
-         mod nt_component_suspension {{ {epoch} }}\n{SUPPORT}\n{ready}\n\
+         mod nt_component_suspension {{ {epoch} }}\n{SUPPORT}\n{sector}\n{ready}\n\
          unsafe fn nested_holder_pass(host: &Host, scope: BackgroundHolderScope) -> NestedRootProgress {{\n{holder}\nNestedRootProgress::Idle\n}}\n\
          unsafe fn run_pass(nt_handler: Handler, awaiting_connect_child: bool,\n\
             mut add_device_service_steps: usize) -> bool {{\n\
@@ -119,6 +120,11 @@ mod writable_fs { pub mod native_snapshot_io {
     pub unsafe fn background_outer_io_queued() -> bool { crate::ENTERABLE.load(crate::Ordering::Relaxed) }
 }}
 unsafe fn pending_settleable_for_holder() -> bool { false }
+static LENT: AtomicBool = AtomicBool::new(false);
+unsafe fn registry_storage_route() -> Option<((), Option<()>)> {
+    native_disk_relation::native_storage_route().map(|route| (route, None))
+        .or_else(|| LENT.load(Ordering::Relaxed).then_some(((), Some(()))))
+}
 mod driver_launch {
     use super::*;
     pub struct ComponentSchedulerScope;
@@ -233,6 +239,15 @@ fn queued_sector_cannot_strand_the_independent_reserve_in_exact_retry_parent() {
     assert!(SECTOR.load(Ordering::Relaxed), "the existing foreground owner stays queued");
     assert_eq!(SCHEDULER.load(Ordering::Relaxed), 0);
     assert_eq!(EPOCH_ADVANCE.load(Ordering::Relaxed), 0);
+}
+#[test]
+fn a_lent_hidden_route_serves_the_reserve_holder_past_an_unservable_sector() {
+    reset(); ROUTE.store(false, Ordering::Relaxed); SECTOR.store(true, Ordering::Relaxed);
+    assert!(!unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) });
+    LENT.store(true, Ordering::Relaxed);
+    let ready = unsafe { background_holder_ready(BackgroundHolderScope::YieldToOuter) };
+    LENT.store(false, Ordering::Relaxed);
+    assert!(ready, "no owner can serve that sector while the route is hidden");
 }
 #[test]
 fn queued_sector_without_exact_retry_parent_scope_preserves_foreground_priority() {

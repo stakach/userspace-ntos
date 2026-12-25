@@ -60312,6 +60312,25 @@ pub(crate) unsafe fn native_storage_relation_recheck_id() -> Option<u64> {
         .then(|| publication.persistence.admission_recheck_id()).flatten()
 }
 
+/// The storage relation hiding the mounted route cannot begin or admit its own registry write
+/// until the registry owner ahead of it releases the CM writer or the snapshot reserve.
+unsafe fn storage_relation_waits_for_registry() -> bool {
+    retained_native_storage_relation_publication_mut().is_some_and(|publication| {
+        matches!(publication.phase,
+            HostedRelationPublicationPhase::Begin | HostedRelationPublicationPhase::Admit)
+    })
+}
+
+/// The route registry storage may use now, with the relation's exact SCSI authority while
+/// that route is still hidden.
+unsafe fn registry_storage_route()
+    -> Option<(native_disk_relation::NativeStorageRoute, Option<PendingScsiProofAuthority>)>
+{
+    if let Some(route) = native_disk_relation::native_storage_route() { return Some((route, None)); }
+    let route = native_disk_relation::registry_storage_route(storage_relation_waits_for_registry())?;
+    Some((route, retained_native_storage_wal_scsi_authority(route)?))
+}
+
 /// Published mounted I/O can serve any exact active relation; a hidden route can serve only
 /// the storage relation that owns that route. A WAL from another mount is never runnable here.
 unsafe fn relation_wal_publication_mut() -> Option<&'static mut HostedRelationPublication> {

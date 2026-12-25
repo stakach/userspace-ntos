@@ -33,7 +33,7 @@ fn an_exact_entered_foreground_terminal_can_release_the_blocked_batch_slot() {
         fixture.push_str(block(DRIVER, marker));
         fixture.push('\n');
     }
-    for marker in ["unsafe fn pending_settleable_for_holder(", "pub(super) unsafe fn background_holder_ready(",
+    for marker in ["unsafe fn pending_settleable_for_holder(", "fn sector_ahead_of_holder(", "pub(super) unsafe fn background_holder_ready(",
         "unsafe fn observe_holder_settle(", "unsafe fn poll_pending(",
         "fn trace_holder_foreground_settled(", "fn trace_holder_parked_retry_parent(",
         "pub(super) unsafe fn service_background_holder("] {
@@ -199,6 +199,9 @@ mod native_disk_relation {
     pub fn native_storage_route() -> Option<NativeStorageRoute> {
         ROUTE.load(Ordering::Acquire).then_some(NativeStorageRoute { driver_id: Id(DRIVER), scsi: Scsi { pdo: Id(PDO) } })
     }
+}
+unsafe fn registry_storage_route() -> Option<(native_disk_relation::NativeStorageRoute, Option<()>)> {
+    native_disk_relation::native_storage_route().map(|route| (route, None))
 }
 mod mounted_volume {
     pub fn mounted_sector_claimable() -> Option<bool> {

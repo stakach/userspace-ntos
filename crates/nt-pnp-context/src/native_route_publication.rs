@@ -23,6 +23,16 @@ impl<R: Copy + Eq> NativeRoutePublication<R> {
         }
     }
 
+    /// The route executive-owned registry storage may use. A hidden route serves it only while
+    /// the relation hiding it waits for a registry owner ahead of it: that owner's storage must
+    /// finish first, or neither ever does. File requests always need [`Self::published`].
+    pub fn registry_storage_route(self, relation_waits_for_registry: bool) -> Option<R> {
+        match self.retained_recheck_route() {
+            Some(route) => relation_waits_for_registry.then_some(route),
+            None => self.published(),
+        }
+    }
+
     pub fn publish_initial(self, route: R) -> Result<Self, Self> {
         match self {
             Self::Absent => Ok(Self::Initial { route }),
@@ -90,6 +100,27 @@ mod tests {
         assert!(claimed.matches(41, 7));
         assert!(!claimed.matches(42, 7));
         assert!(!claimed.matches(41, 8));
+    }
+
+    /// The relation's own registry write waits for the writer ahead of it, and that writer
+    /// waits for storage. If the hidden route refused it, neither could ever finish.
+    #[test]
+    fn a_hidden_route_serves_registry_storage_only_while_its_relation_waits() {
+        let initial = Publication::<u64>::Absent.publish_initial(41).unwrap();
+        let published = initial.complete_initial(41).unwrap();
+        let refreshing = published.begin_refresh(41).unwrap();
+        for hidden in [initial, refreshing] {
+            assert_eq!(hidden.registry_storage_route(true), Some(41));
+            assert_eq!(hidden.registry_storage_route(false), None);
+            assert_eq!(hidden.published(), None, "file requests still see no route");
+        }
+        for waits in [true, false] {
+            assert_eq!(published.registry_storage_route(waits), Some(41));
+            assert_eq!(
+                Publication::<u64>::Absent.registry_storage_route(waits),
+                None
+            );
+        }
     }
 
     #[test]
