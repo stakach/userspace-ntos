@@ -1,6 +1,7 @@
-//! win32k's access to a page of its client's view that is guarded or that a driver must read.
+//! win32k's access to a page of its client that is guarded or that a driver must read.
 //!
-//! A guard page raises its exception for the thread that called win32k, once. The page-in workers read the page as they would for the client's own thread. win32k repeats its
+//! A guard page raises its exception for the thread that called win32k, once; the guard of that
+//! thread's own stack grows the stack instead. The page-in workers read the page as they would for the client's own thread. win32k repeats its
 //! instruction until the page is there or the failure is reported.
 
 use nt_user_host::process_identity::ProcessIdentity;
@@ -37,8 +38,8 @@ unsafe fn as_caller<R>(
     )
 }
 
-/// win32k, called by `caller`, was refused `page`. Ask again as that thread, which takes the guard
-/// off a guard page. `Ok` when the page can be used after all.
+/// win32k, called by `caller`, was refused `page`. Ask again as that thread, which grows its stack
+/// or takes the guard off a guard page. `Ok` when the page can be used after all.
 pub(crate) unsafe fn access(
     caller: Option<ProviderLogicalCaller>,
     client: u64,
@@ -50,8 +51,13 @@ pub(crate) unsafe fn access(
         return Err(nt_address_space::STATUS_ACCESS_VIOLATION);
     };
     let access = if write { FaultAccess::Write } else { FaultAccess::Read };
-    as_caller(&mut *handler, caller, pi, |handler| handler.prepare_copy_page(pi, page, access))
-        .unwrap_or(Err(nt_address_space::STATUS_ACCESS_VIOLATION))
+    as_caller(&mut *handler, caller, pi, |handler| {
+        if crate::hosted_stack_growth::grow_for_call(handler, pi, caller.badge(), page, access)? {
+            return Ok(());
+        }
+        handler.prepare_copy_page(pi, page, access)
+    })
+    .unwrap_or(Err(nt_address_space::STATUS_ACCESS_VIOLATION))
 }
 
 /// win32k, called by `caller`, was refused `page` because a driver must read it first. `Ok` when

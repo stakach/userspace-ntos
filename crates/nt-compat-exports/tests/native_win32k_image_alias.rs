@@ -18,6 +18,8 @@ fn function(source: &'static str, start: &str) -> &'static str {
 fn win32k_maps_client_image_pages_by_the_clients_rules() {
     let production = [
         function(ATTACH, "unsafe fn is_client_view("),
+        function(ATTACH, "unsafe fn client_private_protection("),
+        function(ATTACH, "unsafe fn follows_client_rules("),
         function(ATTACH, "pub(crate) unsafe fn is_client_page("),
         function(ATTACH, "pub(crate) unsafe fn map_csrss_page_into_win32k("),
         function(ATTACH, "pub(crate) unsafe fn client_view_access("),
@@ -89,6 +91,16 @@ fn a_copied_page_detaches_win32k_from_the_shared_frame() {
     assert!(detach < promote.find("vm_frame_acquire(").unwrap());
 }
 
+/// #1049: win32k's writable alias would outlive the protection that allowed it.
+#[test]
+fn a_new_protection_ends_win32ks_alias() {
+    let protect = include_str!("../../../components/ntos-executive/src/exec_virtual_memory_protect.rs");
+    let remap = &protect[protect.find("unsafe fn remap(").unwrap()..];
+    assert!(remap.find("detach_attached_client_page(").expect("detach") < remap.find("vm_reprotect_private_frame(").unwrap());
+    let private = function(MAIN, "unsafe fn vm_reprotect_private_page(");
+    assert!(private.find("detach_attached_client_page(").expect("detach") < private.find("vm_reprotect_private_frame(").unwrap());
+}
+
 const HARNESS: &str = r#"
 extern crate alloc;
 use std::cell::RefCell;
@@ -104,9 +116,10 @@ const GUARD_PAGE: u32 = 0x8000_0001;
 #[derive(Clone, Copy, PartialEq)]
 enum Backing { Absent, Shared(u64), Clean(u64), Private(u64) }
 struct World { kind: u32, writable: bool, backing: Backing, attached: Option<(u64, u64)>, trimmed: bool, unread: bool,
-    epoch: u64, reads: Vec<(u64, nt_address_space::FaultAccess)>, submit: Result<bool, u32>, guarded: bool, caller: usize, elsewhere: bool }
+    epoch: u64, reads: Vec<(u64, nt_address_space::FaultAccess)>, submit: Result<bool, u32>, guarded: bool, caller: usize, elsewhere: bool,
+    private: Option<Option<u32>>, reserved: bool, stack: Option<Result<bool, u32>> }
 thread_local! { static WORLD: RefCell<World> = RefCell::new(World {
-    kind: nt_address_space::MEM_IMAGE, writable: true, backing: Backing::Absent, attached: None, trimmed: false, unread: false, epoch: 1, reads: vec![], submit: Ok(true), guarded: false, caller: CLIENT as usize, elsewhere: false }); }
+    kind: nt_address_space::MEM_IMAGE, writable: true, backing: Backing::Absent, attached: None, trimmed: false, unread: false, epoch: 1, reads: vec![], submit: Ok(true), guarded: false, caller: CLIENT as usize, elsewhere: false, private: None, reserved: false, stack: None }); }
 fn world<R>(f: impl FnOnce(&mut World) -> R) -> R { WORLD.with(|w| f(&mut w.borrow_mut())) }
 
 mod nt_address_space {
@@ -116,6 +129,14 @@ mod nt_address_space {
     pub const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
     #[derive(Clone, Copy, Debug, PartialEq)] pub enum FaultAccess { Read, Write }
     #[derive(Clone, Copy)] pub struct Info { pub type_: u32 }
+    pub const PAGE_READONLY: u32 = 2; pub const PAGE_READWRITE: u32 = 4;
+    pub fn protection_permits(protection: u32, access: FaultAccess) -> bool {
+        protection == PAGE_READWRITE || protection == PAGE_READONLY && access == FaultAccess::Read
+    }
+    pub struct Extents; impl Extents {
+        pub fn extent_at(&self, _: u64) -> Option<()> { super::world(|w| w.private.map(|_| ())) }
+        pub fn protection_at(&self, _: u64) -> Option<u32> { super::world(|w| w.private.flatten()) }
+    }
 }
 mod nt_fs { pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008; }
 #[derive(Clone, Copy, PartialEq)] struct Process { generation: ProcessGeneration }
@@ -134,7 +155,7 @@ impl ExecNtHandler {
     unsafe fn prepare_copy_page(&mut self, pi: usize, page: u64, access: nt_address_space::FaultAccess) -> Result<(), u32> {
         assert_eq!((self.current_tid, pi, page), (77, 8, PAGE));
         world(|w| {
-            if access == nt_address_space::FaultAccess::Write && !w.writable { return Err(ACCESS_VIOLATION); }
+            if w.reserved || access == nt_address_space::FaultAccess::Write && !w.writable { return Err(ACCESS_VIOLATION); }
             if w.caller != CLIENT as usize { return Err(ACCESS_VIOLATION); }
             if std::mem::take(&mut w.guarded) { return Err(GUARD_PAGE); }
             Ok(())
@@ -142,6 +163,14 @@ impl ExecNtHandler {
     } fn capture_process_identity(&self, _: usize) -> Option<Process> {
     Some(Process { generation: ProcessGeneration::Hosted(world(|w| w.epoch)) }) } }
 static mut HANDLER: ExecNtHandler = ExecNtHandler { current_tid: 1 };
+unsafe fn process_vm_region_map(_: usize) -> Option<nt_address_space::Extents> { Some(nt_address_space::Extents) }
+mod hosted_stack_growth {
+    use super::*;
+    pub unsafe fn grow_for_call(handler: &mut ExecNtHandler, pi: usize, badge: u64, page: u64, _: nt_address_space::FaultAccess) -> Result<bool, u32> {
+        assert_eq!((handler.current_tid, pi, badge, page), (77, 8, 5, PAGE));
+        world(|w| w.stack.take().map_or(Ok(false), |grown| { w.guarded = false; grown }))
+    }
+}
 mod allocator { pub fn enter_durable() {} }
 fn print_str(_: &[u8]) {} fn print_u64(_: u64) {} fn print_hex_u64(_: u64) {}
 mod routed_pagein_source {
@@ -164,7 +193,7 @@ mod nt_memory_manager {
     pub fn admit_client_alias_source(_: u64, _: super::Process, _: u64, _: &super::Frames) -> Result<Option<u64>, u32> { Ok(super::owned()) }
 }
 mod win32k_glue { pub(crate) use super::{client_view_access, w32_attach_mapped}; }
-mod hosted_seh_pump { #[derive(Debug, PartialEq)] pub enum CpuFault { Exception, GuardPage, PageAway, PageFailed(u32) } }
+mod hosted_seh_pump { #[derive(Debug, PartialEq)] pub enum CpuFault { Exception, Raised(u32), PageAway, PageFailed(u32) } }
 struct PumpChannel { client_pi: u64, client_generation: u64, pml4: u64, logical_caller: Option<Caller> }
 const CHANNEL: PumpChannel = PumpChannel { client_pi: CLIENT, client_generation: 1, pml4: 9, logical_caller: Some(Caller) };
 mod service_sec_image {
@@ -176,7 +205,7 @@ mod service_sec_image {
     /// The client's own fault rules: bring the page in, and copy it on the first write.
     pub unsafe fn service_admit_client_view(_: u64, _: u64, write: bool, _: Option<u64>) -> Result<u64, u32> {
         world(|w| {
-            if write && !w.writable { return Err(ACCESS_VIOLATION); }
+            if w.reserved || write && !w.writable { return Err(ACCESS_VIOLATION); }
             if w.guarded { return Err(if w.elsewhere { ACCESS_VIOLATION } else { GUARD_PAGE }); }
             if w.unread { return Err(IN_PAGE_ERROR); }
             w.backing = match (w.backing, write) {
@@ -253,7 +282,7 @@ fn unread(kind: u32) {
     unsafe { service_sec_image::SERVICE_DELAY_DRAIN_HANDLER.store(&raw mut HANDLER as u64, Ordering::Release); }
     assert_eq!(touch(false), Err(IN_PAGE_ERROR), "win32k's fault never reads the page itself");
 }
-fn refusal(fsr: u64) -> Option<CpuFault> { unsafe { pump_client_view_refusal(&CHANNEL, PAGE + 4, fsr) } }
+fn refusal(fsr: u64) -> Option<CpuFault> { unsafe { pump_client_view_refusal(&CHANNEL, PAGE + 4, fsr) }.and_then(Result::err) }
 fn finish(status: u32) -> bool {
     let token = world(|w| w.reads.last().unwrap().0);
     unsafe { service_sec_image::provider_view_pagein::page_completed(token, CLIENT as usize, PAGE, status) }
@@ -292,7 +321,7 @@ fn a_page_no_driver_can_read_is_an_in_page_error() {
     world(|w| w.submit = Err(0xC000_009A));
     assert_eq!(refusal(4), Some(CpuFault::PageFailed(0xC000_009A)));
     let kernel_only = PumpChannel { logical_caller: None, ..CHANNEL };
-    assert_eq!(unsafe { pump_client_view_refusal(&kernel_only, PAGE, 4) }, Some(CpuFault::PageFailed(IN_PAGE_ERROR)));
+    assert_eq!(unsafe { pump_client_view_refusal(&kernel_only, PAGE, 4) }.and_then(Result::err), Some(CpuFault::PageFailed(IN_PAGE_ERROR)));
 }
 /// The process index can belong to another process by the time win32k faults again.
 #[test]
@@ -330,7 +359,7 @@ fn only_a_write_to_an_attached_view_is_retried() {
 fn a_refused_access_is_an_exception_in_win32k() {
     with(Backing::Clean(50));
     world(|w| w.writable = false);
-    assert_eq!(unsafe { pump_client_view_refusal(&CHANNEL, PAGE + 4, 6) }, Some(CpuFault::Exception));
+    assert_eq!(refusal(6), Some(CpuFault::Exception));
     assert_eq!(unsafe { pump_client_view_refusal(&CHANNEL, PAGE, 4) }, None, "a read is allowed");
     world(|w| w.kind = 0);
     assert_eq!(unsafe { pump_client_view_refusal(&CHANNEL, PAGE, 6) }, None, "not a view");
@@ -348,7 +377,7 @@ fn the_first_access_to_a_guard_page_is_its_exception() {
         guard(kind);
         // The executive may be at work for another process when it is asked.
         world(|w| w.elsewhere = elsewhere);
-        assert_eq!(refusal(4), Some(CpuFault::GuardPage));
+        assert_eq!(refusal(4), Some(CpuFault::Raised(GUARD_PAGE)));
         assert!(!world(|w| w.guarded));
         assert_eq!(touch(false), Ok(true), "the next access reaches the page");
     }
@@ -367,7 +396,7 @@ fn a_caller_from_another_process_does_not_take_the_guard() {
     world(|w| w.caller = 3);
     assert_eq!(refusal(4), Some(CpuFault::Exception));
     let kernel_only = PumpChannel { logical_caller: None, ..CHANNEL };
-    assert_eq!(unsafe { pump_client_view_refusal(&kernel_only, PAGE, 4) }, Some(CpuFault::Exception));
+    assert_eq!(unsafe { pump_client_view_refusal(&kernel_only, PAGE, 4) }.and_then(Result::err), Some(CpuFault::Exception));
     assert!(world(|w| w.guarded));
 }
 #[test]
@@ -399,8 +428,47 @@ fn an_absent_page_is_brought_in_first() {
     assert_eq!(touch(false), Ok(true));
     assert_eq!(attached(), Some((40, RO_NX)));
 }
+fn private(protection: Option<u32>) {
+    world(|w| { w.kind = 0; w.private = Some(protection); w.writable = protection == Some(nt_address_space::PAGE_READWRITE); });
+    with(Backing::Private(70));
+}
+/// #1049: one fault is enough for a page the client may write.
 #[test]
-fn private_memory_is_mapped_as_before() {
+fn a_private_page_has_the_protection_the_client_gave_it() {
+    private(Some(nt_address_space::PAGE_READWRITE));
+    assert_eq!(touch(false), Ok(true));
+    assert_eq!(attached(), Some((70, RW_NX)));
+    private(Some(nt_address_space::PAGE_READONLY));
+    assert_eq!(touch(false), Ok(true));
+    assert_eq!(attached(), Some((70, RO_NX)));
+    assert!(!unsafe { pump_client_view_write(&CHANNEL, PAGE, PRESENT_WRITE) });
+    assert_eq!(touch(true), Err(ACCESS_VIOLATION));
+    assert_eq!(refusal(6), Some(CpuFault::Exception));
+}
+#[test]
+fn a_reserved_page_is_the_clients_and_refused() {
+    private(None);
+    world(|w| { w.backing = Backing::Absent; w.reserved = true; });
+    assert!(unsafe { is_client_page(CLIENT, PAGE) }, "never a zero-filled page");
+    assert_eq!(refusal(4), Some(CpuFault::Exception));
+}
+#[test]
+fn the_guard_of_the_callers_stack_grows_the_stack() {
+    let reach = || unsafe { pump_client_view_refusal(&CHANNEL, PAGE + 4, 6) };
+    let stack = |grown| {
+        private(Some(nt_address_space::PAGE_READWRITE));
+        guard(0);
+        with(Backing::Private(70));
+        world(|w| w.stack = Some(grown));
+    };
+    stack(Ok(true));
+    assert_eq!(reach(), Some(Ok(())), "win32k repeats its instruction");
+    assert_eq!(touch(true), Ok(true));
+    stack(Err(0xC000_00FD));
+    assert_eq!(reach(), Some(Err(CpuFault::Raised(0xC000_00FD))));
+}
+#[test]
+fn a_private_page_without_a_vad_is_mapped_as_before() {
     world(|w| w.kind = nt_address_space::MEM_PRIVATE);
     with(Backing::Private(70));
     assert_eq!(touch(false), Ok(true));
