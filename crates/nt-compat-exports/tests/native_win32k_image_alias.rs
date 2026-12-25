@@ -99,18 +99,20 @@ const CLIENT: u64 = 8;
 const PAGE: u64 = 0x7ff_b600_0000;
 const ACCESS_VIOLATION: u32 = 0xC000_0005;
 const IN_PAGE_ERROR: u32 = 0xC000_0006;
+const GUARD_PAGE: u32 = 0x8000_0001;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Backing { Absent, Shared(u64), Clean(u64), Private(u64) }
 struct World { kind: u32, writable: bool, backing: Backing, attached: Option<(u64, u64)>, trimmed: bool, unread: bool,
-    epoch: u64, reads: Vec<(u64, nt_address_space::FaultAccess)>, submit: Result<bool, u32> }
+    epoch: u64, reads: Vec<(u64, nt_address_space::FaultAccess)>, submit: Result<bool, u32>, guarded: bool, caller: usize, elsewhere: bool }
 thread_local! { static WORLD: RefCell<World> = RefCell::new(World {
-    kind: nt_address_space::MEM_IMAGE, writable: true, backing: Backing::Absent, attached: None, trimmed: false, unread: false, epoch: 1, reads: vec![], submit: Ok(true) }); }
+    kind: nt_address_space::MEM_IMAGE, writable: true, backing: Backing::Absent, attached: None, trimmed: false, unread: false, epoch: 1, reads: vec![], submit: Ok(true), guarded: false, caller: CLIENT as usize, elsewhere: false }); }
 fn world<R>(f: impl FnOnce(&mut World) -> R) -> R { WORLD.with(|w| f(&mut w.borrow_mut())) }
 
 mod nt_address_space {
     pub const MEM_IMAGE: u32 = 0x100_0000; pub const MEM_MAPPED: u32 = 0x4_0000; pub const MEM_PRIVATE: u32 = 0x2_0000;
     pub const STATUS_ACCESS_VIOLATION: u32 = super::ACCESS_VIOLATION;
+    pub mod copy { pub const STATUS_GUARD_PAGE_VIOLATION: u32 = crate::GUARD_PAGE; }
     pub const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
     #[derive(Clone, Copy, Debug, PartialEq)] pub enum FaultAccess { Read, Write }
     #[derive(Clone, Copy)] pub struct Info { pub type_: u32 }
@@ -121,13 +123,23 @@ mod nt_fs { pub const STATUS_INVALID_HANDLE: u32 = 0xC000_0008; }
 #[derive(Clone, Copy)] struct WindowOwner { pi: usize, process: Process, vspace: u64 }
 #[derive(Clone, Copy)] struct Caller;
 struct Tid; impl Tid { fn thread_id(&self) -> u32 { 77 } }
-impl Caller { fn pi(&self) -> usize { CLIENT as usize } fn badge(&self) -> u64 { 5 } fn thread(&self) -> Tid { Tid } }
+impl Caller { fn pi(&self) -> usize { world(|w| w.caller) } fn badge(&self) -> u64 { 5 } fn thread(&self) -> Tid { Tid } }
 mod nt_user_host {
     pub mod provider_logical_caller { pub(crate) use crate::Caller as ProviderLogicalCaller; }
     pub mod process_identity { pub(crate) use crate::Process as ProcessIdentity; }
 }
 struct ExecNtHandler { current_tid: u64 }
-impl ExecNtHandler { fn capture_process_identity(&self, _: usize) -> Option<Process> {
+impl ExecNtHandler {
+    /// The access as the calling thread's own, which takes the guard off once.
+    unsafe fn prepare_copy_page(&mut self, pi: usize, page: u64, access: nt_address_space::FaultAccess) -> Result<(), u32> {
+        assert_eq!((self.current_tid, pi, page), (77, 8, PAGE));
+        world(|w| {
+            if access == nt_address_space::FaultAccess::Write && !w.writable { return Err(ACCESS_VIOLATION); }
+            if w.caller != CLIENT as usize { return Err(ACCESS_VIOLATION); }
+            if std::mem::take(&mut w.guarded) { return Err(GUARD_PAGE); }
+            Ok(())
+        })
+    } fn capture_process_identity(&self, _: usize) -> Option<Process> {
     Some(Process { generation: ProcessGeneration::Hosted(world(|w| w.epoch)) }) } }
 static mut HANDLER: ExecNtHandler = ExecNtHandler { current_tid: 1 };
 mod allocator { pub fn enter_durable() {} }
@@ -152,7 +164,7 @@ mod nt_memory_manager {
     pub fn admit_client_alias_source(_: u64, _: super::Process, _: u64, _: &super::Frames) -> Result<Option<u64>, u32> { Ok(super::owned()) }
 }
 mod win32k_glue { pub(crate) use super::{client_view_access, w32_attach_mapped}; }
-mod hosted_seh_pump { #[derive(Debug, PartialEq)] pub enum CpuFault { Exception, PageAway, PageFailed(u32) } }
+mod hosted_seh_pump { #[derive(Debug, PartialEq)] pub enum CpuFault { Exception, GuardPage, PageAway, PageFailed(u32) } }
 struct PumpChannel { client_pi: u64, client_generation: u64, pml4: u64, logical_caller: Option<Caller> }
 const CHANNEL: PumpChannel = PumpChannel { client_pi: CLIENT, client_generation: 1, pml4: 9, logical_caller: Some(Caller) };
 mod service_sec_image {
@@ -165,6 +177,7 @@ mod service_sec_image {
     pub unsafe fn service_admit_client_view(_: u64, _: u64, write: bool, _: Option<u64>) -> Result<u64, u32> {
         world(|w| {
             if write && !w.writable { return Err(ACCESS_VIOLATION); }
+            if w.guarded { return Err(if w.elsewhere { ACCESS_VIOLATION } else { GUARD_PAGE }); }
             if w.unread { return Err(IN_PAGE_ERROR); }
             w.backing = match (w.backing, write) {
                 (Backing::Absent, false) => Backing::Clean(40),
@@ -321,6 +334,41 @@ fn a_refused_access_is_an_exception_in_win32k() {
     assert_eq!(unsafe { pump_client_view_refusal(&CHANNEL, PAGE, 4) }, None, "a read is allowed");
     world(|w| w.kind = 0);
     assert_eq!(unsafe { pump_client_view_refusal(&CHANNEL, PAGE, 6) }, None, "not a view");
+}
+fn guard(kind: u32) {
+    world(|w| { w.kind = kind; w.guarded = true; });
+    with(Backing::Clean(50));
+    unsafe { service_sec_image::SERVICE_DELAY_DRAIN_HANDLER.store(&raw mut HANDLER as u64, Ordering::Release); }
+}
+/// #952: NT5 MiAccessCheck takes the guard off and raises its exception once, in kernel mode too.
+#[test]
+fn the_first_access_to_a_guard_page_is_its_exception() {
+    for (kind, elsewhere) in [(nt_address_space::MEM_MAPPED, false), (nt_address_space::MEM_IMAGE, false),
+        (nt_address_space::MEM_IMAGE, true)] {
+        guard(kind);
+        // The executive may be at work for another process when it is asked.
+        world(|w| w.elsewhere = elsewhere);
+        assert_eq!(refusal(4), Some(CpuFault::GuardPage));
+        assert!(!world(|w| w.guarded));
+        assert_eq!(touch(false), Ok(true), "the next access reaches the page");
+    }
+}
+#[test]
+fn an_access_the_page_forbids_keeps_its_guard() {
+    guard(nt_address_space::MEM_IMAGE);
+    world(|w| w.writable = false);
+    assert_eq!(refusal(6), Some(CpuFault::Exception));
+    assert!(world(|w| w.guarded));
+}
+/// MiAccessCheck: a thread attached to another process may not take that process's guard off.
+#[test]
+fn a_caller_from_another_process_does_not_take_the_guard() {
+    guard(nt_address_space::MEM_IMAGE);
+    world(|w| w.caller = 3);
+    assert_eq!(refusal(4), Some(CpuFault::Exception));
+    let kernel_only = PumpChannel { logical_caller: None, ..CHANNEL };
+    assert_eq!(unsafe { pump_client_view_refusal(&kernel_only, PAGE, 4) }, Some(CpuFault::Exception));
+    assert!(world(|w| w.guarded));
 }
 #[test]
 fn a_write_to_a_read_only_page_is_refused() {

@@ -123,6 +123,8 @@ struct Active {
 pub(super) enum CpuFault {
     /// The access itself is an exception.
     Exception,
+    /// The access took the guard off a guard page.
+    GuardPage,
     /// The page is being read and the instruction can be repeated.
     PageAway,
     /// The page could not be read.
@@ -374,8 +376,9 @@ impl SehPump {
                 captured: captured.raw,
                 error: hardware_fault::in_page_error(captured.exception, STATUS_CANT_WAIT),
             }),
-            CpuFault::Exception | CpuFault::PageFailed(_) => {
+            CpuFault::Exception | CpuFault::GuardPage | CpuFault::PageFailed(_) => {
                 let exception = match fault {
+                    CpuFault::GuardPage => hardware_fault::guard_page(captured.exception),
                     CpuFault::PageFailed(status) => {
                         hardware_fault::in_page_error(captured.exception, status)
                     }
