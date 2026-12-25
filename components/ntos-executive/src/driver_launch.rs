@@ -17454,6 +17454,13 @@ pub(crate) enum HostedDriverThreadTerminateServiceResult {
     },
 }
 
+/// Have the live timer owner wake the deadlines in the wait ledger. Bootstrap programs the timer
+/// itself, immediately before each receive, so it only needs the request.
+unsafe fn arm_hosted_driver_wait_deadline() -> bool {
+    crate::dispatcher_bootstrap::request_receive_checkpoint()
+        || crate::service_sec_image::rearm_registered_delay_timer().deadline_programmed()
+}
+
 fn park_hosted_driver_wait(
     instance: usize,
     thread_handle: u64,
@@ -17471,7 +17478,10 @@ fn park_hosted_driver_wait(
         return None;
     }
     if deadline != nt_kernel_exec::Deadline::Infinite
-        && !unsafe { crate::service_sec_image::rearm_registered_delay_timer() }.owner_available()
+        && unsafe {
+            !crate::dispatcher_bootstrap::is_owned()
+                && !crate::service_sec_image::rearm_registered_delay_timer().owner_available()
+        }
     {
         return None;
     }
@@ -17533,7 +17543,7 @@ fn park_hosted_driver_wait(
     // End the vector borrow before the collector reads the newly published deadline. The
     // original Reply remains canonical until programming and external suspension both succeed.
     let timer_ready = deadline == nt_kernel_exec::Deadline::Infinite
-        || unsafe { crate::service_sec_image::rearm_registered_delay_timer() }.deadline_programmed();
+        || unsafe { arm_hosted_driver_wait_deadline() };
     let committed = if !timer_ready { false } else {
         // Validate before entering the memory-only suspension transition. No thread-table borrow
         // crosses shared ingress; after success the same serialized owner commits Waiting.
@@ -17663,12 +17673,9 @@ unsafe fn reply_hosted_driver_waiter(
     if !acknowledged {
         // The selected result and original Reply remain retained. A later Event signal is
         // optional, so program this row's absolute retry deadline before leaving this turn.
-        let timer = crate::service_sec_image::rearm_registered_delay_timer();
-        if !timer.deadline_programmed() {
+        if !arm_hosted_driver_wait_deadline() {
             print_str(b"[hosted-wait] retained Reply retry timer unavailable instance=");
             print_u64(instance as u64);
-            print_str(b" owner=");
-            print_u64(u64::from(timer.owner_available()));
             print_str(b"\n");
         }
         return false;

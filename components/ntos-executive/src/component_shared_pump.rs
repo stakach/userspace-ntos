@@ -1595,8 +1595,9 @@ pub(super) unsafe fn receive(
                     trace_ps_create_event(b"autonomous-return", sender, 0, 0);
                     trace_ps_create_receive(ch, b"autonomous-return", Some(sender));
                     if progressed {
-                        PS_CREATE_AFTER_AUTONOMOUS_TRACE.store(1, Ordering::Relaxed);
-                        PS_CREATE_AFTER_AUTONOMOUS_SELECT.store(0, Ordering::Relaxed);
+                        // Once per create: a busy driver thread is served here without end.
+                        let _ = PS_CREATE_AFTER_AUTONOMOUS_TRACE.compare_exchange(0, 1,
+                            Ordering::Relaxed, Ordering::Relaxed);
                         continue;
                     }
                 }
