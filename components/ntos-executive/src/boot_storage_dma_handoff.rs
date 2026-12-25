@@ -28,6 +28,13 @@ pub(crate) fn native_storage_cutover_phase() -> CutoverPhase {
     }
 }
 
+/// The native driver will take over the mounted volume's disk, but has not yet. Never true
+/// without a controller prepared for it.
+pub(crate) fn native_takeover_pending() -> bool {
+    authority().is_some_and(|owner| owner.ready)
+        && native_storage_cutover_phase().takeover_pending()
+}
+
 const BOOT_GENERATION: u64 = 1;
 // Hosted devices get a checked nonzero requester ID plus one, so 1 is boot-only.
 pub(crate) const BOOT_DOMAIN: u64 = 1;
