@@ -145,7 +145,7 @@ RtlIsCurrentProcess	stdcall	long	-	-	U10-misc	ntdll	wine-spec	long	bool	implemen
 RtlIsCurrentThread	stdcall	long	-	-	U10-misc	ntdll	wine-spec	long	bool	implemented	test:crates/nt-ntdll/src/rtl/current_object.rs::a_pseudo_handle_is_current_without_a_query;test:crates/nt-ntdll/src/rtl/current_object.rs::a_real_handle_is_current_only_when_its_query_reports_the_caller
 RtlIsEcCode	stdcall	ptr	arch=x86_64;norelay	-	U1-context	ntdll	wine-spec	ptr	bool	exported-untested	source:crates/nt-ntdll-dll/src/remaining_misc_exports.rs
 RtlIsNormalizedString	stdcall	long,wstr,long,ptr	-	-	U5-nls	ntdll	wine-spec	long,wstr,long,ptr	ntstatus	exported-untested	source:crates/nt-ntdll-dll/src/unicode_normalization.rs
-RtlIsValidLocaleName	stdcall	wstr,long	-	-	U5-nls	ntdll	wine-spec	wstr,long	bool	exported-untested	source:crates/nt-ntdll-dll/src/remaining_misc_exports.rs
+RtlIsValidLocaleName	stdcall	wstr,long	-	-	U5-nls	ntdll	wine-spec	wstr,long	bool	implemented	test:crates/nt-ntdll/src/rtl/locale_name.rs::a_language_without_a_country_needs_the_flag
 RtlLocateExtendedFeature	stdcall	ptr,long,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr	ptr	exported-unsupported	stub-body:no XState features; clears the length and returns NULL
 RtlLocateExtendedFeature2	stdcall	ptr,long,ptr,ptr	-	-	U1-context	ntdll	wine-spec	ptr,long,ptr,ptr	ptr	exported-unsupported	stub-body:no XState features; clears the length and returns NULL
 RtlLocateLegacyContext	stdcall	ptr,ptr	-	-	U1-context	ntdll	wine-spec	ptr,ptr	ptr	exported-untested	source:crates/nt-ntdll-dll/src/context_function_exports.rs

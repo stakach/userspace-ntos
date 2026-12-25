@@ -52,23 +52,6 @@ pub unsafe extern "system" fn rtl_enum_process_heaps(
     unsafe { callback(heap, parameter) }
 }
 
-/// Locale-name validity follows the same NLS mapping and neutral-locale flag
-/// policy as the existing `RtlLocaleNameToLcid` entry.
-///
-/// # Safety
-/// `name` is a NUL-terminated UTF-16 locale name.
-#[export_name = "RtlIsValidLocaleName"]
-pub unsafe extern "system" fn rtl_is_valid_locale_name(name: *const u16, flags: u32) -> u8 {
-    if name.is_null() {
-        return 0;
-    }
-    let mut lcid = 0u32;
-    u8::from(
-        unsafe { crate::exports::rtl_locale_name_to_lcid(name, &mut lcid, flags) }
-            == STATUS_SUCCESS,
-    )
-}
-
 /// `RtlGetDeviceFamilyInfoEnum(ULONGLONG*, DWORD*, DWORD*)`: the published OS version and the
 /// family of the system's product type (`nt_ntdll::rtl::version::device_family_info`).
 ///
@@ -288,7 +271,6 @@ pub unsafe extern "C" fn remaining_misc_export_anchor() {
     core::hint::black_box([
         rtl_query_registry_values_ex as *const () as usize,
         rtl_enum_process_heaps as *const () as usize,
-        rtl_is_valid_locale_name as *const () as usize,
         rtl_get_device_family_info_enum as *const () as usize,
         rtl_queue_apc_wow64_thread as *const () as usize,
         rtl_remote_call as *const () as usize,

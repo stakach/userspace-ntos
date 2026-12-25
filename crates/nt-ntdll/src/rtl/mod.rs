@@ -42,6 +42,7 @@ pub mod image_verify;
 pub mod import_table_hash;
 pub mod integer;
 pub mod locale;
+pub mod locale_name;
 pub mod memory;
 pub mod memstream;
 pub mod message;

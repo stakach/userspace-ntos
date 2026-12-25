@@ -6,6 +6,8 @@
 
 #![no_std]
 
+pub mod locale;
+
 /// Default ANSI code page used during the current NT bootstrap.
 pub const ANSI_CODE_PAGE: u16 = 1252;
 
