@@ -19,7 +19,9 @@ REGISTERS = ("RAX=0000000000000001 RBX=0000000000000002\r\n"
 LISTING = """
 0000000000001000 <outer>:
     1000:\tpush   %rbx
-    1011:\tcall   2000 <middle>
+    1001:\tmovabs $0x2000,%rax
+    100b:\tmovabs $0x3000,%rbx
+    1014:\tcall   *%rax
     1016:\tret
 
 0000000000002000 <middle>:

@@ -25,7 +25,7 @@ REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)") for name in ("RIP", "
 KERNEL_START = 1 << 63
 # The executive's frames are large, and its stack ends well below this many bytes.
 STACK_BYTES = 1 << 20
-INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(?:(?:0x)?([0-9a-f]+)\b)?")
+INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(\S*)")
 FUNCTION = re.compile(r"^([0-9a-f]+) <.*>:$")
 
 
@@ -48,18 +48,26 @@ class Calls:
 
     def __init__(self, listing):
         self.starts = []
-        self.targets = {}  # return address -> called function, or 0 for a call through a pointer
+        self.targets = {}  # return address -> called function, or 0 if the code does not name it
         self.last = 0
-        target = None
+        target, loaded = None, {}
         for line in listing:
             if found := FUNCTION.match(line):
                 self.starts.append(int(found[1], 16))
-                target = None
+                target, loaded = None, {}
             elif found := INSTRUCTION.match(line):
                 self.last = address = int(found[1], 16)
                 if target is not None:
                     self.targets[address] = target
-                target = int(found[3] or "0", 16) if found[2] in ("call", "callq") else None
+                target = None
+                if found[2] == "movabs":
+                    # The executive is built for any address, so it loads a function's address
+                    # into a register and calls through that.
+                    value, _, register = found[3].partition(",")
+                    loaded["*" + register] = int(value.lstrip("$"), 16)
+                elif found[2] == "call":
+                    callee = found[3]
+                    target = loaded.get(callee, 0) if "*" in callee else int(callee, 16)
 
     @classmethod
     def read(cls, program):
