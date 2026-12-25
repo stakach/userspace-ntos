@@ -11,6 +11,8 @@ struct ProtectionTarget {
 
 impl ProtectionTarget {
     unsafe fn remap(&self, page: u64, old: u32, new: u32) -> Result<(), u32> {
+        // win32k's alias has the old protection; it faults again under the new one (#1049).
+        win32k_glue::detach_attached_client_page(self.pi as u64, page)?;
         let nt_memory_manager::MemoryLifetime::Process(process) = self.lifetime else {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         };
