@@ -176,29 +176,29 @@ void WinMainCRTStartup(void) {
     int32_t characters = NtUserGetClassName(hwnd, 0, &name);
 
     status = query_pid(&after);
-    unsigned units = name.Length / sizeof(WCHAR);
+    /* The return value is the only length: win32k leaves name.Length as the caller set it, and
+       callers such as Wine's IME code store the return value there themselves. */
+    unsigned units = characters > 0 ? (unsigned)characters : 0;
+    int changed = buffer[0] != BUFFER_SENTINEL;
     int bounded = name.Buffer == buffer && name.MaximumLength == BUFFER_UNITS * sizeof(WCHAR)
-        && name.Length != 0 && name.Length != LENGTH_SENTINEL
-        && (name.Length & 1u) == 0
-        && name.Length <= name.MaximumLength && units < BUFFER_UNITS
+        && name.Length == LENGTH_SENTINEL && changed && units != 0 && units < BUFFER_UNITS
         && buffer[BUFFER_UNITS] == GUARD_SENTINEL
         && buffer[BUFFER_UNITS + 1] == GUARD_SENTINEL;
     uint64_t hash = bounded && buffer[units] == 0 ? result_hash(buffer, units) : 0;
     out = append(line, PREFIX " AFTER-CALL pid=");
     out = decimal(out, after);
     out = append(out, " chars=");
-    out = decimal(out, characters > 0 ? (uintptr_t)characters : 0);
+    out = decimal(out, units);
     out = append(out, " length=");
-    out = decimal(out, name.Length);
+    out = decimal(out, units * sizeof(WCHAR));
     out = append(out, " changed=");
-    out = decimal(out, name.Length != LENGTH_SENTINEL);
+    out = decimal(out, (unsigned)changed);
     out = append(out, " hash=0x");
     out = hex64(out, hash);
     *out = 0;
     emit(line);
 
-    if (status != 0 || after != before || characters <= 0 || !bounded
-        || (unsigned)characters != units || buffer[units] != 0
+    if (status != 0 || after != before || !bounded || buffer[units] != 0
         || !valid_utf16(buffer, units)) {
         emit(PREFIX " FAIL CLASS-OUTPUT");
         terminate((NTSTATUS)0xc0000001);
