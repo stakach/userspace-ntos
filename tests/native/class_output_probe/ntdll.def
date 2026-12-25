@@ -3,3 +3,4 @@ EXPORTS
 NtDisplayString
 NtQueryInformationProcess
 NtTerminateProcess
+LdrLoadDll

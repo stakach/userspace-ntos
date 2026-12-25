@@ -36,6 +36,7 @@ _Static_assert(__builtin_offsetof(PROCESS_BASIC_INFORMATION, UniqueProcessId) ==
 IMPORT NTSTATUS NTAPI NtDisplayString(UNICODE_STRING *);
 IMPORT NTSTATUS NTAPI NtQueryInformationProcess(HANDLE, ULONG, void *, ULONG, ULONG *);
 IMPORT NTSTATUS NTAPI NtTerminateProcess(HANDLE, NTSTATUS);
+IMPORT NTSTATUS NTAPI LdrLoadDll(WCHAR *, ULONG *, UNICODE_STRING *, HANDLE *);
 IMPORT HANDLE NTAPI NtUserGetForegroundWindow(void);
 IMPORT int32_t NTAPI NtUserGetClassName(HANDLE, int32_t, UNICODE_STRING *);
 
@@ -119,6 +120,14 @@ static uint64_t result_hash(const WCHAR *buffer, unsigned units) {
     return hash;
 }
 
+/* win32k makes a thread a GUI thread through user32's callback table. */
+static NTSTATUS load_user32(void) {
+    static WCHAR text[] = u"user32.dll";
+    UNICODE_STRING name = {sizeof(text) - sizeof(WCHAR), sizeof(text), text};
+    HANDLE module = 0;
+    return LdrLoadDll(0, 0, &name, &module);
+}
+
 void WinMainCRTStartup(void) {
     uintptr_t before = 0, after = 0;
     NTSTATUS status = query_pid(&before);
@@ -130,6 +139,19 @@ void WinMainCRTStartup(void) {
     out = decimal(out, before);
     *out = 0;
     emit(line);
+
+    /* #1045: without that table the call is answered with STATUS_NO_MEMORY, and the thread can
+       still become a GUI thread later. */
+    if ((uint32_t)(uintptr_t)NtUserGetForegroundWindow() != 0xc0000017u) {
+        emit(PREFIX " FAIL GUI-WITHOUT-USER32");
+        terminate((NTSTATUS)0xc0000001);
+    }
+    emit(PREFIX " NO-MEMORY-WITHOUT-USER32");
+    status = load_user32();
+    if (status != 0) {
+        emit(PREFIX " FAIL LOAD-USER32");
+        terminate(status);
+    }
 
     HANDLE hwnd = NtUserGetForegroundWindow();
     if (hwnd == 0) {
@@ -154,29 +176,29 @@ void WinMainCRTStartup(void) {
     int32_t characters = NtUserGetClassName(hwnd, 0, &name);
 
     status = query_pid(&after);
-    unsigned units = name.Length / sizeof(WCHAR);
+    /* The return value is the only length: win32k leaves name.Length as the caller set it, and
+       callers such as Wine's IME code store the return value there themselves. */
+    unsigned units = characters > 0 ? (unsigned)characters : 0;
+    int changed = buffer[0] != BUFFER_SENTINEL;
     int bounded = name.Buffer == buffer && name.MaximumLength == BUFFER_UNITS * sizeof(WCHAR)
-        && name.Length != 0 && name.Length != LENGTH_SENTINEL
-        && (name.Length & 1u) == 0
-        && name.Length <= name.MaximumLength && units < BUFFER_UNITS
+        && name.Length == LENGTH_SENTINEL && changed && units != 0 && units < BUFFER_UNITS
         && buffer[BUFFER_UNITS] == GUARD_SENTINEL
         && buffer[BUFFER_UNITS + 1] == GUARD_SENTINEL;
     uint64_t hash = bounded && buffer[units] == 0 ? result_hash(buffer, units) : 0;
     out = append(line, PREFIX " AFTER-CALL pid=");
     out = decimal(out, after);
     out = append(out, " chars=");
-    out = decimal(out, characters > 0 ? (uintptr_t)characters : 0);
+    out = decimal(out, units);
     out = append(out, " length=");
-    out = decimal(out, name.Length);
+    out = decimal(out, units * sizeof(WCHAR));
     out = append(out, " changed=");
-    out = decimal(out, name.Length != LENGTH_SENTINEL);
+    out = decimal(out, (unsigned)changed);
     out = append(out, " hash=0x");
     out = hex64(out, hash);
     *out = 0;
     emit(line);
 
-    if (status != 0 || after != before || characters <= 0 || !bounded
-        || (unsigned)characters != units || buffer[units] != 0
+    if (status != 0 || after != before || !bounded || buffer[units] != 0
         || !valid_utf16(buffer, units)) {
         emit(PREFIX " FAIL CLASS-OUTPUT");
         terminate((NTSTATUS)0xc0000001);

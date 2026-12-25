@@ -37,3 +37,31 @@ fn every_pre_handler_provider_refusal_publishes_a_not_entered_receipt() {
     assert_eq!(dispatch.matches("return Win32kSsnOutcome::").count(), refusals,
         "every pre-handler return publishes a not-entered receipt");
 }
+
+/// #1045: a thread whose GUI conversion failed waited for ever, because this refusal had no receipt.
+#[test]
+fn a_refusal_before_the_service_dispatch_publishes_a_not_entered_receipt() {
+    let dispatch = between(PROVIDER, "unsafe fn win32k_dispatch(", "let callback_flushes =");
+    let (_, owned) = dispatch.split_once("select_request_client_context() else {").unwrap();
+    // Without a client context there is no owner a receipt could name.
+    let (_, owned) = owned.split_once("};").unwrap();
+    let returns: Vec<_> = owned.lines().map(str::trim)
+        .filter(|line| line.contains("return ") && !line.contains("return None") && !line.contains("return false"))
+        .collect();
+    assert_eq!(returns.len(), 4, "{returns:#?}");
+    for line in returns {
+        assert!(line.contains("refuse_win32k_dispatch("), "{line}");
+        assert!(line.contains("authenticated_page_owner()"), "{line}");
+    }
+    let refuse = between(PROVIDER, "unsafe fn refuse_win32k_dispatch(", "\n}\n");
+    let receipt = refuse.find("Win32kSsnOutcome::not_entered(").expect("not entered");
+    assert!(receipt < refuse.find("publish_win32k_handler_return(").expect("published"));
+}
+
+/// NT5 `KiConvertToGuiThread` answers the call with STATUS_NO_MEMORY whatever the callout said.
+#[test]
+fn a_failed_gui_conversion_is_no_memory() {
+    let dispatch = between(PROVIDER, "unsafe fn win32k_dispatch(", "let callback_flushes =");
+    let (_, conversion) = dispatch.split_once("if !process_attached || !threadinfo_ready {").unwrap();
+    assert!(conversion.split_once('}').unwrap().0.contains("STATUS_NO_MEMORY"));
+}
