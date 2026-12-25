@@ -73,6 +73,30 @@ class DesktopGateTests(unittest.TestCase):
                 self.assertEqual(len(verdict.faults), 1)
                 self.assertTrue(verdict.faults[0].startswith(kind + ": "), verdict.faults)
 
+    def test_an_exited_process_that_is_never_released_fails_the_boot(self):
+        # KVM 51823586657 boot 2 passed with an exited console's window still on the desktop.
+        clock = b"[w32-clock] dispatches=1 t_ms=%d hpet=1 period_fs=10000000\r\n"
+        exited = (b"[process-terminal-committed] pi=27 pid=%d generation=24 "
+                  b"exit-status=0x00000000 signaled=1\r\n")
+        released = b"[process-execution-retired] pi=27 pid=700 generation=24\r\n"
+        for name, tail, expected in (
+            ("never released", clock % 420000 + clock % 430000, True),
+            ("the boot ended first", clock % 420000 + clock % 429999, False),
+            ("released", clock % 420000 + released + clock % 520000, False),
+            ("no clock", b"", False),
+        ):
+            with self.subTest(name):
+                verdict = boot_verdict(BOOT + SEALED + clock % 1 + exited % 700 + tail, COMPLETE)
+                self.assertEqual(verdict.passed, not expected, verdict.reasons)
+                if expected:
+                    self.assertEqual(verdict.faults, [
+                        "exited process never released: pi=27 pid=700 generation=24"])
+        # A later process in the same slot does not answer for the first.
+        verdict = boot_verdict(BOOT + SEALED + exited % 680 + exited % 700 + clock % 1
+                               + released + clock % 20000, COMPLETE)
+        self.assertEqual(verdict.faults, [
+            "exited process never released: pi=27 pid=680 generation=24"])
+
     def test_a_fault_before_the_seal_is_reported_with_the_missing_desktop(self):
         verdict = boot_verdict(BOOT + b"[provider-bugcheck] terminal\r\n", COMPLETE)
         self.assertFalse(verdict.passed)
