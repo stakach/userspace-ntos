@@ -2,6 +2,10 @@
 
 `build.sh` prepares a PE32+ WDM driver without CRT or private executive imports. It does not stage or run the driver. `DriverEntry` creates `\\Device\\NtosUncProbe` and starts a System worker. The worker opens `\\Device\\Mup` and sends ReactOS's `FSCTL_MUP_REGISTER_PROVIDER` with the provider device name. It retains the Mup handle until unload. Mup must open the provider device through ordinary object/file routing before it can register it.
 
+`DriverEntry` also opens `\\Device\\Mup` and closes it again before starting the worker. The
+executive event loop does not exist yet, so this checks that a driver's own initialization can
+block on another driver's CREATE and CLEANUP. The runner requires both results.
+
 After registration, the worker opens `\\Device\\Mup\\ntos-probe\\share` through the real ZwCreateFile path. This triggers Mup's provider query and rerouted CREATE. For `IOCTL_REDIR_QUERY_PATH`, the fixture accepts only the `\\ntos-probe` server prefix with a retained security context, returns its UTF-16 byte length in `QUERY_PATH_RESPONSE`, and completes the actual IRP. It maintains a bounded FileObject-backed namespace entry for `\\ntos-probe\\share`, validates one buffered WRITE through Mup, and counts CREATE/CLEANUP/CLOSE. Other names and write bytes are rejected. `MupProviderEvidence` is exported for gate inspection; `DbgPrint` emits registration, accepted-query, write, and probe records.
 
 The native gate must load Mup and this fixture and check the accepted query, Mup's query completion, the rerouted FileObject's CREATE/CLEANUP/CLOSE sequence, and the exact WRITE bytes and Information. A successful registration log alone is not forwarding proof. The fixture also exposes a separate `\ntos-probe\section` file with a 4096-byte EOF and stable internal index. It is not a general filesystem.

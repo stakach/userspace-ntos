@@ -90,9 +90,10 @@ fn owner_fixture_source() -> String {
         "pub(crate) unsafe fn mark_last_handle_closed(", "pub(crate) unsafe fn redrive()",
     ].map(|marker| body(WIN32K, marker)).join("\n");
     let final_release = body(HANDLER, "pub(crate) fn complete_file_reference_release(");
+    let acquire = body(EXEC, "unsafe fn acquire_last_handle_cleanup(");
     let rows = line(WIN32K, "static mut ROWS:");
     let next = line(WIN32K, "static mut NEXT_ID:");
-    format!("{prelude}\n{OWNER_SUPPORT}\nimpl ExecNtHandler {{ {final_release} }}\nmod driver_launch {{ pub mod hosted_consumer_file_objects {{ use super::super::*; pub unsafe fn last_handle_closed(file_id: u64) -> Result<(), i32> {{ assert_eq!(file_id, FILE.raw()); GENERIC_CLOSES += 1; Ok(()) }} }} pub mod win32k_file_owners {{ use super::super::*; {rows}\n{next}\n{owners}\n{OWNER_CASES} }} }}")
+    format!("{prelude}\n{OWNER_SUPPORT}\nimpl ExecFileCompletion {{ {acquire} }}\nimpl ExecNtHandler {{ {final_release} }}\nmod driver_launch {{ pub mod hosted_consumer_file_objects {{ use super::super::*; pub unsafe fn last_handle_closed(file_id: u64) -> Result<(), i32> {{ assert_eq!(file_id, FILE.raw()); GENERIC_CLOSES += 1; Ok(()) }} }} pub mod win32k_file_owners {{ use super::super::*; {rows}\n{next}\n{owners}\n{OWNER_CASES} }} }}")
 }
 
 #[test]

@@ -1,6 +1,8 @@
 //! Retained provider-originated CREATE, independent of the syscall-tail File owner.
 
 use super::*;
+use crate::provider_file_handles::{release_handle_reference, with_file_completion};
+use crate::service_sec_image::with_provider_process_manager;
 use crate::spawn_hosts::shared_ingress::owner::runtime;
 use nt_io_manager::io_create_file_reply::IoCreateFileReply;
 use nt_io_manager::provider_create_delivery::{
@@ -363,7 +365,7 @@ unsafe fn submit_exact(
     {
         return rejected(STATUS_NOT_SUPPORTED_LOCAL);
     }
-    let actor = match crate::service_sec_image::with_provider_process_manager(|pm| {
+    let actor = match with_provider_process_manager(|pm| {
         pm.validate_native_handle_caller(captured.caller)?;
         pm.reference_native_requestor(captured.caller)
     }) {
@@ -387,7 +389,7 @@ unsafe fn submit_exact(
         Ok(subject) => subject,
         Err(status) => {
             let mut actor = actor;
-            crate::service_sec_image::with_provider_process_manager(|pm| actor.release(pm))
+            with_provider_process_manager(|pm| actor.release(pm))
                 .expect("unadmitted provider CREATE actor");
             return rejected(status);
         }
@@ -483,7 +485,7 @@ impl Work {
         }
     }
 
-    unsafe fn prepare(&mut self, handler: *mut ExecNtHandler) -> Result<(), u32> {
+    unsafe fn prepare(&mut self) -> Result<(), u32> {
         if self.cancelled() { return Err(STATUS_CANCELLED_LOCAL); }
         let request = &self.captured.request;
         let target = registered_file_target(self.captured.device_id, request.policy.major)?;
@@ -494,10 +496,12 @@ impl Work {
                 & (nt_fs::SYNCHRONIZE | 0xf000_0000 | 0x0200_0000) != 0,
         )?;
         if self.publication.is_none() {
-            let publication = (*handler).pm.reserve_native_routed_file_handle(
-                self.captured.caller,
-                request.object_attributes & (nt_process::native_handle::OBJ_KERNEL_HANDLE | 2),
-            )?;
+            let publication = with_provider_process_manager(|pm| {
+                pm.reserve_native_routed_file_handle(
+                    self.captured.caller,
+                    request.object_attributes & (nt_process::native_handle::OBJ_KERNEL_HANDLE | 2),
+                )
+            })?;
             self.publication = Some(publication);
         }
         let file_id = match self.captured.related_file.as_ref() {
@@ -512,18 +516,20 @@ impl Work {
         };
         self.file_id = Some(file_id);
         if target == RegisteredFileTarget::DriverPeer {
-            let lifecycle_actor = (*handler).pm.reference_native_requestor(self.captured.caller)?;
+            let lifecycle_actor = with_provider_process_manager(|pm| {
+                pm.reference_native_requestor(self.captured.caller)
+            })?;
             match reserve_hosted_file_lifecycle(file_id, self.captured.caller, lifecycle_actor) {
                 Ok(()) => self.lifecycle_reserved = true,
                 Err((status, mut actor)) => {
-                    actor.release(&mut (*handler).pm)?;
+                    with_provider_process_manager(|pm| actor.release(pm))?;
                     return Err(status.raw() as u32);
                 }
             }
         }
-        (*handler).file_completion.reserve_file_handle_publication(
+        with_file_completion(|completion| completion.reserve_file_handle_publication(
             file_id, self.captured.device_id, mode,
-        )?;
+        ))?;
         self.completion_reserved = true;
         self.target = Some(target);
         self.delivery = Some(ProviderCreateDelivery::new(CreateIdentity {
@@ -534,10 +540,12 @@ impl Work {
         Ok(())
     }
 
-    unsafe fn dispatch_create(&mut self, handler: *mut ExecNtHandler) -> Result<(), u32> {
+    unsafe fn dispatch_create(&mut self) -> Result<(), u32> {
         if self.cancelled() { return Err(STATUS_CANCELLED_LOCAL); }
-        self.actor.validate(&(*handler).pm)?;
-        (*handler).pm.validate_native_handle_caller(self.captured.caller)?;
+        with_provider_process_manager(|pm| {
+            self.actor.validate(pm)?;
+            pm.validate_native_handle_caller(self.captured.caller)
+        })?;
         let request = &self.captured.request;
         if Some(registered_file_target(self.captured.device_id, request.policy.major)?) != self.target {
             return Err(STATUS_INVALID_HANDLE as u32);
@@ -607,18 +615,20 @@ impl Work {
         Ok(true)
     }
 
-    unsafe fn rollback_unpublished(&mut self, handler: *mut ExecNtHandler) -> Result<(), u32> {
+    unsafe fn rollback_unpublished(&mut self) -> Result<(), u32> {
         if let Some(publication) = self.publication.as_mut() {
-            publication.abort(&mut (*handler).pm)?;
+            with_provider_process_manager(|pm| publication.abort(pm))?;
             self.publication = None;
         }
         if let Some(file_id) = self.file_id {
             let committed = self.completion_committed;
             if self.completion_reserved {
-                (*handler).file_completion.cancel_reserved_file_handle(file_id)?;
+                with_file_completion(|completion| {
+                    completion.cancel_reserved_file_handle(file_id)
+                })?;
                 self.completion_reserved = false;
             } else if self.completion_committed {
-                (*handler).release_file_handle_reference(file_id);
+                release_handle_reference(file_id);
                 self.completion_committed = false;
             }
             if !committed {
@@ -629,9 +639,9 @@ impl Work {
         Ok(())
     }
 
-    unsafe fn fail_reparse(&mut self, handler: *mut ExecNtHandler, status: u32) -> Result<(), u32> {
+    unsafe fn fail_reparse(&mut self, status: u32) -> Result<(), u32> {
         let file = self.file_id.expect("reparsed source File");
-        self.rollback_unpublished(handler)?;
+        self.rollback_unpublished()?;
         self.delivery.as_mut().expect("reparsed CREATE delivery")
             .rollback_publication(
                 PublicationRollbackReceipt::after_exact_retirement(FileId(file), None),
@@ -643,12 +653,12 @@ impl Work {
         Ok(())
     }
 
-    unsafe fn advance_reparse(&mut self, handler: *mut ExecNtHandler) -> Result<(), u32> {
+    unsafe fn advance_reparse(&mut self) -> Result<(), u32> {
         let (status, information) = self.terminal.expect("reparse terminal");
         debug_assert_eq!(status, STATUS_REPARSE_LOCAL);
         if self.reparse_target.is_none() {
             if information != 0 || self.reparse_hops >= MAX_REPARSE_TRAVERSAL {
-                return self.fail_reparse(handler, STATUS_NOT_SUPPORTED_LOCAL);
+                return self.fail_reparse(STATUS_NOT_SUPPORTED_LOCAL);
             }
             let file = self.file_id.expect("reparsed source File");
             let target = crate::driver_launch::hosted_reparse_name::capture(
@@ -663,7 +673,7 @@ impl Work {
             });
             match target {
                 Ok(target) => self.reparse_target = Some(target),
-                Err(status) => return self.fail_reparse(handler, status),
+                Err(status) => return self.fail_reparse(status),
             }
         }
         let delivery = self.delivery.as_mut().expect("reparsed CREATE delivery");
@@ -685,7 +695,7 @@ impl Work {
         }
         let file = self.file_id.expect("reparsed source File");
         if self.completion_reserved {
-            (*handler).file_completion.cancel_reserved_file_handle(file)?;
+            with_file_completion(|completion| completion.cancel_reserved_file_handle(file))?;
             self.completion_reserved = false;
         }
         abandon_unpublished_hosted_file(file)?;
@@ -706,22 +716,24 @@ impl Work {
         Ok(())
     }
 
-    unsafe fn rollback_published(&mut self, handler: *mut ExecNtHandler) -> Result<(), u32> {
+    unsafe fn rollback_published(&mut self) -> Result<(), u32> {
         let Some(handle) = self.published_handle else { return Ok(()); };
-        let (expected_file, expected_device) = (*handler).pm.lookup_native_routed_file_handle(
-            self.captured.caller, handle, 0,
-        )?;
+        let (expected_file, expected_device) = with_provider_process_manager(|pm| {
+            pm.lookup_native_routed_file_handle(self.captured.caller, handle, 0)
+        })?;
         if Some(expected_file) != self.file_id || expected_device != self.captured.device_id {
             return Err(STATUS_INVALID_HANDLE as u32);
         }
-        let (file, device) = (*handler).pm.close_native_routed_file_handle(self.captured.caller, handle)
-            .map_err(|error| match error {
-                nt_process::native_handle::NativePsCloseError::Status(status) => status,
-                _ => STATUS_INVALID_HANDLE as u32,
-            })?;
+        let (file, device) = with_provider_process_manager(|pm| {
+            pm.close_native_routed_file_handle(self.captured.caller, handle)
+                .map_err(|error| match error {
+                    nt_process::native_handle::NativePsCloseError::Status(status) => status,
+                    _ => STATUS_INVALID_HANDLE as u32,
+                })
+        })?;
         assert_eq!((file, device), (expected_file, expected_device));
         self.published_handle = None;
-        (*handler).release_file_handle_reference(file);
+        release_handle_reference(file);
         self.completion_committed = false;
         self.publication = None;
         self.delivery.as_mut().expect("published provider CREATE delivery")
@@ -741,7 +753,7 @@ impl Work {
         let _ = cancel_irp_if_pending(irp.raw());
     }
 
-    unsafe fn finish_cancelled(&mut self, handler: *mut ExecNtHandler) -> Result<bool, u32> {
+    unsafe fn finish_cancelled(&mut self) -> Result<bool, u32> {
         if let Some(delivery) = self.delivery.as_mut() {
             if !delivery.cancelled()
                 && !matches!(delivery.phase(), Phase::Aborted | Phase::Finished) {
@@ -749,9 +761,9 @@ impl Work {
             }
         }
         if self.published_handle.is_some() {
-            self.rollback_published(handler)?;
+            self.rollback_published()?;
         } else if self.file_id.is_some() || self.publication.is_some() {
-            self.rollback_unpublished(handler)?;
+            self.rollback_unpublished()?;
         }
         if !self.stop_acknowledged {
             runtime::acknowledge_retained_service_cancellation(
@@ -765,16 +777,18 @@ impl Work {
             }
         }
         self.ack_backend()?;
-        self.release_actor(handler)?;
+        self.release_actor()?;
         Ok(true)
     }
 
-    unsafe fn release_actor(&mut self, handler: *mut ExecNtHandler) -> Result<(), u32> {
-        if let Some(subject) = self.subject.as_mut() {
-            subject.release(&mut (*handler).token_store)?;
-            self.subject = None;
-        }
-        self.actor.release(&mut (*handler).pm)
+    unsafe fn release_actor(&mut self) -> Result<(), u32> {
+        crate::with_provider_security_managers(|pm, tokens| {
+            if let Some(subject) = self.subject.as_mut() {
+                subject.release(tokens)?;
+                self.subject = None;
+            }
+            self.actor.release(pm)
+        })
     }
 
     unsafe fn ack_backend(&mut self) -> Result<(), u32> {
@@ -803,15 +817,17 @@ impl Work {
         Ok(())
     }
 
-    unsafe fn publish_success(&mut self, handler: *mut ExecNtHandler) -> Result<u64, u32> {
+    unsafe fn publish_success(&mut self) -> Result<u64, u32> {
         let file = self.file_id.expect("provider CREATE File");
         let publication = self.publication.as_mut().expect("provider CREATE reservation");
-        publication.bind(&mut (*handler).pm, file, self.captured.device_id,
-            self.captured.request.desired_access)?;
-        (*handler).file_completion.commit_reserved_file_handle(file)?;
+        with_provider_process_manager(|pm| {
+            publication.bind(pm, file, self.captured.device_id,
+                self.captured.request.desired_access)
+        })?;
+        with_file_completion(|completion| completion.commit_reserved_file_handle(file))?;
         self.completion_reserved = false;
         self.completion_committed = true;
-        let handle = publication.publish(&mut (*handler).pm)?;
+        let handle = with_provider_process_manager(|pm| publication.publish(pm))?;
         self.published_handle = Some(handle);
         if self.lifecycle_reserved {
             assert!(cancel_hosted_file_lifecycle_reservation(file));
@@ -827,7 +843,7 @@ impl Work {
         Ok(handle)
     }
 
-    unsafe fn advance(&mut self, handler: *mut ExecNtHandler) -> Result<bool, u32> {
+    unsafe fn advance(&mut self) -> Result<bool, u32> {
         if self.reply_entered {
             if !runtime::reconcile_retained_service_reply(
                 self.route, self.dispatch, self.reply, self.token,
@@ -849,7 +865,7 @@ impl Work {
                         ).map_err(|_| STATUS_INVALID_HANDLE as u32)?;
                         self.stop_acknowledged = true;
                     }
-                    return self.finish_cancelled(handler);
+                    return self.finish_cancelled();
                 }
                 // The entered Reply is uncertain. Never send it again or release its handle.
                 return Ok(false);
@@ -863,19 +879,19 @@ impl Work {
             runtime::retire_stopped_acknowledged_retained_service(
                 self.route, self.dispatch, self.reply, self.token,
             ).map_err(|_| STATUS_INVALID_HANDLE as u32)?;
-            self.release_actor(handler)?;
+            self.release_actor()?;
             return Ok(true);
         }
         if self.delivery.is_none() && self.reply_completion.is_none() {
-            if self.cancelled() { return self.finish_cancelled(handler); }
+            if self.cancelled() { return self.finish_cancelled(); }
             if let Some(status) = self.preentry_failure {
-                self.rollback_unpublished(handler)?;
+                self.rollback_unpublished()?;
                 self.reply_completion = Some(IoCreateFileReply::Rejected { status });
                 return Ok(false);
             }
-            if let Err(status) = self.prepare(handler) {
+            if let Err(status) = self.prepare() {
                 self.preentry_failure = Some(status);
-                self.rollback_unpublished(handler)?;
+                self.rollback_unpublished()?;
                 self.reply_completion = Some(IoCreateFileReply::Rejected { status });
             }
             return Ok(false);
@@ -883,16 +899,16 @@ impl Work {
         if self.reply_completion.is_none() {
             let phase = self.delivery.as_ref().expect("provider CREATE delivery").phase();
             if phase == Phase::Prepared {
-                if self.cancelled() { return self.finish_cancelled(handler); }
+                if self.cancelled() { return self.finish_cancelled(); }
                 if let Some(status) = self.preentry_failure {
-                    self.rollback_unpublished(handler)?;
+                    self.rollback_unpublished()?;
                     self.reply_completion = Some(IoCreateFileReply::Rejected { status });
                     return Ok(false);
                 }
-                if let Err(status) = self.dispatch_create(handler) {
+                if let Err(status) = self.dispatch_create() {
                     if self.delivery.as_ref().unwrap().phase() == Phase::Prepared {
                         self.preentry_failure = Some(status);
-                        self.rollback_unpublished(handler)?;
+                        self.rollback_unpublished()?;
                         self.reply_completion = Some(IoCreateFileReply::Rejected { status });
                     }
                     // An entered dispatch must retain its exact IRP; a transport error is not a
@@ -905,30 +921,30 @@ impl Work {
                 if !self.observe_terminal()? { return Ok(false); }
                 trace_nested_pnp_create_stage(self, b"terminal-observed");
             }
-            if self.cancelled() { return self.finish_cancelled(handler); }
+            if self.cancelled() { return self.finish_cancelled(); }
             let phase = self.delivery.as_ref().unwrap().phase();
             if matches!(phase, Phase::Finished | Phase::BackendAckEntered)
                 && self.reparse_target.is_some() {
-                self.advance_reparse(handler)?;
+                self.advance_reparse()?;
                 return Ok(false);
             }
             if phase == Phase::Aborted {
                 let status = self.terminal.expect("pre-entry CREATE status").0;
-                self.rollback_unpublished(handler)?;
+                self.rollback_unpublished()?;
                 self.reply_completion = Some(IoCreateFileReply::Rejected { status });
             } else if phase == Phase::Terminal {
                 let (status, information) = self.terminal.expect("CREATE terminal");
                 if status == STATUS_REPARSE_LOCAL {
-                    self.advance_reparse(handler)?;
+                    self.advance_reparse()?;
                 } else if (status as i32) < 0 {
-                    self.rollback_unpublished(handler)?;
+                    self.rollback_unpublished()?;
                     self.reply_completion = Some(IoCreateFileReply::Completed {
                         status, iosb_status: status, information, handle: 0,
                     });
                 } else {
                     if let Some(publication_status) = self.publication_failure {
                         let file = self.file_id.expect("failed CREATE publication File");
-                        self.rollback_unpublished(handler)?;
+                        self.rollback_unpublished()?;
                         self.delivery.as_mut().expect("failed CREATE delivery")
                             .rollback_publication(
                                 PublicationRollbackReceipt::after_exact_retirement(
@@ -944,7 +960,7 @@ impl Work {
                         });
                         return Ok(false);
                     }
-                    match self.publish_success(handler) {
+                    match self.publish_success() {
                         Ok(handle) => {
                             self.reply_completion = Some(IoCreateFileReply::Completed {
                                 status, iosb_status: status, information, handle,
@@ -958,7 +974,7 @@ impl Work {
             }
             return Ok(false);
         }
-        if self.cancelled() { return self.finish_cancelled(handler); }
+        if self.cancelled() { return self.finish_cancelled(); }
         let completion = self.reply_completion.expect("prepared CREATE reply");
         if let Some(delivery) = self.delivery.as_mut() {
             if delivery.phase() != Phase::Aborted {
@@ -977,7 +993,7 @@ impl Work {
 }
 
 /// Drive one retained transaction per sweep; nested hosted dispatch may re-enter this function.
-unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> bool {
+unsafe fn redrive_one(nested_ready_only: bool) -> bool {
     let _durable = crate::allocator::enter_durable();
     let count = (&*core::ptr::addr_of!(WORK)).len();
     if count != 0 {
@@ -1024,7 +1040,7 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
             {
                 crate::print_str(b"[nested-pnp-create-step] trace-limit-exhausted=32\n");
             }
-            let outcome = work.advance(handler);
+            let outcome = work.advance();
             if trace {
                 crate::print_str(b"[nested-pnp-create-step] return index/done/error=");
                 for value in [index as u64, matches!(outcome, Ok(true)) as u64,
@@ -1045,18 +1061,18 @@ unsafe fn redrive_one(handler: *mut ExecNtHandler, nested_ready_only: bool) -> b
     false
 }
 
-pub(super) unsafe fn redrive(handler: *mut ExecNtHandler) {
+pub(super) unsafe fn redrive() {
     redrive_win32k_capture();
     // The outer service loop must reconcile entered Replies as well as ready
     // provider completions. Nested dispatch cannot retry an uncertain Reply.
     let count = (&*core::ptr::addr_of!(WORK)).len();
     for _ in 0..count.saturating_mul(2) {
-        if !redrive_one(handler, false) { break; }
+        if !redrive_one(false) { break; }
     }
     // Inline provider completions need no new ingress event to advance their retained Reply.
     // A bounded drain also covers a full chain of STATUS_REPARSE name traversals.
     for _ in 0..(MAX_REPARSE_TRAVERSAL as usize * 8) {
-        if !nested_work_ready() || !redrive_nested_ready(handler) { break; }
+        if !nested_work_ready() || !redrive_nested_ready() { break; }
     }
 }
 
@@ -1068,8 +1084,8 @@ pub(super) unsafe fn nested_work_ready() -> bool {
     })
 }
 
-pub(super) unsafe fn redrive_nested_ready(handler: *mut ExecNtHandler) -> bool {
-    redrive_win32k_capture() || redrive_one(handler, true)
+pub(super) unsafe fn redrive_nested_ready() -> bool {
+    redrive_win32k_capture() || redrive_one(true)
 }
 
 pub(super) unsafe fn next_capture_deadline() -> Option<u64> {

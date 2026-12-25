@@ -9,7 +9,7 @@ fn acknowledged_class_create_reply_is_nested_ready_without_replaying_send() {
     assert!(ready.contains("runtime::retained_service_reply_acknowledged("));
     assert!(!ready.contains("if self.reply_entered { return false; }"));
 
-    let advance = &work[work.find("unsafe fn advance(&mut self, handler:").unwrap()..];
+    let advance = &work[work.find("unsafe fn advance(&mut self)").unwrap()..];
     let advance = &advance[..advance.find("/// Drive one retained transaction per sweep").unwrap()];
     assert!(advance.contains("runtime::reconcile_retained_service_reply("));
     assert!(advance.contains("self.ack_backend()?"));
