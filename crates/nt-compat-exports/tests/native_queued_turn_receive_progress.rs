@@ -160,7 +160,7 @@ mod component_resume {
 mod executive_ingress {
     use super::*;
     pub(crate) use super::ReceiveScope;
-    pub enum ReceiveOutcome { Empty, Message(Received), RetainedFailure(()),
+    pub enum ReceiveOutcome { Empty, HeldRootCall, Message(Received), RetainedFailure(()),
         AutonomousContained, RetainedZwWaitReady(ReceiveScope), AutonomousRootRetained(()),
         PageBusy(()), OuterBoundary(()) }
     pub fn handles(_:u64)->bool{true}

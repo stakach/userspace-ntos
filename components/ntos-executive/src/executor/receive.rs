@@ -72,6 +72,8 @@ fn settle(
         }
         // A parked turn's poll found nothing: its next turn is a selection pass alone.
         crate::executive_ingress::ReceiveOutcome::Empty => ControlFlow::Break(Turn::Rescan),
+        // The filed Call may be what the held owner waits for: its next turn selects again.
+        crate::executive_ingress::ReceiveOutcome::HeldRootCall => ControlFlow::Break(Turn::Rescan),
     }
 }
 
