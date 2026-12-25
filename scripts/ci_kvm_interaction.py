@@ -1229,14 +1229,16 @@ class InteractionRunner:
                                              self._command_prompt_retry_deadline)
                          if value is not None]
             deadline = min(deadlines) if deadlines else self.clock() + step.wait_seconds
-            escape = chord_batches(("esc",))
+            # The menu's first Escape only clears a typed query; the next one closes it.
+            query_typed = step.name in ("command-prompt", "command-prompt-search")
+            escape = chord_batches(("esc",)) * (2 if query_typed else 1)
             if self.clock() + sum(pause for _events, pause in escape) >= deadline:
                 raise RuntimeError("Start dismissal exceeded original deadline")
             if step.name in ("command-prompt", "command-prompt-search"):
                 self._command_prompt_retry_deadline = deadline
             else:
                 self._search_focus_retry_deadline = deadline
-            # Escape is sent once. A fresh image must prove that the old menu
+            # Escape is not repeated. A fresh image must prove that the old menu
             # was dismissed before another Start click can enter the queue.
             self.perform(escape)
             self._pending_start_dismissal = (deadline, 1)
