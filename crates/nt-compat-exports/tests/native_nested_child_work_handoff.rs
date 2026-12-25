@@ -143,12 +143,14 @@ fn physical_parent_is_retained_before_unwind_and_restored_once() {
 }
 
 #[test]
-fn resumed_child_step_restores_both_parents_before_receive_and_completion() {
+fn resumed_child_step_restores_its_own_lane_before_receive_and_completion() {
     let body = SCHEDULER
         .split_once("fn resume_child_work(")
         .expect("typed scheduler child-work resume").1;
     let inner = body.find("restore_child_work_parent(").expect("inner parent restore");
-    let outer = body.find("restore_or_retain(&mut parent)").expect("outer parent restore");
+    // The outer parent goes first only while this pump's own lane does not run (#592).
+    let outer = body.find("!pending.own_lane_runs() && !restore_outer_parent(&mut pending)")
+        .expect("outer parent restore");
     let receive = body.find("component_pump_continue_nested_child_work_receive(")
         .expect("receive-only continuation");
     let complete = body.find("authenticate_component_completion(")

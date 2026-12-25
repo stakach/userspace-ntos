@@ -32,8 +32,8 @@ fn retained_child_waits_for_its_exact_projection_owner() {
         .expect("retained child resume").1
         .split_once("let scope = ComponentSchedulerScope::enter()")
         .expect("native receive boundary").0;
-    let restored = resume.find("pending.outer_restored = true;")
-        .expect("outer ticket restore is retained once");
+    let restored = resume.find("restore_outer_parent(&mut pending)")
+        .expect("outer ticket restore precedes the projection check");
     let guard = resume.find("exact_projection_blocked")
         .expect("physical projection check before rebind");
     let rebind = resume.find("driver_thread_projection::enter(")
