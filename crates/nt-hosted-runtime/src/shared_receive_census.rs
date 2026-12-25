@@ -66,6 +66,14 @@ impl SharedReceiveCensus {
         self.sequence
     }
 
+    /// How long this exact idle blocking receive took, until it is classified.
+    pub fn idle_elapsed(&self, sequence: u64) -> Option<u64> {
+        match self.pending {
+            Some((pending, elapsed, SharedReceiveOwner::Idle, true)) if pending == sequence => Some(elapsed),
+            _ => None,
+        }
+    }
+
     /// Attribute the exact returned receive once classification has authenticated Call versus
     /// notification. An intervening receive invalidates the older token rather than mischarging it.
     pub fn classify_return(&mut self, sequence: u64, reason: SharedReceiveReturn) -> bool {
@@ -162,7 +170,9 @@ mod tests {
         let mut census = SharedReceiveCensus::new();
         let timer = census.observe(SharedReceiveOwner::Idle, true, 10, 110);
         assert_eq!(census.idle_return(SharedReceiveReturn::Timer), SharedReceiveSample::default());
+        assert_eq!(census.idle_elapsed(timer), Some(100));
         assert!(census.classify_return(timer, SharedReceiveReturn::Timer));
+        assert_eq!(census.idle_elapsed(timer), None, "a receive is charged once");
         assert!(!census.classify_return(timer, SharedReceiveReturn::Call));
         let call = census.observe(SharedReceiveOwner::Idle, true, u64::MAX - 3, 4);
         assert!(census.classify_return(call, SharedReceiveReturn::Call));
@@ -187,6 +197,7 @@ mod tests {
         assert!(!census.classify_return(old, SharedReceiveReturn::Timer));
         assert!(census.classify_return(next, SharedReceiveReturn::Call));
         let dispatch = census.observe(SharedReceiveOwner::Dispatch, true, 1, 50);
+        assert_eq!(census.idle_elapsed(dispatch), None);
         assert!(census.classify_return(dispatch, SharedReceiveReturn::Timer));
         assert_eq!(census.idle_return(SharedReceiveReturn::Call).total_ticks, 3);
         assert_eq!(census.idle_return(SharedReceiveReturn::Timer), SharedReceiveSample::default());

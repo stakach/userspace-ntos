@@ -27,7 +27,13 @@ pub(crate) fn classify_receive_census(sequence: u64, reason: SharedReceiveReturn
     // Classification immediately follows capture on the sole executive ingress owner. A nested
     // receive replaces the pending token, so a stale result cannot be charged to the next call.
     unsafe {
-        (*core::ptr::addr_of_mut!(SHARED_RECEIVE_CENSUS)).classify_return(sequence, reason);
+        let census = &mut *core::ptr::addr_of_mut!(SHARED_RECEIVE_CENSUS);
+        if reason == SharedReceiveReturn::Timer {
+            if let Some(ticks) = census.idle_elapsed(sequence) {
+                crate::charge_timer_sleep(ticks);
+            }
+        }
+        census.classify_return(sequence, reason);
     }
 }
 

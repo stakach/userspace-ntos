@@ -13,6 +13,9 @@ pub struct TimerDeadlineSample {
     pub work_units: u64,
     pub lateness_total_100ns: u64,
     pub lateness_max_100ns: u64,
+    /// Idle root receives this source's shot ended, and the time they had waited.
+    pub sleeps: u64,
+    pub slept_ticks: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,7 +33,7 @@ impl TimerDeadlineCensus {
     pub const fn new() -> Self {
         Self { samples: [TimerDeadlineSample {
             scans: 0, due: 0, immediate: 0, early: 0, work_units: 0,
-            lateness_total_100ns: 0, lateness_max_100ns: 0,
+            lateness_total_100ns: 0, lateness_max_100ns: 0, sleeps: 0, slept_ticks: 0,
         }; Self::BUCKETS] }
     }
 
@@ -66,6 +69,13 @@ impl TimerDeadlineCensus {
         }
     }
 
+    /// Charge an idle receive to the source of the shot that ended it.
+    pub fn slept(&mut self, source: u64, ticks: u64) {
+        let sample = &mut self.samples[Self::bucket(Some(source))];
+        sample.sleeps = sample.sleeps.saturating_add(1);
+        sample.slept_ticks = sample.slept_ticks.saturating_add(ticks);
+    }
+
     pub const fn sample(&self, source: Option<u64>) -> TimerDeadlineSample {
         self.samples[Self::bucket(source)]
     }
@@ -87,8 +97,21 @@ mod tests {
         census.observe(Some((140, 6)), 140, 3);
         assert_eq!(census.sample(Some(6)), TimerDeadlineSample {
             scans: 3, due: 2, immediate: 0, early: 1, work_units: 5,
-            lateness_total_100ns: 30, lateness_max_100ns: 30,
+            lateness_total_100ns: 30, lateness_max_100ns: 30, ..Default::default()
         });
+    }
+
+    #[test]
+    fn sleeps_are_charged_to_the_source_that_ended_them() {
+        let mut census = TimerDeadlineCensus::new();
+        census.slept(25, 40);
+        census.slept(25, 2);
+        census.slept(46, 600);
+        census.slept(u64::MAX, 1);
+        let sample = census.sample(Some(25));
+        assert_eq!((sample.sleeps, sample.slept_ticks, sample.scans), (2, 42, 0));
+        assert_eq!(census.sample(Some(46)).slept_ticks, 600);
+        assert_eq!(census.sample(Some(u64::MAX)).sleeps, 1);
     }
 
     #[test]
@@ -190,7 +213,7 @@ mod tests {
         census.observe(Some((0, 20)), u64::MAX, 3);
         assert_eq!(census.sample(Some(20)), TimerDeadlineSample {
             scans: 2, due: 2, immediate: 2, early: 0, work_units: 5,
-            lateness_total_100ns: 0, lateness_max_100ns: 0,
+            lateness_total_100ns: 0, lateness_max_100ns: 0, ..Default::default()
         });
         let sample = &mut census.samples[TimerDeadlineCensus::bucket(Some(20))];
         sample.due = u64::MAX;
@@ -207,7 +230,7 @@ mod tests {
         census.observe(Some((1, 1)), 100, 5);
         assert_eq!(census.sample(Some(1)), TimerDeadlineSample {
             scans: 2, due: 2, immediate: 0, early: 0, work_units: u64::MAX,
-            lateness_total_100ns: u64::MAX, lateness_max_100ns: u64::MAX - 1,
+            lateness_total_100ns: u64::MAX, lateness_max_100ns: u64::MAX - 1, ..Default::default()
         });
         assert_eq!(census.sample(Some(2)), TimerDeadlineSample::default());
     }
