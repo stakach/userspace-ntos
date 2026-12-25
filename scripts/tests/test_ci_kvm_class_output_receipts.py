@@ -1,8 +1,12 @@
 """A parked win32k class output needs one exact provider-to-caller receipt chain."""
 
+import json
+from pathlib import Path
+import re
 import unittest
 
 from scripts.ci_kvm_class_output_receipts import verify_class_output_receipts
+from scripts.ci_kvm_interaction import text_chords
 
 
 CLIENT = "dispatch=91 ssn=0x107c pi=3 pid=42 pgen=7 tid=512 lane=1/4"
@@ -37,6 +41,26 @@ def complete(stages=STAGES, *, after=AFTER, passed=PASS):
 class ClassOutputReceiptTests(unittest.TestCase):
     def test_accepts_one_parked_provider_class_name_and_matching_guest_bytes(self):
         self.assertEqual(verify_class_output_receipts(complete()), [])
+
+    def test_every_parked_call_of_the_repeated_probe_must_complete(self):
+        # The probe repeats its call, so several dispatches of the process can park.
+        again = tuple(stage.replace(b"dispatch=91", b"dispatch=140") for stage in STAGES)
+        self.assertEqual(verify_class_output_receipts(complete(STAGES + again)), [])
+        for index in range(1, len(again)):
+            with self.subTest(missing=index):
+                self.assertTrue(verify_class_output_receipts(
+                    complete(STAGES + again[:index] + again[index + 1:])))
+        for old, new in ((DIGEST.encode(), b"0x1234567890abcdee"),
+                         (b"pgen=7", b"pgen=8")):
+            altered = tuple(stage.replace(old, new) for stage in again)
+            with self.subTest(altered=new):
+                self.assertTrue(verify_class_output_receipts(complete(STAGES + altered)))
+
+    def test_parks_of_other_processes_are_not_the_probe(self):
+        other = tuple(stage.replace(b"pid=42", b"pid=43").replace(b"dispatch=91", b"dispatch=9")
+                      for stage in STAGES)
+        self.assertTrue(verify_class_output_receipts(complete(other)))
+        self.assertEqual(verify_class_output_receipts(complete(STAGES + other)), [])
 
     def test_accepts_actual_ntdisplaystring_serial_prefix(self):
         log = complete().replace(b"[class-output-probe] ",
@@ -118,6 +142,28 @@ class ClassOutputReceiptTests(unittest.TestCase):
                 stages = list(STAGES)
                 stages[index] = altered
                 self.assertTrue(verify_class_output_receipts(complete(stages)))
+
+
+class ProbeStepTests(unittest.TestCase):
+    def test_the_console_step_outlasts_the_probes_loop(self):
+        """This is the last step, and the end of its wait ends the boot."""
+        root = Path(__file__).resolve().parents[2]
+        source = (root / "tests/native/class_output_probe/class_output_probe.c").read_text()
+        limit = int(re.search(r"LIMIT_100NS \(INT64_C\((\d+)\) \* 10000000\)", source)[1])
+        steps = json.loads(
+            (root / "scripts/kvm_class_output_interaction_steps.json").read_text())["steps"]
+        wait = next(step["wait_seconds"] for step in steps if step["name"] == "class-output-probe")
+        self.assertGreaterEqual(wait, limit + 30)
+
+    def test_the_probe_does_not_share_the_prompts_console_input(self):
+        """cmd does not wait for a GUI program: it reads its console input again, and a query of
+        that file waits for the read."""
+        root = Path(__file__).resolve().parents[2]
+        steps = json.loads(
+            (root / "scripts/kvm_class_output_interaction_steps.json").read_text())["steps"]
+        typed = steps[-1]["actions"][0]["type"]
+        self.assertEqual(typed, "class_output_probe.exe <nul\n")
+        self.assertIn(("shift", "comma"), text_chords(typed))
 
 
 if __name__ == "__main__":

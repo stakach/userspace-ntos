@@ -1,4 +1,6 @@
 LIBRARY win32u.dll
 EXPORTS
 NtUserGetForegroundWindow
+NtUserGetAncestor
 NtUserGetClassName
+NtUserLoadKeyboardLayoutEx

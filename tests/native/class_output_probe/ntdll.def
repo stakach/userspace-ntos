@@ -4,3 +4,7 @@ NtDisplayString
 NtQueryInformationProcess
 NtTerminateProcess
 LdrLoadDll
+NtDelayExecution
+NtQuerySystemTime
+NtTerminateThread
+RtlCreateUserThread
