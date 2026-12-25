@@ -26,6 +26,8 @@ pub const NTOSKRNL: &[ExportDescriptor] = &[
     // --- device / symlink / IRP (implemented by the runtime, M6–M7) ---
     e("IoCreateDevice", Implemented, ""),
     e("IoCreateDeviceSecure", Implemented, "takes the WDK device SDDL subset or the device class overrides; malformed security makes no device"),
+    e("IoValidateDeviceIoControlAccess", Implemented, "reads the access the sender's handle holds from the stack flags; kernel requests pass"),
+    e("SeLocateProcessImageName", Implemented, "names the File a process was created from; a process without one has no name"),
     e("IoDeleteDevice", Implemented, ""),
     e("IoCreateSymbolicLink", Implemented, ""),
     e("IoDeleteSymbolicLink", Implemented, ""),
@@ -41,6 +43,9 @@ pub const NTOSKRNL: &[ExportDescriptor] = &[
     e("IoDetachDevice", Implemented, ""),
     // --- Rtl string helpers ---
     e("RtlInitUnicodeString", Implemented, ""),
+    e("RtlInitUnicodeStringEx", Implemented, "refuses a source too long to count"),
+    e("RtlDowncaseUnicodeChar", Implemented, ""),
+    e("RtlValidSid", Implemented, ""),
     e("RtlCopyUnicodeString", Implemented, ""),
     e("RtlCompareUnicodeString", Implemented, ""),
     e("_stricmp", Implemented, "allocation-free ASCII CRT compare"),

@@ -543,21 +543,6 @@ fn access_mode(mode: nt_syscall::ProcessorMode) -> nt_types::AccessMode {
     }
 }
 
-fn io_control_access_granted(granted: u32, control_code: u32) -> bool {
-    const FILE_READ_DATA: u32 = 0x0000_0001;
-    const FILE_WRITE_DATA: u32 = 0x0000_0002;
-    const FILE_APPEND_DATA: u32 = 0x0000_0004;
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const GENERIC_WRITE: u32 = 0x4000_0000;
-    const GENERIC_ALL: u32 = 0x1000_0000;
-
-    let required = nt_io_abi::ioctl::access(control_code);
-    (required & nt_io_abi::ioctl::FILE_READ_ACCESS == 0
-        || granted & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL) != 0)
-        && (required & nt_io_abi::ioctl::FILE_WRITE_ACCESS == 0
-            || granted & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL) != 0)
-}
-
 fn file_io_mode_from_create(
     desired_access: u32,
     create_options: u32,
@@ -12991,7 +12976,7 @@ impl ExecNtHandler {
             return STATUS_INVALID_PARAMETER;
         }
 
-        if !io_control_access_granted(access, ioctl) {
+        if !nt_io_abi::ioctl::handle_may_send(access, ioctl) {
             self.write_current_iosb(iosb, STATUS_ACCESS_DENIED, 0);
             return STATUS_ACCESS_DENIED;
         }
@@ -13065,13 +13050,13 @@ impl ExecNtHandler {
 
         let mut information = 0u64;
         let mut pending_irp_id = 0u64;
-        let mut status = match self.dispatch_hosted_file_irp_for(
+        let mut status = match self.dispatch_hosted_file_control_for(
             route,
-            major::IRP_MJ_DEVICE_CONTROL as u64,
-            ioctl as u64,
+            major::IRP_MJ_DEVICE_CONTROL,
+            ioctl,
             &input,
             &mut output,
-            0,
+            access,
         ) {
             Ok((driver_status, completed, irp_id)) => {
                 information = completed;
@@ -15799,9 +15784,8 @@ impl ExecNtHandler {
         win32_path: bool,
     ) -> Vec<u16> {
         if !win32_path {
-            if let Some(mut name) = self.process_image_file(pid) {
-                name.device.append(&mut name.path);
-                return name.device;
+            if let Some(path) = self.process_image_path(pid) {
+                return path;
             }
         }
         let Some(process) = self.pm.process(pid) else {
@@ -28257,8 +28241,41 @@ impl ExecNtHandler {
         output: &mut [u8],
         initial_information: u64,
     ) -> Result<(i32, u64, u64), u32> {
+        self.dispatch_hosted_file_request_for(
+            route, major, fsctl, input, output, initial_information,
+            nt_io_manager::StackFlags::empty(),
+        )
+    }
+
+    /// Send a device or file-system control on a handle with `granted` access.
+    unsafe fn dispatch_hosted_file_control_for(
+        &mut self,
+        route: HostedFileRoute,
+        major: u8,
+        code: u32,
+        input: &[u8],
+        output: &mut [u8],
+        granted: u32,
+    ) -> Result<(i32, u64, u64), u32> {
+        self.dispatch_hosted_file_request_for(
+            route, u64::from(major), u64::from(code), input, output, 0,
+            nt_io_manager::StackFlags::from_bits_retain(
+                nt_io_abi::ioctl::granted_access_flags(granted)),
+        )
+    }
+
+    unsafe fn dispatch_hosted_file_request_for(
+        &mut self,
+        route: HostedFileRoute,
+        major: u64,
+        fsctl: u64,
+        input: &[u8],
+        output: &mut [u8],
+        initial_information: u64,
+        stack_flags: nt_io_manager::StackFlags,
+    ) -> Result<(i32, u64, u64), u32> {
         let (status, information, pending_irp_id, _) =
-            driver_launch::dispatch_hosted_file_irp_result_exact(
+            driver_launch::dispatch_hosted_file_control_result_exact(
                 route.file_id,
                 major,
                 fsctl,
@@ -28266,6 +28283,7 @@ impl ExecNtHandler {
                 input,
                 output,
                 initial_information,
+                stack_flags,
             )?;
         if driver_launch::device_id_by_name("\\Device\\NamedPipe") == Some(route.device_id) {
             NPFS_ROUTED_IRPS.fetch_add(1, Ordering::Relaxed);
@@ -34259,7 +34277,7 @@ impl ExecNtHandler {
                 let fid = route.file_id;
                 let fs_context = route.fs_context;
                 let is_pipe_transceive = (fsctl as u32) == FSCTL_PIPE_TRANSCEIVE;
-                if !io_control_access_granted(capture.granted_access, fsctl as u32) {
+                if !nt_io_abi::ioctl::handle_may_send(capture.granted_access, fsctl as u32) {
                     return STATUS_ACCESS_DENIED;
                 }
                 if args[2] != 0 && self.file_completion.binding(fid).is_some() {
@@ -34353,13 +34371,13 @@ impl ExecNtHandler {
                         match prepared {
                             Err(preparation_status) => status = preparation_status as u64,
                             Ok(()) => {
-                                match self.dispatch_hosted_file_irp_for(
+                                match self.dispatch_hosted_file_control_for(
                                     route,
-                                    major::IRP_MJ_FILE_SYSTEM_CONTROL as u64,
-                                    fsctl,
+                                    major::IRP_MJ_FILE_SYSTEM_CONTROL,
+                                    fsctl as u32,
                                     &input,
                                     &mut output,
-                                    0,
+                                    capture.granted_access,
                                 ) {
                                     Ok((st, completed, pending_irp_id)) => {
                                         routed_hosted_fsctl = true;
