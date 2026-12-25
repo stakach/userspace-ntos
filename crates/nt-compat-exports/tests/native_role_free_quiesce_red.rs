@@ -1,5 +1,5 @@
 //! #706: a terminal worker cannot stop the loop before the ordinary parked census.
-//! Compile the actual unserviced-listener branch with a fallible owner snapshot.
+//! Compile the actual unserviced-syscall branch with a fallible owner snapshot.
 
 use std::process::Command;
 
@@ -22,7 +22,7 @@ fn production_slice(source: &str, anchor: &str) -> String {
             _ => {}
         }
     }
-    panic!("unterminated production listener branch");
+    panic!("unterminated production branch");
 }
 
 #[test]
@@ -135,7 +135,7 @@ fn receive(
     ControlFlow::Continue((3, 0, 0, 0, 0, 0))
 }
 
-fn production_listener_turn(handler: &mut ExecNtHandler) -> (Turn, &'static [u8]) {
+fn production_worker_turn(handler: &mut ExecNtHandler) -> (Turn, &'static [u8]) {
     let mut lp = LoopState {
         msg: Message { badge: 3, m0: 190, ..Message::default() },
         exit: Exit { stop: 0, faults: 0, first: 0, ntfaults: 0, reason: b"" },
@@ -144,19 +144,13 @@ fn production_listener_turn(handler: &mut ExecNtHandler) -> (Turn, &'static [u8]
     let mut procs = [Proc::default()];
     let pi = 0usize;
     let fault_ep = 0u64;
-    let is_svc_listener = false;
-    let is_scm_worker = false;
-    let is_lsass_listener = false;
-    let is_lsass_listener2 = false;
-    let is_lsass_listener3 = false;
-    let is_lsa_worker = false;
     let is_lsa_auth_server = false;
-    let is_wl_worker = true;
+    let is_tp_worker = true;
     let mut nt_handler = handler;
     let turn = (|| -> ControlFlow<Turn> {
 "#,
     );
-    fixture.push_str(&production_slice(TAIL, "if is_svc_listener\n"));
+    fixture.push_str(&production_slice(TAIL, "if is_tp_worker {"));
     fixture.push_str(
         r#"
         ControlFlow::Continue(())
@@ -173,8 +167,8 @@ fn scenario(states: Vec<State>, overflow: bool, root_owners: u64,
     WINLOGON_MAIN_EVENT_WAIT_PARKED.store(1, Ordering::Relaxed);
     ROOT_OWNERS.store(root_owners, Ordering::Relaxed);
     let mut handler = ExecNtHandler { states, overflow };
-    let (turn, actual_reason) = production_listener_turn(&mut handler);
-    assert_eq!(turn, expected, "role flag cannot bypass the owner census");
+    let (turn, actual_reason) = production_worker_turn(&mut handler);
+    assert_eq!(turn, expected, "containment cannot bypass the owner census");
     assert_eq!(actual_reason, reason, "only the ordinary gate may stop the loop");
     assert_eq!(DROP_COUNT.load(Ordering::Relaxed), 1, "contain the current Call once");
     assert_eq!(MARK_COUNT.load(Ordering::Relaxed), 1, "always consult the ordinary gate");
@@ -182,7 +176,7 @@ fn scenario(states: Vec<State>, overflow: bool, root_owners: u64,
 }
 
 #[test]
-fn worker_role_flag_cannot_hide_a_runnable_or_unknown_sibling() {
+fn a_contained_worker_cannot_hide_a_runnable_or_unknown_sibling() {
     scenario(vec![State::Waiting { parked: true }, State::ReadyOrRunning], false,
         0, Turn::Next, b"");
     scenario(vec![State::Waiting { parked: true }, State::Unknown], false,
@@ -229,13 +223,13 @@ fn only_the_ordinary_gate_may_stop_an_all_parked_owner() {
         .unwrap();
     assert!(
         compiled.status.success(),
-        "listener fixture compile:\n{}",
+        "worker fixture compile:\n{}",
         String::from_utf8_lossy(&compiled.stderr)
     );
     let run = Command::new(&binary).arg("--test-threads=1").output().unwrap();
     assert!(
         run.status.success(),
-        "listener shortcut RED:\n{}{}",
+        "worker shortcut RED:\n{}{}",
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );

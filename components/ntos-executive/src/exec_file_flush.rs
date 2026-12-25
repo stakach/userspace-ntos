@@ -231,22 +231,6 @@ impl ExecNtHandler {
             }
             self.release_file_reference(file_id);
         }
-        if let Some(slot) = scm_worker_slot_for(self) {
-            let seq = SCM_WORKER_FLUSH_IO_TRACE_N[slot].fetch_add(1, Ordering::Relaxed);
-            trace_scm_worker_flush_io(
-                self,
-                slot,
-                seq,
-                handle,
-                iosb,
-                iosb_ok,
-                file_id,
-                npfs_route_status,
-                routed,
-                status,
-                information,
-            );
-        }
         if NT_FLUSH_BUFFERS_FILE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 4 {
             print_str(b"[nt-flush-file] pi=");
             print_u64(self.pi as u64);

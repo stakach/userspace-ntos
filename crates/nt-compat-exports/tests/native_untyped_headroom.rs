@@ -100,7 +100,7 @@ fn a_user_fault_waits_for_memory_before_it_does_anything() {
     let wait = fault.find("pagefile_work::wait_for_memory(").expect("the wait");
     assert!(fault.find("STATUS_ACCESS_VIOLATION").is_none_or(|at| at > wait));
     assert!(fault.find("hosted_thread_memory_access(").unwrap() < wait, "a bad address never waits");
-    for effect in ["alloc_frame_r()", "service_hosted_stack_growth(", "service_private_guard_page_fault(",
+    for effect in ["service_hosted_stack_growth(", "service_private_guard_page_fault(",
         "submit_fault(", "service_committed_private_page_residency("]
     {
         assert!(wait < fault.find(effect).unwrap(), "{effect}");

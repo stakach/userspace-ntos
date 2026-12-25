@@ -1,5 +1,10 @@
 # N-threads-per-process multiplex + the SCM svcctl RPC round-trip
 
+> **Historical diagnosis.** The per-process listener badges, stacks and spawn functions named below
+> were removed by #1118. `NtCreateThread` now builds every additional thread of every process in the
+> next free worker window (`create_local_thread` in `exec_handler.rs`); its badge comes from
+> `tp_worker_badge(pi, slot)`.
+
 **Status:** Phase-1 diagnosis + design (checkpoint before implementation).
 **Frontier:** winlogon's `OpenSCManager` connects to `\??\pipe\ntsvcs` (services.exe =
 SCM), writes its `RROpenSCManagerW` request, but never gets a reply →

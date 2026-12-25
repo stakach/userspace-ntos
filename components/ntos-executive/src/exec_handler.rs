@@ -587,103 +587,9 @@ pub(crate) struct HostedCreatePublication {
     pub wake_server_fid: u64,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum RoleOwnedLocalThreadTrace {
-    None,
-    LsassThird,
-}
-
-#[derive(Clone, Copy)]
-struct RoleOwnedLocalThreadSpec {
-    owner_role: nt_exe_image::HostedProcessRole,
-    creator_role: Option<HostedThreadRole>,
-    previous_role: Option<HostedThreadRole>,
-    role: HostedThreadRole,
-    badge: u64,
-    teb: u64,
-    spawn_kind: HostedMultiplexedThreadKind,
-    trace: RoleOwnedLocalThreadTrace,
-}
-
-#[derive(Clone, Copy)]
-struct RpcWorkerSourceSpec {
-    owner_role: nt_exe_image::HostedProcessRole,
-    listener_role: HostedThreadRole,
-    worker_kind: HostedRpcWorkerKind,
-    requires_lsa_worker_route: bool,
-    request_counter: Option<&'static AtomicU64>,
-    slot_claim_counter: Option<&'static AtomicU64>,
-    claim_trace_prefix: &'static [u8],
-}
-
-const ROLE_OWNED_LOCAL_THREAD_SPECS: [RoleOwnedLocalThreadSpec; 4] = [
-    RoleOwnedLocalThreadSpec {
-        owner_role: nt_exe_image::HostedProcessRole::ServiceControlManager,
-        creator_role: Some(HostedThreadRole::Main),
-        previous_role: None,
-        role: HostedThreadRole::ServicesListener,
-        badge: SVC_LISTENER_BADGE,
-        teb: SVC_LISTENER_TEB_VA,
-        spawn_kind: HostedMultiplexedThreadKind::ServicesListener,
-        trace: RoleOwnedLocalThreadTrace::None,
-    },
-    RoleOwnedLocalThreadSpec {
-        owner_role: nt_exe_image::HostedProcessRole::LocalSecurityAuthority,
-        creator_role: None,
-        previous_role: None,
-        role: HostedThreadRole::LsassListener,
-        badge: LSASS_LISTENER_BADGE,
-        teb: LSASS_LISTENER_TEB_VA,
-        spawn_kind: HostedMultiplexedThreadKind::LsassListener { slot: 0 },
-        trace: RoleOwnedLocalThreadTrace::None,
-    },
-    RoleOwnedLocalThreadSpec {
-        owner_role: nt_exe_image::HostedProcessRole::LocalSecurityAuthority,
-        creator_role: None,
-        previous_role: Some(HostedThreadRole::LsassListener),
-        role: HostedThreadRole::LsassListener2,
-        badge: LSASS_LISTENER2_BADGE,
-        teb: LSASS_LISTENER2_TEB_VA,
-        spawn_kind: HostedMultiplexedThreadKind::LsassListener { slot: 1 },
-        trace: RoleOwnedLocalThreadTrace::None,
-    },
-    RoleOwnedLocalThreadSpec {
-        owner_role: nt_exe_image::HostedProcessRole::LocalSecurityAuthority,
-        creator_role: None,
-        previous_role: Some(HostedThreadRole::LsassListener2),
-        role: HostedThreadRole::LsassListener3,
-        badge: LSASS_LISTENER3_BADGE,
-        teb: LSASS_LISTENER3_TEB_VA,
-        spawn_kind: HostedMultiplexedThreadKind::LsassListener { slot: 2 },
-        trace: RoleOwnedLocalThreadTrace::LsassThird,
-    },
-];
-
-const RPC_WORKER_SOURCE_SPECS: [RpcWorkerSourceSpec; 2] = [
-    RpcWorkerSourceSpec {
-        owner_role: nt_exe_image::HostedProcessRole::ServiceControlManager,
-        listener_role: HostedThreadRole::ServicesListener,
-        worker_kind: HostedRpcWorkerKind::Scm,
-        requires_lsa_worker_route: false,
-        request_counter: None,
-        slot_claim_counter: None,
-        claim_trace_prefix: b"[scm-worker] additional \\ntsvcs connection: ",
-    },
-    RpcWorkerSourceSpec {
-        owner_role: nt_exe_image::HostedProcessRole::LocalSecurityAuthority,
-        listener_role: HostedThreadRole::LsassListener3,
-        worker_kind: HostedRpcWorkerKind::Lsa,
-        requires_lsa_worker_route: true,
-        request_counter: Some(&LSA_RPC_NEW_CLIENT_REQUESTS),
-        slot_claim_counter: Some(&LSA_RPC_EXTRA_WORKERS_CLAIMED),
-        claim_trace_prefix: b"[lsa-worker] additional \\lsarpc connection: ",
-    },
-];
-
 static FILE_USER_APC_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static NT_CONTINUE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static NT_RAISE_EXCEPTION_TRACE_N: AtomicU64 = AtomicU64::new(0);
-static EXPLORER_TP_CREATE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static IO_COMPLETION_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static WAIT_OBJECT_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PROCESS_WAIT_REQUEST_TRACE_N: AtomicU64 = AtomicU64::new(0);
@@ -692,7 +598,6 @@ static PNP_NO_PENDING_TRANSITION_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static NAMED_EVENT_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static EVENT_DELETE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static WINLOGON_POST_LSA_REGISTRY_TRACE_N: AtomicU64 = AtomicU64::new(0);
-static TP_WORKER_PREFERRED_BUSY_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static NT_YIELD_EXECUTION_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PIPE_CREATE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static PIPE_OPEN_TRACE_N: AtomicU64 = AtomicU64::new(0);
@@ -700,10 +605,6 @@ static NAMED_PIPE_IO_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static SETUP_SCM_PIPE_TRACE_N: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static SETUP_SCM_PIPE_LAST_TERMINAL_IRP: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 static NT_QUERY_INFORMATION_FILE_NPFS_TRACE_N: AtomicU64 = AtomicU64::new(0);
-static SCM_WORKER_READ_IO_TRACE_N: [AtomicU64; TP_WORKER_SLOT_COUNT] =
-    [const { AtomicU64::new(0) }; TP_WORKER_SLOT_COUNT];
-static SCM_WORKER_FLUSH_IO_TRACE_N: [AtomicU64; TP_WORKER_SLOT_COUNT] =
-    [const { AtomicU64::new(0) }; TP_WORKER_SLOT_COUNT];
 static NT_CANCEL_IO_FILE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static HOSTED_EXE_OPEN_FAILURE_TRACE_N: AtomicU64 = AtomicU64::new(0);
 static LPC_CACHE_TRACE_N: AtomicU64 = AtomicU64::new(0);
@@ -1511,240 +1412,6 @@ pub(crate) fn trace_setup_scm_pipe_transition(
     print_hex(delivery_state as u32);
     print_str(b"/");
     print_u64(reply_required as u64);
-    print_str(b"\n");
-}
-
-fn scm_worker_slot_for(nt: &ExecNtHandler) -> Option<usize> {
-    match nt.hosted_thread_role_for_badge(nt.current_badge) {
-        Some(HostedThreadRole::ScmWorkerSlot { slot }) if slot < TP_WORKER_SLOT_COUNT => Some(slot),
-        _ => None,
-    }
-}
-
-fn trace_handle_object_for(nt: &ExecNtHandler, handle: u64) {
-    print_str(b" handle=0x");
-    print_hex(handle as u32);
-    let Some(pid) = nt.pm_pid_for_pi(nt.pi) else {
-        print_str(b" access=no-pid obj=no-pid");
-        return;
-    };
-    if handle > u32::MAX as u64 {
-        print_str(b" access=invalid obj=invalid-handle");
-        return;
-    }
-    let process_handle = handle as nt_process::Handle;
-    match nt.pm.handle_access(pid, process_handle) {
-        Some(access) => {
-            print_str(b" access=0x");
-            print_hex(access);
-        }
-        None => print_str(b" access=missing"),
-    }
-    print_str(b" obj=");
-    match nt.pm.lookup_handle(pid, process_handle) {
-        Some(nt_process::HandleObject::RoutedFile { file_id, device_id }) => {
-            print_str(b"routed-file fid=0x");
-            print_hex(file_id as u32);
-            print_str(b" dev=0x");
-            print_hex(device_id as u32);
-        }
-        Some(nt_process::HandleObject::File(file_id)) => {
-            print_str(b"file fid=0x");
-            print_hex(file_id as u32);
-        }
-        Some(nt_process::HandleObject::OverlayFile(file_id)) => {
-            print_str(b"overlay-file fid=0x");
-            print_hex(file_id as u32);
-        }
-        Some(nt_process::HandleObject::Event(id)) => {
-            print_str(b"event id=0x");
-            print_hex_u64(id.0);
-        }
-        Some(nt_process::HandleObject::KeyedEvent(identity)) => {
-            print_str(b"keyed-event identity=0x");
-            print_hex_u64(identity);
-        }
-        Some(nt_process::HandleObject::Opaque(tag)) => {
-            print_str(b"opaque tag=0x");
-            print_hex_u64(tag);
-        }
-        Some(nt_process::HandleObject::DiskFile { .. }) => print_str(b"disk-file"),
-        Some(nt_process::HandleObject::ObjectDirectory(_)) => print_str(b"object-directory"),
-        Some(nt_process::HandleObject::DynamicObject { body, generation }) => {
-            print_str(b"dynamic-object body=0x");
-            print_hex_u64(body);
-            print_str(b" generation=0x");
-            print_hex_u64(generation);
-        }
-        Some(nt_process::HandleObject::UserObject(target)) => {
-            print_str(b"user-object body=0x");
-            print_hex_u64(target.body);
-            print_str(b" generation=0x");
-            print_hex_u64(target.generation);
-        }
-        Some(nt_process::HandleObject::IoCompletion(_)) => print_str(b"io-completion"),
-        Some(nt_process::HandleObject::Reserve { .. }) => print_str(b"reserve"),
-        Some(nt_process::HandleObject::RegistryKey(_)) => print_str(b"registry-key"),
-        Some(nt_process::HandleObject::Process(_)) => print_str(b"process"),
-        Some(nt_process::HandleObject::Thread(_)) => print_str(b"thread"),
-        Some(nt_process::HandleObject::Section(_)) => print_str(b"section"),
-        Some(nt_process::HandleObject::Token(_)) => print_str(b"token"),
-        Some(nt_process::HandleObject::TokenObject(_)) => print_str(b"token-object"),
-        Some(nt_process::HandleObject::DebugObject(_)) => print_str(b"debug-object"),
-        Some(nt_process::HandleObject::Job(_)) => print_str(b"job"),
-        Some(nt_process::HandleObject::AlpcPort { service_handle, .. }) => {
-            print_str(b"alpc-port service=0x");
-            print_hex_u64(service_handle);
-        }
-        None => print_str(b"missing"),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn trace_scm_worker_read_io(
-    nt: &ExecNtHandler,
-    slot: usize,
-    seq: u64,
-    handle: u64,
-    event: u64,
-    iosb: u64,
-    iosb_ok: bool,
-    buffer: u64,
-    len: usize,
-    byte_offset: u64,
-    apc_routine: u64,
-    apc_context: u64,
-    completion_event: Result<Option<usize>, u32>,
-    disk_file: Result<Option<(u32, u32, u32)>, u32>,
-    overlay_file: Option<u64>,
-    route_status: u32,
-    route_fid: u64,
-    routed: bool,
-    pending_file_id: u64,
-    status: u32,
-    information: u64,
-) {
-    if seq >= 16 {
-        return;
-    }
-    print_str(b"[scm-worker-read-io] slot=");
-    print_u64(slot as u64);
-    print_str(b" #");
-    print_u64(seq);
-    print_str(b" pi=");
-    print_u64(nt.pi as u64);
-    print_str(b" badge=");
-    print_u64(nt.current_badge);
-    print_str(b" tid=");
-    print_u64(nt.current_tid);
-    trace_handle_object_for(nt, handle);
-    print_str(b" event=0x");
-    print_hex(event as u32);
-    print_str(b" iosb=0x");
-    print_hex_u64(iosb);
-    print_str(b" iosb_ok=");
-    print_u64(iosb_ok as u64);
-    print_str(b" buffer=0x");
-    print_hex_u64(buffer);
-    print_str(b" len=");
-    print_u64(len as u64);
-    print_str(b" byte_offset=0x");
-    print_hex_u64(byte_offset);
-    print_str(b" apc=0x");
-    print_hex_u64(apc_routine);
-    print_str(b" apc_ctx=0x");
-    print_hex_u64(apc_context);
-    print_str(b" event_status=0x");
-    match completion_event {
-        Ok(Some(index)) => {
-            print_hex(0);
-            print_str(b" event_idx=");
-            print_u64(index as u64);
-        }
-        Ok(None) => {
-            print_hex(0);
-            print_str(b" event_idx=none");
-        }
-        Err(event_status) => {
-            print_hex(event_status);
-            print_str(b" event_idx=err");
-        }
-    }
-    print_str(b" disk_status=0x");
-    match disk_file {
-        Ok(Some((_cluster, size, _object_id))) => {
-            print_hex(0);
-            print_str(b" disk_size=");
-            print_u64(size as u64);
-        }
-        Ok(None) => {
-            print_hex(0);
-            print_str(b" disk_size=none");
-        }
-        Err(disk_status) => {
-            print_hex(disk_status);
-            print_str(b" disk_size=err");
-        }
-    }
-    print_str(b" overlay=0x");
-    print_hex(overlay_file.unwrap_or(0) as u32);
-    print_str(b" route_status=0x");
-    print_hex(route_status);
-    print_str(b" route_fid=0x");
-    print_hex(route_fid as u32);
-    print_str(b" routed=");
-    print_u64(routed as u64);
-    print_str(b" pending_file=0x");
-    print_hex(pending_file_id as u32);
-    print_str(b" status=0x");
-    print_hex(status);
-    print_str(b" info=");
-    print_u64(information);
-    print_str(b"\n");
-}
-
-#[allow(clippy::too_many_arguments)]
-fn trace_scm_worker_flush_io(
-    nt: &ExecNtHandler,
-    slot: usize,
-    seq: u64,
-    handle: u64,
-    iosb: u64,
-    iosb_ok: bool,
-    file_id: u64,
-    route_status: u32,
-    routed: bool,
-    status: u32,
-    information: u64,
-) {
-    if seq >= 16 {
-        return;
-    }
-    print_str(b"[scm-worker-flush-io] slot=");
-    print_u64(slot as u64);
-    print_str(b" #");
-    print_u64(seq);
-    print_str(b" pi=");
-    print_u64(nt.pi as u64);
-    print_str(b" badge=");
-    print_u64(nt.current_badge);
-    print_str(b" tid=");
-    print_u64(nt.current_tid);
-    trace_handle_object_for(nt, handle);
-    print_str(b" iosb=0x");
-    print_hex_u64(iosb);
-    print_str(b" iosb_ok=");
-    print_u64(iosb_ok as u64);
-    print_str(b" route_status=0x");
-    print_hex(route_status);
-    print_str(b" file_id=0x");
-    print_hex(file_id as u32);
-    print_str(b" routed=");
-    print_u64(routed as u64);
-    print_str(b" status=0x");
-    print_hex(status);
-    print_str(b" info=");
-    print_u64(information);
     print_str(b"\n");
 }
 
@@ -8671,7 +8338,6 @@ impl ExecNtHandler {
             .register(pi, process, tid, tcb, badge, role)
             .is_some()
         {
-            publish_hosted_thread_runtime_gate(pi, role);
             true
         } else {
             false
@@ -8738,7 +8404,6 @@ impl ExecNtHandler {
             .expect("live hosted spawn carries its prepared MM/Ps commitment");
         self.thread_runtime.commit_spawn(prepared, &mut spawn);
         unsafe { self.commit_hosted_thread_commitment(pi, commitment) };
-        publish_hosted_thread_runtime_gate(pi, role);
     }
 
     /// Resolve the exact published ingress runtime against the retained TCB/SC placement owner.
@@ -8990,7 +8655,6 @@ impl ExecNtHandler {
             u64::from(tid), HOSTED_MAIN_STACK_ALLOCATION_BASE, STACK_BASE + STACK_FRAMES * 0x1000,
         ).ok_or(MainRuntimeRefusal::PostTransfer(nt_process::STATUS_INVALID_PARAMETER))?;
         PM_THREAD_BINDS.fetch_add(1, Ordering::Relaxed);
-        publish_hosted_thread_runtime_gate(pi, HostedThreadRole::Main);
         Ok(())
     }
 
@@ -9511,25 +9175,7 @@ impl ExecNtHandler {
         nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
         nt_process::ThreadLifetime,
     )> {
-        let (binding, lifetime) = self.hosted_role_thread_sample_owner(pi, HostedThreadRole::Main)?;
-        let tid = self.pm_main_tid_for_pi(pi)?;
-        if binding.tid != u64::from(tid) || binding.badge != self.hosted_process_top_badge(pi)? {
-            return None;
-        }
-        Some((binding, lifetime))
-    }
-
-    /// Current published role binding and PM lifetime for bounded diagnostics.
-    /// A role slot may be reused; PI, process generation, thread generation,
-    /// badge and TCB must all still name the same admitted live caller.
-    pub(crate) fn hosted_role_thread_sample_owner(
-        &self,
-        pi: usize,
-        role: HostedThreadRole,
-    ) -> Option<(
-        nt_user_host::thread_binding::ThreadBinding<HostedThreadRole>,
-        nt_process::ThreadLifetime,
-    )> {
+        let role = HostedThreadRole::Main;
         let binding = self.thread_runtime.executable_by_role(pi, role)?.binding();
         let process = self.capture_process_identity(pi)?;
         let tid = nt_process::ThreadId::try_from(binding.tid).ok()?;
@@ -9542,6 +9188,10 @@ impl ExecNtHandler {
             || !self.capture_provider_logical_caller(pi, binding.tid, binding.badge, binding.tcb)
                 .is_some_and(|caller| caller.thread() == lifetime)
         {
+            return None;
+        }
+        let tid = self.pm_main_tid_for_pi(pi)?;
+        if binding.tid != u64::from(tid) || binding.badge != self.hosted_process_top_badge(pi)? {
             return None;
         }
         Some((binding, lifetime))
@@ -9562,17 +9212,6 @@ impl ExecNtHandler {
     ) -> Option<(u64, u64, u64)> {
         let runtime = self.thread_runtime.executable_by_role(pi, role)?;
         (runtime.tid != 0 && runtime.tcb > 1).then_some((runtime.tid, runtime.tcb, runtime.badge))
-    }
-
-    pub(crate) fn hosted_thread_tid_for_role(
-        &self,
-        pi: usize,
-        role: HostedThreadRole,
-    ) -> Option<u64> {
-        self.thread_runtime
-            .get_by_role(pi, role)
-            .map(|runtime| runtime.tid)
-            .filter(|&tid| tid != 0)
     }
 
     pub(crate) fn hosted_thread_pi_for_badge(&self, badge: u64) -> Option<usize> {
@@ -9718,12 +9357,6 @@ impl ExecNtHandler {
         (suspended, failures)
     }
 
-    fn hosted_thread_role_for_current_badge(&self) -> Option<HostedThreadRole> {
-        self.thread_runtime
-            .executable_by_badge(self.current_badge)
-            .map(|runtime| runtime.role)
-    }
-
     pub(crate) fn hosted_tp_worker_tcb(&self, pi: usize, slot: usize) -> Option<u64> {
         self.hosted_thread_tcb_for_badge(tp_worker_badge(pi, slot))
     }
@@ -9741,23 +9374,7 @@ impl ExecNtHandler {
         slot: usize,
         tid: u64,
     ) -> bool {
-        self.reserve_hosted_worker_window_slot(pi, slot, tid, HostedThreadRole::TpWorker { slot })
-    }
-
-    pub(crate) fn reserve_hosted_worker_window_slot(
-        &mut self,
-        pi: usize,
-        slot: usize,
-        tid: u64,
-        role: HostedThreadRole,
-    ) -> bool {
         if pi >= MAX_PI || slot >= TP_WORKER_SLOT_COUNT {
-            return false;
-        }
-        if role
-            .worker_window_slot()
-            .is_none_or(|role_slot| role_slot != slot)
-        {
             return false;
         }
         let Some(bit) = Self::tp_worker_slot_bit(slot) else {
@@ -9769,7 +9386,7 @@ impl ExecNtHandler {
             return false;
         }
         let badge = tp_worker_badge(pi, slot);
-        if !self.reserve_hosted_thread_runtime(pi, tid, badge, role) {
+        if !self.reserve_hosted_thread_runtime(pi, tid, badge, HostedThreadRole::TpWorker { slot }) {
             return false;
         }
         self.tp_worker_window_used[pi] |= bit;
@@ -10068,11 +9685,6 @@ impl ExecNtHandler {
         self.current_process_has_role(nt_exe_image::HostedProcessRole::NativeSession)
     }
 
-    fn current_process_is_csrss(&self) -> bool {
-        self.live_execution_role(self.pi)
-            == Some(nt_exe_image::HostedProcessRole::Win32Subsystem)
-    }
-
     fn current_process_is_lsass(&self) -> bool {
         self.current_process_has_role(nt_exe_image::HostedProcessRole::LocalSecurityAuthority)
     }
@@ -10087,21 +9699,6 @@ impl ExecNtHandler {
 
     fn current_process_is_interactive_shell(&self) -> bool {
         self.current_process_has_role(nt_exe_image::HostedProcessRole::InteractiveShell)
-    }
-
-    fn current_hosted_thread_role(&self) -> Option<HostedThreadRole> {
-        if self.thread_runtime.pending_for_badge(self.current_badge) {
-            return None;
-        }
-        self.hosted_thread_role_for_current_badge().or_else(|| {
-            self.thread_runtime
-                .executable_by_tid(self.current_tid)
-                .map(|runtime| runtime.role)
-        })
-    }
-
-    fn current_thread_has_role(&self, role: HostedThreadRole) -> bool {
-        self.current_hosted_thread_role() == Some(role)
     }
 
     pub(crate) fn refresh_process_manager_gates(&self) {
@@ -13135,10 +12732,10 @@ impl ExecNtHandler {
         let pdu_type = output.get(2).copied().unwrap_or(0xFF) as u64;
         if self
             .hosted_thread_role_for_badge(badge)
-            .is_some_and(|role| role.is_lsa_rpc_worker())
+            .is_some_and(|role| role != HostedThreadRole::Main)
         {
-            LSA_WORKER_PDU_READS.fetch_add(1, Ordering::Relaxed);
-            let _ = LSA_WORKER_FIRST_PDU_TYPE.compare_exchange(
+            LSA_SERVER_PDU_READS.fetch_add(1, Ordering::Relaxed);
+            let _ = LSA_SERVER_FIRST_PDU_TYPE.compare_exchange(
                 0xFF,
                 pdu_type,
                 Ordering::Relaxed,
@@ -14687,7 +14284,7 @@ impl ExecNtHandler {
                 return Err(error.status());
             }
         };
-        Ok(HostedThreadSpawnRequest::TpWorker {
+        Ok(HostedThreadSpawnRequest {
             pi: target_pi,
             slot,
             start,
@@ -14743,9 +14340,7 @@ impl ExecNtHandler {
             target_pi, caller.effective_process(), THREAD_ALL_ACCESS, start,
             create_suspended, false, 0,
         )?;
-        let HostedThreadSpawnRequest::TpWorker { ref publication, .. } = request else {
-            unreachable!("constructor-stack threads are thread-pool windows");
-        };
+        let publication = &request.publication;
         let (handle, tid) = (publication.handle(), publication.tid());
         crate::service_sec_image::spawn_provider_thread(self, request)?;
         assert_eq!(self.out_writes_n, out_writes, "provider thread creation queued a turn write");
@@ -14846,9 +14441,7 @@ impl ExecNtHandler {
                 return status;
             }
         };
-        let HostedThreadSpawnRequest::TpWorker { slot, start, ref publication, .. } = request else {
-            unreachable!("constructor-stack threads are thread-pool windows");
-        };
+        let HostedThreadSpawnRequest { slot, start, ref publication, .. } = request;
         let trace_tid = publication.tid();
         let trace_handle = publication.handle();
         self.thread_spawn_request = Some(request);
@@ -15195,379 +14788,85 @@ impl ExecNtHandler {
         }
     }
 
-    fn next_role_owned_local_thread_spec(&self) -> Option<RoleOwnedLocalThreadSpec> {
-        let process_role = self.current_hosted_process_role()?;
-        for spec in ROLE_OWNED_LOCAL_THREAD_SPECS {
-            if spec.owner_role != process_role {
-                continue;
-            }
-            if spec
-                .creator_role
-                .is_some_and(|role| !self.current_thread_has_role(role))
-            {
-                continue;
-            }
-            if spec
-                .previous_role
-                .is_some_and(|role| self.hosted_thread_tid_for_role(self.pi, role).is_none())
-            {
-                continue;
-            }
-            if self
-                .hosted_thread_tid_for_role(self.pi, spec.role)
-                .is_none()
-            {
-                return Some(spec);
-            }
-        }
-        None
-    }
-
-    fn current_rpc_worker_source_spec(&self) -> Option<RpcWorkerSourceSpec> {
-        let process_role = self.current_hosted_process_role()?;
-        for spec in RPC_WORKER_SOURCE_SPECS {
-            if spec.requires_lsa_worker_route && !crate::LSA_WORKER_ROUTE_ENABLED {
-                continue;
-            }
-            if spec.owner_role != process_role {
-                continue;
-            }
-            if !self.current_thread_has_role(spec.listener_role) {
-                continue;
-            }
-            if self
-                .hosted_thread_tid_for_role(self.pi, spec.listener_role)
-                .is_some()
-            {
-                return Some(spec);
-            }
-        }
-        None
-    }
-
-    unsafe fn create_role_owned_local_thread(
+    /// Create a thread in the calling process on the stack that the caller supplies.
+    ///
+    /// Every process uses this path. The thread gets its own ETHREAD, typed handle, TEB, fault
+    /// badge and seL4 thread from the process's first free worker window.
+    unsafe fn create_local_thread(
         &mut self,
         args: &[u64],
-        spec: RoleOwnedLocalThreadSpec,
         start: nt_thread_start::Amd64ThreadContext,
         initial_context: nt_thread_start::amd64_context::InitialAmd64Context,
         initial_teb: nt_thread_start::InitialTeb64,
     ) -> u32 {
-        if args.len() <= NT_CREATE_THREAD_CREATE_SUSPENDED_ARG || args[3] != u64::MAX {
-            return STATUS_INVALID_PARAMETER;
-        }
-        let create_suspended = nt_boolean_arg(args[NT_CREATE_THREAD_CREATE_SUSPENDED_ARG]);
-        let pid = self.current_pm_pid().ok_or(STATUS_INVALID_HANDLE);
-        let pid = match pid {
-            Ok(pid) => pid,
-            Err(status) => return status,
-        };
-        let publication = match self.prepare_hosted_thread_publication(
-            self.pi,
-            pid,
-            start,
-            create_suspended,
-            false,
-            spec.teb,
-            nt_ulong_arg(args[1]),
-            args[0],
-            args[NT_CREATE_THREAD_CLIENT_ID_ARG],
-            HostedThreadPublicationKind::General,
-        ) {
-            Ok(publication) => publication,
-            Err(status) => return status,
-        };
-        if self
-            .hosted_thread_tid_for_role(self.pi, spec.role)
-            .is_some()
-            || !self.reserve_hosted_thread_runtime(
-                self.pi,
-                publication.tid(),
-                spec.badge,
-                spec.role,
-            )
-        {
-            self.abort_hosted_thread_publication(publication);
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-        if !self.remember_hosted_thread_user_stack(publication.tid(), initial_teb) {
-            self.abort_unbuilt_hosted_thread_request(publication);
-            return nt_process::STATUS_INVALID_PARAMETER;
-        }
-        let trace_handle = publication.handle();
-        let trace_tid = publication.tid();
-        self.thread_spawn_request = Some(HostedThreadSpawnRequest::Multiplexed {
-            kind: spec.spawn_kind,
-            start,
-            initial_context,
-            initial_teb,
-            publication,
-        });
-        self.trace_role_owned_local_thread_create(
-            args,
-            spec,
-            start,
-            initial_teb,
-            trace_handle,
-            trace_tid,
-        );
-        0
-    }
-
-    unsafe fn trace_role_owned_local_thread_create(
-        &self,
-        args: &[u64],
-        spec: RoleOwnedLocalThreadSpec,
-        start: nt_thread_start::Amd64ThreadContext,
-        stack: nt_thread_start::InitialTeb64,
-        handle: u64,
-        tid: u64,
-    ) {
-        if spec.owner_role != nt_exe_image::HostedProcessRole::LocalSecurityAuthority
-            && spec.trace != RoleOwnedLocalThreadTrace::LsassThird
-        {
-            return;
-        }
-        let initial_teb = args[NT_CREATE_THREAD_INITIAL_TEB_ARG];
-        let create_suspended = nt_boolean_arg(args[NT_CREATE_THREAD_CREATE_SUSPENDED_ARG]);
-        let slot = match spec.spawn_kind {
-            HostedMultiplexedThreadKind::LsassListener { slot } => slot,
-            _ => usize::MAX,
-        };
-        print_str(b"[thread-life] create caller=lsass badge=8 process=0x");
-        print_hex_u64(args[3]);
-        print_str(b" slot=");
-        print_u64(slot as u64);
-        print_str(b" start=0x");
-        print_hex_u64(start.rip);
-        print_str(b" arg0=0x");
-        print_hex_u64(start.rcx);
-        print_str(b" arg1=0x");
-        print_hex_u64(start.rdx);
-        print_str(b" rsp=0x");
-        print_hex_u64(start.rsp);
-        print_str(b" teb=0x");
-        print_hex_u64(spec.teb);
-        print_str(b" initial_teb=0x");
-        print_hex_u64(initial_teb);
-        print_str(b" stack_base=0x");
-        print_hex_u64(stack.stack_base);
-        print_str(b" stack_limit=0x");
-        print_hex_u64(stack.stack_limit);
-        print_str(b" alloc_base=0x");
-        print_hex_u64(stack.allocated_stack_base);
-        print_str(b" handle=0x");
-        print_hex(handle as u32);
-        print_str(b" tid=");
-        print_u64(tid);
-        print_str(b" suspended=");
-        print_u64(create_suspended as u64);
-        print_str(b" status=0\n");
-    }
-
-    unsafe fn create_generic_local_tp_worker_thread(
-        &mut self,
-        args: &[u64],
-        ntdll_pool_worker_only: bool,
-        start: nt_thread_start::Amd64ThreadContext,
-        initial_context: &mut Option<nt_thread_start::amd64_context::InitialAmd64Context>,
-        initial_teb: nt_thread_start::InitialTeb64,
-    ) -> Option<u32> {
-        if args.len() <= NT_CREATE_THREAD_CREATE_SUSPENDED_ARG
-            || args[3] != u64::MAX
-            || self.pi >= MAX_PI
-        {
-            return None;
-        }
-        let pid = self.pm_pid_for_pi(self.pi)?;
-        let ctx_va = args[NT_CREATE_THREAD_CONTEXT_ARG];
-        let initial_teb_va = args[NT_CREATE_THREAD_INITIAL_TEB_ARG];
-        let scheduler_rva = img_spawn::OUR_TP_WORKER_RVA.load(Ordering::Relaxed);
-        let completion_rva = img_spawn::OUR_TP_COMPLETION_WORKER_RVA.load(Ordering::Relaxed);
-        let scheduler_entry = NTDLL_BASE.wrapping_add(scheduler_rva);
-        let completion_entry = NTDLL_BASE.wrapping_add(completion_rva);
-
-        // Native ntdll starts directly at RtlpWorkerThread. Kernel32's installed hook starts at
-        // BaseThreadStartup and carries RtlpWorkerThread in RCX. Prefer the historical low lanes
-        // while they are free, but do not pin real NT thread creation to them: rpcrt4 and ntdll can
-        // legitimately create more than one worker with the same entry point.
-        let preferred_slot = if scheduler_rva != 0
-            && (start.rip == scheduler_entry || start.rcx == scheduler_entry)
-        {
-            Some(0)
-        } else if completion_rva != 0
-            && (start.rip == completion_entry || start.rcx == completion_entry)
-        {
-            Some(1)
-        } else {
-            None
+        let Some(pid) = self.pm_pid_for_pi(self.pi) else {
+            return STATUS_INVALID_HANDLE;
         };
         let create_suspended = nt_boolean_arg(args[NT_CREATE_THREAD_CREATE_SUSPENDED_ARG]);
-        if self.pi == 6 {
-            let n = EXPLORER_TP_CREATE_TRACE_N.fetch_add(1, Ordering::Relaxed);
-            if n < 96 {
-                print_str(b"[explorer-tp-create] ntdll_only=");
-                print_u64(ntdll_pool_worker_only as u64);
-                print_str(b" ctx=0x");
-                print_hex_u64(ctx_va);
-                print_str(b" rip=0x");
-                print_hex_u64(start.rip);
-                print_str(b" rcx=0x");
-                print_hex_u64(start.rcx);
-                print_str(b" rdx=0x");
-                print_hex_u64(start.rdx);
-                print_str(b" rsp=0x");
-                print_hex_u64(start.rsp);
-                print_str(b" initial_teb=0x");
-                print_hex_u64(initial_teb_va);
-                print_str(b" stack=(");
-                print_hex_u64(initial_teb.stack_base);
-                print_str(b",");
-                print_hex_u64(initial_teb.stack_limit);
-                print_str(b",");
-                print_hex_u64(initial_teb.allocated_stack_base);
-                print_str(b")");
-                print_str(b" preferred=");
-                match preferred_slot {
-                    Some(slot) => print_u64(slot as u64),
-                    None => print_str(b"-"),
-                }
-                print_str(b" suspended=");
-                print_u64(create_suspended as u64);
-                print_str(b"\n");
-            }
-        }
-        if ntdll_pool_worker_only && preferred_slot.is_none() {
-            return None;
-        }
-        let rpc_worker_source = if !ntdll_pool_worker_only && preferred_slot.is_none() {
-            self.current_rpc_worker_source_spec()
-        } else {
-            None
-        };
-        if let Some(spec) = rpc_worker_source {
-            if let Some(counter) = spec.request_counter {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-        let preferred_slot_free = preferred_slot.and_then(|slot| {
-            Self::tp_worker_slot_bit(slot)
-                .filter(|bit| self.hosted_tp_worker_window_mask(self.pi) & *bit == 0)
-                .map(|_| slot)
-        });
-        let tp_slot = preferred_slot_free.or_else(|| {
-            let slot = self.first_free_hosted_tp_worker_slot(self.pi);
-            if let Some(spec) = rpc_worker_source {
-                if let Some(counter) = spec.slot_claim_counter {
-                    counter.fetch_add(1, Ordering::Relaxed);
-                }
-                print_str(spec.claim_trace_prefix);
-                print_str(if slot.is_some() {
-                    b"claiming dynamic worker slot\n"
-                } else {
-                    b"no free dynamic worker slot\n"
-                });
-            }
-            if preferred_slot.is_some() && slot.is_some() {
-                let trace = TP_WORKER_PREFERRED_BUSY_TRACE_N.fetch_add(1, Ordering::Relaxed);
-                if trace < 8 {
-                    print_str(b"[tp-worker] preferred lane busy pi=");
-                    print_u64(self.pi as u64);
-                    print_str(b" preferred=");
-                    print_u64(preferred_slot.unwrap_or(usize::MAX) as u64);
-                    print_str(b" claimed=");
-                    print_u64(slot.unwrap_or(usize::MAX) as u64);
-                    print_str(b" windows-used=0x");
-                    print_hex(self.hosted_tp_worker_window_mask(self.pi) as u32);
-                    print_str(b"\n");
-                }
-            }
-            slot
-        });
-        let Some(tp_slot) = tp_slot else {
+        let Some(slot) = self.first_free_hosted_tp_worker_slot(self.pi) else {
             print_str(b"[tp-worker] no free local worker slot pi=");
             print_u64(self.pi as u64);
             print_str(b" pid=");
             print_u64(pid as u64);
             print_str(b" windows-used=0x");
-            print_hex(self.hosted_tp_worker_window_mask(self.pi) as u32);
+            print_hex_u64(self.hosted_tp_worker_window_mask(self.pi));
             print_str(b" pool-used=0x");
-            print_hex(self.pool_used_mask(self.pi) as u32);
+            print_hex_u64(self.pool_used_mask(self.pi));
             print_str(b" slots=");
             print_u64(TP_WORKER_SLOT_COUNT as u64);
-            if let Some(slot) = preferred_slot {
-                print_str(b" preferred=");
-                print_u64(slot as u64);
-            }
             print_str(b" entry=0x");
-            print_hex((start.rip >> 32) as u32);
-            print_hex(start.rip as u32);
+            print_hex_u64(start.rip);
             print_str(b"\n");
-            return Some(0xC000_009A);
+            return STATUS_INSUFFICIENT_RESOURCES;
         };
-        let hosted_role = rpc_worker_source
-            .map(|spec| spec.worker_kind.worker_role(tp_slot))
-            .unwrap_or(HostedThreadRole::TpWorker { slot: tp_slot });
-
         let publication = match self.prepare_hosted_thread_publication(
             self.pi,
             pid,
             start,
             create_suspended,
             false,
-            tp_worker_teb_va(tp_slot),
+            tp_worker_teb_va(slot),
             nt_ulong_arg(args[1]),
             args[0],
             args[NT_CREATE_THREAD_CLIENT_ID_ARG],
             HostedThreadPublicationKind::General,
         ) {
             Ok(publication) => publication,
-            Err(status) => return Some(status),
+            Err(status) => return status,
         };
         let tid = publication.tid();
-        if !self.reserve_hosted_worker_window_slot(self.pi, tp_slot, tid, hosted_role) {
+        if !self.reserve_hosted_tp_worker_slot(self.pi, slot, tid) {
             self.abort_hosted_thread_publication(publication);
-            return Some(0xC000_009A);
+            return STATUS_INSUFFICIENT_RESOURCES;
         }
         if !self.remember_hosted_thread_user_stack(tid, initial_teb) {
             self.abort_unbuilt_hosted_thread_request(publication);
-            return Some(nt_process::STATUS_INVALID_PARAMETER);
+            return STATUS_INVALID_PARAMETER;
         }
-        self.thread_spawn_request = Some(HostedThreadSpawnRequest::TpWorker {
+        self.thread_spawn_request = Some(HostedThreadSpawnRequest {
             pi: self.pi,
-            slot: tp_slot,
+            slot,
             start,
-            initial_context: initial_context.take().expect("classified captured thread context"),
+            initial_context,
             stack_origin: ThreadStackOrigin::Caller(initial_teb),
             publication,
         });
         print_str(b"[tp-worker] claimed pi=");
         print_u64(self.pi as u64);
         print_str(b" badge=");
-        print_u64(tp_worker_badge(self.pi, tp_slot));
+        print_u64(tp_worker_badge(self.pi, slot));
         print_str(b" tid=");
         print_u64(tid);
         print_str(b" entry=0x");
-        print_hex((start.rip >> 32) as u32);
-        print_hex(start.rip as u32);
-        if self.pi == 0 {
-            print_str(b" captured_rcx=0x");
-            print_hex_u64(start.rcx);
-            print_str(b" captured_rdx=0x");
-            print_hex_u64(start.rdx);
-        }
+        print_hex_u64(start.rip);
+        print_str(b" arg=0x");
+        print_hex_u64(start.rcx);
         print_str(b" suspended=");
         print_u64(create_suspended as u64);
-        if let Some(kind) = hosted_role.rpc_worker_kind() {
-            print_str(b" role=");
-            print_str(kind.trace_role());
-        }
-        if tp_slot != 0 {
-            print_str(b" slot=");
-            print_u64(tp_slot as u64);
-        }
+        print_str(b" slot=");
+        print_u64(slot as u64);
         print_str(b"\n");
-        Some(0)
+        0
     }
 
     /// Apply native `NtOpenProcess` selector and access policy after the caller structures have
@@ -16371,7 +15670,7 @@ impl ExecNtHandler {
             Ok((output, length)) => {
                 if self.xas_try_write_buf(information, &output[..length]) {
                     if information_class == 0 {
-                        WL_LISTENER_TEB_QUERIED.fetch_add(1, Ordering::Relaxed);
+                        THREAD_BASIC_INFORMATION_QUERIES.fetch_add(1, Ordering::Relaxed);
                     }
                     0
                 } else {
@@ -36001,7 +35300,6 @@ impl ExecNtHandler {
                     Err(error) => return error.status(),
                 };
                 let start = normalized.startup_projection();
-                let mut initial_context = Some(normalized);
                 let initial_stack = match nt_thread_start::InitialTeb64::capture(
                     |address, bytes| unsafe { self.process_memory_read_status(self.pi, address, bytes) },
                     args[NT_CREATE_THREAD_INITIAL_TEB_ARG],
@@ -36019,254 +35317,15 @@ impl ExecNtHandler {
                         return status;
                     }
                 }
-                // CSRSS creates two suspended server workers during initialization. Back both with
-                // real ETHREADs and typed handles so ReactOS's NtResumeThread calls control their
-                // actual TCBs. Slot 0 is CsrApiRequestThread; slot 1 is CsrSbApiRequestThread.
-                if matches!(ctx.service, NativeService::NtCreateThread)
-                    && self.current_process_is_csrss()
-                    && args[3] == u64::MAX
-                    && self
-                        .hosted_thread_tid_for_role(self.pi, HostedThreadRole::CsrSbApi)
-                        .is_none()
-                {
-                    unsafe {
-                        let create_suspended =
-                            nt_boolean_arg(args[NT_CREATE_THREAD_CREATE_SUSPENDED_ARG]);
-                        if let Some(slot) = self.first_free_hosted_tp_worker_slot(self.pi) {
-                            let (role, teb) = match slot {
-                                0 => (HostedThreadRole::CsrApi, tp_worker_teb_va(slot)),
-                                1 => (HostedThreadRole::CsrSbApi, tp_worker_teb_va(slot)),
-                                _ => return 0xC000_009A,
-                            };
-                            let pid = self.current_pm_pid().unwrap_or(0);
-                            let publication = match self.prepare_hosted_thread_publication(
-                                self.pi,
-                                pid,
-                                start,
-                                create_suspended,
-                                false,
-                                teb,
-                                nt_ulong_arg(args[1]),
-                                args[0],
-                                args[NT_CREATE_THREAD_CLIENT_ID_ARG],
-                                HostedThreadPublicationKind::General,
-                            ) {
-                                Ok(publication) => publication,
-                                Err(status) => return status,
-                            };
-                            let tid = publication.tid();
-                            let reserved =
-                                self.reserve_hosted_worker_window_slot(self.pi, slot, tid, role);
-                            if !reserved {
-                                self.abort_hosted_thread_publication(publication);
-                                return 0xC000_009A;
-                            }
-                            if !self.remember_hosted_thread_user_stack(tid, initial_stack) {
-                                self.abort_unbuilt_hosted_thread_request(publication);
-                                return nt_process::STATUS_INVALID_PARAMETER;
-                            }
-                            let trace_handle = publication.handle();
-                            self.thread_spawn_request = Some(HostedThreadSpawnRequest::TpWorker {
-                                pi: self.pi,
-                                slot,
-                                start,
-                                initial_context: initial_context.take().expect("captured CSR context"),
-                                stack_origin: ThreadStackOrigin::Caller(initial_stack),
-                                publication,
-                            });
-                            print_str(b"[csr-thread] create slot=");
-                            print_u64(slot as u64);
-                            print_str(b" tid=");
-                            print_u64(tid);
-                            print_str(b" handle=0x");
-                            print_hex(trace_handle as u32);
-                            print_str(b" suspended=");
-                            print_u64(create_suspended as u64);
-                            print_str(b"\n");
-                            return 0;
-                        }
-                    }
-                    return 0xC000_009A;
-                }
-                // ★ GENERAL NtCreateThread (real service): winlogon's FIRST NtCreateThread is its RPC
-                // listener. Route it through the REAL nt-process ETHREAD lifecycle: pop a pool ETHREAD
-                // for the caller, bind the caller's StartRoutine + TEB, mint a TYPED Thread(tid) handle,
-                // write NtCreateThread's *ClientId {caller pid, fresh tid} out-param, and signal the loop
-                // to spawn the REAL seL4 thread in the caller's VSpace (`spawn_wl_listener_thread`). The
-                // no-op (a bare fake handle) is RETIRED for this path — kernel32/rpcrt4 now read a real
-                // TEB/ClientId (NtQueryInformationThread(162) resolves the typed handle → the ETHREAD).
-                //
                 // Child initial-thread activation still uses a pre-created mechanism. Unlike the
                 // additional-thread route, it does not yet install the captured context/stack.
                 // Keep process access and liveness checks common while that ownership gap is open.
-                if matches!(ctx.service, NativeService::NtCreateThread) && args[3] != u64::MAX {
-                    unsafe {
-                        return self.create_foreign_thread(args, start,
-                            initial_context.take().expect("captured foreign context"), initial_stack);
-                    }
+                if args[3] != u64::MAX {
+                    return unsafe {
+                        self.create_foreign_thread(args, start, normalized, initial_stack)
+                    };
                 }
-                if matches!(ctx.service, NativeService::NtCreateThread) {
-                    // kernel32's thread-pool hook enters through BaseThreadStartup with the real
-                    // ntdll worker routine in RCX. Classify those workers before the process-local
-                    // listener routes claim them as winlogon/services RPC threads.
-                    if let Some(status) =
-                        unsafe {
-                            self.create_generic_local_tp_worker_thread(args, true, start, &mut initial_context, initial_stack)
-                        }
-                    {
-                        return status;
-                    }
-                }
-                if matches!(ctx.service, NativeService::NtCreateThread)
-                    && self.current_process_is_winlogon()
-                    && args[3] == u64::MAX
-                    && self
-                        .hosted_thread_tid_for_role(
-                            self.pi,
-                            HostedThreadRole::WinlogonWorker { slot: 2 },
-                        )
-                        .is_none()
-                {
-                    unsafe {
-                        let cid_ptr = args[NT_CREATE_THREAD_CLIENT_ID_ARG];
-                        let initial_teb = args[NT_CREATE_THREAD_INITIAL_TEB_ARG];
-                        let create_suspended =
-                            nt_boolean_arg(args[NT_CREATE_THREAD_CREATE_SUSPENDED_ARG]);
-                        if let Some(slot) = (0..3).find(|slot| {
-                            let role = if *slot == 0 {
-                                HostedThreadRole::WinlogonListener
-                            } else {
-                                HostedThreadRole::WinlogonWorker { slot: *slot }
-                            };
-                            self.hosted_thread_tid_for_role(self.pi, role).is_none()
-                        }) {
-                            let (role, badge, teb) = match slot {
-                                0 => (
-                                    HostedThreadRole::WinlogonListener,
-                                    WINLOGON_WORKER_BADGE,
-                                    WL_LISTENER_TEB_VA,
-                                ),
-                                1 => (
-                                    HostedThreadRole::WinlogonWorker { slot },
-                                    WINLOGON_WORKER2_BADGE,
-                                    WL_WORKER2_TEB_VA,
-                                ),
-                                2 => (
-                                    HostedThreadRole::WinlogonWorker { slot },
-                                    WINLOGON_WORKER3_BADGE,
-                                    WL_WORKER3_TEB_VA,
-                                ),
-                                _ => return 0xC000_009A,
-                            };
-                            let pid = self.current_pm_pid().unwrap_or(0);
-                            let publication = match self.prepare_hosted_thread_publication(
-                                self.pi,
-                                pid,
-                                start,
-                                create_suspended,
-                                false,
-                                teb,
-                                nt_ulong_arg(args[1]),
-                                args[0],
-                                cid_ptr,
-                                HostedThreadPublicationKind::General,
-                            ) {
-                                Ok(publication) => publication,
-                                Err(status) => return status,
-                            };
-                            let tid = publication.tid();
-                            let trace_handle = publication.handle();
-                            if !self.reserve_hosted_thread_runtime(self.pi, tid, badge, role) {
-                                self.abort_hosted_thread_publication(publication);
-                                return 0xC000_009A;
-                            }
-                            if !self.remember_hosted_thread_user_stack(tid, initial_stack) {
-                                self.abort_unbuilt_hosted_thread_request(publication);
-                                return nt_process::STATUS_INVALID_PARAMETER;
-                            }
-                            self.thread_spawn_request = Some(HostedThreadSpawnRequest::Winlogon {
-                                slot,
-                                start,
-                                initial_context: initial_context.take().expect("captured winlogon context"),
-                                initial_teb: initial_stack,
-                                publication,
-                            });
-                            let trace = THREAD_LIFECYCLE_TRACE_N.fetch_add(1, Ordering::Relaxed);
-                            if trace < 4 {
-                                print_str(
-                                    b"[thread-life] create caller=winlogon badge=4 process=0x",
-                                );
-                                print_hex(args[3] as u32);
-                                print_str(b" slot=");
-                                print_u64(slot as u64);
-                                print_str(b" start=0x");
-                                print_hex((start.rip >> 32) as u32);
-                                print_hex(start.rip as u32);
-                                print_str(b" arg0=0x");
-                                print_hex((start.rcx >> 32) as u32);
-                                print_hex(start.rcx as u32);
-                                print_str(b" arg1=0x");
-                                print_hex((start.rdx >> 32) as u32);
-                                print_hex(start.rdx as u32);
-                                print_str(b" rsp=0x");
-                                print_hex((start.rsp >> 32) as u32);
-                                print_hex(start.rsp as u32);
-                                print_str(b" teb=0x");
-                                print_hex((teb >> 32) as u32);
-                                print_hex(teb as u32);
-                                print_str(b" initial_teb=0x");
-                                print_hex(initial_teb as u32);
-                                print_str(b" stack_base=0x");
-                                print_hex(initial_stack.stack_base as u32);
-                                print_str(b" stack_limit=0x");
-                                print_hex(initial_stack.stack_limit as u32);
-                                print_str(b" alloc_base=0x");
-                                print_hex(initial_stack.allocated_stack_base as u32);
-                                print_str(b" handle=0x");
-                                print_hex(trace_handle as u32);
-                                print_str(b" tid=");
-                                print_u64(tid);
-                                print_str(b" suspended=");
-                                print_u64(create_suspended as u64);
-                                print_str(b" status=0\n");
-                            }
-                            return 0; // SUCCESS (handle/ClientId queued)
-                        }
-                    }
-                    print_str(b"[thread-life] create caller=winlogon badge=4 status=c000009a (runtime thread pool exhausted)\n");
-                    return 0xC000_009A;
-                }
-                if matches!(ctx.service, NativeService::NtCreateThread) {
-                    if let Some(spec) = self.next_role_owned_local_thread_spec() {
-                        return unsafe {
-                            self.create_role_owned_local_thread(args, spec, start,
-                                initial_context.take().expect("captured role context"), initial_stack)
-                        };
-                    }
-                }
-                // SCM per-connection RPC workers are now handled by the dynamic hosted worker
-                // window path below. The services listener creates one real ETHREAD per connection,
-                // and the generic local-thread route assigns a reusable slot-backed role.
-                // LSA per-connection RPC workers use the same dynamic worker-window mechanism.
-                // The route proof counter is incremented when the listener-owned create is
-                // classified in `create_generic_local_tp_worker_thread`.
-                // Generic same-process NtCreateThread route. The two ReactOS `SmpApiLoop` threads
-                // are ordinary concurrent server workers and use this same growable worker window.
-                // Named CSR/RPC routes above keep only the layouts they still require; every remaining
-                // local hosted thread gets a real generic
-                // ETHREAD, TEB, ClientId, fault badge, and seL4 TCB.
-                if let Some(status) =
-                    unsafe {
-                        self.create_generic_local_tp_worker_thread(args, false, start, &mut initial_context, initial_stack)
-                    }
-                {
-                    return status;
-                }
-                // A successful NtCreateThread must publish a typed Thread handle backed by an
-                // ETHREAD. Do not mint an opaque handle for an unrecognized or exhausted route:
-                // callers immediately query that handle as a thread, and fake success only defers
-                // the failure to STATUS_INVALID_HANDLE while corrupting their control flow.
-                0xC000_009A // STATUS_INSUFFICIENT_RESOURCES
+                unsafe { self.create_local_thread(args, start, normalized, initial_stack) }
             }
             // NtSecureConnectPort shares the generic broker connect continuation. Security QoS,
             // optional server SID, connection views, and server-authored connection information are
@@ -41285,10 +40344,10 @@ impl ExecNtHandler {
                     let pdu_type = payload.get(2).copied().unwrap_or(0xFF) as u64;
                     if self
                         .hosted_thread_role_for_badge(self.current_badge)
-                        .is_some_and(|role| role.is_lsa_rpc_worker())
+                        .is_some_and(|role| role != HostedThreadRole::Main)
                     {
-                        LSA_WORKER_PDU_WRITES.fetch_add(1, Ordering::Relaxed);
-                        let _ = LSA_WORKER_FIRST_REPLY_TYPE.compare_exchange(
+                        LSA_SERVER_PDU_WRITES.fetch_add(1, Ordering::Relaxed);
+                        let _ = LSA_SERVER_FIRST_REPLY_TYPE.compare_exchange(
                             0xFF,
                             pdu_type,
                             Ordering::Relaxed,
@@ -41896,36 +40955,6 @@ impl ExecNtHandler {
                     0,
                     status == STATUS_PENDING && self.pending_file_io_wait,
                 );
-                if let Some(slot) = scm_worker_slot_for(self) {
-                    let seq = SCM_WORKER_READ_IO_TRACE_N[slot].fetch_add(1, Ordering::Relaxed);
-                    trace_scm_worker_read_io(
-                        self,
-                        slot,
-                        seq,
-                        fh,
-                        event,
-                        iosb,
-                        true,
-                        buffer,
-                        len,
-                        byte_offset,
-                        apc_routine,
-                        apc_context,
-                        completion_event_trace,
-                        disk_file,
-                        overlay_file,
-                        npfs_route_status,
-                        npfs_route_fid,
-                        routed,
-                        if status == STATUS_PENDING {
-                            completion_file_id
-                        } else {
-                            0
-                        },
-                        status,
-                        information,
-                    );
-                }
                 if NT_READ_FILE_TRACE_COUNT.fetch_add(1, Ordering::Relaxed) < 8 {
                     print_str(b"[nt-read-file] pi=");
                     print_u64(self.pi as u64);

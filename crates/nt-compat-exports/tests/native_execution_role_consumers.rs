@@ -121,24 +121,6 @@ fn dynamic_file_observation_uses_pe_subsystem_after_live_creator_admission() {
 }
 
 #[test]
-fn csrss_workers_require_the_committed_live_role() {
-    let source = fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../components/ntos-executive/src/exec_handler.rs"),
-    )
-    .expect("executive source");
-    assert!(source.contains("&& self.current_process_is_csrss()"),
-        "the special CSRSS worker path must keep its role gate");
-    let gate = source.split("fn current_process_is_csrss(&self) -> bool {").nth(1)
-        .expect("CSRSS worker role gate")
-        .split("fn current_process_is_lsass(").next().unwrap();
-    let compact: String = gate.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(compact.contains(
-        "self.live_execution_role(self.pi)==Some(nt_exe_image::HostedProcessRole::Win32Subsystem)"
-    ), "a generic File image must gain CSRSS worker authority only from its committed live role");
-}
-
-#[test]
 fn current_process_policy_reads_its_committed_live_role() {
     let source = fs::read_to_string(
         Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -357,7 +339,7 @@ fn win32k_worker_route_requires_a_live_non_native_owner() {
         .nth(1).expect("win32k ingress route")
         .split("loop_syscall_win32k::syscall_win32k_route").next().unwrap();
     let compact: String = route.chars().filter(|c| !c.is_whitespace()).collect();
-    assert!(compact.contains("(is_wl_worker||is_tp_worker)")
+    assert!(compact.contains("(is_tp_worker&&nt_handler")
         && compact.contains("live_execution_role(pi)")
         && compact.contains("role!=nt_exe_image::HostedProcessRole::NativeSession"),
         "a worker badge needs a committed, running non-native process role before win32k dispatch");

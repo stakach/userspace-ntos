@@ -50,7 +50,7 @@ fn sas_and_fault_containment_use_the_ordinary_parked_gate() {
     fixture.push_str(&branch(SYSCALL_TAIL, "if sc.wl_milestone_park {"));
     fixture.push_str(FUNCTION_END);
     fixture.push_str(FAULT_FUNCTION_START);
-    fixture.push_str(&branch(VM_FAULT, "if is_svc_listener\n"));
+    fixture.push_str(&branch(VM_FAULT, "if is_tp_worker {"));
     fixture.push_str(FUNCTION_END);
     fixture.push_str(CASES);
 
@@ -155,6 +155,7 @@ struct ExecNtHandler { states: Vec<State>, overflow: bool }
 struct Outcome { wl_milestone_park: bool }
 struct Local { reply_main_slot: &'static AtomicU64 }
 fn local() -> Local { Local { reply_main_slot: &LOCAL_REPLY } }
+fn print_u64(_value: u64) {}
 fn print_str(_text: &[u8]) {}
 fn print_hex(_value: u32) {}
 fn drop_current_hosted_reply() -> bool {
@@ -218,13 +219,7 @@ fn production_fault_turn(handler: &mut ExecNtHandler) -> (Turn, &'static [u8], u
     let pi = 0usize;
     let fault_ep = 0u64;
     let addr = 0xdead_u64;
-    let is_svc_listener = false;
-    let is_scm_worker = false;
-    let is_lsass_listener = false;
-    let is_lsass_listener2 = false;
-    let is_lsass_listener3 = false;
-    let is_lsa_worker = false;
-    let is_wl_worker = true;
+    let is_tp_worker = true;
     let mut nt_handler = handler;
     let turn = (|| -> ControlFlow<Turn> {
 "#;

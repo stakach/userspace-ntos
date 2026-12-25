@@ -32,8 +32,7 @@ pub(super) unsafe fn syscall_tail(
     let hosted_loaded_images_ptr = lp.images.hosted_loaded_images_ptr;
     let ntdll = lp.images.ntdll;
     let Event {
-        event_runtime, is_svc_listener, is_lsass_listener, is_lsass_listener2, is_lsass_listener3,
-        is_tp_worker, is_scm_worker, is_lsa_worker, is_lsa_auth_server, is_wl_worker, pi, ..
+        event_runtime, is_tp_worker, is_lsa_auth_server, pi, ..
     } = *ev;
     let Syscall { native_call_transport, resume_ip, sp, flags, lsa_logon_trace_seq, .. } = *call;
     if native_call_transport {
@@ -155,53 +154,6 @@ pub(super) unsafe fn syscall_tail(
             print_str(b" SSN=");
             print_u64(lp.msg.m0);
             print_str(b" -> terminal worker containment; other threads continue\n");
-            procs[pi].faults = lp.exit.faults;
-            procs[pi].first = lp.exit.first;
-            procs[pi].ntfaults = lp.exit.ntfaults;
-            mark_wait_parked(
-                &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, lp.msg.m0,
-            )?;
-            let _ = finalize_service_loop_state(&mut nt_handler);
-            let (nb, nmi, nm0, nm1, nm2, nm3) =
-                receive(
-                    &mut lp.ingress, nt_handler, &mut lp.exit, fault_ep, || local().reply_main_slot.load(Ordering::Relaxed),
-                )?;
-            lp.msg.badge = nb;
-            lp.msg.mi = nmi;
-            lp.msg.m0 = nm0;
-            lp.msg.m1 = nm1;
-            lp.msg.m2 = nm2;
-            lp.msg.m3 = nm3;
-            return ControlFlow::Break(Turn::Next);
-        }
-        // N-threads multiplex: a SERVER thread (svc/lsass listener) that walls on an unserviced
-        // BLOCKING server-loop syscall (e.g. NtListenPort / NtReplyWaitReceivePort — it reached
-        // its LPC/RPC receive loop and would block forever waiting for a client) PARKS instead of
-        // stopping the whole boot. Recv the next event WITHOUT replying → the listener's seL4
-        // thread stays blocked (its ETHREAD/TEB/stack stay mapped), and lsass' main thread + the
-        // rest of the boot keep advancing. Contained per-thread — the point of the multiplex.
-        if is_svc_listener
-            || is_scm_worker
-            || is_lsass_listener
-            || is_lsass_listener2
-            || is_lsass_listener3
-            || is_lsa_worker
-            || is_wl_worker
-        {
-            assert!(drop_current_hosted_reply(), "unserviced listener syscall must retire its Call");
-            print_str(if is_wl_worker {
-                b"[wl-worker] unserviced server syscall SSN="
-            } else if is_scm_worker {
-                b"[scm-worker] blocking/unserviced server syscall SSN="
-            } else if is_lsa_worker {
-                b"[lsa-worker] blocking/unserviced server syscall SSN="
-            } else if is_lsass_listener || is_lsass_listener2 || is_lsass_listener3 {
-                b"[lsass-listener] blocking server syscall SSN="
-            } else {
-                b"[svc-listener] blocking server syscall SSN="
-            });
-            print_u64(lp.msg.m0);
-            print_str(b" -> terminal thread containment (no implemented wait contract)\n");
             if is_lsa_auth_server && nt_handler.hosted_thread_lpc_client_process(lp.msg.badge) != 0
             {
                 LSA_SERVER_WALL_SSN.store(lp.msg.m0, Ordering::Relaxed);
