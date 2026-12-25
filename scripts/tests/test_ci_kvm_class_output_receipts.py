@@ -6,6 +6,7 @@ import re
 import unittest
 
 from scripts.ci_kvm_class_output_receipts import verify_class_output_receipts
+from scripts.ci_kvm_interaction import text_chords
 
 
 CLIENT = "dispatch=91 ssn=0x107c pi=3 pid=42 pgen=7 tid=512 lane=1/4"
@@ -153,6 +154,16 @@ class ProbeStepTests(unittest.TestCase):
             (root / "scripts/kvm_class_output_interaction_steps.json").read_text())["steps"]
         wait = next(step["wait_seconds"] for step in steps if step["name"] == "class-output-probe")
         self.assertGreaterEqual(wait, limit + 30)
+
+    def test_the_probe_does_not_share_the_prompts_console_input(self):
+        """cmd does not wait for a GUI program: it reads its console input again, and a query of
+        that file waits for the read."""
+        root = Path(__file__).resolve().parents[2]
+        steps = json.loads(
+            (root / "scripts/kvm_class_output_interaction_steps.json").read_text())["steps"]
+        typed = steps[-1]["actions"][0]["type"]
+        self.assertEqual(typed, "class_output_probe.exe <nul\n")
+        self.assertIn(("shift", "comma"), text_chords(typed))
 
 
 if __name__ == "__main__":
