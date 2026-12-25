@@ -293,7 +293,7 @@ jobs:
           PY
       # The boots keep guest memory in this file system instead of anonymous memory.
       - name: Allow huge pages for guest memory
-        run: sudo -n mount -o remount,huge=advise /dev/shm
+        run: sudo -n mount -o remount,huge=always /dev/shm
       - name: Verify bounded QEMU runner contracts
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_ci_kvm_smoke_*.py' -v

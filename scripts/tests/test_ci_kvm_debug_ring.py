@@ -119,7 +119,7 @@ class DebugRingLogTests(unittest.TestCase):
     def test_qemu_backs_all_guest_memory_with_the_shared_file(self):
         self.assertEqual(guest_memory_arguments(Path("/dev/shm/guest"), "3072M"), [
             "-object",
-            "memory-backend-file,id=guest-memory,size=3072M,mem-path=/dev/shm/guest,share=on",
+            "memory-backend-file,id=guest-memory,size=3072M,mem-path=/dev/shm/guest,share=on,align=2M",
             "-machine", "memory-backend=guest-memory"])
 
 

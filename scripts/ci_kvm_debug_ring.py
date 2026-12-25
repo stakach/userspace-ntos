@@ -22,9 +22,12 @@ LOW_MEMORY_END = 2 << 30
 
 
 def guest_memory_arguments(path, size):
-    """The QEMU arguments that keep all guest memory in the file `path`."""
+    """The QEMU arguments that keep all guest memory in the file `path`.
+
+    QEMU aligns a file mapping to the file system's page size. Huge pages need 2 MiB.
+    """
     return ["-object",
-            f"memory-backend-file,id=guest-memory,size={size},mem-path={path},share=on",
+            f"memory-backend-file,id=guest-memory,size={size},mem-path={path},share=on,align=2M",
             "-machine", "memory-backend=guest-memory"]
 
 
