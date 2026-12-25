@@ -1,7 +1,7 @@
 """Sample where processor 0 runs during KVM boots, and report the samples by function.
 
 `sample` connects to each QEMU that opens the profile socket and records its instruction pointer
-until that QEMU ends, and for the executive also the calls that led there. `report` counts the
+until that QEMU ends, and outside the kernel also the calls that led there. `report` counts the
 samples per function of the kernel and the executive, and per executive function including
 everything it called. Everything else (drivers, processes) is counted by address space, since
 neither file names it.
@@ -15,89 +15,40 @@ import json
 from pathlib import Path
 import re
 import socket
-import subprocess
 import sys
 import tempfile
 import time
 
 BOOT = "# boot"
-REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)") for name in ("RIP", "RSP", "CR3", "HLT")}
+REGISTERS = {name: re.compile(rf"\b{name}\s*=([0-9a-f]+)")
+             for name in ("RIP", "RSP", "RBP", "CR3", "HLT")}
 KERNEL_START = 1 << 63
-# The executive's frames are large, and its stack ends well below this many bytes.
+# No stack holds more than this many bytes.
 STACK_BYTES = 1 << 20
-INSTRUCTION = re.compile(r"^\s*([0-9a-f]+):\s+(\S+)\s*(\S*)")
-FUNCTION = re.compile(r"^([0-9a-f]+) <.*>:$")
 
 
 def parse_registers(text):
-    """The (rip, stack pointer, address space, halted) of an `info registers` answer, or None."""
+    """The (rip, rsp, rbp, address space, halted) of an `info registers` answer, or None."""
     found = {name: pattern.search(text) for name, pattern in REGISTERS.items()}
     if not all(found.values()):
         return None
-    return (*(int(found[name][1], 16) for name in ("RIP", "RSP", "CR3")), found["HLT"][1] == "1")
+    return (*(int(found[name][1], 16) for name in ("RIP", "RSP", "RBP", "CR3")), found["HLT"][1] == "1")
 
 
-class Calls:
-    """The call instructions of one program, from `objdump -d --no-show-raw-insn`.
+def call_chain(pointer, frame, stack):
+    """The return addresses outwards from the frame at `frame`, given the words from `pointer` up.
 
-    The executive has no unwind tables. A stack word is taken as the return address of a function
-    only if the call before it targets that function, which also skips most leftovers of earlier
-    calls in frames that were never filled. Where none matches (the function was entered by a jump),
-    a call through a pointer or else the nearest call stands in.
+    The executive and its drivers keep frame pointers: each frame holds the caller's, then the
+    return address.
     """
-
-    def __init__(self, listing):
-        self.starts = []
-        self.targets = {}  # return address -> called function, or 0 if the code does not name it
-        self.last = 0
-        target, loaded = None, {}
-        for line in listing:
-            if found := FUNCTION.match(line):
-                self.starts.append(int(found[1], 16))
-                target, loaded = None, {}
-            elif found := INSTRUCTION.match(line):
-                self.last = address = int(found[1], 16)
-                if target is not None:
-                    self.targets[address] = target
-                target = None
-                if found[2] == "movabs":
-                    # The executive is built for any address, so it loads a function's address
-                    # into a register and calls through that.
-                    value, _, register = found[3].partition(",")
-                    loaded["*" + register] = int(value.lstrip("$"), 16)
-                elif found[2] == "call":
-                    callee = found[3]
-                    target = loaded.get(callee, 0) if "*" in callee else int(callee, 16)
-
-    @classmethod
-    def read(cls, program):
-        with subprocess.Popen(["objdump", "-d", "--no-show-raw-insn", str(program)], text=True,
-                              stdout=subprocess.PIPE) as listing:
-            calls = cls(listing.stdout)
-        if listing.returncode:
-            raise RuntimeError(f"objdump failed for {program}")
-        return calls
-
-    def function(self, address):
-        """The start of the function that holds `address`, or None."""
-        index = bisect_right(self.starts, address) - 1
-        return self.starts[index] if index >= 0 else None
-
-    def chain(self, rip, stack):
-        """The return addresses from the function at `rip` outwards."""
-        returns = [word for word in stack if word in self.targets]
-        chain, position, function = [], 0, self.function(rip)
-        while position < len(returns):
-            targets = [self.targets[at] for at in returns[position:]]
-            index = position + next(
-                (targets.index(wanted) for wanted in (function, 0) if wanted in targets), 0)
-            chain.append(returns[index])
-            function = self.function(returns[index])
-            position = index + 1
-        return chain
+    chain, floor = [], pointer
+    while frame >= floor and frame % 8 == 0 and (index := (frame - pointer) // 8) + 1 < len(stack):
+        chain.append(stack[index + 1])
+        floor, frame = frame + 16, stack[index]
+    return chain
 
 
-def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep, calls=None):
+def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep):
     """Record samples until QEMU closes the stream."""
     saved = Path(tempfile.mkdtemp()) / "stack"
     def command(name, **arguments):
@@ -122,15 +73,15 @@ def sample_boot(stream, output, hz, clock=time.monotonic, sleep=time.sleep, call
         due = clock() + 1 / hz
         text = command("human-monitor-command", **{"command-line": "info registers"})
         if registers := parse_registers(str(text.get("return", ""))):
-            rip, pointer, space, halted = registers
+            rip, pointer, frame, space, halted = registers
             line = f"{clock() - started:.3f} {rip:x} {space:x} {int(halted)}"
-            if calls and not halted and calls.starts[0] <= rip <= calls.last:
-                line += " " + ",".join(f"{at:x}" for at in calls.chain(rip, stack(pointer)))
+            if not halted and rip < KERNEL_START:
+                line += " " + ",".join(f"{at:x}" for at in call_chain(pointer, frame, stack(pointer)))
             print(line.rstrip(), file=output, flush=True)
         sleep(max(0.0, due - clock()))
 
 
-def sample(path, output, hz, calls):
+def sample(path, output, hz):
     """Profile every boot that opens `path`, until this process is stopped."""
     with output.open("w") as lines:
         while True:
@@ -138,7 +89,7 @@ def sample(path, output, hz, calls):
                 with socket.socket(socket.AF_UNIX) as connection:
                     connection.connect(str(path))
                     with connection.makefile("rwb") as stream:
-                        sample_boot(stream, lines, hz, calls=calls)
+                        sample_boot(stream, lines, hz)
             except (OSError, EOFError, ValueError):
                 time.sleep(0.5)
 
@@ -193,7 +144,7 @@ def report(lines, kernel, executive, start=0.0, end=float("inf"), top=60):
                 functions[f"executive  {name}"] += 1
                 if chain:
                     # A return address can be the first one after its function.
-                    callers.update({name} | {executive.name(at - 1) for at in chain})
+                    callers.update(({name} | {executive.name(at - 1) for at in chain}) - {None})
             else:
                 places[f"address space {space:#x}"] += 1
         for counter, limit in ((places, 12), (functions, top)):
@@ -214,7 +165,6 @@ def main(arguments):
     sampling.add_argument("socket", type=Path)
     sampling.add_argument("output", type=Path)
     sampling.add_argument("--hz", type=float, default=50)
-    sampling.add_argument("--executive", type=Path, help="also record the calls inside this program")
     reporting = commands.add_parser("report")
     reporting.add_argument("samples", type=Path)
     reporting.add_argument("kernel", type=Path, help="the kernel's `nm -n --demangle` listing")
@@ -223,8 +173,7 @@ def main(arguments):
     reporting.add_argument("--end", type=float, default=float("inf"))
     options = parser.parse_args(arguments)
     if options.command == "sample":
-        calls = Calls.read(options.executive) if options.executive else None
-        sample(options.socket, options.output, options.hz, calls)
+        sample(options.socket, options.output, options.hz)
         return
     with options.samples.open() as lines:
         for line in report(lines, Symbols(options.kernel.read_text()),
