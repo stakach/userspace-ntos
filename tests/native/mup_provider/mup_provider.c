@@ -960,6 +960,28 @@ fail:
     PsTerminateSystemThread(status);
 }
 
+/* The driver's own initialization blocks on another driver's CREATE and CLOSE, before the
+ * executive event loop exists. The handle is a different open from the worker's. */
+static NTSTATUS OpenMupFromDriverEntry(void)
+{
+    UNICODE_STRING name = {
+        (uint16_t)(sizeof(MupName) - sizeof(WCHAR)), (uint16_t)sizeof(MupName), MupName
+    };
+    OBJECT_ATTRIBUTES attrs = {sizeof(attrs), NULL, &name, OBJ_CASE_INSENSITIVE, NULL, NULL};
+    IO_STATUS_BLOCK iosb = {0};
+    HANDLE handle = NULL;
+    DbgPrint("[mup-driver-entry-open] begin\n");
+    NTSTATUS status = ZwCreateFile(&handle, FILE_TRAVERSE | SYNCHRONIZE, &attrs, &iosb,
+                                   NULL, 0, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                   FILE_OPEN, FILE_DIRECTORY_FILE, NULL, 0);
+    DbgPrint("[mup-driver-entry-open] create status=0x%08x iosb=0x%08x handle=%u\n",
+             (uint32_t)status, (uint32_t)iosb.Status, handle != NULL);
+    if (!NT_SUCCESS(status)) return status;
+    NTSTATUS closed = ZwClose(handle);
+    DbgPrint("[mup-driver-entry-open] close status=0x%08x\n", (uint32_t)closed);
+    return closed;
+}
+
 NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_path)
 {
     (void)registry_path;
@@ -992,6 +1014,11 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
     driver->MajorFunction[IRP_MJ_DEVICE_CONTROL] = ProviderDeviceControl;
     driver->DriverUnload = ProviderUnload;
     ProviderDevice->Flags = (ProviderDevice->Flags | DO_BUFFERED_IO) & ~DO_DEVICE_INITIALIZING;
+    status = OpenMupFromDriverEntry();
+    if (!NT_SUCCESS(status)) {
+        ProviderUnload(driver);
+        return status;
+    }
     status = PsCreateSystemThread(&RegistrationWorkerHandle, 0, NULL, NULL, NULL,
                                   RegistrationWorker, NULL);
     if (!NT_SUCCESS(status)) {
