@@ -1265,9 +1265,6 @@ const FSD_DATA_EX_EVENT_OBJECT_TYPE_BODY_OFF: u64 = 0x340;
 const FSD_DATA_IO_DEVICE_OBJECT_TYPE_BODY_OFF: u64 = hosted_driver_object_reference::DEVICE_OBJECT_TYPE_BODY_OFFSET;
 const _: () = assert!(FSD_DATA_IO_DEVICE_OBJECT_TYPE_BODY_OFF + 8 <= FSD_DATA_SE_EXPORTS_CELL_OFF);
 const FSD_DATA_SE_EXPORTS_CELL_OFF: u64 = 0x400;
-const FSD_DATA_SE_EXPORTS_STRUCT_OFF: u64 = 0x500;
-const FSD_DATA_SE_SID_POOL_OFF: u64 =
-    FSD_DATA_SE_EXPORTS_STRUCT_OFF + nt_security::se_exports::se_exports_offset::STRUCT_SIZE as u64;
 const FSD_DATA_KE_LOADER_BLOCK_CELL_OFF: u64 = 0x800;
 const FSD_DATA_LOADER_BLOCK_OFF: u64 = 0x810;
 const FSD_DATA_LOADER_CONFIG_ROOT_OFF: u64 = 0x910;
@@ -1328,8 +1325,6 @@ const FSD_DATA_EX_EVENT_OBJECT_TYPE_BODY_VA: u64 =
 const FSD_DATA_IO_DEVICE_OBJECT_TYPE_BODY_VA: u64 =
     FSD_DATA_VADDR + FSD_DATA_IO_DEVICE_OBJECT_TYPE_BODY_OFF;
 const FSD_DATA_SE_EXPORTS_CELL_VA: u64 = FSD_DATA_VADDR + FSD_DATA_SE_EXPORTS_CELL_OFF;
-const FSD_DATA_SE_EXPORTS_STRUCT_VA: u64 = FSD_DATA_VADDR + FSD_DATA_SE_EXPORTS_STRUCT_OFF;
-const FSD_DATA_SE_SID_POOL_VA: u64 = FSD_DATA_VADDR + FSD_DATA_SE_SID_POOL_OFF;
 const FSD_DATA_KE_LOADER_BLOCK_CELL_VA: u64 = FSD_DATA_VADDR + FSD_DATA_KE_LOADER_BLOCK_CELL_OFF;
 const FSD_DATA_LOADER_BLOCK_VA: u64 = FSD_DATA_VADDR + FSD_DATA_LOADER_BLOCK_OFF;
 const FSD_DATA_LOADER_CONFIG_ROOT_VA: u64 = FSD_DATA_VADDR + FSD_DATA_LOADER_CONFIG_ROOT_OFF;
@@ -1337,8 +1332,6 @@ const FSD_DATA_LOADER_ACPI_NODE_VA: u64 = FSD_DATA_VADDR + FSD_DATA_LOADER_ACPI_
 const FSD_DATA_LOADER_ACPI_IDENTIFIER_VA: u64 =
     FSD_DATA_VADDR + FSD_DATA_LOADER_ACPI_IDENTIFIER_OFF;
 const FSD_DATA_LOADER_ACPI_CONFIG_VA: u64 = FSD_DATA_VADDR + FSD_DATA_LOADER_ACPI_CONFIG_OFF;
-const _: () =
-    assert!(FSD_DATA_SE_SID_POOL_OFF + nt_security::se_exports::SID_POOL_SIZE as u64 <= 0x1000);
 const _: () =
     assert!(FSD_DATA_LOADER_ACPI_CONFIG_OFF + FSD_DATA_LOADER_CONFIG_CAPACITY as u64 <= 0x3000);
 const _: () = assert!(FSD_DATA_PHYSICAL_MAP_CAPACITY > 0);
@@ -2735,9 +2728,13 @@ const FSD_DATA_FILE_OBJECT_STORE_OFF: u64 = align_up_u64(
     FSD_DATA_IRP_DISPATCH_REQUEST_OFF + core::mem::size_of::<IrpDispatchRequest>() as u64,
     8,
 );
+/// The `SE_EXPORTS` table and its SIDs.
+const FSD_DATA_SE_EXPORTS_OFF: u64 = 0x6e000;
 const FSD_DATA_HELD_PNP_COMPLETIONS_OFF: u64 = 0x6f000;
 const _: () = assert!(
-    FSD_DATA_FILE_OBJECT_STORE_OFF + 0x40 <= FSD_DATA_HELD_PNP_COMPLETIONS_OFF
+    FSD_DATA_FILE_OBJECT_STORE_OFF + 0x40 <= FSD_DATA_SE_EXPORTS_OFF
+        && FSD_DATA_SE_EXPORTS_OFF + nt_security::se_exports::SE_EXPORTS_BYTES as u64
+            <= FSD_DATA_HELD_PNP_COMPLETIONS_OFF
         && FSD_DATA_HELD_PNP_COMPLETIONS_OFF + 0x1000 <= FSD_DATA_PHYSICAL_MAP_OFF
 );
 
@@ -6196,24 +6193,13 @@ unsafe fn initialize_hosted_driver_data_exports(exec_data_va: u64) {
     write_volatile(kd_com_port_in_use as *mut u64, 0);
     hosted_driver_safe_boot::initialize(exec_data_va);
 
-    let se_exports_cell = exec_data_va + FSD_DATA_SE_EXPORTS_CELL_OFF;
-    let se_exports_struct = exec_data_va + FSD_DATA_SE_EXPORTS_STRUCT_OFF;
-    let se_sid_pool = exec_data_va + FSD_DATA_SE_SID_POOL_OFF;
-    write_volatile(se_exports_cell as *mut u64, FSD_DATA_SE_EXPORTS_STRUCT_VA);
-    core::ptr::write_bytes(
-        se_exports_struct as *mut u8,
-        0,
-        nt_security::se_exports::se_exports_offset::STRUCT_SIZE,
-    );
-    core::ptr::write_bytes(
-        se_sid_pool as *mut u8,
-        0,
-        nt_security::se_exports::SID_POOL_SIZE,
+    write_volatile(
+        (exec_data_va + FSD_DATA_SE_EXPORTS_CELL_OFF) as *mut u64,
+        FSD_DATA_VADDR + FSD_DATA_SE_EXPORTS_OFF,
     );
     nt_security::se_exports::build_se_exports(
-        se_exports_struct as *mut u8,
-        se_sid_pool as *mut u8,
-        FSD_DATA_SE_SID_POOL_VA,
+        (exec_data_va + FSD_DATA_SE_EXPORTS_OFF) as *mut u8,
+        FSD_DATA_VADDR + FSD_DATA_SE_EXPORTS_OFF,
     );
     initialize_hosted_loader_block(exec_data_va);
 }
