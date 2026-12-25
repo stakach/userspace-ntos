@@ -25,6 +25,7 @@ const FILE_IMPORTS: &[&str] = &[
     "NtCreateNamedPipeFile",
     "NtCreateMailslotFile",
     "NtQuerySecurityObject",
+    "NtSetSecurityObject",
     "NtFsControlFile",
     "NtSetInformationThread",
     "NtOpenThreadToken",

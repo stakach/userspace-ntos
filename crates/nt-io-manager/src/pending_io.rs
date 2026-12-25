@@ -110,6 +110,29 @@ pub struct PendingObjectNameQuery {
     pub return_length_va: u64,
 }
 
+/// A security request on a File whose driver pended the IRP. The driver's status is not the
+/// caller's and there is no IO_STATUS_BLOCK, so the delivery owner forms the answer itself and
+/// then settles the row as [`PendingFileIoOperation::OwnedInline`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingSecurityRequest {
+    Query {
+        security_information: u32,
+        descriptor_va: u64,
+        length: u32,
+        return_length_va: u64,
+    },
+    Set,
+}
+
+impl PendingSecurityRequest {
+    pub const fn major(self) -> u8 {
+        match self {
+            Self::Query { .. } => nt_io_abi::major::IRP_MJ_QUERY_SECURITY,
+            Self::Set => nt_io_abi::major::IRP_MJ_SET_SECURITY,
+        }
+    }
+}
+
 /// Terminal state for one local-filesystem byte-range lock wait. Provider-backed locks retain a
 /// canonical IRP and use [`PendingFileIoOperation::Transfer`]; this variant lets the same delivery
 /// owner publish local FSD completions without pretending that an executive IRP exists.
@@ -180,6 +203,7 @@ pub enum PendingFileIoOperation {
     SetFileName(PendingSetFileNameOperation),
     AttributeQuery(PendingFileAttributeQuery),
     ObjectNameQuery(PendingObjectNameQuery),
+    Security(PendingSecurityRequest),
     LocalByteLock(PendingLocalByteLock),
     LocalDirectoryNotify(PendingLocalDirectoryNotify),
     OwnedInline(PendingOwnedInline),
@@ -819,8 +843,11 @@ impl PendingFileIoTable {
                     && operation.information == 0
                     && pending.iosb_va != 0
             }
-            PendingFileIoOperation::ObjectNameQuery(_) => {
-                pending.major == nt_io_abi::major::IRP_MJ_QUERY_INFORMATION
+            PendingFileIoOperation::ObjectNameQuery(_) | PendingFileIoOperation::Security(_) => {
+                pending.major == match pending.operation {
+                    PendingFileIoOperation::Security(request) => request.major(),
+                    _ => nt_io_abi::major::IRP_MJ_QUERY_INFORMATION,
+                }
                     && pending.output_va == 0
                     && pending.output_len == 0
                     && pending.iosb_va == 0
@@ -1290,14 +1317,15 @@ impl PendingFileIoTable {
         Some(())
     }
 
-    /// The delivery owner formatted (or refused) a pended File name query and acknowledged its
-    /// IRP: the row keeps the reply and the File reference and now carries `status` itself.
-    pub fn complete_object_name_query_exact(
+    /// The delivery owner formed the answer to a pended File name query or security request and
+    /// acknowledged its IRP: the row keeps the reply and the File reference and now carries `status` itself.
+    pub fn complete_formatted_answer_exact(
         &mut self, identity: PendingFileIoIdentity, irp_id: u64, status: u32,
     ) -> Option<()> {
         let pending = self.get_exact(identity)?;
         if pending.irp_id != irp_id
-            || !matches!(pending.operation, PendingFileIoOperation::ObjectNameQuery(_))
+            || !matches!(pending.operation,
+                PendingFileIoOperation::ObjectNameQuery(_) | PendingFileIoOperation::Security(_))
             || pending.delivery_state != 0
             || status == nt_status::NtStatus::PENDING.raw() as u32
             || self.apc_owned_slot(identity.slot)
@@ -2019,6 +2047,9 @@ mod reservation_tests;
 #[path = "pending_io/abandonment_tests.rs"]
 mod abandonment_tests;
 
+#[cfg(test)]
+#[path = "pending_io/security_request_tests.rs"]
+mod security_request_tests;
 #[cfg(test)]
 #[path = "pending_io/object_name_query_tests.rs"]
 mod object_name_query_tests;

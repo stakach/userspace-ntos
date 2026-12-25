@@ -53,7 +53,9 @@ mod token_set;
 
 pub use access_denial_ledger::{AccessDenialKey, AccessDenialLedger, AccessDenialReport};
 pub use permanent_object_creation::authorize_permanent_object_creation;
-pub use file_object_security::{file_query_security_descriptor, file_set_security_status};
+pub use file_object_security::{
+    file_query_security_answer, file_set_security_status, FileSecurityAnswer,
+};
 pub use access::{
     access_check, access_check_by_type, check_token_privileges, map_token_access, privilege_check,
     validate_object_type_list, AccessCheckResult, AccessMask, Ace, AceType, Acl, GenericMapping,

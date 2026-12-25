@@ -12,6 +12,7 @@ use crate::ea::{QueryEaParameters, SetEaParameters};
 use crate::file::{CreateOptions, ShareAccess};
 use crate::lock_control::LockControlParameters;
 use crate::quota::{QueryQuotaParameters, SetQuotaParameters};
+use crate::file_security::{QuerySecurityParameters, SetSecurityParameters};
 use crate::volume_information::{QueryVolumeInformationParameters, SetVolumeInformationParameters};
 
 /// How a driver peer may touch a registered buffer.
@@ -402,6 +403,8 @@ pub enum IoParameters {
     SetQuota(SetQuotaParameters),
     QueryVolumeInformation(QueryVolumeInformationParameters),
     SetVolumeInformation(SetVolumeInformationParameters),
+    QuerySecurity(QuerySecurityParameters),
+    SetSecurity(SetSecurityParameters),
     QueryDirectory(crate::DirectoryQueryParameters),
     NotifyDirectory(DirectoryNotifyParameters),
     LockControl(LockControlParameters),
@@ -437,6 +440,8 @@ impl IoParameters {
             IoParameters::SetQuota(p) => (p.length.min(cap), 0),
             IoParameters::QueryVolumeInformation(p) => (0, p.length.min(cap)),
             IoParameters::SetVolumeInformation(p) => (p.length.min(cap), 0),
+            IoParameters::QuerySecurity(p) => (0, p.length.min(cap)),
+            IoParameters::SetSecurity(p) => (p.length.min(cap), 0),
             IoParameters::QueryDirectory(p) => (0, p.length.min(cap)),
             IoParameters::NotifyDirectory(p) => (0, p.length.min(cap)),
             IoParameters::LockControl(_) => (0, 0),

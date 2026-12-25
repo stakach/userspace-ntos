@@ -24,6 +24,7 @@ IMPORT NTSTATUS NtCreateNamedPipeFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, I
                                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                       uint32_t, uint32_t, uint32_t, int64_t *);
 IMPORT NTSTATUS NtQuerySecurityObject(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtSetSecurityObject(HANDLE, uint32_t, void *);
 IMPORT NTSTATUS NtFsControlFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, uint32_t,
                                 void *, uint32_t, void *, uint32_t);
 IMPORT NTSTATUS NtSetInformationThread(HANDLE, uint32_t, void *, uint32_t);
@@ -659,17 +660,26 @@ static void pipe_security_case(void)
     OBJECT_ATTRIBUTES oa = attributes(0, &name), client_oa = oa;
     oa.SecurityDescriptor = (void *)deny_all;
     HANDLE server = 0, client = (HANDLE)SENTINEL; IO_STATUS_BLOCK iosb = untouched();
-    status("pipe-denied-create", NtCreateNamedPipeFile(&server, 0x0012019f, &oa, &iosb, 3, 2,
+    status("pipe-denied-create", NtCreateNamedPipeFile(&server, 0x0016019f, &oa, &iosb, 3, 2,
            SYNC_NONALERT, 0, 0, 0, 1, 0x200, 0x200, &default_timeout), SUCCESS);
     status("pipe-denied-client", NtOpenFile(&client, 0x0012019f, &client_oa, &iosb, 3,
            SYNC_NONALERT), ACCESS_DENIED);
     eq("pipe-denied-client", "handle-unchanged", (uintptr_t)client, SENTINEL);
     unsigned char descriptor[64]; uint32_t length = 0;
     fill(descriptor, sizeof(descriptor), 0xab);
+    status("pipe-denied-length", NtQuerySecurityObject(server, 4, descriptor, 0, &length),
+           (NTSTATUS)0xc0000023u);
+    eq("pipe-denied-length", "length", length, sizeof(deny_all));
+    eq("pipe-denied-length", "untouched", descriptor[0], 0xab);
     status("pipe-denied-query", NtQuerySecurityObject(server, 4, descriptor,
            sizeof(descriptor), &length), SUCCESS);
-    eq("pipe-denied-query", "length", length, sizeof(deny_all));
     eq("pipe-denied-query", "content", same(descriptor, deny_all, sizeof(deny_all)), 1);
+    eq("pipe-denied-query", "tail-untouched", descriptor[sizeof(deny_all)], 0xab);
+    /* The same pipe lets SYSTEM read once its DACL says so. */
+    status("pipe-denied-set", NtSetSecurityObject(server, 4, (void *)system_reads), SUCCESS);
+    status("pipe-denied-reopen", NtOpenFile(&client, 0x00120089, &client_oa, &iosb, 3,
+           SYNC_NONALERT), SUCCESS);
+    status("pipe-denied-reopen", NtClose(client), SUCCESS);
     status("pipe-denied-create", NtClose(server), SUCCESS);
 
     name = string("\\Device\\NamedPipe\\ntos-acceptance-read-only", units);

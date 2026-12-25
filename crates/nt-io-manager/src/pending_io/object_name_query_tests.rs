@@ -47,18 +47,18 @@ fn the_formatted_answer_becomes_the_rows_terminal_status_once() {
     let identity = table.identity(slot).unwrap();
     assert_eq!(table.get(slot).unwrap().owned_terminal_result(), None);
     // The wrong IRP, a stale identity and STATUS_PENDING settle nothing.
-    assert_eq!(table.complete_object_name_query_exact(identity, 99, 0), None);
-    assert_eq!(table.complete_object_name_query_exact(identity, 21, 0x103), None);
+    assert_eq!(table.complete_formatted_answer_exact(identity, 99, 0), None);
+    assert_eq!(table.complete_formatted_answer_exact(identity, 21, 0x103), None);
     let stale = PendingFileIoIdentity { generation: identity.generation + 1, ..identity };
-    assert_eq!(table.complete_object_name_query_exact(stale, 21, 0), None);
+    assert_eq!(table.complete_formatted_answer_exact(stale, 21, 0), None);
     assert_eq!(table.get(slot).unwrap().owned_terminal_result(), None);
 
-    assert_eq!(table.complete_object_name_query_exact(identity, 21, 0x8000_0005), Some(()));
+    assert_eq!(table.complete_formatted_answer_exact(identity, 21, 0x8000_0005), Some(()));
     let live = table.get(slot).unwrap();
     assert_eq!(live.owned_terminal_result(), Some((0x8000_0005, 0)));
     assert_eq!(live.owned_syscall_status(), Some(0x8000_0005));
     assert_eq!(live.route, PendingFileRoute::Hosted(11));
     // The IRP is acknowledged by now; a second completion has nothing to settle.
-    assert_eq!(table.complete_object_name_query_exact(identity, 21, 0), None);
+    assert_eq!(table.complete_formatted_answer_exact(identity, 21, 0), None);
     assert!(!table.matches_completion_exact(slot, 21, 11, 13, nt_io_abi::major::IRP_MJ_QUERY_INFORMATION));
 }

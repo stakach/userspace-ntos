@@ -223,6 +223,12 @@ fn build_dispatch_request(
             0,
             0,
         ),
+        crate::irp::IoParameters::QuerySecurity(p) => (
+            p.security_information, 0, p.length, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ),
+        crate::irp::IoParameters::SetSecurity(p) => (
+            p.security_information, p.length, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ),
         crate::irp::IoParameters::SetVolumeInformation(p) => (
             p.information_class,
             p.length,

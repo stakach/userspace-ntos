@@ -2375,6 +2375,7 @@ fn pending_irp_returns_read_bytes(major: u64, minor: u64, fsctl: u64, output_len
         || major == major::IRP_MJ_QUERY_EA as u64
         || major == major::IRP_MJ_QUERY_QUOTA as u64
         || major == major::IRP_MJ_QUERY_VOLUME_INFORMATION as u64
+        || major == major::IRP_MJ_QUERY_SECURITY as u64
         || major == major::IRP_MJ_DIRECTORY_CONTROL as u64
         || major == IRP_MJ_FILE_SYSTEM_CONTROL && fsctl == FSCTL_PIPE_TRANSCEIVE
         || control_transfer_method(major, fsctl).is_some() && output_len != 0
@@ -42796,6 +42797,12 @@ unsafe fn run_irp_with_bank(
                 },
             )
         }
+        // The driver writes the descriptor through UserBuffer, and reads a new one from its stack
+        // location. Neither is buffered I/O.
+        _ if major as u8 == major::IRP_MJ_QUERY_SECURITY => {
+            (0, if outlen != 0 { data } else { 0 }, 0, 0)
+        }
+        _ if major as u8 == major::IRP_MJ_SET_SECURITY => (0, 0, 0, 0),
         _ if is_scsi => (0, 0, 0, 0),
         _ if read_write_buffers.is_some() => {
             let plan = read_write_buffers.unwrap();
@@ -43036,6 +43043,16 @@ unsafe fn run_irp_with_bank(
                 information_class: fsctl as u32,
             }
         }
+        value if value as u8 == major::IRP_MJ_QUERY_SECURITY => {
+            WdmIoStackParameters::QuerySecurity {
+                security_information: fsctl as u32,
+                length: outlen as u32,
+            }
+        }
+        value if value as u8 == major::IRP_MJ_SET_SECURITY => WdmIoStackParameters::SetSecurity {
+            security_information: fsctl as u32,
+            security_descriptor: input_data,
+        },
         value if value as u8 == major::IRP_MJ_DIRECTORY_CONTROL => {
             WdmIoStackParameters::NotifyDirectory {
                 length: outlen as u32,
@@ -54055,6 +54072,8 @@ fn projection_fsctl(irp: &IrpProjection) -> u64 {
         IoParameters::SetInformation(p) => p.info_class as u64,
         IoParameters::QueryVolumeInformation(p) => p.information_class as u64,
         IoParameters::SetVolumeInformation(p) => p.information_class as u64,
+        IoParameters::QuerySecurity(p) => p.security_information as u64,
+        IoParameters::SetSecurity(p) => p.security_information as u64,
         IoParameters::Pnp(p) => p.wire_argument().unwrap_or(0) as u64,
         _ => 0,
     }
@@ -54859,6 +54878,18 @@ fn external_irp_parameters(
                 }),
             )
         }
+        major::IRP_MJ_QUERY_SECURITY => (input_len == 0).then_some(IoParameters::QuerySecurity(
+            nt_io_manager::QuerySecurityParameters {
+                security_information: external_code(fsctl)?,
+                length: output_len,
+            },
+        )),
+        major::IRP_MJ_SET_SECURITY => (output_len == 0).then_some(IoParameters::SetSecurity(
+            nt_io_manager::SetSecurityParameters {
+                security_information: external_code(fsctl)?,
+                length: input_len,
+            },
+        )),
         major::IRP_MJ_LOCK_CONTROL => (fsctl == 0 && input_len == 0 && output_len == 0)
             .then_some(IoParameters::LockControl(lock_control?)),
         major::IRP_MJ_DIRECTORY_CONTROL => (input_len == 0).then_some(
@@ -54998,7 +55029,7 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
                 ..
             } => {
                 let copied =
-                    nt_io_manager::completion_output_transfer_len(information, out.len() as u64)
+                    nt_io_manager::irp_output_transfer_len(major, information, out.len() as u64)
                         as usize;
                 out[..copied].copy_from_slice(&buffer[..copied]);
                 (status.raw(), information, None, file_context)
@@ -55036,7 +55067,8 @@ fn dispatch_external_irp_to_device_record_result_exact_with_origin(
             buffers,
         } => {
             assert_eq!(buffers.output().len(), out.len());
-            let copy_len = nt_io_manager::completion_output_transfer_len(information, out.len() as u64) as usize;
+            let copy_len =
+                nt_io_manager::irp_output_transfer_len(major, information, out.len() as u64) as usize;
             out[..copy_len].copy_from_slice(&buffers.output()[..copy_len]);
             Ok((status.raw(), information, None, file_context))
         }

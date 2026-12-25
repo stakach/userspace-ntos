@@ -153,6 +153,7 @@ mod file_flush;
 mod exec_device_open;
 #[path = "exec_file_security.rs"]
 mod file_security;
+pub(crate) use file_security::file_security_output_bytes;
 
 #[path = "exec_save_key_file.rs"]
 mod save_key_file;
@@ -37652,17 +37653,24 @@ impl ExecNtHandler {
                     required_access,
                     major::IRP_MJ_QUERY_SECURITY,
                 ) {
-                    let descriptor = match owner {
-                        file_security::FileSecurityOwner::Device(device) =>
-                            driver_launch::query_device_security(device, security_information),
-                        file_security::FileSecurityOwner::Driver(status) =>
-                            nt_security::file_query_security_descriptor(status, security_information),
+                    let length = nt_ulong_arg(args[3]);
+                    let device = match owner {
+                        file_security::FileSecurityOwner::Device(device) => device,
+                        file_security::FileSecurityOwner::Driver => {
+                            return self.query_file_driver_security(
+                                args[0], security_information, args[2], length, args[4],
+                            );
+                        }
+                        file_security::FileSecurityOwner::Status(status) => {
+                            return self.answer_file_security_query(
+                                status, security_information, args[2], length, args[4],
+                            );
+                        }
                     };
-                    let descriptor = match descriptor {
-                        Ok(descriptor) => descriptor,
-                        Err(status) => return status,
+                    return match driver_launch::query_device_security(device, security_information) {
+                        Ok(descriptor) => self.write_security_query(args, &descriptor),
+                        Err(status) => status,
                     };
-                    return self.write_security_query(args, &descriptor);
                 }
                 let user_object = self.pm_pid_for_pi(self.pi).and_then(|pid| {
                     crate::provider_user_object_broker::handle_target(&self.pm, pid, args[0])
@@ -37911,7 +37919,12 @@ impl ExecNtHandler {
                             driver_launch::set_device_security(
                                 device, security_information, &modification,
                             ).map_or_else(|status| status, |()| 0),
-                        file_security::FileSecurityOwner::Driver(status) =>
+                        file_security::FileSecurityOwner::Driver => unsafe {
+                            self.set_file_driver_security(
+                                args[0], security_information, &modification,
+                            )
+                        },
+                        file_security::FileSecurityOwner::Status(status) =>
                             nt_security::file_set_security_status(status),
                     };
                 }

@@ -515,6 +515,8 @@ fn validate_buffers(
         | IoParameters::SetQuota(_)
         | IoParameters::QueryVolumeInformation(_)
         | IoParameters::SetVolumeInformation(_)
+        | IoParameters::QuerySecurity(_)
+        | IoParameters::SetSecurity(_)
         | IoParameters::LockControl(_)
         | IoParameters::QueryDirectory(_)
         | IoParameters::NotifyDirectory(_) => true,

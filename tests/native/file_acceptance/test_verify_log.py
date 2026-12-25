@@ -126,7 +126,7 @@ class AcceptanceParserTests(unittest.TestCase):
 
     def test_named_pipe_and_mailslot_receipts_are_required(self):
         endpoints = [key for key in REQUIRED if key[0].startswith(("pipe-", "mailslot-"))]
-        self.assertEqual(len(endpoints), 27 + 6 + 7 + 16)
+        self.assertEqual(len(endpoints), 27 + 6 + 11 + 16)
         for case, field in endpoints:
             with self.subTest(case=case, field=field):
                 value = REQUIRED[(case, field)]

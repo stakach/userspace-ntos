@@ -495,22 +495,23 @@ impl<P: ObjectManagerPort> IoManager<P> {
         {
             return Err(NtStatus::DELETE_PENDING);
         }
-        let (driver_id, information, output_capacity) = {
+        let (driver_id, major, information, output_capacity) = {
             let irp = self.irp(irp_id).ok_or(NtStatus::INVALID_PARAMETER)?;
             if irp.state != IrpState::Completed {
                 return Err(NtStatus::INVALID_PARAMETER);
             }
+            let stack = irp.current_stack().ok_or(NtStatus::INVALID_PARAMETER)?;
             (
-                irp.current_stack()
-                    .ok_or(NtStatus::INVALID_PARAMETER)?
-                    .driver_id,
+                stack.driver_id,
+                stack.major,
                 irp.information,
                 irp.buffer
                     .map(|buffer| buffer.output_len as usize)
                     .unwrap_or(0),
             )
         };
-        let transfer_len = usize::try_from(crate::completion_output_transfer_len(
+        let transfer_len = usize::try_from(crate::irp_output_transfer_len(
+            major,
             information,
             output_capacity as u64,
         ))
