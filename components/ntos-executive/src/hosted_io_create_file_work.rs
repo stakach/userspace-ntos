@@ -563,7 +563,7 @@ impl Work {
             .enter_dispatch().expect("one provider CREATE dispatch");
         trace_nested_pnp_create_stage(self, b"provider-pre-entry");
         let result = dispatch_hosted_file_create_irp_result_exact(
-            file_id, request.policy.major, self.captured.caller,
+            file_id, self.captured.caller,
             CreateParameters {
                 opened_case_sensitive: request.object_attributes & 0x40 == 0,
                 desired_access: AccessMask::from_bits_retain(request.desired_access),
@@ -573,6 +573,7 @@ impl Work {
                 file_attributes: request.file_attributes,
                 ea_length: request.ea.len() as u32,
                 related_file: self.captured.related_file_id.map(FileId),
+                endpoint: Default::default(),
             },
             &input,
         );

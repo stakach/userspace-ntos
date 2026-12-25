@@ -1401,6 +1401,7 @@ impl<P: ObjectManagerPort> IoManager<P> {
                 file_attributes: 0,
                 ea_length: 0,
                 related_file: None,
+                endpoint: Default::default(),
             }),
         ) {
             Ok(irp) => irp,

@@ -103,6 +103,10 @@ fn build_dispatch_request(
         }
         _ => None,
     };
+    let create_endpoint = match &irp.parameters {
+        crate::irp::IoParameters::Create(parameters) => parameters.endpoint_block(irp.major)?,
+        _ => Default::default(),
+    };
     let mut cursor = u32::try_from(core::mem::size_of::<IrpDispatchRequest>())
         .map_err(|_| NtStatus::INVALID_PARAMETER)?;
     let (buffer_offset, buffer_len) = segment(&mut cursor, ctx.system_buffer.len())?;
@@ -381,6 +385,7 @@ fn build_dispatch_request(
         create_options,
         create_file_attributes,
         create_ea_length,
+        create_endpoint,
         quota_sid_list_length,
         quota_start_sid_length,
         ea_list_length,
@@ -974,11 +979,26 @@ mod initial_information_tests {
         use nt_types::{AccessMask, NtPath, UnicodeString};
 
         let original = CreateOptions::WRITE_THROUGH | CreateOptions::SYNCHRONOUS_IO_NONALERT;
-        for major in [
-            major::IRP_MJ_CREATE,
-            major::IRP_MJ_CREATE_NAMED_PIPE,
-            major::IRP_MJ_CREATE_MAILSLOT,
+        let pipe = crate::NamedPipeParameters {
+            pipe_type: 0,
+            read_mode: 0,
+            completion_mode: 1,
+            maximum_instances: 2,
+            inbound_quota: 3,
+            outbound_quota: 4,
+            default_timeout: Some(-5),
+        };
+        let mailslot = crate::MailslotParameters {
+            quota: 0,
+            maximum_message_size: 6,
+            read_timeout: None,
+        };
+        for endpoint in [
+            crate::CreateEndpoint::File,
+            crate::CreateEndpoint::NamedPipe(pipe),
+            crate::CreateEndpoint::Mailslot(mailslot),
         ] {
+            let major = endpoint.major();
             for sensitive in [false, true] {
                 let mut io = IoManager::new(MockObjectPort::new());
                 let client = io.register_client();
@@ -1014,6 +1034,7 @@ mod initial_information_tests {
                 let parameters = CreateParameters {
                     opened_case_sensitive: sensitive,
                     create_options: original,
+                    endpoint,
                     ..Default::default()
                 };
                 let prepared = io
@@ -1040,6 +1061,7 @@ mod initial_information_tests {
                         .unwrap();
                 assert_eq!(request.create_case_sensitive, sensitive as u32);
                 assert_eq!(request.file_create_options, original.bits());
+                assert_eq!(request.create_endpoint, endpoint.block());
                 for options in [0x30, 0x0100_0000] {
                     let mut malformed = prepared.projection().clone();
                     malformed.file_create_options = options;

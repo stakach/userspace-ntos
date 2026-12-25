@@ -29555,7 +29555,6 @@ unsafe fn run_npfs_proofs<B: nt_object_client::Backend>(
             .and_then(|file_id| {
                 match driver_launch::dispatch_hosted_file_create_irp_result_exact(
                     file_id,
-                    1, /* IRP_MJ_CREATE_NAMED_PIPE */
                     initial_system_driver_caller(),
                     CreateParameters {
                         opened_case_sensitive: false,
@@ -29566,6 +29565,17 @@ unsafe fn run_npfs_proofs<B: nt_object_client::Backend>(
                         file_attributes: 0,
                         ea_length: 0,
                         related_file: None,
+                        endpoint: nt_io_manager::CreateEndpoint::NamedPipe(
+                            nt_io_manager::NamedPipeParameters {
+                                pipe_type: 1, // FILE_PIPE_MESSAGE_TYPE
+                                read_mode: 1,
+                                completion_mode: 0,
+                                maximum_instances: 0xff,
+                                inbound_quota: 0x1000,
+                                outbound_quota: 0x1000,
+                                default_timeout: Some(-50_000_000),
+                            },
+                        ),
                     },
                     &name16,
                 ) {
@@ -29619,7 +29629,6 @@ unsafe fn run_npfs_proofs<B: nt_object_client::Backend>(
                 .and_then(|file_id| {
                     match driver_launch::dispatch_hosted_file_create_irp_result_exact(
                         file_id,
-                        0, /* IRP_MJ_CREATE */
                         initial_system_driver_caller(),
                         CreateParameters {
                             opened_case_sensitive: false,
@@ -29630,6 +29639,7 @@ unsafe fn run_npfs_proofs<B: nt_object_client::Backend>(
                             file_attributes: 0,
                             ea_length: 0,
                             related_file: None,
+                            endpoint: Default::default(),
                         },
                         &name16,
                     ) {
