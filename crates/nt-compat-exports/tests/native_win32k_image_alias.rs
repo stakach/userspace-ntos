@@ -16,7 +16,7 @@ fn function(source: &'static str, start: &str) -> &'static str {
 #[test]
 fn win32k_maps_client_image_pages_by_the_clients_rules() {
     let production = [
-        function(ATTACH, "unsafe fn is_client_image("),
+        function(ATTACH, "unsafe fn is_client_view("),
         function(ATTACH, "pub(crate) unsafe fn is_client_page("),
         function(ATTACH, "pub(crate) unsafe fn map_csrss_page_into_win32k("),
         function(ATTACH, "pub(crate) unsafe fn client_view_access("),
@@ -111,7 +111,6 @@ fn owned() -> Option<u64> {
     world(|w| match w.backing { Backing::Clean(f) | Backing::Private(f) => Some(f), _ => None })
 }
 mod nt_memory_manager {
-    pub const STATUS_NOT_MAPPED_VIEW: u32 = 0xC000_0019;
     pub fn admit_client_alias_source(_: u64, _: super::Process, _: u64, _: &super::Frames) -> Result<Option<u64>, u32> { Ok(super::owned()) }
 }
 mod win32k_glue { pub(crate) use super::{client_view_access, w32_attach_mapped}; }
@@ -121,11 +120,7 @@ const CHANNEL: PumpChannel = PumpChannel { client_pi: CLIENT, client_generation:
 mod service_sec_image {
     use super::*;
     /// The client's own fault rules: bring the page in, and copy it on the first write.
-    pub unsafe fn service_admit_section_alias(_: u64, _: u64, write: bool, _: Option<u64>) -> Result<Option<u64>, u32> {
-        if world(|w| w.kind) != nt_address_space::MEM_MAPPED { return Ok(None); }
-        Ok(Some(if write { RW_NX } else { RO_NX }))
-    }
-    pub unsafe fn service_admit_client_view(_: u64, _: u64, write: bool, _: u64) -> Result<u64, u32> {
+    pub unsafe fn service_admit_client_view(_: u64, _: u64, write: bool, _: Option<u64>) -> Result<u64, u32> {
         world(|w| {
             if write && !w.writable { return Err(ACCESS_VIOLATION); }
             if w.unread { return Err(IN_PAGE_ERROR); }
@@ -179,6 +174,27 @@ fn a_probe_for_write_ends_with_a_writable_page() {
     assert_eq!(touch(false), Ok(true));
     assert!(unsafe { pump_client_view_write(&CHANNEL, PAGE + 8, PRESENT_WRITE) });
     assert_eq!(attached(), Some((50, RW_NX)));
+}
+/// #952: the client's section view owns the page before its first frame.
+#[test]
+fn an_absent_section_page_belongs_to_the_client() {
+    world(|w| w.kind = nt_address_space::MEM_MAPPED);
+    with(Backing::Absent);
+    assert!(unsafe { is_client_page(CLIENT, PAGE) }, "never a zero-filled page");
+    assert_eq!(touch(false), Ok(true));
+    assert_eq!(attached(), Some((40, RO_NX)));
+}
+/// win32k has started the call, so its fault may not arm a replay of it: a page that a driver must
+/// read first is refused.
+#[test]
+fn an_unread_section_page_is_an_in_page_error() {
+    world(|w| { w.kind = nt_address_space::MEM_MAPPED; w.unread = true; });
+    with(Backing::Absent);
+    assert_eq!(touch(false), Err(IN_PAGE_ERROR));
+    assert_eq!(
+        unsafe { pump_client_view_refusal(&CHANNEL, PAGE, 4) },
+        Some(hosted_seh_pump::CpuFault::PageFailed(IN_PAGE_ERROR)),
+    );
 }
 #[test]
 fn a_section_view_probed_for_write_becomes_writable_too() {

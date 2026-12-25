@@ -287,17 +287,19 @@ pub(crate) unsafe fn w32_client_attach_effect(owner: WindowOwner) -> WindowSelec
     WindowSelectionEffect::Applied
 }
 
-unsafe fn is_client_image(pi: u64, page: u64) -> bool {
-    process_committed_mapping_basic_information(pi, page)
-        .is_some_and(|info| info.type_ == nt_address_space::MEM_IMAGE)
+/// Whether the page is part of an image or section the client has mapped.
+unsafe fn is_client_view(pi: u64, page: u64) -> bool {
+    process_committed_mapping_basic_information(pi, page).is_some_and(|info| {
+        matches!(info.type_, nt_address_space::MEM_IMAGE | nt_address_space::MEM_MAPPED)
+    })
 }
 
 /// Whether the page is the client's: private, in its working set or trimmed from it, or part of
-/// an image it has mapped. An image page may be shared, or not in memory at all.
+/// a view it has mapped. A page of a view may be shared, or not in memory at all.
 pub(crate) unsafe fn is_client_page(pi: u64, page: u64) -> bool {
     csrss_frame_get(pi, page) != 0
         || (&*core::ptr::addr_of!(PROCESS_PAGEFILE)).contains(pi, page)
-        || is_client_image(pi, page)
+        || is_client_view(pi, page)
 }
 
 pub(crate) unsafe fn map_csrss_page_into_win32k(
@@ -320,27 +322,11 @@ pub(crate) unsafe fn map_csrss_page_into_win32k(
     let frames = &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY);
     let resident_source =
         nt_memory_manager::admit_client_alias_source(pi, owner.process, page, frames)?;
-    if process_committed_mapping_basic_information(pi, page)
-        .is_some_and(|info| info.type_ == nt_address_space::MEM_MAPPED)
-    {
-        // Section admission can change canonical backing; revoke the old alias first.
+    if is_client_view(pi, page) {
+        // Admission can change the page's frame, so the old alias goes first. The client's own
+        // rules bring the page in, and copy it before the first write (#952, #1036).
         detach_attached_client_page(pi, page)?;
-        let rights =
-            service_sec_image::service_admit_section_alias(pi, page, write, Some(generation))?
-                .ok_or(nt_memory_manager::STATUS_NOT_MAPPED_VIEW)?;
-        let source = nt_memory_manager::admit_client_alias_source(
-            pi,
-            owner.process,
-            page,
-            &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY),
-        )?
-        .ok_or(nt_fs::STATUS_INVALID_HANDLE)?;
-        replace(pi, page, source, rights, pml4)?;
-        return Ok(true);
-    }
-    if is_client_image(pi, page) {
-        // The client's own rules bring the page in, and copy it before the first write (#1036).
-        let rights = service_sec_image::service_admit_client_view(pi, page, write, generation)?;
+        let rights = service_sec_image::service_admit_client_view(pi, page, write, Some(generation))?;
         let frames = &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY);
         let own = nt_memory_manager::admit_client_alias_source(pi, owner.process, page, frames)?;
         let source = match own {
@@ -349,7 +335,6 @@ pub(crate) unsafe fn map_csrss_page_into_win32k(
                 .ok_or(nt_fs::STATUS_INVALID_HANDLE)?,
             None => return Err(nt_fs::STATUS_INVALID_HANDLE),
         };
-        detach_attached_client_page(pi, page)?;
         replace(pi, page, source, rights, pml4)?;
         return Ok(true);
     }
@@ -380,7 +365,6 @@ pub(crate) unsafe fn client_view_access(
     pml4: u64,
     write: bool,
 ) -> Option<Result<(), u32>> {
-    let info = process_committed_mapping_basic_information(pi, page)?;
-    (info.type_ == nt_address_space::MEM_IMAGE || info.type_ == nt_address_space::MEM_MAPPED)
+    is_client_view(pi, page)
         .then(|| map_csrss_page_into_win32k(page, pi, generation, pml4, write).map(|_| ()))
 }

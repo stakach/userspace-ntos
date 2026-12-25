@@ -1924,6 +1924,18 @@ unsafe fn recorded_frame_copyin(
     true
 }
 
+/// Admit a write the executive makes for the client. A Section or image page follows the rules of
+/// a write by the client: an image page is brought in and made private first (#1038).
+unsafe fn admit_client_write(pi: u64, page: u64) -> Result<(), u32> {
+    use crate::service_sec_image::{service_admit_client_view, service_admit_section_alias};
+    match process_committed_mapping_basic_information(pi, page) {
+        Some(info) if info.type_ == nt_address_space::MEM_IMAGE => {
+            service_admit_client_view(pi, page, true, None).map(|_| ())
+        }
+        _ => service_admit_section_alias(pi, page, true).map(|_| ()),
+    }
+}
+
 unsafe fn recorded_frame_copyout(pi: u64, va: u64, src: &[u8], scratch_base: u64) -> bool {
     recorded_frame_copyout_impl(pi, None, va, src, scratch_base, false)
 }
@@ -1938,7 +1950,7 @@ unsafe fn recorded_frame_copyout_impl(pi: u64, process: Option<nt_memory_manager
     };
     let mut copied = 0usize;
     for chunk in chunks {
-        if !admitted && crate::service_sec_image::service_admit_section_alias(pi, chunk.page_base, true, None).is_err() {
+        if !admitted && admit_client_write(pi, chunk.page_base).is_err() {
             return false;
         }
         let ok = with_recorded_frame_alias(pi, process, chunk.page_base, scratch_base, true,
@@ -2267,7 +2279,7 @@ unsafe fn client_copyout_mapped_impl(
         let page_remaining = 0x1000usize - (current as usize & 0xfff);
         let chunk = page_remaining.min(src.len() - copied);
         let page = current & !0xfff;
-        if !admitted && crate::service_sec_image::service_admit_section_alias(pi, page, true, None).is_err() {
+        if !admitted && admit_client_write(pi, page).is_err() {
             return false;
         }
         if hosted_thread_memory_access(pi, page, 0x1000).is_err() {

@@ -7242,14 +7242,13 @@ unsafe fn clear_service_delay_drain_context() {
     SERVICE_CRASH_PARKED_MASK.store(0, Ordering::Release);
 }
 
-/// Admission for kernel aliases of managed section views. The nested provider pump uses the
-/// existing live handler and process epoch; legacy copybacks are serialized by the same owner.
+/// Admission for an executive write to a managed section view, by the live handler and process
+/// epoch; legacy copybacks are serialized by the same owner.
 /// `None` means this is not a data-section view, never that admission failed.
 pub(crate) unsafe fn service_admit_section_alias(
     pi: u64,
     page: u64,
     write: bool,
-    generation: Option<u64>,
 ) -> Result<Option<u64>, u32> {
     hosted_thread_memory_access(pi, page, 0x1000)?;
     if !process_committed_mapping_basic_information(pi, page)
@@ -7260,27 +7259,23 @@ pub(crate) unsafe fn service_admit_section_alias(
     let pointer = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
     if pointer.is_null() { return Err(0xC000_00A3); } // STATUS_DEVICE_NOT_READY
     let pi = usize::try_from(pi).map_err(|_| nt_fs::STATUS_INVALID_HANDLE)?;
-    let handler = &mut *pointer;
-    if generation.is_some_and(|generation| generation == 0 || handler.hosted_process_generation(pi) != Some(generation)) {
-        return Err(nt_fs::STATUS_INVALID_HANDLE);
-    }
-    handler.prepare_mapped_section_alias(pi, page, write).map(Some)
+    (&mut *pointer).prepare_mapped_section_alias(pi, page, write).map(Some)
 }
 
-/// Admit one page of an image in the client's view for win32k, as an access by the client would
-/// be. Returns the rights win32k's own mapping may have. It never names a page-in: a page that a
-/// driver must read first is refused.
+/// Admit one page of an image or section in the client's view for win32k, or of an image for the
+/// executive, as an access by the client would be. Returns the rights another mapping of the page
+/// may have. It never names a page-in: a page that a driver must read first is refused.
 pub(crate) unsafe fn service_admit_client_view(
     pi: u64,
     page: u64,
     write: bool,
-    generation: u64,
+    generation: Option<u64>,
 ) -> Result<u64, u32> {
     let pointer = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
     if pointer.is_null() { return Err(0xC000_00A3); } // STATUS_DEVICE_NOT_READY
     let pi = usize::try_from(pi).map_err(|_| nt_fs::STATUS_INVALID_HANDLE)?;
     let handler = &mut *pointer;
-    if generation == 0 || handler.hosted_process_generation(pi) != Some(generation) {
+    if generation.is_some_and(|generation| generation == 0 || handler.hosted_process_generation(pi) != Some(generation)) {
         return Err(nt_fs::STATUS_INVALID_HANDLE);
     }
     handler.prepare_client_view_alias(pi, page, write)
