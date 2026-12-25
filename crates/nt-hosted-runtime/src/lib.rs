@@ -24,6 +24,8 @@ pub mod badge_ssn_census;
 mod shared_receive_census;
 mod timer_deadline_census;
 mod work_deadline;
+mod dll_initialize;
+pub use dll_initialize::dll_initialize_registry_path;
 pub use work_deadline::WorkDeadline;
 mod boot_milestone_watch;
 mod progress_deferral;

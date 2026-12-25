@@ -898,6 +898,8 @@ mod hosted_driver_zw_terminate_process;
 mod hosted_driver_rtl_create_user_thread;
 #[path = "hosted_driver_kmutex.rs"]
 mod hosted_driver_kmutex;
+#[path = "hosted_dependency_initialize.rs"]
+mod hosted_dependency_initialize;
 #[path = "hosted_driver_ctype.rs"]
 mod hosted_driver_ctype;
 #[path = "hosted_driver_fast_mutex.rs"]
@@ -1491,12 +1493,9 @@ pub const SH_RESOURCE_INTERRUPT_DELIVERIES: u64 = 0x468; // out: ISR delivery co
 pub const SH_DPC_QUEUE_DROPS: u64 = 0x480; // out: rejected root-owned KDPC insertions
 pub const SH_DPC_DELIVERIES: u64 = 0x488; // out: deferred routines called
 pub const SH_SEH_FOREIGN_CALL2_VA: u64 = 0x490; // in: admitted PE boundary for two-argument callbacks
-pub const SH_SUPPORT_ENTRY_COUNT: u64 = 0x498; // in: dependency support records to initialize
-pub const SH_SUPPORT_ENTRY_CAPACITY: u64 = 0x4A0; // in: dependency support record capacity
+pub const SH_DLL_INITIALIZE_COUNT: u64 = 0x498; // in: dependencies that export DllInitialize
 pub const SH_SEH_FOREIGN_CALL16_VA: u64 = 0x4A8; // in: admitted PE boundary for variable-arity callbacks
-pub const SH_SUPPORT_ENTRY_RVA: u64 = 0x4B0; // in: first support DriverEntry RVA, legacy mirror
-pub const SH_SUPPORT_DE_STATUS: u64 = 0x4B8; // out: aggregate support DriverEntry NTSTATUS
-pub const SH_SUPPORT_VERDICT: u64 = 0x4C0; // out: aggregate support DriverEntry verdict bits
+pub const SH_DLL_INITIALIZE_STATUS: u64 = 0x4B8; // out: the last DllInitialize NTSTATUS
 pub const SH_RESOURCE_INTERFACE_TYPE: u64 = 0x4C8; // in: granted INTERFACE_TYPE for bus APIs
 pub const SH_RESOURCE_BUS_NUMBER: u64 = 0x4D0; // in: granted bus number
 pub const SH_RESOURCE_ADDRESS: u64 = 0x4D8; // in: DevicePropertyAddress value
@@ -1592,14 +1591,9 @@ pub const SH_RESOURCE_ADDRESS_KIND_PORT: u8 = 2;
 pub const SH_HANDOFF_ARENA_BASE: u64 = SH_RESOURCE_ADDRESS_RECORDS
     + SH_RESOURCE_ADDRESS_RECORD_CAPACITY * SH_RESOURCE_ADDRESS_RECORD_SIZE;
 pub const SH_HANDOFF_ARENA_LIMIT: u64 = FSD_SHARED_FRAMES * 0x1000;
-pub const SH_SUPPORT_RECORD_CAPACITY: u64 = 16;
-pub const SH_SUPPORT_RECORD_SIZE: u64 = 0x10;
-pub const SH_SUPPORT_RECORD_ENTRY_RVA: u64 = 0x00;
-pub const SH_SUPPORT_RECORD_STATUS: u64 = 0x08;
-pub const SH_SUPPORT_RECORD_VERDICT: u64 = 0x0C;
-pub const SH_SUPPORT_RECORDS: u64 = SH_HANDOFF_ARENA_BASE; // in/out: support DriverEntry records
-pub const SH_SUPPORT_RECORD_BYTES: u64 = SH_SUPPORT_RECORD_CAPACITY * SH_SUPPORT_RECORD_SIZE;
-pub const SH_PROVIDER_EXPORT_ARG2: u64 = SH_SUPPORT_RECORDS + SH_SUPPORT_RECORD_BYTES; // in: captured r8
+pub const SH_DLL_INITIALIZE_RECORDS: u64 = SH_HANDOFF_ARENA_BASE; // in: DllInitialize routines
+pub const SH_DLL_INITIALIZE_RECORD_BYTES: u64 = hosted_dependency_initialize::ARENA_BYTES;
+pub const SH_PROVIDER_EXPORT_ARG2: u64 = SH_DLL_INITIALIZE_RECORDS + SH_DLL_INITIALIZE_RECORD_BYTES; // in: captured r8
 pub const SH_PROVIDER_EXPORT_ARG3: u64 = SH_PROVIDER_EXPORT_ARG2 + 0x08; // in: captured r9
 pub const SH_PROVIDER_EXPORT_CALLER_RSP: u64 = SH_PROVIDER_EXPORT_ARG2 + 0x10; // in: dependent stack
 pub const SH_PROVIDER_EXPORT_STACK_BASE: u64 = SH_PROVIDER_EXPORT_ARG2 + 0x18; // in: stack args
@@ -1629,7 +1623,7 @@ pub const SH_DMA_ALLOC_RECORDS: u64 =
 pub const SH_DMA_ALLOC_RECORD_LIMIT: u64 = SH_HANDOFF_ARENA_LIMIT;
 const _: () = assert!(SH_DMA_ALLOC_RECORDS > SH_HOSTED_CURRENT_IRQL);
 const _: () = assert!(SH_VIDEO_HW_START_IO_CALLS + 8 <= SH_HANDOFF_ARENA_BASE);
-const _: () = assert!(SH_SUPPORT_RECORDS + SH_SUPPORT_RECORD_BYTES <= SH_HANDOFF_ARENA_LIMIT);
+const _: () = assert!(SH_PROVIDER_EXPORT_ARG2 <= SH_HANDOFF_ARENA_LIMIT);
 const _: () = assert!(SH_WORK_QUEUE_BASE >= SH_PROVIDER_EXPORT_MARSHAL_BASE);
 const _: () = assert!(
     SH_WORK_QUEUE_ENTRIES + SH_WORK_QUEUE_CAPACITY * SH_WORK_QUEUE_ENTRY_SIZE
@@ -22579,12 +22573,6 @@ pub(crate) struct HostedProviderSharingEvidence {
 }
 
 #[derive(Clone, Copy)]
-struct LoadedSupportImages {
-    count: u32,
-    first_entry_rva: u64,
-}
-
-#[derive(Clone, Copy)]
 struct PlannedDependencyImage {
     provider: HostedAscii<HOSTED_DEP_PROVIDER_MAX>,
     src_va: u64,
@@ -23989,39 +23977,6 @@ pub(crate) fn hosted_provider_sharing_evidence() -> HostedProviderSharingEvidenc
     evidence.provider_protocol_receive_packet_completions =
         HOSTED_PROVIDER_PROTOCOL_RECEIVE_PACKET_COMPLETIONS.load(Ordering::Relaxed);
     evidence
-}
-
-unsafe fn clear_support_image_records(shared_va: u64) {
-    write_volatile((shared_va + SH_SUPPORT_ENTRY_COUNT) as *mut u32, 0);
-    write_volatile(
-        (shared_va + SH_SUPPORT_ENTRY_CAPACITY) as *mut u32,
-        SH_SUPPORT_RECORD_CAPACITY as u32,
-    );
-    write_volatile((shared_va + SH_SUPPORT_ENTRY_RVA) as *mut u64, 0);
-    write_volatile((shared_va + SH_SUPPORT_DE_STATUS) as *mut i32, 0);
-    write_volatile((shared_va + SH_SUPPORT_VERDICT) as *mut u32, 0);
-    let mut index = 0u64;
-    while index < SH_SUPPORT_RECORD_CAPACITY {
-        let record = shared_va + SH_SUPPORT_RECORDS + index * SH_SUPPORT_RECORD_SIZE;
-        write_volatile((record + SH_SUPPORT_RECORD_ENTRY_RVA) as *mut u64, 0);
-        write_volatile((record + SH_SUPPORT_RECORD_STATUS) as *mut i32, 0);
-        write_volatile((record + SH_SUPPORT_RECORD_VERDICT) as *mut u32, 0);
-        index += 1;
-    }
-}
-
-unsafe fn write_support_image_record(shared_va: u64, index: u32, entry_rva: u64) -> Option<()> {
-    if index as u64 >= SH_SUPPORT_RECORD_CAPACITY {
-        return None;
-    }
-    let record = shared_va + SH_SUPPORT_RECORDS + index as u64 * SH_SUPPORT_RECORD_SIZE;
-    write_volatile(
-        (record + SH_SUPPORT_RECORD_ENTRY_RVA) as *mut u64,
-        entry_rva,
-    );
-    write_volatile((record + SH_SUPPORT_RECORD_STATUS) as *mut i32, 0);
-    write_volatile((record + SH_SUPPORT_RECORD_VERDICT) as *mut u32, 0);
-    Some(())
 }
 
 fn dependency_plan_contains(
@@ -41368,13 +41323,7 @@ pub unsafe extern "C" fn fsd_component_entry(heap_frames: u64) -> ! {
             foreign_call2_va: read_volatile(
                 (FSD_SHARED_VADDR + SH_SEH_FOREIGN_CALL2_VA) as *const u64,
             ),
-            support_entry_rva_off: SH_SUPPORT_ENTRY_RVA,
-            support_count_off: SH_SUPPORT_ENTRY_COUNT,
-            support_records_off: SH_SUPPORT_RECORDS,
-            support_record_capacity: SH_SUPPORT_RECORD_CAPACITY,
-            support_record_size: SH_SUPPORT_RECORD_SIZE,
-            support_status_off: SH_SUPPORT_DE_STATUS,
-            support_verdict_off: SH_SUPPORT_VERDICT,
+            initialize_dependencies: Some(hosted_dependency_initialize::run),
             default_major_function: fsd_invalid_device_request as *const () as u64,
         },
         SH_REQ_STATUS,      // FSD status offset (0x70)
@@ -44371,7 +44320,7 @@ unsafe fn collect_hosted_dependency_closure(
         print_str(b"\n");
         return None;
     }
-    if visiting.len() as u64 >= SH_SUPPORT_RECORD_CAPACITY {
+    if visiting.len() as u64 >= hosted_dependency_initialize::CAPACITY {
         print_str(b"[driver-launch] dependency recursion capacity exhausted before ");
         print_str(provider_name.as_bytes());
         print_str(b"\n");
@@ -44420,7 +44369,7 @@ unsafe fn collect_hosted_dependency_closure(
     if dependency_plan_contains(plan, &provider_name) {
         return Some(());
     }
-    if plan.len() as u64 >= SH_SUPPORT_RECORD_CAPACITY {
+    if plan.len() as u64 >= hosted_dependency_initialize::CAPACITY {
         print_str(b"[driver-launch] dependency support record capacity exhausted before ");
         print_str(provider_name.as_bytes());
         print_str(b"\n");
@@ -45084,31 +45033,15 @@ unsafe fn load_hosted_dependency_images(
     rights: &mut [u64],
     mut executable_thunks: Option<&mut HostedExecutableThunkWriter>,
     exception_images: &mut Vec<nt_unwind::exception_images::AdmittedExceptionImage>,
-) -> Option<LoadedSupportImages> {
-    clear_support_image_records(shared_va);
+) -> Option<()> {
+    hosted_dependency_initialize::clear(shared_va);
 
-    if plan.dependencies.is_empty() {
-        return Some(LoadedSupportImages {
-            count: 0,
-            first_entry_rva: 0,
-        });
-    }
     let mut dep_offset = plan.private_dependency_offset;
-    let mut support_images = LoadedSupportImages {
-        count: 0,
-        first_entry_rva: 0,
-    };
     let mut idx = 0usize;
     while idx < plan.dependencies.len() {
         let planned = plan.dependencies[idx];
         let provider_name = planned.provider;
         let provider = provider_name.as_str();
-        if support_images.count as u64 >= SH_SUPPORT_RECORD_CAPACITY {
-            print_str(b"[driver-launch] dependency support record capacity exhausted before ");
-            print_str(provider.as_bytes());
-            print_str(b"\n");
-            return None;
-        }
         let dep_frame_offset = dep_offset / 0x1000;
         if dep_frame_offset >= img_frames {
             print_str(b"[driver-launch] dependency image window exhausted before ");
@@ -45167,16 +45100,13 @@ unsafe fn load_hosted_dependency_images(
         print_str(b" entry=0x");
         print_hex(dep_entry_rva);
         print_str(b"\n");
-        let support_entry_rva = dep_offset + dep_entry_rva as u64;
-        write_support_image_record(shared_va, support_images.count, support_entry_rva)?;
-        if support_images.first_entry_rva == 0 {
-            support_images.first_entry_rva = support_entry_rva;
+        if let Some(routine) = lookup_loaded_dependency_export(provider, "DllInitialize") {
+            hosted_dependency_initialize::append(shared_va, &provider_name, routine)?;
         }
-        support_images.count += 1;
         dep_offset = align_up_4k(dep_offset.checked_add(dep_image_len as u64)?)?;
         idx += 1;
     }
-    Some(support_images)
+    Some(())
 }
 
 /// Map a read-only OS support PE into this domain's own image frames. Its relocations are
@@ -45865,7 +45795,7 @@ unsafe fn load_driver_reserved(
         (win.shared_va + SH_SEH_FOREIGN_CALL16_VA) as *mut u64,
         seh_linkage.foreign_call16_va,
     );
-    let support_images = load_hosted_dependency_images(
+    load_hosted_dependency_images(
         &planned_images,
         &seh_linkage,
         instance,
@@ -45944,20 +45874,6 @@ unsafe fn load_driver_reserved(
     );
     write_volatile((win.shared_va + SH_VERDICT) as *mut u32, 0);
     write_volatile((win.shared_va + SH_ADD_DEVICE) as *mut u64, 0);
-    write_volatile(
-        (win.shared_va + SH_SUPPORT_ENTRY_COUNT) as *mut u32,
-        support_images.count,
-    );
-    write_volatile(
-        (win.shared_va + SH_SUPPORT_ENTRY_CAPACITY) as *mut u32,
-        SH_SUPPORT_RECORD_CAPACITY as u32,
-    );
-    write_volatile(
-        (win.shared_va + SH_SUPPORT_ENTRY_RVA) as *mut u64,
-        support_images.first_entry_rva,
-    );
-    write_volatile((win.shared_va + SH_SUPPORT_DE_STATUS) as *mut i32, 0);
-    write_volatile((win.shared_va + SH_SUPPORT_VERDICT) as *mut u32, 0);
     write_volatile(
         (win.shared_va + SH_HOSTED_CURRENT_IRQL) as *mut u8,
         PASSIVE_LEVEL,
@@ -46294,7 +46210,6 @@ unsafe fn load_driver_reserved(
         primary_run_va,
         image_len,
         run_va,
-        support_count: support_images.count,
         driver_object_path: driver_object_path_owned,
     };
     let pump = component_scheduler::hosted_component_pump_with_caller_retained(&ch, caller);
@@ -46328,7 +46243,6 @@ pub(crate) struct LoadTail {
     primary_run_va: u64,
     image_len: u32,
     run_va: u64,
-    support_count: u32,
     driver_object_path: alloc::string::String,
 }
 
@@ -46405,7 +46319,7 @@ impl LoadTail {
     unsafe fn publish(self, pr: crate::spawn_hosts::PumpResult) -> Result<DriverComponent, nt_status::NtStatus> {
         let Self {
             mut component, domain, provider, primary_singleton, primary_offset, primary_exec_va,
-            primary_run_va, image_len, run_va, support_count, driver_object_path,
+            primary_run_va, image_len, run_va, driver_object_path,
         } = self;
         let instance = component.instance;
         let driver_id = component.driver_id;
@@ -46418,8 +46332,10 @@ impl LoadTail {
 
         let verdict = read_volatile((shared_va + SH_VERDICT) as *const u32);
         let de_status = read_volatile((shared_va + SH_DE_STATUS) as *const i32);
-        let support_status = read_volatile((shared_va + SH_SUPPORT_DE_STATUS) as *const i32);
-        let support_verdict = read_volatile((shared_va + SH_SUPPORT_VERDICT) as *const u32);
+        let dll_initialize_count =
+            read_volatile((shared_va + SH_DLL_INITIALIZE_COUNT) as *const u32);
+        let dll_initialize_status =
+            read_volatile((shared_va + SH_DLL_INITIALIZE_STATUS) as *const i32);
         let drvobj = read_volatile((shared_va + SH_DRVOBJ) as *const u64);
         let driver_unload = read_volatile((shared_va + SH_DRIVER_UNLOAD) as *const u64);
         let add_device = read_volatile((shared_va + SH_ADD_DEVICE) as *const u64);
@@ -46444,13 +46360,11 @@ impl LoadTail {
         print_u64(faults);
         print_str(b" demand=");
         print_u64(demand);
-        if support_count != 0 {
-            print_str(b" support_count=");
-            print_u64(support_count as u64);
-            print_str(b" support_status=0x");
-            print_hex(support_status as u32);
-            print_str(b" support_verdict=0x");
-            print_hex(support_verdict);
+        if dll_initialize_count != 0 {
+            print_str(b" dll-initialize=");
+            print_u64(u64::from(dll_initialize_count));
+            print_str(b" dll-initialize-status=0x");
+            print_hex(dll_initialize_status as u32);
         }
         print_str(b" unload=0x");
         print_hex((driver_unload >> 32) as u32);

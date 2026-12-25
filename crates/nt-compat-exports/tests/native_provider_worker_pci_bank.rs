@@ -20,10 +20,9 @@ fn native_const(signature: &str) -> &'static str {
 
 fn fixture_source() -> String {
     let constants = [
-        native_const("pub const SH_SUPPORT_RECORD_CAPACITY: u64 ="),
-        native_const("pub const SH_SUPPORT_RECORD_SIZE: u64 ="),
-        native_const("pub const SH_SUPPORT_RECORDS: u64 ="),
-        native_const("pub const SH_SUPPORT_RECORD_BYTES: u64 ="),
+        "mod hosted_dependency_initialize { pub const ARENA_BYTES: u64 = 0x500; }",
+        native_const("pub const SH_DLL_INITIALIZE_RECORDS: u64 ="),
+        native_const("pub const SH_DLL_INITIALIZE_RECORD_BYTES: u64 ="),
         native_const("pub const SH_PROVIDER_EXPORT_ARG2: u64 ="),
         native_const("pub const SH_PROVIDER_EXPORT_STACK_BASE: u64 ="),
         native_const("pub const SH_PROVIDER_EXPORT_STACK_QWORDS: u64 ="),
@@ -201,7 +200,7 @@ fn trace_hosted_pci_config(_: u64, _: usize, _: u32, _: u32, _: u32, _: u32,
 
 const CASE: &str = r#"
 fn main() {
-    assert_eq!(SH_PROVIDER_EXPORT_MARSHAL_BASE, 0x13a0,
+    assert_eq!(SH_PROVIDER_EXPORT_MARSHAL_BASE, 0x17a0,
         "provider marshal offset must match the reviewed executive layout");
     let mut bank = vec![0u8; (FSD_SHARED_FRAMES * 0x1000) as usize];
     WORKER_EXEC.store(bank.as_mut_ptr() as u64, Ordering::Release);

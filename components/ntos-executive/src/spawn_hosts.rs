@@ -8126,27 +8126,12 @@ pub(crate) struct DriverObjectSpec {
     /// RegistryPath from THIS pool — win32k's DriverEntry + `SH_POOL_USED` readback need its own pool.
     pub pool: unsafe fn(u64) -> u64,
     /// Root-owned prepublication claim, before any foreign DriverEntry code can run.
-    /// A failed claim prevents both support and primary image execution.
+    /// A failed claim prevents both dependency and primary image execution.
     pub pre_driver_entry: Option<unsafe fn(u64, u64) -> i32>,
-    /// Admitted PE boundary used for DriverEntry and support-image calls in this component.
+    /// Admitted PE boundary used for DriverEntry calls in this component.
     pub foreign_call2_va: u64,
-    /// Optional shared-frame offset containing a support image `DriverEntry` RVA relative to
-    /// `code_va`. `u64::MAX` disables support-driver initialization for hosted kinds that do not use
-    /// dependency images.
-    pub support_entry_rva_off: u64,
-    /// Optional shared-frame offset containing the number of support records to initialize.
-    pub support_count_off: u64,
-    /// Optional shared-frame offset containing support records. Each record is
-    /// `[entry_rva: u64, status: i32, verdict: u32]`.
-    pub support_records_off: u64,
-    /// Maximum support records available at `support_records_off`.
-    pub support_record_capacity: u64,
-    /// Bytes between support records.
-    pub support_record_size: u64,
-    /// Optional shared-frame offset receiving the support image `DriverEntry` status.
-    pub support_status_off: u64,
-    /// Optional shared-frame offset receiving support image verdict bits.
-    pub support_verdict_off: u64,
+    /// Call `DllInitialize` in the DLLs this image brought with it. A failure stops the load.
+    pub initialize_dependencies: Option<unsafe fn(shared_va: u64) -> i32>,
     /// Component-local WDM default dispatch pointer for unclaimed MajorFunction slots. `0` leaves the
     /// table zeroed for hosts that do not expose WDM majors, such as win32k's syscall server.
     pub default_major_function: u64,
@@ -8163,140 +8148,9 @@ pub(crate) struct DispatchReq {
 
 const STATUS_INVALID_PARAMETER_I32: i32 = 0xC000_000D_u32 as i32;
 
-unsafe fn component_support_count(
-    shared_va: u64,
-    spec: DriverObjectSpec,
-    legacy_entry_rva: u64,
-) -> u64 {
-    if spec.support_count_off == u64::MAX {
-        if legacy_entry_rva == 0 {
-            0
-        } else {
-            1
-        }
-    } else {
-        core::ptr::read_volatile((shared_va + spec.support_count_off) as *const u32) as u64
-    }
-}
-
-unsafe fn component_support_record_offsets(
-    spec: DriverObjectSpec,
-    index: u64,
-) -> Option<(u64, u64, u64)> {
-    if spec.support_records_off != u64::MAX
-        && spec.support_record_size >= 0x10
-        && index < spec.support_record_capacity
-    {
-        let record = spec.support_records_off + index * spec.support_record_size;
-        return Some((record, record + 0x08, record + 0x0C));
-    }
-    if index == 0
-        && spec.support_entry_rva_off != u64::MAX
-        && spec.support_status_off != u64::MAX
-        && spec.support_verdict_off != u64::MAX
-    {
-        return Some((
-            spec.support_entry_rva_off,
-            spec.support_status_off,
-            spec.support_verdict_off,
-        ));
-    }
-    None
-}
-
-unsafe fn component_write_support_aggregate(
-    shared_va: u64,
-    spec: DriverObjectSpec,
-    status: i32,
-    verdict: u32,
-) {
-    if spec.support_status_off != u64::MAX {
-        core::ptr::write_volatile((shared_va + spec.support_status_off) as *mut i32, status);
-    }
-    if spec.support_verdict_off != u64::MAX {
-        core::ptr::write_volatile((shared_va + spec.support_verdict_off) as *mut u32, verdict);
-    }
-}
-
-unsafe fn component_run_support_entries(
-    shared_va: u64,
-    code_va: u64,
-    spec: DriverObjectSpec,
-    legacy_entry_rva: u64,
-) -> i32 {
-    let support_count = component_support_count(shared_va, spec, legacy_entry_rva);
-    if support_count == 0 {
-        component_write_support_aggregate(shared_va, spec, 0, 0);
-        return 0;
-    }
-    let foreign_call2 = spec.foreign_call2_va;
-    if foreign_call2 == 0 {
-        component_write_support_aggregate(shared_va, spec, STATUS_INVALID_PARAMETER_I32, 0);
-        return STATUS_INVALID_PARAMETER_I32;
-    }
-    let call: unsafe extern "win64" fn(u64, u64, u64) -> i32 =
-        core::mem::transmute(foreign_call2 as *const ());
-    if spec.support_record_capacity != 0 && support_count > spec.support_record_capacity {
-        component_write_support_aggregate(
-            shared_va,
-            spec,
-            STATUS_INVALID_PARAMETER_I32,
-            crate::driver_launch::V_ENTERED,
-        );
-        return STATUS_INVALID_PARAMETER_I32;
-    }
-
-    let mut aggregate_verdict = 0u32;
-    let mut aggregate_status = 0i32;
-    let mut index = 0u64;
-    while index < support_count {
-        let Some((entry_rva_off, status_off, verdict_off)) =
-            component_support_record_offsets(spec, index)
-        else {
-            aggregate_status = STATUS_INVALID_PARAMETER_I32;
-            break;
-        };
-        let entry_rva = if spec.support_records_off == u64::MAX {
-            legacy_entry_rva
-        } else {
-            core::ptr::read_volatile((shared_va + entry_rva_off) as *const u64)
-        };
-        if entry_rva == 0 {
-            aggregate_status = STATUS_INVALID_PARAMETER_I32;
-            break;
-        }
-
-        let verdict_va = shared_va + verdict_off;
-        let status_va = shared_va + status_off;
-        let mut verdict = crate::driver_launch::V_ENTERED;
-        aggregate_verdict |= crate::driver_launch::V_ENTERED;
-        core::ptr::write_volatile(verdict_va as *mut u32, verdict);
-
-        let (support_drv, support_reg_path) = component_driver_entry_context(spec);
-        let support_entry = code_va + entry_rva;
-        aggregate_status = call(support_entry, support_drv, support_reg_path);
-        core::ptr::write_volatile(status_va as *mut i32, aggregate_status);
-        verdict |= crate::driver_launch::V_RETURNED;
-        aggregate_verdict |= crate::driver_launch::V_RETURNED;
-        if aggregate_status == 0 {
-            verdict |= crate::driver_launch::V_SUCCESS;
-        }
-        core::ptr::write_volatile(verdict_va as *mut u32, verdict);
-        if aggregate_status != 0 {
-            break;
-        }
-        index += 1;
-    }
-    if aggregate_status == 0 && index == support_count {
-        aggregate_verdict |= crate::driver_launch::V_SUCCESS;
-    }
-    component_write_support_aggregate(shared_va, spec, aggregate_status, aggregate_verdict);
-    aggregate_status
-}
-
 /// The component-side shared entry (Family A): read the DriverEntry RVA from the shared frame, build
 /// a `DriverObjectSpec`-shaped DRIVER_OBJECT + a zero-length RegistryPath from the pool, optionally
-/// initialize a support image first, call the primary `DriverEntry`, record the verdict/status, run
+/// initialize its dependencies first, call the primary `DriverEntry`, record the verdict/status, run
 /// `post_driver_entry` (win32k: establish-client; FSD: no-op — MUST run between DriverEntry and the
 /// FIRST completion `Call`), then loop `call_on(completion) → dispatch(request) → write
 /// SH_REQ_STATUS`.
@@ -8320,17 +8174,14 @@ pub(crate) unsafe fn component_main(
         core::ptr::write_volatile((shared_va + spec.driver_object_off) as *mut u64, drv);
     }
 
-    let support_entry_rva = if spec.support_entry_rva_off == u64::MAX {
-        0
-    } else {
-        core::ptr::read_volatile((shared_va + spec.support_entry_rva_off) as *const u64)
-    };
     let mut status = match spec.pre_driver_entry {
         Some(claim) => claim(shared_va, drv),
         None => 0,
     };
     if status == 0 {
-        status = component_run_support_entries(shared_va, code_va, spec, support_entry_rva);
+        if let Some(initialize) = spec.initialize_dependencies {
+            status = initialize(shared_va);
+        }
     }
 
     let mut primary_ran = false;
@@ -8382,7 +8233,7 @@ pub(crate) unsafe fn component_main(
 ///
 /// Secondary execution lanes use this entry after receiving their own TCB, stack, IPC buffer,
 /// endpoint, and reply object. They share the primary lane's VSpace and initialized driver object,
-/// so they must not repeat allocator setup, support-image initialization, or `DriverEntry`.
+/// so they must not repeat allocator setup, dependency initialization, or `DriverEntry`.
 pub(crate) unsafe fn component_dispatch_loop(
     shared_va: u64,
     drv: u64,
