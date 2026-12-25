@@ -834,6 +834,8 @@ pub const SSN_NT_FLUSH_VM: u64 = 84;
 /// NtExtendSection (LiberNT full-export band, `LIBERNT_FULL_EXPORT_SSN_BASE + 63`).
 pub const SSN_NT_EXTEND_SECTION: u64 =
     nt_syscall_abi::LIBERNT_FULL_EXPORT_SSN_BASE as u64 + 63;
+/// NtCreateThreadEx (LiberNT full-export band, `LIBERNT_FULL_EXPORT_SSN_BASE + 47`).
+pub const SSN_NT_CREATE_THREAD_EX: u32 = nt_syscall_abi::LIBERNT_FULL_EXPORT_SSN_BASE + 47;
 pub const SSN_NT_FLUSH_BUFFERS_FILE: u64 = 81;
 pub const SSN_NT_FLUSH_BUFFERS_FILE_EX: u64 = 0x440;
 pub const SSN_NT_FLUSH_PROCESS_WRITE_BUFFERS: u64 = 0x442;
@@ -26886,6 +26888,7 @@ fn build_nt_table() -> NativeServiceTable {
             // Workstream A batch 2 (group A): create-handle + no-op services.
             (NativeService::NtCreatePort, SSN_NT_CREATE_PORT as u32),
             (NativeService::NtCreateThread, SSN_NT_CREATE_THREAD as u32),
+            (NativeService::NtCreateThreadEx, SSN_NT_CREATE_THREAD_EX),
             (NativeService::NtCreateEvent, SSN_NT_CREATE_EVENT as u32),
             (NativeService::NtClearEvent, SSN_NT_CLEAR_EVENT as u32),
             (NativeService::NtPulseEvent, SSN_NT_PULSE_EVENT as u32),

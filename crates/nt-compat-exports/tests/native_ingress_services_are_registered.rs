@@ -25,3 +25,38 @@ fn every_service_the_native_ingress_names_is_in_the_service_table() {
     let missing: Vec<_> = named.difference(&registered).collect();
     assert!(missing.is_empty(), "not in the service table: {missing:?}");
 }
+
+/// Services named by the patterns of a `match`: `NativeService::A | NativeService::B =>`.
+fn matched_services(source: &str) -> BTreeSet<String> {
+    let code: String =
+        source.lines().map(|line| line.split("//").next().unwrap().to_owned() + "\n").collect();
+    let mut services = BTreeSet::new();
+    for before_arrow in code.split("=>") {
+        // The pattern is the last item before the arrow.
+        let pattern = before_arrow.rsplit([',', '{', '}', ';']).next().unwrap();
+        for name in pattern.split('|').filter_map(|part| part.trim().strip_prefix("NativeService::")) {
+            services.insert(name.split_whitespace().next().unwrap().to_owned());
+        }
+    }
+    services
+}
+
+#[test]
+fn every_service_the_handler_implements_is_in_the_service_table() {
+    let handler = include_str!("../../../components/ntos-executive/src/exec_handler.rs");
+    let main = include_str!("../../../components/ntos-executive/src/main.rs");
+    let table = main.split_once("fn build_nt_table()").unwrap().1.split_once("\n}\n").unwrap().0;
+    let registered: BTreeSet<&str> = table
+        .split("NativeService::")
+        .skip(1)
+        .filter_map(|row| row.split_once(','))
+        .map(|(name, _)| name)
+        .collect();
+    let mut handled = matched_services(handler);
+    // `NativeIngressRoute::select` routes this one by number, before the table is asked.
+    assert!(handled.remove("NtGetCurrentProcessorNumber"));
+    assert!(handled.len() > 200, "{}", handled.len());
+    assert!(handled.contains("NtCreateThread"));
+    let missing: Vec<_> = handled.iter().filter(|name| !registered.contains(name.as_str())).collect();
+    assert!(missing.is_empty(), "not in the service table: {missing:?}");
+}
