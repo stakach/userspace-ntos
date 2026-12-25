@@ -16,7 +16,7 @@ import time
 if __package__:
     from .ci_kvm_busy_pointer_probe import BusyPointerObservation
     from .ci_kvm_console_click import prove_preexisting_console_click
-    from .ci_kvm_start_dispatch import prove_start_dispatch
+    from .ci_kvm_start_dispatch import prove_start_dispatch, start_menu_pending
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
@@ -45,7 +45,7 @@ if __package__:
 else:
     from ci_kvm_busy_pointer_probe import BusyPointerObservation
     from ci_kvm_console_click import prove_preexisting_console_click
-    from ci_kvm_start_dispatch import prove_start_dispatch
+    from ci_kvm_start_dispatch import prove_start_dispatch, start_menu_pending
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
@@ -1374,6 +1374,7 @@ def main():
                 serial_offset=lambda: LOG.stat().st_size,
                 start_dispatch_receiver=lambda start, end, through, position:
                     prove_start_dispatch(LOG, start, end, through, position),
+                start_menu_pending=lambda start, through: start_menu_pending(LOG, start, through),
                 command_prompt_click_receiver=lambda start, end, through, position:
                     prove_preexisting_console_click(LOG, start, end, through, position),
                 focus_observer_ready=(None if focus_observer is None else

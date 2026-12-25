@@ -6413,6 +6413,8 @@ pub(crate) mod section_writeback_work;
 pub(crate) mod routed_write_coherence;
 #[path = "pagefile_work.rs"]
 pub(crate) mod pagefile_work;
+#[path = "provider_view_pagein.rs"]
+pub(crate) mod provider_view_pagein;
 #[path = "pagefile_create_work.rs"]
 pub(crate) mod pagefile_create_work;
 #[path = "section_extend_work.rs"]
@@ -6819,7 +6821,7 @@ pub(crate) unsafe fn service_image_page_residency(
             0,
             private_source_cap,
             fault_plan.requires_private_backing(),
-            if fault_plan.requires_private_backing() { private_source_cap } else { 0 },
+            private_source_cap,
         ) {
             let _ = page_unmap_r(map_cap);
             let _ = cnode_delete_recycle_r(map_cap);
@@ -7242,14 +7244,13 @@ unsafe fn clear_service_delay_drain_context() {
     SERVICE_CRASH_PARKED_MASK.store(0, Ordering::Release);
 }
 
-/// Admission for kernel aliases of managed section views. The nested provider pump uses the
-/// existing live handler and process epoch; legacy copybacks are serialized by the same owner.
+/// Admission for an executive write to a managed section view, by the live handler and process
+/// epoch; legacy copybacks are serialized by the same owner.
 /// `None` means this is not a data-section view, never that admission failed.
 pub(crate) unsafe fn service_admit_section_alias(
     pi: u64,
     page: u64,
     write: bool,
-    generation: Option<u64>,
 ) -> Result<Option<u64>, u32> {
     hosted_thread_memory_access(pi, page, 0x1000)?;
     if !process_committed_mapping_basic_information(pi, page)
@@ -7260,11 +7261,26 @@ pub(crate) unsafe fn service_admit_section_alias(
     let pointer = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
     if pointer.is_null() { return Err(0xC000_00A3); } // STATUS_DEVICE_NOT_READY
     let pi = usize::try_from(pi).map_err(|_| nt_fs::STATUS_INVALID_HANDLE)?;
+    (&mut *pointer).prepare_mapped_section_alias(pi, page, write).map(Some)
+}
+
+/// Admit one page of an image or section in the client's view for win32k, or of an image for the
+/// executive, as an access by the client would be. Returns the rights another mapping of the page
+/// may have. It never names a page-in: a page that a driver must read first is refused.
+pub(crate) unsafe fn service_admit_client_view(
+    pi: u64,
+    page: u64,
+    write: bool,
+    generation: Option<u64>,
+) -> Result<u64, u32> {
+    let pointer = SERVICE_DELAY_DRAIN_HANDLER.load(Ordering::Acquire) as *mut ExecNtHandler;
+    if pointer.is_null() { return Err(0xC000_00A3); } // STATUS_DEVICE_NOT_READY
+    let pi = usize::try_from(pi).map_err(|_| nt_fs::STATUS_INVALID_HANDLE)?;
     let handler = &mut *pointer;
     if generation.is_some_and(|generation| generation == 0 || handler.hosted_process_generation(pi) != Some(generation)) {
         return Err(nt_fs::STATUS_INVALID_HANDLE);
     }
-    handler.prepare_mapped_section_alias(pi, page, write).map(Some)
+    handler.prepare_client_view_alias(pi, page, write)
 }
 
 /// Put a trimmed private page back into its process before win32k uses it. `Ok(false)` when the
@@ -19795,18 +19811,11 @@ unsafe fn redrive_file_mode_input(
                     if table!().begin_mode_input_page_exact(identity, pending.irp_id, page, token).is_none() {
                         return false;
                     }
-                    let info = handler.query_memory_basic_information(pi, page);
-                    let result = match info.map(|info| info.type_) {
-                        Ok(nt_address_space::MEM_MAPPED) =>
-                            crate::section_pagein_work::submit_for_file_mode_input(
-                                handler, pi, page, pending.reply_cap, identity, pending.irp_id, token)
-                                .map(Some),
-                        Ok(nt_address_space::MEM_IMAGE) =>
-                            crate::native_image_pagein_work::submit_for_file_mode_input(
-                                handler, pi, page, pending.reply_cap, identity, pending.irp_id, token),
-                        Ok(_) => Err(nt_address_space::STATUS_CONFLICTING_ADDRESSES),
-                        Err(status) => Err(status),
+                    let coordinator = crate::routed_pagein_source::PageInCoordinator::FileModeInput {
+                        identity, irp_id: pending.irp_id, token,
                     };
+                    let result = crate::routed_pagein_source::submit(handler, coordinator, pi, page,
+                        nt_address_space::FaultAccess::Read, pending.reply_cap);
                     match result {
                         Ok(Some(_)) => false,
                         Ok(None) => {

@@ -21,16 +21,20 @@ impl<'a> Visit<'a> for Calls {
 }
 
 fn notification_calls() -> Calls {
+    focused_calls("notify_thread_termination_ports")
+}
+
+fn focused_calls(name: &str) -> Calls {
     for item in syn::parse_file(FOCUSED).unwrap().items {
         if let syn::Item::Fn(function) = item {
-            if function.sig.ident == "notify_thread_termination_ports" {
+            if function.sig.ident == name {
                 let mut calls = Calls::default();
                 calls.visit_block(&function.block);
                 return calls;
             }
         }
     }
-    panic!("actual termination notification entrypoint");
+    panic!("actual termination notification function {name}");
 }
 
 #[test]
@@ -77,7 +81,7 @@ fn termination_delivery_keeps_registration_until_checked_delivery_and_release() 
     for required in [
         "peek_thread_termination_port",
         "begin_thread_termination_port_delivery",
-        "retained_request_port_outcome",
+        "send_client_died",
         "acknowledge_thread_termination_port_delivery",
         "begin_thread_termination_port_release",
         "release_port_object_with_lifetime",
@@ -91,10 +95,10 @@ fn termination_delivery_keeps_registration_until_checked_delivery_and_release() 
     let position = |name| calls.0.iter().position(|call| call == name).unwrap();
     assert!(
         position("begin_thread_termination_port_delivery")
-            < position("retained_request_port_outcome")
+            < position("send_client_died")
     );
     assert!(
-        position("retained_request_port_outcome")
+        position("send_client_died")
             < position("acknowledge_thread_termination_port_delivery")
     );
     assert!(
@@ -118,7 +122,11 @@ fn checked_broker_refusal_has_a_distinct_terminal_transition() {
         calls
             .0
             .iter()
-            .any(|call| call == "retained_request_port_outcome"),
+            .any(|call| call == "send_client_died")
+            && focused_calls("send_client_died")
+                .0
+                .iter()
+                .any(|call| call == "retained_request_port_outcome"),
         "raw NtStatus cannot distinguish checked no-enqueue refusal from transport uncertainty"
     );
     assert!(calls.0.iter().any(|call| call == "acknowledge_thread_termination_port_refusal"),
@@ -162,4 +170,47 @@ fn checked_broker_refusal_has_a_distinct_terminal_transition() {
         refused.0,
         "checked refusal must not be reported as a delivered notification"
     );
+}
+
+fn method_calls(source: &str, name: &str) -> Vec<String> {
+    struct Find<'n>(&'n str, Option<Vec<String>>);
+    impl<'a> Visit<'a> for Find<'_> {
+        fn visit_impl_item_fn(&mut self, function: &'a syn::ImplItemFn) {
+            if function.sig.ident == self.0 {
+                let mut calls = Calls::default();
+                calls.visit_block(&function.block);
+                self.1 = Some(calls.0);
+            }
+        }
+    }
+    let mut find = Find(name, None);
+    find.visit_file(&syn::parse_file(source).unwrap());
+    find.1.unwrap_or_else(|| panic!("no method {name}"))
+}
+
+/// #1054: PspExitThread tells the exception port when the thread registered no port of its own.
+#[test]
+fn a_thread_without_a_termination_port_is_announced_to_the_exception_port() {
+    let calls = notification_calls();
+    let position = |name| calls.0.iter().position(|call| call == name);
+    let announced = position("announce_to_exception_port").expect("fallback notice");
+    assert!(position("peek_thread_termination_port").unwrap() < announced);
+    let calls = focused_calls("announce_to_exception_port").0;
+    let position = |name| calls.iter().position(|call| call == name).unwrap();
+    assert!(position("take_exception_port_death_notice") < position("send_client_died"));
+}
+
+/// The notices of all threads precede the release: only process deletion gives the port back.
+#[test]
+fn handle_rundown_leaves_the_exception_port_to_process_deletion() {
+    let rundown = method_calls(HANDLER, "run_down_process_handles");
+    assert!(!rundown.iter().any(|call| call.contains("exception_port")
+        || call == "release_lpc_port_object"));
+    let deletion = method_calls(HANDLER, "try_delete_hosted_process_object_exact");
+    let released = deletion
+        .iter()
+        .position(|call| call == "release_lpc_port_object")
+        .expect("deletion returns the port");
+    let quiet = deletion.iter().position(|call| call == "has_process").unwrap();
+    assert!(quiet < released);
 }

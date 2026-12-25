@@ -6962,6 +6962,14 @@ unsafe fn component_pump_loop(
                     ch, *reply_cap, msg.badge, msg.m0, msg.m1, b"linkage-refused", 0,
                 );
             }
+            if win32k_seh_linked
+                && ch.caps.client_attach
+                && pump_client_view_write(ch, msg.m1, msg.m3)
+            {
+                outcome.accounting.record_demand();
+                pump_reply_recv_into!(ch, *reply_cap, msg, 0, 0);
+                continue;
+            }
             let native_fault = (ch.caps.kind == ReqKind::Irp
                 || win32k_seh_linked)
                 && (msg.m3 & 1 != 0
@@ -7007,8 +7015,25 @@ unsafe fn component_pump_loop(
                 outcome.accounting.faults(),
                 outcome.accounting.demand(),
             ) {
-                outcome.wall(msg);
-                break;
+                let refusal = if win32k_seh_linked && ch.caps.client_attach {
+                    pump_client_view_refusal(ch, msg.m1, msg.m3)
+                } else {
+                    None
+                };
+                if refusal != Some(Ok(())) {
+                    if refusal.and_then(Result::err).is_some_and(|fault| {
+                        seh.begin_cpu_fault(
+                            ch, *reply_cap, msg.badge, label,
+                            [msg.m0, msg.m1, msg.m2, msg.m3, msg.m4],
+                            fault,
+                        )
+                    }) {
+                        msg = pump_reply_recv_retained_cpu_fault(ch, *reply_cap);
+                        continue;
+                    }
+                    outcome.wall(msg);
+                    break;
+                }
             }
             outcome.accounting.record_demand();
             // Acknowledge the serviced fault before receiving again. The outer client's Reply
@@ -7284,10 +7309,91 @@ unsafe fn pump_service_win32k_fault(
         crate::win32k_glue::win32k_dispatch_backtrace();
         return false;
     }
+    if addr < crate::USER_ADDRESS_LIMIT && !crate::win32k_glue::is_client_page(ch.client_pi, page) {
+        trace_own_page(ch, ip, addr, fsr);
+    }
     if foreign {
         pump_service_win32k_foreign_fault(ch, page, demand, fsr)
     } else {
         pump_map_win32k_private_page(ch, page)
+    }
+}
+
+/// win32k gets a page of its own at an address its client does not have. NT has no such page: an
+/// address of the client's there is an access violation. Shown to learn which are win32k's (#1049).
+#[cold]
+fn trace_own_page(ch: &PumpChannel, ip: u64, addr: u64, fsr: u64) {
+    static COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let count = COUNT.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+    if count > 64 && !count.is_power_of_two() {
+        return;
+    }
+    crate::print_str(b"[w32-own-page] #");
+    crate::print_u64(count);
+    crate::print_str(b" pi=");
+    crate::print_u64(ch.client_pi);
+    crate::print_str(b" addr=");
+    crate::print_hex_u64(addr);
+    crate::print_str(b" rva=");
+    crate::print_hex_u64(ip.wrapping_sub(ch.code_va));
+    crate::print_str(b" error=");
+    crate::print_hex_u64(fsr);
+    crate::print_str(b"\n");
+}
+
+/// A first read maps a page of the client's view read-only, so win32k's first write faults on a
+/// present page. Ask the client's rules for write access before that is an exception.
+#[inline(never)]
+unsafe fn pump_client_view_write(ch: &PumpChannel, addr: u64, fsr: u64) -> bool {
+    let page = addr & !0xFFF;
+    fsr & 0x13 == 3
+        && crate::win32k_glue::w32_attach_mapped(page)
+        && crate::win32k_glue::client_view_access(
+            page, ch.client_pi, ch.client_generation, ch.pml4, true,
+        ) == Some(Ok(()))
+}
+
+/// What win32k's fault becomes when the client's rules refuse its access: an exception, as for
+/// the client's own access, or a wait for the driver that has to read the page. `Ok` when the
+/// access was served after all and the instruction repeats.
+#[inline(never)]
+unsafe fn pump_client_view_refusal(
+    ch: &PumpChannel,
+    addr: u64,
+    fsr: u64,
+) -> Option<Result<(), hosted_seh_pump::CpuFault>> {
+    if fsr & 0x10 != 0 {
+        return None;
+    }
+    match crate::win32k_glue::client_view_access(
+        addr & !0xFFF, ch.client_pi, ch.client_generation, ch.pml4, fsr & 2 != 0,
+    )? {
+        // MiAccessCheck decides for the calling thread, not for the process the executive is
+        // serving, and takes the guard off a guard page.
+        Err(
+            nt_address_space::STATUS_ACCESS_VIOLATION
+            | nt_address_space::copy::STATUS_GUARD_PAGE_VIOLATION,
+        ) => Some(
+            match crate::service_sec_image::provider_view_pagein::access(
+                ch.logical_caller, ch.client_pi, addr & !0xFFF, fsr & 2 != 0,
+            ) {
+                Ok(()) => Ok(()),
+                Err(nt_address_space::STATUS_ACCESS_VIOLATION) => {
+                    Err(hosted_seh_pump::CpuFault::Exception)
+                }
+                Err(status) => Err(hosted_seh_pump::CpuFault::Raised(status)),
+            },
+        ),
+        // STATUS_IN_PAGE_ERROR
+        Err(0xC000_0006) => Some(
+            match crate::service_sec_image::provider_view_pagein::fault(
+                ch.logical_caller, ch.client_pi, addr & !0xFFF, fsr & 2 != 0,
+            ) {
+                Ok(()) => Err(hosted_seh_pump::CpuFault::PageAway),
+                Err(status) => Err(hosted_seh_pump::CpuFault::PageFailed(status)),
+            },
+        ),
+        _ => None,
     }
 }
 

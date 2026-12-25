@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nt_address_space::{vm_lock_continuation::VmLockPageContinuation,
     VmResidencyRangePlan, VmResidencySource};
-use crate::routed_pagein_source::RoutedPageInSource;
+use crate::routed_pagein_source::{PageInCoordinator, RoutedPageInSource};
 use nt_user_host::vm_lock_owner::VmLockInvocationOwner;
 
 const RESOURCES: u32 = nt_address_space::STATUS_INSUFFICIENT_RESOURCES;
@@ -249,9 +249,9 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                             let Some(token) = fresh_page_token() else {
                                 work.phase = Phase::ReadyReply(RESOURCES); return;
                             };
-                            match crate::section_pagein_work::submit_for_vm_lock(handler,
-                                owner.caller().pi(), target_pi, page, plan.access,
-                                owner.reply(), token) {
+                            match crate::section_pagein_work::submit_for(handler,
+                                PageInCoordinator::VmLock { token, caller_pi: owner.caller().pi() },
+                                target_pi, page, plan.access, owner.reply()) {
                                 Ok(source) => {
                                     if !work.progress.begin_pending(owner, page, source, token) {
                                         work.phase = Phase::Indeterminate; return;
@@ -272,9 +272,9 @@ unsafe fn advance(handler: &mut ExecNtHandler, work: &mut Work) {
                     let Some(token) = fresh_page_token() else {
                         work.phase = Phase::ReadyReply(RESOURCES); return;
                     };
-                    match crate::native_image_pagein_work::submit_for_vm_lock(handler,
-                        owner.caller().pi(), target_pi, page, plan.access,
-                        owner.reply(), token) {
+                    match crate::native_image_pagein_work::submit_for(handler,
+                        PageInCoordinator::VmLock { token, caller_pi: owner.caller().pi() },
+                        target_pi, page, plan.access, owner.reply()) {
                         Ok(Some(source)) => {
                             if !work.progress.begin_pending(owner, page, source, token) {
                                 work.phase = Phase::Indeterminate; return;

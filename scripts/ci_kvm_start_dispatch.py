@@ -1,11 +1,11 @@
-"""Measure guest queue delay before a copied-back Start request, never menu visibility."""
+"""Guest log evidence of a Start request: its queue delay, and whether its menu is still opening."""
 
 import re
 
 if __package__:
-    from .ci_kvm_click_evidence import click_snapshot
+    from .ci_kvm_click_evidence import _snapshot_lines, click_snapshot
 else:
-    from ci_kvm_click_evidence import click_snapshot
+    from ci_kvm_click_evidence import _snapshot_lines, click_snapshot
 
 
 _SELECTED = ("[user-callback-mouse-route] phase=selected "
@@ -13,6 +13,8 @@ _SELECTED = ("[user-callback-mouse-route] phase=selected "
 _RETURNED = ("[user-callback-mouse-route] phase=returned "
              "dispatch/callback/pi/pid/pgen/tid/hwnd/msg/result/status=")
 _REQUEST = "[start-menu-phase] request pi/pgen/tid/tgen/badge/hwnd/dispatch/now-100ns="
+_POSITION = ("[start-menu-phase] position pi/pgen/tid/tgen/source-hwnd/positioned-hwnd/"
+             "request-dispatch/position-dispatch/request-100ns/position-100ns/elapsed-ms=")
 
 
 def _record(line, prefix, count):
@@ -21,6 +23,18 @@ def _record(line, prefix, count):
             or not all(re.fullmatch(r"0x[0-9a-fA-F]{1,16}|[0-9]{1,20}", f) for f in fields)):
         return None
     return tuple(int(f, 16 if f.startswith("0x") else 10) for f in fields)
+
+
+def start_menu_pending(log_path, click_start, observed_through):
+    """Whether Explorer took this click's Start request and has not positioned its menu yet."""
+    requested = None
+    positioned = set()
+    for _, line in _snapshot_lines(log_path, click_start, observed_through) or ():
+        if (request := _record(line, _REQUEST, 8)) is not None:
+            requested = request[6]
+        elif (position := _record(line, _POSITION, 11)) is not None:
+            positioned.add(position[6])
+    return requested is not None and requested not in positioned
 
 
 def prove_start_dispatch(log_path, click_start, click_end, observed_through, position):
