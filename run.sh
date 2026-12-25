@@ -244,7 +244,10 @@ cargo run -q -p ntdll-dll-verify -- --compare-exports \
   "$RM/.tmp/libernt/tree/Windows/system32/ntdll.dll" \
   "$ROOT/.tmp/nt-ntdll.dll"
 "$ROOT/components/ntos-executive/build.sh"
-( cd "$RM" && ./scripts/build_kernel.sh extern-rootserver qemu-debugcon )
+KERNEL_FEATURES=(extern-rootserver qemu-debugcon)
+# A boot whose runner reads the kernel's memory ring (scripts/ci_kvm_debug_ring.py) asks for it.
+if [ "${NTOS_DEBUG_RING:-0}" = 1 ]; then KERNEL_FEATURES+=(debug-ring); fi
+( cd "$RM" && ./scripts/build_kernel.sh "${KERNEL_FEATURES[@]}" )
 
 if [ "$BUILD_ONLY" = 1 ]; then
   say "Boot image staged: $BOOT_IMAGE"

@@ -269,6 +269,8 @@ mod access_check;
 mod audit_alarm;
 #[path = "exec_license_value.rs"]
 mod license_value;
+#[path = "exec_system_environment.rs"]
+mod system_environment;
 #[path = "exec_reserve_objects.rs"]
 mod reserve_objects;
 pub(crate) use thread_alerts::STATUS_ALERTED;
@@ -34117,6 +34119,14 @@ impl ExecNtHandler {
             NativeService::NtQueryIntervalProfile => unsafe { self.nt_query_interval_profile(args) },
             NativeService::NtSetIntervalProfile => unsafe { self.nt_set_interval_profile(args) },
             NativeService::NtQueryLicenseValue => unsafe { self.nt_query_license_value(args) },
+            NativeService::NtQuerySystemEnvironmentValue => unsafe {
+                self.nt_query_system_environment_value(ctx, args)
+            },
+            NativeService::NtSetSystemEnvironmentValue => unsafe {
+                self.nt_set_system_environment_value(ctx, args)
+            },
+            // An x64 process has no local descriptor table.
+            NativeService::NtSetLdtEntries => nt_status::NtStatus::NOT_IMPLEMENTED.raw() as u32,
             NativeService::NtAllocateReserveObject => unsafe {
                 self.nt_allocate_reserve_object(args)
             },

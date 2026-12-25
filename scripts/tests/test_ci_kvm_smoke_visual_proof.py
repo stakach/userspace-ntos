@@ -1528,6 +1528,17 @@ class VisualProofTests(unittest.TestCase):
                 self.assertFalse(foreign.passed)
                 self.assertIn("search query crop 3x: commandx", foreign.ocr_text)
 
+    def test_console_edge_read_as_an_underscore_keeps_the_prompt(self):
+        # KVM run 51732027543 boot 1: every crop read the console's left edge as "_", so a
+        # correct screen failed the last checkpoint.
+        transcript = ("Command Prompt\n\n(seal lal\n\n"
+                      "LiberNT [Version 0.4.17-amd64-dev 26261013-8e478a2]\n\n"
+                      "_C:\\Users\\User>ver\n\n"
+                      "Microsoft Windows [Version 10.0.26100.1]\n\nC:\\Users\\User>\n")
+        self.assertTrue(contains_ver_result(transcript))
+        self.assertFalse(contains_ver_result(transcript.replace("_C:", "a_C:")))
+        self.assertFalse(contains_ver_result(transcript.replace("_C:", "____C:")))
+
     def test_recorded_boot2_ver_ignores_separate_punctuation_spillover(self):
         # Original boot-2 step-7 PPM SHA-256 from mainline run 45256201173:
         # 5d81ceacaabece252cef893f1435a9cf28f1a3ecb39a04767caef4611abf29a2.

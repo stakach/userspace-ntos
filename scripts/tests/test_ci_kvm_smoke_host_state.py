@@ -8,7 +8,7 @@ import unittest
 from unittest.mock import patch
 
 import scripts.ci_kvm_smoke as smoke
-from scripts.ci_kvm_smoke import cpu_sample_delay, parse_proc_stat, read_host_state, stationary_boot_pair
+from scripts.ci_kvm_smoke import cpu_sample_delay, huge_page_kib, parse_proc_stat, read_host_state, stationary_boot_pair
 
 
 class BootDiskBlockstatsTests(unittest.TestCase):
@@ -185,12 +185,19 @@ class ProcStatCpuTests(unittest.TestCase):
                 return self.stat(17)
             if str(path) == "/proc/43/stat":
                 return self.stat(99)
+            if str(path) == "/proc/42/smaps_rollup":
+                return "Rss: 9 kB\nAnonHugePages:      2048 kB\nShmemPmdMapped:  1048576 kB\n"
             return "some avg10=0.00 total=0\nfull avg10=0.00 total=0\n"
         read_text.side_effect = content
         state = read_host_state(17)
         self.assertEqual(state["group_members"], 1)
         self.assertEqual(state["group_cpu_seconds"], round(325 / os.sysconf("SC_CLK_TCK"), 3))
         self.assertIn("full avg10", state["cpu_pressure"])
+        self.assertEqual(state["huge_page_kib"],
+                         {"AnonHugePages": 2048, "ShmemPmdMapped": 1048576})
+
+    def test_a_process_without_huge_pages_reports_zero(self):
+        self.assertEqual(huge_page_kib("AnonHugePages:         0 kB\n"), {"AnonHugePages": 0})
 
 
 if __name__ == "__main__":
