@@ -19,6 +19,7 @@ if __package__:
     from .ci_kvm_start_dispatch import prove_start_dispatch, start_menu_pending
     from .ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from .ci_kvm_mouse_receipt import MouseClassReceipt
+    from .ci_kvm_debug_ring import DebugRingLog, guest_memory_arguments
     from .ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
     from .ci_kvm_focus_observer import FocusObserverTracker
     from .ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
@@ -48,6 +49,7 @@ else:
     from ci_kvm_start_dispatch import prove_start_dispatch, start_menu_pending
     from ci_kvm_keyboard_receipt import KeyboardClassReceipt
     from ci_kvm_mouse_receipt import MouseClassReceipt
+    from ci_kvm_debug_ring import DebugRingLog, guest_memory_arguments
     from ci_kvm_cursor import prove_cursor_position, prove_text_cursor_position
     from ci_kvm_focus_observer import FocusObserverTracker
     from ci_kvm_interaction import (DEFAULT_SCRIPT, InteractionRunner, load_script,
@@ -90,6 +92,8 @@ STOPPED_MARKER = ROOT / "native-kvm-qemu-stopped"
 STATIONARY_MARKER = ROOT / "native-kvm-stationary.txt"
 POST_SETUP_IDLE_MARKER = ROOT / "native-kvm-post-setup-idle.txt"
 INTERACTION_LOG = ROOT / "native-kvm-interact.jsonl"
+# Guest memory as a file in RAM, for the reader of the kernel's debug ring.
+GUEST_MEMORY = Path("/dev/shm/native-kvm-guest-memory")
 PHASE_TIMING = ROOT / "native-kvm-phase-timing.jsonl"
 VERDICT = ROOT / "native-kvm-verdict.json"
 # The boot reached its bounded stop without a guest fault: a disk worth continuing.
@@ -1316,10 +1320,17 @@ def main():
     if cpu_model := os.environ.get("QEMU_CPU_MODEL"):
         command += ["-cpu", cpu_model]
     command += profile_socket_arguments(os.environ)
+    if debug_ring_requested := os.environ.get("NTOS_DEBUG_RING") == "1":
+        GUEST_MEMORY.unlink(missing_ok=True)
+        command += guest_memory_arguments(GUEST_MEMORY, os.environ["QEMU_MEMORY"])
     if args.trace_interrupts:
         command += ["-d", "int,cpu_reset", "-D", str(INTERRUPT_TRACE)]
     with LOG.open("wb") as log, QEMU_STDERR_LOG.open("wb") as host_stderr:
         process = launch_guest(command, MICRO, log, host_stderr)
+        debug_ring = None
+        if debug_ring_requested:
+            debug_ring = DebugRingLog(GUEST_MEMORY, LOG, log)
+            debug_ring.start()
         started = time.monotonic()
         deadline = started + args.seconds
         next_capture = started + 10
@@ -1681,6 +1692,9 @@ def main():
                 STOPPED_MARKER.write_text("QEMU process group stopped and reaped\n")
             finally:
                 QMP_SOCKET.unlink(missing_ok=True)
+                if debug_ring is not None:
+                    debug_ring.stop()
+                    GUEST_MEMORY.unlink(missing_ok=True)
             if args.trace_interrupts and INTERRUPT_TRACE.is_file():
                 with INTERRUPT_TRACE.open("rb") as trace:
                     trace.seek(0, os.SEEK_END)
@@ -1694,6 +1708,8 @@ def main():
         terminal_reason = QUIESCE_VERDICT_REASONS["unproven"]
     terminal_reason = terminal_reason or terminal_detector.poll()
     runner_failures = []
+    if debug_ring is not None and (ring_failure := debug_ring.failure()):
+        runner_failures.append(ring_failure)
     if terminal_reason:
         runner_failures.append(f"guest terminal {terminal_reason}")
     if b"boot: reading Simpleboot memory map" not in serial:

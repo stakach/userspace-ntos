@@ -289,6 +289,9 @@ jobs:
               flag for flag in ("constant_tsc", "nonstop_tsc", "tsc_reliable") if flag in flags
           ) or "none")
           PY
+      # The boots keep guest memory in this file system instead of anonymous memory.
+      - name: Allow huge pages for guest memory
+        run: sudo -n mount -o remount,huge=advise /dev/shm
       - name: Verify bounded QEMU runner contracts
         run: |
           python3 -m unittest discover -s scripts/tests -p 'test_ci_kvm_smoke_*.py' -v
@@ -321,6 +324,7 @@ jobs:
       - name: Build native image from verified pinned LiberNT release
         env:
           NTOS_IMAGE_PROFILE: ${{ inputs.image_profile || 'production' }}
+          NTOS_DEBUG_RING: '1'
           NTOS_GUEST_WORKER_MULTICORE: ${{ inputs.multicore && '1' || '0' }}
           NTOS_HELD_MEMORY_MIB: ${{ inputs.held_memory_mib || '0' }}
           NTOS_EXECUTOR_LOCAL_FS_PROBE: ${{ inputs.executor_local_fs_probe && '1' || '0' }}
@@ -398,6 +402,9 @@ jobs:
           QEMU_DISPLAY: none
           GRAPHICS: '1'
           QEMU_MEMORY: 3072M
+          # The kernel's debug output stays in guest memory, which QEMU keeps in a file that
+          # the harness reads. On the port every byte costs a VM exit, or about 9 us.
+          NTOS_DEBUG_RING: '1'
           QEMU_CPUS: '4'
           # QEMU leaves invariant TSC (CPUID 0x80000007 EDX[8]) out of `-cpu host` because
           # it blocks migration. Request it; QEMU drops it with a warning when KVM lacks it.
