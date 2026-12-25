@@ -21,6 +21,7 @@ mod kernel_device_interface_tests;
 mod key_open_options;
 mod property;
 mod registry;
+mod registry_boot;
 mod registry_security;
 pub mod symbolic_link;
 
@@ -37,6 +38,7 @@ pub use registry::{
     encode_multi_sz, encode_sz, Registry, RegistryKeyId, RegistryLinkWalk, RegistryTransaction,
     RegistryValue, RegistryValueType,
 };
+pub use registry_boot::{RegistryBoot, RegistryBootStep};
 pub use registry_security::{inherit_generated_key_security, validate_generated_key_security};
 
 /// The NT root-bus pseudo-devnode exposed through user-mode PnP relations.

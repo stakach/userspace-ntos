@@ -1088,8 +1088,8 @@ pub const SSN_NT_WAIT_FOR_ALERT_BY_THREAD_ID: u64 = 0x4ad;
 /// ntdll's NtQueueApcThread SSN (RTL work items queue user APCs to alertable worker threads).
 pub const SSN_NT_QUEUE_APC_THREAD: u64 = 188;
 /// NtInitializeRegistry — smss tells the Config Manager that boot registry initialization has
-/// completed (`CM_BOOT_FLAG_SMSS`), and winlogon later accepts the boot control set. The executive
-/// records that CM state and rejects invalid/repeated transitions.
+/// completed (`CM_BOOT_FLAG_SMSS`), and the service control manager later accepts the boot.
+/// The executive records that CM state and rejects invalid/repeated transitions.
 pub const SSN_NT_INITIALIZE_REGISTRY: u64 = 96;
 /// NtSetValueKey — mounted persistent-hive mutations enter the retained v1 journal before CM
 /// COMMIT and ACK; volatile overlay keys remain ephemeral. A future v2 WAL owner will make
