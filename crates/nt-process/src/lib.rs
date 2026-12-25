@@ -707,6 +707,9 @@ pub struct NtProcess {
     pub address_space_id: AddressSpaceId,
     /// Nonreused creation identity returned by PsGetProcessSequenceNumber.
     creation_sequence: u64,
+    /// Owner and slot of a handle that last kept this dead process from being deleted. It is only
+    /// where to look first: see [`ProcessManager::held_by_known_handle`].
+    holding_handle: Option<(ProcessId, usize)>,
     pub image_section: Option<SectionId>,
     /// Architecture proven by a parsed process image; absent for unadmitted image-less processes.
     architecture_proof: Option<native_wow64_state::ProcessArchitectureProof>,
@@ -1520,6 +1523,7 @@ impl ProcessManager {
                 image_file_name: image_file_name.into(),
                 address_space_id: asid,
                 creation_sequence,
+                holding_handle: None,
                 image_section,
                 architecture_proof,
                 font_disable_policy_flags: 0,
@@ -4309,12 +4313,48 @@ impl ProcessManager {
     /// Whether only Ps-owned token/port references remain before the process delete procedure can
     /// run. The debug port is detached here once its final event has been continued.
     pub fn process_object_delete_ready(&mut self, pid: ProcessId) -> bool {
-        if self.has_process_suspend_control(pid) || self.has_initial_thread_creation_pending(pid) {
+        if self.has_process_suspend_control(pid)
+            || self.has_initial_thread_creation_pending(pid)
+            || self.held_by_known_handle(pid)
+        {
             return false;
         }
         let _ = self.clear_deleted_process_debug_object_if_unreferenced(pid);
-        self.process_object_delete_blockers(pid)
-            .is_some_and(ProcessObjectDeleteBlockers::delete_ready)
+        let ready = self
+            .process_object_delete_blockers(pid)
+            .is_some_and(ProcessObjectDeleteBlockers::delete_ready);
+        if !ready {
+            let holding = self.find_handle_to_process(pid);
+            if let Some(process) = self.processes.get_mut(&pid) {
+                process.holding_handle = holding;
+            }
+        }
+        ready
+    }
+
+    /// Whether the handle that blocked the last deletion check still refers to this process. A
+    /// holder can keep a dead process for as long as it likes, and while it does, neither its
+    /// deletion nor its debug port can change, so the handle tables need no search.
+    fn held_by_known_handle(&self, pid: ProcessId) -> bool {
+        self.processes
+            .get(&pid)
+            .and_then(|process| process.holding_handle)
+            .and_then(|(owner, slot)| self.processes.get(&owner)?.handles.get(slot))
+            .and_then(HandleSlot::reference_entry)
+            .is_some_and(|entry| entry.object == HandleObject::Process(pid))
+    }
+
+    fn find_handle_to_process(&self, pid: ProcessId) -> Option<(ProcessId, usize)> {
+        self.processes.iter().find_map(|(&owner, process)| {
+            process
+                .handles
+                .iter()
+                .position(|slot| {
+                    slot.reference_entry()
+                        .is_some_and(|entry| entry.object == HandleObject::Process(pid))
+                })
+                .map(|slot| (owner, slot))
+        })
     }
 
     /// Snapshot every predicate used by [`Self::process_object_delete_ready`]. The scan is

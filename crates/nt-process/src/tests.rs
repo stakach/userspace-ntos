@@ -3989,6 +3989,34 @@ fn terminated_execution_can_retire_while_external_object_references_remain() {
     assert!(pm.process_object_delete_ready(target));
 }
 
+/// A retirement drain asks again on every pass while anyone holds a dead process open.
+#[test]
+fn a_held_process_is_checked_through_the_handle_that_holds_it() {
+    let mut pm = ProcessManager::new();
+    let owner = pm.create_process("owner.exe", None, None);
+    let target = pm.create_process("target.exe", None, None);
+    pm.create_thread(target, 0x1000, 0, false).unwrap();
+    let object = HandleObject::Process(target);
+    let first = pm.insert_handle(owner, object, PROCESS_ALL_ACCESS).unwrap();
+    let second = pm.insert_handle(owner, object, PROCESS_ALL_ACCESS).unwrap();
+    pm.terminate_process(target, 0x55).unwrap();
+
+    assert!(!pm.held_by_known_handle(target), "nothing is known before the first check");
+    assert!(!pm.process_object_delete_ready(target));
+    assert!(pm.held_by_known_handle(target));
+
+    // Another handle holds it once the known one closes, whatever the slot is used for next.
+    pm.close_handle(owner, first).unwrap();
+    assert!(!pm.held_by_known_handle(target));
+    pm.insert_handle(owner, HandleObject::Process(owner), PROCESS_ALL_ACCESS).unwrap();
+    assert!(!pm.held_by_known_handle(target));
+    assert!(!pm.process_object_delete_ready(target));
+    assert!(pm.held_by_known_handle(target));
+
+    pm.close_handle(owner, second).unwrap();
+    assert!(pm.process_object_delete_ready(target));
+}
+
 #[test]
 fn bound_unpublished_process_handle_is_a_delete_reference() {
     let mut pm = ProcessManager::new();
