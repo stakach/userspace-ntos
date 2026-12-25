@@ -76,6 +76,8 @@ fi
 # An accepted MUP query requires completed provider registration and a non-null security
 # context. The final probe counters certify the complete query, not just an intermediate trace.
 if ! grep -Fq '[mup-provider-gate] kernel-only native service loop' "$RUN_LOG" \
+   || ! grep -Fq '[mup-driver-entry-open] create status=0x00000000 iosb=0x00000000 handle=1' "$RUN_LOG" \
+   || ! grep -Fq '[mup-driver-entry-open] close status=0x00000000' "$RUN_LOG" \
    || ! grep -Fq 'PASS exec_mounted_volume_external_file_dispatch_font_read' "$RUN_LOG" \
    || ! grep -Fq 'PASS exec_mounted_volume_directory_create_query_close' "$RUN_LOG" \
    || ! grep -Fq 'PASS exec_mounted_volume_external_overlay_create_write_read_close' "$RUN_LOG" \
