@@ -151,6 +151,14 @@ impl<const SLOTS: usize> ReadOnlyFileOpenTable<SLOTS> {
         usage
     }
 
+    /// Every open file that is not a directory.
+    pub fn open_files(&self) -> impl Iterator<Item = &ReadOnlyFileOpen> {
+        self.slots
+            .iter()
+            .filter(|slot| slot.occupied && !slot.open.metadata.is_directory)
+            .map(|slot| &slot.open)
+    }
+
     pub fn create(
         &mut self,
         first_cluster: u32,
@@ -453,6 +461,22 @@ mod tests {
             crate::FileMetadata::default(),
             crate::FatShortName::EMPTY,
         )
+    }
+
+    #[test]
+    fn a_file_an_image_still_holds_is_open_after_its_handle_closes() {
+        let mut table = ReadOnlyFileOpenTable::<2>::new();
+        let file = pressure_open(&mut table).unwrap();
+        let directory = crate::FileMetadata { is_directory: true, ..Default::default() };
+        table
+            .create(7, 0, b"dir", 0, crate::FILE_SHARE_READ, 0, directory, crate::FatShortName::EMPTY)
+            .unwrap();
+        table.retain_io(file).unwrap();
+        table.release(file).unwrap();
+        let open: std::vec::Vec<_> = table.open_files().map(|open| open.first_cluster).collect();
+        assert_eq!(open, [41]);
+        table.release_io(file).unwrap();
+        assert_eq!(table.open_files().count(), 0);
     }
 
     #[test]

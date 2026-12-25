@@ -225,7 +225,7 @@ pub(crate) fn begin_native_start_after_preload(
         trace_native_start_once(8, b"preload-stale");
         return Err(nt_status::NtStatus::INVALID_DEVICE_REQUEST);
     }
-    let owner = authority().ok_or_else(|| {
+    let mut owner = authority().ok_or_else(|| {
         trace_native_start_once(16384, b"authority-absent");
         nt_status::NtStatus::DEVICE_NOT_READY
     })?;
@@ -264,6 +264,10 @@ pub(crate) fn begin_native_start_after_preload(
                 trace_native_start_once(65536, b"waiting-relation");
                 return Ok(NativeStartAdmission::WaitingForRelation);
             }
+            // These reads enter the ledger as boot I/O, so take the owner again after them.
+            crate::fs_loader::retain_open_boot_files()
+                .map_err(|status| nt_status::NtStatus(status as i32))?;
+            owner = authority().ok_or(nt_status::NtStatus::DEVICE_NOT_READY)?;
             owner
                 .ledger
                 .begin_drain(owner.controller, owner.io_space_cap)
