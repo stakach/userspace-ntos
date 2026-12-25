@@ -94,6 +94,8 @@ struct Arena {
 
 static mut ARENA: Option<Arena> = None;
 static BORROWED: AtomicBool = AtomicBool::new(false);
+/// The table may differ from what the census last reported.
+static CENSUS_DUE: AtomicBool = AtomicBool::new(false);
 
 struct Borrow;
 impl Borrow {
@@ -102,6 +104,13 @@ impl Borrow {
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .map(|_| Self)
             .map_err(|_| RESOURCES)
+    }
+
+    /// Every mutable use of the table takes this one, so the census need not look for changes.
+    fn for_change() -> Result<Self, u32> {
+        let borrow = Self::acquire()?;
+        CENSUS_DUE.store(true, Ordering::Relaxed);
+        Ok(borrow)
     }
 }
 impl Drop for Borrow {
@@ -113,7 +122,7 @@ impl Drop for Borrow {
 /// Called once from root bootstrap after designation, before any provider can execute. Branch
 /// 129 is exclusively reserved here; metadata publication does not allocate any paging objects.
 pub(super) unsafe fn initialize(system: InitialSystemIdentity) -> Result<(), u32> {
-    let _borrow = Borrow::acquire()?;
+    let _borrow = Borrow::for_change()?;
     let slot = &mut *core::ptr::addr_of_mut!(ARENA);
     if slot.is_some() {
         return Err(INVALID);
@@ -164,9 +173,13 @@ pub(super) fn contains_address(address: u64) -> bool {
 /// Report retained ownership, not inferred boot success. A cleanup candidate remains counted
 /// until its exact owner has acknowledged release; unchanged checkpoints produce no output.
 pub(super) fn print_census_changes() {
+    if !CENSUS_DUE.load(Ordering::Relaxed) {
+        return;
+    }
     let Ok(_borrow) = Borrow::acquire() else {
         return;
     };
+    CENSUS_DUE.store(false, Ordering::Relaxed);
     let Some(arena) = (unsafe { &mut *core::ptr::addr_of_mut!(ARENA) }).as_mut() else {
         return;
     };
@@ -209,7 +222,7 @@ pub(super) fn print_census_changes() {
 /// `target` must identify the root-assigned provider VSpace, before any execution can touch the
 /// reserved branch. The retained copy remains in this arena through all failed constructions.
 pub(super) unsafe fn register_provider(target: ProviderRoot) -> Result<(), u32> {
-    let _borrow = Borrow::acquire()?;
+    let _borrow = Borrow::for_change()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -328,7 +341,7 @@ pub(super) fn set_thread_device_to_verify(
     ethread: u64,
     registration: Option<HostedDevicePointerRegistration>,
 ) -> Result<(), u32> {
-    let _borrow = Borrow::acquire()?;
+    let _borrow = Borrow::for_change()?;
     let arena = unsafe { &mut *core::ptr::addr_of_mut!(ARENA) }.as_mut().ok_or(INVALID)?;
     arena.validate(pm)?;
     let tid = pm.tid_for_kernel_thread_object(ethread).ok_or(INVALID)?;
@@ -366,7 +379,7 @@ pub(super) fn project_thread_suspend_count(
     pm: &ProcessManager,
     lifetime: ThreadLifetime,
 ) -> Result<(), u32> {
-    let _borrow = Borrow::acquire()?;
+    let _borrow = Borrow::for_change()?;
     let arena = unsafe { &mut *core::ptr::addr_of_mut!(ARENA) }.as_mut().ok_or(INVALID)?;
     arena.validate(pm)?;
     let tid = lifetime.thread_id();
@@ -436,7 +449,7 @@ pub(super) fn clear_device_to_verify_for_registration(
     pm: &ProcessManager,
     registration: HostedDevicePointerRegistration,
 ) -> Result<(), u32> {
-    let _borrow = Borrow::acquire()?;
+    let _borrow = Borrow::for_change()?;
     let arena = unsafe { &mut *core::ptr::addr_of_mut!(ARENA) }.as_mut().ok_or(INVALID)?;
     arena.validate(pm)?;
     while let Some(identity) = arena.verify_devices.next_for_retirement(registration) {
@@ -476,7 +489,7 @@ pub(super) unsafe fn grant_published_body(
     target: ProviderRoot,
     scratch_base: u64,
 ) -> Result<(), u32> {
-    let borrow = Borrow::acquire()?;
+    let borrow = Borrow::for_change()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -528,7 +541,7 @@ pub(super) unsafe fn grant_referenced_body(
     target: ProviderRoot,
     scratch_base: u64,
 ) -> Result<(), u32> {
-    let borrow = Borrow::acquire()?;
+    let borrow = Borrow::for_change()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -607,7 +620,7 @@ pub(super) unsafe fn grant_referenced_body(
 /// target. Closing leaf admission is sticky; failures retain every remaining leaf/table/root.
 pub(super) unsafe fn retire_provider(target: ProviderRoot, scratch_base: u64) -> Result<(), u32> {
     if crate::provider_ps_wait::has_target(target) { return Err(RESOURCES); }
-    let borrow = Borrow::acquire()?;
+    let borrow = Borrow::for_change()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -737,7 +750,7 @@ pub(super) unsafe fn prepare_process(
     pid: ProcessId,
     scratch_base: u64,
 ) -> Result<u64, u32> {
-    let borrow = Borrow::acquire()?;
+    let borrow = Borrow::for_change()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -771,7 +784,7 @@ pub(super) unsafe fn prepare_thread(
     lifetime: ThreadLifetime,
     scratch_base: u64,
 ) -> Result<u64, u32> {
-    let borrow = Borrow::acquire()?;
+    let borrow = Borrow::for_change()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -827,7 +840,7 @@ pub(super) unsafe fn abort_unpublished(
     body: u64,
     scratch_base: u64,
 ) -> Result<(), u32> {
-    let borrow = Borrow::acquire()?;
+    let borrow = Borrow::for_change()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -906,7 +919,7 @@ pub(super) unsafe fn publish_prepared_pair(
     pm: &mut ProcessManager,
     lifetime: ThreadLifetime,
 ) -> Result<(u64, u64), u32> {
-    let _borrow = Borrow::acquire()?;
+    let _borrow = Borrow::for_change()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -940,7 +953,7 @@ pub(super) unsafe fn publish_system_worker(
     pm: &mut ProcessManager,
     lifetime: ThreadLifetime,
 ) -> Result<(), u32> {
-    let _borrow = Borrow::acquire()?;
+    let _borrow = Borrow::for_change()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA)).as_mut().ok_or(INVALID)?;
     arena.validate(pm)?;
     if lifetime.process_id() != arena.root.system.process_id()
@@ -978,7 +991,7 @@ pub(super) unsafe fn retire_withdrawn(
     ticket: &ProcessObjectRetirement,
     scratch_base: u64,
 ) -> Result<ProcessBackingRetirement, u32> {
-    let borrow = Borrow::acquire()?;
+    let borrow = Borrow::for_change()?;
     let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
         .as_mut()
         .ok_or(INVALID)?;
@@ -1082,7 +1095,7 @@ pub(super) unsafe fn release_retired_addresses(
     receipt: ProcessBackingRetirement,
 ) -> Result<(), (u32, ProcessBackingRetirement)> {
     let result = (|| {
-        let _borrow = Borrow::acquire()?;
+        let _borrow = Borrow::for_change()?;
         let arena = (&mut *core::ptr::addr_of_mut!(ARENA))
             .as_mut()
             .ok_or(INVALID)?;

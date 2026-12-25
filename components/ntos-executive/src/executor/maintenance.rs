@@ -1594,9 +1594,9 @@ pub(super) unsafe fn maintain(
         // resumed waiter records a boot milestone if it publishes a new image/page or crosses a
         // shell frontier; counting the wake itself can keep boot alive forever on timeout churn.
         if ingress.is_none() && crate::WATCHDOG_TRIPPED.load(Ordering::Relaxed) != 0 {
-            if watchdog_defer_if_hosted_work_can_run(b"overdue-timer") {
-                lp.parks.wait_parked = wait_parked_owner_mask(&nt_handler);
-            } else if crate::watchdog_confirm_trip() {
+            if !watchdog_defer_if_hosted_work_can_run(b"overdue-timer")
+                && crate::watchdog_confirm_trip()
+            {
                 print_str(b"[deadman] confirmed -> QUIESCE; run the gate\n");
                 lp.exit.stop = lp.msg.m1;
                 lp.exit.record(b"overdue-watchdog");
@@ -1644,10 +1644,10 @@ pub(super) unsafe fn maintain(
             && verdict == nt_hosted_runtime::MilestoneVerdict::Silent
         {
             let deferral =
-                progress_stall_deferral_snapshot(&nt_handler, lp.parks.crash_parked, lp.parks.wait_parked);
+                progress_stall_deferral_snapshot(&nt_handler, lp.parks.crash_parked);
             if deferral.is_some() && lp.diag.stall_deferrals.grant(ep, deferral.unwrap()) {
                 let snapshot = deferral.unwrap();
-                trace_progress_stall_deferral(snapshot, &nt_handler, lp.parks.crash_parked, lp.parks.wait_parked);
+                trace_progress_stall_deferral(snapshot, &nt_handler, lp.parks.crash_parked);
                 lp.diag.milestones.extend(now);
             } else if nt_handler.grant_installer_inf_progress(ep, now, BOOT_MILESTONE_STALL_BUDGET_100NS) {
                 print_str(b"[quiesce] deferring installer INF traversal grant=");
@@ -1684,9 +1684,9 @@ pub(super) unsafe fn maintain(
         }
     }
     if ingress.is_none() && crate::WATCHDOG_TRIPPED.load(Ordering::Relaxed) != 0 {
-        if watchdog_defer_if_hosted_work_can_run(b"service-loop-top") {
-            lp.parks.wait_parked = wait_parked_owner_mask(&nt_handler);
-        } else if crate::watchdog_confirm_trip() {
+        if !watchdog_defer_if_hosted_work_can_run(b"service-loop-top")
+            && crate::watchdog_confirm_trip()
+        {
             dump_lsa_readiness_quiesce(
                 &nt_handler,
                 &*hosted_loaded_images,
@@ -1771,9 +1771,9 @@ pub(super) unsafe fn maintain(
         // deferred and require another two fully silent periods before they can be considered
         // again.
         if crate::WATCHDOG_TRIPPED.load(Ordering::Relaxed) != 0 {
-            if watchdog_defer_if_hosted_work_can_run(b"timer-badge") {
-                lp.parks.wait_parked = wait_parked_owner_mask(&nt_handler);
-            } else if crate::watchdog_confirm_trip() {
+            if !watchdog_defer_if_hosted_work_can_run(b"timer-badge")
+                && crate::watchdog_confirm_trip()
+            {
                 print_str(b"[deadman] confirmed -> QUIESCE; run the gate\n");
                 lp.exit.stop = lp.msg.m1;
                 lp.exit.record(b"timer-watchdog");

@@ -253,11 +253,10 @@ pub(super) unsafe fn cpu_exception(
         procs[pi].ntfaults = lp.exit.ntfaults;
         WINLOGON_POST_LOGON_MILESTONE_PARK.store(fip, Ordering::Relaxed);
         WINLOGON_POST_LOGON_MILESTONE_CR2.store(fip, Ordering::Relaxed);
-        if (live_top_badges(&nt_handler) & !(lp.parks.crash_parked | lp.parks.wait_parked)) == 0
+        if !hosted_process_can_progress(&nt_handler, lp.parks.crash_parked)
             && !pre_user_shell_frontier_pending(
                 &nt_handler,
                 lp.parks.crash_parked,
-                lp.parks.wait_parked,
                 b"winlogon-post-logon-fault",
             )
             && !defer_quiesce_for_root_continuations(b"winlogon-post-logon-fault")

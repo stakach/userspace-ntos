@@ -979,8 +979,7 @@ pub(super) unsafe fn syscall_nt_route(
                 if !apc_interrupted {
                     trace_smss_file_busy_wait(waiter);
                     trace_indefinite_wait_park(
-                        &nt_handler, lp.msg.badge, live_top_badges(&nt_handler),
-                        lp.parks.crash_parked, lp.parks.wait_parked,
+                        &nt_handler, lp.msg.badge, lp.parks.crash_parked,
                     );
                     mark_wait_parked(
                         &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,

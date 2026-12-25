@@ -115,17 +115,15 @@ pub(super) unsafe fn syscall_tail(
             procs[pi].ntfaults = lp.exit.ntfaults;
             WINLOGON_POST_LOGON_MILESTONE_PARK.store(lp.msg.m0, Ordering::Relaxed);
             WINLOGON_POST_LOGON_MILESTONE_CR2.store(lp.msg.m0, Ordering::Relaxed);
-            if (live_top_badges(&nt_handler) & !(lp.parks.crash_parked | lp.parks.wait_parked)) == 0
+            if !hosted_process_can_progress(&nt_handler, lp.parks.crash_parked)
                 && !pre_user_shell_frontier_pending(
                     &nt_handler,
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                     b"winlogon-post-logon-callback",
                 )
                 && !interactive_shell_chrome_frontier_pending(
                     &nt_handler,
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                 )
                 && !defer_quiesce_for_root_continuations(b"winlogon-post-logon-callback")
             {
@@ -328,11 +326,10 @@ pub(super) unsafe fn syscall_tail(
             print_str(b" ssn=0x");
             print_hex_u64(lp.msg.m0);
             print_str(b" -> DROP reply and park client\n");
-            if (live_top_badges(&nt_handler) & !(lp.parks.crash_parked | lp.parks.wait_parked)) == 0
+            if !hosted_process_can_progress(&nt_handler, lp.parks.crash_parked)
                 && !pre_user_shell_frontier_pending(
                     &nt_handler,
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                     b"bad-callback-resume",
                 )
                 && !defer_quiesce_for_root_continuations(b"bad-callback-resume")
@@ -392,15 +389,11 @@ pub(super) unsafe fn syscall_tail(
                 trace_indefinite_wait_park(
                     &nt_handler,
                     lp.msg.badge,
-                    live_top_badges(&nt_handler),
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                 );
                 mark_wait_parked(
                     &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
                 )?;
-            } else {
-                lp.parks.wait_parked = wait_parked_owner_mask(&nt_handler);
             }
             let _ = finalize_service_loop_state(&mut nt_handler);
             let received = receive(
@@ -434,9 +427,7 @@ pub(super) unsafe fn syscall_tail(
             trace_indefinite_wait_park(
                 &nt_handler,
                 lp.msg.badge,
-                live_top_badges(&nt_handler),
                 lp.parks.crash_parked,
-                lp.parks.wait_parked,
             );
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -479,9 +470,7 @@ pub(super) unsafe fn syscall_tail(
             trace_indefinite_wait_park(
                 &nt_handler,
                 lp.msg.badge,
-                live_top_badges(&nt_handler),
                 lp.parks.crash_parked,
-                lp.parks.wait_parked,
             );
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -526,9 +515,7 @@ pub(super) unsafe fn syscall_tail(
                 trace_indefinite_wait_park(
                     &nt_handler,
                     lp.msg.badge,
-                    live_top_badges(&nt_handler),
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                 );
                 mark_wait_parked(
                     &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -652,9 +639,7 @@ pub(super) unsafe fn syscall_tail(
                 trace_indefinite_wait_park(
                     &nt_handler,
                     lp.msg.badge,
-                    live_top_badges(&nt_handler),
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                 );
                 mark_wait_parked(
                     &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -705,9 +690,7 @@ pub(super) unsafe fn syscall_tail(
                 trace_indefinite_wait_park(
                     &nt_handler,
                     lp.msg.badge,
-                    live_top_badges(&nt_handler),
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                 );
                 mark_wait_parked(
                     &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -769,9 +752,7 @@ pub(super) unsafe fn syscall_tail(
                 trace_indefinite_wait_park(
                     &nt_handler,
                     lp.msg.badge,
-                    live_top_badges(&nt_handler),
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                 );
                 mark_wait_parked(
                     &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -832,9 +813,7 @@ pub(super) unsafe fn syscall_tail(
                 trace_indefinite_wait_park(
                     &nt_handler,
                     lp.msg.badge,
-                    live_top_badges(&nt_handler),
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                 );
                 mark_wait_parked(
                     &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -921,9 +900,7 @@ pub(super) unsafe fn syscall_tail(
         trace_indefinite_wait_park(
             &nt_handler,
             lp.msg.badge,
-            live_top_badges(&nt_handler),
             lp.parks.crash_parked,
-            lp.parks.wait_parked,
         );
         mark_wait_parked(
             &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -959,9 +936,7 @@ pub(super) unsafe fn syscall_tail(
         trace_indefinite_wait_park(
             &nt_handler,
             lp.msg.badge,
-            live_top_badges(&nt_handler),
             lp.parks.crash_parked,
-            lp.parks.wait_parked,
         );
         mark_wait_parked(
             &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -1082,9 +1057,7 @@ pub(super) unsafe fn syscall_tail(
             trace_indefinite_wait_park(
                 &nt_handler,
                 lp.msg.badge,
-                live_top_badges(&nt_handler),
                 lp.parks.crash_parked,
-                lp.parks.wait_parked,
             );
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -1124,9 +1097,7 @@ pub(super) unsafe fn syscall_tail(
             trace_indefinite_wait_park(
                 &nt_handler,
                 lp.msg.badge,
-                live_top_badges(&nt_handler),
                 lp.parks.crash_parked,
-                lp.parks.wait_parked,
             );
             mark_wait_parked(
                 &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
@@ -1157,9 +1128,7 @@ pub(super) unsafe fn syscall_tail(
         trace_indefinite_wait_park(
             &nt_handler,
             lp.msg.badge,
-            live_top_badges(&nt_handler),
             lp.parks.crash_parked,
-            lp.parks.wait_parked,
         );
         mark_wait_parked(
             &mut lp.parks, nt_handler, &mut lp.exit, lp.msg.badge, pi, resume_ip,
