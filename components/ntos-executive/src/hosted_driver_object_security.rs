@@ -75,7 +75,7 @@ unsafe fn ask(subject_context: u64, request: &DriverSecurityRequest<'_>) -> Resu
     let output = core::slice::from_raw_parts_mut(page as *mut u8, FSD_ARG_BYTES as usize);
     let length = request.encode(output).ok_or(STATUS_INVALID_PARAMETER)?;
     let (words, status, granted, data_length, reserved) =
-        call_on4((LABEL << 12) | 2, subject_context, length as u64, 0, 0);
+        call_on4_raw((LABEL << 12) | 2, subject_context, length as u64, 0, 0);
     if words != 4 || reserved != 0 || data_length > FSD_ARG_BYTES {
         crate::provider_bugcheck::report(0xc4, [LABEL, words, status, data_length]);
     }

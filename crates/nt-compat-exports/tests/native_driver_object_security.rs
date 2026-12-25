@@ -46,3 +46,12 @@ fn a_create_passes_the_descriptor_its_caller_named() {
     assert!(capture.contains("oa[32..40]"));
     assert!(LAUNCH.contains("access_state.security_descriptor = nt_kernel_abi::GuestAddr(creator_security)"));
 }
+
+#[test]
+fn a_reply_is_checked_by_its_message_length() {
+    // `call_on4` shifts the length away and returns the label, which is zero in every reply.
+    let ask = &SECURITY[SECURITY.find("unsafe fn ask(").unwrap()..];
+    let ask = &ask[..ask.find("\n}\n").unwrap()];
+    assert!(ask.contains("call_on4_raw((LABEL << 12) | 2,"));
+    assert!(ask.contains("words != 4"));
+}
