@@ -80,8 +80,11 @@ pub struct ResumeWake {
     minimum_delay: u64,
     maximum_delay: u64,
     retry_delay: u64,
-    /// Productive passes that continued at once since the last yield.
+    /// Productive passes since the last yield.
     burst: u8,
+    /// The yield a full burst owes: no pass is due before this time.
+    not_before: u64,
+    passes: u64,
 }
 
 impl ResumeWake {
@@ -98,6 +101,8 @@ impl ResumeWake {
             maximum_delay,
             retry_delay: minimum_delay,
             burst: 0,
+            not_before: 0,
+            passes: 0,
         })
     }
 
@@ -107,7 +112,11 @@ impl ResumeWake {
     /// During a pass only its exact finish may clear demand, using a fresh post-effect scan.
     pub fn reconcile(&mut self, has_work: bool, now: u64) {
         match (self.state, has_work) {
-            (State::Idle, true) => self.state = State::Pending { deadline: now },
+            (State::Idle, true) => {
+                self.state = State::Pending {
+                    deadline: now.max(self.not_before),
+                }
+            }
             (State::Pending { .. }, false) => {
                 self.state = State::Idle;
                 self.retry_delay = self.minimum_delay;
@@ -129,6 +138,26 @@ impl ResumeWake {
         match self.state {
             State::Pending { deadline } => Some(deadline),
             State::Idle | State::Running { .. } => None,
+        }
+    }
+
+    /// Whether a pass may begin now.
+    pub fn is_due(&self, now: u64) -> bool {
+        self.next_deadline().is_some_and(|deadline| deadline <= now)
+    }
+
+    /// How many passes have begun.
+    pub fn passes(&self) -> u64 {
+        self.passes
+    }
+
+    /// The due work was offered a pass and nothing claimed it: wait as for a refused pass.
+    pub fn back_off_unclaimed(&mut self, now: u64) {
+        if self.is_due(now) {
+            self.state = State::Pending {
+                deadline: now.saturating_add(self.retry_delay),
+            };
+            self.retry_delay = self.retry_delay.saturating_mul(2).min(self.maximum_delay);
         }
     }
 
@@ -160,12 +189,14 @@ impl ResumeWake {
             })
             .map_err(|_| ResumeWakeError::IdentityExhausted)?;
         self.state = State::Running { identity };
+        self.passes = self.passes.wrapping_add(1);
         Ok(Some(ResumeWakePass { identity }))
     }
 
     /// Complete a bounded pass after all terminal/repark effects, with a fresh canonical scan.
     /// The next step after a productive pass is due at once, except that every full burst yields
-    /// for the minimum interval; refused/no-progress passes back off to the configured cap. Incoming scans cannot continually restart or shorten that backoff.
+    /// for the minimum interval, even if its work finished and new work follows. Refused passes
+    /// back off to the configured cap; incoming scans cannot restart or shorten that backoff.
     /// Errors preserve both the active pass and its ticket, including deadline overflow.
     pub fn finish_pass(
         &mut self,
@@ -182,7 +213,12 @@ impl ResumeWake {
         {
             return Err(ResumeWakeError::WrongPass);
         }
-        let continues = has_work && made_progress && self.burst < PRODUCTIVE_BURST;
+        let continues = made_progress && self.burst < PRODUCTIVE_BURST;
+        let not_before = if made_progress && !continues {
+            now.saturating_add(self.minimum_delay)
+        } else {
+            self.not_before
+        };
         let (state, retry_delay) = if has_work {
             let delay = match (made_progress, continues) {
                 (true, true) => 0,
@@ -202,6 +238,7 @@ impl ResumeWake {
             (State::Idle, self.minimum_delay)
         };
         self.burst = if continues { self.burst + 1 } else { 0 };
+        self.not_before = not_before;
         self.state = state;
         self.retry_delay = retry_delay;
         pass.identity = 0;

@@ -91,7 +91,7 @@ fn the_turn_release_redrives_the_deferred_start_before_an_idle_receive() {
     assert!(at(after, "pump_hosted_io_and_redrive_driver_starts(") < at(after, "}"),
         "the wake redrives the pending batches");
     let consumed_receive = at(MAINTENANCE,
-        "if root_event_consumed {\n        // The parked ACK-only timer");
+        "        // The parked ACK-only timer");
     assert!(wake < consumed_receive,
         "a turn ended by a consumed event receives next; the deferred START must run first");
     let selected_child = at(MAINTENANCE,

@@ -151,23 +151,60 @@ fn endless_progress_still_yields_after_a_bounded_burst() {
 }
 
 #[test]
-fn a_refused_pass_or_finished_work_starts_a_new_burst() {
-    for refused in [false, true] {
-        let mut wake = ResumeWake::new(10, 40).unwrap();
-        wake.reconcile(true, 100);
-        for _ in 0..PRODUCTIVE_BURST {
-            pass_at_deadline(&mut wake, true, true);
-        }
-        if refused {
-            assert_eq!(pass_at_deadline(&mut wake, true, false), Some(110));
-        } else {
-            assert_eq!(pass_at_deadline(&mut wake, false, true), None);
-            wake.reconcile(true, 110);
-        }
-        for _ in 0..PRODUCTIVE_BURST {
-            assert_eq!(pass_at_deadline(&mut wake, true, true), Some(110));
-        }
+fn a_refused_pass_starts_a_new_burst() {
+    let mut wake = ResumeWake::new(10, 40).unwrap();
+    wake.reconcile(true, 100);
+    for _ in 0..PRODUCTIVE_BURST {
+        pass_at_deadline(&mut wake, true, true);
     }
+    assert_eq!(pass_at_deadline(&mut wake, true, false), Some(110));
+    for _ in 0..PRODUCTIVE_BURST {
+        assert_eq!(pass_at_deadline(&mut wake, true, true), Some(110));
+    }
+}
+
+/// Work that finishes and returns at once is still endless progress: it may not avoid the yield.
+#[test]
+fn work_that_finishes_and_returns_cannot_extend_the_burst() {
+    let mut wake = ResumeWake::new(10, 40).unwrap();
+    for _ in 0..PRODUCTIVE_BURST {
+        wake.reconcile(true, 100);
+        assert_eq!(pass_at_deadline(&mut wake, false, true), None);
+    }
+    wake.reconcile(true, 100);
+    assert_eq!(pass_at_deadline(&mut wake, false, true), None);
+    wake.reconcile(true, 101);
+    assert_eq!(wake.next_deadline(), Some(110));
+    // Once that interval has passed, new work is due at once again.
+    assert_eq!(pass_at_deadline(&mut wake, false, true), None);
+    wake.reconcile(true, 500);
+    assert_eq!(wake.next_deadline(), Some(500));
+}
+
+#[test]
+fn a_due_wake_that_no_pass_claims_backs_off() {
+    let mut wake = ResumeWake::new(10, 40).unwrap();
+    assert!(!wake.is_due(u64::MAX));
+    wake.reconcile(true, 100);
+    assert!(!wake.is_due(99));
+    assert!(wake.is_due(100));
+    let mut now = 100;
+    for delay in [10, 20, 40, 40] {
+        wake.back_off_unclaimed(now);
+        assert!(!wake.is_due(now));
+        now += delay;
+        assert_eq!(wake.next_deadline(), Some(now));
+    }
+    // A wake that is not due yet, or that a pass owns, is left alone.
+    wake.back_off_unclaimed(now - 1);
+    assert_eq!(wake.next_deadline(), Some(now));
+    let before = wake.passes();
+    let mut pass = wake.begin_pass(now).unwrap().unwrap();
+    assert_eq!(wake.passes(), before + 1);
+    assert!(!wake.is_due(u64::MAX));
+    wake.back_off_unclaimed(now);
+    wake.finish_pass(&mut pass, now, true, true).unwrap();
+    assert!(wake.is_due(now));
 }
 
 #[test]

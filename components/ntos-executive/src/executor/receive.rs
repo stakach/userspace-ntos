@@ -535,7 +535,11 @@ unsafe fn prepare_receive(
             Err(()) => return fail(exit, b"queued-zw-wait-receive-scope"),
         }
     }
-    ControlFlow::Continue((parked_receive_blocks(ingress, nt_handler), scope))
+    // With nothing held, a due component pass runs in the no-message turn after an empty poll.
+    let blocks = parked_receive_blocks(ingress, nt_handler)
+        && !(scope == ReceiveScope::OrdinaryExecutor
+            && crate::component_resume::pass_due_now(core::ptr::from_mut(nt_handler)));
+    ControlFlow::Continue((blocks, scope))
 }
 
 /// The root's one decision whether its receive may block. A parked turn's receive never

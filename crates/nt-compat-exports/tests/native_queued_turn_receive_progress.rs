@@ -156,6 +156,7 @@ static LOCAL: Local = Local { reply_main_slot:AtomicU64::new(0) };
 fn local()->&'static Local { &LOCAL }
 mod component_resume {
     pub fn run_outer(_: *mut super::ExecNtHandler) { super::effect("outer"); }
+    pub fn pass_due_now(_: *mut super::ExecNtHandler) -> bool { false }
 }
 mod executive_ingress {
     use super::*;

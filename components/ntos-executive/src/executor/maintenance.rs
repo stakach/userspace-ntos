@@ -147,6 +147,27 @@ unsafe fn settle_file_entry_receive_owner(
     Ok(settlement)
 }
 
+/// Run the component pass an empty poll was made for (#1091), and publish what it changed as
+/// a timer turn does after its own pass.
+unsafe fn run_due_component_pass(
+    nt_handler: &mut ExecNtHandler,
+    exit: &mut LoopExit,
+) -> ControlFlow<Turn> {
+    if !component_resume::run_due_pass(core::ptr::from_mut(nt_handler)) {
+        return ControlFlow::Continue(());
+    }
+    let status = finalize_service_loop_state(nt_handler);
+    if status == nt_fs::STATUS_SUCCESS {
+        return ControlFlow::Continue(());
+    }
+    print_str(b"[service-loop] resume pass checkpoint failure=0x");
+    print_hex(status);
+    print_str(b"\n");
+    exit.stop = status as u64;
+    exit.record(b"resume-pass-checkpoint");
+    ControlFlow::Break(Turn::Exit)
+}
+
 /// `rescan` is a no-message selection pass for a parked turn whose poll found nothing (#382):
 /// `lp.msg` still holds the previous turn's event, which is treated as consumed throughout.
 #[inline(never)]
@@ -1263,6 +1284,7 @@ pub(super) unsafe fn maintain(
         );
     }
     if root_event_consumed {
+        if rescan { run_due_component_pass(nt_handler, &mut lp.exit)?; }
         // The parked ACK-only timer deliberately retained unrelated due owners. The
         // AddDevice bank has now settled, so restore their ordinary shared one-shot before
         // waiting for the next real ingress. A failed arm cannot be treated as an idle wait.

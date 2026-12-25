@@ -1026,6 +1026,28 @@ unsafe fn drive_gui_copyout(
     }
 }
 
+/// Whether a resume pass can begin now. Its deadline has passed, so a timer shot would only
+/// add the hardware's shortest wait (#1091).
+pub(super) unsafe fn pass_due_now(handler: *mut ExecNtHandler) -> bool {
+    (&*core::ptr::addr_of!(WAKE)).is_due(monotonic_time_100ns())
+        && !outer_entry_gated(handler)
+        && (!component_execution_is_busy()
+            || kernel_provider_activation::has_stopped_wait_work(&(*handler).pm))
+}
+
+/// Run the pass that made the root's receive poll, in the no-message turn after it. True when
+/// one was offered. A pass that nothing claims backs off, so the next receive may block.
+pub(super) unsafe fn run_due_pass(handler: *mut ExecNtHandler) -> bool {
+    if !pass_due_now(handler) { return false; }
+    let before = (&*core::ptr::addr_of!(WAKE)).passes();
+    run_outer(handler);
+    let wake = &mut *core::ptr::addr_of_mut!(WAKE);
+    if wake.passes() == before {
+        wake.back_off_unclaimed(monotonic_time_100ns());
+    }
+    true
+}
+
 /// The service-loop owner passes an address, never a borrowed helper parameter. All handler,
 /// process, lane and activation borrows below are local to memory operations or terminal delivery;
 /// none survives the selected driver pump. Received message registers survive the entire pass.
