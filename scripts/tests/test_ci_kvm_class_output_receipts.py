@@ -145,7 +145,7 @@ class ClassOutputReceiptTests(unittest.TestCase):
 
 class ProbeStepTests(unittest.TestCase):
     def test_the_console_step_outlasts_the_probes_loop(self):
-        """The next step types into the console, and the last one ends the boot."""
+        """This is the last step, and the end of its wait ends the boot."""
         root = Path(__file__).resolve().parents[2]
         source = (root / "tests/native/class_output_probe/class_output_probe.c").read_text()
         limit = int(re.search(r"LIMIT_100NS \(INT64_C\((\d+)\) \* 10000000\)", source)[1])
