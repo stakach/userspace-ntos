@@ -78,7 +78,7 @@ mod nt_address_space {
 }
 mod service_sec_image {
     use crate::*;
-    pub unsafe fn service_admit_section_alias(_: u64, _: u64, write: bool, _: Option<u64>) -> Result<Option<u64>, u32> {
+    pub unsafe fn service_admit_section_alias(_: u64, _: u64, write: bool) -> Result<Option<u64>, u32> {
         assert!(write);
         world(|w| if w.kind == nt_address_space::MEM_MAPPED { w.sections += 1; Ok(Some(3)) } else { Ok(None) })
     }
