@@ -58,7 +58,12 @@ impl LowBox {
         let enabled = |group: &&TokenGroup| group.native_attributes() & SE_GROUP_ENABLED != 0;
         SidSet {
             allow: base()
-                .chain(self.capabilities.iter().filter(enabled).map(|group| &group.sid))
+                .chain(
+                    self.capabilities
+                        .iter()
+                        .filter(enabled)
+                        .map(|group| &group.sid),
+                )
                 .collect(),
             deny: base()
                 .chain(

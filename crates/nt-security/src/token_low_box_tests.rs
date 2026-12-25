@@ -46,7 +46,11 @@ fn only_package_sids_name_a_package() {
     assert_eq!(check_package_sid(&package(7)), Ok(()));
     let child = Sid::new(15, &[2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     assert_eq!(check_package_sid(&child), Ok(()));
-    for sid in [Sid::everyone(), Sid::new(15, &[]), Sid::new(15, &[3, 1, 2, 3, 4, 5, 6, 7])] {
+    for sid in [
+        Sid::everyone(),
+        Sid::new(15, &[]),
+        Sid::new(15, &[3, 1, 2, 3, 4, 5, 6, 7]),
+    ] {
         assert_eq!(check_package_sid(&sid), Err(STATUS_INVALID_PARAMETER));
     }
     assert_eq!(
@@ -88,7 +92,10 @@ fn a_default_dacl_that_cannot_grow_makes_no_token() {
         store.create_low_box(source, package(7), vec![]),
         Err(STATUS_INVALID_ACL)
     );
-    assert_eq!(store.logon_session_reference_count(Luid::new(0x2_0000)), Some(1));
+    assert_eq!(
+        store.logon_session_reference_count(Luid::new(0x2_0000)),
+        Some(1)
+    );
 }
 
 #[test]
@@ -98,7 +105,11 @@ fn a_package_needs_a_grant_of_its_own_besides_its_users() {
     let token = store.get(id).unwrap();
     let (user, other) = (token.user.clone(), Sid::local_system());
 
-    assert!(admits(&AccessToken::user(7), other.clone(), &[user.clone()]));
+    assert!(admits(
+        &AccessToken::user(7),
+        other.clone(),
+        &[user.clone()]
+    ));
     assert!(!admits(token, other.clone(), &[user.clone()]));
     for sid in [
         package(7),
@@ -143,11 +154,18 @@ fn a_capability_counts_only_as_its_attributes_say() {
         let token = store.get(id).unwrap();
         let user = token.user.clone();
         let sid = capability(0).sid;
-        assert_eq!(admits(token, Sid::local_system(), &[user.clone(), sid.clone()]), allowed);
+        assert_eq!(
+            admits(token, Sid::local_system(), &[user.clone(), sid.clone()]),
+            allowed
+        );
 
         let sd = SecurityDescriptor {
             dacl: Some(Acl {
-                aces: vec![Ace::deny(sid, 1), Ace::allow(user, 1), Ace::allow(package(7), 1)],
+                aces: vec![
+                    Ace::deny(sid, 1),
+                    Ace::allow(user, 1),
+                    Ace::allow(package(7), 1),
+                ],
             }),
             ..Default::default()
         };
@@ -161,7 +179,12 @@ fn copies_stay_in_the_package_and_a_new_package_replaces_the_old() {
     let mut store = TokenStore::new();
     let first = low_box(&mut store, package(7), vec![capability(SE_GROUP_ENABLED)]);
     let copy = store
-        .duplicate(first, TokenType::Primary, SecurityImpersonationLevel::Anonymous, false)
+        .duplicate(
+            first,
+            TokenType::Primary,
+            SecurityImpersonationLevel::Anonymous,
+            false,
+        )
         .unwrap();
     let filtered = store
         .filter(
@@ -193,7 +216,10 @@ fn a_package_keeps_its_number_in_a_session_while_a_token_of_it_lives() {
     let first = low_box(&mut store, package(1), vec![]);
     let second = low_box(&mut store, package(2), vec![]);
     let again = low_box(&mut store, package(1), vec![]);
-    assert_eq!([first, second, again].map(|id| number(&store, id)), [1, 2, 1]);
+    assert_eq!(
+        [first, second, again].map(|id| number(&store, id)),
+        [1, 2, 1]
+    );
 
     store.release(first).unwrap();
     let third = low_box(&mut store, package(3), vec![]);
@@ -217,7 +243,12 @@ fn what_a_package_token_kept_is_let_go_with_its_last_copy() {
     let (other, other_id) = store.create_low_box(source, package(1), vec![]).unwrap();
     assert_ne!(id, other_id);
     let copy = store
-        .duplicate(first, TokenType::Primary, SecurityImpersonationLevel::Anonymous, false)
+        .duplicate(
+            first,
+            TokenType::Primary,
+            SecurityImpersonationLevel::Anonymous,
+            false,
+        )
         .unwrap();
     store.release(first).unwrap();
     assert!(store.take_retired_low_boxes().is_empty());
@@ -239,13 +270,23 @@ fn queries_answer_the_package_or_nothing() {
     let mut output = vec![0xffu8; 8 + length];
     let small = encode_token_app_container_sid(token, base, &mut []).unwrap();
     assert_eq!((small.required_length, small.written), (8 + length, false));
-    assert!(encode_token_app_container_sid(token, base, &mut output).unwrap().written);
+    assert!(
+        encode_token_app_container_sid(token, base, &mut output)
+            .unwrap()
+            .written
+    );
     assert_eq!(output[..8], (base + 8).to_le_bytes());
     assert_eq!(Sid::from_native_bytes(&output[8..]), Ok(package(7)));
 
-    let size = encode_token_capabilities(token, base, &mut []).unwrap().required_length;
+    let size = encode_token_capabilities(token, base, &mut [])
+        .unwrap()
+        .required_length;
     let mut output = vec![0u8; size];
-    assert!(encode_token_capabilities(token, base, &mut output).unwrap().written);
+    assert!(
+        encode_token_capabilities(token, base, &mut output)
+            .unwrap()
+            .written
+    );
     assert_eq!(output[..4], 1u32.to_le_bytes());
     assert_eq!(output[16..20], SE_GROUP_ENABLED.to_le_bytes());
 
@@ -254,7 +295,12 @@ fn queries_answer_the_package_or_nothing() {
     let answer = encode_token_app_container_sid(&plain, base, &mut output).unwrap();
     assert_eq!((answer.required_length, answer.written), (8, true));
     assert_eq!(output, [0; 8]);
-    assert_eq!(encode_token_capabilities(&plain, base, &mut []).unwrap().required_length, 4);
+    assert_eq!(
+        encode_token_capabilities(&plain, base, &mut [])
+            .unwrap()
+            .required_length,
+        4
+    );
 }
 
 #[test]
