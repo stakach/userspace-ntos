@@ -68,7 +68,7 @@ fn native_autonomous_admission_preserves_calls_and_parent() {
     let cursor = RUNTIME.lines().find(|line| line.starts_with("static mut LAST_AUTONOMOUS_ATTEMPT:")).unwrap();
     let root_start = ROOT_RECEIVE.find("// The snapshot journal owns the mounted volume through").unwrap();
     let root = &ROOT_RECEIVE[root_start..];
-    let root = &root[root.find("if !runtime::receive_child_pending()").unwrap()..root.find("runtime::trace_ifeo_root_receive();").unwrap()];
+    let root = &root[root.find("let turns = crate::service_sec_image::parked_turn_snapshot();").unwrap()..root.find("runtime::trace_ifeo_root_receive();").unwrap()];
     let auto_owner = AUTO_OWNER.lines().filter(|line| !line.starts_with("//!"))
         .collect::<Vec<_>>().join("\n");
     let source = format!("{SUPPORT}\n{cursor}\nmod runtime {{ use super::*; pub(super) use super::Error; {RUNTIME_SUPPORT}\n#[derive(Debug)]\n{runtime}\n{services} }}\nmod pump {{ use super::*; mod autonomous_continuation {{ {auto_owner}
@@ -212,7 +212,7 @@ pub(crate) enum AutonomousServiceProgress { Idle, Progressed, RootContained, Par
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveOutcome {
     Empty, RetainedFailure(ReceiveRetention), AutonomousContained, AutonomousRootRetained(pump::AutonomousContinuationTicket),
-    Message(Received), OuterBoundary(()), PageBusy(()), RetainedZwWaitReady(ReceiveScope),
+    Message(Received), OuterBoundary(()), PageBusy(()), RetainedZwWaitReady(ReceiveScope), HeldRootCall,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReceiveRetention { AutonomousRetirement }
