@@ -27602,7 +27602,7 @@ impl ExecNtHandler {
         let dispatch = target.and_then(|(device_id, parent, owned_name)| {
             self.registered_create_file(
                 device_id,
-                major::IRP_MJ_CREATE,
+                nt_io_manager::CreateEndpoint::File,
                 owned_name.unwrap_or(name16),
                 parent,
                 object_attributes,
@@ -27642,9 +27642,19 @@ impl ExecNtHandler {
         }
     }
 
+    /// An optional `PLARGE_INTEGER` argument. NT probes it for access, not for alignment.
+    unsafe fn capture_optional_large_integer(&mut self, address: u64) -> Result<Option<i64>, u32> {
+        if address == 0 {
+            return Ok(None);
+        }
+        let mut bytes = [0; 8];
+        self.process_memory_read_status(self.pi, address, &mut bytes)?;
+        Ok(Some(i64::from_le_bytes(bytes)))
+    }
+
     pub(crate) unsafe fn npfs_create_file(
         &mut self,
-        major: u8,
+        endpoint: nt_io_manager::CreateEndpoint,
         name16: &[u16],
         related_file_id: Option<u64>,
         object_attributes: u32,
@@ -27665,7 +27675,7 @@ impl ExecNtHandler {
             .ok_or(STATUS_DEVICE_NOT_READY)?;
         let result = self.registered_create_file(
             device_id,
-            major,
+            endpoint,
             name16,
             related_file_id,
             object_attributes,
@@ -27690,7 +27700,7 @@ impl ExecNtHandler {
     pub(crate) unsafe fn registered_create_file(
         &mut self,
         device_id: u64,
-        major: u8,
+        endpoint: nt_io_manager::CreateEndpoint,
         name16: &[u16],
         related_file_id: Option<u64>,
         object_attributes: u32,
@@ -27706,6 +27716,7 @@ impl ExecNtHandler {
     ) -> Result<HostedCreateDispatch, u32> {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
         const STATUS_INSUFFICIENT_RESOURCES: u32 = 0xC000_009A;
+        let major = endpoint.major();
         let lifecycle_reserved = driver_launch::registered_file_target(device_id, major)?
             == driver_launch::RegisteredFileTarget::DriverPeer;
         let io_mode = file_io_mode_from_create(desired_access, create_options)?;
@@ -27723,10 +27734,7 @@ impl ExecNtHandler {
             return Err(STATUS_INVALID_HANDLE);
         }
         let server = major == major::IRP_MJ_CREATE_NAMED_PIPE;
-        if !matches!(
-            major,
-            major::IRP_MJ_CREATE | major::IRP_MJ_CREATE_NAMED_PIPE
-        ) || !self.reserve_pending_file_io_owner()
+        if !self.reserve_pending_file_io_owner()
             || REPLY_MAIN_SLOT.load(Ordering::Relaxed) == 0
             || !wait_reply_pool_has_free()
             || (provider_context != 0 && !crate::reserve_pipe_create_metadata(server))
@@ -27790,7 +27798,6 @@ impl ExecNtHandler {
         }
         let dispatch = self.hosted_file_native_caller().and_then(|caller| driver_launch::dispatch_hosted_file_create_irp_result_exact(
             canonical_file_id,
-            major,
             caller,
             nt_io_manager::CreateParameters {
                 opened_case_sensitive: object_attributes & 0x40 == 0, // OBJ_CASE_INSENSITIVE
@@ -27801,6 +27808,7 @@ impl ExecNtHandler {
                 file_attributes,
                 ea_length: u32::try_from(ea.len()).map_err(|_| STATUS_INVALID_BUFFER_SIZE)?,
                 related_file: related_file_id.map(nt_io_manager::FileId),
+                endpoint,
             },
             &in_bytes,
         ));
@@ -32472,7 +32480,7 @@ impl ExecNtHandler {
                 }
                 let provider_context = nt_io_manager::pipe_name_hash(name16);
                 let dispatch = self.npfs_create_file(
-                    major::IRP_MJ_CREATE,
+                    nt_io_manager::CreateEndpoint::File,
                     name16,
                     Some(file_id),
                     captured.attributes,
@@ -32608,7 +32616,7 @@ impl ExecNtHandler {
                     nt_io_manager::pipe_name_hash(&leaf)
                 };
                 let dispatch = self.npfs_create_file(
-                    major::IRP_MJ_CREATE,
+                    nt_io_manager::CreateEndpoint::File,
                     leaf,
                     None,
                     captured.attributes,
@@ -33943,6 +33951,28 @@ impl ExecNtHandler {
                 let file_handle_out = args[0];
                 let desired_access = nt_ulong_arg(args[1]);
                 let iosb = args[3];
+                let default_timeout = match self.capture_optional_large_integer(args[13]) {
+                    Ok(timeout) => timeout,
+                    Err(status) => return status,
+                };
+                let endpoint =
+                    nt_io_manager::CreateEndpoint::NamedPipe(nt_io_manager::NamedPipeParameters {
+                        pipe_type: nt_ulong_arg(args[7]),
+                        read_mode: nt_ulong_arg(args[8]),
+                        completion_mode: nt_ulong_arg(args[9]),
+                        maximum_instances: nt_ulong_arg(args[10]),
+                        inbound_quota: nt_ulong_arg(args[11]),
+                        outbound_quota: nt_ulong_arg(args[12]),
+                        default_timeout,
+                    });
+                let share_access = nt_ulong_arg(args[4]);
+                let create_disposition = nt_ulong_arg(args[5]);
+                let options = nt_ulong_arg(args[6]);
+                if ctx.previous_mode != nt_syscall::ProcessorMode::KernelMode {
+                    if let Err(status) = endpoint.validate(share_access, create_disposition, options) {
+                        return status.raw() as u32;
+                    }
+                }
                 let captured = match self.capture_file_object_attributes(args[2]) {
                     Ok(captured) => captured,
                     Err(status) => return status,
@@ -33988,10 +34018,6 @@ impl ExecNtHandler {
                     | FileParseRoot::ObjectDirectory { .. }
                     | FileParseRoot::NonDirectoryFile => return STATUS_INVALID_HANDLE,
                 };
-                let share_access = nt_ulong_arg(args[4]);
-                let create_disposition = nt_ulong_arg(args[5]);
-                let options = nt_ulong_arg(args[6]);
-
                 let mut nm_ascii = [b'.'; 24];
                 for (i, &w) in leaf.iter().take(24).enumerate() {
                     let b = w as u8;
@@ -34006,7 +34032,7 @@ impl ExecNtHandler {
 
                 let name_hash = nt_io_manager::pipe_name_hash(leaf);
                 let dispatch = self.npfs_create_file(
-                    major::IRP_MJ_CREATE_NAMED_PIPE,
+                    endpoint,
                     leaf,
                     related_file_id,
                     captured.attributes,

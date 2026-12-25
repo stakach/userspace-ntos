@@ -89,6 +89,8 @@ pub mod hosted_dma_alias;
 pub mod video_monitor_array_projection;
 pub mod hosted_kernel_read_delivery;
 pub mod inline_file_retirement;
+mod create_endpoint;
+pub use create_endpoint::{CreateEndpoint, MailslotParameters, NamedPipeParameters};
 mod irp;
 pub mod io_paging_priority;
 pub mod irp_request_flags;
@@ -7367,6 +7369,7 @@ mod tests {
                     file_attributes: 0,
                     ea_length: 0,
                     related_file: None,
+                    endpoint: Default::default(),
                 }),
                 StackFlags::OPEN_TARGET_DIRECTORY,
                 target_name.len() as u32,

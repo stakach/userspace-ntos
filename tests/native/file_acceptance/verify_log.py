@@ -166,7 +166,7 @@ REQUIRED = {
     ("keyed-a-wait", "status"): 0,
     ("keyed-worker-join", "status"): 0,
     ("keyed-worker-joined", "completed"): 1,
-    ("PASS", "cases"): 22,
+    ("PASS", "cases"): 23,
     ("EXIT-REQUEST", "status"): 0,
 }
 for case in ("noaccess-query-output", "guard-query-output", "read-output-crossing", "write-input-crossing"):
@@ -200,7 +200,36 @@ for case, refusal in (("mode-noaccess-span", 0xC0000005), ("mode-guard-span", 0x
     REQUIRED[(case, "input-scalar")] = 0x10
     REQUIRED[(case, "mode")] = 0x1020
 
+# (type, maximum instances, bytes the first read returns after two 2-byte writes)
+PIPES = {"byte": (0, 1, 4), "message": (1, 2, 2)}
+for kind, (pipe_type, instances, first_read) in PIPES.items():
+    REQUIRED.update({
+        (f"pipe-{kind}-create", "information"): 2,
+        (f"pipe-{kind}-local", "status"): 0,
+        (f"pipe-{kind}-local", "type"): pipe_type,
+        (f"pipe-{kind}-local", "maximum-instances"): instances,
+        (f"pipe-{kind}-local", "current-instances"): 1,
+        (f"pipe-{kind}-local", "inbound-quota"): 0x200,
+        (f"pipe-{kind}-local", "outbound-quota"): 0x300,
+        (f"pipe-{kind}-write", "first-bytes"): 2,
+        (f"pipe-{kind}-write", "second-bytes"): 2,
+        (f"pipe-{kind}-read", "status"): 0,
+        (f"pipe-{kind}-read", "information"): first_read,
+        (f"pipe-{kind}-read", "content"): 1,
+    })
+REQUIRED[("pipe-byte-limit", "status")] = 0xC00000AB
+REQUIRED[("pipe-bad-read-mode", "status")] = 0xC000000D
+REQUIRED[("pipe-bad-read-mode", "handle-unchanged")] = 0xABABABABABABABAB
+
 REPEATED = {
+    # Each handle's open or create, then its close.
+    ("pipe-byte-create", "status"): (2, 0),
+    ("pipe-byte-client", "status"): (2, 0),
+    ("pipe-byte-write", "status"): (2, 0),
+    ("pipe-message-create", "status"): (2, 0),
+    ("pipe-message-second", "status"): (2, 0),
+    ("pipe-message-client", "status"): (2, 0),
+    ("pipe-message-write", "status"): (2, 0),
     ("event", "status"): (5, 0x102),
     ("position", "status"): (8, 0),
     ("position", "information"): (8, 8),

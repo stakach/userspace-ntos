@@ -33,12 +33,12 @@ pub use scsi_dma_authority::{
     SCSI_DMA_AUTHORITY_BYTES, SCSI_DMA_AUTHORITY_SLOTS,
 };
 pub use wire::{
-    IoCancelRequest, IoDeviceControlRequest, IoFileRequest, IoOpenRequest, IoReadWriteRequest,
-    IoReply, IrpDispatchRequest,
+    create_endpoint_size, CreateEndpointBlock, IoCancelRequest, IoDeviceControlRequest,
+    IoFileRequest, IoOpenRequest, IoReadWriteRequest, IoReply, IrpDispatchRequest,
 };
 
 /// ABI version of this wire contract; bumped on any incompatible change.
-pub const IO_ABI_VERSION: u32 = 20;
+pub const IO_ABI_VERSION: u32 = 21;
 
 /// Root-authenticated `IrpDispatchRequest._reserved0` value for a canonical subsidiary File
 /// lifecycle IRP. Native retains an inline terminal until physical completion ACK.
@@ -621,8 +621,8 @@ mod tests {
 
     #[test]
     fn initial_information_wire_appends_scalar_without_moving_existing_fields() {
-        assert_eq!(IO_ABI_VERSION, 20);
-        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 288);
+        assert_eq!(IO_ABI_VERSION, 21);
+        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 328);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, target_domain_id),
             16
@@ -671,7 +671,7 @@ mod tests {
 
     #[test]
     fn create_case_provenance_reuses_reserved_word_without_moving_query_information() {
-        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 288);
+        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 328);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, create_case_sensitive),
             244
@@ -705,7 +705,7 @@ mod tests {
 
     #[test]
     fn file_create_options_reuses_reserved_word_without_moving_other_fields() {
-        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 288);
+        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 328);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, file_create_options),
             228

@@ -176,6 +176,7 @@ impl ExecNtHandler {
                 file_attributes: 0,
                 ea_length: 0,
                 related_file: None,
+                endpoint: Default::default(),
             },
             &input,
         ));

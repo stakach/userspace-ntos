@@ -42455,6 +42455,8 @@ unsafe fn run_irp_with_bank(
                 || request.create_options != 0
                 || request.create_file_attributes != 0
                 || request.create_ea_length != 0)
+        || nt_io_abi::create_endpoint_size(request.major).is_none()
+            && request.create_endpoint != nt_io_abi::CreateEndpointBlock::default()
         || !valid_lock_control_parameters(
             request.major,
             request.minor,
@@ -42968,63 +42970,33 @@ unsafe fn run_irp_with_bank(
                 (create_security_context + 0x10) as *mut u32,
                 request.create_desired_access,
             );
-            let named_pipe_parameters = if major as u8 == major::IRP_MJ_CREATE_NAMED_PIPE {
-                // NAMED_PIPE_CREATE_PARAMETERS (0x28 bytes): NamedPipeType@0, ReadMode@4, CompletionMode@8,
-                // MaximumInstances@0xc, InboundQuota@0x10, OutboundQuota@0x14, DefaultTimeout@0x18 (LI, must
-                // be < 0 = relative), TimeoutSpecified@0x20 (BOOLEAN, must be TRUE + MaximumInstances != 0).
-                create_parameters = pool_alloc(0x28);
-                if create_parameters == 0 {
-                    pool_free_irp_auxiliary_graph(
-                        0,
-                        create_security_context,
-                        create_access_state,
-                        0,
-                    );
-                    pool_free(irp);
-                    pool_free_request_buffers(data, aux_data, mdl);
-                    if owns_fo {
-                        free_pre_entry_created_file_storage(
-                            created_file_storage.expect("CREATE lost its constructor storage"),
+            let named_pipe_parameters = match nt_io_abi::create_endpoint_size(request.major) {
+                Some(size) => {
+                    create_parameters = pool_alloc(size as u64);
+                    if create_parameters == 0 {
+                        pool_free_irp_auxiliary_graph(
+                            0,
+                            create_security_context,
+                            create_access_state,
+                            0,
                         );
+                        pool_free(irp);
+                        pool_free_request_buffers(data, aux_data, mdl);
+                        if owns_fo {
+                            free_pre_entry_created_file_storage(
+                                created_file_storage.expect("CREATE lost its constructor storage"),
+                            );
+                        }
+                        return (0xC000_009Au32 as i32, 0);
                     }
-                    return (0xC000_009Au32 as i32, 0);
-                }
-                zero(create_parameters, 0x28);
-                write_unaligned((create_parameters + 0x00) as *mut u32, 1); // NamedPipeType
-                write_unaligned((create_parameters + 0x04) as *mut u32, 1); // ReadMode
-                write_unaligned((create_parameters + 0x08) as *mut u32, 0); // CompletionMode
-                write_unaligned((create_parameters + 0x0c) as *mut u32, 0xFF); // MaximumInstances
-                write_unaligned((create_parameters + 0x10) as *mut u32, 0x1000); // InboundQuota
-                write_unaligned((create_parameters + 0x14) as *mut u32, 0x1000); // OutboundQuota
-                write_unaligned((create_parameters + 0x18) as *mut i64, -50_000_000i64); // DefaultTimeout = -5s (relative)
-                write_unaligned((create_parameters + 0x20) as *mut u8, 1); // TimeoutSpecified
-                Some(create_parameters)
-            } else if major as u8 == major::IRP_MJ_CREATE_MAILSLOT {
-                // MAILSLOT_CREATE_PARAMETERS: timeout, quota, maximum message size.
-                create_parameters = pool_alloc(0x10);
-                if create_parameters == 0 {
-                    pool_free_irp_auxiliary_graph(
-                        0,
-                        create_security_context,
-                        create_access_state,
-                        0,
+                    core::ptr::copy_nonoverlapping(
+                        (&raw const request.create_endpoint).cast::<u8>(),
+                        create_parameters as *mut u8,
+                        size,
                     );
-                    pool_free(irp);
-                    pool_free_request_buffers(data, aux_data, mdl);
-                    if owns_fo {
-                        free_pre_entry_created_file_storage(
-                            created_file_storage.expect("CREATE lost its constructor storage"),
-                        );
-                    }
-                    return (0xC000_009Au32 as i32, 0);
+                    Some(create_parameters)
                 }
-                zero(create_parameters, 0x10);
-                write_unaligned((create_parameters + 0x00) as *mut i64, -50_000_000i64);
-                write_unaligned((create_parameters + 0x08) as *mut u32, 0x1000);
-                write_unaligned((create_parameters + 0x0c) as *mut u32, 0);
-                Some(create_parameters)
-            } else {
-                None
+                None => None,
             };
             WdmIoStackParameters::Create {
                 security_context: create_security_context,
@@ -54314,6 +54286,10 @@ fn hosted_irp_dispatch_request(
         create_ea_length: match &irp.parameters {
             IoParameters::Create(parameters) => parameters.ea_length,
             _ => 0,
+        },
+        create_endpoint: match &irp.parameters {
+            IoParameters::Create(parameters) => parameters.endpoint_block(irp.major)?,
+            _ => Default::default(),
         },
         create_case_sensitive: u32::from(irp.create_case_sensitive),
         file_create_options: irp.file_create_options,
@@ -83937,16 +83913,12 @@ pub(crate) unsafe fn dispatch_hosted_file_lock_control_irp_result_exact(
 /// transport even though they share one canonical transfer owner.
 pub(crate) unsafe fn dispatch_hosted_file_create_irp_result_exact(
     file_id: u64,
-    major: u8,
     caller: nt_process::native_handle::NativeHandleCaller,
     parameters: CreateParameters,
     in_data: &[u8],
 ) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
-    if !matches!(
-        major,
-        major::IRP_MJ_CREATE | major::IRP_MJ_CREATE_NAMED_PIPE | major::IRP_MJ_CREATE_MAILSLOT
-    ) || parameters.ea_length as usize > in_data.len()
-    {
+    let major = parameters.endpoint.major();
+    if parameters.ea_length as usize > in_data.len() {
         return Err(STATUS_INVALID_PARAMETER as u32);
     }
     let canonical_file_id = FileId(file_id);

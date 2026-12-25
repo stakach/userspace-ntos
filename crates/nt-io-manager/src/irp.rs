@@ -6,6 +6,7 @@ use nt_io_abi::{DeviceId, DriverId, FileId, IrpId};
 use nt_status::NtStatus;
 use nt_types::{AccessMask, ClientId};
 
+use crate::create_endpoint::CreateEndpoint;
 use crate::directory_control::DirectoryNotifyParameters;
 use crate::ea::{QueryEaParameters, SetEaParameters};
 use crate::file::{CreateOptions, ShareAccess};
@@ -58,9 +59,19 @@ pub struct CreateParameters {
     pub ea_length: u32,
     /// Canonical directory File retained by this File for a handle-relative CREATE.
     pub related_file: Option<FileId>,
+    /// A pipe or mailslot server end with its parameters, or an ordinary file.
+    pub endpoint: CreateEndpoint,
 }
 
 impl CreateParameters {
+    /// The pipe or mailslot parameters for a CREATE of this major, which must agree with them.
+    pub fn endpoint_block(&self, major: u8) -> Result<nt_io_abi::CreateEndpointBlock, NtStatus> {
+        if self.endpoint.major() != major {
+            return Err(NtStatus::INVALID_PARAMETER);
+        }
+        Ok(self.endpoint.block())
+    }
+
     /// NT only sets SL_CASE_SENSITIVE for ordinary CREATE, not pipe or mailslot CREATE.
     pub fn case_sensitive_stack_flags(&self, major: u8) -> StackFlags {
         if major == nt_io_abi::major::IRP_MJ_CREATE && self.opened_case_sensitive {

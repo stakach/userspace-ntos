@@ -75,6 +75,21 @@ pub struct IoCancelRequest {
     pub request_id: u64,
 }
 
+/// `NAMED_PIPE_CREATE_PARAMETERS` or `MAILSLOT_CREATE_PARAMETERS`, in the WDK's x64 layout and
+/// padded with zeros. The CREATE major says which one.
+#[repr(transparent)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Pod, Zeroable)]
+pub struct CreateEndpointBlock(pub [u64; 5]);
+
+/// Size of the parameters a CREATE major takes, if it takes any.
+pub const fn create_endpoint_size(major: u8) -> Option<usize> {
+    match major {
+        crate::major::IRP_MJ_CREATE_NAMED_PIPE => Some(0x28),
+        crate::major::IRP_MJ_CREATE_MAILSLOT => Some(0x18),
+        _ => None,
+    }
+}
+
 /// `IODRV_OP_DISPATCH_IRP` payload — an IRP projection for a driver peer (§16.4).
 /// Variable parameters live after this header in the registered payload buffer.
 /// `buffer_*` names the `AssociatedIrp.SystemBuffer` segment. The direct,
@@ -170,6 +185,8 @@ pub struct IrpDispatchRequest {
     /// mount completion). Buffer-method bits are derived by the Driver Host, never carried.
     pub irp_flags: u32,
     pub _reserved1: u32,
+    /// Parameters of a named-pipe or mailslot CREATE. Zero for every other major function.
+    pub create_endpoint: CreateEndpointBlock,
 }
 
 impl IrpDispatchRequest {
@@ -205,8 +222,9 @@ const _: () = {
     assert!(size_of::<IoDeviceControlRequest>() == 56);
     assert!(size_of::<IoFileRequest>() == 16);
     assert!(size_of::<IoCancelRequest>() == 16);
-    assert!(size_of::<IrpDispatchRequest>() == 288);
+    assert!(size_of::<IrpDispatchRequest>() == 328);
     assert!(core::mem::offset_of!(IrpDispatchRequest, irp_flags) == 280);
+    assert!(core::mem::offset_of!(IrpDispatchRequest, create_endpoint) == 288);
     assert!(core::mem::offset_of!(IrpDispatchRequest, file_create_options) == 228);
     assert!(core::mem::offset_of!(IrpDispatchRequest, create_case_sensitive) == 244);
     assert!(core::mem::offset_of!(IrpDispatchRequest, initial_information) == 248);

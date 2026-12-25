@@ -8,7 +8,6 @@ pub const IRP_BANK_REQUEST_OFFSET: usize = 0x500;
 pub const IRP_BANK_INPUT_ADDRESS_OFFSET: usize = 0x780;
 pub const IRP_BANK_OUTPUT_ADDRESS_OFFSET: usize = 0x788;
 const IRP_BANK_REQUEST_END: usize = IRP_BANK_REQUEST_OFFSET + core::mem::size_of::<IrpDispatchRequest>();
-const _: () = assert!(core::mem::size_of::<IrpDispatchRequest>() == 288);
 const _: () = assert!(IRP_BANK_REQUEST_OFFSET % core::mem::align_of::<IrpDispatchRequest>() == 0);
 const _: () = assert!(IRP_BANK_REQUEST_END <= 0x6c0);
 const _: () = assert!(0x6e8 <= HOSTED_IRQ_ARENA_MARSHAL_BYTES);
