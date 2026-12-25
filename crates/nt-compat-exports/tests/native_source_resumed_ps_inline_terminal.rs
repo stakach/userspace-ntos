@@ -30,6 +30,13 @@ fn inline_terminal_hold() -> String {
     format!("{start}{body}")
 }
 
+fn held_for_kernel_job() -> String {
+    let start = "    unsafe fn held_for_kernel_job(&self) -> bool {";
+    let rest = SOURCE.split_once(start).expect("hold for a yielded kernel job").1;
+    let body = rest.split_once("\n    }\n").expect("hold end").0;
+    format!("{start}{body}\n    }}")
+}
+
 fn generic_nested_readiness() -> String {
     let start = "unsafe fn generic_nested_work_ready(index: usize, work: &Work) -> bool {";
     let end = "\n}\n\npub(super) unsafe fn nested_work_ready()";
@@ -50,6 +57,7 @@ fn aggregate_nested_readiness() -> String {
 fn selected_ps_inline_terminal_waits_for_observation_and_binding() {
     let fixture = HARNESS.replace("/* select */", &direct_candidate_selection())
         .replace("/* hold */", &inline_terminal_hold())
+        .replace("/* held */", &held_for_kernel_job())
         .replace("/* nested ready */", &generic_nested_readiness())
         .replace("/* aggregate ready */", &aggregate_nested_readiness());
     let directory = std::env::temp_dir().join(format!(
@@ -118,6 +126,7 @@ impl Work {
         !self.pending && self.kernel_job_owner.is_none()
             && (!self.entered || self.terminal.is_some())
     }
+    /* held */
     fn after_dispatch(&self, hold_inline_terminal: bool) -> bool {
         /* hold */
         DIRECT_ACKS.fetch_add(1, Ordering::Relaxed);
@@ -133,6 +142,11 @@ mod win32k_glue {
 mod service_sec_image {
     pub mod kernel_provider_activation {
         use crate::{win32k_glue::ServiceWaitYield, SELECTED, WORK};
+        pub mod yield_retry {
+            pub unsafe fn awaits_service(wait: crate::win32k_glue::ServiceWaitYield) -> bool {
+                crate::YIELDED == Some(wait)
+            }
+        }
         // The resumed pump has not returned SourceWorkYielded yet. This existing
         // guard sees only a post-observation candidate and is false here.
         pub fn pending_resumed_wait(_: ServiceWaitYield) -> bool { false }
@@ -148,6 +162,7 @@ mod service_sec_image {
 static mut WORK: Vec<Option<Work>> = Vec::new();
 static mut EXECUTING: Vec<usize> = Vec::new();
 static mut SELECTED: Option<win32k_glue::ServiceWaitYield> = None;
+static mut YIELDED: Option<win32k_glue::ServiceWaitYield> = None;
 static CURSOR: AtomicU64 = AtomicU64::new(0);
 static CURRENT_DISPATCH: AtomicU64 = AtomicU64::new(0);
 static CURRENT_REPLY: AtomicU64 = AtomicU64::new(0);
@@ -192,6 +207,7 @@ unsafe fn reset(source: Work) {
     rows.clear(); rows.push(Some(source));
     (&mut *core::ptr::addr_of_mut!(EXECUTING)).clear();
     core::ptr::write(core::ptr::addr_of_mut!(SELECTED), Some(wait()));
+    core::ptr::write(core::ptr::addr_of_mut!(YIELDED), None);
     CURSOR.store(0, Ordering::Relaxed);
     CURRENT_DISPATCH.store(wait().dispatch, Ordering::Relaxed);
     CURRENT_REPLY.store(wait().reply, Ordering::Relaxed);
@@ -248,6 +264,27 @@ fn captured_but_unselected_wait_does_not_capture_source_work() {
         core::ptr::write(core::ptr::addr_of_mut!(SELECTED), None); }
     assert!(unsafe { direct_redrive_selects_one(false) });
     assert_eq!(DIRECT_ADVANCES.load(Ordering::Relaxed), 1);
+}
+unsafe fn yielded_job_awaits(work: Work) {
+    reset(work);
+    core::ptr::write(core::ptr::addr_of_mut!(SELECTED), None);
+    core::ptr::write(core::ptr::addr_of_mut!(YIELDED), Some(wait()));
+}
+#[test]
+fn a_yielded_job_keeps_its_result_but_root_still_finishes_the_request() {
+    unsafe { yielded_job_awaits(source(false, false, false, None)); }
+    assert!(unsafe { nested_work_ready() }, "only root work can finish the request");
+    assert!(unsafe { direct_redrive_selects_one(true) });
+    unsafe { yielded_job_awaits(source(true, false, true, None)); }
+    assert!(!unsafe { nested_work_ready() },
+        "a result kept for its job must not look like work an unrelated callback owes");
+    assert!(!unsafe { direct_redrive_selects_one(true) });
+    assert!(!unsafe { direct_redrive_selects_one(false) });
+    unsafe { yielded_job_awaits(source(true, false, true, Some(9))); }
+    assert!(unsafe { direct_redrive_selects_one(true) }, "bound Work delivers its terminal");
+    unsafe { yielded_job_awaits(source(true, false, true, None)); }
+    OWNER_STOPPED.store(1, Ordering::Relaxed);
+    assert!(unsafe { nested_work_ready() }, "a stopped owner has no retry to wait for");
 }
 #[test]
 fn bound_work_can_progress_after_selected_owner_claims_it() {
