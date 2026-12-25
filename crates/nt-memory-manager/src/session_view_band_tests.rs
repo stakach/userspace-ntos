@@ -259,3 +259,22 @@ fn a_commit_without_backing_leaves_the_page_reserved() {
     commit(&mut band, view.base, PAGE_SIZE).unwrap();
     assert_eq!(band.committed_pages(), 1);
 }
+
+#[test]
+fn an_admitted_client_sees_each_page_as_the_section_has_it() {
+    let mut band = band();
+    let view = band.reserve(20 * MIB).unwrap();
+    commit(&mut band, view.base, PAGE_SIZE).unwrap();
+    assert_eq!(band.client_page(4, view.base), None, "no view of the band");
+    band.admit_client(4).unwrap();
+    assert_eq!(band.client_page(4, view.base + 0xeb4), Some(band.committed(view.base)));
+    assert_eq!(band.client_page(4, view.base + PAGE_SIZE), Some(None), "reserved");
+    assert_eq!(band.client_page(4, view.end()), Some(None), "no Section there");
+    assert_eq!(band.client_page(4, BASE + 96 * MIB), None, "outside the band");
+    assert_eq!(band.client_page(MAX_CLIENTS as u64, view.base), None);
+    band.begin_release(view).unwrap();
+    band.next_retirement(view).unwrap();
+    assert_eq!(band.client_page(4, view.base), Some(None), "going away");
+    band.forget_client(4);
+    assert_eq!(band.client_page(4, view.base), None);
+}

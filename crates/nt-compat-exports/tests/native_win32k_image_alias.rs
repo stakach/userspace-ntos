@@ -25,6 +25,8 @@ fn win32k_maps_client_image_pages_by_the_clients_rules() {
         function(ATTACH, "pub(crate) unsafe fn client_view_access("),
         function(PUMP, "unsafe fn pump_client_view_write("),
         function(PUMP, "unsafe fn pump_client_view_refusal("),
+        function(PUMP, "unsafe fn pump_service_win32k_fault("),
+        function(PUMP, "unsafe fn pump_unmapped_client_address("),
     ]
     .concat();
     let directory = std::env::temp_dir().join(format!("nt-w32-image-{}", std::process::id()));
@@ -56,10 +58,14 @@ fn win32k_maps_client_image_pages_by_the_clients_rules() {
     );
 }
 
-/// The pump asks the same question before it may map a zero-filled page of win32k's own.
+/// #1049: a page of the band is given back with its frame, so win32k's alias of it goes first.
 #[test]
-fn the_pump_asks_whether_a_page_is_the_clients() {
-    assert!(function(PUMP, "unsafe fn pump_service_win32k_fault(").contains("is_client_page("));
+fn a_released_session_page_leaves_win32k_first() {
+    let views = include_str!("../../../components/ntos-executive/src/win32k_session_views.rs");
+    let retire = function(views, "unsafe fn retire_page(");
+    let detach = retire.find("detach_attached_client_page(").expect("detach");
+    assert!(detach < retire.find("release_session_view_page_from_client(").unwrap());
+    assert!(detach < retire.find("cnode_revoke_r(").unwrap());
 }
 
 /// win32k would repeat its instruction for ever if a page that cannot be mapped were never reported.
@@ -117,9 +123,10 @@ const GUARD_PAGE: u32 = 0x8000_0001;
 enum Backing { Absent, Shared(u64), Clean(u64), Private(u64) }
 struct World { kind: u32, writable: bool, backing: Backing, attached: Option<(u64, u64)>, trimmed: bool, unread: bool,
     epoch: u64, reads: Vec<(u64, nt_address_space::FaultAccess)>, submit: Result<bool, u32>, guarded: bool, caller: usize, elsewhere: bool,
-    private: Option<Option<u32>>, reserved: bool, stack: Option<Result<bool, u32>> }
+    private: Option<Option<u32>>, reserved: bool, stack: Option<Result<bool, u32>>,
+    session: Option<Option<u64>>, own: Vec<u64> }
 thread_local! { static WORLD: RefCell<World> = RefCell::new(World {
-    kind: nt_address_space::MEM_IMAGE, writable: true, backing: Backing::Absent, attached: None, trimmed: false, unread: false, epoch: 1, reads: vec![], submit: Ok(true), guarded: false, caller: CLIENT as usize, elsewhere: false, private: None, reserved: false, stack: None }); }
+    kind: nt_address_space::MEM_IMAGE, writable: true, backing: Backing::Absent, attached: None, trimmed: false, unread: false, epoch: 1, reads: vec![], submit: Ok(true), guarded: false, caller: CLIENT as usize, elsewhere: false, private: None, reserved: false, stack: None, session: None, own: vec![] }); }
 fn world<R>(f: impl FnOnce(&mut World) -> R) -> R { WORLD.with(|w| f(&mut w.borrow_mut())) }
 
 mod nt_address_space {
@@ -155,6 +162,8 @@ impl ExecNtHandler {
     unsafe fn prepare_copy_page(&mut self, pi: usize, page: u64, access: nt_address_space::FaultAccess) -> Result<(), u32> {
         assert_eq!((self.current_tid, pi, page), (77, 8, PAGE));
         world(|w| {
+            // The client's memory manager does not describe the session view yet (#1057).
+            if w.session.is_some() { return Err(ACCESS_VIOLATION); }
             if w.reserved || access == nt_address_space::FaultAccess::Write && !w.writable { return Err(ACCESS_VIOLATION); }
             if w.caller != CLIENT as usize { return Err(ACCESS_VIOLATION); }
             if std::mem::take(&mut w.guarded) { return Err(GUARD_PAGE); }
@@ -192,10 +201,28 @@ fn owned() -> Option<u64> {
 mod nt_memory_manager {
     pub fn admit_client_alias_source(_: u64, _: super::Process, _: u64, _: &super::Frames) -> Result<Option<u64>, u32> { Ok(super::owned()) }
 }
-mod win32k_glue { pub(crate) use super::{client_view_access, w32_attach_mapped}; }
+mod nt_executive_layout { pub mod root {
+    pub struct Region { pub base: u64 }
+    pub const FIXED_LOW: Region = Region { base: 0x100_0000_0000 }; pub const DISPLAY_WINDOW: Region = Region { base: 0x200_0000_0000 };
+} }
+mod win32k_session_views {
+    #[derive(Clone, Copy)] pub struct CommittedPage { pub frame: u64 }
+    pub unsafe fn client_page(pi: u64, page: u64) -> Option<Option<CommittedPage>> {
+        assert_eq!(pi, super::CLIENT);
+        super::world(|w| w.session.filter(|_| page == super::PAGE).map(|frame| frame.map(|frame| CommittedPage { frame })))
+    }
+}
+const USER_ADDRESS_LIMIT: u64 = 0x7ff_ffff_0000;
+const DEBUG_TRACE: bool = false;
+const W32_FAULT_LOG_LIMIT: u64 = 0;
+fn print_hex(_: u32) {}
+fn trace_own_page(_: &PumpChannel, _: u64, _: u64, _: u64) {}
+unsafe fn pump_map_win32k_private_page(_: &PumpChannel, page: u64) -> bool { world(|w| w.own.push(page)); true }
+mod win32k_glue { pub(crate) use super::{client_view_access, is_client_page, map_csrss_page_into_win32k, w32_attach_mapped};
+    pub unsafe fn win32k_dispatch_backtrace() {} }
 mod hosted_seh_pump { #[derive(Debug, PartialEq)] pub enum CpuFault { Exception, Raised(u32), PageAway, PageFailed(u32) } }
-struct PumpChannel { client_pi: u64, client_generation: u64, pml4: u64, logical_caller: Option<Caller> }
-const CHANNEL: PumpChannel = PumpChannel { client_pi: CLIENT, client_generation: 1, pml4: 9, logical_caller: Some(Caller) };
+struct PumpChannel { client_pi: u64, client_generation: u64, pml4: u64, logical_caller: Option<Caller>, code_va: u64, demand_cap: u64 }
+const CHANNEL: PumpChannel = PumpChannel { client_pi: CLIENT, client_generation: 1, pml4: 9, logical_caller: Some(Caller), code_va: 0, demand_cap: 100 };
 mod service_sec_image {
     use super::*;
     pub static SERVICE_DELAY_DRAIN_HANDLER: AtomicU64 = AtomicU64::new(0);
@@ -466,6 +493,50 @@ fn the_guard_of_the_callers_stack_grows_the_stack() {
     assert_eq!(touch(true), Ok(true));
     stack(Err(0xC000_00FD));
     assert_eq!(reach(), Some(Err(CpuFault::Raised(0xC000_00FD))));
+}
+fn serve(addr: u64, fsr: u64) -> bool { unsafe { pump_service_win32k_fault(&CHANNEL, 0, addr, fsr, false, 0) } }
+/// #1049: the client reads the USER and desktop heaps through its read-only view of the band, and
+/// passes pointers into it. win32k reads the same frame there, not a page of zeroes.
+#[test]
+fn a_page_of_the_clients_session_view_is_the_session_page() {
+    world(|w| { w.kind = 0; w.session = Some(Some(80)); });
+    with(Backing::Absent);
+    assert!(serve(PAGE + 0xeb4, 4));
+    assert_eq!(attached(), Some((80, RO_NX)));
+    assert!(!serve(PAGE + 8, 6), "the client may not write it");
+    assert_eq!(refusal(6), Some(CpuFault::Exception));
+    assert!(!unsafe { pump_client_view_write(&CHANNEL, PAGE, PRESENT_WRITE) });
+    world(|w| assert!(w.own.is_empty()));
+}
+#[test]
+fn a_session_page_never_committed_is_an_access_violation() {
+    world(|w| { w.kind = 0; w.session = Some(None); });
+    with(Backing::Absent);
+    assert!(!serve(PAGE, 4));
+    assert_eq!(attached(), None);
+    assert_eq!(refusal(4), Some(CpuFault::Exception));
+}
+/// #1049: NT has nothing to read at an address nobody mapped.
+#[test]
+fn an_address_nobody_has_is_an_access_violation() {
+    world(|w| w.kind = 0);
+    with(Backing::Absent);
+    let refused = |addr, fsr| unsafe { pump_client_view_refusal(&CHANNEL, addr, fsr) }.and_then(Result::err);
+    for addr in [PAGE + 4, 0x1_0000, 0x7f12_3456, USER_ADDRESS_LIMIT - 1] {
+        assert!(!serve(addr, 4) && !serve(addr, 6), "{addr:#x}");
+        assert_eq!((refused(addr, 4), refused(addr, 6)), (Some(CpuFault::Exception), Some(CpuFault::Exception)));
+    }
+    assert_eq!(refused(PAGE, 0x14), None, "win32k never runs the client's code");
+    world(|w| assert!(w.own.is_empty(), "no page of win32k's own"));
+}
+/// An unexpected fault in win32k's own memory must stop loudly, not reach win32k's handlers.
+#[test]
+fn a_hole_in_win32ks_own_memory_is_not_the_clients_fault() {
+    world(|w| w.kind = 0);
+    with(Backing::Absent);
+    assert!(!serve(0x100_0a12_3000, 6));
+    assert!(unsafe { pump_client_view_refusal(&CHANNEL, 0x100_0a12_3000, 6) }.is_none());
+    world(|w| assert!(w.own.is_empty()));
 }
 #[test]
 fn a_private_page_without_a_vad_is_mapped_as_before() {

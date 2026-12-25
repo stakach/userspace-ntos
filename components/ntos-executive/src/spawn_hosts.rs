@@ -7284,10 +7284,7 @@ unsafe fn pump_service_win32k_fault(
     in_image: bool,
     demand: u64,
 ) -> bool {
-    // win32k demand-fault CLIENT-FRAME-SHARING (relocated from `win32k_dispatch_wide`).
     let page = addr & !0xFFF;
-    let foreign = addr < 0x0000_0100_0000_0000
-        || (addr >= 0x10000 && !in_image && crate::win32k_glue::is_client_page(ch.client_pi, page));
     if crate::DEBUG_TRACE && demand < W32_FAULT_LOG_LIMIT {
         crate::print_str(b"[w32disp] fault #");
         crate::print_u64(demand);
@@ -7299,9 +7296,6 @@ unsafe fn pump_service_win32k_fault(
         crate::print_str(b" addr=0x");
         crate::print_hex((addr >> 32) as u32);
         crate::print_hex(addr as u32);
-        if foreign {
-            crate::print_str(b" (client ptr - sharing csrss frame)");
-        }
         crate::print_str(b"\n");
     }
     // Hard walls: a genuine null/low deref, a W^X write into the RX image, or the demand cap.
@@ -7309,18 +7303,32 @@ unsafe fn pump_service_win32k_fault(
         crate::win32k_glue::win32k_dispatch_backtrace();
         return false;
     }
-    if addr < crate::USER_ADDRESS_LIMIT && !crate::win32k_glue::is_client_page(ch.client_pi, page) {
-        trace_own_page(ch, ip, addr, fsr);
+    if addr < crate::USER_ADDRESS_LIMIT {
+        // The client's page or nobody's, never a page of win32k's own (#1049). Client execution
+        // belongs to the user callback dispatcher, never an NX data attachment.
+        return fsr & 0x10 == 0
+            && matches!(
+                crate::win32k_glue::map_csrss_page_into_win32k(
+                    page, ch.client_pi, ch.client_generation, ch.pml4, fsr & 2 != 0,
+                ),
+                Ok(true)
+            );
     }
-    if foreign {
-        pump_service_win32k_foreign_fault(ch, page, demand, fsr)
-    } else {
-        pump_map_win32k_private_page(ch, page)
-    }
+    trace_own_page(ch, ip, addr, fsr);
+    pump_map_win32k_private_page(ch, page)
 }
 
-/// win32k gets a page of its own at an address its client does not have. NT has no such page: an
-/// address of the client's there is an access violation. Shown to learn which are win32k's (#1049).
+/// Whether win32k's bad access is at an address its client could have named: not its client's
+/// page, and not in the executive's own bands, where a hole is a defect of ours.
+unsafe fn pump_unmapped_client_address(ch: &PumpChannel, addr: u64) -> bool {
+    use nt_executive_layout::root::{DISPLAY_WINDOW, FIXED_LOW};
+    (0x10000..crate::USER_ADDRESS_LIMIT).contains(&addr)
+        && !(FIXED_LOW.base..DISPLAY_WINDOW.base).contains(&addr)
+        && !crate::win32k_glue::is_client_page(ch.client_pi, addr & !0xFFF)
+}
+
+/// win32k gets a page of its own above the client's addresses, where NT has none. Shown to learn
+/// whether anything depends on it (#1049).
 #[cold]
 fn trace_own_page(ch: &PumpChannel, ip: u64, addr: u64, fsr: u64) {
     static COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -7365,9 +7373,13 @@ unsafe fn pump_client_view_refusal(
     if fsr & 0x10 != 0 {
         return None;
     }
-    match crate::win32k_glue::client_view_access(
+    let Some(access) = crate::win32k_glue::client_view_access(
         addr & !0xFFF, ch.client_pi, ch.client_generation, ch.pml4, fsr & 2 != 0,
-    )? {
+    ) else {
+        return pump_unmapped_client_address(ch, addr)
+            .then_some(Err(hosted_seh_pump::CpuFault::Exception));
+    };
+    match access {
         // MiAccessCheck decides for the calling thread, not for the process the executive is
         // serving, and takes the guard off a guard page.
         Err(
@@ -7395,35 +7407,6 @@ unsafe fn pump_client_view_refusal(
         ),
         _ => None,
     }
-}
-
-#[inline(never)]
-unsafe fn pump_service_win32k_foreign_fault(ch: &PumpChannel, page: u64, demand: u64, fsr: u64) -> bool {
-    // Client execution belongs to the user callback dispatcher, never an NX data attachment.
-    if fsr & 0x10 != 0 { return false; }
-    match crate::win32k_glue::map_csrss_page_into_win32k(page, ch.client_pi, ch.client_generation, ch.pml4, fsr & 2 != 0) {
-        Ok(true) => return true,
-        Err(_) => return false, // Managed-memory refusals must never enter private zero-fill.
-        Ok(false) => {}
-    }
-    let win32k_internal_low = page < 0x0000_0100_0000_0000 && page >= 0x10000;
-    if win32k_internal_low {
-        if crate::DEBUG_TRACE && demand < W32_FAULT_LOG_LIMIT {
-            crate::print_str(b"[w32disp] win32k-internal unbacked low VA 0x");
-            crate::print_hex((page >> 32) as u32);
-            crate::print_hex(page as u32);
-            crate::print_str(b" -> zero-fill (blit source buffer)\n");
-        }
-        return pump_map_win32k_private_page(ch, page);
-    }
-    crate::print_str(b"[w32disp] map_csrss_page_into_win32k FALSE page=0x");
-    crate::print_hex((page >> 32) as u32);
-    crate::print_hex(page as u32);
-    crate::print_str(b" client_pi=");
-    crate::print_u64(ch.client_pi);
-    crate::print_str(b"\n");
-    crate::win32k_glue::win32k_dispatch_backtrace();
-    false
 }
 
 #[inline(never)]
