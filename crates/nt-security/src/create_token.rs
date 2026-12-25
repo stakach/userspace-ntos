@@ -534,6 +534,7 @@ pub fn capture_token(
             originating_logon_session: Luid::new(0),
             audit_policy: crate::TokenAuditPolicy::default(),
             sandbox_inert: false,
+            low_box: None,
         },
         expiration_time,
         source,

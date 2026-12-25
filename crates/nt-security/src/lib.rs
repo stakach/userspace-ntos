@@ -44,6 +44,9 @@ mod token;
 mod token_compare;
 mod token_filter;
 mod token_info;
+mod token_low_box;
+#[cfg(test)]
+mod token_low_box_tests;
 mod token_set;
 
 pub use access_denial_ledger::{AccessDenialKey, AccessDenialLedger, AccessDenialReport};
@@ -168,7 +171,11 @@ pub use token_filter::{
     filter_access_token, TokenFilterRequest, DISABLE_MAX_PRIVILEGE, SANDBOX_INERT,
     TOKEN_FILTER_VALID_FLAGS,
 };
+pub use token_low_box::{
+    check_package_sid, LowBox, LowBoxId, STATUS_INVALID_PACKAGE_SID_LENGTH,
+};
 pub use token_info::{
+    encode_token_app_container_sid, encode_token_capabilities,
     encode_token_default_dacl, encode_token_group_entries, encode_token_groups,
     encode_token_groups_and_privileges, encode_token_owner, encode_token_restricted_sids,
     encode_token_statistics, token_information_class_is_queryable, InvalidTokenSid,
