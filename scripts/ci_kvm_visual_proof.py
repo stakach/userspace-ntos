@@ -1370,6 +1370,27 @@ def prove_command_prompt_search_result(image):
     return _prove_exact_command_query(image, result) if result.passed else result
 
 
+# Pinned LiberNT theme: a Start menu row fades from the panel color to these.
+_START_ROW_PANEL = (43, 43, 43)
+_START_ROW_BORDER = (104, 141, 178)
+_START_ROW_FILL = (64, 82, 100)
+
+
+def _start_row_highlighted(border, fill):
+    """Require one moment of the highlight's fade, past its middle, in every sample."""
+    if len(set(border)) != 1 or len(set(fill)) != 1:
+        return False
+
+    def matches(color, final, moment):
+        return all(abs(value - (start + moment * (end - start))) <= 1
+                   for value, start, end in zip(color, _START_ROW_PANEL, final))
+
+    blue, end = _START_ROW_PANEL[2], _START_ROW_BORDER[2]
+    moment = (border[0][2] - blue) / (end - blue)
+    return (0.5 <= moment <= 1 and matches(border[0], _START_ROW_BORDER, moment)
+            and matches(fill[0], _START_ROW_FILL, moment))
+
+
 def prove_hovered_command_prompt_search_result(before, expected_before_sha256, image):
     """Prove a selected search row when the measured pointer covers its letters.
 
@@ -1400,14 +1421,14 @@ def prove_hovered_command_prompt_search_result(before, expected_before_sha256, i
         offset = (y * width + x) * 3
         return frame[offset:offset + 3]
 
-    # Pinned LiberNT theme: the selected row has a blue border and fill.
+    # The selected row has a blue border and fill, possibly still fading in.
     # The pointer at (100,261) can cross the title, but not these anchors or
     # the Command Prompt icon. An unrelated foreground window fails this gate.
     border = ((7, 240), (243, 240), (7, 263), (243, 263))
     fill = ((10, 250), (15, 250), (200, 250), (242, 250))
     icon = ((25, 247), (28, 250), (30, 250), (33, 253), (36, 257))
-    selected = (all(pixel(pixels, x, y) == bytes((104, 141, 178)) for x, y in border)
-                and all(pixel(pixels, x, y) == bytes((64, 82, 100)) for x, y in fill)
+    selected = (_start_row_highlighted([tuple(pixel(pixels, x, y)) for x, y in border],
+                                       [tuple(pixel(pixels, x, y)) for x, y in fill])
                 and all(pixel(pixels, x, y) == pixel(prior_pixels, x, y)
                         for x, y in icon))
     if not selected:

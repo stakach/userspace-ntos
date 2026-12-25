@@ -78,7 +78,8 @@ class KeyboardClassReceiptTests(unittest.TestCase):
                             if step.name == "command-prompt")
         runner._rearm_command_prompt_search("step-6-neutral.ppm")
 
-        self.assertEqual(receipts, [(True, 0), (False, 1)])
+        # The first Esc clears the typed query, the second closes the menu.
+        self.assertEqual(receipts, [(True, 0), (False, 1)] * 2)
         self.assertEqual(script.steps[runner.index].name, "start-menu")
         self.assertEqual(runner.search_result_rearms, 1)
 
