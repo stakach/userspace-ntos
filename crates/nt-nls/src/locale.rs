@@ -31,8 +31,10 @@ pub struct LocaleString<'a>(&'a [u8]);
 impl<'a> LocaleString<'a> {
     pub fn units(self) -> impl Iterator<Item = u16> + Clone + 'a {
         self.0
-            .chunks_exact(2)
-            .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|unit| u16::from_le_bytes(*unit))
     }
 
     /// Length in UTF-16 units.
