@@ -326,6 +326,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "nt-ctype"
+version = "0.1.0"
+
+[[package]]
 name = "nt-delay-execution"
 version = "0.1.0"
 dependencies = [
@@ -603,6 +607,7 @@ version = "0.1.0"
 dependencies = [
  "nt-alpc-abi",
  "nt-compat-exports",
+ "nt-ctype",
  "nt-kernel-exec",
  "nt-nls",
  "nt-ntdll-layout",

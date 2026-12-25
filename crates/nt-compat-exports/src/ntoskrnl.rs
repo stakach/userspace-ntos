@@ -25,6 +25,12 @@ pub const NTOSKRNL: &[ExportDescriptor] = &[
     e("PsGetProcessSessionId", Implemented, "reads the exact published EPROCESS session through the authenticated hosted-driver Ps broker"),
     // --- device / symlink / IRP (implemented by the runtime, M6–M7) ---
     e("IoCreateDevice", Implemented, ""),
+    e("ExAcquireFastMutexUnsafe", Implemented, "leaves the IRQL to a caller that already blocks APCs"),
+    e("ExReleaseFastMutexUnsafe", Implemented, "leaves the IRQL to a caller that already blocks APCs"),
+    e("atoi", Implemented, ""),
+    e("islower", Implemented, "ASCII"),
+    e("isspace", Implemented, "ASCII"),
+    e("isxdigit", Implemented, "ASCII"),
     e("IoCreateDeviceSecure", Implemented, "takes the WDK device SDDL subset or the device class overrides; malformed security makes no device"),
     e("IoValidateDeviceIoControlAccess", Implemented, "reads the access the sender's handle holds from the stack flags; kernel requests pass"),
     e("SeLocateProcessImageName", Implemented, "names the File a process was created from; a process without one has no name"),

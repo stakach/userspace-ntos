@@ -26,83 +26,11 @@ pub fn memchr(haystack: &[u8], c: u8, n: usize) -> Option<usize> {
 
 // --- ASCII ctype ------------------------------------------------------------------------------
 
-pub fn ascii_is_ascii(c: i32) -> bool {
-    (0..=0x7F).contains(&c)
-}
-
-pub fn ascii_to_ascii(c: i32) -> i32 {
-    c & 0x7F
-}
-
-pub fn ascii_tolower(c: i32) -> i32 {
-    if ascii_is_upper(c) {
-        c + 0x20
-    } else {
-        c
-    }
-}
-
-pub fn ascii_toupper(c: i32) -> i32 {
-    if ascii_is_lower(c) {
-        c - 0x20
-    } else {
-        c
-    }
-}
-
-pub fn ascii_is_alpha(c: i32) -> bool {
-    ascii_is_upper(c) || ascii_is_lower(c)
-}
-
-pub fn ascii_is_digit(c: i32) -> bool {
-    (b'0' as i32..=b'9' as i32).contains(&c)
-}
-
-pub fn ascii_is_alnum(c: i32) -> bool {
-    ascii_is_alpha(c) || ascii_is_digit(c)
-}
-
-pub fn ascii_is_cntrl(c: i32) -> bool {
-    (0..=0x1F).contains(&c) || c == 0x7F
-}
-
-pub fn ascii_is_graph(c: i32) -> bool {
-    (0x21..=0x7E).contains(&c)
-}
-
-pub fn ascii_is_print(c: i32) -> bool {
-    (0x20..=0x7E).contains(&c)
-}
-
-pub fn ascii_is_punct(c: i32) -> bool {
-    ascii_is_graph(c) && !ascii_is_alnum(c)
-}
-
-pub fn ascii_is_space(c: i32) -> bool {
-    matches!(c, 0x09..=0x0D | 0x20)
-}
-
-pub fn ascii_is_upper(c: i32) -> bool {
-    (b'A' as i32..=b'Z' as i32).contains(&c)
-}
-
-pub fn ascii_is_lower(c: i32) -> bool {
-    (b'a' as i32..=b'z' as i32).contains(&c)
-}
-
-pub fn ascii_is_xdigit(c: i32) -> bool {
-    ascii_is_digit(c)
-        || (b'A' as i32..=b'F' as i32).contains(&c)
-        || (b'a' as i32..=b'f' as i32).contains(&c)
-}
-
-pub fn ascii_is_csymf(c: i32) -> bool {
-    ascii_is_alpha(c) || c == b'_' as i32
-}
-
-pub fn ascii_is_csym(c: i32) -> bool {
-    ascii_is_csymf(c) || ascii_is_digit(c)
-}
+pub use nt_ctype::{
+    ascii_is_alnum, ascii_is_alpha, ascii_is_ascii, ascii_is_cntrl, ascii_is_csym, ascii_is_csymf,
+    ascii_is_digit, ascii_is_graph, ascii_is_lower, ascii_is_print, ascii_is_punct, ascii_is_space,
+    ascii_is_upper, ascii_is_xdigit, ascii_to_ascii, ascii_tolower, ascii_toupper,
+};
 
 pub fn wide_ascii_is_alpha(c: i32) -> bool {
     ascii_is_alpha(c)
@@ -421,24 +349,7 @@ pub fn wcsstr(hay: &[u16], needle: &[u16]) -> Option<usize> {
 
 /// `atoi`: parse a leading signed decimal.
 pub fn atoi(s: &[u8]) -> i32 {
-    let n = strlen(s);
-    let mut i = 0;
-    while i < n && ascii_is_space(s[i] as i32) {
-        i += 1;
-    }
-    let (neg, start) = match s.get(i) {
-        Some(b'-') => (true, i + 1),
-        Some(b'+') => (false, i + 1),
-        _ => (false, i),
-    };
-    let mut acc: i64 = 0;
-    let mut j = start;
-    while j < n && s[j].is_ascii_digit() {
-        acc = acc.saturating_mul(10).saturating_add((s[j] - b'0') as i64);
-        j += 1;
-    }
-    let v = if neg { -acc } else { acc };
-    v.clamp(i32::MIN as i64, i32::MAX as i64) as i32
+    nt_ctype::atoi(s.iter().copied())
 }
 
 /// `atol`: parse a leading signed decimal long. Windows `long` is 32-bit; return widened to i64.

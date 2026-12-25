@@ -898,6 +898,10 @@ mod hosted_driver_zw_terminate_process;
 mod hosted_driver_rtl_create_user_thread;
 #[path = "hosted_driver_kmutex.rs"]
 mod hosted_driver_kmutex;
+#[path = "hosted_driver_ctype.rs"]
+mod hosted_driver_ctype;
+#[path = "hosted_driver_fast_mutex.rs"]
+mod hosted_driver_fast_mutex;
 #[path = "hosted_driver_guarded_mutex.rs"]
 mod hosted_driver_guarded_mutex;
 #[path = "hosted_secure_device.rs"]
@@ -16808,129 +16812,6 @@ extern "win64" fn hosted_irq_lane_component_entry(arena_va: u64) -> ! {
             )
         };
     }
-}
-
-fn hosted_fast_mutex_failure(mutex: u64, status: i32) -> ! {
-    // A failed kernel wait means ownership cannot be established. Continuing would silently break
-    // mutual exclusion, so fail closed through the driver's normal bugcheck boundary.
-    s_ke_bug_check_ex(
-        0xC4,
-        0x4654_4D58,
-        mutex,
-        status as u32 as u64,
-        hosted_thread_correlation(),
-    );
-    loop {
-        crate::yield_now();
-    }
-}
-
-/// `VOID ExInitializeFastMutex(PFAST_MUTEX)` using the NT5 x64 layout.
-extern "win64" fn s_ex_initialize_fast_mutex(mutex: u64) {
-    if mutex == 0 {
-        return;
-    }
-    unsafe {
-        use nt_kernel_exec::executive_sync::fast_mutex_layout;
-        write_unaligned((mutex + fast_mutex_layout::COUNT as u64) as *mut i32, 1);
-        write_unaligned((mutex + fast_mutex_layout::OWNER as u64) as *mut u64, 0);
-        write_unaligned(
-            (mutex + fast_mutex_layout::CONTENTION as u64) as *mut u32,
-            0,
-        );
-        s_ke_initialize_event(mutex + fast_mutex_layout::EVENT as u64, 1, 0);
-        write_unaligned(
-            (mutex + fast_mutex_layout::OLD_IRQL as u64) as *mut u32,
-            PASSIVE_LEVEL as u32,
-        );
-    }
-}
-
-/// `VOID ExAcquireFastMutex(PFAST_MUTEX)`.
-extern "win64" fn s_ex_acquire_fast_mutex(mutex: u64) {
-    if mutex == 0 {
-        hosted_fast_mutex_failure(mutex, STATUS_INVALID_PARAMETER);
-    }
-    let old_irql = unsafe { hosted_raise_irql(APC_LEVEL) };
-    let current_thread = hosted_thread_correlation();
-    if current_thread == 0 {
-        unsafe { hosted_lower_irql(old_irql) };
-        hosted_fast_mutex_failure(mutex, STATUS_INVALID_HANDLE);
-    }
-    use nt_kernel_exec::executive_sync::fast_mutex_layout;
-    let count = unsafe { &*((mutex + fast_mutex_layout::COUNT as u64) as *const AtomicI32) };
-    if count.fetch_sub(1, Ordering::SeqCst) != 1 {
-        let contention =
-            unsafe { &*((mutex + fast_mutex_layout::CONTENTION as u64) as *const AtomicU32) };
-        contention.fetch_add(1, Ordering::Relaxed);
-        let status =
-            s_ke_wait_for_single_object(mutex + fast_mutex_layout::EVENT as u64, 0, 0, 0, 0);
-        if status != STATUS_SUCCESS {
-            unsafe { hosted_lower_irql(old_irql) };
-            hosted_fast_mutex_failure(mutex, status);
-        }
-    }
-    unsafe {
-        write_unaligned(
-            (mutex + fast_mutex_layout::OWNER as u64) as *mut u64,
-            current_thread,
-        );
-        write_unaligned(
-            (mutex + fast_mutex_layout::OLD_IRQL as u64) as *mut u32,
-            old_irql as u32,
-        );
-    }
-}
-
-/// `VOID ExReleaseFastMutex(PFAST_MUTEX)`.
-extern "win64" fn s_ex_release_fast_mutex(mutex: u64) {
-    if mutex == 0 {
-        hosted_fast_mutex_failure(mutex, STATUS_INVALID_PARAMETER);
-    }
-    use nt_kernel_exec::executive_sync::fast_mutex_layout;
-    let old_irql = unsafe {
-        write_unaligned((mutex + fast_mutex_layout::OWNER as u64) as *mut u64, 0);
-        read_unaligned((mutex + fast_mutex_layout::OLD_IRQL as u64) as *const u32) as u8
-    };
-    let count = unsafe { &*((mutex + fast_mutex_layout::COUNT as u64) as *const AtomicI32) };
-    if count.fetch_add(1, Ordering::SeqCst) < 0 {
-        let _ = s_ke_set_event(mutex + fast_mutex_layout::EVENT as u64, 0, 0);
-    }
-    unsafe { hosted_lower_irql(old_irql) };
-}
-
-/// `BOOLEAN ExTryToAcquireFastMutex(PFAST_MUTEX)`.
-extern "win64" fn s_ex_try_to_acquire_fast_mutex(mutex: u64) -> u8 {
-    if mutex == 0 {
-        return 0;
-    }
-    use nt_kernel_exec::executive_sync::fast_mutex_layout;
-    let old_irql = unsafe { hosted_raise_irql(APC_LEVEL) };
-    let count = unsafe { &*((mutex + fast_mutex_layout::COUNT as u64) as *const AtomicI32) };
-    if count
-        .compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        unsafe { hosted_lower_irql(old_irql) };
-        return 0;
-    }
-    let current_thread = hosted_thread_correlation();
-    if current_thread == 0 {
-        count.store(1, Ordering::SeqCst);
-        unsafe { hosted_lower_irql(old_irql) };
-        return 0;
-    }
-    unsafe {
-        write_unaligned(
-            (mutex + fast_mutex_layout::OWNER as u64) as *mut u64,
-            current_thread,
-        );
-        write_unaligned(
-            (mutex + fast_mutex_layout::OLD_IRQL as u64) as *mut u32,
-            old_irql as u32,
-        );
-    }
-    1
 }
 
 /// `KIRQL KeGetCurrentIrql()`.
@@ -40196,6 +40077,22 @@ fn register_fsd_trampolines() -> bool {
         "RtlCompareMemory",
         s_rtl_compare_memory as *const () as usize as u64,
     );
+    reg.bind(
+        "atoi",
+        hosted_driver_ctype::to_int as *const () as usize as u64,
+    );
+    reg.bind(
+        "islower",
+        hosted_driver_ctype::is_lower as *const () as usize as u64,
+    );
+    reg.bind(
+        "isspace",
+        hosted_driver_ctype::is_space as *const () as usize as u64,
+    );
+    reg.bind(
+        "isxdigit",
+        hosted_driver_ctype::is_xdigit as *const () as usize as u64,
+    );
     reg.bind("strlen", s_strlen as *const () as usize as u64);
     reg.bind("strcpy", s_strcpy as *const () as usize as u64);
     reg.bind("strcmp", s_strcmp as *const () as usize as u64);
@@ -40658,19 +40555,27 @@ fn register_fsd_trampolines() -> bool {
     );
     reg.bind(
         "ExInitializeFastMutex",
-        s_ex_initialize_fast_mutex as *const () as usize as u64,
+        hosted_driver_fast_mutex::initialize as *const () as usize as u64,
     );
     reg.bind(
         "ExAcquireFastMutex",
-        s_ex_acquire_fast_mutex as *const () as usize as u64,
+        hosted_driver_fast_mutex::acquire as *const () as usize as u64,
     );
     reg.bind(
         "ExReleaseFastMutex",
-        s_ex_release_fast_mutex as *const () as usize as u64,
+        hosted_driver_fast_mutex::release as *const () as usize as u64,
+    );
+    reg.bind(
+        "ExAcquireFastMutexUnsafe",
+        hosted_driver_fast_mutex::acquire_unsafe as *const () as usize as u64,
+    );
+    reg.bind(
+        "ExReleaseFastMutexUnsafe",
+        hosted_driver_fast_mutex::release_unsafe as *const () as usize as u64,
     );
     reg.bind(
         "ExTryToAcquireFastMutex",
-        s_ex_try_to_acquire_fast_mutex as *const () as usize as u64,
+        hosted_driver_fast_mutex::try_acquire as *const () as usize as u64,
     );
     reg.bind("KeInitializeMutex",
         hosted_driver_kmutex::initialize as *const () as usize as u64);
@@ -41088,18 +40993,11 @@ fn lookup_videoprt_export(name: &str) -> Option<u64> {
 }
 
 unsafe fn log_unresolved_driver_import(dll: &str, name: &str) {
-    if DRIVER_UNRESOLVED_IMPORTS_LOGGED < 48 {
-        DRIVER_UNRESOLVED_IMPORTS_LOGGED += 1;
-        print_str(b"[driver-import] unresolved ");
-        for &b in dll.as_bytes() {
-            debug_put_char(b);
-        }
-        debug_put_char(b'!');
-        for &b in name.as_bytes() {
-            debug_put_char(b);
-        }
-        print_str(b"\n");
-    }
+    print_str(b"[driver-import] unresolved ");
+    print_str(dll.as_bytes());
+    debug_put_char(b'!');
+    print_str(name.as_bytes());
+    print_str(b"\n");
 }
 
 unsafe fn log_provider_domain_export_thunk_missing(
@@ -45156,6 +45054,8 @@ unsafe fn load_pe_into(
     }
 
     // Patch the IAT: resolve each provider DLL + import name through `resolve`.
+    // Every import without an export is reported before the image is refused.
+    let mut unresolved = false;
     let imp_rva = read_unaligned((opt + 112 + 8) as *const u32) as u64;
     if imp_rva != 0 {
         let mut desc_rva = imp_rva;
@@ -45201,16 +45101,26 @@ unsafe fn load_pe_into(
                 let mut name_buf = [0u8; 128];
                 let name =
                     read_pe_ascii(dst_va, cap, thunk & 0x7FFF_FFFF_FFFF_FFFF, 2, &mut name_buf)?;
-                let resolution = resolver.resolve_import(DriverImportRequest {
+                match resolver.resolve_import(DriverImportRequest {
                     dll,
                     name,
                     iat_slot_rva: slot_rva,
-                })?;
-                write_unaligned((dst_va + slot_rva) as *mut u64, resolution.iat_value());
+                }) {
+                    Some(resolution) => {
+                        write_unaligned((dst_va + slot_rva) as *mut u64, resolution.iat_value())
+                    }
+                    None => {
+                        unresolved = true;
+                    }
+                }
                 k = k.checked_add(1)?;
             }
             desc_rva = desc_rva.checked_add(20)?;
         }
+    }
+
+    if unresolved {
+        return None;
     }
 
     Some((entry_rva, size_of_image))
