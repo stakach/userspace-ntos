@@ -4,7 +4,7 @@
 //! callback that is still running.
 
 use nt_kernel_exec::hosted_process_exit_notify::{
-    CallbackInvocation, ProcessExitDispatchResult, ProcessExitDrain, ProcessExitHost,
+    CallbackAttempt, CallbackInvocation, ProcessExitDispatchResult, ProcessExitDrain, ProcessExitHost,
     ProcessExitRow, RunningProcessExit,
 };
 
@@ -21,6 +21,9 @@ struct Model {
     resumed: Vec<u32>,
     completed: Vec<u32>,
     uncertain_resume: bool,
+    /// How many attempts the busy provider refuses before it lets one in.
+    refusals: u32,
+    released: Vec<u32>,
 }
 
 impl Model {
@@ -40,6 +43,10 @@ impl ProcessExitHost<u32, Call> for Model {
         Some(ticket)
     }
     fn dispatch(&mut self, ticket: &u32) -> ProcessExitDispatchResult<u32, Call> {
+        if self.refusals != 0 {
+            self.refusals -= 1;
+            return ProcessExitDispatchResult::NotEntered;
+        }
         let (_, turns) = self.queue.remove(0);
         self.entered.push(*ticket);
         let call = Call { ticket: *ticket, turns_left: turns };
@@ -59,6 +66,10 @@ impl ProcessExitHost<u32, Call> for Model {
     }
     fn complete(&mut self, ticket: u32) -> Result<(), u32> {
         self.completed.push(ticket);
+        Ok(())
+    }
+    fn release(&mut self, ticket: u32) -> Result<(), u32> {
+        self.released.push(ticket);
         Ok(())
     }
 }
@@ -82,7 +93,7 @@ impl RunningProcessExitProbe {
             callback: 0x1010, process_id: 4, process_object: 0x9000,
         };
         match binding.plan_exit(delivery, binding)?
-            .execute(|_, _| Ok::<_, u32>(CallbackInvocation::Running(call)), || Ok(()))
+            .execute(|_, _| Ok::<_, u32>(CallbackAttempt::Entered(CallbackInvocation::Running(call))), || Ok(()))
         {
             ProcessExitDispatchResult::CallbackRunning(running) => Some(running),
             _ => None,
@@ -137,4 +148,22 @@ fn an_uncertain_resume_retains_its_ticket_unacknowledged() {
     assert_eq!(host.completed, Vec::<u32>::new());
     assert_eq!(host.claimed, [1]);
     assert!(!row.is_running());
+}
+
+/// The provider was busy and refused the call before entering it (#1132).
+#[test]
+fn a_callback_that_was_not_entered_is_released_and_sent_on_a_later_drain() {
+    let mut row = ProcessExitRow::new();
+    let mut host = Model { queue: vec![(1, 0), (2, 0)], refusals: 2, ..Model::default() };
+    // One attempt per drain: the ticket goes back, and no later ticket overtakes it.
+    assert_eq!(row.drain(&mut host), ProcessExitDrain::Deferred);
+    assert_eq!(row.drain(&mut host), ProcessExitDrain::Deferred);
+    assert_eq!(host.released, [1, 1]);
+    assert_eq!(host.entered, Vec::<u32>::new());
+    assert_eq!(host.completed, Vec::<u32>::new());
+    assert!(!row.is_running());
+
+    assert_eq!(row.drain(&mut host), ProcessExitDrain::Idle);
+    assert_eq!(host.entered, [1, 2]);
+    assert_eq!(host.completed, [1, 2]);
 }

@@ -6,7 +6,8 @@
 
 use super::*;
 use nt_kernel_exec::hosted_process_exit_notify::{
-    CallbackInvocation, HostedImageIdentity, HostedProcessExitDelivery, HostedProcessNotifyBinding,
+    CallbackAttempt, CallbackInvocation, HostedImageIdentity, HostedProcessExitDelivery,
+    HostedProcessNotifyBinding,
     HostedProcessNotifyTransport, ProcessExitDispatchResult, ProcessExitDrain, ProcessExitHost,
     ProcessExitRow, ProcessNotifyRegisterError, RunningProcessExit,
 };
@@ -264,6 +265,10 @@ impl ProcessExitHost<nt_process::ProcessExitNotification, RunningComponentTarget
     fn complete(&mut self, ticket: nt_process::ProcessExitNotification) -> Result<(), i32> {
         complete_exit_notification(self.pm, ticket).map_err(|status| status as i32)
     }
+
+    fn release(&mut self, ticket: nt_process::ProcessExitNotification) -> Result<(), i32> {
+        self.pm.release_process_exit_notification(ticket).map_err(|status| status as i32)
+    }
 }
 
 /// Drain the exit callbacks one turn (#420). A running callback is resumed first and keeps its
@@ -279,7 +284,9 @@ unsafe fn callback_invocation(
 ) -> Result<CallbackInvocation<RunningComponentTarget>, i32> {
     match target {
         RootComponentTarget::Returned(Ok(_)) => Ok(CallbackInvocation::Returned),
-        RootComponentTarget::Returned(Err(_)) => Err(STATUS_UNSUCCESSFUL),
+        // Refused answers only a first attempt; a callback that ran cannot become unentered.
+        RootComponentTarget::Returned(Err(_)) | RootComponentTarget::Refused =>
+            Err(STATUS_UNSUCCESSFUL),
         RootComponentTarget::Running(running) => Ok(CallbackInvocation::Running(running)),
     }
 }
@@ -291,8 +298,9 @@ unsafe fn release_process_object(process_object: u64) -> Result<(), i32> {
     }).map_err(|status| status as i32)
 }
 
-/// Enter one already-claimed PM ticket's callback under a root row. `Err` is a refusal before
-/// the provider is entered; the ticket then stays in flight and is never retried.
+/// Enter one already-claimed PM ticket's callback under a root row. `NotEntered` is a busy
+/// provider, whose ticket is sent again. `Err` is an identity or projection that no longer
+/// holds; that ticket stays in flight and is never retried.
 unsafe fn dispatch_exit_notification(
     row: &component_scheduler::service_continuation::RootRow,
     ticket: nt_process::ProcessExitNotification,
@@ -314,6 +322,14 @@ unsafe fn dispatch_exit_notification(
     }.ok_or(STATUS_INVALID_HANDLE)?;
     if transport(inst) != live_binding.transport || !inst.ready || inst.faulted {
         return Err(STATUS_INVALID_HANDLE);
+    }
+    // Preparing the call writes the request page, which a parked dispatch still owns.
+    let route = hosted_ingress_sources::primary_route(registration.instance)
+        .ok_or(STATUS_INVALID_HANDLE)?;
+    match crate::spawn_hosts::shared_ingress::owner::runtime::local_admission_readiness(route) {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => return Ok(ProcessExitDispatchResult::NotEntered),
+        Err(_) => return Err(STATUS_INVALID_HANDLE),
     }
     let view = HostedProcessExitDelivery {
         owner: nt_kernel_exec::hosted_process_exit_notify::HostedProcessNotifyOwner {
@@ -356,11 +372,15 @@ unsafe fn dispatch_exit_notification(
     }).map_err(|status| status as i32);
     projected?;
     Ok(plan.execute(
-        |call, _transport| callback_invocation(dispatch_hosted_component_target_at_root(
+        |call, _transport| match dispatch_hosted_component_target_at_root(
             row, registration.instance, inst, code, call.callback,
             [call.process_object, u64::from(call.process_id), call.create_info, 0],
             crate::initial_system_driver_caller(),
-        )),
+        ) {
+            RootComponentTarget::Refused => release_process_object(ticket.process_object)
+                .map(|()| CallbackAttempt::NotEntered),
+            entered => callback_invocation(entered).map(CallbackAttempt::Entered),
+        },
         || release_process_object(ticket.process_object),
     ))
 }
