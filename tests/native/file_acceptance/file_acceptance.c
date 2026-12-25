@@ -23,6 +23,13 @@ IMPORT NTSTATUS NtOpenFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BL
 IMPORT NTSTATUS NtCreateNamedPipeFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
                                       uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
                                       uint32_t, uint32_t, uint32_t, int64_t *);
+IMPORT NTSTATUS NtQuerySecurityObject(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
+IMPORT NTSTATUS NtSetSecurityObject(HANDLE, uint32_t, void *);
+IMPORT NTSTATUS NtFsControlFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, uint32_t,
+                                void *, uint32_t, void *, uint32_t);
+IMPORT NTSTATUS NtSetInformationThread(HANDLE, uint32_t, void *, uint32_t);
+IMPORT NTSTATUS NtOpenThreadToken(HANDLE, uint32_t, uint8_t, HANDLE *);
+IMPORT NTSTATUS NtQueryInformationToken(HANDLE, uint32_t, void *, uint32_t, uint32_t *);
 IMPORT NTSTATUS NtCreateMailslotFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
                                      uint32_t, uint32_t, uint32_t, int64_t *);
 IMPORT NTSTATUS NtReadFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, uint32_t, int64_t *, uint32_t *);
@@ -633,6 +640,150 @@ static void named_pipe_cases(void)
     ++completed;
 }
 
+/* Self-relative descriptors with only a DACL: one grants nothing, one lets SYSTEM read. */
+static const unsigned char deny_all[28] = {
+    1, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0,
+    2, 0, 8, 0, 0, 0, 0, 0,
+};
+static const unsigned char system_reads[48] = {
+    1, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0,
+    2, 0, 28, 0, 1, 0, 0, 0,
+    0, 0, 20, 0, 0x89, 0x00, 0x12, 0x00, 1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0,
+};
+
+/* The pipe driver keeps the creator's descriptor and checks each client against it. */
+static void pipe_security_case(void)
+{
+    int64_t default_timeout = -10000000;
+    uint16_t units[128];
+    UNICODE_STRING name = string("\\Device\\NamedPipe\\ntos-acceptance-denied", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &name), client_oa = oa;
+    oa.SecurityDescriptor = (void *)deny_all;
+    HANDLE server = 0, client = (HANDLE)SENTINEL; IO_STATUS_BLOCK iosb = untouched();
+    status("pipe-denied-create", NtCreateNamedPipeFile(&server, 0x0016019f, &oa, &iosb, 3, 2,
+           SYNC_NONALERT, 0, 0, 0, 1, 0x200, 0x200, &default_timeout), SUCCESS);
+    status("pipe-denied-client", NtOpenFile(&client, 0x0012019f, &client_oa, &iosb, 3,
+           SYNC_NONALERT), ACCESS_DENIED);
+    eq("pipe-denied-client", "handle-unchanged", (uintptr_t)client, SENTINEL);
+    unsigned char descriptor[64]; uint32_t length = 0;
+    fill(descriptor, sizeof(descriptor), 0xab);
+    status("pipe-denied-length", NtQuerySecurityObject(server, 4, descriptor, 0, &length),
+           (NTSTATUS)0xc0000023u);
+    eq("pipe-denied-length", "length", length, sizeof(deny_all));
+    eq("pipe-denied-length", "untouched", descriptor[0], 0xab);
+    status("pipe-denied-query", NtQuerySecurityObject(server, 4, descriptor,
+           sizeof(descriptor), &length), SUCCESS);
+    eq("pipe-denied-query", "content", same(descriptor, deny_all, sizeof(deny_all)), 1);
+    eq("pipe-denied-query", "tail-untouched", descriptor[sizeof(deny_all)], 0xab);
+    /* The same pipe lets SYSTEM read once its DACL says so. */
+    status("pipe-denied-set", NtSetSecurityObject(server, 4, (void *)system_reads), SUCCESS);
+    status("pipe-denied-reopen", NtOpenFile(&client, 0x00120089, &client_oa, &iosb, 3,
+           SYNC_NONALERT), SUCCESS);
+    status("pipe-denied-reopen", NtClose(client), SUCCESS);
+    status("pipe-denied-create", NtClose(server), SUCCESS);
+
+    name = string("\\Device\\NamedPipe\\ntos-acceptance-read-only", units);
+    oa.SecurityDescriptor = (void *)system_reads; iosb = untouched();
+    status("pipe-reader-create", NtCreateNamedPipeFile(&server, 0x0012019f, &oa, &iosb, 3, 2,
+           SYNC_NONALERT, 0, 0, 0, 1, 0x200, 0x200, &default_timeout), SUCCESS);
+    status("pipe-reader-write", NtOpenFile(&client, 0x0012019f, &client_oa, &iosb, 3,
+           SYNC_NONALERT), ACCESS_DENIED);
+    status("pipe-reader-read", NtOpenFile(&client, 0x00120089, &client_oa, &iosb, 3,
+           SYNC_NONALERT), SUCCESS);
+    status("pipe-reader-read", NtClose(client), SUCCESS);
+    status("pipe-reader-create", NtClose(server), SUCCESS);
+    ++completed;
+}
+
+/* SECURITY_QUALITY_OF_SERVICE: how far a server may act as this client. */
+typedef struct { uint32_t Length, Level; uint8_t Dynamic, EffectiveOnly; } CLIENT_QOS;
+_Static_assert(sizeof(CLIENT_QOS) == 12, "AMD64 SECURITY_QUALITY_OF_SERVICE");
+
+static NTSTATUS impersonate_token(HANDLE token)
+{ return NtSetInformationThread(CURRENT_THREAD, 5, &token, sizeof(token)); }
+
+/* Let the pipe's server act as its client, then report whose token its thread had. */
+static void impersonated_client(HANDLE server, const char *name, uint32_t rid, uint32_t level)
+{
+    IO_STATUS_BLOCK iosb = untouched(); HANDLE token = 0;
+    _Alignas(8) unsigned char user[64]; uint32_t length = 0, actual_level = UINT32_MAX;
+    fill(user, sizeof(user), 0xab);
+    NTSTATUS impersonated = NtFsControlFile(server, 0, 0, 0, &iosb, 0x0011001c, 0, 0, 0, 0);
+    NTSTATUS opened = NtOpenThreadToken(CURRENT_THREAD, 8, 1, &token);
+    /* Reports need the process's own identity again. */
+    NTSTATUS reverted = impersonate_token(0);
+    status(name, impersonated, SUCCESS);
+    status(name, opened, SUCCESS);
+    status(name, reverted, SUCCESS);
+    status(name, NtQueryInformationToken(token, 1, user, sizeof(user), &length), SUCCESS);
+    eq(name, "user-rid", u32(user + 16 + 8), rid);
+    status(name, NtQueryInformationToken(token, 9, &actual_level, 4, &length), SUCCESS);
+    eq(name, "level", actual_level, level);
+    status(name, NtClose(token), SUCCESS);
+}
+
+/* A server gets the identity its client had, and no more of it than the client allows. */
+static void pipe_impersonation_case(void)
+{
+    static uint8_t local_service[12] = {1, 1, 0, 0, 0, 0, 0, 5, 19, 0, 0, 0};
+    uint8_t was_enabled = 0, previous = 0;
+    status("pipe-client-privilege", RtlAdjustPrivilege(2, 1, 0, &was_enabled), SUCCESS);
+    CLIENT_QOS token_qos = {12, 2, 0, 0};
+    OBJECT_ATTRIBUTES token_oa = attributes(0, 0);
+    token_oa.SecurityQualityOfService = &token_qos;
+    LUID authentication = {0x3e7, 0};
+    int64_t expiration = INT64_MAX;
+    TOKEN_USER_INPUT user = {local_service, 0, 0};
+    TOKEN_GROUPS_EMPTY groups = {0, 0};
+    TOKEN_PRIVILEGES_EMPTY privileges = {0};
+    TOKEN_PRIMARY_GROUP_INPUT primary = {local_service};
+    TOKEN_SOURCE_INPUT source = {{'N','t','o','s','T','e','s','t'}, {0x78a, 0}};
+    HANDLE other = 0;
+    status("pipe-client-token", NtCreateToken(&other, TOKEN_ALL_ACCESS, &token_oa, 2,
+           &authentication, &expiration, &user, &groups, &privileges, 0, &primary, 0, &source), SUCCESS);
+    status("pipe-client-privilege", RtlAdjustPrivilege(2, was_enabled, 0, &previous), SUCCESS);
+
+    int64_t default_timeout = -10000000;
+    uint16_t units[128];
+    UNICODE_STRING name = string("\\Device\\NamedPipe\\ntos-acceptance-client", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &name), client_oa = oa;
+    HANDLE server = 0, client = 0, none = (HANDLE)SENTINEL; IO_STATUS_BLOCK iosb = untouched();
+    unsigned char bytes[4];
+
+    /* Without a quality of service the server follows whoever wrote last. */
+    status("pipe-dynamic-create", NtCreateNamedPipeFile(&server, 0x0012019f, &oa, &iosb, 3, 2,
+           SYNC_NONALERT, 0, 0, 0, 1, 0x200, 0x200, &default_timeout), SUCCESS);
+    status("pipe-dynamic-open", NtOpenFile(&client, 0x0012019f, &client_oa, &iosb, 3,
+           SYNC_NONALERT), SUCCESS);
+    status("pipe-dynamic-early", NtFsControlFile(server, 0, 0, 0, &iosb, 0x0011001c, 0, 0, 0, 0),
+           (NTSTATUS)0xc000010du);
+    NTSTATUS assumed = impersonate_token(other);
+    NTSTATUS written = NtWriteFile(client, 0, 0, 0, &iosb, (void *)payload, 4, 0, 0);
+    NTSTATUS reverted = impersonate_token(0);
+    status("pipe-dynamic-write", assumed, SUCCESS);
+    status("pipe-dynamic-write", written, SUCCESS);
+    status("pipe-dynamic-write", reverted, SUCCESS);
+    status("pipe-dynamic-read", NtReadFile(server, 0, 0, 0, &iosb, bytes, 4, 0, 0), SUCCESS);
+    impersonated_client(server, "pipe-dynamic-client", 19, 2);
+    status("pipe-dynamic-reverted", NtOpenThreadToken(CURRENT_THREAD, 8, 1, &none),
+           (NTSTATUS)0xc000007cu);
+    status("pipe-dynamic-open", NtClose(client), SUCCESS);
+    status("pipe-dynamic-create", NtClose(server), SUCCESS);
+    status("pipe-client-token", NtClose(other), SUCCESS);
+
+    /* A client that allows identification keeps the server from acting as it. */
+    CLIENT_QOS identify = {12, 1, 0, 1};
+    client_oa.SecurityQualityOfService = &identify;
+    status("pipe-identify-create", NtCreateNamedPipeFile(&server, 0x0012019f, &oa, &iosb, 3, 2,
+           SYNC_NONALERT, 0, 0, 0, 1, 0x200, 0x200, &default_timeout), SUCCESS);
+    status("pipe-identify-open", NtOpenFile(&client, 0x0012019f, &client_oa, &iosb, 3,
+           SYNC_NONALERT), SUCCESS);
+    impersonated_client(server, "pipe-identify-client", 18, 1);
+    status("pipe-identify-open", NtClose(client), SUCCESS);
+    status("pipe-identify-create", NtClose(server), SUCCESS);
+    ++completed;
+}
+
 /* A server that never waits: an empty mailslot answers IO_TIMEOUT at once. */
 static void mailslot_case(void)
 {
@@ -867,8 +1018,10 @@ void NtProcessStartup(void *peb)
     named_token_case();
     keyed_cross_object_case();
     named_pipe_cases();
+    pipe_security_case();
+    pipe_impersonation_case();
     mailslot_case();
-    eq("PASS", "cases", completed, 24);
+    eq("PASS", "cases", completed, 26);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

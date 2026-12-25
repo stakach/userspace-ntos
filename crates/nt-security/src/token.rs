@@ -77,6 +77,16 @@ impl SecurityQualityOfService {
             effective_only: bytes[9] != 0,
         })
     }
+
+    /// The 12-byte native structure, `Length` included.
+    pub fn to_native_bytes(self) -> [u8; 12] {
+        let mut bytes = [0; 12];
+        bytes[0] = 12;
+        bytes[4] = self.impersonation_level as u8;
+        bytes[8] = u8::from(self.tracking_mode == SecurityContextTrackingMode::Dynamic);
+        bytes[9] = u8::from(self.effective_only);
+        bytes
+    }
 }
 
 /// Token ownership and context fields selected by `SeCreateClientSecurity`.

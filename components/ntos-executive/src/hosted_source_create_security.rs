@@ -246,6 +246,48 @@ pub(super) unsafe fn lookup(
     live_context(source, security_context_address).then_some(identity)
 }
 
+/// The live CREATE whose `ACCESS_STATE.SubjectSecurityContext` is at `address`.
+pub(super) unsafe fn lookup_subject_context(
+    source: DriverInstance,
+    address: u64,
+) -> Option<SourceSecurityIdentity> {
+    let offset = core::mem::offset_of!(AccessState, subject_security_context) as u64;
+    let access_state = address.checked_sub(offset)?;
+    let memory = SourcePoolMemory::new(source)?;
+    (&*core::ptr::addr_of!(ROWS))
+        .iter()
+        .find(|row| {
+            row_matches(row, source)
+                && !matches!(
+                    row.owner.phase(),
+                    SourceCreateSecurityPhase::Terminal | SourceCreateSecurityPhase::Released
+                )
+                && memory
+                    .read_value::<IoSecurityContext>(row.identity.key.security_context_address())
+                    .is_some_and(|context| context.access_state.0 == access_state)
+        })
+        .map(|row| row.identity)
+}
+
+/// The subject context a driver holds in its own pool. Its addresses are claims to verify.
+pub(super) unsafe fn read_subject_context(
+    source: DriverInstance,
+    address: u64,
+) -> Option<nt_kernel_abi::security_create_x64::SecuritySubjectContext> {
+    SourcePoolMemory::new(source)?.read_value(address)
+}
+
+/// The retained subject's tokens, borrowed from the canonical store.
+pub(super) fn resolve<'a>(
+    source: DriverInstance,
+    identity: SourceSecurityIdentity,
+    tokens: &'a TokenStore,
+) -> Result<nt_security::CapturedSubjectTokens<'a>, u32> {
+    let index = row_index(source, identity).ok_or(STATUS_INVALID_HANDLE_LOCAL)?;
+    let row = unsafe { &(&*core::ptr::addr_of!(ROWS))[index] };
+    row.owner.resolve(tokens, identity.ticket, identity.key)
+}
+
 pub(super) unsafe fn lookup_context(
     source: DriverInstance,
     security_context_address: u64,

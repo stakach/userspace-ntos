@@ -467,7 +467,8 @@ fn validate_buffers(
     }
     let valid = match &request.parameters {
         IoParameters::Create(p) => {
-            crate::is_create_major(request.major) && output == 0 && input >= p.ea_length
+            crate::is_create_major(request.major) && output == 0
+                && p.ea_length.checked_add(p.security_length).is_some_and(|tail| tail <= input)
         }
         IoParameters::Read(p) => {
             request.major == major::IRP_MJ_READ && input == 0 && output == p.length
@@ -514,6 +515,8 @@ fn validate_buffers(
         | IoParameters::SetQuota(_)
         | IoParameters::QueryVolumeInformation(_)
         | IoParameters::SetVolumeInformation(_)
+        | IoParameters::QuerySecurity(_)
+        | IoParameters::SetSecurity(_)
         | IoParameters::LockControl(_)
         | IoParameters::QueryDirectory(_)
         | IoParameters::NotifyDirectory(_) => true,

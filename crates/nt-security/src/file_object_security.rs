@@ -1,4 +1,4 @@
-//! File-object security when the file's driver has no security dispatch.
+//! What the I/O manager makes of a file driver's answer to a security request.
 //!
 //! `NtQuerySecurityObject` / `NtSetSecurityObject` on a file send
 //! `IRP_MJ_QUERY_SECURITY` / `IRP_MJ_SET_SECURITY` to the file's device. A driver
@@ -6,7 +6,8 @@
 //! and the I/O manager then completes the request itself: a query reads the
 //! world descriptor, a set succeeds with nothing stored
 //! (`IopGetSetSecurityObject`, `ntoskrnl/io/iomgr/file.c`). Every other driver
-//! status is the caller's result unchanged.
+//! status is the caller's result, except that `STATUS_BUFFER_OVERFLOW` from a
+//! query becomes `STATUS_BUFFER_TOO_SMALL`.
 
 use alloc::vec::Vec;
 
@@ -17,6 +18,8 @@ use crate::{
 
 const STATUS_SUCCESS: u32 = 0;
 const STATUS_INVALID_DEVICE_REQUEST: u32 = 0xC000_0010;
+const STATUS_BUFFER_OVERFLOW: u32 = 0x8000_0005;
+const STATUS_BUFFER_TOO_SMALL: u32 = 0xC000_0023;
 
 const HEADER_LENGTH: usize = 0x14;
 const SE_DACL_PRESENT: u16 = 0x0004;
@@ -41,16 +44,57 @@ pub const fn file_set_security_status(driver_status: u32) -> u32 {
     }
 }
 
-/// The descriptor `NtQuerySecurityObject` reads from a file whose driver answered
-/// `driver_status` without producing one.
-pub fn file_query_security_descriptor(
+/// What `NtQuerySecurityObject` gives its caller for a file whose driver answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileSecurityAnswer {
+    pub status: u32,
+    /// `None` leaves the caller's `LengthNeeded` alone.
+    pub length_needed: Option<u32>,
+    /// The bytes that go into the caller's buffer.
+    pub descriptor: Vec<u8>,
+}
+
+/// `IopGetSetSecurityObject` for a query: `output` is the driver's whole output buffer, as long
+/// as the caller's. The driver's `information` is the caller's `LengthNeeded`.
+pub fn file_query_security_answer(
     driver_status: u32,
+    information: u64,
     security_information: u32,
-) -> Result<Vec<u8>, u32> {
-    if driver_status != STATUS_INVALID_DEVICE_REQUEST {
-        return Err(driver_status);
+    mut output: Vec<u8>,
+) -> FileSecurityAnswer {
+    if driver_status == STATUS_INVALID_DEVICE_REQUEST {
+        return match world_security_descriptor(security_information) {
+            Ok(world) if world.len() <= output.len() => FileSecurityAnswer {
+                status: STATUS_SUCCESS,
+                length_needed: Some(world.len() as u32),
+                descriptor: world,
+            },
+            Ok(world) => FileSecurityAnswer {
+                status: STATUS_BUFFER_TOO_SMALL,
+                length_needed: Some(world.len() as u32),
+                descriptor: Vec::new(),
+            },
+            Err(status) => {
+                FileSecurityAnswer { status, length_needed: None, descriptor: Vec::new() }
+            }
+        };
     }
-    world_security_descriptor(security_information)
+    let status = match driver_status {
+        STATUS_BUFFER_OVERFLOW => STATUS_BUFFER_TOO_SMALL,
+        status => status,
+    };
+    // The buffer past the descriptor is not the driver's answer.
+    let written = if status == STATUS_SUCCESS {
+        crate::native_sd::self_relative_extent(&output).unwrap_or(output.len())
+    } else {
+        0
+    };
+    output.truncate(written);
+    FileSecurityAnswer {
+        status,
+        length_needed: Some(information.min(u64::from(u32::MAX)) as u32),
+        descriptor: output,
+    }
 }
 
 /// `SeSetWorldSecurityDescriptor`: Everyone as owner and group, a DACL granting
@@ -110,6 +154,7 @@ fn push_world_acl(descriptor: &mut Vec<u8>, ace_type: u8, ace_flags: u8, mask: u
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alloc::vec;
     use crate::{query_security_descriptor_bytes, validate_security_descriptor_bytes};
 
     #[test]
@@ -117,24 +162,66 @@ mod tests {
         assert_eq!(file_set_security_status(STATUS_INVALID_DEVICE_REQUEST), 0);
     }
 
+    /// A driver with no security dispatch and a caller with room for anything.
+    fn world(security_information: u32) -> Vec<u8> {
+        let answer = file_query_security_answer(
+            STATUS_INVALID_DEVICE_REQUEST,
+            0,
+            security_information,
+            vec![0; 256],
+        );
+        assert_eq!(answer.status, STATUS_SUCCESS);
+        assert_eq!(answer.length_needed, Some(answer.descriptor.len() as u32));
+        answer.descriptor
+    }
+
+    #[test]
+    fn a_drivers_descriptor_ends_where_its_last_part_does() {
+        let descriptor = world(DACL_SECURITY_INFORMATION);
+        let mut output = descriptor.clone();
+        output.resize(200, 0);
+        // `npfs` reports no Information on success.
+        let answer = file_query_security_answer(0, 0, DACL_SECURITY_INFORMATION, output);
+        assert_eq!((answer.status, answer.length_needed), (0, Some(0)));
+        assert_eq!(answer.descriptor, descriptor);
+        // What is not a descriptor is still what the driver wrote.
+        let answer = file_query_security_answer(0, 0, DACL_SECURITY_INFORMATION, vec![7; 40]);
+        assert_eq!(answer.descriptor, vec![7; 40]);
+    }
+
+    #[test]
+    fn a_buffer_that_is_too_small_gets_only_the_length() {
+        for (status, information) in [(STATUS_BUFFER_OVERFLOW, 28), (STATUS_BUFFER_TOO_SMALL, 28)] {
+            let answer =
+                file_query_security_answer(status, information, DACL_SECURITY_INFORMATION, vec![7; 4]);
+            assert_eq!((answer.status, answer.length_needed), (STATUS_BUFFER_TOO_SMALL, Some(28)));
+            assert!(answer.descriptor.is_empty());
+        }
+        let length = world(DACL_SECURITY_INFORMATION).len();
+        let answer = file_query_security_answer(
+            STATUS_INVALID_DEVICE_REQUEST,
+            0,
+            DACL_SECURITY_INFORMATION,
+            vec![0; length - 1],
+        );
+        assert_eq!(answer.status, STATUS_BUFFER_TOO_SMALL);
+        assert_eq!(answer.length_needed, Some(length as u32));
+        assert!(answer.descriptor.is_empty());
+    }
+
     #[test]
     fn every_other_driver_status_is_the_callers_result() {
         for status in [0, 0x103, 0xC000_0022, 0xC000_0002, 0xC000_0008] {
             assert_eq!(file_set_security_status(status), status);
-            if status != STATUS_INVALID_DEVICE_REQUEST {
-                assert_eq!(
-                    file_query_security_descriptor(status, DACL_SECURITY_INFORMATION),
-                    Err(status)
-                );
-            }
+            let answer = file_query_security_answer(status, 0, DACL_SECURITY_INFORMATION, vec![0; 8]);
+            assert_eq!((answer.status, answer.length_needed), (status, Some(0)));
+            assert_eq!(answer.descriptor.is_empty(), status != 0);
         }
     }
 
     #[test]
     fn query_without_driver_support_reads_the_world_dacl() {
-        let descriptor =
-            file_query_security_descriptor(STATUS_INVALID_DEVICE_REQUEST, DACL_SECURITY_INFORMATION)
-                .unwrap();
+        let descriptor = world(DACL_SECURITY_INFORMATION);
         let mut expected = alloc::vec![1, 0, 0x04, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         expected.extend_from_slice(&0x14u32.to_le_bytes());
         expected.extend_from_slice(&[2, 0, 28, 0, 1, 0, 0, 0]);
@@ -150,7 +237,7 @@ mod tests {
             | GROUP_SECURITY_INFORMATION
             | DACL_SECURITY_INFORMATION
             | SACL_SECURITY_INFORMATION;
-        let descriptor = file_query_security_descriptor(STATUS_INVALID_DEVICE_REQUEST, all).unwrap();
+        let descriptor = world(all);
         let offset = |field: usize| {
             u32::from_le_bytes(descriptor[field..field + 4].try_into().unwrap()) as usize
         };
@@ -167,9 +254,7 @@ mod tests {
 
     #[test]
     fn empty_security_information_is_access_denied() {
-        assert_eq!(
-            file_query_security_descriptor(STATUS_INVALID_DEVICE_REQUEST, 0),
-            Err(STATUS_ACCESS_DENIED)
-        );
+        let answer = file_query_security_answer(STATUS_INVALID_DEVICE_REQUEST, 0, 0, vec![0; 64]);
+        assert_eq!((answer.status, answer.length_needed), (STATUS_ACCESS_DENIED, None));
     }
 }

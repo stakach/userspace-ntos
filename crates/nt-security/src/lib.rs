@@ -13,6 +13,7 @@ extern crate alloc;
 
 mod access;
 mod access_denial_ledger;
+pub mod client_qos_word;
 mod client_security;
 pub mod create_token;
 mod job_token;
@@ -37,6 +38,7 @@ mod section_security;
 mod debug_object_security;
 pub mod se_exports;
 mod sid;
+pub mod driver_security_request;
 pub mod subject_context;
 pub mod source_create_security;
 pub mod hosted_token_projection;
@@ -51,7 +53,9 @@ mod token_set;
 
 pub use access_denial_ledger::{AccessDenialKey, AccessDenialLedger, AccessDenialReport};
 pub use permanent_object_creation::authorize_permanent_object_creation;
-pub use file_object_security::{file_query_security_descriptor, file_set_security_status};
+pub use file_object_security::{
+    file_query_security_answer, file_set_security_status, FileSecurityAnswer,
+};
 pub use access::{
     access_check, access_check_by_type, check_token_privileges, map_token_access, privilege_check,
     validate_object_type_list, AccessCheckResult, AccessMask, Ace, AceType, Acl, GenericMapping,
@@ -143,7 +147,7 @@ pub use section_security::{
 pub use directory_security::{
     assign_directory_security, authorize_directory_open, DIRECTORY_GENERIC_MAPPING,
 };
-pub use object_audit::{sacl_audits_access, AuditCategory, SystemAuditPolicy, AUDIT_CATEGORY_COUNT};
+pub use object_audit::{has_sacl, sacl_audits_access, AuditCategory, SystemAuditPolicy, AUDIT_CATEGORY_COUNT};
 pub use object_creation_grant::{prepare_object_creation_grant, ObjectCreationPrivilegeAudit};
 pub use sid::{write_native_sid_sddl_utf16, Luid, Sid, STATUS_INVALID_SID};
 pub use subject_context::{

@@ -908,6 +908,16 @@ fn parse_self_relative_descriptor(bytes: &[u8]) -> Result<ParsedDescriptor<'_>, 
     })
 }
 
+/// Where the last part of the self-relative descriptor at the start of `bytes` ends. `None` when
+/// there is no such descriptor.
+pub(crate) fn self_relative_extent(bytes: &[u8]) -> Option<usize> {
+    let descriptor = parse_self_relative_descriptor(bytes).ok()?;
+    let parts = [descriptor.owner, descriptor.group, descriptor.sacl, descriptor.dacl];
+    Some(parts.into_iter().flatten().fold(SECURITY_DESCRIPTOR_RELATIVE_SIZE, |end, part| {
+        end.max(part.as_ptr() as usize - bytes.as_ptr() as usize + part.len())
+    }))
+}
+
 fn build_self_relative_descriptor(parts: DescriptorBuild<'_>) -> Result<Vec<u8>, u32> {
     validate_component_slices(parts.owner, parts.group, parts.sacl, parts.dacl)?;
 

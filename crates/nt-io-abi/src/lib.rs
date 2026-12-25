@@ -623,7 +623,7 @@ mod tests {
     #[test]
     fn initial_information_wire_appends_scalar_without_moving_existing_fields() {
         assert_eq!(IO_ABI_VERSION, 21);
-        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 328);
+        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 336);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, target_domain_id),
             16
@@ -672,7 +672,7 @@ mod tests {
 
     #[test]
     fn create_case_provenance_reuses_reserved_word_without_moving_query_information() {
-        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 328);
+        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 336);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, create_case_sensitive),
             244
@@ -706,7 +706,7 @@ mod tests {
 
     #[test]
     fn file_create_options_reuses_reserved_word_without_moving_other_fields() {
-        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 328);
+        assert_eq!(core::mem::size_of::<IrpDispatchRequest>(), 336);
         assert_eq!(
             core::mem::offset_of!(IrpDispatchRequest, file_create_options),
             228

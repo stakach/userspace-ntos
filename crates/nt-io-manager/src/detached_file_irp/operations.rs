@@ -37,7 +37,8 @@ impl ExternalFileIrpOutputCapture {
     ) -> Result<usize, NtStatus> {
         let capacity = owner.buffers.output.len();
         match self {
-            Self::Information => Ok(crate::completion_output_transfer_len(
+            Self::Information => Ok(crate::irp_output_transfer_len(
+                owner.projection.major,
                 completion.information,
                 capacity as u64,
             ) as usize),

@@ -150,3 +150,57 @@ fn primary_subject_reports_privilege_use_for_caller_audit() {
     assert_eq!(result.privileges_used.as_slice(), &[crate::SE_SECURITY]);
     capture.release(&mut tokens).unwrap();
 }
+
+fn granting(mask: u32) -> SecurityDescriptor {
+    SecurityDescriptor {
+        owner: None,
+        group: None,
+        dacl: Some(crate::Acl::new(alloc::vec![crate::Ace::allow(
+            AccessToken::user(42).user.clone(),
+            mask,
+        )])),
+        sacl: None,
+    }
+}
+
+#[test]
+fn previously_granted_rights_are_kept_and_only_the_rest_is_evaluated() {
+    let (mut tokens, _, _, mut capture) = store(SecurityImpersonationLevel::Impersonation);
+    let subject = capture.resolve(&tokens).unwrap();
+    let check = |descriptor: Option<&SecurityDescriptor>, desired, held| {
+        subject.check_access_after(
+            descriptor, desired, held, &KEY_GENERIC_MAPPING, ProcessorMode::UserMode,
+        )
+    };
+    let one = granting(1);
+    let both = check(Some(&one), 3, 2);
+    assert!(both.granted());
+    assert_eq!(both.granted_access, 3);
+    let refused = check(Some(&one), 7, 2);
+    assert_eq!((refused.status, refused.granted_access), (crate::STATUS_ACCESS_DENIED, 0));
+    let nothing_left = check(Some(&one), 2, 2);
+    assert!(nothing_left.granted());
+    assert_eq!(nothing_left.granted_access, 2);
+    assert_eq!(check(Some(&one), MAXIMUM_ALLOWED, 4).granted_access, 5);
+    assert!(!check(Some(&one), 0, 0).granted());
+    assert_eq!(check(None, 2, 2).status, crate::STATUS_ACCESS_DENIED);
+    capture.release(&mut tokens).unwrap();
+
+    let (mut tokens, _, _, mut capture) = store(SecurityImpersonationLevel::Identification);
+    let low = capture.resolve(&tokens).unwrap().check_access_after(
+        Some(&one), 2, 2, &KEY_GENERIC_MAPPING, ProcessorMode::UserMode,
+    );
+    assert_eq!((low.status, low.granted_access), (STATUS_BAD_IMPERSONATION_LEVEL, 0));
+    capture.release(&mut tokens).unwrap();
+}
+
+#[test]
+fn a_kernel_request_keeps_its_previous_rights_without_a_descriptor() {
+    let (mut tokens, _, _, mut capture) = store(SecurityImpersonationLevel::Identification);
+    let result = capture.resolve(&tokens).unwrap().check_access_after(
+        None, 1, 6, &KEY_GENERIC_MAPPING, ProcessorMode::KernelMode,
+    );
+    assert!(result.granted());
+    assert_eq!(result.granted_access, 7);
+    capture.release(&mut tokens).unwrap();
+}

@@ -153,6 +153,7 @@ mod file_flush;
 mod exec_device_open;
 #[path = "exec_file_security.rs"]
 mod file_security;
+pub(crate) use file_security::file_security_output_bytes;
 
 #[path = "exec_save_key_file.rs"]
 mod save_key_file;
@@ -486,6 +487,20 @@ pub(crate) struct CapturedFileObjectAttributes {
     pub(crate) attributes: u32,
     name_len: usize,
     name: [u16; FILE_OBJECT_NAME_CAP],
+    pub(crate) creator_security: FileCreatorSecurity,
+}
+
+/// What the caller of a CREATE says about security, for the driver that owns the object.
+#[derive(Clone)]
+pub(crate) struct FileCreatorSecurity {
+    /// The self-relative descriptor for a new object; empty when the caller named none.
+    descriptor: alloc::vec::Vec<u8>,
+    /// How far a server may act as this client.
+    client_qos: Option<nt_security::SecurityQualityOfService>,
+}
+
+impl FileCreatorSecurity {
+    pub(crate) const NONE: Self = Self { descriptor: alloc::vec::Vec::new(), client_qos: None };
 }
 
 impl CapturedFileObjectAttributes {
@@ -22805,7 +22820,9 @@ impl ExecNtHandler {
             }
             (context.token, context.effective_only, context.level)
         };
-        self.install_port_client_impersonation(owned_token, effective_only, level)
+        self.install_client_impersonation(
+            self.current_tid as nt_process::ThreadId, owned_token, effective_only, level,
+        )
     }
 
     /// The client identity a server copied from one delivered `PORT_MESSAGE` header.
@@ -22862,18 +22879,19 @@ impl ExecNtHandler {
         Ok((source_token, plan.effective_only, plan.level))
     }
 
-    /// Install a retained port-client token as the current thread's impersonation, lowered to
+    /// Install a retained client token as the impersonation of a server's thread, lowered to
     /// Identification when the server's primary token may not impersonate it. Consumes the
     /// reference on every path.
-    pub(crate) unsafe fn install_port_client_impersonation(
+    pub(crate) unsafe fn install_client_impersonation(
         &mut self,
+        server_thread: nt_process::ThreadId,
         mut owned_token: nt_security::TokenId,
         effective_only: bool,
         mut level: nt_security::SecurityImpersonationLevel,
     ) -> u32 {
         let server_pid = match self
             .pm
-            .thread(self.current_tid as nt_process::ThreadId)
+            .thread(server_thread)
             .map(|thread| thread.process_id)
         {
             Some(pid) => pid,
@@ -22920,7 +22938,7 @@ impl ExecNtHandler {
         }
 
         self.install_thread_impersonation_context(
-            self.current_tid as nt_process::ThreadId,
+            server_thread,
             Some(nt_process::ImpersonationContext {
                 token: owned_token,
                 copy_on_open: true,
@@ -24402,11 +24420,25 @@ impl ExecNtHandler {
         for (index, word) in bytes[..length].chunks_exact(2).enumerate() {
             name[index] = u16::from_le_bytes([word[0], word[1]]);
         }
+        let descriptor = match u64::from_le_bytes(oa[32..40].try_into().unwrap()) {
+            0 => alloc::vec::Vec::new(),
+            address => self.capture_named_creator_security_descriptor(address)?,
+        };
+        let client_qos = match u64::from_le_bytes(oa[40..48].try_into().unwrap()) {
+            0 => None,
+            qos_va => {
+                let mut native = [0u8; 12];
+                self.process_memory_read_status(self.pi, qos_va, &mut native)?;
+                Some(nt_security::SecurityQualityOfService::from_native_bytes(&native)?)
+            }
+        };
+        let creator_security = FileCreatorSecurity { descriptor, client_qos };
         Ok(CapturedFileObjectAttributes {
             root,
             attributes,
             name_len,
             name,
+            creator_security,
         })
     }
 
@@ -27412,6 +27444,7 @@ impl ExecNtHandler {
         root: FileParseRoot,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27426,7 +27459,7 @@ impl ExecNtHandler {
                 name16, object_attributes & 0x40 != 0))
         } else { None };
         self.create_registered_kernel_file_from_resolved(
-            root, resolved.as_ref(), name16, object_attributes, desired_access,
+            root, resolved.as_ref(), name16, object_attributes, creator_security, desired_access,
             share_access, disposition, file_attributes, create_options, ea,
             file_handle_va, iosb_va,
         )
@@ -27440,6 +27473,7 @@ impl ExecNtHandler {
         resolved: Option<&Result<(u64, alloc::vec::Vec<u16>), u32>>,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27474,6 +27508,7 @@ impl ExecNtHandler {
             nt_io_manager::CreateEndpoint::File,
             name16,
             object_attributes,
+            creator_security,
             desired_access,
             share_access,
             disposition,
@@ -27491,6 +27526,7 @@ impl ExecNtHandler {
         &mut self,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27503,7 +27539,7 @@ impl ExecNtHandler {
         let resolved = driver_launch::resolve_hosted_device_file_name(
             name16, object_attributes & 0x40 != 0);
         self.create_registered_driver_peer_file_from_resolved(
-            &resolved, name16, object_attributes, desired_access, share_access,
+            &resolved, name16, object_attributes, creator_security, desired_access, share_access,
             disposition, file_attributes, create_options, ea, file_handle_va, iosb_va,
         )
     }
@@ -27515,6 +27551,7 @@ impl ExecNtHandler {
         resolved: &Result<(u64, alloc::vec::Vec<u16>), u32>,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27541,6 +27578,7 @@ impl ExecNtHandler {
             nt_io_manager::CreateEndpoint::File,
             name16,
             object_attributes,
+            creator_security,
             desired_access,
             share_access,
             disposition,
@@ -27558,6 +27596,7 @@ impl ExecNtHandler {
         parent_file_id: u64,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27578,6 +27617,7 @@ impl ExecNtHandler {
             nt_io_manager::CreateEndpoint::File,
             name16,
             object_attributes,
+            creator_security,
             desired_access,
             share_access,
             disposition,
@@ -27595,6 +27635,7 @@ impl ExecNtHandler {
         endpoint: nt_io_manager::CreateEndpoint,
         name16: &[u16],
         object_attributes: u32,
+        creator_security: &FileCreatorSecurity,
         desired_access: u32,
         share_access: u32,
         disposition: u32,
@@ -27611,6 +27652,7 @@ impl ExecNtHandler {
                 owned_name.unwrap_or(name16),
                 parent,
                 object_attributes,
+                creator_security,
                 0,
                 desired_access,
                 share_access,
@@ -27663,6 +27705,7 @@ impl ExecNtHandler {
         name16: &[u16],
         related_file_id: Option<u64>,
         object_attributes: u32,
+        creator_security: &FileCreatorSecurity,
         provider_context: u64,
         desired_access: u32,
         share_access: u32,
@@ -27684,6 +27727,7 @@ impl ExecNtHandler {
             name16,
             related_file_id,
             object_attributes,
+            creator_security,
             provider_context,
             desired_access,
             share_access,
@@ -27709,6 +27753,7 @@ impl ExecNtHandler {
         name16: &[u16],
         related_file_id: Option<u64>,
         object_attributes: u32,
+        creator_security: &FileCreatorSecurity,
         provider_context: u64,
         desired_access: u32,
         share_access: u32,
@@ -27752,6 +27797,7 @@ impl ExecNtHandler {
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         let input_len = name_bytes_len
             .checked_add(ea.len())
+            .and_then(|length| length.checked_add(creator_security.descriptor.len()))
             .ok_or(STATUS_INSUFFICIENT_RESOURCES)?;
         let mut in_bytes = alloc::vec::Vec::new();
         in_bytes
@@ -27761,6 +27807,7 @@ impl ExecNtHandler {
             in_bytes.extend_from_slice(&w.to_le_bytes());
         }
         in_bytes.extend_from_slice(ea);
+        in_bytes.extend_from_slice(&creator_security.descriptor);
         let reservation = self.reserve_current_process_handle_slot(object_attributes)?;
         let allocated_file = match related_file_id {
             Some(related_file_id) => driver_launch::allocate_hosted_relative_file(
@@ -27812,6 +27859,9 @@ impl ExecNtHandler {
                 create_disposition,
                 file_attributes,
                 ea_length: u32::try_from(ea.len()).map_err(|_| STATUS_INVALID_BUFFER_SIZE)?,
+                security_length: u32::try_from(creator_security.descriptor.len())
+                    .map_err(|_| STATUS_INVALID_BUFFER_SIZE)?,
+                client_qos: nt_security::client_qos_word::encode(creator_security.client_qos),
                 related_file: related_file_id.map(nt_io_manager::FileId),
                 endpoint,
             },
@@ -32522,6 +32572,7 @@ impl ExecNtHandler {
                         parse_root,
                         name16,
                         captured.attributes,
+                        &captured.creator_security,
                         desired_access,
                         share_access,
                         nt_fs::FILE_OPEN,
@@ -32540,6 +32591,7 @@ impl ExecNtHandler {
                     file_id,
                     name16,
                     captured.attributes,
+                    &captured.creator_security,
                     desired_access,
                     share_access,
                     nt_fs::FILE_OPEN,
@@ -32562,6 +32614,7 @@ impl ExecNtHandler {
                     name16,
                     Some(file_id),
                     captured.attributes,
+                    &captured.creator_security,
                     provider_context,
                     desired_access,
                     share_access,
@@ -32664,6 +32717,7 @@ impl ExecNtHandler {
                 resolved,
                 name16,
                 captured.attributes,
+                &captured.creator_security,
                 desired_access,
                 share_access,
                 nt_fs::FILE_OPEN,
@@ -32704,6 +32758,7 @@ impl ExecNtHandler {
                     leaf,
                     None,
                     captured.attributes,
+                    &captured.creator_security,
                     provider_context,
                     desired_access,
                     share_access,
@@ -32788,6 +32843,7 @@ impl ExecNtHandler {
                 parse_root, resolved,
                 name16,
                 captured.attributes,
+                &captured.creator_security,
                 desired_access,
                 share_access,
                 nt_fs::FILE_OPEN,
@@ -34126,6 +34182,7 @@ impl ExecNtHandler {
                     leaf,
                     related_file_id,
                     captured.attributes,
+                    &captured.creator_security,
                     name_hash,
                     desired_access,
                     share_access,
@@ -37614,17 +37671,24 @@ impl ExecNtHandler {
                     required_access,
                     major::IRP_MJ_QUERY_SECURITY,
                 ) {
-                    let descriptor = match owner {
-                        file_security::FileSecurityOwner::Device(device) =>
-                            driver_launch::query_device_security(device, security_information),
-                        file_security::FileSecurityOwner::Driver(status) =>
-                            nt_security::file_query_security_descriptor(status, security_information),
+                    let length = nt_ulong_arg(args[3]);
+                    let device = match owner {
+                        file_security::FileSecurityOwner::Device(device) => device,
+                        file_security::FileSecurityOwner::Driver => {
+                            return self.query_file_driver_security(
+                                args[0], security_information, args[2], length, args[4],
+                            );
+                        }
+                        file_security::FileSecurityOwner::Status(status) => {
+                            return self.answer_file_security_query(
+                                status, security_information, args[2], length, args[4],
+                            );
+                        }
                     };
-                    let descriptor = match descriptor {
-                        Ok(descriptor) => descriptor,
-                        Err(status) => return status,
+                    return match driver_launch::query_device_security(device, security_information) {
+                        Ok(descriptor) => self.write_security_query(args, &descriptor),
+                        Err(status) => status,
                     };
-                    return self.write_security_query(args, &descriptor);
                 }
                 let user_object = self.pm_pid_for_pi(self.pi).and_then(|pid| {
                     crate::provider_user_object_broker::handle_target(&self.pm, pid, args[0])
@@ -37873,7 +37937,12 @@ impl ExecNtHandler {
                             driver_launch::set_device_security(
                                 device, security_information, &modification,
                             ).map_or_else(|status| status, |()| 0),
-                        file_security::FileSecurityOwner::Driver(status) =>
+                        file_security::FileSecurityOwner::Driver => unsafe {
+                            self.set_file_driver_security(
+                                args[0], security_information, &modification,
+                            )
+                        },
+                        file_security::FileSecurityOwner::Status(status) =>
                             nt_security::file_set_security_status(status),
                     };
                 }
