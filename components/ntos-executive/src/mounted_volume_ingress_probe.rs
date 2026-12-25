@@ -76,7 +76,6 @@ pub(crate) unsafe fn run(device_id: u64) -> (bool, bool) {
         let (status, _, pending, context) =
             crate::driver_launch::dispatch_hosted_file_create_irp_result_exact(
                 file,
-                major::IRP_MJ_CREATE,
                 caller,
                 CreateParameters {
                     desired_access: nt_types::AccessMask::GENERIC_READ,
@@ -144,7 +143,6 @@ unsafe fn conflicting_volume_open(device_id: u64, caller: nt_process::native_han
     let denied = matches!(
         crate::driver_launch::dispatch_hosted_file_create_irp_result_exact(
             file,
-            major::IRP_MJ_CREATE,
             caller,
             CreateParameters {
                 opened_case_sensitive: true,
@@ -204,7 +202,6 @@ pub(crate) unsafe fn run_volume_open(device_id: u64, expected_dirty: bool) -> (b
         let (status, information, pending, context) =
             crate::driver_launch::dispatch_hosted_file_create_irp_result_exact(
                 file,
-                major::IRP_MJ_CREATE,
                 caller,
                 CreateParameters {
                     opened_case_sensitive: true,
@@ -259,7 +256,6 @@ pub(crate) unsafe fn run_directory(device_id: u64) -> bool {
         let (status, information, pending, context) =
             crate::driver_launch::dispatch_hosted_file_create_irp_result_exact(
                 file,
-                major::IRP_MJ_CREATE,
                 caller,
                 CreateParameters {
                     desired_access: access,
@@ -720,7 +716,6 @@ pub(crate) unsafe fn run_overlay(device_id: u64) -> bool {
         let (status, _, pending, context) =
             crate::driver_launch::dispatch_hosted_file_create_irp_result_exact(
                 file,
-                major::IRP_MJ_CREATE,
                 caller,
                 CreateParameters {
                     desired_access: access,
@@ -903,7 +898,6 @@ pub(crate) unsafe fn run_copy_up(device_id: u64) -> bool {
         let (status, _, pending, context) =
             crate::driver_launch::dispatch_hosted_file_create_irp_result_exact(
                 file,
-                major::IRP_MJ_CREATE,
                 caller,
                 CreateParameters {
                     desired_access: access,

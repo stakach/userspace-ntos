@@ -22,6 +22,8 @@ const IMPORTS: [&str; 12] = [
 const FILE_IMPORTS: &[&str] = &[
     "NtCreateFile",
     "NtOpenFile",
+    "NtCreateNamedPipeFile",
+    "NtCreateMailslotFile",
     "NtReadFile",
     "NtWriteFile",
     "NtQueryInformationFile",

@@ -238,7 +238,7 @@ impl ExecNtHandler {
                 }
                 let provider_context = nt_io_manager::pipe_name_hash(name16);
                 let dispatch = self.npfs_create_file(
-                    major::IRP_MJ_CREATE,
+                    nt_io_manager::CreateEndpoint::File,
                     name16,
                     Some(file_id),
                     captured.attributes,
@@ -388,7 +388,7 @@ impl ExecNtHandler {
             } else {
                 let root_name = [b'\\' as u16];
                 let dispatch = self.npfs_create_file(
-                    major::IRP_MJ_CREATE,
+                    nt_io_manager::CreateEndpoint::File,
                     &root_name,
                     None,
                     captured.attributes,
@@ -439,7 +439,7 @@ impl ExecNtHandler {
                 let leaf = &leaf_buf[..leaf_len];
                 let pipe_hash = nt_io_manager::pipe_name_hash(leaf);
                 let dispatch = self.npfs_create_file(
-                    major::IRP_MJ_CREATE,
+                    nt_io_manager::CreateEndpoint::File,
                     leaf,
                     None,
                     captured.attributes,

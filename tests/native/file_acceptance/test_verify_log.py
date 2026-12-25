@@ -35,7 +35,7 @@ def accepted_log():
             lines.append(record(case, field, value))
     for (case, field), (count, value) in REPEATED.items():
         lines.extend(record(case, field, value) for _ in range(count))
-    lines += [record("PASS", "cases", 22), record("EXIT-REQUEST", "status", 0),
+    lines += [record("PASS", "cases", 24), record("EXIT-REQUEST", "status", 0),
               "[process-terminal-committed] pi=23 pid=413 generation=7 exit-status=0x00000000 signaled=1",
               "[process-delete] object retired pi=23 pid=413 generation=7 threads=2"]
     return "\n".join(lines)
@@ -124,6 +124,18 @@ class AcceptanceParserTests(unittest.TestCase):
                                                 record(case, field, expected ^ 1, expected))
                 with self.assertRaises(ValueError): verify(wrong)
 
+    def test_named_pipe_and_mailslot_receipts_are_required(self):
+        endpoints = [key for key in REQUIRED if key[0].startswith(("pipe-", "mailslot-"))]
+        self.assertEqual(len(endpoints), 27 + 16)
+        for case, field in endpoints:
+            with self.subTest(case=case, field=field):
+                value = REQUIRED[(case, field)]
+                line = record(case, field, value)
+                with self.assertRaises(ValueError):
+                    verify(accepted_log().replace(line, "", 1))
+                with self.assertRaises(ValueError):
+                    verify(accepted_log().replace(line, record(case, field, value ^ 1), 1))
+
     def test_write_guard_and_early_scalar_signal_receipts_are_required(self):
         cases = ("write-input-guard", "write-offset-noaccess", "write-key-guard")
         for case in cases:
@@ -174,7 +186,7 @@ class AcceptanceParserTests(unittest.TestCase):
         text = accepted_log().replace("[file-acceptance]", "[smss] [file-acceptance]")
         self.assertEqual(verify(text.replace("threads=2", "threads=0")), (413, 7))
         for malformed in [text.replace("[smss] [file-acceptance]", "junk [file-acceptance]", 1),
-                          text.replace("expected=0x0000000000000016", "expected=0x0000000000000016.")]:
+                          text.replace("expected=0x0000000000000018", "expected=0x0000000000000018.")]:
             with self.subTest(log=malformed), self.assertRaises(ValueError):
                 verify(malformed)
 
@@ -264,9 +276,9 @@ class AcceptanceParserTests(unittest.TestCase):
     def test_replayed_or_truncated_receipts_fail(self):
         text = accepted_log()
         for log in [text + "\n" + text.splitlines()[-1],
-                    text + "\n" + record("PASS", "cases", 22),
+                    text + "\n" + record("PASS", "cases", 24),
                     text.replace("signaled=1", "signaled=0"),
-                    text.replace(" expected=0x0000000000000016", "")]:
+                    text.replace(" expected=0x0000000000000018", "")]:
             with self.subTest(log=log), self.assertRaises(ValueError):
                 verify(log)
 

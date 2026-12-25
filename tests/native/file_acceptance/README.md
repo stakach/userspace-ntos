@@ -65,6 +65,11 @@ Any mismatch terminates the real process with STATUS_UNSUCCESSFUL. Twenty-two co
   then probes Handle/IOSB and captures AllocationSize/EA before ObjectAttributes.
   Direct absolute open and collision cases check handle publication, IOSB padding,
   Information, and untouched ordinary-error outputs.
+- A byte pipe with one instance joins two writes into one read and refuses a second
+  instance. A message pipe with two keeps them apart. `FilePipeLocalInformation` returns
+  the type, instance limit and quotas the caller gave, and an undefined read mode is refused.
+- A mailslot cannot be opened before `NtCreateMailslotFile` makes it. An empty one with
+  no read time-out answers IO_TIMEOUT, and two messages come back one per read.
 - READ output, WRITE input and IOSB spans crossing into a protected page.
 - Early READ output faults preserve the File signal. Late buffered WRITE input
   faults leave the File and initially-signaled supplied Event reset, without
@@ -114,7 +119,7 @@ every historical NT release has identical failed-call output contents.
 
 ## Evidence Limits
 
-`case=PASS field=cases actual=...0016 expected=...0016` and `EXIT-REQUEST` mean the
+`case=PASS field=cases actual=...0018 expected=...0018` and `EXIT-REQUEST` mean the
 assertions completed and termination was requested. They are NOT alone proof of
 process exit, completed SMSS wait, desktop or whole-OS acceptance. The parser
 requires every expected group, rejects every actual/expected mismatch and failure

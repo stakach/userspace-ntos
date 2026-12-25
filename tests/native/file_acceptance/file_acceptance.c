@@ -20,6 +20,11 @@ typedef NTSTATUS (*THREAD_START)(void *);
 IMPORT NTSTATUS NtCreateFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
                             int64_t *, uint32_t, uint32_t, uint32_t, uint32_t, void *, uint32_t);
 IMPORT NTSTATUS NtOpenFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *, uint32_t, uint32_t);
+IMPORT NTSTATUS NtCreateNamedPipeFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
+                                      uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                      uint32_t, uint32_t, uint32_t, int64_t *);
+IMPORT NTSTATUS NtCreateMailslotFile(HANDLE *, uint32_t, OBJECT_ATTRIBUTES *, IO_STATUS_BLOCK *,
+                                     uint32_t, uint32_t, uint32_t, int64_t *);
 IMPORT NTSTATUS NtReadFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, uint32_t, int64_t *, uint32_t *);
 IMPORT NTSTATUS NtWriteFile(HANDLE, HANDLE, void *, void *, IO_STATUS_BLOCK *, void *, uint32_t, int64_t *, uint32_t *);
 IMPORT NTSTATUS NtQueryInformationFile(HANDLE, IO_STATUS_BLOCK *, void *, uint32_t, uint32_t);
@@ -563,6 +568,106 @@ static void permanent_event_admission_case(void)
     ++completed;
 }
 
+typedef struct { const char *create, *second, *local, *open, *write, *read; } PIPE_CASES;
+
+/* `message` picks the pipe type and the read mode; everything else is the same for both. */
+static void named_pipe_case(const char *path, uint32_t message, uint32_t instances,
+                            uint32_t first_read, const PIPE_CASES *names)
+{
+    uint16_t units[128]; UNICODE_STRING name = string(path, units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &name);
+    int64_t default_timeout = -10000000;
+    IO_STATUS_BLOCK iosb = untouched(); HANDLE server = 0;
+    status(names->create, NtCreateNamedPipeFile(&server, 0x0012019f, &oa, &iosb, 3, 2,
+           SYNC_NONALERT, message, message, 0, instances, 0x200, 0x300, &default_timeout), SUCCESS);
+    eq(names->create, "information", iosb.Information, 2);
+
+    HANDLE second = (HANDLE)SENTINEL; iosb = untouched();
+    NTSTATUS expected = instances == 1 ? (NTSTATUS)0xc00000abu : SUCCESS;
+    status(names->second, NtCreateNamedPipeFile(&second, 0x0012019f, &oa, &iosb, 3, 3,
+           SYNC_NONALERT, message, message, 0, instances, 0x200, 0x300, &default_timeout), expected);
+    if (expected == SUCCESS) status(names->second, NtClose(second), SUCCESS);
+
+    uint32_t local[10]; fill(local, sizeof(local), 0xab); iosb = untouched();
+    status(names->local, NtQueryInformationFile(server, &iosb, local, sizeof(local), 24), SUCCESS);
+    eq(names->local, "type", local[0], message);
+    eq(names->local, "maximum-instances", local[2], instances);
+    eq(names->local, "current-instances", local[3], 1);
+    eq(names->local, "inbound-quota", local[4], 0x200);
+    eq(names->local, "outbound-quota", local[6], 0x300);
+
+    HANDLE client = 0; iosb = untouched();
+    status(names->open, NtOpenFile(&client, 0x0012019f, &oa, &iosb, 3, SYNC_NONALERT), SUCCESS);
+    iosb = untouched();
+    status(names->write, NtWriteFile(client, 0, 0, 0, &iosb, (void *)payload, 2, 0, 0), SUCCESS);
+    eq(names->write, "first-bytes", iosb.Information, 2);
+    iosb = untouched();
+    status(names->write, NtWriteFile(client, 0, 0, 0, &iosb, (void *)(payload + 2), 2, 0, 0), SUCCESS);
+    eq(names->write, "second-bytes", iosb.Information, 2);
+
+    unsigned char bytes[4]; fill(bytes, sizeof(bytes), 0); iosb = untouched();
+    status(names->read, NtReadFile(server, 0, 0, 0, &iosb, bytes, 4, 0, 0), SUCCESS);
+    eq(names->read, "information", iosb.Information, first_read);
+    eq(names->read, "content", same(bytes, payload, first_read), 1);
+    status(names->open, NtClose(client), SUCCESS);
+    status(names->create, NtClose(server), SUCCESS);
+}
+
+static void named_pipe_cases(void)
+{
+    static const PIPE_CASES byte_names = {"pipe-byte-create", "pipe-byte-limit", "pipe-byte-local",
+        "pipe-byte-client", "pipe-byte-write", "pipe-byte-read"};
+    static const PIPE_CASES message_names = {"pipe-message-create", "pipe-message-second",
+        "pipe-message-local", "pipe-message-client", "pipe-message-write", "pipe-message-read"};
+    named_pipe_case("\\Device\\NamedPipe\\ntos-acceptance-byte", 0, 1, 4, &byte_names);
+    named_pipe_case("\\Device\\NamedPipe\\ntos-acceptance-message", 1, 2, 2, &message_names);
+
+    uint16_t units[128];
+    UNICODE_STRING name = string("\\Device\\NamedPipe\\ntos-acceptance-refused", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &name);
+    int64_t default_timeout = -10000000;
+    HANDLE refused = (HANDLE)SENTINEL; IO_STATUS_BLOCK iosb = untouched();
+    status("pipe-bad-read-mode", NtCreateNamedPipeFile(&refused, 0x0012019f, &oa, &iosb, 3, 2,
+           SYNC_NONALERT, 0, 2, 0, 1, 0x200, 0x200, &default_timeout), (NTSTATUS)0xc000000du);
+    eq("pipe-bad-read-mode", "handle-unchanged", (uintptr_t)refused, SENTINEL);
+    ++completed;
+}
+
+/* A server that never waits: an empty mailslot answers IO_TIMEOUT at once. */
+static void mailslot_case(void)
+{
+    uint16_t units[128];
+    UNICODE_STRING name = string("\\Device\\MailSlot\\ntos-acceptance", units);
+    OBJECT_ATTRIBUTES oa = attributes(0, &name);
+    int64_t no_wait = 0; HANDLE server = 0; IO_STATUS_BLOCK iosb = untouched();
+    status("mailslot-early-open", NtOpenFile(&server, 0x00120116, &oa, &iosb, 3,
+           SYNC_NONALERT), (NTSTATUS)0xc0000001u);
+    status("mailslot-create", NtCreateMailslotFile(&server, 0x80140000, &oa, &iosb,
+           SYNC_NONALERT, 0, 0x40, &no_wait), SUCCESS);
+
+    unsigned char bytes[8]; fill(bytes, sizeof(bytes), 0);
+    status("mailslot-empty-read", NtReadFile(server, 0, 0, 0, &iosb, bytes, 8, 0, 0),
+           (NTSTATUS)0xc00000b5u);
+    uint32_t local[6]; fill(local, sizeof(local), 0xab);
+    status("mailslot-query", NtQueryInformationFile(server, &iosb, local, sizeof(local), 26), SUCCESS);
+    eq("mailslot-query", "maximum-message-size", local[0], 0x40);
+
+    HANDLE client = 0;
+    status("mailslot-client-open", NtOpenFile(&client, 0x00120116, &oa, &iosb, 3,
+           SYNC_NONALERT), SUCCESS);
+    status("mailslot-first-write", NtWriteFile(client, 0, 0, 0, &iosb, (void *)payload, 3, 0, 0), SUCCESS);
+    status("mailslot-second-write", NtWriteFile(client, 0, 0, 0, &iosb, (void *)(payload + 3), 2, 0, 0), SUCCESS);
+    status("mailslot-first-read", NtReadFile(server, 0, 0, 0, &iosb, bytes, 8, 0, 0), SUCCESS);
+    eq("mailslot-first-read", "information", iosb.Information, 3);
+    eq("mailslot-first-read", "content", same(bytes, payload, 3), 1);
+    status("mailslot-second-read", NtReadFile(server, 0, 0, 0, &iosb, bytes, 8, 0, 0), SUCCESS);
+    eq("mailslot-second-read", "information", iosb.Information, 2);
+    eq("mailslot-second-read", "content", same(bytes, payload + 3, 2), 1);
+    status("mailslot-client-close", NtClose(client), SUCCESS);
+    status("mailslot-server-close", NtClose(server), SUCCESS);
+    ++completed;
+}
+
 /* SMSS launches this source-built image through BootExecute. Its SYSTEM process token owns
    SeCreateTokenPrivilege; enable it only for these real public ntdll calls. The inputs are the
    minimal valid primary Token shape that NtCreateToken captures, with no test-only syscall. */
@@ -761,7 +866,9 @@ void NtProcessStartup(void *peb)
     permanent_event_admission_case();
     named_token_case();
     keyed_cross_object_case();
-    eq("PASS", "cases", completed, 22);
+    named_pipe_cases();
+    mailslot_case();
+    eq("PASS", "cases", completed, 24);
     emit("EXIT-REQUEST", "status", 0, 0);
     NTSTATUS returned = NtTerminateProcess(CURRENT_PROCESS, SUCCESS);
     emit("FAIL-EXIT-RETURNED", "status", (uint32_t)returned, UINT32_MAX);

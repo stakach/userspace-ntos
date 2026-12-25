@@ -811,6 +811,8 @@ pub(crate) mod hosted_driver_process_attach;
 mod hosted_driver_spin_lock;
 #[path = "hosted_driver_spin_wait.rs"]
 mod hosted_driver_spin_wait;
+#[path = "hosted_driver_csq.rs"]
+mod hosted_driver_csq;
 #[path = "hosted_driver_ex_spin_lock.rs"]
 mod hosted_driver_ex_spin_lock;
 #[path = "hosted_driver_device_queue.rs"]
@@ -9541,7 +9543,6 @@ const WDM_X64_IRP_PENDING_RETURNED_OFFSET: u64 = 0x41;
 const WDM_X64_IRP_CANCEL_OFFSET: u64 = 0x44;
 const WDM_X64_IRP_CANCEL_IRQL_OFFSET: u64 = 0x45;
 const WDM_X64_IRP_CANCEL_ROUTINE_OFFSET: u64 = 0x68;
-const WDM_X64_IRP_DRIVER_CONTEXT3_OFFSET: u64 = 0x90;
 const WDM_X64_IO_STACK_MINOR_OFFSET: u64 = 0x01;
 const WDM_X64_IO_STACK_CONTROL_OFFSET: u64 = 0x03;
 const WDM_X64_IO_STACK_DEVICE_OBJECT_OFFSET: u64 = 0x28;
@@ -9559,19 +9560,6 @@ unsafe fn mark_forwarded_stack_pending_returned(next: u64) {
 }
 
 const WDM_X64_IO_TYPE_IRP: u16 = 6;
-const IO_TYPE_CSQ_IRP_CONTEXT: u32 = 1;
-const IO_TYPE_CSQ: u32 = 2;
-const IO_CSQ_SIZE: u64 = 64;
-const IO_CSQ_INSERT_IRP_OFFSET: u64 = 0x08;
-const IO_CSQ_REMOVE_IRP_OFFSET: u64 = 0x10;
-const IO_CSQ_PEEK_NEXT_IRP_OFFSET: u64 = 0x18;
-const IO_CSQ_ACQUIRE_LOCK_OFFSET: u64 = 0x20;
-const IO_CSQ_RELEASE_LOCK_OFFSET: u64 = 0x28;
-const IO_CSQ_COMPLETE_CANCELED_IRP_OFFSET: u64 = 0x30;
-const IO_CSQ_RESERVE_POINTER_OFFSET: u64 = 0x38;
-const IO_CSQ_IRP_CONTEXT_TYPE_OFFSET: u64 = 0x00;
-const IO_CSQ_IRP_CONTEXT_IRP_OFFSET: u64 = 0x08;
-const IO_CSQ_IRP_CONTEXT_CSQ_OFFSET: u64 = 0x10;
 
 /// `PIO_STACK_LOCATION IoGetCurrentIrpStackLocation(PIRP)`.
 extern "win64" fn s_io_get_current_irp_stack_location(irp: u64) -> u64 {
@@ -10097,141 +10085,6 @@ extern "win64" fn s_io_get_attached_device_reference(device: u64) -> u64 {
 /// `PVOID MmPageEntireDriver(PVOID AddressWithinSection)`.
 extern "win64" fn s_mm_page_entire_driver(address_within_section: u64) -> u64 {
     unsafe { hosted_image_paging::page_entire_driver(address_within_section) }
-}
-
-unsafe fn csq_acquire(csq: u64) -> u8 {
-    let acquire = read_unaligned((csq + IO_CSQ_ACQUIRE_LOCK_OFFSET) as *const u64);
-    let mut irql = 0u8;
-    if acquire != 0 {
-        call_hosted_pe(acquire, &[csq, (&mut irql as *mut u8) as u64]);
-    }
-    irql
-}
-
-unsafe fn csq_release(csq: u64, irql: u8) {
-    let release = read_unaligned((csq + IO_CSQ_RELEASE_LOCK_OFFSET) as *const u64);
-    if release != 0 {
-        call_hosted_pe(release, &[csq, u64::from(irql)]);
-    }
-}
-
-unsafe fn csq_clear_irp_context(irp: u64) {
-    if irp == 0 {
-        return;
-    }
-    let context = read_unaligned((irp + WDM_X64_IRP_DRIVER_CONTEXT3_OFFSET) as *const u64);
-    if context != 0
-        && read_unaligned((context + IO_CSQ_IRP_CONTEXT_TYPE_OFFSET) as *const u32)
-            == IO_TYPE_CSQ_IRP_CONTEXT
-    {
-        write_unaligned((context + IO_CSQ_IRP_CONTEXT_IRP_OFFSET) as *mut u64, 0);
-    }
-    write_unaligned((irp + WDM_X64_IRP_DRIVER_CONTEXT3_OFFSET) as *mut u64, 0);
-}
-
-/// `NTSTATUS IoCsqInitialize(PIO_CSQ, callbacks...)`.
-extern "win64" fn s_io_csq_initialize(
-    csq: u64,
-    insert: u64,
-    remove: u64,
-    peek: u64,
-    acquire: u64,
-    release: u64,
-    complete_canceled: u64,
-) -> i32 {
-    if csq == 0 || insert == 0 || remove == 0 || peek == 0 || acquire == 0 || release == 0 {
-        return STATUS_INVALID_PARAMETER;
-    }
-    unsafe {
-        core::ptr::write_bytes(csq as *mut u8, 0, IO_CSQ_SIZE as usize);
-        write_unaligned(csq as *mut u32, IO_TYPE_CSQ);
-        write_unaligned((csq + IO_CSQ_INSERT_IRP_OFFSET) as *mut u64, insert);
-        write_unaligned((csq + IO_CSQ_REMOVE_IRP_OFFSET) as *mut u64, remove);
-        write_unaligned((csq + IO_CSQ_PEEK_NEXT_IRP_OFFSET) as *mut u64, peek);
-        write_unaligned((csq + IO_CSQ_ACQUIRE_LOCK_OFFSET) as *mut u64, acquire);
-        write_unaligned((csq + IO_CSQ_RELEASE_LOCK_OFFSET) as *mut u64, release);
-        write_unaligned(
-            (csq + IO_CSQ_COMPLETE_CANCELED_IRP_OFFSET) as *mut u64,
-            complete_canceled,
-        );
-        write_unaligned((csq + IO_CSQ_RESERVE_POINTER_OFFSET) as *mut u64, 0);
-    }
-    STATUS_SUCCESS
-}
-
-/// `VOID IoCsqInsertIrp(PIO_CSQ, PIRP, PIO_CSQ_IRP_CONTEXT)`.
-extern "win64" fn s_io_csq_insert_irp(csq: u64, irp: u64, context: u64) {
-    if csq == 0 || irp == 0 {
-        return;
-    }
-    unsafe {
-        if context != 0 {
-            write_unaligned(
-                (context + IO_CSQ_IRP_CONTEXT_TYPE_OFFSET) as *mut u32,
-                IO_TYPE_CSQ_IRP_CONTEXT,
-            );
-            write_unaligned((context + IO_CSQ_IRP_CONTEXT_IRP_OFFSET) as *mut u64, irp);
-            write_unaligned((context + IO_CSQ_IRP_CONTEXT_CSQ_OFFSET) as *mut u64, csq);
-            write_unaligned(
-                (irp + WDM_X64_IRP_DRIVER_CONTEXT3_OFFSET) as *mut u64,
-                context,
-            );
-        } else {
-            write_unaligned((irp + WDM_X64_IRP_DRIVER_CONTEXT3_OFFSET) as *mut u64, csq);
-        }
-        write_unaligned((irp + WDM_X64_IRP_PENDING_RETURNED_OFFSET) as *mut u8, 1);
-        let insert = read_unaligned((csq + IO_CSQ_INSERT_IRP_OFFSET) as *const u64);
-        if insert == 0 {
-            return;
-        }
-        let irql = csq_acquire(csq);
-        call_hosted_pe(insert, &[csq, irp]);
-        csq_release(csq, irql);
-    }
-}
-
-/// `PIRP IoCsqRemoveIrp(PIO_CSQ, PIO_CSQ_IRP_CONTEXT)`.
-extern "win64" fn s_io_csq_remove_irp(csq: u64, context: u64) -> u64 {
-    if csq == 0 || context == 0 {
-        return 0;
-    }
-    unsafe {
-        let irp = read_unaligned((context + IO_CSQ_IRP_CONTEXT_IRP_OFFSET) as *const u64);
-        if irp == 0 {
-            return 0;
-        }
-        let remove = read_unaligned((csq + IO_CSQ_REMOVE_IRP_OFFSET) as *const u64);
-        if remove == 0 {
-            return 0;
-        }
-        let irql = csq_acquire(csq);
-        call_hosted_pe(remove, &[csq, irp]);
-        csq_clear_irp_context(irp);
-        csq_release(csq, irql);
-        irp
-    }
-}
-
-/// `PIRP IoCsqRemoveNextIrp(PIO_CSQ, PVOID PeekContext)`.
-extern "win64" fn s_io_csq_remove_next_irp(csq: u64, peek_context: u64) -> u64 {
-    if csq == 0 {
-        return 0;
-    }
-    unsafe {
-        let peek = read_unaligned((csq + IO_CSQ_PEEK_NEXT_IRP_OFFSET) as *const u64);
-        let remove = read_unaligned((csq + IO_CSQ_REMOVE_IRP_OFFSET) as *const u64);
-        if peek == 0 || remove == 0 {
-            return 0;
-        }
-        let irql = csq_acquire(csq);
-        let irp = call_hosted_pe(peek, &[csq, 0, peek_context]);
-        if irp != 0 {
-            call_hosted_pe(remove, &[csq, irp]);
-            csq_clear_irp_context(irp);
-        }
-        csq_release(csq, irql);
-        irp
-    }
 }
 
 /// Call the retained file-less internal-control owner after a missing local dispatch target.
@@ -39847,22 +39700,7 @@ fn register_fsd_trampolines() -> bool {
         "IoStartNextPacket",
         hosted_start_io::s_io_start_next_packet as *const () as usize as u64,
     );
-    reg.bind(
-        "IoCsqInitialize",
-        s_io_csq_initialize as *const () as usize as u64,
-    );
-    reg.bind(
-        "IoCsqInsertIrp",
-        s_io_csq_insert_irp as *const () as usize as u64,
-    );
-    reg.bind(
-        "IoCsqRemoveIrp",
-        s_io_csq_remove_irp as *const () as usize as u64,
-    );
-    reg.bind(
-        "IoCsqRemoveNextIrp",
-        s_io_csq_remove_next_irp as *const () as usize as u64,
-    );
+    hosted_driver_csq::bind(reg);
     reg.bind(
         "IoGetRelatedDeviceObject",
         s_io_get_related_device_object as *const () as usize as u64,
@@ -42617,6 +42455,8 @@ unsafe fn run_irp_with_bank(
                 || request.create_options != 0
                 || request.create_file_attributes != 0
                 || request.create_ea_length != 0)
+        || nt_io_abi::create_endpoint_size(request.major).is_none()
+            && request.create_endpoint != nt_io_abi::CreateEndpointBlock::default()
         || !valid_lock_control_parameters(
             request.major,
             request.minor,
@@ -43130,63 +42970,33 @@ unsafe fn run_irp_with_bank(
                 (create_security_context + 0x10) as *mut u32,
                 request.create_desired_access,
             );
-            let named_pipe_parameters = if major as u8 == major::IRP_MJ_CREATE_NAMED_PIPE {
-                // NAMED_PIPE_CREATE_PARAMETERS (0x28 bytes): NamedPipeType@0, ReadMode@4, CompletionMode@8,
-                // MaximumInstances@0xc, InboundQuota@0x10, OutboundQuota@0x14, DefaultTimeout@0x18 (LI, must
-                // be < 0 = relative), TimeoutSpecified@0x20 (BOOLEAN, must be TRUE + MaximumInstances != 0).
-                create_parameters = pool_alloc(0x28);
-                if create_parameters == 0 {
-                    pool_free_irp_auxiliary_graph(
-                        0,
-                        create_security_context,
-                        create_access_state,
-                        0,
-                    );
-                    pool_free(irp);
-                    pool_free_request_buffers(data, aux_data, mdl);
-                    if owns_fo {
-                        free_pre_entry_created_file_storage(
-                            created_file_storage.expect("CREATE lost its constructor storage"),
+            let named_pipe_parameters = match nt_io_abi::create_endpoint_size(request.major) {
+                Some(size) => {
+                    create_parameters = pool_alloc(size as u64);
+                    if create_parameters == 0 {
+                        pool_free_irp_auxiliary_graph(
+                            0,
+                            create_security_context,
+                            create_access_state,
+                            0,
                         );
+                        pool_free(irp);
+                        pool_free_request_buffers(data, aux_data, mdl);
+                        if owns_fo {
+                            free_pre_entry_created_file_storage(
+                                created_file_storage.expect("CREATE lost its constructor storage"),
+                            );
+                        }
+                        return (0xC000_009Au32 as i32, 0);
                     }
-                    return (0xC000_009Au32 as i32, 0);
-                }
-                zero(create_parameters, 0x28);
-                write_unaligned((create_parameters + 0x00) as *mut u32, 1); // NamedPipeType
-                write_unaligned((create_parameters + 0x04) as *mut u32, 1); // ReadMode
-                write_unaligned((create_parameters + 0x08) as *mut u32, 0); // CompletionMode
-                write_unaligned((create_parameters + 0x0c) as *mut u32, 0xFF); // MaximumInstances
-                write_unaligned((create_parameters + 0x10) as *mut u32, 0x1000); // InboundQuota
-                write_unaligned((create_parameters + 0x14) as *mut u32, 0x1000); // OutboundQuota
-                write_unaligned((create_parameters + 0x18) as *mut i64, -50_000_000i64); // DefaultTimeout = -5s (relative)
-                write_unaligned((create_parameters + 0x20) as *mut u8, 1); // TimeoutSpecified
-                Some(create_parameters)
-            } else if major as u8 == major::IRP_MJ_CREATE_MAILSLOT {
-                // MAILSLOT_CREATE_PARAMETERS: timeout, quota, maximum message size.
-                create_parameters = pool_alloc(0x10);
-                if create_parameters == 0 {
-                    pool_free_irp_auxiliary_graph(
-                        0,
-                        create_security_context,
-                        create_access_state,
-                        0,
+                    core::ptr::copy_nonoverlapping(
+                        (&raw const request.create_endpoint).cast::<u8>(),
+                        create_parameters as *mut u8,
+                        size,
                     );
-                    pool_free(irp);
-                    pool_free_request_buffers(data, aux_data, mdl);
-                    if owns_fo {
-                        free_pre_entry_created_file_storage(
-                            created_file_storage.expect("CREATE lost its constructor storage"),
-                        );
-                    }
-                    return (0xC000_009Au32 as i32, 0);
+                    Some(create_parameters)
                 }
-                zero(create_parameters, 0x10);
-                write_unaligned((create_parameters + 0x00) as *mut i64, -50_000_000i64);
-                write_unaligned((create_parameters + 0x08) as *mut u32, 0x1000);
-                write_unaligned((create_parameters + 0x0c) as *mut u32, 0);
-                Some(create_parameters)
-            } else {
-                None
+                None => None,
             };
             WdmIoStackParameters::Create {
                 security_context: create_security_context,
@@ -54476,6 +54286,10 @@ fn hosted_irp_dispatch_request(
         create_ea_length: match &irp.parameters {
             IoParameters::Create(parameters) => parameters.ea_length,
             _ => 0,
+        },
+        create_endpoint: match &irp.parameters {
+            IoParameters::Create(parameters) => parameters.endpoint_block(irp.major)?,
+            _ => Default::default(),
         },
         create_case_sensitive: u32::from(irp.create_case_sensitive),
         file_create_options: irp.file_create_options,
@@ -84099,16 +83913,12 @@ pub(crate) unsafe fn dispatch_hosted_file_lock_control_irp_result_exact(
 /// transport even though they share one canonical transfer owner.
 pub(crate) unsafe fn dispatch_hosted_file_create_irp_result_exact(
     file_id: u64,
-    major: u8,
     caller: nt_process::native_handle::NativeHandleCaller,
     parameters: CreateParameters,
     in_data: &[u8],
 ) -> Result<(i32, u64, Option<IrpId>, Option<u64>), u32> {
-    if !matches!(
-        major,
-        major::IRP_MJ_CREATE | major::IRP_MJ_CREATE_NAMED_PIPE | major::IRP_MJ_CREATE_MAILSLOT
-    ) || parameters.ea_length as usize > in_data.len()
-    {
+    let major = parameters.endpoint.major();
+    if parameters.ea_length as usize > in_data.len() {
         return Err(STATUS_INVALID_PARAMETER as u32);
     }
     let canonical_file_id = FileId(file_id);

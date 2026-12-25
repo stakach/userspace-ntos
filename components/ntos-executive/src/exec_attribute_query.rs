@@ -204,7 +204,6 @@ impl ExecNtHandler {
         for &unit in relative { name_bytes.extend_from_slice(&unit.to_le_bytes()); }
         let created = driver_launch::dispatch_hosted_file_create_irp_result_exact(
             file_id,
-            major::IRP_MJ_CREATE,
             caller,
             nt_io_manager::CreateParameters {
                 opened_case_sensitive: object_attributes & 0x40 == 0,
@@ -215,6 +214,7 @@ impl ExecNtHandler {
                 file_attributes: 0,
                 ea_length: 0,
                 related_file: None,
+                endpoint: Default::default(),
             },
             &name_bytes,
         );
