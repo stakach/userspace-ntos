@@ -409,7 +409,7 @@ class InteractionRunner:
                  checks=None, cursor_probe=None, serial_offset=None, text_cursor_probe=None,
                  search_surface=None, search_hover=None, search_pointer_masked=None,
                  focus_observer_ready=None, command_prompt_click_receiver=None,
-                 start_dispatch_receiver=None):
+                 start_dispatch_receiver=None, start_menu_pending=None):
         self.script = script
         self.perform = perform
         self.capture = capture
@@ -441,6 +441,8 @@ class InteractionRunner:
         self.serial_offset = serial_offset
         self.start_dispatch_receiver = start_dispatch_receiver
         self._start_click = None
+        self.start_menu_pending = start_menu_pending
+        self._start_click_from = None
         self.command_prompt_click_receiver = command_prompt_click_receiver
         self._command_prompt_click = None
         self._command_prompt_retry_deadline = None
@@ -689,6 +691,7 @@ class InteractionRunner:
         if step.name == "start-menu":
             self.start_attempts += 1
             self._start_click = None
+            self._start_click_from = None
         if step.name == "command-prompt":
             self._command_prompt_click = None
         for number, action in enumerate(step.actions, 1):
@@ -1013,6 +1016,8 @@ class InteractionRunner:
         frame = (f"native-kvm-interact-{self.index + 1:02d}-{step.name}-"
                  f"foreground-wait-probe-{self._foreground_transient_probes:02d}.ppm")
         try:
+            observed_through = (self._serial_position()
+                                if self._start_click_from is not None else None)
             self.capture(frame)
             captured_at = self.clock()
             self.last_capture = frame
@@ -1068,12 +1073,18 @@ class InteractionRunner:
             # The already-clicked Start menu can cover a persistent background
             # console. Its exact pixel search edit admits only the next measured
             # focus click; text still waits for that step's fresh caret proof.
-            passed = console_gone or menu_ready
+            # A menu that Explorer is still opening would be closed by another click.
+            menu_pending = (console_gone and not menu.passed and step.name == "start-menu"
+                            and self.acted and observed_through is not None
+                            and captured_at < deadline
+                            and self.start_menu_pending(self._start_click_from, observed_through))
+            passed = (console_gone and not menu_pending) or menu_ready
             self._record({"event": "foreground-transient", "step": self.index + 1,
                           "file": frame, "image_sha256": cleared.image_sha256,
                           "passed": passed, "console_title_present": title_present,
                           "desktop_pixels_clear": cleared.passed,
                           "start_search_edit_visible": menu_ready,
+                          "start_menu_pending": menu_pending,
                           "deadline_remaining_seconds": round(deadline - captured_at, 2)})
             if passed and captured_at <= deadline:
                 self._pending_foreground_transient = None
@@ -1333,6 +1344,9 @@ class InteractionRunner:
                                        "Start menu search box not visible")
                 or proof.image_name != frame or not proof.image_sha256.strip()
                 or START_CONSOLE_TITLE.search(proof.ocr_text) is None):
+            return False
+        if proof.search_rect is not None:
+            # Start is open over the console and still painting: look again within this step.
             return False
         if self._begin_foreground_transient(frame, proof.image_sha256):
             return True
@@ -1773,6 +1787,8 @@ class InteractionRunner:
                 track_prompt = (step.name == "command-prompt"
                                 and self.command_prompt_click_receiver is not None)
                 click_start = self._serial_position() if track_start or track_prompt else None
+                if step.name == "start-menu" and self.start_menu_pending is not None:
+                    self._start_click_from = self._serial_position()
                 if track_start:
                     remaining = BUSY_CURSOR_SETTLE_SECONDS - (self.clock() - aim_started_at)
                 self.perform(held_click_batches())
