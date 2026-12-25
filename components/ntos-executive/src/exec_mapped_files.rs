@@ -78,12 +78,12 @@ impl ExecNtHandler {
         }
     }
 
-    /// The name of the File a live process was created from.
-    pub(super) unsafe fn process_image_file(
-        &self,
-        pid: nt_process::ProcessId,
-    ) -> Option<MappedFileName> {
-        self.file_owner_name(&self.process_image_file_owner(self.pi_for_pid(pid)?)).ok()
+    /// The NT path of the File a live process was created from.
+    pub(crate) unsafe fn process_image_path(&self, pid: nt_process::ProcessId) -> Option<Vec<u16>> {
+        let owner = self.process_image_file_owner(self.pi_for_pid(pid)?);
+        let mut name = self.file_owner_name(&owner).ok()?;
+        name.device.append(&mut name.path);
+        Some(name.device)
     }
 
     unsafe fn mapping_at(&self, pi: usize, address: u64) -> Result<Option<Mapping>, u32> {

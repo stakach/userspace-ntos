@@ -44,3 +44,113 @@ pub const fn method(code: u32) -> u32 {
 pub const fn access(code: u32) -> u32 {
     (code >> 14) & 0x3
 }
+
+/// Stack-location flags that record what the caller's handle allows on an
+/// `IRP_MJ_DEVICE_CONTROL` or `IRP_MJ_FILE_SYSTEM_CONTROL` (`SL_*_ACCESS_GRANTED`).
+pub const SL_READ_ACCESS_GRANTED: u8 = 0x01;
+pub const SL_WRITE_ACCESS_GRANTED: u8 = 0x04;
+
+const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
+const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
+
+/// The stack-location flags for a control request sent on a handle with `granted` access.
+pub const fn granted_access_flags(granted: u32) -> u8 {
+    const FILE_READ_DATA: u32 = 0x0000_0001;
+    const FILE_WRITE_DATA: u32 = 0x0000_0002;
+    const FILE_APPEND_DATA: u32 = 0x0000_0004;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const GENERIC_ALL: u32 = 0x1000_0000;
+    let mut flags = 0;
+    if granted & (FILE_READ_DATA | GENERIC_READ | GENERIC_ALL) != 0 {
+        flags |= SL_READ_ACCESS_GRANTED;
+    }
+    if granted & (FILE_WRITE_DATA | FILE_APPEND_DATA | GENERIC_WRITE | GENERIC_ALL) != 0 {
+        flags |= SL_WRITE_ACCESS_GRANTED;
+    }
+    flags
+}
+
+/// Whether the stack-location `flags` cover `required` (`FILE_READ_ACCESS | FILE_WRITE_ACCESS`).
+const fn flags_cover(flags: u8, required: u32) -> bool {
+    (required & FILE_READ_ACCESS == 0 || flags & SL_READ_ACCESS_GRANTED != 0)
+        && (required & FILE_WRITE_ACCESS == 0 || flags & SL_WRITE_ACCESS_GRANTED != 0)
+}
+
+/// Whether a handle with `granted` access may send `code`, by the access the code names.
+pub const fn handle_may_send(granted: u32, code: u32) -> bool {
+    flags_cover(granted_access_flags(granted), access(code))
+}
+
+/// `IoValidateDeviceIoControlAccess`: whether the sender of a control request holds `required`,
+/// for a driver whose control code itself asks for less. Kernel-mode senders always do.
+pub const fn validate_access(
+    major: u8,
+    kernel_requestor: bool,
+    stack_flags: u8,
+    required: u32,
+) -> Result<(), u32> {
+    use crate::major::{IRP_MJ_DEVICE_CONTROL, IRP_MJ_FILE_SYSTEM_CONTROL};
+    if !matches!(major, IRP_MJ_DEVICE_CONTROL | IRP_MJ_FILE_SYSTEM_CONTROL)
+        || required & !(FILE_READ_ACCESS | FILE_WRITE_ACCESS) != 0
+    {
+        return Err(STATUS_INVALID_PARAMETER);
+    }
+    if kernel_requestor || flags_cover(stack_flags, required) {
+        Ok(())
+    } else {
+        Err(STATUS_ACCESS_DENIED)
+    }
+}
+
+#[cfg(test)]
+mod access_tests {
+    use super::*;
+    use crate::major::{IRP_MJ_DEVICE_CONTROL, IRP_MJ_FILE_SYSTEM_CONTROL, IRP_MJ_READ};
+
+    #[test]
+    fn a_handle_sends_only_codes_its_access_covers() {
+        let write_code = ctl_code(0x12, 3, METHOD_BUFFERED, FILE_WRITE_ACCESS);
+        assert!(handle_may_send(
+            0,
+            ctl_code(0x12, 3, METHOD_BUFFERED, FILE_ANY_ACCESS)
+        ));
+        assert!(!handle_may_send(0x1, write_code));
+        assert!(handle_may_send(0x2, write_code));
+        assert!(handle_may_send(0x4, write_code));
+        assert!(handle_may_send(0x1000_0000, write_code));
+        assert!(!handle_may_send(0x2, write_code | FILE_READ_ACCESS << 14));
+    }
+
+    #[test]
+    fn a_driver_can_ask_for_more_than_the_code_names() {
+        let read_only = granted_access_flags(0x1);
+        for major in [IRP_MJ_DEVICE_CONTROL, IRP_MJ_FILE_SYSTEM_CONTROL] {
+            assert_eq!(
+                validate_access(major, false, read_only, FILE_READ_ACCESS),
+                Ok(())
+            );
+            assert_eq!(
+                validate_access(
+                    major,
+                    false,
+                    read_only,
+                    FILE_READ_ACCESS | FILE_WRITE_ACCESS
+                ),
+                Err(STATUS_ACCESS_DENIED)
+            );
+            assert_eq!(validate_access(major, true, 0, FILE_WRITE_ACCESS), Ok(()));
+            assert_eq!(validate_access(major, false, 0, FILE_ANY_ACCESS), Ok(()));
+        }
+    }
+
+    #[test]
+    fn other_requests_and_unknown_access_are_invalid() {
+        for (major, required) in [(IRP_MJ_READ, FILE_READ_ACCESS), (IRP_MJ_DEVICE_CONTROL, 4)] {
+            assert_eq!(
+                validate_access(major, true, 0xff, required),
+                Err(STATUS_INVALID_PARAMETER)
+            );
+        }
+    }
+}
