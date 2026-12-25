@@ -35,7 +35,7 @@ fn every_absolute_open_is_checked_before_a_driver_is_called() {
 
 #[test]
 fn a_parked_lookup_keeps_the_mode_its_caller_had() {
-    assert_eq!(PARKED.matches("work.previous_mode").count(), 3);
+    assert_eq!(PARKED.matches("work.previous_mode").count(), 4);
     for (source, name) in [
         (OPEN, "nt_open_file_service"),
         (CREATE, "nt_create_file_service"),

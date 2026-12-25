@@ -521,6 +521,13 @@ fn try_zeroed_transfer_buffer(len: usize) -> Result<alloc::vec::Vec<u8>, u32> {
     Ok(bytes)
 }
 
+fn access_mode(mode: nt_syscall::ProcessorMode) -> nt_types::AccessMode {
+    match mode {
+        nt_syscall::ProcessorMode::KernelMode => nt_types::AccessMode::KernelMode,
+        nt_syscall::ProcessorMode::UserMode => nt_types::AccessMode::UserMode,
+    }
+}
+
 fn io_control_access_granted(granted: u32, control_code: u32) -> bool {
     const FILE_READ_DATA: u32 = 0x0000_0001;
     const FILE_WRITE_DATA: u32 = 0x0000_0002;
@@ -4176,6 +4183,7 @@ impl ExecNtHandler {
         write_field!(current_flags, 0);
         write_field!(current_service_number, 0);
         write_field!(current_native_call_transport, false);
+        write_field!(current_previous_mode, nt_syscall::ProcessorMode::KernelMode);
         write_field!(current_user_memory, SyscallUserMemory::CurrentProcess);
         write_field!(active_synchronous_file_retry, None);
         write_field!(routed_input_pagein, None);
@@ -10140,11 +10148,7 @@ impl ExecNtHandler {
         if Some(thread.process_id()) != self.pm_pid_for_pi(self.pi) {
             return Err(nt_process::STATUS_INVALID_HANDLE);
         }
-        let mode = match previous_mode {
-            nt_syscall::ProcessorMode::KernelMode => nt_types::AccessMode::KernelMode,
-            nt_syscall::ProcessorMode::UserMode => nt_types::AccessMode::UserMode,
-        };
-        self.pm.capture_native_handle_caller(thread, mode)
+        self.pm.capture_native_handle_caller(thread, access_mode(previous_mode))
     }
 
     /// A handle of the current process to the object at namespace `index`, holding `access`.
@@ -28145,8 +28149,25 @@ impl ExecNtHandler {
         let _ = self.file_completion.cancel_reserved_file_handle(file_id);
     }
 
+    /// The requestor of a File IRP built for the current service call, in the mode the call
+    /// came from.
     unsafe fn hosted_file_native_caller(
         &self,
+    ) -> Result<nt_process::native_handle::NativeHandleCaller, u32> {
+        self.hosted_file_caller(self.current_previous_mode)
+    }
+
+    /// The requestor of a File IRP the I/O manager sends for itself while answering the current
+    /// service call: a cleanup or close, a rename's target directory, a query of its own.
+    unsafe fn hosted_file_kernel_caller(
+        &self,
+    ) -> Result<nt_process::native_handle::NativeHandleCaller, u32> {
+        self.hosted_file_caller(nt_syscall::ProcessorMode::KernelMode)
+    }
+
+    unsafe fn hosted_file_caller(
+        &self,
+        requestor_mode: nt_syscall::ProcessorMode,
     ) -> Result<nt_process::native_handle::NativeHandleCaller, u32> {
         let reservation = self.pending_file_io_reservation.ok_or(STATUS_INVALID_HANDLE)?;
         let caller = crate::pending_file_caller::reserved_caller(reservation)
@@ -28158,14 +28179,14 @@ impl ExecNtHandler {
         {
             return Err(STATUS_INVALID_HANDLE);
         }
-        self.pm.capture_native_handle_caller(caller.thread(), nt_types::AccessMode::KernelMode)
+        self.pm.capture_native_handle_caller(caller.thread(), access_mode(requestor_mode))
     }
 
     pub(crate) fn reserve_unpublished_hosted_file_lifecycle(
         &mut self,
         file_id: u64,
     ) -> Result<(), u32> {
-        let caller = unsafe { self.hosted_file_native_caller()? };
+        let caller = unsafe { self.hosted_file_kernel_caller()? };
         let requestor = self.pm.reference_native_requestor(caller)?;
         match driver_launch::reserve_hosted_file_lifecycle(file_id, caller, requestor) {
             Ok(()) => Ok(()),
@@ -32028,7 +32049,9 @@ impl NativeSyscallHandler for ExecNtHandler {
                 .then(|| self.hosted_file_route_for(call.handle)).flatten()
         });
         let io_started = io_call.map(|_| crate::disk_census_ticks());
-        let status = self.handle_service(ctx, args, out);
+        let status = self.with_previous_mode(ctx.previous_mode, |handler| {
+            handler.handle_service(ctx, args, out)
+        });
         if status == 0x8000_0011 && ctx.service == NativeService::NtOpenFile {
             static OPEN_BUSY_RETURN_TRACE_N: AtomicU64 = AtomicU64::new(0);
             if OPEN_BUSY_RETURN_TRACE_N.fetch_add(1, Ordering::Relaxed) < 8 {
@@ -32077,6 +32100,18 @@ impl NativeSyscallHandler for &mut ExecNtHandler {
 }
 
 impl ExecNtHandler {
+    /// Run `service` as a call from `mode`, then put back the mode of any call around it.
+    pub(crate) fn with_previous_mode<R>(
+        &mut self,
+        mode: nt_syscall::ProcessorMode,
+        service: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        let outer = core::mem::replace(&mut self.current_previous_mode, mode);
+        let result = service(self);
+        self.current_previous_mode = outer;
+        result
+    }
+
     #[inline(never)]
     unsafe fn nt_query_attributes_file_service(&mut self, args: &[u64]) -> u32 {
         const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;

@@ -25027,6 +25027,9 @@ struct ExecNtHandler {
     current_service_number: u32,
     /// Whether the current service arrived as our ntdll's native seL4-Call request.
     current_native_call_transport: bool,
+    /// The previous mode of the service call being answered; kernel mode outside one. Driver IRPs
+    /// built for the call carry it as their RequestorMode.
+    current_previous_mode: nt_syscall::ProcessorMode,
     /// Address-space policy for the currently dispatched native call.
     current_user_memory: SyscallUserMemory,
     /// Promoted acquisition whose retained route replaces process-handle lookup on retry.
