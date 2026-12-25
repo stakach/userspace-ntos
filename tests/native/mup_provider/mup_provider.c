@@ -995,6 +995,31 @@ static NTSTATUS OpenMupFromDriverEntry(void)
     return closed;
 }
 
+static uint64_t EntryThreadRelease[3];
+
+static void __stdcall EntryThread(void *context)
+{
+    (void)context;
+    KeWaitForSingleObject(EntryThreadRelease, 0, 0, 0, NULL);
+}
+
+/* Nothing signals the thread during the first wait, so only its timeout can end it. */
+static NTSTATUS WaitForThreadFromDriverEntry(void)
+{
+    HANDLE thread = NULL;
+    int64_t timeout = -500000;
+    KeInitializeEvent(EntryThreadRelease, 1, 0);
+    NTSTATUS status = PsCreateSystemThread(&thread, 0, NULL, NULL, NULL, EntryThread, NULL);
+    if (!NT_SUCCESS(status)) return status;
+    DbgPrint("[mup-driver-entry-thread] begin\n");
+    NTSTATUS timed = ZwWaitForSingleObject(thread, 0, &timeout);
+    KeSetEvent(EntryThreadRelease, 0, 0);
+    NTSTATUS ended = ZwWaitForSingleObject(thread, 0, NULL);
+    DbgPrint("[mup-driver-entry-thread] timed=0x%08x ended=0x%08x\n",
+             (uint32_t)timed, (uint32_t)ended);
+    return ZwClose(thread);
+}
+
 NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_path)
 {
     (void)registry_path;
@@ -1028,6 +1053,7 @@ NTSTATUS __stdcall DriverEntry(DRIVER_OBJECT *driver, UNICODE_STRING *registry_p
     driver->DriverUnload = ProviderUnload;
     ProviderDevice->Flags = (ProviderDevice->Flags | DO_BUFFERED_IO) & ~DO_DEVICE_INITIALIZING;
     status = OpenMupFromDriverEntry();
+    if (NT_SUCCESS(status)) status = WaitForThreadFromDriverEntry();
     if (!NT_SUCCESS(status)) {
         ProviderUnload(driver);
         return status;

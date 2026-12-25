@@ -79,6 +79,7 @@ if ! grep -Fq '[mup-provider-gate] kernel-only native service loop' "$RUN_LOG" \
    || ! grep -Fq '[mup-driver-entry-open] create status=0x00000000 iosb=0x00000000 handle=1' "$RUN_LOG" \
    || ! grep -Fq '[mup-driver-entry-open] control=0xc000000d wait=0x00000000 write=0xc0000010 query=0xc0000010' "$RUN_LOG" \
    || ! grep -Fq '[mup-driver-entry-open] close status=0x00000000' "$RUN_LOG" \
+   || ! grep -Fq '[mup-driver-entry-thread] timed=0x00000102 ended=0x00000000' "$RUN_LOG" \
    || ! grep -Fq 'PASS exec_mounted_volume_external_file_dispatch_font_read' "$RUN_LOG" \
    || ! grep -Fq 'PASS exec_mounted_volume_directory_create_query_close' "$RUN_LOG" \
    || ! grep -Fq 'PASS exec_mounted_volume_external_overlay_create_write_read_close' "$RUN_LOG" \

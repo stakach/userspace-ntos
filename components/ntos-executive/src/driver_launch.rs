@@ -18468,6 +18468,10 @@ pub(crate) unsafe fn generic_file_entry_wait_timer(
         .map(|deadline| (deadline, wait.token)))
 }
 
+pub(crate) unsafe fn hosted_zw_wait_timer(now: nt_time::TimeSnapshot) -> Option<(u64, u64)> {
+    hosted_kernel_file_control::next_wait_timer(now)
+}
+
 pub(crate) unsafe fn hosted_driver_wait_wake_due(now: nt_time::TimeSnapshot) -> u64 {
     hosted_driver_wait_wake_due_inner(now, None)
 }

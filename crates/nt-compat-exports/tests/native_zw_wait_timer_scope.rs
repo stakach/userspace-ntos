@@ -1,5 +1,5 @@
-//! Ordinary timer fanout does not execute hosted Zw WaitWork. Exercise the
-//! actual root deadline mapping and stable ordinary receive poll, with the
+//! Every pass a timer wakes redrives hosted Zw WaitWork, so its deadline is an
+//! ordinary registry owner. Exercise the actual root deadline mapping and stable ordinary receive poll, with the
 //! unrelated owners absent. The scoped receive guards have their own tests.
 use std::process::Command;
 const MAIN:&str=include_str!("../../../components/ntos-executive/src/main.rs");
@@ -20,7 +20,7 @@ fn scalar<'a>(source:&'a str,sig:&str)->&'a str{
     &source[start..=start+source[start..].find(';').unwrap()]
 }
 #[test]
-fn ordinary_rearm_excludes_unserviceable_zw_wait_but_held_scope_keeps_deadlines(){
+fn ordinary_rearm_includes_zw_waits_and_held_scope_keeps_deadlines(){
     let mut fixture=String::from(SUPPORT);
     fixture.push_str(&format!("\nmod nt_time {{#[derive(Clone,Copy)] pub struct TimeSnapshot {{pub monotonic_100ns:u64}} {} }}\n",
         item(TIME,"pub fn earliest_deadline")));
@@ -85,9 +85,8 @@ mod spawn_hosts {pub mod shared_ingress {pub mod owner {pub mod runtime {
     pub fn timer_call_next_deadline(_:crate::nt_time::TimeSnapshot)->Option<u64>{None}
 }}}}
 mod driver_launch {
-    // Exact overdue ordinary waiter, whose native owner cannot be entered by a
-    // generic timer fanout. Deadline query has no retirement effect.
-    pub fn hosted_zw_wait_next_deadline(_:crate::nt_time::TimeSnapshot)->Option<u64>{Some(900)}
+    pub static WAIT:std::sync::Mutex<Option<(u64,u64)>>=std::sync::Mutex::new(None);
+    pub unsafe fn hosted_zw_wait_timer(_:crate::nt_time::TimeSnapshot)->Option<(u64,u64)>{*WAIT.lock().unwrap()}
 }
 mod service_sec_image {
     pub mod component_resume {pub fn next_deadline(_:&())->Option<u64>{None}}
@@ -99,11 +98,12 @@ mod hosted_spawn_uncertainty {pub fn next_deadline()->Option<u64>{None}}
 const CASES:&str=r#"
 fn now(value:u64)->nt_time::TimeSnapshot{nt_time::TimeSnapshot{monotonic_100ns:value}}
 #[test]
-fn unrelated_due_wait_cannot_rearm_in_generic_fanout(){unsafe{
+fn a_finite_wait_arms_the_ordinary_receive(){unsafe{
     let h=ExecNtHandler{provider_timers:None,pm:()};
-    assert_eq!(delay_timer_next_deadline(&h,now(1000)),None,
-        "a generic timer cannot deliver an unrelated retained Zw Reply");
-    assert_eq!(delay_timer_next_deadline(&h,now(2000)),None);
+    assert_eq!(delay_timer_next_deadline(&h,now(1000)),None);
+    *driver_launch::WAIT.lock().unwrap()=Some((1500,7));
+    assert_eq!(delay_timer_next_deadline(&h,now(1000)),Some((1500,74)));
+    *driver_launch::WAIT.lock().unwrap()=None;
 }}
 #[test]
 fn ordinary_receive_poll_is_a_finite_one_shot_independent_of_unrelated_wait(){unsafe{

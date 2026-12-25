@@ -1004,6 +1004,16 @@ pub(crate) unsafe fn redrive_wait_for_owner(
         WaitAdvance::Acknowledged | WaitAdvance::Finished))
 }
 
+/// The earliest finite target among exactly parked waits, with that wait's token. Every pass a
+/// timer can wake, nested or ordinary and before or after the handler exists, redrives them.
+pub(crate) unsafe fn next_wait_timer(now: nt_time::TimeSnapshot) -> Option<(u64, u64)> {
+    (&*core::ptr::addr_of!(WAITS)).iter().flatten()
+        .filter(|wait| matches!(runtime::parked_service_wait_identity(wait.route, wait.dispatch),
+            Ok(Some((reply, token))) if (reply, token) == (wait.reply, wait.token)))
+        .filter_map(|wait| wait.next_deadline(now).map(|deadline| (deadline, wait.token)))
+        .min()
+}
+
 /// The selected held wait's finite target. No Reply, projection or retirement
 /// is authorized by reading a deadline.
 pub(crate) unsafe fn wait_deadline_for_owner(

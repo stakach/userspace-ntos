@@ -17654,7 +17654,8 @@ unsafe fn delay_timer_next_deadline(
     handler: &ExecNtHandler,
     now: nt_time::TimeSnapshot,
 ) -> Option<(u64, u64)> {
-    nt_time::earliest_deadline(root_polled_owners(handler, now, None, None))
+    nt_time::earliest_deadline(root_polled_owners(handler, now,
+        driver_launch::hosted_zw_wait_timer(now).map(|(deadline, _)| deadline), None))
 }
 
 /// The root's registry of polled owners (`timer_deadline::owners`) at `now`, with the owners
@@ -17662,7 +17663,7 @@ unsafe fn delay_timer_next_deadline(
 unsafe fn root_polled_owners(
     handler: &ExecNtHandler,
     now: nt_time::TimeSnapshot,
-    scoped_zw_wait: Option<u64>,
+    hosted_zw_wait: Option<u64>,
     hosted_file_entry_zw_wait: Option<u64>,
 ) -> [(Option<u64>, u64); timer_deadline::OWNER_COUNT] {
     timer_deadline::owners(now, timer_deadline::OwnerDeadlines {
@@ -17671,9 +17672,7 @@ unsafe fn root_polled_owners(
             handler.provider_timers.as_ref(),
             now,
         ),
-        // Generic timer fanout cannot deliver a retained Zw Reply. The ordinary
-        // maintenance pass polls its rows; only a held receive supplies a timer.
-        hosted_zw_wait: scoped_zw_wait,
+        hosted_zw_wait,
         hosted_file_entry_zw_wait,
         user_timer: handler.user_timer_next_deadline(now),
         job_time: handler.job_time_sample_next_deadline(),

@@ -47,11 +47,6 @@ pub(super) struct OwnerDeadlines {
     pub hosted_spawn_abort: Option<u64>,
 }
 
-/// The earliest root-polled owner deadline at this snapshot, with its timer source.
-pub(super) unsafe fn next(now: nt_time::TimeSnapshot, owner: OwnerDeadlines) -> Option<(u64, u64)> {
-    nt_time::earliest_deadline(owners(now, owner))
-}
-
 /// How many owners the registry holds.
 pub(super) const OWNER_COUNT: usize = 75;
 

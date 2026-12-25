@@ -47,7 +47,7 @@ fn actual_scoped_file_wait_does_not_drive_foreign_rows() {
     // The deadline entry points are independently testable before any root timer wiring.
     if CONTROL.contains("pub(crate) unsafe fn wait_deadline_for_owner(")
     {
-        for declaration in ["unsafe fn wait_index_for_owner(",
+        for declaration in ["pub(crate) unsafe fn next_wait_timer(", "unsafe fn wait_index_for_owner(",
             "pub(crate) unsafe fn wait_deadline_for_owner("] {
             fixture.push_str(item(CONTROL,declaration));
             fixture.push('\n');
@@ -245,6 +245,8 @@ fn global_and_scoped_deadlines_select_independent_live_owners() { unsafe {
     assert_eq!(exact_deadline(SELECTED),Some(5000),"foreign earlier deadline cannot mask held owner");
     assert_eq!(exact_deadline(FOREIGN),Some(1100));
     assert_eq!(exact_deadline(STALE),None);
+    assert_eq!(next_wait_timer(nt_time_snapshot()),Some((1100,FOREIGN.token)),
+        "the earliest live wait arms the registry; a stale row never does");
     for wait in [Wait{route:99,..SELECTED},Wait{dispatch:99,..SELECTED},
         Wait{reply:99,..SELECTED},Wait{token:99,..SELECTED}] {
         assert_eq!(exact_deadline(wait),None);
