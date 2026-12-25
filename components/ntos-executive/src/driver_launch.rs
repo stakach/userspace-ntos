@@ -24110,16 +24110,16 @@ unsafe fn find_hosted_provider_singleton_by_cookie(
         return None;
     }
     let singletons = hosted_provider_singletons()?;
-    for (index, singleton) in singletons.iter().copied().enumerate() {
-        if singleton.present
-            && singleton.provider_publication_cookie == provider_publication_cookie
-            && instance(singleton.instance).and_then(instance_domain_identity)
-                == Some(singleton.owner_domain)
-        {
-            return Some((index, singleton));
-        }
-    }
-    None
+    singletons
+        .iter()
+        .enumerate()
+        .find(|(_, singleton)| {
+            singleton.present
+                && singleton.provider_publication_cookie == provider_publication_cookie
+                && instance(singleton.instance).and_then(instance_domain_identity)
+                    == Some(singleton.owner_domain)
+        })
+        .map(|(index, singleton)| (index, *singleton))
 }
 
 unsafe fn clear_hosted_provider_singletons_for_instance(instance: usize) -> u64 {

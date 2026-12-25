@@ -36,7 +36,7 @@ pub(super) unsafe fn report(
         stop, stop_ssn, service_loop_exit_site, service_loop_exit_reason, receive_stop, iters,
         dbgsvc, ..
     } = lp.exit;
-    let Parks { crash_parked, wait_parked, .. } = lp.parks;
+    let Parks { crash_parked, .. } = lp.parks;
     let ssn_ring = &*lp.diag.ssn_ring;
     let ssn_ring_badge = &*lp.diag.ssn_ring_badge;
     let wl_ring = &*lp.diag.wl_ring;
@@ -103,7 +103,7 @@ pub(super) unsafe fn report(
     print_str(b"/");
     print_hex_u64(crash_parked);
     print_str(b"/");
-    print_hex_u64(wait_parked);
+    print_hex_u64(wait_parked_owner_mask(&nt_handler));
     print_str(b"\n");
     if let Some(receipt) = receive_stop {
         // #727: the stop's structured sub-cause and the containment class it is owed.

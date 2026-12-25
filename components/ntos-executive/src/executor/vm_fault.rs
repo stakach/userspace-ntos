@@ -863,11 +863,10 @@ pub(super) unsafe fn vm_fault(
             procs[pi].first = lp.exit.first;
             procs[pi].ntfaults = lp.exit.ntfaults;
             if !cfg!(feature = "mup-provider-kernel-only")
-                && (live_top_badges(&nt_handler) & !(lp.parks.crash_parked | lp.parks.wait_parked)) == 0
+                && !hosted_process_can_progress(&nt_handler, lp.parks.crash_parked)
                 && !pre_user_shell_frontier_pending(
                     &nt_handler,
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                     b"lsass-post-signal-fault",
                 )
                 && !defer_quiesce_for_root_continuations(b"lsass-post-signal-fault")
@@ -953,11 +952,10 @@ pub(super) unsafe fn vm_fault(
             WINLOGON_POST_LOGON_MILESTONE_CR2.store(addr, Ordering::Relaxed);
             // A parked winlogon is process-local until every other live owner is parked or
             // waiting too. LSA readiness is not evidence that its clients have stopped.
-            if (live_top_badges(&nt_handler) & !(lp.parks.crash_parked | lp.parks.wait_parked)) == 0
+            if !hosted_process_can_progress(&nt_handler, lp.parks.crash_parked)
                 && !pre_user_shell_frontier_pending(
                     &nt_handler,
                     lp.parks.crash_parked,
-                    lp.parks.wait_parked,
                     b"winlogon-post-logon-syscall",
                 )
                 && !defer_quiesce_for_root_continuations(b"winlogon-post-logon-syscall")

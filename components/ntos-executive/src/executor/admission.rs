@@ -205,7 +205,6 @@ pub(super) unsafe fn admit<'a>(
             Err(stop) => return ControlFlow::Break(retain_child_fault(&mut lp.exit, stop)),
         };
         thread_wait_state_clear_badge_running(&mut nt_handler, lp.msg.badge);
-        lp.parks.wait_parked = wait_parked_owner_mask(&nt_handler);
         win32k_glue::trace_receive_phase(
             phase,
             observed.parent,
@@ -293,9 +292,8 @@ pub(super) unsafe fn admit<'a>(
     }
     let pi = event_runtime.pi;
     // This thread is producing an event, so it is runnable even if the owning process still has
-    // other parked threads. The owner mask is derived from all live hosted threads below.
+    // other parked threads.
     thread_wait_state_clear_badge_running(&mut nt_handler, lp.msg.badge);
-    lp.parks.wait_parked = wait_parked_owner_mask(&nt_handler);
     if PM_TERMINATE_THREAD_NO_REPLY.load(Ordering::Relaxed) != 0 && lp.msg.badge < 64 {
         PM_POST_TERM_CONTINUED_BADGES.fetch_or(1u64 << lp.msg.badge, Ordering::Relaxed);
     }

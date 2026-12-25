@@ -64,7 +64,7 @@ impl<'ast> Visit<'ast> for TerminalExits {
                 let mut condition = Names::default();
                 condition.visit_expr(&branch.cond);
                 assert!(
-                    condition.0.iter().any(|name| name == "live_top_badges"),
+                    condition.0.iter().any(|name| name == "hosted_process_can_progress"),
                     "{reason}: terminal exit needs the live owner census"
                 );
                 assert!(
