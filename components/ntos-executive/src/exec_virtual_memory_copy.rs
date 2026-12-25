@@ -567,17 +567,8 @@ impl ExecNtHandler {
         address: u64,
         output: &mut [u8],
     ) -> Result<(), u32> {
-        if address & !(PAGE_SIZE - 1) == KUSER_VA {
-            let alias = kuser_page_alias_get(pi);
-            if alias == 0 {
-                return Err(STATUS_ACCESS_VIOLATION);
-            }
-            core::ptr::copy_nonoverlapping(
-                (alias + address % PAGE_SIZE) as *const u8,
-                output.as_mut_ptr(),
-                output.len(),
-            );
-            return Ok(());
+        if let Some(result) = borrowed_client_pages::read(pi, address, output) {
+            return result;
         }
         // Residency may change counters or retire COW aliases. Resolve them only afterwards.
         let ctx = self

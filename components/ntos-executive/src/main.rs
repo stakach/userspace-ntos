@@ -109,6 +109,7 @@ mod provider_section_receipts;
 mod registry_query_diagnostics;
 mod process_terminal_receipt;
 mod provider_mm_section_objects;
+mod borrowed_client_pages;
 mod win32k_session_views;
 mod provider_section_map_broker;
 mod provider_section_unmap_broker;
@@ -1873,7 +1874,7 @@ unsafe fn vm_page_is_resident(
         page,
         &*core::ptr::addr_of!(CLIENT_FRAME_REGISTRY),
     )?;
-    Ok(page == KUSER_VA && kuser_page_alias_get(pi) != 0
+    Ok(borrowed_client_pages::is_resident(pi, page)
         || frame.is_some()
         || shared_image_mapping_contains_for(pi as u64, process, page)?)
 }
@@ -2030,6 +2031,13 @@ unsafe fn kuser_page_alias_get(pi: usize) -> u64 {
         .get(pi)
         .map(|slot| slot.alias.load(Ordering::Acquire))
         .unwrap_or(0)
+}
+
+/// The frame capability behind `kuser_page_alias_get`, or zero.
+unsafe fn kuser_page_source(pi: usize) -> u64 {
+    (&*core::ptr::addr_of!(KUSER_PAGE_ALIASES))
+        .get(pi)
+        .map_or(0, |slot| slot.source_cap.load(Ordering::Acquire))
 }
 
 fn kuser_page_alias_stats() -> (usize, usize, u64, u64) {

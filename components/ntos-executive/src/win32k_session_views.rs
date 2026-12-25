@@ -8,7 +8,7 @@
 
 use crate::*;
 use nt_memory_manager::session_view_band::{
-    wire, BandError, CommitRange, CommittedPage, PageAccess, SessionViewBand, ViewReservation,
+    wire, BandError, ClientRegion, CommitRange, CommittedPage, PageAccess, SessionViewBand, ViewReservation,
 };
 
 pub(crate) const BASE: u64 = nt_executive_layout::root::WIN32K_SESSION_VIEWS.base;
@@ -194,6 +194,18 @@ pub(crate) unsafe fn map_into_client(handler: &mut ExecNtHandler, pi: usize) -> 
 /// is committed. `None` when the address is not in a view of the band.
 pub(crate) unsafe fn client_page(pi: u64, page: u64) -> Option<Option<CommittedPage>> {
     band().client_page(pi, page.checked_add(CLIENT_DELTA)?)
+}
+
+/// The run of like pages from client `pi`'s own address `page`, with the view's client address.
+pub(crate) unsafe fn client_region(pi: u64, page: u64) -> Option<ClientRegion> {
+    let region = band().client_region(pi, page.checked_add(CLIENT_DELTA)?)?;
+    Some(ClientRegion { view: region.view - CLIENT_DELTA, ..region })
+}
+
+/// The client address of client `pi`'s lowest view above its own address `page`.
+pub(crate) unsafe fn client_view_after(pi: u64, page: u64) -> Option<u64> {
+    let view = band().client_view_after(pi, page.saturating_add(CLIENT_DELTA))?;
+    Some(view - CLIENT_DELTA)
 }
 
 /// The client's address space is gone, and its aliases with it.

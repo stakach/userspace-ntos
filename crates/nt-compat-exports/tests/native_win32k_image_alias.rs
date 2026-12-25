@@ -162,7 +162,7 @@ impl ExecNtHandler {
     unsafe fn prepare_copy_page(&mut self, pi: usize, page: u64, access: nt_address_space::FaultAccess) -> Result<(), u32> {
         assert_eq!((self.current_tid, pi, page), (77, 8, PAGE));
         world(|w| {
-            // The client's memory manager does not describe the session view yet (#1057).
+            // Asked again only for a write or a reserved page of the read-only view.
             if w.session.is_some() { return Err(ACCESS_VIOLATION); }
             if w.reserved || access == nt_address_space::FaultAccess::Write && !w.writable { return Err(ACCESS_VIOLATION); }
             if w.caller != CLIENT as usize { return Err(ACCESS_VIOLATION); }
@@ -205,11 +205,11 @@ mod nt_executive_layout { pub mod root {
     pub struct Region { pub base: u64 }
     pub const FIXED_LOW: Region = Region { base: 0x100_0000_0000 }; pub const DISPLAY_WINDOW: Region = Region { base: 0x200_0000_0000 };
 } }
-mod win32k_session_views {
-    #[derive(Clone, Copy)] pub struct CommittedPage { pub frame: u64 }
-    pub unsafe fn client_page(pi: u64, page: u64) -> Option<Option<CommittedPage>> {
-        assert_eq!(pi, super::CLIENT);
-        super::world(|w| w.session.filter(|_| page == super::PAGE).map(|frame| frame.map(|frame| CommittedPage { frame })))
+mod borrowed_client_pages {
+    #[derive(Clone, Copy)] pub struct BorrowedPage { pub frame: u64 }
+    pub unsafe fn page(pi: usize, page: u64) -> Option<Option<BorrowedPage>> {
+        assert_eq!(pi as u64, super::CLIENT);
+        super::world(|w| w.session.filter(|_| page == super::PAGE).map(|frame| frame.map(|frame| BorrowedPage { frame })))
     }
 }
 const USER_ADDRESS_LIMIT: u64 = 0x7ff_ffff_0000;

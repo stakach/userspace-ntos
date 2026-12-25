@@ -286,10 +286,6 @@ impl ExecNtHandler {
         pi: usize,
         plan: nt_address_space::VmResidencyPagePlan,
     ) -> Result<(), u32> {
-        // KUSER is an explicitly published borrowed transport mapping, not demand-zero storage.
-        if plan.page == KUSER_VA && kuser_page_alias_get(pi) != 0 {
-            return Ok(());
-        }
         self.private_page_residency(pi, plan, ImageFaultObservation::CopyAccess)
     }
 
