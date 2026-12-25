@@ -22,6 +22,8 @@ mod badge_census;
 pub mod badge_ssn_census;
 mod shared_receive_census;
 mod timer_deadline_census;
+mod work_deadline;
+pub use work_deadline::WorkDeadline;
 mod boot_milestone_watch;
 mod progress_deferral;
 mod installer_progress_deferral;

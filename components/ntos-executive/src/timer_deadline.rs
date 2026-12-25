@@ -175,7 +175,7 @@ pub(super) unsafe fn owners(
             DELAY_TIMER_SOURCE_SECTION_WRITEBACK),
         (service_sec_image::section_extend_work::next_deadline(),
             DELAY_TIMER_SOURCE_SECTION_EXTEND),
-        (service_sec_image::pagefile_work::next_deadline(), DELAY_TIMER_SOURCE_PAGEFILE),
+        (service_sec_image::pagefile_work::next_deadline(now.monotonic_100ns), DELAY_TIMER_SOURCE_PAGEFILE),
         (service_sec_image::pagefile_create_work::next_deadline(),
             DELAY_TIMER_SOURCE_PAGEFILE_CREATE),
         (native_directory_open_work::next_deadline(), DELAY_TIMER_SOURCE_NATIVE_DIRECTORY_OPEN),
